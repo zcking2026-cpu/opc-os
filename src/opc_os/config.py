@@ -19,6 +19,9 @@ class Settings(BaseSettings):
     pool_min_size: int = 2
     pool_max_size: int = 16
     default_currency_unit: str = "micro-USD"
+    openai_base_url: str = "https://api.openai.com/v1"
+    openai_api_key: str = ""
+    openai_model: str = "gpt-5-mini"
 
 
 def get_settings() -> Settings:

@@ -95,7 +95,9 @@ def test_g13_unattributed_pending_gate_60_40_split_and_concurrent_refund_race(fr
             allocations=[{"reservation_id": str(res1), "amount": 60}, {"reservation_id": str(res2), "amount": 40}],
         )
         assert alloc_res["status"] == "APPLIED"
-        alloc1_id = uuid.UUID(alloc_res["allocations"][0]["allocation_id"])
+        alloc1_id = uuid.UUID(
+            next(a["allocation_id"] for a in alloc_res["allocations"] if a["reservation_id"] == str(res1))
+        )
         assert get_account_headroom(pool, auth, boot.budget_account_id)["company_pending_gate"] is False
 
         # 4. Equivalent replay returns same result; conflicting 50/50 rejected

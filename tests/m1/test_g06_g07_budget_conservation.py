@@ -18,7 +18,12 @@ from opc_os.billing.accounts import (
     reserve_envelope,
 )
 from opc_os.billing.ledger import allocate_usage, finalize_reservation, settle_usage
-from opc_os.billing.pricing import calculate_usage_micro_cost, register_model_price
+from opc_os.billing.pricing import (
+    calculate_usage_micro_cost,
+    parse_per_token_usd_to_micro_per_million,
+    register_model_price,
+)
+from opc_os.gateways.model_gateway import parse_openai_usage
 from opc_os.db.pool import DbPoolManager
 from opc_os.errors import OpcError
 from opc_os.kernel.tasks import admit_run, create_task, ready_task, register_task_contract
@@ -233,5 +238,20 @@ def test_official_model_pricing_catalog_versioning_and_exact_micro_units(fresh_d
             price_version=1,
         )
         assert calc_v1["amount_micro"] == 1300
+
+        # Per-token USD parser & OpenAI cached-token non-double-counting (live codex/gpt-6.2-sol probe vector)
+        assert parse_per_token_usd_to_micro_per_million("0.000002") == 2_000_000
+        assert parse_per_token_usd_to_micro_per_million("0.00001") == 10_000_000
+        assert parse_per_token_usd_to_micro_per_million("0.0000001") == 100_000
+
+        uncached_in, out_toks, cached_in, reasoning = parse_openai_usage(
+            {
+                "prompt_tokens": 5428,
+                "completion_tokens": 9,
+                "prompt_tokens_details": {"cached_tokens": 5248, "cache_write_tokens": 0},
+                "completion_tokens_details": {"reasoning_tokens": 0},
+            }
+        )
+        assert (uncached_in, out_toks, cached_in, reasoning) == (180, 9, 5248, 0)
     finally:
         pool.close()

@@ -22,7 +22,10 @@ class AdapterProbeSuite:
     """Probes runtime/provider adapters without fabricating unverified capabilities (G03 / Q-04)."""
 
     def run_all_probes(self) -> dict[str, dict[str, Any]]:
-        has_openai = bool(os.environ.get("OPENAI_API_KEY"))
+        from opc_os.config import get_settings
+
+        cfg = get_settings()
+        has_openai = bool(cfg.openai_api_key or os.environ.get("OPENAI_API_KEY"))
         has_anthropic = bool(os.environ.get("ANTHROPIC_API_KEY"))
         has_gemini = bool(os.environ.get("GEMINI_API_KEY"))
         any_official_key = has_openai or has_anthropic or has_gemini

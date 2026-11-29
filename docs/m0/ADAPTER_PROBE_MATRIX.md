@@ -1,12 +1,20 @@
 # M0 G03 Adapter Capability Probe Matrix
 
-Generated and verified by `tests/m0/test_g03_adapter_probes.py` against `opc_os.gateways.sandbox.AdapterProbeSuite`.
+Verified by `tests/m0/test_g03_adapter_probes.py` and live G03 probe on `2026-11-29`.
 
 | Adapter | `describe` | `start` | `checkpoint` | `resume` | `cancel` | `usage` | Safe Degradation |
 |---|---|---|---|---|---|---|---|
 | `deterministic_t0` | supported | supported | supported | supported | supported | supported | `deterministic_local_fail_closed` |
-| `official_model_api` | supported | supported (if API key configured) / unknown | unsupported | unsupported | unknown (no charge guarantee) | supported (raw response usage × official price catalog) | `use_deterministic_stub_until_api_key_configured_and_retain_risk_reserve` |
+| `official_model_api` (OpenAI-compatible) | supported | supported (live probed: `127.0.0.1:3425/v1`, `codex/gpt-6.2-sol`, 200 OK) | unsupported | unsupported | unknown (no charge guarantee) | supported (raw `usage` with `prompt_tokens - cached_tokens` + `/v1/models` official pricing) | `retain_risk_reserve_on_timeout_never_blind_retry` |
 | `mcp_stdio_local` | supported | supported | unsupported | unsupported | unknown | supported (local metering) | `require_explicit_approval_and_no_blind_retry` |
 | `codex_runtime` | unknown | unknown | unknown | unknown | unknown | unknown | `deferred_to_stage2_block_until_probed` |
 
-**Invariant:** No external provider capability is assumed `supported` without a live probe. Any request requiring an `unknown` or `unsupported` capability degrades safely to `require_manual_or_block`.
+## Live Provider Probe Notes (2026-11-29)
+- **Host vs Docker URL:** Inside Docker containers, the local OpenAI-compatible gateway is reachable at `http://host.docker.internal:3425/v1`; on the Windows host, `http://127.0.0.1:3425/v1` with `trust_env=False` responds `200 OK` (72 models listed on `GET /v1/models`).
+- **Model Probed:** `codex/gpt-6.2-sol` (`owned_by: codex`), latency ~2.4s, returns unique `id`, `choices[0].message.content`, `usage.prompt_tokens` (inclusive of `prompt_tokens_details.cached_tokens`), `usage.completion_tokens`, and `usage.completion_tokens_details.reasoning_tokens`.
+- **Official Pricing Extracted from `/v1/models`:**
+  - `prompt`: `$2.00 / 1M tokens` (`2_000_000 micro-USD / 1M`)
+  - `completion`: `$10.00 / 1M tokens` (`10_000_000 micro-USD / 1M`)
+  - `input_cache_read`: `$0.10 / 1M tokens` (`100_000 micro-USD / 1M`)
+  - `input_cache_write`: `$2.50 / 1M tokens` (`2_500_000 micro-USD / 1M`)
+- **Available Distinct Verifier Models on Same Gateway (for M33 Independence):** e.g. `auto/claude-sonnet-5-5` (`codekey`), `auto/claude-haiku-5-5` (`codekey`), `agy-cli/gemini-3.8-flash` (`agy-cli`).

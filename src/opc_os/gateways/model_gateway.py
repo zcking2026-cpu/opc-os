@@ -12,8 +12,28 @@ from opc_os.auth.service import AuthContext
 from opc_os.billing.accounts import reserve_envelope
 from opc_os.billing.ledger import finalize_reservation, settle_usage
 from opc_os.billing.pricing import calculate_usage_micro_cost, lookup_model_price
+from opc_os.config import Settings, get_settings
 from opc_os.db.pool import DbPoolManager
 from opc_os.errors import OpcError
+
+
+def _is_local_url(url: str) -> bool:
+    low = url.lower()
+    return any(h in low for h in ("127.0.0.1", "localhost", "host.docker.internal"))
+
+
+def parse_openai_usage(usage: dict[str, Any]) -> tuple[int, int, int, int]:
+    """Extract (uncached_input, output, cached_input, reasoning) without double-counting cached tokens."""
+    prompt_details = usage.get("prompt_tokens_details") or {}
+    comp_details = usage.get("completion_tokens_details") or {}
+    total_prompt = int(usage.get("prompt_tokens", 0))
+    cached = int(prompt_details.get("cached_tokens", 0))
+    uncached_input = max(0, total_prompt - cached)
+    total_completion = int(usage.get("completion_tokens", 0))
+    reasoning = int(comp_details.get("reasoning_tokens", 0))
+    # OpenAI completion_tokens includes reasoning_tokens; keep reasoning separate only if priced distinctly
+    output = max(0, total_completion - reasoning) if reasoning > 0 else total_completion
+    return uncached_input, output, cached, reasoning
 
 
 @dataclasses.dataclass(frozen=True)
@@ -74,25 +94,33 @@ class DeterministicStubAdapter:
 class OpenAICompatibleAdapter:
     """Official OpenAI-compatible HTTP adapter extracting raw provider usage + request_id."""
 
-    def __init__(self, *, provider: str = "openai", base_url: str = "https://api.openai.com/v1", api_key: str | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        provider: str = "openai",
+        base_url: str | None = None,
+        api_key: str | None = None,
+        settings: Settings | None = None,
+    ) -> None:
+        cfg = settings or get_settings()
         self.provider = provider
-        self.base_url = base_url.rstrip("/")
-        self.api_key = api_key or os.environ.get("OPENAI_API_KEY", "")
+        self.base_url = (base_url or cfg.openai_base_url or "https://api.openai.com/v1").rstrip("/")
+        self.api_key = api_key if api_key is not None else (cfg.openai_api_key or os.environ.get("OPENAI_API_KEY", ""))
 
     def generate(self, *, model_name: str, prompt: str, max_output_tokens: int) -> RawModelResponse:
         if not self.api_key:
             raise OpcError("TOOL_UNAVAILABLE", f"API key not configured for provider {self.provider!r}")
         try:
-            resp = httpx.post(
-                f"{self.base_url}/chat/completions",
-                headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
-                json={
-                    "model": model_name,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "max_tokens": max_output_tokens,
-                },
-                timeout=60.0,
-            )
+            with httpx.Client(trust_env=not _is_local_url(self.base_url), timeout=60.0) as client:
+                resp = client.post(
+                    f"{self.base_url}/chat/completions",
+                    headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
+                    json={
+                        "model": model_name,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "max_tokens": max_output_tokens,
+                    },
+                )
             resp.raise_for_status()
             data = resp.json()
         except httpx.TimeoutException as exc:
@@ -101,8 +129,7 @@ class OpenAICompatibleAdapter:
             raise OpcError("TOOL_UNAVAILABLE", f"Model HTTP call failed: {exc}", retryable=True) from exc
 
         usage = data.get("usage") or {}
-        prompt_details = usage.get("prompt_tokens_details") or {}
-        comp_details = usage.get("completion_tokens_details") or {}
+        uncached_in, out_toks, cached_in, reasoning_toks = parse_openai_usage(usage)
         content = data["choices"][0]["message"]["content"]
         req_id = resp.headers.get("x-request-id") or data.get("id") or f"req-{uuid.uuid4().hex}"
         return RawModelResponse(
@@ -110,10 +137,10 @@ class OpenAICompatibleAdapter:
             model_name=model_name,
             provider_request_id=str(req_id),
             content=str(content),
-            input_tokens=int(usage.get("prompt_tokens", 0)),
-            output_tokens=int(usage.get("completion_tokens", 0)),
-            cached_input_tokens=int(prompt_details.get("cached_tokens", 0)),
-            reasoning_tokens=int(comp_details.get("reasoning_tokens", 0)),
+            input_tokens=uncached_in,
+            output_tokens=out_toks,
+            cached_input_tokens=cached_in,
+            reasoning_tokens=reasoning_toks,
         )
 
 
