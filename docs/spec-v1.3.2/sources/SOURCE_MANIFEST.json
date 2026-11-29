@@ -1,0 +1,77 @@
+[
+  {
+    "file": "sources/history-current.json",
+    "sha256": "a49c7c59160e29efe755dfa90f11c52935ef47979f1c6e87ce4363da09fe18e7",
+    "bytes": 97471
+  },
+  {
+    "file": "sources/prior-context/00_PROJECT_VISION.md",
+    "sha256": "39d52bee84ab50601fe40cf159b54aade79f7677407dbad5bb132a2f8421c20a",
+    "bytes": 5484
+  },
+  {
+    "file": "sources/prior-context/01_DESIGN_CONTEXT.md",
+    "sha256": "e0fb0918b9547ff35c42aaad30dc4670f56fa278e52f9f25929a1eb2c3a17b61",
+    "bytes": 17309
+  },
+  {
+    "file": "sources/prior-context/02_REQUIREMENTS_REGISTRY.md",
+    "sha256": "066b318ec99b3ba31a75ac0af6ffec23c755581fc517eba8dc886953d2d29f68",
+    "bytes": 12946
+  },
+  {
+    "file": "sources/prior-context/03_ARCHITECTURE_DECISIONS.md",
+    "sha256": "5c361ebeeb85aefc28217c86376d219e3806636bf606f188bd10819723355940",
+    "bytes": 4823
+  },
+  {
+    "file": "sources/prior-context/04_SYSTEM_INVARIANTS.md",
+    "sha256": "6619beaf8df2e4638c104837dc49601bdf7c6f9f721bcca2502d1fbb9e14c804",
+    "bytes": 4508
+  },
+  {
+    "file": "sources/prior-context/05_GLOSSARY.md",
+    "sha256": "353255f420e99a860d210dae0d812fb50d21682f29ee14ef19e60526a45096f0",
+    "bytes": 4920
+  },
+  {
+    "file": "sources/prior-context/06_OPEN_QUESTIONS.md",
+    "sha256": "bdd7a231c7e6f246001314c0d128ab7164a1d71afda75e89807156bee7226dad",
+    "bytes": 5102
+  },
+  {
+    "file": "sources/prior-context/07_WORK_AGENT_INSTRUCTIONS.md",
+    "sha256": "dae7770a9226dbd49d26c7a44f11b1a7b863241d3b65697b041a69a268072e2b",
+    "bytes": 5636
+  },
+  {
+    "file": "sources/prior-design/MASTER-DESIGN.md",
+    "sha256": "853f560d4193ea99fee3e629eb05076a546bf923584053b4290d99b13258025e",
+    "bytes": 46239
+  },
+  {
+    "file": "sources/prior-design/MVP-ACCEPTANCE.md",
+    "sha256": "dea46dc9c31837942a72527b7438cf9bc1688fc14a29c327963a9d3554fea0ff",
+    "bytes": 11284
+  },
+  {
+    "file": "sources/prior-design/README.md",
+    "sha256": "1c9a66ca0530bc2c21bbe8f971e974e94ee943e7e777199bb8ceeed468630cdc",
+    "bytes": 1626
+  },
+  {
+    "file": "sources/prior-design/SOURCE-AND-DECISIONS.md",
+    "sha256": "341f5c8f2a577d639ca6450cbd96d8462cda0bac9a7caefe9366ebd327bb2b3b",
+    "bytes": 7764
+  },
+  {
+    "file": "sources/prior-design/adr/0000-template.md",
+    "sha256": "6bdd9d9241a94eca63826ab452ed3b37af2936ea11a0ab17e8a1f760cdc0a9dd",
+    "bytes": 1063
+  },
+  {
+    "file": "sources/prior-design/specs/README.md",
+    "sha256": "b695252b880d650681e947c71d412186a865a4115e3a929202325a404d2b3cb2",
+    "bytes": 6055
+  }
+]

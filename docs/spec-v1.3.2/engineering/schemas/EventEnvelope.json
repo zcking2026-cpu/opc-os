@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "event_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "event_type": {
+      "type": "string",
+      "minLength": 1
+    },
+    "schema_version": {
+      "const": 1
+    },
+    "company_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "aggregate_type": {
+      "type": "string",
+      "minLength": 1
+    },
+    "aggregate_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "aggregate_version": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "occurred_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "ingested_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "actor": {
+      "type": "string",
+      "minLength": 1
+    },
+    "correlation_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "causation_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "uuid"
+    },
+    "payload_ref": {
+      "type": "string",
+      "minLength": 1
+    },
+    "payload_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "stream_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "stream_sequence": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "visibility_scope": {
+      "type": "string",
+      "minLength": 1
+    },
+    "resumable": {
+      "const": true
+    }
+  },
+  "required": [
+    "event_id",
+    "event_type",
+    "schema_version",
+    "company_id",
+    "aggregate_type",
+    "aggregate_id",
+    "aggregate_version",
+    "occurred_at",
+    "ingested_at",
+    "actor",
+    "correlation_id",
+    "causation_id",
+    "payload_ref",
+    "payload_hash",
+    "stream_id",
+    "stream_sequence",
+    "visibility_scope",
+    "resumable"
+  ],
+  "additionalProperties": false
+}

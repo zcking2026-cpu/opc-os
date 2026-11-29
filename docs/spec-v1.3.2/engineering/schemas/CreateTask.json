@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "company_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "request_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "idempotency_key": {
+      "type": "string",
+      "minLength": 1
+    },
+    "expected_version": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "task_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "root_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "parent_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "uuid"
+    },
+    "owner_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "contract_ref": {
+      "type": "string",
+      "minLength": 1
+    },
+    "goal_ref": {
+      "type": "string",
+      "minLength": 1
+    },
+    "plan_ref": {
+      "type": "string",
+      "minLength": 1
+    },
+    "deadline": {
+      "type": "string",
+      "format": "date-time"
+    }
+  },
+  "required": [
+    "company_id",
+    "request_id",
+    "idempotency_key",
+    "expected_version",
+    "task_id",
+    "root_id",
+    "parent_id",
+    "owner_id",
+    "contract_ref",
+    "goal_ref",
+    "plan_ref",
+    "deadline"
+  ],
+  "additionalProperties": false
+}

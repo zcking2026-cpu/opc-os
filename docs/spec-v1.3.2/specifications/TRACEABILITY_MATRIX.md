@@ -1,0 +1,236 @@
+# 需求追溯矩阵 v1.3
+
+完整字段见 [CSV](TRACEABILITY_MATRIX.csv)。接口追溯入口为 [OpenAPI](../engineering/OPENAPI.yaml)，仅其 paths 列出的操作具备 HTTP 契约。设计和运行验证状态分开。
+
+| ID | 模块 | 工作包 | 里程碑 | 验收 |
+|---|---|---|---|---|
+| ORG-001 | [03](../modules/03_ORGANIZATION.md) | PK10 | M2 | AC-ORG-001（未执行） |
+| ORG-002 | [03](../modules/03_ORGANIZATION.md) | PK10 | M2 | AC-ORG-002（未执行） |
+| ORG-003 | [03](../modules/03_ORGANIZATION.md) | PK10 | M2 | AC-ORG-003 · G17（未执行） |
+| ORG-004 | [03](../modules/03_ORGANIZATION.md) | PK10 | M2 | AC-ORG-004（未执行） |
+| ORG-005 | [03](../modules/03_ORGANIZATION.md) | PK10 | M2 | AC-ORG-005（未执行） |
+| HR-001 | [06](../modules/06_HR_COMPILER.md) | PK11 | M4 | AC-HR-001（未执行） |
+| HR-002 | [06](../modules/06_HR_COMPILER.md) | PK11 | M4 | AC-HR-002（未执行） |
+| AGT-001 | [05](../modules/05_AGENT_RUNTIME.md) | PK04 | M1 | AC-AGT-001（未执行） |
+| AGT-002 | [05](../modules/05_AGENT_RUNTIME.md) | PK10 | M2 | AC-AGT-002（未执行） |
+| AGT-003 | [05](../modules/05_AGENT_RUNTIME.md) | PK08 | M1 | AC-AGT-003（未执行） |
+| RUN-001 | [05](../modules/05_AGENT_RUNTIME.md) | PK08 | M1 | AC-RUN-001（未执行） |
+| RUN-002 | [05](../modules/05_AGENT_RUNTIME.md) | PK08 | M1 | AC-RUN-002（未执行） |
+| RUN-003 | [05](../modules/05_AGENT_RUNTIME.md) | PK08 | M1 | AC-RUN-003（未执行） |
+| GOAL-001 | [04](../modules/04_TASK_PROTOCOL.md) | PK10 | M2 | AC-GOAL-001（未执行） |
+| TASK-001 | [04](../modules/04_TASK_PROTOCOL.md) | PK10 | M2 | AC-TASK-001（未执行） |
+| TASK-002 | [04](../modules/04_TASK_PROTOCOL.md) | PK10 | M2 | AC-TASK-002 · G17-04（未执行） |
+| TASK-003 | [04](../modules/04_TASK_PROTOCOL.md) | PK08 | M1 | AC-TASK-003（未执行） |
+| TASK-004 | [04](../modules/04_TASK_PROTOCOL.md) | PK10 | M2 | AC-TASK-004（未执行） |
+| SCH-001 | [07](../modules/07_SCHEDULER.md) | PK05 | M1 | AC-SCH-001（未执行） |
+| SCH-002 | [07](../modules/07_SCHEDULER.md) | PK14 | M3 | AC-SCH-002（未执行） |
+| SCH-003 | [07](../modules/07_SCHEDULER.md) | PK14 | M3 | AC-SCH-003（未执行） |
+| SCH-004 | [07](../modules/07_SCHEDULER.md) | PK05 | M1 | AC-SCH-004（未执行） |
+| SCH-005 | [07](../modules/07_SCHEDULER.md) | PK06 | M1 | AC-SCH-005（未执行） |
+| SCH-006 | [07](../modules/07_SCHEDULER.md) | PK14 | M3 | AC-SCH-006（未执行） |
+| SCH-007 | [07](../modules/07_SCHEDULER.md) | PK08 | M1 | AC-SCH-007（未执行） |
+| SCH-008 | [07](../modules/07_SCHEDULER.md) | PK14 | M3 | AC-SCH-008（未执行） |
+| SCH-009 | [07](../modules/07_SCHEDULER.md) | PK17 | LATER | AC-SCH-009（未执行） |
+| MOD-001 | [10](../modules/10_MODEL_GATEWAY.md) | PK08 | M1 | AC-MOD-001（未执行） |
+| CTX-001 | [11](../modules/11_CONTEXT.md) | PK08 | M1 | AC-CTX-001（未执行） |
+| CTX-002 | [11](../modules/11_CONTEXT.md) | PK08 | M1 | AC-CTX-002（未执行） |
+| CTX-003 | [11](../modules/11_CONTEXT.md) | PK08 | M1 | AC-CTX-003（未执行） |
+| MEM-001 | [12](../modules/12_MEMORY.md) | PK12 | M3 | AC-MEM-001（未执行） |
+| MEM-002 | [12](../modules/12_MEMORY.md) | PK12 | M3 | AC-MEM-002（未执行） |
+| MEM-003 | [12](../modules/12_MEMORY.md) | PK12 | M3 | AC-MEM-003（未执行） |
+| MEM-004 | [12](../modules/12_MEMORY.md) | PK17 | LATER | AC-MEM-004（未执行） |
+| RAG-001 | [13](../modules/13_HYBRID_RAG.md) | PK12 | M3 | AC-RAG-001（未执行） |
+| RAG-002 | [13](../modules/13_HYBRID_RAG.md) | PK12 | M3 | AC-RAG-002（未执行） |
+| RAG-003 | [13](../modules/13_HYBRID_RAG.md) | PK12 | M3 | AC-RAG-003（未执行） |
+| RAG-004 | [13](../modules/13_HYBRID_RAG.md) | PK12 | M3 | AC-RAG-004（未执行） |
+| RAG-005 | [14](../modules/14_EXECUTION_RAG.md) | PK14 | M3 | AC-RAG-005（未执行） |
+| MCP-001 | [15](../modules/15_MCP_GATEWAY.md) | PK07 | M1 | AC-MCP-001（未执行） |
+| MCP-002 | [15](../modules/15_MCP_GATEWAY.md) | PK07 | M1 | AC-MCP-002（未执行） |
+| MCP-003 | [15](../modules/15_MCP_GATEWAY.md) | PK07 | M1 | AC-MCP-003（未执行） |
+| MCP-004 | [15](../modules/15_MCP_GATEWAY.md) | PK07 | M1 | AC-MCP-004（未执行） |
+| DEV-001 | [16](../modules/16_RUNTIME_ADAPTERS.md) | PK13 | M4 | AC-DEV-001（未执行） |
+| DEV-002 | [16](../modules/16_RUNTIME_ADAPTERS.md) | PK13 | M4 | AC-DEV-002（未执行） |
+| EVO-001 | [20](../modules/20_EVOLUTION.md) | PK14 | M3 | AC-EVO-001 · G17/G18（未执行） |
+| EVO-002 | [20](../modules/20_EVOLUTION.md) | PK13 | M4 | AC-EVO-002 · G19（未执行） |
+| EVO-003 | [20](../modules/20_EVOLUTION.md) | PK14 | M3 | AC-EVO-003 · G18（未执行） |
+| EVO-004 | [20](../modules/20_EVOLUTION.md) | PK14 | M3 | AC-EVO-004 · G19（未执行） |
+| EVO-005 | [20](../modules/20_EVOLUTION.md) | PK14 | M3 | AC-EVO-005（未执行） |
+| EVO-006 | [20](../modules/20_EVOLUTION.md) | PK14 | M3 | AC-EVO-006（未执行） |
+| ASSET-001 | [19](../modules/19_ARTIFACTS.md) | PK07 | M1 | AC-ASSET-001（未执行） |
+| GOV-001 | [23](../modules/23_SECURITY.md) | PK09 | M1 | AC-GOV-001（未执行） |
+| GOV-002 | [23](../modules/23_SECURITY.md) | PK04 | M1 | AC-GOV-002（未执行） |
+| GOV-003 | [23](../modules/23_SECURITY.md) | PK04 | M1 | AC-GOV-003（未执行） |
+| GOV-004 | [17](../modules/17_ACTION_WORKFLOW.md) | PK07 | M1 | AC-GOV-004（未执行） |
+| GOV-005 | [17](../modules/17_ACTION_WORKFLOW.md) | PK07 | M1 | AC-GOV-005（未执行） |
+| GOV-006 | [24](../modules/24_RELIABILITY.md) | PK09 | M1 | AC-GOV-006（未执行） |
+| GOV-007 | [23](../modules/23_SECURITY.md) | PK02 | M0 | AC-GOV-007（未执行） |
+| ECON-001 | [21](../modules/21_ECONOMICS.md) | PK06 | M1 | AC-ECON-001（未执行） |
+| ECON-002 | [21](../modules/21_ECONOMICS.md) | PK14 | M3 | AC-ECON-002（未执行） |
+| MVP-001 | [32](../modules/32_MVP.md) | PK14 | M3 | AC-MVP-001 · G17/G18/G19（未执行） |
+| MVP-002 | [32](../modules/32_MVP.md) | PK14 | M3 | AC-MVP-002 · G20（未执行） |
+| TECH-001 | [31](../modules/31_DEPLOYMENT.md) | PK09 | M1 | AC-TECH-001（未执行） |
+| TECH-002 | [31](../modules/31_DEPLOYMENT.md) | PK17 | LATER | AC-TECH-002（未执行） |
+| DOC-001 | [29](../modules/29_DATA_API.md) | PK01 | M0 | AC-DOC-001（未执行） |
+| WGT-R-001 | [08](../modules/08_WEIGHTED_INTELLIGENCE.md) | PK08 | M1 | AC-WGT-R-001（未执行） |
+| WGT-R-002 | [10](../modules/10_MODEL_GATEWAY.md) | PK07 | M1 | AC-WGT-R-002（未执行） |
+| WGT-R-003 | [08](../modules/08_WEIGHTED_INTELLIGENCE.md) | PK08 | M1 | AC-WGT-R-003（未执行） |
+| WGT-R-004 | [08](../modules/08_WEIGHTED_INTELLIGENCE.md) | PK08 | M1 | AC-WGT-R-004（未执行） |
+| WGT-R-005 | [08](../modules/08_WEIGHTED_INTELLIGENCE.md) | PK08 | M1 | AC-WGT-R-005（未执行） |
+| WGT-R-006 | [08](../modules/08_WEIGHTED_INTELLIGENCE.md) | PK08 | M1 | AC-WGT-R-006（未执行） |
+| WGT-R-007 | [08](../modules/08_WEIGHTED_INTELLIGENCE.md) | PK08 | M1 | AC-WGT-R-007（未执行） |
+| WGT-R-008 | [25](../modules/25_EVALUATION.md) | PK03 | M0 | AC-WGT-R-008（未执行） |
+| WGT-R-009 | [27](../modules/27_FOUNDER_CONSOLE.md) | PK15 | M4 | AC-WGT-R-009（未执行） |
+| WGT-R-010 | [25](../modules/25_EVALUATION.md) | PK03 | M0 | AC-WGT-R-010（未执行） |
+| WGT-R-011 | [18](../modules/18_SKILL_CAPABILITY.md) | PK12 | M3 | AC-WGT-R-011（未执行） |
+| WGT-R-012 | [23](../modules/23_SECURITY.md) | PK04 | M1 | AC-WGT-R-012（未执行） |
+| INT-001 | [23](../modules/23_SECURITY.md) | PK04 | M1 | AC-INT-001（未执行） |
+| INT-002 | [08](../modules/08_WEIGHTED_INTELLIGENCE.md) | PK08 | M1 | AC-INT-002（未执行） |
+| INT-003 | [09](../modules/09_INTELLIGENCE_RESOURCES.md) | PK06 | M1 | AC-INT-003（未执行） |
+| INT-004 | [08](../modules/08_WEIGHTED_INTELLIGENCE.md) | PK08 | M1 | AC-INT-004（未执行） |
+| INT-005 | [08](../modules/08_WEIGHTED_INTELLIGENCE.md) | PK08 | M1 | AC-INT-005（未执行） |
+| INT-006 | [08](../modules/08_WEIGHTED_INTELLIGENCE.md) | PK08 | M1 | AC-INT-006（未执行） |
+| INT-007 | [09](../modules/09_INTELLIGENCE_RESOURCES.md) | PK06 | M1 | AC-INT-007（未执行） |
+| INT-008 | [08](../modules/08_WEIGHTED_INTELLIGENCE.md) | PK08 | M1 | AC-INT-008（未执行） |
+| INT-009 | [25](../modules/25_EVALUATION.md) | PK03 | M0 | AC-INT-009（未执行） |
+| INT-010 | [08](../modules/08_WEIGHTED_INTELLIGENCE.md) | PK08 | M1 | AC-INT-010（未执行） |
+| INT-011 | [08](../modules/08_WEIGHTED_INTELLIGENCE.md) | PK08 | M1 | AC-INT-011（未执行） |
+| INT-012 | [14](../modules/14_EXECUTION_RAG.md) | PK14 | M3 | AC-INT-012（未执行） |
+| INT-013 | [21](../modules/21_ECONOMICS.md) | PK06 | M1 | AC-INT-013（未执行） |
+| INT-014 | [20](../modules/20_EVOLUTION.md) | PK17 | LATER | AC-INT-014（未执行） |
+| SCH-EXT-001 | [08](../modules/08_WEIGHTED_INTELLIGENCE.md) | PK08 | M1 | AC-SCH-EXT-001（未执行） |
+| SCH-EXT-002 | [25](../modules/25_EVALUATION.md) | PK03 | M0 | AC-SCH-EXT-002（未执行） |
+| SCH-EXT-003 | [07](../modules/07_SCHEDULER.md) | PK08 | M1 | AC-SCH-EXT-003（未执行） |
+| SCH-EXT-004 | [07](../modules/07_SCHEDULER.md) | PK08 | M1 | AC-SCH-EXT-004（未执行） |
+| SCH-EXT-005 | [08](../modules/08_WEIGHTED_INTELLIGENCE.md) | PK08 | M1 | AC-SCH-EXT-005（未执行） |
+| EVA-EXT-001 | [25](../modules/25_EVALUATION.md) | PK03 | M0 | AC-EVA-EXT-001（未执行） |
+| EVA-EXT-002 | [25](../modules/25_EVALUATION.md) | PK03 | M0 | AC-EVA-EXT-002（未执行） |
+| EVA-EXT-003 | [25](../modules/25_EVALUATION.md) | PK03 | M0 | AC-EVA-EXT-003（未执行） |
+| GOV-EXT-001 | [24](../modules/24_RELIABILITY.md) | PK09 | M1 | AC-GOV-EXT-001（未执行） |
+| GOV-EXT-002 | [23](../modules/23_SECURITY.md) | PK04 | M1 | AC-GOV-EXT-002（未执行） |
+| GOV-EXT-003 | [11](../modules/11_CONTEXT.md) | PK08 | M1 | AC-GOV-EXT-003（未执行） |
+| GOV-EXT-004 | [02](../modules/02_KERNEL.md) | PK04 | M1 | AC-GOV-EXT-004（未执行） |
+| EVO-EXT-001 | [20](../modules/20_EVOLUTION.md) | PK13 | M4 | AC-EVO-EXT-001（未执行） |
+| ECO-EXT-001 | [09](../modules/09_INTELLIGENCE_RESOURCES.md) | PK06 | M1 | AC-ECO-EXT-001（未执行） |
+| HND-001 | [01](../modules/01_CONSTITUTION.md) | PK00 | M0 | AC-HND-001（未执行） |
+| HND-002 | [03](../modules/03_ORGANIZATION.md) | PK10 | M2 | AC-HND-002（未执行） |
+| HND-003 | [06](../modules/06_HR_COMPILER.md) | PK11 | M4 | AC-HND-003（未执行） |
+| HND-004 | [15](../modules/15_MCP_GATEWAY.md) | PK07 | M1 | AC-HND-004（未执行） |
+| HND-005 | [08](../modules/08_WEIGHTED_INTELLIGENCE.md) | PK08 | M1 | AC-HND-005（未执行） |
+| HND-006 | [02](../modules/02_KERNEL.md) | PK04 | M1 | AC-HND-006（未执行） |
+| HND-007 | [03](../modules/03_ORGANIZATION.md) | PK10 | M2 | AC-HND-007（未执行） |
+| HND-008 | [04](../modules/04_TASK_PROTOCOL.md) | PK05 | M1 | AC-HND-008（未执行） |
+| HND-009 | [04](../modules/04_TASK_PROTOCOL.md) | PK05 | M1 | AC-HND-009（未执行） |
+| HND-010 | [17](../modules/17_ACTION_WORKFLOW.md) | PK07 | M1 | AC-HND-010（未执行） |
+| HND-011 | [06](../modules/06_HR_COMPILER.md) | PK11 | M4 | AC-HND-011（未执行） |
+| HND-012 | [05](../modules/05_AGENT_RUNTIME.md) | PK08 | M1 | AC-HND-012（未执行） |
+| HND-013 | [05](../modules/05_AGENT_RUNTIME.md) | PK08 | M1 | AC-HND-013（未执行） |
+| HND-014 | [07](../modules/07_SCHEDULER.md) | PK08 | M1 | AC-HND-014（未执行） |
+| HND-015 | [07](../modules/07_SCHEDULER.md) | PK08 | M1 | AC-HND-015（未执行） |
+| HND-016 | [08](../modules/08_WEIGHTED_INTELLIGENCE.md) | PK08 | M1 | AC-HND-016（未执行） |
+| HND-017 | [08](../modules/08_WEIGHTED_INTELLIGENCE.md) | PK08 | M1 | AC-HND-017（未执行） |
+| HND-018 | [08](../modules/08_WEIGHTED_INTELLIGENCE.md) | PK08 | M1 | AC-HND-018（未执行） |
+| HND-019 | [25](../modules/25_EVALUATION.md) | PK03 | M0 | AC-HND-019（未执行） |
+| HND-020 | [09](../modules/09_INTELLIGENCE_RESOURCES.md) | PK06 | M1 | AC-HND-020（未执行） |
+| HND-021 | [09](../modules/09_INTELLIGENCE_RESOURCES.md) | PK06 | M1 | AC-HND-021（未执行） |
+| HND-022 | [11](../modules/11_CONTEXT.md) | PK08 | M1 | AC-HND-022（未执行） |
+| HND-023 | [12](../modules/12_MEMORY.md) | PK12 | M3 | AC-HND-023（未执行） |
+| HND-024 | [13](../modules/13_HYBRID_RAG.md) | PK12 | M3 | AC-HND-024（未执行） |
+| HND-025 | [13](../modules/13_HYBRID_RAG.md) | PK12 | M3 | AC-HND-025（未执行） |
+| HND-026 | [16](../modules/16_RUNTIME_ADAPTERS.md) | PK14 | M3 | AC-HND-026（未执行） |
+| HND-027 | [18](../modules/18_SKILL_CAPABILITY.md) | PK12 | M3 | AC-HND-027（未执行） |
+| HND-028 | [29](../modules/29_DATA_API.md) | PK01 | M0 | AC-HND-028（未执行） |
+| HND-029 | [23](../modules/23_SECURITY.md) | PK04 | M1 | AC-HND-029（未执行） |
+| HND-030 | [23](../modules/23_SECURITY.md) | PK04 | M1 | AC-HND-030（未执行） |
+| HND-031 | [22](../modules/22_BUSINESS.md) | PK15 | M4 | AC-HND-031（未执行） |
+| HND-032 | [24](../modules/24_RELIABILITY.md) | PK09 | M1 | AC-HND-032（未执行） |
+| HND-033 | [25](../modules/25_EVALUATION.md) | PK03 | M0 | AC-HND-033（未执行） |
+| HND-034 | [21](../modules/21_ECONOMICS.md) | PK06 | M1 | AC-HND-034（未执行） |
+| HND-035 | [27](../modules/27_FOUNDER_CONSOLE.md) | PK15 | M4 | AC-HND-035（未执行） |
+| HND-036 | [20](../modules/20_EVOLUTION.md) | PK14 | M3 | AC-HND-036（未执行） |
+| HND-037 | [32](../modules/32_MVP.md) | PK14 | M3 | AC-HND-037 · G17/G18/G19/G20（未执行） |
+| HND-038 | [25](../modules/25_EVALUATION.md) | PK03 | M0 | AC-HND-038 · G20（未执行） |
+| HND-039 | [31](../modules/31_DEPLOYMENT.md) | PK04 | M1 | AC-HND-039（未执行） |
+| HND-040 | [32](../modules/32_MVP.md) | PK00 | M0 | AC-HND-040（未执行） |
+| HND-041 | [29](../modules/29_DATA_API.md) | PK01 | M0 | AC-HND-041（未执行） |
+| HND-042 | [29](../modules/29_DATA_API.md) | PK01 | M0 | AC-HND-042（未执行） |
+| SPEC-M001 | [01](../modules/01_CONSTITUTION.md) | PK00 | M0 | AC-SPEC-M001（未执行） |
+| SPEC-M002 | [02](../modules/02_KERNEL.md) | PK04 | M1 | AC-SPEC-M002（未执行） |
+| SPEC-M003 | [03](../modules/03_ORGANIZATION.md) | PK10 | M2 | AC-SPEC-M003（未执行） |
+| SPEC-M004 | [04](../modules/04_TASK_PROTOCOL.md) | PK05 | M1 | AC-SPEC-M004（未执行） |
+| SPEC-M005 | [05](../modules/05_AGENT_RUNTIME.md) | PK08 | M1 | AC-SPEC-M005（未执行） |
+| SPEC-M006 | [06](../modules/06_HR_COMPILER.md) | PK11 | M4 | AC-SPEC-M006（未执行） |
+| SPEC-M007 | [07](../modules/07_SCHEDULER.md) | PK08 | M1 | AC-SPEC-M007（未执行） |
+| SPEC-M008 | [08](../modules/08_WEIGHTED_INTELLIGENCE.md) | PK08 | M1 | AC-SPEC-M008（未执行） |
+| SPEC-M009 | [09](../modules/09_INTELLIGENCE_RESOURCES.md) | PK06 | M1 | AC-SPEC-M009（未执行） |
+| SPEC-M010 | [10](../modules/10_MODEL_GATEWAY.md) | PK07 | M1 | AC-SPEC-M010（未执行） |
+| SPEC-M011 | [11](../modules/11_CONTEXT.md) | PK08 | M1 | AC-SPEC-M011（未执行） |
+| SPEC-M012 | [12](../modules/12_MEMORY.md) | PK12 | M3 | AC-SPEC-M012（未执行） |
+| SPEC-M013 | [13](../modules/13_HYBRID_RAG.md) | PK12 | M3 | AC-SPEC-M013（未执行） |
+| SPEC-M014 | [14](../modules/14_EXECUTION_RAG.md) | PK14 | M3 | AC-SPEC-M014（未执行） |
+| SPEC-M015 | [15](../modules/15_MCP_GATEWAY.md) | PK07 | M1 | AC-SPEC-M015（未执行） |
+| SPEC-M016 | [16](../modules/16_RUNTIME_ADAPTERS.md) | PK13 | M4 | AC-SPEC-M016（未执行） |
+| SPEC-M017 | [17](../modules/17_ACTION_WORKFLOW.md) | PK07 | M1 | AC-SPEC-M017（未执行） |
+| SPEC-M018 | [18](../modules/18_SKILL_CAPABILITY.md) | PK12 | M3 | AC-SPEC-M018（未执行） |
+| SPEC-M019 | [19](../modules/19_ARTIFACTS.md) | PK07 | M1 | AC-SPEC-M019（未执行） |
+| SPEC-M020 | [20](../modules/20_EVOLUTION.md) | PK14 | M3 | AC-SPEC-M020（未执行） |
+| SPEC-M021 | [21](../modules/21_ECONOMICS.md) | PK06 | M1 | AC-SPEC-M021（未执行） |
+| SPEC-M022 | [22](../modules/22_BUSINESS.md) | PK15 | M4 | AC-SPEC-M022（未执行） |
+| SPEC-M023 | [23](../modules/23_SECURITY.md) | PK04 | M1 | AC-SPEC-M023（未执行） |
+| SPEC-M024 | [24](../modules/24_RELIABILITY.md) | PK09 | M1 | AC-SPEC-M024（未执行） |
+| SPEC-M025 | [25](../modules/25_EVALUATION.md) | PK03 | M0 | AC-SPEC-M025（未执行） |
+| SPEC-M026 | [26](../modules/26_REPLAY.md) | PK17 | LATER | AC-SPEC-M026（未执行） |
+| SPEC-M027 | [27](../modules/27_FOUNDER_CONSOLE.md) | PK15 | M4 | AC-SPEC-M027（未执行） |
+| SPEC-M028 | [28](../modules/28_OBSERVABILITY.md) | PK09 | M1 | AC-SPEC-M028（未执行） |
+| SPEC-M029 | [29](../modules/29_DATA_API.md) | PK01 | M0 | AC-SPEC-M029（未执行） |
+| SPEC-M030 | [30](../modules/30_PLUGINS_BOOTSTRAP.md) | PK17 | LATER | AC-SPEC-M030（未执行） |
+| SPEC-M031 | [31](../modules/31_DEPLOYMENT.md) | PK04 | M1 | AC-SPEC-M031（未执行） |
+| SPEC-M032 | [32](../modules/32_MVP.md) | PK14 | M3 | AC-SPEC-M032 · G17/G18/G19/G20（未执行） |
+| WGT-001 | [08](../modules/08_WEIGHTED_INTELLIGENCE.md) | PK08 | M1 | AC-WGT-001（未执行） |
+| WGT-002 | [10](../modules/10_MODEL_GATEWAY.md) | PK08 | M1 | AC-WGT-002（未执行） |
+| WGT-003 | [08](../modules/08_WEIGHTED_INTELLIGENCE.md) | PK08 | M1 | AC-WGT-003（未执行） |
+| WGT-004 | [07](../modules/07_SCHEDULER.md) | PK08 | M1 | AC-WGT-004（未执行） |
+| WGT-005 | [10](../modules/10_MODEL_GATEWAY.md) | PK08 | M1 | AC-WGT-005（未执行） |
+| WGT-006 | [07](../modules/07_SCHEDULER.md) | PK08 | M1 | AC-WGT-006（未执行） |
+| WGT-007 | [08](../modules/08_WEIGHTED_INTELLIGENCE.md) | PK08 | M1 | AC-WGT-007（未执行） |
+| WGT-008 | [33](../modules/33_ORGANIZATION_OPERATIONS.md) | PK15 | M4 | AC-WGT-008（未执行） |
+| WGT-009 | [14](../modules/14_EXECUTION_RAG.md) | PK14 | M3 | AC-WGT-009（未执行） |
+| WGT-010 | [25](../modules/25_EVALUATION.md) | PK12 | M3 | AC-WGT-010（未执行） |
+| WGT-011 | [25](../modules/25_EVALUATION.md) | PK14 | M3 | AC-WGT-011（未执行） |
+| WGT-012 | [14](../modules/14_EXECUTION_RAG.md) | PK17 | LATER | AC-WGT-012（未执行） |
+| REV-001 | [04](../modules/04_TASK_PROTOCOL.md) | PK08 | M1 | AC-REV-001（未执行） |
+| REV-002 | [21](../modules/21_ECONOMICS.md) | PK06 | M1 | AC-REV-002（未执行） |
+| REV-003 | [21](../modules/21_ECONOMICS.md) | PK06 | M1 | AC-REV-003（未执行） |
+| REV-004 | [29](../modules/29_DATA_API.md) | PK01 | M0 | AC-REV-004（未执行） |
+| REV-005 | [23](../modules/23_SECURITY.md) | PK02 | M0 | AC-REV-005（未执行） |
+| REV-006 | [33](../modules/33_ORGANIZATION_OPERATIONS.md) | PK15 | M4 | AC-REV-006（未执行） |
+| REV-007 | [33](../modules/33_ORGANIZATION_OPERATIONS.md) | PK15 | M4 | AC-REV-007（未执行） |
+| REV-008 | [33](../modules/33_ORGANIZATION_OPERATIONS.md) | PK15 | M4 | AC-REV-008（未执行） |
+| REV-009 | [33](../modules/33_ORGANIZATION_OPERATIONS.md) | PK15 | M4 | AC-REV-009（未执行） |
+| REV-010 | [34](../modules/34_EVOLUTION_SUPPLY_CHAIN.md) | PK13 | M4 | AC-REV-010（未执行） |
+| REV-011 | [34](../modules/34_EVOLUTION_SUPPLY_CHAIN.md) | PK14 | M3 | AC-REV-011 · G18（未执行） |
+| REV-012 | [34](../modules/34_EVOLUTION_SUPPLY_CHAIN.md) | PK14 | M3 | AC-REV-012（未执行） |
+| REV-013 | [33](../modules/33_ORGANIZATION_OPERATIONS.md) | PK15 | M4 | AC-REV-013（未执行） |
+| REV-014 | [11](../modules/11_CONTEXT.md) | PK12 | M3 | AC-REV-014（未执行） |
+| REV-015 | [34](../modules/34_EVOLUTION_SUPPLY_CHAIN.md) | PK17 | LATER | AC-REV-015（未执行） |
+| REV-016 | [34](../modules/34_EVOLUTION_SUPPLY_CHAIN.md) | PK17 | LATER | AC-REV-016（未执行） |
+| ENG-001 | [07](../modules/07_SCHEDULER.md) | PK05 | M1 | AC-ENG-001（未执行） |
+| ENG-002 | [23](../modules/23_SECURITY.md) | PK04 | M1 | AC-ENG-002（未执行） |
+| ENG-003 | [30](../modules/30_PLUGINS_BOOTSTRAP.md) | PK04 | M1 | AC-ENG-003（未执行） |
+| ENG-004 | [17](../modules/17_ACTION_WORKFLOW.md) | PK07 | M1 | AC-ENG-004 · G08/G09/G10/G11（未执行） |
+| ENG-005 | [21](../modules/21_ECONOMICS.md) | PK06 | M1 | AC-ENG-005 · G06/G07/G13（未执行） |
+| ENG-006 | [08](../modules/08_WEIGHTED_INTELLIGENCE.md) | PK08 | M1 | AC-ENG-006（未执行） |
+| ENG-007 | [29](../modules/29_DATA_API.md) | PK01 | M0 | AC-ENG-007（未执行） |
+| ENG-008 | [32](../modules/32_MVP.md) | PK01 | M0 | AC-ENG-008（未执行） |
+| ENG-009 | [04](../modules/04_TASK_PROTOCOL.md) | PK10 | M2 | AC-ENG-009（未执行） |
+| ENG-010 | [15](../modules/15_MCP_GATEWAY.md) | PK14 | M3 | AC-ENG-010（未执行） |
+| ENG-011 | [09](../modules/09_INTELLIGENCE_RESOURCES.md) | PK14 | M3 | AC-ENG-011（未执行） |
+| ENG-012 | [33](../modules/33_ORGANIZATION_OPERATIONS.md) | PK10 | M2 | AC-ENG-012（未执行） |
+| ENG-013 | [33](../modules/33_ORGANIZATION_OPERATIONS.md) | PK15 | M4 | AC-ENG-013（未执行） |
+| ENG-014 | [34](../modules/34_EVOLUTION_SUPPLY_CHAIN.md) | PK13 | M4 | AC-ENG-014（未执行） |
+| FND-001 | [33](../modules/33_ORGANIZATION_OPERATIONS.md) | PK10 | M2 | AC-FND-001（未执行） |
+| FND-002 | [04](../modules/04_TASK_PROTOCOL.md) | PK10 | M2 | AC-FND-002（未执行） |
+| FND-003 | [32](../modules/32_MVP.md) | PK14 | M3 | AC-FND-003 · G19/G20（未执行） |
+| FND-004 | [27](../modules/27_FOUNDER_CONSOLE.md) | PK09 | M1 | AC-FND-004（未执行） |
+| FND-005 | [20](../modules/20_EVOLUTION.md) | PK12 | M3 | AC-FND-005 · G19（未执行） |
+| FND-006 | [12](../modules/12_MEMORY.md) | PK12 | M3 | AC-FND-006（未执行） |
+| FND-007 | [34](../modules/34_EVOLUTION_SUPPLY_CHAIN.md) | PK14 | M3 | AC-FND-007 · G18（未执行） |
