@@ -53,6 +53,14 @@ FOUNDER_DEFAULT_PERMISSIONS: tuple[str, ...] = (
     "task.redirect",
     "task.transfer",
     "manifest.compile",
+    "procurement.search",
+    "procurement.approve",
+    "mcp.invoke",
+    "evolution.record",
+    "evolution.approve",
+    "comparison.admin",
+    "console.read",
+    "console.admin",
 )
 
 

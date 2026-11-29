@@ -240,12 +240,19 @@ def install_preset_v1_organizations(
     )
     media_pid, media_tok = create_principal_with_token(
         pool, auth, org_id=media_org, kind="agent",
-        permissions=["step.claim", "task.submit", "org.route", "action.prepare", "action.commit", "artifact.seal", "artifact.register", "artifact.read", "read.basic"],
+        permissions=[
+            "step.claim", "task.submit", "org.route", "action.prepare", "action.commit",
+            "artifact.seal", "artifact.register", "artifact.read", "mcp.invoke",
+            "evolution.record", "read.basic",
+        ],
         label="preset-media-agent",
     )
     proc_pid, proc_tok = create_principal_with_token(
         pool, auth, org_id=proc_org, kind="agent",
-        permissions=["step.claim", "task.submit", "artifact.seal", "artifact.register", "artifact.read", "read.basic"],
+        permissions=[
+            "step.claim", "task.submit", "artifact.seal", "artifact.register", "artifact.read",
+            "procurement.search", "read.basic",
+        ],
         label="preset-procurement-agent",
     )
     verifier_pid, verifier_tok = create_principal_with_token(

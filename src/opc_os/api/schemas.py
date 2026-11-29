@@ -278,3 +278,97 @@ class CancelSharedServiceSchema(StrictModel):
     requesting_task_id: uuid.UUID
     request_key: str = Field(min_length=1)
     reason: str = Field(default="consumer exited", min_length=1)
+
+
+# --- M3 (PK12 + PK14) Evolution, Procurement, Comparison & Console Schemas ---
+class ThresholdConfigSchema(StrictModel):
+    min_samples: int = Field(ge=1)
+    improve_threshold_bps: int = Field(ge=1)
+    degrade_threshold_bps: int = Field(ge=1)
+    observation_window_days: int = Field(ge=1)
+    level2_experiment_ratio_bps: int = Field(default=2000, ge=1, le=5000)
+    baseline_freeze_auto: bool = False
+    reason: str = Field(default="founder threshold configuration", min_length=1)
+
+
+class RecordExperienceSchema(StrictModel):
+    claim: str = Field(min_length=1)
+    scope: dict[str, Any] = Field(default_factory=dict)
+    adjustment_level: int = Field(ge=1, le=3)
+    evidence_refs: dict[str, Any] = Field(default_factory=dict)
+    sample_count: int = Field(ge=0)
+    baseline_metric_bps: int = 0
+    observed_metric_bps: int = 0
+    delta_bps: int = 0
+
+
+class EvaluateExperienceSchema(StrictModel):
+    new_sample_count: int = Field(ge=0)
+    baseline_metric_bps: int = 0
+    observed_metric_bps: int = 0
+    delta_bps: int = 0
+    evidence_update: dict[str, Any] = Field(default_factory=dict)
+
+
+class ProposeAdjustmentSchema(StrictModel):
+    level: int = Field(ge=1, le=4)
+    category: str = Field(min_length=1)
+    title: str = Field(min_length=1)
+    target_scope: dict[str, Any] = Field(default_factory=dict)
+    week_key: str = Field(min_length=1)
+    experience_id: uuid.UUID | None = None
+    is_exploration: bool = False
+    traffic_ratio_bps: int | None = None
+    hypothesis: str = ""
+    data_evidence: dict[str, Any] | None = None
+
+
+class DecideAdjustmentSchema(StrictModel):
+    approve: bool
+    reason: str = Field(min_length=1)
+
+
+class ApproveMcpSchema(StrictModel):
+    trials: int = Field(ge=1)
+    passes: int = Field(ge=0)
+    exception_coverage: bool
+    scope_ref: str = Field(min_length=1)
+    expires_at: datetime.datetime
+    reason: str = Field(min_length=1)
+    grantee_principal_id: uuid.UUID | None = None
+
+
+class QuarantineMcpSchema(StrictModel):
+    capability_ref: str = Field(min_length=1)
+    bad_version: str = Field(min_length=1)
+    reason: str = Field(min_length=1)
+
+
+class CreateStudySchema(StrictModel):
+    name: str = Field(min_length=1)
+    account_ref: str = Field(min_length=1)
+    deliverable_category: str = Field(min_length=1)
+    quality_rubric_version: str = Field(min_length=1)
+    min_weekly_deliverables: int = Field(ge=1)
+    max_relative_delta_bps: int = Field(ge=0, lt=10000)
+    min_weeks_per_phase: int = Field(default=2, ge=2)
+    cost_unit: str = "micro-USD"
+    weekly_founder_minutes_cap: int = Field(default=60, ge=1)
+    minutes_method_ref: str = "console_timer:v1"
+
+
+class RecordWeekSchema(StrictModel):
+    phase: str = Field(pattern=r"^(BASELINE|CLOSED_LOOP)$")
+    week_key: str = Field(min_length=1)
+    week_index: int = Field(ge=1)
+    quality_rubric_version: str = Field(min_length=1)
+    attempts: int = Field(ge=0)
+    qualified_deliverables: int = Field(ge=0)
+    failed_count: int = Field(default=0, ge=0)
+    unknown_count: int = Field(default=0, ge=0)
+    allocated_cost_micro: int = Field(default=0, ge=0)
+    unallocated_cost_micro: int = Field(default=0, ge=0)
+    founder_minutes: int = Field(ge=0)
+    business_metrics: dict[str, Any] | None = None
+    evidence_ref: str = "ev:weekly-ledger"
+    is_complete_week: bool = True

@@ -6,7 +6,7 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 
 from opc_os.actions.protocol import approve_action, commit_action, prepare_action
 from opc_os.actions.reconciler import reconcile_action
@@ -14,12 +14,16 @@ from opc_os.api.schemas import (
     AcceptTransferSchema,
     AllocateUsageSchema,
     ApproveActionSchema,
+    ApproveMcpSchema,
     BootstrapRequestSchema,
     CancelSharedServiceSchema,
     CheckpointSchema,
     ClaimStepSchema,
     CommitActionSchema,
+    CreateStudySchema,
     CreateTaskSchema,
+    DecideAdjustmentSchema,
+    EvaluateExperienceSchema,
     FinalizeReservationSchema,
     HeartbeatSchema,
     InstallPresetOrgsSchema,
@@ -27,14 +31,19 @@ from opc_os.api.schemas import (
     OpenSubscriptionSchema,
     PrepareActionSchema,
     PricingRegisterSchema,
+    ProposeAdjustmentSchema,
     ProposeTransferSchema,
+    QuarantineMcpSchema,
     ReconcileActionSchema,
+    RecordExperienceSchema,
+    RecordWeekSchema,
     RedirectTaskSchema,
     RegisterArtifactSchema,
     RejectTransferSchema,
     RouteOrgRequestSchema,
     SettleUsageSchema,
     StopCompanySchema,
+    ThresholdConfigSchema,
 )
 from opc_os.artifacts.registry import register_artifact
 from opc_os.artifacts.staging import StagingStore
@@ -45,8 +54,19 @@ from opc_os.billing.ledger import allocate_usage, finalize_reservation, settle_u
 from opc_os.billing.pricing import register_model_price, sync_prices_from_openai_models
 from opc_os.canonical import parse_strict_json
 from opc_os.config import Settings, get_settings
+from opc_os.console.comparison import create_comparison_study, evaluate_comparison_study, record_comparison_week
+from opc_os.console.service import acknowledge_notification, get_console_overview, get_weekly_digest
+from opc_os.console.ui import FOUNDER_CONSOLE_HTML
 from opc_os.db.pool import DbPoolManager
 from opc_os.errors import OpcError
+from opc_os.evolution.experience import (
+    configure_thresholds,
+    decide_adjustment,
+    evaluate_and_update_experience,
+    propose_or_apply_adjustment,
+    record_experience,
+    trace_delivery_experiences,
+)
 from opc_os.gateways.sandbox import AdapterProbeSuite
 from opc_os.kernel.events import open_subscription, read_baseline, read_event_stream, read_result
 from opc_os.kernel.leases import checkpoint_run, claim_step, heartbeat_step
@@ -56,6 +76,7 @@ from opc_os.org.control import accept_transfer, propose_transfer, redirect_task_
 from opc_os.org.routing import route_org_request
 from opc_os.org.shared_service import cancel_shared_subscription, match_or_create_shared_service
 from opc_os.org.tree import install_preset_v1_organizations
+from opc_os.procurement.mcp_supply_chain import founder_approve_and_activate_mcp, quarantine_and_recover_bad_mcp
 
 
 def create_app(
@@ -472,5 +493,179 @@ def create_app(
             request_key=body.request_key,
             reason=body.reason,
         )
+
+    # --- M3 (PK12 + PK14) Evolution, Procurement, Comparison & Founder Console Endpoints ---
+    @app.get("/console", response_class=HTMLResponse)
+    def founder_console_ui() -> HTMLResponse:
+        return HTMLResponse(content=FOUNDER_CONSOLE_HTML)
+
+    @app.get("/v1/console/overview")
+    def api_console_overview(auth: AuthContext = Depends(get_auth)) -> dict[str, Any]:
+        return get_console_overview(db_pool, auth)
+
+    @app.get("/v1/console/weekly-digest")
+    def api_console_weekly_digest(
+        week_key: str = Query(..., min_length=1),
+        auth: AuthContext = Depends(get_auth),
+    ) -> dict[str, Any]:
+        return get_weekly_digest(db_pool, auth, week_key=week_key)
+
+    @app.post("/v1/console/notifications/{notification_id}:ack")
+    def api_ack_notification(
+        notification_id: uuid.UUID,
+        auth: AuthContext = Depends(get_auth),
+    ) -> dict[str, Any]:
+        return acknowledge_notification(db_pool, auth, notification_id=notification_id)
+
+    @app.post("/v1/evolution/thresholds")
+    def api_configure_thresholds(
+        body: ThresholdConfigSchema,
+        auth: AuthContext = Depends(get_auth),
+    ) -> dict[str, Any]:
+        return configure_thresholds(
+            db_pool, auth,
+            min_samples=body.min_samples,
+            improve_threshold_bps=body.improve_threshold_bps,
+            degrade_threshold_bps=body.degrade_threshold_bps,
+            observation_window_days=body.observation_window_days,
+            level2_experiment_ratio_bps=body.level2_experiment_ratio_bps,
+            baseline_freeze_auto=body.baseline_freeze_auto,
+            reason=body.reason,
+        )
+
+    @app.post("/v1/evolution/experiences")
+    def api_record_experience(
+        body: RecordExperienceSchema,
+        auth: AuthContext = Depends(get_auth),
+    ) -> dict[str, Any]:
+        return record_experience(
+            db_pool, auth,
+            claim=body.claim, scope=body.scope, adjustment_level=body.adjustment_level,
+            evidence_refs=body.evidence_refs, sample_count=body.sample_count,
+            baseline_metric_bps=body.baseline_metric_bps,
+            observed_metric_bps=body.observed_metric_bps,
+            delta_bps=body.delta_bps,
+        )
+
+    @app.post("/v1/evolution/experiences/{experience_id}:evaluate")
+    def api_evaluate_experience(
+        experience_id: uuid.UUID,
+        body: EvaluateExperienceSchema,
+        auth: AuthContext = Depends(get_auth),
+    ) -> dict[str, Any]:
+        return evaluate_and_update_experience(
+            db_pool, auth,
+            experience_id=experience_id,
+            new_sample_count=body.new_sample_count,
+            baseline_metric_bps=body.baseline_metric_bps,
+            observed_metric_bps=body.observed_metric_bps,
+            delta_bps=body.delta_bps,
+            evidence_update=body.evidence_update,
+        )
+
+    @app.get("/v1/evolution/experiences/trace")
+    def api_trace_experiences(
+        artifact_id: uuid.UUID | None = Query(default=None),
+        task_id: uuid.UUID | None = Query(default=None),
+        auth: AuthContext = Depends(get_auth),
+    ) -> list[dict[str, Any]]:
+        return trace_delivery_experiences(db_pool, auth, artifact_id=artifact_id, task_id=task_id)
+
+    @app.post("/v1/evolution/adjustments")
+    def api_propose_adjustment(
+        body: ProposeAdjustmentSchema,
+        auth: AuthContext = Depends(get_auth),
+    ) -> dict[str, Any]:
+        return propose_or_apply_adjustment(
+            db_pool, auth,
+            level=body.level, category=body.category, title=body.title,
+            target_scope=body.target_scope, week_key=body.week_key,
+            experience_id=body.experience_id, is_exploration=body.is_exploration,
+            traffic_ratio_bps=body.traffic_ratio_bps, hypothesis=body.hypothesis,
+            data_evidence=body.data_evidence,
+        )
+
+    @app.post("/v1/evolution/adjustments/{proposal_id}:decide")
+    def api_decide_adjustment(
+        proposal_id: uuid.UUID,
+        body: DecideAdjustmentSchema,
+        auth: AuthContext = Depends(get_auth),
+    ) -> dict[str, Any]:
+        return decide_adjustment(
+            db_pool, auth,
+            proposal_id=proposal_id, approve=body.approve, reason=body.reason,
+        )
+
+    @app.post("/v1/procurement/{procurement_id}:approve")
+    def api_approve_mcp(
+        procurement_id: uuid.UUID,
+        body: ApproveMcpSchema,
+        auth: AuthContext = Depends(get_auth),
+    ) -> dict[str, Any]:
+        return founder_approve_and_activate_mcp(
+            db_pool, auth,
+            procurement_id=procurement_id,
+            trials=body.trials, passes=body.passes,
+            exception_coverage=body.exception_coverage,
+            scope_ref=body.scope_ref, expires_at=body.expires_at,
+            reason=body.reason, grantee_principal_id=body.grantee_principal_id,
+        )
+
+    @app.post("/v1/procurement/mcp:quarantine")
+    def api_quarantine_mcp(
+        body: QuarantineMcpSchema,
+        auth: AuthContext = Depends(get_auth),
+    ) -> dict[str, Any]:
+        return quarantine_and_recover_bad_mcp(
+            db_pool, auth,
+            capability_ref=body.capability_ref,
+            bad_version=body.bad_version,
+            reason=body.reason,
+        )
+
+    @app.post("/v1/comparison/studies")
+    def api_create_study(
+        body: CreateStudySchema,
+        auth: AuthContext = Depends(get_auth),
+    ) -> dict[str, Any]:
+        return create_comparison_study(
+            db_pool, auth,
+            name=body.name, account_ref=body.account_ref,
+            deliverable_category=body.deliverable_category,
+            quality_rubric_version=body.quality_rubric_version,
+            min_weekly_deliverables=body.min_weekly_deliverables,
+            max_relative_delta_bps=body.max_relative_delta_bps,
+            min_weeks_per_phase=body.min_weeks_per_phase,
+            cost_unit=body.cost_unit,
+            weekly_founder_minutes_cap=body.weekly_founder_minutes_cap,
+            minutes_method_ref=body.minutes_method_ref,
+        )
+
+    @app.post("/v1/comparison/studies/{study_id}/weeks")
+    def api_record_week(
+        study_id: uuid.UUID,
+        body: RecordWeekSchema,
+        auth: AuthContext = Depends(get_auth),
+    ) -> dict[str, Any]:
+        return record_comparison_week(
+            db_pool, auth,
+            study_id=study_id, phase=body.phase, week_key=body.week_key,
+            week_index=body.week_index, quality_rubric_version=body.quality_rubric_version,
+            attempts=body.attempts, qualified_deliverables=body.qualified_deliverables,
+            failed_count=body.failed_count, unknown_count=body.unknown_count,
+            allocated_cost_micro=body.allocated_cost_micro,
+            unallocated_cost_micro=body.unallocated_cost_micro,
+            founder_minutes=body.founder_minutes,
+            business_metrics=body.business_metrics,
+            evidence_ref=body.evidence_ref,
+            is_complete_week=body.is_complete_week,
+        )
+
+    @app.get("/v1/comparison/studies/{study_id}:evaluate")
+    def api_evaluate_study(
+        study_id: uuid.UUID,
+        auth: AuthContext = Depends(get_auth),
+    ) -> dict[str, Any]:
+        return evaluate_comparison_study(db_pool, auth, study_id=study_id)
 
     return app
