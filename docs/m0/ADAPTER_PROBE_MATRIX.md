@@ -17,4 +17,9 @@ Verified by `tests/m0/test_g03_adapter_probes.py` and live G03 probe on `2026-11
   - `completion`: `$10.00 / 1M tokens` (`10_000_000 micro-USD / 1M`)
   - `input_cache_read`: `$0.10 / 1M tokens` (`100_000 micro-USD / 1M`)
   - `input_cache_write`: `$2.50 / 1M tokens` (`2_500_000 micro-USD / 1M`)
-- **Available Distinct Verifier Models on Same Gateway (for M33 Independence):** e.g. `auto/claude-sonnet-5-5` (`codekey`), `auto/claude-haiku-5-5` (`codekey`), `agy-cli/gemini-3.8-flash` (`agy-cli`).
+- **GPT Series Tier Roster Live-Probed (`HTTP 200 OK`, 2026-11-29):**
+  - **T1 (`codex/gpt-6-luna`)**: 1762 ms · `$0.10 / $0.50 / $0.01` per 1M tokens
+  - **T2 (`codex/gpt-6.1-terra`)**: 1947 ms · `$1.00 / $5.00 / $0.05` per 1M tokens
+  - **T3 Default Executor (`codex/gpt-6.2-sol`)**: 1115 ms · `$2.00 / $10.00 / $0.10` per 1M tokens
+  - **M33 Independent Verifier (`codex/gpt-6.1-sol`)**: 1272 ms · `$2.00 / $10.00 / $0.10` per 1M tokens (distinct principal & distinct model from `codex/gpt-6.2-sol`)
+  - **T4–T5 High-Complexity (`codex/gpt-6.2-astra`)**: 2044 ms · `$8.00 / $40.00 / $0.40` per 1M tokens

@@ -21,7 +21,22 @@ class Settings(BaseSettings):
     default_currency_unit: str = "micro-USD"
     openai_base_url: str = "https://api.openai.com/v1"
     openai_api_key: str = ""
-    openai_model: str = "gpt-5-mini"
+    openai_model: str = "codex/gpt-6.2-sol"
+    openai_model_t1: str = "codex/gpt-6-luna"
+    openai_model_t2: str = "codex/gpt-6.1-terra"
+    openai_model_t3: str = "codex/gpt-6.2-sol"
+    openai_model_verifier: str = "codex/gpt-6.1-sol"
+    openai_model_t5: str = "codex/gpt-6.2-astra"
+
+    @property
+    def configured_model_tiers(self) -> dict[str, str]:
+        return {
+            "T1": self.openai_model_t1,
+            "T2": self.openai_model_t2,
+            "T3": self.openai_model_t3,
+            "VERIFIER": self.openai_model_verifier,
+            "T5": self.openai_model_t5,
+        }
 
 
 def get_settings() -> Settings:

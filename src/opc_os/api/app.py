@@ -34,7 +34,7 @@ from opc_os.attention.tracker import get_weekly_attention_summary
 from opc_os.auth.bootstrap import bootstrap_company
 from opc_os.auth.service import AuthContext, assert_company_match, authenticate_bearer
 from opc_os.billing.ledger import allocate_usage, finalize_reservation, settle_usage
-from opc_os.billing.pricing import register_model_price
+from opc_os.billing.pricing import register_model_price, sync_prices_from_openai_models
 from opc_os.canonical import parse_strict_json
 from opc_os.config import Settings, get_settings
 from opc_os.db.pool import DbPoolManager
@@ -141,6 +141,19 @@ def create_app(
             source_ref=body.source_ref,
         )
         return {"price_id": str(pid), "provider": body.provider, "model_name": body.model_name, "price_version": body.price_version}
+
+    @app.post("/v1/admin/pricing:sync")
+    def admin_sync_pricing(auth: AuthContext = Depends(get_auth)) -> dict[str, Any]:
+        target_models = set(cfg.configured_model_tiers.values()) | {cfg.openai_model}
+        synced = sync_prices_from_openai_models(
+            db_pool,
+            auth,
+            base_url=cfg.openai_base_url,
+            api_key=cfg.openai_api_key,
+            provider="openai",
+            model_ids=target_models,
+        )
+        return {"synced": synced, "configured_tiers": cfg.configured_model_tiers}
 
     @app.get("/v1/admin/attention/weekly")
     def admin_weekly_attention(auth: AuthContext = Depends(get_auth)) -> dict[str, Any]:
