@@ -6,7 +6,7 @@ import pathlib
 import psycopg
 import pytest
 
-from opc_os.db.migrator import apply_migrations, reset_opc_schema, verify_migrations
+from opc_os.db.migrator import apply_migrations, list_migration_files, reset_opc_schema, verify_migrations
 from tests.conftest import MIGRATIONS_DIR, SPEC_DIR, create_temp_database, drop_temp_database, make_dsn
 
 SPEC_SQL_FIXTURES = [
@@ -23,8 +23,10 @@ SPEC_SQL_FIXTURES = [
 
 def test_g01_apply_idempotent_and_reset_reapply(empty_db: tuple[str, str]) -> None:
     _, admin_dsn = empty_db
+    expected_count = len(list_migration_files(MIGRATIONS_DIR))
+    assert expected_count >= 7
     first = apply_migrations(admin_dsn, MIGRATIONS_DIR)
-    assert len(first) == 5
+    assert len(first) == expected_count
 
     # Re-running is idempotent and applies 0 new migrations
     second = apply_migrations(admin_dsn, MIGRATIONS_DIR)
@@ -32,9 +34,9 @@ def test_g01_apply_idempotent_and_reset_reapply(empty_db: tuple[str, str]) -> No
 
     # Verify table counts and checksums
     report = verify_migrations(admin_dsn, MIGRATIONS_DIR)
-    assert report["applied_count"] == 5
+    assert report["applied_count"] == expected_count
     assert report["checksum_mismatches"] == []
-    assert report["opc_table_count"] >= 55
+    assert report["opc_table_count"] >= 65
 
     # Clean rollback / reset leaves zero half-tables, and re-apply succeeds identically
     reset_opc_schema(admin_dsn)
@@ -45,7 +47,7 @@ def test_g01_apply_idempotent_and_reset_reapply(empty_db: tuple[str, str]) -> No
     assert exists is False
 
     reapplied = apply_migrations(admin_dsn, MIGRATIONS_DIR)
-    assert len(reapplied) == 5
+    assert len(reapplied) == expected_count
 
 
 @pytest.mark.parametrize("fixture_name", SPEC_SQL_FIXTURES)

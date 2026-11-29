@@ -220,3 +220,61 @@ class PricingRegisterSchema(StrictModel):
     cached_input_per_million_micro: int = Field(default=0, ge=0)
     reasoning_per_million_micro: int = Field(default=0, ge=0)
     source_ref: str = "official-pricing"
+
+
+# --- M2 (PK10) Organization, Routing, Control & Shared Service Schemas ---
+class InstallPresetOrgsSchema(StrictModel):
+    root_org_id: uuid.UUID
+    budget_account_id: uuid.UUID
+
+
+class RouteOrgRequestSchema(StrictModel):
+    requesting_task_id: uuid.UUID
+    request_key: str = Field(min_length=1)
+    source_org_id: uuid.UUID
+    target_service_id: str = Field(min_length=1)
+    dependency_kind: str = Field(pattern=r"^(REQUIRED|OPTIONAL)$")
+    return_to_principal_id: uuid.UUID
+    payload: dict[str, Any] | None = None
+    max_hops: int = Field(default=8, ge=1, le=32)
+
+
+class RedirectTaskSchema(StrictModel):
+    expected_old_version: int = Field(ge=0)
+    new_goal_ref: str = Field(min_length=1)
+    new_plan_ref: str = Field(min_length=1)
+    new_contract_ref: str = Field(min_length=1)
+    reason: str = Field(min_length=1)
+    reusable_artifacts: list[str] | None = None
+
+
+class ProposeTransferSchema(StrictModel):
+    task_id: uuid.UUID
+    to_owner_id: uuid.UUID
+    expected_task_version: int = Field(ge=0)
+    commitments: list[dict[str, Any]] | None = None
+    unresolved_facts: list[str] | None = None
+    reason: str = Field(default="accountability handover", min_length=1)
+    expires_at: datetime.datetime
+
+
+class AcceptTransferSchema(StrictModel):
+    idempotency_key: str = Field(min_length=1)
+
+
+class RejectTransferSchema(StrictModel):
+    reason: str = Field(min_length=1)
+
+
+class MatchSharedServiceSchema(StrictModel):
+    requesting_task_id: uuid.UUID
+    request_key: str = Field(min_length=1)
+    work_manifest: dict[str, Any]
+    service_owner_id: uuid.UUID
+    binding_ref: str = Field(min_length=1)
+
+
+class CancelSharedServiceSchema(StrictModel):
+    requesting_task_id: uuid.UUID
+    request_key: str = Field(min_length=1)
+    reason: str = Field(default="consumer exited", min_length=1)

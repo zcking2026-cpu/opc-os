@@ -269,6 +269,25 @@ def admit_run(
             raise OpcError("DATA_CONFLICT", "Task version mismatch", current_version=int(task["version"]))
         sm.validate("Task", task["status"], "ACTIVE", current_version=int(task["version"]))
 
+        # G17-04: Block admission while any REQUIRED cross-org service dependency is MISSING_SERVICE
+        unmet_req_svcs = guard.conn.execute(
+            """
+            SELECT count(*)
+            FROM opc.org_request
+            WHERE company_id = %s
+              AND requesting_task_id = %s
+              AND dependency_kind = 'REQUIRED'
+              AND status = 'MISSING_SERVICE'
+            """,
+            (guard.company_id, task_id),
+        ).fetchone()[0]
+        if int(unmet_req_svcs) > 0:
+            raise OpcError(
+                "DATA_CONFLICT",
+                "Cannot admit task with unsatisfied REQUIRED cross-org service dependency (MISSING_SERVICE)",
+                current_version=int(task["version"]),
+            )
+
         # Determine active round (0 if no rework rounds yet, else max(round_no))
         max_rework = guard.conn.execute(
             "SELECT MAX(round_no) FROM opc.task_rework_round WHERE company_id = %s AND task_id = %s",

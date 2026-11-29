@@ -11,20 +11,28 @@ from fastapi.responses import JSONResponse
 from opc_os.actions.protocol import approve_action, commit_action, prepare_action
 from opc_os.actions.reconciler import reconcile_action
 from opc_os.api.schemas import (
+    AcceptTransferSchema,
     AllocateUsageSchema,
     ApproveActionSchema,
     BootstrapRequestSchema,
+    CancelSharedServiceSchema,
     CheckpointSchema,
     ClaimStepSchema,
     CommitActionSchema,
     CreateTaskSchema,
     FinalizeReservationSchema,
     HeartbeatSchema,
+    InstallPresetOrgsSchema,
+    MatchSharedServiceSchema,
     OpenSubscriptionSchema,
     PrepareActionSchema,
     PricingRegisterSchema,
+    ProposeTransferSchema,
     ReconcileActionSchema,
+    RedirectTaskSchema,
     RegisterArtifactSchema,
+    RejectTransferSchema,
+    RouteOrgRequestSchema,
     SettleUsageSchema,
     StopCompanySchema,
 )
@@ -44,6 +52,10 @@ from opc_os.kernel.events import open_subscription, read_baseline, read_event_st
 from opc_os.kernel.leases import checkpoint_run, claim_step, heartbeat_step
 from opc_os.kernel.stop import stop_company
 from opc_os.kernel.tasks import create_task
+from opc_os.org.control import accept_transfer, propose_transfer, redirect_task_plan, reject_transfer
+from opc_os.org.routing import route_org_request
+from opc_os.org.shared_service import cancel_shared_subscription, match_or_create_shared_service
+from opc_os.org.tree import install_preset_v1_organizations
 
 
 def create_app(
@@ -340,5 +352,125 @@ def create_app(
         auth: AuthContext = Depends(get_auth),
     ) -> dict[str, Any]:
         return read_event_stream(db_pool, auth, cursor=cursor, limit=limit)
+
+    # --- M2 (PK10) Organization, Routing, Redirect/Transfer & Shared Service Endpoints ---
+    @app.post("/v1/orgs/install-preset")
+    def api_install_preset_orgs(
+        body: InstallPresetOrgsSchema,
+        auth: AuthContext = Depends(get_auth),
+    ) -> dict[str, Any]:
+        return install_preset_v1_organizations(
+            db_pool,
+            auth,
+            root_org_id=body.root_org_id,
+            budget_account_id=body.budget_account_id,
+        )
+
+    @app.post("/v1/orgs/requests")
+    def api_route_org_request(
+        body: RouteOrgRequestSchema,
+        auth: AuthContext = Depends(get_auth),
+    ) -> dict[str, Any]:
+        return route_org_request(
+            db_pool,
+            auth,
+            requesting_task_id=body.requesting_task_id,
+            request_key=body.request_key,
+            source_org_id=body.source_org_id,
+            target_service_id=body.target_service_id,
+            dependency_kind=body.dependency_kind,
+            return_to_principal_id=body.return_to_principal_id,
+            payload=body.payload,
+            max_hops=body.max_hops,
+        )
+
+    @app.post("/v1/tasks/{task_id}:redirect")
+    def api_redirect_task(
+        task_id: uuid.UUID,
+        body: RedirectTaskSchema,
+        auth: AuthContext = Depends(get_auth),
+    ) -> dict[str, Any]:
+        return redirect_task_plan(
+            db_pool,
+            auth,
+            old_task_id=task_id,
+            expected_old_version=body.expected_old_version,
+            new_goal_ref=body.new_goal_ref,
+            new_plan_ref=body.new_plan_ref,
+            new_contract_ref=body.new_contract_ref,
+            reason=body.reason,
+            reusable_artifacts=body.reusable_artifacts,
+        )
+
+    @app.post("/v1/transfers")
+    def api_propose_transfer(
+        body: ProposeTransferSchema,
+        auth: AuthContext = Depends(get_auth),
+    ) -> dict[str, Any]:
+        return propose_transfer(
+            db_pool,
+            auth,
+            task_id=body.task_id,
+            to_owner_id=body.to_owner_id,
+            expected_task_version=body.expected_task_version,
+            commitments=body.commitments,
+            unresolved_facts=body.unresolved_facts,
+            reason=body.reason,
+            expires_at=body.expires_at,
+        )
+
+    @app.post("/v1/transfers/{transfer_id}:accept")
+    def api_accept_transfer(
+        transfer_id: uuid.UUID,
+        body: AcceptTransferSchema,
+        auth: AuthContext = Depends(get_auth),
+    ) -> dict[str, Any]:
+        return accept_transfer(
+            db_pool,
+            auth,
+            transfer_id=transfer_id,
+            idempotency_key=body.idempotency_key,
+        )
+
+    @app.post("/v1/transfers/{transfer_id}:reject")
+    def api_reject_transfer(
+        transfer_id: uuid.UUID,
+        body: RejectTransferSchema,
+        auth: AuthContext = Depends(get_auth),
+    ) -> dict[str, Any]:
+        return reject_transfer(
+            db_pool,
+            auth,
+            transfer_id=transfer_id,
+            reason=body.reason,
+        )
+
+    @app.post("/v1/shared-services:match-or-create")
+    def api_match_shared_service(
+        body: MatchSharedServiceSchema,
+        auth: AuthContext = Depends(get_auth),
+    ) -> dict[str, Any]:
+        return match_or_create_shared_service(
+            db_pool,
+            auth,
+            requesting_task_id=body.requesting_task_id,
+            request_key=body.request_key,
+            work_manifest=body.work_manifest,
+            service_owner_id=body.service_owner_id,
+            binding_ref=body.binding_ref,
+        )
+
+    @app.post("/v1/shared-services:unsubscribe")
+    def api_cancel_shared_service(
+        body: CancelSharedServiceSchema,
+        auth: AuthContext = Depends(get_auth),
+    ) -> dict[str, Any]:
+        return cancel_shared_subscription(
+            db_pool,
+            auth,
+            requesting_task_id=body.requesting_task_id,
+            request_key=body.request_key,
+            reason=body.reason,
+        )
 
     return app

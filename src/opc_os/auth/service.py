@@ -47,6 +47,12 @@ FOUNDER_DEFAULT_PERMISSIONS: tuple[str, ...] = (
     "read.finance",
     "read.events",
     "attention.record",
+    "org.admin",
+    "org.route",
+    "service.register",
+    "task.redirect",
+    "task.transfer",
+    "manifest.compile",
 )
 
 
