@@ -31,15 +31,15 @@ REVOKE UPDATE ON TABLE opc.usage_allocation FROM opc_app_role;
 GRANT UPDATE (refunded_funded, refunded_overage) ON TABLE opc.usage_allocation TO opc_app_role;
 
 -- Immutable tables: INSERT + SELECT only
+-- Note: usage_entry and period_adjustment retain UPDATE privilege strictly so core billing
+-- triggers can execute SELECT ... FOR UPDATE; their BEFORE UPDATE triggers enforce immutability.
 REVOKE UPDATE ON TABLE
-  opc.usage_entry,
   opc.approval_revocation,
   opc.artifact_staging_manifest,
   opc.task_rework_round,
   opc.task_rework_scope_change,
   opc.run_successor,
   opc.lost_lease_decision,
-  opc.period_adjustment,
   opc.reservation_finalization,
   opc.subscription_baseline,
   opc.baseline_page,
