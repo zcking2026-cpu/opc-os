@@ -372,3 +372,94 @@ class RecordWeekSchema(StrictModel):
     business_metrics: dict[str, Any] | None = None
     evidence_ref: str = "ev:weekly-ledger"
     is_complete_week: bool = True
+
+
+# --- M4 (PK15 + PK16) Disaster Recovery, Commerce & Operational Governance Schemas ---
+class BackupManifestSchema(StrictModel):
+    backup_ref: str = Field(min_length=1)
+
+
+class DrRecoverSchema(StrictModel):
+    backup_manifest: dict[str, Any]
+    old_site_fenced: bool
+    old_site_fence_evidence: str | None = None
+    post_backup_action_receipts: list[dict[str, Any]] | None = None
+    post_backup_bills: list[dict[str, Any]] | None = None
+
+
+class CreateCommitmentSchema(StrictModel):
+    customer_ref: str = Field(min_length=1)
+    promised_scope: str = Field(min_length=1)
+    authority_ref: str = Field(min_length=1)
+    accountable_owner: uuid.UUID
+    org_id: uuid.UUID
+    deadline: datetime.datetime
+    grant_id: uuid.UUID | None = None
+    project_id: uuid.UUID | None = None
+    acceptance_criteria: dict[str, Any] | None = None
+    refund_policy: dict[str, Any] | None = None
+
+
+class HandoverCommitmentSchema(StrictModel):
+    new_owner_id: uuid.UUID
+    new_org_id: uuid.UUID
+    reason: str = Field(min_length=1)
+
+
+class RecordRevenueSchema(StrictModel):
+    customer_ref: str = Field(min_length=1)
+    provider_account: str = Field(min_length=1)
+    unit: str = "micro-USD"
+    amount_micro: int = Field(ge=1)
+    stage: str = Field(pattern=r"^(ESTIMATED|CONTRACTED|SETTLED|CASH_RECEIVED)$")
+    is_simulated: bool = False
+    commitment_id: uuid.UUID | None = None
+    payment_evidence_ref: str | None = None
+
+
+class AdvanceRevenueSchema(StrictModel):
+    new_stage: str = Field(pattern=r"^(CONTRACTED|SETTLED|CASH_RECEIVED)$")
+    payment_evidence_ref: str | None = None
+
+
+class RecordRefundSchema(StrictModel):
+    revenue_id: uuid.UUID
+    provider_account: str = Field(min_length=1)
+    refund_receipt_key: str = Field(min_length=1)
+    amount_micro: int = Field(ge=1)
+    reason: str = Field(min_length=1)
+    evidence_ref: str = Field(min_length=1)
+    action_id: uuid.UUID | None = None
+
+
+class CreateDecisionSchema(StrictModel):
+    title: str = Field(min_length=1)
+    goal_ref: str = Field(min_length=1)
+    options: list[str] = Field(min_length=2)
+    hard_constraints: list[str] = Field(default_factory=list)
+    deadline: datetime.datetime
+
+
+class SubmitInitiativeSchema(StrictModel):
+    mission_ref: str = Field(min_length=1)
+    trigger_kind: str = Field(pattern=r"^(schedule|market_signal|metric_drift|asset_expiry|repeat_failure)$")
+    dedup_key: str = Field(min_length=1)
+    derive_depth: int = Field(default=0, ge=0)
+    max_derive_depth: int = Field(default=2, ge=0)
+    estimated_cost_micro: int = Field(default=0, ge=0)
+    min_verification_plan: str = Field(min_length=1)
+    cooldown_minutes: int = Field(default=60, ge=1)
+    estimated_value_note: str = ""
+    evidence_refs: list[str] | None = None
+
+
+class CreateProjectSchema(StrictModel):
+    name: str = Field(min_length=1)
+    charter: str = Field(min_length=1)
+    org_id: uuid.UUID
+    budget_account_id: uuid.UUID | None = None
+    exit_criteria: dict[str, Any] | None = None
+
+
+class TransitionProjectSchema(StrictModel):
+    new_status: str = Field(pattern=r"^(APPROVED|ACTIVE|PAUSED|CLOSING|CLOSED)$")

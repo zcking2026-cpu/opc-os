@@ -198,10 +198,10 @@ def create_principal_with_token(
             )
         guard.conn.execute(
             """
-            INSERT INTO opc.auth_token (token_hash, company_id, principal_id, label, expires_at)
-            VALUES (%s, %s, %s, %s, %s)
+            INSERT INTO opc.auth_token (token_hash, company_id, principal_id, label, expires_at, issued_recovery_epoch)
+            VALUES (%s, %s, %s, %s, %s, %s)
             """,
-            (token_hash, guard.company_id, principal_id, label, expires_at),
+            (token_hash, guard.company_id, principal_id, label, expires_at, guard.state.recovery_epoch),
         )
         _ensure_scope_generation(guard.conn, guard.company_id, principal_id, "company")
         guard.record_audit(auth.principal_id, "principal.create", "ALLOW", f"principal:{principal_id}")

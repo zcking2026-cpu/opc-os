@@ -12,19 +12,26 @@ from opc_os.actions.protocol import approve_action, commit_action, prepare_actio
 from opc_os.actions.reconciler import reconcile_action
 from opc_os.api.schemas import (
     AcceptTransferSchema,
+    AdvanceRevenueSchema,
     AllocateUsageSchema,
     ApproveActionSchema,
     ApproveMcpSchema,
+    BackupManifestSchema,
     BootstrapRequestSchema,
     CancelSharedServiceSchema,
     CheckpointSchema,
     ClaimStepSchema,
     CommitActionSchema,
+    CreateCommitmentSchema,
+    CreateDecisionSchema,
+    CreateProjectSchema,
     CreateStudySchema,
     CreateTaskSchema,
     DecideAdjustmentSchema,
+    DrRecoverSchema,
     EvaluateExperienceSchema,
     FinalizeReservationSchema,
+    HandoverCommitmentSchema,
     HeartbeatSchema,
     InstallPresetOrgsSchema,
     MatchSharedServiceSchema,
@@ -36,6 +43,8 @@ from opc_os.api.schemas import (
     QuarantineMcpSchema,
     ReconcileActionSchema,
     RecordExperienceSchema,
+    RecordRefundSchema,
+    RecordRevenueSchema,
     RecordWeekSchema,
     RedirectTaskSchema,
     RegisterArtifactSchema,
@@ -43,7 +52,9 @@ from opc_os.api.schemas import (
     RouteOrgRequestSchema,
     SettleUsageSchema,
     StopCompanySchema,
+    SubmitInitiativeSchema,
     ThresholdConfigSchema,
+    TransitionProjectSchema,
 )
 from opc_os.artifacts.registry import register_artifact
 from opc_os.artifacts.staging import StagingStore
@@ -53,6 +64,14 @@ from opc_os.auth.service import AuthContext, assert_company_match, authenticate_
 from opc_os.billing.ledger import allocate_usage, finalize_reservation, settle_usage
 from opc_os.billing.pricing import register_model_price, sync_prices_from_openai_models
 from opc_os.canonical import parse_strict_json
+from opc_os.commerce.ledger import (
+    advance_revenue_stage,
+    create_customer_commitment,
+    get_commercial_summary,
+    handover_commitment,
+    record_refund,
+    record_revenue,
+)
 from opc_os.config import Settings, get_settings
 from opc_os.console.comparison import create_comparison_study, evaluate_comparison_study, record_comparison_week
 from opc_os.console.service import acknowledge_notification, get_console_overview, get_weekly_digest
@@ -68,6 +87,12 @@ from opc_os.evolution.experience import (
     trace_delivery_experiences,
 )
 from opc_os.gateways.sandbox import AdapterProbeSuite
+from opc_os.governance.operations import (
+    create_decision_case,
+    create_project,
+    submit_initiative_proposal,
+    transition_project,
+)
 from opc_os.kernel.events import open_subscription, read_baseline, read_event_stream, read_result
 from opc_os.kernel.leases import checkpoint_run, claim_step, heartbeat_step
 from opc_os.kernel.stop import stop_company
@@ -77,6 +102,7 @@ from opc_os.org.routing import route_org_request
 from opc_os.org.shared_service import cancel_shared_subscription, match_or_create_shared_service
 from opc_os.org.tree import install_preset_v1_organizations
 from opc_os.procurement.mcp_supply_chain import founder_approve_and_activate_mcp, quarantine_and_recover_bad_mcp
+from opc_os.reliability.disaster_recovery import capture_backup_manifest, execute_dr_recovery
 
 
 def create_app(
@@ -667,5 +693,142 @@ def create_app(
         auth: AuthContext = Depends(get_auth),
     ) -> dict[str, Any]:
         return evaluate_comparison_study(db_pool, auth, study_id=study_id)
+
+    # --- M4 (PK15 + PK16) Disaster Recovery, Commerce & Operational Governance Endpoints ---
+    @app.post("/v1/dr/backup-manifest")
+    def api_dr_backup_manifest(
+        body: BackupManifestSchema,
+        auth: AuthContext = Depends(get_auth),
+    ) -> dict[str, Any]:
+        return capture_backup_manifest(db_pool, auth, backup_ref=body.backup_ref)
+
+    @app.post("/v1/dr/recover")
+    def api_dr_recover(
+        body: DrRecoverSchema,
+        auth: AuthContext = Depends(get_auth),
+    ) -> dict[str, Any]:
+        return execute_dr_recovery(
+            db_pool, auth,
+            backup_manifest=body.backup_manifest,
+            staging_store=store,
+            old_site_fenced=body.old_site_fenced,
+            old_site_fence_evidence=body.old_site_fence_evidence,
+            post_backup_action_receipts=body.post_backup_action_receipts,
+            post_backup_bills=body.post_backup_bills,
+        )
+
+    @app.post("/v1/commerce/commitments")
+    def api_create_commitment(
+        body: CreateCommitmentSchema,
+        auth: AuthContext = Depends(get_auth),
+    ) -> dict[str, Any]:
+        return create_customer_commitment(
+            db_pool, auth,
+            customer_ref=body.customer_ref, promised_scope=body.promised_scope,
+            authority_ref=body.authority_ref, accountable_owner=body.accountable_owner,
+            org_id=body.org_id, deadline=body.deadline, grant_id=body.grant_id,
+            project_id=body.project_id, acceptance_criteria=body.acceptance_criteria,
+            refund_policy=body.refund_policy,
+        )
+
+    @app.post("/v1/commerce/commitments/{commitment_id}:handover")
+    def api_handover_commitment(
+        commitment_id: uuid.UUID,
+        body: HandoverCommitmentSchema,
+        auth: AuthContext = Depends(get_auth),
+    ) -> dict[str, Any]:
+        return handover_commitment(
+            db_pool, auth,
+            commitment_id=commitment_id, new_owner_id=body.new_owner_id,
+            new_org_id=body.new_org_id, reason=body.reason,
+        )
+
+    @app.post("/v1/commerce/revenue")
+    def api_record_revenue(
+        body: RecordRevenueSchema,
+        auth: AuthContext = Depends(get_auth),
+    ) -> dict[str, Any]:
+        return record_revenue(
+            db_pool, auth,
+            customer_ref=body.customer_ref, provider_account=body.provider_account,
+            unit=body.unit, amount_micro=body.amount_micro, stage=body.stage,
+            is_simulated=body.is_simulated, commitment_id=body.commitment_id,
+            payment_evidence_ref=body.payment_evidence_ref,
+        )
+
+    @app.post("/v1/commerce/revenue/{revenue_id}:advance")
+    def api_advance_revenue(
+        revenue_id: uuid.UUID,
+        body: AdvanceRevenueSchema,
+        auth: AuthContext = Depends(get_auth),
+    ) -> dict[str, Any]:
+        return advance_revenue_stage(
+            db_pool, auth,
+            revenue_id=revenue_id, new_stage=body.new_stage,
+            payment_evidence_ref=body.payment_evidence_ref,
+        )
+
+    @app.post("/v1/commerce/refunds")
+    def api_record_refund(
+        body: RecordRefundSchema,
+        auth: AuthContext = Depends(get_auth),
+    ) -> dict[str, Any]:
+        return record_refund(
+            db_pool, auth,
+            revenue_id=body.revenue_id, provider_account=body.provider_account,
+            refund_receipt_key=body.refund_receipt_key, amount_micro=body.amount_micro,
+            reason=body.reason, evidence_ref=body.evidence_ref, action_id=body.action_id,
+        )
+
+    @app.get("/v1/commerce/summary")
+    def api_commerce_summary(auth: AuthContext = Depends(get_auth)) -> dict[str, Any]:
+        return get_commercial_summary(db_pool, auth)
+
+    @app.post("/v1/governance/decisions")
+    def api_create_decision(
+        body: CreateDecisionSchema,
+        auth: AuthContext = Depends(get_auth),
+    ) -> dict[str, Any]:
+        return create_decision_case(
+            db_pool, auth,
+            title=body.title, goal_ref=body.goal_ref, options=body.options,
+            hard_constraints=body.hard_constraints, deadline=body.deadline,
+        )
+
+    @app.post("/v1/governance/initiatives")
+    def api_submit_initiative(
+        body: SubmitInitiativeSchema,
+        auth: AuthContext = Depends(get_auth),
+    ) -> dict[str, Any]:
+        return submit_initiative_proposal(
+            db_pool, auth,
+            mission_ref=body.mission_ref, trigger_kind=body.trigger_kind,
+            dedup_key=body.dedup_key, derive_depth=body.derive_depth,
+            max_derive_depth=body.max_derive_depth,
+            estimated_cost_micro=body.estimated_cost_micro,
+            min_verification_plan=body.min_verification_plan,
+            cooldown_minutes=body.cooldown_minutes,
+            estimated_value_note=body.estimated_value_note,
+            evidence_refs=body.evidence_refs,
+        )
+
+    @app.post("/v1/governance/projects")
+    def api_create_project(
+        body: CreateProjectSchema,
+        auth: AuthContext = Depends(get_auth),
+    ) -> dict[str, Any]:
+        return create_project(
+            db_pool, auth,
+            name=body.name, charter=body.charter, org_id=body.org_id,
+            budget_account_id=body.budget_account_id, exit_criteria=body.exit_criteria,
+        )
+
+    @app.post("/v1/governance/projects/{project_id}:transition")
+    def api_transition_project(
+        project_id: uuid.UUID,
+        body: TransitionProjectSchema,
+        auth: AuthContext = Depends(get_auth),
+    ) -> dict[str, Any]:
+        return transition_project(db_pool, auth, project_id=project_id, new_status=body.new_status)
 
     return app

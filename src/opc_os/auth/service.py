@@ -61,6 +61,13 @@ FOUNDER_DEFAULT_PERMISSIONS: tuple[str, ...] = (
     "comparison.admin",
     "console.read",
     "console.admin",
+    "dr.admin",
+    "commerce.commit",
+    "commerce.revenue",
+    "commerce.refund",
+    "governance.decide",
+    "governance.initiative",
+    "governance.project",
 )
 
 
