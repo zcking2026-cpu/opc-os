@@ -1,0 +1,331 @@
+"""FastAPI application factory wiring all 17 M1 OpenAPI 3.1 endpoints, strict JSON parsing, and Error Envelope."""
+from __future__ import annotations
+
+import uuid
+from typing import Any
+
+from fastapi import Depends, FastAPI, Header, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+
+from opc_os.actions.protocol import approve_action, commit_action, prepare_action
+from opc_os.actions.reconciler import reconcile_action
+from opc_os.api.schemas import (
+    AllocateUsageSchema,
+    ApproveActionSchema,
+    BootstrapRequestSchema,
+    CheckpointSchema,
+    ClaimStepSchema,
+    CommitActionSchema,
+    CreateTaskSchema,
+    FinalizeReservationSchema,
+    HeartbeatSchema,
+    OpenSubscriptionSchema,
+    PrepareActionSchema,
+    PricingRegisterSchema,
+    ReconcileActionSchema,
+    RegisterArtifactSchema,
+    SettleUsageSchema,
+    StopCompanySchema,
+)
+from opc_os.artifacts.registry import register_artifact
+from opc_os.artifacts.staging import StagingStore
+from opc_os.attention.tracker import get_weekly_attention_summary
+from opc_os.auth.bootstrap import bootstrap_company
+from opc_os.auth.service import AuthContext, assert_company_match, authenticate_bearer
+from opc_os.billing.ledger import allocate_usage, finalize_reservation, settle_usage
+from opc_os.billing.pricing import register_model_price
+from opc_os.canonical import parse_strict_json
+from opc_os.config import Settings, get_settings
+from opc_os.db.pool import DbPoolManager
+from opc_os.errors import OpcError
+from opc_os.gateways.sandbox import AdapterProbeSuite
+from opc_os.kernel.events import open_subscription, read_baseline, read_event_stream, read_result
+from opc_os.kernel.leases import checkpoint_run, claim_step, heartbeat_step
+from opc_os.kernel.stop import stop_company
+from opc_os.kernel.tasks import create_task
+
+
+def create_app(
+    *,
+    settings: Settings | None = None,
+    pool: DbPoolManager | None = None,
+    staging_store: StagingStore | None = None,
+) -> FastAPI:
+    cfg = settings or get_settings()
+    db_pool = pool or DbPoolManager(cfg.app_dsn, min_size=cfg.pool_min_size, max_size=cfg.pool_max_size)
+    owns_pool = pool is None
+    store = staging_store or StagingStore(cfg.staging_dir)
+
+    app = FastAPI(
+        title="OPC OS M1 Core API",
+        version="1.3.2",
+        description="Deterministic Kernel Control Plane (PostgreSQL single state authority + FORCE RLS).",
+    )
+    app.state.pool = db_pool
+    app.state.staging_store = store
+
+    if owns_pool:
+        @app.on_event("shutdown")
+        def _close_pool() -> None:
+            db_pool.close()
+
+    # Reject duplicate JSON keys & NaN/Infinity on every JSON request BEFORE Pydantic parsing (Review Focus #2)
+    @app.middleware("http")
+    async def strict_json_middleware(request: Request, call_next: Any) -> Any:
+        ctype = request.headers.get("content-type", "")
+        if "application/json" in ctype.lower():
+            body = await request.body()
+            if body:
+                try:
+                    parse_strict_json(body)
+                except OpcError as exc:
+                    return JSONResponse(status_code=exc.http_status, content=exc.to_envelope())
+        return await call_next(request)
+
+    @app.exception_handler(OpcError)
+    async def opc_error_handler(_: Request, exc: OpcError) -> JSONResponse:
+        return JSONResponse(status_code=exc.http_status, content=exc.to_envelope())
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
+        err = OpcError("INVALID_REQUEST", f"Schema validation error: {exc.errors()[:3]}")
+        return JSONResponse(status_code=400, content=err.to_envelope())
+
+    def get_auth(authorization: str | None = Header(default=None)) -> AuthContext:
+        if not authorization or not authorization.lower().startswith("bearer "):
+            raise OpcError("PERMISSION_DENIED", "Missing Bearer Authorization header")
+        token = authorization[7:].strip()
+        return authenticate_bearer(db_pool, token)
+
+    # --- Health & No-Model Diagnostics (M30) ---
+    @app.get("/health")
+    def health() -> dict[str, Any]:
+        with db_pool.raw_connection() as conn:
+            ver = conn.execute("SELECT version()").fetchone()[0]
+        return {"status": "ok", "version": "1.3.2", "postgres": ver, "no_model_bootstrap_ready": True}
+
+    @app.post("/v1/admin/bootstrap")
+    def admin_bootstrap(body: BootstrapRequestSchema) -> dict[str, Any]:
+        res = bootstrap_company(
+            db_pool,
+            company_name=body.company_name,
+            initial_budget_limit=body.initial_budget_limit,
+            unit=body.unit,
+            period_days=body.period_days,
+            weekly_founder_minutes_cap=body.weekly_founder_minutes_cap,
+        )
+        return {
+            "company_id": str(res.company_id),
+            "root_org_id": str(res.root_org_id),
+            "founder_id": str(res.founder_id),
+            "founder_token": res.founder_token,
+            "budget_account_id": str(res.budget_account_id),
+            "resource_pool_id": str(res.resource_pool_id),
+            "constitution_version": res.constitution_version,
+        }
+
+    @app.post("/v1/admin/pricing")
+    def admin_register_pricing(body: PricingRegisterSchema, auth: AuthContext = Depends(get_auth)) -> dict[str, Any]:
+        pid = register_model_price(
+            db_pool,
+            auth,
+            provider=body.provider,
+            model_name=body.model_name,
+            price_version=body.price_version,
+            unit=body.unit,
+            input_per_million_micro=body.input_per_million_micro,
+            output_per_million_micro=body.output_per_million_micro,
+            cached_input_per_million_micro=body.cached_input_per_million_micro,
+            reasoning_per_million_micro=body.reasoning_per_million_micro,
+            source_ref=body.source_ref,
+        )
+        return {"price_id": str(pid), "provider": body.provider, "model_name": body.model_name, "price_version": body.price_version}
+
+    @app.get("/v1/admin/attention/weekly")
+    def admin_weekly_attention(auth: AuthContext = Depends(get_auth)) -> dict[str, Any]:
+        return get_weekly_attention_summary(db_pool, auth)
+
+    @app.get("/v1/admin/probes")
+    def admin_probes(auth: AuthContext = Depends(get_auth)) -> dict[str, Any]:
+        raw = AdapterProbeSuite().run_all_probes()
+        return {k: {ik: getattr(iv, "value", iv) for ik, iv in v.items()} for k, v in raw.items()}
+
+    # --- 17 Canonical OpenAPI 3.1 Endpoints ---
+    @app.post("/v1/tasks")
+    def api_create_task(body: CreateTaskSchema, auth: AuthContext = Depends(get_auth)) -> dict[str, Any]:
+        assert_company_match(auth, body.company_id)
+        return create_task(
+            db_pool, auth,
+            request_id=body.request_id, idempotency_key=body.idempotency_key,
+            expected_version=body.expected_version, task_id=body.task_id,
+            root_id=body.root_id, parent_id=body.parent_id, owner_id=body.owner_id,
+            contract_ref=body.contract_ref, goal_ref=body.goal_ref, plan_ref=body.plan_ref,
+            deadline=body.deadline,
+        )
+
+    @app.post("/v1/steps:claim")
+    def api_claim_step(body: ClaimStepSchema, auth: AuthContext = Depends(get_auth)) -> dict[str, Any]:
+        assert_company_match(auth, body.company_id)
+        if body.worker_id != auth.principal_id:
+            raise OpcError("PERMISSION_DENIED", "worker_id must match authenticated principal")
+        return claim_step(
+            db_pool, auth,
+            request_id=body.request_id, idempotency_key=body.idempotency_key,
+            expected_version=body.expected_version, step_id=body.step_id, run_id=body.run_id,
+            profile_ref=body.profile_ref, lease_ttl_seconds=body.lease_ttl_seconds,
+            envelope_id=body.envelope_id, reserve_amount=body.reserve_amount,
+            resource_pool_id=body.resource_pool_id, resource_amount=body.resource_amount,
+        )
+
+    @app.post("/v1/steps:heartbeat")
+    def api_heartbeat(body: HeartbeatSchema, auth: AuthContext = Depends(get_auth)) -> dict[str, Any]:
+        assert_company_match(auth, body.company_id)
+        return heartbeat_step(
+            db_pool, auth,
+            request_id=body.request_id, idempotency_key=body.idempotency_key,
+            expected_version=body.expected_version, step_id=body.step_id,
+            lease_id=body.lease_id, epoch=body.epoch, extend_seconds=body.extend_seconds,
+        )
+
+    @app.post("/v1/runs:checkpoint")
+    def api_checkpoint(body: CheckpointSchema, auth: AuthContext = Depends(get_auth)) -> dict[str, Any]:
+        assert_company_match(auth, body.company_id)
+        return checkpoint_run(
+            db_pool, auth,
+            request_id=body.request_id, idempotency_key=body.idempotency_key,
+            expected_version=body.expected_version, run_id=body.run_id,
+            checkpoint_ref=body.checkpoint_ref, state_summary_hash=body.checksum,
+        )
+
+    @app.post("/v1/actions:prepare")
+    def api_prepare_action(body: PrepareActionSchema, auth: AuthContext = Depends(get_auth)) -> dict[str, Any]:
+        assert_company_match(auth, body.company_id)
+        return prepare_action(
+            db_pool, auth,
+            request_id=body.request_id, idempotency_key=body.idempotency_key,
+            expected_version=body.expected_version, step_id=body.step_id,
+            capability_ref=body.capability_ref, business_key=body.business_key,
+            target_ref=body.target_ref, params_hash=body.params_hash,
+        )
+
+    @app.post("/v1/approvals")
+    def api_approve_action(body: ApproveActionSchema, auth: AuthContext = Depends(get_auth)) -> dict[str, Any]:
+        assert_company_match(auth, body.company_id)
+        return approve_action(
+            db_pool, auth,
+            request_id=body.request_id, idempotency_key=body.idempotency_key,
+            expected_version=body.expected_version, action_id=body.action_id,
+            params_hash=body.params_hash, scope_ref=body.scope_ref,
+            remaining=body.uses, expires_at=body.expires_at,
+        )
+
+    @app.post("/v1/actions:commit")
+    def api_commit_action(body: CommitActionSchema, auth: AuthContext = Depends(get_auth)) -> dict[str, Any]:
+        assert_company_match(auth, body.company_id)
+        return commit_action(
+            db_pool, auth,
+            request_id=body.request_id, idempotency_key=body.idempotency_key,
+            expected_version=body.expected_version, action_id=body.action_id,
+            approval_id=body.approval_id, lease_id=body.lease_id,
+            reservation_id=body.reservation_id, provider_account=body.provider_account,
+        )
+
+    @app.post("/v1/actions:reconcile")
+    def api_reconcile_action(body: ReconcileActionSchema, auth: AuthContext = Depends(get_auth)) -> dict[str, Any]:
+        assert_company_match(auth, body.company_id)
+        return reconcile_action(
+            db_pool, auth,
+            request_id=body.request_id, idempotency_key=body.idempotency_key,
+            action_id=body.action_id, attempt_id=body.attempt_id,
+            provider_account=body.provider_account,
+            receipt_key=body.receipt_key or body.evidence_ref,
+            evidence_ref=body.evidence_ref, outcome=body.outcome,
+            expected_version=body.expected_version,
+        )
+
+    @app.post("/v1/usage:settle")
+    def api_settle_usage(body: SettleUsageSchema, auth: AuthContext = Depends(get_auth)) -> dict[str, Any]:
+        assert_company_match(auth, body.company_id)
+        return settle_usage(
+            db_pool, auth,
+            request_id=body.request_id, idempotency_key=body.idempotency_key,
+            provider_account=body.provider_account, bill_line=body.bill_line,
+            unit=body.unit, amount=body.actual_amount, evidence_ref=body.evidence_ref,
+            billing_kind=body.billing_kind, reservation_id=body.reservation_id,
+            correction_of_bill_line=body.correction_of_bill_line, seal_ref=body.seal_ref,
+            period_start=body.period_start, period_end=body.period_end,
+            expected_version=body.expected_version, final=body.final,
+        )
+
+    @app.post("/v1/usage:allocate")
+    def api_allocate_usage(body: AllocateUsageSchema, auth: AuthContext = Depends(get_auth)) -> dict[str, Any]:
+        assert_company_match(auth, body.company_id)
+        return allocate_usage(
+            db_pool, auth,
+            request_id=body.request_id, idempotency_key=body.idempotency_key,
+            fact_id=body.fact_id,
+            allocations=[a.model_dump() for a in body.allocations],
+        )
+
+    @app.post("/v1/reservations:finalize")
+    def api_finalize_reservation(body: FinalizeReservationSchema, auth: AuthContext = Depends(get_auth)) -> dict[str, Any]:
+        assert_company_match(auth, body.company_id)
+        return finalize_reservation(
+            db_pool, auth,
+            request_id=body.request_id, idempotency_key=body.idempotency_key,
+            expected_version=body.expected_version, reservation_id=body.reservation_id,
+            reason=body.reason, evidence_ref=body.evidence_ref,
+        )
+
+    @app.post("/v1/stops")
+    def api_stop_company(body: StopCompanySchema, auth: AuthContext = Depends(get_auth)) -> dict[str, Any]:
+        assert_company_match(auth, body.company_id)
+        return stop_company(
+            db_pool, auth,
+            request_id=body.request_id, idempotency_key=body.idempotency_key,
+            expected_version=body.expected_epoch, reason=body.reason, scope_ref=body.scope,
+        )
+
+    @app.post("/v1/artifacts")
+    def api_register_artifact(body: RegisterArtifactSchema, auth: AuthContext = Depends(get_auth)) -> dict[str, Any]:
+        assert_company_match(auth, body.company_id)
+        return register_artifact(
+            db_pool, auth,
+            request_id=body.request_id, idempotency_key=body.idempotency_key,
+            expected_version=body.expected_version, task_id=body.task_id,
+            logical_id=body.logical_id, content_hash=body.content_hash,
+            storage_ref=body.storage_ref, rights_ref=body.rights_ref,
+            classification=body.classification, staging_store=store,
+        )
+
+    @app.get("/v1/results/{result_ref:path}")
+    def api_read_result(result_ref: str, auth: AuthContext = Depends(get_auth)) -> dict[str, Any]:
+        return read_result(db_pool, auth, result_ref=result_ref)
+
+    @app.post("/v1/event-subscriptions")
+    def api_open_subscription(body: OpenSubscriptionSchema, auth: AuthContext = Depends(get_auth)) -> dict[str, Any]:
+        return open_subscription(
+            db_pool, auth,
+            request_id=body.request_id, idempotency_key=body.idempotency_key,
+            scope_ref=body.scope_ref, purpose=body.purpose, filter_ref=body.filter_ref,
+            consumer_kind=body.consumer_kind, checkpoint_ref=body.checkpoint_ref,
+        )
+
+    @app.get("/v1/event-baselines/{baseline_ref}")
+    def api_read_baseline(
+        baseline_ref: str,
+        page_cursor: str = Query(...),
+        auth: AuthContext = Depends(get_auth),
+    ) -> dict[str, Any]:
+        return read_baseline(db_pool, auth, baseline_ref=baseline_ref, page_cursor=page_cursor)
+
+    @app.get("/v1/events")
+    def api_read_events(
+        cursor: str = Query(...),
+        limit: int = Query(default=50, ge=1, le=500),
+        auth: AuthContext = Depends(get_auth),
+    ) -> dict[str, Any]:
+        return read_event_stream(db_pool, auth, cursor=cursor, limit=limit)
+
+    return app

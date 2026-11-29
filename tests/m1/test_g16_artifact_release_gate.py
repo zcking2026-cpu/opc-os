@@ -140,12 +140,21 @@ def test_g16_two_source_lineage_revoke_one_blocks_affected_even_with_stale_cache
             next(stream_gen)
         assert mid_stream.value.code == "SECURITY_VIOLATION"
 
+        # Verify fail-closed when authoritative source service is unavailable (G16)
+        down_gate = DataReleaseGate(pool, store, simulate_authority_down=True)
+        with pytest.raises(OpcError) as down_exc:
+            down_gate.release_artifact_bytes(
+                auth, artifact_id=uuid.UUID(art_b["artifact_id"]),
+                recipient="export:console", purpose="read", region="local",
+            )
+        assert down_exc.value.code == "SECURITY_VIOLATION"
+
         # Verify refusal audit recorded without leaking blocked bytes
         with pool.tenant_transaction(boot.company_id) as conn:
             denies = conn.execute(
                 "SELECT decision, reason_code, bytes_released FROM opc.data_release_audit WHERE decision = 'DENY'"
             ).fetchall()
-            assert len(denies) >= 2
+            assert len(denies) >= 3
             assert all(int(r[2]) == 0 for r in denies)
     finally:
         pool.close()

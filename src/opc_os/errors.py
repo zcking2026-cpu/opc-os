@@ -57,16 +57,12 @@ class OpcError(Exception):
         self.http_status = http_status if http_status is not None else ERROR_HTTP_STATUS[code]
 
     def to_envelope(self) -> dict[str, Any]:
-        env: dict[str, Any] = {
+        return {
             "code": self.code,
             "retryable": self.retryable,
             "detail_ref": self.detail_ref,
             "correlation_id": self.correlation_id,
+            "current_version": self.current_version,
+            "external_state": self.external_state,
+            "usage_pending": self.usage_pending,
         }
-        if self.current_version is not None:
-            env["current_version"] = self.current_version
-        if self.external_state is not None:
-            env["external_state"] = self.external_state
-        if self.usage_pending is not None:
-            env["usage_pending"] = self.usage_pending
-        return env
