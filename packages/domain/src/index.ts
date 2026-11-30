@@ -8,3 +8,5 @@ export const DOMAIN_CONTRACT_VERSION = OPC_PHASE_ZERO_VERSION;
 export * from './state-machines.js';
 export * from './budget.js';
 export * from './quota.js';
+export * from './commands.js';
+export * from './authorization.js';
