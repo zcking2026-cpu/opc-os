@@ -284,6 +284,7 @@ export interface RevokeMemoryOrSourceInput {
   readonly sourceRef?: string;
   readonly reason: string;
   readonly maxLineageNodes?: number;
+  readonly onDisabled?: (disabledToolNames: readonly string[]) => void;
 }
 
 export interface RevokeMemoryOrSourceResult {
@@ -300,6 +301,7 @@ export interface RevokeMemoryOrSourceResult {
   readonly invalidatedMemoryIds: readonly MemoryId[];
   readonly quarantinedCapabilityIds: readonly CapabilityId[];
   readonly quarantinedCapabilityVersionIds: readonly string[];
+  readonly disabledToolNames: readonly string[];
   readonly stalePromotedMemoryCount: number;
   readonly createdAtIso: string;
 }
@@ -485,6 +487,7 @@ interface RawCapabilityVersionQuarantineRow {
   readonly capability_id: string;
   readonly version: string | number;
   readonly status: string;
+  readonly spec_json: unknown;
   readonly last_evaluation_id: string | null;
 }
 
@@ -700,6 +703,7 @@ function buildMemoryAclSql(
   companyParam = '$1',
   actorIdParam = '$2',
   actorOrgIdParam = '$3',
+  nowParam = '$4',
 ): string {
   return `(
     ${alias}.owner_principal_id = ${actorIdParam}
@@ -710,7 +714,7 @@ function buildMemoryAclSql(
       WHERE gr.company_id = ${companyParam}
         AND gr.principal_id = ${actorIdParam}
         AND gr.revoked_at IS NULL
-        AND (gr.expires_at IS NULL OR gr.expires_at > clock_timestamp())
+        AND (gr.expires_at IS NULL OR gr.expires_at > ${nowParam}::timestamptz)
         AND gr.permission IN ('memory.read_all', 'audit.read_all')
     )
     OR (
@@ -725,7 +729,7 @@ function buildMemoryAclSql(
       WHERE gr.company_id = ${companyParam}
         AND gr.principal_id = ${actorIdParam}
         AND gr.revoked_at IS NULL
-        AND (gr.expires_at IS NULL OR gr.expires_at > clock_timestamp())
+        AND (gr.expires_at IS NULL OR gr.expires_at > ${nowParam}::timestamptz)
         AND gr.permission = 'memory.read'
         AND (gr.scope_ref IS NULL OR gr.scope_ref = ${alias}.scope_ref)
         AND (gr.purpose IS NULL OR gr.purpose = ${alias}.purpose)
@@ -737,6 +741,7 @@ async function isPrivilegedMemoryWriterInTx(
   client: PoolClient,
   targetCompanyId: CompanyId,
   actor: TrustedActorSnapshot,
+  nowIso: string,
 ): Promise<boolean> {
   if (actor.kind === 'agent') {
     return false;
@@ -747,10 +752,10 @@ async function isPrivilegedMemoryWriterInTx(
      WHERE gr.company_id = $1
        AND gr.principal_id = $2
        AND gr.revoked_at IS NULL
-       AND (gr.expires_at IS NULL OR gr.expires_at > clock_timestamp())
+       AND (gr.expires_at IS NULL OR gr.expires_at > $3::timestamptz)
        AND gr.permission IN ('capability.publish', 'memory.write_all')
      LIMIT 1`,
-    [targetCompanyId, actor.principalId],
+    [targetCompanyId, actor.principalId, nowIso],
   );
   return grantRes.rows.length > 0;
 }
@@ -1242,6 +1247,7 @@ export async function proposeMemory(
             tx.client,
             tx.companyId,
             tx.actor,
+            tx.nowIso,
           );
           if (!privileged) {
             throw new OpcError(
@@ -1284,6 +1290,7 @@ export async function proposeMemory(
             tx.client,
             tx.companyId,
             tx.actor,
+            tx.nowIso,
           );
           if (!privileged) {
             throw new OpcError(
@@ -2395,13 +2402,15 @@ async function quarantineCapabilityVersionsAndHeadInTx(
 ): Promise<{
   readonly quarantinedCapabilityId: boolean;
   readonly quarantinedVersionIds: readonly string[];
+  readonly disabledToolNames: readonly string[];
 }> {
-  const capRes = await client.query<{ readonly id: string }>(
-    'SELECT id FROM opc.capability_identity WHERE company_id = $1 AND id = $2 FOR UPDATE',
+  const capRes = await client.query<{ readonly id: string; readonly slug: string }>(
+    'SELECT id, slug FROM opc.capability_identity WHERE company_id = $1 AND id = $2 FOR UPDATE',
     [params.companyId, params.capabilityId],
   );
-  if (capRes.rows[0] === undefined) {
-    return { quarantinedCapabilityId: false, quarantinedVersionIds: [] };
+  const capRow = capRes.rows[0];
+  if (capRow === undefined) {
+    return { quarantinedCapabilityId: false, quarantinedVersionIds: [], disabledToolNames: [] };
   }
 
   const headRes = await client.query<{
@@ -2419,12 +2428,12 @@ async function quarantineCapabilityVersionsAndHeadInTx(
 
   const versionQuery =
     params.specificVersionId !== undefined
-      ? `SELECT id, capability_id, version, status, last_evaluation_id
+      ? `SELECT id, capability_id, version, status, spec_json, last_evaluation_id
          FROM opc.capability_version
          WHERE company_id = $1 AND capability_id = $2 AND id = $3
          ORDER BY version ASC
          FOR UPDATE`
-      : `SELECT id, capability_id, version, status, last_evaluation_id
+      : `SELECT id, capability_id, version, status, spec_json, last_evaluation_id
          FROM opc.capability_version
          WHERE company_id = $1 AND capability_id = $2
          ORDER BY version ASC
@@ -2483,7 +2492,19 @@ async function quarantineCapabilityVersionsAndHeadInTx(
     headRow.active_version_id === null ||
     headRow.active_version_id === params.specificVersionId;
 
+  const disabledToolNameSet = new Set<string>();
   if (shouldQuarantineHead) {
+    for (const ver of versionRes.rows) {
+      const parsedSpec = parseJsonRecord(ver.spec_json);
+      const rawToolName = parsedSpec['toolName'];
+      if (typeof rawToolName === 'string' && rawToolName.trim().length > 0) {
+        disabledToolNameSet.add(rawToolName.trim());
+      }
+    }
+    if (capRow.slug.trim().length > 0) {
+      disabledToolNameSet.add(capRow.slug.trim());
+    }
+
     await client.query(
       `INSERT INTO opc.capability_head (
          company_id, capability_id, active_version_id, active_version, enabled, quarantined
@@ -2500,6 +2521,7 @@ async function quarantineCapabilityVersionsAndHeadInTx(
   return {
     quarantinedCapabilityId: shouldQuarantineHead || quarantinedVersionIds.length > 0,
     quarantinedVersionIds,
+    disabledToolNames: [...disabledToolNameSet].sort(),
   };
 }
 
@@ -2534,7 +2556,7 @@ export async function revokeMemoryOrSource(
         ? `${MEMORY_PREFIX}${targetMemoryId}`
         : `source:${targetSourceRef}`;
 
-  return await bus.execute<RevokeMemoryOrSourceResult>({
+  const execResult = await bus.execute<RevokeMemoryOrSourceResult>({
     command: 'PublishCapability',
     companyId: input.companyId,
     actorPrincipalId: input.actorPrincipalId,
@@ -2869,6 +2891,7 @@ export async function revokeMemoryOrSource(
 
       const quarantinedCapabilityIdsSet = new Set<CapabilityId>();
       const quarantinedCapabilityVersionIdsSet = new Set<string>();
+      const disabledToolNamesSet = new Set<string>();
 
       for (const capId of [...capabilityIdsToQuarantine].sort()) {
         const capReason =
@@ -2886,6 +2909,9 @@ export async function revokeMemoryOrSource(
         }
         for (const verId of res.quarantinedVersionIds) {
           quarantinedCapabilityVersionIdsSet.add(verId);
+        }
+        for (const toolName of res.disabledToolNames) {
+          disabledToolNamesSet.add(toolName);
         }
       }
 
@@ -2908,10 +2934,14 @@ export async function revokeMemoryOrSource(
         for (const qVerId of res.quarantinedVersionIds) {
           quarantinedCapabilityVersionIdsSet.add(qVerId);
         }
+        for (const toolName of res.disabledToolNames) {
+          disabledToolNamesSet.add(toolName);
+        }
       }
 
       const quarantinedCapabilityIds = [...quarantinedCapabilityIdsSet].sort();
       const quarantinedCapabilityVersionIds = [...quarantinedCapabilityVersionIdsSet].sort();
+      const disabledToolNames = [...disabledToolNamesSet].sort();
 
       const events: CommandOutboxEventInput[] = [];
       if (overflowQuarantined) {
@@ -2964,6 +2994,7 @@ export async function revokeMemoryOrSource(
         invalidatedMemoryIds,
         quarantinedCapabilityIds,
         quarantinedCapabilityVersionIds,
+        disabledToolNames,
         stalePromotedMemoryCount,
         createdAtIso,
       };
@@ -2977,6 +3008,16 @@ export async function revokeMemoryOrSource(
       };
     },
   });
+
+  if (
+    !execResult.replayed &&
+    execResult.result.disabledToolNames.length > 0 &&
+    input.onDisabled !== undefined
+  ) {
+    input.onDisabled(execResult.result.disabledToolNames);
+  }
+
+  return execResult;
 }
 
 async function fetchVisibleConflictsForMemoriesInTx(
@@ -2984,6 +3025,7 @@ async function fetchVisibleConflictsForMemoriesInTx(
   companyIdVal: CompanyId,
   actorPrincipalIdVal: PrincipalId,
   actorOrgIdVal: OrgId | null,
+  nowIsoVal: string,
   memoryIds: readonly MemoryId[],
 ): Promise<readonly MemoryConflictView[]> {
   if (memoryIds.length === 0) {
@@ -3004,10 +3046,10 @@ async function fetchVisibleConflictsForMemoriesInTx(
      WHERE mc.company_id = $1
        AND mc.status = 'OPEN'
        AND (mc.memory_id_a = ANY($4::uuid[]) OR mc.memory_id_b = ANY($4::uuid[]))
-       AND ${buildMemoryAclSql('mia', '$1', '$2', '$3')}
-       AND ${buildMemoryAclSql('mib', '$1', '$2', '$3')}
+       AND ${buildMemoryAclSql('mia', '$1', '$2', '$3', '$5')}
+       AND ${buildMemoryAclSql('mib', '$1', '$2', '$3', '$5')}
      ORDER BY mc.created_at ASC, mc.id ASC`,
-    [companyIdVal, actorPrincipalIdVal, actorOrgIdVal, memoryIds],
+    [companyIdVal, actorPrincipalIdVal, actorOrgIdVal, memoryIds, nowIsoVal],
   );
   return res.rows.map(mapMemoryConflictRow);
 }
@@ -3075,7 +3117,7 @@ export async function queryBiTemporalMemory(
              ON mr.company_id = mi.company_id
             AND mr.memory_id = mi.id
            WHERE mi.company_id = $1
-             AND ${buildMemoryAclSql('mi', '$1', '$2', '$3')}
+             AND ${buildMemoryAclSql('mi', '$1', '$2', '$3', '$13')}
              AND ($4::text IS NULL OR mi.scope_ref = $4)
              AND ($5::text IS NULL OR mi.fact_key = $5)
              AND ($6::text IS NULL OR mi.purpose = $6)
@@ -3131,6 +3173,7 @@ export async function queryBiTemporalMemory(
           kind,
           limit,
           isHistoricalQuery,
+          tx.nowIso,
         ],
       );
 
@@ -3153,6 +3196,7 @@ export async function queryBiTemporalMemory(
             tx.companyId,
             tx.actor.principalId,
             tx.actor.orgId,
+            tx.nowIso,
             memories.map((m) => m.memoryId),
           )
         : [];
@@ -3260,7 +3304,7 @@ export async function queryHybridRag(
              ON mr.company_id = mi.company_id
             AND mr.memory_id = mi.id
            WHERE mi.company_id = $1
-             AND ${buildMemoryAclSql('mi', '$1', '$2', '$3')}
+             AND ${buildMemoryAclSql('mi', '$1', '$2', '$3', '$15')}
              AND ($4::text IS NULL OR mi.scope_ref = $4)
              AND ($5::text IS NULL OR mi.fact_key = $5)
              AND ($6::text IS NULL OR mi.purpose = $6)
@@ -3365,6 +3409,7 @@ export async function queryHybridRag(
           indexVersion,
           candidateLimit,
           tsQueryString,
+          tx.nowIso,
         ],
       );
 
@@ -3509,7 +3554,7 @@ export async function listMemories(
           AND mr.memory_id = mh.memory_id
           AND mr.version = mh.current_version
          WHERE mi.company_id = $1
-           AND ${buildMemoryAclSql('mi', '$1', '$2', '$3')}
+           AND ${buildMemoryAclSql('mi', '$1', '$2', '$3', '$13')}
            AND ($4::text IS NULL OR mi.scope_ref = $4)
            AND ($5::text IS NULL OR mi.fact_key = $5)
            AND ($6::text IS NULL OR mi.purpose = $6)
@@ -3533,6 +3578,7 @@ export async function listMemories(
           status,
           stale,
           limit,
+          tx.nowIso,
         ],
       );
 
@@ -3608,8 +3654,8 @@ export async function listMemoryConflicts(
            AND ($4::text IS NULL OR mc.status = $4)
            AND ($5::text IS NULL OR mc.scope_ref = $5)
            AND ($6::text IS NULL OR mc.fact_key = $6)
-           AND ${buildMemoryAclSql('mia', '$1', '$2', '$3')}
-           AND ${buildMemoryAclSql('mib', '$1', '$2', '$3')}
+           AND ${buildMemoryAclSql('mia', '$1', '$2', '$3', '$8')}
+           AND ${buildMemoryAclSql('mib', '$1', '$2', '$3', '$8')}
          ORDER BY mc.created_at DESC, mc.id ASC
          LIMIT $7`,
         [
@@ -3620,6 +3666,7 @@ export async function listMemoryConflicts(
           scopeRef,
           factKey,
           limit,
+          tx.nowIso,
         ],
       );
 

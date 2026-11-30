@@ -439,6 +439,7 @@ function buildExecutionExperienceAclSql(
   companyParam = '$1',
   actorIdParam = '$5',
   actorOrgIdParam = '$6',
+  nowParam = '$7',
 ): string {
   return `(
     ${alias}.created_by_principal_id = ${actorIdParam}
@@ -455,7 +456,7 @@ function buildExecutionExperienceAclSql(
       WHERE gr.company_id = ${companyParam}
         AND gr.principal_id = ${actorIdParam}
         AND gr.revoked_at IS NULL
-        AND (gr.expires_at IS NULL OR gr.expires_at > clock_timestamp())
+        AND (gr.expires_at IS NULL OR gr.expires_at > ${nowParam}::timestamptz)
         AND gr.permission IN ('memory.read_all', 'audit.read_all')
     )
     OR EXISTS (
@@ -464,7 +465,7 @@ function buildExecutionExperienceAclSql(
       WHERE gr.company_id = ${companyParam}
         AND gr.principal_id = ${actorIdParam}
         AND gr.revoked_at IS NULL
-        AND (gr.expires_at IS NULL OR gr.expires_at > clock_timestamp())
+        AND (gr.expires_at IS NULL OR gr.expires_at > ${nowParam}::timestamptz)
         AND gr.permission = 'memory.read'
         AND (gr.scope_ref IS NULL OR gr.scope_ref = ${alias}.scope_ref)
         AND (gr.purpose IS NULL OR gr.purpose = ${alias}.purpose)
@@ -854,7 +855,7 @@ export async function detectRepetitionFriction(
            AND ($2::uuid IS NULL OR ee.org_id = $2)
            AND ($3::text IS NULL OR ee.scope_ref = $3)
            AND ($4::text IS NULL OR ee.purpose = $4)
-           AND ${buildExecutionExperienceAclSql('ee', '$1', '$5', '$6')}
+           AND ${buildExecutionExperienceAclSql('ee', '$1', '$5', '$6', '$7')}
          ORDER BY ee.created_at DESC, ee.id ASC`,
         [
           tx.companyId,
@@ -863,6 +864,7 @@ export async function detectRepetitionFriction(
           filterPurpose,
           tx.actor.principalId,
           tx.actor.orgId,
+          tx.nowIso,
         ],
       );
 
@@ -2649,7 +2651,7 @@ export async function decideChangeProposal(
       }
     | {
         readonly kind: 'unregister';
-        readonly toolName: string;
+        readonly toolNames: readonly string[];
       };
 
   let postCommitMcpSync: PostCommitMcpSync | null = null;
@@ -3110,6 +3112,17 @@ export async function decideChangeProposal(
                 ? capTarget.version.lastEvaluationId
                 : null);
 
+            const canaryUnregisterToolNames = [
+              ...new Set(
+                [
+                  resolvedToolName,
+                  specToolName,
+                  capTarget?.capability.slug,
+                  row.target_capability_slug,
+                ].filter((name): name is string => typeof name === 'string' && name.length > 0),
+              ),
+            ];
+
             if (decision === 'REVOKE') {
               if (capTarget !== null && row.target_capability_version_id !== null) {
                 const revOut = await quarantineOrRevokeCapabilityInTx(tx, {
@@ -3125,7 +3138,7 @@ export async function decideChangeProposal(
                 if (revOut.result.headDisabled) {
                   postCommitMcpSync = {
                     kind: 'unregister',
-                    toolName: resolvedToolName,
+                    toolNames: [...new Set([resolvedToolName, ...revOut.result.disabledToolNames])],
                   };
                 }
               }
@@ -3152,13 +3165,13 @@ export async function decideChangeProposal(
               if (wasCanary) {
                 postCommitMcpSync = {
                   kind: 'unregister',
-                  toolName: resolvedToolName,
+                  toolNames: canaryUnregisterToolNames,
                 };
               }
             } else if (decision === 'REJECT' && wasCanary) {
               postCommitMcpSync = {
                 kind: 'unregister',
-                toolName: resolvedToolName,
+                toolNames: canaryUnregisterToolNames,
               };
             }
           }
@@ -3272,8 +3285,10 @@ export async function decideChangeProposal(
       );
       registeredToolName = syncAction.toolName;
     } else if (syncAction.kind === 'unregister') {
-      if (deps.mcpGateway.unregisterTool(syncAction.toolName)) {
-        unregisteredToolName = syncAction.toolName;
+      for (const name of syncAction.toolNames) {
+        if (deps.mcpGateway.unregisterTool(name) && unregisteredToolName === null) {
+          unregisteredToolName = name;
+        }
       }
     }
   }

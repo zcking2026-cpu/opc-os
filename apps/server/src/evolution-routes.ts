@@ -781,6 +781,15 @@ export function registerEvolutionRoutes(
       ...(body.sourceRef !== undefined ? { sourceRef: body.sourceRef } : {}),
       reason: body.reason,
       ...(body.maxLineageNodes !== undefined ? { maxLineageNodes: body.maxLineageNodes } : {}),
+      ...(mcpGateway !== undefined
+        ? {
+            onDisabled: (disabledToolNames: readonly string[]) => {
+              for (const toolName of disabledToolNames) {
+                mcpGateway.unregisterTool(toolName);
+              }
+            },
+          }
+        : {}),
     });
 
     return await sendCommandResult(reply, execResult, 200);

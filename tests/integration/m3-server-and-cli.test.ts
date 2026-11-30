@@ -1370,6 +1370,138 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
             disabledToolNames: expect.arrayContaining(['news.alias_live_tool', 'tools.news_alias']),
           });
           expect(mcpGateway.hasTool('news.alias_live_tool')).toBe(false);
+
+          // 8. POST /api/memory/revoke immediately unregisters live MCP tool (spec.toolName !== slug) linked via DERIVED_FROM
+          const upstreamMemRes = await app.inject({
+            method: 'POST',
+            url: '/api/memory/propose',
+            headers: founderHeaders,
+            payload: {
+              scopeRef: 'org:engineering',
+              factKey: 'news.upstream.feed',
+              purpose: 'ops',
+              rightsRef: 'internal',
+              kind: 'semantic',
+              epistemicType: 'Fact',
+              title: 'Upstream News Feed Specification',
+              contentText: 'Upstream canonical deduplication schema v1',
+              sourceRef: 'source:doc/upstream-news-feed-v1',
+              idempotencyKey: 'http-mem-upstream-prop',
+            },
+          });
+          expect(upstreamMemRes.statusCode).toBe(201);
+          const upstreamMem = upstreamMemRes.json() as { memory: { memoryId: string } };
+
+          const derivedPropRes = await app.inject({
+            method: 'POST',
+            url: '/api/evolution/proposals',
+            headers: proposerHeaders,
+            payload: {
+              title: 'Build Memory-Derived News Deduper Tool',
+              targetCapabilitySlug: 'tools.news_derived',
+              baselineHash,
+              touchedPaths: ['tools/news_deduper/dedupe_news.py'],
+              trafficCapBps: 1000,
+              costCapMicroUsd: '500000',
+              idempotencyKey: 'http-evo-prop-derived',
+            },
+          });
+          expect(derivedPropRes.statusCode).toBe(201);
+          const derivedProp = derivedPropRes.json() as { proposalId: string };
+
+          const derivedRdRes = await app.inject({
+            method: 'POST',
+            url: `/api/evolution/proposals/${derivedProp.proposalId}/rd`,
+            headers: implHeaders,
+            payload: {
+              rdClientRequestKey: `rd-http-derived-${derivedProp.proposalId}`,
+              capabilityKind: 'Tool',
+              toolName: 'news.derived_live_tool',
+              rdCostMicroUsd: '40000',
+              worstCaseCostMicroUsd: '1000',
+              idempotencyKey: 'http-evo-rd-derived',
+            },
+          });
+          expect(derivedRdRes.statusCode).toBe(200);
+
+          const derivedVerifyRes = await app.inject({
+            method: 'POST',
+            url: `/api/evolution/proposals/${derivedProp.proposalId}/verify`,
+            headers: evalHeaders,
+            payload: {
+              evalCostMicroUsd: '10000',
+              idempotencyKey: 'http-evo-verify-derived',
+            },
+          });
+          expect(derivedVerifyRes.statusCode).toBe(200);
+
+          const derivedPromoteRes = await app.inject({
+            method: 'POST',
+            url: `/api/evolution/proposals/${derivedProp.proposalId}/decide`,
+            headers: founderHeaders,
+            payload: {
+              decision: 'PROMOTE',
+              currentBaselineHash: baselineHash,
+              toolName: 'news.derived_live_tool',
+              reason: 'Promote derived tool for memory revocation unregister regression',
+              idempotencyKey: 'http-evo-promote-derived',
+            },
+          });
+          expect(derivedPromoteRes.statusCode).toBe(200);
+          const derivedPromoteBody = derivedPromoteRes.json() as {
+            registeredToolName: string | null;
+            capabilityPublishResult: { capability: { capabilityId: string } } | null;
+          };
+          expect(derivedPromoteBody.registeredToolName).toBe('news.derived_live_tool');
+          expect(mcpGateway.hasTool('news.derived_live_tool')).toBe(true);
+          const derivedCapId = derivedPromoteBody.capabilityPublishResult!.capability.capabilityId;
+
+          const liveBeforeRevoke = await mcpGateway.callTool({
+            callId: 'call-before-mem-revoke',
+            toolName: 'news.derived_live_tool',
+            arguments: { datasetId: 'D', items: [] },
+          });
+          expect(liveBeforeRevoke.isError).toBe(false);
+
+          const linkDerivedRes = await app.inject({
+            method: 'POST',
+            url: '/api/memory/lineage',
+            headers: founderHeaders,
+            payload: {
+              sourceRef: `capability:${derivedCapId}`,
+              targetRef: `memory:${upstreamMem.memory.memoryId}`,
+              relation: 'DERIVED_FROM',
+              idempotencyKey: 'http-lineage-derived-cap',
+            },
+          });
+          expect(linkDerivedRes.statusCode).toBe(201);
+
+          const memRevokeCascadeRes = await app.inject({
+            method: 'POST',
+            url: '/api/memory/revoke',
+            headers: founderHeaders,
+            payload: {
+              sourceRef: 'source:doc/upstream-news-feed-v1',
+              reason: 'Upstream news feed compromised',
+              idempotencyKey: 'http-mem-revoke-cascade-mcp',
+            },
+          });
+          expect(memRevokeCascadeRes.statusCode).toBe(200);
+          expect(memRevokeCascadeRes.json()).toMatchObject({
+            quarantinedCapabilityIds: expect.arrayContaining([derivedCapId]),
+            disabledToolNames: expect.arrayContaining([
+              'news.derived_live_tool',
+              'tools.news_derived',
+            ]),
+          });
+          expect(mcpGateway.hasTool('news.derived_live_tool')).toBe(false);
+          await expect(
+            mcpGateway.callTool({
+              callId: 'call-after-mem-revoke',
+              toolName: 'news.derived_live_tool',
+              arguments: { datasetId: 'D', items: [] },
+            }),
+          ).rejects.toMatchObject({ code: 'NOT_FOUND_OR_FORBIDDEN' });
         } finally {
           await app.close();
           const containers = await listManagedContainersByPrefix(containerPrefix);
@@ -1379,7 +1511,7 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
     } finally {
       await rm(tempStoreDir, { recursive: true, force: true });
     }
-  }, 60_000);
+  }, 120_000);
 
   it('executes HTTP Execution RAG (live revocation filter) and Controlled A/B/C Experiment with namespace isolation (403) and exact BigInt string report', async () => {
     await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
@@ -2203,6 +2335,8 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
 
         // 4. Verify Founder Console v0.3 build contains Phase 1-2 + Phase 3 M3 tabs
         expect(existsSync(resolve(tempConsoleDistDir, 'index.html'))).toBe(true);
+        const indexHtml = await readFile(resolve(tempConsoleDistDir, 'index.html'), 'utf8');
+        expect(indexHtml).toContain('<title>OPC OS — Founder Console v0.3</title>');
         const assetFiles = await readdir(resolve(tempConsoleDistDir, 'assets'));
         const jsAsset = assetFiles.find((f) => f.endsWith('.js'));
         expect(jsAsset).toBeDefined();

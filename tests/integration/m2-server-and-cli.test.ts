@@ -1533,7 +1533,7 @@ describe('M2 Task 7: Control Plane M2 API, opc CLI & Founder Console v0.2', () =
         expect(indexRes.statusCode).toBe(200);
         expect(indexRes.headers['content-type']).toContain('text/html');
         expect(indexRes.body).toContain('<div id="root"></div>');
-        expect(indexRes.body).toContain('Founder Console v0.2');
+        expect(indexRes.body).toContain('OPC OS — Founder Console');
 
         const assetFiles = await readdir(resolve(tempConsoleDistDir, 'assets'));
         const jsAsset = assetFiles.find((f) => f.endsWith('.js'));

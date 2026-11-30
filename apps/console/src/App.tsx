@@ -737,7 +737,7 @@ export function App() {
         tokenForRequest,
         item.approvalId,
         item.paramsHash,
-        'Approved via Founder Console v0.2',
+        'Approved via Founder Console v0.3',
       );
     });
   };
@@ -901,7 +901,8 @@ export function App() {
           <p className="empty-state">
             Enter a valid founder or operator bearer token (stored in sessionStorage) to inspect
             company state, quota counters, budget ledger, pending approvals, tasks, organization
-            tree, service directory, cross-org LCA routes, mailbox/handoffs, HR manifests, and
+            tree, service directory, cross-org LCA routes, mailbox/handoffs, HR manifests, Memory
+            &amp; Hybrid RAG, Capabilities &amp; Skills, Autonomous R&amp;D &amp; A/B/C Lab, and
             outbox events.
           </p>
         </section>
@@ -1617,7 +1618,7 @@ export function App() {
                     token,
                     id,
                     expectedStateVersion,
-                    'Revoked via Founder Console v0.2',
+                    'Revoked via Founder Console v0.3',
                   );
                 })
               }
@@ -1633,7 +1634,7 @@ export function App() {
                     agentPrincipalId,
                     targetLifecycle,
                     unknownDependencies,
-                    'Lifecycle action via Founder Console v0.2',
+                    'Lifecycle action via Founder Console v0.3',
                   );
                   if (activeTokenRef.current === token) {
                     retirementAbortRef.current?.abort();

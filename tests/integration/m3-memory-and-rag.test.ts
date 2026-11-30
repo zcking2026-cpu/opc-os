@@ -1343,6 +1343,7 @@ describe('M3 Task 3: @opc/evolution Bi-Temporal Memory, Lineage Revocation & ACL
         });
       }
 
+      const overflowDisabledToolNames: string[] = [];
       const overflowRevoke = await revokeMemoryOrSource(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: seeded.founderPrincipalId,
@@ -1350,10 +1351,17 @@ describe('M3 Task 3: @opc/evolution Bi-Temporal Memory, Lineage Revocation & ACL
         sourceRef: 'overflow-source',
         reason: 'Massive downstream fanout',
         maxLineageNodes: 2,
+        onDisabled: (names) => {
+          overflowDisabledToolNames.push(...names);
+        },
       });
       expect(overflowRevoke.result.impactComplete).toBe(false);
       expect(overflowRevoke.result.overflowQuarantined).toBe(true);
       expect(overflowRevoke.result.revocationEpoch).toBe(100);
+      expect(overflowRevoke.result.disabledToolNames).toEqual(
+        expect.arrayContaining(['eval-only-tool', 'canary-only-tool']),
+      );
+      expect(overflowDisabledToolNames).toEqual(overflowRevoke.result.disabledToolNames);
 
       // Previously unrelated safeCapId AND EVALUATING/CANARY capabilities MUST now be fail-closed quarantined!
       const safeHeadAfterOverflow = await pool.query<{ enabled: boolean; quarantined: boolean }>(

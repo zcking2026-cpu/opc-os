@@ -1201,6 +1201,7 @@ async function isPrivilegedCapabilityWriterInTx(
   client: PoolClient,
   targetCompanyId: CompanyId,
   actor: TrustedActorSnapshot,
+  nowIso: string,
 ): Promise<boolean> {
   if (actor.kind === 'agent') {
     return false;
@@ -1211,10 +1212,10 @@ async function isPrivilegedCapabilityWriterInTx(
      WHERE gr.company_id = $1
        AND gr.principal_id = $2
        AND gr.revoked_at IS NULL
-       AND (gr.expires_at IS NULL OR gr.expires_at > clock_timestamp())
+       AND (gr.expires_at IS NULL OR gr.expires_at > $3::timestamptz)
        AND gr.permission = 'capability.publish'
      LIMIT 1`,
-    [targetCompanyId, actor.principalId],
+    [targetCompanyId, actor.principalId, nowIso],
   );
   return grantRes.rows.length > 0;
 }
@@ -2328,6 +2329,7 @@ async function executeRegisterCapabilityVersionInTx(
         tx.client,
         tx.companyId,
         tx.actor,
+        tx.nowIso,
       );
       if (!privileged) {
         throw new OpcError(
@@ -2372,6 +2374,7 @@ async function executeRegisterCapabilityVersionInTx(
         tx.client,
         tx.companyId,
         tx.actor,
+        tx.nowIso,
       );
       if (!privileged) {
         const reason = `Only the capability owner or a privileged non-agent publisher can register a new version for slug '${slug}'`;
