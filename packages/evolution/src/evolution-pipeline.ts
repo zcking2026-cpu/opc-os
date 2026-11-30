@@ -1,0 +1,2774 @@
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  CAPABILITY_KINDS,
+  CHANGE_DECISIONS,
+  CHANGE_PROPOSAL_STATUSES,
+  analyzePatchEvolutionImpact,
+  assertChangeProposalTransition,
+  type CapabilityKind,
+  type ChangeDecision,
+  type ChangeProposalStatus,
+  type EvaluationVerdict,
+} from '@opc/domain';
+import {
+  HOLDOUT_NEWS_BATCH_V1,
+  assertSafeCodingEnv,
+  createNewsDeduperCodingTaskInput,
+  createPromotedSandboxedMcpTool,
+  type HoldoutNewsItem,
+  type LocalArtifactStore,
+  type ManagedMcpGateway,
+  type SandboxedBuildResult,
+  type SandboxedCodingRuntimeAdapter,
+  type SandboxedCodingTaskRequest,
+  type SandboxRunnerPort,
+} from '@opc/gateway';
+import {
+  CommandBus,
+  assertNonEmptyText,
+  assertPositiveSafeInt,
+  parseBigIntColumn,
+  parseSafeIntColumn,
+  parseTimestampColumn,
+  type CommandExecutionResult,
+  type DeniedAuditEntry,
+  type LockedCommandTx,
+  type PartialAuthContextOverrides,
+} from '@opc/kernel';
+import {
+  OpcError,
+  canonicalizeJson,
+  capabilityId,
+  changeDecisionId,
+  changeProposalId,
+  companyId,
+  evaluationId,
+  microUsd,
+  nonNegativeMicroUsd,
+  orgId,
+  principalId,
+  type ChangeDecisionId,
+  type ChangeProposalId,
+  type CompanyId,
+  type EvaluationId,
+  type MicroUsd,
+  type OrgId,
+  type PrincipalId,
+} from '@opc/shared';
+import type { PoolClient } from 'pg';
+import {
+  publishCapability,
+  quarantineOrRevokeCapability,
+  recordCapabilityEvaluation,
+  registerCapabilityVersion,
+  transitionCapabilityVersion,
+  type CapabilityEvaluationView,
+  type CapabilityProfileMetricView,
+  type CapabilityVersionView,
+  type PublishCapabilityResult,
+  type QuarantineOrRevokeCapabilityResult,
+  type RegisterCapabilityVersionResult,
+} from './capability-registry.js';
+
+const SAFE_SLUG_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
+const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
+const FORBIDDEN_SLUGS: ReadonlySet<string> = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+  'tostring',
+  'valueof',
+  'hasownproperty',
+]);
+const CAPABILITY_KIND_SET: ReadonlySet<string> = new Set(CAPABILITY_KINDS);
+const CHANGE_PROPOSAL_STATUS_SET: ReadonlySet<string> = new Set(CHANGE_PROPOSAL_STATUSES);
+const CHANGE_DECISION_SET: ReadonlySet<string> = new Set(CHANGE_DECISIONS);
+
+export interface ChangeProposalView {
+  readonly proposalId: ChangeProposalId;
+  readonly companyId: CompanyId;
+  readonly proposerPrincipalId: PrincipalId;
+  readonly implementerPrincipalId: PrincipalId | null;
+  readonly evaluatorPrincipalId: PrincipalId | null;
+  readonly title: string;
+  readonly targetCapabilitySlug: string;
+  readonly status: ChangeProposalStatus;
+  readonly baselineHash: string;
+  readonly candidateHash: string | null;
+  readonly touchedPaths: readonly string[];
+  readonly diffDigest: string | null;
+  readonly rdClientRequestKey: string | null;
+  readonly rdArtifactRef: string | null;
+  readonly rdCostMicroUsd: string;
+  readonly evalCostMicroUsd: string;
+  readonly trafficCapBps: number;
+  readonly costCapMicroUsd: string;
+  readonly targetCapabilityVersionId: string | null;
+  readonly version: number;
+  readonly createdAtIso: string;
+  readonly updatedAtIso: string;
+}
+
+export interface ChangeDecisionView {
+  readonly decisionId: ChangeDecisionId;
+  readonly companyId: CompanyId;
+  readonly proposalId: ChangeProposalId;
+  readonly decision: ChangeDecision;
+  readonly deciderPrincipalId: PrincipalId;
+  readonly baselineHashAtDecision: string;
+  readonly evaluationId: EvaluationId | null;
+  readonly reason: string;
+  readonly createdAtIso: string;
+}
+
+export interface DetectRepetitionFrictionInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly orgId?: OrgId;
+  readonly scopeRef?: string;
+  readonly purpose?: string;
+  readonly minOccurrences?: number;
+  readonly minAvgCostMicroUsd?: MicroUsd;
+  readonly limit?: number;
+}
+
+export interface FrictionCandidate {
+  readonly patternKey: string;
+  readonly purpose: string;
+  readonly scopeRef: string;
+  readonly occurrences: number;
+  readonly successCount: number;
+  readonly failureCount: number;
+  readonly totalCostMicroUsd: string;
+  readonly avgCostMicroUsd: string;
+  readonly avgDurationMs: number;
+  readonly shouldAutomate: boolean;
+  readonly recommendedKind: 'Tool' | 'Skill';
+  readonly recommendedSlug: string;
+  readonly sampleExperienceIds: readonly string[];
+}
+
+export interface DetectRepetitionFrictionResult {
+  readonly shouldAutomate: boolean;
+  readonly scannedCount: number;
+  readonly minOccurrences: number;
+  readonly minAvgCostMicroUsd: string;
+  readonly candidates: readonly FrictionCandidate[];
+}
+
+export interface ListChangeProposalsInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly status?: ChangeProposalStatus;
+  readonly limit?: number;
+}
+
+export interface GetChangeProposalInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly proposalId: ChangeProposalId;
+}
+
+export interface GetChangeProposalResult {
+  readonly proposal: ChangeProposalView;
+  readonly decisions: readonly ChangeDecisionView[];
+}
+
+export interface ProposeChangeInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly idempotencyKey: string;
+  readonly title: string;
+  readonly targetCapabilitySlug: string;
+  readonly baselineHash: string;
+  readonly touchedPaths: readonly string[];
+  readonly diffText?: string;
+  readonly lineageTargetRefs?: readonly string[];
+  readonly agentSelfReportedDomains?: readonly string[];
+  readonly trafficCapBps?: number;
+  readonly costCapMicroUsd: MicroUsd;
+}
+
+export interface RunSandboxedRdTaskDeps {
+  readonly codingRuntime: SandboxedCodingRuntimeAdapter;
+  readonly artifactStore: LocalArtifactStore;
+}
+
+export interface RunSandboxedRdTaskInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly idempotencyKey: string;
+  readonly proposalId: ChangeProposalId;
+  readonly rdClientRequestKey: string;
+  readonly capabilityKind?: CapabilityKind;
+  readonly workspacePath?: string;
+  readonly prompt?: string;
+  readonly command?: readonly string[];
+  readonly inputFiles?: Readonly<Record<string, string | Uint8Array>>;
+  readonly outputFilePaths?: readonly string[];
+  readonly entryScriptPath?: string;
+  readonly toolName?: string;
+  readonly agentSelfReportedDomains?: readonly string[];
+  readonly rdCostMicroUsd?: MicroUsd;
+  readonly worstCaseCostMicroUsd?: MicroUsd;
+  readonly timeoutMs?: number;
+  readonly env?: Readonly<Record<string, string>>;
+}
+
+export interface RunSandboxedRdTaskResult {
+  readonly status: 'completed' | 'failed' | 'unknown';
+  readonly proposal: ChangeProposalView;
+  readonly capability: RegisterCapabilityVersionResult | null;
+  readonly buildResult: SandboxedBuildResult | null;
+  readonly replayed: boolean;
+  readonly reason: string;
+}
+
+export interface VerifyChangeCandidateDeps {
+  readonly sandboxRunner: SandboxRunnerPort;
+  readonly artifactStore: LocalArtifactStore;
+}
+
+export interface VerifyChangeCandidateInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly idempotencyKey: string;
+  readonly proposalId: ChangeProposalId;
+  readonly datasetId?: string;
+  readonly holdoutItems?: readonly HoldoutNewsItem[];
+  readonly expectedContentSha256?: string;
+  readonly rubricHash?: string;
+  readonly evalCostMicroUsd?: MicroUsd;
+  readonly timeoutMs?: number;
+}
+
+export interface VerifyChangeCandidateResult {
+  readonly proposal: ChangeProposalView;
+  readonly verdict: EvaluationVerdict;
+  readonly actualSha256: string | null;
+  readonly expectedContentSha256: string;
+  readonly evaluation: CapabilityEvaluationView;
+  readonly profileMetric: CapabilityProfileMetricView | null;
+  readonly capabilityVersion: CapabilityVersionView;
+}
+
+export interface DecideChangeProposalDeps {
+  readonly mcpGateway?: ManagedMcpGateway;
+  readonly sandboxRunner?: SandboxRunnerPort;
+  readonly artifactStore?: LocalArtifactStore;
+}
+
+export interface DecideChangeProposalInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly idempotencyKey: string;
+  readonly proposalId: ChangeProposalId;
+  readonly decision: ChangeDecision;
+  readonly currentBaselineHash?: string;
+  readonly evaluationId?: EvaluationId;
+  readonly diffText?: string;
+  readonly toolName?: string;
+  readonly revokeAction?: 'QUARANTINE' | 'REVOKE';
+  readonly reason: string;
+}
+
+export interface DecideChangeProposalResult {
+  readonly proposal: ChangeProposalView;
+  readonly decision: ChangeDecisionView;
+  readonly capabilityPublishResult: PublishCapabilityResult | null;
+  readonly capabilityRevokeResult: QuarantineOrRevokeCapabilityResult | null;
+  readonly registeredToolName: string | null;
+  readonly unregisteredToolName: string | null;
+}
+
+interface RawChangeProposalRow {
+  readonly company_id: string;
+  readonly id: string;
+  readonly proposer_principal_id: string;
+  readonly implementer_principal_id: string | null;
+  readonly evaluator_principal_id: string | null;
+  readonly title: string;
+  readonly target_capability_slug: string;
+  readonly status: ChangeProposalStatus;
+  readonly baseline_hash: string;
+  readonly candidate_hash: string | null;
+  readonly touched_paths_json: unknown;
+  readonly diff_digest: string | null;
+  readonly rd_client_request_key: string | null;
+  readonly rd_artifact_ref: string | null;
+  readonly rd_cost_micro_usd: string | number;
+  readonly eval_cost_micro_usd: string | number;
+  readonly traffic_cap_bps: string | number;
+  readonly cost_cap_micro_usd: string | number;
+  readonly target_capability_version_id: string | null;
+  readonly version: string | number;
+  readonly created_at: Date | string;
+  readonly updated_at: Date | string;
+}
+
+interface RawChangeDecisionRow {
+  readonly company_id: string;
+  readonly id: string;
+  readonly proposal_id: string;
+  readonly decision: ChangeDecision;
+  readonly decider_principal_id: string;
+  readonly baseline_hash_at_decision: string;
+  readonly evaluation_id: string | null;
+  readonly reason: string;
+  readonly created_at: Date | string;
+}
+
+interface RawExperienceRow {
+  readonly id: string;
+  readonly scope_ref: string;
+  readonly purpose: string;
+  readonly outcome_kind: 'SUCCESS' | 'FAILURE';
+  readonly sanitized_payload_json: unknown;
+  readonly cost_micro_usd: string | number;
+  readonly duration_ms: string | number;
+}
+
+interface RawCapVersionInternalRow {
+  readonly id: string;
+  readonly capability_id: string;
+  readonly kind: CapabilityKind;
+  readonly status: string;
+  readonly producer_principal_id: string;
+  readonly content_hash: string;
+  readonly artifact_ref: string | null;
+  readonly spec_json: unknown;
+  readonly last_evaluation_id: string | null;
+  readonly slug: string;
+  readonly description: string;
+}
+
+interface RawEvaluationInternalRow {
+  readonly id: string;
+  readonly capability_version_id: string;
+  readonly reviewer_principal_id: string;
+  readonly verdict: EvaluationVerdict;
+}
+
+const CHANGE_PROPOSAL_COLUMNS = `
+  company_id, id, proposer_principal_id, implementer_principal_id, evaluator_principal_id,
+  title, target_capability_slug, status, baseline_hash, candidate_hash, touched_paths_json,
+  diff_digest, rd_client_request_key, rd_artifact_ref, rd_cost_micro_usd, eval_cost_micro_usd,
+  traffic_cap_bps, cost_cap_micro_usd, target_capability_version_id, version, created_at, updated_at
+`;
+
+function sha256Hex(value: string): string {
+  return createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+function sha256Canonical(value: unknown): string {
+  return sha256Hex(canonicalizeJson(value));
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function parseJsonRecord(value: unknown): Record<string, unknown> {
+  return isPlainRecord(value) ? value : {};
+}
+
+function parseJsonStringArray(value: unknown): readonly string[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value.filter((item): item is string => typeof item === 'string');
+}
+
+function assertValidSlug(raw: string): string {
+  const trimmed = assertNonEmptyText(raw, 'targetCapabilitySlug');
+  if (!SAFE_SLUG_PATTERN.test(trimmed) || FORBIDDEN_SLUGS.has(trimmed.toLowerCase())) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      'targetCapabilitySlug must match ^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$',
+      { targetCapabilitySlug: raw },
+    );
+  }
+  return trimmed;
+}
+
+function assertSha256Hex(raw: string, field: string): string {
+  if (typeof raw !== 'string' || !SHA256_HEX_PATTERN.test(raw)) {
+    throw new OpcError('VALIDATION_ERROR', `${field} must be a 64-character lowercase hex SHA-256`, {
+      field,
+    });
+  }
+  return raw;
+}
+
+function assertMicroUsdBigInt(value: unknown, field: string): MicroUsd {
+  if (typeof value !== 'bigint') {
+    throw new OpcError('VALIDATION_ERROR', `${field} must be a MicroUsd bigint`, { field });
+  }
+  return nonNegativeMicroUsd(value);
+}
+
+function assertValidEnum<T extends string>(
+  value: unknown,
+  allowed: ReadonlySet<string>,
+  field: string,
+): T {
+  if (typeof value !== 'string' || !allowed.has(value)) {
+    throw new OpcError('VALIDATION_ERROR', `Invalid ${field}: ${String(value)}`, {
+      field,
+      value,
+    });
+  }
+  return value as T;
+}
+
+function parseLimit(value: number | undefined, defaultLimit: number, maxLimit: number): number {
+  if (value === undefined) {
+    return defaultLimit;
+  }
+  const valid = assertPositiveSafeInt(value, 'limit');
+  if (valid > maxLimit) {
+    throw new OpcError('VALIDATION_ERROR', `limit exceeds maximum (${maxLimit})`, {
+      limit: valid,
+      maxLimit,
+    });
+  }
+  return valid;
+}
+
+function parseTrafficCapBps(value: number | undefined): number {
+  const resolved = value ?? 1_000;
+  if (!Number.isInteger(resolved) || resolved < 0 || resolved > 10_000) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      'trafficCapBps must be an integer between 0 and 10000',
+      { trafficCapBps: resolved },
+    );
+  }
+  return resolved;
+}
+
+function deriveRecommendedSlug(patternKey: string): string {
+  const cleaned = patternKey
+    .toLowerCase()
+    .replace(/[^a-z0-9._:-]+/g, '-')
+    .replace(/^[^a-z0-9]+/, '')
+    .slice(0, 100);
+  return `auto.${cleaned.length > 0 ? cleaned : 'tool'}`;
+}
+
+function buildSafeQaRunId(proposalId: string): string {
+  return `qa_${proposalId.replace(/-/g, '').slice(0, 16)}_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+}
+
+async function resolveChangeProposalVerifyAuthContext(
+  tx: LockedCommandTx,
+  targetProposalId: ChangeProposalId,
+  setDeniedAudit?: (entry: DeniedAuditEntry) => void,
+): Promise<PartialAuthContextOverrides> {
+  const propRes = await tx.client.query<{
+    readonly company_id: string;
+    readonly proposer_principal_id: string;
+    readonly implementer_principal_id: string | null;
+  }>(
+    `SELECT company_id, proposer_principal_id, implementer_principal_id
+     FROM opc.change_proposal
+     WHERE id = $1`,
+    [targetProposalId],
+  );
+  const propRow = propRes.rows[0];
+  if (propRow === undefined) {
+    throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Change proposal not found or access denied');
+  }
+  if (propRow.company_id !== tx.companyId) {
+    return {
+      resource: {
+        companyId: tx.companyId,
+        nestedCompanyIds: [companyId(propRow.company_id)],
+      },
+    };
+  }
+  const producerId = principalId(
+    propRow.implementer_principal_id ?? propRow.proposer_principal_id,
+  );
+  if (setDeniedAudit !== undefined && tx.actor.principalId === producerId) {
+    setDeniedAudit({
+      companyId: tx.companyId,
+      principalId: tx.actor.principalId,
+      operation: 'VerifyStep',
+      targetType: 'change_proposal',
+      targetId: targetProposalId,
+      reason: 'Separation of duties violation: evaluator cannot be proposal implementer or proposer',
+      metadata: {
+        action: 'verify_change_candidate',
+        proposerPrincipalId: propRow.proposer_principal_id,
+        implementerPrincipalId: propRow.implementer_principal_id,
+      },
+    });
+  }
+  return {
+    resource: {
+      companyId: tx.companyId,
+      producerPrincipalId: producerId,
+    },
+  };
+}
+
+function mapChangeProposalRow(row: RawChangeProposalRow): ChangeProposalView {
+  return {
+    proposalId: changeProposalId(row.id),
+    companyId: companyId(row.company_id),
+    proposerPrincipalId: principalId(row.proposer_principal_id),
+    implementerPrincipalId:
+      row.implementer_principal_id !== null ? principalId(row.implementer_principal_id) : null,
+    evaluatorPrincipalId:
+      row.evaluator_principal_id !== null ? principalId(row.evaluator_principal_id) : null,
+    title: row.title,
+    targetCapabilitySlug: row.target_capability_slug,
+    status: row.status,
+    baselineHash: row.baseline_hash,
+    candidateHash: row.candidate_hash,
+    touchedPaths: parseJsonStringArray(row.touched_paths_json),
+    diffDigest: row.diff_digest,
+    rdClientRequestKey: row.rd_client_request_key,
+    rdArtifactRef: row.rd_artifact_ref,
+    rdCostMicroUsd: parseBigIntColumn(
+      row.rd_cost_micro_usd,
+      'change_proposal.rd_cost_micro_usd',
+    ).toString(),
+    evalCostMicroUsd: parseBigIntColumn(
+      row.eval_cost_micro_usd,
+      'change_proposal.eval_cost_micro_usd',
+    ).toString(),
+    trafficCapBps: parseSafeIntColumn(row.traffic_cap_bps, 'change_proposal.traffic_cap_bps'),
+    costCapMicroUsd: parseBigIntColumn(
+      row.cost_cap_micro_usd,
+      'change_proposal.cost_cap_micro_usd',
+    ).toString(),
+    targetCapabilityVersionId: row.target_capability_version_id,
+    version: parseSafeIntColumn(row.version, 'change_proposal.version'),
+    createdAtIso: parseTimestampColumn(row.created_at, 'change_proposal.created_at').iso,
+    updatedAtIso: parseTimestampColumn(row.updated_at, 'change_proposal.updated_at').iso,
+  };
+}
+
+function mapChangeDecisionRow(row: RawChangeDecisionRow): ChangeDecisionView {
+  return {
+    decisionId: changeDecisionId(row.id),
+    companyId: companyId(row.company_id),
+    proposalId: changeProposalId(row.proposal_id),
+    decision: row.decision,
+    deciderPrincipalId: principalId(row.decider_principal_id),
+    baselineHashAtDecision: row.baseline_hash_at_decision,
+    evaluationId: row.evaluation_id !== null ? evaluationId(row.evaluation_id) : null,
+    reason: row.reason,
+    createdAtIso: parseTimestampColumn(row.created_at, 'change_decision.created_at').iso,
+  };
+}
+
+async function executeWithDeniedAudit<TResult>(
+  fn: (setDeniedAudit: (entry: DeniedAuditEntry) => void) => Promise<CommandExecutionResult<TResult>>,
+  bus: CommandBus,
+): Promise<CommandExecutionResult<TResult>> {
+  let deniedAuditEntry: DeniedAuditEntry | null = null;
+  try {
+    return await fn((entry) => {
+      deniedAuditEntry = entry;
+    });
+  } catch (error) {
+    if (deniedAuditEntry !== null) {
+      await bus.recordDeniedAudit(deniedAuditEntry);
+    }
+    throw error;
+  }
+}
+
+type TenantRefTable = 'opc.organization' | 'opc.change_proposal' | 'opc.evaluation_record';
+
+async function collectNestedCompanyContext(
+  client: PoolClient,
+  targetCompanyId: CompanyId,
+  refs: readonly { readonly table: TenantRefTable; readonly id: string | null | undefined }[],
+): Promise<PartialAuthContextOverrides> {
+  const nestedCompanyIds: CompanyId[] = [];
+  for (const ref of refs) {
+    if (ref.id === undefined || ref.id === null) {
+      continue;
+    }
+    const res = await client.query<{ readonly company_id: string }>(
+      `SELECT company_id FROM ${ref.table} WHERE id = $1`,
+      [ref.id],
+    );
+    const found = res.rows[0];
+    if (found !== undefined) {
+      nestedCompanyIds.push(companyId(found.company_id));
+    }
+  }
+  if (nestedCompanyIds.length === 0) {
+    return {};
+  }
+  return {
+    resource: {
+      companyId: targetCompanyId,
+      nestedCompanyIds,
+    },
+  };
+}
+
+async function loadChangeProposalInTx(
+  client: PoolClient,
+  targetCompanyId: CompanyId,
+  proposalId: ChangeProposalId,
+  forUpdate: boolean,
+): Promise<RawChangeProposalRow | null> {
+  const lockSql = forUpdate ? 'FOR UPDATE' : '';
+  const res = await client.query<RawChangeProposalRow>(
+    `SELECT ${CHANGE_PROPOSAL_COLUMNS}
+     FROM opc.change_proposal
+     WHERE company_id = $1 AND id = $2
+     ${lockSql}`,
+    [targetCompanyId, proposalId],
+  );
+  return res.rows[0] ?? null;
+}
+
+async function loadCapabilityVersionWithIdentityInTx(
+  client: PoolClient,
+  targetCompanyId: CompanyId,
+  versionId: string,
+): Promise<RawCapVersionInternalRow | null> {
+  const res = await client.query<RawCapVersionInternalRow>(
+    `SELECT cv.id, cv.capability_id, cv.kind, cv.status, cv.producer_principal_id,
+            cv.content_hash, cv.artifact_ref, cv.spec_json, cv.last_evaluation_id,
+            ci.slug, ci.description
+     FROM opc.capability_version cv
+     JOIN opc.capability_identity ci
+       ON ci.company_id = cv.company_id
+      AND ci.id = cv.capability_id
+     WHERE cv.company_id = $1 AND cv.id = $2`,
+    [targetCompanyId, versionId],
+  );
+  return res.rows[0] ?? null;
+}
+
+async function rejectProposalAfterFailure(
+  bus: CommandBus,
+  params: {
+    readonly companyId: CompanyId;
+    readonly actorPrincipalId: PrincipalId;
+    readonly idempotencyKey: string;
+    readonly proposalId: ChangeProposalId;
+    readonly summary: string;
+    readonly eventType: string;
+    readonly eventPayload?: Record<string, unknown>;
+  },
+): Promise<ChangeProposalView> {
+  const res = await bus.execute<ChangeProposalView>({
+    command: 'RouteOrgRequest',
+    companyId: params.companyId,
+    actorPrincipalId: params.actorPrincipalId,
+    idempotencyKey: params.idempotencyKey,
+    payload: {
+      action: 'reject_change_proposal_rd',
+      proposalId: params.proposalId,
+      summary: params.summary,
+      eventType: params.eventType,
+    },
+    resolveAuthContext: async (tx) =>
+      await collectNestedCompanyContext(tx.client, tx.companyId, [
+        { table: 'opc.change_proposal', id: params.proposalId },
+      ]),
+    handler: async (tx) => {
+      const row = await loadChangeProposalInTx(tx.client, tx.companyId, params.proposalId, true);
+      if (row === null) {
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Change proposal not found or access denied');
+      }
+      if (row.status !== 'REJECTED') {
+        assertChangeProposalTransition(row.status, 'REJECTED');
+      }
+      const updatedRes = await tx.client.query<RawChangeProposalRow>(
+        `UPDATE opc.change_proposal
+         SET status = 'REJECTED',
+             version = version + 1,
+             updated_at = clock_timestamp()
+         WHERE company_id = $1 AND id = $2
+         RETURNING ${CHANGE_PROPOSAL_COLUMNS}`,
+        [tx.companyId, params.proposalId],
+      );
+      const view = mapChangeProposalRow(updatedRes.rows[0]!);
+      return {
+        result: view,
+        targetType: 'change_proposal',
+        targetId: params.proposalId,
+        auditSummary: params.summary,
+        events: [
+          {
+            eventType: params.eventType,
+            aggregateType: 'change_proposal',
+            aggregateId: params.proposalId,
+            correlationKey: params.proposalId,
+            payload: {
+              proposalId: params.proposalId,
+              ...(params.eventPayload ?? {}),
+            },
+          },
+        ],
+      };
+    },
+  });
+  return res.result;
+}
+
+/**
+ * Scans `opc.execution_experience` for repeated execution patterns exceeding `minOccurrences`
+ * and `minAvgCostMicroUsd` (`QueryAuthorizedView`), recommending deterministic automation.
+ */
+export async function detectRepetitionFriction(
+  bus: CommandBus,
+  input: DetectRepetitionFrictionInput,
+): Promise<CommandExecutionResult<DetectRepetitionFrictionResult>> {
+  const filterOrgId =
+    input.orgId !== undefined ? orgId(input.orgId) : null;
+  const filterScopeRef =
+    input.scopeRef !== undefined ? assertNonEmptyText(input.scopeRef, 'scopeRef') : null;
+  const filterPurpose =
+    input.purpose !== undefined ? assertNonEmptyText(input.purpose, 'purpose') : null;
+  const minOccurrences =
+    input.minOccurrences !== undefined
+      ? assertPositiveSafeInt(input.minOccurrences, 'minOccurrences')
+      : 3;
+  const minAvgCostMicroUsd =
+    input.minAvgCostMicroUsd !== undefined
+      ? assertMicroUsdBigInt(input.minAvgCostMicroUsd, 'minAvgCostMicroUsd')
+      : microUsd(0n);
+  const limit = parseLimit(input.limit, 50, 500);
+
+  return await bus.execute<DetectRepetitionFrictionResult>({
+    command: 'QueryAuthorizedView',
+    companyId: input.companyId,
+    actorPrincipalId: input.actorPrincipalId,
+    payload: {
+      view: 'DetectRepetitionFriction',
+      orgId: filterOrgId,
+      scopeRef: filterScopeRef,
+      purpose: filterPurpose,
+      minOccurrences,
+      minAvgCostMicroUsd: minAvgCostMicroUsd.toString(),
+      limit,
+    },
+    resolveAuthContext: async (tx) =>
+      await collectNestedCompanyContext(tx.client, tx.companyId, [
+        { table: 'opc.organization', id: filterOrgId },
+      ]),
+    handler: async (tx) => {
+      const res = await tx.client.query<RawExperienceRow>(
+        `SELECT id, scope_ref, purpose, outcome_kind, sanitized_payload_json, cost_micro_usd, duration_ms
+         FROM opc.execution_experience
+         WHERE company_id = $1
+           AND ($2::uuid IS NULL OR org_id = $2)
+           AND ($3::text IS NULL OR scope_ref = $3)
+           AND ($4::text IS NULL OR purpose = $4)
+         ORDER BY created_at DESC, id ASC`,
+        [tx.companyId, filterOrgId, filterScopeRef, filterPurpose],
+      );
+
+      interface MutableGroup {
+        readonly patternKey: string;
+        readonly purpose: string;
+        readonly scopeRef: string;
+        occurrences: number;
+        successCount: number;
+        failureCount: number;
+        totalCostMicroUsd: bigint;
+        totalDurationMs: number;
+        recommendedKind: 'Tool' | 'Skill';
+        readonly sampleExperienceIds: string[];
+      }
+
+      const groups = new Map<string, MutableGroup>();
+      for (const row of res.rows) {
+        const payload = parseJsonRecord(row.sanitized_payload_json);
+        const explicitKey =
+          typeof payload['patternKey'] === 'string' && payload['patternKey'].trim().length > 0
+            ? payload['patternKey'].trim()
+            : null;
+        const patternKey = explicitKey ?? `${row.purpose}:${row.scope_ref}`;
+        const rowCost = parseBigIntColumn(row.cost_micro_usd, 'execution_experience.cost_micro_usd');
+        const rowDuration = parseSafeIntColumn(row.duration_ms, 'execution_experience.duration_ms');
+        const preferredKind = payload['recommendedKind'] === 'Skill' ? 'Skill' : 'Tool';
+
+        let group = groups.get(patternKey);
+        if (group === undefined) {
+          group = {
+            patternKey,
+            purpose: row.purpose,
+            scopeRef: row.scope_ref,
+            occurrences: 0,
+            successCount: 0,
+            failureCount: 0,
+            totalCostMicroUsd: 0n,
+            totalDurationMs: 0,
+            recommendedKind: preferredKind,
+            sampleExperienceIds: [],
+          };
+          groups.set(patternKey, group);
+        }
+
+        group.occurrences += 1;
+        if (row.outcome_kind === 'SUCCESS') {
+          group.successCount += 1;
+        } else {
+          group.failureCount += 1;
+        }
+        group.totalCostMicroUsd += rowCost;
+        group.totalDurationMs += rowDuration;
+        if (group.sampleExperienceIds.length < 10) {
+          group.sampleExperienceIds.push(row.id);
+        }
+      }
+
+      const candidates: FrictionCandidate[] = [];
+      for (const group of groups.values()) {
+        if (group.occurrences < minOccurrences) {
+          continue;
+        }
+        const avgCostMicroUsd = group.totalCostMicroUsd / BigInt(group.occurrences);
+        if (avgCostMicroUsd < minAvgCostMicroUsd) {
+          continue;
+        }
+        candidates.push({
+          patternKey: group.patternKey,
+          purpose: group.purpose,
+          scopeRef: group.scopeRef,
+          occurrences: group.occurrences,
+          successCount: group.successCount,
+          failureCount: group.failureCount,
+          totalCostMicroUsd: group.totalCostMicroUsd.toString(),
+          avgCostMicroUsd: avgCostMicroUsd.toString(),
+          avgDurationMs: Math.round(group.totalDurationMs / group.occurrences),
+          shouldAutomate: true,
+          recommendedKind: group.recommendedKind,
+          recommendedSlug: deriveRecommendedSlug(group.patternKey),
+          sampleExperienceIds: group.sampleExperienceIds,
+        });
+      }
+
+      candidates.sort((a, b) => {
+        const costA = BigInt(a.totalCostMicroUsd);
+        const costB = BigInt(b.totalCostMicroUsd);
+        if (costB > costA) {
+          return 1;
+        }
+        if (costB < costA) {
+          return -1;
+        }
+        if (b.occurrences !== a.occurrences) {
+          return b.occurrences - a.occurrences;
+        }
+        return a.patternKey < b.patternKey ? -1 : a.patternKey > b.patternKey ? 1 : 0;
+      });
+
+      const limited = candidates.slice(0, limit);
+      return {
+        result: {
+          shouldAutomate: limited.length > 0,
+          scannedCount: res.rows.length,
+          minOccurrences,
+          minAvgCostMicroUsd: minAvgCostMicroUsd.toString(),
+          candidates: limited,
+        },
+        targetType: 'execution_experience',
+        targetId: tx.companyId,
+        auditSummary: `Scanned ${res.rows.length} execution experiences; found ${limited.length} friction candidate(s)`,
+      };
+    },
+  });
+}
+
+/**
+ * Lists tenant evolution `change_proposal` rows (`QueryAuthorizedView`).
+ */
+export async function listChangeProposals(
+  bus: CommandBus,
+  input: ListChangeProposalsInput,
+): Promise<CommandExecutionResult<readonly ChangeProposalView[]>> {
+  const statusFilter =
+    input.status !== undefined
+      ? assertValidEnum<ChangeProposalStatus>(input.status, CHANGE_PROPOSAL_STATUS_SET, 'status')
+      : null;
+  const limit = parseLimit(input.limit, 50, 500);
+
+  return await bus.execute<readonly ChangeProposalView[]>({
+    command: 'QueryAuthorizedView',
+    companyId: input.companyId,
+    actorPrincipalId: input.actorPrincipalId,
+    payload: {
+      view: 'ListChangeProposals',
+      status: statusFilter,
+      limit,
+    },
+    handler: async (tx) => {
+      const res = await tx.client.query<RawChangeProposalRow>(
+        `SELECT ${CHANGE_PROPOSAL_COLUMNS}
+         FROM opc.change_proposal
+         WHERE company_id = $1
+           AND ($2::text IS NULL OR status = $2)
+         ORDER BY created_at DESC, id ASC
+         LIMIT $3`,
+        [tx.companyId, statusFilter, limit],
+      );
+      const views = res.rows.map(mapChangeProposalRow);
+      return {
+        result: views,
+        targetType: 'change_proposal',
+        targetId: tx.companyId,
+        auditSummary: `Listed ${views.length} change proposal(s)`,
+      };
+    },
+  });
+}
+
+/**
+ * Retrieves a single `change_proposal` and its immutable `change_decision` history (`QueryAuthorizedView`).
+ */
+export async function getChangeProposal(
+  bus: CommandBus,
+  input: GetChangeProposalInput,
+): Promise<CommandExecutionResult<GetChangeProposalResult>> {
+  const targetProposalId = changeProposalId(input.proposalId);
+
+  return await bus.execute<GetChangeProposalResult>({
+    command: 'QueryAuthorizedView',
+    companyId: input.companyId,
+    actorPrincipalId: input.actorPrincipalId,
+    payload: {
+      view: 'GetChangeProposal',
+      proposalId: targetProposalId,
+    },
+    resolveAuthContext: async (tx) =>
+      await collectNestedCompanyContext(tx.client, tx.companyId, [
+        { table: 'opc.change_proposal', id: targetProposalId },
+      ]),
+    handler: async (tx) => {
+      const proposalRow = await loadChangeProposalInTx(
+        tx.client,
+        tx.companyId,
+        targetProposalId,
+        false,
+      );
+      if (proposalRow === null) {
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Change proposal not found or access denied');
+      }
+
+      const decisionsRes = await tx.client.query<RawChangeDecisionRow>(
+        `SELECT company_id, id, proposal_id, decision, decider_principal_id,
+                baseline_hash_at_decision, evaluation_id, reason, created_at
+         FROM opc.change_decision
+         WHERE company_id = $1 AND proposal_id = $2
+         ORDER BY created_at ASC, id ASC`,
+        [tx.companyId, targetProposalId],
+      );
+
+      return {
+        result: {
+          proposal: mapChangeProposalRow(proposalRow),
+          decisions: decisionsRes.rows.map(mapChangeDecisionRow),
+        },
+        targetType: 'change_proposal',
+        targetId: targetProposalId,
+        auditSummary: `Inspected change proposal ${targetProposalId}`,
+      };
+    },
+  });
+}
+
+/**
+ * Proposes an evolution change (`RouteOrgRequest`), running the Trusted Change-Impact Firewall
+ * on actual `touchedPaths`, `diffText`, and `lineageTargetRefs` fail-closed with durable `DENY` audit.
+ */
+export async function proposeChange(
+  bus: CommandBus,
+  input: ProposeChangeInput,
+): Promise<CommandExecutionResult<ChangeProposalView>> {
+  const title = assertNonEmptyText(input.title, 'title');
+  const targetCapabilitySlug = assertValidSlug(input.targetCapabilitySlug);
+  const baselineHash = assertSha256Hex(input.baselineHash, 'baselineHash');
+  const trafficCapBps = parseTrafficCapBps(input.trafficCapBps);
+  const costCapMicroUsd = assertMicroUsdBigInt(input.costCapMicroUsd, 'costCapMicroUsd');
+
+  if (!Array.isArray(input.touchedPaths)) {
+    throw new OpcError('VALIDATION_ERROR', 'touchedPaths must be an array of strings');
+  }
+  if (input.diffText !== undefined && typeof input.diffText !== 'string') {
+    throw new OpcError('VALIDATION_ERROR', 'diffText must be a string when provided');
+  }
+  if (input.lineageTargetRefs !== undefined && !Array.isArray(input.lineageTargetRefs)) {
+    throw new OpcError('VALIDATION_ERROR', 'lineageTargetRefs must be an array of strings');
+  }
+
+  return await executeWithDeniedAudit(
+    async (setDeniedAudit) =>
+      await bus.execute<ChangeProposalView>({
+        command: 'RouteOrgRequest',
+        companyId: input.companyId,
+        actorPrincipalId: input.actorPrincipalId,
+        idempotencyKey: input.idempotencyKey,
+        payload: {
+          action: 'propose_change',
+          title,
+          targetCapabilitySlug,
+          baselineHash,
+          touchedPaths: [...input.touchedPaths],
+          diffText: input.diffText ?? null,
+          lineageTargetRefs: input.lineageTargetRefs ? [...input.lineageTargetRefs] : null,
+          agentSelfReportedDomains: input.agentSelfReportedDomains
+            ? [...input.agentSelfReportedDomains]
+            : null,
+          trafficCapBps,
+          costCapMicroUsd: costCapMicroUsd.toString(),
+        },
+        handler: async (tx) => {
+          const impact = analyzePatchEvolutionImpact({
+            touchedPaths: input.touchedPaths,
+            ...(input.diffText !== undefined ? { diffText: input.diffText } : {}),
+            ...(input.lineageTargetRefs !== undefined
+              ? { lineageTargetRefs: input.lineageTargetRefs }
+              : {}),
+            ...(input.agentSelfReportedDomains !== undefined
+              ? { agentSelfReportedDomains: input.agentSelfReportedDomains }
+              : {}),
+            baselineHash,
+            authorPrincipalId: tx.actor.principalId,
+          });
+
+          if (!impact.allowed) {
+            setDeniedAudit({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'RouteOrgRequest',
+              targetType: 'change_proposal',
+              targetId: null,
+              reason: impact.reason,
+              metadata: {
+                action: 'propose_change',
+                targetCapabilitySlug,
+                violatedPaths: impact.violatedPaths ? [...impact.violatedPaths] : [],
+                violatedDomains: impact.violatedDomains ? [...impact.violatedDomains] : [],
+                agentSelfReportedDomains: input.agentSelfReportedDomains
+                  ? [...input.agentSelfReportedDomains]
+                  : [],
+              },
+            });
+            throw new OpcError(impact.code, impact.reason, {
+              targetCapabilitySlug,
+              violatedPaths: impact.violatedPaths,
+              violatedDomains: impact.violatedDomains,
+            });
+          }
+
+          const diffDigest =
+            input.diffText !== undefined && input.diffText.trim().length > 0
+              ? sha256Hex(input.diffText)
+              : null;
+          const newProposalId = changeProposalId(randomUUID());
+
+          const insertedRes = await tx.client.query<RawChangeProposalRow>(
+            `INSERT INTO opc.change_proposal (
+               company_id, id, proposer_principal_id, title, target_capability_slug,
+               status, baseline_hash, touched_paths_json, diff_digest,
+               traffic_cap_bps, cost_cap_micro_usd
+             ) VALUES ($1, $2, $3, $4, $5, 'DRAFT', $6, $7::jsonb, $8, $9, $10)
+             RETURNING ${CHANGE_PROPOSAL_COLUMNS}`,
+            [
+              tx.companyId,
+              newProposalId,
+              tx.actor.principalId,
+              title,
+              targetCapabilitySlug,
+              baselineHash,
+              JSON.stringify(impact.normalizedPaths),
+              diffDigest,
+              trafficCapBps,
+              costCapMicroUsd.toString(),
+            ],
+          );
+
+          const view = mapChangeProposalRow(insertedRes.rows[0]!);
+          return {
+            result: view,
+            targetType: 'change_proposal',
+            targetId: newProposalId,
+            auditSummary: `Proposed evolution change ${newProposalId} targeting ${targetCapabilitySlug}`,
+            events: [
+              {
+                eventType: 'evolution.proposal_created',
+                aggregateType: 'change_proposal',
+                aggregateId: newProposalId,
+                correlationKey: newProposalId,
+                payload: {
+                  proposalId: newProposalId,
+                  targetCapabilitySlug,
+                  baselineHash,
+                  touchedPaths: [...impact.normalizedPaths],
+                },
+              },
+            ],
+          };
+        },
+      }),
+    bus,
+  );
+}
+
+/**
+ * Executes sandboxed R&D coding in three safe phases:
+ * - Phase A (`RouteOrgRequest`): durably persists `rd_client_request_key` and transitions `DRAFT -> REVIEW` BEFORE container launch.
+ * - Phase B (outside DB lock): invokes `SandboxedCodingRuntimeAdapter.runSandboxedBuild` (`networkMode: 'none'`, zero host secrets).
+ * - Phase C (`RouteOrgRequest`): handles `UNKNOWN` cleanly without retrying, enforces Trusted Diff Firewall on actual outputs/diff
+ *   (persisting `REJECTED` + durable `DENY` audit on violation), stores artifacts, and registers a `DRAFT` `CapabilityVersion`.
+ */
+export async function runSandboxedRdTask(
+  bus: CommandBus,
+  deps: RunSandboxedRdTaskDeps,
+  input: RunSandboxedRdTaskInput,
+): Promise<CommandExecutionResult<RunSandboxedRdTaskResult>> {
+  const targetProposalId = changeProposalId(input.proposalId);
+  const rdClientRequestKey = assertNonEmptyText(input.rdClientRequestKey, 'rdClientRequestKey');
+  const capabilityKind = assertValidEnum<CapabilityKind>(
+    input.capabilityKind ?? 'Tool',
+    CAPABILITY_KIND_SET,
+    'capabilityKind',
+  );
+  if (capabilityKind === 'Knowledge' || capabilityKind === 'Strategy') {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      `Sandboxed R&D cannot target non-executable capability kind '${capabilityKind}'`,
+      { capabilityKind },
+    );
+  }
+  const explicitRdCostMicroUsd =
+    input.rdCostMicroUsd !== undefined
+      ? assertMicroUsdBigInt(input.rdCostMicroUsd, 'rdCostMicroUsd')
+      : undefined;
+  const worstCaseCostMicroUsd =
+    input.worstCaseCostMicroUsd !== undefined
+      ? assertMicroUsdBigInt(input.worstCaseCostMicroUsd, 'worstCaseCostMicroUsd')
+      : microUsd(0n);
+
+  // Validate coding sandbox env fail-closed before touching proposal state
+  assertSafeCodingEnv(input.env);
+
+  interface PhaseAPayload {
+    readonly dispatchAction: 'dispatch' | 'already_completed' | 'already_dispatched_unknown';
+    readonly proposal: ChangeProposalView;
+  }
+
+  const phaseAResult = await bus.execute<PhaseAPayload>({
+    command: 'RouteOrgRequest',
+    companyId: input.companyId,
+    actorPrincipalId: input.actorPrincipalId,
+    idempotencyKey: `${input.idempotencyKey}:phase_a`,
+    payload: {
+      action: 'rd_phase_a_prepare',
+      proposalId: targetProposalId,
+      rdClientRequestKey,
+      capabilityKind,
+      rdCostMicroUsd: explicitRdCostMicroUsd?.toString() ?? null,
+    },
+    resolveAuthContext: async (tx) =>
+      await collectNestedCompanyContext(tx.client, tx.companyId, [
+        { table: 'opc.change_proposal', id: targetProposalId },
+      ]),
+    handler: async (tx) => {
+      const row = await loadChangeProposalInTx(tx.client, tx.companyId, targetProposalId, true);
+      if (row === null) {
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Change proposal not found or access denied');
+      }
+
+      if (row.rd_client_request_key === rdClientRequestKey) {
+        const view = mapChangeProposalRow(row);
+        if (row.rd_artifact_ref !== null) {
+          return {
+            result: { dispatchAction: 'already_completed', proposal: view },
+            targetType: 'change_proposal',
+            targetId: targetProposalId,
+            auditSummary: `R&D task ${rdClientRequestKey} already completed for proposal ${targetProposalId}`,
+          };
+        }
+        return {
+          result: { dispatchAction: 'already_dispatched_unknown', proposal: view },
+          targetType: 'change_proposal',
+          targetId: targetProposalId,
+          auditSummary: `R&D task ${rdClientRequestKey} already dispatched without confirmed receipt (no retry)`,
+        };
+      }
+
+      if (row.rd_client_request_key !== null && row.rd_artifact_ref !== null) {
+        throw new OpcError(
+          'CONFLICT_CAS',
+          `Change proposal ${targetProposalId} already completed R&D under rdClientRequestKey "${row.rd_client_request_key}"`,
+          { proposalId: targetProposalId },
+        );
+      }
+
+      if (row.status === 'DRAFT') {
+        assertChangeProposalTransition('DRAFT', 'REVIEW');
+      } else if (row.status !== 'REVIEW') {
+        throw new OpcError(
+          'INVALID_STATE_TRANSITION',
+          `Cannot start R&D task for proposal in ${row.status} status`,
+          { proposalId: targetProposalId, status: row.status },
+        );
+      }
+
+      if (explicitRdCostMicroUsd !== undefined) {
+        const costCap = parseBigIntColumn(row.cost_cap_micro_usd, 'change_proposal.cost_cap_micro_usd');
+        if (explicitRdCostMicroUsd > costCap) {
+          throw new OpcError(
+            'BUDGET_EXCEEDED',
+            `R&D cost (${explicitRdCostMicroUsd.toString()}) exceeds proposal costCapMicroUsd (${costCap.toString()})`,
+            {
+              proposalId: targetProposalId,
+              rdCostMicroUsd: explicitRdCostMicroUsd.toString(),
+              costCapMicroUsd: costCap.toString(),
+            },
+          );
+        }
+      }
+
+      const updatedRes = await tx.client.query<RawChangeProposalRow>(
+        `UPDATE opc.change_proposal
+         SET status = 'REVIEW',
+             implementer_principal_id = $3,
+             rd_client_request_key = $4,
+             version = version + 1,
+             updated_at = clock_timestamp()
+         WHERE company_id = $1 AND id = $2
+         RETURNING ${CHANGE_PROPOSAL_COLUMNS}`,
+        [tx.companyId, targetProposalId, tx.actor.principalId, rdClientRequestKey],
+      );
+
+      const view = mapChangeProposalRow(updatedRes.rows[0]!);
+      return {
+        result: { dispatchAction: 'dispatch', proposal: view },
+        targetType: 'change_proposal',
+        targetId: targetProposalId,
+        auditSummary: `Prepared sandboxed R&D dispatch (${rdClientRequestKey}) for proposal ${targetProposalId}`,
+      };
+    },
+  });
+
+  // Handle idempotent replay or pre-existing dispatch without re-launching Docker
+  if (phaseAResult.replayed || phaseAResult.result.dispatchAction !== 'dispatch') {
+    const livePropRes = await getChangeProposal(bus, {
+      companyId: input.companyId,
+      actorPrincipalId: input.actorPrincipalId,
+      proposalId: targetProposalId,
+    });
+    const liveProposal = livePropRes.result.proposal;
+    if (liveProposal.rdArtifactRef !== null) {
+      return {
+        commandId: phaseAResult.commandId,
+        operation: phaseAResult.operation,
+        companyId: phaseAResult.companyId,
+        actorPrincipalId: phaseAResult.actorPrincipalId,
+        replayed: true,
+        requestHash: phaseAResult.requestHash,
+        result: {
+          status: 'completed',
+          proposal: liveProposal,
+          capability: null,
+          buildResult: null,
+          replayed: true,
+          reason: 'R&D task already completed (idempotent replay).',
+        },
+      };
+    }
+    return {
+      commandId: phaseAResult.commandId,
+      operation: phaseAResult.operation,
+      companyId: phaseAResult.companyId,
+      actorPrincipalId: phaseAResult.actorPrincipalId,
+      replayed: true,
+      requestHash: phaseAResult.requestHash,
+      result: {
+        status: liveProposal.status === 'REJECTED' ? 'failed' : 'unknown',
+        proposal: liveProposal,
+        capability: null,
+        buildResult: null,
+        replayed: true,
+        reason:
+          'R&D task previously dispatched without a confirmed completion receipt (UNKNOWN); no automatic retry.',
+      },
+    };
+  }
+
+  const preparedProposal = phaseAResult.result.proposal;
+
+  // Phase B: isolated Docker sandbox execution (outside DB lock)
+  const codingTaskReq: SandboxedCodingTaskRequest =
+    input.command !== undefined || input.inputFiles !== undefined || input.outputFilePaths !== undefined
+      ? {
+          taskId: `rd-${targetProposalId.slice(0, 8)}`,
+          workspacePath: input.workspacePath ?? '/workspace',
+          prompt: input.prompt ?? preparedProposal.title,
+          clientRequestKey: rdClientRequestKey,
+          companyId: input.companyId,
+          metadata: {
+            client_request_key: rdClientRequestKey,
+            proposal_id: targetProposalId,
+          },
+          ...(input.command !== undefined ? { command: input.command } : {}),
+          ...(input.inputFiles !== undefined ? { inputFiles: input.inputFiles } : {}),
+          ...(input.outputFilePaths !== undefined ? { outputFilePaths: input.outputFilePaths } : {}),
+          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+          ...(input.env !== undefined ? { env: input.env } : {}),
+        }
+      : createNewsDeduperCodingTaskInput({
+          taskId: `rd-${targetProposalId.slice(0, 8)}`,
+          workspacePath: input.workspacePath ?? '/workspace',
+          prompt: input.prompt ?? preparedProposal.title,
+          clientRequestKey: rdClientRequestKey,
+          companyId: input.companyId,
+          metadata: {
+            client_request_key: rdClientRequestKey,
+            proposal_id: targetProposalId,
+          },
+          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+          ...(input.env !== undefined ? { env: input.env } : {}),
+        });
+
+  const buildResult = await deps.codingRuntime.runSandboxedBuild(codingTaskReq);
+
+  // Phase C.1: Lost-receipt or timeout -> UNKNOWN without retrying
+  if (buildResult.result.status === 'unknown' || buildResult.result.status === 'timed_out') {
+    const unknownAuditRes = await bus.execute<ChangeProposalView>({
+      command: 'RouteOrgRequest',
+      companyId: input.companyId,
+      actorPrincipalId: input.actorPrincipalId,
+      idempotencyKey: `${input.idempotencyKey}:rd_unknown`,
+      payload: {
+        action: 'rd_phase_c_unknown',
+        proposalId: targetProposalId,
+        rdClientRequestKey,
+        summary: buildResult.result.summary,
+      },
+      resolveAuthContext: async (tx) =>
+        await collectNestedCompanyContext(tx.client, tx.companyId, [
+          { table: 'opc.change_proposal', id: targetProposalId },
+        ]),
+      handler: async (tx) => {
+        const row = await loadChangeProposalInTx(tx.client, tx.companyId, targetProposalId, true);
+        if (row === null) {
+          throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Change proposal not found or access denied');
+        }
+        const view = mapChangeProposalRow(row);
+        return {
+          result: view,
+          targetType: 'change_proposal',
+          targetId: targetProposalId,
+          auditSummary: `R&D task ${rdClientRequestKey} returned UNKNOWN: ${buildResult.result.summary}`,
+          events: [
+            {
+              eventType: 'evolution.rd_unknown',
+              aggregateType: 'change_proposal',
+              aggregateId: targetProposalId,
+              correlationKey: targetProposalId,
+              payload: {
+                proposalId: targetProposalId,
+                rdClientRequestKey,
+                summary: buildResult.result.summary,
+              },
+            },
+          ],
+        };
+      },
+    });
+
+    return {
+      commandId: unknownAuditRes.commandId,
+      operation: unknownAuditRes.operation,
+      companyId: unknownAuditRes.companyId,
+      actorPrincipalId: unknownAuditRes.actorPrincipalId,
+      replayed: false,
+      requestHash: unknownAuditRes.requestHash,
+      result: {
+        status: 'unknown',
+        proposal: unknownAuditRes.result,
+        capability: null,
+        buildResult,
+        replayed: false,
+        reason: buildResult.result.summary,
+      },
+    };
+  }
+
+  // Phase C.2: Explicit non-zero failure
+  if (buildResult.result.status !== 'completed') {
+    const rejectedProposal = await rejectProposalAfterFailure(bus, {
+      companyId: input.companyId,
+      actorPrincipalId: input.actorPrincipalId,
+      idempotencyKey: `${input.idempotencyKey}:rd_failed`,
+      proposalId: targetProposalId,
+      summary: `Sandboxed R&D task failed: ${buildResult.result.summary}`,
+      eventType: 'evolution.rd_failed',
+      eventPayload: { rdClientRequestKey, exitCode: buildResult.result.exitCode },
+    });
+    return {
+      commandId: phaseAResult.commandId,
+      operation: 'RouteOrgRequest',
+      companyId: input.companyId,
+      actorPrincipalId: input.actorPrincipalId,
+      replayed: false,
+      requestHash: phaseAResult.requestHash,
+      result: {
+        status: 'failed',
+        proposal: rejectedProposal,
+        capability: null,
+        buildResult,
+        replayed: false,
+        reason: buildResult.result.summary,
+      },
+    };
+  }
+
+  // Phase C.3: Trusted Diff Firewall over ACTUAL container outputs + patch.diff (ignores self-reports)
+  const actualCodeOutputPaths = Object.keys(buildResult.outputFiles).filter(
+    (p) => p !== 'receipt.json' && p !== 'patch.diff',
+  );
+  const receiptTouchedPaths = Array.isArray(buildResult.receipt?.['touchedPaths'])
+    ? (buildResult.receipt['touchedPaths'] as unknown[]).filter(
+        (x): x is string => typeof x === 'string',
+      )
+    : [];
+  const combinedActualPaths = [...new Set([...actualCodeOutputPaths, ...receiptTouchedPaths])];
+
+  const impact = analyzePatchEvolutionImpact({
+    touchedPaths: combinedActualPaths,
+    ...(buildResult.diffText !== null ? { diffText: buildResult.diffText } : {}),
+    ...(input.agentSelfReportedDomains !== undefined
+      ? { agentSelfReportedDomains: input.agentSelfReportedDomains }
+      : {}),
+    baselineHash: preparedProposal.baselineHash,
+    authorPrincipalId: preparedProposal.proposerPrincipalId,
+    implementerPrincipalId: input.actorPrincipalId,
+  });
+
+  if (!impact.allowed) {
+    await rejectProposalAfterFailure(bus, {
+      companyId: input.companyId,
+      actorPrincipalId: input.actorPrincipalId,
+      idempotencyKey: `${input.idempotencyKey}:fw_reject`,
+      proposalId: targetProposalId,
+      summary: `Evolution Firewall rejected sandbox diff/outputs: ${impact.reason}`,
+      eventType: 'evolution.firewall_blocked',
+      eventPayload: {
+        violatedPaths: impact.violatedPaths ? [...impact.violatedPaths] : [],
+        violatedDomains: impact.violatedDomains ? [...impact.violatedDomains] : [],
+      },
+    });
+    await bus.recordDeniedAudit({
+      companyId: input.companyId,
+      principalId: input.actorPrincipalId,
+      operation: 'RouteOrgRequest',
+      targetType: 'change_proposal',
+      targetId: targetProposalId,
+      reason: impact.reason,
+      metadata: {
+        action: 'run_sandboxed_rd_task',
+        rdClientRequestKey,
+        violatedPaths: impact.violatedPaths ? [...impact.violatedPaths] : [],
+        violatedDomains: impact.violatedDomains ? [...impact.violatedDomains] : [],
+        agentSelfReportedDomains: input.agentSelfReportedDomains
+          ? [...input.agentSelfReportedDomains]
+          : [],
+      },
+    });
+    throw new OpcError(impact.code, impact.reason, {
+      proposalId: targetProposalId,
+      violatedPaths: impact.violatedPaths,
+      violatedDomains: impact.violatedDomains,
+    });
+  }
+
+  // Cost cap enforcement
+  const rdCostMicroUsd = nonNegativeMicroUsd(
+    explicitRdCostMicroUsd ?? buildResult.result.usage.costMicroUsd ?? 0n,
+  );
+  const costCap = BigInt(preparedProposal.costCapMicroUsd);
+  if (rdCostMicroUsd > costCap) {
+    const reason = `R&D cost (${rdCostMicroUsd.toString()}) exceeds costCapMicroUsd (${costCap.toString()})`;
+    await rejectProposalAfterFailure(bus, {
+      companyId: input.companyId,
+      actorPrincipalId: input.actorPrincipalId,
+      idempotencyKey: `${input.idempotencyKey}:budget_reject`,
+      proposalId: targetProposalId,
+      summary: reason,
+      eventType: 'evolution.budget_exceeded',
+    });
+    await bus.recordDeniedAudit({
+      companyId: input.companyId,
+      principalId: input.actorPrincipalId,
+      operation: 'RouteOrgRequest',
+      targetType: 'change_proposal',
+      targetId: targetProposalId,
+      reason,
+    });
+    throw new OpcError('BUDGET_EXCEEDED', reason, {
+      proposalId: targetProposalId,
+      rdCostMicroUsd: rdCostMicroUsd.toString(),
+      costCapMicroUsd: costCap.toString(),
+    });
+  }
+
+  // Store script and diff in tamper-verified LocalArtifactStore
+  const receiptEntryPath =
+    typeof buildResult.receipt?.['entryScriptPath'] === 'string'
+      ? buildResult.receipt['entryScriptPath']
+      : undefined;
+  const entryScriptPath =
+    input.entryScriptPath ??
+    receiptEntryPath ??
+    actualCodeOutputPaths[0] ??
+    'tools/news_deduper/dedupe_news.py';
+
+  const scriptContent = buildResult.outputFiles[entryScriptPath];
+  if (scriptContent === undefined || scriptContent.length === 0) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      `Sandboxed R&D build did not produce entry script at "${entryScriptPath}"`,
+      { proposalId: targetProposalId, entryScriptPath },
+    );
+  }
+
+  const scriptReceipt = await deps.artifactStore.writeContent({
+    companyId: input.companyId,
+    logicalId: `evolution/${targetProposalId}/${entryScriptPath}`,
+    bytes: scriptContent,
+  });
+
+  const diffReceipt =
+    buildResult.diffText !== null
+      ? await deps.artifactStore.writeContent({
+          companyId: input.companyId,
+          logicalId: `evolution/${targetProposalId}/patch.diff`,
+          bytes: buildResult.diffText,
+        })
+      : null;
+
+  const diffDigest =
+    buildResult.diffText !== null && buildResult.diffText.trim().length > 0
+      ? sha256Hex(buildResult.diffText)
+      : null;
+  const candidateHash = sha256Canonical({
+    scriptContentHash: scriptReceipt.contentHash,
+    diffDigest,
+    touchedPaths: [...impact.normalizedPaths],
+  });
+
+  const toolName = input.toolName ?? preparedProposal.targetCapabilitySlug;
+
+  const registeredCap = await registerCapabilityVersion(bus, {
+    companyId: input.companyId,
+    actorPrincipalId: input.actorPrincipalId,
+    idempotencyKey: `${input.idempotencyKey}:register_cap`,
+    slug: preparedProposal.targetCapabilitySlug,
+    kind: capabilityKind,
+    description: preparedProposal.title,
+    contentHash: scriptReceipt.contentHash,
+    artifactRef: scriptReceipt.storageRef,
+    worstCaseCostMicroUsd,
+    spec: {
+      executable: true,
+      runner: 'python3',
+      toolName,
+      entryScriptPath,
+      scriptStorageRef: scriptReceipt.storageRef,
+      scriptContentHash: scriptReceipt.contentHash,
+      ...(diffReceipt !== null
+        ? {
+            diffStorageRef: diffReceipt.storageRef,
+            diffContentHash: diffReceipt.contentHash,
+          }
+        : {}),
+      proposalId: targetProposalId,
+    },
+  });
+
+  const phaseCResult = await bus.execute<ChangeProposalView>({
+    command: 'RouteOrgRequest',
+    companyId: input.companyId,
+    actorPrincipalId: input.actorPrincipalId,
+    idempotencyKey: `${input.idempotencyKey}:phase_c`,
+    payload: {
+      action: 'rd_phase_c_complete',
+      proposalId: targetProposalId,
+      rdClientRequestKey,
+      candidateHash,
+      touchedPaths: [...impact.normalizedPaths],
+      diffDigest,
+      rdArtifactRef: scriptReceipt.storageRef,
+      rdCostMicroUsd: rdCostMicroUsd.toString(),
+      targetCapabilityVersionId: registeredCap.result.version.versionId,
+    },
+    resolveAuthContext: async (tx) =>
+      await collectNestedCompanyContext(tx.client, tx.companyId, [
+        { table: 'opc.change_proposal', id: targetProposalId },
+      ]),
+    handler: async (tx) => {
+      const row = await loadChangeProposalInTx(tx.client, tx.companyId, targetProposalId, true);
+      if (row === null) {
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Change proposal not found or access denied');
+      }
+      if (row.status !== 'REVIEW') {
+        throw new OpcError(
+          'INVALID_STATE_TRANSITION',
+          `Cannot commit R&D outputs for proposal in ${row.status} status`,
+          { proposalId: targetProposalId, status: row.status },
+        );
+      }
+
+      const updatedRes = await tx.client.query<RawChangeProposalRow>(
+        `UPDATE opc.change_proposal
+         SET candidate_hash = $3,
+             touched_paths_json = $4::jsonb,
+             diff_digest = $5,
+             rd_artifact_ref = $6,
+             rd_cost_micro_usd = $7,
+             target_capability_version_id = $8,
+             version = version + 1,
+             updated_at = clock_timestamp()
+         WHERE company_id = $1 AND id = $2
+         RETURNING ${CHANGE_PROPOSAL_COLUMNS}`,
+        [
+          tx.companyId,
+          targetProposalId,
+          candidateHash,
+          JSON.stringify(impact.normalizedPaths),
+          diffDigest,
+          scriptReceipt.storageRef,
+          rdCostMicroUsd.toString(),
+          registeredCap.result.version.versionId,
+        ],
+      );
+
+      const view = mapChangeProposalRow(updatedRes.rows[0]!);
+      return {
+        result: view,
+        targetType: 'change_proposal',
+        targetId: targetProposalId,
+        auditSummary: `Completed sandboxed R&D build for proposal ${targetProposalId} -> capability version ${registeredCap.result.version.versionId}`,
+        events: [
+          {
+            eventType: 'evolution.rd_completed',
+            aggregateType: 'change_proposal',
+            aggregateId: targetProposalId,
+            correlationKey: targetProposalId,
+            payload: {
+              proposalId: targetProposalId,
+              rdClientRequestKey,
+              candidateHash,
+              targetCapabilityVersionId: registeredCap.result.version.versionId,
+            },
+          },
+        ],
+      };
+    },
+  });
+
+  return {
+    commandId: phaseCResult.commandId,
+    operation: phaseCResult.operation,
+    companyId: phaseCResult.companyId,
+    actorPrincipalId: phaseCResult.actorPrincipalId,
+    replayed: false,
+    requestHash: phaseCResult.requestHash,
+    result: {
+      status: 'completed',
+      proposal: phaseCResult.result,
+      capability: registeredCap.result,
+      buildResult,
+      replayed: false,
+      reason: buildResult.result.summary,
+    },
+  };
+}
+
+/**
+ * Runs independent QA verification (`VerifyStep`, strict `not_producer` SoD against BOTH
+ * proposer and implementer) in a brand-new clean `SandboxRunnerPort` (`networkMode: 'none'`)
+ * on label-stripped holdout inputs (`canonicalId` & `duplicateKind` removed).
+ */
+export async function verifyChangeCandidate(
+  bus: CommandBus,
+  deps: VerifyChangeCandidateDeps,
+  input: VerifyChangeCandidateInput,
+): Promise<CommandExecutionResult<VerifyChangeCandidateResult>> {
+  const targetProposalId = changeProposalId(input.proposalId);
+  const evalCostMicroUsd =
+    input.evalCostMicroUsd !== undefined
+      ? assertMicroUsdBigInt(input.evalCostMicroUsd, 'evalCostMicroUsd')
+      : microUsd(0n);
+  const timeoutMs =
+    input.timeoutMs !== undefined ? assertPositiveSafeInt(input.timeoutMs, 'timeoutMs') : 15_000;
+
+  interface PreflightState {
+    readonly proposal: ChangeProposalView;
+    readonly capabilityVersionId: string;
+    readonly scriptStorageRef: string;
+    readonly scriptContentHash: string;
+  }
+
+  const preflightRes = await executeWithDeniedAudit(
+    async (setDeniedAudit) =>
+      await bus.execute<PreflightState>({
+        command: 'VerifyStep',
+        companyId: input.companyId,
+        actorPrincipalId: input.actorPrincipalId,
+        idempotencyKey: `${input.idempotencyKey}:preflight`,
+        payload: {
+          action: 'verify_candidate_preflight',
+          proposalId: targetProposalId,
+          evalCostMicroUsd: evalCostMicroUsd.toString(),
+        },
+        resolveAuthContext: async (tx) =>
+          await resolveChangeProposalVerifyAuthContext(tx, targetProposalId, setDeniedAudit),
+        handler: async (tx) => {
+          const row = await loadChangeProposalInTx(tx.client, tx.companyId, targetProposalId, true);
+          if (row === null) {
+            throw new OpcError(
+              'NOT_FOUND_OR_FORBIDDEN',
+              'Change proposal not found or access denied',
+            );
+          }
+
+          if (
+            tx.actor.principalId === row.proposer_principal_id ||
+            (row.implementer_principal_id !== null &&
+              tx.actor.principalId === row.implementer_principal_id)
+          ) {
+            const reason =
+              'Separation of duties violation: evaluator must differ from both proposer and implementer';
+            setDeniedAudit({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'VerifyStep',
+              targetType: 'change_proposal',
+              targetId: targetProposalId,
+              reason,
+              metadata: {
+                action: 'verify_change_candidate',
+                proposerPrincipalId: row.proposer_principal_id,
+                implementerPrincipalId: row.implementer_principal_id,
+              },
+            });
+            throw new OpcError('SEPARATION_OF_DUTIES_VIOLATION', reason, {
+              proposalId: targetProposalId,
+            });
+          }
+
+          if (row.status !== 'REVIEW') {
+            throw new OpcError(
+              'INVALID_STATE_TRANSITION',
+              `Cannot verify proposal in ${row.status} status (expected REVIEW)`,
+              { proposalId: targetProposalId, status: row.status },
+            );
+          }
+
+          if (row.target_capability_version_id === null) {
+            throw new OpcError(
+              'INVALID_STATE_TRANSITION',
+              'Proposal has no target_capability_version_id from R&D task',
+              { proposalId: targetProposalId },
+            );
+          }
+
+          const capVer = await loadCapabilityVersionWithIdentityInTx(
+            tx.client,
+            tx.companyId,
+            row.target_capability_version_id,
+          );
+          if (capVer === null) {
+            throw new OpcError(
+              'NOT_FOUND_OR_FORBIDDEN',
+              'Target capability version not found or access denied',
+            );
+          }
+          if (tx.actor.principalId === capVer.producer_principal_id) {
+            const reason =
+              'Separation of duties violation: evaluator cannot be capability version producer';
+            setDeniedAudit({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'VerifyStep',
+              targetType: 'change_proposal',
+              targetId: targetProposalId,
+              reason,
+            });
+            throw new OpcError('SEPARATION_OF_DUTIES_VIOLATION', reason, {
+              proposalId: targetProposalId,
+            });
+          }
+
+          const rdCost = parseBigIntColumn(row.rd_cost_micro_usd, 'change_proposal.rd_cost_micro_usd');
+          const costCap = parseBigIntColumn(row.cost_cap_micro_usd, 'change_proposal.cost_cap_micro_usd');
+          if (rdCost + evalCostMicroUsd > costCap) {
+            throw new OpcError(
+              'BUDGET_EXCEEDED',
+              `R&D + evaluation cost (${(rdCost + evalCostMicroUsd).toString()}) exceeds costCapMicroUsd (${costCap.toString()})`,
+              { proposalId: targetProposalId },
+            );
+          }
+
+          const spec = parseJsonRecord(capVer.spec_json);
+          const scriptStorageRef =
+            typeof spec['scriptStorageRef'] === 'string'
+              ? spec['scriptStorageRef']
+              : capVer.artifact_ref;
+          const scriptContentHash =
+            typeof spec['scriptContentHash'] === 'string'
+              ? spec['scriptContentHash']
+              : capVer.content_hash;
+
+          if (scriptStorageRef === null) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              'Candidate capability version has no scriptStorageRef/artifactRef',
+              { capabilityVersionId: capVer.id },
+            );
+          }
+
+          return {
+            result: {
+              proposal: mapChangeProposalRow(row),
+              capabilityVersionId: capVer.id,
+              scriptStorageRef,
+              scriptContentHash,
+            },
+            targetType: 'change_proposal',
+            targetId: targetProposalId,
+            auditSummary: `Preflight QA verification authorized for proposal ${targetProposalId}`,
+          };
+        },
+      }),
+    bus,
+  );
+
+  const expectedContentSha256 = assertSha256Hex(
+    input.expectedContentSha256 ?? HOLDOUT_NEWS_BATCH_V1.expectedContentSha256,
+    'expectedContentSha256',
+  );
+
+  // If preflight replayed, check whether cap_eval and proposal_eval already committed so we do not re-run Docker
+  if (preflightRes.replayed) {
+    const replayLookup = await bus.execute<VerifyChangeCandidateResult | null>({
+      command: 'QueryAuthorizedView',
+      companyId: input.companyId,
+      actorPrincipalId: input.actorPrincipalId,
+      payload: {
+        view: 'LookupVerifyReplay',
+        proposalId: targetProposalId,
+        capEvalKey: `${input.idempotencyKey}:cap_eval`,
+        propEvalKey: `${input.idempotencyKey}:proposal_eval`,
+      },
+      handler: async (tx) => {
+        const receiptsRes = await tx.client.query<{
+          readonly id: string;
+          readonly idempotency_key: string;
+          readonly request_hash: string;
+          readonly result_json: unknown;
+        }>(
+          `SELECT id, idempotency_key, request_hash, result_json
+           FROM opc.command_receipt
+           WHERE company_id = $1
+             AND principal_id = $2
+             AND operation = 'VerifyStep'
+             AND status = 'SUCCEEDED'
+             AND idempotency_key = ANY($3::text[])`,
+          [
+            tx.companyId,
+            tx.actor.principalId,
+            [`${input.idempotencyKey}:cap_eval`, `${input.idempotencyKey}:proposal_eval`],
+          ],
+        );
+        const capReceipt = receiptsRes.rows.find(
+          (r) => r.idempotency_key === `${input.idempotencyKey}:cap_eval`,
+        );
+        const propReceipt = receiptsRes.rows.find(
+          (r) => r.idempotency_key === `${input.idempotencyKey}:proposal_eval`,
+        );
+        if (capReceipt === undefined || propReceipt === undefined) {
+          return {
+            result: null,
+            targetType: 'change_proposal',
+            targetId: targetProposalId,
+            auditSummary: 'Verify replay lookup: evaluation receipts not yet complete',
+          };
+        }
+        const capEval = capReceipt.result_json as {
+          readonly evaluation: CapabilityEvaluationView;
+          readonly profileMetric: CapabilityProfileMetricView | null;
+          readonly version: CapabilityVersionView;
+        };
+        const propView = propReceipt.result_json as ChangeProposalView;
+        const rawActual = capEval.evaluation.report['actualSha256'];
+        return {
+          result: {
+            proposal: propView,
+            verdict: capEval.evaluation.verdict,
+            actualSha256: typeof rawActual === 'string' ? rawActual : null,
+            expectedContentSha256,
+            evaluation: capEval.evaluation,
+            profileMetric: capEval.profileMetric,
+            capabilityVersion: capEval.version,
+          },
+          targetType: 'change_proposal',
+          targetId: targetProposalId,
+          auditSummary: `Replayed QA verification result for proposal ${targetProposalId}`,
+        };
+      },
+    });
+    if (replayLookup.result !== null) {
+      return {
+        commandId: preflightRes.commandId,
+        operation: 'VerifyStep',
+        companyId: preflightRes.companyId,
+        actorPrincipalId: preflightRes.actorPrincipalId,
+        replayed: true,
+        requestHash: preflightRes.requestHash,
+        result: replayLookup.result,
+      };
+    }
+  }
+
+  // Read tamper-verified script from LocalArtifactStore
+  const scriptBytes = await deps.artifactStore.readVerified(
+    preflightRes.result.scriptStorageRef,
+    preflightRes.result.scriptContentHash,
+  );
+
+  const rawItems = input.holdoutItems ?? HOLDOUT_NEWS_BATCH_V1.items;
+  const datasetId = assertNonEmptyText(
+    input.datasetId ?? HOLDOUT_NEWS_BATCH_V1.datasetId,
+    'datasetId',
+  );
+
+  // Strip ground-truth labels (`canonicalId`, `duplicateKind`) before executing candidate!
+  const sanitizedItems = rawItems.map((item) => ({
+    id: item.id,
+    source: item.source,
+    publishedAt: item.publishedAt,
+    title: item.title,
+    url: item.url,
+    summary: item.summary,
+    tags: [...item.tags],
+  }));
+  const sampleSize = sanitizedItems.length;
+  const datasetHash = sha256Canonical({ datasetId, items: sanitizedItems });
+  const rubricHash =
+    input.rubricHash !== undefined
+      ? assertSha256Hex(input.rubricHash, 'rubricHash')
+      : sha256Hex(`canonical-sha256:${expectedContentSha256}`);
+
+  let verdict: EvaluationVerdict;
+  let observedPasses = 0;
+  let unknownCount = 0;
+  let actualSha256: string | null = null;
+  let durationMs = 0;
+  let stdout = '';
+  let stderr = '';
+
+  const startedAt = Date.now();
+  try {
+    const sandboxResult = await deps.sandboxRunner.run({
+      runId: buildSafeQaRunId(targetProposalId),
+      networkMode: 'none',
+      timeoutMs,
+      inputFiles: {
+        'script.py': scriptBytes,
+        'input.json': JSON.stringify({ datasetId, items: sanitizedItems }),
+      },
+      outputFilePaths: ['output.json'],
+      command: ['python3', '/input/script.py', '/input/input.json', '/output/output.json'],
+    });
+    durationMs = sandboxResult.durationMs;
+    stdout = sandboxResult.stdout;
+    stderr = sandboxResult.stderr;
+
+    if (sandboxResult.timedOut || sandboxResult.exitCode === null) {
+      verdict = 'UNKNOWN';
+      unknownCount = sampleSize;
+    } else if (sandboxResult.exitCode !== 0) {
+      verdict = 'FAIL';
+    } else {
+      const rawOutput = sandboxResult.outputs['output.json'];
+      if (rawOutput === undefined) {
+        verdict = 'UNKNOWN';
+        unknownCount = sampleSize;
+      } else {
+        try {
+          const parsedOutput = JSON.parse(rawOutput) as unknown;
+          actualSha256 = sha256Canonical(parsedOutput);
+          if (actualSha256 === expectedContentSha256) {
+            verdict = 'PASS';
+            observedPasses = sampleSize;
+          } else {
+            verdict = 'FAIL';
+          }
+        } catch {
+          verdict = 'FAIL';
+        }
+      }
+    }
+  } catch (error: unknown) {
+    durationMs = Math.max(0, Date.now() - startedAt);
+    if (error instanceof OpcError && error.code === 'UNKNOWN_EXTERNAL_EFFECT') {
+      verdict = 'UNKNOWN';
+      unknownCount = sampleSize;
+    } else {
+      throw error;
+    }
+  }
+
+  const evidenceStored = await deps.artifactStore.writeContent({
+    companyId: input.companyId,
+    logicalId: `evolution/${targetProposalId}/qa-eval-report.json`,
+    bytes: canonicalizeJson({
+      proposalId: targetProposalId,
+      capabilityVersionId: preflightRes.result.capabilityVersionId,
+      datasetId,
+      datasetHash,
+      rubricHash,
+      expectedContentSha256,
+      actualSha256,
+      verdict,
+      sampleSize,
+      observedPasses,
+      unknownCount,
+      durationMs,
+    }),
+  });
+
+  const capEvalRes = await recordCapabilityEvaluation(bus, {
+    companyId: input.companyId,
+    actorPrincipalId: input.actorPrincipalId,
+    idempotencyKey: `${input.idempotencyKey}:cap_eval`,
+    capabilityVersionId: preflightRes.result.capabilityVersionId,
+    datasetRef: datasetId,
+    datasetHash,
+    rubricHash,
+    verdict,
+    evidenceRef: evidenceStored.storageRef,
+    report: {
+      proposalId: targetProposalId,
+      expectedContentSha256,
+      actualSha256,
+      durationMs,
+      stdout,
+      stderr,
+    },
+    profileMetrics: {
+      sampleSize,
+      observedPasses,
+      unknownCount,
+      p95LatencyMs: durationMs,
+      avgCostMicroUsd: evalCostMicroUsd,
+    },
+  });
+
+  const proposalUpdateRes = await executeWithDeniedAudit(
+    async (setDeniedAudit) =>
+      await bus.execute<ChangeProposalView>({
+        command: 'VerifyStep',
+        companyId: input.companyId,
+        actorPrincipalId: input.actorPrincipalId,
+        idempotencyKey: `${input.idempotencyKey}:proposal_eval`,
+        payload: {
+          action: 'verify_candidate_commit',
+          proposalId: targetProposalId,
+          evaluationId: capEvalRes.result.evaluation.evaluationId,
+          verdict,
+          evalCostMicroUsd: evalCostMicroUsd.toString(),
+        },
+        resolveAuthContext: async (tx) =>
+          await resolveChangeProposalVerifyAuthContext(tx, targetProposalId, setDeniedAudit),
+        handler: async (tx) => {
+          const row = await loadChangeProposalInTx(tx.client, tx.companyId, targetProposalId, true);
+          if (row === null) {
+            throw new OpcError(
+              'NOT_FOUND_OR_FORBIDDEN',
+              'Change proposal not found or access denied',
+            );
+          }
+          if (
+            tx.actor.principalId === row.proposer_principal_id ||
+            (row.implementer_principal_id !== null &&
+              tx.actor.principalId === row.implementer_principal_id)
+          ) {
+            const reason =
+              'Separation of duties violation: evaluator must differ from both proposer and implementer';
+            setDeniedAudit({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'VerifyStep',
+              targetType: 'change_proposal',
+              targetId: targetProposalId,
+              reason,
+            });
+            throw new OpcError('SEPARATION_OF_DUTIES_VIOLATION', reason);
+          }
+
+          if (row.status !== 'REVIEW') {
+            throw new OpcError(
+              'INVALID_STATE_TRANSITION',
+              `Cannot record QA result for proposal in ${row.status} status`,
+              { proposalId: targetProposalId, status: row.status },
+            );
+          }
+
+          const nextStatus: ChangeProposalStatus =
+            verdict === 'PASS' ? 'EXPERIMENT' : verdict === 'FAIL' ? 'REJECTED' : 'REVIEW';
+          if (nextStatus !== row.status) {
+            assertChangeProposalTransition(row.status, nextStatus);
+          }
+
+          const updatedRes = await tx.client.query<RawChangeProposalRow>(
+            `UPDATE opc.change_proposal
+             SET evaluator_principal_id = $3,
+                 eval_cost_micro_usd = $4,
+                 status = $5,
+                 version = version + 1,
+                 updated_at = clock_timestamp()
+             WHERE company_id = $1 AND id = $2
+             RETURNING ${CHANGE_PROPOSAL_COLUMNS}`,
+            [
+              tx.companyId,
+              targetProposalId,
+              tx.actor.principalId,
+              evalCostMicroUsd.toString(),
+              nextStatus,
+            ],
+          );
+
+          const view = mapChangeProposalRow(updatedRes.rows[0]!);
+          return {
+            result: view,
+            targetType: 'change_proposal',
+            targetId: targetProposalId,
+            auditSummary: `Verified change proposal ${targetProposalId} with verdict ${verdict} (status=${nextStatus})`,
+            events: [
+              {
+                eventType: 'evolution.candidate_verified',
+                aggregateType: 'change_proposal',
+                aggregateId: targetProposalId,
+                correlationKey: targetProposalId,
+                payload: {
+                  proposalId: targetProposalId,
+                  evaluationId: capEvalRes.result.evaluation.evaluationId,
+                  verdict,
+                  actualSha256,
+                  expectedContentSha256,
+                  status: nextStatus,
+                },
+              },
+            ],
+          };
+        },
+      }),
+    bus,
+  );
+
+  return {
+    commandId: proposalUpdateRes.commandId,
+    operation: proposalUpdateRes.operation,
+    companyId: proposalUpdateRes.companyId,
+    actorPrincipalId: proposalUpdateRes.actorPrincipalId,
+    replayed: proposalUpdateRes.replayed,
+    requestHash: proposalUpdateRes.requestHash,
+    result: {
+      proposal: proposalUpdateRes.result,
+      verdict,
+      actualSha256,
+      expectedContentSha256,
+      evaluation: capEvalRes.result.evaluation,
+      profileMetric: capEvalRes.result.profileMetric,
+      capabilityVersion: capEvalRes.result.version,
+    },
+  };
+}
+
+/**
+ * Applies a governance decision (`REJECT | CANARY | PROMOTE | REVOKE`) on a `change_proposal`
+ * (`PublishCapability`, `human | service` ONLY).
+ *
+ * Enforces 3-domain SoD, `baselineHash` CAS drift guard (`FT-15`), Trusted Evolution Firewall
+ * re-verification, cost-cap conservation, immutable `opc.change_decision` persistence,
+ * `CapabilityRegistry` promotion/quarantine, and live `ManagedMcpGateway` registration/unregistration (`FT-16`).
+ */
+export async function decideChangeProposal(
+  bus: CommandBus,
+  deps: DecideChangeProposalDeps,
+  input: DecideChangeProposalInput,
+): Promise<CommandExecutionResult<DecideChangeProposalResult>> {
+  const targetProposalId = changeProposalId(input.proposalId);
+  const decision = assertValidEnum<ChangeDecision>(
+    input.decision,
+    CHANGE_DECISION_SET,
+    'decision',
+  );
+  const reason = assertNonEmptyText(input.reason, 'reason');
+  const currentBaselineHash =
+    input.currentBaselineHash !== undefined
+      ? assertSha256Hex(input.currentBaselineHash, 'currentBaselineHash')
+      : undefined;
+  const requestedEvalId =
+    input.evaluationId !== undefined ? evaluationId(input.evaluationId) : undefined;
+  const revokeAction = input.revokeAction ?? 'QUARANTINE';
+  if (revokeAction !== 'QUARANTINE' && revokeAction !== 'REVOKE') {
+    throw new OpcError('VALIDATION_ERROR', 'revokeAction must be QUARANTINE or REVOKE', {
+      revokeAction,
+    });
+  }
+
+  interface DecisionPreflightState {
+    readonly proposal: ChangeProposalView;
+    readonly capabilityId: string | null;
+    readonly capabilitySlug: string | null;
+    readonly capabilityKind: CapabilityKind | null;
+    readonly capabilityDescription: string;
+    readonly capabilityVersionStatus: string | null;
+    readonly capabilitySpec: Record<string, unknown>;
+    readonly capabilityArtifactRef: string | null;
+    readonly capabilityContentHash: string | null;
+    readonly evaluationId: EvaluationId | null;
+    readonly targetProposalStatus: ChangeProposalStatus;
+    readonly effectiveBaselineHash: string;
+  }
+
+  const preflightRes = await executeWithDeniedAudit(
+    async (setDeniedAudit) =>
+      await bus.execute<DecisionPreflightState>({
+        command: 'PublishCapability',
+        companyId: input.companyId,
+        actorPrincipalId: input.actorPrincipalId,
+        idempotencyKey: `${input.idempotencyKey}:preflight`,
+        payload: {
+          action: 'decide_proposal_preflight',
+          proposalId: targetProposalId,
+          decision,
+          currentBaselineHash: currentBaselineHash ?? null,
+          evaluationId: requestedEvalId ?? null,
+          diffText: input.diffText ?? null,
+          toolName: input.toolName ?? null,
+          revokeAction,
+          reason,
+        },
+        resolveAuthContext: async (tx) =>
+          await collectNestedCompanyContext(tx.client, tx.companyId, [
+            { table: 'opc.change_proposal', id: targetProposalId },
+            { table: 'opc.evaluation_record', id: requestedEvalId },
+          ]),
+        handler: async (tx) => {
+          const row = await loadChangeProposalInTx(tx.client, tx.companyId, targetProposalId, true);
+          if (row === null) {
+            throw new OpcError(
+              'NOT_FOUND_OR_FORBIDDEN',
+              'Change proposal not found or access denied',
+            );
+          }
+
+          const capVer =
+            row.target_capability_version_id !== null
+              ? await loadCapabilityVersionWithIdentityInTx(
+                  tx.client,
+                  tx.companyId,
+                  row.target_capability_version_id,
+                )
+              : null;
+
+          let evalRow: RawEvaluationInternalRow | null = null;
+          const lookupEvalId = requestedEvalId ?? capVer?.last_evaluation_id ?? null;
+          if (lookupEvalId !== null) {
+            const evalRes = await tx.client.query<RawEvaluationInternalRow>(
+              `SELECT id, capability_version_id, reviewer_principal_id, verdict
+               FROM opc.evaluation_record
+               WHERE company_id = $1 AND id = $2`,
+              [tx.companyId, lookupEvalId],
+            );
+            evalRow = evalRes.rows[0] ?? null;
+          }
+
+          if (decision === 'CANARY' || decision === 'PROMOTE') {
+            if (row.target_capability_version_id === null || capVer === null) {
+              throw new OpcError(
+                'INVALID_STATE_TRANSITION',
+                'Cannot promote change proposal without target_capability_version_id',
+                { proposalId: targetProposalId },
+              );
+            }
+
+            // 1. 3-Domain SoD checks against proposer, implementer, evaluator, and evaluation reviewer
+            const collidingRole =
+              tx.actor.principalId === row.proposer_principal_id
+                ? 'proposer'
+                : tx.actor.principalId === row.implementer_principal_id
+                  ? 'implementer'
+                  : tx.actor.principalId === row.evaluator_principal_id
+                    ? 'evaluator'
+                    : evalRow !== null && tx.actor.principalId === evalRow.reviewer_principal_id
+                      ? 'evaluation reviewer'
+                      : null;
+
+            if (collidingRole !== null) {
+              const sodReason = `3-domain SoD violation: decision approver cannot be ${collidingRole}`;
+              setDeniedAudit({
+                companyId: tx.companyId,
+                principalId: tx.actor.principalId,
+                operation: 'PublishCapability',
+                targetType: 'change_proposal',
+                targetId: targetProposalId,
+                reason: sodReason,
+                metadata: {
+                  decision,
+                  collidingRole,
+                  proposerPrincipalId: row.proposer_principal_id,
+                  implementerPrincipalId: row.implementer_principal_id,
+                  evaluatorPrincipalId: row.evaluator_principal_id,
+                },
+              });
+              throw new OpcError('SEPARATION_OF_DUTIES_VIOLATION', sodReason, {
+                proposalId: targetProposalId,
+                collidingRole,
+              });
+            }
+
+            // 2. Baseline hash drift check (FT-15)
+            if (currentBaselineHash === undefined || currentBaselineHash !== row.baseline_hash) {
+              const driftReason = `Baseline hash drifted from proposal baselineHash (${row.baseline_hash})`;
+              setDeniedAudit({
+                companyId: tx.companyId,
+                principalId: tx.actor.principalId,
+                operation: 'PublishCapability',
+                targetType: 'change_proposal',
+                targetId: targetProposalId,
+                reason: driftReason,
+                metadata: {
+                  decision,
+                  expectedBaselineHash: row.baseline_hash,
+                  currentBaselineHash: currentBaselineHash ?? null,
+                },
+              });
+              throw new OpcError('CONFLICT_CAS', driftReason, {
+                proposalId: targetProposalId,
+                expectedBaselineHash: row.baseline_hash,
+                currentBaselineHash: currentBaselineHash ?? null,
+              });
+            }
+
+            // 3. State transition check
+            const targetStatus: ChangeProposalStatus = decision === 'CANARY' ? 'CANARY' : 'ACTIVE';
+            assertChangeProposalTransition(row.status, targetStatus);
+
+            // 4. Cost cap check
+            const rdCost = parseBigIntColumn(row.rd_cost_micro_usd, 'change_proposal.rd_cost_micro_usd');
+            const evalCost = parseBigIntColumn(
+              row.eval_cost_micro_usd,
+              'change_proposal.eval_cost_micro_usd',
+            );
+            const costCap = parseBigIntColumn(
+              row.cost_cap_micro_usd,
+              'change_proposal.cost_cap_micro_usd',
+            );
+            if (rdCost + evalCost > costCap) {
+              const budgetReason = `Total evolution cost (${(rdCost + evalCost).toString()}) exceeds costCapMicroUsd (${costCap.toString()})`;
+              setDeniedAudit({
+                companyId: tx.companyId,
+                principalId: tx.actor.principalId,
+                operation: 'PublishCapability',
+                targetType: 'change_proposal',
+                targetId: targetProposalId,
+                reason: budgetReason,
+              });
+              throw new OpcError('BUDGET_EXCEEDED', budgetReason, {
+                proposalId: targetProposalId,
+              });
+            }
+
+            // 5. Evaluation verification check
+            if (
+              evalRow === null ||
+              evalRow.capability_version_id !== row.target_capability_version_id ||
+              evalRow.verdict !== 'PASS'
+            ) {
+              throw new OpcError(
+                'INVALID_STATE_TRANSITION',
+                'Change proposal requires a PASS evaluation matching targetCapabilityVersionId before promotion',
+                {
+                  proposalId: targetProposalId,
+                  evaluationId: lookupEvalId,
+                  verdict: evalRow?.verdict ?? null,
+                },
+              );
+            }
+
+            // 6. Re-verify Trusted Evolution Firewall
+            const touchedPaths = parseJsonStringArray(row.touched_paths_json);
+            const impact = analyzePatchEvolutionImpact({
+              touchedPaths,
+              ...(input.diffText !== undefined ? { diffText: input.diffText } : {}),
+              baselineHash: row.baseline_hash,
+              expectedBaselineHash: currentBaselineHash,
+              authorPrincipalId: principalId(row.proposer_principal_id),
+              ...(row.implementer_principal_id !== null
+                ? { implementerPrincipalId: principalId(row.implementer_principal_id) }
+                : {}),
+              ...(row.evaluator_principal_id !== null
+                ? { evaluatorPrincipalId: principalId(row.evaluator_principal_id) }
+                : {}),
+              releaseApproverPrincipalId: tx.actor.principalId,
+            });
+            if (!impact.allowed) {
+              setDeniedAudit({
+                companyId: tx.companyId,
+                principalId: tx.actor.principalId,
+                operation: 'PublishCapability',
+                targetType: 'change_proposal',
+                targetId: targetProposalId,
+                reason: impact.reason,
+                metadata: {
+                  decision,
+                  violatedPaths: impact.violatedPaths ? [...impact.violatedPaths] : [],
+                  violatedDomains: impact.violatedDomains ? [...impact.violatedDomains] : [],
+                },
+              });
+              throw new OpcError(impact.code, impact.reason, {
+                proposalId: targetProposalId,
+              });
+            }
+
+            const spec = parseJsonRecord(capVer.spec_json);
+            return {
+              result: {
+                proposal: mapChangeProposalRow(row),
+                capabilityId: capVer.capability_id,
+                capabilitySlug: capVer.slug,
+                capabilityKind: capVer.kind,
+                capabilityDescription: capVer.description,
+                capabilityVersionStatus: capVer.status,
+                capabilitySpec: spec,
+                capabilityArtifactRef: capVer.artifact_ref,
+                capabilityContentHash: capVer.content_hash,
+                evaluationId: evaluationId(evalRow.id),
+                targetProposalStatus: targetStatus,
+                effectiveBaselineHash: currentBaselineHash,
+              },
+              targetType: 'change_proposal',
+              targetId: targetProposalId,
+              auditSummary: `Preflight governance ${decision} approved for proposal ${targetProposalId}`,
+            };
+          }
+
+          const targetStatus: ChangeProposalStatus =
+            decision === 'REJECT' ? 'REJECTED' : 'QUARANTINED';
+          assertChangeProposalTransition(row.status, targetStatus);
+
+          const spec = capVer !== null ? parseJsonRecord(capVer.spec_json) : {};
+          return {
+            result: {
+              proposal: mapChangeProposalRow(row),
+              capabilityId: capVer?.capability_id ?? null,
+              capabilitySlug: capVer?.slug ?? null,
+              capabilityKind: capVer?.kind ?? null,
+              capabilityDescription: capVer?.description ?? row.title,
+              capabilityVersionStatus: capVer?.status ?? null,
+              capabilitySpec: spec,
+              capabilityArtifactRef: capVer?.artifact_ref ?? null,
+              capabilityContentHash: capVer?.content_hash ?? null,
+              evaluationId: evalRow !== null ? evaluationId(evalRow.id) : null,
+              targetProposalStatus: targetStatus,
+              effectiveBaselineHash: currentBaselineHash ?? row.baseline_hash,
+            },
+            targetType: 'change_proposal',
+            targetId: targetProposalId,
+            auditSummary: `Preflight governance ${decision} prepared for proposal ${targetProposalId}`,
+          };
+        },
+      }),
+    bus,
+  );
+
+  const preflight = preflightRes.result;
+
+  // Tamper-verify and re-run diff firewall against stored patch.diff when artifactStore is supplied
+  if (
+    !preflightRes.replayed &&
+    (decision === 'CANARY' || decision === 'PROMOTE') &&
+    deps.artifactStore !== undefined
+  ) {
+    const diffStorageRef = preflight.capabilitySpec['diffStorageRef'];
+    const diffContentHash = preflight.capabilitySpec['diffContentHash'];
+    if (typeof diffStorageRef === 'string' && typeof diffContentHash === 'string') {
+      const diffBytes = await deps.artifactStore.readVerified(diffStorageRef, diffContentHash);
+      const diffText = Buffer.from(diffBytes).toString('utf8');
+      const diffImpact = analyzePatchEvolutionImpact({
+        touchedPaths: preflight.proposal.touchedPaths,
+        diffText,
+        baselineHash: preflight.proposal.baselineHash,
+        expectedBaselineHash: preflight.effectiveBaselineHash,
+        authorPrincipalId: preflight.proposal.proposerPrincipalId,
+        ...(preflight.proposal.implementerPrincipalId !== null
+          ? { implementerPrincipalId: preflight.proposal.implementerPrincipalId }
+          : {}),
+        ...(preflight.proposal.evaluatorPrincipalId !== null
+          ? { evaluatorPrincipalId: preflight.proposal.evaluatorPrincipalId }
+          : {}),
+        releaseApproverPrincipalId: input.actorPrincipalId,
+      });
+      if (!diffImpact.allowed) {
+        await bus.recordDeniedAudit({
+          companyId: input.companyId,
+          principalId: input.actorPrincipalId,
+          operation: 'PublishCapability',
+          targetType: 'change_proposal',
+          targetId: targetProposalId,
+          reason: diffImpact.reason,
+        });
+        throw new OpcError(diffImpact.code, diffImpact.reason, {
+          proposalId: targetProposalId,
+        });
+      }
+    }
+  }
+
+  let capabilityPublishResult: PublishCapabilityResult | null = null;
+  let capabilityRevokeResult: QuarantineOrRevokeCapabilityResult | null = null;
+
+  if (decision === 'CANARY' || decision === 'PROMOTE') {
+    const pubRes = await publishCapability(bus, {
+      companyId: input.companyId,
+      actorPrincipalId: input.actorPrincipalId,
+      idempotencyKey: `${input.idempotencyKey}:publish`,
+      capabilityId: capabilityId(preflight.capabilityId!),
+      capabilityVersionId: preflight.proposal.targetCapabilityVersionId!,
+      targetStatus: decision === 'CANARY' ? 'CANARY' : 'ACTIVE',
+      reason,
+    });
+    capabilityPublishResult = pubRes.result;
+  } else if (decision === 'REVOKE') {
+    if (preflight.capabilityId !== null && preflight.proposal.targetCapabilityVersionId !== null) {
+      const revRes = await quarantineOrRevokeCapability(bus, {
+        companyId: input.companyId,
+        actorPrincipalId: input.actorPrincipalId,
+        idempotencyKey: `${input.idempotencyKey}:revoke`,
+        capabilityId: capabilityId(preflight.capabilityId),
+        versionId: preflight.proposal.targetCapabilityVersionId,
+        action: revokeAction,
+        reason,
+      });
+      capabilityRevokeResult = revRes.result;
+    }
+  } else if (
+    decision === 'REJECT' &&
+    preflight.proposal.targetCapabilityVersionId !== null &&
+    (preflight.capabilityVersionStatus === 'DRAFT' ||
+      preflight.capabilityVersionStatus === 'EVALUATING' ||
+      preflight.capabilityVersionStatus === 'CANARY')
+  ) {
+    await transitionCapabilityVersion(bus, {
+      companyId: input.companyId,
+      actorPrincipalId: input.actorPrincipalId,
+      idempotencyKey: `${input.idempotencyKey}:cap_reject`,
+      capabilityVersionId: preflight.proposal.targetCapabilityVersionId,
+      targetStatus: 'REJECTED',
+      reason,
+    });
+  }
+
+  interface CommitResultState {
+    readonly proposal: ChangeProposalView;
+    readonly decision: ChangeDecisionView;
+  }
+
+  const commitRes = await executeWithDeniedAudit(
+    async (setDeniedAudit) =>
+      await bus.execute<CommitResultState>({
+        command: 'PublishCapability',
+        companyId: input.companyId,
+        actorPrincipalId: input.actorPrincipalId,
+        idempotencyKey: `${input.idempotencyKey}:commit`,
+        payload: {
+          action: 'decide_proposal_commit',
+          proposalId: targetProposalId,
+          decision,
+          targetProposalStatus: preflight.targetProposalStatus,
+          effectiveBaselineHash: preflight.effectiveBaselineHash,
+          evaluationId: preflight.evaluationId,
+          reason,
+        },
+        resolveAuthContext: async (tx) =>
+          await collectNestedCompanyContext(tx.client, tx.companyId, [
+            { table: 'opc.change_proposal', id: targetProposalId },
+            { table: 'opc.evaluation_record', id: preflight.evaluationId },
+          ]),
+        handler: async (tx) => {
+          const row = await loadChangeProposalInTx(tx.client, tx.companyId, targetProposalId, true);
+          if (row === null) {
+            throw new OpcError(
+              'NOT_FOUND_OR_FORBIDDEN',
+              'Change proposal not found or access denied',
+            );
+          }
+
+          assertChangeProposalTransition(row.status, preflight.targetProposalStatus);
+
+          const newDecisionId = changeDecisionId(randomUUID());
+          let decisionRow: RawChangeDecisionRow;
+          try {
+            const decRes = await tx.client.query<RawChangeDecisionRow>(
+              `INSERT INTO opc.change_decision (
+                 company_id, id, proposal_id, decision, decider_principal_id,
+                 baseline_hash_at_decision, evaluation_id, reason
+               ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+               RETURNING company_id, id, proposal_id, decision, decider_principal_id,
+                         baseline_hash_at_decision, evaluation_id, reason, created_at`,
+              [
+                tx.companyId,
+                newDecisionId,
+                targetProposalId,
+                decision,
+                tx.actor.principalId,
+                preflight.effectiveBaselineHash,
+                preflight.evaluationId,
+                reason,
+              ],
+            );
+            decisionRow = decRes.rows[0]!;
+          } catch (err: unknown) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (msg.includes('violates 3-domain SoD')) {
+              setDeniedAudit({
+                companyId: tx.companyId,
+                principalId: tx.actor.principalId,
+                operation: 'PublishCapability',
+                targetType: 'change_proposal',
+                targetId: targetProposalId,
+                reason: msg,
+              });
+              throw new OpcError('SEPARATION_OF_DUTIES_VIOLATION', msg, {
+                proposalId: targetProposalId,
+              });
+            }
+            throw err;
+          }
+
+          const updatedRes = await tx.client.query<RawChangeProposalRow>(
+            `UPDATE opc.change_proposal
+             SET status = $3,
+                 version = version + 1,
+                 updated_at = clock_timestamp()
+             WHERE company_id = $1 AND id = $2
+             RETURNING ${CHANGE_PROPOSAL_COLUMNS}`,
+            [tx.companyId, targetProposalId, preflight.targetProposalStatus],
+          );
+
+          const proposalView = mapChangeProposalRow(updatedRes.rows[0]!);
+          const decisionView = mapChangeDecisionRow(decisionRow);
+
+          return {
+            result: {
+              proposal: proposalView,
+              decision: decisionView,
+            },
+            targetType: 'change_proposal',
+            targetId: targetProposalId,
+            auditSummary: `Recorded ${decision} decision for change proposal ${targetProposalId} (status=${preflight.targetProposalStatus})`,
+            events: [
+              {
+                eventType: 'evolution.proposal_decided',
+                aggregateType: 'change_proposal',
+                aggregateId: targetProposalId,
+                correlationKey: targetProposalId,
+                payload: {
+                  proposalId: targetProposalId,
+                  decisionId: newDecisionId,
+                  decision,
+                  status: preflight.targetProposalStatus,
+                  capabilityId: preflight.capabilityId,
+                  capabilityVersionId: preflight.proposal.targetCapabilityVersionId,
+                },
+              },
+            ],
+          };
+        },
+      }),
+    bus,
+  );
+
+  // Sync live ManagedMcpGateway ONLY after DB transaction commits (and not on replay)
+  const resolvedToolName =
+    input.toolName ??
+    (typeof preflight.capabilitySpec['toolName'] === 'string'
+      ? preflight.capabilitySpec['toolName']
+      : undefined) ??
+    preflight.capabilitySlug ??
+    preflight.proposal.targetCapabilitySlug;
+
+  let registeredToolName: string | null = null;
+  let unregisteredToolName: string | null = null;
+
+  if (!commitRes.replayed && deps.mcpGateway !== undefined) {
+    if (
+      (decision === 'CANARY' || decision === 'PROMOTE') &&
+      preflight.capabilityKind === 'Tool' &&
+      deps.sandboxRunner !== undefined &&
+      deps.artifactStore !== undefined
+    ) {
+      const scriptStorageRef =
+        typeof preflight.capabilitySpec['scriptStorageRef'] === 'string'
+          ? preflight.capabilitySpec['scriptStorageRef']
+          : preflight.capabilityArtifactRef;
+      const scriptContentHash =
+        typeof preflight.capabilitySpec['scriptContentHash'] === 'string'
+          ? preflight.capabilitySpec['scriptContentHash']
+          : preflight.capabilityContentHash;
+
+      if (scriptStorageRef !== null && scriptContentHash !== null) {
+        deps.mcpGateway.replaceTool(
+          createPromotedSandboxedMcpTool({
+            toolName: resolvedToolName,
+            description: preflight.capabilityDescription || preflight.proposal.title,
+            scriptStorageRef,
+            scriptContentHash,
+            artifactStore: deps.artifactStore,
+            sandboxRunner: deps.sandboxRunner,
+          }),
+        );
+        registeredToolName = resolvedToolName;
+      }
+    } else if (decision === 'REVOKE') {
+      if (deps.mcpGateway.unregisterTool(resolvedToolName)) {
+        unregisteredToolName = resolvedToolName;
+      }
+    }
+  }
+
+  return {
+    commandId: commitRes.commandId,
+    operation: commitRes.operation,
+    companyId: commitRes.companyId,
+    actorPrincipalId: commitRes.actorPrincipalId,
+    replayed: commitRes.replayed,
+    requestHash: commitRes.requestHash,
+    result: {
+      proposal: commitRes.result.proposal,
+      decision: commitRes.result.decision,
+      capabilityPublishResult,
+      capabilityRevokeResult,
+      registeredToolName,
+      unregisteredToolName,
+    },
+  };
+}

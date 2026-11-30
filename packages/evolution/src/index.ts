@@ -11,3 +11,4 @@ export const EVOLUTION_PACKAGE_VERSION =
 
 export * from './memory-rag.js';
 export * from './capability-registry.js';
+export * from './evolution-pipeline.js';
