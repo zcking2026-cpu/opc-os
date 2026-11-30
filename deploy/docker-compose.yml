@@ -1,0 +1,24 @@
+name: opc-postgres
+
+services:
+  opc-postgres:
+    image: pgvector/pgvector:pg16
+    container_name: opc-postgres
+    restart: unless-stopped
+    ports:
+      - '127.0.0.1:54329:5432'
+    environment:
+      POSTGRES_USER: opc
+      POSTGRES_PASSWORD: opc_dev_only
+      POSTGRES_DB: opc_dev
+    volumes:
+      - opc_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U opc -d opc_dev']
+      interval: 2s
+      timeout: 5s
+      retries: 15
+      start_period: 5s
+
+volumes:
+  opc_pg_data:

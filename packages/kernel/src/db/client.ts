@@ -1,0 +1,38 @@
+import { OpcError } from '@opc/shared';
+import { Pool, type PoolClient } from 'pg';
+
+/**
+ * Create a PostgreSQL connection pool from a validated connection string.
+ */
+export function createPgPool(connectionString: string): Pool {
+  if (connectionString.trim().length === 0) {
+    throw new OpcError('VALIDATION_ERROR', 'PostgreSQL connectionString must not be empty');
+  }
+  return new Pool({ connectionString });
+}
+
+/**
+ * Execute `fn` inside a single PostgreSQL transaction, committing on success and
+ * rolling back on any thrown error before releasing the client.
+ */
+export async function withTransaction<T>(
+  pool: Pool,
+  fn: (client: PoolClient) => Promise<T>,
+): Promise<T> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await fn(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (error) {
+    try {
+      await client.query('ROLLBACK');
+    } catch {
+      // Preserve the original failure when rollback fails on a broken connection.
+    }
+    throw error;
+  } finally {
+    client.release();
+  }
+}
