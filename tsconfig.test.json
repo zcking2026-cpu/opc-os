@@ -9,7 +9,8 @@
       "@opc/shared": ["./packages/shared/src/index.ts"],
       "@opc/domain": ["./packages/domain/src/index.ts"],
       "@opc/kernel": ["./packages/kernel/src/index.ts"],
-      "@opc/gateway": ["./packages/gateway/src/index.ts"]
+      "@opc/gateway": ["./packages/gateway/src/index.ts"],
+      "@opc/runtime": ["./packages/runtime/src/index.ts"]
     }
   },
   "include": ["packages/*/test/**/*.ts", "tests/**/*.ts"],
@@ -17,6 +18,7 @@
     { "path": "./packages/shared" },
     { "path": "./packages/domain" },
     { "path": "./packages/kernel" },
-    { "path": "./packages/gateway" }
+    { "path": "./packages/gateway" },
+    { "path": "./packages/runtime" }
   ]
 }

@@ -62,6 +62,25 @@ importers:
         specifier: ^8.11.13
         version: 8.23.1
 
+  packages/runtime:
+    dependencies:
+      '@opc/domain':
+        specifier: workspace:*
+        version: link:../domain
+      '@opc/gateway':
+        specifier: workspace:*
+        version: link:../gateway
+      '@opc/shared':
+        specifier: workspace:*
+        version: link:../shared
+      zod:
+        specifier: ^3.24.4
+        version: 3.25.76
+    devDependencies:
+      '@types/node':
+        specifier: ^22.15.3
+        version: 22.20.7
+
   packages/shared:
     dependencies:
       zod:
