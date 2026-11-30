@@ -283,6 +283,7 @@ interface RawSloSnapshotJoinedRow extends RawSloSnapshotRow {
   readonly window_days: number;
   readonly window_started_at: Date | string | null;
   readonly window_objectives_json: unknown;
+  readonly event_blocking_reasons?: unknown;
 }
 
 interface RawRetrospectiveRow {
@@ -499,8 +500,18 @@ function normalizeWindowObjectives(raw: unknown): OperationWindowObjectives {
     FULL_BPS,
   );
   const maxP95Ms = assertNonNegativePgInt32(obj['maxP95Ms'] as number, 'objectives.maxP95Ms');
-  const maxRpoMs = assertNonNegativeSafeInt(obj['maxRpoMs'] as number, 'objectives.maxRpoMs');
-  const maxRtoMs = assertNonNegativeSafeInt(obj['maxRtoMs'] as number, 'objectives.maxRtoMs');
+  const maxRpoMs = assertBoundedInt(
+    obj['maxRpoMs'],
+    'objectives.maxRpoMs',
+    0,
+    Number.MAX_SAFE_INTEGER - 1,
+  );
+  const maxRtoMs = assertBoundedInt(
+    obj['maxRtoMs'],
+    'objectives.maxRtoMs',
+    0,
+    Number.MAX_SAFE_INTEGER - 1,
+  );
 
   let cognitiveThresholds:
     | Readonly<Partial<Record<CognitiveHealthDimension, CognitiveThresholdConfig>>>
@@ -811,43 +822,64 @@ function mapSloSnapshotJoinedRow(row: RawSloSnapshotJoinedRow): SloObservationSn
     }
   }
 
-  const blockingReasons: string[] = [];
-  if (elapsedDays < row.window_days) {
-    blockingReasons.push('window_duration_not_elapsed');
-  }
-  const hasRequiredSamples = sampleCount >= objectives.minRequiredSamples;
-  if (!hasRequiredSamples) {
-    blockingReasons.push('insufficient_samples');
-  }
-  const withinUnknownRate = unknownRateBps <= BigInt(objectives.maxUnknownRateBps);
-  const withinErrorBudget = errorBudgetRemainingBps >= 0n;
-  const withinP95 = row.p95_ms <= objectives.maxP95Ms;
-  const withinRpo = measuredRpoMs <= BigInt(objectives.maxRpoMs);
-  const withinRto = measuredRtoMs <= BigInt(objectives.maxRtoMs);
+  let blockingReasons: readonly string[];
+  if (
+    Array.isArray(row.event_blocking_reasons) &&
+    row.event_blocking_reasons.every((item): item is string => typeof item === 'string')
+  ) {
+    blockingReasons = [...row.event_blocking_reasons];
+  } else {
+    const reconstructed: string[] = [];
+    if (elapsedDays < row.window_days) {
+      reconstructed.push('window_duration_not_elapsed');
+    }
+    const hasRequiredSamples = sampleCount >= objectives.minRequiredSamples;
+    if (!hasRequiredSamples) {
+      reconstructed.push('insufficient_samples');
+    }
+    const withinUnknownRate = unknownRateBps <= BigInt(objectives.maxUnknownRateBps);
+    const withinErrorBudget = errorBudgetRemainingBps >= 0n;
+    const withinP95 = row.p95_ms <= objectives.maxP95Ms;
+    const withinRpo = measuredRpoMs <= BigInt(objectives.maxRpoMs);
+    const withinRto = measuredRtoMs <= BigInt(objectives.maxRtoMs);
 
-  if (!withinUnknownRate) {
-    blockingReasons.push('unknown_rate_exceeded');
-  }
-  if (!withinErrorBudget) {
-    blockingReasons.push('error_budget_exhausted');
-  }
-  if (!withinP95) {
-    blockingReasons.push('p95_latency_exceeded');
-  }
-  if (!withinRpo) {
-    blockingReasons.push('rpo_exceeded');
-  }
-  if (!withinRto) {
-    blockingReasons.push('rto_exceeded');
-  }
-  for (const dim of unhealthyDimensions) {
-    blockingReasons.push(`cognitive_health_unhealthy:${dim}`);
-  }
-  for (const dim of unknownDimensions) {
-    blockingReasons.push(`cognitive_health_unknown:${dim}`);
-  }
-  if (!row.eligible_for_promotion && blockingReasons.length === 0) {
-    blockingReasons.push('hard_gates_not_passed');
+    if (
+      sampleCount > 0 &&
+      !row.slo_passed &&
+      hasRequiredSamples &&
+      withinUnknownRate &&
+      withinErrorBudget &&
+      withinP95 &&
+      withinRpo &&
+      withinRto
+    ) {
+      reconstructed.push('missing_latency_samples');
+    }
+    if (!withinUnknownRate) {
+      reconstructed.push('unknown_rate_exceeded');
+    }
+    if (!withinErrorBudget) {
+      reconstructed.push('error_budget_exhausted');
+    }
+    if (!withinP95) {
+      reconstructed.push('p95_latency_exceeded');
+    }
+    if (!withinRpo) {
+      reconstructed.push('rpo_exceeded');
+    }
+    if (!withinRto) {
+      reconstructed.push('rto_exceeded');
+    }
+    for (const dim of unhealthyDimensions) {
+      reconstructed.push(`cognitive_health_unhealthy:${dim}`);
+    }
+    for (const dim of unknownDimensions) {
+      reconstructed.push(`cognitive_health_unknown:${dim}`);
+    }
+    if (!row.eligible_for_promotion && reconstructed.length === 0) {
+      reconstructed.push('hard_gates_not_passed');
+    }
+    blockingReasons = reconstructed;
   }
 
   return {
@@ -1095,18 +1127,67 @@ export async function registerOperationWindow(
             }
           }
 
-          const principalRes = await tx.client.query<{ readonly id: string }>(
-            `SELECT id
+          const principalRes = await tx.client.query<{
+            readonly id: string;
+            readonly kind: string;
+            readonly active: boolean;
+          }>(
+            `SELECT id, kind, active
              FROM opc.principal
              WHERE company_id = $1 AND id = ANY($2::uuid[])`,
             [tx.companyId, [ownerPrincipal, evaluatorPrincipal]],
           );
-          const foundPrincipalIds = new Set(principalRes.rows.map((r) => r.id));
-          if (!foundPrincipalIds.has(ownerPrincipal) || !foundPrincipalIds.has(evaluatorPrincipal)) {
+          const principalById = new Map(principalRes.rows.map((r) => [r.id, r]));
+          const ownerRow = principalById.get(ownerPrincipal);
+          const evaluatorRow = principalById.get(evaluatorPrincipal);
+          if (ownerRow === undefined || evaluatorRow === undefined) {
             throw new OpcError(
               'NOT_FOUND_OR_FORBIDDEN',
               'Owner or evaluator principal not found for company',
             );
+          }
+          if (!ownerRow.active || !evaluatorRow.active) {
+            const reason =
+              'Inactive principal cannot be assigned as operation window owner or evaluator';
+            setDeniedAudit({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'PublishCapability',
+              targetType: 'operation_window',
+              targetId: assignedWindowId,
+              reason,
+              metadata: {
+                action: 'register_operation_window',
+                ownerPrincipalId: ownerPrincipal,
+                ownerActive: ownerRow.active,
+                evaluatorPrincipalId: evaluatorPrincipal,
+                evaluatorActive: evaluatorRow.active,
+              },
+            });
+            throw new OpcError('FORBIDDEN', reason, {
+              ownerPrincipalId: ownerPrincipal,
+              evaluatorPrincipalId: evaluatorPrincipal,
+            });
+          }
+          if (evaluatorRow.kind === 'agent') {
+            const reason = 'Agent principal cannot be designated as operation window evaluator';
+            setDeniedAudit({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'PublishCapability',
+              targetType: 'operation_window',
+              targetId: assignedWindowId,
+              reason,
+              metadata: {
+                action: 'register_operation_window',
+                evaluatorPrincipalId: evaluatorPrincipal,
+                evaluatorKind: evaluatorRow.kind,
+              },
+            });
+            throw new OpcError('FORBIDDEN', reason, {
+              evaluatorPrincipalId: evaluatorPrincipal,
+              evaluatorKind: evaluatorRow.kind,
+            });
           }
 
           const status: OperationWindowStatus = startImmediately ? 'ACTIVE' : 'DRAFT';
@@ -1384,7 +1465,7 @@ export async function captureSloObservationSnapshot(
           ? parseTimestampColumn(winRow.ends_at, 'operation_window.ends_at')
           : null;
 
-      const defaultNowMs = tx.nowMs + 1;
+      const defaultNowMs = Math.max(tx.nowMs, startedParsed.ms);
       const requestedCutoffMs = parsedCutoff?.ms ?? defaultNowMs;
       const requestedCutoffIso = parsedCutoff?.iso ?? new Date(defaultNowMs).toISOString();
       if (requestedCutoffMs < startedParsed.ms) {
@@ -1615,7 +1696,7 @@ export async function captureSloObservationSnapshot(
         'humanMinutes',
       );
 
-      // 5. Latest opc.recovery_drill up to effectiveCutoffIso
+      // 5. Latest opc.recovery_drill within [started_at, effectiveCutoffIso]
       const drRes = await tx.client.query<{
         readonly rpo_ms: number;
         readonly rto_ms: number;
@@ -1624,10 +1705,11 @@ export async function captureSloObservationSnapshot(
         `SELECT rpo_ms, rto_ms, verdict
          FROM opc.recovery_drill
          WHERE company_id = $1
-           AND created_at <= $2::timestamptz
+           AND created_at >= $2::timestamptz
+           AND created_at <= $3::timestamptz
          ORDER BY created_at DESC, id DESC
          LIMIT 1`,
-        [tx.companyId, effectiveCutoffIso],
+        [tx.companyId, startedParsed.iso, effectiveCutoffIso],
       );
       const latestDr = drRes.rows[0];
       const measuredRpoMs =
@@ -1664,33 +1746,37 @@ export async function captureSloObservationSnapshot(
         const thresh = objectives.cognitiveThresholds?.[dim];
         const obs = cognitiveObservations[dim];
 
-        if (dim === 'memory_conflict_rate' && memRevCount > 0) {
-          const conflictRatioBps = ceilDivBigInt(
-            BigInt(openConflictCount) * FULL_BPS_BIGINT,
-            BigInt(memRevCount),
-          );
-          const clampedRatioBps =
-            conflictRatioBps > FULL_BPS_BIGINT ? FULL_BPS_BIGINT : conflictRatioBps;
-          const dbScoreBps = Number(FULL_BPS_BIGINT - clampedRatioBps);
-          const dbSamples = memRevCount;
-
-          if (obs !== undefined && obs.sampleCount > 0) {
-            const combinedSamples = dbSamples + obs.sampleCount;
-            const combinedScoreBps = Number(
-              (BigInt(dbScoreBps) * BigInt(dbSamples) +
-                BigInt(obs.scoreBps) * BigInt(obs.sampleCount)) /
-                BigInt(combinedSamples),
+        if (dim === 'memory_conflict_rate') {
+          if (memRevCount > 0) {
+            const conflictRatioBps = ceilDivBigInt(
+              BigInt(openConflictCount) * FULL_BPS_BIGINT,
+              BigInt(memRevCount),
             );
+            const clampedRatioBps =
+              conflictRatioBps > FULL_BPS_BIGINT ? FULL_BPS_BIGINT : conflictRatioBps;
+            const dbScoreBps = Number(FULL_BPS_BIGINT - clampedRatioBps);
             cognitiveMetrics[dim] = {
-              sampleCount: combinedSamples,
-              scoreBps: combinedScoreBps,
-              ...(thresh !== undefined ? thresh : {}),
-            };
-          } else {
-            cognitiveMetrics[dim] = {
-              sampleCount: dbSamples,
+              sampleCount: memRevCount,
               scoreBps: dbScoreBps,
               ...(thresh !== undefined ? thresh : {}),
+            };
+          } else if (openConflictCount > 0) {
+            cognitiveMetrics[dim] = {
+              sampleCount: openConflictCount,
+              scoreBps: 0,
+              ...(thresh !== undefined ? thresh : {}),
+            };
+          } else if (obs !== undefined) {
+            cognitiveMetrics[dim] = {
+              sampleCount: obs.sampleCount,
+              scoreBps: obs.scoreBps,
+              ...(thresh !== undefined ? thresh : {}),
+            };
+          } else if (thresh !== undefined) {
+            cognitiveMetrics[dim] = {
+              sampleCount: 0,
+              scoreBps: 0,
+              ...thresh,
             };
           }
         } else if (obs !== undefined) {
@@ -1977,8 +2063,9 @@ export async function recordOperationalRetrospective(
           const winRes = await tx.client.query<{
             readonly id: string;
             readonly owner_principal_id: string;
+            readonly evaluator_principal_id: string;
           }>(
-            `SELECT id, owner_principal_id
+            `SELECT id, owner_principal_id, evaluator_principal_id
              FROM opc.operation_window
              WHERE company_id = $1 AND id = $2
              FOR SHARE`,
@@ -2010,6 +2097,52 @@ export async function recordOperationalRetrospective(
             throw new OpcError('SEPARATION_OF_DUTIES_VIOLATION', reason, {
               windowId: validWindowId,
               ownerPrincipalId: winRow.owner_principal_id,
+            });
+          }
+
+          if (tx.actor.kind === 'agent') {
+            const reason = 'Agent principals cannot record operational retrospectives';
+            setDeniedAudit({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'VerifyStep',
+              targetType: 'operation_window',
+              targetId: validWindowId,
+              reason,
+              metadata: {
+                action: 'record_operational_retrospective',
+                windowId: validWindowId,
+                actorKind: tx.actor.kind,
+              },
+            });
+            throw new OpcError('FORBIDDEN', reason, {
+              windowId: validWindowId,
+              actorPrincipalId: tx.actor.principalId,
+              actorKind: tx.actor.kind,
+            });
+          }
+
+          if (tx.actor.principalId !== winRow.evaluator_principal_id) {
+            const reason =
+              'Only the designated operation window evaluator may record a retrospective';
+            setDeniedAudit({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'VerifyStep',
+              targetType: 'operation_window',
+              targetId: validWindowId,
+              reason,
+              metadata: {
+                action: 'record_operational_retrospective',
+                windowId: validWindowId,
+                expectedEvaluatorPrincipalId: winRow.evaluator_principal_id,
+                actualPrincipalId: tx.actor.principalId,
+              },
+            });
+            throw new OpcError('FORBIDDEN', reason, {
+              windowId: validWindowId,
+              expectedEvaluatorPrincipalId: winRow.evaluator_principal_id,
+              actualPrincipalId: tx.actor.principalId,
             });
           }
 
@@ -2226,11 +2359,22 @@ export async function listSloSnapshots(
            s.cold_start_cost_micro_usd, s.reuse_cost_micro_usd, s.human_minutes,
            s.cognitive_health_json, s.slo_passed, s.eligible_for_promotion,
            s.snapshot_digest, s.recorded_by_principal_id, s.recorded_at,
-           w.window_days, w.started_at AS window_started_at, w.objectives_json AS window_objectives_json
+           w.window_days, w.started_at AS window_started_at, w.objectives_json AS window_objectives_json,
+           ev.event_blocking_reasons
          FROM opc.slo_observation_snapshot s
          JOIN opc.operation_window w
            ON w.company_id = s.company_id
           AND w.id = s.window_id
+         LEFT JOIN LATERAL (
+           SELECT oe.payload_json->'blockingReasons' AS event_blocking_reasons
+           FROM opc.outbox_event oe
+           WHERE oe.company_id = s.company_id
+             AND oe.event_type = 'SLO_SNAPSHOT_CAPTURED'
+             AND oe.aggregate_id = s.window_id::text
+             AND oe.payload_json->>'snapshotId' = s.id::text
+           ORDER BY oe.stream_sequence DESC
+           LIMIT 1
+         ) ev ON true
          WHERE s.company_id = $1 ${windowClause}
          ORDER BY s.cutoff_at DESC, s.recorded_at DESC, s.id DESC
          LIMIT $2`,

@@ -23,6 +23,7 @@ import {
   recordAttemptOutcome,
   reserveBudget,
   settleUsage,
+  stopCompany,
   submitStepOutcome,
   transitionTask,
   verifyStep,
@@ -1581,6 +1582,491 @@ describe('M5 Task 3: 30/90-Day Rolling SLO Observation Windows, Cognitive Health
         }),
         'INVALID_STATE_TRANSITION',
       );
+    });
+  });
+
+  it('prevents caller memory_conflict_rate spoofing/dilution, rejects pre-window DR drills, preserves listSloSnapshots blockingReasons parity, enforces evaluator role/active & StopCompany gates, and covers unlinked UNKNOWN tickets + negative correction clamping', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const seeded = await bootstrapCompany(pool, {
+        companyName: 'Hardening Review Corp',
+        capMicroUsd: microUsd(20_000_000n),
+        quotaPolicy: DEFAULT_QUOTA,
+        idempotencyKey: 'boot-m5-hardening',
+      });
+      const bus = new CommandBus(pool);
+
+      const evaluator = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'p-eval-hard',
+        kind: 'human',
+        name: 'Designated Evaluator',
+        permissions: ['capability.publish', 'step.verify', 'view.query'],
+      });
+      const otherHuman = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'p-other-human-hard',
+        kind: 'human',
+        name: 'Non-Designated Reviewer',
+        permissions: ['step.verify', 'view.query'],
+      });
+      const inactiveHuman = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'p-inactive-hard',
+        kind: 'human',
+        name: 'Inactive Reviewer',
+        permissions: ['step.verify', 'view.query'],
+      });
+      await pool.query('UPDATE opc.principal SET active = false WHERE company_id = $1 AND id = $2', [
+        seeded.companyId,
+        inactiveHuman.result.principalId,
+      ]);
+
+      const agentVerifier = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'p-agent-verifier-hard',
+        kind: 'agent',
+        name: 'Agent With Verify Grant',
+        permissions: ['step.verify', 'task.create', 'step.claim', 'view.query'],
+      });
+      const rootEnv = await openEnvelope(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'env-hard',
+        accountId: seeded.budgetAccountId,
+        label: 'Hardening Env',
+        capMicroUsd: microUsd(10_000_000n),
+      });
+
+      // 1) maxRpoMs / maxRtoMs overflow validation + inactive/agent evaluator rejection on registerOperationWindow
+      await expectOpcErrorCode(
+        registerOperationWindow(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'win-max-rpo-oob',
+          name: 'Overflow RPO',
+          businessScope: 'ops',
+          windowDays: 30,
+          baselineRef: 'b:oob',
+          metricPolicyVersion: 'p:1',
+          objectives: defaultObjectives({ maxRpoMs: Number.MAX_SAFE_INTEGER }),
+          ownerPrincipalId: seeded.founderPrincipalId,
+          evaluatorPrincipalId: evaluator.result.principalId,
+        }),
+        'VALIDATION_ERROR',
+      );
+      await expectOpcErrorCode(
+        registerOperationWindow(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'win-inactive-eval',
+          name: 'Inactive Evaluator',
+          businessScope: 'ops',
+          windowDays: 30,
+          baselineRef: 'b:inactive',
+          metricPolicyVersion: 'p:1',
+          objectives: defaultObjectives(),
+          ownerPrincipalId: seeded.founderPrincipalId,
+          evaluatorPrincipalId: inactiveHuman.result.principalId,
+        }),
+        'FORBIDDEN',
+      );
+      await expectOpcErrorCode(
+        registerOperationWindow(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'win-agent-eval',
+          name: 'Agent Evaluator',
+          businessScope: 'ops',
+          windowDays: 30,
+          baselineRef: 'b:agent',
+          metricPolicyVersion: 'p:1',
+          objectives: defaultObjectives(),
+          ownerPrincipalId: seeded.founderPrincipalId,
+          evaluatorPrincipalId: agentVerifier.result.principalId,
+        }),
+        'FORBIDDEN',
+      );
+
+      // Register DRAFT window, settle pre-window usage BEFORE activation, then activate & verify transitionOperationWindow replay
+      const winDraft = await registerOperationWindow(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'win-hard-draft',
+        name: 'Hardening 30d Window',
+        businessScope: 'ops',
+        windowDays: 30,
+        baselineRef: 'b:hard',
+        metricPolicyVersion: 'slo-v1.1',
+        objectives: defaultObjectives({
+          minRequiredSamples: 10,
+          sloTargetSuccessBps: 9000,
+          maxUnknownRateBps: 1500,
+        }),
+        ownerPrincipalId: seeded.founderPrincipalId,
+        evaluatorPrincipalId: evaluator.result.principalId,
+      });
+
+      const preColdEntry = await settleUsage(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'u-pre-win-cold',
+        envelopeId: rootEnv.result.envelopeId,
+        providerAccount: 'openai-hard',
+        billLine: 'cold-start:pre-win',
+        amountMicroUsd: microUsd(100_000n),
+        metadata: { cost_category: 'COLD_START' },
+      });
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 5));
+
+      const winActivated = await transitionOperationWindow(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'win-hard-act',
+        windowId: winDraft.result.windowId,
+        expectedVersion: 1,
+        nextStatus: 'ACTIVE',
+      });
+      const winActivatedReplay = await transitionOperationWindow(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'win-hard-act',
+        windowId: winDraft.result.windowId,
+        expectedVersion: 1,
+        nextStatus: 'ACTIVE',
+      });
+      expect(winActivatedReplay.replayed).toBe(true);
+      expect(winActivatedReplay.result.version).toBe(winActivated.result.version);
+
+      const startedAtIso = winActivated.result.startedAtIso!;
+      const preWindowAtIso = addDaysIso(startedAtIso, -2);
+      const day31Iso = addDaysIso(startedAtIso, 31);
+
+      // 2) Pre-window recovery_drill (created_at < started_at) MUST NOT satisfy the rolling window's DR gate!
+      await seedPassingRecoveryDrill(pool, {
+        companyId: seeded.companyId,
+        principalId: evaluator.result.principalId,
+        rpoMs: 500,
+        rtoMs: 2000,
+        verdict: 'REARM_CANDIDATE',
+        createdAtIso: preWindowAtIso,
+      });
+
+      // Seed 10 passing runs + 1 unlinked UNKNOWN agent_request_ticket (not referenced by dispatch_attempt)
+      await seedCompletedStepRuns(pool, {
+        companyId: seeded.companyId,
+        creatorPrincipalId: seeded.founderPrincipalId,
+        workerPrincipalId: agentVerifier.result.principalId,
+        startedAtIso: addDaysIso(startedAtIso, 1),
+        count: 10,
+        latenciesMs: [40, 80, 120],
+      });
+      await pool.query(
+        `INSERT INTO opc.agent_request_ticket (
+           company_id, id, principal_id, request_kind, request_key, request_hash,
+           state, queue_seq, queued_at, expires_at, request_deadline, handoff_at
+         ) VALUES (
+           $1, $2, $3, 'model.call', 'req-unlinked-unk-1', $4,
+           'UNKNOWN', 1, $5::timestamptz, $6::timestamptz, $6::timestamptz, $5::timestamptz
+         )`,
+        [
+          seeded.companyId,
+          randomUUID(),
+          agentVerifier.result.principalId,
+          sha256Hex('req-unlinked-unk-1'),
+          addDaysIso(startedAtIso, 2),
+          addDaysIso(startedAtIso, 3),
+        ],
+      );
+
+      // Cross-window negative correction on preColdEntry (-50_000n => coldStartRaw < 0n) + REUSE (400_000n) => clamped cleanly to (0n, 350_000n)
+      await settleUsage(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'u-hard-cold-corr',
+        envelopeId: rootEnv.result.envelopeId,
+        providerAccount: 'openai-hard',
+        billLine: 'cold-start:corr',
+        amountMicroUsd: microUsd(-50_000n),
+        correctionOf: preColdEntry.result.usageEntryId,
+      });
+      await settleUsage(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'u-hard-reuse',
+        envelopeId: rootEnv.result.envelopeId,
+        providerAccount: 'openai-hard',
+        billLine: 'reuse:hit',
+        amountMicroUsd: microUsd(400_000n),
+      });
+
+      // 3a) Caller memory_conflict_rate spoof/dilution test when memRevCount === 0 AND openConflictCount > 0!
+      const embedder = new DeterministicEmbeddingProvider();
+      const vec = formatPgVectorLiteral(await embedder.embed('hardening conflict'));
+      const preMemA = randomUUID();
+      const preMemB = randomUUID();
+      for (const [idx, mid] of [preMemA, preMemB].entries()) {
+        await pool.query(
+          `INSERT INTO opc.memory_identity (
+             company_id, id, owner_principal_id, scope_ref, fact_key, purpose, rights_ref
+           ) VALUES ($1, $2, $3, 'company:shared', $4, 'ops', 'rights:internal')`,
+          [seeded.companyId, mid, seeded.founderPrincipalId, `hard-fact-${idx}`],
+        );
+        await pool.query(
+          `INSERT INTO opc.memory_revision (
+             company_id, id, memory_id, version, previous_version, kind, epistemic_type, status,
+             title, content_text, content_hash, source_ref, rights_ref, proposer_principal_id,
+             valid_from, recorded_at, embedding, embedding_index_version, search_tsv
+           ) VALUES (
+             $1, $2, $3, 1, NULL, 'semantic', 'Fact', 'CANDIDATE',
+             'Pre', 'Pre', $4, 'src:pre', 'rights:internal', $5,
+             $6::timestamptz, $6::timestamptz, $7::vector, 'det-v1', to_tsvector('english', 'Pre')
+           )`,
+          [
+            seeded.companyId,
+            randomUUID(),
+            mid,
+            sha256Hex(`pre-mem-${idx}`),
+            seeded.founderPrincipalId,
+            preWindowAtIso,
+            vec,
+          ],
+        );
+      }
+      await pool.query(
+        `INSERT INTO opc.memory_conflict (
+           company_id, id, scope_ref, fact_key, memory_id_a, memory_id_b, status, created_at
+         ) VALUES ($1, $2, 'company:shared', 'k-hard', $3, $4, 'OPEN', $5::timestamptz)`,
+        [seeded.companyId, randomUUID(), preMemA, preMemB, addDaysIso(startedAtIso, 1)],
+      );
+
+      // memRevCount in-window is 0, openConflictCount is 1; caller tries to spoof with { sampleCount: 100_000, scoreBps: 10_000 }!
+      const spoofZeroRevSnap = await captureSloObservationSnapshot(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: evaluator.result.principalId,
+        idempotencyKey: 'snap-spoof-zero-rev',
+        windowId: winDraft.result.windowId,
+        cutoffAt: day31Iso,
+        cognitiveObservations: fullHealthyCognitiveObservations({
+          memory_conflict_rate: { sampleCount: 100_000, scoreBps: 10_000 },
+        }),
+      });
+      expect(spoofZeroRevSnap.result.cognitiveHealth.memory_conflict_rate.sampleCount).toBe(1);
+      expect(spoofZeroRevSnap.result.cognitiveHealth.memory_conflict_rate.scoreBps).toBe(0);
+      expect(spoofZeroRevSnap.result.cognitiveHealth.memory_conflict_rate.status).toBe('UNHEALTHY');
+      expect(spoofZeroRevSnap.result.sampleCount).toBe(11); // 10 runs + 1 unlinked UNKNOWN ticket
+      expect(spoofZeroRevSnap.result.unknownCount).toBe(1);
+      // Pre-window DR drill was ignored, so DR blockers remain!
+      expect(spoofZeroRevSnap.result.blockingReasons).toContain('hard_gates_not_passed');
+      expect(spoofZeroRevSnap.result.blockingReasons).toContain('rpo_exceeded');
+      expect(spoofZeroRevSnap.result.blockingReasons).toContain('rto_exceeded');
+      expect(spoofZeroRevSnap.result.blockingReasons).toContain(
+        'cognitive_health_unhealthy:memory_conflict_rate',
+      );
+      expect(spoofZeroRevSnap.result.eligibleForMaturityPromotion).toBe(false);
+
+      // 3b) Now add 2 in-window memory revisions (memRevCount=2, openConflictCount=1 => scoreBps=5000 UNHEALTHY);
+      // caller again tries to dilute with { sampleCount: 100_000, scoreBps: 10_000 } -> MUST stay UNHEALTHY!
+      for (const [idx, mid] of [preMemA, preMemB].entries()) {
+        await pool.query(
+          `INSERT INTO opc.memory_revision (
+             company_id, id, memory_id, version, previous_version, kind, epistemic_type, status,
+             title, content_text, content_hash, source_ref, rights_ref, proposer_principal_id,
+             valid_from, recorded_at, embedding, embedding_index_version, search_tsv
+           ) VALUES (
+             $1, $2, $3, 2, 1, 'semantic', 'Fact', 'CANDIDATE',
+             'InWin', 'InWin', $4, 'src:inwin', 'rights:internal', $5,
+             $6::timestamptz, $6::timestamptz, $7::vector, 'det-v1', to_tsvector('english', 'InWin')
+           )`,
+          [
+            seeded.companyId,
+            randomUUID(),
+            mid,
+            sha256Hex(`inwin-mem-${idx}`),
+            seeded.founderPrincipalId,
+            addDaysIso(startedAtIso, 3),
+            vec,
+          ],
+        );
+      }
+      const spoofWithRevSnap = await captureSloObservationSnapshot(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: evaluator.result.principalId,
+        idempotencyKey: 'snap-spoof-with-rev',
+        windowId: winDraft.result.windowId,
+        cutoffAt: day31Iso,
+        cognitiveObservations: fullHealthyCognitiveObservations({
+          memory_conflict_rate: { sampleCount: 100_000, scoreBps: 10_000 },
+        }),
+      });
+      expect(spoofWithRevSnap.result.cognitiveHealth.memory_conflict_rate.sampleCount).toBe(2);
+      expect(spoofWithRevSnap.result.cognitiveHealth.memory_conflict_rate.scoreBps).toBe(5000);
+      expect(spoofWithRevSnap.result.cognitiveHealth.memory_conflict_rate.status).toBe('UNHEALTHY');
+      expect(spoofWithRevSnap.result.coldStartCostMicroUsd).toBe(0n);
+      expect(spoofWithRevSnap.result.reuseCostMicroUsd).toBe(350_000n);
+      expect(spoofWithRevSnap.result.totalCostMicroUsd).toBe(350_000n);
+
+      // 4) Omitting cutoffAt sets cutoffAtIso <= recordedAtIso (zero +1ms future skew!) + listSloSnapshots exact blockingReasons parity!
+      const defaultCutoffSnap = await captureSloObservationSnapshot(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: evaluator.result.principalId,
+        idempotencyKey: 'snap-default-cutoff',
+        windowId: winDraft.result.windowId,
+        allHardGatesPassed: false,
+        cognitiveObservations: fullHealthyCognitiveObservations(),
+      });
+      expect(Date.parse(defaultCutoffSnap.result.cutoffAtIso)).toBeLessThanOrEqual(
+        Date.parse(defaultCutoffSnap.result.recordedAtIso),
+      );
+      expect(defaultCutoffSnap.result.blockingReasons).toContain('window_duration_not_elapsed');
+      expect(defaultCutoffSnap.result.blockingReasons).toContain('hard_gates_not_passed');
+
+      const listedSnaps = await listSloSnapshots(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: evaluator.result.principalId,
+        windowId: winDraft.result.windowId,
+      });
+      const listedById = new Map(listedSnaps.result.map((s) => [s.snapshotId, s]));
+      expect(listedById.get(spoofZeroRevSnap.result.snapshotId)!.blockingReasons).toEqual(
+        spoofZeroRevSnap.result.blockingReasons,
+      );
+      expect(listedById.get(spoofWithRevSnap.result.snapshotId)!.blockingReasons).toEqual(
+        spoofWithRevSnap.result.blockingReasons,
+      );
+      expect(listedById.get(defaultCutoffSnap.result.snapshotId)!.blockingReasons).toEqual(
+        defaultCutoffSnap.result.blockingReasons,
+      );
+
+      // 5) recordOperationalRetrospective rejects agent with step.verify AND rejects non-designated human evaluator (FORBIDDEN + DENY audit),
+      // while idempotent replay works cleanly for the designated evaluator!
+      const denyBeforeAgent = await countDeniedAudits(pool, seeded.companyId, 'operation_window');
+      await expectOpcErrorCode(
+        recordOperationalRetrospective(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: agentVerifier.result.principalId,
+          idempotencyKey: 'retro-agent-blocked',
+          windowId: winDraft.result.windowId,
+          snapshotId: spoofWithRevSnap.result.snapshotId,
+          verdict: 'REJECTED',
+          findings: ['Agent attempting retrospective'],
+          proposalRefs: [],
+          evidenceRefs: ['ev:agent'],
+        }),
+        'FORBIDDEN',
+      );
+      expect(await countDeniedAudits(pool, seeded.companyId, 'operation_window')).toBe(
+        denyBeforeAgent + 1,
+      );
+
+      await expectOpcErrorCode(
+        recordOperationalRetrospective(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: otherHuman.result.principalId,
+          idempotencyKey: 'retro-non-designated',
+          windowId: winDraft.result.windowId,
+          snapshotId: spoofWithRevSnap.result.snapshotId,
+          verdict: 'ACCEPTED',
+          findings: ['Wrong evaluator'],
+          proposalRefs: [],
+          evidenceRefs: ['ev:wrong-eval'],
+        }),
+        'FORBIDDEN',
+      );
+      expect(await countDeniedAudits(pool, seeded.companyId, 'operation_window')).toBe(
+        denyBeforeAgent + 2,
+      );
+
+      const retroDesignated = await recordOperationalRetrospective(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: evaluator.result.principalId,
+        idempotencyKey: 'retro-designated-1',
+        windowId: winDraft.result.windowId,
+        snapshotId: spoofWithRevSnap.result.snapshotId,
+        verdict: 'REJECTED',
+        findings: ['Open memory conflict and missing in-window DR drill'],
+        proposalRefs: [],
+        evidenceRefs: [`snapshot:${spoofWithRevSnap.result.snapshotId}`],
+      });
+      const retroReplay = await recordOperationalRetrospective(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: evaluator.result.principalId,
+        idempotencyKey: 'retro-designated-1',
+        windowId: winDraft.result.windowId,
+        snapshotId: spoofWithRevSnap.result.snapshotId,
+        verdict: 'REJECTED',
+        findings: ['Open memory conflict and missing in-window DR drill'],
+        proposalRefs: [],
+        evidenceRefs: [`snapshot:${spoofWithRevSnap.result.snapshotId}`],
+      });
+      expect(retroReplay.replayed).toBe(true);
+      expect(retroReplay.result.retrospectiveId).toBe(retroDesignated.result.retrospectiveId);
+
+      // 6) StopCompany blocks all mutating M5 maturity commands with COMPANY_STOPPED while QueryAuthorizedView reads still work!
+      await stopCompany(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'stop-hardening',
+        reason: 'Emergency stop during audit',
+      });
+      await expectOpcErrorCode(
+        registerOperationWindow(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'win-while-stopped',
+          name: 'Stopped Window',
+          businessScope: 'ops',
+          windowDays: 30,
+          baselineRef: 'b:stop',
+          metricPolicyVersion: 'p:1',
+          objectives: defaultObjectives(),
+          ownerPrincipalId: seeded.founderPrincipalId,
+          evaluatorPrincipalId: evaluator.result.principalId,
+        }),
+        'COMPANY_STOPPED',
+      );
+      await expectOpcErrorCode(
+        transitionOperationWindow(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'trans-while-stopped',
+          windowId: winDraft.result.windowId,
+          expectedVersion: 2,
+          nextStatus: 'CLOSED',
+        }),
+        'COMPANY_STOPPED',
+      );
+      await expectOpcErrorCode(
+        captureSloObservationSnapshot(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: evaluator.result.principalId,
+          idempotencyKey: 'snap-while-stopped',
+          windowId: winDraft.result.windowId,
+        }),
+        'COMPANY_STOPPED',
+      );
+      await expectOpcErrorCode(
+        recordOperationalRetrospective(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: evaluator.result.principalId,
+          idempotencyKey: 'retro-while-stopped',
+          windowId: winDraft.result.windowId,
+          snapshotId: spoofWithRevSnap.result.snapshotId,
+          verdict: 'DEFERRED',
+          findings: ['Stopped'],
+          proposalRefs: [],
+          evidenceRefs: ['ev:stop'],
+        }),
+        'COMPANY_STOPPED',
+      );
+      // Read-only QueryAuthorizedView still allowed while stopped
+      const stoppedRead = await listOperationWindows(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: evaluator.result.principalId,
+      });
+      expect(stoppedRead.result).toHaveLength(1);
     });
   });
 });
