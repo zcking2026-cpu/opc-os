@@ -1787,18 +1787,6 @@ export async function submitStepOutcome(
         };
       }
 
-      if (
-        row.step_id !== validStepId ||
-        row.run_id !== validRunId ||
-        (requestedTaskId !== null && row.task_id !== requestedTaskId)
-      ) {
-        throw new OpcError('VALIDATION_ERROR', 'Lease does not match specified task/step/run', {
-          leaseId: validLeaseId,
-          stepId: validStepId,
-          runId: validRunId,
-        });
-      }
-
       const leaseEpoch = parseSafeIntColumn(row.epoch, 'lease.epoch');
       const stepEpoch = parseSafeIntColumn(row.step_epoch, 'step.epoch');
       const leaseStopEpoch = parseSafeIntColumn(row.stop_epoch, 'lease.stop_epoch');
@@ -1836,6 +1824,17 @@ export async function submitStepOutcome(
       const leaseLookup = leaseLookupRes.rows[0];
       if (leaseLookup === undefined) {
         throw new OpcError('FENCING_EPOCH_STALE', 'Lease not found for company');
+      }
+      if (
+        leaseLookup.step_id !== validStepId ||
+        leaseLookup.run_id !== validRunId ||
+        (requestedTaskId !== null && leaseLookup.task_id !== requestedTaskId)
+      ) {
+        throw new OpcError('VALIDATION_ERROR', 'Lease does not match specified task/step/run', {
+          leaseId: validLeaseId,
+          stepId: validStepId,
+          runId: validRunId,
+        });
       }
       const targetTaskId = taskId(leaseLookup.task_id);
 

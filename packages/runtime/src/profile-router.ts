@@ -24,6 +24,21 @@ const SENSITIVITY_RANK: Readonly<Record<DataSensitivity, number>> = {
   restricted: 3,
 };
 
+function parseSensitivityRank(value: DataSensitivity, fieldName: string): number {
+  if (
+    typeof value !== 'string' ||
+    !(DATA_SENSITIVITY_LEVELS as readonly string[]).includes(value) ||
+    !Object.hasOwn(SENSITIVITY_RANK, value)
+  ) {
+    throw new OpcError('VALIDATION_ERROR', `Invalid ${fieldName}: ${String(value)}`, {
+      field: fieldName,
+      value: String(value),
+      allowedValues: DATA_SENSITIVITY_LEVELS,
+    });
+  }
+  return SENSITIVITY_RANK[value];
+}
+
 /**
  * Candidate execution profile evaluated by `selectStaticExecutionProfile`.
  */
@@ -129,7 +144,7 @@ export function selectStaticExecutionProfile(
   const remainingBudget = nonNegativeMicroUsd(input.remainingBudgetMicroUsd);
   const allowedRegionSet = new Set(input.allowedDataRegions);
   const requiredCapabilities = input.requiredCapabilities ?? [];
-  const requiredSensitivityRank = SENSITIVITY_RANK[input.dataSensitivity];
+  const requiredSensitivityRank = parseSensitivityRank(input.dataSensitivity, 'dataSensitivity');
 
   const feasible: FeasibleCandidateEntry[] = [];
   const rejections: ProfileRejection[] = [];
@@ -163,7 +178,11 @@ export function selectStaticExecutionProfile(
       reasons.push(`missing_capabilities:${missingCapabilities.join(',')}`);
     }
 
-    if (SENSITIVITY_RANK[candidate.maxSensitivity] < requiredSensitivityRank) {
+    const candidateSensitivityRank = parseSensitivityRank(
+      candidate.maxSensitivity,
+      `candidates[${candidate.profileId}].maxSensitivity`,
+    );
+    if (candidateSensitivityRank < requiredSensitivityRank) {
       reasons.push(`insufficient_sensitivity:${candidate.maxSensitivity}<${input.dataSensitivity}`);
     }
 

@@ -26,6 +26,7 @@ import {
 import {
   OpcError,
   microUsd,
+  runId,
   stepId,
   taskId,
 } from '../../packages/shared/src/index.js';
@@ -1309,6 +1310,168 @@ describe('M1 Task 3: Task/Run/Step State Engine, Lease Fencing & Race-Safe Waits
           idempotencyKey: 'missing-step-claim',
         }),
         'NOT_FOUND_OR_FORBIDDEN',
+      );
+    });
+  });
+
+  it('enforces authorization and company stop guard before lease tuple validation in submitStepOutcome', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const seeded = await bootstrapCompany(pool, {
+        companyName: 'Lease Auth Order Corp',
+        capMicroUsd: microUsd(2_000_000n),
+        quotaPolicy: { maxAgents: 5, maxRequests: 3, maxQueued: 10, maxWaitMs: 5_000 },
+        idempotencyKey: 'boot-auth-order',
+      });
+      const bus = new CommandBus(pool);
+
+      const workerA = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'auth-order-worker-a',
+        kind: 'agent',
+        name: 'Worker-A',
+        permissions: ['step.claim', 'step.result.submit'],
+      });
+      const workerB = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'auth-order-worker-b',
+        kind: 'agent',
+        name: 'Worker-B',
+        permissions: ['step.claim', 'step.result.submit'],
+      });
+      const unauthorizedWorker = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'auth-order-unauth-worker',
+        kind: 'agent',
+        name: 'Unauthorized-Worker',
+        permissions: ['step.claim'],
+      });
+
+      const created = await createTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'auth-order-task',
+        title: 'Auth Order Task',
+        steps: [{ stepKey: 's1', title: 'Step 1', executionTier: 'T0' }],
+      });
+      const targetStep = created.result.steps[0]!;
+
+      await transitionTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        taskId: created.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: 'auth-order-ready',
+      });
+
+      const claimA = await claimStep(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: workerA.result.principalId,
+        stepId: targetStep.stepId,
+        idempotencyKey: 'auth-order-claim-a',
+      });
+
+      const wrongStepId = stepId(randomUUID());
+      const wrongRunId = runId(randomUUID());
+
+      // Unauthorized agent lacking step.result.submit with mismatched (stepId, runId) MUST get FORBIDDEN, not VALIDATION_ERROR.
+      await expectOpcErrorCode(
+        submitStepOutcome(bus, {
+          kind: 'heartbeat',
+          companyId: seeded.companyId,
+          actorPrincipalId: unauthorizedWorker.result.principalId,
+          stepId: wrongStepId,
+          runId: wrongRunId,
+          leaseId: claimA.result.leaseId,
+          fencingEpoch: claimA.result.fencingEpoch,
+          idempotencyKey: 'auth-order-unauth-worker-mismatch',
+        }),
+        'FORBIDDEN',
+      );
+
+      // Ineligible principal (founder without agent kind) with mismatched tuple MUST get FORBIDDEN.
+      await expectOpcErrorCode(
+        submitStepOutcome(bus, {
+          kind: 'heartbeat',
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          stepId: wrongStepId,
+          runId: wrongRunId,
+          leaseId: claimA.result.leaseId,
+          fencingEpoch: claimA.result.fencingEpoch,
+          idempotencyKey: 'auth-order-founder-mismatch',
+        }),
+        'FORBIDDEN',
+      );
+
+      // Non-leaseholder workerB (has permission, does not own leaseA) with mismatched tuple MUST get FENCING_EPOCH_STALE, not VALIDATION_ERROR.
+      await expectOpcErrorCode(
+        submitStepOutcome(bus, {
+          kind: 'heartbeat',
+          companyId: seeded.companyId,
+          actorPrincipalId: workerB.result.principalId,
+          stepId: wrongStepId,
+          runId: wrongRunId,
+          leaseId: claimA.result.leaseId,
+          fencingEpoch: claimA.result.fencingEpoch,
+          idempotencyKey: 'auth-order-worker-b-mismatch',
+        }),
+        'FENCING_EPOCH_STALE',
+      );
+
+      // Authorized lease holder with mismatched (stepId, runId) still receives VALIDATION_ERROR.
+      await expectOpcErrorCode(
+        submitStepOutcome(bus, {
+          kind: 'heartbeat',
+          companyId: seeded.companyId,
+          actorPrincipalId: workerA.result.principalId,
+          stepId: wrongStepId,
+          runId: wrongRunId,
+          leaseId: claimA.result.leaseId,
+          fencingEpoch: claimA.result.fencingEpoch,
+          idempotencyKey: 'auth-order-holder-mismatch',
+        }),
+        'VALIDATION_ERROR',
+      );
+
+      // Authorized lease holder with mismatched taskId receives VALIDATION_ERROR.
+      await expectOpcErrorCode(
+        submitStepOutcome(bus, {
+          kind: 'heartbeat',
+          companyId: seeded.companyId,
+          actorPrincipalId: workerA.result.principalId,
+          taskId: taskId(randomUUID()),
+          stepId: targetStep.stepId,
+          runId: claimA.result.runId,
+          leaseId: claimA.result.leaseId,
+          fencingEpoch: claimA.result.fencingEpoch,
+          idempotencyKey: 'auth-order-holder-task-mismatch',
+        }),
+        'VALIDATION_ERROR',
+      );
+
+      // Stopped company with mismatched (stepId, runId) MUST get COMPANY_STOPPED, not VALIDATION_ERROR.
+      await stopCompany(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'auth-order-stop',
+        reason: 'stop-before-tuple-check',
+      });
+      await expectOpcErrorCode(
+        submitStepOutcome(bus, {
+          kind: 'heartbeat',
+          companyId: seeded.companyId,
+          actorPrincipalId: workerA.result.principalId,
+          stepId: wrongStepId,
+          runId: wrongRunId,
+          leaseId: claimA.result.leaseId,
+          fencingEpoch: claimA.result.fencingEpoch,
+          idempotencyKey: 'auth-order-stopped-mismatch',
+        }),
+        'COMPANY_STOPPED',
       );
     });
   });

@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -26,7 +26,7 @@ import {
   submitStepOutcome,
   withIsolatedTestDb,
 } from '../../packages/kernel/src/index.js';
-import { microUsd, stepId, taskId } from '../../packages/shared/src/index.js';
+import { microUsd, runId, stepId, taskId } from '../../packages/shared/src/index.js';
 
 const REPO_MIGRATIONS_DIR = resolve(process.cwd(), 'migrations');
 const CONSOLE_DIR = resolve(process.cwd(), 'apps/console');
@@ -1092,10 +1092,26 @@ describe('M1 Task 8: Runnable Monolith Server, opc CLI & Founder Console v0.1', 
           '/assets/%2e%2e/package.json',
           '/assets/nonexistent-bundle.js',
           '/api/nonexistent-route',
+          '/%61pi/unknown',
+          '/api%2funknown',
+          '/%61pi',
+          '//api/unknown',
         ]) {
           const res = await app.inject({ method: 'GET', url: badPath });
           expect([400, 403, 404]).toContain(res.statusCode);
           expect(res.body).not.toContain('"opc-os"');
+          expect(res.body).not.toContain('<div id="root"></div>');
+        }
+
+        for (const encodedApiPath of ['/%61pi/unknown', '/api%2funknown', '/%61pi']) {
+          const apiMiss = await app.inject({ method: 'GET', url: encodedApiPath });
+          expect(apiMiss.statusCode).toBe(404);
+          expect(apiMiss.json()).toEqual({
+            error: {
+              code: 'NOT_FOUND_OR_FORBIDDEN',
+              message: 'API route not found',
+            },
+          });
         }
       } finally {
         await app.close();
@@ -1168,6 +1184,65 @@ describe('M1 Task 8: Runnable Monolith Server, opc CLI & Founder Console v0.1', 
       } finally {
         process.off('unhandledRejection', onUnhandled);
         await app.close();
+      }
+    });
+  });
+
+  it('refuses symlinked index.html and junction consoleDistDir escapes at SPA startup', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const bus = new CommandBus(pool);
+      const outsideDir = await mkdtemp(join(tmpdir(), 'opc-spa-outside-'));
+      const symlinkDistParent = await mkdtemp(join(tmpdir(), 'opc-spa-link-parent-'));
+      const realDistDir = await mkdtemp(join(tmpdir(), 'opc-spa-real-dist-'));
+
+      try {
+        const outsideIndexPath = join(outsideDir, 'index.html');
+        await writeFile(outsideIndexPath, '<html><body>OUTSIDE_SECRET_HTML</body></html>', 'utf8');
+
+        // 1. Junction consoleDistDir pointing outside must be rejected.
+        const junctionDistDir = join(symlinkDistParent, 'dist-junction');
+        await symlink(outsideDir, junctionDistDir, 'junction');
+        const appJunction = createOpcServer({ pool, bus, consoleDistDir: junctionDistDir });
+        try {
+          const res = await appJunction.inject({ method: 'GET', url: '/' });
+          expect(res.statusCode).toBe(404);
+          expect(res.body).not.toContain('OUTSIDE_SECRET_HTML');
+        } finally {
+          await appJunction.close();
+        }
+
+        // 2. Symlinked index.html inside real consoleDistDir pointing outside must be rejected.
+        const distIndexLink = join(realDistDir, 'index.html');
+        let fileSymlinkCreated = false;
+        try {
+          await symlink(outsideIndexPath, distIndexLink, 'file');
+          fileSymlinkCreated = true;
+        } catch (err: unknown) {
+          // On Windows without Developer Mode/admin, file symlinks may fail with EPERM.
+          const code = (err as NodeJS.ErrnoException).code;
+          if (code !== 'EPERM' && code !== 'EACCES') {
+            throw err;
+          }
+        }
+
+        if (fileSymlinkCreated) {
+          const appFileLink = createOpcServer({ pool, bus, consoleDistDir: realDistDir });
+          try {
+            const rootRes = await appFileLink.inject({ method: 'GET', url: '/' });
+            expect(rootRes.statusCode).toBe(404);
+            expect(rootRes.body).not.toContain('OUTSIDE_SECRET_HTML');
+
+            const spaRes = await appFileLink.inject({ method: 'GET', url: '/tasks/123' });
+            expect(spaRes.statusCode).toBe(404);
+            expect(spaRes.body).not.toContain('OUTSIDE_SECRET_HTML');
+          } finally {
+            await appFileLink.close();
+          }
+        }
+      } finally {
+        await rm(outsideDir, { recursive: true, force: true });
+        await rm(symlinkDistParent, { recursive: true, force: true });
+        await rm(realDistDir, { recursive: true, force: true });
       }
     });
   });

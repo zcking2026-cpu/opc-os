@@ -1300,6 +1300,23 @@ describe('M1 Task 5: External Action Linearization & Local Content-Addressed Art
           store.readVerified('blobs/linkfile.txt', createHash('sha256').update('top-secret-outside').digest('hex')),
           'VALIDATION_ERROR',
         );
+
+        // Symlink/junction rootDir MUST be rejected by writeContent and write nothing outside!
+        const symlinkRootDir = join(outsideDir, 'symlink-store-root');
+        const symlinkTargetDir = join(outsideDir, 'escape-target');
+        await mkdir(symlinkTargetDir, { recursive: true });
+        await symlink(symlinkTargetDir, symlinkRootDir, 'junction');
+        const symlinkStore = new LocalArtifactStore(symlinkRootDir);
+        await expectOpcErrorCode(
+          symlinkStore.writeContent({
+            companyId: seeded.companyId,
+            logicalId: 'escape.txt',
+            bytes: 'should-not-write',
+          }),
+          'VALIDATION_ERROR',
+        );
+        const escapedEntries = await readdir(symlinkTargetDir);
+        expect(escapedEntries).toHaveLength(0);
       });
     } finally {
       await rm(storeRoot, { recursive: true, force: true });

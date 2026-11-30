@@ -230,6 +230,32 @@ async function resolveSafeExistingFile(
   return realTarget;
 }
 
+async function resolveSafeRootDir(
+  rootDir: string,
+  createIfMissing: boolean,
+  storageRef?: string,
+): Promise<string> {
+  let rootStat: Stats;
+  try {
+    rootStat = await lstat(rootDir);
+  } catch (error: unknown) {
+    if (!isErrnoException(error) || error.code !== 'ENOENT') {
+      throw error;
+    }
+    if (!createIfMissing) {
+      throw new OpcError('VALIDATION_ERROR', 'Artifact store root directory does not exist', {
+        storageRef,
+      });
+    }
+    await mkdir(rootDir, { recursive: true });
+    rootStat = await lstat(rootDir);
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new OpcError('VALIDATION_ERROR', 'Artifact store root is not a safe directory');
+  }
+  return await realpath(rootDir);
+}
+
 /**
  * Local content-addressed SHA-256 artifact store.
  * Writes stage to `.staging/` and atomically rename into `blobs/<sha256[0..2]>/<sha256>`.
@@ -254,8 +280,7 @@ export class LocalArtifactStore {
     const prefix = contentHash.slice(0, 2);
     const storageRef = `blobs/${prefix}/${contentHash}`;
 
-    await mkdir(this.rootDir, { recursive: true });
-    const realRoot = await realpath(this.rootDir);
+    const realRoot = await resolveSafeRootDir(this.rootDir, true);
 
     const stagingDir = await ensureSafeContainedDirectory(realRoot, ['.staging']);
     const blobDir = await ensureSafeContainedDirectory(realRoot, ['blobs', prefix]);
@@ -330,22 +355,7 @@ export class LocalArtifactStore {
     const validExpectedHash = validateSha256Hex(expectedContentHash, 'expectedContentHash');
     const segments = validateRelativeSegments(storageRef, 'storageRef');
 
-    let rootStat: Stats;
-    try {
-      rootStat = await lstat(this.rootDir);
-    } catch (error: unknown) {
-      if (isErrnoException(error) && error.code === 'ENOENT') {
-        throw new OpcError('VALIDATION_ERROR', 'Artifact store root directory does not exist', {
-          storageRef,
-        });
-      }
-      throw error;
-    }
-    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
-      throw new OpcError('VALIDATION_ERROR', 'Artifact store root is not a safe directory');
-    }
-
-    const realRoot = await realpath(this.rootDir);
+    const realRoot = await resolveSafeRootDir(this.rootDir, false, storageRef);
     const safeTarget = await resolveSafeExistingFile(realRoot, segments, storageRef);
     const data = await readFile(safeTarget);
     const actualHash = createHash('sha256').update(data).digest('hex');

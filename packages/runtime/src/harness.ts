@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type {
   ActionIntentStatus,
   RequestTicketState,
@@ -9,6 +9,7 @@ import type {
 import type {
   LocalArtifactStore,
   McpGatewayPort,
+  McpToolCallResult,
   ModelGatewayPort,
   ModelMessage,
   ModelTokenUsage,
@@ -355,6 +356,8 @@ export interface RecordedCheckpointAction {
   readonly approvalId: ApprovalId | null;
   readonly status: ActionIntentStatus;
   readonly requiresApproval: boolean;
+  readonly paramsHash?: string;
+  readonly requestParamsHash?: string;
 }
 
 /**
@@ -708,8 +711,22 @@ function resolveT0ToolRequest(claim: KernelClaimStepResult): {
   }
 
   const nestedArgs = claim.stepInput['arguments'];
-  const toolArgs = isRecord(nestedArgs) ? nestedArgs : claim.stepInput;
-  return { toolName, toolArgs };
+  if (isRecord(nestedArgs)) {
+    return { toolName, toolArgs: nestedArgs };
+  }
+  const { toolName: _ignoredToolName, ...restArgs } = claim.stepInput;
+  return { toolName, toolArgs: restArgs };
+}
+
+function computePrepareActionParamsHash(
+  decision: Extract<ModelDecision, { readonly type: 'prepare_action' }>,
+): string {
+  const rawParams = decision.params ?? {};
+  const normalizedParams: Record<string, unknown> =
+    decision.targetRef !== undefined && rawParams['targetRef'] === undefined
+      ? { ...rawParams, targetRef: decision.targetRef }
+      : rawParams;
+  return createHash('sha256').update(canonicalizeJson(normalizedParams), 'utf8').digest('hex');
 }
 
 /**
@@ -923,8 +940,8 @@ export class AgentHarness {
   async #assertWithinLoopBudget(ctx: MutableLoopContext): Promise<void> {
     const budget = ctx.input.remainingBudgetMicroUsd;
     const spent = ctx.totalModelCost + ctx.totalToolCost;
-    const exhaustedForNextCall = budget > 0n && ctx.modelCalls > 0 && spent >= budget;
-    if (spent > budget || exhaustedForNextCall) {
+    const exhaustedForNextCall = spent >= budget;
+    if (exhaustedForNextCall) {
       await this.#persistLoopCheckpoint(ctx);
       throw new OpcError('BUDGET_EXCEEDED', 'Step execution exceeded remainingBudgetMicroUsd', {
         stepId: ctx.claim.stepId,
@@ -1179,15 +1196,35 @@ export class AgentHarness {
     }
 
     const callId = `tool:${ctx.claim.stepId}:${ctx.claim.runId}:${ctx.claim.fencingEpoch}:${ctx.iteration}`;
-    const toolResult = await this.#mcpGateway.callTool(
-      {
-        callId,
-        toolName: decision.toolName,
-        arguments: toolArgs,
-        idempotencyKey: callId,
-      },
-      ctx.input.signal,
-    );
+    let toolResult: McpToolCallResult;
+    try {
+      toolResult = await this.#mcpGateway.callTool(
+        {
+          callId,
+          toolName: decision.toolName,
+          arguments: toolArgs,
+          idempotencyKey: callId,
+        },
+        ctx.input.signal,
+      );
+    } catch (err: unknown) {
+      if (isAbortError(err) || ctx.input.signal?.aborted) {
+        const checkpointId = await this.#persistLoopCheckpoint(ctx);
+        return {
+          status: 'ABORTED',
+          taskId: ctx.claim.taskId,
+          stepId: ctx.claim.stepId,
+          runId: ctx.claim.runId,
+          leaseId: ctx.claim.leaseId,
+          checkpointId,
+          totalModelCostMicroUsd: microUsd(ctx.totalModelCost),
+          totalToolCostMicroUsd: microUsd(ctx.totalToolCost),
+          modelCalls: ctx.modelCalls,
+        };
+      }
+      await this.#persistLoopCheckpoint(ctx).catch(() => undefined);
+      throw err;
+    }
 
     if (toolResult.costMicroUsd !== undefined) {
       ctx.totalToolCost += toolResult.costMicroUsd;
@@ -1237,8 +1274,24 @@ export class AgentHarness {
     }
 
     const actionLookupKey = `${decision.capabilityRef}:${decision.businessKey}`;
+    const currentParamsHash = computePrepareActionParamsHash(decision);
     const existingAction = ctx.completedActionKeys[actionLookupKey];
     if (existingAction !== undefined) {
+      const expectedHash = existingAction.requestParamsHash ?? existingAction.paramsHash;
+      if (expectedHash !== currentParamsHash) {
+        throw new OpcError(
+          'IDEMPOTENCY_CONFLICT',
+          `Action "${actionLookupKey}" was already prepared with different parameters`,
+          {
+            capabilityRef: decision.capabilityRef,
+            businessKey: decision.businessKey,
+            actionIntentId: existingAction.actionIntentId,
+            existingParamsHash: expectedHash ?? null,
+            requestedParamsHash: currentParamsHash,
+          },
+        );
+      }
+
       // Idempotent crash-recovery skip: never re-prepare an already-recorded businessKey.
       ctx.episodicHistory.push({
         role: 'assistant',
@@ -1274,6 +1327,8 @@ export class AgentHarness {
       approvalId: prepared.approvalId,
       status: prepared.status,
       requiresApproval: prepared.requiresApproval,
+      paramsHash: prepared.paramsHash,
+      requestParamsHash: currentParamsHash,
     };
     ctx.evidenceRefs.push(`action:${prepared.actionIntentId}`);
     ctx.episodicHistory.push({

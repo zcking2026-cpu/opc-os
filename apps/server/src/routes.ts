@@ -1,4 +1,4 @@
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { extname, isAbsolute, relative, resolve } from 'node:path';
 import { TASK_STATUSES, type TaskStatus } from '@opc/domain';
@@ -1059,13 +1059,25 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
   let indexHtmlPath: string | null = null;
   if (consoleDistDir !== undefined && existsSync(consoleDistDir)) {
     try {
-      const distStat = statSync(consoleDistDir);
-      if (distStat.isDirectory()) {
+      const distLstat = lstatSync(consoleDistDir);
+      if (!distLstat.isSymbolicLink() && distLstat.isDirectory()) {
         const candidateRoot = realpathSync(consoleDistDir);
         const candidateIndex = resolve(candidateRoot, 'index.html');
-        if (existsSync(candidateIndex) && statSync(candidateIndex).isFile()) {
-          realDistRoot = candidateRoot;
-          indexHtmlPath = realpathSync(candidateIndex);
+        if (existsSync(candidateIndex)) {
+          const indexLstat = lstatSync(candidateIndex);
+          if (!indexLstat.isSymbolicLink()) {
+            const realIndex = realpathSync(candidateIndex);
+            const idxRel = relative(candidateRoot, realIndex);
+            if (
+              idxRel.length > 0 &&
+              !idxRel.startsWith('..') &&
+              !isAbsolute(idxRel) &&
+              statSync(realIndex).isFile()
+            ) {
+              realDistRoot = candidateRoot;
+              indexHtmlPath = realIndex;
+            }
+          }
         }
       }
     } catch {
@@ -1075,8 +1087,29 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
   }
 
   app.setNotFoundHandler(async (request, reply) => {
-    const rawPath = (request.raw.url ?? request.url).split('?')[0] ?? '/';
+    const rawTarget = request.raw.url ?? request.url;
+    const rawPath = (rawTarget.split('?')[0] ?? '/').trim();
     if (rawPath.startsWith('/api/') || rawPath === '/api') {
+      return await reply.code(404).send({
+        error: {
+          code: 'NOT_FOUND_OR_FORBIDDEN',
+          message: 'API route not found',
+        },
+      });
+    }
+
+    const cleanPathname = extractCleanRawPathname(rawTarget);
+    if (cleanPathname === null) {
+      return await reply.code(400).send({
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: 'Invalid request path',
+        },
+      });
+    }
+
+    const normalizedApiPath = cleanPathname.replace(/\/+/g, '/');
+    if (normalizedApiPath === '/api' || normalizedApiPath.startsWith('/api/')) {
       return await reply.code(404).send({
         error: {
           code: 'NOT_FOUND_OR_FORBIDDEN',
@@ -1090,16 +1123,6 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
         error: {
           code: 'NOT_FOUND_OR_FORBIDDEN',
           message: 'Not found',
-        },
-      });
-    }
-
-    const cleanPathname = extractCleanRawPathname(request.raw.url ?? request.url);
-    if (cleanPathname === null) {
-      return await reply.code(400).send({
-        error: {
-          code: 'VALIDATION_ERROR',
-          message: 'Invalid request path',
         },
       });
     }

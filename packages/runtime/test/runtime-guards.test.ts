@@ -9,6 +9,7 @@ import {
   extractJsonText,
   parseStructuredWithRepair,
   selectStaticExecutionProfile,
+  type DataSensitivity,
   type ExecutionProfileCandidate,
 } from '../src/index.js';
 
@@ -358,5 +359,46 @@ describe('selectStaticExecutionProfile', () => {
     expect((caught as OpcError).code).toBe('VALIDATION_ERROR');
     expect((caught as OpcError).message).toBe('NO_FEASIBLE_PROFILE');
     expect((caught as OpcError).details).toBeDefined();
+  });
+
+  it('rejects unknown runtime dataSensitivity and candidate maxSensitivity values with VALIDATION_ERROR', () => {
+    for (const invalidSensitivity of ['top-secret', 'toString', '__proto__', '']) {
+      let caughtInput: unknown;
+      try {
+        selectStaticExecutionProfile({
+          requiredTier: 'T2',
+          candidates: baseCandidates,
+          allowedDataRegions: ['eu-west-1'],
+          dataSensitivity: invalidSensitivity as unknown as DataSensitivity,
+          minQualityScore: 70,
+          remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+        });
+      } catch (err: unknown) {
+        caughtInput = err;
+      }
+      expect(caughtInput).toBeInstanceOf(OpcError);
+      expect((caughtInput as OpcError).code).toBe('VALIDATION_ERROR');
+
+      let caughtCandidate: unknown;
+      try {
+        selectStaticExecutionProfile({
+          requiredTier: 'T2',
+          candidates: [
+            {
+              ...baseCandidates[3]!,
+              maxSensitivity: invalidSensitivity as unknown as DataSensitivity,
+            },
+          ],
+          allowedDataRegions: ['eu-west-1'],
+          dataSensitivity: 'internal',
+          minQualityScore: 70,
+          remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+        });
+      } catch (err: unknown) {
+        caughtCandidate = err;
+      }
+      expect(caughtCandidate).toBeInstanceOf(OpcError);
+      expect((caughtCandidate as OpcError).code).toBe('VALIDATION_ERROR');
+    }
   });
 });

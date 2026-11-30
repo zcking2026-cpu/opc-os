@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   OpcApiError,
   approvePendingAction,
@@ -20,6 +20,21 @@ import {
 const TOKEN_STORAGE_KEY = 'opc_founder_token';
 
 type ConnectionStatus = 'disconnected' | 'loading' | 'connected' | 'unauthorized' | 'error';
+
+function isAbortException(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && 'name' in err && err.name === 'AbortError';
+}
+
+function parseQuotaInput(raw: string): number | null {
+  if (!/^\d+$/.test(raw)) {
+    return null;
+  }
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    return null;
+  }
+  return parsed;
+}
 
 export function App() {
   const [tokenInput, setTokenInput] = useState<string>(
@@ -48,6 +63,16 @@ export function App() {
   const [maxRequestsInput, setMaxRequestsInput] = useState<string>('');
   const [maxQueuedInput, setMaxQueuedInput] = useState<string>('');
   const [maxWaitMsInput, setMaxWaitMsInput] = useState<string>('');
+  const [quotaDirty, setQuotaDirty] = useState<boolean>(false);
+  const quotaDirtyRef = useRef<boolean>(false);
+  const requestSeqRef = useRef<number>(0);
+  const activeAbortRef = useRef<AbortController | null>(null);
+  const activeTokenRef = useRef<string>(activeToken);
+
+  const setQuotaDirtyFlag = useCallback((dirty: boolean): void => {
+    quotaDirtyRef.current = dirty;
+    setQuotaDirty(dirty);
+  }, []);
 
   // Quick Task Create state
   const [taskTitleInput, setTaskTitleInput] = useState<string>('');
@@ -69,31 +94,65 @@ export function App() {
 
   const refreshAll = useCallback(
     async (tokenToUse: string): Promise<void> => {
+      const reqId = ++requestSeqRef.current;
+      activeAbortRef.current?.abort();
       if (tokenToUse.trim().length === 0) {
+        activeAbortRef.current = null;
         setConnectionStatus('disconnected');
         return;
       }
+      const controller = new AbortController();
+      activeAbortRef.current = controller;
+
       setConnectionStatus((prev) => (prev === 'connected' ? 'connected' : 'loading'));
       try {
         const [ov, pending] = await Promise.all([
-          fetchOverview(tokenToUse),
-          fetchPendingApprovals(tokenToUse),
+          fetchOverview(tokenToUse, controller.signal),
+          fetchPendingApprovals(tokenToUse, controller.signal),
         ]);
+        if (
+          reqId !== requestSeqRef.current ||
+          controller.signal.aborted ||
+          activeTokenRef.current !== tokenToUse
+        ) {
+          return;
+        }
         const latestSeq = BigInt(ov.guard.eventSeq);
         const startSeq = latestSeq > 50n ? (latestSeq - 50n).toString() : '0';
-        const recent = await fetchRecentEvents(tokenToUse, 50, startSeq);
+        const recent = await fetchRecentEvents(tokenToUse, 50, startSeq, controller.signal);
+        if (
+          reqId !== requestSeqRef.current ||
+          controller.signal.aborted ||
+          activeTokenRef.current !== tokenToUse
+        ) {
+          return;
+        }
         setOverview(ov);
         setApprovals(pending);
         setEvents([...recent].reverse());
-        setMaxAgentsInput(String(ov.quota.maxAgents));
-        setMaxRequestsInput(String(ov.quota.maxRequests));
-        setMaxQueuedInput(String(ov.quota.maxQueued));
-        setMaxWaitMsInput(String(ov.quota.maxWaitMs));
+        if (!quotaDirtyRef.current) {
+          setMaxAgentsInput(String(ov.quota.maxAgents));
+          setMaxRequestsInput(String(ov.quota.maxRequests));
+          setMaxQueuedInput(String(ov.quota.maxQueued));
+          setMaxWaitMsInput(String(ov.quota.maxWaitMs));
+        }
         setConnectionStatus('connected');
       } catch (err: unknown) {
+        if (
+          reqId !== requestSeqRef.current ||
+          controller.signal.aborted ||
+          activeTokenRef.current !== tokenToUse ||
+          isAbortException(err)
+        ) {
+          return;
+        }
         handleApiError(err);
         if (!(err instanceof OpcApiError && err.status === 401)) {
           setConnectionStatus('error');
+        }
+      } finally {
+        if (activeAbortRef.current === controller) {
+          activeAbortRef.current = null;
         }
       }
     },
@@ -101,9 +160,15 @@ export function App() {
   );
 
   useEffect(() => {
+    activeTokenRef.current = activeToken;
     if (activeToken.trim().length > 0) {
       void refreshAll(activeToken);
     }
+    return () => {
+      requestSeqRef.current += 1;
+      activeAbortRef.current?.abort();
+      activeAbortRef.current = null;
+    };
   }, [activeToken, refreshAll]);
 
   useEffect(() => {
@@ -124,11 +189,34 @@ export function App() {
     }
     setErrorBanner(null);
     window.sessionStorage.setItem(TOKEN_STORAGE_KEY, trimmed);
+    if (trimmed === activeToken) {
+      void refreshAll(trimmed);
+      return;
+    }
+    requestSeqRef.current += 1;
+    activeAbortRef.current?.abort();
+    activeAbortRef.current = null;
+    activeTokenRef.current = trimmed;
+    setQuotaDirtyFlag(false);
+    setOverview(null);
+    setApprovals([]);
+    setEvents([]);
+    setConnectionStatus('loading');
     setActiveToken(trimmed);
   };
 
   const handleDisconnect = (): void => {
+    requestSeqRef.current += 1;
+    activeAbortRef.current?.abort();
+    activeAbortRef.current = null;
+    activeTokenRef.current = '';
     window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+    setQuotaDirtyFlag(false);
+    setMaxAgentsInput('');
+    setMaxRequestsInput('');
+    setMaxQueuedInput('');
+    setMaxWaitMsInput('');
+    setControlModal(null);
     setActiveToken('');
     setTokenInput('');
     setOverview(null);
@@ -138,109 +226,116 @@ export function App() {
     setConnectionStatus('disconnected');
   };
 
+  const runMutation = useCallback(
+    async (fn: (token: string) => Promise<void>): Promise<void> => {
+      const tokenForRequest = activeTokenRef.current;
+      if (tokenForRequest.length === 0) {
+        return;
+      }
+      setBusyAction(true);
+      setErrorBanner(null);
+      try {
+        await fn(tokenForRequest);
+        if (activeTokenRef.current !== tokenForRequest) {
+          return;
+        }
+        await refreshAll(tokenForRequest);
+      } catch (err: unknown) {
+        if (activeTokenRef.current === tokenForRequest) {
+          handleApiError(err);
+        }
+      } finally {
+        setBusyAction(false);
+      }
+    },
+    [handleApiError, refreshAll],
+  );
+
   const handleQuotaSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
     if (overview === null || activeToken.length === 0) {
       return;
     }
-    setBusyAction(true);
-    setErrorBanner(null);
-    try {
-      await updateQuotaPolicy(activeToken, {
-        expectedVersion: overview.quota.version,
-        maxAgents: Number(maxAgentsInput),
-        maxRequests: Number(maxRequestsInput),
-        maxQueued: Number(maxQueuedInput),
-        maxWaitMs: Number(maxWaitMsInput),
+    const maxAgents = parseQuotaInput(maxAgentsInput);
+    const maxRequests = parseQuotaInput(maxRequestsInput);
+    const maxQueued = parseQuotaInput(maxQueuedInput);
+    const maxWaitMs = parseQuotaInput(maxWaitMsInput);
+    if (maxAgents === null || maxRequests === null || maxQueued === null || maxWaitMs === null) {
+      setErrorBanner({
+        code: 'VALIDATION_ERROR',
+        message: 'All quota fields (maxAgents, maxRequests, maxQueued, maxWaitMs) must be non-empty safe non-negative integers.',
       });
-      await refreshAll(activeToken);
-    } catch (err: unknown) {
-      handleApiError(err);
-    } finally {
-      setBusyAction(false);
+      return;
     }
+
+    const expectedVersion = overview.quota.version;
+    await runMutation(async (tokenForRequest) => {
+      await updateQuotaPolicy(tokenForRequest, {
+        expectedVersion,
+        maxAgents,
+        maxRequests,
+        maxQueued,
+        maxWaitMs,
+      });
+      if (activeTokenRef.current === tokenForRequest) {
+        setQuotaDirtyFlag(false);
+      }
+    });
   };
 
   const handleApprove = async (item: PendingApprovalDto): Promise<void> => {
-    if (activeToken.length === 0) {
-      return;
-    }
-    setBusyAction(true);
-    setErrorBanner(null);
-    try {
+    await runMutation(async (tokenForRequest) => {
       await approvePendingAction(
-        activeToken,
+        tokenForRequest,
         item.approvalId,
         item.paramsHash,
         'Approved via Founder Console v0.1',
       );
-      await refreshAll(activeToken);
-    } catch (err: unknown) {
-      handleApiError(err);
-    } finally {
-      setBusyAction(false);
-    }
+    });
   };
 
   const handleStopConfirm = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
-    if (activeToken.length === 0) {
-      return;
-    }
-    setBusyAction(true);
-    setErrorBanner(null);
-    try {
-      await stopCompanyApi(activeToken, stopReason);
-      setControlModal(null);
-      await refreshAll(activeToken);
-    } catch (err: unknown) {
-      handleApiError(err);
-    } finally {
-      setBusyAction(false);
-    }
+    await runMutation(async (tokenForRequest) => {
+      await stopCompanyApi(tokenForRequest, stopReason);
+      if (activeTokenRef.current === tokenForRequest) {
+        setControlModal(null);
+      }
+    });
   };
 
   const handleRearmConfirm = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
-    if (overview === null || activeToken.length === 0) {
+    if (overview === null) {
       return;
     }
-    setBusyAction(true);
-    setErrorBanner(null);
-    try {
-      await rearmCompanyApi(activeToken, overview.guard.stopEpoch, rearmApprovalRef);
-      setControlModal(null);
-      setRearmApprovalRef('');
-      await refreshAll(activeToken);
-    } catch (err: unknown) {
-      handleApiError(err);
-    } finally {
-      setBusyAction(false);
-    }
+    const expectedStopEpoch = overview.guard.stopEpoch;
+    await runMutation(async (tokenForRequest) => {
+      await rearmCompanyApi(tokenForRequest, expectedStopEpoch, rearmApprovalRef);
+      if (activeTokenRef.current === tokenForRequest) {
+        setControlModal(null);
+        setRearmApprovalRef('');
+      }
+    });
   };
 
   const handleCreateTask = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
-    if (activeToken.length === 0 || taskTitleInput.trim().length === 0) {
+    if (taskTitleInput.trim().length === 0) {
       return;
     }
-    setBusyAction(true);
-    setErrorBanner(null);
-    try {
-      await createTaskApi(activeToken, {
+    await runMutation(async (tokenForRequest) => {
+      await createTaskApi(tokenForRequest, {
         title: taskTitleInput.trim(),
         goal: taskGoalInput.trim(),
         stepKey: taskStepKeyInput.trim() || 'step-1',
         executionTier: taskTierInput,
       });
-      setTaskTitleInput('');
-      setTaskGoalInput('');
-      await refreshAll(activeToken);
-    } catch (err: unknown) {
-      handleApiError(err);
-    } finally {
-      setBusyAction(false);
-    }
+      if (activeTokenRef.current === tokenForRequest) {
+        setTaskTitleInput('');
+        setTaskGoalInput('');
+      }
+    });
   };
 
   const handleTransitionTask = async (
@@ -248,40 +343,20 @@ export function App() {
     targetStatus: string,
     expectedVersion: number,
   ): Promise<void> => {
-    if (activeToken.length === 0) {
-      return;
-    }
-    setBusyAction(true);
-    setErrorBanner(null);
-    try {
-      await transitionTaskApi(activeToken, taskId, targetStatus, expectedVersion);
-      await refreshAll(activeToken);
-    } catch (err: unknown) {
-      handleApiError(err);
-    } finally {
-      setBusyAction(false);
-    }
+    await runMutation(async (tokenForRequest) => {
+      await transitionTaskApi(tokenForRequest, taskId, targetStatus, expectedVersion);
+    });
   };
 
   const handleVerifyStep = async (stepId: string, verdict: 'PASS' | 'FAIL'): Promise<void> => {
-    if (activeToken.length === 0) {
-      return;
-    }
-    setBusyAction(true);
-    setErrorBanner(null);
-    try {
+    await runMutation(async (tokenForRequest) => {
       await verifyStepApi(
-        activeToken,
+        tokenForRequest,
         stepId,
         verdict,
         `console:verify:${verdict.toLowerCase()}`,
       );
-      await refreshAll(activeToken);
-    } catch (err: unknown) {
-      handleApiError(err);
-    } finally {
-      setBusyAction(false);
-    }
+    });
   };
 
   const statusPillClass =
@@ -430,7 +505,10 @@ export function App() {
           <section className="panel">
             <div className="section-header">
               <h2 className="section-title">Quota &amp; Concurrency (4 Separated Counters)</h2>
-              <span className="pill pill-muted">Policy v{overview.quota.version}</span>
+              <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                {quotaDirty && <span className="pill pill-amber">Unsaved edits</span>}
+                <span className="pill pill-muted">Policy v{overview.quota.version}</span>
+              </div>
             </div>
 
             <div className="quota-grid">
@@ -486,7 +564,10 @@ export function App() {
                   type="number"
                   min={0}
                   value={maxAgentsInput}
-                  onChange={(e) => setMaxAgentsInput(e.target.value)}
+                  onChange={(e) => {
+                    setMaxAgentsInput(e.target.value);
+                    setQuotaDirtyFlag(true);
+                  }}
                 />
               </label>
               <label className="field">
@@ -495,7 +576,10 @@ export function App() {
                   type="number"
                   min={0}
                   value={maxRequestsInput}
-                  onChange={(e) => setMaxRequestsInput(e.target.value)}
+                  onChange={(e) => {
+                    setMaxRequestsInput(e.target.value);
+                    setQuotaDirtyFlag(true);
+                  }}
                 />
               </label>
               <label className="field">
@@ -504,7 +588,10 @@ export function App() {
                   type="number"
                   min={0}
                   value={maxQueuedInput}
-                  onChange={(e) => setMaxQueuedInput(e.target.value)}
+                  onChange={(e) => {
+                    setMaxQueuedInput(e.target.value);
+                    setQuotaDirtyFlag(true);
+                  }}
                 />
               </label>
               <label className="field">
@@ -513,7 +600,10 @@ export function App() {
                   type="number"
                   min={0}
                   value={maxWaitMsInput}
-                  onChange={(e) => setMaxWaitMsInput(e.target.value)}
+                  onChange={(e) => {
+                    setMaxWaitMsInput(e.target.value);
+                    setQuotaDirtyFlag(true);
+                  }}
                 />
               </label>
               <button type="submit" className="btn btn-primary" disabled={busyAction}>

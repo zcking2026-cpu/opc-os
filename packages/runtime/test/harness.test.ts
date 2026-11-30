@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -8,11 +8,13 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   HttpModelGateway,
   LocalArtifactStore,
+  ManagedMcpGateway,
   MockMcpServer,
   MockModelProvider,
 } from '@opc/gateway';
 import {
   OpcError,
+  canonicalizeJson,
   companyId,
   leaseId,
   microUsd,
@@ -262,11 +264,18 @@ function createInMemoryKernel(
 
     async prepareAction(input: KernelPrepareActionInput): Promise<KernelPrepareActionResult> {
       state.preparedActions.push(input);
+      const normalizedParams: Record<string, unknown> =
+        input.targetRef !== undefined && input.params['targetRef'] === undefined
+          ? { ...input.params, targetRef: input.targetRef }
+          : input.params;
+      const paramsHash = createHash('sha256')
+        .update(canonicalizeJson(normalizedParams), 'utf8')
+        .digest('hex');
       const requiresApproval = input.requiresApproval !== false;
       return {
         actionIntentId: randomUUID() as KernelPrepareActionResult['actionIntentId'],
         status: 'PREPARED',
-        paramsHash: 'a'.repeat(64),
+        paramsHash,
         requiresApproval,
         approvalId: requiresApproval
           ? (randomUUID() as KernelPrepareActionResult['approvalId'])
@@ -1488,5 +1497,346 @@ describe('AgentHarness', () => {
     expect(checkpointKeys.map((k) => k.split(':').at(-1))).toEqual(['1', '2', '3']);
     expect(slotKeys.map((k) => k.split(':').at(-1))).toEqual(['1', '2', '3', '4']);
     expect(heartbeatKeys.map((k) => k.split(':').at(-1))).toEqual(['1', '2']);
+  });
+
+  it('strips stepInput.toolName on flat T0 step inputs so ManagedMcpGateway .strict() schema validation succeeds', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'opc-runtime-flat-t0-'));
+    tempDirs.push(dir);
+
+    const { kernel, state } = createInMemoryKernel({
+      executionTier: 'T0',
+      capabilityRef: null,
+      stepInput: {
+        toolName: 'text.dedupe_lines',
+        text: 'a\nb\na\n',
+      },
+    });
+
+    const modelGateway = new MockModelProvider();
+    const mcpGateway = new ManagedMcpGateway();
+    const artifactStore = new LocalArtifactStore(dir);
+    const harness = new AgentHarness({
+      kernel,
+      modelGateway,
+      mcpGateway,
+      artifactStore,
+    });
+
+    const result = await harness.executeStep({
+      companyId: state.companyId,
+      actorPrincipalId: principalId(randomUUID()),
+      stepId: state.stepId,
+      constitutionPolicy: 'Follow policy.',
+      goalAcceptance: 'Dedupe flat input.',
+      taskContract: 'Run flat T0 input.',
+      profileCandidates: DEFAULT_PROFILES,
+      allowedDataRegions: ['us-east-1'],
+      dataSensitivity: 'internal',
+      minQualityScore: 80,
+      remainingBudgetMicroUsd: nonNegativeMicroUsd(0n),
+    });
+
+    expect(result.status).toBe('SUBMITTED_FOR_VERIFICATION');
+    expect(modelGateway.getCalls()).toHaveLength(0);
+    if (result.status === 'SUBMITTED_FOR_VERIFICATION') {
+      const verifiedBytes = await artifactStore.readVerified(result.storageRef, result.contentHash);
+      expect(JSON.parse(Buffer.from(verifiedBytes).toString('utf8'))).toEqual({
+        text: 'a\nb\n',
+        removedCount: 1,
+      });
+    }
+  });
+
+  it('enforces paramsHash verification on crash-resumed prepare_action and throws IDEMPOTENCY_CONFLICT when params or targetRef mutate', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'opc-runtime-action-hash-'));
+    tempDirs.push(dir);
+
+    const { kernel, state } = createInMemoryKernel({ executionTier: 'T2' });
+    const actorId = principalId(randomUUID());
+    const initialAction = {
+      type: 'prepare_action',
+      capabilityRef: 'webhook.dispatch',
+      businessKey: 'bk-hash-check-1',
+      targetRef: 'https://hooks.example.invalid/notify',
+      params: { status: 'ready', amount: 10 },
+      requiresApproval: false,
+    };
+
+    // Worker 1 prepares action, checkpoints paramsHash, then crashes mid-stream on iter 2.
+    await expect(
+      new AgentHarness({
+        kernel,
+        modelGateway: new MockModelProvider({
+          scriptedResponses: [
+            { chunks: [JSON.stringify(initialAction)], costMicroUsd: nonNegativeMicroUsd(50n) },
+            { faultMode: 'drop_mid_stream', chunks: ['partial'], dropAfterChunks: 1 },
+          ],
+        }),
+        mcpGateway: new MockMcpServer(),
+        artifactStore: new LocalArtifactStore(dir),
+      }).executeStep({
+        companyId: state.companyId,
+        actorPrincipalId: actorId,
+        stepId: state.stepId,
+        constitutionPolicy: 'Follow policy.',
+        goalAcceptance: 'Goal.',
+        taskContract: 'Prepare once.',
+        profileCandidates: DEFAULT_PROFILES,
+        allowedDataRegions: ['us-east-1'],
+        dataSensitivity: 'internal',
+        minQualityScore: 80,
+        remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+      }),
+    ).rejects.toThrow(/dropped/i);
+    expect(state.preparedActions).toHaveLength(1);
+
+    // Worker 2 resumes and re-emits the same (capabilityRef, businessKey) with MUTATED params -> MUST fail IDEMPOTENCY_CONFLICT!
+    let mutatedParamsErr: unknown;
+    try {
+      await new AgentHarness({
+        kernel,
+        modelGateway: new MockModelProvider({
+          scriptedResponses: [
+            {
+              chunks: [
+                JSON.stringify({
+                  ...initialAction,
+                  params: { status: 'ready', amount: 999 },
+                }),
+              ],
+            },
+          ],
+        }),
+        mcpGateway: new MockMcpServer(),
+        artifactStore: new LocalArtifactStore(dir),
+      }).executeStep({
+        companyId: state.companyId,
+        actorPrincipalId: actorId,
+        stepId: state.stepId,
+        constitutionPolicy: 'Follow policy.',
+        goalAcceptance: 'Goal.',
+        taskContract: 'Prepare once.',
+        profileCandidates: DEFAULT_PROFILES,
+        allowedDataRegions: ['us-east-1'],
+        dataSensitivity: 'internal',
+        minQualityScore: 80,
+        remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+      });
+    } catch (err: unknown) {
+      mutatedParamsErr = err;
+    }
+    expect(mutatedParamsErr).toBeInstanceOf(OpcError);
+    expect((mutatedParamsErr as OpcError).code).toBe('IDEMPOTENCY_CONFLICT');
+    expect(state.preparedActions).toHaveLength(1);
+
+    // Worker 3 resumes with MUTATED targetRef -> MUST also fail IDEMPOTENCY_CONFLICT!
+    let mutatedTargetErr: unknown;
+    try {
+      await new AgentHarness({
+        kernel,
+        modelGateway: new MockModelProvider({
+          scriptedResponses: [
+            {
+              chunks: [
+                JSON.stringify({
+                  ...initialAction,
+                  targetRef: 'https://hooks.example.invalid/different-endpoint',
+                }),
+              ],
+            },
+          ],
+        }),
+        mcpGateway: new MockMcpServer(),
+        artifactStore: new LocalArtifactStore(dir),
+      }).executeStep({
+        companyId: state.companyId,
+        actorPrincipalId: actorId,
+        stepId: state.stepId,
+        constitutionPolicy: 'Follow policy.',
+        goalAcceptance: 'Goal.',
+        taskContract: 'Prepare once.',
+        profileCandidates: DEFAULT_PROFILES,
+        allowedDataRegions: ['us-east-1'],
+        dataSensitivity: 'internal',
+        minQualityScore: 80,
+        remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+      });
+    } catch (err: unknown) {
+      mutatedTargetErr = err;
+    }
+    expect(mutatedTargetErr).toBeInstanceOf(OpcError);
+    expect((mutatedTargetErr as OpcError).code).toBe('IDEMPOTENCY_CONFLICT');
+    expect(state.preparedActions).toHaveLength(1);
+
+    // Worker 4 resumes with IDENTICAL params & targetRef (different key order) -> skips cleanly and completes!
+    const resumedOk = await new AgentHarness({
+      kernel,
+      modelGateway: new MockModelProvider({
+        scriptedResponses: [
+          {
+            chunks: [
+              JSON.stringify({
+                type: 'prepare_action',
+                capabilityRef: 'webhook.dispatch',
+                businessKey: 'bk-hash-check-1',
+                targetRef: 'https://hooks.example.invalid/notify',
+                params: { amount: 10, status: 'ready' },
+                requiresApproval: false,
+              }),
+            ],
+          },
+          {
+            chunks: [
+              JSON.stringify({
+                type: 'complete',
+                outputText: 'done after identical resume',
+                summary: 'Done.',
+              }),
+            ],
+          },
+        ],
+      }),
+      mcpGateway: new MockMcpServer(),
+      artifactStore: new LocalArtifactStore(dir),
+    }).executeStep({
+      companyId: state.companyId,
+      actorPrincipalId: actorId,
+      stepId: state.stepId,
+      constitutionPolicy: 'Follow policy.',
+      goalAcceptance: 'Goal.',
+      taskContract: 'Prepare once.',
+      profileCandidates: DEFAULT_PROFILES,
+      allowedDataRegions: ['us-east-1'],
+      dataSensitivity: 'internal',
+      minQualityScore: 80,
+      remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+    });
+    expect(resumedOk.status).toBe('SUBMITTED_FOR_VERIFICATION');
+    expect(state.preparedActions).toHaveLength(1);
+  });
+
+  it('fails closed with BUDGET_EXCEEDED on zero-budget T1–T5 steps before invoking ModelGateway', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'opc-runtime-zero-budget-'));
+    tempDirs.push(dir);
+
+    const { kernel, state } = createInMemoryKernel({ executionTier: 'T2' });
+    const zeroCostT2Profiles: readonly ExecutionProfileCandidate[] = [
+      {
+        profileId: 't2-zero-cost-profile',
+        supportedTiers: ['T1', 'T2'],
+        modelId: 'mock-zero-cost-model',
+        providerId: 'mock',
+        dataRegions: ['us-east-1'],
+        capabilities: ['streaming', 'json_mode'],
+        maxSensitivity: 'internal',
+        qualityScore: 90,
+        expectedLatencyMs: 50,
+        expectedModelCostMicroUsd: microUsd(0n),
+      },
+    ];
+
+    const modelGateway = new MockModelProvider({
+      scriptedResponses: [
+        {
+          chunks: [
+            JSON.stringify({
+              type: 'complete',
+              outputText: 'must never run on 0n budget',
+              summary: 'Should not execute.',
+            }),
+          ],
+        },
+      ],
+    });
+    const harness = new AgentHarness({
+      kernel,
+      modelGateway,
+      mcpGateway: new MockMcpServer(),
+      artifactStore: new LocalArtifactStore(dir),
+    });
+
+    let caught: unknown;
+    try {
+      await harness.executeStep({
+        companyId: state.companyId,
+        actorPrincipalId: principalId(randomUUID()),
+        stepId: state.stepId,
+        constitutionPolicy: 'Follow policy.',
+        goalAcceptance: 'Goal.',
+        taskContract: 'Zero budget T2.',
+        profileCandidates: zeroCostT2Profiles,
+        allowedDataRegions: ['us-east-1'],
+        dataSensitivity: 'internal',
+        minQualityScore: 80,
+        remainingBudgetMicroUsd: nonNegativeMicroUsd(0n),
+      });
+    } catch (err: unknown) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(OpcError);
+    expect((caught as OpcError).code).toBe('BUDGET_EXCEEDED');
+    expect(modelGateway.getCalls()).toHaveLength(0);
+    expect(state.slotRequests).toHaveLength(0);
+    expect(state.checkpoints.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('checkpoints and returns ABORTED cleanly when AbortError is thrown mid-tool call', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'opc-runtime-mid-tool-abort-'));
+    tempDirs.push(dir);
+
+    const { kernel, state } = createInMemoryKernel({ executionTier: 'T2' });
+    const controller = new AbortController();
+
+    const modelGateway = new MockModelProvider({
+      scriptedResponses: [
+        {
+          chunks: [
+            JSON.stringify({
+              type: 'call_tool',
+              toolName: 'text.dedupe_lines',
+              args: { text: 'a\na\n' },
+            }),
+          ],
+          costMicroUsd: nonNegativeMicroUsd(42n),
+        },
+      ],
+    });
+    const abortingMcp = {
+      listTools: async () => [],
+      callTool: async () => {
+        controller.abort('operator_cancelled');
+        const abortErr = new Error('Tool execution aborted');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      },
+    };
+    const harness = new AgentHarness({
+      kernel,
+      modelGateway,
+      mcpGateway: abortingMcp,
+      artifactStore: new LocalArtifactStore(dir),
+    });
+
+    const result = await harness.executeStep({
+      companyId: state.companyId,
+      actorPrincipalId: principalId(randomUUID()),
+      stepId: state.stepId,
+      constitutionPolicy: 'Follow policy.',
+      goalAcceptance: 'Goal.',
+      taskContract: 'Mid-tool abort.',
+      profileCandidates: DEFAULT_PROFILES,
+      allowedDataRegions: ['us-east-1'],
+      dataSensitivity: 'internal',
+      minQualityScore: 80,
+      remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+      signal: controller.signal,
+    });
+
+    expect(result.status).toBe('ABORTED');
+    expect(result.modelCalls).toBe(1);
+    expect(result.totalModelCostMicroUsd).toBe(42n);
+    expect(state.checkpoints.length).toBeGreaterThanOrEqual(1);
+    expect(state.submittedResults).toHaveLength(0);
   });
 });

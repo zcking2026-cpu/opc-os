@@ -224,15 +224,24 @@ async function requestJson<T>(
   return (await response.json()) as T;
 }
 
-export async function fetchOverview(token: string): Promise<OverviewDto> {
-  return await requestJson<OverviewDto>('/api/overview', token, { method: 'GET' });
+export async function fetchOverview(token: string, signal?: AbortSignal): Promise<OverviewDto> {
+  return await requestJson<OverviewDto>('/api/overview', token, {
+    method: 'GET',
+    ...(signal !== undefined ? { signal } : {}),
+  });
 }
 
-export async function fetchPendingApprovals(token: string): Promise<readonly PendingApprovalDto[]> {
+export async function fetchPendingApprovals(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly PendingApprovalDto[]> {
   const data = await requestJson<{ readonly approvals: readonly PendingApprovalDto[] }>(
     '/api/approvals/pending',
     token,
-    { method: 'GET' },
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
   );
   return data.approvals;
 }
@@ -272,6 +281,7 @@ export async function fetchRecentEvents(
   token: string,
   limit = 50,
   afterSeq = '0',
+  signal?: AbortSignal,
 ): Promise<readonly OutboxEventDto[]> {
   const params = new URLSearchParams({
     once: '1',
@@ -283,6 +293,7 @@ export async function fetchRecentEvents(
     headers: {
       Authorization: `Bearer ${token}`,
     },
+    ...(signal !== undefined ? { signal } : {}),
   });
 
   if (!response.ok) {
