@@ -240,10 +240,11 @@ export class CommandBus {
         ? COMMAND_POLICY_REGISTRY[req.command]
         : undefined;
 
+    let normalizedIdempotencyKey: string | undefined;
     if (spec !== undefined && spec.mutating) {
-      assertNonEmptyText(req.idempotencyKey ?? '', 'idempotencyKey');
+      normalizedIdempotencyKey = assertNonEmptyText(req.idempotencyKey ?? '', 'idempotencyKey');
     } else if (req.idempotencyKey !== undefined) {
-      assertNonEmptyText(req.idempotencyKey, 'idempotencyKey');
+      normalizedIdempotencyKey = assertNonEmptyText(req.idempotencyKey, 'idempotencyKey');
     }
 
     const requestHash = computeCommandDigest({
@@ -269,7 +270,9 @@ export class CommandBus {
         nowMs: guard.nowMs,
         nowIso: guard.nowIso,
         requestHash,
-        ...(req.idempotencyKey !== undefined ? { idempotencyKey: req.idempotencyKey } : {}),
+        ...(normalizedIdempotencyKey !== undefined
+          ? { idempotencyKey: normalizedIdempotencyKey }
+          : {}),
       };
 
       // 3. Resolve resource/lease anchors inside lock & evaluate @opc/domain authorization.
@@ -302,9 +305,9 @@ export class CommandBus {
 
       // 4. Idempotency receipt check for mutating commands (and any command specifying idempotencyKey).
       const shouldTrackReceipt =
-        spec !== undefined && (spec.mutating || req.idempotencyKey !== undefined);
+        spec !== undefined && (spec.mutating || normalizedIdempotencyKey !== undefined);
 
-      if (shouldTrackReceipt && req.idempotencyKey !== undefined) {
+      if (shouldTrackReceipt && normalizedIdempotencyKey !== undefined) {
         const receiptRes = await client.query<RawReceiptRow>(
           `SELECT id, request_hash, status, result_json, error_code
            FROM opc.command_receipt
@@ -312,7 +315,7 @@ export class CommandBus {
              AND principal_id = $2
              AND operation = $3
              AND idempotency_key = $4`,
-          [validCompanyId, validActorId, req.command, req.idempotencyKey],
+          [validCompanyId, validActorId, req.command, normalizedIdempotencyKey],
         );
 
         const existing = receiptRes.rows[0];
@@ -320,17 +323,17 @@ export class CommandBus {
           if (existing.request_hash !== requestHash) {
             throw new OpcError(
               'IDEMPOTENCY_CONFLICT',
-              `Idempotency key "${req.idempotencyKey}" already used for ${req.command} with a different payload`,
+              `Idempotency key "${normalizedIdempotencyKey}" already used for ${req.command} with a different payload`,
               {
                 operation: req.command,
-                idempotencyKey: req.idempotencyKey,
+                idempotencyKey: normalizedIdempotencyKey,
               },
             );
           }
           if (existing.status === 'FAILED') {
             throw new OpcError(
               (existing.error_code as OpcErrorCode | null) ?? 'VALIDATION_ERROR',
-              `Command ${req.command} previously failed for idempotency key "${req.idempotencyKey}"`,
+              `Command ${req.command} previously failed for idempotency key "${normalizedIdempotencyKey}"`,
             );
           }
 
@@ -351,7 +354,7 @@ export class CommandBus {
       const serializedReceiptResult = serializeResultJson(output.receiptResult ?? output.result);
 
       let receiptId: string | null = null;
-      if (shouldTrackReceipt && req.idempotencyKey !== undefined) {
+      if (shouldTrackReceipt && normalizedIdempotencyKey !== undefined) {
         receiptId = randomUUID();
         await client.query(
           `INSERT INTO opc.command_receipt (
@@ -369,7 +372,7 @@ export class CommandBus {
             receiptId,
             validActorId,
             req.command,
-            req.idempotencyKey,
+            normalizedIdempotencyKey,
             requestHash,
             output.receiptStatus ?? 'SUCCEEDED',
             serializedReceiptResult,

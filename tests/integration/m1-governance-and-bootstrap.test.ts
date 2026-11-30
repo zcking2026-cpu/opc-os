@@ -279,6 +279,84 @@ describe('M1 Task 2: CommandBus, Bootstrap, Headcount Guard, Stop/Rearm & Author
         }),
         'VALIDATION_ERROR',
       );
+
+      // Padded idempotencyKey is trimmed consistently across CommandBus and GetCommandResult.
+      const paddedFirst = await runSampleCommand('  padded-key-1  ', 'trimmed');
+      expect(paddedFirst.replayed).toBe(false);
+      expect(handlerRuns).toBe(2);
+
+      const paddedReplay = await runSampleCommand('padded-key-1', 'trimmed');
+      expect(paddedReplay.replayed).toBe(true);
+      expect(paddedReplay.commandId).toBe(paddedFirst.commandId);
+      expect(handlerRuns).toBe(2);
+
+      const receiptFromPadded = await getCommandResult(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        operation: 'CreateTask',
+        idempotencyKey: '  padded-key-1  ',
+      });
+      expect(receiptFromPadded.result.receiptId).toBe(paddedFirst.commandId);
+      expect(receiptFromPadded.result.idempotencyKey).toBe('padded-key-1');
+
+      const receiptFromTrimmed = await getCommandResult(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        operation: 'CreateTask',
+        idempotencyKey: 'padded-key-1',
+      });
+      expect(receiptFromTrimmed.result.receiptId).toBe(paddedFirst.commandId);
+
+      // Revoking an actor's grant (or deactivating the actor) after commit blocks replaying the same idempotencyKey.
+      const scopedOperator = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'create-scoped-op',
+        kind: 'human',
+        name: 'Scoped-Operator',
+        permissions: ['task.create'],
+      });
+      const operatorId = scopedOperator.result.principalId;
+
+      let operatorHandlerRuns = 0;
+      const runOperatorCommand = () =>
+        bus.execute({
+          command: 'CreateTask',
+          companyId: seeded.companyId,
+          actorPrincipalId: operatorId,
+          idempotencyKey: 'op-revoke-replay-key',
+          payload: { title: 'Operator Task' },
+          handler: async () => {
+            operatorHandlerRuns += 1;
+            return { result: { ok: true } };
+          },
+        });
+
+      const opFirst = await runOperatorCommand();
+      expect(opFirst.replayed).toBe(false);
+      expect(operatorHandlerRuns).toBe(1);
+
+      await pool.query(
+        `UPDATE opc.grant_record SET revoked_at = clock_timestamp()
+         WHERE company_id = $1 AND principal_id = $2 AND permission = 'task.create'`,
+        [seeded.companyId, operatorId],
+      );
+      await expectOpcErrorCode(runOperatorCommand(), 'FORBIDDEN');
+      expect(operatorHandlerRuns).toBe(1);
+
+      await grantPermission(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        targetPrincipalId: operatorId,
+        permission: 'task.create',
+        idempotencyKey: 'regrant-op-task-create',
+      });
+      await pool.query(
+        'UPDATE opc.principal SET active = false WHERE company_id = $1 AND id = $2',
+        [seeded.companyId, operatorId],
+      );
+      await expectOpcErrorCode(runOperatorCommand(), 'NOT_FOUND_OR_FORBIDDEN');
+      expect(operatorHandlerRuns).toBe(1);
     });
   });
 
