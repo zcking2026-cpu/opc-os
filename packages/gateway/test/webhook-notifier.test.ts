@@ -211,4 +211,38 @@ describe('WebhookNotificationAdapter', () => {
     expect(errorReceipt.error).toBeDefined();
     expect(errorReceipt.error).not.toContain(secret);
   });
+
+  it('cancels response.body on both 2xx and non-2xx responses to release sockets deterministically', async () => {
+    const cancelCalls: number[] = [];
+    let nextStatus = 200;
+
+    const notifier = new WebhookNotificationAdapter({
+      url: 'http://127.0.0.1:9999/webhook',
+      fetchFn: async () => {
+        const status = nextStatus;
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array([123, 125]));
+          },
+          cancel() {
+            cancelCalls.push(status);
+          },
+        });
+        return new Response(body, { status });
+      },
+    });
+
+    const okReceipt = await notifier.notify(SAMPLE_PAYLOAD);
+    expect(okReceipt).toEqual({ delivered: true, statusCode: 200 });
+
+    nextStatus = 500;
+    const errReceipt = await notifier.notify(SAMPLE_PAYLOAD);
+    expect(errReceipt).toEqual({
+      delivered: false,
+      statusCode: 500,
+      error: 'Webhook endpoint returned HTTP 500',
+    });
+
+    expect(cancelCalls).toEqual([200, 500]);
+  });
 });

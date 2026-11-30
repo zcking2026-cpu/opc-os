@@ -234,8 +234,9 @@ export class WebhookNotificationAdapter {
       controller.abort(new Error(`Webhook delivery timed out after ${this.#timeoutMs}ms`));
     }, this.#timeoutMs);
 
+    let response: Response | undefined;
     try {
-      const response = await this.#fetchFn(this.#url, {
+      response = await this.#fetchFn(this.#url, {
         method: 'POST',
         headers,
         body: bodyJson,
@@ -278,6 +279,9 @@ export class WebhookNotificationAdapter {
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
+      if (response !== undefined) {
+        await response.body?.cancel().catch(() => {});
+      }
     }
   }
 }

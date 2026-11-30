@@ -216,4 +216,39 @@ describe('ManagedMcpGateway', () => {
       code: 'FORBIDDEN',
     });
   });
+
+  it('does not fire abort on context.signal when callTool completes successfully', async () => {
+    const gateway = new ManagedMcpGateway({ defaultTimeoutMs: 500 });
+    let capturedSignal: AbortSignal | undefined;
+    let abortEventCount = 0;
+
+    gateway.registerTool({
+      name: 'signal.observe',
+      description: 'Observes context.signal across successful completion',
+      inputSchema: z.object({}).strict(),
+      sideEffect: 'read',
+      execute: (_args, ctx) => {
+        capturedSignal = ctx.signal;
+        ctx.signal.addEventListener('abort', () => {
+          abortEventCount += 1;
+        });
+        return { ok: true };
+      },
+    });
+
+    const callerController = new AbortController();
+    const res = await gateway.callTool(
+      {
+        callId: 'call-signal-ok',
+        toolName: 'signal.observe',
+        arguments: {},
+      },
+      callerController.signal,
+    );
+
+    expect(res.isError).toBe(false);
+    expect(capturedSignal).toBeDefined();
+    expect(capturedSignal?.aborted).toBe(false);
+    expect(abortEventCount).toBe(0);
+  });
 });

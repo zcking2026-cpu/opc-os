@@ -358,6 +358,7 @@ export class ManagedMcpGateway implements McpGatewayPort {
     let abortedByCaller = false;
     let timedOut = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let onCallerAbort: (() => void) | undefined;
 
     const startedAt = performance.now();
     let reportedCost: MicroUsd | undefined;
@@ -372,7 +373,7 @@ export class ManagedMcpGateway implements McpGatewayPort {
 
     try {
       const abortPromise = new Promise<never>((_resolve, reject) => {
-        const onCallerAbort = (): void => {
+        onCallerAbort = (): void => {
           abortedByCaller = true;
           const err = createAbortError(signal);
           callController.abort(err);
@@ -397,14 +398,6 @@ export class ManagedMcpGateway implements McpGatewayPort {
             reject(timeoutErr);
           }, effectiveTimeoutMs);
         }
-
-        callController.signal.addEventListener(
-          'abort',
-          () => {
-            signal?.removeEventListener('abort', onCallerAbort);
-          },
-          { once: true },
-        );
       });
 
       const executionPromise = Promise.resolve().then(() => tool.execute(parsed.data, context));
@@ -451,8 +444,8 @@ export class ManagedMcpGateway implements McpGatewayPort {
       if (timer !== undefined) {
         clearTimeout(timer);
       }
-      if (!callController.signal.aborted) {
-        callController.abort();
+      if (onCallerAbort !== undefined) {
+        signal?.removeEventListener('abort', onCallerAbort);
       }
     }
   }
