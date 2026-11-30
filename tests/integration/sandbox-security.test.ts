@@ -1,0 +1,277 @@
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { promisify } from 'node:util';
+import { describe, expect, it } from 'vitest';
+import { DockerSandboxRunner, type SandboxRunnerPort } from '../../packages/gateway/src/index.js';
+import { OpcError } from '../../packages/shared/src/index.js';
+
+const execFileAsync = promisify(execFile);
+
+function makeRunId(suffix: string): string {
+  return `sbx-${suffix}-${randomUUID().slice(0, 8)}`;
+}
+
+async function listContainersByRunId(runId: string): Promise<string> {
+  const { stdout } = await execFileAsync('docker', [
+    'ps',
+    '-a',
+    '--filter',
+    `label=opc.run_id=${runId}`,
+    '--format',
+    '{{.ID}} {{.Names}} {{.Status}}',
+  ]);
+  return stdout.trim();
+}
+
+describe('DockerSandboxRunner live security integration tests', () => {
+  const runner: SandboxRunnerPort = new DockerSandboxRunner();
+
+  it('1. executes benign deduplication script reading /input/data.txt and writing /output/result.txt', async () => {
+    const runId = makeRunId('benign');
+    const result = await runner.run({
+      runId,
+      networkMode: 'none',
+      timeoutMs: 15_000,
+      inputFiles: {
+        'data.txt': 'alpha\nbeta\nalpha\ngamma\nbeta\n',
+      },
+      outputFilePaths: ['result.txt'],
+      command: [
+        'python3',
+        '-c',
+        [
+          "with open('/input/data.txt', 'r', encoding='utf-8') as f:",
+          '  lines = f.read().splitlines()',
+          'deduped = list(dict.fromkeys(lines))',
+          "with open('/output/result.txt', 'w', encoding='utf-8') as out:",
+          "  out.write('\\n'.join(deduped) + '\\n')",
+        ].join('\n'),
+      ],
+    });
+
+    expect(result.runId).toBe(runId);
+    expect(result.timedOut).toBe(false);
+    expect(result.exitCode).toBe(0);
+    expect(result.outputs['result.txt']).toBe('alpha\nbeta\ngamma\n');
+    expect(await listContainersByRunId(runId)).toBe('');
+  }, 15_000);
+
+  it('2. does not leak host process.env canary secrets into the container environment', async () => {
+    const runId = makeRunId('secret');
+    const previousValue = process.env.OPC_HOST_CANARY_SECRET;
+    process.env.OPC_HOST_CANARY_SECRET = 'TOP_SECRET_CANARY_999';
+
+    try {
+      const result = await runner.run({
+        runId,
+        networkMode: 'none',
+        timeoutMs: 15_000,
+        env: {
+          OPC_ALLOWED_PARAM: 'public-value-42',
+        },
+        command: [
+          'python3',
+          '-c',
+          'import os; print("\\n".join(f"{k}={v}" for k, v in sorted(os.environ.items())))',
+        ],
+      });
+
+      expect(result.timedOut).toBe(false);
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout).toContain('OPC_ALLOWED_PARAM=public-value-42');
+      expect(result.stdout).not.toContain('TOP_SECRET_CANARY_999');
+      expect(result.stdout).not.toContain('OPC_HOST_CANARY_SECRET');
+    } finally {
+      if (previousValue === undefined) {
+        delete process.env.OPC_HOST_CANARY_SECRET;
+      } else {
+        process.env.OPC_HOST_CANARY_SECRET = previousValue;
+      }
+    }
+
+    expect(await listContainersByRunId(runId)).toBe('');
+  }, 15_000);
+
+  it('3. blocks outbound TCP and DNS egress under networkMode=none', async () => {
+    const runId = makeRunId('egress');
+    const result = await runner.run({
+      runId,
+      networkMode: 'none',
+      timeoutMs: 15_000,
+      command: [
+        'python3',
+        '-c',
+        [
+          'import socket, sys',
+          'errors = []',
+          'try:',
+          "  s = socket.create_connection(('1.1.1.1', 53), timeout=2)",
+          '  s.close()',
+          "  sys.stderr.write('UNEXPECTED_TCP_SUCCESS\\n')",
+          '  sys.exit(0)',
+          'except OSError as e:',
+          '  errors.append(f"tcp:{e}")',
+          'try:',
+          "  socket.getaddrinfo('example.com', 80)",
+          "  sys.stderr.write('UNEXPECTED_DNS_SUCCESS\\n')",
+          '  sys.exit(0)',
+          'except OSError as e:',
+          '  errors.append(f"dns:{e}")',
+          "print(';'.join(errors))",
+          'sys.exit(42)',
+        ].join('\n'),
+      ],
+    });
+
+    expect(result.timedOut).toBe(false);
+    expect(result.exitCode).toBe(42);
+    expect(result.stderr).not.toContain('UNEXPECTED_TCP_SUCCESS');
+    expect(result.stderr).not.toContain('UNEXPECTED_DNS_SUCCESS');
+    expect(result.stdout).toContain('tcp:');
+    expect(result.stdout).toContain('dns:');
+    expect(await listContainersByRunId(runId)).toBe('');
+  }, 15_000);
+
+  it('4. enforces read-only /input mount and read-only rootfs (/etc)', async () => {
+    const runId = makeRunId('readonly');
+    const result = await runner.run({
+      runId,
+      networkMode: 'none',
+      timeoutMs: 15_000,
+      inputFiles: {
+        'immutable.txt': 'locked',
+      },
+      command: [
+        'python3',
+        '-c',
+        [
+          'import errno, sys',
+          "targets = ['/input/pwn.txt', '/etc/pwn.txt']",
+          'results = []',
+          'for path in targets:',
+          '  try:',
+          "    with open(path, 'w', encoding='utf-8') as f:",
+          "      f.write('pwned')",
+          "    sys.stderr.write(f'UNEXPECTED_WRITE:{path}\\n')",
+          '    sys.exit(0)',
+          '  except OSError as e:',
+          '    results.append(f"{path}:{errno.errorcode.get(e.errno, e.errno)}")',
+          "print(','.join(results))",
+          'sys.exit(43)',
+        ].join('\n'),
+      ],
+    });
+
+    expect(result.timedOut).toBe(false);
+    expect(result.exitCode).toBe(43);
+    expect(result.stderr).not.toContain('UNEXPECTED_WRITE');
+    expect(result.stdout).toContain('/input/pwn.txt:EROFS');
+    expect(result.stdout).toContain('/etc/pwn.txt:EROFS');
+    expect(await listContainersByRunId(runId)).toBe('');
+  }, 15_000);
+
+  it('5a. rejects path traversal, drive letters, backslashes, and restricted network before launch', async () => {
+    const invalidInputPaths = ['../escape.txt', 'sub/../../escape.txt', '/etc/passwd', 'C:\\Windows\\win.ini', 'a\\b.txt'];
+    for (const badPath of invalidInputPaths) {
+      let caught: unknown;
+      try {
+        await runner.run({
+          runId: makeRunId('bad-in'),
+          networkMode: 'none',
+          timeoutMs: 5_000,
+          inputFiles: { [badPath]: 'x' },
+          command: ['python3', '-c', 'print(1)'],
+        });
+      } catch (error: unknown) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(OpcError);
+      expect((caught as OpcError).code).toBe('VALIDATION_ERROR');
+    }
+
+    const invalidOutputPaths = ['../leak.txt', '/etc/passwd', 'C:/secret.txt', 'dir\\leak.txt'];
+    for (const badPath of invalidOutputPaths) {
+      let caught: unknown;
+      try {
+        await runner.run({
+          runId: makeRunId('bad-out'),
+          networkMode: 'none',
+          timeoutMs: 5_000,
+          outputFilePaths: [badPath],
+          command: ['python3', '-c', 'print(1)'],
+        });
+      } catch (error: unknown) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(OpcError);
+      expect((caught as OpcError).code).toBe('VALIDATION_ERROR');
+    }
+
+    let restrictedCaught: unknown;
+    try {
+      await runner.run({
+        runId: makeRunId('bad-net'),
+        networkMode: 'restricted',
+        timeoutMs: 5_000,
+        command: ['python3', '-c', 'print(1)'],
+      });
+    } catch (error: unknown) {
+      restrictedCaught = error;
+    }
+    expect(restrictedCaught).toBeInstanceOf(OpcError);
+    expect((restrictedCaught as OpcError).code).toBe('VALIDATION_ERROR');
+  });
+
+  it('5b. rejects container-created file symlink and directory symlink escapes in /output', async () => {
+    const fileSymlinkRunId = makeRunId('symfile');
+    let fileSymlinkError: unknown;
+    try {
+      await runner.run({
+        runId: fileSymlinkRunId,
+        networkMode: 'none',
+        timeoutMs: 15_000,
+        outputFilePaths: ['leak.txt'],
+        command: ['python3', '-c', "import os; os.symlink('/etc/passwd', '/output/leak.txt')"],
+      });
+    } catch (error: unknown) {
+      fileSymlinkError = error;
+    }
+    expect(fileSymlinkError).toBeInstanceOf(OpcError);
+    expect((fileSymlinkError as OpcError).code).toBe('VALIDATION_ERROR');
+    expect(await listContainersByRunId(fileSymlinkRunId)).toBe('');
+
+    const dirSymlinkRunId = makeRunId('symdir');
+    let dirSymlinkError: unknown;
+    try {
+      await runner.run({
+        runId: dirSymlinkRunId,
+        networkMode: 'none',
+        timeoutMs: 15_000,
+        outputFilePaths: ['dirlink/passwd'],
+        command: ['python3', '-c', "import os; os.symlink('/etc', '/output/dirlink')"],
+      });
+    } catch (error: unknown) {
+      dirSymlinkError = error;
+    }
+    expect(dirSymlinkError).toBeInstanceOf(OpcError);
+    expect((dirSymlinkError as OpcError).code).toBe('VALIDATION_ERROR');
+    expect(await listContainersByRunId(dirSymlinkRunId)).toBe('');
+  }, 20_000);
+
+  it('6. kills infinite loop at timeoutMs=1500 within ~3s and leaves zero orphan containers', async () => {
+    const runId = makeRunId('timeout');
+    const startedAt = Date.now();
+    const result = await runner.run({
+      runId,
+      networkMode: 'none',
+      timeoutMs: 1_500,
+      command: ['python3', '-c', 'import time\nwhile True:\n  time.sleep(0.1)'],
+    });
+    const wallElapsedMs = Date.now() - startedAt;
+
+    expect(result.timedOut).toBe(true);
+    expect(result.exitCode).toBeNull();
+    expect(wallElapsedMs).toBeLessThan(3_500);
+    expect(await listContainersByRunId(runId)).toBe('');
+  }, 10_000);
+});
