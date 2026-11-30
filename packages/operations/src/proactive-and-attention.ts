@@ -12,6 +12,7 @@ import {
   type AttentionItemSnapshot,
   type AttentionItemStatus,
   type AttentionPriority,
+  type CoreCommandName,
   type ProactiveMisfirePolicy,
   type ProactiveOutcome,
   type StopProjectionState,
@@ -27,6 +28,7 @@ import {
   parseTimestampColumn,
   serializeJsonObject,
   type CommandExecutionResult,
+  type CommandHandlerOutput,
   type DeniedAuditEntry,
   type LockedCommandTx,
   type PartialAuthContextOverrides,
@@ -36,6 +38,7 @@ import {
   attentionItemId,
   canonicalizeJson,
   companyId,
+  computeCommandDigest,
   envelopeId,
   missionId,
   orgId,
@@ -45,6 +48,7 @@ import {
   type CompanyId,
   type EnvelopeId,
   type MissionId,
+  type OpcErrorCode,
   type OrgId,
   type PrincipalId,
   type TaskId,
@@ -979,6 +983,9 @@ async function resolveLiveBudgetAvailabilityInTx(
       const allocated = parseBigIntColumn(acctRow.allocated, 'budget_account.allocated');
       return !acctRow.frozen && totalCap - allocated > 0n;
     }
+
+    // Fail closed when budgetRef is a UUID not matching any envelope or budget_account in this company.
+    return false;
   }
 
   const anyUnfrozenRes = await client.query<{ readonly has_active: boolean }>(
@@ -1011,7 +1018,7 @@ async function queryRateHistoryInTx(
          WHERE recorded_at > ($3::timestamptz - ($4::bigint * interval '1 second'))
            AND recorded_at <= $3::timestamptz
        )::text AS recent_count,
-       MAX(recorded_at) AS last_accepted_at
+       MAX(recorded_at) FILTER (WHERE recorded_at <= $3::timestamptz) AS last_accepted_at
      FROM opc.initiative_occurrence
      WHERE company_id = $1
        AND mission_id = ANY($2::uuid[])
@@ -1293,6 +1300,89 @@ async function evaluateAndRecordOccurrenceInTx(params: {
   return { outcome: decision.outcome, suppressionReason, occurrence };
 }
 
+async function checkSiblingCommandReceiptInTx<TResult>(params: {
+  readonly tx: LockedCommandTx;
+  readonly siblingOperations: readonly CoreCommandName[];
+  readonly canonicalPayload: unknown;
+  readonly targetType: string;
+  readonly targetId: string | null;
+  readonly setDeniedAudit: (entry: DeniedAuditEntry) => void;
+}): Promise<{ readonly replayedResult: TResult; readonly sourceOperation: string } | null> {
+  if (params.tx.idempotencyKey === undefined) {
+    return null;
+  }
+
+  const receiptRes = await params.tx.client.query<{
+    readonly operation: string;
+    readonly request_hash: string;
+    readonly status: 'SUCCEEDED' | 'ACCEPTED' | 'FAILED';
+    readonly result_json: unknown;
+    readonly error_code: string | null;
+  }>(
+    `SELECT operation, request_hash, status, result_json, error_code
+     FROM opc.command_receipt
+     WHERE company_id = $1
+       AND principal_id = $2
+       AND idempotency_key = $3
+       AND operation = ANY($4::text[])
+       AND operation <> $5
+     ORDER BY created_at ASC
+     LIMIT 1`,
+    [
+      params.tx.companyId,
+      params.tx.actor.principalId,
+      params.tx.idempotencyKey,
+      params.siblingOperations,
+      params.tx.command,
+    ],
+  );
+  const existing = receiptRes.rows[0];
+  if (existing === undefined) {
+    return null;
+  }
+
+  const expectedHashForExistingOp = computeCommandDigest({
+    operation: existing.operation,
+    companyId: params.tx.companyId,
+    principalId: params.tx.actor.principalId,
+    payload: params.canonicalPayload,
+  });
+
+  if (existing.request_hash !== expectedHashForExistingOp) {
+    const reason = `Idempotency key "${params.tx.idempotencyKey}" already used for ${existing.operation} with a different payload`;
+    params.setDeniedAudit({
+      companyId: params.tx.companyId,
+      principalId: params.tx.actor.principalId,
+      operation: params.tx.command,
+      targetType: params.targetType,
+      targetId: params.targetId,
+      reason,
+      metadata: {
+        idempotencyKey: params.tx.idempotencyKey,
+        existingOperation: existing.operation,
+        currentOperation: params.tx.command,
+      },
+    });
+    throw new OpcError('IDEMPOTENCY_CONFLICT', reason, {
+      operation: params.tx.command,
+      existingOperation: existing.operation,
+      idempotencyKey: params.tx.idempotencyKey,
+    });
+  }
+
+  if (existing.status === 'FAILED') {
+    throw new OpcError(
+      (existing.error_code as OpcErrorCode | null) ?? 'VALIDATION_ERROR',
+      `Command ${existing.operation} previously failed for idempotency key "${params.tx.idempotencyKey}"`,
+    );
+  }
+
+  return {
+    replayedResult: existing.result_json as TResult,
+    sourceOperation: existing.operation,
+  };
+}
+
 async function executeProactiveWithStopFallback<TResult>(params: {
   readonly bus: CommandBus;
   readonly companyId: CompanyId;
@@ -1315,24 +1405,54 @@ async function executeProactiveWithStopFallback<TResult>(params: {
   readonly targetType: string;
   readonly targetId: string | null;
 }): Promise<CommandExecutionResult<TResult>> {
+  let errCommand: CoreCommandName = 'RouteOrgRequest';
+
   return await executeWithDeniedAudit(
     async (setDeniedAudit) => {
+      let siblingReplayed = false;
+
+      const wrappedHandler = async (
+        tx: LockedCommandTx,
+      ): Promise<CommandHandlerOutput<TResult>> => {
+        const sibling = await checkSiblingCommandReceiptInTx<TResult>({
+          tx,
+          siblingOperations: ['RouteOrgRequest', 'ReconcileFact'],
+          canonicalPayload: params.payload,
+          targetType: params.targetType,
+          targetId: params.targetId,
+          setDeniedAudit,
+        });
+        if (sibling !== null) {
+          siblingReplayed = true;
+          return {
+            result: sibling.replayedResult,
+            targetType: params.targetType,
+            targetId: params.targetId ?? tx.companyId,
+            auditSummary: `Idempotently replayed ${sibling.sourceOperation} receipt under ${tx.command}`,
+          };
+        }
+
+        return await params.handler(tx, setDeniedAudit);
+      };
+
+      let execResult: CommandExecutionResult<TResult>;
       try {
-        return await params.bus.execute<TResult>({
+        execResult = await params.bus.execute<TResult>({
           command: 'RouteOrgRequest',
           companyId: params.companyId,
           actorPrincipalId: params.actorPrincipalId,
           idempotencyKey: params.idempotencyKey,
           payload: params.payload,
           resolveAuthContext: params.resolveAuthContext,
-          handler: async (tx) => await params.handler(tx, setDeniedAudit),
+          handler: wrappedHandler,
         });
       } catch (err) {
         if (!(err instanceof OpcError) || err.code !== 'COMPANY_STOPPED') {
           throw err;
         }
         try {
-          return await params.bus.execute<TResult>({
+          errCommand = 'ReconcileFact';
+          execResult = await params.bus.execute<TResult>({
             command: 'ReconcileFact',
             companyId: params.companyId,
             actorPrincipalId: params.actorPrincipalId,
@@ -1349,7 +1469,7 @@ async function executeProactiveWithStopFallback<TResult>(params: {
                 },
               };
             },
-            handler: async (tx) => await params.handler(tx, setDeniedAudit),
+            handler: wrappedHandler,
           });
         } catch (reconcileErr) {
           if (
@@ -1357,11 +1477,16 @@ async function executeProactiveWithStopFallback<TResult>(params: {
             reconcileErr.code === 'FORBIDDEN' &&
             reconcileErr.message.includes('Actor kind agent is not eligible')
           ) {
+            errCommand = 'RouteOrgRequest';
             throw err;
           }
           throw reconcileErr;
         }
       }
+
+      return siblingReplayed && !execResult.replayed
+        ? { ...execResult, replayed: true }
+        : execResult;
     },
     params.bus,
     (error) => {
@@ -1372,7 +1497,7 @@ async function executeProactiveWithStopFallback<TResult>(params: {
         return {
           companyId: params.companyId,
           principalId: params.actorPrincipalId,
-          operation: 'RouteOrgRequest',
+          operation: errCommand,
           targetType: params.targetType,
           targetId: params.targetId,
           reason: error.message,
@@ -1985,7 +2110,8 @@ export async function scanProactiveUtcSlot(
         misfire: polRow.misfire_policy,
       });
 
-      // Re-scan at exact same watermark timestamp: return historical slot receipt or reject payload mismatch
+      // Re-scan at exact same watermark timestamp: return historical slot receipt ONLY if
+      // that slot occurrence was recorded at this exact scan timestamp.
       if (
         due.selectedSlotSec === null &&
         due.skippedCount === 0 &&
@@ -1999,45 +2125,63 @@ export async function scanProactiveUtcSlot(
         if (lastSlotAtOrBeforeSec >= anchorSec) {
           const candidateSlotIso = new Date(lastSlotAtOrBeforeSec * 1000).toISOString();
           const candidateKey = `utc:${candidateSlotIso}`;
-          const candidatePayloadHash =
-            explicitPayloadHash ??
-            sha256CanonicalHex({
+          const recordedAtCheckRes = await tx.client.query<{
+            readonly recorded_at: Date | string;
+          }>(
+            `SELECT recorded_at
+             FROM opc.initiative_occurrence
+             WHERE company_id = $1 AND mission_id = $2 AND occurrence_key = $3
+             LIMIT 1`,
+            [tx.companyId, targetMissionId, candidateKey],
+          );
+          const recordedAtRow = recordedAtCheckRes.rows[0];
+          const matchesExactScanWatermark =
+            recordedAtRow !== undefined &&
+            parseTimestampColumn(recordedAtRow.recorded_at, 'initiative_occurrence.recorded_at')
+              .iso === scanNowIso;
+
+          if (matchesExactScanWatermark) {
+            const candidatePayloadHash =
+              explicitPayloadHash ??
+              sha256CanonicalHex({
+                missionId: targetMissionId,
+                sourceKind: 'TIME',
+                slotAtIso: candidateSlotIso,
+                evidenceRef,
+                ...(validatedPayload !== null ? { payload: validatedPayload } : {}),
+              });
+            const existingDup = await checkExistingOccurrenceInTx({
+              client: tx.client,
+              companyId: tx.companyId,
+              actorPrincipalId: tx.actor.principalId,
+              operation: tx.command,
               missionId: targetMissionId,
-              sourceKind: 'TIME',
+              occurrenceKey: candidateKey,
               slotAtIso: candidateSlotIso,
+              eventId: null,
               evidenceRef,
-              ...(validatedPayload !== null ? { payload: validatedPayload } : {}),
+              payloadHash: candidatePayloadHash,
+              setDeniedAudit,
             });
-          const existingDup = await checkExistingOccurrenceInTx({
-            client: tx.client,
-            companyId: tx.companyId,
-            actorPrincipalId: tx.actor.principalId,
-            operation: tx.command,
-            missionId: targetMissionId,
-            occurrenceKey: candidateKey,
-            slotAtIso: candidateSlotIso,
-            eventId: null,
-            evidenceRef,
-            payloadHash: candidatePayloadHash,
-            setDeniedAudit,
-          });
-          if (existingDup !== null) {
-            const dupResult: ScanProactiveUtcSlotResult = {
-              duplicate: true,
-              historicalReceiptOnly: true,
-              outcome: existingDup.outcome,
-              selectedSlotIso: existingDup.slotAtIso,
-              skippedCount: existingDup.skippedCount,
-              suppressionReason: null,
-              occurrence: existingDup,
-              head: mapInitiativeHeadRow(headRow),
-            };
-            return {
-              result: dupResult,
-              targetType: 'initiative_occurrence',
-              targetId: `${targetMissionId}:${existingDup.occurrenceKey}`,
-              auditSummary: `Idempotently returned historical proactive UTC slot ${existingDup.occurrenceKey}`,
-            };
+            if (existingDup !== null) {
+              const dupResult: ScanProactiveUtcSlotResult = {
+                duplicate: true,
+                historicalReceiptOnly: true,
+                outcome: existingDup.outcome,
+                selectedSlotIso: existingDup.outcome === 'SKIPPED' ? null : existingDup.slotAtIso,
+                skippedCount: existingDup.skippedCount,
+                suppressionReason:
+                  existingDup.outcome === 'SKIPPED' ? 'misfire_skip_grace_elapsed' : null,
+                occurrence: existingDup,
+                head: mapInitiativeHeadRow(headRow),
+              };
+              return {
+                result: dupResult,
+                targetType: 'initiative_occurrence',
+                targetId: `${targetMissionId}:${existingDup.occurrenceKey}`,
+                auditSummary: `Idempotently returned historical proactive UTC slot ${existingDup.occurrenceKey}`,
+              };
+            }
           }
         }
       }
@@ -2210,9 +2354,11 @@ export async function scanProactiveUtcSlot(
           duplicate: true,
           historicalReceiptOnly: true,
           outcome: existingSlotDup.outcome,
-          selectedSlotIso: existingSlotDup.slotAtIso,
+          selectedSlotIso:
+            existingSlotDup.outcome === 'SKIPPED' ? null : existingSlotDup.slotAtIso,
           skippedCount: existingSlotDup.skippedCount,
-          suppressionReason: null,
+          suppressionReason:
+            existingSlotDup.outcome === 'SKIPPED' ? 'misfire_skip_grace_elapsed' : null,
           occurrence: existingSlotDup,
           head: mapInitiativeHeadRow(headRow),
         };
@@ -2565,6 +2711,26 @@ export async function bindInitiativeTask(
             [targetMissionId],
           ),
         handler: async (tx) => {
+          let boundTaskId: TaskId;
+          let createdTask = false;
+
+          if (!shouldCreateTask && requestedTaskId !== null) {
+            // Canonical PG lock order: opc.task -> opc.initiative_head
+            const taskRes = await tx.client.query<{ readonly id: string }>(
+              `SELECT id
+               FROM opc.task
+               WHERE company_id = $1 AND id = $2
+               FOR UPDATE`,
+              [tx.companyId, requestedTaskId],
+            );
+            if (taskRes.rows.length === 0) {
+              throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Task not found or access denied');
+            }
+            boundTaskId = requestedTaskId;
+          } else {
+            boundTaskId = requestedTaskId ?? taskId(randomUUID());
+          }
+
           const headRes = await tx.client.query<RawInitiativeHeadRow>(
             `SELECT ${INITIATIVE_HEAD_COLUMNS}
              FROM opc.initiative_head
@@ -2638,23 +2804,9 @@ export async function bindInitiativeTask(
           );
           const polRow = polRes.rows[0];
 
-          let boundTaskId: TaskId;
-          let createdTask = false;
-
           if (!shouldCreateTask && requestedTaskId !== null) {
-            const taskRes = await tx.client.query<{ readonly id: string }>(
-              `SELECT id
-               FROM opc.task
-               WHERE company_id = $1 AND id = $2
-               FOR UPDATE`,
-              [tx.companyId, requestedTaskId],
-            );
-            if (taskRes.rows.length === 0) {
-              throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Task not found or access denied');
-            }
-            boundTaskId = requestedTaskId;
+            // Already locked FOR UPDATE before opc.initiative_head above.
           } else {
-            boundTaskId = requestedTaskId ?? taskId(randomUUID());
             if (requestedTaskId !== null) {
               await assertIdUnusedInTx(tx.client, 'opc.task', boundTaskId, 'Task');
             }
@@ -3019,8 +3171,30 @@ export async function enqueueAttentionItem(
   const setDeniedAudit = (entry: DeniedAuditEntry): void => {
     deniedAudit = entry;
   };
+  let errCommand: CoreCommandName = priority === 'P0' ? 'PublishCapability' : 'RouteOrgRequest';
+  let siblingReplayed = false;
 
-  const handler = async (tx: LockedCommandTx) => {
+  const handler = async (
+    tx: LockedCommandTx,
+  ): Promise<CommandHandlerOutput<EnqueueAttentionItemResult>> => {
+    const sibling = await checkSiblingCommandReceiptInTx<EnqueueAttentionItemResult>({
+      tx,
+      siblingOperations: ['PublishCapability', 'ReconcileFact', 'RouteOrgRequest'],
+      canonicalPayload: busPayload,
+      targetType: 'attention_item',
+      targetId: requestedItemId,
+      setDeniedAudit,
+    });
+    if (sibling !== null) {
+      siblingReplayed = true;
+      return {
+        result: sibling.replayedResult,
+        targetType: 'attention_item',
+        targetId: requestedItemId ?? sibling.replayedResult.item.itemId,
+        auditSummary: `Idempotently replayed ${sibling.sourceOperation} receipt under ${tx.command}`,
+      };
+    }
+
     await verifyActivePrincipalInTx(
       tx.client,
       tx.companyId,
@@ -3170,9 +3344,10 @@ export async function enqueueAttentionItem(
   return await executeWithDeniedAudit(
     async (outerSetDenied) => {
       try {
+        let execResult: CommandExecutionResult<EnqueueAttentionItemResult>;
         if (priority === 'P0') {
           try {
-            return await bus.execute<EnqueueAttentionItemResult>({
+            execResult = await bus.execute<EnqueueAttentionItemResult>({
               command: 'PublishCapability',
               companyId: input.companyId,
               actorPrincipalId: input.actorPrincipalId,
@@ -3185,7 +3360,8 @@ export async function enqueueAttentionItem(
             if (!(err instanceof OpcError) || err.code !== 'COMPANY_STOPPED') {
               throw err;
             }
-            return await bus.execute<EnqueueAttentionItemResult>({
+            errCommand = 'ReconcileFact';
+            execResult = await bus.execute<EnqueueAttentionItemResult>({
               command: 'ReconcileFact',
               companyId: input.companyId,
               actorPrincipalId: input.actorPrincipalId,
@@ -3205,17 +3381,21 @@ export async function enqueueAttentionItem(
               handler,
             });
           }
+        } else {
+          execResult = await bus.execute<EnqueueAttentionItemResult>({
+            command: 'RouteOrgRequest',
+            companyId: input.companyId,
+            actorPrincipalId: input.actorPrincipalId,
+            idempotencyKey: input.idempotencyKey,
+            payload: busPayload,
+            resolveAuthContext,
+            handler,
+          });
         }
 
-        return await bus.execute<EnqueueAttentionItemResult>({
-          command: 'RouteOrgRequest',
-          companyId: input.companyId,
-          actorPrincipalId: input.actorPrincipalId,
-          idempotencyKey: input.idempotencyKey,
-          payload: busPayload,
-          resolveAuthContext,
-          handler,
-        });
+        return siblingReplayed && !execResult.replayed
+          ? { ...execResult, replayed: true }
+          : execResult;
       } catch (err) {
         if (deniedAudit !== null) {
           outerSetDenied(deniedAudit);
@@ -3232,7 +3412,7 @@ export async function enqueueAttentionItem(
         return {
           companyId: input.companyId,
           principalId: input.actorPrincipalId,
-          operation: priority === 'P0' ? 'PublishCapability' : 'RouteOrgRequest',
+          operation: errCommand,
           targetType: 'attention_item',
           targetId: requestedItemId,
           reason: error.message,
@@ -3320,6 +3500,29 @@ export async function updateAttentionSilencePolicy(
           ]),
         handler: async (tx) => {
           await verifyActivePrincipalInTx(tx.client, tx.companyId, targetPrincipal, 'Principal');
+
+          const canModifyTargetPreference =
+            targetPrincipal === tx.actor.principalId ||
+            hasActiveGrant(tx.actor.grants, AUDIT_READ_ALL_PERMISSION, tx.nowMs);
+          if (!canModifyTargetPreference) {
+            const denyReason =
+              'Principal cannot update another principal attention silence policy without audit.read_all grant';
+            setDeniedAudit({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'PublishCapability',
+              targetType: 'attention_preference',
+              targetId: targetPrincipal,
+              reason: denyReason,
+              metadata: {
+                targetPrincipalId: targetPrincipal,
+                actorPrincipalId: tx.actor.principalId,
+              },
+            });
+            throw new OpcError('FORBIDDEN', denyReason, {
+              targetPrincipalId: targetPrincipal,
+            });
+          }
 
           if (attemptsSilenceP0) {
             const denyReason = 'Critical P0 alerts cannot be silenced';
@@ -3699,6 +3902,31 @@ export async function getAttentionInbox(
               updatedAtIso: null,
             };
 
+      const rawSilenced: readonly AttentionPriority[] = preference.silencedPriorities;
+      const effectiveSilencedArray: string[] = rawSilenced.filter((p) => p !== 'P0');
+
+      const countsRes = await tx.client.query<{
+        readonly total_matching_count: string;
+        readonly silenced_count: string;
+      }>(
+        `SELECT
+           COUNT(*)::text AS total_matching_count,
+           COUNT(*) FILTER (
+             WHERE priority <> 'P0'
+               AND priority = ANY($5::text[])
+           )::text AS silenced_count
+         FROM opc.attention_item
+         WHERE company_id = $1
+           AND recipient_principal_id = $2
+           AND ($3::text IS NULL OR status = $3)
+           AND ($4::text IS NULL OR category = $4)`,
+        [tx.companyId, targetRecipient, statusFilter, categoryFilter, effectiveSilencedArray],
+      );
+      const totalMatchingCount = Number.parseInt(countsRes.rows[0]!.total_matching_count, 10);
+      const silencedCount = includeSilenced
+        ? 0
+        : Number.parseInt(countsRes.rows[0]!.silenced_count, 10);
+
       const itemRes = await tx.client.query<RawAttentionItemRow>(
         `SELECT ${ATTENTION_ITEM_COLUMNS}
          FROM opc.attention_item
@@ -3706,27 +3934,28 @@ export async function getAttentionInbox(
            AND recipient_principal_id = $2
            AND ($3::text IS NULL OR status = $3)
            AND ($4::text IS NULL OR category = $4)
+           AND (
+             $5::boolean = true
+             OR priority = 'P0'
+             OR NOT COALESCE(priority = ANY($6::text[]), false)
+           )
          ORDER BY
            CASE priority WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 WHEN 'P2' THEN 2 ELSE 3 END ASC,
            created_at ASC,
            id ASC
-         LIMIT $5`,
-        [tx.companyId, targetRecipient, statusFilter, categoryFilter, limit],
+         LIMIT $7`,
+        [
+          tx.companyId,
+          targetRecipient,
+          statusFilter,
+          categoryFilter,
+          includeSilenced,
+          effectiveSilencedArray,
+          limit,
+        ],
       );
 
-      const rawSilenced: readonly AttentionPriority[] = preference.silencedPriorities;
-      const effectiveSilenced = new Set<string>(rawSilenced.filter((p) => p !== 'P0'));
-      const allMatching = itemRes.rows.map(mapAttentionItemRow);
-
-      let silencedCount = 0;
-      const visibleItems: AttentionItemView[] = [];
-      for (const item of allMatching) {
-        if (!includeSilenced && item.priority !== 'P0' && effectiveSilenced.has(item.priority)) {
-          silencedCount += 1;
-          continue;
-        }
-        visibleItems.push(item);
-      }
+      const visibleItems = itemRes.rows.map(mapAttentionItemRow);
 
       const snapshots: AttentionItemSnapshot[] = visibleItems.map((item) => ({
         id: item.itemId,
@@ -3789,7 +4018,7 @@ export async function getAttentionInbox(
         items: visibleItems,
         displayGroups,
         silencedCount,
-        totalMatchingCount: allMatching.length,
+        totalMatchingCount,
         stopProjectionState,
         stopProjection: {
           state: stopProjectionState,

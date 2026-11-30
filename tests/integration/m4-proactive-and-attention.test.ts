@@ -97,6 +97,24 @@ async function countDeniedAudits(
   return Number.parseInt(res.rows[0]!.cnt, 10);
 }
 
+async function latestDeniedAudit(
+  pool: TestPool,
+  companyIdValue: CompanyId,
+  targetType: string,
+): Promise<{ readonly operation: string; readonly reason: string | null } | null> {
+  const res = await pool.query<{ readonly operation: string; readonly reason: string | null }>(
+    `SELECT operation, reason
+     FROM opc.audit_log
+     WHERE company_id = $1
+       AND decision = 'DENY'
+       AND target_type = $2
+     ORDER BY created_at DESC, id DESC
+     LIMIT 1`,
+    [companyIdValue, targetType],
+  );
+  return res.rows[0] ?? null;
+}
+
 async function countTasks(pool: TestPool, companyIdValue: CompanyId): Promise<number> {
   const res = await pool.query<{ readonly cnt: string }>(
     'SELECT COUNT(*)::text AS cnt FROM opc.task WHERE company_id = $1',
@@ -524,6 +542,21 @@ describe('M4 Task 5: Bounded UTC Proactive Work & Founder Attention Router', () 
       expect(skipScan.result.skippedCount).toBe(2);
       expect(skipScan.result.occurrence?.outcome).toBe('SKIPPED');
 
+      // Exact-watermark SKIPPED re-scan returns historical skipped receipt with null selectedSlotIso & misfire suppressionReason
+      const skipScanDup = await scanProactiveUtcSlot(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: schedulerSvc.result.principalId,
+        idempotencyKey: 'scan-skip-late-exact-dup',
+        missionId: skipMissionId,
+        nowIso: t2hLateIso,
+      });
+      expect(skipScanDup.result.duplicate).toBe(true);
+      expect(skipScanDup.result.historicalReceiptOnly).toBe(true);
+      expect(skipScanDup.result.outcome).toBe('SKIPPED');
+      expect(skipScanDup.result.selectedSlotIso).toBeNull();
+      expect(skipScanDup.result.skippedCount).toBe(2);
+      expect(skipScanDup.result.suppressionReason).toBe('misfire_skip_grace_elapsed');
+
       // Polling 10s later with no new slot returns NO_DUE_SLOT
       const t2hPollIso = new Date(anchorMs + 2 * 3_600_000 + 1_010_000).toISOString();
       const noSlotScan = await scanProactiveUtcSlot(bus, {
@@ -536,6 +569,21 @@ describe('M4 Task 5: Bounded UTC Proactive Work & Founder Attention Router', () 
       expect(noSlotScan.result.outcome).toBe('NO_DUE_SLOT');
       expect(noSlotScan.result.occurrence).toBeNull();
       expect(noSlotScan.result.skippedCount).toBe(0);
+
+      // Repeating NO_DUE_SLOT poll at the exact same watermark timestamp still returns NO_DUE_SLOT (not duplicate of an earlier slot)
+      const noSlotRepeat = await scanProactiveUtcSlot(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: schedulerSvc.result.principalId,
+        idempotencyKey: 'scan-no-slot-repeat',
+        missionId: skipMissionId,
+        nowIso: t2hPollIso,
+        evidenceRef: 'proactive:second-poll',
+      });
+      expect(noSlotRepeat.result.duplicate).toBe(false);
+      expect(noSlotRepeat.result.historicalReceiptOnly).toBe(false);
+      expect(noSlotRepeat.result.outcome).toBe('NO_DUE_SLOT');
+      expect(noSlotRepeat.result.selectedSlotIso).toBeNull();
+      expect(noSlotRepeat.result.occurrence).toBeNull();
 
       // Slot within grace on skipMission with drained rootEnv (free=0n) -> SUPPRESSED_POLICY ('budget_unavailable')
       const t3hGraceIso = new Date(anchorMs + 3 * 3_600_000 + 60_000).toISOString();
@@ -693,6 +741,20 @@ describe('M4 Task 5: Bounded UTC Proactive Work & Founder Attention Router', () 
       expect(bind1.result.createdTask).toBe(true);
       expect(bind1.result.outcome).toBe('PROPOSAL_CANDIDATE_ONLY');
       expect(bind1.result.approvalRef).toBe('appr:founder-approved-t5');
+
+      // Re-binding an already-bound occurrenceKey fails CONFLICT_CAS
+      await expectOpcErrorCode(
+        bindInitiativeTask(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'bind-rebind-same-occ',
+          missionId: mId,
+          occurrenceKey: `utc:${t5Iso}`,
+          approvalRef: 'appr:rebind-attempt',
+          title: 'Second Task For Bound Occurrence',
+        }),
+        'CONFLICT_CAS',
+      );
 
       // Duplicate task_id binding against event occurrence evt1 fails CONFLICT_CAS
       await expectOpcErrorCode(
@@ -1465,6 +1527,729 @@ describe('M4 Task 5: Bounded UTC Proactive Work & Founder Attention Router', () 
           recipientPrincipalId: principalId(companyA.founderPrincipalId),
         }),
         'NOT_FOUND_OR_FORBIDDEN',
+      );
+    });
+  });
+
+  it('enforces revision skip-activation rejection, head toggle agent ACL, non-admin silence policy ACL, DISMISSED lifecycle, dedup field conflicts, Stop/Rearm cross-command idempotency, unmatched UUID budgetRef fail-closed, rate history time-bound, and SQL inbox LIMIT after silence filtering', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const seeded = await bootstrapCompany(pool, {
+        companyName: 'Hardening Regression Corp',
+        capMicroUsd: microUsd(8_000_000n),
+        quotaPolicy: DEFAULT_QUOTA,
+        idempotencyKey: 'boot-harden-1',
+      });
+      const bus = new CommandBus(pool);
+
+      const svc = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'h-svc',
+        kind: 'service',
+        name: 'Scheduler & Monitor',
+        permissions: ['capability.publish', 'org.request.route', 'action.reconcile', 'view.query'],
+      });
+      const agent = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'h-agent',
+        kind: 'agent',
+        name: 'Worker Agent',
+        permissions: ['capability.publish', 'org.request.route', 'view.query'],
+      });
+      const nonPrivHuman = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'h-nonpriv',
+        kind: 'human',
+        name: 'Unprivileged Reviewer',
+        permissions: ['capability.publish', 'org.request.route', 'view.query'],
+      });
+
+      const anchorMs = nextAlignedUtcHourMs(4);
+      const t0 = new Date(anchorMs).toISOString();
+      const t1 = new Date(anchorMs + 1 * 3_600_000).toISOString();
+      const t2 = new Date(anchorMs + 2 * 3_600_000).toISOString();
+      const t3 = new Date(anchorMs + 3 * 3_600_000).toISOString();
+      const t4 = new Date(anchorMs + 4 * 3_600_000).toISOString();
+      const t6 = new Date(anchorMs + 6 * 3_600_000).toISOString();
+      const validUntil = new Date(anchorMs + 12 * 3_600_000).toISOString();
+
+      // (a) Unactivated rev 2 & rev 3: reject skipping 1 -> 3 in publishInitiativePolicy(activateRevision: true) & toggleInitiativeHead
+      const pub1 = await publishInitiativePolicy(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'h-pub-1',
+        goalRef: 'goal:h',
+        triggerRef: 'utc:h',
+        budgetRef: seeded.budgetAccountId,
+        approvalRef: 'appr:h1',
+        validFromIso: t0,
+        validUntilIso: validUntil,
+        anchorAtIso: t0,
+        intervalSeconds: 3600,
+        graceSeconds: 300,
+        misfirePolicy: 'LATEST',
+        maxPerWindow: 2,
+        windowSeconds: 7200,
+        cooldownSeconds: 600,
+        maxDepth: 2,
+      });
+      const hMissionId = pub1.result.head.missionId;
+
+      const pub2Unactivated = await publishInitiativePolicy(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'h-pub-2-draft',
+        missionId: hMissionId,
+        goalRef: 'goal:h-v2',
+        triggerRef: 'utc:h',
+        budgetRef: seeded.budgetAccountId,
+        approvalRef: 'appr:h2',
+        validFromIso: t0,
+        validUntilIso: validUntil,
+        anchorAtIso: t0,
+        intervalSeconds: 3600,
+        graceSeconds: 300,
+        misfirePolicy: 'LATEST',
+        maxPerWindow: 2,
+        windowSeconds: 7200,
+        cooldownSeconds: 600,
+        maxDepth: 2,
+        activateRevision: false,
+      });
+      expect(pub2Unactivated.result.policy.revision).toBe(2);
+      expect(pub2Unactivated.result.head.revision).toBe(1);
+
+      // Trying to publish+activate rev 3 directly while head is still at rev 1 (1 -> 3) fails INVALID_STATE_TRANSITION
+      await expectOpcErrorCode(
+        publishInitiativePolicy(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'h-pub-3-skip-act',
+          missionId: hMissionId,
+          goalRef: 'goal:h-v3',
+          triggerRef: 'utc:h',
+          budgetRef: seeded.budgetAccountId,
+          approvalRef: 'appr:h3-bad',
+          validFromIso: t0,
+          validUntilIso: validUntil,
+          anchorAtIso: t0,
+          intervalSeconds: 3600,
+          graceSeconds: 300,
+          misfirePolicy: 'LATEST',
+          maxPerWindow: 2,
+          windowSeconds: 7200,
+          cooldownSeconds: 600,
+          maxDepth: 2,
+          activateRevision: true,
+        }),
+        'INVALID_STATE_TRANSITION',
+      );
+
+      // Publish rev 3 unactivated, then reject toggleInitiativeHead skipping 1 -> 3
+      const pub3Unactivated = await publishInitiativePolicy(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'h-pub-3-draft',
+        missionId: hMissionId,
+        goalRef: 'goal:h-v3',
+        triggerRef: 'utc:h',
+        budgetRef: seeded.budgetAccountId,
+        approvalRef: 'appr:h3',
+        validFromIso: t0,
+        validUntilIso: validUntil,
+        anchorAtIso: t0,
+        intervalSeconds: 3600,
+        graceSeconds: 300,
+        misfirePolicy: 'LATEST',
+        maxPerWindow: 2,
+        windowSeconds: 7200,
+        cooldownSeconds: 600,
+        maxDepth: 2,
+        activateRevision: false,
+      });
+      expect(pub3Unactivated.result.policy.revision).toBe(3);
+
+      await expectOpcErrorCode(
+        toggleInitiativeHead(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'h-toggle-skip-1-to-3',
+          missionId: hMissionId,
+          expectedVersion: 1,
+          enabled: false,
+          targetRevision: 3,
+        }),
+        'INVALID_STATE_TRANSITION',
+      );
+
+      // (b) Agent blocked FORBIDDEN + DENY audit on toggleInitiativeHead
+      const denyBeforeAgentToggle = await countDeniedAudits(pool, seeded.companyId);
+      await expectOpcErrorCode(
+        toggleInitiativeHead(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: agent.result.principalId,
+          idempotencyKey: 'h-agent-toggle-deny',
+          missionId: hMissionId,
+          expectedVersion: 1,
+          enabled: true,
+        }),
+        'FORBIDDEN',
+      );
+      expect(await countDeniedAudits(pool, seeded.companyId)).toBeGreaterThan(denyBeforeAgentToggle);
+
+      await toggleInitiativeHead(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'h-toggle-on',
+        missionId: hMissionId,
+        expectedVersion: 1,
+        enabled: true,
+        watermarkIso: t0,
+      });
+
+      // (h) Unmatched UUID budgetRef fails closed -> SUPPRESSED_POLICY ('budget_unavailable')
+      const missingUuidBudget = randomUUID();
+      const missingBudgetPub = await publishInitiativePolicy(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'h-pub-missing-uuid-budget',
+        goalRef: 'goal:unmatched-uuid-budget',
+        triggerRef: 'utc:missing-budget',
+        budgetRef: missingUuidBudget,
+        approvalRef: 'appr:missing-budget',
+        validFromIso: t0,
+        validUntilIso: validUntil,
+        anchorAtIso: t0,
+        intervalSeconds: 3600,
+        graceSeconds: 300,
+        misfirePolicy: 'LATEST',
+        maxPerWindow: 2,
+        windowSeconds: 7200,
+        cooldownSeconds: 600,
+        maxDepth: 2,
+      });
+      await toggleInitiativeHead(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'h-toggle-missing-budget',
+        missionId: missingBudgetPub.result.head.missionId,
+        expectedVersion: 1,
+        enabled: true,
+        watermarkIso: t0,
+      });
+      const unmatchedBudgetScan = await scanProactiveUtcSlot(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: svc.result.principalId,
+        idempotencyKey: 'h-scan-missing-budget',
+        missionId: missingBudgetPub.result.head.missionId,
+        nowIso: t1,
+      });
+      expect(unmatchedBudgetScan.result.outcome).toBe('SUPPRESSED_POLICY');
+      expect(unmatchedBudgetScan.result.suppressionReason).toBe('budget_unavailable');
+
+      // (#3 rate history filter) Simulated future occurrence at t6 must NOT break event occurrence recorded at earlier t1
+      const futureScan = await scanProactiveUtcSlot(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: svc.result.principalId,
+        idempotencyKey: 'h-scan-future-t6',
+        missionId: hMissionId,
+        nowIso: t6,
+      });
+      expect(futureScan.result.outcome).toBe('PROPOSAL_CANDIDATE_ONLY');
+
+      const earlierEvtId = await seedOutboxEvent(pool, seeded.companyId, seeded.founderPrincipalId);
+      const earlierEvt = await recordProactiveEventOccurrence(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: svc.result.principalId,
+        idempotencyKey: 'h-evt-earlier-t1',
+        missionId: hMissionId,
+        eventId: earlierEvtId,
+        nowIso: t1,
+      });
+      expect(earlierEvt.result.outcome).toBe('PROPOSAL_CANDIDATE_ONLY');
+
+      // (e) Non-privileged human cannot overwrite Founder's silence policy (FORBIDDEN + durable DENY audit), even though self-update succeeds
+      await updateAttentionSilencePolicy(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'h-founder-pref-init',
+        silencedPriorities: ['P1', 'P2'],
+        digestBatchWindowSeconds: 300,
+      });
+      for (const badSet of [['P3'], ['P0']] as const) {
+        const denyBefore = await countDeniedAudits(pool, seeded.companyId, 'attention_preference');
+        await expectOpcErrorCode(
+          updateAttentionSilencePolicy(bus, {
+            companyId: seeded.companyId,
+            actorPrincipalId: nonPrivHuman.result.principalId,
+            idempotencyKey: `h-nonpriv-pref-deny-${badSet.join(',')}`,
+            principalId: seeded.founderPrincipalId,
+            silencedPriorities: [...badSet],
+            expectedVersion: 1,
+          }),
+          'FORBIDDEN',
+        );
+        expect(await countDeniedAudits(pool, seeded.companyId, 'attention_preference')).toBe(
+          denyBefore + 1,
+        );
+      }
+      const selfPref = await updateAttentionSilencePolicy(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: nonPrivHuman.result.principalId,
+        idempotencyKey: 'h-nonpriv-pref-self',
+        silencedPriorities: ['P3'],
+      });
+      expect(selfPref.result.principalId).toBe(nonPrivHuman.result.principalId);
+      expect(selfPref.result.silencedPriorities).toEqual(['P3']);
+
+      // (d) DISMISSED terminal transitions & agent blocked FORBIDDEN on markAttentionItemState
+      const dismissItem = await enqueueAttentionItem(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'h-enq-dismiss',
+        recipientPrincipalId: seeded.founderPrincipalId,
+        category: 'review',
+        priority: 'P1',
+        dedupKey: 'h-dismiss-key',
+        title: 'Dismiss Lifecycle Check',
+        paramsHash: sha256Hex('h-dismiss-key'),
+      });
+      const denyBeforeAgentMark = await countDeniedAudits(pool, seeded.companyId, 'attention_item');
+      await expectOpcErrorCode(
+        markAttentionItemState(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: agent.result.principalId,
+          idempotencyKey: 'h-agent-mark-deny',
+          itemId: dismissItem.result.item.itemId,
+          targetState: 'DISMISSED',
+          expectedVersion: 1,
+        }),
+        'FORBIDDEN',
+      );
+      expect(await countDeniedAudits(pool, seeded.companyId, 'attention_item')).toBe(
+        denyBeforeAgentMark + 1,
+      );
+
+      const dismissed = await markAttentionItemState(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'h-mark-dismissed',
+        itemId: dismissItem.result.item.itemId,
+        targetState: 'DISMISSED',
+        expectedVersion: 1,
+      });
+      expect(dismissed.result.status).toBe('DISMISSED');
+      expect(dismissed.result.version).toBe(2);
+
+      for (const afterDismissState of ['READ', 'ACKNOWLEDGED', 'DISMISSED'] as const) {
+        await expectOpcErrorCode(
+          markAttentionItemState(bus, {
+            companyId: seeded.companyId,
+            actorPrincipalId: seeded.founderPrincipalId,
+            idempotencyKey: `h-after-dismiss-${afterDismissState}`,
+            itemId: dismissItem.result.item.itemId,
+            targetState: afterDismissState,
+            expectedVersion: 2,
+          }),
+          'INVALID_STATE_TRANSITION',
+        );
+      }
+
+      // (f) enqueueAttentionItem dedupKey conflicts on decisionRef, priority, and deadlineIso
+      const d1 = new Date(anchorMs + 3_600_000).toISOString();
+      const d2 = new Date(anchorMs + 7_200_000).toISOString();
+      const baseHash = sha256Hex('h-dedup-base-params');
+      await enqueueAttentionItem(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: agent.result.principalId,
+        idempotencyKey: 'h-dedup-base',
+        recipientPrincipalId: seeded.founderPrincipalId,
+        category: 'approval_check',
+        priority: 'P1',
+        decisionRef: 'dec:1',
+        paramsHash: baseHash,
+        dedupKey: 'dk:field-conflict',
+        title: 'Base Approval Alert',
+        deadlineIso: d1,
+      });
+      const dedupConflictCases: ReadonlyArray<{
+        readonly label: string;
+        readonly decisionRef: string;
+        readonly priority: 'P1' | 'P2';
+        readonly deadlineIso: string;
+      }> = [
+        { label: 'decisionRef', decisionRef: 'dec:different', priority: 'P1', deadlineIso: d1 },
+        { label: 'priority', decisionRef: 'dec:1', priority: 'P2', deadlineIso: d1 },
+        { label: 'deadlineIso', decisionRef: 'dec:1', priority: 'P1', deadlineIso: d2 },
+      ];
+      for (const variant of dedupConflictCases) {
+        const denyBefore = await countDeniedAudits(pool, seeded.companyId, 'attention_item');
+        await expectOpcErrorCode(
+          enqueueAttentionItem(bus, {
+            companyId: seeded.companyId,
+            actorPrincipalId: agent.result.principalId,
+            idempotencyKey: `h-dedup-conflict-${variant.label}`,
+            recipientPrincipalId: seeded.founderPrincipalId,
+            category: 'approval_check',
+            priority: variant.priority,
+            decisionRef: variant.decisionRef,
+            paramsHash: baseHash,
+            dedupKey: 'dk:field-conflict',
+            title: 'Base Approval Alert',
+            deadlineIso: variant.deadlineIso,
+          }),
+          'IDEMPOTENCY_CONFLICT',
+        );
+        expect(await countDeniedAudits(pool, seeded.companyId, 'attention_item')).toBe(
+          denyBefore + 1,
+        );
+      }
+
+      // (j) getAttentionInbox filters non-P0 silenced priorities in SQL BEFORE LIMIT + accurate counts
+      for (let i = 1; i <= 3; i += 1) {
+        await enqueueAttentionItem(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: agent.result.principalId,
+          idempotencyKey: `h-lim-p1-${i}`,
+          recipientPrincipalId: seeded.founderPrincipalId,
+          category: 'sql_limit',
+          priority: 'P1',
+          dedupKey: `h-lim-p1-${i}`,
+          title: `Silenced P1 #${i}`,
+          paramsHash: sha256Hex(`h-lim-p1-${i}`),
+        });
+      }
+      await enqueueAttentionItem(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: agent.result.principalId,
+        idempotencyKey: 'h-lim-p2-1',
+        recipientPrincipalId: seeded.founderPrincipalId,
+        category: 'sql_limit',
+        priority: 'P2',
+        dedupKey: 'h-lim-p2-1',
+        title: 'Silenced P2 #1',
+        paramsHash: sha256Hex('h-lim-p2-1'),
+      });
+      const visibleP3 = await enqueueAttentionItem(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: agent.result.principalId,
+        idempotencyKey: 'h-lim-p3-1',
+        recipientPrincipalId: seeded.founderPrincipalId,
+        category: 'sql_limit',
+        priority: 'P3',
+        dedupKey: 'h-lim-p3-1',
+        title: 'Visible P3 #1',
+        paramsHash: sha256Hex('h-lim-p3-1'),
+      });
+
+      const limitedVisibleInbox = await getAttentionInbox(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        category: 'sql_limit',
+        limit: 2,
+      });
+      expect(limitedVisibleInbox.result.totalMatchingCount).toBe(5);
+      expect(limitedVisibleInbox.result.silencedCount).toBe(4);
+      expect(limitedVisibleInbox.result.items.map((i) => i.itemId)).toEqual([
+        visibleP3.result.item.itemId,
+      ]);
+
+      const limitedIncludedInbox = await getAttentionInbox(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        category: 'sql_limit',
+        includeSilenced: true,
+        limit: 2,
+      });
+      expect(limitedIncludedInbox.result.totalMatchingCount).toBe(5);
+      expect(limitedIncludedInbox.result.silencedCount).toBe(0);
+      expect(limitedIncludedInbox.result.items).toHaveLength(2);
+
+      // (g) Cross-command idempotency continuity & conflict detection across StopCompany -> RearmCompany
+      const idemMissionPub = await publishInitiativePolicy(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'h-idem-pub',
+        goalRef: 'goal:idem',
+        triggerRef: 'utc:idem',
+        budgetRef: seeded.budgetAccountId,
+        approvalRef: 'appr:idem',
+        validFromIso: t0,
+        validUntilIso: validUntil,
+        anchorAtIso: t0,
+        intervalSeconds: 3600,
+        graceSeconds: 300,
+        misfirePolicy: 'LATEST',
+        maxPerWindow: 10,
+        windowSeconds: 7200,
+        cooldownSeconds: 0,
+        maxDepth: 2,
+      });
+      const idemMissionId = idemMissionPub.result.head.missionId;
+      await toggleInitiativeHead(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'h-idem-toggle',
+        missionId: idemMissionId,
+        expectedVersion: 1,
+        enabled: true,
+        watermarkIso: t0,
+      });
+
+      const scanActiveFirst = await scanProactiveUtcSlot(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: svc.result.principalId,
+        idempotencyKey: 'idem-scan-act-stop',
+        missionId: idemMissionId,
+        nowIso: t2,
+      });
+      expect(scanActiveFirst.operation).toBe('RouteOrgRequest');
+      expect(scanActiveFirst.result.outcome).toBe('PROPOSAL_CANDIDATE_ONLY');
+
+      const p0ActiveFirst = await enqueueAttentionItem(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: svc.result.principalId,
+        idempotencyKey: 'idem-p0-act-stop',
+        recipientPrincipalId: seeded.founderPrincipalId,
+        category: 'idem_stop',
+        priority: 'P0',
+        decisionRef: 'idem:p0-1',
+        dedupKey: 'idem:p0-1',
+        title: 'Active P0 Alert',
+        paramsHash: sha256Hex('idem:p0-1'),
+      });
+      expect(p0ActiveFirst.operation).toBe('PublishCapability');
+
+      const p0ActiveDirectConflictTarget = await enqueueAttentionItem(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: svc.result.principalId,
+        idempotencyKey: 'idem-p0-act-direct-conflict',
+        recipientPrincipalId: seeded.founderPrincipalId,
+        category: 'idem_stop',
+        priority: 'P0',
+        decisionRef: 'idem:p0-1b',
+        dedupKey: 'idem:p0-1b',
+        title: 'Active P0 Direct Conflict Target',
+        paramsHash: sha256Hex('idem:p0-1b'),
+      });
+      expect(p0ActiveDirectConflictTarget.operation).toBe('PublishCapability');
+
+      const stop1 = await stopCompany(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'h-stop-1',
+        reason: 'Cross-command idempotency test stop',
+      });
+
+      // Direct cross-command payload conflict (no prior ReconcileFact receipt for key) throws IDEMPOTENCY_CONFLICT + DENY audit with ReconcileFact
+      await expectOpcErrorCode(
+        enqueueAttentionItem(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: svc.result.principalId,
+          idempotencyKey: 'idem-p0-act-direct-conflict',
+          recipientPrincipalId: seeded.founderPrincipalId,
+          category: 'idem_stop',
+          priority: 'P0',
+          decisionRef: 'idem:p0-1b',
+          dedupKey: 'idem:p0-1b',
+          title: 'TAMPERED Direct While Stopped',
+          paramsHash: sha256Hex('idem:p0-1b'),
+        }),
+        'IDEMPOTENCY_CONFLICT',
+      );
+      expect((await latestDeniedAudit(pool, seeded.companyId, 'attention_item'))?.operation).toBe(
+        'ReconcileFact',
+      );
+
+      // Replay active RouteOrgRequest scan while stopped (ReconcileFact) -> replayed: true, identical result
+      const scanActReplayStopped = await scanProactiveUtcSlot(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: svc.result.principalId,
+        idempotencyKey: 'idem-scan-act-stop',
+        missionId: idemMissionId,
+        nowIso: t2,
+      });
+      expect(scanActReplayStopped.operation).toBe('ReconcileFact');
+      expect(scanActReplayStopped.replayed).toBe(true);
+      expect(scanActReplayStopped.result).toEqual(scanActiveFirst.result);
+
+      // Replay active PublishCapability P0 while stopped (ReconcileFact) -> replayed: true, identical result
+      const p0ActReplayStopped = await enqueueAttentionItem(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: svc.result.principalId,
+        idempotencyKey: 'idem-p0-act-stop',
+        recipientPrincipalId: seeded.founderPrincipalId,
+        category: 'idem_stop',
+        priority: 'P0',
+        decisionRef: 'idem:p0-1',
+        dedupKey: 'idem:p0-1',
+        title: 'Active P0 Alert',
+        paramsHash: sha256Hex('idem:p0-1'),
+      });
+      expect(p0ActReplayStopped.operation).toBe('ReconcileFact');
+      expect(p0ActReplayStopped.replayed).toBe(true);
+      expect(p0ActReplayStopped.result).toEqual(p0ActiveFirst.result);
+
+      // Conflicting payload on active P0 key while stopped logs ReconcileFact DENY + IDEMPOTENCY_CONFLICT
+      await expectOpcErrorCode(
+        enqueueAttentionItem(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: svc.result.principalId,
+          idempotencyKey: 'idem-p0-act-stop',
+          recipientPrincipalId: seeded.founderPrincipalId,
+          category: 'idem_stop',
+          priority: 'P0',
+          decisionRef: 'idem:p0-1',
+          dedupKey: 'idem:p0-1',
+          title: 'TAMPERED P0 Alert',
+          paramsHash: sha256Hex('idem:p0-1'),
+        }),
+        'IDEMPOTENCY_CONFLICT',
+      );
+      expect((await latestDeniedAudit(pool, seeded.companyId, 'attention_item'))?.operation).toBe(
+        'ReconcileFact',
+      );
+
+      // Stopped fresh calls under ReconcileFact
+      const scanStoppedFirst = await scanProactiveUtcSlot(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: svc.result.principalId,
+        idempotencyKey: 'idem-scan-stop-rearm',
+        missionId: idemMissionId,
+        nowIso: t3,
+      });
+      expect(scanStoppedFirst.operation).toBe('ReconcileFact');
+      expect(scanStoppedFirst.result.outcome).toBe('SUPPRESSED_POLICY');
+      expect(scanStoppedFirst.result.head.scanWatermarkIso).toBe(t3);
+
+      // Stopped same-op payload conflict logs ReconcileFact DENY
+      await expectOpcErrorCode(
+        scanProactiveUtcSlot(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: svc.result.principalId,
+          idempotencyKey: 'idem-scan-stop-rearm',
+          missionId: idemMissionId,
+          nowIso: t3,
+          payload: { modified: true },
+        }),
+        'IDEMPOTENCY_CONFLICT',
+      );
+      expect(
+        (await latestDeniedAudit(pool, seeded.companyId, 'initiative_occurrence'))?.operation,
+      ).toBe('ReconcileFact');
+
+      const p0StoppedFirst = await enqueueAttentionItem(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: svc.result.principalId,
+        idempotencyKey: 'idem-p0-stop-rearm',
+        recipientPrincipalId: seeded.founderPrincipalId,
+        category: 'idem_stop',
+        priority: 'P0',
+        decisionRef: 'idem:p0-2',
+        dedupKey: 'idem:p0-2',
+        title: 'Stopped P0 Alert',
+        paramsHash: sha256Hex('idem:p0-2'),
+      });
+      expect(p0StoppedFirst.operation).toBe('ReconcileFact');
+
+      // Advance watermark to t4 while stopped so Rearm replay at t3 would hit clock rollback unless sibling receipt replays first!
+      const scanStoppedDirectConflictTarget = await scanProactiveUtcSlot(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: svc.result.principalId,
+        idempotencyKey: 'idem-scan-advance-t4',
+        missionId: idemMissionId,
+        nowIso: t4,
+      });
+      expect(scanStoppedDirectConflictTarget.operation).toBe('ReconcileFact');
+
+      await rearmCompany(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'h-rearm-1',
+        expectedStopEpoch: stop1.result.stopEpoch,
+        approvalRef: 'appr:h-rearm-1',
+      });
+
+      // Direct cross-command payload conflict (ReconcileFact receipt -> immediate tamper under RouteOrgRequest) throws IDEMPOTENCY_CONFLICT + DENY audit with RouteOrgRequest
+      await expectOpcErrorCode(
+        scanProactiveUtcSlot(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: svc.result.principalId,
+          idempotencyKey: 'idem-scan-advance-t4',
+          missionId: idemMissionId,
+          nowIso: t4,
+          payload: { tamperedDirectAfterRearm: true },
+        }),
+        'IDEMPOTENCY_CONFLICT',
+      );
+      expect(
+        (await latestDeniedAudit(pool, seeded.companyId, 'initiative_occurrence'))?.operation,
+      ).toBe('RouteOrgRequest');
+
+      // Replay stopped ReconcileFact scan after Rearm (RouteOrgRequest) -> replayed: true, identical result
+      const scanStopReplayRearmed = await scanProactiveUtcSlot(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: svc.result.principalId,
+        idempotencyKey: 'idem-scan-stop-rearm',
+        missionId: idemMissionId,
+        nowIso: t3,
+      });
+      expect(scanStopReplayRearmed.operation).toBe('RouteOrgRequest');
+      expect(scanStopReplayRearmed.replayed).toBe(true);
+      expect(scanStopReplayRearmed.result).toEqual(scanStoppedFirst.result);
+
+      // Replay stopped ReconcileFact P0 after Rearm (PublishCapability) -> replayed: true, identical result
+      const p0StopReplayRearmed = await enqueueAttentionItem(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: svc.result.principalId,
+        idempotencyKey: 'idem-p0-stop-rearm',
+        recipientPrincipalId: seeded.founderPrincipalId,
+        category: 'idem_stop',
+        priority: 'P0',
+        decisionRef: 'idem:p0-2',
+        dedupKey: 'idem:p0-2',
+        title: 'Stopped P0 Alert',
+        paramsHash: sha256Hex('idem:p0-2'),
+      });
+      expect(p0StopReplayRearmed.operation).toBe('PublishCapability');
+      expect(p0StopReplayRearmed.replayed).toBe(true);
+      expect(p0StopReplayRearmed.result).toEqual(p0StoppedFirst.result);
+
+      // Conflicting payload after Rearm logs RouteOrgRequest / PublishCapability DENY + IDEMPOTENCY_CONFLICT
+      await expectOpcErrorCode(
+        scanProactiveUtcSlot(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: svc.result.principalId,
+          idempotencyKey: 'idem-scan-act-stop',
+          missionId: idemMissionId,
+          nowIso: t2,
+          payload: { tamperedAfterRearm: true },
+        }),
+        'IDEMPOTENCY_CONFLICT',
+      );
+      expect(
+        (await latestDeniedAudit(pool, seeded.companyId, 'initiative_occurrence'))?.operation,
+      ).toBe('RouteOrgRequest');
+
+      await expectOpcErrorCode(
+        enqueueAttentionItem(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: svc.result.principalId,
+          idempotencyKey: 'idem-p0-stop-rearm',
+          recipientPrincipalId: seeded.founderPrincipalId,
+          category: 'idem_stop',
+          priority: 'P0',
+          decisionRef: 'idem:p0-2',
+          dedupKey: 'idem:p0-2',
+          title: 'TAMPERED Stopped P0 After Rearm',
+          paramsHash: sha256Hex('idem:p0-2'),
+        }),
+        'IDEMPOTENCY_CONFLICT',
+      );
+      expect((await latestDeniedAudit(pool, seeded.companyId, 'attention_item'))?.operation).toBe(
+        'PublishCapability',
       );
     });
   });
