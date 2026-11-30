@@ -6,6 +6,7 @@ import { OPC_PHASE_ZERO_VERSION } from '@opc/shared';
  */
 export const GATEWAY_PACKAGE_VERSION = `${OPC_PHASE_ZERO_VERSION}/${DOMAIN_CONTRACT_VERSION}` as const;
 
+export * from './artifacts/local-artifact-store.js';
 export * from './ports/model-port.js';
 export * from './ports/mcp-port.js';
 export * from './ports/sandbox-port.js';
