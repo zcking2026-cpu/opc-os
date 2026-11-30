@@ -308,12 +308,28 @@ describe('M2 PostgreSQL Schema (0002_m2_org_and_hr.sql)', () => {
         { code: 'P0001', message: /principal kind is immutable/ },
       );
 
-      // Transition agent cleanly to SUSPENDED then RETIRED.
+      // Block retiring an active agent without clearing active = false.
+      await expectPgError(
+        pool.query("UPDATE opc.principal SET agent_lifecycle = 'RETIRED' WHERE id = $1", [
+          seed.agentId,
+        ]),
+        { code: 'P0001', message: /retired agent cannot remain active/ },
+      );
+
+      // Transition agent cleanly to SUSPENDED (active = true compatible with Phase 1),
+      // still block RETIRED while active = true, then retire cleanly with active = false.
       await expect(
-        pool.query("UPDATE opc.principal SET agent_lifecycle = 'SUSPENDED', active = false WHERE id = $1", [
+        pool.query("UPDATE opc.principal SET agent_lifecycle = 'SUSPENDED' WHERE id = $1", [
           seed.agentId,
         ]),
       ).resolves.toBeDefined();
+
+      await expectPgError(
+        pool.query("UPDATE opc.principal SET agent_lifecycle = 'RETIRED' WHERE id = $1", [
+          seed.agentId,
+        ]),
+        { code: 'P0001', message: /retired agent cannot remain active/ },
+      );
 
       await expect(
         pool.query("UPDATE opc.principal SET agent_lifecycle = 'RETIRED', active = false WHERE id = $1", [

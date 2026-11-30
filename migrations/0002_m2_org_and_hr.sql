@@ -29,6 +29,10 @@ BEGIN
     RAISE EXCEPTION 'retired agent cannot be reactivated';
   END IF;
 
+  IF NEW.agent_lifecycle = 'RETIRED' AND NEW.active = true THEN
+    RAISE EXCEPTION 'retired agent cannot remain active';
+  END IF;
+
   RETURN NEW;
 END;
 $$;
