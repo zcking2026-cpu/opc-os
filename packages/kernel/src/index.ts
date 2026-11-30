@@ -15,3 +15,5 @@ export * from './services/governance.js';
 export * from './services/events.js';
 export * from './services/tasks.js';
 export * from './services/waits.js';
+export * from './services/budget.js';
+export * from './services/quota-queue.js';
