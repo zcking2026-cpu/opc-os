@@ -11,3 +11,4 @@ export const OPERATIONS_PACKAGE_VERSION =
   `${OPC_PHASE_ZERO_VERSION}/${DOMAIN_CONTRACT_VERSION}/${KERNEL_PACKAGE_VERSION}/${GATEWAY_PACKAGE_VERSION}` as const;
 
 export * from './commercial.js';
+export * from './revenue-and-performance.js';
