@@ -2462,14 +2462,30 @@ export async function recordAttemptOutcome(
         )
       ).rows[0];
       if (attemptRow === undefined) {
+        if (explicitLeaseId !== undefined) {
+          return await resolveLeaseAuthOverrides(tx, explicitLeaseId, explicitFencingEpoch, []);
+        }
+        const executionRevoked =
+          tx.actor.kind === 'agent' &&
+          (tx.actor.agentLifecycle === 'SUSPENDED' ||
+            tx.actor.agentLifecycle === 'QUARANTINED' ||
+            tx.actor.agentLifecycle === 'RETIRED');
         const preAuth = evaluateCommandAuthorization({
           command: 'CommitAction',
           nowMs: tx.guard.nowMs,
           companyStopped: tx.guard.stopped,
+          ...(executionRevoked ? { executionRevoked: true } : {}),
           actor: tx.actor,
           resource: {
             companyId: tx.companyId,
-            currentFencingEpoch: -1,
+            currentFencingEpoch: 1,
+          },
+          lease: {
+            active: true,
+            revoked: false,
+            workerPrincipalId: tx.actor.principalId,
+            companyId: tx.companyId,
+            fencingEpoch: 1,
           },
         });
         if (!preAuth.allowed) {

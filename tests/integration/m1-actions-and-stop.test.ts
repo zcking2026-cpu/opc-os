@@ -1306,4 +1306,120 @@ describe('M1 Task 5: External Action Linearization & Local Content-Addressed Art
       await rm(outsideDir, { recursive: true, force: true });
     }
   });
+
+  it('returns NOT_FOUND_OR_FORBIDDEN (not FENCING_EPOCH_STALE) when recordAttemptOutcome targets a nonexistent dispatchAttemptId without leaseId, with active leaseId, or with cross-tenant leaseId', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const companyA = await bootstrapCompany(pool, {
+        companyName: 'Missing Attempt A',
+        capMicroUsd: microUsd(2_000_000n),
+        quotaPolicy: { maxAgents: 5, maxRequests: 3, maxQueued: 10, maxWaitMs: 5_000 },
+        idempotencyKey: 'boot-miss-a',
+      });
+      const companyB = await bootstrapCompany(pool, {
+        companyName: 'Missing Attempt B',
+        capMicroUsd: microUsd(2_000_000n),
+        quotaPolicy: { maxAgents: 5, maxRequests: 3, maxQueued: 10, maxWaitMs: 5_000 },
+        idempotencyKey: 'boot-miss-b',
+      });
+      const bus = new CommandBus(pool);
+
+      const taskA = await createTask(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'task-miss-a',
+        title: 'Task A',
+        steps: [{ stepKey: 's1', title: 'Step 1', executionTier: 'T0' }],
+      });
+      await transitionTask(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        taskId: taskA.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: 'ready-miss-a',
+      });
+      const claimA = await claimStep(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.t0WorkerPrincipalId,
+        stepId: taskA.result.steps[0]!.stepId,
+        idempotencyKey: 'claim-miss-a',
+      });
+
+      const taskB = await createTask(bus, {
+        companyId: companyB.companyId,
+        actorPrincipalId: companyB.founderPrincipalId,
+        idempotencyKey: 'task-miss-b',
+        title: 'Task B',
+        steps: [{ stepKey: 's1', title: 'Step 1', executionTier: 'T0' }],
+      });
+      await transitionTask(bus, {
+        companyId: companyB.companyId,
+        actorPrincipalId: companyB.founderPrincipalId,
+        taskId: taskB.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: 'ready-miss-b',
+      });
+      const claimB = await claimStep(bus, {
+        companyId: companyB.companyId,
+        actorPrincipalId: companyB.t0WorkerPrincipalId,
+        stepId: taskB.result.steps[0]!.stepId,
+        idempotencyKey: 'claim-miss-b',
+      });
+
+      const missingAttemptId = randomUUID();
+
+      // 1. Authorized worker, nonexistent attempt, no leaseId -> NOT_FOUND_OR_FORBIDDEN (not FENCING_EPOCH_STALE).
+      await expectOpcErrorCode(
+        recordAttemptOutcome(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.t0WorkerPrincipalId,
+          idempotencyKey: 'missing-attempt-no-lease',
+          dispatchAttemptId: missingAttemptId,
+          outcome: 'UNKNOWN',
+        }),
+        'NOT_FOUND_OR_FORBIDDEN',
+      );
+
+      // 2. Authorized worker, nonexistent attempt, valid active leaseId -> NOT_FOUND_OR_FORBIDDEN.
+      await expectOpcErrorCode(
+        recordAttemptOutcome(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.t0WorkerPrincipalId,
+          idempotencyKey: 'missing-attempt-active-lease',
+          dispatchAttemptId: missingAttemptId,
+          leaseId: claimA.result.leaseId,
+          fencingEpoch: claimA.result.fencingEpoch,
+          outcome: 'UNKNOWN',
+        }),
+        'NOT_FOUND_OR_FORBIDDEN',
+      );
+
+      // 3. Authorized worker, nonexistent attempt, cross-tenant leaseId -> opaque NOT_FOUND_OR_FORBIDDEN.
+      await expectOpcErrorCode(
+        recordAttemptOutcome(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.t0WorkerPrincipalId,
+          idempotencyKey: 'missing-attempt-cross-tenant-lease',
+          dispatchAttemptId: missingAttemptId,
+          leaseId: claimB.result.leaseId,
+          fencingEpoch: claimB.result.fencingEpoch,
+          outcome: 'UNKNOWN',
+        }),
+        'NOT_FOUND_OR_FORBIDDEN',
+      );
+
+      // 4. Ineligible actor (human) still fails FORBIDDEN before NOT_FOUND_OR_FORBIDDEN.
+      await expectOpcErrorCode(
+        recordAttemptOutcome(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          idempotencyKey: 'missing-attempt-human-forbidden',
+          dispatchAttemptId: missingAttemptId,
+          outcome: 'UNKNOWN',
+        }),
+        'FORBIDDEN',
+      );
+    });
+  });
 });
