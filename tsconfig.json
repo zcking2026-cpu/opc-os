@@ -8,6 +8,7 @@
     { "path": "./packages/gateway" },
     { "path": "./packages/runtime" },
     { "path": "./packages/evolution" },
+    { "path": "./packages/operations" },
     { "path": "./apps/server" },
     { "path": "./apps/cli" }
   ]
