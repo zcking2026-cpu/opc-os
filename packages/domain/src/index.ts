@@ -12,3 +12,4 @@ export * from './commands.js';
 export * from './authorization.js';
 export * from './org-tree.js';
 export * from './org-lifecycle.js';
+export * from './memory-evolution.js';
