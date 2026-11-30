@@ -26,6 +26,12 @@ importers:
       '@opc/domain':
         specifier: workspace:*
         version: link:../../packages/domain
+      '@opc/evolution':
+        specifier: workspace:*
+        version: link:../../packages/evolution
+      '@opc/gateway':
+        specifier: workspace:*
+        version: link:../../packages/gateway
       '@opc/kernel':
         specifier: workspace:*
         version: link:../../packages/kernel
@@ -76,6 +82,9 @@ importers:
       '@opc/domain':
         specifier: workspace:*
         version: link:../../packages/domain
+      '@opc/evolution':
+        specifier: workspace:*
+        version: link:../../packages/evolution
       '@opc/gateway':
         specifier: workspace:*
         version: link:../../packages/gateway

@@ -9,6 +9,8 @@
     { "path": "../../packages/shared" },
     { "path": "../../packages/domain" },
     { "path": "../../packages/kernel" },
-    { "path": "../../packages/org" }
+    { "path": "../../packages/org" },
+    { "path": "../../packages/gateway" },
+    { "path": "../../packages/evolution" }
   ]
 }

@@ -1,5 +1,5 @@
 import type { CommandExecutionResult } from '@opc/kernel';
-import { OpcError } from '@opc/shared';
+import { OpcError, nonNegativeMicroUsd } from '@opc/shared';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 
@@ -10,6 +10,27 @@ export const UUID_PARAM_SCHEMA = z.object({
 export const MICRO_USD_STRING_SCHEMA = z
   .string()
   .regex(/^\d+$/, 'Micro-USD amount must be a non-negative integer string');
+
+/**
+ * Parses a Micro-USD monetary input strictly as a non-negative integer decimal string (`/^\d+$/`)
+ * or a non-negative safe integer (`BigInt`), rejecting floats and negative numbers.
+ */
+export const MICRO_USD_INPUT_SCHEMA = z
+  .union([
+    MICRO_USD_STRING_SCHEMA,
+    z
+      .number()
+      .int('Micro-USD amount must be an integer')
+      .nonnegative('Micro-USD amount must be non-negative')
+      .refine((value) => Number.isSafeInteger(value), {
+        message: 'Micro-USD integer is out of safe range',
+      }),
+  ])
+  .transform((value) => nonNegativeMicroUsd(BigInt(value)));
+
+export const SHA256_HEX_SCHEMA = z
+  .string()
+  .regex(/^[0-9a-f]{64}$/, 'Digest must be a 64-character lowercase hex SHA-256');
 
 export const BOOLEAN_QUERY_SCHEMA = z.enum(['true', 'false', '1', '0']);
 
@@ -27,6 +48,35 @@ export function parseBooleanQuery(raw: 'true' | 'false' | '1' | '0'): boolean {
 
 export function normalizeEmptyBody(body: unknown): unknown {
   return body === undefined ? {} : body;
+}
+
+/**
+ * Recursively converts `bigint` values to decimal strings and `Date` values to ISO strings
+ * so Fastify JSON serialization never fails on `BigInt` micro-USD or basis-point counters.
+ */
+export function serializeJsonSafe(value: unknown, depth = 0): unknown {
+  if (depth > 32 || value === null || value === undefined) {
+    return value ?? null;
+  }
+  if (typeof value === 'bigint') {
+    return value.toString();
+  }
+  if (value instanceof Date) {
+    return value.toISOString();
+  }
+  if (typeof value !== 'object') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => serializeJsonSafe(item, depth + 1));
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (v !== undefined) {
+      out[k] = serializeJsonSafe(v, depth + 1);
+    }
+  }
+  return out;
 }
 
 export function parseWithZod<T extends z.ZodTypeAny>(
@@ -63,9 +113,11 @@ export async function sendCommandResult<T extends object>(
   execResult: CommandExecutionResult<T>,
   createdStatus: 200 | 201 = 200,
 ): Promise<FastifyReply> {
-  return await reply.code(execResult.replayed ? 200 : createdStatus).send({
-    ...execResult.result,
-    commandId: execResult.commandId,
-    replayed: execResult.replayed,
-  });
+  return await reply.code(execResult.replayed ? 200 : createdStatus).send(
+    serializeJsonSafe({
+      ...execResult.result,
+      commandId: execResult.commandId,
+      replayed: execResult.replayed,
+    }),
+  );
 }

@@ -1062,3 +1062,602 @@ export async function transitionAgentLifecycleApi(
     }),
   });
 }
+
+// --- Phase 3 M3 DTOs & API Helpers ---
+
+export const MEMORY_KINDS_LIST = [
+  'working',
+  'short_term',
+  'episodic',
+  'semantic',
+  'procedural',
+  'relational',
+  'prospective',
+  'decision',
+  'failure',
+  'self',
+] as const;
+
+export type MemoryKindDto = (typeof MEMORY_KINDS_LIST)[number];
+
+export const EPISTEMIC_TYPES_LIST = [
+  'Fact',
+  'Observation',
+  'Hypothesis',
+  'Belief',
+  'Prediction',
+  'Decision',
+  'Policy',
+] as const;
+
+export type EpistemicTypeDto = (typeof EPISTEMIC_TYPES_LIST)[number];
+
+export const CAPABILITY_KINDS_LIST = [
+  'Agent',
+  'Model',
+  'Tool',
+  'Skill',
+  'Workflow',
+  'Runtime',
+  'Knowledge',
+  'Strategy',
+] as const;
+
+export type CapabilityKindDto = (typeof CAPABILITY_KINDS_LIST)[number];
+
+export const CHANGE_DECISIONS_LIST = ['REJECT', 'CANARY', 'PROMOTE', 'REVOKE'] as const;
+export type ChangeDecisionDtoType = (typeof CHANGE_DECISIONS_LIST)[number];
+
+export interface MemoryRevisionDto {
+  readonly memoryId: string;
+  readonly revisionId: string;
+  readonly companyId: string;
+  readonly ownerPrincipalId: string;
+  readonly orgId: string | null;
+  readonly scopeRef: string;
+  readonly factKey: string | null;
+  readonly purpose: string;
+  readonly version: number;
+  readonly previousVersion: number | null;
+  readonly kind: MemoryKindDto;
+  readonly epistemicType: EpistemicTypeDto;
+  readonly status: 'CANDIDATE' | 'VERIFIED' | 'PROMOTED' | 'INVALIDATED' | 'ARCHIVED' | 'DELETED';
+  readonly title: string;
+  readonly contentText: string;
+  readonly contentRef: string | null;
+  readonly contentHash: string;
+  readonly sourceRef: string;
+  readonly rightsRef: string;
+  readonly proposerPrincipalId: string;
+  readonly evidenceRefs: readonly string[];
+  readonly validFromIso: string;
+  readonly validUntilIso: string | null;
+  readonly recordedAtIso: string;
+  readonly verificationId: string | null;
+  readonly verifiedVersion: number | null;
+  readonly embeddingIndexVersion: string;
+}
+
+export interface MemoryHeadSummaryDto {
+  readonly currentVersion: number;
+  readonly latestStatus: MemoryRevisionDto['status'];
+  readonly revocationEpoch: number;
+  readonly stale: boolean;
+  readonly headCasVersion: number;
+  readonly updatedAtIso: string;
+}
+
+export interface MemoryListEntryDto {
+  readonly memory: MemoryRevisionDto;
+  readonly head: MemoryHeadSummaryDto;
+}
+
+export interface MemoryConflictDto {
+  readonly conflictId: string;
+  readonly companyId: string;
+  readonly scopeRef: string;
+  readonly factKey: string;
+  readonly memoryIdA: string;
+  readonly memoryIdB: string;
+  readonly status: 'OPEN' | 'RESOLVED';
+  readonly winningMemoryId: string | null;
+  readonly resolutionNote: string | null;
+  readonly resolvedByPrincipalId: string | null;
+  readonly resolvedAtIso: string | null;
+  readonly createdAtIso: string;
+}
+
+export interface HybridRagHitDto {
+  readonly rank: number;
+  readonly denseRank: number | null;
+  readonly lexicalRank: number | null;
+  readonly denseDistance: number | null;
+  readonly lexicalScore: number | null;
+  readonly rrfScoreNum: string;
+  readonly rrfScoreDen: string;
+  readonly rrfScore: number;
+  readonly memory: MemoryRevisionDto;
+}
+
+export interface QueryHybridRagResponseDto {
+  readonly queryText: string;
+  readonly indexVersion: string;
+  readonly asKnownAtIso: string;
+  readonly effectiveAtIso: string;
+  readonly hits: readonly HybridRagHitDto[];
+}
+
+export interface RevokeMemoryResponseDto {
+  readonly revocationId: string;
+  readonly targetRef: string;
+  readonly invalidatedMemoryIds: readonly string[];
+  readonly quarantinedCapabilityIds: readonly string[];
+  readonly impactedCount: number;
+}
+
+export interface CapabilityProfileMetricDto {
+  readonly metricId: string;
+  readonly capabilityVersionId: string;
+  readonly evaluationId: string;
+  readonly sampleSize: number;
+  readonly observedPasses: number;
+  readonly failedCount: number;
+  readonly unknownCount: number;
+  readonly passRateBps: number;
+  readonly unknownRateBps: number;
+  readonly p95LatencyMs: number;
+  readonly avgCostMicroUsd: string;
+  readonly createdAtIso: string;
+}
+
+export interface CapabilityVersionSummaryDto {
+  readonly versionId: string;
+  readonly version: number;
+  readonly status: string;
+  readonly producerPrincipalId: string;
+  readonly contentHash: string;
+  readonly worstCaseCostMicroUsd: string;
+  readonly lastEvaluationId: string | null;
+  readonly createdAtIso: string;
+  readonly latestProfileMetric: CapabilityProfileMetricDto | null;
+}
+
+export interface CapabilityListEntryDto {
+  readonly capability: {
+    readonly capabilityId: string;
+    readonly companyId: string;
+    readonly slug: string;
+    readonly kind: CapabilityKindDto;
+    readonly ownerOrgId: string | null;
+    readonly ownerPrincipalId: string;
+    readonly description: string;
+    readonly createdAtIso: string;
+  };
+  readonly head: {
+    readonly capabilityId: string;
+    readonly activeVersionId: string | null;
+    readonly activeVersion: number | null;
+    readonly enabled: boolean;
+    readonly quarantined: boolean;
+    readonly headCasVersion: number;
+    readonly updatedAtIso: string;
+  };
+  readonly activeVersion: {
+    readonly versionId: string;
+    readonly version: number;
+    readonly status: string;
+    readonly worstCaseCostMicroUsd: string;
+  } | null;
+  readonly latestVersion: {
+    readonly versionId: string;
+    readonly version: number;
+    readonly status: string;
+    readonly worstCaseCostMicroUsd: string;
+  } | null;
+  readonly versions: readonly CapabilityVersionSummaryDto[];
+  readonly latestProfileMetric: CapabilityProfileMetricDto | null;
+}
+
+export interface ChangeProposalDto {
+  readonly proposalId: string;
+  readonly companyId: string;
+  readonly proposerPrincipalId: string;
+  readonly implementerPrincipalId: string | null;
+  readonly evaluatorPrincipalId: string | null;
+  readonly title: string;
+  readonly targetCapabilitySlug: string;
+  readonly status: 'DRAFT' | 'REVIEW' | 'EXPERIMENT' | 'CANARY' | 'ACTIVE' | 'REJECTED' | 'QUARANTINED';
+  readonly baselineHash: string;
+  readonly candidateHash: string | null;
+  readonly touchedPaths: readonly string[];
+  readonly diffDigest: string | null;
+  readonly rdClientRequestKey: string | null;
+  readonly rdArtifactRef: string | null;
+  readonly rdCostMicroUsd: string;
+  readonly evalCostMicroUsd: string;
+  readonly trafficCapBps: number;
+  readonly costCapMicroUsd: string;
+  readonly targetCapabilityVersionId: string | null;
+  readonly version: number;
+  readonly createdAtIso: string;
+  readonly updatedAtIso: string;
+}
+
+export interface ExperimentListEntryDto {
+  readonly experimentId: string;
+  readonly companyId: string;
+  readonly name: string;
+  readonly status: 'DRAFT' | 'FROZEN' | 'RUNNING' | 'COMPLETED' | 'ABORTED';
+  readonly protocolHash: string;
+  readonly datasetRef: string;
+  readonly holdoutHash: string;
+  readonly rubricHash: string;
+  readonly maxAllowedRegressionBps: number;
+  readonly amortizationRuns: number;
+  readonly createdByPrincipalId: string;
+  readonly version: number;
+  readonly createdAtIso: string;
+  readonly updatedAtIso: string;
+  readonly variantCount: number;
+  readonly assignmentCount: number;
+  readonly latestOutcomeCount: number;
+}
+
+export interface ExperimentVariantDetailDto {
+  readonly variantId: string;
+  readonly armCode: string;
+  readonly role: 'BASELINE' | 'VARIANT';
+  readonly namespaceKey: string;
+  readonly capabilityId: string | null;
+  readonly capabilityVersionId: string | null;
+  readonly rdCostMicroUsd: string;
+  readonly maintenanceCostMicroUsd: string;
+  readonly assignmentCount: number;
+  readonly latestOutcomeCount: number;
+  readonly missingOutcomeCount: number;
+  readonly passCount: number;
+  readonly failCount: number;
+  readonly unknownCount: number;
+}
+
+export interface GetExperimentResponseDto {
+  readonly experiment: Omit<
+    ExperimentListEntryDto,
+    'variantCount' | 'assignmentCount' | 'latestOutcomeCount'
+  >;
+  readonly variants: readonly ExperimentVariantDetailDto[];
+  readonly totalAssignments: number;
+  readonly totalLatestOutcomes: number;
+}
+
+export interface ExperimentArmEconomicsSummaryDto {
+  readonly armCode: string;
+  readonly role: 'BASELINE' | 'VARIANT';
+  readonly sampleCount: number;
+  readonly verifiedPassCount: number;
+  readonly failedCount: number;
+  readonly unknownCount: number;
+  readonly passRateBps: string;
+  readonly directInferenceMicroUsd: string;
+  readonly embeddingMicroUsd: string;
+  readonly toolSandboxMicroUsd: string;
+  readonly retryFailureMicroUsd: string;
+  readonly verificationMicroUsd: string;
+  readonly amortizedRdMicroUsd: string;
+  readonly amortizedMaintenanceMicroUsd: string;
+  readonly totalFullCostMicroUsd: string;
+  readonly unitVerifiedValueCostMicroUsd: string | null;
+  readonly avgLatencyMs: number;
+  readonly humanMinutes: number;
+}
+
+export interface ExperimentVariantComparisonDto {
+  readonly armCode: string;
+  readonly baselineArmCode: string;
+  readonly netSavingsMicroUsd: string;
+  readonly latencyDeltaMs: number;
+  readonly passRateDeltaBps: string;
+  readonly nonInferiorityPassed: boolean;
+  readonly promoteEligible: boolean;
+}
+
+export interface ExperimentReportDto {
+  readonly experiment: GetExperimentResponseDto['experiment'];
+  readonly aborted: boolean;
+  readonly assignmentCountPerArm: number;
+  readonly totalAssignments: number;
+  readonly baseline: ExperimentArmEconomicsSummaryDto;
+  readonly arms: readonly ExperimentArmEconomicsSummaryDto[];
+  readonly comparisons: readonly ExperimentVariantComparisonDto[];
+  readonly maxAllowedRegressionBps: number;
+  readonly armDetails: readonly {
+    readonly armCode: string;
+    readonly variantId: string;
+    readonly namespaceKey: string;
+    readonly totalHumanMinutes: number;
+    readonly recordedOutcomesCount: number;
+    readonly missingOutcomesCount: number;
+  }[];
+}
+
+export async function fetchMemories(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly MemoryListEntryDto[]> {
+  const data = await requestJson<{ readonly memories: readonly MemoryListEntryDto[] }>(
+    '/api/memory',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.memories;
+}
+
+export async function fetchMemoryConflicts(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly MemoryConflictDto[]> {
+  const data = await requestJson<{ readonly conflicts: readonly MemoryConflictDto[] }>(
+    '/api/memory/conflicts',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.conflicts;
+}
+
+export async function proposeMemoryApi(
+  token: string,
+  input: {
+    readonly orgId?: string | null;
+    readonly scopeRef: string;
+    readonly factKey?: string | null;
+    readonly purpose: string;
+    readonly rightsRef: string;
+    readonly kind: MemoryKindDto;
+    readonly epistemicType: EpistemicTypeDto;
+    readonly title: string;
+    readonly contentText: string;
+    readonly sourceRef: string;
+  },
+): Promise<void> {
+  await requestJson('/api/memory/propose', token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function verifyMemoryApi(
+  token: string,
+  memoryId: string,
+  verdict: 'PASS' | 'FAIL' | 'UNKNOWN',
+  notes?: string,
+): Promise<void> {
+  await requestJson(`/api/memory/${encodeURIComponent(memoryId)}/verify`, token, {
+    method: 'POST',
+    body: JSON.stringify({
+      verdict,
+      ...(notes !== undefined && notes.trim().length > 0 ? { notes: notes.trim() } : {}),
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function promoteMemoryApi(token: string, memoryId: string): Promise<void> {
+  await requestJson(`/api/memory/${encodeURIComponent(memoryId)}/promote`, token, {
+    method: 'POST',
+    body: JSON.stringify({ idempotencyKey: newIdempotencyKey() }),
+  });
+}
+
+export async function resolveMemoryConflictApi(
+  token: string,
+  conflictId: string,
+  winningMemoryId: string,
+  supersedeLosing = true,
+  resolutionNote?: string,
+): Promise<void> {
+  await requestJson(`/api/memory/conflicts/${encodeURIComponent(conflictId)}/resolve`, token, {
+    method: 'POST',
+    body: JSON.stringify({
+      winningMemoryId,
+      supersedeLosing,
+      losingStatus: 'ARCHIVED',
+      ...(resolutionNote !== undefined && resolutionNote.trim().length > 0
+        ? { resolutionNote: resolutionNote.trim() }
+        : {}),
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function queryHybridRagApi(
+  token: string,
+  input: {
+    readonly queryText: string;
+    readonly scopeRef?: string;
+    readonly purpose?: string;
+    readonly limit?: number;
+  },
+): Promise<QueryHybridRagResponseDto> {
+  return await requestJson<QueryHybridRagResponseDto>('/api/memory/rag', token, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function revokeMemoryOrSourceApi(
+  token: string,
+  input: {
+    readonly memoryId?: string;
+    readonly sourceRef?: string;
+    readonly reason: string;
+  },
+): Promise<RevokeMemoryResponseDto> {
+  return await requestJson<RevokeMemoryResponseDto>('/api/memory/revoke', token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function fetchCapabilities(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly CapabilityListEntryDto[]> {
+  const data = await requestJson<{ readonly capabilities: readonly CapabilityListEntryDto[] }>(
+    '/api/capabilities',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.capabilities;
+}
+
+export async function publishCapabilityApi(
+  token: string,
+  capabilityId: string,
+  capabilityVersionId: string,
+  targetStatus: 'CANARY' | 'ACTIVE',
+  reason?: string,
+): Promise<void> {
+  await requestJson(`/api/capabilities/${encodeURIComponent(capabilityId)}/publish`, token, {
+    method: 'POST',
+    body: JSON.stringify({
+      capabilityVersionId,
+      targetStatus,
+      ...(reason !== undefined && reason.trim().length > 0 ? { reason: reason.trim() } : {}),
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function quarantineCapabilityApi(
+  token: string,
+  capabilityId: string,
+  action: 'QUARANTINE' | 'REVOKE',
+  reason: string,
+  versionId?: string,
+): Promise<void> {
+  await requestJson(`/api/capabilities/${encodeURIComponent(capabilityId)}/quarantine`, token, {
+    method: 'POST',
+    body: JSON.stringify({
+      action,
+      reason,
+      ...(versionId !== undefined ? { versionId } : {}),
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function fetchChangeProposals(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly ChangeProposalDto[]> {
+  const data = await requestJson<{ readonly proposals: readonly ChangeProposalDto[] }>(
+    '/api/evolution/proposals',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.proposals;
+}
+
+export async function proposeChangeApi(
+  token: string,
+  input: {
+    readonly title: string;
+    readonly targetCapabilitySlug: string;
+    readonly baselineHash: string;
+    readonly touchedPaths: readonly string[];
+    readonly diffText?: string;
+    readonly trafficCapBps?: number;
+    readonly costCapMicroUsd: string;
+  },
+): Promise<void> {
+  await requestJson('/api/evolution/proposals', token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function decideChangeProposalApi(
+  token: string,
+  proposalId: string,
+  input: {
+    readonly decision: ChangeDecisionDtoType;
+    readonly currentBaselineHash?: string;
+    readonly toolName?: string;
+    readonly revokeAction?: 'QUARANTINE' | 'REVOKE';
+    readonly reason: string;
+  },
+): Promise<void> {
+  await requestJson(`/api/evolution/proposals/${encodeURIComponent(proposalId)}/decide`, token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function fetchExperiments(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly ExperimentListEntryDto[]> {
+  const data = await requestJson<{ readonly experiments: readonly ExperimentListEntryDto[] }>(
+    '/api/experiments',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.experiments;
+}
+
+export async function getExperimentApi(
+  token: string,
+  experimentId: string,
+  signal?: AbortSignal,
+): Promise<GetExperimentResponseDto> {
+  return await requestJson<GetExperimentResponseDto>(
+    `/api/experiments/${encodeURIComponent(experimentId)}`,
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+}
+
+export async function fetchExperimentReport(
+  token: string,
+  experimentId: string,
+  signal?: AbortSignal,
+): Promise<ExperimentReportDto> {
+  return await requestJson<ExperimentReportDto>(
+    `/api/experiments/${encodeURIComponent(experimentId)}/report`,
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+}

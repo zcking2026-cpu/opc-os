@@ -82,7 +82,8 @@ body {
 }
 
 input,
-select {
+select,
+textarea {
   background: var(--bg);
   color: var(--text);
   border: 1px solid var(--border);
@@ -93,7 +94,8 @@ select {
 }
 
 input:focus,
-select:focus {
+select:focus,
+textarea:focus {
   outline: 2px solid var(--sky);
   outline-offset: 1px;
 }
@@ -607,4 +609,27 @@ th {
 .chip-btn:hover {
   color: var(--text);
   border-color: var(--sky);
+}
+
+.scroll-x {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.pill-violet {
+  background: rgba(168, 85, 247, 0.16);
+  color: #c084fc;
+  border: 1px solid rgba(168, 85, 247, 0.4);
+}
+
+.code-block {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-family: var(--mono);
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: #cbd5e1;
 }

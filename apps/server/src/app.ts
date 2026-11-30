@@ -1,8 +1,16 @@
-import type { WebhookNotificationAdapter } from '@opc/gateway';
+import type {
+  EmbeddingProviderPort,
+  LocalArtifactStore,
+  ManagedMcpGateway,
+  SandboxRunnerPort,
+  SandboxedCodingRuntimeAdapter,
+  WebhookNotificationAdapter,
+} from '@opc/gateway';
 import { CommandBus } from '@opc/kernel';
 import { OpcError, type OpcErrorCode } from '@opc/shared';
 import Fastify, { type FastifyInstance } from 'fastify';
 import type { Pool } from 'pg';
+import { serializeJsonSafe } from './http-utils.js';
 import { registerOpcRoutes } from './routes.js';
 
 export type { OverviewQuotaView, OverviewResponse } from './routes.js';
@@ -12,6 +20,11 @@ export interface CreateOpcServerDeps {
   readonly bus?: CommandBus;
   readonly notifier?: WebhookNotificationAdapter;
   readonly consoleDistDir?: string;
+  readonly embeddingProvider?: EmbeddingProviderPort;
+  readonly mcpGateway?: ManagedMcpGateway;
+  readonly sandboxRunner?: SandboxRunnerPort;
+  readonly codingRuntime?: SandboxedCodingRuntimeAdapter;
+  readonly artifactStore?: LocalArtifactStore;
 }
 
 const OPC_ERROR_HTTP_STATUS: Readonly<Record<OpcErrorCode, number>> = {
@@ -31,30 +44,8 @@ const OPC_ERROR_HTTP_STATUS: Readonly<Record<OpcErrorCode, number>> = {
   UNKNOWN_EXTERNAL_EFFECT: 502,
 };
 
-function sanitizeForJson(value: unknown, depth = 0): unknown {
-  if (depth > 16 || value === null || value === undefined) {
-    return value ?? null;
-  }
-  if (typeof value === 'bigint') {
-    return value.toString();
-  }
-  if (typeof value !== 'object') {
-    return value;
-  }
-  if (Array.isArray(value)) {
-    return value.map((item) => sanitizeForJson(item, depth + 1));
-  }
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(value)) {
-    if (v !== undefined) {
-      out[k] = sanitizeForJson(v, depth + 1);
-    }
-  }
-  return out;
-}
-
 /**
- * Builds the OPC OS Phase 1 Fastify 5 monolith API + static Founder Console server.
+ * Builds the OPC OS Phase 1-3 Fastify 5 monolith API + static Founder Console server.
  */
 export function createOpcServer(deps: CreateOpcServerDeps): FastifyInstance {
   const bus = deps.bus ?? new CommandBus(deps.pool);
@@ -74,7 +65,7 @@ export function createOpcServer(deps: CreateOpcServerDeps): FastifyInstance {
           code: error.code,
           message: error.message,
           ...(error.details !== undefined
-            ? { details: sanitizeForJson(error.details) }
+            ? { details: serializeJsonSafe(error.details) }
             : {}),
         },
       });
@@ -113,6 +104,13 @@ export function createOpcServer(deps: CreateOpcServerDeps): FastifyInstance {
     bus,
     ...(deps.notifier !== undefined ? { notifier: deps.notifier } : {}),
     ...(deps.consoleDistDir !== undefined ? { consoleDistDir: deps.consoleDistDir } : {}),
+    ...(deps.embeddingProvider !== undefined
+      ? { embeddingProvider: deps.embeddingProvider }
+      : {}),
+    ...(deps.mcpGateway !== undefined ? { mcpGateway: deps.mcpGateway } : {}),
+    ...(deps.sandboxRunner !== undefined ? { sandboxRunner: deps.sandboxRunner } : {}),
+    ...(deps.codingRuntime !== undefined ? { codingRuntime: deps.codingRuntime } : {}),
+    ...(deps.artifactStore !== undefined ? { artifactStore: deps.artifactStore } : {}),
   });
 
   return app;
