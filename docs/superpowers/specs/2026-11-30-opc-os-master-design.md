@@ -54,11 +54,30 @@
 
 ---
 
-## 5. 分阶段路线图总览
+## 5. 全生命周期分阶段路线图（1:1 映射原设计书 M0–M15）
 
-* **Phase 0（工程底座与三项探针）**：TS Monorepo、Docker PostgreSQL 16 (`pgvector`) 迁移夹具、离线 Mock Model/MCP 与固定留出样本、`@opc/shared` & `@opc/domain` 冻结契约与单测、真实沙盒安全负例与外部适配器实测报告。
-* **Phase 1（确定性小内核 v0.1）**：无模型自举、核心状态机/Lease/Fencing/Outbox/Wait/急停、层级预算与全局编制/并发槽队列、外部动作线性化与 Model/MCP Gateway、可信 Harness、极简 Founder Console v0.1 + 通知通道。
-* **Phase 2（递归组织与动态 HR v0.2）**：递归组织树、LCA 共同上级路由与服务目录、Mailbox、HR + Blueprint + Compiler 全生命周期与安全退役、Console v0.2。
-* **Phase 3（记忆、自进化研发与真实降本 v0.3）**：双时间 Memory + ACL 优先 Hybrid RAG + 来源撤回反向失效、Capability Registry 与 Skill 晋升、MCP 驱动 Coding Agent 隔离研发与进化防火墙、A/B/C 真实对照评测。
-* **Phase 4（完整单公司 OPC v1.0）**：经营/承诺/五态收入与只读绩效、有界主动工作与 Attention Router、最小必要智能加权路由校准、离线回放调试器与灾备演练、Console v1.0。
-* **Phase 5（长期条件性演进）**：按真实业务证据独立触发 5A 分布式扩容 / 5B 多公司 RLS 与集团治理 / 5C 自维护与插件生态 / 5D 蒸馏与因果研究。
+遵循“**M0–M4 顺序打穿单公司核心闭环，M5–M15 预留架构扩展位、按真实经营证据条件开启**”的原则，完整覆盖原 `OPC-OS-v4.0.0-draft` 的 16 个里程碑：
+
+### 第一梯队：核心操作系统闭环（M0–M4 → 单公司 OPC OS v1.0，顺序必建）
+* **Phase 0 / M0（底座与探针）**：TS Monorepo、Docker PostgreSQL 16 (`pgvector`) 迁移夹具、离线 Mock Model/MCP 与固定留出样本、`@opc/shared` & `@opc/domain` 冻结契约与单测、真实 Docker 沙盒安全负例与外部适配器实测报告。
+* **Phase 1 / M1（确定性小内核 v0.1）**：无模型自举（`opc init`）、核心状态机/Lease/Fencing/Outbox/Wait/急停与安全恢复、层级预算账本与全局编制/请求并发槽公平队列、外部动作线性化（Prepare/Approve/Commit/Reconcile）与内容寻址 Artifact、真实 Model/MCP Gateway、可信 Harness + 8 层静态 Context + Checkpoint、极简 Founder Console v0.1 + 外部通知通道、9 项必过并发与故障注入负例。
+* **Phase 2 / M2（递归组织与动态 HR v0.2）**：递归组织树（无环防锁）、LCA 共同上级路由与服务目录、跨部门责任交接与持久 Mailbox、HR + Blueprint + Compiler 全生命周期与安全退役、Console v0.2。
+* **Phase 3 / M3（记忆、自进化研发与真实降本 v0.3）**：双时间 Memory + ACL 优先 Hybrid RAG + 来源撤回反向失效链、Capability Registry 与 ExecutionPackage / Skill 晋升与回滚、MCP 驱动 Coding Agent 在隔离 worktree/沙盒自主研发与进化防火墙、Execution RAG 与 A/B/C 真实全成本对照评测。
+* **Phase 4 / M4（有限真实经营与生产可靠性 v1.0）**：客户承诺与项目管理、五态收入账本（预计/成交/结算/到账/可用现金，禁 Agent 自报实收）与只读绩效归因、有界主动工作（固定 UTC 周期 + 错过周期有界补跑）与 Attention Router、离线回放调试器与 `recovery_epoch` 独立灾备恢复演练、Console v1.0。
+
+### 第二梯队：单公司自进化深化（M5–M7，v1.0 稳定运行后按需开启）
+* **Phase 5 / M5（持续经营与运营成熟）**：30/90 天窗口 SLO 观察与复盘、资产与技术债全生命周期退役、供应商断联与配额耗尽连续性演练。
+* **Phase 6 / M6（高级智能资源优化）**：反馈驱动权重自动校准（冷却/回滞防抖）、联合认知策略优化、异构算力/本地 GPU 调度、可选垂类模型蒸馏研究。
+* **Phase 7 / M7（受控系统自主研发）**：OPC 在独立 Staging/CI 隔离环境针对自身瓶颈与故障提出代码/策略改进 PR（进化防火墙硬阻断修改 Kernel/护栏，人工批准发布）。
+
+### 第三梯队：规模化、多公司与生态（M8–M10，按扩张需求开启）
+* **Phase 8 / M8（多公司与集团治理）**：启用 PostgreSQL 严格 RLS 多租户隔离、集团总配额受控分发、独立账套与跨公司合规结算。
+* **Phase 9 / M9（开放能力与签名插件生态）**：第三方 MCP/Skill/组织蓝图包签名验证、安装与执行权限分离、供应链撤销与兼容升级。
+* **Phase 10 / M10（通用企业基础设施与分布式平台化）**：按既有端口拆分独立 Worker/Gateway 集群、独立事件总线与高吞吐横向扩容。
+
+### 第四梯队：创新、科学经营、联邦与长期成熟（M11–M15，按需独立分支）
+* **Phase 11 / M11（自主创新与商业孵化）**：独立孵化器组织、预算封套与自动化止损退出门禁。
+* **Phase 12 / M12（科学化经营与因果决策）**：预登记对照实验、因果归因评估（替代相关性拍脑袋决策）。
+* **Phase 13 / M13（独立企业联邦协作）**：跨独立法人实体的受控联邦协作、数据权利边界与外部合约结算。
+* **Phase 14 / M14（持续技术适应与可移植迁移）**：版本化全资产无损导出、模型/Runtime/存储底层无损替换与旧环境退出（基础可移植契约自 M0 预留）。
+* **Phase 15 / M15（长期自进化企业成熟度滚动评估）**：七维成熟度滚动复盘、开放需求池与有序暂停/接管/退出治理（持续演进态，非代码终点）。
