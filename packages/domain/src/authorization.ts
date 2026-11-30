@@ -73,7 +73,18 @@ function deny(code: OpcErrorCode, reason: string): AuthorizationDecision {
   return { allowed: false, code, reason };
 }
 
-function hasActiveGrant(
+export function isActiveGrant(grant: TrustedGrant, nowMs: number): boolean {
+  if (!Number.isFinite(nowMs)) {
+    return false;
+  }
+  return (
+    grant.revoked !== true &&
+    (grant.expiresAtMs === undefined ||
+      (Number.isFinite(grant.expiresAtMs) && grant.expiresAtMs > nowMs))
+  );
+}
+
+export function hasActiveGrant(
   grants: readonly TrustedGrant[],
   permission: string,
   nowMs: number,
@@ -81,13 +92,7 @@ function hasActiveGrant(
   if (!Number.isFinite(nowMs)) {
     return false;
   }
-  return grants.some(
-    (grant) =>
-      grant.permission === permission &&
-      grant.revoked !== true &&
-      (grant.expiresAtMs === undefined ||
-        (Number.isFinite(grant.expiresAtMs) && grant.expiresAtMs > nowMs)),
-  );
+  return grants.some((grant) => grant.permission === permission && isActiveGrant(grant, nowMs));
 }
 
 function hasCompanyScopeMatch(ctx: TrustedAuthContext): boolean {
