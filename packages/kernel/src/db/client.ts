@@ -8,7 +8,10 @@ export function createPgPool(connectionString: string): Pool {
   if (connectionString.trim().length === 0) {
     throw new OpcError('VALIDATION_ERROR', 'PostgreSQL connectionString must not be empty');
   }
-  return new Pool({ connectionString });
+  const pool = new Pool({ connectionString });
+  // Prevent out-of-band idle client disconnects (e.g., PG 57P01 during teardown) from becoming unhandled EventEmitter errors.
+  pool.on('error', () => undefined);
+  return pool;
 }
 
 /**

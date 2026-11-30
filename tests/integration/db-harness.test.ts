@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { copyFile, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -12,14 +12,23 @@ describe('PG16 + pgvector migration and isolated test DB harness', () => {
   it('applies migrations once and skips idempotently on re-run', async () => {
     const emptyDir = await mkdtemp(join(tmpdir(), 'opc-empty-migrations-'));
     try {
+      const dirEntries = await readdir(REPO_MIGRATIONS_DIR, { withFileTypes: true });
+      const expectedMigrations = dirEntries
+        .filter((entry) => entry.isFile() && entry.name.endsWith('.sql'))
+        .map((entry) => entry.name)
+        .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+      expect(expectedMigrations).toContain('0000_phase0_meta.sql');
+      expect(expectedMigrations).toContain('0001_m1_kernel.sql');
+
       await withIsolatedTestDb(emptyDir, async (pool) => {
         const firstPass = await runMigrations(pool, REPO_MIGRATIONS_DIR);
-        expect(firstPass.applied).toEqual(['0000_phase0_meta.sql']);
+        expect(firstPass.applied).toEqual(expectedMigrations);
         expect(firstPass.skipped).toEqual([]);
 
         const secondPass = await runMigrations(pool, REPO_MIGRATIONS_DIR);
         expect(secondPass.applied).toEqual([]);
-        expect(secondPass.skipped).toEqual(['0000_phase0_meta.sql']);
+        expect(secondPass.skipped).toEqual(expectedMigrations);
       });
     } finally {
       await rm(emptyDir, { recursive: true, force: true });

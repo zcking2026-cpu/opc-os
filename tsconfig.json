@@ -4,6 +4,9 @@
     { "path": "./packages/shared" },
     { "path": "./packages/domain" },
     { "path": "./packages/kernel" },
-    { "path": "./packages/gateway" }
+    { "path": "./packages/gateway" },
+    { "path": "./packages/runtime" },
+    { "path": "./apps/server" },
+    { "path": "./apps/cli" }
   ]
 }

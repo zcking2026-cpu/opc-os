@@ -1,0 +1,1154 @@
+import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
+import { readFile, realpath, stat } from 'node:fs/promises';
+import { extname, isAbsolute, relative, resolve } from 'node:path';
+import { TASK_STATUSES, type TaskStatus } from '@opc/domain';
+import type { WebhookNotificationAdapter } from '@opc/gateway';
+import {
+  CommandBus,
+  STEP_VERIFICATION_VERDICTS,
+  approveAction,
+  configureEventSubscription,
+  createTask,
+  getQuotaOverviewInTx,
+  listPendingApprovals,
+  parseBigIntColumn,
+  parseSafeIntColumn,
+  parseTimestampColumn,
+  rearmCompany,
+  readEvents,
+  setQuotaPolicy,
+  stopCompany,
+  transitionTask,
+  verifyStep,
+  type BudgetAccountView,
+  type EnvelopeView,
+  type ExecutionTier,
+  type OutboxEventRecord,
+  type QuotaOverview,
+  type TaskDetailView,
+  type TaskStepView,
+} from '@opc/kernel';
+import {
+  OpcError,
+  actionId,
+  approvalId,
+  companyId,
+  envelopeId,
+  orgId,
+  principalId,
+  stepId,
+  taskId,
+  type CompanyId,
+  type StepId,
+  type TaskId,
+} from '@opc/shared';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type { Pool } from 'pg';
+import { z } from 'zod';
+import { authenticateBearerRequest } from './auth.js';
+
+export type OverviewQuotaView = Omit<QuotaOverview, 'companyId'>;
+
+export interface OverviewResponse {
+  readonly company: {
+    readonly companyId: CompanyId;
+    readonly name: string;
+    readonly status: string;
+    readonly createdAtIso: string;
+    readonly updatedAtIso: string;
+  };
+  readonly guard: {
+    readonly companyId: CompanyId;
+    readonly stopped: boolean;
+    readonly stopEpoch: number;
+    readonly recoveryEpoch: number;
+    readonly eventSeq: string;
+    readonly updatedAtIso: string;
+  };
+  readonly quota: OverviewQuotaView;
+  readonly budgets: {
+    readonly accounts: readonly BudgetAccountView[];
+    readonly envelopes: readonly EnvelopeView[];
+  };
+  readonly tasks: readonly TaskDetailView[];
+  readonly pendingApprovalsCount: number;
+}
+
+export interface RegisterOpcRoutesOptions {
+  readonly pool: Pool;
+  readonly bus: CommandBus;
+  readonly notifier?: WebhookNotificationAdapter;
+  readonly consoleDistDir?: string;
+}
+
+const UUID_PARAM_SCHEMA = z.object({
+  id: z.string().uuid(),
+});
+
+const CREATE_TASK_STEP_SCHEMA = z.object({
+  stepId: z.string().uuid().optional(),
+  stepKey: z.string().trim().min(1),
+  title: z.string().optional(),
+  executionTier: z.enum(['T0', 'T1', 'T2', 'T3', 'T4', 'T5']).optional(),
+  capabilityRef: z.string().trim().min(1).nullable().optional(),
+  input: z.record(z.unknown()).optional(),
+  maxRetries: z.number().int().nonnegative().optional(),
+  assignedPrincipalId: z.string().uuid().nullable().optional(),
+  envelopeId: z.string().uuid().nullable().optional(),
+  dependsOnStepKeys: z.array(z.string().trim().min(1)).optional(),
+});
+
+const CREATE_TASK_BODY_SCHEMA = z.object({
+  taskId: z.string().uuid().optional(),
+  orgId: z.string().uuid().nullable().optional(),
+  title: z.string().trim().min(1),
+  goal: z.string().optional(),
+  goalRef: z.string().trim().min(1).optional(),
+  planRef: z.string().trim().min(1).optional(),
+  contractRef: z.string().trim().min(1).optional(),
+  acceptanceCriteria: z.array(z.unknown()).optional(),
+  envelopeId: z.string().uuid().nullable().optional(),
+  priority: z.number().int().optional(),
+  metadata: z.record(z.unknown()).optional(),
+  steps: z.array(CREATE_TASK_STEP_SCHEMA).min(1),
+  idempotencyKey: z.string().trim().min(1).optional(),
+});
+
+const TRANSITION_TASK_BODY_SCHEMA = z.object({
+  targetStatus: z.enum(TASK_STATUSES),
+  expectedVersion: z.number().int().positive(),
+  reason: z.string().trim().min(1).optional(),
+  idempotencyKey: z.string().trim().min(1).optional(),
+});
+
+const VERIFY_STEP_BODY_SCHEMA = z.object({
+  verdict: z.enum(STEP_VERIFICATION_VERDICTS),
+  evidenceRef: z.string().trim().min(1),
+  notes: z.string().trim().min(1).optional(),
+  idempotencyKey: z.string().trim().min(1).optional(),
+});
+
+const LIST_APPROVALS_QUERY_SCHEMA = z.object({
+  taskId: z.string().uuid().optional(),
+  includeExpired: z.enum(['true', 'false', '1', '0']).optional(),
+  limit: z.coerce.number().int().positive().max(1000).optional(),
+});
+
+const APPROVE_ACTION_BODY_SCHEMA = z.object({
+  actionIntentId: z.string().uuid().optional(),
+  expectedParamsHash: z.string().trim().min(1),
+  remaining: z.number().int().positive().optional(),
+  expiresAtIso: z.string().trim().min(1).optional(),
+  expiresInMs: z.number().int().positive().optional(),
+  reason: z.string().trim().min(1).optional(),
+  idempotencyKey: z.string().trim().min(1).optional(),
+});
+
+const SET_QUOTA_BODY_SCHEMA = z.object({
+  expectedVersion: z.number().int().positive(),
+  maxAgents: z.number().int().nonnegative(),
+  maxRequests: z.number().int().nonnegative(),
+  maxQueued: z.number().int().nonnegative(),
+  maxWaitMs: z.number().int().nonnegative(),
+  approvalRef: z.string().trim().min(1).optional(),
+  idempotencyKey: z.string().trim().min(1).optional(),
+});
+
+const STOP_COMPANY_BODY_SCHEMA = z
+  .object({
+    reason: z.string().trim().min(1).optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .default({});
+
+const REARM_COMPANY_BODY_SCHEMA = z.object({
+  expectedStopEpoch: z.number().int().nonnegative(),
+  approvalRef: z.string().trim().min(1),
+  reason: z.string().trim().min(1).optional(),
+  idempotencyKey: z.string().trim().min(1).optional(),
+});
+
+const EVENT_STREAM_QUERY_SCHEMA = z.object({
+  once: z.enum(['1', 'true', '0', 'false']).optional(),
+  afterSeq: z.string().regex(/^\d+$/).optional(),
+  limit: z.coerce.number().int().positive().max(1000).optional(),
+  purpose: z.string().trim().min(1).optional(),
+  scopeRef: z.string().trim().min(1).optional(),
+  pollIntervalMs: z.coerce.number().int().min(50).max(30_000).optional(),
+});
+
+const MIME_BY_EXT: Readonly<Record<string, string>> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+  '.txt': 'text/plain; charset=utf-8',
+};
+
+function parseWithZod<T extends z.ZodTypeAny>(schema: T, input: unknown, label: string): z.output<T> {
+  const parsed = schema.safeParse(input);
+  if (!parsed.success) {
+    throw new OpcError('VALIDATION_ERROR', `Invalid ${label}`, {
+      issues: parsed.error.issues.map((issue) => ({
+        path: issue.path.join('.'),
+        message: issue.message,
+      })),
+    });
+  }
+  return parsed.data;
+}
+
+function resolveIdempotencyKey(bodyKey: string | undefined, request: FastifyRequest): string {
+  const headerKey = request.headers['idempotency-key'];
+  const raw = bodyKey ?? (typeof headerKey === 'string' ? headerKey : undefined);
+  if (raw === undefined || raw.trim().length === 0) {
+    throw new OpcError('VALIDATION_ERROR', 'idempotencyKey is required');
+  }
+  return raw.trim();
+}
+
+function formatSseFrame(event: OutboxEventRecord): string {
+  return `id: ${event.streamSequence}\nevent: ${event.eventType}\ndata: ${JSON.stringify(event)}\n\n`;
+}
+
+function getContentTypeForFile(filePath: string): string {
+  const ext = extname(filePath).toLowerCase();
+  return MIME_BY_EXT[ext] ?? 'application/octet-stream';
+}
+
+function extractCleanRawPathname(rawUrl: string): string | null {
+  const pathOnly = (rawUrl.split('?')[0] ?? '/').trim();
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(pathOnly);
+  } catch {
+    return null;
+  }
+  if (decoded.includes('\0') || decoded.includes('\\')) {
+    return null;
+  }
+  const segments = decoded.split('/');
+  for (const seg of segments) {
+    if (seg === '.' || seg === '..') {
+      return null;
+    }
+  }
+  return decoded;
+}
+
+async function resolveContainedStaticFile(
+  realDistRoot: string,
+  cleanPathname: string,
+): Promise<string | null> {
+  const relPath = cleanPathname.replace(/^\/+/, '');
+  if (relPath.length === 0) {
+    return null;
+  }
+  const candidate = resolve(realDistRoot, relPath);
+  const relFromRoot = relative(realDistRoot, candidate);
+  if (relFromRoot.length === 0 || relFromRoot.startsWith('..') || isAbsolute(relFromRoot)) {
+    return null;
+  }
+
+  let realCandidate: string;
+  try {
+    realCandidate = await realpath(candidate);
+  } catch {
+    return null;
+  }
+
+  const realRel = relative(realDistRoot, realCandidate);
+  if (realRel.length === 0 || realRel.startsWith('..') || isAbsolute(realRel)) {
+    return null;
+  }
+
+  try {
+    const fileStat = await stat(realCandidate);
+    if (!fileStat.isFile()) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+
+  return realCandidate;
+}
+
+async function sendStaticFile(
+  reply: FastifyReply,
+  filePath: string,
+  cacheControl: string,
+): Promise<FastifyReply> {
+  const bytes = await readFile(filePath);
+  return reply
+    .code(200)
+    .header('content-type', getContentTypeForFile(filePath))
+    .header('cache-control', cacheControl)
+    .send(bytes);
+}
+
+/**
+ * Registers all OPC OS Phase 1 REST, SSE, and optional static Founder Console routes.
+ */
+export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRoutesOptions): void {
+  const { pool, bus, notifier, consoleDistDir } = options;
+  const activeStreamClosers = new Set<() => void>();
+
+  app.addHook('onClose', (_instance, done) => {
+    for (const closeStream of [...activeStreamClosers]) {
+      closeStream();
+    }
+    activeStreamClosers.clear();
+    done();
+  });
+
+  // Public health check
+  app.get('/api/health', async (_request, reply) => {
+    await pool.query('SELECT 1');
+    return await reply.code(200).send({
+      ok: true,
+      status: 'ok',
+      service: 'opc-server',
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  // Tenant-scoped Founder Overview snapshot executed through QueryAuthorizedView
+  app.get('/api/overview', async (request, reply) => {
+    const auth = await authenticateBearerRequest(pool, request);
+    const execResult = await bus.execute<OverviewResponse>({
+      command: 'QueryAuthorizedView',
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      payload: { view: 'Overview' },
+      handler: async (tx) => {
+        const companyRes = await tx.client.query<{
+          readonly id: string;
+          readonly name: string;
+          readonly status: string;
+          readonly created_at: Date | string;
+          readonly updated_at: Date | string;
+        }>(
+          `SELECT id, name, status, created_at, updated_at
+           FROM opc.company
+           WHERE id = $1`,
+          [tx.companyId],
+        );
+        const companyRow = companyRes.rows[0];
+        if (companyRow === undefined) {
+          throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Company not found or access denied');
+        }
+
+        const { companyId: _quotaCompanyId, ...quotaView } = await getQuotaOverviewInTx(tx);
+
+        const accountRes = await tx.client.query<{
+          readonly company_id: string;
+          readonly id: string;
+          readonly name: string;
+          readonly currency: string;
+          readonly total_cap: string | number;
+          readonly allocated: string | number;
+          readonly frozen: boolean;
+          readonly version: string | number;
+          readonly created_at: Date | string;
+          readonly updated_at: Date | string;
+          readonly total_net_overspend: string | number;
+        }>(
+          `SELECT
+             a.company_id,
+             a.id,
+             a.name,
+             a.currency,
+             a.total_cap,
+             a.allocated,
+             a.frozen,
+             a.version,
+             a.created_at,
+             a.updated_at,
+             COALESCE(SUM(e.net_overspend), 0) AS total_net_overspend
+           FROM opc.budget_account a
+           LEFT JOIN opc.envelope e
+             ON e.company_id = a.company_id
+            AND e.account_id = a.id
+           WHERE a.company_id = $1
+           GROUP BY a.company_id, a.id
+           ORDER BY a.created_at ASC, a.id ASC`,
+          [tx.companyId],
+        );
+
+        const accounts: BudgetAccountView[] = accountRes.rows.map((row) => {
+          const totalCap = parseBigIntColumn(row.total_cap, 'budget_account.total_cap');
+          const allocated = parseBigIntColumn(row.allocated, 'budget_account.allocated');
+          const totalOverspend = parseBigIntColumn(
+            row.total_net_overspend,
+            'budget_account.total_net_overspend',
+          );
+          const available = totalCap - allocated - totalOverspend;
+          return {
+            accountId: row.id,
+            companyId: companyId(row.company_id),
+            name: row.name,
+            currency: row.currency,
+            totalCapMicroUsd: totalCap.toString(),
+            allocatedMicroUsd: allocated.toString(),
+            totalNetOverspendMicroUsd: totalOverspend.toString(),
+            availableMicroUsd: (available > 0n ? available : 0n).toString(),
+            frozen: row.frozen,
+            version: parseSafeIntColumn(row.version, 'budget_account.version'),
+            createdAtIso: parseTimestampColumn(row.created_at, 'budget_account.created_at').iso,
+            updatedAtIso: parseTimestampColumn(row.updated_at, 'budget_account.updated_at').iso,
+          };
+        });
+
+        const envRes = await tx.client.query<{
+          readonly company_id: string;
+          readonly id: string;
+          readonly account_id: string;
+          readonly parent_envelope_id: string | null;
+          readonly owner_principal_id: string | null;
+          readonly org_id: string | null;
+          readonly label: string | null;
+          readonly cap: string | number;
+          readonly free: string | number;
+          readonly delegated: string | number;
+          readonly held: string | number;
+          readonly risk: string | number;
+          readonly actual: string | number;
+          readonly net_overspend: string | number;
+          readonly frozen: boolean;
+          readonly closed: boolean;
+          readonly version: string | number;
+          readonly created_at: Date | string;
+          readonly updated_at: Date | string;
+        }>(
+          `SELECT
+             company_id, id, account_id, parent_envelope_id, owner_principal_id, org_id, label,
+             cap, free, delegated, held, risk, actual, net_overspend, frozen, closed,
+             version, created_at, updated_at
+           FROM opc.envelope
+           WHERE company_id = $1
+           ORDER BY created_at ASC, id ASC`,
+          [tx.companyId],
+        );
+
+        const envelopes: EnvelopeView[] = envRes.rows.map((row) => ({
+          envelopeId: envelopeId(row.id),
+          companyId: companyId(row.company_id),
+          accountId: row.account_id,
+          parentEnvelopeId:
+            row.parent_envelope_id !== null ? envelopeId(row.parent_envelope_id) : null,
+          ownerPrincipalId:
+            row.owner_principal_id !== null ? principalId(row.owner_principal_id) : null,
+          orgId: row.org_id !== null ? orgId(row.org_id) : null,
+          label: row.label,
+          capMicroUsd: parseBigIntColumn(row.cap, 'envelope.cap').toString(),
+          freeMicroUsd: parseBigIntColumn(row.free, 'envelope.free').toString(),
+          delegatedMicroUsd: parseBigIntColumn(row.delegated, 'envelope.delegated').toString(),
+          heldMicroUsd: parseBigIntColumn(row.held, 'envelope.held').toString(),
+          riskMicroUsd: parseBigIntColumn(row.risk, 'envelope.risk').toString(),
+          actualMicroUsd: parseBigIntColumn(row.actual, 'envelope.actual').toString(),
+          netOverspendMicroUsd: parseBigIntColumn(
+            row.net_overspend,
+            'envelope.net_overspend',
+          ).toString(),
+          frozen: row.frozen,
+          closed: row.closed,
+          version: parseSafeIntColumn(row.version, 'envelope.version'),
+          createdAtIso: parseTimestampColumn(row.created_at, 'envelope.created_at').iso,
+          updatedAtIso: parseTimestampColumn(row.updated_at, 'envelope.updated_at').iso,
+        }));
+
+        const taskRows = (
+          await tx.client.query<{
+            readonly id: string;
+            readonly company_id: string;
+            readonly org_id: string | null;
+            readonly created_by_principal_id: string;
+            readonly title: string;
+            readonly goal: string;
+            readonly acceptance_criteria: unknown[];
+            readonly status: TaskStatus;
+            readonly envelope_id: string | null;
+            readonly priority: number;
+            readonly plan_version: number;
+            readonly metadata_json: Record<string, unknown>;
+            readonly version: string | number;
+            readonly created_at: Date | string;
+            readonly updated_at: Date | string;
+            readonly completed_at: Date | string | null;
+          }>(
+            `SELECT
+               id, company_id, org_id, created_by_principal_id, title, goal,
+               acceptance_criteria, status, envelope_id, priority, plan_version,
+               metadata_json, version, created_at, updated_at, completed_at
+             FROM opc.task
+             WHERE company_id = $1
+             ORDER BY priority DESC, created_at ASC
+             LIMIT 100`,
+            [tx.companyId],
+          )
+        ).rows;
+
+        const taskIds: TaskId[] = taskRows.map((t) => taskId(t.id));
+        const stepsByTask = new Map<string, TaskStepView[]>();
+        if (taskIds.length > 0) {
+          const depRows = await tx.client.query<{
+            readonly step_id: string;
+            readonly depends_on_step_id: string;
+          }>(
+            `SELECT step_id, depends_on_step_id
+             FROM opc.step_dependency
+             WHERE company_id = $1 AND task_id = ANY($2::uuid[])`,
+            [tx.companyId, taskIds],
+          );
+          const depsByStep = new Map<string, StepId[]>();
+          for (const d of depRows.rows) {
+            const list = depsByStep.get(d.step_id) ?? [];
+            list.push(stepId(d.depends_on_step_id));
+            depsByStep.set(d.step_id, list);
+          }
+
+          const stepRows = await tx.client.query<{
+            readonly id: string;
+            readonly task_id: string;
+            readonly step_key: string;
+            readonly title: string;
+            readonly execution_tier: ExecutionTier;
+            readonly capability_ref: string | null;
+            readonly input_json: Record<string, unknown>;
+            readonly status: TaskStepView['status'];
+            readonly epoch: string | number;
+            readonly max_retries: number;
+            readonly retry_count: number;
+            readonly assigned_principal_id: string | null;
+            readonly envelope_id: string | null;
+            readonly version: string | number;
+          }>(
+            `SELECT
+               id, task_id, step_key, title, execution_tier, capability_ref, input_json,
+               status, epoch, max_retries, retry_count, assigned_principal_id, envelope_id, version
+             FROM opc.step
+             WHERE company_id = $1 AND task_id = ANY($2::uuid[])
+             ORDER BY created_at ASC, id ASC`,
+            [tx.companyId, taskIds],
+          );
+
+          for (const s of stepRows.rows) {
+            const list = stepsByTask.get(s.task_id) ?? [];
+            list.push({
+              stepId: stepId(s.id),
+              stepKey: s.step_key,
+              title: s.title,
+              executionTier: s.execution_tier,
+              capabilityRef: s.capability_ref,
+              input: s.input_json,
+              status: s.status,
+              epoch: parseSafeIntColumn(s.epoch, 'step.epoch'),
+              maxRetries: s.max_retries,
+              retryCount: s.retry_count,
+              assignedPrincipalId:
+                s.assigned_principal_id !== null ? principalId(s.assigned_principal_id) : null,
+              envelopeId: s.envelope_id !== null ? envelopeId(s.envelope_id) : null,
+              version: parseSafeIntColumn(s.version, 'step.version'),
+              dependsOnStepIds: depsByStep.get(s.id) ?? [],
+            });
+            stepsByTask.set(s.task_id, list);
+          }
+        }
+
+        const tasks: TaskDetailView[] = taskRows.map((row) => ({
+          taskId: taskId(row.id),
+          companyId: companyId(row.company_id),
+          orgId: row.org_id !== null ? orgId(row.org_id) : null,
+          createdByPrincipalId: principalId(row.created_by_principal_id),
+          title: row.title,
+          goal: row.goal,
+          acceptanceCriteria: Array.isArray(row.acceptance_criteria) ? row.acceptance_criteria : [],
+          status: row.status,
+          envelopeId: row.envelope_id !== null ? envelopeId(row.envelope_id) : null,
+          priority: row.priority,
+          planVersion: row.plan_version,
+          metadata: row.metadata_json,
+          version: parseSafeIntColumn(row.version, 'task.version'),
+          createdAt: parseTimestampColumn(row.created_at, 'task.created_at').iso,
+          updatedAt: parseTimestampColumn(row.updated_at, 'task.updated_at').iso,
+          completedAt:
+            row.completed_at !== null
+              ? parseTimestampColumn(row.completed_at, 'task.completed_at').iso
+              : null,
+          steps: stepsByTask.get(row.id) ?? [],
+        }));
+
+        const pendingRes = await tx.client.query<{ readonly cnt: string | number }>(
+          `SELECT COUNT(*) AS cnt
+           FROM opc.approval
+           WHERE company_id = $1
+             AND status = 'PENDING'
+             AND expires_at > clock_timestamp()`,
+          [tx.companyId],
+        );
+        const pendingApprovalsCount = parseSafeIntColumn(
+          pendingRes.rows[0]?.cnt ?? 0,
+          'overview.pendingApprovalsCount',
+        );
+
+        const overview: OverviewResponse = {
+          company: {
+            companyId: companyId(companyRow.id),
+            name: companyRow.name,
+            status: companyRow.status,
+            createdAtIso: parseTimestampColumn(companyRow.created_at, 'company.created_at').iso,
+            updatedAtIso: parseTimestampColumn(companyRow.updated_at, 'company.updated_at').iso,
+          },
+          guard: {
+            companyId: tx.guard.companyId,
+            stopped: tx.guard.stopped,
+            stopEpoch: tx.guard.stopEpoch,
+            recoveryEpoch: tx.guard.recoveryEpoch,
+            eventSeq: tx.guard.eventSeq.toString(),
+            updatedAtIso: tx.guard.updatedAtIso,
+          },
+          quota: quotaView,
+          budgets: {
+            accounts,
+            envelopes,
+          },
+          tasks,
+          pendingApprovalsCount,
+        };
+
+        return {
+          result: overview,
+          targetType: 'company',
+          targetId: tx.companyId,
+          auditSummary: 'Read founder overview snapshot',
+        };
+      },
+    });
+
+    return await reply.code(200).send(execResult.result);
+  });
+
+  // POST /api/tasks
+  app.post('/api/tasks', async (request, reply) => {
+    const auth = await authenticateBearerRequest(pool, request);
+    const body = parseWithZod(CREATE_TASK_BODY_SCHEMA, request.body, 'task creation body');
+    const idempotencyKey = resolveIdempotencyKey(body.idempotencyKey, request);
+
+    const metadata: Record<string, unknown> = {
+      ...(body.metadata ?? {}),
+      ...(body.goalRef !== undefined ? { goalRef: body.goalRef } : {}),
+      ...(body.planRef !== undefined ? { planRef: body.planRef } : {}),
+      ...(body.contractRef !== undefined ? { contractRef: body.contractRef } : {}),
+    };
+    const resolvedGoal = body.goal ?? body.goalRef;
+
+    const execResult = await createTask(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      idempotencyKey,
+      ...(body.taskId !== undefined ? { taskId: taskId(body.taskId) } : {}),
+      ...(body.orgId !== undefined
+        ? { orgId: body.orgId !== null ? orgId(body.orgId) : null }
+        : {}),
+      title: body.title,
+      ...(resolvedGoal !== undefined ? { goal: resolvedGoal } : {}),
+      ...(body.acceptanceCriteria !== undefined
+        ? { acceptanceCriteria: body.acceptanceCriteria }
+        : {}),
+      ...(body.envelopeId !== undefined
+        ? { envelopeId: body.envelopeId !== null ? envelopeId(body.envelopeId) : null }
+        : {}),
+      ...(body.priority !== undefined ? { priority: body.priority } : {}),
+      ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
+      steps: body.steps.map((s) => ({
+        stepKey: s.stepKey,
+        ...(s.stepId !== undefined ? { stepId: stepId(s.stepId) } : {}),
+        ...(s.title !== undefined ? { title: s.title } : {}),
+        ...(s.executionTier !== undefined ? { executionTier: s.executionTier } : {}),
+        ...(s.capabilityRef !== undefined ? { capabilityRef: s.capabilityRef } : {}),
+        ...(s.input !== undefined ? { input: s.input } : {}),
+        ...(s.maxRetries !== undefined ? { maxRetries: s.maxRetries } : {}),
+        ...(s.assignedPrincipalId !== undefined
+          ? {
+              assignedPrincipalId:
+                s.assignedPrincipalId !== null ? principalId(s.assignedPrincipalId) : null,
+            }
+          : {}),
+        ...(s.envelopeId !== undefined
+          ? { envelopeId: s.envelopeId !== null ? envelopeId(s.envelopeId) : null }
+          : {}),
+        ...(s.dependsOnStepKeys !== undefined ? { dependsOnStepKeys: s.dependsOnStepKeys } : {}),
+      })),
+    });
+
+    return await reply.code(execResult.replayed ? 200 : 201).send({
+      ...execResult.result,
+      commandId: execResult.commandId,
+      replayed: execResult.replayed,
+    });
+  });
+
+  // POST /api/tasks/:id/transition
+  app.post('/api/tasks/:id/transition', async (request, reply) => {
+    const auth = await authenticateBearerRequest(pool, request);
+    const params = parseWithZod(UUID_PARAM_SCHEMA, request.params, 'task id param');
+    const body = parseWithZod(TRANSITION_TASK_BODY_SCHEMA, request.body, 'task transition body');
+    const idempotencyKey = resolveIdempotencyKey(body.idempotencyKey, request);
+
+    const execResult = await transitionTask(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      taskId: taskId(params.id),
+      targetStatus: body.targetStatus,
+      expectedVersion: body.expectedVersion,
+      idempotencyKey,
+      ...(body.reason !== undefined ? { reason: body.reason } : {}),
+    });
+
+    return await reply.code(200).send({
+      ...execResult.result,
+      commandId: execResult.commandId,
+      replayed: execResult.replayed,
+    });
+  });
+
+  // POST /api/steps/:id/verify
+  app.post('/api/steps/:id/verify', async (request, reply) => {
+    const auth = await authenticateBearerRequest(pool, request);
+    const params = parseWithZod(UUID_PARAM_SCHEMA, request.params, 'step id param');
+    const body = parseWithZod(VERIFY_STEP_BODY_SCHEMA, request.body, 'step verify body');
+    const idempotencyKey = resolveIdempotencyKey(body.idempotencyKey, request);
+
+    const execResult = await verifyStep(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      stepId: stepId(params.id),
+      verdict: body.verdict,
+      evidenceRef: body.evidenceRef,
+      ...(body.notes !== undefined ? { notes: body.notes } : {}),
+      idempotencyKey,
+    });
+
+    return await reply.code(200).send({
+      ...execResult.result,
+      commandId: execResult.commandId,
+      replayed: execResult.replayed,
+    });
+  });
+
+  // GET /api/approvals/pending
+  app.get('/api/approvals/pending', async (request, reply) => {
+    const auth = await authenticateBearerRequest(pool, request);
+    const query = parseWithZod(LIST_APPROVALS_QUERY_SCHEMA, request.query, 'approvals query');
+
+    const execResult = await listPendingApprovals(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      ...(query.taskId !== undefined ? { taskId: taskId(query.taskId) } : {}),
+      ...(query.includeExpired !== undefined
+        ? { includeExpired: query.includeExpired === 'true' || query.includeExpired === '1' }
+        : {}),
+      ...(query.limit !== undefined ? { limit: query.limit } : {}),
+    });
+
+    return await reply.code(200).send({
+      approvals: execResult.result,
+    });
+  });
+
+  // POST /api/approvals/:id/approve
+  app.post('/api/approvals/:id/approve', async (request, reply) => {
+    const auth = await authenticateBearerRequest(pool, request);
+    const params = parseWithZod(UUID_PARAM_SCHEMA, request.params, 'approval id param');
+    const body = parseWithZod(APPROVE_ACTION_BODY_SCHEMA, request.body, 'approve action body');
+    const idempotencyKey = resolveIdempotencyKey(body.idempotencyKey, request);
+
+    const execResult = await approveAction(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      approvalId: approvalId(params.id),
+      expectedParamsHash: body.expectedParamsHash,
+      idempotencyKey,
+      ...(body.actionIntentId !== undefined
+        ? { actionIntentId: actionId(body.actionIntentId) }
+        : {}),
+      ...(body.remaining !== undefined ? { remaining: body.remaining } : {}),
+      ...(body.expiresAtIso !== undefined ? { expiresAtIso: body.expiresAtIso } : {}),
+      ...(body.expiresInMs !== undefined ? { expiresInMs: body.expiresInMs } : {}),
+      ...(body.reason !== undefined ? { reason: body.reason } : {}),
+    });
+
+    return await reply.code(200).send({
+      ...execResult.result,
+      commandId: execResult.commandId,
+      replayed: execResult.replayed,
+    });
+  });
+
+  // PUT /api/quota
+  app.put('/api/quota', async (request, reply) => {
+    const auth = await authenticateBearerRequest(pool, request);
+    const body = parseWithZod(SET_QUOTA_BODY_SCHEMA, request.body, 'quota update body');
+    const idempotencyKey = resolveIdempotencyKey(body.idempotencyKey, request);
+
+    const execResult = await setQuotaPolicy(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      expectedVersion: body.expectedVersion,
+      maxAgents: body.maxAgents,
+      maxRequests: body.maxRequests,
+      maxQueued: body.maxQueued,
+      maxWaitMs: body.maxWaitMs,
+      ...(body.approvalRef !== undefined ? { approvalRef: body.approvalRef } : {}),
+      idempotencyKey,
+    });
+
+    return await reply.code(200).send({
+      ...execResult.result,
+      commandId: execResult.commandId,
+      replayed: execResult.replayed,
+    });
+  });
+
+  // POST /api/company/stop
+  app.post('/api/company/stop', async (request, reply) => {
+    const auth = await authenticateBearerRequest(pool, request);
+    const body = parseWithZod(STOP_COMPANY_BODY_SCHEMA, request.body ?? {}, 'stop company body');
+    const idempotencyKey = resolveIdempotencyKey(body.idempotencyKey, request);
+
+    const execResult = await stopCompany(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      idempotencyKey,
+      ...(body.reason !== undefined ? { reason: body.reason } : {}),
+    });
+
+    if (notifier !== undefined && !execResult.replayed) {
+      void notifier
+        .notify({
+          eventKind: 'company_stopped',
+          companyId: execResult.result.companyId,
+          title: 'Company Emergency Stop Activated',
+          summary: `Stop epoch ${execResult.result.stopEpoch}: ${execResult.result.reason}`,
+          details: {
+            stopEpoch: execResult.result.stopEpoch,
+            recoveryEpoch: execResult.result.recoveryEpoch,
+            reason: execResult.result.reason,
+            activeLeaseCount: execResult.result.activeLeases.length,
+            inFlightDispatchCount: execResult.result.inFlightDispatchAttempts.length,
+          },
+          occurredAt: new Date().toISOString(),
+        })
+        .catch(() => undefined);
+    }
+
+    return await reply.code(200).send({
+      ...execResult.result,
+      commandId: execResult.commandId,
+      replayed: execResult.replayed,
+    });
+  });
+
+  // POST /api/company/rearm
+  app.post('/api/company/rearm', async (request, reply) => {
+    const auth = await authenticateBearerRequest(pool, request);
+    const body = parseWithZod(REARM_COMPANY_BODY_SCHEMA, request.body, 'rearm company body');
+    const idempotencyKey = resolveIdempotencyKey(body.idempotencyKey, request);
+
+    const execResult = await rearmCompany(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      expectedStopEpoch: body.expectedStopEpoch,
+      approvalRef: body.approvalRef,
+      ...(body.reason !== undefined ? { reason: body.reason } : {}),
+      idempotencyKey,
+    });
+
+    return await reply.code(200).send({
+      ...execResult.result,
+      commandId: execResult.commandId,
+      replayed: execResult.replayed,
+    });
+  });
+
+  // GET /api/events/stream (authorized SSE projection stream; supports ?once=1 for deterministic snapshots)
+  app.get('/api/events/stream', async (request, reply) => {
+    const auth = await authenticateBearerRequest(pool, request);
+    const query = parseWithZod(EVENT_STREAM_QUERY_SCHEMA, request.query, 'event stream query');
+
+    const lastEventIdHeader = request.headers['last-event-id'];
+    const rawAfterSeq =
+      query.afterSeq ??
+      (typeof lastEventIdHeader === 'string' && /^\d+$/.test(lastEventIdHeader.trim())
+        ? lastEventIdHeader.trim()
+        : undefined);
+    const initialAfterSeq = rawAfterSeq !== undefined ? BigInt(rawAfterSeq) : undefined;
+    const limit = query.limit ?? 100;
+    const purpose = query.purpose ?? 'sse.stream';
+    const scopeRef = query.scopeRef ?? '*';
+    const once = query.once === '1' || query.once === 'true';
+    const pollIntervalMs = query.pollIntervalMs ?? 500;
+
+    const subExec = await configureEventSubscription(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      purpose,
+      scopeRef,
+    });
+    const sub = subExec.result;
+
+    const initialBatch = await readEvents(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      subscriptionId: sub.subscriptionId,
+      generation: sub.generation,
+      ...(initialAfterSeq !== undefined ? { afterSeq: initialAfterSeq } : {}),
+      limit,
+    });
+
+    let cursor = initialAfterSeq ?? BigInt(sub.ackedSeq);
+
+    reply.hijack();
+
+    let closed = false;
+    let polling = false;
+    let timer: ReturnType<typeof setInterval> | null = null;
+
+    const cleanup = (): void => {
+      if (closed) {
+        return;
+      }
+      closed = true;
+      activeStreamClosers.delete(cleanup);
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+      if (!reply.raw.destroyed && !reply.raw.writableEnded) {
+        try {
+          reply.raw.end();
+        } catch {
+          // ignore write-after-end / destroyed socket errors during teardown
+        }
+      }
+    };
+
+    const isSocketClosed = (): boolean =>
+      closed || request.raw.destroyed || reply.raw.destroyed || reply.raw.writableEnded;
+
+    const safeWrite = (chunk: string): boolean => {
+      if (isSocketClosed()) {
+        cleanup();
+        return false;
+      }
+      try {
+        reply.raw.write(chunk);
+        return true;
+      } catch {
+        cleanup();
+        return false;
+      }
+    };
+
+    activeStreamClosers.add(cleanup);
+    request.raw.on('close', cleanup);
+    request.raw.on('error', cleanup);
+    reply.raw.on('close', cleanup);
+    reply.raw.on('error', cleanup);
+
+    if (isSocketClosed()) {
+      cleanup();
+      return reply;
+    }
+
+    try {
+      reply.raw.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache, no-transform',
+        connection: 'keep-alive',
+        'x-accel-buffering': 'no',
+      });
+    } catch {
+      cleanup();
+      return reply;
+    }
+
+    if (initialBatch.result.events.length === 0) {
+      if (!safeWrite(`: latestVisibleSeq=${initialBatch.result.latestVisibleSeq}\n\n`)) {
+        return reply;
+      }
+    } else {
+      for (const ev of initialBatch.result.events) {
+        if (!safeWrite(formatSseFrame(ev))) {
+          return reply;
+        }
+        const seq = BigInt(ev.streamSequence);
+        if (seq > cursor) {
+          cursor = seq;
+        }
+      }
+    }
+
+    if (once || isSocketClosed()) {
+      cleanup();
+      return reply;
+    }
+
+    timer = setInterval(() => {
+      if (closed || polling) {
+        return;
+      }
+      if (isSocketClosed()) {
+        cleanup();
+        return;
+      }
+      polling = true;
+      void (async () => {
+        try {
+          const nextBatch = await readEvents(bus, {
+            companyId: auth.companyId,
+            actorPrincipalId: auth.principalId,
+            subscriptionId: sub.subscriptionId,
+            generation: sub.generation,
+            afterSeq: cursor,
+            limit,
+          });
+          if (isSocketClosed()) {
+            cleanup();
+            return;
+          }
+          if (nextBatch.result.events.length === 0) {
+            safeWrite(': keepalive\n\n');
+            return;
+          }
+          for (const ev of nextBatch.result.events) {
+            if (!safeWrite(formatSseFrame(ev))) {
+              return;
+            }
+            const seq = BigInt(ev.streamSequence);
+            if (seq > cursor) {
+              cursor = seq;
+            }
+          }
+        } catch (err: unknown) {
+          if (!isSocketClosed()) {
+            const msg = err instanceof Error ? err.message : 'Stream read error';
+            safeWrite(`event: error\ndata: ${JSON.stringify({ message: msg })}\n\n`);
+          }
+          cleanup();
+        } finally {
+          polling = false;
+        }
+      })();
+    }, pollIntervalMs);
+    timer.unref();
+
+    return reply;
+  });
+
+  // Static SPA serving for built Founder Console bundle (when present)
+  let realDistRoot: string | null = null;
+  let indexHtmlPath: string | null = null;
+  if (consoleDistDir !== undefined && existsSync(consoleDistDir)) {
+    try {
+      const distLstat = lstatSync(consoleDistDir);
+      if (!distLstat.isSymbolicLink() && distLstat.isDirectory()) {
+        const candidateRoot = realpathSync(consoleDistDir);
+        const candidateIndex = resolve(candidateRoot, 'index.html');
+        if (existsSync(candidateIndex)) {
+          const indexLstat = lstatSync(candidateIndex);
+          if (!indexLstat.isSymbolicLink()) {
+            const realIndex = realpathSync(candidateIndex);
+            const idxRel = relative(candidateRoot, realIndex);
+            if (
+              idxRel.length > 0 &&
+              !idxRel.startsWith('..') &&
+              !isAbsolute(idxRel) &&
+              statSync(realIndex).isFile()
+            ) {
+              realDistRoot = candidateRoot;
+              indexHtmlPath = realIndex;
+            }
+          }
+        }
+      }
+    } catch {
+      realDistRoot = null;
+      indexHtmlPath = null;
+    }
+  }
+
+  app.setNotFoundHandler(async (request, reply) => {
+    const rawTarget = request.raw.url ?? request.url;
+    const rawPath = (rawTarget.split('?')[0] ?? '/').trim();
+    if (rawPath.startsWith('/api/') || rawPath === '/api') {
+      return await reply.code(404).send({
+        error: {
+          code: 'NOT_FOUND_OR_FORBIDDEN',
+          message: 'API route not found',
+        },
+      });
+    }
+
+    const cleanPathname = extractCleanRawPathname(rawTarget);
+    if (cleanPathname === null) {
+      return await reply.code(400).send({
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: 'Invalid request path',
+        },
+      });
+    }
+
+    const normalizedApiPath = cleanPathname.replace(/\/+/g, '/');
+    if (normalizedApiPath === '/api' || normalizedApiPath.startsWith('/api/')) {
+      return await reply.code(404).send({
+        error: {
+          code: 'NOT_FOUND_OR_FORBIDDEN',
+          message: 'API route not found',
+        },
+      });
+    }
+
+    if (realDistRoot === null || indexHtmlPath === null || request.method !== 'GET') {
+      return await reply.code(404).send({
+        error: {
+          code: 'NOT_FOUND_OR_FORBIDDEN',
+          message: 'Not found',
+        },
+      });
+    }
+
+    if (cleanPathname === '/' || cleanPathname === '/index.html') {
+      return await sendStaticFile(reply, indexHtmlPath, 'no-cache');
+    }
+
+    const assetFile = await resolveContainedStaticFile(realDistRoot, cleanPathname);
+    if (assetFile !== null) {
+      const cacheControl = cleanPathname.startsWith('/assets/')
+        ? 'public, max-age=31536000, immutable'
+        : 'no-cache';
+      return await sendStaticFile(reply, assetFile, cacheControl);
+    }
+
+    if (cleanPathname.startsWith('/assets/') || extname(cleanPathname).length > 0) {
+      return await reply.code(404).send({
+        error: {
+          code: 'NOT_FOUND_OR_FORBIDDEN',
+          message: 'Asset not found',
+        },
+      });
+    }
+
+    // SPA client-side route fallback
+    return await sendStaticFile(reply, indexHtmlPath, 'no-cache');
+  });
+}

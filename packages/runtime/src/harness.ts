@@ -1,0 +1,1643 @@
+import { createHash, randomUUID } from 'node:crypto';
+import type {
+  ActionIntentStatus,
+  RequestTicketState,
+  RunStatus,
+  StepStatus,
+  TaskStatus,
+} from '@opc/domain';
+import type {
+  LocalArtifactStore,
+  McpGatewayPort,
+  McpToolCallResult,
+  ModelGatewayPort,
+  ModelMessage,
+  ModelTokenUsage,
+} from '@opc/gateway';
+import {
+  OpcError,
+  canonicalizeJson,
+  microUsd,
+  nonNegativeMicroUsd,
+  type ActionId,
+  type ApprovalId,
+  type CompanyId,
+  type LeaseId,
+  type MicroUsd,
+  type PrincipalId,
+  type RunId,
+  type StepId,
+  type TaskId,
+  type TicketId,
+} from '@opc/shared';
+import { z } from 'zod';
+import {
+  assembleEightLayerContext,
+  type EpisodicHistoryEntry,
+} from './context-assembler.js';
+import {
+  LoopDetector,
+  buildCanonicalActionSignature,
+  type LoopDetectorState,
+  type LoopReason,
+} from './loop-detector.js';
+import {
+  selectStaticExecutionProfile,
+  type DataSensitivity,
+  type ExecutionProfileCandidate,
+  type ExecutionTier,
+} from './profile-router.js';
+import {
+  formatStructuredRepairPrompt,
+  parseStructuredWithRepair,
+} from './structured-output.js';
+
+export interface KernelStepCheckpointView {
+  readonly checkpointId: string;
+  readonly taskId: TaskId;
+  readonly stepId: StepId;
+  readonly runId: RunId;
+  readonly leaseId: LeaseId;
+  readonly seqNo: string;
+  readonly payload: Record<string, unknown>;
+  readonly artifactId: string | null;
+  readonly createdAt: string;
+}
+
+export interface KernelClaimStepInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly stepId: StepId;
+  readonly idempotencyKey: string;
+  readonly leaseTtlMs?: number;
+}
+
+export interface KernelClaimStepResult {
+  readonly companyId: CompanyId;
+  readonly taskId: TaskId;
+  readonly stepId: StepId;
+  readonly runId: RunId;
+  readonly leaseId: LeaseId;
+  readonly anchorId: string;
+  readonly anchorSequence: string;
+  readonly fencingEpoch: number;
+  readonly stopEpoch: number;
+  readonly recoveryEpoch: number;
+  readonly attemptNo: number;
+  readonly stepStatus: StepStatus;
+  readonly runStatus: RunStatus;
+  readonly expiresAt: string;
+  readonly executionTier: ExecutionTier;
+  readonly capabilityRef: string | null;
+  readonly stepInput: Record<string, unknown>;
+  readonly latestCheckpoint: KernelStepCheckpointView | null;
+}
+
+export interface KernelLoadCheckpointInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly stepId: StepId;
+  readonly runId?: RunId;
+}
+
+export interface KernelSaveCheckpointInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly taskId?: TaskId;
+  readonly stepId: StepId;
+  readonly runId: RunId;
+  readonly leaseId: LeaseId;
+  readonly fencingEpoch: number;
+  readonly idempotencyKey: string;
+  readonly payload: Record<string, unknown>;
+  readonly artifactId?: string | null;
+}
+
+export interface KernelSaveCheckpointResult {
+  readonly checkpointId: string;
+  readonly seqNo: string;
+  readonly artifactId: string | null;
+  readonly createdAt: string;
+}
+
+export interface KernelHeartbeatInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly taskId?: TaskId;
+  readonly stepId: StepId;
+  readonly runId: RunId;
+  readonly leaseId: LeaseId;
+  readonly fencingEpoch: number;
+  readonly idempotencyKey: string;
+  readonly leaseTtlMs?: number;
+}
+
+export interface KernelHeartbeatResult {
+  readonly expiresAt: string;
+  readonly lastHeartbeatAt: string;
+}
+
+export interface KernelRegisterWaitInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly taskId?: TaskId;
+  readonly stepId: StepId;
+  readonly runId: RunId;
+  readonly leaseId: LeaseId;
+  readonly fencingEpoch: number;
+  readonly idempotencyKey: string;
+  readonly anchorId: string;
+  readonly anchorSequence: string;
+  readonly waitKind: 'EVENT' | 'TIMER';
+  readonly matchEventType?: string;
+  readonly matchCorrelationKey?: string | null;
+  readonly deadlineMs?: number;
+  readonly deadlineAtIso?: string;
+  readonly checkpointPayload?: Record<string, unknown>;
+  readonly checkpointArtifactId?: string | null;
+}
+
+export interface KernelRegisterWaitResult {
+  readonly waitId: string;
+  readonly waitState: 'PENDING' | 'CONSUMED' | 'EXPIRED' | 'CANCELLED';
+  readonly stepStatus: StepStatus;
+  readonly runStatus: RunStatus;
+  readonly wokenImmediately: boolean;
+  readonly matchedEventId: string | null;
+  readonly checkpointId: string | null;
+}
+
+export interface KernelSubmitStepResultInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly taskId?: TaskId;
+  readonly stepId: StepId;
+  readonly runId: RunId;
+  readonly leaseId: LeaseId;
+  readonly fencingEpoch: number;
+  readonly idempotencyKey: string;
+  readonly output?: Record<string, unknown>;
+  readonly artifactId?: string | null;
+}
+
+export interface KernelSubmitStepResultOutput {
+  readonly stepResultId: string;
+  readonly verdict: 'PENDING';
+  readonly stepStatus: StepStatus;
+  readonly taskStatus: TaskStatus;
+  readonly artifactId: string | null;
+}
+
+export interface KernelRequestGatewaySlotInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly idempotencyKey: string;
+  readonly taskId?: TaskId | null;
+  readonly stepId?: StepId | null;
+  readonly runId?: RunId | null;
+  readonly leaseId?: LeaseId | null;
+  readonly providerAccountId?: string | null;
+  readonly deploymentRef?: string | null;
+  readonly requestKind: string;
+  readonly requestKey: string;
+  readonly payload?: unknown;
+  readonly requestedTokens?: number | bigint | string;
+  readonly priority?: number;
+  readonly requestTimeoutMs?: number;
+  readonly dispatchTtlMs?: number;
+}
+
+export interface KernelRequestGatewaySlotResult {
+  readonly ticketId: TicketId;
+  readonly state: RequestTicketState;
+  readonly queueSeq: string;
+  readonly expiresAtIso: string;
+  readonly admittedAtIso: string | null;
+  readonly dispatchExpiresAtIso: string | null;
+}
+
+export interface KernelMarkTicketHandoffInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly idempotencyKey: string;
+  readonly ticketId: TicketId;
+  readonly expectedStopEpoch?: number;
+  readonly leaseId?: LeaseId;
+  readonly fencingEpoch?: number;
+}
+
+export interface KernelMarkTicketHandoffResult {
+  readonly ticketId: TicketId;
+  readonly state: RequestTicketState;
+}
+
+export interface KernelReleaseOrObserveTicketInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId?: PrincipalId;
+  readonly idempotencyKey: string;
+  readonly ticketId: TicketId;
+  readonly outcome: 'RELEASED' | 'UNKNOWN';
+  readonly evidenceRef?: string | null;
+}
+
+export interface KernelReleaseOrObserveTicketResult {
+  readonly ticketId: TicketId;
+  readonly state: RequestTicketState;
+}
+
+export interface KernelPrepareActionInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly idempotencyKey: string;
+  readonly taskId: TaskId;
+  readonly stepId: StepId;
+  readonly runId: RunId;
+  readonly capabilityRef: string;
+  readonly businessKey: string;
+  readonly targetRef?: string;
+  readonly params: Record<string, unknown>;
+  readonly reservationId?: string | null;
+  readonly estimatedCostMicroUsd?: MicroUsd;
+  readonly requiresApproval?: boolean;
+}
+
+export interface KernelPrepareActionResult {
+  readonly actionIntentId: ActionId;
+  readonly status: ActionIntentStatus;
+  readonly paramsHash: string;
+  readonly requiresApproval: boolean;
+  readonly approvalId: ApprovalId | null;
+  readonly approvalExpiresAt: string | null;
+}
+
+export interface KernelRegisterArtifactInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly idempotencyKey: string;
+  readonly taskId: TaskId;
+  readonly stepId?: StepId | null;
+  readonly runId?: RunId | null;
+  readonly leaseId?: LeaseId | null;
+  readonly fencingEpoch?: number;
+  readonly logicalId: string;
+  readonly contentHash: string;
+  readonly storageRef: string;
+  readonly byteLength: bigint | number | string;
+  readonly mediaType?: string;
+}
+
+export interface KernelRegisterArtifactResult {
+  readonly artifactId: string;
+  readonly version: number;
+  readonly contentHash: string;
+  readonly storageRef: string;
+  readonly byteLength: string;
+}
+
+/**
+ * Narrow hexagonal port decoupling `@opc/runtime` from `@opc/kernel` and PostgreSQL.
+ */
+export interface RuntimeKernelPort {
+  claimStep(input: KernelClaimStepInput): Promise<KernelClaimStepResult>;
+  loadLatestCheckpoint(input: KernelLoadCheckpointInput): Promise<KernelStepCheckpointView | null>;
+  saveCheckpoint(input: KernelSaveCheckpointInput): Promise<KernelSaveCheckpointResult>;
+  registerWait(input: KernelRegisterWaitInput): Promise<KernelRegisterWaitResult>;
+  submitStepResult(input: KernelSubmitStepResultInput): Promise<KernelSubmitStepResultOutput>;
+  requestGatewaySlot(input: KernelRequestGatewaySlotInput): Promise<KernelRequestGatewaySlotResult>;
+  markTicketHandoff(input: KernelMarkTicketHandoffInput): Promise<KernelMarkTicketHandoffResult>;
+  releaseOrObserveTicket(
+    input: KernelReleaseOrObserveTicketInput,
+  ): Promise<KernelReleaseOrObserveTicketResult>;
+  prepareAction(input: KernelPrepareActionInput): Promise<KernelPrepareActionResult>;
+  registerArtifact(input: KernelRegisterArtifactInput): Promise<KernelRegisterArtifactResult>;
+  heartbeat(input: KernelHeartbeatInput): Promise<KernelHeartbeatResult>;
+}
+
+/**
+ * Strict discriminated union schema enforced for T1–T5 model decisions.
+ */
+export const ModelDecisionSchema = z.discriminatedUnion('type', [
+  z
+    .object({
+      type: z.literal('call_tool'),
+      toolName: z.string().min(1),
+      args: z.record(z.unknown()).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('prepare_action'),
+      capabilityRef: z.string().min(1),
+      businessKey: z.string().min(1),
+      targetRef: z.string().min(1).optional(),
+      params: z.record(z.unknown()).optional(),
+      requiresApproval: z.boolean().optional(),
+      estimatedCostMicroUsd: z
+        .union([z.string().regex(/^\d+$/), z.number().int().nonnegative()])
+        .optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('complete'),
+      outputText: z.string(),
+      summary: z.string().min(1),
+    })
+    .strict(),
+]);
+
+export type ModelDecision = z.infer<typeof ModelDecisionSchema>;
+
+/**
+ * Recorded action metadata stored inside checkpoints to prevent duplicate execution across crashes.
+ */
+export interface RecordedCheckpointAction {
+  readonly actionIntentId: ActionId;
+  readonly approvalId: ApprovalId | null;
+  readonly status: ActionIntentStatus;
+  readonly requiresApproval: boolean;
+  readonly paramsHash?: string;
+  readonly requestParamsHash?: string;
+}
+
+/**
+ * Recorded deterministic artifact metadata stored inside checkpoints before `submitStepResult`.
+ */
+export interface RecordedCheckpointArtifact {
+  readonly artifactId: string;
+  readonly storageRef: string;
+  readonly contentHash: string;
+  readonly byteLength: number;
+}
+
+/**
+ * Serializable step execution state persisted inside `opc.checkpoint.payload_json`.
+ */
+export interface HarnessCheckpointState {
+  readonly schemaVersion: 1;
+  readonly iteration: number;
+  readonly workingState: Record<string, unknown>;
+  readonly evidenceRefs: string[];
+  readonly episodicHistory: EpisodicHistoryEntry[];
+  readonly completedActionKeys: Record<string, RecordedCheckpointAction>;
+  readonly loopDetectorState: LoopDetectorState;
+  readonly totalModelCostMicroUsd: string;
+  readonly totalToolCostMicroUsd: string;
+  readonly modelCalls: number;
+  readonly pendingQuotaTicketId: TicketId | null;
+  readonly submittedArtifact: RecordedCheckpointArtifact | null;
+  readonly checkpointSeq: number;
+  readonly slotSeq: number;
+  readonly heartbeatSeq: number;
+}
+
+/**
+ * Dependencies injected into `AgentHarness`.
+ */
+export interface AgentHarnessOptions {
+  readonly kernel: RuntimeKernelPort;
+  readonly modelGateway: ModelGatewayPort;
+  readonly mcpGateway: McpGatewayPort;
+  readonly artifactStore: LocalArtifactStore;
+}
+
+/**
+ * Per-step execution inputs for `AgentHarness.executeStep`.
+ */
+export interface HarnessExecuteStepInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly reconcilerPrincipalId?: PrincipalId;
+  readonly stepId: StepId;
+  readonly claimIdempotencyKey?: string;
+  readonly leaseTtlMs?: number;
+  readonly providerAccountId?: string | null;
+  readonly constitutionPolicy: string;
+  readonly goalAcceptance: string;
+  readonly taskContract: string;
+  readonly scratch?: string;
+  readonly profileCandidates: readonly ExecutionProfileCandidate[];
+  readonly allowedDataRegions: readonly string[];
+  readonly requiredCapabilities?: readonly string[];
+  readonly dataSensitivity: DataSensitivity;
+  readonly minQualityScore: number;
+  readonly maxLatencyMs?: number;
+  readonly remainingBudgetMicroUsd: MicroUsd;
+  readonly maxContextTokens?: number;
+  readonly outputReserveTokens?: number;
+  readonly maxIterations?: number;
+  readonly maxRepairRetries?: number;
+  readonly loopDetectorOptions?: {
+    readonly maxIdenticalConsecutive?: number;
+    readonly minAlternatingCycles?: number;
+  };
+  readonly artifactLogicalId?: string;
+  readonly signal?: AbortSignal;
+}
+
+/**
+ * Discriminated step outcome returned by `AgentHarness.executeStep`.
+ */
+export type HarnessExecutionResult =
+  | {
+      readonly status: 'SUBMITTED_FOR_VERIFICATION';
+      readonly taskId: TaskId;
+      readonly stepId: StepId;
+      readonly runId: RunId;
+      readonly leaseId: LeaseId;
+      readonly artifactId: string;
+      readonly storageRef: string;
+      readonly contentHash: string;
+      readonly stepResultId: string;
+      readonly totalModelCostMicroUsd: MicroUsd;
+      readonly totalToolCostMicroUsd: MicroUsd;
+      readonly modelCalls: number;
+      readonly iterationsExecuted: number;
+    }
+  | {
+      readonly status: 'WAITING_QUOTA';
+      readonly taskId: TaskId;
+      readonly stepId: StepId;
+      readonly runId: RunId;
+      readonly leaseId: LeaseId;
+      readonly ticketId: TicketId;
+      readonly waitId: string;
+      readonly checkpointId: string;
+      readonly totalModelCostMicroUsd: MicroUsd;
+      readonly totalToolCostMicroUsd: MicroUsd;
+      readonly modelCalls: number;
+    }
+  | {
+      readonly status: 'WAITING_APPROVAL';
+      readonly taskId: TaskId;
+      readonly stepId: StepId;
+      readonly runId: RunId;
+      readonly leaseId: LeaseId;
+      readonly actionIntentId: ActionId;
+      readonly approvalId: ApprovalId | null;
+      readonly waitId: string;
+      readonly checkpointId: string;
+      readonly totalModelCostMicroUsd: MicroUsd;
+      readonly totalToolCostMicroUsd: MicroUsd;
+      readonly modelCalls: number;
+    }
+  | {
+      readonly status: 'HALTED_LOOP';
+      readonly taskId: TaskId;
+      readonly stepId: StepId;
+      readonly runId: RunId;
+      readonly leaseId: LeaseId;
+      readonly reason: LoopReason;
+      readonly signature: string;
+      readonly checkpointId: string;
+      readonly totalModelCostMicroUsd: MicroUsd;
+      readonly totalToolCostMicroUsd: MicroUsd;
+      readonly modelCalls: number;
+    }
+  | {
+      readonly status: 'HALTED_MAX_ITERATIONS';
+      readonly taskId: TaskId;
+      readonly stepId: StepId;
+      readonly runId: RunId;
+      readonly leaseId: LeaseId;
+      readonly checkpointId: string;
+      readonly maxIterations: number;
+      readonly totalModelCostMicroUsd: MicroUsd;
+      readonly totalToolCostMicroUsd: MicroUsd;
+      readonly modelCalls: number;
+    }
+  | {
+      readonly status: 'ABORTED';
+      readonly taskId: TaskId;
+      readonly stepId: StepId;
+      readonly runId: RunId;
+      readonly leaseId: LeaseId;
+      readonly checkpointId: string;
+      readonly totalModelCostMicroUsd: MicroUsd;
+      readonly totalToolCostMicroUsd: MicroUsd;
+      readonly modelCalls: number;
+    };
+
+interface MutableLoopContext {
+  readonly input: HarnessExecuteStepInput;
+  readonly claim: KernelClaimStepResult;
+  readonly loopDetector: LoopDetector;
+  readonly modelId: string;
+  readonly outputReserveTokens: number;
+  readonly supportsJsonMode: boolean;
+  iteration: number;
+  workingState: Record<string, unknown>;
+  evidenceRefs: string[];
+  episodicHistory: EpisodicHistoryEntry[];
+  completedActionKeys: Record<string, RecordedCheckpointAction>;
+  modelCalls: number;
+  totalModelCost: bigint;
+  totalToolCost: bigint;
+  pendingQuotaTicketId: TicketId | null;
+  submittedArtifact: RecordedCheckpointArtifact | null;
+  checkpointSeq: number;
+  slotSeq: number;
+  heartbeatSeq: number;
+}
+
+type QuotaInvokeOutcome =
+  | { readonly kind: 'queued'; readonly ticketId: TicketId }
+  | { readonly kind: 'aborted' }
+  | { readonly kind: 'ok'; readonly text: string };
+
+const DEFAULT_MAX_ITERATIONS = 8;
+const DEFAULT_MAX_REPAIR_RETRIES = 2;
+const DEFAULT_OUTPUT_RESERVE_TOKENS = 1024;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === 'AbortError';
+}
+
+function parseMicroUsdField(raw: unknown): bigint {
+  if (typeof raw === 'string' && /^\d+$/.test(raw)) {
+    return BigInt(raw);
+  }
+  return 0n;
+}
+
+function parseOptionalMicroUsd(raw: string | number | undefined): MicroUsd | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  return nonNegativeMicroUsd(BigInt(raw));
+}
+
+function parseNonNegativeInt(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 && Number.isSafeInteger(raw)) {
+    return raw;
+  }
+  if (typeof raw === 'string' && /^\d+$/.test(raw)) {
+    const parsed = Number(raw);
+    if (Number.isSafeInteger(parsed) && parsed >= 0) {
+      return parsed;
+    }
+  }
+  return 0;
+}
+
+function createInitialCheckpointState(
+  loopDetector: LoopDetector,
+  stepInput: Record<string, unknown>,
+  loadedDbSeqNo = 0,
+): HarnessCheckpointState {
+  return {
+    schemaVersion: 1,
+    iteration: 0,
+    workingState: { stepInput },
+    evidenceRefs: [],
+    episodicHistory: [],
+    completedActionKeys: {},
+    loopDetectorState: loopDetector.exportState(),
+    totalModelCostMicroUsd: '0',
+    totalToolCostMicroUsd: '0',
+    modelCalls: 0,
+    pendingQuotaTicketId: null,
+    submittedArtifact: null,
+    checkpointSeq: loadedDbSeqNo,
+    slotSeq: 0,
+    heartbeatSeq: 0,
+  };
+}
+
+function restoreCheckpointState(
+  loadedCheckpoint: KernelStepCheckpointView | null,
+  loopDetector: LoopDetector,
+  stepInput: Record<string, unknown>,
+): HarnessCheckpointState {
+  const loadedDbSeqNo = parseNonNegativeInt(loadedCheckpoint?.seqNo);
+  const rawPayload = loadedCheckpoint?.payload ?? null;
+  if (rawPayload === null || rawPayload['schemaVersion'] !== 1) {
+    return createInitialCheckpointState(loopDetector, stepInput, loadedDbSeqNo);
+  }
+
+  const rawLoopState = rawPayload['loopDetectorState'];
+  if (isRecord(rawLoopState)) {
+    loopDetector.restoreState(rawLoopState as unknown as LoopDetectorState);
+  }
+
+  const rawHistory = Array.isArray(rawPayload['episodicHistory'])
+    ? (rawPayload['episodicHistory'] as EpisodicHistoryEntry[]).map((entry) => ({
+        role: entry.role,
+        content: String(entry.content),
+        ...(entry.name !== undefined ? { name: entry.name } : {}),
+        ...(entry.toolCallId !== undefined ? { toolCallId: entry.toolCallId } : {}),
+      }))
+    : [];
+
+  const rawEvidence = Array.isArray(rawPayload['evidenceRefs'])
+    ? rawPayload['evidenceRefs'].filter((v): v is string => typeof v === 'string')
+    : [];
+
+  const rawWorkingState = isRecord(rawPayload['workingState'])
+    ? structuredClone(rawPayload['workingState'])
+    : { stepInput };
+
+  const rawCompletedActions = isRecord(rawPayload['completedActionKeys'])
+    ? (structuredClone(rawPayload['completedActionKeys']) as Record<
+        string,
+        RecordedCheckpointAction
+      >)
+    : {};
+
+  const rawSubmitted = isRecord(rawPayload['submittedArtifact'])
+    ? (structuredClone(rawPayload['submittedArtifact']) as unknown as RecordedCheckpointArtifact)
+    : null;
+
+  const iteration =
+    typeof rawPayload['iteration'] === 'number' &&
+    Number.isInteger(rawPayload['iteration']) &&
+    rawPayload['iteration'] >= 0
+      ? rawPayload['iteration']
+      : 0;
+
+  const modelCalls =
+    typeof rawPayload['modelCalls'] === 'number' &&
+    Number.isInteger(rawPayload['modelCalls']) &&
+    rawPayload['modelCalls'] >= 0
+      ? rawPayload['modelCalls']
+      : 0;
+
+  const pendingQuotaTicketId =
+    typeof rawPayload['pendingQuotaTicketId'] === 'string'
+      ? (rawPayload['pendingQuotaTicketId'] as TicketId)
+      : null;
+
+  return {
+    schemaVersion: 1,
+    iteration,
+    workingState: rawWorkingState,
+    evidenceRefs: rawEvidence,
+    episodicHistory: rawHistory,
+    completedActionKeys: rawCompletedActions,
+    loopDetectorState: loopDetector.exportState(),
+    totalModelCostMicroUsd: parseMicroUsdField(rawPayload['totalModelCostMicroUsd']).toString(),
+    totalToolCostMicroUsd: parseMicroUsdField(rawPayload['totalToolCostMicroUsd']).toString(),
+    modelCalls,
+    pendingQuotaTicketId,
+    submittedArtifact: rawSubmitted,
+    checkpointSeq: Math.max(loadedDbSeqNo, parseNonNegativeInt(rawPayload['checkpointSeq'])),
+    slotSeq: parseNonNegativeInt(rawPayload['slotSeq']),
+    heartbeatSeq: parseNonNegativeInt(rawPayload['heartbeatSeq']),
+  };
+}
+
+function resolveT0ToolRequest(claim: KernelClaimStepResult): {
+  readonly toolName: string;
+  readonly toolArgs: Readonly<Record<string, unknown>>;
+} {
+  const stepToolName = claim.stepInput['toolName'];
+  const toolName =
+    claim.capabilityRef !== null && claim.capabilityRef.trim().length > 0
+      ? claim.capabilityRef.trim()
+      : typeof stepToolName === 'string' && stepToolName.trim().length > 0
+        ? stepToolName.trim()
+        : null;
+
+  if (toolName === null) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      'T0 step requires capabilityRef or stepInput.toolName',
+      { stepId: claim.stepId },
+    );
+  }
+
+  const nestedArgs = claim.stepInput['arguments'];
+  if (isRecord(nestedArgs)) {
+    return { toolName, toolArgs: nestedArgs };
+  }
+  const { toolName: _ignoredToolName, ...restArgs } = claim.stepInput;
+  return { toolName, toolArgs: restArgs };
+}
+
+function computePrepareActionParamsHash(
+  decision: Extract<ModelDecision, { readonly type: 'prepare_action' }>,
+): string {
+  const rawParams = decision.params ?? {};
+  const normalizedParams: Record<string, unknown> =
+    decision.targetRef !== undefined && rawParams['targetRef'] === undefined
+      ? { ...rawParams, targetRef: decision.targetRef }
+      : rawParams;
+  return createHash('sha256').update(canonicalizeJson(normalizedParams), 'utf8').digest('hex');
+}
+
+/**
+ * Trustworthy step execution harness bridging `@opc/gateway` ports and `@opc/kernel` via `RuntimeKernelPort`.
+ * Enforces T0 zero-LLM determinism, 8-layer context assembly, bounded repair, loop detection,
+ * gateway concurrency tickets, durable waits, and checkpoint crash recovery.
+ */
+export class AgentHarness {
+  readonly #kernel: RuntimeKernelPort;
+  readonly #modelGateway: ModelGatewayPort;
+  readonly #mcpGateway: McpGatewayPort;
+  readonly #artifactStore: LocalArtifactStore;
+
+  constructor(deps: AgentHarnessOptions) {
+    this.#kernel = deps.kernel;
+    this.#modelGateway = deps.modelGateway;
+    this.#mcpGateway = deps.mcpGateway;
+    this.#artifactStore = deps.artifactStore;
+  }
+
+  async executeStep(input: HarnessExecuteStepInput): Promise<HarnessExecutionResult> {
+    const claimIdempotencyKey =
+      input.claimIdempotencyKey ?? `claim:${input.stepId}:${randomUUID()}`;
+    const claim = await this.#kernel.claimStep({
+      companyId: input.companyId,
+      actorPrincipalId: input.actorPrincipalId,
+      stepId: input.stepId,
+      idempotencyKey: claimIdempotencyKey,
+      ...(input.leaseTtlMs !== undefined ? { leaseTtlMs: input.leaseTtlMs } : {}),
+    });
+
+    const loadedCheckpoint =
+      (await this.#kernel.loadLatestCheckpoint({
+        companyId: input.companyId,
+        actorPrincipalId: input.actorPrincipalId,
+        stepId: claim.stepId,
+        runId: claim.runId,
+      })) ?? claim.latestCheckpoint;
+
+    const loopDetector = new LoopDetector(input.loopDetectorOptions);
+    const checkpointState = restoreCheckpointState(
+      loadedCheckpoint,
+      loopDetector,
+      claim.stepInput,
+    );
+
+    const profileSelection = selectStaticExecutionProfile({
+      requiredTier: claim.executionTier,
+      candidates: input.profileCandidates,
+      allowedDataRegions: input.allowedDataRegions,
+      ...(input.requiredCapabilities !== undefined
+        ? { requiredCapabilities: input.requiredCapabilities }
+        : {}),
+      dataSensitivity: input.dataSensitivity,
+      minQualityScore: input.minQualityScore,
+      ...(input.maxLatencyMs !== undefined ? { maxLatencyMs: input.maxLatencyMs } : {}),
+      remainingBudgetMicroUsd: input.remainingBudgetMicroUsd,
+    });
+
+    if (claim.executionTier === 'T0') {
+      return await this.#executeT0Step(input, claim, checkpointState);
+    }
+
+    return await this.#executeModelLoopStep(
+      input,
+      claim,
+      checkpointState,
+      loopDetector,
+      profileSelection.profile.modelId!,
+    );
+  }
+
+  async #executeT0Step(
+    input: HarnessExecuteStepInput,
+    claim: KernelClaimStepResult,
+    checkpointState: HarnessCheckpointState,
+  ): Promise<HarnessExecutionResult> {
+    const { toolName, toolArgs } = resolveT0ToolRequest(claim);
+    const logicalId = input.artifactLogicalId ?? `step-${claim.stepId}-output`;
+    let totalToolCost = BigInt(checkpointState.totalToolCostMicroUsd);
+    const totalModelCost = BigInt(checkpointState.totalModelCostMicroUsd);
+
+    let artifactInfo = checkpointState.submittedArtifact;
+    let toolOutputRecord: Record<string, unknown> = isRecord(
+      checkpointState.workingState['t0Output'],
+    )
+      ? checkpointState.workingState['t0Output']
+      : {};
+
+    if (artifactInfo === null) {
+      const toolResult = await this.#mcpGateway.callTool(
+        {
+          callId: `t0:${claim.stepId}:${claim.runId}:${claim.fencingEpoch}`,
+          toolName,
+          arguments: toolArgs,
+          idempotencyKey: `mcp:${claim.stepId}:${claim.runId}:${claim.fencingEpoch}`,
+        },
+        input.signal,
+      );
+
+      if (toolResult.isError) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          `Deterministic T0 tool "${toolName}" returned an error`,
+          { stepId: claim.stepId, toolName, output: toolResult.output },
+        );
+      }
+
+      if (toolResult.costMicroUsd !== undefined) {
+        totalToolCost += toolResult.costMicroUsd;
+      }
+
+      toolOutputRecord = { ...toolResult.output };
+      const serializedBytes = canonicalizeJson(toolResult.output);
+      const stored = await this.#artifactStore.writeContent({
+        companyId: input.companyId,
+        logicalId,
+        bytes: serializedBytes,
+      });
+
+      const registered = await this.#kernel.registerArtifact({
+        companyId: input.companyId,
+        actorPrincipalId: input.actorPrincipalId,
+        idempotencyKey: `art:${claim.stepId}:${claim.runId}:${claim.fencingEpoch}:${logicalId}`,
+        taskId: claim.taskId,
+        stepId: claim.stepId,
+        runId: claim.runId,
+        leaseId: claim.leaseId,
+        fencingEpoch: claim.fencingEpoch,
+        logicalId,
+        contentHash: stored.contentHash,
+        storageRef: stored.storageRef,
+        byteLength: stored.byteLength,
+        mediaType: 'application/json',
+      });
+
+      artifactInfo = {
+        artifactId: registered.artifactId,
+        storageRef: stored.storageRef,
+        contentHash: stored.contentHash,
+        byteLength: stored.byteLength,
+      };
+    }
+
+    const submitted = await this.#kernel.submitStepResult({
+      companyId: input.companyId,
+      actorPrincipalId: input.actorPrincipalId,
+      taskId: claim.taskId,
+      stepId: claim.stepId,
+      runId: claim.runId,
+      leaseId: claim.leaseId,
+      fencingEpoch: claim.fencingEpoch,
+      idempotencyKey: `submit:${claim.stepId}:${claim.runId}:${claim.fencingEpoch}`,
+      output: {
+        tier: 'T0',
+        toolName,
+        result: toolOutputRecord,
+      },
+      artifactId: artifactInfo.artifactId,
+    });
+
+    return {
+      status: 'SUBMITTED_FOR_VERIFICATION',
+      taskId: claim.taskId,
+      stepId: claim.stepId,
+      runId: claim.runId,
+      leaseId: claim.leaseId,
+      artifactId: artifactInfo.artifactId,
+      storageRef: artifactInfo.storageRef,
+      contentHash: artifactInfo.contentHash,
+      stepResultId: submitted.stepResultId,
+      totalModelCostMicroUsd: microUsd(totalModelCost),
+      totalToolCostMicroUsd: microUsd(totalToolCost),
+      modelCalls: checkpointState.modelCalls,
+      iterationsExecuted: 1,
+    };
+  }
+
+  async #persistLoopCheckpoint(ctx: MutableLoopContext): Promise<string> {
+    ctx.checkpointSeq += 1;
+    const saved = await this.#kernel.saveCheckpoint({
+      companyId: ctx.input.companyId,
+      actorPrincipalId: ctx.input.actorPrincipalId,
+      taskId: ctx.claim.taskId,
+      stepId: ctx.claim.stepId,
+      runId: ctx.claim.runId,
+      leaseId: ctx.claim.leaseId,
+      fencingEpoch: ctx.claim.fencingEpoch,
+      idempotencyKey: `cp:${ctx.claim.stepId}:${ctx.claim.runId}:${ctx.claim.fencingEpoch}:${ctx.checkpointSeq}`,
+      payload: {
+        schemaVersion: 1,
+        iteration: ctx.iteration,
+        workingState: ctx.workingState,
+        evidenceRefs: ctx.evidenceRefs,
+        episodicHistory: ctx.episodicHistory,
+        completedActionKeys: ctx.completedActionKeys,
+        loopDetectorState: ctx.loopDetector.exportState(),
+        totalModelCostMicroUsd: ctx.totalModelCost.toString(),
+        totalToolCostMicroUsd: ctx.totalToolCost.toString(),
+        modelCalls: ctx.modelCalls,
+        pendingQuotaTicketId: ctx.pendingQuotaTicketId,
+        submittedArtifact: ctx.submittedArtifact,
+        checkpointSeq: ctx.checkpointSeq,
+        slotSeq: ctx.slotSeq,
+        heartbeatSeq: ctx.heartbeatSeq,
+      },
+    });
+    return saved.checkpointId;
+  }
+
+  async #assertWithinLoopBudget(ctx: MutableLoopContext): Promise<void> {
+    const budget = ctx.input.remainingBudgetMicroUsd;
+    const spent = ctx.totalModelCost + ctx.totalToolCost;
+    const exhaustedForNextCall = spent >= budget;
+    if (exhaustedForNextCall) {
+      await this.#persistLoopCheckpoint(ctx);
+      throw new OpcError('BUDGET_EXCEEDED', 'Step execution exceeded remainingBudgetMicroUsd', {
+        stepId: ctx.claim.stepId,
+        spentMicroUsd: spent.toString(),
+        remainingBudgetMicroUsd: budget.toString(),
+      });
+    }
+  }
+
+  async #invokeModelWithQuota(
+    ctx: MutableLoopContext,
+    messages: readonly ModelMessage[],
+    snapshotHash: string,
+    requestedTokens: number,
+  ): Promise<QuotaInvokeOutcome> {
+    await this.#assertWithinLoopBudget(ctx);
+
+    ctx.slotSeq += 1;
+    const requestId = `req:${ctx.claim.stepId}:${ctx.claim.runId}:${ctx.claim.fencingEpoch}:${ctx.iteration}:${ctx.slotSeq}`;
+    let activeTicketId: TicketId | null = ctx.pendingQuotaTicketId;
+    ctx.pendingQuotaTicketId = null;
+
+    if (activeTicketId !== null) {
+      try {
+        await this.#kernel.markTicketHandoff({
+          companyId: ctx.input.companyId,
+          actorPrincipalId: ctx.input.actorPrincipalId,
+          idempotencyKey: `handoff:${activeTicketId}:${ctx.claim.fencingEpoch}`,
+          ticketId: activeTicketId,
+          expectedStopEpoch: ctx.claim.stopEpoch,
+          leaseId: ctx.claim.leaseId,
+          fencingEpoch: ctx.claim.fencingEpoch,
+        });
+      } catch (err: unknown) {
+        if (
+          err instanceof OpcError &&
+          (err.code === 'INVALID_STATE_TRANSITION' || err.code === 'NOT_FOUND_OR_FORBIDDEN')
+        ) {
+          // Promoted ticket expired or is no longer present; fall back to a fresh gateway slot.
+          activeTicketId = null;
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    if (activeTicketId === null) {
+      const slot = await this.#kernel.requestGatewaySlot({
+        companyId: ctx.input.companyId,
+        actorPrincipalId: ctx.input.actorPrincipalId,
+        idempotencyKey: `slot:${ctx.claim.stepId}:${ctx.claim.runId}:${ctx.claim.fencingEpoch}:${ctx.iteration}:${ctx.slotSeq}`,
+        taskId: ctx.claim.taskId,
+        stepId: ctx.claim.stepId,
+        runId: ctx.claim.runId,
+        ...(ctx.input.providerAccountId !== undefined
+          ? { providerAccountId: ctx.input.providerAccountId }
+          : {}),
+        deploymentRef: ctx.modelId,
+        requestKind: 'model.invoke',
+        requestKey: requestId,
+        payload: { snapshotHash, modelId: ctx.modelId },
+        requestedTokens,
+      });
+
+      if (slot.state === 'QUEUED') {
+        return { kind: 'queued', ticketId: slot.ticketId };
+      }
+      if (slot.state !== 'RESERVED') {
+        throw new OpcError(
+          'INVALID_STATE_TRANSITION',
+          `Unexpected gateway ticket state ${slot.state}`,
+          { ticketId: slot.ticketId, state: slot.state },
+        );
+      }
+
+      activeTicketId = slot.ticketId;
+      await this.#kernel.markTicketHandoff({
+        companyId: ctx.input.companyId,
+        actorPrincipalId: ctx.input.actorPrincipalId,
+        idempotencyKey: `handoff:${activeTicketId}:${ctx.claim.fencingEpoch}`,
+        ticketId: activeTicketId,
+        expectedStopEpoch: ctx.claim.stopEpoch,
+        leaseId: ctx.claim.leaseId,
+        fencingEpoch: ctx.claim.fencingEpoch,
+      });
+    }
+
+    let collectedText = '';
+    let latestUsage: ModelTokenUsage | undefined;
+    const releasePrincipalProps =
+      ctx.input.reconcilerPrincipalId !== undefined
+        ? { actorPrincipalId: ctx.input.reconcilerPrincipalId }
+        : {};
+
+    try {
+      for await (const event of this.#modelGateway.invokeStream(
+        {
+          requestId,
+          model: ctx.modelId,
+          messages,
+          maxOutputTokens: ctx.outputReserveTokens,
+          ...(ctx.supportsJsonMode ? { responseFormat: { type: 'json_object' } } : {}),
+          metadata: {
+            companyId: ctx.input.companyId,
+            taskId: ctx.claim.taskId,
+            stepId: ctx.claim.stepId,
+            runId: ctx.claim.runId,
+          },
+        },
+        ctx.input.signal,
+      )) {
+        if (event.type === 'chunk') {
+          collectedText += event.delta;
+        } else if (event.type === 'usage') {
+          latestUsage = event.usage;
+        } else if (event.type === 'done') {
+          collectedText = event.fullText;
+          latestUsage = event.usage;
+        }
+      }
+    } catch (err: unknown) {
+      if (isAbortError(err) || ctx.input.signal?.aborted) {
+        await this.#kernel
+          .releaseOrObserveTicket({
+            companyId: ctx.input.companyId,
+            ...releasePrincipalProps,
+            idempotencyKey: `release:${activeTicketId}:UNKNOWN:abort`,
+            ticketId: activeTicketId,
+            outcome: 'UNKNOWN',
+            evidenceRef: `model-aborted:${requestId}`,
+          })
+          .catch(() => undefined);
+        return { kind: 'aborted' };
+      }
+
+      if (err instanceof OpcError && err.code === 'UNKNOWN_EXTERNAL_EFFECT') {
+        await this.#kernel.releaseOrObserveTicket({
+          companyId: ctx.input.companyId,
+          ...releasePrincipalProps,
+          idempotencyKey: `release:${activeTicketId}:UNKNOWN`,
+          ticketId: activeTicketId,
+          outcome: 'UNKNOWN',
+          evidenceRef: `model-unknown:${requestId}`,
+        });
+        await this.#persistLoopCheckpoint(ctx);
+        throw err;
+      }
+
+      const errCode = err instanceof OpcError ? err.code : 'ERROR';
+      await this.#kernel
+        .releaseOrObserveTicket({
+          companyId: ctx.input.companyId,
+          ...releasePrincipalProps,
+          idempotencyKey: `release:${activeTicketId}:RELEASED:err`,
+          ticketId: activeTicketId,
+          outcome: 'RELEASED',
+          evidenceRef: `model-rejected:${errCode}:${requestId}`,
+        })
+        .catch(() => undefined);
+      await this.#persistLoopCheckpoint(ctx).catch(() => undefined);
+      throw err;
+    }
+
+    ctx.modelCalls += 1;
+    if (latestUsage !== undefined) {
+      ctx.totalModelCost += latestUsage.costMicroUsd;
+    }
+
+    await this.#kernel.releaseOrObserveTicket({
+      companyId: ctx.input.companyId,
+      ...releasePrincipalProps,
+      idempotencyKey: `release:${activeTicketId}:RELEASED`,
+      ticketId: activeTicketId,
+      outcome: 'RELEASED',
+      evidenceRef: `model-request:${requestId}`,
+    });
+
+    return { kind: 'ok', text: collectedText };
+  }
+
+  async #parkForQuotaWait(
+    ctx: MutableLoopContext,
+    ticketId: TicketId,
+  ): Promise<HarnessExecutionResult> {
+    ctx.pendingQuotaTicketId = ticketId;
+    const checkpointId = await this.#persistLoopCheckpoint(ctx);
+    const waitRes = await this.#kernel.registerWait({
+      companyId: ctx.input.companyId,
+      actorPrincipalId: ctx.input.actorPrincipalId,
+      taskId: ctx.claim.taskId,
+      stepId: ctx.claim.stepId,
+      runId: ctx.claim.runId,
+      leaseId: ctx.claim.leaseId,
+      fencingEpoch: ctx.claim.fencingEpoch,
+      idempotencyKey: `wait:${ctx.claim.stepId}:${ctx.claim.runId}:${ctx.claim.fencingEpoch}:quota:${ticketId}`,
+      anchorId: ctx.claim.anchorId,
+      anchorSequence: ctx.claim.anchorSequence,
+      waitKind: 'EVENT',
+      matchEventType: 'quota.request_ready',
+      matchCorrelationKey: ticketId,
+    });
+
+    return {
+      status: 'WAITING_QUOTA',
+      taskId: ctx.claim.taskId,
+      stepId: ctx.claim.stepId,
+      runId: ctx.claim.runId,
+      leaseId: ctx.claim.leaseId,
+      ticketId,
+      waitId: waitRes.waitId,
+      checkpointId,
+      totalModelCostMicroUsd: microUsd(ctx.totalModelCost),
+      totalToolCostMicroUsd: microUsd(ctx.totalToolCost),
+      modelCalls: ctx.modelCalls,
+    };
+  }
+
+  async #buildHaltedLoopResult(
+    ctx: MutableLoopContext,
+    reason: LoopReason,
+    signature: string,
+  ): Promise<HarnessExecutionResult> {
+    const checkpointId = await this.#persistLoopCheckpoint(ctx);
+    return {
+      status: 'HALTED_LOOP',
+      taskId: ctx.claim.taskId,
+      stepId: ctx.claim.stepId,
+      runId: ctx.claim.runId,
+      leaseId: ctx.claim.leaseId,
+      reason,
+      signature,
+      checkpointId,
+      totalModelCostMicroUsd: microUsd(ctx.totalModelCost),
+      totalToolCostMicroUsd: microUsd(ctx.totalToolCost),
+      modelCalls: ctx.modelCalls,
+    };
+  }
+
+  async #handleToolCallDecision(
+    ctx: MutableLoopContext,
+    decision: Extract<ModelDecision, { readonly type: 'call_tool' }>,
+  ): Promise<HarnessExecutionResult | null> {
+    const toolArgs = decision.args ?? {};
+    const signature = buildCanonicalActionSignature({
+      kind: 'call_tool',
+      tool: decision.toolName,
+      args: toolArgs,
+    });
+    const loopCheck = ctx.loopDetector.record(signature);
+    if (loopCheck.looped) {
+      return await this.#buildHaltedLoopResult(ctx, loopCheck.reason!, signature);
+    }
+
+    const callId = `tool:${ctx.claim.stepId}:${ctx.claim.runId}:${ctx.claim.fencingEpoch}:${ctx.iteration}`;
+    let toolResult: McpToolCallResult;
+    try {
+      toolResult = await this.#mcpGateway.callTool(
+        {
+          callId,
+          toolName: decision.toolName,
+          arguments: toolArgs,
+          idempotencyKey: callId,
+        },
+        ctx.input.signal,
+      );
+    } catch (err: unknown) {
+      if (isAbortError(err) || ctx.input.signal?.aborted) {
+        const checkpointId = await this.#persistLoopCheckpoint(ctx);
+        return {
+          status: 'ABORTED',
+          taskId: ctx.claim.taskId,
+          stepId: ctx.claim.stepId,
+          runId: ctx.claim.runId,
+          leaseId: ctx.claim.leaseId,
+          checkpointId,
+          totalModelCostMicroUsd: microUsd(ctx.totalModelCost),
+          totalToolCostMicroUsd: microUsd(ctx.totalToolCost),
+          modelCalls: ctx.modelCalls,
+        };
+      }
+      await this.#persistLoopCheckpoint(ctx).catch(() => undefined);
+      throw err;
+    }
+
+    if (toolResult.costMicroUsd !== undefined) {
+      ctx.totalToolCost += toolResult.costMicroUsd;
+    }
+
+    ctx.episodicHistory.push({
+      role: 'assistant',
+      content: canonicalizeJson(decision),
+    });
+    ctx.episodicHistory.push({
+      role: 'tool',
+      name: decision.toolName,
+      toolCallId: callId,
+      content: canonicalizeJson({
+        isError: toolResult.isError,
+        output: toolResult.output,
+      }),
+    });
+    ctx.evidenceRefs.push(`tool:${decision.toolName}:${callId}`);
+    ctx.workingState = {
+      ...ctx.workingState,
+      lastToolName: decision.toolName,
+      lastToolOutput: toolResult.output,
+    };
+    ctx.iteration += 1;
+    await this.#persistLoopCheckpoint(ctx);
+    return null;
+  }
+
+  async #handlePrepareActionDecision(
+    ctx: MutableLoopContext,
+    decision: Extract<ModelDecision, { readonly type: 'prepare_action' }>,
+  ): Promise<HarnessExecutionResult | null> {
+    const actionParams = decision.params ?? {};
+    const requiresApproval = decision.requiresApproval ?? true;
+    const signature = buildCanonicalActionSignature({
+      kind: 'prepare_action',
+      tool: decision.capabilityRef,
+      args: {
+        businessKey: decision.businessKey,
+        params: actionParams,
+      },
+    });
+    const loopCheck = ctx.loopDetector.record(signature);
+    if (loopCheck.looped) {
+      return await this.#buildHaltedLoopResult(ctx, loopCheck.reason!, signature);
+    }
+
+    const actionLookupKey = `${decision.capabilityRef}:${decision.businessKey}`;
+    const currentParamsHash = computePrepareActionParamsHash(decision);
+    const existingAction = ctx.completedActionKeys[actionLookupKey];
+    if (existingAction !== undefined) {
+      const expectedHash = existingAction.requestParamsHash ?? existingAction.paramsHash;
+      if (expectedHash !== currentParamsHash) {
+        throw new OpcError(
+          'IDEMPOTENCY_CONFLICT',
+          `Action "${actionLookupKey}" was already prepared with different parameters`,
+          {
+            capabilityRef: decision.capabilityRef,
+            businessKey: decision.businessKey,
+            actionIntentId: existingAction.actionIntentId,
+            existingParamsHash: expectedHash ?? null,
+            requestedParamsHash: currentParamsHash,
+          },
+        );
+      }
+
+      // Idempotent crash-recovery skip: never re-prepare an already-recorded businessKey.
+      ctx.episodicHistory.push({
+        role: 'assistant',
+        content: canonicalizeJson(decision),
+      });
+      ctx.episodicHistory.push({
+        role: 'user',
+        content: `Action "${actionLookupKey}" was already recorded (actionIntentId=${existingAction.actionIntentId}, status=${existingAction.status}); skipping duplicate execution.`,
+      });
+      ctx.iteration += 1;
+      await this.#persistLoopCheckpoint(ctx);
+      return null;
+    }
+
+    const estimatedCost = parseOptionalMicroUsd(decision.estimatedCostMicroUsd);
+    const prepared = await this.#kernel.prepareAction({
+      companyId: ctx.input.companyId,
+      actorPrincipalId: ctx.input.actorPrincipalId,
+      idempotencyKey: `prep:${ctx.claim.stepId}:${decision.capabilityRef}:${decision.businessKey}`,
+      taskId: ctx.claim.taskId,
+      stepId: ctx.claim.stepId,
+      runId: ctx.claim.runId,
+      capabilityRef: decision.capabilityRef,
+      businessKey: decision.businessKey,
+      ...(decision.targetRef !== undefined ? { targetRef: decision.targetRef } : {}),
+      params: actionParams,
+      ...(estimatedCost !== undefined ? { estimatedCostMicroUsd: estimatedCost } : {}),
+      requiresApproval,
+    });
+
+    ctx.completedActionKeys[actionLookupKey] = {
+      actionIntentId: prepared.actionIntentId,
+      approvalId: prepared.approvalId,
+      status: prepared.status,
+      requiresApproval: prepared.requiresApproval,
+      paramsHash: prepared.paramsHash,
+      requestParamsHash: currentParamsHash,
+    };
+    ctx.evidenceRefs.push(`action:${prepared.actionIntentId}`);
+    ctx.episodicHistory.push({
+      role: 'assistant',
+      content: canonicalizeJson(decision),
+    });
+    ctx.episodicHistory.push({
+      role: 'user',
+      content: `Action "${actionLookupKey}" prepared (actionIntentId=${prepared.actionIntentId}, requiresApproval=${String(prepared.requiresApproval)}).`,
+    });
+    ctx.workingState = {
+      ...ctx.workingState,
+      lastPreparedActionIntentId: prepared.actionIntentId,
+    };
+    ctx.iteration += 1;
+
+    const checkpointId = await this.#persistLoopCheckpoint(ctx);
+    if (!prepared.requiresApproval) {
+      return null;
+    }
+
+    const waitRes = await this.#kernel.registerWait({
+      companyId: ctx.input.companyId,
+      actorPrincipalId: ctx.input.actorPrincipalId,
+      taskId: ctx.claim.taskId,
+      stepId: ctx.claim.stepId,
+      runId: ctx.claim.runId,
+      leaseId: ctx.claim.leaseId,
+      fencingEpoch: ctx.claim.fencingEpoch,
+      idempotencyKey: `wait:${ctx.claim.stepId}:${ctx.claim.runId}:${ctx.claim.fencingEpoch}:approval:${prepared.actionIntentId}`,
+      anchorId: ctx.claim.anchorId,
+      anchorSequence: ctx.claim.anchorSequence,
+      waitKind: 'EVENT',
+      matchEventType: 'action.approved',
+      matchCorrelationKey: prepared.actionIntentId,
+    });
+
+    return {
+      status: 'WAITING_APPROVAL',
+      taskId: ctx.claim.taskId,
+      stepId: ctx.claim.stepId,
+      runId: ctx.claim.runId,
+      leaseId: ctx.claim.leaseId,
+      actionIntentId: prepared.actionIntentId,
+      approvalId: prepared.approvalId,
+      waitId: waitRes.waitId,
+      checkpointId,
+      totalModelCostMicroUsd: microUsd(ctx.totalModelCost),
+      totalToolCostMicroUsd: microUsd(ctx.totalToolCost),
+      modelCalls: ctx.modelCalls,
+    };
+  }
+
+  async #handleCompleteDecision(
+    ctx: MutableLoopContext,
+    decision: Extract<ModelDecision, { readonly type: 'complete' }>,
+  ): Promise<HarnessExecutionResult> {
+    const logicalId = ctx.input.artifactLogicalId ?? `step-${ctx.claim.stepId}-output`;
+    let artifactInfo = ctx.submittedArtifact;
+    if (artifactInfo === null) {
+      const stored = await this.#artifactStore.writeContent({
+        companyId: ctx.input.companyId,
+        logicalId,
+        bytes: decision.outputText,
+      });
+      const registered = await this.#kernel.registerArtifact({
+        companyId: ctx.input.companyId,
+        actorPrincipalId: ctx.input.actorPrincipalId,
+        idempotencyKey: `art:${ctx.claim.stepId}:${ctx.claim.runId}:${ctx.claim.fencingEpoch}:${logicalId}`,
+        taskId: ctx.claim.taskId,
+        stepId: ctx.claim.stepId,
+        runId: ctx.claim.runId,
+        leaseId: ctx.claim.leaseId,
+        fencingEpoch: ctx.claim.fencingEpoch,
+        logicalId,
+        contentHash: stored.contentHash,
+        storageRef: stored.storageRef,
+        byteLength: stored.byteLength,
+        mediaType: 'text/plain',
+      });
+      artifactInfo = {
+        artifactId: registered.artifactId,
+        storageRef: stored.storageRef,
+        contentHash: stored.contentHash,
+        byteLength: stored.byteLength,
+      };
+      ctx.submittedArtifact = artifactInfo;
+    }
+
+    const submitted = await this.#kernel.submitStepResult({
+      companyId: ctx.input.companyId,
+      actorPrincipalId: ctx.input.actorPrincipalId,
+      taskId: ctx.claim.taskId,
+      stepId: ctx.claim.stepId,
+      runId: ctx.claim.runId,
+      leaseId: ctx.claim.leaseId,
+      fencingEpoch: ctx.claim.fencingEpoch,
+      idempotencyKey: `submit:${ctx.claim.stepId}:${ctx.claim.runId}:${ctx.claim.fencingEpoch}`,
+      output: {
+        tier: ctx.claim.executionTier,
+        summary: decision.summary,
+        outputText: decision.outputText,
+        totalModelCostMicroUsd: ctx.totalModelCost.toString(),
+        totalToolCostMicroUsd: ctx.totalToolCost.toString(),
+        modelCalls: ctx.modelCalls,
+      },
+      artifactId: artifactInfo.artifactId,
+    });
+
+    return {
+      status: 'SUBMITTED_FOR_VERIFICATION',
+      taskId: ctx.claim.taskId,
+      stepId: ctx.claim.stepId,
+      runId: ctx.claim.runId,
+      leaseId: ctx.claim.leaseId,
+      artifactId: artifactInfo.artifactId,
+      storageRef: artifactInfo.storageRef,
+      contentHash: artifactInfo.contentHash,
+      stepResultId: submitted.stepResultId,
+      totalModelCostMicroUsd: microUsd(ctx.totalModelCost),
+      totalToolCostMicroUsd: microUsd(ctx.totalToolCost),
+      modelCalls: ctx.modelCalls,
+      iterationsExecuted: ctx.iteration + 1,
+    };
+  }
+
+  async #executeModelLoopStep(
+    input: HarnessExecuteStepInput,
+    claim: KernelClaimStepResult,
+    initialState: HarnessCheckpointState,
+    loopDetector: LoopDetector,
+    modelId: string,
+  ): Promise<HarnessExecutionResult> {
+    const maxIterations = input.maxIterations ?? DEFAULT_MAX_ITERATIONS;
+    const maxRepairRetries = input.maxRepairRetries ?? DEFAULT_MAX_REPAIR_RETRIES;
+    const modelCapabilities = this.#modelGateway.describe();
+    const maxContextTokens = input.maxContextTokens ?? modelCapabilities.maxContextTokens;
+    const outputReserveTokens = Math.min(
+      input.outputReserveTokens ?? DEFAULT_OUTPUT_RESERVE_TOKENS,
+      modelCapabilities.maxOutputTokens,
+    );
+
+    const ctx: MutableLoopContext = {
+      input,
+      claim,
+      loopDetector,
+      modelId,
+      outputReserveTokens,
+      supportsJsonMode: modelCapabilities.supportsJsonMode,
+      iteration: initialState.iteration,
+      workingState: { ...initialState.workingState },
+      evidenceRefs: [...initialState.evidenceRefs],
+      episodicHistory: [...initialState.episodicHistory],
+      completedActionKeys: { ...initialState.completedActionKeys },
+      modelCalls: initialState.modelCalls,
+      totalModelCost: BigInt(initialState.totalModelCostMicroUsd),
+      totalToolCost: BigInt(initialState.totalToolCostMicroUsd),
+      pendingQuotaTicketId: initialState.pendingQuotaTicketId,
+      submittedArtifact: initialState.submittedArtifact,
+      checkpointSeq: initialState.checkpointSeq,
+      slotSeq: initialState.slotSeq,
+      heartbeatSeq: initialState.heartbeatSeq,
+    };
+
+    const startIteration = ctx.iteration;
+
+    while (ctx.iteration < maxIterations) {
+      if (input.signal?.aborted) {
+        const checkpointId = await this.#persistLoopCheckpoint(ctx);
+        return {
+          status: 'ABORTED',
+          taskId: claim.taskId,
+          stepId: claim.stepId,
+          runId: claim.runId,
+          leaseId: claim.leaseId,
+          checkpointId,
+          totalModelCostMicroUsd: microUsd(ctx.totalModelCost),
+          totalToolCostMicroUsd: microUsd(ctx.totalToolCost),
+          modelCalls: ctx.modelCalls,
+        };
+      }
+
+      if (ctx.iteration > startIteration) {
+        ctx.heartbeatSeq += 1;
+        await this.#kernel.heartbeat({
+          companyId: input.companyId,
+          actorPrincipalId: input.actorPrincipalId,
+          taskId: claim.taskId,
+          stepId: claim.stepId,
+          runId: claim.runId,
+          leaseId: claim.leaseId,
+          fencingEpoch: claim.fencingEpoch,
+          idempotencyKey: `hb:${claim.stepId}:${claim.runId}:${claim.fencingEpoch}:${ctx.heartbeatSeq}`,
+          ...(input.leaseTtlMs !== undefined ? { leaseTtlMs: input.leaseTtlMs } : {}),
+        });
+      }
+
+      const contextSnapshot = assembleEightLayerContext({
+        maxContextTokens,
+        constitutionPolicy: input.constitutionPolicy,
+        goalAcceptance: input.goalAcceptance,
+        taskContract: input.taskContract,
+        outputReserveTokens,
+        workingState: ctx.workingState,
+        evidenceRefs: ctx.evidenceRefs,
+        episodicHistory: ctx.episodicHistory,
+        ...(input.scratch !== undefined ? { scratch: input.scratch } : {}),
+      });
+
+      let queuedTicketId: TicketId | null = null;
+      let abortedMidStream = false;
+      let decision: ModelDecision;
+
+      try {
+        decision = await parseStructuredWithRepair(
+          ModelDecisionSchema,
+          async (repairContext) => {
+            const invokeMessages =
+              repairContext === null
+                ? contextSnapshot.messages
+                : [
+                    ...contextSnapshot.messages,
+                    { role: 'assistant' as const, content: repairContext.previousRawText },
+                    { role: 'user' as const, content: formatStructuredRepairPrompt(repairContext) },
+                  ];
+
+            const outcome = await this.#invokeModelWithQuota(
+              ctx,
+              invokeMessages,
+              contextSnapshot.snapshotHash,
+              contextSnapshot.totalEstimatedInputTokens + contextSnapshot.reservedOutputTokens,
+            );
+            if (outcome.kind === 'queued') {
+              queuedTicketId = outcome.ticketId;
+              return JSON.stringify({
+                type: 'complete',
+                outputText: '__QUEUED__',
+                summary: 'queued',
+              });
+            }
+            if (outcome.kind === 'aborted') {
+              abortedMidStream = true;
+              return JSON.stringify({
+                type: 'complete',
+                outputText: '__ABORTED__',
+                summary: 'aborted',
+              });
+            }
+            return outcome.text;
+          },
+          maxRepairRetries,
+        );
+      } catch (err: unknown) {
+        if (err instanceof OpcError && err.code === 'VALIDATION_ERROR') {
+          await this.#persistLoopCheckpoint(ctx);
+        }
+        throw err;
+      }
+
+      if (queuedTicketId !== null) {
+        return await this.#parkForQuotaWait(ctx, queuedTicketId);
+      }
+
+      if (abortedMidStream) {
+        const checkpointId = await this.#persistLoopCheckpoint(ctx);
+        return {
+          status: 'ABORTED',
+          taskId: claim.taskId,
+          stepId: claim.stepId,
+          runId: claim.runId,
+          leaseId: claim.leaseId,
+          checkpointId,
+          totalModelCostMicroUsd: microUsd(ctx.totalModelCost),
+          totalToolCostMicroUsd: microUsd(ctx.totalToolCost),
+          modelCalls: ctx.modelCalls,
+        };
+      }
+
+      if (decision.type === 'call_tool') {
+        const halted = await this.#handleToolCallDecision(ctx, decision);
+        if (halted !== null) {
+          return halted;
+        }
+        continue;
+      }
+
+      if (decision.type === 'prepare_action') {
+        const haltedOrWait = await this.#handlePrepareActionDecision(ctx, decision);
+        if (haltedOrWait !== null) {
+          return haltedOrWait;
+        }
+        continue;
+      }
+
+      return await this.#handleCompleteDecision(ctx, decision);
+    }
+
+    const checkpointId = await this.#persistLoopCheckpoint(ctx);
+    return {
+      status: 'HALTED_MAX_ITERATIONS',
+      taskId: claim.taskId,
+      stepId: claim.stepId,
+      runId: claim.runId,
+      leaseId: claim.leaseId,
+      checkpointId,
+      maxIterations,
+      totalModelCostMicroUsd: microUsd(ctx.totalModelCost),
+      totalToolCostMicroUsd: microUsd(ctx.totalToolCost),
+      modelCalls: ctx.modelCalls,
+    };
+  }
+}

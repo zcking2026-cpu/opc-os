@@ -6,10 +6,14 @@ import { OPC_PHASE_ZERO_VERSION } from '@opc/shared';
  */
 export const GATEWAY_PACKAGE_VERSION = `${OPC_PHASE_ZERO_VERSION}/${DOMAIN_CONTRACT_VERSION}` as const;
 
+export * from './artifacts/local-artifact-store.js';
 export * from './ports/model-port.js';
 export * from './ports/mcp-port.js';
 export * from './ports/sandbox-port.js';
 export * from './ports/coding-runtime-port.js';
+export * from './model/http-model-gateway.js';
+export * from './mcp/managed-mcp-gateway.js';
+export * from './notifications/webhook-notifier.js';
 export * from './sandbox/docker-sandbox.js';
 export * from './probes/types.js';
 export * from './probes/sandbox-probe.js';
