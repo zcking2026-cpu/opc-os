@@ -393,6 +393,18 @@ describe('M4 PostgreSQL Schema (0004_m4_business_ops_and_reliability.sql)', () =
         { code: '23503' },
       );
 
+      // Non-array required_scope_parts_json rejected (23514)
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.customer_commitment (
+             company_id, id, customer_id, order_id, product_id, product_version, owner_principal_id,
+             scope_ref, required_scope_parts_json, acceptance_ref, authorization_ref
+           ) VALUES ($1, $2, $3, $4, $5, 1, $6, 'scope:bad-json', '{"part":1}'::jsonb, 'acc:a', 'auth:a')`,
+          [seed.companyId, randomUUID(), custAId, orderAId, prodId, seed.founderId],
+        ),
+        { code: '23514' },
+      );
+
       const commA1Id = randomUUID();
       const commA2Id = randomUUID();
       const commB1Id = randomUUID();
@@ -418,7 +430,7 @@ describe('M4 PostgreSQL Schema (0004_m4_business_ops_and_reliability.sql)', () =
         ],
       );
 
-      // Self-transfer & TRANSFERRED without evidence & cross-customer transfer must fail!
+      // Self-transfer, whitespace/tab/newline-only evidence, half-populated transfer on OPEN, & cross-customer transfer must fail!
       await expectPgError(
         pool.query(
           `UPDATE opc.customer_commitment
@@ -431,9 +443,27 @@ describe('M4 PostgreSQL Schema (0004_m4_business_ops_and_reliability.sql)', () =
       await expectPgError(
         pool.query(
           `UPDATE opc.customer_commitment
-           SET state = 'TRANSFERRED', successor_commitment_id = $2, transfer_evidence_ref = '   '
+           SET state = 'TRANSFERRED', successor_commitment_id = $2, transfer_evidence_ref = E' \t\r\n '
            WHERE id = $1`,
           [commA1Id, commA2Id],
+        ),
+        { code: '23514' },
+      );
+      await expectPgError(
+        pool.query(
+          `UPDATE opc.customer_commitment
+           SET state = 'OPEN', successor_commitment_id = $2, transfer_evidence_ref = NULL
+           WHERE id = $1`,
+          [commA1Id, commA2Id],
+        ),
+        { code: '23514' },
+      );
+      await expectPgError(
+        pool.query(
+          `UPDATE opc.customer_commitment
+           SET state = 'OPEN', successor_commitment_id = NULL, transfer_evidence_ref = 'xfer:half-populated'
+           WHERE id = $1`,
+          [commA1Id],
         ),
         { code: '23514' },
       );
@@ -536,6 +566,10 @@ describe('M4 PostgreSQL Schema (0004_m4_business_ops_and_reliability.sql)', () =
           pool.query("UPDATE opc.fulfillment_acceptance SET verdict = 'REJECTED' WHERE id = $1", [accId]),
           { code: 'P0001' },
         );
+        await expectPgError(
+          pool.query('DELETE FROM opc.fulfillment_acceptance WHERE id = $1', [accId]),
+          { code: 'P0001' },
+        );
       }
 
       // Support cases enforce same-customer commitment FK & valid states
@@ -566,7 +600,7 @@ describe('M4 PostgreSQL Schema (0004_m4_business_ops_and_reliability.sql)', () =
       const seed = await seedM4Core(pool);
       const nowIso = '2026-12-01T00:00:00Z';
 
-      // Agent CAN insert ESTIMATED commercial facts
+      // Agent CAN insert ESTIMATED commercial facts (but CANNOT insert CORRECTION targeting ESTIMATED!)
       const estId = randomUUID();
       await expect(
         pool.query(
@@ -578,14 +612,80 @@ describe('M4 PostgreSQL Schema (0004_m4_business_ops_and_reliability.sql)', () =
         ),
       ).resolves.toBeDefined();
 
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.commercial_fact (
+             company_id, id, provider, provider_account, event_key, payload_hash, kind,
+             amount_minor, currency, currency_exponent, corrects_id, target_kind,
+             evidence_ref, recorded_by_principal_id, occurred_at
+           ) VALUES ($1, $2, 'internal', 'pipeline', 'agent-corr-est', $3, 'CORRECTION', -100, 'USD', 2, $4, 'ESTIMATED', 'pipeline:corr', $5, $6)`,
+          [seed.companyId, randomUUID(), sha256Hex('agent-corr-est'), estId, seed.agentId, nowIso],
+        ),
+        { code: 'P0001', message: /agents cannot record authoritative commercial facts/ },
+      );
+
+      // Human CORRECTION stage switch ESTIMATED -> REVENUE rejected!
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.commercial_fact (
+             company_id, id, provider, provider_account, event_key, payload_hash, kind,
+             amount_minor, currency, currency_exponent, corrects_id, target_kind,
+             evidence_ref, recorded_by_principal_id, occurred_at
+           ) VALUES ($1, $2, 'internal', 'pipeline', 'human-corr-est-switch', $3, 'CORRECTION', 100, 'USD', 2, $4, 'REVENUE', 'pipeline:corr-switch', $5, $6)`,
+          [seed.companyId, randomUUID(), sha256Hex('human-corr-est-switch'), estId, seed.operatorId, nowIso],
+        ),
+        { code: 'P0001', message: /does not match parent effective stage/ },
+      );
+
+      // Order-linked commercial_fact enforces (currency, currency_exponent) parity with order_ref, and CORRECTION preserves order_id!
+      const custId = randomUUID();
+      const orderUsdId = randomUUID();
+      const orderUsd2Id = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.customer_ref (
+           company_id, id, provider, provider_account, external_key, display_name, rights_ref
+         ) VALUES ($1, $2, 'stripe', 'acct_live', 'cus_rev', 'Rev Customer', 'rights:rev')`,
+        [seed.companyId, custId],
+      );
+      await pool.query(
+        `INSERT INTO opc.order_ref (
+           company_id, id, customer_id, provider, provider_account, external_key, currency, currency_exponent
+         ) VALUES
+           ($1, $2, $3, 'stripe', 'acct_live', 'ord_usd_1', 'USD', 2),
+           ($1, $4, $3, 'stripe', 'acct_live', 'ord_usd_2', 'USD', 2)`,
+        [seed.companyId, orderUsdId, custId, orderUsd2Id],
+      );
+
+      // order_id currency/exponent mismatch rejected by composite FK (23503)
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.commercial_fact (
+             company_id, id, provider, provider_account, event_key, payload_hash, kind,
+             amount_minor, currency, currency_exponent, order_id, evidence_ref, recorded_by_principal_id, occurred_at
+           ) VALUES ($1, $2, 'stripe', 'acct_live', 'ord-bad-cur', $3, 'REVENUE', 1000, 'EUR', 2, $4, 'stripe:inv_bad_cur', $5, $6)`,
+          [seed.companyId, randomUUID(), sha256Hex('ord-bad-cur'), orderUsdId, seed.operatorId, nowIso],
+        ),
+        { code: '23503' },
+      );
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.commercial_fact (
+             company_id, id, provider, provider_account, event_key, payload_hash, kind,
+             amount_minor, currency, currency_exponent, order_id, evidence_ref, recorded_by_principal_id, occurred_at
+           ) VALUES ($1, $2, 'stripe', 'acct_live', 'ord-bad-exp', $3, 'REVENUE', 1000, 'USD', 6, $4, 'stripe:inv_bad_exp', $5, $6)`,
+          [seed.companyId, randomUUID(), sha256Hex('ord-bad-exp'), orderUsdId, seed.operatorId, nowIso],
+        ),
+        { code: '23503' },
+      );
+
       // Agent CANNOT insert ANY authoritative fact kind (ORDER, REVENUE, CASH_IN, CASH_OUT, COST, REFUND, RECEIVABLE, PAYABLE, CORRECTION)
       const baseRevenueId = randomUUID();
       await pool.query(
         `INSERT INTO opc.commercial_fact (
            company_id, id, provider, provider_account, event_key, payload_hash, kind,
-           amount_minor, currency, currency_exponent, evidence_ref, recorded_by_principal_id, occurred_at
-         ) VALUES ($1, $2, 'stripe', 'acct_live', 'rev-1', $3, 'REVENUE', 100000, 'USD', 2, 'stripe:inv_1', $4, $5)`,
-        [seed.companyId, baseRevenueId, sha256Hex('rev-1'), seed.operatorId, nowIso],
+           amount_minor, currency, currency_exponent, order_id, evidence_ref, recorded_by_principal_id, occurred_at
+         ) VALUES ($1, $2, 'stripe', 'acct_live', 'rev-1', $3, 'REVENUE', 100000, 'USD', 2, $4, 'stripe:inv_1', $5, $6)`,
+        [seed.companyId, baseRevenueId, sha256Hex('rev-1'), orderUsdId, seed.operatorId, nowIso],
       );
 
       for (const forbiddenKind of AGENT_FORBIDDEN_COMMERCIAL_FACT_KINDS) {
@@ -593,12 +693,12 @@ describe('M4 PostgreSQL Schema (0004_m4_business_ops_and_reliability.sql)', () =
           pool.query(
             `INSERT INTO opc.commercial_fact (
                company_id, id, provider, provider_account, event_key, payload_hash, kind,
-               amount_minor, currency, currency_exponent, corrects_id, target_kind,
+               amount_minor, currency, currency_exponent, order_id, corrects_id, target_kind,
                evidence_ref, recorded_by_principal_id, occurred_at
              ) VALUES (
                $1, $2, 'stripe', 'acct_live', $3, $4, $5,
-               1000, 'USD', 2, $6, $7,
-               'stripe:evt', $8, $9
+               1000, 'USD', 2, $6, $7, $8,
+               'stripe:evt', $9, $10
              )`,
             [
               seed.companyId,
@@ -606,6 +706,7 @@ describe('M4 PostgreSQL Schema (0004_m4_business_ops_and_reliability.sql)', () =
               `agent-bad-${forbiddenKind}`,
               sha256Hex(`agent-bad-${forbiddenKind}`),
               forbiddenKind,
+              forbiddenKind === 'CORRECTION' ? orderUsdId : null,
               forbiddenKind === 'CORRECTION' ? baseRevenueId : null,
               forbiddenKind === 'CORRECTION' ? 'REVENUE' : null,
               seed.agentId,
@@ -616,8 +717,14 @@ describe('M4 PostgreSQL Schema (0004_m4_business_ops_and_reliability.sql)', () =
         );
       }
 
-      // Human/service CANNOT back non-ESTIMATED commercial facts with replay: or simulation: evidence!
-      for (const badRef of ['replay:run-42', '  Simulation:sim-99 ', 'REPLAY:abc']) {
+      // Human/service CANNOT back non-ESTIMATED commercial facts with replay: or simulation: evidence (including tab/newline whitespace)!
+      for (const badRef of [
+        'replay:run-42',
+        '  Simulation:sim-99 ',
+        'REPLAY:abc',
+        '\treplay:1',
+        '\n\t simulation:2',
+      ]) {
         await expectPgError(
           pool.query(
             `INSERT INTO opc.commercial_fact (
@@ -660,15 +767,15 @@ describe('M4 PostgreSQL Schema (0004_m4_business_ops_and_reliability.sql)', () =
         { code: '23505' },
       );
 
-      // Correction currency/exponent/provider mismatch rejected (23503), stage-switching rejected (P0001)
+      // Correction currency/exponent/provider mismatch rejected (23503), stage-switching & order_id-switching rejected (P0001)
       await expectPgError(
         pool.query(
           `INSERT INTO opc.commercial_fact (
              company_id, id, provider, provider_account, event_key, payload_hash, kind,
-             amount_minor, currency, currency_exponent, corrects_id, target_kind,
+             amount_minor, currency, currency_exponent, order_id, corrects_id, target_kind,
              evidence_ref, recorded_by_principal_id, occurred_at
-           ) VALUES ($1, $2, 'stripe', 'acct_live', 'corr-eur', $3, 'CORRECTION', -100, 'EUR', 2, $4, 'REVENUE', 'stripe:c1', $5, $6)`,
-          [seed.companyId, randomUUID(), sha256Hex('corr-eur'), baseRevenueId, seed.operatorId, nowIso],
+           ) VALUES ($1, $2, 'stripe', 'acct_live', 'corr-eur', $3, 'CORRECTION', -100, 'EUR', 2, $4, $5, 'REVENUE', 'stripe:c1', $6, $7)`,
+          [seed.companyId, randomUUID(), sha256Hex('corr-eur'), orderUsdId, baseRevenueId, seed.operatorId, nowIso],
         ),
         { code: '23503' },
       );
@@ -676,10 +783,10 @@ describe('M4 PostgreSQL Schema (0004_m4_business_ops_and_reliability.sql)', () =
         pool.query(
           `INSERT INTO opc.commercial_fact (
              company_id, id, provider, provider_account, event_key, payload_hash, kind,
-             amount_minor, currency, currency_exponent, corrects_id, target_kind,
+             amount_minor, currency, currency_exponent, order_id, corrects_id, target_kind,
              evidence_ref, recorded_by_principal_id, occurred_at
-           ) VALUES ($1, $2, 'stripe', 'acct_other', 'corr-acct', $3, 'CORRECTION', -100, 'USD', 2, $4, 'REVENUE', 'stripe:c2', $5, $6)`,
-          [seed.companyId, randomUUID(), sha256Hex('corr-acct'), baseRevenueId, seed.operatorId, nowIso],
+           ) VALUES ($1, $2, 'stripe', 'acct_other', 'corr-acct', $3, 'CORRECTION', -100, 'USD', 2, $4, $5, 'REVENUE', 'stripe:c2', $6, $7)`,
+          [seed.companyId, randomUUID(), sha256Hex('corr-acct'), orderUsdId, baseRevenueId, seed.operatorId, nowIso],
         ),
         { code: '23503' },
       );
@@ -687,32 +794,54 @@ describe('M4 PostgreSQL Schema (0004_m4_business_ops_and_reliability.sql)', () =
         pool.query(
           `INSERT INTO opc.commercial_fact (
              company_id, id, provider, provider_account, event_key, payload_hash, kind,
-             amount_minor, currency, currency_exponent, corrects_id, target_kind,
+             amount_minor, currency, currency_exponent, order_id, corrects_id, target_kind,
              evidence_ref, recorded_by_principal_id, occurred_at
-           ) VALUES ($1, $2, 'stripe', 'acct_live', 'corr-stage', $3, 'CORRECTION', -100, 'USD', 2, $4, 'CASH_IN', 'stripe:c3', $5, $6)`,
-          [seed.companyId, randomUUID(), sha256Hex('corr-stage'), baseRevenueId, seed.operatorId, nowIso],
+           ) VALUES ($1, $2, 'stripe', 'acct_live', 'corr-stage', $3, 'CORRECTION', -100, 'USD', 2, $4, $5, 'CASH_IN', 'stripe:c3', $6, $7)`,
+          [seed.companyId, randomUUID(), sha256Hex('corr-stage'), orderUsdId, baseRevenueId, seed.operatorId, nowIso],
         ),
         { code: 'P0001', message: /does not match parent effective stage/ },
       );
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.commercial_fact (
+             company_id, id, provider, provider_account, event_key, payload_hash, kind,
+             amount_minor, currency, currency_exponent, order_id, corrects_id, target_kind,
+             evidence_ref, recorded_by_principal_id, occurred_at
+           ) VALUES ($1, $2, 'stripe', 'acct_live', 'corr-ord-null', $3, 'CORRECTION', -100, 'USD', 2, NULL, $4, 'REVENUE', 'stripe:c4', $5, $6)`,
+          [seed.companyId, randomUUID(), sha256Hex('corr-ord-null'), baseRevenueId, seed.operatorId, nowIso],
+        ),
+        { code: 'P0001', message: /does not match parent order_id/ },
+      );
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.commercial_fact (
+             company_id, id, provider, provider_account, event_key, payload_hash, kind,
+             amount_minor, currency, currency_exponent, order_id, corrects_id, target_kind,
+             evidence_ref, recorded_by_principal_id, occurred_at
+           ) VALUES ($1, $2, 'stripe', 'acct_live', 'corr-ord-other', $3, 'CORRECTION', -100, 'USD', 2, $4, $5, 'REVENUE', 'stripe:c5', $6, $7)`,
+          [seed.companyId, randomUUID(), sha256Hex('corr-ord-other'), orderUsd2Id, baseRevenueId, seed.operatorId, nowIso],
+        ),
+        { code: 'P0001', message: /does not match parent order_id/ },
+      );
 
-      // Valid negative CORRECTION matching parent currency/provider/stage succeeds, and chained stage-switch fails!
+      // Valid negative CORRECTION matching parent currency/provider/order_id/stage succeeds, and chained stage-switch fails!
       const corr1Id = randomUUID();
       await pool.query(
         `INSERT INTO opc.commercial_fact (
            company_id, id, provider, provider_account, event_key, payload_hash, kind,
-           amount_minor, currency, currency_exponent, corrects_id, target_kind,
+           amount_minor, currency, currency_exponent, order_id, corrects_id, target_kind,
            evidence_ref, recorded_by_principal_id, occurred_at
-         ) VALUES ($1, $2, 'stripe', 'acct_live', 'corr-ok', $3, 'CORRECTION', -2000, 'USD', 2, $4, 'REVENUE', 'stripe:credit-memo-1', $5, $6)`,
-        [seed.companyId, corr1Id, sha256Hex('corr-ok'), baseRevenueId, seed.operatorId, nowIso],
+         ) VALUES ($1, $2, 'stripe', 'acct_live', 'corr-ok', $3, 'CORRECTION', -2000, 'USD', 2, $4, $5, 'REVENUE', 'stripe:credit-memo-1', $6, $7)`,
+        [seed.companyId, corr1Id, sha256Hex('corr-ok'), orderUsdId, baseRevenueId, seed.operatorId, nowIso],
       );
       await expectPgError(
         pool.query(
           `INSERT INTO opc.commercial_fact (
              company_id, id, provider, provider_account, event_key, payload_hash, kind,
-             amount_minor, currency, currency_exponent, corrects_id, target_kind,
+             amount_minor, currency, currency_exponent, order_id, corrects_id, target_kind,
              evidence_ref, recorded_by_principal_id, occurred_at
-           ) VALUES ($1, $2, 'stripe', 'acct_live', 'corr-chain-bad', $3, 'CORRECTION', 500, 'USD', 2, $4, 'ORDER', 'stripe:credit-memo-2', $5, $6)`,
-          [seed.companyId, randomUUID(), sha256Hex('corr-chain-bad'), corr1Id, seed.operatorId, nowIso],
+           ) VALUES ($1, $2, 'stripe', 'acct_live', 'corr-chain-bad', $3, 'CORRECTION', 500, 'USD', 2, $4, $5, 'ORDER', 'stripe:credit-memo-2', $6, $7)`,
+          [seed.companyId, randomUUID(), sha256Hex('corr-chain-bad'), orderUsdId, corr1Id, seed.operatorId, nowIso],
         ),
         { code: 'P0001', message: /does not match parent effective stage/ },
       );
@@ -766,6 +895,10 @@ describe('M4 PostgreSQL Schema (0004_m4_business_ops_and_reliability.sql)', () =
         );
         await expectPgError(
           pool.query("UPDATE opc.commercial_reconciliation SET status = 'DISPUTED' WHERE id = $1", [recId]),
+          { code: 'P0001' },
+        );
+        await expectPgError(
+          pool.query('DELETE FROM opc.commercial_reconciliation WHERE id = $1', [recId]),
           { code: 'P0001' },
         );
       }
@@ -862,6 +995,13 @@ describe('M4 PostgreSQL Schema (0004_m4_business_ops_and_reliability.sql)', () =
         ),
         { code: 'P0001' },
       );
+      await expectPgError(
+        pool.query(
+          'DELETE FROM opc.initiative_policy_revision WHERE company_id = $1 AND mission_id = $2 AND revision = 2',
+          [seed.companyId, missionId],
+        ),
+        { code: 'P0001' },
+      );
 
       // Skipping revision 0->2 or wrong version increment blocked!
       await expectPgError(
@@ -879,10 +1019,31 @@ describe('M4 PostgreSQL Schema (0004_m4_business_ops_and_reliability.sql)', () =
         { code: 'P0001' },
       );
 
-      // Monotonic activation succeeds, and clock rollback on scan_watermark is blocked!
+      // Monotonic activation succeeds; mutating company_id/mission_id, revision rollback (1->0), and scan_watermark rollback are blocked!
       await pool.query(
         `UPDATE opc.initiative_head SET revision = 1, enabled = true, version = 1 WHERE company_id = $1 AND mission_id = $2`,
         [seed.companyId, missionId],
+      );
+      await expectPgError(
+        pool.query(
+          `UPDATE opc.initiative_head SET company_id = $3, version = 2 WHERE company_id = $1 AND mission_id = $2`,
+          [seed.companyId, missionId, seed.otherCompanyId],
+        ),
+        { code: 'P0001' },
+      );
+      await expectPgError(
+        pool.query(
+          `UPDATE opc.initiative_head SET mission_id = $3, version = 2 WHERE company_id = $1 AND mission_id = $2`,
+          [seed.companyId, missionId, randomUUID()],
+        ),
+        { code: 'P0001' },
+      );
+      await expectPgError(
+        pool.query(
+          `UPDATE opc.initiative_head SET revision = 0, enabled = false, version = 2 WHERE company_id = $1 AND mission_id = $2`,
+          [seed.companyId, missionId],
+        ),
+        { code: 'P0001' },
       );
       await expectPgError(
         pool.query(
@@ -951,23 +1112,37 @@ describe('M4 PostgreSQL Schema (0004_m4_business_ops_and_reliability.sql)', () =
         { code: '23514' },
       );
 
-      // Insert valid TIME candidate + EVENT suppressed occurrences
+      const outboxEventId3 = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.outbox_event (
+           company_id, id, stream_sequence, event_type, aggregate_type, aggregate_id, actor_principal_id
+         ) VALUES ($1, $2, 3, 'task.skipped', 'task', 't-skip', $3)`,
+        [seed.companyId, outboxEventId3, seed.operatorId],
+      );
+
+      // Insert valid TIME candidates + EVENT suppressed/skipped occurrences
       await pool.query(
         `INSERT INTO opc.initiative_occurrence (
            company_id, mission_id, occurrence_key, revision, payload_hash, source_kind, slot_at, event_id, evidence_ref, outcome, skipped_count
          ) VALUES
            ($1, $2, 'utc:slot-1', 1, $3, 'TIME', $4, NULL, 'scan:utc-1', 'PROPOSAL_CANDIDATE_ONLY', 4),
-           ($1, $2, 'evt:supp-rate', 1, $5, 'EVENT', NULL, $6, 'evt:1', 'SUPPRESSED_RATE', 0),
-           ($1, $2, 'evt:supp-lin', 1, $7, 'EVENT', NULL, $8, 'evt:2', 'SUPPRESSED_LINEAGE', 0)`,
+           ($1, $2, 'utc:slot-2', 1, $5, 'TIME', $6, NULL, 'scan:utc-2', 'PROPOSAL_CANDIDATE_ONLY', 0),
+           ($1, $2, 'evt:supp-rate', 1, $7, 'EVENT', NULL, $8, 'evt:1', 'SUPPRESSED_RATE', 0),
+           ($1, $2, 'evt:supp-lin', 1, $9, 'EVENT', NULL, $10, 'evt:2', 'SUPPRESSED_LINEAGE', 0),
+           ($1, $2, 'evt:skipped', 1, $11, 'EVENT', NULL, $12, 'evt:3', 'SKIPPED', 1)`,
         [
           seed.companyId,
           missionId,
           sha256Hex('occ-time'),
           t1,
+          sha256Hex('occ-time-2'),
+          t2,
           sha256Hex('occ-rate'),
           seed.outboxEventId1,
           sha256Hex('occ-lin'),
           seed.outboxEventId2,
+          sha256Hex('occ-skip'),
+          outboxEventId3,
         ],
       );
       expect(PROACTIVE_OUTCOMES).toHaveLength(5);
@@ -995,38 +1170,79 @@ describe('M4 PostgreSQL Schema (0004_m4_business_ops_and_reliability.sql)', () =
         pool.query("UPDATE opc.initiative_occurrence SET outcome = 'SKIPPED' WHERE occurrence_key = 'utc:slot-1'"),
         { code: 'P0001' },
       );
-
-      // initiative_task_binding rejects SUPPRESSED_* occurrences and accepts PROPOSAL_CANDIDATE_ONLY
       await expectPgError(
-        pool.query(
-          `INSERT INTO opc.initiative_task_binding (
-             company_id, mission_id, occurrence_key, outcome, task_id, approval_ref
-           ) VALUES ($1, $2, 'evt:supp-rate', 'SUPPRESSED_RATE', $3, 'appr:1')`,
-          [seed.companyId, missionId, seed.taskId],
-        ),
-        { code: '23514' },
+        pool.query("DELETE FROM opc.initiative_occurrence WHERE occurrence_key = 'evt:skipped'"),
+        { code: 'P0001' },
+      );
+
+      // initiative_task_binding rejects SUPPRESSED_*/SKIPPED occurrences, duplicate task_id, and cross-tenant task_id
+      for (const [key, badOutcome] of [
+        ['evt:supp-rate', 'SUPPRESSED_RATE'],
+        ['evt:supp-lin', 'SUPPRESSED_LINEAGE'],
+        ['evt:skipped', 'SKIPPED'],
+      ] as const) {
+        await expectPgError(
+          pool.query(
+            `INSERT INTO opc.initiative_task_binding (
+               company_id, mission_id, occurrence_key, outcome, task_id, approval_ref
+             ) VALUES ($1, $2, $3, $4, $5, 'appr:1')`,
+            [seed.companyId, missionId, key, badOutcome, seed.taskId],
+          ),
+          { code: '23514' },
+        );
+        await expectPgError(
+          pool.query(
+            `INSERT INTO opc.initiative_task_binding (
+               company_id, mission_id, occurrence_key, task_id, approval_ref
+             ) VALUES ($1, $2, $3, $4, 'appr:1')`,
+            [seed.companyId, missionId, key, seed.taskId],
+          ),
+          { code: '23503' },
+        );
+      }
+
+      const otherTaskId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.task (company_id, id, org_id, created_by_principal_id, owner_principal_id, title)
+         VALUES ($1, $2, $3, $4, $4, 'Other Tenant Task')`,
+        [seed.otherCompanyId, otherTaskId, seed.otherOrgId, seed.otherPrincipalId],
       );
       await expectPgError(
         pool.query(
           `INSERT INTO opc.initiative_task_binding (
              company_id, mission_id, occurrence_key, task_id, approval_ref
-           ) VALUES ($1, $2, 'evt:supp-rate', $3, 'appr:1')`,
-          [seed.companyId, missionId, seed.taskId],
+           ) VALUES ($1, $2, 'utc:slot-1', $3, 'appr:cross-tenant')`,
+          [seed.companyId, missionId, otherTaskId],
         ),
         { code: '23503' },
       );
+
       await pool.query(
         `INSERT INTO opc.initiative_task_binding (
            company_id, mission_id, occurrence_key, task_id, approval_ref
          ) VALUES ($1, $2, 'utc:slot-1', $3, 'appr:proactive-1')`,
         [seed.companyId, missionId, seed.taskId],
       );
+      // Duplicate task_id across two PROPOSAL_CANDIDATE_ONLY occurrences rejected (23505)
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.initiative_task_binding (
+             company_id, mission_id, occurrence_key, task_id, approval_ref
+           ) VALUES ($1, $2, 'utc:slot-2', $3, 'appr:proactive-dup-task')`,
+          [seed.companyId, missionId, seed.taskId],
+        ),
+        { code: '23505' },
+      );
       await expectPgError(
         pool.query("UPDATE opc.initiative_task_binding SET approval_ref = 'tamper' WHERE occurrence_key = 'utc:slot-1'"),
         { code: 'P0001' },
       );
+      await expectPgError(
+        pool.query("DELETE FROM opc.initiative_task_binding WHERE occurrence_key = 'utc:slot-1'"),
+        { code: 'P0001' },
+      );
 
-      // Attention items & P0-immune attention_preference
+      // Attention items & P0-immune strict attention_preference
       for (const prio of ATTENTION_PRIORITIES) {
         const st = ATTENTION_ITEM_STATUSES[ATTENTION_PRIORITIES.indexOf(prio)] ?? 'OPEN';
         await expect(
@@ -1058,16 +1274,42 @@ describe('M4 PostgreSQL Schema (0004_m4_business_ops_and_reliability.sql)', () =
         ),
         { code: '23505' },
       );
-
-      // Silencing 'P0' MUST fail CHECK constraint at DB level!
       await expectPgError(
         pool.query(
-          `INSERT INTO opc.attention_preference (company_id, principal_id, silenced_priorities_json)
-           VALUES ($1, $2, '["P0", "P3"]'::jsonb)`,
-          [seed.companyId, seed.founderId],
+          `INSERT INTO opc.attention_item (
+             company_id, id, recipient_principal_id, category, priority, params_hash, dedup_key, title, evidence_json
+           ) VALUES ($1, $2, $3, 'governance', 'P1', $4, 'bad-ev-json', 'Bad evidence_json', '[]'::jsonb)`,
+          [seed.companyId, randomUUID(), seed.founderId, sha256Hex('bad-ev-json')],
         ),
         { code: '23514' },
       );
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.attention_item (
+             company_id, id, recipient_principal_id, category, priority, params_hash, dedup_key, title, options_json
+           ) VALUES ($1, $2, $3, 'governance', 'P1', $4, 'bad-opt-json', 'Bad options_json', '{}'::jsonb)`,
+          [seed.companyId, randomUUID(), seed.founderId, sha256Hex('bad-opt-json')],
+        ),
+        { code: '23514' },
+      );
+
+      // Silencing 'P0', non-array, or invalid/lowercase/numeric priorities MUST fail CHECK constraints!
+      for (const badSilence of [
+        '["P0", "P3"]',
+        '{}',
+        '["BOGUS"]',
+        '["p0"]',
+        '[123]',
+      ]) {
+        await expectPgError(
+          pool.query(
+            `INSERT INTO opc.attention_preference (company_id, principal_id, silenced_priorities_json)
+             VALUES ($1, $2, $3::jsonb)`,
+            [seed.companyId, seed.founderId, badSilence],
+          ),
+          { code: '23514' },
+        );
+      }
       await expect(
         pool.query(
           `INSERT INTO opc.attention_preference (company_id, principal_id, silenced_priorities_json)
@@ -1076,14 +1318,41 @@ describe('M4 PostgreSQL Schema (0004_m4_business_ops_and_reliability.sql)', () =
         ),
       ).resolves.toBeDefined();
 
-      // Backup snapshot & recovery_drill immutability and monotonic recovery_epoch bounds
+      // Backup snapshot & recovery_drill immutability, JSONB shapes, and monotonic recovery_epoch bounds
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.backup_snapshot (
+             company_id, id, stop_epoch_at_backup, recovery_epoch_at_backup,
+             manifest_storage_ref, manifest_sha256, artifact_count, feed_cuts_json, created_by_principal_id
+           ) VALUES ($1, $2, 1, 10, 'backups/bad-cuts.json', $3, 1, '[]'::jsonb, $4)`,
+          [seed.companyId, randomUUID(), sha256Hex('bad-cuts'), seed.founderId],
+        ),
+        { code: '23514' },
+      );
+
+      const backupLowEpochId = randomUUID();
       const backupId = randomUUID();
+      const otherBackupId = randomUUID();
       await pool.query(
         `INSERT INTO opc.backup_snapshot (
            company_id, id, stop_epoch_at_backup, recovery_epoch_at_backup,
            manifest_storage_ref, manifest_sha256, artifact_count, feed_cuts_json, created_by_principal_id
-         ) VALUES ($1, $2, 1, 2, 'backups/snap-1.json', $3, 3, '{"actions": {"cut": 10}}'::jsonb, $4)`,
-        [seed.companyId, backupId, sha256Hex('snap-1'), seed.founderId],
+         ) VALUES
+           ($1, $2, 1, 2, 'backups/snap-low.json', $3, 1, '{"actions": {"cut": 5}}'::jsonb, $4),
+           ($1, $5, 1, 10, 'backups/snap-1.json', $6, 3, '{"actions": {"cut": 10}}'::jsonb, $4),
+           ($7, $8, 1, 2, 'backups/other-snap.json', $9, 1, '{"actions": {"cut": 1}}'::jsonb, $10)`,
+        [
+          seed.companyId,
+          backupLowEpochId,
+          sha256Hex('snap-low'),
+          seed.founderId,
+          backupId,
+          sha256Hex('snap-1'),
+          seed.otherCompanyId,
+          otherBackupId,
+          sha256Hex('other-snap'),
+          seed.otherPrincipalId,
+        ],
       );
       await expectPgError(
         pool.query('UPDATE opc.backup_snapshot SET artifact_count = 99 WHERE id = $1', [backupId]),
@@ -1094,13 +1363,43 @@ describe('M4 PostgreSQL Schema (0004_m4_business_ops_and_reliability.sql)', () =
         { code: 'P0001' },
       );
 
-      // Reject new_recovery_epoch <= prior_recovery_epoch or < external_anchor_epoch
+      // Reject new_recovery_epoch <= prior_recovery_epoch, < external_anchor_epoch, <= backup_snapshot.recovery_epoch_at_backup, bad JSONB, or cross-tenant backup_snapshot_id
       await expectPgError(
         pool.query(
           `INSERT INTO opc.recovery_drill (
              company_id, id, backup_snapshot_id, prior_recovery_epoch, external_anchor_epoch, new_recovery_epoch,
              rpo_ms, rto_ms, guards_json, feed_reconciliation_json, verdict, reconciliation_inventory_ref, executed_by_principal_id
-           ) VALUES ($1, $2, $3, 2, 2, 2, 50, 120, '{}'::jsonb, '{}'::jsonb, 'KEEP_STOPPED', 'dr:inv-1', $4)`,
+           ) VALUES ($1, $2, $3, 5, 2, 5, 50, 120, '{}'::jsonb, '{}'::jsonb, 'KEEP_STOPPED', 'dr:inv-1', $4)`,
+          [seed.companyId, randomUUID(), backupLowEpochId, seed.founderId],
+        ),
+        { code: '23514' },
+      );
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.recovery_drill (
+             company_id, id, backup_snapshot_id, prior_recovery_epoch, external_anchor_epoch, new_recovery_epoch,
+             rpo_ms, rto_ms, guards_json, feed_reconciliation_json, verdict, reconciliation_inventory_ref, executed_by_principal_id
+           ) VALUES ($1, $2, $3, 3, 10, 5, 50, 120, '{}'::jsonb, '{}'::jsonb, 'KEEP_STOPPED', 'dr:inv-2', $4)`,
+          [seed.companyId, randomUUID(), backupLowEpochId, seed.founderId],
+        ),
+        { code: '23514' },
+      );
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.recovery_drill (
+             company_id, id, backup_snapshot_id, prior_recovery_epoch, external_anchor_epoch, new_recovery_epoch,
+             rpo_ms, rto_ms, guards_json, feed_reconciliation_json, verdict, reconciliation_inventory_ref, executed_by_principal_id
+           ) VALUES ($1, $2, $3, 2, 2, 10, 50, 120, '{}'::jsonb, '{}'::jsonb, 'KEEP_STOPPED', 'dr:inv-backup-eq', $4)`,
+          [seed.companyId, randomUUID(), backupId, seed.founderId],
+        ),
+        { code: 'P0001', message: /must exceed backup_snapshot recovery_epoch_at_backup/ },
+      );
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.recovery_drill (
+             company_id, id, backup_snapshot_id, prior_recovery_epoch, external_anchor_epoch, new_recovery_epoch,
+             rpo_ms, rto_ms, guards_json, feed_reconciliation_json, verdict, reconciliation_inventory_ref, executed_by_principal_id
+           ) VALUES ($1, $2, $3, 2, 10, 11, 50, 120, '[]'::jsonb, '{}'::jsonb, 'KEEP_STOPPED', 'dr:inv-bad-guards', $4)`,
           [seed.companyId, randomUUID(), backupId, seed.founderId],
         ),
         { code: '23514' },
@@ -1110,10 +1409,20 @@ describe('M4 PostgreSQL Schema (0004_m4_business_ops_and_reliability.sql)', () =
           `INSERT INTO opc.recovery_drill (
              company_id, id, backup_snapshot_id, prior_recovery_epoch, external_anchor_epoch, new_recovery_epoch,
              rpo_ms, rto_ms, guards_json, feed_reconciliation_json, verdict, reconciliation_inventory_ref, executed_by_principal_id
-           ) VALUES ($1, $2, $3, 2, 10, 5, 50, 120, '{}'::jsonb, '{}'::jsonb, 'KEEP_STOPPED', 'dr:inv-2', $4)`,
+           ) VALUES ($1, $2, $3, 2, 10, 11, 50, 120, '{}'::jsonb, '[]'::jsonb, 'KEEP_STOPPED', 'dr:inv-bad-feeds', $4)`,
           [seed.companyId, randomUUID(), backupId, seed.founderId],
         ),
         { code: '23514' },
+      );
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.recovery_drill (
+             company_id, id, backup_snapshot_id, prior_recovery_epoch, external_anchor_epoch, new_recovery_epoch,
+             rpo_ms, rto_ms, guards_json, feed_reconciliation_json, verdict, reconciliation_inventory_ref, executed_by_principal_id
+           ) VALUES ($1, $2, $3, 2, 10, 11, 50, 120, '{}'::jsonb, '{}'::jsonb, 'KEEP_STOPPED', 'dr:inv-cross-tenant', $4)`,
+          [seed.companyId, randomUUID(), otherBackupId, seed.founderId],
+        ),
+        { code: '23503' },
       );
 
       const drillId = randomUUID();

@@ -112,6 +112,7 @@ CREATE TABLE IF NOT EXISTS opc.order_ref (
   UNIQUE (company_id, id),
   UNIQUE (company_id, provider, provider_account, external_key),
   UNIQUE (company_id, id, customer_id),
+  UNIQUE (company_id, id, currency, currency_exponent),
   FOREIGN KEY (company_id, customer_id) REFERENCES opc.customer_ref(company_id, id)
 );
 
@@ -150,9 +151,16 @@ CREATE TABLE IF NOT EXISTS opc.customer_commitment (
   CHECK (jsonb_typeof(required_scope_parts_json) = 'array'),
   CHECK (successor_commitment_id IS NULL OR successor_commitment_id <> id),
   CHECK (
-    (state = 'TRANSFERRED') = (
-      successor_commitment_id IS NOT NULL
-      AND btrim(COALESCE(transfer_evidence_ref, '')) <> ''
+    (
+      state = 'TRANSFERRED'
+      AND successor_commitment_id IS NOT NULL
+      AND btrim(COALESCE(transfer_evidence_ref, ''), E' \t\r\n') <> ''
+    )
+    OR
+    (
+      state <> 'TRANSFERRED'
+      AND successor_commitment_id IS NULL
+      AND transfer_evidence_ref IS NULL
     )
   ),
   FOREIGN KEY (company_id, customer_id) REFERENCES opc.customer_ref(company_id, id),
@@ -311,7 +319,8 @@ CREATE TABLE IF NOT EXISTS opc.commercial_fact (
   ),
   CHECK (kind = 'CORRECTION' OR amount_minor >= 0),
   CHECK (corrects_id IS NULL OR corrects_id <> id),
-  FOREIGN KEY (company_id, order_id) REFERENCES opc.order_ref(company_id, id),
+  FOREIGN KEY (company_id, order_id, currency, currency_exponent)
+    REFERENCES opc.order_ref(company_id, id, currency, currency_exponent),
   FOREIGN KEY (company_id, recorded_by_principal_id) REFERENCES opc.principal(company_id, id),
   FOREIGN KEY (company_id, corrects_id, provider, provider_account, currency, currency_exponent)
     REFERENCES opc.commercial_fact(company_id, id, provider, provider_account, currency, currency_exponent)
@@ -335,6 +344,7 @@ AS $$
 DECLARE
   v_principal_kind text;
   v_parent_stage text;
+  v_parent_order_id uuid;
 BEGIN
   SELECT p.kind
     INTO v_principal_kind
@@ -347,20 +357,26 @@ BEGIN
   END IF;
 
   IF NEW.kind <> 'ESTIMATED'
-    AND lower(btrim(NEW.evidence_ref)) ~ '^(replay|simulation):' THEN
+    AND lower(NEW.evidence_ref) ~ '^\s*(replay|simulation):' THEN
     RAISE EXCEPTION 'simulation or replay evidence cannot back commercial facts';
   END IF;
 
   IF NEW.kind = 'CORRECTION' AND NEW.corrects_id IS NOT NULL THEN
-    SELECT COALESCE(cf.target_kind, cf.kind)
-      INTO v_parent_stage
+    SELECT COALESCE(cf.target_kind, cf.kind), cf.order_id
+      INTO v_parent_stage, v_parent_order_id
       FROM opc.commercial_fact cf
       WHERE cf.company_id = NEW.company_id
         AND cf.id = NEW.corrects_id;
 
-    IF FOUND AND NEW.target_kind IS DISTINCT FROM v_parent_stage THEN
-      RAISE EXCEPTION 'correction target_kind % does not match parent effective stage %',
-        NEW.target_kind, v_parent_stage;
+    IF FOUND THEN
+      IF NEW.target_kind IS DISTINCT FROM v_parent_stage THEN
+        RAISE EXCEPTION 'correction target_kind % does not match parent effective stage %',
+          NEW.target_kind, v_parent_stage;
+      END IF;
+      IF NEW.order_id IS DISTINCT FROM v_parent_order_id THEN
+        RAISE EXCEPTION 'correction order_id % does not match parent order_id %',
+          NEW.order_id, v_parent_order_id;
+      END IF;
     END IF;
   END IF;
 
@@ -636,6 +652,8 @@ CREATE TABLE IF NOT EXISTS opc.attention_item (
   updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   UNIQUE (company_id, id),
   UNIQUE (company_id, recipient_principal_id, dedup_key),
+  CHECK (jsonb_typeof(evidence_json) = 'object'),
+  CHECK (jsonb_typeof(options_json) = 'array'),
   FOREIGN KEY (company_id, recipient_principal_id) REFERENCES opc.principal(company_id, id),
   FOREIGN KEY (company_id, source_org_id) REFERENCES opc.organization(company_id, id)
 );
@@ -657,6 +675,7 @@ CREATE TABLE IF NOT EXISTS opc.attention_preference (
   PRIMARY KEY (company_id, principal_id),
   CHECK (jsonb_typeof(silenced_priorities_json) = 'array'),
   CHECK (NOT (silenced_priorities_json ? 'P0')),
+  CHECK (silenced_priorities_json <@ '["P1", "P2", "P3"]'::jsonb),
   FOREIGN KEY (company_id, principal_id) REFERENCES opc.principal(company_id, id)
 );
 
@@ -676,6 +695,7 @@ CREATE TABLE IF NOT EXISTS opc.backup_snapshot (
   created_by_principal_id uuid NOT NULL,
   created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   UNIQUE (company_id, id),
+  CHECK (jsonb_typeof(feed_cuts_json) = 'object'),
   FOREIGN KEY (company_id, created_by_principal_id) REFERENCES opc.principal(company_id, id)
 );
 
@@ -707,12 +727,42 @@ CREATE TABLE IF NOT EXISTS opc.recovery_drill (
   executed_by_principal_id uuid NOT NULL,
   created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   UNIQUE (company_id, id),
+  CHECK (jsonb_typeof(guards_json) = 'object'),
+  CHECK (jsonb_typeof(feed_reconciliation_json) = 'object'),
   FOREIGN KEY (company_id, backup_snapshot_id) REFERENCES opc.backup_snapshot(company_id, id),
   FOREIGN KEY (company_id, executed_by_principal_id) REFERENCES opc.principal(company_id, id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_recovery_drill_company_created
   ON opc.recovery_drill (company_id, created_at DESC);
+
+CREATE OR REPLACE FUNCTION opc.guard_recovery_drill_insert()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  v_backup_recovery_epoch bigint;
+BEGIN
+  SELECT bs.recovery_epoch_at_backup
+    INTO v_backup_recovery_epoch
+    FROM opc.backup_snapshot bs
+    WHERE bs.company_id = NEW.company_id
+      AND bs.id = NEW.backup_snapshot_id;
+
+  IF FOUND AND NEW.new_recovery_epoch <= v_backup_recovery_epoch THEN
+    RAISE EXCEPTION 'recovery_drill new_recovery_epoch (%) must exceed backup_snapshot recovery_epoch_at_backup (%)',
+      NEW.new_recovery_epoch, v_backup_recovery_epoch;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_recovery_drill_guard_insert ON opc.recovery_drill;
+CREATE TRIGGER trg_recovery_drill_guard_insert
+  BEFORE INSERT ON opc.recovery_drill
+  FOR EACH ROW
+  EXECUTE FUNCTION opc.guard_recovery_drill_insert();
 
 DROP TRIGGER IF EXISTS trg_recovery_drill_immutable ON opc.recovery_drill;
 CREATE TRIGGER trg_recovery_drill_immutable
