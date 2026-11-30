@@ -42,6 +42,16 @@ export const NON_NEG_INT_QUERY_SCHEMA = z
     message: 'Integer is out of safe range',
   });
 
+export function positiveIntQuerySchema(max: number) {
+  return z
+    .string()
+    .regex(/^[1-9]\d*$/, 'Must be a positive integer')
+    .transform((value) => Number(value))
+    .refine((value) => Number.isSafeInteger(value) && value >= 1 && value <= max, {
+      message: `Integer must be between 1 and ${max}`,
+    });
+}
+
 export function parseBooleanQuery(raw: 'true' | 'false' | '1' | '0'): boolean {
   return raw === 'true' || raw === '1';
 }
@@ -50,12 +60,22 @@ export function normalizeEmptyBody(body: unknown): unknown {
   return body === undefined ? {} : body;
 }
 
+const FORBIDDEN_JSON_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 /**
  * Recursively converts `bigint` values to decimal strings and `Date` values to ISO strings
  * so Fastify JSON serialization never fails on `BigInt` micro-USD or basis-point counters.
+ * Protects against cycles (`[Circular]`), deep nesting (`[MaxDepth]`), and prototype pollution keys.
  */
-export function serializeJsonSafe(value: unknown, depth = 0): unknown {
-  if (depth > 32 || value === null || value === undefined) {
+export function serializeJsonSafe(
+  value: unknown,
+  depth = 0,
+  seen: WeakSet<object> = new WeakSet<object>(),
+): unknown {
+  if (depth > 32) {
+    return '[MaxDepth]';
+  }
+  if (value === null || value === undefined) {
     return value ?? null;
   }
   if (typeof value === 'bigint') {
@@ -67,16 +87,24 @@ export function serializeJsonSafe(value: unknown, depth = 0): unknown {
   if (typeof value !== 'object') {
     return value;
   }
-  if (Array.isArray(value)) {
-    return value.map((item) => serializeJsonSafe(item, depth + 1));
+  if (seen.has(value)) {
+    return '[Circular]';
   }
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(value)) {
-    if (v !== undefined) {
-      out[k] = serializeJsonSafe(v, depth + 1);
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => serializeJsonSafe(item, depth + 1, seen));
     }
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (v !== undefined && !FORBIDDEN_JSON_OBJECT_KEYS.has(k)) {
+        out[k] = serializeJsonSafe(v, depth + 1, seen);
+      }
+    }
+    return out;
+  } finally {
+    seen.delete(value);
   }
-  return out;
 }
 
 export function parseWithZod<T extends z.ZodTypeAny>(

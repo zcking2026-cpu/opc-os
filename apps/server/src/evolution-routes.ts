@@ -80,6 +80,7 @@ import {
   normalizeEmptyBody,
   parseBooleanQuery,
   parseWithZod,
+  positiveIntQuerySchema,
   resolveIdempotencyKey,
   sendCommandResult,
   serializeJsonSafe,
@@ -95,373 +96,489 @@ export interface RegisterEvolutionRoutesOptions {
   readonly artifactStore?: LocalArtifactStore;
 }
 
-const MEMORY_ID_PARAM_SCHEMA = z.object({ memoryId: z.string().uuid() });
-const CONFLICT_ID_PARAM_SCHEMA = z.object({ conflictId: z.string().uuid() });
-const CAPABILITY_ID_PARAM_SCHEMA = z.object({ capabilityId: z.string().uuid() });
-const VERSION_ID_PARAM_SCHEMA = z.object({ versionId: z.string().uuid() });
-const PROPOSAL_ID_PARAM_SCHEMA = z.object({ proposalId: z.string().uuid() });
-const EXPERIMENT_ID_PARAM_SCHEMA = z.object({ experimentId: z.string().uuid() });
+const FORBIDDEN_MAP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const FORBIDDEN_RD_INPUT_KEYS = new Set(['task.json', 'constructor', 'prototype', '__proto__']);
+const ALLOWED_RD_EXECUTABLES = new Set<string>(['python3', 'python', 'node', 'sh']);
 
-const LIST_MEMORIES_QUERY_SCHEMA = z.object({
-  scopeRef: z.string().trim().min(1).optional(),
-  factKey: z.string().trim().min(1).optional(),
-  purpose: z.string().trim().min(1).optional(),
-  rightsRef: z.string().trim().min(1).optional(),
-  kind: z.enum(MEMORY_KINDS).optional(),
-  epistemicType: z.enum(EPISTEMIC_TYPES).optional(),
-  status: z.enum(MEMORY_STATUSES).optional(),
-  stale: BOOLEAN_QUERY_SCHEMA.optional(),
-  limit: z.coerce.number().int().positive().max(1000).optional(),
+const SAFE_STRING_RECORD_SCHEMA = z.record(z.string()).superRefine((obj, ctx) => {
+  for (const key of Object.getOwnPropertyNames(obj)) {
+    if (FORBIDDEN_MAP_KEYS.has(key)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Forbidden reserved key '${key}'`,
+      });
+    }
+  }
 });
 
-const LIST_MEMORY_CONFLICTS_QUERY_SCHEMA = z.object({
-  status: z.enum(['OPEN', 'RESOLVED']).optional(),
-  scopeRef: z.string().trim().min(1).optional(),
-  factKey: z.string().trim().min(1).optional(),
-  limit: z.coerce.number().int().positive().max(1000).optional(),
+const RD_INPUT_FILES_SCHEMA = z.record(z.string()).superRefine((files, ctx) => {
+  const keys = Object.getOwnPropertyNames(files);
+  if (keys.length > 32) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'inputFiles must contain at most 32 entries',
+    });
+    return;
+  }
+  let totalBytes = 0;
+  for (const key of keys) {
+    if (FORBIDDEN_RD_INPUT_KEYS.has(key)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `inputFiles contains reserved key '${key}'`,
+      });
+      return;
+    }
+    if (key.length === 0 || key.length > 256) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'inputFiles key must be between 1 and 256 characters',
+      });
+      return;
+    }
+    totalBytes += Buffer.byteLength(files[key] ?? '', 'utf8');
+    if (totalBytes > 524_288) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'inputFiles total byte size must not exceed 524288 bytes',
+      });
+      return;
+    }
+  }
 });
 
-const PROPOSE_MEMORY_BODY_SCHEMA = z.object({
-  memoryId: z.string().uuid().optional(),
-  orgId: z.string().uuid().nullable().optional(),
-  scopeRef: z.string().trim().min(1),
-  factKey: z.string().trim().min(1).nullable().optional(),
-  purpose: z.string().trim().min(1),
-  rightsRef: z.string().trim().min(1).default('internal'),
-  kind: z.enum(MEMORY_KINDS),
-  epistemicType: z.enum(EPISTEMIC_TYPES),
-  title: z.string().trim().min(1),
-  contentText: z.string().trim().min(1),
-  contentRef: z.string().trim().min(1).nullable().optional(),
-  sourceRef: z.string().trim().min(1),
-  evidenceRefs: z.array(z.string().trim().min(1)).optional(),
-  validFromIso: z.string().trim().min(1).optional(),
-  validUntilIso: z.string().trim().min(1).nullable().optional(),
-  idempotencyKey: z.string().trim().min(1).optional(),
-});
+const MEMORY_ID_PARAM_SCHEMA = z.object({ memoryId: z.string().uuid() }).strict();
+const CONFLICT_ID_PARAM_SCHEMA = z.object({ conflictId: z.string().uuid() }).strict();
+const CAPABILITY_ID_PARAM_SCHEMA = z.object({ capabilityId: z.string().uuid() }).strict();
+const VERSION_ID_PARAM_SCHEMA = z.object({ versionId: z.string().uuid() }).strict();
+const PROPOSAL_ID_PARAM_SCHEMA = z.object({ proposalId: z.string().uuid() }).strict();
+const EXPERIMENT_ID_PARAM_SCHEMA = z.object({ experimentId: z.string().uuid() }).strict();
 
-const VERIFY_MEMORY_BODY_SCHEMA = z.object({
-  version: z.number().int().positive().optional(),
-  verdict: z.enum(EVALUATION_VERDICTS),
-  evidenceRefs: z.array(z.string().trim().min(1)).optional(),
-  notes: z.string().optional(),
-  idempotencyKey: z.string().trim().min(1).optional(),
-});
+const LIST_MEMORIES_QUERY_SCHEMA = z
+  .object({
+    scopeRef: z.string().trim().min(1).optional(),
+    factKey: z.string().trim().min(1).optional(),
+    purpose: z.string().trim().min(1).optional(),
+    rightsRef: z.string().trim().min(1).optional(),
+    kind: z.enum(MEMORY_KINDS).optional(),
+    epistemicType: z.enum(EPISTEMIC_TYPES).optional(),
+    status: z.enum(MEMORY_STATUSES).optional(),
+    stale: BOOLEAN_QUERY_SCHEMA.optional(),
+    limit: positiveIntQuerySchema(1000).optional(),
+  })
+  .strict();
 
-const PROMOTE_MEMORY_BODY_SCHEMA = z.object({
-  expectedVersion: z.number().int().positive().optional(),
-  idempotencyKey: z.string().trim().min(1).optional(),
-});
+const LIST_MEMORY_CONFLICTS_QUERY_SCHEMA = z
+  .object({
+    status: z.enum(['OPEN', 'RESOLVED']).optional(),
+    scopeRef: z.string().trim().min(1).optional(),
+    factKey: z.string().trim().min(1).optional(),
+    limit: positiveIntQuerySchema(1000).optional(),
+  })
+  .strict();
 
-const RESOLVE_CONFLICT_BODY_SCHEMA = z.object({
-  winningMemoryId: z.string().uuid().nullable().optional(),
-  resolutionNote: z.string().trim().min(1).optional(),
-  supersedeLosing: z.boolean().optional(),
-  losingStatus: z.enum(['ARCHIVED', 'INVALIDATED']).optional(),
-  idempotencyKey: z.string().trim().min(1).optional(),
-});
+const PROPOSE_MEMORY_BODY_SCHEMA = z
+  .object({
+    memoryId: z.string().uuid().optional(),
+    orgId: z.string().uuid().nullable().optional(),
+    scopeRef: z.string().trim().min(1),
+    factKey: z.string().trim().min(1).nullable().optional(),
+    purpose: z.string().trim().min(1),
+    rightsRef: z.string().trim().min(1).default('internal'),
+    kind: z.enum(MEMORY_KINDS),
+    epistemicType: z.enum(EPISTEMIC_TYPES),
+    title: z.string().trim().min(1),
+    contentText: z.string().trim().min(1),
+    contentRef: z.string().trim().min(1).nullable().optional(),
+    sourceRef: z.string().trim().min(1),
+    evidenceRefs: z.array(z.string().trim().min(1)).optional(),
+    validFromIso: z.string().trim().min(1).optional(),
+    validUntilIso: z.string().trim().min(1).nullable().optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
 
-const ADD_LINEAGE_BODY_SCHEMA = z.object({
-  sourceRef: z.string().trim().min(1),
-  targetRef: z.string().trim().min(1),
-  relation: z.enum(LINEAGE_RELATIONS),
-  metadata: z.record(z.unknown()).optional(),
-  idempotencyKey: z.string().trim().min(1).optional(),
-});
+const VERIFY_MEMORY_BODY_SCHEMA = z
+  .object({
+    version: z.number().int().positive().optional(),
+    verdict: z.enum(EVALUATION_VERDICTS),
+    evidenceRefs: z.array(z.string().trim().min(1)).optional(),
+    notes: z.string().optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
 
-const REVOKE_MEMORY_BODY_SCHEMA = z.object({
-  memoryId: z.string().uuid().optional(),
-  sourceRef: z.string().trim().min(1).optional(),
-  reason: z.string().trim().min(1),
-  maxLineageNodes: z.number().int().positive().optional(),
-  idempotencyKey: z.string().trim().min(1).optional(),
-});
+const PROMOTE_MEMORY_BODY_SCHEMA = z
+  .object({
+    expectedVersion: z.number().int().positive().optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
 
-const QUERY_BITEMPORAL_BODY_SCHEMA = z.object({
-  asKnownAtIso: z.string().trim().min(1).optional(),
-  effectiveAtIso: z.string().trim().min(1).optional(),
-  scopeRef: z.string().trim().min(1).optional(),
-  factKey: z.string().trim().min(1).optional(),
-  purpose: z.string().trim().min(1).optional(),
-  rightsRef: z.string().trim().min(1).optional(),
-  kind: z.enum(MEMORY_KINDS).optional(),
-  includeOpenConflicts: z.boolean().optional(),
-  limit: z.number().int().positive().max(1000).optional(),
-});
+const RESOLVE_CONFLICT_BODY_SCHEMA = z
+  .object({
+    winningMemoryId: z.string().uuid().nullable().optional(),
+    resolutionNote: z.string().trim().min(1).optional(),
+    supersedeLosing: z.boolean().optional(),
+    losingStatus: z.enum(['ARCHIVED', 'INVALIDATED']).optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
 
-const QUERY_HYBRID_RAG_BODY_SCHEMA = z.object({
-  queryText: z.string().trim().min(1),
-  asKnownAtIso: z.string().trim().min(1).optional(),
-  effectiveAtIso: z.string().trim().min(1).optional(),
-  scopeRef: z.string().trim().min(1).optional(),
-  factKey: z.string().trim().min(1).optional(),
-  purpose: z.string().trim().min(1).optional(),
-  rightsRef: z.string().trim().min(1).optional(),
-  kind: z.enum(MEMORY_KINDS).optional(),
-  limit: z.number().int().positive().max(100).optional(),
-  candidateLimit: z.number().int().positive().max(200).optional(),
-  rrfK: z.number().int().positive().optional(),
-});
+const ADD_LINEAGE_BODY_SCHEMA = z
+  .object({
+    sourceRef: z.string().trim().min(1),
+    targetRef: z.string().trim().min(1),
+    relation: z.enum(LINEAGE_RELATIONS),
+    metadata: z.record(z.unknown()).optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
 
-const LIST_CAPABILITIES_QUERY_SCHEMA = z.object({
-  kind: z.enum(CAPABILITY_KINDS).optional(),
-  enabledOnly: BOOLEAN_QUERY_SCHEMA.optional(),
-  includeQuarantined: BOOLEAN_QUERY_SCHEMA.optional(),
-  slugPrefix: z.string().trim().min(1).optional(),
-  limit: z.coerce.number().int().positive().max(1000).optional(),
-});
+const REVOKE_MEMORY_BODY_SCHEMA = z
+  .object({
+    memoryId: z.string().uuid().optional(),
+    sourceRef: z.string().trim().min(1).optional(),
+    reason: z.string().trim().min(1),
+    maxLineageNodes: z.number().int().positive().max(4096).optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
 
-const CAPABILITY_SCOPE_CEILING_SCHEMA = z.object({
-  allowedPermissions: z.array(z.string().trim().min(1)).optional(),
-  allowedScopes: z.array(z.string().trim().min(1)).optional(),
-  maxCostMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
-  networkMode: z.enum(['none', 'restricted']).optional(),
-});
+const QUERY_BITEMPORAL_BODY_SCHEMA = z
+  .object({
+    asKnownAtIso: z.string().trim().min(1).optional(),
+    effectiveAtIso: z.string().trim().min(1).optional(),
+    scopeRef: z.string().trim().min(1).optional(),
+    factKey: z.string().trim().min(1).optional(),
+    purpose: z.string().trim().min(1).optional(),
+    rightsRef: z.string().trim().min(1).optional(),
+    kind: z.enum(MEMORY_KINDS).optional(),
+    includeOpenConflicts: z.boolean().optional(),
+    limit: z.number().int().positive().max(1000).optional(),
+  })
+  .strict();
 
-const CAPABILITY_COMPOSITION_SCHEMA = z.object({
-  nodes: z.array(
-    z.object({
-      id: z.string().trim().min(1),
-      kind: z.enum(CAPABILITY_KINDS),
-      inputType: z.string().trim().min(1),
-      outputType: z.string().trim().min(1),
-      worstCaseCostMicroUsd: MICRO_USD_INPUT_SCHEMA,
-    }),
-  ),
-  edges: z.array(
-    z.object({
-      fromNodeId: z.string().trim().min(1),
-      toNodeId: z.string().trim().min(1),
-    }),
-  ),
-  budgetCeilingMicroUsd: MICRO_USD_INPUT_SCHEMA,
-});
+const QUERY_HYBRID_RAG_BODY_SCHEMA = z
+  .object({
+    queryText: z.string().trim().min(1),
+    asKnownAtIso: z.string().trim().min(1).optional(),
+    effectiveAtIso: z.string().trim().min(1).optional(),
+    scopeRef: z.string().trim().min(1).optional(),
+    factKey: z.string().trim().min(1).optional(),
+    purpose: z.string().trim().min(1).optional(),
+    rightsRef: z.string().trim().min(1).optional(),
+    kind: z.enum(MEMORY_KINDS).optional(),
+    limit: z.number().int().positive().max(100).optional(),
+    candidateLimit: z.number().int().positive().max(200).optional(),
+    rrfK: z.number().int().positive().optional(),
+  })
+  .strict();
 
-const REGISTER_CAPABILITY_VERSION_BODY_SCHEMA = z.object({
-  slug: z.string().trim().min(1),
-  kind: z.enum(CAPABILITY_KINDS),
-  ownerOrgId: z.string().uuid().nullable().optional(),
-  description: z.string().optional(),
-  contentHash: SHA256_HEX_SCHEMA,
-  artifactRef: z.string().trim().min(1).nullable().optional(),
-  spec: z.record(z.unknown()).optional(),
-  scopeCeiling: CAPABILITY_SCOPE_CEILING_SCHEMA.optional(),
-  upperScopeCeiling: CAPABILITY_SCOPE_CEILING_SCHEMA.optional(),
-  dependencies: z.array(z.string().uuid()).optional(),
-  sourceMemoryRefs: z.array(z.string().trim().min(1)).optional(),
-  worstCaseCostMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
-  composition: CAPABILITY_COMPOSITION_SCHEMA.optional(),
-  idempotencyKey: z.string().trim().min(1).optional(),
-});
+const LIST_CAPABILITIES_QUERY_SCHEMA = z
+  .object({
+    kind: z.enum(CAPABILITY_KINDS).optional(),
+    enabledOnly: BOOLEAN_QUERY_SCHEMA.optional(),
+    includeQuarantined: BOOLEAN_QUERY_SCHEMA.optional(),
+    slugPrefix: z.string().trim().min(1).optional(),
+    limit: positiveIntQuerySchema(1000).optional(),
+  })
+  .strict();
 
-const RECORD_EVALUATION_BODY_SCHEMA = z.object({
-  datasetRef: z.string().trim().min(1),
-  datasetHash: SHA256_HEX_SCHEMA,
-  rubricHash: SHA256_HEX_SCHEMA,
-  verdict: z.enum(EVALUATION_VERDICTS),
-  evidenceRef: z.string().trim().min(1).nullable().optional(),
-  report: z.record(z.unknown()).optional(),
-  profileMetrics: z
-    .object({
-      sampleSize: z.number().int().nonnegative(),
-      observedPasses: z.number().int().nonnegative(),
-      unknownCount: z.number().int().nonnegative(),
-      p95LatencyMs: z.number().int().nonnegative().optional(),
-      avgCostMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
-    })
-    .optional(),
-  idempotencyKey: z.string().trim().min(1).optional(),
-});
+const CAPABILITY_SCOPE_CEILING_SCHEMA = z
+  .object({
+    allowedPermissions: z.array(z.string().trim().min(1)).optional(),
+    allowedScopes: z.array(z.string().trim().min(1)).optional(),
+    maxCostMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
+    networkMode: z.enum(['none', 'restricted']).optional(),
+  })
+  .strict();
 
-const TRANSITION_CAPABILITY_BODY_SCHEMA = z.object({
-  targetStatus: z.enum(CAPABILITY_VERSION_STATUSES),
-  reason: z.string().optional(),
-  idempotencyKey: z.string().trim().min(1).optional(),
-});
+const CAPABILITY_COMPOSITION_SCHEMA = z
+  .object({
+    nodes: z.array(
+      z
+        .object({
+          id: z.string().trim().min(1),
+          kind: z.enum(CAPABILITY_KINDS),
+          inputType: z.string().trim().min(1),
+          outputType: z.string().trim().min(1),
+          worstCaseCostMicroUsd: MICRO_USD_INPUT_SCHEMA,
+        })
+        .strict(),
+    ),
+    edges: z.array(
+      z
+        .object({
+          fromNodeId: z.string().trim().min(1),
+          toNodeId: z.string().trim().min(1),
+        })
+        .strict(),
+    ),
+    budgetCeilingMicroUsd: MICRO_USD_INPUT_SCHEMA,
+  })
+  .strict();
 
-const PUBLISH_CAPABILITY_BODY_SCHEMA = z.object({
-  capabilityVersionId: z.string().uuid(),
-  targetStatus: z.enum(['CANARY', 'ACTIVE']).optional(),
-  expectedHeadCasVersion: z.number().int().positive().optional(),
-  budgetCeilingMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
-  reason: z.string().optional(),
-  idempotencyKey: z.string().trim().min(1).optional(),
-});
+const REGISTER_CAPABILITY_VERSION_BODY_SCHEMA = z
+  .object({
+    slug: z.string().trim().min(1),
+    kind: z.enum(CAPABILITY_KINDS),
+    ownerOrgId: z.string().uuid().nullable().optional(),
+    description: z.string().optional(),
+    contentHash: SHA256_HEX_SCHEMA,
+    artifactRef: z.string().trim().min(1).nullable().optional(),
+    spec: z.record(z.unknown()).optional(),
+    scopeCeiling: CAPABILITY_SCOPE_CEILING_SCHEMA.optional(),
+    upperScopeCeiling: CAPABILITY_SCOPE_CEILING_SCHEMA.optional(),
+    dependencies: z.array(z.string().uuid()).optional(),
+    sourceMemoryRefs: z.array(z.string().trim().min(1)).optional(),
+    worstCaseCostMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
+    composition: CAPABILITY_COMPOSITION_SCHEMA.optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
 
-const QUARANTINE_CAPABILITY_BODY_SCHEMA = z.object({
-  versionId: z.string().uuid().optional(),
-  action: z.enum(['QUARANTINE', 'REVOKE']).default('QUARANTINE'),
-  reason: z.string().trim().min(1),
-  idempotencyKey: z.string().trim().min(1).optional(),
-});
+const RECORD_EVALUATION_BODY_SCHEMA = z
+  .object({
+    datasetRef: z.string().trim().min(1),
+    datasetHash: SHA256_HEX_SCHEMA,
+    rubricHash: SHA256_HEX_SCHEMA,
+    verdict: z.enum(EVALUATION_VERDICTS),
+    evidenceRef: z.string().trim().min(1).nullable().optional(),
+    report: z.record(z.unknown()).optional(),
+    profileMetrics: z
+      .object({
+        sampleSize: z.number().int().nonnegative(),
+        observedPasses: z.number().int().nonnegative(),
+        unknownCount: z.number().int().nonnegative(),
+        p95LatencyMs: z.number().int().nonnegative().optional(),
+        avgCostMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
+      })
+      .strict()
+      .optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
 
-const RESOLVE_CAPABILITY_QUERY_SCHEMA = z.object({
-  slug: z.string().trim().min(1).optional(),
-  pinnedVersionId: z.string().uuid().optional(),
-  requireDispatchable: BOOLEAN_QUERY_SCHEMA.optional(),
-});
+const TRANSITION_CAPABILITY_BODY_SCHEMA = z
+  .object({
+    targetStatus: z.enum(CAPABILITY_VERSION_STATUSES),
+    reason: z.string().optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
 
-const DETECT_FRICTION_BODY_SCHEMA = z.object({
-  orgId: z.string().uuid().optional(),
-  scopeRef: z.string().trim().min(1).optional(),
-  purpose: z.string().trim().min(1).optional(),
-  minOccurrences: z.number().int().positive().optional(),
-  minAvgCostMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
-  limit: z.number().int().positive().max(500).optional(),
-});
+const PUBLISH_CAPABILITY_BODY_SCHEMA = z
+  .object({
+    capabilityVersionId: z.string().uuid(),
+    targetStatus: z.enum(['CANARY', 'ACTIVE']).optional(),
+    expectedHeadCasVersion: z.number().int().positive().optional(),
+    budgetCeilingMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
+    reason: z.string().optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
 
-const LIST_PROPOSALS_QUERY_SCHEMA = z.object({
-  status: z.enum(CHANGE_PROPOSAL_STATUSES).optional(),
-  limit: z.coerce.number().int().positive().max(500).optional(),
-});
+const QUARANTINE_CAPABILITY_BODY_SCHEMA = z
+  .object({
+    versionId: z.string().uuid().optional(),
+    action: z.enum(['QUARANTINE', 'REVOKE']).default('QUARANTINE'),
+    reason: z.string().trim().min(1),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
 
-const PROPOSE_CHANGE_BODY_SCHEMA = z.object({
-  title: z.string().trim().min(1),
-  targetCapabilitySlug: z.string().trim().min(1),
-  baselineHash: SHA256_HEX_SCHEMA,
-  touchedPaths: z.array(z.string()),
-  diffText: z.string().optional(),
-  lineageTargetRefs: z.array(z.string()).optional(),
-  agentSelfReportedDomains: z.array(z.string()).optional(),
-  trafficCapBps: z.number().int().min(0).max(10_000).optional(),
-  costCapMicroUsd: MICRO_USD_INPUT_SCHEMA,
-  idempotencyKey: z.string().trim().min(1).optional(),
-});
+const RESOLVE_CAPABILITY_QUERY_SCHEMA = z
+  .object({
+    slug: z.string().trim().min(1).optional(),
+    pinnedVersionId: z.string().uuid().optional(),
+    requireDispatchable: BOOLEAN_QUERY_SCHEMA.optional(),
+  })
+  .strict();
 
-const RUN_RD_TASK_BODY_SCHEMA = z.object({
-  rdClientRequestKey: z.string().trim().min(1),
-  capabilityKind: z.enum(CAPABILITY_KINDS).optional(),
-  workspacePath: z.string().trim().min(1).optional(),
-  prompt: z.string().optional(),
-  command: z.array(z.string()).optional(),
-  inputFiles: z.record(z.string()).optional(),
-  outputFilePaths: z.array(z.string()).optional(),
-  entryScriptPath: z.string().trim().min(1).optional(),
-  toolName: z.string().trim().min(1).optional(),
-  agentSelfReportedDomains: z.array(z.string()).optional(),
-  rdCostMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
-  worstCaseCostMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
-  timeoutMs: z.number().int().positive().optional(),
-  env: z.record(z.string()).optional(),
-  idempotencyKey: z.string().trim().min(1).optional(),
-});
+const DETECT_FRICTION_BODY_SCHEMA = z
+  .object({
+    orgId: z.string().uuid().optional(),
+    scopeRef: z.string().trim().min(1).optional(),
+    purpose: z.string().trim().min(1).optional(),
+    minOccurrences: z.number().int().positive().optional(),
+    minAvgCostMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
+    limit: z.number().int().positive().max(500).optional(),
+  })
+  .strict();
 
-const HOLDOUT_ITEM_SCHEMA = z.object({
-  id: z.string(),
-  canonicalId: z.string(),
-  duplicateKind: z.enum(['canonical', 'exact_duplicate', 'near_duplicate']),
-  source: z.string(),
-  publishedAt: z.string(),
-  title: z.string(),
-  url: z.string(),
-  summary: z.string(),
-  tags: z.array(z.string()),
-});
+const LIST_PROPOSALS_QUERY_SCHEMA = z
+  .object({
+    status: z.enum(CHANGE_PROPOSAL_STATUSES).optional(),
+    limit: positiveIntQuerySchema(500).optional(),
+  })
+  .strict();
 
-const VERIFY_CHANGE_CANDIDATE_BODY_SCHEMA = z.object({
-  datasetId: z.string().trim().min(1).optional(),
-  holdoutItems: z.array(HOLDOUT_ITEM_SCHEMA).optional(),
-  expectedContentSha256: SHA256_HEX_SCHEMA.optional(),
-  rubricHash: SHA256_HEX_SCHEMA.optional(),
-  evalCostMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
-  timeoutMs: z.number().int().positive().optional(),
-  idempotencyKey: z.string().trim().min(1).optional(),
-});
+const PROPOSE_CHANGE_BODY_SCHEMA = z
+  .object({
+    title: z.string().trim().min(1),
+    targetCapabilitySlug: z.string().trim().min(1),
+    baselineHash: SHA256_HEX_SCHEMA,
+    touchedPaths: z.array(z.string()),
+    diffText: z.string().optional(),
+    lineageTargetRefs: z.array(z.string()).optional(),
+    agentSelfReportedDomains: z.array(z.string()).optional(),
+    trafficCapBps: z.number().int().min(0).max(10_000).optional(),
+    costCapMicroUsd: MICRO_USD_INPUT_SCHEMA,
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
 
-const DECIDE_PROPOSAL_BODY_SCHEMA = z.object({
-  decision: z.enum(CHANGE_DECISIONS),
-  currentBaselineHash: SHA256_HEX_SCHEMA.optional(),
-  evaluationId: z.string().uuid().optional(),
-  diffText: z.string().optional(),
-  toolName: z.string().trim().min(1).optional(),
-  revokeAction: z.enum(['QUARANTINE', 'REVOKE']).optional(),
-  reason: z.string().trim().min(1),
-  idempotencyKey: z.string().trim().min(1).optional(),
-});
+const RUN_RD_TASK_BODY_SCHEMA = z
+  .object({
+    rdClientRequestKey: z.string().trim().min(1),
+    capabilityKind: z.enum(CAPABILITY_KINDS).optional(),
+    workspacePath: z.string().trim().min(1).optional(),
+    prompt: z.string().optional(),
+    command: z
+      .array(z.string())
+      .min(1)
+      .max(16)
+      .refine(
+        (cmd) => cmd[0] !== undefined && ALLOWED_RD_EXECUTABLES.has(cmd[0]),
+        'command[0] must be one of python3, python, node, sh',
+      )
+      .optional(),
+    inputFiles: RD_INPUT_FILES_SCHEMA.optional(),
+    outputFilePaths: z.array(z.string()).optional(),
+    entryScriptPath: z.string().trim().min(1).optional(),
+    toolName: z.string().trim().min(1).optional(),
+    agentSelfReportedDomains: z.array(z.string()).optional(),
+    rdCostMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
+    worstCaseCostMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
+    timeoutMs: z.number().int().positive().max(300_000).optional(),
+    env: SAFE_STRING_RECORD_SCHEMA.optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
 
-const RECORD_EXECUTION_EXPERIENCE_BODY_SCHEMA = z.object({
-  orgId: z.string().uuid().nullable().optional(),
-  taskId: z.string().uuid().nullable().optional(),
-  capabilityId: z.string().uuid().nullable().optional(),
-  capabilityVersionId: z.string().uuid().nullable().optional(),
-  manifestId: z.string().uuid().nullable().optional(),
-  scopeRef: z.string().trim().min(1),
-  purpose: z.string().trim().min(1),
-  rightsRef: z.string().trim().min(1).default('internal'),
-  outcomeKind: z.enum(['SUCCESS', 'FAILURE']),
-  summaryText: z.string().trim().min(1),
-  sanitizedPayload: z.record(z.unknown()).optional(),
-  costMicroUsd: MICRO_USD_INPUT_SCHEMA,
-  durationMs: z.number().int().nonnegative(),
-  idempotencyKey: z.string().trim().min(1).optional(),
-});
+const VERIFY_CHANGE_CANDIDATE_BODY_SCHEMA = z
+  .object({
+    datasetId: z.literal('HOLDOUT_NEWS_BATCH_V1').optional(),
+    rubricHash: SHA256_HEX_SCHEMA.optional(),
+    evalCostMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
+    timeoutMs: z.number().int().positive().max(300_000).optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
 
-const QUERY_EXECUTION_RAG_BODY_SCHEMA = z.object({
-  queryText: z.string().trim().min(1),
-  scopeRef: z.string().trim().min(1).optional(),
-  purpose: z.string().trim().min(1).optional(),
-  rightsRef: z.string().trim().min(1).optional(),
-  outcomeKind: z.enum(['SUCCESS', 'FAILURE']).optional(),
-  capabilityId: z.string().uuid().optional(),
-  limit: z.number().int().positive().max(100).optional(),
-  candidateLimit: z.number().int().positive().max(200).optional(),
-  rrfK: z.number().int().positive().optional(),
-});
+const DECIDE_PROPOSAL_BODY_SCHEMA = z
+  .object({
+    decision: z.enum(CHANGE_DECISIONS),
+    currentBaselineHash: SHA256_HEX_SCHEMA.optional(),
+    evaluationId: z.string().uuid().optional(),
+    diffText: z.string().optional(),
+    toolName: z.string().trim().min(1).optional(),
+    revokeAction: z.enum(['QUARANTINE', 'REVOKE']).optional(),
+    reason: z.string().trim().min(1),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
 
-const LIST_EXPERIMENTS_QUERY_SCHEMA = z.object({
-  status: z.enum(EXPERIMENT_STATUSES).optional(),
-  limit: z.coerce.number().int().positive().max(500).optional(),
-});
+const RECORD_EXECUTION_EXPERIENCE_BODY_SCHEMA = z
+  .object({
+    orgId: z.string().uuid().nullable().optional(),
+    taskId: z.string().uuid().nullable().optional(),
+    capabilityId: z.string().uuid().nullable().optional(),
+    capabilityVersionId: z.string().uuid().nullable().optional(),
+    manifestId: z.string().uuid().nullable().optional(),
+    scopeRef: z.string().trim().min(1),
+    purpose: z.string().trim().min(1),
+    rightsRef: z.string().trim().min(1).default('internal'),
+    outcomeKind: z.enum(['SUCCESS', 'FAILURE']),
+    summaryText: z.string().trim().min(1),
+    sanitizedPayload: z.record(z.unknown()).optional(),
+    costMicroUsd: MICRO_USD_INPUT_SCHEMA,
+    durationMs: z.number().int().nonnegative(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
 
-const CREATE_EXPERIMENT_BODY_SCHEMA = z.object({
-  name: z.string().trim().min(1),
-  protocolHash: SHA256_HEX_SCHEMA,
-  datasetRef: z.string().trim().min(1),
-  holdoutHash: SHA256_HEX_SCHEMA,
-  rubricHash: SHA256_HEX_SCHEMA,
-  maxAllowedRegressionBps: z.number().int().min(0).max(10_000).optional(),
-  amortizationRuns: z.number().int().positive().optional(),
-  idempotencyKey: z.string().trim().min(1).optional(),
-});
+const QUERY_EXECUTION_RAG_BODY_SCHEMA = z
+  .object({
+    queryText: z.string().trim().min(1),
+    scopeRef: z.string().trim().min(1).optional(),
+    purpose: z.string().trim().min(1).optional(),
+    rightsRef: z.string().trim().min(1).optional(),
+    outcomeKind: z.enum(['SUCCESS', 'FAILURE']).optional(),
+    capabilityId: z.string().uuid().optional(),
+    limit: z.number().int().positive().max(100).optional(),
+    candidateLimit: z.number().int().positive().max(200).optional(),
+    rrfK: z.number().int().positive().optional(),
+  })
+  .strict();
 
-const REGISTER_VARIANT_BODY_SCHEMA = z.object({
-  armCode: z.string().trim().min(1),
-  role: z.enum(['BASELINE', 'VARIANT']),
-  namespaceKey: z.string().trim().min(1),
-  capabilityId: z.string().uuid().nullable().optional(),
-  capabilityVersionId: z.string().uuid().nullable().optional(),
-  rdCostMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
-  maintenanceCostMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
-  idempotencyKey: z.string().trim().min(1).optional(),
-});
+const LIST_EXPERIMENTS_QUERY_SCHEMA = z
+  .object({
+    status: z.enum(EXPERIMENT_STATUSES).optional(),
+    limit: positiveIntQuerySchema(500).optional(),
+  })
+  .strict();
 
-const ASSIGN_SAMPLES_BODY_SCHEMA = z.object({
-  sampleKeys: z.array(z.string().trim().min(1)).min(1),
-  idempotencyKey: z.string().trim().min(1).optional(),
-});
+const CREATE_EXPERIMENT_BODY_SCHEMA = z
+  .object({
+    name: z.string().trim().min(1),
+    protocolHash: SHA256_HEX_SCHEMA,
+    datasetRef: z.string().trim().min(1),
+    holdoutHash: SHA256_HEX_SCHEMA,
+    rubricHash: SHA256_HEX_SCHEMA,
+    maxAllowedRegressionBps: z.number().int().min(0).max(10_000).optional(),
+    amortizationRuns: z.number().int().positive().optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
 
-const RECORD_OUTCOME_BODY_SCHEMA = z.object({
-  variantId: z.string().uuid(),
-  assignmentId: z.string().uuid(),
-  namespaceKey: z.string().trim().min(1),
-  verdict: z.enum(EVALUATION_VERDICTS),
-  outputSha256: SHA256_HEX_SCHEMA.nullable().optional(),
-  directInferenceMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
-  embeddingMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
-  toolSandboxMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
-  retryFailureMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
-  verificationMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
-  durationMs: z.number().int().nonnegative().optional(),
-  humanMinutes: z.number().int().nonnegative().optional(),
-  evidenceRef: z.string().trim().min(1).nullable().optional(),
-  idempotencyKey: z.string().trim().min(1).optional(),
-});
+const REGISTER_VARIANT_BODY_SCHEMA = z
+  .object({
+    armCode: z.string().trim().min(1),
+    role: z.enum(['BASELINE', 'VARIANT']),
+    namespaceKey: z.string().trim().min(1),
+    capabilityId: z.string().uuid().nullable().optional(),
+    capabilityVersionId: z.string().uuid().nullable().optional(),
+    rdCostMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
+    maintenanceCostMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
 
-const COMPLETE_EXPERIMENT_BODY_SCHEMA = z.object({
-  targetStatus: z.enum(['COMPLETED', 'ABORTED']).optional(),
-  reason: z.string().optional(),
-  idempotencyKey: z.string().trim().min(1).optional(),
-});
+const ASSIGN_SAMPLES_BODY_SCHEMA = z
+  .object({
+    sampleKeys: z.array(z.string().trim().min(1)).min(1),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
+
+const RECORD_OUTCOME_BODY_SCHEMA = z
+  .object({
+    variantId: z.string().uuid(),
+    assignmentId: z.string().uuid(),
+    namespaceKey: z.string().trim().min(1),
+    verdict: z.enum(EVALUATION_VERDICTS),
+    outputSha256: SHA256_HEX_SCHEMA.nullable().optional(),
+    directInferenceMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
+    embeddingMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
+    toolSandboxMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
+    retryFailureMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
+    verificationMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
+    durationMs: z.number().int().nonnegative().optional(),
+    humanMinutes: z.number().int().nonnegative().optional(),
+    evidenceRef: z.string().trim().min(1).nullable().optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
+
+const COMPLETE_EXPERIMENT_BODY_SCHEMA = z
+  .object({
+    targetStatus: z.enum(['COMPLETED', 'ABORTED']).optional(),
+    reason: z.string().optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
 
 function mapScopeCeiling(
   raw: z.output<typeof CAPABILITY_SCOPE_CEILING_SCHEMA> | undefined,
@@ -902,8 +1019,10 @@ export function registerEvolutionRoutes(
       reason: body.reason,
       ...(mcpGateway !== undefined
         ? {
-            onDisabled: (slug: string) => {
-              mcpGateway.unregisterTool(slug);
+            onDisabled: (_slug: string, disabledToolNames: readonly string[]) => {
+              for (const name of disabledToolNames) {
+                mcpGateway.unregisterTool(name);
+              }
             },
           }
         : {}),
@@ -1086,10 +1205,6 @@ export function registerEvolutionRoutes(
         idempotencyKey,
         proposalId: changeProposalId(params.proposalId),
         ...(body.datasetId !== undefined ? { datasetId: body.datasetId } : {}),
-        ...(body.holdoutItems !== undefined ? { holdoutItems: body.holdoutItems } : {}),
-        ...(body.expectedContentSha256 !== undefined
-          ? { expectedContentSha256: body.expectedContentSha256 }
-          : {}),
         ...(body.rubricHash !== undefined ? { rubricHash: body.rubricHash } : {}),
         ...(body.evalCostMicroUsd !== undefined ? { evalCostMicroUsd: body.evalCostMicroUsd } : {}),
         ...(body.timeoutMs !== undefined ? { timeoutMs: body.timeoutMs } : {}),

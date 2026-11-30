@@ -182,9 +182,11 @@ export function App() {
   const [quotaDirty, setQuotaDirty] = useState<boolean>(false);
   const quotaDirtyRef = useRef<boolean>(false);
   const requestSeqRef = useRef<number>(0);
+  const ragSeqRef = useRef<number>(0);
   const activeAbortRef = useRef<AbortController | null>(null);
   const retirementAbortRef = useRef<AbortController | null>(null);
   const experimentAbortRef = useRef<AbortController | null>(null);
+  const ragAbortRef = useRef<AbortController | null>(null);
   const selectedExperimentIdRef = useRef<string>(selectedExperimentId);
   const activeTokenRef = useRef<string>(activeToken);
 
@@ -200,6 +202,9 @@ export function App() {
   const [taskTierInput, setTaskTierInput] = useState<'T0' | 'T1' | 'T2' | 'T3' | 'T4' | 'T5'>('T0');
 
   const clearM2State = useCallback((): void => {
+    ragSeqRef.current += 1;
+    ragAbortRef.current?.abort();
+    ragAbortRef.current = null;
     setOrgTree(null);
     setServices([]);
     setOrgRoutes([]);
@@ -352,15 +357,17 @@ export function App() {
         setCapabilities(capList);
         setChangeProposals(propList);
         setExperiments(expList);
-        if (targetExp !== undefined) {
-          selectedExperimentIdRef.current = targetExp.experimentId;
-          setSelectedExperimentId(targetExp.experimentId);
-        } else {
-          selectedExperimentIdRef.current = '';
-          setSelectedExperimentId('');
+        if (selectedExperimentIdRef.current === currentSelectedExpId) {
+          if (targetExp !== undefined) {
+            selectedExperimentIdRef.current = targetExp.experimentId;
+            setSelectedExperimentId(targetExp.experimentId);
+          } else {
+            selectedExperimentIdRef.current = '';
+            setSelectedExperimentId('');
+          }
+          setExperimentDetail(nextExpDetail);
+          setExperimentReport(nextExpReport);
         }
-        setExperimentDetail(nextExpDetail);
-        setExperimentReport(nextExpReport);
         if (!quotaDirtyRef.current) {
           setMaxAgentsInput(String(ov.quota.maxAgents));
           setMaxRequestsInput(String(ov.quota.maxRequests));
@@ -397,12 +404,15 @@ export function App() {
     }
     return () => {
       requestSeqRef.current += 1;
+      ragSeqRef.current += 1;
       activeAbortRef.current?.abort();
       activeAbortRef.current = null;
       retirementAbortRef.current?.abort();
       retirementAbortRef.current = null;
       experimentAbortRef.current?.abort();
       experimentAbortRef.current = null;
+      ragAbortRef.current?.abort();
+      ragAbortRef.current = null;
     };
   }, [activeToken, refreshAll]);
 
@@ -429,12 +439,15 @@ export function App() {
       return;
     }
     requestSeqRef.current += 1;
+    ragSeqRef.current += 1;
     activeAbortRef.current?.abort();
     activeAbortRef.current = null;
     retirementAbortRef.current?.abort();
     retirementAbortRef.current = null;
     experimentAbortRef.current?.abort();
     experimentAbortRef.current = null;
+    ragAbortRef.current?.abort();
+    ragAbortRef.current = null;
     activeTokenRef.current = trimmed;
     setQuotaDirtyFlag(false);
     setOverview(null);
@@ -447,12 +460,15 @@ export function App() {
 
   const handleDisconnect = (): void => {
     requestSeqRef.current += 1;
+    ragSeqRef.current += 1;
     activeAbortRef.current?.abort();
     activeAbortRef.current = null;
     retirementAbortRef.current?.abort();
     retirementAbortRef.current = null;
     experimentAbortRef.current?.abort();
     experimentAbortRef.current = null;
+    ragAbortRef.current?.abort();
+    ragAbortRef.current = null;
     activeTokenRef.current = '';
     window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
     setQuotaDirtyFlag(false);
@@ -556,13 +572,21 @@ export function App() {
       setErrorBanner(null);
       try {
         const detail = await getExperimentApi(tokenForRequest, expId, controller.signal);
-        if (controller.signal.aborted || activeTokenRef.current !== tokenForRequest) {
+        if (
+          controller.signal.aborted ||
+          activeTokenRef.current !== tokenForRequest ||
+          selectedExperimentIdRef.current !== expId
+        ) {
           return;
         }
         setExperimentDetail(detail);
         if (includeReport) {
           const report = await fetchExperimentReport(tokenForRequest, expId, controller.signal);
-          if (controller.signal.aborted || activeTokenRef.current !== tokenForRequest) {
+          if (
+            controller.signal.aborted ||
+            activeTokenRef.current !== tokenForRequest ||
+            selectedExperimentIdRef.current !== expId
+          ) {
             return;
           }
           setExperimentReport(report);
@@ -583,6 +607,57 @@ export function App() {
           experimentAbortRef.current = null;
         }
         setBusyAction(false);
+      }
+    },
+    [handleApiError],
+  );
+
+  const handleRunHybridRag = useCallback(
+    async (input: {
+      readonly queryText: string;
+      readonly scopeRef?: string;
+      readonly purpose?: string;
+      readonly limit?: number;
+    }): Promise<boolean> => {
+      const tokenForRequest = activeTokenRef.current;
+      if (tokenForRequest.length === 0) {
+        return false;
+      }
+      const seq = ++ragSeqRef.current;
+      ragAbortRef.current?.abort();
+      const controller = new AbortController();
+      ragAbortRef.current = controller;
+      setBusyAction(true);
+      setErrorBanner(null);
+      try {
+        const res = await queryHybridRagApi(tokenForRequest, input, controller.signal);
+        if (
+          seq !== ragSeqRef.current ||
+          controller.signal.aborted ||
+          activeTokenRef.current !== tokenForRequest
+        ) {
+          return false;
+        }
+        setRagResult(res);
+        return true;
+      } catch (err: unknown) {
+        if (
+          seq !== ragSeqRef.current ||
+          controller.signal.aborted ||
+          activeTokenRef.current !== tokenForRequest ||
+          isAbortException(err)
+        ) {
+          return false;
+        }
+        handleApiError(err);
+        return false;
+      } finally {
+        if (ragAbortRef.current === controller) {
+          ragAbortRef.current = null;
+        }
+        if (seq === ragSeqRef.current) {
+          setBusyAction(false);
+        }
       }
     },
     [handleApiError],
@@ -1629,28 +1704,7 @@ export function App() {
                   );
                 })
               }
-              onRunHybridRag={async (input) => {
-                const tokenForRequest = activeTokenRef.current;
-                if (tokenForRequest.length === 0) {
-                  return false;
-                }
-                setBusyAction(true);
-                setErrorBanner(null);
-                try {
-                  const res = await queryHybridRagApi(tokenForRequest, input);
-                  if (activeTokenRef.current === tokenForRequest) {
-                    setRagResult(res);
-                  }
-                  return true;
-                } catch (err: unknown) {
-                  if (activeTokenRef.current === tokenForRequest) {
-                    handleApiError(err);
-                  }
-                  return false;
-                } finally {
-                  setBusyAction(false);
-                }
-              }}
+              onRunHybridRag={handleRunHybridRag}
               onRevokeMemoryOrSource={async (input) =>
                 await runMutation(async (token) => {
                   const res = await revokeMemoryOrSourceApi(token, input);

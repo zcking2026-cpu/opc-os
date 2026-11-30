@@ -1486,10 +1486,12 @@ export async function queryHybridRagApi(
     readonly purpose?: string;
     readonly limit?: number;
   },
+  signal?: AbortSignal,
 ): Promise<QueryHybridRagResponseDto> {
   return await requestJson<QueryHybridRagResponseDto>('/api/memory/rag', token, {
     method: 'POST',
     body: JSON.stringify(input),
+    ...(signal !== undefined ? { signal } : {}),
   });
 }
 

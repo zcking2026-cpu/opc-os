@@ -119,8 +119,8 @@ export function CapabilitiesTab(props: CapabilitiesTabProps) {
                 {filteredCapabilities.map((entry) => {
                   const capId = entry.capability.capabilityId;
                   const defaultVerId =
-                    entry.latestVersion?.versionId ??
                     entry.activeVersion?.versionId ??
+                    entry.latestVersion?.versionId ??
                     entry.versions[0]?.versionId ??
                     '';
                   const storedVerId = selectedVersionByCap[capId];
@@ -264,7 +264,6 @@ export function CapabilitiesTab(props: CapabilitiesTabProps) {
                                 capId,
                                 'QUARANTINE',
                                 reasonInput.trim(),
-                                selectedVersion?.versionId,
                               );
                             }}
                           >
@@ -283,7 +282,6 @@ export function CapabilitiesTab(props: CapabilitiesTabProps) {
                                 capId,
                                 'REVOKE',
                                 reasonInput.trim(),
-                                selectedVersion?.versionId,
                               );
                             }}
                           >

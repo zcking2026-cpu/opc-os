@@ -320,11 +320,11 @@ function assertUuidValue(raw: string, flagName: string): string {
   return raw;
 }
 
-function serializeCliJson(value: unknown): string {
+function serializeCliJson(value: unknown, indent = 2): string {
   return `${JSON.stringify(
     value,
     (_key, v) => (typeof v === 'bigint' ? v.toString() : v),
-    2,
+    indent,
   )}\n`;
 }
 
@@ -446,21 +446,27 @@ async function resolveCliToken(
 
 function formatCliError(err: unknown): string {
   if (err instanceof OpcError) {
-    return `${JSON.stringify({
-      error: {
-        code: err.code,
-        message: err.message,
-        ...(err.details !== undefined ? { details: err.details } : {}),
+    return serializeCliJson(
+      {
+        error: {
+          code: err.code,
+          message: err.message,
+          ...(err.details !== undefined ? { details: err.details } : {}),
+        },
       },
-    })}\n`;
+      0,
+    );
   }
   const message = err instanceof Error ? err.message : String(err);
-  return `${JSON.stringify({
-    error: {
-      code: 'CLI_ERROR',
-      message,
+  return serializeCliJson(
+    {
+      error: {
+        code: 'CLI_ERROR',
+        message,
+      },
     },
-  })}\n`;
+    0,
+  );
 }
 
 /**

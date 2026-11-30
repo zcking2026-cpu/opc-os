@@ -303,7 +303,7 @@ export interface QuarantineOrRevokeCapabilityInput {
   readonly versionId?: string;
   readonly action: 'QUARANTINE' | 'REVOKE';
   readonly reason: string;
-  readonly onDisabled?: (slug: string) => void;
+  readonly onDisabled?: (slug: string, disabledToolNames: readonly string[]) => void;
 }
 
 export interface QuarantineOrRevokeCapabilityResult {
@@ -312,6 +312,7 @@ export interface QuarantineOrRevokeCapabilityResult {
   readonly head: CapabilityHeadView;
   readonly release: CapabilityReleaseView;
   readonly headDisabled: boolean;
+  readonly disabledToolNames: readonly string[];
 }
 
 export interface ResolvePinnedCapabilityInput {
@@ -3695,6 +3696,17 @@ export async function quarantineOrRevokeCapabilityInTx(
   const headView = mapCapabilityHeadRow(updatedHeadRow);
   const releaseView = mapReleaseRow(releaseRow);
 
+  const disabledToolNameSet = new Set<string>();
+  for (const ver of updatedVersions) {
+    const parsedSpec = parseJsonRecord(ver.spec_json);
+    const rawToolName = parsedSpec['toolName'];
+    if (typeof rawToolName === 'string' && rawToolName.trim().length > 0) {
+      disabledToolNameSet.add(rawToolName.trim());
+    }
+  }
+  disabledToolNameSet.add(identityRow.slug);
+  const disabledToolNames = [...disabledToolNameSet];
+
   return {
     result: {
       capability: capabilityView,
@@ -3702,6 +3714,7 @@ export async function quarantineOrRevokeCapabilityInTx(
       head: headView,
       release: releaseView,
       headDisabled: shouldDisableHead,
+      disabledToolNames,
     },
     targetType: 'capability',
     targetId: capId,
@@ -3731,7 +3744,7 @@ export async function quarantineOrRevokeCapabilityInTx(
  * Instantly quarantines (`QUARANTINE`) or permanently revokes (`REVOKE`) a capability or version
  * (`PublishCapability`, `human | service` only).
  * Disables `capability_head` immediately, records immutable `capability_release`, emits outbox event,
- * and invokes `onDisabled(slug)` after the transaction commits.
+ * and invokes `onDisabled(slug, disabledToolNames)` after the transaction commits.
  */
 export async function quarantineOrRevokeCapability(
   bus: CommandBus,
@@ -3760,7 +3773,7 @@ export async function quarantineOrRevokeCapability(
   });
 
   if (!execResult.replayed && execResult.result.headDisabled && input.onDisabled !== undefined) {
-    input.onDisabled(execResult.result.capability.slug);
+    input.onDisabled(execResult.result.capability.slug, execResult.result.disabledToolNames);
   }
 
   return execResult;

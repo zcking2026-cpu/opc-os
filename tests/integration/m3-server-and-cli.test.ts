@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { runCli } from '../../apps/cli/src/cli.js';
 import { createOpcServer } from '../../apps/server/src/app.js';
+import { serializeJsonSafe } from '../../apps/server/src/http-utils.js';
 import {
   createExperiment,
   proposeMemory,
@@ -278,6 +279,150 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
             message: 'Sandboxed R&D/verification runtime dependencies are not configured on this server',
           },
         });
+
+        // 4b. Strict Zod validation: unknown fields (.strict()), invalid query limit, tampered /verify holdoutItems, unsafe /rd inputFiles/command/timeout, maxLineageNodes cap
+        const extraBodyFieldRes = await app.inject({
+          method: 'POST',
+          url: '/api/memory/propose',
+          headers: { authorization: `Bearer ${founderTokenA}` },
+          payload: {
+            scopeRef: 'company:shared',
+            purpose: 'ops',
+            rightsRef: 'internal',
+            kind: 'semantic',
+            epistemicType: 'Fact',
+            title: 'Extra Field Probe',
+            contentText: 'Should be rejected by .strict()',
+            sourceRef: 'source://strict-check',
+            unexpectedExtraField: true,
+            idempotencyKey: 'strict-extra-body-1',
+          },
+        });
+        expect(extraBodyFieldRes.statusCode).toBe(400);
+        expect(extraBodyFieldRes.json()).toMatchObject({ error: { code: 'VALIDATION_ERROR' } });
+
+        for (const badGetUrl of [
+          '/api/memory?unknownQuery=1',
+          '/api/memory/conflicts?unknownQuery=1',
+          '/api/capabilities?unknownQuery=1',
+          '/api/evolution/proposals?unknownQuery=1',
+          '/api/experiments?unknownQuery=1',
+          '/api/memory?limit=1e2',
+          '/api/memory?limit=10.0',
+          '/api/memory?limit=%2B10',
+          '/api/memory?limit=0',
+          '/api/memory?limit=1001',
+          '/api/capabilities?limit=1e2',
+          '/api/evolution/proposals?limit=501',
+          '/api/experiments?limit=10.0',
+          `/api/capabilities/${randomUUID()}/resolve?requireDispatchable=maybe`,
+          `/api/capabilities/${randomUUID()}/resolve?pinnedVersionId=bad`,
+          `/api/capabilities/${randomUUID()}/resolve?unknownParam=yes`,
+        ]) {
+          const res = await app.inject({
+            method: 'GET',
+            url: badGetUrl,
+            headers: { authorization: `Bearer ${founderTokenA}` },
+          });
+          expect(res.statusCode, `GET ${badGetUrl}`).toBe(400);
+          expect(res.json()).toMatchObject({ error: { code: 'VALIDATION_ERROR' } });
+        }
+
+        const customHoldoutVerifyRes = await app.inject({
+          method: 'POST',
+          url: `/api/evolution/proposals/${unwiredProp.proposalId}/verify`,
+          headers: { authorization: `Bearer ${founderTokenA}` },
+          payload: {
+            holdoutItems: [],
+            expectedContentSha256: sha256Hex('forged-holdout'),
+            idempotencyKey: 'verify-forged-holdout-1',
+          },
+        });
+        expect(customHoldoutVerifyRes.statusCode).toBe(400);
+        expect(customHoldoutVerifyRes.json()).toMatchObject({ error: { code: 'VALIDATION_ERROR' } });
+
+        const verifyDatasetOverrideRes = await app.inject({
+          method: 'POST',
+          url: `/api/evolution/proposals/${unwiredProp.proposalId}/verify`,
+          headers: { authorization: `Bearer ${founderTokenA}` },
+          payload: {
+            datasetId: 'CUSTOM_EASY_DATASET',
+            idempotencyKey: 'verify-bad-dataset-1',
+          },
+        });
+        expect(verifyDatasetOverrideRes.statusCode).toBe(400);
+        expect(verifyDatasetOverrideRes.json()).toMatchObject({ error: { code: 'VALIDATION_ERROR' } });
+
+        for (const [label, badRdPayload] of [
+          [
+            'reserved task.json inputFile',
+            {
+              rdClientRequestKey: 'rd-bad-taskjson',
+              inputFiles: { 'task.json': '{"forged":true}' },
+              idempotencyKey: 'rd-bad-1',
+            },
+          ],
+          [
+            'disallowed command executable',
+            {
+              rdClientRequestKey: 'rd-bad-cmd',
+              command: ['bash', '-c', 'echo hi'],
+              idempotencyKey: 'rd-bad-2',
+            },
+          ],
+          [
+            'excessive timeoutMs',
+            {
+              rdClientRequestKey: 'rd-bad-timeout',
+              timeoutMs: 300_001,
+              idempotencyKey: 'rd-bad-3',
+            },
+          ],
+        ] as const) {
+          const res = await app.inject({
+            method: 'POST',
+            url: `/api/evolution/proposals/${unwiredProp.proposalId}/rd`,
+            headers: { authorization: `Bearer ${founderTokenA}` },
+            payload: badRdPayload,
+          });
+          expect(res.statusCode, label).toBe(400);
+          expect(res.json()).toMatchObject({ error: { code: 'VALIDATION_ERROR' } });
+        }
+
+        const revokeTooManyNodesRes = await app.inject({
+          method: 'POST',
+          url: '/api/memory/revoke',
+          headers: { authorization: `Bearer ${founderTokenA}` },
+          payload: {
+            sourceRef: 'source://capped',
+            reason: 'Exceeds maxLineageNodes cap',
+            maxLineageNodes: 5000,
+            idempotencyKey: 'revoke-cap-exceeded-1',
+          },
+        });
+        expect(revokeTooManyNodesRes.statusCode).toBe(400);
+        expect(revokeTooManyNodesRes.json()).toMatchObject({ error: { code: 'VALIDATION_ERROR' } });
+
+        // 4c. serializeJsonSafe protects against cycles, depth > 32 BigInts, shared DAG refs, and prototype keys
+        const sharedLeaf = { cost: 42n };
+        const cyclicObj: Record<string, unknown> = { ok: 123n, sharedA: sharedLeaf, sharedB: sharedLeaf };
+        cyclicObj['self'] = cyclicObj;
+        Object.defineProperty(cyclicObj, 'constructor', { enumerable: true, value: 'polluted' });
+        const serializedCyclic = serializeJsonSafe(cyclicObj) as Record<string, unknown>;
+        expect(serializedCyclic).toEqual({
+          ok: '123',
+          sharedA: { cost: '42' },
+          sharedB: { cost: '42' },
+          self: '[Circular]',
+        });
+        expect(Object.hasOwn(serializedCyclic, 'constructor')).toBe(false);
+
+        let deepNode: unknown = 999n;
+        for (let i = 0; i < 34; i += 1) {
+          deepNode = { child: deepNode };
+        }
+        const deepSerialized = serializeJsonSafe(deepNode) as Record<string, unknown>;
+        expect(JSON.stringify(deepSerialized)).toContain('[MaxDepth]');
 
         // 5. Cross-tenant access with Tenant A token + forged headers -> 404 NOT_FOUND_OR_FORBIDDEN
         const forgedHeaders = {
@@ -1143,6 +1288,88 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
             unregisteredToolName: 'news.dedupe_batch',
           });
           expect(mcpGateway.hasTool('news.dedupe_batch')).toBe(false);
+
+          // 7. POST /api/capabilities/:id/quarantine unregisters live MCP tool whose spec.toolName !== capability.slug!
+          const aliasPropRes = await app.inject({
+            method: 'POST',
+            url: '/api/evolution/proposals',
+            headers: proposerHeaders,
+            payload: {
+              title: 'Build Alias News Deduper Tool',
+              targetCapabilitySlug: 'tools.news_alias',
+              baselineHash,
+              touchedPaths: ['tools/news_deduper/dedupe_news.py'],
+              trafficCapBps: 1000,
+              costCapMicroUsd: '500000',
+              idempotencyKey: 'http-evo-prop-alias',
+            },
+          });
+          expect(aliasPropRes.statusCode).toBe(201);
+          const aliasProp = aliasPropRes.json() as { proposalId: string };
+
+          const aliasRdRes = await app.inject({
+            method: 'POST',
+            url: `/api/evolution/proposals/${aliasProp.proposalId}/rd`,
+            headers: implHeaders,
+            payload: {
+              rdClientRequestKey: `rd-http-alias-${aliasProp.proposalId}`,
+              capabilityKind: 'Tool',
+              toolName: 'news.alias_live_tool',
+              rdCostMicroUsd: '40000',
+              worstCaseCostMicroUsd: '1000',
+              idempotencyKey: 'http-evo-rd-alias',
+            },
+          });
+          expect(aliasRdRes.statusCode).toBe(200);
+
+          const aliasVerifyRes = await app.inject({
+            method: 'POST',
+            url: `/api/evolution/proposals/${aliasProp.proposalId}/verify`,
+            headers: evalHeaders,
+            payload: {
+              evalCostMicroUsd: '10000',
+              idempotencyKey: 'http-evo-verify-alias',
+            },
+          });
+          expect(aliasVerifyRes.statusCode).toBe(200);
+
+          const aliasPromoteRes = await app.inject({
+            method: 'POST',
+            url: `/api/evolution/proposals/${aliasProp.proposalId}/decide`,
+            headers: founderHeaders,
+            payload: {
+              decision: 'PROMOTE',
+              currentBaselineHash: baselineHash,
+              toolName: 'news.alias_live_tool',
+              reason: 'Promote alias tool for capability quarantine test',
+              idempotencyKey: 'http-evo-promote-alias',
+            },
+          });
+          expect(aliasPromoteRes.statusCode).toBe(200);
+          const aliasPromoteBody = aliasPromoteRes.json() as {
+            registeredToolName: string | null;
+            capabilityPublishResult: { capability: { capabilityId: string } } | null;
+          };
+          expect(aliasPromoteBody.registeredToolName).toBe('news.alias_live_tool');
+          expect(mcpGateway.hasTool('news.alias_live_tool')).toBe(true);
+          const aliasCapId = aliasPromoteBody.capabilityPublishResult!.capability.capabilityId;
+
+          const capQuarantineAliasRes = await app.inject({
+            method: 'POST',
+            url: `/api/capabilities/${aliasCapId}/quarantine`,
+            headers: founderHeaders,
+            payload: {
+              action: 'QUARANTINE',
+              reason: 'Quarantine capability directly to verify spec.toolName unregister',
+              idempotencyKey: 'http-cap-quarantine-alias',
+            },
+          });
+          expect(capQuarantineAliasRes.statusCode).toBe(200);
+          expect(capQuarantineAliasRes.json()).toMatchObject({
+            headDisabled: true,
+            disabledToolNames: expect.arrayContaining(['news.alias_live_tool', 'tools.news_alias']),
+          });
+          expect(mcpGateway.hasTool('news.alias_live_tool')).toBe(false);
         } finally {
           await app.close();
           const containers = await listManagedContainersByPrefix(containerPrefix);
@@ -1294,7 +1521,7 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
         expect(typeof exRagBody.hits[0]!.costMicroUsd).toBe('string');
 
         // Quarantine capability -> Execution RAG immediately hides all referencing experiences
-        await app.inject({
+        const quarantineExecRes = await app.inject({
           method: 'POST',
           url: `/api/capabilities/${capReg.capability.capabilityId}/quarantine`,
           headers: founderHeaders,
@@ -1304,6 +1531,7 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
             idempotencyKey: 'exp-cap-quarantine',
           },
         });
+        expect(quarantineExecRes.statusCode).toBe(200);
         const postQuarantineExRag = await app.inject({
           method: 'POST',
           url: '/api/execution-rag/query',
@@ -1450,7 +1678,7 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
         }
 
         const badAssignments = assignFor(armCBad.variantId);
-        await app.inject({
+        const badOut0Res = await app.inject({
           method: 'POST',
           url: `/api/experiments/${exp.experimentId}/outcomes`,
           headers: producerHeaders,
@@ -1464,7 +1692,8 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
             idempotencyKey: 'out-cbad-0',
           },
         });
-        await app.inject({
+        expect(badOut0Res.statusCode).toBe(201);
+        const badOut1Res = await app.inject({
           method: 'POST',
           url: `/api/experiments/${exp.experimentId}/outcomes`,
           headers: producerHeaders,
@@ -1478,6 +1707,7 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
             idempotencyKey: 'out-cbad-1',
           },
         });
+        expect(badOut1Res.statusCode).toBe(201);
 
         const completeRes = await app.inject({
           method: 'POST',
@@ -1629,7 +1859,7 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
         expect(cliPropose.exitCode, cliPropose.stderr).toBe(0);
         const proposedMem = JSON.parse(cliPropose.stdout) as { memory: { memoryId: string } };
 
-        await fetch(`${baseUrl}/api/memory/${proposedMem.memory.memoryId}/verify`, {
+        const verifyMemResp = await fetch(`${baseUrl}/api/memory/${proposedMem.memory.memoryId}/verify`, {
           method: 'POST',
           headers: {
             authorization: `Bearer ${reviewer.result.apiToken!}`,
@@ -1637,7 +1867,8 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
           },
           body: JSON.stringify({ verdict: 'PASS', idempotencyKey: 'cli-mem-ver-1' }),
         });
-        await fetch(`${baseUrl}/api/memory/${proposedMem.memory.memoryId}/promote`, {
+        expect(verifyMemResp.status).toBe(200);
+        const promoteMemResp = await fetch(`${baseUrl}/api/memory/${proposedMem.memory.memoryId}/promote`, {
           method: 'POST',
           headers: {
             authorization: `Bearer ${founderToken}`,
@@ -1645,6 +1876,7 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
           },
           body: JSON.stringify({ idempotencyKey: 'cli-mem-prom-1' }),
         });
+        expect(promoteMemResp.status).toBe(200);
 
         const cliMemList = await runCli(
           ['memory', 'list', '--server-url', baseUrl, '--token', founderToken],
@@ -1721,24 +1953,29 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
             idempotencyKey: 'cli-cap-reg',
           }),
         });
+        expect(capRegResp.status).toBe(201);
         const capReg = (await capRegResp.json()) as {
           capability: { capabilityId: string };
           version: { versionId: string };
         };
-        await fetch(`${baseUrl}/api/capabilities/versions/${capReg.version.versionId}/evaluate`, {
-          method: 'POST',
-          headers: {
-            authorization: `Bearer ${reviewer.result.apiToken!}`,
-            'content-type': 'application/json',
+        const capEvalResp = await fetch(
+          `${baseUrl}/api/capabilities/versions/${capReg.version.versionId}/evaluate`,
+          {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${reviewer.result.apiToken!}`,
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify({
+              datasetRef: 'holdout:cli',
+              datasetHash: sha256Hex('cli-ds'),
+              rubricHash: sha256Hex('cli-rub'),
+              verdict: 'PASS',
+              idempotencyKey: 'cli-cap-eval',
+            }),
           },
-          body: JSON.stringify({
-            datasetRef: 'holdout:cli',
-            datasetHash: sha256Hex('cli-ds'),
-            rubricHash: sha256Hex('cli-rub'),
-            verdict: 'PASS',
-            idempotencyKey: 'cli-cap-eval',
-          }),
-        });
+        );
+        expect(capEvalResp.status).toBe(201);
 
         const cliCapPublish = await runCli(
           [
@@ -1806,7 +2043,7 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
         });
 
         // 3. CLI Evolution: proposals + experiments + report
-        await fetch(`${baseUrl}/api/evolution/proposals`, {
+        const evoPropResp = await fetch(`${baseUrl}/api/evolution/proposals`, {
           method: 'POST',
           headers: {
             authorization: `Bearer ${producer.result.apiToken!}`,
@@ -1821,6 +2058,7 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
             idempotencyKey: 'cli-evo-prop',
           }),
         });
+        expect(evoPropResp.status).toBe(201);
         const cliProposals = await runCli(
           [
             'evolution',
@@ -1852,6 +2090,7 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
             idempotencyKey: 'cli-exp-create',
           }),
         });
+        expect(expCreateResp.status).toBe(201);
         const expData = (await expCreateResp.json()) as { experimentId: string };
         const baseVarResp = await fetch(`${baseUrl}/api/experiments/${expData.experimentId}/variants`, {
           method: 'POST',
@@ -1866,6 +2105,7 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
             idempotencyKey: 'cli-exp-arm-a',
           }),
         });
+        expect(baseVarResp.status).toBe(201);
         const baseVar = (await baseVarResp.json()) as { variantId: string };
         const assignResp = await fetch(`${baseUrl}/api/experiments/${expData.experimentId}/assign`, {
           method: 'POST',
@@ -1875,10 +2115,11 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
           },
           body: JSON.stringify({ sampleKeys: ['s1'], idempotencyKey: 'cli-exp-assign' }),
         });
+        expect(assignResp.status).toBe(200);
         const assignData = (await assignResp.json()) as {
           assignments: Array<{ assignmentId: string }>;
         };
-        await fetch(`${baseUrl}/api/experiments/${expData.experimentId}/outcomes`, {
+        const outResp = await fetch(`${baseUrl}/api/experiments/${expData.experimentId}/outcomes`, {
           method: 'POST',
           headers: {
             authorization: `Bearer ${founderToken}`,
@@ -1894,6 +2135,7 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
             idempotencyKey: 'cli-exp-out',
           }),
         });
+        expect(outResp.status).toBe(201);
 
         const cliExperiments = await runCli(
           ['evolution', 'experiments', '--server-url', baseUrl, '--token', founderToken],
@@ -1917,6 +2159,45 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
         );
         expect(cliReport.exitCode).toBe(0);
         expect(JSON.parse(cliReport.stdout)).toMatchObject({
+          baseline: { armCode: 'A', totalFullCostMicroUsd: '150000', passRateBps: '10000' },
+        });
+
+        // 3b. CLI M3 direct-DB mode (without --server-url)
+        const directMemList = await runCli(['memory', 'list', '--token', founderToken], { pool });
+        expect(directMemList.exitCode, directMemList.stderr).toBe(0);
+        expect((JSON.parse(directMemList.stdout) as { memories: unknown[] }).memories).toHaveLength(1);
+
+        const directCapList = await runCli(['capability', 'list', '--token', founderToken], { pool });
+        expect(directCapList.exitCode, directCapList.stderr).toBe(0);
+        expect((JSON.parse(directCapList.stdout) as { capabilities: unknown[] }).capabilities).toHaveLength(1);
+
+        const directProposals = await runCli(
+          ['evolution', 'proposals', '--token', founderToken, '--status', 'DRAFT'],
+          { pool },
+        );
+        expect(directProposals.exitCode, directProposals.stderr).toBe(0);
+        expect((JSON.parse(directProposals.stdout) as { proposals: unknown[] }).proposals).toHaveLength(1);
+
+        const directExperiments = await runCli(
+          ['evolution', 'experiments', '--token', founderToken],
+          { pool },
+        );
+        expect(directExperiments.exitCode, directExperiments.stderr).toBe(0);
+        expect((JSON.parse(directExperiments.stdout) as { experiments: unknown[] }).experiments).toHaveLength(1);
+
+        const directReport = await runCli(
+          [
+            'evolution',
+            'report',
+            '--token',
+            founderToken,
+            '--experiment-id',
+            expData.experimentId,
+          ],
+          { pool },
+        );
+        expect(directReport.exitCode, directReport.stderr).toBe(0);
+        expect(JSON.parse(directReport.stdout)).toMatchObject({
           baseline: { armCode: 'A', totalFullCostMicroUsd: '150000', passRateBps: '10000' },
         });
 

@@ -48,6 +48,10 @@ export interface EvolutionLabTabProps {
 }
 
 export function EvolutionLabTab(props: EvolutionLabTabProps) {
+  function defaultDecisionReason(decision: ChangeDecisionDtoType): string {
+    return `Governance ${decision} via Console v0.3`;
+  }
+
   const {
     proposals,
     experiments,
@@ -131,7 +135,7 @@ export function EvolutionLabTab(props: EvolutionLabTabProps) {
     const decision = decisionByProposal[proposal.proposalId] ?? 'PROMOTE';
     const currentHash = (baselineByProposal[proposal.proposalId] ?? proposal.baselineHash).trim();
     const reason = (
-      reasonByProposal[proposal.proposalId] ?? `Governance ${decision} via Console v0.3`
+      reasonByProposal[proposal.proposalId] ?? defaultDecisionReason(decision)
     ).trim();
     if (reason.length === 0) {
       onValidationError('Decision reason must not be empty.');
@@ -267,7 +271,7 @@ export function EvolutionLabTab(props: EvolutionLabTabProps) {
                   const decisionVal = decisionByProposal[prop.proposalId] ?? 'PROMOTE';
                   const baselineVal = baselineByProposal[prop.proposalId] ?? prop.baselineHash;
                   const reasonVal =
-                    reasonByProposal[prop.proposalId] ?? `Governance ${decisionVal} via Console`;
+                    reasonByProposal[prop.proposalId] ?? defaultDecisionReason(decisionVal);
 
                   return (
                     <tr key={prop.proposalId}>
