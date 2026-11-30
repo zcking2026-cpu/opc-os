@@ -36,7 +36,7 @@ import {
   type TicketId,
 } from '@opc/shared';
 import type { Pool, PoolClient } from 'pg';
-import { CommandBus, type CommandExecutionResult } from '../bus.js';
+import { CommandBus, type CommandExecutionResult, type LockedCommandTx } from '../bus.js';
 import { withTransaction } from '../db/client.js';
 import {
   appendAuditLog,
@@ -840,6 +840,7 @@ export interface SetQuotaPolicyInput {
   readonly maxRequests: number;
   readonly maxQueued: number;
   readonly maxWaitMs: number;
+  readonly approvalRef?: string;
 }
 
 export interface SetQuotaPolicyResult {
@@ -849,11 +850,155 @@ export interface SetQuotaPolicyResult {
   readonly maxQueued: number;
   readonly maxWaitMs: number;
   readonly version: number;
+  readonly approvalRef: string | null;
   readonly currentNonRetiredAgents: number;
   readonly currentOccupiedRequestSlots: number;
   readonly headcountOverLimit: boolean;
   readonly requestsOverLimit: boolean;
   readonly overLimit: boolean;
+}
+
+export interface QuotaOverview {
+  readonly companyId: CompanyId;
+  readonly maxAgents: number;
+  readonly maxRequests: number;
+  readonly maxQueued: number;
+  readonly maxWaitMs: number;
+  readonly version: number;
+  readonly headcount: number;
+  readonly runningDistinctAgents: number;
+  readonly occupiedSlots: number;
+  readonly queuedCount: number;
+  readonly headcountOverLimit: boolean;
+  readonly requestsOverLimit: boolean;
+  readonly overLimit: boolean;
+}
+
+export interface GetQuotaOverviewInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+}
+
+/**
+ * Reads `opc.agent_quota_policy` together with the 4 separated live counters
+ * (`headcount`, `runningDistinctAgents`, `occupiedSlots`, `queuedCount`) inside an
+ * active `CommandBus` transaction.
+ */
+export async function getQuotaOverviewInTx(tx: LockedCommandTx): Promise<QuotaOverview> {
+  const policyRes = await tx.client.query<{
+    readonly max_agents: number;
+    readonly max_requests: number;
+    readonly max_queued: number;
+    readonly max_wait_ms: string | number;
+    readonly version: string | number;
+  }>(
+    `SELECT max_agents, max_requests, max_queued, max_wait_ms, version
+     FROM opc.agent_quota_policy
+     WHERE company_id = $1`,
+    [tx.companyId],
+  );
+  const policyRow = policyRes.rows[0];
+  if (policyRow === undefined) {
+    throw new OpcError('VALIDATION_ERROR', 'Agent quota policy is not configured for company');
+  }
+
+  const agentsRes = await tx.client.query<{ readonly agent_lifecycle: AgentLifecycle }>(
+    `SELECT agent_lifecycle
+     FROM opc.principal
+     WHERE company_id = $1 AND kind = 'agent'`,
+    [tx.companyId],
+  );
+  const headcount = countNonRetiredAgents(
+    agentsRes.rows.map((r) => ({ lifecycle: r.agent_lifecycle })),
+  );
+
+  const runningRes = await tx.client.query<{ readonly cnt: string | number }>(
+    `SELECT COUNT(DISTINCT l.worker_principal_id) AS cnt
+     FROM opc.lease l
+     JOIN opc.principal p
+       ON p.company_id = l.company_id
+      AND p.id = l.worker_principal_id
+     WHERE l.company_id = $1
+       AND p.kind = 'agent'
+       AND l.active = true
+       AND l.revoked = false
+       AND l.expires_at > clock_timestamp()
+       AND l.stop_epoch = $2
+       AND l.recovery_epoch = $3`,
+    [tx.companyId, tx.guard.stopEpoch, tx.guard.recoveryEpoch],
+  );
+  const runningDistinctAgents = parseSafeIntColumn(
+    runningRes.rows[0]?.cnt ?? 0,
+    'quota.runningDistinctAgents',
+  );
+
+  const occupiedRes = await tx.client.query<{ readonly state: RequestTicketState }>(
+    `SELECT state
+     FROM opc.agent_request_ticket
+     WHERE company_id = $1
+       AND state IN ('RESERVED', 'HANDOFF_MARKED', 'UNKNOWN')`,
+    [tx.companyId],
+  );
+  const occupiedSlots = countOccupiedRequestSlots(occupiedRes.rows);
+
+  const queuedRes = await tx.client.query<{ readonly cnt: string | number }>(
+    `SELECT COUNT(*) AS cnt
+     FROM opc.agent_request_ticket
+     WHERE company_id = $1
+       AND state = 'QUEUED'
+       AND expires_at > clock_timestamp()`,
+    [tx.companyId],
+  );
+  const queuedCount = parseSafeIntColumn(queuedRes.rows[0]?.cnt ?? 0, 'quota.queuedCount');
+
+  const maxAgents = policyRow.max_agents;
+  const maxRequests = policyRow.max_requests;
+  const maxQueued = policyRow.max_queued;
+  const maxWaitMs = parseSafeIntColumn(policyRow.max_wait_ms, 'agent_quota_policy.max_wait_ms');
+  const version = parseSafeIntColumn(policyRow.version, 'agent_quota_policy.version');
+  const headcountOverLimit = headcount > maxAgents;
+  const requestsOverLimit = occupiedSlots > maxRequests;
+  const overLimit = headcountOverLimit || requestsOverLimit;
+
+  return {
+    companyId: tx.companyId,
+    maxAgents,
+    maxRequests,
+    maxQueued,
+    maxWaitMs,
+    version,
+    headcount,
+    runningDistinctAgents,
+    occupiedSlots,
+    queuedCount,
+    headcountOverLimit,
+    requestsOverLimit,
+    overLimit,
+  };
+}
+
+/**
+ * Authorized read query returning the company's quota policy and 4 separated live counters (`QueryAuthorizedView`).
+ */
+export async function getQuotaOverview(
+  bus: CommandBus,
+  input: GetQuotaOverviewInput,
+): Promise<CommandExecutionResult<QuotaOverview>> {
+  return await bus.execute<QuotaOverview>({
+    command: 'QueryAuthorizedView',
+    companyId: input.companyId,
+    actorPrincipalId: input.actorPrincipalId,
+    payload: { view: 'QuotaOverview' },
+    handler: async (tx) => {
+      const overview = await getQuotaOverviewInTx(tx);
+      return {
+        result: overview,
+        targetType: 'agent_quota_policy',
+        targetId: tx.companyId,
+        auditSummary: 'Read quota policy & live counts',
+      };
+    },
+  });
 }
 
 /**
@@ -872,6 +1017,8 @@ export async function setQuotaPolicy(
     maxQueued: input.maxQueued,
     maxWaitMs: input.maxWaitMs,
   });
+  const approvalRef =
+    input.approvalRef !== undefined ? assertNonEmptyText(input.approvalRef, 'approvalRef') : null;
 
   return await bus.execute<SetQuotaPolicyResult>({
     command: 'SetQuotaPolicy',
@@ -881,6 +1028,7 @@ export async function setQuotaPolicy(
     payload: {
       expectedVersion,
       ...policy,
+      ...(approvalRef !== null ? { approvalRef } : {}),
     },
     handler: async (tx) => {
       const currentRes = await tx.client.query<{ readonly version: string | number }>(
@@ -953,6 +1101,7 @@ export async function setQuotaPolicy(
         companyId: tx.companyId,
         ...policy,
         version: nextVersion,
+        approvalRef,
         currentNonRetiredAgents,
         currentOccupiedRequestSlots,
         headcountOverLimit,
@@ -964,7 +1113,11 @@ export async function setQuotaPolicy(
         result,
         targetType: 'agent_quota_policy',
         targetId: tx.companyId,
-        auditSummary: `Updated quota policy to v${nextVersion}`,
+        auditSummary:
+          approvalRef !== null
+            ? `Updated quota policy to v${nextVersion} (approval=${approvalRef})`
+            : `Updated quota policy to v${nextVersion}`,
+        ...(approvalRef !== null ? { auditMetadata: { approvalRef } } : {}),
         events: [
           {
             eventType: 'quota.policy_updated',
@@ -976,6 +1129,7 @@ export async function setQuotaPolicy(
               currentNonRetiredAgents,
               currentOccupiedRequestSlots,
               overLimit,
+              ...(approvalRef !== null ? { approvalRef } : {}),
             },
           },
         ],
@@ -1186,6 +1340,7 @@ export interface RearmCompanyInput {
   readonly idempotencyKey: string;
   readonly expectedStopEpoch: number;
   readonly approvalRef: string;
+  readonly reason?: string;
 }
 
 export interface RearmCompanyResult {
@@ -1194,6 +1349,7 @@ export interface RearmCompanyResult {
   readonly stopEpoch: number;
   readonly recoveryEpoch: number;
   readonly approvalRef: string;
+  readonly reason: string | null;
 }
 
 /**
@@ -1206,6 +1362,7 @@ export async function rearmCompany(
 ): Promise<CommandExecutionResult<RearmCompanyResult>> {
   const expectedStopEpoch = assertNonNegativeSafeInt(input.expectedStopEpoch, 'expectedStopEpoch');
   const approvalRef = assertNonEmptyText(input.approvalRef, 'approvalRef');
+  const reason = input.reason !== undefined ? assertNonEmptyText(input.reason, 'reason') : null;
 
   return await bus.execute<RearmCompanyResult>({
     command: 'RearmCompany',
@@ -1215,6 +1372,7 @@ export async function rearmCompany(
     payload: {
       expectedStopEpoch,
       approvalRef,
+      ...(reason !== null ? { reason } : {}),
     },
     handler: async (tx) => {
       if (tx.guard.stopEpoch !== expectedStopEpoch) {
@@ -1257,13 +1415,21 @@ export async function rearmCompany(
         stopEpoch,
         recoveryEpoch,
         approvalRef,
+        reason,
       };
 
       return {
         result,
         targetType: 'company_guard',
         targetId: tx.companyId,
-        auditSummary: `Rearmed company with approval ${approvalRef}`,
+        auditSummary:
+          reason !== null
+            ? `Rearmed company with approval ${approvalRef}: ${reason}`
+            : `Rearmed company with approval ${approvalRef}`,
+        auditMetadata: {
+          approvalRef,
+          ...(reason !== null ? { reason } : {}),
+        },
         events: [
           {
             eventType: 'company.rearmed',
@@ -1273,6 +1439,7 @@ export async function rearmCompany(
               stopEpoch,
               recoveryEpoch,
               approvalRef,
+              ...(reason !== null ? { reason } : {}),
             },
           },
         ],

@@ -1,14 +1,7 @@
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { extname, isAbsolute, relative, resolve } from 'node:path';
-import {
-  TASK_STATUSES,
-  countNonRetiredAgents,
-  countOccupiedRequestSlots,
-  type AgentLifecycle,
-  type RequestTicketState,
-  type TaskStatus,
-} from '@opc/domain';
+import { TASK_STATUSES, type TaskStatus } from '@opc/domain';
 import type { WebhookNotificationAdapter } from '@opc/gateway';
 import {
   CommandBus,
@@ -16,6 +9,7 @@ import {
   approveAction,
   configureEventSubscription,
   createTask,
+  getQuotaOverviewInTx,
   listPendingApprovals,
   parseBigIntColumn,
   parseSafeIntColumn,
@@ -30,6 +24,7 @@ import {
   type EnvelopeView,
   type ExecutionTier,
   type OutboxEventRecord,
+  type QuotaOverview,
   type TaskDetailView,
   type TaskStepView,
 } from '@opc/kernel';
@@ -52,20 +47,7 @@ import type { Pool } from 'pg';
 import { z } from 'zod';
 import { authenticateBearerRequest } from './auth.js';
 
-export interface OverviewQuotaView {
-  readonly maxAgents: number;
-  readonly maxRequests: number;
-  readonly maxQueued: number;
-  readonly maxWaitMs: number;
-  readonly version: number;
-  readonly headcount: number;
-  readonly runningDistinctAgents: number;
-  readonly occupiedSlots: number;
-  readonly queuedCount: number;
-  readonly headcountOverLimit: boolean;
-  readonly requestsOverLimit: boolean;
-  readonly overLimit: boolean;
-}
+export type OverviewQuotaView = Omit<QuotaOverview, 'companyId'>;
 
 export interface OverviewResponse {
   readonly company: {
@@ -168,6 +150,7 @@ const SET_QUOTA_BODY_SCHEMA = z.object({
   maxRequests: z.number().int().nonnegative(),
   maxQueued: z.number().int().nonnegative(),
   maxWaitMs: z.number().int().nonnegative(),
+  approvalRef: z.string().trim().min(1).optional(),
   idempotencyKey: z.string().trim().min(1).optional(),
 });
 
@@ -363,80 +346,7 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
           throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Company not found or access denied');
         }
 
-        const policyRes = await tx.client.query<{
-          readonly max_agents: number;
-          readonly max_requests: number;
-          readonly max_queued: number;
-          readonly max_wait_ms: string | number;
-          readonly version: string | number;
-        }>(
-          `SELECT max_agents, max_requests, max_queued, max_wait_ms, version
-           FROM opc.agent_quota_policy
-           WHERE company_id = $1`,
-          [tx.companyId],
-        );
-        const policyRow = policyRes.rows[0];
-        if (policyRow === undefined) {
-          throw new OpcError('VALIDATION_ERROR', 'Agent quota policy is not configured for company');
-        }
-
-        const agentsRes = await tx.client.query<{ readonly agent_lifecycle: AgentLifecycle }>(
-          `SELECT agent_lifecycle
-           FROM opc.principal
-           WHERE company_id = $1 AND kind = 'agent'`,
-          [tx.companyId],
-        );
-        const headcount = countNonRetiredAgents(
-          agentsRes.rows.map((r) => ({ lifecycle: r.agent_lifecycle })),
-        );
-
-        const runningRes = await tx.client.query<{ readonly cnt: string | number }>(
-          `SELECT COUNT(DISTINCT l.worker_principal_id) AS cnt
-           FROM opc.lease l
-           JOIN opc.principal p
-             ON p.company_id = l.company_id
-            AND p.id = l.worker_principal_id
-           WHERE l.company_id = $1
-             AND p.kind = 'agent'
-             AND l.active = true
-             AND l.revoked = false
-             AND l.expires_at > clock_timestamp()
-             AND l.stop_epoch = $2
-             AND l.recovery_epoch = $3`,
-          [tx.companyId, tx.guard.stopEpoch, tx.guard.recoveryEpoch],
-        );
-        const runningDistinctAgents = parseSafeIntColumn(
-          runningRes.rows[0]?.cnt ?? 0,
-          'overview.runningDistinctAgents',
-        );
-
-        const occupiedTicketsRes = await tx.client.query<{ readonly state: RequestTicketState }>(
-          `SELECT state
-           FROM opc.agent_request_ticket
-           WHERE company_id = $1
-             AND state IN ('RESERVED', 'HANDOFF_MARKED', 'UNKNOWN')`,
-          [tx.companyId],
-        );
-        const occupiedSlots = countOccupiedRequestSlots(occupiedTicketsRes.rows);
-
-        const queuedRes = await tx.client.query<{ readonly cnt: string | number }>(
-          `SELECT COUNT(*) AS cnt
-           FROM opc.agent_request_ticket
-           WHERE company_id = $1
-             AND state = 'QUEUED'
-             AND expires_at > clock_timestamp()`,
-          [tx.companyId],
-        );
-        const queuedCount = parseSafeIntColumn(queuedRes.rows[0]?.cnt ?? 0, 'overview.queuedCount');
-
-        const maxAgents = policyRow.max_agents;
-        const maxRequests = policyRow.max_requests;
-        const maxQueued = policyRow.max_queued;
-        const maxWaitMs = parseSafeIntColumn(policyRow.max_wait_ms, 'agent_quota_policy.max_wait_ms');
-        const quotaVersion = parseSafeIntColumn(policyRow.version, 'agent_quota_policy.version');
-        const headcountOverLimit = headcount > maxAgents;
-        const requestsOverLimit = occupiedSlots > maxRequests;
-        const overLimit = headcountOverLimit || requestsOverLimit;
+        const { companyId: _quotaCompanyId, ...quotaView } = await getQuotaOverviewInTx(tx);
 
         const accountRes = await tx.client.query<{
           readonly company_id: string;
@@ -705,20 +615,7 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
             eventSeq: tx.guard.eventSeq.toString(),
             updatedAtIso: tx.guard.updatedAtIso,
           },
-          quota: {
-            maxAgents,
-            maxRequests,
-            maxQueued,
-            maxWaitMs,
-            version: quotaVersion,
-            headcount,
-            runningDistinctAgents,
-            occupiedSlots,
-            queuedCount,
-            headcountOverLimit,
-            requestsOverLimit,
-            overLimit,
-          },
+          quota: quotaView,
           budgets: {
             accounts,
             envelopes,
@@ -910,6 +807,7 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
       maxRequests: body.maxRequests,
       maxQueued: body.maxQueued,
       maxWaitMs: body.maxWaitMs,
+      ...(body.approvalRef !== undefined ? { approvalRef: body.approvalRef } : {}),
       idempotencyKey,
     });
 
@@ -970,6 +868,7 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
       actorPrincipalId: auth.principalId,
       expectedStopEpoch: body.expectedStopEpoch,
       approvalRef: body.approvalRef,
+      ...(body.reason !== undefined ? { reason: body.reason } : {}),
       idempotencyKey,
     });
 
@@ -1018,29 +917,6 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
     let cursor = initialAfterSeq ?? BigInt(sub.ackedSeq);
 
     reply.hijack();
-    reply.raw.writeHead(200, {
-      'content-type': 'text/event-stream; charset=utf-8',
-      'cache-control': 'no-cache, no-transform',
-      connection: 'keep-alive',
-      'x-accel-buffering': 'no',
-    });
-
-    if (initialBatch.result.events.length === 0) {
-      reply.raw.write(`: latestVisibleSeq=${initialBatch.result.latestVisibleSeq}\n\n`);
-    } else {
-      for (const ev of initialBatch.result.events) {
-        reply.raw.write(formatSseFrame(ev));
-        const seq = BigInt(ev.streamSequence);
-        if (seq > cursor) {
-          cursor = seq;
-        }
-      }
-    }
-
-    if (once) {
-      reply.raw.end();
-      return reply;
-    }
 
     let closed = false;
     let polling = false;
@@ -1056,17 +932,82 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
         clearInterval(timer);
         timer = null;
       }
-      if (!reply.raw.writableEnded) {
-        reply.raw.end();
+      if (!reply.raw.destroyed && !reply.raw.writableEnded) {
+        try {
+          reply.raw.end();
+        } catch {
+          // ignore write-after-end / destroyed socket errors during teardown
+        }
+      }
+    };
+
+    const isSocketClosed = (): boolean =>
+      closed || request.raw.destroyed || reply.raw.destroyed || reply.raw.writableEnded;
+
+    const safeWrite = (chunk: string): boolean => {
+      if (isSocketClosed()) {
+        cleanup();
+        return false;
+      }
+      try {
+        reply.raw.write(chunk);
+        return true;
+      } catch {
+        cleanup();
+        return false;
       }
     };
 
     activeStreamClosers.add(cleanup);
     request.raw.on('close', cleanup);
+    request.raw.on('error', cleanup);
     reply.raw.on('close', cleanup);
+    reply.raw.on('error', cleanup);
+
+    if (isSocketClosed()) {
+      cleanup();
+      return reply;
+    }
+
+    try {
+      reply.raw.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache, no-transform',
+        connection: 'keep-alive',
+        'x-accel-buffering': 'no',
+      });
+    } catch {
+      cleanup();
+      return reply;
+    }
+
+    if (initialBatch.result.events.length === 0) {
+      if (!safeWrite(`: latestVisibleSeq=${initialBatch.result.latestVisibleSeq}\n\n`)) {
+        return reply;
+      }
+    } else {
+      for (const ev of initialBatch.result.events) {
+        if (!safeWrite(formatSseFrame(ev))) {
+          return reply;
+        }
+        const seq = BigInt(ev.streamSequence);
+        if (seq > cursor) {
+          cursor = seq;
+        }
+      }
+    }
+
+    if (once || isSocketClosed()) {
+      cleanup();
+      return reply;
+    }
 
     timer = setInterval(() => {
       if (closed || polling) {
+        return;
+      }
+      if (isSocketClosed()) {
+        cleanup();
         return;
       }
       polling = true;
@@ -1080,27 +1021,27 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
             afterSeq: cursor,
             limit,
           });
-          if (closed) {
+          if (isSocketClosed()) {
+            cleanup();
             return;
           }
           if (nextBatch.result.events.length === 0) {
-            reply.raw.write(': keepalive\n\n');
+            safeWrite(': keepalive\n\n');
             return;
           }
           for (const ev of nextBatch.result.events) {
-            if (closed) {
+            if (!safeWrite(formatSseFrame(ev))) {
               return;
             }
-            reply.raw.write(formatSseFrame(ev));
             const seq = BigInt(ev.streamSequence);
             if (seq > cursor) {
               cursor = seq;
             }
           }
         } catch (err: unknown) {
-          if (!closed) {
+          if (!isSocketClosed()) {
             const msg = err instanceof Error ? err.message : 'Stream read error';
-            reply.raw.write(`event: error\ndata: ${JSON.stringify({ message: msg })}\n\n`);
+            safeWrite(`event: error\ndata: ${JSON.stringify({ message: msg })}\n\n`);
           }
           cleanup();
         } finally {

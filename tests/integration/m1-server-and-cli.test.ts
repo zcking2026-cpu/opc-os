@@ -1,10 +1,12 @@
+import { execFileSync } from 'node:child_process';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { existsSync } from 'node:fs';
-import { readdir } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { runCli } from '../../apps/cli/src/cli.js';
 import { createOpcServer } from '../../apps/server/src/app.js';
 import {
@@ -15,6 +17,7 @@ import {
   CommandBus,
   bootstrapCompany,
   claimStep,
+  configureEventSubscription,
   createPrincipal,
   openEnvelope,
   prepareAction,
@@ -26,7 +29,8 @@ import {
 import { microUsd, stepId, taskId } from '../../packages/shared/src/index.js';
 
 const REPO_MIGRATIONS_DIR = resolve(process.cwd(), 'migrations');
-const CONSOLE_DIST_DIR = resolve(process.cwd(), 'apps/console/dist');
+const CONSOLE_DIR = resolve(process.cwd(), 'apps/console');
+const CONSOLE_VITE_BIN = resolve(CONSOLE_DIR, 'node_modules/vite/bin/vite.js');
 
 async function startLoopbackWebhookServer(secret: string): Promise<{
   readonly url: string;
@@ -92,6 +96,22 @@ async function startLoopbackWebhookServer(secret: string): Promise<{
 }
 
 describe('M1 Task 8: Runnable Monolith Server, opc CLI & Founder Console v0.1', () => {
+  let tempConsoleDistDir = '';
+
+  beforeAll(async () => {
+    tempConsoleDistDir = await mkdtemp(join(tmpdir(), 'opc-console-dist-'));
+    execFileSync(
+      process.execPath,
+      [CONSOLE_VITE_BIN, 'build', '--outDir', tempConsoleDistDir, '--emptyOutDir'],
+      { cwd: CONSOLE_DIR, stdio: 'pipe' },
+    );
+  });
+
+  afterAll(async () => {
+    if (tempConsoleDistDir.length > 0) {
+      await rm(tempConsoleDistDir, { recursive: true, force: true });
+    }
+  });
   it('enforces bearer auth, ignores forged actor/tenant headers, and blocks cross-tenant access with opaque 404', async () => {
     await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
       const bus = new CommandBus(pool);
@@ -381,6 +401,37 @@ describe('M1 Task 8: Runnable Monolith Server, opc CLI & Founder Console v0.1', 
         maxRequests: 5,
         maxQueued: 20,
         maxWaitMs: 8000,
+        approvalRef: 'founder-cli-quota-1',
+      });
+
+      const quotaAuditRes = await pool.query<{
+        readonly reason: string | null;
+        readonly metadata_json: Record<string, unknown>;
+      }>(
+        `SELECT reason, metadata_json
+         FROM opc.audit_log
+         WHERE company_id = $1 AND operation = 'SetQuotaPolicy'
+         ORDER BY created_at DESC
+         LIMIT 1`,
+        [explicitCompanyId],
+      );
+      expect(quotaAuditRes.rows[0]?.reason).toContain('founder-cli-quota-1');
+      expect(quotaAuditRes.rows[0]?.metadata_json).toMatchObject({
+        approvalRef: 'founder-cli-quota-1',
+      });
+
+      const quotaEventRes = await pool.query<{
+        readonly payload_json: Record<string, unknown>;
+      }>(
+        `SELECT payload_json
+         FROM opc.outbox_event
+         WHERE company_id = $1 AND event_type = 'quota.policy_updated'
+         ORDER BY stream_sequence DESC
+         LIMIT 1`,
+        [explicitCompanyId],
+      );
+      expect(quotaEventRes.rows[0]?.payload_json).toMatchObject({
+        approvalRef: 'founder-cli-quota-1',
       });
 
       // Stale CAS expected-version fails non-zero
@@ -477,6 +528,39 @@ describe('M1 Task 8: Runnable Monolith Server, opc CLI & Founder Console v0.1', 
         stopEpoch: 2,
         recoveryEpoch: 1,
         approvalRef: 'founder-cli-rearm-1',
+        reason: 'verified-safe',
+      });
+
+      const rearmAuditRes = await pool.query<{
+        readonly reason: string | null;
+        readonly metadata_json: Record<string, unknown>;
+      }>(
+        `SELECT reason, metadata_json
+         FROM opc.audit_log
+         WHERE company_id = $1 AND operation = 'RearmCompany'
+         ORDER BY created_at DESC
+         LIMIT 1`,
+        [explicitCompanyId],
+      );
+      expect(rearmAuditRes.rows[0]?.reason).toContain('verified-safe');
+      expect(rearmAuditRes.rows[0]?.metadata_json).toMatchObject({
+        approvalRef: 'founder-cli-rearm-1',
+        reason: 'verified-safe',
+      });
+
+      const rearmEventRes = await pool.query<{
+        readonly payload_json: Record<string, unknown>;
+      }>(
+        `SELECT payload_json
+         FROM opc.outbox_event
+         WHERE company_id = $1 AND event_type = 'company.rearmed'
+         ORDER BY stream_sequence DESC
+         LIMIT 1`,
+        [explicitCompanyId],
+      );
+      expect(rearmEventRes.rows[0]?.payload_json).toMatchObject({
+        approvalRef: 'founder-cli-rearm-1',
+        reason: 'verified-safe',
       });
     });
   });
@@ -550,7 +634,7 @@ describe('M1 Task 8: Runnable Monolith Server, opc CLI & Founder Console v0.1', 
         pool,
         bus,
         notifier,
-        consoleDistDir: CONSOLE_DIST_DIR,
+        consoleDistDir: tempConsoleDistDir,
       });
 
       try {
@@ -850,7 +934,7 @@ describe('M1 Task 8: Runnable Monolith Server, opc CLI & Founder Console v0.1', 
           error: { code: 'CONFLICT_CAS' },
         });
 
-        // Rearm over HTTP -> 200 and unblocks mutations
+        // Rearm over HTTP -> 200 and unblocks mutations, persisting optional reason
         const rearmRes = await app.inject({
           method: 'POST',
           url: '/api/company/rearm',
@@ -858,6 +942,7 @@ describe('M1 Task 8: Runnable Monolith Server, opc CLI & Founder Console v0.1', 
           payload: {
             expectedStopEpoch: 1,
             approvalRef: 'founder-http-rearm',
+            reason: 'http-post-incident-clear',
             idempotencyKey: 'http-rearm-1',
           },
         });
@@ -866,9 +951,26 @@ describe('M1 Task 8: Runnable Monolith Server, opc CLI & Founder Console v0.1', 
           stopped: false,
           stopEpoch: 2,
           recoveryEpoch: 1,
+          approvalRef: 'founder-http-rearm',
+          reason: 'http-post-incident-clear',
         });
 
-        // Lower quota maxAgents below current headcount (1) -> succeeds with overLimit: true
+        const httpRearmAudit = await pool.query<{
+          readonly metadata_json: Record<string, unknown>;
+        }>(
+          `SELECT metadata_json
+           FROM opc.audit_log
+           WHERE company_id = $1 AND operation = 'RearmCompany'
+           ORDER BY created_at DESC
+           LIMIT 1`,
+          [bootstrapped.companyId],
+        );
+        expect(httpRearmAudit.rows[0]?.metadata_json).toMatchObject({
+          approvalRef: 'founder-http-rearm',
+          reason: 'http-post-incident-clear',
+        });
+
+        // Lower quota maxAgents below current headcount (1) -> succeeds with overLimit: true and persists approvalRef
         const lowerQuotaRes = await app.inject({
           method: 'PUT',
           url: '/api/quota',
@@ -879,6 +981,7 @@ describe('M1 Task 8: Runnable Monolith Server, opc CLI & Founder Console v0.1', 
             maxRequests: 5,
             maxQueued: 15,
             maxWaitMs: 6_000,
+            approvalRef: 'http-quota-lower-ref',
             idempotencyKey: 'http-quota-lower',
           },
         });
@@ -887,6 +990,21 @@ describe('M1 Task 8: Runnable Monolith Server, opc CLI & Founder Console v0.1', 
           version: 3,
           overLimit: true,
           headcountOverLimit: true,
+          approvalRef: 'http-quota-lower-ref',
+        });
+
+        const httpQuotaAudit = await pool.query<{
+          readonly metadata_json: Record<string, unknown>;
+        }>(
+          `SELECT metadata_json
+           FROM opc.audit_log
+           WHERE company_id = $1 AND operation = 'SetQuotaPolicy'
+           ORDER BY created_at DESC
+           LIMIT 1`,
+          [bootstrapped.companyId],
+        );
+        expect(httpQuotaAudit.rows[0]?.metadata_json).toMatchObject({
+          approvalRef: 'http-quota-lower-ref',
         });
 
         // SSE stream ?once=1 returns authorized events cleanly
@@ -952,17 +1070,14 @@ describe('M1 Task 8: Runnable Monolith Server, opc CLI & Founder Console v0.1', 
         await reader.cancel().catch(() => undefined);
         expect(sseBuffer).toContain('Live SSE Task');
 
-        // Built apps/console/dist served at GET / and /assets/* with strict path-traversal containment
-        expect(
-          existsSync(resolve(CONSOLE_DIST_DIR, 'index.html')),
-          'Run `pnpm --filter @opc/console build` before running server integration tests',
-        ).toBe(true);
+        // Built self-contained console bundle served at GET / and /assets/* with strict path-traversal containment
+        expect(existsSync(resolve(tempConsoleDistDir, 'index.html'))).toBe(true);
         const indexRes = await app.inject({ method: 'GET', url: '/' });
         expect(indexRes.statusCode).toBe(200);
         expect(indexRes.headers['content-type']).toContain('text/html');
         expect(indexRes.body).toContain('<div id="root"></div>');
 
-        const assetFiles = await readdir(resolve(CONSOLE_DIST_DIR, 'assets'));
+        const assetFiles = await readdir(resolve(tempConsoleDistDir, 'assets'));
         const jsAsset = assetFiles.find((f) => f.endsWith('.js'));
         expect(jsAsset).toBeDefined();
 
@@ -985,6 +1100,74 @@ describe('M1 Task 8: Runnable Monolith Server, opc CLI & Founder Console v0.1', 
       } finally {
         await app.close();
         await webhookServer.close();
+      }
+    });
+  });
+
+  it('cleans up SSE polling timers without unhandled rejections on mid-stream errors or aborted sockets', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const bus = new CommandBus(pool);
+      const seeded = await bootstrapCompany(pool, {
+        companyName: 'SSE Cleanup Corp',
+        capMicroUsd: microUsd(1_000_000n),
+        quotaPolicy: { maxAgents: 2, maxRequests: 2, maxQueued: 5, maxWaitMs: 5_000 },
+        idempotencyKey: 'boot-sse-cleanup',
+      });
+      const founderToken = seeded.founderToken!;
+      const app = createOpcServer({ pool, bus });
+
+      const unhandledRejections: unknown[] = [];
+      const onUnhandled = (reason: unknown): void => {
+        unhandledRejections.push(reason);
+      };
+      process.on('unhandledRejection', onUnhandled);
+
+      try {
+        const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
+
+        // 1. Live stream hits readEvents error (subscription rotated) -> emits SSE error frame cleanly & closes without unhandled rejection
+        const abort1 = new AbortController();
+        const stream1 = await fetch(
+          `${baseUrl}/api/events/stream?afterSeq=0&pollIntervalMs=50`,
+          {
+            headers: { authorization: `Bearer ${founderToken}` },
+            signal: abort1.signal,
+          },
+        );
+        expect(stream1.status).toBe(200);
+
+        await configureEventSubscription(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          purpose: 'sse.stream',
+          scopeRef: '*',
+          rotateGeneration: true,
+        });
+
+        const text1 = await stream1.text();
+        expect(text1).toContain('event: error');
+
+        // 2. Client aborts immediately after headers -> interval cleans up cleanly even while polling DB
+        const abort2 = new AbortController();
+        const stream2 = await fetch(
+          `${baseUrl}/api/events/stream?afterSeq=0&pollIntervalMs=50`,
+          {
+            headers: { authorization: `Bearer ${founderToken}` },
+            signal: abort2.signal,
+          },
+        );
+        expect(stream2.status).toBe(200);
+        const reader2 = stream2.body!.getReader();
+        await reader2.read();
+        abort2.abort();
+        await reader2.cancel().catch(() => undefined);
+
+        // Give two poll ticks for any leaked timer or post-close error to surface
+        await new Promise((res) => setTimeout(res, 160));
+        expect(unhandledRejections).toEqual([]);
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+        await app.close();
       }
     });
   });

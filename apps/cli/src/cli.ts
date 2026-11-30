@@ -1,24 +1,19 @@
 import { randomUUID } from 'node:crypto';
 import {
-  countNonRetiredAgents,
-  countOccupiedRequestSlots,
-  type AgentLifecycle,
-  type RequestTicketState,
-} from '@opc/domain';
-import {
   CommandBus,
   EXECUTION_TIERS,
   bootstrapCompany,
   createTask,
-  parseSafeIntColumn,
+  getQuotaOverview,
   rearmCompany,
   resolveBearerToken,
   setQuotaPolicy,
   stopCompany,
   type ExecutionTier,
+  type QuotaOverview,
   type ResolvedBearerIdentity,
 } from '@opc/kernel';
-import { OpcError, companyId, nonNegativeMicroUsd, type CompanyId } from '@opc/shared';
+import { OpcError, companyId, nonNegativeMicroUsd } from '@opc/shared';
 import type { Pool } from 'pg';
 
 export interface CliDeps {
@@ -34,21 +29,7 @@ export interface CliResult {
   readonly data?: unknown;
 }
 
-export interface QuotaShowResult {
-  readonly companyId: CompanyId;
-  readonly maxAgents: number;
-  readonly maxRequests: number;
-  readonly maxQueued: number;
-  readonly maxWaitMs: number;
-  readonly version: number;
-  readonly headcount: number;
-  readonly runningDistinctAgents: number;
-  readonly occupiedSlots: number;
-  readonly queuedCount: number;
-  readonly headcountOverLimit: boolean;
-  readonly requestsOverLimit: boolean;
-  readonly overLimit: boolean;
-}
+export type QuotaShowResult = QuotaOverview;
 
 const HELP_TEXT = [
   'OPC OS CLI (opc)',
@@ -256,119 +237,9 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
         const flags = parseFlags(argv.slice(2), new Set(['token']));
         const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
 
-        const execResult = await bus.execute<QuotaShowResult>({
-          command: 'QueryAuthorizedView',
+        const execResult = await getQuotaOverview(bus, {
           companyId: auth.companyId,
           actorPrincipalId: auth.principalId,
-          payload: { view: 'QuotaShow' },
-          handler: async (tx) => {
-            const policyRes = await tx.client.query<{
-              readonly max_agents: number;
-              readonly max_requests: number;
-              readonly max_queued: number;
-              readonly max_wait_ms: string | number;
-              readonly version: string | number;
-            }>(
-              `SELECT max_agents, max_requests, max_queued, max_wait_ms, version
-               FROM opc.agent_quota_policy
-               WHERE company_id = $1`,
-              [tx.companyId],
-            );
-            const policyRow = policyRes.rows[0];
-            if (policyRow === undefined) {
-              throw new OpcError(
-                'VALIDATION_ERROR',
-                'Agent quota policy is not configured for company',
-              );
-            }
-
-            const agentsRes = await tx.client.query<{ readonly agent_lifecycle: AgentLifecycle }>(
-              `SELECT agent_lifecycle
-               FROM opc.principal
-               WHERE company_id = $1 AND kind = 'agent'`,
-              [tx.companyId],
-            );
-            const headcount = countNonRetiredAgents(
-              agentsRes.rows.map((r) => ({ lifecycle: r.agent_lifecycle })),
-            );
-
-            const runningRes = await tx.client.query<{ readonly cnt: string | number }>(
-              `SELECT COUNT(DISTINCT l.worker_principal_id) AS cnt
-               FROM opc.lease l
-               JOIN opc.principal p
-                 ON p.company_id = l.company_id
-                AND p.id = l.worker_principal_id
-               WHERE l.company_id = $1
-                 AND p.kind = 'agent'
-                 AND l.active = true
-                 AND l.revoked = false
-                 AND l.expires_at > clock_timestamp()
-                 AND l.stop_epoch = $2
-                 AND l.recovery_epoch = $3`,
-              [tx.companyId, tx.guard.stopEpoch, tx.guard.recoveryEpoch],
-            );
-            const runningDistinctAgents = parseSafeIntColumn(
-              runningRes.rows[0]?.cnt ?? 0,
-              'quota.runningDistinctAgents',
-            );
-
-            const occupiedRes = await tx.client.query<{ readonly state: RequestTicketState }>(
-              `SELECT state
-               FROM opc.agent_request_ticket
-               WHERE company_id = $1
-                 AND state IN ('RESERVED', 'HANDOFF_MARKED', 'UNKNOWN')`,
-              [tx.companyId],
-            );
-            const occupiedSlots = countOccupiedRequestSlots(occupiedRes.rows);
-
-            const queuedRes = await tx.client.query<{ readonly cnt: string | number }>(
-              `SELECT COUNT(*) AS cnt
-               FROM opc.agent_request_ticket
-               WHERE company_id = $1
-                 AND state = 'QUEUED'
-                 AND expires_at > clock_timestamp()`,
-              [tx.companyId],
-            );
-            const queuedCount = parseSafeIntColumn(
-              queuedRes.rows[0]?.cnt ?? 0,
-              'quota.queuedCount',
-            );
-
-            const maxAgents = policyRow.max_agents;
-            const maxRequests = policyRow.max_requests;
-            const maxQueued = policyRow.max_queued;
-            const maxWaitMs = parseSafeIntColumn(
-              policyRow.max_wait_ms,
-              'agent_quota_policy.max_wait_ms',
-            );
-            const version = parseSafeIntColumn(policyRow.version, 'agent_quota_policy.version');
-            const headcountOverLimit = headcount > maxAgents;
-            const requestsOverLimit = occupiedSlots > maxRequests;
-            const overLimit = headcountOverLimit || requestsOverLimit;
-
-            const view: QuotaShowResult = {
-              companyId: tx.companyId,
-              maxAgents,
-              maxRequests,
-              maxQueued,
-              maxWaitMs,
-              version,
-              headcount,
-              runningDistinctAgents,
-              occupiedSlots,
-              queuedCount,
-              headcountOverLimit,
-              requestsOverLimit,
-              overLimit,
-            };
-
-            return {
-              result: view,
-              targetType: 'agent_quota_policy',
-              targetId: tx.companyId,
-              auditSummary: 'Read quota policy & live counts via CLI',
-            };
-          },
         });
 
         return {
@@ -394,7 +265,7 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
           ]),
         );
         const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
-        optionalStringFlag(flags, 'approval-ref');
+        const approvalRef = optionalStringFlag(flags, 'approval-ref');
 
         const execResult = await setQuotaPolicy(bus, {
           companyId: auth.companyId,
@@ -404,6 +275,7 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
           maxRequests: requireNonNegativeIntFlag(flags, 'max-requests'),
           maxQueued: requireNonNegativeIntFlag(flags, 'max-queued'),
           maxWaitMs: requireNonNegativeIntFlag(flags, 'max-wait-ms'),
+          ...(approvalRef !== undefined ? { approvalRef } : {}),
           idempotencyKey: optionalStringFlag(flags, 'idempotency-key') ?? randomUUID(),
         });
 
@@ -513,13 +385,14 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
         new Set(['token', 'expected-stop-epoch', 'approval-ref', 'reason', 'idempotency-key']),
       );
       const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
-      optionalStringFlag(flags, 'reason');
+      const reason = optionalStringFlag(flags, 'reason');
 
       const execResult = await rearmCompany(bus, {
         companyId: auth.companyId,
         actorPrincipalId: auth.principalId,
         expectedStopEpoch: requireNonNegativeIntFlag(flags, 'expected-stop-epoch'),
         approvalRef: requireStringFlag(flags, 'approval-ref'),
+        ...(reason !== undefined ? { reason } : {}),
         idempotencyKey: optionalStringFlag(flags, 'idempotency-key') ?? randomUUID(),
       });
 
