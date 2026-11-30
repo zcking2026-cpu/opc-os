@@ -65,6 +65,19 @@ export interface CommandOutboxEventInput {
 }
 
 /**
+ * Audit record input persisted when a policy gate denies execution outside a rolled-back command transaction.
+ */
+export interface DeniedAuditEntry {
+  readonly companyId: CompanyId;
+  readonly principalId?: PrincipalId | null;
+  readonly operation: CoreCommandName | string;
+  readonly targetType: string;
+  readonly targetId?: string | null;
+  readonly reason: string;
+  readonly metadata?: Record<string, unknown>;
+}
+
+/**
  * Return value from a `CommandBus` handler.
  */
 export interface CommandHandlerOutput<TResult> {
@@ -413,5 +426,36 @@ export class CommandBus {
         result: output.result,
       };
     });
+  }
+
+  /**
+   * Persists an immutable `DENY` entry in `opc.audit_log` in its own short committed transaction
+   * (used when a policy or security gate rolls back a business command transaction).
+   */
+  async recordDeniedAudit(entry: DeniedAuditEntry): Promise<string> {
+    const validCompanyId = companyId(entry.companyId);
+    const validPrincipalId =
+      entry.principalId !== undefined && entry.principalId !== null
+        ? principalId(entry.principalId)
+        : null;
+    const operation = assertNonEmptyText(entry.operation, 'operation');
+    const targetType = assertNonEmptyText(entry.targetType, 'targetType');
+    const reason = assertNonEmptyText(entry.reason, 'reason');
+
+    return await withTransaction(
+      this.pool,
+      async (client) =>
+        await appendAuditLog(client, {
+          companyId: validCompanyId,
+          principalId: validPrincipalId,
+          operation,
+          targetType,
+          targetId: entry.targetId ?? null,
+          commandReceiptId: null,
+          decision: 'DENY',
+          reason,
+          metadata: entry.metadata ?? {},
+        }),
+    );
   }
 }

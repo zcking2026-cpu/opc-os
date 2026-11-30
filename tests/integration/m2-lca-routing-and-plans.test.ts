@@ -170,6 +170,20 @@ describe('M2 Task 4: @opc/org LCA Routing, DataReleaseGate, Mid-Flight Rerouting
         maintenanceOwnerId: toolingAgent.result.principalId,
         idempotencyKey: 'sc-tooling-v2',
       });
+      await registerServiceContract(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        orgId: tooling.result.id,
+        capabilityRef: 'tooling.blind_run',
+        version: 1,
+        inputSchema: { type: 'object' },
+        outputSchema: { type: 'object' },
+        requiredGrants: ['org.request.route'],
+        dataReturnScope: [],
+        costModel: { fixedMicroUsd: 100 },
+        maintenanceOwnerId: toolingAgent.result.principalId,
+        idempotencyKey: 'sc-tooling-empty-scope',
+      });
 
       const createdTask = await createTask(bus, {
         companyId: seeded.companyId,
@@ -207,6 +221,21 @@ describe('M2 Task 4: @opc/org LCA Routing, DataReleaseGate, Mid-Flight Rerouting
           purpose: 'build.pipeline',
           dataReturnScope: ['artifact.summary', 'finance.secret'],
           idempotencyKey: 'route-widen-scope',
+        }),
+        'FORBIDDEN',
+      );
+
+      // Empty contract dataReturnScope ([]) MUST also fail closed when caller requests any scope.
+      await expectOpcErrorCode(
+        routeOrgRequest(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: newsDeskAgent.result.principalId,
+          taskId: createdTask.result.taskId,
+          sourceOrgId: newsDesk.result.id,
+          capabilityRef: 'tooling.blind_run',
+          purpose: 'blind.pipeline',
+          dataReturnScope: ['leak.scope'],
+          idempotencyKey: 'route-empty-contract-scope',
         }),
         'FORBIDDEN',
       );
@@ -565,6 +594,62 @@ describe('M2 Task 4: @opc/org LCA Routing, DataReleaseGate, Mid-Flight Rerouting
         'FORBIDDEN',
       );
 
+      // 6. Confused deputy: passing requiredSourcePermissions: ['view.query'] cannot override revoked contract requiredGrants!
+      await expectOpcErrorCode(
+        releaseCrossOrgResult(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: engAgent.result.principalId,
+          orgRouteId: routed.result.orgRouteId,
+          returnToOrgId: media.id,
+          purpose: 'publish.brief',
+          requestedScopes: ['public.news'],
+          requiredSourcePermissions: ['view.query'],
+          resultPayload: { summary: 'bypass-attempt' },
+          idempotencyKey: 'dg-release-perm-override-bypass',
+        }),
+        'FORBIDDEN',
+      );
+
+      // Verify DataReleaseGate rejections persisted immutable audit_log DENY rows even though the business tx rolled back.
+      const denyAuditRows = await pool.query<{
+        readonly company_id: string;
+        readonly principal_id: string;
+        readonly operation: string;
+        readonly target_type: string;
+        readonly target_id: string | null;
+        readonly command_receipt_id: string | null;
+        readonly decision: string;
+        readonly reason: string | null;
+        readonly metadata_json: {
+          readonly action?: string;
+          readonly orgRouteId?: string;
+          readonly taskId?: string;
+          readonly deniedScopes?: readonly string[];
+        };
+      }>(
+        `SELECT company_id, principal_id, operation, target_type, target_id,
+                command_receipt_id, decision, reason, metadata_json
+         FROM opc.audit_log
+         WHERE company_id = $1 AND decision = 'DENY'
+         ORDER BY created_at ASC`,
+        [seeded.companyId],
+      );
+      expect(denyAuditRows.rows).toHaveLength(6);
+      for (const auditRow of denyAuditRows.rows) {
+        expect(auditRow.company_id).toBe(seeded.companyId);
+        expect(auditRow.principal_id).toBe(engAgent.result.principalId);
+        expect(auditRow.operation).toBe('RouteOrgRequest');
+        expect(auditRow.target_type).toBe('org_route_record');
+        expect(auditRow.target_id).toBe(routed.result.orgRouteId);
+        expect(auditRow.command_receipt_id).toBeNull();
+        expect(auditRow.decision).toBe('DENY');
+        expect(auditRow.reason).toBeTruthy();
+        expect(auditRow.metadata_json.action).toBe('release_cross_org_result');
+        expect(auditRow.metadata_json.orgRouteId).toBe(routed.result.orgRouteId);
+        expect(auditRow.metadata_json.taskId).toBe(taskRes.result.taskId);
+      }
+      expect(denyAuditRows.rows[0]?.metadata_json.deniedScopes).toContain('finance.secret');
+
       // Task must STILL be ACTIVE (never VERIFYING or COMPLETED) and zero RESULT messages exist!
       const taskCheckMid = await pool.query<{ readonly status: string }>(
         'SELECT status FROM opc.task WHERE company_id = $1 AND id = $2',
@@ -579,7 +664,7 @@ describe('M2 Task 4: @opc/org LCA Routing, DataReleaseGate, Mid-Flight Rerouting
       );
       expect(resultMsgCheckMid.rows[0]?.cnt).toBe('0');
 
-      // Re-grant 'media.publish' to source principal, submit step result, and perform valid scoped release!
+      // Re-grant 'media.publish' to source principal, submit step result, and complete full single-task pipeline!
       await grantPermission(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: seeded.founderPrincipalId,
@@ -600,9 +685,23 @@ describe('M2 Task 4: @opc/org LCA Routing, DataReleaseGate, Mid-Flight Rerouting
         idempotencyKey: 'dg-submit-step',
       });
 
-      // Wait: submit_result on single-step task already transitioned task ACTIVE -> VERIFYING!
-      // Let's verify releaseCrossOrgResult on an ACTIVE task directly as well!
-      // Create a second active task whose step is still RUNNING (so task is ACTIVE, not yet VERIFYING).
+      // Full single-task flow: releaseCrossOrgResult succeeds even though submitStepOutcome already moved task ACTIVE -> VERIFYING!
+      const primaryReleased = await releaseCrossOrgResult(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: engAgent.result.principalId,
+        orgRouteId: routed.result.orgRouteId,
+        returnToOrgId: media.id,
+        purpose: 'publish.brief',
+        requestedScopes: ['public.news'],
+        resultPayload: { summary: 'Release v0.2 ready' },
+        idempotencyKey: 'dg-release-primary-verifying',
+      });
+      expect(primaryReleased.result.status).toBe('RELEASED');
+      expect(primaryReleased.result.routeVersion).toBe(2);
+      expect(primaryReleased.result.taskStatus).toBe('VERIFYING');
+      expect(primaryReleased.result.returnToPrincipalId).toBe(mediaAgent.result.principalId);
+
+      // Also verify releaseCrossOrgResult moves an ACTIVE task cleanly to VERIFYING before submit_result.
       const activeTaskRes = await createTask(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: mediaAgent.result.principalId,
@@ -849,6 +948,53 @@ describe('M2 Task 4: @opc/org LCA Routing, DataReleaseGate, Mid-Flight Rerouting
       expect(directRoute.result.hops).toEqual([media.id, engineering.id]);
       expect(directRoute.result.hopCount).toBe(1);
       expect(directRoute.result.lcaOrgId).toBe(executive.id);
+
+      // Recomputing a direct-call route MUST require explicit estimatedCostMicroUsd -> VALIDATION_ERROR when omitted.
+      await expectOpcErrorCode(
+        recomputeOrgRoute(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          orgRouteId: directRoute.result.orgRouteId,
+          idempotencyKey: 'dcp-recompute-missing-cost',
+        }),
+        'VALIDATION_ERROR',
+      );
+
+      // Tighten active direct-call policy cap to 20_000n; recompute exceeding lowered cap fails BUDGET_EXCEEDED.
+      await setDirectCallPolicy(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        sourceOrgId: media.id,
+        targetOrgId: engineering.id,
+        capabilityRef: 'eng.compile',
+        policyVersion: 1,
+        permitScope: 'binary.hash',
+        maxCostMicroUsd: microUsd(20_000n),
+        active: true,
+        idempotencyKey: 'dcp-policy-1-tighten',
+      });
+
+      await expectOpcErrorCode(
+        recomputeOrgRoute(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          orgRouteId: directRoute.result.orgRouteId,
+          estimatedCostMicroUsd: microUsd(25_000n),
+          idempotencyKey: 'dcp-recompute-over-tightened-cap',
+        }),
+        'BUDGET_EXCEEDED',
+      );
+
+      const recomputedDirect = await recomputeOrgRoute(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        orgRouteId: directRoute.result.orgRouteId,
+        estimatedCostMicroUsd: microUsd(20_000n),
+        idempotencyKey: 'dcp-recompute-within-tightened-cap',
+      });
+      expect(recomputedDirect.result.routeVersion).toBe(2);
+      expect(recomputedDirect.result.status).toBe('RECOMPUTED');
+      expect(recomputedDirect.result.directCallUsed).toBe(true);
     });
   });
 
@@ -981,6 +1127,20 @@ describe('M2 Task 4: @opc/org LCA Routing, DataReleaseGate, Mid-Flight Rerouting
       expect(routeV1.result.hops).toEqual([media.id, executive.id, engineering.id]);
       expect(routeV1.result.hopCount).toBe(2);
 
+      // Opening a second concurrent route while routeV1 is still ROUTED MUST fail CONFLICT_CAS.
+      await expectOpcErrorCode(
+        routeOrgRequest(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          taskId: taskRes.result.taskId,
+          sourceOrgId: media.id,
+          serviceContractId: contract.result.serviceContractId,
+          purpose: 'infra.concurrent',
+          idempotencyKey: 'route-reroute-concurrent-open',
+        }),
+        'CONFLICT_CAS',
+      );
+
       // Mid-flight reorg: reparent Engineering under Platform, and Media under Platform too -> LCA shifts to Platform!
       await reparentOrganization(bus, {
         companyId: seeded.companyId,
@@ -1012,6 +1172,30 @@ describe('M2 Task 4: @opc/org LCA Routing, DataReleaseGate, Mid-Flight Rerouting
       expect(recomputedV2.result.hopCount).toBe(5); // 2 + 3 non-resetting hops
       expect(recomputedV2.result.depth).toBe(2);
 
+      // Superseded route_version = 1 cannot be recomputed or released after v2 exists; callers must reference latest v2.
+      await expectOpcErrorCode(
+        recomputeOrgRoute(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          orgRouteId: routeV1.result.orgRouteId,
+          idempotencyKey: 'recompute-stale-v1',
+        }),
+        'INVALID_STATE_TRANSITION',
+      );
+      await expectOpcErrorCode(
+        releaseCrossOrgResult(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          orgRouteId: routeV1.result.orgRouteId,
+          returnToOrgId: media.id,
+          purpose: 'infra.check',
+          requestedScopes: ['infra.status'],
+          resultPayload: { stale: true },
+          idempotencyKey: 'release-stale-v1',
+        }),
+        'INVALID_STATE_TRANSITION',
+      );
+
       // Reparent Media under Platform as well -> LCA shifts to Platform!
       await reparentOrganization(bus, {
         companyId: seeded.companyId,
@@ -1024,7 +1208,7 @@ describe('M2 Task 4: @opc/org LCA Routing, DataReleaseGate, Mid-Flight Rerouting
       const recomputedV3 = await recomputeOrgRoute(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: seeded.founderPrincipalId,
-        orgRouteId: routeV1.result.orgRouteId,
+        orgRouteId: recomputedV2.result.orgRouteId,
         idempotencyKey: 'recompute-v3',
       });
       expect(recomputedV3.result.routeVersion).toBe(3);
@@ -1054,11 +1238,26 @@ describe('M2 Task 4: @opc/org LCA Routing, DataReleaseGate, Mid-Flight Rerouting
       expect(latestOnlyRes.result).toHaveLength(1);
       expect(latestOnlyRes.result[0]?.routeVersion).toBe(3);
 
-      // Release using original route handle succeeds as route_version = 4 ('RELEASED').
+      // Superseded v2 cannot be released; must release using latest v3.
+      await expectOpcErrorCode(
+        releaseCrossOrgResult(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          orgRouteId: recomputedV2.result.orgRouteId,
+          returnToOrgId: media.id,
+          purpose: 'infra.check',
+          requestedScopes: ['infra.status'],
+          resultPayload: { healthy: false },
+          idempotencyKey: 'release-stale-v2',
+        }),
+        'INVALID_STATE_TRANSITION',
+      );
+
+      // Release using latest route handle v3 succeeds as route_version = 4 ('RELEASED').
       const released = await releaseCrossOrgResult(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: seeded.founderPrincipalId,
-        orgRouteId: routeV1.result.orgRouteId,
+        orgRouteId: recomputedV3.result.orgRouteId,
         returnToOrgId: media.id,
         purpose: 'infra.check',
         requestedScopes: ['infra.status'],
@@ -1073,8 +1272,46 @@ describe('M2 Task 4: @opc/org LCA Routing, DataReleaseGate, Mid-Flight Rerouting
         recomputeOrgRoute(bus, {
           companyId: seeded.companyId,
           actorPrincipalId: seeded.founderPrincipalId,
-          orgRouteId: routeV1.result.orgRouteId,
+          orgRouteId: released.result.orgRouteId,
           idempotencyKey: 'recompute-after-release',
+        }),
+        'INVALID_STATE_TRANSITION',
+      );
+
+      // Even after transitioning VERIFYING -> ACTIVE and starting a new route chain (v5, ROUTED),
+      // the prior already-RELEASED v4 route MUST NOT be re-releasable!
+      await transitionTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        taskId: taskRes.result.taskId,
+        targetStatus: 'ACTIVE',
+        expectedVersion: readyRes.result.version + 2,
+        idempotencyKey: 'task-reroute-reactivate',
+      });
+      const routeV5 = await routeOrgRequest(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        taskId: taskRes.result.taskId,
+        sourceOrgId: media.id,
+        returnToOrgId: media.id,
+        returnToPrincipalId: seeded.founderPrincipalId,
+        serviceContractId: contract.result.serviceContractId,
+        purpose: 'infra.followup',
+        idempotencyKey: 'route-reroute-v5',
+      });
+      expect(routeV5.result.routeVersion).toBe(5);
+      expect(routeV5.result.status).toBe('ROUTED');
+
+      await expectOpcErrorCode(
+        releaseCrossOrgResult(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          orgRouteId: released.result.orgRouteId,
+          returnToOrgId: media.id,
+          purpose: 'infra.check',
+          requestedScopes: ['infra.status'],
+          resultPayload: { replayAttack: true },
+          idempotencyKey: 'release-already-released-after-v5',
         }),
         'INVALID_STATE_TRANSITION',
       );
@@ -1708,6 +1945,158 @@ describe('M2 Task 4: @opc/org LCA Routing, DataReleaseGate, Mid-Flight Rerouting
         [envRes.result.envelopeId],
       );
       expect(envAfterRes.rows[0]).toEqual(envBeforeRes.rows[0]);
+
+      // Plans linked to DRAFT, REVIEWING, REJECTED, or SUPERSEDED goals MUST fail activation until linked goal is APPROVED.
+      const goal4 = await proposeGoal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: proposer.result.principalId,
+        taskId: targetTaskId,
+        title: 'Goal v4 pending approval',
+        idempotencyKey: 'gp-goal-4',
+      });
+      const planOnDraftGoal = await proposePlan(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: proposer.result.principalId,
+        taskId: targetTaskId,
+        goalVersionId: goal4.result.goalVersionId,
+        steps: [{ stepKey: 's1' }, { stepKey: 's2' }],
+        idempotencyKey: 'gp-plan-draft-goal',
+      });
+      const planOnDraftGoalVal = await validatePlan(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: reviewer.result.principalId,
+        planVersionId: planOnDraftGoal.result.planVersionId,
+        decision: 'VALIDATE',
+        expectedVersion: planOnDraftGoal.result.version,
+        idempotencyKey: 'gp-plan-draft-goal-val',
+      });
+
+      await expectOpcErrorCode(
+        activatePlanRevision(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: reviewer.result.principalId,
+          planVersionId: planOnDraftGoalVal.result.planVersionId,
+          expectedTaskVersion: 6,
+          expectedPlanVersion: planOnDraftGoalVal.result.version,
+          idempotencyKey: 'gp-act-goal-draft',
+        }),
+        'INVALID_STATE_TRANSITION',
+      );
+
+      const goal4Reviewing = await reviewGoal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: reviewer.result.principalId,
+        goalVersionId: goal4.result.goalVersionId,
+        decision: 'REVIEWING',
+        expectedVersion: goal4.result.version,
+        idempotencyKey: 'gp-goal-4-reviewing',
+      });
+      await expectOpcErrorCode(
+        activatePlanRevision(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: reviewer.result.principalId,
+          planVersionId: planOnDraftGoalVal.result.planVersionId,
+          expectedTaskVersion: 6,
+          expectedPlanVersion: planOnDraftGoalVal.result.version,
+          idempotencyKey: 'gp-act-goal-reviewing',
+        }),
+        'INVALID_STATE_TRANSITION',
+      );
+
+      // Plan proposed & validated before its linked goal is REJECTED MUST fail activation.
+      const goal5 = await proposeGoal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: proposer.result.principalId,
+        taskId: targetTaskId,
+        title: 'Goal v5 soon rejected',
+        idempotencyKey: 'gp-goal-5',
+      });
+      const planOnRejectedGoal = await proposePlan(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: proposer.result.principalId,
+        taskId: targetTaskId,
+        goalVersionId: goal5.result.goalVersionId,
+        steps: [{ stepKey: 's1' }],
+        idempotencyKey: 'gp-plan-rejected-goal',
+      });
+      const planOnRejectedGoalVal = await validatePlan(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: reviewer.result.principalId,
+        planVersionId: planOnRejectedGoal.result.planVersionId,
+        decision: 'VALIDATE',
+        expectedVersion: planOnRejectedGoal.result.version,
+        idempotencyKey: 'gp-plan-rejected-goal-val',
+      });
+      await reviewGoal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: reviewer.result.principalId,
+        goalVersionId: goal5.result.goalVersionId,
+        decision: 'REJECT',
+        expectedVersion: goal5.result.version,
+        idempotencyKey: 'gp-goal-5-reject',
+      });
+      await expectOpcErrorCode(
+        activatePlanRevision(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: reviewer.result.principalId,
+          planVersionId: planOnRejectedGoalVal.result.planVersionId,
+          expectedTaskVersion: 6,
+          expectedPlanVersion: planOnRejectedGoalVal.result.version,
+          idempotencyKey: 'gp-act-goal-rejected',
+        }),
+        'INVALID_STATE_TRANSITION',
+      );
+
+      // Plan validated while goal2 was APPROVED MUST fail activation once goal4 approval supersedes goal2.
+      const planOnSupersededGoal = await proposePlan(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: proposer.result.principalId,
+        taskId: targetTaskId,
+        goalVersionId: goal2Approved.result.goalVersionId,
+        steps: [{ stepKey: 's1' }, { stepKey: 's2' }],
+        idempotencyKey: 'gp-plan-superseded-goal',
+      });
+      const planOnSupersededGoalVal = await validatePlan(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: reviewer.result.principalId,
+        planVersionId: planOnSupersededGoal.result.planVersionId,
+        decision: 'VALIDATE',
+        expectedVersion: planOnSupersededGoal.result.version,
+        idempotencyKey: 'gp-plan-superseded-goal-val',
+      });
+      const goal4Approved = await reviewGoal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: reviewer.result.principalId,
+        goalVersionId: goal4.result.goalVersionId,
+        decision: 'APPROVE',
+        expectedVersion: goal4Reviewing.result.version,
+        idempotencyKey: 'gp-goal-4-approve',
+      });
+      expect(goal4Approved.result.supersededGoalVersionId).toBe(goal2Approved.result.goalVersionId);
+
+      await expectOpcErrorCode(
+        activatePlanRevision(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: reviewer.result.principalId,
+          planVersionId: planOnSupersededGoalVal.result.planVersionId,
+          expectedTaskVersion: 6,
+          expectedPlanVersion: planOnSupersededGoalVal.result.version,
+          idempotencyKey: 'gp-act-goal-superseded',
+        }),
+        'INVALID_STATE_TRANSITION',
+      );
+
+      // Once goal4 IS APPROVED, planOnDraftGoal activates cleanly!
+      const planOnApprovedGoal4 = await activatePlanRevision(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: reviewer.result.principalId,
+        planVersionId: planOnDraftGoalVal.result.planVersionId,
+        expectedTaskVersion: 6,
+        expectedPlanVersion: planOnDraftGoalVal.result.version,
+        idempotencyKey: 'gp-act-goal-approved',
+      });
+      expect(planOnApprovedGoal4.result.status).toBe('ACTIVE');
+      expect(planOnApprovedGoal4.result.taskVersion).toBe(7);
 
       // Unused variable check for step2Id.
       expect(step2Id).toBeTruthy();

@@ -21,6 +21,8 @@ import {
   parseTimestampColumn,
   serializeJsonObject,
   type CommandExecutionResult,
+  type CommandOutboxEventInput,
+  type DeniedAuditEntry,
   type PartialAuthContextOverrides,
 } from '@opc/kernel';
 import {
@@ -920,6 +922,64 @@ async function insertOrgRouteRecord(
   return parseTimestampColumn(insertedRes.rows[0]!.created_at, 'org_route_record.created_at').iso;
 }
 
+/**
+ * Locks a task's route chain in descending `route_version` order and enforces that the referenced
+ * route ID (when provided) is strictly the latest route head and in an open (`ROUTED` | `RECOMPUTED`) state.
+ */
+async function lockActiveLatestOrgRouteForUpdate(
+  client: PoolClient,
+  targetCompanyId: CompanyId,
+  targetTaskId: TaskId,
+  targetRouteId: OrgRouteId | null,
+  actionLabel: 'recompute route' | 'release cross-org result',
+): Promise<RawOrgRouteRow> {
+  const routeRowsRes = await client.query<RawOrgRouteRow>(
+    `SELECT ${ORG_ROUTE_COLUMNS}
+     FROM opc.org_route_record
+     WHERE company_id = $1 AND task_id = $2
+     ORDER BY route_version DESC
+     FOR UPDATE`,
+    [targetCompanyId, targetTaskId],
+  );
+  const latestRow = routeRowsRes.rows[0];
+  if (latestRow === undefined) {
+    throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Org route record not found or access denied');
+  }
+
+  const referencedRow =
+    targetRouteId !== null
+      ? routeRowsRes.rows.find((row) => row.id === targetRouteId)
+      : latestRow;
+  if (referencedRow === undefined) {
+    throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Org route record not found or access denied');
+  }
+
+  if (referencedRow.id !== latestRow.id) {
+    throw new OpcError(
+      'INVALID_STATE_TRANSITION',
+      `Cannot ${actionLabel} using superseded org route ${referencedRow.id}; latest route for task is ${latestRow.id} (v${latestRow.route_version}, ${latestRow.status})`,
+      {
+        orgRouteId: referencedRow.id,
+        referencedRouteVersion: referencedRow.route_version,
+        referencedStatus: referencedRow.status,
+        latestOrgRouteId: latestRow.id,
+        latestRouteVersion: latestRow.route_version,
+        latestStatus: latestRow.status,
+      },
+    );
+  }
+
+  if (latestRow.status !== 'ROUTED' && latestRow.status !== 'RECOMPUTED') {
+    throw new OpcError(
+      'INVALID_STATE_TRANSITION',
+      `Cannot ${actionLabel} for route in terminal status ${latestRow.status}`,
+      { orgRouteId: latestRow.id, status: latestRow.status },
+    );
+  }
+
+  return latestRow;
+}
+
 async function resolveServiceContractForRoute(
   client: PoolClient,
   targetCompanyId: CompanyId,
@@ -1182,6 +1242,36 @@ export async function routeOrgRequest(
         );
       }
 
+      // Enforce single active route chain per task (canonical order: task -> org_route_record).
+      const existingRoutesRes = await tx.client.query<{
+        readonly id: string;
+        readonly route_version: number;
+        readonly status: OrgRouteStatus;
+      }>(
+        `SELECT id, route_version, status
+         FROM opc.org_route_record
+         WHERE company_id = $1 AND task_id = $2
+         ORDER BY route_version DESC
+         FOR UPDATE`,
+        [tx.companyId, targetTaskId],
+      );
+      const latestExistingRoute = existingRoutesRes.rows[0];
+      if (
+        latestExistingRoute !== undefined &&
+        (latestExistingRoute.status === 'ROUTED' || latestExistingRoute.status === 'RECOMPUTED')
+      ) {
+        throw new OpcError(
+          'CONFLICT_CAS',
+          `Task already has an active org route in status ${latestExistingRoute.status}`,
+          {
+            taskId: targetTaskId,
+            activeOrgRouteId: latestExistingRoute.id,
+            routeVersion: latestExistingRoute.route_version,
+            status: latestExistingRoute.status,
+          },
+        );
+      }
+
       const { contract: matchedContract, blockReason } = await resolveServiceContractForRoute(
         tx.client,
         tx.companyId,
@@ -1212,14 +1302,7 @@ export async function routeOrgRequest(
         resolvedTargetOrgId = explicitTargetOrgId;
       }
 
-      const maxVerRes = await tx.client.query<{ readonly max_ver: number | string }>(
-        `SELECT COALESCE(MAX(route_version), 0) AS max_ver
-         FROM opc.org_route_record
-         WHERE company_id = $1 AND task_id = $2`,
-        [tx.companyId, targetTaskId],
-      );
-      const nextRouteVersion =
-        parseSafeIntColumn(maxVerRes.rows[0]?.max_ver ?? 0, 'org_route_record.route_version') + 1;
+      const nextRouteVersion = (latestExistingRoute?.route_version ?? 0) + 1;
       const orgTreeSnapshot = buildOrgTreeVersionSnapshot(tree);
       const orgTreeSnapshotJson = canonicalizeJson(orgTreeSnapshot);
 
@@ -1374,7 +1457,7 @@ export async function routeOrgRequest(
       // Resolvable target handling: validate dataReturnScope subset & recipient, compute LCA route, persist route + REQUEST message.
       let effectiveDataReturnScope: readonly string[];
       if (requestedDataReturnScope !== undefined) {
-        if (matchedContract !== null && matchedContract.dataReturnScope.length > 0) {
+        if (matchedContract !== null) {
           const allowedSet = new Set(matchedContract.dataReturnScope);
           const forbiddenScopes = requestedDataReturnScope.filter((s) => !allowedSet.has(s));
           if (forbiddenScopes.length > 0) {
@@ -1673,39 +1756,13 @@ export async function recomputeOrgRoute(
         );
       }
 
-      const routeRowsRes = await tx.client.query<RawOrgRouteRow>(
-        `SELECT ${ORG_ROUTE_COLUMNS}
-         FROM opc.org_route_record
-         WHERE company_id = $1 AND task_id = $2
-         ORDER BY route_version DESC
-         FOR UPDATE`,
-        [tx.companyId, targetTaskId],
+      const latestRow = await lockActiveLatestOrgRouteForUpdate(
+        tx.client,
+        tx.companyId,
+        targetTaskId,
+        targetRouteId,
+        'recompute route',
       );
-      const latestRow = routeRowsRes.rows[0];
-      if (latestRow === undefined) {
-        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'No org route record exists for task');
-      }
-
-      const referencedRow =
-        targetRouteId !== null
-          ? routeRowsRes.rows.find((row) => row.id === targetRouteId)
-          : latestRow;
-      if (referencedRow === undefined) {
-        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Org route record not found or access denied');
-      }
-
-      if (
-        referencedRow.status === 'BLOCKED' ||
-        referencedRow.status === 'RELEASED' ||
-        latestRow.status === 'BLOCKED' ||
-        latestRow.status === 'RELEASED'
-      ) {
-        throw new OpcError(
-          'INVALID_STATE_TRANSITION',
-          `Cannot recompute route in terminal status ${latestRow.status}`,
-          { orgRouteId: latestRow.id, status: latestRow.status },
-        );
-      }
 
       if (latestRow.target_org_id === null) {
         throw new OpcError(
@@ -1763,7 +1820,7 @@ export async function recomputeOrgRoute(
         ...(latestRow.direct_call_used
           ? {
               directCallPolicies,
-              estimatedCostMicroUsd: estimatedCostMicroUsd ?? microUsd(0n),
+              ...(estimatedCostMicroUsd !== undefined ? { estimatedCostMicroUsd } : {}),
             }
           : {}),
       });
@@ -1900,306 +1957,276 @@ export async function releaseCrossOrgResult(
       ? assertPositiveSafeInt(input.messageTtlMs, 'messageTtlMs')
       : DEFAULT_MESSAGE_TTL_MS;
 
-  return await bus.execute<ReleaseCrossOrgResultOutput>({
-    command: 'RouteOrgRequest',
-    companyId: input.companyId,
-    actorPrincipalId: input.actorPrincipalId,
-    idempotencyKey: input.idempotencyKey,
-    payload: {
-      action: 'release_cross_org_result',
-      orgRouteId: targetRouteId,
-      returnToOrgId: actualReturnToOrgId,
-      purpose: actualPurpose,
-      requestedScopes,
-      requiredSourcePermissions: requiredSourcePermissionsOverride ?? null,
-      expectedGrantEpoch: expectedGrantEpoch ?? null,
-      sourceGrantEpoch: sourceGrantEpoch ?? null,
-      newRouteId: explicitNewRouteId,
-      messageId: requestedMessageId,
-      messageTtlMs,
-      resultPayloadHash: sha256Hex(canonicalizeJson(input.resultPayload)),
-    },
-    resolveAuthContext: async (tx) =>
-      await collectNestedCompanyAuthContext(tx.client, tx.companyId, [
-        { table: 'opc.org_route_record', id: targetRouteId },
-        { table: 'opc.organization', id: actualReturnToOrgId },
-      ]),
-    handler: async (tx) => {
-      const releasedRouteId = explicitNewRouteId ?? orgRouteId(randomUUID());
-      if (explicitNewRouteId !== null) {
-        const dupRoute = await tx.client.query<{ readonly id: string }>(
-          'SELECT id FROM opc.org_route_record WHERE id = $1',
-          [releasedRouteId],
+  let deniedAuditEntry: DeniedAuditEntry | null = null;
+  try {
+    return await bus.execute<ReleaseCrossOrgResultOutput>({
+      command: 'RouteOrgRequest',
+      companyId: input.companyId,
+      actorPrincipalId: input.actorPrincipalId,
+      idempotencyKey: input.idempotencyKey,
+      payload: {
+        action: 'release_cross_org_result',
+        orgRouteId: targetRouteId,
+        returnToOrgId: actualReturnToOrgId,
+        purpose: actualPurpose,
+        requestedScopes,
+        requiredSourcePermissions: requiredSourcePermissionsOverride ?? null,
+        expectedGrantEpoch: expectedGrantEpoch ?? null,
+        sourceGrantEpoch: sourceGrantEpoch ?? null,
+        newRouteId: explicitNewRouteId,
+        messageId: requestedMessageId,
+        messageTtlMs,
+        resultPayloadHash: sha256Hex(canonicalizeJson(input.resultPayload)),
+      },
+      resolveAuthContext: async (tx) =>
+        await collectNestedCompanyAuthContext(tx.client, tx.companyId, [
+          { table: 'opc.org_route_record', id: targetRouteId },
+          { table: 'opc.organization', id: actualReturnToOrgId },
+        ]),
+      handler: async (tx) => {
+        const releasedRouteId = explicitNewRouteId ?? orgRouteId(randomUUID());
+        if (explicitNewRouteId !== null) {
+          const dupRoute = await tx.client.query<{ readonly id: string }>(
+            'SELECT id FROM opc.org_route_record WHERE id = $1',
+            [releasedRouteId],
+          );
+          if (dupRoute.rows.length > 0) {
+            throw new OpcError('CONFLICT_CAS', 'New org route ID already exists', {
+              orgRouteId: releasedRouteId,
+            });
+          }
+        }
+
+        const msgId = requestedMessageId ?? messageId(randomUUID());
+        if (requestedMessageId !== null) {
+          const dupMsg = await tx.client.query<{ readonly id: string }>(
+            'SELECT id FROM opc.agent_message WHERE id = $1',
+            [msgId],
+          );
+          if (dupMsg.rows.length > 0) {
+            throw new OpcError('CONFLICT_CAS', 'Message ID already exists', { messageId: msgId });
+          }
+        }
+
+        const refLookup = (
+          await tx.client.query<{ readonly task_id: string }>(
+            'SELECT task_id FROM opc.org_route_record WHERE company_id = $1 AND id = $2',
+            [tx.companyId, targetRouteId],
+          )
+        ).rows[0];
+        if (refLookup === undefined) {
+          throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Org route record not found or access denied');
+        }
+        const targetTaskId = taskId(refLookup.task_id);
+
+        // Canonical lock order: company_guard -> organization (ASC) -> task -> org_route_record.
+        const { tree, nodeMap } = await lockAndLoadOrgTree(tx.client, tx.companyId);
+        const taskRow = await lockTaskForUpdate(tx.client, tx.companyId, targetTaskId);
+        const latestRow = await lockActiveLatestOrgRouteForUpdate(
+          tx.client,
+          tx.companyId,
+          targetTaskId,
+          targetRouteId,
+          'release cross-org result',
         );
-        if (dupRoute.rows.length > 0) {
-          throw new OpcError('CONFLICT_CAS', 'New org route ID already exists', {
-            orgRouteId: releasedRouteId,
+
+        if (latestRow.target_org_id === null || latestRow.lca_org_id === null) {
+          throw new OpcError(
+            'INVALID_STATE_TRANSITION',
+            'Cannot release result for route missing target_org_id or lca_org_id',
+            { orgRouteId: latestRow.id },
+          );
+        }
+
+        const sourceOrgId = orgId(latestRow.source_org_id);
+        const sourcePrincipalId = principalId(latestRow.source_principal_id);
+        const expectedReturnToOrgId = orgId(latestRow.return_to_org_id);
+        const returnToPrincipalId = principalId(latestRow.return_to_principal_id);
+        const targetOrgId = orgId(latestRow.target_org_id);
+        const lcaOrgId = orgId(latestRow.lca_org_id);
+        const serviceContractRef =
+          latestRow.service_contract_id !== null
+            ? serviceContractId(latestRow.service_contract_id)
+            : null;
+        const allowedReturnScopes = parseJsonStringArray(latestRow.data_return_scope_json);
+
+        const sourceOrgNode = nodeMap.get(sourceOrgId);
+        if (sourceOrgNode === undefined) {
+          throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Source organization not found or access denied');
+        }
+
+        const sourcePrincipalRow = await loadPrincipalStatusRow(
+          tx.client,
+          tx.companyId,
+          sourcePrincipalId,
+          'Source principal',
+        );
+        const sourceState = isPrincipalActiveAndUnrevoked(sourcePrincipalRow);
+
+        const grantsRes = await tx.client.query<{
+          readonly permission: string;
+          readonly expires_at: Date | string | null;
+        }>(
+          `SELECT permission, expires_at
+           FROM opc.grant_record
+           WHERE company_id = $1 AND principal_id = $2 AND revoked_at IS NULL`,
+          [tx.companyId, sourcePrincipalId],
+        );
+        const sourceGrants: TrustedGrant[] = grantsRes.rows.map((g) => {
+          if (g.expires_at === null) {
+            return { permission: g.permission };
+          }
+          return {
+            permission: g.permission,
+            expiresAtMs: parseTimestampColumn(g.expires_at, 'grant_record.expires_at').ms,
+          };
+        });
+
+        let contractRequiredGrants: readonly string[] = [];
+        if (serviceContractRef !== null) {
+          const contracts = await listServiceContractsInTx(tx.client, tx.companyId);
+          const contract = contracts.find((c) => c.serviceContractId === serviceContractRef);
+          if (contract !== undefined) {
+            contractRequiredGrants = contract.requiredGrants;
+          }
+        }
+
+        // Caller-supplied permissions are additive only so contract requiredGrants cannot be stripped.
+        const requiredPermissions = dedupeStrings([
+          'org.request.route',
+          ...contractRequiredGrants,
+          ...(requiredSourcePermissionsOverride ?? []),
+        ]);
+
+        const gateDecision = evaluateDataReleaseGate({
+          nowMs: tx.nowMs,
+          sourcePrincipalActive: sourceState.active,
+          sourceRevoked: sourceState.revoked,
+          sourceStatus: sourceOrgNode.status,
+          expectedReturnToOrgId,
+          actualReturnToOrgId,
+          expectedPurpose: latestRow.purpose,
+          actualPurpose,
+          ...(expectedGrantEpoch !== undefined ? { expectedGrantEpoch } : {}),
+          ...(sourceGrantEpoch !== undefined ? { sourceGrantEpoch } : {}),
+          allowedReturnScopes,
+          requestedScopes,
+          sourceGrants,
+          requiredPermissions,
+        });
+
+        if (!gateDecision.allowed) {
+          deniedAuditEntry = {
+            companyId: tx.companyId,
+            principalId: tx.actor.principalId,
+            operation: 'RouteOrgRequest',
+            targetType: 'org_route_record',
+            targetId: latestRow.id,
+            reason: gateDecision.reason,
+            metadata: {
+              action: 'release_cross_org_result',
+              orgRouteId: latestRow.id,
+              taskId: targetTaskId,
+              returnToOrgId: actualReturnToOrgId,
+              expectedReturnToOrgId,
+              purpose: actualPurpose,
+              expectedPurpose: latestRow.purpose,
+              requestedScopes,
+              allowedReturnScopes,
+              ...(gateDecision.deniedScopes !== undefined
+                ? { deniedScopes: gateDecision.deniedScopes }
+                : {}),
+            },
+          };
+          throw new OpcError(gateDecision.code, gateDecision.reason, {
+            orgRouteId: latestRow.id,
+            taskId: targetTaskId,
+            ...(gateDecision.deniedScopes !== undefined
+              ? { deniedScopes: gateDecision.deniedScopes }
+              : {}),
           });
         }
-      }
 
-      const msgId = requestedMessageId ?? messageId(randomUUID());
-      if (requestedMessageId !== null) {
-        const dupMsg = await tx.client.query<{ readonly id: string }>(
-          'SELECT id FROM opc.agent_message WHERE id = $1',
-          [msgId],
+        assertOrgExistsInMapAndActive(nodeMap, expectedReturnToOrgId, 'Return-to');
+        assertOrgExistsInMapAndActive(nodeMap, targetOrgId, 'Target');
+        const returnToPrincipalRow = await loadPrincipalStatusRow(
+          tx.client,
+          tx.companyId,
+          returnToPrincipalId,
+          'Return-to principal',
         );
-        if (dupMsg.rows.length > 0) {
-          throw new OpcError('CONFLICT_CAS', 'Message ID already exists', { messageId: msgId });
+        assertActivePrincipalRow(returnToPrincipalRow, 'Return-to principal');
+
+        if (taskRow.status !== 'VERIFYING') {
+          assertTaskTransition(taskRow.status, 'VERIFYING');
         }
-      }
 
-      const refLookup = (
-        await tx.client.query<{ readonly task_id: string }>(
-          'SELECT task_id FROM opc.org_route_record WHERE company_id = $1 AND id = $2',
-          [tx.companyId, targetRouteId],
-        )
-      ).rows[0];
-      if (refLookup === undefined) {
-        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Org route record not found or access denied');
-      }
-      const targetTaskId = taskId(refLookup.task_id);
+        const nextRouteVersion = latestRow.route_version + 1;
+        const orgTreeSnapshotJson = canonicalizeJson(buildOrgTreeVersionSnapshot(tree));
 
-      // Canonical lock order: company_guard -> organization (ASC) -> task -> org_route_record.
-      const { tree, nodeMap } = await lockAndLoadOrgTree(tx.client, tx.companyId);
-      const taskRow = await lockTaskForUpdate(tx.client, tx.companyId, targetTaskId);
-
-      const routeRowsRes = await tx.client.query<RawOrgRouteRow>(
-        `SELECT ${ORG_ROUTE_COLUMNS}
-         FROM opc.org_route_record
-         WHERE company_id = $1 AND task_id = $2
-         ORDER BY route_version DESC
-         FOR UPDATE`,
-        [tx.companyId, targetTaskId],
-      );
-      const latestRow = routeRowsRes.rows[0];
-      const referencedRow = routeRowsRes.rows.find((row) => row.id === targetRouteId);
-      if (latestRow === undefined || referencedRow === undefined) {
-        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Org route record not found or access denied');
-      }
-
-      if (
-        referencedRow.status === 'BLOCKED' ||
-        referencedRow.status === 'RELEASED' ||
-        latestRow.status === 'BLOCKED' ||
-        latestRow.status === 'RELEASED'
-      ) {
-        throw new OpcError(
-          'INVALID_STATE_TRANSITION',
-          `Cannot release cross-org result for route in status ${latestRow.status}`,
-          { orgRouteId: latestRow.id, status: latestRow.status },
-        );
-      }
-
-      if (latestRow.target_org_id === null || latestRow.lca_org_id === null) {
-        throw new OpcError(
-          'INVALID_STATE_TRANSITION',
-          'Cannot release result for route missing target_org_id or lca_org_id',
-          { orgRouteId: latestRow.id },
-        );
-      }
-
-      const sourceOrgId = orgId(latestRow.source_org_id);
-      const sourcePrincipalId = principalId(latestRow.source_principal_id);
-      const expectedReturnToOrgId = orgId(latestRow.return_to_org_id);
-      const returnToPrincipalId = principalId(latestRow.return_to_principal_id);
-      const targetOrgId = orgId(latestRow.target_org_id);
-      const lcaOrgId = orgId(latestRow.lca_org_id);
-      const serviceContractRef =
-        latestRow.service_contract_id !== null
-          ? serviceContractId(latestRow.service_contract_id)
-          : null;
-      const allowedReturnScopes = parseJsonStringArray(latestRow.data_return_scope_json);
-
-      const sourceOrgNode = nodeMap.get(sourceOrgId);
-      if (sourceOrgNode === undefined) {
-        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Source organization not found or access denied');
-      }
-
-      const sourcePrincipalRow = await loadPrincipalStatusRow(
-        tx.client,
-        tx.companyId,
-        sourcePrincipalId,
-        'Source principal',
-      );
-      const sourceState = isPrincipalActiveAndUnrevoked(sourcePrincipalRow);
-
-      const grantsRes = await tx.client.query<{
-        readonly permission: string;
-        readonly expires_at: Date | string | null;
-      }>(
-        `SELECT permission, expires_at
-         FROM opc.grant_record
-         WHERE company_id = $1 AND principal_id = $2 AND revoked_at IS NULL`,
-        [tx.companyId, sourcePrincipalId],
-      );
-      const sourceGrants: TrustedGrant[] = grantsRes.rows.map((g) => {
-        if (g.expires_at === null) {
-          return { permission: g.permission };
-        }
-        return {
-          permission: g.permission,
-          expiresAtMs: parseTimestampColumn(g.expires_at, 'grant_record.expires_at').ms,
-        };
-      });
-
-      let contractRequiredGrants: readonly string[] = [];
-      if (serviceContractRef !== null) {
-        const contracts = await listServiceContractsInTx(tx.client, tx.companyId);
-        const contract = contracts.find((c) => c.serviceContractId === serviceContractRef);
-        if (contract !== undefined) {
-          contractRequiredGrants = contract.requiredGrants;
-        }
-      }
-
-      const requiredPermissions =
-        requiredSourcePermissionsOverride ??
-        dedupeStrings(['org.request.route', ...contractRequiredGrants]);
-
-      const gateDecision = evaluateDataReleaseGate({
-        nowMs: tx.nowMs,
-        sourcePrincipalActive: sourceState.active,
-        sourceRevoked: sourceState.revoked,
-        sourceStatus: sourceOrgNode.status,
-        expectedReturnToOrgId,
-        actualReturnToOrgId,
-        expectedPurpose: latestRow.purpose,
-        actualPurpose,
-        ...(expectedGrantEpoch !== undefined ? { expectedGrantEpoch } : {}),
-        ...(sourceGrantEpoch !== undefined ? { sourceGrantEpoch } : {}),
-        allowedReturnScopes,
-        requestedScopes,
-        sourceGrants,
-        requiredPermissions,
-      });
-
-      if (!gateDecision.allowed) {
-        throw new OpcError(gateDecision.code, gateDecision.reason, {
-          orgRouteId: latestRow.id,
+        const createdAtIso = await insertOrgRouteRecord(tx.client, {
+          companyId: tx.companyId,
+          id: releasedRouteId,
           taskId: targetTaskId,
-          ...(gateDecision.deniedScopes !== undefined
-            ? { deniedScopes: gateDecision.deniedScopes }
-            : {}),
+          routeVersion: nextRouteVersion,
+          sourceOrgId,
+          sourcePrincipalId,
+          targetOrgId,
+          serviceContractId: serviceContractRef,
+          lcaOrgId,
+          returnToOrgId: expectedReturnToOrgId,
+          returnToPrincipalId,
+          hops: parseJsonStringArray(latestRow.route_hops_json).map((id) => orgId(id)),
+          dataReturnScope: allowedReturnScopes,
+          purpose: latestRow.purpose,
+          hopCount: latestRow.hop_count,
+          maxHops: latestRow.max_hops,
+          depth: latestRow.depth,
+          maxDepth: latestRow.max_depth,
+          directCallUsed: latestRow.direct_call_used,
+          status: 'RELEASED',
+          orgTreeSnapshotJson,
         });
-      }
 
-      assertOrgExistsInMapAndActive(nodeMap, expectedReturnToOrgId, 'Return-to');
-      assertOrgExistsInMapAndActive(nodeMap, targetOrgId, 'Target');
-      const returnToPrincipalRow = await loadPrincipalStatusRow(
-        tx.client,
-        tx.companyId,
-        returnToPrincipalId,
-        'Return-to principal',
-      );
-      assertActivePrincipalRow(returnToPrincipalRow, 'Return-to principal');
-
-      assertTaskTransition(taskRow.status, 'VERIFYING');
-
-      const nextRouteVersion = latestRow.route_version + 1;
-      const orgTreeSnapshotJson = canonicalizeJson(buildOrgTreeVersionSnapshot(tree));
-
-      const createdAtIso = await insertOrgRouteRecord(tx.client, {
-        companyId: tx.companyId,
-        id: releasedRouteId,
-        taskId: targetTaskId,
-        routeVersion: nextRouteVersion,
-        sourceOrgId,
-        sourcePrincipalId,
-        targetOrgId,
-        serviceContractId: serviceContractRef,
-        lcaOrgId,
-        returnToOrgId: expectedReturnToOrgId,
-        returnToPrincipalId,
-        hops: parseJsonStringArray(latestRow.route_hops_json).map((id) => orgId(id)),
-        dataReturnScope: allowedReturnScopes,
-        purpose: latestRow.purpose,
-        hopCount: latestRow.hop_count,
-        maxHops: latestRow.max_hops,
-        depth: latestRow.depth,
-        maxDepth: latestRow.max_depth,
-        directCallUsed: latestRow.direct_call_used,
-        status: 'RELEASED',
-        orgTreeSnapshotJson,
-      });
-
-      const normalizedRequestedScopes = normalizeScopeList(requestedScopes, 'requestedScopes');
-      const resultPayloadJson = canonicalizeJson({
-        orgRouteId: releasedRouteId,
-        sourceRouteId: latestRow.id,
-        routeVersion: nextRouteVersion,
-        taskId: targetTaskId,
-        returnToOrgId: expectedReturnToOrgId,
-        returnToPrincipalId,
-        purpose: latestRow.purpose,
-        requestedScopes: normalizedRequestedScopes,
-        result: input.resultPayload,
-      });
-
-      const { mailboxReceiptId } = await insertMailboxMessageAndReceipt(tx.client, {
-        companyId: tx.companyId,
-        messageId: msgId,
-        senderId: tx.actor.principalId,
-        recipientId: returnToPrincipalId,
-        taskId: targetTaskId,
-        messageType: 'RESULT',
-        idempotencyKey: `release:${releasedRouteId}`,
-        correlationId: targetTaskId,
-        routeRef: releasedRouteId,
-        routeVersion: nextRouteVersion,
-        scopeRef: canonicalizeJson(normalizedRequestedScopes),
-        payloadJson: resultPayloadJson,
-        requestHashInput: {
-          action: 'release_cross_org_result',
-          releasedRouteId,
+        const normalizedRequestedScopes = normalizeScopeList(requestedScopes, 'requestedScopes');
+        const resultPayloadJson = canonicalizeJson({
+          orgRouteId: releasedRouteId,
           sourceRouteId: latestRow.id,
           routeVersion: nextRouteVersion,
+          taskId: targetTaskId,
+          returnToOrgId: expectedReturnToOrgId,
+          returnToPrincipalId,
+          purpose: latestRow.purpose,
+          requestedScopes: normalizedRequestedScopes,
+          result: input.resultPayload,
+        });
+
+        const { mailboxReceiptId } = await insertMailboxMessageAndReceipt(tx.client, {
+          companyId: tx.companyId,
+          messageId: msgId,
           senderId: tx.actor.principalId,
           recipientId: returnToPrincipalId,
           taskId: targetTaskId,
-        },
-        ttlMs: messageTtlMs,
-      });
+          messageType: 'RESULT',
+          idempotencyKey: `release:${releasedRouteId}`,
+          correlationId: targetTaskId,
+          routeRef: releasedRouteId,
+          routeVersion: nextRouteVersion,
+          scopeRef: canonicalizeJson(normalizedRequestedScopes),
+          payloadJson: resultPayloadJson,
+          requestHashInput: {
+            action: 'release_cross_org_result',
+            releasedRouteId,
+            sourceRouteId: latestRow.id,
+            routeVersion: nextRouteVersion,
+            senderId: tx.actor.principalId,
+            recipientId: returnToPrincipalId,
+            taskId: targetTaskId,
+          },
+          ttlMs: messageTtlMs,
+        });
 
-      const taskUpdateRes = await tx.client.query<{ readonly version: string | number }>(
-        `UPDATE opc.task
-         SET status = 'VERIFYING',
-             version = version + 1,
-             updated_at = clock_timestamp()
-         WHERE company_id = $1 AND id = $2 AND version = $3
-         RETURNING version`,
-        [tx.companyId, targetTaskId, taskRow.version],
-      );
-      if (taskUpdateRes.rows[0] === undefined) {
-        throw new OpcError('CONFLICT_CAS', 'Task CAS update conflicted during result release');
-      }
-      const nextTaskVersion = parseSafeIntColumn(
-        taskUpdateRes.rows[0].version,
-        'task.version',
-      );
-
-      const output: ReleaseCrossOrgResultOutput = {
-        orgRouteId: releasedRouteId,
-        previousOrgRouteId: orgRouteId(latestRow.id),
-        companyId: tx.companyId,
-        taskId: targetTaskId,
-        routeVersion: nextRouteVersion,
-        status: 'RELEASED',
-        taskStatus: 'VERIFYING',
-        returnToOrgId: expectedReturnToOrgId,
-        returnToPrincipalId,
-        releasedScopes: normalizedRequestedScopes,
-        purpose: latestRow.purpose,
-        messageId: msgId,
-        mailboxReceiptId,
-        createdAtIso,
-      };
-
-      return {
-        result: output,
-        targetType: 'org_route_record',
-        targetId: releasedRouteId,
-        auditSummary: `Released cross-org result for route ${latestRow.id} -> ${releasedRouteId} to ${returnToPrincipalId} (task=VERIFYING)`,
-        events: [
+        const events: CommandOutboxEventInput[] = [
           {
             eventType: 'org.route.result_released',
             aggregateType: 'org_route_record',
@@ -2219,7 +2246,26 @@ export async function releaseCrossOrgResult(
               taskStatus: 'VERIFYING',
             },
           },
-          {
+        ];
+
+        if (taskRow.status !== 'VERIFYING') {
+          const taskUpdateRes = await tx.client.query<{ readonly version: string | number }>(
+            `UPDATE opc.task
+             SET status = 'VERIFYING',
+                 version = version + 1,
+                 updated_at = clock_timestamp()
+             WHERE company_id = $1 AND id = $2 AND version = $3
+             RETURNING version`,
+            [tx.companyId, targetTaskId, taskRow.version],
+          );
+          if (taskUpdateRes.rows[0] === undefined) {
+            throw new OpcError('CONFLICT_CAS', 'Task CAS update conflicted during result release');
+          }
+          const nextTaskVersion = parseSafeIntColumn(
+            taskUpdateRes.rows[0].version,
+            'task.version',
+          );
+          events.push({
             eventType: 'task.transitioned',
             aggregateType: 'task',
             aggregateId: targetTaskId,
@@ -2232,11 +2278,41 @@ export async function releaseCrossOrgResult(
               reason: 'cross_org_result_released',
               completedAt: null,
             },
-          },
-        ],
-      };
-    },
-  });
+          });
+        }
+
+        const output: ReleaseCrossOrgResultOutput = {
+          orgRouteId: releasedRouteId,
+          previousOrgRouteId: orgRouteId(latestRow.id),
+          companyId: tx.companyId,
+          taskId: targetTaskId,
+          routeVersion: nextRouteVersion,
+          status: 'RELEASED',
+          taskStatus: 'VERIFYING',
+          returnToOrgId: expectedReturnToOrgId,
+          returnToPrincipalId,
+          releasedScopes: normalizedRequestedScopes,
+          purpose: latestRow.purpose,
+          messageId: msgId,
+          mailboxReceiptId,
+          createdAtIso,
+        };
+
+        return {
+          result: output,
+          targetType: 'org_route_record',
+          targetId: releasedRouteId,
+          auditSummary: `Released cross-org result for route ${latestRow.id} -> ${releasedRouteId} to ${returnToPrincipalId} (task=VERIFYING)`,
+          events,
+        };
+      },
+    });
+  } catch (error) {
+    if (deniedAuditEntry !== null) {
+      await bus.recordDeniedAudit(deniedAuditEntry);
+    }
+    throw error;
+  }
 }
 
 /**
@@ -2977,7 +3053,7 @@ export async function activatePlanRevision(
       }
       const targetTaskId = taskId(lookupRow.task_id);
 
-      // Canonical lock order: company_guard -> task -> plan_version -> step/lease/wait_registration -> dispatch_attempt.
+      // Canonical lock order: company_guard -> task -> goal_version -> plan_version -> step/lease/wait_registration -> dispatch_attempt.
       const taskRow = await lockTaskForUpdate(tx.client, tx.companyId, targetTaskId);
       if (TERMINAL_OR_CANCELLING_TASK_STATUSES.has(taskRow.status)) {
         throw new OpcError(
@@ -2986,6 +3062,15 @@ export async function activatePlanRevision(
           { taskId: targetTaskId, status: taskRow.status },
         );
       }
+
+      const goalsRes = await tx.client.query<RawGoalVersionRow>(
+        `SELECT ${GOAL_VERSION_COLUMNS}
+         FROM opc.goal_version
+         WHERE company_id = $1 AND task_id = $2
+         ORDER BY version_num ASC
+         FOR UPDATE`,
+        [tx.companyId, targetTaskId],
+      );
 
       const plansRes = await tx.client.query<RawPlanVersionRow>(
         `SELECT ${PLAN_VERSION_COLUMNS}
@@ -3018,6 +3103,29 @@ export async function activatePlanRevision(
       }
 
       assertPlanVersionTransition(targetPlanRow.status, 'ACTIVE');
+      if (targetPlanRow.goal_version_id !== null) {
+        const linkedGoalRow = goalsRes.rows.find(
+          (row) => row.id === targetPlanRow.goal_version_id,
+        );
+        if (linkedGoalRow === undefined) {
+          throw new OpcError(
+            'NOT_FOUND_OR_FORBIDDEN',
+            'Linked goal version not found or access denied',
+          );
+        }
+        if (linkedGoalRow.status !== 'APPROVED') {
+          throw new OpcError(
+            'INVALID_STATE_TRANSITION',
+            `Cannot activate plan revision linked to goal version in status ${linkedGoalRow.status}; expected APPROVED`,
+            {
+              planVersionId: targetPlanId,
+              goalVersionId: linkedGoalRow.id,
+              goalStatus: linkedGoalRow.status,
+            },
+          );
+        }
+      }
+
       if (
         targetPlanRow.validator_principal_id === null ||
         targetPlanRow.validator_principal_id === targetPlanRow.proposer_principal_id
