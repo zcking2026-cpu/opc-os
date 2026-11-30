@@ -51,6 +51,19 @@ export type ManifestId = BrandId<'ManifestId'>;
 export type GoalVersionId = BrandId<'GoalVersionId'>;
 export type PlanVersionId = BrandId<'PlanVersionId'>;
 export type SubscriptionId = BrandId<'SubscriptionId'>;
+export type MemoryId = BrandId<'MemoryId'>;
+export type MemoryVerificationId = BrandId<'MemoryVerificationId'>;
+export type MemoryRevocationId = BrandId<'MemoryRevocationId'>;
+export type MemoryConflictId = BrandId<'MemoryConflictId'>;
+export type LineageEdgeId = BrandId<'LineageEdgeId'>;
+export type CapabilityId = BrandId<'CapabilityId'>;
+export type CapabilityReleaseId = BrandId<'CapabilityReleaseId'>;
+export type EvaluationId = BrandId<'EvaluationId'>;
+export type ChangeProposalId = BrandId<'ChangeProposalId'>;
+export type ChangeDecisionId = BrandId<'ChangeDecisionId'>;
+export type ExperimentId = BrandId<'ExperimentId'>;
+export type VariantId = BrandId<'VariantId'>;
+export type ExecutionExperienceId = BrandId<'ExecutionExperienceId'>;
 
 export const CompanyIdSchema = createBrandIdSchema('CompanyId');
 export const PrincipalIdSchema = createBrandIdSchema('PrincipalId');
@@ -72,6 +85,19 @@ export const ManifestIdSchema = createBrandIdSchema('ManifestId');
 export const GoalVersionIdSchema = createBrandIdSchema('GoalVersionId');
 export const PlanVersionIdSchema = createBrandIdSchema('PlanVersionId');
 export const SubscriptionIdSchema = createBrandIdSchema('SubscriptionId');
+export const MemoryIdSchema = createBrandIdSchema('MemoryId');
+export const MemoryVerificationIdSchema = createBrandIdSchema('MemoryVerificationId');
+export const MemoryRevocationIdSchema = createBrandIdSchema('MemoryRevocationId');
+export const MemoryConflictIdSchema = createBrandIdSchema('MemoryConflictId');
+export const LineageEdgeIdSchema = createBrandIdSchema('LineageEdgeId');
+export const CapabilityIdSchema = createBrandIdSchema('CapabilityId');
+export const CapabilityReleaseIdSchema = createBrandIdSchema('CapabilityReleaseId');
+export const EvaluationIdSchema = createBrandIdSchema('EvaluationId');
+export const ChangeProposalIdSchema = createBrandIdSchema('ChangeProposalId');
+export const ChangeDecisionIdSchema = createBrandIdSchema('ChangeDecisionId');
+export const ExperimentIdSchema = createBrandIdSchema('ExperimentId');
+export const VariantIdSchema = createBrandIdSchema('VariantId');
+export const ExecutionExperienceIdSchema = createBrandIdSchema('ExecutionExperienceId');
 
 export function companyId(value: string): CompanyId {
   return parseBrandId(CompanyIdSchema, value, 'CompanyId');
@@ -151,4 +177,56 @@ export function planVersionId(value: string): PlanVersionId {
 
 export function subscriptionId(value: string): SubscriptionId {
   return parseBrandId(SubscriptionIdSchema, value, 'SubscriptionId');
+}
+
+export function memoryId(value: string): MemoryId {
+  return parseBrandId(MemoryIdSchema, value, 'MemoryId');
+}
+
+export function memoryVerificationId(value: string): MemoryVerificationId {
+  return parseBrandId(MemoryVerificationIdSchema, value, 'MemoryVerificationId');
+}
+
+export function memoryRevocationId(value: string): MemoryRevocationId {
+  return parseBrandId(MemoryRevocationIdSchema, value, 'MemoryRevocationId');
+}
+
+export function memoryConflictId(value: string): MemoryConflictId {
+  return parseBrandId(MemoryConflictIdSchema, value, 'MemoryConflictId');
+}
+
+export function lineageEdgeId(value: string): LineageEdgeId {
+  return parseBrandId(LineageEdgeIdSchema, value, 'LineageEdgeId');
+}
+
+export function capabilityId(value: string): CapabilityId {
+  return parseBrandId(CapabilityIdSchema, value, 'CapabilityId');
+}
+
+export function capabilityReleaseId(value: string): CapabilityReleaseId {
+  return parseBrandId(CapabilityReleaseIdSchema, value, 'CapabilityReleaseId');
+}
+
+export function evaluationId(value: string): EvaluationId {
+  return parseBrandId(EvaluationIdSchema, value, 'EvaluationId');
+}
+
+export function changeProposalId(value: string): ChangeProposalId {
+  return parseBrandId(ChangeProposalIdSchema, value, 'ChangeProposalId');
+}
+
+export function changeDecisionId(value: string): ChangeDecisionId {
+  return parseBrandId(ChangeDecisionIdSchema, value, 'ChangeDecisionId');
+}
+
+export function experimentId(value: string): ExperimentId {
+  return parseBrandId(ExperimentIdSchema, value, 'ExperimentId');
+}
+
+export function variantId(value: string): VariantId {
+  return parseBrandId(VariantIdSchema, value, 'VariantId');
+}
+
+export function executionExperienceId(value: string): ExecutionExperienceId {
+  return parseBrandId(ExecutionExperienceIdSchema, value, 'ExecutionExperienceId');
 }

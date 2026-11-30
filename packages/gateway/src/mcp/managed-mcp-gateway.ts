@@ -281,13 +281,51 @@ export class ManagedMcpGateway implements McpGatewayPort {
    * Registers a typed tool with Zod input validation and risk classification.
    */
   registerTool<TInput>(tool: ManagedMcpToolDefinition<TInput>): this {
-    if (tool.name.trim().length === 0) {
-      throw new OpcError('VALIDATION_ERROR', 'MCP tool name must be non-empty');
+    if (tool.name.trim().length === 0 || tool.name !== tool.name.trim()) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'MCP tool name must be non-empty without leading or trailing whitespace',
+      );
     }
     if (this.#tools.has(tool.name)) {
       throw new OpcError('VALIDATION_ERROR', `MCP tool "${tool.name}" is already registered`, {
         toolName: tool.name,
       });
+    }
+
+    this.#tools.set(tool.name, this.#buildRegisteredTool(tool));
+    return this;
+  }
+
+  /**
+   * Validates and atomically registers or replaces an existing MCP tool definition.
+   */
+  replaceTool<TInput>(tool: ManagedMcpToolDefinition<TInput>): this {
+    const entry = this.#buildRegisteredTool(tool);
+    this.#tools.set(tool.name, entry);
+    return this;
+  }
+
+  /**
+   * Returns whether a tool is currently registered and dispatchable.
+   */
+  hasTool(toolName: string): boolean {
+    return typeof toolName === 'string' && this.#tools.has(toolName);
+  }
+
+  /**
+   * Immediately unregisters a tool from live dispatch (used on capability quarantine/revocation).
+   */
+  unregisterTool(toolName: string): boolean {
+    return typeof toolName === 'string' && this.#tools.delete(toolName);
+  }
+
+  #buildRegisteredTool<TInput>(tool: ManagedMcpToolDefinition<TInput>): InternalRegisteredTool {
+    if (tool.name.trim().length === 0 || tool.name !== tool.name.trim()) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'MCP tool name must be non-empty without leading or trailing whitespace',
+      );
     }
     if (
       tool.timeoutMs !== undefined &&
@@ -313,16 +351,14 @@ export class ManagedMcpGateway implements McpGatewayPort {
       ...(tool.outputSchema !== undefined ? { outputSchema: tool.outputSchema } : {}),
     };
 
-    this.#tools.set(tool.name, {
+    return {
       descriptor,
       inputSchema: tool.inputSchema as z.ZodType<unknown>,
       sideEffect: tool.sideEffect,
       defaultCostMicroUsd,
       timeoutMs: tool.timeoutMs,
       execute: (args, context) => tool.execute(args as TInput, context),
-    });
-
-    return this;
+    };
   }
 
   async listTools(): Promise<McpToolDescriptor[]> {

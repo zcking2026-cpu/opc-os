@@ -2,7 +2,14 @@ import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { extname, isAbsolute, relative, resolve } from 'node:path';
 import { TASK_STATUSES, type TaskStatus } from '@opc/domain';
-import type { WebhookNotificationAdapter } from '@opc/gateway';
+import type {
+  EmbeddingProviderPort,
+  LocalArtifactStore,
+  ManagedMcpGateway,
+  SandboxRunnerPort,
+  SandboxedCodingRuntimeAdapter,
+  WebhookNotificationAdapter,
+} from '@opc/gateway';
 import {
   CommandBus,
   STEP_VERIFICATION_VERDICTS,
@@ -46,6 +53,7 @@ import type { FastifyInstance, FastifyReply } from 'fastify';
 import type { Pool } from 'pg';
 import { z } from 'zod';
 import { authenticateBearerRequest } from './auth.js';
+import { registerEvolutionRoutes } from './evolution-routes.js';
 import { UUID_PARAM_SCHEMA, parseWithZod, resolveIdempotencyKey } from './http-utils.js';
 import { registerOrgRoutes } from './org-routes.js';
 
@@ -81,6 +89,11 @@ export interface RegisterOpcRoutesOptions {
   readonly bus: CommandBus;
   readonly notifier?: WebhookNotificationAdapter;
   readonly consoleDistDir?: string;
+  readonly embeddingProvider?: EmbeddingProviderPort;
+  readonly mcpGateway?: ManagedMcpGateway;
+  readonly sandboxRunner?: SandboxRunnerPort;
+  readonly codingRuntime?: SandboxedCodingRuntimeAdapter;
+  readonly artifactStore?: LocalArtifactStore;
 }
 
 const CREATE_TASK_STEP_SCHEMA = z.object({
@@ -274,7 +287,17 @@ async function sendStaticFile(
  * Registers all OPC OS Phase 1 REST, SSE, and optional static Founder Console routes.
  */
 export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRoutesOptions): void {
-  const { pool, bus, notifier, consoleDistDir } = options;
+  const {
+    pool,
+    bus,
+    notifier,
+    consoleDistDir,
+    embeddingProvider,
+    mcpGateway,
+    sandboxRunner,
+    codingRuntime,
+    artifactStore,
+  } = options;
   const activeStreamClosers = new Set<() => void>();
 
   app.addHook('onClose', (_instance, done) => {
@@ -1032,6 +1055,17 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
 
   // Phase 2 M2 Organization, LCA Routing, Mailbox, Handoffs & Dynamic HR endpoints
   registerOrgRoutes(app, { pool, bus });
+
+  // Phase 3 M3 Memory, Hybrid RAG, Capability Registry, Evolution Firewall & A/B/C Experiment endpoints
+  registerEvolutionRoutes(app, {
+    pool,
+    bus,
+    ...(embeddingProvider !== undefined ? { embeddingProvider } : {}),
+    ...(mcpGateway !== undefined ? { mcpGateway } : {}),
+    ...(sandboxRunner !== undefined ? { sandboxRunner } : {}),
+    ...(codingRuntime !== undefined ? { codingRuntime } : {}),
+    ...(artifactStore !== undefined ? { artifactStore } : {}),
+  });
 
   // Static SPA serving for built Founder Console bundle (when present)
   let realDistRoot: string | null = null;

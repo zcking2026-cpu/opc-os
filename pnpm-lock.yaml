@@ -26,6 +26,12 @@ importers:
       '@opc/domain':
         specifier: workspace:*
         version: link:../../packages/domain
+      '@opc/evolution':
+        specifier: workspace:*
+        version: link:../../packages/evolution
+      '@opc/gateway':
+        specifier: workspace:*
+        version: link:../../packages/gateway
       '@opc/kernel':
         specifier: workspace:*
         version: link:../../packages/kernel
@@ -76,6 +82,9 @@ importers:
       '@opc/domain':
         specifier: workspace:*
         version: link:../../packages/domain
+      '@opc/evolution':
+        specifier: workspace:*
+        version: link:../../packages/evolution
       '@opc/gateway':
         specifier: workspace:*
         version: link:../../packages/gateway
@@ -110,6 +119,31 @@ importers:
       '@opc/shared':
         specifier: workspace:*
         version: link:../shared
+
+  packages/evolution:
+    dependencies:
+      '@opc/domain':
+        specifier: workspace:*
+        version: link:../domain
+      '@opc/gateway':
+        specifier: workspace:*
+        version: link:../gateway
+      '@opc/kernel':
+        specifier: workspace:*
+        version: link:../kernel
+      '@opc/shared':
+        specifier: workspace:*
+        version: link:../shared
+      pg:
+        specifier: ^8.15.6
+        version: 8.23.1
+    devDependencies:
+      '@types/node':
+        specifier: ^22.15.3
+        version: 22.20.7
+      '@types/pg':
+        specifier: ^8.11.13
+        version: 8.23.1
 
   packages/gateway:
     dependencies:

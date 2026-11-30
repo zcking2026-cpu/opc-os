@@ -9,12 +9,19 @@ import {
   compileManifestApi,
   createOrgNodeApi,
   createTaskApi,
+  decideChangeProposalApi,
   deprecateManifestApi,
   evaluateManifestApi,
   fetchBlueprints,
+  fetchCapabilities,
+  fetchChangeProposals,
+  fetchExperimentReport,
+  fetchExperiments,
   fetchHandoffs,
   fetchMailboxMessages,
   fetchManifests,
+  fetchMemories,
+  fetchMemoryConflicts,
   fetchOrgRoutes,
   fetchOrgTree,
   fetchOverview,
@@ -23,50 +30,82 @@ import {
   fetchRetirementReadiness,
   fetchServiceContracts,
   formatMicroUsdString,
+  getExperimentApi,
   installOrgBlueprintApi,
   processMailboxMessageApi,
+  promoteMemoryApi,
   proposeBlueprintApi,
+  proposeChangeApi,
+  proposeMemoryApi,
+  publishCapabilityApi,
+  quarantineCapabilityApi,
+  queryHybridRagApi,
   rearmCompanyApi,
   recomputeOrgRouteApi,
   registerServiceContractApi,
   rejectHandoffApi,
   reparentOrgNodeApi,
+  resolveMemoryConflictApi,
   retireManifestApi,
   reviewBlueprintApi,
   revokeManifestApi,
+  revokeMemoryOrSourceApi,
   routeOrgRequestApi,
   startManifestTrialApi,
   stopCompanyApi,
   transitionAgentLifecycleApi,
   transitionTaskApi,
   updateQuotaPolicy,
+  verifyMemoryApi,
   verifyStepApi,
   type AgentBlueprintDto,
   type AgentManifestDto,
   type AgentRetirementReadinessDto,
+  type CapabilityListEntryDto,
+  type ChangeProposalDto,
+  type ExperimentListEntryDto,
+  type ExperimentReportDto,
+  type GetExperimentResponseDto,
   type HandoffRecordDto,
   type MailboxMessageDto,
+  type MemoryConflictDto,
+  type MemoryListEntryDto,
   type OrgRouteRecordDto,
   type OrgTreeSnapshotDto,
   type OutboxEventDto,
   type OverviewDto,
   type PendingApprovalDto,
+  type QueryHybridRagResponseDto,
+  type RevokeMemoryResponseDto,
   type ServiceContractDto,
 } from './api';
+import { CapabilitiesTab } from './components/CapabilitiesTab';
+import { EvolutionLabTab } from './components/EvolutionLabTab';
 import { HrLifecycleTab } from './components/HrLifecycleTab';
+import { MemoryRagTab } from './components/MemoryRagTab';
 import { OrgServicesTab } from './components/OrgServicesTab';
 import { RoutesHandoffsTab } from './components/RoutesHandoffsTab';
 
 const TOKEN_STORAGE_KEY = 'opc_founder_token';
 
 type ConnectionStatus = 'disconnected' | 'loading' | 'connected' | 'unauthorized' | 'error';
-type ConsoleTabId = 'overview' | 'org' | 'routes' | 'hr';
+type ConsoleTabId =
+  | 'overview'
+  | 'org'
+  | 'routes'
+  | 'hr'
+  | 'memory'
+  | 'capabilities'
+  | 'evolution';
 
 const CONSOLE_TABS: readonly { readonly id: ConsoleTabId; readonly label: string }[] = [
   { id: 'overview', label: 'Control Overview' },
   { id: 'org', label: 'Organization & Services' },
   { id: 'routes', label: 'Routes & Handoffs' },
   { id: 'hr', label: 'HR & Lifecycle' },
+  { id: 'memory', label: 'Memory & RAG' },
+  { id: 'capabilities', label: 'Capabilities & Skills' },
+  { id: 'evolution', label: 'Evolution & A/B/C Lab' },
 ];
 
 function isAbortException(err: unknown): boolean {
@@ -111,6 +150,18 @@ export function App() {
   const [retirementReadiness, setRetirementReadiness] =
     useState<AgentRetirementReadinessDto | null>(null);
 
+  // Phase 3 M3 state projections
+  const [memories, setMemories] = useState<readonly MemoryListEntryDto[]>([]);
+  const [memoryConflicts, setMemoryConflicts] = useState<readonly MemoryConflictDto[]>([]);
+  const [ragResult, setRagResult] = useState<QueryHybridRagResponseDto | null>(null);
+  const [lastRevocation, setLastRevocation] = useState<RevokeMemoryResponseDto | null>(null);
+  const [capabilities, setCapabilities] = useState<readonly CapabilityListEntryDto[]>([]);
+  const [changeProposals, setChangeProposals] = useState<readonly ChangeProposalDto[]>([]);
+  const [experiments, setExperiments] = useState<readonly ExperimentListEntryDto[]>([]);
+  const [selectedExperimentId, setSelectedExperimentId] = useState<string>('');
+  const [experimentDetail, setExperimentDetail] = useState<GetExperimentResponseDto | null>(null);
+  const [experimentReport, setExperimentReport] = useState<ExperimentReportDto | null>(null);
+
   const [errorBanner, setErrorBanner] = useState<{
     code: string;
     message: string;
@@ -131,8 +182,12 @@ export function App() {
   const [quotaDirty, setQuotaDirty] = useState<boolean>(false);
   const quotaDirtyRef = useRef<boolean>(false);
   const requestSeqRef = useRef<number>(0);
+  const ragSeqRef = useRef<number>(0);
   const activeAbortRef = useRef<AbortController | null>(null);
   const retirementAbortRef = useRef<AbortController | null>(null);
+  const experimentAbortRef = useRef<AbortController | null>(null);
+  const ragAbortRef = useRef<AbortController | null>(null);
+  const selectedExperimentIdRef = useRef<string>(selectedExperimentId);
   const activeTokenRef = useRef<string>(activeToken);
 
   const setQuotaDirtyFlag = useCallback((dirty: boolean): void => {
@@ -147,6 +202,9 @@ export function App() {
   const [taskTierInput, setTaskTierInput] = useState<'T0' | 'T1' | 'T2' | 'T3' | 'T4' | 'T5'>('T0');
 
   const clearM2State = useCallback((): void => {
+    ragSeqRef.current += 1;
+    ragAbortRef.current?.abort();
+    ragAbortRef.current = null;
     setOrgTree(null);
     setServices([]);
     setOrgRoutes([]);
@@ -155,6 +213,17 @@ export function App() {
     setBlueprints([]);
     setManifests([]);
     setRetirementReadiness(null);
+    setMemories([]);
+    setMemoryConflicts([]);
+    setRagResult(null);
+    setLastRevocation(null);
+    setCapabilities([]);
+    setChangeProposals([]);
+    setExperiments([]);
+    setSelectedExperimentId('');
+    selectedExperimentIdRef.current = '';
+    setExperimentDetail(null);
+    setExperimentReport(null);
   }, []);
 
   const handleApiError = useCallback((err: unknown): void => {
@@ -187,18 +256,37 @@ export function App() {
 
       setConnectionStatus((prev) => (prev === 'connected' ? 'connected' : 'loading'));
       try {
-        const [ov, pending, tree, svcList, routeList, mailboxList, handoffList, bpList, mfList] =
-          await Promise.all([
-            fetchOverview(tokenToUse, controller.signal),
-            fetchPendingApprovals(tokenToUse, controller.signal),
-            fetchOrgTree(tokenToUse, controller.signal),
-            fetchServiceContracts(tokenToUse, controller.signal),
-            fetchOrgRoutes(tokenToUse, controller.signal),
-            fetchMailboxMessages(tokenToUse, false, controller.signal),
-            fetchHandoffs(tokenToUse, controller.signal),
-            fetchBlueprints(tokenToUse, controller.signal),
-            fetchManifests(tokenToUse, controller.signal),
-          ]);
+        const [
+          ov,
+          pending,
+          tree,
+          svcList,
+          routeList,
+          mailboxList,
+          handoffList,
+          bpList,
+          mfList,
+          memList,
+          conflictList,
+          capList,
+          propList,
+          expList,
+        ] = await Promise.all([
+          fetchOverview(tokenToUse, controller.signal),
+          fetchPendingApprovals(tokenToUse, controller.signal),
+          fetchOrgTree(tokenToUse, controller.signal),
+          fetchServiceContracts(tokenToUse, controller.signal),
+          fetchOrgRoutes(tokenToUse, controller.signal),
+          fetchMailboxMessages(tokenToUse, false, controller.signal),
+          fetchHandoffs(tokenToUse, controller.signal),
+          fetchBlueprints(tokenToUse, controller.signal),
+          fetchManifests(tokenToUse, controller.signal),
+          fetchMemories(tokenToUse, controller.signal),
+          fetchMemoryConflicts(tokenToUse, controller.signal),
+          fetchCapabilities(tokenToUse, controller.signal),
+          fetchChangeProposals(tokenToUse, controller.signal),
+          fetchExperiments(tokenToUse, controller.signal),
+        ]);
         if (
           reqId !== requestSeqRef.current ||
           controller.signal.aborted ||
@@ -216,6 +304,44 @@ export function App() {
         ) {
           return;
         }
+
+        const currentSelectedExpId = selectedExperimentIdRef.current;
+        const targetExp =
+          (currentSelectedExpId.length > 0
+            ? expList.find((e) => e.experimentId === currentSelectedExpId)
+            : undefined) ?? expList[0];
+
+        let nextExpDetail: GetExperimentResponseDto | null = null;
+        let nextExpReport: ExperimentReportDto | null = null;
+        if (targetExp !== undefined) {
+          nextExpDetail = await getExperimentApi(
+            tokenToUse,
+            targetExp.experimentId,
+            controller.signal,
+          );
+          if (targetExp.status !== 'DRAFT' && targetExp.assignmentCount > 0) {
+            try {
+              nextExpReport = await fetchExperimentReport(
+                tokenToUse,
+                targetExp.experimentId,
+                controller.signal,
+              );
+            } catch (err: unknown) {
+              if (isAbortException(err)) {
+                throw err;
+              }
+              nextExpReport = null;
+            }
+          }
+          if (
+            reqId !== requestSeqRef.current ||
+            controller.signal.aborted ||
+            activeTokenRef.current !== tokenToUse
+          ) {
+            return;
+          }
+        }
+
         setOverview(ov);
         setApprovals(pending);
         setEvents([...recent].reverse());
@@ -226,6 +352,22 @@ export function App() {
         setHandoffs(handoffList);
         setBlueprints(bpList);
         setManifests(mfList);
+        setMemories(memList);
+        setMemoryConflicts(conflictList);
+        setCapabilities(capList);
+        setChangeProposals(propList);
+        setExperiments(expList);
+        if (selectedExperimentIdRef.current === currentSelectedExpId) {
+          if (targetExp !== undefined) {
+            selectedExperimentIdRef.current = targetExp.experimentId;
+            setSelectedExperimentId(targetExp.experimentId);
+          } else {
+            selectedExperimentIdRef.current = '';
+            setSelectedExperimentId('');
+          }
+          setExperimentDetail(nextExpDetail);
+          setExperimentReport(nextExpReport);
+        }
         if (!quotaDirtyRef.current) {
           setMaxAgentsInput(String(ov.quota.maxAgents));
           setMaxRequestsInput(String(ov.quota.maxRequests));
@@ -262,10 +404,15 @@ export function App() {
     }
     return () => {
       requestSeqRef.current += 1;
+      ragSeqRef.current += 1;
       activeAbortRef.current?.abort();
       activeAbortRef.current = null;
       retirementAbortRef.current?.abort();
       retirementAbortRef.current = null;
+      experimentAbortRef.current?.abort();
+      experimentAbortRef.current = null;
+      ragAbortRef.current?.abort();
+      ragAbortRef.current = null;
     };
   }, [activeToken, refreshAll]);
 
@@ -292,10 +439,15 @@ export function App() {
       return;
     }
     requestSeqRef.current += 1;
+    ragSeqRef.current += 1;
     activeAbortRef.current?.abort();
     activeAbortRef.current = null;
     retirementAbortRef.current?.abort();
     retirementAbortRef.current = null;
+    experimentAbortRef.current?.abort();
+    experimentAbortRef.current = null;
+    ragAbortRef.current?.abort();
+    ragAbortRef.current = null;
     activeTokenRef.current = trimmed;
     setQuotaDirtyFlag(false);
     setOverview(null);
@@ -308,10 +460,15 @@ export function App() {
 
   const handleDisconnect = (): void => {
     requestSeqRef.current += 1;
+    ragSeqRef.current += 1;
     activeAbortRef.current?.abort();
     activeAbortRef.current = null;
     retirementAbortRef.current?.abort();
     retirementAbortRef.current = null;
+    experimentAbortRef.current?.abort();
+    experimentAbortRef.current = null;
+    ragAbortRef.current?.abort();
+    ragAbortRef.current = null;
     activeTokenRef.current = '';
     window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
     setQuotaDirtyFlag(false);
@@ -402,6 +559,122 @@ export function App() {
     [handleApiError],
   );
 
+  const handleInspectExperiment = useCallback(
+    async (expId: string, includeReport: boolean): Promise<void> => {
+      const tokenForRequest = activeTokenRef.current;
+      if (tokenForRequest.length === 0 || expId.length === 0) {
+        return;
+      }
+      experimentAbortRef.current?.abort();
+      const controller = new AbortController();
+      experimentAbortRef.current = controller;
+      setBusyAction(true);
+      setErrorBanner(null);
+      try {
+        const detail = await getExperimentApi(tokenForRequest, expId, controller.signal);
+        if (
+          controller.signal.aborted ||
+          activeTokenRef.current !== tokenForRequest ||
+          selectedExperimentIdRef.current !== expId
+        ) {
+          return;
+        }
+        setExperimentDetail(detail);
+        if (includeReport) {
+          const report = await fetchExperimentReport(tokenForRequest, expId, controller.signal);
+          if (
+            controller.signal.aborted ||
+            activeTokenRef.current !== tokenForRequest ||
+            selectedExperimentIdRef.current !== expId
+          ) {
+            return;
+          }
+          setExperimentReport(report);
+        } else {
+          setExperimentReport(null);
+        }
+      } catch (err: unknown) {
+        if (
+          controller.signal.aborted ||
+          activeTokenRef.current !== tokenForRequest ||
+          isAbortException(err)
+        ) {
+          return;
+        }
+        handleApiError(err);
+      } finally {
+        if (experimentAbortRef.current === controller) {
+          experimentAbortRef.current = null;
+        }
+        setBusyAction(false);
+      }
+    },
+    [handleApiError],
+  );
+
+  const handleRunHybridRag = useCallback(
+    async (input: {
+      readonly queryText: string;
+      readonly scopeRef?: string;
+      readonly purpose?: string;
+      readonly limit?: number;
+    }): Promise<boolean> => {
+      const tokenForRequest = activeTokenRef.current;
+      if (tokenForRequest.length === 0) {
+        return false;
+      }
+      const seq = ++ragSeqRef.current;
+      ragAbortRef.current?.abort();
+      const controller = new AbortController();
+      ragAbortRef.current = controller;
+      setBusyAction(true);
+      setErrorBanner(null);
+      try {
+        const res = await queryHybridRagApi(tokenForRequest, input, controller.signal);
+        if (
+          seq !== ragSeqRef.current ||
+          controller.signal.aborted ||
+          activeTokenRef.current !== tokenForRequest
+        ) {
+          return false;
+        }
+        setRagResult(res);
+        return true;
+      } catch (err: unknown) {
+        if (
+          seq !== ragSeqRef.current ||
+          controller.signal.aborted ||
+          activeTokenRef.current !== tokenForRequest ||
+          isAbortException(err)
+        ) {
+          return false;
+        }
+        handleApiError(err);
+        return false;
+      } finally {
+        if (ragAbortRef.current === controller) {
+          ragAbortRef.current = null;
+        }
+        if (seq === ragSeqRef.current) {
+          setBusyAction(false);
+        }
+      }
+    },
+    [handleApiError],
+  );
+
+  const handleSelectExperiment = useCallback(
+    (expId: string): void => {
+      selectedExperimentIdRef.current = expId;
+      setSelectedExperimentId(expId);
+      const found = experiments.find((e) => e.experimentId === expId);
+      const canFetchReport =
+        found !== undefined && found.status !== 'DRAFT' && found.assignmentCount > 0;
+      void handleInspectExperiment(expId, canFetchReport);
+    },
+    [experiments, handleInspectExperiment],
+  );
+
   const knownAgentIds = useMemo(() => {
     const ids = new Set<string>();
     for (const env of overview?.budgets.envelopes ?? []) {
@@ -464,7 +737,7 @@ export function App() {
         tokenForRequest,
         item.approvalId,
         item.paramsHash,
-        'Approved via Founder Console v0.2',
+        'Approved via Founder Console v0.3',
       );
     });
   };
@@ -548,8 +821,10 @@ export function App() {
       <header className="panel auth-bar">
         <div className="brand-group">
           <div>
-            <div className="brand-title">OPC OS — Founder Console v0.2</div>
-            <div className="brand-sub">Deterministic Kernel, Org LCA &amp; HR Control Plane</div>
+            <div className="brand-title">OPC OS — Founder Console v0.3</div>
+            <div className="brand-sub">
+              Deterministic Kernel, Org LCA, HR, Memory/RAG, Capabilities &amp; Evolution Lab
+            </div>
           </div>
           <span className={`pill ${statusPillClass}`}>{connectionStatus}</span>
         </div>
@@ -626,7 +901,8 @@ export function App() {
           <p className="empty-state">
             Enter a valid founder or operator bearer token (stored in sessionStorage) to inspect
             company state, quota counters, budget ledger, pending approvals, tasks, organization
-            tree, service directory, cross-org LCA routes, mailbox/handoffs, HR manifests, and
+            tree, service directory, cross-org LCA routes, mailbox/handoffs, HR manifests, Memory
+            &amp; Hybrid RAG, Capabilities &amp; Skills, Autonomous R&amp;D &amp; A/B/C Lab, and
             outbox events.
           </p>
         </section>
@@ -1342,7 +1618,7 @@ export function App() {
                     token,
                     id,
                     expectedStateVersion,
-                    'Revoked via Founder Console v0.2',
+                    'Revoked via Founder Console v0.3',
                   );
                 })
               }
@@ -1358,7 +1634,7 @@ export function App() {
                     agentPrincipalId,
                     targetLifecycle,
                     unknownDependencies,
-                    'Lifecycle action via Founder Console v0.2',
+                    'Lifecycle action via Founder Console v0.3',
                   );
                   if (activeTokenRef.current === token) {
                     retirementAbortRef.current?.abort();
@@ -1384,6 +1660,109 @@ export function App() {
                       }
                     }
                   }
+                })
+              }
+            />
+          )}
+
+          {activeTab === 'memory' && (
+            <MemoryRagTab
+              orgTree={orgTree}
+              memories={memories}
+              conflicts={memoryConflicts}
+              ragResult={ragResult}
+              lastRevocation={lastRevocation}
+              busyAction={busyAction}
+              onValidationError={reportValidationError}
+              onProposeMemory={async (input) =>
+                await runMutation(async (token) => {
+                  await proposeMemoryApi(token, input);
+                })
+              }
+              onVerifyMemory={async (memId, verdict) =>
+                await runMutation(async (token) => {
+                  await verifyMemoryApi(
+                    token,
+                    memId,
+                    verdict,
+                    'Verified via Founder Console v0.3',
+                  );
+                })
+              }
+              onPromoteMemory={async (memId) =>
+                await runMutation(async (token) => {
+                  await promoteMemoryApi(token, memId);
+                })
+              }
+              onResolveConflict={async (conflictId, winningMemoryId) =>
+                await runMutation(async (token) => {
+                  await resolveMemoryConflictApi(
+                    token,
+                    conflictId,
+                    winningMemoryId,
+                    true,
+                    'Resolved via Founder Console v0.3',
+                  );
+                })
+              }
+              onRunHybridRag={handleRunHybridRag}
+              onRevokeMemoryOrSource={async (input) =>
+                await runMutation(async (token) => {
+                  const res = await revokeMemoryOrSourceApi(token, input);
+                  if (activeTokenRef.current === token) {
+                    setLastRevocation(res);
+                    setRagResult(null);
+                  }
+                })
+              }
+            />
+          )}
+
+          {activeTab === 'capabilities' && (
+            <CapabilitiesTab
+              capabilities={capabilities}
+              busyAction={busyAction}
+              onValidationError={reportValidationError}
+              onPublishCapability={async (capId, capVersionId, targetStatus) =>
+                await runMutation(async (token) => {
+                  await publishCapabilityApi(
+                    token,
+                    capId,
+                    capVersionId,
+                    targetStatus,
+                    `Published ${targetStatus} via Founder Console v0.3`,
+                  );
+                })
+              }
+              onQuarantineCapability={async (capId, action, reason, versionId) =>
+                await runMutation(async (token) => {
+                  await quarantineCapabilityApi(token, capId, action, reason, versionId);
+                })
+              }
+            />
+          )}
+
+          {activeTab === 'evolution' && (
+            <EvolutionLabTab
+              proposals={changeProposals}
+              experiments={experiments}
+              selectedExperimentId={selectedExperimentId}
+              experimentDetail={experimentDetail}
+              experimentReport={experimentReport}
+              busyAction={busyAction}
+              onValidationError={reportValidationError}
+              onSelectExperiment={handleSelectExperiment}
+              onRefreshExperimentReport={async (expId) => {
+                await handleInspectExperiment(expId, true);
+              }}
+              onProposeChange={async (input) =>
+                await runMutation(async (token) => {
+                  await proposeChangeApi(token, input);
+                })
+              }
+              onDecideProposal={async (proposalId, input) =>
+                await runMutation(async (token) => {
+                  await decideChangeProposalApi(token, proposalId, input);
                 })
               }
             />

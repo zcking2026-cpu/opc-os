@@ -12,6 +12,7 @@
       "@opc/org": ["./packages/org/src/index.ts"],
       "@opc/gateway": ["./packages/gateway/src/index.ts"],
       "@opc/runtime": ["./packages/runtime/src/index.ts"],
+      "@opc/evolution": ["./packages/evolution/src/index.ts"],
       "@opc/server": ["./apps/server/src/index.ts"],
       "@opc/cli": ["./apps/cli/src/index.ts"]
     }
@@ -24,6 +25,7 @@
     { "path": "./packages/org" },
     { "path": "./packages/gateway" },
     { "path": "./packages/runtime" },
+    { "path": "./packages/evolution" },
     { "path": "./apps/server" },
     { "path": "./apps/cli" }
   ]
