@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { afterEach, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { runCli } from '../../apps/cli/src/cli.js';
 import { createOpcServer } from '../../apps/server/src/app.js';
 import {
@@ -526,18 +526,6 @@ function createKernelRuntimePort(deps: {
 }
 
 describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () => {
-  const tempDirs: string[] = [];
-  const cleanupCallbacks: Array<() => Promise<void>> = [];
-
-  afterEach(async () => {
-    for (const cb of cleanupCallbacks.splice(0).reverse()) {
-      await cb().catch(() => undefined);
-    }
-    for (const dir of tempDirs.splice(0)) {
-      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
-    }
-  });
-
   it('Scenario 1: Bi-Temporal Memory, Bilingual EN+ZH ACL-First Hybrid RAG (FT-19), Conflict Preservation (COG-03) & Two-Phase Source Revocation (FT-14, H10)', async () => {
     await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
       const seeded = await bootstrapViaCli(pool, {
@@ -551,10 +539,8 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
       const embeddingProvider = new DeterministicEmbeddingProvider();
 
       const app = createOpcServer({ pool, bus, embeddingProvider });
-      cleanupCallbacks.push(async () => {
-        await app.close();
-      });
-      const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
+      try {
+        const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
 
       const bpRes = await httpJson<InstalledBlueprintResult>(
         `${baseUrl}/api/org/blueprint/install`,
@@ -935,12 +921,16 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
       expect(authEnRag.json.hits.length).toBeGreaterThanOrEqual(1);
       expect(authEnRag.json.hits[0]?.memory.memoryId).toBe(enMemId);
       expect(authEnRag.json.hits[0]?.rank).toBe(1);
+      expect(authEnRag.json.hits[0]?.denseRank).not.toBeNull();
+      expect(authEnRag.json.hits[0]?.lexicalRank).not.toBeNull();
       expect(authEnRag.json.hits[0]?.rrfScore).toBeGreaterThan(0);
       expect(BigInt(authEnRag.json.hits[0]!.rrfScoreNum)).toBeGreaterThan(0n);
 
       const authZhRag = await httpJson<{
         hits: Array<{
           rank: number;
+          denseRank: number | null;
+          lexicalRank: number | null;
           rrfScore: number;
           rrfScoreNum: string;
           memory: { memoryId: string };
@@ -954,7 +944,10 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
       expect(authZhRag.json.hits.length).toBeGreaterThanOrEqual(1);
       expect(authZhRag.json.hits[0]?.memory.memoryId).toBe(zhMemId);
       expect(authZhRag.json.hits[0]?.rank).toBe(1);
+      expect(authZhRag.json.hits[0]?.denseRank).not.toBeNull();
+      expect(authZhRag.json.hits[0]?.lexicalRank).not.toBeNull();
       expect(authZhRag.json.hits[0]?.rrfScore).toBeGreaterThan(0);
+      expect(BigInt(authZhRag.json.hits[0]!.rrfScoreNum)).toBeGreaterThan(0n);
 
       // 5. Bi-temporal anti-fallback (FT-14) before & after invalidation + source revocation via CLI
       const pastWindowRes = await httpJson<{ memories: unknown[] }>(`${baseUrl}/api/memory/query`, {
@@ -988,11 +981,12 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
       );
       expect(probeARes.status).toBe(201);
       const probeAId = probeARes.json.memory.memoryId;
-      await httpJson(`${baseUrl}/api/memory/${probeAId}/verify`, {
+      const probeAVerRes = await httpJson(`${baseUrl}/api/memory/${probeAId}/verify`, {
         method: 'POST',
         token: reviewerToken,
         body: { verdict: 'PASS', idempotencyKey: 'p3-s1-probe-a-ver' },
       });
+      expect(probeAVerRes.status).toBe(200);
       const probeAProm = await httpJson<{ memory: { recordedAtIso: string } }>(
         `${baseUrl}/api/memory/${probeAId}/promote`,
         {
@@ -1026,11 +1020,12 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
       );
       expect(probeBRes.status).toBe(201);
       const probeBId = probeBRes.json.memory.memoryId;
-      await httpJson(`${baseUrl}/api/memory/${probeBId}/verify`, {
+      const probeBVerRes = await httpJson(`${baseUrl}/api/memory/${probeBId}/verify`, {
         method: 'POST',
         token: reviewerToken,
         body: { verdict: 'PASS', idempotencyKey: 'p3-s1-probe-b-ver' },
       });
+      expect(probeBVerRes.status).toBe(200);
       const probeBProm = await httpJson<{
         conflictsDetected: Array<{ conflictId: string }>;
       }>(`${baseUrl}/api/memory/${probeBId}/promote`, {
@@ -1196,16 +1191,18 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
         expect(hitIds).not.toContain(zhMemId);
         expect(hitIds).not.toContain(derivedMemId);
       }
+      } finally {
+        await app.close().catch(() => undefined);
+      }
     });
   });
 
   it('Scenario 2: Autonomous Sandboxed R&D, Trusted Change-Impact Evolution Firewall (G18, FT-13, FT-15), Tool Promotion & Instant Rollback (G19, FT-16)', async () => {
     const tempStoreDir = await mkdtemp(join(tmpdir(), 'opc-p3-e2e-s2-'));
-    tempDirs.push(tempStoreDir);
     const containerPrefix = `opc-sbx-p3s2-${randomUUID().slice(0, 6)}-`;
 
-    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
-      try {
+    try {
+      await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
         const seeded = await bootstrapViaCli(pool, {
           name: 'Phase 3 Scenario 2 Corp',
           founderName: 'S2 Founder',
@@ -1233,10 +1230,8 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
           codingRuntime,
           artifactStore,
         });
-        cleanupCallbacks.push(async () => {
-          await app.close();
-        });
-        const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
+        try {
+          const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
 
         const bpRes = await httpJson<InstalledBlueprintResult>(
           `${baseUrl}/api/org/blueprint/install`,
@@ -1433,6 +1428,7 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
         expect(rdRes.status).toBe(200);
         expect(rdRes.json.status).toBe('completed');
         expect(rdRes.json.proposal.status).toBe('REVIEW');
+        expect(rdRes.json.capability.version.status).toBe('DRAFT');
         const capId = rdRes.json.capability.capability.capabilityId;
         const capVersionId = rdRes.json.capability.version.versionId;
 
@@ -1611,19 +1607,22 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
         );
         expect(directPublishRes.status).toBe(409);
         expect(directPublishRes.json.error.code).toBe('INVALID_STATE_TRANSITION');
-      } finally {
         expect(await listManagedContainersByPrefix(containerPrefix)).toBe('');
-      }
-    });
+        } finally {
+          await app.close().catch(() => undefined);
+        }
+      });
+    } finally {
+      await rm(tempStoreDir, { recursive: true, force: true }).catch(() => undefined);
+    }
   }, 60_000);
 
   it('Scenario 3: Execution RAG Live Revocation Filter (AC-M14, FT-17) & Namespace-Isolated 5-Arm A/B/C/Frozen-C Full-Cost Proof (G20) via Real AgentHarness & Docker', async () => {
     const tempStoreDir = await mkdtemp(join(tmpdir(), 'opc-p3-e2e-s3-'));
-    tempDirs.push(tempStoreDir);
     const containerPrefix = `opc-sbx-p3s3-${randomUUID().slice(0, 6)}-`;
 
-    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
-      try {
+    try {
+      await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
         const seeded = await bootstrapViaCli(pool, {
           name: 'Phase 3 Scenario 3 Corp',
           founderName: 'S3 Founder',
@@ -1652,10 +1651,8 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
           codingRuntime,
           artifactStore,
         });
-        cleanupCallbacks.push(async () => {
-          await app.close();
-        });
-        const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
+        try {
+          const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
 
         const bpRes = await httpJson<InstalledBlueprintResult>(
           `${baseUrl}/api/org/blueprint/install`,
@@ -2324,7 +2321,7 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
               outputSha256: runOut.outputSha256,
               directInferenceMicroUsd: runOut.modelCostMicroUsd.toString(),
               verificationMicroUsd: '5000',
-              durationMs: 12000,
+              durationMs: 25000,
               idempotencyKey: `p3-s3-out-a-${idx}`,
             },
           });
@@ -2432,7 +2429,7 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
               outputSha256: runOut.outputSha256,
               directInferenceMicroUsd: runOut.modelCostMicroUsd.toString(),
               verificationMicroUsd: '5000',
-              durationMs: 11800,
+              durationMs: 24500,
               idempotencyKey: `p3-s3-out-fc-${idx}`,
             },
           });
@@ -2597,9 +2594,14 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
           expect(cmpReg.nonInferiorityPassed).toBe(false);
           expect(cmpReg.promoteEligible).toBe(false);
         }
-      } finally {
-        expect(await listManagedContainersByPrefix(containerPrefix)).toBe('');
-      }
-    });
+
+          expect(await listManagedContainersByPrefix(containerPrefix)).toBe('');
+        } finally {
+          await app.close().catch(() => undefined);
+        }
+      });
+    } finally {
+      await rm(tempStoreDir, { recursive: true, force: true }).catch(() => undefined);
+    }
   }, 90_000);
 });
