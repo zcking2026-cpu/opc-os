@@ -42,10 +42,12 @@ import {
   type StepId,
   type TaskId,
 } from '@opc/shared';
-import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type { FastifyInstance, FastifyReply } from 'fastify';
 import type { Pool } from 'pg';
 import { z } from 'zod';
 import { authenticateBearerRequest } from './auth.js';
+import { UUID_PARAM_SCHEMA, parseWithZod, resolveIdempotencyKey } from './http-utils.js';
+import { registerOrgRoutes } from './org-routes.js';
 
 export type OverviewQuotaView = Omit<QuotaOverview, 'companyId'>;
 
@@ -80,10 +82,6 @@ export interface RegisterOpcRoutesOptions {
   readonly notifier?: WebhookNotificationAdapter;
   readonly consoleDistDir?: string;
 }
-
-const UUID_PARAM_SCHEMA = z.object({
-  id: z.string().uuid(),
-});
 
 const CREATE_TASK_STEP_SCHEMA = z.object({
   stepId: z.string().uuid().optional(),
@@ -191,28 +189,6 @@ const MIME_BY_EXT: Readonly<Record<string, string>> = {
   '.woff2': 'font/woff2',
   '.txt': 'text/plain; charset=utf-8',
 };
-
-function parseWithZod<T extends z.ZodTypeAny>(schema: T, input: unknown, label: string): z.output<T> {
-  const parsed = schema.safeParse(input);
-  if (!parsed.success) {
-    throw new OpcError('VALIDATION_ERROR', `Invalid ${label}`, {
-      issues: parsed.error.issues.map((issue) => ({
-        path: issue.path.join('.'),
-        message: issue.message,
-      })),
-    });
-  }
-  return parsed.data;
-}
-
-function resolveIdempotencyKey(bodyKey: string | undefined, request: FastifyRequest): string {
-  const headerKey = request.headers['idempotency-key'];
-  const raw = bodyKey ?? (typeof headerKey === 'string' ? headerKey : undefined);
-  if (raw === undefined || raw.trim().length === 0) {
-    throw new OpcError('VALIDATION_ERROR', 'idempotencyKey is required');
-  }
-  return raw.trim();
-}
 
 function formatSseFrame(event: OutboxEventRecord): string {
   return `id: ${event.streamSequence}\nevent: ${event.eventType}\ndata: ${JSON.stringify(event)}\n\n`;
@@ -1053,6 +1029,9 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
 
     return reply;
   });
+
+  // Phase 2 M2 Organization, LCA Routing, Mailbox, Handoffs & Dynamic HR endpoints
+  registerOrgRoutes(app, { pool, bus });
 
   // Static SPA serving for built Founder Console bundle (when present)
   let realDistRoot: string | null = null;

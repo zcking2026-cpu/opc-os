@@ -1,25 +1,73 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   OpcApiError,
+  acceptHandoffApi,
+  ackMailboxMessageApi,
+  activateManifestApi,
   approvePendingAction,
+  commitHandoffApi,
+  compileManifestApi,
+  createOrgNodeApi,
   createTaskApi,
+  deprecateManifestApi,
+  evaluateManifestApi,
+  fetchBlueprints,
+  fetchHandoffs,
+  fetchMailboxMessages,
+  fetchManifests,
+  fetchOrgRoutes,
+  fetchOrgTree,
   fetchOverview,
   fetchPendingApprovals,
   fetchRecentEvents,
+  fetchRetirementReadiness,
+  fetchServiceContracts,
   formatMicroUsdString,
+  installOrgBlueprintApi,
+  processMailboxMessageApi,
+  proposeBlueprintApi,
   rearmCompanyApi,
+  recomputeOrgRouteApi,
+  registerServiceContractApi,
+  rejectHandoffApi,
+  reparentOrgNodeApi,
+  retireManifestApi,
+  reviewBlueprintApi,
+  revokeManifestApi,
+  routeOrgRequestApi,
+  startManifestTrialApi,
   stopCompanyApi,
+  transitionAgentLifecycleApi,
   transitionTaskApi,
   updateQuotaPolicy,
   verifyStepApi,
+  type AgentBlueprintDto,
+  type AgentManifestDto,
+  type AgentRetirementReadinessDto,
+  type HandoffRecordDto,
+  type MailboxMessageDto,
+  type OrgRouteRecordDto,
+  type OrgTreeSnapshotDto,
   type OutboxEventDto,
   type OverviewDto,
   type PendingApprovalDto,
+  type ServiceContractDto,
 } from './api';
+import { HrLifecycleTab } from './components/HrLifecycleTab';
+import { OrgServicesTab } from './components/OrgServicesTab';
+import { RoutesHandoffsTab } from './components/RoutesHandoffsTab';
 
 const TOKEN_STORAGE_KEY = 'opc_founder_token';
 
 type ConnectionStatus = 'disconnected' | 'loading' | 'connected' | 'unauthorized' | 'error';
+type ConsoleTabId = 'overview' | 'org' | 'routes' | 'hr';
+
+const CONSOLE_TABS: readonly { readonly id: ConsoleTabId; readonly label: string }[] = [
+  { id: 'overview', label: 'Control Overview' },
+  { id: 'org', label: 'Organization & Services' },
+  { id: 'routes', label: 'Routes & Handoffs' },
+  { id: 'hr', label: 'HR & Lifecycle' },
+];
 
 function isAbortException(err: unknown): boolean {
   return typeof err === 'object' && err !== null && 'name' in err && err.name === 'AbortError';
@@ -46,11 +94,28 @@ export function App() {
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>(() =>
     window.sessionStorage.getItem(TOKEN_STORAGE_KEY) ? 'loading' : 'disconnected',
   );
+  const [activeTab, setActiveTab] = useState<ConsoleTabId>('overview');
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [overview, setOverview] = useState<OverviewDto | null>(null);
   const [approvals, setApprovals] = useState<readonly PendingApprovalDto[]>([]);
   const [events, setEvents] = useState<readonly OutboxEventDto[]>([]);
-  const [errorBanner, setErrorBanner] = useState<{ code: string; message: string } | null>(null);
+
+  // Phase 2 M2 state projections
+  const [orgTree, setOrgTree] = useState<OrgTreeSnapshotDto | null>(null);
+  const [services, setServices] = useState<readonly ServiceContractDto[]>([]);
+  const [orgRoutes, setOrgRoutes] = useState<readonly OrgRouteRecordDto[]>([]);
+  const [mailbox, setMailbox] = useState<readonly MailboxMessageDto[]>([]);
+  const [handoffs, setHandoffs] = useState<readonly HandoffRecordDto[]>([]);
+  const [blueprints, setBlueprints] = useState<readonly AgentBlueprintDto[]>([]);
+  const [manifests, setManifests] = useState<readonly AgentManifestDto[]>([]);
+  const [retirementReadiness, setRetirementReadiness] =
+    useState<AgentRetirementReadinessDto | null>(null);
+
+  const [errorBanner, setErrorBanner] = useState<{
+    code: string;
+    message: string;
+    details?: unknown;
+  } | null>(null);
   const [busyAction, setBusyAction] = useState<boolean>(false);
 
   // Emergency Stop / Rearm modal state
@@ -67,6 +132,7 @@ export function App() {
   const quotaDirtyRef = useRef<boolean>(false);
   const requestSeqRef = useRef<number>(0);
   const activeAbortRef = useRef<AbortController | null>(null);
+  const retirementAbortRef = useRef<AbortController | null>(null);
   const activeTokenRef = useRef<string>(activeToken);
 
   const setQuotaDirtyFlag = useCallback((dirty: boolean): void => {
@@ -80,9 +146,24 @@ export function App() {
   const [taskStepKeyInput, setTaskStepKeyInput] = useState<string>('step-1');
   const [taskTierInput, setTaskTierInput] = useState<'T0' | 'T1' | 'T2' | 'T3' | 'T4' | 'T5'>('T0');
 
+  const clearM2State = useCallback((): void => {
+    setOrgTree(null);
+    setServices([]);
+    setOrgRoutes([]);
+    setMailbox([]);
+    setHandoffs([]);
+    setBlueprints([]);
+    setManifests([]);
+    setRetirementReadiness(null);
+  }, []);
+
   const handleApiError = useCallback((err: unknown): void => {
     if (err instanceof OpcApiError) {
-      setErrorBanner({ code: err.code, message: err.message });
+      setErrorBanner({
+        code: err.code,
+        message: err.message,
+        ...(err.details !== undefined ? { details: err.details } : {}),
+      });
       if (err.status === 401) {
         setConnectionStatus('unauthorized');
       }
@@ -106,10 +187,18 @@ export function App() {
 
       setConnectionStatus((prev) => (prev === 'connected' ? 'connected' : 'loading'));
       try {
-        const [ov, pending] = await Promise.all([
-          fetchOverview(tokenToUse, controller.signal),
-          fetchPendingApprovals(tokenToUse, controller.signal),
-        ]);
+        const [ov, pending, tree, svcList, routeList, mailboxList, handoffList, bpList, mfList] =
+          await Promise.all([
+            fetchOverview(tokenToUse, controller.signal),
+            fetchPendingApprovals(tokenToUse, controller.signal),
+            fetchOrgTree(tokenToUse, controller.signal),
+            fetchServiceContracts(tokenToUse, controller.signal),
+            fetchOrgRoutes(tokenToUse, controller.signal),
+            fetchMailboxMessages(tokenToUse, false, controller.signal),
+            fetchHandoffs(tokenToUse, controller.signal),
+            fetchBlueprints(tokenToUse, controller.signal),
+            fetchManifests(tokenToUse, controller.signal),
+          ]);
         if (
           reqId !== requestSeqRef.current ||
           controller.signal.aborted ||
@@ -130,6 +219,13 @@ export function App() {
         setOverview(ov);
         setApprovals(pending);
         setEvents([...recent].reverse());
+        setOrgTree(tree);
+        setServices(svcList);
+        setOrgRoutes(routeList);
+        setMailbox(mailboxList);
+        setHandoffs(handoffList);
+        setBlueprints(bpList);
+        setManifests(mfList);
         if (!quotaDirtyRef.current) {
           setMaxAgentsInput(String(ov.quota.maxAgents));
           setMaxRequestsInput(String(ov.quota.maxRequests));
@@ -168,6 +264,8 @@ export function App() {
       requestSeqRef.current += 1;
       activeAbortRef.current?.abort();
       activeAbortRef.current = null;
+      retirementAbortRef.current?.abort();
+      retirementAbortRef.current = null;
     };
   }, [activeToken, refreshAll]);
 
@@ -196,11 +294,14 @@ export function App() {
     requestSeqRef.current += 1;
     activeAbortRef.current?.abort();
     activeAbortRef.current = null;
+    retirementAbortRef.current?.abort();
+    retirementAbortRef.current = null;
     activeTokenRef.current = trimmed;
     setQuotaDirtyFlag(false);
     setOverview(null);
     setApprovals([]);
     setEvents([]);
+    clearM2State();
     setConnectionStatus('loading');
     setActiveToken(trimmed);
   };
@@ -209,6 +310,8 @@ export function App() {
     requestSeqRef.current += 1;
     activeAbortRef.current?.abort();
     activeAbortRef.current = null;
+    retirementAbortRef.current?.abort();
+    retirementAbortRef.current = null;
     activeTokenRef.current = '';
     window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
     setQuotaDirtyFlag(false);
@@ -222,34 +325,105 @@ export function App() {
     setOverview(null);
     setApprovals([]);
     setEvents([]);
+    clearM2State();
     setErrorBanner(null);
     setConnectionStatus('disconnected');
   };
 
+  const reportValidationError = useCallback((message: string): void => {
+    setErrorBanner({ code: 'VALIDATION_ERROR', message });
+  }, []);
+
   const runMutation = useCallback(
-    async (fn: (token: string) => Promise<void>): Promise<void> => {
+    async (fn: (token: string) => Promise<void>): Promise<boolean> => {
       const tokenForRequest = activeTokenRef.current;
       if (tokenForRequest.length === 0) {
-        return;
+        return false;
       }
       setBusyAction(true);
       setErrorBanner(null);
       try {
         await fn(tokenForRequest);
         if (activeTokenRef.current !== tokenForRequest) {
-          return;
+          return false;
         }
         await refreshAll(tokenForRequest);
+        return true;
       } catch (err: unknown) {
         if (activeTokenRef.current === tokenForRequest) {
           handleApiError(err);
         }
+        return false;
       } finally {
         setBusyAction(false);
       }
     },
     [handleApiError, refreshAll],
   );
+
+  const handleInspectRetirement = useCallback(
+    async (agentPrincipalId: string, unknownDependencies: number): Promise<void> => {
+      const tokenForRequest = activeTokenRef.current;
+      if (tokenForRequest.length === 0) {
+        return;
+      }
+      retirementAbortRef.current?.abort();
+      const controller = new AbortController();
+      retirementAbortRef.current = controller;
+      setBusyAction(true);
+      setErrorBanner(null);
+      try {
+        const result = await fetchRetirementReadiness(
+          tokenForRequest,
+          agentPrincipalId,
+          unknownDependencies,
+          controller.signal,
+        );
+        if (controller.signal.aborted || activeTokenRef.current !== tokenForRequest) {
+          return;
+        }
+        setRetirementReadiness(result);
+      } catch (err: unknown) {
+        if (
+          controller.signal.aborted ||
+          activeTokenRef.current !== tokenForRequest ||
+          isAbortException(err)
+        ) {
+          return;
+        }
+        handleApiError(err);
+      } finally {
+        if (retirementAbortRef.current === controller) {
+          retirementAbortRef.current = null;
+        }
+        setBusyAction(false);
+      }
+    },
+    [handleApiError],
+  );
+
+  const knownAgentIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const env of overview?.budgets.envelopes ?? []) {
+      if (env.ownerPrincipalId !== null) {
+        ids.add(env.ownerPrincipalId);
+      }
+    }
+    for (const t of overview?.tasks ?? []) {
+      for (const s of t.steps) {
+        if (s.assignedPrincipalId !== null) {
+          ids.add(s.assignedPrincipalId);
+        }
+      }
+    }
+    for (const ev of events) {
+      const maybeAgent = ev.payload['agentPrincipalId'];
+      if (typeof maybeAgent === 'string' && maybeAgent.length > 0) {
+        ids.add(maybeAgent);
+      }
+    }
+    return [...ids];
+  }, [overview, events]);
 
   const handleQuotaSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
@@ -263,7 +437,8 @@ export function App() {
     if (maxAgents === null || maxRequests === null || maxQueued === null || maxWaitMs === null) {
       setErrorBanner({
         code: 'VALIDATION_ERROR',
-        message: 'All quota fields (maxAgents, maxRequests, maxQueued, maxWaitMs) must be non-empty safe non-negative integers.',
+        message:
+          'All quota fields (maxAgents, maxRequests, maxQueued, maxWaitMs) must be non-empty safe non-negative integers.',
       });
       return;
     }
@@ -289,7 +464,7 @@ export function App() {
         tokenForRequest,
         item.approvalId,
         item.paramsHash,
-        'Approved via Founder Console v0.1',
+        'Approved via Founder Console v0.2',
       );
     });
   };
@@ -373,8 +548,8 @@ export function App() {
       <header className="panel auth-bar">
         <div className="brand-group">
           <div>
-            <div className="brand-title">OPC OS — Founder Console v0.1</div>
-            <div className="brand-sub">Deterministic Kernel Control Plane</div>
+            <div className="brand-title">OPC OS — Founder Console v0.2</div>
+            <div className="brand-sub">Deterministic Kernel, Org LCA &amp; HR Control Plane</div>
           </div>
           <span className={`pill ${statusPillClass}`}>{connectionStatus}</span>
         </div>
@@ -401,7 +576,15 @@ export function App() {
               >
                 Refresh
               </button>
-              <label style={{ fontSize: '12px', color: 'var(--muted)', display: 'flex', gap: '4px', alignItems: 'center' }}>
+              <label
+                style={{
+                  fontSize: '12px',
+                  color: 'var(--muted)',
+                  display: 'flex',
+                  gap: '4px',
+                  alignItems: 'center',
+                }}
+              >
                 <input
                   type="checkbox"
                   checked={autoRefresh}
@@ -422,6 +605,11 @@ export function App() {
           <div>
             <span className="error-code">{errorBanner.code}</span>
             <span>{errorBanner.message}</span>
+            {errorBanner.details !== undefined && (
+              <div className="hash-box" style={{ marginTop: '6px' }}>
+                {JSON.stringify(errorBanner.details)}
+              </div>
+            )}
           </div>
           <button
             type="button"
@@ -437,8 +625,9 @@ export function App() {
         <section className="panel">
           <p className="empty-state">
             Enter a valid founder or operator bearer token (stored in sessionStorage) to inspect
-            company state, quota counters, budget ledger, pending approvals, tasks, and outbox
-            events.
+            company state, quota counters, budget ledger, pending approvals, tasks, organization
+            tree, service directory, cross-org LCA routes, mailbox/handoffs, HR manifests, and
+            outbox events.
           </p>
         </section>
       ) : (
@@ -476,6 +665,9 @@ export function App() {
                   Pending Approvals:{' '}
                   <strong className="mono tabular">{overview.pendingApprovalsCount}</strong>
                 </span>
+                <span>
+                  Orgs: <strong className="mono tabular">{orgTree?.nodes.length ?? 0}</strong>
+                </span>
               </div>
             </div>
 
@@ -502,478 +694,714 @@ export function App() {
             </div>
           </section>
 
-          <section className="panel">
-            <div className="section-header">
-              <h2 className="section-title">Quota &amp; Concurrency (4 Separated Counters)</h2>
-              <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
-                {quotaDirty && <span className="pill pill-amber">Unsaved edits</span>}
-                <span className="pill pill-muted">Policy v{overview.quota.version}</span>
-              </div>
-            </div>
-
-            <div className="quota-grid">
-              <div className="stat-card">
-                <div className="stat-label">
-                  <span>Agent Headcount</span>
-                  {overview.quota.headcountOverLimit && (
-                    <span className="pill pill-amber">OVER LIMIT</span>
-                  )}
-                </div>
-                <div className="stat-value">
-                  {overview.quota.headcount} / {overview.quota.maxAgents}
-                </div>
-                <div className="stat-sub">Non-retired agent principals</div>
-              </div>
-
-              <div className="stat-card">
-                <div className="stat-label">
-                  <span>Distinct Running Agents</span>
-                </div>
-                <div className="stat-value">{overview.quota.runningDistinctAgents}</div>
-                <div className="stat-sub">Active non-fenced step leases</div>
-              </div>
-
-              <div className="stat-card">
-                <div className="stat-label">
-                  <span>Active Gateway Slots</span>
-                  {overview.quota.requestsOverLimit && (
-                    <span className="pill pill-amber">OVER LIMIT</span>
-                  )}
-                </div>
-                <div className="stat-value">
-                  {overview.quota.occupiedSlots} / {overview.quota.maxRequests}
-                </div>
-                <div className="stat-sub">RESERVED | HANDOFF_MARKED | UNKNOWN</div>
-              </div>
-
-              <div className="stat-card">
-                <div className="stat-label">
-                  <span>Queued Waiters</span>
-                </div>
-                <div className="stat-value">
-                  {overview.quota.queuedCount} / {overview.quota.maxQueued}
-                </div>
-                <div className="stat-sub">maxWaitMs: {overview.quota.maxWaitMs} ms</div>
-              </div>
-            </div>
-
-            <form className="inline-form" onSubmit={(e) => void handleQuotaSubmit(e)}>
-              <label className="field">
-                <span>maxAgents</span>
-                <input
-                  type="number"
-                  min={0}
-                  value={maxAgentsInput}
-                  onChange={(e) => {
-                    setMaxAgentsInput(e.target.value);
-                    setQuotaDirtyFlag(true);
-                  }}
-                />
-              </label>
-              <label className="field">
-                <span>maxRequests</span>
-                <input
-                  type="number"
-                  min={0}
-                  value={maxRequestsInput}
-                  onChange={(e) => {
-                    setMaxRequestsInput(e.target.value);
-                    setQuotaDirtyFlag(true);
-                  }}
-                />
-              </label>
-              <label className="field">
-                <span>maxQueued</span>
-                <input
-                  type="number"
-                  min={0}
-                  value={maxQueuedInput}
-                  onChange={(e) => {
-                    setMaxQueuedInput(e.target.value);
-                    setQuotaDirtyFlag(true);
-                  }}
-                />
-              </label>
-              <label className="field">
-                <span>maxWaitMs</span>
-                <input
-                  type="number"
-                  min={0}
-                  value={maxWaitMsInput}
-                  onChange={(e) => {
-                    setMaxWaitMsInput(e.target.value);
-                    setQuotaDirtyFlag(true);
-                  }}
-                />
-              </label>
-              <button type="submit" className="btn btn-primary" disabled={busyAction}>
-                Update Quota (CAS v{overview.quota.version})
-              </button>
-            </form>
-          </section>
-
-          <div className="two-col">
-            <section className="panel">
-              <div className="section-header">
-                <h2 className="section-title">Budget Ledger (Exact Micro-USD)</h2>
-                <span className="pill pill-muted">
-                  {overview.budgets.accounts.length} acct · {overview.budgets.envelopes.length} env
-                </span>
-              </div>
-
-              <div className="ledger-list">
-                {overview.budgets.accounts.map((acct) => (
-                  <div key={acct.accountId} className="ledger-card">
-                    <div className="ledger-top">
-                      <div>
-                        <strong>{acct.name}</strong>{' '}
-                        <span className="mono" style={{ fontSize: '11px', color: 'var(--muted)' }}>
-                          {acct.accountId.slice(0, 8)}
-                        </span>
-                      </div>
-                      {acct.frozen && <span className="pill pill-crimson">FROZEN</span>}
-                    </div>
-                    <div className="ledger-metrics">
-                      <div>
-                        <div className="metric-k">Total Cap</div>
-                        <div className="metric-v">
-                          {formatMicroUsdString(acct.totalCapMicroUsd)}
-                        </div>
-                      </div>
-                      <div>
-                        <div className="metric-k">Allocated</div>
-                        <div className="metric-v">
-                          {formatMicroUsdString(acct.allocatedMicroUsd)}
-                        </div>
-                      </div>
-                      <div>
-                        <div className="metric-k">Available</div>
-                        <div className="metric-v">
-                          {formatMicroUsdString(acct.availableMicroUsd)}
-                        </div>
-                      </div>
-                      <div>
-                        <div className="metric-k">Net Overspend</div>
-                        <div className="metric-v">
-                          {formatMicroUsdString(acct.totalNetOverspendMicroUsd)}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                ))}
-
-                {overview.budgets.envelopes.map((env) => (
-                  <div key={env.envelopeId} className="ledger-card">
-                    <div className="ledger-top">
-                      <div>
-                        <strong>{env.label ?? 'Envelope'}</strong>{' '}
-                        <span className="mono" style={{ fontSize: '11px', color: 'var(--muted)' }}>
-                          {env.envelopeId.slice(0, 8)}
-                        </span>
-                      </div>
-                      <div style={{ display: 'flex', gap: '6px' }}>
-                        {env.frozen && <span className="pill pill-crimson">FROZEN</span>}
-                        {env.closed && <span className="pill pill-muted">CLOSED</span>}
-                      </div>
-                    </div>
-                    <div className="ledger-metrics">
-                      <div>
-                        <div className="metric-k">Cap</div>
-                        <div className="metric-v">{formatMicroUsdString(env.capMicroUsd)}</div>
-                      </div>
-                      <div>
-                        <div className="metric-k">Free</div>
-                        <div className="metric-v">{formatMicroUsdString(env.freeMicroUsd)}</div>
-                      </div>
-                      <div>
-                        <div className="metric-k">Delegated</div>
-                        <div className="metric-v">
-                          {formatMicroUsdString(env.delegatedMicroUsd)}
-                        </div>
-                      </div>
-                      <div>
-                        <div className="metric-k">Held</div>
-                        <div className="metric-v">{formatMicroUsdString(env.heldMicroUsd)}</div>
-                      </div>
-                      <div>
-                        <div className="metric-k">Risk</div>
-                        <div className="metric-v">{formatMicroUsdString(env.riskMicroUsd)}</div>
-                      </div>
-                      <div>
-                        <div className="metric-k">Actual</div>
-                        <div className="metric-v">{formatMicroUsdString(env.actualMicroUsd)}</div>
-                      </div>
-                      <div>
-                        <div className="metric-k">Net Overspend</div>
-                        <div className="metric-v">
-                          {formatMicroUsdString(env.netOverspendMicroUsd)}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </section>
-
-            <section className="panel">
-              <div className="section-header">
-                <h2 className="section-title">Pending Action Approvals (SoD Enforced)</h2>
-                <span className={`pill ${approvals.length > 0 ? 'pill-amber' : 'pill-muted'}`}>
-                  {approvals.length} pending
-                </span>
-              </div>
-
-              {approvals.length === 0 ? (
-                <div className="empty-state">No pending approvals.</div>
-              ) : (
-                <div className="ledger-list">
-                  {approvals.map((item) => (
-                    <div key={item.approvalId} className="approval-card">
-                      <div className="ledger-top">
-                        <div>
-                          <strong className="mono">{item.capabilityRef}</strong>{' '}
-                          <span className="pill pill-amber">PENDING</span>
-                        </div>
-                        <button
-                          type="button"
-                          className="btn btn-emerald btn-sm"
-                          disabled={busyAction}
-                          onClick={() => void handleApprove(item)}
-                        >
-                          Approve
-                        </button>
-                      </div>
-                      <div className="meta-row">
-                        <span>
-                          Target: <strong className="mono">{item.targetRef}</strong>
-                        </span>
-                        <span>
-                          Est. Cost:{' '}
-                          <strong className="mono">
-                            {formatMicroUsdString(item.estimatedCostMicroUsd)}
-                          </strong>
-                        </span>
-                      </div>
-                      <div className="meta-row">
-                        <span>
-                          Requester: <span className="mono">{item.requesterPrincipalId}</span>
-                        </span>
-                        <span>
-                          Expires: <span className="mono">{item.expiresAt}</span>
-                        </span>
-                      </div>
-                      <div>
-                        <div className="metric-k" style={{ marginBottom: '2px' }}>
-                          params_hash (RFC 8785 SHA-256)
-                        </div>
-                        <div className="hash-box">{item.paramsHash}</div>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </section>
-          </div>
-
-          <section className="panel">
-            <div className="section-header">
-              <h2 className="section-title">Tasks &amp; Steps</h2>
-              <span className="pill pill-muted">{overview.tasks.length} tasks</span>
-            </div>
-
-            <form
-              className="inline-form"
-              style={{ borderTop: 'none', paddingTop: 0, marginBottom: '14px' }}
-              onSubmit={(e) => void handleCreateTask(e)}
-            >
-              <label className="field field-wide">
-                <span>Task Title</span>
-                <input
-                  type="text"
-                  placeholder="Create task title..."
-                  value={taskTitleInput}
-                  onChange={(e) => setTaskTitleInput(e.target.value)}
-                />
-              </label>
-              <label className="field field-wide">
-                <span>Goal</span>
-                <input
-                  type="text"
-                  placeholder="Optional goal..."
-                  value={taskGoalInput}
-                  onChange={(e) => setTaskGoalInput(e.target.value)}
-                />
-              </label>
-              <label className="field">
-                <span>Step Key</span>
-                <input
-                  type="text"
-                  value={taskStepKeyInput}
-                  onChange={(e) => setTaskStepKeyInput(e.target.value)}
-                />
-              </label>
-              <label className="field">
-                <span>Tier</span>
-                <select
-                  value={taskTierInput}
-                  onChange={(e) =>
-                    setTaskTierInput(
-                      e.target.value as 'T0' | 'T1' | 'T2' | 'T3' | 'T4' | 'T5',
-                    )
-                  }
-                >
-                  <option value="T0">T0</option>
-                  <option value="T1">T1</option>
-                  <option value="T2">T2</option>
-                  <option value="T3">T3</option>
-                  <option value="T4">T4</option>
-                  <option value="T5">T5</option>
-                </select>
-              </label>
+          <nav className="panel tab-bar" aria-label="Founder Console Sections">
+            {CONSOLE_TABS.map((tab) => (
               <button
-                type="submit"
-                className="btn btn-primary"
-                disabled={busyAction || taskTitleInput.trim().length === 0}
+                key={tab.id}
+                type="button"
+                className={`tab-btn ${activeTab === tab.id ? 'tab-btn-active' : ''}`}
+                onClick={() => setActiveTab(tab.id)}
               >
-                Create Task
+                {tab.label}
               </button>
-            </form>
+            ))}
+          </nav>
 
-            {overview.tasks.length === 0 ? (
-              <div className="empty-state">No tasks created yet.</div>
-            ) : (
-              <table>
-                <thead>
-                  <tr>
-                    <th>Task</th>
-                    <th>Status</th>
-                    <th>Steps</th>
-                    <th>Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {overview.tasks.map((task) => (
-                    <tr key={task.taskId}>
-                      <td>
-                        <div>
-                          <strong>{task.title}</strong>
-                        </div>
-                        <div className="mono" style={{ fontSize: '11px', color: 'var(--muted)' }}>
-                          {task.taskId} · v{task.version}
-                        </div>
-                      </td>
-                      <td>
-                        <span className="pill pill-sky">{task.status}</span>
-                      </td>
-                      <td>
-                        <div className="steps-sublist">
-                          {task.steps.map((step) => (
-                            <div key={step.stepId} className="step-row">
-                              <div>
-                                <strong className="mono">{step.stepKey}</strong> ({step.executionTier}
-                                ) · <span className="pill pill-muted">{step.status}</span> · epoch{' '}
-                                <span className="mono">{step.epoch}</span> · retries{' '}
-                                <span className="mono">
-                                  {step.retryCount}/{step.maxRetries}
-                                </span>
-                              </div>
-                              {step.status === 'VERIFYING' && (
-                                <div style={{ display: 'flex', gap: '6px' }}>
-                                  <button
-                                    type="button"
-                                    className="btn btn-emerald btn-sm"
-                                    disabled={busyAction}
-                                    onClick={() => void handleVerifyStep(step.stepId, 'PASS')}
-                                  >
-                                    Verify PASS
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="btn btn-danger btn-sm"
-                                    disabled={busyAction}
-                                    onClick={() => void handleVerifyStep(step.stepId, 'FAIL')}
-                                  >
-                                    Verify FAIL
-                                  </button>
-                                </div>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      </td>
-                      <td>
-                        {task.status === 'DRAFT' && (
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-primary"
-                            disabled={busyAction}
-                            onClick={() =>
-                              void handleTransitionTask(task.taskId, 'READY', task.version)
-                            }
-                          >
-                            Mark READY
-                          </button>
-                        )}
-                        {task.status === 'VERIFYING' && (
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-emerald"
-                            disabled={busyAction}
-                            onClick={() =>
-                              void handleTransitionTask(task.taskId, 'COMPLETED', task.version)
-                            }
-                          >
-                            Complete Task
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </section>
-
-          <section className="panel">
-            <div className="section-header">
-              <h2 className="section-title">Recent Authorized Events (SSE Projection)</h2>
-              <span className="pill pill-muted">{events.length} events</span>
-            </div>
-
-            {events.length === 0 ? (
-              <div className="empty-state">No outbox events recorded yet.</div>
-            ) : (
-              <div className="events-list">
-                {events.map((ev) => (
-                  <div key={ev.eventId} className="event-row">
-                    <div className="event-head">
-                      <div>
-                        <span className="pill pill-sky" style={{ marginRight: '8px' }}>
-                          #{ev.streamSequence}
-                        </span>
-                        <strong className="mono">{ev.eventType}</strong>{' '}
-                        <span style={{ color: 'var(--muted)' }}>
-                          ({ev.aggregateType}
-                          {ev.aggregateId !== null ? `:${ev.aggregateId.slice(0, 8)}` : ''})
-                        </span>
-                      </div>
-                      <span className="mono" style={{ fontSize: '11px', color: 'var(--muted)' }}>
-                        {ev.createdAtIso}
-                      </span>
-                    </div>
-                    <div className="hash-box">{JSON.stringify(ev.payload)}</div>
+          {activeTab === 'overview' && (
+            <>
+              <section className="panel">
+                <div className="section-header">
+                  <h2 className="section-title">Quota &amp; Concurrency (4 Separated Counters)</h2>
+                  <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                    {quotaDirty && <span className="pill pill-amber">Unsaved edits</span>}
+                    <span className="pill pill-muted">Policy v{overview.quota.version}</span>
                   </div>
-                ))}
+                </div>
+
+                <div className="quota-grid">
+                  <div className="stat-card">
+                    <div className="stat-label">
+                      <span>Agent Headcount</span>
+                      {overview.quota.headcountOverLimit && (
+                        <span className="pill pill-amber">OVER LIMIT</span>
+                      )}
+                    </div>
+                    <div className="stat-value">
+                      {overview.quota.headcount} / {overview.quota.maxAgents}
+                    </div>
+                    <div className="stat-sub">Non-retired agent principals</div>
+                  </div>
+
+                  <div className="stat-card">
+                    <div className="stat-label">
+                      <span>Distinct Running Agents</span>
+                    </div>
+                    <div className="stat-value">{overview.quota.runningDistinctAgents}</div>
+                    <div className="stat-sub">Active non-fenced step leases</div>
+                  </div>
+
+                  <div className="stat-card">
+                    <div className="stat-label">
+                      <span>Active Gateway Slots</span>
+                      {overview.quota.requestsOverLimit && (
+                        <span className="pill pill-amber">OVER LIMIT</span>
+                      )}
+                    </div>
+                    <div className="stat-value">
+                      {overview.quota.occupiedSlots} / {overview.quota.maxRequests}
+                    </div>
+                    <div className="stat-sub">RESERVED | HANDOFF_MARKED | UNKNOWN</div>
+                  </div>
+
+                  <div className="stat-card">
+                    <div className="stat-label">
+                      <span>Queued Waiters</span>
+                    </div>
+                    <div className="stat-value">
+                      {overview.quota.queuedCount} / {overview.quota.maxQueued}
+                    </div>
+                    <div className="stat-sub">maxWaitMs: {overview.quota.maxWaitMs} ms</div>
+                  </div>
+                </div>
+
+                <form className="inline-form" onSubmit={(e) => void handleQuotaSubmit(e)}>
+                  <label className="field">
+                    <span>maxAgents</span>
+                    <input
+                      type="number"
+                      min={0}
+                      value={maxAgentsInput}
+                      onChange={(e) => {
+                        setMaxAgentsInput(e.target.value);
+                        setQuotaDirtyFlag(true);
+                      }}
+                    />
+                  </label>
+                  <label className="field">
+                    <span>maxRequests</span>
+                    <input
+                      type="number"
+                      min={0}
+                      value={maxRequestsInput}
+                      onChange={(e) => {
+                        setMaxRequestsInput(e.target.value);
+                        setQuotaDirtyFlag(true);
+                      }}
+                    />
+                  </label>
+                  <label className="field">
+                    <span>maxQueued</span>
+                    <input
+                      type="number"
+                      min={0}
+                      value={maxQueuedInput}
+                      onChange={(e) => {
+                        setMaxQueuedInput(e.target.value);
+                        setQuotaDirtyFlag(true);
+                      }}
+                    />
+                  </label>
+                  <label className="field">
+                    <span>maxWaitMs</span>
+                    <input
+                      type="number"
+                      min={0}
+                      value={maxWaitMsInput}
+                      onChange={(e) => {
+                        setMaxWaitMsInput(e.target.value);
+                        setQuotaDirtyFlag(true);
+                      }}
+                    />
+                  </label>
+                  <button type="submit" className="btn btn-primary" disabled={busyAction}>
+                    Update Quota (CAS v{overview.quota.version})
+                  </button>
+                </form>
+              </section>
+
+              <div className="two-col">
+                <section className="panel">
+                  <div className="section-header">
+                    <h2 className="section-title">Budget Ledger (Exact Micro-USD)</h2>
+                    <span className="pill pill-muted">
+                      {overview.budgets.accounts.length} acct · {overview.budgets.envelopes.length}{' '}
+                      env
+                    </span>
+                  </div>
+
+                  <div className="ledger-list">
+                    {overview.budgets.accounts.map((acct) => (
+                      <div key={acct.accountId} className="ledger-card">
+                        <div className="ledger-top">
+                          <div>
+                            <strong>{acct.name}</strong>{' '}
+                            <span
+                              className="mono"
+                              style={{ fontSize: '11px', color: 'var(--muted)' }}
+                            >
+                              {acct.accountId.slice(0, 8)}
+                            </span>
+                          </div>
+                          {acct.frozen && <span className="pill pill-crimson">FROZEN</span>}
+                        </div>
+                        <div className="ledger-metrics">
+                          <div>
+                            <div className="metric-k">Total Cap</div>
+                            <div className="metric-v">
+                              {formatMicroUsdString(acct.totalCapMicroUsd)}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="metric-k">Allocated</div>
+                            <div className="metric-v">
+                              {formatMicroUsdString(acct.allocatedMicroUsd)}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="metric-k">Available</div>
+                            <div className="metric-v">
+                              {formatMicroUsdString(acct.availableMicroUsd)}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="metric-k">Net Overspend</div>
+                            <div className="metric-v">
+                              {formatMicroUsdString(acct.totalNetOverspendMicroUsd)}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+
+                    {overview.budgets.envelopes.map((env) => (
+                      <div key={env.envelopeId} className="ledger-card">
+                        <div className="ledger-top">
+                          <div>
+                            <strong>{env.label ?? 'Envelope'}</strong>{' '}
+                            <span
+                              className="mono"
+                              style={{ fontSize: '11px', color: 'var(--muted)' }}
+                            >
+                              {env.envelopeId.slice(0, 8)}
+                            </span>
+                          </div>
+                          <div style={{ display: 'flex', gap: '6px' }}>
+                            {env.frozen && <span className="pill pill-crimson">FROZEN</span>}
+                            {env.closed && <span className="pill pill-muted">CLOSED</span>}
+                          </div>
+                        </div>
+                        <div className="ledger-metrics">
+                          <div>
+                            <div className="metric-k">Cap</div>
+                            <div className="metric-v">
+                              {formatMicroUsdString(env.capMicroUsd)}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="metric-k">Free</div>
+                            <div className="metric-v">
+                              {formatMicroUsdString(env.freeMicroUsd)}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="metric-k">Delegated</div>
+                            <div className="metric-v">
+                              {formatMicroUsdString(env.delegatedMicroUsd)}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="metric-k">Held</div>
+                            <div className="metric-v">
+                              {formatMicroUsdString(env.heldMicroUsd)}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="metric-k">Risk</div>
+                            <div className="metric-v">
+                              {formatMicroUsdString(env.riskMicroUsd)}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="metric-k">Actual</div>
+                            <div className="metric-v">
+                              {formatMicroUsdString(env.actualMicroUsd)}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="metric-k">Net Overspend</div>
+                            <div className="metric-v">
+                              {formatMicroUsdString(env.netOverspendMicroUsd)}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+
+                <section className="panel">
+                  <div className="section-header">
+                    <h2 className="section-title">Pending Action Approvals (SoD Enforced)</h2>
+                    <span className={`pill ${approvals.length > 0 ? 'pill-amber' : 'pill-muted'}`}>
+                      {approvals.length} pending
+                    </span>
+                  </div>
+
+                  {approvals.length === 0 ? (
+                    <div className="empty-state">No pending approvals.</div>
+                  ) : (
+                    <div className="ledger-list">
+                      {approvals.map((item) => (
+                        <div key={item.approvalId} className="approval-card">
+                          <div className="ledger-top">
+                            <div>
+                              <strong className="mono">{item.capabilityRef}</strong>{' '}
+                              <span className="pill pill-amber">PENDING</span>
+                            </div>
+                            <button
+                              type="button"
+                              className="btn btn-emerald btn-sm"
+                              disabled={busyAction}
+                              onClick={() => void handleApprove(item)}
+                            >
+                              Approve
+                            </button>
+                          </div>
+                          <div className="meta-row">
+                            <span>
+                              Target: <strong className="mono">{item.targetRef}</strong>
+                            </span>
+                            <span>
+                              Est. Cost:{' '}
+                              <strong className="mono">
+                                {formatMicroUsdString(item.estimatedCostMicroUsd)}
+                              </strong>
+                            </span>
+                          </div>
+                          <div className="meta-row">
+                            <span>
+                              Requester: <span className="mono">{item.requesterPrincipalId}</span>
+                            </span>
+                            <span>
+                              Expires: <span className="mono">{item.expiresAt}</span>
+                            </span>
+                          </div>
+                          <div>
+                            <div className="metric-k" style={{ marginBottom: '2px' }}>
+                              params_hash (RFC 8785 SHA-256)
+                            </div>
+                            <div className="hash-box">{item.paramsHash}</div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
               </div>
-            )}
-          </section>
+
+              <section className="panel">
+                <div className="section-header">
+                  <h2 className="section-title">Tasks &amp; Steps</h2>
+                  <span className="pill pill-muted">{overview.tasks.length} tasks</span>
+                </div>
+
+                <form
+                  className="inline-form"
+                  style={{ borderTop: 'none', paddingTop: 0, marginBottom: '14px' }}
+                  onSubmit={(e) => void handleCreateTask(e)}
+                >
+                  <label className="field field-wide">
+                    <span>Task Title</span>
+                    <input
+                      type="text"
+                      placeholder="Create task title..."
+                      value={taskTitleInput}
+                      onChange={(e) => setTaskTitleInput(e.target.value)}
+                    />
+                  </label>
+                  <label className="field field-wide">
+                    <span>Goal</span>
+                    <input
+                      type="text"
+                      placeholder="Optional goal..."
+                      value={taskGoalInput}
+                      onChange={(e) => setTaskGoalInput(e.target.value)}
+                    />
+                  </label>
+                  <label className="field">
+                    <span>Step Key</span>
+                    <input
+                      type="text"
+                      value={taskStepKeyInput}
+                      onChange={(e) => setTaskStepKeyInput(e.target.value)}
+                    />
+                  </label>
+                  <label className="field">
+                    <span>Tier</span>
+                    <select
+                      value={taskTierInput}
+                      onChange={(e) =>
+                        setTaskTierInput(
+                          e.target.value as 'T0' | 'T1' | 'T2' | 'T3' | 'T4' | 'T5',
+                        )
+                      }
+                    >
+                      <option value="T0">T0</option>
+                      <option value="T1">T1</option>
+                      <option value="T2">T2</option>
+                      <option value="T3">T3</option>
+                      <option value="T4">T4</option>
+                      <option value="T5">T5</option>
+                    </select>
+                  </label>
+                  <button
+                    type="submit"
+                    className="btn btn-primary"
+                    disabled={busyAction || taskTitleInput.trim().length === 0}
+                  >
+                    Create Task
+                  </button>
+                </form>
+
+                {overview.tasks.length === 0 ? (
+                  <div className="empty-state">No tasks created yet.</div>
+                ) : (
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Task</th>
+                        <th>Status</th>
+                        <th>Steps</th>
+                        <th>Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {overview.tasks.map((task) => (
+                        <tr key={task.taskId}>
+                          <td>
+                            <div>
+                              <strong>{task.title}</strong>
+                            </div>
+                            <div
+                              className="mono"
+                              style={{ fontSize: '11px', color: 'var(--muted)' }}
+                            >
+                              {task.taskId} · v{task.version}
+                            </div>
+                          </td>
+                          <td>
+                            <span className="pill pill-sky">{task.status}</span>
+                          </td>
+                          <td>
+                            <div className="steps-sublist">
+                              {task.steps.map((step) => (
+                                <div key={step.stepId} className="step-row">
+                                  <div>
+                                    <strong className="mono">{step.stepKey}</strong> (
+                                    {step.executionTier}) ·{' '}
+                                    <span className="pill pill-muted">{step.status}</span> · epoch{' '}
+                                    <span className="mono">{step.epoch}</span> · retries{' '}
+                                    <span className="mono">
+                                      {step.retryCount}/{step.maxRetries}
+                                    </span>
+                                  </div>
+                                  {step.status === 'VERIFYING' && (
+                                    <div style={{ display: 'flex', gap: '6px' }}>
+                                      <button
+                                        type="button"
+                                        className="btn btn-emerald btn-sm"
+                                        disabled={busyAction}
+                                        onClick={() => void handleVerifyStep(step.stepId, 'PASS')}
+                                      >
+                                        Verify PASS
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="btn btn-danger btn-sm"
+                                        disabled={busyAction}
+                                        onClick={() => void handleVerifyStep(step.stepId, 'FAIL')}
+                                      >
+                                        Verify FAIL
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          </td>
+                          <td>
+                            {task.status === 'DRAFT' && (
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-primary"
+                                disabled={busyAction}
+                                onClick={() =>
+                                  void handleTransitionTask(task.taskId, 'READY', task.version)
+                                }
+                              >
+                                Mark READY
+                              </button>
+                            )}
+                            {task.status === 'VERIFYING' && (
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-emerald"
+                                disabled={busyAction}
+                                onClick={() =>
+                                  void handleTransitionTask(
+                                    task.taskId,
+                                    'COMPLETED',
+                                    task.version,
+                                  )
+                                }
+                              >
+                                Complete Task
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </section>
+
+              <section className="panel">
+                <div className="section-header">
+                  <h2 className="section-title">Recent Authorized Events (SSE Projection)</h2>
+                  <span className="pill pill-muted">{events.length} events</span>
+                </div>
+
+                {events.length === 0 ? (
+                  <div className="empty-state">No outbox events recorded yet.</div>
+                ) : (
+                  <div className="events-list">
+                    {events.map((ev) => (
+                      <div key={ev.eventId} className="event-row">
+                        <div className="event-head">
+                          <div>
+                            <span className="pill pill-sky" style={{ marginRight: '8px' }}>
+                              #{ev.streamSequence}
+                            </span>
+                            <strong className="mono">{ev.eventType}</strong>{' '}
+                            <span style={{ color: 'var(--muted)' }}>
+                              ({ev.aggregateType}
+                              {ev.aggregateId !== null ? `:${ev.aggregateId.slice(0, 8)}` : ''})
+                            </span>
+                          </div>
+                          <span
+                            className="mono"
+                            style={{ fontSize: '11px', color: 'var(--muted)' }}
+                          >
+                            {ev.createdAtIso}
+                          </span>
+                        </div>
+                        <div className="hash-box">{JSON.stringify(ev.payload)}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            </>
+          )}
+
+          {activeTab === 'org' && (
+            <OrgServicesTab
+              orgTree={orgTree}
+              services={services}
+              busyAction={busyAction}
+              onValidationError={reportValidationError}
+              onInstallBlueprint={async () =>
+                await runMutation(async (token) => {
+                  await installOrgBlueprintApi(token);
+                })
+              }
+              onCreateOrgNode={async (input) =>
+                await runMutation(async (token) => {
+                  await createOrgNodeApi(token, input);
+                })
+              }
+              onReparentOrgNode={async (targetOrgId, newParentOrgId, expectedVersion) =>
+                await runMutation(async (token) => {
+                  await reparentOrgNodeApi(token, targetOrgId, newParentOrgId, expectedVersion);
+                })
+              }
+              onRegisterService={async (input) =>
+                await runMutation(async (token) => {
+                  await registerServiceContractApi(token, input);
+                })
+              }
+            />
+          )}
+
+          {activeTab === 'routes' && (
+            <RoutesHandoffsTab
+              orgTree={orgTree}
+              services={services}
+              tasks={overview.tasks}
+              routes={orgRoutes}
+              handoffs={handoffs}
+              mailbox={mailbox}
+              busyAction={busyAction}
+              onRouteRequest={async (input) =>
+                await runMutation(async (token) => {
+                  await routeOrgRequestApi(token, input);
+                })
+              }
+              onRecomputeRoute={async (id) =>
+                await runMutation(async (token) => {
+                  await recomputeOrgRouteApi(token, id);
+                })
+              }
+              onAckMailbox={async (receiptId, expectedVersion) =>
+                await runMutation(async (token) => {
+                  await ackMailboxMessageApi(token, receiptId, expectedVersion);
+                })
+              }
+              onProcessMailbox={async (receiptId, decision, resultRef, expectedVersion) =>
+                await runMutation(async (token) => {
+                  await processMailboxMessageApi(
+                    token,
+                    receiptId,
+                    decision,
+                    resultRef,
+                    expectedVersion,
+                  );
+                })
+              }
+              onAcceptHandoff={async (id, acceptanceRef) =>
+                await runMutation(async (token) => {
+                  await acceptHandoffApi(token, id, acceptanceRef);
+                })
+              }
+              onCommitHandoff={async (id) =>
+                await runMutation(async (token) => {
+                  await commitHandoffApi(token, id);
+                })
+              }
+              onRejectHandoff={async (id, reason) =>
+                await runMutation(async (token) => {
+                  await rejectHandoffApi(token, id, reason);
+                })
+              }
+            />
+          )}
+
+          {activeTab === 'hr' && (
+            <HrLifecycleTab
+              orgTree={orgTree}
+              blueprints={blueprints}
+              manifests={manifests}
+              knownAgentIds={knownAgentIds}
+              retirementReadiness={retirementReadiness}
+              busyAction={busyAction}
+              onValidationError={reportValidationError}
+              onProposeBlueprint={async (input) =>
+                await runMutation(async (token) => {
+                  await proposeBlueprintApi(token, input);
+                })
+              }
+              onReviewBlueprint={async (id, decision, expectedStateVersion) =>
+                await runMutation(async (token) => {
+                  await reviewBlueprintApi(token, id, decision, expectedStateVersion);
+                })
+              }
+              onCompileManifest={async (bpId) =>
+                await runMutation(async (token) => {
+                  await compileManifestApi(token, bpId);
+                })
+              }
+              onEvaluateManifest={async (id, decision, expectedStateVersion, rubricRef) =>
+                await runMutation(async (token) => {
+                  await evaluateManifestApi(token, id, decision, expectedStateVersion, rubricRef);
+                })
+              }
+              onStartTrial={async (id, agentName) =>
+                await runMutation(async (token) => {
+                  await startManifestTrialApi(token, id, agentName);
+                })
+              }
+              onActivateManifest={async (id, expectedStateVersion) =>
+                await runMutation(async (token) => {
+                  await activateManifestApi(token, id, expectedStateVersion);
+                })
+              }
+              onDeprecateManifest={async (id, expectedStateVersion) =>
+                await runMutation(async (token) => {
+                  await deprecateManifestApi(token, id, expectedStateVersion);
+                })
+              }
+              onRetireManifest={async (id, expectedStateVersion) =>
+                await runMutation(async (token) => {
+                  await retireManifestApi(token, id, expectedStateVersion);
+                })
+              }
+              onRevokeManifest={async (id, expectedStateVersion) =>
+                await runMutation(async (token) => {
+                  await revokeManifestApi(
+                    token,
+                    id,
+                    expectedStateVersion,
+                    'Revoked via Founder Console v0.2',
+                  );
+                })
+              }
+              onInspectRetirement={handleInspectRetirement}
+              onTransitionAgentLifecycle={async (
+                agentPrincipalId,
+                targetLifecycle,
+                unknownDependencies,
+              ) =>
+                await runMutation(async (token) => {
+                  await transitionAgentLifecycleApi(
+                    token,
+                    agentPrincipalId,
+                    targetLifecycle,
+                    unknownDependencies,
+                    'Lifecycle action via Founder Console v0.2',
+                  );
+                  if (activeTokenRef.current === token) {
+                    retirementAbortRef.current?.abort();
+                    const controller = new AbortController();
+                    retirementAbortRef.current = controller;
+                    try {
+                      const updated = await fetchRetirementReadiness(
+                        token,
+                        agentPrincipalId,
+                        unknownDependencies,
+                        controller.signal,
+                      );
+                      if (!controller.signal.aborted && activeTokenRef.current === token) {
+                        setRetirementReadiness(updated);
+                      }
+                    } catch (err: unknown) {
+                      if (!isAbortException(err)) {
+                        throw err;
+                      }
+                    } finally {
+                      if (retirementAbortRef.current === controller) {
+                        retirementAbortRef.current = null;
+                      }
+                    }
+                  }
+                })
+              }
+            />
+          )}
         </>
       )}
 
       {controlModal === 'stop' && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Emergency Stop">
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Emergency Stop"
+        >
           <form className="modal-card" onSubmit={(e) => void handleStopConfirm(e)}>
-            <h3 style={{ margin: 0, color: 'var(--crimson)' }}>Confirm Emergency Company Stop</h3>
+            <h3 style={{ margin: 0, color: 'var(--crimson)' }}>
+              Confirm Emergency Company Stop
+            </h3>
             <p style={{ margin: 0, fontSize: '13px', color: 'var(--muted)' }}>
               This atomically sets <code>stopped = true</code>, increments{' '}
               <code>stop_epoch</code>, fences active execution leases, and blocks all normal
@@ -1006,7 +1434,12 @@ export function App() {
       )}
 
       {controlModal === 'rearm' && overview !== null && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Rearm Company">
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Rearm Company"
+        >
           <form className="modal-card" onSubmit={(e) => void handleRearmConfirm(e)}>
             <h3 style={{ margin: 0, color: 'var(--emerald)' }}>Rearm Stopped Company</h3>
             <p style={{ margin: 0, fontSize: '13px', color: 'var(--muted)' }}>

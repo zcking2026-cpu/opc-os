@@ -42,6 +42,15 @@ export type ActionId = BrandId<'ActionId'>;
 export type ApprovalId = BrandId<'ApprovalId'>;
 export type EnvelopeId = BrandId<'EnvelopeId'>;
 export type TicketId = BrandId<'TicketId'>;
+export type ServiceContractId = BrandId<'ServiceContractId'>;
+export type OrgRouteId = BrandId<'OrgRouteId'>;
+export type MessageId = BrandId<'MessageId'>;
+export type HandoffId = BrandId<'HandoffId'>;
+export type BlueprintId = BrandId<'BlueprintId'>;
+export type ManifestId = BrandId<'ManifestId'>;
+export type GoalVersionId = BrandId<'GoalVersionId'>;
+export type PlanVersionId = BrandId<'PlanVersionId'>;
+export type SubscriptionId = BrandId<'SubscriptionId'>;
 
 export const CompanyIdSchema = createBrandIdSchema('CompanyId');
 export const PrincipalIdSchema = createBrandIdSchema('PrincipalId');
@@ -54,6 +63,15 @@ export const ActionIdSchema = createBrandIdSchema('ActionId');
 export const ApprovalIdSchema = createBrandIdSchema('ApprovalId');
 export const EnvelopeIdSchema = createBrandIdSchema('EnvelopeId');
 export const TicketIdSchema = createBrandIdSchema('TicketId');
+export const ServiceContractIdSchema = createBrandIdSchema('ServiceContractId');
+export const OrgRouteIdSchema = createBrandIdSchema('OrgRouteId');
+export const MessageIdSchema = createBrandIdSchema('MessageId');
+export const HandoffIdSchema = createBrandIdSchema('HandoffId');
+export const BlueprintIdSchema = createBrandIdSchema('BlueprintId');
+export const ManifestIdSchema = createBrandIdSchema('ManifestId');
+export const GoalVersionIdSchema = createBrandIdSchema('GoalVersionId');
+export const PlanVersionIdSchema = createBrandIdSchema('PlanVersionId');
+export const SubscriptionIdSchema = createBrandIdSchema('SubscriptionId');
 
 export function companyId(value: string): CompanyId {
   return parseBrandId(CompanyIdSchema, value, 'CompanyId');
@@ -97,4 +115,40 @@ export function envelopeId(value: string): EnvelopeId {
 
 export function ticketId(value: string): TicketId {
   return parseBrandId(TicketIdSchema, value, 'TicketId');
+}
+
+export function serviceContractId(value: string): ServiceContractId {
+  return parseBrandId(ServiceContractIdSchema, value, 'ServiceContractId');
+}
+
+export function orgRouteId(value: string): OrgRouteId {
+  return parseBrandId(OrgRouteIdSchema, value, 'OrgRouteId');
+}
+
+export function messageId(value: string): MessageId {
+  return parseBrandId(MessageIdSchema, value, 'MessageId');
+}
+
+export function handoffId(value: string): HandoffId {
+  return parseBrandId(HandoffIdSchema, value, 'HandoffId');
+}
+
+export function blueprintId(value: string): BlueprintId {
+  return parseBrandId(BlueprintIdSchema, value, 'BlueprintId');
+}
+
+export function manifestId(value: string): ManifestId {
+  return parseBrandId(ManifestIdSchema, value, 'ManifestId');
+}
+
+export function goalVersionId(value: string): GoalVersionId {
+  return parseBrandId(GoalVersionIdSchema, value, 'GoalVersionId');
+}
+
+export function planVersionId(value: string): PlanVersionId {
+  return parseBrandId(PlanVersionIdSchema, value, 'PlanVersionId');
+}
+
+export function subscriptionId(value: string): SubscriptionId {
+  return parseBrandId(SubscriptionIdSchema, value, 'SubscriptionId');
 }

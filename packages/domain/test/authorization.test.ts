@@ -7,6 +7,7 @@ import {
 } from '../src/commands.js';
 import {
   evaluateCommandAuthorization,
+  isActiveGrant,
   type TrustedAuthContext,
 } from '../src/authorization.js';
 
@@ -197,6 +198,12 @@ describe('evaluateCommandAuthorization', () => {
       }),
     );
     expect(validFutureGrant).toEqual({ allowed: true });
+
+    expect(isActiveGrant({ permission: '' }, NOW_MS)).toBe(false);
+    expect(isActiveGrant({ permission: '   ' }, NOW_MS)).toBe(false);
+    expect(isActiveGrant({ permission: 'task.create', expiresAtMs: NOW_MS + 1 }, NOW_MS)).toBe(
+      true,
+    );
   });
 
   describe('Separation of Duties', () => {

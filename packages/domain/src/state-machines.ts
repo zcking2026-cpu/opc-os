@@ -77,9 +77,9 @@ export const DISPATCH_ATTEMPT_STATUSES = [
 
 export type DispatchAttemptStatus = (typeof DISPATCH_ATTEMPT_STATUSES)[number];
 
-type TransitionMap<S extends string> = ReadonlyMap<S, ReadonlySet<S>>;
+export type TransitionMap<S extends string> = ReadonlyMap<S, ReadonlySet<S>>;
 
-function buildTransitionMap<S extends string>(
+export function buildTransitionMap<S extends string>(
   table: Record<S, readonly S[]>,
 ): TransitionMap<S> {
   const map = new Map<S, ReadonlySet<S>>();
@@ -89,7 +89,7 @@ function buildTransitionMap<S extends string>(
   return map;
 }
 
-function assertTransition<S extends string>(
+export function assertTransition<S extends string>(
   machine: string,
   transitions: TransitionMap<S>,
   from: S,

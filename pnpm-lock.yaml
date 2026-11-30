@@ -29,6 +29,9 @@ importers:
       '@opc/kernel':
         specifier: workspace:*
         version: link:../../packages/kernel
+      '@opc/org':
+        specifier: workspace:*
+        version: link:../../packages/org
       '@opc/shared':
         specifier: workspace:*
         version: link:../../packages/shared
@@ -79,6 +82,9 @@ importers:
       '@opc/kernel':
         specifier: workspace:*
         version: link:../../packages/kernel
+      '@opc/org':
+        specifier: workspace:*
+        version: link:../../packages/org
       '@opc/shared':
         specifier: workspace:*
         version: link:../../packages/shared
@@ -126,6 +132,28 @@ importers:
       '@opc/domain':
         specifier: workspace:*
         version: link:../domain
+      '@opc/shared':
+        specifier: workspace:*
+        version: link:../shared
+      pg:
+        specifier: ^8.15.6
+        version: 8.23.1
+    devDependencies:
+      '@types/node':
+        specifier: ^22.15.3
+        version: 22.20.7
+      '@types/pg':
+        specifier: ^8.11.13
+        version: 8.23.1
+
+  packages/org:
+    dependencies:
+      '@opc/domain':
+        specifier: workspace:*
+        version: link:../domain
+      '@opc/kernel':
+        specifier: workspace:*
+        version: link:../kernel
       '@opc/shared':
         specifier: workspace:*
         version: link:../shared
