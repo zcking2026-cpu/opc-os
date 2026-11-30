@@ -1,17 +1,27 @@
 import { randomUUID } from 'node:crypto';
 import {
+  ATTENTION_ITEM_STATUSES,
   CAPABILITY_KINDS,
   CHANGE_PROPOSAL_STATUSES,
+  COMMITMENT_STATUSES,
   EPISTEMIC_TYPES,
   EXPERIMENT_STATUSES,
   MEMORY_KINDS,
   MEMORY_STATUSES,
+  PRODUCT_STATUSES,
+  PROJECT_STATUSES,
+  REPLAY_MODES,
+  type AttentionItemStatus,
   type CapabilityKind,
   type ChangeProposalStatus,
+  type CommitmentStatus,
   type EpistemicType,
   type ExperimentStatus,
   type MemoryKind,
   type MemoryStatus,
+  type ProductStatus,
+  type ProjectStatus,
+  type ReplayMode,
 } from '@opc/domain';
 import {
   evaluateExperimentReport,
@@ -27,6 +37,7 @@ import {
 } from '@opc/evolution';
 import {
   DeterministicEmbeddingProvider,
+  LocalArtifactStore,
   type EmbeddingProviderPort,
 } from '@opc/gateway';
 import {
@@ -44,6 +55,20 @@ import {
   type ResolvedBearerIdentity,
 } from '@opc/kernel';
 import {
+  createVerifiedBackupSnapshot,
+  evaluateArtifactGcPlan,
+  executeDisasterRecoveryDrill,
+  getAttentionInbox,
+  getRevenueFiveStateSummary,
+  listCustomerCommitments,
+  listInitiativeMissions,
+  listProducts,
+  listProjects,
+  listRecoveryDrills,
+  runOfflineReplayDebug,
+  scanProactiveUtcSlot,
+} from '@opc/operations';
+import {
   getOrgTree,
   installInitialOrgBlueprint,
   routeOrgRequest,
@@ -51,13 +76,18 @@ import {
 } from '@opc/org';
 import {
   OpcError,
+  backupSnapshotId,
   capabilityId,
   companyId,
+  customerRefId,
   experimentId,
   memoryId,
+  missionId,
   nonNegativeMicroUsd,
+  orderRefId,
   orgId,
   principalId,
+  productId,
   serviceContractId,
   taskId,
   type OpcErrorCode,
@@ -70,6 +100,7 @@ export interface CliDeps {
   readonly defaultToken?: string;
   readonly serverUrl?: string;
   readonly embeddingProvider?: EmbeddingProviderPort;
+  readonly artifactStore?: LocalArtifactStore;
 }
 
 export interface CliResult {
@@ -90,7 +121,7 @@ const HELP_TEXT = [
   '  opc quota set --token <bearer> --expected-version <int> --max-agents <int> --max-requests <int> --max-queued <int> --max-wait-ms <int> [--approval-ref <ref>] [--idempotency-key <key>]',
   '  opc task create --token <bearer> --title <title> [--goal <text>] [--goal-ref <ref>] [--plan-ref <ref>] [--contract-ref <ref>] [--step-key <key>] [--step-title <title>] [--execution-tier <T0..T5>] [--idempotency-key <key>]',
   '  opc stop --token <bearer> [--reason <text>] [--idempotency-key <key>]',
-  '  opc rearm --token <bearer> --expected-stop-epoch <int> --approval-ref <ref> [--reason <text>] [--idempotency-key <key>]',
+  '  opc rearm --token <bearer> [--server-url <url>] --expected-stop-epoch <int> [--expected-recovery-epoch <int>] --approval-ref <ref> [--reconciliation-inventory-ref <ref>] [--reason <text>] [--idempotency-key <key>]',
   '  opc org install-blueprint --token <bearer> [--idempotency-key <key>]',
   '  opc org tree --token <bearer>',
   '  opc org route --token <bearer> --task-id <uuid> --source-org-id <uuid> (--capability-ref <ref> | --service-contract-id <uuid> | --target-org-id <uuid>) --purpose <text> [--return-to-org-id <uuid>] [--return-to-principal-id <uuid>] [--data-return-scope <a,b>] [--request-direct-call] [--estimated-cost-micro-usd <int>] [--service-version <int>] [--target-recipient-principal-id <uuid>] [--idempotency-key <key>]',
@@ -105,6 +136,18 @@ const HELP_TEXT = [
   '  opc evolution proposals --token <bearer> [--server-url <url>] [--status <status>] [--limit <n>]',
   '  opc evolution experiments --token <bearer> [--server-url <url>] [--status <status>] [--limit <n>]',
   '  opc evolution report --token <bearer> [--server-url <url>] --experiment-id <uuid>',
+  '  opc business projects --token <bearer> [--server-url <url>] [--state <status>] [--limit <n>]',
+  '  opc business products --token <bearer> [--server-url <url>] [--state <status>] [--limit <n>]',
+  '  opc business commitments --token <bearer> [--server-url <url>] [--customer-id <uuid>] [--product-id <uuid>] [--order-id <uuid>] [--state <status>] [--limit <n>]',
+  '  opc business revenue --token <bearer> [--server-url <url>] [--currency <ISO>] [--filter-to-currency] [--require-single-currency] [--order-id <uuid>]',
+  '  opc proactive missions --token <bearer> [--server-url <url>] [--mission-id <uuid>] [--enabled] [--limit <n>]',
+  '  opc proactive scan --token <bearer> [--server-url <url>] --mission-id <uuid> [--now-iso <iso>] [--idempotency-key <key>]',
+  '  opc proactive inbox --token <bearer> [--server-url <url>] [--recipient-id <uuid>] [--status <status>] [--category <cat>] [--include-silenced] [--limit <n>]',
+  '  opc replay run --token <bearer> [--server-url <url>] [--mode <OFFLINE_REPLAY|INSPECT>] [--from-iso <iso>] [--event-cutoff-iso <iso>] [--target-principal-id <uuid>] [--limit <n>]',
+  '  opc dr backup --token <bearer> [--server-url <url>] [--artifact-dir <dir>] [--logical-id-prefix <prefix>] [--idempotency-key <key>]',
+  '  opc dr drill --token <bearer> [--server-url <url>] --backup-snapshot-id <uuid> --external-anchor-epoch <int> --reconciliation-inventory-ref <ref> [--approval-ref <ref>] [--no-fence-old-site] [--artifact-dir <dir>] [--idempotency-key <key>]',
+  '  opc dr drills --token <bearer> [--server-url <url>] [--backup-snapshot-id <uuid>] [--verdict <REARM_CANDIDATE|KEEP_STOPPED>] [--limit <n>]',
+  '  opc dr gc --token <bearer> [--server-url <url>] [--artifact-dir <dir>] [--limit <n>]',
   '',
 ].join('\n');
 
@@ -519,7 +562,7 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
 
       return {
         exitCode: 0,
-        stdout: `${JSON.stringify(result, null, 2)}\n`,
+        stdout: serializeCliJson(result),
         stderr: '',
         data: result,
       };
@@ -538,7 +581,7 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
 
         return {
           exitCode: 0,
-          stdout: `${JSON.stringify(execResult.result, null, 2)}\n`,
+          stdout: serializeCliJson(execResult.result),
           stderr: '',
           data: execResult.result,
         };
@@ -575,7 +618,7 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
 
         return {
           exitCode: 0,
-          stdout: `${JSON.stringify(execResult.result, null, 2)}\n`,
+          stdout: serializeCliJson(execResult.result),
           stderr: '',
           data: execResult.result,
         };
@@ -641,7 +684,7 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
 
         return {
           exitCode: 0,
-          stdout: `${JSON.stringify(execResult.result, null, 2)}\n`,
+          stdout: serializeCliJson(execResult.result),
           stderr: '',
           data: execResult.result,
         };
@@ -667,7 +710,7 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
 
       return {
         exitCode: 0,
-        stdout: `${JSON.stringify(execResult.result, null, 2)}\n`,
+        stdout: serializeCliJson(execResult.result),
         stderr: '',
         data: execResult.result,
       };
@@ -676,25 +719,56 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
     if (cmd === 'rearm') {
       const flags = parseFlags(
         argv.slice(1),
-        new Set(['token', 'expected-stop-epoch', 'approval-ref', 'reason', 'idempotency-key']),
+        new Set([
+          'token',
+          'server-url',
+          'expected-stop-epoch',
+          'expected-recovery-epoch',
+          'approval-ref',
+          'reconciliation-inventory-ref',
+          'reason',
+          'idempotency-key',
+        ]),
       );
-      const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+      const serverUrl = resolveOptionalServerUrl(flags, deps);
+      const expectedStopEpoch = requireNonNegativeIntFlag(flags, 'expected-stop-epoch');
+      const expectedRecoveryEpoch = optionalNonNegativeIntFlag(flags, 'expected-recovery-epoch');
+      const approvalRef = requireStringFlag(flags, 'approval-ref');
+      const reconciliationInventoryRef = optionalStringFlag(flags, 'reconciliation-inventory-ref');
       const reason = optionalStringFlag(flags, 'reason');
+      const idempotencyKey = optionalStringFlag(flags, 'idempotency-key') ?? randomUUID();
 
-      const execResult = await rearmCompany(bus, {
-        companyId: auth.companyId,
-        actorPrincipalId: auth.principalId,
-        expectedStopEpoch: requireNonNegativeIntFlag(flags, 'expected-stop-epoch'),
-        approvalRef: requireStringFlag(flags, 'approval-ref'),
-        ...(reason !== undefined ? { reason } : {}),
-        idempotencyKey: optionalStringFlag(flags, 'idempotency-key') ?? randomUUID(),
-      });
+      let data: unknown;
+      if (serverUrl !== undefined) {
+        const token = resolveRawBearerToken(flags, deps.defaultToken);
+        data = await callServerApi(serverUrl, token, 'POST', '/api/company/rearm', {
+          expectedStopEpoch,
+          ...(expectedRecoveryEpoch !== undefined ? { expectedRecoveryEpoch } : {}),
+          approvalRef,
+          ...(reconciliationInventoryRef !== undefined ? { reconciliationInventoryRef } : {}),
+          ...(reason !== undefined ? { reason } : {}),
+          idempotencyKey,
+        });
+      } else {
+        const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+        const execResult = await rearmCompany(bus, {
+          companyId: auth.companyId,
+          actorPrincipalId: auth.principalId,
+          expectedStopEpoch,
+          ...(expectedRecoveryEpoch !== undefined ? { expectedRecoveryEpoch } : {}),
+          approvalRef,
+          ...(reconciliationInventoryRef !== undefined ? { reconciliationInventoryRef } : {}),
+          ...(reason !== undefined ? { reason } : {}),
+          idempotencyKey,
+        });
+        data = execResult.result;
+      }
 
       return {
         exitCode: 0,
-        stdout: `${JSON.stringify(execResult.result, null, 2)}\n`,
+        stdout: serializeCliJson(data),
         stderr: '',
-        data: execResult.result,
+        data,
       };
     }
 
@@ -712,7 +786,7 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
 
         return {
           exitCode: 0,
-          stdout: `${JSON.stringify(execResult.result, null, 2)}\n`,
+          stdout: serializeCliJson(execResult.result),
           stderr: '',
           data: execResult.result,
         };
@@ -729,7 +803,7 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
 
         return {
           exitCode: 0,
-          stdout: `${JSON.stringify(execResult.result, null, 2)}\n`,
+          stdout: serializeCliJson(execResult.result),
           stderr: '',
           data: execResult.result,
         };
@@ -798,7 +872,7 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
 
         return {
           exitCode: 0,
-          stdout: `${JSON.stringify(execResult.result, null, 2)}\n`,
+          stdout: serializeCliJson(execResult.result),
           stderr: '',
           data: execResult.result,
         };
@@ -865,7 +939,7 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
 
         return {
           exitCode: 0,
-          stdout: `${JSON.stringify(execResult.result, null, 2)}\n`,
+          stdout: serializeCliJson(execResult.result),
           stderr: '',
           data: execResult.result,
         };
@@ -1436,6 +1510,683 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
       }
 
       throw new OpcError('VALIDATION_ERROR', `Unknown evolution subcommand: ${String(sub)}`);
+    }
+
+    if (cmd === 'business') {
+      const sub = argv[1];
+      if (sub === 'projects') {
+        const flags = parseFlags(
+          argv.slice(2),
+          new Set(['token', 'server-url', 'state', 'limit']),
+        );
+        const serverUrl = resolveOptionalServerUrl(flags, deps);
+        const rawState = optionalStringFlag(flags, 'state');
+        const state =
+          rawState !== undefined
+            ? assertCliEnum<ProjectStatus>(rawState, PROJECT_STATUSES, 'state')
+            : undefined;
+        const limit = optionalPositiveIntFlag(flags, 'limit');
+
+        let data: unknown;
+        if (serverUrl !== undefined) {
+          const token = resolveRawBearerToken(flags, deps.defaultToken);
+          const params = new URLSearchParams();
+          if (state !== undefined) params.set('state', state);
+          if (limit !== undefined) params.set('limit', String(limit));
+          const qs = params.toString();
+          data = await callServerApi(
+            serverUrl,
+            token,
+            'GET',
+            `/api/business/projects${qs.length > 0 ? `?${qs}` : ''}`,
+          );
+        } else {
+          const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+          const execResult = await listProjects(bus, {
+            companyId: auth.companyId,
+            actorPrincipalId: auth.principalId,
+            ...(state !== undefined ? { state } : {}),
+            ...(limit !== undefined ? { limit } : {}),
+          });
+          data = { projects: execResult.result };
+        }
+
+        return {
+          exitCode: 0,
+          stdout: serializeCliJson(data),
+          stderr: '',
+          data,
+        };
+      }
+
+      if (sub === 'products') {
+        const flags = parseFlags(
+          argv.slice(2),
+          new Set(['token', 'server-url', 'state', 'limit']),
+        );
+        const serverUrl = resolveOptionalServerUrl(flags, deps);
+        const rawState = optionalStringFlag(flags, 'state');
+        const state =
+          rawState !== undefined
+            ? assertCliEnum<ProductStatus>(rawState, PRODUCT_STATUSES, 'state')
+            : undefined;
+        const limit = optionalPositiveIntFlag(flags, 'limit');
+
+        let data: unknown;
+        if (serverUrl !== undefined) {
+          const token = resolveRawBearerToken(flags, deps.defaultToken);
+          const params = new URLSearchParams();
+          if (state !== undefined) params.set('state', state);
+          if (limit !== undefined) params.set('limit', String(limit));
+          const qs = params.toString();
+          data = await callServerApi(
+            serverUrl,
+            token,
+            'GET',
+            `/api/business/products${qs.length > 0 ? `?${qs}` : ''}`,
+          );
+        } else {
+          const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+          const execResult = await listProducts(bus, {
+            companyId: auth.companyId,
+            actorPrincipalId: auth.principalId,
+            ...(state !== undefined ? { state } : {}),
+            ...(limit !== undefined ? { limit } : {}),
+          });
+          data = { products: execResult.result };
+        }
+
+        return {
+          exitCode: 0,
+          stdout: serializeCliJson(data),
+          stderr: '',
+          data,
+        };
+      }
+
+      if (sub === 'commitments') {
+        const flags = parseFlags(
+          argv.slice(2),
+          new Set([
+            'token',
+            'server-url',
+            'customer-id',
+            'product-id',
+            'order-id',
+            'state',
+            'limit',
+          ]),
+        );
+        const serverUrl = resolveOptionalServerUrl(flags, deps);
+        const rawCustomerId = optionalStringFlag(flags, 'customer-id');
+        if (rawCustomerId !== undefined) assertUuidValue(rawCustomerId, 'customer-id');
+        const rawProductId = optionalStringFlag(flags, 'product-id');
+        if (rawProductId !== undefined) assertUuidValue(rawProductId, 'product-id');
+        const rawOrderId = optionalStringFlag(flags, 'order-id');
+        if (rawOrderId !== undefined) assertUuidValue(rawOrderId, 'order-id');
+        const rawState = optionalStringFlag(flags, 'state');
+        const state =
+          rawState !== undefined
+            ? assertCliEnum<CommitmentStatus>(rawState, COMMITMENT_STATUSES, 'state')
+            : undefined;
+        const limit = optionalPositiveIntFlag(flags, 'limit');
+
+        let data: unknown;
+        if (serverUrl !== undefined) {
+          const token = resolveRawBearerToken(flags, deps.defaultToken);
+          const params = new URLSearchParams();
+          if (rawCustomerId !== undefined) params.set('customerId', rawCustomerId);
+          if (rawProductId !== undefined) params.set('productId', rawProductId);
+          if (rawOrderId !== undefined) params.set('orderId', rawOrderId);
+          if (state !== undefined) params.set('state', state);
+          if (limit !== undefined) params.set('limit', String(limit));
+          const qs = params.toString();
+          data = await callServerApi(
+            serverUrl,
+            token,
+            'GET',
+            `/api/business/commitments${qs.length > 0 ? `?${qs}` : ''}`,
+          );
+        } else {
+          const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+          const execResult = await listCustomerCommitments(bus, {
+            companyId: auth.companyId,
+            actorPrincipalId: auth.principalId,
+            ...(rawCustomerId !== undefined ? { customerId: customerRefId(rawCustomerId) } : {}),
+            ...(rawProductId !== undefined ? { productId: productId(rawProductId) } : {}),
+            ...(rawOrderId !== undefined ? { orderId: orderRefId(rawOrderId) } : {}),
+            ...(state !== undefined ? { state } : {}),
+            ...(limit !== undefined ? { limit } : {}),
+          });
+          data = { commitments: execResult.result };
+        }
+
+        return {
+          exitCode: 0,
+          stdout: serializeCliJson(data),
+          stderr: '',
+          data,
+        };
+      }
+
+      if (sub === 'revenue') {
+        const flags = parseFlags(
+          argv.slice(2),
+          new Set([
+            'token',
+            'server-url',
+            'currency',
+            'filter-to-currency',
+            'require-single-currency',
+            'order-id',
+          ]),
+          new Set(['filter-to-currency', 'require-single-currency']),
+        );
+        const serverUrl = resolveOptionalServerUrl(flags, deps);
+        const rawCurrency = optionalStringFlag(flags, 'currency');
+        if (rawCurrency !== undefined && !/^[A-Z]{3}$/.test(rawCurrency)) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            'Flag --currency must be a 3-letter uppercase ISO currency code',
+            { currency: rawCurrency },
+          );
+        }
+        const rawOrderId = optionalStringFlag(flags, 'order-id');
+        if (rawOrderId !== undefined) assertUuidValue(rawOrderId, 'order-id');
+        const explicitFilterToCurrency = optionalBooleanFlag(flags, 'filter-to-currency');
+        const requireSingleCurrency = optionalBooleanFlag(flags, 'require-single-currency');
+        const filterToCurrency =
+          explicitFilterToCurrency ??
+          (rawCurrency !== undefined && requireSingleCurrency !== true ? true : undefined);
+
+        let data: unknown;
+        if (serverUrl !== undefined) {
+          const token = resolveRawBearerToken(flags, deps.defaultToken);
+          const params = new URLSearchParams();
+          if (rawCurrency !== undefined) params.set('currency', rawCurrency);
+          if (filterToCurrency !== undefined) {
+            params.set('filterToCurrency', String(filterToCurrency));
+          }
+          if (requireSingleCurrency !== undefined) {
+            params.set('requireSingleCurrency', String(requireSingleCurrency));
+          }
+          if (rawOrderId !== undefined) params.set('orderId', rawOrderId);
+          const qs = params.toString();
+          data = await callServerApi(
+            serverUrl,
+            token,
+            'GET',
+            `/api/revenue/summary${qs.length > 0 ? `?${qs}` : ''}`,
+          );
+        } else {
+          const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+          const execResult = await getRevenueFiveStateSummary(bus, {
+            companyId: auth.companyId,
+            actorPrincipalId: auth.principalId,
+            ...(rawCurrency !== undefined ? { currency: rawCurrency } : {}),
+            ...(filterToCurrency !== undefined ? { filterToCurrency } : {}),
+            ...(requireSingleCurrency !== undefined ? { requireSingleCurrency } : {}),
+            ...(rawOrderId !== undefined ? { orderId: orderRefId(rawOrderId) } : {}),
+          });
+          data = execResult.result;
+        }
+
+        return {
+          exitCode: 0,
+          stdout: serializeCliJson(data),
+          stderr: '',
+          data,
+        };
+      }
+
+      throw new OpcError('VALIDATION_ERROR', `Unknown business subcommand: ${String(sub)}`);
+    }
+
+    if (cmd === 'proactive') {
+      const sub = argv[1];
+      if (sub === 'missions') {
+        const flags = parseFlags(
+          argv.slice(2),
+          new Set(['token', 'server-url', 'mission-id', 'enabled', 'limit']),
+          new Set(['enabled']),
+        );
+        const serverUrl = resolveOptionalServerUrl(flags, deps);
+        const rawMissionId = optionalStringFlag(flags, 'mission-id');
+        if (rawMissionId !== undefined) assertUuidValue(rawMissionId, 'mission-id');
+        const enabled = optionalBooleanFlag(flags, 'enabled');
+        const limit = optionalPositiveIntFlag(flags, 'limit');
+
+        let data: unknown;
+        if (serverUrl !== undefined) {
+          const token = resolveRawBearerToken(flags, deps.defaultToken);
+          const params = new URLSearchParams();
+          if (rawMissionId !== undefined) params.set('missionId', rawMissionId);
+          if (enabled !== undefined) params.set('enabled', String(enabled));
+          if (limit !== undefined) params.set('limit', String(limit));
+          const qs = params.toString();
+          data = await callServerApi(
+            serverUrl,
+            token,
+            'GET',
+            `/api/proactive/missions${qs.length > 0 ? `?${qs}` : ''}`,
+          );
+        } else {
+          const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+          const execResult = await listInitiativeMissions(bus, {
+            companyId: auth.companyId,
+            actorPrincipalId: auth.principalId,
+            ...(rawMissionId !== undefined ? { missionId: missionId(rawMissionId) } : {}),
+            ...(enabled !== undefined ? { enabled } : {}),
+            ...(limit !== undefined ? { limit } : {}),
+          });
+          data = { missions: execResult.result };
+        }
+
+        return {
+          exitCode: 0,
+          stdout: serializeCliJson(data),
+          stderr: '',
+          data,
+        };
+      }
+
+      if (sub === 'scan') {
+        const flags = parseFlags(
+          argv.slice(2),
+          new Set(['token', 'server-url', 'mission-id', 'now-iso', 'idempotency-key']),
+        );
+        const serverUrl = resolveOptionalServerUrl(flags, deps);
+        const rawMissionId = assertUuidValue(
+          requireStringFlag(flags, 'mission-id'),
+          'mission-id',
+        );
+        const nowIso = optionalStringFlag(flags, 'now-iso');
+        const idempotencyKey = optionalStringFlag(flags, 'idempotency-key') ?? randomUUID();
+
+        let data: unknown;
+        if (serverUrl !== undefined) {
+          const token = resolveRawBearerToken(flags, deps.defaultToken);
+          data = await callServerApi(
+            serverUrl,
+            token,
+            'POST',
+            `/api/proactive/missions/${encodeURIComponent(rawMissionId)}/scan`,
+            {
+              ...(nowIso !== undefined ? { nowIso } : {}),
+              idempotencyKey,
+            },
+          );
+        } else {
+          const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+          const execResult = await scanProactiveUtcSlot(bus, {
+            companyId: auth.companyId,
+            actorPrincipalId: auth.principalId,
+            idempotencyKey,
+            missionId: missionId(rawMissionId),
+            ...(nowIso !== undefined ? { nowIso } : {}),
+          });
+          data = execResult.result;
+        }
+
+        return {
+          exitCode: 0,
+          stdout: serializeCliJson(data),
+          stderr: '',
+          data,
+        };
+      }
+
+      if (sub === 'inbox') {
+        const flags = parseFlags(
+          argv.slice(2),
+          new Set([
+            'token',
+            'server-url',
+            'recipient-id',
+            'status',
+            'category',
+            'include-silenced',
+            'limit',
+          ]),
+          new Set(['include-silenced']),
+        );
+        const serverUrl = resolveOptionalServerUrl(flags, deps);
+        const rawRecipientId = optionalStringFlag(flags, 'recipient-id');
+        if (rawRecipientId !== undefined) assertUuidValue(rawRecipientId, 'recipient-id');
+        const rawStatus = optionalStringFlag(flags, 'status');
+        const status =
+          rawStatus !== undefined
+            ? assertCliEnum<AttentionItemStatus>(rawStatus, ATTENTION_ITEM_STATUSES, 'status')
+            : undefined;
+        const category = optionalStringFlag(flags, 'category');
+        const includeSilenced = optionalBooleanFlag(flags, 'include-silenced');
+        const limit = optionalPositiveIntFlag(flags, 'limit');
+
+        let data: unknown;
+        if (serverUrl !== undefined) {
+          const token = resolveRawBearerToken(flags, deps.defaultToken);
+          const params = new URLSearchParams();
+          if (rawRecipientId !== undefined) params.set('recipientPrincipalId', rawRecipientId);
+          if (status !== undefined) params.set('status', status);
+          if (category !== undefined) params.set('category', category);
+          if (includeSilenced !== undefined) {
+            params.set('includeSilenced', String(includeSilenced));
+          }
+          if (limit !== undefined) params.set('limit', String(limit));
+          const qs = params.toString();
+          data = await callServerApi(
+            serverUrl,
+            token,
+            'GET',
+            `/api/attention/inbox${qs.length > 0 ? `?${qs}` : ''}`,
+          );
+        } else {
+          const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+          const execResult = await getAttentionInbox(bus, {
+            companyId: auth.companyId,
+            actorPrincipalId: auth.principalId,
+            ...(rawRecipientId !== undefined
+              ? { recipientPrincipalId: principalId(rawRecipientId) }
+              : {}),
+            ...(status !== undefined ? { status } : {}),
+            ...(category !== undefined ? { category } : {}),
+            ...(includeSilenced !== undefined ? { includeSilenced } : {}),
+            ...(limit !== undefined ? { limit } : {}),
+          });
+          data = execResult.result;
+        }
+
+        return {
+          exitCode: 0,
+          stdout: serializeCliJson(data),
+          stderr: '',
+          data,
+        };
+      }
+
+      throw new OpcError('VALIDATION_ERROR', `Unknown proactive subcommand: ${String(sub)}`);
+    }
+
+    if (cmd === 'replay') {
+      const sub = argv[1];
+      if (sub === 'run') {
+        const flags = parseFlags(
+          argv.slice(2),
+          new Set([
+            'token',
+            'server-url',
+            'mode',
+            'from-iso',
+            'event-cutoff-iso',
+            'target-principal-id',
+            'limit',
+          ]),
+        );
+        const serverUrl = resolveOptionalServerUrl(flags, deps);
+        const rawMode = optionalStringFlag(flags, 'mode') ?? 'OFFLINE_REPLAY';
+        const mode = assertCliEnum<ReplayMode>(rawMode, REPLAY_MODES, 'mode');
+        const fromIso = optionalStringFlag(flags, 'from-iso');
+        const eventCutoffIso = optionalStringFlag(flags, 'event-cutoff-iso');
+        const rawTargetPrincipalId = optionalStringFlag(flags, 'target-principal-id');
+        if (rawTargetPrincipalId !== undefined) {
+          assertUuidValue(rawTargetPrincipalId, 'target-principal-id');
+        }
+        const limit = optionalPositiveIntFlag(flags, 'limit');
+
+        let data: unknown;
+        if (serverUrl !== undefined) {
+          const token = resolveRawBearerToken(flags, deps.defaultToken);
+          data = await callServerApi(serverUrl, token, 'POST', '/api/replay/run', {
+            mode,
+            ...(fromIso !== undefined ? { fromIso } : {}),
+            ...(eventCutoffIso !== undefined ? { eventCutoffIso } : {}),
+            ...(rawTargetPrincipalId !== undefined
+              ? { targetPrincipalId: rawTargetPrincipalId }
+              : {}),
+            ...(limit !== undefined ? { limit } : {}),
+          });
+        } else {
+          const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+          const execResult = await runOfflineReplayDebug(bus, {
+            companyId: auth.companyId,
+            actorPrincipalId: auth.principalId,
+            mode,
+            ...(fromIso !== undefined ? { fromIso } : {}),
+            ...(eventCutoffIso !== undefined ? { eventCutoffIso } : {}),
+            ...(rawTargetPrincipalId !== undefined
+              ? { targetPrincipalId: principalId(rawTargetPrincipalId) }
+              : {}),
+            ...(limit !== undefined ? { limit } : {}),
+          });
+          data = execResult.result;
+        }
+
+        return {
+          exitCode: 0,
+          stdout: serializeCliJson(data),
+          stderr: '',
+          data,
+        };
+      }
+
+      throw new OpcError('VALIDATION_ERROR', `Unknown replay subcommand: ${String(sub)}`);
+    }
+
+    if (cmd === 'dr') {
+      const sub = argv[1];
+      if (sub === 'backup') {
+        const flags = parseFlags(
+          argv.slice(2),
+          new Set([
+            'token',
+            'server-url',
+            'artifact-dir',
+            'logical-id-prefix',
+            'idempotency-key',
+          ]),
+        );
+        const serverUrl = resolveOptionalServerUrl(flags, deps);
+        const artifactDir = optionalStringFlag(flags, 'artifact-dir');
+        const logicalIdPrefix = optionalStringFlag(flags, 'logical-id-prefix');
+        const idempotencyKey = optionalStringFlag(flags, 'idempotency-key') ?? randomUUID();
+
+        let data: unknown;
+        if (serverUrl !== undefined) {
+          const token = resolveRawBearerToken(flags, deps.defaultToken);
+          data = await callServerApi(serverUrl, token, 'POST', '/api/dr/backups', {
+            ...(logicalIdPrefix !== undefined ? { logicalIdPrefix } : {}),
+            idempotencyKey,
+          });
+        } else {
+          const store =
+            artifactDir !== undefined ? new LocalArtifactStore(artifactDir) : deps.artifactStore;
+          if (store === undefined) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              'Missing required --artifact-dir for direct-DB dr backup',
+            );
+          }
+          const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+          const execResult = await createVerifiedBackupSnapshot(bus, store, {
+            companyId: auth.companyId,
+            actorPrincipalId: auth.principalId,
+            idempotencyKey,
+            ...(logicalIdPrefix !== undefined ? { logicalIdPrefix } : {}),
+          });
+          data = execResult.result;
+        }
+
+        return {
+          exitCode: 0,
+          stdout: serializeCliJson(data),
+          stderr: '',
+          data,
+        };
+      }
+
+      if (sub === 'drill') {
+        const flags = parseFlags(
+          argv.slice(2),
+          new Set([
+            'token',
+            'server-url',
+            'backup-snapshot-id',
+            'external-anchor-epoch',
+            'reconciliation-inventory-ref',
+            'approval-ref',
+            'no-fence-old-site',
+            'artifact-dir',
+            'idempotency-key',
+          ]),
+          new Set(['no-fence-old-site']),
+        );
+        const serverUrl = resolveOptionalServerUrl(flags, deps);
+        const rawBackupSnapshotId = assertUuidValue(
+          requireStringFlag(flags, 'backup-snapshot-id'),
+          'backup-snapshot-id',
+        );
+        const externalAnchorEpoch = requireNonNegativeIntFlag(flags, 'external-anchor-epoch');
+        const reconciliationInventoryRef = requireStringFlag(flags, 'reconciliation-inventory-ref');
+        const approvalRef = optionalStringFlag(flags, 'approval-ref');
+        const noFenceOldSite = optionalBooleanFlag(flags, 'no-fence-old-site') === true;
+        const fenceOldSite = !noFenceOldSite;
+        const artifactDir = optionalStringFlag(flags, 'artifact-dir');
+        const idempotencyKey = optionalStringFlag(flags, 'idempotency-key') ?? randomUUID();
+
+        let data: unknown;
+        if (serverUrl !== undefined) {
+          const token = resolveRawBearerToken(flags, deps.defaultToken);
+          data = await callServerApi(serverUrl, token, 'POST', '/api/dr/drill', {
+            backupSnapshotId: rawBackupSnapshotId,
+            externalAnchorEpoch,
+            reconciliationInventoryRef,
+            ...(approvalRef !== undefined ? { approvalRef } : {}),
+            fenceOldSite,
+            idempotencyKey,
+          });
+        } else {
+          const store =
+            artifactDir !== undefined ? new LocalArtifactStore(artifactDir) : deps.artifactStore;
+          if (store === undefined) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              'Missing required --artifact-dir for direct-DB dr drill',
+            );
+          }
+          const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+          const execResult = await executeDisasterRecoveryDrill(bus, store, {
+            companyId: auth.companyId,
+            actorPrincipalId: auth.principalId,
+            idempotencyKey,
+            backupSnapshotId: backupSnapshotId(rawBackupSnapshotId),
+            externalAnchorEpoch,
+            reconciliationInventoryRef,
+            ...(approvalRef !== undefined ? { approvalRef } : {}),
+            fenceOldSite,
+          });
+          data = execResult.result;
+        }
+
+        return {
+          exitCode: 0,
+          stdout: serializeCliJson(data),
+          stderr: '',
+          data,
+        };
+      }
+
+      if (sub === 'drills') {
+        const flags = parseFlags(
+          argv.slice(2),
+          new Set(['token', 'server-url', 'backup-snapshot-id', 'verdict', 'limit']),
+        );
+        const serverUrl = resolveOptionalServerUrl(flags, deps);
+        const rawBackupId = optionalStringFlag(flags, 'backup-snapshot-id');
+        if (rawBackupId !== undefined) assertUuidValue(rawBackupId, 'backup-snapshot-id');
+        const rawVerdict = optionalStringFlag(flags, 'verdict');
+        const verdict =
+          rawVerdict !== undefined
+            ? assertCliEnum<'REARM_CANDIDATE' | 'KEEP_STOPPED'>(
+                rawVerdict,
+                ['REARM_CANDIDATE', 'KEEP_STOPPED'],
+                'verdict',
+              )
+            : undefined;
+        const limit = optionalPositiveIntFlag(flags, 'limit');
+
+        let data: unknown;
+        if (serverUrl !== undefined) {
+          const token = resolveRawBearerToken(flags, deps.defaultToken);
+          const params = new URLSearchParams();
+          if (rawBackupId !== undefined) params.set('backupSnapshotId', rawBackupId);
+          if (verdict !== undefined) params.set('verdict', verdict);
+          if (limit !== undefined) params.set('limit', String(limit));
+          const qs = params.toString();
+          data = await callServerApi(
+            serverUrl,
+            token,
+            'GET',
+            `/api/dr/drills${qs.length > 0 ? `?${qs}` : ''}`,
+          );
+        } else {
+          const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+          const execResult = await listRecoveryDrills(bus, {
+            companyId: auth.companyId,
+            actorPrincipalId: auth.principalId,
+            ...(rawBackupId !== undefined
+              ? { backupSnapshotId: backupSnapshotId(rawBackupId) }
+              : {}),
+            ...(verdict !== undefined ? { verdict } : {}),
+            ...(limit !== undefined ? { limit } : {}),
+          });
+          data = { drills: execResult.result };
+        }
+
+        return {
+          exitCode: 0,
+          stdout: serializeCliJson(data),
+          stderr: '',
+          data,
+        };
+      }
+
+      if (sub === 'gc') {
+        const flags = parseFlags(
+          argv.slice(2),
+          new Set(['token', 'server-url', 'artifact-dir', 'limit']),
+        );
+        const serverUrl = resolveOptionalServerUrl(flags, deps);
+        const artifactDir = optionalStringFlag(flags, 'artifact-dir');
+        const limit = optionalPositiveIntFlag(flags, 'limit');
+
+        let data: unknown;
+        if (serverUrl !== undefined) {
+          const token = resolveRawBearerToken(flags, deps.defaultToken);
+          data = await callServerApi(serverUrl, token, 'POST', '/api/dr/gc-plan', {
+            ...(limit !== undefined ? { limit } : {}),
+          });
+        } else {
+          const store =
+            artifactDir !== undefined ? new LocalArtifactStore(artifactDir) : deps.artifactStore;
+          const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+          const execResult = await evaluateArtifactGcPlan(bus, {
+            companyId: auth.companyId,
+            actorPrincipalId: auth.principalId,
+            ...(store !== undefined ? { artifactStore: store } : {}),
+            ...(limit !== undefined ? { limit } : {}),
+          });
+          data = execResult.result;
+        }
+
+        return {
+          exitCode: 0,
+          stdout: serializeCliJson(data),
+          stderr: '',
+          data,
+        };
+      }
+
+      throw new OpcError('VALIDATION_ERROR', `Unknown dr subcommand: ${String(sub)}`);
     }
 
     throw new OpcError('VALIDATION_ERROR', `Unknown command: ${String(cmd)}`);

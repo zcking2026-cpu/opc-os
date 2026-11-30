@@ -64,6 +64,20 @@ export type ChangeDecisionId = BrandId<'ChangeDecisionId'>;
 export type ExperimentId = BrandId<'ExperimentId'>;
 export type VariantId = BrandId<'VariantId'>;
 export type ExecutionExperienceId = BrandId<'ExecutionExperienceId'>;
+export type ProjectId = BrandId<'ProjectId'>;
+export type ProductId = BrandId<'ProductId'>;
+export type CustomerRefId = BrandId<'CustomerRefId'>;
+export type OrderRefId = BrandId<'OrderRefId'>;
+export type CommitmentId = BrandId<'CommitmentId'>;
+export type FulfillmentId = BrandId<'FulfillmentId'>;
+export type FulfillmentAcceptanceId = BrandId<'FulfillmentAcceptanceId'>;
+export type SupportCaseId = BrandId<'SupportCaseId'>;
+export type CommercialFactId = BrandId<'CommercialFactId'>;
+export type CommercialReconciliationId = BrandId<'CommercialReconciliationId'>;
+export type MissionId = BrandId<'MissionId'>;
+export type AttentionItemId = BrandId<'AttentionItemId'>;
+export type RecoveryDrillId = BrandId<'RecoveryDrillId'>;
+export type BackupSnapshotId = BrandId<'BackupSnapshotId'>;
 
 export const CompanyIdSchema = createBrandIdSchema('CompanyId');
 export const PrincipalIdSchema = createBrandIdSchema('PrincipalId');
@@ -98,6 +112,20 @@ export const ChangeDecisionIdSchema = createBrandIdSchema('ChangeDecisionId');
 export const ExperimentIdSchema = createBrandIdSchema('ExperimentId');
 export const VariantIdSchema = createBrandIdSchema('VariantId');
 export const ExecutionExperienceIdSchema = createBrandIdSchema('ExecutionExperienceId');
+export const ProjectIdSchema = createBrandIdSchema('ProjectId');
+export const ProductIdSchema = createBrandIdSchema('ProductId');
+export const CustomerRefIdSchema = createBrandIdSchema('CustomerRefId');
+export const OrderRefIdSchema = createBrandIdSchema('OrderRefId');
+export const CommitmentIdSchema = createBrandIdSchema('CommitmentId');
+export const FulfillmentIdSchema = createBrandIdSchema('FulfillmentId');
+export const FulfillmentAcceptanceIdSchema = createBrandIdSchema('FulfillmentAcceptanceId');
+export const SupportCaseIdSchema = createBrandIdSchema('SupportCaseId');
+export const CommercialFactIdSchema = createBrandIdSchema('CommercialFactId');
+export const CommercialReconciliationIdSchema = createBrandIdSchema('CommercialReconciliationId');
+export const MissionIdSchema = createBrandIdSchema('MissionId');
+export const AttentionItemIdSchema = createBrandIdSchema('AttentionItemId');
+export const RecoveryDrillIdSchema = createBrandIdSchema('RecoveryDrillId');
+export const BackupSnapshotIdSchema = createBrandIdSchema('BackupSnapshotId');
 
 export function companyId(value: string): CompanyId {
   return parseBrandId(CompanyIdSchema, value, 'CompanyId');
@@ -229,4 +257,60 @@ export function variantId(value: string): VariantId {
 
 export function executionExperienceId(value: string): ExecutionExperienceId {
   return parseBrandId(ExecutionExperienceIdSchema, value, 'ExecutionExperienceId');
+}
+
+export function projectId(value: string): ProjectId {
+  return parseBrandId(ProjectIdSchema, value, 'ProjectId');
+}
+
+export function productId(value: string): ProductId {
+  return parseBrandId(ProductIdSchema, value, 'ProductId');
+}
+
+export function customerRefId(value: string): CustomerRefId {
+  return parseBrandId(CustomerRefIdSchema, value, 'CustomerRefId');
+}
+
+export function orderRefId(value: string): OrderRefId {
+  return parseBrandId(OrderRefIdSchema, value, 'OrderRefId');
+}
+
+export function commitmentId(value: string): CommitmentId {
+  return parseBrandId(CommitmentIdSchema, value, 'CommitmentId');
+}
+
+export function fulfillmentId(value: string): FulfillmentId {
+  return parseBrandId(FulfillmentIdSchema, value, 'FulfillmentId');
+}
+
+export function fulfillmentAcceptanceId(value: string): FulfillmentAcceptanceId {
+  return parseBrandId(FulfillmentAcceptanceIdSchema, value, 'FulfillmentAcceptanceId');
+}
+
+export function supportCaseId(value: string): SupportCaseId {
+  return parseBrandId(SupportCaseIdSchema, value, 'SupportCaseId');
+}
+
+export function commercialFactId(value: string): CommercialFactId {
+  return parseBrandId(CommercialFactIdSchema, value, 'CommercialFactId');
+}
+
+export function commercialReconciliationId(value: string): CommercialReconciliationId {
+  return parseBrandId(CommercialReconciliationIdSchema, value, 'CommercialReconciliationId');
+}
+
+export function missionId(value: string): MissionId {
+  return parseBrandId(MissionIdSchema, value, 'MissionId');
+}
+
+export function attentionItemId(value: string): AttentionItemId {
+  return parseBrandId(AttentionItemIdSchema, value, 'AttentionItemId');
+}
+
+export function recoveryDrillId(value: string): RecoveryDrillId {
+  return parseBrandId(RecoveryDrillIdSchema, value, 'RecoveryDrillId');
+}
+
+export function backupSnapshotId(value: string): BackupSnapshotId {
+  return parseBrandId(BackupSnapshotIdSchema, value, 'BackupSnapshotId');
 }

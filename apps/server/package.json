@@ -20,6 +20,7 @@
     "@opc/evolution": "workspace:*",
     "@opc/gateway": "workspace:*",
     "@opc/kernel": "workspace:*",
+    "@opc/operations": "workspace:*",
     "@opc/org": "workspace:*",
     "@opc/shared": "workspace:*",
     "fastify": "^5.2.0",

@@ -11,6 +11,7 @@
     { "path": "../../packages/kernel" },
     { "path": "../../packages/org" },
     { "path": "../../packages/gateway" },
-    { "path": "../../packages/evolution" }
+    { "path": "../../packages/evolution" },
+    { "path": "../../packages/operations" }
   ]
 }

@@ -54,7 +54,13 @@ import type { Pool } from 'pg';
 import { z } from 'zod';
 import { authenticateBearerRequest } from './auth.js';
 import { registerEvolutionRoutes } from './evolution-routes.js';
-import { UUID_PARAM_SCHEMA, parseWithZod, resolveIdempotencyKey } from './http-utils.js';
+import {
+  UUID_PARAM_SCHEMA,
+  parseWithZod,
+  resolveIdempotencyKey,
+  serializeJsonSafe,
+} from './http-utils.js';
+import { registerOperationsRoutes } from './operations-routes.js';
 import { registerOrgRoutes } from './org-routes.js';
 
 export type OverviewQuotaView = Omit<QuotaOverview, 'companyId'>;
@@ -172,12 +178,16 @@ const STOP_COMPANY_BODY_SCHEMA = z
   })
   .default({});
 
-const REARM_COMPANY_BODY_SCHEMA = z.object({
-  expectedStopEpoch: z.number().int().nonnegative(),
-  approvalRef: z.string().trim().min(1),
-  reason: z.string().trim().min(1).optional(),
-  idempotencyKey: z.string().trim().min(1).optional(),
-});
+const REARM_COMPANY_BODY_SCHEMA = z
+  .object({
+    expectedStopEpoch: z.number().int().nonnegative(),
+    expectedRecoveryEpoch: z.number().int().nonnegative().optional(),
+    approvalRef: z.string().trim().min(1),
+    reconciliationInventoryRef: z.string().trim().min(1).optional(),
+    reason: z.string().trim().min(1).optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
 
 const EVENT_STREAM_QUERY_SCHEMA = z.object({
   once: z.enum(['1', 'true', '0', 'false']).optional(),
@@ -866,16 +876,24 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
       companyId: auth.companyId,
       actorPrincipalId: auth.principalId,
       expectedStopEpoch: body.expectedStopEpoch,
+      ...(body.expectedRecoveryEpoch !== undefined
+        ? { expectedRecoveryEpoch: body.expectedRecoveryEpoch }
+        : {}),
       approvalRef: body.approvalRef,
+      ...(body.reconciliationInventoryRef !== undefined
+        ? { reconciliationInventoryRef: body.reconciliationInventoryRef }
+        : {}),
       ...(body.reason !== undefined ? { reason: body.reason } : {}),
       idempotencyKey,
     });
 
-    return await reply.code(200).send({
-      ...execResult.result,
-      commandId: execResult.commandId,
-      replayed: execResult.replayed,
-    });
+    return await reply.code(200).send(
+      serializeJsonSafe({
+        ...execResult.result,
+        commandId: execResult.commandId,
+        replayed: execResult.replayed,
+      }),
+    );
   });
 
   // GET /api/events/stream (authorized SSE projection stream; supports ?once=1 for deterministic snapshots)
@@ -1064,6 +1082,13 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
     ...(mcpGateway !== undefined ? { mcpGateway } : {}),
     ...(sandboxRunner !== undefined ? { sandboxRunner } : {}),
     ...(codingRuntime !== undefined ? { codingRuntime } : {}),
+    ...(artifactStore !== undefined ? { artifactStore } : {}),
+  });
+
+  // Phase 4 M4 Business Ops, Five-State Revenue, Proactive/Attention, Replay & DR endpoints
+  registerOperationsRoutes(app, {
+    pool,
+    bus,
     ...(artifactStore !== undefined ? { artifactStore } : {}),
   });
 

@@ -1339,8 +1339,10 @@ export interface RearmCompanyInput {
   readonly actorPrincipalId: PrincipalId;
   readonly idempotencyKey: string;
   readonly expectedStopEpoch: number;
+  readonly expectedRecoveryEpoch?: number | undefined;
   readonly approvalRef: string;
-  readonly reason?: string;
+  readonly reconciliationInventoryRef?: string | undefined;
+  readonly reason?: string | undefined;
 }
 
 export interface RearmCompanyResult {
@@ -1349,11 +1351,13 @@ export interface RearmCompanyResult {
   readonly stopEpoch: number;
   readonly recoveryEpoch: number;
   readonly approvalRef: string;
+  readonly reconciliationInventoryRef?: string | null | undefined;
   readonly reason: string | null;
 }
 
 /**
- * Safely rearms a stopped company after validating `expectedStopEpoch` CAS and a non-empty `approvalRef`.
+ * Safely rearms a stopped company after validating `expectedStopEpoch` (and optional `expectedRecoveryEpoch`) CAS
+ * and a non-empty `approvalRef`.
  * Increments BOTH `stop_epoch` and `recovery_epoch`, clears `stopped`, and NEVER revives old leases.
  */
 export async function rearmCompany(
@@ -1361,7 +1365,15 @@ export async function rearmCompany(
   input: RearmCompanyInput,
 ): Promise<CommandExecutionResult<RearmCompanyResult>> {
   const expectedStopEpoch = assertNonNegativeSafeInt(input.expectedStopEpoch, 'expectedStopEpoch');
+  const expectedRecoveryEpoch =
+    input.expectedRecoveryEpoch !== undefined
+      ? assertNonNegativeSafeInt(input.expectedRecoveryEpoch, 'expectedRecoveryEpoch')
+      : undefined;
   const approvalRef = assertNonEmptyText(input.approvalRef, 'approvalRef');
+  const reconciliationInventoryRef =
+    input.reconciliationInventoryRef !== undefined
+      ? assertNonEmptyText(input.reconciliationInventoryRef, 'reconciliationInventoryRef')
+      : null;
   const reason = input.reason !== undefined ? assertNonEmptyText(input.reason, 'reason') : null;
 
   return await bus.execute<RearmCompanyResult>({
@@ -1371,7 +1383,9 @@ export async function rearmCompany(
     idempotencyKey: input.idempotencyKey,
     payload: {
       expectedStopEpoch,
+      ...(expectedRecoveryEpoch !== undefined ? { expectedRecoveryEpoch } : {}),
       approvalRef,
+      ...(reconciliationInventoryRef !== null ? { reconciliationInventoryRef } : {}),
       ...(reason !== null ? { reason } : {}),
     },
     handler: async (tx) => {
@@ -1381,23 +1395,41 @@ export async function rearmCompany(
           actualStopEpoch: tx.guard.stopEpoch,
         });
       }
+      if (expectedRecoveryEpoch !== undefined && tx.guard.recoveryEpoch !== expectedRecoveryEpoch) {
+        throw new OpcError('CONFLICT_CAS', 'Company recovery_epoch mismatch on rearm', {
+          expectedRecoveryEpoch,
+          actualRecoveryEpoch: tx.guard.recoveryEpoch,
+        });
+      }
       if (!tx.guard.stopped) {
         throw new OpcError('INVALID_STATE_TRANSITION', 'Cannot rearm a company that is not stopped');
       }
 
+      const updateSql =
+        expectedRecoveryEpoch !== undefined
+          ? `UPDATE opc.company_guard
+             SET stopped = false,
+                 stop_epoch = stop_epoch + 1,
+                 recovery_epoch = recovery_epoch + 1,
+                 updated_at = clock_timestamp()
+             WHERE company_id = $1 AND stop_epoch = $2 AND recovery_epoch = $3 AND stopped = true
+             RETURNING stop_epoch, recovery_epoch`
+          : `UPDATE opc.company_guard
+             SET stopped = false,
+                 stop_epoch = stop_epoch + 1,
+                 recovery_epoch = recovery_epoch + 1,
+                 updated_at = clock_timestamp()
+             WHERE company_id = $1 AND stop_epoch = $2 AND stopped = true
+             RETURNING stop_epoch, recovery_epoch`;
+      const updateParams =
+        expectedRecoveryEpoch !== undefined
+          ? [tx.companyId, expectedStopEpoch, expectedRecoveryEpoch]
+          : [tx.companyId, expectedStopEpoch];
+
       const updatedRes = await tx.client.query<{
         readonly stop_epoch: string | number;
         readonly recovery_epoch: string | number;
-      }>(
-        `UPDATE opc.company_guard
-         SET stopped = false,
-             stop_epoch = stop_epoch + 1,
-             recovery_epoch = recovery_epoch + 1,
-             updated_at = clock_timestamp()
-         WHERE company_id = $1 AND stop_epoch = $2 AND stopped = true
-         RETURNING stop_epoch, recovery_epoch`,
-        [tx.companyId, expectedStopEpoch],
-      );
+      }>(updateSql, updateParams);
       const updated = updatedRes.rows[0];
       if (updated === undefined) {
         throw new OpcError('CONFLICT_CAS', 'Company rearm CAS update conflicted');
@@ -1415,6 +1447,7 @@ export async function rearmCompany(
         stopEpoch,
         recoveryEpoch,
         approvalRef,
+        ...(reconciliationInventoryRef !== null ? { reconciliationInventoryRef } : {}),
         reason,
       };
 
@@ -1428,6 +1461,8 @@ export async function rearmCompany(
             : `Rearmed company with approval ${approvalRef}`,
         auditMetadata: {
           approvalRef,
+          ...(expectedRecoveryEpoch !== undefined ? { expectedRecoveryEpoch } : {}),
+          ...(reconciliationInventoryRef !== null ? { reconciliationInventoryRef } : {}),
           ...(reason !== null ? { reason } : {}),
         },
         events: [
@@ -1439,6 +1474,8 @@ export async function rearmCompany(
               stopEpoch,
               recoveryEpoch,
               approvalRef,
+              ...(expectedRecoveryEpoch !== undefined ? { expectedRecoveryEpoch } : {}),
+              ...(reconciliationInventoryRef !== null ? { reconciliationInventoryRef } : {}),
               ...(reason !== null ? { reason } : {}),
             },
           },

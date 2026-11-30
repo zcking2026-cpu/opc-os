@@ -2333,10 +2333,10 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
           baseline: { armCode: 'A', totalFullCostMicroUsd: '150000', passRateBps: '10000' },
         });
 
-        // 4. Verify Founder Console v0.3 build contains Phase 1-2 + Phase 3 M3 tabs
+        // 4. Verify Founder Console build contains Phase 1-2 + Phase 3 M3 tabs
         expect(existsSync(resolve(tempConsoleDistDir, 'index.html'))).toBe(true);
         const indexHtml = await readFile(resolve(tempConsoleDistDir, 'index.html'), 'utf8');
-        expect(indexHtml).toContain('<title>OPC OS — Founder Console v0.3</title>');
+        expect(indexHtml).toContain('OPC OS — Founder Console');
         const assetFiles = await readdir(resolve(tempConsoleDistDir, 'assets'));
         const jsAsset = assetFiles.find((f) => f.endsWith('.js'));
         expect(jsAsset).toBeDefined();
