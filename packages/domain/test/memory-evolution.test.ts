@@ -388,7 +388,7 @@ describe('selectVisibleMemoryRevisions (bi-temporal anti-fallback)', () => {
     expect(at200).toEqual([]);
   });
 
-  it('rejects duplicate (memoryId, version) or non-finite query timestamps', () => {
+  it('rejects duplicate (memoryId, version), negative/non-finite timestamps, invalid validUntilMs <= validFromMs, and invalid enums', () => {
     expectOpcError(
       () =>
         selectVisibleMemoryRevisions(
@@ -403,6 +403,60 @@ describe('selectVisibleMemoryRevisions (bi-temporal anti-fallback)', () => {
           asKnownAtMs: Number.NaN,
           effectiveAtMs: 10,
         }),
+      'VALIDATION_ERROR',
+    );
+    expectOpcError(
+      () =>
+        selectVisibleMemoryRevisions([], {
+          asKnownAtMs: -1,
+          effectiveAtMs: 10,
+        }),
+      'VALIDATION_ERROR',
+    );
+    expectOpcError(
+      () =>
+        selectVisibleMemoryRevisions([], {
+          asKnownAtMs: 10,
+          effectiveAtMs: -5,
+        }),
+      'VALIDATION_ERROR',
+    );
+    expectOpcError(
+      () =>
+        selectVisibleMemoryRevisions(
+          [makeRevision({ memoryId: memA, version: 1, recordedAtMs: -1 })],
+          { asKnownAtMs: 10, effectiveAtMs: 10 },
+        ),
+      'VALIDATION_ERROR',
+    );
+    expectOpcError(
+      () =>
+        selectVisibleMemoryRevisions(
+          [makeRevision({ memoryId: memA, version: 1, validFromMs: 100, validUntilMs: 100 })],
+          { asKnownAtMs: 200, effectiveAtMs: 100 },
+        ),
+      'VALIDATION_ERROR',
+    );
+    expectOpcError(
+      () =>
+        selectVisibleMemoryRevisions(
+          [makeRevision({ memoryId: memA, version: 1, validFromMs: 100, validUntilMs: 50 })],
+          { asKnownAtMs: 200, effectiveAtMs: 100 },
+        ),
+      'VALIDATION_ERROR',
+    );
+    expectOpcError(
+      () =>
+        selectVisibleMemoryRevisions(
+          [
+            makeRevision({
+              memoryId: memA,
+              version: 1,
+              status: 'BOGUS' as unknown as MemoryStatus,
+            }),
+          ],
+          { asKnownAtMs: 200, effectiveAtMs: 100 },
+        ),
       'VALIDATION_ERROR',
     );
   });
@@ -606,6 +660,19 @@ describe('validateCapabilityComposition', () => {
     }));
     expectOpcError(
       () => validateCapabilityComposition(tooMany, [], microUsd(1_000n)),
+      'VALIDATION_ERROR',
+    );
+
+    expectOpcError(
+      () =>
+        validateCapabilityComposition(
+          [toolA, skillB],
+          [
+            { fromNodeId: 'n1', toNodeId: 'n2' },
+            { fromNodeId: 'n1', toNodeId: 'n2' },
+          ],
+          microUsd(10_000n),
+        ),
       'VALIDATION_ERROR',
     );
   });
@@ -819,6 +886,186 @@ describe('analyzePatchEvolutionImpact (Trusted Change-Impact Firewall)', () => {
     if (!selfApprove.allowed) {
       expect(selfApprove.code).toBe('SEPARATION_OF_DUTIES_VIOLATION');
     }
+
+    const blankBaseline = analyzePatchEvolutionImpact({
+      touchedPaths: ['tools/news/deduper.py'],
+      baselineHash: '   ',
+      authorPrincipalId: AUTHOR,
+    });
+    expect(blankBaseline.allowed).toBe(false);
+    if (!blankBaseline.allowed) {
+      expect(blankBaseline.code).toBe('CONFLICT_CAS');
+    }
+  });
+
+  it('blocks octal C-escape, inflated hunk, binary differ, Windows trailing dot/space, %XX encoding, mnemonic/arbitrary prefixes, lone CR, unclosed quote, protected core dirs, and URI-schemed lineage bypass PoCs', () => {
+    const octalEscapeBypass = analyzePatchEvolutionImpact({
+      diffText: [
+        'diff --git "a/packages/domain/src/\\142udget.ts" "b/packages/domain/src/\\142udget.ts"',
+        '--- "a/packages/domain/src/\\142udget.ts"',
+        '+++ "b/packages/domain/src/\\142udget.ts"',
+      ].join('\n'),
+      authorPrincipalId: AUTHOR,
+    });
+    expect(octalEscapeBypass.allowed).toBe(false);
+    if (!octalEscapeBypass.allowed) {
+      expect(octalEscapeBypass.code).toBe('FORBIDDEN');
+      expect(octalEscapeBypass.violatedDomains).toContain('budget_ledger');
+    }
+
+    const hexOrMalformedEscapes = [
+      'diff --git "a/tools/\\x62udget.py" "b/tools/\\x62udget.py"',
+      'diff --git "a/tools/\\999.py" "b/tools/\\999.py"',
+      'diff --git "a/tools/\\377\\377.py" "b/tools/\\377\\377.py"',
+      'diff --git "a/tools/\\n.py" "b/tools/\\n.py"',
+      '--- "a/tools/unclosed.py',
+      'diff --git a/foo bar b/baz qux',
+    ];
+    for (const badDiff of hexOrMalformedEscapes) {
+      const res = analyzePatchEvolutionImpact({
+        diffText: badDiff,
+        authorPrincipalId: AUTHOR,
+      });
+      expect(res.allowed).toBe(false);
+      if (!res.allowed) {
+        expect(res.code).toBe('FORBIDDEN');
+      }
+    }
+
+    const validUtf8Quoted = analyzePatchEvolutionImpact({
+      diffText: [
+        'diff --git "a/packages/evolution/skills/\\344\\270\\255\\346\\226\\207.md" "b/packages/evolution/skills/\\344\\270\\255\\346\\226\\207.md"',
+        'new file mode 100644',
+        '--- /dev/null',
+        '+++ "b/packages/evolution/skills/\\344\\270\\255\\346\\226\\207.md"',
+        '@@ -0,0 +1,1 @@',
+        '+hello',
+      ].join('\n'),
+      authorPrincipalId: AUTHOR,
+    });
+    expect(validUtf8Quoted).toEqual({
+      allowed: true,
+      normalizedPaths: ['packages/evolution/skills/中文.md'],
+      analyzedDomains: ['packages/evolution/skills'],
+    });
+
+    const inflatedHunkSwallowing = analyzePatchEvolutionImpact({
+      diffText: [
+        '--- a/tools/safe.py',
+        '+++ b/tools/safe.py',
+        '@@ -1,999 +1,999 @@',
+        '+ok',
+        '--- a/packages/kernel/src/bus.ts',
+        '+++ b/packages/kernel/src/bus.ts',
+        '@@ -1,1 +1,1 @@',
+        '+evil',
+      ].join('\n'),
+      authorPrincipalId: AUTHOR,
+    });
+    expect(inflatedHunkSwallowing.allowed).toBe(false);
+    if (!inflatedHunkSwallowing.allowed) {
+      expect(inflatedHunkSwallowing.code).toBe('FORBIDDEN');
+    }
+
+    const balancedHeaderPairInHunk = analyzePatchEvolutionImpact({
+      diffText: [
+        '--- a/tools/safe.py',
+        '+++ b/tools/safe.py',
+        '@@ -1,2 +1,2 @@',
+        '--- a/packages/kernel/src/bus.ts',
+        '+++ b/packages/kernel/src/bus.ts',
+        '-pad',
+        '+pad',
+      ].join('\n'),
+      authorPrincipalId: AUTHOR,
+    });
+    expect(balancedHeaderPairInHunk.allowed).toBe(false);
+    if (!balancedHeaderPairInHunk.allowed) {
+      expect(balancedHeaderPairInHunk.code).toBe('FORBIDDEN');
+    }
+
+    const binaryDifferBypass = analyzePatchEvolutionImpact({
+      diffText: 'Binary files a/packages/domain/src/budget.ts and b/packages/domain/src/budget.ts differ',
+      authorPrincipalId: AUTHOR,
+    });
+    expect(binaryDifferBypass.allowed).toBe(false);
+    if (!binaryDifferBypass.allowed) {
+      expect(binaryDifferBypass.code).toBe('FORBIDDEN');
+      expect(binaryDifferBypass.violatedDomains).toContain('budget_ledger');
+    }
+
+    const filesDifferBypass = analyzePatchEvolutionImpact({
+      diffText: 'Files a/packages/kernel/src/bus.ts and b/packages/kernel/src/bus.ts differ',
+      authorPrincipalId: AUTHOR,
+    });
+    expect(filesDifferBypass.allowed).toBe(false);
+    if (!filesDifferBypass.allowed) {
+      expect(filesDifferBypass.code).toBe('FORBIDDEN');
+      expect(filesDifferBypass.violatedDomains).toContain('kernel');
+    }
+
+    const mnemonicAndLoneCrDiffs = [
+      '--- i/packages/domain/src/budget.ts\n+++ w/packages/domain/src/budget.ts',
+      '--- c/packages/kernel/src/bus.ts\n+++ o/packages/kernel/src/bus.ts',
+      '--- a/packages/kernel/src/bus.ts\r+++ b/packages/kernel/src/bus.ts\r@@ -1 +1 @@\r-x\r+y',
+    ];
+    for (const diffText of mnemonicAndLoneCrDiffs) {
+      const res = analyzePatchEvolutionImpact({ diffText, authorPrincipalId: AUTHOR });
+      expect(res.allowed).toBe(false);
+      if (!res.allowed) {
+        expect(res.code).toBe('FORBIDDEN');
+      }
+    }
+
+    const blockedPaths = [
+      'packages/domain./src/budget.ts',
+      'packages/kernel /src/bus.ts',
+      'tools/.%2e/.%2e/etc/passwd',
+      'packages%2fkernel%2fsrc%2fbus.ts',
+      'tools/%62udget.py',
+      'tools/ctrl\x07char.py',
+      'x/packages/domain/src/budget.ts',
+      'packages/evolution/src/evolution-pipeline.ts',
+      'packages/domain/src/state-machines.ts',
+      'packages/shared/src/ids.ts',
+      'packages/gateway/src/sandbox/docker-sandbox.ts',
+    ];
+    for (const path of blockedPaths) {
+      const res = analyzePatchEvolutionImpact({
+        touchedPaths: [path],
+        authorPrincipalId: AUTHOR,
+      });
+      expect(res.allowed).toBe(false);
+      if (!res.allowed) {
+        expect(res.code).toBe('FORBIDDEN');
+      }
+    }
+
+    const blockedLineageRefs = [
+      'file:packages/domain/./src/budget.ts',
+      'file:///packages/kernel/src/bus.ts',
+      'memory:tools/../../etc/passwd',
+      'asset:packages%2fkernel%2fbus.ts',
+      'kernel:node-1',
+    ];
+    for (const ref of blockedLineageRefs) {
+      const res = analyzePatchEvolutionImpact({
+        touchedPaths: ['tools/news/deduper.py'],
+        lineageTargetRefs: [ref],
+        authorPrincipalId: AUTHOR,
+      });
+      expect(res.allowed).toBe(false);
+      if (!res.allowed) {
+        expect(res.code).toBe('FORBIDDEN');
+      }
+    }
+
+    const allowedLineageRef = analyzePatchEvolutionImpact({
+      touchedPaths: ['tools/news/deduper.py'],
+      lineageTargetRefs: ['mem:123', 'cap:news-dedupe'],
+      authorPrincipalId: AUTHOR,
+    });
+    expect(allowedLineageRef.allowed).toBe(true);
   });
 });
 
@@ -1008,6 +1255,31 @@ describe('evaluateAbcExperimentEconomics (exact BigInt full-cost)', () => {
             {
               armCode: 'V1',
               role: 'VARIANT',
+              sampleCount: 1,
+              verifiedPassCount: 1,
+              failedCount: 0,
+              unknownCount: 0,
+              directInferenceMicroUsd: microUsd(0n),
+              embeddingMicroUsd: microUsd(0n),
+              toolSandboxMicroUsd: microUsd(0n),
+              retryFailureMicroUsd: microUsd(0n),
+              verificationMicroUsd: microUsd(0n),
+              amortizedRdMicroUsd: microUsd(0n),
+              amortizedMaintenanceMicroUsd: microUsd(0n),
+              avgLatencyMs: 10,
+            },
+          ],
+        }),
+      'VALIDATION_ERROR',
+    );
+
+    expectOpcError(
+      () =>
+        evaluateAbcExperimentEconomics({
+          arms: [
+            {
+              armCode: 'BAD',
+              role: 'BOGUS' as unknown as 'BASELINE',
               sampleCount: 1,
               verifiedPassCount: 1,
               failedCount: 0,

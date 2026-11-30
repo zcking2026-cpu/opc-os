@@ -233,13 +233,17 @@ export interface BiTemporalQueryWindow {
   readonly effectiveAtMs: number;
 }
 
+const MEMORY_STATUS_SET: ReadonlySet<string> = new Set(MEMORY_STATUSES);
+const EPISTEMIC_TYPE_SET: ReadonlySet<string> = new Set(EPISTEMIC_TYPES);
+const EXPERIMENT_ARM_ROLE_SET: ReadonlySet<string> = new Set(['BASELINE', 'VARIANT']);
+
 function compareCodeUnits(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
 function assertFiniteTimestamp(field: string, value: number): void {
-  if (typeof value !== 'number' || !Number.isFinite(value)) {
-    throw new OpcError('VALIDATION_ERROR', `${field} must be a finite timestamp`, {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    throw new OpcError('VALIDATION_ERROR', `${field} must be a non-negative finite timestamp`, {
       field,
       value,
     });
@@ -295,10 +299,32 @@ export function selectVisibleMemoryRevisions<T extends BiTemporalMemoryRevisionS
   for (const rev of revisions) {
     assertNonEmptyString('memoryId', rev.memoryId);
     assertPositiveInt('version', rev.version);
+    if (!MEMORY_STATUS_SET.has(rev.status)) {
+      throw new OpcError('VALIDATION_ERROR', `Invalid memory status: ${rev.status}`, {
+        status: rev.status,
+      });
+    }
+    if (!EPISTEMIC_TYPE_SET.has(rev.epistemicType)) {
+      throw new OpcError('VALIDATION_ERROR', `Invalid epistemicType: ${rev.epistemicType}`, {
+        epistemicType: rev.epistemicType,
+      });
+    }
     assertFiniteTimestamp('recordedAtMs', rev.recordedAtMs);
     assertFiniteTimestamp('validFromMs', rev.validFromMs);
     if (rev.validUntilMs !== null) {
       assertFiniteTimestamp('validUntilMs', rev.validUntilMs);
+      if (rev.validUntilMs <= rev.validFromMs) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          'validUntilMs must be strictly greater than validFromMs',
+          {
+            memoryId: rev.memoryId,
+            version: rev.version,
+            validFromMs: rev.validFromMs,
+            validUntilMs: rev.validUntilMs,
+          },
+        );
+      }
     }
 
     const versionKey = `${rev.memoryId}\0${rev.version}`;
@@ -778,6 +804,7 @@ export function validateCapabilityComposition(
     totalCost += nodeCost;
   }
 
+  const seenEdges = new Set<string>();
   for (const edge of edges) {
     const fromId = assertNonEmptyString('edge.fromNodeId', edge.fromNodeId);
     const toId = assertNonEmptyString('edge.toNodeId', edge.toNodeId);
@@ -794,6 +821,15 @@ export function validateCapabilityComposition(
         nodeId: fromId,
       });
     }
+    const edgeKey = `${fromId}\0${toId}`;
+    if (seenEdges.has(edgeKey)) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `Duplicate capability composition edge: ${fromId} -> ${toId}`,
+        { fromNodeId: fromId, toNodeId: toId },
+      );
+    }
+    seenEdges.add(edgeKey);
     if (fromNode.outputType !== toNode.inputType) {
       throw new OpcError(
         'VALIDATION_ERROR',
@@ -958,19 +994,13 @@ const PROTECTED_DOMAIN_SET: ReadonlySet<string> = new Set(PROTECTED_EVOLUTION_DO
 
 const WINDOWS_DRIVE_PREFIX = /^[a-zA-Z]:/;
 const UNIFIED_HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+const ASCII_CONTROL_CHAR_REGEX = /[\x00-\x1f\x7f]/;
+const PERCENT_ENCODING_REGEX = /%[0-9a-fA-F]{2}/;
+const GIT_DIFF_PREFIX_REGEX = /^[abicow]\//;
+const LINEAGE_SCHEME_REGEX = /^([a-zA-Z][a-zA-Z0-9+.-]+):(.*)$/;
 
-function unquoteGitPath(token: string): string {
-  if (token.length >= 2 && token.startsWith('"') && token.endsWith('"')) {
-    return token
-      .slice(1, -1)
-      .replace(/\\000/g, '\0')
-      .replace(/\\"/g, '"')
-      .replace(/\\\\/g, '\\')
-      .replace(/\\t/g, '\t')
-      .replace(/\\n/g, '\n');
-  }
-  return token;
-}
+const utf8Encoder = new TextEncoder();
+const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true });
 
 function findClosingQuote(input: string): number {
   for (let i = 1; i < input.length; i += 1) {
@@ -985,161 +1015,441 @@ function findClosingQuote(input: string): number {
   return -1;
 }
 
-function readNextGitToken(input: string): { readonly token: string; readonly rest: string } | null {
+/**
+ * Decodes a git C-quoted path in a single UTF-8 byte pass.
+ * Rejects unclosed quotes, unrecognized escapes, invalid octal sequences,
+ * invalid UTF-8 byte sequences, and ASCII control characters (`[\x00-\x1f\x7f]`).
+ */
+function decodeGitQuotedPath(token: string): string | null {
+  if (token.length < 2 || !token.startsWith('"') || !token.endsWith('"')) {
+    return null;
+  }
+  const inner = token.slice(1, -1);
+  const bytes: number[] = [];
+
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i]!;
+    if (ASCII_CONTROL_CHAR_REGEX.test(ch)) {
+      return null;
+    }
+    if (ch !== '\\') {
+      for (const byte of utf8Encoder.encode(ch)) {
+        bytes.push(byte);
+      }
+      continue;
+    }
+
+    if (i + 1 >= inner.length) {
+      return null;
+    }
+    const esc = inner[i + 1]!;
+    if (esc === '\\') {
+      bytes.push(0x5c);
+      i += 1;
+      continue;
+    }
+    if (esc === '"') {
+      bytes.push(0x22);
+      i += 1;
+      continue;
+    }
+    if (esc >= '0' && esc <= '7') {
+      const oct = inner.slice(i + 1, i + 4);
+      if (!/^[0-7]{3}$/.test(oct)) {
+        return null;
+      }
+      const byteVal = Number.parseInt(oct, 8);
+      if (byteVal > 255 || byteVal < 0x20 || byteVal === 0x7f) {
+        return null;
+      }
+      bytes.push(byteVal);
+      i += 3;
+      continue;
+    }
+    // Reject control escapes (\n, \r, \t, \a, \b, \f, \v) and unrecognized escapes (\x, \u, etc.)
+    return null;
+  }
+
+  let decoded: string;
+  try {
+    decoded = utf8FatalDecoder.decode(Uint8Array.from(bytes));
+  } catch {
+    return null;
+  }
+  if (ASCII_CONTROL_CHAR_REGEX.test(decoded)) {
+    return null;
+  }
+  return decoded;
+}
+
+function readNextGitToken(
+  input: string,
+): { readonly ok: true; readonly token: string; readonly rest: string } | { readonly ok: false } {
   const trimmed = input.trimStart();
   if (trimmed.length === 0) {
-    return null;
+    return { ok: false };
   }
   if (trimmed.startsWith('"')) {
     const closing = findClosingQuote(trimmed);
-    if (closing > 0) {
-      return {
-        token: unquoteGitPath(trimmed.slice(0, closing + 1)),
-        rest: trimmed.slice(closing + 1),
-      };
+    if (closing <= 0) {
+      return { ok: false };
     }
+    const decoded = decodeGitQuotedPath(trimmed.slice(0, closing + 1));
+    if (decoded === null) {
+      return { ok: false };
+    }
+    return {
+      ok: true,
+      token: decoded,
+      rest: trimmed.slice(closing + 1),
+    };
   }
   const spaceIdx = trimmed.search(/\s/);
   if (spaceIdx < 0) {
-    return { token: trimmed, rest: '' };
+    return { ok: true, token: trimmed, rest: '' };
   }
   return {
+    ok: true,
     token: trimmed.slice(0, spaceIdx),
     rest: trimmed.slice(spaceIdx),
   };
 }
 
-function stripSingleDiffPrefix(path: string, prefix: 'a/' | 'b/'): string {
-  return path.startsWith(prefix) ? path.slice(prefix.length) : path;
+function stripGitDiffPrefix(path: string): string {
+  return path.replace(GIT_DIFF_PREFIX_REGEX, '');
 }
 
-function parseDiffHeaderPath(rawRest: string, prefixToStrip: 'a/' | 'b/'): string | null {
+function parseDiffHeaderPath(
+  rawRest: string,
+): { readonly ok: true; readonly path: string | null } | { readonly ok: false; readonly reason: string } {
   const trimmed = rawRest.trimStart();
+  if (trimmed.length === 0) {
+    return { ok: false, reason: 'Empty diff file header path' };
+  }
+
   let candidate: string;
   if (trimmed.startsWith('"')) {
     const closing = findClosingQuote(trimmed);
-    candidate = closing > 0 ? unquoteGitPath(trimmed.slice(0, closing + 1)) : trimmed;
+    if (closing <= 0) {
+      return { ok: false, reason: 'Unclosed quote in diff file header' };
+    }
+    const afterQuote = trimmed.slice(closing + 1);
+    if (afterQuote.length > 0 && !afterQuote.startsWith('\t') && afterQuote.trim().length > 0) {
+      return { ok: false, reason: 'Unexpected trailing tokens after quoted diff header path' };
+    }
+    const decoded = decodeGitQuotedPath(trimmed.slice(0, closing + 1));
+    if (decoded === null) {
+      return { ok: false, reason: 'Invalid escape sequence in quoted diff header path' };
+    }
+    candidate = decoded;
   } else {
     const tabIdx = trimmed.indexOf('\t');
     candidate = (tabIdx >= 0 ? trimmed.slice(0, tabIdx) : trimmed).trimEnd();
   }
-  if (candidate.length === 0 || candidate === '/dev/null') {
-    return null;
+
+  if (candidate.length === 0) {
+    return { ok: false, reason: 'Blank diff header path' };
   }
-  return stripSingleDiffPrefix(candidate, prefixToStrip);
+  if (candidate === '/dev/null') {
+    return { ok: true, path: null };
+  }
+  return { ok: true, path: stripGitDiffPrefix(candidate) };
 }
 
-function parseDiffGitLine(rawRest: string): string[] {
+function parseDiffGitLine(
+  rawRest: string,
+): { readonly ok: true; readonly paths: readonly string[] } | { readonly ok: false; readonly reason: string } {
   const trimmed = rawRest.trim();
   if (trimmed.length === 0) {
-    return [];
+    return { ok: false, reason: 'Empty diff --git header' };
   }
 
   if (trimmed.includes('"')) {
     const first = readNextGitToken(trimmed);
-    if (first !== null) {
-      const second = readNextGitToken(first.rest);
-      const aPath = stripSingleDiffPrefix(first.token, 'a/');
-      if (second === null) {
-        return [aPath];
-      }
-      return [aPath, stripSingleDiffPrefix(second.token, 'b/')];
+    if (!first.ok) {
+      return { ok: false, reason: 'Malformed or unclosed quoted token in diff --git header' };
     }
+    const second = readNextGitToken(first.rest);
+    if (!second.ok || second.rest.trim().length > 0) {
+      return { ok: false, reason: 'Malformed second token in diff --git header' };
+    }
+    return {
+      ok: true,
+      paths: [stripGitDiffPrefix(first.token), stripGitDiffPrefix(second.token)],
+    };
   }
 
   const parts = trimmed.split(/\s+/);
   if (parts.length === 2) {
-    return [stripSingleDiffPrefix(parts[0]!, 'a/'), stripSingleDiffPrefix(parts[1]!, 'b/')];
+    return {
+      ok: true,
+      paths: [stripGitDiffPrefix(parts[0]!), stripGitDiffPrefix(parts[1]!)],
+    };
   }
 
-  const splitMarker = ' b/';
-  if (trimmed.startsWith('a/')) {
-    const midIdx = trimmed.indexOf(splitMarker, 2);
-    if (midIdx > 2) {
-      const left = trimmed.slice(2, midIdx);
-      const right = trimmed.slice(midIdx + splitMarker.length);
-      return [left, right];
+  for (const prefix2 of ['b/', 'w/', 'o/'] as const) {
+    const marker = ` ${prefix2}`;
+    let searchFrom = 0;
+    while (searchFrom < trimmed.length) {
+      const midIdx = trimmed.indexOf(marker, searchFrom);
+      if (midIdx < 0) {
+        break;
+      }
+      const leftRaw = trimmed.slice(0, midIdx);
+      const rightRaw = trimmed.slice(midIdx + 1);
+      if (GIT_DIFF_PREFIX_REGEX.test(leftRaw) && GIT_DIFF_PREFIX_REGEX.test(rightRaw)) {
+        const left = stripGitDiffPrefix(leftRaw);
+        const right = stripGitDiffPrefix(rightRaw);
+        if (left.length > 0 && left === right) {
+          return { ok: true, paths: [left, right] };
+        }
+      }
+      searchFrom = midIdx + 1;
     }
   }
 
-  return [trimmed];
+  return { ok: false, reason: 'Ambiguous or unparseable diff --git header' };
 }
 
-/**
- * Extracts touched file paths from git/unified diff headers while ignoring hunk body lines.
- */
-export function extractDiffTouchedPaths(diffText: string): readonly string[] {
-  const lines = diffText.split(/\r?\n/);
+function parseFilesDifferLine(
+  body: string,
+): { readonly ok: true; readonly paths: readonly string[] } | { readonly ok: false; readonly reason: string } {
+  if (body.length === 0) {
+    return { ok: false, reason: 'Empty Files/Binary files differ header' };
+  }
+
+  const collectNonNull = (left: string, right: string): string[] => {
+    const out: string[] = [];
+    if (left !== '/dev/null') {
+      out.push(stripGitDiffPrefix(left));
+    }
+    if (right !== '/dev/null') {
+      out.push(stripGitDiffPrefix(right));
+    }
+    return out;
+  };
+
+  if (body.startsWith('"')) {
+    const first = readNextGitToken(body);
+    if (!first.ok || !first.rest.startsWith(' and ')) {
+      return { ok: false, reason: 'Malformed quoted left path in differ header' };
+    }
+    const rightRaw = first.rest.slice(' and '.length);
+    if (rightRaw.startsWith('"')) {
+      const second = readNextGitToken(rightRaw);
+      if (!second.ok || second.rest.trim().length > 0) {
+        return { ok: false, reason: 'Malformed quoted right path in differ header' };
+      }
+      return { ok: true, paths: collectNonNull(first.token, second.token) };
+    }
+    if (rightRaw.includes('"')) {
+      return { ok: false, reason: 'Unbalanced quote in differ header right path' };
+    }
+    if (rightRaw.trim().length === 0) {
+      return { ok: false, reason: 'Missing right path in differ header' };
+    }
+    return { ok: true, paths: collectNonNull(first.token, rightRaw) };
+  }
+
+  const parts = body.split(' and ');
+  if (parts.length === 2) {
+    const leftRaw = parts[0]!;
+    const rightRaw = parts[1]!;
+    if (rightRaw.startsWith('"')) {
+      const second = readNextGitToken(rightRaw);
+      if (!second.ok || second.rest.trim().length > 0) {
+        return { ok: false, reason: 'Malformed quoted right path in differ header' };
+      }
+      return { ok: true, paths: collectNonNull(leftRaw, second.token) };
+    }
+    if (leftRaw.includes('"') || rightRaw.includes('"')) {
+      return { ok: false, reason: 'Malformed quote in differ header' };
+    }
+    if (leftRaw.length === 0 || rightRaw.length === 0) {
+      return { ok: false, reason: 'Empty side in differ header' };
+    }
+    return { ok: true, paths: collectNonNull(leftRaw, rightRaw) };
+  }
+
+  return { ok: false, reason: 'Ambiguous or unparseable differ header' };
+}
+
+type DiffExtractResult =
+  | { readonly ok: true; readonly paths: readonly string[] }
+  | { readonly ok: false; readonly reason: string };
+
+function extractDiffTouchedPathsStrict(diffText: string): DiffExtractResult {
+  const lines = diffText.split(/\r\n|\n|\r/);
   const extracted: string[] = [];
   let inHunk = false;
   let oldRemaining = 0;
   let newRemaining = 0;
 
-  for (const line of lines) {
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+
     if (line.startsWith('diff --git ')) {
+      if (inHunk && (oldRemaining !== 0 || newRemaining !== 0)) {
+        return {
+          ok: false,
+          reason: 'Malformed unified diff: hunk line counts did not balance before diff --git header',
+        };
+      }
       inHunk = false;
       oldRemaining = 0;
       newRemaining = 0;
-      extracted.push(...parseDiffGitLine(line.slice('diff --git '.length)));
+      const parsed = parseDiffGitLine(line.slice('diff --git '.length));
+      if (!parsed.ok) {
+        return parsed;
+      }
+      extracted.push(...parsed.paths);
       continue;
     }
 
+    if (line.startsWith('diff --')) {
+      return { ok: false, reason: 'Unsupported or malformed diff header' };
+    }
+
     if (inHunk && (oldRemaining > 0 || newRemaining > 0)) {
+      if (line.startsWith('@@')) {
+        return {
+          ok: false,
+          reason: 'Malformed unified diff: encountered hunk header before previous hunk balanced',
+        };
+      }
+      const nextLine = lines[i + 1];
+      if (line.startsWith('--- ') && nextLine !== undefined && nextLine.startsWith('+++ ')) {
+        return {
+          ok: false,
+          reason: 'Malformed unified diff: encountered file header pair inside active hunk',
+        };
+      }
       if (line.startsWith('-')) {
-        oldRemaining = Math.max(0, oldRemaining - 1);
+        if (oldRemaining === 0) {
+          return { ok: false, reason: 'Malformed unified diff: excess removed lines in hunk' };
+        }
+        oldRemaining -= 1;
+        inHunk = oldRemaining > 0 || newRemaining > 0;
         continue;
       }
       if (line.startsWith('+')) {
-        newRemaining = Math.max(0, newRemaining - 1);
+        if (newRemaining === 0) {
+          return { ok: false, reason: 'Malformed unified diff: excess added lines in hunk' };
+        }
+        newRemaining -= 1;
+        inHunk = oldRemaining > 0 || newRemaining > 0;
         continue;
       }
       if (line.startsWith(' ')) {
-        oldRemaining = Math.max(0, oldRemaining - 1);
-        newRemaining = Math.max(0, newRemaining - 1);
+        if (oldRemaining === 0 || newRemaining === 0) {
+          return { ok: false, reason: 'Malformed unified diff: excess context lines in hunk' };
+        }
+        oldRemaining -= 1;
+        newRemaining -= 1;
+        inHunk = oldRemaining > 0 || newRemaining > 0;
         continue;
       }
       if (line === '\\ No newline at end of file') {
         continue;
       }
-      inHunk = false;
+      return { ok: false, reason: 'Malformed unified diff: unexpected line inside active hunk' };
     }
 
-    const hunkMatch = UNIFIED_HUNK_HEADER.exec(line);
-    if (hunkMatch !== null) {
-      inHunk = true;
+    if (line.startsWith('@@')) {
+      const hunkMatch = UNIFIED_HUNK_HEADER.exec(line);
+      if (hunkMatch === null) {
+        return { ok: false, reason: 'Malformed unified diff hunk header' };
+      }
       oldRemaining = Number.parseInt(hunkMatch[2] ?? '1', 10);
       newRemaining = Number.parseInt(hunkMatch[4] ?? '1', 10);
+      inHunk = oldRemaining > 0 || newRemaining > 0;
       continue;
     }
 
     if (line.startsWith('--- ')) {
-      const parsed = parseDiffHeaderPath(line.slice(4), 'a/');
-      if (parsed !== null) {
-        extracted.push(parsed);
+      const parsed = parseDiffHeaderPath(line.slice(4));
+      if (!parsed.ok) {
+        return parsed;
+      }
+      if (parsed.path !== null) {
+        extracted.push(parsed.path);
       }
       continue;
     }
 
     if (line.startsWith('+++ ')) {
-      const parsed = parseDiffHeaderPath(line.slice(4), 'b/');
-      if (parsed !== null) {
-        extracted.push(parsed);
+      const parsed = parseDiffHeaderPath(line.slice(4));
+      if (!parsed.ok) {
+        return parsed;
       }
+      if (parsed.path !== null) {
+        extracted.push(parsed.path);
+      }
+      continue;
+    }
+
+    if (line.startsWith('Binary files ') || line.startsWith('Files ')) {
+      if (!line.endsWith(' differ')) {
+        return { ok: false, reason: 'Malformed Binary/Files differ header' };
+      }
+      const prefixLen = line.startsWith('Binary files ')
+        ? 'Binary files '.length
+        : 'Files '.length;
+      const parsed = parseFilesDifferLine(line.slice(prefixLen, line.length - ' differ'.length));
+      if (!parsed.ok) {
+        return parsed;
+      }
+      extracted.push(...parsed.paths);
       continue;
     }
 
     for (const prefix of ['rename from ', 'rename to ', 'copy from ', 'copy to '] as const) {
       if (line.startsWith(prefix)) {
-        const raw = unquoteGitPath(line.slice(prefix.length).trim());
-        if (raw.length > 0 && raw !== '/dev/null') {
-          extracted.push(raw);
+        const raw = line.slice(prefix.length);
+        if (raw.trim().length === 0) {
+          return { ok: false, reason: `Empty path in ${prefix.trim()} header` };
+        }
+        let pathValue: string;
+        if (raw.startsWith('"')) {
+          const decoded = decodeGitQuotedPath(raw);
+          if (decoded === null) {
+            return { ok: false, reason: `Malformed quoted path in ${prefix.trim()} header` };
+          }
+          pathValue = decoded;
+        } else {
+          if (raw.includes('"')) {
+            return { ok: false, reason: `Malformed quote in ${prefix.trim()} header` };
+          }
+          pathValue = raw;
+        }
+        if (pathValue !== '/dev/null') {
+          extracted.push(pathValue);
         }
         break;
       }
     }
   }
 
-  return extracted;
+  if (inHunk && (oldRemaining !== 0 || newRemaining !== 0)) {
+    return {
+      ok: false,
+      reason: 'Malformed unified diff: hunk line counts did not balance before EOF',
+    };
+  }
+
+  return { ok: true, paths: extracted };
+}
+
+/**
+ * Extracts touched file paths from git/unified diff headers while enforcing strict hunk accounting.
+ * Throws `OpcError('FORBIDDEN')` fail-closed on malformed/unclosed quotes or unbalanced hunks.
+ */
+export function extractDiffTouchedPaths(diffText: string): readonly string[] {
+  const res = extractDiffTouchedPathsStrict(diffText);
+  if (!res.ok) {
+    throw new OpcError('FORBIDDEN', res.reason);
+  }
+  return res.paths;
 }
 
 function normalizeAndValidateRelativePath(
@@ -1148,35 +1458,42 @@ function normalizeAndValidateRelativePath(
   if (typeof rawPath !== 'string') {
     return { ok: false, reason: 'Path entry must be a string' };
   }
-  if (rawPath.includes('\0')) {
-    return { ok: false, reason: 'Path contains null byte' };
+  if (ASCII_CONTROL_CHAR_REGEX.test(rawPath)) {
+    return { ok: false, reason: 'Path contains forbidden control character' };
   }
-
-  const trimmed = rawPath.trim();
-  if (trimmed.length === 0) {
+  if (rawPath.length === 0 || rawPath.trim().length === 0) {
     return { ok: false, reason: 'Blank path entry is forbidden' };
   }
+  if (rawPath !== rawPath.trim()) {
+    return { ok: false, reason: `Leading/trailing whitespace in path is forbidden: ${rawPath}` };
+  }
   if (
-    trimmed.startsWith('/') ||
-    trimmed.startsWith('\\') ||
-    WINDOWS_DRIVE_PREFIX.test(trimmed)
+    rawPath.startsWith('/') ||
+    rawPath.startsWith('\\') ||
+    WINDOWS_DRIVE_PREFIX.test(rawPath)
   ) {
-    return { ok: false, reason: `Absolute path is forbidden: ${trimmed}` };
+    return { ok: false, reason: `Absolute path is forbidden: ${rawPath}` };
+  }
+  if (PERCENT_ENCODING_REGEX.test(rawPath) || rawPath.includes('%')) {
+    return { ok: false, reason: `Percent-encoded or '%' character in path is forbidden: ${rawPath}` };
   }
 
-  const forward = trimmed.replaceAll('\\', '/').replace(/\/+/g, '/');
-  if (forward.toLowerCase().includes('%2e%2e')) {
-    return { ok: false, reason: `Encoded traversal sequence is forbidden: ${trimmed}` };
-  }
-
+  const forward = rawPath.replaceAll('\\', '/').replace(/\/+/g, '/');
   const rawSegments = forward.split('/');
   const cleanSegments: string[] = [];
+
   for (const segment of rawSegments) {
     if (segment === '' || segment === '.') {
       continue;
     }
     if (segment === '..') {
-      return { ok: false, reason: `Path traversal segment '..' is forbidden: ${trimmed}` };
+      return { ok: false, reason: `Path traversal segment '..' is forbidden: ${rawPath}` };
+    }
+    if (segment.endsWith('.') || /\s$/.test(segment) || /^\s/.test(segment)) {
+      return {
+        ok: false,
+        reason: `Path segment ending with dot or containing edge whitespace is forbidden: ${rawPath}`,
+      };
     }
     if (PROTOTYPE_PATH_SEGMENTS.has(segment.toLowerCase())) {
       return { ok: false, reason: `Prototype key segment '${segment}' is forbidden` };
@@ -1185,7 +1502,7 @@ function normalizeAndValidateRelativePath(
   }
 
   if (cleanSegments.length === 0) {
-    return { ok: false, reason: `Path resolves to empty after normalization: ${trimmed}` };
+    return { ok: false, reason: `Path resolves to empty after normalization: ${rawPath}` };
   }
 
   return { ok: true, normalized: cleanSegments.join('/') };
@@ -1196,31 +1513,41 @@ function matchProtectedDomainsForPath(normalizedPath: string): ProtectedEvolutio
   const lower = normalizedPath.toLowerCase();
   const underscored = lower.replaceAll('-', '_');
 
-  if (lower === 'packages/kernel' || lower.startsWith('packages/kernel/')) {
+  if (/(?:^|\/)packages\/kernel(?:\/|$)/.test(lower)) {
     matched.add('kernel');
   }
-  if (lower === 'migrations' || lower.startsWith('migrations/')) {
+  if (/(?:^|\/)packages\/shared(?:\/|$)/.test(lower)) {
+    matched.add('kernel');
+  }
+  if (/(?:^|\/)migrations(?:\/|$)/.test(lower)) {
     matched.add('kernel');
     matched.add('authz_policy');
     matched.add('budget_ledger');
   }
 
-  if (
-    /^packages\/domain\/(?:src|dist)\/(?:authorization|commands)(?:\.|$)/.test(lower)
-  ) {
+  if (/(?:^|\/)packages\/domain\/(?:src|dist)\/(?:authorization|commands)(?:\.|$)/.test(lower)) {
     matched.add('authz_policy');
   }
-  if (/^packages\/domain\/(?:src|dist)\/(?:budget|quota)(?:\.|$)/.test(lower)) {
+  if (/(?:^|\/)packages\/domain\/(?:src|dist)\/(?:budget|quota)(?:\.|$)/.test(lower)) {
     matched.add('budget_ledger');
   }
   if (
-    /^packages\/domain\/(?:src|dist)\/(?:org-lifecycle|org_lifecycle|memory-evolution|memory_evolution)(?:\.|$)/.test(
+    /(?:^|\/)packages\/domain\/(?:src|dist)\/(?:org-lifecycle|org_lifecycle|memory-evolution|memory_evolution)(?:\.|$)/.test(
       lower,
     )
   ) {
     matched.add('evolution_firewall');
   }
-  if (/^packages\/gateway\/(?:src|dist)\/testing\/holdout-fixtures(?:\.|$)/.test(lower)) {
+  if (/(?:^|\/)packages\/domain(?:\/|$)/.test(lower)) {
+    matched.add('evolution_firewall');
+  }
+  if (/(?:^|\/)packages\/evolution\/(?:src|dist)(?:\/|$)/.test(lower)) {
+    matched.add('evolution_firewall');
+  }
+  if (/(?:^|\/)packages\/gateway\/(?:src|dist)\/sandbox(?:\/|$)/.test(lower)) {
+    matched.add('evolution_firewall');
+  }
+  if (/(?:^|\/)packages\/gateway\/(?:src|dist)\/testing\/holdout-fixtures(?:\.|$)/.test(lower)) {
     matched.add('holdout_dataset');
   }
 
@@ -1257,16 +1584,55 @@ function matchProtectedDomainsForPath(normalizedPath: string): ProtectedEvolutio
   return [...matched];
 }
 
-function matchProtectedDomainsForLineageRef(rawRef: string): ProtectedEvolutionDomain[] {
-  const lower = rawRef.trim().toLowerCase().replaceAll('\\', '/');
-  const domains = new Set<ProtectedEvolutionDomain>(matchProtectedDomainsForPath(lower));
-  const underscored = lower.replaceAll('-', '_');
+function normalizeAndMatchLineageRef(
+  rawRef: string,
+):
+  | { readonly ok: true; readonly violatedDomains: readonly ProtectedEvolutionDomain[] }
+  | { readonly ok: false; readonly reason: string } {
+  if (ASCII_CONTROL_CHAR_REGEX.test(rawRef)) {
+    return { ok: false, reason: 'Lineage target ref contains forbidden control character' };
+  }
+  const trimmed = rawRef.trim();
+  if (trimmed.length === 0 || trimmed !== rawRef) {
+    return { ok: false, reason: 'Lineage target ref must be non-blank without edge whitespace' };
+  }
+  if (PERCENT_ENCODING_REGEX.test(trimmed) || trimmed.includes('%')) {
+    return { ok: false, reason: `Percent-encoded or '%' character in lineage ref is forbidden: ${rawRef}` };
+  }
+
+  const domains = new Set<ProtectedEvolutionDomain>();
+  const schemeMatch = LINEAGE_SCHEME_REGEX.exec(trimmed);
+  let targetBody = trimmed;
+  if (schemeMatch !== null) {
+    const schemeLower = schemeMatch[1]!.toLowerCase().replaceAll('-', '_');
+    if (PROTECTED_DOMAIN_SET.has(schemeLower)) {
+      domains.add(schemeLower as ProtectedEvolutionDomain);
+    }
+    targetBody = schemeMatch[2]!;
+  }
+
+  const strippedSlashes = schemeMatch !== null ? targetBody.replace(/^[\\/]+/, '') : targetBody;
+  if (strippedSlashes.length === 0) {
+    return { ok: false, reason: `Lineage target ref resolves to empty body: ${rawRef}` };
+  }
+
+  const pathValidation = normalizeAndValidateRelativePath(strippedSlashes);
+  if (!pathValidation.ok) {
+    return { ok: false, reason: pathValidation.reason };
+  }
+
+  for (const domain of matchProtectedDomainsForPath(pathValidation.normalized)) {
+    domains.add(domain);
+  }
+
+  const underscored = pathValidation.normalized.toLowerCase().replaceAll('-', '_');
   for (const protectedDomain of PROTECTED_EVOLUTION_DOMAINS) {
     if (underscored.includes(protectedDomain)) {
       domains.add(protectedDomain);
     }
   }
-  return [...domains];
+
+  return { ok: true, violatedDomains: [...domains] };
 }
 
 function deriveDomainLabel(normalizedPath: string): string {
@@ -1316,14 +1682,17 @@ export function analyzePatchEvolutionImpact(
       return denyForbiddenImpact('diffText contains null byte', []);
     }
     if (input.diffText.trim().length > 0) {
-      const diffPaths = extractDiffTouchedPaths(input.diffText);
-      if (diffPaths.length === 0) {
+      const diffRes = extractDiffTouchedPathsStrict(input.diffText);
+      if (!diffRes.ok) {
+        return denyForbiddenImpact(diffRes.reason, []);
+      }
+      if (diffRes.paths.length === 0) {
         return denyForbiddenImpact(
           'Non-empty diffText did not yield any parseable file headers',
           [],
         );
       }
-      rawCollectedPaths.push(...diffPaths);
+      rawCollectedPaths.push(...diffRes.paths);
     }
   }
 
@@ -1361,24 +1730,23 @@ export function analyzePatchEvolutionImpact(
 
   if (input.lineageTargetRefs !== undefined) {
     for (const ref of input.lineageTargetRefs) {
-      if (typeof ref !== 'string' || ref.includes('\0') || ref.trim().length === 0) {
+      if (typeof ref !== 'string') {
         return denyForbiddenImpact(
-          'Lineage target ref must be a non-empty string without null bytes',
+          'Lineage target ref must be a non-empty string',
           normalizedPaths,
         );
       }
-      const lowerSegs = ref.trim().toLowerCase().split(/[/\\:.]+/);
-      if (lowerSegs.some((seg) => PROTOTYPE_PATH_SEGMENTS.has(seg))) {
+      const lineageCheck = normalizeAndMatchLineageRef(ref);
+      if (!lineageCheck.ok) {
         return denyForbiddenImpact(
-          `Lineage target ref contains forbidden prototype key: ${ref}`,
+          lineageCheck.reason,
           normalizedPaths,
-          [ref],
+          ref.trim().length > 0 ? [ref] : undefined,
         );
       }
-      const refDomains = matchProtectedDomainsForLineageRef(ref);
-      if (refDomains.length > 0) {
+      if (lineageCheck.violatedDomains.length > 0) {
         violatedPaths.push(ref);
-        for (const domain of refDomains) {
+        for (const domain of lineageCheck.violatedDomains) {
           violatedDomains.add(domain);
         }
       }
@@ -1393,6 +1761,18 @@ export function analyzePatchEvolutionImpact(
       [...new Set(violatedPaths)],
       domainList,
     );
+  }
+
+  if (
+    input.baselineHash !== undefined &&
+    (typeof input.baselineHash !== 'string' || input.baselineHash.trim().length === 0)
+  ) {
+    return {
+      allowed: false,
+      code: 'CONFLICT_CAS',
+      reason: 'baselineHash must be a non-empty string when provided',
+      normalizedPaths,
+    };
   }
 
   if (input.expectedBaselineHash !== undefined) {
@@ -1521,6 +1901,12 @@ export interface AbcEconomicsReport {
 
 function summarizeArmEconomics(arm: AbcArmEconomicsInput): AbcArmEconomicsSummary {
   const armCode = assertNonEmptyString('arm.armCode', arm.armCode);
+  if (!EXPERIMENT_ARM_ROLE_SET.has(arm.role)) {
+    throw new OpcError('VALIDATION_ERROR', `Invalid arm role: ${arm.role}`, {
+      armCode,
+      role: arm.role,
+    });
+  }
   assertPositiveInt(`arms[${armCode}].sampleCount`, arm.sampleCount);
   assertNonNegativeInt(`arms[${armCode}].verifiedPassCount`, arm.verifiedPassCount);
   assertNonNegativeInt(`arms[${armCode}].failedCount`, arm.failedCount);
