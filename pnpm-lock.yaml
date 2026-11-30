@@ -29,6 +29,9 @@ importers:
       '@opc/kernel':
         specifier: workspace:*
         version: link:../../packages/kernel
+      '@opc/org':
+        specifier: workspace:*
+        version: link:../../packages/org
       '@opc/shared':
         specifier: workspace:*
         version: link:../../packages/shared
@@ -79,6 +82,9 @@ importers:
       '@opc/kernel':
         specifier: workspace:*
         version: link:../../packages/kernel
+      '@opc/org':
+        specifier: workspace:*
+        version: link:../../packages/org
       '@opc/shared':
         specifier: workspace:*
         version: link:../../packages/shared

@@ -18,6 +18,7 @@
   "dependencies": {
     "@opc/domain": "workspace:*",
     "@opc/kernel": "workspace:*",
+    "@opc/org": "workspace:*",
     "@opc/shared": "workspace:*",
     "pg": "^8.15.6"
   },

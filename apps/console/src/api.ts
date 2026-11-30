@@ -9,12 +9,14 @@ export interface ApiErrorBody {
 export class OpcApiError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly details?: unknown;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, details?: unknown) {
     super(message);
     this.name = 'OpcApiError';
     this.status = status;
     this.code = code;
+    this.details = details;
   }
 }
 
@@ -88,6 +90,7 @@ export interface TaskStepDto {
 export interface TaskDto {
   readonly taskId: string;
   readonly companyId: string;
+  readonly orgId: string | null;
   readonly createdByPrincipalId: string;
   readonly title: string;
   readonly goal: string;
@@ -159,6 +162,193 @@ export interface OutboxEventDto {
   readonly createdAtIso: string;
 }
 
+// --- Phase 2 M2 DTOs ---
+
+export interface OrgTreeNodeDto {
+  readonly id: string;
+  readonly companyId: string;
+  readonly parentOrgId: string | null;
+  readonly name: string;
+  readonly status: 'ACTIVE' | 'SUSPENDED' | 'RETIRED';
+  readonly version: number;
+  readonly ownerPrincipalId: string | null;
+  readonly mandate: string;
+  readonly policyRef: string | null;
+  readonly budgetEnvelopeId: string | null;
+  readonly depth: number;
+  readonly createdAtIso: string;
+  readonly updatedAtIso: string;
+}
+
+export interface OrgTreeSnapshotDto {
+  readonly companyId: string;
+  readonly rootOrgId: string;
+  readonly nodes: readonly OrgTreeNodeDto[];
+}
+
+export interface ServiceContractDto {
+  readonly serviceContractId: string;
+  readonly companyId: string;
+  readonly orgId: string;
+  readonly capabilityRef: string;
+  readonly version: number;
+  readonly inputSchema: Record<string, unknown>;
+  readonly outputSchema: Record<string, unknown>;
+  readonly requiredGrants: readonly string[];
+  readonly dataReturnScope: readonly string[];
+  readonly costModel: Record<string, unknown>;
+  readonly acceptanceRef: string | null;
+  readonly maintenanceOwnerId: string | null;
+  readonly status: 'ACTIVE' | 'DEPRECATED' | 'RETIRED';
+  readonly createdAtIso: string;
+  readonly updatedAtIso: string;
+}
+
+export interface OrgRouteRecordDto {
+  readonly orgRouteId: string;
+  readonly companyId: string;
+  readonly taskId: string;
+  readonly routeVersion: number;
+  readonly sourceOrgId: string;
+  readonly sourcePrincipalId: string;
+  readonly targetOrgId: string | null;
+  readonly serviceContractId: string | null;
+  readonly lcaOrgId: string | null;
+  readonly returnToOrgId: string;
+  readonly returnToPrincipalId: string;
+  readonly hops: readonly string[];
+  readonly dataReturnScope: readonly string[];
+  readonly purpose: string;
+  readonly hopCount: number;
+  readonly maxHops: number;
+  readonly depth: number;
+  readonly maxDepth: number;
+  readonly directCallUsed: boolean;
+  readonly status: 'ROUTED' | 'RECOMPUTED' | 'BLOCKED' | 'RELEASED';
+  readonly createdAtIso: string;
+}
+
+export interface MailboxMessageDto {
+  readonly messageId: string;
+  readonly receiptId: string;
+  readonly companyId: string;
+  readonly senderId: string;
+  readonly recipientId: string;
+  readonly taskId: string | null;
+  readonly messageType: string;
+  readonly correlationId: string | null;
+  readonly routeRef: string | null;
+  readonly routeVersion: number;
+  readonly scopeRef: string | null;
+  readonly payloadRef: string | null;
+  readonly payload: Record<string, unknown>;
+  readonly state: 'PENDING' | 'ACKNOWLEDGED' | 'PROCESSED' | 'REJECTED' | 'EXPIRED';
+  readonly resultRef: string | null;
+  readonly version: number;
+  readonly isExpired: boolean;
+  readonly createdAtIso: string;
+  readonly expiresAtIso: string;
+  readonly acknowledgedAtIso: string | null;
+  readonly completedAtIso: string | null;
+}
+
+export interface HandoffRecordDto {
+  readonly handoffId: string;
+  readonly companyId: string;
+  readonly taskId: string;
+  readonly oldOwnerId: string;
+  readonly newOwnerId: string;
+  readonly taskVersion: number;
+  readonly planRef: string | null;
+  readonly packageRef: string;
+  readonly packageHash: string;
+  readonly acceptanceRef: string | null;
+  readonly state: 'PROPOSED' | 'ACCEPTED' | 'TRANSFERRED' | 'REJECTED' | 'EXPIRED';
+  readonly version: number;
+  readonly isExpired: boolean;
+  readonly createdAtIso: string;
+  readonly expiresAtIso: string;
+  readonly updatedAtIso: string;
+}
+
+export interface AgentBlueprintDto {
+  readonly blueprintId: string;
+  readonly companyId: string;
+  readonly blueprintKey: string;
+  readonly versionNum: number;
+  readonly homeOrgId: string;
+  readonly roleRef: string;
+  readonly missionRef: string;
+  readonly spec: {
+    readonly gapRationale: string;
+    readonly requestedGrants: readonly string[];
+    readonly allowedOperations: readonly string[];
+    readonly trialBudgetCapMicroUsd: string | null;
+  };
+  readonly touchedDomains: readonly string[];
+  readonly touchesProtectedFlag: boolean;
+  readonly state: 'DRAFT' | 'REVIEWING' | 'APPROVED' | 'REJECTED' | 'DEPRECATED';
+  readonly stateVersion: number;
+  readonly authorPrincipalId: string;
+  readonly reviewerPrincipalId: string | null;
+  readonly reviewNotes: string | null;
+  readonly createdAtIso: string;
+  readonly updatedAtIso: string;
+}
+
+export interface AgentManifestDto {
+  readonly manifestId: string;
+  readonly blueprintId: string;
+  readonly companyId: string;
+  readonly manifestKey: string;
+  readonly versionNum: number;
+  readonly contentHash: string;
+  readonly allowedOperations: readonly string[];
+  readonly requiredGrants: readonly string[];
+  readonly trialBudgetCapMicroUsd: string;
+  readonly state:
+    | 'COMPILED'
+    | 'EVALUATING'
+    | 'TRIAL'
+    | 'ACTIVE'
+    | 'DEPRECATED'
+    | 'RETIRED'
+    | 'REJECTED'
+    | 'REVOKED';
+  readonly stateVersion: number;
+  readonly authorPrincipalId: string;
+  readonly compilerPrincipalId: string;
+  readonly evaluatorPrincipalId: string | null;
+  readonly evaluationRubricRef: string | null;
+  readonly releaseApproverPrincipalId: string | null;
+  readonly revokerPrincipalId: string | null;
+  readonly createdAtIso: string;
+  readonly updatedAtIso: string;
+}
+
+export const RETIREMENT_BLOCKER_CATEGORIES = [
+  'activeConsumers',
+  'unresolvedEffects',
+  'openObligations',
+  'unreleasedResources',
+  'unsettledCosts',
+  'untransferredResponsibilities',
+  'unknownDependencies',
+] as const;
+
+export type RetirementBlockerCategory = (typeof RETIREMENT_BLOCKER_CATEGORIES)[number];
+
+export interface AgentRetirementReadinessDto {
+  readonly companyId: string;
+  readonly agentPrincipalId: string;
+  readonly agentLifecycle: 'CREATED' | 'ACTIVE' | 'SUSPENDED' | 'QUARANTINED' | 'RETIRED';
+  readonly active: boolean;
+  readonly ready: boolean;
+  readonly blockingCategories: readonly RetirementBlockerCategory[];
+  readonly totalBlockers: number;
+  readonly counts: Readonly<Record<RetirementBlockerCategory, number>>;
+}
+
 const MICRO_USD_PER_USD = 1_000_000n;
 
 /**
@@ -187,6 +377,7 @@ export function newIdempotencyKey(): string {
 async function throwApiError(response: Response, fallbackMessage: string): Promise<never> {
   let code = `HTTP_${response.status}`;
   let message = response.statusText || fallbackMessage;
+  let details: unknown;
   try {
     const parsed = (await response.json()) as ApiErrorBody;
     if (parsed.error?.code !== undefined) {
@@ -195,10 +386,13 @@ async function throwApiError(response: Response, fallbackMessage: string): Promi
     if (parsed.error?.message !== undefined) {
       message = parsed.error.message;
     }
+    if (parsed.error?.details !== undefined) {
+      details = parsed.error.details;
+    }
   } catch {
     // keep fallback status text
   }
-  throw new OpcApiError(response.status, code, message);
+  throw new OpcApiError(response.status, code, message, details);
 }
 
 async function requestJson<T>(
@@ -417,6 +611,453 @@ export async function verifyStepApi(
     body: JSON.stringify({
       verdict,
       evidenceRef,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+// --- Phase 2 M2 API Helpers ---
+
+export async function fetchOrgTree(
+  token: string,
+  signal?: AbortSignal,
+): Promise<OrgTreeSnapshotDto> {
+  return await requestJson<OrgTreeSnapshotDto>('/api/org/tree', token, {
+    method: 'GET',
+    ...(signal !== undefined ? { signal } : {}),
+  });
+}
+
+export async function installOrgBlueprintApi(token: string): Promise<void> {
+  await requestJson('/api/org/blueprint/install', token, {
+    method: 'POST',
+    body: JSON.stringify({ idempotencyKey: newIdempotencyKey() }),
+  });
+}
+
+export async function createOrgNodeApi(
+  token: string,
+  input: {
+    readonly parentOrgId: string;
+    readonly name: string;
+    readonly mandate?: string;
+  },
+): Promise<void> {
+  await requestJson('/api/org/nodes', token, {
+    method: 'POST',
+    body: JSON.stringify({
+      parentOrgId: input.parentOrgId,
+      name: input.name,
+      ...(input.mandate !== undefined && input.mandate.trim().length > 0
+        ? { mandate: input.mandate.trim() }
+        : {}),
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function reparentOrgNodeApi(
+  token: string,
+  targetOrgId: string,
+  newParentOrgId: string,
+  expectedVersion: number,
+): Promise<void> {
+  await requestJson(`/api/org/nodes/${encodeURIComponent(targetOrgId)}/reparent`, token, {
+    method: 'POST',
+    body: JSON.stringify({
+      newParentOrgId,
+      expectedVersion,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function fetchServiceContracts(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly ServiceContractDto[]> {
+  const data = await requestJson<{ readonly services: readonly ServiceContractDto[] }>(
+    '/api/org/services',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.services;
+}
+
+export async function registerServiceContractApi(
+  token: string,
+  input: {
+    readonly orgId: string;
+    readonly capabilityRef: string;
+    readonly version: number;
+    readonly requiredGrants: readonly string[];
+    readonly dataReturnScope: readonly string[];
+  },
+): Promise<void> {
+  await requestJson('/api/org/services', token, {
+    method: 'POST',
+    body: JSON.stringify({
+      orgId: input.orgId,
+      capabilityRef: input.capabilityRef,
+      version: input.version,
+      requiredGrants: input.requiredGrants,
+      dataReturnScope: input.dataReturnScope,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function fetchOrgRoutes(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly OrgRouteRecordDto[]> {
+  const data = await requestJson<{ readonly routes: readonly OrgRouteRecordDto[] }>(
+    '/api/org/routes',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.routes;
+}
+
+export async function routeOrgRequestApi(
+  token: string,
+  input: {
+    readonly taskId: string;
+    readonly sourceOrgId: string;
+    readonly capabilityRef: string;
+    readonly purpose: string;
+    readonly returnToOrgId: string;
+    readonly dataReturnScope: readonly string[];
+  },
+): Promise<void> {
+  await requestJson('/api/org/route', token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function recomputeOrgRouteApi(token: string, orgRouteId: string): Promise<void> {
+  await requestJson(`/api/org/routes/${encodeURIComponent(orgRouteId)}/recompute`, token, {
+    method: 'POST',
+    body: JSON.stringify({ idempotencyKey: newIdempotencyKey() }),
+  });
+}
+
+export async function fetchMailboxMessages(
+  token: string,
+  includeExpired = false,
+  signal?: AbortSignal,
+): Promise<readonly MailboxMessageDto[]> {
+  const params = new URLSearchParams();
+  if (includeExpired) {
+    params.set('includeExpired', '1');
+  }
+  const suffix = params.toString();
+  const data = await requestJson<{ readonly messages: readonly MailboxMessageDto[] }>(
+    `/api/mailbox${suffix.length > 0 ? `?${suffix}` : ''}`,
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.messages;
+}
+
+export async function ackMailboxMessageApi(
+  token: string,
+  receiptId: string,
+  expectedVersion?: number,
+): Promise<void> {
+  await requestJson(`/api/mailbox/${encodeURIComponent(receiptId)}/ack`, token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function processMailboxMessageApi(
+  token: string,
+  receiptId: string,
+  decision: 'PROCESSED' | 'REJECTED',
+  resultRef: string,
+  expectedVersion?: number,
+): Promise<void> {
+  await requestJson(`/api/mailbox/${encodeURIComponent(receiptId)}/process`, token, {
+    method: 'POST',
+    body: JSON.stringify({
+      decision,
+      resultRef,
+      ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function fetchHandoffs(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly HandoffRecordDto[]> {
+  const data = await requestJson<{ readonly handoffs: readonly HandoffRecordDto[] }>(
+    '/api/handoffs',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.handoffs;
+}
+
+export async function acceptHandoffApi(
+  token: string,
+  handoffId: string,
+  acceptanceRef: string,
+): Promise<void> {
+  await requestJson(`/api/handoffs/${encodeURIComponent(handoffId)}/accept`, token, {
+    method: 'POST',
+    body: JSON.stringify({
+      acceptanceRef,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function commitHandoffApi(token: string, handoffId: string): Promise<void> {
+  await requestJson(`/api/handoffs/${encodeURIComponent(handoffId)}/commit`, token, {
+    method: 'POST',
+    body: JSON.stringify({ idempotencyKey: newIdempotencyKey() }),
+  });
+}
+
+export async function rejectHandoffApi(
+  token: string,
+  handoffId: string,
+  reason?: string,
+): Promise<void> {
+  await requestJson(`/api/handoffs/${encodeURIComponent(handoffId)}/reject`, token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...(reason !== undefined && reason.trim().length > 0 ? { reason: reason.trim() } : {}),
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function fetchBlueprints(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly AgentBlueprintDto[]> {
+  const data = await requestJson<{ readonly blueprints: readonly AgentBlueprintDto[] }>(
+    '/api/hr/blueprints',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.blueprints;
+}
+
+export async function proposeBlueprintApi(
+  token: string,
+  input: {
+    readonly blueprintKey: string;
+    readonly homeOrgId: string;
+    readonly roleRef: string;
+    readonly missionRef: string;
+    readonly gapRationale: string;
+    readonly costComparison: string;
+    readonly requestedGrants: readonly string[];
+    readonly allowedOperations: readonly string[];
+    readonly touchedDomains: readonly string[];
+    readonly trialBudgetCapMicroUsd?: string;
+  },
+): Promise<void> {
+  await requestJson('/api/hr/blueprints', token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function reviewBlueprintApi(
+  token: string,
+  blueprintId: string,
+  decision: 'APPROVE' | 'REJECT',
+  expectedStateVersion: number,
+  notes?: string,
+): Promise<void> {
+  await requestJson(`/api/hr/blueprints/${encodeURIComponent(blueprintId)}/review`, token, {
+    method: 'POST',
+    body: JSON.stringify({
+      decision,
+      expectedStateVersion,
+      ...(notes !== undefined && notes.trim().length > 0 ? { notes: notes.trim() } : {}),
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function compileManifestApi(token: string, blueprintId: string): Promise<void> {
+  await requestJson(`/api/hr/blueprints/${encodeURIComponent(blueprintId)}/compile`, token, {
+    method: 'POST',
+    body: JSON.stringify({ idempotencyKey: newIdempotencyKey() }),
+  });
+}
+
+export async function fetchManifests(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly AgentManifestDto[]> {
+  const data = await requestJson<{ readonly manifests: readonly AgentManifestDto[] }>(
+    '/api/hr/manifests',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.manifests;
+}
+
+export async function evaluateManifestApi(
+  token: string,
+  manifestId: string,
+  decision: 'PASS_TO_TRIAL' | 'REJECT',
+  expectedStateVersion: number,
+  rubricRef: string,
+): Promise<void> {
+  await requestJson(`/api/hr/manifests/${encodeURIComponent(manifestId)}/evaluate`, token, {
+    method: 'POST',
+    body: JSON.stringify({
+      decision,
+      expectedStateVersion,
+      rubricRef,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function startManifestTrialApi(
+  token: string,
+  manifestId: string,
+  agentName: string,
+): Promise<void> {
+  await requestJson(`/api/hr/manifests/${encodeURIComponent(manifestId)}/trial`, token, {
+    method: 'POST',
+    body: JSON.stringify({
+      agentName,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function activateManifestApi(
+  token: string,
+  manifestId: string,
+  expectedStateVersion: number,
+): Promise<void> {
+  await requestJson(`/api/hr/manifests/${encodeURIComponent(manifestId)}/activate`, token, {
+    method: 'POST',
+    body: JSON.stringify({
+      expectedStateVersion,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function deprecateManifestApi(
+  token: string,
+  manifestId: string,
+  expectedStateVersion: number,
+): Promise<void> {
+  await requestJson(`/api/hr/manifests/${encodeURIComponent(manifestId)}/deprecate`, token, {
+    method: 'POST',
+    body: JSON.stringify({
+      expectedStateVersion,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function retireManifestApi(
+  token: string,
+  manifestId: string,
+  expectedStateVersion: number,
+): Promise<void> {
+  await requestJson(`/api/hr/manifests/${encodeURIComponent(manifestId)}/retire`, token, {
+    method: 'POST',
+    body: JSON.stringify({
+      expectedStateVersion,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function revokeManifestApi(
+  token: string,
+  manifestId: string,
+  expectedStateVersion: number,
+  reason?: string,
+): Promise<void> {
+  await requestJson(`/api/hr/manifests/${encodeURIComponent(manifestId)}/revoke`, token, {
+    method: 'POST',
+    body: JSON.stringify({
+      expectedStateVersion,
+      ...(reason !== undefined && reason.trim().length > 0 ? { reason: reason.trim() } : {}),
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function fetchRetirementReadiness(
+  token: string,
+  agentPrincipalId: string,
+  unknownDependencies = 0,
+  signal?: AbortSignal,
+): Promise<AgentRetirementReadinessDto> {
+  const params = new URLSearchParams();
+  if (unknownDependencies > 0) {
+    params.set('unknownDependencies', String(unknownDependencies));
+  }
+  const suffix = params.toString();
+  return await requestJson<AgentRetirementReadinessDto>(
+    `/api/hr/agents/${encodeURIComponent(agentPrincipalId)}/retirement-check${suffix.length > 0 ? `?${suffix}` : ''}`,
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+}
+
+export async function transitionAgentLifecycleApi(
+  token: string,
+  agentPrincipalId: string,
+  targetLifecycle: 'ACTIVE' | 'SUSPENDED' | 'QUARANTINED' | 'RETIRED',
+  unknownDependencies = 0,
+  reason?: string,
+): Promise<void> {
+  await requestJson(`/api/hr/agents/${encodeURIComponent(agentPrincipalId)}/lifecycle`, token, {
+    method: 'POST',
+    body: JSON.stringify({
+      targetLifecycle,
+      ...(unknownDependencies > 0 ? { unknownDependencies } : {}),
+      ...(reason !== undefined && reason.trim().length > 0 ? { reason: reason.trim() } : {}),
       idempotencyKey: newIdempotencyKey(),
     }),
   });
