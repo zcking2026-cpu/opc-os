@@ -264,6 +264,17 @@ describe('M3 PostgreSQL Schema (0003_m3_memory_capability_evolution.sql)', () =>
       for (const row of rlsResult.rows) {
         expect(row.relrowsecurity, `opc.${row.relname} must not have RLS in Phase 3`).toBe(false);
       }
+
+      const hnswIdx = await pool.query<{ indexdef: string }>(
+        `SELECT indexdef
+         FROM pg_indexes
+         WHERE schemaname = 'opc'
+           AND tablename = 'memory_revision'
+           AND indexname = 'idx_memory_revision_embedding_hnsw'`,
+      );
+      expect(hnswIdx.rows).toHaveLength(1);
+      expect(hnswIdx.rows[0]?.indexdef).toMatch(/USING hnsw/i);
+      expect(hnswIdx.rows[0]?.indexdef).toMatch(/WHERE \(status = 'PROMOTED'::text\)/i);
     });
   });
 
@@ -311,7 +322,7 @@ describe('M3 PostgreSQL Schema (0003_m3_memory_capability_evolution.sql)', () =>
         ],
       );
 
-      // Reject version chain gap / mismatched previous_version.
+      // Reject version chain gaps and invalid previous_version values.
       await expectPgError(
         pool.query(
           `INSERT INTO opc.memory_revision (
@@ -321,6 +332,36 @@ describe('M3 PostgreSQL Schema (0003_m3_memory_capability_evolution.sql)', () =>
            ) VALUES (
              $1, $2, $3, 2, NULL, 'semantic', 'Fact', 'CANDIDATE',
              'Gap', 'text', $4, 'doc:1', 'rights:internal', $5,
+             $6, $7::vector, 'det-v1-64d', to_tsvector('simple', 'gap')
+           )`,
+          [seed.companyId, randomUUID(), memIdA, sha256Hex('text'), seed.proposerId, validFrom, unitVec64(0)],
+        ),
+        { code: '23514' },
+      );
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.memory_revision (
+             company_id, id, memory_id, version, previous_version, kind, epistemic_type, status,
+             title, content_text, content_hash, source_ref, rights_ref, proposer_principal_id,
+             valid_from, embedding, embedding_index_version, search_tsv
+           ) VALUES (
+             $1, $2, $3, 1, 1, 'semantic', 'Fact', 'CANDIDATE',
+             'Self prev', 'text', $4, 'doc:1', 'rights:internal', $5,
+             $6, $7::vector, 'det-v1-64d', to_tsvector('simple', 'gap')
+           )`,
+          [seed.companyId, randomUUID(), memIdB, sha256Hex('text'), seed.proposerId, validFrom, unitVec64(0)],
+        ),
+        { code: '23514' },
+      );
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.memory_revision (
+             company_id, id, memory_id, version, previous_version, kind, epistemic_type, status,
+             title, content_text, content_hash, source_ref, rights_ref, proposer_principal_id,
+             valid_from, embedding, embedding_index_version, search_tsv
+           ) VALUES (
+             $1, $2, $3, 2, 99, 'semantic', 'Fact', 'CANDIDATE',
+             'Wrong prev', 'text', $4, 'doc:1', 'rights:internal', $5,
              $6, $7::vector, 'det-v1-64d', to_tsvector('simple', 'gap')
            )`,
           [seed.companyId, randomUUID(), memIdA, sha256Hex('text'), seed.proposerId, validFrom, unitVec64(0)],
@@ -345,7 +386,7 @@ describe('M3 PostgreSQL Schema (0003_m3_memory_capability_evolution.sql)', () =>
         { code: '23514' },
       );
 
-      // Reject invalid kind, epistemic_type, status, and non-64-hex hash.
+      // Reject invalid kind, epistemic_type, status, and non-64-hex content_hash.
       await expectPgError(
         pool.query(
           `INSERT INTO opc.memory_revision (
@@ -361,8 +402,53 @@ describe('M3 PostgreSQL Schema (0003_m3_memory_capability_evolution.sql)', () =>
         ),
         { code: '23514' },
       );
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.memory_revision (
+             company_id, id, memory_id, version, previous_version, kind, epistemic_type, status,
+             title, content_text, content_hash, source_ref, rights_ref, proposer_principal_id,
+             valid_from, embedding, embedding_index_version, search_tsv
+           ) VALUES (
+             $1, $2, $3, 1, NULL, 'semantic', 'Rumor', 'CANDIDATE',
+             'Bad ep', 'text', $4, 'doc:1', 'rights:internal', $5,
+             $6, $7::vector, 'det-v1-64d', to_tsvector('simple', 'bad')
+           )`,
+          [seed.companyId, randomUUID(), memIdB, sha256Hex('text'), seed.proposerId, validFrom, unitVec64(1)],
+        ),
+        { code: '23514' },
+      );
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.memory_revision (
+             company_id, id, memory_id, version, previous_version, kind, epistemic_type, status,
+             title, content_text, content_hash, source_ref, rights_ref, proposer_principal_id,
+             valid_from, embedding, embedding_index_version, search_tsv
+           ) VALUES (
+             $1, $2, $3, 1, NULL, 'semantic', 'Fact', 'BOGUS_STATUS',
+             'Bad status', 'text', $4, 'doc:1', 'rights:internal', $5,
+             $6, $7::vector, 'det-v1-64d', to_tsvector('simple', 'bad')
+           )`,
+          [seed.companyId, randomUUID(), memIdB, sha256Hex('text'), seed.proposerId, validFrom, unitVec64(1)],
+        ),
+        { code: '23514' },
+      );
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.memory_revision (
+             company_id, id, memory_id, version, previous_version, kind, epistemic_type, status,
+             title, content_text, content_hash, source_ref, rights_ref, proposer_principal_id,
+             valid_from, embedding, embedding_index_version, search_tsv
+           ) VALUES (
+             $1, $2, $3, 1, NULL, 'semantic', 'Fact', 'CANDIDATE',
+             'Bad hash', 'text', 'not-sha256', 'doc:1', 'rights:internal', $4,
+             $5, $6::vector, 'det-v1-64d', to_tsvector('simple', 'bad')
+           )`,
+          [seed.companyId, randomUUID(), memIdB, seed.proposerId, validFrom, unitVec64(1)],
+        ),
+        { code: '23514' },
+      );
 
-      // Reject memory_verification self-review SoD (reviewer == proposer).
+      // Reject memory_verification self-review SoD (reviewer == proposer) AND proposer spoofing.
       await expectPgError(
         pool.query(
           `INSERT INTO opc.memory_verification (
@@ -372,14 +458,28 @@ describe('M3 PostgreSQL Schema (0003_m3_memory_capability_evolution.sql)', () =>
         ),
         { code: '23514' },
       );
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.memory_verification (
+             company_id, id, memory_id, verified_version, proposer_principal_id, reviewer_principal_id, verdict
+           ) VALUES ($1, $2, $3, 1, $4, $5, 'PASS')`,
+          [seed.companyId, randomUUID(), memIdA, seed.founderId, seed.reviewerId],
+        ),
+        { code: '23503' },
+      );
 
-      // Insert valid independent verification for memIdA v1.
+      // Insert valid independent verification for memIdA v1 plus FAIL and UNKNOWN verifications.
       const verifAId = randomUUID();
+      const verifFailId = randomUUID();
+      const verifUnknownId = randomUUID();
       await pool.query(
         `INSERT INTO opc.memory_verification (
            company_id, id, memory_id, verified_version, proposer_principal_id, reviewer_principal_id, verdict, notes
-         ) VALUES ($1, $2, $3, 1, $4, $5, 'PASS', 'Verified independently')`,
-        [seed.companyId, verifAId, memIdA, seed.proposerId, seed.reviewerId],
+         ) VALUES
+           ($1, $2, $3, 1, $4, $5, 'PASS', 'Verified independently'),
+           ($1, $6, $3, 1, $4, $5, 'FAIL', 'Failed verification'),
+           ($1, $7, $3, 1, $4, $5, 'UNKNOWN', 'Ambiguous verification')`,
+        [seed.companyId, verifAId, memIdA, seed.proposerId, seed.reviewerId, verifFailId, verifUnknownId],
       );
 
       // Reject UPDATE/DELETE on memory_verification.
@@ -392,7 +492,54 @@ describe('M3 PostgreSQL Schema (0003_m3_memory_capability_evolution.sql)', () =>
         { code: 'P0001', message: /immutable fact cannot be modified or deleted/ },
       );
 
-      // Reject PROMOTED without verification_id & verified_version.
+      // Reject VERIFIED/PROMOTED without verification_id & verified_version, mismatched verification null-pair,
+      // and FAIL/UNKNOWN verification linked to VERIFIED or PROMOTED!
+      for (const gatedStatus of ['VERIFIED', 'PROMOTED'] as const) {
+        await expectPgError(
+          pool.query(
+            `INSERT INTO opc.memory_revision (
+               company_id, id, memory_id, version, previous_version, kind, epistemic_type, status,
+               title, content_text, content_hash, source_ref, rights_ref, proposer_principal_id,
+               valid_from, verification_id, verified_version, embedding, embedding_index_version, search_tsv
+             ) VALUES (
+               $1, $2, $3, 2, 1, 'semantic', 'Fact', $4,
+               'Unverified', 'text', $5, 'doc:riscv-1', 'rights:internal', $6,
+               $7, NULL, NULL, $8::vector, 'det-v1-64d', to_tsvector('simple', 'text')
+             )`,
+            [seed.companyId, randomUUID(), memIdA, gatedStatus, sha256Hex('text'), seed.proposerId, validFrom, unitVec64(0)],
+          ),
+          { code: '23514' },
+        );
+
+        for (const badVerifId of [verifFailId, verifUnknownId]) {
+          await expectPgError(
+            pool.query(
+              `INSERT INTO opc.memory_revision (
+                 company_id, id, memory_id, version, previous_version, kind, epistemic_type, status,
+                 title, content_text, content_hash, source_ref, rights_ref, proposer_principal_id,
+                 valid_from, verification_id, verified_version, embedding, embedding_index_version, search_tsv
+               ) VALUES (
+                 $1, $2, $3, 2, 1, 'semantic', 'Fact', $4,
+                 'Non-PASS verification', 'text', $5, 'doc:riscv-1', 'rights:internal', $6,
+                 $7, $8, 1, $9::vector, 'det-v1-64d', to_tsvector('simple', 'text')
+               )`,
+              [
+                seed.companyId,
+                randomUUID(),
+                memIdA,
+                gatedStatus,
+                sha256Hex('text'),
+                seed.proposerId,
+                validFrom,
+                badVerifId,
+                unitVec64(0),
+              ],
+            ),
+            { code: '23503', constraint: 'fk_memory_revision_verification_scope' },
+          );
+        }
+      }
+
       await expectPgError(
         pool.query(
           `INSERT INTO opc.memory_revision (
@@ -400,11 +547,20 @@ describe('M3 PostgreSQL Schema (0003_m3_memory_capability_evolution.sql)', () =>
              title, content_text, content_hash, source_ref, rights_ref, proposer_principal_id,
              valid_from, verification_id, verified_version, embedding, embedding_index_version, search_tsv
            ) VALUES (
-             $1, $2, $3, 2, 1, 'semantic', 'Fact', 'PROMOTED',
-             'Unverified promotion', 'text', $4, 'doc:riscv-1', 'rights:internal', $5,
-             $6, NULL, NULL, $7::vector, 'det-v1-64d', to_tsvector('simple', 'text')
+             $1, $2, $3, 2, 1, 'semantic', 'Fact', 'VERIFIED',
+             'Missing verified_version', 'text', $4, 'doc:riscv-1', 'rights:internal', $5,
+             $6, $7, NULL, $8::vector, 'det-v1-64d', to_tsvector('simple', 'text')
            )`,
-          [seed.companyId, randomUUID(), memIdA, sha256Hex('text'), seed.proposerId, validFrom, unitVec64(0)],
+          [
+            seed.companyId,
+            randomUUID(),
+            memIdA,
+            sha256Hex('text'),
+            seed.proposerId,
+            validFrom,
+            verifAId,
+            unitVec64(0),
+          ],
         ),
         { code: '23514' },
       );
@@ -477,6 +633,15 @@ describe('M3 PostgreSQL Schema (0003_m3_memory_capability_evolution.sql)', () =>
           verifAId,
           unitVec64(0, 1),
         ],
+      );
+      // memory_head rejects latest_status mismatched from revision at current_version!
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.memory_head (company_id, memory_id, current_version, latest_status)
+           VALUES ($1, $2, 2, 'CANDIDATE')`,
+          [seed.companyId, memIdA],
+        ),
+        { code: '23503' },
       );
       await pool.query(
         `INSERT INTO opc.memory_head (company_id, memory_id, current_version, latest_status)
@@ -637,6 +802,16 @@ describe('M3 PostgreSQL Schema (0003_m3_memory_capability_evolution.sql)', () =>
         ),
       ).resolves.toBeDefined();
 
+      // After RESOLVED, opening a fresh conflict for the same pair is allowed!
+      await expect(
+        pool.query(
+          `INSERT INTO opc.memory_conflict (
+             company_id, id, scope_ref, fact_key, memory_id_a, memory_id_b, status
+           ) VALUES ($1, $2, 'org:eng', 'dedup.rule', $3, $4, 'OPEN')`,
+          [seed.companyId, randomUUID(), memIdB, memIdA],
+        ),
+      ).resolves.toBeDefined();
+
       // asset_lineage_edge: rejects self-edge, duplicate edge, and UPDATE/DELETE.
       await expectPgError(
         pool.query(
@@ -674,6 +849,63 @@ describe('M3 PostgreSQL Schema (0003_m3_memory_capability_evolution.sql)', () =>
       );
 
       // Verify all 10 MEMORY_KINDS, 7 EPISTEMIC_TYPES, 6 MEMORY_STATUSES, and 6 LINEAGE_RELATIONS insert cleanly.
+      const statusMemId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.memory_identity (
+           company_id, id, owner_principal_id, org_id, scope_ref, purpose, rights_ref
+         ) VALUES ($1, $2, $3, $4, 'org:eng', 'ops', 'rights:internal')`,
+        [seed.companyId, statusMemId, seed.proposerId, seed.engOrgId],
+      );
+      await pool.query(
+        `INSERT INTO opc.memory_revision (
+           company_id, id, memory_id, version, previous_version, kind, epistemic_type, status,
+           title, content_text, content_hash, source_ref, rights_ref, proposer_principal_id,
+           valid_from, embedding, embedding_index_version, search_tsv
+         ) VALUES (
+           $1, $2, $3, 1, NULL, 'semantic', 'Fact', 'CANDIDATE',
+           'Status chain', 'text', $4, 'doc:st', 'rights:internal', $5,
+           $6, $7::vector, 'det-v1-64d', to_tsvector('simple', 'text')
+         )`,
+        [seed.companyId, randomUUID(), statusMemId, sha256Hex('text'), seed.proposerId, validFrom, unitVec64(0)],
+      );
+      const statusVerifId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.memory_verification (
+           company_id, id, memory_id, verified_version, proposer_principal_id, reviewer_principal_id, verdict
+         ) VALUES ($1, $2, $3, 1, $4, $5, 'PASS')`,
+        [seed.companyId, statusVerifId, statusMemId, seed.proposerId, seed.reviewerId],
+      );
+      const remainingStatuses = ['VERIFIED', 'PROMOTED', 'INVALIDATED', 'ARCHIVED', 'DELETED'] as const;
+      for (let idx = 0; idx < remainingStatuses.length; idx += 1) {
+        const st = remainingStatuses[idx]!;
+        const ver = idx + 2;
+        const needsVerif = st === 'VERIFIED' || st === 'PROMOTED';
+        await pool.query(
+          `INSERT INTO opc.memory_revision (
+             company_id, id, memory_id, version, previous_version, kind, epistemic_type, status,
+             title, content_text, content_hash, source_ref, rights_ref, proposer_principal_id,
+             valid_from, verification_id, verified_version, embedding, embedding_index_version, search_tsv
+           ) VALUES (
+             $1, $2, $3, $4, $5, 'semantic', 'Fact', $6,
+             'Status chain', 'text', $7, 'doc:st', 'rights:internal', $8,
+             $9, $10, $11, $12::vector, 'det-v1-64d', to_tsvector('simple', 'text')
+           )`,
+          [
+            seed.companyId,
+            randomUUID(),
+            statusMemId,
+            ver,
+            ver - 1,
+            st,
+            sha256Hex('text'),
+            seed.proposerId,
+            validFrom,
+            needsVerif ? statusVerifId : null,
+            needsVerif ? 1 : null,
+            unitVec64(0),
+          ],
+        );
+      }
       for (const kind of MEMORY_KINDS) {
         const kMemId = randomUUID();
         await pool.query(
@@ -788,21 +1020,48 @@ describe('M3 PostgreSQL Schema (0003_m3_memory_capability_evolution.sql)', () =>
         { code: '23514' },
       );
 
-      // Register Tool capability + v1 DRAFT.
+      // Register Tool capability + reject direct INSERT of non-DRAFT or pre-evaluated/quarantined capability_version!
       const toolCapId = randomUUID();
       const toolVerId = randomUUID();
+      const toolVer2Id = randomUUID();
       await pool.query(
         `INSERT INTO opc.capability_identity (
            company_id, id, slug, kind, owner_org_id, owner_principal_id
          ) VALUES ($1, $2, 'news-deduper', 'Tool', $3, $4)`,
         [seed.companyId, toolCapId, seed.engOrgId, seed.proposerId],
       );
+
+      for (const badStatus of ['ACTIVE', 'CANARY', 'EVALUATING'] as const) {
+        await expectPgError(
+          pool.query(
+            `INSERT INTO opc.capability_version (
+               company_id, id, capability_id, version, kind, status, producer_principal_id,
+               content_hash, spec_json
+             ) VALUES ($1, $2, $3, 1, 'Tool', $4, $5, $6, '{"executable": true}'::jsonb)`,
+            [seed.companyId, randomUUID(), toolCapId, badStatus, seed.proposerId, specHash],
+          ),
+          { code: 'P0001' },
+        );
+      }
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.capability_version (
+             company_id, id, capability_id, version, kind, status, producer_principal_id,
+             content_hash, spec_json, quarantined_at, quarantined_at_seq
+           ) VALUES ($1, $2, $3, 1, 'Tool', 'DRAFT', $4, $5, '{"executable": true}'::jsonb, clock_timestamp(), 1)`,
+          [seed.companyId, randomUUID(), toolCapId, seed.proposerId, specHash],
+        ),
+        { code: 'P0001' },
+      );
+
       await pool.query(
         `INSERT INTO opc.capability_version (
            company_id, id, capability_id, version, kind, status, producer_principal_id,
            content_hash, spec_json, worst_case_cost_micro_usd
-         ) VALUES ($1, $2, $3, 1, 'Tool', 'DRAFT', $4, $5, '{"executable": true}'::jsonb, 1500)`,
-        [seed.companyId, toolVerId, toolCapId, seed.proposerId, specHash],
+         ) VALUES
+           ($1, $2, $3, 1, 'Tool', 'DRAFT', $4, $5, '{"executable": true}'::jsonb, 1500),
+           ($1, $6, $3, 2, 'Tool', 'DRAFT', $4, $5, '{"executable": true}'::jsonb, 1200)`,
+        [seed.companyId, toolVerId, toolCapId, seed.proposerId, specHash, toolVer2Id],
       );
 
       // Guarded trigger rejects DELETE and immutable column mutations.
@@ -840,7 +1099,8 @@ describe('M3 PostgreSQL Schema (0003_m3_memory_capability_evolution.sql)', () =>
         toolVerId,
       ]);
 
-      // evaluation_record rejects reviewer == producer (SoD), invalid verdict, and UPDATE/DELETE.
+      // evaluation_record rejects reviewer == producer (SoD), producer spoofing, invalid verdict, and UPDATE/DELETE,
+      // and stamp_evaluation_record() overwrites caller-supplied backdated created_at / fake eval_seq.
       await expectPgError(
         pool.query(
           `INSERT INTO opc.evaluation_record (
@@ -851,14 +1111,39 @@ describe('M3 PostgreSQL Schema (0003_m3_memory_capability_evolution.sql)', () =>
         ),
         { code: '23514' },
       );
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.evaluation_record (
+             company_id, id, capability_version_id, producer_principal_id, reviewer_principal_id,
+             dataset_ref, dataset_hash, rubric_hash, verdict
+           ) VALUES ($1, $2, $3, $4, $5, 'holdout:v1', $6, $7, 'PASS')`,
+          [seed.companyId, randomUUID(), toolVerId, seed.founderId, seed.reviewerId, datasetHash, rubricHash],
+        ),
+        { code: '23503' },
+      );
 
       const eval1Id = randomUUID();
       await pool.query(
         `INSERT INTO opc.evaluation_record (
            company_id, id, capability_version_id, producer_principal_id, reviewer_principal_id,
+           dataset_ref, dataset_hash, rubric_hash, verdict, eval_seq, created_at
+         ) VALUES ($1, $2, $3, $4, $5, 'holdout:v1', $6, $7, 'PASS', 999999999, '2000-01-01T00:00:00Z')`,
+        [seed.companyId, eval1Id, toolVerId, seed.proposerId, seed.reviewerId, datasetHash, rubricHash],
+      );
+      const stampedEval1 = await pool.query<{ eval_seq: string; year: number }>(
+        'SELECT eval_seq::text, EXTRACT(YEAR FROM created_at)::int AS year FROM opc.evaluation_record WHERE id = $1',
+        [eval1Id],
+      );
+      expect(BigInt(stampedEval1.rows[0]!.eval_seq)).toBeLessThan(999999999n);
+      expect(stampedEval1.rows[0]!.year).toBeGreaterThanOrEqual(2025);
+
+      const evalVer2Id = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.evaluation_record (
+           company_id, id, capability_version_id, producer_principal_id, reviewer_principal_id,
            dataset_ref, dataset_hash, rubric_hash, verdict
          ) VALUES ($1, $2, $3, $4, $5, 'holdout:v1', $6, $7, 'PASS')`,
-        [seed.companyId, eval1Id, toolVerId, seed.proposerId, seed.reviewerId, datasetHash, rubricHash],
+        [seed.companyId, evalVer2Id, toolVer2Id, seed.proposerId, seed.reviewerId, datasetHash, rubricHash],
       );
       await expectPgError(
         pool.query("UPDATE opc.evaluation_record SET verdict = 'FAIL' WHERE id = $1", [eval1Id]),
@@ -869,7 +1154,7 @@ describe('M3 PostgreSQL Schema (0003_m3_memory_capability_evolution.sql)', () =>
         { code: 'P0001', message: /immutable fact cannot be modified or deleted/ },
       );
 
-      // capability_profile_metric enforces sample conservation: observed_passes <= sample_size - unknown_count.
+      // capability_profile_metric enforces sample conservation and cross-version evaluation_id FK anchoring.
       await expectPgError(
         pool.query(
           `INSERT INTO opc.capability_profile_metric (
@@ -887,6 +1172,15 @@ describe('M3 PostgreSQL Schema (0003_m3_memory_capability_evolution.sql)', () =>
           [seed.companyId, randomUUID(), toolVerId, eval1Id],
         ),
         { code: '23514' },
+      );
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.capability_profile_metric (
+             company_id, id, capability_version_id, evaluation_id, sample_size, observed_passes, unknown_count
+           ) VALUES ($1, $2, $3, $4, 10, 10, 0)`,
+          [seed.companyId, randomUUID(), toolVerId, evalVer2Id],
+        ),
+        { code: '23503' },
       );
       const metricId = randomUUID();
       await pool.query(
@@ -918,7 +1212,16 @@ describe('M3 PostgreSQL Schema (0003_m3_memory_capability_evolution.sql)', () =>
         toolVerId,
       ]);
 
-      // capability_release is immutable.
+      // capability_release is immutable and anchors evaluation_id to capability_version_id.
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.capability_release (
+             company_id, id, capability_id, capability_version_id, version, evaluation_id, approver_principal_id, action, reason
+           ) VALUES ($1, $2, $3, $4, 1, $5, $6, 'PROMOTE', 'Mismatched eval')`,
+          [seed.companyId, randomUUID(), toolCapId, toolVerId, evalVer2Id, seed.approverId],
+        ),
+        { code: '23503' },
+      );
       const releaseId = randomUUID();
       await pool.query(
         `INSERT INTO opc.capability_release (
@@ -931,7 +1234,7 @@ describe('M3 PostgreSQL Schema (0003_m3_memory_capability_evolution.sql)', () =>
         { code: 'P0001' },
       );
 
-      // capability_head enforces (enabled = true AND quarantined = true) ban and active_version_id requirement.
+      // capability_head enforces (enabled = true AND quarantined = true) ban, active_version_id parity, and 4-column version match.
       await expectPgError(
         pool.query(
           `INSERT INTO opc.capability_head (
@@ -950,6 +1253,46 @@ describe('M3 PostgreSQL Schema (0003_m3_memory_capability_evolution.sql)', () =>
         ),
         { code: '23514' },
       );
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.capability_head (
+             company_id, capability_id, active_version_id, active_version, enabled, quarantined
+           ) VALUES ($1, $2, $3, NULL, false, false)`,
+          [seed.companyId, toolCapId, toolVerId],
+        ),
+        { code: '23514' },
+      );
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.capability_head (
+             company_id, capability_id, active_version_id, active_version, enabled, quarantined
+           ) VALUES ($1, $2, $3, 2, true, false)`,
+          [seed.companyId, toolCapId, toolVerId],
+        ),
+        { code: '23503' },
+      );
+      await pool.query(
+        `INSERT INTO opc.capability_head (
+           company_id, capability_id, active_version_id, active_version, enabled, quarantined
+         ) VALUES ($1, $2, NULL, NULL, false, false)`,
+        [seed.companyId, toolCapId],
+      );
+      await expect(
+        pool.query(
+          `UPDATE opc.capability_head
+           SET active_version_id = $3, active_version = 1, enabled = true, quarantined = false
+           WHERE company_id = $1 AND capability_id = $2`,
+          [seed.companyId, toolCapId, toolVerId],
+        ),
+      ).resolves.toBeDefined();
+      await expect(
+        pool.query(
+          `UPDATE opc.capability_head
+           SET enabled = false, quarantined = true
+           WHERE company_id = $1 AND capability_id = $2`,
+          [seed.companyId, toolCapId],
+        ),
+      ).resolves.toBeDefined();
 
       // Quarantine ACTIVE -> QUARANTINED: trigger automatically records last_quarantined_eval_id = eval1Id!
       await pool.query("UPDATE opc.capability_version SET status = 'QUARANTINED' WHERE id = $1", [
@@ -971,7 +1314,7 @@ describe('M3 PostgreSQL Schema (0003_m3_memory_capability_evolution.sql)', () =>
         { code: 'P0001' },
       );
 
-      // Re-enter EVALUATING, verify resurrection with old eval1Id STILL fails!
+      // Re-enter EVALUATING, verify resurrection with old eval1Id AND manual quarantine metadata edits fail!
       await pool.query("UPDATE opc.capability_version SET status = 'EVALUATING' WHERE id = $1", [
         toolVerId,
       ]);
@@ -982,18 +1325,27 @@ describe('M3 PostgreSQL Schema (0003_m3_memory_capability_evolution.sql)', () =>
         { code: 'P0001' },
       );
       await expectPgError(
+        pool.query('UPDATE opc.capability_version SET quarantined_at_seq = NULL WHERE id = $1', [
+          toolVerId,
+        ]),
+        { code: 'P0001' },
+      );
+      await expectPgError(
         pool.query("UPDATE opc.capability_version SET status = 'CANARY' WHERE id = $1", [toolVerId]),
         { code: 'P0001', message: /post-quarantine evaluation/ },
       );
 
-      // Record a brand-new post-quarantine FAIL evaluation and ensure CANARY also fails.
+      // Record brand-new post-quarantine FAIL and UNKNOWN evaluations and ensure CANARY is blocked for both.
       const evalFailId = randomUUID();
+      const evalUnknownId = randomUUID();
       await pool.query(
         `INSERT INTO opc.evaluation_record (
            company_id, id, capability_version_id, producer_principal_id, reviewer_principal_id,
            dataset_ref, dataset_hash, rubric_hash, verdict
-         ) VALUES ($1, $2, $3, $4, $5, 'holdout:v2', $6, $7, 'FAIL')`,
-        [seed.companyId, evalFailId, toolVerId, seed.proposerId, seed.reviewerId, datasetHash, rubricHash],
+         ) VALUES
+           ($1, $2, $3, $4, $5, 'holdout:v2', $6, $7, 'FAIL'),
+           ($1, $8, $3, $4, $5, 'holdout:v2', $6, $7, 'UNKNOWN')`,
+        [seed.companyId, evalFailId, toolVerId, seed.proposerId, seed.reviewerId, datasetHash, rubricHash, evalUnknownId],
       );
       await pool.query('UPDATE opc.capability_version SET last_evaluation_id = $2 WHERE id = $1', [
         toolVerId,
@@ -1003,6 +1355,49 @@ describe('M3 PostgreSQL Schema (0003_m3_memory_capability_evolution.sql)', () =>
         pool.query("UPDATE opc.capability_version SET status = 'CANARY' WHERE id = $1", [toolVerId]),
         { code: 'P0001', message: /verdict FAIL/ },
       );
+      await pool.query('UPDATE opc.capability_version SET last_evaluation_id = $2 WHERE id = $1', [
+        toolVerId,
+        evalUnknownId,
+      ]);
+      await expectPgError(
+        pool.query("UPDATE opc.capability_version SET status = 'CANARY' WHERE id = $1", [toolVerId]),
+        { code: 'P0001', message: /verdict UNKNOWN/ },
+      );
+
+      // NULL-eval quarantine + spare pre-quarantine PASS eval resurrection MUST fail via monotonic eval_seq!
+      await pool.query("UPDATE opc.capability_version SET status = 'EVALUATING' WHERE id = $1", [
+        toolVer2Id,
+      ]);
+      await pool.query("UPDATE opc.capability_version SET status = 'QUARANTINED' WHERE id = $1", [
+        toolVer2Id,
+      ]);
+      await pool.query("UPDATE opc.capability_version SET status = 'EVALUATING' WHERE id = $1", [
+        toolVer2Id,
+      ]);
+      await pool.query('UPDATE opc.capability_version SET last_evaluation_id = $2 WHERE id = $1', [
+        toolVer2Id,
+        evalVer2Id,
+      ]);
+      await expectPgError(
+        pool.query("UPDATE opc.capability_version SET status = 'CANARY' WHERE id = $1", [toolVer2Id]),
+        { code: 'P0001', message: /pre-quarantine evaluation/ },
+      );
+
+      const postQuarantineVer2EvalId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.evaluation_record (
+           company_id, id, capability_version_id, producer_principal_id, reviewer_principal_id,
+           dataset_ref, dataset_hash, rubric_hash, verdict
+         ) VALUES ($1, $2, $3, $4, $5, 'holdout:v2', $6, $7, 'PASS')`,
+        [seed.companyId, postQuarantineVer2EvalId, toolVer2Id, seed.proposerId, seed.reviewerId, datasetHash, rubricHash],
+      );
+      await pool.query('UPDATE opc.capability_version SET last_evaluation_id = $2 WHERE id = $1', [
+        toolVer2Id,
+        postQuarantineVer2EvalId,
+      ]);
+      await expect(
+        pool.query("UPDATE opc.capability_version SET status = 'CANARY' WHERE id = $1", [toolVer2Id]),
+      ).resolves.toBeDefined();
 
       // Record a brand-new post-quarantine PASS evaluation -> CANARY -> ACTIVE succeeds!
       const eval2Id = randomUUID();
@@ -1057,23 +1452,73 @@ describe('M3 PostgreSQL Schema (0003_m3_memory_capability_evolution.sql)', () =>
       const holdoutHash = sha256Hex('holdout-v1');
       const rubricHash = sha256Hex('rubric-v1');
 
-      // execution_experience supports SUCCESS & FAILURE and blocks UPDATE/DELETE.
+      // execution_experience supports SUCCESS & FAILURE, rejects capability_version_id without capability_id, and blocks UPDATE/DELETE.
+      const capAId = randomUUID();
+      const capAVerId = randomUUID();
+      const capBId = randomUUID();
+      const capBVerId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.capability_identity (
+           company_id, id, slug, kind, owner_org_id, owner_principal_id
+         ) VALUES
+           ($1, $2, 'exp-cap-a', 'Tool', $3, $4),
+           ($1, $5, 'exp-cap-b', 'Tool', $3, $4)`,
+        [seed.companyId, capAId, seed.engOrgId, seed.proposerId, capBId],
+      );
+      await pool.query(
+        `INSERT INTO opc.capability_version (
+           company_id, id, capability_id, version, kind, status, producer_principal_id, content_hash
+         ) VALUES
+           ($1, $2, $3, 1, 'Tool', 'DRAFT', $4, $5),
+           ($1, $6, $7, 1, 'Tool', 'DRAFT', $4, $5)`,
+        [seed.companyId, capAVerId, capAId, seed.proposerId, baseHash, capBVerId, capBId],
+      );
+
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.execution_experience (
+             company_id, id, capability_id, capability_version_id, scope_ref, purpose, rights_ref,
+             outcome_kind, summary_text, embedding, embedding_index_version, search_tsv, created_by_principal_id
+           ) VALUES (
+             $1, $2, NULL, $3, 'org:eng', 'news', 'rights:internal',
+             'SUCCESS', 'Missing cap id', $4::vector, 'det-v1-64d', to_tsvector('simple', 'missing'), $5
+           )`,
+          [seed.companyId, randomUUID(), capAVerId, unitVec64(5), seed.agentId],
+        ),
+        { code: '23514' },
+      );
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.execution_experience (
+             company_id, id, capability_id, capability_version_id, scope_ref, purpose, rights_ref,
+             outcome_kind, summary_text, embedding, embedding_index_version, search_tsv, created_by_principal_id
+           ) VALUES (
+             $1, $2, $3, $4, 'org:eng', 'news', 'rights:internal',
+             'SUCCESS', 'Mismatched cap/ver', $5::vector, 'det-v1-64d', to_tsvector('simple', 'mismatch'), $6
+           )`,
+          [seed.companyId, randomUUID(), capAId, capBVerId, unitVec64(5), seed.agentId],
+        ),
+        { code: '23503' },
+      );
+
       const expId = randomUUID();
       await pool.query(
         `INSERT INTO opc.execution_experience (
-           company_id, id, org_id, task_id, manifest_id, scope_ref, purpose, rights_ref,
+           company_id, id, org_id, task_id, capability_id, capability_version_id, manifest_id, scope_ref, purpose, rights_ref,
            outcome_kind, summary_text, cost_micro_usd, duration_ms, embedding, embedding_index_version,
            search_tsv, created_by_principal_id
          ) VALUES (
-           $1, $2, $3, $4, $5, 'org:eng', 'news', 'rights:internal',
-           'FAILURE', 'Sanitized timeout failure', 25000, 1200, $6::vector, 'det-v1-64d',
-           to_tsvector('simple', 'timeout failure'), $7
+           $1, $2, $3, $4, $5, $6, $7, 'org:eng', 'news', 'rights:internal',
+           'FAILURE', 'Sanitized timeout failure', 25000, 1200, $8::vector, 'det-v1-64d',
+           to_tsvector('simple', 'timeout failure'), $9
          )`,
         [
           seed.companyId,
           expId,
           seed.engOrgId,
           seed.taskId,
+          capAId,
+          capAVerId,
           seed.manifestId,
           unitVec64(5),
           seed.agentId,
@@ -1105,26 +1550,111 @@ describe('M3 PostgreSQL Schema (0003_m3_memory_capability_evolution.sql)', () =>
         ),
         { code: '23514' },
       );
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.change_proposal (
+             company_id, id, proposer_principal_id, title, target_capability_slug, baseline_hash, cost_cap_micro_usd
+           ) VALUES ($1, $2, $3, 'Neg Cap', 'news-deduper', $4, -1)`,
+          [seed.companyId, randomUUID(), seed.proposerId, baseHash],
+        ),
+        { code: '23514' },
+      );
+
+      const capAPassEvalId = randomUUID();
+      const capAFailEvalId = randomUUID();
+      const capBPassEvalId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.evaluation_record (
+           company_id, id, capability_version_id, producer_principal_id, reviewer_principal_id,
+           dataset_ref, dataset_hash, rubric_hash, verdict
+         ) VALUES
+           ($1, $2, $3, $4, $5, 'holdout:v1', $6, $7, 'PASS'),
+           ($1, $8, $3, $4, $5, 'holdout:v1', $6, $7, 'FAIL'),
+           ($1, $9, $10, $4, $5, 'holdout:v1', $6, $7, 'PASS')`,
+        [
+          seed.companyId,
+          capAPassEvalId,
+          capAVerId,
+          seed.proposerId,
+          seed.reviewerId,
+          holdoutHash,
+          rubricHash,
+          capAFailEvalId,
+          capBPassEvalId,
+          capBVerId,
+        ],
+      );
 
       const proposalId = randomUUID();
       await pool.query(
         `INSERT INTO opc.change_proposal (
            company_id, id, proposer_principal_id, implementer_principal_id, evaluator_principal_id,
-           title, target_capability_slug, status, baseline_hash, candidate_hash, cost_cap_micro_usd
-         ) VALUES ($1, $2, $3, $4, $5, 'News Deduper Skill', 'news-deduper', 'EXPERIMENT', $6, $7, 500000)`,
-        [seed.companyId, proposalId, seed.proposerId, seed.agentId, seed.reviewerId, baseHash, candHash],
+           title, target_capability_slug, status, baseline_hash, candidate_hash, cost_cap_micro_usd, target_capability_version_id
+         ) VALUES ($1, $2, $3, $4, $5, 'News Deduper Skill', 'news-deduper', 'EXPERIMENT', $6, $7, 500000, $8)`,
+        [seed.companyId, proposalId, seed.proposerId, seed.agentId, seed.reviewerId, baseHash, candHash, capAVerId],
+      );
+
+      // change_decision SQL-level 3-domain SoD trigger rejects proposer/implementer/evaluator collusion,
+      // wrong-version evaluation_id, and FAIL evaluation_id on CANARY/PROMOTE!
+      for (const colludingDecider of [seed.proposerId, seed.agentId, seed.reviewerId]) {
+        await expectPgError(
+          pool.query(
+            `INSERT INTO opc.change_decision (
+               company_id, id, proposal_id, decision, decider_principal_id, baseline_hash_at_decision, evaluation_id, reason
+             ) VALUES ($1, $2, $3, 'PROMOTE', $4, $5, $6, 'Collusion')`,
+            [seed.companyId, randomUUID(), proposalId, colludingDecider, baseHash, capAPassEvalId],
+          ),
+          { code: 'P0001', message: /3-domain SoD/ },
+        );
+      }
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.change_decision (
+             company_id, id, proposal_id, decision, decider_principal_id, baseline_hash_at_decision, evaluation_id, reason
+           ) VALUES ($1, $2, $3, 'CANARY', $4, $5, $6, 'Wrong cap version eval')`,
+          [seed.companyId, randomUUID(), proposalId, seed.approverId, baseHash, capBPassEvalId],
+        ),
+        { code: 'P0001', message: /target_capability_version_id/ },
+      );
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.change_decision (
+             company_id, id, proposal_id, decision, decider_principal_id, baseline_hash_at_decision, evaluation_id, reason
+           ) VALUES ($1, $2, $3, 'PROMOTE', $4, $5, $6, 'Failed eval')`,
+          [seed.companyId, randomUUID(), proposalId, seed.approverId, baseHash, capAFailEvalId],
+        ),
+        { code: 'P0001', message: /verdict FAIL/ },
       );
 
       const decisionId = randomUUID();
       await pool.query(
         `INSERT INTO opc.change_decision (
-           company_id, id, proposal_id, decision, decider_principal_id, baseline_hash_at_decision, reason
-         ) VALUES ($1, $2, $3, 'PROMOTE', $4, $5, 'Passed holdout')`,
-        [seed.companyId, decisionId, proposalId, seed.approverId, baseHash],
+           company_id, id, proposal_id, decision, decider_principal_id, baseline_hash_at_decision, evaluation_id, reason
+         ) VALUES ($1, $2, $3, 'PROMOTE', $4, $5, $6, 'Passed holdout')`,
+        [seed.companyId, decisionId, proposalId, seed.approverId, baseHash, capAPassEvalId],
       );
       await expectPgError(
         pool.query("UPDATE opc.change_decision SET decision = 'REJECT' WHERE id = $1", [decisionId]),
         { code: 'P0001' },
+      );
+
+      // Even when proposal.evaluator_principal_id is NULL, citing an evaluation_record whose reviewer == decider fails 3-domain SoD!
+      const proposalNoEvalId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.change_proposal (
+           company_id, id, proposer_principal_id, implementer_principal_id, evaluator_principal_id,
+           title, target_capability_slug, status, baseline_hash, candidate_hash, cost_cap_micro_usd, target_capability_version_id
+         ) VALUES ($1, $2, $3, $4, NULL, 'Unlinked Eval Proposal', 'news-deduper-2', 'EXPERIMENT', $5, $6, 500000, $7)`,
+        [seed.companyId, proposalNoEvalId, seed.proposerId, seed.agentId, baseHash, candHash, capAVerId],
+      );
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.change_decision (
+             company_id, id, proposal_id, decision, decider_principal_id, baseline_hash_at_decision, evaluation_id, reason
+           ) VALUES ($1, $2, $3, 'PROMOTE', $4, $5, $6, 'Reviewer self-approval')`,
+          [seed.companyId, randomUUID(), proposalNoEvalId, seed.reviewerId, baseHash, capAPassEvalId],
+        ),
+        { code: 'P0001', message: /evaluation reviewer/ },
       );
 
       // Experiments 1 & 2 to test single-BASELINE, unique namespace, and cross-experiment FK isolation.
@@ -1150,6 +1680,26 @@ describe('M3 PostgreSQL Schema (0003_m3_memory_capability_evolution.sql)', () =>
            ($1, $4, $3, 'C', 'VARIANT', 'ns:exp1:c', 120000, 5000),
            ($1, $5, $6, 'A2', 'BASELINE', 'ns:exp2:a', 0, 0)`,
         [seed.companyId, armAId, experiment1Id, armCId, exp2ArmId, experiment2Id],
+      );
+
+      // experiment_variant rejects capability_version_id without capability_id and mismatched capability_id/version_id.
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.experiment_variant (
+             company_id, id, experiment_id, arm_code, role, namespace_key, capability_id, capability_version_id
+           ) VALUES ($1, $2, $3, 'BAD_NULL_CAP', 'VARIANT', 'ns:exp1:badnull', NULL, $4)`,
+          [seed.companyId, randomUUID(), experiment1Id, capAVerId],
+        ),
+        { code: '23514' },
+      );
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.experiment_variant (
+             company_id, id, experiment_id, arm_code, role, namespace_key, capability_id, capability_version_id
+           ) VALUES ($1, $2, $3, 'BAD_MISMATCH', 'VARIANT', 'ns:exp1:badmis', $4, $5)`,
+          [seed.companyId, randomUUID(), experiment1Id, capAId, capBVerId],
+        ),
+        { code: '23503' },
       );
 
       // Second BASELINE in experiment1Id must fail partial unique index uq_experiment_single_baseline!

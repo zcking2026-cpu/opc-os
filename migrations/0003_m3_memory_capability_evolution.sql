@@ -89,18 +89,27 @@ CREATE TABLE IF NOT EXISTS opc.memory_revision (
   verified_version bigint CHECK (
     verified_version IS NULL OR (verified_version >= 1 AND verified_version <= version)
   ),
+  required_verification_verdict text GENERATED ALWAYS AS (
+    CASE WHEN verification_id IS NOT NULL THEN 'PASS' END
+  ) STORED,
   embedding vector(64) NOT NULL,
   embedding_index_version text NOT NULL CHECK (length(btrim(embedding_index_version)) > 0),
   search_tsv tsvector NOT NULL,
   UNIQUE (company_id, id),
   UNIQUE (company_id, memory_id, version),
+  UNIQUE (company_id, memory_id, version, proposer_principal_id),
+  UNIQUE (company_id, memory_id, version, status),
   CHECK (
     (version = 1 AND previous_version IS NULL)
     OR (version > 1 AND previous_version IS NOT NULL AND previous_version = version - 1)
   ),
   CHECK (valid_until IS NULL OR valid_until > valid_from),
+  CHECK ((verification_id IS NULL) = (verified_version IS NULL)),
   CHECK (NOT (epistemic_type = 'Policy' AND status = 'PROMOTED')),
-  CHECK (status <> 'PROMOTED' OR (verification_id IS NOT NULL AND verified_version IS NOT NULL)),
+  CHECK (
+    status NOT IN ('VERIFIED', 'PROMOTED')
+    OR (verification_id IS NOT NULL AND verified_version IS NOT NULL)
+  ),
   FOREIGN KEY (company_id, memory_id) REFERENCES opc.memory_identity(company_id, id),
   FOREIGN KEY (company_id, memory_id, previous_version)
     REFERENCES opc.memory_revision(company_id, memory_id, version),
@@ -119,8 +128,14 @@ CREATE INDEX IF NOT EXISTS idx_memory_revision_company_index_ver
 CREATE INDEX IF NOT EXISTS idx_memory_revision_search_tsv
   ON opc.memory_revision USING gin (search_tsv);
 
+-- Partial HNSW index scoped to PROMOTED revisions.
+-- IMPORTANT (Task 3 / Task 6): ACL-first Hybrid RAG queries MUST evaluate tenant,
+-- principal ACL/scope/purpose/rights_ref, non-revoked source, embedding_index_version,
+-- and bi-temporal max(version) visibility inside a MATERIALIZED CTE BEFORE computing
+-- pgvector `<=>` distance or tsvector ranking (never rely on unfiltered post-HNSW ef_search cutoffs).
 CREATE INDEX IF NOT EXISTS idx_memory_revision_embedding_hnsw
-  ON opc.memory_revision USING hnsw (embedding vector_cosine_ops);
+  ON opc.memory_revision USING hnsw (embedding vector_cosine_ops)
+  WHERE status = 'PROMOTED';
 
 DROP TRIGGER IF EXISTS trg_memory_revision_immutable ON opc.memory_revision;
 CREATE TRIGGER trg_memory_revision_immutable
@@ -140,11 +155,13 @@ CREATE TABLE IF NOT EXISTS opc.memory_verification (
   notes text NOT NULL DEFAULT '',
   created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   UNIQUE (company_id, id),
-  UNIQUE (company_id, memory_id, id, verified_version),
+  UNIQUE (company_id, memory_id, id, verified_version, verdict),
   CHECK (reviewer_principal_id <> proposer_principal_id),
   FOREIGN KEY (company_id, memory_id) REFERENCES opc.memory_identity(company_id, id),
   FOREIGN KEY (company_id, memory_id, verified_version)
     REFERENCES opc.memory_revision(company_id, memory_id, version),
+  FOREIGN KEY (company_id, memory_id, verified_version, proposer_principal_id)
+    REFERENCES opc.memory_revision(company_id, memory_id, version, proposer_principal_id),
   FOREIGN KEY (company_id, proposer_principal_id) REFERENCES opc.principal(company_id, id),
   FOREIGN KEY (company_id, reviewer_principal_id) REFERENCES opc.principal(company_id, id)
 );
@@ -189,8 +206,8 @@ BEGIN
   ) THEN
     ALTER TABLE opc.memory_revision
       ADD CONSTRAINT fk_memory_revision_verification_scope
-      FOREIGN KEY (company_id, memory_id, verification_id, verified_version)
-      REFERENCES opc.memory_verification(company_id, memory_id, id, verified_version);
+      FOREIGN KEY (company_id, memory_id, verification_id, verified_version, required_verification_verdict)
+      REFERENCES opc.memory_verification(company_id, memory_id, id, verified_version, verdict);
   END IF;
 END
 $$;
@@ -209,7 +226,9 @@ CREATE TABLE IF NOT EXISTS opc.memory_head (
   PRIMARY KEY (company_id, memory_id),
   FOREIGN KEY (company_id, memory_id) REFERENCES opc.memory_identity(company_id, id),
   FOREIGN KEY (company_id, memory_id, current_version)
-    REFERENCES opc.memory_revision(company_id, memory_id, version)
+    REFERENCES opc.memory_revision(company_id, memory_id, version),
+  FOREIGN KEY (company_id, memory_id, current_version, latest_status)
+    REFERENCES opc.memory_revision(company_id, memory_id, version, status)
 );
 
 CREATE INDEX IF NOT EXISTS idx_memory_head_company_status
@@ -315,6 +334,8 @@ CREATE TRIGGER trg_asset_lineage_edge_immutable
 -- 2. Unified 8-Kind Capability Registry, Evaluations, Releases & Head
 -- ============================================================================
 
+CREATE SEQUENCE IF NOT EXISTS opc.capability_eval_order_seq START 1;
+
 CREATE TABLE IF NOT EXISTS opc.capability_identity (
   company_id uuid NOT NULL REFERENCES opc.company(id),
   id uuid PRIMARY KEY,
@@ -365,9 +386,12 @@ CREATE TABLE IF NOT EXISTS opc.capability_version (
   worst_case_cost_micro_usd bigint NOT NULL DEFAULT 0 CHECK (worst_case_cost_micro_usd >= 0),
   last_evaluation_id uuid,
   last_quarantined_eval_id uuid,
+  quarantined_at timestamptz,
+  quarantined_at_seq bigint,
   created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   UNIQUE (company_id, id),
+  UNIQUE (company_id, id, producer_principal_id),
   UNIQUE (company_id, capability_id, version),
   UNIQUE (company_id, capability_id, id),
   UNIQUE (company_id, capability_id, id, version),
@@ -388,11 +412,24 @@ AS $$
 DECLARE
   v_eval_cap_version_id uuid;
   v_eval_verdict text;
-  v_eval_created_at timestamptz;
-  v_quarantined_eval_created_at timestamptz;
+  v_eval_reviewer_id uuid;
+  v_eval_seq bigint;
 BEGIN
   IF TG_OP = 'DELETE' THEN
     RAISE EXCEPTION 'immutable capability_version cannot be deleted';
+  END IF;
+
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.status IS DISTINCT FROM 'DRAFT' THEN
+      RAISE EXCEPTION 'capability_version must be inserted in DRAFT status, got %', NEW.status;
+    END IF;
+    IF NEW.last_evaluation_id IS NOT NULL
+      OR NEW.last_quarantined_eval_id IS NOT NULL
+      OR NEW.quarantined_at IS NOT NULL
+      OR NEW.quarantined_at_seq IS NOT NULL THEN
+      RAISE EXCEPTION 'capability_version cannot be inserted with evaluation or quarantine metadata';
+    END IF;
+    RETURN NEW;
   END IF;
 
   IF NEW.company_id IS DISTINCT FROM OLD.company_id
@@ -409,6 +446,14 @@ BEGIN
     OR NEW.worst_case_cost_micro_usd IS DISTINCT FROM OLD.worst_case_cost_micro_usd
     OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
     RAISE EXCEPTION 'immutable capability_version attributes cannot be modified';
+  END IF;
+
+  IF NEW.status <> 'QUARANTINED' AND (
+    NEW.last_quarantined_eval_id IS DISTINCT FROM OLD.last_quarantined_eval_id
+    OR NEW.quarantined_at IS DISTINCT FROM OLD.quarantined_at
+    OR NEW.quarantined_at_seq IS DISTINCT FROM OLD.quarantined_at_seq
+  ) THEN
+    RAISE EXCEPTION 'quarantine metadata cannot be cleared or modified outside QUARANTINED transition';
   END IF;
 
   IF NEW.last_evaluation_id IS DISTINCT FROM OLD.last_evaluation_id THEN
@@ -431,8 +476,7 @@ BEGIN
 
   IF NEW.status = OLD.status THEN
     IF OLD.status = 'EVALUATING'
-      AND NEW.last_evaluation_id IS NOT NULL
-      AND NEW.last_quarantined_eval_id IS NOT DISTINCT FROM OLD.last_quarantined_eval_id THEN
+      AND NEW.last_evaluation_id IS NOT NULL THEN
       IF NEW.updated_at IS NOT DISTINCT FROM OLD.updated_at THEN
         NEW.updated_at := clock_timestamp();
       END IF;
@@ -453,11 +497,9 @@ BEGIN
     RAISE EXCEPTION 'forbidden capability_version status transition from % to %', OLD.status, NEW.status;
   END IF;
 
-  IF NEW.status <> 'QUARANTINED' AND NEW.last_quarantined_eval_id IS DISTINCT FROM OLD.last_quarantined_eval_id THEN
-    RAISE EXCEPTION 'last_quarantined_eval_id cannot be cleared or modified outside QUARANTINED transition';
-  END IF;
-
   IF NEW.status = 'QUARANTINED' THEN
+    NEW.quarantined_at := clock_timestamp();
+    NEW.quarantined_at_seq := nextval('opc.capability_eval_order_seq');
     NEW.last_quarantined_eval_id := COALESCE(
       NEW.last_evaluation_id,
       OLD.last_evaluation_id,
@@ -470,34 +512,33 @@ BEGIN
       RAISE EXCEPTION 'capability_version cannot enter % without last_evaluation_id', NEW.status;
     END IF;
 
-    IF OLD.last_quarantined_eval_id IS NOT NULL AND NEW.last_evaluation_id = OLD.last_quarantined_eval_id THEN
-      RAISE EXCEPTION 'quarantined capability_version cannot resurrect without a new post-quarantine evaluation';
-    END IF;
-
-    SELECT er.capability_version_id, er.verdict, er.created_at
-      INTO v_eval_cap_version_id, v_eval_verdict, v_eval_created_at
+    SELECT er.verdict, er.reviewer_principal_id, er.eval_seq
+      INTO v_eval_verdict, v_eval_reviewer_id, v_eval_seq
       FROM opc.evaluation_record er
       WHERE er.company_id = NEW.company_id
+        AND er.capability_version_id = NEW.id
         AND er.id = NEW.last_evaluation_id;
 
-    IF v_eval_cap_version_id IS DISTINCT FROM NEW.id THEN
+    IF NOT FOUND THEN
       RAISE EXCEPTION 'evaluation_record % does not belong to capability_version %', NEW.last_evaluation_id, NEW.id;
     END IF;
 
-    IF v_eval_verdict <> 'PASS' THEN
+    IF v_eval_verdict IS DISTINCT FROM 'PASS' THEN
       RAISE EXCEPTION 'capability_version cannot enter % with evaluation verdict %', NEW.status, v_eval_verdict;
     END IF;
 
-    IF OLD.last_quarantined_eval_id IS NOT NULL THEN
-      SELECT er.created_at
-        INTO v_quarantined_eval_created_at
-        FROM opc.evaluation_record er
-        WHERE er.company_id = NEW.company_id
-          AND er.id = OLD.last_quarantined_eval_id;
+    IF v_eval_reviewer_id = NEW.producer_principal_id THEN
+      RAISE EXCEPTION 'evaluation_record % violates producer SoD for capability_version %', NEW.last_evaluation_id, NEW.id;
+    END IF;
 
-      IF v_quarantined_eval_created_at IS NOT NULL AND v_eval_created_at < v_quarantined_eval_created_at THEN
-        RAISE EXCEPTION 'quarantined capability_version cannot reuse a pre-quarantine evaluation';
-      END IF;
+    IF OLD.last_quarantined_eval_id IS NOT NULL
+      AND NEW.last_evaluation_id = OLD.last_quarantined_eval_id THEN
+      RAISE EXCEPTION 'quarantined capability_version cannot resurrect without a new post-quarantine evaluation';
+    END IF;
+
+    IF OLD.quarantined_at_seq IS NOT NULL AND v_eval_seq <= OLD.quarantined_at_seq THEN
+      RAISE EXCEPTION 'quarantined capability_version cannot resurrect using pre-quarantine evaluation % (eval_seq % <= quarantined_at_seq %)',
+        NEW.last_evaluation_id, v_eval_seq, OLD.quarantined_at_seq;
     END IF;
   END IF;
 
@@ -511,7 +552,7 @@ $$;
 
 DROP TRIGGER IF EXISTS trg_capability_version_guard ON opc.capability_version;
 CREATE TRIGGER trg_capability_version_guard
-  BEFORE UPDATE OR DELETE ON opc.capability_version
+  BEFORE INSERT OR UPDATE OR DELETE ON opc.capability_version
   FOR EACH ROW
   EXECUTE FUNCTION opc.guard_capability_version_mutation();
 
@@ -527,16 +568,37 @@ CREATE TABLE IF NOT EXISTS opc.evaluation_record (
   verdict text NOT NULL CHECK (verdict IN ('PASS', 'FAIL', 'UNKNOWN')),
   evidence_ref text,
   report_json jsonb NOT NULL DEFAULT '{}'::jsonb,
+  eval_seq bigint NOT NULL DEFAULT nextval('opc.capability_eval_order_seq'),
   created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   UNIQUE (company_id, id),
+  UNIQUE (company_id, capability_version_id, id),
   CHECK (reviewer_principal_id <> producer_principal_id),
   FOREIGN KEY (company_id, capability_version_id) REFERENCES opc.capability_version(company_id, id),
+  FOREIGN KEY (company_id, capability_version_id, producer_principal_id)
+    REFERENCES opc.capability_version(company_id, id, producer_principal_id),
   FOREIGN KEY (company_id, producer_principal_id) REFERENCES opc.principal(company_id, id),
   FOREIGN KEY (company_id, reviewer_principal_id) REFERENCES opc.principal(company_id, id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_evaluation_record_company_cap_ver
   ON opc.evaluation_record (company_id, capability_version_id, created_at DESC);
+
+CREATE OR REPLACE FUNCTION opc.stamp_evaluation_record()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  NEW.eval_seq := nextval('opc.capability_eval_order_seq');
+  NEW.created_at := clock_timestamp();
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_evaluation_record_stamp ON opc.evaluation_record;
+CREATE TRIGGER trg_evaluation_record_stamp
+  BEFORE INSERT ON opc.evaluation_record
+  FOR EACH ROW
+  EXECUTE FUNCTION opc.stamp_evaluation_record();
 
 DROP TRIGGER IF EXISTS trg_evaluation_record_immutable ON opc.evaluation_record;
 CREATE TRIGGER trg_evaluation_record_immutable
@@ -595,7 +657,9 @@ CREATE TABLE IF NOT EXISTS opc.capability_profile_metric (
   CHECK (unknown_count <= sample_size),
   CHECK (observed_passes <= sample_size - unknown_count),
   FOREIGN KEY (company_id, capability_version_id) REFERENCES opc.capability_version(company_id, id),
-  FOREIGN KEY (company_id, evaluation_id) REFERENCES opc.evaluation_record(company_id, id)
+  FOREIGN KEY (company_id, evaluation_id) REFERENCES opc.evaluation_record(company_id, id),
+  FOREIGN KEY (company_id, capability_version_id, evaluation_id)
+    REFERENCES opc.evaluation_record(company_id, capability_version_id, id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_capability_profile_metric_company_cap_ver
@@ -626,6 +690,8 @@ CREATE TABLE IF NOT EXISTS opc.capability_release (
   FOREIGN KEY (company_id, capability_id, capability_version_id, version)
     REFERENCES opc.capability_version(company_id, capability_id, id, version),
   FOREIGN KEY (company_id, evaluation_id) REFERENCES opc.evaluation_record(company_id, id),
+  FOREIGN KEY (company_id, capability_version_id, evaluation_id)
+    REFERENCES opc.evaluation_record(company_id, capability_version_id, id),
   FOREIGN KEY (company_id, approver_principal_id) REFERENCES opc.principal(company_id, id)
 );
 
@@ -650,12 +716,11 @@ CREATE TABLE IF NOT EXISTS opc.capability_head (
   PRIMARY KEY (company_id, capability_id),
   CHECK (NOT (enabled = true AND quarantined = true)),
   CHECK (enabled = false OR active_version_id IS NOT NULL),
+  CHECK ((active_version_id IS NULL) = (active_version IS NULL)),
   FOREIGN KEY (company_id, capability_id) REFERENCES opc.capability_identity(company_id, id),
   FOREIGN KEY (company_id, active_version_id) REFERENCES opc.capability_version(company_id, id),
-  FOREIGN KEY (company_id, capability_id, active_version_id)
-    REFERENCES opc.capability_version(company_id, capability_id, id),
-  FOREIGN KEY (company_id, capability_id, active_version)
-    REFERENCES opc.capability_version(company_id, capability_id, version)
+  FOREIGN KEY (company_id, capability_id, active_version_id, active_version)
+    REFERENCES opc.capability_version(company_id, capability_id, id, version)
 );
 
 CREATE INDEX IF NOT EXISTS idx_capability_head_company_enabled
@@ -687,6 +752,7 @@ CREATE TABLE IF NOT EXISTS opc.execution_experience (
   created_by_principal_id uuid NOT NULL,
   created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   UNIQUE (company_id, id),
+  CHECK (capability_version_id IS NULL OR capability_id IS NOT NULL),
   FOREIGN KEY (company_id, org_id) REFERENCES opc.organization(company_id, id),
   FOREIGN KEY (company_id, task_id) REFERENCES opc.task(company_id, id),
   FOREIGN KEY (company_id, capability_id) REFERENCES opc.capability_identity(company_id, id),
@@ -709,6 +775,9 @@ CREATE INDEX IF NOT EXISTS idx_execution_experience_company_index_ver
 CREATE INDEX IF NOT EXISTS idx_execution_experience_search_tsv
   ON opc.execution_experience USING gin (search_tsv);
 
+-- IMPORTANT (Task 6): Execution RAG queries MUST pre-filter tenant, ACL, live
+-- capability_head.enabled = true / quarantined = false, and embedding_index_version
+-- inside a MATERIALIZED CTE before vector `<=>` or tsvector ranking.
 CREATE INDEX IF NOT EXISTS idx_execution_experience_embedding_hnsw
   ON opc.execution_experience USING hnsw (embedding vector_cosine_ops);
 
@@ -790,6 +859,82 @@ CREATE TABLE IF NOT EXISTS opc.change_decision (
 CREATE INDEX IF NOT EXISTS idx_change_decision_company_proposal
   ON opc.change_decision (company_id, proposal_id, created_at DESC);
 
+CREATE OR REPLACE FUNCTION opc.guard_change_decision_insert()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  v_proposer_id uuid;
+  v_implementer_id uuid;
+  v_evaluator_id uuid;
+  v_target_cap_ver_id uuid;
+  v_eval_cap_ver_id uuid;
+  v_eval_verdict text;
+  v_eval_reviewer_id uuid;
+BEGIN
+  IF NEW.decision IN ('CANARY', 'PROMOTE') THEN
+    SELECT cp.proposer_principal_id,
+           cp.implementer_principal_id,
+           cp.evaluator_principal_id,
+           cp.target_capability_version_id
+      INTO v_proposer_id, v_implementer_id, v_evaluator_id, v_target_cap_ver_id
+      FROM opc.change_proposal cp
+      WHERE cp.company_id = NEW.company_id
+        AND cp.id = NEW.proposal_id;
+
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'change_proposal % not found for company %', NEW.proposal_id, NEW.company_id;
+    END IF;
+
+    IF NEW.decider_principal_id = v_proposer_id THEN
+      RAISE EXCEPTION 'change_decision % violates 3-domain SoD: decider cannot be proposer', NEW.decision;
+    END IF;
+
+    IF v_implementer_id IS NOT NULL AND NEW.decider_principal_id = v_implementer_id THEN
+      RAISE EXCEPTION 'change_decision % violates 3-domain SoD: decider cannot be implementer', NEW.decision;
+    END IF;
+
+    IF v_evaluator_id IS NOT NULL AND NEW.decider_principal_id = v_evaluator_id THEN
+      RAISE EXCEPTION 'change_decision % violates 3-domain SoD: decider cannot be evaluator', NEW.decision;
+    END IF;
+
+    IF NEW.evaluation_id IS NOT NULL THEN
+      SELECT er.capability_version_id, er.verdict, er.reviewer_principal_id
+        INTO v_eval_cap_ver_id, v_eval_verdict, v_eval_reviewer_id
+        FROM opc.evaluation_record er
+        WHERE er.company_id = NEW.company_id
+          AND er.id = NEW.evaluation_id;
+
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'evaluation_record % not found for company %', NEW.evaluation_id, NEW.company_id;
+      END IF;
+
+      IF v_target_cap_ver_id IS NOT NULL AND v_eval_cap_ver_id IS DISTINCT FROM v_target_cap_ver_id THEN
+        RAISE EXCEPTION 'change_decision evaluation_id % does not match proposal target_capability_version_id %',
+          NEW.evaluation_id, v_target_cap_ver_id;
+      END IF;
+
+      IF v_eval_verdict IS DISTINCT FROM 'PASS' THEN
+        RAISE EXCEPTION 'change_decision % cannot cite evaluation % with verdict %',
+          NEW.decision, NEW.evaluation_id, v_eval_verdict;
+      END IF;
+
+      IF v_eval_reviewer_id = NEW.decider_principal_id THEN
+        RAISE EXCEPTION 'change_decision % violates 3-domain SoD: decider cannot be evaluation reviewer', NEW.decision;
+      END IF;
+    END IF;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_change_decision_sod ON opc.change_decision;
+CREATE TRIGGER trg_change_decision_sod
+  BEFORE INSERT ON opc.change_decision
+  FOR EACH ROW
+  EXECUTE FUNCTION opc.guard_change_decision_insert();
+
 DROP TRIGGER IF EXISTS trg_change_decision_immutable ON opc.change_decision;
 CREATE TRIGGER trg_change_decision_immutable
   BEFORE UPDATE OR DELETE ON opc.change_decision
@@ -842,6 +987,7 @@ CREATE TABLE IF NOT EXISTS opc.experiment_variant (
   UNIQUE (company_id, experiment_id, id),
   UNIQUE (company_id, experiment_id, arm_code),
   UNIQUE (company_id, experiment_id, namespace_key),
+  CHECK (capability_version_id IS NULL OR capability_id IS NOT NULL),
   FOREIGN KEY (company_id, experiment_id) REFERENCES opc.experiment(company_id, id),
   FOREIGN KEY (company_id, capability_id) REFERENCES opc.capability_identity(company_id, id),
   FOREIGN KEY (company_id, capability_version_id) REFERENCES opc.capability_version(company_id, id),
