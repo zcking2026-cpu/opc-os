@@ -9,3 +9,4 @@ export const ORG_PACKAGE_VERSION =
   `${OPC_PHASE_ZERO_VERSION}/${DOMAIN_CONTRACT_VERSION}/${KERNEL_PACKAGE_VERSION}` as const;
 
 export * from './org-tree.js';
+export * from './lca-router.js';
