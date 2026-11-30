@@ -815,6 +815,7 @@ type CommercialTenantTable =
   | 'opc.order_ref'
   | 'opc.customer_commitment'
   | 'opc.fulfillment'
+  | 'opc.fulfillment_acceptance'
   | 'opc.support_case';
 
 interface TenantRefCheck {
@@ -2437,6 +2438,7 @@ export async function acceptFulfillment(
 
           const nestedOverrides = await collectNestedCompanyContext(tx.client, tx.companyId, [
             { table: 'opc.customer_commitment', id: requestedCommitmentId },
+            { table: 'opc.fulfillment_acceptance', id: requestedAcceptanceId },
           ]);
           const nestedIds: CompanyId[] = [...(nestedOverrides.resource?.nestedCompanyIds ?? [])];
           if (fulRow.company_id !== tx.companyId) {
@@ -2539,31 +2541,22 @@ export async function acceptFulfillment(
             );
           }
 
-          // Guarantee strictly monotonic recorded_at per fulfillment even within the same microsecond.
-          const maxRes = await tx.client.query<{ readonly max_recorded_at: Date | string | null }>(
-            `SELECT MAX(recorded_at) AS max_recorded_at
-             FROM opc.fulfillment_acceptance
-             WHERE company_id = $1 AND fulfillment_id = $2`,
-            [tx.companyId, targetFulfillmentId],
-          );
-          const prevMax = maxRes.rows[0]?.max_recorded_at ?? null;
-          const prevMaxIso =
-            prevMax !== null
-              ? parseTimestampColumn(prevMax, 'fulfillment_acceptance.recorded_at').iso
-              : null;
-
+          // Guarantee strictly monotonic recorded_at per fulfillment directly in PostgreSQL
+          // without JS Date millisecond truncation across rapid verdicts within 1ms.
           const insertRes = await tx.client.query<RawFulfillmentAcceptanceRow>(
             `INSERT INTO opc.fulfillment_acceptance (
                company_id, id, commitment_id, fulfillment_id, producer_principal_id,
                reviewer_principal_id, verdict, evidence_ref, recorded_at
-             ) VALUES (
+             )
+             SELECT
                $1, $2, $3, $4, $5,
                $6, $7, $8,
                GREATEST(
                  $9::timestamptz,
-                 COALESCE($10::timestamptz + interval '1 microsecond', $9::timestamptz)
+                 COALESCE(MAX(recorded_at) + interval '1 microsecond', $9::timestamptz)
                )
-             )
+             FROM opc.fulfillment_acceptance
+             WHERE company_id = $1 AND fulfillment_id = $4
              RETURNING company_id, id, commitment_id, fulfillment_id, producer_principal_id,
                        reviewer_principal_id, verdict, evidence_ref, recorded_at`,
             [
@@ -2576,7 +2569,6 @@ export async function acceptFulfillment(
               verdict,
               evidenceRef,
               tx.nowIso,
-              prevMaxIso,
             ],
           );
           const view = mapFulfillmentAcceptanceRow(insertRes.rows[0]!);

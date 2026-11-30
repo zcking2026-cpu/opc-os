@@ -31,8 +31,10 @@ import {
   OpcError,
   commitmentId,
   customerRefId,
+  fulfillmentAcceptanceId,
   microUsd,
   orderRefId,
+  principalId,
   productId,
   projectId,
   supportCaseId,
@@ -784,8 +786,67 @@ describe('M4 Task 3: @opc/operations Commercial Projects, Products, Commitments,
         verdict: 'DISPUTED',
         evidenceRef: 'ev:qa-handover-gap',
       });
+      // >= 3 rapid verdicts within sub-millisecond window: ACCEPTED -> DISPUTED -> ACCEPTED -> DISPUTED
+      await acceptFulfillment(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: reviewer.result.principalId,
+        idempotencyKey: 'acc-ful-3-rapid-2',
+        commitmentId: commitment.result.commitmentId,
+        fulfillmentId: ful3.result.fulfillmentId,
+        verdict: 'ACCEPTED',
+        evidenceRef: 'ev:qa-handover-rapid-2',
+      });
+      await acceptFulfillment(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: reviewer.result.principalId,
+        idempotencyKey: 'acc-ful-3-rapid-3',
+        commitmentId: commitment.result.commitmentId,
+        fulfillmentId: ful3.result.fulfillmentId,
+        verdict: 'DISPUTED',
+        evidenceRef: 'ev:qa-handover-rapid-3',
+      });
+      await acceptFulfillment(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: reviewer.result.principalId,
+        idempotencyKey: 'acc-ful-3-rapid-4',
+        commitmentId: commitment.result.commitmentId,
+        fulfillmentId: ful3.result.fulfillmentId,
+        verdict: 'ACCEPTED',
+        evidenceRef: 'ev:qa-handover-rapid-4',
+      });
+      await acceptFulfillment(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: reviewer.result.principalId,
+        idempotencyKey: 'acc-ful-3-rapid-5',
+        commitmentId: commitment.result.commitmentId,
+        fulfillmentId: ful3.result.fulfillmentId,
+        verdict: 'DISPUTED',
+        evidenceRef: 'ev:qa-handover-rapid-5',
+      });
 
-      // Disputed latest acceptance blocks FULFILLED with CONFLICT_CAS
+      const ful3VerdictOrder = await pool.query<{
+        readonly verdict: string;
+        readonly strictly_after_prev: boolean;
+      }>(
+        `SELECT
+           verdict,
+           (lag(recorded_at) OVER (ORDER BY recorded_at ASC) IS NULL
+            OR recorded_at > lag(recorded_at) OVER (ORDER BY recorded_at ASC)) AS strictly_after_prev
+         FROM opc.fulfillment_acceptance
+         WHERE company_id = $1 AND fulfillment_id = $2
+         ORDER BY recorded_at ASC`,
+        [seeded.companyId, ful3.result.fulfillmentId],
+      );
+      expect(ful3VerdictOrder.rows.map((r) => r.verdict)).toEqual([
+        'DISPUTED',
+        'ACCEPTED',
+        'DISPUTED',
+        'ACCEPTED',
+        'DISPUTED',
+      ]);
+      expect(ful3VerdictOrder.rows.every((r) => r.strictly_after_prev)).toBe(true);
+
+      // Disputed latest acceptance deterministically wins & blocks FULFILLED with CONFLICT_CAS
       await expectOpcErrorCode(
         transitionCustomerCommitment(bus, {
           companyId: seeded.companyId,
@@ -820,7 +881,7 @@ describe('M4 Task 3: @opc/operations Commercial Projects, Products, Commitments,
       expect(fulfilledComm.result.state).toBe('FULFILLED');
       expect(fulfilledComm.result.version).toBe(3);
 
-      // Further fulfillment on terminal FULFILLED commitment rejected
+      // Further fulfillment and acceptance on terminal FULFILLED commitment rejected
       await expectOpcErrorCode(
         recordFulfillment(bus, {
           companyId: seeded.companyId,
@@ -829,6 +890,18 @@ describe('M4 Task 3: @opc/operations Commercial Projects, Products, Commitments,
           commitmentId: commitment.result.commitmentId,
           evidenceRef: 'ev:late',
           scopePartRef: 'extra',
+        }),
+        'INVALID_STATE_TRANSITION',
+      );
+      await expectOpcErrorCode(
+        acceptFulfillment(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: reviewer.result.principalId,
+          idempotencyKey: 'acc-after-fulfilled-fail',
+          commitmentId: commitment.result.commitmentId,
+          fulfillmentId: ful3.result.fulfillmentId,
+          verdict: 'DISPUTED',
+          evidenceRef: 'ev:late-dispute',
         }),
         'INVALID_STATE_TRANSITION',
       );
@@ -1185,6 +1258,92 @@ describe('M4 Task 3: @opc/operations Commercial Projects, Products, Commitments,
       );
       expect(cycleErr2.message).toMatch(/cycle/i);
 
+      // Transferring to a terminal (CANCELLED or FULFILLED) successor fails VALIDATION_ERROR
+      const cancelledSuccessor = await authorizeCustomerCommitment(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'comm-a-cancelled-target',
+        customerId: custA.result.customerId,
+        orderId: ordA.result.orderId,
+        productId: nextProd.result.productId,
+        productVersion: 1,
+        scopeRef: 'scope:cancelled-target',
+        acceptanceRef: 'acc:cancelled-target',
+        authorizationRef: 'auth:cancelled-target',
+      });
+      await transitionCustomerCommitment(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'comm-a-cancel-it',
+        commitmentId: cancelledSuccessor.result.commitmentId,
+        targetState: 'CANCELLED',
+        expectedVersion: 1,
+      });
+      await expectOpcErrorCode(
+        transitionCustomerCommitment(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'xfer-to-cancelled-fail',
+          commitmentId: commA3.result.commitmentId,
+          targetState: 'TRANSFERRED',
+          expectedVersion: 1,
+          successorCommitmentId: cancelledSuccessor.result.commitmentId,
+          transferEvidenceRef: 'xfer:to-cancelled',
+        }),
+        'VALIDATION_ERROR',
+      );
+
+      const fulfilledSuccessor = await authorizeCustomerCommitment(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'comm-a-fulfilled-target',
+        customerId: custA.result.customerId,
+        orderId: ordA.result.orderId,
+        productId: nextProd.result.productId,
+        productVersion: 1,
+        scopeRef: 'scope:fulfilled-target',
+        acceptanceRef: 'acc:fulfilled-target',
+        authorizationRef: 'auth:fulfilled-target',
+      });
+      const fulSucc = await recordFulfillment(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: agent.result.principalId,
+        idempotencyKey: 'ful-succ-target',
+        commitmentId: fulfilledSuccessor.result.commitmentId,
+        evidenceRef: 'ev:succ',
+        scopePartRef: 'scope:fulfilled-target',
+      });
+      await acceptFulfillment(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'acc-succ-target',
+        commitmentId: fulfilledSuccessor.result.commitmentId,
+        fulfillmentId: fulSucc.result.fulfillmentId,
+        verdict: 'ACCEPTED',
+        evidenceRef: 'ev:acc-succ',
+      });
+      await transitionCustomerCommitment(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'comm-a-fulfill-it',
+        commitmentId: fulfilledSuccessor.result.commitmentId,
+        targetState: 'FULFILLED',
+        expectedVersion: 1,
+      });
+      await expectOpcErrorCode(
+        transitionCustomerCommitment(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'xfer-to-fulfilled-fail',
+          commitmentId: commA3.result.commitmentId,
+          targetState: 'TRANSFERRED',
+          expectedVersion: 1,
+          successorCommitmentId: fulfilledSuccessor.result.commitmentId,
+          transferEvidenceRef: 'xfer:to-fulfilled',
+        }),
+        'VALIDATION_ERROR',
+      );
+
       // Move support case OPEN -> INVESTIGATING -> RESOLVED (unclosed!) -> STILL blocks product retirement!
       await transitionSupportCase(bus, {
         companyId: seeded.companyId,
@@ -1352,7 +1511,7 @@ describe('M4 Task 3: @opc/operations Commercial Projects, Products, Commitments,
         evidenceRef: 'ev:a',
         scopePartRef: 'scope:a',
       });
-      await acceptFulfillment(bus, {
+      const accA = await acceptFulfillment(bus, {
         companyId: companyA.companyId,
         actorPrincipalId: companyA.founderPrincipalId,
         idempotencyKey: 'iso-acc-a',
@@ -1431,6 +1590,133 @@ describe('M4 Task 3: @opc/operations Commercial Projects, Products, Commitments,
         }),
         'NOT_FOUND_OR_FORBIDDEN',
       );
+
+      // Cross-tenant ownerPrincipalId and acceptanceId collision fail opaque NOT_FOUND_OR_FORBIDDEN
+      await expectOpcErrorCode(
+        createProject(bus, {
+          companyId: companyB.companyId,
+          actorPrincipalId: companyB.founderPrincipalId,
+          idempotencyKey: 'x-owner-proj',
+          ownerPrincipalId: principalId(companyA.founderPrincipalId),
+          name: 'Cross-Tenant Owner',
+          goalRef: 'goal:x',
+          acceptanceRef: 'acc:x',
+        }),
+        'NOT_FOUND_OR_FORBIDDEN',
+      );
+      const prodB = await createProduct(bus, {
+        companyId: companyB.companyId,
+        actorPrincipalId: companyB.founderPrincipalId,
+        idempotencyKey: 'iso-prod-b',
+        name: 'Beta Product',
+        maintenanceRef: 'runbook:b',
+      });
+      await publishProductVersion(bus, {
+        companyId: companyB.companyId,
+        actorPrincipalId: companyB.founderPrincipalId,
+        idempotencyKey: 'iso-pv-b',
+        productId: prodB.result.productId,
+        releaseDecisionRef: 'rel:b',
+        verificationRef: 'verif:b',
+      });
+      await transitionProduct(bus, {
+        companyId: companyB.companyId,
+        actorPrincipalId: companyB.founderPrincipalId,
+        idempotencyKey: 'iso-op-b',
+        productId: prodB.result.productId,
+        targetState: 'OPERATING',
+        expectedVersion: 1,
+      });
+      const custB = await registerCustomerRef(bus, {
+        companyId: companyB.companyId,
+        actorPrincipalId: companyB.founderPrincipalId,
+        idempotencyKey: 'iso-cust-b',
+        provider: 'stripe',
+        providerAccount: 'acct_b',
+        externalKey: 'cus_b',
+        displayName: 'Beta Customer',
+        rightsRef: 'rights:b',
+      });
+      const ordB = await observeOrderRef(bus, {
+        companyId: companyB.companyId,
+        actorPrincipalId: companyB.founderPrincipalId,
+        idempotencyKey: 'iso-ord-b',
+        customerId: custB.result.customerId,
+        provider: 'stripe',
+        providerAccount: 'acct_b',
+        externalKey: 'ord_b',
+        currency: 'USD',
+        currencyExponent: 2,
+      });
+      const commB = await authorizeCustomerCommitment(bus, {
+        companyId: companyB.companyId,
+        actorPrincipalId: companyB.founderPrincipalId,
+        idempotencyKey: 'iso-comm-b',
+        customerId: custB.result.customerId,
+        orderId: ordB.result.orderId,
+        productId: prodB.result.productId,
+        productVersion: 1,
+        scopeRef: 'scope:b',
+        acceptanceRef: 'acc:b',
+        authorizationRef: 'auth:b',
+      });
+      const fulB = await recordFulfillment(bus, {
+        companyId: companyB.companyId,
+        actorPrincipalId: companyB.t0WorkerPrincipalId,
+        idempotencyKey: 'iso-ful-b',
+        commitmentId: commB.result.commitmentId,
+        evidenceRef: 'ev:b',
+        scopePartRef: 'scope:b',
+      });
+      await expectOpcErrorCode(
+        acceptFulfillment(bus, {
+          companyId: companyB.companyId,
+          actorPrincipalId: companyB.founderPrincipalId,
+          idempotencyKey: 'x-acc-id-collision',
+          acceptanceId: fulfillmentAcceptanceId(accA.result.acceptanceId),
+          commitmentId: commB.result.commitmentId,
+          fulfillmentId: fulB.result.fulfillmentId,
+          verdict: 'ACCEPTED',
+          evidenceRef: 'ev:x-acc-id',
+        }),
+        'NOT_FOUND_OR_FORBIDDEN',
+      );
+
+      // Invalid list* limits (<= 0 or > 1000) fail VALIDATION_ERROR
+      for (const badLimit of [0, -1, 1001]) {
+        await expectOpcErrorCode(
+          listProjects(bus, {
+            companyId: companyA.companyId,
+            actorPrincipalId: companyA.founderPrincipalId,
+            limit: badLimit,
+          }),
+          'VALIDATION_ERROR',
+        );
+        await expectOpcErrorCode(
+          listProducts(bus, {
+            companyId: companyA.companyId,
+            actorPrincipalId: companyA.founderPrincipalId,
+            limit: badLimit,
+          }),
+          'VALIDATION_ERROR',
+        );
+        await expectOpcErrorCode(
+          listCustomerCommitments(bus, {
+            companyId: companyA.companyId,
+            actorPrincipalId: companyA.founderPrincipalId,
+            limit: badLimit,
+          }),
+          'VALIDATION_ERROR',
+        );
+        await expectOpcErrorCode(
+          listSupportCases(bus, {
+            companyId: companyA.companyId,
+            actorPrincipalId: companyA.founderPrincipalId,
+            limit: badLimit,
+          }),
+          'VALIDATION_ERROR',
+        );
+      }
 
       // StopCompany blocks mutations while preserving read-only QueryAuthorizedView visibility
       await stopCompany(bus, {
