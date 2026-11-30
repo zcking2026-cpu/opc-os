@@ -78,6 +78,14 @@ export type MissionId = BrandId<'MissionId'>;
 export type AttentionItemId = BrandId<'AttentionItemId'>;
 export type RecoveryDrillId = BrandId<'RecoveryDrillId'>;
 export type BackupSnapshotId = BrandId<'BackupSnapshotId'>;
+export type OperationWindowId = BrandId<'OperationWindowId'>;
+export type SloSnapshotId = BrandId<'SloSnapshotId'>;
+export type RetrospectiveId = BrandId<'RetrospectiveId'>;
+export type TechDebtId = BrandId<'TechDebtId'>;
+export type AssetRetirementId = BrandId<'AssetRetirementId'>;
+export type ContinuityPlanId = BrandId<'ContinuityPlanId'>;
+export type ContinuityDrillId = BrandId<'ContinuityDrillId'>;
+export type DegradationEventId = BrandId<'DegradationEventId'>;
 
 export const CompanyIdSchema = createBrandIdSchema('CompanyId');
 export const PrincipalIdSchema = createBrandIdSchema('PrincipalId');
@@ -126,6 +134,14 @@ export const MissionIdSchema = createBrandIdSchema('MissionId');
 export const AttentionItemIdSchema = createBrandIdSchema('AttentionItemId');
 export const RecoveryDrillIdSchema = createBrandIdSchema('RecoveryDrillId');
 export const BackupSnapshotIdSchema = createBrandIdSchema('BackupSnapshotId');
+export const OperationWindowIdSchema = createBrandIdSchema('OperationWindowId');
+export const SloSnapshotIdSchema = createBrandIdSchema('SloSnapshotId');
+export const RetrospectiveIdSchema = createBrandIdSchema('RetrospectiveId');
+export const TechDebtIdSchema = createBrandIdSchema('TechDebtId');
+export const AssetRetirementIdSchema = createBrandIdSchema('AssetRetirementId');
+export const ContinuityPlanIdSchema = createBrandIdSchema('ContinuityPlanId');
+export const ContinuityDrillIdSchema = createBrandIdSchema('ContinuityDrillId');
+export const DegradationEventIdSchema = createBrandIdSchema('DegradationEventId');
 
 export function companyId(value: string): CompanyId {
   return parseBrandId(CompanyIdSchema, value, 'CompanyId');
@@ -313,4 +329,36 @@ export function recoveryDrillId(value: string): RecoveryDrillId {
 
 export function backupSnapshotId(value: string): BackupSnapshotId {
   return parseBrandId(BackupSnapshotIdSchema, value, 'BackupSnapshotId');
+}
+
+export function operationWindowId(value: string): OperationWindowId {
+  return parseBrandId(OperationWindowIdSchema, value, 'OperationWindowId');
+}
+
+export function sloSnapshotId(value: string): SloSnapshotId {
+  return parseBrandId(SloSnapshotIdSchema, value, 'SloSnapshotId');
+}
+
+export function retrospectiveId(value: string): RetrospectiveId {
+  return parseBrandId(RetrospectiveIdSchema, value, 'RetrospectiveId');
+}
+
+export function techDebtId(value: string): TechDebtId {
+  return parseBrandId(TechDebtIdSchema, value, 'TechDebtId');
+}
+
+export function assetRetirementId(value: string): AssetRetirementId {
+  return parseBrandId(AssetRetirementIdSchema, value, 'AssetRetirementId');
+}
+
+export function continuityPlanId(value: string): ContinuityPlanId {
+  return parseBrandId(ContinuityPlanIdSchema, value, 'ContinuityPlanId');
+}
+
+export function continuityDrillId(value: string): ContinuityDrillId {
+  return parseBrandId(ContinuityDrillIdSchema, value, 'ContinuityDrillId');
+}
+
+export function degradationEventId(value: string): DegradationEventId {
+  return parseBrandId(DegradationEventIdSchema, value, 'DegradationEventId');
 }

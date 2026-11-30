@@ -95,16 +95,42 @@ import {
   updateAttentionSilencePolicyApi,
   updateQuotaPolicy,
   verifyMemoryApi,
+  captureSloSnapshotApi,
+  evaluateAssetRetirementApi,
+  executeAssetRetirementApi,
+  executeContinuityDrillApi,
+  fetchAssetInventoryHealth,
+  fetchAssetRetirements,
+  fetchContinuityDrills,
+  fetchContinuityPlans,
+  fetchDegradationState,
+  fetchOperationWindows,
+  fetchRetrospectives,
+  fetchSloSnapshots,
+  fetchTechDebtItems,
+  recordRetrospectiveApi,
+  registerContinuityPlanApi,
+  registerOperationWindowApi,
+  registerTechDebtItemApi,
+  transitionDegradationTierApi,
+  transitionOperationWindowApi,
+  transitionTechDebtItemApi,
   verifyStepApi,
   type AgentBlueprintDto,
   type AgentManifestDto,
   type AgentRetirementReadinessDto,
   type ArtifactGcPlanResultDto,
+  type AssetInventoryHealthDto,
+  type AssetRetirementReadinessDto,
+  type AssetRetirementRecordDto,
   type AttentionInboxDto,
   type BackupSnapshotDto,
   type CapabilityListEntryDto,
   type ChangeProposalDto,
   type CommercialFactListEntryDto,
+  type ContinuityDrillRecordDto,
+  type ContinuityPlanDto,
+  type CurrentDegradationStateDto,
   type CustomerCommitmentListEntryDto,
   type ExperimentListEntryDto,
   type ExperimentReportDto,
@@ -115,6 +141,8 @@ import {
   type MemoryConflictDto,
   type MemoryListEntryDto,
   type OfflineReplayDebugResultDto,
+  type OperationWindowDto,
+  type OperationalRetrospectiveDto,
   type OrgRouteRecordDto,
   type OrgTreeSnapshotDto,
   type OutboxEventDto,
@@ -129,12 +157,15 @@ import {
   type RevokeMemoryResponseDto,
   type ScanProactiveUtcSlotResultDto,
   type ServiceContractDto,
+  type SloSnapshotDto,
   type SupportCaseDto,
+  type TechDebtItemDto,
 } from './api';
 import { BusinessRevenueTab } from './components/BusinessRevenueTab';
 import { CapabilitiesTab } from './components/CapabilitiesTab';
 import { EvolutionLabTab } from './components/EvolutionLabTab';
 import { HrLifecycleTab } from './components/HrLifecycleTab';
+import { MaturityContinuityTab } from './components/MaturityContinuityTab';
 import { MemoryRagTab } from './components/MemoryRagTab';
 import { OrgServicesTab } from './components/OrgServicesTab';
 import { ProactiveAttentionTab } from './components/ProactiveAttentionTab';
@@ -154,7 +185,8 @@ type ConsoleTabId =
   | 'evolution'
   | 'business'
   | 'proactive'
-  | 'reliability';
+  | 'reliability'
+  | 'maturity';
 
 const CONSOLE_TABS: readonly { readonly id: ConsoleTabId; readonly label: string }[] = [
   { id: 'overview', label: 'Control Overview' },
@@ -167,6 +199,7 @@ const CONSOLE_TABS: readonly { readonly id: ConsoleTabId; readonly label: string
   { id: 'business', label: 'Business & Revenue' },
   { id: 'proactive', label: 'Proactive & Attention' },
   { id: 'reliability', label: 'Replay & DR Reliability' },
+  { id: 'maturity', label: 'Maturity & Continuity' },
 ];
 
 function isAbortException(err: unknown): boolean {
@@ -242,6 +275,25 @@ export function App() {
   const [recoveryDrills, setRecoveryDrills] = useState<readonly RecoveryDrillDto[]>([]);
   const [gcPlanResult, setGcPlanResult] = useState<ArtifactGcPlanResultDto | null>(null);
 
+  // Phase 5 M5 state projections
+  const [operationWindows, setOperationWindows] = useState<readonly OperationWindowDto[]>([]);
+  const [sloSnapshots, setSloSnapshots] = useState<readonly SloSnapshotDto[]>([]);
+  const [retrospectives, setRetrospectives] = useState<readonly OperationalRetrospectiveDto[]>([]);
+  const [techDebtItems, setTechDebtItems] = useState<readonly TechDebtItemDto[]>([]);
+  const [assetInventoryHealth, setAssetInventoryHealth] = useState<AssetInventoryHealthDto | null>(
+    null,
+  );
+  const [retirementEvaluation, setRetirementEvaluation] =
+    useState<AssetRetirementReadinessDto | null>(null);
+  const [assetRetirements, setAssetRetirements] = useState<readonly AssetRetirementRecordDto[]>(
+    [],
+  );
+  const [continuityPlans, setContinuityPlans] = useState<readonly ContinuityPlanDto[]>([]);
+  const [continuityDrills, setContinuityDrills] = useState<readonly ContinuityDrillRecordDto[]>(
+    [],
+  );
+  const [degradationState, setDegradationState] = useState<CurrentDegradationStateDto | null>(null);
+
   const [errorBanner, setErrorBanner] = useState<{
     code: string;
     message: string;
@@ -267,6 +319,7 @@ export function App() {
   const attributionSeqRef = useRef<number>(0);
   const replaySeqRef = useRef<number>(0);
   const gcSeqRef = useRef<number>(0);
+  const retirementEvalSeqRef = useRef<number>(0);
   const activeAbortRef = useRef<AbortController | null>(null);
   const retirementAbortRef = useRef<AbortController | null>(null);
   const experimentAbortRef = useRef<AbortController | null>(null);
@@ -274,6 +327,7 @@ export function App() {
   const attributionAbortRef = useRef<AbortController | null>(null);
   const replayAbortRef = useRef<AbortController | null>(null);
   const gcAbortRef = useRef<AbortController | null>(null);
+  const retirementEvalAbortRef = useRef<AbortController | null>(null);
   const selectedExperimentIdRef = useRef<string>(selectedExperimentId);
   const activeTokenRef = useRef<string>(activeToken);
 
@@ -293,6 +347,7 @@ export function App() {
     attributionSeqRef.current += 1;
     replaySeqRef.current += 1;
     gcSeqRef.current += 1;
+    retirementEvalSeqRef.current += 1;
     ragAbortRef.current?.abort();
     ragAbortRef.current = null;
     attributionAbortRef.current?.abort();
@@ -301,6 +356,8 @@ export function App() {
     replayAbortRef.current = null;
     gcAbortRef.current?.abort();
     gcAbortRef.current = null;
+    retirementEvalAbortRef.current?.abort();
+    retirementEvalAbortRef.current = null;
     setOrgTree(null);
     setServices([]);
     setOrgRoutes([]);
@@ -334,6 +391,16 @@ export function App() {
     setBackupSnapshots([]);
     setRecoveryDrills([]);
     setGcPlanResult(null);
+    setOperationWindows([]);
+    setSloSnapshots([]);
+    setRetrospectives([]);
+    setTechDebtItems([]);
+    setAssetInventoryHealth(null);
+    setRetirementEvaluation(null);
+    setAssetRetirements([]);
+    setContinuityPlans([]);
+    setContinuityDrills([]);
+    setDegradationState(null);
     setRearmApprovalRef('');
     setRearmInventoryRef('');
     setStopReason('operator_emergency_stop');
@@ -395,6 +462,15 @@ export function App() {
           inboxRes,
           backupList,
           drillList,
+          windowList,
+          snapshotList,
+          retroList,
+          debtList,
+          inventoryHealth,
+          retirementList,
+          planList,
+          contDrillList,
+          degState,
         ] = await Promise.all([
           fetchOverview(tokenToUse, controller.signal),
           fetchPendingApprovals(tokenToUse, controller.signal),
@@ -420,6 +496,15 @@ export function App() {
           fetchAttentionInbox(tokenToUse, false, controller.signal),
           fetchBackupSnapshots(tokenToUse, controller.signal),
           fetchRecoveryDrills(tokenToUse, controller.signal),
+          fetchOperationWindows(tokenToUse, controller.signal),
+          fetchSloSnapshots(tokenToUse, undefined, controller.signal),
+          fetchRetrospectives(tokenToUse, undefined, controller.signal),
+          fetchTechDebtItems(tokenToUse, controller.signal),
+          fetchAssetInventoryHealth(tokenToUse, controller.signal),
+          fetchAssetRetirements(tokenToUse, controller.signal),
+          fetchContinuityPlans(tokenToUse, controller.signal),
+          fetchContinuityDrills(tokenToUse, controller.signal),
+          fetchDegradationState(tokenToUse, controller.signal),
         ]);
         if (
           reqId !== requestSeqRef.current ||
@@ -501,6 +586,15 @@ export function App() {
         setAttentionInbox(inboxRes);
         setBackupSnapshots(backupList);
         setRecoveryDrills(drillList);
+        setOperationWindows(windowList);
+        setSloSnapshots(snapshotList);
+        setRetrospectives(retroList);
+        setTechDebtItems(debtList);
+        setAssetInventoryHealth(inventoryHealth);
+        setAssetRetirements(retirementList);
+        setContinuityPlans(planList);
+        setContinuityDrills(contDrillList);
+        setDegradationState(degState);
         if (selectedExperimentIdRef.current === currentSelectedExpId) {
           if (targetExp !== undefined) {
             selectedExperimentIdRef.current = targetExp.experimentId;
@@ -552,6 +646,7 @@ export function App() {
       attributionSeqRef.current += 1;
       replaySeqRef.current += 1;
       gcSeqRef.current += 1;
+      retirementEvalSeqRef.current += 1;
       activeAbortRef.current?.abort();
       activeAbortRef.current = null;
       retirementAbortRef.current?.abort();
@@ -566,6 +661,8 @@ export function App() {
       replayAbortRef.current = null;
       gcAbortRef.current?.abort();
       gcAbortRef.current = null;
+      retirementEvalAbortRef.current?.abort();
+      retirementEvalAbortRef.current = null;
     };
   }, [activeToken, refreshAll]);
 
@@ -1006,6 +1103,59 @@ export function App() {
     [handleApiError],
   );
 
+  const handleEvaluateRetirement = useCallback(
+    async (input: {
+      readonly assetRef: string;
+      readonly assetKind: string;
+      readonly criticality: 'CRITICAL_GUARD' | 'STANDARD' | 'LOW';
+      readonly explicitCriticalOverrideApproval?: boolean;
+      readonly criticalOverrideReason?: string | null;
+      readonly unknownDependenciesCount?: number;
+    }): Promise<boolean> => {
+      const tokenForRequest = activeTokenRef.current;
+      if (tokenForRequest.length === 0) {
+        return false;
+      }
+      const seq = ++retirementEvalSeqRef.current;
+      retirementEvalAbortRef.current?.abort();
+      const controller = new AbortController();
+      retirementEvalAbortRef.current = controller;
+      setBusyAction(true);
+      setErrorBanner(null);
+      try {
+        const res = await evaluateAssetRetirementApi(tokenForRequest, input, controller.signal);
+        if (
+          seq !== retirementEvalSeqRef.current ||
+          controller.signal.aborted ||
+          activeTokenRef.current !== tokenForRequest
+        ) {
+          return false;
+        }
+        setRetirementEvaluation(res);
+        return true;
+      } catch (err: unknown) {
+        if (
+          seq !== retirementEvalSeqRef.current ||
+          controller.signal.aborted ||
+          activeTokenRef.current !== tokenForRequest ||
+          isAbortException(err)
+        ) {
+          return false;
+        }
+        handleApiError(err);
+        return false;
+      } finally {
+        if (retirementEvalAbortRef.current === controller) {
+          retirementEvalAbortRef.current = null;
+        }
+        if (seq === retirementEvalSeqRef.current) {
+          setBusyAction(false);
+        }
+      }
+    },
+    [handleApiError],
+  );
+
   const handleSelectExperiment = useCallback(
     (expId: string): void => {
       selectedExperimentIdRef.current = expId;
@@ -1080,7 +1230,7 @@ export function App() {
         tokenForRequest,
         item.approvalId,
         item.paramsHash,
-        'Approved via Founder Console v1.0',
+        'Approved via Founder Console v1.1',
       );
     });
   };
@@ -1176,10 +1326,10 @@ export function App() {
       <header className="panel auth-bar">
         <div className="brand-group">
           <div>
-            <div className="brand-title">OPC OS — Founder Console v1.0</div>
+            <div className="brand-title">OPC OS — Founder Console v1.1</div>
             <div className="brand-sub">
               Deterministic Kernel, Org LCA, Memory/RAG, Evolution Lab, Business/Revenue,
-              Proactive/Attention &amp; DR v1.0
+              Proactive/Attention, DR &amp; Maturity/Continuity v1.1
             </div>
           </div>
           <span className={`pill ${statusPillClass}`}>{connectionStatus}</span>
@@ -1259,8 +1409,9 @@ export function App() {
             company state, quota counters, budget ledger, pending approvals, tasks, organization
             tree, service directory, cross-org LCA routes, mailbox/handoffs, HR manifests, Memory
             &amp; Hybrid RAG, Capabilities &amp; Skills, Autonomous R&amp;D &amp; A/B/C Lab,
-            Business &amp; Five-State Revenue, Bounded Proactive Missions &amp; Attention Inbox, and
-            Offline Replay &amp; recovery_epoch DR Drills.
+            Business &amp; Five-State Revenue, Bounded Proactive Missions &amp; Attention Inbox,
+            Offline Replay &amp; recovery_epoch DR Drills, and Maturity &amp; Continuity (SLO Windows,
+            Tech Debt Retirement &amp; 5-Tier Degradation).
           </p>
         </section>
       ) : (
@@ -1975,7 +2126,7 @@ export function App() {
                     token,
                     id,
                     expectedStateVersion,
-                    'Revoked via Founder Console v1.0',
+                    'Revoked via Founder Console v1.1',
                   );
                 })
               }
@@ -1991,7 +2142,7 @@ export function App() {
                     agentPrincipalId,
                     targetLifecycle,
                     unknownDependencies,
-                    'Lifecycle action via Founder Console v1.0',
+                    'Lifecycle action via Founder Console v1.1',
                   );
                   if (activeTokenRef.current === token) {
                     retirementAbortRef.current?.abort();
@@ -2042,7 +2193,7 @@ export function App() {
                     token,
                     memId,
                     verdict,
-                    'Verified via Founder Console v1.0',
+                    'Verified via Founder Console v1.1',
                   );
                 })
               }
@@ -2058,7 +2209,7 @@ export function App() {
                     conflictId,
                     winningMemoryId,
                     true,
-                    'Resolved via Founder Console v1.0',
+                    'Resolved via Founder Console v1.1',
                   );
                 })
               }
@@ -2087,7 +2238,7 @@ export function App() {
                     capId,
                     capVersionId,
                     targetStatus,
-                    `Published ${targetStatus} via Founder Console v1.0`,
+                    `Published ${targetStatus} via Founder Console v1.1`,
                   );
                 })
               }
@@ -2291,6 +2442,74 @@ export function App() {
                 })
               }
               onEvaluateGcPlan={handleEvaluateGcPlan}
+            />
+          )}
+
+          {activeTab === 'maturity' && (
+            <MaturityContinuityTab
+              windows={operationWindows}
+              snapshots={sloSnapshots}
+              retrospectives={retrospectives}
+              techDebtItems={techDebtItems}
+              assetInventory={assetInventoryHealth}
+              retirementEvaluation={retirementEvaluation}
+              assetRetirements={assetRetirements}
+              continuityPlans={continuityPlans}
+              continuityDrills={continuityDrills}
+              degradationState={degradationState}
+              busyAction={busyAction}
+              onValidationError={reportValidationError}
+              onRegisterWindow={async (input) =>
+                await runMutation(async (token) => {
+                  await registerOperationWindowApi(token, input);
+                })
+              }
+              onTransitionWindow={async (id, expectedVersion, nextStatus) =>
+                await runMutation(async (token) => {
+                  await transitionOperationWindowApi(token, id, { expectedVersion, nextStatus });
+                })
+              }
+              onCaptureSnapshot={async (id, input) =>
+                await runMutation(async (token) => {
+                  await captureSloSnapshotApi(token, id, input);
+                })
+              }
+              onRecordRetrospective={async (id, input) =>
+                await runMutation(async (token) => {
+                  await recordRetrospectiveApi(token, id, input);
+                })
+              }
+              onRegisterTechDebt={async (input) =>
+                await runMutation(async (token) => {
+                  await registerTechDebtItemApi(token, input);
+                })
+              }
+              onTransitionTechDebt={async (id, expectedVersion, nextStatus) =>
+                await runMutation(async (token) => {
+                  await transitionTechDebtItemApi(token, id, { expectedVersion, nextStatus });
+                })
+              }
+              onEvaluateRetirement={handleEvaluateRetirement}
+              onExecuteRetirement={async (input) =>
+                await runMutation(async (token) => {
+                  await executeAssetRetirementApi(token, input);
+                })
+              }
+              onRegisterContinuityPlan={async (input) =>
+                await runMutation(async (token) => {
+                  await registerContinuityPlanApi(token, input);
+                })
+              }
+              onTransitionDegradation={async (id, input) =>
+                await runMutation(async (token) => {
+                  await transitionDegradationTierApi(token, id, input);
+                })
+              }
+              onExecuteContinuityDrill={async (id, input) =>
+                await runMutation(async (token) => {
+                  await executeContinuityDrillApi(token, id, input);
+                })
+              }
             />
           )}
         </>

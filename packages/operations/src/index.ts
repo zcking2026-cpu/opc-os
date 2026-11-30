@@ -14,3 +14,6 @@ export * from './commercial.js';
 export * from './revenue-and-performance.js';
 export * from './proactive-and-attention.js';
 export * from './replay-and-recovery.js';
+export * from './maturity-ops.js';
+export * from './asset-lifecycle.js';
+export * from './continuity-drills.js';

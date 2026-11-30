@@ -1,27 +1,41 @@
 import { randomUUID } from 'node:crypto';
 import {
+  ASSET_CRITICALITY_LEVELS,
+  ASSET_RETIREMENT_DECISIONS,
   ATTENTION_ITEM_STATUSES,
   CAPABILITY_KINDS,
   CHANGE_PROPOSAL_STATUSES,
   COMMITMENT_STATUSES,
+  CONTINUITY_DRILL_KINDS,
+  CONTINUITY_FAILURE_CAUSES,
+  DEGRADATION_TIERS,
   EPISTEMIC_TYPES,
   EXPERIMENT_STATUSES,
   MEMORY_KINDS,
   MEMORY_STATUSES,
+  OPERATION_WINDOW_STATUSES,
   PRODUCT_STATUSES,
   PROJECT_STATUSES,
   REPLAY_MODES,
+  TECH_DEBT_STATUSES,
+  type AssetCriticalityLevel,
+  type AssetRetirementDecision,
   type AttentionItemStatus,
   type CapabilityKind,
   type ChangeProposalStatus,
   type CommitmentStatus,
+  type ContinuityDrillKind,
+  type ContinuityFailureCause,
+  type DegradationTier,
   type EpistemicType,
   type ExperimentStatus,
   type MemoryKind,
   type MemoryStatus,
+  type OperationWindowStatus,
   type ProductStatus,
   type ProjectStatus,
   type ReplayMode,
+  type TechDebtStatus,
 } from '@opc/domain';
 import {
   evaluateExperimentReport,
@@ -55,18 +69,42 @@ import {
   type ResolvedBearerIdentity,
 } from '@opc/kernel';
 import {
+  CONTINUITY_DRILL_VERDICTS,
+  RETROSPECTIVE_VERDICTS,
+  buildAssetInventoryHealth,
+  captureSloObservationSnapshot,
   createVerifiedBackupSnapshot,
   evaluateArtifactGcPlan,
+  evaluateAssetRetirementReadiness,
+  executeControlledAssetRetirement,
   executeDisasterRecoveryDrill,
   getAttentionInbox,
+  getCurrentDegradationState,
   getRevenueFiveStateSummary,
+  listAssetRetirements,
+  listContinuityDrills,
+  listContinuityPlans,
   listCustomerCommitments,
   listInitiativeMissions,
+  listOperationWindows,
   listProducts,
   listProjects,
   listRecoveryDrills,
+  listRetrospectives,
+  listSloSnapshots,
+  listTechDebtItems,
+  recordOperationalRetrospective,
+  registerContinuityPlan,
+  registerOperationWindow,
+  registerTechDebtItem,
+  restorePriorAssetVersion,
   runOfflineReplayDebug,
   scanProactiveUtcSlot,
+  transitionDegradationTier,
+  transitionOperationWindow,
+  transitionTechDebtItem,
+  type ContinuityDrillVerdict,
+  type RetrospectiveVerdict,
 } from '@opc/operations';
 import {
   getOrgTree,
@@ -79,17 +117,21 @@ import {
   backupSnapshotId,
   capabilityId,
   companyId,
+  continuityPlanId,
   customerRefId,
   experimentId,
   memoryId,
   missionId,
   nonNegativeMicroUsd,
+  operationWindowId,
   orderRefId,
   orgId,
   principalId,
   productId,
   serviceContractId,
+  sloSnapshotId,
   taskId,
+  techDebtId,
   type OpcErrorCode,
 } from '@opc/shared';
 import type { Pool } from 'pg';
@@ -148,6 +190,26 @@ const HELP_TEXT = [
   '  opc dr drill --token <bearer> [--server-url <url>] --backup-snapshot-id <uuid> --external-anchor-epoch <int> --reconciliation-inventory-ref <ref> [--approval-ref <ref>] [--no-fence-old-site] [--artifact-dir <dir>] [--idempotency-key <key>]',
   '  opc dr drills --token <bearer> [--server-url <url>] [--backup-snapshot-id <uuid>] [--verdict <REARM_CANDIDATE|KEEP_STOPPED>] [--limit <n>]',
   '  opc dr gc --token <bearer> [--server-url <url>] [--artifact-dir <dir>] [--limit <n>]',
+  '  opc maturity windows list --token <bearer> [--server-url <url>] [--status <status>] [--limit <n>] [--json]',
+  '  opc maturity windows register --token <bearer> [--server-url <url>] --name <name> --scope <scope> --window-days <int> --baseline-ref <ref> --policy-version <ver> --owner <uuid> --evaluator <uuid> [--start] [--min-samples <n>] [--slo-target-bps <bps>] [--max-unknown-bps <bps>] [--max-p95-ms <ms>] [--max-rpo-ms <ms>] [--max-rto-ms <ms>] [--idempotency-key <key>] [--json]',
+  '  opc maturity windows transition <windowId> --token <bearer> [--server-url <url>] --expected-version <n> --next-status <status> [--reason <text>] [--idempotency-key <key>] [--json]',
+  '  opc maturity snapshots list --token <bearer> [--server-url <url>] [--window-id <uuid>] [--limit <n>] [--json]',
+  '  opc maturity snapshots capture <windowId> --token <bearer> [--server-url <url>] [--cutoff-at <iso>] [--all-hard-gates-passed true|false] [--extra-human-minutes <n>] [--idempotency-key <key>] [--json]',
+  '  opc maturity retrospectives list --token <bearer> [--server-url <url>] [--window-id <uuid>] [--limit <n>] [--json]',
+  '  opc maturity retrospectives record <windowId> --token <bearer> [--server-url <url>] --snapshot-id <uuid> --verdict <ACCEPTED|REJECTED|DEFERRED> [--findings <a,b>] [--proposal-refs <a,b>] [--evidence-refs <a,b>] [--notes <text>] [--idempotency-key <key>] [--json]',
+  '  opc debt list --token <bearer> [--server-url <url>] [--status <status>] [--criticality <level>] [--asset-ref <ref>] [--limit <n>] [--json]',
+  '  opc debt register --token <bearer> [--server-url <url>] --asset-ref <ref> --asset-kind <kind> --criticality <level> --owner <uuid> --purpose <text> --maintenance <text> --exit-criteria <text> --upkeep-micro-usd <int> [--idempotency-key <key>] [--json]',
+  '  opc debt transition <techDebtId> --token <bearer> [--server-url <url>] --expected-version <n> --next-status <status> [--upkeep-micro-usd <int>] [--reason <text>] [--idempotency-key <key>] [--json]',
+  '  opc debt inventory --token <bearer> [--server-url <url>] [--json]',
+  '  opc debt retire evaluate --token <bearer> [--server-url <url>] (--asset-ref <ref> | --capability-id <uuid> | --product-id <uuid>) --asset-kind <kind> --criticality <level> [--override] [--override-reason <text>] [--unknown-dependencies <n>] [--json]',
+  '  opc debt retire execute --token <bearer> [--server-url <url>] (--asset-ref <ref> | --capability-id <uuid> | --product-id <uuid>) --asset-kind <kind> --criticality <level> --reason <text> [--override] [--override-reason <text>] [--replacement-ref <ref>] [--unknown-dependencies <n>] [--idempotency-key <key>] [--json]',
+  '  opc debt retire restore --token <bearer> [--server-url <url>] (--asset-ref <ref> | --capability-id <uuid> | --product-id <uuid>) --asset-kind <kind> --prior-ref <ref> [--replacement-ref <ref>] --reason <text> [--criticality <level>] [--idempotency-key <key>] [--json]',
+  '  opc debt retire list --token <bearer> [--server-url <url>] [--asset-ref <ref>] [--decision <decision>] [--limit <n>] [--json]',
+  '  opc continuity plans list --token <bearer> [--server-url <url>] [--provider-key <key>] [--tier <tier>] [--limit <n>] [--json]',
+  '  opc continuity plans register --token <bearer> [--server-url <url>] --provider-key <key> --primary-account-id <id> [--tier <tier>] [--max-429-backoff-ms <ms>] [--emergency-reserve-slots <n>] [--aging-threshold-seconds <s>] [--expected-version <n>] [--idempotency-key <key>] [--json]',
+  '  opc continuity drills list --token <bearer> [--server-url <url>] [--plan-id <uuid>] [--kind <kind>] [--verdict <PASS|FAIL|UNKNOWN>] [--limit <n>] [--json]',
+  '  opc continuity degradation status --token <bearer> [--server-url <url>] [--plan-id <uuid>] [--limit <n>] [--json]',
+  '  opc continuity degradation set <planId> --token <bearer> [--server-url <url>] --expected-version <n> --next-tier <tier> --reason <text> [--failure-cause <cause>] [--idempotency-key <key>] [--json]',
   '',
 ].join('\n');
 
@@ -392,7 +454,11 @@ function resolveRawBearerToken(
   flags: ReadonlyMap<string, string>,
   defaultToken: string | undefined,
 ): string {
-  const rawToken = optionalStringFlag(flags, 'token') ?? defaultToken;
+  const envToken = process.env['OPC_TOKEN']?.trim();
+  const rawToken =
+    optionalStringFlag(flags, 'token') ??
+    defaultToken ??
+    (envToken !== undefined && envToken.length > 0 ? envToken : undefined);
   if (rawToken === undefined || rawToken.trim().length === 0) {
     throw new OpcError('UNAUTHORIZED', 'Missing required --token');
   }
@@ -509,6 +575,1252 @@ function formatCliError(err: unknown): string {
       },
     },
     0,
+  );
+}
+
+const MAX_SIGNED_INT64_BIGINT = (1n << 63n) - 1n;
+
+function okCliResult(data: unknown): CliResult {
+  return {
+    exitCode: 0,
+    stdout: serializeCliJson(data),
+    stderr: '',
+    data,
+  };
+}
+
+function buildQuerySuffix(params: URLSearchParams): string {
+  const qs = params.toString();
+  return qs.length > 0 ? `?${qs}` : '';
+}
+
+function requireSignedInt64MicroUsdFlag(flags: ReadonlyMap<string, string>, name: string): bigint {
+  const value = requireNonNegativeBigIntFlag(flags, name);
+  if (value > MAX_SIGNED_INT64_BIGINT) {
+    throw new OpcError('VALIDATION_ERROR', `Flag --${name} exceeds signed 64-bit integer bounds`, {
+      flag: name,
+      value: value.toString(),
+    });
+  }
+  return value;
+}
+
+function optionalSignedInt64MicroUsdFlag(
+  flags: ReadonlyMap<string, string>,
+  name: string,
+): bigint | undefined {
+  if (!flags.has(name)) {
+    return undefined;
+  }
+  return requireSignedInt64MicroUsdFlag(flags, name);
+}
+
+function extractPositionalUuidAndFlags(
+  tokens: readonly string[],
+  flagName: string,
+  label: string,
+  allowedFlags: ReadonlySet<string>,
+  booleanFlags: ReadonlySet<string> = new Set(),
+): { readonly id: string; readonly flags: ReadonlyMap<string, string> } {
+  let positionalId: string | undefined;
+  let flagStart = 0;
+  const maybeArg = tokens[0];
+  if (maybeArg !== undefined && !maybeArg.startsWith('--')) {
+    const trimmed = maybeArg.trim();
+    if (trimmed.length === 0) {
+      throw new OpcError('VALIDATION_ERROR', `${label} must not be empty`);
+    }
+    positionalId = assertUuidValue(trimmed, flagName);
+    flagStart = 1;
+  }
+
+  const flags = parseFlags(tokens.slice(flagStart), allowedFlags, booleanFlags);
+  const rawFlagId = optionalStringFlag(flags, flagName);
+  const flagId = rawFlagId !== undefined ? assertUuidValue(rawFlagId, flagName) : undefined;
+  if (positionalId !== undefined && flagId !== undefined && positionalId !== flagId) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      `Positional <${label}> and --${flagName} must match when both are provided`,
+    );
+  }
+  const resolved = positionalId ?? flagId;
+  if (resolved === undefined) {
+    throw new OpcError('VALIDATION_ERROR', `Missing required <${label}> or --${flagName}`);
+  }
+  return { id: resolved, flags };
+}
+
+function resolveAssetRefFromFlags(flags: ReadonlyMap<string, string>): string {
+  const assetRef = optionalStringFlag(flags, 'asset-ref');
+  const rawCapId = optionalStringFlag(flags, 'capability-id');
+  const rawProdId = optionalStringFlag(flags, 'product-id');
+  const derivedCap =
+    rawCapId !== undefined ? `capability:${assertUuidValue(rawCapId, 'capability-id')}` : undefined;
+  const derivedProd =
+    rawProdId !== undefined ? `product:${assertUuidValue(rawProdId, 'product-id')}` : undefined;
+
+  if (derivedCap !== undefined && derivedProd !== undefined) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      'Pass either --capability-id or --product-id, not both',
+    );
+  }
+  const derived = derivedCap ?? derivedProd;
+  if (assetRef !== undefined && derived !== undefined && assetRef !== derived) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      '--asset-ref conflicts with --capability-id/--product-id',
+    );
+  }
+  const resolved = assetRef ?? derived;
+  if (resolved === undefined) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      'Missing required --asset-ref (or --capability-id / --product-id)',
+    );
+  }
+  return resolved;
+}
+
+async function handleMaturityCli(
+  argv: readonly string[],
+  deps: CliDeps,
+  bus: CommandBus,
+): Promise<CliResult> {
+  const group = argv[1];
+  const action = argv[2];
+
+  if (group === 'windows' && action === 'list') {
+    const flags = parseFlags(
+      argv.slice(3),
+      new Set(['token', 'server-url', 'status', 'limit', 'json']),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const rawStatus = optionalStringFlag(flags, 'status');
+    const status =
+      rawStatus !== undefined
+        ? assertCliEnum<OperationWindowStatus>(rawStatus, OPERATION_WINDOW_STATUSES, 'status')
+        : undefined;
+    const limit = optionalPositiveIntFlag(flags, 'limit');
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      const params = new URLSearchParams();
+      if (status !== undefined) params.set('status', status);
+      if (limit !== undefined) params.set('limit', String(limit));
+      return okCliResult(
+        await callServerApi(serverUrl, token, 'GET', `/api/maturity/windows${buildQuerySuffix(params)}`),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await listOperationWindows(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      ...(status !== undefined ? { status } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+    return okCliResult({ windows: execResult.result });
+  }
+
+  if (group === 'windows' && action === 'register') {
+    const flags = parseFlags(
+      argv.slice(3),
+      new Set([
+        'token',
+        'server-url',
+        'window-id',
+        'name',
+        'scope',
+        'window-days',
+        'baseline-ref',
+        'policy-version',
+        'owner',
+        'evaluator',
+        'start',
+        'min-samples',
+        'slo-target-bps',
+        'max-unknown-bps',
+        'max-p95-ms',
+        'max-rpo-ms',
+        'max-rto-ms',
+        'idempotency-key',
+        'json',
+      ]),
+      new Set(['start', 'json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const rawWindowId = optionalStringFlag(flags, 'window-id');
+    if (rawWindowId !== undefined) assertUuidValue(rawWindowId, 'window-id');
+    const name = requireStringFlag(flags, 'name');
+    const businessScope = requireStringFlag(flags, 'scope');
+    const windowDays = requirePositiveIntFlag(flags, 'window-days');
+    const baselineRef = requireStringFlag(flags, 'baseline-ref');
+    const metricPolicyVersion = requireStringFlag(flags, 'policy-version');
+    const owner = assertUuidValue(requireStringFlag(flags, 'owner'), 'owner');
+    const evaluator = assertUuidValue(requireStringFlag(flags, 'evaluator'), 'evaluator');
+    const startImmediately = optionalBooleanFlag(flags, 'start');
+    const minRequiredSamples = optionalPositiveIntFlag(flags, 'min-samples') ?? 20;
+    const sloTargetSuccessBps = optionalPositiveIntFlag(flags, 'slo-target-bps') ?? 9500;
+    const maxUnknownRateBps = optionalNonNegativeIntFlag(flags, 'max-unknown-bps') ?? 200;
+    const maxP95Ms = optionalNonNegativeIntFlag(flags, 'max-p95-ms') ?? 1000;
+    const maxRpoMs = optionalNonNegativeIntFlag(flags, 'max-rpo-ms') ?? 5000;
+    const maxRtoMs = optionalNonNegativeIntFlag(flags, 'max-rto-ms') ?? 30_000;
+    const idempotencyKey = optionalStringFlag(flags, 'idempotency-key') ?? randomUUID();
+
+    const objectives = {
+      minRequiredSamples,
+      sloTargetSuccessBps,
+      maxUnknownRateBps,
+      maxP95Ms,
+      maxRpoMs,
+      maxRtoMs,
+    };
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      return okCliResult(
+        await callServerApi(serverUrl, token, 'POST', '/api/maturity/windows', {
+          ...(rawWindowId !== undefined ? { windowId: rawWindowId } : {}),
+          name,
+          businessScope,
+          windowDays,
+          baselineRef,
+          metricPolicyVersion,
+          objectives,
+          ownerPrincipalId: owner,
+          evaluatorPrincipalId: evaluator,
+          ...(startImmediately !== undefined ? { startImmediately } : {}),
+          idempotencyKey,
+        }),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await registerOperationWindow(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      idempotencyKey,
+      ...(rawWindowId !== undefined ? { windowId: operationWindowId(rawWindowId) } : {}),
+      name,
+      businessScope,
+      windowDays,
+      baselineRef,
+      metricPolicyVersion,
+      objectives,
+      ownerPrincipalId: principalId(owner),
+      evaluatorPrincipalId: principalId(evaluator),
+      ...(startImmediately !== undefined ? { startImmediately } : {}),
+    });
+    return okCliResult(execResult.result);
+  }
+
+  if (group === 'windows' && action === 'transition') {
+    const { id: resolvedWindowId, flags } = extractPositionalUuidAndFlags(
+      argv.slice(3),
+      'window-id',
+      'windowId',
+      new Set([
+        'token',
+        'server-url',
+        'window-id',
+        'expected-version',
+        'next-status',
+        'reason',
+        'idempotency-key',
+        'json',
+      ]),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const expectedVersion = requirePositiveIntFlag(flags, 'expected-version');
+    const nextStatus = assertCliEnum<OperationWindowStatus>(
+      requireStringFlag(flags, 'next-status'),
+      OPERATION_WINDOW_STATUSES,
+      'next-status',
+    );
+    const reason = optionalStringFlag(flags, 'reason');
+    const idempotencyKey = optionalStringFlag(flags, 'idempotency-key') ?? randomUUID();
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      return okCliResult(
+        await callServerApi(
+          serverUrl,
+          token,
+          'POST',
+          `/api/maturity/windows/${resolvedWindowId}/transition`,
+          {
+            expectedVersion,
+            nextStatus,
+            ...(reason !== undefined ? { reason } : {}),
+            idempotencyKey,
+          },
+        ),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await transitionOperationWindow(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      idempotencyKey,
+      windowId: operationWindowId(resolvedWindowId),
+      expectedVersion,
+      nextStatus,
+      ...(reason !== undefined ? { reason } : {}),
+    });
+    return okCliResult(execResult.result);
+  }
+
+  if (group === 'snapshots' && action === 'list') {
+    const flags = parseFlags(
+      argv.slice(3),
+      new Set(['token', 'server-url', 'window-id', 'limit', 'json']),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const rawWindowId = optionalStringFlag(flags, 'window-id');
+    if (rawWindowId !== undefined) assertUuidValue(rawWindowId, 'window-id');
+    const limit = optionalPositiveIntFlag(flags, 'limit');
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      const params = new URLSearchParams();
+      if (rawWindowId !== undefined) params.set('windowId', rawWindowId);
+      if (limit !== undefined) params.set('limit', String(limit));
+      return okCliResult(
+        await callServerApi(
+          serverUrl,
+          token,
+          'GET',
+          `/api/maturity/snapshots${buildQuerySuffix(params)}`,
+        ),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await listSloSnapshots(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      ...(rawWindowId !== undefined ? { windowId: operationWindowId(rawWindowId) } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+    return okCliResult({ snapshots: execResult.result });
+  }
+
+  if (group === 'snapshots' && action === 'capture') {
+    const { id: resolvedWindowId, flags } = extractPositionalUuidAndFlags(
+      argv.slice(3),
+      'window-id',
+      'windowId',
+      new Set([
+        'token',
+        'server-url',
+        'window-id',
+        'cutoff-at',
+        'all-hard-gates-passed',
+        'extra-human-minutes',
+        'idempotency-key',
+        'json',
+      ]),
+      new Set(['all-hard-gates-passed', 'json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const cutoffAt = optionalStringFlag(flags, 'cutoff-at');
+    const allHardGatesPassed = optionalBooleanFlag(flags, 'all-hard-gates-passed');
+    const extraHumanMinutes = optionalNonNegativeIntFlag(flags, 'extra-human-minutes');
+    const idempotencyKey = optionalStringFlag(flags, 'idempotency-key') ?? randomUUID();
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      return okCliResult(
+        await callServerApi(
+          serverUrl,
+          token,
+          'POST',
+          `/api/maturity/windows/${resolvedWindowId}/snapshots`,
+          {
+            ...(cutoffAt !== undefined ? { cutoffAt } : {}),
+            ...(allHardGatesPassed !== undefined ? { allHardGatesPassed } : {}),
+            ...(extraHumanMinutes !== undefined ? { extraHumanMinutes } : {}),
+            idempotencyKey,
+          },
+        ),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await captureSloObservationSnapshot(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      idempotencyKey,
+      windowId: operationWindowId(resolvedWindowId),
+      ...(cutoffAt !== undefined ? { cutoffAt } : {}),
+      ...(allHardGatesPassed !== undefined ? { allHardGatesPassed } : {}),
+      ...(extraHumanMinutes !== undefined ? { extraHumanMinutes } : {}),
+    });
+    return okCliResult(execResult.result);
+  }
+
+  if (group === 'retrospectives' && action === 'list') {
+    const flags = parseFlags(
+      argv.slice(3),
+      new Set(['token', 'server-url', 'window-id', 'limit', 'json']),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const rawWindowId = optionalStringFlag(flags, 'window-id');
+    if (rawWindowId !== undefined) assertUuidValue(rawWindowId, 'window-id');
+    const limit = optionalPositiveIntFlag(flags, 'limit');
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      const params = new URLSearchParams();
+      if (rawWindowId !== undefined) params.set('windowId', rawWindowId);
+      if (limit !== undefined) params.set('limit', String(limit));
+      return okCliResult(
+        await callServerApi(
+          serverUrl,
+          token,
+          'GET',
+          `/api/maturity/retrospectives${buildQuerySuffix(params)}`,
+        ),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await listRetrospectives(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      ...(rawWindowId !== undefined ? { windowId: operationWindowId(rawWindowId) } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+    return okCliResult({ retrospectives: execResult.result });
+  }
+
+  if (group === 'retrospectives' && action === 'record') {
+    const { id: resolvedWindowId, flags } = extractPositionalUuidAndFlags(
+      argv.slice(3),
+      'window-id',
+      'windowId',
+      new Set([
+        'token',
+        'server-url',
+        'window-id',
+        'snapshot-id',
+        'verdict',
+        'findings',
+        'proposal-refs',
+        'evidence-refs',
+        'notes',
+        'idempotency-key',
+        'json',
+      ]),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const snapshotId = assertUuidValue(requireStringFlag(flags, 'snapshot-id'), 'snapshot-id');
+    const verdict = assertCliEnum<RetrospectiveVerdict>(
+      requireStringFlag(flags, 'verdict'),
+      RETROSPECTIVE_VERDICTS,
+      'verdict',
+    );
+    const findings = optionalCsvListFlag(flags, 'findings') ?? [];
+    const proposalRefs = optionalCsvListFlag(flags, 'proposal-refs') ?? [];
+    const evidenceRefs = optionalCsvListFlag(flags, 'evidence-refs') ?? [];
+    const notes = optionalStringFlag(flags, 'notes');
+    const idempotencyKey = optionalStringFlag(flags, 'idempotency-key') ?? randomUUID();
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      return okCliResult(
+        await callServerApi(
+          serverUrl,
+          token,
+          'POST',
+          `/api/maturity/windows/${resolvedWindowId}/retrospectives`,
+          {
+            snapshotId,
+            verdict,
+            findings: [...findings],
+            proposalRefs: [...proposalRefs],
+            evidenceRefs: [...evidenceRefs],
+            ...(notes !== undefined ? { notes } : {}),
+            idempotencyKey,
+          },
+        ),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await recordOperationalRetrospective(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      idempotencyKey,
+      windowId: operationWindowId(resolvedWindowId),
+      snapshotId: sloSnapshotId(snapshotId),
+      verdict,
+      findings,
+      proposalRefs,
+      evidenceRefs,
+      ...(notes !== undefined ? { notes } : {}),
+    });
+    return okCliResult(execResult.result);
+  }
+
+  throw new OpcError(
+    'VALIDATION_ERROR',
+    `Unknown maturity subcommand: ${String(group)} ${String(action)}`.trim(),
+  );
+}
+
+async function handleDebtCli(
+  argv: readonly string[],
+  deps: CliDeps,
+  bus: CommandBus,
+): Promise<CliResult> {
+  const sub = argv[1];
+
+  if (sub === 'list') {
+    const flags = parseFlags(
+      argv.slice(2),
+      new Set(['token', 'server-url', 'status', 'criticality', 'asset-ref', 'limit', 'json']),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const rawStatus = optionalStringFlag(flags, 'status');
+    const status =
+      rawStatus !== undefined
+        ? assertCliEnum<TechDebtStatus>(rawStatus, TECH_DEBT_STATUSES, 'status')
+        : undefined;
+    const rawCriticality = optionalStringFlag(flags, 'criticality');
+    const criticality =
+      rawCriticality !== undefined
+        ? assertCliEnum<AssetCriticalityLevel>(
+            rawCriticality,
+            ASSET_CRITICALITY_LEVELS,
+            'criticality',
+          )
+        : undefined;
+    const assetRef = optionalStringFlag(flags, 'asset-ref');
+    const limit = optionalPositiveIntFlag(flags, 'limit');
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      const params = new URLSearchParams();
+      if (status !== undefined) params.set('status', status);
+      if (criticality !== undefined) params.set('criticality', criticality);
+      if (assetRef !== undefined) params.set('assetRef', assetRef);
+      if (limit !== undefined) params.set('limit', String(limit));
+      return okCliResult(
+        await callServerApi(serverUrl, token, 'GET', `/api/debt/items${buildQuerySuffix(params)}`),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await listTechDebtItems(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      ...(status !== undefined ? { status } : {}),
+      ...(criticality !== undefined ? { criticality } : {}),
+      ...(assetRef !== undefined ? { assetRef } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+    return okCliResult({ items: execResult.result });
+  }
+
+  if (sub === 'register') {
+    const flags = parseFlags(
+      argv.slice(2),
+      new Set([
+        'token',
+        'server-url',
+        'asset-ref',
+        'asset-kind',
+        'criticality',
+        'owner',
+        'purpose',
+        'maintenance',
+        'exit-criteria',
+        'upkeep-micro-usd',
+        'idempotency-key',
+        'json',
+      ]),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const assetRef = requireStringFlag(flags, 'asset-ref');
+    const assetKind = requireStringFlag(flags, 'asset-kind');
+    const criticality = assertCliEnum<AssetCriticalityLevel>(
+      requireStringFlag(flags, 'criticality'),
+      ASSET_CRITICALITY_LEVELS,
+      'criticality',
+    );
+    const owner = assertUuidValue(requireStringFlag(flags, 'owner'), 'owner');
+    const purpose = requireStringFlag(flags, 'purpose');
+    const maintenanceCommitment = requireStringFlag(flags, 'maintenance');
+    const exitCriteria = requireStringFlag(flags, 'exit-criteria');
+    const upkeepCost = requireSignedInt64MicroUsdFlag(flags, 'upkeep-micro-usd');
+    const idempotencyKey = optionalStringFlag(flags, 'idempotency-key') ?? randomUUID();
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      return okCliResult(
+        await callServerApi(serverUrl, token, 'POST', '/api/debt/items', {
+          assetRef,
+          assetKind,
+          criticality,
+          ownerPrincipalId: owner,
+          purpose,
+          maintenanceCommitment,
+          exitCriteria,
+          upkeepCostMicroUsd: upkeepCost.toString(),
+          idempotencyKey,
+        }),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await registerTechDebtItem(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      idempotencyKey,
+      assetRef,
+      assetKind,
+      criticality,
+      ownerPrincipalId: principalId(owner),
+      purpose,
+      maintenanceCommitment,
+      exitCriteria,
+      upkeepCostMicroUsd: nonNegativeMicroUsd(upkeepCost),
+    });
+    return okCliResult(execResult.result);
+  }
+
+  if (sub === 'transition') {
+    const { id: resolvedDebtId, flags } = extractPositionalUuidAndFlags(
+      argv.slice(2),
+      'tech-debt-id',
+      'techDebtId',
+      new Set([
+        'token',
+        'server-url',
+        'tech-debt-id',
+        'expected-version',
+        'next-status',
+        'upkeep-micro-usd',
+        'reason',
+        'idempotency-key',
+        'json',
+      ]),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const expectedVersion = requirePositiveIntFlag(flags, 'expected-version');
+    const nextStatus = assertCliEnum<TechDebtStatus>(
+      requireStringFlag(flags, 'next-status'),
+      TECH_DEBT_STATUSES,
+      'next-status',
+    );
+    const upkeepCost = optionalSignedInt64MicroUsdFlag(flags, 'upkeep-micro-usd');
+    const reason = optionalStringFlag(flags, 'reason');
+    const idempotencyKey = optionalStringFlag(flags, 'idempotency-key') ?? randomUUID();
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      return okCliResult(
+        await callServerApi(
+          serverUrl,
+          token,
+          'POST',
+          `/api/debt/items/${resolvedDebtId}/transition`,
+          {
+            expectedVersion,
+            nextStatus,
+            ...(upkeepCost !== undefined ? { upkeepCostMicroUsd: upkeepCost.toString() } : {}),
+            ...(reason !== undefined ? { reason } : {}),
+            idempotencyKey,
+          },
+        ),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await transitionTechDebtItem(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      idempotencyKey,
+      techDebtId: techDebtId(resolvedDebtId),
+      expectedVersion,
+      nextStatus,
+      ...(upkeepCost !== undefined ? { upkeepCostMicroUsd: nonNegativeMicroUsd(upkeepCost) } : {}),
+      ...(reason !== undefined ? { reason } : {}),
+    });
+    return okCliResult(execResult.result);
+  }
+
+  if (sub === 'inventory') {
+    const flags = parseFlags(
+      argv.slice(2),
+      new Set(['token', 'server-url', 'json']),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      return okCliResult(await callServerApi(serverUrl, token, 'GET', '/api/debt/inventory'));
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await buildAssetInventoryHealth(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+    });
+    return okCliResult(execResult.result);
+  }
+
+  if (sub === 'retire') {
+    const action = argv[2];
+
+    if (action === 'list') {
+      const flags = parseFlags(
+        argv.slice(3),
+        new Set(['token', 'server-url', 'asset-ref', 'decision', 'limit', 'json']),
+        new Set(['json']),
+      );
+      const serverUrl = resolveOptionalServerUrl(flags, deps);
+      const assetRef = optionalStringFlag(flags, 'asset-ref');
+      const rawDecision = optionalStringFlag(flags, 'decision');
+      const decision =
+        rawDecision !== undefined
+          ? assertCliEnum<AssetRetirementDecision>(
+              rawDecision,
+              ASSET_RETIREMENT_DECISIONS,
+              'decision',
+            )
+          : undefined;
+      const limit = optionalPositiveIntFlag(flags, 'limit');
+
+      if (serverUrl !== undefined) {
+        const token = resolveRawBearerToken(flags, deps.defaultToken);
+        const params = new URLSearchParams();
+        if (assetRef !== undefined) params.set('assetRef', assetRef);
+        if (decision !== undefined) params.set('decision', decision);
+        if (limit !== undefined) params.set('limit', String(limit));
+        return okCliResult(
+          await callServerApi(
+            serverUrl,
+            token,
+            'GET',
+            `/api/debt/retirements${buildQuerySuffix(params)}`,
+          ),
+        );
+      }
+
+      const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+      const execResult = await listAssetRetirements(bus, {
+        companyId: auth.companyId,
+        actorPrincipalId: auth.principalId,
+        ...(assetRef !== undefined ? { assetRef } : {}),
+        ...(decision !== undefined ? { decision } : {}),
+        ...(limit !== undefined ? { limit } : {}),
+      });
+      return okCliResult({ retirements: execResult.result });
+    }
+
+    if (action === 'evaluate') {
+      const flags = parseFlags(
+        argv.slice(3),
+        new Set([
+          'token',
+          'server-url',
+          'asset-ref',
+          'capability-id',
+          'product-id',
+          'asset-kind',
+          'criticality',
+          'override',
+          'override-reason',
+          'unknown-dependencies',
+          'json',
+        ]),
+        new Set(['override', 'json']),
+      );
+      const serverUrl = resolveOptionalServerUrl(flags, deps);
+      const assetRef = resolveAssetRefFromFlags(flags);
+      const assetKind = requireStringFlag(flags, 'asset-kind');
+      const criticality = assertCliEnum<AssetCriticalityLevel>(
+        requireStringFlag(flags, 'criticality'),
+        ASSET_CRITICALITY_LEVELS,
+        'criticality',
+      );
+      const explicitCriticalOverrideApproval = optionalBooleanFlag(flags, 'override');
+      const criticalOverrideReason = optionalStringFlag(flags, 'override-reason');
+      const unknownDependenciesCount = optionalNonNegativeIntFlag(flags, 'unknown-dependencies');
+
+      if (serverUrl !== undefined) {
+        const token = resolveRawBearerToken(flags, deps.defaultToken);
+        return okCliResult(
+          await callServerApi(serverUrl, token, 'POST', '/api/debt/retirements/evaluate', {
+            assetRef,
+            assetKind,
+            criticality,
+            ...(explicitCriticalOverrideApproval !== undefined
+              ? { explicitCriticalOverrideApproval }
+              : {}),
+            ...(criticalOverrideReason !== undefined ? { criticalOverrideReason } : {}),
+            ...(unknownDependenciesCount !== undefined ? { unknownDependenciesCount } : {}),
+          }),
+        );
+      }
+
+      const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+      const execResult = await evaluateAssetRetirementReadiness(bus, {
+        companyId: auth.companyId,
+        actorPrincipalId: auth.principalId,
+        assetRef,
+        assetKind,
+        criticality,
+        ...(explicitCriticalOverrideApproval !== undefined
+          ? { explicitCriticalOverrideApproval }
+          : {}),
+        ...(criticalOverrideReason !== undefined ? { criticalOverrideReason } : {}),
+        ...(unknownDependenciesCount !== undefined ? { unknownDependenciesCount } : {}),
+      });
+      return okCliResult(execResult.result);
+    }
+
+    if (action === 'execute') {
+      const flags = parseFlags(
+        argv.slice(3),
+        new Set([
+          'token',
+          'server-url',
+          'asset-ref',
+          'capability-id',
+          'product-id',
+          'asset-kind',
+          'criticality',
+          'reason',
+          'override',
+          'override-reason',
+          'replacement-ref',
+          'unknown-dependencies',
+          'idempotency-key',
+          'json',
+        ]),
+        new Set(['override', 'json']),
+      );
+      const serverUrl = resolveOptionalServerUrl(flags, deps);
+      const assetRef = resolveAssetRefFromFlags(flags);
+      const assetKind = requireStringFlag(flags, 'asset-kind');
+      const criticality = assertCliEnum<AssetCriticalityLevel>(
+        requireStringFlag(flags, 'criticality'),
+        ASSET_CRITICALITY_LEVELS,
+        'criticality',
+      );
+      const reason = requireStringFlag(flags, 'reason');
+      const explicitCriticalOverrideApproval = optionalBooleanFlag(flags, 'override');
+      const criticalOverrideReason = optionalStringFlag(flags, 'override-reason');
+      const replacementRef = optionalStringFlag(flags, 'replacement-ref');
+      const unknownDependenciesCount = optionalNonNegativeIntFlag(flags, 'unknown-dependencies');
+      const idempotencyKey = optionalStringFlag(flags, 'idempotency-key') ?? randomUUID();
+
+      if (serverUrl !== undefined) {
+        const token = resolveRawBearerToken(flags, deps.defaultToken);
+        return okCliResult(
+          await callServerApi(serverUrl, token, 'POST', '/api/debt/retirements/execute', {
+            assetRef,
+            assetKind,
+            criticality,
+            reason,
+            ...(explicitCriticalOverrideApproval !== undefined
+              ? { explicitCriticalOverrideApproval }
+              : {}),
+            ...(criticalOverrideReason !== undefined ? { criticalOverrideReason } : {}),
+            ...(replacementRef !== undefined ? { replacementRef } : {}),
+            ...(unknownDependenciesCount !== undefined ? { unknownDependenciesCount } : {}),
+            idempotencyKey,
+          }),
+        );
+      }
+
+      const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+      const execResult = await executeControlledAssetRetirement(bus, {
+        companyId: auth.companyId,
+        actorPrincipalId: auth.principalId,
+        idempotencyKey,
+        assetRef,
+        assetKind,
+        criticality,
+        reason,
+        ...(explicitCriticalOverrideApproval !== undefined
+          ? { explicitCriticalOverrideApproval }
+          : {}),
+        ...(criticalOverrideReason !== undefined ? { criticalOverrideReason } : {}),
+        ...(replacementRef !== undefined ? { replacementRef } : {}),
+        ...(unknownDependenciesCount !== undefined ? { unknownDependenciesCount } : {}),
+      });
+      return okCliResult(execResult.result);
+    }
+
+    if (action === 'restore') {
+      const flags = parseFlags(
+        argv.slice(3),
+        new Set([
+          'token',
+          'server-url',
+          'asset-ref',
+          'capability-id',
+          'product-id',
+          'asset-kind',
+          'prior-ref',
+          'replacement-ref',
+          'reason',
+          'criticality',
+          'idempotency-key',
+          'json',
+        ]),
+        new Set(['json']),
+      );
+      const serverUrl = resolveOptionalServerUrl(flags, deps);
+      const assetRef = resolveAssetRefFromFlags(flags);
+      const assetKind = requireStringFlag(flags, 'asset-kind');
+      const priorRef = requireStringFlag(flags, 'prior-ref');
+      const approvedReplacementReleaseRef = flags.has('replacement-ref')
+        ? (flags.get('replacement-ref')?.trim() ?? '')
+        : null;
+      const reason = requireStringFlag(flags, 'reason');
+      const rawCriticality = optionalStringFlag(flags, 'criticality');
+      const criticality =
+        rawCriticality !== undefined
+          ? assertCliEnum<AssetCriticalityLevel>(
+              rawCriticality,
+              ASSET_CRITICALITY_LEVELS,
+              'criticality',
+            )
+          : undefined;
+      const idempotencyKey = optionalStringFlag(flags, 'idempotency-key') ?? randomUUID();
+
+      if (serverUrl !== undefined) {
+        const token = resolveRawBearerToken(flags, deps.defaultToken);
+        return okCliResult(
+          await callServerApi(serverUrl, token, 'POST', '/api/debt/retirements/restore', {
+            assetRef,
+            assetKind,
+            priorRef,
+            approvedReplacementReleaseRef,
+            reason,
+            ...(criticality !== undefined ? { criticality } : {}),
+            idempotencyKey,
+          }),
+        );
+      }
+
+      const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+      const execResult = await restorePriorAssetVersion(bus, {
+        companyId: auth.companyId,
+        actorPrincipalId: auth.principalId,
+        idempotencyKey,
+        assetRef,
+        assetKind,
+        priorRef,
+        approvedReplacementReleaseRef,
+        reason,
+        ...(criticality !== undefined ? { criticality } : {}),
+      });
+      return okCliResult(execResult.result);
+    }
+
+    throw new OpcError('VALIDATION_ERROR', `Unknown debt retire subcommand: ${String(action)}`);
+  }
+
+  throw new OpcError('VALIDATION_ERROR', `Unknown debt subcommand: ${String(sub)}`);
+}
+
+async function handleContinuityCli(
+  argv: readonly string[],
+  deps: CliDeps,
+  bus: CommandBus,
+): Promise<CliResult> {
+  const group = argv[1];
+  const action = argv[2];
+
+  if (group === 'plans' && action === 'list') {
+    const flags = parseFlags(
+      argv.slice(3),
+      new Set(['token', 'server-url', 'provider-key', 'tier', 'limit', 'json']),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const providerKey = optionalStringFlag(flags, 'provider-key');
+    const rawTier = optionalStringFlag(flags, 'tier');
+    const degradationTier =
+      rawTier !== undefined
+        ? assertCliEnum<DegradationTier>(rawTier, DEGRADATION_TIERS, 'tier')
+        : undefined;
+    const limit = optionalPositiveIntFlag(flags, 'limit');
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      const params = new URLSearchParams();
+      if (providerKey !== undefined) params.set('providerKey', providerKey);
+      if (degradationTier !== undefined) params.set('degradationTier', degradationTier);
+      if (limit !== undefined) params.set('limit', String(limit));
+      return okCliResult(
+        await callServerApi(
+          serverUrl,
+          token,
+          'GET',
+          `/api/continuity/plans${buildQuerySuffix(params)}`,
+        ),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await listContinuityPlans(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      ...(providerKey !== undefined ? { providerKey } : {}),
+      ...(degradationTier !== undefined ? { degradationTier } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+    return okCliResult({ plans: execResult.result });
+  }
+
+  if (group === 'plans' && action === 'register') {
+    const flags = parseFlags(
+      argv.slice(3),
+      new Set([
+        'token',
+        'server-url',
+        'plan-id',
+        'provider-key',
+        'primary-account-id',
+        'tier',
+        'max-429-backoff-ms',
+        'emergency-reserve-slots',
+        'aging-threshold-seconds',
+        'expected-version',
+        'idempotency-key',
+        'json',
+      ]),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const rawPlanId = optionalStringFlag(flags, 'plan-id');
+    if (rawPlanId !== undefined) assertUuidValue(rawPlanId, 'plan-id');
+    const providerKey = requireStringFlag(flags, 'provider-key');
+    const primaryAccountId = requireStringFlag(flags, 'primary-account-id');
+    const rawTier = optionalStringFlag(flags, 'tier');
+    const degradationTier =
+      rawTier !== undefined
+        ? assertCliEnum<DegradationTier>(rawTier, DEGRADATION_TIERS, 'tier')
+        : undefined;
+    const max429BackoffMs = optionalNonNegativeIntFlag(flags, 'max-429-backoff-ms') ?? 15_000;
+    const emergencyReserveSlots = optionalNonNegativeIntFlag(flags, 'emergency-reserve-slots') ?? 1;
+    const agingThresholdSeconds = optionalPositiveIntFlag(flags, 'aging-threshold-seconds') ?? 60;
+    const expectedVersion = optionalPositiveIntFlag(flags, 'expected-version');
+    const idempotencyKey = optionalStringFlag(flags, 'idempotency-key') ?? randomUUID();
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      return okCliResult(
+        await callServerApi(serverUrl, token, 'POST', '/api/continuity/plans', {
+          ...(rawPlanId !== undefined ? { planId: rawPlanId } : {}),
+          providerKey,
+          primaryAccountId,
+          fallbackTargets: [],
+          ...(degradationTier !== undefined ? { degradationTier } : {}),
+          max429BackoffMs,
+          emergencyReserveSlots,
+          agingThresholdSeconds,
+          ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+          idempotencyKey,
+        }),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await registerContinuityPlan(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      idempotencyKey,
+      ...(rawPlanId !== undefined ? { planId: continuityPlanId(rawPlanId) } : {}),
+      providerKey,
+      primaryAccountId,
+      fallbackTargets: [],
+      ...(degradationTier !== undefined ? { degradationTier } : {}),
+      max429BackoffMs,
+      emergencyReserveSlots,
+      agingThresholdSeconds,
+      ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+    });
+    return okCliResult(execResult.result);
+  }
+
+  if (group === 'drills' && action === 'list') {
+    const flags = parseFlags(
+      argv.slice(3),
+      new Set(['token', 'server-url', 'plan-id', 'kind', 'verdict', 'limit', 'json']),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const rawPlanId = optionalStringFlag(flags, 'plan-id');
+    if (rawPlanId !== undefined) assertUuidValue(rawPlanId, 'plan-id');
+    const rawKind = optionalStringFlag(flags, 'kind');
+    const drillKind =
+      rawKind !== undefined
+        ? assertCliEnum<ContinuityDrillKind>(rawKind, CONTINUITY_DRILL_KINDS, 'kind')
+        : undefined;
+    const rawVerdict = optionalStringFlag(flags, 'verdict');
+    const verdict =
+      rawVerdict !== undefined
+        ? assertCliEnum<ContinuityDrillVerdict>(rawVerdict, CONTINUITY_DRILL_VERDICTS, 'verdict')
+        : undefined;
+    const limit = optionalPositiveIntFlag(flags, 'limit');
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      const params = new URLSearchParams();
+      if (rawPlanId !== undefined) params.set('planId', rawPlanId);
+      if (drillKind !== undefined) params.set('drillKind', drillKind);
+      if (verdict !== undefined) params.set('verdict', verdict);
+      if (limit !== undefined) params.set('limit', String(limit));
+      return okCliResult(
+        await callServerApi(
+          serverUrl,
+          token,
+          'GET',
+          `/api/continuity/drills${buildQuerySuffix(params)}`,
+        ),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await listContinuityDrills(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      ...(rawPlanId !== undefined ? { planId: continuityPlanId(rawPlanId) } : {}),
+      ...(drillKind !== undefined ? { drillKind } : {}),
+      ...(verdict !== undefined ? { verdict } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+    return okCliResult({ drills: execResult.result });
+  }
+
+  if (group === 'degradation' && action === 'status') {
+    const flags = parseFlags(
+      argv.slice(3),
+      new Set(['token', 'server-url', 'plan-id', 'limit', 'json']),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const rawPlanId = optionalStringFlag(flags, 'plan-id');
+    if (rawPlanId !== undefined) assertUuidValue(rawPlanId, 'plan-id');
+    const limit = optionalPositiveIntFlag(flags, 'limit');
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      const params = new URLSearchParams();
+      if (rawPlanId !== undefined) params.set('planId', rawPlanId);
+      if (limit !== undefined) params.set('limit', String(limit));
+      return okCliResult(
+        await callServerApi(
+          serverUrl,
+          token,
+          'GET',
+          `/api/continuity/degradation${buildQuerySuffix(params)}`,
+        ),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await getCurrentDegradationState(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      ...(rawPlanId !== undefined ? { planId: continuityPlanId(rawPlanId) } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+    return okCliResult(execResult.result);
+  }
+
+  if (group === 'degradation' && action === 'set') {
+    const { id: resolvedPlanId, flags } = extractPositionalUuidAndFlags(
+      argv.slice(3),
+      'plan-id',
+      'planId',
+      new Set([
+        'token',
+        'server-url',
+        'plan-id',
+        'expected-version',
+        'next-tier',
+        'reason',
+        'failure-cause',
+        'idempotency-key',
+        'json',
+      ]),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const expectedVersion = requirePositiveIntFlag(flags, 'expected-version');
+    const nextTier = assertCliEnum<DegradationTier>(
+      requireStringFlag(flags, 'next-tier'),
+      DEGRADATION_TIERS,
+      'next-tier',
+    );
+    const triggerReason = requireStringFlag(flags, 'reason');
+    const rawCause = optionalStringFlag(flags, 'failure-cause');
+    const failureCause =
+      rawCause !== undefined
+        ? assertCliEnum<ContinuityFailureCause>(
+            rawCause,
+            CONTINUITY_FAILURE_CAUSES,
+            'failure-cause',
+          )
+        : undefined;
+    const idempotencyKey = optionalStringFlag(flags, 'idempotency-key') ?? randomUUID();
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      return okCliResult(
+        await callServerApi(
+          serverUrl,
+          token,
+          'POST',
+          `/api/continuity/plans/${resolvedPlanId}/degradation`,
+          {
+            expectedVersion,
+            nextTier,
+            triggerReason,
+            ...(failureCause !== undefined ? { failureCause } : {}),
+            idempotencyKey,
+          },
+        ),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await transitionDegradationTier(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      idempotencyKey,
+      planId: continuityPlanId(resolvedPlanId),
+      expectedVersion,
+      nextTier,
+      triggerReason,
+      ...(failureCause !== undefined ? { failureCause } : {}),
+    });
+    return okCliResult(execResult.result);
+  }
+
+  throw new OpcError(
+    'VALIDATION_ERROR',
+    `Unknown continuity subcommand: ${String(group)} ${String(action)}`.trim(),
   );
 }
 
@@ -2187,6 +3499,18 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
       }
 
       throw new OpcError('VALIDATION_ERROR', `Unknown dr subcommand: ${String(sub)}`);
+    }
+
+    if (cmd === 'maturity') {
+      return await handleMaturityCli(argv, deps, bus);
+    }
+
+    if (cmd === 'debt') {
+      return await handleDebtCli(argv, deps, bus);
+    }
+
+    if (cmd === 'continuity') {
+      return await handleContinuityCli(argv, deps, bus);
     }
 
     throw new OpcError('VALIDATION_ERROR', `Unknown command: ${String(cmd)}`);

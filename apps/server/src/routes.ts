@@ -60,6 +60,7 @@ import {
   resolveIdempotencyKey,
   serializeJsonSafe,
 } from './http-utils.js';
+import { registerMaturityRoutes } from './maturity-routes.js';
 import { registerOperationsRoutes } from './operations-routes.js';
 import { registerOrgRoutes } from './org-routes.js';
 
@@ -1091,6 +1092,9 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
     bus,
     ...(artifactStore !== undefined ? { artifactStore } : {}),
   });
+
+  // Phase 5 M5 Maturity & SLO Windows, Tech Debt / Controlled Retirement & Provider Continuity endpoints
+  registerMaturityRoutes(app, { pool, bus });
 
   // Static SPA serving for built Founder Console bundle (when present)
   let realDistRoot: string | null = null;

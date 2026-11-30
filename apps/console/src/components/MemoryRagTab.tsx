@@ -609,7 +609,7 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
                                 onClick={() =>
                                   void onRevokeMemoryOrSource({
                                     memoryId: memory.memoryId,
-                                    reason: 'Revoked via Founder Console v1.0',
+                                    reason: 'Revoked via Founder Console v1.1',
                                   })
                                 }
                               >
