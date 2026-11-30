@@ -1219,6 +1219,7 @@ describe('M4 Task 6: Offline Replay Debugger, recovery_epoch DR Drill & Two-Phas
         expect(keepStoppedDrill.result.verdict).toBe('KEEP_STOPPED');
         expect(keepStoppedDrill.result.blockingReasons).toContain('guard_failed:unknownIsolated');
         expect(keepStoppedDrill.result.newRecoveryEpoch).toBe(6);
+        expect(keepStoppedDrill.result.revokedLeaseCount).toBe(2);
 
         // 7) Stale externalAnchorEpoch (< max(guard.recoveryEpoch=6, backup=0)) -> CONFLICT_CAS + DENY audit!
         const denyBeforeStaleAnchor = await countDeniedAudits(
@@ -1351,6 +1352,84 @@ describe('M4 Task 6: Offline Replay Debugger, recovery_epoch DR Drill & Two-Phas
           }),
           'FENCING_EPOCH_STALE',
         );
+
+        // Verify fenced step2 transitioned to RETRY_READY (epoch bumped) and interrupted run is LOST (never wedged!)
+        const fencedStepRow = await pool.query<{ readonly status: string; readonly epoch: string }>(
+          'SELECT status, epoch::text FROM opc.step WHERE company_id = $1 AND id = $2',
+          [companyA.companyId, step2.stepId],
+        );
+        expect(fencedStepRow.rows[0]?.status).toBe('RETRY_READY');
+        expect(Number(fencedStepRow.rows[0]?.epoch)).toBe(liveLeaseClaim.result.fencingEpoch + 1);
+
+        const fencedRunRow = await pool.query<{
+          readonly status: string;
+          readonly ended_at: Date | null;
+        }>('SELECT status, ended_at FROM opc.run WHERE company_id = $1 AND id = $2', [
+          companyA.companyId,
+          liveLeaseClaim.result.runId,
+        ]);
+        expect(fencedRunRow.rows[0]?.status).toBe('LOST');
+        expect(fencedRunRow.rows[0]?.ended_at).not.toBeNull();
+
+        // Issue a new post-recovery worker principal + token and resume/complete step2 cleanly after rearmCompany
+        const recoveryWorker = await createPrincipal(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          idempotencyKey: 'dr-recovery-worker-agent',
+          kind: 'agent',
+          name: 'Post-DR Recovery Worker',
+          permissions: ['step.claim', 'step.result.submit', 'view.query'],
+          issueApiToken: true,
+          tokenLabel: 'post-dr-worker-tok',
+        });
+        expect(await resolveBearerToken(pool, recoveryWorker.result.apiToken!)).toEqual({
+          companyId: companyA.companyId,
+          principalId: recoveryWorker.result.principalId,
+          kind: 'agent',
+        });
+
+        const resumedClaim = await claimStep(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: recoveryWorker.result.principalId,
+          stepId: step2.stepId,
+          idempotencyKey: 'dr-post-rearm-claim-s2',
+          leaseTtlMs: 30_000,
+        });
+        expect(resumedClaim.result.stepStatus).toBe('RUNNING');
+        expect(resumedClaim.result.runStatus).toBe('RUNNING');
+        expect(resumedClaim.result.attemptNo).toBe(liveLeaseClaim.result.attemptNo + 1);
+        expect(resumedClaim.result.fencingEpoch).toBe(liveLeaseClaim.result.fencingEpoch + 2);
+        expect(resumedClaim.result.stopEpoch).toBe(rearmed.result.stopEpoch);
+        expect(resumedClaim.result.recoveryEpoch).toBe(rearmed.result.recoveryEpoch);
+
+        const resumedSubmit = await submitStepOutcome(bus, {
+          kind: 'submit_result',
+          companyId: companyA.companyId,
+          actorPrincipalId: recoveryWorker.result.principalId,
+          taskId: task1.result.taskId,
+          stepId: step2.stepId,
+          runId: resumedClaim.result.runId,
+          leaseId: resumedClaim.result.leaseId,
+          fencingEpoch: resumedClaim.result.fencingEpoch,
+          output: { resumedAfterDr: true },
+          idempotencyKey: 'dr-post-rearm-submit-s2',
+        });
+        expect(resumedSubmit.result).toMatchObject({
+          kind: 'submit_result',
+          stepStatus: 'VERIFYING',
+          taskStatus: 'VERIFYING',
+        });
+
+        const verifiedStep2 = await verifyStep(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: reviewer.result.principalId,
+          stepId: step2.stepId,
+          verdict: 'PASS',
+          evidenceRef: 'verify:step2-post-dr-pass',
+          idempotencyKey: 'dr-post-rearm-verify-s2',
+        });
+        expect(verifiedStep2.result.stepStatus).toBe('SUCCEEDED');
+        expect(verifiedStep2.result.runStatus).toBe('SUCCEEDED');
 
         // 10) Two-Phase Artifact GC Plan (STR-01):
         // Register a post-recovery orphan artifact (no live refs, not in backup snapshot)

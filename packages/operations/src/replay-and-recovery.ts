@@ -3,6 +3,8 @@ import {
   DR_RECONCILIATION_FEEDS,
   MAX_ARTIFACT_GC_REF_SCAN,
   REPLAY_MODES,
+  assertRunTransition,
+  assertStepTransition,
   evaluateArtifactGcCandidate,
   evaluateBreakpointSafety,
   evaluateRecoveryReadiness,
@@ -16,6 +18,8 @@ import {
   type ReplayCallOutcome,
   type ReplayMode,
   type ReplayTraceCall,
+  type RunStatus,
+  type StepStatus,
 } from '@opc/domain';
 import type { LocalArtifactStore } from '@opc/gateway';
 import {
@@ -62,6 +66,18 @@ const REPLAY_MODE_SET: ReadonlySet<string> = new Set(REPLAY_MODES);
 const ALLOWED_OFFLINE_REPLAY_MODES: ReadonlySet<ReplayMode> = new Set([
   'INSPECT',
   'OFFLINE_REPLAY',
+]);
+const TERMINAL_STEP_STATUSES: ReadonlySet<StepStatus> = new Set([
+  'SUCCEEDED',
+  'FAILED',
+  'CANCELLED',
+  'LOST',
+]);
+const TERMINAL_RUN_STATUSES: ReadonlySet<RunStatus> = new Set([
+  'SUCCEEDED',
+  'FAILED',
+  'CANCELLED',
+  'LOST',
 ]);
 
 // ============================================================================
@@ -2149,11 +2165,156 @@ export async function createVerifiedBackupSnapshot(
 }
 
 /**
+ * Atomically fences all active or unrevoked leases for a company during a DR drill:
+ * locks affected task -> step -> run -> lease rows in canonical ascending UUID order,
+ * deactivates & revokes the leases, resets LEASED/RUNNING steps to RETRY_READY (bumping epoch),
+ * and marks interrupted non-terminal runs LOST so fresh post-rearm workers can resume cleanly.
+ */
+async function fenceCompanyLeasesForDrInTx(
+  client: PoolClient,
+  targetCompanyId: CompanyId,
+  nowIso: string,
+): Promise<number> {
+  const leaseRefs = (
+    await client.query<{
+      readonly id: string;
+      readonly task_id: string;
+      readonly step_id: string;
+      readonly run_id: string;
+      readonly active: boolean;
+    }>(
+      `SELECT id, task_id, step_id, run_id, active
+       FROM opc.lease
+       WHERE company_id = $1
+         AND (active = true OR revoked = false)
+       ORDER BY id ASC`,
+      [targetCompanyId],
+    )
+  ).rows;
+  if (leaseRefs.length === 0) {
+    return 0;
+  }
+
+  const taskIds = [...new Set(leaseRefs.map((r) => r.task_id))].sort();
+  const stepIds = [...new Set(leaseRefs.map((r) => r.step_id))].sort();
+  const runIds = [...new Set(leaseRefs.map((r) => r.run_id))].sort();
+  const leaseIds = leaseRefs.map((r) => r.id).sort();
+
+  // Canonical lock order: task -> step -> run -> lease.
+  await client.query(
+    `SELECT id FROM opc.task WHERE company_id = $1 AND id = ANY($2::uuid[]) ORDER BY id ASC FOR UPDATE`,
+    [targetCompanyId, taskIds],
+  );
+  const stepRows = (
+    await client.query<{ readonly id: string; readonly status: StepStatus }>(
+      `SELECT id, status FROM opc.step WHERE company_id = $1 AND id = ANY($2::uuid[]) ORDER BY id ASC FOR UPDATE`,
+      [targetCompanyId, stepIds],
+    )
+  ).rows;
+  const runRows = (
+    await client.query<{
+      readonly id: string;
+      readonly step_id: string | null;
+      readonly status: RunStatus;
+    }>(
+      `SELECT id, step_id, status FROM opc.run WHERE company_id = $1 AND id = ANY($2::uuid[]) ORDER BY id ASC FOR UPDATE`,
+      [targetCompanyId, runIds],
+    )
+  ).rows;
+  await client.query(
+    `SELECT id FROM opc.lease WHERE company_id = $1 AND id = ANY($2::uuid[]) ORDER BY id ASC FOR UPDATE`,
+    [targetCompanyId, leaseIds],
+  );
+
+  const leaseRevRes = await client.query<{
+    readonly id: string;
+    readonly step_id: string;
+    readonly run_id: string;
+  }>(
+    `UPDATE opc.lease
+     SET active = false,
+         revoked = true,
+         released_at = COALESCE(released_at, $3::timestamptz)
+     WHERE company_id = $1
+       AND id = ANY($2::uuid[])
+       AND (active = true OR revoked = false)
+     RETURNING id, step_id, run_id`,
+    [targetCompanyId, leaseIds, nowIso],
+  );
+  if (leaseRevRes.rows.length === 0) {
+    return 0;
+  }
+
+  const revokedLeaseIdSet = new Set(leaseRevRes.rows.map((r) => r.id));
+  const revokedStepIdSet = new Set(leaseRevRes.rows.map((r) => r.step_id));
+  const activeLeaseStepIdSet = new Set(
+    leaseRefs.filter((r) => r.active && revokedLeaseIdSet.has(r.id)).map((r) => r.step_id),
+  );
+  const activeLeaseRunIdSet = new Set(
+    leaseRefs.filter((r) => r.active && revokedLeaseIdSet.has(r.id)).map((r) => r.run_id),
+  );
+
+  const resetStepIdSet = new Set<string>();
+  for (const s of stepRows) {
+    if (!revokedStepIdSet.has(s.id) || TERMINAL_STEP_STATUSES.has(s.status)) {
+      continue;
+    }
+    if (s.status === 'LEASED' || s.status === 'RUNNING') {
+      assertStepTransition(s.status, 'RETRY_READY');
+      resetStepIdSet.add(s.id);
+      await client.query(
+        `UPDATE opc.step
+         SET status = 'RETRY_READY',
+             epoch = epoch + 1,
+             version = version + 1,
+             updated_at = $3::timestamptz
+         WHERE company_id = $1 AND id = $2`,
+        [targetCompanyId, s.id, nowIso],
+      );
+    } else if (activeLeaseStepIdSet.has(s.id)) {
+      await client.query(
+        `UPDATE opc.step
+         SET epoch = epoch + 1,
+             version = version + 1,
+             updated_at = $3::timestamptz
+         WHERE company_id = $1 AND id = $2`,
+        [targetCompanyId, s.id, nowIso],
+      );
+    }
+  }
+
+  for (const r of runRows) {
+    if (TERMINAL_RUN_STATUSES.has(r.status)) {
+      continue;
+    }
+    const shouldLose =
+      activeLeaseRunIdSet.has(r.id) ||
+      (r.step_id !== null && resetStepIdSet.has(r.step_id));
+    if (!shouldLose) {
+      continue;
+    }
+    assertRunTransition(r.status, 'LOST');
+    await client.query(
+      `UPDATE opc.run
+       SET status = 'LOST',
+           ended_at = COALESCE(ended_at, $3::timestamptz),
+           version = version + 1,
+           updated_at = $3::timestamptz
+       WHERE company_id = $1 AND id = $2`,
+      [targetCompanyId, r.id, nowIso],
+    );
+  }
+
+  return leaseRevRes.rows.length;
+}
+
+/**
  * Executes an independent `recovery_epoch` Disaster Recovery Backup-Restore Drill (`ReconcileFact`,
  * `human | service` ONLY, safely executable while company is stopped):
  * 1. Verifies `externalAnchorEpoch >= max(guard.recoveryEpoch, backup.recoveryEpochAtBackup)` (`CONFLICT_CAS` + `DENY` audit on stale anchor).
  * 2. Fences old site: sets `stopped = true`, bumps `stop_epoch`, monotonically advances `recovery_epoch`,
- *    revokes ALL active `opc.lease` rows AND ALL active `agent` `opc.api_token` rows.
+ *    revokes ALL active/unrevoked `opc.lease` rows (resetting interrupted `LEASED`/`RUNNING` steps to `RETRY_READY` and runs to `LOST`)
+ *    AND ALL active `agent` `opc.api_token` rows.
  * 3. Re-verifies backup manifest + every tenant `opc.artifact_version` blob on disk (`objectsVerified`).
  * 4. Confirms all backup `opc.memory_revocation` tombstones remain active & non-resurrected (`currentPolicyVerified`, `DBG-T11`).
  * 5. Reconciles all 6 mandatory DR feeds while keeping unresolved `HANDOFF_MARKED`/`UNKNOWN` actions isolated (`unknownIsolated`).
@@ -2379,16 +2540,11 @@ export async function executeDisasterRecoveryDrill(
           let revokedLeaseCount = 0;
           let revokedAgentTokenCount = 0;
           if (fenceOldSite) {
-            const leaseRevRes = await tx.client.query<{ readonly id: string }>(
-              `UPDATE opc.lease
-               SET active = false,
-                   revoked = true,
-                   released_at = COALESCE(released_at, clock_timestamp())
-               WHERE company_id = $1 AND (active = true OR revoked = false)
-               RETURNING id`,
-              [tx.companyId],
+            revokedLeaseCount = await fenceCompanyLeasesForDrInTx(
+              tx.client,
+              tx.companyId,
+              tx.nowIso,
             );
-            revokedLeaseCount = leaseRevRes.rows.length;
 
             const tokRevRes = await tx.client.query<{ readonly id: string }>(
               `UPDATE opc.api_token t
