@@ -73,6 +73,7 @@ interface SeededM5Core {
   evaluatorId: string;
   operatorId: string;
   otherPrincipalId: string;
+  otherEvaluatorId: string;
   providerAccountId: string;
   otherProviderAccountId: string;
 }
@@ -87,6 +88,7 @@ async function seedM5Core(pool: TestPool): Promise<SeededM5Core> {
   const evaluatorId = randomUUID();
   const operatorId = randomUUID();
   const otherPrincipalId = randomUUID();
+  const otherEvaluatorId = randomUUID();
   const providerAccountId = randomUUID();
   const otherProviderAccountId = randomUUID();
 
@@ -114,7 +116,8 @@ async function seedM5Core(pool: TestPool): Promise<SeededM5Core> {
        ($1, $2, $3, 'human', 'Window Owner', NULL, true),
        ($1, $4, $5, 'human', 'Independent Evaluator', NULL, true),
        ($1, $6, $5, 'service', 'Continuity-Runner', NULL, true),
-       ($7, $8, $9, 'human', 'Other Founder', NULL, true)`,
+       ($7, $8, $9, 'human', 'Other Founder', NULL, true),
+       ($7, $10, $9, 'human', 'Other Evaluator', NULL, true)`,
     [
       companyId,
       ownerId,
@@ -125,6 +128,7 @@ async function seedM5Core(pool: TestPool): Promise<SeededM5Core> {
       otherCompanyId,
       otherPrincipalId,
       otherOrgId,
+      otherEvaluatorId,
     ],
   );
   await pool.query(
@@ -153,6 +157,7 @@ async function seedM5Core(pool: TestPool): Promise<SeededM5Core> {
     evaluatorId,
     operatorId,
     otherPrincipalId,
+    otherEvaluatorId,
     providerAccountId,
     otherProviderAccountId,
   };
@@ -223,13 +228,15 @@ describe('M5 PostgreSQL Schema (0005_m5_maturity_and_continuity.sql)', () => {
          WHERE table_schema = 'opc'
            AND (
              (table_name = 'operation_window' AND column_name = 'version')
-             OR (table_name = 'slo_observation_snapshot' AND column_name IN ('cold_start_cost_micro_usd', 'reuse_cost_micro_usd'))
+             OR (table_name = 'slo_observation_snapshot' AND column_name IN (
+               'measured_rpo_ms', 'measured_rto_ms', 'cold_start_cost_micro_usd', 'reuse_cost_micro_usd'
+             ))
              OR (table_name = 'tech_debt_item' AND column_name IN ('upkeep_cost_micro_usd', 'version'))
              OR (table_name = 'provider_continuity_plan' AND column_name = 'version')
              OR (table_name = 'continuity_drill_record' AND column_name = 'reconciled_billing_micro_usd')
            )`,
       );
-      expect(bigintCheck.rows).toHaveLength(7);
+      expect(bigintCheck.rows).toHaveLength(9);
       for (const row of bigintCheck.rows) {
         expect(row.data_type, `opc.${row.table_name}.${row.column_name}`).toBe('bigint');
       }
@@ -243,7 +250,7 @@ describe('M5 PostgreSQL Schema (0005_m5_maturity_and_continuity.sql)', () => {
              OR (table_name = 'slo_observation_snapshot' AND column_name IN (
                'sample_count', 'p50_ms', 'p95_ms', 'p99_ms',
                'error_budget_remaining_bps', 'burn_rate_bps', 'unknown_count',
-               'measured_rpo_ms', 'measured_rto_ms', 'human_minutes'
+               'human_minutes'
              ))
              OR (table_name = 'asset_retirement_record' AND column_name = 'impacted_count')
              OR (table_name = 'provider_continuity_plan' AND column_name IN (
@@ -251,7 +258,7 @@ describe('M5 PostgreSQL Schema (0005_m5_maturity_and_continuity.sql)', () => {
              ))
            )`,
       );
-      expect(intCheck.rows).toHaveLength(15);
+      expect(intCheck.rows).toHaveLength(13);
       for (const row of intCheck.rows) {
         expect(row.data_type, `opc.${row.table_name}.${row.column_name}`).toBe('integer');
       }
@@ -295,7 +302,7 @@ describe('M5 PostgreSQL Schema (0005_m5_maturity_and_continuity.sql)', () => {
         ).resolves.toBeDefined();
       }
 
-      // operation_window rejections: SoD self-evaluation, window_days < 1, ends_at < started_at, invalid status, blank strings, non-object JSON, cross-tenant principal
+      // operation_window rejections: SoD self-evaluation, window_days < 1, ends_at < started_at, ACTIVE/CLOSED missing timestamps, invalid status, blank strings, non-object JSON, cross-tenant principals
       await expectPgError(
         pool.query(
           `INSERT INTO opc.operation_window (
@@ -330,8 +337,8 @@ describe('M5 PostgreSQL Schema (0005_m5_maturity_and_continuity.sql)', () => {
         pool.query(
           `INSERT INTO opc.operation_window (
              company_id, id, name, business_scope, window_days, baseline_ref, metric_policy_version,
-             objectives_json, owner_principal_id, evaluator_principal_id, status
-           ) VALUES ($1, $2, 'BadStatus', 'core', 30, 'b:1', 'p:1', '{}'::jsonb, $3, $4, 'BOGUS')`,
+             objectives_json, owner_principal_id, evaluator_principal_id, status, started_at
+           ) VALUES ($1, $2, 'ActiveNoStart', 'core', 30, 'b:1', 'p:1', '{}'::jsonb, $3, $4, 'ACTIVE', NULL)`,
           [seed.companyId, randomUUID(), seed.ownerId, seed.evaluatorId],
         ),
         { code: '23514' },
@@ -340,12 +347,50 @@ describe('M5 PostgreSQL Schema (0005_m5_maturity_and_continuity.sql)', () => {
         pool.query(
           `INSERT INTO opc.operation_window (
              company_id, id, name, business_scope, window_days, baseline_ref, metric_policy_version,
+             objectives_json, owner_principal_id, evaluator_principal_id, status, started_at, ends_at
+           ) VALUES ($1, $2, 'ClosedNoStart', 'core', 30, 'b:1', 'p:1', '{}'::jsonb, $3, $4, 'CLOSED', NULL, $5)`,
+          [seed.companyId, randomUUID(), seed.ownerId, seed.evaluatorId, tEnd],
+        ),
+        { code: '23514' },
+      );
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.operation_window (
+             company_id, id, name, business_scope, window_days, baseline_ref, metric_policy_version,
+             objectives_json, owner_principal_id, evaluator_principal_id, status, started_at, ends_at
+           ) VALUES ($1, $2, 'ClosedNoEnd', 'core', 30, 'b:1', 'p:1', '{}'::jsonb, $3, $4, 'CLOSED', $5, NULL)`,
+          [seed.companyId, randomUUID(), seed.ownerId, seed.evaluatorId, tStart],
+        ),
+        { code: '23514' },
+      );
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.operation_window (
+             company_id, id, name, business_scope, window_days, baseline_ref, metric_policy_version,
              objectives_json, owner_principal_id, evaluator_principal_id, status
-           ) VALUES ($1, $2, E' \t\r\n ', 'core', 30, 'b:1', 'p:1', '{}'::jsonb, $3, $4, 'DRAFT')`,
+           ) VALUES ($1, $2, 'BadStatus', 'core', 30, 'b:1', 'p:1', '{}'::jsonb, $3, $4, 'BOGUS')`,
           [seed.companyId, randomUUID(), seed.ownerId, seed.evaluatorId],
         ),
         { code: '23514' },
       );
+      for (const [colName, colVals] of [
+        ['name', [' \t\r\n ', 'core', 'b:1', 'p:1']],
+        ['business_scope', ['ValidName', ' \t\r\n ', 'b:1', 'p:1']],
+        ['baseline_ref', ['ValidName', 'core', ' \t\r\n ', 'p:1']],
+        ['metric_policy_version', ['ValidName', 'core', 'b:1', ' \t\r\n ']],
+      ] as const) {
+        await expectPgError(
+          pool.query(
+            `INSERT INTO opc.operation_window (
+               company_id, id, name, business_scope, window_days, baseline_ref, metric_policy_version,
+               objectives_json, owner_principal_id, evaluator_principal_id, status
+             ) VALUES ($1, $2, $3, $4, 30, $5, $6, '{}'::jsonb, $7, $8, 'DRAFT')`,
+            [seed.companyId, randomUUID(), colVals[0], colVals[1], colVals[2], colVals[3], seed.ownerId, seed.evaluatorId],
+          ),
+          { code: '23514' },
+        );
+        expect(colName.length).toBeGreaterThan(0);
+      }
       await expectPgError(
         pool.query(
           `INSERT INTO opc.operation_window (
@@ -361,13 +406,145 @@ describe('M5 PostgreSQL Schema (0005_m5_maturity_and_continuity.sql)', () => {
           `INSERT INTO opc.operation_window (
              company_id, id, name, business_scope, window_days, baseline_ref, metric_policy_version,
              objectives_json, owner_principal_id, evaluator_principal_id, status
-           ) VALUES ($1, $2, 'CrossTenant', 'core', 30, 'b:1', 'p:1', '{}'::jsonb, $3, $4, 'DRAFT')`,
+           ) VALUES ($1, $2, 'CrossTenantEvaluator', 'core', 30, 'b:1', 'p:1', '{}'::jsonb, $3, $4, 'DRAFT')`,
           [seed.companyId, randomUUID(), seed.ownerId, seed.otherPrincipalId],
         ),
         { code: '23503' },
       );
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.operation_window (
+             company_id, id, name, business_scope, window_days, baseline_ref, metric_policy_version,
+             objectives_json, owner_principal_id, evaluator_principal_id, status
+           ) VALUES ($1, $2, 'CrossTenantOwner', 'core', 30, 'b:1', 'p:1', '{}'::jsonb, $3, $4, 'DRAFT')`,
+          [seed.companyId, randomUUID(), seed.otherPrincipalId, seed.evaluatorId],
+        ),
+        { code: '23503' },
+      );
 
-      // slo_observation_snapshot checks: percentile monotonicity, unknown_count <= sample_count, promotion => slo_passed, signed error_budget_remaining_bps, digest, immutability
+      // Lifecycle guard on opc.operation_window:
+      // - owner_principal_id immutable even before any retrospective exists
+      // - DRAFT allows updating draft params and transitioning DRAFT -> ACTIVE or DRAFT -> ABORTED, rejects DRAFT -> CLOSED
+      // - Once ACTIVE, pre-registered fields are locked; allows ACTIVE -> CLOSED / ABORTED; rejects ACTIVE -> DRAFT
+      // - CLOSED and ABORTED are terminal (no updates allowed)
+      // - version cannot decrease; DELETE forbidden
+      const lifecycleWinId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.operation_window (
+           company_id, id, name, business_scope, window_days, baseline_ref, metric_policy_version,
+           objectives_json, owner_principal_id, evaluator_principal_id, status
+         ) VALUES ($1, $2, 'Draft-Win', 'core', 30, 'b:1', 'p:1', '{"k":1}'::jsonb, $3, $4, 'DRAFT')`,
+        [seed.companyId, lifecycleWinId, seed.ownerId, seed.evaluatorId],
+      );
+      await expectPgError(
+        pool.query('DELETE FROM opc.operation_window WHERE id = $1', [lifecycleWinId]),
+        { code: 'P0001' },
+      );
+      await expectPgError(
+        pool.query('UPDATE opc.operation_window SET owner_principal_id = $2 WHERE id = $1', [
+          lifecycleWinId,
+          seed.operatorId,
+        ]),
+        { code: 'P0001' },
+      );
+      await expectPgError(
+        pool.query(
+          "UPDATE opc.operation_window SET status = 'CLOSED', started_at = $2, ends_at = $3 WHERE id = $1",
+          [lifecycleWinId, tStart, tEnd],
+        ),
+        { code: 'P0001' },
+      );
+      await expect(
+        pool.query(
+          "UPDATE opc.operation_window SET name = 'Draft-Win-v2', window_days = 90, version = 2 WHERE id = $1",
+          [lifecycleWinId],
+        ),
+      ).resolves.toBeDefined();
+      await expectPgError(
+        pool.query('UPDATE opc.operation_window SET version = 1 WHERE id = $1', [lifecycleWinId]),
+        { code: 'P0001' },
+      );
+      await expect(
+        pool.query(
+          "UPDATE opc.operation_window SET status = 'ACTIVE', started_at = $2, version = 3 WHERE id = $1",
+          [lifecycleWinId, tStart],
+        ),
+      ).resolves.toBeDefined();
+
+      // Active window locks all pre-registered fields and rejects ACTIVE -> DRAFT
+      for (const [label, sql, params] of [
+        ['name', "UPDATE opc.operation_window SET name = 'Tamper' WHERE id = $1", [lifecycleWinId]],
+        ['business_scope', "UPDATE opc.operation_window SET business_scope = 'other' WHERE id = $1", [lifecycleWinId]],
+        ['window_days', 'UPDATE opc.operation_window SET window_days = 30 WHERE id = $1', [lifecycleWinId]],
+        ['baseline_ref', "UPDATE opc.operation_window SET baseline_ref = 'b:2' WHERE id = $1", [lifecycleWinId]],
+        [
+          'metric_policy_version',
+          "UPDATE opc.operation_window SET metric_policy_version = 'p:2' WHERE id = $1",
+          [lifecycleWinId],
+        ],
+        [
+          'objectives_json',
+          'UPDATE opc.operation_window SET objectives_json = \'{"tamper":true}\'::jsonb WHERE id = $1',
+          [lifecycleWinId],
+        ],
+        [
+          'evaluator_principal_id',
+          'UPDATE opc.operation_window SET evaluator_principal_id = $2 WHERE id = $1',
+          [lifecycleWinId, seed.operatorId],
+        ],
+        ['started_at', 'UPDATE opc.operation_window SET started_at = $2 WHERE id = $1', [lifecycleWinId, tEnd]],
+        ['ACTIVE->DRAFT', "UPDATE opc.operation_window SET status = 'DRAFT' WHERE id = $1", [lifecycleWinId]],
+      ] as const) {
+        await expectPgError(pool.query(sql, [...params]), { code: 'P0001' });
+        expect(label.length).toBeGreaterThan(0);
+      }
+
+      // Close lifecycleWinId, then confirm terminal immutability; also verify DRAFT -> ABORTED -> terminal immutability
+      await expect(
+        pool.query(
+          "UPDATE opc.operation_window SET status = 'CLOSED', ends_at = $2, version = 4 WHERE id = $1",
+          [lifecycleWinId, tEnd],
+        ),
+      ).resolves.toBeDefined();
+      await expectPgError(
+        pool.query("UPDATE opc.operation_window SET status = 'ABORTED' WHERE id = $1", [lifecycleWinId]),
+        { code: 'P0001' },
+      );
+      await expectPgError(
+        pool.query('UPDATE opc.operation_window SET ends_at = $2 WHERE id = $1', [lifecycleWinId, tStart]),
+        { code: 'P0001' },
+      );
+
+      const abortedWinId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.operation_window (
+           company_id, id, name, business_scope, window_days, baseline_ref, metric_policy_version,
+           objectives_json, owner_principal_id, evaluator_principal_id, status
+         ) VALUES ($1, $2, 'Abort-Win', 'core', 30, 'b:1', 'p:1', '{}'::jsonb, $3, $4, 'DRAFT')`,
+        [seed.companyId, abortedWinId, seed.ownerId, seed.evaluatorId],
+      );
+      await expect(
+        pool.query("UPDATE opc.operation_window SET status = 'ABORTED', version = 2 WHERE id = $1", [abortedWinId]),
+      ).resolves.toBeDefined();
+      await expectPgError(
+        pool.query("UPDATE opc.operation_window SET status = 'ACTIVE', started_at = $2 WHERE id = $1", [
+          abortedWinId,
+          tStart,
+        ]),
+        { code: 'P0001' },
+      );
+
+      // Seed a second-tenant window for cross-tenant snapshot/retrospective FK tests
+      const otherWindowId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.operation_window (
+           company_id, id, name, business_scope, window_days, baseline_ref, metric_policy_version,
+           objectives_json, owner_principal_id, evaluator_principal_id, status, started_at
+         ) VALUES ($1, $2, 'Other-Tenant-Win', 'core', 30, 'b:1', 'p:1', '{}'::jsonb, $3, $4, 'ACTIVE', $5)`,
+        [seed.otherCompanyId, otherWindowId, seed.otherPrincipalId, seed.otherEvaluatorId, tStart],
+      );
+
+      // slo_observation_snapshot checks: percentile monotonicity, unknown_count <= sample_count, zero-sample & error-budget slo_passed gate, error_budget_remaining_bps bounds, negative checks, JSONB object, digest, cross-tenant FKs, 90d bigint ms & large micro-USD, immutability
       await expectPgError(
         pool.query(
           `INSERT INTO opc.slo_observation_snapshot (
@@ -432,6 +609,65 @@ describe('M5 PostgreSQL Schema (0005_m5_maturity_and_continuity.sql)', () => {
         ),
         { code: '23514' },
       );
+      // Zero-sample slo_passed=true and negative-budget slo_passed=true rejected; error_budget_remaining_bps out of [-10000, 10000] rejected
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.slo_observation_snapshot (
+             company_id, id, window_id, cutoff_at, sample_count, p50_ms, p95_ms, p99_ms,
+             error_budget_remaining_bps, burn_rate_bps, unknown_count, measured_rpo_ms, measured_rto_ms,
+             cold_start_cost_micro_usd, reuse_cost_micro_usd, human_minutes, cognitive_health_json,
+             slo_passed, eligible_for_promotion, snapshot_digest, recorded_by_principal_id
+           ) VALUES (
+             $1, $2, $3, $4, 0, 0, 0, 0,
+             100, 0, 0, 0, 0, 0, 0, 0, '{}'::jsonb,
+             true, false, $5, $6
+           )`,
+          [seed.companyId, randomUUID(), activeWindowId, tEnd, sha256Hex('zero-sample-pass'), seed.evaluatorId],
+        ),
+        { code: '23514' },
+      );
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.slo_observation_snapshot (
+             company_id, id, window_id, cutoff_at, sample_count, p50_ms, p95_ms, p99_ms,
+             error_budget_remaining_bps, burn_rate_bps, unknown_count, measured_rpo_ms, measured_rto_ms,
+             cold_start_cost_micro_usd, reuse_cost_micro_usd, human_minutes, cognitive_health_json,
+             slo_passed, eligible_for_promotion, snapshot_digest, recorded_by_principal_id
+           ) VALUES (
+             $1, $2, $3, $4, 100, 10, 20, 30,
+             -1, 15000, 0, 100, 200, 1000, 500, 5, '{}'::jsonb,
+             true, false, $5, $6
+           )`,
+          [seed.companyId, randomUUID(), activeWindowId, tEnd, sha256Hex('neg-budget-pass'), seed.evaluatorId],
+        ),
+        { code: '23514' },
+      );
+      for (const outOfRangeBps of [-10001, 10001]) {
+        await expectPgError(
+          pool.query(
+            `INSERT INTO opc.slo_observation_snapshot (
+               company_id, id, window_id, cutoff_at, sample_count, p50_ms, p95_ms, p99_ms,
+               error_budget_remaining_bps, burn_rate_bps, unknown_count, measured_rpo_ms, measured_rto_ms,
+               cold_start_cost_micro_usd, reuse_cost_micro_usd, human_minutes, cognitive_health_json,
+               slo_passed, eligible_for_promotion, snapshot_digest, recorded_by_principal_id
+             ) VALUES (
+               $1, $2, $3, $4, 100, 10, 20, 30,
+               $5, 100, 0, 100, 200, 1000, 500, 5, '{}'::jsonb,
+               false, false, $6, $7
+             )`,
+            [
+              seed.companyId,
+              randomUUID(),
+              activeWindowId,
+              tEnd,
+              outOfRangeBps,
+              sha256Hex(`bps-oob-${outOfRangeBps}`),
+              seed.evaluatorId,
+            ],
+          ),
+          { code: '23514' },
+        );
+      }
       await expectPgError(
         pool.query(
           `INSERT INTO opc.slo_observation_snapshot (
@@ -448,6 +684,53 @@ describe('M5 PostgreSQL Schema (0005_m5_maturity_and_continuity.sql)', () => {
         ),
         { code: '23514' },
       );
+      // Negative numeric bounds and non-object cognitive_health_json
+      for (const badRow of [
+        { sampleCount: -1, p50: 0, burn: 0, rpo: 0, rto: 0, cold: 0, reuse: 0, human: 0, cog: '{}' },
+        { sampleCount: 10, p50: -1, burn: 0, rpo: 0, rto: 0, cold: 0, reuse: 0, human: 0, cog: '{}' },
+        { sampleCount: 10, p50: 0, burn: -1, rpo: 0, rto: 0, cold: 0, reuse: 0, human: 0, cog: '{}' },
+        { sampleCount: 10, p50: 0, burn: 0, rpo: -1, rto: 0, cold: 0, reuse: 0, human: 0, cog: '{}' },
+        { sampleCount: 10, p50: 0, burn: 0, rpo: 0, rto: -1, cold: 0, reuse: 0, human: 0, cog: '{}' },
+        { sampleCount: 10, p50: 0, burn: 0, rpo: 0, rto: 0, cold: -1, reuse: 0, human: 0, cog: '{}' },
+        { sampleCount: 10, p50: 0, burn: 0, rpo: 0, rto: 0, cold: 0, reuse: -1, human: 0, cog: '{}' },
+        { sampleCount: 10, p50: 0, burn: 0, rpo: 0, rto: 0, cold: 0, reuse: 0, human: -1, cog: '{}' },
+        { sampleCount: 10, p50: 0, burn: 0, rpo: 0, rto: 0, cold: 0, reuse: 0, human: 0, cog: '[]' },
+      ]) {
+        await expectPgError(
+          pool.query(
+            `INSERT INTO opc.slo_observation_snapshot (
+               company_id, id, window_id, cutoff_at, sample_count, p50_ms, p95_ms, p99_ms,
+               error_budget_remaining_bps, burn_rate_bps, unknown_count, measured_rpo_ms, measured_rto_ms,
+               cold_start_cost_micro_usd, reuse_cost_micro_usd, human_minutes, cognitive_health_json,
+               slo_passed, eligible_for_promotion, snapshot_digest, recorded_by_principal_id
+             ) VALUES (
+               $1, $2, $3, $4, $5, $6, 200, 300,
+               0, $7, 0, $8, $9, $10, $11, $12, $13::jsonb,
+               false, false, $14, $15
+             )`,
+            [
+              seed.companyId,
+              randomUUID(),
+              activeWindowId,
+              tEnd,
+              badRow.sampleCount,
+              badRow.p50,
+              badRow.burn,
+              badRow.rpo,
+              badRow.rto,
+              badRow.cold,
+              badRow.reuse,
+              badRow.human,
+              badRow.cog,
+              sha256Hex(`neg-${JSON.stringify(badRow)}`),
+              seed.evaluatorId,
+            ],
+          ),
+          { code: '23514' },
+        );
+      }
+
+      // Cross-tenant window_id and recorded_by_principal_id rejected on slo_observation_snapshot
       await expectPgError(
         pool.query(
           `INSERT INTO opc.slo_observation_snapshot (
@@ -456,16 +739,33 @@ describe('M5 PostgreSQL Schema (0005_m5_maturity_and_continuity.sql)', () => {
              cold_start_cost_micro_usd, reuse_cost_micro_usd, human_minutes, cognitive_health_json,
              slo_passed, eligible_for_promotion, snapshot_digest, recorded_by_principal_id
            ) VALUES (
-             $1, $2, $3, $4, 100, 100, 200, 300,
-             50, 100, 0, 1000, 5000, -1, 200000, 15, '{}'::jsonb,
-             true, true, $5, $6
+             $1, $2, $3, $4, 10, 10, 20, 30,
+             50, 100, 0, 100, 200, 1000, 500, 5, '{}'::jsonb,
+             true, false, $5, $6
            )`,
-          [seed.companyId, randomUUID(), activeWindowId, tEnd, sha256Hex('neg-cost'), seed.evaluatorId],
+          [seed.companyId, randomUUID(), otherWindowId, tEnd, sha256Hex('snap-cross-win'), seed.evaluatorId],
         ),
-        { code: '23514' },
+        { code: '23503' },
+      );
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.slo_observation_snapshot (
+             company_id, id, window_id, cutoff_at, sample_count, p50_ms, p95_ms, p99_ms,
+             error_budget_remaining_bps, burn_rate_bps, unknown_count, measured_rpo_ms, measured_rto_ms,
+             cold_start_cost_micro_usd, reuse_cost_micro_usd, human_minutes, cognitive_health_json,
+             slo_passed, eligible_for_promotion, snapshot_digest, recorded_by_principal_id
+           ) VALUES (
+             $1, $2, $3, $4, 10, 10, 20, 30,
+             50, 100, 0, 100, 200, 1000, 500, 5, '{}'::jsonb,
+             true, false, $5, $6
+           )`,
+          [seed.companyId, randomUUID(), activeWindowId, tEnd, sha256Hex('snap-cross-actor'), seed.otherPrincipalId],
+        ),
+        { code: '23503' },
       );
 
-      // Valid snapshot with negative error_budget_remaining_bps (exhausted budget, slo_passed=false, eligible_for_promotion=false) succeeds
+      // Valid snapshot with negative error_budget_remaining_bps (exhausted budget, slo_passed=false, eligible_for_promotion=false),
+      // plus 90-day bigint measured_rpo_ms (7_776_000_000), large bigint micro-USD (5_000_000_000), and burn_rate_bps=100_000_000 succeeds
       const exhaustedSnapId = randomUUID();
       await expect(
         pool.query(
@@ -476,14 +776,28 @@ describe('M5 PostgreSQL Schema (0005_m5_maturity_and_continuity.sql)', () => {
              slo_passed, eligible_for_promotion, snapshot_digest, recorded_by_principal_id
            ) VALUES (
              $1, $2, $3, $4, 120, 90, 210, 480,
-             -250, 15000, 3, 200, 1500, 4500000, 900000, 20, '{"knowledge_freshness":"DEGRADED"}'::jsonb,
+             -250, 100000000, 3, 7776000000, 7776000000, 5000000000, 900000, 20, '{"knowledge_freshness":"DEGRADED"}'::jsonb,
              false, false, $5, $6
            )`,
           [seed.companyId, exhaustedSnapId, activeWindowId, tEnd, sha256Hex('exhausted-snap'), seed.evaluatorId],
         ),
       ).resolves.toBeDefined();
 
-      // Valid passing snapshot on second window
+      const bigSnapCheck = await pool.query<{
+        measured_rpo_ms: string;
+        cold_start_cost_micro_usd: string;
+        burn_rate_bps: number;
+      }>(
+        'SELECT measured_rpo_ms, cold_start_cost_micro_usd, burn_rate_bps FROM opc.slo_observation_snapshot WHERE id = $1',
+        [exhaustedSnapId],
+      );
+      expect(bigSnapCheck.rows[0]).toEqual({
+        measured_rpo_ms: '7776000000',
+        cold_start_cost_micro_usd: '5000000000',
+        burn_rate_bps: 100_000_000,
+      });
+
+      // Valid passing snapshot on second window + second-tenant snapshot for cross-tenant retrospective tests
       const secondSnapId = randomUUID();
       await pool.query(
         `INSERT INTO opc.slo_observation_snapshot (
@@ -498,6 +812,20 @@ describe('M5 PostgreSQL Schema (0005_m5_maturity_and_continuity.sql)', () => {
          )`,
         [seed.companyId, secondSnapId, secondWindowId, tEnd, sha256Hex('second-snap'), seed.evaluatorId],
       );
+      const otherSnapId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.slo_observation_snapshot (
+           company_id, id, window_id, cutoff_at, sample_count, p50_ms, p95_ms, p99_ms,
+           error_budget_remaining_bps, burn_rate_bps, unknown_count, measured_rpo_ms, measured_rto_ms,
+           cold_start_cost_micro_usd, reuse_cost_micro_usd, human_minutes, cognitive_health_json,
+           slo_passed, eligible_for_promotion, snapshot_digest, recorded_by_principal_id
+         ) VALUES (
+           $1, $2, $3, $4, 10, 10, 20, 30,
+           100, 100, 0, 100, 200, 1000, 500, 1, '{}'::jsonb,
+           true, false, $5, $6
+         )`,
+        [seed.otherCompanyId, otherSnapId, otherWindowId, tEnd, sha256Hex('other-snap'), seed.otherEvaluatorId],
+      );
 
       // Immutability on slo_observation_snapshot
       await expectPgError(
@@ -509,7 +837,7 @@ describe('M5 PostgreSQL Schema (0005_m5_maturity_and_continuity.sql)', () => {
         { code: 'P0001', message: /immutable fact cannot be modified or deleted/ },
       );
 
-      // operational_retrospective: self-review blocked (23514), owner spoofing blocked by composite FK (23503), cross-window snapshot blocked by composite FK (23503), immutability
+      // operational_retrospective: self-review blocked (23514), owner spoofing & cross-window/cross-tenant FKs blocked (23503), non-array JSONB blocked (23514), immutability
       await expectPgError(
         pool.query(
           `INSERT INTO opc.operational_retrospective (
@@ -551,20 +879,47 @@ describe('M5 PostgreSQL Schema (0005_m5_maturity_and_continuity.sql)', () => {
         ),
         { code: '23503' },
       );
-      // Non-array JSONB rejected
-      await expectPgError(
-        pool.query(
-          `INSERT INTO opc.operational_retrospective (
-             company_id, id, window_id, snapshot_id, owner_principal_id, reviewer_principal_id,
-             verdict, findings_json, proposal_refs_json, evidence_refs_json
-           ) VALUES (
-             $1, $2, $3, $4, $5, $6,
-             'ACCEPTED', '{}'::jsonb, '[]'::jsonb, '[]'::jsonb
-           )`,
-          [seed.companyId, randomUUID(), activeWindowId, exhaustedSnapId, seed.ownerId, seed.evaluatorId],
-        ),
-        { code: '23514' },
-      );
+      // Cross-tenant FKs on operational_retrospective (window_id, snapshot_id, owner_principal_id, reviewer_principal_id)
+      for (const [cid, wid, sid, oid, rid] of [
+        [seed.companyId, otherWindowId, otherSnapId, seed.otherPrincipalId, seed.evaluatorId],
+        [seed.companyId, activeWindowId, otherSnapId, seed.ownerId, seed.evaluatorId],
+        [seed.companyId, activeWindowId, exhaustedSnapId, seed.otherPrincipalId, seed.evaluatorId],
+        [seed.companyId, activeWindowId, exhaustedSnapId, seed.ownerId, seed.otherPrincipalId],
+      ] as const) {
+        await expectPgError(
+          pool.query(
+            `INSERT INTO opc.operational_retrospective (
+               company_id, id, window_id, snapshot_id, owner_principal_id, reviewer_principal_id,
+               verdict, findings_json, proposal_refs_json, evidence_refs_json
+             ) VALUES (
+               $1, $2, $3, $4, $5, $6,
+               'ACCEPTED', '[]'::jsonb, '[]'::jsonb, '[]'::jsonb
+             )`,
+            [cid, randomUUID(), wid, sid, oid, rid],
+          ),
+          { code: '23503' },
+        );
+      }
+      // Non-array JSONB rejected on findings_json, proposal_refs_json, and evidence_refs_json
+      for (const [fJson, pJson, eJson] of [
+        ['{}', '[]', '[]'],
+        ['[]', '{}', '[]'],
+        ['[]', '[]', '{}'],
+      ] as const) {
+        await expectPgError(
+          pool.query(
+            `INSERT INTO opc.operational_retrospective (
+               company_id, id, window_id, snapshot_id, owner_principal_id, reviewer_principal_id,
+               verdict, findings_json, proposal_refs_json, evidence_refs_json
+             ) VALUES (
+               $1, $2, $3, $4, $5, $6,
+               'ACCEPTED', $7::jsonb, $8::jsonb, $9::jsonb
+             )`,
+            [seed.companyId, randomUUID(), activeWindowId, exhaustedSnapId, seed.ownerId, seed.evaluatorId, fJson, pJson, eJson],
+          ),
+          { code: '23514' },
+        );
+      }
 
       for (const verdict of RETROSPECTIVE_VERDICTS) {
         const retroId = randomUUID();
@@ -599,6 +954,15 @@ describe('M5 PostgreSQL Schema (0005_m5_maturity_and_continuity.sql)', () => {
           { code: 'P0001', message: /immutable fact cannot be modified or deleted/ },
         );
       }
+
+      // Updating operation_window.owner_principal_id after retrospective also fails
+      await expectPgError(
+        pool.query('UPDATE opc.operation_window SET owner_principal_id = $2 WHERE id = $1', [
+          activeWindowId,
+          seed.operatorId,
+        ]),
+        { code: 'P0001' },
+      );
     });
   });
 
@@ -842,27 +1206,26 @@ describe('M5 PostgreSQL Schema (0005_m5_maturity_and_continuity.sql)', () => {
         { code: '23503' },
       );
 
-      // Invalid aging_threshold_seconds (< 1) and negative emergency_reserve_slots rejected (23514)
-      await expectPgError(
-        pool.query(
-          `INSERT INTO opc.provider_continuity_plan (
-             company_id, id, provider_key, primary_account_id, fallback_targets_json,
-             degradation_tier, max_429_backoff_ms, emergency_reserve_slots, aging_threshold_seconds
-           ) VALUES ($1, $2, 'openai-bad-aging', $3, '[]'::jsonb, 'FULL', 1000, 1, 0)`,
-          [seed.companyId, randomUUID(), seed.providerAccountId],
-        ),
-        { code: '23514' },
-      );
-      await expectPgError(
-        pool.query(
-          `INSERT INTO opc.provider_continuity_plan (
-             company_id, id, provider_key, primary_account_id, fallback_targets_json,
-             degradation_tier, max_429_backoff_ms, emergency_reserve_slots, aging_threshold_seconds
-           ) VALUES ($1, $2, 'openai-bad-res', $3, '[]'::jsonb, 'FULL', 1000, -1, 60)`,
-          [seed.companyId, randomUUID(), seed.providerAccountId],
-        ),
-        { code: '23514' },
-      );
+      // Invalid aging_threshold_seconds (< 1), negative emergency_reserve_slots, non-array fallback_targets_json, invalid degradation_tier, blank provider_key, and negative max_429_backoff_ms rejected (23514)
+      for (const [providerKey, fallbackJson, tier, backoffMs, reserveSlots, agingSec] of [
+        ['openai-bad-aging', '[]', 'FULL', 1000, 1, 0],
+        ['openai-bad-res', '[]', 'FULL', 1000, -1, 60],
+        ['openai-bad-fallback', '{}', 'FULL', 1000, 1, 60],
+        ['openai-bad-tier', '[]', 'BOGUS_TIER', 1000, 1, 60],
+        [' \t\r\n ', '[]', 'FULL', 1000, 1, 60],
+        ['openai-bad-backoff', '[]', 'FULL', -1, 1, 60],
+      ] as const) {
+        await expectPgError(
+          pool.query(
+            `INSERT INTO opc.provider_continuity_plan (
+               company_id, id, provider_key, primary_account_id, fallback_targets_json,
+               degradation_tier, max_429_backoff_ms, emergency_reserve_slots, aging_threshold_seconds
+             ) VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9)`,
+            [seed.companyId, randomUUID(), providerKey, seed.providerAccountId, fallbackJson, tier, backoffMs, reserveSlots, agingSec],
+          ),
+          { code: '23514' },
+        );
+      }
 
       // continuity_drill_record: PASS requires unknown_actions_preserved & duplicate_sends_prevented & quota_caps_preserved
       for (const flagCol of [
@@ -973,6 +1336,41 @@ describe('M5 PostgreSQL Schema (0005_m5_maturity_and_continuity.sql)', () => {
         ),
         { code: '23503' },
       );
+      // Cross-tenant executed_by_principal_id rejected (23503)
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.continuity_drill_record (
+             company_id, id, plan_id, drill_kind, failure_cause, failover_mode, degradation_tier,
+             account_hop_blocked, unknown_actions_preserved, duplicate_sends_prevented, quota_caps_preserved,
+             reconciled_billing_micro_usd, verdict, evidence_json, executed_by_principal_id
+           ) VALUES (
+             $1, $2, $3, 'PROVIDER_DISCONNECT', 'PROVIDER_OUTAGE', 'REBUILD', 'CORE_ONLY',
+             false, true, true, true,
+             0, 'FAIL', '{}'::jsonb, $4
+           )`,
+          [seed.companyId, randomUUID(), planId, seed.otherPrincipalId],
+        ),
+        { code: '23503' },
+      );
+
+      // Positive RATE_LIMIT_429 + verdict = 'PASS' + account_hop_blocked = false (bounded same-account backoff)
+      // plus FULL and READ_ONLY degradation_tier coverage
+      for (const tier of ['FULL', 'READ_ONLY'] as const) {
+        await expect(
+          pool.query(
+            `INSERT INTO opc.continuity_drill_record (
+               company_id, id, plan_id, drill_kind, failure_cause, failover_mode, degradation_tier,
+               account_hop_blocked, unknown_actions_preserved, duplicate_sends_prevented, quota_caps_preserved,
+               reconciled_billing_micro_usd, verdict, evidence_json, executed_by_principal_id
+             ) VALUES (
+               $1, $2, $3, 'RATE_LIMIT_429', 'RATE_LIMIT_429', 'REBUILD', $4,
+               false, true, true, true,
+               125000, 'PASS', '{"boundedSameAccountBackoff":true}'::jsonb, $5
+             )`,
+            [seed.companyId, randomUUID(), planId, tier, seed.operatorId],
+          ),
+        ).resolves.toBeDefined();
+      }
 
       // Valid LEDGER_OR_AUTHZ_FAILURE with SAFE_STOP and valid drills across all enums succeed and are immutable
       for (const drillKind of CONTINUITY_DRILL_KINDS) {
@@ -1049,7 +1447,7 @@ describe('M5 PostgreSQL Schema (0005_m5_maturity_and_continuity.sql)', () => {
         { code: 'P0001', message: /immutable fact cannot be modified or deleted/ },
       );
 
-      // degradation_state_log: tenant-scoped plan_id FK, tier checks, non-blank reason, immutability
+      // degradation_state_log: tenant-scoped plan_id & actor_principal_id FKs, tier checks, non-blank reason, self-transition rule, immutability
       await expectPgError(
         pool.query(
           `INSERT INTO opc.degradation_state_log (
@@ -1058,6 +1456,24 @@ describe('M5 PostgreSQL Schema (0005_m5_maturity_and_continuity.sql)', () => {
           [seed.otherCompanyId, randomUUID(), planId, seed.otherPrincipalId],
         ),
         { code: '23503' },
+      );
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.degradation_state_log (
+             company_id, id, plan_id, previous_tier, next_tier, trigger_reason, actor_principal_id
+           ) VALUES ($1, $2, $3, 'FULL', 'SAFE_STOP', 'cross-tenant actor', $4)`,
+          [seed.companyId, randomUUID(), planId, seed.otherPrincipalId],
+        ),
+        { code: '23503' },
+      );
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.degradation_state_log (
+             company_id, id, plan_id, previous_tier, next_tier, trigger_reason, actor_principal_id
+           ) VALUES ($1, $2, $3, 'BOGUS', 'SAFE_STOP', 'bad previous tier', $4)`,
+          [seed.companyId, randomUUID(), planId, seed.operatorId],
+        ),
+        { code: '23514' },
       );
       await expectPgError(
         pool.query(
@@ -1077,6 +1493,18 @@ describe('M5 PostgreSQL Schema (0005_m5_maturity_and_continuity.sql)', () => {
         ),
         { code: '23514' },
       );
+      // Spurious non-SAFE_STOP self-transitions rejected (23514)
+      for (const nonStopTier of ['FULL', 'CAPACITY_LIMITED', 'CORE_ONLY', 'READ_ONLY'] as const) {
+        await expectPgError(
+          pool.query(
+            `INSERT INTO opc.degradation_state_log (
+               company_id, id, plan_id, previous_tier, next_tier, trigger_reason, actor_principal_id
+             ) VALUES ($1, $2, $3, $4, $4, 'spurious self transition', $5)`,
+            [seed.companyId, randomUUID(), planId, nonStopTier, seed.operatorId],
+          ),
+          { code: '23514' },
+        );
+      }
 
       const logId = randomUUID();
       await expect(
@@ -1085,6 +1513,16 @@ describe('M5 PostgreSQL Schema (0005_m5_maturity_and_continuity.sql)', () => {
              company_id, id, plan_id, previous_tier, next_tier, trigger_reason, actor_principal_id
            ) VALUES ($1, $2, $3, 'FULL', 'SAFE_STOP', 'ledger_or_authz_failure', $4)`,
           [seed.companyId, logId, planId, seed.operatorId],
+        ),
+      ).resolves.toBeDefined();
+
+      // Repeated SAFE_STOP -> SAFE_STOP re-assertion remains auditable
+      await expect(
+        pool.query(
+          `INSERT INTO opc.degradation_state_log (
+             company_id, id, plan_id, previous_tier, next_tier, trigger_reason, actor_principal_id
+           ) VALUES ($1, $2, $3, 'SAFE_STOP', 'SAFE_STOP', 'ledger_or_authz_reasserted', $4)`,
+          [seed.companyId, randomUUID(), planId, seed.operatorId],
         ),
       ).resolves.toBeDefined();
 
