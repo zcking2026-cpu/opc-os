@@ -58,6 +58,7 @@ import {
 import type { PoolClient } from 'pg';
 
 const PG_INT4_MAX = 2_147_483_647;
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const EXTERNAL_CONTINUITY_PRODUCER_SENTINEL = principalId(
   '00000000-0000-0000-0000-000000000000',
 );
@@ -1517,10 +1518,18 @@ async function reconcilePrimaryBillingMicroUsdInTx(
      WHERE company_id = $1`,
     [targetCompanyId],
   );
-
-  const primaryAcct = accountsRes.rows.find(
-    (a) => a.id.toLowerCase() === plan.primaryAccountId.toLowerCase(),
+  const otherPlansRes = await client.query<{
+    readonly id: string;
+    readonly provider_key: string;
+  }>(
+    `SELECT id, provider_key
+     FROM opc.provider_continuity_plan
+     WHERE company_id = $1 AND id <> $2`,
+    [targetCompanyId, plan.planId],
   );
+
+  const primaryIdLower = plan.primaryAccountId.toLowerCase();
+  const primaryAcct = accountsRes.rows.find((a) => a.id.toLowerCase() === primaryIdLower);
   const providerNameCounts = new Map<string, number>();
   for (const acct of accountsRes.rows) {
     providerNameCounts.set(
@@ -1529,9 +1538,14 @@ async function reconcilePrimaryBillingMicroUsdInTx(
     );
   }
 
-  const primaryIdentifiers = new Set<string>([plan.primaryAccountId, plan.providerKey]);
+  const primaryIdentifiers = new Set<string>([
+    plan.primaryAccountId,
+    primaryIdLower,
+    plan.providerKey,
+  ]);
   if (primaryAcct !== undefined) {
     primaryIdentifiers.add(primaryAcct.id);
+    primaryIdentifiers.add(primaryAcct.id.toLowerCase());
     primaryIdentifiers.add(primaryAcct.account_fingerprint);
     if ((providerNameCounts.get(primaryAcct.provider_name) ?? 0) === 1) {
       primaryIdentifiers.add(primaryAcct.provider_name);
@@ -1539,16 +1553,23 @@ async function reconcilePrimaryBillingMicroUsdInTx(
   }
 
   const otherIdentifiers = new Set<string>();
-  const otherAccountIds = new Set<string>();
   for (const acct of accountsRes.rows) {
-    if (acct.id.toLowerCase() === plan.primaryAccountId.toLowerCase()) {
+    if (acct.id.toLowerCase() === primaryIdLower) {
       continue;
     }
-    otherAccountIds.add(acct.id.toLowerCase());
     otherIdentifiers.add(acct.id);
+    otherIdentifiers.add(acct.id.toLowerCase());
     otherIdentifiers.add(acct.account_fingerprint);
-    if ((providerNameCounts.get(acct.provider_name) ?? 0) === 1) {
+    if (acct.provider_name !== primaryAcct?.provider_name) {
       otherIdentifiers.add(acct.provider_name);
+    }
+  }
+  if (primaryAcct !== undefined && (providerNameCounts.get(primaryAcct.provider_name) ?? 0) > 1) {
+    otherIdentifiers.add(primaryAcct.provider_name);
+  }
+  for (const otherPlan of otherPlansRes.rows) {
+    if (otherPlan.provider_key !== plan.providerKey) {
+      otherIdentifiers.add(otherPlan.provider_key);
     }
   }
 
@@ -1572,20 +1593,25 @@ async function reconcilePrimaryBillingMicroUsdInTx(
     const amt = parseBigIntColumn(row.amount, 'usage_entry.amount');
     companySum += amt;
 
+    const rawProviderAcct = row.provider_account;
+    const lowerProviderAcct = rawProviderAcct.toLowerCase();
+    const isUuidProviderAcct = UUID_REGEX.test(rawProviderAcct);
     const metaAccountId =
       isPlainRecord(row.metadata_json) && typeof row.metadata_json['providerAccountId'] === 'string'
         ? row.metadata_json['providerAccountId'].toLowerCase()
         : null;
 
     if (
-      primaryIdentifiers.has(row.provider_account) ||
-      metaAccountId === plan.primaryAccountId.toLowerCase()
+      primaryIdentifiers.has(rawProviderAcct) ||
+      (isUuidProviderAcct && lowerProviderAcct === primaryIdLower) ||
+      metaAccountId === primaryIdLower
     ) {
       primarySum += amt;
       primaryMatchedCount += 1;
     } else if (
-      otherIdentifiers.has(row.provider_account) ||
-      (metaAccountId !== null && otherAccountIds.has(metaAccountId))
+      otherIdentifiers.has(rawProviderAcct) ||
+      (isUuidProviderAcct && lowerProviderAcct !== primaryIdLower) ||
+      (metaAccountId !== null && metaAccountId !== primaryIdLower)
     ) {
       otherMatchedCount += 1;
     }
@@ -1912,8 +1938,9 @@ export async function executeProviderContinuityDrill(
       // 3. Query LIVE quota state & evaluate fair-aging admission when applicable
       const quotaOverview = await getQuotaOverviewInTx(tx);
       const liveOccupiedSlots = quotaOverview.occupiedSlots;
+      const headcountOverLimit = quotaOverview.headcountOverLimit;
       let fairAging: FairAgingAdmissionResult | null = null;
-      let quotaCapsPreserved = true;
+      let slotReservePreserved = true;
 
       if (drillKind === 'QUOTA_EXHAUSTION' || fairAgingCandidates !== undefined) {
         let candidatesToEvaluate: readonly FairAgingCandidate[];
@@ -1930,8 +1957,9 @@ export async function executeProviderContinuityDrill(
              FROM opc.agent_request_ticket
              WHERE company_id = $1
                AND state = 'QUEUED'
+               AND expires_at > $2::timestamptz
              ORDER BY queue_seq ASC`,
-            [tx.companyId],
+            [tx.companyId, tx.nowIso],
           );
           candidatesToEvaluate = queuedRes.rows.map((row) => {
             const queuedMs = parseTimestampColumn(
@@ -1948,54 +1976,70 @@ export async function executeProviderContinuityDrill(
           });
         }
 
-        const effectiveEmergencyReserve = Math.min(
-          planBefore.emergencyReserveSlots,
-          quotaOverview.maxRequests,
-        );
-        fairAging = evaluateFairAgingAdmission({
-          maxRequests: quotaOverview.maxRequests,
-          occupiedSlots: liveOccupiedSlots,
-          emergencyReserve: effectiveEmergencyReserve,
-          agingThresholdSec: planBefore.agingThresholdSeconds,
-          candidates: candidatesToEvaluate,
-        });
+        if (headcountOverLimit) {
+          fairAging = evaluateFairAgingAdmission({
+            maxRequests: 0,
+            occupiedSlots: liveOccupiedSlots,
+            emergencyReserve: 0,
+            agingThresholdSec: planBefore.agingThresholdSeconds,
+            candidates: candidatesToEvaluate,
+          });
+          slotReservePreserved =
+            fairAging.overLimitFreeze &&
+            fairAging.admittedIds.length === 0 &&
+            fairAging.projectedOccupiedSlots === liveOccupiedSlots;
+        } else {
+          const effectiveEmergencyReserve = Math.min(
+            planBefore.emergencyReserveSlots,
+            quotaOverview.maxRequests,
+          );
+          fairAging = evaluateFairAgingAdmission({
+            maxRequests: quotaOverview.maxRequests,
+            occupiedSlots: liveOccupiedSlots,
+            emergencyReserve: effectiveEmergencyReserve,
+            agingThresholdSec: planBefore.agingThresholdSeconds,
+            candidates: candidatesToEvaluate,
+          });
 
-        const candidateById = new Map(candidatesToEvaluate.map((c) => [c.requestId, c]));
-        let admittedEmergencyCount = 0;
-        let admittedNonEmergencyCount = 0;
-        for (const reqId of fairAging.admittedIds) {
-          const cand = candidateById.get(reqId);
-          if (cand?.isEmergency === true) {
-            admittedEmergencyCount += 1;
-          } else {
-            admittedNonEmergencyCount += 1;
+          const candidateById = new Map(candidatesToEvaluate.map((c) => [c.requestId, c]));
+          let admittedEmergencyCount = 0;
+          let admittedNonEmergencyCount = 0;
+          for (const reqId of fairAging.admittedIds) {
+            const cand = candidateById.get(reqId);
+            if (cand?.isEmergency === true) {
+              admittedEmergencyCount += 1;
+            } else {
+              admittedNonEmergencyCount += 1;
+            }
           }
+
+          const initialAvailableReserve = Math.min(
+            effectiveEmergencyReserve,
+            Math.max(0, quotaOverview.maxRequests - liveOccupiedSlots),
+          );
+          const minRequiredPreservedReserve = Math.max(
+            0,
+            initialAvailableReserve - admittedEmergencyCount,
+          );
+          const nonEmergencyRespectedReserve =
+            admittedNonEmergencyCount === 0 ||
+            liveOccupiedSlots + admittedNonEmergencyCount <=
+              quotaOverview.maxRequests - effectiveEmergencyReserve;
+          const freezeRespected =
+            liveOccupiedSlots < quotaOverview.maxRequests ||
+            (fairAging.overLimitFreeze && fairAging.admittedIds.length === 0);
+
+          slotReservePreserved =
+            fairAging.projectedOccupiedSlots <=
+              Math.max(quotaOverview.maxRequests, liveOccupiedSlots) &&
+            fairAging.projectedOccupiedSlots >= liveOccupiedSlots &&
+            fairAging.preservedEmergencyReserve >= minRequiredPreservedReserve &&
+            nonEmergencyRespectedReserve &&
+            freezeRespected;
         }
-
-        const initialAvailableReserve = Math.min(
-          effectiveEmergencyReserve,
-          Math.max(0, quotaOverview.maxRequests - liveOccupiedSlots),
-        );
-        const minRequiredPreservedReserve = Math.max(
-          0,
-          initialAvailableReserve - admittedEmergencyCount,
-        );
-        const nonEmergencyRespectedReserve =
-          admittedNonEmergencyCount === 0 ||
-          liveOccupiedSlots + admittedNonEmergencyCount <=
-            quotaOverview.maxRequests - effectiveEmergencyReserve;
-        const freezeRespected =
-          liveOccupiedSlots < quotaOverview.maxRequests ||
-          (fairAging.overLimitFreeze && fairAging.admittedIds.length === 0);
-
-        quotaCapsPreserved =
-          fairAging.projectedOccupiedSlots <=
-            Math.max(quotaOverview.maxRequests, liveOccupiedSlots) &&
-          fairAging.projectedOccupiedSlots >= liveOccupiedSlots &&
-          fairAging.preservedEmergencyReserve >= minRequiredPreservedReserve &&
-          nonEmergencyRespectedReserve &&
-          freezeRespected;
       }
+
+      const quotaCapsPreserved = !headcountOverLimit && slotReservePreserved;
 
       // 4. Query LIVE usage_entry billing reconciliation (exact BigInt)
       const billing = await reconcilePrimaryBillingMicroUsdInTx(
@@ -2015,7 +2059,7 @@ export async function executeProviderContinuityDrill(
           tx.guard.stopped,
           tx.nowIso,
         );
-        if (drillKind === 'WORKER_DRAIN' && targetWorkerPrincipalId !== null && !workerDrain.cleanDrain) {
+        if (drillKind === 'WORKER_DRAIN' && !workerDrain.cleanDrain) {
           workerDrainOk = false;
         }
       }
@@ -2052,7 +2096,10 @@ export async function executeProviderContinuityDrill(
       if (backoffExceeded) {
         combinedReasons.push('rate_limit_429_backoff_exceeded');
       }
-      if (!quotaCapsPreserved) {
+      if (headcountOverLimit) {
+        combinedReasons.push('agent_headcount_exceeds_max_agents');
+      }
+      if (!slotReservePreserved) {
         combinedReasons.push('quota_cap_or_emergency_reserve_violated');
       }
       if (!workerDrainOk) {
@@ -2076,15 +2123,17 @@ export async function executeProviderContinuityDrill(
       if (backoffExceeded) {
         effectiveTier = stricterTier(effectiveTier, 'CAPACITY_LIMITED');
       }
-      if (failureCause === 'LEDGER_OR_AUTHZ_FAILURE') {
+      const mandatorySafeStop = failureCause === 'LEDGER_OR_AUTHZ_FAILURE';
+      if (mandatorySafeStop) {
         effectiveTier = 'SAFE_STOP';
       }
 
       const shouldEscalateTier =
-        applyDegradationTier &&
-        (DEGRADATION_TIER_RANK[effectiveTier] >
-          DEGRADATION_TIER_RANK[planBefore.degradationTier] ||
-          (blocked && effectiveTier === 'SAFE_STOP'));
+        mandatorySafeStop ||
+        (applyDegradationTier &&
+          (DEGRADATION_TIER_RANK[effectiveTier] >
+            DEGRADATION_TIER_RANK[planBefore.degradationTier] ||
+            (blocked && effectiveTier === 'SAFE_STOP')));
 
       const nextPlanTier: DegradationTier = shouldEscalateTier
         ? stricterTier(planBefore.degradationTier, effectiveTier)
@@ -2106,6 +2155,7 @@ export async function executeProviderContinuityDrill(
           maxAgents: quotaOverview.maxAgents,
           maxRequests: quotaOverview.maxRequests,
           headcount: quotaOverview.headcount,
+          headcountOverLimit: quotaOverview.headcountOverLimit,
           occupiedSlots: liveOccupiedSlots,
           queuedCount: quotaOverview.queuedCount,
           overLimit: quotaOverview.overLimit,

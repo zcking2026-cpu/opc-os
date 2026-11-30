@@ -21,6 +21,7 @@ import {
   releaseOrObserveTicket,
   requestGatewaySlot,
   reserveBudget,
+  setQuotaPolicy,
   settleUsage,
   stopCompany,
   submitStepOutcome,
@@ -865,6 +866,37 @@ describe('M5 Task 5: 5-Tier Degradation, Fair Aging & Provider/MCP/Quota Continu
       expect(denyUnknownRetry.result.drill.verdict).toBe('FAIL');
       expect(denyUnknownRetry.result.drill.unknownActionsPreserved).toBe(false);
       expect(denyUnknownRetry.result.drill.duplicateSendsPrevented).toBe(false);
+      const unknownDenyAudit = await latestDeniedAudit(
+        pool,
+        company.companyId,
+        'continuity_drill_record',
+      );
+      expect(unknownDenyAudit).not.toBeNull();
+      expect(unknownDenyAudit!.reason).toContain('unknown_external_effect_forbids_duplicate_retry');
+
+      // Negative & non-integer backoffMs rejected cleanly with VALIDATION_ERROR
+      for (const badBackoff of [-1, 1.5]) {
+        await expectOpcErrorCode(
+          executeProviderContinuityDrill(bus, {
+            companyId: company.companyId,
+            actorPrincipalId: company.founderPrincipalId,
+            idempotencyKey: `drill-bad-backoff-${String(badBackoff)}`,
+            planId: targetPlanId,
+            drillKind: 'RATE_LIMIT_429',
+            failureCause: 'RATE_LIMIT_429',
+            requestedFailoverMode: 'REBUILD',
+            accountSwitchAttempted: false,
+            backoffMs: badBackoff,
+            sourceCounters: { stepSeq: 5, attemptSeq: 1, budgetLedgerSeq: 12 },
+            targetCounters: { stepSeq: 5, attemptSeq: 1, budgetLedgerSeq: 12 },
+            sourceLeaseRef: 'lease:bb-1',
+            targetLeaseRef: 'lease:bb-2',
+            sourceManifestRef: 'manifest:bb-1',
+            targetManifestRef: 'manifest:bb-2',
+          }),
+          'VALIDATION_ERROR',
+        );
+      }
 
       // Counter monotonicity regression & non-distinct target bindings -> CONFLICT_CAS
       const counterRegress = await executeProviderContinuityDrill(bus, {
@@ -1723,6 +1755,622 @@ describe('M5 Task 5: 5-Tier Degradation, Fair Aging & Provider/MCP/Quota Continu
           (d) => d.reason === 'quota_capacity_exhausted',
         ),
       ).toBe(true);
+
+      // Expired QUEUED tickets must NOT be evaluated in QUOTA_EXHAUSTION
+      await pool.query(
+        `UPDATE opc.agent_request_ticket
+         SET expires_at = clock_timestamp() - interval '10 seconds'
+         WHERE company_id = $1 AND id = $2`,
+        [company.companyId, qNormal.result.ticketId],
+      );
+      const liveQueueAfterExpire = await executeProviderContinuityDrill(bus, {
+        companyId: company.companyId,
+        actorPrincipalId: company.founderPrincipalId,
+        idempotencyKey: 'lqb-drill-after-expire',
+        planId: plan.result.planId,
+        drillKind: 'QUOTA_EXHAUSTION',
+        failureCause: 'RATE_LIMIT_429',
+        requestedFailoverMode: 'REBUILD',
+        accountSwitchAttempted: false,
+        sourceCounters: { stepSeq: 1, attemptSeq: 1, budgetLedgerSeq: 1 },
+        targetCounters: { stepSeq: 1, attemptSeq: 1, budgetLedgerSeq: 1 },
+        sourceLeaseRef: 'lease:lqb-3',
+        targetLeaseRef: 'lease:lqb-4',
+        sourceManifestRef: 'manifest:lqb-3',
+        targetManifestRef: 'manifest:lqb-4',
+      });
+      expect(liveQueueAfterExpire.result.fairAging!.deferred.map((d) => d.requestId)).toEqual([
+        qEmergency.result.ticketId,
+      ]);
+    });
+  });
+
+  it('covers review hardening: unsuppressible LEDGER_OR_AUTHZ_FAILURE SAFE_STOP, max_agents headcount freeze, company-wide WORKER_DRAIN, multi-account billing isolation, and cross-operation BigInt sibling replay', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const bus = new CommandBus(pool);
+
+      // 1. LEDGER_OR_AUTHZ_FAILURE with applyDegradationTier: false MUST still escalate plan to SAFE_STOP & log degradation_state_log
+      const company1 = await bootstrapCompany(pool, {
+        companyName: 'Mandatory SafeStop Corp',
+        capMicroUsd: microUsd(5_000_000n),
+        quotaPolicy: DEFAULT_QUOTA,
+        idempotencyKey: 'boot-rev-1',
+      });
+      const acct1 = await registerProviderAccount(bus, {
+        companyId: company1.companyId,
+        actorPrincipalId: company1.founderPrincipalId,
+        idempotencyKey: 'rev1-acct',
+        providerName: 'openai',
+        accountFingerprint: 'fp-rev1-a',
+        credentialRef: 'vault://rev1/a',
+      });
+      const plan1 = await registerContinuityPlan(bus, {
+        companyId: company1.companyId,
+        actorPrincipalId: company1.founderPrincipalId,
+        idempotencyKey: 'rev1-plan',
+        providerKey: 'openai-rev1',
+        primaryAccountId: acct1.result.providerAccountId,
+        fallbackTargets: [],
+        max429BackoffMs: 5_000,
+        emergencyReserveSlots: 1,
+        agingThresholdSeconds: 60,
+      });
+
+      const forcedDrill = await executeProviderContinuityDrill(bus, {
+        companyId: company1.companyId,
+        actorPrincipalId: company1.founderPrincipalId,
+        idempotencyKey: 'rev1-ledger-fail',
+        planId: plan1.result.planId,
+        drillKind: 'PROVIDER_DISCONNECT',
+        failureCause: 'LEDGER_OR_AUTHZ_FAILURE',
+        requestedFailoverMode: 'REBUILD',
+        accountSwitchAttempted: false,
+        sourceCounters: { stepSeq: 1, attemptSeq: 1, budgetLedgerSeq: 1 },
+        targetCounters: { stepSeq: 1, attemptSeq: 1, budgetLedgerSeq: 1 },
+        sourceLeaseRef: 'lease:r1-a',
+        targetLeaseRef: 'lease:r1-b',
+        sourceManifestRef: 'manifest:r1-a',
+        targetManifestRef: 'manifest:r1-b',
+        applyDegradationTier: false, // CANNOT suppress mandatory SAFE_STOP!
+      });
+      expect(forcedDrill.result.blocked).toBe(true);
+      expect(forcedDrill.result.code).toBe('FORBIDDEN');
+      expect(forcedDrill.result.drill.degradationTier).toBe('SAFE_STOP');
+      expect(forcedDrill.result.plan.degradationTier).toBe('SAFE_STOP');
+      const degState1 = await getCurrentDegradationState(bus, {
+        companyId: company1.companyId,
+        actorPrincipalId: company1.founderPrincipalId,
+        planId: plan1.result.planId,
+      });
+      expect(degState1.result.overallTier).toBe('SAFE_STOP');
+      expect(degState1.result.recentEvents).toHaveLength(1);
+      expect(degState1.result.recentEvents[0]!.nextTier).toBe('SAFE_STOP');
+
+      // 2. QUOTA_EXHAUSTION when liveHeadcount > max_agents fails with QUOTA_EXCEEDED, quotaCapsPreserved=false, freezes admissions
+      const company2 = await bootstrapCompany(pool, {
+        companyName: 'Headcount OverLimit Corp',
+        capMicroUsd: microUsd(5_000_000n),
+        quotaPolicy: {
+          maxAgents: 2,
+          maxRequests: 5,
+          maxQueued: 10,
+          maxWaitMs: 60_000,
+        },
+        idempotencyKey: 'boot-rev-2',
+      });
+      const agA = await createPrincipal(bus, {
+        companyId: company2.companyId,
+        actorPrincipalId: company2.founderPrincipalId,
+        idempotencyKey: 'rev2-ag-a',
+        orgId: company2.rootOrgId,
+        kind: 'agent',
+        name: 'Agent A',
+        agentLifecycle: 'ACTIVE',
+        permissions: ['org.request.route', 'view.query'],
+      });
+      await createPrincipal(bus, {
+        companyId: company2.companyId,
+        actorPrincipalId: company2.founderPrincipalId,
+        idempotencyKey: 'rev2-ag-b',
+        orgId: company2.rootOrgId,
+        kind: 'agent',
+        name: 'Agent B',
+        agentLifecycle: 'ACTIVE',
+        permissions: ['org.request.route', 'view.query'],
+      });
+      const acct2 = await registerProviderAccount(bus, {
+        companyId: company2.companyId,
+        actorPrincipalId: company2.founderPrincipalId,
+        idempotencyKey: 'rev2-acct',
+        providerName: 'openai',
+        accountFingerprint: 'fp-rev2-a',
+        credentialRef: 'vault://rev2/a',
+      });
+      // Occupy 1 slot to confirm existing hold is preserved
+      await requestGatewaySlot(bus, {
+        companyId: company2.companyId,
+        actorPrincipalId: agA.result.principalId,
+        idempotencyKey: 'rev2-slot-1',
+        providerAccountId: acct2.result.providerAccountId,
+        requestKind: 'llm',
+        requestKey: 'rev2:occ:1',
+      });
+      // Lower maxAgents to 1 while 2 active agents exist!
+      await setQuotaPolicy(bus, {
+        companyId: company2.companyId,
+        actorPrincipalId: company2.founderPrincipalId,
+        idempotencyKey: 'rev2-lower-quota',
+        expectedVersion: 1,
+        maxAgents: 1,
+        maxRequests: 5,
+        maxQueued: 10,
+        maxWaitMs: 60_000,
+      });
+      const plan2 = await registerContinuityPlan(bus, {
+        companyId: company2.companyId,
+        actorPrincipalId: company2.founderPrincipalId,
+        idempotencyKey: 'rev2-plan',
+        providerKey: 'openai-rev2',
+        primaryAccountId: acct2.result.providerAccountId,
+        fallbackTargets: [],
+        max429BackoffMs: 5_000,
+        emergencyReserveSlots: 1,
+        agingThresholdSeconds: 60,
+      });
+      const headcountFreezeDrill = await executeProviderContinuityDrill(bus, {
+        companyId: company2.companyId,
+        actorPrincipalId: company2.founderPrincipalId,
+        idempotencyKey: 'rev2-headcount-drill',
+        planId: plan2.result.planId,
+        drillKind: 'QUOTA_EXHAUSTION',
+        failureCause: 'RATE_LIMIT_429',
+        requestedFailoverMode: 'REBUILD',
+        accountSwitchAttempted: false,
+        sourceCounters: { stepSeq: 1, attemptSeq: 1, budgetLedgerSeq: 1 },
+        targetCounters: { stepSeq: 1, attemptSeq: 1, budgetLedgerSeq: 1 },
+        sourceLeaseRef: 'lease:r2-a',
+        targetLeaseRef: 'lease:r2-b',
+        sourceManifestRef: 'manifest:r2-a',
+        targetManifestRef: 'manifest:r2-b',
+        fairAgingCandidates: [
+          { requestId: 'cand-emg-over-agents', priority: 100, waitSec: 600, isEmergency: true },
+        ],
+      });
+      expect(headcountFreezeDrill.result.blocked).toBe(true);
+      expect(headcountFreezeDrill.result.code).toBe('QUOTA_EXCEEDED');
+      expect(headcountFreezeDrill.result.drill.verdict).toBe('FAIL');
+      expect(headcountFreezeDrill.result.drill.quotaCapsPreserved).toBe(false);
+      expect(headcountFreezeDrill.result.fairAging!.overLimitFreeze).toBe(true);
+      expect(headcountFreezeDrill.result.fairAging!.admittedIds).toEqual([]);
+      expect(headcountFreezeDrill.result.fairAging!.projectedOccupiedSlots).toBe(1);
+      expect(headcountFreezeDrill.result.drill.evidence['reasons']).toContain(
+        'agent_headcount_exceeds_max_agents',
+      );
+      expect(
+        await latestDeniedAudit(pool, company2.companyId, 'continuity_drill_record'),
+      ).not.toBeNull();
+
+      // Non-QUOTA_EXHAUSTION drill also reports quotaCapsPreserved=false when headcount > max_agents
+      const nonQuotaOverHeadcount = await executeProviderContinuityDrill(bus, {
+        companyId: company2.companyId,
+        actorPrincipalId: company2.founderPrincipalId,
+        idempotencyKey: 'rev2-nonquota-headcount',
+        planId: plan2.result.planId,
+        drillKind: 'PROVIDER_DISCONNECT',
+        failureCause: 'PROVIDER_OUTAGE',
+        requestedFailoverMode: 'REBUILD',
+        accountSwitchAttempted: false,
+        sourceCounters: { stepSeq: 2, attemptSeq: 1, budgetLedgerSeq: 1 },
+        targetCounters: { stepSeq: 2, attemptSeq: 1, budgetLedgerSeq: 1 },
+        sourceLeaseRef: 'lease:r2-c',
+        targetLeaseRef: 'lease:r2-d',
+        sourceManifestRef: 'manifest:r2-c',
+        targetManifestRef: 'manifest:r2-d',
+      });
+      expect(nonQuotaOverHeadcount.result.blocked).toBe(true);
+      expect(nonQuotaOverHeadcount.result.code).toBe('QUOTA_EXCEEDED');
+      expect(nonQuotaOverHeadcount.result.drill.quotaCapsPreserved).toBe(false);
+
+      // 3. WORKER_DRAIN with workerPrincipalId omitted fails on active company leases/runs & passes once drained
+      const company3 = await bootstrapCompany(pool, {
+        companyName: 'CompanyWide Drain Corp',
+        capMicroUsd: microUsd(5_000_000n),
+        quotaPolicy: DEFAULT_QUOTA,
+        idempotencyKey: 'boot-rev-3',
+      });
+      const worker3 = await createPrincipal(bus, {
+        companyId: company3.companyId,
+        actorPrincipalId: company3.founderPrincipalId,
+        idempotencyKey: 'rev3-worker',
+        orgId: company3.rootOrgId,
+        kind: 'agent',
+        name: 'Worker 3',
+        agentLifecycle: 'ACTIVE',
+        permissions: [
+          'task.create',
+          'task.transition',
+          'step.claim',
+          'step.result.submit',
+          'view.query',
+        ],
+      });
+      const acct3 = await registerProviderAccount(bus, {
+        companyId: company3.companyId,
+        actorPrincipalId: company3.founderPrincipalId,
+        idempotencyKey: 'rev3-acct',
+        providerName: 'openai',
+        accountFingerprint: 'fp-rev3-a',
+        credentialRef: 'vault://rev3/a',
+      });
+      const plan3 = await registerContinuityPlan(bus, {
+        companyId: company3.companyId,
+        actorPrincipalId: company3.founderPrincipalId,
+        idempotencyKey: 'rev3-plan',
+        providerKey: 'openai-rev3',
+        primaryAccountId: acct3.result.providerAccountId,
+        fallbackTargets: [],
+        max429BackoffMs: 5_000,
+        emergencyReserveSlots: 1,
+        agingThresholdSeconds: 60,
+      });
+      const task3 = await createTask(bus, {
+        companyId: company3.companyId,
+        actorPrincipalId: company3.founderPrincipalId,
+        idempotencyKey: 'rev3-task',
+        orgId: company3.rootOrgId,
+        title: 'Company-wide Drain Task',
+        steps: [{ stepKey: 's1', title: 'S1' }],
+      });
+      await transitionTask(bus, {
+        companyId: company3.companyId,
+        actorPrincipalId: company3.founderPrincipalId,
+        taskId: task3.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: 'rev3-t-ready',
+      });
+      await transitionTask(bus, {
+        companyId: company3.companyId,
+        actorPrincipalId: company3.founderPrincipalId,
+        taskId: task3.result.taskId,
+        targetStatus: 'ACTIVE',
+        expectedVersion: 2,
+        idempotencyKey: 'rev3-t-act',
+      });
+      const claim3 = await claimStep(bus, {
+        companyId: company3.companyId,
+        actorPrincipalId: worker3.result.principalId,
+        stepId: task3.result.steps[0]!.stepId,
+        idempotencyKey: 'rev3-claim',
+      });
+
+      // Omit workerPrincipalId -> still detects active company lease/run and fails!
+      const cwUndrained = await executeProviderContinuityDrill(bus, {
+        companyId: company3.companyId,
+        actorPrincipalId: company3.founderPrincipalId,
+        idempotencyKey: 'rev3-drain-fail',
+        planId: plan3.result.planId,
+        drillKind: 'WORKER_DRAIN',
+        failureCause: 'PROVIDER_OUTAGE',
+        requestedFailoverMode: 'REBUILD',
+        accountSwitchAttempted: false,
+        sourceCounters: { stepSeq: 1, attemptSeq: 1, budgetLedgerSeq: 1 },
+        targetCounters: { stepSeq: 1, attemptSeq: 1, budgetLedgerSeq: 1 },
+        sourceLeaseRef: 'lease:r3-a',
+        targetLeaseRef: 'lease:r3-b',
+        sourceManifestRef: 'manifest:r3-a',
+        targetManifestRef: 'manifest:r3-b',
+      });
+      expect(cwUndrained.result.blocked).toBe(true);
+      expect(cwUndrained.result.code).toBe('CONFLICT_CAS');
+      expect(cwUndrained.result.drill.verdict).toBe('FAIL');
+      expect(cwUndrained.result.workerDrain!.workerPrincipalId).toBeNull();
+      expect(cwUndrained.result.workerDrain!.cleanDrain).toBe(false);
+      expect(cwUndrained.result.workerDrain!.activeInFlightCount).toBeGreaterThanOrEqual(1);
+
+      await submitStepOutcome(bus, {
+        companyId: company3.companyId,
+        actorPrincipalId: worker3.result.principalId,
+        idempotencyKey: 'rev3-submit',
+        kind: 'submit_result',
+        stepId: task3.result.steps[0]!.stepId,
+        runId: claim3.result.runId,
+        leaseId: claim3.result.leaseId,
+        fencingEpoch: claim3.result.fencingEpoch,
+        output: { ok: true },
+      });
+
+      const cwDrained = await executeProviderContinuityDrill(bus, {
+        companyId: company3.companyId,
+        actorPrincipalId: company3.founderPrincipalId,
+        idempotencyKey: 'rev3-drain-pass',
+        planId: plan3.result.planId,
+        drillKind: 'WORKER_DRAIN',
+        failureCause: 'PROVIDER_OUTAGE',
+        requestedFailoverMode: 'REBUILD',
+        accountSwitchAttempted: false,
+        sourceCounters: { stepSeq: 2, attemptSeq: 1, budgetLedgerSeq: 1 },
+        targetCounters: { stepSeq: 2, attemptSeq: 2, budgetLedgerSeq: 1 },
+        sourceLeaseRef: 'lease:r3-b',
+        targetLeaseRef: 'lease:r3-c',
+        sourceManifestRef: 'manifest:r3-b',
+        targetManifestRef: 'manifest:r3-c',
+      });
+      expect(cwDrained.result.blocked).toBe(false);
+      expect(cwDrained.result.drill.verdict).toBe('PASS');
+      expect(cwDrained.result.workerDrain!.cleanDrain).toBe(true);
+      expect(cwDrained.result.workerDrain!.activeInFlightCount).toBe(0);
+
+      // 4. Multi-account provider_name sharing & other continuity plan provider_key must NOT leak into company_unscoped!
+      const company4 = await bootstrapCompany(pool, {
+        companyName: 'Billing Scope Isolation Corp',
+        capMicroUsd: microUsd(20_000_000_000n),
+        quotaPolicy: DEFAULT_QUOTA,
+        idempotencyKey: 'boot-rev-4',
+      });
+      const acct4Primary = await registerProviderAccount(bus, {
+        companyId: company4.companyId,
+        actorPrincipalId: company4.founderPrincipalId,
+        idempotencyKey: 'rev4-acct-p',
+        providerName: 'openai',
+        accountFingerprint: 'fp-rev4-p',
+        credentialRef: 'vault://rev4/p',
+      });
+      const acct4OtherA = await registerProviderAccount(bus, {
+        companyId: company4.companyId,
+        actorPrincipalId: company4.founderPrincipalId,
+        idempotencyKey: 'rev4-acct-o1',
+        providerName: 'anthropic',
+        accountFingerprint: 'fp-rev4-o1',
+        credentialRef: 'vault://rev4/o1',
+      });
+      const acct4OtherB = await registerProviderAccount(bus, {
+        companyId: company4.companyId,
+        actorPrincipalId: company4.founderPrincipalId,
+        idempotencyKey: 'rev4-acct-o2',
+        providerName: 'anthropic', // two other accounts share provider_name='anthropic'!
+        accountFingerprint: 'fp-rev4-o2',
+        credentialRef: 'vault://rev4/o2',
+      });
+      const plan4Primary = await registerContinuityPlan(bus, {
+        companyId: company4.companyId,
+        actorPrincipalId: company4.founderPrincipalId,
+        idempotencyKey: 'rev4-plan-p',
+        providerKey: 'plan-primary-key',
+        primaryAccountId: acct4Primary.result.providerAccountId,
+        fallbackTargets: [],
+        max429BackoffMs: 5_000,
+        emergencyReserveSlots: 1,
+        agingThresholdSeconds: 60,
+      });
+      await registerContinuityPlan(bus, {
+        companyId: company4.companyId,
+        actorPrincipalId: company4.founderPrincipalId,
+        idempotencyKey: 'rev4-plan-other',
+        providerKey: 'plan-backup-key',
+        primaryAccountId: acct4OtherA.result.providerAccountId,
+        fallbackTargets: [],
+        max429BackoffMs: 5_000,
+        emergencyReserveSlots: 1,
+        agingThresholdSeconds: 60,
+      });
+      const env4 = await openEnvelope(bus, {
+        companyId: company4.companyId,
+        actorPrincipalId: company4.founderPrincipalId,
+        idempotencyKey: 'rev4-env',
+        accountId: company4.budgetAccountId,
+        orgId: company4.rootOrgId,
+        label: 'rev4-env',
+        capMicroUsd: microUsd(10_000_000_000n),
+      });
+      // Usage attributed to shared provider_name ('anthropic') + other continuity plan's provider_key ('plan-backup-key') + other account UUID (uppercase)
+      await settleUsage(bus, {
+        companyId: company4.companyId,
+        actorPrincipalId: company4.founderPrincipalId,
+        idempotencyKey: 'rev4-u-shared-prov',
+        envelopeId: env4.result.envelopeId,
+        providerAccount: 'anthropic',
+        billLine: 'b:shared',
+        amountMicroUsd: microUsd(2_500_000_000n),
+      });
+      await settleUsage(bus, {
+        companyId: company4.companyId,
+        actorPrincipalId: company4.founderPrincipalId,
+        idempotencyKey: 'rev4-u-other-plan',
+        envelopeId: env4.result.envelopeId,
+        providerAccount: 'plan-backup-key',
+        billLine: 'b:other-plan',
+        amountMicroUsd: microUsd(1_000_000_000n),
+      });
+      await settleUsage(bus, {
+        companyId: company4.companyId,
+        actorPrincipalId: company4.founderPrincipalId,
+        idempotencyKey: 'rev4-u-other-uuid',
+        envelopeId: env4.result.envelopeId,
+        providerAccount: acct4OtherB.result.providerAccountId.toUpperCase(),
+        billLine: 'b:other-uuid',
+        amountMicroUsd: microUsd(500_000_000n),
+      });
+
+      // plan4Primary has 0 usage -> MUST report 0n (primary_account), NOT leak 4_000_000_000n!
+      const isolatedBillingDrill = await executeProviderContinuityDrill(bus, {
+        companyId: company4.companyId,
+        actorPrincipalId: company4.founderPrincipalId,
+        idempotencyKey: 'rev4-drill-zero',
+        planId: plan4Primary.result.planId,
+        drillKind: 'PROVIDER_DISCONNECT',
+        failureCause: 'PROVIDER_OUTAGE',
+        requestedFailoverMode: 'REBUILD',
+        accountSwitchAttempted: false,
+        sourceCounters: { stepSeq: 1, attemptSeq: 1, budgetLedgerSeq: 1 },
+        targetCounters: { stepSeq: 1, attemptSeq: 1, budgetLedgerSeq: 1 },
+        sourceLeaseRef: 'lease:r4-a',
+        targetLeaseRef: 'lease:r4-b',
+        sourceManifestRef: 'manifest:r4-a',
+        targetManifestRef: 'manifest:r4-b',
+      });
+      expect(isolatedBillingDrill.result.drill.reconciledBillingMicroUsd).toBe(0n);
+      expect(
+        (isolatedBillingDrill.result.drill.evidence['billing'] as Record<string, unknown>)[
+          'billingScope'
+        ],
+      ).toBe('primary_account');
+
+      // 5. Cross-operation sibling idempotency replay (ACTIVE -> STOPPED and STOPPED -> ACTIVE) with BigInt revival & IDEMPOTENCY_CONFLICT DENY audit
+      await settleUsage(bus, {
+        companyId: company4.companyId,
+        actorPrincipalId: company4.founderPrincipalId,
+        idempotencyKey: 'rev4-u-primary',
+        envelopeId: env4.result.envelopeId,
+        providerAccount: acct4Primary.result.providerAccountId.toUpperCase(),
+        billLine: 'b:primary-upper',
+        amountMicroUsd: microUsd(3_333_000_000n),
+      });
+
+      const activeFirst = await executeProviderContinuityDrill(bus, {
+        companyId: company4.companyId,
+        actorPrincipalId: company4.founderPrincipalId,
+        idempotencyKey: 'rev4-idem-active-to-stop',
+        planId: plan4Primary.result.planId,
+        drillKind: 'RATE_LIMIT_429',
+        failureCause: 'RATE_LIMIT_429',
+        requestedFailoverMode: 'REBUILD',
+        accountSwitchAttempted: false,
+        backoffMs: 1_000,
+        sourceCounters: { stepSeq: 2, attemptSeq: 1, budgetLedgerSeq: 1 },
+        targetCounters: { stepSeq: 2, attemptSeq: 2, budgetLedgerSeq: 1 },
+        sourceLeaseRef: 'lease:r4-c',
+        targetLeaseRef: 'lease:r4-d',
+        sourceManifestRef: 'manifest:r4-c',
+        targetManifestRef: 'manifest:r4-d',
+      });
+      expect(activeFirst.operation).toBe('PublishCapability');
+      expect(activeFirst.result.drill.reconciledBillingMicroUsd).toBe(3_333_000_000n);
+
+      const stop4 = await stopCompany(bus, {
+        companyId: company4.companyId,
+        actorPrincipalId: company4.founderPrincipalId,
+        idempotencyKey: 'rev4-stop',
+        reason: 'Sibling replay test',
+      });
+
+      // Replay ACTIVE receipt while STOPPED (under ReconcileFact) -> replayed: true & BigInt preserved!
+      const replayWhileStopped = await executeProviderContinuityDrill(bus, {
+        companyId: company4.companyId,
+        actorPrincipalId: company4.founderPrincipalId,
+        idempotencyKey: 'rev4-idem-active-to-stop',
+        planId: plan4Primary.result.planId,
+        drillKind: 'RATE_LIMIT_429',
+        failureCause: 'RATE_LIMIT_429',
+        requestedFailoverMode: 'REBUILD',
+        accountSwitchAttempted: false,
+        backoffMs: 1_000,
+        sourceCounters: { stepSeq: 2, attemptSeq: 1, budgetLedgerSeq: 1 },
+        targetCounters: { stepSeq: 2, attemptSeq: 2, budgetLedgerSeq: 1 },
+        sourceLeaseRef: 'lease:r4-c',
+        targetLeaseRef: 'lease:r4-d',
+        sourceManifestRef: 'manifest:r4-c',
+        targetManifestRef: 'manifest:r4-d',
+      });
+      expect(replayWhileStopped.replayed).toBe(true);
+      expect(typeof replayWhileStopped.result.drill.reconciledBillingMicroUsd).toBe('bigint');
+      expect(replayWhileStopped.result).toEqual(activeFirst.result);
+
+      // Tampered payload while STOPPED -> IDEMPOTENCY_CONFLICT + durable DENY audit (ReconcileFact)
+      await expectOpcErrorCode(
+        executeProviderContinuityDrill(bus, {
+          companyId: company4.companyId,
+          actorPrincipalId: company4.founderPrincipalId,
+          idempotencyKey: 'rev4-idem-active-to-stop',
+          planId: plan4Primary.result.planId,
+          drillKind: 'RATE_LIMIT_429',
+          failureCause: 'RATE_LIMIT_429',
+          requestedFailoverMode: 'REBUILD',
+          accountSwitchAttempted: false,
+          backoffMs: 2_000, // tampered!
+          sourceCounters: { stepSeq: 2, attemptSeq: 1, budgetLedgerSeq: 1 },
+          targetCounters: { stepSeq: 2, attemptSeq: 2, budgetLedgerSeq: 1 },
+          sourceLeaseRef: 'lease:r4-c',
+          targetLeaseRef: 'lease:r4-d',
+          sourceManifestRef: 'manifest:r4-c',
+          targetManifestRef: 'manifest:r4-d',
+        }),
+        'IDEMPOTENCY_CONFLICT',
+      );
+      expect(
+        (await latestDeniedAudit(pool, company4.companyId, 'continuity_drill_record'))?.operation,
+      ).toBe('ReconcileFact');
+
+      // Execute new drill while STOPPED (ReconcileFact), rearm, then replay under PublishCapability + tamper check
+      const stoppedFirst = await executeProviderContinuityDrill(bus, {
+        companyId: company4.companyId,
+        actorPrincipalId: company4.founderPrincipalId,
+        idempotencyKey: 'rev4-idem-stop-to-active',
+        planId: plan4Primary.result.planId,
+        drillKind: 'PROVIDER_DISCONNECT',
+        failureCause: 'LEDGER_OR_AUTHZ_FAILURE',
+        requestedFailoverMode: 'REBUILD',
+        accountSwitchAttempted: false,
+        sourceCounters: { stepSeq: 3, attemptSeq: 1, budgetLedgerSeq: 1 },
+        targetCounters: { stepSeq: 3, attemptSeq: 2, budgetLedgerSeq: 1 },
+        sourceLeaseRef: 'lease:r4-e',
+        targetLeaseRef: 'lease:r4-f',
+        sourceManifestRef: 'manifest:r4-e',
+        targetManifestRef: 'manifest:r4-f',
+      });
+      expect(stoppedFirst.operation).toBe('ReconcileFact');
+      expect(stoppedFirst.result.drill.reconciledBillingMicroUsd).toBe(3_333_000_000n);
+
+      await rearmCompany(bus, {
+        companyId: company4.companyId,
+        actorPrincipalId: company4.founderPrincipalId,
+        idempotencyKey: 'rev4-rearm',
+        expectedStopEpoch: stop4.result.stopEpoch,
+        approvalRef: 'appr:rev4',
+      });
+
+      const replayAfterRearm = await executeProviderContinuityDrill(bus, {
+        companyId: company4.companyId,
+        actorPrincipalId: company4.founderPrincipalId,
+        idempotencyKey: 'rev4-idem-stop-to-active',
+        planId: plan4Primary.result.planId,
+        drillKind: 'PROVIDER_DISCONNECT',
+        failureCause: 'LEDGER_OR_AUTHZ_FAILURE',
+        requestedFailoverMode: 'REBUILD',
+        accountSwitchAttempted: false,
+        sourceCounters: { stepSeq: 3, attemptSeq: 1, budgetLedgerSeq: 1 },
+        targetCounters: { stepSeq: 3, attemptSeq: 2, budgetLedgerSeq: 1 },
+        sourceLeaseRef: 'lease:r4-e',
+        targetLeaseRef: 'lease:r4-f',
+        sourceManifestRef: 'manifest:r4-e',
+        targetManifestRef: 'manifest:r4-f',
+      });
+      expect(replayAfterRearm.replayed).toBe(true);
+      expect(typeof replayAfterRearm.result.drill.reconciledBillingMicroUsd).toBe('bigint');
+      expect(replayAfterRearm.result).toEqual(stoppedFirst.result);
+
+      await expectOpcErrorCode(
+        executeProviderContinuityDrill(bus, {
+          companyId: company4.companyId,
+          actorPrincipalId: company4.founderPrincipalId,
+          idempotencyKey: 'rev4-idem-stop-to-active',
+          planId: plan4Primary.result.planId,
+          drillKind: 'PROVIDER_DISCONNECT',
+          failureCause: 'LEDGER_OR_AUTHZ_FAILURE',
+          requestedFailoverMode: 'REBUILD',
+          accountSwitchAttempted: true, // tampered!
+          sourceCounters: { stepSeq: 3, attemptSeq: 1, budgetLedgerSeq: 1 },
+          targetCounters: { stepSeq: 3, attemptSeq: 2, budgetLedgerSeq: 1 },
+          sourceLeaseRef: 'lease:r4-e',
+          targetLeaseRef: 'lease:r4-f',
+          sourceManifestRef: 'manifest:r4-e',
+          targetManifestRef: 'manifest:r4-f',
+        }),
+        'IDEMPOTENCY_CONFLICT',
+      );
+      expect(
+        (await latestDeniedAudit(pool, company4.companyId, 'continuity_drill_record'))?.operation,
+      ).toBe('PublishCapability');
     });
   });
 });
