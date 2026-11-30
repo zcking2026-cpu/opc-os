@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import {
   ATTENTION_PRIORITIES_LIST,
   type AttentionInboxDto,
@@ -128,6 +128,18 @@ export function ProactiveAttentionTab(props: ProactiveAttentionTabProps) {
   const [silenceP2, setSilenceP2] = useState<boolean>(false);
   const [silenceP3, setSilenceP3] = useState<boolean>(false);
   const [digestWindowInput, setDigestWindowInput] = useState<string>('900');
+  const [silenceDirty, setSilenceDirty] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (inbox === null || silenceDirty) {
+      return;
+    }
+    const silenced = new Set<string>(inbox.preference.silencedPriorities);
+    setSilenceP1(silenced.has('P1'));
+    setSilenceP2(silenced.has('P2'));
+    setSilenceP3(silenced.has('P3'));
+    setDigestWindowInput(String(inbox.preference.digestBatchWindowSeconds));
+  }, [inbox, silenceDirty]);
 
   // Enqueue Attention Item form
   const [attnRecipient, setAttnRecipient] = useState<string>(defaultRecipientPrincipalId);
@@ -229,11 +241,14 @@ export function ProactiveAttentionTab(props: ProactiveAttentionTabProps) {
       onValidationError(parsedDigest.message);
       return;
     }
-    await onUpdateSilencePolicy({
+    const ok = await onUpdateSilencePolicy({
       silencedPriorities: validated.value,
       digestBatchWindowSeconds: parsedDigest.value,
       ...(inbox !== null ? { expectedVersion: inbox.preference.version } : {}),
     });
+    if (ok) {
+      setSilenceDirty(false);
+    }
   };
 
   const handleEnqueueSubmit = async (e: FormEvent): Promise<void> => {
@@ -561,13 +576,20 @@ export function ProactiveAttentionTab(props: ProactiveAttentionTabProps) {
                                   type="button"
                                   className="btn btn-sm btn-emerald"
                                   disabled={busyAction}
-                                  onClick={() =>
+                                  onClick={() => {
+                                    const cleanApprovalRef = apprVal.trim();
+                                    if (cleanApprovalRef.length === 0) {
+                                      onValidationError(
+                                        'approvalRef is required to bind a proactive occurrence to a task.',
+                                      );
+                                      return;
+                                    }
                                     void onBindTask(m.head.missionId, {
                                       occurrenceKey: occ.occurrenceKey,
-                                      approvalRef: apprVal,
+                                      approvalRef: cleanApprovalRef,
                                       title: `Proactive Task ${occ.occurrenceKey}`,
-                                    })
-                                  }
+                                    });
+                                  }}
                                 >
                                   Bind Task (Approve)
                                 </button>
@@ -642,7 +664,10 @@ export function ProactiveAttentionTab(props: ProactiveAttentionTabProps) {
               <input
                 type="checkbox"
                 checked={silenceP1}
-                onChange={(e) => setSilenceP1(e.target.checked)}
+                onChange={(e) => {
+                  setSilenceDirty(true);
+                  setSilenceP1(e.target.checked);
+                }}
               />
               Silence P1
             </label>
@@ -650,7 +675,10 @@ export function ProactiveAttentionTab(props: ProactiveAttentionTabProps) {
               <input
                 type="checkbox"
                 checked={silenceP2}
-                onChange={(e) => setSilenceP2(e.target.checked)}
+                onChange={(e) => {
+                  setSilenceDirty(true);
+                  setSilenceP2(e.target.checked);
+                }}
               />
               Silence P2
             </label>
@@ -658,7 +686,10 @@ export function ProactiveAttentionTab(props: ProactiveAttentionTabProps) {
               <input
                 type="checkbox"
                 checked={silenceP3}
-                onChange={(e) => setSilenceP3(e.target.checked)}
+                onChange={(e) => {
+                  setSilenceDirty(true);
+                  setSilenceP3(e.target.checked);
+                }}
               />
               Silence P3
             </label>
@@ -668,7 +699,10 @@ export function ProactiveAttentionTab(props: ProactiveAttentionTabProps) {
                 type="number"
                 min={0}
                 value={digestWindowInput}
-                onChange={(e) => setDigestWindowInput(e.target.value)}
+                onChange={(e) => {
+                  setSilenceDirty(true);
+                  setDigestWindowInput(e.target.value);
+                }}
               />
             </label>
             <button type="submit" className="btn btn-sm btn-primary" disabled={busyAction}>

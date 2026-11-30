@@ -220,6 +220,27 @@ export function parseOptionalSignedMinorUnitInput(
 }
 
 /**
+ * Validates a required non-negative 64-bit integer string (`/^\d+$/`, `<= 2^63 - 1`) for deterministic integer weights.
+ */
+export function parseNonNegativeBigIntInput(raw: string, label: string): ParsedRequiredStringResult {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || !/^\d+$/.test(trimmed)) {
+    return {
+      ok: false,
+      message: `${label} must be a non-negative integer decimal string (without decimals or signs).`,
+    };
+  }
+  const value = BigInt(trimmed);
+  if (value > MAX_SIGNED_INT64) {
+    return {
+      ok: false,
+      message: `${label} exceeds signed 64-bit integer bounds.`,
+    };
+  }
+  return { ok: true, value: trimmed };
+}
+
+/**
  * Validates a 3-letter uppercase ISO currency code (`/^[A-Z]{3}$/`).
  */
 export function parseCurrencyCodeInput(raw: string): ParsedRequiredStringResult {

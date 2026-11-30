@@ -57,6 +57,7 @@ import {
 import {
   createVerifiedBackupSnapshot,
   evaluateArtifactGcPlan,
+  executeDisasterRecoveryDrill,
   getAttentionInbox,
   getRevenueFiveStateSummary,
   listCustomerCommitments,
@@ -120,7 +121,7 @@ const HELP_TEXT = [
   '  opc quota set --token <bearer> --expected-version <int> --max-agents <int> --max-requests <int> --max-queued <int> --max-wait-ms <int> [--approval-ref <ref>] [--idempotency-key <key>]',
   '  opc task create --token <bearer> --title <title> [--goal <text>] [--goal-ref <ref>] [--plan-ref <ref>] [--contract-ref <ref>] [--step-key <key>] [--step-title <title>] [--execution-tier <T0..T5>] [--idempotency-key <key>]',
   '  opc stop --token <bearer> [--reason <text>] [--idempotency-key <key>]',
-  '  opc rearm --token <bearer> --expected-stop-epoch <int> --approval-ref <ref> [--reason <text>] [--idempotency-key <key>]',
+  '  opc rearm --token <bearer> [--server-url <url>] --expected-stop-epoch <int> [--expected-recovery-epoch <int>] --approval-ref <ref> [--reconciliation-inventory-ref <ref>] [--reason <text>] [--idempotency-key <key>]',
   '  opc org install-blueprint --token <bearer> [--idempotency-key <key>]',
   '  opc org tree --token <bearer>',
   '  opc org route --token <bearer> --task-id <uuid> --source-org-id <uuid> (--capability-ref <ref> | --service-contract-id <uuid> | --target-org-id <uuid>) --purpose <text> [--return-to-org-id <uuid>] [--return-to-principal-id <uuid>] [--data-return-scope <a,b>] [--request-direct-call] [--estimated-cost-micro-usd <int>] [--service-version <int>] [--target-recipient-principal-id <uuid>] [--idempotency-key <key>]',
@@ -144,6 +145,7 @@ const HELP_TEXT = [
   '  opc proactive inbox --token <bearer> [--server-url <url>] [--recipient-id <uuid>] [--status <status>] [--category <cat>] [--include-silenced] [--limit <n>]',
   '  opc replay run --token <bearer> [--server-url <url>] [--mode <OFFLINE_REPLAY|INSPECT>] [--from-iso <iso>] [--event-cutoff-iso <iso>] [--target-principal-id <uuid>] [--limit <n>]',
   '  opc dr backup --token <bearer> [--server-url <url>] [--artifact-dir <dir>] [--logical-id-prefix <prefix>] [--idempotency-key <key>]',
+  '  opc dr drill --token <bearer> [--server-url <url>] --backup-snapshot-id <uuid> --external-anchor-epoch <int> --reconciliation-inventory-ref <ref> [--approval-ref <ref>] [--no-fence-old-site] [--artifact-dir <dir>] [--idempotency-key <key>]',
   '  opc dr drills --token <bearer> [--server-url <url>] [--backup-snapshot-id <uuid>] [--verdict <REARM_CANDIDATE|KEEP_STOPPED>] [--limit <n>]',
   '  opc dr gc --token <bearer> [--server-url <url>] [--artifact-dir <dir>] [--limit <n>]',
   '',
@@ -560,7 +562,7 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
 
       return {
         exitCode: 0,
-        stdout: `${JSON.stringify(result, null, 2)}\n`,
+        stdout: serializeCliJson(result),
         stderr: '',
         data: result,
       };
@@ -579,7 +581,7 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
 
         return {
           exitCode: 0,
-          stdout: `${JSON.stringify(execResult.result, null, 2)}\n`,
+          stdout: serializeCliJson(execResult.result),
           stderr: '',
           data: execResult.result,
         };
@@ -616,7 +618,7 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
 
         return {
           exitCode: 0,
-          stdout: `${JSON.stringify(execResult.result, null, 2)}\n`,
+          stdout: serializeCliJson(execResult.result),
           stderr: '',
           data: execResult.result,
         };
@@ -682,7 +684,7 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
 
         return {
           exitCode: 0,
-          stdout: `${JSON.stringify(execResult.result, null, 2)}\n`,
+          stdout: serializeCliJson(execResult.result),
           stderr: '',
           data: execResult.result,
         };
@@ -708,7 +710,7 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
 
       return {
         exitCode: 0,
-        stdout: `${JSON.stringify(execResult.result, null, 2)}\n`,
+        stdout: serializeCliJson(execResult.result),
         stderr: '',
         data: execResult.result,
       };
@@ -719,6 +721,7 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
         argv.slice(1),
         new Set([
           'token',
+          'server-url',
           'expected-stop-epoch',
           'expected-recovery-epoch',
           'approval-ref',
@@ -727,27 +730,45 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
           'idempotency-key',
         ]),
       );
-      const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+      const serverUrl = resolveOptionalServerUrl(flags, deps);
+      const expectedStopEpoch = requireNonNegativeIntFlag(flags, 'expected-stop-epoch');
       const expectedRecoveryEpoch = optionalNonNegativeIntFlag(flags, 'expected-recovery-epoch');
+      const approvalRef = requireStringFlag(flags, 'approval-ref');
       const reconciliationInventoryRef = optionalStringFlag(flags, 'reconciliation-inventory-ref');
       const reason = optionalStringFlag(flags, 'reason');
+      const idempotencyKey = optionalStringFlag(flags, 'idempotency-key') ?? randomUUID();
 
-      const execResult = await rearmCompany(bus, {
-        companyId: auth.companyId,
-        actorPrincipalId: auth.principalId,
-        expectedStopEpoch: requireNonNegativeIntFlag(flags, 'expected-stop-epoch'),
-        ...(expectedRecoveryEpoch !== undefined ? { expectedRecoveryEpoch } : {}),
-        approvalRef: requireStringFlag(flags, 'approval-ref'),
-        ...(reconciliationInventoryRef !== undefined ? { reconciliationInventoryRef } : {}),
-        ...(reason !== undefined ? { reason } : {}),
-        idempotencyKey: optionalStringFlag(flags, 'idempotency-key') ?? randomUUID(),
-      });
+      let data: unknown;
+      if (serverUrl !== undefined) {
+        const token = resolveRawBearerToken(flags, deps.defaultToken);
+        data = await callServerApi(serverUrl, token, 'POST', '/api/company/rearm', {
+          expectedStopEpoch,
+          ...(expectedRecoveryEpoch !== undefined ? { expectedRecoveryEpoch } : {}),
+          approvalRef,
+          ...(reconciliationInventoryRef !== undefined ? { reconciliationInventoryRef } : {}),
+          ...(reason !== undefined ? { reason } : {}),
+          idempotencyKey,
+        });
+      } else {
+        const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+        const execResult = await rearmCompany(bus, {
+          companyId: auth.companyId,
+          actorPrincipalId: auth.principalId,
+          expectedStopEpoch,
+          ...(expectedRecoveryEpoch !== undefined ? { expectedRecoveryEpoch } : {}),
+          approvalRef,
+          ...(reconciliationInventoryRef !== undefined ? { reconciliationInventoryRef } : {}),
+          ...(reason !== undefined ? { reason } : {}),
+          idempotencyKey,
+        });
+        data = execResult.result;
+      }
 
       return {
         exitCode: 0,
-        stdout: `${JSON.stringify(execResult.result, null, 2)}\n`,
+        stdout: serializeCliJson(data),
         stderr: '',
-        data: execResult.result,
+        data,
       };
     }
 
@@ -765,7 +786,7 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
 
         return {
           exitCode: 0,
-          stdout: `${JSON.stringify(execResult.result, null, 2)}\n`,
+          stdout: serializeCliJson(execResult.result),
           stderr: '',
           data: execResult.result,
         };
@@ -782,7 +803,7 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
 
         return {
           exitCode: 0,
-          stdout: `${JSON.stringify(execResult.result, null, 2)}\n`,
+          stdout: serializeCliJson(execResult.result),
           stderr: '',
           data: execResult.result,
         };
@@ -851,7 +872,7 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
 
         return {
           exitCode: 0,
-          stdout: `${JSON.stringify(execResult.result, null, 2)}\n`,
+          stdout: serializeCliJson(execResult.result),
           stderr: '',
           data: execResult.result,
         };
@@ -918,7 +939,7 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
 
         return {
           exitCode: 0,
-          stdout: `${JSON.stringify(execResult.result, null, 2)}\n`,
+          stdout: serializeCliJson(execResult.result),
           stderr: '',
           data: execResult.result,
         };
@@ -1991,6 +2012,77 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
             actorPrincipalId: auth.principalId,
             idempotencyKey,
             ...(logicalIdPrefix !== undefined ? { logicalIdPrefix } : {}),
+          });
+          data = execResult.result;
+        }
+
+        return {
+          exitCode: 0,
+          stdout: serializeCliJson(data),
+          stderr: '',
+          data,
+        };
+      }
+
+      if (sub === 'drill') {
+        const flags = parseFlags(
+          argv.slice(2),
+          new Set([
+            'token',
+            'server-url',
+            'backup-snapshot-id',
+            'external-anchor-epoch',
+            'reconciliation-inventory-ref',
+            'approval-ref',
+            'no-fence-old-site',
+            'artifact-dir',
+            'idempotency-key',
+          ]),
+          new Set(['no-fence-old-site']),
+        );
+        const serverUrl = resolveOptionalServerUrl(flags, deps);
+        const rawBackupSnapshotId = assertUuidValue(
+          requireStringFlag(flags, 'backup-snapshot-id'),
+          'backup-snapshot-id',
+        );
+        const externalAnchorEpoch = requireNonNegativeIntFlag(flags, 'external-anchor-epoch');
+        const reconciliationInventoryRef = requireStringFlag(flags, 'reconciliation-inventory-ref');
+        const approvalRef = optionalStringFlag(flags, 'approval-ref');
+        const noFenceOldSite = optionalBooleanFlag(flags, 'no-fence-old-site') === true;
+        const fenceOldSite = !noFenceOldSite;
+        const artifactDir = optionalStringFlag(flags, 'artifact-dir');
+        const idempotencyKey = optionalStringFlag(flags, 'idempotency-key') ?? randomUUID();
+
+        let data: unknown;
+        if (serverUrl !== undefined) {
+          const token = resolveRawBearerToken(flags, deps.defaultToken);
+          data = await callServerApi(serverUrl, token, 'POST', '/api/dr/drill', {
+            backupSnapshotId: rawBackupSnapshotId,
+            externalAnchorEpoch,
+            reconciliationInventoryRef,
+            ...(approvalRef !== undefined ? { approvalRef } : {}),
+            fenceOldSite,
+            idempotencyKey,
+          });
+        } else {
+          const store =
+            artifactDir !== undefined ? new LocalArtifactStore(artifactDir) : deps.artifactStore;
+          if (store === undefined) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              'Missing required --artifact-dir for direct-DB dr drill',
+            );
+          }
+          const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+          const execResult = await executeDisasterRecoveryDrill(bus, store, {
+            companyId: auth.companyId,
+            actorPrincipalId: auth.principalId,
+            idempotencyKey,
+            backupSnapshotId: backupSnapshotId(rawBackupSnapshotId),
+            externalAnchorEpoch,
+            reconciliationInventoryRef,
+            ...(approvalRef !== undefined ? { approvalRef } : {}),
+            fenceOldSite,
           });
           data = execResult.result;
         }

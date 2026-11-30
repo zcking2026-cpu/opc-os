@@ -53,6 +53,8 @@ import {
   getExperimentApi,
   installOrgBlueprintApi,
   markAttentionItemStateApi,
+  observeOrderRefApi,
+  openSupportCaseApi,
   processMailboxMessageApi,
   promoteMemoryApi,
   proposeBlueprintApi,
@@ -69,6 +71,7 @@ import {
   recomputeOrgRouteApi,
   recordCommercialFactApi,
   recordFulfillmentApi,
+  registerCustomerRefApi,
   registerServiceContractApi,
   rejectHandoffApi,
   reparentOrgNodeApi,
@@ -331,7 +334,10 @@ export function App() {
     setBackupSnapshots([]);
     setRecoveryDrills([]);
     setGcPlanResult(null);
+    setRearmApprovalRef('');
     setRearmInventoryRef('');
+    setStopReason('operator_emergency_stop');
+    setActiveTab('overview');
   }, []);
 
   const handleApiError = useCallback((err: unknown): void => {
@@ -596,6 +602,8 @@ export function App() {
     ragAbortRef.current?.abort();
     ragAbortRef.current = null;
     activeTokenRef.current = trimmed;
+    setBusyAction(false);
+    setControlModal(null);
     setQuotaDirtyFlag(false);
     setOverview(null);
     setApprovals([]);
@@ -617,6 +625,7 @@ export function App() {
     ragAbortRef.current?.abort();
     ragAbortRef.current = null;
     activeTokenRef.current = '';
+    setBusyAction(false);
     window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
     setQuotaDirtyFlag(false);
     setMaxAgentsInput('');
@@ -638,31 +647,43 @@ export function App() {
     setErrorBanner({ code: 'VALIDATION_ERROR', message });
   }, []);
 
-  const runMutation = useCallback(
-    async (fn: (token: string) => Promise<void>): Promise<boolean> => {
+  const runMutationWithResult = useCallback(
+    async <T,>(
+      fn: (token: string) => Promise<T>,
+    ): Promise<{ readonly ok: true; readonly value: T } | { readonly ok: false }> => {
       const tokenForRequest = activeTokenRef.current;
       if (tokenForRequest.length === 0) {
-        return false;
+        return { ok: false };
       }
       setBusyAction(true);
       setErrorBanner(null);
       try {
-        await fn(tokenForRequest);
+        const value = await fn(tokenForRequest);
         if (activeTokenRef.current !== tokenForRequest) {
-          return false;
+          return { ok: false };
         }
         await refreshAll(tokenForRequest);
-        return true;
+        return { ok: true, value };
       } catch (err: unknown) {
         if (activeTokenRef.current === tokenForRequest) {
           handleApiError(err);
         }
-        return false;
+        return { ok: false };
       } finally {
-        setBusyAction(false);
+        if (activeTokenRef.current === tokenForRequest) {
+          setBusyAction(false);
+        }
       }
     },
     [handleApiError, refreshAll],
+  );
+
+  const runMutation = useCallback(
+    async (fn: (token: string) => Promise<void>): Promise<boolean> => {
+      const res = await runMutationWithResult(fn);
+      return res.ok;
+    },
+    [runMutationWithResult],
   );
 
   const handleInspectRetirement = useCallback(
@@ -1079,10 +1100,15 @@ export function App() {
     if (overview === null) {
       return;
     }
+    const trimmedApproval = rearmApprovalRef.trim();
+    if (trimmedApproval.length === 0) {
+      reportValidationError('Approval reference is required to rearm the company.');
+      return;
+    }
     const expectedStopEpoch = overview.guard.stopEpoch;
     const expectedRecoveryEpoch = overview.guard.recoveryEpoch;
     await runMutation(async (tokenForRequest) => {
-      await rearmCompanyApi(tokenForRequest, expectedStopEpoch, rearmApprovalRef, {
+      await rearmCompanyApi(tokenForRequest, expectedStopEpoch, trimmedApproval, {
         expectedRecoveryEpoch,
         ...(rearmInventoryRef.trim().length > 0
           ? { reconciliationInventoryRef: rearmInventoryRef.trim() }
@@ -2138,6 +2164,23 @@ export function App() {
               onAuthorizeCommitment={async (input) =>
                 await runMutation(async (token) => {
                   await authorizeCommitmentApi(token, input);
+                })
+              }
+              onRegisterCustomer={async (input) => {
+                const res = await runMutationWithResult(
+                  async (token) => await registerCustomerRefApi(token, input),
+                );
+                return res.ok ? res.value.customerId : null;
+              }}
+              onObserveOrder={async (input) => {
+                const res = await runMutationWithResult(
+                  async (token) => await observeOrderRefApi(token, input),
+                );
+                return res.ok ? res.value.orderId : null;
+              }}
+              onOpenSupportCase={async (input) =>
+                await runMutation(async (token) => {
+                  await openSupportCaseApi(token, input);
                 })
               }
               onTransitionCommitment={async (id, input) =>

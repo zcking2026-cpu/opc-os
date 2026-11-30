@@ -28,6 +28,8 @@ import {
   formatMinorUnitAmount,
   parseCurrencyCodeInput,
   parseCurrencyExponentInput,
+  parseNonNegativeBigIntInput,
+  parseOptionalNonNegSafeIntInput,
   parseOptionalSignedMinorUnitInput,
   parseOptionalUuidInput,
   parsePositiveSafeIntInput,
@@ -80,6 +82,26 @@ export interface BusinessRevenueTabProps {
     readonly requiredScopeParts?: readonly string[];
     readonly acceptanceRef: string;
     readonly authorizationRef: string;
+  }) => Promise<boolean>;
+  readonly onRegisterCustomer: (input: {
+    readonly provider: string;
+    readonly providerAccount: string;
+    readonly externalKey: string;
+    readonly displayName: string;
+    readonly rightsRef: string;
+  }) => Promise<string | null>;
+  readonly onObserveOrder: (input: {
+    readonly customerId: string;
+    readonly provider: string;
+    readonly providerAccount: string;
+    readonly externalKey: string;
+    readonly currency: string;
+    readonly currencyExponent?: number;
+  }) => Promise<string | null>;
+  readonly onOpenSupportCase: (input: {
+    readonly customerId: string;
+    readonly commitmentId: string;
+    readonly summary: string;
   }) => Promise<boolean>;
   readonly onTransitionCommitment: (
     commitmentId: string,
@@ -168,6 +190,9 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
     onPublishProductVersion,
     onTransitionProduct,
     onAuthorizeCommitment,
+    onRegisterCustomer,
+    onObserveOrder,
+    onOpenSupportCase,
     onTransitionCommitment,
     onRecordFulfillment,
     onAcceptFulfillment,
@@ -215,6 +240,22 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
   const [prodTargetById, setProdTargetById] = useState<Record<string, ProductStatusDto>>({});
   const [prodRelRefById, setProdRelRefById] = useState<Record<string, string>>({});
 
+  // Customer registration & Order observation forms
+  const [custProvider, setCustProvider] = useState<string>('stripe');
+  const [custAccount, setCustAccount] = useState<string>('acct_main');
+  const [custExternalKey, setCustExternalKey] = useState<string>('');
+  const [custDisplayName, setCustDisplayName] = useState<string>('');
+  const [custRightsRef, setCustRightsRef] = useState<string>('rights:commercial');
+  const [lastCustomerId, setLastCustomerId] = useState<string>('');
+
+  const [ordCustomerId, setOrdCustomerId] = useState<string>('');
+  const [ordProvider, setOrdProvider] = useState<string>('stripe');
+  const [ordAccount, setOrdAccount] = useState<string>('acct_main');
+  const [ordExternalKey, setOrdExternalKey] = useState<string>('');
+  const [ordCurrency, setOrdCurrency] = useState<string>('USD');
+  const [ordExponent, setOrdExponent] = useState<string>('2');
+  const [lastOrderId, setLastOrderId] = useState<string>('');
+
   // Commitment form + transition/fulfillment state
   const [commCustId, setCommCustId] = useState<string>('');
   const [commOrderId, setCommOrderId] = useState<string>('');
@@ -225,10 +266,15 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
   const [commAcceptRef, setCommAcceptRef] = useState<string>('acc:sla');
   const [commAuthRef, setCommAuthRef] = useState<string>('auth:founder-1');
   const [commTargetById, setCommTargetById] = useState<Record<string, CommitmentStatusDto>>({});
+  const [commSuccessorById, setCommSuccessorById] = useState<Record<string, string>>({});
+  const [commTransferEvById, setCommTransferEvById] = useState<Record<string, string>>({});
   const [fulPartByComm, setFulPartByComm] = useState<Record<string, string>>({});
   const [fulEvidenceByComm, setFulEvidenceByComm] = useState<Record<string, string>>({});
 
-  // Support case target state
+  // Support case creation & target state
+  const [caseCustomerId, setCaseCustomerId] = useState<string>('');
+  const [caseCommitmentId, setCaseCommitmentId] = useState<string>('');
+  const [caseSummary, setCaseSummary] = useState<string>('');
   const [caseTargetById, setCaseTargetById] = useState<Record<string, SupportCaseStatusDto>>({});
 
   const handleFactSubmit = async (e: FormEvent): Promise<void> => {
@@ -343,16 +389,21 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
       }
       const consumerId = pair.slice(0, colonIdx).trim();
       const weightRaw = pair.slice(colonIdx + 1).trim();
-      if (consumerId.length === 0 || !/^\d+$/.test(weightRaw)) {
-        onValidationError(`Invalid weight entry "${pair}". Weight must be a non-negative integer.`);
+      if (consumerId.length === 0) {
+        onValidationError(`Invalid weight entry "${pair}". Consumer ID must not be empty.`);
         return;
       }
-      weights.push({ consumerId, weight: weightRaw });
+      const parsedWeight = parseNonNegativeBigIntInput(weightRaw, `Weight for "${consumerId}"`);
+      if (!parsedWeight.ok) {
+        onValidationError(parsedWeight.message);
+        return;
+      }
+      weights.push({ consumerId, weight: parsedWeight.value });
     }
 
-    const minsTrimmed = attrHumanMinutes.trim();
-    if (!/^\d+$/.test(minsTrimmed)) {
-      onValidationError('humanMinutes must be a non-negative integer.');
+    const parsedMins = parseOptionalNonNegSafeIntInput(attrHumanMinutes, 'humanMinutes');
+    if (!parsedMins.ok) {
+      onValidationError(parsedMins.message);
       return;
     }
 
@@ -361,7 +412,7 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
       ...(parsedAlloc.value !== undefined ? { costToAllocateMinor: parsedAlloc.value } : {}),
       ...(parsedShared.value !== undefined ? { sharedCostMinor: parsedShared.value } : {}),
       allocationWeights: weights,
-      humanMinutes: Number(minsTrimmed),
+      humanMinutes: parsedMins.value,
     });
   };
 
@@ -397,6 +448,105 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
     });
     if (ok) {
       setProdName('');
+    }
+  };
+
+  const handleRegisterCustomerSubmit = async (e: FormEvent): Promise<void> => {
+    e.preventDefault();
+    if (
+      custProvider.trim().length === 0 ||
+      custAccount.trim().length === 0 ||
+      custExternalKey.trim().length === 0 ||
+      custDisplayName.trim().length === 0 ||
+      custRightsRef.trim().length === 0
+    ) {
+      onValidationError(
+        'Customer provider, providerAccount, externalKey, displayName, and rightsRef are required.',
+      );
+      return;
+    }
+    const createdId = await onRegisterCustomer({
+      provider: custProvider.trim(),
+      providerAccount: custAccount.trim(),
+      externalKey: custExternalKey.trim(),
+      displayName: custDisplayName.trim(),
+      rightsRef: custRightsRef.trim(),
+    });
+    if (createdId !== null) {
+      setLastCustomerId(createdId);
+      setOrdCustomerId((prev) => (prev.trim().length === 0 ? createdId : prev));
+      setCommCustId((prev) => (prev.trim().length === 0 ? createdId : prev));
+      setCaseCustomerId((prev) => (prev.trim().length === 0 ? createdId : prev));
+      setCustExternalKey('');
+      setCustDisplayName('');
+    }
+  };
+
+  const handleObserveOrderSubmit = async (e: FormEvent): Promise<void> => {
+    e.preventDefault();
+    const parsedCust = parseOptionalUuidInput(ordCustomerId, 'Order customerId');
+    if (!parsedCust.ok || parsedCust.value === undefined) {
+      onValidationError(parsedCust.ok ? 'Order customerId UUID is required.' : parsedCust.message);
+      return;
+    }
+    if (
+      ordProvider.trim().length === 0 ||
+      ordAccount.trim().length === 0 ||
+      ordExternalKey.trim().length === 0
+    ) {
+      onValidationError('Order provider, providerAccount, and externalKey are required.');
+      return;
+    }
+    const parsedCurrency = parseCurrencyCodeInput(ordCurrency);
+    if (!parsedCurrency.ok) {
+      onValidationError(parsedCurrency.message);
+      return;
+    }
+    const parsedExp = parseCurrencyExponentInput(ordExponent);
+    if (!parsedExp.ok) {
+      onValidationError(parsedExp.message);
+      return;
+    }
+    const createdId = await onObserveOrder({
+      customerId: parsedCust.value,
+      provider: ordProvider.trim(),
+      providerAccount: ordAccount.trim(),
+      externalKey: ordExternalKey.trim(),
+      currency: parsedCurrency.value,
+      currencyExponent: parsedExp.value,
+    });
+    if (createdId !== null) {
+      setLastOrderId(createdId);
+      setCommOrderId((prev) => (prev.trim().length === 0 ? createdId : prev));
+      setOrdExternalKey('');
+    }
+  };
+
+  const handleOpenSupportCaseSubmit = async (e: FormEvent): Promise<void> => {
+    e.preventDefault();
+    const parsedCust = parseOptionalUuidInput(caseCustomerId, 'Support customerId');
+    if (!parsedCust.ok || parsedCust.value === undefined) {
+      onValidationError(parsedCust.ok ? 'Support customerId UUID is required.' : parsedCust.message);
+      return;
+    }
+    const parsedComm = parseOptionalUuidInput(caseCommitmentId, 'Support commitmentId');
+    if (!parsedComm.ok || parsedComm.value === undefined) {
+      onValidationError(
+        parsedComm.ok ? 'Support commitmentId UUID is required.' : parsedComm.message,
+      );
+      return;
+    }
+    if (caseSummary.trim().length === 0) {
+      onValidationError('Support case summary must not be blank.');
+      return;
+    }
+    const ok = await onOpenSupportCase({
+      customerId: parsedCust.value,
+      commitmentId: parsedComm.value,
+      summary: caseSummary.trim(),
+    });
+    if (ok) {
+      setCaseSummary('');
     }
   };
 
@@ -1133,12 +1283,17 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
                               type="button"
                               className="btn btn-sm"
                               disabled={busyAction}
-                              onClick={() =>
+                              onClick={() => {
+                                const cleanRelRef = relRef.trim();
+                                if (cleanRelRef.length === 0) {
+                                  onValidationError('releaseDecisionRef must not be blank.');
+                                  return;
+                                }
                                 void onPublishProductVersion(prod.productId, {
-                                  releaseDecisionRef: relRef,
-                                  verificationRef: `verif:${relRef}`,
-                                })
-                              }
+                                  releaseDecisionRef: cleanRelRef,
+                                  verificationRef: `verif:${cleanRelRef}`,
+                                });
+                              }}
                             >
                               +Version
                             </button>
@@ -1177,6 +1332,139 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
               </table>
             </div>
           )}
+        </section>
+      </div>
+
+      {/* Customers & Observed Orders */}
+      <div className="two-col">
+        <section className="panel">
+          <div className="section-header">
+            <h2 className="section-title">Register External Customer Ref</h2>
+            {lastCustomerId.length > 0 && (
+              <span className="pill pill-emerald mono">Last: {lastCustomerId}</span>
+            )}
+          </div>
+          <form
+            className="inline-form"
+            style={{ borderTop: 'none', paddingTop: 0 }}
+            onSubmit={(e) => void handleRegisterCustomerSubmit(e)}
+          >
+            <label className="field">
+              <span>Provider</span>
+              <input
+                type="text"
+                value={custProvider}
+                onChange={(e) => setCustProvider(e.target.value)}
+              />
+            </label>
+            <label className="field">
+              <span>Account</span>
+              <input
+                type="text"
+                value={custAccount}
+                onChange={(e) => setCustAccount(e.target.value)}
+              />
+            </label>
+            <label className="field">
+              <span>External Key</span>
+              <input
+                type="text"
+                placeholder="cus_001"
+                value={custExternalKey}
+                onChange={(e) => setCustExternalKey(e.target.value)}
+              />
+            </label>
+            <label className="field field-wide">
+              <span>Display Name</span>
+              <input
+                type="text"
+                placeholder="Acme Buyer"
+                value={custDisplayName}
+                onChange={(e) => setCustDisplayName(e.target.value)}
+              />
+            </label>
+            <label className="field">
+              <span>Rights Ref</span>
+              <input
+                type="text"
+                value={custRightsRef}
+                onChange={(e) => setCustRightsRef(e.target.value)}
+              />
+            </label>
+            <button type="submit" className="btn btn-primary" disabled={busyAction}>
+              Register Customer
+            </button>
+          </form>
+        </section>
+
+        <section className="panel">
+          <div className="section-header">
+            <h2 className="section-title">Observe External Order Ref</h2>
+            {lastOrderId.length > 0 && (
+              <span className="pill pill-emerald mono">Last: {lastOrderId}</span>
+            )}
+          </div>
+          <form
+            className="inline-form"
+            style={{ borderTop: 'none', paddingTop: 0 }}
+            onSubmit={(e) => void handleObserveOrderSubmit(e)}
+          >
+            <label className="field field-wide">
+              <span>Customer ID (UUID)</span>
+              <input
+                type="text"
+                placeholder="customer UUID"
+                value={ordCustomerId}
+                onChange={(e) => setOrdCustomerId(e.target.value)}
+              />
+            </label>
+            <label className="field">
+              <span>Provider</span>
+              <input
+                type="text"
+                value={ordProvider}
+                onChange={(e) => setOrdProvider(e.target.value)}
+              />
+            </label>
+            <label className="field">
+              <span>Account</span>
+              <input
+                type="text"
+                value={ordAccount}
+                onChange={(e) => setOrdAccount(e.target.value)}
+              />
+            </label>
+            <label className="field">
+              <span>External Key</span>
+              <input
+                type="text"
+                placeholder="ord_001"
+                value={ordExternalKey}
+                onChange={(e) => setOrdExternalKey(e.target.value)}
+              />
+            </label>
+            <label className="field">
+              <span>Currency</span>
+              <input
+                type="text"
+                value={ordCurrency}
+                onChange={(e) => setOrdCurrency(e.target.value)}
+              />
+            </label>
+            <label className="field">
+              <span>Exp (0-9)</span>
+              <input
+                type="number"
+                min={0}
+                max={9}
+                value={ordExponent}
+                onChange={(e) => setOrdExponent(e.target.value)}
+              />
+            </label>
+            <button type="submit" className="btn btn-primary" disabled={busyAction}>
+              Observe Order
+            </button>
+          </form>
         </section>
       </div>
 
@@ -1355,12 +1643,20 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
                               type="button"
                               className="btn btn-sm"
                               disabled={busyAction}
-                              onClick={() =>
+                              onClick={() => {
+                                const cleanPart = fulPart.trim();
+                                const cleanEv = fulEv.trim();
+                                if (cleanPart.length === 0 || cleanEv.length === 0) {
+                                  onValidationError(
+                                    'Fulfillment scopePartRef and evidenceRef must not be blank.',
+                                  );
+                                  return;
+                                }
                                 void onRecordFulfillment(c.commitmentId, {
-                                  scopePartRef: fulPart,
-                                  evidenceRef: fulEv,
-                                })
-                              }
+                                  scopePartRef: cleanPart,
+                                  evidenceRef: cleanEv,
+                                });
+                              }}
                             >
                               +Fulfill
                             </button>
@@ -1368,36 +1664,97 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
                         </div>
                       </td>
                       <td>
-                        <div style={{ display: 'flex', gap: '6px' }}>
-                          <select
-                            aria-label={`Target state for commitment ${c.scopeRef}`}
-                            value={targetState}
-                            onChange={(e) =>
-                              setCommTargetById((prev) => ({
-                                ...prev,
-                                [c.commitmentId]: e.target.value as CommitmentStatusDto,
-                              }))
-                            }
-                          >
-                            {COMMITMENT_STATUSES_LIST.map((s) => (
-                              <option key={s} value={s}>
-                                {s}
-                              </option>
-                            ))}
-                          </select>
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            disabled={busyAction}
-                            onClick={() =>
-                              void onTransitionCommitment(c.commitmentId, {
-                                targetState,
-                                expectedVersion: c.version,
-                              })
-                            }
-                          >
-                            Apply
-                          </button>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                          <div style={{ display: 'flex', gap: '6px' }}>
+                            <select
+                              aria-label={`Target state for commitment ${c.scopeRef}`}
+                              value={targetState}
+                              onChange={(e) =>
+                                setCommTargetById((prev) => ({
+                                  ...prev,
+                                  [c.commitmentId]: e.target.value as CommitmentStatusDto,
+                                }))
+                              }
+                            >
+                              {COMMITMENT_STATUSES_LIST.map((s) => (
+                                <option key={s} value={s}>
+                                  {s}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={busyAction}
+                              onClick={() => {
+                                if (targetState === 'TRANSFERRED') {
+                                  const succRaw = commSuccessorById[c.commitmentId] ?? '';
+                                  const evRaw = commTransferEvById[c.commitmentId] ?? '';
+                                  const parsedSucc = parseOptionalUuidInput(
+                                    succRaw,
+                                    'successorCommitmentId',
+                                  );
+                                  if (!parsedSucc.ok || parsedSucc.value === undefined) {
+                                    onValidationError(
+                                      parsedSucc.ok
+                                        ? 'successorCommitmentId UUID is required when transitioning to TRANSFERRED.'
+                                        : parsedSucc.message,
+                                    );
+                                    return;
+                                  }
+                                  if (evRaw.trim().length === 0) {
+                                    onValidationError(
+                                      'transferEvidenceRef is required when transitioning to TRANSFERRED.',
+                                    );
+                                    return;
+                                  }
+                                  void onTransitionCommitment(c.commitmentId, {
+                                    targetState,
+                                    expectedVersion: c.version,
+                                    successorCommitmentId: parsedSucc.value,
+                                    transferEvidenceRef: evRaw.trim(),
+                                  });
+                                  return;
+                                }
+                                void onTransitionCommitment(c.commitmentId, {
+                                  targetState,
+                                  expectedVersion: c.version,
+                                });
+                              }}
+                            >
+                              Apply
+                            </button>
+                          </div>
+                          {targetState === 'TRANSFERRED' && (
+                            <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                              <input
+                                type="text"
+                                style={{ width: '165px', fontFamily: 'var(--mono)', fontSize: '11px' }}
+                                placeholder="Successor Commitment UUID"
+                                aria-label={`Successor commitment UUID for ${c.scopeRef}`}
+                                value={commSuccessorById[c.commitmentId] ?? ''}
+                                onChange={(e) =>
+                                  setCommSuccessorById((prev) => ({
+                                    ...prev,
+                                    [c.commitmentId]: e.target.value,
+                                  }))
+                                }
+                              />
+                              <input
+                                type="text"
+                                style={{ width: '140px' }}
+                                placeholder="Transfer Evidence Ref"
+                                aria-label={`Transfer evidence ref for ${c.scopeRef}`}
+                                value={commTransferEvById[c.commitmentId] ?? ''}
+                                onChange={(e) =>
+                                  setCommTransferEvById((prev) => ({
+                                    ...prev,
+                                    [c.commitmentId]: e.target.value,
+                                  }))
+                                }
+                              />
+                            </div>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -1407,6 +1764,43 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
             </table>
           </div>
         )}
+
+        <form
+          className="inline-form"
+          style={{ marginTop: '10px', marginBottom: '12px' }}
+          onSubmit={(e) => void handleOpenSupportCaseSubmit(e)}
+        >
+          <label className="field field-wide">
+            <span>Support Customer ID (UUID)</span>
+            <input
+              type="text"
+              placeholder="customer UUID"
+              value={caseCustomerId}
+              onChange={(e) => setCaseCustomerId(e.target.value)}
+            />
+          </label>
+          <label className="field field-wide">
+            <span>Commitment ID (UUID)</span>
+            <input
+              type="text"
+              placeholder="commitment UUID"
+              value={caseCommitmentId}
+              onChange={(e) => setCaseCommitmentId(e.target.value)}
+            />
+          </label>
+          <label className="field field-wide">
+            <span>Support Summary</span>
+            <input
+              type="text"
+              placeholder="Customer question or SLA issue"
+              value={caseSummary}
+              onChange={(e) => setCaseSummary(e.target.value)}
+            />
+          </label>
+          <button type="submit" className="btn btn-primary" disabled={busyAction}>
+            Open Support Case
+          </button>
+        </form>
 
         {supportCases.length > 0 && (
           <div className="scroll-x">

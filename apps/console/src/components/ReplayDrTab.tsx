@@ -73,6 +73,7 @@ export function ReplayDrTab(props: ReplayDrTabProps) {
   const [breakpointPoint, setBreakpointPoint] = useState<'BEFORE_ADMISSION' | 'AFTER_CHECKPOINT'>(
     'AFTER_CHECKPOINT',
   );
+  const [checkpointVerified, setCheckpointVerified] = useState<boolean>(true);
   const [expectedFixtureJson, setExpectedFixtureJson] = useState<string>('');
 
   // Backup & DR Drill forms
@@ -132,7 +133,7 @@ export function ReplayDrTab(props: ReplayDrTabProps) {
       ...(validCutoff !== undefined ? { eventCutoffIso: validCutoff } : {}),
       limit: parsedLimit.value,
       ...(useBreakpoint
-        ? { breakpoint: { point: breakpointPoint, checkpointVerified: true } }
+        ? { breakpoint: { point: breakpointPoint, checkpointVerified } }
         : {}),
       ...(parsedFixture.value !== undefined
         ? { expectedFixtureCalls: parsedFixture.value }
@@ -259,20 +260,30 @@ export function ReplayDrTab(props: ReplayDrTabProps) {
             Breakpoint Check
           </label>
           {useBreakpoint && (
-            <label className="field">
-              <span>Point</span>
-              <select
-                value={breakpointPoint}
-                onChange={(e) =>
-                  setBreakpointPoint(
-                    e.target.value as 'BEFORE_ADMISSION' | 'AFTER_CHECKPOINT',
-                  )
-                }
-              >
-                <option value="AFTER_CHECKPOINT">AFTER_CHECKPOINT</option>
-                <option value="BEFORE_ADMISSION">BEFORE_ADMISSION</option>
-              </select>
-            </label>
+            <>
+              <label className="field">
+                <span>Point</span>
+                <select
+                  value={breakpointPoint}
+                  onChange={(e) =>
+                    setBreakpointPoint(
+                      e.target.value as 'BEFORE_ADMISSION' | 'AFTER_CHECKPOINT',
+                    )
+                  }
+                >
+                  <option value="AFTER_CHECKPOINT">AFTER_CHECKPOINT</option>
+                  <option value="BEFORE_ADMISSION">BEFORE_ADMISSION</option>
+                </select>
+              </label>
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={checkpointVerified}
+                  onChange={(e) => setCheckpointVerified(e.target.checked)}
+                />
+                checkpointVerified
+              </label>
+            </>
           )}
           <label className="field" style={{ flex: 1, minWidth: '280px' }}>
             <span>Expected Fixture Calls JSON (Optional)</span>

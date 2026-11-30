@@ -1,13 +1,20 @@
 import { describe, expect, it } from 'vitest';
 import {
+  formatBpsPercent,
   formatMinorUnitAmount,
   parseCurrencyCodeInput,
   parseCurrencyExponentInput,
   parseJsonTraceCallsInput,
+  parseNonNegativeBigIntInput,
+  parseOptionalNonNegSafeIntInput,
   parseOptionalSignedMinorUnitInput,
+  parseOptionalUuidInput,
+  parsePositiveSafeIntInput,
+  parseSha256HexInput,
   parseSignedMinorUnitInput,
   parseSilencePrioritiesInput,
   parseStrictIsoWithTzInput,
+  splitCsvInput,
 } from '../../apps/console/src/form-utils.js';
 
 describe('Founder Console v1.0 form validation & exact BigInt formatting helpers', () => {
@@ -104,5 +111,58 @@ describe('Founder Console v1.0 form validation & exact BigInt formatting helpers
     ).toBe(true);
     expect(parseJsonTraceCallsInput('{not: "array"}', 'Expected Calls').ok).toBe(false);
     expect(parseJsonTraceCallsInput('not-json', 'Expected Calls').ok).toBe(false);
+  });
+
+  it('validates int64 weights, positive/non-neg safe ints, optional UUIDs, SHA-256 digests, CSVs, and bps percents', () => {
+    expect(parseNonNegativeBigIntInput('0', 'Weight')).toEqual({ ok: true, value: '0' });
+    expect(parseNonNegativeBigIntInput('9223372036854775807', 'Weight')).toEqual({
+      ok: true,
+      value: '9223372036854775807',
+    });
+    expect(parseNonNegativeBigIntInput('-1', 'Weight').ok).toBe(false);
+    expect(parseNonNegativeBigIntInput('+1', 'Weight').ok).toBe(false);
+    expect(parseNonNegativeBigIntInput('1.5', 'Weight').ok).toBe(false);
+    expect(parseNonNegativeBigIntInput('9223372036854775808', 'Weight').ok).toBe(false);
+
+    expect(parsePositiveSafeIntInput(' 42 ', 'Version')).toEqual({ ok: true, value: 42 });
+    expect(parsePositiveSafeIntInput('0', 'Version').ok).toBe(false);
+    expect(parsePositiveSafeIntInput('-1', 'Version').ok).toBe(false);
+    expect(parsePositiveSafeIntInput('1.2', 'Version').ok).toBe(false);
+    expect(parsePositiveSafeIntInput('9007199254740992', 'Version').ok).toBe(false);
+
+    expect(parseOptionalNonNegSafeIntInput('', 'Minutes')).toEqual({ ok: true, value: 0 });
+    expect(parseOptionalNonNegSafeIntInput(' 15 ', 'Minutes')).toEqual({ ok: true, value: 15 });
+    expect(parseOptionalNonNegSafeIntInput('-5', 'Minutes').ok).toBe(false);
+    expect(parseOptionalNonNegSafeIntInput('1.5', 'Minutes').ok).toBe(false);
+    expect(parseOptionalNonNegSafeIntInput('9007199254740992', 'Minutes').ok).toBe(false);
+
+    expect(parseOptionalUuidInput('', 'Order ID')).toEqual({ ok: true });
+    expect(
+      parseOptionalUuidInput('  11111111-2222-3333-4444-555555555555  ', 'Order ID'),
+    ).toEqual({
+      ok: true,
+      value: '11111111-2222-3333-4444-555555555555',
+    });
+    expect(parseOptionalUuidInput('not-a-uuid', 'Order ID').ok).toBe(false);
+
+    const validDigest = 'a'.repeat(64);
+    expect(parseSha256HexInput(` ${validDigest} `, 'Hash')).toEqual({
+      ok: true,
+      value: validDigest,
+    });
+    expect(parseSha256HexInput('A'.repeat(64), 'Hash').ok).toBe(false);
+    expect(parseSha256HexInput('a'.repeat(63), 'Hash').ok).toBe(false);
+
+    expect(splitCsvInput(' part-1 , , part-2 ,part-3 ')).toEqual([
+      'part-1',
+      'part-2',
+      'part-3',
+    ]);
+    expect(splitCsvInput('   ')).toEqual([]);
+
+    expect(formatBpsPercent('10000')).toBe('100.00%');
+    expect(formatBpsPercent('-250')).toBe('-2.50%');
+    expect(formatBpsPercent('5')).toBe('0.05%');
+    expect(formatBpsPercent(1234)).toBe('12.34%');
   });
 });

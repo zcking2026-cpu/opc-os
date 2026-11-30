@@ -1,6 +1,6 @@
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { WebhookNotificationAdapter } from '@opc/gateway';
+import { LocalArtifactStore, WebhookNotificationAdapter } from '@opc/gateway';
 import { CommandBus, createPgPool } from '@opc/kernel';
 import { createOpcServer } from './app.js';
 
@@ -56,6 +56,10 @@ export async function startServerFromEnv(): Promise<void> {
         })
       : undefined;
 
+  const artifactDir =
+    process.env['OPC_ARTIFACT_DIR']?.trim() || resolve(process.cwd(), '.opc-artifacts');
+  const artifactStore = new LocalArtifactStore(resolve(artifactDir));
+
   const pool = createPgPool(databaseUrl);
   const bus = new CommandBus(pool);
   const app = createOpcServer({
@@ -63,6 +67,7 @@ export async function startServerFromEnv(): Promise<void> {
     bus,
     ...(notifier !== undefined ? { notifier } : {}),
     consoleDistDir,
+    artifactStore,
   });
 
   const shutdown = async (): Promise<void> => {

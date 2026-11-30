@@ -749,6 +749,7 @@ describe('M4 Task 7: Control Plane M4 API, opc CLI & Founder Console v1.0', () =
             idempotencyKey: 'http-comm-2',
           },
         });
+        expect(comm2Res.statusCode).toBe(201);
         const comm2 = comm2Res.json() as { commitmentId: string; version: number };
 
         const caseRes = await app.inject({
@@ -813,8 +814,9 @@ describe('M4 Task 7: Control Plane M4 API, opc CLI & Founder Console v1.0', () =
             idempotencyKey: 'http-prod-2',
           },
         });
+        expect(prod2Res.statusCode).toBe(201);
         const prod2 = prod2Res.json() as { productId: string };
-        await app.inject({
+        const pv2Res = await app.inject({
           method: 'POST',
           url: `/api/business/products/${prod2.productId}/versions`,
           headers: founderHeaders,
@@ -824,7 +826,8 @@ describe('M4 Task 7: Control Plane M4 API, opc CLI & Founder Console v1.0', () =
             idempotencyKey: 'http-pv-2',
           },
         });
-        await app.inject({
+        expect(pv2Res.statusCode).toBe(201);
+        const prod2OpRes = await app.inject({
           method: 'POST',
           url: `/api/business/products/${prod2.productId}/transition`,
           headers: founderHeaders,
@@ -834,6 +837,7 @@ describe('M4 Task 7: Control Plane M4 API, opc CLI & Founder Console v1.0', () =
             idempotencyKey: 'http-prod2-op',
           },
         });
+        expect(prod2OpRes.statusCode).toBe(200);
         const commSuccRes = await app.inject({
           method: 'POST',
           url: '/api/business/commitments',
@@ -849,6 +853,7 @@ describe('M4 Task 7: Control Plane M4 API, opc CLI & Founder Console v1.0', () =
             idempotencyKey: 'http-comm-succ',
           },
         });
+        expect(commSuccRes.statusCode).toBe(201);
         const commSucc = commSuccRes.json() as { commitmentId: string };
 
         // Transfer comm2 & close support case
@@ -865,7 +870,7 @@ describe('M4 Task 7: Control Plane M4 API, opc CLI & Founder Console v1.0', () =
           },
         });
         expect(transferRes.statusCode).toBe(200);
-        await app.inject({
+        const invRes = await app.inject({
           method: 'POST',
           url: `/api/business/support-cases/${supCase.caseId}/transition`,
           headers: founderHeaders,
@@ -875,7 +880,8 @@ describe('M4 Task 7: Control Plane M4 API, opc CLI & Founder Console v1.0', () =
             idempotencyKey: 'http-case-inv',
           },
         });
-        await app.inject({
+        expect(invRes.statusCode).toBe(200);
+        const resRes = await app.inject({
           method: 'POST',
           url: `/api/business/support-cases/${supCase.caseId}/transition`,
           headers: founderHeaders,
@@ -885,7 +891,8 @@ describe('M4 Task 7: Control Plane M4 API, opc CLI & Founder Console v1.0', () =
             idempotencyKey: 'http-case-res',
           },
         });
-        await app.inject({
+        expect(resRes.statusCode).toBe(200);
+        const closeRes = await app.inject({
           method: 'POST',
           url: `/api/business/support-cases/${supCase.caseId}/transition`,
           headers: founderHeaders,
@@ -895,6 +902,7 @@ describe('M4 Task 7: Control Plane M4 API, opc CLI & Founder Console v1.0', () =
             idempotencyKey: 'http-case-close',
           },
         });
+        expect(closeRes.statusCode).toBe(200);
 
         const listCasesRes = await app.inject({
           method: 'GET',
@@ -998,7 +1006,7 @@ describe('M4 Task 7: Control Plane M4 API, opc CLI & Founder Console v1.0', () =
         expect(revFactRes.statusCode).toBe(201);
         const revFact = revFactRes.json() as { fact: { factId: string } };
 
-        await app.inject({
+        const corrRes = await app.inject({
           method: 'POST',
           url: '/api/revenue/facts',
           headers: founderHeaders,
@@ -1017,7 +1025,8 @@ describe('M4 Task 7: Control Plane M4 API, opc CLI & Founder Console v1.0', () =
             idempotencyKey: 'http-fact-corr',
           },
         });
-        await app.inject({
+        expect(corrRes.statusCode).toBe(201);
+        const cashInRes = await app.inject({
           method: 'POST',
           url: '/api/revenue/facts',
           headers: founderHeaders,
@@ -1034,7 +1043,8 @@ describe('M4 Task 7: Control Plane M4 API, opc CLI & Founder Console v1.0', () =
             idempotencyKey: 'http-fact-cashin',
           },
         });
-        await app.inject({
+        expect(cashInRes.statusCode).toBe(201);
+        const refundRes = await app.inject({
           method: 'POST',
           url: '/api/revenue/facts',
           headers: founderHeaders,
@@ -1051,6 +1061,7 @@ describe('M4 Task 7: Control Plane M4 API, opc CLI & Founder Console v1.0', () =
             idempotencyKey: 'http-fact-refund',
           },
         });
+        expect(refundRes.statusCode).toBe(201);
 
         // Reconcile REVENUE fact independently
         const recRes = await app.inject({
@@ -1429,7 +1440,7 @@ describe('M4 Task 7: Control Plane M4 API, opc CLI & Founder Console v1.0', () =
           expect(item1Res.statusCode).toBe(201);
           const item1 = item1Res.json() as { item: { itemId: string; version: number } };
 
-          await app.inject({
+          const item2Res = await app.inject({
             method: 'POST',
             url: '/api/attention/items',
             headers: agentHeaders,
@@ -1445,7 +1456,8 @@ describe('M4 Task 7: Control Plane M4 API, opc CLI & Founder Console v1.0', () =
               idempotencyKey: 'http-attn-2',
             },
           });
-          await app.inject({
+          expect(item2Res.statusCode).toBe(201);
+          const p3ItemRes = await app.inject({
             method: 'POST',
             url: '/api/attention/items',
             headers: agentHeaders,
@@ -1459,7 +1471,8 @@ describe('M4 Task 7: Control Plane M4 API, opc CLI & Founder Console v1.0', () =
               idempotencyKey: 'http-attn-p3',
             },
           });
-          await app.inject({
+          expect(p3ItemRes.statusCode).toBe(201);
+          const p0ItemRes = await app.inject({
             method: 'POST',
             url: '/api/attention/items',
             headers: founderHeaders,
@@ -1474,6 +1487,7 @@ describe('M4 Task 7: Control Plane M4 API, opc CLI & Founder Console v1.0', () =
               idempotencyKey: 'http-attn-p0',
             },
           });
+          expect(p0ItemRes.statusCode).toBe(201);
 
           // Mark READ & ACKNOWLEDGED -> approval MUST remain PENDING!
           const readRes = await app.inject({
@@ -1712,7 +1726,12 @@ describe('M4 Task 7: Control Plane M4 API, opc CLI & Founder Console v1.0', () =
             { pool },
           );
           expect(cliBackupDb.exitCode, cliBackupDb.stderr).toBe(0);
-          expect(JSON.parse(cliBackupDb.stdout)).toMatchObject({ artifactCount: 1 });
+          const cliDbBkp = JSON.parse(cliBackupDb.stdout) as {
+            snapshotId: string;
+            artifactCount: number;
+            recoveryEpochAtBackup: number;
+          };
+          expect(cliDbBkp.artifactCount).toBe(1);
 
           // GC plan blocks backup-dependent artifact (STR-01)
           const cliGcDb = await runCli(
@@ -1726,6 +1745,275 @@ describe('M4 Task 7: Control Plane M4 API, opc CLI & Founder Console v1.0', () =
           expect(gcParsed.candidates.find((c) => c.artifactVersionId === regArt.result.artifactId)?.decision).toBe(
             'BLOCKED',
           );
+
+          // CLI opc dr drill & opc rearm (--expected-recovery-epoch + --reconciliation-inventory-ref) in HTTP mode
+          await stopCompany(bus, {
+            companyId: seeded.companyId,
+            actorPrincipalId: seeded.founderPrincipalId,
+            idempotencyKey: 'cli-dr-stop-http',
+            reason: 'Pre CLI HTTP DR drill',
+          });
+
+          const cliDrillHttp = await runCli(
+            [
+              'dr',
+              'drill',
+              '--backup-snapshot-id',
+              cliDbBkp.snapshotId,
+              '--external-anchor-epoch',
+              String(cliDbBkp.recoveryEpochAtBackup),
+              '--reconciliation-inventory-ref',
+              'dr:cli-http-inv',
+              '--approval-ref',
+              'appr:cli-dr-http',
+              '--idempotency-key',
+              'cli-drill-http',
+              '--server-url',
+              baseUrl,
+              '--token',
+              founderToken,
+            ],
+            { pool },
+          );
+          expect(cliDrillHttp.exitCode, cliDrillHttp.stderr).toBe(0);
+          const drillHttpParsed = JSON.parse(cliDrillHttp.stdout) as {
+            verdict: string;
+            stopEpochAfterDrill: number;
+            newRecoveryEpoch: number;
+          };
+          expect(drillHttpParsed.verdict).toBe('REARM_CANDIDATE');
+          expect(drillHttpParsed.newRecoveryEpoch).toBe(cliDbBkp.recoveryEpochAtBackup + 1);
+
+          const cliRearmHttpStale = await runCli(
+            [
+              'rearm',
+              '--expected-stop-epoch',
+              String(drillHttpParsed.stopEpochAfterDrill),
+              '--expected-recovery-epoch',
+              String(drillHttpParsed.newRecoveryEpoch - 1),
+              '--approval-ref',
+              'appr:cli-rearm-http',
+              '--reconciliation-inventory-ref',
+              'dr:cli-http-inv',
+              '--idempotency-key',
+              'cli-rearm-http-stale',
+              '--server-url',
+              baseUrl,
+              '--token',
+              founderToken,
+            ],
+            { pool },
+          );
+          expect(cliRearmHttpStale.exitCode).toBe(1);
+          expect(JSON.parse(cliRearmHttpStale.stderr)).toMatchObject({
+            error: { code: 'CONFLICT_CAS' },
+          });
+
+          const cliRearmHttpValid = await runCli(
+            [
+              'rearm',
+              '--expected-stop-epoch',
+              String(drillHttpParsed.stopEpochAfterDrill),
+              '--expected-recovery-epoch',
+              String(drillHttpParsed.newRecoveryEpoch),
+              '--approval-ref',
+              'appr:cli-rearm-http',
+              '--reconciliation-inventory-ref',
+              'dr:cli-http-inv',
+              '--reason',
+              'CLI HTTP recovery complete',
+              '--idempotency-key',
+              'cli-rearm-http-valid',
+              '--server-url',
+              baseUrl,
+              '--token',
+              founderToken,
+            ],
+            { pool },
+          );
+          expect(cliRearmHttpValid.exitCode, cliRearmHttpValid.stderr).toBe(0);
+          expect(JSON.parse(cliRearmHttpValid.stdout)).toMatchObject({
+            stopped: false,
+            recoveryEpoch: drillHttpParsed.newRecoveryEpoch + 1,
+            reconciliationInventoryRef: 'dr:cli-http-inv',
+          });
+
+          // CLI opc dr drill & opc rearm in direct-DB mode (both --no-fence-old-site KEEP_STOPPED and fenced REARM_CANDIDATE + CAS 409)
+          const cliPreStopBkpDb = await runCli(
+            [
+              'dr',
+              'backup',
+              '--artifact-dir',
+              storeDir,
+              '--idempotency-key',
+              'cli-bkp-prestop-db',
+              '--token',
+              founderToken,
+            ],
+            { pool },
+          );
+          expect(cliPreStopBkpDb.exitCode, cliPreStopBkpDb.stderr).toBe(0);
+          const preStopDbBkp = JSON.parse(cliPreStopBkpDb.stdout) as {
+            snapshotId: string;
+            recoveryEpochAtBackup: number;
+          };
+
+          await stopCompany(bus, {
+            companyId: seeded.companyId,
+            actorPrincipalId: seeded.founderPrincipalId,
+            idempotencyKey: 'cli-dr-stop-db',
+            reason: 'Pre CLI DB DR drill',
+          });
+
+          const cliDrillDbUnfenced = await runCli(
+            [
+              'dr',
+              'drill',
+              '--backup-snapshot-id',
+              preStopDbBkp.snapshotId,
+              '--external-anchor-epoch',
+              String(preStopDbBkp.recoveryEpochAtBackup),
+              '--reconciliation-inventory-ref',
+              'dr:cli-db-unfenced',
+              '--approval-ref',
+              'appr:cli-dr-db-unfence',
+              '--no-fence-old-site',
+              '--artifact-dir',
+              storeDir,
+              '--idempotency-key',
+              'cli-drill-db-unfence',
+              '--token',
+              founderToken,
+            ],
+            { pool },
+          );
+          expect(cliDrillDbUnfenced.exitCode, cliDrillDbUnfenced.stderr).toBe(0);
+          const unFencedParsed = JSON.parse(cliDrillDbUnfenced.stdout) as {
+            verdict: string;
+            newRecoveryEpoch: number;
+            guards: { oldSiteFenced: boolean };
+          };
+          expect(unFencedParsed).toMatchObject({
+            verdict: 'KEEP_STOPPED',
+            guards: { oldSiteFenced: false },
+          });
+
+          const cliDrillDbFenced = await runCli(
+            [
+              'dr',
+              'drill',
+              '--backup-snapshot-id',
+              preStopDbBkp.snapshotId,
+              '--external-anchor-epoch',
+              String(unFencedParsed.newRecoveryEpoch),
+              '--reconciliation-inventory-ref',
+              'dr:cli-db-inv',
+              '--approval-ref',
+              'appr:cli-dr-db-fence',
+              '--artifact-dir',
+              storeDir,
+              '--idempotency-key',
+              'cli-drill-db-fence',
+              '--token',
+              founderToken,
+            ],
+            { pool },
+          );
+          expect(cliDrillDbFenced.exitCode, cliDrillDbFenced.stderr).toBe(0);
+          const drillDbParsed = JSON.parse(cliDrillDbFenced.stdout) as {
+            verdict: string;
+            stopEpochAfterDrill: number;
+            newRecoveryEpoch: number;
+          };
+          expect(drillDbParsed.verdict).toBe('REARM_CANDIDATE');
+          expect(drillDbParsed.newRecoveryEpoch).toBe(unFencedParsed.newRecoveryEpoch + 1);
+
+          const cliRearmDbStale = await runCli(
+            [
+              'rearm',
+              '--expected-stop-epoch',
+              String(drillDbParsed.stopEpochAfterDrill),
+              '--expected-recovery-epoch',
+              String(drillDbParsed.newRecoveryEpoch - 1),
+              '--approval-ref',
+              'appr:cli-rearm-db',
+              '--reconciliation-inventory-ref',
+              'dr:cli-db-inv',
+              '--idempotency-key',
+              'cli-rearm-db-stale',
+              '--token',
+              founderToken,
+            ],
+            { pool },
+          );
+          expect(cliRearmDbStale.exitCode).toBe(1);
+          expect(JSON.parse(cliRearmDbStale.stderr)).toMatchObject({
+            error: { code: 'CONFLICT_CAS' },
+          });
+
+          const cliRearmDbValid = await runCli(
+            [
+              'rearm',
+              '--expected-stop-epoch',
+              String(drillDbParsed.stopEpochAfterDrill),
+              '--expected-recovery-epoch',
+              String(drillDbParsed.newRecoveryEpoch),
+              '--approval-ref',
+              'appr:cli-rearm-db',
+              '--reconciliation-inventory-ref',
+              'dr:cli-db-inv',
+              '--reason',
+              'CLI DB recovery complete',
+              '--idempotency-key',
+              'cli-rearm-db-valid',
+              '--token',
+              founderToken,
+            ],
+            { pool },
+          );
+          expect(cliRearmDbValid.exitCode, cliRearmDbValid.stderr).toBe(0);
+          expect(JSON.parse(cliRearmDbValid.stdout)).toMatchObject({
+            stopped: false,
+            recoveryEpoch: drillDbParsed.newRecoveryEpoch + 1,
+            reconciliationInventoryRef: 'dr:cli-db-inv',
+          });
+
+          // M4 CLI validation & auth error cases
+          const cliErrorCases: Array<{ args: string[]; expectedCode: string }> = [
+            { args: ['business', 'unknown', '--token', founderToken], expectedCode: 'VALIDATION_ERROR' },
+            { args: ['proactive', 'unknown', '--token', founderToken], expectedCode: 'VALIDATION_ERROR' },
+            { args: ['replay', 'unknown', '--token', founderToken], expectedCode: 'VALIDATION_ERROR' },
+            { args: ['dr', 'unknown', '--token', founderToken], expectedCode: 'VALIDATION_ERROR' },
+            {
+              args: ['proactive', 'scan', '--mission-id', 'not-a-uuid', '--token', founderToken],
+              expectedCode: 'VALIDATION_ERROR',
+            },
+            { args: ['dr', 'backup', '--token', founderToken], expectedCode: 'VALIDATION_ERROR' },
+            {
+              args: [
+                'dr',
+                'drill',
+                '--backup-snapshot-id',
+                preStopDbBkp.snapshotId,
+                '--external-anchor-epoch',
+                '1',
+                '--reconciliation-inventory-ref',
+                'inv:no-dir',
+                '--token',
+                founderToken,
+              ],
+              expectedCode: 'VALIDATION_ERROR',
+            },
+            {
+              args: ['business', 'projects', '--server-url', baseUrl, '--token', 'opc_tok_invalid'],
+              expectedCode: 'UNAUTHORIZED',
+            },
+          ];
+          for (const { args, expectedCode } of cliErrorCases) {
+            const errRes = await runCli(args, { pool });
+            expect(errRes.exitCode, `Expected CLI error for ${args.join(' ')}`).toBe(1);
+            expect(JSON.parse(errRes.stderr)).toMatchObject({ error: { code: expectedCode } });
+          }
 
           // --- D. Verify Founder Console v1.0 Build Contains All 10 Tabs & Title ---
           expect(existsSync(resolve(tempConsoleDistDir, 'index.html'))).toBe(true);
