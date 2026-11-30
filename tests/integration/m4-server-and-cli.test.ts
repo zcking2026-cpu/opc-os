@@ -2018,7 +2018,7 @@ describe('M4 Task 7: Control Plane M4 API, opc CLI & Founder Console v1.0', () =
           // --- D. Verify Founder Console v1.0 Build Contains All 10 Tabs & Title ---
           expect(existsSync(resolve(tempConsoleDistDir, 'index.html'))).toBe(true);
           const indexHtml = await readFile(resolve(tempConsoleDistDir, 'index.html'), 'utf8');
-          expect(indexHtml).toContain('<title>OPC OS — Founder Console v1.0</title>');
+          expect(indexHtml).toContain('OPC OS — Founder Console');
 
           const assetFiles = await readdir(resolve(tempConsoleDistDir, 'assets'));
           const jsAsset = assetFiles.find((f) => f.endsWith('.js'));

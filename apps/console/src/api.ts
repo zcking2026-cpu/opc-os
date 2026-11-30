@@ -2993,3 +2993,738 @@ export async function evaluateArtifactGcPlanApi(
     ...(signal !== undefined ? { signal } : {}),
   });
 }
+
+// ============================================================================
+// Phase 5 M5 API Types & Helpers (Maturity/SLO, Tech Debt/Retirement, Continuity)
+// ============================================================================
+
+export const COGNITIVE_HEALTH_DIMENSIONS_LIST = [
+  'knowledge_freshness',
+  'context_anchor_completeness',
+  'evidence_coverage',
+  'prediction_calibration',
+  'memory_conflict_rate',
+  'capability_drift',
+  'repetition_rate',
+  'goal_deviation',
+] as const;
+
+export type CognitiveHealthDimensionDto = (typeof COGNITIVE_HEALTH_DIMENSIONS_LIST)[number];
+export type OperationWindowStatusDto = 'DRAFT' | 'ACTIVE' | 'CLOSED' | 'ABORTED';
+export type CognitiveHealthStatusDto = 'HEALTHY' | 'DEGRADED' | 'UNHEALTHY' | 'UNKNOWN';
+export type RetrospectiveVerdictDto = 'ACCEPTED' | 'REJECTED' | 'DEFERRED';
+
+export interface OperationWindowObjectivesDto {
+  readonly minRequiredSamples: number;
+  readonly sloTargetSuccessBps: number;
+  readonly maxUnknownRateBps: number;
+  readonly maxP95Ms: number;
+  readonly maxRpoMs: number;
+  readonly maxRtoMs: number;
+}
+
+export interface OperationWindowDto {
+  readonly windowId: string;
+  readonly companyId: string;
+  readonly name: string;
+  readonly businessScope: string;
+  readonly windowDays: number;
+  readonly baselineRef: string;
+  readonly metricPolicyVersion: string;
+  readonly objectives: OperationWindowObjectivesDto;
+  readonly ownerPrincipalId: string;
+  readonly evaluatorPrincipalId: string;
+  readonly status: OperationWindowStatusDto;
+  readonly startedAtIso: string | null;
+  readonly endsAtIso: string | null;
+  readonly version: number;
+  readonly createdAtIso: string;
+  readonly updatedAtIso: string;
+}
+
+export interface CognitiveHealthDimensionResultDto {
+  readonly dimension: CognitiveHealthDimensionDto;
+  readonly sampleCount: number;
+  readonly scoreBps: number;
+  readonly status: CognitiveHealthStatusDto;
+}
+
+export interface SloSnapshotDto {
+  readonly snapshotId: string;
+  readonly companyId: string;
+  readonly windowId: string;
+  readonly windowDays: number;
+  readonly elapsedDays: number;
+  readonly cutoffAtIso: string;
+  readonly sampleCount: number;
+  readonly p50Ms: number;
+  readonly p95Ms: number;
+  readonly p99Ms: number;
+  readonly errorRateBps: string;
+  readonly unknownRateBps: string;
+  readonly errorBudgetRemainingBps: string;
+  readonly burnRateBps: string;
+  readonly unknownCount: number;
+  readonly measuredRpoMs: string;
+  readonly measuredRtoMs: string;
+  readonly coldStartCostMicroUsd: string;
+  readonly reuseCostMicroUsd: string;
+  readonly totalCostMicroUsd: string;
+  readonly humanMinutes: number;
+  readonly cognitiveHealth: Readonly<
+    Record<CognitiveHealthDimensionDto, CognitiveHealthDimensionResultDto>
+  >;
+  readonly unknownDimensions: readonly CognitiveHealthDimensionDto[];
+  readonly unhealthyDimensions: readonly CognitiveHealthDimensionDto[];
+  readonly degradedDimensions: readonly CognitiveHealthDimensionDto[];
+  readonly sloPassed: boolean;
+  readonly eligibleForMaturityPromotion: boolean;
+  readonly blockingReasons: readonly string[];
+  readonly snapshotDigest: string;
+  readonly recordedByPrincipalId: string;
+  readonly recordedAtIso: string;
+}
+
+export interface OperationalRetrospectiveDto {
+  readonly retrospectiveId: string;
+  readonly companyId: string;
+  readonly windowId: string;
+  readonly snapshotId: string;
+  readonly ownerPrincipalId: string;
+  readonly reviewerPrincipalId: string;
+  readonly verdict: RetrospectiveVerdictDto;
+  readonly findings: readonly string[];
+  readonly proposalRefs: readonly string[];
+  readonly evidenceRefs: readonly string[];
+  readonly notes: string;
+  readonly readOnlyAttribution: true;
+  readonly canMutateAuthority: false;
+  readonly recordedAtIso: string;
+}
+
+export type TechDebtStatusDto =
+  | 'OPEN'
+  | 'TRIAGED'
+  | 'MITIGATING'
+  | 'RESOLVED'
+  | 'ACCEPTED_RISK'
+  | 'WONT_FIX';
+
+export type AssetCriticalityDto = 'CRITICAL_GUARD' | 'STANDARD' | 'LOW';
+export type AssetRetirementDecisionDto = 'BLOCKED' | 'DRAINING' | 'RETIRED' | 'RESTORED_PRIOR';
+
+export interface TechDebtItemDto {
+  readonly techDebtId: string;
+  readonly companyId: string;
+  readonly assetRef: string;
+  readonly assetKind: string;
+  readonly criticality: AssetCriticalityDto;
+  readonly ownerPrincipalId: string;
+  readonly purpose: string;
+  readonly maintenanceCommitment: string;
+  readonly exitCriteria: string;
+  readonly upkeepCostMicroUsd: string;
+  readonly status: TechDebtStatusDto;
+  readonly version: number;
+  readonly createdAtIso: string;
+  readonly updatedAtIso: string;
+}
+
+export interface AssetInventoryHealthDto {
+  readonly companyId: string;
+  readonly generatedAtIso: string;
+  readonly capabilities: {
+    readonly totalIdentities: number;
+    readonly activeHeadCount: number;
+    readonly quarantinedHeadCount: number;
+    readonly activeVersionCount: number;
+    readonly canaryVersionCount: number;
+    readonly deprecatedVersionCount: number;
+    readonly quarantinedVersionCount: number;
+    readonly retiredVersionCount: number;
+  };
+  readonly products: {
+    readonly totalCount: number;
+    readonly activeCount: number;
+    readonly retiredCount: number;
+    readonly byState: Readonly<Record<string, number>>;
+  };
+  readonly memories: {
+    readonly totalIdentities: number;
+    readonly activeCount: number;
+    readonly promotedCount: number;
+    readonly revokedCount: number;
+    readonly staleCount: number;
+    readonly archivedCount: number;
+  };
+  readonly agents: {
+    readonly totalCount: number;
+    readonly activeCount: number;
+    readonly suspendedCount: number;
+    readonly quarantinedCount: number;
+    readonly retiredCount: number;
+  };
+  readonly techDebt: {
+    readonly totalCount: number;
+    readonly openCount: number;
+    readonly triagedCount: number;
+    readonly mitigatingCount: number;
+    readonly resolvedCount: number;
+    readonly acceptedRiskCount: number;
+    readonly wontFixCount: number;
+    readonly activeCount: number;
+    readonly criticalGuardActiveCount: number;
+    readonly totalActiveUpkeepCostMicroUsd: string;
+  };
+  readonly obligations: {
+    readonly openCommitmentsCount: number;
+    readonly openSupportCasesCount: number;
+    readonly totalOpenObligations: number;
+  };
+  readonly retirements: {
+    readonly totalCount: number;
+    readonly byDecision: Readonly<Record<AssetRetirementDecisionDto, number>>;
+  };
+}
+
+export interface AssetRetirementBlockersDto {
+  readonly activeConsumers: number;
+  readonly unresolvedEffects: number;
+  readonly openObligations: number;
+  readonly unreleasedResources: number;
+  readonly unsettledCosts: number;
+  readonly untransferredResponsibilities: number;
+  readonly unknownDependencies: number;
+}
+
+export interface AssetRetirementReadinessDto {
+  readonly assetRef: string;
+  readonly assetKind: string;
+  readonly requestedCriticality: AssetCriticalityDto;
+  readonly effectiveCriticality: AssetCriticalityDto;
+  readonly lineageClosureComplete: boolean;
+  readonly impactedRefs: readonly string[];
+  readonly impactedCount: number;
+  readonly impactClosureHash: string;
+  readonly blockers: AssetRetirementBlockersDto;
+  readonly decision: 'RETIRE_READY' | 'BLOCKED';
+  readonly blockingReasons: readonly string[];
+  readonly totalBlockers: number;
+}
+
+export interface AssetRetirementRecordDto {
+  readonly retirementId: string;
+  readonly companyId: string;
+  readonly assetRef: string;
+  readonly assetKind: string;
+  readonly criticality: AssetCriticalityDto;
+  readonly lineageComplete: boolean;
+  readonly impactedCount: number;
+  readonly impactClosureHash: string;
+  readonly blockers: AssetRetirementBlockersDto;
+  readonly replacementRef: string | null;
+  readonly decision: AssetRetirementDecisionDto;
+  readonly approverPrincipalId: string;
+  readonly reason: string;
+  readonly recordedAtIso: string;
+}
+
+export const DEGRADATION_TIERS_LIST = [
+  'FULL',
+  'CAPACITY_LIMITED',
+  'CORE_ONLY',
+  'READ_ONLY',
+  'SAFE_STOP',
+] as const;
+
+export type DegradationTierDto = (typeof DEGRADATION_TIERS_LIST)[number];
+export type ContinuityDrillKindDto =
+  | 'PROVIDER_DISCONNECT'
+  | 'RATE_LIMIT_429'
+  | 'QUOTA_EXHAUSTION'
+  | 'MCP_DISCONNECT'
+  | 'WORKER_DRAIN';
+export type FailoverModeDto = 'REBUILD' | 'NATIVE_RESUME';
+export type ContinuityFailureCauseDto =
+  | 'CAPABILITY_INSUFFICIENT'
+  | 'DATA_INSUFFICIENT'
+  | 'PROVIDER_OUTAGE'
+  | 'RATE_LIMIT_429'
+  | 'TOOL_FAILURE'
+  | 'POLICY_ERROR'
+  | 'LEDGER_OR_AUTHZ_FAILURE';
+export type ContinuityDrillVerdictDto = 'PASS' | 'FAIL' | 'UNKNOWN';
+
+export interface ContinuityPlanDto {
+  readonly planId: string;
+  readonly companyId: string;
+  readonly providerKey: string;
+  readonly primaryAccountId: string;
+  readonly fallbackTargets: readonly {
+    readonly targetKey: string;
+    readonly providerKey: string;
+    readonly accountId?: string | null;
+    readonly region?: string;
+    readonly maxLatencyMs?: number;
+    readonly failoverMode: FailoverModeDto;
+  }[];
+  readonly degradationTier: DegradationTierDto;
+  readonly max429BackoffMs: number;
+  readonly emergencyReserveSlots: number;
+  readonly agingThresholdSeconds: number;
+  readonly lastTestedAtIso: string | null;
+  readonly version: number;
+  readonly createdAtIso: string;
+  readonly updatedAtIso: string;
+}
+
+export interface DegradationStateLogDto {
+  readonly eventId: string;
+  readonly companyId: string;
+  readonly planId: string;
+  readonly previousTier: DegradationTierDto;
+  readonly nextTier: DegradationTierDto;
+  readonly triggerReason: string;
+  readonly actorPrincipalId: string;
+  readonly recordedAtIso: string;
+}
+
+export interface CurrentDegradationStateDto {
+  readonly companyId: string;
+  readonly companyStopped: boolean;
+  readonly overallTier: DegradationTierDto;
+  readonly planCount: number;
+  readonly safeStopPlanCount: number;
+  readonly plans: readonly ContinuityPlanDto[];
+  readonly recentEvents: readonly DegradationStateLogDto[];
+}
+
+export interface ContinuityDrillRecordDto {
+  readonly drillId: string;
+  readonly companyId: string;
+  readonly planId: string;
+  readonly drillKind: ContinuityDrillKindDto;
+  readonly failureCause: ContinuityFailureCauseDto;
+  readonly failoverMode: FailoverModeDto;
+  readonly degradationTier: DegradationTierDto;
+  readonly accountHopBlocked: boolean;
+  readonly unknownActionsPreserved: boolean;
+  readonly duplicateSendsPrevented: boolean;
+  readonly quotaCapsPreserved: boolean;
+  readonly reconciledBillingMicroUsd: string;
+  readonly verdict: ContinuityDrillVerdictDto;
+  readonly evidence: Readonly<Record<string, unknown>>;
+  readonly executedByPrincipalId: string;
+  readonly recordedAtIso: string;
+}
+
+export async function fetchOperationWindows(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly OperationWindowDto[]> {
+  const data = await requestJson<{ readonly windows: readonly OperationWindowDto[] }>(
+    '/api/maturity/windows',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.windows;
+}
+
+export async function registerOperationWindowApi(
+  token: string,
+  input: {
+    readonly name: string;
+    readonly businessScope: string;
+    readonly windowDays: number;
+    readonly baselineRef: string;
+    readonly metricPolicyVersion: string;
+    readonly objectives: OperationWindowObjectivesDto;
+    readonly ownerPrincipalId: string;
+    readonly evaluatorPrincipalId: string;
+    readonly startImmediately?: boolean;
+  },
+): Promise<OperationWindowDto> {
+  return await requestJson<OperationWindowDto>('/api/maturity/windows', token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function transitionOperationWindowApi(
+  token: string,
+  windowId: string,
+  input: {
+    readonly expectedVersion: number;
+    readonly nextStatus: OperationWindowStatusDto;
+    readonly reason?: string;
+  },
+): Promise<OperationWindowDto> {
+  return await requestJson<OperationWindowDto>(
+    `/api/maturity/windows/${encodeURIComponent(windowId)}/transition`,
+    token,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        ...input,
+        idempotencyKey: newIdempotencyKey(),
+      }),
+    },
+  );
+}
+
+export async function fetchSloSnapshots(
+  token: string,
+  windowId?: string,
+  signal?: AbortSignal,
+): Promise<readonly SloSnapshotDto[]> {
+  const qs =
+    windowId !== undefined && windowId.trim().length > 0
+      ? `?windowId=${encodeURIComponent(windowId.trim())}`
+      : '';
+  const data = await requestJson<{ readonly snapshots: readonly SloSnapshotDto[] }>(
+    `/api/maturity/snapshots${qs}`,
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.snapshots;
+}
+
+export async function captureSloSnapshotApi(
+  token: string,
+  windowId: string,
+  input: {
+    readonly cutoffAt?: string;
+    readonly allHardGatesPassed?: boolean;
+    readonly extraHumanMinutes?: number;
+  },
+): Promise<SloSnapshotDto> {
+  return await requestJson<SloSnapshotDto>(
+    `/api/maturity/windows/${encodeURIComponent(windowId)}/snapshots`,
+    token,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        ...input,
+        idempotencyKey: newIdempotencyKey(),
+      }),
+    },
+  );
+}
+
+export async function fetchRetrospectives(
+  token: string,
+  windowId?: string,
+  signal?: AbortSignal,
+): Promise<readonly OperationalRetrospectiveDto[]> {
+  const qs =
+    windowId !== undefined && windowId.trim().length > 0
+      ? `?windowId=${encodeURIComponent(windowId.trim())}`
+      : '';
+  const data = await requestJson<{
+    readonly retrospectives: readonly OperationalRetrospectiveDto[];
+  }>(`/api/maturity/retrospectives${qs}`, token, {
+    method: 'GET',
+    ...(signal !== undefined ? { signal } : {}),
+  });
+  return data.retrospectives;
+}
+
+export async function recordRetrospectiveApi(
+  token: string,
+  windowId: string,
+  input: {
+    readonly snapshotId: string;
+    readonly verdict: RetrospectiveVerdictDto;
+    readonly findings: readonly string[];
+    readonly proposalRefs: readonly string[];
+    readonly evidenceRefs: readonly string[];
+    readonly notes?: string;
+  },
+): Promise<OperationalRetrospectiveDto> {
+  return await requestJson<OperationalRetrospectiveDto>(
+    `/api/maturity/windows/${encodeURIComponent(windowId)}/retrospectives`,
+    token,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        ...input,
+        idempotencyKey: newIdempotencyKey(),
+      }),
+    },
+  );
+}
+
+export async function fetchTechDebtItems(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly TechDebtItemDto[]> {
+  const data = await requestJson<{ readonly items: readonly TechDebtItemDto[] }>(
+    '/api/debt/items',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.items;
+}
+
+export async function registerTechDebtItemApi(
+  token: string,
+  input: {
+    readonly assetRef: string;
+    readonly assetKind: string;
+    readonly criticality: AssetCriticalityDto;
+    readonly ownerPrincipalId: string;
+    readonly purpose: string;
+    readonly maintenanceCommitment: string;
+    readonly exitCriteria: string;
+    readonly upkeepCostMicroUsd: string;
+  },
+): Promise<TechDebtItemDto> {
+  return await requestJson<TechDebtItemDto>('/api/debt/items', token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function transitionTechDebtItemApi(
+  token: string,
+  techDebtId: string,
+  input: {
+    readonly expectedVersion: number;
+    readonly nextStatus: TechDebtStatusDto;
+    readonly upkeepCostMicroUsd?: string;
+    readonly reason?: string;
+  },
+): Promise<TechDebtItemDto> {
+  return await requestJson<TechDebtItemDto>(
+    `/api/debt/items/${encodeURIComponent(techDebtId)}/transition`,
+    token,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        ...input,
+        idempotencyKey: newIdempotencyKey(),
+      }),
+    },
+  );
+}
+
+export async function fetchAssetInventoryHealth(
+  token: string,
+  signal?: AbortSignal,
+): Promise<AssetInventoryHealthDto> {
+  return await requestJson<AssetInventoryHealthDto>('/api/debt/inventory', token, {
+    method: 'GET',
+    ...(signal !== undefined ? { signal } : {}),
+  });
+}
+
+export async function evaluateAssetRetirementApi(
+  token: string,
+  input: {
+    readonly assetRef: string;
+    readonly assetKind: string;
+    readonly criticality: AssetCriticalityDto;
+    readonly explicitCriticalOverrideApproval?: boolean;
+    readonly criticalOverrideReason?: string | null;
+    readonly unknownDependenciesCount?: number;
+  },
+  signal?: AbortSignal,
+): Promise<AssetRetirementReadinessDto> {
+  return await requestJson<AssetRetirementReadinessDto>('/api/debt/retirements/evaluate', token, {
+    method: 'POST',
+    body: JSON.stringify(input),
+    ...(signal !== undefined ? { signal } : {}),
+  });
+}
+
+export async function executeAssetRetirementApi(
+  token: string,
+  input: {
+    readonly assetRef: string;
+    readonly assetKind: string;
+    readonly criticality: AssetCriticalityDto;
+    readonly replacementRef?: string | null;
+    readonly reason: string;
+    readonly explicitCriticalOverrideApproval?: boolean;
+    readonly criticalOverrideReason?: string | null;
+    readonly unknownDependenciesCount?: number;
+  },
+): Promise<AssetRetirementRecordDto> {
+  return await requestJson<AssetRetirementRecordDto>('/api/debt/retirements/execute', token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function restorePriorAssetVersionApi(
+  token: string,
+  input: {
+    readonly assetRef: string;
+    readonly assetKind: string;
+    readonly priorRef: string;
+    readonly approvedReplacementReleaseRef: string | null;
+    readonly reason: string;
+    readonly criticality?: AssetCriticalityDto;
+  },
+): Promise<AssetRetirementRecordDto> {
+  return await requestJson<AssetRetirementRecordDto>('/api/debt/retirements/restore', token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function fetchAssetRetirements(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly AssetRetirementRecordDto[]> {
+  const data = await requestJson<{ readonly retirements: readonly AssetRetirementRecordDto[] }>(
+    '/api/debt/retirements',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.retirements;
+}
+
+export async function fetchContinuityPlans(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly ContinuityPlanDto[]> {
+  const data = await requestJson<{ readonly plans: readonly ContinuityPlanDto[] }>(
+    '/api/continuity/plans',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.plans;
+}
+
+export async function registerContinuityPlanApi(
+  token: string,
+  input: {
+    readonly providerKey: string;
+    readonly primaryAccountId: string;
+    readonly max429BackoffMs: number;
+    readonly emergencyReserveSlots: number;
+    readonly agingThresholdSeconds: number;
+    readonly degradationTier?: DegradationTierDto;
+  },
+): Promise<ContinuityPlanDto> {
+  return await requestJson<ContinuityPlanDto>('/api/continuity/plans', token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      fallbackTargets: [],
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function transitionDegradationTierApi(
+  token: string,
+  planId: string,
+  input: {
+    readonly expectedVersion: number;
+    readonly nextTier: DegradationTierDto;
+    readonly triggerReason: string;
+    readonly failureCause?: ContinuityFailureCauseDto;
+  },
+): Promise<unknown> {
+  return await requestJson(
+    `/api/continuity/plans/${encodeURIComponent(planId)}/degradation`,
+    token,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        ...input,
+        idempotencyKey: newIdempotencyKey(),
+      }),
+    },
+  );
+}
+
+export async function executeContinuityDrillApi(
+  token: string,
+  planId: string,
+  input: {
+    readonly drillKind: ContinuityDrillKindDto;
+    readonly failureCause: ContinuityFailureCauseDto;
+    readonly requestedFailoverMode: FailoverModeDto;
+    readonly accountSwitchAttempted: boolean;
+    readonly retryUnknownAttempted?: boolean;
+    readonly sourceCounters: {
+      readonly stepSeq: number;
+      readonly attemptSeq: number;
+      readonly budgetLedgerSeq: number;
+    };
+    readonly targetCounters: {
+      readonly stepSeq: number;
+      readonly attemptSeq: number;
+      readonly budgetLedgerSeq: number;
+    };
+    readonly sourceLeaseRef: string;
+    readonly targetLeaseRef: string;
+    readonly sourceManifestRef: string;
+    readonly targetManifestRef: string;
+    readonly backoffMs?: number;
+    readonly applyDegradationTier?: boolean;
+  },
+): Promise<unknown> {
+  return await requestJson(`/api/continuity/plans/${encodeURIComponent(planId)}/drills`, token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function fetchContinuityDrills(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly ContinuityDrillRecordDto[]> {
+  const data = await requestJson<{ readonly drills: readonly ContinuityDrillRecordDto[] }>(
+    '/api/continuity/drills',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.drills;
+}
+
+export async function fetchDegradationState(
+  token: string,
+  signal?: AbortSignal,
+): Promise<CurrentDegradationStateDto> {
+  return await requestJson<CurrentDegradationStateDto>('/api/continuity/degradation', token, {
+    method: 'GET',
+    ...(signal !== undefined ? { signal } : {}),
+  });
+}
