@@ -1351,7 +1351,7 @@ export interface RearmCompanyResult {
   readonly stopEpoch: number;
   readonly recoveryEpoch: number;
   readonly approvalRef: string;
-  readonly reconciliationInventoryRef?: string | null;
+  readonly reconciliationInventoryRef?: string | null | undefined;
   readonly reason: string | null;
 }
 
@@ -1447,7 +1447,7 @@ export async function rearmCompany(
         stopEpoch,
         recoveryEpoch,
         approvalRef,
-        reconciliationInventoryRef,
+        ...(reconciliationInventoryRef !== null ? { reconciliationInventoryRef } : {}),
         reason,
       };
 

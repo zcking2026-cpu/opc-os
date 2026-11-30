@@ -1,10 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   DR_RECONCILIATION_FEEDS,
+  MAX_ARTIFACT_GC_REF_SCAN,
   REPLAY_MODES,
   evaluateArtifactGcCandidate,
   evaluateBreakpointSafety,
   evaluateRecoveryReadiness,
+  hasActiveGrant,
   verifyReplayTraceSequence,
   type BreakpointPoint,
   type DrFeedReconciliationStatus,
@@ -53,6 +55,7 @@ const STRICT_ISO_WITH_TZ_PATTERN =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 const REPLAY_OR_SIMULATION_EVIDENCE_REGEX = /^\s*(replay|simulation):/i;
 const PG_INT4_MAX = 2_147_483_647;
+const ARTIFACT_GC_REF_SCAN_LIMIT = MAX_ARTIFACT_GC_REF_SCAN + 1;
 const EXTERNAL_DR_PRODUCER_SENTINEL = principalId('00000000-0000-0000-0000-000000000000');
 
 const REPLAY_MODE_SET: ReadonlySet<string> = new Set(REPLAY_MODES);
@@ -468,6 +471,7 @@ async function executeWithDeniedAudit<TResult>(
 }
 
 type ReplayRecoveryTenantTable =
+  | 'opc.principal'
   | 'opc.memory_identity'
   | 'opc.checkpoint'
   | 'opc.backup_snapshot'
@@ -762,6 +766,13 @@ export async function runOfflineReplayDebug(
             id,
             requireExists: true,
           }));
+          if (targetPrincipalFilter !== null) {
+            refs.push({
+              table: 'opc.principal',
+              id: targetPrincipalFilter,
+              requireExists: false,
+            });
+          }
           if (breakpointConfig?.checkpointId !== null && breakpointConfig?.checkpointId !== undefined) {
             refs.push({
               table: 'opc.checkpoint',
@@ -769,22 +780,7 @@ export async function runOfflineReplayDebug(
               requireExists: false,
             });
           }
-          const nested = await collectNestedCompanyContext(tx.client, tx.companyId, refs);
-          if (
-            targetPrincipalFilter !== null &&
-            targetPrincipalFilter !== tx.actor.principalId
-          ) {
-            return {
-              resource: {
-                companyId: tx.companyId,
-                ...(nested.resource?.nestedCompanyIds !== undefined
-                  ? { nestedCompanyIds: nested.resource.nestedCompanyIds }
-                  : {}),
-                receiptOwnerPrincipalId: targetPrincipalFilter,
-              },
-            };
-          }
-          return nested;
+          return await collectNestedCompanyContext(tx.client, tx.companyId, refs);
         },
         handler: async (tx) => {
           if (!ALLOWED_OFFLINE_REPLAY_MODES.has(requestedMode)) {
@@ -802,6 +798,34 @@ export async function runOfflineReplayDebug(
           }
 
           const safeMode = requestedMode as 'INSPECT' | 'OFFLINE_REPLAY';
+          const canReadAll = hasActiveGrant(tx.actor.grants, 'audit.read_all', tx.nowMs);
+          if (
+            !canReadAll &&
+            targetPrincipalFilter !== null &&
+            targetPrincipalFilter !== tx.actor.principalId
+          ) {
+            const denyReason = `Principal ${tx.actor.principalId} lacks active audit.read_all grant to replay receipts for ${targetPrincipalFilter}`;
+            setDeniedAudit({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'QueryAuthorizedView',
+              targetType: 'replay_debug',
+              targetId: tx.companyId,
+              reason: denyReason,
+              metadata: {
+                mode: safeMode,
+                targetPrincipalId: targetPrincipalFilter,
+              },
+            });
+            throw new OpcError('FORBIDDEN', denyReason, {
+              targetPrincipalId: targetPrincipalFilter,
+            });
+          }
+
+          // Unprivileged actors without active audit.read_all may inspect only their own receipts.
+          const effectivePrincipalFilter = canReadAll
+            ? targetPrincipalFilter
+            : tx.actor.principalId;
 
           // Load recorded command receipts deterministically within [fromIso, eventCutoffIso].
           const receiptRes = await tx.client.query<RawCommandReceiptRow>(
@@ -819,7 +843,7 @@ export async function runOfflineReplayDebug(
               tx.companyId,
               fromParsed?.iso ?? null,
               cutoffParsed?.iso ?? null,
-              targetPrincipalFilter,
+              effectivePrincipalFilter,
               operationsFilter,
               limit,
             ],
@@ -863,33 +887,73 @@ export async function runOfflineReplayDebug(
               readonly stale: boolean | null;
               readonly tombstone_present: boolean;
             }>(
-              `SELECT
+              `WITH RECURSIVE lineage_ancestors(ref, visited, depth) AS (
+                 SELECT ('memory:' || $5::uuid::text)::text, ARRAY[('memory:' || $5::uuid::text)::text], 0
+                 UNION ALL
+                 SELECT e.target_ref, la.visited || e.target_ref, la.depth + 1
+                 FROM lineage_ancestors la
+                 JOIN opc.asset_lineage_edge e
+                   ON e.company_id = $1::uuid
+                  AND e.source_ref = la.ref
+                  AND e.relation IN ('DERIVED_FROM', 'USES', 'TRAINS_ON')
+                 WHERE la.depth < 64
+                   AND NOT (e.target_ref = ANY(la.visited))
+               )
+               SELECT
                  mi.company_id,
-                 ${buildMemoryAclSql('mi', '$1', '$2', '$3', '$4')} AS acl_allowed,
+                 ${buildMemoryAclSql('mi', '$1::uuid', '$2::uuid', '$3', '$4')} AS acl_allowed,
                  mh.latest_status,
                  mh.revocation_epoch,
                  mh.stale,
-                 EXISTS (
-                   SELECT 1
-                   FROM opc.memory_revocation r
-                   WHERE r.company_id = $1
-                     AND (
-                       r.memory_id = mi.id
-                       OR r.impacted_refs_json ? ('memory:' || mi.id::text)
-                       OR EXISTS (
-                         SELECT 1
-                         FROM opc.memory_revision mr
-                         WHERE mr.company_id = mi.company_id
-                           AND mr.memory_id = mi.id
-                           AND mr.source_ref = r.source_ref
+                 (
+                   EXISTS (
+                     SELECT 1
+                     FROM opc.memory_revocation r
+                     WHERE r.company_id = $1::uuid
+                       AND (
+                         r.memory_id = mi.id
+                         OR r.impacted_refs_json ? ('memory:' || mi.id::text)
+                         OR EXISTS (
+                           SELECT 1
+                           FROM opc.memory_revision mr
+                           WHERE mr.company_id = mi.company_id
+                             AND mr.memory_id = mi.id
+                             AND mr.source_ref = r.source_ref
+                         )
                        )
+                   )
+                   OR EXISTS (
+                     SELECT 1
+                     FROM lineage_ancestors la
+                     WHERE EXISTS (
+                       SELECT 1
+                       FROM opc.memory_revocation r
+                       WHERE r.company_id = $1::uuid
+                         AND (
+                           r.target_ref = la.ref
+                           OR (r.memory_id IS NOT NULL AND ('memory:' || r.memory_id::text) = la.ref)
+                           OR (r.source_ref IS NOT NULL AND (r.source_ref = la.ref OR ('source:' || r.source_ref) = la.ref))
+                           OR r.impacted_refs_json ? la.ref
+                         )
                      )
+                     OR EXISTS (
+                       SELECT 1
+                       FROM opc.memory_head mh2
+                       WHERE mh2.company_id = $1::uuid
+                         AND ('memory:' || mh2.memory_id::text) = la.ref
+                         AND (
+                           mh2.revocation_epoch > 0
+                           OR mh2.stale = true
+                           OR mh2.latest_status IN ('INVALIDATED', 'DELETED')
+                         )
+                     )
+                   )
                  ) AS tombstone_present
                FROM opc.memory_identity mi
                LEFT JOIN opc.memory_head mh
                  ON mh.company_id = mi.company_id
                 AND mh.memory_id = mi.id
-               WHERE mi.id = $5`,
+               WHERE mi.id = $5::uuid`,
               [tx.companyId, tx.actor.principalId, tx.actor.orgId, tx.nowIso, memId],
             );
 
@@ -929,17 +993,57 @@ export async function runOfflineReplayDebug(
               readonly linked_count: string;
               readonly unauthorized_or_revoked_linked: string;
             }>(
-              `SELECT
-                 EXISTS (
-                   SELECT 1
-                   FROM opc.memory_revocation r
-                   WHERE r.company_id = $1
-                     AND (
-                       r.source_ref IN ($2, $3)
-                       OR r.target_ref IN ($2, $3)
-                       OR r.impacted_refs_json ? $2
-                       OR r.impacted_refs_json ? $3
+              `WITH RECURSIVE src_ancestors(ref, visited, depth) AS (
+                 SELECT unnest(ARRAY[$2::text, $3::text]), ARRAY[$2::text, $3::text], 0
+                 UNION ALL
+                 SELECT e.target_ref, sa.visited || e.target_ref, sa.depth + 1
+                 FROM src_ancestors sa
+                 JOIN opc.asset_lineage_edge e
+                   ON e.company_id = $1
+                  AND e.source_ref = sa.ref
+                  AND e.relation IN ('DERIVED_FROM', 'USES', 'TRAINS_ON')
+                 WHERE sa.depth < 64
+                   AND NOT (e.target_ref = ANY(sa.visited))
+               )
+               SELECT
+                 (
+                   EXISTS (
+                     SELECT 1
+                     FROM opc.memory_revocation r
+                     WHERE r.company_id = $1
+                       AND (
+                         r.source_ref IN ($2, $3)
+                         OR r.target_ref IN ($2, $3)
+                         OR r.impacted_refs_json ? $2
+                         OR r.impacted_refs_json ? $3
+                       )
+                   )
+                   OR EXISTS (
+                     SELECT 1
+                     FROM src_ancestors sa
+                     WHERE EXISTS (
+                       SELECT 1
+                       FROM opc.memory_revocation r
+                       WHERE r.company_id = $1
+                         AND (
+                           r.target_ref = sa.ref
+                           OR (r.memory_id IS NOT NULL AND ('memory:' || r.memory_id::text) = sa.ref)
+                           OR (r.source_ref IS NOT NULL AND (r.source_ref = sa.ref OR ('source:' || r.source_ref) = sa.ref))
+                           OR r.impacted_refs_json ? sa.ref
+                         )
                      )
+                     OR EXISTS (
+                       SELECT 1
+                       FROM opc.memory_head mh2
+                       WHERE mh2.company_id = $1
+                         AND ('memory:' || mh2.memory_id::text) = sa.ref
+                         AND (
+                           mh2.revocation_epoch > 0
+                           OR mh2.stale = true
+                           OR mh2.latest_status IN ('INVALIDATED', 'DELETED')
+                         )
+                     )
+                   )
                  ) AS tombstone_present,
                  (
                    SELECT COUNT(DISTINCT mr.memory_id)::text
@@ -1042,11 +1146,11 @@ export async function runOfflineReplayDebug(
               readonly unknown_cnt: string;
             }>(
               `SELECT
-                 COUNT(*) FILTER (WHERE status = 'HANDOFF_MARKED')::text AS handoff_cnt,
+                 COUNT(*) FILTER (WHERE status IN ('HANDOFF_MARKED', 'ACKNOWLEDGED'))::text AS handoff_cnt,
                  COUNT(*) FILTER (WHERE status = 'UNKNOWN')::text AS unknown_cnt
                FROM opc.dispatch_attempt
                WHERE company_id = $1
-                 AND status IN ('HANDOFF_MARKED', 'UNKNOWN')`,
+                 AND status IN ('HANDOFF_MARKED', 'ACKNOWLEDGED', 'UNKNOWN')`,
               [tx.companyId],
             );
             const handoffDispatchCount = Number.parseInt(
@@ -2074,10 +2178,13 @@ export async function executeDisasterRecoveryDrill(
   );
   const approvalRef =
     input.approvalRef !== undefined ? assertNonEmptyText(input.approvalRef, 'approvalRef') : null;
-  const approvedFlag = input.approved ?? input.guards?.approved ?? true;
-  if (typeof approvedFlag !== 'boolean') {
+  if (input.approved !== undefined && typeof input.approved !== 'boolean') {
     throw new OpcError('VALIDATION_ERROR', 'approved must be a boolean');
   }
+  if (input.guards?.approved !== undefined && typeof input.guards.approved !== 'boolean') {
+    throw new OpcError('VALIDATION_ERROR', 'guards.approved must be a boolean');
+  }
+  const approvedFlag = (input.approved ?? true) && (input.guards?.approved ?? true);
   const fenceOldSite = input.fenceOldSite !== false;
 
   const normalizedFeedOverrides: Partial<Record<DrReconciliationFeed, ReconciledFeedCutInput>> = {};
@@ -2298,7 +2405,13 @@ export async function executeDisasterRecoveryDrill(
             revokedAgentTokenCount = tokRevRes.rows.length;
           }
 
-          // 2. Backup manifest & object integrity verification.
+          const backupFeedCuts = extractFeedCutsFromSnapshotJson(backupRow.feed_cuts_json);
+          const expectedBackupArtifactCount = parseSafeIntColumn(
+            backupRow.artifact_count,
+            'backup_snapshot.artifact_count',
+          );
+
+          // 2. Backup manifest & object integrity verification + manifest-to-DB parity.
           const objectVerificationErrors: string[] = [];
           let parsedManifest: BackupManifestDocument | null = null;
           try {
@@ -2313,6 +2426,25 @@ export async function executeDisasterRecoveryDrill(
               rawParsed['companyId'] === tx.companyId
             ) {
               parsedManifest = rawParsed as unknown as BackupManifestDocument;
+              if (rawParsed['recoveryEpochAtBackup'] !== backupRecoveryEpoch) {
+                objectVerificationErrors.push(
+                  `manifest_recovery_epoch_mismatch(${String(rawParsed['recoveryEpochAtBackup'])}!=${backupRecoveryEpoch})`,
+                );
+              }
+              if (
+                !isPlainRecord(rawParsed['feedCuts']) ||
+                sha256Canonical(rawParsed['feedCuts']) !== sha256Canonical(backupFeedCuts)
+              ) {
+                objectVerificationErrors.push('manifest_feed_cuts_mismatch');
+              }
+              if (
+                !Array.isArray(rawParsed['artifactVersions']) ||
+                rawParsed['artifactVersions'].length !== expectedBackupArtifactCount
+              ) {
+                objectVerificationErrors.push(
+                  `manifest_artifact_count_mismatch(${Array.isArray(rawParsed['artifactVersions']) ? rawParsed['artifactVersions'].length : 'invalid'}!=${expectedBackupArtifactCount})`,
+                );
+              }
             } else {
               objectVerificationErrors.push('manifest_identity_mismatch');
             }
@@ -2332,8 +2464,10 @@ export async function executeDisasterRecoveryDrill(
           );
           let verifiedArtifactCount = 0;
           const seenVerifiedIds = new Set<string>();
+          const liveArtifactById = new Map<string, RawArtifactVersionRow>();
           for (const art of liveArtifactsRes.rows) {
             seenVerifiedIds.add(art.id);
+            liveArtifactById.set(art.id, art);
             try {
               await artifactStore.readVerified(art.storage_ref, art.content_hash);
               verifiedArtifactCount += 1;
@@ -2347,7 +2481,11 @@ export async function executeDisasterRecoveryDrill(
           }
           if (parsedManifest !== null && Array.isArray(parsedManifest.artifactVersions)) {
             for (const mArt of parsedManifest.artifactVersions) {
-              if (!seenVerifiedIds.has(mArt.artifactVersionId)) {
+              const dbArt = liveArtifactById.get(mArt.artifactVersionId);
+              if (dbArt === undefined) {
+                objectVerificationErrors.push(
+                  `manifest_artifact_missing_in_db(${mArt.artifactVersionId})`,
+                );
                 try {
                   await artifactStore.readVerified(mArt.storageRef, mArt.contentHash);
                 } catch (error) {
@@ -2357,6 +2495,13 @@ export async function executeDisasterRecoveryDrill(
                       : `manifest_artifact(${mArt.artifactVersionId}):verification_failed`,
                   );
                 }
+              } else if (
+                dbArt.content_hash !== mArt.contentHash ||
+                dbArt.storage_ref !== mArt.storageRef
+              ) {
+                objectVerificationErrors.push(
+                  `manifest_artifact_metadata_mismatch(${mArt.artifactVersionId})`,
+                );
               }
             }
           }
@@ -2400,7 +2545,6 @@ export async function executeDisasterRecoveryDrill(
                          FROM opc.memory_revision mr
                          WHERE mr.company_id = mh.company_id
                            AND mr.memory_id = mh.memory_id
-                           AND mr.version = mh.current_version
                            AND mr.source_ref = r.source_ref
                        )
                      )
@@ -2416,7 +2560,6 @@ export async function executeDisasterRecoveryDrill(
             (input.guards?.currentPolicyVerified ?? true);
 
           // 4. Recompute live 6-feed cuts & reconcile against backup cuts + acknowledged post-backup cuts.
-          const backupFeedCuts = extractFeedCutsFromSnapshotJson(backupRow.feed_cuts_json);
           let baselineReceiptIds: Set<string> | undefined;
           if (
             isPlainRecord(backupRow.feed_cuts_json) &&
@@ -2451,12 +2594,37 @@ export async function executeDisasterRecoveryDrill(
                   ? liveCutResult.unresolvedUnknownTicketCount
                   : 0);
 
+            const backupShaValid = SHA256_HEX_REGEX.test(backupCut.sha256);
+            const comparableLiveSha =
+              feed === 'approval_idempotency'
+                ? liveCutResult.baselineComparableApprovalIdempotencySha256
+                : liveCut.sha256;
+            const feedMatchesBackup = backupShaValid && comparableLiveSha === backupCut.sha256;
+
             let reconciled: boolean;
             let note: string | undefined = override?.note;
 
-            if (override !== undefined) {
+            if (!backupShaValid) {
+              reconciled = false;
+              note =
+                note ?? `backup snapshot feed cut sha256 for ${feed} is missing or malformed`;
+            } else if (override !== undefined) {
               if (!override.reconciled) {
                 reconciled = false;
+              } else if (!feedMatchesBackup) {
+                if (override.sha256 === undefined) {
+                  reconciled = false;
+                  note =
+                    note ??
+                    `feed ${feed} drifted from backup; acknowledged live cut sha256 is required`;
+                } else if (override.sha256 !== liveCut.sha256) {
+                  reconciled = false;
+                  note =
+                    note ??
+                    `acknowledged sha256 (${override.sha256}) does not match live feed cut (${liveCut.sha256})`;
+                } else {
+                  reconciled = true;
+                }
               } else if (override.sha256 !== undefined && override.sha256 !== liveCut.sha256) {
                 reconciled = false;
                 note =
@@ -2465,12 +2633,8 @@ export async function executeDisasterRecoveryDrill(
               } else {
                 reconciled = true;
               }
-            } else if (feed === 'approval_idempotency') {
-              reconciled =
-                backupCut.sha256.length > 0 &&
-                liveCutResult.baselineComparableApprovalIdempotencySha256 === backupCut.sha256;
             } else {
-              reconciled = backupCut.sha256.length > 0 && liveCut.sha256 === backupCut.sha256;
+              reconciled = feedMatchesBackup;
             }
 
             if (!reconciled) {
@@ -2647,6 +2811,10 @@ export async function executeDisasterRecoveryDrill(
                   blockingReasons: view.blockingReasons,
                   revokedLeaseCount,
                   revokedAgentTokenCount,
+                  verifiedArtifactCount,
+                  objectVerificationErrors,
+                  missingRevocationTombstoneIds,
+                  approvalRef,
                   reconciliationInventoryRef,
                 },
               },
@@ -2732,66 +2900,101 @@ export async function evaluateArtifactGcPlan(
         [tx.companyId, limit],
       );
 
-      // Scan live reference tables for the tenant.
+      // Scan live reference tables for the tenant (bounded to ARTIFACT_GC_REF_SCAN_LIMIT = 4097).
       const stepResultRefs = (
         await tx.client.query<{ readonly artifact_id: string }>(
           `SELECT artifact_id
            FROM opc.step_result
-           WHERE company_id = $1 AND artifact_id IS NOT NULL`,
-          [tx.companyId],
+           WHERE company_id = $1 AND artifact_id IS NOT NULL
+           ORDER BY id ASC
+           LIMIT $2`,
+          [tx.companyId, ARTIFACT_GC_REF_SCAN_LIMIT],
         )
       ).rows;
       const checkpointRefs = (
         await tx.client.query<{ readonly artifact_id: string }>(
           `SELECT artifact_id
            FROM opc.checkpoint
-           WHERE company_id = $1 AND artifact_id IS NOT NULL`,
-          [tx.companyId],
+           WHERE company_id = $1 AND artifact_id IS NOT NULL
+           ORDER BY id ASC
+           LIMIT $2`,
+          [tx.companyId, ARTIFACT_GC_REF_SCAN_LIMIT],
         )
       ).rows;
       const productVerRefs = (
         await tx.client.query<{ readonly artifact_version_id: string }>(
           `SELECT artifact_version_id
            FROM opc.product_version
-           WHERE company_id = $1 AND artifact_version_id IS NOT NULL`,
-          [tx.companyId],
+           WHERE company_id = $1 AND artifact_version_id IS NOT NULL
+           ORDER BY product_id ASC, version ASC
+           LIMIT $2`,
+          [tx.companyId, ARTIFACT_GC_REF_SCAN_LIMIT],
         )
       ).rows;
       const fulfillmentRefs = (
         await tx.client.query<{ readonly artifact_version_id: string }>(
           `SELECT artifact_version_id
            FROM opc.fulfillment
-           WHERE company_id = $1 AND artifact_version_id IS NOT NULL`,
-          [tx.companyId],
+           WHERE company_id = $1 AND artifact_version_id IS NOT NULL
+           ORDER BY id ASC
+           LIMIT $2`,
+          [tx.companyId, ARTIFACT_GC_REF_SCAN_LIMIT],
         )
       ).rows;
       const capVerRefs = (
         await tx.client.query<{ readonly artifact_ref: string }>(
           `SELECT artifact_ref
            FROM opc.capability_version
-           WHERE company_id = $1 AND artifact_ref IS NOT NULL`,
-          [tx.companyId],
+           WHERE company_id = $1 AND artifact_ref IS NOT NULL
+           ORDER BY id ASC
+           LIMIT $2`,
+          [tx.companyId, ARTIFACT_GC_REF_SCAN_LIMIT],
         )
       ).rows;
       const proposalRefs = (
         await tx.client.query<{ readonly rd_artifact_ref: string }>(
           `SELECT rd_artifact_ref
            FROM opc.change_proposal
-           WHERE company_id = $1 AND rd_artifact_ref IS NOT NULL`,
-          [tx.companyId],
+           WHERE company_id = $1 AND rd_artifact_ref IS NOT NULL
+           ORDER BY id ASC
+           LIMIT $2`,
+          [tx.companyId, ARTIFACT_GC_REF_SCAN_LIMIT],
+        )
+      ).rows;
+      const memoryRevRefs = (
+        await tx.client.query<{ readonly content_ref: string }>(
+          `SELECT content_ref
+           FROM opc.memory_revision
+           WHERE company_id = $1 AND content_ref IS NOT NULL
+           ORDER BY id ASC
+           LIMIT $2`,
+          [tx.companyId, ARTIFACT_GC_REF_SCAN_LIMIT],
+        )
+      ).rows;
+      const evalRecordRefs = (
+        await tx.client.query<{ readonly evidence_ref: string }>(
+          `SELECT evidence_ref
+           FROM opc.evaluation_record
+           WHERE company_id = $1 AND evidence_ref IS NOT NULL
+           ORDER BY id ASC
+           LIMIT $2`,
+          [tx.companyId, ARTIFACT_GC_REF_SCAN_LIMIT],
         )
       ).rows;
       const backupRows = (
         await tx.client.query<{
           readonly id: string;
+          readonly artifact_count: number;
           readonly manifest_storage_ref: string;
           readonly manifest_sha256: string;
           readonly feed_cuts_json: unknown;
         }>(
-          `SELECT id, manifest_storage_ref, manifest_sha256, feed_cuts_json
+          `SELECT id, artifact_count, manifest_storage_ref, manifest_sha256, feed_cuts_json
            FROM opc.backup_snapshot
-           WHERE company_id = $1`,
-          [tx.companyId],
+           WHERE company_id = $1
+           ORDER BY created_at DESC, id ASC
+           LIMIT $2`,
+          [tx.companyId, ARTIFACT_GC_REF_SCAN_LIMIT],
         )
       ).rows;
 
@@ -2802,6 +3005,8 @@ export async function evaluateArtifactGcPlan(
         fulfillmentRefs.length +
         capVerRefs.length +
         proposalRefs.length +
+        memoryRevRefs.length +
+        evalRecordRefs.length +
         backupRows.length;
 
       const stepResultCountById = new Map<string, number>();
@@ -2837,30 +3042,47 @@ export async function evaluateArtifactGcPlan(
           (proposalCountByToken.get(r.rd_artifact_ref) ?? 0) + 1,
         );
       }
+      const memRevCountByToken = new Map<string, number>();
+      for (const r of memoryRevRefs) {
+        memRevCountByToken.set(r.content_ref, (memRevCountByToken.get(r.content_ref) ?? 0) + 1);
+      }
+      const evalRecordCountByToken = new Map<string, number>();
+      for (const r of evalRecordRefs) {
+        evalRecordCountByToken.set(
+          r.evidence_ref,
+          (evalRecordCountByToken.get(r.evidence_ref) ?? 0) + 1,
+        );
+      }
 
       const backupArtifactIds = new Set<string>();
       const backupStorageRefs = new Set<string>();
       for (const b of backupRows) {
         backupStorageRefs.add(b.manifest_storage_ref);
+        let hasDepsInJson = false;
         if (isPlainRecord(b.feed_cuts_json)) {
           const deps = b.feed_cuts_json['artifactDependencies'];
-          if (isPlainRecord(deps)) {
-            if (Array.isArray(deps['artifactVersionIds'])) {
-              for (const id of deps['artifactVersionIds']) {
-                if (typeof id === 'string') {
-                  backupArtifactIds.add(id);
-                }
+          if (
+            isPlainRecord(deps) &&
+            Array.isArray(deps['artifactVersionIds']) &&
+            Array.isArray(deps['storageRefs'])
+          ) {
+            hasDepsInJson = true;
+            for (const id of deps['artifactVersionIds']) {
+              if (typeof id === 'string') {
+                backupArtifactIds.add(id);
               }
             }
-            if (Array.isArray(deps['storageRefs'])) {
-              for (const sr of deps['storageRefs']) {
-                if (typeof sr === 'string') {
-                  backupStorageRefs.add(sr);
-                }
+            for (const sr of deps['storageRefs']) {
+              if (typeof sr === 'string') {
+                backupStorageRefs.add(sr);
               }
             }
           }
         }
+        const backupArtifactCount = parseSafeIntColumn(
+          b.artifact_count,
+          'backup_snapshot.artifact_count',
+        );
         if (input.artifactStore !== undefined) {
           try {
             const manifestBytes = await input.artifactStore.readVerified(
@@ -2886,12 +3108,38 @@ export async function evaluateArtifactGcPlan(
               backupArtifactIds.add(art.id);
             }
           }
+        } else if (backupArtifactCount > 0 && !hasDepsInJson) {
+          // Fail closed when backup has artifacts without artifactDependencies JSON metadata and no artifactStore.
+          for (const art of artifactRes.rows) {
+            backupArtifactIds.add(art.id);
+          }
         }
       }
 
-      const candidates: ArtifactGcPlanCandidate[] = [];
-      let deleteCandidateCount = 0;
-      let blockedCount = 0;
+      const heldStorageRefs = new Set<string>();
+      if (heldIds.length > 0) {
+        const heldStorageRes = await tx.client.query<{ readonly storage_ref: string }>(
+          `SELECT DISTINCT storage_ref
+           FROM opc.artifact_version
+           WHERE company_id = $1 AND id = ANY($2::uuid[])`,
+          [tx.companyId, heldIds],
+        );
+        for (const row of heldStorageRes.rows) {
+          heldStorageRefs.add(row.storage_ref);
+        }
+      }
+
+      // Pass 1: compute direct references, holds, and backup dependencies per row and aggregate per content-addressed storage_ref.
+      const totalRefCountByStorageRef = new Map<string, number>();
+      const backupDepStorageRefs = new Set<string>(backupStorageRefs);
+      const directEntries: {
+        readonly art: RawArtifactVersionRow;
+        readonly version: number;
+        readonly directRefCount: number;
+        readonly directRefSources: readonly string[];
+        readonly directHeld: boolean;
+        readonly directBackupDep: boolean;
+      }[] = [];
 
       for (const art of artifactRes.rows) {
         const version = parseSafeIntColumn(art.version, 'artifact_version.version');
@@ -2927,9 +3175,13 @@ export async function evaluateArtifactGcPlan(
         ];
         let capRefCount = 0;
         let propRefCount = 0;
+        let memRevRefCount = 0;
+        let evalRefCount = 0;
         for (const tok of tokens) {
           capRefCount += capVerCountByToken.get(tok) ?? 0;
           propRefCount += proposalCountByToken.get(tok) ?? 0;
+          memRevRefCount += memRevCountByToken.get(tok) ?? 0;
+          evalRefCount += evalRecordCountByToken.get(tok) ?? 0;
         }
         if (capRefCount > 0) {
           refCount += capRefCount;
@@ -2939,14 +3191,70 @@ export async function evaluateArtifactGcPlan(
           refCount += propRefCount;
           referenceSources.push('change_proposal');
         }
-
-        const backupDependency =
-          backupArtifactIds.has(art.id) || backupStorageRefs.has(art.storage_ref);
-        if (backupDependency) {
-          referenceSources.push('backup_snapshot');
+        if (memRevRefCount > 0) {
+          refCount += memRevRefCount;
+          referenceSources.push('memory_revision');
+        }
+        if (evalRefCount > 0) {
+          refCount += evalRefCount;
+          referenceSources.push('evaluation_record');
         }
 
-        const held = heldIdSet.has(art.id);
+        const directBackupDep =
+          backupArtifactIds.has(art.id) || backupStorageRefs.has(art.storage_ref);
+        if (directBackupDep) {
+          referenceSources.push('backup_snapshot');
+          backupDepStorageRefs.add(art.storage_ref);
+        }
+
+        const directHeld = heldIdSet.has(art.id);
+        if (directHeld) {
+          heldStorageRefs.add(art.storage_ref);
+        }
+
+        totalRefCountByStorageRef.set(
+          art.storage_ref,
+          (totalRefCountByStorageRef.get(art.storage_ref) ?? 0) + refCount,
+        );
+
+        directEntries.push({
+          art,
+          version,
+          directRefCount: refCount,
+          directRefSources: referenceSources,
+          directHeld,
+          directBackupDep,
+        });
+      }
+
+      // Pass 2: propagate shared content-addressed storage_ref protection across sibling artifact_version rows.
+      const candidates: ArtifactGcPlanCandidate[] = [];
+      let deleteCandidateCount = 0;
+      let blockedCount = 0;
+
+      for (const item of directEntries) {
+        const { art, version, directRefCount, directRefSources, directHeld, directBackupDep } =
+          item;
+        const siblingRefCount = Math.max(
+          0,
+          (totalRefCountByStorageRef.get(art.storage_ref) ?? 0) - directRefCount,
+        );
+        const effectiveRefCount = directRefCount + siblingRefCount;
+        const held = directHeld || heldStorageRefs.has(art.storage_ref);
+        const backupDependency = directBackupDep || backupDepStorageRefs.has(art.storage_ref);
+
+        const sharedProtected =
+          siblingRefCount > 0 ||
+          (!directHeld && heldStorageRefs.has(art.storage_ref)) ||
+          (!directBackupDep && backupDepStorageRefs.has(art.storage_ref));
+        const referenceSources = [...directRefSources];
+        if (backupDependency && !referenceSources.includes('backup_snapshot')) {
+          referenceSources.push('backup_snapshot');
+        }
+        if (sharedProtected) {
+          referenceSources.push('shared_storage_ref');
+        }
+
         const expectedGen = Object.hasOwn(expectedGenerations, art.id)
           ? expectedGenerations[art.id]
           : undefined;
@@ -2956,7 +3264,7 @@ export async function evaluateArtifactGcPlan(
           artifactId: art.id,
           generationMatch,
           policyAllowed,
-          refCount,
+          refCount: effectiveRefCount,
           refCountScanned: totalRefRowsScanned,
           held,
           backupDependency,
@@ -2977,7 +3285,7 @@ export async function evaluateArtifactGcPlan(
           storageRef: art.storage_ref,
           contentHash: art.content_hash,
           decision: gcDecision.decision,
-          refCount,
+          refCount: effectiveRefCount,
           refCountScanned: totalRefRowsScanned,
           held,
           backupDependency,
@@ -3138,6 +3446,33 @@ export async function listRecoveryDrills(
         [tx.companyId, backupFilter, verdictFilter, limit],
       );
 
+      const drillIds = res.rows.map((r) => r.id);
+      const outboxMetaByDrillId = new Map<string, Record<string, unknown>>();
+      if (drillIds.length > 0) {
+        const outboxRes = await tx.client.query<{
+          readonly aggregate_id: string | null;
+          readonly payload_json: unknown;
+        }>(
+          `SELECT aggregate_id, payload_json
+           FROM opc.outbox_event
+           WHERE company_id = $1
+             AND event_type = 'dr.recovery_drill.recorded'
+             AND aggregate_type = 'recovery_drill'
+             AND aggregate_id = ANY($2::text[])
+           ORDER BY stream_sequence DESC`,
+          [tx.companyId, drillIds],
+        );
+        for (const ev of outboxRes.rows) {
+          if (
+            ev.aggregate_id !== null &&
+            !outboxMetaByDrillId.has(ev.aggregate_id) &&
+            isPlainRecord(ev.payload_json)
+          ) {
+            outboxMetaByDrillId.set(ev.aggregate_id, ev.payload_json);
+          }
+        }
+      }
+
       const drills: RecoveryDrillView[] = res.rows.map((row) => {
         const guards = parseGuardsFromJson(row.guards_json);
         const feedReconciliation = parseFeedReconciliationFromJson(row.feed_reconciliation_json);
@@ -3153,17 +3488,35 @@ export async function listRecoveryDrills(
           row.new_recovery_epoch,
           'recovery_drill.new_recovery_epoch',
         );
-        const blockingReasons: string[] = [];
+        const derivedBlockingReasons: string[] = [];
         for (const [k, v] of Object.entries(guards)) {
           if (!v) {
-            blockingReasons.push(`guard_failed:${k}`);
+            derivedBlockingReasons.push(`guard_failed:${k}`);
           }
         }
         for (const feed of DR_RECONCILIATION_FEEDS) {
           if (!feedReconciliation[feed].reconciled) {
-            blockingReasons.push(`unreconciled_feed:${feed}`);
+            derivedBlockingReasons.push(`unreconciled_feed:${feed}`);
           }
         }
+
+        const outboxMeta = outboxMetaByDrillId.get(row.id);
+        const readSafeMetaInt = (key: string, fallback: number): number => {
+          const val = outboxMeta?.[key];
+          return typeof val === 'number' && Number.isSafeInteger(val) && val >= 0 ? val : fallback;
+        };
+        const readStringArray = (key: string): string[] => {
+          const val = outboxMeta?.[key];
+          if (!Array.isArray(val)) {
+            return [];
+          }
+          return val.filter((item): item is string => typeof item === 'string');
+        };
+
+        const blockingReasons =
+          outboxMeta !== undefined && Array.isArray(outboxMeta['blockingReasons'])
+            ? readStringArray('blockingReasons')
+            : derivedBlockingReasons;
 
         return {
           drillId: recoveryDrillId(row.id),
@@ -3172,22 +3525,23 @@ export async function listRecoveryDrills(
           priorRecoveryEpoch,
           externalAnchorEpoch,
           newRecoveryEpoch,
-          stopEpochAfterDrill: tx.guard.stopEpoch,
+          stopEpochAfterDrill: readSafeMetaInt('stopEpochAfterDrill', tx.guard.stopEpoch),
           rpoMs: row.rpo_ms,
           rtoMs: row.rto_ms,
           guards,
           feedReconciliation,
           verdict: row.verdict,
           blockingReasons,
-          revokedLeaseCount: 0,
-          revokedAgentTokenCount: 0,
-          verifiedArtifactCount: 0,
-          objectVerificationErrors: [],
-          missingRevocationTombstoneIds: [],
+          revokedLeaseCount: readSafeMetaInt('revokedLeaseCount', 0),
+          revokedAgentTokenCount: readSafeMetaInt('revokedAgentTokenCount', 0),
+          verifiedArtifactCount: readSafeMetaInt('verifiedArtifactCount', 0),
+          objectVerificationErrors: readStringArray('objectVerificationErrors'),
+          missingRevocationTombstoneIds: readStringArray('missingRevocationTombstoneIds'),
           unresolvedUnknownDispatchCount: feedReconciliation.actions.unresolvedCount ?? 0,
           unresolvedUnknownTicketCount: feedReconciliation.request_resources.unresolvedCount ?? 0,
           reconciliationInventoryRef: row.reconciliation_inventory_ref,
-          approvalRef: null,
+          approvalRef:
+            typeof outboxMeta?.['approvalRef'] === 'string' ? outboxMeta['approvalRef'] : null,
           executedByPrincipalId: principalId(row.executed_by_principal_id),
           createdAtIso: parseTimestampColumn(row.created_at, 'recovery_drill.created_at').iso,
         };
