@@ -1040,11 +1040,31 @@ async function collectRetirementBlockers(
   ).length;
 
   const openTasksRes = await client.query<{ readonly cnt: string | number }>(
-    `SELECT COUNT(*) AS cnt
-     FROM opc.task
-     WHERE company_id = $1
-       AND org_id = $2
-       AND status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')`,
+    `SELECT COUNT(DISTINCT t.id) AS cnt
+     FROM opc.task t
+     WHERE t.company_id = $1
+       AND t.status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')
+       AND (
+         t.org_id = $2
+         OR EXISTS (
+           SELECT 1
+           FROM opc.principal p
+           WHERE p.company_id = t.company_id
+             AND p.id = COALESCE(t.owner_principal_id, t.created_by_principal_id)
+             AND p.org_id = $2
+         )
+         OR EXISTS (
+           SELECT 1
+           FROM opc.step s
+           JOIN opc.principal sp
+             ON sp.company_id = s.company_id
+            AND sp.id = s.assigned_principal_id
+           WHERE s.company_id = t.company_id
+             AND s.task_id = t.id
+             AND s.status NOT IN ('SUCCEEDED', 'FAILED', 'CANCELLED')
+             AND sp.org_id = $2
+         )
+       )`,
     [targetCompanyId, targetOrgId],
   );
   const openTasks = parseSafeIntColumn(openTasksRes.rows[0]?.cnt ?? 0, 'retirement.openTasks');

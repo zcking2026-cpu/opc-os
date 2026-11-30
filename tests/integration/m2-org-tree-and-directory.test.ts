@@ -1260,4 +1260,149 @@ describe('M2 Task 3: @opc/org Recursive Org Tree, Service Directory & Blueprint 
       expect(subByAdmin.result.name).toBe('Podcasts');
     });
   });
+
+  it('blocks retiring an org when non-terminal tasks have parent/NULL org_id but target-org human owner_principal_id or non-terminal step assigned_principal_id', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const seeded = await bootstrapCompany(pool, {
+        companyName: 'Principal Obligation Corp',
+        capMicroUsd: microUsd(10_000_000n),
+        quotaPolicy: DEFAULT_QUOTA,
+        idempotencyKey: 'boot-principal-obligation',
+      });
+      const bus = new CommandBus(pool);
+
+      const bp = await installInitialOrgBlueprint(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'bp-principal-obligation',
+      });
+      const { executive, engineering } = bp.result.orgs;
+
+      const targetOrg = await createOrganization(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        parentOrgId: engineering.id,
+        name: 'PrincipalObligationLab',
+        idempotencyKey: 'create-obligation-lab',
+      });
+
+      // Human principal (no agent_lifecycle -> nonRetiredAgents stays 0).
+      const labHuman = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'create-lab-human',
+        kind: 'human',
+        name: 'Lab-Human-Owner',
+        orgId: targetOrg.result.id,
+      });
+
+      // Case 1: task.org_id belongs to parent org (Executive), but task.owner_principal_id is labHuman.
+      const parentOrgTask = await createTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-parent-org-human-owner',
+        orgId: executive.id,
+        title: 'Task owned by target-org human under parent org',
+        steps: [{ stepKey: 's1', title: 'Owned step' }],
+      });
+      await pool.query(
+        'UPDATE opc.task SET owner_principal_id = $3 WHERE company_id = $1 AND id = $2',
+        [seeded.companyId, parentOrgTask.result.taskId, labHuman.result.principalId],
+      );
+
+      // Case 2: task.org_id is NULL (and task owner is Founder in Executive), while a non-terminal step is assigned to labHuman.
+      const nullOrgStepTask = await createTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-null-org-human-step',
+        orgId: null,
+        title: 'Null-org task with step assigned to target-org human',
+        steps: [
+          {
+            stepKey: 's1',
+            title: 'Human assigned step',
+            assignedPrincipalId: labHuman.result.principalId,
+          },
+        ],
+      });
+
+      const suspended = await transitionOrganizationStatus(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        orgId: targetOrg.result.id,
+        targetStatus: 'SUSPENDED',
+        expectedVersion: targetOrg.result.version,
+        idempotencyKey: 'suspend-obligation-lab',
+      });
+
+      // Both obligations must block RETIRED with openTasks: 2, nonRetiredAgents: 0.
+      const bothBlocked = await expectOpcErrorCode(
+        transitionOrganizationStatus(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          orgId: targetOrg.result.id,
+          targetStatus: 'RETIRED',
+          expectedVersion: suspended.result.version,
+          idempotencyKey: 'retire-blocked-both-principal-tasks',
+        }),
+        'CONFLICT_CAS',
+      );
+      expect(bothBlocked.details?.['blockers']).toEqual({
+        childOrgs: 0,
+        openTasks: 2,
+        activeContracts: 0,
+        nonRetiredAgents: 0,
+        activeDirectCallPolicies: 0,
+      });
+
+      // Cancel parent-org human-owned task -> step-assigned NULL-org task STILL blocks retirement!
+      await transitionTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        taskId: parentOrgTask.result.taskId,
+        targetStatus: 'CANCELLED',
+        expectedVersion: parentOrgTask.result.version,
+        idempotencyKey: 'cancel-parent-org-task',
+      });
+
+      const stepOnlyBlocked = await expectOpcErrorCode(
+        transitionOrganizationStatus(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          orgId: targetOrg.result.id,
+          targetStatus: 'RETIRED',
+          expectedVersion: suspended.result.version,
+          idempotencyKey: 'retire-blocked-step-assignee-only',
+        }),
+        'CONFLICT_CAS',
+      );
+      expect(stepOnlyBlocked.details?.['blockers']).toEqual({
+        childOrgs: 0,
+        openTasks: 1,
+        activeContracts: 0,
+        nonRetiredAgents: 0,
+        activeDirectCallPolicies: 0,
+      });
+
+      // Resolve final step/task obligation -> RETIRED succeeds cleanly.
+      await transitionTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        taskId: nullOrgStepTask.result.taskId,
+        targetStatus: 'CANCELLED',
+        expectedVersion: nullOrgStepTask.result.version,
+        idempotencyKey: 'cancel-null-org-step-task',
+      });
+
+      const retired = await transitionOrganizationStatus(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        orgId: targetOrg.result.id,
+        targetStatus: 'RETIRED',
+        expectedVersion: suspended.result.version,
+        idempotencyKey: 'retire-obligation-lab-ok',
+      });
+      expect(retired.result.status).toBe('RETIRED');
+    });
+  });
 });
