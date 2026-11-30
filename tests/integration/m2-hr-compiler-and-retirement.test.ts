@@ -630,6 +630,84 @@ describe('M2 Task 6: Dynamic HR, Deterministic Compiler, Evolution Firewall & 7-
         'NOT_FOUND_OR_FORBIDDEN',
       );
 
+      // Regression #1b: Agent quarantined by revokeManifest cannot bypass revocation via QUARANTINED -> SUSPENDED -> ACTIVE.
+      const unquarantinedRevoked = await transitionAgentLifecycle(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'unquarantine-revoked-agent',
+        agentPrincipalId: trial.result.agentPrincipalId,
+        targetLifecycle: 'SUSPENDED',
+      });
+      expect(unquarantinedRevoked.result.agentLifecycle).toBe('SUSPENDED');
+      expect(unquarantinedRevoked.result.active).toBe(false);
+      await expectOpcErrorCode(
+        transitionAgentLifecycle(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'reactivate-revoked-agent-blocked',
+          agentPrincipalId: trial.result.agentPrincipalId,
+          targetLifecycle: 'ACTIVE',
+        }),
+        'INVALID_STATE_TRANSITION',
+      );
+
+      // Regression #1a & #3: Manifest compiled with 0n cap rejects non-zero trialBudgetCapMicroUsd,
+      // and CREATED agent bound to a TRIAL->REJECTED manifest cannot bypass SoD via transitionAgentLifecycle('ACTIVE').
+      const compiledZeroCap = await compileManifest(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: compilerEng.result.principalId,
+        idempotencyKey: 'manifest-compile-zero-cap',
+        blueprintId: proposed.result.blueprintId,
+        trialBudgetCapMicroUsd: microUsd(0n),
+      });
+      await evaluateManifest(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: evaluatorAudit.result.principalId,
+        idempotencyKey: 'manifest-eval-zero-cap',
+        manifestId: compiledZeroCap.result.manifestId,
+        decision: 'PASS_TO_TRIAL',
+        expectedStateVersion: 1,
+        rubricRef: 'rubric://zero-cap',
+      });
+      await expectOpcErrorCode(
+        startManifestTrial(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: reviewerHr.result.principalId,
+          idempotencyKey: 'trial-exceed-zero-cap',
+          manifestId: compiledZeroCap.result.manifestId,
+          agentName: 'ZeroCap-Violator',
+          parentEnvelopeId: parentEnv.result.envelopeId,
+          trialBudgetCapMicroUsd: microUsd(100_000n),
+        }),
+        'BUDGET_EXCEEDED',
+      );
+      const zeroCapTrial = await startManifestTrial(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: reviewerHr.result.principalId,
+        idempotencyKey: 'trial-zero-cap-ok',
+        manifestId: compiledZeroCap.result.manifestId,
+        agentName: 'ZeroCap-Trial-Agent',
+      });
+      await evaluateManifest(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: evaluatorAudit.result.principalId,
+        idempotencyKey: 'manifest-reject-from-trial',
+        manifestId: compiledZeroCap.result.manifestId,
+        decision: 'REJECT',
+        expectedStateVersion: 2,
+        rubricRef: 'rubric://rejected-trial',
+      });
+      await expectOpcErrorCode(
+        transitionAgentLifecycle(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'activate-rejected-trial-agent-blocked',
+          agentPrincipalId: zeroCapTrial.result.agentPrincipalId,
+          targetLifecycle: 'ACTIVE',
+        }),
+        'INVALID_STATE_TRANSITION',
+      );
+
       // Verify a clean DEPRECATED manifest with zero active bindings CAN retire cleanly (DEPRECATED -> RETIRED).
       await evaluateManifest(bus, {
         companyId: seeded.companyId,
@@ -867,6 +945,50 @@ describe('M2 Task 6: Dynamic HR, Deterministic Compiler, Evolution Firewall & 7-
         }),
         'FORBIDDEN',
       );
+
+      // Regression #4: Even founder cannot compile a blueprint requesting `audit.read_all` or non-agent-eligible permissions (`action.approve`, etc.).
+      const bpAuditReadAll = await proposeBlueprint(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: author.result.principalId,
+        idempotencyKey: 'fw-bp-audit-read-all',
+        blueprintKey: 'media.audit_snooper',
+        homeOrgId: media.id,
+        roleRef: 'role://media/snooper',
+        missionRef: 'mission://media/snoop',
+        gapRationale: 'Attempt cross-principal audit.read_all escalation',
+        costComparison: '0',
+        requestedGrants: ['audit.read_all', 'action.approve'],
+        allowedOperations: ['QueryAuthorizedView'],
+        touchedDomains: ['media'],
+      });
+      await reviewBlueprint(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: reviewer.result.principalId,
+        idempotencyKey: 'fw-rev-audit-read-all',
+        blueprintId: bpAuditReadAll.result.blueprintId,
+        decision: 'APPROVE',
+        expectedStateVersion: 1,
+      });
+      await expectOpcErrorCode(
+        compileManifest(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'fw-compile-audit-read-all-fail',
+          blueprintId: bpAuditReadAll.result.blueprintId,
+        }),
+        'FORBIDDEN',
+      );
+      const auditDenyRes = await pool.query<{ readonly reason: string }>(
+        `SELECT reason
+         FROM opc.audit_log
+         WHERE company_id = $1
+           AND decision = 'DENY'
+           AND target_type = 'agent_manifest_version'
+           AND metadata_json @> '{"action":"compile_manifest"}'::jsonb
+           AND reason LIKE '%audit.read_all%'`,
+        [seeded.companyId],
+      );
+      expect(auditDenyRes.rows.length).toBeGreaterThanOrEqual(1);
 
       const grantCountAfter = await pool.query<{ readonly cnt: string }>(
         'SELECT COUNT(*)::text AS cnt FROM opc.grant_record WHERE company_id = $1',

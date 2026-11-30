@@ -78,6 +78,11 @@ export const FORBIDDEN_AGENT_GRANTS: ReadonlySet<string> = new Set([
   'company.stop',
   'company.rearm',
   'agent.lifecycle.manage',
+  'audit.read_all',
+  'action.approve',
+  'action.reconcile',
+  'usage.settle',
+  'capability.publish',
 ]);
 
 const TERMINAL_STEP_STATUSES: ReadonlySet<StepStatus> = new Set([
@@ -2225,7 +2230,7 @@ export async function startManifestTrial(
           'agent_manifest_version.trial_budget_cap_micro_usd',
         ),
       );
-      if (requestedCap !== undefined && manifestCap > 0n && requestedCap > manifestCap) {
+      if (requestedCap !== undefined && requestedCap > manifestCap) {
         throw new OpcError(
           'BUDGET_EXCEEDED',
           'Requested trialBudgetCapMicroUsd exceeds compiled manifest trial cap',
@@ -2379,7 +2384,7 @@ export async function activateManifest(
         ]),
       handler: async (tx) => {
         // Canonical lock order: company_guard (held) -> agent_blueprint_version -> agent_manifest_version
-        // -> agent_instance_binding -> principal.
+        // -> principal -> agent_instance_binding.
         const { blueprint: bpRow, manifest: mRow } = await lockBlueprintAndManifestForUpdate(
           tx.client,
           tx.companyId,
@@ -2469,6 +2474,38 @@ export async function activateManifest(
           });
         }
 
+        const boundPrincipalLookup = (
+          await tx.client.query<{ readonly principal_id: string }>(
+            `SELECT DISTINCT principal_id
+             FROM opc.agent_instance_binding
+             WHERE company_id = $1
+               AND manifest_version_id = $2
+               AND revoked_at IS NULL
+             ORDER BY principal_id ASC`,
+            [tx.companyId, targetManifestId],
+          )
+        ).rows;
+
+        const boundPrincipalIds = (
+          requestedAgentId !== undefined
+            ? [requestedAgentId]
+            : boundPrincipalLookup.map((b) => principalId(b.principal_id))
+        ).sort();
+
+        const principalRows =
+          boundPrincipalIds.length > 0
+            ? (
+                await tx.client.query<RawAgentPrincipalRow>(
+                  `SELECT company_id, id, org_id, kind, name, agent_lifecycle, active, version
+                   FROM opc.principal
+                   WHERE company_id = $1 AND id = ANY($2::uuid[])
+                   ORDER BY id ASC
+                   FOR UPDATE`,
+                  [tx.companyId, boundPrincipalIds],
+                )
+              ).rows
+            : [];
+
         const bindingRows = (
           await tx.client.query<{ readonly id: string; readonly principal_id: string }>(
             `SELECT id, principal_id
@@ -2491,27 +2528,12 @@ export async function activateManifest(
               { manifestId: targetManifestId, agentPrincipalId: requestedAgentId },
             );
           }
+        } else {
+          const lockedSet = new Set(principalRows.map((p) => p.id));
+          if (bindingRows.some((b) => !lockedSet.has(b.principal_id))) {
+            throw new OpcError('CONFLICT_CAS', 'Bound principals changed concurrently during manifest activation');
+          }
         }
-
-        const boundPrincipalIds = (
-          requestedAgentId !== undefined
-            ? [requestedAgentId]
-            : bindingRows.map((b) => principalId(b.principal_id))
-        ).sort();
-
-        const principalRows =
-          boundPrincipalIds.length > 0
-            ? (
-                await tx.client.query<RawAgentPrincipalRow>(
-                  `SELECT company_id, id, org_id, kind, name, agent_lifecycle, active, version
-                   FROM opc.principal
-                   WHERE company_id = $1 AND id = ANY($2::uuid[])
-                   ORDER BY id ASC
-                   FOR UPDATE`,
-                  [tx.companyId, boundPrincipalIds],
-                )
-              ).rows
-            : [];
 
         const manifestUpdateRes = await tx.client.query<RawManifestRow>(
           `UPDATE opc.agent_manifest_version
@@ -2862,6 +2884,20 @@ export async function revokeManifest(
       assertCasStateVersionIfProvided(expectedStateVersion, actualStateVersion, 'Manifest');
       assertManifestTransition(mRow.state, 'REVOKED');
 
+      const boundPrincipalRows =
+        lookupPrincipalIds.length > 0
+          ? (
+              await tx.client.query<RawAgentPrincipalRow>(
+                `SELECT company_id, id, org_id, kind, name, agent_lifecycle, active, version
+                 FROM opc.principal
+                 WHERE company_id = $1 AND id = ANY($2::uuid[])
+                 ORDER BY id ASC
+                 FOR UPDATE`,
+                [tx.companyId, lookupPrincipalIds],
+              )
+            ).rows
+          : [];
+
       const activeBindings = (
         await tx.client.query<{ readonly id: string; readonly principal_id: string }>(
           `SELECT id, principal_id
@@ -2877,20 +2913,10 @@ export async function revokeManifest(
       const boundPrincipalIds = [
         ...new Set(activeBindings.map((r) => principalId(r.principal_id))),
       ].sort();
-
-      const boundPrincipalRows =
-        boundPrincipalIds.length > 0
-          ? (
-              await tx.client.query<RawAgentPrincipalRow>(
-                `SELECT company_id, id, org_id, kind, name, agent_lifecycle, active, version
-                 FROM opc.principal
-                 WHERE company_id = $1 AND id = ANY($2::uuid[])
-                 ORDER BY id ASC
-                 FOR UPDATE`,
-                [tx.companyId, boundPrincipalIds],
-              )
-            ).rows
-          : [];
+      const lockedPrincipalIdSet = new Set(lookupPrincipalIds);
+      if (boundPrincipalIds.some((id) => !lockedPrincipalIdSet.has(id))) {
+        throw new OpcError('CONFLICT_CAS', 'Bound principals changed concurrently during manifest revocation');
+      }
 
       const manifestUpdateRes = await tx.client.query<RawManifestRow>(
         `UPDATE opc.agent_manifest_version
@@ -3306,21 +3332,19 @@ export async function transitionAgentLifecycle(
         [tx.companyId, targetAgentId],
       );
 
-      const boundManifestRows = (
-        await tx.client.query<{ readonly id: string; readonly state: ManifestStatus }>(
-          `SELECT m.id, m.state
-           FROM opc.agent_manifest_version m
-           WHERE m.company_id = $1
-             AND m.id IN (
-               SELECT b.manifest_version_id
-               FROM opc.agent_instance_binding b
-               WHERE b.company_id = $1 AND b.principal_id = $2 AND b.revoked_at IS NULL
-             )
-           ORDER BY m.id ASC
-           FOR UPDATE`,
-          [tx.companyId, targetAgentId],
-        )
-      ).rows;
+      await tx.client.query(
+        `SELECT m.id
+         FROM opc.agent_manifest_version m
+         WHERE m.company_id = $1
+           AND m.id IN (
+             SELECT b.manifest_version_id
+             FROM opc.agent_instance_binding b
+             WHERE b.company_id = $1 AND b.principal_id = $2
+           )
+         ORDER BY m.id ASC
+         FOR UPDATE`,
+        [tx.companyId, targetAgentId],
+      );
 
       const principalRes = await tx.client.query<RawAgentPrincipalRow>(
         `SELECT company_id, id, org_id, kind, name, agent_lifecycle, active, version
@@ -3341,14 +3365,24 @@ export async function transitionAgentLifecycle(
         );
       }
 
-      await tx.client.query(
-        `SELECT id
-         FROM opc.agent_instance_binding
-         WHERE company_id = $1 AND principal_id = $2 AND revoked_at IS NULL
-         ORDER BY id ASC
-         FOR UPDATE`,
-        [tx.companyId, targetAgentId],
-      );
+      const allBindingRows = (
+        await tx.client.query<{
+          readonly id: string;
+          readonly manifest_version_id: string;
+          readonly revoked_at: Date | string | null;
+          readonly manifest_state: ManifestStatus;
+        }>(
+          `SELECT b.id, b.manifest_version_id, b.revoked_at, m.state AS manifest_state
+           FROM opc.agent_instance_binding b
+           JOIN opc.agent_manifest_version m
+             ON m.company_id = b.company_id
+            AND m.id = b.manifest_version_id
+           WHERE b.company_id = $1 AND b.principal_id = $2
+           ORDER BY b.bound_at DESC, b.id DESC
+           FOR UPDATE OF b`,
+          [tx.companyId, targetAgentId],
+        )
+      ).rows;
 
       const actualVersion = parseSafeIntColumn(pRow.version, 'principal.version');
       if (expectedVersion !== undefined && actualVersion !== expectedVersion) {
@@ -3361,26 +3395,32 @@ export async function transitionAgentLifecycle(
       const fromLifecycle = pRow.agent_lifecycle;
       assertAgentLifecycleTransition(fromLifecycle, input.targetLifecycle);
 
-      if (input.targetLifecycle === 'ACTIVE') {
-        for (const manifestRow of boundManifestRows) {
-          if (
-            manifestRow.state === 'REVOKED' ||
-            manifestRow.state === 'REJECTED' ||
-            manifestRow.state === 'RETIRED'
-          ) {
-            throw new OpcError(
-              'INVALID_STATE_TRANSITION',
-              `Cannot activate agent bound to manifest in ${manifestRow.state} state`,
-              { manifestId: manifestRow.id, manifestState: manifestRow.state },
-            );
-          }
-          if (fromLifecycle === 'CREATED' && manifestRow.state !== 'ACTIVE') {
-            throw new OpcError(
-              'INVALID_STATE_TRANSITION',
-              `Cannot bypass activateManifest 3-domain SoD while bound manifest is in ${manifestRow.state} state`,
-              { manifestId: manifestRow.id, manifestState: manifestRow.state },
-            );
-          }
+      if (input.targetLifecycle === 'ACTIVE' && allBindingRows.length > 0) {
+        if (fromLifecycle === 'CREATED') {
+          throw new OpcError(
+            'INVALID_STATE_TRANSITION',
+            'Cannot activate manifest-bound CREATED agent directly via transitionAgentLifecycle; use activateManifest with 3-domain SoD',
+            {
+              agentPrincipalId: targetAgentId,
+              latestManifestId: allBindingRows[0]?.manifest_version_id ?? null,
+              latestManifestState: allBindingRows[0]?.manifest_state ?? null,
+            },
+          );
+        }
+        const hasValidActiveBinding = allBindingRows.some(
+          (b) => b.revoked_at === null && b.manifest_state === 'ACTIVE',
+        );
+        if (!hasValidActiveBinding) {
+          throw new OpcError(
+            'INVALID_STATE_TRANSITION',
+            'Cannot activate agent without a non-revoked binding to an ACTIVE manifest',
+            {
+              agentPrincipalId: targetAgentId,
+              latestManifestId: allBindingRows[0]?.manifest_version_id ?? null,
+              latestManifestState: allBindingRows[0]?.manifest_state ?? null,
+              latestBindingRevoked: allBindingRows[0]?.revoked_at !== null,
+            },
+          );
         }
       }
 
