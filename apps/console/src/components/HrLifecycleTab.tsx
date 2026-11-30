@@ -7,6 +7,7 @@ import {
   type AgentRetirementReadinessDto,
   type OrgTreeSnapshotDto,
 } from '../api';
+import { parseOptionalMicroUsdInput, parseOptionalNonNegSafeIntInput } from '../form-utils';
 
 export interface HrLifecycleTabProps {
   readonly orgTree: OrgTreeSnapshotDto | null;
@@ -15,6 +16,7 @@ export interface HrLifecycleTabProps {
   readonly knownAgentIds: readonly string[];
   readonly retirementReadiness: AgentRetirementReadinessDto | null;
   readonly busyAction: boolean;
+  readonly onValidationError: (message: string) => void;
   readonly onProposeBlueprint: (input: {
     readonly blueprintKey: string;
     readonly homeOrgId: string;
@@ -26,24 +28,36 @@ export interface HrLifecycleTabProps {
     readonly allowedOperations: readonly string[];
     readonly touchedDomains: readonly string[];
     readonly trialBudgetCapMicroUsd?: string;
-  }) => Promise<void>;
+  }) => Promise<boolean>;
   readonly onReviewBlueprint: (
     blueprintId: string,
     decision: 'APPROVE' | 'REJECT',
     expectedStateVersion: number,
-  ) => Promise<void>;
-  readonly onCompileManifest: (blueprintId: string) => Promise<void>;
+  ) => Promise<boolean>;
+  readonly onCompileManifest: (blueprintId: string) => Promise<boolean>;
   readonly onEvaluateManifest: (
     manifestId: string,
     decision: 'PASS_TO_TRIAL' | 'REJECT',
     expectedStateVersion: number,
     rubricRef: string,
-  ) => Promise<void>;
-  readonly onStartTrial: (manifestId: string, agentName: string) => Promise<void>;
-  readonly onActivateManifest: (manifestId: string, expectedStateVersion: number) => Promise<void>;
-  readonly onDeprecateManifest: (manifestId: string, expectedStateVersion: number) => Promise<void>;
-  readonly onRetireManifest: (manifestId: string, expectedStateVersion: number) => Promise<void>;
-  readonly onRevokeManifest: (manifestId: string, expectedStateVersion: number) => Promise<void>;
+  ) => Promise<boolean>;
+  readonly onStartTrial: (manifestId: string, agentName: string) => Promise<boolean>;
+  readonly onActivateManifest: (
+    manifestId: string,
+    expectedStateVersion: number,
+  ) => Promise<boolean>;
+  readonly onDeprecateManifest: (
+    manifestId: string,
+    expectedStateVersion: number,
+  ) => Promise<boolean>;
+  readonly onRetireManifest: (
+    manifestId: string,
+    expectedStateVersion: number,
+  ) => Promise<boolean>;
+  readonly onRevokeManifest: (
+    manifestId: string,
+    expectedStateVersion: number,
+  ) => Promise<boolean>;
   readonly onInspectRetirement: (
     agentPrincipalId: string,
     unknownDependencies: number,
@@ -52,7 +66,7 @@ export interface HrLifecycleTabProps {
     agentPrincipalId: string,
     targetLifecycle: 'ACTIVE' | 'SUSPENDED' | 'QUARANTINED' | 'RETIRED',
     unknownDependencies: number,
-  ) => Promise<void>;
+  ) => Promise<boolean>;
 }
 
 const BLOCKER_LABELS: Readonly<Record<(typeof RETIREMENT_BLOCKER_CATEGORIES)[number], string>> = {
@@ -80,6 +94,7 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
     knownAgentIds,
     retirementReadiness,
     busyAction,
+    onValidationError,
     onProposeBlueprint,
     onReviewBlueprint,
     onCompileManifest,
@@ -129,17 +144,18 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
       ? bpOrgId
       : (activeOrgs[0]?.id ?? '');
 
-  const parsedUnknownDeps = /^\d+$/.test(unknownDepsInput.trim())
-    ? Number(unknownDepsInput.trim())
-    : 0;
-
   const handleProposeSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
     if (resolvedBpOrgId.length === 0 || bpKey.trim().length === 0) {
       return;
     }
-    const cleanCap = bpTrialCap.trim();
-    await onProposeBlueprint({
+    const parsedCap = parseOptionalMicroUsdInput(bpTrialCap);
+    if (!parsedCap.ok) {
+      onValidationError(parsedCap.message);
+      return;
+    }
+
+    const ok = await onProposeBlueprint({
       blueprintKey: bpKey.trim(),
       homeOrgId: resolvedBpOrgId,
       roleRef: bpRoleRef.trim(),
@@ -149,9 +165,20 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
       requestedGrants: splitCsv(bpGrants),
       allowedOperations: splitCsv(bpOps),
       touchedDomains: splitCsv(bpDomains),
-      ...(/^\d+$/.test(cleanCap) ? { trialBudgetCapMicroUsd: cleanCap } : {}),
+      ...(parsedCap.value !== undefined ? { trialBudgetCapMicroUsd: parsedCap.value } : {}),
     });
-    setBpKey('');
+    if (ok) {
+      setBpKey('');
+    }
+  };
+
+  const resolveValidatedUnknownDeps = (): number | null => {
+    const parsed = parseOptionalNonNegSafeIntInput(unknownDepsInput, 'Unknown Deps');
+    if (!parsed.ok) {
+      onValidationError(parsed.message);
+      return null;
+    }
+    return parsed.value;
   };
 
   const handleInspectSubmit = async (e: FormEvent): Promise<void> => {
@@ -159,7 +186,24 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
     if (agentIdInput.trim().length === 0) {
       return;
     }
-    await onInspectRetirement(agentIdInput.trim(), parsedUnknownDeps);
+    const unknownDeps = resolveValidatedUnknownDeps();
+    if (unknownDeps === null) {
+      return;
+    }
+    await onInspectRetirement(agentIdInput.trim(), unknownDeps);
+  };
+
+  const handleAgentLifecycleClick = async (
+    targetLifecycle: 'ACTIVE' | 'SUSPENDED' | 'QUARANTINED' | 'RETIRED',
+  ): Promise<void> => {
+    if (agentIdInput.trim().length === 0) {
+      return;
+    }
+    const unknownDeps = resolveValidatedUnknownDeps();
+    if (unknownDeps === null) {
+      return;
+    }
+    await onTransitionAgentLifecycle(agentIdInput.trim(), targetLifecycle, unknownDeps);
   };
 
   return (
@@ -339,7 +383,15 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
         <div className="section-header">
           <h2 className="section-title">Compiled Manifests Pipeline (3-Domain SoD)</h2>
           <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-            <label style={{ fontSize: '12px', color: 'var(--muted)', display: 'flex', gap: '6px', alignItems: 'center' }}>
+            <label
+              style={{
+                fontSize: '12px',
+                color: 'var(--muted)',
+                display: 'flex',
+                gap: '6px',
+                alignItems: 'center',
+              }}
+            >
               Eval Rubric:
               <input
                 type="text"
@@ -407,7 +459,14 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
                       </span>
                     </td>
                     <td>
-                      <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center' }}>
+                      <div
+                        style={{
+                          display: 'flex',
+                          gap: '6px',
+                          flexWrap: 'wrap',
+                          alignItems: 'center',
+                        }}
+                      >
                         {(m.state === 'COMPILED' || m.state === 'EVALUATING') && (
                           <>
                             <button
@@ -565,13 +624,7 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
             type="button"
             className="btn"
             disabled={busyAction || agentIdInput.trim().length === 0}
-            onClick={() =>
-              void onTransitionAgentLifecycle(
-                agentIdInput.trim(),
-                'SUSPENDED',
-                parsedUnknownDeps,
-              )
-            }
+            onClick={() => void handleAgentLifecycleClick('SUSPENDED')}
           >
             Suspend Agent
           </button>
@@ -579,13 +632,7 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
             type="button"
             className="btn btn-danger"
             disabled={busyAction || agentIdInput.trim().length === 0}
-            onClick={() =>
-              void onTransitionAgentLifecycle(
-                agentIdInput.trim(),
-                'RETIRED',
-                parsedUnknownDeps,
-              )
-            }
+            onClick={() => void handleAgentLifecycleClick('RETIRED')}
           >
             Retire Agent
           </button>
@@ -603,7 +650,10 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
                 className="chip-btn"
                 onClick={() => {
                   setAgentIdInput(id);
-                  void onInspectRetirement(id, parsedUnknownDeps);
+                  const unknownDeps = resolveValidatedUnknownDeps();
+                  if (unknownDeps !== null) {
+                    void onInspectRetirement(id, unknownDeps);
+                  }
                 }}
               >
                 {id.slice(0, 8)}

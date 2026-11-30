@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import type {
   HandoffRecordDto,
   MailboxMessageDto,
@@ -7,6 +7,7 @@ import type {
   ServiceContractDto,
   TaskDto,
 } from '../api';
+import { resolveInitialCapabilityRef } from '../form-utils';
 
 export interface RoutesHandoffsTabProps {
   readonly orgTree: OrgTreeSnapshotDto | null;
@@ -23,18 +24,18 @@ export interface RoutesHandoffsTabProps {
     readonly purpose: string;
     readonly returnToOrgId: string;
     readonly dataReturnScope: readonly string[];
-  }) => Promise<void>;
-  readonly onRecomputeRoute: (orgRouteId: string) => Promise<void>;
-  readonly onAckMailbox: (receiptId: string, expectedVersion: number) => Promise<void>;
+  }) => Promise<boolean>;
+  readonly onRecomputeRoute: (orgRouteId: string) => Promise<boolean>;
+  readonly onAckMailbox: (receiptId: string, expectedVersion: number) => Promise<boolean>;
   readonly onProcessMailbox: (
     receiptId: string,
     decision: 'PROCESSED' | 'REJECTED',
     resultRef: string,
     expectedVersion: number,
-  ) => Promise<void>;
-  readonly onAcceptHandoff: (handoffId: string, acceptanceRef: string) => Promise<void>;
-  readonly onCommitHandoff: (handoffId: string) => Promise<void>;
-  readonly onRejectHandoff: (handoffId: string, reason: string) => Promise<void>;
+  ) => Promise<boolean>;
+  readonly onAcceptHandoff: (handoffId: string, acceptanceRef: string) => Promise<boolean>;
+  readonly onCommitHandoff: (handoffId: string) => Promise<boolean>;
+  readonly onRejectHandoff: (handoffId: string, reason: string) => Promise<boolean>;
 }
 
 export function RoutesHandoffsTab(props: RoutesHandoffsTabProps) {
@@ -64,6 +65,10 @@ export function RoutesHandoffsTab(props: RoutesHandoffsTabProps) {
     }
     return map;
   }, [nodes]);
+  const uniqueCapabilities = useMemo(
+    () => [...new Set(services.map((s) => s.capabilityRef))],
+    [services],
+  );
 
   const formatOrgLabel = (id: string | null): string => {
     if (id === null) {
@@ -77,10 +82,22 @@ export function RoutesHandoffsTab(props: RoutesHandoffsTabProps) {
   const [sourceOrgId, setSourceOrgId] = useState<string>('');
   const [returnToOrgId, setReturnToOrgId] = useState<string>('');
   const [capabilityRef, setCapabilityRef] = useState<string>('');
+  const [capabilityRefTouched, setCapabilityRefTouched] = useState<boolean>(false);
   const [purpose, setPurpose] = useState<string>('');
   const [scopeCsv, setScopeCsv] = useState<string>('summary');
   const [resultRefByReceipt, setResultRefByReceipt] = useState<Record<string, string>>({});
   const [acceptRefByHandoff, setAcceptRefByHandoff] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    const initial = resolveInitialCapabilityRef(
+      capabilityRef,
+      capabilityRefTouched,
+      uniqueCapabilities,
+    );
+    if (initial !== capabilityRef) {
+      setCapabilityRef(initial);
+    }
+  }, [capabilityRef, capabilityRefTouched, uniqueCapabilities]);
 
   const resolvedTaskId =
     routeTaskId.length > 0 && tasks.some((t) => t.taskId === routeTaskId)
@@ -94,15 +111,13 @@ export function RoutesHandoffsTab(props: RoutesHandoffsTabProps) {
     returnToOrgId.length > 0 && activeNodes.some((o) => o.id === returnToOrgId)
       ? returnToOrgId
       : resolvedSourceOrgId;
-  const resolvedCapRef =
-    capabilityRef.length > 0 ? capabilityRef : (services[0]?.capabilityRef ?? '');
 
   const handleRouteSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
     if (
       resolvedTaskId.length === 0 ||
       resolvedSourceOrgId.length === 0 ||
-      resolvedCapRef.trim().length === 0 ||
+      capabilityRef.trim().length === 0 ||
       purpose.trim().length === 0
     ) {
       return;
@@ -111,15 +126,17 @@ export function RoutesHandoffsTab(props: RoutesHandoffsTabProps) {
       .split(',')
       .map((s) => s.trim())
       .filter((s) => s.length > 0);
-    await onRouteRequest({
+    const ok = await onRouteRequest({
       taskId: resolvedTaskId,
       sourceOrgId: resolvedSourceOrgId,
-      capabilityRef: resolvedCapRef.trim(),
+      capabilityRef: capabilityRef.trim(),
       purpose: purpose.trim(),
       returnToOrgId: resolvedReturnOrgId,
       dataReturnScope: scopes,
     });
-    setPurpose('');
+    if (ok) {
+      setPurpose('');
+    }
   };
 
   return (
@@ -169,10 +186,19 @@ export function RoutesHandoffsTab(props: RoutesHandoffsTabProps) {
             <span>capabilityRef</span>
             <input
               type="text"
-              placeholder="e.g. video.transcode"
-              value={resolvedCapRef}
-              onChange={(e) => setCapabilityRef(e.target.value)}
+              list="opc-service-capabilities"
+              placeholder={uniqueCapabilities[0] ?? 'e.g. text.dedupe_lines'}
+              value={capabilityRef}
+              onChange={(e) => {
+                setCapabilityRefTouched(true);
+                setCapabilityRef(e.target.value);
+              }}
             />
+            <datalist id="opc-service-capabilities">
+              {uniqueCapabilities.map((cap) => (
+                <option key={cap} value={cap} />
+              ))}
+            </datalist>
           </label>
           <label className="field field-wide">
             <span>Purpose</span>
@@ -198,13 +224,34 @@ export function RoutesHandoffsTab(props: RoutesHandoffsTabProps) {
               busyAction ||
               resolvedTaskId.length === 0 ||
               resolvedSourceOrgId.length === 0 ||
-              resolvedCapRef.trim().length === 0 ||
+              capabilityRef.trim().length === 0 ||
               purpose.trim().length === 0
             }
           >
             Route Request
           </button>
         </form>
+
+        {uniqueCapabilities.length > 0 && (
+          <div className="chip-row" style={{ marginTop: '-6px', marginBottom: '12px' }}>
+            <span style={{ fontSize: '11px', color: 'var(--muted)', alignSelf: 'center' }}>
+              Registered Capabilities:
+            </span>
+            {uniqueCapabilities.map((cap) => (
+              <button
+                key={cap}
+                type="button"
+                className="chip-btn"
+                onClick={() => {
+                  setCapabilityRefTouched(true);
+                  setCapabilityRef(cap);
+                }}
+              >
+                {cap}
+              </button>
+            ))}
+          </div>
+        )}
 
         {routes.length === 0 ? (
           <div className="empty-state">No cross-org routes recorded yet.</div>
@@ -321,7 +368,9 @@ export function RoutesHandoffsTab(props: RoutesHandoffsTabProps) {
                       </span>
                     </div>
                     {(hoff.state === 'PROPOSED' || hoff.state === 'ACCEPTED') && (
-                      <div style={{ display: 'flex', gap: '8px', marginTop: '8px', flexWrap: 'wrap' }}>
+                      <div
+                        style={{ display: 'flex', gap: '8px', marginTop: '8px', flexWrap: 'wrap' }}
+                      >
                         {hoff.state === 'PROPOSED' && (
                           <>
                             <input
@@ -420,7 +469,9 @@ export function RoutesHandoffsTab(props: RoutesHandoffsTabProps) {
                       )}
                     </div>
                     {(msg.state === 'PENDING' || msg.state === 'ACKNOWLEDGED') && (
-                      <div style={{ display: 'flex', gap: '8px', marginTop: '8px', flexWrap: 'wrap' }}>
+                      <div
+                        style={{ display: 'flex', gap: '8px', marginTop: '8px', flexWrap: 'wrap' }}
+                      >
                         {msg.state === 'PENDING' && (
                           <button
                             type="button"

@@ -1,28 +1,30 @@
 import { useMemo, useState, type FormEvent } from 'react';
 import type { OrgTreeNodeDto, OrgTreeSnapshotDto, ServiceContractDto } from '../api';
+import { parsePositiveSafeIntInput, resolveReparentTarget } from '../form-utils';
 
 export interface OrgServicesTabProps {
   readonly orgTree: OrgTreeSnapshotDto | null;
   readonly services: readonly ServiceContractDto[];
   readonly busyAction: boolean;
-  readonly onInstallBlueprint: () => Promise<void>;
+  readonly onValidationError: (message: string) => void;
+  readonly onInstallBlueprint: () => Promise<boolean>;
   readonly onCreateOrgNode: (input: {
     readonly parentOrgId: string;
     readonly name: string;
     readonly mandate?: string;
-  }) => Promise<void>;
+  }) => Promise<boolean>;
   readonly onReparentOrgNode: (
     targetOrgId: string,
     newParentOrgId: string,
     expectedVersion: number,
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   readonly onRegisterService: (input: {
     readonly orgId: string;
     readonly capabilityRef: string;
     readonly version: number;
     readonly requiredGrants: readonly string[];
     readonly dataReturnScope: readonly string[];
-  }) => Promise<void>;
+  }) => Promise<boolean>;
 }
 
 function orderOrgTreeDfs(nodes: readonly OrgTreeNodeDto[]): readonly OrgTreeNodeDto[] {
@@ -60,6 +62,7 @@ export function OrgServicesTab(props: OrgServicesTabProps) {
     orgTree,
     services,
     busyAction,
+    onValidationError,
     onInstallBlueprint,
     onCreateOrgNode,
     onReparentOrgNode,
@@ -106,34 +109,55 @@ export function OrgServicesTab(props: OrgServicesTabProps) {
     if (resolvedParentId.length === 0 || newOrgName.trim().length === 0) {
       return;
     }
-    await onCreateOrgNode({
+    const ok = await onCreateOrgNode({
       parentOrgId: resolvedParentId,
       name: newOrgName.trim(),
       ...(newOrgMandate.trim().length > 0 ? { mandate: newOrgMandate.trim() } : {}),
     });
-    setNewOrgName('');
-    setNewOrgMandate('');
+    if (ok) {
+      setNewOrgName('');
+      setNewOrgMandate('');
+    }
   };
 
   const handleServiceSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
-    const parsedVersion = Number(svcVersion);
-    if (
-      resolvedSvcOrgId.length === 0 ||
-      svcCapRef.trim().length === 0 ||
-      !Number.isInteger(parsedVersion) ||
-      parsedVersion < 1
-    ) {
+    if (resolvedSvcOrgId.length === 0 || svcCapRef.trim().length === 0) {
       return;
     }
-    await onRegisterService({
+    const parsedVersion = parsePositiveSafeIntInput(svcVersion, 'Service version');
+    if (!parsedVersion.ok) {
+      onValidationError(parsedVersion.message);
+      return;
+    }
+    const ok = await onRegisterService({
       orgId: resolvedSvcOrgId,
       capabilityRef: svcCapRef.trim(),
-      version: parsedVersion,
+      version: parsedVersion.value,
       requiredGrants: parseCsvInput(svcGrants),
       dataReturnScope: parseCsvInput(svcScopes),
     });
-    setSvcCapRef('');
+    if (ok) {
+      setSvcCapRef('');
+    }
+  };
+
+  const handleReparent = async (
+    targetOrgId: string,
+    newParentOrgId: string,
+    expectedVersion: number,
+  ): Promise<void> => {
+    const ok = await onReparentOrgNode(targetOrgId, newParentOrgId, expectedVersion);
+    if (ok) {
+      setReparentTargets((prev) => {
+        if (!(targetOrgId in prev)) {
+          return prev;
+        }
+        const next = { ...prev };
+        delete next[targetOrgId];
+        return next;
+      });
+    }
   };
 
   return (
@@ -162,8 +186,10 @@ export function OrgServicesTab(props: OrgServicesTabProps) {
               const candidateParents = activeNodes.filter(
                 (other) => other.id !== node.id && other.id !== node.parentOrgId,
               );
-              const selectedTarget =
-                reparentTargets[node.id] ?? candidateParents[0]?.id ?? '';
+              const selectedTarget = resolveReparentTarget(
+                reparentTargets[node.id],
+                candidateParents.map((p) => p.id),
+              );
               const statusClass =
                 node.status === 'ACTIVE'
                   ? 'pill-emerald'
@@ -177,7 +203,14 @@ export function OrgServicesTab(props: OrgServicesTabProps) {
                   style={{ marginLeft: `${Math.min(node.depth, 6) * 24}px` }}
                 >
                   <div>
-                    <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        gap: '8px',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                      }}
+                    >
                       <strong>{node.name}</strong>
                       <span className={`pill ${statusClass}`}>{node.status}</span>
                       <span className="pill pill-sky">depth {node.depth}</span>
@@ -217,7 +250,7 @@ export function OrgServicesTab(props: OrgServicesTabProps) {
                           className="btn btn-sm"
                           disabled={busyAction || selectedTarget.length === 0}
                           onClick={() =>
-                            void onReparentOrgNode(node.id, selectedTarget, node.version)
+                            void handleReparent(node.id, selectedTarget, node.version)
                           }
                         >
                           Reparent
@@ -230,7 +263,11 @@ export function OrgServicesTab(props: OrgServicesTabProps) {
           </div>
         )}
 
-        <form className="inline-form" onSubmit={(e) => void handleCreateSubmit(e)} style={{ marginTop: '14px' }}>
+        <form
+          className="inline-form"
+          onSubmit={(e) => void handleCreateSubmit(e)}
+          style={{ marginTop: '14px' }}
+        >
           <label className="field field-wide">
             <span>Parent Organization</span>
             <select

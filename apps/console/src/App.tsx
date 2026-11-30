@@ -330,24 +330,30 @@ export function App() {
     setConnectionStatus('disconnected');
   };
 
+  const reportValidationError = useCallback((message: string): void => {
+    setErrorBanner({ code: 'VALIDATION_ERROR', message });
+  }, []);
+
   const runMutation = useCallback(
-    async (fn: (token: string) => Promise<void>): Promise<void> => {
+    async (fn: (token: string) => Promise<void>): Promise<boolean> => {
       const tokenForRequest = activeTokenRef.current;
       if (tokenForRequest.length === 0) {
-        return;
+        return false;
       }
       setBusyAction(true);
       setErrorBanner(null);
       try {
         await fn(tokenForRequest);
         if (activeTokenRef.current !== tokenForRequest) {
-          return;
+          return false;
         }
         await refreshAll(tokenForRequest);
+        return true;
       } catch (err: unknown) {
         if (activeTokenRef.current === tokenForRequest) {
           handleApiError(err);
         }
+        return false;
       } finally {
         setBusyAction(false);
       }
@@ -1204,26 +1210,27 @@ export function App() {
               orgTree={orgTree}
               services={services}
               busyAction={busyAction}
-              onInstallBlueprint={async () => {
+              onValidationError={reportValidationError}
+              onInstallBlueprint={async () =>
                 await runMutation(async (token) => {
                   await installOrgBlueprintApi(token);
-                });
-              }}
-              onCreateOrgNode={async (input) => {
+                })
+              }
+              onCreateOrgNode={async (input) =>
                 await runMutation(async (token) => {
                   await createOrgNodeApi(token, input);
-                });
-              }}
-              onReparentOrgNode={async (targetOrgId, newParentOrgId, expectedVersion) => {
+                })
+              }
+              onReparentOrgNode={async (targetOrgId, newParentOrgId, expectedVersion) =>
                 await runMutation(async (token) => {
                   await reparentOrgNodeApi(token, targetOrgId, newParentOrgId, expectedVersion);
-                });
-              }}
-              onRegisterService={async (input) => {
+                })
+              }
+              onRegisterService={async (input) =>
                 await runMutation(async (token) => {
                   await registerServiceContractApi(token, input);
-                });
-              }}
+                })
+              }
             />
           )}
 
@@ -1236,22 +1243,22 @@ export function App() {
               handoffs={handoffs}
               mailbox={mailbox}
               busyAction={busyAction}
-              onRouteRequest={async (input) => {
+              onRouteRequest={async (input) =>
                 await runMutation(async (token) => {
                   await routeOrgRequestApi(token, input);
-                });
-              }}
-              onRecomputeRoute={async (id) => {
+                })
+              }
+              onRecomputeRoute={async (id) =>
                 await runMutation(async (token) => {
                   await recomputeOrgRouteApi(token, id);
-                });
-              }}
-              onAckMailbox={async (receiptId, expectedVersion) => {
+                })
+              }
+              onAckMailbox={async (receiptId, expectedVersion) =>
                 await runMutation(async (token) => {
                   await ackMailboxMessageApi(token, receiptId, expectedVersion);
-                });
-              }}
-              onProcessMailbox={async (receiptId, decision, resultRef, expectedVersion) => {
+                })
+              }
+              onProcessMailbox={async (receiptId, decision, resultRef, expectedVersion) =>
                 await runMutation(async (token) => {
                   await processMailboxMessageApi(
                     token,
@@ -1260,23 +1267,23 @@ export function App() {
                     resultRef,
                     expectedVersion,
                   );
-                });
-              }}
-              onAcceptHandoff={async (id, acceptanceRef) => {
+                })
+              }
+              onAcceptHandoff={async (id, acceptanceRef) =>
                 await runMutation(async (token) => {
                   await acceptHandoffApi(token, id, acceptanceRef);
-                });
-              }}
-              onCommitHandoff={async (id) => {
+                })
+              }
+              onCommitHandoff={async (id) =>
                 await runMutation(async (token) => {
                   await commitHandoffApi(token, id);
-                });
-              }}
-              onRejectHandoff={async (id, reason) => {
+                })
+              }
+              onRejectHandoff={async (id, reason) =>
                 await runMutation(async (token) => {
                   await rejectHandoffApi(token, id, reason);
-                });
-              }}
+                })
+              }
             />
           )}
 
@@ -1288,57 +1295,63 @@ export function App() {
               knownAgentIds={knownAgentIds}
               retirementReadiness={retirementReadiness}
               busyAction={busyAction}
-              onProposeBlueprint={async (input) => {
+              onValidationError={reportValidationError}
+              onProposeBlueprint={async (input) =>
                 await runMutation(async (token) => {
                   await proposeBlueprintApi(token, input);
-                });
-              }}
-              onReviewBlueprint={async (id, decision, expectedStateVersion) => {
+                })
+              }
+              onReviewBlueprint={async (id, decision, expectedStateVersion) =>
                 await runMutation(async (token) => {
                   await reviewBlueprintApi(token, id, decision, expectedStateVersion);
-                });
-              }}
-              onCompileManifest={async (bpId) => {
+                })
+              }
+              onCompileManifest={async (bpId) =>
                 await runMutation(async (token) => {
                   await compileManifestApi(token, bpId);
-                });
-              }}
-              onEvaluateManifest={async (id, decision, expectedStateVersion, rubricRef) => {
+                })
+              }
+              onEvaluateManifest={async (id, decision, expectedStateVersion, rubricRef) =>
                 await runMutation(async (token) => {
                   await evaluateManifestApi(token, id, decision, expectedStateVersion, rubricRef);
-                });
-              }}
-              onStartTrial={async (id, agentName) => {
+                })
+              }
+              onStartTrial={async (id, agentName) =>
                 await runMutation(async (token) => {
                   await startManifestTrialApi(token, id, agentName);
-                });
-              }}
-              onActivateManifest={async (id, expectedStateVersion) => {
+                })
+              }
+              onActivateManifest={async (id, expectedStateVersion) =>
                 await runMutation(async (token) => {
                   await activateManifestApi(token, id, expectedStateVersion);
-                });
-              }}
-              onDeprecateManifest={async (id, expectedStateVersion) => {
+                })
+              }
+              onDeprecateManifest={async (id, expectedStateVersion) =>
                 await runMutation(async (token) => {
                   await deprecateManifestApi(token, id, expectedStateVersion);
-                });
-              }}
-              onRetireManifest={async (id, expectedStateVersion) => {
+                })
+              }
+              onRetireManifest={async (id, expectedStateVersion) =>
                 await runMutation(async (token) => {
                   await retireManifestApi(token, id, expectedStateVersion);
-                });
-              }}
-              onRevokeManifest={async (id, expectedStateVersion) => {
+                })
+              }
+              onRevokeManifest={async (id, expectedStateVersion) =>
                 await runMutation(async (token) => {
-                  await revokeManifestApi(token, id, expectedStateVersion, 'Revoked via Founder Console v0.2');
-                });
-              }}
+                  await revokeManifestApi(
+                    token,
+                    id,
+                    expectedStateVersion,
+                    'Revoked via Founder Console v0.2',
+                  );
+                })
+              }
               onInspectRetirement={handleInspectRetirement}
               onTransitionAgentLifecycle={async (
                 agentPrincipalId,
                 targetLifecycle,
                 unknownDependencies,
-              ) => {
+              ) =>
                 await runMutation(async (token) => {
                   await transitionAgentLifecycleApi(
                     token,
@@ -1371,8 +1384,8 @@ export function App() {
                       }
                     }
                   }
-                });
-              }}
+                })
+              }
             />
           )}
         </>
