@@ -401,6 +401,16 @@ describe('evaluateSloWindowSnapshot & nearest-rank percentiles (LIFE-05-01, LIFE
     expect(insufficient.eligibleForMaturityPromotion).toBe(false);
     expect(insufficient.blockingReasons).toContain('insufficient_samples');
 
+    const unelapsedWindow = evaluateSloWindowSnapshot(
+      baseHealthySloInput({
+        windowDays: 30,
+        elapsedDays: 29,
+      }),
+    );
+    expect(unelapsedWindow.sloPassed).toBe(true);
+    expect(unelapsedWindow.eligibleForMaturityPromotion).toBe(false);
+    expect(unelapsedWindow.blockingReasons).toEqual(['window_duration_not_elapsed']);
+
     const failedHardGate = evaluateSloWindowSnapshot(
       baseHealthySloInput({ allHardGatesPassed: false }),
     );
@@ -498,6 +508,17 @@ describe('evaluateSloWindowSnapshot & nearest-rank percentiles (LIFE-05-01, LIFE
       'VALIDATION_ERROR',
     );
     expectOpcError(
+      () =>
+        evaluateSloWindowSnapshot(
+          baseHealthySloInput({
+            totalAttempts: 5,
+            minRequiredSamples: 1,
+            latenciesMs: [10, 20, 30, 40, 50, 60],
+          }),
+        ),
+      'VALIDATION_ERROR',
+    );
+    expectOpcError(
       () => evaluateSloWindowSnapshot(baseHealthySloInput({ coldStartCostMicroUsd: -1n })),
       'VALIDATION_ERROR',
     );
@@ -539,6 +560,49 @@ describe('evaluateAssetRetirementDecision & evaluateAssetRollbackSafety (LIFE-05
       blockingReasons: ['critical_guard_requires_explicit_override'],
       totalBlockers: 0,
     });
+
+    const blockedMissingUndefinedReason = evaluateAssetRetirementDecision({
+      assetRef: 'cap:dr-backup-verifier',
+      criticality: 'CRITICAL_GUARD',
+      explicitCriticalOverrideApproval: true,
+      lineageClosureComplete: true,
+      impactedCount: 0,
+      blockers: zeroBlockers(),
+    });
+    expect(blockedMissingUndefinedReason).toEqual({
+      decision: 'BLOCKED',
+      blockingReasons: ['critical_guard_override_reason_required'],
+      totalBlockers: 0,
+    });
+
+    const blockedMissingNullReason = evaluateAssetRetirementDecision({
+      assetRef: 'cap:dr-backup-verifier',
+      criticality: 'CRITICAL_GUARD',
+      explicitCriticalOverrideApproval: true,
+      criticalOverrideReason: null,
+      lineageClosureComplete: true,
+      impactedCount: 0,
+      blockers: zeroBlockers(),
+    });
+    expect(blockedMissingNullReason).toEqual({
+      decision: 'BLOCKED',
+      blockingReasons: ['critical_guard_override_reason_required'],
+      totalBlockers: 0,
+    });
+
+    expectOpcError(
+      () =>
+        evaluateAssetRetirementDecision({
+          assetRef: 'cap:dr-backup-verifier',
+          criticality: 'CRITICAL_GUARD',
+          explicitCriticalOverrideApproval: true,
+          criticalOverrideReason: '   ',
+          lineageClosureComplete: true,
+          impactedCount: 0,
+          blockers: zeroBlockers(),
+        }),
+      'VALIDATION_ERROR',
+    );
 
     const allowed = evaluateAssetRetirementDecision({
       assetRef: 'cap:dr-backup-verifier',
@@ -787,6 +851,47 @@ describe('evaluateProviderContinuitySwitch (LIFE-05-03, CTY-01, CTY-02, DIST-03)
     expect(preserveUnknown.allowed).toBe(true);
     expect(preserveUnknown.unknownActionsPreserved).toBe(true);
     expect(preserveUnknown.recommendedTier).toBe('CORE_ONLY');
+
+    const concurrentViolations = evaluateProviderContinuitySwitch({
+      ...validSwitchBase,
+      drillKind: 'RATE_LIMIT_429',
+      failureCause: 'RATE_LIMIT_429',
+      accountSwitchAttempted: true,
+      unresolvedUnknownActionCount: 2,
+      retryUnknownAttempted: true,
+    });
+    expect(concurrentViolations).toEqual({
+      allowed: false,
+      code: 'FORBIDDEN',
+      recommendedTier: 'CORE_ONLY',
+      effectiveFailoverMode: 'REBUILD',
+      loadsOpaque: false,
+      accountHopBlocked: true,
+      unknownActionsPreserved: false,
+      reasons: [
+        'rate_limit_429_forbids_silent_account_hopping',
+        'unknown_external_effect_forbids_duplicate_retry',
+      ],
+    });
+
+    const hopWithZeroUnknowns = evaluateProviderContinuitySwitch({
+      ...validSwitchBase,
+      drillKind: 'RATE_LIMIT_429',
+      failureCause: 'RATE_LIMIT_429',
+      accountSwitchAttempted: true,
+      unresolvedUnknownActionCount: 0,
+      retryUnknownAttempted: true,
+    });
+    expect(hopWithZeroUnknowns).toEqual({
+      allowed: false,
+      code: 'FORBIDDEN',
+      recommendedTier: 'CAPACITY_LIMITED',
+      effectiveFailoverMode: 'REBUILD',
+      loadsOpaque: false,
+      accountHopBlocked: true,
+      unknownActionsPreserved: true,
+      reasons: ['rate_limit_429_forbids_silent_account_hopping'],
+    });
   });
 
   it('enforces checkpoint counter monotonicity and distinct target lease/manifest bindings with CONFLICT_CAS', () => {
@@ -813,6 +918,22 @@ describe('evaluateProviderContinuitySwitch (LIFE-05-03, CTY-01, CTY-02, DIST-03)
     expect(blankManifest.allowed).toBe(false);
     expect(blankManifest.code).toBe('CONFLICT_CAS');
     expect(blankManifest.reasons).toEqual(['target_lease_or_manifest_not_distinct']);
+
+    const paddedSameLease = evaluateProviderContinuitySwitch({
+      ...validSwitchBase,
+      targetLeaseRef: ` ${validSwitchBase.sourceLeaseRef} `,
+    });
+    expect(paddedSameLease.allowed).toBe(false);
+    expect(paddedSameLease.code).toBe('CONFLICT_CAS');
+    expect(paddedSameLease.reasons).toEqual(['target_lease_or_manifest_not_distinct']);
+
+    const paddedSameManifest = evaluateProviderContinuitySwitch({
+      ...validSwitchBase,
+      targetManifestRef: ` ${validSwitchBase.sourceManifestRef}\t`,
+    });
+    expect(paddedSameManifest.allowed).toBe(false);
+    expect(paddedSameManifest.code).toBe('CONFLICT_CAS');
+    expect(paddedSameManifest.reasons).toEqual(['target_lease_or_manifest_not_distinct']);
   });
 
   it('requires all 6 NATIVE_RESUME preconditions and falls back to REBUILD when unmet', () => {
@@ -912,6 +1033,35 @@ describe('evaluateProviderContinuitySwitch (LIFE-05-03, CTY-01, CTY-02, DIST-03)
     });
     expect(replayed.allowed).toBe(false);
     expect(replayed.reasons).toContain('mcp_irreversible_action_replay_forbidden');
+
+    const missingMcpContext = evaluateProviderContinuitySwitch({
+      ...validSwitchBase,
+      drillKind: 'MCP_DISCONNECT',
+      failureCause: 'TOOL_FAILURE',
+    });
+    expect(missingMcpContext.allowed).toBe(false);
+    expect(missingMcpContext.code).toBe('FORBIDDEN');
+    expect(missingMcpContext.reasons).toEqual(['missing_mcp_context']);
+
+    const unauthenticatedMcp = evaluateProviderContinuitySwitch({
+      ...validSwitchBase,
+      drillKind: 'MCP_DISCONNECT',
+      failureCause: 'TOOL_FAILURE',
+      mcpContext: { ...validMcp, reauthenticated: false },
+    });
+    expect(unauthenticatedMcp.allowed).toBe(false);
+    expect(unauthenticatedMcp.code).toBe('FORBIDDEN');
+    expect(unauthenticatedMcp.reasons).toContain('mcp_reauthentication_required');
+
+    const unrediscoveredMcp = evaluateProviderContinuitySwitch({
+      ...validSwitchBase,
+      drillKind: 'MCP_DISCONNECT',
+      failureCause: 'TOOL_FAILURE',
+      mcpContext: { ...validMcp, schemaRediscovered: false },
+    });
+    expect(unrediscoveredMcp.allowed).toBe(false);
+    expect(unrediscoveredMcp.code).toBe('FORBIDDEN');
+    expect(unrediscoveredMcp.reasons).toContain('mcp_schema_rediscovery_required');
   });
 
   it('preserves stricter degradation tiers across QUOTA_EXHAUSTION and WORKER_DRAIN', () => {
@@ -1034,6 +1184,71 @@ describe('evaluateFairAgingAdmission (ENGX-03)', () => {
       overLimitFreeze: true,
       preservedEmergencyReserve: 0,
     });
+
+    const exactLimit = evaluateFairAgingAdmission({
+      maxRequests: 4,
+      occupiedSlots: 4,
+      emergencyReserve: 1,
+      agingThresholdSec: 30,
+      candidates: [
+        { requestId: 'emerg-at-cap', priority: 100, waitSec: 0, isEmergency: true },
+        { requestId: 'norm-at-cap', priority: 50, waitSec: 0, isEmergency: false },
+      ],
+    });
+    expect(exactLimit).toEqual({
+      admittedIds: [],
+      deferred: [
+        { requestId: 'emerg-at-cap', reason: 'quota_capacity_exhausted', effectiveScore: 100 },
+        { requestId: 'norm-at-cap', reason: 'quota_capacity_exhausted', effectiveScore: 50 },
+      ],
+      projectedOccupiedSlots: 4,
+      overLimitFreeze: true,
+      preservedEmergencyReserve: 0,
+    });
+  });
+
+  it('admits lower-scored emergency into emergencyReserve ahead of aged non-emergency and handles negative priority with aging', () => {
+    const reserveProtected = evaluateFairAgingAdmission({
+      maxRequests: 5,
+      occupiedSlots: 3,
+      emergencyReserve: 2,
+      agingThresholdSec: 30,
+      agingBoostPerWindow: 10,
+      candidates: [
+        { requestId: 'aged-normal', priority: 50, waitSec: 300, isEmergency: false }, // score 150
+        { requestId: 'low-emerg', priority: 1, waitSec: 0, isEmergency: true }, // score 1
+      ],
+    });
+    expect(reserveProtected).toEqual({
+      admittedIds: ['low-emerg'],
+      deferred: [
+        { requestId: 'aged-normal', reason: 'emergency_reserve_protected', effectiveScore: 150 },
+      ],
+      projectedOccupiedSlots: 4,
+      overLimitFreeze: false,
+      preservedEmergencyReserve: 1,
+    });
+
+    const negativePriorityAging = evaluateFairAgingAdmission({
+      maxRequests: 2,
+      occupiedSlots: 0,
+      emergencyReserve: 1,
+      agingThresholdSec: 20,
+      agingBoostPerWindow: 15,
+      candidates: [
+        { requestId: 'neg-aged', priority: -10, waitSec: 60, isEmergency: false }, // -10 + 3*15 = 35
+        { requestId: 'pos-fresh', priority: 20, waitSec: 0, isEmergency: false }, // 20
+      ],
+    });
+    expect(negativePriorityAging).toEqual({
+      admittedIds: ['neg-aged'],
+      deferred: [
+        { requestId: 'pos-fresh', reason: 'emergency_reserve_protected', effectiveScore: 20 },
+      ],
+      projectedOccupiedSlots: 1,
+      overLimitFreeze: false,
+      preservedEmergencyReserve: 1,
+    });
   });
 
   it('validates fair-aging inputs and duplicate requestIds with VALIDATION_ERROR', () => {
@@ -1070,6 +1285,17 @@ describe('evaluateFairAgingAdmission (ENGX-03)', () => {
             { requestId: 'dup', priority: 1, waitSec: 0, isEmergency: false },
             { requestId: 'dup', priority: 2, waitSec: 0, isEmergency: false },
           ],
+        }),
+      'VALIDATION_ERROR',
+    );
+    expectOpcError(
+      () =>
+        evaluateFairAgingAdmission({
+          maxRequests: 2,
+          occupiedSlots: 0,
+          emergencyReserve: 1,
+          agingThresholdSec: 10,
+          candidates: [null as unknown as { requestId: string; priority: number; waitSec: number; isEmergency: boolean }],
         }),
       'VALIDATION_ERROR',
     );

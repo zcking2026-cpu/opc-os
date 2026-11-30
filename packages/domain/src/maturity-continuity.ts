@@ -481,7 +481,7 @@ export function evaluateSloWindowSnapshot(
   const failedAttempts = assertSafeNonNegativeInt('failedAttempts', input.failedAttempts);
   const unknownCount = assertSafeNonNegativeInt('unknownCount', input.unknownCount);
 
-  if (failedAttempts + unknownCount > totalAttempts) {
+  if (BigInt(failedAttempts) + BigInt(unknownCount) > BigInt(totalAttempts)) {
     throw new OpcError(
       'VALIDATION_ERROR',
       'failedAttempts + unknownCount cannot exceed totalAttempts',
@@ -496,11 +496,11 @@ export function evaluateSloWindowSnapshot(
   for (let i = 0; i < input.latenciesMs.length; i += 1) {
     validatedLatencies.push(assertSafeNonNegativeInt(`latenciesMs[${i}]`, input.latenciesMs[i]));
   }
-  if (totalAttempts === 0 && validatedLatencies.length > 0) {
+  if (validatedLatencies.length > totalAttempts) {
     throw new OpcError(
       'VALIDATION_ERROR',
-      'latenciesMs cannot contain samples when totalAttempts is 0',
-      { latencyCount: validatedLatencies.length },
+      'latenciesMs length cannot exceed totalAttempts',
+      { latencyCount: validatedLatencies.length, totalAttempts },
     );
   }
 
@@ -609,6 +609,9 @@ export function evaluateSloWindowSnapshot(
     withinRto;
 
   const blockingReasons: string[] = [];
+  if (elapsedDays < windowDays) {
+    blockingReasons.push('window_duration_not_elapsed');
+  }
   if (!hasRequiredSamples) {
     blockingReasons.push('insufficient_samples');
   }
@@ -728,7 +731,7 @@ export function evaluateAssetRetirementDecision(
   } else if (
     criticality === 'CRITICAL_GUARD' &&
     explicitOverride &&
-    input.criticalOverrideReason === null
+    (input.criticalOverrideReason === undefined || input.criticalOverrideReason === null)
   ) {
     blockingReasons.push('critical_guard_override_reason_required');
   }
@@ -1039,44 +1042,37 @@ export function evaluateProviderContinuitySwitch(
   }
 
   const unknownPreserved = !(unresolvedUnknownActionCount > 0 && retryUnknownAttempted);
+  const accountHopBlocked =
+    (failureCause === 'RATE_LIMIT_429' || drillKind === 'RATE_LIMIT_429') &&
+    accountSwitchAttempted;
+
+  const forbiddenReasons: string[] = [];
+  let forbiddenTier: DegradationTier = currentTier;
 
   if (failureCause === 'LEDGER_OR_AUTHZ_FAILURE') {
-    return denyContinuitySwitch(
-      'FORBIDDEN',
-      'SAFE_STOP',
-      false,
-      !retryUnknownAttempted,
-      ['ledger_or_authz_failure_forces_safe_stop'],
-    );
+    forbiddenReasons.push('ledger_or_authz_failure_forces_safe_stop');
+    forbiddenTier = stricterDegradationTier(forbiddenTier, 'SAFE_STOP');
   }
-
-  if ((failureCause === 'RATE_LIMIT_429' || drillKind === 'RATE_LIMIT_429') && accountSwitchAttempted) {
-    return denyContinuitySwitch(
-      'FORBIDDEN',
-      stricterDegradationTier(currentTier, 'CAPACITY_LIMITED'),
-      true,
-      !retryUnknownAttempted,
-      ['rate_limit_429_forbids_silent_account_hopping'],
-    );
+  if (accountHopBlocked) {
+    forbiddenReasons.push('rate_limit_429_forbids_silent_account_hopping');
+    forbiddenTier = stricterDegradationTier(forbiddenTier, 'CAPACITY_LIMITED');
   }
-
   if (failureCause === 'POLICY_ERROR' && capabilityEscalationAttempted) {
-    return denyContinuitySwitch(
-      'FORBIDDEN',
-      currentTier,
-      false,
-      !retryUnknownAttempted,
-      ['policy_error_forbids_capability_escalation'],
-    );
+    forbiddenReasons.push('policy_error_forbids_capability_escalation');
+    forbiddenTier = stricterDegradationTier(forbiddenTier, currentTier);
+  }
+  if (!unknownPreserved) {
+    forbiddenReasons.push('unknown_external_effect_forbids_duplicate_retry');
+    forbiddenTier = stricterDegradationTier(forbiddenTier, 'CORE_ONLY');
   }
 
-  if (!unknownPreserved) {
+  if (forbiddenReasons.length > 0) {
     return denyContinuitySwitch(
       'FORBIDDEN',
-      stricterDegradationTier(currentTier, 'CORE_ONLY'),
-      false,
-      false,
-      ['unknown_external_effect_forbids_duplicate_retry'],
+      forbiddenTier,
+      accountHopBlocked,
+      unknownPreserved,
+      forbiddenReasons,
     );
   }
 
@@ -1089,22 +1085,24 @@ export function evaluateProviderContinuitySwitch(
       'CONFLICT_CAS',
       currentTier,
       false,
-      true,
+      unknownPreserved,
       ['checkpoint_counter_regression'],
     );
   }
 
+  const trimmedTargetLease = input.targetLeaseRef.trim();
+  const trimmedTargetManifest = input.targetManifestRef.trim();
   if (
-    input.targetLeaseRef.trim().length === 0 ||
-    input.targetManifestRef.trim().length === 0 ||
-    input.targetLeaseRef === sourceLeaseRef ||
-    input.targetManifestRef === sourceManifestRef
+    trimmedTargetLease.length === 0 ||
+    trimmedTargetManifest.length === 0 ||
+    trimmedTargetLease === sourceLeaseRef.trim() ||
+    trimmedTargetManifest === sourceManifestRef.trim()
   ) {
     return denyContinuitySwitch(
       'CONFLICT_CAS',
       currentTier,
       false,
-      true,
+      unknownPreserved,
       ['target_lease_or_manifest_not_distinct'],
     );
   }
@@ -1115,7 +1113,7 @@ export function evaluateProviderContinuitySwitch(
   if (requestedFailoverMode === 'NATIVE_RESUME') {
     const nativeFailures = evaluateNativeResumePreconditions(input.nativeResumeContext);
     if (nativeFailures.length > 0) {
-      return denyContinuitySwitch('FORBIDDEN', currentTier, false, true, nativeFailures);
+      return denyContinuitySwitch('FORBIDDEN', currentTier, false, unknownPreserved, nativeFailures);
     }
     effectiveFailoverMode = 'NATIVE_RESUME';
     loadsOpaque = true;
@@ -1128,7 +1126,7 @@ export function evaluateProviderContinuitySwitch(
         'FORBIDDEN',
         stricterDegradationTier(currentTier, 'CORE_ONLY'),
         false,
-        true,
+        unknownPreserved,
         mcpFailures,
       );
     }
@@ -1234,8 +1232,8 @@ export function evaluateFairAgingAdmission(
 
   const scored: ScoredCandidate[] = [];
   for (let i = 0; i < input.candidates.length; i += 1) {
-    const raw = input.candidates[i]!;
-    const requestId = assertNonBlankString(`candidates[${i}].requestId`, raw.requestId);
+    const rawObj = assertPlainObject(`candidates[${i}]`, input.candidates[i]);
+    const requestId = assertNonBlankString(`candidates[${i}].requestId`, rawObj['requestId']);
     if (seenIds.has(requestId)) {
       throw new OpcError('VALIDATION_ERROR', `Duplicate requestId in candidates: ${requestId}`, {
         requestId,
@@ -1243,9 +1241,9 @@ export function evaluateFairAgingAdmission(
     }
     seenIds.add(requestId);
 
-    const priority = assertSafeInteger(`candidates[${i}].priority`, raw.priority);
-    const waitSec = assertSafeNonNegativeInt(`candidates[${i}].waitSec`, raw.waitSec);
-    const isEmergency = assertBoolean(`candidates[${i}].isEmergency`, raw.isEmergency);
+    const priority = assertSafeInteger(`candidates[${i}].priority`, rawObj['priority']);
+    const waitSec = assertSafeNonNegativeInt(`candidates[${i}].waitSec`, rawObj['waitSec']);
+    const isEmergency = assertBoolean(`candidates[${i}].isEmergency`, rawObj['isEmergency']);
 
     const agingWindows = BigInt(waitSec) / thresholdBig;
     const effectiveScoreBig = BigInt(priority) + agingWindows * boostBig;
