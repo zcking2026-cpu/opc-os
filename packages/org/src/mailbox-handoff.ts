@@ -1109,8 +1109,9 @@ export async function listMailboxMessages(
         conditions.push(`m.message_type = $${params.length}`);
       }
       if (!includeExpired) {
-        conditions.push(`r.state <> 'EXPIRED'`);
-        conditions.push(`m.expires_at > clock_timestamp()`);
+        conditions.push(
+          `(r.state IN ('PROCESSED', 'REJECTED') OR (r.state <> 'EXPIRED' AND m.expires_at > clock_timestamp()))`,
+        );
       }
 
       const res = await tx.client.query<RawMailboxJoinedRow>(

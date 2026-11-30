@@ -259,6 +259,7 @@ export function toDirectCallPolicyRule(policy: DirectCallPolicyView): DirectCall
     sourceOrgId: policy.sourceOrgId,
     targetOrgId: policy.targetOrgId,
     capabilityRef: policy.capabilityRef,
+    permitScope: policy.permitScope,
     active: policy.active,
     maxCostMicroUsd: microUsd(BigInt(policy.maxCostMicroUsd)),
   };
@@ -1061,7 +1062,7 @@ async function collectRetirementBlockers(
             AND sp.id = s.assigned_principal_id
            WHERE s.company_id = t.company_id
              AND s.task_id = t.id
-             AND s.status NOT IN ('SUCCEEDED', 'FAILED', 'CANCELLED')
+             AND s.status NOT IN ('SUCCEEDED', 'FAILED', 'CANCELLED', 'LOST')
              AND sp.org_id = $2
          )
        )`,

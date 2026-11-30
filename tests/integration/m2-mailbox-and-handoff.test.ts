@@ -446,6 +446,63 @@ describe('M2 Task 5: Persistent Mailbox, Two-Party Responsibility Handoff & Shar
       });
       expect(inboxDefault.result.some((m) => m.messageId === shortMsg.result.messageId)).toBe(false);
 
+      // Historical PROCESSED & REJECTED receipts remain visible under default includeExpired: false even after TTL passes!
+      const shortProcessedMsg = await sendAgentMessage(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: senderAgent.result.principalId,
+        recipientId: recipientAgent.result.principalId,
+        taskId: createdTask.result.taskId,
+        messageType: 'EVENT',
+        payload: { kind: 'historical-processed' },
+        ttlMs: 80,
+        idempotencyKey: 'msg-short-processed',
+      });
+      await processMailboxMessage(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: recipientAgent.result.principalId,
+        messageId: shortProcessedMsg.result.messageId,
+        decision: 'PROCESSED',
+        resultRef: 'result:historical-ok',
+        idempotencyKey: 'proc-short-processed',
+      });
+      const shortRejectedMsg = await sendAgentMessage(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: senderAgent.result.principalId,
+        recipientId: recipientAgent.result.principalId,
+        taskId: createdTask.result.taskId,
+        messageType: 'PROPOSAL',
+        payload: { kind: 'historical-rejected' },
+        ttlMs: 80,
+        idempotencyKey: 'msg-short-rejected',
+      });
+      await processMailboxMessage(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: recipientAgent.result.principalId,
+        messageId: shortRejectedMsg.result.messageId,
+        decision: 'REJECTED',
+        resultRef: 'result:historical-rejected',
+        idempotencyKey: 'proc-short-rejected',
+      });
+      await sleepMs(140);
+
+      const inboxAfterHistoricalTtl = await listMailboxMessages(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: recipientAgent.result.principalId,
+      });
+      const processedView = inboxAfterHistoricalTtl.result.find(
+        (m) => m.messageId === shortProcessedMsg.result.messageId,
+      );
+      const rejectedView = inboxAfterHistoricalTtl.result.find(
+        (m) => m.messageId === shortRejectedMsg.result.messageId,
+      );
+      expect(processedView?.state).toBe('PROCESSED');
+      expect(processedView?.isExpired).toBe(true);
+      expect(rejectedView?.state).toBe('REJECTED');
+      expect(rejectedView?.isExpired).toBe(true);
+      expect(
+        inboxAfterHistoricalTtl.result.some((m) => m.messageId === shortMsg.result.messageId),
+      ).toBe(false);
+
       const expiredSweep = await expireDueMailboxMessages(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: seeded.founderPrincipalId,

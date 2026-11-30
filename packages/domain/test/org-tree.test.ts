@@ -260,6 +260,7 @@ describe('computeOrgLcaRoute', () => {
             sourceOrgId: MEDIA,
             targetOrgId: ENGINEERING,
             capabilityRef: 'render.video.v1',
+            permitScope: '*',
             active: false,
             maxCostMicroUsd: microUsd(100_000n),
           },
@@ -284,6 +285,7 @@ describe('computeOrgLcaRoute', () => {
             sourceOrgId: MEDIA,
             targetOrgId: ENGINEERING,
             capabilityRef: 'render.video.v1',
+            permitScope: '*',
             active: true,
             maxCostMicroUsd: microUsd(100_000n),
           },
@@ -306,6 +308,7 @@ describe('computeOrgLcaRoute', () => {
         sourceOrgId: MEDIA,
         targetOrgId: ENGINEERING,
         capabilityRef: 'render.video.v1',
+        permitScope: '*',
         active: true,
         maxCostMicroUsd: microUsd(100_000n),
       },
@@ -334,6 +337,7 @@ describe('computeOrgLcaRoute', () => {
             sourceOrgId: MEDIA,
             targetOrgId: ENGINEERING,
             capabilityRef: 'render.video.v1',
+            permitScope: '*',
             active: true,
             maxCostMicroUsd: microUsd(100_000n),
           },
@@ -355,6 +359,7 @@ describe('computeOrgLcaRoute', () => {
         sourceOrgId: MEDIA,
         targetOrgId: ENGINEERING,
         capabilityRef: 'render.video.v1',
+        permitScope: '*',
         active: true,
         maxCostMicroUsd: microUsd(0n),
       },
@@ -363,6 +368,160 @@ describe('computeOrgLcaRoute', () => {
       estimatedCostMicroUsd: microUsd(0n),
     });
     expect(zeroCostDirect.directCallUsed).toBe(true);
+  });
+
+  it('enforces DirectCallPolicy permitScope fail-closed on blank, disallowed, and wildcard-prefix scopes', () => {
+    // Restricted permitScope blocks unauthorized dataReturnScope -> FORBIDDEN
+    expectOpcError(
+      () =>
+        computeOrgLcaRoute({
+          nodes: makeStandardTree(),
+          sourceOrgId: MEDIA,
+          targetOrgId: ENGINEERING,
+          purpose: 'fast_render',
+          capabilityRef: 'render.video.v1',
+          requestedDataReturnScope: ['finance.secret'],
+          requestDirectCall: true,
+          directCallPolicy: {
+            sourceOrgId: MEDIA,
+            targetOrgId: ENGINEERING,
+            capabilityRef: 'render.video.v1',
+            permitScope: 'public.news',
+            active: true,
+            maxCostMicroUsd: microUsd(100_000n),
+          },
+          maxHops: 4,
+          maxDepth: 2,
+          estimatedCostMicroUsd: microUsd(10_000n),
+        }),
+      'FORBIDDEN',
+    );
+
+    // Partial overlap still fails closed
+    expectOpcError(
+      () =>
+        computeOrgLcaRoute({
+          nodes: makeStandardTree(),
+          sourceOrgId: MEDIA,
+          targetOrgId: ENGINEERING,
+          purpose: 'fast_render',
+          capabilityRef: 'render.video.v1',
+          requestedDataReturnScope: ['public.news', 'finance.secret'],
+          requestDirectCall: true,
+          directCallPolicy: {
+            sourceOrgId: MEDIA,
+            targetOrgId: ENGINEERING,
+            capabilityRef: 'render.video.v1',
+            permitScope: 'public.news, media.draft',
+            active: true,
+            maxCostMicroUsd: microUsd(100_000n),
+          },
+          maxHops: 4,
+          maxDepth: 2,
+          estimatedCostMicroUsd: microUsd(10_000n),
+        }),
+      'FORBIDDEN',
+    );
+
+    // Blank/delimiter-only permitScope fails closed even with empty requestedDataReturnScope
+    for (const blankScope of ['', '   ', ' , , ']) {
+      expectOpcError(
+        () =>
+          computeOrgLcaRoute({
+            nodes: makeStandardTree(),
+            sourceOrgId: MEDIA,
+            targetOrgId: ENGINEERING,
+            purpose: 'fast_render',
+            capabilityRef: 'render.video.v1',
+            requestedDataReturnScope: [],
+            requestDirectCall: true,
+            directCallPolicy: {
+              sourceOrgId: MEDIA,
+              targetOrgId: ENGINEERING,
+              capabilityRef: 'render.video.v1',
+              permitScope: blankScope,
+              active: true,
+              maxCostMicroUsd: microUsd(100_000n),
+            },
+            maxHops: 4,
+            maxDepth: 2,
+            estimatedCostMicroUsd: microUsd(10_000n),
+          }),
+        'FORBIDDEN',
+      );
+    }
+
+    // Wildcard prefix does not match concrete scope
+    expectOpcError(
+      () =>
+        computeOrgLcaRoute({
+          nodes: makeStandardTree(),
+          sourceOrgId: MEDIA,
+          targetOrgId: ENGINEERING,
+          purpose: 'fast_render',
+          capabilityRef: 'render.video.v1',
+          requestedDataReturnScope: ['public.news'],
+          requestDirectCall: true,
+          directCallPolicy: {
+            sourceOrgId: MEDIA,
+            targetOrgId: ENGINEERING,
+            capabilityRef: 'render.video.v1',
+            permitScope: 'public.*',
+            active: true,
+            maxCostMicroUsd: microUsd(100_000n),
+          },
+          maxHops: 4,
+          maxDepth: 2,
+          estimatedCostMicroUsd: microUsd(10_000n),
+        }),
+      'FORBIDDEN',
+    );
+
+    // Exact multi-token permitScope (comma/whitespace separated) allows matching scopes
+    const multiAllowed = computeOrgLcaRoute({
+      nodes: makeStandardTree(),
+      sourceOrgId: MEDIA,
+      targetOrgId: ENGINEERING,
+      purpose: 'fast_render',
+      capabilityRef: 'render.video.v1',
+      requestedDataReturnScope: ['public.news', 'media.draft'],
+      requestDirectCall: true,
+      directCallPolicy: {
+        sourceOrgId: MEDIA,
+        targetOrgId: ENGINEERING,
+        capabilityRef: 'render.video.v1',
+        permitScope: 'public.news, media.draft',
+        active: true,
+        maxCostMicroUsd: microUsd(100_000n),
+      },
+      maxHops: 4,
+      maxDepth: 2,
+      estimatedCostMicroUsd: microUsd(10_000n),
+    });
+    expect(multiAllowed.directCallUsed).toBe(true);
+
+    // Wildcard '*' permits any valid non-blank scope
+    const wildcardAllowed = computeOrgLcaRoute({
+      nodes: makeStandardTree(),
+      sourceOrgId: MEDIA,
+      targetOrgId: ENGINEERING,
+      purpose: 'fast_render',
+      capabilityRef: 'render.video.v1',
+      requestedDataReturnScope: ['finance.secret'],
+      requestDirectCall: true,
+      directCallPolicy: {
+        sourceOrgId: MEDIA,
+        targetOrgId: ENGINEERING,
+        capabilityRef: 'render.video.v1',
+        permitScope: ' * ',
+        active: true,
+        maxCostMicroUsd: microUsd(100_000n),
+      },
+      maxHops: 4,
+      maxDepth: 2,
+      estimatedCostMicroUsd: microUsd(10_000n),
+    });
+    expect(wildcardAllowed.directCallUsed).toBe(true);
   });
 
   it('rejects maxHops/maxDepth overflow and non-monotonic hop/depth counters', () => {

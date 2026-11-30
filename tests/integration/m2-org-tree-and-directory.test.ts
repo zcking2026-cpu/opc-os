@@ -1394,6 +1394,32 @@ describe('M2 Task 3: @opc/org Recursive Org Tree, Service Directory & Blueprint 
         idempotencyKey: 'cancel-null-org-step-task',
       });
 
+      // Terminal step status 'LOST' assigned to a target-org principal on an active parent-org task MUST NOT block retirement.
+      const activeParentWithLostStep = await createTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-parent-lost-step',
+        orgId: executive.id,
+        title: 'Active parent task with LOST target-org step',
+        steps: [
+          {
+            stepKey: 'lost-step',
+            title: 'Lost step on target org',
+            assignedPrincipalId: labHuman.result.principalId,
+          },
+          {
+            stepKey: 'exec-step',
+            title: 'Active step on executive org',
+          },
+        ],
+      });
+      await pool.query(
+        `UPDATE opc.step
+         SET status = 'LOST', updated_at = clock_timestamp()
+         WHERE company_id = $1 AND id = $2`,
+        [seeded.companyId, activeParentWithLostStep.result.steps[0]!.stepId],
+      );
+
       const retired = await transitionOrganizationStatus(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: seeded.founderPrincipalId,

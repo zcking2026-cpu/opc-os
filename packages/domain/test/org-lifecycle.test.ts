@@ -264,6 +264,29 @@ describe('Evolution Firewall & 3-domain Separation of Duties', () => {
     if (!emptyDomains.allowed) {
       expect(emptyDomains.code).toBe('FORBIDDEN');
     }
+
+    for (const hyphenated of [
+      'evolution-firewall',
+      'authz-policy',
+      'budget-ledger',
+      'packages/stop-recovery/index.ts',
+    ]) {
+      const hyphenDecision = evaluateEvolutionFirewall({
+        touchedDomains: [hyphenated],
+        authorPrincipalId: AUTHOR,
+      });
+      expect(hyphenDecision.allowed).toBe(false);
+      if (!hyphenDecision.allowed) {
+        expect(hyphenDecision.code).toBe('FORBIDDEN');
+        expect(hyphenDecision.violatedDomains).toEqual([hyphenated]);
+      }
+    }
+
+    const benignHyphenated = evaluateEvolutionFirewall({
+      touchedDomains: ['media-ops'],
+      authorPrincipalId: AUTHOR,
+    });
+    expect(benignHyphenated).toEqual({ allowed: true });
   });
 
   it('rejects self-review, self-eval, self-approve, and omitted compilerPrincipalId SoD gaps while passing distinct principals', () => {

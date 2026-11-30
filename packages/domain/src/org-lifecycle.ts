@@ -305,9 +305,17 @@ function findProtectedDomainViolations(touchedDomains: readonly string[]): strin
       violated.push(trimmed.length > 0 ? trimmed : '<blank>');
       continue;
     }
+    const normalizedHyphens = normalized.replaceAll('-', '_');
     const hitsProtected =
       PROTECTED_EVOLUTION_DOMAIN_SET.has(normalized) ||
-      normalized.split(/[/\\:.]+/).some((segment) => PROTECTED_EVOLUTION_DOMAIN_SET.has(segment));
+      PROTECTED_EVOLUTION_DOMAIN_SET.has(normalizedHyphens) ||
+      normalized
+        .split(/[/\\:.]+/)
+        .some(
+          (segment) =>
+            PROTECTED_EVOLUTION_DOMAIN_SET.has(segment) ||
+            PROTECTED_EVOLUTION_DOMAIN_SET.has(segment.replaceAll('-', '_')),
+        );
     if (hitsProtected) {
       violated.push(trimmed);
     }

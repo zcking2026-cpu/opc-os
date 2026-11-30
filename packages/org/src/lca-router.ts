@@ -1028,16 +1028,44 @@ async function resolveServiceContractForRoute(
   }
 
   if (requestedCapabilityRef !== null) {
-    const activeMatches = await listServiceContractsInTx(client, targetCompanyId, {
+    const capabilityContracts = await listServiceContractsInTx(client, targetCompanyId, {
       capabilityRef: requestedCapabilityRef,
-      status: 'ACTIVE',
     });
+    const activeMatches = capabilityContracts.filter((c) => c.status === 'ACTIVE');
     const matched =
       requestedVersion !== null
         ? activeMatches.find((c) => c.version === requestedVersion)
         : activeMatches[0];
     if (matched === undefined) {
       const versionLabel = requestedVersion !== null ? `@v${requestedVersion}` : '';
+      if (explicitTargetOrgId !== null) {
+        const versionFiltered =
+          requestedVersion !== null
+            ? capabilityContracts.filter((c) => c.version === requestedVersion)
+            : capabilityContracts;
+        const nonActive = versionFiltered.find((c) => c.status !== 'ACTIVE');
+        if (nonActive !== undefined) {
+          throw new OpcError(
+            'INVALID_STATE_TRANSITION',
+            `Service contract for capability "${requestedCapabilityRef}${versionLabel}" is ${nonActive.status}, expected ACTIVE`,
+            {
+              capabilityRef: requestedCapabilityRef,
+              serviceVersion: requestedVersion,
+              serviceContractId: nonActive.serviceContractId,
+              status: nonActive.status,
+            },
+          );
+        }
+        throw new OpcError(
+          'NOT_FOUND_OR_FORBIDDEN',
+          `No active service contract found for capability "${requestedCapabilityRef}${versionLabel}"`,
+          {
+            capabilityRef: requestedCapabilityRef,
+            serviceVersion: requestedVersion,
+            targetOrgId: explicitTargetOrgId,
+          },
+        );
+      }
       return {
         contract: null,
         blockReason: `No active service contract found for capability "${requestedCapabilityRef}${versionLabel}" after escalating to root organization`,
@@ -1457,7 +1485,16 @@ export async function routeOrgRequest(
       // Resolvable target handling: validate dataReturnScope subset & recipient, compute LCA route, persist route + REQUEST message.
       let effectiveDataReturnScope: readonly string[];
       if (requestedDataReturnScope !== undefined) {
-        if (matchedContract !== null) {
+        if (matchedContract === null) {
+          if (requestedDataReturnScope.length > 0) {
+            throw new OpcError(
+              'FORBIDDEN',
+              'Contract-less routes cannot grant dataReturnScope without an active service contract',
+              { requestedDataReturnScope, targetOrgId: resolvedTargetOrgId },
+            );
+          }
+          effectiveDataReturnScope = [];
+        } else {
           const allowedSet = new Set(matchedContract.dataReturnScope);
           const forbiddenScopes = requestedDataReturnScope.filter((s) => !allowedSet.has(s));
           if (forbiddenScopes.length > 0) {
@@ -1471,8 +1508,8 @@ export async function routeOrgRequest(
               },
             );
           }
+          effectiveDataReturnScope = requestedDataReturnScope;
         }
-        effectiveDataReturnScope = requestedDataReturnScope;
       } else {
         effectiveDataReturnScope =
           matchedContract !== null ? [...matchedContract.dataReturnScope] : [];
@@ -1509,6 +1546,7 @@ export async function routeOrgRequest(
         targetOrgId: resolvedTargetOrgId,
         purpose,
         ...(effectiveCapabilityRef !== null ? { capabilityRef: effectiveCapabilityRef } : {}),
+        requestedDataReturnScope: effectiveDataReturnScope,
         maxHops,
         maxDepth,
         currentHopCount,
@@ -1810,6 +1848,7 @@ export async function recomputeOrgRoute(
         targetOrgId: prevTargetOrgId,
         purpose: latestRow.purpose,
         ...(capabilityRef !== undefined ? { capabilityRef } : {}),
+        requestedDataReturnScope: prevDataReturnScope,
         maxHops: latestRow.max_hops,
         maxDepth: latestRow.max_depth,
         currentHopCount: latestRow.hop_count,
@@ -2549,7 +2588,14 @@ export async function reviewGoal(
       const targetTaskId = taskId(lookupRow.task_id);
 
       // Canonical lock order: company_guard -> task -> goal_version.
-      await lockTaskForUpdate(tx.client, tx.companyId, targetTaskId);
+      const taskRow = await lockTaskForUpdate(tx.client, tx.companyId, targetTaskId);
+      if (TERMINAL_OR_CANCELLING_TASK_STATUSES.has(taskRow.status)) {
+        throw new OpcError(
+          'INVALID_STATE_TRANSITION',
+          `Cannot review goal for task in status ${taskRow.status}`,
+          { taskId: targetTaskId, status: taskRow.status },
+        );
+      }
 
       const goalsRes = await tx.client.query<RawGoalVersionRow>(
         `SELECT ${GOAL_VERSION_COLUMNS}
@@ -2916,7 +2962,14 @@ export async function validatePlan(
       const targetTaskId = taskId(lookupRow.task_id);
 
       // Canonical lock order: company_guard -> task -> plan_version.
-      await lockTaskForUpdate(tx.client, tx.companyId, targetTaskId);
+      const taskRow = await lockTaskForUpdate(tx.client, tx.companyId, targetTaskId);
+      if (TERMINAL_OR_CANCELLING_TASK_STATUSES.has(taskRow.status)) {
+        throw new OpcError(
+          'INVALID_STATE_TRANSITION',
+          `Cannot validate plan for task in status ${taskRow.status}`,
+          { taskId: targetTaskId, status: taskRow.status },
+        );
+      }
 
       const planRow = (
         await tx.client.query<RawPlanVersionRow>(

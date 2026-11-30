@@ -434,6 +434,10 @@ function sha256Hex(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
 }
 
+function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 function dedupeStrings(values: readonly string[]): readonly string[] {
   const seen = new Set<string>();
   const out: string[] = [];
@@ -527,7 +531,7 @@ function validateAndOrderDependenciesDag(
     byId.set(dep.id, {
       id: dep.id,
       version: dep.version,
-      dependsOn: [...dep.dependsOn].sort((a, b) => a.localeCompare(b)),
+      dependsOn: [...dep.dependsOn].sort(compareCodeUnits),
     });
   }
 
@@ -564,7 +568,7 @@ function validateAndOrderDependenciesDag(
       ready.push(id);
     }
   }
-  ready.sort((a, b) => a.localeCompare(b));
+  ready.sort(compareCodeUnits);
 
   const ordered: PinnedManifestDependency[] = [];
   while (ready.length > 0) {
@@ -576,7 +580,7 @@ function validateAndOrderDependenciesDag(
       inDegree.set(nextId, nextDeg);
       if (nextDeg === 0) {
         ready.push(nextId);
-        ready.sort((a, b) => a.localeCompare(b));
+        ready.sort(compareCodeUnits);
       }
     }
   }
@@ -585,7 +589,7 @@ function validateAndOrderDependenciesDag(
     const cycleNodes = [...inDegree.entries()]
       .filter(([, deg]) => deg > 0)
       .map(([id]) => id)
-      .sort((a, b) => a.localeCompare(b));
+      .sort(compareCodeUnits);
     throw new OpcError(
       'VALIDATION_ERROR',
       `Circular dependency detected in blueprint dependencies: ${cycleNodes.join(', ')}`,
@@ -1072,13 +1076,13 @@ async function fenceAlreadyLockedLeasesInTx(
   return { revokedLeaseIds, fencedStepIds, lostRunIds };
 }
 
-async function revokeTokensAndBindingsForPrincipalsInTx(
+async function revokeApiTokensForPrincipalsInTx(
   client: PoolClient,
   targetCompanyId: CompanyId,
   targetPrincipalIds: readonly PrincipalId[],
-): Promise<{ readonly revokedTokenCount: number; readonly revokedBindingIds: readonly string[] }> {
+): Promise<number> {
   if (targetPrincipalIds.length === 0) {
-    return { revokedTokenCount: 0, revokedBindingIds: [] };
+    return 0;
   }
 
   const tokenRes = await client.query<{ readonly id: string }>(
@@ -1089,6 +1093,24 @@ async function revokeTokensAndBindingsForPrincipalsInTx(
        AND revoked_at IS NULL
      RETURNING id`,
     [targetCompanyId, targetPrincipalIds],
+  );
+
+  return tokenRes.rows.length;
+}
+
+async function revokeTokensAndBindingsForPrincipalsInTx(
+  client: PoolClient,
+  targetCompanyId: CompanyId,
+  targetPrincipalIds: readonly PrincipalId[],
+): Promise<{ readonly revokedTokenCount: number; readonly revokedBindingIds: readonly string[] }> {
+  if (targetPrincipalIds.length === 0) {
+    return { revokedTokenCount: 0, revokedBindingIds: [] };
+  }
+
+  const revokedTokenCount = await revokeApiTokensForPrincipalsInTx(
+    client,
+    targetCompanyId,
+    targetPrincipalIds,
   );
 
   const bindingRes = await client.query<{ readonly id: string }>(
@@ -1102,7 +1124,7 @@ async function revokeTokensAndBindingsForPrincipalsInTx(
   );
 
   return {
-    revokedTokenCount: tokenRes.rows.length,
+    revokedTokenCount,
     revokedBindingIds: bindingRes.rows.map((r) => r.id),
   };
 }
@@ -1178,7 +1200,7 @@ export async function collectAgentRetirementBlockersInTx(
          SELECT COUNT(DISTINCT s.id)::bigint
          FROM opc.step s
          WHERE s.company_id = $1
-           AND s.status NOT IN ('SUCCEEDED', 'FAILED', 'CANCELLED')
+           AND s.status NOT IN ('SUCCEEDED', 'FAILED', 'CANCELLED', 'LOST')
            AND s.assigned_principal_id = $2
        ) AS cnt`,
     [validCompanyId, validAgentId],
@@ -1309,10 +1331,7 @@ export async function proposeBlueprint(
   );
   const dependencies = normalizeBlueprintDependencies(input.dependencies);
 
-  if (!Array.isArray(input.touchedDomains)) {
-    throw new OpcError('VALIDATION_ERROR', 'touchedDomains must be an array of strings');
-  }
-  const touchedDomains = [...input.touchedDomains];
+  const touchedDomains = normalizeNonEmptyStringList(input.touchedDomains, 'touchedDomains');
   if (input.touchesProtectedFlag !== undefined && typeof input.touchesProtectedFlag !== 'boolean') {
     throw new OpcError('VALIDATION_ERROR', 'touchesProtectedFlag must be a boolean');
   }
@@ -1794,8 +1813,8 @@ export async function compileManifest(
             : microUsd(0n);
         const effectiveTrialCap = requestedTrialCap ?? bpTrialCap;
 
-        const allowedOperations = [...bpSpec.allowedOperations].sort((a, b) => a.localeCompare(b));
-        const requiredGrants = [...bpSpec.requestedGrants].sort((a, b) => a.localeCompare(b));
+        const allowedOperations = [...bpSpec.allowedOperations].sort(compareCodeUnits);
+        const requiredGrants = [...bpSpec.requestedGrants].sort(compareCodeUnits);
         const compiledSpec: Record<string, unknown> = {
           blueprintId: bpRow.id,
           blueprintKey: bpRow.blueprint_key,
@@ -3483,7 +3502,13 @@ export async function transitionAgentLifecycle(
 
       let revokedTokenCount = 0;
       let revokedBindingCount = 0;
-      if (input.targetLifecycle === 'QUARANTINED' || input.targetLifecycle === 'RETIRED') {
+      if (input.targetLifecycle === 'QUARANTINED') {
+        revokedTokenCount = await revokeApiTokensForPrincipalsInTx(
+          tx.client,
+          tx.companyId,
+          [targetAgentId],
+        );
+      } else if (input.targetLifecycle === 'RETIRED') {
         const revoked = await revokeTokensAndBindingsForPrincipalsInTx(
           tx.client,
           tx.companyId,

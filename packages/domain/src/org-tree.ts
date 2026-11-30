@@ -29,6 +29,7 @@ export interface DirectCallPolicyRule {
   readonly sourceOrgId: OrgId;
   readonly targetOrgId: OrgId;
   readonly capabilityRef: string;
+  readonly permitScope: string;
   readonly active: boolean;
   readonly maxCostMicroUsd: MicroUsd;
 }
@@ -39,6 +40,7 @@ export interface ComputeOrgLcaRouteInput {
   readonly targetOrgId: OrgId;
   readonly purpose: string;
   readonly capabilityRef?: string;
+  readonly requestedDataReturnScope?: readonly string[];
   readonly maxHops: number;
   readonly maxDepth: number;
   readonly currentHopCount?: number;
@@ -415,6 +417,33 @@ function assertOrgExistsAndActive(
   return node;
 }
 
+function policyPermitsRequestedScopes(
+  permitScope: string,
+  requestedScopes: readonly string[],
+): boolean {
+  if (typeof permitScope !== 'string') {
+    return false;
+  }
+  const trimmed = permitScope.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  for (const scope of requestedScopes) {
+    if (typeof scope !== 'string' || scope.trim().length === 0) {
+      return false;
+    }
+  }
+  if (trimmed === '*') {
+    return true;
+  }
+  const tokens = trimmed.split(/[\s,]+/).filter((token) => token.length > 0);
+  if (tokens.length === 0) {
+    return false;
+  }
+  const allowedSet = new Set(tokens);
+  return requestedScopes.every((scope) => allowedSet.has(scope));
+}
+
 function resolveDirectCallAllowance(input: ComputeOrgLcaRouteInput): void {
   const policies: DirectCallPolicyRule[] = [];
   if (input.directCallPolicy !== undefined && input.directCallPolicy !== null) {
@@ -454,6 +483,23 @@ function resolveDirectCallAllowance(input: ComputeOrgLcaRouteInput): void {
     );
   }
 
+  const requestedScopes = input.requestedDataReturnScope ?? [];
+  const scopeMatchingPolicies = matchingActivePolicies.filter((policy) =>
+    policyPermitsRequestedScopes(policy.permitScope, requestedScopes),
+  );
+  if (scopeMatchingPolicies.length === 0) {
+    throw new OpcError(
+      'FORBIDDEN',
+      'Direct cross-org call requested dataReturnScope exceeds DirectCallPolicy permitScope',
+      {
+        sourceOrgId: input.sourceOrgId,
+        targetOrgId: input.targetOrgId,
+        capabilityRef,
+        requestedDataReturnScope: requestedScopes,
+      },
+    );
+  }
+
   if (input.estimatedCostMicroUsd === undefined) {
     throw new OpcError(
       'VALIDATION_ERROR',
@@ -467,7 +513,7 @@ function resolveDirectCallAllowance(input: ComputeOrgLcaRouteInput): void {
   }
 
   const estimatedCost = input.estimatedCostMicroUsd;
-  const withinBudget = matchingActivePolicies.some(
+  const withinBudget = scopeMatchingPolicies.some(
     (policy) => estimatedCost <= policy.maxCostMicroUsd,
   );
   if (!withinBudget) {

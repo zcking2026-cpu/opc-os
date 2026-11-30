@@ -2013,4 +2013,348 @@ describe('M2 Task 6: Dynamic HR, Deterministic Compiler, Evolution Firewall & 7-
       );
     });
   });
+
+  it('supports manifest-bound QUARANTINED->SUSPENDED->ACTIVE recovery, excludes LOST steps from retirement blockers, normalizes touchedDomains, and compiles deterministically by code units', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const seeded = await bootstrapCompany(pool, {
+        companyName: 'HR Fix Wave Corp',
+        capMicroUsd: microUsd(30_000_000n),
+        quotaPolicy: DEFAULT_QUOTA,
+        idempotencyKey: 'boot-hr-fixwave',
+      });
+      const bus = new CommandBus(pool);
+
+      const orgTree = await installInitialOrgBlueprint(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'org-hr-fixwave',
+      });
+      const { executive, media, engineering, hr, audit } = orgTree.result.orgs;
+
+      const author = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'fw-author-hr',
+        kind: 'human',
+        name: 'FW-Author',
+        orgId: hr.id,
+        permissions: ['agent.lifecycle.manage', 'view.query'],
+      });
+      const reviewer = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'fw-reviewer-hr',
+        kind: 'human',
+        name: 'FW-Reviewer',
+        orgId: hr.id,
+        permissions: ['agent.lifecycle.manage', 'view.query'],
+      });
+      const compiler = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'fw-compiler-eng',
+        kind: 'service',
+        name: 'FW-Compiler',
+        orgId: engineering.id,
+        permissions: [
+          'agent.lifecycle.manage',
+          'view.query',
+          'task.create',
+          'task.transition',
+          'step.claim',
+        ],
+      });
+      const evaluator = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'fw-evaluator-audit',
+        kind: 'human',
+        name: 'FW-Evaluator',
+        orgId: audit.id,
+        permissions: ['agent.lifecycle.manage', 'view.query'],
+      });
+      const approver = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'fw-approver-exec',
+        kind: 'human',
+        name: 'FW-Approver',
+        orgId: executive.id,
+        permissions: [
+          'agent.lifecycle.manage',
+          'view.query',
+          'task.create',
+          'task.transition',
+          'step.claim',
+        ],
+      });
+
+      // Blank touchedDomains rejected VALIDATION_ERROR; hyphenated protected domain rejected FORBIDDEN.
+      await expectOpcErrorCode(
+        proposeBlueprint(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: author.result.principalId,
+          idempotencyKey: 'fw-bp-blank-domain',
+          blueprintKey: 'media.blank_domain',
+          homeOrgId: media.id,
+          roleRef: 'role://media/worker',
+          missionRef: 'mission://media/work',
+          gapRationale: 'Blank domain check',
+          costComparison: '0',
+          requestedGrants: ['task.create'],
+          allowedOperations: ['CreateTask'],
+          touchedDomains: ['   '],
+        }),
+        'VALIDATION_ERROR',
+      );
+      await expectOpcErrorCode(
+        proposeBlueprint(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: author.result.principalId,
+          idempotencyKey: 'fw-bp-hyphen-protected',
+          blueprintKey: 'media.hyphen_protected',
+          homeOrgId: media.id,
+          roleRef: 'role://media/worker',
+          missionRef: 'mission://media/work',
+          gapRationale: 'Hyphen bypass check',
+          costComparison: '0',
+          requestedGrants: ['task.create'],
+          allowedOperations: ['CreateTask'],
+          touchedDomains: ['evolution-firewall'],
+        }),
+        'FORBIDDEN',
+      );
+
+      // 1. Propose blueprint with unnormalized touchedDomains [' media ', 'media'] and mixed-case unsorted ops/grants/DAG.
+      const bp = await proposeBlueprint(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: author.result.principalId,
+        idempotencyKey: 'fw-bp-normalized',
+        blueprintKey: 'media.deterministic',
+        homeOrgId: media.id,
+        roleRef: 'role://media/deterministic',
+        missionRef: 'mission://media/deterministic',
+        gapRationale: 'Verify touchedDomains normalization and code-unit deterministic compilation',
+        costComparison: '0',
+        requestedGrants: ['view.query', 'step.claim', 'task.create'],
+        allowedOperations: ['a_op', 'Z_op'],
+        dependencies: [
+          { id: 'm-dep', version: '1.0.0', dependsOn: ['z-dep', 'A-dep'] },
+          { id: 'z-dep', version: '1.0.0' },
+          { id: 'A-dep', version: '1.0.0' },
+        ],
+        touchedDomains: [' media ', 'media'],
+      });
+      expect(bp.result.touchedDomains).toEqual(['media']);
+
+      const persistedDomains = await pool.query<{ readonly touched_domains_json: unknown }>(
+        'SELECT touched_domains_json FROM opc.agent_blueprint_version WHERE company_id = $1 AND id = $2',
+        [seeded.companyId, bp.result.blueprintId],
+      );
+      expect(persistedDomains.rows[0]?.touched_domains_json).toEqual(['media']);
+
+      await reviewBlueprint(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: reviewer.result.principalId,
+        idempotencyKey: 'fw-bp-normalized-approve',
+        blueprintId: bp.result.blueprintId,
+        decision: 'APPROVE',
+        expectedStateVersion: 1,
+      });
+
+      const compiledA = await compileManifest(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: compiler.result.principalId,
+        idempotencyKey: 'fw-compile-a',
+        blueprintId: bp.result.blueprintId,
+      });
+      const compiledB = await compileManifest(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: compiler.result.principalId,
+        idempotencyKey: 'fw-compile-b',
+        blueprintId: bp.result.blueprintId,
+      });
+
+      // UTF-16 code-unit sorting puts 'Z_op' before 'a_op' and 'A-dep' before 'z-dep' regardless of host ICU locale.
+      expect(compiledA.result.allowedOperations).toEqual(['Z_op', 'a_op']);
+      expect(compiledA.result.requiredGrants).toEqual(['step.claim', 'task.create', 'view.query']);
+      expect(compiledA.result.pinnedDependencies).toEqual([
+        { id: 'A-dep', version: '1.0.0', dependsOn: [] },
+        { id: 'z-dep', version: '1.0.0', dependsOn: [] },
+        { id: 'm-dep', version: '1.0.0', dependsOn: ['A-dep', 'z-dep'] },
+      ]);
+      expect(compiledA.result.compiledSpec['touchedDomains']).toEqual(['media']);
+      const expectedCompiledSpec: Record<string, unknown> = {
+        blueprintId: bp.result.blueprintId,
+        blueprintKey: 'media.deterministic',
+        blueprintVersionNum: 1,
+        manifestKey: 'media.deterministic',
+        homeOrgId: media.id,
+        roleRef: 'role://media/deterministic',
+        missionRef: 'mission://media/deterministic',
+        gapRationale: 'Verify touchedDomains normalization and code-unit deterministic compilation',
+        costComparison: '0',
+        allowedOperations: ['Z_op', 'a_op'],
+        pinnedDependencies: [
+          { id: 'A-dep', version: '1.0.0', dependsOn: [] },
+          { id: 'z-dep', version: '1.0.0', dependsOn: [] },
+          { id: 'm-dep', version: '1.0.0', dependsOn: ['A-dep', 'z-dep'] },
+        ],
+        requiredGrants: ['step.claim', 'task.create', 'view.query'],
+        touchedDomains: ['media'],
+        evaluationRef: null,
+        retirementRuleRef: null,
+        trialBudgetCapMicroUsd: '0',
+      };
+      expect(compiledA.result.contentHash).toBe(sha256Hex(canonicalizeJson(expectedCompiledSpec)));
+      expect(compiledB.result.contentHash).toBe(compiledA.result.contentHash);
+
+      // 2. Manifest-bound agent ACTIVE -> QUARANTINED -> SUSPENDED -> ACTIVE recovery (token revoked, binding kept!).
+      await evaluateManifest(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: evaluator.result.principalId,
+        idempotencyKey: 'fw-eval-a',
+        manifestId: compiledA.result.manifestId,
+        decision: 'PASS_TO_TRIAL',
+        expectedStateVersion: 1,
+        rubricRef: 'rubric://deterministic',
+      });
+      const trial = await startManifestTrial(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: reviewer.result.principalId,
+        idempotencyKey: 'fw-trial-a',
+        manifestId: compiledA.result.manifestId,
+        agentName: 'Bound-Recoverable-Agent',
+        issueApiToken: true,
+        tokenLabel: 'bound-token',
+      });
+      await activateManifest(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: approver.result.principalId,
+        idempotencyKey: 'fw-activate-a',
+        manifestId: compiledA.result.manifestId,
+        expectedStateVersion: 2,
+        agentPrincipalId: trial.result.agentPrincipalId,
+      });
+      expect(await resolveBearerToken(pool, trial.result.apiToken!)).not.toBeNull();
+
+      const quarantined = await transitionAgentLifecycle(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'fw-quarantine-bound',
+        agentPrincipalId: trial.result.agentPrincipalId,
+        targetLifecycle: 'QUARANTINED',
+        reason: 'Temporary containment',
+      });
+      expect(quarantined.result.agentLifecycle).toBe('QUARANTINED');
+      expect(quarantined.result.revokedTokenCount).toBe(1);
+      expect(quarantined.result.revokedBindingCount).toBe(0);
+      expect(await resolveBearerToken(pool, trial.result.apiToken!)).toBeNull();
+
+      const bindingCheck = await pool.query<{ readonly revoked_at: Date | null }>(
+        'SELECT revoked_at FROM opc.agent_instance_binding WHERE company_id = $1 AND principal_id = $2',
+        [seeded.companyId, trial.result.agentPrincipalId],
+      );
+      expect(bindingCheck.rows[0]?.revoked_at).toBeNull();
+
+      const suspendedFromQuarantine = await transitionAgentLifecycle(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'fw-suspend-from-quarantine',
+        agentPrincipalId: trial.result.agentPrincipalId,
+        targetLifecycle: 'SUSPENDED',
+      });
+      expect(suspendedFromQuarantine.result.agentLifecycle).toBe('SUSPENDED');
+
+      const reactivated = await transitionAgentLifecycle(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'fw-reactivate-bound',
+        agentPrincipalId: trial.result.agentPrincipalId,
+        targetLifecycle: 'ACTIVE',
+      });
+      expect(reactivated.result.agentLifecycle).toBe('ACTIVE');
+      expect(reactivated.result.active).toBe(true);
+
+      // 3. Terminal step status 'LOST' assigned to agent on an active founder-owned task MUST NOT block safe retirement.
+      const founderTaskWithLostStep = await createTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        orgId: executive.id,
+        title: 'Task with LOST step assigned to bound agent',
+        steps: [
+          {
+            stepKey: 'lost-step',
+            title: 'Lost step',
+            assignedPrincipalId: trial.result.agentPrincipalId,
+          },
+          {
+            stepKey: 'other-step',
+            title: 'Unassigned step',
+          },
+        ],
+        idempotencyKey: 'fw-task-lost-step',
+      });
+      await transitionTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        taskId: founderTaskWithLostStep.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: founderTaskWithLostStep.result.version,
+        idempotencyKey: 'fw-task-lost-ready',
+      });
+      await pool.query(
+        `UPDATE opc.step SET status = 'LOST', updated_at = clock_timestamp()
+         WHERE company_id = $1 AND id = $2`,
+        [seeded.companyId, founderTaskWithLostStep.result.steps[0]!.stepId],
+      );
+
+      const readiness = await inspectRetirementReadiness(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        agentPrincipalId: trial.result.agentPrincipalId,
+      });
+      expect(readiness.result.ready).toBe(true);
+      expect(readiness.result.counts.openObligations).toBe(0);
+
+      // 4. Meanwhile revokeManifest revokes bindings + sets manifest REVOKED -> agent CANNOT recover to ACTIVE!
+      const revRes = await revokeManifest(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'fw-revoke-manifest-a',
+        manifestId: compiledA.result.manifestId,
+        expectedStateVersion: 3,
+        reason: 'Permanent revocation',
+      });
+      expect(revRes.result.revokedBindingIds).toHaveLength(1);
+      await transitionAgentLifecycle(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'fw-suspend-revoked-agent',
+        agentPrincipalId: trial.result.agentPrincipalId,
+        targetLifecycle: 'SUSPENDED',
+      });
+      await expectOpcErrorCode(
+        transitionAgentLifecycle(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'fw-reactivate-revoked-fail',
+          agentPrincipalId: trial.result.agentPrincipalId,
+          targetLifecycle: 'ACTIVE',
+        }),
+        'INVALID_STATE_TRANSITION',
+      );
+
+      // Retire the suspended agent cleanly (verifying LOST step does not block RETIRED transition).
+      const retiredAgent = await transitionAgentLifecycle(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'fw-retire-with-lost-step',
+        agentPrincipalId: trial.result.agentPrincipalId,
+        targetLifecycle: 'RETIRED',
+      });
+      expect(retiredAgent.result.agentLifecycle).toBe('RETIRED');
+      expect(retiredAgent.result.revokedBindingCount).toBe(0);
+    });
+  });
 });

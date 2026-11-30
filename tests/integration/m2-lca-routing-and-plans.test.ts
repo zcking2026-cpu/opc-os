@@ -995,6 +995,131 @@ describe('M2 Task 4: @opc/org LCA Routing, DataReleaseGate, Mid-Flight Rerouting
       expect(recomputedDirect.result.routeVersion).toBe(2);
       expect(recomputedDirect.result.status).toBe('RECOMPUTED');
       expect(recomputedDirect.result.directCallUsed).toBe(true);
+
+      // DirectCallPolicy.permitScope enforcement on both routeOrgRequest & recomputeOrgRoute:
+      await registerServiceContract(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        orgId: engineering.id,
+        capabilityRef: 'eng.secret_or_public',
+        version: 1,
+        inputSchema: {},
+        outputSchema: {},
+        requiredGrants: ['org.request.route'],
+        dataReturnScope: ['public.news', 'finance.secret'],
+        costModel: { fixedMicroUsd: 5_000 },
+        maintenanceOwnerId: seeded.t0WorkerPrincipalId,
+        idempotencyKey: 'sc-dcp-permit-scope',
+      });
+      await setDirectCallPolicy(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        sourceOrgId: media.id,
+        targetOrgId: engineering.id,
+        capabilityRef: 'eng.secret_or_public',
+        policyVersion: 1,
+        permitScope: 'public.news',
+        maxCostMicroUsd: microUsd(50_000n),
+        active: true,
+        idempotencyKey: 'dcp-policy-permit-scope-1',
+      });
+
+      const taskScope = await createTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        orgId: media.id,
+        title: 'Direct call permitScope task',
+        steps: [{ stepKey: 's1', title: 'S1' }],
+        idempotencyKey: 'task-dcp-scope',
+      });
+      await transitionTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        taskId: taskScope.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: taskScope.result.version,
+        idempotencyKey: 'task-dcp-scope-ready',
+      });
+
+      // Requested scope outside permitScope fails FORBIDDEN even though contract allows it.
+      await expectOpcErrorCode(
+        routeOrgRequest(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          taskId: taskScope.result.taskId,
+          sourceOrgId: media.id,
+          capabilityRef: 'eng.secret_or_public',
+          purpose: 'news.fetch',
+          dataReturnScope: ['finance.secret'],
+          requestDirectCall: true,
+          estimatedCostMicroUsd: microUsd(5_000n),
+          idempotencyKey: 'dcp-scope-forbidden',
+        }),
+        'FORBIDDEN',
+      );
+
+      // Matching scope inside permitScope succeeds.
+      const scopedDirect = await routeOrgRequest(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        taskId: taskScope.result.taskId,
+        sourceOrgId: media.id,
+        capabilityRef: 'eng.secret_or_public',
+        purpose: 'news.fetch',
+        dataReturnScope: ['public.news'],
+        requestDirectCall: true,
+        estimatedCostMicroUsd: microUsd(5_000n),
+        idempotencyKey: 'dcp-scope-ok',
+      });
+      expect(scopedDirect.result.directCallUsed).toBe(true);
+      expect(scopedDirect.result.dataReturnScope).toEqual(['public.news']);
+
+      // Narrowing permitScope away from route's dataReturnScope blocks recomputeOrgRoute with FORBIDDEN.
+      await setDirectCallPolicy(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        sourceOrgId: media.id,
+        targetOrgId: engineering.id,
+        capabilityRef: 'eng.secret_or_public',
+        policyVersion: 2,
+        permitScope: 'other.scope',
+        maxCostMicroUsd: microUsd(50_000n),
+        active: true,
+        idempotencyKey: 'dcp-policy-permit-scope-2',
+      });
+      await expectOpcErrorCode(
+        recomputeOrgRoute(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          orgRouteId: scopedDirect.result.orgRouteId,
+          estimatedCostMicroUsd: microUsd(5_000n),
+          idempotencyKey: 'dcp-recompute-scope-forbidden',
+        }),
+        'FORBIDDEN',
+      );
+
+      // Wildcard permitScope '*' permits recomputeOrgRoute again.
+      await setDirectCallPolicy(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        sourceOrgId: media.id,
+        targetOrgId: engineering.id,
+        capabilityRef: 'eng.secret_or_public',
+        policyVersion: 3,
+        permitScope: '*',
+        maxCostMicroUsd: microUsd(50_000n),
+        active: true,
+        idempotencyKey: 'dcp-policy-permit-scope-3',
+      });
+      const recomputedWildcard = await recomputeOrgRoute(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        orgRouteId: scopedDirect.result.orgRouteId,
+        estimatedCostMicroUsd: microUsd(5_000n),
+        idempotencyKey: 'dcp-recompute-scope-wildcard-ok',
+      });
+      expect(recomputedWildcard.result.routeVersion).toBe(2);
+      expect(recomputedWildcard.result.directCallUsed).toBe(true);
     });
   });
 
@@ -2105,6 +2230,240 @@ describe('M2 Task 4: @opc/org LCA Routing, DataReleaseGate, Mid-Flight Rerouting
       // Unused type imports check.
       const _typeRefs: [CompanyId, OrgId, PrincipalId, ServiceContractId, TaskId] | null = null;
       expect(_typeRefs).toBeNull();
+    });
+  });
+
+  it('rejects capabilityRef+targetOrgId contract mismatch, contract-less dataReturnScope widening, and reviewGoal/validatePlan on terminal tasks', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const seeded = await bootstrapCompany(pool, {
+        companyName: 'Contract & Terminal Guard Corp',
+        capMicroUsd: microUsd(10_000_000n),
+        quotaPolicy: DEFAULT_QUOTA,
+        idempotencyKey: 'boot-guard-1',
+      });
+      const bus = new CommandBus(pool);
+
+      const bp = await installInitialOrgBlueprint(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'bp-guard-1',
+      });
+      const { media, engineering } = bp.result.orgs;
+
+      const proposer = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'guard-proposer',
+        kind: 'human',
+        name: 'Guard-Proposer',
+        orgId: media.id,
+        permissions: ['org.request.route', 'task.create', 'task.transition', 'view.query'],
+      });
+      const reviewer = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'guard-reviewer',
+        kind: 'human',
+        name: 'Guard-Reviewer',
+        orgId: engineering.id,
+        permissions: ['org.request.route', 'view.query'],
+      });
+
+      const deprecatedContract = await registerServiceContract(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        orgId: engineering.id,
+        capabilityRef: 'eng.legacy_cap',
+        version: 1,
+        inputSchema: {},
+        outputSchema: {},
+        requiredGrants: ['org.request.route'],
+        dataReturnScope: ['summary'],
+        costModel: { fixedMicroUsd: 100 },
+        maintenanceOwnerId: seeded.t0WorkerPrincipalId,
+        idempotencyKey: 'guard-sc-legacy',
+      });
+      await pool.query(
+        `UPDATE opc.service_contract SET status = 'DEPRECATED', updated_at = clock_timestamp()
+         WHERE company_id = $1 AND id = $2`,
+        [seeded.companyId, deprecatedContract.result.serviceContractId],
+      );
+
+      const routeTask = await createTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: proposer.result.principalId,
+        orgId: media.id,
+        title: 'Contract guard task',
+        steps: [{ stepKey: 's1', title: 'S1' }],
+        idempotencyKey: 'guard-task-1',
+      });
+      const routeTaskReady = await transitionTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: proposer.result.principalId,
+        taskId: routeTask.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: routeTask.result.version,
+        idempotencyKey: 'guard-task-1-ready',
+      });
+
+      // Missing capabilityRef + explicit targetOrgId -> NOT_FOUND_OR_FORBIDDEN (never silently bypassed).
+      await expectOpcErrorCode(
+        routeOrgRequest(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: proposer.result.principalId,
+          taskId: routeTask.result.taskId,
+          sourceOrgId: media.id,
+          targetOrgId: engineering.id,
+          capabilityRef: 'eng.does_not_exist',
+          purpose: 'missing.cap',
+          idempotencyKey: 'guard-missing-cap-target',
+        }),
+        'NOT_FOUND_OR_FORBIDDEN',
+      );
+
+      // Only non-ACTIVE capabilityRef + explicit targetOrgId -> INVALID_STATE_TRANSITION.
+      await expectOpcErrorCode(
+        routeOrgRequest(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: proposer.result.principalId,
+          taskId: routeTask.result.taskId,
+          sourceOrgId: media.id,
+          targetOrgId: engineering.id,
+          capabilityRef: 'eng.legacy_cap',
+          purpose: 'deprecated.cap',
+          idempotencyKey: 'guard-deprecated-cap-target',
+        }),
+        'INVALID_STATE_TRANSITION',
+      );
+
+      // Contract-less targetOrgId route with non-empty dataReturnScope -> FORBIDDEN.
+      await expectOpcErrorCode(
+        routeOrgRequest(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: proposer.result.principalId,
+          taskId: routeTask.result.taskId,
+          sourceOrgId: media.id,
+          targetOrgId: engineering.id,
+          targetRecipientPrincipalId: reviewer.result.principalId,
+          purpose: 'contractless.scope.attempt',
+          dataReturnScope: ['finance.secret'],
+          idempotencyKey: 'guard-contractless-scope-deny',
+        }),
+        'FORBIDDEN',
+      );
+
+      // Contract-less targetOrgId route without dataReturnScope -> allowed with empty dataReturnScope [].
+      const contractlessOk = await routeOrgRequest(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: proposer.result.principalId,
+        taskId: routeTask.result.taskId,
+        sourceOrgId: media.id,
+        targetOrgId: engineering.id,
+        targetRecipientPrincipalId: reviewer.result.principalId,
+        purpose: 'contractless.empty.scope',
+        idempotencyKey: 'guard-contractless-ok',
+      });
+      expect(contractlessOk.result.status).toBe('ROUTED');
+      expect(contractlessOk.result.targetOrgId).toBe(engineering.id);
+      expect(contractlessOk.result.serviceContractId).toBeNull();
+      expect(contractlessOk.result.dataReturnScope).toEqual([]);
+
+      // Terminal/cancelling task guard on reviewGoal & validatePlan:
+      const gpTask = await createTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: proposer.result.principalId,
+        orgId: media.id,
+        title: 'Terminal goal/plan guard task',
+        steps: [{ stepKey: 's1', title: 'S1' }],
+        idempotencyKey: 'guard-gp-task',
+      });
+      const gpTaskReady = await transitionTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: proposer.result.principalId,
+        taskId: gpTask.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: gpTask.result.version,
+        idempotencyKey: 'guard-gp-task-ready',
+      });
+      const draftGoal = await proposeGoal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: proposer.result.principalId,
+        taskId: gpTask.result.taskId,
+        title: 'Goal before cancel',
+        idempotencyKey: 'guard-draft-goal',
+      });
+      const draftPlan = await proposePlan(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: proposer.result.principalId,
+        taskId: gpTask.result.taskId,
+        goalVersionId: draftGoal.result.goalVersionId,
+        steps: [{ stepKey: 's1' }],
+        idempotencyKey: 'guard-draft-plan',
+      });
+
+      const cancellingTask = await transitionTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: proposer.result.principalId,
+        taskId: gpTask.result.taskId,
+        targetStatus: 'CANCELLING',
+        expectedVersion: gpTaskReady.result.version,
+        idempotencyKey: 'guard-gp-task-cancelling',
+      });
+
+      await expectOpcErrorCode(
+        reviewGoal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: reviewer.result.principalId,
+          goalVersionId: draftGoal.result.goalVersionId,
+          decision: 'APPROVE',
+          expectedVersion: draftGoal.result.version,
+          idempotencyKey: 'guard-review-cancelling',
+        }),
+        'INVALID_STATE_TRANSITION',
+      );
+      await expectOpcErrorCode(
+        validatePlan(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: reviewer.result.principalId,
+          planVersionId: draftPlan.result.planVersionId,
+          decision: 'VALIDATE',
+          expectedVersion: draftPlan.result.version,
+          idempotencyKey: 'guard-validate-cancelling',
+        }),
+        'INVALID_STATE_TRANSITION',
+      );
+
+      await transitionTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: proposer.result.principalId,
+        taskId: gpTask.result.taskId,
+        targetStatus: 'CANCELLED',
+        expectedVersion: cancellingTask.result.version,
+        idempotencyKey: 'guard-gp-task-cancelled',
+      });
+      await expectOpcErrorCode(
+        reviewGoal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: reviewer.result.principalId,
+          goalVersionId: draftGoal.result.goalVersionId,
+          decision: 'APPROVE',
+          expectedVersion: draftGoal.result.version,
+          idempotencyKey: 'guard-review-cancelled',
+        }),
+        'INVALID_STATE_TRANSITION',
+      );
+      await expectOpcErrorCode(
+        validatePlan(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: reviewer.result.principalId,
+          planVersionId: draftPlan.result.planVersionId,
+          decision: 'VALIDATE',
+          expectedVersion: draftPlan.result.version,
+          idempotencyKey: 'guard-validate-cancelled',
+        }),
+        'INVALID_STATE_TRANSITION',
+      );
+      expect(routeTaskReady.result.status).toBe('READY');
     });
   });
 });
