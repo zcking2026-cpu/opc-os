@@ -38,7 +38,6 @@ import {
   companyId,
   evaluationId,
   lineageEdgeId,
-  memoryId,
   microUsd,
   nonNegativeMicroUsd,
   orgId,
@@ -57,6 +56,8 @@ import type { PoolClient } from 'pg';
 const SAFE_SLUG_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const PREFIXED_REF_PATTERN = /^(memory|source|capability|capability_version):(.*)$/i;
+const MAX_CLOSURE_NODES = 4096;
 const FORBIDDEN_SLUGS: ReadonlySet<string> = new Set([
   '__proto__',
   'constructor',
@@ -544,6 +545,78 @@ function parseLimit(value: number | undefined, defaultLimit: number, maxLimit: n
   return valid;
 }
 
+function assertMicroUsdBigInt(value: unknown, field: string): MicroUsd {
+  if (typeof value !== 'bigint') {
+    throw new OpcError('VALIDATION_ERROR', `${field} must be a MicroUsd bigint`, { field });
+  }
+  return nonNegativeMicroUsd(value);
+}
+
+type NormalizedAssetRef =
+  | {
+      readonly kind: 'memory';
+      readonly id: string;
+      readonly normalizedRef: string;
+      readonly rawRef: string;
+    }
+  | {
+      readonly kind: 'capability';
+      readonly id: CapabilityId;
+      readonly normalizedRef: string;
+      readonly rawRef: string;
+    }
+  | {
+      readonly kind: 'capability_version';
+      readonly id: string;
+      readonly normalizedRef: string;
+      readonly rawRef: string;
+    }
+  | {
+      readonly kind: 'source';
+      readonly sourceValue: string;
+      readonly normalizedRef: string;
+      readonly rawRef: string;
+    }
+  | {
+      readonly kind: 'other';
+      readonly normalizedRef: string;
+      readonly rawRef: string;
+    };
+
+function normalizeAssetRef(rawRef: string, field = 'ref'): NormalizedAssetRef {
+  const clean = assertNonEmptyText(rawRef, field);
+  const match = PREFIXED_REF_PATTERN.exec(clean);
+  if (match === null) {
+    return { kind: 'other', normalizedRef: clean, rawRef: clean };
+  }
+  const scheme = match[1]!.toLowerCase();
+  const rest = match[2] ?? '';
+  if (scheme === 'memory') {
+    const id = assertUuidString(rest.trim(), field).toLowerCase();
+    return { kind: 'memory', id, normalizedRef: `memory:${id}`, rawRef: clean };
+  }
+  if (scheme === 'capability') {
+    const id = capabilityId(assertUuidString(rest.trim(), field).toLowerCase());
+    return { kind: 'capability', id, normalizedRef: `capability:${id}`, rawRef: clean };
+  }
+  if (scheme === 'capability_version') {
+    const id = assertUuidString(rest.trim(), field).toLowerCase();
+    return {
+      kind: 'capability_version',
+      id,
+      normalizedRef: `capability_version:${id}`,
+      rawRef: clean,
+    };
+  }
+  const sourceValue = assertNonEmptyText(rest, field);
+  return {
+    kind: 'source',
+    sourceValue,
+    normalizedRef: `source:${sourceValue}`,
+    rawRef: clean,
+  };
+}
+
 function normalizeStringList(
   values: unknown,
   field: string,
@@ -590,12 +663,7 @@ function normalizeScopeCeiling(
   const allowedScopes = normalizeStringList(ceiling.allowedScopes, `${field}.allowedScopes`);
   let maxCostMicroUsd: MicroUsd | undefined;
   if (ceiling.maxCostMicroUsd !== undefined) {
-    if (typeof ceiling.maxCostMicroUsd !== 'bigint') {
-      throw new OpcError('VALIDATION_ERROR', `${field}.maxCostMicroUsd must be a MicroUsd bigint`, {
-        field,
-      });
-    }
-    maxCostMicroUsd = nonNegativeMicroUsd(ceiling.maxCostMicroUsd);
+    maxCostMicroUsd = assertMicroUsdBigInt(ceiling.maxCostMicroUsd, `${field}.maxCostMicroUsd`);
   }
   let networkMode: CapabilityNetworkMode | undefined;
   if (ceiling.networkMode !== undefined) {
@@ -632,63 +700,81 @@ function serializeScopeCeiling(ceiling: NormalizedScopeCeiling | undefined): Rec
 function enforceScopeTightening(
   local: NormalizedScopeCeiling | undefined,
   upper: NormalizedScopeCeiling | undefined,
+  costs?: {
+    readonly worstCaseCostMicroUsd: MicroUsd;
+    readonly compositionBudgetCeilingMicroUsd?: MicroUsd;
+  },
 ):
   | { readonly ok: true; readonly effective: Record<string, unknown> }
   | { readonly ok: false; readonly reason: string; readonly violations: readonly string[] } {
-  if (upper === undefined) {
-    return { ok: true, effective: serializeScopeCeiling(local) };
-  }
-
   const violations: string[] = [];
   let effectivePermissions = local?.allowedPermissions;
   let effectiveScopes = local?.allowedScopes;
   let effectiveMaxCost = local?.maxCostMicroUsd;
   let effectiveNetworkMode = local?.networkMode;
 
-  if (upper.allowedPermissions !== undefined) {
-    const upperPermSet = new Set(upper.allowedPermissions);
-    if (effectivePermissions === undefined) {
-      effectivePermissions = upper.allowedPermissions;
-    } else {
-      for (const perm of effectivePermissions) {
-        if (!upperPermSet.has(perm)) {
-          violations.push(`permission '${perm}' exceeds upperScopeCeiling`);
+  if (upper !== undefined) {
+    if (upper.allowedPermissions !== undefined) {
+      const upperPermSet = new Set(upper.allowedPermissions);
+      if (effectivePermissions === undefined) {
+        effectivePermissions = upper.allowedPermissions;
+      } else {
+        for (const perm of effectivePermissions) {
+          if (!upperPermSet.has(perm)) {
+            violations.push(`permission '${perm}' exceeds upperScopeCeiling`);
+          }
         }
       }
     }
-  }
 
-  if (upper.allowedScopes !== undefined) {
-    const upperScopeSet = new Set(upper.allowedScopes);
-    if (effectiveScopes === undefined) {
-      effectiveScopes = upper.allowedScopes;
-    } else {
-      for (const scope of effectiveScopes) {
-        if (!upperScopeSet.has(scope)) {
-          violations.push(`scope '${scope}' exceeds upperScopeCeiling`);
+    if (upper.allowedScopes !== undefined) {
+      const upperScopeSet = new Set(upper.allowedScopes);
+      if (effectiveScopes === undefined) {
+        effectiveScopes = upper.allowedScopes;
+      } else {
+        for (const scope of effectiveScopes) {
+          if (!upperScopeSet.has(scope)) {
+            violations.push(`scope '${scope}' exceeds upperScopeCeiling`);
+          }
         }
       }
     }
+
+    if (upper.maxCostMicroUsd !== undefined) {
+      if (effectiveMaxCost === undefined) {
+        effectiveMaxCost = upper.maxCostMicroUsd;
+      } else if (effectiveMaxCost > upper.maxCostMicroUsd) {
+        violations.push(
+          `maxCostMicroUsd (${effectiveMaxCost.toString()}) exceeds upperScopeCeiling (${upper.maxCostMicroUsd.toString()})`,
+        );
+      }
+    }
+
+    if (upper.networkMode === 'none') {
+      if (effectiveNetworkMode === 'restricted') {
+        violations.push(`networkMode 'restricted' violates upperScopeCeiling networkMode 'none'`);
+      } else {
+        effectiveNetworkMode = 'none';
+      }
+    } else if (upper.networkMode === 'restricted' && effectiveNetworkMode === undefined) {
+      effectiveNetworkMode = 'restricted';
+    }
   }
 
-  if (upper.maxCostMicroUsd !== undefined) {
-    if (effectiveMaxCost === undefined) {
-      effectiveMaxCost = upper.maxCostMicroUsd;
-    } else if (effectiveMaxCost > upper.maxCostMicroUsd) {
+  if (effectiveMaxCost !== undefined && costs !== undefined) {
+    if (costs.worstCaseCostMicroUsd > effectiveMaxCost) {
       violations.push(
-        `maxCostMicroUsd (${effectiveMaxCost.toString()}) exceeds upperScopeCeiling (${upper.maxCostMicroUsd.toString()})`,
+        `worstCaseCostMicroUsd (${costs.worstCaseCostMicroUsd.toString()}) exceeds scopeCeiling.maxCostMicroUsd (${effectiveMaxCost.toString()})`,
       );
     }
-  }
-
-  if (upper.networkMode === 'none') {
-    if (effectiveNetworkMode === 'restricted') {
-      violations.push(`networkMode 'restricted' violates upperScopeCeiling networkMode 'none'`);
-    } else {
-      effectiveNetworkMode = 'none';
+    if (
+      costs.compositionBudgetCeilingMicroUsd !== undefined &&
+      costs.compositionBudgetCeilingMicroUsd > effectiveMaxCost
+    ) {
+      violations.push(
+        `composition.budgetCeilingMicroUsd (${costs.compositionBudgetCeilingMicroUsd.toString()}) exceeds scopeCeiling.maxCostMicroUsd (${effectiveMaxCost.toString()})`,
+      );
     }
-  } else if (upper.networkMode === 'restricted' && effectiveNetworkMode === undefined) {
-    effectiveNetworkMode = 'restricted';
   }
 
   if (violations.length > 0) {
@@ -814,7 +900,10 @@ function validateAndNormalizeSpec(
   kind: CapabilityKind,
   rawSpec: Record<string, unknown> | undefined,
   compositionInput: CapabilityCompositionInput | undefined,
-): Record<string, unknown> {
+): {
+  readonly spec: Record<string, unknown>;
+  readonly compositionBudgetCeilingMicroUsd: MicroUsd | undefined;
+} {
   if (rawSpec !== undefined && !isPlainRecord(rawSpec)) {
     throw new OpcError('VALIDATION_ERROR', 'spec must be a plain object');
   }
@@ -839,6 +928,7 @@ function validateAndNormalizeSpec(
     );
   }
 
+  let compositionBudgetCeilingMicroUsd: MicroUsd | undefined;
   const rawComp = compositionInput ?? baseSpec['composition'];
   if (rawComp !== undefined) {
     if (kind === 'Knowledge' || kind === 'Strategy') {
@@ -848,13 +938,33 @@ function validateAndNormalizeSpec(
         { kind },
       );
     }
+    if (compositionInput !== undefined) {
+      if (!isPlainRecord(compositionInput) || !Array.isArray(compositionInput.nodes)) {
+        throw new OpcError('VALIDATION_ERROR', 'composition.nodes must be an array');
+      }
+      assertMicroUsdBigInt(
+        compositionInput.budgetCeilingMicroUsd,
+        'composition.budgetCeilingMicroUsd',
+      );
+      for (let i = 0; i < compositionInput.nodes.length; i += 1) {
+        const node = compositionInput.nodes[i];
+        if (!isPlainRecord(node)) {
+          throw new OpcError('VALIDATION_ERROR', `composition.nodes[${i}] must be an object`);
+        }
+        assertMicroUsdBigInt(
+          node['worstCaseCostMicroUsd'],
+          `composition.nodes[${i}].worstCaseCostMicroUsd`,
+        );
+      }
+    }
     const parsed = parseCompositionPayload(rawComp);
     validateCapabilityComposition(parsed.nodes, parsed.edges, parsed.budgetCeilingMicroUsd);
+    compositionBudgetCeilingMicroUsd = parsed.budgetCeilingMicroUsd;
     baseSpec['composition'] = serializeComposition(parsed);
   }
 
   serializeJsonObject(baseSpec, 'spec');
-  return baseSpec;
+  return { spec: baseSpec, compositionBudgetCeilingMicroUsd };
 }
 
 function parseScopeCeilingView(value: unknown): CapabilityScopeCeilingView {
@@ -1331,17 +1441,274 @@ async function verifyEvaluationAndSodInTx(
   return evalRow;
 }
 
+interface TransitiveClosureResult {
+  readonly dependencyCapabilityIds: readonly CapabilityId[];
+  readonly dependencyVersionIds: readonly string[];
+  readonly lineageRefs: readonly string[];
+}
+
+function normalizeStoredEdgeRef(rawRef: string): NormalizedAssetRef {
+  const clean = rawRef.trim();
+  const match = PREFIXED_REF_PATTERN.exec(clean);
+  if (match === null) {
+    return { kind: 'other', normalizedRef: clean, rawRef: clean };
+  }
+  const scheme = match[1]!.toLowerCase();
+  const rest = (match[2] ?? '').trim();
+  if (scheme === 'memory' && UUID_PATTERN.test(rest)) {
+    const id = rest.toLowerCase();
+    return { kind: 'memory', id, normalizedRef: `memory:${id}`, rawRef: clean };
+  }
+  if (scheme === 'capability' && UUID_PATTERN.test(rest)) {
+    const id = capabilityId(rest.toLowerCase());
+    return { kind: 'capability', id, normalizedRef: `capability:${id}`, rawRef: clean };
+  }
+  if (scheme === 'capability_version' && UUID_PATTERN.test(rest)) {
+    const id = rest.toLowerCase();
+    return {
+      kind: 'capability_version',
+      id,
+      normalizedRef: `capability_version:${id}`,
+      rawRef: clean,
+    };
+  }
+  if (scheme === 'source' && rest.length > 0) {
+    return { kind: 'source', sourceValue: rest, normalizedRef: `source:${rest}`, rawRef: clean };
+  }
+  return { kind: 'other', normalizedRef: clean, rawRef: clean };
+}
+
+async function collectTransitiveDependencyClosureInTx(
+  client: PoolClient,
+  params: {
+    readonly companyId: CompanyId;
+    readonly rootCapabilityId: CapabilityId;
+    readonly rootVersionId: string;
+    readonly initialDependencies: readonly CapabilityId[];
+  },
+): Promise<TransitiveClosureResult> {
+  const edgeRes = await client.query<{
+    readonly source_ref: string;
+    readonly target_ref: string;
+  }>(
+    `SELECT source_ref, target_ref
+     FROM opc.asset_lineage_edge
+     WHERE company_id = $1
+       AND relation IN ('USES', 'DERIVED_FROM', 'TRAINS_ON')`,
+    [params.companyId],
+  );
+
+  const lineageAdj = new Map<string, string[]>();
+  for (const row of edgeRes.rows) {
+    const srcNorm = normalizeStoredEdgeRef(row.source_ref).normalizedRef;
+    const dstNorm = normalizeStoredEdgeRef(row.target_ref).normalizedRef;
+    const list = lineageAdj.get(srcNorm);
+    if (list !== undefined) {
+      list.push(dstNorm);
+    } else {
+      lineageAdj.set(srcNorm, [dstNorm]);
+    }
+  }
+
+  const headRes = await client.query<{
+    readonly capability_id: string;
+    readonly active_version_id: string | null;
+    readonly dependencies_json: unknown;
+  }>(
+    `SELECT ch.capability_id, ch.active_version_id, cv.dependencies_json
+     FROM opc.capability_head ch
+     LEFT JOIN opc.capability_version cv
+       ON cv.company_id = ch.company_id
+      AND cv.id = ch.active_version_id
+     WHERE ch.company_id = $1`,
+    [params.companyId],
+  );
+  const headDepsByCapId = new Map<CapabilityId, readonly CapabilityId[]>();
+  for (const row of headRes.rows) {
+    const cId = capabilityId(row.capability_id);
+    const deps = parseJsonStringArray(row.dependencies_json).map((d) => capabilityId(d));
+    headDepsByCapId.set(cId, deps);
+  }
+
+  const versionDepsRes = await client.query<{
+    readonly id: string;
+    readonly capability_id: string;
+    readonly dependencies_json: unknown;
+  }>(
+    `SELECT id, capability_id, dependencies_json
+     FROM opc.capability_version
+     WHERE company_id = $1`,
+    [params.companyId],
+  );
+  const versionInfoById = new Map<
+    string,
+    { readonly capabilityId: CapabilityId; readonly dependencies: readonly CapabilityId[] }
+  >();
+  for (const row of versionDepsRes.rows) {
+    versionInfoById.set(row.id.toLowerCase(), {
+      capabilityId: capabilityId(row.capability_id),
+      dependencies: parseJsonStringArray(row.dependencies_json).map((d) => capabilityId(d)),
+    });
+  }
+
+  const rootCapRef = `capability:${params.rootCapabilityId.toLowerCase()}`;
+  const rootVerRef = `capability_version:${params.rootVersionId.toLowerCase()}`;
+
+  const visited = new Set<string>();
+  const queue: string[] = [];
+  const dependencyCapabilityIds = new Set<CapabilityId>();
+  const dependencyVersionIds = new Set<string>();
+  const lineageRefs = new Set<string>();
+
+  const enqueue = (rawRef: string): void => {
+    const norm = normalizeStoredEdgeRef(rawRef).normalizedRef;
+    if (visited.has(norm)) {
+      return;
+    }
+    if (visited.size >= MAX_CLOSURE_NODES) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `Transitive dependency and lineage closure exceeds ${MAX_CLOSURE_NODES} node limit`,
+        { capabilityId: params.rootCapabilityId, maxNodes: MAX_CLOSURE_NODES },
+      );
+    }
+    visited.add(norm);
+    queue.push(norm);
+  };
+
+  enqueue(rootCapRef);
+  enqueue(rootVerRef);
+  for (const depId of params.initialDependencies) {
+    if (depId === params.rootCapabilityId) {
+      throw new OpcError('VALIDATION_ERROR', 'Capability cannot depend on itself', {
+        capabilityId: params.rootCapabilityId,
+      });
+    }
+    dependencyCapabilityIds.add(depId);
+    const depRef = `capability:${depId}`;
+    lineageRefs.add(depRef);
+    enqueue(depRef);
+  }
+
+  let head = 0;
+  while (head < queue.length) {
+    const current = queue[head]!;
+    head += 1;
+
+    const outgoing = lineageAdj.get(current);
+    if (outgoing !== undefined) {
+      for (const targetNorm of outgoing) {
+        const parsed = normalizeStoredEdgeRef(targetNorm);
+        lineageRefs.add(parsed.normalizedRef);
+        if (parsed.kind === 'capability') {
+          if (parsed.id === params.rootCapabilityId) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              'Cycle detected in capability dependency/lineage closure',
+              { capabilityId: params.rootCapabilityId },
+            );
+          }
+          dependencyCapabilityIds.add(parsed.id);
+        } else if (parsed.kind === 'capability_version') {
+          if (parsed.id === params.rootVersionId.toLowerCase()) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              'Cycle detected in capability_version lineage closure',
+              { capabilityVersionId: params.rootVersionId },
+            );
+          }
+          dependencyVersionIds.add(parsed.id);
+        }
+        enqueue(parsed.normalizedRef);
+      }
+    }
+
+    const currentParsed = normalizeStoredEdgeRef(current);
+    if (
+      currentParsed.kind === 'capability' &&
+      currentParsed.id !== params.rootCapabilityId
+    ) {
+      const nextDeps = headDepsByCapId.get(currentParsed.id);
+      if (nextDeps !== undefined) {
+        for (const nextDepId of nextDeps) {
+          if (nextDepId === params.rootCapabilityId) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              'Cycle detected in transitive capability dependencies',
+              { capabilityId: params.rootCapabilityId },
+            );
+          }
+          dependencyCapabilityIds.add(nextDepId);
+          const nextRef = `capability:${nextDepId}`;
+          lineageRefs.add(nextRef);
+          enqueue(nextRef);
+        }
+      }
+    } else if (
+      currentParsed.kind === 'capability_version' &&
+      currentParsed.id !== params.rootVersionId.toLowerCase()
+    ) {
+      const verInfo = versionInfoById.get(currentParsed.id);
+      if (verInfo !== undefined) {
+        if (verInfo.capabilityId !== params.rootCapabilityId) {
+          dependencyCapabilityIds.add(verInfo.capabilityId);
+          const parentRef = `capability:${verInfo.capabilityId}`;
+          lineageRefs.add(parentRef);
+          enqueue(parentRef);
+        }
+        for (const nextDepId of verInfo.dependencies) {
+          if (nextDepId === params.rootCapabilityId) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              'Cycle detected in transitive capability_version dependencies',
+              { capabilityId: params.rootCapabilityId },
+            );
+          }
+          dependencyCapabilityIds.add(nextDepId);
+          const nextRef = `capability:${nextDepId}`;
+          lineageRefs.add(nextRef);
+          enqueue(nextRef);
+        }
+      }
+    }
+  }
+
+  return {
+    dependencyCapabilityIds: [...dependencyCapabilityIds].sort(),
+    dependencyVersionIds: [...dependencyVersionIds].sort(),
+    lineageRefs: [...lineageRefs].sort(),
+  };
+}
+
 async function verifyDependenciesAndCompositionInTx(
   client: PoolClient,
   params: {
     readonly companyId: CompanyId;
     readonly versionRow: RawCapabilityVersionRow;
     readonly lockedHeads: ReadonlyMap<CapabilityId, RawCapabilityHeadRow>;
+    readonly closure: TransitiveClosureResult;
     readonly budgetCeilingOverride?: MicroUsd;
   },
 ): Promise<void> {
-  const deps = parseJsonStringArray(params.versionRow.dependencies_json).map((d) => capabilityId(d));
-  for (const depId of deps) {
+  if (params.budgetCeilingOverride !== undefined) {
+    const worstCaseCost = parseBigIntColumn(
+      params.versionRow.worst_case_cost_micro_usd,
+      'capability_version.worst_case_cost_micro_usd',
+    );
+    if (worstCaseCost > params.budgetCeilingOverride) {
+      throw new OpcError(
+        'BUDGET_EXCEEDED',
+        `Capability worstCaseCostMicroUsd (${worstCaseCost.toString()}) exceeds budgetCeilingMicroUsd (${params.budgetCeilingOverride.toString()})`,
+        {
+          capabilityVersionId: params.versionRow.id,
+          worstCaseCostMicroUsd: worstCaseCost.toString(),
+          budgetCeilingMicroUsd: params.budgetCeilingOverride.toString(),
+        },
+      );
+    }
+  }
+
+  for (const depId of params.closure.dependencyCapabilityIds) {
     let depHead = params.lockedHeads.get(depId);
     if (depHead === undefined) {
       const loaded = await loadCapabilityHeadByIdInTx(client, params.companyId, depId, false);
@@ -1384,21 +1751,52 @@ async function verifyDependenciesAndCompositionInTx(
     }
   }
 
-  // Ensure no upstream DERIVED_FROM memory/source has an active revocation
-  const derivedTargetsRes = await client.query<{ readonly target_ref: string }>(
-    `SELECT target_ref
-     FROM opc.asset_lineage_edge
-     WHERE company_id = $1
-       AND source_ref = $2
-       AND relation = 'DERIVED_FROM'`,
-    [params.companyId, `capability:${params.versionRow.capability_id}`],
-  );
-  for (const edge of derivedTargetsRes.rows) {
-    if (await isRefRevokedInTx(client, params.companyId, edge.target_ref)) {
+  for (const depVerId of params.closure.dependencyVersionIds) {
+    const depVerRes = await client.query<{
+      readonly capability_id: string;
+      readonly status: CapabilityVersionStatus;
+    }>(
+      'SELECT capability_id, status FROM opc.capability_version WHERE company_id = $1 AND id = $2',
+      [params.companyId, depVerId],
+    );
+    const depVer = depVerRes.rows[0];
+    if (depVer === undefined) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `Referenced dependency capability_version ${depVerId} does not exist`,
+        { capabilityVersionId: depVerId },
+      );
+    }
+    if (!DISPATCHABLE_STATUS_SET.has(depVer.status)) {
+      throw new OpcError(
+        'INVALID_STATE_TRANSITION',
+        `Dependency capability_version ${depVerId} is not in ACTIVE/CANARY state (${depVer.status})`,
+        { capabilityVersionId: depVerId, status: depVer.status },
+      );
+    }
+    const parentHead =
+      params.lockedHeads.get(capabilityId(depVer.capability_id)) ??
+      (await loadCapabilityHeadByIdInTx(
+        client,
+        params.companyId,
+        capabilityId(depVer.capability_id),
+        false,
+      ));
+    if (parentHead === null || !parentHead.enabled || parentHead.quarantined) {
+      throw new OpcError(
+        'INVALID_STATE_TRANSITION',
+        `Dependency capability_version ${depVerId} parent capability head is disabled or quarantined`,
+        { capabilityVersionId: depVerId, capabilityId: depVer.capability_id },
+      );
+    }
+  }
+
+  for (const lineageRef of params.closure.lineageRefs) {
+    if (await isRefRevokedInTx(client, params.companyId, lineageRef)) {
       throw new OpcError(
         'FORBIDDEN',
-        `Cannot promote capability derived from revoked source ${edge.target_ref}`,
-        { capabilityId: params.versionRow.capability_id, sourceRef: edge.target_ref },
+        `Cannot promote capability with revoked or quarantined upstream lineage ref ${lineageRef}`,
+        { capabilityId: params.versionRow.capability_id, sourceRef: lineageRef },
       );
     }
   }
@@ -1416,20 +1814,35 @@ async function verifyDependenciesAndCompositionInTx(
 async function isRefRevokedInTx(
   client: PoolClient,
   targetCompanyId: CompanyId,
-  ref: string,
+  rawRef: string,
 ): Promise<boolean> {
-  if (ref.startsWith('memory:')) {
-    const rawMemId = ref.slice('memory:'.length);
-    if (!UUID_PATTERN.test(rawMemId)) {
-      return false;
+  const parsed = normalizeStoredEdgeRef(rawRef);
+
+  if (parsed.kind === 'memory') {
+    const headRes = await client.query<{ readonly present: number }>(
+      `SELECT 1 AS present
+       FROM opc.memory_head mh
+       WHERE mh.company_id = $1
+         AND mh.memory_id = $2::uuid
+         AND (
+           mh.latest_status IN ('INVALIDATED', 'DELETED')
+           OR mh.revocation_epoch > 0
+           OR mh.stale = true
+         )
+       LIMIT 1`,
+      [targetCompanyId, parsed.id],
+    );
+    if (headRes.rows.length > 0) {
+      return true;
     }
-    const res = await client.query<{ readonly present: number }>(
+
+    const revocRes = await client.query<{ readonly present: number }>(
       `SELECT 1 AS present
        FROM opc.memory_revocation r
        WHERE r.company_id = $1
          AND (
            r.memory_id = $2::uuid
-           OR r.impacted_refs_json ? $3::text
+           OR r.impacted_refs_json ?| $3::text[]
            OR EXISTS (
              SELECT 1
              FROM opc.memory_revision mr
@@ -1439,19 +1852,82 @@ async function isRefRevokedInTx(
            )
          )
        LIMIT 1`,
-      [targetCompanyId, rawMemId, ref],
+      [targetCompanyId, parsed.id, [parsed.normalizedRef, parsed.rawRef]],
     );
-    return res.rows.length > 0;
+    return revocRes.rows.length > 0;
   }
 
-  const rawSource = ref.startsWith('source:') ? ref.slice('source:'.length) : ref;
+  if (parsed.kind === 'capability') {
+    const capRes = await client.query<{ readonly present: number }>(
+      `SELECT 1 AS present
+       FROM opc.capability_head ch
+       LEFT JOIN opc.capability_version av
+         ON av.company_id = ch.company_id
+        AND av.id = ch.active_version_id
+       WHERE ch.company_id = $1
+         AND ch.capability_id = $2::uuid
+         AND (
+           ch.quarantined = true
+           OR av.status IN ('QUARANTINED', 'RETIRED', 'REJECTED')
+           OR (
+             ch.active_version_id IS NULL
+             AND EXISTS (
+               SELECT 1
+               FROM opc.capability_version cv_bad
+               WHERE cv_bad.company_id = ch.company_id
+                 AND cv_bad.capability_id = ch.capability_id
+                 AND cv_bad.status IN ('QUARANTINED', 'RETIRED', 'REJECTED')
+             )
+             AND NOT EXISTS (
+               SELECT 1
+               FROM opc.capability_version cv_ok
+               WHERE cv_ok.company_id = ch.company_id
+                 AND cv_ok.capability_id = ch.capability_id
+                 AND cv_ok.status NOT IN ('QUARANTINED', 'RETIRED', 'REJECTED')
+             )
+           )
+         )
+       LIMIT 1`,
+      [targetCompanyId, parsed.id],
+    );
+    return capRes.rows.length > 0;
+  }
+
+  if (parsed.kind === 'capability_version') {
+    const verRes = await client.query<{ readonly present: number }>(
+      `SELECT 1 AS present
+       FROM opc.capability_version cv
+       LEFT JOIN opc.capability_head ch
+         ON ch.company_id = cv.company_id
+        AND ch.capability_id = cv.capability_id
+       WHERE cv.company_id = $1
+         AND cv.id = $2::uuid
+         AND (
+           cv.status IN ('QUARANTINED', 'RETIRED', 'REJECTED')
+           OR ch.quarantined = true
+         )
+       LIMIT 1`,
+      [targetCompanyId, parsed.id],
+    );
+    return verRes.rows.length > 0;
+  }
+
+  const candidateRefs =
+    parsed.kind === 'source'
+      ? [...new Set([parsed.rawRef, parsed.normalizedRef, parsed.sourceValue])]
+      : [...new Set([parsed.rawRef, `source:${parsed.rawRef}`])];
+
   const res = await client.query<{ readonly present: number }>(
     `SELECT 1 AS present
      FROM opc.memory_revocation r
      WHERE r.company_id = $1
-       AND (r.source_ref = $2 OR r.source_ref = $3)
+       AND (
+         r.source_ref = ANY($2::text[])
+         OR r.target_ref = ANY($2::text[])
+         OR r.impacted_refs_json ?| $2::text[]
+       )
      LIMIT 1`,
-    [targetCompanyId, ref, rawSource],
+    [targetCompanyId, candidateRefs],
   );
   return res.rows.length > 0;
 }
@@ -1543,10 +2019,14 @@ export async function registerCapabilityVersion(
   const artifactRef = normalizeOptionalNonEmptyText(input.artifactRef, 'artifactRef');
   const worstCaseCostMicroUsd =
     input.worstCaseCostMicroUsd !== undefined
-      ? nonNegativeMicroUsd(input.worstCaseCostMicroUsd)
+      ? assertMicroUsdBigInt(input.worstCaseCostMicroUsd, 'worstCaseCostMicroUsd')
       : microUsd(0n);
 
-  const normalizedSpec = validateAndNormalizeSpec(kind, input.spec, input.composition);
+  const { spec: normalizedSpec, compositionBudgetCeilingMicroUsd } = validateAndNormalizeSpec(
+    kind,
+    input.spec,
+    input.composition,
+  );
   const normalizedLocalCeiling = normalizeScopeCeiling(input.scopeCeiling, 'scopeCeiling');
   const normalizedUpperCeiling = normalizeScopeCeiling(
     input.upperScopeCeiling,
@@ -1570,6 +2050,8 @@ export async function registerCapabilityVersion(
 
   const sourceMemoryRefs: string[] = [];
   const sourceMemoryCheckIds: string[] = [];
+  const sourceCapabilityCheckIds: string[] = [];
+  const sourceCapabilityVersionCheckIds: string[] = [];
   if (input.sourceMemoryRefs !== undefined) {
     if (!Array.isArray(input.sourceMemoryRefs)) {
       throw new OpcError('VALIDATION_ERROR', 'sourceMemoryRefs must be an array of strings');
@@ -1583,14 +2065,17 @@ export async function registerCapabilityVersion(
           `sourceMemoryRefs[${i}] must be a non-empty string`,
         );
       }
-      const cleanRef = assertNonEmptyText(rawRef, `sourceMemoryRefs[${i}]`);
-      if (cleanRef.startsWith('memory:')) {
-        const rawMemId = cleanRef.slice('memory:'.length);
-        sourceMemoryCheckIds.push(assertUuidString(rawMemId, `sourceMemoryRefs[${i}]`));
+      const parsedRef = normalizeAssetRef(rawRef, `sourceMemoryRefs[${i}]`);
+      if (parsedRef.kind === 'memory') {
+        sourceMemoryCheckIds.push(parsedRef.id);
+      } else if (parsedRef.kind === 'capability') {
+        sourceCapabilityCheckIds.push(parsedRef.id);
+      } else if (parsedRef.kind === 'capability_version') {
+        sourceCapabilityVersionCheckIds.push(parsedRef.id);
       }
-      if (!seenRefs.has(cleanRef)) {
-        seenRefs.add(cleanRef);
-        sourceMemoryRefs.push(cleanRef);
+      if (!seenRefs.has(parsedRef.normalizedRef)) {
+        seenRefs.add(parsedRef.normalizedRef);
+        sourceMemoryRefs.push(parsedRef.normalizedRef);
       }
     }
   }
@@ -1606,6 +2091,7 @@ export async function registerCapabilityVersion(
           action: 'register_capability_version',
           slug,
           kind,
+          explicitOwnerOrgId: requestedOrgId !== undefined,
           ownerOrgId: requestedOrgId ?? null,
           description,
           contentHash,
@@ -1628,14 +2114,28 @@ export async function registerCapabilityVersion(
               table: 'opc.memory_identity',
               id: memId,
             })),
+            ...sourceCapabilityCheckIds.map((cId): TenantRefCheck => ({
+              table: 'opc.capability_identity',
+              id: cId,
+            })),
+            ...sourceCapabilityVersionCheckIds.map((vId): TenantRefCheck => ({
+              table: 'opc.capability_version',
+              id: vId,
+            })),
           ];
           return await collectNestedCompanyContext(tx.client, tx.companyId, checks);
         },
         handler: async (tx) => {
-          // 1. Enforce Skill / ExecutionPackage local scope tightening inside authorized tx
+          // 1. Enforce Skill / ExecutionPackage local scope tightening & cost ceiling inside authorized tx
           const scopeResult = enforceScopeTightening(
             normalizedLocalCeiling,
             normalizedUpperCeiling,
+            {
+              worstCaseCostMicroUsd,
+              ...(compositionBudgetCeilingMicroUsd !== undefined
+                ? { compositionBudgetCeilingMicroUsd }
+                : {}),
+            },
           );
           if (!scopeResult.ok) {
             setDeniedAudit({
@@ -1730,14 +2230,6 @@ export async function registerCapabilityVersion(
             headRow = insertedHeadRes.rows[0]!;
             createdNewIdentity = true;
           } else {
-            if (existingIdentity.kind !== kind) {
-              throw new OpcError(
-                'VALIDATION_ERROR',
-                `Cannot change immutable capability kind for slug '${slug}' (${existingIdentity.kind} !== ${kind})`,
-                { slug, existingKind: existingIdentity.kind, requestedKind: kind },
-              );
-            }
-
             const isOwner = existingIdentity.owner_principal_id === tx.actor.principalId;
             if (!isOwner) {
               const privileged = await isPrivilegedCapabilityWriterInTx(
@@ -1765,6 +2257,14 @@ export async function registerCapabilityVersion(
                   slug,
                 });
               }
+            }
+
+            if (existingIdentity.kind !== kind) {
+              throw new OpcError(
+                'VALIDATION_ERROR',
+                `Cannot change immutable capability kind for slug '${slug}' (${existingIdentity.kind} !== ${kind})`,
+                { slug, existingKind: existingIdentity.kind, requestedKind: kind },
+              );
             }
 
             if (
@@ -1842,7 +2342,7 @@ export async function registerCapabilityVersion(
             }
           }
 
-          // 3. Validate sourceMemoryRefs exist (for memory:<id>) and are not revoked
+          // 3. Validate sourceMemoryRefs exist (for memory/capability refs) and are not revoked
           if (sourceMemoryCheckIds.length > 0) {
             const memRes = await tx.client.query<{ readonly id: string }>(
               `SELECT id
@@ -1857,6 +2357,42 @@ export async function registerCapabilityVersion(
                   'NOT_FOUND_OR_FORBIDDEN',
                   `Source memory ${memId} not found or access denied`,
                   { memoryId: memId },
+                );
+              }
+            }
+          }
+          if (sourceCapabilityCheckIds.length > 0) {
+            const capCheckRes = await tx.client.query<{ readonly id: string }>(
+              `SELECT id
+               FROM opc.capability_identity
+               WHERE company_id = $1 AND id = ANY($2::uuid[])`,
+              [tx.companyId, sourceCapabilityCheckIds],
+            );
+            const foundCaps = new Set(capCheckRes.rows.map((r) => r.id));
+            for (const cId of sourceCapabilityCheckIds) {
+              if (!foundCaps.has(cId)) {
+                throw new OpcError(
+                  'NOT_FOUND_OR_FORBIDDEN',
+                  `Source capability ${cId} not found or access denied`,
+                  { capabilityId: cId },
+                );
+              }
+            }
+          }
+          if (sourceCapabilityVersionCheckIds.length > 0) {
+            const verCheckRes = await tx.client.query<{ readonly id: string }>(
+              `SELECT id
+               FROM opc.capability_version
+               WHERE company_id = $1 AND id = ANY($2::uuid[])`,
+              [tx.companyId, sourceCapabilityVersionCheckIds],
+            );
+            const foundVers = new Set(verCheckRes.rows.map((r) => r.id));
+            for (const vId of sourceCapabilityVersionCheckIds) {
+              if (!foundVers.has(vId)) {
+                throw new OpcError(
+                  'NOT_FOUND_OR_FORBIDDEN',
+                  `Source capability version ${vId} not found or access denied`,
+                  { capabilityVersionId: vId },
                 );
               }
             }
@@ -2061,7 +2597,10 @@ export async function recordCapabilityEvaluation(
         : 0;
     const avgCostMicroUsd =
       input.profileMetrics.avgCostMicroUsd !== undefined
-        ? nonNegativeMicroUsd(input.profileMetrics.avgCostMicroUsd)
+        ? assertMicroUsdBigInt(
+            input.profileMetrics.avgCostMicroUsd,
+            'profileMetrics.avgCostMicroUsd',
+          )
         : microUsd(0n);
 
     validatedMetric = {
@@ -2323,13 +2862,19 @@ export async function transitionCapabilityVersion(
             'SELECT dependencies_json FROM opc.capability_version WHERE company_id = $1 AND id = $2',
             [tx.companyId, versionId],
           );
-          const depIds = parseJsonStringArray(prelimVerRes.rows[0]?.dependencies_json).map((d) =>
+          const directDepIds = parseJsonStringArray(prelimVerRes.rows[0]?.dependencies_json).map((d) =>
             capabilityId(d),
           );
+          const closure = await collectTransitiveDependencyClosureInTx(tx.client, {
+            companyId: tx.companyId,
+            rootCapabilityId: capId,
+            rootVersionId: versionId,
+            initialDependencies: directDepIds,
+          });
 
           const locked = await lockCapabilityAggregateSetInTx(tx.client, tx.companyId, [
             capId,
-            ...depIds,
+            ...closure.dependencyCapabilityIds,
           ]);
           const identityRow = locked.identities.get(capId);
           let headRow = locked.heads.get(capId);
@@ -2370,6 +2915,7 @@ export async function transitionCapabilityVersion(
               companyId: tx.companyId,
               versionRow,
               lockedHeads: locked.heads,
+              closure,
             });
             releaseEvalId = evalRow.id;
             releaseAction = targetStatus === 'CANARY' ? 'CANARY' : 'PROMOTE';
@@ -2388,8 +2934,37 @@ export async function transitionCapabilityVersion(
             targetStatus,
           );
 
+          const versionNum = parseSafeIntColumn(versionRow.version, 'capability_version.version');
+          const headCasVersion = parseSafeIntColumn(
+            headRow.head_cas_version,
+            'capability_head.head_cas_version',
+          );
           const isHeadTarget = headRow.active_version_id === versionId;
-          if (targetStatus === 'QUARANTINED' && (isHeadTarget || headRow.active_version_id === null)) {
+
+          if (targetStatus === 'CANARY' || targetStatus === 'ACTIVE') {
+            const headRes = await tx.client.query<RawCapabilityHeadRow>(
+              `UPDATE opc.capability_head
+               SET active_version_id = $3,
+                   active_version = $4,
+                   enabled = true,
+                   quarantined = false,
+                   head_cas_version = head_cas_version + 1,
+                   updated_at = clock_timestamp()
+               WHERE company_id = $1 AND capability_id = $2 AND head_cas_version = $5
+               RETURNING company_id, capability_id, active_version_id, active_version, enabled, quarantined, head_cas_version, updated_at`,
+              [tx.companyId, capId, versionId, versionNum, headCasVersion],
+            );
+            const updatedHead = headRes.rows[0];
+            if (updatedHead === undefined) {
+              throw new OpcError('CONFLICT_CAS', 'Capability head CAS update conflicted', {
+                capabilityId: capId,
+              });
+            }
+            headRow = updatedHead;
+          } else if (
+            targetStatus === 'QUARANTINED' &&
+            (isHeadTarget || headRow.active_version_id === null)
+          ) {
             const headRes = await tx.client.query<RawCapabilityHeadRow>(
               `UPDATE opc.capability_head
                SET enabled = false,
@@ -2493,7 +3068,7 @@ export async function publishCapability(
       : null;
   const budgetCeilingOverride =
     input.budgetCeilingMicroUsd !== undefined
-      ? nonNegativeMicroUsd(input.budgetCeilingMicroUsd)
+      ? assertMicroUsdBigInt(input.budgetCeilingMicroUsd, 'budgetCeilingMicroUsd')
       : undefined;
   const reason = input.reason !== undefined ? input.reason.trim() : `Publish as ${targetStatus}`;
 
@@ -2557,10 +3132,18 @@ export async function publishCapability(
             );
           }
 
-          const depIds = parseJsonStringArray(prelim.dependencies_json).map((d) => capabilityId(d));
+          const directDepIds = parseJsonStringArray(prelim.dependencies_json).map((d) =>
+            capabilityId(d),
+          );
+          const closure = await collectTransitiveDependencyClosureInTx(tx.client, {
+            companyId: tx.companyId,
+            rootCapabilityId: capId,
+            rootVersionId: versionId,
+            initialDependencies: directDepIds,
+          });
           const locked = await lockCapabilityAggregateSetInTx(tx.client, tx.companyId, [
             capId,
-            ...depIds,
+            ...closure.dependencyCapabilityIds,
           ]);
           const identityRow = locked.identities.get(capId);
           const headRow = locked.heads.get(capId);
@@ -2616,6 +3199,7 @@ export async function publishCapability(
             companyId: tx.companyId,
             versionRow,
             lockedHeads: locked.heads,
+            closure,
             ...(budgetCeilingOverride !== undefined ? { budgetCeilingOverride } : {}),
           });
 
@@ -2786,7 +3370,7 @@ export async function quarantineOrRevokeCapability(
         );
       }
 
-      let targetVersionRow: RawCapabilityVersionRow | null = null;
+      const targetVersionRows: RawCapabilityVersionRow[] = [];
       if (requestedVersionId !== null) {
         const res = await tx.client.query<RawCapabilityVersionRow>(
           `SELECT company_id, id, capability_id, version, kind, status, producer_principal_id,
@@ -2798,14 +3382,21 @@ export async function quarantineOrRevokeCapability(
            FOR UPDATE`,
           [tx.companyId, capId, requestedVersionId],
         );
-        targetVersionRow = res.rows[0] ?? null;
-      } else if (headRow.active_version_id !== null) {
-        targetVersionRow = await loadCapabilityVersionByIdInTx(
-          tx.client,
-          tx.companyId,
-          headRow.active_version_id,
-          true,
-        );
+        const found = res.rows[0];
+        if (found === undefined) {
+          throw new OpcError(
+            'NOT_FOUND_OR_FORBIDDEN',
+            'Capability version not found or access denied',
+          );
+        }
+        if (TERMINAL_STATUS_SET.has(found.status)) {
+          throw new OpcError(
+            'INVALID_STATE_TRANSITION',
+            `Cannot ${action} capability version in terminal ${found.status} status`,
+            { capabilityVersionId: found.id, status: found.status },
+          );
+        }
+        targetVersionRows.push(found);
       } else {
         const allVerRes = await tx.client.query<RawCapabilityVersionRow>(
           `SELECT company_id, id, capability_id, version, kind, status, producer_principal_id,
@@ -2818,51 +3409,74 @@ export async function quarantineOrRevokeCapability(
            FOR UPDATE`,
           [tx.companyId, capId],
         );
-        targetVersionRow =
-          allVerRes.rows.find((v) => !TERMINAL_STATUS_SET.has(v.status)) ??
-          allVerRes.rows[0] ??
-          null;
+        if (allVerRes.rows.length === 0) {
+          throw new OpcError(
+            'NOT_FOUND_OR_FORBIDDEN',
+            'Capability version not found or access denied',
+          );
+        }
+        const nonTerminal = allVerRes.rows.filter((v) => !TERMINAL_STATUS_SET.has(v.status));
+        if (nonTerminal.length === 0) {
+          throw new OpcError(
+            'INVALID_STATE_TRANSITION',
+            `Cannot ${action} capability: all versions are already in terminal status`,
+            { capabilityId: capId },
+          );
+        }
+        targetVersionRows.push(...nonTerminal);
       }
 
-      if (targetVersionRow === null) {
-        throw new OpcError(
-          'NOT_FOUND_OR_FORBIDDEN',
-          'Capability version not found or access denied',
-        );
+      const updatedVersions: RawCapabilityVersionRow[] = [];
+      const createdReleases: RawReleaseRow[] = [];
+      for (let ver of targetVersionRows) {
+        if (ver.status === 'DRAFT') {
+          ver = await updateCapabilityVersionStatusInTx(
+            tx.client,
+            tx.companyId,
+            ver.id,
+            'EVALUATING',
+          );
+        }
+        if (ver.status !== 'QUARANTINED') {
+          ver = await updateCapabilityVersionStatusInTx(
+            tx.client,
+            tx.companyId,
+            ver.id,
+            'QUARANTINED',
+          );
+        }
+        if (action === 'REVOKE') {
+          ver = await updateCapabilityVersionStatusInTx(
+            tx.client,
+            tx.companyId,
+            ver.id,
+            'RETIRED',
+          );
+        }
+        updatedVersions.push(ver);
+
+        const relRow = await insertCapabilityReleaseInTx(tx.client, {
+          companyId: tx.companyId,
+          capabilityId: capId,
+          capabilityVersionId: ver.id,
+          version: parseSafeIntColumn(ver.version, 'capability_version.version'),
+          evaluationId: ver.last_evaluation_id,
+          approverPrincipalId: tx.actor.principalId,
+          action,
+          reason,
+        });
+        createdReleases.push(relRow);
       }
 
-      if (TERMINAL_STATUS_SET.has(targetVersionRow.status)) {
-        throw new OpcError(
-          'INVALID_STATE_TRANSITION',
-          `Cannot ${action} capability version in terminal ${targetVersionRow.status} status`,
-          { capabilityVersionId: targetVersionRow.id, status: targetVersionRow.status },
-        );
-      }
-
-      if (targetVersionRow.status === 'DRAFT') {
-        targetVersionRow = await updateCapabilityVersionStatusInTx(
-          tx.client,
-          tx.companyId,
-          targetVersionRow.id,
-          'EVALUATING',
-        );
-      }
-      if (targetVersionRow.status !== 'QUARANTINED') {
-        targetVersionRow = await updateCapabilityVersionStatusInTx(
-          tx.client,
-          tx.companyId,
-          targetVersionRow.id,
-          'QUARANTINED',
-        );
-      }
-      if (action === 'REVOKE') {
-        targetVersionRow = await updateCapabilityVersionStatusInTx(
-          tx.client,
-          tx.companyId,
-          targetVersionRow.id,
-          'RETIRED',
-        );
-      }
+      const primaryIdx =
+        headRow.active_version_id !== null
+          ? Math.max(
+              0,
+              updatedVersions.findIndex((v) => v.id === headRow.active_version_id),
+            )
+          : 0;
+      const targetVersionRow = updatedVersions[primaryIdx]!;
+      const releaseRow = createdReleases[primaryIdx]!;
 
       const shouldDisableHead =
         requestedVersionId === null ||
@@ -2884,17 +3498,6 @@ export async function quarantineOrRevokeCapability(
         updatedHeadRow = updatedHeadRes.rows[0]!;
       }
 
-      const releaseRow = await insertCapabilityReleaseInTx(tx.client, {
-        companyId: tx.companyId,
-        capabilityId: capId,
-        capabilityVersionId: targetVersionRow.id,
-        version: parseSafeIntColumn(targetVersionRow.version, 'capability_version.version'),
-        evaluationId: targetVersionRow.last_evaluation_id,
-        approverPrincipalId: tx.actor.principalId,
-        action,
-        reason,
-      });
-
       const eventType = action === 'REVOKE' ? 'capability.revoked' : 'capability.quarantined';
       const capabilityView = mapCapabilityIdentityRow(identityRow);
       const versionView = mapCapabilityVersionRow(targetVersionRow);
@@ -2911,7 +3514,7 @@ export async function quarantineOrRevokeCapability(
         },
         targetType: 'capability',
         targetId: capId,
-        auditSummary: `${action} capability ${identityRow.slug} v${versionView.version}: ${reason}`,
+        auditSummary: `${action} capability ${identityRow.slug} (${updatedVersions.length} version(s)): ${reason}`,
         events: [
           {
             eventType,
@@ -2921,6 +3524,7 @@ export async function quarantineOrRevokeCapability(
             payload: {
               capabilityId: capId,
               capabilityVersionId: targetVersionRow.id,
+              affectedVersionIds: updatedVersions.map((v) => v.id),
               slug: identityRow.slug,
               action,
               reason,
@@ -2933,7 +3537,7 @@ export async function quarantineOrRevokeCapability(
     },
   });
 
-  if (execResult.result.headDisabled && input.onDisabled !== undefined) {
+  if (!execResult.replayed && execResult.result.headDisabled && input.onDisabled !== undefined) {
     input.onDisabled(execResult.result.capability.slug);
   }
 
@@ -3172,7 +3776,20 @@ export async function listCapabilities(
           AND ch.capability_id = ci.id
          WHERE ci.company_id = $1
            AND ($2::text IS NULL OR ci.kind = $2)
-           AND ($3::boolean = false OR ch.enabled = true)
+           AND (
+             $3::boolean = false
+             OR (
+               ch.enabled = true
+               AND ch.quarantined = false
+               AND EXISTS (
+                 SELECT 1
+                 FROM opc.capability_version av
+                 WHERE av.company_id = ch.company_id
+                   AND av.id = ch.active_version_id
+                   AND av.status IN ('ACTIVE', 'CANARY')
+               )
+             )
+           )
            AND ($4::boolean = true OR ch.quarantined = false)
            AND ($5::text IS NULL OR starts_with(ci.slug, $5))
          ORDER BY ci.created_at DESC, ci.id ASC

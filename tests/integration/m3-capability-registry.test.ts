@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { CAPABILITY_KINDS } from '../../packages/domain/src/index.js';
 import {
   type CapabilityCompositionInput,
+  addLineageEdge,
   listCapabilities,
   proposeMemory,
   promoteMemory,
@@ -1331,7 +1332,7 @@ describe('M3 Task 4: @opc/evolution 8-Kind Capability Registry, Eval, Pinning & 
       });
       expect(enabledList.result.map((e) => e.capability.slug)).toEqual(['cap_alpha']);
 
-      // DEPRECATED -> RETIRED disables active head
+      // DEPRECATED -> RETIRED disables active head; enabledOnly excludes DEPRECATED head
       const depRes = await transitionCapabilityVersion(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: approver.result.principalId,
@@ -1342,6 +1343,13 @@ describe('M3 Task 4: @opc/evolution 8-Kind Capability Registry, Eval, Pinning & 
       });
       expect(depRes.result.version.status).toBe('DEPRECATED');
       expect(depRes.result.release?.action).toBe('DEPRECATE');
+
+      const enabledDuringDeprecated = await listCapabilities(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: producer.result.principalId,
+        enabledOnly: true,
+      });
+      expect(enabledDuringDeprecated.result).toEqual([]);
 
       const retRes = await transitionCapabilityVersion(bus, {
         companyId: seeded.companyId,
@@ -1363,6 +1371,674 @@ describe('M3 Task 4: @opc/evolution 8-Kind Capability Registry, Eval, Pinning & 
         }),
         'NOT_FOUND_OR_FORBIDDEN',
       );
+    });
+  });
+
+  it('enforces transitive dependency/lineage revocation, cost ceiling checks, head sync on transitionCapabilityVersion, capability-wide quarantine, replay-safe hooks, and human producer SoD', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const seeded = await bootstrapCompany(pool, {
+        companyName: 'Transitive Closure & Edge Guards Corp',
+        capMicroUsd: microUsd(10_000_000n),
+        quotaPolicy: DEFAULT_QUOTA,
+        idempotencyKey: 'boot-cap-5',
+      });
+      const bus = new CommandBus(pool);
+      const embedder = new DeterministicEmbeddingProvider();
+
+      const humanProducer = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'p5-hprod',
+        kind: 'human',
+        name: 'Human Producer',
+        permissions: ['org.request.route', 'capability.publish', 'view.query'],
+      });
+      const peerAgent = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'p5-peer-agent',
+        kind: 'agent',
+        name: 'Peer Agent',
+        permissions: ['org.request.route', 'view.query'],
+      });
+      const reviewer = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'p5-rev',
+        kind: 'human',
+        name: 'Reviewer 5',
+        permissions: ['step.verify', 'view.query'],
+      });
+      const approver = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'p5-app',
+        kind: 'human',
+        name: 'Approver 5',
+        permissions: ['capability.publish', 'view.query'],
+      });
+
+      const datasetHash = sha256Hex('ds-5');
+      const rubricHash = sha256Hex('rubric-5');
+
+      // (a) Revoked sourceMemoryRefs (including uppercase MEMORY: bypass attempt) & worstCaseCostMicroUsd > upperScopeCeiling.maxCostMicroUsd
+      const mem1 = await proposeMemory(bus, embedder, {
+        companyId: seeded.companyId,
+        actorPrincipalId: humanProducer.result.principalId,
+        idempotencyKey: 'mem5-1',
+        scopeRef: 'org:eng',
+        factKey: 'revoked.fact',
+        purpose: 'ops',
+        rightsRef: 'rights:internal',
+        kind: 'semantic',
+        epistemicType: 'Fact',
+        title: 'Revoked Fact',
+        contentText: 'Poisoned data',
+        sourceRef: 'doc:poison-1',
+      });
+      await verifyMemory(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: reviewer.result.principalId,
+        idempotencyKey: 'mem5-1-ver',
+        memoryId: mem1.result.memory.memoryId,
+        verdict: 'PASS',
+      });
+      await promoteMemory(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: approver.result.principalId,
+        idempotencyKey: 'mem5-1-prom',
+        memoryId: mem1.result.memory.memoryId,
+      });
+      await revokeMemoryOrSource(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: approver.result.principalId,
+        idempotencyKey: 'mem5-1-rev',
+        memoryId: mem1.result.memory.memoryId,
+        reason: 'Compromised memory',
+      });
+
+      await expectOpcErrorCode(
+        registerCapabilityVersion(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: humanProducer.result.principalId,
+          idempotencyKey: 'reg-revoked-upper-mem',
+          slug: 'derived-from-revoked-mem',
+          kind: 'Skill',
+          contentHash: sha256Hex('rev-mem'),
+          sourceMemoryRefs: [`MEMORY:${mem1.result.memory.memoryId.toUpperCase()}`],
+        }),
+        'FORBIDDEN',
+      );
+
+      await expectOpcErrorCode(
+        registerCapabilityVersion(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: humanProducer.result.principalId,
+          idempotencyKey: 'reg-over-cost-ceiling',
+          slug: 'skill-over-cost',
+          kind: 'Skill',
+          contentHash: sha256Hex('over-cost'),
+          worstCaseCostMicroUsd: microUsd(2_000n),
+          upperScopeCeiling: {
+            allowedPermissions: ['view.query'],
+            maxCostMicroUsd: microUsd(1_000n),
+            networkMode: 'none',
+          },
+        }),
+        'FORBIDDEN',
+      );
+      const costDenyAudit = await pool.query<{ readonly id: string }>(
+        `SELECT id FROM opc.audit_log
+         WHERE company_id = $1 AND decision = 'DENY' AND target_id = 'skill-over-cost'`,
+        [seeded.companyId],
+      );
+      expect(costDenyAudit.rows.length).toBe(1);
+
+      // (b) Knowledge and Strategy reject composition
+      const validDag: CapabilityCompositionInput = {
+        nodes: [
+          {
+            id: 't1',
+            kind: 'Tool',
+            inputType: 'text',
+            outputType: 'json',
+            worstCaseCostMicroUsd: microUsd(10n),
+          },
+        ],
+        edges: [],
+        budgetCeilingMicroUsd: microUsd(100n),
+      };
+      await expectOpcErrorCode(
+        registerCapabilityVersion(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: humanProducer.result.principalId,
+          idempotencyKey: 'reg-knowledge-comp',
+          slug: 'knowledge-with-comp',
+          kind: 'Knowledge',
+          contentHash: sha256Hex('k-comp'),
+          composition: validDag,
+        }),
+        'VALIDATION_ERROR',
+      );
+      await expectOpcErrorCode(
+        registerCapabilityVersion(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: humanProducer.result.principalId,
+          idempotencyKey: 'reg-strategy-comp',
+          slug: 'strategy-with-comp',
+          kind: 'Strategy',
+          contentHash: sha256Hex('s-comp'),
+          composition: validDag,
+        }),
+        'VALIDATION_ERROR',
+      );
+
+      // (c) Transitive dependency quarantine check (C -> B -> quarantined A) AND transitive revoked lineage (C -> mem2 -> revoked S1)
+      const capA = await registerCapabilityVersion(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: humanProducer.result.principalId,
+        idempotencyKey: 'reg-cap-a',
+        slug: 'cap-chain-a',
+        kind: 'Tool',
+        contentHash: sha256Hex('chain-a'),
+      });
+      await recordCapabilityEvaluation(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: reviewer.result.principalId,
+        idempotencyKey: 'eval-cap-a',
+        capabilityVersionId: capA.result.version.versionId,
+        datasetRef: 'holdout:v5',
+        datasetHash,
+        rubricHash,
+        verdict: 'PASS',
+        profileMetrics: { sampleSize: 5, observedPasses: 5, unknownCount: 0 },
+      });
+      await publishCapability(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: approver.result.principalId,
+        idempotencyKey: 'pub-cap-a',
+        capabilityVersionId: capA.result.version.versionId,
+        targetStatus: 'ACTIVE',
+      });
+
+      const capB = await registerCapabilityVersion(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: humanProducer.result.principalId,
+        idempotencyKey: 'reg-cap-b',
+        slug: 'cap-chain-b',
+        kind: 'Skill',
+        contentHash: sha256Hex('chain-b'),
+        dependencies: [capA.result.capability.capabilityId],
+      });
+      await recordCapabilityEvaluation(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: reviewer.result.principalId,
+        idempotencyKey: 'eval-cap-b',
+        capabilityVersionId: capB.result.version.versionId,
+        datasetRef: 'holdout:v5',
+        datasetHash,
+        rubricHash,
+        verdict: 'PASS',
+        profileMetrics: { sampleSize: 5, observedPasses: 5, unknownCount: 0 },
+      });
+      await publishCapability(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: approver.result.principalId,
+        idempotencyKey: 'pub-cap-b',
+        capabilityVersionId: capB.result.version.versionId,
+        targetStatus: 'ACTIVE',
+      });
+
+      const capC = await registerCapabilityVersion(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: humanProducer.result.principalId,
+        idempotencyKey: 'reg-cap-c',
+        slug: 'cap-chain-c',
+        kind: 'Workflow',
+        contentHash: sha256Hex('chain-c'),
+        dependencies: [capB.result.capability.capabilityId],
+      });
+      await recordCapabilityEvaluation(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: reviewer.result.principalId,
+        idempotencyKey: 'eval-cap-c',
+        capabilityVersionId: capC.result.version.versionId,
+        datasetRef: 'holdout:v5',
+        datasetHash,
+        rubricHash,
+        verdict: 'PASS',
+        profileMetrics: { sampleSize: 5, observedPasses: 5, unknownCount: 0 },
+      });
+
+      // Now quarantine A; B head remains active, yet publishing C fails transitively!
+      await quarantineOrRevokeCapability(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: approver.result.principalId,
+        idempotencyKey: 'quar-chain-a',
+        capabilityId: capA.result.capability.capabilityId,
+        action: 'QUARANTINE',
+        reason: 'Root tool compromised',
+      });
+      await expectOpcErrorCode(
+        publishCapability(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: approver.result.principalId,
+          idempotencyKey: 'pub-cap-c-blocked',
+          capabilityVersionId: capC.result.version.versionId,
+          targetStatus: 'ACTIVE',
+        }),
+        'INVALID_STATE_TRANSITION',
+      );
+
+      // Transitive revoked lineage: D -> memory M2 -> source S1 (revoked after D registered)
+      const mem2 = await proposeMemory(bus, embedder, {
+        companyId: seeded.companyId,
+        actorPrincipalId: humanProducer.result.principalId,
+        idempotencyKey: 'mem5-2',
+        scopeRef: 'org:eng',
+        factKey: 'clean.then.revoked',
+        purpose: 'ops',
+        rightsRef: 'rights:internal',
+        kind: 'semantic',
+        epistemicType: 'Fact',
+        title: 'Clean Fact',
+        contentText: 'Initially valid',
+        sourceRef: 'doc:s1-upstream',
+      });
+      await verifyMemory(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: reviewer.result.principalId,
+        idempotencyKey: 'mem5-2-ver',
+        memoryId: mem2.result.memory.memoryId,
+        verdict: 'PASS',
+      });
+      await promoteMemory(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: approver.result.principalId,
+        idempotencyKey: 'mem5-2-prom',
+        memoryId: mem2.result.memory.memoryId,
+      });
+      await addLineageEdge(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: humanProducer.result.principalId,
+        idempotencyKey: 'edge-m2-s1',
+        sourceRef: `memory:${mem2.result.memory.memoryId}`,
+        targetRef: 'source:doc:s1-upstream',
+        relation: 'DERIVED_FROM',
+      });
+
+      const capD = await registerCapabilityVersion(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: humanProducer.result.principalId,
+        idempotencyKey: 'reg-cap-d',
+        slug: 'cap-lineage-d',
+        kind: 'Skill',
+        contentHash: sha256Hex('chain-d'),
+        sourceMemoryRefs: [`memory:${mem2.result.memory.memoryId}`],
+      });
+      await recordCapabilityEvaluation(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: reviewer.result.principalId,
+        idempotencyKey: 'eval-cap-d',
+        capabilityVersionId: capD.result.version.versionId,
+        datasetRef: 'holdout:v5',
+        datasetHash,
+        rubricHash,
+        verdict: 'PASS',
+        profileMetrics: { sampleSize: 5, observedPasses: 5, unknownCount: 0 },
+      });
+      // Revoke S1 (synchronously quarantines capD AND invalidates M2)
+      await revokeMemoryOrSource(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: approver.result.principalId,
+        idempotencyKey: 'rev-s1-upstream',
+        sourceRef: 'doc:s1-upstream',
+        reason: 'S1 retracted',
+      });
+      await expectOpcErrorCode(
+        publishCapability(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: approver.result.principalId,
+          idempotencyKey: 'pub-cap-d-quarantined',
+          capabilityVersionId: capD.result.version.versionId,
+          targetStatus: 'CANARY',
+        }),
+        'INVALID_STATE_TRANSITION',
+      );
+      // Even after governance moves capD back to EVALUATING with a fresh PASS eval, transitive revoked lineage STILL blocks publish with FORBIDDEN!
+      await transitionCapabilityVersion(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: approver.result.principalId,
+        idempotencyKey: 'unquar-cap-d',
+        capabilityVersionId: capD.result.version.versionId,
+        targetStatus: 'EVALUATING',
+      });
+      await recordCapabilityEvaluation(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: reviewer.result.principalId,
+        idempotencyKey: 'eval-cap-d-fresh',
+        capabilityVersionId: capD.result.version.versionId,
+        datasetRef: 'holdout:v5',
+        datasetHash,
+        rubricHash,
+        verdict: 'PASS',
+        profileMetrics: { sampleSize: 5, observedPasses: 5, unknownCount: 0 },
+      });
+      await expectOpcErrorCode(
+        publishCapability(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: approver.result.principalId,
+          idempotencyKey: 'pub-cap-d-blocked',
+          capabilityVersionId: capD.result.version.versionId,
+          targetStatus: 'CANARY',
+        }),
+        'FORBIDDEN',
+      );
+
+      // Also verify an untouched EVALUATING capability whose memory later links to revoked S1 fails FORBIDDEN on publish!
+      const mem3 = await proposeMemory(bus, embedder, {
+        companyId: seeded.companyId,
+        actorPrincipalId: humanProducer.result.principalId,
+        idempotencyKey: 'mem5-3',
+        scopeRef: 'org:eng',
+        factKey: 'clean.mem3',
+        purpose: 'ops',
+        rightsRef: 'rights:internal',
+        kind: 'semantic',
+        epistemicType: 'Fact',
+        title: 'Clean Mem3',
+        contentText: 'Not yet linked to revoked source',
+        sourceRef: 'doc:clean-3',
+      });
+      const capE = await registerCapabilityVersion(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: humanProducer.result.principalId,
+        idempotencyKey: 'reg-cap-e',
+        slug: 'cap-lineage-e',
+        kind: 'Skill',
+        contentHash: sha256Hex('chain-e'),
+        sourceMemoryRefs: [`memory:${mem3.result.memory.memoryId}`],
+      });
+      await recordCapabilityEvaluation(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: reviewer.result.principalId,
+        idempotencyKey: 'eval-cap-e',
+        capabilityVersionId: capE.result.version.versionId,
+        datasetRef: 'holdout:v5',
+        datasetHash,
+        rubricHash,
+        verdict: 'PASS',
+        profileMetrics: { sampleSize: 5, observedPasses: 5, unknownCount: 0 },
+      });
+      await addLineageEdge(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: humanProducer.result.principalId,
+        idempotencyKey: 'edge-m3-s1',
+        sourceRef: `memory:${mem3.result.memory.memoryId}`,
+        targetRef: 'source:doc:s1-upstream',
+        relation: 'DERIVED_FROM',
+      });
+      await expectOpcErrorCode(
+        publishCapability(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: approver.result.principalId,
+          idempotencyKey: 'pub-cap-e-blocked',
+          capabilityVersionId: capE.result.version.versionId,
+          targetStatus: 'CANARY',
+        }),
+        'FORBIDDEN',
+      );
+
+      // Unauthorized peer agent trying to hijack slug with mismatched kind gets FORBIDDEN (not VALIDATION_ERROR)
+      await expectOpcErrorCode(
+        registerCapabilityVersion(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: peerAgent.result.principalId,
+          idempotencyKey: 'hijack-mismatch-kind',
+          slug: 'cap-chain-b',
+          kind: 'Tool',
+          contentHash: sha256Hex('hijack-kind'),
+        }),
+        'FORBIDDEN',
+      );
+
+      // (d) transitionCapabilityVersion directly to CANARY and ACTIVE syncs capability_head cleanly
+      const directCap = await registerCapabilityVersion(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: humanProducer.result.principalId,
+        idempotencyKey: 'reg-direct-trans',
+        slug: 'direct-transition-tool',
+        kind: 'Tool',
+        contentHash: sha256Hex('direct-v1'),
+        worstCaseCostMicroUsd: microUsd(500n),
+      });
+      await recordCapabilityEvaluation(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: reviewer.result.principalId,
+        idempotencyKey: 'eval-direct-v1',
+        capabilityVersionId: directCap.result.version.versionId,
+        datasetRef: 'holdout:v5',
+        datasetHash,
+        rubricHash,
+        verdict: 'PASS',
+        profileMetrics: { sampleSize: 10, observedPasses: 10, unknownCount: 0 },
+      });
+
+      // (g) Human producer === approver violates 3-domain SoD + DENY audit, and budgetCeilingMicroUsd check on non-composition capability
+      await expectOpcErrorCode(
+        publishCapability(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: humanProducer.result.principalId,
+          idempotencyKey: 'pub-human-self-approve',
+          capabilityVersionId: directCap.result.version.versionId,
+          targetStatus: 'ACTIVE',
+        }),
+        'SEPARATION_OF_DUTIES_VIOLATION',
+      );
+      const humanSodAudit = await pool.query<{ readonly id: string }>(
+        `SELECT id FROM opc.audit_log
+         WHERE company_id = $1 AND principal_id = $2 AND decision = 'DENY' AND target_id = $3`,
+        [seeded.companyId, humanProducer.result.principalId, directCap.result.version.versionId],
+      );
+      expect(humanSodAudit.rows.length).toBeGreaterThanOrEqual(1);
+
+      await expectOpcErrorCode(
+        publishCapability(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: approver.result.principalId,
+          idempotencyKey: 'pub-budget-override-fail',
+          capabilityVersionId: directCap.result.version.versionId,
+          targetStatus: 'CANARY',
+          budgetCeilingMicroUsd: microUsd(200n),
+        }),
+        'BUDGET_EXCEEDED',
+      );
+
+      const transCanary = await transitionCapabilityVersion(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: approver.result.principalId,
+        idempotencyKey: 'trans-direct-canary',
+        capabilityVersionId: directCap.result.version.versionId,
+        targetStatus: 'CANARY',
+      });
+      expect(transCanary.result.head.enabled).toBe(true);
+      expect(transCanary.result.head.activeVersionId).toBe(directCap.result.version.versionId);
+
+      const transActive = await transitionCapabilityVersion(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: approver.result.principalId,
+        idempotencyKey: 'trans-direct-active',
+        capabilityVersionId: directCap.result.version.versionId,
+        targetStatus: 'ACTIVE',
+      });
+      expect(transActive.result.head.enabled).toBe(true);
+      expect(transActive.result.head.activeVersionId).toBe(directCap.result.version.versionId);
+
+      const resolvedDirect = await resolvePinnedCapability(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: peerAgent.result.principalId,
+        slug: 'direct-transition-tool',
+      });
+      expect(resolvedDirect.result.pinnedVersion.versionId).toBe(
+        directCap.result.version.versionId,
+      );
+
+      // (e) Quarantining/revoking pinned v1 via versionId while v2 remains active head,
+      //     AND capability-wide quarantine handling terminal active_version_id + multiple non-terminal versions,
+      //     AND (f) idempotent replay NOT re-invoking onDisabled!
+      const directV2 = await registerCapabilityVersion(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: humanProducer.result.principalId,
+        idempotencyKey: 'reg-direct-v2',
+        slug: 'direct-transition-tool',
+        kind: 'Tool',
+        contentHash: sha256Hex('direct-v2'),
+      });
+      await recordCapabilityEvaluation(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: reviewer.result.principalId,
+        idempotencyKey: 'eval-direct-v2',
+        capabilityVersionId: directV2.result.version.versionId,
+        datasetRef: 'holdout:v5',
+        datasetHash,
+        rubricHash,
+        verdict: 'PASS',
+        profileMetrics: { sampleSize: 10, observedPasses: 10, unknownCount: 0 },
+      });
+      await publishCapability(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: approver.result.principalId,
+        idempotencyKey: 'pub-direct-v2',
+        capabilityVersionId: directV2.result.version.versionId,
+        targetStatus: 'ACTIVE',
+      });
+
+      // Revoke old v1 explicitly while v2 stays active head!
+      const hookCalls: string[] = [];
+      const revV1 = await quarantineOrRevokeCapability(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: approver.result.principalId,
+        idempotencyKey: 'rev-old-v1',
+        capabilityId: directCap.result.capability.capabilityId,
+        versionId: directCap.result.version.versionId,
+        action: 'REVOKE',
+        reason: 'Retiring legacy v1 only',
+        onDisabled: (slug) => hookCalls.push(slug),
+      });
+      expect(revV1.result.version.status).toBe('RETIRED');
+      expect(revV1.result.head.enabled).toBe(true);
+      expect(revV1.result.head.activeVersionId).toBe(directV2.result.version.versionId);
+      expect(revV1.result.headDisabled).toBe(false);
+      expect(hookCalls).toEqual([]);
+
+      // Register v3 (DRAFT) while v2 is active head, then run capability-wide QUARANTINE -> BOTH v2 and v3 quarantined!
+      const directV3 = await registerCapabilityVersion(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: humanProducer.result.principalId,
+        idempotencyKey: 'reg-direct-v3',
+        slug: 'direct-transition-tool',
+        kind: 'Tool',
+        contentHash: sha256Hex('direct-v3'),
+      });
+      const capWideQuar = await quarantineOrRevokeCapability(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: approver.result.principalId,
+        idempotencyKey: 'quar-cap-wide',
+        capabilityId: directCap.result.capability.capabilityId,
+        action: 'QUARANTINE',
+        reason: 'Capability-wide freeze',
+        onDisabled: (slug) => hookCalls.push(slug),
+      });
+      expect(capWideQuar.result.head.enabled).toBe(false);
+      expect(capWideQuar.result.head.quarantined).toBe(true);
+      expect(capWideQuar.result.headDisabled).toBe(true);
+      expect(hookCalls).toEqual(['direct-transition-tool']);
+
+      // (f) Idempotent replay of quarantineOrRevokeCapability MUST NOT re-invoke onDisabled
+      const capWideReplay = await quarantineOrRevokeCapability(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: approver.result.principalId,
+        idempotencyKey: 'quar-cap-wide',
+        capabilityId: directCap.result.capability.capabilityId,
+        action: 'QUARANTINE',
+        reason: 'Capability-wide freeze',
+        onDisabled: (slug) => hookCalls.push(slug),
+      });
+      expect(capWideReplay.replayed).toBe(true);
+      expect(hookCalls).toEqual(['direct-transition-tool']);
+
+      const v3Check = await resolvePinnedCapability(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: peerAgent.result.principalId,
+        capabilityId: directCap.result.capability.capabilityId,
+        pinnedVersionId: directV3.result.version.versionId,
+      });
+      expect(v3Check.result.pinnedVersion.status).toBe('QUARANTINED');
+
+      // Also test capability-wide REVOKE when head.active_version_id points to a terminal RETIRED version while a newer non-terminal DRAFT exists!
+      const termCap = await registerCapabilityVersion(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: humanProducer.result.principalId,
+        idempotencyKey: 'reg-term-v1',
+        slug: 'terminal-head-cap',
+        kind: 'Tool',
+        contentHash: sha256Hex('term-v1'),
+      });
+      await recordCapabilityEvaluation(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: reviewer.result.principalId,
+        idempotencyKey: 'eval-term-v1',
+        capabilityVersionId: termCap.result.version.versionId,
+        datasetRef: 'holdout:v5',
+        datasetHash,
+        rubricHash,
+        verdict: 'PASS',
+        profileMetrics: { sampleSize: 5, observedPasses: 5, unknownCount: 0 },
+      });
+      await publishCapability(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: approver.result.principalId,
+        idempotencyKey: 'pub-term-v1',
+        capabilityVersionId: termCap.result.version.versionId,
+        targetStatus: 'ACTIVE',
+      });
+      // Deprecate then retire v1 while head.active_version_id still points to v1
+      await transitionCapabilityVersion(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: approver.result.principalId,
+        idempotencyKey: 'dep-term-v1',
+        capabilityVersionId: termCap.result.version.versionId,
+        targetStatus: 'DEPRECATED',
+      });
+      await transitionCapabilityVersion(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: approver.result.principalId,
+        idempotencyKey: 'ret-term-v1',
+        capabilityVersionId: termCap.result.version.versionId,
+        targetStatus: 'RETIRED',
+      });
+      // Register v2 (DRAFT)
+      const termV2 = await registerCapabilityVersion(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: humanProducer.result.principalId,
+        idempotencyKey: 'reg-term-v2',
+        slug: 'terminal-head-cap',
+        kind: 'Tool',
+        contentHash: sha256Hex('term-v2'),
+      });
+      // Capability-wide REVOKE does NOT crash on terminal active_version_id v1, and retires v2 cleanly!
+      const capWideRev = await quarantineOrRevokeCapability(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: approver.result.principalId,
+        idempotencyKey: 'rev-term-cap-wide',
+        capabilityId: termCap.result.capability.capabilityId,
+        action: 'REVOKE',
+        reason: 'Retire all non-terminal versions',
+      });
+      expect(capWideRev.result.version.versionId).toBe(termV2.result.version.versionId);
+      expect(capWideRev.result.version.status).toBe('RETIRED');
+      expect(capWideRev.result.head.enabled).toBe(false);
+      expect(capWideRev.result.head.quarantined).toBe(true);
     });
   });
 });
