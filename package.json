@@ -1,0 +1,23 @@
+{
+  "name": "opc-os",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0",
+    "pnpm": ">=10.0.0"
+  },
+  "scripts": {
+    "typecheck": "tsc -b",
+    "test": "vitest run --passWithNoTests",
+    "test:unit": "vitest run packages --passWithNoTests",
+    "test:integration": "vitest run tests/integration --passWithNoTests",
+    "probe:phase0": "tsx packages/gateway/src/probes/run-probes.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.3",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.2"
+  }
+}

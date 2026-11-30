@@ -1,13 +1,25 @@
-.venv/
-__pycache__/
-*.py[cod]
-.pytest_cache/
-.ruff_cache/
-.mypy_cache/
-.env
-.opc-staging/
-*.egg-info/
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build & TypeScript incremental artifacts
 dist/
-build/
+*.tsbuildinfo
+
+# Test & coverage
+coverage/
+.vitest/
+
+# Environment & local secrets
+.env
+.env.local
+.env.*.local
+
+# Logs & OS junk
+*.log
+pnpm-debug.log*
 .DS_Store
 Thumbs.db
+
+# SDD scratch artifacts
+.superpowers/
