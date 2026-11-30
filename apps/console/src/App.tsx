@@ -1,20 +1,34 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   OpcApiError,
+  acceptFulfillmentApi,
   acceptHandoffApi,
   ackMailboxMessageApi,
   activateManifestApi,
   approvePendingAction,
+  authorizeCommitmentApi,
+  bindInitiativeTaskApi,
   commitHandoffApi,
   compileManifestApi,
+  createBackupSnapshotApi,
   createOrgNodeApi,
+  createProductApi,
+  createProjectApi,
   createTaskApi,
   decideChangeProposalApi,
   deprecateManifestApi,
+  enqueueAttentionItemApi,
+  evaluateArtifactGcPlanApi,
   evaluateManifestApi,
+  evaluatePerformanceAttributionApi,
+  executeDrDrillApi,
+  fetchAttentionInbox,
+  fetchBackupSnapshots,
   fetchBlueprints,
   fetchCapabilities,
   fetchChangeProposals,
+  fetchCommercialFacts,
+  fetchCommitments,
   fetchExperimentReport,
   fetchExperiments,
   fetchHandoffs,
@@ -26,22 +40,35 @@ import {
   fetchOrgTree,
   fetchOverview,
   fetchPendingApprovals,
+  fetchProactiveMissions,
+  fetchProducts,
+  fetchProjects,
   fetchRecentEvents,
+  fetchRecoveryDrills,
   fetchRetirementReadiness,
+  fetchRevenueSummary,
   fetchServiceContracts,
+  fetchSupportCases,
   formatMicroUsdString,
   getExperimentApi,
   installOrgBlueprintApi,
+  markAttentionItemStateApi,
   processMailboxMessageApi,
   promoteMemoryApi,
   proposeBlueprintApi,
   proposeChangeApi,
+  proposeEstimatedRevenueApi,
   proposeMemoryApi,
   publishCapabilityApi,
+  publishInitiativePolicyApi,
+  publishProductVersionApi,
   quarantineCapabilityApi,
   queryHybridRagApi,
   rearmCompanyApi,
+  reconcileCommercialFactApi,
   recomputeOrgRouteApi,
+  recordCommercialFactApi,
+  recordFulfillmentApi,
   registerServiceContractApi,
   rejectHandoffApi,
   reparentOrgNodeApi,
@@ -51,39 +78,64 @@ import {
   revokeManifestApi,
   revokeMemoryOrSourceApi,
   routeOrgRequestApi,
+  runOfflineReplayDebugApi,
+  scanProactiveUtcSlotApi,
   startManifestTrialApi,
   stopCompanyApi,
+  toggleInitiativeHeadApi,
   transitionAgentLifecycleApi,
+  transitionCommitmentApi,
+  transitionProductApi,
+  transitionProjectApi,
+  transitionSupportCaseApi,
   transitionTaskApi,
+  updateAttentionSilencePolicyApi,
   updateQuotaPolicy,
   verifyMemoryApi,
   verifyStepApi,
   type AgentBlueprintDto,
   type AgentManifestDto,
   type AgentRetirementReadinessDto,
+  type ArtifactGcPlanResultDto,
+  type AttentionInboxDto,
+  type BackupSnapshotDto,
   type CapabilityListEntryDto,
   type ChangeProposalDto,
+  type CommercialFactListEntryDto,
+  type CustomerCommitmentListEntryDto,
   type ExperimentListEntryDto,
   type ExperimentReportDto,
   type GetExperimentResponseDto,
   type HandoffRecordDto,
+  type InitiativeMissionListEntryDto,
   type MailboxMessageDto,
   type MemoryConflictDto,
   type MemoryListEntryDto,
+  type OfflineReplayDebugResultDto,
   type OrgRouteRecordDto,
   type OrgTreeSnapshotDto,
   type OutboxEventDto,
   type OverviewDto,
   type PendingApprovalDto,
+  type PerformanceAttributionViewDto,
+  type ProductListEntryDto,
+  type ProjectDto,
   type QueryHybridRagResponseDto,
+  type RecoveryDrillDto,
+  type RevenueFiveStateSummaryDto,
   type RevokeMemoryResponseDto,
+  type ScanProactiveUtcSlotResultDto,
   type ServiceContractDto,
+  type SupportCaseDto,
 } from './api';
+import { BusinessRevenueTab } from './components/BusinessRevenueTab';
 import { CapabilitiesTab } from './components/CapabilitiesTab';
 import { EvolutionLabTab } from './components/EvolutionLabTab';
 import { HrLifecycleTab } from './components/HrLifecycleTab';
 import { MemoryRagTab } from './components/MemoryRagTab';
 import { OrgServicesTab } from './components/OrgServicesTab';
+import { ProactiveAttentionTab } from './components/ProactiveAttentionTab';
+import { ReplayDrTab } from './components/ReplayDrTab';
 import { RoutesHandoffsTab } from './components/RoutesHandoffsTab';
 
 const TOKEN_STORAGE_KEY = 'opc_founder_token';
@@ -96,7 +148,10 @@ type ConsoleTabId =
   | 'hr'
   | 'memory'
   | 'capabilities'
-  | 'evolution';
+  | 'evolution'
+  | 'business'
+  | 'proactive'
+  | 'reliability';
 
 const CONSOLE_TABS: readonly { readonly id: ConsoleTabId; readonly label: string }[] = [
   { id: 'overview', label: 'Control Overview' },
@@ -106,6 +161,9 @@ const CONSOLE_TABS: readonly { readonly id: ConsoleTabId; readonly label: string
   { id: 'memory', label: 'Memory & RAG' },
   { id: 'capabilities', label: 'Capabilities & Skills' },
   { id: 'evolution', label: 'Evolution & A/B/C Lab' },
+  { id: 'business', label: 'Business & Revenue' },
+  { id: 'proactive', label: 'Proactive & Attention' },
+  { id: 'reliability', label: 'Replay & DR Reliability' },
 ];
 
 function isAbortException(err: unknown): boolean {
@@ -162,6 +220,25 @@ export function App() {
   const [experimentDetail, setExperimentDetail] = useState<GetExperimentResponseDto | null>(null);
   const [experimentReport, setExperimentReport] = useState<ExperimentReportDto | null>(null);
 
+  // Phase 4 M4 state projections
+  const [projects, setProjects] = useState<readonly ProjectDto[]>([]);
+  const [products, setProducts] = useState<readonly ProductListEntryDto[]>([]);
+  const [commitments, setCommitments] = useState<readonly CustomerCommitmentListEntryDto[]>([]);
+  const [supportCases, setSupportCases] = useState<readonly SupportCaseDto[]>([]);
+  const [revenueSummary, setRevenueSummary] = useState<RevenueFiveStateSummaryDto | null>(null);
+  const [commercialFacts, setCommercialFacts] = useState<readonly CommercialFactListEntryDto[]>([]);
+  const [attributionResult, setAttributionResult] =
+    useState<PerformanceAttributionViewDto | null>(null);
+  const [proactiveMissions, setProactiveMissions] = useState<
+    readonly InitiativeMissionListEntryDto[]
+  >([]);
+  const [lastScanResult, setLastScanResult] = useState<ScanProactiveUtcSlotResultDto | null>(null);
+  const [attentionInbox, setAttentionInbox] = useState<AttentionInboxDto | null>(null);
+  const [replayResult, setReplayResult] = useState<OfflineReplayDebugResultDto | null>(null);
+  const [backupSnapshots, setBackupSnapshots] = useState<readonly BackupSnapshotDto[]>([]);
+  const [recoveryDrills, setRecoveryDrills] = useState<readonly RecoveryDrillDto[]>([]);
+  const [gcPlanResult, setGcPlanResult] = useState<ArtifactGcPlanResultDto | null>(null);
+
   const [errorBanner, setErrorBanner] = useState<{
     code: string;
     message: string;
@@ -173,6 +250,7 @@ export function App() {
   const [controlModal, setControlModal] = useState<'stop' | 'rearm' | null>(null);
   const [stopReason, setStopReason] = useState<string>('operator_emergency_stop');
   const [rearmApprovalRef, setRearmApprovalRef] = useState<string>('');
+  const [rearmInventoryRef, setRearmInventoryRef] = useState<string>('');
 
   // Inline Quota form state
   const [maxAgentsInput, setMaxAgentsInput] = useState<string>('');
@@ -183,10 +261,16 @@ export function App() {
   const quotaDirtyRef = useRef<boolean>(false);
   const requestSeqRef = useRef<number>(0);
   const ragSeqRef = useRef<number>(0);
+  const attributionSeqRef = useRef<number>(0);
+  const replaySeqRef = useRef<number>(0);
+  const gcSeqRef = useRef<number>(0);
   const activeAbortRef = useRef<AbortController | null>(null);
   const retirementAbortRef = useRef<AbortController | null>(null);
   const experimentAbortRef = useRef<AbortController | null>(null);
   const ragAbortRef = useRef<AbortController | null>(null);
+  const attributionAbortRef = useRef<AbortController | null>(null);
+  const replayAbortRef = useRef<AbortController | null>(null);
+  const gcAbortRef = useRef<AbortController | null>(null);
   const selectedExperimentIdRef = useRef<string>(selectedExperimentId);
   const activeTokenRef = useRef<string>(activeToken);
 
@@ -203,8 +287,17 @@ export function App() {
 
   const clearM2State = useCallback((): void => {
     ragSeqRef.current += 1;
+    attributionSeqRef.current += 1;
+    replaySeqRef.current += 1;
+    gcSeqRef.current += 1;
     ragAbortRef.current?.abort();
     ragAbortRef.current = null;
+    attributionAbortRef.current?.abort();
+    attributionAbortRef.current = null;
+    replayAbortRef.current?.abort();
+    replayAbortRef.current = null;
+    gcAbortRef.current?.abort();
+    gcAbortRef.current = null;
     setOrgTree(null);
     setServices([]);
     setOrgRoutes([]);
@@ -224,6 +317,21 @@ export function App() {
     selectedExperimentIdRef.current = '';
     setExperimentDetail(null);
     setExperimentReport(null);
+    setProjects([]);
+    setProducts([]);
+    setCommitments([]);
+    setSupportCases([]);
+    setRevenueSummary(null);
+    setCommercialFacts([]);
+    setAttributionResult(null);
+    setProactiveMissions([]);
+    setLastScanResult(null);
+    setAttentionInbox(null);
+    setReplayResult(null);
+    setBackupSnapshots([]);
+    setRecoveryDrills([]);
+    setGcPlanResult(null);
+    setRearmInventoryRef('');
   }, []);
 
   const handleApiError = useCallback((err: unknown): void => {
@@ -271,6 +379,16 @@ export function App() {
           capList,
           propList,
           expList,
+          projectList,
+          productList,
+          commitmentList,
+          supportCaseList,
+          revSummary,
+          factList,
+          missionList,
+          inboxRes,
+          backupList,
+          drillList,
         ] = await Promise.all([
           fetchOverview(tokenToUse, controller.signal),
           fetchPendingApprovals(tokenToUse, controller.signal),
@@ -286,6 +404,16 @@ export function App() {
           fetchCapabilities(tokenToUse, controller.signal),
           fetchChangeProposals(tokenToUse, controller.signal),
           fetchExperiments(tokenToUse, controller.signal),
+          fetchProjects(tokenToUse, controller.signal),
+          fetchProducts(tokenToUse, controller.signal),
+          fetchCommitments(tokenToUse, controller.signal),
+          fetchSupportCases(tokenToUse, controller.signal),
+          fetchRevenueSummary(tokenToUse, controller.signal),
+          fetchCommercialFacts(tokenToUse, controller.signal),
+          fetchProactiveMissions(tokenToUse, controller.signal),
+          fetchAttentionInbox(tokenToUse, false, controller.signal),
+          fetchBackupSnapshots(tokenToUse, controller.signal),
+          fetchRecoveryDrills(tokenToUse, controller.signal),
         ]);
         if (
           reqId !== requestSeqRef.current ||
@@ -357,6 +485,16 @@ export function App() {
         setCapabilities(capList);
         setChangeProposals(propList);
         setExperiments(expList);
+        setProjects(projectList);
+        setProducts(productList);
+        setCommitments(commitmentList);
+        setSupportCases(supportCaseList);
+        setRevenueSummary(revSummary);
+        setCommercialFacts(factList);
+        setProactiveMissions(missionList);
+        setAttentionInbox(inboxRes);
+        setBackupSnapshots(backupList);
+        setRecoveryDrills(drillList);
         if (selectedExperimentIdRef.current === currentSelectedExpId) {
           if (targetExp !== undefined) {
             selectedExperimentIdRef.current = targetExp.experimentId;
@@ -405,6 +543,9 @@ export function App() {
     return () => {
       requestSeqRef.current += 1;
       ragSeqRef.current += 1;
+      attributionSeqRef.current += 1;
+      replaySeqRef.current += 1;
+      gcSeqRef.current += 1;
       activeAbortRef.current?.abort();
       activeAbortRef.current = null;
       retirementAbortRef.current?.abort();
@@ -413,6 +554,12 @@ export function App() {
       experimentAbortRef.current = null;
       ragAbortRef.current?.abort();
       ragAbortRef.current = null;
+      attributionAbortRef.current?.abort();
+      attributionAbortRef.current = null;
+      replayAbortRef.current?.abort();
+      replayAbortRef.current = null;
+      gcAbortRef.current?.abort();
+      gcAbortRef.current = null;
     };
   }, [activeToken, refreshAll]);
 
@@ -663,6 +810,181 @@ export function App() {
     [handleApiError],
   );
 
+  const handleEvaluateAttribution = useCallback(
+    async (input: {
+      readonly currency?: string;
+      readonly filterToCurrency?: boolean;
+      readonly costToAllocateMinor?: string;
+      readonly sharedCostMinor?: string;
+      readonly allocationWeights?: readonly {
+        readonly consumerId: string;
+        readonly weight: string;
+      }[];
+      readonly humanMinutes?: number;
+    }): Promise<boolean> => {
+      const tokenForRequest = activeTokenRef.current;
+      if (tokenForRequest.length === 0) {
+        return false;
+      }
+      const seq = ++attributionSeqRef.current;
+      attributionAbortRef.current?.abort();
+      const controller = new AbortController();
+      attributionAbortRef.current = controller;
+      setBusyAction(true);
+      setErrorBanner(null);
+      try {
+        const res = await evaluatePerformanceAttributionApi(
+          tokenForRequest,
+          input,
+          controller.signal,
+        );
+        if (
+          seq !== attributionSeqRef.current ||
+          controller.signal.aborted ||
+          activeTokenRef.current !== tokenForRequest
+        ) {
+          return false;
+        }
+        setAttributionResult(res);
+        return true;
+      } catch (err: unknown) {
+        if (
+          seq !== attributionSeqRef.current ||
+          controller.signal.aborted ||
+          activeTokenRef.current !== tokenForRequest ||
+          isAbortException(err)
+        ) {
+          return false;
+        }
+        handleApiError(err);
+        return false;
+      } finally {
+        if (attributionAbortRef.current === controller) {
+          attributionAbortRef.current = null;
+        }
+        if (seq === attributionSeqRef.current) {
+          setBusyAction(false);
+        }
+      }
+    },
+    [handleApiError],
+  );
+
+  const handleRunReplay = useCallback(
+    async (input: {
+      readonly mode: 'INSPECT' | 'OFFLINE_REPLAY';
+      readonly fromIso?: string;
+      readonly eventCutoffIso?: string;
+      readonly limit?: number;
+      readonly breakpoint?: {
+        readonly point: 'BEFORE_ADMISSION' | 'AFTER_CHECKPOINT';
+        readonly checkpointVerified?: boolean;
+      };
+      readonly expectedFixtureCalls?: readonly {
+        readonly tick: number;
+        readonly key: string;
+        readonly operation: string;
+        readonly target: string;
+        readonly requestHash: string;
+        readonly outcome: 'OBSERVED' | 'UNKNOWN' | 'REJECTED';
+        readonly resultHash?: string;
+      }[];
+    }): Promise<boolean> => {
+      const tokenForRequest = activeTokenRef.current;
+      if (tokenForRequest.length === 0) {
+        return false;
+      }
+      const seq = ++replaySeqRef.current;
+      replayAbortRef.current?.abort();
+      const controller = new AbortController();
+      replayAbortRef.current = controller;
+      setBusyAction(true);
+      setErrorBanner(null);
+      try {
+        const res = await runOfflineReplayDebugApi(tokenForRequest, input, controller.signal);
+        if (
+          seq !== replaySeqRef.current ||
+          controller.signal.aborted ||
+          activeTokenRef.current !== tokenForRequest
+        ) {
+          return false;
+        }
+        setReplayResult(res);
+        return true;
+      } catch (err: unknown) {
+        if (
+          seq !== replaySeqRef.current ||
+          controller.signal.aborted ||
+          activeTokenRef.current !== tokenForRequest ||
+          isAbortException(err)
+        ) {
+          return false;
+        }
+        handleApiError(err);
+        return false;
+      } finally {
+        if (replayAbortRef.current === controller) {
+          replayAbortRef.current = null;
+        }
+        if (seq === replaySeqRef.current) {
+          setBusyAction(false);
+        }
+      }
+    },
+    [handleApiError],
+  );
+
+  const handleEvaluateGcPlan = useCallback(
+    async (input: {
+      readonly policyAllowed?: boolean;
+      readonly deleteIdentityFenced?: boolean;
+      readonly heldArtifactIds?: readonly string[];
+      readonly limit?: number;
+    }): Promise<boolean> => {
+      const tokenForRequest = activeTokenRef.current;
+      if (tokenForRequest.length === 0) {
+        return false;
+      }
+      const seq = ++gcSeqRef.current;
+      gcAbortRef.current?.abort();
+      const controller = new AbortController();
+      gcAbortRef.current = controller;
+      setBusyAction(true);
+      setErrorBanner(null);
+      try {
+        const res = await evaluateArtifactGcPlanApi(tokenForRequest, input, controller.signal);
+        if (
+          seq !== gcSeqRef.current ||
+          controller.signal.aborted ||
+          activeTokenRef.current !== tokenForRequest
+        ) {
+          return false;
+        }
+        setGcPlanResult(res);
+        return true;
+      } catch (err: unknown) {
+        if (
+          seq !== gcSeqRef.current ||
+          controller.signal.aborted ||
+          activeTokenRef.current !== tokenForRequest ||
+          isAbortException(err)
+        ) {
+          return false;
+        }
+        handleApiError(err);
+        return false;
+      } finally {
+        if (gcAbortRef.current === controller) {
+          gcAbortRef.current = null;
+        }
+        if (seq === gcSeqRef.current) {
+          setBusyAction(false);
+        }
+      }
+    },
+    [handleApiError],
+  );
+
   const handleSelectExperiment = useCallback(
     (expId: string): void => {
       selectedExperimentIdRef.current = expId;
@@ -737,7 +1059,7 @@ export function App() {
         tokenForRequest,
         item.approvalId,
         item.paramsHash,
-        'Approved via Founder Console v0.3',
+        'Approved via Founder Console v1.0',
       );
     });
   };
@@ -758,11 +1080,18 @@ export function App() {
       return;
     }
     const expectedStopEpoch = overview.guard.stopEpoch;
+    const expectedRecoveryEpoch = overview.guard.recoveryEpoch;
     await runMutation(async (tokenForRequest) => {
-      await rearmCompanyApi(tokenForRequest, expectedStopEpoch, rearmApprovalRef);
+      await rearmCompanyApi(tokenForRequest, expectedStopEpoch, rearmApprovalRef, {
+        expectedRecoveryEpoch,
+        ...(rearmInventoryRef.trim().length > 0
+          ? { reconciliationInventoryRef: rearmInventoryRef.trim() }
+          : {}),
+      });
       if (activeTokenRef.current === tokenForRequest) {
         setControlModal(null);
         setRearmApprovalRef('');
+        setRearmInventoryRef('');
       }
     });
   };
@@ -821,9 +1150,10 @@ export function App() {
       <header className="panel auth-bar">
         <div className="brand-group">
           <div>
-            <div className="brand-title">OPC OS — Founder Console v0.3</div>
+            <div className="brand-title">OPC OS — Founder Console v1.0</div>
             <div className="brand-sub">
-              Deterministic Kernel, Org LCA, HR, Memory/RAG, Capabilities &amp; Evolution Lab
+              Deterministic Kernel, Org LCA, Memory/RAG, Evolution Lab, Business/Revenue,
+              Proactive/Attention &amp; DR v1.0
             </div>
           </div>
           <span className={`pill ${statusPillClass}`}>{connectionStatus}</span>
@@ -902,8 +1232,9 @@ export function App() {
             Enter a valid founder or operator bearer token (stored in sessionStorage) to inspect
             company state, quota counters, budget ledger, pending approvals, tasks, organization
             tree, service directory, cross-org LCA routes, mailbox/handoffs, HR manifests, Memory
-            &amp; Hybrid RAG, Capabilities &amp; Skills, Autonomous R&amp;D &amp; A/B/C Lab, and
-            outbox events.
+            &amp; Hybrid RAG, Capabilities &amp; Skills, Autonomous R&amp;D &amp; A/B/C Lab,
+            Business &amp; Five-State Revenue, Bounded Proactive Missions &amp; Attention Inbox, and
+            Offline Replay &amp; recovery_epoch DR Drills.
           </p>
         </section>
       ) : (
@@ -1618,7 +1949,7 @@ export function App() {
                     token,
                     id,
                     expectedStateVersion,
-                    'Revoked via Founder Console v0.3',
+                    'Revoked via Founder Console v1.0',
                   );
                 })
               }
@@ -1634,7 +1965,7 @@ export function App() {
                     agentPrincipalId,
                     targetLifecycle,
                     unknownDependencies,
-                    'Lifecycle action via Founder Console v0.3',
+                    'Lifecycle action via Founder Console v1.0',
                   );
                   if (activeTokenRef.current === token) {
                     retirementAbortRef.current?.abort();
@@ -1685,7 +2016,7 @@ export function App() {
                     token,
                     memId,
                     verdict,
-                    'Verified via Founder Console v0.3',
+                    'Verified via Founder Console v1.0',
                   );
                 })
               }
@@ -1701,7 +2032,7 @@ export function App() {
                     conflictId,
                     winningMemoryId,
                     true,
-                    'Resolved via Founder Console v0.3',
+                    'Resolved via Founder Console v1.0',
                   );
                 })
               }
@@ -1730,7 +2061,7 @@ export function App() {
                     capId,
                     capVersionId,
                     targetStatus,
-                    `Published ${targetStatus} via Founder Console v0.3`,
+                    `Published ${targetStatus} via Founder Console v1.0`,
                   );
                 })
               }
@@ -1765,6 +2096,158 @@ export function App() {
                   await decideChangeProposalApi(token, proposalId, input);
                 })
               }
+            />
+          )}
+
+          {activeTab === 'business' && (
+            <BusinessRevenueTab
+              projects={projects}
+              products={products}
+              commitments={commitments}
+              supportCases={supportCases}
+              revenueSummary={revenueSummary}
+              commercialFacts={commercialFacts}
+              attributionResult={attributionResult}
+              busyAction={busyAction}
+              onValidationError={reportValidationError}
+              onCreateProject={async (input) =>
+                await runMutation(async (token) => {
+                  await createProjectApi(token, input);
+                })
+              }
+              onTransitionProject={async (id, targetState, expectedVersion) =>
+                await runMutation(async (token) => {
+                  await transitionProjectApi(token, id, targetState, expectedVersion);
+                })
+              }
+              onCreateProduct={async (input) =>
+                await runMutation(async (token) => {
+                  await createProductApi(token, input);
+                })
+              }
+              onPublishProductVersion={async (id, input) =>
+                await runMutation(async (token) => {
+                  await publishProductVersionApi(token, id, input);
+                })
+              }
+              onTransitionProduct={async (id, targetState, expectedVersion) =>
+                await runMutation(async (token) => {
+                  await transitionProductApi(token, id, targetState, expectedVersion);
+                })
+              }
+              onAuthorizeCommitment={async (input) =>
+                await runMutation(async (token) => {
+                  await authorizeCommitmentApi(token, input);
+                })
+              }
+              onTransitionCommitment={async (id, input) =>
+                await runMutation(async (token) => {
+                  await transitionCommitmentApi(token, id, input);
+                })
+              }
+              onRecordFulfillment={async (id, input) =>
+                await runMutation(async (token) => {
+                  await recordFulfillmentApi(token, id, input);
+                })
+              }
+              onAcceptFulfillment={async (id, input) =>
+                await runMutation(async (token) => {
+                  await acceptFulfillmentApi(token, id, input);
+                })
+              }
+              onTransitionSupportCase={async (id, targetState, expectedVersion) =>
+                await runMutation(async (token) => {
+                  await transitionSupportCaseApi(token, id, targetState, expectedVersion);
+                })
+              }
+              onProposeEstimate={async (input) =>
+                await runMutation(async (token) => {
+                  await proposeEstimatedRevenueApi(token, input);
+                })
+              }
+              onRecordCommercialFact={async (input) =>
+                await runMutation(async (token) => {
+                  await recordCommercialFactApi(token, input);
+                })
+              }
+              onReconcileFact={async (id, status, evidenceRef) =>
+                await runMutation(async (token) => {
+                  await reconcileCommercialFactApi(token, id, status, evidenceRef);
+                })
+              }
+              onEvaluateAttribution={handleEvaluateAttribution}
+            />
+          )}
+
+          {activeTab === 'proactive' && (
+            <ProactiveAttentionTab
+              missions={proactiveMissions}
+              lastScanResult={lastScanResult}
+              inbox={attentionInbox}
+              defaultRecipientPrincipalId={attentionInbox?.recipientPrincipalId ?? ''}
+              busyAction={busyAction}
+              onValidationError={reportValidationError}
+              onPublishPolicy={async (input) =>
+                await runMutation(async (token) => {
+                  await publishInitiativePolicyApi(token, input);
+                })
+              }
+              onToggleMission={async (id, input) =>
+                await runMutation(async (token) => {
+                  await toggleInitiativeHeadApi(token, id, input);
+                })
+              }
+              onScanMission={async (id, input) =>
+                await runMutation(async (token) => {
+                  const res = await scanProactiveUtcSlotApi(token, id, input);
+                  if (activeTokenRef.current === token) {
+                    setLastScanResult(res);
+                  }
+                })
+              }
+              onBindTask={async (id, input) =>
+                await runMutation(async (token) => {
+                  await bindInitiativeTaskApi(token, id, input);
+                })
+              }
+              onEnqueueAttentionItem={async (input) =>
+                await runMutation(async (token) => {
+                  await enqueueAttentionItemApi(token, input);
+                })
+              }
+              onUpdateSilencePolicy={async (input) =>
+                await runMutation(async (token) => {
+                  await updateAttentionSilencePolicyApi(token, input);
+                })
+              }
+              onMarkAttentionItemState={async (id, targetState, expectedVersion) =>
+                await runMutation(async (token) => {
+                  await markAttentionItemStateApi(token, id, targetState, expectedVersion);
+                })
+              }
+            />
+          )}
+
+          {activeTab === 'reliability' && (
+            <ReplayDrTab
+              replayResult={replayResult}
+              backups={backupSnapshots}
+              drills={recoveryDrills}
+              gcPlanResult={gcPlanResult}
+              busyAction={busyAction}
+              onValidationError={reportValidationError}
+              onRunReplay={handleRunReplay}
+              onCreateBackup={async (logicalIdPrefix) =>
+                await runMutation(async (token) => {
+                  await createBackupSnapshotApi(token, logicalIdPrefix);
+                })
+              }
+              onExecuteDrill={async (input) =>
+                await runMutation(async (token) => {
+                  await executeDrDrillApi(token, input);
+                })
+              }
+              onEvaluateGcPlan={handleEvaluateGcPlan}
             />
           )}
         </>
@@ -1822,8 +2305,9 @@ export function App() {
           <form className="modal-card" onSubmit={(e) => void handleRearmConfirm(e)}>
             <h3 style={{ margin: 0, color: 'var(--emerald)' }}>Rearm Stopped Company</h3>
             <p style={{ margin: 0, fontSize: '13px', color: 'var(--muted)' }}>
-              CAS check against <code>expectedStopEpoch = {overview.guard.stopEpoch}</code>. Old
-              fenced leases are never revived.
+              CAS check against <code>expectedStopEpoch = {overview.guard.stopEpoch}</code> and{' '}
+              <code>expectedRecoveryEpoch = {overview.guard.recoveryEpoch}</code>. Old fenced leases
+              are never revived.
             </p>
             <label className="field field-wide">
               <span>Approval Reference (Required)</span>
@@ -1833,6 +2317,15 @@ export function App() {
                 value={rearmApprovalRef}
                 onChange={(e) => setRearmApprovalRef(e.target.value)}
                 required
+              />
+            </label>
+            <label className="field field-wide">
+              <span>Reconciliation Inventory Ref (Optional)</span>
+              <input
+                type="text"
+                placeholder="e.g. dr:inv-2026-12-01"
+                value={rearmInventoryRef}
+                onChange={(e) => setRearmInventoryRef(e.target.value)}
               />
             </label>
             <div className="modal-actions">

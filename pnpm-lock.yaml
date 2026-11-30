@@ -35,6 +35,9 @@ importers:
       '@opc/kernel':
         specifier: workspace:*
         version: link:../../packages/kernel
+      '@opc/operations':
+        specifier: workspace:*
+        version: link:../../packages/operations
       '@opc/org':
         specifier: workspace:*
         version: link:../../packages/org
@@ -91,6 +94,9 @@ importers:
       '@opc/kernel':
         specifier: workspace:*
         version: link:../../packages/kernel
+      '@opc/operations':
+        specifier: workspace:*
+        version: link:../../packages/operations
       '@opc/org':
         specifier: workspace:*
         version: link:../../packages/org

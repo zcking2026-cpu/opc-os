@@ -28,6 +28,32 @@ export const MICRO_USD_INPUT_SCHEMA = z
   ])
   .transform((value) => nonNegativeMicroUsd(BigInt(value)));
 
+export const SIGNED_BIGINT_STRING_SCHEMA = z
+  .string()
+  .regex(/^-?\d+$/, 'Signed minor integer must be a decimal integer string');
+
+const MIN_SIGNED_INT64 = -(1n << 63n);
+const MAX_SIGNED_INT64 = (1n << 63n) - 1n;
+
+/**
+ * Parses a signed 64-bit minor-unit integer input strictly as a decimal string (`/^-?\d+$/`)
+ * or a safe integer (`BigInt`), rejecting floats, explicit `+` signs, and out-of-range numbers.
+ */
+export const SIGNED_BIGINT_INPUT_SCHEMA = z
+  .union([
+    SIGNED_BIGINT_STRING_SCHEMA,
+    z
+      .number()
+      .int('Signed minor integer must be an integer')
+      .refine((value) => Number.isSafeInteger(value), {
+        message: 'Signed minor integer is out of safe range',
+      }),
+  ])
+  .transform((value) => BigInt(value))
+  .refine((value) => value >= MIN_SIGNED_INT64 && value <= MAX_SIGNED_INT64, {
+    message: 'Signed minor integer exceeds signed 64-bit integer bounds',
+  });
+
 export const SHA256_HEX_SCHEMA = z
   .string()
   .regex(/^[0-9a-f]{64}$/, 'Digest must be a 64-character lowercase hex SHA-256');

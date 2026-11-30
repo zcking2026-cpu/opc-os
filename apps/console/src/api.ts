@@ -547,12 +547,27 @@ export async function rearmCompanyApi(
   token: string,
   expectedStopEpoch: number,
   approvalRef: string,
+  options?: {
+    readonly expectedRecoveryEpoch?: number;
+    readonly reconciliationInventoryRef?: string;
+    readonly reason?: string;
+  },
 ): Promise<void> {
   await requestJson('/api/company/rearm', token, {
     method: 'POST',
     body: JSON.stringify({
       expectedStopEpoch,
+      ...(options?.expectedRecoveryEpoch !== undefined
+        ? { expectedRecoveryEpoch: options.expectedRecoveryEpoch }
+        : {}),
       approvalRef,
+      ...(options?.reconciliationInventoryRef !== undefined &&
+      options.reconciliationInventoryRef.trim().length > 0
+        ? { reconciliationInventoryRef: options.reconciliationInventoryRef.trim() }
+        : {}),
+      ...(options?.reason !== undefined && options.reason.trim().length > 0
+        ? { reason: options.reason.trim() }
+        : {}),
       idempotencyKey: newIdempotencyKey(),
     }),
   });
@@ -1662,4 +1677,1319 @@ export async function fetchExperimentReport(
       ...(signal !== undefined ? { signal } : {}),
     },
   );
+}
+
+// --- Phase 4 M4 DTOs & API Helpers ---
+
+export const PROJECT_STATUSES_LIST = [
+  'PROPOSED',
+  'ACTIVE',
+  'BLOCKED',
+  'CLOSED',
+  'CANCELLED',
+] as const;
+export type ProjectStatusDto = (typeof PROJECT_STATUSES_LIST)[number];
+
+export const PRODUCT_STATUSES_LIST = [
+  'DEVELOPMENT',
+  'OPERATING',
+  'SALES_PAUSED',
+  'RETIRING',
+  'RETIRED',
+] as const;
+export type ProductStatusDto = (typeof PRODUCT_STATUSES_LIST)[number];
+
+export const COMMITMENT_STATUSES_LIST = [
+  'OPEN',
+  'PARTIAL',
+  'FULFILLED',
+  'DISPUTED',
+  'CANCELLED',
+  'TRANSFERRED',
+] as const;
+export type CommitmentStatusDto = (typeof COMMITMENT_STATUSES_LIST)[number];
+
+export const FULFILLMENT_VERDICTS_LIST = ['ACCEPTED', 'REJECTED', 'DISPUTED'] as const;
+export type FulfillmentVerdictDto = (typeof FULFILLMENT_VERDICTS_LIST)[number];
+
+export const SUPPORT_CASE_STATUSES_LIST = [
+  'OPEN',
+  'INVESTIGATING',
+  'RESOLVED',
+  'CLOSED',
+] as const;
+export type SupportCaseStatusDto = (typeof SUPPORT_CASE_STATUSES_LIST)[number];
+
+export const COMMERCIAL_FACT_KINDS_LIST = [
+  'ESTIMATED',
+  'ORDER',
+  'REVENUE',
+  'CASH_IN',
+  'CASH_OUT',
+  'COST',
+  'REFUND',
+  'RECEIVABLE',
+  'PAYABLE',
+  'CORRECTION',
+] as const;
+export type CommercialFactKindDto = (typeof COMMERCIAL_FACT_KINDS_LIST)[number];
+
+export const NON_CORRECTION_FACT_KINDS_LIST = [
+  'ESTIMATED',
+  'ORDER',
+  'REVENUE',
+  'CASH_IN',
+  'CASH_OUT',
+  'COST',
+  'REFUND',
+  'RECEIVABLE',
+  'PAYABLE',
+] as const;
+export type NonCorrectionFactKindDto = (typeof NON_CORRECTION_FACT_KINDS_LIST)[number];
+
+export const RECONCILIATION_STATUSES_LIST = ['MATCHED', 'DISPUTED', 'UNMATCHED'] as const;
+export type ReconciliationStatusDto = (typeof RECONCILIATION_STATUSES_LIST)[number];
+
+export const ATTENTION_PRIORITIES_LIST = ['P0', 'P1', 'P2', 'P3'] as const;
+export type AttentionPriorityDto = (typeof ATTENTION_PRIORITIES_LIST)[number];
+
+export const DR_RECONCILIATION_FEEDS_LIST = [
+  'revocations_deletions',
+  'approval_idempotency',
+  'actions',
+  'usage',
+  'request_resources',
+  'responsibilities',
+] as const;
+export type DrReconciliationFeedDto = (typeof DR_RECONCILIATION_FEEDS_LIST)[number];
+
+export interface ProjectDto {
+  readonly projectId: string;
+  readonly companyId: string;
+  readonly ownerPrincipalId: string;
+  readonly name: string;
+  readonly goalRef: string;
+  readonly acceptanceRef: string;
+  readonly state: ProjectStatusDto;
+  readonly version: number;
+  readonly createdAtIso: string;
+  readonly updatedAtIso: string;
+}
+
+export interface ProductVersionDto {
+  readonly companyId: string;
+  readonly productId: string;
+  readonly version: number;
+  readonly artifactVersionId: string | null;
+  readonly releaseDecisionRef: string;
+  readonly verificationRef: string;
+  readonly recordedAtIso: string;
+}
+
+export interface ProductListEntryDto {
+  readonly productId: string;
+  readonly companyId: string;
+  readonly ownerPrincipalId: string;
+  readonly name: string;
+  readonly maintenanceRef: string;
+  readonly state: ProductStatusDto;
+  readonly version: number;
+  readonly createdAtIso: string;
+  readonly updatedAtIso: string;
+  readonly versions: readonly ProductVersionDto[];
+  readonly latestVersion: ProductVersionDto | null;
+}
+
+export interface FulfillmentDto {
+  readonly fulfillmentId: string;
+  readonly companyId: string;
+  readonly commitmentId: string;
+  readonly producerPrincipalId: string;
+  readonly artifactVersionId: string | null;
+  readonly evidenceRef: string;
+  readonly scopePartRef: string;
+  readonly recordedAtIso: string;
+}
+
+export interface FulfillmentAcceptanceDto {
+  readonly acceptanceId: string;
+  readonly companyId: string;
+  readonly commitmentId: string;
+  readonly fulfillmentId: string;
+  readonly producerPrincipalId: string;
+  readonly reviewerPrincipalId: string;
+  readonly verdict: FulfillmentVerdictDto;
+  readonly evidenceRef: string;
+  readonly recordedAtIso: string;
+}
+
+export interface CustomerCommitmentListEntryDto {
+  readonly commitmentId: string;
+  readonly companyId: string;
+  readonly customerId: string;
+  readonly orderId: string;
+  readonly productId: string;
+  readonly productVersion: number;
+  readonly ownerPrincipalId: string;
+  readonly scopeRef: string;
+  readonly requiredScopeParts: readonly string[];
+  readonly acceptanceRef: string;
+  readonly authorizationRef: string;
+  readonly deadlineIso: string | null;
+  readonly state: CommitmentStatusDto;
+  readonly successorCommitmentId: string | null;
+  readonly transferEvidenceRef: string | null;
+  readonly version: number;
+  readonly createdAtIso: string;
+  readonly updatedAtIso: string;
+  readonly fulfillments: readonly FulfillmentDto[];
+  readonly acceptances: readonly FulfillmentAcceptanceDto[];
+}
+
+export interface SupportCaseDto {
+  readonly caseId: string;
+  readonly companyId: string;
+  readonly customerId: string;
+  readonly commitmentId: string;
+  readonly ownerPrincipalId: string;
+  readonly summary: string;
+  readonly state: SupportCaseStatusDto;
+  readonly version: number;
+  readonly createdAtIso: string;
+  readonly updatedAtIso: string;
+}
+
+export interface CurrencyRevenueFiveStageSummaryDto {
+  readonly currency: string;
+  readonly currencyExponent: number;
+  readonly estimatedMinor: string;
+  readonly contractedMinor: string;
+  readonly settledMinor: string;
+  readonly receivedMinor: string;
+  readonly availableCashMinor: string;
+  readonly cashOutMinor: string;
+  readonly refundMinor: string;
+  readonly costMinor: string;
+  readonly receivableMinor: string;
+  readonly payableMinor: string;
+  readonly netContributionMinor: string;
+  readonly factCount: number;
+}
+
+export interface RevenueFiveStateSummaryDto {
+  readonly currencies: readonly CurrencyRevenueFiveStageSummaryDto[];
+  readonly totalFactCount: number;
+  readonly estimatedFactCount: number;
+  readonly authoritativeFactCount: number;
+  readonly correctionFactCount: number;
+  readonly reconciliationCounts: {
+    readonly matched: number;
+    readonly disputed: number;
+    readonly unmatched: number;
+    readonly unreconciled: number;
+  };
+}
+
+export interface CommercialReconciliationDto {
+  readonly reconciliationId: string;
+  readonly companyId: string;
+  readonly factId: string;
+  readonly recordedByPrincipalId: string;
+  readonly reviewerPrincipalId: string;
+  readonly version: number;
+  readonly status: ReconciliationStatusDto;
+  readonly evidenceRef: string;
+  readonly recordedAtIso: string;
+}
+
+export interface CommercialFactListEntryDto {
+  readonly factId: string;
+  readonly companyId: string;
+  readonly provider: string;
+  readonly providerAccount: string;
+  readonly eventKey: string;
+  readonly payloadHash: string;
+  readonly kind: CommercialFactKindDto;
+  readonly amountMinor: string;
+  readonly currency: string;
+  readonly currencyExponent: number;
+  readonly orderId: string | null;
+  readonly correctsId: string | null;
+  readonly targetKind: NonCorrectionFactKindDto | null;
+  readonly evidenceRef: string;
+  readonly recordedByPrincipalId: string;
+  readonly occurredAtIso: string;
+  readonly recordedAtIso: string;
+  readonly latestReconciliation: CommercialReconciliationDto | null;
+  readonly reconciliationStatus: ReconciliationStatusDto | null;
+}
+
+export interface CurrencyPnlDisclosureDto {
+  readonly currency: string;
+  readonly currencyExponent: number;
+  readonly estimatedProjectedMinor: string;
+  readonly contractedMinor: string;
+  readonly verifiedSettledRevenueMinor: string;
+  readonly refundMinor: string;
+  readonly receivedCashInMinor: string;
+  readonly cashOutMinor: string;
+  readonly availableCashMinor: string;
+  readonly directCommercialCostMinor: string;
+  readonly unsettledReceivableMinor: string;
+  readonly unsettledPayableMinor: string;
+  readonly netContributionMinor: string;
+}
+
+export interface PerformanceAttributionViewDto {
+  readonly companyId: string;
+  readonly readOnly: true;
+  readonly canMutateAuthority: false;
+  readonly revenueSummary: RevenueFiveStateSummaryDto;
+  readonly pnlByCurrency: readonly CurrencyPnlDisclosureDto[];
+  readonly usageEntryCost: {
+    readonly currency: 'USD';
+    readonly currencyExponent: 6;
+    readonly confirmedCostMicroUsd: string;
+    readonly entryCount: number;
+    readonly correctionEntryCount: number;
+    readonly separatelyDisclosedNoDoubleCount: true;
+  };
+  readonly sharedCostMinor: string;
+  readonly costAllocation: {
+    readonly amountMinor: string;
+    readonly totalWeight: string;
+    readonly allocations: readonly {
+      readonly consumerId: string;
+      readonly weight: string;
+      readonly allocatedMinor: string;
+    }[];
+    readonly suspenseMinor: string;
+  };
+  readonly frozenCohort: {
+    readonly totalExpected: number;
+    readonly acceptedCount: number;
+    readonly failedCount: number;
+    readonly cancelledCount: number;
+    readonly pendingCount: number;
+    readonly unknownCount: number;
+    readonly notStartedCount: number;
+    readonly acceptanceRateBps: string;
+    readonly totalCostIds: number;
+    readonly resolvedCostCount: number;
+    readonly unresolvedCostCount: number;
+    readonly netCostMinor: string;
+    readonly costPerAcceptedMinor: string | null;
+    readonly provisional: boolean;
+  };
+  readonly slotUtilization: {
+    readonly windowStartMs: number;
+    readonly windowEndMs: number;
+    readonly windowDurationMs: string;
+    readonly occupiedSlotMs: string;
+    readonly unknownSlotMs: string;
+    readonly capacitySlotMs: string;
+    readonly utilizationBps: string | null;
+    readonly overCapacity: boolean;
+  };
+  readonly humanMinutes: {
+    readonly loggedHumanMinutes: number;
+    readonly experimentOutcomeHumanMinutes: number;
+    readonly attentionEstimatedHumanMinutes: number;
+    readonly callerSuppliedHumanMinutes: number;
+    readonly totalHumanMinutes: number;
+  };
+}
+
+export interface InitiativePolicyRevisionDto {
+  readonly companyId: string;
+  readonly missionId: string;
+  readonly revision: number;
+  readonly ownerPrincipalId: string;
+  readonly goalRef: string;
+  readonly triggerRef: string;
+  readonly budgetRef: string;
+  readonly approvalRef: string;
+  readonly contentHash: string;
+  readonly validFromIso: string;
+  readonly validUntilIso: string;
+  readonly anchorAtIso: string;
+  readonly intervalSeconds: number;
+  readonly graceSeconds: number;
+  readonly misfirePolicy: 'LATEST' | 'SKIP';
+  readonly maxPerWindow: number;
+  readonly windowSeconds: number;
+  readonly cooldownSeconds: number;
+  readonly maxDepth: number;
+  readonly recordedAtIso: string;
+}
+
+export interface InitiativeHeadDto {
+  readonly companyId: string;
+  readonly missionId: string;
+  readonly revision: number;
+  readonly enabled: boolean;
+  readonly scanWatermarkIso: string;
+  readonly version: number;
+  readonly updatedAtIso: string;
+}
+
+export interface InitiativeOccurrenceDto {
+  readonly companyId: string;
+  readonly missionId: string;
+  readonly occurrenceKey: string;
+  readonly revision: number;
+  readonly payloadHash: string;
+  readonly sourceKind: 'TIME' | 'EVENT';
+  readonly slotAtIso: string | null;
+  readonly eventId: string | null;
+  readonly evidenceRef: string | null;
+  readonly skippedCount: number;
+  readonly outcome:
+    | 'PROPOSAL_CANDIDATE_ONLY'
+    | 'SUPPRESSED_LINEAGE'
+    | 'SUPPRESSED_POLICY'
+    | 'SUPPRESSED_RATE'
+    | 'SKIPPED';
+  readonly recordedAtIso: string;
+}
+
+export interface InitiativeTaskBindingDto {
+  readonly companyId: string;
+  readonly missionId: string;
+  readonly occurrenceKey: string;
+  readonly outcome: 'PROPOSAL_CANDIDATE_ONLY';
+  readonly taskId: string;
+  readonly createdTask: boolean;
+  readonly approvalRef: string;
+  readonly createdAtIso: string;
+}
+
+export interface InitiativeMissionListEntryDto {
+  readonly head: InitiativeHeadDto;
+  readonly activePolicy: InitiativePolicyRevisionDto | null;
+  readonly revisions: readonly InitiativePolicyRevisionDto[];
+  readonly recentOccurrences: readonly InitiativeOccurrenceDto[];
+  readonly taskBindings: readonly InitiativeTaskBindingDto[];
+}
+
+export interface ScanProactiveUtcSlotResultDto {
+  readonly duplicate: boolean;
+  readonly historicalReceiptOnly: boolean;
+  readonly outcome:
+    | 'PROPOSAL_CANDIDATE_ONLY'
+    | 'SUPPRESSED_LINEAGE'
+    | 'SUPPRESSED_POLICY'
+    | 'SUPPRESSED_RATE'
+    | 'SKIPPED'
+    | 'NO_DUE_SLOT';
+  readonly selectedSlotIso: string | null;
+  readonly skippedCount: number;
+  readonly suppressionReason: string | null;
+  readonly occurrence: InitiativeOccurrenceDto | null;
+  readonly head: InitiativeHeadDto;
+}
+
+export interface AttentionItemDto {
+  readonly itemId: string;
+  readonly companyId: string;
+  readonly recipientPrincipalId: string;
+  readonly sourceOrgId: string | null;
+  readonly category: string;
+  readonly priority: AttentionPriorityDto;
+  readonly status: 'OPEN' | 'READ' | 'ACKNOWLEDGED' | 'DISMISSED';
+  readonly decisionRef: string | null;
+  readonly paramsHash: string;
+  readonly dedupKey: string;
+  readonly title: string;
+  readonly evidence: Record<string, unknown>;
+  readonly options: readonly unknown[];
+  readonly recommendation: string;
+  readonly ignoredConsequence: string;
+  readonly humanMinutesEstimate: number;
+  readonly defaultAuthorizedBehavior: string;
+  readonly deadlineIso: string | null;
+  readonly version: number;
+  readonly createdAtIso: string;
+  readonly updatedAtIso: string;
+}
+
+export interface AttentionDisplayGroupDto {
+  readonly companyId: string;
+  readonly recipientPrincipalId: string;
+  readonly category: string;
+  readonly highestPriority: AttentionPriorityDto;
+  readonly hasCriticalP0: boolean;
+  readonly itemCount: number;
+  readonly distinctApprovalCount: number;
+  readonly items: readonly {
+    readonly id: string;
+    readonly companyId: string;
+    readonly recipientPrincipalId: string;
+    readonly category: string;
+    readonly priority: AttentionPriorityDto;
+    readonly status: 'OPEN' | 'READ' | 'ACKNOWLEDGED' | 'DISMISSED';
+    readonly title: string;
+    readonly decisionRef: string | null;
+    readonly paramsHash: string;
+    readonly deadlineIso: string | null;
+    readonly createdAtIso: string;
+  }[];
+}
+
+export interface AttentionPreferenceDto {
+  readonly companyId: string;
+  readonly principalId: string;
+  readonly silencedPriorities: readonly ('P1' | 'P2' | 'P3')[];
+  readonly digestBatchWindowSeconds: number;
+  readonly version: number;
+  readonly updatedAtIso: string | null;
+}
+
+export interface StopProjectionDetailDto {
+  readonly state: 'UNKNOWN_OR_PENDING' | 'FENCED_RECONCILING' | 'STOPPED_VERIFIED';
+  readonly stopped: boolean;
+  readonly stopEpoch: number;
+  readonly recoveryEpoch: number;
+  readonly activeLeaseCount: number;
+  readonly inFlightActionCount: number;
+  readonly unknownActionCount: number;
+}
+
+export interface AttentionInboxDto {
+  readonly companyId: string;
+  readonly recipientPrincipalId: string;
+  readonly preference: AttentionPreferenceDto;
+  readonly items: readonly AttentionItemDto[];
+  readonly displayGroups: readonly AttentionDisplayGroupDto[];
+  readonly silencedCount: number;
+  readonly totalMatchingCount: number;
+  readonly stopProjectionState: StopProjectionDetailDto['state'];
+  readonly stopProjection: StopProjectionDetailDto;
+}
+
+export interface ReplayTraceCallDto {
+  readonly tick: number;
+  readonly key: string;
+  readonly operation: string;
+  readonly target: string;
+  readonly requestHash: string;
+  readonly outcome: 'OBSERVED' | 'UNKNOWN' | 'REJECTED';
+  readonly resultHash?: string;
+}
+
+export interface OfflineReplayDebugResultDto {
+  readonly companyId: string;
+  readonly mode: 'INSPECT' | 'OFFLINE_REPLAY';
+  readonly valid: boolean;
+  readonly diverged: boolean;
+  readonly divergenceIndex: number | null;
+  readonly divergenceReason: string | null;
+  readonly allowed: boolean;
+  readonly breakpointBlocked: boolean;
+  readonly blockingReasons: readonly string[];
+  readonly zeroProductionWritesVerified: true;
+  readonly commercialPromotionAllowed: false;
+  readonly envelopeConservationOk: boolean;
+  readonly commercialFactDigestsOk: boolean;
+  readonly checkedEnvelopeCount: number;
+  readonly checkedCommercialFactCount: number;
+  readonly checkedReceiptCount: number;
+  readonly verifiedCount: number;
+  readonly observedCalls: readonly ReplayTraceCallDto[];
+  readonly fromIso: string | null;
+  readonly eventCutoffIso: string | null;
+  readonly revokedOrUnauthorizedRefs: readonly string[];
+}
+
+export interface DrFeedCutDto {
+  readonly feed: DrReconciliationFeedDto;
+  readonly rowCount: number;
+  readonly sha256: string;
+  readonly latestTimestampIso: string | null;
+  readonly details: Record<string, unknown>;
+}
+
+export interface BackupSnapshotDto {
+  readonly snapshotId: string;
+  readonly companyId: string;
+  readonly stopEpochAtBackup: number;
+  readonly recoveryEpochAtBackup: number;
+  readonly manifestStorageRef: string;
+  readonly manifestSha256: string;
+  readonly artifactCount: number;
+  readonly feedCuts: Readonly<Record<DrReconciliationFeedDto, DrFeedCutDto>>;
+  readonly createdByPrincipalId: string;
+  readonly createdAtIso: string;
+}
+
+export interface DrFeedReconciliationDetailDto {
+  readonly reconciled: boolean;
+  readonly unresolvedCount?: number;
+  readonly note?: string;
+  readonly backupSha256: string | null;
+  readonly liveSha256: string;
+  readonly backupRowCount: number;
+  readonly liveRowCount: number;
+}
+
+export interface RecoveryDrillDto {
+  readonly drillId: string;
+  readonly companyId: string;
+  readonly backupSnapshotId: string;
+  readonly priorRecoveryEpoch: number;
+  readonly externalAnchorEpoch: number;
+  readonly newRecoveryEpoch: number;
+  readonly stopEpochAfterDrill: number;
+  readonly rpoMs: number;
+  readonly rtoMs: number;
+  readonly guards: {
+    readonly oldSiteFenced: boolean;
+    readonly externalAnchorCurrent: boolean;
+    readonly objectsVerified: boolean;
+    readonly currentPolicyVerified: boolean;
+    readonly occupancyReconciled: boolean;
+    readonly unknownIsolated: boolean;
+    readonly approved: boolean;
+  };
+  readonly feedReconciliation: Readonly<
+    Record<DrReconciliationFeedDto, DrFeedReconciliationDetailDto>
+  >;
+  readonly verdict: 'REARM_CANDIDATE' | 'KEEP_STOPPED';
+  readonly blockingReasons: readonly string[];
+  readonly revokedLeaseCount: number;
+  readonly revokedAgentTokenCount: number;
+  readonly verifiedArtifactCount: number;
+  readonly objectVerificationErrors: readonly string[];
+  readonly missingRevocationTombstoneIds: readonly string[];
+  readonly unresolvedUnknownDispatchCount: number;
+  readonly unresolvedUnknownTicketCount: number;
+  readonly reconciliationInventoryRef: string;
+  readonly approvalRef: string | null;
+  readonly executedByPrincipalId: string;
+  readonly createdAtIso: string;
+}
+
+export interface ArtifactGcPlanCandidateDto {
+  readonly artifactVersionId: string;
+  readonly taskId: string;
+  readonly logicalId: string;
+  readonly version: number;
+  readonly storageRef: string;
+  readonly contentHash: string;
+  readonly decision: 'DELETE_CANDIDATE' | 'BLOCKED';
+  readonly refCount: number;
+  readonly refCountScanned: number;
+  readonly held: boolean;
+  readonly backupDependency: boolean;
+  readonly generationMatch: boolean;
+  readonly policyAllowed: boolean;
+  readonly deleteIdentityFenced: boolean;
+  readonly blockingReasons: readonly string[];
+  readonly referenceSources: readonly string[];
+}
+
+export interface ArtifactGcPlanResultDto {
+  readonly companyId: string;
+  readonly readOnly: true;
+  readonly totalScannedArtifacts: number;
+  readonly deleteCandidateCount: number;
+  readonly blockedCount: number;
+  readonly refCountScanned: number;
+  readonly candidates: readonly ArtifactGcPlanCandidateDto[];
+}
+
+// --- M4 Fetch & Mutation Functions ---
+
+export async function fetchProjects(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly ProjectDto[]> {
+  const data = await requestJson<{ readonly projects: readonly ProjectDto[] }>(
+    '/api/business/projects',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.projects;
+}
+
+export async function createProjectApi(
+  token: string,
+  input: {
+    readonly name: string;
+    readonly goalRef: string;
+    readonly acceptanceRef: string;
+  },
+): Promise<void> {
+  await requestJson('/api/business/projects', token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function transitionProjectApi(
+  token: string,
+  projectId: string,
+  targetState: ProjectStatusDto,
+  expectedVersion: number,
+): Promise<void> {
+  await requestJson(`/api/business/projects/${encodeURIComponent(projectId)}/transition`, token, {
+    method: 'POST',
+    body: JSON.stringify({
+      targetState,
+      expectedVersion,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function fetchProducts(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly ProductListEntryDto[]> {
+  const data = await requestJson<{ readonly products: readonly ProductListEntryDto[] }>(
+    '/api/business/products',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.products;
+}
+
+export async function createProductApi(
+  token: string,
+  input: {
+    readonly name: string;
+    readonly maintenanceRef: string;
+  },
+): Promise<void> {
+  await requestJson('/api/business/products', token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function publishProductVersionApi(
+  token: string,
+  productId: string,
+  input: {
+    readonly artifactVersionId?: string | null;
+    readonly releaseDecisionRef: string;
+    readonly verificationRef: string;
+  },
+): Promise<void> {
+  await requestJson(`/api/business/products/${encodeURIComponent(productId)}/versions`, token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function transitionProductApi(
+  token: string,
+  productId: string,
+  targetState: ProductStatusDto,
+  expectedVersion: number,
+): Promise<void> {
+  await requestJson(`/api/business/products/${encodeURIComponent(productId)}/transition`, token, {
+    method: 'POST',
+    body: JSON.stringify({
+      targetState,
+      expectedVersion,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function registerCustomerRefApi(
+  token: string,
+  input: {
+    readonly provider: string;
+    readonly providerAccount: string;
+    readonly externalKey: string;
+    readonly displayName: string;
+    readonly rightsRef: string;
+  },
+): Promise<{ readonly customerId: string }> {
+  return await requestJson<{ readonly customerId: string }>('/api/business/customers', token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function observeOrderRefApi(
+  token: string,
+  input: {
+    readonly customerId: string;
+    readonly provider: string;
+    readonly providerAccount: string;
+    readonly externalKey: string;
+    readonly currency: string;
+    readonly currencyExponent?: number;
+  },
+): Promise<{ readonly orderId: string }> {
+  return await requestJson<{ readonly orderId: string }>('/api/business/orders', token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function fetchCommitments(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly CustomerCommitmentListEntryDto[]> {
+  const data = await requestJson<{
+    readonly commitments: readonly CustomerCommitmentListEntryDto[];
+  }>('/api/business/commitments', token, {
+    method: 'GET',
+    ...(signal !== undefined ? { signal } : {}),
+  });
+  return data.commitments;
+}
+
+export async function authorizeCommitmentApi(
+  token: string,
+  input: {
+    readonly customerId: string;
+    readonly orderId: string;
+    readonly productId: string;
+    readonly productVersion: number;
+    readonly scopeRef: string;
+    readonly requiredScopeParts?: readonly string[];
+    readonly acceptanceRef: string;
+    readonly authorizationRef: string;
+    readonly deadlineIso?: string | null;
+  },
+): Promise<void> {
+  await requestJson('/api/business/commitments', token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function transitionCommitmentApi(
+  token: string,
+  commitmentId: string,
+  input: {
+    readonly targetState: CommitmentStatusDto;
+    readonly expectedVersion: number;
+    readonly successorCommitmentId?: string | null;
+    readonly transferEvidenceRef?: string | null;
+  },
+): Promise<void> {
+  await requestJson(
+    `/api/business/commitments/${encodeURIComponent(commitmentId)}/transition`,
+    token,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        ...input,
+        idempotencyKey: newIdempotencyKey(),
+      }),
+    },
+  );
+}
+
+export async function recordFulfillmentApi(
+  token: string,
+  commitmentId: string,
+  input: {
+    readonly evidenceRef: string;
+    readonly scopePartRef: string;
+    readonly artifactVersionId?: string | null;
+  },
+): Promise<void> {
+  await requestJson(
+    `/api/business/commitments/${encodeURIComponent(commitmentId)}/fulfillments`,
+    token,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        ...input,
+        idempotencyKey: newIdempotencyKey(),
+      }),
+    },
+  );
+}
+
+export async function acceptFulfillmentApi(
+  token: string,
+  fulfillmentId: string,
+  input: {
+    readonly commitmentId?: string;
+    readonly verdict: FulfillmentVerdictDto;
+    readonly evidenceRef: string;
+  },
+): Promise<void> {
+  await requestJson(
+    `/api/business/fulfillments/${encodeURIComponent(fulfillmentId)}/accept`,
+    token,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        ...input,
+        idempotencyKey: newIdempotencyKey(),
+      }),
+    },
+  );
+}
+
+export async function fetchSupportCases(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly SupportCaseDto[]> {
+  const data = await requestJson<{ readonly supportCases: readonly SupportCaseDto[] }>(
+    '/api/business/support-cases',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.supportCases;
+}
+
+export async function openSupportCaseApi(
+  token: string,
+  input: {
+    readonly customerId: string;
+    readonly commitmentId: string;
+    readonly summary: string;
+  },
+): Promise<void> {
+  await requestJson('/api/business/support-cases', token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function transitionSupportCaseApi(
+  token: string,
+  caseId: string,
+  targetState: SupportCaseStatusDto,
+  expectedVersion: number,
+): Promise<void> {
+  await requestJson(`/api/business/support-cases/${encodeURIComponent(caseId)}/transition`, token, {
+    method: 'POST',
+    body: JSON.stringify({
+      targetState,
+      expectedVersion,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function fetchRevenueSummary(
+  token: string,
+  signal?: AbortSignal,
+): Promise<RevenueFiveStateSummaryDto> {
+  return await requestJson<RevenueFiveStateSummaryDto>('/api/revenue/summary', token, {
+    method: 'GET',
+    ...(signal !== undefined ? { signal } : {}),
+  });
+}
+
+export async function fetchCommercialFacts(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly CommercialFactListEntryDto[]> {
+  const data = await requestJson<{ readonly facts: readonly CommercialFactListEntryDto[] }>(
+    '/api/revenue/facts',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.facts;
+}
+
+export async function proposeEstimatedRevenueApi(
+  token: string,
+  input: {
+    readonly provider: string;
+    readonly providerAccount: string;
+    readonly eventKey: string;
+    readonly amountMinor: string;
+    readonly currency: string;
+    readonly currencyExponent: number;
+    readonly orderId?: string | null;
+    readonly evidenceRef: string;
+  },
+): Promise<void> {
+  await requestJson('/api/revenue/estimates', token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function recordCommercialFactApi(
+  token: string,
+  input: {
+    readonly provider: string;
+    readonly providerAccount: string;
+    readonly eventKey: string;
+    readonly kind: CommercialFactKindDto;
+    readonly amountMinor: string;
+    readonly currency: string;
+    readonly currencyExponent: number;
+    readonly orderId?: string | null;
+    readonly correctsId?: string | null;
+    readonly targetKind?: NonCorrectionFactKindDto | null;
+    readonly evidenceRef: string;
+  },
+): Promise<void> {
+  await requestJson('/api/revenue/facts', token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function reconcileCommercialFactApi(
+  token: string,
+  factId: string,
+  status: ReconciliationStatusDto,
+  evidenceRef: string,
+): Promise<void> {
+  await requestJson(`/api/revenue/facts/${encodeURIComponent(factId)}/reconcile`, token, {
+    method: 'POST',
+    body: JSON.stringify({
+      status,
+      evidenceRef,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function evaluatePerformanceAttributionApi(
+  token: string,
+  input: {
+    readonly currency?: string;
+    readonly filterToCurrency?: boolean;
+    readonly costToAllocateMinor?: string;
+    readonly sharedCostMinor?: string;
+    readonly allocationWeights?: readonly {
+      readonly consumerId: string;
+      readonly weight: string;
+    }[];
+    readonly humanMinutes?: number;
+  },
+  signal?: AbortSignal,
+): Promise<PerformanceAttributionViewDto> {
+  return await requestJson<PerformanceAttributionViewDto>('/api/revenue/attribution', token, {
+    method: 'POST',
+    body: JSON.stringify(input),
+    ...(signal !== undefined ? { signal } : {}),
+  });
+}
+
+export async function fetchProactiveMissions(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly InitiativeMissionListEntryDto[]> {
+  const data = await requestJson<{ readonly missions: readonly InitiativeMissionListEntryDto[] }>(
+    '/api/proactive/missions',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.missions;
+}
+
+export async function publishInitiativePolicyApi(
+  token: string,
+  input: {
+    readonly missionId?: string;
+    readonly goalRef: string;
+    readonly triggerRef: string;
+    readonly budgetRef: string;
+    readonly approvalRef: string;
+    readonly validFromIso: string;
+    readonly validUntilIso: string;
+    readonly anchorAtIso: string;
+    readonly intervalSeconds: number;
+    readonly graceSeconds: number;
+    readonly misfirePolicy: 'LATEST' | 'SKIP';
+    readonly maxPerWindow: number;
+    readonly windowSeconds: number;
+    readonly cooldownSeconds: number;
+    readonly maxDepth: number;
+    readonly activateRevision?: boolean;
+  },
+): Promise<void> {
+  await requestJson('/api/proactive/policies', token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function toggleInitiativeHeadApi(
+  token: string,
+  missionId: string,
+  input: {
+    readonly expectedVersion: number;
+    readonly enabled: boolean;
+    readonly watermarkIso?: string;
+  },
+): Promise<void> {
+  await requestJson(`/api/proactive/missions/${encodeURIComponent(missionId)}/toggle`, token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function scanProactiveUtcSlotApi(
+  token: string,
+  missionId: string,
+  input: {
+    readonly nowIso?: string;
+    readonly sourceDepth?: number;
+    readonly budgetAvailable?: boolean;
+  },
+): Promise<ScanProactiveUtcSlotResultDto> {
+  return await requestJson<ScanProactiveUtcSlotResultDto>(
+    `/api/proactive/missions/${encodeURIComponent(missionId)}/scan`,
+    token,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        ...input,
+        idempotencyKey: newIdempotencyKey(),
+      }),
+    },
+  );
+}
+
+export async function bindInitiativeTaskApi(
+  token: string,
+  missionId: string,
+  input: {
+    readonly occurrenceKey: string;
+    readonly approvalRef: string;
+    readonly title?: string;
+  },
+): Promise<void> {
+  await requestJson(`/api/proactive/missions/${encodeURIComponent(missionId)}/bind-task`, token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function fetchAttentionInbox(
+  token: string,
+  includeSilenced = false,
+  signal?: AbortSignal,
+): Promise<AttentionInboxDto> {
+  const params = new URLSearchParams();
+  if (includeSilenced) {
+    params.set('includeSilenced', '1');
+  }
+  const suffix = params.toString();
+  return await requestJson<AttentionInboxDto>(
+    `/api/attention/inbox${suffix.length > 0 ? `?${suffix}` : ''}`,
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+}
+
+export async function enqueueAttentionItemApi(
+  token: string,
+  input: {
+    readonly recipientPrincipalId: string;
+    readonly category: string;
+    readonly priority: AttentionPriorityDto;
+    readonly decisionRef?: string;
+    readonly paramsHash?: string;
+    readonly dedupKey: string;
+    readonly title: string;
+    readonly deadlineIso?: string;
+  },
+): Promise<void> {
+  await requestJson('/api/attention/items', token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function updateAttentionSilencePolicyApi(
+  token: string,
+  input: {
+    readonly silencedPriorities: readonly string[];
+    readonly digestBatchWindowSeconds?: number;
+    readonly expectedVersion?: number;
+  },
+): Promise<void> {
+  await requestJson('/api/attention/preferences', token, {
+    method: 'PUT',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function markAttentionItemStateApi(
+  token: string,
+  itemId: string,
+  targetState: 'READ' | 'ACKNOWLEDGED' | 'DISMISSED',
+  expectedVersion: number,
+): Promise<void> {
+  await requestJson(`/api/attention/items/${encodeURIComponent(itemId)}/state`, token, {
+    method: 'POST',
+    body: JSON.stringify({
+      targetState,
+      expectedVersion,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function runOfflineReplayDebugApi(
+  token: string,
+  input: {
+    readonly mode: 'INSPECT' | 'OFFLINE_REPLAY';
+    readonly fromIso?: string;
+    readonly eventCutoffIso?: string;
+    readonly limit?: number;
+    readonly breakpoint?: {
+      readonly point: 'BEFORE_ADMISSION' | 'AFTER_CHECKPOINT';
+      readonly checkpointVerified?: boolean;
+    };
+    readonly expectedFixtureCalls?: readonly ReplayTraceCallDto[];
+  },
+  signal?: AbortSignal,
+): Promise<OfflineReplayDebugResultDto> {
+  return await requestJson<OfflineReplayDebugResultDto>('/api/replay/run', token, {
+    method: 'POST',
+    body: JSON.stringify(input),
+    ...(signal !== undefined ? { signal } : {}),
+  });
+}
+
+export async function fetchBackupSnapshots(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly BackupSnapshotDto[]> {
+  const data = await requestJson<{ readonly backups: readonly BackupSnapshotDto[] }>(
+    '/api/dr/backups',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.backups;
+}
+
+export async function createBackupSnapshotApi(
+  token: string,
+  logicalIdPrefix?: string,
+): Promise<void> {
+  await requestJson('/api/dr/backups', token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...(logicalIdPrefix !== undefined && logicalIdPrefix.trim().length > 0
+        ? { logicalIdPrefix: logicalIdPrefix.trim() }
+        : {}),
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function fetchRecoveryDrills(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly RecoveryDrillDto[]> {
+  const data = await requestJson<{ readonly drills: readonly RecoveryDrillDto[] }>(
+    '/api/dr/drills',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.drills;
+}
+
+export async function executeDrDrillApi(
+  token: string,
+  input: {
+    readonly backupSnapshotId: string;
+    readonly externalAnchorEpoch: number;
+    readonly reconciliationInventoryRef: string;
+    readonly approvalRef?: string;
+    readonly fenceOldSite?: boolean;
+  },
+): Promise<void> {
+  await requestJson('/api/dr/drill', token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function evaluateArtifactGcPlanApi(
+  token: string,
+  input: {
+    readonly policyAllowed?: boolean;
+    readonly deleteIdentityFenced?: boolean;
+    readonly heldArtifactIds?: readonly string[];
+    readonly limit?: number;
+  },
+  signal?: AbortSignal,
+): Promise<ArtifactGcPlanResultDto> {
+  return await requestJson<ArtifactGcPlanResultDto>('/api/dr/gc-plan', token, {
+    method: 'POST',
+    body: JSON.stringify(input),
+    ...(signal !== undefined ? { signal } : {}),
+  });
 }
