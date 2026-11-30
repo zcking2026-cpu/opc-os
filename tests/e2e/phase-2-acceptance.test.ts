@@ -524,6 +524,7 @@ describe('Phase 2 End-to-End Acceptance Suite (G17 & FT-10..12)', () => {
           'step.result.submit',
           'step.verify',
           'org.request.route',
+          'finance.secret.read',
           'view.query',
         ],
         issueApiToken: true,
@@ -823,6 +824,15 @@ describe('Phase 2 End-to-End Acceptance Suite (G17 & FT-10..12)', () => {
       );
       expect(denyAuditRes.rows).toHaveLength(1);
 
+      const preReleaseResultInbox = await httpJson<{
+        messages: Array<{ messageType: string; state: string }>;
+      }>(`${baseUrl}/api/mailbox?messageType=RESULT`, {
+        method: 'GET',
+        token: mediaRequesterToken,
+      });
+      expect(preReleaseResultInbox.status).toBe(200);
+      expect(preReleaseResultInbox.json.messages).toHaveLength(0);
+
       // 9. Engineering releases valid scoped ['public.news'] RESULT strictly to Media return_to (VERIFYING)
       const goodReleaseRes = await httpJson<{
         status: string;
@@ -1045,6 +1055,25 @@ describe('Phase 2 End-to-End Acceptance Suite (G17 & FT-10..12)', () => {
       expect(routeTaskRes.status).toBe(201);
       const routeTaskId = toTaskId(routeTaskRes.json.taskId);
 
+      const readyRouteTaskRes = await httpJson<{ status: string }>(
+        `${baseUrl}/api/tasks/${routeTaskId}/transition`,
+        {
+          method: 'POST',
+          token: mediaOwnerToken,
+          body: { targetStatus: 'READY', expectedVersion: 1, idempotencyKey: 's2-route-task-ready' },
+        },
+      );
+      expect(readyRouteTaskRes.status).toBe(200);
+      const activeRouteTaskRes = await httpJson<{ status: string }>(
+        `${baseUrl}/api/tasks/${routeTaskId}/transition`,
+        {
+          method: 'POST',
+          token: mediaOwnerToken,
+          body: { targetStatus: 'ACTIVE', expectedVersion: 2, idempotencyKey: 's2-route-task-active' },
+        },
+      );
+      expect(activeRouteTaskRes.status).toBe(200);
+
       const routeV1Res = await httpJson<{
         orgRouteId: string;
         routeVersion: number;
@@ -1163,6 +1192,33 @@ describe('Phase 2 End-to-End Acceptance Suite (G17 & FT-10..12)', () => {
       );
       expect(staleReleaseRes.status).toBe(409);
       expect(staleReleaseRes.json.error.code).toBe('INVALID_STATE_TRANSITION');
+
+      // Recomputed route_version = 2 releases cleanly -> Task moves to VERIFYING
+      const v2ReleaseRes = await httpJson<{
+        status: string;
+        taskStatus: string;
+        returnToOrgId: OrgId;
+        returnToPrincipalId: PrincipalId;
+        releasedScopes: string[];
+      }>(`${baseUrl}/api/org/routes/${routeV2Res.json.orgRouteId}/release-result`, {
+        method: 'POST',
+        token: engOwnerToken,
+        body: {
+          returnToOrgId: media.id,
+          purpose: 'lint_release_bundle',
+          requestedScopes: ['lint.summary'],
+          resultPayload: { lintPassed: true, warnings: 0 },
+          idempotencyKey: 's2-release-v2',
+        },
+      });
+      expect(v2ReleaseRes.status).toBe(200);
+      expect(v2ReleaseRes.json).toMatchObject({
+        status: 'RELEASED',
+        taskStatus: 'VERIFYING',
+        returnToOrgId: media.id,
+        returnToPrincipalId: mediaOwner.result.principalId,
+        releasedScopes: ['lint.summary'],
+      });
 
       // 4. Two-party handoff (`prepare -> accept -> commit`) with atomic lease revocation & FENCING_EPOCH_STALE
       const handoffTaskRes = await httpJson<{
@@ -1459,6 +1515,24 @@ describe('Phase 2 End-to-End Acceptance Suite (G17 & FT-10..12)', () => {
         overviewAfterDetachA.json.tasks.find((t) => t.taskId === producerTaskId)?.status,
       ).toBe('ACTIVE');
 
+      const subsAfterDetachA = await httpJson<{
+        subscriptions: Array<{ subscriptionId: string; consumerTaskId: string; state: string }>;
+      }>(`${baseUrl}/api/consumers?producerTaskId=${producerTaskId}`, {
+        method: 'GET',
+        token: seeded.founderToken,
+      });
+      expect(subsAfterDetachA.status).toBe(200);
+      expect(
+        subsAfterDetachA.json.subscriptions.find(
+          (s) => s.subscriptionId === subARes.json.subscriptionId,
+        )?.state,
+      ).toBe('DETACHED');
+      expect(
+        subsAfterDetachA.json.subscriptions.find(
+          (s) => s.subscriptionId === subBRes.json.subscriptionId,
+        )?.state,
+      ).toBe('ACTIVE');
+
       const detachBRes = await httpJson<{
         state: string;
         remainingActiveConsumers: number;
@@ -1479,12 +1553,12 @@ describe('Phase 2 End-to-End Acceptance Suite (G17 & FT-10..12)', () => {
 
   it('Scenario 3: G17 Dynamic HR Blueprint/Compiler/Evolution Firewall/3-Domain SoD/Bounded Trial/Safe Retirement & Post-Retirement Settlement', async () => {
     await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
-      // 1. Bootstrap via `opc init` (`maxAgents = 2`, `capMicroUsd = 5_000_000n`)
+      // 1. Bootstrap via `opc init` (`maxAgents = 1`, `capMicroUsd = 5_000_000n`)
       const seeded = await bootstrapViaCli(pool, {
         name: 'Phase 2 Scenario 3 Corp',
         founderName: 'S3 Founder',
         capMicroUsd: '5000000',
-        maxAgents: 2,
+        maxAgents: 1,
         idempotencyKey: 'p2-e2e-s3-init',
       });
       const bus = new CommandBus(pool);
@@ -1536,6 +1610,7 @@ describe('Phase 2 End-to-End Acceptance Suite (G17 & FT-10..12)', () => {
         permissions: [
           'agent.lifecycle.manage',
           'view.query',
+          'task.create',
           'step.claim',
           'step.result.submit',
           'action.prepare',
@@ -1563,6 +1638,7 @@ describe('Phase 2 End-to-End Acceptance Suite (G17 & FT-10..12)', () => {
         permissions: [
           'agent.lifecycle.manage',
           'view.query',
+          'task.create',
           'step.claim',
           'step.result.submit',
           'action.prepare',
@@ -1634,8 +1710,20 @@ describe('Phase 2 End-to-End Acceptance Suite (G17 & FT-10..12)', () => {
             missionRef: 'mission://media/dispatch',
             gapRationale: 'Execute bounded partner action dispatches in Media',
             costComparison: { monthlyMicroUsd: '500000' },
-            requestedGrants: ['step.claim', 'step.result.submit', 'action.prepare', 'action.commit'],
-            allowedOperations: ['ClaimStep', 'SubmitStepOutcome', 'PrepareAction', 'CommitAction'],
+            requestedGrants: [
+              'task.create',
+              'step.claim',
+              'step.result.submit',
+              'action.prepare',
+              'action.commit',
+            ],
+            allowedOperations: [
+              'CreateTask',
+              'ClaimStep',
+              'SubmitStepOutcome',
+              'PrepareAction',
+              'CommitAction',
+            ],
             touchedDomains: ['media'],
             trialBudgetCapMicroUsd: '500000',
             idempotencyKey: 's3-bp-valid',
@@ -1702,6 +1790,75 @@ describe('Phase 2 End-to-End Acceptance Suite (G17 & FT-10..12)', () => {
       );
       expect(grantsAfterCompile.rows[0]?.cnt).toBe(grantsBeforeCompile.rows[0]?.cnt);
 
+      // Compile a 2nd TRIAL manifest (for headcount quota checks during ACTIVE/SUSPENDED and replacement after RETIRED)
+      const replacementCompileRes = await httpJson<{ manifestId: string; state: string }>(
+        `${baseUrl}/api/hr/blueprints/${blueprintId}/compile`,
+        {
+          method: 'POST',
+          token: compiler.result.apiToken!,
+          body: {
+            manifestKey: 'media.dispatch.replacement',
+            trialBudgetCapMicroUsd: '100000',
+            idempotencyKey: 's3-manifest-compile-replacement',
+          },
+        },
+      );
+      expect(replacementCompileRes.status).toBe(201);
+      const trialManifest2Id = replacementCompileRes.json.manifestId;
+      const evalReplacementRes = await httpJson<{ state: string }>(
+        `${baseUrl}/api/hr/manifests/${trialManifest2Id}/evaluate`,
+        {
+          method: 'POST',
+          token: evaluator.result.apiToken!,
+          body: {
+            decision: 'PASS_TO_TRIAL',
+            expectedStateVersion: 1,
+            rubricRef: 'rubric://s3-eval-v1',
+            idempotencyKey: 's3-eval-replacement',
+          },
+        },
+      );
+      expect(evalReplacementRes.status).toBe(200);
+      expect(evalReplacementRes.json.state).toBe('TRIAL');
+
+      // Non-forbidden permission missing from Compiler's own grants ('task.transition') fails compile 403 FORBIDDEN (0 grants inserted)
+      const missingGrantBp = await httpJson<{ blueprintId: string }>(`${baseUrl}/api/hr/blueprints`, {
+        method: 'POST',
+        token: author.result.apiToken!,
+        body: {
+          blueprintKey: 'media.task.transitioner',
+          homeOrgId: media.id,
+          roleRef: 'role://media/transitioner',
+          missionRef: 'mission://media/transition',
+          gapRationale: 'Test zero auto-grant for unheld non-forbidden permission',
+          costComparison: '0',
+          requestedGrants: ['task.transition'],
+          allowedOperations: ['TransitionTask'],
+          touchedDomains: ['media'],
+          idempotencyKey: 's3-bp-missing-grant',
+        },
+      });
+      expect(missingGrantBp.status).toBe(201);
+      await httpJson(`${baseUrl}/api/hr/blueprints/${missingGrantBp.json.blueprintId}/review`, {
+        method: 'POST',
+        token: reviewer.result.apiToken!,
+        body: {
+          decision: 'APPROVE',
+          expectedStateVersion: 1,
+          idempotencyKey: 's3-bp-missing-review',
+        },
+      });
+      const missingGrantCompileRes = await httpJson<{ error: { code: string } }>(
+        `${baseUrl}/api/hr/blueprints/${missingGrantBp.json.blueprintId}/compile`,
+        {
+          method: 'POST',
+          token: compiler.result.apiToken!,
+          body: { idempotencyKey: 's3-compile-missing-grant' },
+        },
+      );
+      expect(missingGrantCompileRes.status).toBe(403);
+      expect(missingGrantCompileRes.json.error.code).toBe('FORBIDDEN');
+
       // Separate blueprint requesting forbidden 'audit.read_all' fails compile 403 FORBIDDEN (even as Founder)
       const forbiddenGrantBp = await httpJson<{ blueprintId: string }>(`${baseUrl}/api/hr/blueprints`, {
         method: 'POST',
@@ -1739,6 +1896,12 @@ describe('Phase 2 End-to-End Acceptance Suite (G17 & FT-10..12)', () => {
       );
       expect(forbiddenCompileRes.status).toBe(403);
       expect(forbiddenCompileRes.json.error.code).toBe('FORBIDDEN');
+
+      const grantsAfterRejectedCompiles = await pool.query<{ readonly cnt: string }>(
+        'SELECT COUNT(*)::text AS cnt FROM opc.grant_record WHERE company_id = $1',
+        [seeded.companyId],
+      );
+      expect(grantsAfterRejectedCompiles.rows[0]?.cnt).toBe(grantsBeforeCompile.rows[0]?.cnt);
 
       // Author / Compiler self-evaluate fails 403 SoD -> independent Evaluator passes PASS_TO_TRIAL
       for (const [label, tok] of [
@@ -1827,6 +1990,23 @@ describe('Phase 2 End-to-End Acceptance Suite (G17 & FT-10..12)', () => {
       const agentToken = trialRes.json.apiToken!;
       const trialEnvId = trialRes.json.trialEnvelopeId;
 
+      // maxAgents = 1 headcount quota enforced while trial agent is CREATED -> 429 QUOTA_EXCEEDED
+      const headcountWhileCreated = await httpJson<{ error: { code: string } }>(
+        `${baseUrl}/api/hr/manifests/${manifestId}/trial`,
+        {
+          method: 'POST',
+          token: seeded.founderToken,
+          body: {
+            agentName: 'Blocked-While-Created',
+            parentEnvelopeId: rootEnvId,
+            trialBudgetCapMicroUsd: '100000',
+            idempotencyKey: 's3-quota-created',
+          },
+        },
+      );
+      expect(headcountWhileCreated.status).toBe(429);
+      expect(headcountWhileCreated.json.error.code).toBe('QUOTA_EXCEEDED');
+
       // Direct lifecycle transition CREATED -> ACTIVE cannot bypass activateManifest SoD (409)
       const bypassActivateRes = await httpJson<{ error: { code: string } }>(
         `${baseUrl}/api/hr/agents/${agentId}/lifecycle`,
@@ -1842,9 +2022,10 @@ describe('Phase 2 End-to-End Acceptance Suite (G17 & FT-10..12)', () => {
       expect(bypassActivateRes.status).toBe(409);
       expect(bypassActivateRes.json.error.code).toBe('INVALID_STATE_TRANSITION');
 
-      // Author / Evaluator attempting activateManifest fail 403 SoD -> independent ReleaseApprover activates (200)
+      // Author / Compiler / Evaluator attempting activateManifest all fail 403 SoD -> independent ReleaseApprover activates (200)
       for (const [label, tok] of [
         ['author', author.result.apiToken!],
+        ['compiler', compiler.result.apiToken!],
         ['evaluator', evaluator.result.apiToken!],
       ] as const) {
         const sodActivateRes = await httpJson<{ error: { code: string } }>(
@@ -1879,15 +2060,32 @@ describe('Phase 2 End-to-End Acceptance Suite (G17 & FT-10..12)', () => {
       expect(activateRes.status).toBe(200);
       expect(activateRes.json.manifest).toMatchObject({ state: 'ACTIVE', stateVersion: 3 });
       expect(activateRes.json.activatedAgentPrincipalIds).toEqual([agentId]);
-      expect(activateRes.json.issuedGrantIds).toHaveLength(4);
+      expect(activateRes.json.issuedGrantIds).toHaveLength(5);
 
-      // 5. Safe Retirement & Post-Retirement Settlement
+      // maxAgents = 1 headcount quota enforced while agent is ACTIVE -> 429 QUOTA_EXCEEDED
+      const headcountWhileActive = await httpJson<{ error: { code: string } }>(
+        `${baseUrl}/api/hr/manifests/${trialManifest2Id}/trial`,
+        {
+          method: 'POST',
+          token: seeded.founderToken,
+          body: {
+            agentName: 'Blocked-While-Active',
+            parentEnvelopeId: rootEnvId,
+            trialBudgetCapMicroUsd: '100000',
+            idempotencyKey: 's3-quota-active',
+          },
+        },
+      );
+      expect(headcountWhileActive.status).toBe(429);
+      expect(headcountWhileActive.json.error.code).toBe('QUOTA_EXCEEDED');
+
+      // 5. Safe Retirement & Post-Retirement Settlement (activated agent creates & owns its task)
       const taskCreateRes = await httpJson<{
         taskId: string;
         steps: Array<{ stepId: string }>;
       }>(`${baseUrl}/api/tasks`, {
         method: 'POST',
-        token: seeded.founderToken,
+        token: agentToken,
         body: {
           orgId: media.id,
           title: 'Trial Agent Action Dispatch Task',
@@ -1993,6 +2191,32 @@ describe('Phase 2 End-to-End Acceptance Suite (G17 & FT-10..12)', () => {
       });
       expect(unknownOutcome.result.reservationStatus).toBe('AT_RISK');
 
+      // Inspect retirement readiness BEFORE suspending while active lease is still held -> includes unreleasedResources!
+      const preSuspendCheckRes = await httpJson<{
+        ready: boolean;
+        blockingCategories: string[];
+        counts: {
+          unreleasedResources: number;
+          unresolvedEffects: number;
+          openObligations: number;
+          unsettledCosts: number;
+        };
+      }>(`${baseUrl}/api/hr/agents/${agentId}/retirement-check`, {
+        method: 'GET',
+        token: seeded.founderToken,
+      });
+      expect(preSuspendCheckRes.status).toBe(200);
+      expect(preSuspendCheckRes.json.ready).toBe(false);
+      expect(preSuspendCheckRes.json.counts.unreleasedResources).toBeGreaterThanOrEqual(1);
+      expect(preSuspendCheckRes.json.blockingCategories).toEqual(
+        expect.arrayContaining([
+          'unreleasedResources',
+          'unresolvedEffects',
+          'openObligations',
+          'unsettledCosts',
+        ]),
+      );
+
       // Suspend agent (retains headcount seat, fences active lease)
       const suspendRes = await httpJson<{
         agentLifecycle: string;
@@ -2011,7 +2235,7 @@ describe('Phase 2 End-to-End Acceptance Suite (G17 & FT-10..12)', () => {
       expect(suspendRes.json).toMatchObject({ agentLifecycle: 'SUSPENDED', active: false });
       expect(suspendRes.json.revokedLeaseIds).toContain(agentClaim.result.leaseId);
 
-      // Verify SUSPENDED agent retains its headcount seat
+      // Verify SUSPENDED agent retains its headcount seat AND blocks 2nd trial with 429 QUOTA_EXCEEDED
       const seatCountDuringSuspend = await pool.query<{ readonly cnt: string }>(
         `SELECT COUNT(*)::text AS cnt
          FROM opc.principal
@@ -2020,7 +2244,23 @@ describe('Phase 2 End-to-End Acceptance Suite (G17 & FT-10..12)', () => {
       );
       expect(seatCountDuringSuspend.rows[0]?.cnt).toBe('1');
 
-      // Inspect retirement readiness (ready: false) & attempt CLI `opc hr retire` -> exitCode 1 with blockingCategories
+      const headcountWhileSuspended = await httpJson<{ error: { code: string } }>(
+        `${baseUrl}/api/hr/manifests/${trialManifest2Id}/trial`,
+        {
+          method: 'POST',
+          token: seeded.founderToken,
+          body: {
+            agentName: 'Blocked-While-Suspended',
+            parentEnvelopeId: rootEnvId,
+            trialBudgetCapMicroUsd: '100000',
+            idempotencyKey: 's3-quota-suspended',
+          },
+        },
+      );
+      expect(headcountWhileSuspended.status).toBe(429);
+      expect(headcountWhileSuspended.json.error.code).toBe('QUOTA_EXCEEDED');
+
+      // Inspect retirement readiness after suspend & attempt CLI `opc hr retire` -> exitCode 1 with blockingCategories
       const checkBlockedRes = await httpJson<{
         ready: boolean;
         blockingCategories: string[];
@@ -2053,7 +2293,7 @@ describe('Phase 2 End-to-End Acceptance Suite (G17 & FT-10..12)', () => {
         },
       });
 
-      // Independent FinanceReconciler reconciles UNKNOWN attempt & settles 42_000n; t0Worker drains remaining step/task
+      // Independent FinanceReconciler reconciles UNKNOWN attempt & settles 42_000n
       await reconcileFact(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: financeReconciler.result.principalId,
@@ -2081,6 +2321,50 @@ describe('Phase 2 End-to-End Acceptance Suite (G17 & FT-10..12)', () => {
       });
       expect(initialSettle.result.reservationStatus).toBe('SETTLED');
       expect(initialSettle.result.amountMicroUsd).toBe('42000');
+
+      // Drain task ownership cleanly via two-party responsibility handoff (`prepare forcedTakeover -> accept -> commit`)
+      const prepRetireHoff = await httpJson<{ handoffId: string }>(
+        `${baseUrl}/api/handoffs/prepare`,
+        {
+          method: 'POST',
+          token: seeded.founderToken,
+          body: {
+            taskId: agentTaskId,
+            newOwnerId: seeded.t0WorkerPrincipalId,
+            packageRef: 'pkg://s3-retire-handoff',
+            forcedTakeover: true,
+            takeoverReason: 'Transfer suspended agent task ownership prior to retirement',
+            idempotencyKey: 's3-retire-hoff-prep',
+          },
+        },
+      );
+      expect(prepRetireHoff.status).toBe(201);
+      const accRetireHoff = await httpJson<{ state: string }>(
+        `${baseUrl}/api/handoffs/${prepRetireHoff.json.handoffId}/accept`,
+        {
+          method: 'POST',
+          token: seeded.t0WorkerToken,
+          body: {
+            acceptanceRef: 'accept://t0-worker-retire-takeover',
+            expectedVersion: 1,
+            idempotencyKey: 's3-retire-hoff-acc',
+          },
+        },
+      );
+      expect(accRetireHoff.status).toBe(200);
+      const commitRetireHoff = await httpJson<{ state: string; ownerPrincipalId: PrincipalId }>(
+        `${baseUrl}/api/handoffs/${prepRetireHoff.json.handoffId}/commit`,
+        {
+          method: 'POST',
+          token: seeded.founderToken,
+          body: { expectedVersion: 2, idempotencyKey: 's3-retire-hoff-commit' },
+        },
+      );
+      expect(commitRetireHoff.status).toBe(200);
+      expect(commitRetireHoff.json).toMatchObject({
+        state: 'TRANSFERRED',
+        ownerPrincipalId: seeded.t0WorkerPrincipalId,
+      });
 
       const takeoverClaim = await claimStep(bus, {
         companyId: seeded.companyId,
@@ -2114,18 +2398,33 @@ describe('Phase 2 End-to-End Acceptance Suite (G17 & FT-10..12)', () => {
         tasks: Array<{ taskId: string; version: number }>;
       }>(`${baseUrl}/api/overview`, {
         method: 'GET',
-        token: seeded.founderToken,
+        token: seeded.t0WorkerToken,
       });
       const taskPreComplete = overviewPreComplete.json.tasks.find((t) => t.taskId === agentTaskId)!;
-      await httpJson(`${baseUrl}/api/tasks/${agentTaskId}/transition`, {
-        method: 'POST',
-        token: seeded.founderToken,
-        body: {
-          targetStatus: 'COMPLETED',
-          expectedVersion: taskPreComplete.version,
-          idempotencyKey: 's3-task-complete',
+      const completedDrainedTask = await httpJson<{ status: string }>(
+        `${baseUrl}/api/tasks/${agentTaskId}/transition`,
+        {
+          method: 'POST',
+          token: seeded.t0WorkerToken,
+          body: {
+            targetStatus: 'COMPLETED',
+            expectedVersion: taskPreComplete.version,
+            idempotencyKey: 's3-task-complete',
+          },
         },
-      });
+      );
+      expect(completedDrainedTask.status).toBe(200);
+      expect(completedDrainedTask.json.status).toBe('COMPLETED');
+
+      const postDrainCheckRes = await httpJson<{ ready: boolean; totalBlockers: number }>(
+        `${baseUrl}/api/hr/agents/${agentId}/retirement-check`,
+        {
+          method: 'GET',
+          token: seeded.founderToken,
+        },
+      );
+      expect(postDrainCheckRes.status).toBe(200);
+      expect(postDrainCheckRes.json).toMatchObject({ ready: true, totalBlockers: 0 });
 
       // Now `opc hr retire` succeeds cleanly (`RETIRED`, `active: false`, token revoked, headcount seat freed!)
       const cliOkRetire = await runCli(
@@ -2147,6 +2446,27 @@ describe('Phase 2 End-to-End Acceptance Suite (G17 & FT-10..12)', () => {
       );
       expect(seatCountAfterRetire.rows[0]?.cnt).toBe('0');
       expect(await resolveBearerToken(pool, agentToken)).toBeNull();
+
+      // Freed headcount seat is reusable: starting a replacement trial succeeds (201)
+      const replacementTrialRes = await httpJson<{
+        agentPrincipalId: PrincipalId;
+        agentLifecycle: string;
+        trialBudgetCapMicroUsd: string;
+      }>(`${baseUrl}/api/hr/manifests/${trialManifest2Id}/trial`, {
+        method: 'POST',
+        token: seeded.founderToken,
+        body: {
+          agentName: 'Media-Dispatcher-Replacement',
+          parentEnvelopeId: rootEnvId,
+          trialBudgetCapMicroUsd: '100000',
+          idempotencyKey: 's3-replacement-trial',
+        },
+      });
+      expect(replacementTrialRes.status).toBe(201);
+      expect(replacementTrialRes.json).toMatchObject({
+        agentLifecycle: 'CREATED',
+        trialBudgetCapMicroUsd: '100000',
+      });
 
       // RETIRED agent token returns 401 over HTTP; RETIRED -> ACTIVE returns 409
       const retiredTokenHttp = await httpJson<{ error: { code: string } }>(`${baseUrl}/api/overview`, {
@@ -2230,8 +2550,8 @@ describe('Phase 2 End-to-End Acceptance Suite (G17 & FT-10..12)', () => {
       const rootRisk = BigInt(rootEnvView.riskMicroUsd);
       const rootActual = BigInt(rootEnvView.actualMicroUsd);
       expect(rootCap).toBe(2_000_000n);
-      expect(rootFree).toBe(1_500_000n);
-      expect(rootDelegated).toBe(500_000n);
+      expect(rootFree).toBe(1_400_000n);
+      expect(rootDelegated).toBe(600_000n);
       expect(rootCap).toBe(rootFree + rootDelegated + rootHeld + rootRisk + rootActual);
 
       const usageSumRes = await pool.query<{ readonly total_amount: string; readonly cnt: string }>(
