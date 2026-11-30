@@ -9,3 +9,7 @@ export const KERNEL_PACKAGE_VERSION = `${OPC_PHASE_ZERO_VERSION}/${DOMAIN_CONTRA
 export * from './db/client.js';
 export * from './db/migrate.js';
 export * from './db/test-db.js';
+export * from './repositories/guard.js';
+export * from './bus.js';
+export * from './services/governance.js';
+export * from './services/events.js';

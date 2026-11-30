@@ -1,0 +1,414 @@
+import { randomUUID } from 'node:crypto';
+import {
+  COMMAND_POLICY_REGISTRY,
+  evaluateCommandAuthorization,
+  type AgentLifecycle,
+  type CoreCommandName,
+  type TrustedActorContext,
+  type TrustedAuthContext,
+  type TrustedGrant,
+  type TrustedLeaseContext,
+  type TrustedResourceContext,
+} from '@opc/domain';
+import {
+  OpcError,
+  companyId,
+  computeCommandDigest,
+  orgId,
+  principalId,
+  type CompanyId,
+  type OpcErrorCode,
+  type OrgId,
+  type PrincipalId,
+} from '@opc/shared';
+import type { Pool, PoolClient } from 'pg';
+import { withTransaction } from './db/client.js';
+import {
+  appendAuditLog,
+  appendOutboxEvent,
+  assertNonEmptyText,
+  lockCompanyGuard,
+  parseSafeIntColumn,
+  parseTimestampColumn,
+  type CompanyGuardRow,
+} from './repositories/guard.js';
+
+/**
+ * Trusted DB-loaded principal snapshot including active grants.
+ */
+export interface TrustedActorSnapshot extends TrustedActorContext {
+  readonly orgId: OrgId | null;
+  readonly name: string;
+  readonly agentLifecycle: AgentLifecycle | null;
+  readonly version: number;
+}
+
+/**
+ * Authorization context overrides resolved atomically inside the `company_guard`-locked transaction.
+ */
+export interface PartialAuthContextOverrides {
+  readonly resource?: Partial<TrustedResourceContext>;
+  readonly lease?: TrustedLeaseContext;
+  readonly executionRevoked?: boolean;
+}
+
+/**
+ * Outbox event definition emitted by a command handler inside the same transaction.
+ */
+export interface CommandOutboxEventInput {
+  readonly eventId?: string;
+  readonly eventType: string;
+  readonly correlationKey?: string | null;
+  readonly aggregateType?: string;
+  readonly aggregateId?: string | null;
+  readonly payload?: Record<string, unknown>;
+}
+
+/**
+ * Return value from a `CommandBus` handler.
+ */
+export interface CommandHandlerOutput<TResult> {
+  readonly result: TResult;
+  /** Optional sanitized representation persisted in `opc.command_receipt.result_json` (e.g. stripping one-time secrets). */
+  readonly receiptResult?: TResult;
+  readonly receiptStatus?: 'SUCCEEDED' | 'ACCEPTED';
+  readonly targetType?: string;
+  readonly targetId?: string | null;
+  readonly auditSummary?: string;
+  readonly auditMetadata?: Record<string, unknown>;
+  readonly events?: readonly CommandOutboxEventInput[];
+}
+
+/**
+ * Locked PostgreSQL command transaction context passed to `resolveAuthContext` and `handler`.
+ */
+export interface LockedCommandTx {
+  readonly client: PoolClient;
+  readonly companyId: CompanyId;
+  readonly command: CoreCommandName;
+  readonly actor: TrustedActorSnapshot;
+  readonly guard: CompanyGuardRow;
+  readonly nowMs: number;
+  readonly nowIso: string;
+  readonly idempotencyKey?: string;
+  readonly requestHash: string;
+}
+
+export type CommandHandler<TResult> = (
+  tx: LockedCommandTx,
+) => Promise<CommandHandlerOutput<TResult>>;
+
+/**
+ * Request envelope accepted by `CommandBus.execute`.
+ */
+export interface CommandExecutionRequest<TResult> {
+  readonly command: CoreCommandName;
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly idempotencyKey?: string;
+  readonly payload: unknown;
+  readonly resolveAuthContext?: (tx: LockedCommandTx) => Promise<PartialAuthContextOverrides>;
+  readonly handler: CommandHandler<TResult>;
+}
+
+export type CommandEnvelope<TResult> = CommandExecutionRequest<TResult>;
+
+/**
+ * Result returned by `CommandBus.execute`.
+ */
+export interface CommandExecutionResult<TResult> {
+  readonly commandId: string | null;
+  readonly operation: CoreCommandName;
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly replayed: boolean;
+  readonly requestHash: string;
+  readonly result: TResult;
+}
+
+interface RawPrincipalRow {
+  readonly id: string;
+  readonly company_id: string;
+  readonly org_id: string | null;
+  readonly kind: TrustedActorContext['kind'];
+  readonly name: string;
+  readonly agent_lifecycle: AgentLifecycle | null;
+  readonly active: boolean;
+  readonly version: string | number;
+}
+
+interface RawGrantRow {
+  readonly permission: string;
+  readonly expires_at: Date | string | null;
+}
+
+interface RawReceiptRow {
+  readonly id: string;
+  readonly request_hash: string;
+  readonly status: 'SUCCEEDED' | 'ACCEPTED' | 'FAILED';
+  readonly result_json: unknown;
+  readonly error_code: string | null;
+}
+
+async function loadTrustedActor(
+  client: PoolClient,
+  targetCompanyId: CompanyId,
+  actorPrincipalId: PrincipalId,
+): Promise<TrustedActorSnapshot> {
+  const principalRes = await client.query<RawPrincipalRow>(
+    `SELECT id, company_id, org_id, kind, name, agent_lifecycle, active, version
+     FROM opc.principal
+     WHERE company_id = $1 AND id = $2`,
+    [targetCompanyId, actorPrincipalId],
+  );
+  const row = principalRes.rows[0];
+  if (row === undefined) {
+    throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Principal not found or access denied');
+  }
+
+  const grantsRes = await client.query<RawGrantRow>(
+    `SELECT permission, expires_at
+     FROM opc.grant_record
+     WHERE company_id = $1 AND principal_id = $2 AND revoked_at IS NULL`,
+    [targetCompanyId, actorPrincipalId],
+  );
+
+  const grants: TrustedGrant[] = grantsRes.rows.map((grantRow) => {
+    if (grantRow.expires_at === null) {
+      return { permission: grantRow.permission };
+    }
+    const parsed = parseTimestampColumn(grantRow.expires_at, 'grant_record.expires_at');
+    return {
+      permission: grantRow.permission,
+      expiresAtMs: parsed.ms,
+    };
+  });
+
+  return {
+    principalId: principalId(row.id),
+    companyId: companyId(row.company_id),
+    orgId: row.org_id !== null ? orgId(row.org_id) : null,
+    kind: row.kind,
+    name: row.name,
+    agentLifecycle: row.agent_lifecycle,
+    active: row.active,
+    version: parseSafeIntColumn(row.version, 'principal.version'),
+    grants,
+  };
+}
+
+function serializeResultJson(value: unknown): string {
+  try {
+    const serialized = JSON.stringify(value);
+    if (serialized === undefined) {
+      return 'null';
+    }
+    return serialized;
+  } catch (error) {
+    throw new OpcError('VALIDATION_ERROR', 'Command result is not JSON-serializable', {
+      cause: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+function isAgentExecutionRevoked(actor: TrustedActorSnapshot): boolean {
+  return (
+    actor.kind === 'agent' &&
+    (actor.agentLifecycle === 'SUSPENDED' ||
+      actor.agentLifecycle === 'QUARANTINED' ||
+      actor.agentLifecycle === 'RETIRED')
+  );
+}
+
+/**
+ * Deterministic PostgreSQL-backed Command Bus.
+ * Every command executes inside a single `company_guard` `FOR UPDATE` transaction with
+ * DB-backed principal/grant resolution, `@opc/domain` policy/SoD evaluation, RFC 8785 idempotency,
+ * immutable receipt/audit persistence, and monotonic outbox event emission.
+ */
+export class CommandBus {
+  constructor(private readonly pool: Pool) {}
+
+  async execute<TResult>(
+    req: CommandExecutionRequest<TResult>,
+  ): Promise<CommandExecutionResult<TResult>> {
+    const validCompanyId = companyId(req.companyId);
+    const validActorId = principalId(req.actorPrincipalId);
+
+    const spec =
+      typeof req.command === 'string' && Object.hasOwn(COMMAND_POLICY_REGISTRY, req.command)
+        ? COMMAND_POLICY_REGISTRY[req.command]
+        : undefined;
+
+    if (spec !== undefined && spec.mutating) {
+      assertNonEmptyText(req.idempotencyKey ?? '', 'idempotencyKey');
+    } else if (req.idempotencyKey !== undefined) {
+      assertNonEmptyText(req.idempotencyKey, 'idempotencyKey');
+    }
+
+    const requestHash = computeCommandDigest({
+      operation: req.command,
+      companyId: validCompanyId,
+      principalId: validActorId,
+      payload: req.payload,
+    });
+
+    return await withTransaction(this.pool, async (client) => {
+      // 1. Lock company_guard and read authoritative PostgreSQL clock_timestamp().
+      const guard = await lockCompanyGuard(client, validCompanyId);
+
+      // 2. Load trusted principal & active grants from DB.
+      const actor = await loadTrustedActor(client, validCompanyId, validActorId);
+
+      const tx: LockedCommandTx = {
+        client,
+        companyId: validCompanyId,
+        command: req.command,
+        actor,
+        guard,
+        nowMs: guard.nowMs,
+        nowIso: guard.nowIso,
+        requestHash,
+        ...(req.idempotencyKey !== undefined ? { idempotencyKey: req.idempotencyKey } : {}),
+      };
+
+      // 3. Resolve resource/lease anchors inside lock & evaluate @opc/domain authorization.
+      const authOverrides =
+        spec !== undefined && actor.active && req.resolveAuthContext !== undefined
+          ? await req.resolveAuthContext(tx)
+          : undefined;
+
+      const resource: TrustedResourceContext = {
+        companyId: validCompanyId,
+        ...authOverrides?.resource,
+      };
+      const executionRevoked =
+        authOverrides?.executionRevoked ?? isAgentExecutionRevoked(actor);
+
+      const authContext: TrustedAuthContext = {
+        command: req.command,
+        nowMs: guard.nowMs,
+        companyStopped: guard.stopped,
+        actor,
+        resource,
+        ...(executionRevoked ? { executionRevoked: true } : {}),
+        ...(authOverrides?.lease !== undefined ? { lease: authOverrides.lease } : {}),
+      };
+
+      const decision = evaluateCommandAuthorization(authContext);
+      if (!decision.allowed) {
+        throw new OpcError(decision.code, decision.reason);
+      }
+
+      // 4. Idempotency receipt check for mutating commands (and any command specifying idempotencyKey).
+      const shouldTrackReceipt =
+        spec !== undefined && (spec.mutating || req.idempotencyKey !== undefined);
+
+      if (shouldTrackReceipt && req.idempotencyKey !== undefined) {
+        const receiptRes = await client.query<RawReceiptRow>(
+          `SELECT id, request_hash, status, result_json, error_code
+           FROM opc.command_receipt
+           WHERE company_id = $1
+             AND principal_id = $2
+             AND operation = $3
+             AND idempotency_key = $4`,
+          [validCompanyId, validActorId, req.command, req.idempotencyKey],
+        );
+
+        const existing = receiptRes.rows[0];
+        if (existing !== undefined) {
+          if (existing.request_hash !== requestHash) {
+            throw new OpcError(
+              'IDEMPOTENCY_CONFLICT',
+              `Idempotency key "${req.idempotencyKey}" already used for ${req.command} with a different payload`,
+              {
+                operation: req.command,
+                idempotencyKey: req.idempotencyKey,
+              },
+            );
+          }
+          if (existing.status === 'FAILED') {
+            throw new OpcError(
+              (existing.error_code as OpcErrorCode | null) ?? 'VALIDATION_ERROR',
+              `Command ${req.command} previously failed for idempotency key "${req.idempotencyKey}"`,
+            );
+          }
+
+          return {
+            commandId: existing.id,
+            operation: req.command,
+            companyId: validCompanyId,
+            actorPrincipalId: validActorId,
+            replayed: true,
+            requestHash,
+            result: existing.result_json as TResult,
+          };
+        }
+      }
+
+      // 5. Execute command handler, persist receipt, emit monotonic outbox events, and record audit log.
+      const output = await req.handler(tx);
+      const serializedReceiptResult = serializeResultJson(output.receiptResult ?? output.result);
+
+      let receiptId: string | null = null;
+      if (shouldTrackReceipt && req.idempotencyKey !== undefined) {
+        receiptId = randomUUID();
+        await client.query(
+          `INSERT INTO opc.command_receipt (
+             company_id,
+             id,
+             principal_id,
+             operation,
+             idempotency_key,
+             request_hash,
+             status,
+             result_json
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)`,
+          [
+            validCompanyId,
+            receiptId,
+            validActorId,
+            req.command,
+            req.idempotencyKey,
+            requestHash,
+            output.receiptStatus ?? 'SUCCEEDED',
+            serializedReceiptResult,
+          ],
+        );
+      }
+
+      if (output.events !== undefined) {
+        for (const event of output.events) {
+          await appendOutboxEvent(client, {
+            ...event,
+            companyId: validCompanyId,
+            causationCommandId: receiptId,
+            actorPrincipalId: validActorId,
+          });
+        }
+      }
+
+      await appendAuditLog(client, {
+        companyId: validCompanyId,
+        principalId: validActorId,
+        operation: req.command,
+        targetType: output.targetType ?? 'company',
+        targetId: output.targetId ?? validCompanyId,
+        commandReceiptId: receiptId,
+        decision: 'ALLOW',
+        reason: output.auditSummary ?? null,
+        metadata: output.auditMetadata ?? {},
+      });
+
+      return {
+        commandId: receiptId,
+        operation: req.command,
+        companyId: validCompanyId,
+        actorPrincipalId: validActorId,
+        replayed: false,
+        requestHash,
+        result: output.result,
+      };
+    });
+  }
+}
