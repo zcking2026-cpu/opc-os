@@ -14,6 +14,7 @@ import {
   ManagedMcpGateway,
   SandboxedCodingRuntimeAdapter,
   createNewsDeduperCodingTaskInput,
+  createPromotedSandboxedMcpTool,
   type CodingRuntimePort,
   type SandboxRunnerPort,
 } from '../src/index.js';
@@ -169,10 +170,15 @@ describe('SandboxedCodingRuntimeAdapter & ManagedMcpGateway revocation', () => {
       expect(envProbe.stdout).not.toContain('OPENAI_API_KEY');
       expect(envProbe.stdout).not.toContain('DATABASE_URL');
 
-      // 2. Explicit secret env keys in req.env must throw FORBIDDEN fail-closed
+      // 2. Explicit secret & prototype keys in req.env must throw FORBIDDEN fail-closed
       const blockedKeys = [
         'DATABASE_URL',
         'PGPASSWORD',
+        'PGUSER',
+        'PGHOST',
+        'PGDATABASE',
+        'PGSSLKEY',
+        'PGSSLCERT',
         'OPC_API_TOKEN',
         'AUTHORIZATION',
         'OPENAI_API_KEY',
@@ -180,6 +186,25 @@ describe('SandboxedCodingRuntimeAdapter & ManagedMcpGateway revocation', () => {
         'GEMINI_API_KEY',
         'GOOGLE_API_KEY',
         'AWS_SECRET_ACCESS_KEY',
+        'SSH_AUTH_SOCK',
+        'HTTP_PROXY',
+        'HTTPS_PROXY',
+        'ALL_PROXY',
+        'NO_PROXY',
+        'FTP_PROXY',
+        'AUTH_HEADER',
+        'SERVICE_AUTH',
+        'SESSION_SECRET',
+        'OAUTH_TOKEN',
+        'GCP_PROJECT',
+        'AZURE_CLIENT_ID',
+        'BEARER_VALUE',
+        'SSL_CERT_PEM',
+        'KEY_PASSPHRASE',
+        'MASTER_KEY',
+        'TLS_CERT',
+        'WEBHOOK_HMAC',
+        'SESSION_COOKIE',
         'CUSTOM_SECRET',
         'GITHUB_TOKEN',
         'SERVICE_API_KEY',
@@ -187,21 +212,124 @@ describe('SandboxedCodingRuntimeAdapter & ManagedMcpGateway revocation', () => {
         'SIGNING_PRIVATE_KEY',
         'VAULT_CREDENTIAL',
         'REPLICA_DSN',
+        'constructor',
+        'prototype',
       ];
 
       for (const badKey of blockedKeys) {
+        const badEnv: Record<string, string> = {};
+        Object.defineProperty(badEnv, badKey, {
+          value: 'should-be-blocked',
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
         await expect(
           adapter.runTask({
             taskId: 'blocked-secret-test',
             workspacePath: '/workspace',
             prompt: 'noop',
-            env: { [badKey]: 'should-be-blocked' },
+            env: badEnv,
           }),
         ).rejects.toMatchObject({
           name: 'OpcError',
           code: 'FORBIDDEN',
         });
       }
+
+      // Prototype-polluting __proto__ in req.env (via defineProperty & tampered prototype) must throw FORBIDDEN
+      const protoOwnEnv: Record<string, string> = {};
+      Object.defineProperty(protoOwnEnv, '__proto__', {
+        value: 'pollute',
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+      await expect(
+        adapter.runTask({
+          taskId: 'blocked-proto-env',
+          workspacePath: '/workspace',
+          prompt: 'noop',
+          env: protoOwnEnv,
+        }),
+      ).rejects.toMatchObject({
+        name: 'OpcError',
+        code: 'FORBIDDEN',
+      });
+
+      // 2b. Secret & prototype keys in req.metadata must throw FORBIDDEN before task.json serialization
+      for (const badMetaKey of ['OPENAI_API_KEY', 'PGPASSWORD', 'MASTER_KEY', 'constructor', 'prototype']) {
+        const badMeta: Record<string, string> = { client_request_key: 'valid-key-1' };
+        Object.defineProperty(badMeta, badMetaKey, {
+          value: 'leak',
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+        await expect(
+          adapter.runTask({
+            taskId: 'blocked-meta-secret',
+            workspacePath: '/workspace',
+            prompt: 'noop',
+            metadata: badMeta,
+          }),
+        ).rejects.toMatchObject({
+          name: 'OpcError',
+          code: 'FORBIDDEN',
+        });
+      }
+
+      const protoMeta = JSON.parse('{"client_request_key":"k1","__proto__":"evil"}') as Record<
+        string,
+        string
+      >;
+      await expect(
+        adapter.runTask({
+          taskId: 'blocked-meta-proto',
+          workspacePath: '/workspace',
+          prompt: 'noop',
+          metadata: protoMeta,
+        }),
+      ).rejects.toMatchObject({
+        name: 'OpcError',
+        code: 'FORBIDDEN',
+      });
+
+      // Valid metadata with client_request_key succeeds cleanly (verified with fast stub runner)
+      const validMetaRunner: SandboxRunnerPort = {
+        run: vi.fn(async (req) => {
+          expect(req.networkMode).toBe('none');
+          const taskJson = JSON.parse(String(req.inputFiles?.['task.json'] ?? '{}')) as {
+            readonly clientRequestKey?: string;
+            readonly metadata?: Record<string, string>;
+          };
+          expect(taskJson.clientRequestKey).toBe('meta-valid-key-1');
+          expect(taskJson.metadata?.['client_request_key']).toBe('meta-valid-key-1');
+          return {
+            runId: req.runId,
+            exitCode: 0,
+            stdout: '',
+            stderr: '',
+            timedOut: false,
+            durationMs: 1,
+            outputs: {
+              'receipt.json': JSON.stringify({
+                status: 'completed',
+                clientRequestKey: 'meta-valid-key-1',
+                summary: 'ok',
+              }),
+            },
+          };
+        }),
+      };
+      const metaAdapter = new SandboxedCodingRuntimeAdapter({ sandboxRunner: validMetaRunner });
+      const validMetaRes = await metaAdapter.runTask({
+        taskId: 'valid-meta-task',
+        workspacePath: '/workspace',
+        prompt: 'valid metadata',
+        metadata: { client_request_key: 'meta-valid-key-1' },
+      });
+      expect(validMetaRes.status).toBe('completed');
 
       // 3. Constructor defaultEnv with secret key must also throw FORBIDDEN
       expect(
@@ -412,5 +540,72 @@ describe('SandboxedCodingRuntimeAdapter & ManagedMcpGateway revocation', () => {
       name: 'OpcError',
       code: 'NOT_FOUND_OR_FORBIDDEN',
     });
+
+    // Leading/trailing whitespace in tool.name must throw VALIDATION_ERROR on registerTool & replaceTool
+    for (const badName of [' custom.spaced', 'custom.spaced ', '   ']) {
+      expect(() =>
+        gateway.registerTool({
+          name: badName,
+          description: 'Invalid whitespace',
+          inputSchema: z.object({ value: z.string() }).strict(),
+          sideEffect: 'read',
+          execute: () => ({ ok: true }),
+        }),
+      ).toThrowError(OpcError);
+
+      expect(() =>
+        gateway.replaceTool({
+          name: badName,
+          description: 'Invalid whitespace',
+          inputSchema: z.object({ value: z.string() }).strict(),
+          sideEffect: 'read',
+          execute: () => ({ ok: true }),
+        }),
+      ).toThrowError(OpcError);
+    }
+
+    // createPromotedSandboxedMcpTool throws UNKNOWN_EXTERNAL_EFFECT when exitCode === null even if timedOut === false
+    const tempStoreDir = await mkdtemp(join(tmpdir(), 'opc-mcp-null-exit-'));
+    try {
+      const store = new LocalArtifactStore(tempStoreDir);
+      const receipt = await store.writeContent({
+        companyId: randomUUID(),
+        logicalId: 'tools/null-exit.py',
+        bytes: 'print("ok")\n',
+      });
+      const nullExitRunner: SandboxRunnerPort = {
+        run: vi.fn(async (req) => ({
+          runId: req.runId,
+          exitCode: null,
+          stdout: '',
+          stderr: 'killed by signal',
+          timedOut: false,
+          durationMs: 12,
+          outputs: {},
+        })),
+      };
+      gateway.replaceTool(
+        createPromotedSandboxedMcpTool({
+          toolName: 'custom.null_exit',
+          description: 'Null exit check',
+          scriptStorageRef: receipt.storageRef,
+          scriptContentHash: receipt.contentHash,
+          artifactStore: store,
+          sandboxRunner: nullExitRunner,
+        }),
+      );
+      await expect(
+        gateway.callTool({
+          callId: 'call-null-exit',
+          toolName: 'custom.null_exit',
+          arguments: { datasetId: 'D1', items: [] },
+        }),
+      ).rejects.toMatchObject({
+        name: 'OpcError',
+        code: 'UNKNOWN_EXTERNAL_EFFECT',
+      });
+    } finally {
+      await rm(tempStoreDir, { recursive: true, force: true });
+    }
   });
 });

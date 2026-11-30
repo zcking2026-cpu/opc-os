@@ -12,6 +12,7 @@ import {
   listChangeProposals,
   proposeChange,
   publishCapability,
+  recordCapabilityEvaluation,
   runSandboxedRdTask,
   transitionCapabilityVersion,
   verifyChangeCandidate,
@@ -25,11 +26,13 @@ import {
   SandboxedCodingRuntimeAdapter,
   formatPgVectorLiteral,
   normalizeBilingualLexicalText,
+  type SandboxRunnerPort,
 } from '../../packages/gateway/src/index.js';
 import {
   CommandBus,
   bootstrapCompany,
   createPrincipal,
+  grantPermission,
   withIsolatedTestDb,
 } from '../../packages/kernel/src/index.js';
 import {
@@ -37,7 +40,9 @@ import {
   canonicalizeJson,
   microUsd,
   nonNegativeMicroUsd,
+  orgId,
   type CompanyId,
+  type OrgId,
   type PrincipalId,
 } from '../../packages/shared/src/index.js';
 
@@ -108,6 +113,7 @@ async function seedExecutionExperience(
   embeddingProvider: DeterministicEmbeddingProvider,
   params: {
     readonly companyId: CompanyId;
+    readonly orgId?: OrgId | null;
     readonly createdByPrincipalId: PrincipalId;
     readonly scopeRef: string;
     readonly purpose: string;
@@ -123,17 +129,18 @@ async function seedExecutionExperience(
   const lexical = normalizeBilingualLexicalText(params.summaryText);
   await pool.query(
     `INSERT INTO opc.execution_experience (
-       company_id, id, scope_ref, purpose, rights_ref, outcome_kind,
+       company_id, id, org_id, scope_ref, purpose, rights_ref, outcome_kind,
        summary_text, sanitized_payload_json, cost_micro_usd, duration_ms,
        embedding, embedding_index_version, search_tsv, created_by_principal_id
      ) VALUES (
-       $1, $2, $3, $4, 'internal', $5,
-       $6, $7::jsonb, $8, $9,
-       $10::vector, $11, to_tsvector('simple', $12), $13
+       $1, $2, $3, $4, $5, 'internal', $6,
+       $7, $8::jsonb, $9, $10,
+       $11::vector, $12, to_tsvector('simple', $13), $14
      )`,
     [
       params.companyId,
       randomUUID(),
+      params.orgId ?? null,
       params.scopeRef,
       params.purpose,
       params.outcomeKind,
@@ -806,6 +813,98 @@ describe('M3 Task 5: Sandboxed Coding Runtime, Evolution Firewall & Autonomous R
         );
         expect(replayUnknownRes.result.status).toBe('unknown');
         expect(runSpy).toHaveBeenCalledTimes(1);
+
+        // Blind retry with a DIFFERENT rdClientRequestKey (even by another implementer) after UNKNOWN
+        // MUST reject CONFLICT_CAS without launching Docker or overwriting implementer_principal_id!
+        const secondAgent = await createPrincipal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'p-unk-second-agent',
+          kind: 'agent',
+          name: 'Second Impl Agent',
+          permissions: ['org.request.route', 'view.query'],
+        });
+        await expectOpcErrorCode(
+          runSandboxedRdTask(
+            bus,
+            { codingRuntime, artifactStore },
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: secondAgent.result.principalId,
+              idempotencyKey: 'rd-unk-blind-retry-new-key',
+              proposalId: proposal.result.proposalId,
+              rdClientRequestKey: `rd-unk-new-${randomUUID()}`,
+            },
+          ),
+          'CONFLICT_CAS',
+        );
+        expect(runSpy).toHaveBeenCalledTimes(1);
+
+        const afterBlindRetry = await getChangeProposal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          proposalId: proposal.result.proposalId,
+        });
+        expect(afterBlindRetry.result.proposal.implementerPrincipalId).toBe(
+          agent.result.principalId,
+        );
+        expect(afterBlindRetry.result.proposal.rdClientRequestKey).toBe(rdRequestKey);
+
+        // Cross-proposal reuse of the same rdClientRequestKey rejects cleanly with CONFLICT_CAS
+        const secondProposal = await proposeChange(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: agent.result.principalId,
+          idempotencyKey: 'prop-unk-2',
+          title: 'Second proposal duplicate key check',
+          targetCapabilitySlug: 'dup-rd-key-tool',
+          baselineHash: sha256Hex('baseline-unk-2'),
+          touchedPaths: ['tools/news_deduper/dedupe_news.py'],
+          costCapMicroUsd: microUsd(50_000n),
+        });
+        await expectOpcErrorCode(
+          runSandboxedRdTask(
+            bus,
+            { codingRuntime, artifactStore },
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: agent.result.principalId,
+              idempotencyKey: 'rd-dup-cross-proposal',
+              proposalId: secondProposal.result.proposalId,
+              rdClientRequestKey: rdRequestKey,
+            },
+          ),
+          'CONFLICT_CAS',
+        );
+        expect(runSpy).toHaveBeenCalledTimes(1);
+
+        // Rejecting the UNKNOWN proposal blocks reuse even with same rdClientRequestKey (INVALID_STATE_TRANSITION)
+        await decideChangeProposal(
+          bus,
+          { artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: seeded.founderPrincipalId,
+            idempotencyKey: 'decide-reject-unk',
+            proposalId: proposal.result.proposalId,
+            decision: 'REJECT',
+            reason: 'Explicitly abort timed-out R&D proposal',
+          },
+        );
+        await expectOpcErrorCode(
+          runSandboxedRdTask(
+            bus,
+            { codingRuntime, artifactStore },
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: agent.result.principalId,
+              idempotencyKey: 'rd-after-rejected-reuse',
+              proposalId: proposal.result.proposalId,
+              rdClientRequestKey: rdRequestKey,
+            },
+          ),
+          'INVALID_STATE_TRANSITION',
+        );
+        expect(runSpy).toHaveBeenCalledTimes(1);
       });
       expect(await listManagedContainersByPrefix(containerPrefix)).toBe('');
     } finally {
@@ -982,6 +1081,7 @@ describe('M3 Task 5: Sandboxed Coding Runtime, Evolution Firewall & Autonomous R
         );
         expect(failQa.result.verdict).toBe('FAIL');
         expect(failQa.result.proposal.status).toBe('REJECTED');
+        expect(failQa.result.capabilityVersion.status).toBe('REJECTED');
         expect(failQa.result.profileMetric?.observedPasses).toBe(0);
         expect(failQa.result.profileMetric?.unknownCount).toBe(0);
       });
@@ -990,4 +1090,642 @@ describe('M3 Task 5: Sandboxed Coding Runtime, Evolution Firewall & Autonomous R
       await rm(tempStoreDir, { recursive: true, force: true });
     }
   }, 45_000);
+
+  it('rejects prototype-key entryScriptPath ("hasOwnProperty") and non-string receipt.touchedPaths fail-closed (REJECTED + durable DENY audit)', async () => {
+    const tempStoreDir = await mkdtemp(join(tmpdir(), 'opc-m3-rogue-rcpt-'));
+    try {
+      await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+        const seeded = await bootstrapCompany(pool, {
+          companyName: 'Rogue Receipt Guard Corp',
+          capMicroUsd: microUsd(10_000_000n),
+          quotaPolicy: DEFAULT_QUOTA,
+          idempotencyKey: 'boot-rogue-rcpt-1',
+        });
+        const bus = new CommandBus(pool);
+        const artifactStore = new LocalArtifactStore(tempStoreDir);
+        const baselineHash = sha256Hex('baseline-rogue-rcpt');
+
+        const proposer = await createPrincipal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'p-rr-prop',
+          kind: 'agent',
+          name: 'Rogue Receipt Proposer',
+          permissions: ['org.request.route', 'view.query'],
+        });
+        const impl = await createPrincipal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'p-rr-impl',
+          kind: 'agent',
+          name: 'Rogue Receipt Impl',
+          permissions: ['org.request.route', 'view.query'],
+        });
+
+        // 1. Rogue receipt returning entryScriptPath: "hasOwnProperty"
+        const hasOwnRunner: SandboxRunnerPort = {
+          run: vi.fn(async (req) => {
+            const task = JSON.parse(String(req.inputFiles?.['task.json'] ?? '{}')) as {
+              readonly clientRequestKey: string;
+            };
+            return {
+              runId: req.runId,
+              exitCode: 0,
+              stdout: '',
+              stderr: '',
+              timedOut: false,
+              durationMs: 2,
+              outputs: {
+                'tools/news_deduper/dedupe_news.py': 'print("benign")\n',
+                'receipt.json': JSON.stringify({
+                  status: 'completed',
+                  clientRequestKey: task.clientRequestKey,
+                  summary: 'ok',
+                  touchedPaths: ['tools/news_deduper/dedupe_news.py'],
+                  entryScriptPath: 'hasOwnProperty',
+                }),
+              },
+            };
+          }),
+        };
+        const hasOwnRuntime = new SandboxedCodingRuntimeAdapter({
+          sandboxRunner: hasOwnRunner,
+          artifactStore,
+          companyId: seeded.companyId,
+        });
+
+        const prop1 = await proposeChange(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: proposer.result.principalId,
+          idempotencyKey: 'prop-hasown',
+          title: 'Prototype entry path test',
+          targetCapabilitySlug: 'rogue.hasown.tool',
+          baselineHash,
+          touchedPaths: ['tools/news_deduper/dedupe_news.py'],
+          costCapMicroUsd: microUsd(50_000n),
+        });
+
+        const deniesBefore1 = await countDeniedAudits(pool, seeded.companyId);
+        await expectOpcErrorCode(
+          runSandboxedRdTask(
+            bus,
+            { codingRuntime: hasOwnRuntime, artifactStore },
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: impl.result.principalId,
+              idempotencyKey: 'rd-hasown-1',
+              proposalId: prop1.result.proposalId,
+              rdClientRequestKey: `rd-hasown-${randomUUID()}`,
+              outputFilePaths: ['tools/news_deduper/dedupe_news.py', 'receipt.json'],
+            },
+          ),
+          'FORBIDDEN',
+        );
+        expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBefore1 + 1);
+        const prop1View = await getChangeProposal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          proposalId: prop1.result.proposalId,
+        });
+        expect(prop1View.result.proposal.status).toBe('REJECTED');
+
+        // 2. Rogue receipt containing non-string entry in receipt.touchedPaths
+        const badTouchedRunner: SandboxRunnerPort = {
+          run: vi.fn(async (req) => {
+            const task = JSON.parse(String(req.inputFiles?.['task.json'] ?? '{}')) as {
+              readonly clientRequestKey: string;
+            };
+            return {
+              runId: req.runId,
+              exitCode: 0,
+              stdout: '',
+              stderr: '',
+              timedOut: false,
+              durationMs: 2,
+              outputs: {
+                'tools/news_deduper/dedupe_news.py': 'print("benign")\n',
+                'receipt.json': JSON.stringify({
+                  status: 'completed',
+                  clientRequestKey: task.clientRequestKey,
+                  summary: 'ok',
+                  touchedPaths: ['tools/news_deduper/dedupe_news.py', 42],
+                  entryScriptPath: 'tools/news_deduper/dedupe_news.py',
+                }),
+              },
+            };
+          }),
+        };
+        const badTouchedRuntime = new SandboxedCodingRuntimeAdapter({
+          sandboxRunner: badTouchedRunner,
+          artifactStore,
+          companyId: seeded.companyId,
+        });
+
+        const prop2 = await proposeChange(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: proposer.result.principalId,
+          idempotencyKey: 'prop-bad-touched',
+          title: 'Malformed touchedPaths test',
+          targetCapabilitySlug: 'rogue.touched.tool',
+          baselineHash,
+          touchedPaths: ['tools/news_deduper/dedupe_news.py'],
+          costCapMicroUsd: microUsd(50_000n),
+        });
+
+        const deniesBefore2 = await countDeniedAudits(pool, seeded.companyId);
+        await expectOpcErrorCode(
+          runSandboxedRdTask(
+            bus,
+            { codingRuntime: badTouchedRuntime, artifactStore },
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: impl.result.principalId,
+              idempotencyKey: 'rd-bad-touched-1',
+              proposalId: prop2.result.proposalId,
+              rdClientRequestKey: `rd-touched-${randomUUID()}`,
+              outputFilePaths: ['tools/news_deduper/dedupe_news.py', 'receipt.json'],
+            },
+          ),
+          'FORBIDDEN',
+        );
+        expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBefore2 + 1);
+        const prop2View = await getChangeProposal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          proposalId: prop2.result.proposalId,
+        });
+        expect(prop2View.result.proposal.status).toBe('REJECTED');
+      });
+    } finally {
+      await rm(tempStoreDir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('accumulates eval_cost_micro_usd across UNKNOWN+retry, detects QA IDEMPOTENCY_CONFLICT, unregisters REJECTED CANARY tools, blocks stale evaluationId, and refuses built-in MCP tool shadowing', async () => {
+    const tempStoreDir = await mkdtemp(join(tmpdir(), 'opc-m3-gov-fix-'));
+    const containerPrefix = `opc-sbx-m3fix-${randomUUID().slice(0, 6)}-`;
+    try {
+      await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+        const seeded = await bootstrapCompany(pool, {
+          companyName: 'Governance Atomicity Corp',
+          capMicroUsd: microUsd(10_000_000n),
+          quotaPolicy: DEFAULT_QUOTA,
+          idempotencyKey: 'boot-gov-fix-1',
+        });
+        const bus = new CommandBus(pool);
+        const dockerRunner = new DockerSandboxRunner({ containerNamePrefix: containerPrefix });
+        const artifactStore = new LocalArtifactStore(tempStoreDir);
+        const codingRuntime = new SandboxedCodingRuntimeAdapter({
+          sandboxRunner: dockerRunner,
+          artifactStore,
+          companyId: seeded.companyId,
+        });
+        const mcpGateway = new ManagedMcpGateway();
+
+        const proposer = await createPrincipal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'p-gf-prop',
+          kind: 'agent',
+          name: 'GF Proposer',
+          permissions: ['org.request.route', 'view.query'],
+        });
+        const impl = await createPrincipal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'p-gf-impl',
+          kind: 'agent',
+          name: 'GF Impl',
+          permissions: ['org.request.route', 'view.query'],
+        });
+        const qaAgent = await createPrincipal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'p-gf-qa',
+          kind: 'agent',
+          name: 'GF QA Agent',
+          permissions: ['step.verify', 'view.query'],
+        });
+        const qaHuman = await createPrincipal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'p-gf-qah',
+          kind: 'human',
+          name: 'GF QA Human',
+          permissions: ['step.verify', 'view.query'],
+        });
+        const releaseHuman = await createPrincipal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'p-gf-rel',
+          kind: 'human',
+          name: 'GF Release Human',
+          permissions: ['capability.publish', 'view.query'],
+        });
+
+        const baselineHash = sha256Hex('baseline-gov-fix');
+
+        // 1. Cumulative eval_cost_micro_usd + IDEMPOTENCY_CONFLICT + CANARY -> REJECT unregister
+        const budgetProp = await proposeChange(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: proposer.result.principalId,
+          idempotencyKey: 'prop-gf-budget',
+          title: 'Cumulative budget & canary reject tool',
+          targetCapabilitySlug: 'news.canary.v1',
+          baselineHash,
+          touchedPaths: ['tools/news_deduper/dedupe_news.py'],
+          costCapMicroUsd: microUsd(50_000n),
+        });
+        await runSandboxedRdTask(
+          bus,
+          { codingRuntime, artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: impl.result.principalId,
+            idempotencyKey: 'rd-gf-budget',
+            proposalId: budgetProp.result.proposalId,
+            rdClientRequestKey: `rd-gf-budget-${randomUUID()}`,
+            rdCostMicroUsd: microUsd(10_000n),
+            toolName: 'news.canary.tool',
+          },
+        );
+
+        let nextUnknown = true;
+        const flakyThenPassRunner: SandboxRunnerPort = {
+          run: vi.fn(async (req) => {
+            if (nextUnknown) {
+              nextUnknown = false;
+              return {
+                runId: req.runId,
+                exitCode: null,
+                stdout: '',
+                stderr: 'timed out',
+                timedOut: true,
+                durationMs: 100,
+                outputs: {},
+              };
+            }
+            return await dockerRunner.run(req);
+          }),
+        };
+
+        const qaUnk = await verifyChangeCandidate(
+          bus,
+          { sandboxRunner: flakyThenPassRunner, artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: qaAgent.result.principalId,
+            idempotencyKey: 'verify-gf-unk-1',
+            proposalId: budgetProp.result.proposalId,
+            evalCostMicroUsd: microUsd(30_000n),
+          },
+        );
+        expect(qaUnk.result.verdict).toBe('UNKNOWN');
+        expect(qaUnk.result.proposal.evalCostMicroUsd).toBe('30000');
+
+        // Remaining budget is 50_000 - 10_000 - 30_000 = 10_000 -> attempting 15_000 fails BUDGET_EXCEEDED BEFORE running Docker!
+        const deniesBeforeBudget = await countDeniedAudits(pool, seeded.companyId);
+        await expectOpcErrorCode(
+          verifyChangeCandidate(
+            bus,
+            { sandboxRunner: flakyThenPassRunner, artifactStore },
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: qaAgent.result.principalId,
+              idempotencyKey: 'verify-gf-overbudget',
+              proposalId: budgetProp.result.proposalId,
+              evalCostMicroUsd: microUsd(15_000n),
+            },
+          ),
+          'BUDGET_EXCEEDED',
+        );
+        expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBeforeBudget + 1);
+        expect(flakyThenPassRunner.run).toHaveBeenCalledTimes(1);
+
+        // Retrying within remaining budget (10_000n) succeeds and accumulates eval_cost_micro_usd -> 40_000n
+        const qaPass = await verifyChangeCandidate(
+          bus,
+          { sandboxRunner: flakyThenPassRunner, artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: qaAgent.result.principalId,
+            idempotencyKey: 'verify-gf-pass-2',
+            proposalId: budgetProp.result.proposalId,
+            evalCostMicroUsd: microUsd(10_000n),
+          },
+        );
+        expect(qaPass.result.verdict).toBe('PASS');
+        expect(qaPass.result.proposal.status).toBe('EXPERIMENT');
+        expect(qaPass.result.proposal.evalCostMicroUsd).toBe('40000');
+
+        // Reusing verify-gf-pass-2 with modified datasetId/rubricHash MUST throw IDEMPOTENCY_CONFLICT
+        await expectOpcErrorCode(
+          verifyChangeCandidate(
+            bus,
+            { sandboxRunner: flakyThenPassRunner, artifactStore },
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: qaAgent.result.principalId,
+              idempotencyKey: 'verify-gf-pass-2',
+              proposalId: budgetProp.result.proposalId,
+              datasetId: 'TAMPERED_DATASET_ID',
+              evalCostMicroUsd: microUsd(10_000n),
+            },
+          ),
+          'IDEMPOTENCY_CONFLICT',
+        );
+
+        // Built-in MCP tool shadowing must fail FORBIDDEN without promoting
+        const deniesBeforeBuiltin = await countDeniedAudits(pool, seeded.companyId);
+        for (const builtinName of ['text.dedupe_lines', 'sandbox.run_script']) {
+          await expectOpcErrorCode(
+            decideChangeProposal(
+              bus,
+              { mcpGateway, sandboxRunner: dockerRunner, artifactStore },
+              {
+                companyId: seeded.companyId,
+                actorPrincipalId: releaseHuman.result.principalId,
+                idempotencyKey: `decide-shadow-${builtinName}`,
+                proposalId: budgetProp.result.proposalId,
+                decision: 'PROMOTE',
+                currentBaselineHash: baselineHash,
+                toolName: builtinName,
+                reason: 'Attempt to shadow built-in tool',
+              },
+            ),
+            'FORBIDDEN',
+          );
+        }
+        expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBeforeBuiltin + 2);
+
+        // Promote to CANARY -> live MCP tool registered
+        const canaryRes = await decideChangeProposal(
+          bus,
+          { mcpGateway, sandboxRunner: dockerRunner, artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: releaseHuman.result.principalId,
+            idempotencyKey: 'decide-canary-1',
+            proposalId: budgetProp.result.proposalId,
+            decision: 'CANARY',
+            currentBaselineHash: baselineHash,
+            reason: 'Start canary rollout',
+          },
+        );
+        expect(canaryRes.result.proposal.status).toBe('CANARY');
+        expect(canaryRes.result.registeredToolName).toBe('news.canary.tool');
+        expect(mcpGateway.hasTool('news.canary.tool')).toBe(true);
+
+        // Rejecting the CANARY proposal MUST transition capability_version to REJECTED AND unregister live MCP tool!
+        const rejectCanaryRes = await decideChangeProposal(
+          bus,
+          { mcpGateway, sandboxRunner: dockerRunner, artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: releaseHuman.result.principalId,
+            idempotencyKey: 'decide-reject-canary-1',
+            proposalId: budgetProp.result.proposalId,
+            decision: 'REJECT',
+            reason: 'Abort canary rollout',
+          },
+        );
+        expect(rejectCanaryRes.result.proposal.status).toBe('REJECTED');
+        expect(rejectCanaryRes.result.unregisteredToolName).toBe('news.canary.tool');
+        expect(mcpGateway.hasTool('news.canary.tool')).toBe(false);
+        await expectOpcErrorCode(
+          mcpGateway.callTool({
+            callId: 'call-after-canary-reject',
+            toolName: 'news.canary.tool',
+            arguments: { datasetId: 'D', items: [] },
+          }),
+          'NOT_FOUND_OR_FORBIDDEN',
+        );
+
+        // 2. Stale PASS evaluationId superseded by a newer FAIL evaluation must be rejected!
+        const staleProp = await proposeChange(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: proposer.result.principalId,
+          idempotencyKey: 'prop-stale-eval',
+          title: 'Stale eval check',
+          targetCapabilitySlug: 'news.stale.eval.v1',
+          baselineHash,
+          touchedPaths: ['tools/news_deduper/dedupe_news.py'],
+          costCapMicroUsd: microUsd(50_000n),
+        });
+        const staleRd = await runSandboxedRdTask(
+          bus,
+          { codingRuntime, artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: impl.result.principalId,
+            idempotencyKey: 'rd-stale-eval',
+            proposalId: staleProp.result.proposalId,
+            rdClientRequestKey: `rd-stale-${randomUUID()}`,
+          },
+        );
+        const firstPassQa = await verifyChangeCandidate(
+          bus,
+          { sandboxRunner: dockerRunner, artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: qaAgent.result.principalId,
+            idempotencyKey: 'verify-stale-pass-1',
+            proposalId: staleProp.result.proposalId,
+          },
+        );
+        expect(firstPassQa.result.verdict).toBe('PASS');
+        const olderPassEvalId = firstPassQa.result.evaluation.evaluationId;
+
+        // Supersede last_evaluation_id on the EVALUATING capability_version with a newer FAIL eval
+        await recordCapabilityEvaluation(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: qaHuman.result.principalId,
+          idempotencyKey: 'verify-stale-supersede-fail',
+          capabilityVersionId: staleRd.result.capability!.version.versionId,
+          datasetRef: 'HOLDOUT_NEWS_BATCH_V2',
+          datasetHash: sha256Hex('ds-v2'),
+          rubricHash: sha256Hex('rubric-v2'),
+          verdict: 'FAIL',
+        });
+
+        await expectOpcErrorCode(
+          decideChangeProposal(
+            bus,
+            { mcpGateway, sandboxRunner: dockerRunner, artifactStore },
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: releaseHuman.result.principalId,
+              idempotencyKey: 'decide-cite-older-pass',
+              proposalId: staleProp.result.proposalId,
+              decision: 'PROMOTE',
+              evaluationId: olderPassEvalId,
+              currentBaselineHash: baselineHash,
+              reason: 'Attempt to resurrect older PASS eval',
+            },
+          ),
+          'INVALID_STATE_TRANSITION',
+        );
+      });
+      expect(await listManagedContainersByPrefix(containerPrefix)).toBe('');
+    } finally {
+      await rm(tempStoreDir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it('enforces principal-level ACL and exact cross-multiplication BigInt threshold in detectRepetitionFriction', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const seeded = await bootstrapCompany(pool, {
+        companyName: 'Friction ACL Corp',
+        capMicroUsd: microUsd(10_000_000n),
+        quotaPolicy: DEFAULT_QUOTA,
+        idempotencyKey: 'boot-friction-acl-1',
+      });
+      const bus = new CommandBus(pool);
+      const embeddingProvider = new DeterministicEmbeddingProvider();
+
+      const newsOrgId = orgId(randomUUID());
+      const financeOrgId = orgId(randomUUID());
+      await pool.query(
+        `INSERT INTO opc.organization (company_id, id, parent_org_id, name)
+         VALUES ($1, $2, $4, 'News Org'), ($1, $3, $4, 'Finance Org')`,
+        [seeded.companyId, newsOrgId, financeOrgId, seeded.rootOrgId],
+      );
+
+      const newsAgent = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'p-acl-news',
+        kind: 'agent',
+        name: 'News Agent',
+        orgId: newsOrgId,
+        permissions: ['view.query'],
+      });
+      const sameOrgPeer = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'p-acl-news-peer',
+        kind: 'agent',
+        name: 'News Peer Agent',
+        orgId: newsOrgId,
+        permissions: ['view.query'],
+      });
+      const outsiderAgent = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'p-acl-outsider',
+        kind: 'agent',
+        name: 'Finance Outsider Agent',
+        orgId: financeOrgId,
+        permissions: ['view.query'],
+      });
+
+      // Seed 3 private org:news experiences with totalCost = 2999n (avg 999.66n -> below 1000n, >= 999n)
+      const privateCosts = [999n, 1_000n, 1_000n];
+      for (let i = 0; i < privateCosts.length; i += 1) {
+        await seedExecutionExperience(pool, embeddingProvider, {
+          companyId: seeded.companyId,
+          orgId: newsOrgId,
+          createdByPrincipalId: newsAgent.result.principalId,
+          scopeRef: 'org:news-private',
+          purpose: 'news_dedupe',
+          patternKey: 'private-news-pattern',
+          costMicroUsd: privateCosts[i]!,
+          durationMs: 500,
+          outcomeKind: 'SUCCESS',
+          summaryText: `Private news run ${i}`,
+        });
+      }
+
+      // Seed 3 company:shared experiences
+      for (let i = 0; i < 3; i += 1) {
+        await seedExecutionExperience(pool, embeddingProvider, {
+          companyId: seeded.companyId,
+          orgId: newsOrgId,
+          createdByPrincipalId: newsAgent.result.principalId,
+          scopeRef: 'company:shared',
+          purpose: 'shared_ops',
+          patternKey: 'shared-ops-pattern',
+          costMicroUsd: 2_000n,
+          durationMs: 300,
+          outcomeKind: 'SUCCESS',
+          summaryText: `Shared ops run ${i}`,
+        });
+      }
+
+      // 1. Exact cross-multiplication threshold check (2999n < 1000n * 3n)
+      const belowMin = await detectRepetitionFriction(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: newsAgent.result.principalId,
+        purpose: 'news_dedupe',
+        minOccurrences: 3,
+        minAvgCostMicroUsd: microUsd(1_000n),
+      });
+      expect(belowMin.result.scannedCount).toBe(3);
+      expect(belowMin.result.shouldAutomate).toBe(false);
+      expect(belowMin.result.candidates).toHaveLength(0);
+
+      const atMin = await detectRepetitionFriction(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: newsAgent.result.principalId,
+        purpose: 'news_dedupe',
+        minOccurrences: 3,
+        minAvgCostMicroUsd: microUsd(999n),
+      });
+      expect(atMin.result.shouldAutomate).toBe(true);
+      expect(atMin.result.candidates).toHaveLength(1);
+
+      // 2. Same-org peer sees org:news-private experiences
+      const peerScan = await detectRepetitionFriction(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: sameOrgPeer.result.principalId,
+        scopeRef: 'org:news-private',
+        minOccurrences: 3,
+        minAvgCostMicroUsd: microUsd(999n),
+      });
+      expect(peerScan.result.scannedCount).toBe(3);
+      expect(peerScan.result.shouldAutomate).toBe(true);
+
+      // 3. Unprivileged cross-org outsider CANNOT read org:news-private experiences, ONLY company:shared
+      const outsiderPrivateScan = await detectRepetitionFriction(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: outsiderAgent.result.principalId,
+        scopeRef: 'org:news-private',
+        minOccurrences: 3,
+        minAvgCostMicroUsd: microUsd(100n),
+      });
+      expect(outsiderPrivateScan.result.scannedCount).toBe(0);
+      expect(outsiderPrivateScan.result.shouldAutomate).toBe(false);
+
+      const outsiderSharedScan = await detectRepetitionFriction(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: outsiderAgent.result.principalId,
+        minOccurrences: 3,
+        minAvgCostMicroUsd: microUsd(100n),
+      });
+      expect(outsiderSharedScan.result.scannedCount).toBe(3);
+      expect(outsiderSharedScan.result.candidates.map((c) => c.patternKey)).toEqual([
+        'shared-ops-pattern',
+      ]);
+
+      // 4. Explicit active memory.read grant enables outsider to scan org:news-private
+      await grantPermission(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'grant-outsider-mem-read',
+        targetPrincipalId: outsiderAgent.result.principalId,
+        permission: 'memory.read',
+        scopeRef: 'org:news-private',
+        purpose: 'news_dedupe',
+      });
+      const outsiderGrantedScan = await detectRepetitionFriction(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: outsiderAgent.result.principalId,
+        scopeRef: 'org:news-private',
+        minOccurrences: 3,
+        minAvgCostMicroUsd: microUsd(999n),
+      });
+      expect(outsiderGrantedScan.result.scannedCount).toBe(3);
+      expect(outsiderGrantedScan.result.shouldAutomate).toBe(true);
+    });
+  }, 30_000);
 });

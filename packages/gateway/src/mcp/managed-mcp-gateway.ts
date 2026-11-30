@@ -281,8 +281,11 @@ export class ManagedMcpGateway implements McpGatewayPort {
    * Registers a typed tool with Zod input validation and risk classification.
    */
   registerTool<TInput>(tool: ManagedMcpToolDefinition<TInput>): this {
-    if (tool.name.trim().length === 0) {
-      throw new OpcError('VALIDATION_ERROR', 'MCP tool name must be non-empty');
+    if (tool.name.trim().length === 0 || tool.name !== tool.name.trim()) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'MCP tool name must be non-empty without leading or trailing whitespace',
+      );
     }
     if (this.#tools.has(tool.name)) {
       throw new OpcError('VALIDATION_ERROR', `MCP tool "${tool.name}" is already registered`, {
@@ -318,8 +321,11 @@ export class ManagedMcpGateway implements McpGatewayPort {
   }
 
   #buildRegisteredTool<TInput>(tool: ManagedMcpToolDefinition<TInput>): InternalRegisteredTool {
-    if (tool.name.trim().length === 0) {
-      throw new OpcError('VALIDATION_ERROR', 'MCP tool name must be non-empty');
+    if (tool.name.trim().length === 0 || tool.name !== tool.name.trim()) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'MCP tool name must be non-empty without leading or trailing whitespace',
+      );
     }
     if (
       tool.timeoutMs !== undefined &&

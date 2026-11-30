@@ -16,6 +16,11 @@ import { throwIfAborted } from '../testing/abort.js';
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const PROTOTYPE_POLLUTION_KEYS: ReadonlySet<string> = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+]);
 
 const BLOCKED_EXACT_ENV_KEYS = new Set([
   'DATABASE_URL',
@@ -37,15 +42,35 @@ const BLOCKED_EXACT_ENV_KEYS = new Set([
   'GOOGLE_API_KEY',
   'GOOGLE_APPLICATION_CREDENTIALS',
   'DOCKER_AUTH_CONFIG',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'NO_PROXY',
+  'FTP_PROXY',
 ]);
 
-const BLOCKED_PREFIXES = ['OPENAI_', 'ANTHROPIC_', 'GEMINI_', 'AWS_'] as const;
+const BLOCKED_PREFIXES = [
+  'OPENAI_',
+  'ANTHROPIC_',
+  'GEMINI_',
+  'AWS_',
+  'PG',
+  'SSH_',
+  'BEARER',
+  'AUTH_',
+  'SESSION_',
+  'OAUTH_',
+  'GCP_',
+  'AZURE_',
+] as const;
 
 const BLOCKED_SEGMENT_PATTERN =
   /(?:^|_)(?:SECRET|SECRETS|TOKEN|API_KEY|APIKEY|ACCESS_KEY|SECRET_KEY|PRIVATE_KEY|PASSWORD|PASSWD|CREDENTIAL|CREDENTIALS|AUTH_KEY|SIGNING_KEY|ENCRYPTION_KEY|DSN|CONNECTION_STRING|COOKIE|JWT)(?:_|$)/;
 
 const BLOCKED_SUFFIX_PATTERN =
-  /(?:SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY|API_KEY|DSN)$/;
+  /(?:SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY|API_KEY|DSN|_AUTH|_KEY|_CERT)$/;
+
+const BLOCKED_SUBSTRING_PATTERN = /(?:PEM|PASSPHRASE|HMAC|COOKIE)/;
 
 const BLOCKED_OPC_SECRET_PATTERN = /^OPC_.*(?:TOKEN|SECRET|KEY|PASSWORD|CREDENTIAL|DSN)/;
 
@@ -279,7 +304,46 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
+function isPrototypePollutionKey(key: string): boolean {
+  return PROTOTYPE_POLLUTION_KEYS.has(key) || PROTOTYPE_POLLUTION_KEYS.has(key.toLowerCase());
+}
+
+function inspectPlainKeyValues(
+  obj: unknown,
+  label: 'env' | 'metadata',
+): readonly (readonly [string, unknown])[] {
+  if (obj === undefined) {
+    return [];
+  }
+  if (typeof obj !== 'object' || obj === null || Array.isArray(obj)) {
+    throw new OpcError('VALIDATION_ERROR', `Coding sandbox ${label} must be a plain key-value object`);
+  }
+  const proto: unknown = Object.getPrototypeOf(obj);
+  if (proto !== Object.prototype && proto !== null) {
+    throw new OpcError('FORBIDDEN', `Coding sandbox ${label} has a disallowed object prototype`);
+  }
+  if (Object.getOwnPropertySymbols(obj).length > 0) {
+    throw new OpcError('FORBIDDEN', `Coding sandbox ${label} must not contain symbol keys`);
+  }
+  const record = obj as Record<string, unknown>;
+  const entries: (readonly [string, unknown])[] = [];
+  for (const key of Object.getOwnPropertyNames(record)) {
+    if (isPrototypePollutionKey(key)) {
+      throw new OpcError(
+        'FORBIDDEN',
+        `Refusing prototype-polluting key in coding sandbox ${label}: ${key}`,
+        { key },
+      );
+    }
+    entries.push([key, record[key]]);
+  }
+  return entries;
+}
+
 function isBlockedSecretEnvKey(key: string): boolean {
+  if (isPrototypePollutionKey(key)) {
+    return true;
+  }
   const upper = key.toUpperCase();
   if (BLOCKED_EXACT_ENV_KEYS.has(upper)) {
     return true;
@@ -292,6 +356,7 @@ function isBlockedSecretEnvKey(key: string): boolean {
   if (
     BLOCKED_SEGMENT_PATTERN.test(upper) ||
     BLOCKED_SUFFIX_PATTERN.test(upper) ||
+    BLOCKED_SUBSTRING_PATTERN.test(upper) ||
     BLOCKED_OPC_SECRET_PATTERN.test(upper)
   ) {
     return true;
@@ -307,17 +372,11 @@ export function assertSafeCodingEnv(
   env: Readonly<Record<string, string>> | undefined,
   allowedEnvKeys?: readonly string[],
 ): Readonly<Record<string, string>> {
-  if (env === undefined) {
-    return {};
-  }
-  if (!isPlainRecord(env)) {
-    throw new OpcError('VALIDATION_ERROR', 'Coding sandbox env must be a plain key-value object');
-  }
-
+  const entries = inspectPlainKeyValues(env, 'env');
   const allowedSet = allowedEnvKeys !== undefined ? new Set(allowedEnvKeys) : null;
   const sanitized: Record<string, string> = {};
 
-  for (const [key, value] of Object.entries(env)) {
+  for (const [key, value] of entries) {
     if (isBlockedSecretEnvKey(key)) {
       throw new OpcError(
         'FORBIDDEN',
@@ -354,6 +413,48 @@ export function assertSafeCodingEnv(
 }
 
 /**
+ * Validates coding sandbox `req.metadata` keys fail-closed against secret-key and prototype
+ * injection BEFORE serializing `/input/task.json` (`RCX-02`). Permits `client_request_key` as
+ * the protocol idempotency metadata key while blocking secret patterns on all other keys.
+ */
+export function assertSafeCodingMetadata(
+  metadata: Readonly<Record<string, string>> | undefined,
+): Readonly<Record<string, string>> {
+  const entries = inspectPlainKeyValues(metadata, 'metadata');
+  const sanitized: Record<string, string> = {};
+
+  for (const [key, value] of entries) {
+    if (key !== 'client_request_key' && isBlockedSecretEnvKey(key)) {
+      throw new OpcError(
+        'FORBIDDEN',
+        `Refusing secret-like metadata key in coding sandbox: ${key}`,
+        { key },
+      );
+    }
+    if (key.length === 0 || key !== key.trim() || /[\0\r\n]/.test(key)) {
+      throw new OpcError('VALIDATION_ERROR', `Invalid coding sandbox metadata key: ${key}`, {
+        key,
+      });
+    }
+    if (typeof value !== 'string' || /\0/.test(value)) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `Invalid coding sandbox metadata value for key: ${key}`,
+        { key },
+      );
+    }
+    Object.defineProperty(sanitized, key, {
+      value,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  }
+
+  return sanitized;
+}
+
+/**
  * Builds a deterministic offline `SandboxedCodingTaskRequest` that generates
  * `tools/news_deduper/dedupe_news.py`, runs self-tests, and writes `patch.diff` and `receipt.json`.
  */
@@ -362,6 +463,8 @@ export function createNewsDeduperCodingTaskInput(
 ): SandboxedCodingTaskRequest {
   const taskId = overrides.taskId ?? `news-deduper-${randomUUID().slice(0, 8)}`;
   const clientRequestKey = overrides.clientRequestKey ?? taskId;
+  const validatedOverrideMetadata =
+    overrides.metadata !== undefined ? assertSafeCodingMetadata(overrides.metadata) : undefined;
   return {
     taskId,
     workspacePath: overrides.workspacePath ?? '/workspace',
@@ -381,7 +484,7 @@ export function createNewsDeduperCodingTaskInput(
     ],
     metadata: {
       client_request_key: clientRequestKey,
-      ...(overrides.metadata ?? {}),
+      ...(validatedOverrideMetadata ?? {}),
     },
     ...(overrides.timeoutMs !== undefined ? { timeoutMs: overrides.timeoutMs } : {}),
     ...(overrides.checkpointId !== undefined ? { checkpointId: overrides.checkpointId } : {}),
@@ -560,9 +663,10 @@ export class SandboxedCodingRuntimeAdapter implements CodingRuntimePort {
       );
     }
 
-    // Re-validate defaultEnv & req.env fail-closed against host/secret env injection
+    // Re-validate defaultEnv, req.env, and req.metadata fail-closed against host/secret injection
     const safeDefaultEnv = assertSafeCodingEnv(this.#defaultEnv, this.#allowedEnvKeys);
     const safeReqEnv = assertSafeCodingEnv(req.env, this.#allowedEnvKeys);
+    const safeMetadata = assertSafeCodingMetadata(req.metadata);
     const mergedEnv: Record<string, string> = { ...safeDefaultEnv, ...safeReqEnv };
 
     if (typeof req.taskId !== 'string' || req.taskId.trim().length === 0) {
@@ -577,7 +681,7 @@ export class SandboxedCodingRuntimeAdapter implements CodingRuntimePort {
 
     const extReq = req as SandboxedCodingTaskRequest;
     const rawClientRequestKey =
-      extReq.clientRequestKey ?? req.metadata?.['client_request_key'] ?? req.taskId;
+      extReq.clientRequestKey ?? safeMetadata['client_request_key'] ?? req.taskId;
     if (typeof rawClientRequestKey !== 'string' || rawClientRequestKey.trim().length === 0) {
       throw new OpcError('VALIDATION_ERROR', 'clientRequestKey must be a non-empty string');
     }
@@ -611,7 +715,7 @@ export class SandboxedCodingRuntimeAdapter implements CodingRuntimePort {
           workspacePath: req.workspacePath,
           prompt: req.prompt,
           checkpointId: req.checkpointId ?? null,
-          metadata: req.metadata ?? {},
+          metadata: safeMetadata,
         },
         null,
         2,
@@ -810,6 +914,16 @@ export interface PromotedSandboxedMcpToolOptions {
 export function createPromotedSandboxedMcpTool(
   options: PromotedSandboxedMcpToolOptions,
 ): ManagedMcpToolDefinition<PromotedSandboxedToolInput> {
+  if (
+    typeof options.toolName !== 'string' ||
+    options.toolName.trim().length === 0 ||
+    options.toolName !== options.toolName.trim()
+  ) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      'Promoted MCP toolName must be non-empty without leading or trailing whitespace',
+    );
+  }
   const timeoutMs = options.timeoutMs ?? 15_000;
   return {
     name: options.toolName,
@@ -849,10 +963,17 @@ export function createPromotedSandboxedMcpTool(
         command: ['python3', '/input/script.py', '/input/input.json', '/output/output.json'],
       });
 
-      if (sandboxResult.timedOut) {
+      if (sandboxResult.timedOut || sandboxResult.exitCode === null) {
         throw new OpcError(
           'UNKNOWN_EXTERNAL_EFFECT',
-          `Promoted MCP tool "${options.toolName}" timed out inside sandbox`,
+          sandboxResult.timedOut
+            ? `Promoted MCP tool "${options.toolName}" timed out inside sandbox`
+            : `Promoted MCP tool "${options.toolName}" exited without status code inside sandbox`,
+          {
+            toolName: options.toolName,
+            timedOut: sandboxResult.timedOut,
+            exitCode: sandboxResult.exitCode,
+          },
         );
       }
       if (sandboxResult.exitCode !== 0) {

@@ -26,8 +26,10 @@ import {
   parseTimestampColumn,
   serializeJsonObject,
   type CommandExecutionResult,
+  type CommandHandlerOutput,
   type CommandOutboxEventInput,
   type DeniedAuditEntry,
+  type LockedCommandTx,
   type PartialAuthContextOverrides,
   type TrustedActorSnapshot,
 } from '@opc/kernel';
@@ -1306,6 +1308,90 @@ async function lockCapabilityAggregateSetInTx(
   };
 }
 
+async function lockCapabilityTargetGraphInTx(
+  client: PoolClient,
+  targetCompanyId: CompanyId,
+  versionId: string,
+  options: {
+    readonly expectedCapId?: CapabilityId | null;
+    readonly includeDependencies: boolean;
+  },
+): Promise<{
+  readonly capId: CapabilityId;
+  readonly identityRow: RawCapabilityIdentityRow;
+  readonly headRow: RawCapabilityHeadRow;
+  readonly versionRow: RawCapabilityVersionRow;
+  readonly lockedHeads: ReadonlyMap<CapabilityId, RawCapabilityHeadRow>;
+  readonly closure: TransitiveClosureResult;
+}> {
+  const prelimRes = await client.query<{
+    readonly capability_id: string;
+    readonly dependencies_json: unknown;
+  }>(
+    `SELECT capability_id, dependencies_json
+     FROM opc.capability_version
+     WHERE company_id = $1 AND id = $2`,
+    [targetCompanyId, versionId],
+  );
+  const prelim = prelimRes.rows[0];
+  if (prelim === undefined) {
+    throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Capability version not found or access denied');
+  }
+
+  const capId = capabilityId(prelim.capability_id);
+  const expectedCapId = options.expectedCapId ?? null;
+  if (expectedCapId !== null && expectedCapId !== capId) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      'capabilityVersionId does not belong to specified capabilityId',
+      { capabilityId: expectedCapId, actualCapabilityId: capId, capabilityVersionId: versionId },
+    );
+  }
+
+  const directDepIds = options.includeDependencies
+    ? parseJsonStringArray(prelim.dependencies_json).map((d) => capabilityId(d))
+    : [];
+  const closure: TransitiveClosureResult = options.includeDependencies
+    ? await collectTransitiveDependencyClosureInTx(client, {
+        companyId: targetCompanyId,
+        rootCapabilityId: capId,
+        rootVersionId: versionId,
+        initialDependencies: directDepIds,
+      })
+    : {
+        dependencyCapabilityIds: [],
+        dependencyVersionIds: [],
+        lineageRefs: [],
+      };
+
+  const locked = await lockCapabilityAggregateSetInTx(client, targetCompanyId, [
+    capId,
+    ...closure.dependencyCapabilityIds,
+  ]);
+  const identityRow = locked.identities.get(capId);
+  const headRow = locked.heads.get(capId);
+  if (identityRow === undefined || headRow === undefined) {
+    throw new OpcError(
+      'NOT_FOUND_OR_FORBIDDEN',
+      'Capability identity or head not found or access denied',
+    );
+  }
+
+  const versionRow = await loadCapabilityVersionByIdInTx(client, targetCompanyId, versionId, true);
+  if (versionRow === null) {
+    throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Capability version not found or access denied');
+  }
+
+  return {
+    capId,
+    identityRow,
+    headRow,
+    versionRow,
+    lockedHeads: locked.heads,
+    closure,
+  };
+}
+
 async function loadLatestProfileMetricForVersionInTx(
   client: PoolClient,
   targetCompanyId: CompanyId,
@@ -1991,23 +2077,81 @@ async function updateCapabilityVersionStatusInTx(
   return row;
 }
 
+export interface LockedCapabilityTarget {
+  readonly capability: CapabilityIdentityView;
+  readonly head: CapabilityHeadView;
+  readonly version: CapabilityVersionView;
+}
+
 /**
- * Registers a new capability identity (if `slug` does not yet exist) and appends a new
- * `DRAFT` `opc.capability_version` (`RouteOrgRequest`).
- *
- * Enforces:
- * - Frozen 8 `CAPABILITY_KINDS`
- * - Non-executable `Knowledge` and `Strategy`
- * - Strict `Skill` / `ExecutionPackage` local scope tightening against `upperScopeCeiling`
- *   (recording durable `DENY` audit on widening)
- * - Owner / privileged publisher protection against peer-agent slug hijacking
- * - Acyclic `USES` (`dependencies`) and `DERIVED_FROM` (`sourceMemoryRefs`) lineage edges
- * - `validateCapabilityComposition` on workflow/tool DAGs
+ * Locks a target `capability_version`, its owning `capability_identity` & `capability_head`
+ * (plus transitive dependencies when `includeDependencies = true`) in canonical lock order
+ * (`capability_identity` -> `capability_head` -> `capability_version`) for atomic composition
+ * inside governance commands.
  */
-export async function registerCapabilityVersion(
-  bus: CommandBus,
-  input: RegisterCapabilityVersionInput,
-): Promise<CommandExecutionResult<RegisterCapabilityVersionResult>> {
+export async function lockCapabilityVersionForDecisionInTx(
+  tx: LockedCommandTx,
+  capabilityVersionId: string,
+  includeDependencies = true,
+): Promise<LockedCapabilityTarget> {
+  const versionId = assertUuidString(capabilityVersionId, 'capabilityVersionId');
+  const graph = await lockCapabilityTargetGraphInTx(tx.client, tx.companyId, versionId, {
+    includeDependencies,
+  });
+  return {
+    capability: mapCapabilityIdentityRow(graph.identityRow),
+    head: mapCapabilityHeadRow(graph.headRow),
+    version: mapCapabilityVersionRow(graph.versionRow),
+  };
+}
+
+export type RegisterCapabilityVersionTxInput = Omit<
+  RegisterCapabilityVersionInput,
+  'companyId' | 'actorPrincipalId' | 'idempotencyKey'
+>;
+
+export type RecordCapabilityEvaluationTxInput = Omit<
+  RecordCapabilityEvaluationInput,
+  'companyId' | 'actorPrincipalId' | 'idempotencyKey'
+>;
+
+export type TransitionCapabilityVersionTxInput = Omit<
+  TransitionCapabilityVersionInput,
+  'companyId' | 'actorPrincipalId' | 'idempotencyKey'
+>;
+
+export type PublishCapabilityTxInput = Omit<
+  PublishCapabilityInput,
+  'companyId' | 'actorPrincipalId' | 'idempotencyKey'
+>;
+
+export type QuarantineOrRevokeCapabilityTxInput = Omit<
+  QuarantineOrRevokeCapabilityInput,
+  'companyId' | 'actorPrincipalId' | 'idempotencyKey' | 'onDisabled'
+>;
+
+interface PreparedRegisterCapabilityInput {
+  readonly slug: string;
+  readonly kind: CapabilityKind;
+  readonly requestedOrgId: OrgId | null | undefined;
+  readonly description: string;
+  readonly contentHash: string;
+  readonly artifactRef: string | null;
+  readonly worstCaseCostMicroUsd: MicroUsd;
+  readonly normalizedSpec: Record<string, unknown>;
+  readonly compositionBudgetCeilingMicroUsd: MicroUsd | undefined;
+  readonly normalizedLocalCeiling: NormalizedScopeCeiling | undefined;
+  readonly normalizedUpperCeiling: NormalizedScopeCeiling | undefined;
+  readonly dependencies: readonly CapabilityId[];
+  readonly sourceMemoryRefs: readonly string[];
+  readonly sourceMemoryCheckIds: readonly string[];
+  readonly sourceCapabilityCheckIds: readonly string[];
+  readonly sourceCapabilityVersionCheckIds: readonly string[];
+}
+
+function prepareRegisterCapabilityInput(
+  input: RegisterCapabilityVersionTxInput,
+): PreparedRegisterCapabilityInput {
   const slug = assertValidSlug(input.slug);
   const kind = assertValidEnum<CapabilityKind>(input.kind, CAPABILITY_KIND_SET, 'kind');
   const requestedOrgId =
@@ -2080,6 +2224,494 @@ export async function registerCapabilityVersion(
     }
   }
 
+  return {
+    slug,
+    kind,
+    requestedOrgId,
+    description,
+    contentHash,
+    artifactRef,
+    worstCaseCostMicroUsd,
+    normalizedSpec,
+    compositionBudgetCeilingMicroUsd,
+    normalizedLocalCeiling,
+    normalizedUpperCeiling,
+    dependencies,
+    sourceMemoryRefs,
+    sourceMemoryCheckIds,
+    sourceCapabilityCheckIds,
+    sourceCapabilityVersionCheckIds,
+  };
+}
+
+async function executeRegisterCapabilityVersionInTx(
+  tx: LockedCommandTx,
+  prepared: PreparedRegisterCapabilityInput,
+  setDeniedAudit?: (entry: DeniedAuditEntry) => void,
+): Promise<CommandHandlerOutput<RegisterCapabilityVersionResult>> {
+  const {
+    slug,
+    kind,
+    requestedOrgId,
+    description,
+    contentHash,
+    artifactRef,
+    worstCaseCostMicroUsd,
+    normalizedSpec,
+    compositionBudgetCeilingMicroUsd,
+    normalizedLocalCeiling,
+    normalizedUpperCeiling,
+    dependencies,
+    sourceMemoryRefs,
+    sourceMemoryCheckIds,
+    sourceCapabilityCheckIds,
+    sourceCapabilityVersionCheckIds,
+  } = prepared;
+
+  // 1. Enforce Skill / ExecutionPackage local scope tightening & cost ceiling inside authorized tx
+  const scopeResult = enforceScopeTightening(normalizedLocalCeiling, normalizedUpperCeiling, {
+    worstCaseCostMicroUsd,
+    ...(compositionBudgetCeilingMicroUsd !== undefined
+      ? { compositionBudgetCeilingMicroUsd }
+      : {}),
+  });
+  if (!scopeResult.ok) {
+    setDeniedAudit?.({
+      companyId: tx.companyId,
+      principalId: tx.actor.principalId,
+      operation: 'RouteOrgRequest',
+      targetType: 'capability',
+      targetId: slug,
+      reason: scopeResult.reason,
+      metadata: {
+        action: 'register_capability_version',
+        slug,
+        kind,
+        violations: scopeResult.violations,
+      },
+    });
+    throw new OpcError('FORBIDDEN', scopeResult.reason, {
+      slug,
+      violations: scopeResult.violations,
+    });
+  }
+
+  if (requestedOrgId !== undefined && requestedOrgId !== null) {
+    const orgRes = await tx.client.query<{ readonly id: string }>(
+      'SELECT id FROM opc.organization WHERE company_id = $1 AND id = $2',
+      [tx.companyId, requestedOrgId],
+    );
+    if (orgRes.rows[0] === undefined) {
+      throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Organization not found or access denied');
+    }
+  }
+
+  const existingIdentityRes = await tx.client.query<RawCapabilityIdentityRow>(
+    `SELECT company_id, id, slug, kind, owner_org_id, owner_principal_id, description, created_at
+     FROM opc.capability_identity
+     WHERE company_id = $1 AND slug = $2
+     FOR UPDATE`,
+    [tx.companyId, slug],
+  );
+  const existingIdentity = existingIdentityRes.rows[0];
+
+  let identityRow: RawCapabilityIdentityRow;
+  let headRow: RawCapabilityHeadRow;
+  let createdNewIdentity = false;
+  let nextVersion = 1;
+
+  if (existingIdentity === undefined) {
+    const resolvedOrgId = requestedOrgId === undefined ? tx.actor.orgId : requestedOrgId;
+    if (requestedOrgId !== undefined && resolvedOrgId !== tx.actor.orgId) {
+      const privileged = await isPrivilegedCapabilityWriterInTx(
+        tx.client,
+        tx.companyId,
+        tx.actor,
+      );
+      if (!privileged) {
+        throw new OpcError(
+          'FORBIDDEN',
+          'Only privileged non-agent actors can register a capability under a different organization',
+          { requestedOrgId, actorOrgId: tx.actor.orgId },
+        );
+      }
+    }
+
+    const newCapId = capabilityId(randomUUID());
+    const insertedIdentityRes = await tx.client.query<RawCapabilityIdentityRow>(
+      `INSERT INTO opc.capability_identity (
+         company_id, id, slug, kind, owner_org_id, owner_principal_id, description
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+       RETURNING company_id, id, slug, kind, owner_org_id, owner_principal_id, description, created_at`,
+      [
+        tx.companyId,
+        newCapId,
+        slug,
+        kind,
+        resolvedOrgId,
+        tx.actor.principalId,
+        description,
+      ],
+    );
+    identityRow = insertedIdentityRes.rows[0]!;
+
+    const insertedHeadRes = await tx.client.query<RawCapabilityHeadRow>(
+      `INSERT INTO opc.capability_head (
+         company_id, capability_id, active_version_id, active_version, enabled, quarantined, head_cas_version
+       ) VALUES ($1, $2, NULL, NULL, false, false, 1)
+       RETURNING company_id, capability_id, active_version_id, active_version, enabled, quarantined, head_cas_version, updated_at`,
+      [tx.companyId, newCapId],
+    );
+    headRow = insertedHeadRes.rows[0]!;
+    createdNewIdentity = true;
+  } else {
+    const isOwner = existingIdentity.owner_principal_id === tx.actor.principalId;
+    if (!isOwner) {
+      const privileged = await isPrivilegedCapabilityWriterInTx(
+        tx.client,
+        tx.companyId,
+        tx.actor,
+      );
+      if (!privileged) {
+        const reason = `Only the capability owner or a privileged non-agent publisher can register a new version for slug '${slug}'`;
+        setDeniedAudit?.({
+          companyId: tx.companyId,
+          principalId: tx.actor.principalId,
+          operation: 'RouteOrgRequest',
+          targetType: 'capability',
+          targetId: existingIdentity.id,
+          reason,
+          metadata: {
+            action: 'register_capability_version',
+            slug,
+            ownerPrincipalId: existingIdentity.owner_principal_id,
+          },
+        });
+        throw new OpcError('FORBIDDEN', reason, {
+          capabilityId: existingIdentity.id,
+          slug,
+        });
+      }
+    }
+
+    if (existingIdentity.kind !== kind) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `Cannot change immutable capability kind for slug '${slug}' (${existingIdentity.kind} !== ${kind})`,
+        { slug, existingKind: existingIdentity.kind, requestedKind: kind },
+      );
+    }
+
+    if (
+      requestedOrgId !== undefined &&
+      (requestedOrgId ?? null) !== existingIdentity.owner_org_id
+    ) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'Cannot modify immutable ownerOrgId of existing capability identity',
+        { capabilityId: existingIdentity.id, slug },
+      );
+    }
+
+    const existingHead = await loadCapabilityHeadByIdInTx(
+      tx.client,
+      tx.companyId,
+      capabilityId(existingIdentity.id),
+      true,
+    );
+    if (existingHead === null) {
+      const insertedHeadRes = await tx.client.query<RawCapabilityHeadRow>(
+        `INSERT INTO opc.capability_head (
+           company_id, capability_id, active_version_id, active_version, enabled, quarantined, head_cas_version
+         ) VALUES ($1, $2, NULL, NULL, false, false, 1)
+         RETURNING company_id, capability_id, active_version_id, active_version, enabled, quarantined, head_cas_version, updated_at`,
+        [tx.companyId, existingIdentity.id],
+      );
+      headRow = insertedHeadRes.rows[0]!;
+    } else {
+      headRow = existingHead;
+    }
+
+    const maxVerRes = await tx.client.query<{ readonly max_version: string | number }>(
+      `SELECT COALESCE(MAX(version), 0) AS max_version
+       FROM opc.capability_version
+       WHERE company_id = $1 AND capability_id = $2`,
+      [tx.companyId, existingIdentity.id],
+    );
+    const maxVersion = parseSafeIntColumn(
+      maxVerRes.rows[0]?.max_version ?? 0,
+      'capability_version.max_version',
+    );
+    nextVersion = maxVersion + 1;
+    identityRow = existingIdentity;
+  }
+
+  const targetCapabilityId = capabilityId(identityRow.id);
+
+  // 2. Validate dependencies exist in same company & not self-referential
+  if (dependencies.length > 0) {
+    for (const depId of dependencies) {
+      if (depId === targetCapabilityId) {
+        throw new OpcError('VALIDATION_ERROR', 'Capability cannot depend on itself', {
+          capabilityId: targetCapabilityId,
+        });
+      }
+    }
+    const depRes = await tx.client.query<{ readonly id: string }>(
+      `SELECT id
+       FROM opc.capability_identity
+       WHERE company_id = $1 AND id = ANY($2::uuid[])`,
+      [tx.companyId, dependencies],
+    );
+    const foundDeps = new Set(depRes.rows.map((r) => r.id));
+    for (const depId of dependencies) {
+      if (!foundDeps.has(depId)) {
+        throw new OpcError(
+          'NOT_FOUND_OR_FORBIDDEN',
+          `Dependency capability ${depId} not found or access denied`,
+          { dependencyCapabilityId: depId },
+        );
+      }
+    }
+  }
+
+  // 3. Validate sourceMemoryRefs exist (for memory/capability refs) and are not revoked
+  if (sourceMemoryCheckIds.length > 0) {
+    const memRes = await tx.client.query<{ readonly id: string }>(
+      `SELECT id
+       FROM opc.memory_identity
+       WHERE company_id = $1 AND id = ANY($2::uuid[])`,
+      [tx.companyId, sourceMemoryCheckIds],
+    );
+    const foundMems = new Set(memRes.rows.map((r) => r.id));
+    for (const memId of sourceMemoryCheckIds) {
+      if (!foundMems.has(memId)) {
+        throw new OpcError(
+          'NOT_FOUND_OR_FORBIDDEN',
+          `Source memory ${memId} not found or access denied`,
+          { memoryId: memId },
+        );
+      }
+    }
+  }
+  if (sourceCapabilityCheckIds.length > 0) {
+    const capCheckRes = await tx.client.query<{ readonly id: string }>(
+      `SELECT id
+       FROM opc.capability_identity
+       WHERE company_id = $1 AND id = ANY($2::uuid[])`,
+      [tx.companyId, sourceCapabilityCheckIds],
+    );
+    const foundCaps = new Set(capCheckRes.rows.map((r) => r.id));
+    for (const cId of sourceCapabilityCheckIds) {
+      if (!foundCaps.has(cId)) {
+        throw new OpcError(
+          'NOT_FOUND_OR_FORBIDDEN',
+          `Source capability ${cId} not found or access denied`,
+          { capabilityId: cId },
+        );
+      }
+    }
+  }
+  if (sourceCapabilityVersionCheckIds.length > 0) {
+    const verCheckRes = await tx.client.query<{ readonly id: string }>(
+      `SELECT id
+       FROM opc.capability_version
+       WHERE company_id = $1 AND id = ANY($2::uuid[])`,
+      [tx.companyId, sourceCapabilityVersionCheckIds],
+    );
+    const foundVers = new Set(verCheckRes.rows.map((r) => r.id));
+    for (const vId of sourceCapabilityVersionCheckIds) {
+      if (!foundVers.has(vId)) {
+        throw new OpcError(
+          'NOT_FOUND_OR_FORBIDDEN',
+          `Source capability version ${vId} not found or access denied`,
+          { capabilityVersionId: vId },
+        );
+      }
+    }
+  }
+  for (const ref of sourceMemoryRefs) {
+    if (await isRefRevokedInTx(tx.client, tx.companyId, ref)) {
+      throw new OpcError(
+        'FORBIDDEN',
+        `Cannot register capability derived from revoked source ${ref}`,
+        { sourceRef: ref },
+      );
+    }
+  }
+
+  // 4. Insert DRAFT capability_version
+  const newVersionId = randomUUID();
+  const insertedVersionRes = await tx.client.query<RawCapabilityVersionRow>(
+    `INSERT INTO opc.capability_version (
+       company_id, id, capability_id, version, kind, status, producer_principal_id,
+       content_hash, artifact_ref, spec_json, scope_ceiling_json, dependencies_json,
+       worst_case_cost_micro_usd
+     ) VALUES ($1, $2, $3, $4, $5, 'DRAFT', $6, $7, $8, $9::jsonb, $10::jsonb, $11::jsonb, $12)
+     RETURNING company_id, id, capability_id, version, kind, status, producer_principal_id,
+               content_hash, artifact_ref, spec_json, scope_ceiling_json, dependencies_json,
+               worst_case_cost_micro_usd, last_evaluation_id, last_quarantined_eval_id,
+               quarantined_at, quarantined_at_seq, created_at, updated_at`,
+    [
+      tx.companyId,
+      newVersionId,
+      targetCapabilityId,
+      nextVersion,
+      kind,
+      tx.actor.principalId,
+      contentHash,
+      artifactRef,
+      serializeJsonObject(normalizedSpec, 'spec'),
+      serializeJsonObject(scopeResult.effective, 'scopeCeiling'),
+      JSON.stringify(dependencies),
+      worstCaseCostMicroUsd.toString(),
+    ],
+  );
+  const versionRow = insertedVersionRes.rows[0]!;
+
+  // 5. Validate acyclicity & persist USES and DERIVED_FROM lineage edges
+  const sourceCapabilityRef = `capability:${targetCapabilityId}`;
+  const desiredEdges: { readonly targetRef: string; readonly relation: LineageRelation }[] = [
+    ...dependencies.map((depId) => ({
+      targetRef: `capability:${depId}`,
+      relation: 'USES' as const,
+    })),
+    ...sourceMemoryRefs.map((ref) => ({
+      targetRef: ref,
+      relation: 'DERIVED_FROM' as const,
+    })),
+  ];
+
+  const createdLineageEdges: CapabilityLineageEdgeView[] = [];
+  if (desiredEdges.length > 0) {
+    const existingEdgesRes = await tx.client.query<{
+      readonly source_ref: string;
+      readonly target_ref: string;
+      readonly relation: LineageRelation;
+    }>(
+      `SELECT source_ref, target_ref, relation
+       FROM opc.asset_lineage_edge
+       WHERE company_id = $1`,
+      [tx.companyId],
+    );
+
+    const existingEdgeKeys = new Set(
+      existingEdgesRes.rows.map((e) => `${e.source_ref}\0${e.target_ref}\0${e.relation}`),
+    );
+    const pendingEdges: { readonly targetRef: string; readonly relation: LineageRelation }[] = [];
+    for (const desired of desiredEdges) {
+      if (desired.targetRef === sourceCapabilityRef) {
+        throw new OpcError('VALIDATION_ERROR', 'Self-referential lineage edge is forbidden');
+      }
+      const key = `${sourceCapabilityRef}\0${desired.targetRef}\0${desired.relation}`;
+      if (!existingEdgeKeys.has(key)) {
+        existingEdgeKeys.add(key);
+        pendingEdges.push(desired);
+      }
+    }
+
+    if (pendingEdges.length > 0) {
+      const allCandidateEdges: LineageEdgeSnapshot[] = [
+        ...existingEdgesRes.rows.map((e) => ({
+          sourceRef: e.source_ref,
+          targetRef: e.target_ref,
+          relation: e.relation,
+        })),
+        ...pendingEdges.map((p) => ({
+          sourceRef: sourceCapabilityRef,
+          targetRef: p.targetRef,
+          relation: p.relation,
+        })),
+      ];
+      validateLineageTraversal(allCandidateEdges, sourceCapabilityRef);
+
+      for (const edge of pendingEdges) {
+        const insertedEdgeRes = await tx.client.query<RawLineageEdgeRow>(
+          `INSERT INTO opc.asset_lineage_edge (
+             company_id, id, source_ref, target_ref, relation, created_by_principal_id, metadata_json
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
+           RETURNING company_id, id, source_ref, target_ref, relation, created_by_principal_id, metadata_json, created_at`,
+          [
+            tx.companyId,
+            randomUUID(),
+            sourceCapabilityRef,
+            edge.targetRef,
+            edge.relation,
+            tx.actor.principalId,
+            JSON.stringify({ capabilityVersionId: newVersionId, version: nextVersion }),
+          ],
+        );
+        createdLineageEdges.push(mapLineageEdgeRow(insertedEdgeRes.rows[0]!));
+      }
+    }
+  }
+
+  const capabilityView = mapCapabilityIdentityRow(identityRow);
+  const versionView = mapCapabilityVersionRow(versionRow);
+  const headView = mapCapabilityHeadRow(headRow);
+
+  return {
+    result: {
+      capability: capabilityView,
+      version: versionView,
+      head: headView,
+      lineageEdges: createdLineageEdges,
+      createdNewIdentity,
+    },
+    targetType: 'capability_version',
+    targetId: versionView.versionId,
+    auditSummary: `Registered capability ${slug} v${nextVersion} (${kind})`,
+    events: [
+      {
+        eventType: 'capability.registered',
+        aggregateType: 'capability',
+        aggregateId: targetCapabilityId,
+        correlationKey: targetCapabilityId,
+        payload: {
+          capabilityId: targetCapabilityId,
+          versionId: versionView.versionId,
+          slug,
+          kind,
+          version: nextVersion,
+          createdNewIdentity,
+        },
+      },
+    ],
+  };
+}
+
+/**
+ * In-transaction primitive for `registerCapabilityVersion` (intended for atomic composition
+ * inside an existing `CommandBus` `company_guard`-locked transaction).
+ */
+export async function registerCapabilityVersionInTx(
+  tx: LockedCommandTx,
+  input: RegisterCapabilityVersionTxInput,
+  setDeniedAudit?: (entry: DeniedAuditEntry) => void,
+): Promise<CommandHandlerOutput<RegisterCapabilityVersionResult>> {
+  const prepared = prepareRegisterCapabilityInput(input);
+  return await executeRegisterCapabilityVersionInTx(tx, prepared, setDeniedAudit);
+}
+
+/**
+ * Registers a new capability identity (if `slug` does not yet exist) and appends a new
+ * `DRAFT` `opc.capability_version` (`RouteOrgRequest`).
+ *
+ * Enforces:
+ * - Frozen 8 `CAPABILITY_KINDS`
+ * - Non-executable `Knowledge` and `Strategy`
+ * - Strict `Skill` / `ExecutionPackage` local scope tightening against `upperScopeCeiling`
+ *   (recording durable `DENY` audit on widening)
+ * - Owner / privileged publisher protection against peer-agent slug hijacking
+ * - Acyclic `USES` (`dependencies`) and `DERIVED_FROM` (`sourceMemoryRefs`) lineage edges
+ * - `validateCapabilityComposition` on workflow/tool DAGs
+ */
+export async function registerCapabilityVersion(
+  bus: CommandBus,
+  input: RegisterCapabilityVersionInput,
+): Promise<CommandExecutionResult<RegisterCapabilityVersionResult>> {
+  const prepared = prepareRegisterCapabilityInput(input);
+
   return await executeWithDeniedAudit(
     async (setDeniedAudit) =>
       await bus.execute<RegisterCapabilityVersionResult>({
@@ -2089,478 +2721,70 @@ export async function registerCapabilityVersion(
         idempotencyKey: input.idempotencyKey,
         payload: {
           action: 'register_capability_version',
-          slug,
-          kind,
-          explicitOwnerOrgId: requestedOrgId !== undefined,
-          ownerOrgId: requestedOrgId ?? null,
-          description,
-          contentHash,
-          artifactRef,
-          spec: normalizedSpec,
-          scopeCeiling: serializeScopeCeiling(normalizedLocalCeiling),
-          upperScopeCeiling: serializeScopeCeiling(normalizedUpperCeiling),
-          dependencies,
-          sourceMemoryRefs,
-          worstCaseCostMicroUsd: worstCaseCostMicroUsd.toString(),
+          slug: prepared.slug,
+          kind: prepared.kind,
+          explicitOwnerOrgId: prepared.requestedOrgId !== undefined,
+          ownerOrgId: prepared.requestedOrgId ?? null,
+          description: prepared.description,
+          contentHash: prepared.contentHash,
+          artifactRef: prepared.artifactRef,
+          spec: prepared.normalizedSpec,
+          scopeCeiling: serializeScopeCeiling(prepared.normalizedLocalCeiling),
+          upperScopeCeiling: serializeScopeCeiling(prepared.normalizedUpperCeiling),
+          dependencies: prepared.dependencies,
+          sourceMemoryRefs: prepared.sourceMemoryRefs,
+          worstCaseCostMicroUsd: prepared.worstCaseCostMicroUsd.toString(),
         },
         resolveAuthContext: async (tx) => {
           const checks: TenantRefCheck[] = [
-            { table: 'opc.organization', id: requestedOrgId ?? null },
-            ...dependencies.map((depId): TenantRefCheck => ({
+            { table: 'opc.organization', id: prepared.requestedOrgId ?? null },
+            ...prepared.dependencies.map((depId): TenantRefCheck => ({
               table: 'opc.capability_identity',
               id: depId,
             })),
-            ...sourceMemoryCheckIds.map((memId): TenantRefCheck => ({
+            ...prepared.sourceMemoryCheckIds.map((memId): TenantRefCheck => ({
               table: 'opc.memory_identity',
               id: memId,
             })),
-            ...sourceCapabilityCheckIds.map((cId): TenantRefCheck => ({
+            ...prepared.sourceCapabilityCheckIds.map((cId): TenantRefCheck => ({
               table: 'opc.capability_identity',
               id: cId,
             })),
-            ...sourceCapabilityVersionCheckIds.map((vId): TenantRefCheck => ({
+            ...prepared.sourceCapabilityVersionCheckIds.map((vId): TenantRefCheck => ({
               table: 'opc.capability_version',
               id: vId,
             })),
           ];
           return await collectNestedCompanyContext(tx.client, tx.companyId, checks);
         },
-        handler: async (tx) => {
-          // 1. Enforce Skill / ExecutionPackage local scope tightening & cost ceiling inside authorized tx
-          const scopeResult = enforceScopeTightening(
-            normalizedLocalCeiling,
-            normalizedUpperCeiling,
-            {
-              worstCaseCostMicroUsd,
-              ...(compositionBudgetCeilingMicroUsd !== undefined
-                ? { compositionBudgetCeilingMicroUsd }
-                : {}),
-            },
-          );
-          if (!scopeResult.ok) {
-            setDeniedAudit({
-              companyId: tx.companyId,
-              principalId: tx.actor.principalId,
-              operation: 'RouteOrgRequest',
-              targetType: 'capability',
-              targetId: slug,
-              reason: scopeResult.reason,
-              metadata: {
-                action: 'register_capability_version',
-                slug,
-                kind,
-                violations: scopeResult.violations,
-              },
-            });
-            throw new OpcError('FORBIDDEN', scopeResult.reason, {
-              slug,
-              violations: scopeResult.violations,
-            });
-          }
-
-          if (requestedOrgId !== undefined && requestedOrgId !== null) {
-            const orgRes = await tx.client.query<{ readonly id: string }>(
-              'SELECT id FROM opc.organization WHERE company_id = $1 AND id = $2',
-              [tx.companyId, requestedOrgId],
-            );
-            if (orgRes.rows[0] === undefined) {
-              throw new OpcError(
-                'NOT_FOUND_OR_FORBIDDEN',
-                'Organization not found or access denied',
-              );
-            }
-          }
-
-          const existingIdentityRes = await tx.client.query<RawCapabilityIdentityRow>(
-            `SELECT company_id, id, slug, kind, owner_org_id, owner_principal_id, description, created_at
-             FROM opc.capability_identity
-             WHERE company_id = $1 AND slug = $2
-             FOR UPDATE`,
-            [tx.companyId, slug],
-          );
-          const existingIdentity = existingIdentityRes.rows[0];
-
-          let identityRow: RawCapabilityIdentityRow;
-          let headRow: RawCapabilityHeadRow;
-          let createdNewIdentity = false;
-          let nextVersion = 1;
-
-          if (existingIdentity === undefined) {
-            const resolvedOrgId = requestedOrgId === undefined ? tx.actor.orgId : requestedOrgId;
-            if (requestedOrgId !== undefined && resolvedOrgId !== tx.actor.orgId) {
-              const privileged = await isPrivilegedCapabilityWriterInTx(
-                tx.client,
-                tx.companyId,
-                tx.actor,
-              );
-              if (!privileged) {
-                throw new OpcError(
-                  'FORBIDDEN',
-                  'Only privileged non-agent actors can register a capability under a different organization',
-                  { requestedOrgId, actorOrgId: tx.actor.orgId },
-                );
-              }
-            }
-
-            const newCapId = capabilityId(randomUUID());
-            const insertedIdentityRes = await tx.client.query<RawCapabilityIdentityRow>(
-              `INSERT INTO opc.capability_identity (
-                 company_id, id, slug, kind, owner_org_id, owner_principal_id, description
-               ) VALUES ($1, $2, $3, $4, $5, $6, $7)
-               RETURNING company_id, id, slug, kind, owner_org_id, owner_principal_id, description, created_at`,
-              [
-                tx.companyId,
-                newCapId,
-                slug,
-                kind,
-                resolvedOrgId,
-                tx.actor.principalId,
-                description,
-              ],
-            );
-            identityRow = insertedIdentityRes.rows[0]!;
-
-            const insertedHeadRes = await tx.client.query<RawCapabilityHeadRow>(
-              `INSERT INTO opc.capability_head (
-                 company_id, capability_id, active_version_id, active_version, enabled, quarantined, head_cas_version
-               ) VALUES ($1, $2, NULL, NULL, false, false, 1)
-               RETURNING company_id, capability_id, active_version_id, active_version, enabled, quarantined, head_cas_version, updated_at`,
-              [tx.companyId, newCapId],
-            );
-            headRow = insertedHeadRes.rows[0]!;
-            createdNewIdentity = true;
-          } else {
-            const isOwner = existingIdentity.owner_principal_id === tx.actor.principalId;
-            if (!isOwner) {
-              const privileged = await isPrivilegedCapabilityWriterInTx(
-                tx.client,
-                tx.companyId,
-                tx.actor,
-              );
-              if (!privileged) {
-                const reason = `Only the capability owner or a privileged non-agent publisher can register a new version for slug '${slug}'`;
-                setDeniedAudit({
-                  companyId: tx.companyId,
-                  principalId: tx.actor.principalId,
-                  operation: 'RouteOrgRequest',
-                  targetType: 'capability',
-                  targetId: existingIdentity.id,
-                  reason,
-                  metadata: {
-                    action: 'register_capability_version',
-                    slug,
-                    ownerPrincipalId: existingIdentity.owner_principal_id,
-                  },
-                });
-                throw new OpcError('FORBIDDEN', reason, {
-                  capabilityId: existingIdentity.id,
-                  slug,
-                });
-              }
-            }
-
-            if (existingIdentity.kind !== kind) {
-              throw new OpcError(
-                'VALIDATION_ERROR',
-                `Cannot change immutable capability kind for slug '${slug}' (${existingIdentity.kind} !== ${kind})`,
-                { slug, existingKind: existingIdentity.kind, requestedKind: kind },
-              );
-            }
-
-            if (
-              requestedOrgId !== undefined &&
-              (requestedOrgId ?? null) !== existingIdentity.owner_org_id
-            ) {
-              throw new OpcError(
-                'VALIDATION_ERROR',
-                'Cannot modify immutable ownerOrgId of existing capability identity',
-                { capabilityId: existingIdentity.id, slug },
-              );
-            }
-
-            const existingHead = await loadCapabilityHeadByIdInTx(
-              tx.client,
-              tx.companyId,
-              capabilityId(existingIdentity.id),
-              true,
-            );
-            if (existingHead === null) {
-              const insertedHeadRes = await tx.client.query<RawCapabilityHeadRow>(
-                `INSERT INTO opc.capability_head (
-                   company_id, capability_id, active_version_id, active_version, enabled, quarantined, head_cas_version
-                 ) VALUES ($1, $2, NULL, NULL, false, false, 1)
-                 RETURNING company_id, capability_id, active_version_id, active_version, enabled, quarantined, head_cas_version, updated_at`,
-                [tx.companyId, existingIdentity.id],
-              );
-              headRow = insertedHeadRes.rows[0]!;
-            } else {
-              headRow = existingHead;
-            }
-
-            const maxVerRes = await tx.client.query<{ readonly max_version: string | number }>(
-              `SELECT COALESCE(MAX(version), 0) AS max_version
-               FROM opc.capability_version
-               WHERE company_id = $1 AND capability_id = $2`,
-              [tx.companyId, existingIdentity.id],
-            );
-            const maxVersion = parseSafeIntColumn(
-              maxVerRes.rows[0]?.max_version ?? 0,
-              'capability_version.max_version',
-            );
-            nextVersion = maxVersion + 1;
-            identityRow = existingIdentity;
-          }
-
-          const targetCapabilityId = capabilityId(identityRow.id);
-
-          // 2. Validate dependencies exist in same company & not self-referential
-          if (dependencies.length > 0) {
-            for (const depId of dependencies) {
-              if (depId === targetCapabilityId) {
-                throw new OpcError(
-                  'VALIDATION_ERROR',
-                  'Capability cannot depend on itself',
-                  { capabilityId: targetCapabilityId },
-                );
-              }
-            }
-            const depRes = await tx.client.query<{ readonly id: string }>(
-              `SELECT id
-               FROM opc.capability_identity
-               WHERE company_id = $1 AND id = ANY($2::uuid[])`,
-              [tx.companyId, dependencies],
-            );
-            const foundDeps = new Set(depRes.rows.map((r) => r.id));
-            for (const depId of dependencies) {
-              if (!foundDeps.has(depId)) {
-                throw new OpcError(
-                  'NOT_FOUND_OR_FORBIDDEN',
-                  `Dependency capability ${depId} not found or access denied`,
-                  { dependencyCapabilityId: depId },
-                );
-              }
-            }
-          }
-
-          // 3. Validate sourceMemoryRefs exist (for memory/capability refs) and are not revoked
-          if (sourceMemoryCheckIds.length > 0) {
-            const memRes = await tx.client.query<{ readonly id: string }>(
-              `SELECT id
-               FROM opc.memory_identity
-               WHERE company_id = $1 AND id = ANY($2::uuid[])`,
-              [tx.companyId, sourceMemoryCheckIds],
-            );
-            const foundMems = new Set(memRes.rows.map((r) => r.id));
-            for (const memId of sourceMemoryCheckIds) {
-              if (!foundMems.has(memId)) {
-                throw new OpcError(
-                  'NOT_FOUND_OR_FORBIDDEN',
-                  `Source memory ${memId} not found or access denied`,
-                  { memoryId: memId },
-                );
-              }
-            }
-          }
-          if (sourceCapabilityCheckIds.length > 0) {
-            const capCheckRes = await tx.client.query<{ readonly id: string }>(
-              `SELECT id
-               FROM opc.capability_identity
-               WHERE company_id = $1 AND id = ANY($2::uuid[])`,
-              [tx.companyId, sourceCapabilityCheckIds],
-            );
-            const foundCaps = new Set(capCheckRes.rows.map((r) => r.id));
-            for (const cId of sourceCapabilityCheckIds) {
-              if (!foundCaps.has(cId)) {
-                throw new OpcError(
-                  'NOT_FOUND_OR_FORBIDDEN',
-                  `Source capability ${cId} not found or access denied`,
-                  { capabilityId: cId },
-                );
-              }
-            }
-          }
-          if (sourceCapabilityVersionCheckIds.length > 0) {
-            const verCheckRes = await tx.client.query<{ readonly id: string }>(
-              `SELECT id
-               FROM opc.capability_version
-               WHERE company_id = $1 AND id = ANY($2::uuid[])`,
-              [tx.companyId, sourceCapabilityVersionCheckIds],
-            );
-            const foundVers = new Set(verCheckRes.rows.map((r) => r.id));
-            for (const vId of sourceCapabilityVersionCheckIds) {
-              if (!foundVers.has(vId)) {
-                throw new OpcError(
-                  'NOT_FOUND_OR_FORBIDDEN',
-                  `Source capability version ${vId} not found or access denied`,
-                  { capabilityVersionId: vId },
-                );
-              }
-            }
-          }
-          for (const ref of sourceMemoryRefs) {
-            if (await isRefRevokedInTx(tx.client, tx.companyId, ref)) {
-              throw new OpcError(
-                'FORBIDDEN',
-                `Cannot register capability derived from revoked source ${ref}`,
-                { sourceRef: ref },
-              );
-            }
-          }
-
-          // 4. Insert DRAFT capability_version
-          const newVersionId = randomUUID();
-          const insertedVersionRes = await tx.client.query<RawCapabilityVersionRow>(
-            `INSERT INTO opc.capability_version (
-               company_id, id, capability_id, version, kind, status, producer_principal_id,
-               content_hash, artifact_ref, spec_json, scope_ceiling_json, dependencies_json,
-               worst_case_cost_micro_usd
-             ) VALUES ($1, $2, $3, $4, $5, 'DRAFT', $6, $7, $8, $9::jsonb, $10::jsonb, $11::jsonb, $12)
-             RETURNING company_id, id, capability_id, version, kind, status, producer_principal_id,
-                       content_hash, artifact_ref, spec_json, scope_ceiling_json, dependencies_json,
-                       worst_case_cost_micro_usd, last_evaluation_id, last_quarantined_eval_id,
-                       quarantined_at, quarantined_at_seq, created_at, updated_at`,
-            [
-              tx.companyId,
-              newVersionId,
-              targetCapabilityId,
-              nextVersion,
-              kind,
-              tx.actor.principalId,
-              contentHash,
-              artifactRef,
-              serializeJsonObject(normalizedSpec, 'spec'),
-              serializeJsonObject(scopeResult.effective, 'scopeCeiling'),
-              JSON.stringify(dependencies),
-              worstCaseCostMicroUsd.toString(),
-            ],
-          );
-          const versionRow = insertedVersionRes.rows[0]!;
-
-          // 5. Validate acyclicity & persist USES and DERIVED_FROM lineage edges
-          const sourceCapabilityRef = `capability:${targetCapabilityId}`;
-          const desiredEdges: { readonly targetRef: string; readonly relation: LineageRelation }[] =
-            [
-              ...dependencies.map((depId) => ({
-                targetRef: `capability:${depId}`,
-                relation: 'USES' as const,
-              })),
-              ...sourceMemoryRefs.map((ref) => ({
-                targetRef: ref,
-                relation: 'DERIVED_FROM' as const,
-              })),
-            ];
-
-          const createdLineageEdges: CapabilityLineageEdgeView[] = [];
-          if (desiredEdges.length > 0) {
-            const existingEdgesRes = await tx.client.query<{
-              readonly source_ref: string;
-              readonly target_ref: string;
-              readonly relation: LineageRelation;
-            }>(
-              `SELECT source_ref, target_ref, relation
-               FROM opc.asset_lineage_edge
-               WHERE company_id = $1`,
-              [tx.companyId],
-            );
-
-            const existingEdgeKeys = new Set(
-              existingEdgesRes.rows.map((e) => `${e.source_ref}\0${e.target_ref}\0${e.relation}`),
-            );
-            const pendingEdges: { readonly targetRef: string; readonly relation: LineageRelation }[] =
-              [];
-            for (const desired of desiredEdges) {
-              if (desired.targetRef === sourceCapabilityRef) {
-                throw new OpcError('VALIDATION_ERROR', 'Self-referential lineage edge is forbidden');
-              }
-              const key = `${sourceCapabilityRef}\0${desired.targetRef}\0${desired.relation}`;
-              if (!existingEdgeKeys.has(key)) {
-                existingEdgeKeys.add(key);
-                pendingEdges.push(desired);
-              }
-            }
-
-            if (pendingEdges.length > 0) {
-              const allCandidateEdges: LineageEdgeSnapshot[] = [
-                ...existingEdgesRes.rows.map((e) => ({
-                  sourceRef: e.source_ref,
-                  targetRef: e.target_ref,
-                  relation: e.relation,
-                })),
-                ...pendingEdges.map((p) => ({
-                  sourceRef: sourceCapabilityRef,
-                  targetRef: p.targetRef,
-                  relation: p.relation,
-                })),
-              ];
-              validateLineageTraversal(allCandidateEdges, sourceCapabilityRef);
-
-              for (const edge of pendingEdges) {
-                const insertedEdgeRes = await tx.client.query<RawLineageEdgeRow>(
-                  `INSERT INTO opc.asset_lineage_edge (
-                     company_id, id, source_ref, target_ref, relation, created_by_principal_id, metadata_json
-                   ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
-                   RETURNING company_id, id, source_ref, target_ref, relation, created_by_principal_id, metadata_json, created_at`,
-                  [
-                    tx.companyId,
-                    randomUUID(),
-                    sourceCapabilityRef,
-                    edge.targetRef,
-                    edge.relation,
-                    tx.actor.principalId,
-                    JSON.stringify({ capabilityVersionId: newVersionId, version: nextVersion }),
-                  ],
-                );
-                createdLineageEdges.push(mapLineageEdgeRow(insertedEdgeRes.rows[0]!));
-              }
-            }
-          }
-
-          const capabilityView = mapCapabilityIdentityRow(identityRow);
-          const versionView = mapCapabilityVersionRow(versionRow);
-          const headView = mapCapabilityHeadRow(headRow);
-
-          return {
-            result: {
-              capability: capabilityView,
-              version: versionView,
-              head: headView,
-              lineageEdges: createdLineageEdges,
-              createdNewIdentity,
-            },
-            targetType: 'capability_version',
-            targetId: versionView.versionId,
-            auditSummary: `Registered capability ${slug} v${nextVersion} (${kind})`,
-            events: [
-              {
-                eventType: 'capability.registered',
-                aggregateType: 'capability',
-                aggregateId: targetCapabilityId,
-                correlationKey: targetCapabilityId,
-                payload: {
-                  capabilityId: targetCapabilityId,
-                  versionId: versionView.versionId,
-                  slug,
-                  kind,
-                  version: nextVersion,
-                  createdNewIdentity,
-                },
-              },
-            ],
-          };
-        },
+        handler: async (tx) =>
+          await executeRegisterCapabilityVersionInTx(tx, prepared, setDeniedAudit),
       }),
     bus,
   );
 }
 
-/**
- * Records an independent evaluation (`VerifyStep`) for a `DRAFT` or `EVALUATING` capability version.
- * Kernel enforces `not_producer` SoD via `resolveAuthContext` returning `producerPrincipalId`.
- */
-export async function recordCapabilityEvaluation(
-  bus: CommandBus,
-  input: RecordCapabilityEvaluationInput,
-): Promise<CommandExecutionResult<RecordCapabilityEvaluationResult>> {
+interface PreparedRecordEvaluationInput {
+  readonly versionId: string;
+  readonly datasetRef: string;
+  readonly datasetHash: string;
+  readonly rubricHash: string;
+  readonly verdict: EvaluationVerdict;
+  readonly evidenceRef: string | null;
+  readonly reportObj: Record<string, unknown>;
+  readonly serializedReport: string;
+  readonly validatedMetric: {
+    readonly sampleSize: number;
+    readonly observedPasses: number;
+    readonly unknownCount: number;
+    readonly p95LatencyMs: number;
+    readonly avgCostMicroUsd: MicroUsd;
+  } | null;
+}
+
+function prepareRecordEvaluationInput(
+  input: RecordCapabilityEvaluationTxInput,
+): PreparedRecordEvaluationInput {
   const versionId = assertUuidString(input.capabilityVersionId, 'capabilityVersionId');
   const datasetRef = assertNonEmptyText(input.datasetRef, 'datasetRef');
   const datasetHash = assertSha256Hex(input.datasetHash, 'datasetHash');
@@ -2574,14 +2798,7 @@ export async function recordCapabilityEvaluation(
   const reportObj = input.report ?? {};
   const serializedReport = serializeJsonObject(reportObj, 'report');
 
-  let validatedMetric: {
-    readonly sampleSize: number;
-    readonly observedPasses: number;
-    readonly unknownCount: number;
-    readonly p95LatencyMs: number;
-    readonly avgCostMicroUsd: MicroUsd;
-  } | null = null;
-
+  let validatedMetric: PreparedRecordEvaluationInput['validatedMetric'] = null;
   if (input.profileMetrics !== undefined) {
     if (!isPlainRecord(input.profileMetrics)) {
       throw new OpcError('VALIDATION_ERROR', 'profileMetrics must be a plain object');
@@ -2612,6 +2829,192 @@ export async function recordCapabilityEvaluation(
     };
   }
 
+  return {
+    versionId,
+    datasetRef,
+    datasetHash,
+    rubricHash,
+    verdict,
+    evidenceRef,
+    reportObj,
+    serializedReport,
+    validatedMetric,
+  };
+}
+
+async function executeRecordCapabilityEvaluationInTx(
+  tx: LockedCommandTx,
+  prepared: PreparedRecordEvaluationInput,
+): Promise<CommandHandlerOutput<RecordCapabilityEvaluationResult>> {
+  const {
+    versionId,
+    datasetRef,
+    datasetHash,
+    rubricHash,
+    verdict,
+    evidenceRef,
+    serializedReport,
+    validatedMetric,
+  } = prepared;
+
+  const lookupRes = await tx.client.query<{ readonly capability_id: string }>(
+    'SELECT capability_id FROM opc.capability_version WHERE company_id = $1 AND id = $2',
+    [tx.companyId, versionId],
+  );
+  const lookup = lookupRes.rows[0];
+  if (lookup === undefined) {
+    throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Capability version not found or access denied');
+  }
+  const capId = capabilityId(lookup.capability_id);
+  await lockCapabilityAggregateSetInTx(tx.client, tx.companyId, [capId]);
+
+  let versionRow = await loadCapabilityVersionByIdInTx(tx.client, tx.companyId, versionId, true);
+  if (versionRow === null) {
+    throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Capability version not found or access denied');
+  }
+
+  if (tx.actor.principalId === versionRow.producer_principal_id) {
+    throw new OpcError(
+      'SEPARATION_OF_DUTIES_VIOLATION',
+      'Command VerifyStep violates not_producer separation of duties',
+      { capabilityVersionId: versionId, producerPrincipalId: versionRow.producer_principal_id },
+    );
+  }
+
+  if (versionRow.status === 'QUARANTINED') {
+    throw new OpcError(
+      'INVALID_STATE_TRANSITION',
+      'QUARANTINED capability version must transition to EVALUATING via governance (transitionCapabilityVersion) before recording a new evaluation',
+      { capabilityVersionId: versionId, status: versionRow.status },
+    );
+  }
+  if (versionRow.status !== 'DRAFT' && versionRow.status !== 'EVALUATING') {
+    throw new OpcError(
+      'INVALID_STATE_TRANSITION',
+      `Cannot evaluate capability version in ${versionRow.status} status`,
+      { capabilityVersionId: versionId, status: versionRow.status },
+    );
+  }
+
+  if (versionRow.status === 'DRAFT') {
+    versionRow = await updateCapabilityVersionStatusInTx(
+      tx.client,
+      tx.companyId,
+      versionId,
+      'EVALUATING',
+    );
+  }
+
+  const newEvalId = evaluationId(randomUUID());
+  const evalInsertRes = await tx.client.query<RawEvaluationRow>(
+    `INSERT INTO opc.evaluation_record (
+       company_id, id, capability_version_id, producer_principal_id, reviewer_principal_id,
+       dataset_ref, dataset_hash, rubric_hash, verdict, evidence_ref, report_json
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)
+     RETURNING company_id, id, capability_version_id, producer_principal_id, reviewer_principal_id,
+               dataset_ref, dataset_hash, rubric_hash, verdict, evidence_ref, report_json, eval_seq, created_at`,
+    [
+      tx.companyId,
+      newEvalId,
+      versionId,
+      versionRow.producer_principal_id,
+      tx.actor.principalId,
+      datasetRef,
+      datasetHash,
+      rubricHash,
+      verdict,
+      evidenceRef,
+      serializedReport,
+    ],
+  );
+  const evalRow = evalInsertRes.rows[0]!;
+
+  let profileMetricView: CapabilityProfileMetricView | null = null;
+  if (validatedMetric !== null) {
+    const metricInsertRes = await tx.client.query<RawProfileMetricRow>(
+      `INSERT INTO opc.capability_profile_metric (
+         company_id, id, capability_version_id, evaluation_id,
+         sample_size, observed_passes, unknown_count, p95_latency_ms, avg_cost_micro_usd
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+       RETURNING company_id, id, capability_version_id, evaluation_id, sample_size,
+                 observed_passes, unknown_count, p95_latency_ms, avg_cost_micro_usd, created_at`,
+      [
+        tx.companyId,
+        randomUUID(),
+        versionId,
+        newEvalId,
+        validatedMetric.sampleSize,
+        validatedMetric.observedPasses,
+        validatedMetric.unknownCount,
+        validatedMetric.p95LatencyMs,
+        validatedMetric.avgCostMicroUsd.toString(),
+      ],
+    );
+    profileMetricView = mapProfileMetricRow(metricInsertRes.rows[0]!);
+  }
+
+  const updatedVerRes = await tx.client.query<RawCapabilityVersionRow>(
+    `UPDATE opc.capability_version
+     SET last_evaluation_id = $3
+     WHERE company_id = $1 AND id = $2
+     RETURNING company_id, id, capability_id, version, kind, status, producer_principal_id,
+               content_hash, artifact_ref, spec_json, scope_ceiling_json, dependencies_json,
+               worst_case_cost_micro_usd, last_evaluation_id, last_quarantined_eval_id,
+               quarantined_at, quarantined_at_seq, created_at, updated_at`,
+    [tx.companyId, versionId, newEvalId],
+  );
+  const updatedVersionView = mapCapabilityVersionRow(updatedVerRes.rows[0]!);
+  const evalView = mapEvaluationRow(evalRow);
+
+  return {
+    result: {
+      evaluation: evalView,
+      profileMetric: profileMetricView,
+      version: updatedVersionView,
+    },
+    targetType: 'capability_version',
+    targetId: versionId,
+    auditSummary: `Recorded ${verdict} evaluation ${newEvalId} for capability_version ${versionId}`,
+    events: [
+      {
+        eventType: 'capability.evaluated',
+        aggregateType: 'capability',
+        aggregateId: capId,
+        correlationKey: capId,
+        payload: {
+          capabilityId: capId,
+          capabilityVersionId: versionId,
+          evaluationId: newEvalId,
+          verdict,
+          reviewerPrincipalId: tx.actor.principalId,
+          evalSeq: evalView.evalSeq,
+        },
+      },
+    ],
+  };
+}
+
+/**
+ * In-transaction primitive for `recordCapabilityEvaluation`.
+ */
+export async function recordCapabilityEvaluationInTx(
+  tx: LockedCommandTx,
+  input: RecordCapabilityEvaluationTxInput,
+): Promise<CommandHandlerOutput<RecordCapabilityEvaluationResult>> {
+  const prepared = prepareRecordEvaluationInput(input);
+  return await executeRecordCapabilityEvaluationInTx(tx, prepared);
+}
+
+/**
+ * Records an independent evaluation (`VerifyStep`) for a `DRAFT` or `EVALUATING` capability version.
+ * Kernel enforces `not_producer` SoD via `resolveAuthContext` returning `producerPrincipalId`.
+ */
+export async function recordCapabilityEvaluation(
+  bus: CommandBus,
+  input: RecordCapabilityEvaluationInput,
+): Promise<CommandExecutionResult<RecordCapabilityEvaluationResult>> {
+  const prepared = prepareRecordEvaluationInput(input);
+
   return await bus.execute<RecordCapabilityEvaluationResult>({
     command: 'VerifyStep',
     companyId: input.companyId,
@@ -2619,21 +3022,21 @@ export async function recordCapabilityEvaluation(
     idempotencyKey: input.idempotencyKey,
     payload: {
       action: 'record_capability_evaluation',
-      capabilityVersionId: versionId,
-      datasetRef,
-      datasetHash,
-      rubricHash,
-      verdict,
-      evidenceRef,
-      report: reportObj,
+      capabilityVersionId: prepared.versionId,
+      datasetRef: prepared.datasetRef,
+      datasetHash: prepared.datasetHash,
+      rubricHash: prepared.rubricHash,
+      verdict: prepared.verdict,
+      evidenceRef: prepared.evidenceRef,
+      report: prepared.reportObj,
       profileMetrics:
-        validatedMetric !== null
+        prepared.validatedMetric !== null
           ? {
-              sampleSize: validatedMetric.sampleSize,
-              observedPasses: validatedMetric.observedPasses,
-              unknownCount: validatedMetric.unknownCount,
-              p95LatencyMs: validatedMetric.p95LatencyMs,
-              avgCostMicroUsd: validatedMetric.avgCostMicroUsd.toString(),
+              sampleSize: prepared.validatedMetric.sampleSize,
+              observedPasses: prepared.validatedMetric.observedPasses,
+              unknownCount: prepared.validatedMetric.unknownCount,
+              p95LatencyMs: prepared.validatedMetric.p95LatencyMs,
+              avgCostMicroUsd: prepared.validatedMetric.avgCostMicroUsd.toString(),
             }
           : null,
     },
@@ -2643,7 +3046,7 @@ export async function recordCapabilityEvaluation(
         readonly producer_principal_id: string;
       }>(
         'SELECT company_id, producer_principal_id FROM opc.capability_version WHERE id = $1',
-        [versionId],
+        [prepared.versionId],
       );
       const verRow = verRes.rows[0];
       if (verRow === undefined) {
@@ -2667,147 +3070,181 @@ export async function recordCapabilityEvaluation(
         },
       };
     },
-    handler: async (tx) => {
-      const lookupRes = await tx.client.query<{ readonly capability_id: string }>(
-        'SELECT capability_id FROM opc.capability_version WHERE company_id = $1 AND id = $2',
-        [tx.companyId, versionId],
-      );
-      const lookup = lookupRes.rows[0];
-      if (lookup === undefined) {
-        throw new OpcError(
-          'NOT_FOUND_OR_FORBIDDEN',
-          'Capability version not found or access denied',
-        );
-      }
-      const capId = capabilityId(lookup.capability_id);
-      await lockCapabilityAggregateSetInTx(tx.client, tx.companyId, [capId]);
-
-      let versionRow = await loadCapabilityVersionByIdInTx(
-        tx.client,
-        tx.companyId,
-        versionId,
-        true,
-      );
-      if (versionRow === null) {
-        throw new OpcError(
-          'NOT_FOUND_OR_FORBIDDEN',
-          'Capability version not found or access denied',
-        );
-      }
-
-      if (versionRow.status === 'QUARANTINED') {
-        throw new OpcError(
-          'INVALID_STATE_TRANSITION',
-          'QUARANTINED capability version must transition to EVALUATING via governance (transitionCapabilityVersion) before recording a new evaluation',
-          { capabilityVersionId: versionId, status: versionRow.status },
-        );
-      }
-      if (versionRow.status !== 'DRAFT' && versionRow.status !== 'EVALUATING') {
-        throw new OpcError(
-          'INVALID_STATE_TRANSITION',
-          `Cannot evaluate capability version in ${versionRow.status} status`,
-          { capabilityVersionId: versionId, status: versionRow.status },
-        );
-      }
-
-      if (versionRow.status === 'DRAFT') {
-        versionRow = await updateCapabilityVersionStatusInTx(
-          tx.client,
-          tx.companyId,
-          versionId,
-          'EVALUATING',
-        );
-      }
-
-      const newEvalId = evaluationId(randomUUID());
-      const evalInsertRes = await tx.client.query<RawEvaluationRow>(
-        `INSERT INTO opc.evaluation_record (
-           company_id, id, capability_version_id, producer_principal_id, reviewer_principal_id,
-           dataset_ref, dataset_hash, rubric_hash, verdict, evidence_ref, report_json
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)
-         RETURNING company_id, id, capability_version_id, producer_principal_id, reviewer_principal_id,
-                   dataset_ref, dataset_hash, rubric_hash, verdict, evidence_ref, report_json, eval_seq, created_at`,
-        [
-          tx.companyId,
-          newEvalId,
-          versionId,
-          versionRow.producer_principal_id,
-          tx.actor.principalId,
-          datasetRef,
-          datasetHash,
-          rubricHash,
-          verdict,
-          evidenceRef,
-          serializedReport,
-        ],
-      );
-      const evalRow = evalInsertRes.rows[0]!;
-
-      let profileMetricView: CapabilityProfileMetricView | null = null;
-      if (validatedMetric !== null) {
-        const metricInsertRes = await tx.client.query<RawProfileMetricRow>(
-          `INSERT INTO opc.capability_profile_metric (
-             company_id, id, capability_version_id, evaluation_id,
-             sample_size, observed_passes, unknown_count, p95_latency_ms, avg_cost_micro_usd
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-           RETURNING company_id, id, capability_version_id, evaluation_id, sample_size,
-                     observed_passes, unknown_count, p95_latency_ms, avg_cost_micro_usd, created_at`,
-          [
-            tx.companyId,
-            randomUUID(),
-            versionId,
-            newEvalId,
-            validatedMetric.sampleSize,
-            validatedMetric.observedPasses,
-            validatedMetric.unknownCount,
-            validatedMetric.p95LatencyMs,
-            validatedMetric.avgCostMicroUsd.toString(),
-          ],
-        );
-        profileMetricView = mapProfileMetricRow(metricInsertRes.rows[0]!);
-      }
-
-      const updatedVerRes = await tx.client.query<RawCapabilityVersionRow>(
-        `UPDATE opc.capability_version
-         SET last_evaluation_id = $3
-         WHERE company_id = $1 AND id = $2
-         RETURNING company_id, id, capability_id, version, kind, status, producer_principal_id,
-                   content_hash, artifact_ref, spec_json, scope_ceiling_json, dependencies_json,
-                   worst_case_cost_micro_usd, last_evaluation_id, last_quarantined_eval_id,
-                   quarantined_at, quarantined_at_seq, created_at, updated_at`,
-        [tx.companyId, versionId, newEvalId],
-      );
-      const updatedVersionView = mapCapabilityVersionRow(updatedVerRes.rows[0]!);
-      const evalView = mapEvaluationRow(evalRow);
-
-      return {
-        result: {
-          evaluation: evalView,
-          profileMetric: profileMetricView,
-          version: updatedVersionView,
-        },
-        targetType: 'capability_version',
-        targetId: versionId,
-        auditSummary: `Recorded ${verdict} evaluation ${newEvalId} for capability_version ${versionId}`,
-        events: [
-          {
-            eventType: 'capability.evaluated',
-            aggregateType: 'capability',
-            aggregateId: capId,
-            correlationKey: capId,
-            payload: {
-              capabilityId: capId,
-              capabilityVersionId: versionId,
-              evaluationId: newEvalId,
-              verdict,
-              reviewerPrincipalId: tx.actor.principalId,
-              evalSeq: evalView.evalSeq,
-            },
-          },
-        ],
-      };
-    },
+    handler: async (tx) => await executeRecordCapabilityEvaluationInTx(tx, prepared),
   });
+}
+
+function prepareTransitionCapabilityVersionInput(input: TransitionCapabilityVersionTxInput): {
+  readonly versionId: string;
+  readonly targetStatus: CapabilityVersionStatus;
+  readonly reason: string;
+} {
+  const versionId = assertUuidString(input.capabilityVersionId, 'capabilityVersionId');
+  const targetStatus = assertValidEnum<CapabilityVersionStatus>(
+    input.targetStatus,
+    CAPABILITY_VERSION_STATUS_SET,
+    'targetStatus',
+  );
+  const reason = input.reason !== undefined ? input.reason.trim() : `Transition to ${targetStatus}`;
+  return { versionId, targetStatus, reason };
+}
+
+/**
+ * In-transaction primitive for `transitionCapabilityVersion`.
+ */
+export async function transitionCapabilityVersionInTx(
+  tx: LockedCommandTx,
+  input: TransitionCapabilityVersionTxInput,
+  setDeniedAudit?: (entry: DeniedAuditEntry) => void,
+): Promise<CommandHandlerOutput<TransitionCapabilityVersionResult>> {
+  const { versionId, targetStatus, reason } = prepareTransitionCapabilityVersionInput(input);
+  const noopSetDenied: (entry: DeniedAuditEntry) => void = setDeniedAudit ?? (() => undefined);
+
+  const lockedGraph = await lockCapabilityTargetGraphInTx(tx.client, tx.companyId, versionId, {
+    includeDependencies: targetStatus === 'CANARY' || targetStatus === 'ACTIVE',
+  });
+  const { capId, identityRow, lockedHeads, closure } = lockedGraph;
+  let headRow = lockedGraph.headRow;
+  let versionRow = lockedGraph.versionRow;
+
+  assertCapabilityVersionTransition(versionRow.status, targetStatus);
+
+  let releaseAction: CapabilityReleaseAction | null = null;
+  let releaseEvalId: string | null = versionRow.last_evaluation_id;
+
+  if (targetStatus === 'CANARY' || targetStatus === 'ACTIVE') {
+    const evalRow = await verifyEvaluationAndSodInTx(tx.client, {
+      companyId: tx.companyId,
+      actorPrincipalId: tx.actor.principalId,
+      operation: 'PublishCapability',
+      versionRow,
+      setDeniedAudit: noopSetDenied,
+    });
+    await verifyDependenciesAndCompositionInTx(tx.client, {
+      companyId: tx.companyId,
+      versionRow,
+      lockedHeads,
+      closure,
+    });
+    releaseEvalId = evalRow.id;
+    releaseAction = targetStatus === 'CANARY' ? 'CANARY' : 'PROMOTE';
+  } else if (targetStatus === 'QUARANTINED') {
+    releaseAction = 'QUARANTINE';
+  } else if (targetStatus === 'DEPRECATED') {
+    releaseAction = 'DEPRECATE';
+  } else if (targetStatus === 'RETIRED') {
+    releaseAction = 'RETIRE';
+  }
+
+  versionRow = await updateCapabilityVersionStatusInTx(
+    tx.client,
+    tx.companyId,
+    versionId,
+    targetStatus,
+  );
+
+  const versionNum = parseSafeIntColumn(versionRow.version, 'capability_version.version');
+  const headCasVersion = parseSafeIntColumn(
+    headRow.head_cas_version,
+    'capability_head.head_cas_version',
+  );
+  const isHeadTarget = headRow.active_version_id === versionId;
+
+  if (targetStatus === 'CANARY' || targetStatus === 'ACTIVE') {
+    const headRes = await tx.client.query<RawCapabilityHeadRow>(
+      `UPDATE opc.capability_head
+       SET active_version_id = $3,
+           active_version = $4,
+           enabled = true,
+           quarantined = false,
+           head_cas_version = head_cas_version + 1,
+           updated_at = clock_timestamp()
+       WHERE company_id = $1 AND capability_id = $2 AND head_cas_version = $5
+       RETURNING company_id, capability_id, active_version_id, active_version, enabled, quarantined, head_cas_version, updated_at`,
+      [tx.companyId, capId, versionId, versionNum, headCasVersion],
+    );
+    const updatedHead = headRes.rows[0];
+    if (updatedHead === undefined) {
+      throw new OpcError('CONFLICT_CAS', 'Capability head CAS update conflicted', {
+        capabilityId: capId,
+      });
+    }
+    headRow = updatedHead;
+  } else if (
+    targetStatus === 'QUARANTINED' &&
+    (isHeadTarget || headRow.active_version_id === null)
+  ) {
+    const headRes = await tx.client.query<RawCapabilityHeadRow>(
+      `UPDATE opc.capability_head
+       SET enabled = false,
+           quarantined = true,
+           head_cas_version = head_cas_version + 1,
+           updated_at = clock_timestamp()
+       WHERE company_id = $1 AND capability_id = $2
+       RETURNING company_id, capability_id, active_version_id, active_version, enabled, quarantined, head_cas_version, updated_at`,
+      [tx.companyId, capId],
+    );
+    headRow = headRes.rows[0]!;
+  } else if ((targetStatus === 'RETIRED' || targetStatus === 'REJECTED') && isHeadTarget) {
+    const headRes = await tx.client.query<RawCapabilityHeadRow>(
+      `UPDATE opc.capability_head
+       SET enabled = false,
+           head_cas_version = head_cas_version + 1,
+           updated_at = clock_timestamp()
+       WHERE company_id = $1 AND capability_id = $2
+       RETURNING company_id, capability_id, active_version_id, active_version, enabled, quarantined, head_cas_version, updated_at`,
+      [tx.companyId, capId],
+    );
+    headRow = headRes.rows[0]!;
+  }
+
+  let releaseView: CapabilityReleaseView | null = null;
+  if (releaseAction !== null) {
+    const releaseRow = await insertCapabilityReleaseInTx(tx.client, {
+      companyId: tx.companyId,
+      capabilityId: capId,
+      capabilityVersionId: versionId,
+      version: parseSafeIntColumn(versionRow.version, 'capability_version.version'),
+      evaluationId: releaseEvalId,
+      approverPrincipalId: tx.actor.principalId,
+      action: releaseAction,
+      reason,
+    });
+    releaseView = mapReleaseRow(releaseRow);
+  }
+
+  const eventType =
+    targetStatus === 'QUARANTINED'
+      ? 'capability.quarantined'
+      : targetStatus === 'RETIRED'
+        ? 'capability.retired'
+        : 'capability.transitioned';
+
+  return {
+    result: {
+      capability: mapCapabilityIdentityRow(identityRow),
+      version: mapCapabilityVersionRow(versionRow),
+      head: mapCapabilityHeadRow(headRow),
+      release: releaseView,
+    },
+    targetType: 'capability_version',
+    targetId: versionId,
+    auditSummary: `Transitioned capability_version ${versionId} to ${targetStatus}`,
+    events: [
+      {
+        eventType,
+        aggregateType: 'capability',
+        aggregateId: capId,
+        correlationKey: capId,
+        payload: {
+          capabilityId: capId,
+          capabilityVersionId: versionId,
+          targetStatus,
+          releaseId: releaseView?.releaseId ?? null,
+        },
+      },
+    ],
+  };
 }
 
 /**
@@ -2819,13 +3256,7 @@ export async function transitionCapabilityVersion(
   bus: CommandBus,
   input: TransitionCapabilityVersionInput,
 ): Promise<CommandExecutionResult<TransitionCapabilityVersionResult>> {
-  const versionId = assertUuidString(input.capabilityVersionId, 'capabilityVersionId');
-  const targetStatus = assertValidEnum<CapabilityVersionStatus>(
-    input.targetStatus,
-    CAPABILITY_VERSION_STATUS_SET,
-    'targetStatus',
-  );
-  const reason = input.reason !== undefined ? input.reason.trim() : `Transition to ${targetStatus}`;
+  const prepared = prepareTransitionCapabilityVersionInput(input);
 
   return await executeWithDeniedAudit(
     async (setDeniedAudit) =>
@@ -2836,221 +3267,29 @@ export async function transitionCapabilityVersion(
         idempotencyKey: input.idempotencyKey,
         payload: {
           action: 'transition_capability_version',
-          capabilityVersionId: versionId,
-          targetStatus,
-          reason,
+          capabilityVersionId: prepared.versionId,
+          targetStatus: prepared.targetStatus,
+          reason: prepared.reason,
         },
         resolveAuthContext: async (tx) =>
           await collectNestedCompanyContext(tx.client, tx.companyId, [
-            { table: 'opc.capability_version', id: versionId },
+            { table: 'opc.capability_version', id: prepared.versionId },
           ]),
-        handler: async (tx) => {
-          const lookupRes = await tx.client.query<{ readonly capability_id: string }>(
-            'SELECT capability_id FROM opc.capability_version WHERE company_id = $1 AND id = $2',
-            [tx.companyId, versionId],
-          );
-          const lookup = lookupRes.rows[0];
-          if (lookup === undefined) {
-            throw new OpcError(
-              'NOT_FOUND_OR_FORBIDDEN',
-              'Capability version not found or access denied',
-            );
-          }
-
-          const capId = capabilityId(lookup.capability_id);
-          const prelimVerRes = await tx.client.query<{ readonly dependencies_json: unknown }>(
-            'SELECT dependencies_json FROM opc.capability_version WHERE company_id = $1 AND id = $2',
-            [tx.companyId, versionId],
-          );
-          const directDepIds = parseJsonStringArray(prelimVerRes.rows[0]?.dependencies_json).map((d) =>
-            capabilityId(d),
-          );
-          const closure = await collectTransitiveDependencyClosureInTx(tx.client, {
-            companyId: tx.companyId,
-            rootCapabilityId: capId,
-            rootVersionId: versionId,
-            initialDependencies: directDepIds,
-          });
-
-          const locked = await lockCapabilityAggregateSetInTx(tx.client, tx.companyId, [
-            capId,
-            ...closure.dependencyCapabilityIds,
-          ]);
-          const identityRow = locked.identities.get(capId);
-          let headRow = locked.heads.get(capId);
-          if (identityRow === undefined || headRow === undefined) {
-            throw new OpcError(
-              'NOT_FOUND_OR_FORBIDDEN',
-              'Capability identity or head not found or access denied',
-            );
-          }
-
-          let versionRow = await loadCapabilityVersionByIdInTx(
-            tx.client,
-            tx.companyId,
-            versionId,
-            true,
-          );
-          if (versionRow === null) {
-            throw new OpcError(
-              'NOT_FOUND_OR_FORBIDDEN',
-              'Capability version not found or access denied',
-            );
-          }
-
-          assertCapabilityVersionTransition(versionRow.status, targetStatus);
-
-          let releaseAction: CapabilityReleaseAction | null = null;
-          let releaseEvalId: string | null = versionRow.last_evaluation_id;
-
-          if (targetStatus === 'CANARY' || targetStatus === 'ACTIVE') {
-            const evalRow = await verifyEvaluationAndSodInTx(tx.client, {
-              companyId: tx.companyId,
-              actorPrincipalId: tx.actor.principalId,
-              operation: 'PublishCapability',
-              versionRow,
-              setDeniedAudit,
-            });
-            await verifyDependenciesAndCompositionInTx(tx.client, {
-              companyId: tx.companyId,
-              versionRow,
-              lockedHeads: locked.heads,
-              closure,
-            });
-            releaseEvalId = evalRow.id;
-            releaseAction = targetStatus === 'CANARY' ? 'CANARY' : 'PROMOTE';
-          } else if (targetStatus === 'QUARANTINED') {
-            releaseAction = 'QUARANTINE';
-          } else if (targetStatus === 'DEPRECATED') {
-            releaseAction = 'DEPRECATE';
-          } else if (targetStatus === 'RETIRED') {
-            releaseAction = 'RETIRE';
-          }
-
-          versionRow = await updateCapabilityVersionStatusInTx(
-            tx.client,
-            tx.companyId,
-            versionId,
-            targetStatus,
-          );
-
-          const versionNum = parseSafeIntColumn(versionRow.version, 'capability_version.version');
-          const headCasVersion = parseSafeIntColumn(
-            headRow.head_cas_version,
-            'capability_head.head_cas_version',
-          );
-          const isHeadTarget = headRow.active_version_id === versionId;
-
-          if (targetStatus === 'CANARY' || targetStatus === 'ACTIVE') {
-            const headRes = await tx.client.query<RawCapabilityHeadRow>(
-              `UPDATE opc.capability_head
-               SET active_version_id = $3,
-                   active_version = $4,
-                   enabled = true,
-                   quarantined = false,
-                   head_cas_version = head_cas_version + 1,
-                   updated_at = clock_timestamp()
-               WHERE company_id = $1 AND capability_id = $2 AND head_cas_version = $5
-               RETURNING company_id, capability_id, active_version_id, active_version, enabled, quarantined, head_cas_version, updated_at`,
-              [tx.companyId, capId, versionId, versionNum, headCasVersion],
-            );
-            const updatedHead = headRes.rows[0];
-            if (updatedHead === undefined) {
-              throw new OpcError('CONFLICT_CAS', 'Capability head CAS update conflicted', {
-                capabilityId: capId,
-              });
-            }
-            headRow = updatedHead;
-          } else if (
-            targetStatus === 'QUARANTINED' &&
-            (isHeadTarget || headRow.active_version_id === null)
-          ) {
-            const headRes = await tx.client.query<RawCapabilityHeadRow>(
-              `UPDATE opc.capability_head
-               SET enabled = false,
-                   quarantined = true,
-                   head_cas_version = head_cas_version + 1,
-                   updated_at = clock_timestamp()
-               WHERE company_id = $1 AND capability_id = $2
-               RETURNING company_id, capability_id, active_version_id, active_version, enabled, quarantined, head_cas_version, updated_at`,
-              [tx.companyId, capId],
-            );
-            headRow = headRes.rows[0]!;
-          } else if ((targetStatus === 'RETIRED' || targetStatus === 'REJECTED') && isHeadTarget) {
-            const headRes = await tx.client.query<RawCapabilityHeadRow>(
-              `UPDATE opc.capability_head
-               SET enabled = false,
-                   head_cas_version = head_cas_version + 1,
-                   updated_at = clock_timestamp()
-               WHERE company_id = $1 AND capability_id = $2
-               RETURNING company_id, capability_id, active_version_id, active_version, enabled, quarantined, head_cas_version, updated_at`,
-              [tx.companyId, capId],
-            );
-            headRow = headRes.rows[0]!;
-          }
-
-          let releaseView: CapabilityReleaseView | null = null;
-          if (releaseAction !== null) {
-            const releaseRow = await insertCapabilityReleaseInTx(tx.client, {
-              companyId: tx.companyId,
-              capabilityId: capId,
-              capabilityVersionId: versionId,
-              version: parseSafeIntColumn(versionRow.version, 'capability_version.version'),
-              evaluationId: releaseEvalId,
-              approverPrincipalId: tx.actor.principalId,
-              action: releaseAction,
-              reason,
-            });
-            releaseView = mapReleaseRow(releaseRow);
-          }
-
-          const eventType =
-            targetStatus === 'QUARANTINED'
-              ? 'capability.quarantined'
-              : targetStatus === 'RETIRED'
-                ? 'capability.retired'
-                : 'capability.transitioned';
-
-          return {
-            result: {
-              capability: mapCapabilityIdentityRow(identityRow),
-              version: mapCapabilityVersionRow(versionRow),
-              head: mapCapabilityHeadRow(headRow),
-              release: releaseView,
-            },
-            targetType: 'capability_version',
-            targetId: versionId,
-            auditSummary: `Transitioned capability_version ${versionId} to ${targetStatus}`,
-            events: [
-              {
-                eventType,
-                aggregateType: 'capability',
-                aggregateId: capId,
-                correlationKey: capId,
-                payload: {
-                  capabilityId: capId,
-                  capabilityVersionId: versionId,
-                  targetStatus,
-                  releaseId: releaseView?.releaseId ?? null,
-                },
-              },
-            ],
-          };
-        },
+        handler: async (tx) =>
+          await transitionCapabilityVersionInTx(tx, input, setDeniedAudit),
       }),
     bus,
   );
 }
 
-/**
- * Publishes an independently verified capability version to `CANARY` or `ACTIVE` (`PublishCapability`,
- * `human | service` only), enforcing 3-domain SoD, post-quarantine eval freshness, active dependency
- * closure, composition validation, and CAS head promotion.
- */
-export async function publishCapability(
-  bus: CommandBus,
-  input: PublishCapabilityInput,
-): Promise<CommandExecutionResult<PublishCapabilityResult>> {
+function preparePublishCapabilityInput(input: PublishCapabilityTxInput): {
+  readonly versionId: string;
+  readonly expectedCapId: CapabilityId | null;
+  readonly targetStatus: 'CANARY' | 'ACTIVE';
+  readonly expectedHeadCasVersion: number | null;
+  readonly budgetCeilingOverride: MicroUsd | undefined;
+  readonly reason: string;
+} {
   const versionId = assertUuidString(input.capabilityVersionId, 'capabilityVersionId');
   const expectedCapId =
     input.capabilityId !== undefined ? capabilityId(input.capabilityId) : null;
@@ -3071,6 +3310,201 @@ export async function publishCapability(
       ? assertMicroUsdBigInt(input.budgetCeilingMicroUsd, 'budgetCeilingMicroUsd')
       : undefined;
   const reason = input.reason !== undefined ? input.reason.trim() : `Publish as ${targetStatus}`;
+  return {
+    versionId,
+    expectedCapId,
+    targetStatus,
+    expectedHeadCasVersion,
+    budgetCeilingOverride,
+    reason,
+  };
+}
+
+/**
+ * In-transaction primitive for `publishCapability`.
+ */
+export async function publishCapabilityInTx(
+  tx: LockedCommandTx,
+  input: PublishCapabilityTxInput,
+  setDeniedAudit?: (entry: DeniedAuditEntry) => void,
+): Promise<CommandHandlerOutput<PublishCapabilityResult>> {
+  const {
+    versionId,
+    expectedCapId,
+    targetStatus,
+    expectedHeadCasVersion,
+    budgetCeilingOverride,
+    reason,
+  } = preparePublishCapabilityInput(input);
+  const noopSetDenied: (entry: DeniedAuditEntry) => void = setDeniedAudit ?? (() => undefined);
+
+  const lockedGraph = await lockCapabilityTargetGraphInTx(tx.client, tx.companyId, versionId, {
+    expectedCapId,
+    includeDependencies: true,
+  });
+  const { capId, identityRow, headRow, lockedHeads, closure } = lockedGraph;
+  let versionRow = lockedGraph.versionRow;
+
+  const headCasVersion = parseSafeIntColumn(
+    headRow.head_cas_version,
+    'capability_head.head_cas_version',
+  );
+  if (expectedHeadCasVersion !== null && headCasVersion !== expectedHeadCasVersion) {
+    throw new OpcError(
+      'CONFLICT_CAS',
+      `Capability head CAS mismatch: expected ${expectedHeadCasVersion}, got ${headCasVersion}`,
+      { capabilityId: capId, expectedHeadCasVersion, actualHeadCasVersion: headCasVersion },
+    );
+  }
+
+  if (targetStatus === 'CANARY') {
+    assertCapabilityVersionTransition(versionRow.status, 'CANARY');
+  } else {
+    if (versionRow.status !== 'EVALUATING' && versionRow.status !== 'CANARY') {
+      assertCapabilityVersionTransition(versionRow.status, 'ACTIVE');
+    }
+  }
+
+  const evalRow = await verifyEvaluationAndSodInTx(tx.client, {
+    companyId: tx.companyId,
+    actorPrincipalId: tx.actor.principalId,
+    operation: 'PublishCapability',
+    versionRow,
+    setDeniedAudit: noopSetDenied,
+  });
+
+  await verifyDependenciesAndCompositionInTx(tx.client, {
+    companyId: tx.companyId,
+    versionRow,
+    lockedHeads,
+    closure,
+    ...(budgetCeilingOverride !== undefined ? { budgetCeilingOverride } : {}),
+  });
+
+  const versionNum = parseSafeIntColumn(versionRow.version, 'capability_version.version');
+  const createdReleases: CapabilityReleaseView[] = [];
+
+  if (targetStatus === 'CANARY') {
+    versionRow = await updateCapabilityVersionStatusInTx(
+      tx.client,
+      tx.companyId,
+      versionId,
+      'CANARY',
+    );
+    const relRow = await insertCapabilityReleaseInTx(tx.client, {
+      companyId: tx.companyId,
+      capabilityId: capId,
+      capabilityVersionId: versionId,
+      version: versionNum,
+      evaluationId: evalRow.id,
+      approverPrincipalId: tx.actor.principalId,
+      action: 'CANARY',
+      reason,
+    });
+    createdReleases.push(mapReleaseRow(relRow));
+  } else {
+    if (versionRow.status === 'EVALUATING') {
+      versionRow = await updateCapabilityVersionStatusInTx(
+        tx.client,
+        tx.companyId,
+        versionId,
+        'CANARY',
+      );
+      const canaryRelRow = await insertCapabilityReleaseInTx(tx.client, {
+        companyId: tx.companyId,
+        capabilityId: capId,
+        capabilityVersionId: versionId,
+        version: versionNum,
+        evaluationId: evalRow.id,
+        approverPrincipalId: tx.actor.principalId,
+        action: 'CANARY',
+        reason: `${reason} (canary gate)`,
+      });
+      createdReleases.push(mapReleaseRow(canaryRelRow));
+    }
+    versionRow = await updateCapabilityVersionStatusInTx(
+      tx.client,
+      tx.companyId,
+      versionId,
+      'ACTIVE',
+    );
+    const promoteRelRow = await insertCapabilityReleaseInTx(tx.client, {
+      companyId: tx.companyId,
+      capabilityId: capId,
+      capabilityVersionId: versionId,
+      version: versionNum,
+      evaluationId: evalRow.id,
+      approverPrincipalId: tx.actor.principalId,
+      action: 'PROMOTE',
+      reason,
+    });
+    createdReleases.push(mapReleaseRow(promoteRelRow));
+  }
+
+  const updatedHeadRes = await tx.client.query<RawCapabilityHeadRow>(
+    `UPDATE opc.capability_head
+     SET active_version_id = $3,
+         active_version = $4,
+         enabled = true,
+         quarantined = false,
+         head_cas_version = head_cas_version + 1,
+         updated_at = clock_timestamp()
+     WHERE company_id = $1 AND capability_id = $2 AND head_cas_version = $5
+     RETURNING company_id, capability_id, active_version_id, active_version, enabled, quarantined, head_cas_version, updated_at`,
+    [tx.companyId, capId, versionId, versionNum, headCasVersion],
+  );
+  const updatedHeadRow = updatedHeadRes.rows[0];
+  if (updatedHeadRow === undefined) {
+    throw new OpcError('CONFLICT_CAS', 'Capability head CAS update conflicted', {
+      capabilityId: capId,
+    });
+  }
+
+  const finalRelease = createdReleases[createdReleases.length - 1]!;
+  const capabilityView = mapCapabilityIdentityRow(identityRow);
+  const versionView = mapCapabilityVersionRow(versionRow);
+  const headView = mapCapabilityHeadRow(updatedHeadRow);
+
+  return {
+    result: {
+      capability: capabilityView,
+      version: versionView,
+      head: headView,
+      release: finalRelease,
+      releases: createdReleases,
+    },
+    targetType: 'capability',
+    targetId: capId,
+    auditSummary: `Published capability ${identityRow.slug} v${versionNum} as ${targetStatus}`,
+    events: [
+      {
+        eventType: 'capability.published',
+        aggregateType: 'capability',
+        aggregateId: capId,
+        correlationKey: capId,
+        payload: {
+          capabilityId: capId,
+          capabilityVersionId: versionId,
+          slug: identityRow.slug,
+          version: versionNum,
+          targetStatus,
+          releaseId: finalRelease.releaseId,
+        },
+      },
+    ],
+  };
+}
+
+/**
+ * Publishes an independently verified capability version to `CANARY` or `ACTIVE` (`PublishCapability`,
+ * `human | service` only), enforcing 3-domain SoD, post-quarantine eval freshness, active dependency
+ * closure, composition validation, and CAS head promotion.
+ */
+export async function publishCapability(
+  bus: CommandBus,
+  input: PublishCapabilityInput,
+): Promise<CommandExecutionResult<PublishCapabilityResult>> {
+  const prepared = preparePublishCapabilityInput(input);
 
   return await executeWithDeniedAudit(
     async (setDeniedAudit) =>
@@ -3081,21 +3515,23 @@ export async function publishCapability(
         idempotencyKey: input.idempotencyKey,
         payload: {
           action: 'publish_capability',
-          capabilityId: expectedCapId,
-          capabilityVersionId: versionId,
-          targetStatus,
-          expectedHeadCasVersion,
-          budgetCeilingMicroUsd: budgetCeilingOverride?.toString() ?? null,
-          reason,
+          capabilityId: prepared.expectedCapId,
+          capabilityVersionId: prepared.versionId,
+          targetStatus: prepared.targetStatus,
+          expectedHeadCasVersion: prepared.expectedHeadCasVersion,
+          budgetCeilingMicroUsd: prepared.budgetCeilingOverride?.toString() ?? null,
+          reason: prepared.reason,
         },
         resolveAuthContext: async (tx) => {
-          const checks: TenantRefCheck[] = [{ table: 'opc.capability_version', id: versionId }];
-          if (expectedCapId !== null) {
-            checks.push({ table: 'opc.capability_identity', id: expectedCapId });
+          const checks: TenantRefCheck[] = [
+            { table: 'opc.capability_version', id: prepared.versionId },
+          ];
+          if (prepared.expectedCapId !== null) {
+            checks.push({ table: 'opc.capability_identity', id: prepared.expectedCapId });
           }
           const verRes = await tx.client.query<{ readonly dependencies_json: unknown }>(
             'SELECT dependencies_json FROM opc.capability_version WHERE id = $1',
-            [versionId],
+            [prepared.versionId],
           );
           const depIds = parseJsonStringArray(verRes.rows[0]?.dependencies_json);
           for (const depId of depIds) {
@@ -3105,220 +3541,190 @@ export async function publishCapability(
           }
           return await collectNestedCompanyContext(tx.client, tx.companyId, checks);
         },
-        handler: async (tx) => {
-          const prelimRes = await tx.client.query<{
-            readonly capability_id: string;
-            readonly dependencies_json: unknown;
-          }>(
-            `SELECT capability_id, dependencies_json
-             FROM opc.capability_version
-             WHERE company_id = $1 AND id = $2`,
-            [tx.companyId, versionId],
-          );
-          const prelim = prelimRes.rows[0];
-          if (prelim === undefined) {
-            throw new OpcError(
-              'NOT_FOUND_OR_FORBIDDEN',
-              'Capability version not found or access denied',
-            );
-          }
-
-          const capId = capabilityId(prelim.capability_id);
-          if (expectedCapId !== null && expectedCapId !== capId) {
-            throw new OpcError(
-              'VALIDATION_ERROR',
-              'capabilityVersionId does not belong to specified capabilityId',
-              { capabilityId: expectedCapId, actualCapabilityId: capId, capabilityVersionId: versionId },
-            );
-          }
-
-          const directDepIds = parseJsonStringArray(prelim.dependencies_json).map((d) =>
-            capabilityId(d),
-          );
-          const closure = await collectTransitiveDependencyClosureInTx(tx.client, {
-            companyId: tx.companyId,
-            rootCapabilityId: capId,
-            rootVersionId: versionId,
-            initialDependencies: directDepIds,
-          });
-          const locked = await lockCapabilityAggregateSetInTx(tx.client, tx.companyId, [
-            capId,
-            ...closure.dependencyCapabilityIds,
-          ]);
-          const identityRow = locked.identities.get(capId);
-          const headRow = locked.heads.get(capId);
-          if (identityRow === undefined || headRow === undefined) {
-            throw new OpcError(
-              'NOT_FOUND_OR_FORBIDDEN',
-              'Capability identity or head not found or access denied',
-            );
-          }
-
-          let versionRow = await loadCapabilityVersionByIdInTx(
-            tx.client,
-            tx.companyId,
-            versionId,
-            true,
-          );
-          if (versionRow === null) {
-            throw new OpcError(
-              'NOT_FOUND_OR_FORBIDDEN',
-              'Capability version not found or access denied',
-            );
-          }
-
-          const headCasVersion = parseSafeIntColumn(
-            headRow.head_cas_version,
-            'capability_head.head_cas_version',
-          );
-          if (expectedHeadCasVersion !== null && headCasVersion !== expectedHeadCasVersion) {
-            throw new OpcError(
-              'CONFLICT_CAS',
-              `Capability head CAS mismatch: expected ${expectedHeadCasVersion}, got ${headCasVersion}`,
-              { capabilityId: capId, expectedHeadCasVersion, actualHeadCasVersion: headCasVersion },
-            );
-          }
-
-          if (targetStatus === 'CANARY') {
-            assertCapabilityVersionTransition(versionRow.status, 'CANARY');
-          } else {
-            if (versionRow.status !== 'EVALUATING' && versionRow.status !== 'CANARY') {
-              assertCapabilityVersionTransition(versionRow.status, 'ACTIVE');
-            }
-          }
-
-          const evalRow = await verifyEvaluationAndSodInTx(tx.client, {
-            companyId: tx.companyId,
-            actorPrincipalId: tx.actor.principalId,
-            operation: 'PublishCapability',
-            versionRow,
-            setDeniedAudit,
-          });
-
-          await verifyDependenciesAndCompositionInTx(tx.client, {
-            companyId: tx.companyId,
-            versionRow,
-            lockedHeads: locked.heads,
-            closure,
-            ...(budgetCeilingOverride !== undefined ? { budgetCeilingOverride } : {}),
-          });
-
-          const versionNum = parseSafeIntColumn(versionRow.version, 'capability_version.version');
-          const createdReleases: CapabilityReleaseView[] = [];
-
-          if (targetStatus === 'CANARY') {
-            versionRow = await updateCapabilityVersionStatusInTx(
-              tx.client,
-              tx.companyId,
-              versionId,
-              'CANARY',
-            );
-            const relRow = await insertCapabilityReleaseInTx(tx.client, {
-              companyId: tx.companyId,
-              capabilityId: capId,
-              capabilityVersionId: versionId,
-              version: versionNum,
-              evaluationId: evalRow.id,
-              approverPrincipalId: tx.actor.principalId,
-              action: 'CANARY',
-              reason,
-            });
-            createdReleases.push(mapReleaseRow(relRow));
-          } else {
-            if (versionRow.status === 'EVALUATING') {
-              versionRow = await updateCapabilityVersionStatusInTx(
-                tx.client,
-                tx.companyId,
-                versionId,
-                'CANARY',
-              );
-              const canaryRelRow = await insertCapabilityReleaseInTx(tx.client, {
-                companyId: tx.companyId,
-                capabilityId: capId,
-                capabilityVersionId: versionId,
-                version: versionNum,
-                evaluationId: evalRow.id,
-                approverPrincipalId: tx.actor.principalId,
-                action: 'CANARY',
-                reason: `${reason} (canary gate)`,
-              });
-              createdReleases.push(mapReleaseRow(canaryRelRow));
-            }
-            versionRow = await updateCapabilityVersionStatusInTx(
-              tx.client,
-              tx.companyId,
-              versionId,
-              'ACTIVE',
-            );
-            const promoteRelRow = await insertCapabilityReleaseInTx(tx.client, {
-              companyId: tx.companyId,
-              capabilityId: capId,
-              capabilityVersionId: versionId,
-              version: versionNum,
-              evaluationId: evalRow.id,
-              approverPrincipalId: tx.actor.principalId,
-              action: 'PROMOTE',
-              reason,
-            });
-            createdReleases.push(mapReleaseRow(promoteRelRow));
-          }
-
-          const updatedHeadRes = await tx.client.query<RawCapabilityHeadRow>(
-            `UPDATE opc.capability_head
-             SET active_version_id = $3,
-                 active_version = $4,
-                 enabled = true,
-                 quarantined = false,
-                 head_cas_version = head_cas_version + 1,
-                 updated_at = clock_timestamp()
-             WHERE company_id = $1 AND capability_id = $2 AND head_cas_version = $5
-             RETURNING company_id, capability_id, active_version_id, active_version, enabled, quarantined, head_cas_version, updated_at`,
-            [tx.companyId, capId, versionId, versionNum, headCasVersion],
-          );
-          const updatedHeadRow = updatedHeadRes.rows[0];
-          if (updatedHeadRow === undefined) {
-            throw new OpcError('CONFLICT_CAS', 'Capability head CAS update conflicted', {
-              capabilityId: capId,
-            });
-          }
-
-          const finalRelease = createdReleases[createdReleases.length - 1]!;
-          const capabilityView = mapCapabilityIdentityRow(identityRow);
-          const versionView = mapCapabilityVersionRow(versionRow);
-          const headView = mapCapabilityHeadRow(updatedHeadRow);
-
-          return {
-            result: {
-              capability: capabilityView,
-              version: versionView,
-              head: headView,
-              release: finalRelease,
-              releases: createdReleases,
-            },
-            targetType: 'capability',
-            targetId: capId,
-            auditSummary: `Published capability ${identityRow.slug} v${versionNum} as ${targetStatus}`,
-            events: [
-              {
-                eventType: 'capability.published',
-                aggregateType: 'capability',
-                aggregateId: capId,
-                correlationKey: capId,
-                payload: {
-                  capabilityId: capId,
-                  capabilityVersionId: versionId,
-                  slug: identityRow.slug,
-                  version: versionNum,
-                  targetStatus,
-                  releaseId: finalRelease.releaseId,
-                },
-              },
-            ],
-          };
-        },
+        handler: async (tx) => await publishCapabilityInTx(tx, input, setDeniedAudit),
       }),
     bus,
   );
+}
+
+function prepareQuarantineOrRevokeInput(input: QuarantineOrRevokeCapabilityTxInput): {
+  readonly capId: CapabilityId;
+  readonly requestedVersionId: string | null;
+  readonly action: 'QUARANTINE' | 'REVOKE';
+  readonly reason: string;
+} {
+  const capId = capabilityId(input.capabilityId);
+  const requestedVersionId =
+    input.versionId !== undefined ? assertUuidString(input.versionId, 'versionId') : null;
+  if (input.action !== 'QUARANTINE' && input.action !== 'REVOKE') {
+    throw new OpcError('VALIDATION_ERROR', `action must be 'QUARANTINE' or 'REVOKE'`, {
+      action: input.action,
+    });
+  }
+  const action = input.action;
+  const reason = assertNonEmptyText(input.reason, 'reason');
+  return { capId, requestedVersionId, action, reason };
+}
+
+/**
+ * In-transaction primitive for `quarantineOrRevokeCapability`.
+ */
+export async function quarantineOrRevokeCapabilityInTx(
+  tx: LockedCommandTx,
+  input: QuarantineOrRevokeCapabilityTxInput,
+): Promise<CommandHandlerOutput<QuarantineOrRevokeCapabilityResult>> {
+  const { capId, requestedVersionId, action, reason } = prepareQuarantineOrRevokeInput(input);
+
+  const locked = await lockCapabilityAggregateSetInTx(tx.client, tx.companyId, [capId]);
+  const identityRow = locked.identities.get(capId);
+  const headRow = locked.heads.get(capId);
+  if (identityRow === undefined || headRow === undefined) {
+    throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Capability not found or access denied');
+  }
+
+  const targetVersionRows: RawCapabilityVersionRow[] = [];
+  if (requestedVersionId !== null) {
+    const res = await tx.client.query<RawCapabilityVersionRow>(
+      `SELECT company_id, id, capability_id, version, kind, status, producer_principal_id,
+              content_hash, artifact_ref, spec_json, scope_ceiling_json, dependencies_json,
+              worst_case_cost_micro_usd, last_evaluation_id, last_quarantined_eval_id,
+              quarantined_at, quarantined_at_seq, created_at, updated_at
+       FROM opc.capability_version
+       WHERE company_id = $1 AND capability_id = $2 AND id = $3
+       FOR UPDATE`,
+      [tx.companyId, capId, requestedVersionId],
+    );
+    const found = res.rows[0];
+    if (found === undefined) {
+      throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Capability version not found or access denied');
+    }
+    if (TERMINAL_STATUS_SET.has(found.status)) {
+      throw new OpcError(
+        'INVALID_STATE_TRANSITION',
+        `Cannot ${action} capability version in terminal ${found.status} status`,
+        { capabilityVersionId: found.id, status: found.status },
+      );
+    }
+    targetVersionRows.push(found);
+  } else {
+    const allVerRes = await tx.client.query<RawCapabilityVersionRow>(
+      `SELECT company_id, id, capability_id, version, kind, status, producer_principal_id,
+              content_hash, artifact_ref, spec_json, scope_ceiling_json, dependencies_json,
+              worst_case_cost_micro_usd, last_evaluation_id, last_quarantined_eval_id,
+              quarantined_at, quarantined_at_seq, created_at, updated_at
+       FROM opc.capability_version
+       WHERE company_id = $1 AND capability_id = $2
+       ORDER BY version DESC
+       FOR UPDATE`,
+      [tx.companyId, capId],
+    );
+    if (allVerRes.rows.length === 0) {
+      throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Capability version not found or access denied');
+    }
+    const nonTerminal = allVerRes.rows.filter((v) => !TERMINAL_STATUS_SET.has(v.status));
+    if (nonTerminal.length === 0) {
+      throw new OpcError(
+        'INVALID_STATE_TRANSITION',
+        `Cannot ${action} capability: all versions are already in terminal status`,
+        { capabilityId: capId },
+      );
+    }
+    targetVersionRows.push(...nonTerminal);
+  }
+
+  const updatedVersions: RawCapabilityVersionRow[] = [];
+  const createdReleases: RawReleaseRow[] = [];
+  for (let ver of targetVersionRows) {
+    if (ver.status === 'DRAFT') {
+      ver = await updateCapabilityVersionStatusInTx(tx.client, tx.companyId, ver.id, 'EVALUATING');
+    }
+    if (ver.status !== 'QUARANTINED') {
+      ver = await updateCapabilityVersionStatusInTx(tx.client, tx.companyId, ver.id, 'QUARANTINED');
+    }
+    if (action === 'REVOKE') {
+      ver = await updateCapabilityVersionStatusInTx(tx.client, tx.companyId, ver.id, 'RETIRED');
+    }
+    updatedVersions.push(ver);
+
+    const relRow = await insertCapabilityReleaseInTx(tx.client, {
+      companyId: tx.companyId,
+      capabilityId: capId,
+      capabilityVersionId: ver.id,
+      version: parseSafeIntColumn(ver.version, 'capability_version.version'),
+      evaluationId: ver.last_evaluation_id,
+      approverPrincipalId: tx.actor.principalId,
+      action,
+      reason,
+    });
+    createdReleases.push(relRow);
+  }
+
+  const primaryIdx =
+    headRow.active_version_id !== null
+      ? Math.max(
+          0,
+          updatedVersions.findIndex((v) => v.id === headRow.active_version_id),
+        )
+      : 0;
+  const targetVersionRow = updatedVersions[primaryIdx]!;
+  const releaseRow = createdReleases[primaryIdx]!;
+
+  const shouldDisableHead =
+    requestedVersionId === null ||
+    headRow.active_version_id === null ||
+    headRow.active_version_id === targetVersionRow.id;
+
+  let updatedHeadRow = headRow;
+  if (shouldDisableHead) {
+    const updatedHeadRes = await tx.client.query<RawCapabilityHeadRow>(
+      `UPDATE opc.capability_head
+       SET enabled = false,
+           quarantined = true,
+           head_cas_version = head_cas_version + 1,
+           updated_at = clock_timestamp()
+       WHERE company_id = $1 AND capability_id = $2
+       RETURNING company_id, capability_id, active_version_id, active_version, enabled, quarantined, head_cas_version, updated_at`,
+      [tx.companyId, capId],
+    );
+    updatedHeadRow = updatedHeadRes.rows[0]!;
+  }
+
+  const eventType = action === 'REVOKE' ? 'capability.revoked' : 'capability.quarantined';
+  const capabilityView = mapCapabilityIdentityRow(identityRow);
+  const versionView = mapCapabilityVersionRow(targetVersionRow);
+  const headView = mapCapabilityHeadRow(updatedHeadRow);
+  const releaseView = mapReleaseRow(releaseRow);
+
+  return {
+    result: {
+      capability: capabilityView,
+      version: versionView,
+      head: headView,
+      release: releaseView,
+      headDisabled: shouldDisableHead,
+    },
+    targetType: 'capability',
+    targetId: capId,
+    auditSummary: `${action} capability ${identityRow.slug} (${updatedVersions.length} version(s)): ${reason}`,
+    events: [
+      {
+        eventType,
+        aggregateType: 'capability',
+        aggregateId: capId,
+        correlationKey: capId,
+        payload: {
+          capabilityId: capId,
+          capabilityVersionId: targetVersionRow.id,
+          affectedVersionIds: updatedVersions.map((v) => v.id),
+          slug: identityRow.slug,
+          action,
+          reason,
+          headDisabled: shouldDisableHead,
+          releaseId: releaseView.releaseId,
+        },
+      },
+    ],
+  };
 }
 
 /**
@@ -3331,16 +3737,7 @@ export async function quarantineOrRevokeCapability(
   bus: CommandBus,
   input: QuarantineOrRevokeCapabilityInput,
 ): Promise<CommandExecutionResult<QuarantineOrRevokeCapabilityResult>> {
-  const capId = capabilityId(input.capabilityId);
-  const requestedVersionId =
-    input.versionId !== undefined ? assertUuidString(input.versionId, 'versionId') : null;
-  if (input.action !== 'QUARANTINE' && input.action !== 'REVOKE') {
-    throw new OpcError('VALIDATION_ERROR', `action must be 'QUARANTINE' or 'REVOKE'`, {
-      action: input.action,
-    });
-  }
-  const action = input.action;
-  const reason = assertNonEmptyText(input.reason, 'reason');
+  const prepared = prepareQuarantineOrRevokeInput(input);
 
   const execResult = await bus.execute<QuarantineOrRevokeCapabilityResult>({
     command: 'PublishCapability',
@@ -3349,192 +3746,17 @@ export async function quarantineOrRevokeCapability(
     idempotencyKey: input.idempotencyKey,
     payload: {
       action: 'quarantine_or_revoke_capability',
-      capabilityId: capId,
-      versionId: requestedVersionId,
-      releaseAction: action,
-      reason,
+      capabilityId: prepared.capId,
+      versionId: prepared.requestedVersionId,
+      releaseAction: prepared.action,
+      reason: prepared.reason,
     },
     resolveAuthContext: async (tx) =>
       await collectNestedCompanyContext(tx.client, tx.companyId, [
-        { table: 'opc.capability_identity', id: capId },
-        { table: 'opc.capability_version', id: requestedVersionId },
+        { table: 'opc.capability_identity', id: prepared.capId },
+        { table: 'opc.capability_version', id: prepared.requestedVersionId },
       ]),
-    handler: async (tx) => {
-      const locked = await lockCapabilityAggregateSetInTx(tx.client, tx.companyId, [capId]);
-      const identityRow = locked.identities.get(capId);
-      const headRow = locked.heads.get(capId);
-      if (identityRow === undefined || headRow === undefined) {
-        throw new OpcError(
-          'NOT_FOUND_OR_FORBIDDEN',
-          'Capability not found or access denied',
-        );
-      }
-
-      const targetVersionRows: RawCapabilityVersionRow[] = [];
-      if (requestedVersionId !== null) {
-        const res = await tx.client.query<RawCapabilityVersionRow>(
-          `SELECT company_id, id, capability_id, version, kind, status, producer_principal_id,
-                  content_hash, artifact_ref, spec_json, scope_ceiling_json, dependencies_json,
-                  worst_case_cost_micro_usd, last_evaluation_id, last_quarantined_eval_id,
-                  quarantined_at, quarantined_at_seq, created_at, updated_at
-           FROM opc.capability_version
-           WHERE company_id = $1 AND capability_id = $2 AND id = $3
-           FOR UPDATE`,
-          [tx.companyId, capId, requestedVersionId],
-        );
-        const found = res.rows[0];
-        if (found === undefined) {
-          throw new OpcError(
-            'NOT_FOUND_OR_FORBIDDEN',
-            'Capability version not found or access denied',
-          );
-        }
-        if (TERMINAL_STATUS_SET.has(found.status)) {
-          throw new OpcError(
-            'INVALID_STATE_TRANSITION',
-            `Cannot ${action} capability version in terminal ${found.status} status`,
-            { capabilityVersionId: found.id, status: found.status },
-          );
-        }
-        targetVersionRows.push(found);
-      } else {
-        const allVerRes = await tx.client.query<RawCapabilityVersionRow>(
-          `SELECT company_id, id, capability_id, version, kind, status, producer_principal_id,
-                  content_hash, artifact_ref, spec_json, scope_ceiling_json, dependencies_json,
-                  worst_case_cost_micro_usd, last_evaluation_id, last_quarantined_eval_id,
-                  quarantined_at, quarantined_at_seq, created_at, updated_at
-           FROM opc.capability_version
-           WHERE company_id = $1 AND capability_id = $2
-           ORDER BY version DESC
-           FOR UPDATE`,
-          [tx.companyId, capId],
-        );
-        if (allVerRes.rows.length === 0) {
-          throw new OpcError(
-            'NOT_FOUND_OR_FORBIDDEN',
-            'Capability version not found or access denied',
-          );
-        }
-        const nonTerminal = allVerRes.rows.filter((v) => !TERMINAL_STATUS_SET.has(v.status));
-        if (nonTerminal.length === 0) {
-          throw new OpcError(
-            'INVALID_STATE_TRANSITION',
-            `Cannot ${action} capability: all versions are already in terminal status`,
-            { capabilityId: capId },
-          );
-        }
-        targetVersionRows.push(...nonTerminal);
-      }
-
-      const updatedVersions: RawCapabilityVersionRow[] = [];
-      const createdReleases: RawReleaseRow[] = [];
-      for (let ver of targetVersionRows) {
-        if (ver.status === 'DRAFT') {
-          ver = await updateCapabilityVersionStatusInTx(
-            tx.client,
-            tx.companyId,
-            ver.id,
-            'EVALUATING',
-          );
-        }
-        if (ver.status !== 'QUARANTINED') {
-          ver = await updateCapabilityVersionStatusInTx(
-            tx.client,
-            tx.companyId,
-            ver.id,
-            'QUARANTINED',
-          );
-        }
-        if (action === 'REVOKE') {
-          ver = await updateCapabilityVersionStatusInTx(
-            tx.client,
-            tx.companyId,
-            ver.id,
-            'RETIRED',
-          );
-        }
-        updatedVersions.push(ver);
-
-        const relRow = await insertCapabilityReleaseInTx(tx.client, {
-          companyId: tx.companyId,
-          capabilityId: capId,
-          capabilityVersionId: ver.id,
-          version: parseSafeIntColumn(ver.version, 'capability_version.version'),
-          evaluationId: ver.last_evaluation_id,
-          approverPrincipalId: tx.actor.principalId,
-          action,
-          reason,
-        });
-        createdReleases.push(relRow);
-      }
-
-      const primaryIdx =
-        headRow.active_version_id !== null
-          ? Math.max(
-              0,
-              updatedVersions.findIndex((v) => v.id === headRow.active_version_id),
-            )
-          : 0;
-      const targetVersionRow = updatedVersions[primaryIdx]!;
-      const releaseRow = createdReleases[primaryIdx]!;
-
-      const shouldDisableHead =
-        requestedVersionId === null ||
-        headRow.active_version_id === null ||
-        headRow.active_version_id === targetVersionRow.id;
-
-      let updatedHeadRow = headRow;
-      if (shouldDisableHead) {
-        const updatedHeadRes = await tx.client.query<RawCapabilityHeadRow>(
-          `UPDATE opc.capability_head
-           SET enabled = false,
-               quarantined = true,
-               head_cas_version = head_cas_version + 1,
-               updated_at = clock_timestamp()
-           WHERE company_id = $1 AND capability_id = $2
-           RETURNING company_id, capability_id, active_version_id, active_version, enabled, quarantined, head_cas_version, updated_at`,
-          [tx.companyId, capId],
-        );
-        updatedHeadRow = updatedHeadRes.rows[0]!;
-      }
-
-      const eventType = action === 'REVOKE' ? 'capability.revoked' : 'capability.quarantined';
-      const capabilityView = mapCapabilityIdentityRow(identityRow);
-      const versionView = mapCapabilityVersionRow(targetVersionRow);
-      const headView = mapCapabilityHeadRow(updatedHeadRow);
-      const releaseView = mapReleaseRow(releaseRow);
-
-      return {
-        result: {
-          capability: capabilityView,
-          version: versionView,
-          head: headView,
-          release: releaseView,
-          headDisabled: shouldDisableHead,
-        },
-        targetType: 'capability',
-        targetId: capId,
-        auditSummary: `${action} capability ${identityRow.slug} (${updatedVersions.length} version(s)): ${reason}`,
-        events: [
-          {
-            eventType,
-            aggregateType: 'capability',
-            aggregateId: capId,
-            correlationKey: capId,
-            payload: {
-              capabilityId: capId,
-              capabilityVersionId: targetVersionRow.id,
-              affectedVersionIds: updatedVersions.map((v) => v.id),
-              slug: identityRow.slug,
-              action,
-              reason,
-              headDisabled: shouldDisableHead,
-              releaseId: releaseView.releaseId,
-            },
-          },
-        ],
-      };
-    },
+    handler: async (tx) => await quarantineOrRevokeCapabilityInTx(tx, input),
   });
 
   if (!execResult.replayed && execResult.result.headDisabled && input.onDisabled !== undefined) {
