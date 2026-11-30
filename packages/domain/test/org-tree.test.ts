@@ -319,6 +319,50 @@ describe('computeOrgLcaRoute', () => {
     expect(directRoute.hops).toEqual([MEDIA, ENGINEERING]);
     expect(directRoute.hopCount).toBe(1);
     expect(directRoute.totalHopCount).toBe(1);
+
+    // Active matching policy with omitted estimatedCostMicroUsd -> VALIDATION_ERROR (never defaults to 0n)
+    expectOpcError(
+      () =>
+        computeOrgLcaRoute({
+          nodes: makeStandardTree(),
+          sourceOrgId: MEDIA,
+          targetOrgId: ENGINEERING,
+          purpose: 'fast_render',
+          capabilityRef: 'render.video.v1',
+          requestDirectCall: true,
+          directCallPolicy: {
+            sourceOrgId: MEDIA,
+            targetOrgId: ENGINEERING,
+            capabilityRef: 'render.video.v1',
+            active: true,
+            maxCostMicroUsd: microUsd(100_000n),
+          },
+          maxHops: 4,
+          maxDepth: 2,
+        }),
+      'VALIDATION_ERROR',
+    );
+
+    // Explicit microUsd(0n) estimate succeeds when policy allows
+    const zeroCostDirect = computeOrgLcaRoute({
+      nodes: makeStandardTree(),
+      sourceOrgId: MEDIA,
+      targetOrgId: ENGINEERING,
+      purpose: 'fast_render',
+      capabilityRef: 'render.video.v1',
+      requestDirectCall: true,
+      directCallPolicy: {
+        sourceOrgId: MEDIA,
+        targetOrgId: ENGINEERING,
+        capabilityRef: 'render.video.v1',
+        active: true,
+        maxCostMicroUsd: microUsd(0n),
+      },
+      maxHops: 4,
+      maxDepth: 2,
+      estimatedCostMicroUsd: microUsd(0n),
+    });
+    expect(zeroCostDirect.directCallUsed).toBe(true);
   });
 
   it('rejects maxHops/maxDepth overflow and non-monotonic hop/depth counters', () => {
@@ -530,6 +574,7 @@ describe('evaluateDataReleaseGate', () => {
       allowedReturnScopes: ['public.news'],
       requestedScopes: ['public.news', 'finance.secret'],
       sourceGrants: validGrants,
+      requiredPermissions: ['org.request.route'],
     });
     expect(restricted.allowed).toBe(false);
     if (!restricted.allowed) {
@@ -548,6 +593,7 @@ describe('evaluateDataReleaseGate', () => {
       allowedReturnScopes: ['public.*'],
       requestedScopes: ['public.news'],
       sourceGrants: validGrants,
+      requiredPermissions: ['org.request.route'],
     });
     expect(wildcardEscape.allowed).toBe(false);
     if (!wildcardEscape.allowed) {
@@ -569,6 +615,7 @@ describe('evaluateDataReleaseGate', () => {
       allowedReturnScopes: ['public.news'],
       requestedScopes: ['public.news'],
       sourceGrants: validGrants,
+      requiredPermissions: ['org.request.route'],
     });
     expect(wrongReturn.allowed).toBe(false);
     if (!wrongReturn.allowed) expect(wrongReturn.code).toBe('FORBIDDEN');
@@ -585,6 +632,7 @@ describe('evaluateDataReleaseGate', () => {
       allowedReturnScopes: ['public.news'],
       requestedScopes: ['public.news'],
       sourceGrants: validGrants,
+      requiredPermissions: ['org.request.route'],
     });
     expect(wrongPurpose.allowed).toBe(false);
     if (!wrongPurpose.allowed) expect(wrongPurpose.code).toBe('FORBIDDEN');
@@ -618,6 +666,7 @@ describe('evaluateDataReleaseGate', () => {
       allowedReturnScopes: ['public.news'],
       requestedScopes: ['public.news'],
       sourceGrants: [{ permission: 'org.request.route', expiresAtMs: NOW_MS }],
+      requiredPermissions: ['org.request.route'],
     });
     expect(expiredGrant.allowed).toBe(false);
     if (!expiredGrant.allowed) expect(expiredGrant.code).toBe('FORBIDDEN');
@@ -635,6 +684,7 @@ describe('evaluateDataReleaseGate', () => {
       allowedReturnScopes: ['public.news'],
       requestedScopes: ['public.news'],
       sourceGrants: validGrants,
+      requiredPermissions: ['org.request.route'],
     });
     expect(revokedPrincipal.allowed).toBe(false);
     if (!revokedPrincipal.allowed) expect(revokedPrincipal.code).toBe('FORBIDDEN');
@@ -653,8 +703,75 @@ describe('evaluateDataReleaseGate', () => {
       allowedReturnScopes: ['public.news'],
       requestedScopes: ['public.news'],
       sourceGrants: validGrants,
+      requiredPermissions: ['org.request.route'],
     });
     expect(staleEpoch.allowed).toBe(false);
     if (!staleEpoch.allowed) expect(staleEpoch.code).toBe('FORBIDDEN');
+  });
+
+  it('fails closed on empty/missing requiredPermissions, unrelated active grants, and blank grant permissions', () => {
+    const emptyRequired = evaluateDataReleaseGate({
+      nowMs: NOW_MS,
+      sourcePrincipalActive: true,
+      sourceStatus: 'ACTIVE',
+      expectedReturnToOrgId: MEDIA,
+      actualReturnToOrgId: MEDIA,
+      expectedPurpose: 'asset_render',
+      actualPurpose: 'asset_render',
+      allowedReturnScopes: ['public.news'],
+      requestedScopes: ['public.news'],
+      sourceGrants: validGrants,
+      requiredPermissions: [],
+    });
+    expect(emptyRequired.allowed).toBe(false);
+    if (!emptyRequired.allowed) expect(emptyRequired.code).toBe('FORBIDDEN');
+
+    const missingRequired = evaluateDataReleaseGate({
+      nowMs: NOW_MS,
+      sourcePrincipalActive: true,
+      sourceStatus: 'ACTIVE',
+      expectedReturnToOrgId: MEDIA,
+      actualReturnToOrgId: MEDIA,
+      expectedPurpose: 'asset_render',
+      actualPurpose: 'asset_render',
+      allowedReturnScopes: ['public.news'],
+      requestedScopes: ['public.news'],
+      sourceGrants: validGrants,
+      requiredPermissions: undefined as unknown as readonly string[],
+    });
+    expect(missingRequired.allowed).toBe(false);
+    if (!missingRequired.allowed) expect(missingRequired.code).toBe('FORBIDDEN');
+
+    const unrelatedOnly = evaluateDataReleaseGate({
+      nowMs: NOW_MS,
+      sourcePrincipalActive: true,
+      sourceStatus: 'ACTIVE',
+      expectedReturnToOrgId: MEDIA,
+      actualReturnToOrgId: MEDIA,
+      expectedPurpose: 'asset_render',
+      actualPurpose: 'asset_render',
+      allowedReturnScopes: ['public.news'],
+      requestedScopes: ['public.news'],
+      sourceGrants: [{ permission: 'view.query', expiresAtMs: NOW_MS + 60_000 }],
+      requiredPermissions: ['org.request.route'],
+    });
+    expect(unrelatedOnly.allowed).toBe(false);
+    if (!unrelatedOnly.allowed) expect(unrelatedOnly.code).toBe('FORBIDDEN');
+
+    const blankGrantPermission = evaluateDataReleaseGate({
+      nowMs: NOW_MS,
+      sourcePrincipalActive: true,
+      sourceStatus: 'ACTIVE',
+      expectedReturnToOrgId: MEDIA,
+      actualReturnToOrgId: MEDIA,
+      expectedPurpose: 'asset_render',
+      actualPurpose: 'asset_render',
+      allowedReturnScopes: ['public.news'],
+      requestedScopes: ['public.news'],
+      sourceGrants: [{ permission: '' }, { permission: '   ' }],
+      requiredPermissions: [''],
+    });
+    expect(blankGrantPermission.allowed).toBe(false);
+    if (!blankGrantPermission.allowed) expect(blankGrantPermission.code).toBe('FORBIDDEN');
   });
 });

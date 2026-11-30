@@ -255,9 +255,18 @@ describe('Evolution Firewall & 3-domain Separation of Duties', () => {
     if (!protoKey.allowed) {
       expect(protoKey.code).toBe('FORBIDDEN');
     }
+
+    const emptyDomains = evaluateEvolutionFirewall({
+      touchedDomains: [],
+      authorPrincipalId: AUTHOR,
+    });
+    expect(emptyDomains.allowed).toBe(false);
+    if (!emptyDomains.allowed) {
+      expect(emptyDomains.code).toBe('FORBIDDEN');
+    }
   });
 
-  it('rejects self-review, self-eval, and self-approve SoD violations and passes distinct principals', () => {
+  it('rejects self-review, self-eval, self-approve, and omitted compilerPrincipalId SoD gaps while passing distinct principals', () => {
     const valid = evaluateEvolutionFirewall({
       touchedDomains: ['agent_blueprint', 'media_ops'],
       authorPrincipalId: AUTHOR,
@@ -312,6 +321,27 @@ describe('Evolution Firewall & 3-domain Separation of Duties', () => {
       if (!selfApprove.allowed) {
         expect(selfApprove.code).toBe('SEPARATION_OF_DUTIES_VIOLATION');
       }
+    }
+
+    const missingCompilerAtEval = evaluateEvolutionFirewall({
+      touchedDomains: ['agent_blueprint'],
+      authorPrincipalId: AUTHOR,
+      evaluatorPrincipalId: EVALUATOR,
+    });
+    expect(missingCompilerAtEval.allowed).toBe(false);
+    if (!missingCompilerAtEval.allowed) {
+      expect(missingCompilerAtEval.code).toBe('SEPARATION_OF_DUTIES_VIOLATION');
+    }
+
+    const missingCompilerAtApprove = evaluateEvolutionFirewall({
+      touchedDomains: ['agent_blueprint'],
+      authorPrincipalId: AUTHOR,
+      evaluatorPrincipalId: EVALUATOR,
+      releaseApproverPrincipalId: APPROVER,
+    });
+    expect(missingCompilerAtApprove.allowed).toBe(false);
+    if (!missingCompilerAtApprove.allowed) {
+      expect(missingCompilerAtApprove.code).toBe('SEPARATION_OF_DUTIES_VIOLATION');
     }
   });
 });

@@ -78,6 +78,8 @@ export function isActiveGrant(grant: TrustedGrant, nowMs: number): boolean {
     return false;
   }
   return (
+    typeof grant.permission === 'string' &&
+    grant.permission.trim().length > 0 &&
     grant.revoked !== true &&
     (grant.expiresAtMs === undefined ||
       (Number.isFinite(grant.expiresAtMs) && grant.expiresAtMs > nowMs))
@@ -89,7 +91,7 @@ export function hasActiveGrant(
   permission: string,
   nowMs: number,
 ): boolean {
-  if (!Number.isFinite(nowMs)) {
+  if (!Number.isFinite(nowMs) || typeof permission !== 'string' || permission.trim().length === 0) {
     return false;
   }
   return grants.some((grant) => grant.permission === permission && isActiveGrant(grant, nowMs));

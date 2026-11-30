@@ -1,5 +1,5 @@
-import { OpcError, microUsd, type CompanyId, type MicroUsd, type OrgId } from '@opc/shared';
-import { hasActiveGrant, isActiveGrant, type TrustedGrant } from './authorization.js';
+import { OpcError, type CompanyId, type MicroUsd, type OrgId } from '@opc/shared';
+import { hasActiveGrant, type TrustedGrant } from './authorization.js';
 import { type OrgStatus } from './org-lifecycle.js';
 
 /**
@@ -76,7 +76,7 @@ export interface DataReleaseGateInput {
   readonly allowedReturnScopes: readonly string[];
   readonly requestedScopes: readonly string[];
   readonly sourceGrants: readonly TrustedGrant[];
-  readonly requiredPermissions?: readonly string[];
+  readonly requiredPermissions: readonly string[];
 }
 
 export type DataReleaseGateDecision =
@@ -454,7 +454,19 @@ function resolveDirectCallAllowance(input: ComputeOrgLcaRouteInput): void {
     );
   }
 
-  const estimatedCost = input.estimatedCostMicroUsd ?? microUsd(0n);
+  if (input.estimatedCostMicroUsd === undefined) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      'estimatedCostMicroUsd is required when requestDirectCall is true',
+      {
+        sourceOrgId: input.sourceOrgId,
+        targetOrgId: input.targetOrgId,
+        capabilityRef,
+      },
+    );
+  }
+
+  const estimatedCost = input.estimatedCostMicroUsd;
   const withinBudget = matchingActivePolicies.some(
     (policy) => estimatedCost <= policy.maxCostMicroUsd,
   );
@@ -656,14 +668,17 @@ export function evaluateDataReleaseGate(input: DataReleaseGateInput): DataReleas
     return denyRelease('Source principal lacks active release grants');
   }
 
-  if (input.requiredPermissions !== undefined && input.requiredPermissions.length > 0) {
-    for (const permission of input.requiredPermissions) {
-      if (!hasActiveGrant(input.sourceGrants, permission, input.nowMs)) {
-        return denyRelease(`Source principal lacks active grant for permission ${permission}`);
-      }
+  if (!Array.isArray(input.requiredPermissions) || input.requiredPermissions.length === 0) {
+    return denyRelease('At least one required release permission must be specified');
+  }
+
+  for (const permission of input.requiredPermissions) {
+    if (typeof permission !== 'string' || permission.trim().length === 0) {
+      return denyRelease('Required release permissions must be non-empty strings');
     }
-  } else if (!input.sourceGrants.some((grant) => isActiveGrant(grant, input.nowMs))) {
-    return denyRelease('Source principal has no active, unexpired grants');
+    if (!hasActiveGrant(input.sourceGrants, permission, input.nowMs)) {
+      return denyRelease(`Source principal lacks active grant for permission ${permission}`);
+    }
   }
 
   return { allowed: true };

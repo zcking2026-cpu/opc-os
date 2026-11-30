@@ -338,11 +338,11 @@ export function evaluateEvolutionFirewall(
     };
   }
 
-  if (!Array.isArray(input.touchedDomains)) {
+  if (!Array.isArray(input.touchedDomains) || input.touchedDomains.length === 0) {
     return {
       allowed: false,
       code: 'FORBIDDEN',
-      reason: 'touchedDomains must be an array',
+      reason: 'touchedDomains must declare at least one domain',
     };
   }
 
@@ -378,10 +378,12 @@ export function evaluateEvolutionFirewall(
     if (input.evaluatorPrincipalId === input.authorPrincipalId) {
       return denySod('Manifest evaluatorPrincipalId must differ from authorPrincipalId');
     }
-    if (
-      input.compilerPrincipalId !== undefined &&
-      input.evaluatorPrincipalId === input.compilerPrincipalId
-    ) {
+    if (!input.compilerPrincipalId) {
+      return denySod(
+        'Manifest compilerPrincipalId is required when evaluating evaluator Separation of Duties',
+      );
+    }
+    if (input.evaluatorPrincipalId === input.compilerPrincipalId) {
       return denySod('Manifest evaluatorPrincipalId must differ from compilerPrincipalId');
     }
   }
@@ -390,10 +392,12 @@ export function evaluateEvolutionFirewall(
     if (input.releaseApproverPrincipalId === input.authorPrincipalId) {
       return denySod('Manifest releaseApproverPrincipalId must differ from authorPrincipalId');
     }
-    if (
-      input.compilerPrincipalId !== undefined &&
-      input.releaseApproverPrincipalId === input.compilerPrincipalId
-    ) {
+    if (!input.compilerPrincipalId) {
+      return denySod(
+        'Manifest compilerPrincipalId is required when evaluating release approval Separation of Duties',
+      );
+    }
+    if (input.releaseApproverPrincipalId === input.compilerPrincipalId) {
       return denySod('Manifest releaseApproverPrincipalId must differ from compilerPrincipalId');
     }
     if (input.evaluatorPrincipalId === undefined) {
