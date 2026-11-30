@@ -1475,33 +1475,70 @@ export async function claimStep(
         throw new OpcError('CONFLICT_CAS', 'Step CAS update conflicted during claim');
       }
 
-      const maxAttemptRes = await tx.client.query<{ readonly max_attempt: number | string }>(
-        `SELECT COALESCE(MAX(attempt_no), 0) AS max_attempt
-         FROM opc.run
-         WHERE company_id = $1 AND step_id = $2`,
-        [tx.companyId, validStepId],
-      );
-      const nextAttemptNo =
-        parseSafeIntColumn(maxAttemptRes.rows[0]?.max_attempt ?? 0, 'run.attempt_no') + 1;
+      let targetRunId: RunId | null = null;
+      let nextAttemptNo = 0;
 
-      assertRunTransition('CREATED', 'ADMITTED');
-      assertRunTransition('ADMITTED', 'RUNNING');
+      if (effectiveStepStatus === 'READY_TO_RESUME') {
+        const checkpointedRunRes = await tx.client.query<{
+          readonly id: string;
+          readonly status: RunStatus;
+          readonly attempt_no: number;
+        }>(
+          `SELECT id, status, attempt_no
+           FROM opc.run
+           WHERE company_id = $1 AND step_id = $2 AND status = 'CHECKPOINTED'
+           ORDER BY updated_at DESC, attempt_no DESC, id DESC
+           LIMIT 1
+           FOR UPDATE`,
+          [tx.companyId, validStepId],
+        );
+        const checkpointedRun = checkpointedRunRes.rows[0];
+        if (checkpointedRun !== undefined) {
+          assertRunTransition(checkpointedRun.status, 'RUNNING');
+          targetRunId = runId(checkpointedRun.id);
+          nextAttemptNo = checkpointedRun.attempt_no;
+          await tx.client.query(
+            `UPDATE opc.run
+             SET status = 'RUNNING',
+                 worker_principal_id = $3,
+                 version = version + 1,
+                 updated_at = clock_timestamp()
+             WHERE company_id = $1 AND id = $2`,
+            [tx.companyId, targetRunId, tx.actor.principalId],
+          );
+        }
+      }
 
-      const newRunId = runId(randomUUID());
-      await tx.client.query(
-        `INSERT INTO opc.run (
-           company_id, id, task_id, step_id, worker_principal_id,
-           status, attempt_no, started_at, version
-         ) VALUES ($1, $2, $3, $4, $5, 'RUNNING', $6, clock_timestamp(), 1)`,
-        [
-          tx.companyId,
-          newRunId,
-          targetTaskId,
-          validStepId,
-          tx.actor.principalId,
-          nextAttemptNo,
-        ],
-      );
+      if (targetRunId === null) {
+        const maxAttemptRes = await tx.client.query<{ readonly max_attempt: number | string }>(
+          `SELECT COALESCE(MAX(attempt_no), 0) AS max_attempt
+           FROM opc.run
+           WHERE company_id = $1 AND step_id = $2`,
+          [tx.companyId, validStepId],
+        );
+        nextAttemptNo =
+          parseSafeIntColumn(maxAttemptRes.rows[0]?.max_attempt ?? 0, 'run.attempt_no') + 1;
+
+        assertRunTransition('CREATED', 'ADMITTED');
+        assertRunTransition('ADMITTED', 'RUNNING');
+
+        targetRunId = runId(randomUUID());
+        await tx.client.query(
+          `INSERT INTO opc.run (
+             company_id, id, task_id, step_id, worker_principal_id,
+             status, attempt_no, started_at, version
+           ) VALUES ($1, $2, $3, $4, $5, 'RUNNING', $6, clock_timestamp(), 1)`,
+          [
+            tx.companyId,
+            targetRunId,
+            targetTaskId,
+            validStepId,
+            tx.actor.principalId,
+            nextAttemptNo,
+          ],
+        );
+      }
+      const newRunId = targetRunId;
 
       const newLeaseId = leaseId(randomUUID());
       const leaseInsertRes = await tx.client.query<{ readonly expires_at: Date | string }>(

@@ -628,6 +628,27 @@ export async function wakeDueWaits(
             [validCompanyId, wait.id],
           );
           if (expireRes.rows[0] !== undefined) {
+            assertStepTransition(stepRow.status, 'FAILED');
+            await client.query(
+              `UPDATE opc.step
+               SET status = 'FAILED',
+                   version = version + 1,
+                   updated_at = clock_timestamp()
+               WHERE company_id = $1 AND id = $2`,
+              [validCompanyId, targetStepId],
+            );
+
+            assertRunTransition(runRow.status, 'FAILED');
+            await client.query(
+              `UPDATE opc.run
+               SET status = 'FAILED',
+                   ended_at = COALESCE(ended_at, clock_timestamp()),
+                   version = version + 1,
+                   updated_at = clock_timestamp()
+               WHERE company_id = $1 AND id = $2`,
+              [validCompanyId, targetRunId],
+            );
+
             await appendOutboxEvent(client, {
               companyId: validCompanyId,
               eventType: 'wait.expired',
@@ -640,6 +661,8 @@ export async function wakeDueWaits(
                 stepId: targetStepId,
                 runId: targetRunId,
                 waitKind: 'EVENT',
+                stepStatus: 'FAILED',
+                runStatus: 'FAILED',
               },
             });
             expired.push({

@@ -333,7 +333,7 @@ describe('M1 Task 3: Task/Run/Step State Engine, Lease Fencing & Race-Safe Waits
       );
       expect(wokenEvents1.rows[0]?.cnt).toBe('1');
 
-      // Re-claim from READY_TO_RESUME -> register normal wait (no event yet) -> event arrives -> wakeDueWaits wakes once!
+      // Re-claim from READY_TO_RESUME -> MUST reuse the CHECKPOINTED runId; then register normal wait (no event yet) -> event arrives -> wakeDueWaits wakes once!
       const claim2 = await claimStep(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: worker.result.principalId,
@@ -342,6 +342,8 @@ describe('M1 Task 3: Task/Run/Step State Engine, Lease Fencing & Race-Safe Waits
         leaseTtlMs: 30_000,
       });
       expect(claim2.result.fencingEpoch).toBe(2);
+      expect(claim2.result.runId).toBe(claim1.result.runId);
+      expect(claim2.result.attemptNo).toBe(1);
 
       const reg2 = await submitStepOutcome(bus, {
         kind: 'register_wait',
@@ -383,6 +385,78 @@ describe('M1 Task 3: Task/Run/Step State Engine, Lease Fencing & Race-Safe Waits
 
       const wakeTwice = await wakeDueWaits(pool, seeded.companyId);
       expect(wakeTwice.wokenCount).toBe(0);
+
+      // Re-claim again from READY_TO_RESUME -> still reuses the exact same runId, checkpoint seqNo continues monotonically, and completing leaves zero stranded CHECKPOINTED runs.
+      const claim3 = await claimStep(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: worker.result.principalId,
+        stepId: step.stepId,
+        idempotencyKey: 'claim-sm02-3',
+        leaseTtlMs: 30_000,
+      });
+      expect(claim3.result.runId).toBe(claim1.result.runId);
+      expect(claim3.result.attemptNo).toBe(1);
+      expect(claim3.result.fencingEpoch).toBe(3);
+
+      const cpAfterResume = await submitStepOutcome(bus, {
+        kind: 'checkpoint',
+        companyId: seeded.companyId,
+        actorPrincipalId: worker.result.principalId,
+        stepId: step.stepId,
+        runId: claim3.result.runId,
+        leaseId: claim3.result.leaseId,
+        fencingEpoch: claim3.result.fencingEpoch,
+        payload: { phase: 'resumed_after_job_done' },
+        idempotencyKey: 'cp-sm02-resumed',
+      });
+      expect(cpAfterResume.result.kind).toBe('checkpoint');
+      if (cpAfterResume.result.kind === 'checkpoint') {
+        expect(cpAfterResume.result.seqNo).toBe('2');
+      }
+
+      await submitStepOutcome(bus, {
+        kind: 'submit_result',
+        companyId: seeded.companyId,
+        actorPrincipalId: worker.result.principalId,
+        stepId: step.stepId,
+        runId: claim3.result.runId,
+        leaseId: claim3.result.leaseId,
+        fencingEpoch: claim3.result.fencingEpoch,
+        output: { completedAfterWaits: true },
+        idempotencyKey: 'submit-sm02-final',
+      });
+
+      await verifyStep(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        stepId: step.stepId,
+        verdict: 'PASS',
+        evidenceRef: 'verify-sm02-pass',
+        idempotencyKey: 'verify-sm02-final',
+      });
+
+      const completedSm02 = await transitionTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        taskId: created.result.taskId,
+        targetStatus: 'COMPLETED',
+        expectedVersion: 4, // DRAFT(1) -> READY(2) -> ACTIVE(3) -> VERIFYING(4)
+        idempotencyKey: 'complete-sm02-final',
+      });
+      expect(completedSm02.result.status).toBe('COMPLETED');
+
+      const runsAfterSm02 = await pool.query<{
+        id: string;
+        status: string;
+        ended_at: Date | null;
+      }>(
+        'SELECT id, status, ended_at FROM opc.run WHERE company_id = $1 AND step_id = $2',
+        [seeded.companyId, step.stepId],
+      );
+      expect(runsAfterSm02.rows).toHaveLength(1);
+      expect(runsAfterSm02.rows[0]?.id).toBe(claim1.result.runId);
+      expect(runsAfterSm02.rows[0]?.status).toBe('SUCCEEDED');
+      expect(runsAfterSm02.rows[0]?.ended_at).not.toBeNull();
     });
   });
 
@@ -990,7 +1064,24 @@ describe('M1 Task 3: Task/Run/Step State Engine, Lease Fencing & Race-Safe Waits
         stepId: st.stepId,
         idempotencyKey: 'timer-reclaim',
       });
+      expect(reclaimedAfterTimer.result.runId).toBe(claimed.result.runId);
+      expect(reclaimedAfterTimer.result.attemptNo).toBe(1);
       expect(reclaimedAfterTimer.result.latestCheckpoint?.seqNo).toBe('2');
+
+      const cp3 = await submitStepOutcome(bus, {
+        kind: 'checkpoint',
+        companyId: companyA.companyId,
+        actorPrincipalId: workerA.result.principalId,
+        stepId: st.stepId,
+        runId: reclaimedAfterTimer.result.runId,
+        leaseId: reclaimedAfterTimer.result.leaseId,
+        fencingEpoch: reclaimedAfterTimer.result.fencingEpoch,
+        payload: { cursor: 30 },
+        idempotencyKey: 'cp-3',
+      });
+      if (cp3.result.kind === 'checkpoint') {
+        expect(cp3.result.seqNo).toBe('3');
+      }
 
       // Register EVENT wait with 50ms deadline, let deadline expire, emit late event -> EXPIRED, not woken!
       const expWait = await submitStepOutcome(bus, {
@@ -1030,6 +1121,28 @@ describe('M1 Task 3: Task/Run/Step State Engine, Lease Fencing & Race-Safe Waits
       expect(wakeExpired.wokenCount).toBe(0);
       expect(wakeExpired.expiredCount).toBe(1);
       expect(wakeExpired.expired[0]?.waitKind).toBe('EVENT');
+
+      // Expired EVENT wait MUST transition step -> FAILED and run -> FAILED (with ended_at set).
+      const expiredWaitRow = await pool.query<{ state: string; resolved_at: Date | null }>(
+        `SELECT state, resolved_at FROM opc.wait_registration
+         WHERE company_id = $1 AND step_id = $2 AND wait_kind = 'EVENT'`,
+        [companyA.companyId, st.stepId],
+      );
+      expect(expiredWaitRow.rows[0]?.state).toBe('EXPIRED');
+      expect(expiredWaitRow.rows[0]?.resolved_at).not.toBeNull();
+
+      const failedStepRow = await pool.query<{ status: string }>(
+        'SELECT status FROM opc.step WHERE company_id = $1 AND id = $2',
+        [companyA.companyId, st.stepId],
+      );
+      expect(failedStepRow.rows[0]?.status).toBe('FAILED');
+
+      const failedRunRow = await pool.query<{ status: string; ended_at: Date | null }>(
+        'SELECT status, ended_at FROM opc.run WHERE company_id = $1 AND id = $2',
+        [companyA.companyId, reclaimedAfterTimer.result.runId],
+      );
+      expect(failedRunRow.rows[0]?.status).toBe('FAILED');
+      expect(failedRunRow.rows[0]?.ended_at).not.toBeNull();
 
       const wakeExpiredAgain = await wakeDueWaits(pool, companyA.companyId);
       expect(wakeExpiredAgain.wokenCount).toBe(0);
