@@ -732,6 +732,8 @@ async function checkCommercialFactDeduplicationInTx(params: {
   readonly orderId: OrderRefId | null;
   readonly correctsId: CommercialFactId | null;
   readonly targetKind: NonCorrectionFactKind | null;
+  readonly evidenceRef: string;
+  readonly occurredAtIso: string | null;
   readonly setDeniedAudit: (entry: DeniedAuditEntry) => void;
 }): Promise<CommercialFactView | null> {
   const existingRes = await params.client.query<RawCommercialFactRow>(
@@ -754,7 +756,13 @@ async function checkCommercialFactDeduplicationInTx(params: {
     existing.currency_exponent,
     'commercial_fact.currency_exponent',
   );
+  const existingOccurredAtIso = parseTimestampColumn(
+    existing.occurred_at,
+    'commercial_fact.occurred_at',
+  ).iso;
   const matchesId = params.requestedFactId === null || existing.id === params.requestedFactId;
+  const matchesOccurredAt =
+    params.occurredAtIso === null || existingOccurredAtIso === params.occurredAtIso;
 
   if (
     matchesId &&
@@ -765,7 +773,9 @@ async function checkCommercialFactDeduplicationInTx(params: {
     existingExp === params.currencyExponent &&
     existing.order_id === params.orderId &&
     existing.corrects_id === params.correctsId &&
-    existing.target_kind === params.targetKind
+    existing.target_kind === params.targetKind &&
+    existing.evidence_ref === params.evidenceRef &&
+    matchesOccurredAt
   ) {
     return mapCommercialFactRow(existing);
   }
@@ -786,6 +796,8 @@ async function checkCommercialFactDeduplicationInTx(params: {
       existingFactId: existing.id,
       expectedPayloadHash: existing.payload_hash,
       actualPayloadHash: params.payloadHash,
+      expectedEvidenceRef: existing.evidence_ref,
+      actualEvidenceRef: params.evidenceRef,
     },
   });
   throw new OpcError('IDEMPOTENCY_CONFLICT', reason, {
@@ -1003,16 +1015,17 @@ async function insertCommercialFactInTx(params: {
   readonly evidenceRef: string;
   readonly recordedByPrincipalId: PrincipalId;
   readonly occurredAtIso: string;
+  readonly recordedAtIso: string;
 }): Promise<CommercialFactView> {
   const insertRes = await params.client.query<RawCommercialFactRow>(
     `INSERT INTO opc.commercial_fact (
        company_id, id, provider, provider_account, event_key, payload_hash,
        kind, amount_minor, currency, currency_exponent, order_id, corrects_id,
-       target_kind, evidence_ref, recorded_by_principal_id, occurred_at
+       target_kind, evidence_ref, recorded_by_principal_id, occurred_at, recorded_at
      ) VALUES (
        $1, $2, $3, $4, $5, $6,
        $7, $8, $9, $10, $11, $12,
-       $13, $14, $15, $16::timestamptz
+       $13, $14, $15, $16::timestamptz, $17::timestamptz
      )
      RETURNING ${COMMERCIAL_FACT_COLUMNS}`,
     [
@@ -1032,6 +1045,7 @@ async function insertCommercialFactInTx(params: {
       params.evidenceRef,
       params.recordedByPrincipalId,
       params.occurredAtIso,
+      params.recordedAtIso,
     ],
   );
   return mapCommercialFactRow(insertRes.rows[0]!);
@@ -1049,17 +1063,13 @@ export async function proposeEstimatedRevenue(
   bus: CommandBus,
   input: ProposeEstimatedRevenueInput,
 ): Promise<CommandExecutionResult<RecordCommercialFactResult>> {
-  if (
+  const hasInjectedNonEstimatedKind =
     'kind' in input &&
     (input as { readonly kind?: unknown }).kind !== undefined &&
-    (input as { readonly kind?: unknown }).kind !== 'ESTIMATED'
-  ) {
-    throw new OpcError(
-      'FORBIDDEN',
-      'proposeEstimatedRevenue strictly permits kind = ESTIMATED only',
-      { kind: (input as { readonly kind?: unknown }).kind },
-    );
-  }
+    (input as { readonly kind?: unknown }).kind !== 'ESTIMATED';
+  const injectedKindValue = hasInjectedNonEstimatedKind
+    ? (input as { readonly kind?: unknown }).kind
+    : undefined;
 
   const requestedFactId =
     input.factId !== undefined ? commercialFactId(input.factId) : null;
@@ -1080,6 +1090,10 @@ export async function proposeEstimatedRevenue(
   const occurredAtParsed = parseStrictIsoTimestamp(input.occurredAtIso, 'occurredAtIso');
   const explicitPayloadHash = assertOptionalSha256Hex(input.payloadHash, 'payloadHash');
   const validatedPayload = validateOptionalPlainPayload(input.payload);
+  const payloadDigest =
+    validatedPayload !== null
+      ? createHash('sha256').update(canonicalizeJson(validatedPayload), 'utf8').digest('hex')
+      : null;
   const payloadHash =
     explicitPayloadHash ??
     computeCommercialFactPayloadHash({
@@ -1112,7 +1126,8 @@ export async function proposeEstimatedRevenue(
           providerAccount,
           eventKey,
           payloadHash,
-          kind: 'ESTIMATED',
+          payloadDigest,
+          kind: hasInjectedNonEstimatedKind ? String(injectedKindValue) : 'ESTIMATED',
           amountMinor: amountMinor.toString(),
           currency,
           currencyExponent,
@@ -1126,6 +1141,26 @@ export async function proposeEstimatedRevenue(
             { table: 'opc.commercial_fact', id: requestedFactId },
           ]),
         handler: async (tx) => {
+          if (hasInjectedNonEstimatedKind) {
+            const denyReason = 'proposeEstimatedRevenue strictly permits kind = ESTIMATED only';
+            setDeniedAudit({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'RouteOrgRequest',
+              targetType: 'commercial_fact',
+              targetId: requestedFactId,
+              reason: denyReason,
+              metadata: {
+                action: 'propose_estimated_revenue',
+                injectedKind: String(injectedKindValue),
+                provider,
+                providerAccount,
+                eventKey,
+              },
+            });
+            throw new OpcError('FORBIDDEN', denyReason, { kind: injectedKindValue });
+          }
+
           if (targetOrderId !== null) {
             await verifyOrderRefParityInTx(
               tx.client,
@@ -1153,6 +1188,8 @@ export async function proposeEstimatedRevenue(
             orderId: targetOrderId,
             correctsId: null,
             targetKind: null,
+            evidenceRef,
+            occurredAtIso: occurredAtParsed?.iso ?? null,
             setDeniedAudit,
           });
           if (duplicateFact !== null) {
@@ -1192,6 +1229,7 @@ export async function proposeEstimatedRevenue(
             evidenceRef,
             recordedByPrincipalId: tx.actor.principalId,
             occurredAtIso: occurredAtParsed?.iso ?? tx.nowIso,
+            recordedAtIso: tx.nowIso,
           });
 
           const result: RecordCommercialFactResult = {
@@ -1347,6 +1385,10 @@ export async function recordCommercialFact(
   const occurredAtParsed = parseStrictIsoTimestamp(input.occurredAtIso, 'occurredAtIso');
   const explicitPayloadHash = assertOptionalSha256Hex(input.payloadHash, 'payloadHash');
   const validatedPayload = validateOptionalPlainPayload(input.payload);
+  const payloadDigest =
+    validatedPayload !== null
+      ? createHash('sha256').update(canonicalizeJson(validatedPayload), 'utf8').digest('hex')
+      : null;
   const enforceOrderRefundBound = input.enforceOrderRefundBound === true;
 
   const preflightOrderId = explicitOrderId ?? null;
@@ -1366,6 +1408,8 @@ export async function recordCommercialFact(
     evidenceRef,
     occurredAtIso: occurredAtParsed?.iso ?? null,
     payloadHash: explicitPayloadHash,
+    payloadDigest,
+    enforceOrderRefundBound,
   };
 
   const execResult = await executeWithDeniedAudit(
@@ -1487,6 +1531,8 @@ export async function recordCommercialFact(
             orderId: resolvedOrderId,
             correctsId: requestedCorrectsId,
             targetKind: resolvedTargetKind,
+            evidenceRef,
+            occurredAtIso: occurredAtParsed?.iso ?? null,
             setDeniedAudit,
           });
           if (duplicateFact !== null) {
@@ -1576,6 +1622,7 @@ export async function recordCommercialFact(
             evidenceRef,
             recordedByPrincipalId: tx.actor.principalId,
             occurredAtIso: occurredAtParsed?.iso ?? tx.nowIso,
+            recordedAtIso: tx.nowIso,
           });
 
           const result: RecordCommercialFactResult = {
@@ -1892,11 +1939,71 @@ async function loadRevenueFiveStateSummaryInTx(
     ],
   );
 
-  const snapshots = factRes.rows.map(toCommercialFactSnapshot);
-  const currencies = summarizeRevenueFiveStages(snapshots, {
+  const snapshots: CommercialFactSnapshot[] = factRes.rows.map(toCommercialFactSnapshot);
+  const inWindowFactIds = new Set(factRes.rows.map((r) => r.id));
+  const missingParentIds: string[] = [];
+  for (const row of factRes.rows) {
+    if (
+      row.kind === 'CORRECTION' &&
+      row.corrects_id !== null &&
+      !inWindowFactIds.has(row.corrects_id)
+    ) {
+      missingParentIds.push(row.corrects_id);
+    }
+  }
+
+  const stubCountByBucketKey = new Map<string, number>();
+  if (missingParentIds.length > 0) {
+    const ancestorRes = await client.query<RawCommercialFactRow>(
+      `WITH RECURSIVE anc AS (
+         SELECT ${COMMERCIAL_FACT_COLUMNS}
+         FROM opc.commercial_fact
+         WHERE company_id = $1 AND id = ANY($2::uuid[])
+         UNION
+         SELECT cf.company_id, cf.id, cf.provider, cf.provider_account, cf.event_key, cf.payload_hash,
+                cf.kind, cf.amount_minor, cf.currency, cf.currency_exponent, cf.order_id, cf.corrects_id,
+                cf.target_kind, cf.evidence_ref, cf.recorded_by_principal_id, cf.occurred_at, cf.recorded_at
+         FROM opc.commercial_fact cf
+         JOIN anc a ON cf.id = a.corrects_id
+         WHERE cf.company_id = $1
+       )
+       SELECT ${COMMERCIAL_FACT_COLUMNS} FROM anc`,
+      [targetCompanyId, missingParentIds],
+    );
+    for (const ancRow of ancestorRes.rows) {
+      if (inWindowFactIds.has(ancRow.id)) {
+        continue;
+      }
+      inWindowFactIds.add(ancRow.id);
+      const ancExp = parseSafeIntColumn(
+        ancRow.currency_exponent,
+        'commercial_fact.currency_exponent',
+      );
+      snapshots.push({
+        id: ancRow.id,
+        kind: ancRow.kind,
+        amountMinor: 0n,
+        currency: ancRow.currency,
+        currencyExponent: ancExp,
+        correctsId: ancRow.corrects_id,
+        targetKind: ancRow.target_kind,
+      });
+      const bucketKey = `${ancRow.currency}\0${ancExp}`;
+      stubCountByBucketKey.set(bucketKey, (stubCountByBucketKey.get(bucketKey) ?? 0) + 1);
+    }
+  }
+
+  const rawCurrencies = summarizeRevenueFiveStages(snapshots, {
     ...(params.currency !== undefined ? { currency: params.currency } : {}),
     ...(params.filterToCurrency ? { filterToCurrency: true } : {}),
     ...(params.requireSingleCurrency ? { requireSingleCurrency: true } : {}),
+  });
+  const currencies: CurrencyRevenueFiveStageSummary[] = rawCurrencies.map((bucket) => {
+    const bucketKey = `${bucket.currency}\0${bucket.currencyExponent}`;
+    const stubCount = stubCountByBucketKey.get(bucketKey) ?? 0;
+    return stubCount > 0
+      ? { ...bucket, factCount: bucket.factCount - stubCount }
+      : bucket;
   });
 
   let estimatedFactCount = 0;
@@ -2224,10 +2331,17 @@ async function resolveFrozenTaskCohortInTx(
       readonly id: string;
       readonly amount: string | number | bigint;
     }>(
-      `SELECT id, amount
-       FROM opc.usage_entry
-       WHERE company_id = $1 AND task_id = ANY($2::uuid[])
-       ORDER BY id ASC`,
+      `WITH RECURSIVE task_usage AS (
+         SELECT id, amount
+         FROM opc.usage_entry
+         WHERE company_id = $1 AND task_id = ANY($2::uuid[])
+         UNION
+         SELECT ue.id, ue.amount
+         FROM opc.usage_entry ue
+         JOIN task_usage tu ON ue.correction_of = tu.id
+         WHERE ue.company_id = $1
+       )
+       SELECT id, amount FROM task_usage ORDER BY id ASC`,
       [targetCompanyId, expectedTaskIds],
     );
     usageRows.push(...usageRes.rows);
@@ -2643,6 +2757,24 @@ export async function getPerformanceAttributionView(
         'frozenTaskCohort.expectedTaskIds must be an array of TaskId UUIDs',
       );
     }
+    if (
+      input.frozenTaskCohort.costIds !== undefined &&
+      !Array.isArray(input.frozenTaskCohort.costIds)
+    ) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'frozenTaskCohort.costIds must be an array of strings',
+      );
+    }
+    if (
+      input.frozenTaskCohort.unresolvedCostIds !== undefined &&
+      !Array.isArray(input.frozenTaskCohort.unresolvedCostIds)
+    ) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'frozenTaskCohort.unresolvedCostIds must be an array of strings',
+      );
+    }
     frozenTaskIds = input.frozenTaskCohort.expectedTaskIds.map((id) => taskId(id));
   }
 
@@ -2773,11 +2905,15 @@ export async function getPerformanceAttributionView(
         input.slotWindow,
       );
 
-      // Read-only human minutes disclosure from experiment_outcome + attention_item estimates.
+      // Read-only human minutes disclosure from latest experiment_outcome revision per assignment + attention_item estimates.
       const expMinutesRes = await tx.client.query<{ readonly total_minutes: string | number | bigint }>(
-        `SELECT COALESCE(SUM(human_minutes), 0)::bigint AS total_minutes
-         FROM opc.experiment_outcome
-         WHERE company_id = $1`,
+        `SELECT COALESCE(SUM(latest.human_minutes), 0)::bigint AS total_minutes
+         FROM (
+           SELECT DISTINCT ON (assignment_id) human_minutes
+           FROM opc.experiment_outcome
+           WHERE company_id = $1
+           ORDER BY assignment_id ASC, revision DESC
+         ) AS latest`,
         [tx.companyId],
       );
       const attnMinutesRes = await tx.client.query<{

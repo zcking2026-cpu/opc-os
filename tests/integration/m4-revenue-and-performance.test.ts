@@ -252,7 +252,8 @@ describe('M4 Task 4: Five-State Revenue Ledger, Anti-Agent Guard & Read-Only Per
       );
       expect(await countDeniedAudits(pool, seeded.companyId)).toBeGreaterThan(denyBeforeEstConflict);
 
-      // Runtime kind injection on proposeEstimatedRevenue is blocked FORBIDDEN
+      // Runtime kind injection on proposeEstimatedRevenue is blocked FORBIDDEN + DENY audit
+      const denyBeforeInject = await countDeniedAudits(pool, seeded.companyId);
       await expectOpcErrorCode(
         proposeEstimatedRevenue(bus, {
           companyId: seeded.companyId,
@@ -270,6 +271,7 @@ describe('M4 Task 4: Five-State Revenue Ledger, Anti-Agent Guard & Read-Only Per
         } as unknown as Parameters<typeof proposeEstimatedRevenue>[1]),
         'FORBIDDEN',
       );
+      expect(await countDeniedAudits(pool, seeded.companyId)).toBeGreaterThan(denyBeforeInject);
 
       // Summary shows ONLY estimatedMinor; contracted/settled/received/availableCash remain 0n!
       const estOnlySummary = await getRevenueFiveStateSummary(bus, {
@@ -1789,6 +1791,297 @@ describe('M4 Task 4: Five-State Revenue Ledger, Anti-Agent Guard & Read-Only Per
         }),
         'NOT_FOUND_OR_FORBIDDEN',
       );
+    });
+  });
+
+  it('handles windowed out-of-window correction ancestors, enforces evidenceRef/occurredAt/payload idempotency conflicts, includes negative usage_entry corrections, and sums only latest experiment_outcome human_minutes', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const seeded = await bootstrapCompany(pool, {
+        companyName: 'Review Regression Corp',
+        capMicroUsd: microUsd(10_000_000n),
+        quotaPolicy: DEFAULT_QUOTA,
+        idempotencyKey: 'boot-reg-1',
+      });
+      const bus = new CommandBus(pool);
+
+      const cust = await registerCustomerRef(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'reg-cust',
+        provider: 'stripe',
+        providerAccount: 'acct_reg',
+        externalKey: 'cus_reg',
+        displayName: 'Reg Customer',
+        rightsRef: 'rights:reg',
+      });
+      const ord = await observeOrderRef(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'reg-ord',
+        customerId: cust.result.customerId,
+        provider: 'stripe',
+        providerAccount: 'acct_reg',
+        externalKey: 'ord_reg',
+        currency: 'USD',
+        currencyExponent: 2,
+      });
+
+      // 1) Time-windowed summary capturing a CORRECTION whose parent occurred BEFORE fromOccurredAtIso
+      const baseRev = await recordCommercialFact(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'reg-base-rev',
+        provider: 'stripe',
+        providerAccount: 'acct_reg',
+        eventKey: 'evt_reg_base',
+        kind: 'REVENUE',
+        amountMinor: 100_000n,
+        currency: 'USD',
+        currencyExponent: 2,
+        orderId: ord.result.orderId,
+        evidenceRef: 'stripe:inv_nov',
+        occurredAtIso: '2026-11-30T10:00:00Z',
+      });
+      const c1 = await recordCommercialFact(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'reg-corr-1',
+        provider: 'stripe',
+        providerAccount: 'acct_reg',
+        eventKey: 'evt_reg_c1',
+        kind: 'CORRECTION',
+        amountMinor: -25_000n,
+        currency: 'USD',
+        currencyExponent: 2,
+        correctsId: baseRev.result.fact.factId,
+        evidenceRef: 'stripe:cm_nov30',
+        occurredAtIso: '2026-11-30T18:00:00Z',
+      });
+      await recordCommercialFact(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'reg-corr-2',
+        provider: 'stripe',
+        providerAccount: 'acct_reg',
+        eventKey: 'evt_reg_c2',
+        kind: 'CORRECTION',
+        amountMinor: -10_000n,
+        currency: 'USD',
+        currencyExponent: 2,
+        correctsId: c1.result.fact.factId,
+        evidenceRef: 'stripe:cm_dec02',
+        occurredAtIso: '2026-12-02T12:00:00Z',
+      });
+
+      const decWindowSummary = await getRevenueFiveStateSummary(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        fromOccurredAtIso: '2026-12-01T00:00:00Z',
+        toOccurredAtIso: '2026-12-31T23:59:59Z',
+      });
+      expect(decWindowSummary.result.totalFactCount).toBe(1);
+      expect(decWindowSummary.result.correctionFactCount).toBe(1);
+      expect(decWindowSummary.result.currencies).toHaveLength(1);
+      expect(decWindowSummary.result.currencies[0]!.settledMinor).toBe(-10_000n);
+      expect(decWindowSummary.result.currencies[0]!.factCount).toBe(1);
+
+      // 2) Caller-supplied payloadHash with differing evidenceRef or occurredAtIso throws IDEMPOTENCY_CONFLICT + DENY audit
+      const fixedHash = sha256Hex('fixed-external-webhook');
+      await recordCommercialFact(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'reg-fixed-hash-1',
+        provider: 'stripe',
+        providerAccount: 'acct_reg',
+        eventKey: 'evt_fixed_hash',
+        payloadHash: fixedHash,
+        kind: 'CASH_IN',
+        amountMinor: 50_000n,
+        currency: 'USD',
+        currencyExponent: 2,
+        orderId: ord.result.orderId,
+        evidenceRef: 'stripe:ch_original',
+        occurredAtIso: '2026-12-02T13:00:00Z',
+      });
+
+      const denyBeforeEvidenceConflict = await countDeniedAudits(pool, seeded.companyId);
+      await expectOpcErrorCode(
+        recordCommercialFact(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'reg-fixed-hash-ev-mismatch',
+          provider: 'stripe',
+          providerAccount: 'acct_reg',
+          eventKey: 'evt_fixed_hash',
+          payloadHash: fixedHash,
+          kind: 'CASH_IN',
+          amountMinor: 50_000n,
+          currency: 'USD',
+          currencyExponent: 2,
+          orderId: ord.result.orderId,
+          evidenceRef: 'stripe:ch_tampered',
+          occurredAtIso: '2026-12-02T13:00:00Z',
+        }),
+        'IDEMPOTENCY_CONFLICT',
+      );
+      expect(await countDeniedAudits(pool, seeded.companyId)).toBeGreaterThan(
+        denyBeforeEvidenceConflict,
+      );
+
+      await expectOpcErrorCode(
+        recordCommercialFact(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'reg-fixed-hash-ts-mismatch',
+          provider: 'stripe',
+          providerAccount: 'acct_reg',
+          eventKey: 'evt_fixed_hash',
+          payloadHash: fixedHash,
+          kind: 'CASH_IN',
+          amountMinor: 50_000n,
+          currency: 'USD',
+          currencyExponent: 2,
+          orderId: ord.result.orderId,
+          evidenceRef: 'stripe:ch_original',
+          occurredAtIso: '2026-12-02T14:00:00Z',
+        }),
+        'IDEMPOTENCY_CONFLICT',
+      );
+
+      // 3) Same idempotencyKey with omitted payloadHash and differing input.payload throws IDEMPOTENCY_CONFLICT
+      await recordCommercialFact(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'reg-payload-idem-key',
+        provider: 'stripe',
+        providerAccount: 'acct_reg',
+        eventKey: 'evt_payload_1',
+        kind: 'COST',
+        amountMinor: 3_000n,
+        currency: 'USD',
+        currencyExponent: 2,
+        evidenceRef: 'aws:bill-1',
+        payload: { invoice: 'A', region: 'us-east-1' },
+      });
+      await expectOpcErrorCode(
+        recordCommercialFact(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'reg-payload-idem-key',
+          provider: 'stripe',
+          providerAccount: 'acct_reg',
+          eventKey: 'evt_payload_1',
+          kind: 'COST',
+          amountMinor: 3_000n,
+          currency: 'USD',
+          currencyExponent: 2,
+          evidenceRef: 'aws:bill-1',
+          payload: { invoice: 'B', region: 'us-west-2' },
+        }),
+        'IDEMPOTENCY_CONFLICT',
+      );
+
+      // 4) Negative usage_entry correction (with task_id = NULL) & latest experiment_outcome revision only for human_minutes
+      const env = await openEnvelope(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'reg-env',
+        accountId: seeded.budgetAccountId,
+        label: 'Reg Attribution Envelope',
+        capMicroUsd: microUsd(500_000n),
+      });
+      const taskComp = await seedTaskRow(pool, {
+        companyId: seeded.companyId,
+        createdByPrincipalId: seeded.founderPrincipalId,
+        status: 'COMPLETED',
+        title: 'Reg Completed Task',
+      });
+      const resv = await reserveBudget(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'reg-resv',
+        envelopeId: env.result.envelopeId,
+        taskId: taskComp,
+        amountMicroUsd: microUsd(10_000n),
+      });
+      const baseUsage = await settleUsage(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'reg-use-base',
+        envelopeId: env.result.envelopeId,
+        reservationId: resv.result.reservationId,
+        providerAccount: 'openai:reg',
+        billLine: 'reg-line-1',
+        amountMicroUsd: microUsd(10_000n),
+        taskId: taskComp,
+      });
+      // Append negative correction without taskId (only correctionOf = baseUsage.result.usageEntryId)
+      await settleUsage(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'reg-use-credit',
+        envelopeId: env.result.envelopeId,
+        reservationId: resv.result.reservationId,
+        providerAccount: 'openai:reg',
+        billLine: 'reg-line-credit',
+        amountMicroUsd: microUsd(-3_500n),
+        correctionOf: baseUsage.result.usageEntryId,
+      });
+
+      // Seed revised experiment_outcome rows for one assignment (rev 1: 10m, rev 2: 35m -> must sum 35m, not 45m!)
+      const expId = randomUUID();
+      const varId = randomUUID();
+      const assignId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.experiment (
+           company_id, id, name, status, protocol_hash, dataset_ref, holdout_hash, rubric_hash, created_by_principal_id
+         ) VALUES ($1, $2, 'Reg Exp', 'RUNNING', $3, 'ds:1', $3, $3, $4)`,
+        [seeded.companyId, expId, sha256Hex('reg-exp'), seeded.founderPrincipalId],
+      );
+      await pool.query(
+        `INSERT INTO opc.experiment_variant (
+           company_id, id, experiment_id, arm_code, role, namespace_key
+         ) VALUES ($1, $2, $3, 'A_BASE', 'BASELINE', 'ns:reg:a')`,
+        [seeded.companyId, varId, expId],
+      );
+      await pool.query(
+        `INSERT INTO opc.experiment_assignment (
+           company_id, id, experiment_id, variant_id, sample_key
+         ) VALUES ($1, $2, $3, $4, 'sample-1')`,
+        [seeded.companyId, assignId, expId, varId],
+      );
+      await pool.query(
+        `INSERT INTO opc.experiment_outcome (
+           company_id, id, experiment_id, variant_id, assignment_id, revision, verdict, human_minutes, recorded_by_principal_id
+         ) VALUES
+           ($1, $2, $3, $4, $5, 1, 'FAIL', 10, $6),
+           ($1, $7, $3, $4, $5, 2, 'PASS', 35, $6)`,
+        [
+          seeded.companyId,
+          randomUUID(),
+          expId,
+          varId,
+          assignId,
+          seeded.founderPrincipalId,
+          randomUUID(),
+        ],
+      );
+
+      const regAttr = await getPerformanceAttributionView(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        frozenTaskCohort: {
+          expectedTaskIds: [taskComp],
+        },
+        humanMinutes: 5,
+      });
+      expect(regAttr.result.usageEntryCost.confirmedCostMicroUsd).toBe(6_500n);
+      expect(regAttr.result.usageEntryCost.correctionEntryCount).toBe(1);
+      expect(regAttr.result.frozenCohort.netCostMinor).toBe(6_500n); // 10_000n - 3_500n un-tagged credit!
+      expect(regAttr.result.frozenCohort.costPerAcceptedMinor).toBe(6_500n);
+      expect(regAttr.result.humanMinutes.experimentOutcomeHumanMinutes).toBe(35);
+      expect(regAttr.result.humanMinutes.callerSuppliedHumanMinutes).toBe(5);
+      expect(regAttr.result.humanMinutes.totalHumanMinutes).toBe(40);
     });
   });
 });
