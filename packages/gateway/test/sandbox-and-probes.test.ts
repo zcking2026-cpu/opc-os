@@ -1,11 +1,72 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { EventEmitter } from 'node:events';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OpcError } from '@opc/shared';
+
+const childProcessMocks = vi.hoisted(() => ({
+  spawn: vi.fn(),
+  execFileCustom: vi.fn(),
+}));
+
+vi.mock('node:child_process', async () => {
+  const actual = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+  const { promisify } = await import('node:util');
+  const mockedExecFile = Object.assign(
+    vi.fn((...args: unknown[]) => {
+      const cb = args[args.length - 1];
+      if (typeof cb === 'function') {
+        void childProcessMocks.execFileCustom(args[0], args[1], args[2]).then(
+          (res: { stdout: string; stderr: string }) => cb(null, res.stdout, res.stderr),
+          (err: unknown) => cb(err),
+        );
+      }
+    }),
+    {
+      [promisify.custom]: childProcessMocks.execFileCustom,
+    },
+  );
+  return {
+    ...actual,
+    spawn: childProcessMocks.spawn,
+    execFile: mockedExecFile,
+  };
+});
+
 import {
   DockerSandboxRunner,
   formatPhase0ProbeReportMarkdown,
   runModelProbe,
   type Phase0ProbeReport,
 } from '../src/index.js';
+
+function extractOutputHostDir(dockerArgs: readonly string[]): string {
+  for (let i = 0; i < dockerArgs.length - 1; i += 1) {
+    if (dockerArgs[i] === '-v') {
+      const mountSpec = dockerArgs[i + 1];
+      if (mountSpec && mountSpec.endsWith(':/output:rw')) {
+        return mountSpec.slice(0, -':/output:rw'.length);
+      }
+    }
+  }
+  throw new Error('Could not find :/output:rw mount in docker args');
+}
+
+function createFakeChildProcess(): EventEmitter & {
+  stdout: EventEmitter;
+  stderr: EventEmitter;
+  kill: ReturnType<typeof vi.fn>;
+} {
+  const child = new EventEmitter() as EventEmitter & {
+    stdout: EventEmitter;
+    stderr: EventEmitter;
+    kill: ReturnType<typeof vi.fn>;
+  };
+  child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
+  child.kill = vi.fn();
+  return child;
+}
 
 describe('DockerSandboxRunner validation & abort guards', () => {
   const runner = new DockerSandboxRunner();
@@ -92,7 +153,99 @@ describe('DockerSandboxRunner validation & abort guards', () => {
   });
 });
 
-describe('runModelProbe offline safety guard', () => {
+describe('DockerSandboxRunner container removal ordering & timeout output isolation', () => {
+  beforeEach(() => {
+    childProcessMocks.spawn.mockReset();
+    childProcessMocks.execFileCustom.mockReset();
+  });
+
+  it('awaits container removal after SIGKILL timeout fallback and skips /output readback', async () => {
+    const events: string[] = [];
+    let rmCompleted = false;
+
+    childProcessMocks.spawn.mockImplementation((_bin: string, args: string[]) => {
+      events.push('spawn');
+      const outputDir = extractOutputHostDir(args);
+      writeFileSync(join(outputDir, 'result.txt'), 'partial-torn-output', 'utf8');
+
+      const child = createFakeChildProcess();
+      child.kill.mockImplementation((sig: string) => {
+        events.push(`kill:${sig}`);
+        queueMicrotask(() => child.emit('close', null));
+      });
+      return child;
+    });
+
+    childProcessMocks.execFileCustom.mockImplementation(async (_bin: string, args: string[]) => {
+      const subcommand = args[0];
+      if (subcommand === 'rm') {
+        events.push('rm-start');
+        await new Promise((resolveDelay) => setTimeout(resolveDelay, 650));
+        rmCompleted = true;
+        events.push('rm-done');
+        return { stdout: '', stderr: '' };
+      }
+      if (subcommand === 'ps') {
+        events.push('ps');
+        return { stdout: '', stderr: '' };
+      }
+      return { stdout: '', stderr: '' };
+    });
+
+    const runner = new DockerSandboxRunner();
+    const result = await runner.run({
+      runId: 'sigkill-order-test',
+      networkMode: 'none',
+      timeoutMs: 30,
+      outputFilePaths: ['result.txt'],
+      command: ['python3', '-c', 'while True: pass'],
+    });
+
+    expect(result.timedOut).toBe(true);
+    expect(result.exitCode).toBeNull();
+    expect(result.outputs).toEqual({});
+    expect(rmCompleted).toBe(true);
+    expect(events).toContain('kill:SIGKILL');
+    expect(events.indexOf('rm-done')).toBeLessThan(events.indexOf('ps'));
+  }, 5_000);
+
+  it('confirms container removal before reading /output on normal exit', async () => {
+    let outputDirCaptured = '';
+
+    childProcessMocks.spawn.mockImplementation((_bin: string, args: string[]) => {
+      outputDirCaptured = extractOutputHostDir(args);
+      writeFileSync(join(outputDirCaptured, 'result.txt'), 'before-removal-check', 'utf8');
+
+      const child = createFakeChildProcess();
+      queueMicrotask(() => child.emit('close', 0));
+      return child;
+    });
+
+    childProcessMocks.execFileCustom.mockImplementation(async (_bin: string, args: string[]) => {
+      if (args[0] === 'ps') {
+        await new Promise((resolveDelay) => setTimeout(resolveDelay, 20));
+        writeFileSync(join(outputDirCaptured, 'result.txt'), 'after-removal-confirmed', 'utf8');
+        return { stdout: '', stderr: '' };
+      }
+      return { stdout: '', stderr: '' };
+    });
+
+    const runner = new DockerSandboxRunner();
+    const result = await runner.run({
+      runId: 'normal-order-test',
+      networkMode: 'none',
+      timeoutMs: 5_000,
+      outputFilePaths: ['result.txt'],
+      command: ['python3', '-c', 'print("ok")'],
+    });
+
+    expect(result.timedOut).toBe(false);
+    expect(result.exitCode).toBe(0);
+    expect(result.outputs['result.txt']).toBe('after-removal-confirmed');
+  });
+});
+
+describe('runModelProbe offline safety & live stream validation', () => {
   const originalAllow = process.env.OPC_PROBE_ALLOW_LIVE_MODEL;
   const originalOpcKey = process.env.OPC_OPENAI_API_KEY;
   const originalOpenAiKey = process.env.OPENAI_API_KEY;
@@ -125,6 +278,21 @@ describe('runModelProbe offline safety guard', () => {
 
     expect(result.status).toBe('SKIPPED_NO_LIVE_AUTH');
     expect(result.allowLiveFlagSet).toBe(false);
+    expect(result.reason).toContain('OPC_PROBE_ALLOW_LIVE_MODEL');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('reports accurate caller-disabled reason when allowLivePaidModel is false even with env=1', async () => {
+    process.env.OPC_PROBE_ALLOW_LIVE_MODEL = '1';
+    process.env.OPC_OPENAI_API_KEY = 'sk-canary-never-sent';
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+    const result = await runModelProbe({ allowLivePaidModel: false });
+
+    expect(result.status).toBe('SKIPPED_NO_LIVE_AUTH');
+    expect(result.allowLiveFlagSet).toBe(false);
+    expect(result.reason).toContain('allowLivePaidModel: false');
+    expect(result.reason).not.toContain('is not set to "1"');
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
@@ -140,6 +308,81 @@ describe('runModelProbe offline safety guard', () => {
     expect(result.allowLiveFlagSet).toBe(true);
     expect(result.credentialsPresent).toBe(false);
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('returns FAILED when HTTP 200 SSE stream contains an error payload', async () => {
+    process.env.OPC_PROBE_ALLOW_LIVE_MODEL = '1';
+    process.env.OPC_OPENAI_API_KEY = 'sk-test-key';
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        'data: {"error":{"message":"insufficient_quota","type":"insufficient_quota"}}\n\ndata: [DONE]\n',
+        { status: 200 },
+      ),
+    );
+
+    const result = await runModelProbe();
+
+    expect(result.status).toBe('FAILED');
+    expect(result.reason).toContain('insufficient_quota');
+  });
+
+  it('returns FAILED when streamed assistant content is empty', async () => {
+    process.env.OPC_PROBE_ALLOW_LIVE_MODEL = '1';
+    process.env.OPC_OPENAI_API_KEY = 'sk-test-key';
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        'data: {"choices":[{"delta":{"content":""}}]}\n\ndata: {"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":0}}\n\ndata: [DONE]\n',
+        { status: 200 },
+      ),
+    );
+
+    const result = await runModelProbe();
+
+    expect(result.status).toBe('FAILED');
+    expect(result.reason).toContain('empty');
+  });
+
+  it('returns FAILED when stream omits token usage telemetry', async () => {
+    process.env.OPC_PROBE_ALLOW_LIVE_MODEL = '1';
+    process.env.OPC_OPENAI_API_KEY = 'sk-test-key';
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        'data: {"choices":[{"delta":{"content":"OK"}}]}\n\ndata: [DONE]\n',
+        { status: 200 },
+      ),
+    );
+
+    const result = await runModelProbe();
+
+    expect(result.status).toBe('FAILED');
+    expect(result.reason).toContain('usage telemetry');
+    expect(result.responsePreview).toBe('OK');
+  });
+
+  it('returns PASSED only when non-empty content and usage telemetry are both verified', async () => {
+    process.env.OPC_PROBE_ALLOW_LIVE_MODEL = '1';
+    process.env.OPC_OPENAI_API_KEY = 'sk-test-key';
+
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"con'));
+        controller.enqueue(
+          encoder.encode(
+            'tent":"OK"}}]}\n\ndata: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":1}}\n\ndata: [DONE]\n',
+          ),
+        );
+        controller.close();
+      },
+    });
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(stream, { status: 200 }));
+
+    const result = await runModelProbe();
+
+    expect(result.status).toBe('PASSED');
+    expect(result.inputTokens).toBe(12);
+    expect(result.outputTokens).toBe(1);
+    expect(result.responsePreview).toBe('OK');
   });
 });
 

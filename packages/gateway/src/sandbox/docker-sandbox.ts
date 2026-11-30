@@ -337,7 +337,7 @@ export class DockerSandboxRunner implements SandboxRunnerPort {
     const inputDir = join(stagingRoot, 'input');
     const outputDir = join(stagingRoot, 'output');
 
-    let containerLaunched = false;
+    let containerNeedsCleanup = false;
     let forceKillOnCleanup = true;
 
     try {
@@ -380,7 +380,7 @@ export class DockerSandboxRunner implements SandboxRunnerPort {
         ...config.command,
       ];
 
-      containerLaunched = true;
+      containerNeedsCleanup = true;
       const startedAt = Date.now();
       const execResult = await this.executeDockerRun(
         dockerArgs,
@@ -393,24 +393,37 @@ export class DockerSandboxRunner implements SandboxRunnerPort {
       const durationMs = Date.now() - startedAt;
       forceKillOnCleanup = execResult.timedOut || execResult.aborted;
 
+      // Guarantee container death and removal BEFORE inspecting /output or returning
+      // (prevents TOCTOU / torn reads if SIGKILL killed the docker CLI ahead of `docker rm -f`).
+      await forceRemoveContainer(
+        this.dockerBinary,
+        containerName,
+        config.runId,
+        hostEnv,
+        forceKillOnCleanup,
+      );
+      containerNeedsCleanup = false;
+
       if (execResult.aborted) {
         throw createAbortError(req.signal);
       }
 
       const outputs: Record<string, string> = {};
-      for (const relPath of config.outputPaths) {
-        const fileContents = await readContainedOutputFile(
-          realOutputDir,
-          relPath,
-          this.maxOutputBytes,
-        );
-        if (fileContents !== undefined) {
-          Object.defineProperty(outputs, relPath, {
-            value: fileContents,
-            enumerable: true,
-            configurable: true,
-            writable: true,
-          });
+      if (!execResult.timedOut) {
+        for (const relPath of config.outputPaths) {
+          const fileContents = await readContainedOutputFile(
+            realOutputDir,
+            relPath,
+            this.maxOutputBytes,
+          );
+          if (fileContents !== undefined) {
+            Object.defineProperty(outputs, relPath, {
+              value: fileContents,
+              enumerable: true,
+              configurable: true,
+              writable: true,
+            });
+          }
         }
       }
 
@@ -424,7 +437,7 @@ export class DockerSandboxRunner implements SandboxRunnerPort {
         outputs,
       };
     } finally {
-      if (containerLaunched) {
+      if (containerNeedsCleanup) {
         await forceRemoveContainer(
           this.dockerBinary,
           containerName,
