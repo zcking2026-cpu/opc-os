@@ -693,6 +693,24 @@ function hasFounderAuthority(tx: LockedCommandTx): boolean {
   return tx.actor.kind === 'human' && hasActiveGrant(tx.actor.grants, 'company.stop', tx.nowMs);
 }
 
+function assertHandoffOwnerOrFounder(
+  tx: LockedCommandTx,
+  handoffRow: RawHandoffRow,
+  actionVerb: 'commit' | 'reject',
+): void {
+  const isAuthorized =
+    tx.actor.principalId === handoffRow.old_owner_id ||
+    tx.actor.principalId === handoffRow.new_owner_id ||
+    hasFounderAuthority(tx);
+  if (!isAuthorized) {
+    throw new OpcError(
+      'FORBIDDEN',
+      `Only oldOwnerId, newOwnerId, or founder may ${actionVerb} a handoff`,
+      { handoffId: handoffRow.id, actorPrincipalId: tx.actor.principalId },
+    );
+  }
+}
+
 async function lockTaskOwnerRow(
   client: PoolClient,
   targetCompanyId: CompanyId,
@@ -1867,17 +1885,7 @@ export async function commitHandoff(
         throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Handoff record not found or access denied');
       }
 
-      const isAuthorized =
-        tx.actor.principalId === handoffRow.old_owner_id ||
-        tx.actor.principalId === handoffRow.new_owner_id ||
-        hasFounderAuthority(tx);
-      if (!isAuthorized) {
-        throw new OpcError(
-          'FORBIDDEN',
-          'Only oldOwnerId, newOwnerId, or founder may commit a handoff',
-          { handoffId: targetHandoffId, actorPrincipalId: tx.actor.principalId },
-        );
-      }
+      assertHandoffOwnerOrFounder(tx, handoffRow, 'commit');
 
       assertHandoffTransition(handoffRow.state, 'TRANSFERRED');
       if (handoffRow.is_expired) {
@@ -2071,8 +2079,9 @@ export async function commitHandoff(
 }
 
 /**
- * Rejects a `PROPOSED` or `ACCEPTED` handoff (`RouteOrgRequest`), leaving `task.owner_principal_id`
- * strictly intact on `old_owner_id` (zero ownerless window).
+ * Rejects a `PROPOSED` or `ACCEPTED` handoff (`RouteOrgRequest`) by `old_owner_id`, `new_owner_id`,
+ * or founder (`company.stop`), leaving `task.owner_principal_id` strictly intact on `old_owner_id`
+ * (zero ownerless window).
  */
 export async function rejectHandoff(
   bus: CommandBus,
@@ -2127,16 +2136,7 @@ export async function rejectHandoff(
         throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Handoff record not found or access denied');
       }
 
-      if (
-        tx.actor.principalId !== handoffRow.old_owner_id &&
-        tx.actor.principalId !== handoffRow.new_owner_id
-      ) {
-        throw new OpcError(
-          'FORBIDDEN',
-          'Only oldOwnerId or newOwnerId may reject a handoff',
-          { handoffId: targetHandoffId, actorPrincipalId: tx.actor.principalId },
-        );
-      }
+      assertHandoffOwnerOrFounder(tx, handoffRow, 'reject');
 
       const currentVersion = parseSafeIntColumn(handoffRow.version, 'handoff_record.version');
       assertCasVersionIfProvided(expectedVersion, currentVersion, 'Handoff record');

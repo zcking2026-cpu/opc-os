@@ -866,6 +866,24 @@ describe('M2 Task 5: Persistent Mailbox, Two-Party Responsibility Handoff & Shar
         orgId: engineering.id,
         permissions: ['org.request.route', 'view.query'],
       });
+      const ownerC = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'hfe-c',
+        kind: 'agent',
+        name: 'Owner-C',
+        orgId: engineering.id,
+        permissions: ['org.request.route', 'view.query'],
+      });
+      const nonFounderBystander = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'hfe-bystander',
+        kind: 'agent',
+        name: 'Bystander',
+        orgId: media.id,
+        permissions: ['org.request.route', 'view.query'],
+      });
 
       const createdTask = await createTask(bus, {
         companyId: seeded.companyId,
@@ -1068,12 +1086,59 @@ describe('M2 Task 5: Persistent Mailbox, Two-Party Responsibility Handoff & Shar
         'FORBIDDEN',
       );
 
+      // 6. Founder can reject a stalled forcedTakeover handoff (while non-founder third party fails FORBIDDEN),
+      // immediately unblocking creation of a fresh handoff to another target owner.
+      const h6 = await prepareHandoff(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        taskId: createdTask.result.taskId,
+        newOwnerId: ownerC.result.principalId,
+        packageRef: 'pkg://6',
+        packagePayload: { v: 6 },
+        forcedTakeover: true,
+        takeoverReason: 'ownerB stalled during escalation',
+        idempotencyKey: 'hfe-forced-stalled',
+      });
+      await expectOpcErrorCode(
+        rejectHandoff(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: nonFounderBystander.result.principalId,
+          handoffId: h6.result.handoffId,
+          reason: 'unauthorized bystander reject',
+          idempotencyKey: 'hfe-rej-bystander',
+        }),
+        'FORBIDDEN',
+      );
+      const h6Rejected = await rejectHandoff(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        handoffId: h6.result.handoffId,
+        reason: 'ownerC became unresponsive before accept',
+        idempotencyKey: 'hfe-rej-founder',
+      });
+      expect(h6Rejected.result.state).toBe('REJECTED');
+
+      // Immediately unblocked to prepare fresh handoff without waiting for TTL.
+      const h7 = await prepareHandoff(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        taskId: createdTask.result.taskId,
+        newOwnerId: nonFounderBystander.result.principalId,
+        packageRef: 'pkg://7',
+        packagePayload: { v: 7 },
+        forcedTakeover: true,
+        takeoverReason: 'rerouting after stalled takeover rejection',
+        idempotencyKey: 'hfe-prep-reroute',
+      });
+      expect(h7.result.state).toBe('PROPOSED');
+      expect(h7.result.newOwnerId).toBe(nonFounderBystander.result.principalId);
+
       const history = await listHandoffs(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: seeded.founderPrincipalId,
         taskId: createdTask.result.taskId,
       });
-      expect(history.result).toHaveLength(5);
+      expect(history.result).toHaveLength(7);
     });
   });
 
