@@ -151,6 +151,49 @@ describe('DockerSandboxRunner validation & abort guards', () => {
     expect((caught as Error).name).toBe('AbortError');
     expect(caught).not.toBeInstanceOf(OpcError);
   });
+
+  it('rejects NTFS alternate data streams, colons, trailing dots/spaces, and DOS reserved device names', async () => {
+    const forbiddenPaths = [
+      'data.txt:Zone.Identifier',
+      'sub/c:foo',
+      'C:foo.txt',
+      'foo.',
+      'foo ',
+      'sub/dir./file.txt',
+      'sub/dir /file.txt',
+      'con',
+      'CON',
+      'nul',
+      'prn',
+      'sub/aux.txt',
+      'COM1',
+      'com9.json',
+      'LPT1',
+      'lpt9.tar.gz',
+    ];
+
+    for (const badPath of forbiddenPaths) {
+      await expect(
+        runner.run({
+          runId: 'invalid-win-path-in',
+          networkMode: 'none',
+          timeoutMs: 1_000,
+          inputFiles: { [badPath]: 'payload' },
+          command: ['echo', 'hi'],
+        }),
+      ).rejects.toMatchObject({ name: 'OpcError', code: 'VALIDATION_ERROR' });
+
+      await expect(
+        runner.run({
+          runId: 'invalid-win-path-out',
+          networkMode: 'none',
+          timeoutMs: 1_000,
+          outputFilePaths: [badPath],
+          command: ['echo', 'hi'],
+        }),
+      ).rejects.toMatchObject({ name: 'OpcError', code: 'VALIDATION_ERROR' });
+    }
+  });
 });
 
 describe('DockerSandboxRunner container removal ordering & timeout output isolation', () => {
@@ -383,6 +426,44 @@ describe('runModelProbe offline safety & live stream validation', () => {
     expect(result.inputTokens).toBe(12);
     expect(result.outputTokens).toBe(1);
     expect(result.responsePreview).toBe('OK');
+  });
+
+  it('returns PASSED when normal SSE chunks include "error": null', async () => {
+    process.env.OPC_PROBE_ALLOW_LIVE_MODEL = '1';
+    process.env.OPC_OPENAI_API_KEY = 'sk-test-key';
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        'data: {"choices":[{"delta":{"content":"OK"}}],"error":null}\n\ndata: {"choices":[],"error":null,"usage":{"prompt_tokens":10,"completion_tokens":1}}\n\ndata: [DONE]\n',
+        { status: 200 },
+      ),
+    );
+
+    const result = await runModelProbe();
+
+    expect(result.status).toBe('PASSED');
+    expect(result.inputTokens).toBe(10);
+    expect(result.outputTokens).toBe(1);
+    expect(result.responsePreview).toBe('OK');
+  });
+
+  it('does not throw TypeError when non-SSE JSON body has "error": null or primitive error value', async () => {
+    process.env.OPC_PROBE_ALLOW_LIVE_MODEL = '1';
+    process.env.OPC_OPENAI_API_KEY = 'sk-test-key';
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response('{"error":null}', { status: 200 }),
+    );
+
+    const nullErrResult = await runModelProbe();
+    expect(nullErrResult.status).toBe('FAILED');
+    expect(nullErrResult.reason).toContain('empty assistant content');
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response('{"error":"upstream_overloaded"}', { status: 200 }),
+    );
+
+    const stringErrResult = await runModelProbe();
+    expect(stringErrResult.status).toBe('FAILED');
+    expect(stringErrResult.reason).toContain('upstream_overloaded');
   });
 });
 

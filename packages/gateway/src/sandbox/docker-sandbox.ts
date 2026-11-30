@@ -22,6 +22,7 @@ const IMAGE_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._/:@-]{0,255}$/;
 const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 
 const FORBIDDEN_PATH_SEGMENTS = new Set(['.', '..', '__proto__', 'constructor', 'prototype']);
+const WINDOWS_RESERVED_DEVICE_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 
 const ALLOWED_HOST_ENV_UPPER = new Set([
   'PATH',
@@ -110,10 +111,10 @@ function validateRelativeSandboxPath(relPath: string, kind: 'input' | 'output'):
       { relPath },
     );
   }
-  if (/^[a-zA-Z]:/.test(relPath)) {
+  if (relPath.includes(':')) {
     throw new OpcError(
       'VALIDATION_ERROR',
-      `Drive letters are not allowed in sandbox ${kind} path: ${relPath}`,
+      `Colons are not allowed in sandbox ${kind} path: ${relPath}`,
       { relPath },
     );
   }
@@ -131,6 +132,22 @@ function validateRelativeSandboxPath(relPath: string, kind: 'input' | 'output'):
       throw new OpcError(
         'VALIDATION_ERROR',
         `Unsafe path segment "${segment}" in sandbox ${kind} path: ${relPath}`,
+        { relPath, segment },
+      );
+    }
+    if (/[. ]$/.test(segment)) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `Trailing dot or space in segment "${segment}" is not allowed in sandbox ${kind} path: ${relPath}`,
+        { relPath, segment },
+      );
+    }
+    const dotIndex = segment.indexOf('.');
+    const baseName = dotIndex === -1 ? segment : segment.slice(0, dotIndex);
+    if (WINDOWS_RESERVED_DEVICE_NAMES.test(baseName)) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `Reserved DOS device name "${segment}" is not allowed in sandbox ${kind} path: ${relPath}`,
         { relPath, segment },
       );
     }

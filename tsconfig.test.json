@@ -1,0 +1,22 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "composite": false,
+    "noEmit": true,
+    "declaration": false,
+    "declarationMap": false,
+    "paths": {
+      "@opc/shared": ["./packages/shared/src/index.ts"],
+      "@opc/domain": ["./packages/domain/src/index.ts"],
+      "@opc/kernel": ["./packages/kernel/src/index.ts"],
+      "@opc/gateway": ["./packages/gateway/src/index.ts"]
+    }
+  },
+  "include": ["packages/*/test/**/*.ts", "tests/**/*.ts"],
+  "references": [
+    { "path": "./packages/shared" },
+    { "path": "./packages/domain" },
+    { "path": "./packages/kernel" },
+    { "path": "./packages/gateway" }
+  ]
+}

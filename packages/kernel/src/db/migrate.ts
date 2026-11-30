@@ -65,6 +65,7 @@ async function readMigrationFiles(migrationsDir: string): Promise<MigrationFile[
 async function applyMigrationInTransaction(
   client: PoolClient,
   migration: MigrationFile,
+  onRollbackFailure: () => void,
 ): Promise<void> {
   await client.query('BEGIN');
   try {
@@ -78,6 +79,7 @@ async function applyMigrationInTransaction(
     try {
       await client.query('ROLLBACK');
     } catch {
+      onRollbackFailure();
       // Preserve the SQL failure over secondary rollback errors.
     }
     throw error;
@@ -94,6 +96,7 @@ export async function runMigrations(
 ): Promise<MigrationRunResult> {
   const files = await readMigrationFiles(migrationsDir);
   const client = await pool.connect();
+  let destroyClient = false;
 
   try {
     await client.query('SELECT pg_advisory_lock($1::bigint)', [MIGRATION_ADVISORY_LOCK_KEY]);
@@ -139,7 +142,9 @@ export async function runMigrations(
 
     const applied: string[] = [];
     for (const migration of pending) {
-      await applyMigrationInTransaction(client, migration);
+      await applyMigrationInTransaction(client, migration, () => {
+        destroyClient = true;
+      });
       applied.push(migration.filename);
     }
 
@@ -148,8 +153,9 @@ export async function runMigrations(
     try {
       await client.query('SELECT pg_advisory_unlock($1::bigint)', [MIGRATION_ADVISORY_LOCK_KEY]);
     } catch {
-      // Releasing a broken connection discards its session-level advisory locks.
+      destroyClient = true;
+      // Destroy the client on release so pg discards any lingering session-level advisory lock or aborted state.
     }
-    client.release();
+    client.release(destroyClient);
   }
 }

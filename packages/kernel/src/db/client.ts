@@ -20,6 +20,7 @@ export async function withTransaction<T>(
   fn: (client: PoolClient) => Promise<T>,
 ): Promise<T> {
   const client = await pool.connect();
+  let destroyClient = false;
   try {
     await client.query('BEGIN');
     const result = await fn(client);
@@ -29,10 +30,11 @@ export async function withTransaction<T>(
     try {
       await client.query('ROLLBACK');
     } catch {
+      destroyClient = true;
       // Preserve the original failure when rollback fails on a broken connection.
     }
     throw error;
   } finally {
-    client.release();
+    client.release(destroyClient);
   }
 }

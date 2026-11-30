@@ -7,7 +7,7 @@ interface OpenAiStreamError {
 }
 
 interface OpenAiStreamChunk {
-  readonly error?: OpenAiStreamError;
+  readonly error?: OpenAiStreamError | null;
   readonly choices?: readonly {
     readonly delta?: { readonly content?: string };
   }[];
@@ -25,11 +25,13 @@ interface ParsedSseResult {
 }
 
 function formatStreamError(err: OpenAiStreamError): string {
-  if (typeof err.message === 'string' && err.message.trim().length > 0) {
-    return err.message.trim();
-  }
-  if (typeof err.type === 'string' && err.type.trim().length > 0) {
-    return err.type.trim();
+  if (typeof err === 'object' && err !== null) {
+    if (typeof err.message === 'string' && err.message.trim().length > 0) {
+      return err.message.trim();
+    }
+    if (typeof err.type === 'string' && err.type.trim().length > 0) {
+      return err.type.trim();
+    }
   }
   return JSON.stringify(err);
 }
@@ -70,7 +72,7 @@ function parseSseStreamBody(textBody: string): ParsedSseResult {
     }
 
     const parsed = JSON.parse(payload) as OpenAiStreamChunk;
-    if (parsed.error !== undefined) {
+    if (parsed.error !== undefined && parsed.error !== null) {
       return {
         content,
         ...(inputTokens !== undefined ? { inputTokens } : {}),
@@ -103,7 +105,7 @@ function parseSseStreamBody(textBody: string): ParsedSseResult {
     const trimmed = textBody.trim();
     if (trimmed.startsWith('{')) {
       const parsed = JSON.parse(trimmed) as OpenAiStreamChunk;
-      if (parsed.error !== undefined) {
+      if (parsed.error !== undefined && parsed.error !== null) {
         return {
           content: '',
           errorMessage: `Model endpoint returned JSON error: ${formatStreamError(parsed.error)}`,

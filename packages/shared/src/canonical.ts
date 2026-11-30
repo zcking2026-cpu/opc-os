@@ -85,7 +85,15 @@ function serializeValue(value: unknown, depth: number): string {
       );
     case 'object': {
       if (Array.isArray(value)) {
-        const items = value.map((item) => serializeValue(item, depth + 1));
+        const items: string[] = [];
+        for (let i = 0; i < value.length; i++) {
+          if (!Object.hasOwn(value, i)) {
+            throw new OpcError('VALIDATION_ERROR', 'Sparse array is not valid in canonical JSON', {
+              index: i,
+            });
+          }
+          items.push(serializeValue(value[i], depth + 1));
+        }
         return `[${items.join(',')}]`;
       }
 

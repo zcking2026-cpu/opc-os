@@ -35,6 +35,25 @@ describe('RFC 8785 canonical JSON and command digest', () => {
     expect(() => canonicalizeJson({ d: new Date('2026-01-01T00:00:00Z') })).toThrow(OpcError);
   });
 
+  it('rejects sparse arrays with VALIDATION_ERROR instead of emitting invalid JSON', () => {
+    const assertValidationError = (input: unknown): void => {
+      let caught: unknown;
+      try {
+        canonicalizeJson(input);
+      } catch (error: unknown) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(OpcError);
+      expect((caught as OpcError).code).toBe('VALIDATION_ERROR');
+    };
+
+    // eslint-disable-next-line no-sparse-arrays
+    const sparseArray = [1, , 3];
+    assertValidationError(sparseArray);
+    assertValidationError(new Array<unknown>(2));
+    assertValidationError({ items: sparseArray });
+  });
+
   it('enforces maximum recursion depth of 64', () => {
     let valid: unknown = 'leaf';
     for (let i = 0; i < 64; i++) {

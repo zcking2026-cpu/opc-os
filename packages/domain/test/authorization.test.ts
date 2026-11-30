@@ -19,7 +19,7 @@ const FINANCE_ACTOR = principalId('dddddddd-dddd-4ddd-8ddd-dddddddddddd');
 const NOW_MS = 1_700_000_000_000;
 
 function makeContext(
-  overrides: Partial<TrustedAuthContext> & {
+  overrides: Omit<Partial<TrustedAuthContext>, 'actor' | 'resource'> & {
     readonly actor?: Partial<TrustedAuthContext['actor']>;
     readonly resource?: Partial<TrustedAuthContext['resource']>;
   } = {},
