@@ -12,7 +12,10 @@
     "test": "vitest run --passWithNoTests",
     "test:unit": "vitest run packages --passWithNoTests",
     "test:integration": "vitest run tests/integration --passWithNoTests",
-    "probe:phase0": "tsx packages/gateway/src/probes/run-probes.ts"
+    "probe:phase0": "tsx packages/gateway/src/probes/run-probes.ts",
+    "build:console": "pnpm --filter @opc/console build",
+    "dev:server": "tsx apps/server/src/index.ts",
+    "opc": "tsx apps/cli/src/index.ts"
   },
   "devDependencies": {
     "@types/node": "^22.15.3",
