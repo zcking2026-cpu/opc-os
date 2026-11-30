@@ -6,8 +6,10 @@ import {
   addProviderLimitRule,
   bootstrapCompany,
   cancelQueuedTicket,
+  claimStep,
   createPgPool,
   createPrincipal,
+  createTask,
   delegateEnvelope,
   getBudgetAccount,
   getEnvelope,
@@ -23,6 +25,7 @@ import {
   setQuotaPolicy,
   settleUsage,
   stopCompany,
+  transitionTask,
   withIsolatedTestDb,
   withTransaction,
 } from '../../packages/kernel/src/index.js';
@@ -1401,6 +1404,176 @@ describe('M1 Task 4: Hierarchical Budget Ledger, Gateway Concurrency Slots, Prov
           idempotencyKey: 'cross-tenant-rel',
         }),
         'NOT_FOUND_OR_FORBIDDEN',
+      );
+    });
+  });
+
+  it('rejects mismatched leaseId in markTicketHandoff and blocks delegateEnvelope/child openEnvelope when budget_account is frozen', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const seeded = await bootstrapCompany(pool, {
+        companyName: 'Lease & Frozen Account Corp',
+        capMicroUsd: microUsd(1_000_000n),
+        quotaPolicy: { maxAgents: 5, maxRequests: 3, maxQueued: 5, maxWaitMs: 30_000 },
+        idempotencyKey: 'boot-fix-round-1',
+      });
+      const bus = new CommandBus(pool);
+
+      const worker = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'fix-worker',
+        kind: 'agent',
+        name: 'Lease-Worker',
+        permissions: ['step.claim', 'org.request.route'],
+      });
+
+      const createdTask = await createTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'fix-task',
+        title: 'Two-Lease Task',
+        steps: [
+          { stepKey: 's1', title: 'Step 1' },
+          { stepKey: 's2', title: 'Step 2' },
+        ],
+      });
+      await transitionTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        taskId: createdTask.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: 'fix-task-ready',
+      });
+
+      const s1 = createdTask.result.steps[0]!;
+      const s2 = createdTask.result.steps[1]!;
+      const claim1 = await claimStep(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: worker.result.principalId,
+        stepId: s1.stepId,
+        idempotencyKey: 'fix-claim-1',
+      });
+      const claim2 = await claimStep(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: worker.result.principalId,
+        stepId: s2.stepId,
+        idempotencyKey: 'fix-claim-2',
+      });
+
+      // Request ticket bound to Lease L1.
+      const boundTicket = await requestGatewaySlot(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: worker.result.principalId,
+        taskId: createdTask.result.taskId,
+        stepId: s1.stepId,
+        runId: claim1.result.runId,
+        leaseId: claim1.result.leaseId,
+        requestKind: 'MODEL_CALL',
+        requestKey: 'bound-lease-call',
+        idempotencyKey: 'fix-slot-bound',
+      });
+      expect(boundTicket.result.state).toBe('RESERVED');
+
+      // Mismatched leaseId L2 must be rejected with FENCING_EPOCH_STALE.
+      await expectOpcErrorCode(
+        markTicketHandoff(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: worker.result.principalId,
+          ticketId: boundTicket.result.ticketId,
+          leaseId: claim2.result.leaseId,
+          fencingEpoch: claim2.result.fencingEpoch,
+          idempotencyKey: 'fix-handoff-wrong-lease',
+        }),
+        'FENCING_EPOCH_STALE',
+      );
+
+      // Wrong fencingEpoch on matching lease L1 must also fail with FENCING_EPOCH_STALE.
+      await expectOpcErrorCode(
+        markTicketHandoff(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: worker.result.principalId,
+          ticketId: boundTicket.result.ticketId,
+          leaseId: claim1.result.leaseId,
+          fencingEpoch: claim1.result.fencingEpoch + 1,
+          idempotencyKey: 'fix-handoff-wrong-epoch',
+        }),
+        'FENCING_EPOCH_STALE',
+      );
+
+      // Matching bound lease L1 + fencingEpoch succeeds cleanly.
+      const validHandoff = await markTicketHandoff(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: worker.result.principalId,
+        ticketId: boundTicket.result.ticketId,
+        leaseId: claim1.result.leaseId,
+        fencingEpoch: claim1.result.fencingEpoch,
+        idempotencyKey: 'fix-handoff-valid',
+      });
+      expect(validHandoff.result.state).toBe('HANDOFF_MARKED');
+
+      // Open two root envelopes consuming the entire 1_000_000n account cap.
+      const envOverspend = await openEnvelope(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        accountId: seeded.budgetAccountId,
+        capMicroUsd: microUsd(500_000n),
+        label: 'Overspend Trigger Env',
+        idempotencyKey: 'fix-open-overspend',
+      });
+      const envHealthyParent = await openEnvelope(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        accountId: seeded.budgetAccountId,
+        capMicroUsd: microUsd(500_000n),
+        label: 'Healthy Unfrozen Parent Env',
+        idempotencyKey: 'fix-open-parent',
+      });
+
+      const res = await reserveBudget(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        envelopeId: envOverspend.result.envelopeId,
+        amountMicroUsd: microUsd(400_000n),
+        idempotencyKey: 'fix-reserve-overspend',
+      });
+      const settled = await settleUsage(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        envelopeId: envOverspend.result.envelopeId,
+        reservationId: res.result.reservationId,
+        providerAccount: 'openai:fix',
+        billLine: 'fix-overspend-bill-1',
+        amountMicroUsd: microUsd(700_000n),
+        idempotencyKey: 'fix-settle-overspend',
+      });
+      expect(settled.result.accountFrozen).toBe(true);
+
+      // Even though envHealthyParent itself is unfrozen with 500_000n free,
+      // both delegateEnvelope and child openEnvelope must reject with BUDGET_EXCEEDED because budget_account is frozen.
+      await expectOpcErrorCode(
+        delegateEnvelope(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          parentEnvelopeId: envHealthyParent.result.envelopeId,
+          amountMicroUsd: microUsd(100_000n),
+          label: 'Blocked Child via delegateEnvelope',
+          idempotencyKey: 'fix-delegate-frozen-account',
+        }),
+        'BUDGET_EXCEEDED',
+      );
+
+      await expectOpcErrorCode(
+        openEnvelope(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          accountId: seeded.budgetAccountId,
+          parentEnvelopeId: envHealthyParent.result.envelopeId,
+          capMicroUsd: microUsd(100_000n),
+          label: 'Blocked Child via openEnvelope',
+          idempotencyKey: 'fix-open-child-frozen-account',
+        }),
+        'BUDGET_EXCEEDED',
       );
     });
   });

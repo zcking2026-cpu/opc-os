@@ -1723,23 +1723,25 @@ export async function markTicketHandoff(
       await lockQuotaPolicyForUpdate(tx.client, tx.companyId);
       const providerState = await lockProviderStateForCompany(tx.client, tx.companyId);
 
-      const ticketLookup = await tx.client.query<
-        RawTicketRow & { readonly is_dispatch_expired: boolean; readonly is_deadline_expired: boolean }
-      >(
-        `SELECT ${TICKET_COLUMNS},
-                (dispatch_expires_at IS NULL OR dispatch_expires_at <= clock_timestamp()) AS is_dispatch_expired,
-                (request_deadline <= clock_timestamp()) AS is_deadline_expired
-         FROM opc.agent_request_ticket
-         WHERE company_id = $1 AND id = $2
-         FOR UPDATE`,
+      // Non-locking lookup to check lease binding and enforce canonical lock order: lease -> agent_request_ticket.
+      const preLookup = await tx.client.query<{ readonly lease_id: string | null }>(
+        'SELECT lease_id FROM opc.agent_request_ticket WHERE company_id = $1 AND id = $2',
         [tx.companyId, validTicketId],
       );
-      const ticketRow = ticketLookup.rows[0];
-      if (ticketRow === undefined) {
+      const preRow = preLookup.rows[0];
+      if (preRow === undefined) {
         throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Request ticket not found or access denied');
       }
+      const boundLeaseId = preRow.lease_id !== null ? leaseId(preRow.lease_id) : null;
+      if (boundLeaseId !== null && expectedLeaseId !== undefined && boundLeaseId !== expectedLeaseId) {
+        throw new OpcError('FENCING_EPOCH_STALE', 'Ticket is bound to a different execution lease', {
+          ticketId: validTicketId,
+          boundLeaseId,
+          expectedLeaseId,
+        });
+      }
 
-      const leaseToVerify = expectedLeaseId ?? (ticketRow.lease_id !== null ? leaseId(ticketRow.lease_id) : null);
+      const leaseToVerify = boundLeaseId ?? expectedLeaseId ?? null;
       if (leaseToVerify !== null) {
         const leaseRes = await tx.client.query<{
           readonly active: boolean;
@@ -1776,6 +1778,38 @@ export async function markTicketHandoff(
         ) {
           throw new OpcError('FENCING_EPOCH_STALE', 'Lease or fencing epoch is stale');
         }
+      }
+
+      const ticketLookup = await tx.client.query<
+        RawTicketRow & { readonly is_dispatch_expired: boolean; readonly is_deadline_expired: boolean }
+      >(
+        `SELECT ${TICKET_COLUMNS},
+                (dispatch_expires_at IS NULL OR dispatch_expires_at <= clock_timestamp()) AS is_dispatch_expired,
+                (request_deadline <= clock_timestamp()) AS is_deadline_expired
+         FROM opc.agent_request_ticket
+         WHERE company_id = $1 AND id = $2
+         FOR UPDATE`,
+        [tx.companyId, validTicketId],
+      );
+      const ticketRow = ticketLookup.rows[0];
+      if (ticketRow === undefined) {
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Request ticket not found or access denied');
+      }
+
+      const lockedBoundLeaseId = ticketRow.lease_id !== null ? leaseId(ticketRow.lease_id) : null;
+      if (lockedBoundLeaseId !== boundLeaseId) {
+        throw new OpcError('CONFLICT_CAS', 'Ticket lease binding changed concurrently');
+      }
+      if (
+        lockedBoundLeaseId !== null &&
+        expectedLeaseId !== undefined &&
+        lockedBoundLeaseId !== expectedLeaseId
+      ) {
+        throw new OpcError('FENCING_EPOCH_STALE', 'Ticket is bound to a different execution lease', {
+          ticketId: validTicketId,
+          boundLeaseId: lockedBoundLeaseId,
+          expectedLeaseId,
+        });
       }
 
       if (ticketRow.state !== 'RESERVED') {

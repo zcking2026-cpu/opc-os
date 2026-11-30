@@ -557,16 +557,37 @@ async function delegateEnvelopeInTx(
     { table: 'opc.organization', id: params.orgId, label: 'Organization' },
   ]);
 
-  const parentRow = await lockEnvelopeForUpdate(client, params.companyId, params.parentEnvelopeId);
-  if (params.expectedAccountId !== undefined && parentRow.account_id !== params.expectedAccountId) {
+  // Non-locking lookup of parent account_id to preserve canonical lock order: budget_account -> envelope.
+  const parentLookup = await client.query<{ readonly account_id: string }>(
+    'SELECT account_id FROM opc.envelope WHERE company_id = $1 AND id = $2',
+    [params.companyId, params.parentEnvelopeId],
+  );
+  const parentRef = parentLookup.rows[0];
+  if (parentRef === undefined) {
+    throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Budget envelope not found or access denied');
+  }
+  if (params.expectedAccountId !== undefined && parentRef.account_id !== params.expectedAccountId) {
     throw new OpcError(
       'VALIDATION_ERROR',
       'Parent envelope does not belong to specified budget account',
       {
         expectedAccountId: params.expectedAccountId,
-        actualAccountId: parentRow.account_id,
+        actualAccountId: parentRef.account_id,
       },
     );
+  }
+
+  const accountRow = await lockBudgetAccountForUpdate(client, params.companyId, parentRef.account_id);
+  if (accountRow.frozen) {
+    throw new OpcError('BUDGET_EXCEEDED', 'Cannot delegate on a frozen budget account', {
+      accountId: parentRef.account_id,
+      parentEnvelopeId: params.parentEnvelopeId,
+    });
+  }
+
+  const parentRow = await lockEnvelopeForUpdate(client, params.companyId, params.parentEnvelopeId);
+  if (parentRow.account_id !== parentRef.account_id) {
+    throw new OpcError('CONFLICT_CAS', 'Parent envelope account changed concurrently');
   }
 
   const dupCheck = await client.query<{ readonly id: string }>(
