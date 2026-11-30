@@ -14,3 +14,4 @@ export * from './org-tree.js';
 export * from './org-lifecycle.js';
 export * from './memory-evolution.js';
 export * from './business-ops.js';
+export * from './maturity-continuity.js';
