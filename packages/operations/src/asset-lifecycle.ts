@@ -54,6 +54,8 @@ const KNOWN_TYPED_UUID_SCHEMES: ReadonlySet<string> = new Set([
   'product',
   'agent',
   'principal',
+  'manifest',
+  'agent_manifest_version',
   'task',
   'org',
   'step',
@@ -711,6 +713,8 @@ async function collectAssetNestedCompanyContext(
        UNION ALL
        SELECT company_id FROM opc.principal WHERE id = ANY($1::uuid[])
        UNION ALL
+       SELECT company_id FROM opc.agent_manifest_version WHERE id = ANY($1::uuid[])
+       UNION ALL
        SELECT company_id FROM opc.task WHERE id = ANY($1::uuid[])`,
       [uuidList],
     );
@@ -740,6 +744,8 @@ interface ResolvedAssetAnchors {
   readonly selfRefs: readonly string[];
   readonly selfUuids: readonly string[];
   readonly selfCapabilityIds: readonly string[];
+  readonly excludedCapabilityIdsForBlockers: readonly string[];
+  readonly targetCapabilityVersionIds: readonly string[];
   readonly selfProductIds: readonly string[];
   readonly selfMemoryIds: readonly string[];
   readonly selfTaskIds: readonly string[];
@@ -755,6 +761,16 @@ async function resolveAssetAnchorsInTx(
   const normalizedKind = assertNonEmptyText(assetKind, 'assetKind').toLowerCase();
 
   const selfRefSet = new Set<string>([parsedRef.rawRef, parsedRef.normalizedRef]);
+  const capSlugCandidates = new Set<string>([parsedRef.rawRef, parsedRef.normalizedRef]);
+  if (/^capability:/i.test(parsedRef.rawRef)) {
+    const stripped = parsedRef.rawRef.replace(/^capability:/i, '').trim();
+    if (stripped.length > 0) {
+      capSlugCandidates.add(stripped);
+      selfRefSet.add(stripped);
+      selfRefSet.add(`capability:${stripped}`);
+    }
+  }
+
   if (parsedRef.uuid !== null) {
     selfRefSet.add(parsedRef.uuid);
     if (parsedRef.scheme !== null) {
@@ -766,19 +782,38 @@ async function resolveAssetAnchorsInTx(
       normalizedKind === 'memory' ||
       normalizedKind === 'agent' ||
       normalizedKind === 'principal' ||
+      normalizedKind === 'manifest' ||
+      normalizedKind === 'agent_manifest_version' ||
       normalizedKind === 'task' ||
       normalizedKind === 'capability_version'
     ) {
       selfRefSet.add(`${normalizedKind}:${parsedRef.uuid}`);
-      if (normalizedKind === 'agent') {
-        selfRefSet.add(`principal:${parsedRef.uuid}`);
-      }
+    }
+    if (
+      normalizedKind === 'agent' ||
+      parsedRef.scheme === 'agent' ||
+      normalizedKind === 'principal' ||
+      parsedRef.scheme === 'principal'
+    ) {
+      selfRefSet.add(`agent:${parsedRef.uuid}`);
+      selfRefSet.add(`principal:${parsedRef.uuid}`);
+    }
+    if (
+      normalizedKind === 'manifest' ||
+      parsedRef.scheme === 'manifest' ||
+      normalizedKind === 'agent_manifest_version' ||
+      parsedRef.scheme === 'agent_manifest_version'
+    ) {
+      selfRefSet.add(`manifest:${parsedRef.uuid}`);
+      selfRefSet.add(`agent_manifest_version:${parsedRef.uuid}`);
     }
   } else if (parsedRef.scheme === null) {
     selfRefSet.add(`${normalizedKind}:${parsedRef.normalizedRef}`);
   }
 
   const selfCapIds = new Set<string>();
+  const excludedCapIdsForBlockers = new Set<string>();
+  const targetCapVerIds = new Set<string>();
   const selfProductIds = new Set<string>();
   const selfMemoryIds = new Set<string>();
   const selfTaskIds = new Set<string>();
@@ -796,12 +831,13 @@ async function resolveAssetAnchorsInTx(
     [
       targetCompanyId,
       parsedRef.scheme === null || parsedRef.scheme === 'capability' ? parsedRef.uuid : null,
-      [...selfRefSet],
+      [...capSlugCandidates],
     ],
   );
   for (const cap of capRes.rows) {
     const capUuid = cap.id.toLowerCase();
     selfCapIds.add(capUuid);
+    excludedCapIdsForBlockers.add(capUuid);
     selfRefSet.add(capUuid);
     selfRefSet.add(`capability:${capUuid}`);
     selfRefSet.add(cap.slug);
@@ -816,6 +852,56 @@ async function resolveAssetAnchorsInTx(
       selfRefSet.add(`capability_version:${verUuid}`);
       if (parsedRef.scheme === 'capability' || normalizedKind === 'capability') {
         selfRefSet.add(verUuid);
+      }
+    }
+  }
+
+  // When retiring a specific capability_version:<verId> (or bare verId), if it is the live active
+  // head version, include parent capability:<capId> and slug in lineage/blocker checks and exclude
+  // capId from downstream self-matching without marking the entire capability for retirement.
+  if (
+    parsedRef.uuid !== null &&
+    (parsedRef.scheme === 'capability_version' ||
+      (parsedRef.scheme === null && (normalizedKind === 'capability_version' || capRes.rows.length === 0)))
+  ) {
+    const verInfoRes = await client.query<{
+      readonly version_id: string;
+      readonly capability_id: string;
+      readonly slug: string;
+      readonly active_version_id: string | null;
+      readonly enabled: boolean;
+    }>(
+      `SELECT
+         cv.id AS version_id,
+         cv.capability_id,
+         ci.slug,
+         ch.active_version_id,
+         COALESCE(ch.enabled, false) AS enabled
+       FROM opc.capability_version cv
+       JOIN opc.capability_identity ci
+         ON ci.company_id = cv.company_id
+        AND ci.id = cv.capability_id
+       LEFT JOIN opc.capability_head ch
+         ON ch.company_id = cv.company_id
+        AND ch.capability_id = cv.capability_id
+       WHERE cv.company_id = $1
+         AND cv.id = $2::uuid`,
+      [targetCompanyId, parsedRef.uuid],
+    );
+    const verInfo = verInfoRes.rows[0];
+    if (verInfo !== undefined) {
+      const verUuid = verInfo.version_id.toLowerCase();
+      const parentCapId = verInfo.capability_id.toLowerCase();
+      targetCapVerIds.add(verUuid);
+      selfRefSet.add(verUuid);
+      selfRefSet.add(`capability_version:${verUuid}`);
+
+      if (verInfo.enabled && verInfo.active_version_id?.toLowerCase() === verUuid) {
+        excludedCapIdsForBlockers.add(parentCapId);
+        selfRefSet.add(parentCapId);
+        selfRefSet.add(`capability:${parentCapId}`);
+        selfRefSet.add(verInfo.slug);
+        selfRefSet.add(`capability:${verInfo.slug}`);
       }
     }
   }
@@ -868,6 +954,8 @@ async function resolveAssetAnchorsInTx(
 
   const selfUuidSet = new Set<string>(collectUuidsFromRefs(selfRefSet));
   for (const id of selfCapIds) selfUuidSet.add(id);
+  for (const id of excludedCapIdsForBlockers) selfUuidSet.add(id);
+  for (const id of targetCapVerIds) selfUuidSet.add(id);
   for (const id of selfProductIds) selfUuidSet.add(id);
   for (const id of selfMemoryIds) selfUuidSet.add(id);
   for (const id of selfTaskIds) selfUuidSet.add(id);
@@ -879,6 +967,8 @@ async function resolveAssetAnchorsInTx(
     selfRefs: [...selfRefSet].sort(compareCodeUnits),
     selfUuids: [...selfUuidSet].sort(compareCodeUnits),
     selfCapabilityIds: [...selfCapIds].sort(compareCodeUnits),
+    excludedCapabilityIdsForBlockers: [...excludedCapIdsForBlockers].sort(compareCodeUnits),
+    targetCapabilityVersionIds: [...targetCapVerIds].sort(compareCodeUnits),
     selfProductIds: [...selfProductIds].sort(compareCodeUnits),
     selfMemoryIds: [...selfMemoryIds].sort(compareCodeUnits),
     selfTaskIds: [...selfTaskIds].sort(compareCodeUnits),
@@ -921,7 +1011,7 @@ async function computeReverseLineageClosureInTx(
        JOIN opc.asset_lineage_edge e
          ON e.company_id = $1
         AND e.relation IN ('DERIVED_FROM', 'USES', 'TRAINS_ON')
-        AND e.target_ref = r.ref
+        AND lower(e.target_ref) = lower(r.ref)
      )
      SELECT DISTINCT ref
      FROM rev
@@ -1015,10 +1105,20 @@ async function computeAssetBlockersInTx(
     allUuids.length > 0
       ? await client.query<{ readonly cnt: string }>(
           `SELECT COUNT(*)::text AS cnt
-           FROM opc.consumer_subscription
-           WHERE company_id = $1
-             AND state = 'ACTIVE'
-             AND producer_task_id = ANY($2::uuid[])`,
+           FROM opc.consumer_subscription cs
+           WHERE cs.company_id = $1
+             AND cs.state = 'ACTIVE'
+             AND (
+               cs.producer_task_id = ANY($2::uuid[])
+               OR cs.consumer_principal_id = ANY($2::uuid[])
+               OR EXISTS (
+                 SELECT 1
+                 FROM opc.task pt
+                 WHERE pt.company_id = cs.company_id
+                   AND pt.id = cs.producer_task_id
+                   AND pt.owner_principal_id = ANY($2::uuid[])
+               )
+             )`,
           [targetCompanyId, allUuids],
         )
       : { rows: [{ cnt: '0' }] };
@@ -1057,6 +1157,7 @@ async function computeAssetBlockersInTx(
          ci.id = ANY($3::uuid[])
          OR ('capability:' || ci.id::text) = ANY($4::text[])
          OR ci.slug = ANY($4::text[])
+         OR ('capability:' || ci.slug) = ANY($4::text[])
          OR EXISTS (
            SELECT 1
            FROM opc.capability_version cv_dep
@@ -1068,7 +1169,7 @@ async function computeAssetBlockersInTx(
        )`,
     [
       targetCompanyId,
-      anchors.selfCapabilityIds,
+      anchors.excludedCapabilityIdsForBlockers,
       downstreamUuids,
       downstreamRefs,
       allRefsAndBareUuids,
@@ -1115,24 +1216,63 @@ async function computeAssetBlockersInTx(
        AND NOT (t.id = ANY($2::uuid[]))
        AND (
          t.id = ANY($3::uuid[])
+         OR t.owner_principal_id = ANY($5::uuid[])
          OR EXISTS (
            SELECT 1
            FROM opc.step s
            WHERE s.company_id = t.company_id
              AND s.task_id = t.id
              AND s.status NOT IN ('SUCCEEDED', 'FAILED', 'CANCELLED', 'LOST')
-             AND s.capability_ref = ANY($4::text[])
+             AND (
+               s.capability_ref = ANY($4::text[])
+               OR s.assigned_principal_id = ANY($5::uuid[])
+             )
          )
        )`,
-    [targetCompanyId, anchors.selfTaskIds, downstreamUuids, allRefs],
+    [targetCompanyId, anchors.selfTaskIds, downstreamUuids, allRefs, allUuids],
   );
 
   const activeManifestsRes = await client.query<{ readonly cnt: string }>(
     `SELECT COUNT(*)::text AS cnt
-     FROM opc.agent_manifest_version
-     WHERE company_id = $1
-       AND state IN ('TRIAL', 'ACTIVE')
-       AND pinned_dependencies_json ?| $2::text[]`,
+     FROM opc.agent_manifest_version amv
+     WHERE amv.company_id = $1
+       AND (
+         amv.state IN ('TRIAL', 'ACTIVE')
+         OR (
+           amv.state = 'DEPRECATED'
+           AND EXISTS (
+             SELECT 1
+             FROM opc.agent_instance_binding aib
+             WHERE aib.company_id = amv.company_id
+               AND aib.manifest_version_id = amv.id
+               AND aib.revoked_at IS NULL
+           )
+         )
+       )
+       AND EXISTS (
+         SELECT 1
+         FROM jsonb_array_elements(
+           CASE
+             WHEN jsonb_typeof(amv.pinned_dependencies_json) = 'array'
+               THEN amv.pinned_dependencies_json
+             ELSE '[]'::jsonb
+           END
+         ) AS dep
+         WHERE (
+           jsonb_typeof(dep) = 'string'
+           AND (dep #>> '{}') = ANY($2::text[])
+         )
+         OR (
+           jsonb_typeof(dep) = 'object'
+           AND (
+             (dep->>'id') = ANY($2::text[])
+             OR (
+               jsonb_typeof(dep->'dependsOn') = 'array'
+               AND (dep->'dependsOn') ?| $2::text[]
+             )
+           )
+         )
+       )`,
     [targetCompanyId, allRefsAndBareUuids],
   );
 
@@ -1382,7 +1522,7 @@ async function computeAssetBlockersInTx(
     `SELECT COUNT(*)::text AS cnt
      FROM opc.service_contract
      WHERE company_id = $1
-       AND status = 'ACTIVE'
+       AND status <> 'RETIRED'
        AND (
          maintenance_owner_id = ANY($2::uuid[])
          OR capability_ref = ANY($3::text[])
@@ -1450,17 +1590,27 @@ async function computeAssetBlockersInTx(
     parseSafeIntColumn(initiativeRes.rows[0]?.cnt ?? '0', 'blockers.untransferred.initiative') +
     parseSafeIntColumn(debtOwnerRes.rows[0]?.cnt ?? '0', 'blockers.untransferred.debtOwner');
 
-  // 7. unknownDependencies (caller-supplied + dangling dependency UUIDs on non-retired versions of target capability)
+  // 7. unknownDependencies (caller-supplied + dangling dependency UUIDs on non-retired versions of target capability/version)
   let danglingCapDepCount = 0;
-  if (anchors.selfCapabilityIds.length > 0) {
-    const verDepsRes = await client.query<{ readonly dependencies_json: unknown }>(
-      `SELECT dependencies_json
-       FROM opc.capability_version
-       WHERE company_id = $1
-         AND capability_id = ANY($2::uuid[])
-         AND status NOT IN ('REJECTED', 'RETIRED')`,
-      [targetCompanyId, anchors.selfCapabilityIds],
-    );
+  if (anchors.targetCapabilityVersionIds.length > 0 || anchors.selfCapabilityIds.length > 0) {
+    const verDepsRes =
+      anchors.targetCapabilityVersionIds.length > 0 && anchors.selfCapabilityIds.length === 0
+        ? await client.query<{ readonly dependencies_json: unknown }>(
+            `SELECT dependencies_json
+             FROM opc.capability_version
+             WHERE company_id = $1
+               AND id = ANY($2::uuid[])
+               AND status NOT IN ('REJECTED', 'RETIRED')`,
+            [targetCompanyId, anchors.targetCapabilityVersionIds],
+          )
+        : await client.query<{ readonly dependencies_json: unknown }>(
+            `SELECT dependencies_json
+             FROM opc.capability_version
+             WHERE company_id = $1
+               AND capability_id = ANY($2::uuid[])
+               AND status NOT IN ('REJECTED', 'RETIRED')`,
+            [targetCompanyId, anchors.selfCapabilityIds],
+          );
     const depUuidSet = new Set<string>();
     for (const row of verDepsRes.rows) {
       if (Array.isArray(row.dependencies_json)) {
@@ -1579,6 +1729,18 @@ async function checkAssetRefTombstoneStatusInTx(
 }> {
   const parsed = parseAssetRef(rawRef, 'ref');
   const candidateRefs = new Set<string>([parsed.rawRef, parsed.normalizedRef]);
+  const slugCandidates = new Set<string>([parsed.rawRef, parsed.normalizedRef]);
+  if (/^capability:/i.test(parsed.rawRef)) {
+    const stripped = parsed.rawRef.replace(/^capability:/i, '').trim();
+    if (stripped.length > 0) {
+      slugCandidates.add(stripped);
+      candidateRefs.add(stripped);
+      candidateRefs.add(`capability:${stripped}`);
+    }
+  } else if (parsed.scheme === null && parsed.uuid === null) {
+    candidateRefs.add(`capability:${parsed.normalizedRef}`);
+  }
+
   if (parsed.scheme === 'source' && parsed.sourceValue !== null) {
     candidateRefs.add(parsed.sourceValue);
   } else if (parsed.scheme === null && parsed.uuid === null) {
@@ -1586,81 +1748,112 @@ async function checkAssetRefTombstoneStatusInTx(
   }
   if (parsed.uuid !== null) {
     candidateRefs.add(parsed.uuid);
+    candidateRefs.add(`capability:${parsed.uuid}`);
+    candidateRefs.add(`capability_version:${parsed.uuid}`);
+    candidateRefs.add(`memory:${parsed.uuid}`);
+    candidateRefs.add(`product:${parsed.uuid}`);
+    candidateRefs.add(`agent:${parsed.uuid}`);
+    candidateRefs.add(`principal:${parsed.uuid}`);
+    candidateRefs.add(`manifest:${parsed.uuid}`);
+    candidateRefs.add(`agent_manifest_version:${parsed.uuid}`);
   }
-  const refList = [...candidateRefs];
 
   let revoked = false;
   let quarantined = false;
 
-  // 1. Check opc.memory_head & opc.memory_revocation
-  if (parsed.scheme === 'memory' && parsed.uuid !== null) {
-    const headRes = await client.query<{
-      readonly latest_status: string;
-      readonly revocation_epoch: string | number;
-      readonly stale: boolean;
-    }>(
-      `SELECT latest_status, revocation_epoch, stale
-       FROM opc.memory_head
-       WHERE company_id = $1 AND memory_id = $2::uuid`,
-      [targetCompanyId, parsed.uuid],
-    );
-    const head = headRes.rows[0];
-    if (
-      head !== undefined &&
-      (head.latest_status === 'INVALIDATED' ||
-        head.latest_status === 'DELETED' ||
-        parseBigIntColumn(head.revocation_epoch, 'memory_head.revocation_epoch') > 0n ||
-        head.stale)
-    ) {
-      revoked = true;
-    }
+  // 1. Resolve capability identity by UUID (if scheme null/capability) OR slug (stripping optional capability:)
+  const capIdRes = await client.query<{ readonly id: string; readonly slug: string }>(
+    `SELECT id, slug
+     FROM opc.capability_identity
+     WHERE company_id = $1
+       AND (
+         ($2::uuid IS NOT NULL AND id = $2::uuid)
+         OR slug = ANY($3::text[])
+       )`,
+    [
+      targetCompanyId,
+      parsed.scheme === null || parsed.scheme === 'capability' ? parsed.uuid : null,
+      [...slugCandidates],
+    ],
+  );
+  for (const capRow of capIdRes.rows) {
+    const capUuid = capRow.id.toLowerCase();
+    candidateRefs.add(capUuid);
+    candidateRefs.add(`capability:${capUuid}`);
+    candidateRefs.add(capRow.slug);
+    candidateRefs.add(`capability:${capRow.slug}`);
 
-    const revRes = await client.query<{ readonly present: number }>(
-      `SELECT 1 AS present
-       FROM opc.memory_revocation r
-       WHERE r.company_id = $1
-         AND (
-           r.memory_id = $2::uuid
-           OR r.impacted_refs_json ?| $3::text[]
-           OR EXISTS (
-             SELECT 1
-             FROM opc.memory_revision mr
-             WHERE mr.company_id = $1
-               AND mr.memory_id = $2::uuid
-               AND mr.source_ref = r.source_ref
-           )
-         )
-       LIMIT 1`,
-      [targetCompanyId, parsed.uuid, refList],
+    const capHeadRes = await client.query<{
+      readonly quarantined: boolean;
+      readonly active_status: string | null;
+      readonly has_non_terminal: boolean;
+      readonly has_retired_or_rejected: boolean;
+    }>(
+      `SELECT
+         ch.quarantined,
+         av.status AS active_status,
+         EXISTS (
+           SELECT 1 FROM opc.capability_version cv_ok
+           WHERE cv_ok.company_id = ch.company_id
+             AND cv_ok.capability_id = ch.capability_id
+             AND cv_ok.status NOT IN ('QUARANTINED', 'RETIRED', 'REJECTED')
+         ) AS has_non_terminal,
+         EXISTS (
+           SELECT 1 FROM opc.capability_version cv_bad
+           WHERE cv_bad.company_id = ch.company_id
+             AND cv_bad.capability_id = ch.capability_id
+             AND cv_bad.status IN ('RETIRED', 'REJECTED')
+         ) AS has_retired_or_rejected
+       FROM opc.capability_head ch
+       LEFT JOIN opc.capability_version av
+         ON av.company_id = ch.company_id
+        AND av.id = ch.active_version_id
+       WHERE ch.company_id = $1 AND ch.capability_id = $2::uuid`,
+      [targetCompanyId, capUuid],
     );
-    if (revRes.rows.length > 0) {
-      revoked = true;
-    }
-  } else {
-    const revRes = await client.query<{ readonly present: number }>(
-      `SELECT 1 AS present
-       FROM opc.memory_revocation r
-       WHERE r.company_id = $1
-         AND (
-           r.target_ref = ANY($2::text[])
-           OR r.source_ref = ANY($2::text[])
-           OR r.impacted_refs_json ?| $2::text[]
-         )
-       LIMIT 1`,
-      [targetCompanyId, refList],
-    );
-    if (revRes.rows.length > 0) {
-      revoked = true;
+    const cap = capHeadRes.rows[0];
+    if (cap !== undefined) {
+      if (cap.quarantined || cap.active_status === 'QUARANTINED') {
+        quarantined = true;
+      }
+      if (
+        cap.active_status === 'RETIRED' ||
+        cap.active_status === 'REJECTED' ||
+        (!cap.has_non_terminal && cap.has_retired_or_rejected)
+      ) {
+        revoked = true;
+      }
+    } else {
+      const anyVerStatusRes = await client.query<{
+        readonly has_non_terminal: boolean;
+        readonly has_quarantined: boolean;
+        readonly has_retired_or_rejected: boolean;
+      }>(
+        `SELECT
+           BOOL_OR(status NOT IN ('QUARANTINED', 'RETIRED', 'REJECTED')) AS has_non_terminal,
+           BOOL_OR(status = 'QUARANTINED') AS has_quarantined,
+           BOOL_OR(status IN ('RETIRED', 'REJECTED')) AS has_retired_or_rejected
+         FROM opc.capability_version
+         WHERE company_id = $1 AND capability_id = $2::uuid`,
+        [targetCompanyId, capUuid],
+      );
+      const summary = anyVerStatusRes.rows[0];
+      if (summary !== undefined && !summary.has_non_terminal) {
+        if (summary.has_quarantined) quarantined = true;
+        if (summary.has_retired_or_rejected) revoked = true;
+      }
     }
   }
 
-  // 2. Check opc.capability_head & opc.capability_version
-  if (parsed.scheme === 'capability_version' && parsed.uuid !== null) {
+  // 2. Check opc.capability_version (when scheme is capability_version or bare UUID)
+  if (parsed.uuid !== null && (parsed.scheme === 'capability_version' || parsed.scheme === null)) {
     const verRes = await client.query<{
+      readonly id: string;
+      readonly capability_id: string;
       readonly status: string;
       readonly head_quarantined: boolean | null;
     }>(
-      `SELECT cv.status, ch.quarantined AS head_quarantined
+      `SELECT cv.id, cv.capability_id, cv.status, ch.quarantined AS head_quarantined
        FROM opc.capability_version cv
        LEFT JOIN opc.capability_head ch
          ON ch.company_id = cv.company_id
@@ -1690,87 +1883,123 @@ async function checkAssetRefTombstoneStatusInTx(
     if (relRevokeRes.rows.length > 0) {
       revoked = true;
     }
-  } else if (parsed.scheme === 'capability' && parsed.uuid !== null) {
-    const capRes = await client.query<{
-      readonly quarantined: boolean;
-      readonly active_status: string | null;
-      readonly has_non_terminal: boolean;
-      readonly has_retired_or_rejected: boolean;
+  }
+
+  // 3. Check opc.memory_head & opc.memory_revocation
+  const refList = [...candidateRefs];
+  if (parsed.uuid !== null && (parsed.scheme === 'memory' || parsed.scheme === null)) {
+    const headRes = await client.query<{
+      readonly latest_status: string;
+      readonly revocation_epoch: string | number;
+      readonly stale: boolean;
     }>(
-      `SELECT
-         ch.quarantined,
-         av.status AS active_status,
-         EXISTS (
-           SELECT 1 FROM opc.capability_version cv_ok
-           WHERE cv_ok.company_id = ch.company_id
-             AND cv_ok.capability_id = ch.capability_id
-             AND cv_ok.status NOT IN ('QUARANTINED', 'RETIRED', 'REJECTED')
-         ) AS has_non_terminal,
-         EXISTS (
-           SELECT 1 FROM opc.capability_version cv_bad
-           WHERE cv_bad.company_id = ch.company_id
-             AND cv_bad.capability_id = ch.capability_id
-             AND cv_bad.status IN ('RETIRED', 'REJECTED')
-         ) AS has_retired_or_rejected
-       FROM opc.capability_head ch
-       LEFT JOIN opc.capability_version av
-         ON av.company_id = ch.company_id
-        AND av.id = ch.active_version_id
-       WHERE ch.company_id = $1 AND ch.capability_id = $2::uuid`,
-      [targetCompanyId, parsed.uuid],
-    );
-    const cap = capRes.rows[0];
-    if (cap !== undefined) {
-      if (cap.quarantined || cap.active_status === 'QUARANTINED') {
-        quarantined = true;
-      }
-      if (
-        cap.active_status === 'RETIRED' ||
-        cap.active_status === 'REJECTED' ||
-        (!cap.has_non_terminal && cap.has_retired_or_rejected)
-      ) {
-        revoked = true;
-      }
-    }
-  } else if (parsed.uuid !== null) {
-    // Bare UUID check across memory_head, capability_version, capability_head, agent_manifest_version
-    const memHead = await client.query<{ readonly present: number }>(
-      `SELECT 1 AS present
+      `SELECT latest_status, revocation_epoch, stale
        FROM opc.memory_head
-       WHERE company_id = $1 AND memory_id = $2::uuid
-         AND (latest_status IN ('INVALIDATED', 'DELETED') OR revocation_epoch > 0 OR stale = true)
+       WHERE company_id = $1 AND memory_id = $2::uuid`,
+      [targetCompanyId, parsed.uuid],
+    );
+    const head = headRes.rows[0];
+    if (
+      head !== undefined &&
+      (head.latest_status === 'INVALIDATED' ||
+        head.latest_status === 'DELETED' ||
+        head.latest_status === 'ARCHIVED' ||
+        parseBigIntColumn(head.revocation_epoch, 'memory_head.revocation_epoch') > 0n ||
+        head.stale)
+    ) {
+      revoked = true;
+    }
+
+    const revMemRes = await client.query<{ readonly present: number }>(
+      `SELECT 1 AS present
+       FROM opc.memory_revocation r
+       WHERE r.company_id = $1
+         AND (
+           r.memory_id = $2::uuid
+           OR r.target_ref = ANY($3::text[])
+           OR r.source_ref = ANY($3::text[])
+           OR r.impacted_refs_json ?| $3::text[]
+           OR EXISTS (
+             SELECT 1
+             FROM opc.memory_revision mr
+             WHERE mr.company_id = $1
+               AND mr.memory_id = $2::uuid
+               AND mr.source_ref = r.source_ref
+           )
+         )
        LIMIT 1`,
-      [targetCompanyId, parsed.uuid],
+      [targetCompanyId, parsed.uuid, refList],
     );
-    const capVer = await client.query<{ readonly status: string }>(
-      'SELECT status FROM opc.capability_version WHERE company_id = $1 AND id = $2::uuid',
-      [targetCompanyId, parsed.uuid],
-    );
-    const capHead = await client.query<{ readonly quarantined: boolean; readonly enabled: boolean }>(
-      'SELECT quarantined, enabled FROM opc.capability_head WHERE company_id = $1 AND capability_id = $2::uuid',
-      [targetCompanyId, parsed.uuid],
-    );
-    const manVer = await client.query<{ readonly state: string }>(
-      'SELECT state FROM opc.agent_manifest_version WHERE company_id = $1 AND id = $2::uuid',
-      [targetCompanyId, parsed.uuid],
-    );
-    if (memHead.rows.length > 0) revoked = true;
-    const cv = capVer.rows[0];
-    if (cv !== undefined) {
-      if (cv.status === 'QUARANTINED') quarantined = true;
-      if (cv.status === 'RETIRED' || cv.status === 'REJECTED') revoked = true;
+    if (revMemRes.rows.length > 0) {
+      revoked = true;
     }
-    const ch = capHead.rows[0];
-    if (ch !== undefined && ch.quarantined) {
-      quarantined = true;
-    }
-    const mv = manVer.rows[0];
-    if (mv !== undefined && (mv.state === 'REVOKED' || mv.state === 'REJECTED' || mv.state === 'RETIRED')) {
+  } else {
+    const revRes = await client.query<{ readonly present: number }>(
+      `SELECT 1 AS present
+       FROM opc.memory_revocation r
+       WHERE r.company_id = $1
+         AND (
+           r.target_ref = ANY($2::text[])
+           OR r.source_ref = ANY($2::text[])
+           OR r.impacted_refs_json ?| $2::text[]
+         )
+       LIMIT 1`,
+      [targetCompanyId, refList],
+    );
+    if (revRes.rows.length > 0) {
       revoked = true;
     }
   }
 
-  // 3. Check immutable opc.asset_retirement_record RETIRED tombstone
+  // 4. Check opc.product, opc.principal (agent), and opc.agent_manifest_version
+  if (parsed.uuid !== null) {
+    if (parsed.scheme === 'product' || parsed.scheme === null) {
+      const prodRes = await client.query<{ readonly state: string }>(
+        'SELECT state FROM opc.product WHERE company_id = $1 AND id = $2::uuid',
+        [targetCompanyId, parsed.uuid],
+      );
+      if (prodRes.rows[0]?.state === 'RETIRED') {
+        revoked = true;
+      }
+    }
+
+    if (parsed.scheme === 'agent' || parsed.scheme === 'principal' || parsed.scheme === null) {
+      const prinRes = await client.query<{
+        readonly kind: string;
+        readonly agent_lifecycle: string | null;
+      }>(
+        'SELECT kind, agent_lifecycle FROM opc.principal WHERE company_id = $1 AND id = $2::uuid',
+        [targetCompanyId, parsed.uuid],
+      );
+      const prin = prinRes.rows[0];
+      if (prin !== undefined && prin.kind === 'agent') {
+        if (prin.agent_lifecycle === 'QUARANTINED') {
+          quarantined = true;
+        }
+        if (prin.agent_lifecycle === 'RETIRED') {
+          revoked = true;
+        }
+      }
+    }
+
+    if (
+      parsed.scheme === 'manifest' ||
+      parsed.scheme === 'agent_manifest_version' ||
+      parsed.scheme === null
+    ) {
+      const manRes = await client.query<{ readonly state: string }>(
+        'SELECT state FROM opc.agent_manifest_version WHERE company_id = $1 AND id = $2::uuid',
+        [targetCompanyId, parsed.uuid],
+      );
+      const mvState = manRes.rows[0]?.state;
+      if (mvState === 'REVOKED' || mvState === 'REJECTED' || mvState === 'RETIRED') {
+        revoked = true;
+      }
+    }
+  }
+
+  // 5. Check immutable opc.asset_retirement_record RETIRED tombstone across all candidate variants
+  const expandedRefList = [...candidateRefs];
   const retTombRes = await client.query<{ readonly present: number }>(
     `SELECT 1 AS present
      FROM opc.asset_retirement_record
@@ -1778,7 +2007,7 @@ async function checkAssetRefTombstoneStatusInTx(
        AND asset_ref = ANY($2::text[])
        AND decision = 'RETIRED'
      LIMIT 1`,
-    [targetCompanyId, refList],
+    [targetCompanyId, expandedRefList],
   );
   if (retTombRes.rows.length > 0) {
     revoked = true;
@@ -2110,16 +2339,23 @@ async function retireLiveTargetAssetInTx(
   reason: string,
   nowIso: string,
 ): Promise<RetiredLiveTargetKind> {
-  if (anchors.parsedRef.scheme === 'capability_version' && anchors.parsedRef.uuid !== null) {
-    const retired = await retireCapabilityVersionByIdInTx(
-      client,
-      targetCompanyId,
-      anchors.parsedRef.uuid,
-      approverPrincipalId,
-      reason,
-    );
-    if (retired) {
-      return 'capability_version';
+  if (
+    (anchors.parsedRef.scheme === 'capability_version' ||
+      anchors.targetCapabilityVersionIds.length > 0) &&
+    anchors.selfCapabilityIds.length === 0
+  ) {
+    const targetVerId = anchors.targetCapabilityVersionIds[0] ?? anchors.parsedRef.uuid;
+    if (targetVerId !== null) {
+      const retired = await retireCapabilityVersionByIdInTx(
+        client,
+        targetCompanyId,
+        targetVerId,
+        approverPrincipalId,
+        reason,
+      );
+      if (retired) {
+        return 'capability_version';
+      }
     }
   }
 

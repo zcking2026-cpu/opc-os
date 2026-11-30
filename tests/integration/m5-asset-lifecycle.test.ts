@@ -40,9 +40,17 @@ import {
 } from '../../packages/kernel/src/services/quota-queue.js';
 import {
   acceptHandoff,
+  activateManifest,
   commitHandoff,
+  compileManifest,
+  deprecateManifest,
   detachConsumer,
+  evaluateManifest,
   prepareHandoff,
+  proposeBlueprint,
+  reviewBlueprint,
+  revokeManifest,
+  startManifestTrial,
   subscribeConsumer,
 } from '../../packages/org/src/index.js';
 import {
@@ -1888,6 +1896,34 @@ describe('M5 Task 4: Asset Inventory Health, Tech Debt Register & 7-Blocker Cont
         'FORBIDDEN',
       );
 
+      // 3b) Also rejects quarantined capability referenced by 'capability:<slug>' AND bare '<capUuid>'
+      await expectOpcErrorCode(
+        restorePriorAssetVersion(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          idempotencyKey: 'rb-quar-cap-slug-try',
+          assetRef: 'workflow:cap-consumer',
+          assetKind: 'capability',
+          priorRef: 'capability:rb-quar-cap',
+          approvedReplacementReleaseRef: `capability:${cleanReplacementCap.capabilityId}`,
+          reason: 'Attempt rollback to quarantined capability by slug ref',
+        }),
+        'FORBIDDEN',
+      );
+      await expectOpcErrorCode(
+        restorePriorAssetVersion(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          idempotencyKey: 'rb-quar-cap-bare-try',
+          assetRef: 'workflow:cap-consumer',
+          assetKind: 'capability',
+          priorRef: quarantinedCap.capabilityId,
+          approvedReplacementReleaseRef: `capability:${cleanReplacementCap.capabilityId}`,
+          reason: 'Attempt rollback to quarantined capability by bare UUID',
+        }),
+        'FORBIDDEN',
+      );
+
       // 4) Rejects blank/null approvedReplacementReleaseRef AND rejects revoked/quarantined replacement
       await expectOpcErrorCode(
         restorePriorAssetVersion(bus, {
@@ -1917,7 +1953,7 @@ describe('M5 Task 4: Asset Inventory Health, Tech Debt Register & 7-Blocker Cont
         'FORBIDDEN',
       );
       expect(await countDeniedAudits(pool, companyA.companyId, 'asset_retirement_record')).toBe(
-        denyBeforeTomb + 4,
+        denyBeforeTomb + 6,
       );
 
       // 5) Valid non-revoked prior + approved clean replacement succeeds -> RESTORED_PRIOR + ASSET_RESTORED_PRIOR outbox event
@@ -1989,6 +2025,386 @@ describe('M5 Task 4: Asset Inventory Health, Tech Debt Register & 7-Blocker Cont
         actorPrincipalId: companyB.founderPrincipalId,
       });
       expect(listB.result).toHaveLength(0);
+    });
+  });
+
+  it('covers active/deprecated manifest pinned dependencies, active capability_version retirement, direct memory archiving & non-resurrection', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const bus = new CommandBus(pool);
+      const company = await bootstrapCompany(pool, {
+        companyName: 'Edge Coverage Corp',
+        capMicroUsd: microUsd(20_000_000n),
+        quotaPolicy: DEFAULT_QUOTA,
+        idempotencyKey: 'boot-edge',
+      });
+      const companyOther = await bootstrapCompany(pool, {
+        companyName: 'Edge Other Corp',
+        capMicroUsd: microUsd(5_000_000n),
+        quotaPolicy: DEFAULT_QUOTA,
+        idempotencyKey: 'boot-edge-other',
+      });
+
+      const reviewer = await createPrincipal(bus, {
+        companyId: company.companyId,
+        actorPrincipalId: company.founderPrincipalId,
+        idempotencyKey: 'edge-rev',
+        orgId: company.rootOrgId,
+        kind: 'human',
+        name: 'Edge Reviewer',
+        permissions: [
+          'capability.publish',
+          'step.verify',
+          'org.request.route',
+          'view.query',
+          'agent.lifecycle.manage',
+        ],
+      });
+      const hrAuthor = await createPrincipal(bus, {
+        companyId: company.companyId,
+        actorPrincipalId: company.founderPrincipalId,
+        idempotencyKey: 'edge-hr-auth',
+        orgId: company.rootOrgId,
+        kind: 'human',
+        name: 'HR Author',
+        permissions: ['agent.lifecycle.manage', 'org.request.route', 'view.query'],
+      });
+      const hrCompiler = await createPrincipal(bus, {
+        companyId: company.companyId,
+        actorPrincipalId: company.founderPrincipalId,
+        idempotencyKey: 'edge-hr-comp',
+        orgId: company.rootOrgId,
+        kind: 'human',
+        name: 'HR Compiler',
+        permissions: ['agent.lifecycle.manage', 'org.request.route', 'view.query'],
+      });
+      const hrEvaluator = await createPrincipal(bus, {
+        companyId: company.companyId,
+        actorPrincipalId: company.founderPrincipalId,
+        idempotencyKey: 'edge-hr-eval',
+        orgId: company.rootOrgId,
+        kind: 'human',
+        name: 'HR Evaluator',
+        permissions: ['agent.lifecycle.manage', 'org.request.route', 'view.query'],
+      });
+
+      // 1) Active / Trial / bound-DEPRECATED agent_manifest_version blocks capability retirement
+      const manifestCap = await createAndActivateCapability(bus, {
+        companyId: company.companyId,
+        producerPrincipalId: company.t0WorkerPrincipalId,
+        reviewerPrincipalId: reviewer.result.principalId,
+        publisherPrincipalId: company.founderPrincipalId,
+        ownerOrgId: company.rootOrgId,
+        slug: 'edge-manifest-dep-cap',
+        keyPrefix: 'edge-mcap',
+      });
+
+      const bp = await proposeBlueprint(bus, {
+        companyId: company.companyId,
+        actorPrincipalId: hrAuthor.result.principalId,
+        idempotencyKey: 'edge-bp-prop',
+        blueprintKey: 'edge-worker-bp',
+        homeOrgId: company.rootOrgId,
+        roleRef: 'role:edge-worker',
+        missionRef: 'mission:edge',
+        gapRationale: 'Need dedicated edge agent',
+        costComparison: 'Within budget',
+        requestedGrants: ['view.query'],
+        allowedOperations: ['QueryAuthorizedView'],
+        dependencies: [
+          {
+            id: `capability:${manifestCap.capabilityId}`,
+            version: '1.0.0',
+          },
+          {
+            id: 'edge-wrapper',
+            version: '1.0.0',
+            dependsOn: [`capability:${manifestCap.capabilityId}`],
+          },
+        ],
+        touchedDomains: ['operations'],
+        trialBudgetCapMicroUsd: microUsd(500_000n),
+      });
+      await reviewBlueprint(bus, {
+        companyId: company.companyId,
+        actorPrincipalId: hrCompiler.result.principalId,
+        idempotencyKey: 'edge-bp-approve',
+        blueprintId: bp.result.blueprintId,
+        decision: 'APPROVE',
+        expectedStateVersion: bp.result.stateVersion,
+        notes: 'Approved blueprint',
+      });
+      const manifest = await compileManifest(bus, {
+        companyId: company.companyId,
+        actorPrincipalId: hrCompiler.result.principalId,
+        idempotencyKey: 'edge-man-compile',
+        blueprintId: bp.result.blueprintId,
+        authorizedGrants: ['view.query'],
+      });
+      const evalMan = await evaluateManifest(bus, {
+        companyId: company.companyId,
+        actorPrincipalId: hrEvaluator.result.principalId,
+        idempotencyKey: 'edge-man-eval',
+        manifestId: manifest.result.manifestId,
+        decision: 'PASS_TO_TRIAL',
+        expectedStateVersion: manifest.result.stateVersion,
+        rubricRef: 'rubric:edge-hr',
+      });
+      const trialEnv = await openEnvelope(bus, {
+        companyId: company.companyId,
+        actorPrincipalId: company.founderPrincipalId,
+        idempotencyKey: 'edge-trial-env',
+        accountId: company.budgetAccountId,
+        orgId: company.rootOrgId,
+        label: 'edge-trial-env',
+        capMicroUsd: microUsd(1_000_000n),
+      });
+      const trial = await startManifestTrial(bus, {
+        companyId: company.companyId,
+        actorPrincipalId: company.founderPrincipalId,
+        idempotencyKey: 'edge-man-trial',
+        manifestId: manifest.result.manifestId,
+        agentName: 'Bound Manifest Agent',
+        parentEnvelopeId: trialEnv.result.envelopeId,
+      });
+      const blockedByTrialManifest = await evaluateAssetRetirementReadiness(bus, {
+        companyId: company.companyId,
+        actorPrincipalId: company.founderPrincipalId,
+        assetRef: `capability:${manifestCap.capabilityId}`,
+        assetKind: 'capability',
+        criticality: 'STANDARD',
+      });
+      expect(blockedByTrialManifest.result.decision).toBe('BLOCKED');
+      expect(blockedByTrialManifest.result.blockers.activeConsumers).toBe(1);
+
+      const activated = await activateManifest(bus, {
+        companyId: company.companyId,
+        actorPrincipalId: company.founderPrincipalId,
+        idempotencyKey: 'edge-man-activate',
+        manifestId: manifest.result.manifestId,
+        expectedStateVersion: evalMan.result.stateVersion,
+        agentPrincipalId: trial.result.agentPrincipalId,
+      });
+
+      // Blocked while ACTIVE manifest pins capability
+      const blockedByActiveManifest = await evaluateAssetRetirementReadiness(bus, {
+        companyId: company.companyId,
+        actorPrincipalId: company.founderPrincipalId,
+        assetRef: `capability:${manifestCap.capabilityId}`,
+        assetKind: 'capability',
+        criticality: 'STANDARD',
+      });
+      expect(blockedByActiveManifest.result.decision).toBe('BLOCKED');
+      expect(blockedByActiveManifest.result.blockers.activeConsumers).toBe(1);
+
+      // Still blocked when DEPRECATED with an active non-revoked binding!
+      await deprecateManifest(bus, {
+        companyId: company.companyId,
+        actorPrincipalId: company.founderPrincipalId,
+        idempotencyKey: 'edge-man-deprecate',
+        manifestId: manifest.result.manifestId,
+        expectedStateVersion: activated.result.manifest.stateVersion,
+        reason: 'Draining manifest before retirement',
+      });
+      const blockedByDeprecatedBoundManifest = await evaluateAssetRetirementReadiness(bus, {
+        companyId: company.companyId,
+        actorPrincipalId: company.founderPrincipalId,
+        assetRef: `capability:${manifestCap.capabilityId}`,
+        assetKind: 'capability',
+        criticality: 'STANDARD',
+      });
+      expect(blockedByDeprecatedBoundManifest.result.decision).toBe('BLOCKED');
+      expect(blockedByDeprecatedBoundManifest.result.blockers.activeConsumers).toBe(1);
+
+      // Revoke manifest & binding -> unblocks and retires manifestCap cleanly!
+      await revokeManifest(bus, {
+        companyId: company.companyId,
+        actorPrincipalId: company.founderPrincipalId,
+        idempotencyKey: 'edge-man-revoke',
+        manifestId: manifest.result.manifestId,
+        reason: 'Decommission worker manifest',
+      });
+      const retAfterRevokeManifest = await executeControlledAssetRetirement(bus, {
+        companyId: company.companyId,
+        actorPrincipalId: company.founderPrincipalId,
+        idempotencyKey: 'edge-mcap-retire-ok',
+        assetRef: `capability:${manifestCap.capabilityId}`,
+        assetKind: 'capability',
+        criticality: 'STANDARD',
+        reason: 'Bound agent manifest revoked',
+      });
+      expect(retAfterRevokeManifest.result.decision).toBe('RETIRED');
+      expect(retAfterRevokeManifest.result.totalBlockers).toBe(0);
+
+      // Revoked manifest tombstone cannot be resurrected via restorePriorAssetVersion + cross-tenant manifest ID blocked
+      await expectOpcErrorCode(
+        restorePriorAssetVersion(bus, {
+          companyId: company.companyId,
+          actorPrincipalId: company.founderPrincipalId,
+          idempotencyKey: 'edge-man-no-resurrect',
+          assetRef: 'agent:edge-worker-v2',
+          assetKind: 'manifest',
+          priorRef: `manifest:${manifest.result.manifestId}`,
+          approvedReplacementReleaseRef: 'release:clean-manifest-v1',
+          reason: 'Try restoring revoked manifest',
+        }),
+        'FORBIDDEN',
+      );
+      await expectOpcErrorCode(
+        evaluateAssetRetirementReadiness(bus, {
+          companyId: companyOther.companyId,
+          actorPrincipalId: companyOther.founderPrincipalId,
+          assetRef: `manifest:${manifest.result.manifestId}`,
+          assetKind: 'manifest',
+          criticality: 'LOW',
+        }),
+        'NOT_FOUND_OR_FORBIDDEN',
+      );
+
+      // 2) Retiring active capability_version:<verId> blocked when another capability consumes capability:<capId>
+      const capParent = await createAndActivateCapability(bus, {
+        companyId: company.companyId,
+        producerPrincipalId: company.t0WorkerPrincipalId,
+        reviewerPrincipalId: reviewer.result.principalId,
+        publisherPrincipalId: company.founderPrincipalId,
+        ownerOrgId: company.rootOrgId,
+        slug: 'edge-parent-cap',
+        keyPrefix: 'edge-pcap',
+      });
+      const capChild = await createAndActivateCapability(bus, {
+        companyId: company.companyId,
+        producerPrincipalId: company.t0WorkerPrincipalId,
+        reviewerPrincipalId: reviewer.result.principalId,
+        publisherPrincipalId: company.founderPrincipalId,
+        ownerOrgId: company.rootOrgId,
+        slug: 'edge-child-cap',
+        keyPrefix: 'edge-ccap',
+        dependencies: [capParent.capabilityId],
+      });
+
+      const blockedCapVer = await executeControlledAssetRetirement(bus, {
+        companyId: company.companyId,
+        actorPrincipalId: company.founderPrincipalId,
+        idempotencyKey: 'edge-capver-blocked',
+        assetRef: `capability_version:${capParent.versionId}`,
+        assetKind: 'capability_version',
+        criticality: 'STANDARD',
+        reason: 'Attempt retiring active capability_version while child consumes parent cap',
+      });
+      expect(blockedCapVer.result.decision).toBe('BLOCKED');
+      expect(blockedCapVer.result.blockers.activeConsumers).toBe(1);
+
+      // Retire child capability first, then retire active capability_version:<verId> cleanly
+      const retChild = await executeControlledAssetRetirement(bus, {
+        companyId: company.companyId,
+        actorPrincipalId: company.founderPrincipalId,
+        idempotencyKey: 'edge-ccap-retire',
+        assetRef: `capability:${capChild.capabilityId}`,
+        assetKind: 'capability',
+        criticality: 'STANDARD',
+        reason: 'Retire child consumer first',
+      });
+      expect(retChild.result.decision).toBe('RETIRED');
+
+      const retCapVer = await executeControlledAssetRetirement(bus, {
+        companyId: company.companyId,
+        actorPrincipalId: company.founderPrincipalId,
+        idempotencyKey: 'edge-capver-retire-ok',
+        assetRef: `capability_version:${capParent.versionId}`,
+        assetKind: 'capability_version',
+        criticality: 'STANDARD',
+        reason: 'Consumer drained; retire active capability_version',
+      });
+      expect(retCapVer.result.decision).toBe('RETIRED');
+      expect(retCapVer.result.retiredTargetKind).toBe('capability_version');
+
+      const parentVerRow = await pool.query<{
+        readonly status: string;
+        readonly enabled: boolean;
+      }>(
+        `SELECT cv.status, ch.enabled
+         FROM opc.capability_version cv
+         JOIN opc.capability_head ch
+           ON ch.company_id = cv.company_id AND ch.capability_id = cv.capability_id
+         WHERE cv.company_id = $1 AND cv.id = $2`,
+        [company.companyId, capParent.versionId],
+      );
+      expect(parentVerRow.rows[0]?.status).toBe('RETIRED');
+      expect(parentVerRow.rows[0]?.enabled).toBe(false);
+
+      // 3) Direct controlled retirement of live memory:<uuid> -> ARCHIVED + non-resurrection via bare UUID or prefixed ref
+      const embedder = new DeterministicEmbeddingProvider();
+      const memTarget = await proposeMemory(bus, embedder, {
+        companyId: company.companyId,
+        actorPrincipalId: hrAuthor.result.principalId,
+        idempotencyKey: 'edge-mem-prop',
+        orgId: company.rootOrgId,
+        scopeRef: 'org:root',
+        purpose: 'sop',
+        rightsRef: 'rights:internal',
+        kind: 'semantic',
+        epistemicType: 'Fact',
+        title: 'Retirable Memory Fact',
+        contentText: 'Deprecated tax rate rule from 2024.',
+        sourceRef: 'src:edge-tax-2024',
+      });
+      await verifyMemory(bus, {
+        companyId: company.companyId,
+        actorPrincipalId: reviewer.result.principalId,
+        idempotencyKey: 'edge-mem-ver',
+        memoryId: memTarget.result.memory.memoryId,
+        verdict: 'PASS',
+      });
+      await promoteMemory(bus, {
+        companyId: company.companyId,
+        actorPrincipalId: company.founderPrincipalId,
+        idempotencyKey: 'edge-mem-prom',
+        memoryId: memTarget.result.memory.memoryId,
+      });
+
+      const retMem = await executeControlledAssetRetirement(bus, {
+        companyId: company.companyId,
+        actorPrincipalId: company.founderPrincipalId,
+        idempotencyKey: 'edge-mem-retire',
+        assetRef: `memory:${memTarget.result.memory.memoryId}`,
+        assetKind: 'memory',
+        criticality: 'STANDARD',
+        reason: 'Archive superseded 2024 memory fact cleanly',
+      });
+      expect(retMem.result.decision).toBe('RETIRED');
+      expect(retMem.result.retiredTargetKind).toBe('memory');
+
+      const memHeadRow = await pool.query<{ readonly latest_status: string }>(
+        'SELECT latest_status FROM opc.memory_head WHERE company_id = $1 AND memory_id = $2',
+        [company.companyId, memTarget.result.memory.memoryId],
+      );
+      expect(memHeadRow.rows[0]?.latest_status).toBe('ARCHIVED');
+
+      await expectOpcErrorCode(
+        restorePriorAssetVersion(bus, {
+          companyId: company.companyId,
+          actorPrincipalId: company.founderPrincipalId,
+          idempotencyKey: 'edge-mem-no-resurrect-bare',
+          assetRef: 'workflow:tax-engine',
+          assetKind: 'memory',
+          priorRef: memTarget.result.memory.memoryId,
+          approvedReplacementReleaseRef: 'memory:clean-tax-2026',
+          reason: 'Try restoring archived memory by bare UUID',
+        }),
+        'FORBIDDEN',
+      );
+      await expectOpcErrorCode(
+        restorePriorAssetVersion(bus, {
+          companyId: company.companyId,
+          actorPrincipalId: company.founderPrincipalId,
+          idempotencyKey: 'edge-mem-no-resurrect-prefixed',
+          assetRef: 'workflow:tax-engine',
+          assetKind: 'memory',
+          priorRef: `memory:${memTarget.result.memory.memoryId}`,
+          approvedReplacementReleaseRef: 'memory:clean-tax-2026',
+          reason: 'Try restoring archived memory by prefixed UUID',
+        }),
+        'FORBIDDEN',
+      );
     });
   });
 });
