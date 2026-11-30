@@ -13,3 +13,5 @@ export * from './repositories/guard.js';
 export * from './bus.js';
 export * from './services/governance.js';
 export * from './services/events.js';
+export * from './services/tasks.js';
+export * from './services/waits.js';
