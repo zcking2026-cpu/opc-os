@@ -232,7 +232,7 @@ export interface KernelMarkTicketHandoffResult {
 
 export interface KernelReleaseOrObserveTicketInput {
   readonly companyId: CompanyId;
-  readonly actorPrincipalId: PrincipalId;
+  readonly actorPrincipalId?: PrincipalId;
   readonly idempotencyKey: string;
   readonly ticketId: TicketId;
   readonly outcome: 'RELEASED' | 'UNKNOWN';
@@ -383,6 +383,9 @@ export interface HarnessCheckpointState {
   readonly modelCalls: number;
   readonly pendingQuotaTicketId: TicketId | null;
   readonly submittedArtifact: RecordedCheckpointArtifact | null;
+  readonly checkpointSeq: number;
+  readonly slotSeq: number;
+  readonly heartbeatSeq: number;
 }
 
 /**
@@ -565,9 +568,23 @@ function parseOptionalMicroUsd(raw: string | number | undefined): MicroUsd | und
   return nonNegativeMicroUsd(BigInt(raw));
 }
 
+function parseNonNegativeInt(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 && Number.isSafeInteger(raw)) {
+    return raw;
+  }
+  if (typeof raw === 'string' && /^\d+$/.test(raw)) {
+    const parsed = Number(raw);
+    if (Number.isSafeInteger(parsed) && parsed >= 0) {
+      return parsed;
+    }
+  }
+  return 0;
+}
+
 function createInitialCheckpointState(
   loopDetector: LoopDetector,
   stepInput: Record<string, unknown>,
+  loadedDbSeqNo = 0,
 ): HarnessCheckpointState {
   return {
     schemaVersion: 1,
@@ -582,16 +599,21 @@ function createInitialCheckpointState(
     modelCalls: 0,
     pendingQuotaTicketId: null,
     submittedArtifact: null,
+    checkpointSeq: loadedDbSeqNo,
+    slotSeq: 0,
+    heartbeatSeq: 0,
   };
 }
 
 function restoreCheckpointState(
-  rawPayload: Record<string, unknown> | null,
+  loadedCheckpoint: KernelStepCheckpointView | null,
   loopDetector: LoopDetector,
   stepInput: Record<string, unknown>,
 ): HarnessCheckpointState {
+  const loadedDbSeqNo = parseNonNegativeInt(loadedCheckpoint?.seqNo);
+  const rawPayload = loadedCheckpoint?.payload ?? null;
   if (rawPayload === null || rawPayload['schemaVersion'] !== 1) {
-    return createInitialCheckpointState(loopDetector, stepInput);
+    return createInitialCheckpointState(loopDetector, stepInput, loadedDbSeqNo);
   }
 
   const rawLoopState = rawPayload['loopDetectorState'];
@@ -659,6 +681,9 @@ function restoreCheckpointState(
     modelCalls,
     pendingQuotaTicketId,
     submittedArtifact: rawSubmitted,
+    checkpointSeq: Math.max(loadedDbSeqNo, parseNonNegativeInt(rawPayload['checkpointSeq'])),
+    slotSeq: parseNonNegativeInt(rawPayload['slotSeq']),
+    heartbeatSeq: parseNonNegativeInt(rawPayload['heartbeatSeq']),
   };
 }
 
@@ -726,7 +751,7 @@ export class AgentHarness {
 
     const loopDetector = new LoopDetector(input.loopDetectorOptions);
     const checkpointState = restoreCheckpointState(
-      loadedCheckpoint?.payload ?? null,
+      loadedCheckpoint,
       loopDetector,
       claim.stepInput,
     );
@@ -887,6 +912,9 @@ export class AgentHarness {
         modelCalls: ctx.modelCalls,
         pendingQuotaTicketId: ctx.pendingQuotaTicketId,
         submittedArtifact: ctx.submittedArtifact,
+        checkpointSeq: ctx.checkpointSeq,
+        slotSeq: ctx.slotSeq,
+        heartbeatSeq: ctx.heartbeatSeq,
       },
     });
     return saved.checkpointId;
@@ -930,9 +958,16 @@ export class AgentHarness {
           leaseId: ctx.claim.leaseId,
           fencingEpoch: ctx.claim.fencingEpoch,
         });
-      } catch {
-        // Promoted ticket expired or was already consumed; request a fresh gateway slot.
-        activeTicketId = null;
+      } catch (err: unknown) {
+        if (
+          err instanceof OpcError &&
+          (err.code === 'INVALID_STATE_TRANSITION' || err.code === 'NOT_FOUND_OR_FORBIDDEN')
+        ) {
+          // Promoted ticket expired or is no longer present; fall back to a fresh gateway slot.
+          activeTicketId = null;
+        } else {
+          throw err;
+        }
       }
     }
 
@@ -979,7 +1014,10 @@ export class AgentHarness {
 
     let collectedText = '';
     let latestUsage: ModelTokenUsage | undefined;
-    const releasePrincipalId = ctx.input.reconcilerPrincipalId ?? ctx.input.actorPrincipalId;
+    const releasePrincipalProps =
+      ctx.input.reconcilerPrincipalId !== undefined
+        ? { actorPrincipalId: ctx.input.reconcilerPrincipalId }
+        : {};
 
     try {
       for await (const event of this.#modelGateway.invokeStream(
@@ -1007,28 +1045,12 @@ export class AgentHarness {
           latestUsage = event.usage;
         }
       }
-
-      ctx.modelCalls += 1;
-      if (latestUsage !== undefined) {
-        ctx.totalModelCost += latestUsage.costMicroUsd;
-      }
-
-      await this.#kernel.releaseOrObserveTicket({
-        companyId: ctx.input.companyId,
-        actorPrincipalId: releasePrincipalId,
-        idempotencyKey: `release:${activeTicketId}:RELEASED`,
-        ticketId: activeTicketId,
-        outcome: 'RELEASED',
-        evidenceRef: `model-request:${requestId}`,
-      });
-
-      return { kind: 'ok', text: collectedText };
     } catch (err: unknown) {
       if (isAbortError(err) || ctx.input.signal?.aborted) {
         await this.#kernel
           .releaseOrObserveTicket({
             companyId: ctx.input.companyId,
-            actorPrincipalId: releasePrincipalId,
+            ...releasePrincipalProps,
             idempotencyKey: `release:${activeTicketId}:UNKNOWN:abort`,
             ticketId: activeTicketId,
             outcome: 'UNKNOWN',
@@ -1041,7 +1063,7 @@ export class AgentHarness {
       if (err instanceof OpcError && err.code === 'UNKNOWN_EXTERNAL_EFFECT') {
         await this.#kernel.releaseOrObserveTicket({
           companyId: ctx.input.companyId,
-          actorPrincipalId: releasePrincipalId,
+          ...releasePrincipalProps,
           idempotencyKey: `release:${activeTicketId}:UNKNOWN`,
           ticketId: activeTicketId,
           outcome: 'UNKNOWN',
@@ -1055,15 +1077,32 @@ export class AgentHarness {
       await this.#kernel
         .releaseOrObserveTicket({
           companyId: ctx.input.companyId,
-          actorPrincipalId: releasePrincipalId,
+          ...releasePrincipalProps,
           idempotencyKey: `release:${activeTicketId}:RELEASED:err`,
           ticketId: activeTicketId,
           outcome: 'RELEASED',
           evidenceRef: `model-rejected:${errCode}:${requestId}`,
         })
         .catch(() => undefined);
+      await this.#persistLoopCheckpoint(ctx).catch(() => undefined);
       throw err;
     }
+
+    ctx.modelCalls += 1;
+    if (latestUsage !== undefined) {
+      ctx.totalModelCost += latestUsage.costMicroUsd;
+    }
+
+    await this.#kernel.releaseOrObserveTicket({
+      companyId: ctx.input.companyId,
+      ...releasePrincipalProps,
+      idempotencyKey: `release:${activeTicketId}:RELEASED`,
+      ticketId: activeTicketId,
+      outcome: 'RELEASED',
+      evidenceRef: `model-request:${requestId}`,
+    });
+
+    return { kind: 'ok', text: collectedText };
   }
 
   async #parkForQuotaWait(
@@ -1394,9 +1433,9 @@ export class AgentHarness {
       totalToolCost: BigInt(initialState.totalToolCostMicroUsd),
       pendingQuotaTicketId: initialState.pendingQuotaTicketId,
       submittedArtifact: initialState.submittedArtifact,
-      checkpointSeq: 0,
-      slotSeq: 0,
-      heartbeatSeq: 0,
+      checkpointSeq: initialState.checkpointSeq,
+      slotSeq: initialState.slotSeq,
+      heartbeatSeq: initialState.heartbeatSeq,
     };
 
     const startIteration = ctx.iteration;

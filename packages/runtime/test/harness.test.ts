@@ -1079,4 +1079,414 @@ describe('AgentHarness', () => {
     expect((caught as OpcError).code).toBe('BUDGET_EXCEEDED');
     expect(modelGateway.getCalls()).toHaveLength(1);
   });
+
+  it('propagates releaseOrObserveTicket errors after a successful stream without double-releasing and omits actorPrincipalId unless reconcilerPrincipalId is set', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'opc-runtime-release-err-'));
+    tempDirs.push(dir);
+
+    const { kernel, state } = createInMemoryKernel({ executionTier: 'T2' });
+    const releaseCalls: KernelReleaseOrObserveTicketInput[] = [];
+    const failingKernel: RuntimeKernelPort = {
+      ...kernel,
+      async releaseOrObserveTicket(
+        input: KernelReleaseOrObserveTicketInput,
+      ): Promise<KernelReleaseOrObserveTicketResult> {
+        releaseCalls.push(input);
+        throw new OpcError('SEPARATION_OF_DUTIES_VIOLATION', 'Transient or SoD release failure');
+      },
+    };
+
+    const modelGateway = new MockModelProvider({
+      scriptedResponses: [
+        {
+          chunks: [
+            JSON.stringify({
+              type: 'complete',
+              outputText: 'done',
+              summary: 'Done.',
+            }),
+          ],
+        },
+      ],
+    });
+    const mcpGateway = new MockMcpServer();
+    const artifactStore = new LocalArtifactStore(dir);
+    const harness = new AgentHarness({
+      kernel: failingKernel,
+      modelGateway,
+      mcpGateway,
+      artifactStore,
+    });
+
+    const producerId = principalId(randomUUID());
+    let caught: unknown;
+    try {
+      await harness.executeStep({
+        companyId: state.companyId,
+        actorPrincipalId: producerId,
+        stepId: state.stepId,
+        constitutionPolicy: 'Follow policy.',
+        goalAcceptance: 'Goal.',
+        taskContract: 'Release error test.',
+        profileCandidates: DEFAULT_PROFILES,
+        allowedDataRegions: ['us-east-1'],
+        dataSensitivity: 'internal',
+        minQualityScore: 80,
+        remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+      });
+    } catch (err: unknown) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(OpcError);
+    expect((caught as OpcError).code).toBe('SEPARATION_OF_DUTIES_VIOLATION');
+    expect(releaseCalls).toHaveLength(1);
+    expect(releaseCalls[0]?.outcome).toBe('RELEASED');
+    expect('actorPrincipalId' in (releaseCalls[0] ?? {})).toBe(false);
+
+    // Also verify explicit reconcilerPrincipalId is forwarded when supplied
+    const reconcilerId = principalId(randomUUID());
+    const { kernel: okKernel, state: okState } = createInMemoryKernel({ executionTier: 'T2' });
+    const okHarness = new AgentHarness({
+      kernel: okKernel,
+      modelGateway: new MockModelProvider({
+        scriptedResponses: [
+          {
+            chunks: [
+              JSON.stringify({
+                type: 'complete',
+                outputText: 'ok',
+                summary: 'Done.',
+              }),
+            ],
+          },
+        ],
+      }),
+      mcpGateway,
+      artifactStore,
+    });
+    const okRes = await okHarness.executeStep({
+      companyId: okState.companyId,
+      actorPrincipalId: producerId,
+      reconcilerPrincipalId: reconcilerId,
+      stepId: okState.stepId,
+      constitutionPolicy: 'Follow policy.',
+      goalAcceptance: 'Goal.',
+      taskContract: 'Explicit reconciler.',
+      profileCandidates: DEFAULT_PROFILES,
+      allowedDataRegions: ['us-east-1'],
+      dataSensitivity: 'internal',
+      minQualityScore: 80,
+      remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+    });
+    expect(okRes.status).toBe('SUBMITTED_FOR_VERIFICATION');
+    expect(okState.ticketReleases).toHaveLength(1);
+    expect(okState.ticketReleases[0]?.actorPrincipalId).toBe(reconcilerId);
+  });
+
+  it('propagates FENCING_EPOCH_STALE and COMPANY_STOPPED on resumed pendingQuotaTicketId handoff without calling requestGatewaySlot, while falling back on INVALID_STATE_TRANSITION', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'opc-runtime-handoff-err-'));
+    tempDirs.push(dir);
+
+    for (const errorCode of ['FENCING_EPOCH_STALE', 'COMPANY_STOPPED'] as const) {
+      const { kernel, state } = createInMemoryKernel({
+        executionTier: 'T2',
+        nextSlotState: 'QUEUED',
+      });
+      const mcpGateway = new MockMcpServer();
+      const artifactStore = new LocalArtifactStore(dir);
+      const actorId = principalId(randomUUID());
+
+      const parked = await new AgentHarness({
+        kernel,
+        modelGateway: new MockModelProvider(),
+        mcpGateway,
+        artifactStore,
+      }).executeStep({
+        companyId: state.companyId,
+        actorPrincipalId: actorId,
+        stepId: state.stepId,
+        constitutionPolicy: 'Follow policy.',
+        goalAcceptance: 'Goal.',
+        taskContract: 'Park quota.',
+        profileCandidates: DEFAULT_PROFILES,
+        allowedDataRegions: ['us-east-1'],
+        dataSensitivity: 'internal',
+        minQualityScore: 80,
+        remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+      });
+      expect(parked.status).toBe('WAITING_QUOTA');
+      expect(state.slotRequests).toHaveLength(1);
+
+      const fencedKernel: RuntimeKernelPort = {
+        ...kernel,
+        async markTicketHandoff() {
+          throw new OpcError(errorCode, `Simulated ${errorCode}`);
+        },
+      };
+
+      let caught: unknown;
+      try {
+        await new AgentHarness({
+          kernel: fencedKernel,
+          modelGateway: new MockModelProvider(),
+          mcpGateway,
+          artifactStore,
+        }).executeStep({
+          companyId: state.companyId,
+          actorPrincipalId: actorId,
+          stepId: state.stepId,
+          constitutionPolicy: 'Follow policy.',
+          goalAcceptance: 'Goal.',
+          taskContract: 'Resume fenced.',
+          profileCandidates: DEFAULT_PROFILES,
+          allowedDataRegions: ['us-east-1'],
+          dataSensitivity: 'internal',
+          minQualityScore: 80,
+          remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+        });
+      } catch (err: unknown) {
+        caught = err;
+      }
+
+      expect(caught).toBeInstanceOf(OpcError);
+      expect((caught as OpcError).code).toBe(errorCode);
+      expect(state.slotRequests).toHaveLength(1); // ZERO new requestGatewaySlot calls
+    }
+
+    // Now verify INVALID_STATE_TRANSITION cleanly falls back to requesting a fresh slot
+    const { kernel, state } = createInMemoryKernel({
+      executionTier: 'T2',
+      nextSlotState: 'QUEUED',
+    });
+    const mcpGateway = new MockMcpServer();
+    const artifactStore = new LocalArtifactStore(dir);
+    const actorId = principalId(randomUUID());
+
+    const parked = await new AgentHarness({
+      kernel,
+      modelGateway: new MockModelProvider(),
+      mcpGateway,
+      artifactStore,
+    }).executeStep({
+      companyId: state.companyId,
+      actorPrincipalId: actorId,
+      stepId: state.stepId,
+      constitutionPolicy: 'Follow policy.',
+      goalAcceptance: 'Goal.',
+      taskContract: 'Park quota.',
+      profileCandidates: DEFAULT_PROFILES,
+      allowedDataRegions: ['us-east-1'],
+      dataSensitivity: 'internal',
+      minQualityScore: 80,
+      remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+    });
+    expect(parked.status).toBe('WAITING_QUOTA');
+
+    state.nextSlotState = 'RESERVED';
+    let firstHandoffAttempt = true;
+    const fallbackKernel: RuntimeKernelPort = {
+      ...kernel,
+      async markTicketHandoff(input: KernelMarkTicketHandoffInput) {
+        if (firstHandoffAttempt) {
+          firstHandoffAttempt = false;
+          throw new OpcError('INVALID_STATE_TRANSITION', 'Promoted ticket dispatch expired');
+        }
+        return await kernel.markTicketHandoff(input);
+      },
+    };
+
+    const resumed = await new AgentHarness({
+      kernel: fallbackKernel,
+      modelGateway: new MockModelProvider({
+        scriptedResponses: [
+          {
+            chunks: [
+              JSON.stringify({
+                type: 'complete',
+                outputText: 'fresh slot success',
+                summary: 'Recovered expired ticket.',
+              }),
+            ],
+          },
+        ],
+      }),
+      mcpGateway,
+      artifactStore,
+    }).executeStep({
+      companyId: state.companyId,
+      actorPrincipalId: actorId,
+      stepId: state.stepId,
+      constitutionPolicy: 'Follow policy.',
+      goalAcceptance: 'Goal.',
+      taskContract: 'Fallback fresh slot.',
+      profileCandidates: DEFAULT_PROFILES,
+      allowedDataRegions: ['us-east-1'],
+      dataSensitivity: 'internal',
+      minQualityScore: 80,
+      remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+    });
+
+    expect(resumed.status).toBe('SUBMITTED_FOR_VERIFICATION');
+    expect(state.slotRequests).toHaveLength(2);
+    expect(state.handoffs).toHaveLength(1);
+  });
+
+  it('continues checkpointSeq, slotSeq, and heartbeatSeq monotonically across claimIdempotencyKey replay without idempotency collisions', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'opc-runtime-seq-replay-'));
+    tempDirs.push(dir);
+
+    const { kernel, state } = createInMemoryKernel({ executionTier: 'T2' });
+    const claimCache = new Map<string, KernelClaimStepResult>();
+    const receipts = new Map<string, string>();
+    const checkpointKeys: string[] = [];
+    const slotKeys: string[] = [];
+    const heartbeatKeys: string[] = [];
+
+    const recordUniqueReceipt = (op: string, key: string, payload: unknown): void => {
+      const composite = `${op}:${key}`;
+      const serialized = JSON.stringify(payload);
+      const prev = receipts.get(composite);
+      if (prev !== undefined) {
+        throw new OpcError(
+          'IDEMPOTENCY_CONFLICT',
+          `Duplicate ${op} idempotencyKey "${key}" detected on replay`,
+        );
+      }
+      receipts.set(composite, serialized);
+    };
+
+    const replayKernel: RuntimeKernelPort = {
+      ...kernel,
+      async claimStep(input: KernelClaimStepInput): Promise<KernelClaimStepResult> {
+        const cached = claimCache.get(input.idempotencyKey);
+        if (cached !== undefined) {
+          return {
+            ...cached,
+            latestCheckpoint: state.checkpoints.at(-1) ?? null,
+          };
+        }
+        const claimed = await kernel.claimStep(input);
+        claimCache.set(input.idempotencyKey, claimed);
+        return claimed;
+      },
+      async saveCheckpoint(input: KernelSaveCheckpointInput): Promise<KernelSaveCheckpointResult> {
+        recordUniqueReceipt('saveCheckpoint', input.idempotencyKey, input.payload);
+        checkpointKeys.push(input.idempotencyKey);
+        return await kernel.saveCheckpoint(input);
+      },
+      async requestGatewaySlot(
+        input: KernelRequestGatewaySlotInput,
+      ): Promise<KernelRequestGatewaySlotResult> {
+        recordUniqueReceipt('requestGatewaySlot', input.idempotencyKey, input.payload ?? null);
+        slotKeys.push(input.idempotencyKey);
+        return await kernel.requestGatewaySlot(input);
+      },
+      async heartbeat(input: KernelHeartbeatInput): Promise<KernelHeartbeatResult> {
+        recordUniqueReceipt('heartbeat', input.idempotencyKey, {
+          runId: input.runId,
+          fencingEpoch: input.fencingEpoch,
+        });
+        heartbeatKeys.push(input.idempotencyKey);
+        return await kernel.heartbeat(input);
+      },
+    };
+
+    const actorId = principalId(randomUUID());
+    const claimKey = 'stable-claim-idempotency-key';
+    const mcpGateway = new MockMcpServer();
+    const artifactStore = new LocalArtifactStore(dir);
+
+    // Run 1: iter 0 succeeds (call_tool -> checkpoint #1), iter 1 sends heartbeat #1 + slot #2 then drops mid-stream (checkpoint #2).
+    const harness1 = new AgentHarness({
+      kernel: replayKernel,
+      modelGateway: new MockModelProvider({
+        scriptedResponses: [
+          {
+            chunks: [
+              JSON.stringify({
+                type: 'call_tool',
+                toolName: 'text.dedupe_lines',
+                args: { text: 'a\na\n' },
+              }),
+            ],
+          },
+          {
+            faultMode: 'drop_mid_stream',
+            chunks: ['partial'],
+            dropAfterChunks: 1,
+          },
+        ],
+      }),
+      mcpGateway,
+      artifactStore,
+    });
+
+    await expect(
+      harness1.executeStep({
+        companyId: state.companyId,
+        actorPrincipalId: actorId,
+        stepId: state.stepId,
+        claimIdempotencyKey: claimKey,
+        constitutionPolicy: 'Follow policy.',
+        goalAcceptance: 'Goal.',
+        taskContract: 'Monotonic sequence replay.',
+        profileCandidates: DEFAULT_PROFILES,
+        allowedDataRegions: ['us-east-1'],
+        dataSensitivity: 'internal',
+        minQualityScore: 80,
+        remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+      }),
+    ).rejects.toThrow(/dropped/i);
+
+    // Run 2: replays the exact same claimIdempotencyKey (same runId & fencingEpoch!),
+    // executes iter 1 (slot #3, call_tool -> checkpoint #3), then iter 2 (heartbeat #2, slot #4 -> complete).
+    const harness2 = new AgentHarness({
+      kernel: replayKernel,
+      modelGateway: new MockModelProvider({
+        scriptedResponses: [
+          {
+            chunks: [
+              JSON.stringify({
+                type: 'call_tool',
+                toolName: 'text.dedupe_lines',
+                args: { text: 'b\nb\n' },
+              }),
+            ],
+          },
+          {
+            chunks: [
+              JSON.stringify({
+                type: 'complete',
+                outputText: 'recovered cleanly',
+                summary: 'Done without idempotency collision.',
+              }),
+            ],
+          },
+        ],
+      }),
+      mcpGateway,
+      artifactStore,
+    });
+
+    const resumed = await harness2.executeStep({
+      companyId: state.companyId,
+      actorPrincipalId: actorId,
+      stepId: state.stepId,
+      claimIdempotencyKey: claimKey,
+      constitutionPolicy: 'Follow policy.',
+      goalAcceptance: 'Goal.',
+      taskContract: 'Monotonic sequence replay.',
+      profileCandidates: DEFAULT_PROFILES,
+      allowedDataRegions: ['us-east-1'],
+      dataSensitivity: 'internal',
+      minQualityScore: 80,
+      remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+    });
+
+    expect(resumed.status).toBe('SUBMITTED_FOR_VERIFICATION');
+    expect(checkpointKeys.map((k) => k.split(':').at(-1))).toEqual(['1', '2', '3']);
+    expect(slotKeys.map((k) => k.split(':').at(-1))).toEqual(['1', '2', '3', '4']);
+    expect(heartbeatKeys.map((k) => k.split(':').at(-1))).toEqual(['1', '2']);
+  });
 });
