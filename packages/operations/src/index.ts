@@ -13,3 +13,4 @@ export const OPERATIONS_PACKAGE_VERSION =
 export * from './commercial.js';
 export * from './revenue-and-performance.js';
 export * from './proactive-and-attention.js';
+export * from './replay-and-recovery.js';
