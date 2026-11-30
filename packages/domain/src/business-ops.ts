@@ -315,6 +315,27 @@ function assertCurrencyCode(field: string, value: unknown): string {
   return value;
 }
 
+function assertPlainObject(field: string, value: unknown): Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new OpcError('VALIDATION_ERROR', `${field} must be a non-null plain object`, {
+      field,
+    });
+  }
+  const proto = Object.getPrototypeOf(value) as unknown;
+  if (proto !== Object.prototype && proto !== null) {
+    throw new OpcError('VALIDATION_ERROR', `${field} must be a plain object`, {
+      field,
+    });
+  }
+  return value as Record<string, unknown>;
+}
+
+function floorDivBigInt(numerator: bigint, denominator: bigint): bigint {
+  const quotient = numerator / denominator;
+  const remainder = numerator % denominator;
+  return remainder < 0n ? quotient - 1n : quotient;
+}
+
 /**
  * Enforces anti-self-reporting invariant: agents may only record `ESTIMATED` commercial facts.
  * Authoritative financial facts (`ORDER`, `REVENUE`, `CASH_IN`, etc.) are restricted to `human | service`.
@@ -357,6 +378,7 @@ export interface CommercialFactSnapshot {
 export interface SummarizeRevenueOptions {
   readonly currency?: string | undefined;
   readonly requireSingleCurrency?: boolean | undefined;
+  readonly filterToCurrency?: boolean | undefined;
 }
 
 export interface CurrencyRevenueFiveStageSummary {
@@ -568,6 +590,7 @@ export function summarizeRevenueFiveStages(
       ? assertCurrencyCode('options.currency', options.currency)
       : undefined;
   const requireSingleCurrency = options?.requireSingleCurrency === true;
+  const filterToCurrency = options?.filterToCurrency === true;
 
   const factsById = new Map<string, CommercialFactSnapshot>();
   for (const fact of facts) {
@@ -617,7 +640,7 @@ export function summarizeRevenueFiveStages(
     factsById.set(id, fact);
   }
 
-  if (requireSingleCurrency && requestedCurrency !== undefined) {
+  if (requestedCurrency !== undefined && !filterToCurrency) {
     for (const fact of facts) {
       if (fact.currency !== requestedCurrency) {
         throw new OpcError(
@@ -644,17 +667,9 @@ export function summarizeRevenueFiveStages(
     bucket.factCount += 1;
   }
 
-  if (requireSingleCurrency && buckets.size > 1) {
-    throw new OpcError(
-      'VALIDATION_ERROR',
-      'Cannot collapse multiple (currency, currencyExponent) buckets without explicit FX conversion',
-      { bucketCount: buckets.size },
-    );
-  }
-
   const summaries: CurrencyRevenueFiveStageSummary[] = [];
   for (const bucket of buckets.values()) {
-    if (!requireSingleCurrency && requestedCurrency !== undefined && bucket.currency !== requestedCurrency) {
+    if (filterToCurrency && requestedCurrency !== undefined && bucket.currency !== requestedCurrency) {
       continue;
     }
     summaries.push({
@@ -673,6 +688,14 @@ export function summarizeRevenueFiveStages(
       netContributionMinor: bucket.settledMinor - bucket.refundMinor - bucket.costMinor,
       factCount: bucket.factCount,
     });
+  }
+
+  if (requireSingleCurrency && summaries.length > 1) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      'Cannot collapse multiple (currency, currencyExponent) buckets without explicit FX conversion',
+      { bucketCount: summaries.length },
+    );
   }
 
   summaries.sort((a, b) => {
@@ -1063,7 +1086,7 @@ export function computeSlotUtilization(
     const unknown = assertSafeNonNegativeInt(`segments[${i}].unknown`, seg.unknown);
 
     const dur = BigInt(segEnd - segStart);
-    occupiedSlotMs += dur * BigInt(occupied + unknown);
+    occupiedSlotMs += dur * (BigInt(occupied) + BigInt(unknown));
     unknownSlotMs += dur * BigInt(unknown);
     capacitySlotMs += dur * BigInt(capacity);
     cursorMs = segEnd;
@@ -1097,6 +1120,7 @@ export function computeSlotUtilization(
 }
 
 export interface DueUtcSlotInput {
+  /** Pure UTC phase anchor in seconds (`anchorSec + k * intervalSec`); may be before or after `watermarkSec`. */
   readonly anchorSec: number;
   readonly intervalSec: number;
   readonly graceSec: number;
@@ -1114,7 +1138,8 @@ export interface DueUtcSlotResult {
 
 /**
  * Selects at most ONE due UTC slot strictly inside `(watermarkSec, nowSec]` aligned to
- * `anchorSec + k * intervalSec`, never bursting missed downtime history.
+ * `anchorSec + k * intervalSec` (`anchorSec` is a pure phase anchor), using exact `BigInt`
+ * slot arithmetic and never bursting missed downtime history.
  */
 export function computeDueUtcSlot(input: DueUtcSlotInput): DueUtcSlotResult {
   const anchorSec = assertSafeNonNegativeInt('anchorSec', input.anchorSec);
@@ -1141,11 +1166,17 @@ export function computeDueUtcSlot(input: DueUtcSlotInput): DueUtcSlotResult {
     });
   }
 
-  const lastSlot = anchorSec + Math.floor((nowSec - anchorSec) / intervalSec) * intervalSec;
-  const firstSlot =
-    anchorSec + (Math.floor((watermarkSec - anchorSec) / intervalSec) + 1) * intervalSec;
+  const anchorBig = BigInt(anchorSec);
+  const intervalBig = BigInt(intervalSec);
+  const graceBig = BigInt(graceSec);
+  const watermarkBig = BigInt(watermarkSec);
+  const nowBig = BigInt(nowSec);
 
-  if (lastSlot < firstSlot) {
+  const lastSlotBig = anchorBig + floorDivBigInt(nowBig - anchorBig, intervalBig) * intervalBig;
+  const firstSlotBig =
+    anchorBig + (floorDivBigInt(watermarkBig - anchorBig, intervalBig) + 1n) * intervalBig;
+
+  if (lastSlotBig < firstSlotBig) {
     return {
       selectedSlotSec: null,
       skippedCount: 0,
@@ -1154,10 +1185,18 @@ export function computeDueUtcSlot(input: DueUtcSlotInput): DueUtcSlotResult {
     };
   }
 
-  const totalDueInWindow = Math.floor((lastSlot - firstSlot) / intervalSec) + 1;
-  if (input.misfire === 'LATEST' || nowSec - lastSlot <= graceSec) {
+  const totalDueBig = (lastSlotBig - firstSlotBig) / intervalBig + 1n;
+  const totalDueInWindow = Number(totalDueBig);
+  if (!Number.isSafeInteger(totalDueInWindow)) {
+    throw new OpcError('VALIDATION_ERROR', 'totalDueInWindow exceeds safe integer range', {
+      totalDueInWindow: totalDueBig.toString(),
+    });
+  }
+
+  const lastSlotSec = Number(lastSlotBig);
+  if (input.misfire === 'LATEST' || nowBig - lastSlotBig <= graceBig) {
     return {
-      selectedSlotSec: lastSlot,
+      selectedSlotSec: lastSlotSec,
       skippedCount: totalDueInWindow - 1,
       totalDueInWindow,
       nextWatermarkSec: nowSec,
@@ -1315,7 +1354,12 @@ export function groupAttentionItemsForDisplay(
       item.recipientPrincipalId,
     );
     const category = assertNonBlankString(`items[${i}].category`, item.category);
+    assertNonBlankString(`items[${i}].title`, item.title);
     assertNonBlankString(`items[${i}].paramsHash`, item.paramsHash);
+    assertNonBlankString(`items[${i}].createdAtIso`, item.createdAtIso);
+    if (item.deadlineIso !== null) {
+      assertNonBlankString(`items[${i}].deadlineIso`, item.deadlineIso);
+    }
 
     if (!ATTENTION_PRIORITY_SET.has(item.priority)) {
       throw new OpcError(
@@ -1498,6 +1542,7 @@ export interface ReplayTraceCall {
   readonly target: string;
   readonly requestHash: string;
   readonly outcome: ReplayCallOutcome;
+  readonly resultHash?: string | undefined;
 }
 
 export type ReplayVerificationResult =
@@ -1539,13 +1584,20 @@ function validateReplayCallShape(
   if (!REPLAY_OUTCOME_SET.has(call.outcome)) {
     return `${role}_invalid_outcome`;
   }
+  if (
+    call.resultHash !== undefined &&
+    (typeof call.resultHash !== 'string' || call.resultHash.trim().length === 0)
+  ) {
+    return `${role}_blank_result_hash`;
+  }
   return null;
 }
 
 /**
  * Strictly verifies causal replay trace equivalence, failing closed (`diverged: true`) on any
- * `(key, operation, target, requestHash)` mismatch, invalid outcome, non-monotonic tick,
- * missing expected fixture, extra observed call, or unconsumed trailing expected fixture.
+ * `(key, operation, target, requestHash, outcome, resultHash)` mismatch, invalid outcome,
+ * non-monotonic tick, missing expected fixture, extra observed call, or unconsumed trailing
+ * expected fixture.
  */
 export function verifyReplayTraceSequence(
   expectedCalls: readonly ReplayTraceCall[],
@@ -1582,6 +1634,12 @@ export function verifyReplayTraceSequence(
     }
     if (exp.requestHash !== obs.requestHash) {
       return { valid: false, diverged: true, divergenceIndex: i, reason: 'request_hash_mismatch' };
+    }
+    if (exp.outcome !== obs.outcome) {
+      return { valid: false, diverged: true, divergenceIndex: i, reason: 'outcome_mismatch' };
+    }
+    if (exp.resultHash !== undefined && obs.resultHash !== exp.resultHash) {
+      return { valid: false, diverged: true, divergenceIndex: i, reason: 'result_hash_mismatch' };
     }
   }
 
@@ -1689,24 +1747,31 @@ export function evaluateRecoveryReadiness(
     );
   }
 
+  const guardsRecord = assertPlainObject('guards', input.guards);
+  const feedsRecord = assertPlainObject('feeds', input.feeds);
+
   const blockingReasons: string[] = [];
 
   for (const guardName of RECOVERY_GUARD_NAMES) {
-    const value = assertBoolean(`guards.${guardName}`, input.guards[guardName]);
+    const rawGuard = Object.hasOwn(guardsRecord, guardName) ? guardsRecord[guardName] : undefined;
+    const value = assertBoolean(`guards.${guardName}`, rawGuard);
     if (!value) {
       blockingReasons.push(`guard_failed:${guardName}`);
     }
   }
 
   for (const feed of DR_RECONCILIATION_FEEDS) {
-    const status = input.feeds[feed];
-    if (status === undefined) {
+    if (!Object.hasOwn(feedsRecord, feed) || feedsRecord[feed] === undefined) {
       blockingReasons.push(`missing_feed:${feed}`);
       continue;
     }
-    const reconciled = assertBoolean(`feeds.${feed}.reconciled`, status.reconciled);
-    if (status.unresolvedCount !== undefined) {
-      assertSafeNonNegativeInt(`feeds.${feed}.unresolvedCount`, status.unresolvedCount);
+    const statusObj = assertPlainObject(`feeds.${feed}`, feedsRecord[feed]);
+    const reconciled = assertBoolean(
+      `feeds.${feed}.reconciled`,
+      Object.hasOwn(statusObj, 'reconciled') ? statusObj['reconciled'] : undefined,
+    );
+    if (Object.hasOwn(statusObj, 'unresolvedCount') && statusObj['unresolvedCount'] !== undefined) {
+      assertSafeNonNegativeInt(`feeds.${feed}.unresolvedCount`, statusObj['unresolvedCount']);
     }
     if (!reconciled) {
       blockingReasons.push(`unreconciled_feed:${feed}`);
@@ -1750,6 +1815,9 @@ export type ArtifactGcDecision =
 export function evaluateArtifactGcCandidate(
   input: ArtifactGcCandidateInput,
 ): ArtifactGcDecision {
+  if (input.artifactId !== undefined) {
+    assertNonBlankString('artifactId', input.artifactId);
+  }
   const generationMatch = assertBoolean('generationMatch', input.generationMatch);
   const policyAllowed = assertBoolean('policyAllowed', input.policyAllowed);
   const refCount = assertSafeNonNegativeInt('refCount', input.refCount);

@@ -323,11 +323,42 @@ describe('summarizeRevenueFiveStages', () => {
       ['USD', 6],
     ]);
 
-    const usdOnly = summarizeRevenueFiveStages(facts, { currency: 'USD' });
+    // Passing options.currency without filterToCurrency rejects mismatched currencies
+    expectOpcError(
+      () => summarizeRevenueFiveStages(facts, { currency: 'USD' }),
+      'VALIDATION_ERROR',
+    );
+
+    const usdOnly = summarizeRevenueFiveStages(facts, {
+      currency: 'USD',
+      filterToCurrency: true,
+    });
     expect(usdOnly.map((g) => [g.currency, g.currencyExponent])).toEqual([
       ['USD', 2],
       ['USD', 6],
     ]);
+
+    expect(
+      summarizeRevenueFiveStages(
+        [
+          { id: 'u2', kind: 'ORDER', amountMinor: 500n, currency: 'USD', currencyExponent: 2 },
+          { id: 'u6', kind: 'ORDER', amountMinor: 500n, currency: 'USD', currencyExponent: 6 },
+        ],
+        { currency: 'USD' },
+      ).map((g) => [g.currency, g.currencyExponent]),
+    ).toEqual([
+      ['USD', 2],
+      ['USD', 6],
+    ]);
+
+    expectOpcError(
+      () =>
+        summarizeRevenueFiveStages(
+          [{ id: 'e1', kind: 'REVENUE', amountMinor: 100n, currency: 'EUR', currencyExponent: 2 }],
+          { currency: 'USD' },
+        ),
+      'VALIDATION_ERROR',
+    );
 
     expectOpcError(
       () => summarizeRevenueFiveStages(facts, { requireSingleCurrency: true }),
@@ -433,6 +464,50 @@ describe('summarizeRevenueFiveStages', () => {
         ]),
       'VALIDATION_ERROR',
     );
+    expectOpcError(
+      () =>
+        summarizeRevenueFiveStages([
+          { id: 'f1', kind: 'ORDER', amountMinor: 100n, currency: 'USD', currencyExponent: 2 },
+          {
+            id: 'f2',
+            kind: 'REVENUE',
+            amountMinor: 100n,
+            currency: 'USD',
+            currencyExponent: 2,
+            correctsId: 'f1',
+          },
+        ]),
+      'VALIDATION_ERROR',
+    );
+    expectOpcError(
+      () =>
+        summarizeRevenueFiveStages([
+          {
+            id: 'f1',
+            kind: 'REVENUE',
+            amountMinor: 100n,
+            currency: 'USD',
+            currencyExponent: 2,
+            targetKind: 'REVENUE',
+          },
+        ]),
+      'VALIDATION_ERROR',
+    );
+    expectOpcError(
+      () =>
+        summarizeRevenueFiveStages([
+          { id: 'dup', kind: 'ORDER', amountMinor: 100n, currency: 'USD', currencyExponent: 2 },
+          { id: 'dup', kind: 'REVENUE', amountMinor: 100n, currency: 'USD', currencyExponent: 2 },
+        ]),
+      'VALIDATION_ERROR',
+    );
+    expectOpcError(
+      () =>
+        summarizeRevenueFiveStages([
+          { id: 'f1', kind: 'ORDER', amountMinor: 100n, currency: 'USD', currencyExponent: 10 },
+        ]),
+      'VALIDATION_ERROR',
+    );
   });
 });
 
@@ -491,6 +566,17 @@ describe('allocateSignedMinorUnits', () => {
     const maxInt64 = (1n << 63n) - 1n;
     expect(() => allocateSignedMinorUnits(minInt64, [{ consumerId: 'a', weight: 1n }])).not.toThrow();
     expect(() => allocateSignedMinorUnits(maxInt64, [{ consumerId: 'a', weight: 1n }])).not.toThrow();
+    const minAllocated = allocateSignedMinorUnits(minInt64, [
+      { consumerId: 'w-zero', weight: 0n },
+      { consumerId: 'w-1', weight: 1n },
+      { consumerId: 'w-2', weight: 2n },
+      { consumerId: 'w-3', weight: 3n },
+    ]);
+    expect(minAllocated.suspenseMinor).toBe(0n);
+    expect(minAllocated.allocations.find((a) => a.consumerId === 'w-zero')?.allocatedMinor).toBe(0n);
+    expect(
+      minAllocated.allocations.reduce((sum, line) => sum + line.allocatedMinor, 0n),
+    ).toBe(minInt64);
     expectOpcError(() => allocateSignedMinorUnits(minInt64 - 1n, []), 'VALIDATION_ERROR');
     expectOpcError(() => allocateSignedMinorUnits(maxInt64 + 1n, []), 'VALIDATION_ERROR');
 
@@ -684,6 +770,54 @@ describe('computeDueUtcSlot & evaluateInitiativeSuppression', () => {
       nextWatermarkSec: 7199,
     });
 
+    // Supports watermarkSec < anchorSec as a pure phase anchor
+    const preAnchorDue = computeDueUtcSlot({
+      anchorSec: 5000,
+      intervalSec: 3600,
+      graceSec: 600,
+      watermarkSec: 1000,
+      nowSec: 1400, // 5000 - 3600 = 1400
+      misfire: 'SKIP',
+    });
+    expect(preAnchorDue).toEqual({
+      selectedSlotSec: 1400,
+      skippedCount: 0,
+      totalDueInWindow: 1,
+      nextWatermarkSec: 1400,
+    });
+
+    // Supports graceSec === 0 exact boundary
+    expect(
+      computeDueUtcSlot({
+        anchorSec: 0,
+        intervalSec: 3600,
+        graceSec: 0,
+        watermarkSec: 3599,
+        nowSec: 3600,
+        misfire: 'SKIP',
+      }),
+    ).toEqual({
+      selectedSlotSec: 3600,
+      skippedCount: 0,
+      totalDueInWindow: 1,
+      nextWatermarkSec: 3600,
+    });
+    expect(
+      computeDueUtcSlot({
+        anchorSec: 0,
+        intervalSec: 3600,
+        graceSec: 0,
+        watermarkSec: 3599,
+        nowSec: 3601,
+        misfire: 'SKIP',
+      }),
+    ).toEqual({
+      selectedSlotSec: null,
+      skippedCount: 1,
+      totalDueInWindow: 1,
+      nextWatermarkSec: 3601,
+    });
+
     // Rejects clock rollback and invalid grace >= interval
     expectOpcError(
       () =>
@@ -756,6 +890,21 @@ describe('computeDueUtcSlot & evaluateInitiativeSuppression', () => {
       }).outcome,
     ).toBe('SUPPRESSED_RATE');
 
+    // maxDepth === 0 and missionInAncestry: true both trigger SUPPRESSED_LINEAGE
+    expect(
+      evaluateInitiativeSuppression({
+        ...base,
+        sourceDepth: 0,
+        maxDepth: 0,
+      }).outcome,
+    ).toBe('SUPPRESSED_LINEAGE');
+    expect(
+      evaluateInitiativeSuppression({
+        ...base,
+        missionInAncestry: true,
+      }).outcome,
+    ).toBe('SUPPRESSED_LINEAGE');
+
     expectOpcError(
       () =>
         evaluateInitiativeSuppression({
@@ -819,6 +968,64 @@ describe('Attention grouping, Stop projection, Replay safety/trace & DR/GC guard
     expect(groups[0]!.distinctApprovalCount).toBe(2);
     expect(groups[0]!.items.map((i) => i.decisionRef)).toEqual(['appr-2', 'appr-1']);
     expect(groups[1]!.distinctApprovalCount).toBe(0);
+
+    expectOpcError(
+      () =>
+        groupAttentionItemsForDisplay([
+          {
+            id: attentionItemId('10000000-0000-4000-8000-000000000004'),
+            companyId: COMPANY_A,
+            recipientPrincipalId: FOUNDER,
+            category: 'approval',
+            priority: 'P1',
+            status: 'OPEN',
+            title: '   ',
+            decisionRef: null,
+            paramsHash: 'd'.repeat(64),
+            deadlineIso: null,
+            createdAtIso: '2026-12-01T08:00:00Z',
+          },
+        ]),
+      'VALIDATION_ERROR',
+    );
+    expectOpcError(
+      () =>
+        groupAttentionItemsForDisplay([
+          {
+            id: attentionItemId('10000000-0000-4000-8000-000000000005'),
+            companyId: COMPANY_A,
+            recipientPrincipalId: FOUNDER,
+            category: 'approval',
+            priority: 'P1',
+            status: 'OPEN',
+            title: 'Valid title',
+            decisionRef: null,
+            paramsHash: 'd'.repeat(64),
+            deadlineIso: '   ',
+            createdAtIso: '2026-12-01T08:00:00Z',
+          },
+        ]),
+      'VALIDATION_ERROR',
+    );
+    expectOpcError(
+      () =>
+        groupAttentionItemsForDisplay([
+          {
+            id: attentionItemId('10000000-0000-4000-8000-000000000006'),
+            companyId: COMPANY_A,
+            recipientPrincipalId: FOUNDER,
+            category: 'approval',
+            priority: 'P1',
+            status: 'OPEN',
+            title: 'Valid title',
+            decisionRef: null,
+            paramsHash: 'd'.repeat(64),
+            deadlineIso: null,
+            createdAtIso: '',
+          },
+        ]),
+      'VALIDATION_ERROR',
+    );
   });
 
   it('computes 3-state stop projection accurately', () => {
@@ -924,6 +1131,39 @@ describe('Attention grouping, Stop projection, Replay safety/trace & DR/GC guard
         { ...expected[1]!, tick: 4 },
       ]).diverged,
     ).toBe(true);
+
+    // Rejects outcome mismatch (OBSERVED vs REJECTED)
+    const outcomeMismatch = verifyReplayTraceSequence(expected, [
+      { ...expected[0]!, outcome: 'REJECTED' },
+      expected[1]!,
+    ]);
+    expect(outcomeMismatch).toEqual({
+      valid: false,
+      diverged: true,
+      divergenceIndex: 0,
+      reason: 'outcome_mismatch',
+    });
+
+    // Rejects resultHash mismatch when expected resultHash is set, passes when matching
+    const expectedWithResult: ReplayTraceCall[] = [
+      { ...expected[0]!, resultHash: 'res-1' },
+      { ...expected[1]!, resultHash: 'res-2' },
+    ];
+    expect(verifyReplayTraceSequence(expectedWithResult, expectedWithResult)).toEqual({
+      valid: true,
+      diverged: false,
+      verifiedCount: 2,
+    });
+    const resultHashMismatch = verifyReplayTraceSequence(expectedWithResult, [
+      { ...expected[0]!, resultHash: 'res-1' },
+      { ...expected[1]!, resultHash: 'res-tampered' },
+    ]);
+    expect(resultHashMismatch).toEqual({
+      valid: false,
+      diverged: true,
+      divergenceIndex: 1,
+      reason: 'result_hash_mismatch',
+    });
   });
 
   it('evaluates 7-guard + 6-feed recovery readiness and artifact GC safety', () => {
@@ -993,9 +1233,62 @@ describe('Attention grouping, Stop projection, Replay safety/trace & DR/GC guard
         }),
       'VALIDATION_ERROR',
     );
+    expectOpcError(
+      () =>
+        evaluateRecoveryReadiness({
+          backupRecoveryEpoch: 1,
+          priorRecoveryEpoch: 2,
+          externalAnchorEpoch: 5,
+          newRecoveryEpoch: 3, // > max(1, 2) = 2, yet < externalAnchorEpoch (5)!
+          guards: {
+            oldSiteFenced: true,
+            externalAnchorCurrent: true,
+            objectsVerified: true,
+            currentPolicyVerified: true,
+            occupancyReconciled: true,
+            unknownIsolated: true,
+            approved: true,
+          },
+          feeds: allFeeds,
+        }),
+      'VALIDATION_ERROR',
+    );
+    expectOpcError(
+      () =>
+        evaluateRecoveryReadiness({
+          backupRecoveryEpoch: 1,
+          priorRecoveryEpoch: 2,
+          externalAnchorEpoch: 2,
+          newRecoveryEpoch: 3,
+          guards: null as unknown as Parameters<typeof evaluateRecoveryReadiness>[0]['guards'],
+          feeds: allFeeds,
+        }),
+      'VALIDATION_ERROR',
+    );
+    expectOpcError(
+      () =>
+        evaluateRecoveryReadiness({
+          backupRecoveryEpoch: 1,
+          priorRecoveryEpoch: 2,
+          externalAnchorEpoch: 2,
+          newRecoveryEpoch: 3,
+          guards: {
+            oldSiteFenced: true,
+            externalAnchorCurrent: true,
+            objectsVerified: true,
+            currentPolicyVerified: true,
+            occupancyReconciled: true,
+            unknownIsolated: true,
+            approved: true,
+          },
+          feeds: [] as unknown as Parameters<typeof evaluateRecoveryReadiness>[0]['feeds'],
+        }),
+      'VALIDATION_ERROR',
+    );
 
     expect(
       evaluateArtifactGcCandidate({
+        artifactId: 'art-1',
         generationMatch: true,
         policyAllowed: true,
         refCount: 0,
@@ -1005,6 +1298,21 @@ describe('Attention grouping, Stop projection, Replay safety/trace & DR/GC guard
         deleteIdentityFenced: true,
       }),
     ).toEqual({ decision: 'DELETE_CANDIDATE', blockingReasons: [] });
+
+    expectOpcError(
+      () =>
+        evaluateArtifactGcCandidate({
+          artifactId: '   ',
+          generationMatch: true,
+          policyAllowed: true,
+          refCount: 0,
+          refCountScanned: 0,
+          held: false,
+          backupDependency: false,
+          deleteIdentityFenced: true,
+        }),
+      'VALIDATION_ERROR',
+    );
 
     const gcBlocked = evaluateArtifactGcCandidate({
       generationMatch: false,
