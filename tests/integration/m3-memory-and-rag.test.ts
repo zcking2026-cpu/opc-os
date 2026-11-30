@@ -433,7 +433,40 @@ describe('M3 Task 3: @opc/evolution Bi-Temporal Memory, Lineage Revocation & ACL
       });
       expect(historicalQuery.result.memories).toHaveLength(2);
 
-      // Proposing a new CANDIDATE revision on PROMOTED memory A also hides A at current time (anti-fallback past newer CANDIDATE!)
+      // Resolving another conflict using an INVALIDATED winningMemoryId fails winner liveness check
+      const propC = await proposeMemory(bus, embedder, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'bt-prop-c',
+        scopeRef: 'org:eng',
+        factKey: 'dedup.threshold',
+        purpose: 'ops',
+        rightsRef: 'rights:internal',
+        kind: 'semantic',
+        epistemicType: 'Fact',
+        title: 'Threshold 0.95',
+        contentText: 'News deduplication cosine threshold is 0.95',
+        sourceRef: 'doc:thresh-c',
+        validFromIso: '2026-11-01T00:00:00Z',
+        validUntilIso: '2026-12-31T00:00:00Z',
+      });
+      await verifyMemory(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: reviewer.result.principalId,
+        idempotencyKey: 'bt-ver-c',
+        memoryId: propC.result.memory.memoryId,
+        verdict: 'PASS',
+      });
+      const promC = await promoteMemory(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'bt-prom-c',
+        memoryId: propC.result.memory.memoryId,
+      });
+      expect(promC.result.conflictsDetected).toHaveLength(1);
+      const openConflictAC = promC.result.conflictsDetected[0]!;
+
+      // Propose a new CANDIDATE revision on PROMOTED memory A also hides A at current time (anti-fallback past newer CANDIDATE!)
       const propA2 = await proposeMemory(bus, embedder, {
         companyId: seeded.companyId,
         actorPrincipalId: seeded.founderPrincipalId,
@@ -460,7 +493,31 @@ describe('M3 Task 3: @opc/evolution Bi-Temporal Memory, Lineage Revocation & ACL
         scopeRef: 'org:eng',
         factKey: 'dedup.threshold',
       });
-      expect(afterCandidateQuery.result.memories).toEqual([]);
+      expect(afterCandidateQuery.result.memories.map((m) => m.memoryId)).toEqual([
+        propC.result.memory.memoryId,
+      ]);
+
+      // Invalidate C via openConflictAC? First verify conflict B/C if reopened, OR revoke/invalidate B and test winner check:
+      // Let's also test resolving openConflictAC with propA (now CANDIDATE, not INVALIDATED) works or let's revoke C and fail winning with C!
+      await revokeMemoryOrSource(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'bt-revoke-c',
+        memoryId: propC.result.memory.memoryId,
+        reason: 'Retract C before conflict resolution',
+      });
+      await expectOpcErrorCode(
+        resolveMemoryConflict(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'bt-resolve-dead-winner',
+          conflictId: openConflictAC.conflictId,
+          winningMemoryId: propC.result.memory.memoryId,
+          supersedeLosing: true,
+        }),
+        'FORBIDDEN',
+      );
+
       // While historical query at t2 STILL sees A v3 PROMOTED!
       const historicalBeforeCandidate = await queryBiTemporalMemory(bus, {
         companyId: seeded.companyId,
@@ -520,7 +577,7 @@ describe('M3 Task 3: @opc/evolution Bi-Temporal Memory, Lineage Revocation & ACL
         orgId: engOrg,
         kind: 'agent',
         name: 'Eng Peer Agent',
-        permissions: ['view.query'],
+        permissions: ['org.request.route', 'view.query'],
       });
       const finUnauthorized = await createPrincipal(bus, {
         companyId: seeded.companyId,
@@ -538,7 +595,7 @@ describe('M3 Task 3: @opc/evolution Bi-Temporal Memory, Lineage Revocation & ACL
         orgId: finOrg,
         kind: 'human',
         name: 'Scoped Reader',
-        permissions: ['view.query'],
+        permissions: ['org.request.route', 'view.query'],
       });
       await grantPermission(bus, {
         companyId: seeded.companyId,
@@ -549,6 +606,47 @@ describe('M3 Task 3: @opc/evolution Bi-Temporal Memory, Lineage Revocation & ACL
         purpose: 'ops',
         idempotencyKey: 'grant-scoped-mem-read',
       });
+      const expiredReader = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'rag-expired-reader',
+        orgId: finOrg,
+        kind: 'human',
+        name: 'Expired Reader',
+        permissions: ['view.query'],
+      });
+      await grantPermission(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        targetPrincipalId: expiredReader.result.principalId,
+        permission: 'memory.read',
+        scopeRef: 'org:eng',
+        purpose: 'ops',
+        expiresAtMs: Date.now() - 60_000,
+        idempotencyKey: 'grant-expired-mem-read',
+      });
+      const revokedGrantReader = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'rag-revoked-grant-reader',
+        orgId: finOrg,
+        kind: 'human',
+        name: 'Revoked Grant Reader',
+        permissions: ['view.query'],
+      });
+      const revokedGrant = await grantPermission(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        targetPrincipalId: revokedGrantReader.result.principalId,
+        permission: 'memory.read',
+        scopeRef: 'org:eng',
+        purpose: 'ops',
+        idempotencyKey: 'grant-revoked-mem-read',
+      });
+      await pool.query(
+        'UPDATE opc.grant_record SET revoked_at = clock_timestamp() WHERE company_id = $1 AND id = $2',
+        [seeded.companyId, revokedGrant.result.grantId],
+      );
       const reviewer = await createPrincipal(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: seeded.founderPrincipalId,
@@ -639,28 +737,132 @@ describe('M3 Task 3: @opc/evolution Bi-Temporal Memory, Lineage Revocation & ACL
         sourceRef: 'doc:v2',
       });
 
-      // 1. Unauthorized principal in Finance gets ZERO hits on both EN and ZH queries (zero leakage!)
+      const memShared = await promoteHelper('shared', embedderV1, {
+        scopeRef: 'company:shared',
+        factKey: 'company.handbook',
+        purpose: 'ops',
+        title: 'Company Shared Handbook',
+        contentText: 'Shared engineering and finance operational handbook policy',
+        sourceRef: 'doc:shared',
+      });
+
+      // Non-privileged author cannot tag a new memory under a different orgId
+      await expectOpcErrorCode(
+        proposeMemory(bus, embedderV1, {
+          companyId: seeded.companyId,
+          actorPrincipalId: engAuthor.result.principalId,
+          idempotencyKey: 'prop-cross-org-spoof',
+          orgId: finOrg,
+          scopeRef: 'org:fin',
+          factKey: 'spoof.fin',
+          purpose: 'ops',
+          rightsRef: 'rights:internal',
+          kind: 'semantic',
+          epistemicType: 'Fact',
+          title: 'Cross Org Spoof',
+          contentText: 'Should be rejected',
+          sourceRef: 'doc:spoof',
+        }),
+        'FORBIDDEN',
+      );
+
+      // Peer agent in same org AND read-only memory.read holder cannot hijack existing memoryId via proposeMemory
+      await expectOpcErrorCode(
+        proposeMemory(bus, embedderV1, {
+          companyId: seeded.companyId,
+          actorPrincipalId: engPeer.result.principalId,
+          idempotencyKey: 'hijack-peer-agent',
+          memoryId: memEn.memoryId,
+          scopeRef: 'org:eng',
+          factKey: 'riscv.compiler',
+          purpose: 'ops',
+          rightsRef: 'rights:internal',
+          kind: 'semantic',
+          epistemicType: 'Fact',
+          title: 'Hijacked',
+          contentText: 'Attempted overwrite by peer agent',
+          sourceRef: 'doc:hijack-1',
+        }),
+        'FORBIDDEN',
+      );
+      await expectOpcErrorCode(
+        proposeMemory(bus, embedderV1, {
+          companyId: seeded.companyId,
+          actorPrincipalId: scopedReader.result.principalId,
+          idempotencyKey: 'hijack-read-grant',
+          memoryId: memEn.memoryId,
+          scopeRef: 'org:eng',
+          factKey: 'riscv.compiler',
+          purpose: 'ops',
+          rightsRef: 'rights:internal',
+          kind: 'semantic',
+          epistemicType: 'Fact',
+          title: 'Hijacked by reader',
+          contentText: 'Attempted overwrite by read-only grant holder',
+          sourceRef: 'doc:hijack-2',
+        }),
+        'FORBIDDEN',
+      );
+
+      // 1. Unauthorized principal in Finance gets ZERO hits on org:eng EN/ZH queries, while company:shared IS readable across orgs
       const unauthEn = await queryHybridRag(bus, embedderV1, {
         companyId: seeded.companyId,
         actorPrincipalId: finUnauthorized.result.principalId,
         queryText: 'RISC-V vector compiler',
       });
-      expect(unauthEn.result.hits).toEqual([]);
+      expect(unauthEn.result.hits.map((h) => h.memory.memoryId)).not.toContain(memEn.memoryId);
+      expect(unauthEn.result.hits.map((h) => h.memory.memoryId)).not.toContain(memPrivate.memoryId);
 
       const unauthZh = await queryHybridRag(bus, embedderV1, {
         companyId: seeded.companyId,
         actorPrincipalId: finUnauthorized.result.principalId,
         queryText: '新闻去重 预算审计',
       });
-      expect(unauthZh.result.hits).toEqual([]);
+      expect(unauthZh.result.hits.map((h) => h.memory.memoryId)).not.toContain(memZh.memoryId);
 
-      // Adversarial punctuation / injection query never fails PG to_tsquery and leaks nothing
+      // company:shared memory is visible to any active principal in the same company
+      const sharedAcrossOrgs = await queryHybridRag(bus, embedderV1, {
+        companyId: seeded.companyId,
+        actorPrincipalId: finUnauthorized.result.principalId,
+        scopeRef: 'company:shared',
+        queryText: 'operational handbook',
+      });
+      expect(sharedAcrossOrgs.result.hits.map((h) => h.memory.memoryId)).toEqual([
+        memShared.memoryId,
+      ]);
+
+      // Expired and revoked memory.read grants yield 0 hits on org:eng
+      const expiredRag = await queryHybridRag(bus, embedderV1, {
+        companyId: seeded.companyId,
+        actorPrincipalId: expiredReader.result.principalId,
+        scopeRef: 'org:eng',
+        queryText: 'RISC-V vector compiler',
+      });
+      expect(expiredRag.result.hits).toEqual([]);
+
+      const revokedGrantBiTemp = await queryBiTemporalMemory(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: revokedGrantReader.result.principalId,
+        scopeRef: 'org:eng',
+      });
+      expect(revokedGrantBiTemp.result.memories).toEqual([]);
+
+      // Adversarial punctuation / underscore-only query never fails PG to_tsquery and leaks nothing
       const unauthInjection = await queryHybridRag(bus, embedderV1, {
         companyId: seeded.companyId,
         actorPrincipalId: finUnauthorized.result.principalId,
+        scopeRef: 'org:eng',
         queryText: "'; DROP TABLE opc.memory_revision; -- !@#$%^&*()_+ '' \"\"",
       });
       expect(unauthInjection.result.hits).toEqual([]);
+
+      const punctOnlyRag = await queryHybridRag(bus, embedderV1, {
+        companyId: seeded.companyId,
+        actorPrincipalId: engPeer.result.principalId,
+        queryText: '!!! --- ___',
+        limit: 5,
+      });
+      expect(punctOnlyRag.result.hits.every((h) => h.lexicalRank === null)).toBe(true);
 
       // 2. Authorized Engineering peer retrieves org:eng EN + ZH memories, NEVER sees private:eng-author
       const engEnRag = await queryHybridRag(bus, embedderV1, {
@@ -682,17 +884,19 @@ describe('M3 Task 3: @opc/evolution Bi-Temporal Memory, Lineage Revocation & ACL
       if (v2HitInV1Rag !== undefined) {
         expect(v2HitInV1Rag.denseRank).toBeNull();
       }
-      // Lexical-less query (or query matching only dense index): memV2Index is never ranked by vector distance under det-v1-64d
+      // Query matching memV2Index lexically MUST retrieve it via FTS while keeping denseRank strictly null!
       const transitRagOnV1 = await queryHybridRag(bus, embedderV1, {
         companyId: seeded.companyId,
         actorPrincipalId: engPeer.result.principalId,
         queryText: 'contactless fare',
-        limit: 5,
+        limit: 10,
       });
       const v2TransitHit = transitRagOnV1.result.hits.find(
         (h) => h.memory.memoryId === memV2Index.memoryId,
       );
-      expect(v2TransitHit?.denseRank ?? null).toBeNull();
+      expect(v2TransitHit).toBeDefined();
+      expect(v2TransitHit?.denseRank).toBeNull();
+      expect(v2TransitHit?.lexicalRank).toBe(1);
 
       // Chinese RAG retrieval via FTS + pgvector + RRF
       const engZhRag = await queryHybridRag(bus, embedderV1, {
@@ -718,12 +922,19 @@ describe('M3 Task 3: @opc/evolution Bi-Temporal Memory, Lineage Revocation & ACL
       expect(scopedIds).not.toContain(memV2Index.memoryId);
       expect(scopedIds).not.toContain(memPrivate.memoryId);
 
-      // listMemories enforces same strict ACL
+      // listMemories enforces same strict ACL (sees company:shared, zero org:eng or private memories)
       const listedForUnauth = await listMemories(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: finUnauthorized.result.principalId,
       });
-      expect(listedForUnauth.result).toEqual([]);
+      expect(listedForUnauth.result.map((e) => e.memory.memoryId)).toEqual([memShared.memoryId]);
+
+      const listedEngForUnauth = await listMemories(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: finUnauthorized.result.principalId,
+        scopeRef: 'org:eng',
+      });
+      expect(listedEngForUnauth.result).toEqual([]);
 
       const listedForPeer = await listMemories(bus, {
         companyId: seeded.companyId,
@@ -966,37 +1177,159 @@ describe('M3 Task 3: @opc/evolution Bi-Temporal Memory, Lineage Revocation & ACL
       expect(hitIds).not.toContain(mRoot.memoryId);
       expect(hitIds).not.toContain(mDerived.memoryId);
 
-      // Cannot promote a memory referencing a revoked source
-      const lateProp = await proposeMemory(bus, embedder, {
+      // Cannot propose a new memory referencing an already-revoked source
+      await expectOpcErrorCode(
+        proposeMemory(bus, embedder, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'late-prop-revoked-src',
+          scopeRef: 'org:eng',
+          factKey: 'late.fact',
+          purpose: 'ops',
+          rightsRef: 'rights:internal',
+          kind: 'semantic',
+          epistemicType: 'Fact',
+          title: 'Late Claim',
+          contentText: 'Another claim from retracted wire',
+          sourceRef: 'doc:upstream-wire',
+        }),
+        'FORBIDDEN',
+      );
+
+      // Cannot resurrect INVALIDATED / source-revoked memoryId via proposeMemory
+      await expectOpcErrorCode(
+        proposeMemory(bus, embedder, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'resurrect-root-mem',
+          memoryId: mRoot.memoryId,
+          scopeRef: 'org:eng',
+          factKey: 'fact.root',
+          purpose: 'ops',
+          rightsRef: 'rights:internal',
+          kind: 'semantic',
+          epistemicType: 'Fact',
+          title: 'Resurrected Root',
+          contentText: 'Attempt to resurrect invalidated root',
+          sourceRef: 'doc:clean-new-source',
+        }),
+        'INVALID_STATE_TRANSITION',
+      );
+      await expectOpcErrorCode(
+        proposeMemory(bus, embedder, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'resurrect-derived-mem',
+          memoryId: mDerived.memoryId,
+          scopeRef: 'org:eng',
+          factKey: 'fact.derived',
+          purpose: 'ops',
+          rightsRef: 'rights:internal',
+          kind: 'semantic',
+          epistemicType: 'Fact',
+          title: 'Resurrected Derived',
+          contentText: 'Attempt to resurrect invalidated derived memory',
+          sourceRef: 'doc:clean-new-source',
+        }),
+        'INVALID_STATE_TRANSITION',
+      );
+
+      // Also verify defense-in-depth if a VERIFIED memory has its source revoked after verification
+      const preRevokeMem = await proposeMemory(bus, embedder, {
         companyId: seeded.companyId,
         actorPrincipalId: seeded.founderPrincipalId,
-        idempotencyKey: 'late-prop-revoked-src',
+        idempotencyKey: 'pre-revoke-verif-prop',
         scopeRef: 'org:eng',
-        factKey: 'late.fact',
+        factKey: 'pre.revoke',
         purpose: 'ops',
         rightsRef: 'rights:internal',
         kind: 'semantic',
         epistemicType: 'Fact',
-        title: 'Late Claim',
-        contentText: 'Another claim from retracted wire',
-        sourceRef: 'doc:upstream-wire',
+        title: 'Pre-revoke verified fact',
+        contentText: 'Fact verified before source revocation',
+        sourceRef: 'doc:to-be-revoked',
       });
       await verifyMemory(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: reviewer.result.principalId,
-        idempotencyKey: 'late-ver-revoked-src',
-        memoryId: lateProp.result.memory.memoryId,
+        idempotencyKey: 'pre-revoke-verif-pass',
+        memoryId: preRevokeMem.result.memory.memoryId,
         verdict: 'PASS',
       });
+      await pool.query(
+        `INSERT INTO opc.memory_revocation (
+           company_id, id, target_ref, memory_id, source_ref, revoked_by_principal_id,
+           reason, revocation_epoch, impact_complete, impacted_count
+         ) VALUES ($1, $2, 'source:doc:to-be-revoked', NULL, 'doc:to-be-revoked', $3, 'Concurrent tombstone', 99, true, 0)`,
+        [seeded.companyId, randomUUID(), seeded.founderPrincipalId],
+      );
       await expectOpcErrorCode(
         promoteMemory(bus, {
           companyId: seeded.companyId,
           actorPrincipalId: seeded.founderPrincipalId,
           idempotencyKey: 'late-prom-revoked-src',
-          memoryId: lateProp.result.memory.memoryId,
+          memoryId: preRevokeMem.result.memory.memoryId,
         }),
         'FORBIDDEN',
       );
+
+      // Seed EVALUATING and CANARY capabilities (without enabled capability_head) to verify full overflow quarantine
+      const evalOnlyCapId = capabilityId(randomUUID());
+      const evalOnlyVerId = randomUUID();
+      const canaryOnlyCapId = capabilityId(randomUUID());
+      const canaryOnlyVerId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.capability_identity (
+           company_id, id, slug, kind, owner_org_id, owner_principal_id
+         ) VALUES
+           ($1, $2, 'eval-only-tool', 'Tool', $3, $4),
+           ($1, $5, 'canary-only-tool', 'Tool', $3, $4)`,
+        [seeded.companyId, evalOnlyCapId, seeded.rootOrgId, seeded.founderPrincipalId, canaryOnlyCapId],
+      );
+      await pool.query(
+        `INSERT INTO opc.capability_version (
+           company_id, id, capability_id, version, kind, status, producer_principal_id, content_hash
+         ) VALUES
+           ($1, $2, $3, 1, 'Tool', 'DRAFT', $4, $5),
+           ($1, $6, $7, 1, 'Tool', 'DRAFT', $4, $5)`,
+        [
+          seeded.companyId,
+          evalOnlyVerId,
+          evalOnlyCapId,
+          seeded.founderPrincipalId,
+          'c'.repeat(64),
+          canaryOnlyVerId,
+          canaryOnlyCapId,
+        ],
+      );
+      const canaryEvalId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.evaluation_record (
+           company_id, id, capability_version_id, producer_principal_id, reviewer_principal_id,
+           dataset_ref, dataset_hash, rubric_hash, verdict
+         ) VALUES ($1, $2, $3, $4, $5, 'ds:1', $6, $6, 'PASS')`,
+        [
+          seeded.companyId,
+          canaryEvalId,
+          canaryOnlyVerId,
+          seeded.founderPrincipalId,
+          reviewer.result.principalId,
+          'd'.repeat(64),
+        ],
+      );
+      await pool.query("UPDATE opc.capability_version SET status = 'EVALUATING' WHERE id = $1", [
+        evalOnlyVerId,
+      ]);
+      await pool.query("UPDATE opc.capability_version SET status = 'EVALUATING' WHERE id = $1", [
+        canaryOnlyVerId,
+      ]);
+      await pool.query('UPDATE opc.capability_version SET last_evaluation_id = $2 WHERE id = $1', [
+        canaryOnlyVerId,
+        canaryEvalId,
+      ]);
+      await pool.query("UPDATE opc.capability_version SET status = 'CANARY' WHERE id = $1", [
+        canaryOnlyVerId,
+      ]);
 
       // Overflow fail-closed quarantine test (maxLineageNodes = 2 with 3 downstream edges)
       for (const idx of [1, 2, 3]) {
@@ -1020,21 +1353,58 @@ describe('M3 Task 3: @opc/evolution Bi-Temporal Memory, Lineage Revocation & ACL
       });
       expect(overflowRevoke.result.impactComplete).toBe(false);
       expect(overflowRevoke.result.overflowQuarantined).toBe(true);
-      expect(overflowRevoke.result.revocationEpoch).toBe(2);
+      expect(overflowRevoke.result.revocationEpoch).toBe(100);
 
-      // Previously unrelated safeCapId MUST now be fail-closed quarantined!
+      // Previously unrelated safeCapId AND EVALUATING/CANARY capabilities MUST now be fail-closed quarantined!
       const safeHeadAfterOverflow = await pool.query<{ enabled: boolean; quarantined: boolean }>(
         'SELECT enabled, quarantined FROM opc.capability_head WHERE company_id = $1 AND capability_id = $2',
         [seeded.companyId, safeCapId],
       );
       expect(safeHeadAfterOverflow.rows[0]).toEqual({ enabled: false, quarantined: true });
 
-      // Previously unrelated promoted memory MUST now be marked stale!
+      const extraCapStatuses = await pool.query<{ id: string; status: string }>(
+        'SELECT id, status FROM opc.capability_version WHERE company_id = $1 AND id = ANY($2::uuid[]) ORDER BY id ASC',
+        [seeded.companyId, [evalOnlyVerId, canaryOnlyVerId].sort()],
+      );
+      expect(extraCapStatuses.rows.map((r) => r.status)).toEqual(['QUARANTINED', 'QUARANTINED']);
+
+      const extraCapHeads = await pool.query<{ capability_id: string; enabled: boolean; quarantined: boolean }>(
+        'SELECT capability_id, enabled, quarantined FROM opc.capability_head WHERE company_id = $1 AND capability_id = ANY($2::uuid[])',
+        [seeded.companyId, [evalOnlyCapId, canaryOnlyCapId]],
+      );
+      expect(extraCapHeads.rows).toHaveLength(2);
+      for (const row of extraCapHeads.rows) {
+        expect({ enabled: row.enabled, quarantined: row.quarantined }).toEqual({
+          enabled: false,
+          quarantined: true,
+        });
+      }
+
+      // Previously unrelated promoted memory MUST now be marked stale AND hidden from Hybrid RAG & current BiTemporal query!
       const unrelatedMemHead = await pool.query<{ stale: boolean }>(
         'SELECT stale FROM opc.memory_head WHERE company_id = $1 AND memory_id = $2',
         [seeded.companyId, mUnrelated.memoryId],
       );
       expect(unrelatedMemHead.rows[0]?.stale).toBe(true);
+
+      const ragAfterOverflow = await queryHybridRag(bus, embedder, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        queryText: 'Grid-scale LFP battery array telemetry',
+        limit: 10,
+      });
+      expect(ragAfterOverflow.result.hits.map((h) => h.memory.memoryId)).not.toContain(
+        mUnrelated.memoryId,
+      );
+
+      const biTempAfterOverflow = await queryBiTemporalMemory(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        scopeRef: 'org:eng',
+      });
+      expect(biTempAfterOverflow.result.memories.map((m) => m.memoryId)).not.toContain(
+        mUnrelated.memoryId,
+      );
 
       const outboxOverflow = await pool.query<{ event_type: string }>(
         `SELECT event_type FROM opc.outbox_event

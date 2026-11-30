@@ -34,6 +34,7 @@ import {
   type CommandExecutionResult,
   type CommandOutboxEventInput,
   type PartialAuthContextOverrides,
+  type TrustedActorSnapshot,
 } from '@opc/kernel';
 import {
   OpcError,
@@ -702,6 +703,7 @@ function buildMemoryAclSql(
 ): string {
   return `(
     ${alias}.owner_principal_id = ${actorIdParam}
+    OR ${alias}.scope_ref = 'company:shared'
     OR EXISTS (
       SELECT 1
       FROM opc.grant_record gr
@@ -715,7 +717,7 @@ function buildMemoryAclSql(
       ${actorOrgIdParam}::uuid IS NOT NULL
       AND ${alias}.org_id IS NOT NULL
       AND ${alias}.org_id = ${actorOrgIdParam}::uuid
-      AND (${alias}.scope_ref LIKE 'org:%' OR ${alias}.scope_ref = 'company:shared')
+      AND ${alias}.scope_ref LIKE 'org:%'
     )
     OR EXISTS (
       SELECT 1
@@ -729,6 +731,102 @@ function buildMemoryAclSql(
         AND (gr.purpose IS NULL OR gr.purpose = ${alias}.purpose)
     )
   )`;
+}
+
+async function isPrivilegedMemoryWriterInTx(
+  client: PoolClient,
+  targetCompanyId: CompanyId,
+  actor: TrustedActorSnapshot,
+): Promise<boolean> {
+  if (actor.kind === 'agent') {
+    return false;
+  }
+  const grantRes = await client.query<{ readonly present: number }>(
+    `SELECT 1 AS present
+     FROM opc.grant_record gr
+     WHERE gr.company_id = $1
+       AND gr.principal_id = $2
+       AND gr.revoked_at IS NULL
+       AND (gr.expires_at IS NULL OR gr.expires_at > clock_timestamp())
+       AND gr.permission IN ('capability.publish', 'memory.write_all')
+     LIMIT 1`,
+    [targetCompanyId, actor.principalId],
+  );
+  return grantRes.rows.length > 0;
+}
+
+async function hasActiveRevocationInTx(
+  client: PoolClient,
+  targetCompanyId: CompanyId,
+  params: {
+    readonly memoryId?: MemoryId | null;
+    readonly sourceRef?: string | null;
+  },
+): Promise<boolean> {
+  const targetMemoryId = params.memoryId ?? null;
+  const targetSourceRef = params.sourceRef ?? null;
+  const memoryRefTag = targetMemoryId !== null ? `${MEMORY_PREFIX}${targetMemoryId}` : null;
+
+  const revocRes = await client.query<{ readonly id: string }>(
+    `SELECT r.id
+     FROM opc.memory_revocation r
+     WHERE r.company_id = $1
+       AND (
+         (
+           $2::uuid IS NOT NULL
+           AND (
+             r.memory_id = $2::uuid
+             OR r.impacted_refs_json ? $3::text
+             OR EXISTS (
+               SELECT 1
+               FROM opc.memory_revision mr
+               WHERE mr.company_id = $1
+                 AND mr.memory_id = $2::uuid
+                 AND mr.source_ref = r.source_ref
+             )
+           )
+         )
+         OR ($4::text IS NOT NULL AND r.source_ref = $4::text)
+       )
+     LIMIT 1`,
+    [targetCompanyId, targetMemoryId, memoryRefTag, targetSourceRef],
+  );
+  return revocRes.rows.length > 0;
+}
+
+function isoToEpochMicros(iso: string, field: string): bigint {
+  const ms = parseIsoTimestamp(iso, field).ms;
+  const fracMatch = /\.(\d+)(?:Z|[+-]\d{2}:\d{2})$/.exec(iso);
+  if (fracMatch === null) {
+    return BigInt(ms) * 1000n;
+  }
+  const padded = `${fracMatch[1]}000000`.slice(0, 6);
+  const subMsMicros = Number.parseInt(padded.slice(3, 6), 10);
+  return BigInt(ms) * 1000n + BigInt(subMsMicros);
+}
+
+async function resolveQueryBoundsInTx(
+  client: PoolClient,
+  asKnownAtIso: string | null,
+  effectiveAtIso: string | null,
+): Promise<{
+  readonly asKnownAt: { readonly iso: string; readonly ms: number };
+  readonly effectiveAt: { readonly iso: string; readonly ms: number };
+}> {
+  const boundsRes = await client.query<{
+    readonly as_known_at_iso: string;
+    readonly effective_at_iso: string;
+  }>(
+    `SELECT
+       to_char(COALESCE($1::timestamptz, clock_timestamp()) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS as_known_at_iso,
+       to_char(COALESCE($2::timestamptz, clock_timestamp()) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS effective_at_iso`,
+    [asKnownAtIso, effectiveAtIso],
+  );
+  const row = boundsRes.rows[0]!;
+  return {
+    asKnownAt: parseIsoTimestamp(row.as_known_at_iso, 'asKnownAtIso'),
+    effectiveAt: parseIsoTimestamp(row.effective_at_iso, 'effectiveAtIso'),
+  };
 }
 
 type TenantRefTable =
@@ -983,17 +1081,30 @@ async function updateMemoryHeadCasInTx(
   return row;
 }
 
-function toBiTemporalSnapshot(view: MemoryRevisionView): BiTemporalMemoryRevisionSnapshot {
+function toBiTemporalSnapshotForWindow(
+  view: MemoryRevisionView,
+  effectiveAt: { readonly iso: string; readonly ms: number },
+): BiTemporalMemoryRevisionSnapshot {
+  let validUntilMs =
+    view.validUntilIso !== null
+      ? parseIsoTimestamp(view.validUntilIso, 'validUntilIso').ms
+      : null;
+
+  if (validUntilMs !== null && view.validUntilIso !== null && validUntilMs === effectiveAt.ms) {
+    const validUntilMicros = isoToEpochMicros(view.validUntilIso, 'validUntilIso');
+    const effectiveAtMicros = isoToEpochMicros(effectiveAt.iso, 'effectiveAtIso');
+    if (effectiveAtMicros < validUntilMicros) {
+      validUntilMs = effectiveAt.ms + 1;
+    }
+  }
+
   return {
     memoryId: view.memoryId,
     version: view.version,
     status: view.status,
     epistemicType: view.epistemicType,
     validFromMs: parseIsoTimestamp(view.validFromIso, 'validFromIso').ms,
-    validUntilMs:
-      view.validUntilIso !== null
-        ? parseIsoTimestamp(view.validUntilIso, 'validUntilIso').ms
-        : null,
+    validUntilMs,
     recordedAtMs: parseIsoTimestamp(view.recordedAtIso, 'recordedAtIso').ms,
     revoked: false,
     authorized: true,
@@ -1126,6 +1237,30 @@ export async function proposeMemory(
       let existingCasVersion = 1;
 
       if (existingIdentity === undefined) {
+        if (requestedOrgId !== undefined && resolvedOrgId !== tx.actor.orgId) {
+          const privileged = await isPrivilegedMemoryWriterInTx(
+            tx.client,
+            tx.companyId,
+            tx.actor,
+          );
+          if (!privileged) {
+            throw new OpcError(
+              'FORBIDDEN',
+              'Only privileged non-agent actors can tag memory under a different organization',
+              { requestedOrgId, actorOrgId: tx.actor.orgId },
+            );
+          }
+        }
+        if (
+          await hasActiveRevocationInTx(tx.client, tx.companyId, { sourceRef })
+        ) {
+          throw new OpcError(
+            'FORBIDDEN',
+            'Cannot propose memory referencing a revoked source',
+            { sourceRef },
+          );
+        }
+
         createdNewIdentity = true;
         await tx.client.query(
           `INSERT INTO opc.memory_identity (
@@ -1143,25 +1278,40 @@ export async function proposeMemory(
           ],
         );
       } else {
-        const aclCheckRes = await tx.client.query<{ readonly id: string }>(
-          `SELECT mi.id
-           FROM opc.memory_identity mi
-           WHERE mi.company_id = $1
-             AND mi.id = $4
-             AND ${buildMemoryAclSql('mi', '$1', '$2', '$3')}`,
-          [tx.companyId, tx.actor.principalId, tx.actor.orgId, targetMemoryId],
-        );
-        if (aclCheckRes.rows[0] === undefined) {
-          throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Memory not found or access denied');
+        const isOwner = existingIdentity.owner_principal_id === tx.actor.principalId;
+        if (!isOwner) {
+          const privileged = await isPrivilegedMemoryWriterInTx(
+            tx.client,
+            tx.companyId,
+            tx.actor,
+          );
+          if (!privileged) {
+            throw new OpcError(
+              'FORBIDDEN',
+              'Only the memory owner or a privileged non-agent writer can append a revision',
+              { memoryId: targetMemoryId },
+            );
+          }
+        }
+        if (
+          requestedOrgId !== undefined &&
+          (requestedOrgId ?? null) !== existingIdentity.org_id
+        ) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            'Cannot modify immutable orgId of existing memory',
+            { memoryId: targetMemoryId },
+          );
         }
         if (
           existingIdentity.scope_ref !== scopeRef ||
           existingIdentity.purpose !== purpose ||
-          existingIdentity.fact_key !== factKey
+          existingIdentity.fact_key !== factKey ||
+          existingIdentity.rights_ref !== rightsRef
         ) {
           throw new OpcError(
             'VALIDATION_ERROR',
-            'Cannot modify immutable scopeRef, factKey, or purpose of existing memory',
+            'Cannot modify immutable scopeRef, factKey, purpose, or rightsRef of existing memory',
             { memoryId: targetMemoryId },
           );
         }
@@ -1179,23 +1329,42 @@ export async function proposeMemory(
             memoryId: targetMemoryId,
           });
         }
-        if (headRow.latest_status === 'DELETED') {
+        if (headRow.latest_status === 'DELETED' || headRow.latest_status === 'INVALIDATED') {
           throw new OpcError(
             'INVALID_STATE_TRANSITION',
-            'Cannot propose new revision on a DELETED memory',
+            `Cannot propose new revision on a ${headRow.latest_status} memory`,
             { memoryId: targetMemoryId, status: headRow.latest_status },
           );
         }
+        existingRevocationEpoch = parseSafeIntColumn(
+          headRow.revocation_epoch,
+          'memory_head.revocation_epoch',
+        );
+        if (existingRevocationEpoch > 0) {
+          throw new OpcError('FORBIDDEN', 'Cannot append revision to a revoked memory', {
+            memoryId: targetMemoryId,
+            revocationEpoch: existingRevocationEpoch,
+          });
+        }
+        if (
+          await hasActiveRevocationInTx(tx.client, tx.companyId, {
+            memoryId: targetMemoryId,
+            sourceRef,
+          })
+        ) {
+          throw new OpcError(
+            'FORBIDDEN',
+            'Cannot append revision to a revoked memory or using a revoked source',
+            { memoryId: targetMemoryId, sourceRef },
+          );
+        }
+
         const currentVersion = parseSafeIntColumn(
           headRow.current_version,
           'memory_head.current_version',
         );
         previousVersion = currentVersion;
         nextVersion = currentVersion + 1;
-        existingRevocationEpoch = parseSafeIntColumn(
-          headRow.revocation_epoch,
-          'memory_head.revocation_epoch',
-        );
         existingCasVersion = parseSafeIntColumn(
           headRow.head_cas_version,
           'memory_head.head_cas_version',
@@ -1634,15 +1803,12 @@ export async function promoteMemory(
         );
       }
 
-      const revocRes = await tx.client.query<{ readonly id: string }>(
-        `SELECT id
-         FROM opc.memory_revocation
-         WHERE company_id = $1
-           AND (memory_id = $2 OR source_ref = $3)
-         LIMIT 1`,
-        [tx.companyId, targetMemoryId, latestRev.source_ref],
-      );
-      if (revocRes.rows[0] !== undefined) {
+      if (
+        await hasActiveRevocationInTx(tx.client, tx.companyId, {
+          memoryId: targetMemoryId,
+          sourceRef: latestRev.source_ref,
+        })
+      ) {
         throw new OpcError(
           'FORBIDDEN',
           'Cannot promote a revoked memory or memory derived from a revoked source',
@@ -1858,6 +2024,44 @@ export async function resolveMemoryConflict(
         { table: 'opc.memory_identity', id: winningMemoryId },
       ]),
     handler: async (tx) => {
+      const preConflictRes = await tx.client.query<{
+        readonly memory_id_a: string;
+        readonly memory_id_b: string;
+      }>(
+        `SELECT memory_id_a, memory_id_b
+         FROM opc.memory_conflict
+         WHERE company_id = $1 AND id = $2`,
+        [tx.companyId, targetConflictId],
+      );
+      const preConflict = preConflictRes.rows[0];
+      if (preConflict === undefined) {
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Memory conflict not found or access denied');
+      }
+
+      const pairMemIds = [
+        memoryId(preConflict.memory_id_a),
+        memoryId(preConflict.memory_id_b),
+      ].sort();
+      await tx.client.query(
+        `SELECT id
+         FROM opc.memory_identity
+         WHERE company_id = $1 AND id = ANY($2::uuid[])
+         ORDER BY id ASC
+         FOR UPDATE`,
+        [tx.companyId, pairMemIds],
+      );
+      const lockedHeadsRes = await tx.client.query<RawMemoryHeadRow>(
+        `SELECT company_id, memory_id, current_version, latest_status, revocation_epoch, stale, head_cas_version, updated_at
+         FROM opc.memory_head
+         WHERE company_id = $1 AND memory_id = ANY($2::uuid[])
+         ORDER BY memory_id ASC
+         FOR UPDATE`,
+        [tx.companyId, pairMemIds],
+      );
+      const lockedHeadById = new Map<string, RawMemoryHeadRow>(
+        lockedHeadsRes.rows.map((row) => [row.memory_id, row]),
+      );
+
       const conflictRes = await tx.client.query<RawMemoryConflictRow>(
         `SELECT company_id, id, scope_ref, fact_key, memory_id_a, memory_id_b, status,
                 winning_memory_id, resolution_note, resolved_by_principal_id, resolved_at, created_at
@@ -1894,6 +2098,35 @@ export async function resolveMemoryConflict(
         );
       }
 
+      if (winningMemoryId !== null) {
+        const winningHead = lockedHeadById.get(winningMemoryId);
+        if (winningHead === undefined) {
+          throw new OpcError('CONFLICT_CAS', 'Winning memory head not found', {
+            memoryId: winningMemoryId,
+          });
+        }
+        const winningRevocEpoch = parseSafeIntColumn(
+          winningHead.revocation_epoch,
+          'memory_head.revocation_epoch',
+        );
+        if (
+          winningRevocEpoch > 0 ||
+          (await hasActiveRevocationInTx(tx.client, tx.companyId, { memoryId: winningMemoryId }))
+        ) {
+          throw new OpcError('FORBIDDEN', 'Cannot resolve conflict in favor of a revoked memory', {
+            conflictId: targetConflictId,
+            winningMemoryId,
+          });
+        }
+        if (winningHead.latest_status === 'DELETED' || winningHead.latest_status === 'INVALIDATED') {
+          throw new OpcError(
+            'INVALID_STATE_TRANSITION',
+            `Winning memory ${winningMemoryId} cannot be ${winningHead.latest_status}`,
+            { conflictId: targetConflictId, winningMemoryId, status: winningHead.latest_status },
+          );
+        }
+      }
+
       let supersededMemory: MemoryRevisionView | null = null;
       let supersedesEdge: LineageEdgeView | null = null;
 
@@ -1904,14 +2137,7 @@ export async function resolveMemoryConflict(
             : conflictRow.memory_id_a,
         );
 
-        const losingHeadRes = await tx.client.query<RawMemoryHeadRow>(
-          `SELECT company_id, memory_id, current_version, latest_status, revocation_epoch, stale, head_cas_version, updated_at
-           FROM opc.memory_head
-           WHERE company_id = $1 AND memory_id = $2
-           FOR UPDATE`,
-          [tx.companyId, losingMemId],
-        );
-        const losingHead = losingHeadRes.rows[0];
+        const losingHead = lockedHeadById.get(losingMemId);
         if (losingHead === undefined) {
           throw new OpcError('CONFLICT_CAS', 'Losing memory head not found', {
             memoryId: losingMemId,
@@ -2478,17 +2704,35 @@ export async function revokeMemoryOrSource(
         }
       }
 
-      const sortedMemoryIds = [...memoryIdsToInvalidate].sort();
+      let overflowQuarantined = false;
+      let stalePromotedMemoryCount = 0;
+
+      const overflowPromotedMemIds = new Set<MemoryId>();
+      if (!impactComplete) {
+        overflowQuarantined = true;
+        const promotedIdsRes = await tx.client.query<{ readonly memory_id: string }>(
+          `SELECT memory_id
+           FROM opc.memory_head
+           WHERE company_id = $1 AND latest_status = 'PROMOTED'
+           ORDER BY memory_id ASC`,
+          [tx.companyId],
+        );
+        for (const row of promotedIdsRes.rows) {
+          overflowPromotedMemIds.add(memoryId(row.memory_id));
+        }
+      }
+
+      const allMemoryIdsToLock = [...new Set<MemoryId>([...memoryIdsToInvalidate, ...overflowPromotedMemIds])].sort();
       const invalidatedMemoryIds: MemoryId[] = [];
 
-      if (sortedMemoryIds.length > 0) {
+      if (allMemoryIdsToLock.length > 0) {
         await tx.client.query(
           `SELECT id
            FROM opc.memory_identity
            WHERE company_id = $1 AND id = ANY($2::uuid[])
            ORDER BY id ASC
            FOR UPDATE`,
-          [tx.companyId, sortedMemoryIds],
+          [tx.companyId, allMemoryIdsToLock],
         );
 
         const headsRes = await tx.client.query<RawMemoryHeadRow>(
@@ -2497,7 +2741,7 @@ export async function revokeMemoryOrSource(
            WHERE company_id = $1 AND memory_id = ANY($2::uuid[])
            ORDER BY memory_id ASC
            FOR UPDATE`,
-          [tx.companyId, sortedMemoryIds],
+          [tx.companyId, allMemoryIdsToLock],
         );
 
         for (const headRow of headsRes.rows) {
@@ -2516,29 +2760,44 @@ export async function revokeMemoryOrSource(
           );
           const nextEpoch = Math.max(currentEpoch, revocationEpoch);
 
-          if (headRow.latest_status !== 'INVALIDATED' && headRow.latest_status !== 'DELETED') {
-            assertMemoryStatusTransition(headRow.latest_status, 'INVALIDATED');
-            const nextVersion = currentVer + 1;
-            await cloneRevisionWithStatusInTx(tx.client, {
-              companyId: tx.companyId,
-              memoryId: memId,
-              sourceVersion: currentVer,
-              nextVersion,
-              status: 'INVALIDATED',
-              verificationId: null,
-              verifiedVersion: null,
-            });
-            await updateMemoryHeadCasInTx(tx.client, {
-              companyId: tx.companyId,
-              memoryId: memId,
-              expectedCasVersion: casVer,
-              nextVersion,
-              latestStatus: 'INVALIDATED',
-              stale: true,
-              revocationEpoch: nextEpoch,
-            });
-            invalidatedMemoryIds.push(memId);
-          } else {
+          if (memoryIdsToInvalidate.has(memId)) {
+            if (headRow.latest_status !== 'INVALIDATED' && headRow.latest_status !== 'DELETED') {
+              assertMemoryStatusTransition(headRow.latest_status, 'INVALIDATED');
+              const nextVersion = currentVer + 1;
+              await cloneRevisionWithStatusInTx(tx.client, {
+                companyId: tx.companyId,
+                memoryId: memId,
+                sourceVersion: currentVer,
+                nextVersion,
+                status: 'INVALIDATED',
+                verificationId: null,
+                verifiedVersion: null,
+              });
+              await updateMemoryHeadCasInTx(tx.client, {
+                companyId: tx.companyId,
+                memoryId: memId,
+                expectedCasVersion: casVer,
+                nextVersion,
+                latestStatus: 'INVALIDATED',
+                stale: true,
+                revocationEpoch: nextEpoch,
+              });
+              invalidatedMemoryIds.push(memId);
+            } else {
+              await updateMemoryHeadCasInTx(tx.client, {
+                companyId: tx.companyId,
+                memoryId: memId,
+                expectedCasVersion: casVer,
+                nextVersion: currentVer,
+                latestStatus: headRow.latest_status,
+                stale: true,
+                revocationEpoch: nextEpoch,
+              });
+              if (headRow.latest_status === 'INVALIDATED') {
+                invalidatedMemoryIds.push(memId);
+              }
+            }
+          } else if (overflowPromotedMemIds.has(memId) && headRow.latest_status === 'PROMOTED') {
             await updateMemoryHeadCasInTx(tx.client, {
               companyId: tx.companyId,
               memoryId: memId,
@@ -2548,22 +2807,79 @@ export async function revokeMemoryOrSource(
               stale: true,
               revocationEpoch: nextEpoch,
             });
-            if (headRow.latest_status === 'INVALIDATED') {
-              invalidatedMemoryIds.push(memId);
-            }
+            stalePromotedMemoryCount += 1;
           }
         }
+      }
+
+      if (!impactComplete) {
+        const overflowCapRes = await tx.client.query<{ readonly capability_id: string }>(
+          `SELECT ci.id AS capability_id
+           FROM opc.capability_identity ci
+           WHERE ci.company_id = $1
+             AND (
+               EXISTS (
+                 SELECT 1
+                 FROM opc.capability_version cv
+                 WHERE cv.company_id = ci.company_id
+                   AND cv.capability_id = ci.id
+                   AND cv.status NOT IN ('REJECTED', 'RETIRED', 'QUARANTINED')
+               )
+               OR EXISTS (
+                 SELECT 1
+                 FROM opc.capability_head ch
+                 WHERE ch.company_id = ci.company_id
+                   AND ch.capability_id = ci.id
+                   AND (ch.enabled = true OR ch.quarantined = false)
+               )
+             )
+           ORDER BY ci.id ASC`,
+          [tx.companyId],
+        );
+        for (const row of overflowCapRes.rows) {
+          capabilityIdsToQuarantine.add(capabilityId(row.capability_id));
+        }
+      }
+
+      const allTargetCapIds = [
+        ...new Set<CapabilityId>([
+          ...capabilityIdsToQuarantine,
+          ...capabilityVersionTargets.values(),
+        ]),
+      ].sort();
+
+      if (allTargetCapIds.length > 0) {
+        await tx.client.query(
+          `SELECT id
+           FROM opc.capability_identity
+           WHERE company_id = $1 AND id = ANY($2::uuid[])
+           ORDER BY id ASC
+           FOR UPDATE`,
+          [tx.companyId, allTargetCapIds],
+        );
+        await tx.client.query(
+          `SELECT capability_id
+           FROM opc.capability_head
+           WHERE company_id = $1 AND capability_id = ANY($2::uuid[])
+           ORDER BY capability_id ASC
+           FOR UPDATE`,
+          [tx.companyId, allTargetCapIds],
+        );
       }
 
       const quarantinedCapabilityIdsSet = new Set<CapabilityId>();
       const quarantinedCapabilityVersionIdsSet = new Set<string>();
 
       for (const capId of [...capabilityIdsToQuarantine].sort()) {
+        const capReason =
+          overflowQuarantined
+            ? `Fail-closed overflow / revocation quarantine (${targetRef}): ${reason}`
+            : `Revocation cascade (${targetRef}): ${reason}`;
         const res = await quarantineCapabilityVersionsAndHeadInTx(tx.client, {
           companyId: tx.companyId,
           capabilityId: capId,
           approverPrincipalId: tx.actor.principalId,
-          reason: `Revocation cascade (${targetRef}): ${reason}`,
+          reason: capReason,
         });
         if (res.quarantinedCapabilityId) {
           quarantinedCapabilityIdsSet.add(capId);
@@ -2592,50 +2908,6 @@ export async function revokeMemoryOrSource(
         for (const qVerId of res.quarantinedVersionIds) {
           quarantinedCapabilityVersionIdsSet.add(qVerId);
         }
-      }
-
-      let overflowQuarantined = false;
-      let stalePromotedMemoryCount = 0;
-
-      if (!impactComplete) {
-        overflowQuarantined = true;
-        const enabledHeadsRes = await tx.client.query<{ readonly capability_id: string }>(
-          `SELECT capability_id
-           FROM opc.capability_head
-           WHERE company_id = $1 AND enabled = true
-           ORDER BY capability_id ASC
-           FOR UPDATE`,
-          [tx.companyId],
-        );
-
-        for (const head of enabledHeadsRes.rows) {
-          const capId = capabilityId(head.capability_id);
-          const qRes = await quarantineCapabilityVersionsAndHeadInTx(tx.client, {
-            companyId: tx.companyId,
-            capabilityId: capId,
-            approverPrincipalId: tx.actor.principalId,
-            reason: `Fail-closed overflow quarantine on revocation (${targetRef}): ${reason}`,
-          });
-          if (qRes.quarantinedCapabilityId) {
-            quarantinedCapabilityIdsSet.add(capId);
-          }
-          for (const qVerId of qRes.quarantinedVersionIds) {
-            quarantinedCapabilityVersionIdsSet.add(qVerId);
-          }
-        }
-
-        const staleRes = await tx.client.query<{ readonly memory_id: string }>(
-          `UPDATE opc.memory_head
-           SET stale = true,
-               revocation_epoch = GREATEST(revocation_epoch, $2),
-               head_cas_version = head_cas_version + 1,
-               updated_at = clock_timestamp()
-           WHERE company_id = $1
-             AND latest_status = 'PROMOTED'
-           RETURNING memory_id`,
-          [tx.companyId, revocationEpoch],
-        );
-        stalePromotedMemoryCount = staleRes.rows.length;
       }
 
       const quarantinedCapabilityIds = [...quarantinedCapabilityIdsSet].sort();
@@ -2785,8 +3057,12 @@ export async function queryBiTemporalMemory(
       limit,
     },
     handler: async (tx) => {
-      const asKnownAt = asKnownAtInput ?? parseIsoTimestamp(tx.nowIso, 'asKnownAtIso');
-      const effectiveAt = effectiveAtInput ?? parseIsoTimestamp(tx.nowIso, 'effectiveAtIso');
+      const { asKnownAt, effectiveAt } = await resolveQueryBoundsInTx(
+        tx.client,
+        asKnownAtInput?.iso ?? null,
+        effectiveAtInput?.iso ?? null,
+      );
+      const isHistoricalQuery = asKnownAtInput !== null;
 
       const res = await tx.client.query<RawMemoryRevisionRow>(
         `WITH authorized_latest AS MATERIALIZED (
@@ -2806,10 +3082,26 @@ export async function queryBiTemporalMemory(
              AND mr.recorded_at <= $7::timestamptz
            ORDER BY mr.memory_id ASC, mr.version DESC
          )
-         SELECT *
+         SELECT latest.*
          FROM authorized_latest latest
+         JOIN opc.memory_head mh
+           ON mh.company_id = latest.company_id
+          AND mh.memory_id = latest.memory_id
          WHERE latest.status = 'PROMOTED'
            AND latest.epistemic_type <> 'Policy'
+           AND (
+             mh.stale = false
+             OR (
+               $12::boolean = true
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM opc.memory_revocation ov
+                 WHERE ov.company_id = $1
+                   AND ov.impact_complete = false
+                   AND ov.created_at <= $7::timestamptz
+               )
+             )
+           )
            AND latest.valid_from <= $8::timestamptz
            AND (latest.valid_until IS NULL OR $8::timestamptz < latest.valid_until)
            AND ($9::text IS NULL OR latest.rights_ref = $9)
@@ -2818,7 +3110,11 @@ export async function queryBiTemporalMemory(
              SELECT 1
              FROM opc.memory_revocation r
              WHERE r.company_id = $1
-               AND (r.memory_id = latest.memory_id OR r.source_ref = latest.source_ref)
+               AND (
+                 r.memory_id = latest.memory_id
+                 OR r.source_ref = latest.source_ref
+                 OR r.impacted_refs_json ? ('memory:' || latest.memory_id::text)
+               )
            )
          ORDER BY latest.memory_id ASC
          LIMIT $11`,
@@ -2834,6 +3130,7 @@ export async function queryBiTemporalMemory(
           rightsRef,
           kind,
           limit,
+          isHistoricalQuery,
         ],
       );
 
@@ -2841,10 +3138,13 @@ export async function queryBiTemporalMemory(
       const byMemoryId = new Map<MemoryId, MemoryRevisionView>(
         mapped.map((view) => [view.memoryId, view]),
       );
-      const checkedSnapshots = selectVisibleMemoryRevisions(mapped.map(toBiTemporalSnapshot), {
-        asKnownAtMs: asKnownAt.ms,
-        effectiveAtMs: effectiveAt.ms,
-      });
+      const checkedSnapshots = selectVisibleMemoryRevisions(
+        mapped.map((view) => toBiTemporalSnapshotForWindow(view, effectiveAt)),
+        {
+          asKnownAtMs: asKnownAt.ms,
+          effectiveAtMs: effectiveAt.ms,
+        },
+      );
       const memories = checkedSnapshots.map((snap) => byMemoryId.get(snap.memoryId)!);
 
       const openConflicts = includeOpenConflicts
@@ -2934,8 +3234,11 @@ export async function queryHybridRag(
       rrfK,
     },
     handler: async (tx) => {
-      const asKnownAt = asKnownAtInput ?? parseIsoTimestamp(tx.nowIso, 'asKnownAtIso');
-      const effectiveAt = effectiveAtInput ?? parseIsoTimestamp(tx.nowIso, 'effectiveAtIso');
+      const { asKnownAt, effectiveAt } = await resolveQueryBoundsInTx(
+        tx.client,
+        asKnownAtInput?.iso ?? null,
+        effectiveAtInput?.iso ?? null,
+      );
 
       interface RawHybridCandidateRow extends RawMemoryRevisionRow {
         readonly dense_rank_pos: string | number | null;
@@ -2965,10 +3268,14 @@ export async function queryHybridRag(
            ORDER BY mr.memory_id ASC, mr.version DESC
          ),
          visible_memories AS MATERIALIZED (
-           SELECT *
+           SELECT latest.*
            FROM authorized_latest latest
+           JOIN opc.memory_head mh
+             ON mh.company_id = latest.company_id
+            AND mh.memory_id = latest.memory_id
            WHERE latest.status = 'PROMOTED'
              AND latest.epistemic_type <> 'Policy'
+             AND mh.stale = false
              AND latest.valid_from <= $8::timestamptz
              AND (latest.valid_until IS NULL OR $8::timestamptz < latest.valid_until)
              AND ($9::text IS NULL OR latest.rights_ref = $9)
@@ -2977,7 +3284,11 @@ export async function queryHybridRag(
                SELECT 1
                FROM opc.memory_revocation r
                WHERE r.company_id = $1
-                 AND (r.memory_id = latest.memory_id OR r.source_ref = latest.source_ref)
+                 AND (
+                   r.memory_id = latest.memory_id
+                   OR r.source_ref = latest.source_ref
+                   OR r.impacted_refs_json ? ('memory:' || latest.memory_id::text)
+                 )
              )
          ),
          dense_candidates AS (
@@ -3087,7 +3398,7 @@ export async function queryHybridRag(
       // Cross-verify visibility with @opc/domain pure selector
       const visibleIds = new Set(
         selectVisibleMemoryRevisions(
-          [...candidateViews.values()].map(toBiTemporalSnapshot),
+          [...candidateViews.values()].map((view) => toBiTemporalSnapshotForWindow(view, effectiveAt)),
           { asKnownAtMs: asKnownAt.ms, effectiveAtMs: effectiveAt.ms },
         ).map((s) => s.memoryId),
       );

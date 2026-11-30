@@ -8,8 +8,10 @@ export const EMBEDDING_DIMENSIONS = 64 as const;
 export const DEFAULT_DETERMINISTIC_INDEX_VERSION = 'det-v1-64d' as const;
 
 const SAFE_LEXEME_PATTERN = /^[a-z0-9_\u4e00-\u9fff]+$/;
+const HAS_ALNUM_OR_CJK_PATTERN = /[a-z0-9\u4e00-\u9fff]/;
 const BILINGUAL_RUN_PATTERN = /[a-z0-9_]+|[\u4e00-\u9fff]+/g;
 const ASCII_TOKEN_START_PATTERN = /^[a-z0-9_]/;
+const MAX_TSQUERY_LEXEMES = 256;
 const ZERO_EPSILON = 1e-12;
 
 export interface DeterministicEmbeddingProviderOptions {
@@ -179,8 +181,11 @@ export function buildSafeTsQueryString(text: string): string | null {
 
   const uniqueLexemes = new Set<string>();
   for (const token of normalized.split(/\s+/)) {
-    if (SAFE_LEXEME_PATTERN.test(token)) {
+    if (SAFE_LEXEME_PATTERN.test(token) && HAS_ALNUM_OR_CJK_PATTERN.test(token)) {
       uniqueLexemes.add(token);
+      if (uniqueLexemes.size >= MAX_TSQUERY_LEXEMES) {
+        break;
+      }
     }
   }
 

@@ -77,7 +77,14 @@ describe('DeterministicEmbeddingProvider & Bilingual Lexical Normalization', () 
   it('builds safe PG tsquery strings without syntax errors on adversarial punctuation and returns null on empty text', () => {
     expect(buildSafeTsQueryString('')).toBeNull();
     expect(buildSafeTsQueryString('   \t\n  ')).toBeNull();
+    expect(buildSafeTsQueryString('___')).toBeNull();
+    expect(buildSafeTsQueryString('!!! --- ___')).toBeNull();
     expect(buildSafeTsQueryString('!@#$%^&*()+-=[]{}|;\':",./<>?，。！？（）【】')).toBeNull();
+
+    const manyWords = Array.from({ length: 300 }, (_, i) => `word${i}`).join(' ');
+    const capped = buildSafeTsQueryString(manyWords);
+    expect(capped).not.toBeNull();
+    expect(capped!.split('|')).toHaveLength(256);
 
     const adversarial = buildSafeTsQueryString(
       "'; DROP TABLE opc.memory_revision; -- & | ! (RISC-V) '新闻去重'",
