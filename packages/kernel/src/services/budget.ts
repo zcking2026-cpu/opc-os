@@ -535,7 +535,7 @@ async function sumAccountNetOverspend(
   return parseBigIntColumn(res.rows[0]?.total_overspend ?? 0, 'envelope.total_net_overspend');
 }
 
-async function delegateEnvelopeInTx(
+export async function delegateEnvelopeInTx(
   client: PoolClient,
   params: {
     readonly companyId: CompanyId;
