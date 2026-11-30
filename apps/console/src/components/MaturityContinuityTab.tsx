@@ -359,7 +359,7 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
   const resolvedRetroSnapshotId =
     retroSnapshotId.length > 0 && matchingSnapshots.some((s) => s.snapshotId === retroSnapshotId)
       ? retroSnapshotId
-      : (matchingSnapshots[0]?.snapshotId ?? snapshots[0]?.snapshotId ?? '');
+      : (matchingSnapshots[0]?.snapshotId ?? '');
 
   const resolvedDegPlanId =
     degPlanId.length > 0 && continuityPlans.some((p) => p.planId === degPlanId)
@@ -509,50 +509,68 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
     });
   };
 
-  const handleEvaluateRetirementClick = async (): Promise<void> => {
+  const validateRetirementInputs = (): {
+    readonly assetRef: string;
+    readonly assetKind: string;
+    readonly unknownDependenciesCount: number;
+  } | null => {
+    const assetRef = retAssetRef.trim();
+    if (assetRef.length === 0) {
+      onValidationError('Asset Ref is required for retirement readiness and execution.');
+      return null;
+    }
+    const assetKind = retAssetKind.trim();
+    if (assetKind.length === 0) {
+      onValidationError('Asset Kind is required for retirement readiness and execution.');
+      return null;
+    }
     const parsedUnknown = parseOptionalNonNegSafeIntInput(
       retUnknownDeps,
       'unknownDependenciesCount',
     );
     if (!parsedUnknown.ok) {
       onValidationError(parsedUnknown.message);
+      return null;
+    }
+    return { assetRef, assetKind, unknownDependenciesCount: parsedUnknown.value };
+  };
+
+  const handleEvaluateRetirementClick = async (): Promise<void> => {
+    const valid = validateRetirementInputs();
+    if (valid === null) {
       return;
     }
     await onEvaluateRetirement({
-      assetRef: retAssetRef.trim(),
-      assetKind: retAssetKind.trim(),
+      assetRef: valid.assetRef,
+      assetKind: valid.assetKind,
       criticality: retCriticality,
       explicitCriticalOverrideApproval: retOverride,
       criticalOverrideReason:
         retOverrideReason.trim().length > 0 ? retOverrideReason.trim() : null,
-      unknownDependenciesCount: parsedUnknown.value,
+      unknownDependenciesCount: valid.unknownDependenciesCount,
     });
   };
 
   const handleExecuteRetirementSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
+    const valid = validateRetirementInputs();
+    if (valid === null) {
+      return;
+    }
     if (retReason.trim().length === 0) {
       onValidationError('Retirement reason is required.');
       return;
     }
-    const parsedUnknown = parseOptionalNonNegSafeIntInput(
-      retUnknownDeps,
-      'unknownDependenciesCount',
-    );
-    if (!parsedUnknown.ok) {
-      onValidationError(parsedUnknown.message);
-      return;
-    }
     await onExecuteRetirement({
-      assetRef: retAssetRef.trim(),
-      assetKind: retAssetKind.trim(),
+      assetRef: valid.assetRef,
+      assetKind: valid.assetKind,
       criticality: retCriticality,
       replacementRef: retReplacementRef.trim().length > 0 ? retReplacementRef.trim() : null,
       reason: retReason.trim(),
       explicitCriticalOverrideApproval: retOverride,
       criticalOverrideReason:
         retOverrideReason.trim().length > 0 ? retOverrideReason.trim() : null,
-      unknownDependenciesCount: parsedUnknown.value,
+      unknownDependenciesCount: valid.unknownDependenciesCount,
     });
   };
 
@@ -938,7 +956,11 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
                             <span
                               key={dim}
                               className={`pill ${cognitiveStatusPill(status)}`}
-                              title={`${dim}: ${metric?.sampleCount ?? 0} samples, ${metric?.scoreBps ?? 0}bps`}
+                              title={`${dim}: ${metric?.sampleCount ?? 0} samples, ${
+                                metric?.scoreBps !== null && metric?.scoreBps !== undefined
+                                  ? `${metric.scoreBps}bps`
+                                  : '—'
+                              }`}
                             >
                               {dim}: {status === 'UNKNOWN' ? 'UNKNOWN (UNOBSERVED)' : status}
                             </span>

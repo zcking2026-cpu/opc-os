@@ -1230,7 +1230,7 @@ export function App() {
         tokenForRequest,
         item.approvalId,
         item.paramsHash,
-        'Approved via Founder Console v1.0',
+        'Approved via Founder Console v1.1',
       );
     });
   };
@@ -1409,8 +1409,9 @@ export function App() {
             company state, quota counters, budget ledger, pending approvals, tasks, organization
             tree, service directory, cross-org LCA routes, mailbox/handoffs, HR manifests, Memory
             &amp; Hybrid RAG, Capabilities &amp; Skills, Autonomous R&amp;D &amp; A/B/C Lab,
-            Business &amp; Five-State Revenue, Bounded Proactive Missions &amp; Attention Inbox, and
-            Offline Replay &amp; recovery_epoch DR Drills.
+            Business &amp; Five-State Revenue, Bounded Proactive Missions &amp; Attention Inbox,
+            Offline Replay &amp; recovery_epoch DR Drills, and Maturity &amp; Continuity (SLO Windows,
+            Tech Debt Retirement &amp; 5-Tier Degradation).
           </p>
         </section>
       ) : (
@@ -2125,7 +2126,7 @@ export function App() {
                     token,
                     id,
                     expectedStateVersion,
-                    'Revoked via Founder Console v1.0',
+                    'Revoked via Founder Console v1.1',
                   );
                 })
               }
@@ -2141,7 +2142,7 @@ export function App() {
                     agentPrincipalId,
                     targetLifecycle,
                     unknownDependencies,
-                    'Lifecycle action via Founder Console v1.0',
+                    'Lifecycle action via Founder Console v1.1',
                   );
                   if (activeTokenRef.current === token) {
                     retirementAbortRef.current?.abort();
@@ -2192,7 +2193,7 @@ export function App() {
                     token,
                     memId,
                     verdict,
-                    'Verified via Founder Console v1.0',
+                    'Verified via Founder Console v1.1',
                   );
                 })
               }
@@ -2208,7 +2209,7 @@ export function App() {
                     conflictId,
                     winningMemoryId,
                     true,
-                    'Resolved via Founder Console v1.0',
+                    'Resolved via Founder Console v1.1',
                   );
                 })
               }
@@ -2237,7 +2238,7 @@ export function App() {
                     capId,
                     capVersionId,
                     targetStatus,
-                    `Published ${targetStatus} via Founder Console v1.0`,
+                    `Published ${targetStatus} via Founder Console v1.1`,
                   );
                 })
               }

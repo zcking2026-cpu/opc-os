@@ -411,7 +411,7 @@ export function RoutesHandoffsTab(props: RoutesHandoffsTabProps) {
                           className="btn btn-sm btn-danger"
                           disabled={busyAction}
                           onClick={() =>
-                            void onRejectHandoff(hoff.handoffId, 'Rejected via Founder Console v1.0')
+                            void onRejectHandoff(hoff.handoffId, 'Rejected via Founder Console v1.1')
                           }
                         >
                           Reject

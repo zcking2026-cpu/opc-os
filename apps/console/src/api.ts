@@ -3014,6 +3014,11 @@ export type OperationWindowStatusDto = 'DRAFT' | 'ACTIVE' | 'CLOSED' | 'ABORTED'
 export type CognitiveHealthStatusDto = 'HEALTHY' | 'DEGRADED' | 'UNHEALTHY' | 'UNKNOWN';
 export type RetrospectiveVerdictDto = 'ACCEPTED' | 'REJECTED' | 'DEFERRED';
 
+export interface CognitiveThresholdConfigDto {
+  readonly healthyThresholdBps: number;
+  readonly degradedThresholdBps: number;
+}
+
 export interface OperationWindowObjectivesDto {
   readonly minRequiredSamples: number;
   readonly sloTargetSuccessBps: number;
@@ -3021,6 +3026,9 @@ export interface OperationWindowObjectivesDto {
   readonly maxP95Ms: number;
   readonly maxRpoMs: number;
   readonly maxRtoMs: number;
+  readonly cognitiveThresholds?: Readonly<
+    Partial<Record<CognitiveHealthDimensionDto, CognitiveThresholdConfigDto>>
+  >;
 }
 
 export interface OperationWindowDto {
@@ -3045,8 +3053,10 @@ export interface OperationWindowDto {
 export interface CognitiveHealthDimensionResultDto {
   readonly dimension: CognitiveHealthDimensionDto;
   readonly sampleCount: number;
-  readonly scoreBps: number;
+  readonly scoreBps: number | null;
   readonly status: CognitiveHealthStatusDto;
+  readonly healthyThresholdBps: number;
+  readonly degradedThresholdBps: number;
 }
 
 export interface SloSnapshotDto {
