@@ -10,3 +10,4 @@ export const ORG_PACKAGE_VERSION =
 
 export * from './org-tree.js';
 export * from './lca-router.js';
+export * from './mailbox-handoff.js';
