@@ -64,8 +64,31 @@ import type { PoolClient } from 'pg';
 
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
 const PG_INT4_MAX = 2_147_483_647;
+const MAX_SANITIZE_NODES = 10_000;
+
 const SECRET_KEY_PATTERN =
-  /(secret|token|password|passwd|api[_-]?key|private[_-]?key|credential|dsn|bearer|cookie|authorization|hmac|pem|passphrase|pgpass)/i;
+  /(secret|token|password|passwd|credential|dsn|bearer|cookie|auth|jwt|hmac|pem|passphrase|pgpass|connection[_-]?string|database[_-]?url|postgres[_-]?url|redis[_-]?url|mongo[_-]?uri)/i;
+const SECRET_PREFIXED_KEY_PATTERN =
+  /^key$|(?:api|private|access|secret|signing|encryption|master|session|ssh|auth|jwt|kms|tls|ssl)[_-]?key/i;
+const SECRET_ENV_PREFIX_PATTERN =
+  /(?:^|_)(?:ssh|aws|gcp|azure|openai|anthropic|gemini|oauth|session)_/i;
+const SECRET_SUFFIX_PATTERN = /(?:^|[_-])(?:proxy|cert)$/i;
+const SECRET_CAMEL_SUFFIX_PATTERN = /(?:Proxy|Cert)$/;
+const SECRET_CAMEL_SSH_PATTERN = /^ssh(?:[A-Z]|$)/;
+const SECRET_PG_ENV_PATTERN = /^PG[A-Z0-9_]*$/;
+
+const PEM_PRIVATE_KEY_BLOCK_PATTERN =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+const PEM_PRIVATE_KEY_LINE_PATTERN = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\r\n]*/g;
+const CREDENTIALED_URI_PATTERN =
+  /(?:postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?|https?|amqp):\/\/[^\s:@]+:[^\s@]+@[^\s]+/gi;
+const BEARER_TOKEN_PATTERN = /\bBearer\s+[A-Za-z0-9._~+/=-]{3,}/gi;
+const BASIC_TOKEN_PATTERN = /\bBasic\s+[A-Za-z0-9._~+/=-]{6,}/g;
+const KNOWN_TOKEN_PREFIX_PATTERN =
+  /\b(?:opc_tok_[a-zA-Z0-9_-]+|sk-[a-zA-Z0-9_-]{8,}|ghp_[a-zA-Z0-9]{10,}|AKIA[0-9A-Z]{16})\b/g;
+const INLINE_SECRET_ASSIGNMENT_PATTERN =
+  /\b(?:PGPASSWORD|PGPASS|OPENAI_API_KEY|ANTHROPIC_API_KEY|GEMINI_API_KEY|AWS_SECRET_ACCESS_KEY|AWS_ACCESS_KEY_ID|AWS_SESSION_TOKEN|DATABASE_URL|POSTGRES_URL|REDIS_URL|MONGO_URI|CONNECTION_STRING|API_KEY|SECRET_KEY|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|BEARER_TOKEN|CLIENT_SECRET|PASSWORD|PASSWD|PASSPHRASE|JWT_SECRET|HMAC_SECRET|MASTER_KEY|ENCRYPTION_KEY|SIGNING_KEY|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|FTP_PROXY)\s*=\s*[^\s,;]+/gi;
+
 const PROTOTYPE_KEY_SET: ReadonlySet<string> = new Set([
   '__proto__',
   'constructor',
@@ -212,6 +235,7 @@ export interface ExperimentVariantView {
 export interface ExperimentVariantDetailView extends ExperimentVariantView {
   readonly assignmentCount: number;
   readonly latestOutcomeCount: number;
+  readonly missingOutcomeCount: number;
   readonly passCount: number;
   readonly failCount: number;
   readonly unknownCount: number;
@@ -335,6 +359,7 @@ export interface ExperimentArmAuditDetail {
 
 export interface ExperimentReportResult {
   readonly experiment: ExperimentView;
+  readonly aborted: boolean;
   readonly variants: readonly ExperimentVariantView[];
   readonly assignmentCountPerArm: number;
   readonly totalAssignments: number;
@@ -525,13 +550,19 @@ function assertMicroUsdBigInt(value: unknown, field: string): MicroUsd {
   return nonNegativeMicroUsd(value);
 }
 
-function parseLimit(value: number | undefined, defaultLimit: number, maxLimit: number): number {
+function parseLimit(
+  value: number | undefined,
+  defaultLimit: number,
+  maxLimit: number,
+  field = 'limit',
+): number {
   if (value === undefined) {
     return defaultLimit;
   }
-  const valid = assertPositiveSafeInt(value, 'limit');
+  const valid = assertPositiveSafeInt(value, field);
   if (valid > maxLimit) {
-    throw new OpcError('VALIDATION_ERROR', `limit exceeds maximum (${maxLimit})`, {
+    throw new OpcError('VALIDATION_ERROR', `${field} exceeds maximum (${maxLimit})`, {
+      field,
       limit: valid,
       maxLimit,
     });
@@ -561,13 +592,49 @@ function isPgUniqueViolationOnConstraint(error: unknown, constraintName: string)
   );
 }
 
-function sanitizePayloadValue(value: unknown, depth: number): unknown {
+function isSecretKey(key: string): boolean {
+  return (
+    SECRET_KEY_PATTERN.test(key) ||
+    SECRET_PREFIXED_KEY_PATTERN.test(key) ||
+    SECRET_ENV_PREFIX_PATTERN.test(key) ||
+    SECRET_SUFFIX_PATTERN.test(key) ||
+    SECRET_CAMEL_SUFFIX_PATTERN.test(key) ||
+    SECRET_CAMEL_SSH_PATTERN.test(key) ||
+    SECRET_PG_ENV_PATTERN.test(key)
+  );
+}
+
+/**
+ * Deterministically redacts embedded secret literals (Bearer/Basic tokens, credentialed URIs,
+ * PEM private key blocks/headers, known token prefixes, and inline secret `KEY=value` assignments)
+ * with `'[REDACTED]'` so raw credentials are never persisted in summary text or payload strings.
+ */
+export function redactSecretLiterals(text: string): string {
+  return text
+    .replace(PEM_PRIVATE_KEY_BLOCK_PATTERN, '[REDACTED]')
+    .replace(PEM_PRIVATE_KEY_LINE_PATTERN, '[REDACTED]')
+    .replace(CREDENTIALED_URI_PATTERN, '[REDACTED]')
+    .replace(BEARER_TOKEN_PATTERN, '[REDACTED]')
+    .replace(BASIC_TOKEN_PATTERN, '[REDACTED]')
+    .replace(KNOWN_TOKEN_PREFIX_PATTERN, '[REDACTED]')
+    .replace(INLINE_SECRET_ASSIGNMENT_PATTERN, '[REDACTED]');
+}
+
+interface SanitizeContext {
+  readonly ancestors: WeakSet<object>;
+  visitedNodes: number;
+}
+
+function sanitizePayloadValue(value: unknown, depth: number, ctx: SanitizeContext): unknown {
   if (depth > MAX_CANONICAL_JSON_DEPTH) {
     throw new OpcError('VALIDATION_ERROR', 'Maximum sanitizedPayload recursion depth exceeded', {
       maxDepth: MAX_CANONICAL_JSON_DEPTH,
     });
   }
-  if (value === null || typeof value === 'boolean' || typeof value === 'string') {
+  if (typeof value === 'string') {
+    return redactSecretLiterals(value);
+  }
+  if (value === null || typeof value === 'boolean') {
     return value;
   }
   if (typeof value === 'number') {
@@ -576,42 +643,65 @@ function sanitizePayloadValue(value: unknown, depth: number): unknown {
     }
     return Object.is(value, -0) ? 0 : value;
   }
-  if (Array.isArray(value)) {
-    const out: unknown[] = [];
-    for (let i = 0; i < value.length; i += 1) {
-      if (!Object.hasOwn(value, i)) {
-        throw new OpcError('VALIDATION_ERROR', 'sanitizedPayload cannot contain sparse arrays');
-      }
-      const item = value[i];
-      if (item === undefined) {
-        throw new OpcError(
-          'VALIDATION_ERROR',
-          'sanitizedPayload arrays cannot contain undefined elements',
-        );
-      }
-      out.push(sanitizePayloadValue(item, depth + 1));
-    }
-    return out;
-  }
-  if (!isPlainRecord(value)) {
+  if (typeof value !== 'object') {
     throw new OpcError(
       'VALIDATION_ERROR',
       `Unsupported value type "${typeof value}" in sanitizedPayload`,
     );
   }
-  return sanitizePayloadObject(value, depth);
+
+  if (ctx.ancestors.has(value)) {
+    throw new OpcError('VALIDATION_ERROR', 'sanitizedPayload cannot contain cyclic references');
+  }
+  ctx.visitedNodes += 1;
+  if (ctx.visitedNodes > MAX_SANITIZE_NODES) {
+    throw new OpcError('VALIDATION_ERROR', 'sanitizedPayload exceeds maximum node count', {
+      maxNodes: MAX_SANITIZE_NODES,
+    });
+  }
+
+  ctx.ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      const out: unknown[] = [];
+      for (let i = 0; i < value.length; i += 1) {
+        if (!Object.hasOwn(value, i)) {
+          throw new OpcError('VALIDATION_ERROR', 'sanitizedPayload cannot contain sparse arrays');
+        }
+        const item = value[i];
+        if (item === undefined) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            'sanitizedPayload arrays cannot contain undefined elements',
+          );
+        }
+        out.push(sanitizePayloadValue(item, depth + 1, ctx));
+      }
+      return out;
+    }
+    if (!isPlainRecord(value)) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `Unsupported value type "${typeof value}" in sanitizedPayload`,
+      );
+    }
+    return sanitizePayloadObject(value, depth, ctx);
+  } finally {
+    ctx.ancestors.delete(value);
+  }
 }
 
 function sanitizePayloadObject(
   record: Record<string, unknown>,
   depth: number,
+  ctx: SanitizeContext,
 ): Record<string, unknown> {
   const sanitized: Record<string, unknown> = {};
   for (const key of Object.getOwnPropertyNames(record)) {
     if (!Object.prototype.propertyIsEnumerable.call(record, key)) {
       continue;
     }
-    if (PROTOTYPE_KEY_SET.has(key.toLowerCase()) || SECRET_KEY_PATTERN.test(key)) {
+    if (PROTOTYPE_KEY_SET.has(key.toLowerCase()) || isSecretKey(key)) {
       continue;
     }
     const child = record[key];
@@ -619,7 +709,7 @@ function sanitizePayloadObject(
       continue;
     }
     Object.defineProperty(sanitized, key, {
-      value: sanitizePayloadValue(child, depth + 1),
+      value: sanitizePayloadValue(child, depth + 1, ctx),
       enumerable: true,
       writable: true,
       configurable: true,
@@ -630,7 +720,8 @@ function sanitizePayloadObject(
 
 /**
  * Recursively strips secret-like keys and prototype pollution keys (`__proto__`, `constructor`,
- * `prototype`), ensuring raw secrets are never persisted in `opc.execution_experience`.
+ * `prototype`), redacts embedded secret literals in string values, and guards against cyclic or
+ * exponential DAG references so raw secrets are never persisted in `opc.execution_experience`.
  */
 function sanitizeExecutionPayload(payload: Record<string, unknown> | undefined): {
   readonly value: Record<string, unknown>;
@@ -642,7 +733,17 @@ function sanitizeExecutionPayload(payload: Record<string, unknown> | undefined):
   if (!isPlainRecord(payload)) {
     throw new OpcError('VALIDATION_ERROR', 'sanitizedPayload must be a plain object');
   }
-  const sanitized = sanitizePayloadObject(payload, 0);
+  const ctx: SanitizeContext = {
+    ancestors: new WeakSet<object>(),
+    visitedNodes: 1,
+  };
+  ctx.ancestors.add(payload);
+  let sanitized: Record<string, unknown>;
+  try {
+    sanitized = sanitizePayloadObject(payload, 0, ctx);
+  } finally {
+    ctx.ancestors.delete(payload);
+  }
   const json = serializeJsonObject(sanitized, 'sanitizedPayload');
   return { value: sanitized, json };
 }
@@ -728,6 +829,7 @@ async function isPrivilegedMemoryWriterInTx(
   client: PoolClient,
   targetCompanyId: CompanyId,
   actor: TrustedActorSnapshot,
+  nowIso: string,
 ): Promise<boolean> {
   if (actor.kind === 'agent') {
     return false;
@@ -738,10 +840,10 @@ async function isPrivilegedMemoryWriterInTx(
      WHERE gr.company_id = $1
        AND gr.principal_id = $2
        AND gr.revoked_at IS NULL
-       AND (gr.expires_at IS NULL OR gr.expires_at > clock_timestamp())
+       AND (gr.expires_at IS NULL OR gr.expires_at > $3::timestamptz)
        AND gr.permission IN ('capability.publish', 'memory.write_all')
      LIMIT 1`,
-    [targetCompanyId, actor.principalId],
+    [targetCompanyId, actor.principalId, nowIso],
   );
   return grantRes.rows.length > 0;
 }
@@ -751,6 +853,7 @@ function buildExecutionExperienceAclSql(
   companyParam = '$1',
   actorIdParam = '$2',
   actorOrgIdParam = '$3',
+  nowIsoParam = '$13',
 ): string {
   return `(
     ${alias}.created_by_principal_id = ${actorIdParam}
@@ -767,7 +870,7 @@ function buildExecutionExperienceAclSql(
       WHERE gr.company_id = ${companyParam}
         AND gr.principal_id = ${actorIdParam}
         AND gr.revoked_at IS NULL
-        AND (gr.expires_at IS NULL OR gr.expires_at > clock_timestamp())
+        AND (gr.expires_at IS NULL OR gr.expires_at > ${nowIsoParam}::timestamptz)
         AND gr.permission IN ('memory.read_all', 'audit.read_all')
     )
     OR EXISTS (
@@ -776,7 +879,7 @@ function buildExecutionExperienceAclSql(
       WHERE gr.company_id = ${companyParam}
         AND gr.principal_id = ${actorIdParam}
         AND gr.revoked_at IS NULL
-        AND (gr.expires_at IS NULL OR gr.expires_at > clock_timestamp())
+        AND (gr.expires_at IS NULL OR gr.expires_at > ${nowIsoParam}::timestamptz)
         AND gr.permission = 'memory.read'
         AND (gr.scope_ref IS NULL OR gr.scope_ref = ${alias}.scope_ref)
         AND (gr.purpose IS NULL OR gr.purpose = ${alias}.purpose)
@@ -987,7 +1090,8 @@ export async function recordExecutionExperience(
     OUTCOME_KIND_SET,
     'outcomeKind',
   );
-  const summaryText = assertNonEmptyText(input.summaryText, 'summaryText');
+  const rawSummaryText = assertNonEmptyText(input.summaryText, 'summaryText');
+  const summaryText = redactSecretLiterals(rawSummaryText);
   const sanitized = sanitizeExecutionPayload(input.sanitizedPayload);
   const validCost = assertMicroUsdBigInt(input.costMicroUsd, 'costMicroUsd');
   const validDurationMs = assertNonNegativePgInt32(input.durationMs, 'durationMs');
@@ -1005,6 +1109,7 @@ export async function recordExecutionExperience(
     idempotencyKey: input.idempotencyKey,
     payload: {
       action: 'record_execution_experience',
+      explicitOrgId: requestedOrgId !== undefined,
       orgId: requestedOrgId ?? null,
       taskId: requestedTaskId,
       capabilityId: requestedCapId,
@@ -1035,6 +1140,7 @@ export async function recordExecutionExperience(
           tx.client,
           tx.companyId,
           tx.actor,
+          tx.nowIso,
         );
         if (!privileged) {
           throw new OpcError(
@@ -1185,7 +1291,7 @@ export async function retrieveExecutionExperiences(
   const limit = parseLimit(input.limit, 10, 100);
   const candidateLimit =
     input.candidateLimit !== undefined
-      ? parseLimit(input.candidateLimit, Math.max(limit * 4, 40), 200)
+      ? parseLimit(input.candidateLimit, Math.max(limit * 4, 40), 200, 'candidateLimit')
       : Math.min(200, Math.max(limit * 4, 40));
   const rrfK =
     input.rrfK !== undefined ? assertPositiveSafeInt(input.rrfK, 'rrfK') : DEFAULT_RRF_K;
@@ -1260,7 +1366,7 @@ export async function retrieveExecutionExperiences(
             AND pv.capability_id = ee.capability_id
             AND pv.id = ee.capability_version_id
            WHERE ee.company_id = $1
-             AND ${buildExecutionExperienceAclSql('ee', '$1', '$2', '$3')}
+             AND ${buildExecutionExperienceAclSql('ee', '$1', '$2', '$3', '$13')}
              AND ($4::text IS NULL OR ee.scope_ref = $4)
              AND ($5::text IS NULL OR ee.purpose = $5)
              AND ($6::text IS NULL OR ee.rights_ref = $6)
@@ -1344,6 +1450,7 @@ export async function retrieveExecutionExperiences(
           indexVersion,
           candidateLimit,
           tsQueryString,
+          tx.nowIso,
         ],
       );
 
@@ -2218,6 +2325,13 @@ export async function evaluateExperimentReport(
         throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Experiment not found or access denied');
       }
       const expView = mapExperimentRow(expRow);
+      if (expView.status === 'DRAFT') {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          'Cannot evaluate experiment report while experiment is in DRAFT status',
+          { experimentId: targetExpId, status: expView.status },
+        );
+      }
 
       const variantsRes = await tx.client.query<RawExperimentVariantRow>(
         `SELECT ${EXPERIMENT_VARIANT_COLUMNS}
@@ -2399,20 +2513,32 @@ export async function evaluateExperimentReport(
         });
       }
 
-      const economics = evaluateAbcExperimentEconomics({
+      const rawEconomics = evaluateAbcExperimentEconomics({
         arms: armInputs,
         maxAllowedRegressionBps: expView.maxAllowedRegressionBps,
       });
 
+      const aborted = expView.status === 'ABORTED';
+      const comparisons: AbcVariantComparison[] = aborted
+        ? rawEconomics.comparisons.map((cmp) => ({
+            ...cmp,
+            promoteEligible: false,
+          }))
+        : [...rawEconomics.comparisons];
+      const economics: AbcEconomicsReport = aborted
+        ? { ...rawEconomics, comparisons }
+        : rawEconomics;
+
       const assignmentCountPerArm = assignRes.rows.length / variantsRes.rows.length;
       const result: ExperimentReportResult = {
         experiment: expView,
+        aborted,
         variants: variantViews,
         assignmentCountPerArm,
         totalAssignments: assignRes.rows.length,
         baseline: economics.baseline,
         arms: economics.arms,
-        comparisons: economics.comparisons,
+        comparisons,
         maxAllowedRegressionBps: economics.maxAllowedRegressionBps,
         economics,
         armDetails,
@@ -2592,10 +2718,12 @@ export async function getExperiment(
           fail: 0,
           unknown: 0,
         };
+        const assignmentCount = assignCountMap.get(row.id) ?? 0;
         return {
           ...mapExperimentVariantRow(row),
-          assignmentCount: assignCountMap.get(row.id) ?? 0,
+          assignmentCount,
           latestOutcomeCount: stats.total,
+          missingOutcomeCount: assignmentCount - stats.total,
           passCount: stats.pass,
           failCount: stats.fail,
           unknownCount: stats.unknown,

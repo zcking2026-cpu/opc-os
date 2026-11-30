@@ -393,12 +393,22 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
         JSON.stringify({
           datasetId: 'HOLDOUT_NEWS_BATCH_V1',
           dedupedCount: 6,
+          patternKey: 'news_dedup:org:eng',
+          page: 1,
+          pageSize: 20,
+          SSH_AUTH_SOCK: '/tmp/ssh-agent.sock',
+          HTTP_PROXY: 'http://proxy:8080',
+          PGUSER: 'postgres_admin',
+          authHeader: 'Bearer header-val',
+          masterKey: 'mk-top-secret',
           apiKey: 'sk-live-super-secret-value',
           bearerToken: 'tok-abc-999',
           nested: {
             dbPassword: 'pg-password-xyz',
             dsn: 'postgres://user:pass@host/db',
             safeMetric: 'exact-sha256-match',
+            diagnosticNote:
+              'Failed connecting to postgres://user:pass@db/opc with Bearer tok_123, opc_tok_deadbeef1234, and PGPASSWORD=secret',
             __proto__: { polluted: true },
             constructor: 'evilCtor',
             prototype: 'evilProto',
@@ -433,7 +443,8 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
         purpose: 'news_dedup',
         rightsRef: 'rights:internal',
         outcomeKind: 'SUCCESS',
-        summaryText: 'Deterministic news deduplication tool reduced token inference cost by 90%',
+        summaryText:
+          'Deterministic news deduplication tool reduced token inference cost by 90% (redacted check: postgres://user:pass@db/opc Bearer tok_123 opc_tok_deadbeef1234 PGPASSWORD=secret)',
         sanitizedPayload: rawPayloadWithSecrets,
         costMicroUsd: microUsd(1_500n),
         durationMs: 62,
@@ -442,12 +453,26 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
       expect(successRec.result.outcomeKind).toBe('SUCCESS');
       expect(successRec.result.advisoryOnly).toBe(true);
       expect(successRec.result.isFailureWarning).toBe(false);
+      expect(successRec.result.summaryText).not.toContain('postgres://user:pass@db/opc');
+      expect(successRec.result.summaryText).not.toContain('tok_123');
+      expect(successRec.result.summaryText).not.toContain('opc_tok_deadbeef1234');
+      expect(successRec.result.summaryText).not.toContain('PGPASSWORD=secret');
+      expect(successRec.result.summaryText).toContain('[REDACTED]');
+
       const persistedPayloadStr = JSON.stringify(successRec.result.sanitizedPayload);
       for (const secretSubstr of [
+        '/tmp/ssh-agent.sock',
+        'http://proxy:8080',
+        'postgres_admin',
+        'header-val',
+        'mk-top-secret',
         'sk-live-super-secret-value',
         'tok-abc-999',
         'pg-password-xyz',
         'postgres://user:pass',
+        'tok_123',
+        'opc_tok_deadbeef1234',
+        'PGPASSWORD=secret',
         'secret-value-in-array',
         'Bearer raw-jwt',
         'sid=secret',
@@ -465,9 +490,69 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
       expect(successRec.result.sanitizedPayload).toEqual({
         datasetId: 'HOLDOUT_NEWS_BATCH_V1',
         dedupedCount: 6,
-        nested: { safeMetric: 'exact-sha256-match' },
+        patternKey: 'news_dedup:org:eng',
+        page: 1,
+        pageSize: 20,
+        nested: {
+          safeMetric: 'exact-sha256-match',
+          diagnosticNote:
+            'Failed connecting to [REDACTED] with [REDACTED], [REDACTED], and [REDACTED]',
+        },
         steps: [{ step: 'normalize', ok: true }],
       });
+      expect(Object.hasOwn(successRec.result.sanitizedPayload['nested'] as object, '__proto__')).toBe(
+        false,
+      );
+
+      // Cyclic sanitizedPayload must fail closed with VALIDATION_ERROR
+      const cyclicPayload: Record<string, unknown> = { ok: true };
+      cyclicPayload['self'] = cyclicPayload;
+      await expectOpcErrorCode(
+        recordExecutionExperience(bus, embedderV1, {
+          companyId: seeded.companyId,
+          actorPrincipalId: engAgent.result.principalId,
+          idempotencyKey: 'erag-cyclic-payload',
+          scopeRef: 'org:eng',
+          purpose: 'news_dedup',
+          rightsRef: 'rights:internal',
+          outcomeKind: 'FAILURE',
+          summaryText: 'Cyclic payload test',
+          sanitizedPayload: cyclicPayload,
+          costMicroUsd: microUsd(10n),
+          durationMs: 5,
+        }),
+        'VALIDATION_ERROR',
+      );
+
+      // orgId: undefined vs orgId: null MUST produce distinct command digests (IDEMPOTENCY_CONFLICT)
+      await recordExecutionExperience(bus, embedderV1, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'erag-org-idem-split',
+        scopeRef: 'private:founder',
+        purpose: 'audit',
+        rightsRef: 'rights:internal',
+        outcomeKind: 'SUCCESS',
+        summaryText: 'Org undefined baseline experience',
+        costMicroUsd: microUsd(50n),
+        durationMs: 5,
+      });
+      await expectOpcErrorCode(
+        recordExecutionExperience(bus, embedderV1, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'erag-org-idem-split',
+          orgId: null,
+          scopeRef: 'private:founder',
+          purpose: 'audit',
+          rightsRef: 'rights:internal',
+          outcomeKind: 'SUCCESS',
+          summaryText: 'Org undefined baseline experience',
+          costMicroUsd: microUsd(50n),
+          durationMs: 5,
+        }),
+        'IDEMPOTENCY_CONFLICT',
+      );
       expect(Object.hasOwn(successRec.result.sanitizedPayload['nested'] as object, '__proto__')).toBe(
         false,
       );
@@ -573,6 +658,19 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
       expect(zhRetrieved.result.hits.map((h) => h.experienceId)).toContain(
         failureRec.result.experienceId,
       );
+
+      // Redacted secret literals must NOT be lexically searchable in FTS either
+      const secretSearch = await retrieveExecutionExperiences(bus, embedderV1, {
+        companyId: seeded.companyId,
+        actorPrincipalId: engPeer.result.principalId,
+        queryText: 'tok_123 opc_tok_deadbeef1234 PGPASSWORD',
+        scopeRef: 'org:eng',
+        purpose: 'news_dedup',
+      });
+      expect(secretSearch.result.hits.every((h) => h.lexicalRank === null)).toBe(true);
+      expect(successHit.summaryText).not.toContain('tok_123');
+      expect(successHit.summaryText).not.toContain('opc_tok_deadbeef1234');
+      expect(successHit.summaryText).not.toContain('PGPASSWORD=secret');
 
       // Mismatched embedding_index_version excluded from dense ranking (denseRank === null)
       const v2HitInV1 = retrievedEng.result.hits.find(
@@ -803,6 +901,16 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
         amortizationRuns: 10,
       });
       expect(exp.result.status).toBe('DRAFT');
+
+      // evaluateExperimentReport MUST reject DRAFT experiments with VALIDATION_ERROR
+      await expectOpcErrorCode(
+        evaluateExperimentReport(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: humanApprover.result.principalId,
+          experimentId: exp.result.experimentId,
+        }),
+        'VALIDATION_ERROR',
+      );
 
       // Cannot assign samples before BASELINE exists
       await expectOpcErrorCode(
@@ -1396,34 +1504,129 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
       expect(detail.result.variants).toHaveLength(5);
       expect(detail.result.totalAssignments).toBe(30);
       expect(detail.result.totalLatestOutcomes).toBe(30);
+      expect(detail.result.variants.every((v) => v.missingOutcomeCount === 0)).toBe(true);
 
-      // Abort a draft experiment and verify status filtering
-      const draftToAbort = await createExperiment(bus, {
+      // Post-freeze ABORTED experiment MUST force promoteEligible: false even when cheaper & 100% PASS
+      const expToAbort = await createExperiment(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: seeded.founderPrincipalId,
         idempotencyKey: 'abc-exp-abort-create',
-        name: 'Aborted Draft Experiment',
+        name: 'Post-Freeze Aborted Experiment',
         protocolHash: sha256Hex('abc-abort-proto'),
         datasetRef: 'HOLDOUT_NEWS_BATCH_V1',
         holdoutHash: HOLDOUT_NEWS_BATCH_V1.expectedContentSha256,
         rubricHash: sha256Hex('rubric-abort'),
       });
+      const abortBase = await registerExperimentVariant(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'abc-abort-var-a',
+        experimentId: expToAbort.result.experimentId,
+        armCode: 'A_BASE',
+        role: 'BASELINE',
+        namespaceKey: 'ns:abort:a',
+      });
+      const abortVar = await registerExperimentVariant(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'abc-abort-var-c',
+        experimentId: expToAbort.result.experimentId,
+        armCode: 'C_CHEAP',
+        role: 'VARIANT',
+        namespaceKey: 'ns:abort:c',
+      });
+      const abortAssigned = await assignExperimentSamples(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'abc-abort-assign',
+        experimentId: expToAbort.result.experimentId,
+        sampleKeys: ['news-001', 'news-002'],
+      });
+      const abortBaseAssigns = abortAssigned.result.assignments.filter(
+        (a) => a.variantId === abortBase.result.variantId,
+      );
+      const abortVarAssigns = abortAssigned.result.assignments.filter(
+        (a) => a.variantId === abortVar.result.variantId,
+      );
+      for (const [idx, a] of abortBaseAssigns.entries()) {
+        await recordExperimentOutcome(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: runnerAgent.result.principalId,
+          idempotencyKey: `abc-abort-out-a-${idx}`,
+          experimentId: expToAbort.result.experimentId,
+          variantId: abortBase.result.variantId,
+          assignmentId: a.assignmentId,
+          namespaceKey: 'ns:abort:a',
+          verdict: 'PASS',
+          directInferenceMicroUsd: microUsd(10_000n),
+          durationMs: 500,
+        });
+      }
+      // Record only 1 of 2 for C_CHEAP initially to test missingOutcomeCount on getExperiment, then record the 2nd
+      await recordExperimentOutcome(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: runnerAgent.result.principalId,
+        idempotencyKey: 'abc-abort-out-c-0',
+        experimentId: expToAbort.result.experimentId,
+        variantId: abortVar.result.variantId,
+        assignmentId: abortVarAssigns[0]!.assignmentId,
+        namespaceKey: 'ns:abort:c',
+        verdict: 'PASS',
+        toolSandboxMicroUsd: microUsd(100n),
+        durationMs: 20,
+      });
+      const detailMid = await getExperiment(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        experimentId: expToAbort.result.experimentId,
+      });
+      const midVarDetail = detailMid.result.variants.find(
+        (v) => v.variantId === abortVar.result.variantId,
+      )!;
+      expect(midVarDetail.assignmentCount).toBe(2);
+      expect(midVarDetail.latestOutcomeCount).toBe(1);
+      expect(midVarDetail.missingOutcomeCount).toBe(1);
+
+      await recordExperimentOutcome(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: runnerAgent.result.principalId,
+        idempotencyKey: 'abc-abort-out-c-1',
+        experimentId: expToAbort.result.experimentId,
+        variantId: abortVar.result.variantId,
+        assignmentId: abortVarAssigns[1]!.assignmentId,
+        namespaceKey: 'ns:abort:c',
+        verdict: 'PASS',
+        toolSandboxMicroUsd: microUsd(100n),
+        durationMs: 20,
+      });
       const aborted = await completeExperiment(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: seeded.founderPrincipalId,
         idempotencyKey: 'abc-exp-abort-exec',
-        experimentId: draftToAbort.result.experimentId,
+        experimentId: expToAbort.result.experimentId,
         targetStatus: 'ABORTED',
-        reason: 'Cancelled before sample freeze',
+        reason: 'Aborted post-freeze',
       });
       expect(aborted.result.status).toBe('ABORTED');
+
+      const abortedReport = await evaluateExperimentReport(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        experimentId: expToAbort.result.experimentId,
+      });
+      expect(abortedReport.result.aborted).toBe(true);
+      expect(abortedReport.result.comparisons[0]!.netSavingsMicroUsd).toBe(microUsd(19_800n));
+      expect(abortedReport.result.comparisons[0]!.nonInferiorityPassed).toBe(true);
+      expect(abortedReport.result.comparisons[0]!.promoteEligible).toBe(false);
+      expect(abortedReport.result.economics.comparisons[0]!.promoteEligible).toBe(false);
+
       const abortedList = await listExperiments(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: seeded.founderPrincipalId,
         status: 'ABORTED',
       });
       expect(abortedList.result.map((e) => e.experimentId)).toEqual([
-        draftToAbort.result.experimentId,
+        expToAbort.result.experimentId,
       ]);
 
       const otherCompany = await bootstrapCompany(pool, {
