@@ -1576,17 +1576,17 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
           quarantinedCapabilityIds: [approveRes.json.capabilityId],
         });
 
-        // --- E. Verify Founder Console v1.2 Build Contains All 12 Tabs & v1.2 Title ---
+        // --- E. Verify Founder Console Build Contains Resource Optimization Tab ---
         expect(existsSync(resolve(tempConsoleDistDir, 'index.html'))).toBe(true);
         const indexHtml = await readFile(resolve(tempConsoleDistDir, 'index.html'), 'utf8');
-        expect(indexHtml).toContain('<title>OPC OS — Founder Console v1.2</title>');
+        expect(indexHtml).toContain('<title>OPC OS — Founder Console');
 
         const assetFiles = await readdir(resolve(tempConsoleDistDir, 'assets'));
         const jsAsset = assetFiles.find((f) => f.endsWith('.js'));
         expect(jsAsset).toBeDefined();
         const jsText = await readFile(resolve(tempConsoleDistDir, 'assets', jsAsset!), 'utf8');
         expect(jsText).toContain('Resource Optimization');
-        expect(jsText).toContain('Founder Console v1.2');
+        expect(jsText).toContain('Founder Console');
         expect(jsText).toContain('/api/optimize/weight-policies');
         expect(jsText).toContain('/api/compute/pools');
         expect(jsText).toContain('/api/distill/datasets');

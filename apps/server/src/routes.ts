@@ -3,6 +3,10 @@ import { readFile, realpath, stat } from 'node:fs/promises';
 import { extname, isAbsolute, relative, resolve } from 'node:path';
 import { TASK_STATUSES, type TaskStatus } from '@opc/domain';
 import type {
+  StagingCiVerificationPort,
+  StagingPatchSandboxPort,
+} from '@opc/evolution';
+import type {
   EmbeddingProviderPort,
   LocalArtifactStore,
   ManagedMcpGateway,
@@ -64,6 +68,7 @@ import { registerMaturityRoutes } from './maturity-routes.js';
 import { registerOperationsRoutes } from './operations-routes.js';
 import { registerOptimizationRoutes } from './optimization-routes.js';
 import { registerOrgRoutes } from './org-routes.js';
+import { registerSelfRdRoutes } from './self-rd-routes.js';
 
 export type OverviewQuotaView = Omit<QuotaOverview, 'companyId'>;
 
@@ -102,6 +107,8 @@ export interface RegisterOpcRoutesOptions {
   readonly sandboxRunner?: SandboxRunnerPort;
   readonly codingRuntime?: SandboxedCodingRuntimeAdapter;
   readonly artifactStore?: LocalArtifactStore;
+  readonly stagingPatchRunner?: StagingPatchSandboxPort;
+  readonly stagingCiVerifier?: StagingCiVerificationPort;
 }
 
 const CREATE_TASK_STEP_SCHEMA = z.object({
@@ -309,6 +316,8 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
     sandboxRunner,
     codingRuntime,
     artifactStore,
+    stagingPatchRunner,
+    stagingCiVerifier,
   } = options;
   const activeStreamClosers = new Set<() => void>();
 
@@ -1099,6 +1108,17 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
 
   // Phase 6 M6 Resource Optimization, Heterogeneous Compute & Distillation Research endpoints
   registerOptimizationRoutes(app, { pool, bus });
+
+  // Phase 7 M7 Controlled Self-Diagnosis, Isolated Staging/CI & Canary Rollback endpoints
+  registerSelfRdRoutes(app, {
+    pool,
+    bus,
+    ...(sandboxRunner !== undefined ? { sandboxRunner } : {}),
+    ...(codingRuntime !== undefined ? { codingRuntime } : {}),
+    ...(artifactStore !== undefined ? { artifactStore } : {}),
+    ...(stagingPatchRunner !== undefined ? { stagingPatchRunner } : {}),
+    ...(stagingCiVerifier !== undefined ? { stagingCiVerifier } : {}),
+  });
 
   // Static SPA serving for built Founder Console bundle (when present)
   let realDistRoot: string | null = null;

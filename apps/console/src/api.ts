@@ -4542,3 +4542,370 @@ export async function revokeTrainingSourceApi(
     }),
   });
 }
+
+// --- Phase 7 M7: Controlled Self-R&D, Isolated Staging/CI & Canary Rollback DTOs ---
+
+export type DiagnosisSignalSourceDto =
+  | 'SLO_BURN'
+  | 'EXECUTION_FRICTION'
+  | 'REPLAY_DIVERGENCE'
+  | 'COMPLEXITY_COST';
+
+export type DiagnosisSeverityDto = 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
+
+export type SystemProposalStatusDto =
+  | 'DRAFT'
+  | 'REVIEW'
+  | 'EXPERIMENT'
+  | 'CANARY'
+  | 'ACTIVE'
+  | 'REJECTED'
+  | 'QUARANTINED'
+  | 'ROLLED_BACK';
+
+export type RdRuntimeStateDto =
+  | 'NOT_STARTED'
+  | 'DISPATCHED'
+  | 'COMPLETED'
+  | 'UNKNOWN'
+  | 'CANCEL_REQUESTED'
+  | 'FAILED';
+
+export type ReleaseDecisionKindDto = 'REJECT' | 'CANARY' | 'PROMOTE' | 'REVOKE';
+
+export type CanaryRolloutStatusDto =
+  | 'CANARY_ACTIVE'
+  | 'EXPANDING'
+  | 'PROMOTED'
+  | 'AUTO_ROLLED_BACK'
+  | 'HALTED_MIGRATION'
+  | 'QUARANTINED';
+
+export type CanaryGuardActionDto =
+  | 'CONTINUE'
+  | 'EXPAND'
+  | 'AUTO_ROLLBACK_QUARANTINE'
+  | 'HALT_INCOMPATIBLE_MIGRATION';
+
+export interface SelfDiagnosisFindingDto {
+  readonly findingId: string;
+  readonly companyId: string;
+  readonly signalKey: string;
+  readonly signalSource: DiagnosisSignalSourceDto;
+  readonly severity: DiagnosisSeverityDto;
+  readonly summary: string;
+  readonly evidenceRefs: readonly string[];
+  readonly reusableCapabilityChecked: boolean;
+  readonly reusableCapabilitySlugs: readonly string[];
+  readonly reuseExistingFirst: boolean;
+  readonly measuredCostMicroUsd: string;
+  readonly latencyP95Ms: number;
+  readonly occurrenceCount: number;
+  readonly findingDigest: string;
+  readonly recordedByPrincipalId: string;
+  readonly recordedAtIso: string;
+}
+
+export interface RejectedDiagnosisSignalDto {
+  readonly signalKey: string;
+  readonly source: DiagnosisSignalSourceDto;
+  readonly severity: DiagnosisSeverityDto;
+  readonly reasons: readonly string[];
+}
+
+export interface RunSelfDiagnosisScanResultDto {
+  readonly findings: readonly SelfDiagnosisFindingDto[];
+  readonly rejectedSignals: readonly RejectedDiagnosisSignalDto[];
+  readonly activeCapabilityCount: number;
+}
+
+export interface SystemRollbackPlanDto {
+  readonly previousReleaseRef: string;
+  readonly dataMigrationCompatible: boolean;
+  readonly reconcileNotes?: string;
+}
+
+export interface SystemChangeProposalDto {
+  readonly proposalId: string;
+  readonly companyId: string;
+  readonly findingId: string;
+  readonly title: string;
+  readonly baseRelease: string;
+  readonly baselineHash: string;
+  readonly candidateHash: string | null;
+  readonly diffDigest: string | null;
+  readonly scopeRef: string;
+  readonly mutexGroup: string | null;
+  readonly coupledSubsystems: readonly string[];
+  readonly riskLevel: DiagnosisSeverityDto;
+  readonly evidenceRefs: readonly string[];
+  readonly targetMetrics: Readonly<Record<string, unknown>>;
+  readonly dependencyClosureHash: string;
+  readonly lineageComplete: boolean;
+  readonly costCapMicroUsd: string;
+  readonly trafficCapBps: number;
+  readonly rollbackPlan: SystemRollbackPlanDto;
+  readonly rdClientRequestKey: string | null;
+  readonly rdRuntimeState: RdRuntimeStateDto;
+  readonly proposerPrincipalId: string;
+  readonly implementerPrincipalId: string;
+  readonly status: SystemProposalStatusDto;
+  readonly version: number;
+  readonly createdAtIso: string;
+  readonly updatedAtIso: string;
+}
+
+export interface BuildAttestationDto {
+  readonly attestationId: string;
+  readonly companyId: string;
+  readonly proposalId: string;
+  readonly baselineHash: string;
+  readonly candidateHash: string;
+  readonly scopeRef: string;
+  readonly sourceDigest: string;
+  readonly diffDigest: string;
+  readonly dependenciesLockDigest: string;
+  readonly sandboxImageDigest: string;
+  readonly networkMode: 'none';
+  readonly prodCredsPresent: false;
+  readonly firewallPassed: boolean;
+  readonly astBlastRadius: Readonly<Record<string, unknown>>;
+  readonly proposerPrincipalId: string;
+  readonly implementerPrincipalId: string;
+  readonly verifierPrincipalId: string;
+  readonly sampleSize: number;
+  readonly observedPasses: number;
+  readonly unknownCount: number;
+  readonly verdict: 'PASS' | 'FAIL' | 'UNKNOWN';
+  readonly rdCostMicroUsd: string;
+  readonly ciCostMicroUsd: string;
+  readonly attestationDigest: string;
+  readonly recordedAtIso: string;
+}
+
+export interface SystemReleaseDecisionDto {
+  readonly decisionId: string;
+  readonly companyId: string;
+  readonly proposalId: string;
+  readonly attestationId: string;
+  readonly baselineHash: string;
+  readonly candidateHash: string;
+  readonly scopeRef: string;
+  readonly decision: ReleaseDecisionKindDto;
+  readonly proposerPrincipalId: string;
+  readonly implementerPrincipalId: string;
+  readonly verifierPrincipalId: string;
+  readonly approverPrincipalId: string;
+  readonly rolloutPolicy: Readonly<Record<string, unknown>>;
+  readonly fullCostComparison: Readonly<Record<string, unknown>>;
+  readonly netSavingsMicroUsd: string;
+  readonly expiresAtIso: string;
+  readonly recordedAtIso: string;
+  readonly decisionDigest: string;
+}
+
+export interface CanaryRolloutStateDto {
+  readonly rolloutId: string;
+  readonly companyId: string;
+  readonly proposalId: string;
+  readonly releaseDecisionId: string;
+  readonly mutexGroup: string | null;
+  readonly currentTrafficBps: number;
+  readonly trafficCapBps: number;
+  readonly cumulativeCostMicroUsd: string;
+  readonly costCapMicroUsd: string;
+  readonly status: CanaryRolloutStatusDto;
+  readonly fencedWorkerEpoch: string;
+  readonly unresolvedExternalEffectsCount: number;
+  readonly historicalFactsPreserved: boolean;
+  readonly rollbackReason: string | null;
+  readonly version: number;
+  readonly createdAtIso: string;
+  readonly updatedAtIso: string;
+}
+
+export interface CanaryTelemetryObservationDto {
+  readonly observationId: string;
+  readonly companyId: string;
+  readonly rolloutId: string;
+  readonly observedTrafficBps: number;
+  readonly sampleSize: number;
+  readonly observedPasses: number;
+  readonly unknownCount: number;
+  readonly errorBudgetRemainingBps: number;
+  readonly sloBreached: boolean;
+  readonly securityAlert: boolean;
+  readonly qualityRegression: boolean;
+  readonly incompatibleDataMigration: boolean;
+  readonly incrementalCostMicroUsd: string;
+  readonly actionTaken: CanaryGuardActionDto;
+  readonly recordedByPrincipalId: string;
+  readonly recordedAtIso: string;
+}
+
+export interface RollbackExecutionLogDto {
+  readonly rollbackLogId: string;
+  readonly companyId: string;
+  readonly proposalId: string;
+  readonly rolloutId: string;
+  readonly previousReleaseRef: string;
+  readonly dataMigrationCompatible: boolean;
+  readonly fencedWorkerCount: number;
+  readonly fencedWorkerEpoch: string;
+  readonly reconcileRefs: readonly string[];
+  readonly historicalFactsPreserved: boolean;
+  readonly irreversibleEffectsReconciled: boolean;
+  readonly executedByPrincipalId: string;
+  readonly reason: string;
+  readonly recordedAtIso: string;
+}
+
+export interface ManualSystemRollbackResultDto {
+  readonly rollout: CanaryRolloutStateDto;
+  readonly proposal: SystemChangeProposalDto;
+  readonly rollbackLog: RollbackExecutionLogDto;
+  readonly haltedForIncompatibleMigration: boolean;
+}
+
+export async function runSelfDiagnosisScanApi(
+  token: string,
+  input: {
+    readonly lookbackHours?: number;
+    readonly sloErrorBudgetThresholdBps?: number;
+    readonly minRepetitionCount?: number;
+    readonly costAnomalyThresholdMicroUsd?: string;
+  },
+): Promise<RunSelfDiagnosisScanResultDto> {
+  return await requestJson<RunSelfDiagnosisScanResultDto>('/api/self-rd/diagnose', token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function fetchDiagnosisFindings(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly SelfDiagnosisFindingDto[]> {
+  const data = await requestJson<{ readonly findings: readonly SelfDiagnosisFindingDto[] }>(
+    '/api/self-rd/findings',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.findings;
+}
+
+export async function fetchSystemChangeProposals(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly SystemChangeProposalDto[]> {
+  const data = await requestJson<{ readonly proposals: readonly SystemChangeProposalDto[] }>(
+    '/api/self-rd/proposals',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.proposals;
+}
+
+export async function fetchBuildAttestations(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly BuildAttestationDto[]> {
+  const data = await requestJson<{ readonly attestations: readonly BuildAttestationDto[] }>(
+    '/api/self-rd/attestations',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.attestations;
+}
+
+export async function fetchReleaseDecisions(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly SystemReleaseDecisionDto[]> {
+  const data = await requestJson<{ readonly decisions: readonly SystemReleaseDecisionDto[] }>(
+    '/api/self-rd/decisions',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.decisions;
+}
+
+export async function fetchCanaryRollouts(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly CanaryRolloutStateDto[]> {
+  const data = await requestJson<{ readonly rollouts: readonly CanaryRolloutStateDto[] }>(
+    '/api/self-rd/rollouts',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.rollouts;
+}
+
+export async function fetchCanaryTelemetry(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly CanaryTelemetryObservationDto[]> {
+  const data = await requestJson<{
+    readonly observations: readonly CanaryTelemetryObservationDto[];
+  }>('/api/self-rd/telemetry', token, {
+    method: 'GET',
+    ...(signal !== undefined ? { signal } : {}),
+  });
+  return data.observations;
+}
+
+export async function fetchRollbackLogs(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly RollbackExecutionLogDto[]> {
+  const data = await requestJson<{ readonly rollbacks: readonly RollbackExecutionLogDto[] }>(
+    '/api/self-rd/rollbacks',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.rollbacks;
+}
+
+export async function executeManualSystemRollbackApi(
+  token: string,
+  rolloutId: string,
+  input: {
+    readonly reason: string;
+    readonly reconcileRefs?: readonly string[];
+    readonly markIrreversibleReconciled?: boolean;
+  },
+): Promise<ManualSystemRollbackResultDto> {
+  return await requestJson<ManualSystemRollbackResultDto>(
+    `/api/self-rd/rollouts/${encodeURIComponent(rolloutId)}/rollback`,
+    token,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        ...input,
+        idempotencyKey: newIdempotencyKey(),
+      }),
+    },
+  );
+}
