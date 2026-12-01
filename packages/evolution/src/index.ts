@@ -13,3 +13,4 @@ export * from './memory-rag.js';
 export * from './capability-registry.js';
 export * from './evolution-pipeline.js';
 export * from './execution-rag-and-experiments.js';
+export * from './routing-calibration.js';
