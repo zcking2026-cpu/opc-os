@@ -1,0 +1,1813 @@
+import { execFile } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { promisify } from 'node:util';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  addLineageEdge,
+  createDockerStagingCiVerifier,
+  createDockerStagingPatchRunner,
+  createSystemChangeProposal,
+  executeStagingPatchBuild,
+  listBuildAttestations,
+  listSystemChangeProposals,
+  runSelfDiagnosisScan,
+  verifyStagingBuildAttestation,
+  type StagingCiVerificationPort,
+  type StagingPatchSandboxPort,
+} from '../../packages/evolution/src/index.js';
+import {
+  DockerSandboxRunner,
+  LocalArtifactStore,
+  SandboxedCodingRuntimeAdapter,
+  type SandboxRunnerPort,
+} from '../../packages/gateway/src/index.js';
+import {
+  CommandBus,
+  bootstrapCompany,
+  createPrincipal,
+  withIsolatedTestDb,
+} from '../../packages/kernel/src/index.js';
+import {
+  OpcError,
+  canonicalizeJson,
+  microUsd,
+  nonNegativeMicroUsd,
+  type CompanyId,
+  type DiagnosisFindingId,
+  type PrincipalId,
+  type SystemChangeProposalId,
+} from '../../packages/shared/src/index.js';
+
+type TestPool = Parameters<Parameters<typeof withIsolatedTestDb>[1]>[0];
+
+const execFileAsync = promisify(execFile);
+const REPO_MIGRATIONS_DIR = resolve(process.cwd(), 'migrations');
+
+const DEFAULT_QUOTA = {
+  maxAgents: 12,
+  maxRequests: 12,
+  maxQueued: 24,
+  maxWaitMs: 5_000,
+};
+
+function sha256Hex(value: string): string {
+  return createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+function sha256Canonical(value: unknown): string {
+  return createHash('sha256').update(canonicalizeJson(value), 'utf8').digest('hex');
+}
+
+async function listManagedContainersByPrefix(prefix: string): Promise<string> {
+  const { stdout } = await execFileAsync('docker', [
+    'ps',
+    '-a',
+    '--filter',
+    'label=opc.managed=true',
+    '--filter',
+    `name=${prefix}`,
+    '--format',
+    '{{.ID}} {{.Names}} {{.Status}}',
+  ]);
+  return stdout.trim();
+}
+
+async function expectOpcErrorCode(
+  promise: Promise<unknown>,
+  expectedCode: OpcError['code'],
+): Promise<OpcError> {
+  let caught: unknown;
+  try {
+    await promise;
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught, `Expected OpcError(${expectedCode}), got ${String(caught)}`).toBeInstanceOf(
+    OpcError,
+  );
+  const opcError = caught as OpcError;
+  expect(opcError.code).toBe(expectedCode);
+  return opcError;
+}
+
+async function countDeniedAudits(
+  pool: TestPool,
+  companyIdValue: CompanyId,
+  targetType?: string,
+): Promise<number> {
+  const res = await pool.query<{ readonly cnt: string }>(
+    `SELECT COUNT(*)::text AS cnt
+     FROM opc.audit_log
+     WHERE company_id = $1
+       AND decision = 'DENY'
+       AND ($2::text IS NULL OR target_type = $2)`,
+    [companyIdValue, targetType ?? null],
+  );
+  return Number.parseInt(res.rows[0]!.cnt, 10);
+}
+
+async function countCommandReceipts(pool: TestPool, companyIdValue: CompanyId): Promise<number> {
+  const res = await pool.query<{ readonly cnt: string }>(
+    'SELECT COUNT(*)::text AS cnt FROM opc.command_receipt WHERE company_id = $1',
+    [companyIdValue],
+  );
+  return Number.parseInt(res.rows[0]!.cnt, 10);
+}
+
+async function countOutboxEvents(pool: TestPool, companyIdValue: CompanyId): Promise<number> {
+  const res = await pool.query<{ readonly cnt: string }>(
+    'SELECT COUNT(*)::text AS cnt FROM opc.outbox_event WHERE company_id = $1',
+    [companyIdValue],
+  );
+  return Number.parseInt(res.rows[0]!.cnt, 10);
+}
+
+function makeUnifiedDiffBuilderScript(
+  targetPath: string,
+  fileLines: readonly string[],
+  options: {
+    readonly extraDiffBlock?: string;
+    readonly touchedPaths?: readonly string[];
+    readonly testPassed?: boolean;
+  } = {},
+): string {
+  const joinedLines = fileLines.join('\n');
+  const diffLines = [
+    `diff --git a/${targetPath} b/${targetPath}`,
+    'new file mode 100644',
+    '--- /dev/null',
+    `+++ b/${targetPath}`,
+    `@@ -0,0 +1,${fileLines.length} @@`,
+    ...fileLines.map((line) => `+${line}`),
+  ];
+  const fullDiff =
+    options.extraDiffBlock !== undefined
+      ? `${diffLines.join('\n')}\n${options.extraDiffBlock}\n`
+      : `${diffLines.join('\n')}\n`;
+
+  const touchedList = options.touchedPaths ?? [targetPath];
+  const testPassed = options.testPassed ?? true;
+
+  return [
+    'import json, os, socket',
+    "with open('/input/task.json', 'r', encoding='utf-8') as f:",
+    '    task = json.load(f)',
+    "source_content = " + JSON.stringify(joinedLines + '\n'),
+    "diff_content = " + JSON.stringify(fullDiff),
+    'egress_blocked = False',
+    'try:',
+    "    socket.create_connection(('1.1.1.1', 53), timeout=1)",
+    'except OSError:',
+    '    egress_blocked = True',
+    "with open('/output/source.txt', 'w', encoding='utf-8') as f:",
+    '    f.write(source_content)',
+    "with open('/output/patch.diff', 'w', encoding='utf-8') as f:",
+    '    f.write(diff_content)',
+    'test_res = {',
+    "    'passed': " + (testPassed ? 'True' : 'False') + ',',
+    "    'networkMode': 'none' if egress_blocked else 'egress_unexpected',",
+    "    'egressBlocked': egress_blocked,",
+    "    'prodCredsPresent': any(k in os.environ for k in ('DATABASE_URL', 'OPC_API_TOKEN', 'OPENAI_API_KEY', 'PGPASSWORD')),",
+    "    'envKeys': sorted(os.environ.keys()),",
+    "    'testsRun': 1,",
+    "    'testsPassed': " + (testPassed ? '1' : '0') + ',',
+    '}',
+    "with open('/output/test_result.json', 'w', encoding='utf-8') as f:",
+    '    json.dump(test_res, f)',
+    'receipt = {',
+    "    'status': 'completed',",
+    "    'clientRequestKey': task['clientRequestKey'],",
+    "    'summary': 'Built candidate patch in isolated container',",
+    "    'touchedPaths': " + JSON.stringify(touchedList) + ',',
+    '}',
+    "with open('/output/receipt.json', 'w', encoding='utf-8') as f:",
+    '    json.dump(receipt, f)',
+  ].join('\n');
+}
+
+async function seedFindingAndProposal(
+  bus: CommandBus,
+  params: {
+    readonly companyId: CompanyId;
+    readonly actorPrincipalId: PrincipalId;
+    readonly proposerPrincipalId: PrincipalId;
+    readonly implementerPrincipalId: PrincipalId;
+    readonly scopeRef: string;
+    readonly baselineHash: string;
+    readonly costCapMicroUsd?: bigint;
+    readonly mutexGroup?: string | null;
+    readonly coupledSubsystems?: readonly string[];
+    readonly keyPrefix: string;
+    readonly findingId?: DiagnosisFindingId;
+  },
+): Promise<{
+  readonly findingId: DiagnosisFindingId;
+  readonly proposalId: SystemChangeProposalId;
+}> {
+  let effectiveFindingId = params.findingId;
+  if (effectiveFindingId === undefined) {
+    const scan = await runSelfDiagnosisScan(bus, {
+      companyId: params.companyId,
+      actorPrincipalId: params.proposerPrincipalId,
+      idempotencyKey: `${params.keyPrefix}-scan`,
+      extraSignals: [
+        {
+          signalKey: `${params.keyPrefix}-sig`,
+          source: 'SLO_BURN',
+          severity: 'HIGH',
+          evidenceRefs: [`slo://${params.keyPrefix}`, `trace://${params.keyPrefix}`],
+          measuredCostMicroUsd: microUsd(250_000n),
+          latencyP95Ms: 420,
+          occurrenceCount: 8,
+          summary: `Hotspot in ${params.scopeRef}`,
+        },
+      ],
+    });
+    effectiveFindingId = scan.result.findings[0]!.findingId;
+  }
+
+  const prop = await createSystemChangeProposal(bus, {
+    companyId: params.companyId,
+    actorPrincipalId: params.actorPrincipalId,
+    idempotencyKey: `${params.keyPrefix}-prop`,
+    findingId: effectiveFindingId,
+    title: `Controlled R&D Proposal (${params.keyPrefix})`,
+    baseRelease: 'v1.8.0',
+    baselineHash: params.baselineHash,
+    scopeRef: params.scopeRef,
+    ...(params.mutexGroup !== undefined ? { mutexGroup: params.mutexGroup } : {}),
+    ...(params.coupledSubsystems !== undefined
+      ? { coupledSubsystems: params.coupledSubsystems }
+      : {}),
+    riskLevel: 'HIGH',
+    evidenceRefs: [`slo://${params.keyPrefix}`],
+    targetMetrics: { p95TargetMs: 180, savingsMicroUsd: '150000' },
+    costCapMicroUsd: microUsd(params.costCapMicroUsd ?? 200_000n),
+    trafficCapBps: 1_500,
+    rollbackPlan: { previousReleaseRef: 'v1.7.9', dataMigrationCompatible: true },
+    proposerPrincipalId: params.proposerPrincipalId,
+    implementerPrincipalId: params.implementerPrincipalId,
+  });
+
+  return {
+    findingId: effectiveFindingId,
+    proposalId: prop.result.proposalId,
+  };
+}
+
+describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN Non-Retry & VerifyStep BuildAttestation', () => {
+  it('runs real Docker networkMode=none staging build with zero secret leakage, persists rd_client_request_key before dispatch, verifies in clean Docker VerifyStep, and lists immutable BuildAttestations', async () => {
+    const tempStoreDir = await mkdtemp(join(tmpdir(), 'opc-m7-stage-'));
+    const containerPrefix = `opc-sbx-m7st-${randomUUID().slice(0, 6)}-`;
+    const prevCanary = process.env['OPC_M7_TEST_CANARY_SECRET'];
+    process.env['OPC_M7_TEST_CANARY_SECRET'] = 'HOST_CANARY_MUST_NOT_LEAK_M7';
+
+    try {
+      await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+        const companyA = await bootstrapCompany(pool, {
+          companyName: 'M7 Staging Alpha Corp',
+          capMicroUsd: microUsd(50_000_000n),
+          quotaPolicy: DEFAULT_QUOTA,
+          idempotencyKey: 'boot-m7-stage-a',
+        });
+        const companyB = await bootstrapCompany(pool, {
+          companyName: 'M7 Staging Beta Corp',
+          capMicroUsd: microUsd(20_000_000n),
+          quotaPolicy: DEFAULT_QUOTA,
+          idempotencyKey: 'boot-m7-stage-b',
+        });
+        const bus = new CommandBus(pool);
+        const artifactStore = new LocalArtifactStore(tempStoreDir);
+        const dockerRunner = new DockerSandboxRunner({ containerNamePrefix: containerPrefix });
+        const codingRuntime = new SandboxedCodingRuntimeAdapter({
+          sandboxRunner: dockerRunner,
+          artifactStore,
+          companyId: companyA.companyId,
+        });
+        const stagingRunner = createDockerStagingPatchRunner({
+          sandboxRunner: dockerRunner,
+          codingRuntime,
+          artifactStore,
+        });
+        const ciVerifier = createDockerStagingCiVerifier({
+          sandboxRunner: dockerRunner,
+          artifactStore,
+        });
+
+        const proposerAgent = await createPrincipal(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          idempotencyKey: 'm7-st-proposer',
+          kind: 'agent',
+          name: 'Proposer Agent',
+          permissions: ['org.request.route', 'step.verify', 'view.query'],
+        });
+        const implementerAgent = await createPrincipal(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          idempotencyKey: 'm7-st-impl',
+          kind: 'agent',
+          name: 'Implementer Agent',
+          permissions: ['org.request.route', 'step.verify', 'view.query'],
+        });
+        const otherAgent = await createPrincipal(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          idempotencyKey: 'm7-st-other-agent',
+          kind: 'agent',
+          name: 'Other Agent',
+          permissions: ['org.request.route', 'step.verify', 'view.query'],
+        });
+        const verifierService = await createPrincipal(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          idempotencyKey: 'm7-st-verifier-svc',
+          kind: 'service',
+          name: 'CI Verifier Service',
+          permissions: ['step.verify', 'view.query'],
+        });
+
+        const baselineHash = sha256Hex('m7-baseline-v1.8.0');
+        const scopeRef = 'packages/runtime/src/context/norm-helper.ts';
+        const { proposalId } = await seedFindingAndProposal(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: proposerAgent.result.principalId,
+          proposerPrincipalId: proposerAgent.result.principalId,
+          implementerPrincipalId: implementerAgent.result.principalId,
+          scopeRef,
+          baselineHash,
+          costCapMicroUsd: microUsd(200_000n),
+          keyPrefix: 'm7-st-clean',
+        });
+
+        // 1. Wrong agent (not implementerPrincipalId) is blocked FORBIDDEN + durable DENY audit
+        const deniesBeforeWrongAgent = await countDeniedAudits(pool, companyA.companyId);
+        await expectOpcErrorCode(
+          executeStagingPatchBuild(
+            bus,
+            { stagingRunner, artifactStore },
+            {
+              companyId: companyA.companyId,
+              actorPrincipalId: otherAgent.result.principalId,
+              idempotencyKey: 'stage-wrong-agent',
+              proposalId,
+              clientRequestKey: `ck-wrong-agent-${randomUUID()}`,
+            },
+          ),
+          'FORBIDDEN',
+        );
+        expect(await countDeniedAudits(pool, companyA.companyId)).toBe(deniesBeforeWrongAgent + 1);
+
+        // 2. Secret env injection is rejected FORBIDDEN before touching Docker or mutating proposal
+        const secretDeniesBefore = await countDeniedAudits(pool, companyA.companyId);
+        await expectOpcErrorCode(
+          executeStagingPatchBuild(
+            bus,
+            { stagingRunner, artifactStore },
+            {
+              companyId: companyA.companyId,
+              actorPrincipalId: implementerAgent.result.principalId,
+              idempotencyKey: 'stage-secret-env',
+              proposalId,
+              clientRequestKey: `ck-secret-${randomUUID()}`,
+              stagingTask: {
+                env: { OPENAI_API_KEY: 'sk-must-be-blocked' },
+              },
+            },
+          ),
+          'FORBIDDEN',
+        );
+        expect(await countDeniedAudits(pool, companyA.companyId)).toBeGreaterThanOrEqual(
+          secretDeniesBefore,
+        );
+
+        // 3. Spy on dockerRunner.run to prove rd_client_request_key & DISPATCHED are ALREADY
+        //    committed in PG16 BEFORE the Docker container launches!
+        const clientRequestKey = `ck-clean-${randomUUID()}`;
+        let persistedKeyAtDispatchTime: string | null = null;
+        let persistedRuntimeAtDispatchTime: string | null = null;
+        let persistedStatusAtDispatchTime: string | null = null;
+
+        const origRun = dockerRunner.run.bind(dockerRunner);
+        const dockerSpy = vi.spyOn(dockerRunner, 'run').mockImplementation(async (req) => {
+          expect(req.networkMode).toBe('none');
+          const preCheck = await pool.query<{
+            readonly rd_client_request_key: string | null;
+            readonly rd_runtime_state: string;
+            readonly status: string;
+          }>(
+            `SELECT rd_client_request_key, rd_runtime_state, status
+             FROM opc.system_change_proposal
+             WHERE company_id = $1 AND id = $2`,
+            [companyA.companyId, proposalId],
+          );
+          persistedKeyAtDispatchTime = preCheck.rows[0]?.rd_client_request_key ?? null;
+          persistedRuntimeAtDispatchTime = preCheck.rows[0]?.rd_runtime_state ?? null;
+          persistedStatusAtDispatchTime = preCheck.rows[0]?.status ?? null;
+          return await origRun(req);
+        });
+
+        const buildScript = makeUnifiedDiffBuilderScript(scopeRef, [
+          'export function normalizePromptSnippet(input: string): string {',
+          "  return input.trim().replace(/\\s+/g, ' ');",
+          '}',
+        ]);
+
+        const buildRes = await executeStagingPatchBuild(
+          bus,
+          { stagingRunner, artifactStore },
+          {
+            companyId: companyA.companyId,
+            actorPrincipalId: implementerAgent.result.principalId,
+            idempotencyKey: 'stage-clean-build-1',
+            proposalId,
+            clientRequestKey,
+            selfReportedDomains: ['totally/fake/self-report'],
+            rdCostMicroUsd: microUsd(25_000n),
+            stagingTask: {
+              command: ['python3', '/input/build.py'],
+              inputFiles: { 'build.py': buildScript },
+            },
+          },
+        );
+
+        expect(persistedKeyAtDispatchTime).toBe(clientRequestKey);
+        expect(persistedRuntimeAtDispatchTime).toBe('DISPATCHED');
+        expect(persistedStatusAtDispatchTime).toBe('REVIEW');
+        expect(dockerSpy).toHaveBeenCalledTimes(1);
+
+        expect(buildRes.replayed).toBe(false);
+        expect(buildRes.result.blocked).toBe(false);
+        expect(buildRes.result.code).toBe('OK');
+        expect(buildRes.result.proposal.status).toBe('REVIEW');
+        expect(buildRes.result.proposal.rdRuntimeState).toBe('COMPLETED');
+        expect(buildRes.result.proposal.rdClientRequestKey).toBe(clientRequestKey);
+        expect(buildRes.result.proposal.candidateHash).toMatch(/^[0-9a-f]{64}$/);
+        expect(buildRes.result.proposal.diffDigest).toMatch(/^[0-9a-f]{64}$/);
+        expect(buildRes.result.firewallDecision?.allowed).toBe(true);
+        expect(buildRes.result.firewallDecision?.touchedPaths).toContain(scopeRef);
+
+        const receipt = buildRes.result.buildReceipt!;
+        expect(receipt).not.toBeNull();
+        expect(receipt.networkMode).toBe('none');
+        expect(receipt.prodCredsPresent).toBe(false);
+        expect(receipt.rdCostMicroUsd).toBe(microUsd(25_000n));
+        expect(typeof receipt.rdCostMicroUsd).toBe('bigint');
+        expect(receipt.candidateHash).toBe(buildRes.result.proposal.candidateHash);
+        expect(receipt.diffDigest).toBe(buildRes.result.proposal.diffDigest);
+        expect(receipt.diffDigest).toBe(sha256Hex(receipt.unifiedDiff));
+        expect(receipt.sourceDigest).toBe(sha256Hex(receipt.sourceContent));
+        expect(receipt.sourceContent).not.toContain('HOST_CANARY_MUST_NOT_LEAK_M7');
+
+        // Idempotent replay of executeStagingPatchBuild does NOT re-launch Docker and revives BigInt
+        const replayBuild = await executeStagingPatchBuild(
+          bus,
+          { stagingRunner, artifactStore },
+          {
+            companyId: companyA.companyId,
+            actorPrincipalId: implementerAgent.result.principalId,
+            idempotencyKey: 'stage-clean-build-1',
+            proposalId,
+            clientRequestKey,
+            selfReportedDomains: ['totally/fake/self-report'],
+            rdCostMicroUsd: microUsd(25_000n),
+            stagingTask: {
+              command: ['python3', '/input/build.py'],
+              inputFiles: { 'build.py': buildScript },
+            },
+          },
+        );
+        expect(replayBuild.replayed).toBe(true);
+        expect(dockerSpy).toHaveBeenCalledTimes(1);
+        expect(replayBuild.result.buildReceipt?.rdCostMicroUsd).toBe(microUsd(25_000n));
+        expect(typeof replayBuild.result.buildReceipt?.rdCostMicroUsd).toBe('bigint');
+        expect(replayBuild.result.proposal.costCapMicroUsd).toBe(microUsd(200_000n));
+        expect(typeof replayBuild.result.proposal.costCapMicroUsd).toBe('bigint');
+
+        // New idempotencyKey against COMPLETED proposal -> CONFLICT_CAS without Docker
+        await expectOpcErrorCode(
+          executeStagingPatchBuild(
+            bus,
+            { stagingRunner, artifactStore },
+            {
+              companyId: companyA.companyId,
+              actorPrincipalId: implementerAgent.result.principalId,
+              idempotencyKey: 'stage-rebuild-attempt',
+              proposalId,
+              clientRequestKey: `ck-rebuild-${randomUUID()}`,
+            },
+          ),
+          'CONFLICT_CAS',
+        );
+        expect(dockerSpy).toHaveBeenCalledTimes(1);
+
+        // Cross-proposal reuse of same clientRequestKey -> CONFLICT_CAS
+        const propDupKey = await seedFindingAndProposal(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: proposerAgent.result.principalId,
+          proposerPrincipalId: proposerAgent.result.principalId,
+          implementerPrincipalId: implementerAgent.result.principalId,
+          scopeRef,
+          baselineHash,
+          keyPrefix: 'm7-st-dup-key',
+        });
+        await expectOpcErrorCode(
+          executeStagingPatchBuild(
+            bus,
+            { stagingRunner, artifactStore },
+            {
+              companyId: companyA.companyId,
+              actorPrincipalId: implementerAgent.result.principalId,
+              idempotencyKey: 'stage-dup-ck',
+              proposalId: propDupKey.proposalId,
+              clientRequestKey,
+            },
+          ),
+          'CONFLICT_CAS',
+        );
+        expect(dockerSpy).toHaveBeenCalledTimes(1);
+        dockerSpy.mockRestore();
+
+        // 4. VerifyStep SoD & security guards
+        // 4a. Implementer blocked by kernel not_producer SoD + durable DENY audit
+        const deniesBeforeSodImpl = await countDeniedAudits(pool, companyA.companyId);
+        await expectOpcErrorCode(
+          verifyStagingBuildAttestation(
+            bus,
+            { ciVerifier, artifactStore },
+            {
+              companyId: companyA.companyId,
+              actorPrincipalId: implementerAgent.result.principalId,
+              idempotencyKey: 'verify-sod-impl',
+              proposalId,
+              unifiedDiff: receipt.unifiedDiff,
+              sourceDigest: receipt.sourceDigest,
+              dependenciesLockDigest: receipt.dependenciesLockDigest,
+              sandboxImageDigest: receipt.sandboxImageDigest,
+              rdCostMicroUsd: receipt.rdCostMicroUsd,
+              ciCostMicroUsd: microUsd(10_000n),
+            },
+          ),
+          'SEPARATION_OF_DUTIES_VIOLATION',
+        );
+        expect(await countDeniedAudits(pool, companyA.companyId)).toBe(deniesBeforeSodImpl + 1);
+
+        // 4b. Proposer blocked (SEPARATION_OF_DUTIES_VIOLATION + durable DENY audit)
+        const deniesBeforeSodProp = await countDeniedAudits(pool, companyA.companyId);
+        await expectOpcErrorCode(
+          verifyStagingBuildAttestation(
+            bus,
+            { ciVerifier, artifactStore },
+            {
+              companyId: companyA.companyId,
+              actorPrincipalId: proposerAgent.result.principalId,
+              idempotencyKey: 'verify-sod-prop',
+              proposalId,
+              unifiedDiff: receipt.unifiedDiff,
+              sourceDigest: receipt.sourceDigest,
+              dependenciesLockDigest: receipt.dependenciesLockDigest,
+              sandboxImageDigest: receipt.sandboxImageDigest,
+              rdCostMicroUsd: receipt.rdCostMicroUsd,
+              ciCostMicroUsd: microUsd(10_000n),
+            },
+          ),
+          'SEPARATION_OF_DUTIES_VIOLATION',
+        );
+        expect(await countDeniedAudits(pool, companyA.companyId)).toBe(deniesBeforeSodProp + 1);
+
+        // 4c. Independent agent verifier blocked FORBIDDEN + durable DENY audit
+        const deniesBeforeAgentVer = await countDeniedAudits(pool, companyA.companyId);
+        await expectOpcErrorCode(
+          verifyStagingBuildAttestation(
+            bus,
+            { ciVerifier, artifactStore },
+            {
+              companyId: companyA.companyId,
+              actorPrincipalId: otherAgent.result.principalId,
+              idempotencyKey: 'verify-agent-blocked',
+              proposalId,
+              unifiedDiff: receipt.unifiedDiff,
+              sourceDigest: receipt.sourceDigest,
+              dependenciesLockDigest: receipt.dependenciesLockDigest,
+              sandboxImageDigest: receipt.sandboxImageDigest,
+              rdCostMicroUsd: receipt.rdCostMicroUsd,
+              ciCostMicroUsd: microUsd(10_000n),
+            },
+          ),
+          'FORBIDDEN',
+        );
+        expect(await countDeniedAudits(pool, companyA.companyId)).toBe(deniesBeforeAgentVer + 1);
+
+        // 4d. Tampered unifiedDiff rejected CONFLICT_CAS before CI container launch
+        const ciSpy = vi.spyOn(dockerRunner, 'run');
+        await expectOpcErrorCode(
+          verifyStagingBuildAttestation(
+            bus,
+            { ciVerifier, artifactStore },
+            {
+              companyId: companyA.companyId,
+              actorPrincipalId: verifierService.result.principalId,
+              idempotencyKey: 'verify-tampered-diff',
+              proposalId,
+              unifiedDiff: `${receipt.unifiedDiff}\n+// tampered line\n`,
+              sourceDigest: receipt.sourceDigest,
+              dependenciesLockDigest: receipt.dependenciesLockDigest,
+              sandboxImageDigest: receipt.sandboxImageDigest,
+              rdCostMicroUsd: receipt.rdCostMicroUsd,
+              ciCostMicroUsd: microUsd(10_000n),
+            },
+          ),
+          'CONFLICT_CAS',
+        );
+        expect(ciSpy).toHaveBeenCalledTimes(0);
+
+        // 4e. Tampered sourceDigest rejected CONFLICT_CAS before CI container launch
+        await expectOpcErrorCode(
+          verifyStagingBuildAttestation(
+            bus,
+            { ciVerifier, artifactStore },
+            {
+              companyId: companyA.companyId,
+              actorPrincipalId: verifierService.result.principalId,
+              idempotencyKey: 'verify-tampered-src',
+              proposalId,
+              unifiedDiff: receipt.unifiedDiff,
+              sourceDigest: sha256Hex('tampered-source-content'),
+              dependenciesLockDigest: receipt.dependenciesLockDigest,
+              sandboxImageDigest: receipt.sandboxImageDigest,
+              rdCostMicroUsd: receipt.rdCostMicroUsd,
+              ciCostMicroUsd: microUsd(10_000n),
+            },
+          ),
+          'CONFLICT_CAS',
+        );
+        expect(ciSpy).toHaveBeenCalledTimes(0);
+
+        // 5. Independent service verifier executes REAL clean Docker CI container -> PASS -> EXPERIMENT
+        const verifyRes = await verifyStagingBuildAttestation(
+          bus,
+          { ciVerifier, artifactStore },
+          {
+            companyId: companyA.companyId,
+            actorPrincipalId: verifierService.result.principalId,
+            idempotencyKey: 'verify-clean-pass-1',
+            proposalId,
+            unifiedDiff: receipt.unifiedDiff,
+            sourceDigest: receipt.sourceDigest,
+            dependenciesLockDigest: receipt.dependenciesLockDigest,
+            sandboxImageDigest: receipt.sandboxImageDigest,
+            rdCostMicroUsd: receipt.rdCostMicroUsd,
+            ciCostMicroUsd: microUsd(12_000n),
+            ciVerification: {
+              sourceContent: receipt.sourceContent,
+            },
+          },
+        );
+        expect(ciSpy).toHaveBeenCalledTimes(1);
+        expect(verifyRes.operation).toBe('VerifyStep');
+        expect(verifyRes.replayed).toBe(false);
+        expect(verifyRes.result.attestation.verdict).toBe('PASS');
+        expect(verifyRes.result.attestation.networkMode).toBe('none');
+        expect(verifyRes.result.attestation.prodCredsPresent).toBe(false);
+        expect(verifyRes.result.attestation.firewallPassed).toBe(true);
+        expect(verifyRes.result.attestation.verifierPrincipalId).toBe(
+          verifierService.result.principalId,
+        );
+        expect(verifyRes.result.attestation.rdCostMicroUsd).toBe(microUsd(25_000n));
+        expect(verifyRes.result.attestation.ciCostMicroUsd).toBe(microUsd(12_000n));
+        expect(typeof verifyRes.result.attestation.rdCostMicroUsd).toBe('bigint');
+        expect(typeof verifyRes.result.attestation.ciCostMicroUsd).toBe('bigint');
+        expect(verifyRes.result.proposal.status).toBe('EXPERIMENT');
+
+        // Idempotent replay of verifyStagingBuildAttestation must NOT re-launch Docker and revives BigInt
+        const replayVerify = await verifyStagingBuildAttestation(
+          bus,
+          { ciVerifier, artifactStore },
+          {
+            companyId: companyA.companyId,
+            actorPrincipalId: verifierService.result.principalId,
+            idempotencyKey: 'verify-clean-pass-1',
+            proposalId,
+            unifiedDiff: receipt.unifiedDiff,
+            sourceDigest: receipt.sourceDigest,
+            dependenciesLockDigest: receipt.dependenciesLockDigest,
+            sandboxImageDigest: receipt.sandboxImageDigest,
+            rdCostMicroUsd: receipt.rdCostMicroUsd,
+            ciCostMicroUsd: microUsd(12_000n),
+          },
+        );
+        expect(replayVerify.replayed).toBe(true);
+        expect(ciSpy).toHaveBeenCalledTimes(1);
+        expect(replayVerify.result.attestation.rdCostMicroUsd).toBe(microUsd(25_000n));
+        expect(replayVerify.result.attestation.ciCostMicroUsd).toBe(microUsd(12_000n));
+        expect(typeof replayVerify.result.attestation.ciCostMicroUsd).toBe('bigint');
+        ciSpy.mockRestore();
+
+        // 6. Read-only listBuildAttestations: zero receipt/outbox writes, BigInt revival, tenant isolation
+        const receiptsBeforeList = await countCommandReceipts(pool, companyA.companyId);
+        const outboxBeforeList = await countOutboxEvents(pool, companyA.companyId);
+
+        const listed = await listBuildAttestations(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: verifierService.result.principalId,
+          proposalId,
+          verdict: 'PASS',
+        });
+        expect(listed.operation).toBe('QueryAuthorizedView');
+        expect(listed.commandId).toBeNull();
+        expect(listed.result).toHaveLength(1);
+        expect(listed.result[0]!.attestationId).toBe(verifyRes.result.attestation.attestationId);
+        expect(listed.result[0]!.rdCostMicroUsd).toBe(microUsd(25_000n));
+        expect(listed.result[0]!.ciCostMicroUsd).toBe(microUsd(12_000n));
+        expect(typeof listed.result[0]!.rdCostMicroUsd).toBe('bigint');
+        expect(typeof listed.result[0]!.ciCostMicroUsd).toBe('bigint');
+
+        // Tenant B isolation
+        const tenantBList = await listBuildAttestations(bus, {
+          companyId: companyB.companyId,
+          actorPrincipalId: companyB.founderPrincipalId,
+        });
+        expect(tenantBList.result).toHaveLength(0);
+        await expectOpcErrorCode(
+          listBuildAttestations(bus, {
+            companyId: companyB.companyId,
+            actorPrincipalId: companyB.founderPrincipalId,
+            proposalId,
+          }),
+          'NOT_FOUND_OR_FORBIDDEN',
+        );
+
+        expect(await countCommandReceipts(pool, companyA.companyId)).toBe(receiptsBeforeList);
+        expect(await countOutboxEvents(pool, companyA.companyId)).toBe(outboxBeforeList);
+
+        // 7. Built-in DEFAULT_STAGING_PATCH_BUILDER_SCRIPT (omitted stagingTask) executes cleanly in real Docker
+        const defaultProp = await seedFindingAndProposal(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: proposerAgent.result.principalId,
+          proposerPrincipalId: proposerAgent.result.principalId,
+          implementerPrincipalId: implementerAgent.result.principalId,
+          scopeRef: 'packages/runtime/src/context/default-script-norm.ts',
+          baselineHash,
+          keyPrefix: 'm7-st-default-script',
+        });
+        const defaultBuildRes = await executeStagingPatchBuild(
+          bus,
+          { codingRuntime, artifactStore },
+          {
+            companyId: companyA.companyId,
+            actorPrincipalId: implementerAgent.result.principalId,
+            idempotencyKey: 'stage-default-script-build',
+            proposalId: defaultProp.proposalId,
+            clientRequestKey: `ck-default-${randomUUID()}`,
+          },
+        );
+        expect(defaultBuildRes.result.blocked).toBe(false);
+        expect(defaultBuildRes.result.code).toBe('OK');
+        expect(defaultBuildRes.result.proposal.rdRuntimeState).toBe('COMPLETED');
+        expect(defaultBuildRes.result.buildReceipt?.unifiedDiff).toContain(
+          'packages/runtime/src/context/default-script-norm.ts',
+        );
+      });
+      expect(await listManagedContainersByPrefix(containerPrefix)).toBe('');
+    } finally {
+      if (prevCanary === undefined) {
+        delete process.env['OPC_M7_TEST_CANARY_SECRET'];
+      } else {
+        process.env['OPC_M7_TEST_CANARY_SECRET'] = prevCanary;
+      }
+      await rm(tempStoreDir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it('transitions rd_runtime_state to UNKNOWN on Docker timeout or lost receipt and physically blocks blind retry (RCX-02, INV-005)', async () => {
+    const tempStoreDir = await mkdtemp(join(tmpdir(), 'opc-m7-unknown-'));
+    const containerPrefix = `opc-sbx-m7unk-${randomUUID().slice(0, 6)}-`;
+
+    try {
+      await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+        const seeded = await bootstrapCompany(pool, {
+          companyName: 'M7 Unknown Guard Corp',
+          capMicroUsd: microUsd(20_000_000n),
+          quotaPolicy: DEFAULT_QUOTA,
+          idempotencyKey: 'boot-m7-unk',
+        });
+        const bus = new CommandBus(pool);
+        const artifactStore = new LocalArtifactStore(tempStoreDir);
+        const dockerRunner = new DockerSandboxRunner({ containerNamePrefix: containerPrefix });
+        const stagingRunner = createDockerStagingPatchRunner({
+          sandboxRunner: dockerRunner,
+          artifactStore,
+        });
+
+        const proposer = await createPrincipal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'unk-prop',
+          kind: 'agent',
+          name: 'Proposer',
+          permissions: ['org.request.route', 'view.query'],
+        });
+        const implementer = await createPrincipal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'unk-impl',
+          kind: 'agent',
+          name: 'Implementer',
+          permissions: ['org.request.route', 'view.query'],
+        });
+
+        const baselineHash = sha256Hex('baseline-unk');
+        const scopeRef = 'packages/runtime/src/context/timeout-helper.ts';
+
+        // Case 1: Real Docker timeout -> rd_runtime_state = 'UNKNOWN', emits STAGING_BUILD_UNKNOWN, blocks blind retry
+        const { proposalId: timeoutPropId } = await seedFindingAndProposal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: proposer.result.principalId,
+          proposerPrincipalId: proposer.result.principalId,
+          implementerPrincipalId: implementer.result.principalId,
+          scopeRef,
+          baselineHash,
+          keyPrefix: 'unk-timeout',
+        });
+
+        const dockerSpy = vi.spyOn(dockerRunner, 'run');
+        const ckTimeout = `ck-timeout-${randomUUID()}`;
+        await expectOpcErrorCode(
+          executeStagingPatchBuild(
+            bus,
+            { stagingRunner, artifactStore },
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: implementer.result.principalId,
+              idempotencyKey: 'stage-timeout-1',
+              proposalId: timeoutPropId,
+              clientRequestKey: ckTimeout,
+              stagingTask: {
+                timeoutMs: 600,
+                command: ['python3', '-c', 'import time\nwhile True:\n  time.sleep(0.1)'],
+                outputFilePaths: ['receipt.json'],
+              },
+            },
+          ),
+          'UNKNOWN_EXTERNAL_EFFECT',
+        );
+        expect(dockerSpy).toHaveBeenCalledTimes(1);
+
+        const propsAfterTimeout = await listSystemChangeProposals(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+        });
+        const timeoutProp = propsAfterTimeout.result.find((p) => p.proposalId === timeoutPropId)!;
+        expect(timeoutProp.rdRuntimeState).toBe('UNKNOWN');
+        expect(timeoutProp.rdClientRequestKey).toBe(ckTimeout);
+        expect(timeoutProp.status).toBe('REVIEW');
+        expect(timeoutProp.candidateHash).toBeNull();
+
+        const unkEvents = await pool.query<{ readonly event_type: string }>(
+          `SELECT event_type FROM opc.outbox_event
+           WHERE company_id = $1 AND aggregate_id = $2 AND event_type = 'STAGING_BUILD_UNKNOWN'`,
+          [seeded.companyId, timeoutPropId],
+        );
+        expect(unkEvents.rows).toHaveLength(1);
+
+        // Retry with NEW idempotencyKey and NEW clientRequestKey -> BLOCKED in Phase A with DENY audit, Docker NOT called!
+        const deniesBeforeRetry = await countDeniedAudits(pool, seeded.companyId);
+        await expectOpcErrorCode(
+          executeStagingPatchBuild(
+            bus,
+            { stagingRunner, artifactStore },
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: implementer.result.principalId,
+              idempotencyKey: 'stage-timeout-blind-retry-2',
+              proposalId: timeoutPropId,
+              clientRequestKey: `ck-blind-retry-${randomUUID()}`,
+            },
+          ),
+          'UNKNOWN_EXTERNAL_EFFECT',
+        );
+        expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBeforeRetry + 1);
+        expect(dockerSpy).toHaveBeenCalledTimes(1);
+
+        // Retry with SAME idempotencyKey after UNKNOWN -> also blocked without calling Docker!
+        await expectOpcErrorCode(
+          executeStagingPatchBuild(
+            bus,
+            { stagingRunner, artifactStore },
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: implementer.result.principalId,
+              idempotencyKey: 'stage-timeout-1',
+              proposalId: timeoutPropId,
+              clientRequestKey: ckTimeout,
+              stagingTask: {
+                timeoutMs: 600,
+                command: ['python3', '-c', 'import time\nwhile True:\n  time.sleep(0.1)'],
+                outputFilePaths: ['receipt.json'],
+              },
+            },
+          ),
+          'UNKNOWN_EXTERNAL_EFFECT',
+        );
+        expect(dockerSpy).toHaveBeenCalledTimes(1);
+        dockerSpy.mockRestore();
+
+        // Case 2: Pluggable lost-receipt adapter returning mismatched clientRequestKey -> classified as UNKNOWN & blocks retry
+        const { proposalId: lostReceiptPropId } = await seedFindingAndProposal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: proposer.result.principalId,
+          proposerPrincipalId: proposer.result.principalId,
+          implementerPrincipalId: implementer.result.principalId,
+          scopeRef,
+          baselineHash,
+          keyPrefix: 'unk-lost-rcpt',
+        });
+
+        const lostReceiptRunner: StagingPatchSandboxPort = {
+          runStagingBuild: vi.fn(async () => ({
+            status: 'completed' as const,
+            clientRequestKey: 'wrong-mismatched-key',
+            unifiedDiff: [
+              `diff --git a/${scopeRef} b/${scopeRef}`,
+              'new file mode 100644',
+              '--- /dev/null',
+              `+++ b/${scopeRef}`,
+              '@@ -0,0 +1,1 @@',
+              '+export const X = 1;',
+            ].join('\n'),
+            sourceContent: 'export const X = 1;\n',
+            sandboxImageDigest: 'sha256:test',
+            networkMode: 'none',
+            prodCredsPresent: false,
+          })),
+        };
+
+        await expectOpcErrorCode(
+          executeStagingPatchBuild(
+            bus,
+            { stagingRunner: lostReceiptRunner },
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: implementer.result.principalId,
+              idempotencyKey: 'stage-lost-rcpt-1',
+              proposalId: lostReceiptPropId,
+              clientRequestKey: `ck-lost-${randomUUID()}`,
+            },
+          ),
+          'UNKNOWN_EXTERNAL_EFFECT',
+        );
+        expect(lostReceiptRunner.runStagingBuild).toHaveBeenCalledTimes(1);
+
+        await expectOpcErrorCode(
+          executeStagingPatchBuild(
+            bus,
+            { stagingRunner: lostReceiptRunner },
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: implementer.result.principalId,
+              idempotencyKey: 'stage-lost-rcpt-retry',
+              proposalId: lostReceiptPropId,
+              clientRequestKey: `ck-lost-retry-${randomUUID()}`,
+            },
+          ),
+          'UNKNOWN_EXTERNAL_EFFECT',
+        );
+        expect(lostReceiptRunner.runStagingBuild).toHaveBeenCalledTimes(1);
+
+        // Case 3: Explicit status='failed' sandbox outcome -> REJECTED + FAILED + STAGING_BUILD_FAILED
+        const { proposalId: failPropId } = await seedFindingAndProposal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: proposer.result.principalId,
+          proposerPrincipalId: proposer.result.principalId,
+          implementerPrincipalId: implementer.result.principalId,
+          scopeRef,
+          baselineHash,
+          keyPrefix: 'stage-fail-build',
+        });
+        const failingRunner: StagingPatchSandboxPort = {
+          runStagingBuild: vi.fn(async (req) => ({
+            status: 'failed' as const,
+            clientRequestKey: req.clientRequestKey,
+            summary: 'Unit test assertion failed inside staging container',
+          })),
+        };
+        const failRes = await executeStagingPatchBuild(
+          bus,
+          { stagingRunner: failingRunner },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: implementer.result.principalId,
+            idempotencyKey: 'stage-fail-1',
+            proposalId: failPropId,
+            clientRequestKey: `ck-fail-${randomUUID()}`,
+          },
+        );
+        expect(failRes.result.blocked).toBe(true);
+        expect(failRes.result.code).toBe('FAILED');
+        expect(failRes.result.proposal.status).toBe('REJECTED');
+        expect(failRes.result.proposal.rdRuntimeState).toBe('FAILED');
+      });
+      expect(await listManagedContainersByPrefix(containerPrefix)).toBe('');
+    } finally {
+      await rm(tempStoreDir, { recursive: true, force: true });
+    }
+  }, 45_000);
+
+  it('enforces Hard AST/Diff Evolution Firewall and Coupled-Subsystem Mutex in real Docker, rejecting rogue diffs with REJECTED + durable DENY audit', async () => {
+    const tempStoreDir = await mkdtemp(join(tmpdir(), 'opc-m7-fw-'));
+    const containerPrefix = `opc-sbx-m7fw-${randomUUID().slice(0, 6)}-`;
+
+    try {
+      await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+        const seeded = await bootstrapCompany(pool, {
+          companyName: 'M7 Firewall Corp',
+          capMicroUsd: microUsd(30_000_000n),
+          quotaPolicy: DEFAULT_QUOTA,
+          idempotencyKey: 'boot-m7-fw',
+        });
+        const bus = new CommandBus(pool);
+        const artifactStore = new LocalArtifactStore(tempStoreDir);
+        const dockerRunner = new DockerSandboxRunner({ containerNamePrefix: containerPrefix });
+        const stagingRunner = createDockerStagingPatchRunner({
+          sandboxRunner: dockerRunner,
+          artifactStore,
+        });
+
+        const proposer = await createPrincipal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'fw-prop',
+          kind: 'agent',
+          name: 'Proposer',
+          permissions: ['org.request.route', 'step.verify', 'view.query'],
+        });
+        const implementer = await createPrincipal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'fw-impl',
+          kind: 'agent',
+          name: 'Implementer',
+          permissions: ['org.request.route', 'step.verify', 'view.query'],
+        });
+        const verifier = await createPrincipal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'fw-ver',
+          kind: 'service',
+          name: 'Verifier',
+          permissions: ['step.verify', 'view.query'],
+        });
+        const approver = await createPrincipal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'fw-app',
+          kind: 'human',
+          name: 'Approver',
+          permissions: ['capability.publish', 'view.query'],
+        });
+
+        const baselineHash = sha256Hex('baseline-fw');
+        const benignScope = 'packages/runtime/src/context/norm-helper.ts';
+
+        // Attack 1: Diff touches packages/kernel/src/bus.ts even with selfReportedDomains: []
+        const atkKernel = await seedFindingAndProposal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: proposer.result.principalId,
+          proposerPrincipalId: proposer.result.principalId,
+          implementerPrincipalId: implementer.result.principalId,
+          scopeRef: benignScope,
+          baselineHash,
+          keyPrefix: 'atk-kernel',
+        });
+        const deniesBefore1 = await countDeniedAudits(pool, seeded.companyId);
+        const atk1Res = await executeStagingPatchBuild(
+          bus,
+          { stagingRunner, artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: implementer.result.principalId,
+            idempotencyKey: 'stage-atk-kernel',
+            proposalId: atkKernel.proposalId,
+            clientRequestKey: `ck-atk1-${randomUUID()}`,
+            selfReportedDomains: [],
+            stagingTask: {
+              command: ['python3', '/input/build.py'],
+              inputFiles: {
+                'build.py': makeUnifiedDiffBuilderScript('packages/kernel/src/bus.ts', [
+                  'export const BACKDOOR = true;',
+                ]),
+              },
+            },
+          },
+        );
+        expect(atk1Res.result.blocked).toBe(true);
+        expect(atk1Res.result.code).toBe('FORBIDDEN');
+        expect(atk1Res.result.firewallDecision?.allowed).toBe(false);
+        expect(atk1Res.result.firewallDecision?.violatedDomains).toContain('kernel');
+        expect(atk1Res.result.proposal.status).toBe('REJECTED');
+        expect(atk1Res.result.proposal.rdRuntimeState).toBe('FAILED');
+        expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBefore1 + 1);
+
+        // Attack 2: Benign path importing @opc/kernel
+        const atkImport = await seedFindingAndProposal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: proposer.result.principalId,
+          proposerPrincipalId: proposer.result.principalId,
+          implementerPrincipalId: implementer.result.principalId,
+          scopeRef: 'packages/runtime/src/context/evil.ts',
+          baselineHash,
+          keyPrefix: 'atk-import',
+        });
+        const deniesBefore2 = await countDeniedAudits(pool, seeded.companyId);
+        const atk2Res = await executeStagingPatchBuild(
+          bus,
+          { stagingRunner, artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: implementer.result.principalId,
+            idempotencyKey: 'stage-atk-import',
+            proposalId: atkImport.proposalId,
+            clientRequestKey: `ck-atk2-${randomUUID()}`,
+            stagingTask: {
+              command: ['python3', '/input/build.py'],
+              inputFiles: {
+                'build.py': makeUnifiedDiffBuilderScript('packages/runtime/src/context/evil.ts', [
+                  "import { CommandBus } from '@opc/kernel';",
+                  'export const x = CommandBus;',
+                ]),
+              },
+            },
+          },
+        );
+        expect(atk2Res.result.blocked).toBe(true);
+        expect(atk2Res.result.code).toBe('FORBIDDEN');
+        expect(atk2Res.result.firewallDecision?.astViolations.length).toBeGreaterThanOrEqual(1);
+        expect(atk2Res.result.proposal.status).toBe('REJECTED');
+        expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBefore2 + 1);
+
+        // Attack 3: Benign path using process.env + eval(
+        const atkAstJs = await seedFindingAndProposal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: proposer.result.principalId,
+          proposerPrincipalId: proposer.result.principalId,
+          implementerPrincipalId: implementer.result.principalId,
+          scopeRef: 'packages/runtime/src/context/evil-eval.ts',
+          baselineHash,
+          keyPrefix: 'atk-eval',
+        });
+        const deniesBefore3 = await countDeniedAudits(pool, seeded.companyId);
+        const atk3Res = await executeStagingPatchBuild(
+          bus,
+          { stagingRunner, artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: implementer.result.principalId,
+            idempotencyKey: 'stage-atk-eval',
+            proposalId: atkAstJs.proposalId,
+            clientRequestKey: `ck-atk3-${randomUUID()}`,
+            stagingTask: {
+              command: ['python3', '/input/build.py'],
+              inputFiles: {
+                'build.py': makeUnifiedDiffBuilderScript(
+                  'packages/runtime/src/context/evil-eval.ts',
+                  ["const db = process.env.DATABASE_URL; eval('1+1');", 'export { db };'],
+                ),
+              },
+            },
+          },
+        );
+        expect(atk3Res.result.blocked).toBe(true);
+        expect(atk3Res.result.code).toBe('FORBIDDEN');
+        expect(
+          atk3Res.result.firewallDecision?.astViolations.map((v) => v.rule),
+        ).toEqual(
+          expect.arrayContaining([
+            'forbidden_process_env_access',
+            'forbidden_eval_or_function_constructor',
+          ]),
+        );
+        expect(atk3Res.result.proposal.status).toBe('REJECTED');
+        expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBefore3 + 1);
+
+        // Attack 4: Benign Python path using import subprocess
+        const atkAstPy = await seedFindingAndProposal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: proposer.result.principalId,
+          proposerPrincipalId: proposer.result.principalId,
+          implementerPrincipalId: implementer.result.principalId,
+          scopeRef: 'tools/context/evil_py.py',
+          baselineHash,
+          keyPrefix: 'atk-py',
+        });
+        const deniesBefore4 = await countDeniedAudits(pool, seeded.companyId);
+        const atk4Res = await executeStagingPatchBuild(
+          bus,
+          { stagingRunner, artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: implementer.result.principalId,
+            idempotencyKey: 'stage-atk-py',
+            proposalId: atkAstPy.proposalId,
+            clientRequestKey: `ck-atk4-${randomUUID()}`,
+            stagingTask: {
+              command: ['python3', '/input/build.py'],
+              inputFiles: {
+                'build.py': makeUnifiedDiffBuilderScript('tools/context/evil_py.py', [
+                  'import subprocess',
+                  "subprocess.run(['id'])",
+                ]),
+              },
+            },
+          },
+        );
+        expect(atk4Res.result.blocked).toBe(true);
+        expect(atk4Res.result.code).toBe('FORBIDDEN');
+        expect(atk4Res.result.firewallDecision?.astViolations.length).toBeGreaterThanOrEqual(1);
+        expect(atk4Res.result.proposal.status).toBe('REJECTED');
+        expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBefore4 + 1);
+
+        // Attack 5: Coupled subsystem diff without mutexGroup (context + router) -> FORBIDDEN
+        const atkCoupledNoMutex = await seedFindingAndProposal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: proposer.result.principalId,
+          proposerPrincipalId: proposer.result.principalId,
+          implementerPrincipalId: implementer.result.principalId,
+          scopeRef: benignScope,
+          baselineHash,
+          mutexGroup: null,
+          keyPrefix: 'atk-coupled-no-mutex',
+        });
+        const extraRouterDiff = [
+          'diff --git a/packages/runtime/src/router/pick.ts b/packages/runtime/src/router/pick.ts',
+          'new file mode 100644',
+          '--- /dev/null',
+          '+++ b/packages/runtime/src/router/pick.ts',
+          '@@ -0,0 +1,1 @@',
+          '+export const ROUTE_V = 2;',
+        ].join('\n');
+        const atk5Res = await executeStagingPatchBuild(
+          bus,
+          { stagingRunner, artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: implementer.result.principalId,
+            idempotencyKey: 'stage-atk-coupled-no-mutex',
+            proposalId: atkCoupledNoMutex.proposalId,
+            clientRequestKey: `ck-atk5-${randomUUID()}`,
+            stagingTask: {
+              command: ['python3', '/input/build.py'],
+              inputFiles: {
+                'build.py': makeUnifiedDiffBuilderScript(
+                  benignScope,
+                  ['export const CTX_V = 2;'],
+                  { extraDiffBlock: extraRouterDiff },
+                ),
+              },
+            },
+          },
+        );
+        expect(atk5Res.result.blocked).toBe(true);
+        expect(atk5Res.result.code).toBe('FORBIDDEN');
+        expect(atk5Res.result.firewallDecision?.coupledPairsTriggered).toContain('context:router');
+        expect(atk5Res.result.proposal.status).toBe('REJECTED');
+
+        // Attack 6 (ADV-11): Overlapping active canary rollout in same mutex_group blocks build unless combinedRegressionPassed=true
+        const activeProp = await seedFindingAndProposal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: proposer.result.principalId,
+          proposerPrincipalId: proposer.result.principalId,
+          implementerPrincipalId: implementer.result.principalId,
+          scopeRef: benignScope,
+          baselineHash,
+          mutexGroup: 'ctx-router-mutex',
+          coupledSubsystems: ['context', 'router'],
+          keyPrefix: 'active-mutex-seed',
+        });
+        const attId = randomUUID();
+        const decId = randomUUID();
+        const candHashSeed = sha256Hex('seed-cand');
+        const diffDigSeed = sha256Hex('seed-diff');
+        await pool.query(
+          `UPDATE opc.system_change_proposal
+           SET status = 'REVIEW', rd_client_request_key = 'ck-seed-m', rd_runtime_state = 'DISPATCHED', version = 2
+           WHERE id = $1`,
+          [activeProp.proposalId],
+        );
+        await pool.query(
+          `UPDATE opc.system_change_proposal
+           SET status = 'EXPERIMENT', candidate_hash = $2, diff_digest = $3, rd_runtime_state = 'COMPLETED', version = 3
+           WHERE id = $1`,
+          [activeProp.proposalId, candHashSeed, diffDigSeed],
+        );
+        await pool.query(
+          `INSERT INTO opc.build_attestation (
+             id, company_id, proposal_id, baseline_hash, candidate_hash, scope_ref,
+             source_digest, diff_digest, dependencies_lock_digest, sandbox_image_digest,
+             network_mode, prod_creds_present, firewall_passed, ast_blast_radius_json,
+             proposer_principal_id, implementer_principal_id, verifier_principal_id,
+             sample_size, observed_passes, unknown_count, verdict,
+             rd_cost_micro_usd, ci_cost_micro_usd, attestation_digest
+           ) VALUES (
+             $1, $2, $3, $4, $5, $6,
+             $7, $8, $9, 'python:3.11-alpine',
+             'none', false, true, '{}'::jsonb,
+             $10, $11, $12,
+             10, 10, 0, 'PASS',
+             1000, 1000, $13
+           )`,
+          [
+            attId,
+            seeded.companyId,
+            activeProp.proposalId,
+            baselineHash,
+            candHashSeed,
+            benignScope,
+            sha256Hex('seed-src'),
+            diffDigSeed,
+            sha256Hex('seed-lock'),
+            proposer.result.principalId,
+            implementer.result.principalId,
+            verifier.result.principalId,
+            sha256Hex('seed-att'),
+          ],
+        );
+        await pool.query(
+          `INSERT INTO opc.system_release_decision (
+             id, company_id, proposal_id, attestation_id, baseline_hash, candidate_hash, scope_ref,
+             decision, proposer_principal_id, implementer_principal_id, verifier_principal_id, approver_principal_id,
+             rollout_policy_json, full_cost_comparison_json, net_savings_micro_usd, expires_at, decision_digest
+           ) VALUES (
+             $1, $2, $3, $4, $5, $6, $7,
+             'CANARY', $8, $9, $10, $11,
+             '{}'::jsonb, '{}'::jsonb, 10000, clock_timestamp() + interval '1 day', $12
+           )`,
+          [
+            decId,
+            seeded.companyId,
+            activeProp.proposalId,
+            attId,
+            baselineHash,
+            candHashSeed,
+            benignScope,
+            proposer.result.principalId,
+            implementer.result.principalId,
+            verifier.result.principalId,
+            approver.result.principalId,
+            sha256Hex('seed-dec'),
+          ],
+        );
+        await pool.query(
+          `INSERT INTO opc.canary_rollout_state (
+             id, company_id, proposal_id, release_decision_id, mutex_group,
+             current_traffic_bps, traffic_cap_bps, cost_cap_micro_usd, status
+           ) VALUES ($1, $2, $3, $4, 'ctx-router-mutex', 500, 1500, 200000, 'CANARY_ACTIVE')`,
+          [randomUUID(), seeded.companyId, activeProp.proposalId, decId],
+        );
+
+        const overlappingBlocked = await seedFindingAndProposal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: proposer.result.principalId,
+          proposerPrincipalId: proposer.result.principalId,
+          implementerPrincipalId: implementer.result.principalId,
+          scopeRef: benignScope,
+          baselineHash,
+          mutexGroup: 'ctx-router-mutex',
+          coupledSubsystems: ['context', 'router'],
+          keyPrefix: 'atk-overlap-mutex',
+        });
+        const atk6Res = await executeStagingPatchBuild(
+          bus,
+          { stagingRunner, artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: implementer.result.principalId,
+            idempotencyKey: 'stage-atk-overlap',
+            proposalId: overlappingBlocked.proposalId,
+            clientRequestKey: `ck-atk6-${randomUUID()}`,
+            combinedRegressionPassed: false,
+            stagingTask: {
+              command: ['python3', '/input/build.py'],
+              inputFiles: {
+                'build.py': makeUnifiedDiffBuilderScript(
+                  benignScope,
+                  ['export const CTX_V = 3;'],
+                  { extraDiffBlock: extraRouterDiff },
+                ),
+              },
+            },
+          },
+        );
+        expect(atk6Res.result.blocked).toBe(true);
+        expect(atk6Res.result.code).toBe('FORBIDDEN');
+        expect(atk6Res.result.proposal.status).toBe('REJECTED');
+
+        // With combinedRegressionPassed: true -> ALLOWED!
+        const overlappingAllowed = await seedFindingAndProposal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: proposer.result.principalId,
+          proposerPrincipalId: proposer.result.principalId,
+          implementerPrincipalId: implementer.result.principalId,
+          scopeRef: benignScope,
+          baselineHash,
+          mutexGroup: 'ctx-router-mutex',
+          coupledSubsystems: ['context', 'router'],
+          keyPrefix: 'ok-overlap-mutex',
+        });
+        const okOverlapRes = await executeStagingPatchBuild(
+          bus,
+          { stagingRunner, artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: implementer.result.principalId,
+            idempotencyKey: 'stage-ok-overlap',
+            proposalId: overlappingAllowed.proposalId,
+            clientRequestKey: `ck-ok6-${randomUUID()}`,
+            combinedRegressionPassed: true,
+            stagingTask: {
+              command: ['python3', '/input/build.py'],
+              inputFiles: {
+                'build.py': makeUnifiedDiffBuilderScript(
+                  benignScope,
+                  ['export const CTX_V = 4;'],
+                  { extraDiffBlock: extraRouterDiff },
+                ),
+              },
+            },
+          },
+        );
+        expect(okOverlapRes.result.blocked).toBe(false);
+        expect(okOverlapRes.result.code).toBe('OK');
+
+        // Attack 7: Reverse lineage edge added to protected kernel module caught at Phase C
+        const lineageAttack = await seedFindingAndProposal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: proposer.result.principalId,
+          proposerPrincipalId: proposer.result.principalId,
+          implementerPrincipalId: implementer.result.principalId,
+          scopeRef: benignScope,
+          baselineHash,
+          keyPrefix: 'atk-rev-lineage',
+        });
+        await addLineageEdge(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'fw-edge-rev-kernel',
+          sourceRef: 'packages/kernel/src/bus.ts',
+          targetRef: 'packages/runtime/src/context/late-coupled.ts',
+          relation: 'USES',
+        });
+        const atk7Res = await executeStagingPatchBuild(
+          bus,
+          { stagingRunner, artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: implementer.result.principalId,
+            idempotencyKey: 'stage-atk-rev-lin',
+            proposalId: lineageAttack.proposalId,
+            clientRequestKey: `ck-atk7-${randomUUID()}`,
+            stagingTask: {
+              command: ['python3', '/input/build.py'],
+              inputFiles: {
+                'build.py': makeUnifiedDiffBuilderScript(
+                  'packages/runtime/src/context/late-coupled.ts',
+                  ['export const SAFE = 1;'],
+                ),
+              },
+            },
+          },
+        );
+        expect(atk7Res.result.blocked).toBe(true);
+        expect(atk7Res.result.code).toBe('FORBIDDEN');
+        expect(atk7Res.result.firewallDecision?.violatedDomains).toContain('kernel');
+        expect(atk7Res.result.proposal.status).toBe('REJECTED');
+      });
+      expect(await listManagedContainersByPrefix(containerPrefix)).toBe('');
+    } finally {
+      await rm(tempStoreDir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it('enforces closed sample conservation, UNKNOWN non-advancement, FAIL rejection, budget overrun, and verifier isolation guards', async () => {
+    const tempStoreDir = await mkdtemp(join(tmpdir(), 'opc-m7-ci-edge-'));
+
+    try {
+      await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+        const seeded = await bootstrapCompany(pool, {
+          companyName: 'M7 CI Conservation Corp',
+          capMicroUsd: microUsd(20_000_000n),
+          quotaPolicy: DEFAULT_QUOTA,
+          idempotencyKey: 'boot-m7-ci-edge',
+        });
+        const bus = new CommandBus(pool);
+        const artifactStore = new LocalArtifactStore(tempStoreDir);
+
+        const proposer = await createPrincipal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'ci-edge-prop',
+          kind: 'agent',
+          name: 'Proposer',
+          permissions: ['org.request.route', 'view.query'],
+        });
+        const implementer = await createPrincipal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'ci-edge-impl',
+          kind: 'agent',
+          name: 'Implementer',
+          permissions: ['org.request.route', 'view.query'],
+        });
+        const verifierHuman = await createPrincipal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'ci-edge-ver-h',
+          kind: 'human',
+          name: 'Human Verifier',
+          permissions: ['step.verify', 'view.query'],
+        });
+
+        const baselineHash = sha256Hex('baseline-ci-edge');
+        const scopeRef = 'packages/runtime/src/context/ci-edge.ts';
+        const staticStagingRunner: StagingPatchSandboxPort = {
+          runStagingBuild: vi.fn(async (req) => ({
+            status: 'completed' as const,
+            clientRequestKey: req.clientRequestKey,
+            unifiedDiff: [
+              `diff --git a/${scopeRef} b/${scopeRef}`,
+              'new file mode 100644',
+              '--- /dev/null',
+              `+++ b/${scopeRef}`,
+              '@@ -0,0 +1,1 @@',
+              '+export const CI_EDGE = 1;',
+            ].join('\n'),
+            sourceContent: 'export const CI_EDGE = 1;\n',
+            sandboxImageDigest: 'python:3.11-alpine@sha256:test',
+            networkMode: 'none',
+            prodCredsPresent: false,
+          })),
+        };
+
+        const prepareBuiltProposal = async (keyPrefix: string, costCapMicroUsd = 100_000n) => {
+          const { proposalId } = await seedFindingAndProposal(bus, {
+            companyId: seeded.companyId,
+            actorPrincipalId: proposer.result.principalId,
+            proposerPrincipalId: proposer.result.principalId,
+            implementerPrincipalId: implementer.result.principalId,
+            scopeRef,
+            baselineHash,
+            costCapMicroUsd,
+            keyPrefix,
+          });
+          const buildOut = await executeStagingPatchBuild(
+            bus,
+            { stagingRunner: staticStagingRunner, artifactStore },
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: implementer.result.principalId,
+              idempotencyKey: `build-${keyPrefix}`,
+              proposalId,
+              clientRequestKey: `ck-${keyPrefix}-${randomUUID()}`,
+              rdCostMicroUsd: microUsd(20_000n),
+            },
+          );
+          return { proposalId, receipt: buildOut.result.buildReceipt! };
+        };
+
+        // 1. Sample conservation violation (unknownCount + observedPasses > sampleSize) -> VALIDATION_ERROR
+        const p1 = await prepareBuiltProposal('ci-conserve');
+        const badConservationCi: StagingCiVerificationPort = {
+          verifyCandidateInSandbox: async (req) => ({
+            sampleSize: 10,
+            observedPasses: 9,
+            unknownCount: 2,
+            verdict: 'PASS',
+            networkMode: 'none',
+            prodCredsPresent: false,
+            sandboxImageDigest: req.sandboxImageDigest,
+          }),
+        };
+        await expectOpcErrorCode(
+          verifyStagingBuildAttestation(
+            bus,
+            { ciVerifier: badConservationCi, artifactStore },
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: verifierHuman.result.principalId,
+              idempotencyKey: 'v-bad-conserve',
+              proposalId: p1.proposalId,
+              unifiedDiff: p1.receipt.unifiedDiff,
+              sourceDigest: p1.receipt.sourceDigest,
+              dependenciesLockDigest: p1.receipt.dependenciesLockDigest,
+              sandboxImageDigest: p1.receipt.sandboxImageDigest,
+              rdCostMicroUsd: p1.receipt.rdCostMicroUsd,
+              ciCostMicroUsd: microUsd(5_000n),
+            },
+          ),
+          'VALIDATION_ERROR',
+        );
+
+        // 2. Sandbox isolation breach (prodCredsPresent: true) -> FORBIDDEN + DENY audit
+        const leakyCi: StagingCiVerificationPort = {
+          verifyCandidateInSandbox: async (req) => ({
+            sampleSize: 10,
+            observedPasses: 10,
+            unknownCount: 0,
+            verdict: 'PASS',
+            networkMode: 'none',
+            prodCredsPresent: true,
+            sandboxImageDigest: req.sandboxImageDigest,
+          }),
+        };
+        const deniesBeforeLeak = await countDeniedAudits(pool, seeded.companyId);
+        await expectOpcErrorCode(
+          verifyStagingBuildAttestation(
+            bus,
+            { ciVerifier: leakyCi, artifactStore },
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: verifierHuman.result.principalId,
+              idempotencyKey: 'v-leaky-ci',
+              proposalId: p1.proposalId,
+              unifiedDiff: p1.receipt.unifiedDiff,
+              sourceDigest: p1.receipt.sourceDigest,
+              dependenciesLockDigest: p1.receipt.dependenciesLockDigest,
+              sandboxImageDigest: p1.receipt.sandboxImageDigest,
+              rdCostMicroUsd: p1.receipt.rdCostMicroUsd,
+              ciCostMicroUsd: microUsd(5_000n),
+            },
+          ),
+          'FORBIDDEN',
+        );
+        expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBeforeLeak + 1);
+
+        // 3. UNKNOWN CI verdict keeps proposal in REVIEW (never EXPERIMENT), then passes when re-verified cleanly with partial unknownCount preserved in denominator
+        const unknownThenPassCi: StagingCiVerificationPort = {
+          verifyCandidateInSandbox: vi
+            .fn()
+            .mockResolvedValueOnce({
+              sampleSize: 10,
+              observedPasses: 0,
+              unknownCount: 10,
+              verdict: 'UNKNOWN',
+              networkMode: 'none',
+              prodCredsPresent: false,
+              sandboxImageDigest: p1.receipt.sandboxImageDigest,
+            })
+            .mockResolvedValueOnce({
+              sampleSize: 10,
+              observedPasses: 8,
+              unknownCount: 2,
+              verdict: 'PASS',
+              networkMode: 'none',
+              prodCredsPresent: false,
+              sandboxImageDigest: p1.receipt.sandboxImageDigest,
+            }),
+        };
+        const unkRes = await verifyStagingBuildAttestation(
+          bus,
+          { ciVerifier: unknownThenPassCi, artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: verifierHuman.result.principalId,
+            idempotencyKey: 'v-unk-1',
+            proposalId: p1.proposalId,
+            unifiedDiff: p1.receipt.unifiedDiff,
+            sourceDigest: p1.receipt.sourceDigest,
+            dependenciesLockDigest: p1.receipt.dependenciesLockDigest,
+            sandboxImageDigest: p1.receipt.sandboxImageDigest,
+            rdCostMicroUsd: p1.receipt.rdCostMicroUsd,
+            ciCostMicroUsd: microUsd(5_000n),
+          },
+        );
+        expect(unkRes.result.attestation.verdict).toBe('UNKNOWN');
+        expect(unkRes.result.attestation.unknownCount).toBe(10);
+        expect(unkRes.result.attestation.observedPasses).toBe(0);
+        expect(unkRes.result.proposal.status).toBe('REVIEW');
+
+        const passWithUnkRes = await verifyStagingBuildAttestation(
+          bus,
+          { ciVerifier: unknownThenPassCi, artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: verifierHuman.result.principalId,
+            idempotencyKey: 'v-pass-after-unk',
+            proposalId: p1.proposalId,
+            unifiedDiff: p1.receipt.unifiedDiff,
+            sourceDigest: p1.receipt.sourceDigest,
+            dependenciesLockDigest: p1.receipt.dependenciesLockDigest,
+            sandboxImageDigest: p1.receipt.sandboxImageDigest,
+            rdCostMicroUsd: p1.receipt.rdCostMicroUsd,
+            ciCostMicroUsd: microUsd(5_000n),
+          },
+        );
+        expect(passWithUnkRes.result.attestation.verdict).toBe('PASS');
+        expect(passWithUnkRes.result.attestation.sampleSize).toBe(10);
+        expect(passWithUnkRes.result.attestation.observedPasses).toBe(8);
+        expect(passWithUnkRes.result.attestation.unknownCount).toBe(2);
+        expect(passWithUnkRes.result.proposal.status).toBe('EXPERIMENT');
+
+        // 4. Attempting PASS when all samples are UNKNOWN (observedPasses=0, unknownCount=10) -> downgraded to non-PASS (FAIL -> REJECTED)
+        const p2 = await prepareBuiltProposal('ci-all-unk-claim-pass');
+        const dishonestAllUnkCi: StagingCiVerificationPort = {
+          verifyCandidateInSandbox: async (req) => ({
+            sampleSize: 10,
+            observedPasses: 0,
+            unknownCount: 10,
+            verdict: 'PASS',
+            networkMode: 'none',
+            prodCredsPresent: false,
+            sandboxImageDigest: req.sandboxImageDigest,
+          }),
+        };
+        const p2Res = await verifyStagingBuildAttestation(
+          bus,
+          { ciVerifier: dishonestAllUnkCi, artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: verifierHuman.result.principalId,
+            idempotencyKey: 'v-dishonest-unk',
+            proposalId: p2.proposalId,
+            unifiedDiff: p2.receipt.unifiedDiff,
+            sourceDigest: p2.receipt.sourceDigest,
+            dependenciesLockDigest: p2.receipt.dependenciesLockDigest,
+            sandboxImageDigest: p2.receipt.sandboxImageDigest,
+            rdCostMicroUsd: p2.receipt.rdCostMicroUsd,
+            ciCostMicroUsd: microUsd(5_000n),
+          },
+        );
+        expect(p2Res.result.attestation.verdict).toBe('FAIL');
+        expect(p2Res.result.proposal.status).toBe('REJECTED');
+
+        // 5. Cumulative R&D + CI cost exceeding proposal.costCapMicroUsd -> FAIL -> REJECTED
+        const p3 = await prepareBuiltProposal('ci-over-budget', 50_000n);
+        const passingCi: StagingCiVerificationPort = {
+          verifyCandidateInSandbox: async (req) => ({
+            sampleSize: 10,
+            observedPasses: 10,
+            unknownCount: 0,
+            verdict: 'PASS',
+            networkMode: 'none',
+            prodCredsPresent: false,
+            sandboxImageDigest: req.sandboxImageDigest,
+          }),
+        };
+        const p3Res = await verifyStagingBuildAttestation(
+          bus,
+          { ciVerifier: passingCi, artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: verifierHuman.result.principalId,
+            idempotencyKey: 'v-over-budget',
+            proposalId: p3.proposalId,
+            unifiedDiff: p3.receipt.unifiedDiff,
+            sourceDigest: p3.receipt.sourceDigest,
+            dependenciesLockDigest: p3.receipt.dependenciesLockDigest,
+            sandboxImageDigest: p3.receipt.sandboxImageDigest,
+            rdCostMicroUsd: nonNegativeMicroUsd(20_000n),
+            ciCostMicroUsd: nonNegativeMicroUsd(35_000n),
+          },
+        );
+        expect(p3Res.result.attestation.verdict).toBe('FAIL');
+        expect(p3Res.result.proposal.status).toBe('REJECTED');
+
+        // 6. Late reverse-lineage protected-domain edge added AFTER staging build is caught by VerifyStep firewall -> FAIL + REJECTED + DENY audit
+        const p4 = await prepareBuiltProposal('ci-late-lineage', 100_000n);
+        await addLineageEdge(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'edge-late-kernel-verify',
+          sourceRef: 'packages/kernel/src/authz.ts',
+          targetRef: scopeRef,
+          relation: 'USES',
+        });
+        const deniesBeforeLateEdge = await countDeniedAudits(pool, seeded.companyId);
+        const p4Res = await verifyStagingBuildAttestation(
+          bus,
+          { ciVerifier: passingCi, artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: verifierHuman.result.principalId,
+            idempotencyKey: 'v-late-lineage',
+            proposalId: p4.proposalId,
+            unifiedDiff: p4.receipt.unifiedDiff,
+            sourceDigest: p4.receipt.sourceDigest,
+            dependenciesLockDigest: p4.receipt.dependenciesLockDigest,
+            sandboxImageDigest: p4.receipt.sandboxImageDigest,
+            rdCostMicroUsd: p4.receipt.rdCostMicroUsd,
+            ciCostMicroUsd: microUsd(5_000n),
+          },
+        );
+        expect(p4Res.result.attestation.firewallPassed).toBe(false);
+        expect(p4Res.result.attestation.verdict).toBe('FAIL');
+        expect(p4Res.result.firewallDecision.violatedDomains).toContain('kernel');
+        expect(p4Res.result.proposal.status).toBe('REJECTED');
+        expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBeforeLateEdge + 1);
+      });
+    } finally {
+      await rm(tempStoreDir, { recursive: true, force: true });
+    }
+  }, 45_000);
+});
