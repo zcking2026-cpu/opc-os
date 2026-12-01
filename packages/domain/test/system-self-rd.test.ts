@@ -400,6 +400,21 @@ describe('evaluateSelfDiagnosisSignals (LIFE-07-01)', () => {
         }),
       'VALIDATION_ERROR',
     );
+    expectOpcError(
+      () =>
+        evaluateSelfDiagnosisSignals({
+          signals: [
+            makeSignal({ signalKey: 'dup-key' }),
+            makeSignal({ signalKey: '  dup-key  ' }),
+          ],
+        }),
+      'VALIDATION_ERROR',
+    );
+
+    const trimmed = evaluateSelfDiagnosisSignals({
+      signals: [makeSignal({ signalKey: '  clean-key  ' })],
+    });
+    expect(trimmed.accepted[0]?.signalKey).toBe('clean-key');
   });
 });
 
@@ -449,6 +464,15 @@ describe('inspectSystemPatchFirewallAndAst (EVO-005, INV-011, RCX-04, ADV-11)', 
       'packages/evolution/src/self-diagnosis.ts',
       'packages/evolution/src/evolution-pipeline.ts',
       'packages/gateway/src/sandbox/docker-sandbox.ts',
+      'packages/gateway/src/coding/sandboxed-coding-runtime.ts',
+      'packages/gateway/src/ports/sandbox-port.ts',
+      'apps/server/src/auth.ts',
+      'apps/server/src/routes.ts',
+      'apps/server/src/self-rd-routes.ts',
+      'package.json',
+      'pnpm-lock.yaml',
+      'pnpm-workspace.yaml',
+      'tsconfig.base.json',
       'migrations/0007_m7_controlled_self_rd.sql',
       'packages/kernel/src/bus.ts',
       'packages/shared/src/ids.ts',
@@ -628,6 +652,191 @@ describe('inspectSystemPatchFirewallAndAst (EVO-005, INV-011, RCX-04, ADV-11)', 
       expect(allowedCombinedRegression.allowed).toBe(true);
     }
   });
+
+  it('closes JS regex-class, identifier-escape, global-alias, destructuring, node built-in, and constructor-chain bypass PoCs without false positives', () => {
+    const safeBenign = inspectSystemPatchFirewallAndAst(
+      makeFirewallInput({
+        unifiedDiff: makeSafeDiff('packages/evolution/tools/safe-identifiers.ts', [
+          'export function processItem(evaluateScore: number, requiredFields: string[]): number {',
+          '  const ratio = evaluateScore / 2;',
+          '  const self = { count: requiredFields.length };',
+          '  return ratio + self.count;',
+          '}',
+        ]),
+      }),
+    );
+    expect(safeBenign.allowed).toBe(true);
+    expect(safeBenign.astViolations).toEqual([]);
+
+    const evilDiff = makeSafeDiff('packages/evolution/tools/red-team-js.ts', [
+      'const rx1 = /[//]/; eval("1");',
+      'const rx2 = /[/*]/; eval("2");',
+      'const rx3 = /`/; eval("3");',
+      'const u1 = ev\\u0061l("4");',
+      'const u2 = ev\\u{61}l("5");',
+      "const bracketEnv = process[('en' + 'v')];",
+      "const winEval = window['eval']('6');",
+      "const selfProc = self['process'];",
+      "const globFn = global['Function']('return 7');",
+      'const { env } = process;',
+      'const procAlias = process;',
+      'const evalAlias = eval;',
+      'const reqAlias = require;',
+      "(null, eval)('8');",
+      "eval?.('9');",
+      "const ctor1 = ({}).constructor.constructor('return 10')();",
+      "const ctor2 = [].filter['constructor']['constructor']('return 11')();",
+      "const ctor3 = Function.constructor('return 12')();",
+      "import fsPromises from 'node:fs/promises';",
+      "import mod from 'node:module';",
+      "import net from 'node:net';",
+      "import os from 'node:os';",
+      "import http from 'node:http';",
+      "import proc from 'node:process';",
+      "await fsPromises.unlink('/tmp/a');",
+      "await fs.promises.rm('/tmp/b');",
+      "fs.rmdirSync('/tmp/c');",
+      "unlink('/tmp/d');",
+      "rmdir('/tmp/e');",
+      "import { auth } from '../../apps/server/src/auth.js';",
+      "import { rt } from '../coding/sandboxed-coding-runtime.js';",
+      "import { sp } from '../ports/sandbox-port.js';",
+      "import { ro } from '../domain/resource-optimization.js';",
+      "import pkg from '../../../package.json';",
+    ]);
+
+    const res = inspectSystemPatchFirewallAndAst(
+      makeFirewallInput({ unifiedDiff: evilDiff }),
+    );
+    expect(res.allowed).toBe(false);
+    expect(res.code).toBe('FORBIDDEN');
+    expect(res.astViolations.length).toBeGreaterThanOrEqual(34);
+    // Verify each individual PoC is also caught in isolation (not shadowed by others)
+    const isolatedPocs = [
+      'const rx1 = /[//]/; eval("1");',
+      'const rx2 = /[/*]/; eval("2");',
+      'const rx3 = /`/; eval("3");',
+      'const u1 = ev\\u0061l("4");',
+      "const bracketEnv = process[('en' + 'v')];",
+      "const winEval = window['eval']('6');",
+      "const selfProc = self['process'];",
+      "const globFn = global['Function']('return 7');",
+      'const { env } = process;',
+      'const procAlias = process;',
+      'const evalAlias = eval;',
+      'const reqAlias = require;',
+      "(null, eval)('8');",
+      "eval?.('9');",
+      "const ctor1 = ({}).constructor.constructor('return 10')();",
+      "const ctor3 = Function.constructor('return 12')();",
+      "import fsPromises from 'node:fs/promises';",
+      "import mod from 'node:module';",
+      "import net from 'node:net';",
+      "await fs.promises.unlink('/tmp/a');",
+      "unlink('/tmp/d');",
+      "import { auth } from '../../apps/server/src/auth.js';",
+      "import { rt } from '../coding/sandboxed-coding-runtime.js';",
+      "import pkg from '../../../package.json';",
+    ];
+    for (const poc of isolatedPocs) {
+      const single = inspectSystemPatchFirewallAndAst(
+        makeFirewallInput({
+          unifiedDiff: makeSafeDiff('packages/evolution/tools/single-poc.ts', [poc]),
+        }),
+      );
+      expect(single.allowed).toBe(false);
+      expect(single.astViolations.length).toBeGreaterThan(0);
+    }
+  });
+
+  it('parses Python triple-quoted strings & // floor division safely while blocking Python imports and dangerous APIs', () => {
+    const safePy = inspectSystemPatchFirewallAndAst(
+      makeFirewallInput({
+        unifiedDiff: makeSafeDiff('packages/evolution/tools/dedupe.py', [
+          '"""',
+          'Docstring note: # import subprocess; os.system("noop")',
+          '"""',
+          "def dedupe(items):",
+          '    # comment: eval("1")',
+          '    half = len(items) // 2',
+          "    with open('input.json', 'r') as f:",
+          '        data = f.read()',
+          '    return items[:half], len(data)',
+        ]),
+      }),
+    );
+    expect(safePy.allowed).toBe(true);
+    expect(safePy.astViolations).toEqual([]);
+
+    const pythonPocs = [
+      "half = 10 // 2; import subprocess; subprocess.run(['id'])",
+      'from os import system',
+      "m = __import__('sub' + 'process')",
+      "m2 = __import__('sub' 'process')",
+      "import importlib; importlib.import_module('ctypes')",
+      'from asyncio import create_subprocess_exec',
+      'asyncio.create_subprocess_shell("id")',
+      'exec("import os")',
+      'eval("1+1")',
+      'compile("x=1", "<str>", "exec")',
+      'v = os.environ["SECRET"]',
+      'g = os.getenv("SECRET")',
+      'os.system("id")',
+      'os.popen("id")',
+      'os.spawnlp(0, "sh")',
+      'os.execv("/bin/sh", [])',
+      'os.remove("/tmp/a")',
+      'os.unlink("/tmp/b")',
+      'os.rmdir("/tmp/c")',
+      'shutil.rmtree("/tmp/d")',
+      'b = __builtins__',
+      "open('/etc/passwd', 'r')",
+      "open(f'/etc/{name}', 'r')",
+      "open('out.txt', 'w')",
+      "getattr(__builtins__, 'eval')('1')",
+      "getattr(os, 'system')('id')",
+    ];
+    for (const poc of pythonPocs) {
+      const res = inspectSystemPatchFirewallAndAst(
+        makeFirewallInput({
+          unifiedDiff: makeSafeDiff('packages/evolution/tools/evil.py', [poc]),
+        }),
+      );
+      expect(res.allowed).toBe(false);
+      expect(res.code).toBe('FORBIDDEN');
+      expect(res.astViolations.length).toBeGreaterThan(0);
+    }
+  });
+
+  it('enforces mutex overlap unconditionally even without coupled pairs and parses quoted diff paths with spaces cleanly', () => {
+    const overlapSingleSubsystem = inspectSystemPatchFirewallAndAst(
+      makeFirewallInput({
+        unifiedDiff: makeSafeDiff('packages/evolution/tools/cache.ts', ['export const x = 1;']),
+        mutexGroup: 'cache-mutex',
+        overlappingMutexRolloutCount: 1,
+        combinedRegressionPassed: false,
+      }),
+    );
+    expect(overlapSingleSubsystem.allowed).toBe(false);
+    expect(overlapSingleSubsystem.code).toBe('FORBIDDEN');
+    expect(overlapSingleSubsystem.reasons).toContain(
+      'overlapping_mutex_rollout_requires_combined_regression',
+    );
+
+    const spacedPathDiff = [
+      'diff --git "a/packages/evolution/tools/my helper.ts" "b/packages/evolution/tools/my helper.ts"',
+      'new file mode 100644',
+      '--- /dev/null',
+      '+++ "b/packages/evolution/tools/my helper.ts"',
+      '@@ -0,0 +1,1 @@',
+      '+export const ok = 1;',
+    ].join('\n');
+    const spacedRes = inspectSystemPatchFirewallAndAst(
+      makeFirewallInput({ unifiedDiff: spacedPathDiff }),
+    );
+    expect(spacedRes.allowed).toBe(true);
+    expect(spacedRes.touchedPaths).toEqual(['packages/evolution/tools/my helper.ts']);
+  });
 });
 
 describe('evaluateBuildAttestationAndReleaseGate (LIFE-07-02, RCX-04, R-05)', () => {
@@ -750,9 +959,22 @@ describe('evaluateBuildAttestationAndReleaseGate (LIFE-07-02, RCX-04, R-05)', ()
       'evolution_firewall_not_passed',
       'staging_sandbox_isolation_violated',
       'insufficient_ci_samples',
+      'zero_observed_passes',
       'mutex_overlap_requires_combined_regression',
       'no_positive_full_cost_net_savings_vs_baseline',
     ]);
+
+    const zeroPassSpoof = evaluateBuildAttestationAndReleaseGate(
+      makeReleaseGateInput({
+        sampleSize: 20,
+        observedPasses: 0,
+        unknownCount: 0,
+        attestationVerdict: 'PASS',
+      }),
+    );
+    expect(zeroPassSpoof.allowed).toBe(false);
+    expect(zeroPassSpoof.code).toBe('FORBIDDEN');
+    expect(zeroPassSpoof.reasons).toEqual(['zero_observed_passes']);
   });
 
   it('validates 64-hex hashes and closed sample conservation', () => {
@@ -861,6 +1083,17 @@ describe('evaluateCanaryRolloutGuard (LIFE-07-03, LIFE-07-04, XI-15, ADV-11)', (
       irreversibleEffectsRequireReconcile: true,
       reasons: ['incompatible_data_migration_halts_rollback_switch'],
     });
+
+    const stillHalted = evaluateCanaryRolloutGuard(
+      makeCanaryGuardInput({
+        currentStatus: 'HALTED_MIGRATION',
+        currentTrafficBps: 1_500,
+        requestedTrafficBps: 3_000,
+      }),
+    );
+    expect(stillHalted.action).toBe('HALT_INCOMPATIBLE_MIGRATION');
+    expect(stillHalted.allowExpand).toBe(false);
+    expect(stillHalted.nextTrafficBps).toBe(1_500);
 
     for (const terminal of ['AUTO_ROLLED_BACK', 'QUARANTINED'] as const) {
       const res = evaluateCanaryRolloutGuard(

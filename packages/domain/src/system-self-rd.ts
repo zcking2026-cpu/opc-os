@@ -191,6 +191,30 @@ const FORBIDDEN_EXACT_IMPORT_PACKAGES: ReadonlySet<string> = new Set([
   'node:worker_threads',
   'inspector',
   'node:inspector',
+  'fs',
+  'node:fs',
+  'fs/promises',
+  'node:fs/promises',
+  'module',
+  'node:module',
+  'os',
+  'node:os',
+  'net',
+  'node:net',
+  'http',
+  'node:http',
+  'https',
+  'node:https',
+  'dgram',
+  'node:dgram',
+  'dns',
+  'node:dns',
+  'cluster',
+  'node:cluster',
+  'process',
+  'node:process',
+  'tls',
+  'node:tls',
 ]);
 
 const PROTECTED_IMPORT_SEGMENT_TOKENS: ReadonlySet<string> = new Set([
@@ -215,6 +239,59 @@ const PROTECTED_IMPORT_SEGMENT_TOKENS: ReadonlySet<string> = new Set([
   'sandbox',
   'self_diagnosis',
   'evolution_pipeline',
+  'domain',
+  'self_rd_routes',
+  'auth',
+  'routes',
+  'sandboxed_coding_runtime',
+  'sandbox_port',
+  'resource_optimization',
+  'maturity_continuity',
+  'business_ops',
+]);
+
+const FORBIDDEN_PYTHON_MODULES: ReadonlySet<string> = new Set([
+  'subprocess',
+  'os',
+  'sys',
+  'shutil',
+  'socket',
+  'http',
+  'urllib',
+  'requests',
+  'ctypes',
+  'importlib',
+  'pty',
+  'fcntl',
+  'resource',
+  'multiprocessing',
+  'psycopg',
+  'psycopg2',
+  'asyncpg',
+  'sqlite3',
+  'pathlib',
+  'signal',
+  'threading',
+  'builtins',
+]);
+
+const REGEX_PRECEDING_KEYWORDS: ReadonlySet<string> = new Set([
+  'return',
+  'throw',
+  'case',
+  'default',
+  'else',
+  'do',
+  'typeof',
+  'void',
+  'delete',
+  'await',
+  'yield',
+  'in',
+  'instanceof',
+  'new',
+  'of',
+  'export',
 ]);
 
 const COUPLED_SUBSYSTEM_TOKENS: ReadonlySet<string> = new Set(
@@ -416,10 +493,18 @@ export function evaluateSelfDiagnosisSignals(
 
   const accepted: AcceptedDiagnosisSignal[] = [];
   const rejected: RejectedDiagnosisSignal[] = [];
+  const seenSignalKeys = new Set<string>();
 
   for (let i = 0; i < rootObj['signals'].length; i += 1) {
     const raw = assertPlainObject(`signals[${i}]`, rootObj['signals'][i]);
-    const signalKey = assertNonBlankString(`signals[${i}].signalKey`, raw['signalKey']);
+    const signalKey = assertNonBlankString(`signals[${i}].signalKey`, raw['signalKey']).trim();
+    if (seenSignalKeys.has(signalKey)) {
+      throw new OpcError('VALIDATION_ERROR', `Duplicate signalKey in signals: ${signalKey}`, {
+        signalKey,
+        index: i,
+      });
+    }
+    seenSignalKeys.add(signalKey);
     const source = assertEnumMember<DiagnosisSignalSource>(
       `signals[${i}].source`,
       DIAGNOSIS_SIGNAL_SOURCE_SET,
@@ -561,6 +646,90 @@ interface DiffFileAddedBlock {
   readonly lines: readonly DiffAddedLine[];
 }
 
+function readNextDiffGitToken(
+  input: string,
+): { readonly ok: true; readonly token: string; readonly rest: string } | { readonly ok: false } {
+  const trimmed = input.trimStart();
+  if (trimmed.length === 0) {
+    return { ok: false };
+  }
+  if (trimmed.startsWith('"')) {
+    let out = '';
+    for (let i = 1; i < trimmed.length; i += 1) {
+      const ch = trimmed[i]!;
+      if (ch === '\\' && i + 1 < trimmed.length) {
+        out += trimmed[i + 1]!;
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        return { ok: true, token: out, rest: trimmed.slice(i + 1) };
+      }
+      out += ch;
+    }
+    return { ok: false };
+  }
+  const spaceIdx = trimmed.search(/\s/);
+  if (spaceIdx < 0) {
+    return { ok: true, token: trimmed, rest: '' };
+  }
+  return { ok: true, token: trimmed.slice(0, spaceIdx), rest: trimmed.slice(spaceIdx) };
+}
+
+function parseDiffGitHeaderPaths(rawRest: string): readonly string[] {
+  const trimmed = rawRest.trim();
+  if (trimmed.length === 0) {
+    return [];
+  }
+  if (trimmed.includes('"')) {
+    const first = readNextDiffGitToken(trimmed);
+    if (first.ok) {
+      const second = readNextDiffGitToken(first.rest);
+      const out: string[] = [];
+      for (const candidate of second.ok ? [first.token, second.token] : [first.token]) {
+        const cleaned = candidate.replace(GIT_PREFIX_REGEX, '');
+        if (cleaned.length > 0 && cleaned !== '/dev/null') {
+          out.push(cleaned);
+        }
+      }
+      return out;
+    }
+  }
+  const parts = trimmed.split(/\s+/);
+  if (parts.length === 2) {
+    const out: string[] = [];
+    for (const part of parts) {
+      const cleaned = part.replace(GIT_PREFIX_REGEX, '');
+      if (cleaned.length > 0 && cleaned !== '/dev/null') {
+        out.push(cleaned);
+      }
+    }
+    return out;
+  }
+  for (const prefix2 of ['b/', 'w/', 'o/'] as const) {
+    const marker = ` ${prefix2}`;
+    let searchFrom = 0;
+    while (searchFrom < trimmed.length) {
+      const midIdx = trimmed.indexOf(marker, searchFrom);
+      if (midIdx < 0) {
+        break;
+      }
+      const leftRaw = trimmed.slice(0, midIdx);
+      const rightRaw = trimmed.slice(midIdx + 1);
+      if (GIT_PREFIX_REGEX.test(leftRaw) && GIT_PREFIX_REGEX.test(rightRaw)) {
+        const left = leftRaw.replace(GIT_PREFIX_REGEX, '');
+        const right = rightRaw.replace(GIT_PREFIX_REGEX, '');
+        if (left.length > 0 && left === right) {
+          return [left];
+        }
+      }
+      searchFrom = midIdx + 1;
+    }
+  }
+  const fallback = trimmed.replace(GIT_PREFIX_REGEX, '');
+  return fallback.length > 0 && fallback !== '/dev/null' ? [fallback] : [];
+}
+
 function stripDiffHeaderPath(rawRest: string): string | undefined {
   const trimmed = rawRest.trimStart();
   if (trimmed.length === 0) {
@@ -616,14 +785,11 @@ function collectAddedDiffBlocksAndHeaders(unifiedDiff: string): {
       inHunk = false;
       oldRemaining = 0;
       newRemaining = 0;
-      const tokens = line.slice('diff --git '.length).trim().split(/\s+/);
+      const parsedPaths = parseDiffGitHeaderPaths(line.slice('diff --git '.length));
       let blockPath: string | undefined;
-      for (const tok of tokens) {
-        const cleaned = tok.replace(/^"|"$/g, '').replace(GIT_PREFIX_REGEX, '');
-        if (cleaned.length > 0 && cleaned !== '/dev/null') {
-          recordHeaderPath(cleaned);
-          blockPath = cleaned;
-        }
+      for (const cleaned of parsedPaths) {
+        recordHeaderPath(cleaned);
+        blockPath = cleaned;
       }
       currentBlock = { path: blockPath, lines: [] };
       blocks.push(currentBlock);
@@ -711,19 +877,145 @@ function collectAddedDiffBlocksAndHeaders(unifiedDiff: string): {
 
 function stripCommentsStringAware(source: string, isPython: boolean): string {
   const out: string[] = [];
-  type LexState =
+
+  if (isPython) {
+    type PyState =
+      | 'NORMAL'
+      | 'LINE_COMMENT'
+      | 'SINGLE_QUOTE'
+      | 'DOUBLE_QUOTE'
+      | 'PY_TRIPLE_SINGLE'
+      | 'PY_TRIPLE_DOUBLE';
+    let state: PyState = 'NORMAL';
+
+    for (let i = 0; i < source.length; i += 1) {
+      const ch = source[i]!;
+      if (state === 'LINE_COMMENT') {
+        if (ch === '\n') {
+          out.push('\n');
+          state = 'NORMAL';
+        } else {
+          out.push(' ');
+        }
+        continue;
+      }
+      if (state === 'PY_TRIPLE_SINGLE') {
+        if (source.slice(i, i + 3) === "'''") {
+          out.push("'''");
+          i += 2;
+          state = 'NORMAL';
+          continue;
+        }
+        if (ch === '\\' && i + 1 < source.length) {
+          out.push(ch, source[i + 1]!);
+          i += 1;
+          continue;
+        }
+        out.push(ch);
+        continue;
+      }
+      if (state === 'PY_TRIPLE_DOUBLE') {
+        if (source.slice(i, i + 3) === '"""') {
+          out.push('"""');
+          i += 2;
+          state = 'NORMAL';
+          continue;
+        }
+        if (ch === '\\' && i + 1 < source.length) {
+          out.push(ch, source[i + 1]!);
+          i += 1;
+          continue;
+        }
+        out.push(ch);
+        continue;
+      }
+      if (state === 'SINGLE_QUOTE' || state === 'DOUBLE_QUOTE') {
+        const quoteChar = state === 'SINGLE_QUOTE' ? "'" : '"';
+        out.push(ch);
+        if (ch === '\\' && i + 1 < source.length) {
+          out.push(source[i + 1]!);
+          i += 1;
+          continue;
+        }
+        if (ch === quoteChar || ch === '\n') {
+          state = 'NORMAL';
+        }
+        continue;
+      }
+
+      // NORMAL in Python: only `#` starts comments; `//` floor division is preserved.
+      if (ch === '#') {
+        out.push(' ');
+        state = 'LINE_COMMENT';
+        continue;
+      }
+      if (source.slice(i, i + 3) === "'''") {
+        out.push("'''");
+        i += 2;
+        state = 'PY_TRIPLE_SINGLE';
+        continue;
+      }
+      if (source.slice(i, i + 3) === '"""') {
+        out.push('"""');
+        i += 2;
+        state = 'PY_TRIPLE_DOUBLE';
+        continue;
+      }
+      if (ch === "'") {
+        out.push(ch);
+        state = 'SINGLE_QUOTE';
+        continue;
+      }
+      if (ch === '"') {
+        out.push(ch);
+        state = 'DOUBLE_QUOTE';
+        continue;
+      }
+      out.push(ch);
+    }
+
+    return out.join('');
+  }
+
+  type JsLexState =
     | 'NORMAL'
     | 'LINE_COMMENT'
     | 'BLOCK_COMMENT'
     | 'SINGLE_QUOTE'
     | 'DOUBLE_QUOTE'
-    | 'TEMPLATE';
+    | 'TEMPLATE'
+    | 'REGEX'
+    | 'REGEX_CHAR_CLASS';
 
-  const stack: { state: LexState; templateBraceDepth: number }[] = [
-    { state: 'NORMAL', templateBraceDepth: 0 },
+  type TokenKind = 'REGEX_BEFORE' | 'WORD' | 'VALUE' | 'CLOSE';
+
+  const stack: {
+    state: JsLexState;
+    templateBraceDepth: number;
+    lastTokenKind: TokenKind;
+    lastWord: string;
+    wordBuffer: string;
+  }[] = [
+    {
+      state: 'NORMAL',
+      templateBraceDepth: 0,
+      lastTokenKind: 'REGEX_BEFORE',
+      lastWord: '',
+      wordBuffer: '',
+    },
   ];
 
-  const current = (): { state: LexState; templateBraceDepth: number } => stack[stack.length - 1]!;
+  const current = (): (typeof stack)[number] => stack[stack.length - 1]!;
+  const flushWord = (frame: (typeof stack)[number]): void => {
+    if (frame.wordBuffer.length > 0) {
+      frame.lastWord = frame.wordBuffer;
+      frame.lastTokenKind = 'WORD';
+      frame.wordBuffer = '';
+    }
+  };
+  const canStartRegex = (frame: (typeof stack)[number]): boolean =>
+    frame.lastTokenKind === 'REGEX_BEFORE' ||
+    (frame.lastTokenKind === 'WORD' && REGEX_PRECEDING_KEYWORDS.has(frame.lastWord));
 
   for (let i = 0; i < source.length; i += 1) {
     const ch = source[i]!;
@@ -763,6 +1055,7 @@ function stripCommentsStringAware(source: string, isPython: boolean): string {
       }
       if (ch === quoteChar || ch === '\n') {
         stack.pop();
+        current().lastTokenKind = 'VALUE';
       }
       continue;
     }
@@ -777,46 +1070,171 @@ function stripCommentsStringAware(source: string, isPython: boolean): string {
       if (ch === '$' && next === '{') {
         out.push('{');
         i += 1;
-        stack.push({ state: 'NORMAL', templateBraceDepth: 1 });
+        stack.push({
+          state: 'NORMAL',
+          templateBraceDepth: 1,
+          lastTokenKind: 'REGEX_BEFORE',
+          lastWord: '',
+          wordBuffer: '',
+        });
         continue;
       }
       if (ch === '`') {
         stack.pop();
+        current().lastTokenKind = 'VALUE';
+      }
+      continue;
+    }
+
+    if (frame.state === 'REGEX') {
+      out.push(ch);
+      if (ch === '\\' && i + 1 < source.length) {
+        out.push(source[i + 1]!);
+        i += 1;
+        continue;
+      }
+      if (ch === '[') {
+        stack.push({
+          state: 'REGEX_CHAR_CLASS',
+          templateBraceDepth: 0,
+          lastTokenKind: 'REGEX_BEFORE',
+          lastWord: '',
+          wordBuffer: '',
+        });
+        continue;
+      }
+      if (ch === '/') {
+        stack.pop();
+        current().lastTokenKind = 'CLOSE';
+        continue;
+      }
+      if (ch === '\n') {
+        stack.pop();
+        current().lastTokenKind = 'REGEX_BEFORE';
+      }
+      continue;
+    }
+
+    if (frame.state === 'REGEX_CHAR_CLASS') {
+      out.push(ch);
+      if (ch === '\\' && i + 1 < source.length) {
+        out.push(source[i + 1]!);
+        i += 1;
+        continue;
+      }
+      if (ch === ']') {
+        stack.pop();
+        continue;
+      }
+      if (ch === '\n') {
+        stack.pop();
+        if (current().state === 'REGEX') {
+          stack.pop();
+        }
+        current().lastTokenKind = 'REGEX_BEFORE';
       }
       continue;
     }
 
     // NORMAL (or inside template `${...}`)
-    if (isPython && ch === '#') {
-      out.push(' ');
-      stack.push({ state: 'LINE_COMMENT', templateBraceDepth: 0 });
+    if (ch === '\\' && next === 'u') {
+      const decoded = decodeJsEscapeSequence(source, i);
+      if (decoded.consumed > 2) {
+        out.push(decoded.char);
+        if (/[A-Za-z0-9_$]/.test(decoded.char)) {
+          frame.wordBuffer += decoded.char;
+        } else {
+          flushWord(frame);
+          frame.lastTokenKind = 'REGEX_BEFORE';
+        }
+        i += decoded.consumed - 1;
+        continue;
+      }
+    }
+
+    if (/[A-Za-z0-9_$]/.test(ch)) {
+      frame.wordBuffer += ch;
+      out.push(ch);
       continue;
     }
-    if (ch === '/' && next === '/' && source[i - 1] !== '\\') {
+
+    flushWord(frame);
+
+    if (/\s/.test(ch)) {
+      out.push(ch);
+      continue;
+    }
+
+    if (ch === '/' && next === '/') {
       out.push(' ', ' ');
       i += 1;
-      stack.push({ state: 'LINE_COMMENT', templateBraceDepth: 0 });
+      stack.push({
+        state: 'LINE_COMMENT',
+        templateBraceDepth: 0,
+        lastTokenKind: 'REGEX_BEFORE',
+        lastWord: '',
+        wordBuffer: '',
+      });
       continue;
     }
     if (ch === '/' && next === '*') {
       out.push(' ', ' ');
       i += 1;
-      stack.push({ state: 'BLOCK_COMMENT', templateBraceDepth: 0 });
+      stack.push({
+        state: 'BLOCK_COMMENT',
+        templateBraceDepth: 0,
+        lastTokenKind: 'REGEX_BEFORE',
+        lastWord: '',
+        wordBuffer: '',
+      });
+      continue;
+    }
+    if (ch === '/') {
+      out.push(ch);
+      if (canStartRegex(frame)) {
+        stack.push({
+          state: 'REGEX',
+          templateBraceDepth: 0,
+          lastTokenKind: 'REGEX_BEFORE',
+          lastWord: '',
+          wordBuffer: '',
+        });
+      } else {
+        frame.lastTokenKind = 'REGEX_BEFORE';
+      }
       continue;
     }
     if (ch === "'") {
       out.push(ch);
-      stack.push({ state: 'SINGLE_QUOTE', templateBraceDepth: 0 });
+      stack.push({
+        state: 'SINGLE_QUOTE',
+        templateBraceDepth: 0,
+        lastTokenKind: 'VALUE',
+        lastWord: '',
+        wordBuffer: '',
+      });
       continue;
     }
     if (ch === '"') {
       out.push(ch);
-      stack.push({ state: 'DOUBLE_QUOTE', templateBraceDepth: 0 });
+      stack.push({
+        state: 'DOUBLE_QUOTE',
+        templateBraceDepth: 0,
+        lastTokenKind: 'VALUE',
+        lastWord: '',
+        wordBuffer: '',
+      });
       continue;
     }
     if (ch === '`') {
       out.push(ch);
-      stack.push({ state: 'TEMPLATE', templateBraceDepth: 0 });
+      stack.push({
+        state: 'TEMPLATE',
+        templateBraceDepth: 0,
+        lastTokenKind: 'VALUE',
+        lastWord: '',
+        wordBuffer: '',
+      });
       continue;
     }
 
@@ -831,6 +1249,19 @@ function stripCommentsStringAware(source: string, isPython: boolean): string {
           continue;
         }
       }
+    }
+
+    if (ch === ')' || ch === ']') {
+      frame.lastTokenKind = 'CLOSE';
+    } else if ((ch === '+' && next === '+') || (ch === '-' && next === '-')) {
+      out.push(ch, next);
+      i += 1;
+      frame.lastTokenKind = 'CLOSE';
+      continue;
+    } else if (ch === '.') {
+      frame.lastTokenKind = 'VALUE';
+    } else {
+      frame.lastTokenKind = 'REGEX_BEFORE';
     }
 
     out.push(ch);
@@ -1029,23 +1460,186 @@ function decodeNormalizedSingleQuotedLiteral(body: string): string {
   return out;
 }
 
-/**
- * Normalizes JS string escapes (`\x`, `\u`, `\u{...}`), static template interpolations,
- * and `+` string literal concatenations into single-quoted `'...'` literals while preserving
- * exact `\n` line counts so character-offset -> diff-line lookup stays exact.
- */
-function normalizeStringLiteralsPreserveLines(stripped: string): string {
+function tryReadPythonTripleQuotedLiteral(
+  source: string,
+  startIdx: number,
+  isRaw: boolean,
+): ParsedStringLiteral {
+  const quoteTriple = source.slice(startIdx, startIdx + 3);
+  let value = '';
+  let newlineCount = 0;
+
+  for (let i = startIdx + 3; i < source.length; i += 1) {
+    if (source.slice(i, i + 3) === quoteTriple) {
+      return { ok: true, value, endIdx: i + 3, newlineCount };
+    }
+    const ch = source[i]!;
+    if (ch === '\n') {
+      newlineCount += 1;
+      value += ch;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < source.length) {
+      if (source[i + 1] === '\n') {
+        newlineCount += 1;
+        i += 1;
+        continue;
+      }
+      if (isRaw) {
+        value += ch + source[i + 1]!;
+        i += 1;
+        continue;
+      }
+      const decoded = decodeJsEscapeSequence(source, i);
+      value += decoded.char;
+      i += decoded.consumed - 1;
+      continue;
+    }
+    value += ch;
+  }
+
+  return { ok: false, value: '', endIdx: startIdx + 1, newlineCount: 0 };
+}
+
+function tryReadPythonLiteralAt(
+  source: string,
+  startIdx: number,
+): ParsedStringLiteral {
+  let cursor = startIdx;
+  let prefix = '';
+  const prevChar = startIdx > 0 ? source[startIdx - 1] : undefined;
+  if (prevChar === undefined || !/[\w$]/.test(prevChar)) {
+    while (
+      cursor < source.length &&
+      prefix.length < 2 &&
+      /[rRfFbBuU]/.test(source[cursor]!)
+    ) {
+      prefix += source[cursor]!;
+      cursor += 1;
+    }
+  }
+
+  const quote = source[cursor];
+  if (quote !== "'" && quote !== '"') {
+    return { ok: false, value: '', endIdx: startIdx + 1, newlineCount: 0 };
+  }
+
+  const isRaw = /[rR]/.test(prefix);
+  const isFString = /[fF]/.test(prefix);
+  const isTriple = source.slice(cursor, cursor + 3) === quote.repeat(3);
+
+  const parsed = isTriple
+    ? tryReadPythonTripleQuotedLiteral(source, cursor, isRaw)
+    : isRaw
+      ? tryReadQuotedLiteralRaw(source, cursor)
+      : tryReadQuotedLiteral(source, cursor);
+  if (!parsed.ok) {
+    return { ok: false, value: '', endIdx: startIdx + 1, newlineCount: 0 };
+  }
+  if (isFString && parsed.value.includes('{')) {
+    return { ok: false, value: '', endIdx: startIdx + 1, newlineCount: 0 };
+  }
+  return parsed;
+}
+
+function tryReadQuotedLiteralRaw(source: string, startIdx: number): ParsedStringLiteral {
+  const quote = source[startIdx]!;
+  let value = '';
+  let newlineCount = 0;
+
+  for (let i = startIdx + 1; i < source.length; i += 1) {
+    const ch = source[i]!;
+    if (ch === '\n') {
+      return { ok: false, value: '', endIdx: startIdx + 1, newlineCount: 0 };
+    }
+    if (ch === quote) {
+      return { ok: true, value, endIdx: i + 1, newlineCount };
+    }
+    if (ch === '\\' && i + 1 < source.length) {
+      if (source[i + 1] === '\n') {
+        newlineCount += 1;
+        i += 1;
+        continue;
+      }
+      value += ch + source[i + 1]!;
+      i += 1;
+      continue;
+    }
+    value += ch;
+  }
+
+  return { ok: false, value: '', endIdx: startIdx + 1, newlineCount: 0 };
+}
+
+function lastNonWhitespaceChar(chars: readonly string[]): string | undefined {
+  for (let i = chars.length - 1; i >= 0; i -= 1) {
+    const c = chars[i]!;
+    if (!/\s/.test(c)) {
+      return c;
+    }
+  }
+  return undefined;
+}
+
+function normalizeStringLiteralsSinglePass(stripped: string, isPython: boolean): string {
   const out: string[] = [];
 
   for (let i = 0; i < stripped.length; i += 1) {
     const ch = stripped[i]!;
-    if (ch !== "'" && ch !== '"' && ch !== '`') {
+
+    // Unwrap parenthesized single normalized string literal `('...')` when not a call argument
+    if (ch === '(') {
+      const prevNonWs = lastNonWhitespaceChar(out);
+      const canUnwrap =
+        prevNonWs === undefined ||
+        (!/[\w$).]/.test(prevNonWs) && prevNonWs !== ']');
+      if (canUnwrap) {
+        let scan = i + 1;
+        let parenNewlines = 0;
+        while (scan < stripped.length && /\s/.test(stripped[scan]!)) {
+          if (stripped[scan] === '\n') {
+            parenNewlines += 1;
+          }
+          scan += 1;
+        }
+        const innerQuote = stripped[scan];
+        if (innerQuote === "'") {
+          const inner = tryReadQuotedLiteral(stripped, scan);
+          if (inner.ok) {
+            let after = inner.endIdx;
+            while (after < stripped.length && /\s/.test(stripped[after]!)) {
+              if (stripped[after] === '\n') {
+                parenNewlines += 1;
+              }
+              after += 1;
+            }
+            if (stripped[after] === ')') {
+              out.push(encodeNormalizedSingleQuotedLiteral(inner.value));
+              for (let n = 0; n < parenNewlines + inner.newlineCount; n += 1) {
+                out.push('\n');
+              }
+              i = after;
+              continue;
+            }
+          }
+        }
+      }
       out.push(ch);
       continue;
     }
 
-    const first =
-      ch === '`'
+    const isStringStarter = isPython
+      ? ch === "'" || ch === '"' || /[rRfFbBuU]/.test(ch)
+      : ch === "'" || ch === '"' || ch === '`';
+
+    if (!isStringStarter) {
+      out.push(ch);
+      continue;
+    }
+
+    const first = isPython
+      ? tryReadPythonLiteralAt(stripped, i)
+      : ch === '`'
         ? tryReadStaticTemplateLiteral(stripped, i)
         : tryReadQuotedLiteral(stripped, i);
     if (!first.ok) {
@@ -1066,22 +1660,32 @@ function normalizeStringLiteralsPreserveLines(stripped: string): string {
         }
         scan += 1;
       }
-      if (stripped[scan] !== '+') {
-        break;
-      }
-      scan += 1;
-      while (scan < stripped.length && /\s/.test(stripped[scan]!)) {
-        if (stripped[scan] === '\n') {
-          scanNewlines += 1;
-        }
+      const hasPlus = stripped[scan] === '+';
+      if (hasPlus) {
         scan += 1;
-      }
-      const nextQuote = stripped[scan];
-      if (nextQuote !== "'" && nextQuote !== '"' && nextQuote !== '`') {
+        while (scan < stripped.length && /\s/.test(stripped[scan]!)) {
+          if (stripped[scan] === '\n') {
+            scanNewlines += 1;
+          }
+          scan += 1;
+        }
+      } else if (!isPython) {
         break;
       }
-      const nextParsed =
-        nextQuote === '`'
+      const nextStarter = stripped[scan];
+      if (nextStarter === undefined) {
+        break;
+      }
+      if (
+        isPython
+          ? nextStarter !== "'" && nextStarter !== '"' && !/[rRfFbBuU]/.test(nextStarter)
+          : nextStarter !== "'" && nextStarter !== '"' && nextStarter !== '`'
+      ) {
+        break;
+      }
+      const nextParsed = isPython
+        ? tryReadPythonLiteralAt(stripped, scan)
+        : nextStarter === '`'
           ? tryReadStaticTemplateLiteral(stripped, scan)
           : tryReadQuotedLiteral(stripped, scan);
       if (!nextParsed.ok) {
@@ -1099,6 +1703,55 @@ function normalizeStringLiteralsPreserveLines(stripped: string): string {
     i = cursor - 1;
   }
 
+  return out.join('');
+}
+
+/**
+ * Normalizes JS/Python string escapes (`\x`, `\u`, `\u{...}`), static template interpolations,
+ * parenthesized single string literals, and string concatenations into single-quoted `'...'` literals
+ * to a fixed point (up to 8 passes) while preserving exact `\n` line counts.
+ */
+function normalizeStringLiteralsPreserveLines(stripped: string, isPython: boolean): string {
+  let current = stripped;
+  for (let pass = 0; pass < 8; pass += 1) {
+    const next = normalizeStringLiteralsSinglePass(current, isPython);
+    if (next === current) {
+      break;
+    }
+    current = next;
+  }
+  return current;
+}
+
+function maskNormalizedStringContents(normalized: string): string {
+  const out: string[] = [];
+  for (let i = 0; i < normalized.length; i += 1) {
+    const ch = normalized[i]!;
+    if (ch !== "'") {
+      out.push(ch);
+      continue;
+    }
+    out.push("'");
+    let closed = false;
+    for (let j = i + 1; j < normalized.length; j += 1) {
+      const inner = normalized[j]!;
+      if (inner === '\\' && j + 1 < normalized.length) {
+        out.push(' ', ' ');
+        j += 1;
+        continue;
+      }
+      if (inner === "'") {
+        out.push("'");
+        i = j;
+        closed = true;
+        break;
+      }
+      out.push(inner === '\n' ? '\n' : ' ');
+    }
+    if (!closed) {
+      break;
+    }
+  }
   return out.join('');
 }
 
@@ -1120,12 +1773,15 @@ function classifyForbiddenImportSpecifier(specifier: string): string | null {
     normalized.startsWith('/') ||
     normalized.includes('/')
   ) {
+    if (collectM7ProtectedDomainsForPath(normalized).length > 0) {
+      return 'forbidden_relative_protected_import';
+    }
     const segments = normalized.split('/');
     for (const seg of segments) {
       if (seg === '' || seg === '.' || seg === '..') {
         continue;
       }
-      const noExt = seg.replace(/\.(?:[cm]?[jt]s|tsx|jsx|sql|json)$/, '');
+      const noExt = seg.replace(/\.(?:[cm]?[jt]s|tsx|jsx|sql|json|py)$/, '');
       const underscored = noExt.replaceAll('-', '_');
       if (PROTECTED_IMPORT_SEGMENT_TOKENS.has(underscored)) {
         return 'forbidden_relative_protected_import';
@@ -1174,6 +1830,120 @@ function formatAstSnippet(rawLine: string): string {
   return `${trimmed.slice(0, 197)}...`;
 }
 
+function classifyPythonModuleSpecifier(specifier: string): string | null {
+  const trimmed = specifier.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith('.')) {
+    const dotStripped = lower.replace(/^\.+/, '').replaceAll('.', '/');
+    if (dotStripped.length > 0) {
+      const rel = classifyForbiddenImportSpecifier(`./${dotStripped}`);
+      if (rel !== null) {
+        return rel;
+      }
+    }
+  }
+  const rootModule = lower.replace(/^\.+/, '').split('.')[0] ?? '';
+  if (FORBIDDEN_PYTHON_MODULES.has(rootModule)) {
+    return 'forbidden_import_specifier';
+  }
+  if (lower.startsWith('asyncio.subprocess') || lower.includes('create_subprocess')) {
+    return 'forbidden_import_specifier';
+  }
+  return null;
+}
+
+function splitTopLevelCallArgs(argText: string): string[] {
+  const args: string[] = [];
+  let current = '';
+  let inSingle = false;
+  let parenDepth = 0;
+
+  for (let i = 0; i < argText.length; i += 1) {
+    const ch = argText[i]!;
+    if (inSingle) {
+      current += ch;
+      if (ch === '\\' && i + 1 < argText.length) {
+        current += argText[i + 1]!;
+        i += 1;
+        continue;
+      }
+      if (ch === "'") {
+        inSingle = false;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      current += ch;
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') {
+      parenDepth += 1;
+      current += ch;
+      continue;
+    }
+    if (ch === ')' || ch === ']' || ch === '}') {
+      parenDepth = Math.max(0, parenDepth - 1);
+      current += ch;
+      continue;
+    }
+    if (ch === ',' && parenDepth === 0) {
+      args.push(current.trim());
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  if (current.trim().length > 0) {
+    args.push(current.trim());
+  }
+  return args;
+}
+
+function isSensitivePythonOpenPath(pathStr: string): boolean {
+  const lower = pathStr.trim().toLowerCase().replaceAll('\\', '/');
+  if (lower.startsWith('/') || lower.startsWith('~') || /^[a-z]:/i.test(lower)) {
+    return true;
+  }
+  if (collectM7ProtectedDomainsForPath(lower).length > 0) {
+    return true;
+  }
+  return /(?:^|\/)(?:\.\.|etc|proc|root|\.ssh|\.env|migrations|packages|apps)(?:\/|$)/i.test(
+    lower,
+  );
+}
+
+function isPythonReadOnlyMode(modeStr: string): boolean {
+  const trimmed = modeStr.trim();
+  return trimmed === 'r' || trimmed === 'rb' || trimmed === 'rt' || trimmed === 'br' || trimmed === 'tr';
+}
+
+function isStandaloneJsIdentifierSafePropertyKey(
+  maskedCode: string,
+  identStart: number,
+  identEnd: number,
+): boolean {
+  let after = identEnd;
+  while (after < maskedCode.length && /[ \t]/.test(maskedCode[after]!)) {
+    after += 1;
+  }
+  if (maskedCode[after] !== ':' && !(maskedCode[after] === '?' && maskedCode[after + 1] === ':')) {
+    return false;
+  }
+  let before = identStart - 1;
+  while (before >= 0 && /\s/.test(maskedCode[before]!)) {
+    before -= 1;
+  }
+  if (before < 0) {
+    return false;
+  }
+  const prevChar = maskedCode[before]!;
+  return prevChar === '{' || prevChar === ',' || prevChar === '(' || prevChar === ';';
+}
+
 function scanAddedDiffLinesAst(blocks: readonly DiffFileAddedBlock[]): AstViolation[] {
   const violations: AstViolation[] = [];
   const seen = new Set<string>();
@@ -1205,9 +1975,8 @@ function scanAddedDiffLinesAst(blocks: readonly DiffFileAddedBlock[]): AstViolat
     const isPython = block.path?.toLowerCase().endsWith('.py') ?? false;
     const rawJoined = block.lines.map((entry) => entry.text).join('\n');
     const stripped = stripCommentsStringAware(rawJoined, isPython);
-    const normalized = normalizeStringLiteralsPreserveLines(
-      normalizeStringLiteralsPreserveLines(stripped),
-    );
+    const normalized = normalizeStringLiteralsPreserveLines(stripped, isPython);
+    const maskedCode = maskNormalizedStringContents(normalized);
     const lineStarts = computeLineStarts(normalized);
     const rawLines = rawJoined.split('\n');
 
@@ -1218,6 +1987,131 @@ function scanAddedDiffLinesAst(blocks: readonly DiffFileAddedBlock[]): AstViolat
       const snippetRaw = rawLines[idx] ?? entry?.text ?? rule;
       pushViolation(diffLine, rule, snippetRaw, block.path);
     };
+
+    if (isPython) {
+      const pyImportPattern = /(?:^|[\n;])\s*import\s+([^\n;]+)/g;
+      let pyImportMatch: RegExpExecArray | null;
+      while ((pyImportMatch = pyImportPattern.exec(maskedCode)) !== null) {
+        const clause = pyImportMatch[1] ?? '';
+        for (const item of clause.split(',')) {
+          const modName = item.trim().split(/\s+as\s+/i)[0]?.trim() ?? '';
+          const rule = classifyPythonModuleSpecifier(modName);
+          if (rule !== null) {
+            recordMatchAtOffset(pyImportMatch.index + pyImportMatch[0].search(/\S/), rule);
+          }
+        }
+      }
+
+      const pyFromImportPattern =
+        /(?:^|[\n;])\s*from\s+([A-Za-z0-9_.]+)\s+import\s+(?:\(([^)]*)\)|([^\n;]+))/g;
+      let pyFromMatch: RegExpExecArray | null;
+      while ((pyFromMatch = pyFromImportPattern.exec(maskedCode)) !== null) {
+        const modName = pyFromMatch[1] ?? '';
+        const itemsRaw = pyFromMatch[2] ?? pyFromMatch[3] ?? '';
+        const modRule = classifyPythonModuleSpecifier(modName);
+        if (modRule !== null) {
+          recordMatchAtOffset(pyFromMatch.index + pyFromMatch[0].search(/\S/), modRule);
+        } else if (
+          modName.toLowerCase().startsWith('asyncio') &&
+          /(?:create_subprocess|\*)/.test(itemsRaw)
+        ) {
+          recordMatchAtOffset(
+            pyFromMatch.index + pyFromMatch[0].search(/\S/),
+            'forbidden_import_specifier',
+          );
+        }
+      }
+
+      const pyDynImportPattern =
+        /(?<![.\w])(?:__import__|importlib\s*\.\s*import_module|import_module)\s*\(\s*('((?:\\.|[^'\\])*)'|[^)'\s][^)]*)/g;
+      let pyDynMatch: RegExpExecArray | null;
+      while ((pyDynMatch = pyDynImportPattern.exec(normalized)) !== null) {
+        const literalBody = pyDynMatch[2];
+        if (literalBody !== undefined) {
+          const spec = decodeNormalizedSingleQuotedLiteral(literalBody);
+          const rule =
+            classifyPythonModuleSpecifier(spec) ?? classifyForbiddenImportSpecifier(spec);
+          if (rule !== null) {
+            recordMatchAtOffset(pyDynMatch.index, rule);
+          }
+        } else {
+          recordMatchAtOffset(pyDynMatch.index, 'forbidden_dynamic_import_or_require');
+        }
+      }
+
+      const pyOpenPattern = /(?<![.\w])open\s*\(([^)\n]{0,400})\)/g;
+      let openMatch: RegExpExecArray | null;
+      while ((openMatch = pyOpenPattern.exec(normalized)) !== null) {
+        const args = splitTopLevelCallArgs(openMatch[1] ?? '');
+        let unsafeOpen = false;
+        const firstArg = args[0];
+        if (firstArg !== undefined) {
+          if (firstArg.startsWith("'") && firstArg.endsWith("'")) {
+            const pathLiteral = decodeNormalizedSingleQuotedLiteral(firstArg.slice(1, -1));
+            if (isSensitivePythonOpenPath(pathLiteral)) {
+              unsafeOpen = true;
+            }
+          } else if (isSensitivePythonOpenPath(firstArg)) {
+            unsafeOpen = true;
+          }
+        }
+
+        let modeArg: string | undefined;
+        for (let a = 1; a < args.length; a += 1) {
+          const arg = args[a]!;
+          const kwMatch = /^mode\s*=\s*(.+)$/i.exec(arg);
+          if (kwMatch !== null) {
+            modeArg = kwMatch[1]!.trim();
+            break;
+          }
+          if (a === 1 && !arg.includes('=')) {
+            modeArg = arg;
+          }
+        }
+        if (modeArg !== undefined) {
+          if (modeArg.startsWith("'") && modeArg.endsWith("'")) {
+            const modeVal = decodeNormalizedSingleQuotedLiteral(modeArg.slice(1, -1));
+            if (!isPythonReadOnlyMode(modeVal)) {
+              unsafeOpen = true;
+            }
+          } else {
+            unsafeOpen = true;
+          }
+        }
+
+        if (unsafeOpen) {
+          recordMatchAtOffset(openMatch.index, 'forbidden_unsafe_file_open');
+        }
+      }
+
+      const pyDangerousPatterns: readonly { readonly rule: string; readonly regex: RegExp }[] = [
+        {
+          rule: 'forbidden_eval_or_function_constructor',
+          regex: /(?<![.\w])(?:exec|eval|compile)\s*\(/g,
+        },
+        {
+          rule: 'forbidden_process_env_access',
+          regex: /\bos\s*\.\s*(?:environ|getenv)\b/g,
+        },
+        {
+          rule: 'forbidden_destructive_fs_api',
+          regex: /\bos\s*\.\s*(?:remove|unlink|rmdir)\b|\bshutil\s*\.\s*rmtree\b/g,
+        },
+        {
+          rule: 'forbidden_process_or_require_escape',
+          regex:
+            /\bos\s*\.\s*(?:system|popen|spawn\w*|exec\w*)\b|\bsubprocess\s*\.\s*\w+|\basyncio\s*\.\s*create_subprocess\w*|\b__builtins__\b|\bgetattr\s*\(\s*(?:__builtins__|builtins|os|subprocess)\b/g,
+        },
+      ];
+
+      for (const { rule, regex } of pyDangerousPatterns) {
+        let pyDangerMatch: RegExpExecArray | null;
+        while ((pyDangerMatch = regex.exec(maskedCode)) !== null) {
+          recordMatchAtOffset(pyDangerMatch.index, rule);
+        }
+      }
+      continue;
+    }
 
     const importFromPatterns: readonly RegExp[] = [
       /(?:^|[;\n}])\s*import\s+'((?:\\.|[^'\\])*)'/g,
@@ -1252,32 +2146,64 @@ function scanAddedDiffLinesAst(blocks: readonly DiffFileAddedBlock[]): AstViolat
       }
     }
 
-    const dangerousPatterns: readonly { readonly rule: string; readonly regex: RegExp }[] = [
+    const dangerousPatterns: readonly {
+      readonly rule: string;
+      readonly regex: RegExp;
+      readonly target: 'normalized' | 'masked';
+    }[] = [
       {
         rule: 'forbidden_process_env_access',
+        target: 'normalized',
         regex: /\bprocess\s*(?:\?\.)?(?:\.\s*env\b|\[\s*'env'\s*\])/g,
       },
       {
         rule: 'forbidden_eval_or_function_constructor',
+        target: 'normalized',
         regex:
-          /(?<![.\w$])eval\s*\(|\(\s*\d+\s*,\s*eval\s*\)\s*\(|\bglobalThis\s*(?:\.\s*(?:eval|Function)\b|\[\s*(?:'eval'|'Function')\s*\])|\bnew\s+Function\s*\(|(?<![.\w$])Function\s*\(|\bReflect\s*\.\s*construct\s*\(\s*Function\b/g,
+          /(?<![.\w$])eval\s*(?:\?\.)?\s*\(|\(\s*(?:\d+|null|void\s+0)\s*,\s*eval\s*\)\s*\(|\b(?:globalThis|window|self|global)\s*(?:\?\.)?(?:\.\s*(?:eval|Function)\b|\[\s*(?:'eval'|'Function')\s*\])|\bnew\s+Function\s*\(|(?<![.\w$])Function\s*\(|\bReflect\s*\.\s*construct\s*\(\s*Function\b|(?:\.\s*constructor\b|\[\s*'constructor'\s*\])\s*(?:\?\.)?\s*(?:\.\s*constructor\b|\[\s*'constructor'\s*\])\s*(?:\?\.)?\s*\(|\bFunction\s*(?:\?\.)?\s*(?:\.\s*constructor\b|\[\s*'constructor'\s*\])\s*(?:\?\.)?\s*\(/g,
       },
       {
         rule: 'forbidden_destructive_fs_api',
+        target: 'normalized',
         regex:
-          /\bfs\s*(?:\.\s*promises\s*)?(?:\.\s*rm(?:Sync)?\b|\[\s*'rm(?:Sync)?'\s*\])|\brmSync\s*\(|\bunlinkSync\s*\(|\bfs\s*\.\s*promises\s*\.\s*unlink\b|\bfs\s*\[\s*'unlinkSync'\s*\]/g,
+          /\bfs(?:Promises)?\s*(?:\.\s*promises\b|\[\s*'promises'\s*\])?\s*(?:\.\s*(?:rm|rmSync|unlink|unlinkSync|rmdir|rmdirSync)\b|\[\s*'(?:rm|rmSync|unlink|unlinkSync|rmdir|rmdirSync)'\s*\])|(?<![.\w$])(?:rmSync|unlinkSync|rmdirSync|unlink|rmdir)\s*\(/g,
       },
       {
         rule: 'forbidden_process_or_require_escape',
+        target: 'normalized',
         regex:
-          /\bglobalThis\s*(?:\.\s*process\b|\[\s*'process'\s*\])|\bReflect\s*\.\s*get\s*\(\s*(?:process\b|globalThis\s*,\s*(?:'process'|'eval'|'Function'))|\brequire\s*(?:\.\s*cache\b|\[\s*'cache'\s*\])|\bprocess\s*(?:\?\.)?(?:\.\s*(?:binding|dlopen|mainModule|getBuiltinModule)\b|\[\s*'(?:binding|dlopen|mainModule|getBuiltinModule)'\s*\])/g,
+          /\b(?:globalThis|window|self|global)\s*(?:\?\.)?(?:\.\s*(?:process|require)\b|\[\s*(?:'process'|'require')\s*\])|\bReflect\s*\.\s*get\s*\(\s*(?:process\b|(?:globalThis|window|self|global)\s*,\s*(?:'process'|'eval'|'Function'|'require'))|\brequire\s*(?:\.\s*cache\b|\[\s*'cache'\s*\])|\bprocess\s*(?:\?\.)?(?:\.\s*(?:binding|dlopen|mainModule|getBuiltinModule)\b|\[\s*'(?:binding|dlopen|mainModule|getBuiltinModule)'\s*\])/g,
       },
     ];
 
-    for (const { rule, regex } of dangerousPatterns) {
+    for (const { rule, regex, target } of dangerousPatterns) {
+      const scanText = target === 'normalized' ? normalized : maskedCode;
       let dangerMatch: RegExpExecArray | null;
-      while ((dangerMatch = regex.exec(normalized)) !== null) {
+      while ((dangerMatch = regex.exec(scanText)) !== null) {
         recordMatchAtOffset(dangerMatch.index, rule);
+      }
+    }
+
+    // Catch standalone/aliased/destructured `process`, `eval`, `require` in non-property-key code
+    const standaloneIdentPattern = /(?<![.\w$])(process|eval|require)\b/g;
+    let identMatch: RegExpExecArray | null;
+    while ((identMatch = standaloneIdentPattern.exec(maskedCode)) !== null) {
+      const ident = identMatch[1]!;
+      const identStart = identMatch.index;
+      const identEnd = identStart + ident.length;
+      if (isStandaloneJsIdentifierSafePropertyKey(maskedCode, identStart, identEnd)) {
+        continue;
+      }
+      if (ident === 'require') {
+        const tail = maskedCode.slice(identEnd);
+        if (/^\s*(?:\.\s*resolve)?\s*\(\s*'/.test(tail)) {
+          continue;
+        }
+        recordMatchAtOffset(identStart, 'forbidden_process_or_require_escape');
+      } else if (ident === 'eval') {
+        recordMatchAtOffset(identStart, 'forbidden_eval_or_function_constructor');
+      } else {
+        recordMatchAtOffset(identStart, 'forbidden_process_or_require_escape');
       }
     }
   }
@@ -1325,13 +2251,24 @@ function collectM7ProtectedDomainsForPath(rawPath: string): ProtectedEvolutionDo
   if (/(?:^|\/)packages\/evolution\/(?:src|dist)(?:\/|$)/.test(lower)) {
     domains.add('evolution_firewall');
   }
-  if (/(?:^|\/)packages\/gateway\/(?:(?:src|dist)\/)?sandbox(?:\/|$)/.test(lower)) {
+  if (/(?:^|\/)packages\/gateway\/(?:(?:src|dist)\/)?(?:sandbox|coding|ports)(?:\/|$)/.test(lower)) {
     domains.add('evolution_firewall');
   }
   if (/(?:^|\/)packages\/gateway\/(?:src|dist)\/testing\/holdout-fixtures(?:\.|$)/.test(lower)) {
     domains.add('holdout_dataset');
   }
-  if (/(?:^|\/)apps\/server\/(?:src|dist)\/self-rd-routes(?:\.|$)/.test(lower)) {
+  if (/(?:^|\/)apps\/server(?:\/|$)/.test(lower)) {
+    domains.add('evolution_firewall');
+    if (/(?:^|\/)apps\/server\/(?:(?:src|dist)\/)?(?:auth|routes)(?:\.|\/|$)/.test(lower)) {
+      domains.add('authz_policy');
+    }
+  }
+  if (
+    /(?:^|\/)(?:package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|tsconfig(?:\.[^/]+)?\.json)$/.test(
+      lower,
+    )
+  ) {
+    domains.add('kernel');
     domains.add('evolution_firewall');
   }
   if (underscored.includes('holdout')) {
@@ -1535,6 +2472,8 @@ export function inspectSystemPatchFirewallAndAst(
     if (overlappingMutexRolloutCount > 0 && !combinedRegressionPassed) {
       addReason('coupled_subsystem_overlapping_rollout_requires_combined_regression');
     }
+  } else if (overlappingMutexRolloutCount > 0 && !combinedRegressionPassed) {
+    addReason('overlapping_mutex_rollout_requires_combined_regression');
   }
 
   const allowed =
@@ -1745,6 +2684,9 @@ export function evaluateBuildAttestationAndReleaseGate(
   }
   if (sampleSize < minRequiredSamples || sampleSize - unknownCount <= 0) {
     reasons.push('insufficient_ci_samples');
+  }
+  if (observedPasses <= 0) {
+    reasons.push('zero_observed_passes');
   }
   if (overlappingMutexRolloutCount > 0 && !combinedRegressionPassed) {
     reasons.push('mutex_overlap_requires_combined_regression');
