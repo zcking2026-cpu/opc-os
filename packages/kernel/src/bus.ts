@@ -301,10 +301,45 @@ export class CommandBus {
       const executionRevoked =
         authOverrides?.executionRevoked ?? isAgentExecutionRevoked(actor);
 
+      // 2b. Check persisted continuity degradation tier atomically under company_guard lock.
+      let effectiveCompanyStopped = guard.stopped;
+      if (!effectiveCompanyStopped) {
+        const regRes = await client.query<{ readonly exists: string | null }>(
+          `SELECT to_regclass('opc.provider_continuity_plan')::text AS exists`,
+        );
+        if (regRes.rows[0]?.exists !== null && regRes.rows[0]?.exists !== undefined) {
+          const tierRes = await client.query<{ readonly degradation_tier: string }>(
+            `SELECT degradation_tier
+             FROM opc.provider_continuity_plan
+             WHERE company_id = $1
+               AND degradation_tier IN ('SAFE_STOP', 'READ_ONLY')`,
+            [validCompanyId],
+          );
+          const hasSafeStop = tierRes.rows.some((r) => r.degradation_tier === 'SAFE_STOP');
+          const hasReadOnly = tierRes.rows.some((r) => r.degradation_tier === 'READ_ONLY');
+          const payloadAction =
+            typeof req.payload === 'object' && req.payload !== null
+              ? (req.payload as Record<string, unknown>)['action']
+              : undefined;
+          const isReleaseReservationCleanup =
+            req.command === 'RouteOrgRequest' && payloadAction === 'release_reservation';
+          const isContinuityControlAction =
+            req.command === 'PublishCapability' &&
+            (payloadAction === 'transition_degradation_tier' ||
+              payloadAction === 'execute_provider_continuity_drill');
+
+          if (hasSafeStop || hasReadOnly) {
+            if (!isReleaseReservationCleanup && !isContinuityControlAction) {
+              effectiveCompanyStopped = true;
+            }
+          }
+        }
+      }
+
       const authContext: TrustedAuthContext = {
         command: req.command,
         nowMs: guard.nowMs,
-        companyStopped: guard.stopped,
+        companyStopped: effectiveCompanyStopped,
         actor,
         resource,
         ...(executionRevoked ? { executionRevoked: true } : {}),
