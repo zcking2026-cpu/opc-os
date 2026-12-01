@@ -596,7 +596,7 @@ describe('M7 PostgreSQL Schema (0007_m7_controlled_self_rd.sql)', () => {
         { code: 'P0001' },
       );
 
-      // Cannot modify immutable fields
+      // Cannot modify unconditionally immutable fields
       for (const [sql, params] of [
         ['UPDATE opc.system_change_proposal SET company_id = $2 WHERE id = $1', [proposalAId, seed.otherCompanyId]],
         ['UPDATE opc.system_change_proposal SET id = $2 WHERE id = $1', [proposalAId, randomUUID()]],
@@ -604,6 +604,14 @@ describe('M7 PostgreSQL Schema (0007_m7_controlled_self_rd.sql)', () => {
         ["UPDATE opc.system_change_proposal SET base_release = 'v9.9.9' WHERE id = $1", [proposalAId]],
         ['UPDATE opc.system_change_proposal SET baseline_hash = $2 WHERE id = $1', [proposalAId, sha256Hex('tamper')]],
         ["UPDATE opc.system_change_proposal SET scope_ref = 'tamper.ts' WHERE id = $1", [proposalAId]],
+        ["UPDATE opc.system_change_proposal SET mutex_group = 'other-mutex' WHERE id = $1", [proposalAId]],
+        ['UPDATE opc.system_change_proposal SET mutex_group = NULL WHERE id = $1', [proposalAId]],
+        ["UPDATE opc.system_change_proposal SET coupled_subsystems_json = '[]'::jsonb WHERE id = $1", [proposalAId]],
+        ["UPDATE opc.system_change_proposal SET evidence_refs_json = '[\"tamper\"]'::jsonb WHERE id = $1", [proposalAId]],
+        ["UPDATE opc.system_change_proposal SET target_metrics_json = '{\"tamper\":1}'::jsonb WHERE id = $1", [proposalAId]],
+        ["UPDATE opc.system_change_proposal SET rollback_plan_json = '{\"strategy\":\"noop\"}'::jsonb WHERE id = $1", [proposalAId]],
+        ['UPDATE opc.system_change_proposal SET dependency_closure_hash = $2 WHERE id = $1', [proposalAId, sha256Hex('tamper-dep')]],
+        ['UPDATE opc.system_change_proposal SET lineage_complete = false WHERE id = $1', [proposalAId]],
         ['UPDATE opc.system_change_proposal SET proposer_principal_id = $2 WHERE id = $1', [proposalAId, seed.approverHumanId]],
         ['UPDATE opc.system_change_proposal SET implementer_principal_id = $2 WHERE id = $1', [proposalAId, seed.approverHumanId]],
         ['UPDATE opc.system_change_proposal SET cost_cap_micro_usd = 99999999 WHERE id = $1', [proposalAId]],
@@ -612,6 +620,14 @@ describe('M7 PostgreSQL Schema (0007_m7_controlled_self_rd.sql)', () => {
       ] as const) {
         await expectPgError(pool.query(sql, [...params]), { code: 'P0001' });
       }
+
+      // title and risk_level CAN update in DRAFT, then lock once status leaves DRAFT
+      await expect(
+        pool.query(
+          "UPDATE opc.system_change_proposal SET title = 'Optimize Prompt Cache v2', risk_level = 'CRITICAL' WHERE id = $1",
+          [proposalAId],
+        ),
+      ).resolves.toBeDefined();
 
       // Forbidden DRAFT -> EXPERIMENT / CANARY / ACTIVE
       for (const badStatus of ['EXPERIMENT', 'CANARY', 'ACTIVE'] as const) {
@@ -636,6 +652,16 @@ describe('M7 PostgreSQL Schema (0007_m7_controlled_self_rd.sql)', () => {
           [proposalAId],
         ),
       ).resolves.toBeDefined();
+
+      // Once status leaves DRAFT, title and risk_level are locked
+      await expectPgError(
+        pool.query("UPDATE opc.system_change_proposal SET title = 'Tamper Title' WHERE id = $1", [proposalAId]),
+        { code: 'P0001' },
+      );
+      await expectPgError(
+        pool.query("UPDATE opc.system_change_proposal SET risk_level = 'LOW' WHERE id = $1", [proposalAId]),
+        { code: 'P0001' },
+      );
 
       // Once rd_client_request_key is set, it cannot be changed or cleared even when transitioning to UNKNOWN
       await expectPgError(
@@ -669,6 +695,113 @@ describe('M7 PostgreSQL Schema (0007_m7_controlled_self_rd.sql)', () => {
           [proposalAId, candHashA, diffDigestA],
         ),
       ).resolves.toBeDefined();
+
+      // COMPLETED rd_runtime_state cannot reset to any other state
+      for (const badState of ['NOT_STARTED', 'DISPATCHED', 'UNKNOWN', 'CANCEL_REQUESTED', 'FAILED'] as const) {
+        await expectPgError(
+          pool.query('UPDATE opc.system_change_proposal SET rd_runtime_state = $2, version = 4 WHERE id = $1', [
+            proposalAId,
+            badState,
+          ]),
+          { code: 'P0001' },
+        );
+      }
+
+      // Independent candidate_hash & diff_digest locking + rd_runtime_state transition matrix (NOT_STARTED -> DISPATCHED -> CANCEL_REQUESTED -> UNKNOWN -> FAILED)
+      const runtimeFlowId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.system_change_proposal (
+           id, company_id, finding_id, title, base_release, baseline_hash,
+           scope_ref, coupled_subsystems_json, risk_level,
+           evidence_refs_json, target_metrics_json, dependency_closure_hash, lineage_complete,
+           cost_cap_micro_usd, traffic_cap_bps, rollback_plan_json,
+           proposer_principal_id, implementer_principal_id, status
+         ) VALUES (
+           $1, $2, $3, 'Runtime State Machine Proposal', 'v1.2.0', $4,
+           'packages/runtime/src/rt.ts', '[]'::jsonb, 'LOW',
+           '["ev://1"]'::jsonb, '{}'::jsonb, $5, true,
+           1000000, 1000, '{}'::jsonb, $6, $7, 'DRAFT'
+         )`,
+        [runtimeFlowId, seed.companyId, primaryFindingId, baseHashA, depHashA, seed.proposerId, seed.implementerId],
+      );
+      // Setting diff_digest alone locks diff_digest independently before candidate_hash is set
+      await expect(
+        pool.query('UPDATE opc.system_change_proposal SET diff_digest = $2 WHERE id = $1', [
+          runtimeFlowId,
+          diffDigestA,
+        ]),
+      ).resolves.toBeDefined();
+      await expectPgError(
+        pool.query('UPDATE opc.system_change_proposal SET diff_digest = $2 WHERE id = $1', [
+          runtimeFlowId,
+          sha256Hex('diff-overwrite'),
+        ]),
+        { code: 'P0001' },
+      );
+      // NOT_STARTED -> UNKNOWN directly forbidden
+      await expectPgError(
+        pool.query(
+          "UPDATE opc.system_change_proposal SET rd_client_request_key = 'req-rt-1', rd_runtime_state = 'UNKNOWN' WHERE id = $1",
+          [runtimeFlowId],
+        ),
+        { code: 'P0001' },
+      );
+      await expect(
+        pool.query(
+          "UPDATE opc.system_change_proposal SET rd_client_request_key = 'req-rt-1', rd_runtime_state = 'DISPATCHED' WHERE id = $1",
+          [runtimeFlowId],
+        ),
+      ).resolves.toBeDefined();
+      // DISPATCHED -> NOT_STARTED forbidden
+      await expectPgError(
+        pool.query("UPDATE opc.system_change_proposal SET rd_runtime_state = 'NOT_STARTED' WHERE id = $1", [
+          runtimeFlowId,
+        ]),
+        { code: 'P0001' },
+      );
+      await expect(
+        pool.query("UPDATE opc.system_change_proposal SET rd_runtime_state = 'CANCEL_REQUESTED' WHERE id = $1", [
+          runtimeFlowId,
+        ]),
+      ).resolves.toBeDefined();
+      for (const badFromCancel of ['NOT_STARTED', 'DISPATCHED'] as const) {
+        await expectPgError(
+          pool.query('UPDATE opc.system_change_proposal SET rd_runtime_state = $2 WHERE id = $1', [
+            runtimeFlowId,
+            badFromCancel,
+          ]),
+          { code: 'P0001' },
+        );
+      }
+      await expect(
+        pool.query("UPDATE opc.system_change_proposal SET rd_runtime_state = 'UNKNOWN' WHERE id = $1", [
+          runtimeFlowId,
+        ]),
+      ).resolves.toBeDefined();
+      // UNKNOWN can ONLY stay UNKNOWN or transition to FAILED (never reset!)
+      for (const badFromUnknown of ['NOT_STARTED', 'DISPATCHED', 'COMPLETED', 'CANCEL_REQUESTED'] as const) {
+        await expectPgError(
+          pool.query('UPDATE opc.system_change_proposal SET rd_runtime_state = $2 WHERE id = $1', [
+            runtimeFlowId,
+            badFromUnknown,
+          ]),
+          { code: 'P0001' },
+        );
+      }
+      await expect(
+        pool.query("UPDATE opc.system_change_proposal SET rd_runtime_state = 'FAILED' WHERE id = $1", [
+          runtimeFlowId,
+        ]),
+      ).resolves.toBeDefined();
+      for (const badFromFailed of ['NOT_STARTED', 'DISPATCHED', 'COMPLETED', 'UNKNOWN', 'CANCEL_REQUESTED'] as const) {
+        await expectPgError(
+          pool.query('UPDATE opc.system_change_proposal SET rd_runtime_state = $2 WHERE id = $1', [
+            runtimeFlowId,
+            badFromFailed,
+          ]),
+          { code: 'P0001' },
+        );
+      }
 
       await expectPgError(
         pool.query('UPDATE opc.system_change_proposal SET candidate_hash = $2 WHERE id = $1', [
@@ -903,23 +1036,51 @@ describe('M7 PostgreSQL Schema (0007_m7_controlled_self_rd.sql)', () => {
       );
 
       // build_attestation CHECK rejections (23514)
+      const nonAgentSodPropId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.system_change_proposal (
+           id, company_id, finding_id, title, base_release, baseline_hash,
+           candidate_hash, diff_digest, scope_ref, coupled_subsystems_json, risk_level,
+           evidence_refs_json, target_metrics_json, dependency_closure_hash, lineage_complete,
+           cost_cap_micro_usd, traffic_cap_bps, rollback_plan_json,
+           rd_client_request_key, rd_runtime_state,
+           proposer_principal_id, implementer_principal_id, status
+         ) VALUES (
+           $1, $2, $3, 'Non-Agent SoD Proposal', 'v1.0.0', $4, $5, $6, $7, '[]'::jsonb, 'LOW',
+           '["ev://1"]'::jsonb, '{}'::jsonb, $8, true, 1000000, 1000, '{}'::jsonb,
+           'req-non-agent-sod', 'COMPLETED', $9, $10, 'EXPERIMENT'
+         )`,
+        [
+          nonAgentSodPropId,
+          seed.companyId,
+          findingId,
+          baselineHash,
+          candidateHash,
+          diffDigest,
+          scopeRef,
+          depDigest,
+          seed.verifierServiceId,
+          seed.verifierHumanId,
+        ],
+      );
+
       for (const badAtt of [
         // network_mode must be 'none'
-        { net: 'bridge', creds: false, fw: true, ast: '{}', ver: seed.verifierServiceId, n: 10, k: 10, u: 0, v: 'PASS' },
+        { pid: proposalId, p: seed.proposerId, i: seed.implementerId, net: 'bridge', creds: false, fw: true, ast: '{}', ver: seed.verifierServiceId, n: 10, k: 10, u: 0, v: 'PASS' },
         // prod_creds_present must be false
-        { net: 'none', creds: true, fw: true, ast: '{}', ver: seed.verifierServiceId, n: 10, k: 10, u: 0, v: 'PASS' },
-        // VerifyStep SoD: verifier cannot be proposer or implementer
-        { net: 'none', creds: false, fw: true, ast: '{}', ver: seed.proposerId, n: 10, k: 10, u: 0, v: 'PASS' },
-        { net: 'none', creds: false, fw: true, ast: '{}', ver: seed.implementerId, n: 10, k: 10, u: 0, v: 'PASS' },
+        { pid: proposalId, p: seed.proposerId, i: seed.implementerId, net: 'none', creds: true, fw: true, ast: '{}', ver: seed.verifierServiceId, n: 10, k: 10, u: 0, v: 'PASS' },
+        // VerifyStep SoD: verifier cannot be proposer or implementer (tested with non-agent principals so CHECK 23514 triggers directly)
+        { pid: nonAgentSodPropId, p: seed.verifierServiceId, i: seed.verifierHumanId, net: 'none', creds: false, fw: true, ast: '{}', ver: seed.verifierServiceId, n: 10, k: 10, u: 0, v: 'PASS' },
+        { pid: nonAgentSodPropId, p: seed.verifierServiceId, i: seed.verifierHumanId, net: 'none', creds: false, fw: true, ast: '{}', ver: seed.verifierHumanId, n: 10, k: 10, u: 0, v: 'PASS' },
         // Closed sample conservation: unknown_count <= sample_size AND observed_passes <= sample_size - unknown_count
-        { net: 'none', creds: false, fw: true, ast: '{}', ver: seed.verifierServiceId, n: 10, k: 0, u: 11, v: 'FAIL' },
-        { net: 'none', creds: false, fw: true, ast: '{}', ver: seed.verifierServiceId, n: 10, k: 9, u: 2, v: 'PASS' },
+        { pid: proposalId, p: seed.proposerId, i: seed.implementerId, net: 'none', creds: false, fw: true, ast: '{}', ver: seed.verifierServiceId, n: 10, k: 0, u: 11, v: 'FAIL' },
+        { pid: proposalId, p: seed.proposerId, i: seed.implementerId, net: 'none', creds: false, fw: true, ast: '{}', ver: seed.verifierServiceId, n: 10, k: 9, u: 2, v: 'PASS' },
         // PASS requires firewall_passed = true AND sample_size > 0 AND observed_passes > 0
-        { net: 'none', creds: false, fw: false, ast: '{}', ver: seed.verifierServiceId, n: 10, k: 10, u: 0, v: 'PASS' },
-        { net: 'none', creds: false, fw: true, ast: '{}', ver: seed.verifierServiceId, n: 0, k: 0, u: 0, v: 'PASS' },
-        { net: 'none', creds: false, fw: true, ast: '{}', ver: seed.verifierServiceId, n: 10, k: 0, u: 0, v: 'PASS' },
+        { pid: proposalId, p: seed.proposerId, i: seed.implementerId, net: 'none', creds: false, fw: false, ast: '{}', ver: seed.verifierServiceId, n: 10, k: 10, u: 0, v: 'PASS' },
+        { pid: proposalId, p: seed.proposerId, i: seed.implementerId, net: 'none', creds: false, fw: true, ast: '{}', ver: seed.verifierServiceId, n: 0, k: 0, u: 0, v: 'PASS' },
+        { pid: proposalId, p: seed.proposerId, i: seed.implementerId, net: 'none', creds: false, fw: true, ast: '{}', ver: seed.verifierServiceId, n: 10, k: 0, u: 0, v: 'PASS' },
         // Non-object ast_blast_radius_json
-        { net: 'none', creds: false, fw: true, ast: '[]', ver: seed.verifierServiceId, n: 10, k: 10, u: 0, v: 'PASS' },
+        { pid: proposalId, p: seed.proposerId, i: seed.implementerId, net: 'none', creds: false, fw: true, ast: '[]', ver: seed.verifierServiceId, n: 10, k: 10, u: 0, v: 'PASS' },
       ]) {
         await expectPgError(
           pool.query(
@@ -941,7 +1102,7 @@ describe('M7 PostgreSQL Schema (0007_m7_controlled_self_rd.sql)', () => {
             [
               randomUUID(),
               seed.companyId,
-              proposalId,
+              badAtt.pid,
               baselineHash,
               candidateHash,
               scopeRef,
@@ -952,8 +1113,8 @@ describe('M7 PostgreSQL Schema (0007_m7_controlled_self_rd.sql)', () => {
               badAtt.creds,
               badAtt.fw,
               badAtt.ast,
-              seed.proposerId,
-              seed.implementerId,
+              badAtt.p,
+              badAtt.i,
               badAtt.ver,
               badAtt.n,
               badAtt.k,
@@ -965,6 +1126,125 @@ describe('M7 PostgreSQL Schema (0007_m7_controlled_self_rd.sql)', () => {
           { code: '23514' },
         );
       }
+
+      // guard_build_attestation_insert trigger checks (P0001):
+      // 1. agent verifier rejected (while cross-tenant verifier remains 23503)
+      // 2. mismatched candidate_hash or diff_digest vs proposal rejected
+      // 3. proposal with NULL candidate_hash / diff_digest rejected
+      // 4. PASS verdict against terminal proposal rejected (FAIL allowed)
+      const draftNullHashPropId = randomUUID();
+      const rejectedPropId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.system_change_proposal (
+           id, company_id, finding_id, title, base_release, baseline_hash,
+           candidate_hash, diff_digest, scope_ref, coupled_subsystems_json, risk_level,
+           evidence_refs_json, target_metrics_json, dependency_closure_hash, lineage_complete,
+           cost_cap_micro_usd, traffic_cap_bps, rollback_plan_json,
+           rd_client_request_key, rd_runtime_state,
+           proposer_principal_id, implementer_principal_id, status
+         ) VALUES
+           ($1, $2, $3, 'Null Cand Proposal', 'v1.0.0', $4, NULL, NULL, $5, '[]'::jsonb, 'LOW',
+            '["ev://1"]'::jsonb, '{}'::jsonb, $6, true, 1000000, 1000, '{}'::jsonb,
+            NULL, 'NOT_STARTED', $7, $8, 'DRAFT'),
+           ($9, $2, $3, 'Terminal Proposal', 'v1.0.0', $4, $10, $11, $5, '[]'::jsonb, 'LOW',
+            '["ev://1"]'::jsonb, '{}'::jsonb, $6, true, 1000000, 1000, '{}'::jsonb,
+            'req-term-1', 'FAILED', $7, $8, 'REJECTED')`,
+        [
+          draftNullHashPropId,
+          seed.companyId,
+          findingId,
+          baselineHash,
+          scopeRef,
+          depDigest,
+          seed.proposerId,
+          seed.implementerId,
+          rejectedPropId,
+          candidateHash,
+          diffDigest,
+        ],
+      );
+
+      for (const badTrigAtt of [
+        { pid: proposalId, cHash: candidateHash, dDig: diffDigest, ver: seed.agentActorId, verdict: 'PASS' },
+        { pid: proposalId, cHash: sha256Hex('mismatch-cand'), dDig: diffDigest, ver: seed.verifierServiceId, verdict: 'PASS' },
+        { pid: proposalId, cHash: candidateHash, dDig: sha256Hex('mismatch-diff'), ver: seed.verifierServiceId, verdict: 'PASS' },
+        { pid: draftNullHashPropId, cHash: candidateHash, dDig: diffDigest, ver: seed.verifierServiceId, verdict: 'FAIL' },
+        { pid: rejectedPropId, cHash: candidateHash, dDig: diffDigest, ver: seed.verifierServiceId, verdict: 'PASS' },
+      ] as const) {
+        await expectPgError(
+          pool.query(
+            `INSERT INTO opc.build_attestation (
+               id, company_id, proposal_id, baseline_hash, candidate_hash, scope_ref,
+               source_digest, diff_digest, dependencies_lock_digest, sandbox_image_digest,
+               network_mode, prod_creds_present, firewall_passed, ast_blast_radius_json,
+               proposer_principal_id, implementer_principal_id, verifier_principal_id,
+               sample_size, observed_passes, unknown_count, verdict,
+               rd_cost_micro_usd, ci_cost_micro_usd, attestation_digest
+             ) VALUES (
+               $1, $2, $3, $4, $5, $6,
+               $7, $8, $9, 'sha256:img-1',
+               'none', false, true, '{}'::jsonb,
+               $10, $11, $12,
+               10, 10, 0, $13,
+               1000, 1000, $14
+             )`,
+            [
+              randomUUID(),
+              seed.companyId,
+              badTrigAtt.pid,
+              baselineHash,
+              badTrigAtt.cHash,
+              scopeRef,
+              sourceDigest,
+              badTrigAtt.dDig,
+              lockDigest,
+              seed.proposerId,
+              seed.implementerId,
+              badTrigAtt.ver,
+              badTrigAtt.verdict,
+              sha256Hex('bad-trig-att'),
+            ],
+          ),
+          { code: 'P0001' },
+        );
+      }
+
+      // FAIL attestation against terminal proposal IS allowed
+      const terminalFailAttId = randomUUID();
+      await expect(
+        pool.query(
+          `INSERT INTO opc.build_attestation (
+             id, company_id, proposal_id, baseline_hash, candidate_hash, scope_ref,
+             source_digest, diff_digest, dependencies_lock_digest, sandbox_image_digest,
+             network_mode, prod_creds_present, firewall_passed, ast_blast_radius_json,
+             proposer_principal_id, implementer_principal_id, verifier_principal_id,
+             sample_size, observed_passes, unknown_count, verdict,
+             rd_cost_micro_usd, ci_cost_micro_usd, attestation_digest
+           ) VALUES (
+             $1, $2, $3, $4, $5, $6,
+             $7, $8, $9, 'sha256:img-1',
+             'none', false, true, '{}'::jsonb,
+             $10, $11, $12,
+             10, 2, 0, 'FAIL',
+             1000, 1000, $13
+           )`,
+          [
+            terminalFailAttId,
+            seed.companyId,
+            rejectedPropId,
+            baselineHash,
+            candidateHash,
+            scopeRef,
+            sourceDigest,
+            diffDigest,
+            lockDigest,
+            seed.proposerId,
+            seed.implementerId,
+            seed.verifierServiceId,
+            sha256Hex('term-fail-att'),
+          ],
+        ),
+      ).resolves.toBeDefined();
 
       // build_attestation anti-spoofing & cross-tenant composite FKs (23503)
       for (const [cid, pid, bHash, scRef, pId, iId, vId] of [
@@ -1076,6 +1356,16 @@ describe('M7 PostgreSQL Schema (0007_m7_controlled_self_rd.sql)', () => {
       );
 
       // system_release_decision 3-domain SoD, R-05 net_savings_micro_usd > 0, and expires_at CHECKs (23514)
+      const humanProposerId = randomUUID();
+      const humanImplementerId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.principal (company_id, id, org_id, kind, name, agent_lifecycle, active)
+         VALUES
+           ($1, $2, $3, 'human', 'Human Proposer', NULL, true),
+           ($1, $4, $3, 'human', 'Human Implementer', NULL, true)`,
+        [seed.companyId, humanProposerId, seed.rootOrgId, humanImplementerId],
+      );
+
       const humanProposalId = randomUUID();
       const humanAttestationId = randomUUID();
       await pool.query(
@@ -1101,8 +1391,8 @@ describe('M7 PostgreSQL Schema (0007_m7_controlled_self_rd.sql)', () => {
           diffDigest,
           scopeRef,
           depDigest,
-          seed.verifierHumanId,
-          seed.approverHumanId,
+          humanProposerId,
+          humanImplementerId,
         ],
       );
       await pool.query(
@@ -1128,21 +1418,20 @@ describe('M7 PostgreSQL Schema (0007_m7_controlled_self_rd.sql)', () => {
           sourceDigest,
           diffDigest,
           lockDigest,
+          humanProposerId,
+          humanImplementerId,
           seed.verifierHumanId,
-          seed.approverHumanId,
-          seed.verifierServiceId,
           sha256Hex('att-human-sod'),
         ],
       );
 
       for (const badDec of [
-        // 3-domain SoD CHECKs via REVOKE (bypasses CANARY/PROMOTE trigger)
-        { propId: proposalId, attId: passAttestationId, p: seed.proposerId, i: seed.implementerId, v: seed.verifierServiceId, dec: 'REVOKE', app: seed.proposerId, sav: 100, expOffset: "interval '1 day'" },
-        { propId: proposalId, attId: passAttestationId, p: seed.proposerId, i: seed.implementerId, v: seed.verifierServiceId, dec: 'REVOKE', app: seed.implementerId, sav: 100, expOffset: "interval '1 day'" },
-        { propId: proposalId, attId: passAttestationId, p: seed.proposerId, i: seed.implementerId, v: seed.verifierServiceId, dec: 'REVOKE', app: seed.verifierServiceId, sav: 100, expOffset: "interval '1 day'" },
-        // 3-domain SoD CHECKs via CANARY with human proposer/implementer (passes human trigger, hits CHECK 23514)
-        { propId: humanProposalId, attId: humanAttestationId, p: seed.verifierHumanId, i: seed.approverHumanId, v: seed.verifierServiceId, dec: 'CANARY', app: seed.verifierHumanId, sav: 100, expOffset: "interval '1 day'" },
-        { propId: humanProposalId, attId: humanAttestationId, p: seed.verifierHumanId, i: seed.approverHumanId, v: seed.verifierServiceId, dec: 'CANARY', app: seed.approverHumanId, sav: 100, expOffset: "interval '1 day'" },
+        // 3-domain SoD CHECKs via human principals (passes human trigger, hits CHECK 23514)
+        { propId: humanProposalId, attId: humanAttestationId, p: humanProposerId, i: humanImplementerId, v: seed.verifierHumanId, dec: 'CANARY', app: humanProposerId, sav: 100, expOffset: "interval '1 day'" },
+        { propId: humanProposalId, attId: humanAttestationId, p: humanProposerId, i: humanImplementerId, v: seed.verifierHumanId, dec: 'CANARY', app: humanImplementerId, sav: 100, expOffset: "interval '1 day'" },
+        { propId: humanProposalId, attId: humanAttestationId, p: humanProposerId, i: humanImplementerId, v: seed.verifierHumanId, dec: 'CANARY', app: seed.verifierHumanId, sav: 100, expOffset: "interval '1 day'" },
+        { propId: humanProposalId, attId: humanAttestationId, p: humanProposerId, i: humanImplementerId, v: seed.verifierHumanId, dec: 'REVOKE', app: humanProposerId, sav: 100, expOffset: "interval '1 day'" },
+        { propId: humanProposalId, attId: humanAttestationId, p: humanProposerId, i: humanImplementerId, v: seed.verifierHumanId, dec: 'REVOKE', app: seed.verifierHumanId, sav: 100, expOffset: "interval '1 day'" },
         // R-05: CANARY / PROMOTE require net_savings_micro_usd > 0
         { propId: proposalId, attId: passAttestationId, p: seed.proposerId, i: seed.implementerId, v: seed.verifierServiceId, dec: 'CANARY', app: seed.approverHumanId, sav: 0, expOffset: "interval '1 day'" },
         { propId: proposalId, attId: passAttestationId, p: seed.proposerId, i: seed.implementerId, v: seed.verifierServiceId, dec: 'PROMOTE', app: seed.approverHumanId, sav: -1, expOffset: "interval '1 day'" },
@@ -1219,65 +1508,138 @@ describe('M7 PostgreSQL Schema (0007_m7_controlled_self_rd.sql)', () => {
         }
       }
 
-      // 2. CANARY / PROMOTE with agent or service approver rejected (human-only!)
-      await expectPgError(
-        pool.query(
-          `INSERT INTO opc.system_release_decision (
-             id, company_id, proposal_id, attestation_id, baseline_hash, candidate_hash, scope_ref,
-             decision, proposer_principal_id, implementer_principal_id, verifier_principal_id, approver_principal_id,
-             rollout_policy_json, full_cost_comparison_json, net_savings_micro_usd, expires_at, decision_digest
-           ) VALUES (
-             $1, $2, $3, $4, $5, $6, $7,
-             'CANARY', $8, $9, $10, $11,
-             '{}'::jsonb, '{}'::jsonb, 1000, clock_timestamp() + interval '1 day', $12
-           )`,
-          [
-            randomUUID(),
-            seed.companyId,
-            proposalId,
-            passAttestationId,
-            baselineHash,
-            candidateHash,
-            scopeRef,
-            seed.proposerId,
-            seed.implementerId,
-            seed.verifierServiceId,
-            seed.agentActorId,
-            sha256Hex('agent-approver'),
-          ],
-        ),
-        { code: 'P0001' },
-      );
+      // 2. Non-human (agent or service) approver rejected for ALL decisions (CANARY, PROMOTE, REJECT, REVOKE)
+      for (const decKind of RELEASE_DECISION_KINDS) {
+        for (const [verId, nonHumanAppId] of [
+          [seed.verifierServiceId, seed.agentActorId],
+          [seed.verifierHumanId, seed.verifierServiceId],
+        ] as const) {
+          await expectPgError(
+            pool.query(
+              `INSERT INTO opc.system_release_decision (
+                 id, company_id, proposal_id, attestation_id, baseline_hash, candidate_hash, scope_ref,
+                 decision, proposer_principal_id, implementer_principal_id, verifier_principal_id, approver_principal_id,
+                 rollout_policy_json, full_cost_comparison_json, net_savings_micro_usd, expires_at, decision_digest
+               ) VALUES (
+                 $1, $2, $3, $4, $5, $6, $7,
+                 $8, $9, $10, $11, $12,
+                 '{}'::jsonb, '{}'::jsonb, 1000, clock_timestamp() + interval '1 day', $13
+               )`,
+              [
+                randomUUID(),
+                seed.companyId,
+                proposalId,
+                passAttestationId,
+                baselineHash,
+                candidateHash,
+                scopeRef,
+                decKind,
+                seed.proposerId,
+                seed.implementerId,
+                verId,
+                nonHumanAppId,
+                sha256Hex(`non-human-${decKind}-${nonHumanAppId}`),
+              ],
+            ),
+            { code: 'P0001' },
+          );
+        }
+      }
 
-      // Service principal cannot approve PROMOTE either (human-only!)
-      await expectPgError(
-        pool.query(
-          `INSERT INTO opc.system_release_decision (
-             id, company_id, proposal_id, attestation_id, baseline_hash, candidate_hash, scope_ref,
-             decision, proposer_principal_id, implementer_principal_id, verifier_principal_id, approver_principal_id,
-             rollout_policy_json, full_cost_comparison_json, net_savings_micro_usd, expires_at, decision_digest
-           ) VALUES (
-             $1, $2, $3, $4, $5, $6, $7,
-             'PROMOTE', $8, $9, $10, $11,
-             '{}'::jsonb, '{}'::jsonb, 1000, clock_timestamp() + interval '1 day', $12
-           )`,
-          [
-            randomUUID(),
-            seed.companyId,
-            proposalId,
-            passAttestationId,
-            baselineHash,
-            candidateHash,
-            scopeRef,
-            seed.proposerId,
-            seed.implementerId,
-            seed.verifierHumanId,
-            seed.verifierServiceId,
-            sha256Hex('svc-approver'),
-          ],
-        ),
-        { code: 'P0001' },
+      // 3. CANARY / PROMOTE against terminal proposal (REJECTED / QUARANTINED / ROLLED_BACK) rejected (P0001)
+      const termDecPropId = randomUUID();
+      const termDecAttId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.system_change_proposal (
+           id, company_id, finding_id, title, base_release, baseline_hash,
+           candidate_hash, diff_digest, scope_ref, coupled_subsystems_json, risk_level,
+           evidence_refs_json, target_metrics_json, dependency_closure_hash, lineage_complete,
+           cost_cap_micro_usd, traffic_cap_bps, rollback_plan_json,
+           rd_client_request_key, rd_runtime_state,
+           proposer_principal_id, implementer_principal_id, status
+         ) VALUES (
+           $1, $2, $3, 'Before Terminal Proposal', 'v1.0.0', $4, $5, $6, $7, '[]'::jsonb, 'LOW',
+           '["ev://1"]'::jsonb, '{}'::jsonb, $8, true,
+           1000000, 1000, '{}'::jsonb,
+           'req-term-dec', 'COMPLETED', $9, $10, 'EXPERIMENT'
+         )`,
+        [
+          termDecPropId,
+          seed.companyId,
+          findingId,
+          baselineHash,
+          candidateHash,
+          diffDigest,
+          scopeRef,
+          depDigest,
+          seed.proposerId,
+          seed.implementerId,
+        ],
       );
+      await pool.query(
+        `INSERT INTO opc.build_attestation (
+           id, company_id, proposal_id, baseline_hash, candidate_hash, scope_ref,
+           source_digest, diff_digest, dependencies_lock_digest, sandbox_image_digest,
+           network_mode, prod_creds_present, firewall_passed, ast_blast_radius_json,
+           proposer_principal_id, implementer_principal_id, verifier_principal_id,
+           sample_size, observed_passes, unknown_count, verdict,
+           rd_cost_micro_usd, ci_cost_micro_usd, attestation_digest
+         ) VALUES (
+           $1, $2, $3, $4, $5, $6,
+           $7, $8, $9, 'sha256:img-1', 'none', false, true, '{}'::jsonb,
+           $10, $11, $12, 10, 10, 0, 'PASS', 1000, 1000, $13
+         )`,
+        [
+          termDecAttId,
+          seed.companyId,
+          termDecPropId,
+          baselineHash,
+          candidateHash,
+          scopeRef,
+          sourceDigest,
+          diffDigest,
+          lockDigest,
+          seed.proposerId,
+          seed.implementerId,
+          seed.verifierServiceId,
+          sha256Hex('term-dec-att'),
+        ],
+      );
+      await pool.query(
+        "UPDATE opc.system_change_proposal SET status = 'QUARANTINED', version = 2 WHERE id = $1",
+        [termDecPropId],
+      );
+      for (const decKind of ['CANARY', 'PROMOTE'] as const) {
+        await expectPgError(
+          pool.query(
+            `INSERT INTO opc.system_release_decision (
+               id, company_id, proposal_id, attestation_id, baseline_hash, candidate_hash, scope_ref,
+               decision, proposer_principal_id, implementer_principal_id, verifier_principal_id, approver_principal_id,
+               rollout_policy_json, full_cost_comparison_json, net_savings_micro_usd, expires_at, decision_digest
+             ) VALUES (
+               $1, $2, $3, $4, $5, $6, $7,
+               $8, $9, $10, $11, $12,
+               '{}'::jsonb, '{}'::jsonb, 1000, clock_timestamp() + interval '1 day', $13
+             )`,
+            [
+              randomUUID(),
+              seed.companyId,
+              termDecPropId,
+              termDecAttId,
+              baselineHash,
+              candidateHash,
+              scopeRef,
+              decKind,
+              seed.proposerId,
+              seed.implementerId,
+              seed.verifierServiceId,
+              seed.approverHumanId,
+              sha256Hex(`term-prop-dec-${decKind}`),
+            ],
+          ),
+          { code: 'P0001' },
+        );
+      }
 
       // Cross-tenant & anti-spoofing composite FKs on system_release_decision MUST return 23503 (never masked by P0001!)
       for (const [attId, pId, bHash, cHash, scRef, verId, appId] of [
@@ -1522,6 +1884,164 @@ describe('M7 PostgreSQL Schema (0007_m7_controlled_self_rd.sql)', () => {
         );
       }
 
+      // Negative INSERT trigger guards on canary_rollout_state (P0001):
+      // 1. Cannot insert rollout against REJECT or REVOKE decision
+      // 2. Cannot exceed proposal traffic_cap_bps or cost_cap_micro_usd
+      // 3. Cannot drop or alter proposal mutex_group
+      // 4. Cannot start against terminal proposal
+      const rejectDecisionId = randomUUID();
+      const revokeDecisionId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.system_release_decision (
+           id, company_id, proposal_id, attestation_id, baseline_hash, candidate_hash, scope_ref,
+           decision, proposer_principal_id, implementer_principal_id, verifier_principal_id, approver_principal_id,
+           rollout_policy_json, full_cost_comparison_json, net_savings_micro_usd, expires_at, decision_digest
+         ) VALUES
+           ($1, $2, $3, $4, $5, $6, $7, 'REJECT', $8, $9, $10, $11, '{}'::jsonb, '{}'::jsonb, -100, clock_timestamp() + interval '7 days', $12),
+           ($13, $2, $3, $4, $5, $6, $7, 'REVOKE', $8, $9, $10, $11, '{}'::jsonb, '{}'::jsonb, 0, clock_timestamp() + interval '7 days', $14)`,
+        [
+          rejectDecisionId,
+          seed.companyId,
+          proposalId,
+          attestationId,
+          baselineHash,
+          candidateHash,
+          scopeRef,
+          seed.proposerId,
+          seed.implementerId,
+          seed.verifierServiceId,
+          seed.approverHumanId,
+          sha256Hex('dec-c-rej'),
+          revokeDecisionId,
+          sha256Hex('dec-c-rev'),
+        ],
+      );
+
+      for (const badTrigRollout of [
+        { pid: proposalId, did: rejectDecisionId, mg: 'ctx-router', capBps: 5000, capCost: 1000000 },
+        { pid: proposalId, did: revokeDecisionId, mg: 'ctx-router', capBps: 5000, capCost: 1000000 },
+        { pid: proposalId, did: decisionId, mg: 'ctx-router', capBps: 5001, capCost: 1000000 },
+        { pid: proposalId, did: decisionId, mg: 'ctx-router', capBps: 5000, capCost: 1000001 },
+        { pid: proposalId, did: decisionId, mg: null, capBps: 5000, capCost: 1000000 },
+        { pid: proposalId, did: decisionId, mg: 'wrong-mutex', capBps: 5000, capCost: 1000000 },
+      ] as const) {
+        await expectPgError(
+          pool.query(
+            `INSERT INTO opc.canary_rollout_state (
+               id, company_id, proposal_id, release_decision_id, mutex_group,
+               current_traffic_bps, traffic_cap_bps, cumulative_cost_micro_usd, cost_cap_micro_usd,
+               status
+             ) VALUES ($1, $2, $3, $4, $5, 500, $6, 0, $7, 'CANARY_ACTIVE')`,
+            [
+              randomUUID(),
+              seed.companyId,
+              badTrigRollout.pid,
+              badTrigRollout.did,
+              badTrigRollout.mg,
+              badTrigRollout.capBps,
+              badTrigRollout.capCost,
+            ],
+          ),
+          { code: 'P0001' },
+        );
+      }
+
+      // Terminal proposal blocks canary_rollout_state INSERT (P0001)
+      const termRollPropId = randomUUID();
+      const termRollAttId = randomUUID();
+      const termRollDecId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.system_change_proposal (
+           id, company_id, finding_id, title, base_release, baseline_hash,
+           candidate_hash, diff_digest, scope_ref, mutex_group, coupled_subsystems_json, risk_level,
+           evidence_refs_json, target_metrics_json, dependency_closure_hash, lineage_complete,
+           cost_cap_micro_usd, traffic_cap_bps, rollback_plan_json,
+           rd_client_request_key, rd_runtime_state,
+           proposer_principal_id, implementer_principal_id, status
+         ) VALUES (
+           $1, $2, $3, 'Terminal Rollout Proposal', 'v1.0.0', $4, $5, $6, $7, NULL, '[]'::jsonb, 'LOW',
+           '["ev://c"]'::jsonb, '{}'::jsonb, $8, true, 1000000, 5000, '{}'::jsonb,
+           'req-term-roll', 'COMPLETED', $9, $10, 'CANARY'
+         )`,
+        [
+          termRollPropId,
+          seed.companyId,
+          findingId,
+          baselineHash,
+          candidateHash,
+          sha256Hex('diff-c'),
+          scopeRef,
+          depHash,
+          seed.proposerId,
+          seed.implementerId,
+        ],
+      );
+      await pool.query(
+        `INSERT INTO opc.build_attestation (
+           id, company_id, proposal_id, baseline_hash, candidate_hash, scope_ref,
+           source_digest, diff_digest, dependencies_lock_digest, sandbox_image_digest,
+           network_mode, prod_creds_present, firewall_passed, ast_blast_radius_json,
+           proposer_principal_id, implementer_principal_id, verifier_principal_id,
+           sample_size, observed_passes, unknown_count, verdict,
+           rd_cost_micro_usd, ci_cost_micro_usd, attestation_digest
+         ) VALUES (
+           $1, $2, $3, $4, $5, $6, $7, $8, $9, 'sha256:img-c', 'none', false, true, '{}'::jsonb,
+           $10, $11, $12, 10, 10, 0, 'PASS', 1000, 1000, $13
+         )`,
+        [
+          termRollAttId,
+          seed.companyId,
+          termRollPropId,
+          baselineHash,
+          candidateHash,
+          scopeRef,
+          sha256Hex('src-c'),
+          sha256Hex('diff-c'),
+          sha256Hex('lock-c'),
+          seed.proposerId,
+          seed.implementerId,
+          seed.verifierServiceId,
+          sha256Hex('att-term-roll'),
+        ],
+      );
+      await pool.query(
+        `INSERT INTO opc.system_release_decision (
+           id, company_id, proposal_id, attestation_id, baseline_hash, candidate_hash, scope_ref,
+           decision, proposer_principal_id, implementer_principal_id, verifier_principal_id, approver_principal_id,
+           rollout_policy_json, full_cost_comparison_json, net_savings_micro_usd, expires_at, decision_digest
+         ) VALUES (
+           $1, $2, $3, $4, $5, $6, $7, 'CANARY', $8, $9, $10, $11,
+           '{}'::jsonb, '{}'::jsonb, 1000, clock_timestamp() + interval '7 days', $12
+         )`,
+        [
+          termRollDecId,
+          seed.companyId,
+          termRollPropId,
+          termRollAttId,
+          baselineHash,
+          candidateHash,
+          scopeRef,
+          seed.proposerId,
+          seed.implementerId,
+          seed.verifierServiceId,
+          seed.approverHumanId,
+          sha256Hex('dec-term-roll'),
+        ],
+      );
+      await pool.query("UPDATE opc.system_change_proposal SET status = 'ROLLED_BACK', version = 2 WHERE id = $1", [
+        termRollPropId,
+      ]);
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.canary_rollout_state (
+             id, company_id, proposal_id, release_decision_id,
+             current_traffic_bps, traffic_cap_bps, cost_cap_micro_usd, status
+           ) VALUES ($1, $2, $3, $4, 500, 5000, 1000000, 'CANARY_ACTIVE')`,
+          [randomUUID(), seed.companyId, termRollPropId, termRollDecId],
+        ),
+        { code: 'P0001' },
+      );
+
       // Spoofed proposal_id / cross-tenant release_decision_id rejected (23503)
       for (const [cid, pid, did] of [
         [seed.companyId, secondProposalId, decisionId],
@@ -1577,6 +2097,8 @@ describe('M7 PostgreSQL Schema (0007_m7_controlled_self_rd.sql)', () => {
         ['UPDATE opc.canary_rollout_state SET id = $2 WHERE id = $1', [rolloutId, randomUUID()]],
         ['UPDATE opc.canary_rollout_state SET proposal_id = $2 WHERE id = $1', [rolloutId, secondProposalId]],
         ['UPDATE opc.canary_rollout_state SET release_decision_id = $2 WHERE id = $1', [rolloutId, otherDecisionId]],
+        ["UPDATE opc.canary_rollout_state SET mutex_group = 'other-mutex' WHERE id = $1", [rolloutId]],
+        ['UPDATE opc.canary_rollout_state SET mutex_group = NULL WHERE id = $1', [rolloutId]],
         ['UPDATE opc.canary_rollout_state SET traffic_cap_bps = 9000 WHERE id = $1', [rolloutId]],
         ['UPDATE opc.canary_rollout_state SET cost_cap_micro_usd = 9000000 WHERE id = $1', [rolloutId]],
         ["UPDATE opc.canary_rollout_state SET created_at = '2026-01-01T00:00:00Z' WHERE id = $1", [rolloutId]],
@@ -1651,7 +2173,17 @@ describe('M7 PostgreSQL Schema (0007_m7_controlled_self_rd.sql)', () => {
         { code: 'P0001' },
       );
 
-      // HALTED_MIGRATION: cannot increase traffic or return to CANARY_ACTIVE/EXPANDING/PROMOTED; can transition to QUARANTINED
+      // HALTED_MIGRATION: cannot increase traffic when entering or in HALTED_MIGRATION, and cannot return to CANARY_ACTIVE/EXPANDING/PROMOTED
+      await expectPgError(
+        pool.query(
+          `UPDATE opc.canary_rollout_state
+           SET status = 'HALTED_MIGRATION', current_traffic_bps = 1500, rollback_reason = 'incompatible_schema_v2', version = 2
+           WHERE id = $1`,
+          [haltedRolloutId],
+        ),
+        { code: 'P0001' },
+      );
+
       await expect(
         pool.query(
           `UPDATE opc.canary_rollout_state
@@ -1736,17 +2268,20 @@ describe('M7 PostgreSQL Schema (0007_m7_controlled_self_rd.sql)', () => {
         { code: 'P0001', message: /immutable fact cannot be modified or deleted/ },
       );
 
-      // canary_telemetry_observation CHECK rejections (23514): breach cannot CONTINUE/EXPAND, closed sample conservation, bounds
+      // canary_telemetry_observation CHECK rejections (23514): breach or incompatible_data_migration cannot CONTINUE/EXPAND, closed sample conservation, bounds
       for (const badObs of [
-        { bps: 500, n: 100, k: 90, u: 11, err: 500, slo: false, sec: false, qual: false, act: 'CONTINUE' },
-        { bps: 500, n: 100, k: 0, u: 101, err: 500, slo: false, sec: false, qual: false, act: 'CONTINUE' },
-        { bps: 500, n: 100, k: 90, u: 0, err: 10001, slo: false, sec: false, qual: false, act: 'CONTINUE' },
-        { bps: 500, n: 100, k: 90, u: 0, err: -10001, slo: false, sec: false, qual: false, act: 'AUTO_ROLLBACK_QUARANTINE' },
+        { bps: 500, n: 100, k: 90, u: 11, err: 500, slo: false, sec: false, qual: false, inc: false, act: 'CONTINUE' },
+        { bps: 500, n: 100, k: 0, u: 101, err: 500, slo: false, sec: false, qual: false, inc: false, act: 'CONTINUE' },
+        { bps: 500, n: 100, k: 90, u: 0, err: 10001, slo: false, sec: false, qual: false, inc: false, act: 'CONTINUE' },
+        { bps: 500, n: 100, k: 90, u: 0, err: -10001, slo: false, sec: false, qual: false, inc: false, act: 'AUTO_ROLLBACK_QUARANTINE' },
         // Breach -> CONTINUE / EXPAND forbidden!
-        { bps: 500, n: 100, k: 90, u: 0, err: 500, slo: true, sec: false, qual: false, act: 'CONTINUE' },
-        { bps: 500, n: 100, k: 90, u: 0, err: 500, slo: false, sec: true, qual: false, act: 'EXPAND' },
-        { bps: 500, n: 100, k: 90, u: 0, err: 500, slo: false, sec: false, qual: true, act: 'CONTINUE' },
-        { bps: 500, n: 100, k: 90, u: 0, err: -1, slo: false, sec: false, qual: false, act: 'EXPAND' },
+        { bps: 500, n: 100, k: 90, u: 0, err: 500, slo: true, sec: false, qual: false, inc: false, act: 'CONTINUE' },
+        { bps: 500, n: 100, k: 90, u: 0, err: 500, slo: false, sec: true, qual: false, inc: false, act: 'EXPAND' },
+        { bps: 500, n: 100, k: 90, u: 0, err: 500, slo: false, sec: false, qual: true, inc: false, act: 'CONTINUE' },
+        { bps: 500, n: 100, k: 90, u: 0, err: -1, slo: false, sec: false, qual: false, inc: false, act: 'EXPAND' },
+        // incompatible_data_migration -> CONTINUE / EXPAND forbidden!
+        { bps: 500, n: 100, k: 90, u: 0, err: 500, slo: false, sec: false, qual: false, inc: true, act: 'CONTINUE' },
+        { bps: 500, n: 100, k: 90, u: 0, err: 500, slo: false, sec: false, qual: false, inc: true, act: 'EXPAND' },
       ]) {
         await expectPgError(
           pool.query(
@@ -1758,8 +2293,8 @@ describe('M7 PostgreSQL Schema (0007_m7_controlled_self_rd.sql)', () => {
              ) VALUES (
                $1, $2, $3, $4,
                $5, $6, $7, $8,
-               $9, $10, $11, false,
-               1000, $12, $13
+               $9, $10, $11, $12,
+               1000, $13, $14
              )`,
             [
               randomUUID(),
@@ -1773,6 +2308,7 @@ describe('M7 PostgreSQL Schema (0007_m7_controlled_self_rd.sql)', () => {
               badObs.slo,
               badObs.sec,
               badObs.qual,
+              badObs.inc,
               badObs.act,
               seed.verifierServiceId,
             ],

@@ -141,12 +141,26 @@ BEGIN
     OR NEW.base_release IS DISTINCT FROM OLD.base_release
     OR NEW.baseline_hash IS DISTINCT FROM OLD.baseline_hash
     OR NEW.scope_ref IS DISTINCT FROM OLD.scope_ref
+    OR NEW.mutex_group IS DISTINCT FROM OLD.mutex_group
+    OR NEW.coupled_subsystems_json IS DISTINCT FROM OLD.coupled_subsystems_json
+    OR NEW.evidence_refs_json IS DISTINCT FROM OLD.evidence_refs_json
+    OR NEW.target_metrics_json IS DISTINCT FROM OLD.target_metrics_json
+    OR NEW.rollback_plan_json IS DISTINCT FROM OLD.rollback_plan_json
+    OR NEW.dependency_closure_hash IS DISTINCT FROM OLD.dependency_closure_hash
+    OR NEW.lineage_complete IS DISTINCT FROM OLD.lineage_complete
     OR NEW.proposer_principal_id IS DISTINCT FROM OLD.proposer_principal_id
     OR NEW.implementer_principal_id IS DISTINCT FROM OLD.implementer_principal_id
     OR NEW.cost_cap_micro_usd IS DISTINCT FROM OLD.cost_cap_micro_usd
     OR NEW.traffic_cap_bps IS DISTINCT FROM OLD.traffic_cap_bps
     OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
-    RAISE EXCEPTION 'system_change_proposal identity, finding, baseline, scope, principals, caps, and created_at are immutable';
+    RAISE EXCEPTION 'system_change_proposal identity, finding, baseline, scope, governance specs, principals, caps, and created_at are immutable';
+  END IF;
+
+  IF OLD.status <> 'DRAFT' AND (
+    NEW.title IS DISTINCT FROM OLD.title
+    OR NEW.risk_level IS DISTINCT FROM OLD.risk_level
+  ) THEN
+    RAISE EXCEPTION 'system_change_proposal title and risk_level are locked once status leaves DRAFT';
   END IF;
 
   IF OLD.rd_client_request_key IS NOT NULL
@@ -154,11 +168,14 @@ BEGIN
     RAISE EXCEPTION 'system_change_proposal rd_client_request_key cannot be modified once persisted';
   END IF;
 
-  IF OLD.candidate_hash IS NOT NULL AND (
-    NEW.candidate_hash IS DISTINCT FROM OLD.candidate_hash
-    OR NEW.diff_digest IS DISTINCT FROM OLD.diff_digest
-  ) THEN
-    RAISE EXCEPTION 'system_change_proposal candidate_hash and diff_digest are locked once set';
+  IF OLD.candidate_hash IS NOT NULL
+    AND NEW.candidate_hash IS DISTINCT FROM OLD.candidate_hash THEN
+    RAISE EXCEPTION 'system_change_proposal candidate_hash is locked once set';
+  END IF;
+
+  IF OLD.diff_digest IS NOT NULL
+    AND NEW.diff_digest IS DISTINCT FROM OLD.diff_digest THEN
+    RAISE EXCEPTION 'system_change_proposal diff_digest is locked once set';
   END IF;
 
   IF OLD.status IN ('REJECTED', 'QUARANTINED', 'ROLLED_BACK') THEN
@@ -174,6 +191,27 @@ BEGIN
   ) THEN
     RAISE EXCEPTION 'forbidden system_change_proposal status transition from % to %',
       OLD.status, NEW.status;
+  END IF;
+
+  IF NOT (
+    (
+      OLD.rd_runtime_state = 'NOT_STARTED'
+      AND NEW.rd_runtime_state IN ('NOT_STARTED', 'DISPATCHED', 'CANCEL_REQUESTED', 'FAILED', 'COMPLETED')
+    )
+    OR (
+      OLD.rd_runtime_state = 'DISPATCHED'
+      AND NEW.rd_runtime_state IN ('DISPATCHED', 'COMPLETED', 'UNKNOWN', 'CANCEL_REQUESTED', 'FAILED')
+    )
+    OR (
+      OLD.rd_runtime_state = 'CANCEL_REQUESTED'
+      AND NEW.rd_runtime_state IN ('CANCEL_REQUESTED', 'COMPLETED', 'UNKNOWN', 'FAILED')
+    )
+    OR (OLD.rd_runtime_state = 'UNKNOWN' AND NEW.rd_runtime_state IN ('UNKNOWN', 'FAILED'))
+    OR (OLD.rd_runtime_state = 'COMPLETED' AND NEW.rd_runtime_state = 'COMPLETED')
+    OR (OLD.rd_runtime_state = 'FAILED' AND NEW.rd_runtime_state = 'FAILED')
+  ) THEN
+    RAISE EXCEPTION 'forbidden system_change_proposal rd_runtime_state transition from % to %',
+      OLD.rd_runtime_state, NEW.rd_runtime_state;
   END IF;
 
   IF NEW.version < OLD.version THEN
@@ -252,6 +290,60 @@ CREATE INDEX IF NOT EXISTS idx_build_attestation_company_verdict
 CREATE INDEX IF NOT EXISTS idx_build_attestation_company_verifier
   ON opc.build_attestation (company_id, verifier_principal_id);
 
+CREATE OR REPLACE FUNCTION opc.guard_build_attestation_insert()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  v_verifier_kind text;
+  v_cand_hash text;
+  v_diff_digest text;
+  v_prop_status text;
+BEGIN
+  SELECT p.kind
+    INTO v_verifier_kind
+    FROM opc.principal p
+    WHERE p.company_id = NEW.company_id
+      AND p.id = NEW.verifier_principal_id;
+
+  IF FOUND AND v_verifier_kind = 'agent' THEN
+    RAISE EXCEPTION 'build_attestation verifier_principal_id % cannot be kind agent',
+      NEW.verifier_principal_id;
+  END IF;
+
+  SELECT scp.candidate_hash, scp.diff_digest, scp.status
+    INTO v_cand_hash, v_diff_digest, v_prop_status
+    FROM opc.system_change_proposal scp
+    WHERE scp.company_id = NEW.company_id
+      AND scp.id = NEW.proposal_id;
+
+  IF FOUND THEN
+    IF v_cand_hash IS NULL OR NEW.candidate_hash IS DISTINCT FROM v_cand_hash THEN
+      RAISE EXCEPTION 'build_attestation candidate_hash % does not match system_change_proposal % candidate_hash %',
+        NEW.candidate_hash, NEW.proposal_id, v_cand_hash;
+    END IF;
+
+    IF v_diff_digest IS NULL OR NEW.diff_digest IS DISTINCT FROM v_diff_digest THEN
+      RAISE EXCEPTION 'build_attestation diff_digest % does not match system_change_proposal % diff_digest %',
+        NEW.diff_digest, NEW.proposal_id, v_diff_digest;
+    END IF;
+
+    IF NEW.verdict = 'PASS' AND v_prop_status IN ('REJECTED', 'QUARANTINED', 'ROLLED_BACK') THEN
+      RAISE EXCEPTION 'build_attestation cannot record PASS verdict for terminal system_change_proposal % in status %',
+        NEW.proposal_id, v_prop_status;
+    END IF;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_build_attestation_insert_guard ON opc.build_attestation;
+CREATE TRIGGER trg_build_attestation_insert_guard
+  BEFORE INSERT ON opc.build_attestation
+  FOR EACH ROW
+  EXECUTE FUNCTION opc.guard_build_attestation_insert();
+
 DROP TRIGGER IF EXISTS trg_build_attestation_immutable ON opc.build_attestation;
 CREATE TRIGGER trg_build_attestation_immutable
   BEFORE UPDATE OR DELETE ON opc.build_attestation
@@ -323,8 +415,31 @@ DECLARE
   v_verdict text;
   v_firewall_passed boolean;
   v_approver_kind text;
+  v_prop_status text;
 BEGIN
+  SELECT p.kind
+    INTO v_approver_kind
+    FROM opc.principal p
+    WHERE p.company_id = NEW.company_id
+      AND p.id = NEW.approver_principal_id;
+
+  IF FOUND AND v_approver_kind IS DISTINCT FROM 'human' THEN
+    RAISE EXCEPTION 'system_release_decision % requires human approver_principal_id %, got kind %',
+      NEW.decision, NEW.approver_principal_id, v_approver_kind;
+  END IF;
+
   IF NEW.decision IN ('CANARY', 'PROMOTE') THEN
+    SELECT scp.status
+      INTO v_prop_status
+      FROM opc.system_change_proposal scp
+      WHERE scp.company_id = NEW.company_id
+        AND scp.id = NEW.proposal_id;
+
+    IF FOUND AND v_prop_status IN ('REJECTED', 'QUARANTINED', 'ROLLED_BACK') THEN
+      RAISE EXCEPTION 'system_release_decision % cannot target terminal proposal % in status %',
+        NEW.decision, NEW.proposal_id, v_prop_status;
+    END IF;
+
     SELECT ba.verdict, ba.firewall_passed
       INTO v_verdict, v_firewall_passed
       FROM opc.build_attestation ba
@@ -336,17 +451,6 @@ BEGIN
         RAISE EXCEPTION 'system_release_decision % requires build_attestation % with verdict PASS and firewall_passed = true (got verdict=%, firewall_passed=%)',
           NEW.decision, NEW.attestation_id, v_verdict, v_firewall_passed;
       END IF;
-    END IF;
-
-    SELECT p.kind
-      INTO v_approver_kind
-      FROM opc.principal p
-      WHERE p.company_id = NEW.company_id
-        AND p.id = NEW.approver_principal_id;
-
-    IF FOUND AND v_approver_kind IS DISTINCT FROM 'human' THEN
-      RAISE EXCEPTION 'system_release_decision % requires human approver_principal_id %, got kind %',
-        NEW.decision, NEW.approver_principal_id, v_approver_kind;
     END IF;
   END IF;
 
@@ -428,19 +532,72 @@ CREATE OR REPLACE FUNCTION opc.guard_canary_rollout_state_mutation()
 RETURNS trigger
 LANGUAGE plpgsql
 AS $$
+DECLARE
+  v_decision text;
+  v_prop_traffic_cap integer;
+  v_prop_cost_cap bigint;
+  v_prop_mutex_group text;
+  v_prop_status text;
 BEGIN
   IF TG_OP = 'DELETE' THEN
     RAISE EXCEPTION 'canary_rollout_state cannot be deleted';
+  END IF;
+
+  IF TG_OP = 'INSERT' THEN
+    SELECT srd.decision
+      INTO v_decision
+      FROM opc.system_release_decision srd
+      WHERE srd.company_id = NEW.company_id
+        AND srd.id = NEW.release_decision_id
+        AND srd.proposal_id = NEW.proposal_id;
+
+    IF FOUND THEN
+      IF v_decision NOT IN ('CANARY', 'PROMOTE') THEN
+        RAISE EXCEPTION 'canary_rollout_state requires system_release_decision % with decision CANARY or PROMOTE, got %',
+          NEW.release_decision_id, v_decision;
+      END IF;
+
+      SELECT scp.traffic_cap_bps, scp.cost_cap_micro_usd, scp.mutex_group, scp.status
+        INTO v_prop_traffic_cap, v_prop_cost_cap, v_prop_mutex_group, v_prop_status
+        FROM opc.system_change_proposal scp
+        WHERE scp.company_id = NEW.company_id
+          AND scp.id = NEW.proposal_id;
+
+      IF FOUND THEN
+        IF v_prop_status IN ('REJECTED', 'QUARANTINED', 'ROLLED_BACK') THEN
+          RAISE EXCEPTION 'canary_rollout_state cannot start against terminal proposal % in status %',
+            NEW.proposal_id, v_prop_status;
+        END IF;
+
+        IF NEW.traffic_cap_bps > v_prop_traffic_cap THEN
+          RAISE EXCEPTION 'canary_rollout_state traffic_cap_bps % exceeds proposal % cap %',
+            NEW.traffic_cap_bps, NEW.proposal_id, v_prop_traffic_cap;
+        END IF;
+
+        IF NEW.cost_cap_micro_usd > v_prop_cost_cap THEN
+          RAISE EXCEPTION 'canary_rollout_state cost_cap_micro_usd % exceeds proposal % cap %',
+            NEW.cost_cap_micro_usd, NEW.proposal_id, v_prop_cost_cap;
+        END IF;
+
+        IF v_prop_mutex_group IS NOT NULL AND NEW.mutex_group IS DISTINCT FROM v_prop_mutex_group THEN
+          RAISE EXCEPTION 'canary_rollout_state mutex_group % must match proposal % mutex_group %',
+            NEW.mutex_group, NEW.proposal_id, v_prop_mutex_group;
+        END IF;
+      END IF;
+    END IF;
+
+    RETURN NEW;
   END IF;
 
   IF NEW.company_id IS DISTINCT FROM OLD.company_id
     OR NEW.id IS DISTINCT FROM OLD.id
     OR NEW.proposal_id IS DISTINCT FROM OLD.proposal_id
     OR NEW.release_decision_id IS DISTINCT FROM OLD.release_decision_id
+    OR NEW.mutex_group IS DISTINCT FROM OLD.mutex_group
     OR NEW.traffic_cap_bps IS DISTINCT FROM OLD.traffic_cap_bps
     OR NEW.cost_cap_micro_usd IS DISTINCT FROM OLD.cost_cap_micro_usd
     OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
-    RAISE EXCEPTION 'canary_rollout_state identity, proposal, release_decision, caps, and created_at are immutable';
+    RAISE EXCEPTION 'canary_rollout_state identity, proposal, release_decision, mutex_group, caps, and created_at are immutable';
   END IF;
 
   IF OLD.status IN ('AUTO_ROLLED_BACK', 'QUARANTINED') THEN
@@ -480,8 +637,9 @@ BEGIN
       OLD.status, NEW.status;
   END IF;
 
-  IF OLD.status = 'HALTED_MIGRATION' AND NEW.current_traffic_bps > OLD.current_traffic_bps THEN
-    RAISE EXCEPTION 'canary_rollout_state cannot increase current_traffic_bps while HALTED_MIGRATION (% > %)',
+  IF (OLD.status = 'HALTED_MIGRATION' OR NEW.status = 'HALTED_MIGRATION')
+    AND NEW.current_traffic_bps > OLD.current_traffic_bps THEN
+    RAISE EXCEPTION 'canary_rollout_state cannot increase current_traffic_bps when entering or in HALTED_MIGRATION (% > %)',
       NEW.current_traffic_bps, OLD.current_traffic_bps;
   END IF;
 
@@ -510,7 +668,7 @@ $$;
 
 DROP TRIGGER IF EXISTS trg_canary_rollout_state_guard ON opc.canary_rollout_state;
 CREATE TRIGGER trg_canary_rollout_state_guard
-  BEFORE UPDATE OR DELETE ON opc.canary_rollout_state
+  BEFORE INSERT OR UPDATE OR DELETE ON opc.canary_rollout_state
   FOR EACH ROW
   EXECUTE FUNCTION opc.guard_canary_rollout_state_mutation();
 
@@ -547,7 +705,13 @@ CREATE TABLE IF NOT EXISTS opc.canary_telemetry_observation (
   UNIQUE (company_id, id),
   CHECK (unknown_count <= sample_size AND observed_passes <= sample_size - unknown_count),
   CHECK (
-    NOT (slo_breached OR security_alert OR quality_regression OR error_budget_remaining_bps < 0)
+    NOT (
+      slo_breached
+      OR security_alert
+      OR quality_regression
+      OR error_budget_remaining_bps < 0
+      OR incompatible_data_migration
+    )
     OR action_taken IN ('AUTO_ROLLBACK_QUARANTINE', 'HALT_INCOMPATIBLE_MIGRATION')
   ),
   FOREIGN KEY (company_id, rollout_id) REFERENCES opc.canary_rollout_state(company_id, id),
