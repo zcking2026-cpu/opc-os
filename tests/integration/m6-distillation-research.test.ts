@@ -83,6 +83,16 @@ async function countDeniedAudits(pool: TestPool, companyIdValue: CompanyId): Pro
   return Number.parseInt(res.rows[0]!.cnt, 10);
 }
 
+async function countCommandReceipts(pool: TestPool, companyIdValue: CompanyId): Promise<number> {
+  const res = await pool.query<{ readonly cnt: string }>(
+    `SELECT COUNT(*)::text AS cnt
+     FROM opc.command_receipt
+     WHERE company_id = $1`,
+    [companyIdValue],
+  );
+  return Number.parseInt(res.rows[0]!.cnt, 10);
+}
+
 async function seedPromotedMemory(
   bus: CommandBus,
   embedder: DeterministicEmbeddingProvider,
@@ -145,6 +155,7 @@ async function seedHoldoutEvaluationRecord(
     readonly sampleSize: number;
     readonly observedPasses: number;
     readonly unknownCount: number;
+    readonly omitSampleCounts?: boolean;
   },
 ): Promise<EvaluationId> {
   const cap = await registerCapabilityVersion(bus, {
@@ -168,18 +179,24 @@ async function seedHoldoutEvaluationRecord(
     rubricHash: sha256Hex(`${params.keyPrefix}-rubric`),
     verdict: params.verdict,
     evidenceRef: `evidence://holdout/${params.keyPrefix}`,
-    report: {
-      sampleSize: params.sampleSize,
-      observedPasses: params.observedPasses,
-      unknownCount: params.unknownCount,
-    },
-    profileMetrics: {
-      sampleSize: params.sampleSize,
-      observedPasses: params.observedPasses,
-      unknownCount: params.unknownCount,
-      p95LatencyMs: 140,
-      avgCostMicroUsd: microUsd(2_500n),
-    },
+    report: params.omitSampleCounts === true
+      ? { summary: 'no sample counts recorded' }
+      : {
+          sampleSize: params.sampleSize,
+          observedPasses: params.observedPasses,
+          unknownCount: params.unknownCount,
+        },
+    ...(params.omitSampleCounts === true
+      ? {}
+      : {
+          profileMetrics: {
+            sampleSize: params.sampleSize,
+            observedPasses: params.observedPasses,
+            unknownCount: params.unknownCount,
+            p95LatencyMs: 140,
+            avgCostMicroUsd: microUsd(2_500n),
+          },
+        }),
   });
 
   return evalRes.result.evaluation.evaluationId;
@@ -1808,6 +1825,1295 @@ describe('M6 Task 5: Vertical Model Distillation Research, TRAINS_ON Lineage & A
         }),
         'VALIDATION_ERROR',
       );
+    });
+  });
+
+  it('rejects createDistillationJob agent ownerPrincipalId spoofing and non-ACTIVE agent owners with FORBIDDEN + DENY audit', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const seeded = await bootstrapCompany(pool, {
+        companyName: 'Agent Owner Guard Corp',
+        capMicroUsd: microUsd(15_000_000n),
+        quotaPolicy: DEFAULT_QUOTA,
+        idempotencyKey: 'boot-agent-owner-guard',
+      });
+      const bus = new CommandBus(pool);
+      const embedder = new DeterministicEmbeddingProvider();
+
+      const ownerAgent = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'p-aog-owner',
+        kind: 'agent',
+        name: 'Active Owner Agent',
+        permissions: ['org.request.route', 'view.query'],
+      });
+      const rogueAgent = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'p-aog-rogue',
+        kind: 'agent',
+        name: 'Rogue Peer Agent',
+        permissions: ['org.request.route', 'view.query'],
+      });
+      const suspendedAgent = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'p-aog-suspended',
+        kind: 'agent',
+        agentLifecycle: 'SUSPENDED',
+        name: 'Suspended Owner Agent',
+        permissions: ['org.request.route', 'view.query'],
+      });
+      const createdAgent = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'p-aog-created',
+        kind: 'agent',
+        agentLifecycle: 'CREATED',
+        name: 'Created Unactivated Agent',
+        permissions: ['org.request.route', 'view.query'],
+      });
+      const evaluatorSvc = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'p-aog-eval',
+        kind: 'service',
+        name: 'Evaluator Service',
+        permissions: ['org.request.route', 'step.verify', 'view.query'],
+      });
+
+      const memId = await seedPromotedMemory(bus, embedder, {
+        companyId: seeded.companyId,
+        proposerId: ownerAgent.result.principalId,
+        reviewerId: evaluatorSvc.result.principalId,
+        promoterId: seeded.founderPrincipalId,
+        keyPrefix: 'aog-mem',
+        title: 'Clean Domain Rule',
+        contentText: 'Invoice check invariant',
+        sourceRef: 'doc:aog-v1',
+      });
+      const futureExpiry = new Date(Date.now() + 30 * 86_400_000).toISOString();
+      const dataset = await registerTrainingDataset(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'aog-ds-1',
+        name: 'aog-train-ds',
+        split: 'TRAIN',
+        rightsRef: 'rights:aog',
+        providerTosAllowsDistillation: true,
+        piiCleared: true,
+        residencyRegion: 'LOCAL_ONLY',
+        sourceRefs: [`memory:${memId}`],
+        expiresAtIso: futureExpiry,
+      });
+
+      let deniesBefore = await countDeniedAudits(pool, seeded.companyId);
+
+      // 1. Rogue active agent cannot spoof another ownerPrincipalId
+      await expectOpcErrorCode(
+        createDistillationJob(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: rogueAgent.result.principalId,
+          idempotencyKey: 'aog-job-spoof-owner',
+          datasetId: dataset.result.datasetId,
+          teacherModelRef: 'teacher:v1',
+          studentBaseRef: 'student:7b',
+          baselineComparisonRef: 'skill:base',
+          researchBudgetCapMicroUsd: microUsd(1_000_000n),
+          ownerPrincipalId: ownerAgent.result.principalId,
+          evaluatorPrincipalId: evaluatorSvc.result.principalId,
+        }),
+        'FORBIDDEN',
+      );
+      expect(await countDeniedAudits(pool, seeded.companyId)).toBe(++deniesBefore);
+
+      // 2. Non-ACTIVE SUSPENDED agent owner rejected even when submitted by founder human
+      await expectOpcErrorCode(
+        createDistillationJob(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'aog-job-suspended-owner',
+          datasetId: dataset.result.datasetId,
+          teacherModelRef: 'teacher:v1',
+          studentBaseRef: 'student:7b',
+          baselineComparisonRef: 'skill:base',
+          researchBudgetCapMicroUsd: microUsd(1_000_000n),
+          ownerPrincipalId: suspendedAgent.result.principalId,
+          evaluatorPrincipalId: evaluatorSvc.result.principalId,
+        }),
+        'FORBIDDEN',
+      );
+      expect(await countDeniedAudits(pool, seeded.companyId)).toBe(++deniesBefore);
+
+      // 3. Non-ACTIVE CREATED agent owner rejected even when submitted by founder human
+      await expectOpcErrorCode(
+        createDistillationJob(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'aog-job-created-owner',
+          datasetId: dataset.result.datasetId,
+          teacherModelRef: 'teacher:v1',
+          studentBaseRef: 'student:7b',
+          baselineComparisonRef: 'skill:base',
+          researchBudgetCapMicroUsd: microUsd(1_000_000n),
+          ownerPrincipalId: createdAgent.result.principalId,
+          evaluatorPrincipalId: evaluatorSvc.result.principalId,
+        }),
+        'FORBIDDEN',
+      );
+      expect(await countDeniedAudits(pool, seeded.companyId)).toBe(++deniesBefore);
+
+      // 4. Control: ACTIVE agent creating own job succeeds, and human creating job for ACTIVE agent succeeds
+      const selfJob = await createDistillationJob(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: ownerAgent.result.principalId,
+        idempotencyKey: 'aog-job-self-ok',
+        datasetId: dataset.result.datasetId,
+        teacherModelRef: 'teacher:v1',
+        studentBaseRef: 'student:7b',
+        baselineComparisonRef: 'skill:base',
+        researchBudgetCapMicroUsd: microUsd(1_000_000n),
+        ownerPrincipalId: ownerAgent.result.principalId,
+        evaluatorPrincipalId: evaluatorSvc.result.principalId,
+      });
+      expect(selfJob.result.status).toBe('RUNNING');
+
+      const founderDelegatedJob = await createDistillationJob(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'aog-job-founder-ok',
+        datasetId: dataset.result.datasetId,
+        teacherModelRef: 'teacher:v1',
+        studentBaseRef: 'student:7b',
+        baselineComparisonRef: 'skill:base',
+        researchBudgetCapMicroUsd: microUsd(1_000_000n),
+        ownerPrincipalId: ownerAgent.result.principalId,
+        evaluatorPrincipalId: evaluatorSvc.result.principalId,
+      });
+      expect(founderDelegatedJob.result.status).toBe('RUNNING');
+    });
+  });
+
+  it('cascades non-memory sourceRef and memory_revision.source_ref revocations through dataset/job/checkpoint/Model and blocks re-registration', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const seeded = await bootstrapCompany(pool, {
+        companyName: 'Non-Memory And Revision Source Revoke Corp',
+        capMicroUsd: microUsd(25_000_000n),
+        quotaPolicy: DEFAULT_QUOTA,
+        idempotencyKey: 'boot-src-rev-cascade',
+      });
+      const bus = new CommandBus(pool);
+      const embedder = new DeterministicEmbeddingProvider();
+
+      const ownerAgent = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'p-src-owner',
+        kind: 'agent',
+        name: 'Distill Researcher',
+        permissions: ['org.request.route', 'step.verify', 'capability.publish', 'view.query'],
+      });
+      const evaluatorSvc = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'p-src-eval',
+        kind: 'service',
+        name: 'Independent Evaluator',
+        permissions: ['org.request.route', 'step.verify', 'capability.publish', 'view.query'],
+      });
+
+      const futureExpiry = new Date(Date.now() + 30 * 86_400_000).toISOString();
+
+      // A. Non-memory sourceRefs: artifact:curated-ledger-batch-001 & source:doc-1
+      const dsArtifact = await registerTrainingDataset(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'src-ds-artifact',
+        name: 'artifact-batch-train',
+        split: 'TRAIN',
+        rightsRef: 'rights:artifact-v1',
+        providerTosAllowsDistillation: true,
+        piiCleared: true,
+        residencyRegion: 'LOCAL_ONLY',
+        sourceRefs: ['artifact:curated-ledger-batch-001'],
+        expiresAtIso: futureExpiry,
+      });
+      const jobArtifact = await createDistillationJob(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: ownerAgent.result.principalId,
+        idempotencyKey: 'src-job-artifact',
+        datasetId: dsArtifact.result.datasetId,
+        teacherModelRef: 'teacher:v1',
+        studentBaseRef: 'student:7b',
+        baselineComparisonRef: 'skill:base',
+        researchBudgetCapMicroUsd: microUsd(2_000_000n),
+        ownerPrincipalId: ownerAgent.result.principalId,
+        evaluatorPrincipalId: evaluatorSvc.result.principalId,
+      });
+      const ckptArtifact = (
+        await submitDistillationCheckpoint(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: ownerAgent.result.principalId,
+          idempotencyKey: 'src-ckpt-artifact',
+          jobId: jobArtifact.result.jobId,
+          artifactDigest: sha256Hex('artifact-ckpt-weights'),
+          actualCostMicroUsd: microUsd(500_000n),
+        })
+      ).result.checkpoint!;
+      const evalArtifact = await seedHoldoutEvaluationRecord(bus, {
+        companyId: seeded.companyId,
+        producerPrincipalId: ownerAgent.result.principalId,
+        reviewerPrincipalId: evaluatorSvc.result.principalId,
+        keyPrefix: 'src-eval-artifact',
+        verdict: 'PASS',
+        sampleSize: 30,
+        observedPasses: 29,
+        unknownCount: 0,
+      });
+      await evaluateDistillationCheckpoint(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: evaluatorSvc.result.principalId,
+        idempotencyKey: 'src-eval-run-artifact',
+        checkpointId: ckptArtifact.checkpointId,
+        holdoutEvalId: evalArtifact,
+        holdoutNonInferior: true,
+        holdoutSampleSize: 30,
+        holdoutUnknownCount: 0,
+        minHoldoutSamples: 20,
+        netEconomicGainMicroUsd: microUsd(750_000n),
+      });
+      const modelArtifact = await approveAndRegisterDistilledModel(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'src-reg-artifact',
+        checkpointId: ckptArtifact.checkpointId,
+        capabilitySlug: 'artifact-distilled-model',
+        capabilityTitle: 'Artifact Distilled Model',
+        versionLabel: 'v1.0.0',
+        artifactRef: 'artifact://distill/artifact-model.safetensors',
+        reason: 'Approved before non-memory artifact revocation',
+      });
+
+      const dsDoc = await registerTrainingDataset(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'src-ds-doc',
+        name: 'source-doc-train',
+        split: 'VALIDATION',
+        rightsRef: 'rights:doc-1',
+        providerTosAllowsDistillation: true,
+        piiCleared: true,
+        residencyRegion: 'LOCAL_ONLY',
+        sourceRefs: ['source:doc-1'],
+        expiresAtIso: futureExpiry,
+      });
+
+      // B. Promoted memory whose memory_revision.source_ref is 'doc:rev-cascade-v1',
+      //    while dsRev references ONLY `memory:${memRevSrc}`!
+      const memRevSrc = await seedPromotedMemory(bus, embedder, {
+        companyId: seeded.companyId,
+        proposerId: ownerAgent.result.principalId,
+        reviewerId: evaluatorSvc.result.principalId,
+        promoterId: seeded.founderPrincipalId,
+        keyPrefix: 'src-mem-rev',
+        title: 'Revision Backed Fact',
+        contentText: 'Licensed corpus paragraph linked via memory_revision.source_ref',
+        sourceRef: 'doc:rev-cascade-v1',
+      });
+      const memClean = await seedPromotedMemory(bus, embedder, {
+        companyId: seeded.companyId,
+        proposerId: ownerAgent.result.principalId,
+        reviewerId: evaluatorSvc.result.principalId,
+        promoterId: seeded.founderPrincipalId,
+        keyPrefix: 'src-mem-clean',
+        title: 'Clean Separate Fact',
+        contentText: 'Independent clean source paragraph',
+        sourceRef: 'doc:clean-untouched-v1',
+      });
+
+      const dsRev = await registerTrainingDataset(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'src-ds-mem-rev',
+        name: 'mem-rev-train',
+        split: 'TRAIN',
+        rightsRef: 'rights:mem-rev-v1',
+        providerTosAllowsDistillation: true,
+        piiCleared: true,
+        residencyRegion: 'LOCAL_ONLY',
+        sourceRefs: [`memory:${memRevSrc}`],
+        expiresAtIso: futureExpiry,
+      });
+      const dsClean = await registerTrainingDataset(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'src-ds-mem-clean',
+        name: 'mem-clean-train',
+        split: 'TRAIN',
+        rightsRef: 'rights:mem-clean-v1',
+        providerTosAllowsDistillation: true,
+        piiCleared: true,
+        residencyRegion: 'LOCAL_ONLY',
+        sourceRefs: [`memory:${memClean}`],
+        expiresAtIso: futureExpiry,
+      });
+
+      const jobRev = await createDistillationJob(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: ownerAgent.result.principalId,
+        idempotencyKey: 'src-job-rev',
+        datasetId: dsRev.result.datasetId,
+        teacherModelRef: 'teacher:v1',
+        studentBaseRef: 'student:7b',
+        baselineComparisonRef: 'skill:base',
+        researchBudgetCapMicroUsd: microUsd(2_000_000n),
+        ownerPrincipalId: ownerAgent.result.principalId,
+        evaluatorPrincipalId: evaluatorSvc.result.principalId,
+      });
+      const ckptRev = (
+        await submitDistillationCheckpoint(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: ownerAgent.result.principalId,
+          idempotencyKey: 'src-ckpt-rev',
+          jobId: jobRev.result.jobId,
+          artifactDigest: sha256Hex('rev-ckpt-weights'),
+          actualCostMicroUsd: microUsd(600_000n),
+        })
+      ).result.checkpoint!;
+      const evalRev = await seedHoldoutEvaluationRecord(bus, {
+        companyId: seeded.companyId,
+        producerPrincipalId: ownerAgent.result.principalId,
+        reviewerPrincipalId: evaluatorSvc.result.principalId,
+        keyPrefix: 'src-eval-rev',
+        verdict: 'PASS',
+        sampleSize: 30,
+        observedPasses: 30,
+        unknownCount: 0,
+      });
+      await evaluateDistillationCheckpoint(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: evaluatorSvc.result.principalId,
+        idempotencyKey: 'src-eval-run-rev',
+        checkpointId: ckptRev.checkpointId,
+        holdoutEvalId: evalRev,
+        holdoutNonInferior: true,
+        holdoutSampleSize: 30,
+        holdoutUnknownCount: 0,
+        minHoldoutSamples: 20,
+        netEconomicGainMicroUsd: microUsd(800_000n),
+      });
+      const modelRev = await approveAndRegisterDistilledModel(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'src-reg-rev',
+        checkpointId: ckptRev.checkpointId,
+        capabilitySlug: 'rev-cascade-model',
+        capabilityTitle: 'Revision Cascade Model',
+        versionLabel: 'v1.0.0',
+        artifactRef: 'artifact://distill/rev-cascade-model.safetensors',
+        reason: 'Approved before memory_revision.source_ref revocation',
+      });
+
+      // 1. Revoke non-memory 'artifact:curated-ledger-batch-001' -> cascades to dsArtifact, jobArtifact, ckptArtifact, modelArtifact
+      const artRevoke = await revokeTrainingSourceAndQuarantine(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'src-revoke-artifact',
+        revokedSourceRef: 'artifact:curated-ledger-batch-001',
+        reason: 'Artifact batch provenance revoked',
+      });
+      expect(artRevoke.result.lineageClosureComplete).toBe(true);
+      expect(artRevoke.result.taintedDatasetIds).toEqual([dsArtifact.result.datasetId]);
+      expect(artRevoke.result.abortedJobIds).toEqual([jobArtifact.result.jobId]);
+      expect(artRevoke.result.quarantinedCheckpointIds).toEqual([ckptArtifact.checkpointId]);
+      expect(artRevoke.result.quarantinedCapabilityIds).toEqual([modelArtifact.result.capabilityId]);
+
+      await expectOpcErrorCode(
+        resolvePinnedCapability(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          capabilityId: modelArtifact.result.capabilityId,
+        }),
+        'NOT_FOUND_OR_FORBIDDEN',
+      );
+
+      // Revoke 'source:doc-1' -> taints dsDoc
+      const docRevoke = await revokeTrainingSourceAndQuarantine(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'src-revoke-doc-1',
+        revokedSourceRef: 'source:doc-1',
+        reason: 'Source document withdrawn',
+      });
+      expect(docRevoke.result.lineageClosureComplete).toBe(true);
+      expect(docRevoke.result.taintedDatasetIds).toEqual([dsDoc.result.datasetId]);
+
+      // 2. Revoke 'DOC:REV-CASCADE-V1' -> expands via opc.memory_revision.source_ref -> memory:<memRevSrc>
+      //    and cascades cleanly ONLY to dsRev, jobRev, ckptRev, modelRev!
+      const revCascade = await revokeTrainingSourceAndQuarantine(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'src-revoke-mem-revision-src',
+        revokedSourceRef: 'DOC:REV-CASCADE-V1',
+        reason: 'Upstream document referenced by memory_revision revoked',
+      });
+      expect(revCascade.result.lineageClosureComplete).toBe(true);
+      expect(revCascade.result.taintedDatasetIds).toEqual([dsRev.result.datasetId]);
+      expect(revCascade.result.abortedJobIds).toEqual([jobRev.result.jobId]);
+      expect(revCascade.result.quarantinedCheckpointIds).toEqual([ckptRev.checkpointId]);
+      expect(revCascade.result.quarantinedCapabilityIds).toEqual([modelRev.result.capabilityId]);
+
+      await expectOpcErrorCode(
+        resolvePinnedCapability(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          capabilityId: modelRev.result.capabilityId,
+        }),
+        'NOT_FOUND_OR_FORBIDDEN',
+      );
+
+      // Clean dataset remains untouched
+      const verifiedDatasets = await listTrainingDatasets(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        status: 'VERIFIED',
+      });
+      expect(verifiedDatasets.result.map((d) => d.datasetId)).toEqual([dsClean.result.datasetId]);
+
+      // 3. Re-registering datasets citing revoked non-memory refs, case-variant memory:<id>, or memory_revision.source_ref fails with FORBIDDEN + DENY audit
+      let deniesBefore = await countDeniedAudits(pool, seeded.companyId);
+      for (const blockedCase of [
+        { key: 'src-rereg-art', ref: 'artifact:curated-ledger-batch-001' },
+        { key: 'src-rereg-art-upper', ref: 'ARTIFACT:CURATED-LEDGER-BATCH-001' },
+        { key: 'src-rereg-doc-1', ref: 'source:doc-1' },
+        { key: 'src-rereg-doc-1-bare', ref: 'doc-1' },
+        { key: 'src-rereg-mem-rev-id', ref: `memory:${memRevSrc}` },
+        { key: 'src-rereg-mem-rev-upper', ref: `MEMORY:${memRevSrc.toUpperCase()}` },
+        { key: 'src-rereg-mem-rev-src', ref: 'doc:rev-cascade-v1' },
+      ]) {
+        await expectOpcErrorCode(
+          registerTrainingDataset(bus, {
+            companyId: seeded.companyId,
+            actorPrincipalId: seeded.founderPrincipalId,
+            idempotencyKey: blockedCase.key,
+            name: `blocked-${blockedCase.key}`,
+            split: 'TRAIN',
+            rightsRef: 'rights:sneaky',
+            providerTosAllowsDistillation: true,
+            piiCleared: true,
+            residencyRegion: 'LOCAL_ONLY',
+            sourceRefs: [blockedCase.ref],
+            expiresAtIso: futureExpiry,
+          }),
+          'FORBIDDEN',
+        );
+        expect(await countDeniedAudits(pool, seeded.companyId)).toBe(++deniesBefore);
+      }
+    });
+  });
+
+  it('blocks holdout evaluation sample count spoofing across evaluateDistillationCheckpoint and approveAndRegisterDistilledModel', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const seeded = await bootstrapCompany(pool, {
+        companyName: 'Holdout Anti-Spoof Corp',
+        capMicroUsd: microUsd(20_000_000n),
+        quotaPolicy: DEFAULT_QUOTA,
+        idempotencyKey: 'boot-holdout-antispoof',
+      });
+      const bus = new CommandBus(pool);
+      const embedder = new DeterministicEmbeddingProvider();
+
+      const ownerAgent = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'p-hs-owner',
+        kind: 'agent',
+        name: 'Distill Researcher',
+        permissions: ['org.request.route', 'step.verify', 'capability.publish', 'view.query'],
+      });
+      const evaluatorSvc = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'p-hs-eval',
+        kind: 'service',
+        name: 'Holdout Evaluator',
+        permissions: ['org.request.route', 'step.verify', 'capability.publish', 'view.query'],
+      });
+
+      const memId = await seedPromotedMemory(bus, embedder, {
+        companyId: seeded.companyId,
+        proposerId: ownerAgent.result.principalId,
+        reviewerId: evaluatorSvc.result.principalId,
+        promoterId: seeded.founderPrincipalId,
+        keyPrefix: 'hs-mem',
+        title: 'Clean Fact',
+        contentText: 'Ledger conservation invariant',
+        sourceRef: 'doc:hs-v1',
+      });
+      const futureExpiry = new Date(Date.now() + 30 * 86_400_000).toISOString();
+      const ds = await registerTrainingDataset(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'hs-ds-1',
+        name: 'hs-train-ds',
+        split: 'TRAIN',
+        rightsRef: 'rights:hs',
+        providerTosAllowsDistillation: true,
+        piiCleared: true,
+        residencyRegion: 'LOCAL_ONLY',
+        sourceRefs: [`memory:${memId}`],
+        expiresAtIso: futureExpiry,
+      });
+
+      const job = await createDistillationJob(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: ownerAgent.result.principalId,
+        idempotencyKey: 'hs-job-1',
+        datasetId: ds.result.datasetId,
+        teacherModelRef: 'teacher:v1',
+        studentBaseRef: 'student:7b',
+        baselineComparisonRef: 'skill:base',
+        researchBudgetCapMicroUsd: microUsd(5_000_000n),
+        ownerPrincipalId: ownerAgent.result.principalId,
+        evaluatorPrincipalId: evaluatorSvc.result.principalId,
+      });
+
+      const ckptSmall = (
+        await submitDistillationCheckpoint(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: ownerAgent.result.principalId,
+          idempotencyKey: 'hs-ckpt-small',
+          jobId: job.result.jobId,
+          artifactDigest: sha256Hex('hs-small'),
+          actualCostMicroUsd: microUsd(200_000n),
+        })
+      ).result.checkpoint!;
+
+      const evalSmall = await seedHoldoutEvaluationRecord(bus, {
+        companyId: seeded.companyId,
+        producerPrincipalId: ownerAgent.result.principalId,
+        reviewerPrincipalId: evaluatorSvc.result.principalId,
+        keyPrefix: 'hs-eval-small',
+        verdict: 'PASS',
+        sampleSize: 2,
+        observedPasses: 2,
+        unknownCount: 0,
+      });
+      const evalMissingCounts = await seedHoldoutEvaluationRecord(bus, {
+        companyId: seeded.companyId,
+        producerPrincipalId: ownerAgent.result.principalId,
+        reviewerPrincipalId: evaluatorSvc.result.principalId,
+        keyPrefix: 'hs-eval-missing',
+        verdict: 'PASS',
+        sampleSize: 0,
+        observedPasses: 0,
+        unknownCount: 0,
+        omitSampleCounts: true,
+      });
+      const evalAllUnknown = await seedHoldoutEvaluationRecord(bus, {
+        companyId: seeded.companyId,
+        producerPrincipalId: ownerAgent.result.principalId,
+        reviewerPrincipalId: evaluatorSvc.result.principalId,
+        keyPrefix: 'hs-eval-unknowns',
+        verdict: 'PASS',
+        sampleSize: 10,
+        observedPasses: 0,
+        unknownCount: 10,
+      });
+
+      let deniesBefore = await countDeniedAudits(pool, seeded.companyId);
+
+      // 1. Spoofing holdoutSampleSize=1000 against DB sample_size=2 -> FORBIDDEN + DENY audit
+      await expectOpcErrorCode(
+        evaluateDistillationCheckpoint(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: evaluatorSvc.result.principalId,
+          idempotencyKey: 'hs-spoof-1000',
+          checkpointId: ckptSmall.checkpointId,
+          holdoutEvalId: evalSmall,
+          holdoutNonInferior: true,
+          holdoutSampleSize: 1000,
+          holdoutUnknownCount: 0,
+          minHoldoutSamples: 20,
+          netEconomicGainMicroUsd: microUsd(400_000n),
+        }),
+        'FORBIDDEN',
+      );
+      expect(await countDeniedAudits(pool, seeded.companyId)).toBe(++deniesBefore);
+
+      // 2. Evaluation without DB sample counts in capability_profile_metric or report_json -> FORBIDDEN + DENY audit
+      await expectOpcErrorCode(
+        evaluateDistillationCheckpoint(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: evaluatorSvc.result.principalId,
+          idempotencyKey: 'hs-missing-db-counts',
+          checkpointId: ckptSmall.checkpointId,
+          holdoutEvalId: evalMissingCounts,
+          holdoutNonInferior: true,
+          holdoutSampleSize: 50,
+          holdoutUnknownCount: 0,
+          minHoldoutSamples: 20,
+          netEconomicGainMicroUsd: microUsd(400_000n),
+        }),
+        'FORBIDDEN',
+      );
+      expect(await countDeniedAudits(pool, seeded.companyId)).toBe(++deniesBefore);
+
+      // 3. PASS evaluation where sample_size === unknown_count (zero known samples) -> FORBIDDEN + DENY audit
+      await expectOpcErrorCode(
+        evaluateDistillationCheckpoint(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: evaluatorSvc.result.principalId,
+          idempotencyKey: 'hs-zero-known-pass',
+          checkpointId: ckptSmall.checkpointId,
+          holdoutEvalId: evalAllUnknown,
+          holdoutNonInferior: true,
+          holdoutSampleSize: 10,
+          holdoutUnknownCount: 10,
+          minHoldoutSamples: 5,
+          netEconomicGainMicroUsd: microUsd(400_000n),
+        }),
+        'FORBIDDEN',
+      );
+      expect(await countDeniedAudits(pool, seeded.companyId)).toBe(++deniesBefore);
+
+      // Honest submission against sample_size=2 with minHoldoutSamples=20 retires cleanly
+      const honestSmallRetire = await evaluateDistillationCheckpoint(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: evaluatorSvc.result.principalId,
+        idempotencyKey: 'hs-honest-small',
+        checkpointId: ckptSmall.checkpointId,
+        holdoutEvalId: evalSmall,
+        holdoutNonInferior: true,
+        holdoutSampleSize: 2,
+        holdoutUnknownCount: 0,
+        minHoldoutSamples: 20,
+        netEconomicGainMicroUsd: microUsd(400_000n),
+      });
+      expect(honestSmallRetire.result.evaluationPassed).toBe(false);
+      expect(honestSmallRetire.result.checkpoint.status).toBe('RETIRED');
+      expect(honestSmallRetire.result.reasons).toContain('insufficient_holdout_evaluation_samples');
+
+      // 4. APPROVED_CANDIDATE checkpoint evaluated with minHoldoutSamples=20 and DB sample_size=60:
+      //    rejects weakened minHoldoutSamples and mismatched overrides on approveAndRegisterDistilledModel
+      const jobValid = await createDistillationJob(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: ownerAgent.result.principalId,
+        idempotencyKey: 'hs-job-valid',
+        datasetId: ds.result.datasetId,
+        teacherModelRef: 'teacher:v1',
+        studentBaseRef: 'student:7b',
+        baselineComparisonRef: 'skill:base',
+        researchBudgetCapMicroUsd: microUsd(5_000_000n),
+        ownerPrincipalId: ownerAgent.result.principalId,
+        evaluatorPrincipalId: evaluatorSvc.result.principalId,
+      });
+      const ckptValid = (
+        await submitDistillationCheckpoint(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: ownerAgent.result.principalId,
+          idempotencyKey: 'hs-ckpt-valid',
+          jobId: jobValid.result.jobId,
+          artifactDigest: sha256Hex('hs-valid'),
+          actualCostMicroUsd: microUsd(500_000n),
+        })
+      ).result.checkpoint!;
+
+      const evalValid = await seedHoldoutEvaluationRecord(bus, {
+        companyId: seeded.companyId,
+        producerPrincipalId: ownerAgent.result.principalId,
+        reviewerPrincipalId: evaluatorSvc.result.principalId,
+        keyPrefix: 'hs-eval-valid',
+        verdict: 'PASS',
+        sampleSize: 60,
+        observedPasses: 58,
+        unknownCount: 0,
+      });
+      await evaluateDistillationCheckpoint(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: evaluatorSvc.result.principalId,
+        idempotencyKey: 'hs-eval-run-valid',
+        checkpointId: ckptValid.checkpointId,
+        holdoutEvalId: evalValid,
+        holdoutNonInferior: true,
+        holdoutSampleSize: 60,
+        holdoutUnknownCount: 0,
+        minHoldoutSamples: 20,
+        netEconomicGainMicroUsd: microUsd(1_200_000n),
+      });
+
+      // Fake holdoutSampleSize override -> FORBIDDEN + DENY audit
+      await expectOpcErrorCode(
+        approveAndRegisterDistilledModel(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'hs-approve-spoof-samples',
+          checkpointId: ckptValid.checkpointId,
+          capabilitySlug: 'hs-valid-model',
+          capabilityTitle: 'Valid Model',
+          versionLabel: 'v1.0.0',
+          artifactRef: 'artifact://distill/hs-valid.safetensors',
+          reason: 'Should fail on mismatched sample size',
+          holdoutSampleSize: 1000,
+        }),
+        'FORBIDDEN',
+      );
+      expect(await countDeniedAudits(pool, seeded.companyId)).toBe(++deniesBefore);
+
+      // Fake holdoutUnknownCount override -> FORBIDDEN + DENY audit
+      await expectOpcErrorCode(
+        approveAndRegisterDistilledModel(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'hs-approve-spoof-unknown',
+          checkpointId: ckptValid.checkpointId,
+          capabilitySlug: 'hs-valid-model',
+          capabilityTitle: 'Valid Model',
+          versionLabel: 'v1.0.0',
+          artifactRef: 'artifact://distill/hs-valid.safetensors',
+          reason: 'Should fail on mismatched unknown count',
+          holdoutUnknownCount: 5,
+        }),
+        'FORBIDDEN',
+      );
+      expect(await countDeniedAudits(pool, seeded.companyId)).toBe(++deniesBefore);
+
+      // Weakened minHoldoutSamples (5 < recorded 20) -> FORBIDDEN + DENY audit
+      await expectOpcErrorCode(
+        approveAndRegisterDistilledModel(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'hs-approve-weaken-min',
+          checkpointId: ckptValid.checkpointId,
+          capabilitySlug: 'hs-valid-model',
+          capabilityTitle: 'Valid Model',
+          versionLabel: 'v1.0.0',
+          artifactRef: 'artifact://distill/hs-valid.safetensors',
+          reason: 'Should fail when weakening minHoldoutSamples',
+          minHoldoutSamples: 5,
+        }),
+        'FORBIDDEN',
+      );
+      expect(await countDeniedAudits(pool, seeded.companyId)).toBe(++deniesBefore);
+
+      // Exact/strengthened call succeeds
+      const approvedValid = await approveAndRegisterDistilledModel(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'hs-approve-ok',
+        checkpointId: ckptValid.checkpointId,
+        capabilitySlug: 'hs-valid-model',
+        capabilityTitle: 'Valid Model',
+        versionLabel: 'v1.0.0',
+        artifactRef: 'artifact://distill/hs-valid.safetensors',
+        reason: 'Matches authoritative DB counts',
+        holdoutSampleSize: 60,
+        holdoutUnknownCount: 0,
+        minHoldoutSamples: 20,
+      });
+      expect(approvedValid.result.checkpoint.status).toBe('REGISTERED_MODEL');
+    });
+  });
+
+  it('prevents slug hijacking and un-quarantining on approveAndRegisterDistilledModel for non-Model, quarantined Model, and other-owner slugs', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const seeded = await bootstrapCompany(pool, {
+        companyName: 'Slug Collision Guard Corp',
+        capMicroUsd: microUsd(25_000_000n),
+        quotaPolicy: DEFAULT_QUOTA,
+        idempotencyKey: 'boot-slug-guard',
+      });
+      const bus = new CommandBus(pool);
+      const embedder = new DeterministicEmbeddingProvider();
+
+      const ownerAgent = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'p-sg-owner-1',
+        kind: 'agent',
+        name: 'Model Owner Agent One',
+        permissions: ['org.request.route', 'step.verify', 'capability.publish', 'view.query'],
+      });
+      const otherOwnerAgent = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'p-sg-owner-2',
+        kind: 'agent',
+        name: 'Model Owner Agent Two',
+        permissions: ['org.request.route', 'step.verify', 'capability.publish', 'view.query'],
+      });
+      const evaluatorSvc = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'p-sg-eval',
+        kind: 'service',
+        name: 'Independent Evaluator',
+        permissions: ['org.request.route', 'step.verify', 'capability.publish', 'view.query'],
+      });
+
+      // Seed existing kind='Skill' capability owned by ownerAgent
+      await registerCapabilityVersion(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: ownerAgent.result.principalId,
+        idempotencyKey: 'sg-reg-skill',
+        slug: 'existing-skill-slug',
+        kind: 'Skill',
+        description: 'Pre-existing non-Model Skill',
+        contentHash: sha256Hex('skill-artifact'),
+        artifactRef: 'artifact://skills/existing-skill.wasm',
+      });
+
+      const cleanMem = await seedPromotedMemory(bus, embedder, {
+        companyId: seeded.companyId,
+        proposerId: ownerAgent.result.principalId,
+        reviewerId: evaluatorSvc.result.principalId,
+        promoterId: seeded.founderPrincipalId,
+        keyPrefix: 'sg-clean-mem',
+        title: 'Clean Slug Corpus',
+        contentText: 'Clean domain rules for slug testing',
+        sourceRef: 'doc:sg-clean-v1',
+      });
+      const doomedMem = await seedPromotedMemory(bus, embedder, {
+        companyId: seeded.companyId,
+        proposerId: ownerAgent.result.principalId,
+        reviewerId: evaluatorSvc.result.principalId,
+        promoterId: seeded.founderPrincipalId,
+        keyPrefix: 'sg-doomed-mem',
+        title: 'Doomed Slug Corpus',
+        contentText: 'Corpus soon revoked to quarantine Model slug',
+        sourceRef: 'doc:sg-doomed-v1',
+      });
+
+      const futureExpiry = new Date(Date.now() + 30 * 86_400_000).toISOString();
+      const cleanDs = await registerTrainingDataset(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'sg-clean-ds',
+        name: 'sg-clean-train',
+        split: 'TRAIN',
+        rightsRef: 'rights:sg-clean',
+        providerTosAllowsDistillation: true,
+        piiCleared: true,
+        residencyRegion: 'LOCAL_ONLY',
+        sourceRefs: [`memory:${cleanMem}`],
+        expiresAtIso: futureExpiry,
+      });
+      const doomedDs = await registerTrainingDataset(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'sg-doomed-ds',
+        name: 'sg-doomed-train',
+        split: 'TRAIN',
+        rightsRef: 'rights:sg-doomed',
+        providerTosAllowsDistillation: true,
+        piiCleared: true,
+        residencyRegion: 'LOCAL_ONLY',
+        sourceRefs: [`memory:${doomedMem}`],
+        expiresAtIso: futureExpiry,
+      });
+
+      // Prepare clean ckpt1 & ckpt2 owned by ownerAgent, plus ckptOther owned by otherOwnerAgent
+      const jobOwner1 = await createDistillationJob(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: ownerAgent.result.principalId,
+        idempotencyKey: 'sg-job-1',
+        datasetId: cleanDs.result.datasetId,
+        teacherModelRef: 'teacher:v1',
+        studentBaseRef: 'student:7b',
+        baselineComparisonRef: 'skill:base',
+        researchBudgetCapMicroUsd: microUsd(4_000_000n),
+        ownerPrincipalId: ownerAgent.result.principalId,
+        evaluatorPrincipalId: evaluatorSvc.result.principalId,
+      });
+      const ckptClean1 = (
+        await submitDistillationCheckpoint(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: ownerAgent.result.principalId,
+          idempotencyKey: 'sg-ckpt-1',
+          jobId: jobOwner1.result.jobId,
+          artifactDigest: sha256Hex('sg-weights-1'),
+          actualCostMicroUsd: microUsd(500_000n),
+        })
+      ).result.checkpoint!;
+      const jobOwner2 = await createDistillationJob(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: ownerAgent.result.principalId,
+        idempotencyKey: 'sg-job-2',
+        datasetId: cleanDs.result.datasetId,
+        teacherModelRef: 'teacher:v2',
+        studentBaseRef: 'student:7b',
+        baselineComparisonRef: 'skill:base',
+        researchBudgetCapMicroUsd: microUsd(4_000_000n),
+        ownerPrincipalId: ownerAgent.result.principalId,
+        evaluatorPrincipalId: evaluatorSvc.result.principalId,
+      });
+      const ckptClean2 = (
+        await submitDistillationCheckpoint(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: ownerAgent.result.principalId,
+          idempotencyKey: 'sg-ckpt-2',
+          jobId: jobOwner2.result.jobId,
+          artifactDigest: sha256Hex('sg-weights-2'),
+          actualCostMicroUsd: microUsd(700_000n),
+        })
+      ).result.checkpoint!;
+      const evalClean1 = await seedHoldoutEvaluationRecord(bus, {
+        companyId: seeded.companyId,
+        producerPrincipalId: ownerAgent.result.principalId,
+        reviewerPrincipalId: evaluatorSvc.result.principalId,
+        keyPrefix: 'sg-eval-1',
+        verdict: 'PASS',
+        sampleSize: 30,
+        observedPasses: 29,
+        unknownCount: 0,
+      });
+      const evalClean2 = await seedHoldoutEvaluationRecord(bus, {
+        companyId: seeded.companyId,
+        producerPrincipalId: ownerAgent.result.principalId,
+        reviewerPrincipalId: evaluatorSvc.result.principalId,
+        keyPrefix: 'sg-eval-2',
+        verdict: 'PASS',
+        sampleSize: 30,
+        observedPasses: 30,
+        unknownCount: 0,
+      });
+      await evaluateDistillationCheckpoint(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: evaluatorSvc.result.principalId,
+        idempotencyKey: 'sg-eval-run-1',
+        checkpointId: ckptClean1.checkpointId,
+        holdoutEvalId: evalClean1,
+        holdoutNonInferior: true,
+        holdoutSampleSize: 30,
+        holdoutUnknownCount: 0,
+        minHoldoutSamples: 20,
+        netEconomicGainMicroUsd: microUsd(900_000n),
+      });
+      await evaluateDistillationCheckpoint(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: evaluatorSvc.result.principalId,
+        idempotencyKey: 'sg-eval-run-2',
+        checkpointId: ckptClean2.checkpointId,
+        holdoutEvalId: evalClean2,
+        holdoutNonInferior: true,
+        holdoutSampleSize: 30,
+        holdoutUnknownCount: 0,
+        minHoldoutSamples: 20,
+        netEconomicGainMicroUsd: microUsd(1_100_000n),
+      });
+
+      const jobOther = await createDistillationJob(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: otherOwnerAgent.result.principalId,
+        idempotencyKey: 'sg-job-other',
+        datasetId: cleanDs.result.datasetId,
+        teacherModelRef: 'teacher:v1',
+        studentBaseRef: 'student:7b',
+        baselineComparisonRef: 'skill:base',
+        researchBudgetCapMicroUsd: microUsd(2_000_000n),
+        ownerPrincipalId: otherOwnerAgent.result.principalId,
+        evaluatorPrincipalId: evaluatorSvc.result.principalId,
+      });
+      const ckptOther = (
+        await submitDistillationCheckpoint(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: otherOwnerAgent.result.principalId,
+          idempotencyKey: 'sg-ckpt-other',
+          jobId: jobOther.result.jobId,
+          artifactDigest: sha256Hex('sg-weights-other'),
+          actualCostMicroUsd: microUsd(400_000n),
+        })
+      ).result.checkpoint!;
+      const evalOther = await seedHoldoutEvaluationRecord(bus, {
+        companyId: seeded.companyId,
+        producerPrincipalId: otherOwnerAgent.result.principalId,
+        reviewerPrincipalId: evaluatorSvc.result.principalId,
+        keyPrefix: 'sg-eval-other',
+        verdict: 'PASS',
+        sampleSize: 30,
+        observedPasses: 29,
+        unknownCount: 0,
+      });
+      await evaluateDistillationCheckpoint(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: evaluatorSvc.result.principalId,
+        idempotencyKey: 'sg-eval-run-other',
+        checkpointId: ckptOther.checkpointId,
+        holdoutEvalId: evalOther,
+        holdoutNonInferior: true,
+        holdoutSampleSize: 30,
+        holdoutUnknownCount: 0,
+        minHoldoutSamples: 20,
+        netEconomicGainMicroUsd: microUsd(600_000n),
+      });
+
+      // Register & quarantine 'quarantined-model-slug' via doomedMem revocation
+      const jobDoomed = await createDistillationJob(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: ownerAgent.result.principalId,
+        idempotencyKey: 'sg-job-doomed',
+        datasetId: doomedDs.result.datasetId,
+        teacherModelRef: 'teacher:v1',
+        studentBaseRef: 'student:7b',
+        baselineComparisonRef: 'skill:base',
+        researchBudgetCapMicroUsd: microUsd(2_000_000n),
+        ownerPrincipalId: ownerAgent.result.principalId,
+        evaluatorPrincipalId: evaluatorSvc.result.principalId,
+      });
+      const ckptDoomed = (
+        await submitDistillationCheckpoint(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: ownerAgent.result.principalId,
+          idempotencyKey: 'sg-ckpt-doomed',
+          jobId: jobDoomed.result.jobId,
+          artifactDigest: sha256Hex('sg-weights-doomed'),
+          actualCostMicroUsd: microUsd(400_000n),
+        })
+      ).result.checkpoint!;
+      const evalDoomed = await seedHoldoutEvaluationRecord(bus, {
+        companyId: seeded.companyId,
+        producerPrincipalId: ownerAgent.result.principalId,
+        reviewerPrincipalId: evaluatorSvc.result.principalId,
+        keyPrefix: 'sg-eval-doomed',
+        verdict: 'PASS',
+        sampleSize: 30,
+        observedPasses: 29,
+        unknownCount: 0,
+      });
+      await evaluateDistillationCheckpoint(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: evaluatorSvc.result.principalId,
+        idempotencyKey: 'sg-eval-run-doomed',
+        checkpointId: ckptDoomed.checkpointId,
+        holdoutEvalId: evalDoomed,
+        holdoutNonInferior: true,
+        holdoutSampleSize: 30,
+        holdoutUnknownCount: 0,
+        minHoldoutSamples: 20,
+        netEconomicGainMicroUsd: microUsd(700_000n),
+      });
+      await approveAndRegisterDistilledModel(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'sg-reg-doomed-model',
+        checkpointId: ckptDoomed.checkpointId,
+        capabilitySlug: 'quarantined-model-slug',
+        capabilityTitle: 'Quarantined Model Slug',
+        versionLabel: 'v1.0.0',
+        artifactRef: 'artifact://distill/doomed.safetensors',
+        reason: 'Approved before quarantine',
+      });
+      await revokeTrainingSourceAndQuarantine(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'sg-revoke-doomed',
+        revokedSourceRef: `memory:${doomedMem}`,
+        reason: 'Quarantine slug forever',
+      });
+
+      // Register healthy 'shared-model-slug' under ownerAgent
+      await approveAndRegisterDistilledModel(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'sg-reg-shared-v1',
+        checkpointId: ckptClean1.checkpointId,
+        capabilitySlug: 'shared-model-slug',
+        capabilityTitle: 'Shared Model Slug v1',
+        versionLabel: 'v1.0.0',
+        artifactRef: 'artifact://distill/shared-v1.safetensors',
+        reason: 'Initial Model registration',
+      });
+
+      let deniesBefore = await countDeniedAudits(pool, seeded.companyId);
+
+      // 1. Existing non-Model ('Skill') slug -> FORBIDDEN + DENY audit
+      await expectOpcErrorCode(
+        approveAndRegisterDistilledModel(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'sg-collide-skill',
+          checkpointId: ckptClean2.checkpointId,
+          capabilitySlug: 'existing-skill-slug',
+          capabilityTitle: 'Hijack Skill Slug',
+          versionLabel: 'v1.0.0',
+          artifactRef: 'artifact://distill/hijack-skill.safetensors',
+          reason: 'Should not overwrite Skill slug',
+        }),
+        'FORBIDDEN',
+      );
+      expect(await countDeniedAudits(pool, seeded.companyId)).toBe(++deniesBefore);
+
+      // 2. Existing quarantined Model slug -> FORBIDDEN + DENY audit (cannot un-quarantine!)
+      await expectOpcErrorCode(
+        approveAndRegisterDistilledModel(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'sg-unquarantine-slug',
+          checkpointId: ckptClean2.checkpointId,
+          capabilitySlug: 'quarantined-model-slug',
+          capabilityTitle: 'Clean Model Into Quarantined Slug',
+          versionLabel: 'v2.0.0',
+          artifactRef: 'artifact://distill/clean-v2.safetensors',
+          reason: 'Should not un-quarantine Model slug',
+        }),
+        'FORBIDDEN',
+      );
+      expect(await countDeniedAudits(pool, seeded.companyId)).toBe(++deniesBefore);
+
+      // 3. Existing Model slug owned by another principal -> FORBIDDEN + DENY audit
+      await expectOpcErrorCode(
+        approveAndRegisterDistilledModel(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'sg-hijack-other-owner',
+          checkpointId: ckptOther.checkpointId,
+          capabilitySlug: 'shared-model-slug',
+          capabilityTitle: 'Hijack Other Owner Slug',
+          versionLabel: 'v2.0.0',
+          artifactRef: 'artifact://distill/other-owner.safetensors',
+          reason: 'Should not hijack other owner slug',
+        }),
+        'FORBIDDEN',
+      );
+      expect(await countDeniedAudits(pool, seeded.companyId)).toBe(++deniesBefore);
+
+      // 4. Same owner on non-quarantined Model slug cleanly publishes v2
+      const upgraded = await approveAndRegisterDistilledModel(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'sg-upgrade-same-owner-ok',
+        checkpointId: ckptClean2.checkpointId,
+        capabilitySlug: 'shared-model-slug',
+        capabilityTitle: 'Shared Model Slug v2',
+        versionLabel: 'v2.0.0',
+        artifactRef: 'artifact://distill/shared-v2.safetensors',
+        reason: 'Clean same-owner Model upgrade',
+      });
+      expect(upgraded.result.checkpoint.status).toBe('REGISTERED_MODEL');
+    });
+  });
+
+  it('writes zero opc.command_receipt rows during QueryAuthorizedView listTrainingDatasets, listDistillationJobs, and listDistillationCheckpoints calls', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const seeded = await bootstrapCompany(pool, {
+        companyName: 'Query Zero Receipt Corp',
+        capMicroUsd: microUsd(10_000_000n),
+        quotaPolicy: DEFAULT_QUOTA,
+        idempotencyKey: 'boot-query-zero-receipt',
+      });
+      const bus = new CommandBus(pool);
+      const embedder = new DeterministicEmbeddingProvider();
+
+      const ownerAgent = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'p-qzr-owner',
+        kind: 'agent',
+        name: 'Research Agent',
+        permissions: ['org.request.route', 'step.verify', 'view.query'],
+      });
+      const evaluatorSvc = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'p-qzr-eval',
+        kind: 'service',
+        name: 'Evaluator Service',
+        permissions: ['org.request.route', 'step.verify', 'view.query'],
+      });
+
+      const memId = await seedPromotedMemory(bus, embedder, {
+        companyId: seeded.companyId,
+        proposerId: ownerAgent.result.principalId,
+        reviewerId: evaluatorSvc.result.principalId,
+        promoterId: seeded.founderPrincipalId,
+        keyPrefix: 'qzr-mem',
+        title: 'Clean Fact',
+        contentText: 'Invariant rule',
+        sourceRef: 'doc:qzr-v1',
+      });
+      const futureExpiry = new Date(Date.now() + 30 * 86_400_000).toISOString();
+      const ds = await registerTrainingDataset(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'qzr-ds',
+        name: 'qzr-train',
+        split: 'TRAIN',
+        rightsRef: 'rights:qzr',
+        providerTosAllowsDistillation: true,
+        piiCleared: true,
+        residencyRegion: 'LOCAL_ONLY',
+        sourceRefs: [`memory:${memId}`],
+        expiresAtIso: futureExpiry,
+      });
+      const job = await createDistillationJob(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: ownerAgent.result.principalId,
+        idempotencyKey: 'qzr-job',
+        datasetId: ds.result.datasetId,
+        teacherModelRef: 'teacher:v1',
+        studentBaseRef: 'student:7b',
+        baselineComparisonRef: 'skill:base',
+        researchBudgetCapMicroUsd: microUsd(1_000_000n),
+        ownerPrincipalId: ownerAgent.result.principalId,
+        evaluatorPrincipalId: evaluatorSvc.result.principalId,
+      });
+      await submitDistillationCheckpoint(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: ownerAgent.result.principalId,
+        idempotencyKey: 'qzr-ckpt',
+        jobId: job.result.jobId,
+        artifactDigest: sha256Hex('qzr-weights'),
+        actualCostMicroUsd: microUsd(250_000n),
+      });
+
+      const receiptsBefore = await countCommandReceipts(pool, seeded.companyId);
+
+      const dsList1 = await listTrainingDatasets(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+      });
+      expect(dsList1.result).toHaveLength(1);
+      expect(dsList1.replayed).toBe(false);
+
+      const dsList2 = await listTrainingDatasets(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: ownerAgent.result.principalId,
+        status: 'VERIFIED',
+        split: 'TRAIN',
+      });
+      expect(dsList2.result).toHaveLength(1);
+
+      const jobsList1 = await listDistillationJobs(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+      });
+      expect(jobsList1.result).toHaveLength(1);
+
+      const jobsList2 = await listDistillationJobs(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: evaluatorSvc.result.principalId,
+        datasetId: ds.result.datasetId,
+        status: 'COMPLETED',
+      });
+      expect(jobsList2.result).toHaveLength(1);
+
+      const ckptsList1 = await listDistillationCheckpoints(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+      });
+      expect(ckptsList1.result).toHaveLength(1);
+
+      const ckptsList2 = await listDistillationCheckpoints(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: ownerAgent.result.principalId,
+        jobId: job.result.jobId,
+        datasetId: ds.result.datasetId,
+        status: 'EVALUATING',
+      });
+      expect(ckptsList2.result).toHaveLength(1);
+
+      const receiptsAfter = await countCommandReceipts(pool, seeded.companyId);
+      expect(receiptsAfter).toBe(receiptsBefore);
     });
   });
 });

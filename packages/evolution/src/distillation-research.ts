@@ -928,7 +928,18 @@ async function isSingleRefRevokedInTx(
              FROM opc.memory_revision mr
              WHERE mr.company_id = $1
                AND mr.memory_id = $2::uuid
-               AND mr.source_ref = r.source_ref
+               AND (
+                 (
+                   r.source_ref IS NOT NULL
+                   AND (
+                     lower(mr.source_ref) = lower(r.source_ref)
+                     OR lower('source:' || mr.source_ref) = lower(r.source_ref)
+                     OR lower(mr.source_ref) = lower('source:' || r.source_ref)
+                   )
+                 )
+                 OR lower(mr.source_ref) = lower(r.target_ref)
+                 OR lower('source:' || mr.source_ref) = lower(r.target_ref)
+               )
            )
          )
        LIMIT 1`,
@@ -1539,22 +1550,29 @@ export async function createDistillationJob(
             });
           };
 
-          if (tx.actor.kind === 'agent' && tx.actor.principalId !== validOwnerId) {
+          if (
+            tx.actor.kind === 'agent' &&
+            tx.actor.principalId.toLowerCase() !== validOwnerId.toLowerCase()
+          ) {
             denyJob(
               'FORBIDDEN',
               'Agent principals may only create distillation jobs owned by themselves',
             );
           }
 
-          if (validOwnerId === validEvaluatorId) {
+          if (validOwnerId.toLowerCase() === validEvaluatorId.toLowerCase()) {
             denyJob(
               'FORBIDDEN',
               'Distillation job violates separation of duties: evaluatorPrincipalId must differ from ownerPrincipalId',
             );
           }
 
-          const ownerRes = await tx.client.query<{ readonly kind: string; readonly active: boolean }>(
-            `SELECT kind, active
+          const ownerRes = await tx.client.query<{
+            readonly kind: string;
+            readonly active: boolean;
+            readonly agent_lifecycle: string | null;
+          }>(
+            `SELECT kind, active, agent_lifecycle
              FROM opc.principal
              WHERE company_id = $1 AND id = $2`,
             [tx.companyId, validOwnerId],
@@ -1565,6 +1583,13 @@ export async function createDistillationJob(
           }
           if (!ownerRow.active) {
             denyJob('FORBIDDEN', 'Owner principal must be active');
+          }
+          if (ownerRow.kind === 'agent' && ownerRow.agent_lifecycle !== 'ACTIVE') {
+            denyJob(
+              'FORBIDDEN',
+              `Agent owner principal must have agent_lifecycle 'ACTIVE' (found ${String(ownerRow.agent_lifecycle)})`,
+              { ownerAgentLifecycle: ownerRow.agent_lifecycle },
+            );
           }
 
           const evalRes = await tx.client.query<{ readonly kind: string; readonly active: boolean }>(
@@ -1826,7 +1851,10 @@ export async function submitDistillationCheckpoint(
             });
           };
 
-          if (tx.actor.kind === 'agent' && tx.actor.principalId !== jobRow.owner_principal_id) {
+          if (
+            tx.actor.kind === 'agent' &&
+            tx.actor.principalId.toLowerCase() !== jobRow.owner_principal_id.toLowerCase()
+          ) {
             denySubmit('Agent principals cannot submit checkpoints for jobs owned by another principal', {
               ownerPrincipalId: jobRow.owner_principal_id,
             });
@@ -2132,7 +2160,7 @@ export async function evaluateDistillationCheckpoint(
 
           if (ckptRow.company_id === tx.companyId) {
             const ownerId = principalId(ckptRow.owner_principal_id);
-            if (tx.actor.principalId === ownerId) {
+            if (tx.actor.principalId.toLowerCase() === ownerId.toLowerCase()) {
               setDeniedAudit({
                 companyId: tx.companyId,
                 principalId: tx.actor.principalId,
@@ -2243,7 +2271,7 @@ export async function evaluateDistillationCheckpoint(
             );
           }
 
-          if (tx.actor.principalId !== jobRow.evaluator_principal_id) {
+          if (tx.actor.principalId.toLowerCase() !== jobRow.evaluator_principal_id.toLowerCase()) {
             denyEval(
               'FORBIDDEN',
               'Only the designated independent distillation job evaluator may evaluate this checkpoint',
@@ -2277,14 +2305,14 @@ export async function evaluateDistillationCheckpoint(
             );
           }
 
-          if (evalRow.reviewer_principal_id === jobRow.owner_principal_id) {
+          if (evalRow.reviewer_principal_id.toLowerCase() === jobRow.owner_principal_id.toLowerCase()) {
             denyEval(
               'SEPARATION_OF_DUTIES_VIOLATION',
               'Holdout evaluation_record reviewer cannot be the distillation job owner',
               { reviewerPrincipalId: evalRow.reviewer_principal_id },
             );
           }
-          if (evalRow.reviewer_principal_id !== tx.actor.principalId) {
+          if (evalRow.reviewer_principal_id.toLowerCase() !== tx.actor.principalId.toLowerCase()) {
             denyEval(
               'FORBIDDEN',
               'Holdout evaluation_record reviewer must match evaluating principal',
@@ -2391,6 +2419,41 @@ export async function evaluateDistillationCheckpoint(
             };
           }
 
+          const authEvalStats = await loadAuthoritativeEvalSampleStatsInTx(
+            tx.client,
+            tx.companyId,
+            validHoldoutEvalId,
+            evalRow.report_json,
+          );
+          if (authEvalStats.dbSampleSize === undefined || authEvalStats.dbUnknownCount === undefined) {
+            denyEval(
+              'FORBIDDEN',
+              'Holdout evaluation_record lacks authoritative DB sample counts in capability_profile_metric or report_json',
+              { holdoutEvalId: validHoldoutEvalId },
+            );
+          }
+          const dbSampleSize = authEvalStats.dbSampleSize!;
+          const dbUnknownCount = authEvalStats.dbUnknownCount!;
+          if (holdoutSampleSize !== dbSampleSize || holdoutUnknownCount !== dbUnknownCount) {
+            denyEval(
+              'FORBIDDEN',
+              `Holdout sample counts (${holdoutSampleSize}, unknown=${holdoutUnknownCount}) disagree with authoritative DB evaluation metrics (${dbSampleSize}, unknown=${dbUnknownCount})`,
+              {
+                inputHoldoutSampleSize: holdoutSampleSize,
+                inputHoldoutUnknownCount: holdoutUnknownCount,
+                dbSampleSize,
+                dbUnknownCount,
+              },
+            );
+          }
+          if (evalRow.verdict === 'PASS' && dbSampleSize - dbUnknownCount <= 0) {
+            denyEval(
+              'FORBIDDEN',
+              'Holdout evaluation PASS requires positive known sample count (sample_size - unknown_count > 0)',
+              { dbSampleSize, dbUnknownCount },
+            );
+          }
+
           const actualCost = nonNegativeMicroUsd(
             parseBigIntColumn(jobRow.actual_cost_micro_usd, 'distillation_job.actual_cost_micro_usd'),
           );
@@ -2408,7 +2471,7 @@ export async function evaluateDistillationCheckpoint(
           if (!holdoutNonInferior) {
             failureReasons.push('holdout_non_inferiority_failed');
           }
-          if (holdoutSampleSize < minHoldoutSamples) {
+          if (dbSampleSize < minHoldoutSamples) {
             failureReasons.push('insufficient_holdout_evaluation_samples');
           }
           if (netEconomicGainMicroUsd <= 0n) {
@@ -2634,7 +2697,28 @@ export async function revokeTrainingSourceAndQuarantine(
             : {};
         },
         handler: async (tx) => {
-          const lowerSeeds = [...new Set(seedAliases.map((s) => s.toLowerCase()))];
+          const initialLowerSeeds = [...new Set(seedAliases.map((s) => s.toLowerCase()))];
+
+          // Expand any memory_revision.source_ref matching the revoked source into memory:<uuid> seeds
+          const memRevMatchRes = await tx.client.query<{ readonly memory_id: string }>(
+            `SELECT DISTINCT memory_id
+             FROM opc.memory_revision
+             WHERE company_id = $1
+               AND (
+                 lower(source_ref) = ANY($2::text[])
+                 OR lower('source:' || source_ref) = ANY($2::text[])
+               )
+             ORDER BY memory_id ASC`,
+            [tx.companyId, initialLowerSeeds],
+          );
+          const expandedSeedSet = new Set<string>(seedAliases);
+          for (const row of memRevMatchRes.rows) {
+            const lowerMemId = row.memory_id.toLowerCase();
+            expandedSeedSet.add(`memory:${lowerMemId}`);
+            expandedSeedSet.add(lowerMemId);
+          }
+          const expandedSeeds = [...expandedSeedSet];
+          const lowerSeeds = [...new Set(expandedSeeds.map((s) => s.toLowerCase()))];
 
           // 1. 4096-bounded reverse lineage traversal over opc.asset_lineage_edge
           const revRes = await tx.client.query<{ readonly ref: string }>(
@@ -2653,12 +2737,13 @@ export async function revokeTrainingSourceAndQuarantine(
              WHERE lower(ref) <> ALL($3::text[])
              ORDER BY ref ASC
              LIMIT $4`,
-            [tx.companyId, seedAliases, lowerSeeds, maxLineageNodes + 1],
+            [tx.companyId, expandedSeeds, lowerSeeds, maxLineageNodes + 1],
           );
 
           const lineageClosureComplete = revRes.rows.length <= maxLineageNodes;
           const closureRefs = revRes.rows.slice(0, maxLineageNodes).map((r) => r.ref);
-          const allImpactedRefs = [...new Set([...seedAliases, ...closureRefs])].sort();
+          const allImpactedRefs = [...new Set([...expandedSeeds, ...closureRefs])].sort();
+          const lowerImpactedRefs = [...new Set(allImpactedRefs.map((r) => r.toLowerCase()))];
 
           const targetDatasetIds = new Set<TrainingDatasetId>();
           const targetJobIds = new Set<DistillationJobId>();
@@ -2697,7 +2782,18 @@ export async function revokeTrainingSourceAndQuarantine(
                 targetCapabilityIds.add(capabilityId(row.registered_capability_id));
               }
             }
+            const allModelCapRes = await tx.client.query<{ readonly id: string }>(
+              `SELECT id
+               FROM opc.capability_identity
+               WHERE company_id = $1 AND kind = 'Model'
+               ORDER BY id ASC`,
+              [tx.companyId],
+            );
+            for (const row of allModelCapRes.rows) {
+              targetCapabilityIds.add(capabilityId(row.id));
+            }
           } else {
+            const targetCapVersionIds: string[] = [];
             for (const ref of allImpactedRefs) {
               const p = parseSoftSourceRef(ref);
               if (p.uuid === null) {
@@ -2711,17 +2807,36 @@ export async function revokeTrainingSourceAndQuarantine(
                 targetCheckpointIds.add(distillationCheckpointId(p.uuid));
               } else if (p.scheme === 'capability') {
                 targetCapabilityIds.add(capabilityId(p.uuid));
+              } else if (p.scheme === 'capability_version') {
+                targetCapVersionIds.push(p.uuid);
               }
             }
 
-            // Also scan opc.training_dataset.source_refs_json directly in case edges were bypassed
+            if (targetCapVersionIds.length > 0) {
+              const capByVerRes = await tx.client.query<{ readonly capability_id: string }>(
+                `SELECT DISTINCT capability_id
+                 FROM opc.capability_version
+                 WHERE company_id = $1 AND id = ANY($2::uuid[])
+                 ORDER BY capability_id ASC`,
+                [tx.companyId, [...new Set(targetCapVersionIds)].sort()],
+              );
+              for (const row of capByVerRes.rows) {
+                targetCapabilityIds.add(capabilityId(row.capability_id));
+              }
+            }
+
+            // Also scan opc.training_dataset.source_refs_json directly (case-insensitive)
             const directDsRes = await tx.client.query<{ readonly id: string }>(
               `SELECT id
                FROM opc.training_dataset
                WHERE company_id = $1
-                 AND source_refs_json ?| $2::text[]
+                 AND EXISTS (
+                   SELECT 1
+                   FROM jsonb_array_elements_text(source_refs_json) AS elem
+                   WHERE lower(elem) = ANY($2::text[])
+                 )
                ORDER BY id ASC`,
-              [tx.companyId, allImpactedRefs],
+              [tx.companyId, lowerImpactedRefs],
             );
             for (const row of directDsRes.rows) {
               targetDatasetIds.add(trainingDatasetId(row.id));
@@ -2987,6 +3102,80 @@ export async function revokeTrainingSourceAndQuarantine(
 // 5. Human-Only Approval & Registration as `kind = 'Model'` Capability
 // ============================================================================
 
+interface AuthoritativeEvalSampleStats {
+  readonly dbSampleSize: number | undefined;
+  readonly dbUnknownCount: number | undefined;
+  readonly dbObservedPasses: number | undefined;
+}
+
+async function loadAuthoritativeEvalSampleStatsInTx(
+  client: PoolClient,
+  targetCompanyId: CompanyId,
+  holdoutEvalId: EvaluationId,
+  reportJson: unknown,
+): Promise<AuthoritativeEvalSampleStats> {
+  let metricSampleSize: number | undefined;
+  let metricUnknownCount: number | undefined;
+  let metricObservedPasses: number | undefined;
+
+  const metricRes = await client.query<{
+    readonly sample_size: string | number;
+    readonly observed_passes: string | number;
+    readonly unknown_count: string | number;
+  }>(
+    `SELECT sample_size, observed_passes, unknown_count
+     FROM opc.capability_profile_metric
+     WHERE company_id = $1 AND evaluation_id = $2
+     ORDER BY created_at DESC, id DESC
+     LIMIT 1`,
+    [targetCompanyId, holdoutEvalId],
+  );
+  const metricRow = metricRes.rows[0];
+  if (metricRow !== undefined) {
+    metricSampleSize = parseSafeIntColumn(
+      metricRow.sample_size,
+      'capability_profile_metric.sample_size',
+    );
+    metricObservedPasses = parseSafeIntColumn(
+      metricRow.observed_passes,
+      'capability_profile_metric.observed_passes',
+    );
+    metricUnknownCount = parseSafeIntColumn(
+      metricRow.unknown_count,
+      'capability_profile_metric.unknown_count',
+    );
+  }
+
+  let reportSampleSize: number | undefined;
+  let reportUnknownCount: number | undefined;
+  let reportObservedPasses: number | undefined;
+  if (isPlainRecord(reportJson)) {
+    const rawS = reportJson['sampleSize'] ?? reportJson['sample_count'];
+    const rawU = reportJson['unknownCount'] ?? reportJson['unknown_count'];
+    const rawP = reportJson['observedPasses'] ?? reportJson['observed_passes'];
+    if (typeof rawS === 'number' && Number.isSafeInteger(rawS) && rawS >= 0) {
+      reportSampleSize = rawS;
+    }
+    if (typeof rawU === 'number' && Number.isSafeInteger(rawU) && rawU >= 0) {
+      reportUnknownCount = rawU;
+    }
+    if (typeof rawP === 'number' && Number.isSafeInteger(rawP) && rawP >= 0) {
+      reportObservedPasses = rawP;
+    }
+  }
+
+  const dbSampleSize = metricSampleSize ?? reportSampleSize;
+  const dbUnknownCount =
+    metricUnknownCount ?? reportUnknownCount ?? (dbSampleSize !== undefined ? 0 : undefined);
+  const dbObservedPasses = metricObservedPasses ?? reportObservedPasses;
+
+  return {
+    dbSampleSize,
+    dbUnknownCount,
+    dbObservedPasses,
+  };
+}
+
 async function resolveHoldoutSampleCountsInTx(
   client: PoolClient,
   params: {
@@ -2997,55 +3186,13 @@ async function resolveHoldoutSampleCountsInTx(
     readonly explicitMinSamples: number | undefined;
     readonly explicitSampleSize: number | undefined;
     readonly explicitUnknownCount: number | undefined;
+    readonly denyApproval: (reason: string, metadata?: Record<string, unknown>) => never;
   },
 ): Promise<{
   readonly minHoldoutSamples: number;
   readonly holdoutSampleSize: number;
   readonly holdoutUnknownCount: number;
 }> {
-  let metricSampleSize: number | undefined;
-  let metricUnknownCount: number | undefined;
-
-  if (params.holdoutEvalId !== null) {
-    const metricRes = await client.query<{
-      readonly sample_size: string | number;
-      readonly unknown_count: string | number;
-    }>(
-      `SELECT sample_size, unknown_count
-       FROM opc.capability_profile_metric
-       WHERE company_id = $1 AND evaluation_id = $2
-       ORDER BY created_at DESC, id DESC
-       LIMIT 1`,
-      [params.companyId, params.holdoutEvalId],
-    );
-    const metricRow = metricRes.rows[0];
-    if (metricRow !== undefined) {
-      metricSampleSize = parseSafeIntColumn(
-        metricRow.sample_size,
-        'capability_profile_metric.sample_size',
-      );
-      metricUnknownCount = parseSafeIntColumn(
-        metricRow.unknown_count,
-        'capability_profile_metric.unknown_count',
-      );
-    }
-  }
-
-  let reportSampleSize: number | undefined;
-  let reportUnknownCount: number | undefined;
-  if (isPlainRecord(params.reportJson)) {
-    const rawS = params.reportJson['sampleSize'] ?? params.reportJson['sample_count'];
-    const rawU = params.reportJson['unknownCount'] ?? params.reportJson['unknown_count'];
-    if (typeof rawS === 'number' && Number.isSafeInteger(rawS) && rawS >= 0) {
-      reportSampleSize = rawS;
-    }
-    if (typeof rawU === 'number' && Number.isSafeInteger(rawU) && rawU >= 0) {
-      reportUnknownCount = rawU;
-    }
-  }
-
-  let auditSampleSize: number | undefined;
-  let auditUnknownCount: number | undefined;
   let auditMinSamples: number | undefined;
   const auditRes = await client.query<{ readonly metadata_json: unknown }>(
     `SELECT metadata_json
@@ -3060,37 +3207,84 @@ async function resolveHoldoutSampleCountsInTx(
     [params.companyId, params.checkpointId],
   );
   const auditMeta = auditRes.rows[0]?.metadata_json;
-  if (isPlainRecord(auditMeta)) {
-    if (
-      typeof auditMeta['holdoutSampleSize'] === 'number' &&
-      Number.isSafeInteger(auditMeta['holdoutSampleSize']) &&
-      auditMeta['holdoutSampleSize'] >= 0
-    ) {
-      auditSampleSize = auditMeta['holdoutSampleSize'];
-    }
-    if (
-      typeof auditMeta['holdoutUnknownCount'] === 'number' &&
-      Number.isSafeInteger(auditMeta['holdoutUnknownCount']) &&
-      auditMeta['holdoutUnknownCount'] >= 0
-    ) {
-      auditUnknownCount = auditMeta['holdoutUnknownCount'];
-    }
-    if (
-      typeof auditMeta['minHoldoutSamples'] === 'number' &&
-      Number.isSafeInteger(auditMeta['minHoldoutSamples']) &&
-      auditMeta['minHoldoutSamples'] >= 1
-    ) {
-      auditMinSamples = auditMeta['minHoldoutSamples'];
-    }
+  if (
+    isPlainRecord(auditMeta) &&
+    typeof auditMeta['minHoldoutSamples'] === 'number' &&
+    Number.isSafeInteger(auditMeta['minHoldoutSamples']) &&
+    auditMeta['minHoldoutSamples'] >= 1
+  ) {
+    auditMinSamples = auditMeta['minHoldoutSamples'];
   }
 
-  const minHoldoutSamples = params.explicitMinSamples ?? auditMinSamples ?? 1;
-  const holdoutSampleSize =
-    params.explicitSampleSize ?? metricSampleSize ?? reportSampleSize ?? auditSampleSize ?? 0;
-  const holdoutUnknownCount =
-    params.explicitUnknownCount ?? metricUnknownCount ?? reportUnknownCount ?? auditUnknownCount ?? 0;
+  if (
+    params.explicitMinSamples !== undefined &&
+    auditMinSamples !== undefined &&
+    params.explicitMinSamples < auditMinSamples
+  ) {
+    params.denyApproval(
+      `Cannot weaken minHoldoutSamples (${params.explicitMinSamples}) below recorded holdout evaluation minimum (${auditMinSamples})`,
+      {
+        explicitMinSamples: params.explicitMinSamples,
+        recordedMinSamples: auditMinSamples,
+      },
+    );
+  }
 
-  return { minHoldoutSamples, holdoutSampleSize, holdoutUnknownCount };
+  const minHoldoutSamples = Math.max(auditMinSamples ?? 1, params.explicitMinSamples ?? 1);
+
+  if (params.holdoutEvalId === null) {
+    return {
+      minHoldoutSamples,
+      holdoutSampleSize: params.explicitSampleSize ?? 0,
+      holdoutUnknownCount: params.explicitUnknownCount ?? 0,
+    };
+  }
+
+  const authStats = await loadAuthoritativeEvalSampleStatsInTx(
+    client,
+    params.companyId,
+    params.holdoutEvalId,
+    params.reportJson,
+  );
+  if (authStats.dbSampleSize === undefined || authStats.dbUnknownCount === undefined) {
+    params.denyApproval(
+      'Holdout evaluation_record lacks authoritative DB sample counts in capability_profile_metric or report_json',
+      { holdoutEvalId: params.holdoutEvalId },
+    );
+  }
+  const dbSampleSize = authStats.dbSampleSize!;
+  const dbUnknownCount = authStats.dbUnknownCount!;
+
+  if (params.explicitSampleSize !== undefined && params.explicitSampleSize !== dbSampleSize) {
+    params.denyApproval(
+      `Provided holdoutSampleSize (${params.explicitSampleSize}) disagrees with authoritative DB evaluation sample_size (${dbSampleSize})`,
+      {
+        explicitSampleSize: params.explicitSampleSize,
+        dbSampleSize,
+      },
+    );
+  }
+  if (params.explicitUnknownCount !== undefined && params.explicitUnknownCount !== dbUnknownCount) {
+    params.denyApproval(
+      `Provided holdoutUnknownCount (${params.explicitUnknownCount}) disagrees with authoritative DB evaluation unknown_count (${dbUnknownCount})`,
+      {
+        explicitUnknownCount: params.explicitUnknownCount,
+        dbUnknownCount,
+      },
+    );
+  }
+  if (dbSampleSize - dbUnknownCount <= 0) {
+    params.denyApproval(
+      'Holdout evaluation PASS requires positive known sample count (sample_size - unknown_count > 0)',
+      { dbSampleSize, dbUnknownCount },
+    );
+  }
+
+  return {
+    minHoldoutSamples,
+    holdoutSampleSize: dbSampleSize,
+    holdoutUnknownCount: dbUnknownCount,
+  };
 }
 
 /**
@@ -3223,9 +3417,10 @@ export async function approveAndRegisterDistilledModel(
           }
 
           // Strict 3-domain SoD check: approver != owner AND approver != evaluator
+          const actorLower = tx.actor.principalId.toLowerCase();
           if (
-            tx.actor.principalId === ckptRow.owner_principal_id ||
-            tx.actor.principalId === jobRow.owner_principal_id
+            actorLower === ckptRow.owner_principal_id.toLowerCase() ||
+            actorLower === jobRow.owner_principal_id.toLowerCase()
           ) {
             denyApproval(
               '3-domain SoD violation: approver cannot be the distillation checkpoint owner',
@@ -3233,8 +3428,9 @@ export async function approveAndRegisterDistilledModel(
             );
           }
           if (
-            tx.actor.principalId === ckptRow.evaluator_principal_id ||
-            tx.actor.principalId === jobRow.evaluator_principal_id
+            (ckptRow.evaluator_principal_id !== null &&
+              actorLower === ckptRow.evaluator_principal_id.toLowerCase()) ||
+            actorLower === jobRow.evaluator_principal_id.toLowerCase()
           ) {
             denyApproval(
               '3-domain SoD violation: approver cannot be the distillation evaluator',
@@ -3260,13 +3456,16 @@ export async function approveAndRegisterDistilledModel(
                 'Referenced holdout evaluation_record not found or access denied',
               );
             }
-            if (evalRow.reviewer_principal_id === tx.actor.principalId) {
+            if (evalRow.reviewer_principal_id.toLowerCase() === actorLower) {
               denyApproval(
                 '3-domain SoD violation: approver cannot be the holdout evaluation reviewer',
                 { reviewerPrincipalId: evalRow.reviewer_principal_id },
               );
             }
-            if (evalRow.reviewer_principal_id === ckptRow.owner_principal_id) {
+            if (
+              evalRow.reviewer_principal_id.toLowerCase() ===
+              ckptRow.owner_principal_id.toLowerCase()
+            ) {
               denyApproval(
                 '3-domain SoD violation: holdout evaluation reviewer cannot be the checkpoint owner',
                 { reviewerPrincipalId: evalRow.reviewer_principal_id },
@@ -3298,6 +3497,7 @@ export async function approveAndRegisterDistilledModel(
               explicitMinSamples: explicitMinHoldoutSamples,
               explicitSampleSize: explicitHoldoutSampleSize,
               explicitUnknownCount: explicitHoldoutUnknownCount,
+              denyApproval,
             });
 
           const promotionDecision = evaluateDistillationCheckpointPromotion({
@@ -3308,7 +3508,7 @@ export async function approveAndRegisterDistilledModel(
             approverKind: tx.actor.kind,
             evaluatorDifferentFromOwner:
               ckptRow.evaluator_principal_id !== null &&
-              ckptRow.evaluator_principal_id !== ckptRow.owner_principal_id,
+              ckptRow.evaluator_principal_id.toLowerCase() !== ckptRow.owner_principal_id.toLowerCase(),
             holdoutSampleSize,
             minHoldoutSamples,
             holdoutUnknownCount,
@@ -3380,21 +3580,66 @@ export async function approveAndRegisterDistilledModel(
             );
           } else {
             if (existingCap.kind !== 'Model') {
-              throw new OpcError(
-                'VALIDATION_ERROR',
+              denyApproval(
                 `Cannot register distilled Model under slug '${capabilitySlug}' owned by non-Model kind '${existingCap.kind}'`,
-                { capabilitySlug, existingKind: existingCap.kind },
+                { existingKind: existingCap.kind, existingCapabilityId: existingCap.id },
               );
             }
+            if (
+              existingCap.owner_principal_id.toLowerCase() !==
+              ckptRow.owner_principal_id.toLowerCase()
+            ) {
+              denyApproval(
+                `Cannot register distilled Model under slug '${capabilitySlug}' owned by a different principal`,
+                {
+                  existingCapabilityId: existingCap.id,
+                  existingOwnerPrincipalId: existingCap.owner_principal_id,
+                  checkpointOwnerPrincipalId: ckptRow.owner_principal_id,
+                },
+              );
+            }
+            if (existingCap.owner_principal_id.toLowerCase() === actorLower) {
+              denyApproval(
+                `3-domain SoD violation: approver cannot own existing Model capability '${capabilitySlug}'`,
+                { existingCapabilityId: existingCap.id },
+              );
+            }
+
             capIdValue = capabilityId(existingCap.id);
-            const headRes = await tx.client.query<{ readonly head_cas_version: string | number }>(
-              `SELECT head_cas_version
+            const headRes = await tx.client.query<{
+              readonly enabled: boolean;
+              readonly quarantined: boolean;
+              readonly head_cas_version: string | number;
+            }>(
+              `SELECT enabled, quarantined, head_cas_version
                FROM opc.capability_head
                WHERE company_id = $1 AND capability_id = $2
                FOR UPDATE`,
               [tx.companyId, capIdValue],
             );
             const headRow = headRes.rows[0];
+            if (headRow?.quarantined === true) {
+              denyApproval(
+                `Cannot register distilled Model under already-quarantined capability slug '${capabilitySlug}'`,
+                { existingCapabilityId: capIdValue, quarantined: true },
+              );
+            }
+
+            const capUpstreamCheck = await inspectUpstreamRevocationClosureInTx(
+              tx.client,
+              tx.companyId,
+              [`capability:${capIdValue}`],
+            );
+            if (!capUpstreamCheck.lineageClosureComplete || capUpstreamCheck.upstreamRevokedCount > 0) {
+              denyApproval(
+                `Existing Model capability '${capabilitySlug}' has quarantined or revoked upstream lineage`,
+                {
+                  existingCapabilityId: capIdValue,
+                  revokedRefs: capUpstreamCheck.revokedRefs,
+                },
+              );
+            }
+
             if (headRow === undefined) {
               await tx.client.query(
                 `INSERT INTO opc.capability_head (
@@ -3598,7 +3843,7 @@ export async function approveAndRegisterDistilledModel(
                  quarantined = false,
                  head_cas_version = head_cas_version + 1,
                  updated_at = $6::timestamptz
-             WHERE company_id = $1 AND capability_id = $2 AND head_cas_version = $5
+             WHERE company_id = $1 AND capability_id = $2 AND head_cas_version = $5 AND quarantined = false
              RETURNING capability_id`,
             [tx.companyId, capIdValue, capVersionId, nextCapVersion, headCasVersion, tx.nowIso],
           );
