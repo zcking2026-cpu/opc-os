@@ -827,10 +827,91 @@ interface InternalQueuedCandidate extends QueuedTicketCandidate {
   readonly metadata: QueuedTicketMetadata;
 }
 
+type ContinuityDegradationTier = 'FULL' | 'CAPACITY_LIMITED' | 'CORE_ONLY' | 'READ_ONLY' | 'SAFE_STOP';
+
+const CONTINUITY_TIER_RANK: Readonly<Record<ContinuityDegradationTier, number>> = {
+  FULL: 0,
+  CAPACITY_LIMITED: 1,
+  CORE_ONLY: 2,
+  READ_ONLY: 3,
+  SAFE_STOP: 4,
+};
+
+interface CompanyContinuityPolicy {
+  readonly strictestTier: ContinuityDegradationTier;
+  readonly emergencyReserveSlots: number;
+  readonly byPrimaryAccountId: ReadonlyMap<
+    string,
+    {
+      readonly tier: ContinuityDegradationTier;
+      readonly emergencyReserveSlots: number;
+    }
+  >;
+}
+
+async function loadCompanyContinuityPolicyInTx(
+  client: PoolClient,
+  targetCompanyId: CompanyId,
+): Promise<CompanyContinuityPolicy> {
+  const regRes = await client.query<{ readonly exists: string | null }>(
+    `SELECT to_regclass('opc.provider_continuity_plan')::text AS exists`,
+  );
+  if (regRes.rows[0]?.exists === null || regRes.rows[0]?.exists === undefined) {
+    return { strictestTier: 'FULL', emergencyReserveSlots: 0, byPrimaryAccountId: new Map() };
+  }
+
+  const plansRes = await client.query<{
+    readonly primary_account_id: string;
+    readonly degradation_tier: ContinuityDegradationTier;
+    readonly emergency_reserve_slots: string | number;
+  }>(
+    `SELECT primary_account_id, degradation_tier, emergency_reserve_slots
+     FROM opc.provider_continuity_plan
+     WHERE company_id = $1`,
+    [targetCompanyId],
+  );
+
+  let strictestTier: ContinuityDegradationTier = 'FULL';
+  let maxEmergencyReserve = 0;
+  const byPrimaryAccountId = new Map<
+    string,
+    {
+      readonly tier: ContinuityDegradationTier;
+      readonly emergencyReserveSlots: number;
+    }
+  >();
+
+  for (const row of plansRes.rows) {
+    const reserve = Math.max(
+      0,
+      parseSafeIntColumn(
+        row.emergency_reserve_slots,
+        'provider_continuity_plan.emergency_reserve_slots',
+      ),
+    );
+    if (CONTINUITY_TIER_RANK[row.degradation_tier] > CONTINUITY_TIER_RANK[strictestTier]) {
+      strictestTier = row.degradation_tier;
+    }
+    if (row.degradation_tier === 'CAPACITY_LIMITED' && reserve > maxEmergencyReserve) {
+      maxEmergencyReserve = reserve;
+    }
+    byPrimaryAccountId.set(row.primary_account_id, {
+      tier: row.degradation_tier,
+      emergencyReserveSlots: reserve,
+    });
+  }
+
+  return {
+    strictestTier,
+    emergencyReserveSlots: maxEmergencyReserve,
+    byPrimaryAccountId,
+  };
+}
+
 /**
  * In-transaction fair queue promoter.
  * Assumes `company_guard` and `agent_quota_policy` are locked by caller (locks `provider_account`/`provider_limit_rule`/`agent_request_ticket` canonically).
- * Promotes eligible `QUEUED` tickets using `@opc/domain`'s `selectFairQueuedTickets`, skipping when `companyStopped === true`.
+ * Promotes eligible `QUEUED` tickets using `@opc/domain`'s `selectFairQueuedTickets`, skipping when `companyStopped === true` or continuity tier blocks promotion.
  */
 export async function grantEligibleQueuedTicketsInTx(
   client: PoolClient,
@@ -854,8 +935,13 @@ export async function grantEligibleQueuedTicketsInTx(
 }> {
   const catalog =
     params.lockedCatalog ?? (await lockProviderAccountsAndRules(client, params.companyId));
+  const continuity = await loadCompanyContinuityPolicyInTx(client, params.companyId);
 
-  if (params.companyStopped) {
+  if (
+    params.companyStopped ||
+    continuity.strictestTier === 'SAFE_STOP' ||
+    continuity.strictestTier === 'READ_ONLY'
+  ) {
     const usageByRuleId = await computeProviderRuleUsage(client, params.companyId);
     const providerState: LockedProviderState = { ...catalog, usageByRuleId };
     const occRes = await client.query<{ readonly state: RequestTicketState }>(
@@ -931,12 +1017,34 @@ export async function grantEligibleQueuedTicketsInTx(
         meta.deploymentRef,
         meta.requestedTokens,
       );
+      const accountPlan =
+        row.provider_account_id !== null
+          ? continuity.byPrimaryAccountId.get(row.provider_account_id)
+          : undefined;
+      const effectiveTier: ContinuityDegradationTier =
+        accountPlan !== undefined &&
+        CONTINUITY_TIER_RANK[accountPlan.tier] > CONTINUITY_TIER_RANK[continuity.strictestTier]
+          ? accountPlan.tier
+          : continuity.strictestTier;
+      let continuityEligible = true;
+      if (effectiveTier === 'SAFE_STOP' || effectiveTier === 'READ_ONLY') {
+        continuityEligible = false;
+      } else if (effectiveTier === 'CORE_ONLY') {
+        continuityEligible = row.priority >= 50;
+      } else if (effectiveTier === 'CAPACITY_LIMITED') {
+        const reserveSlots = Math.max(
+          continuity.emergencyReserveSlots,
+          accountPlan?.tier === 'CAPACITY_LIMITED' ? accountPlan.emergencyReserveSlots : 0,
+        );
+        const nonEmergencyCap = Math.max(0, params.policy.maxRequests - reserveSlots);
+        continuityEligible = row.priority >= 80 || occupiedSlots < nonEmergencyCap;
+      }
       return {
         ticketId: row.id,
         priority: row.priority,
         enqueuedAtMs: parseTimestampColumn(row.queued_at, 'agent_request_ticket.queued_at').ms,
         queueSeq: parseSafeIntColumn(row.queue_seq, 'agent_request_ticket.queue_seq'),
-        eligible: evalRes.eligible,
+        eligible: evalRes.eligible && continuityEligible,
         row,
         metadata: meta,
       };

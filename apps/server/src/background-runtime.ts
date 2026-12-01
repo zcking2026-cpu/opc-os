@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   LocalArtifactStore,
   ManagedMcpGateway,
@@ -17,7 +18,9 @@ import {
   readEvents,
   registerArtifact,
   releaseOrObserveTicket,
+  releaseReservation,
   requestGatewaySlot,
+  reserveBudget,
   settleUsage,
   submitStepOutcome,
   wakeDueWaits,
@@ -464,6 +467,7 @@ export class OpcServerBackgroundRuntime {
   #timer: ReturnType<typeof setInterval> | null = null;
   #inFlightTick: Promise<BackgroundTickSummary> | null = null;
   #stopped = false;
+  #hasContinuityPlanTable: boolean | null = null;
 
   constructor(deps: OpcServerBackgroundRuntimeDeps) {
     this.#pool = deps.pool;
@@ -520,6 +524,269 @@ export class OpcServerBackgroundRuntime {
     return await run;
   }
 
+  async #checkContinuityPlanTable(): Promise<boolean> {
+    if (this.#hasContinuityPlanTable !== null) {
+      return this.#hasContinuityPlanTable;
+    }
+    const res = await this.#pool.query<{ readonly exists: string | null }>(
+      `SELECT to_regclass('opc.provider_continuity_plan')::text AS exists`,
+    );
+    this.#hasContinuityPlanTable = res.rows[0]?.exists !== null && res.rows[0]?.exists !== undefined;
+    return this.#hasContinuityPlanTable;
+  }
+
+  #minBillableBudgetMicroUsd(): bigint {
+    const profiles = this.#buildProfileCandidates();
+    let minCost: bigint | null = null;
+    for (const p of profiles) {
+      if (p.supportedTiers.some((tier) => tier !== 'T0')) {
+        const c = BigInt(p.expectedModelCostMicroUsd);
+        if (minCost === null || c < minCost) {
+          minCost = c;
+        }
+      }
+    }
+    return minCost !== null && minCost > 0n ? minCost : 1n;
+  }
+
+  async #getAlreadySettledStepCost(cid: CompanyId, stepId: string): Promise<bigint> {
+    const res = await this.#pool.query<{ readonly settled_sum: string | number | bigint }>(
+      `SELECT COALESCE(SUM(amount), 0) AS settled_sum
+       FROM opc.usage_entry
+       WHERE company_id = $1
+         AND step_id = $2
+         AND bill_line LIKE 'bg:%'`,
+      [cid, stepId],
+    );
+    return BigInt(res.rows[0]?.settled_sum ?? 0);
+  }
+
+  async #settleUnbilledStepDelta(params: {
+    readonly companyId: CompanyId;
+    readonly taskId: string;
+    readonly stepId: string;
+    readonly workerPrincipalId: PrincipalId;
+    readonly settlerPrincipalId: PrincipalId;
+    readonly envelopeId: string;
+    readonly reservationId?: string | null;
+    readonly providerAccountId: string | null;
+    readonly cumulativeIncurredMicroUsd: bigint;
+    readonly modelCostMicroUsd: bigint;
+    readonly toolCostMicroUsd: bigint;
+    readonly metadata: Record<string, unknown>;
+  }): Promise<bigint> {
+    const alreadySettled = await this.#getAlreadySettledStepCost(params.companyId, params.stepId);
+    const delta = params.cumulativeIncurredMicroUsd - alreadySettled;
+    if (delta <= 0n) {
+      return 0n;
+    }
+
+    const rangeTag = `${params.stepId}:${alreadySettled.toString()}:${params.cumulativeIncurredMicroUsd.toString()}`;
+    await settleUsage(this.#bus, {
+      companyId: params.companyId,
+      actorPrincipalId: params.settlerPrincipalId,
+      idempotencyKey: `bg-settle:${rangeTag}`,
+      envelopeId: toEnvelopeId(params.envelopeId),
+      ...(params.reservationId !== undefined && params.reservationId !== null
+        ? { reservationId: params.reservationId }
+        : {}),
+      providerAccount: params.providerAccountId ?? 'model-gateway',
+      billLine: `bg:${rangeTag}`,
+      amountMicroUsd: nonNegativeMicroUsd(delta),
+      taskId: toTaskId(params.taskId),
+      stepId: toStepId(params.stepId),
+      principalId: params.workerPrincipalId,
+      metadata: {
+        ...params.metadata,
+        alreadySettledMicroUsd: alreadySettled.toString(),
+        cumulativeIncurredMicroUsd: params.cumulativeIncurredMicroUsd.toString(),
+        settledDeltaMicroUsd: delta.toString(),
+        modelCostMicroUsd: params.modelCostMicroUsd.toString(),
+        toolCostMicroUsd: params.toolCostMicroUsd.toString(),
+      },
+    });
+    return delta;
+  }
+
+  /**
+   * Durable post-execution billing recovery sweep: reconciles any step whose persisted
+   * checkpoint or step_result recorded higher cumulative model/tool cost than the sum
+   * already settled under `bg:%` bill lines (works even after step completion or stop).
+   */
+  async #reconcileUnsettledStepUsage(errors: string[]): Promise<void> {
+    try {
+      const unsettledRes = await this.#pool.query<{
+        readonly company_id: string;
+        readonly task_id: string;
+        readonly step_id: string;
+        readonly step_envelope_id: string | null;
+        readonly task_envelope_id: string | null;
+        readonly assigned_principal_id: string | null;
+        readonly producer_principal_id: string | null;
+        readonly recorded_model_cost: string;
+        readonly recorded_tool_cost: string;
+        readonly recorded_total: string;
+        readonly settled_total: string;
+      }>(
+        `WITH recorded_costs AS (
+           SELECT
+             company_id,
+             step_id,
+             COALESCE(NULLIF(payload_json->>'totalModelCostMicroUsd', ''), '0') AS model_str,
+             COALESCE(NULLIF(payload_json->>'totalToolCostMicroUsd', ''), '0') AS tool_str,
+             NULL::uuid AS producer_principal_id
+           FROM opc.checkpoint
+           WHERE (payload_json ? 'totalModelCostMicroUsd' OR payload_json ? 'totalToolCostMicroUsd')
+             AND COALESCE(NULLIF(payload_json->>'totalModelCostMicroUsd', ''), '0') ~ '^[0-9]+$'
+             AND COALESCE(NULLIF(payload_json->>'totalToolCostMicroUsd', ''), '0') ~ '^[0-9]+$'
+           UNION ALL
+           SELECT
+             company_id,
+             step_id,
+             COALESCE(NULLIF(output_json->>'totalModelCostMicroUsd', ''), '0') AS model_str,
+             COALESCE(NULLIF(output_json->>'totalToolCostMicroUsd', ''), '0') AS tool_str,
+             producer_principal_id
+           FROM opc.step_result
+           WHERE (output_json ? 'totalModelCostMicroUsd' OR output_json ? 'totalToolCostMicroUsd')
+             AND COALESCE(NULLIF(output_json->>'totalModelCostMicroUsd', ''), '0') ~ '^[0-9]+$'
+             AND COALESCE(NULLIF(output_json->>'totalToolCostMicroUsd', ''), '0') ~ '^[0-9]+$'
+         ),
+         max_recorded AS (
+           SELECT
+             company_id,
+             step_id,
+             MAX(model_str::bigint) AS recorded_model_cost,
+             MAX(tool_str::bigint) AS recorded_tool_cost,
+             MAX(model_str::bigint + tool_str::bigint) AS recorded_total,
+             (ARRAY_AGG(producer_principal_id) FILTER (WHERE producer_principal_id IS NOT NULL))[1] AS producer_principal_id
+           FROM recorded_costs
+           GROUP BY company_id, step_id
+         ),
+         settled_bg AS (
+           SELECT
+             company_id,
+             step_id,
+             COALESCE(SUM(amount), 0) AS settled_total
+           FROM opc.usage_entry
+           WHERE step_id IS NOT NULL
+             AND bill_line LIKE 'bg:%'
+           GROUP BY company_id, step_id
+         )
+         SELECT
+           s.company_id,
+           s.task_id,
+           s.id AS step_id,
+           s.envelope_id AS step_envelope_id,
+           t.envelope_id AS task_envelope_id,
+           s.assigned_principal_id,
+           mr.producer_principal_id,
+           mr.recorded_model_cost::text AS recorded_model_cost,
+           mr.recorded_tool_cost::text AS recorded_tool_cost,
+           mr.recorded_total::text AS recorded_total,
+           COALESCE(sb.settled_total, 0)::text AS settled_total
+         FROM max_recorded mr
+         JOIN opc.step s ON s.company_id = mr.company_id AND s.id = mr.step_id
+         JOIN opc.task t ON t.company_id = s.company_id AND t.id = s.task_id
+         LEFT JOIN settled_bg sb ON sb.company_id = mr.company_id AND sb.step_id = mr.step_id
+         WHERE mr.recorded_total > COALESCE(sb.settled_total, 0)
+         ORDER BY s.updated_at ASC
+         LIMIT 25`,
+      );
+
+      for (const row of unsettledRes.rows) {
+        if (this.#stopped) {
+          break;
+        }
+        try {
+          const cid = toCompanyId(row.company_id);
+          const settlerRes = await this.#pool.query<{ readonly id: string }>(
+            `SELECT p.id
+             FROM opc.principal p
+             JOIN opc.grant_record g
+               ON g.company_id = p.company_id
+              AND g.principal_id = p.id
+              AND g.revoked_at IS NULL
+              AND (g.expires_at IS NULL OR g.expires_at > clock_timestamp())
+             WHERE p.company_id = $1
+               AND p.active = true
+               AND p.kind IN ('human', 'service')
+               AND g.permission = 'usage.settle'
+             ORDER BY p.created_at ASC
+             LIMIT 1`,
+            [cid],
+          );
+          const settlerId = settlerRes.rows[0]?.id;
+          if (settlerId === undefined) {
+            continue;
+          }
+
+          let targetEnvelopeId = row.step_envelope_id ?? row.task_envelope_id;
+          if (targetEnvelopeId === null) {
+            const envFallback = await this.#pool.query<{ readonly id: string }>(
+              `SELECT id
+               FROM opc.envelope
+               WHERE company_id = $1
+               ORDER BY created_at ASC
+               LIMIT 1`,
+              [cid],
+            );
+            targetEnvelopeId = envFallback.rows[0]?.id ?? null;
+          }
+          if (targetEnvelopeId === null) {
+            continue;
+          }
+
+          const providerRes = await this.#pool.query<{ readonly id: string }>(
+            `SELECT id
+             FROM opc.provider_account
+             WHERE company_id = $1 AND status = 'ACTIVE'
+             ORDER BY created_at ASC
+             LIMIT 1`,
+            [cid],
+          );
+          const providerAccountId = providerRes.rows[0]?.id ?? null;
+          const workerId = row.producer_principal_id ?? row.assigned_principal_id ?? settlerId;
+
+          const openResRes = await this.#pool.query<{ readonly id: string }>(
+            `SELECT id
+             FROM opc.reservation
+             WHERE company_id = $1
+               AND envelope_id = $2
+               AND step_id = $3
+               AND status = 'HELD'
+             ORDER BY created_at DESC
+             LIMIT 1`,
+            [cid, targetEnvelopeId, row.step_id],
+          );
+          const openReservationId = openResRes.rows[0]?.id ?? null;
+
+          await this.#settleUnbilledStepDelta({
+            companyId: cid,
+            taskId: row.task_id,
+            stepId: row.step_id,
+            workerPrincipalId: toPrincipalId(workerId),
+            settlerPrincipalId: toPrincipalId(settlerId),
+            envelopeId: targetEnvelopeId,
+            reservationId: openReservationId,
+            providerAccountId,
+            cumulativeIncurredMicroUsd: BigInt(row.recorded_total),
+            modelCostMicroUsd: BigInt(row.recorded_model_cost),
+            toolCostMicroUsd: BigInt(row.recorded_tool_cost),
+            metadata: {
+              source: 'durable_usage_reconciliation',
+            },
+          });
+        } catch (err: unknown) {
+          errors.push(
+            `reconcileUsage(${row.step_id}): ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+    } catch (err: unknown) {
+      errors.push(`usage_reconcile_scan: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
   async #executeTick(): Promise<BackgroundTickSummary> {
     const errors: string[] = [];
     let wokenWaits = 0;
@@ -527,6 +794,11 @@ export class OpcServerBackgroundRuntime {
     let promotedTickets = 0;
     let deliveredWebhooks = 0;
     let executedSteps = 0;
+
+    // 0. Durable unsettled usage reconciliation (recover missed post-execution settlements)
+    await this.#reconcileUnsettledStepUsage(errors);
+
+    const hasContinuityTable = await this.#checkContinuityPlanTable();
 
     // 1. Durable waits (TIMER + EVENT) across active non-stopped companies
     try {
@@ -555,11 +827,20 @@ export class OpcServerBackgroundRuntime {
 
     // 2. Fair gateway queue promotion + stale reservation expiry
     try {
+      const continuityQueueClause = hasContinuityTable
+        ? `AND NOT EXISTS (
+             SELECT 1
+             FROM opc.provider_continuity_plan pcp
+             WHERE pcp.company_id = t.company_id
+               AND pcp.degradation_tier IN ('SAFE_STOP', 'READ_ONLY')
+           )`
+        : '';
       const queueCompaniesRes = await this.#pool.query<{ readonly company_id: string }>(
         `SELECT DISTINCT t.company_id
          FROM opc.agent_request_ticket t
          JOIN opc.company_guard cg ON cg.company_id = t.company_id
          WHERE cg.stopped = false
+           ${continuityQueueClause}
            AND (
              t.state = 'QUEUED'
              OR (t.state = 'RESERVED' AND t.dispatch_expires_at IS NOT NULL AND t.dispatch_expires_at <= clock_timestamp())
@@ -660,6 +941,24 @@ export class OpcServerBackgroundRuntime {
     // 4. Ready step execution worker via AgentHarness
     if (this.#artifactStore !== undefined && !this.#stopped) {
       try {
+        const minBillableBudgetMicroUsd = this.#minBillableBudgetMicroUsd();
+        const continuityStepClause = hasContinuityTable
+          ? `AND NOT EXISTS (
+               SELECT 1
+               FROM opc.provider_continuity_plan pcp
+               WHERE pcp.company_id = s.company_id
+                 AND pcp.degradation_tier IN ('SAFE_STOP', 'READ_ONLY')
+             )
+             AND (
+               NOT EXISTS (
+                 SELECT 1
+                 FROM opc.provider_continuity_plan pcp_core
+                 WHERE pcp_core.company_id = s.company_id
+                   AND pcp_core.degradation_tier = 'CORE_ONLY'
+               )
+               OR t.priority >= 50
+             )`
+          : '';
         const stepsRes = await this.#pool.query<RawReadyStepCandidate>(
           `SELECT
              s.company_id,
@@ -691,10 +990,25 @@ export class OpcServerBackgroundRuntime {
                      AND l_live.stop_epoch = cg.stop_epoch
                      AND l_live.recovery_epoch = cg.recovery_epoch
                  )
+                 AND (
+                   s.retry_count < s.max_retries
+                   OR EXISTS (
+                     SELECT 1
+                     FROM opc.lease l_fenced
+                     WHERE l_fenced.company_id = s.company_id
+                       AND l_fenced.step_id = s.id
+                       AND l_fenced.active = true
+                       AND (
+                         l_fenced.stop_epoch <> cg.stop_epoch
+                         OR l_fenced.recovery_epoch <> cg.recovery_epoch
+                       )
+                   )
+                 )
                )
              )
              AND t.status IN ('READY', 'ACTIVE')
              AND cg.stopped = false
+             ${continuityStepClause}
              AND NOT EXISTS (
                SELECT 1
                FROM opc.lease l
@@ -745,7 +1059,9 @@ export class OpcServerBackgroundRuntime {
                        WHERE e_bound.company_id = s.company_id
                          AND e_bound.id = COALESCE(s.envelope_id, t.envelope_id)
                          AND ba_bound.frozen = false
-                         AND e_bound.free > 0
+                         AND e_bound.frozen = false
+                         AND e_bound.closed = false
+                         AND e_bound.free >= $3::bigint
                      )
                    )
                    OR (
@@ -758,7 +1074,9 @@ export class OpcServerBackgroundRuntime {
                         AND ba_fallback.id = e_fallback.account_id
                        WHERE e_fallback.company_id = s.company_id
                          AND ba_fallback.frozen = false
-                         AND e_fallback.free > 0
+                         AND e_fallback.frozen = false
+                         AND e_fallback.closed = false
+                         AND e_fallback.free >= $3::bigint
                      )
                    )
                  )
@@ -780,7 +1098,11 @@ export class OpcServerBackgroundRuntime {
              )
            ORDER BY t.priority DESC, s.created_at ASC
            LIMIT $1`,
-          [this.#maxStepsPerTick, this.#modelGateway !== undefined],
+          [
+            this.#maxStepsPerTick,
+            this.#modelGateway !== undefined,
+            minBillableBudgetMicroUsd.toString(),
+          ],
         );
 
         for (const candidate of stepsRes.rows) {
@@ -921,29 +1243,41 @@ export class OpcServerBackgroundRuntime {
     const providerAccountId = providerRes.rows[0]?.id ?? null;
 
     // Resolve authoritative budget envelope (step -> task -> company root envelope)
+    const minBillableBudgetMicroUsd = this.#minBillableBudgetMicroUsd();
     let targetEnvelopeId = candidate.step_envelope_id ?? candidate.task_envelope_id;
     if (targetEnvelopeId === null) {
       const fallbackEnvRes = await this.#pool.query<{ readonly id: string }>(
         `SELECT e.id
          FROM opc.envelope e
          JOIN opc.budget_account ba ON ba.company_id = e.company_id AND ba.id = e.account_id
-         WHERE e.company_id = $1 AND ba.frozen = false AND e.free > 0
+         WHERE e.company_id = $1
+           AND ba.frozen = false
+           AND e.frozen = false
+           AND e.closed = false
+           AND e.free >= $2::bigint
          ORDER BY e.created_at ASC
          LIMIT 1`,
-        [cid],
+        [cid, minBillableBudgetMicroUsd.toString()],
       );
       targetEnvelopeId = fallbackEnvRes.rows[0]?.id ?? null;
     }
 
-    let remainingBudgetMicroUsd: MicroUsd = nonNegativeMicroUsd(0n);
-    let envelopeFrozen = false;
+    let availableFreeMicroUsd = 0n;
+    let envelopeBlocked = false;
     if (targetEnvelopeId !== null) {
       const envRes = await this.#pool.query<{
         readonly free: string | number | bigint;
         readonly held: string | number | bigint;
-        readonly frozen: boolean;
+        readonly account_frozen: boolean;
+        readonly envelope_frozen: boolean;
+        readonly envelope_closed: boolean;
       }>(
-        `SELECT e.free, e.held, ba.frozen
+        `SELECT
+           e.free,
+           e.held,
+           ba.frozen AS account_frozen,
+           e.frozen AS envelope_frozen,
+           e.closed AS envelope_closed
          FROM opc.envelope e
          JOIN opc.budget_account ba ON ba.company_id = e.company_id AND ba.id = e.account_id
          WHERE e.company_id = $1 AND e.id = $2`,
@@ -951,21 +1285,67 @@ export class OpcServerBackgroundRuntime {
       );
       const envRow = envRes.rows[0];
       if (envRow !== undefined) {
-        envelopeFrozen = envRow.frozen;
+        envelopeBlocked =
+          envRow.account_frozen || envRow.envelope_frozen || envRow.envelope_closed;
         const available = BigInt(envRow.free);
-        remainingBudgetMicroUsd = nonNegativeMicroUsd(available >= 0n ? available : 0n);
+        availableFreeMicroUsd = available >= 0n ? available : 0n;
       }
     }
 
-    // Fail closed for billable non-T0 execution when budget envelope/settler is unavailable or frozen
+    // Fail closed for billable non-T0 execution when budget envelope/settler is unavailable, frozen, closed, or below profile estimate
     if (candidate.execution_tier !== 'T0') {
       if (
         targetEnvelopeId === null ||
         settlerPrincipalId === undefined ||
-        envelopeFrozen ||
-        remainingBudgetMicroUsd <= 0n
+        envelopeBlocked ||
+        availableFreeMicroUsd < minBillableBudgetMicroUsd
       ) {
         return false;
+      }
+    }
+
+    const alreadySettledMicroUsd = await this.#getAlreadySettledStepCost(cid, candidate.step_id);
+    const remainingBudgetMicroUsd: MicroUsd = nonNegativeMicroUsd(
+      availableFreeMicroUsd + alreadySettledMicroUsd,
+    );
+
+    // Reserve budget before billable non-T0 execution so normal usage settles against held capacity without freezing the envelope
+    let activeReservationId: string | null = null;
+    let reserverPrincipalId: PrincipalId | null = null;
+    if (
+      candidate.execution_tier !== 'T0' &&
+      targetEnvelopeId !== null &&
+      settlerPrincipalId !== undefined
+    ) {
+      const reserverRes = await this.#pool.query<{ readonly id: string }>(
+        `SELECT p.id
+         FROM opc.principal p
+         JOIN opc.grant_record g
+           ON g.company_id = p.company_id
+          AND g.principal_id = p.id
+          AND g.revoked_at IS NULL
+          AND (g.expires_at IS NULL OR g.expires_at > clock_timestamp())
+         WHERE p.company_id = $1
+           AND p.active = true
+           AND (p.kind <> 'agent' OR p.agent_lifecycle = 'ACTIVE')
+           AND g.permission = 'org.request.route'
+         ORDER BY CASE WHEN p.id = $2 THEN 0 WHEN p.id = $3 THEN 1 ELSE 2 END, p.created_at ASC
+         LIMIT 1`,
+        [cid, settlerPrincipalId, workerPrincipalId],
+      );
+      if (reserverRes.rows[0] !== undefined) {
+        reserverPrincipalId = toPrincipalId(reserverRes.rows[0].id);
+        const reserveRes = await reserveBudget(this.#bus, {
+          companyId: cid,
+          actorPrincipalId: reserverPrincipalId,
+          idempotencyKey: `bg-reserve:${candidate.step_id}:${randomUUID()}`,
+          envelopeId: toEnvelopeId(targetEnvelopeId),
+          amountMicroUsd: nonNegativeMicroUsd(minBillableBudgetMicroUsd),
+          principalId: workerPrincipalId,
+          taskId: toTaskId(candidate.task_id),
+          stepId: toStepId(candidate.step_id),
+        });
+        activeReservationId = reserveRes.result.reservationId;
       }
     }
 
@@ -983,44 +1363,59 @@ export class OpcServerBackgroundRuntime {
       artifactStore: this.#artifactStore,
     });
 
-    const execOutcome = await harness.executeStep({
-      companyId: cid,
-      actorPrincipalId: workerPrincipalId,
-      ...(reconcilerPrincipalId !== undefined ? { reconcilerPrincipalId } : {}),
-      stepId: toStepId(candidate.step_id),
-      providerAccountId,
-      constitutionPolicy: 'All external side-effects require deterministic kernel authorization and approval when required.',
-      goalAcceptance: candidate.task_goal || candidate.task_title,
-      taskContract: `${candidate.task_title} / ${candidate.step_title}`,
-      profileCandidates: profiles,
-      allowedDataRegions: this.#allowedDataRegions,
-      dataSensitivity: 'internal',
-      minQualityScore: 70,
-      remainingBudgetMicroUsd,
-    });
-
-    // Authoritatively settle incurred model + tool costs in opc.usage_entry & opc.envelope
-    const totalIncurred =
-      execOutcome.totalModelCostMicroUsd + execOutcome.totalToolCostMicroUsd;
-    if (totalIncurred > 0n && targetEnvelopeId !== null && settlerPrincipalId !== undefined) {
-      await settleUsage(this.#bus, {
+    let settledDelta = 0n;
+    try {
+      const execOutcome = await harness.executeStep({
         companyId: cid,
-        actorPrincipalId: settlerPrincipalId,
-        idempotencyKey: `bg-settle:${candidate.step_id}:${execOutcome.runId}:${execOutcome.status}:${execOutcome.modelCalls}`,
-        envelopeId: toEnvelopeId(targetEnvelopeId),
-        providerAccount: providerAccountId ?? 'model-gateway',
-        billLine: `bg:${candidate.step_id}:${execOutcome.runId}:${execOutcome.status}:${execOutcome.modelCalls}`,
-        amountMicroUsd: nonNegativeMicroUsd(totalIncurred),
-        taskId: toTaskId(candidate.task_id),
+        actorPrincipalId: workerPrincipalId,
+        ...(reconcilerPrincipalId !== undefined ? { reconcilerPrincipalId } : {}),
         stepId: toStepId(candidate.step_id),
-        principalId: workerPrincipalId,
-        metadata: {
-          runId: execOutcome.runId,
-          outcomeStatus: execOutcome.status,
-          modelCostMicroUsd: execOutcome.totalModelCostMicroUsd.toString(),
-          toolCostMicroUsd: execOutcome.totalToolCostMicroUsd.toString(),
-        },
+        providerAccountId,
+        constitutionPolicy: 'All external side-effects require deterministic kernel authorization and approval when required.',
+        goalAcceptance: candidate.task_goal || candidate.task_title,
+        taskContract: `${candidate.task_title} / ${candidate.step_title}`,
+        profileCandidates: profiles,
+        allowedDataRegions: this.#allowedDataRegions,
+        dataSensitivity: 'internal',
+        minQualityScore: 70,
+        remainingBudgetMicroUsd,
       });
+
+      // Authoritatively settle ONLY the unbilled delta (cumulative - alreadySettled) against active reservation
+      const cumulativeIncurred =
+        execOutcome.totalModelCostMicroUsd + execOutcome.totalToolCostMicroUsd;
+      if (cumulativeIncurred > 0n && targetEnvelopeId !== null && settlerPrincipalId !== undefined) {
+        settledDelta = await this.#settleUnbilledStepDelta({
+          companyId: cid,
+          taskId: candidate.task_id,
+          stepId: candidate.step_id,
+          workerPrincipalId,
+          settlerPrincipalId,
+          envelopeId: targetEnvelopeId,
+          reservationId: activeReservationId,
+          providerAccountId,
+          cumulativeIncurredMicroUsd: cumulativeIncurred,
+          modelCostMicroUsd: execOutcome.totalModelCostMicroUsd,
+          toolCostMicroUsd: execOutcome.totalToolCostMicroUsd,
+          metadata: {
+            runId: execOutcome.runId,
+            outcomeStatus: execOutcome.status,
+            modelCalls: execOutcome.modelCalls,
+          },
+        });
+        if (settledDelta > 0n) {
+          activeReservationId = null;
+        }
+      }
+    } finally {
+      if (activeReservationId !== null && reserverPrincipalId !== null && settledDelta === 0n) {
+        await releaseReservation(this.#bus, {
+          companyId: cid,
+          actorPrincipalId: reserverPrincipalId,
+          idempotencyKey: `bg-release:${activeReservationId}`,
+          reservationId: activeReservationId,
+        }).catch(() => undefined);
+      }
     }
 
     return true;

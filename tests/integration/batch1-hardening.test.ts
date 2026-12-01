@@ -20,6 +20,7 @@ import {
 } from '../../packages/gateway/src/index.js';
 import {
   CommandBus,
+  approveAction,
   bootstrapCompany,
   cancelQueuedTicket,
   claimStep,
@@ -27,6 +28,8 @@ import {
   createPrincipal,
   createTask,
   openEnvelope,
+  promoteQueuedTickets,
+  registerProviderAccount,
   requestGatewaySlot,
   submitStepOutcome,
   transitionTask,
@@ -39,7 +42,14 @@ import {
   releaseCrossOrgResult,
   routeOrgRequest,
 } from '../../packages/org/src/index.js';
-import { OpcError, microUsd, type StepId, type TaskId } from '../../packages/shared/src/index.js';
+import {
+  OpcError,
+  actionId as toActionId,
+  approvalId as toApprovalId,
+  microUsd,
+  type StepId,
+  type TaskId,
+} from '../../packages/shared/src/index.js';
 
 const REPO_ROOT = resolve(process.cwd());
 const REPO_MIGRATIONS_DIR = resolve(REPO_ROOT, 'migrations');
@@ -65,27 +75,32 @@ async function collectTsFiles(dir: string): Promise<string[]> {
   return files;
 }
 
-async function startLoopbackSseServer(responseContent: string): Promise<{
+async function startLoopbackSseServer(responseContent: string | readonly string[]): Promise<{
   readonly baseUrl: string;
   readonly close: () => Promise<void>;
 }> {
+  let callIndex = 0;
   const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const chunks: Buffer[] = [];
     req.on('data', (c: Buffer) => chunks.push(c));
     req.on('end', () => {
+      const content = Array.isArray(responseContent)
+        ? (responseContent[Math.min(callIndex, responseContent.length - 1)] ?? '')
+        : responseContent;
+      callIndex += 1;
       res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache',
       });
       res.write(
         `data: ${JSON.stringify({
-          id: 'chatcmpl-batch1',
-          choices: [{ delta: { content: responseContent } }],
+          id: `chatcmpl-batch1-${callIndex}`,
+          choices: [{ delta: { content } }],
         })}\n\n`,
       );
       res.write(
         `data: ${JSON.stringify({
-          id: 'chatcmpl-batch1',
+          id: `chatcmpl-batch1-${callIndex}`,
           choices: [{ delta: {}, finish_reason: 'stop' }],
           usage: { prompt_tokens: 40, completion_tokens: 20, total_tokens: 60 },
         })}\n\n`,
@@ -1244,6 +1259,648 @@ describe('Batch 1 Hardening (M0-M2 CrossVerify Remediation)', () => {
         [seeded.companyId, lowPriorityT0.result.taskId],
       );
       expect(lowT0Status.rows[0]!.status).toBe('VERIFYING');
+    });
+  });
+
+  it('B1 S2 F-001/F-002/F-003/F-004: enforces delta-only checkpoint settlement + crash recovery, excludes exhausted-retry and under-estimate candidates before LIMIT, enforces continuity tiers, and verifies autoStartWorkers + production-wired M3/M7 HTTP staging endpoints', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const artifactDir = await mkdtemp(join(tmpdir(), 'opc-batch1-s2-'));
+      cleanupCallbacks.push(async () => rm(artifactDir, { recursive: true, force: true }));
+
+      const sseServer = await startLoopbackSseServer([
+        JSON.stringify({
+          type: 'prepare_action',
+          capabilityRef: 'external.notify',
+          businessKey: 'bk-paid-resume-1',
+          params: { msg: 'phase1' },
+          requiresApproval: true,
+        }),
+        JSON.stringify({
+          type: 'complete',
+          outputText: 'paid-resume-final',
+          summary: 'Completed after paid checkpoint resume',
+        }),
+        JSON.stringify({
+          type: 'complete',
+          outputText: 'anti-starve-funded-ok',
+          summary: 'Funded low-priority T1 succeeded',
+        }),
+      ]);
+      cleanupCallbacks.push(() => sseServer.close());
+
+      const baseEnv = {
+        OPC_DATABASE_URL: 'postgresql://opc:opc_dev_only@127.0.0.1:54329/opc_dev',
+        OPC_ARTIFACT_DIR: artifactDir,
+        OPC_MODEL_BASE_URL: sseServer.baseUrl,
+        OPC_MODEL_API_KEY: 'loopback-key',
+        OPC_MODEL_DEFAULT: 'gpt-4o-mini-loopback',
+      };
+
+      const prodDeps = createProductionServerDepsFromEnv(baseEnv, {
+        pool,
+        autoStartWorkers: false,
+      });
+      const app = createOpcServer(prodDeps);
+      cleanupCallbacks.push(() => app.close());
+      const runtime = getOpcServerBackgroundRuntime(app)!;
+      const bus = prodDeps.bus!;
+
+      const seeded = await bootstrapCompany(pool, {
+        companyName: 'Session 2 Hardening Corp',
+        capMicroUsd: microUsd(20_000_000n),
+        quotaPolicy: {
+          maxAgents: 10,
+          maxRequests: 1,
+          maxQueued: 10,
+          maxWaitMs: 30_000,
+        },
+        idempotencyKey: 'boot-s2-1',
+      });
+
+      const fundedEnv = await openEnvelope(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'env-s2-funded',
+        accountId: seeded.budgetAccountId,
+        capMicroUsd: microUsd(5_000_000n),
+      });
+
+      // Envelope with positive balance (500) strictly below stock model profile estimate (1,000)
+      const subEstimateEnv = await openEnvelope(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'env-s2-sub-est',
+        accountId: seeded.budgetAccountId,
+        capMicroUsd: microUsd(500n),
+      });
+
+      const worker = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'p-s2-worker',
+        kind: 'agent',
+        name: 'Session 2 Worker',
+        permissions: [
+          'step.claim',
+          'step.result.submit',
+          'view.query',
+          'org.request.route',
+          'action.prepare',
+          'capability.publish',
+        ],
+        issueApiToken: true,
+      });
+
+      // --- 1. F-001A: Paid checkpoint resume MUST settle delta-only (180 + 180 = 360, NEVER 540!) ---
+      const resumeTask = await createTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-s2-paid-resume',
+        title: 'Paid Checkpoint Resume Task',
+        envelopeId: fundedEnv.result.envelopeId,
+        steps: [
+          {
+            stepKey: 's1',
+            executionTier: 'T1',
+            input: { prompt: 'Run paid action then resume' },
+            assignedPrincipalId: worker.result.principalId,
+            envelopeId: fundedEnv.result.envelopeId,
+          },
+        ],
+      });
+      await transitionTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-s2-paid-resume-ready',
+        taskId: resumeTask.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+      });
+
+      const tickPark = await runtime.tick();
+      expect(tickPark.errors).toEqual([]);
+      expect(tickPark.executedSteps).toBe(1);
+
+      const afterParkUsage = await pool.query<{ readonly amount: string }>(
+        `SELECT amount FROM opc.usage_entry WHERE company_id = $1 AND task_id = $2`,
+        [seeded.companyId, resumeTask.result.taskId],
+      );
+      expect(afterParkUsage.rows.reduce((s, r) => s + BigInt(r.amount), 0n)).toBe(180n);
+
+      // Approve the prepared action so the durable wait wakes and Run 2 resumes from checkpoint
+      const pendingApproval = await pool.query<{
+        readonly approval_id: string;
+        readonly action_intent_id: string;
+        readonly params_hash: string;
+      }>(
+        `SELECT a.id AS approval_id, a.action_intent_id, ai.params_hash
+         FROM opc.approval a
+         JOIN opc.action_intent ai ON ai.company_id = a.company_id AND ai.id = a.action_intent_id
+         WHERE a.company_id = $1 AND a.status = 'PENDING'
+         LIMIT 1`,
+        [seeded.companyId],
+      );
+      expect(pendingApproval.rows).toHaveLength(1);
+      await approveAction(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'approve-s2-paid-resume-1',
+        actionIntentId: toActionId(pendingApproval.rows[0]!.action_intent_id),
+        approvalId: toApprovalId(pendingApproval.rows[0]!.approval_id),
+        expectedParamsHash: pendingApproval.rows[0]!.params_hash,
+        reason: 'Approve paid resume step',
+      });
+
+      const tickResume = await runtime.tick();
+      expect(tickResume.errors).toEqual([]);
+      expect(tickResume.wokenWaits).toBeGreaterThanOrEqual(1);
+      expect(tickResume.executedSteps).toBe(1);
+
+      const afterResumeUsage = await pool.query<{ readonly amount: string; readonly bill_line: string }>(
+        `SELECT amount, bill_line FROM opc.usage_entry WHERE company_id = $1 AND task_id = $2 ORDER BY created_at ASC`,
+        [seeded.companyId, resumeTask.result.taskId],
+      );
+      expect(afterResumeUsage.rows).toHaveLength(2);
+      expect(afterResumeUsage.rows.map((r) => BigInt(r.amount))).toEqual([180n, 180n]);
+      expect(afterResumeUsage.rows.reduce((s, r) => s + BigInt(r.amount), 0n)).toBe(360n);
+
+      // --- 2. F-001B: Durable post-execution settlement recovery after crash between submitStepResult and settleUsage ---
+      const crashEnv = await openEnvelope(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'env-s2-crash-recover',
+        accountId: seeded.budgetAccountId,
+        capMicroUsd: microUsd(1_000_000n),
+      });
+      const missedSettleTask = await createTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-s2-missed-settle',
+        title: 'Missed Settlement Recovery Task',
+        envelopeId: crashEnv.result.envelopeId,
+        steps: [
+          {
+            stepKey: 's1',
+            executionTier: 'T1',
+            input: { prompt: 'simulate crash before settle' },
+            assignedPrincipalId: worker.result.principalId,
+            envelopeId: crashEnv.result.envelopeId,
+          },
+        ],
+      });
+      await transitionTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-s2-missed-settle-ready',
+        taskId: missedSettleTask.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+      });
+      const missedClaim = await claimStep(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: worker.result.principalId,
+        stepId: missedSettleTask.result.steps[0]!.stepId,
+        idempotencyKey: 'claim-missed-settle-1',
+      });
+      await submitStepOutcome(bus, {
+        kind: 'submit_result',
+        companyId: seeded.companyId,
+        actorPrincipalId: worker.result.principalId,
+        taskId: missedSettleTask.result.taskId,
+        stepId: missedSettleTask.result.steps[0]!.stepId,
+        runId: missedClaim.result.runId,
+        leaseId: missedClaim.result.leaseId,
+        fencingEpoch: missedClaim.result.fencingEpoch,
+        idempotencyKey: 'submit-missed-settle-1',
+        output: {
+          tier: 'T1',
+          summary: 'Result committed before worker crash',
+          outputText: 'ok',
+          totalModelCostMicroUsd: '250',
+          totalToolCostMicroUsd: '50',
+          modelCalls: 1,
+        },
+      });
+      // Step is already VERIFYING and excluded from candidate scan, yet durable sweep MUST recover exact 300 micro-USD!
+      const sweepTick = await runtime.tick();
+      expect(sweepTick.errors).toEqual([]);
+      const recoveredUsage = await pool.query<{ readonly amount: string }>(
+        `SELECT amount FROM opc.usage_entry WHERE company_id = $1 AND task_id = $2`,
+        [seeded.companyId, missedSettleTask.result.taskId],
+      );
+      expect(recoveredUsage.rows.reduce((s, r) => s + BigInt(r.amount), 0n)).toBe(300n);
+
+      // --- 3. F-002: Exhausted-retry expired lease + sub-estimate (500 < 1,000) envelope MUST NOT starve funded lower-priority step ---
+      const exhaustedTask = await createTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-s2-exhausted',
+        title: 'High-Priority Exhausted-Retry Expired Step',
+        priority: 99,
+        steps: [
+          {
+            stepKey: 's1',
+            executionTier: 'T0',
+            capabilityRef: 'text.dedupe_lines',
+            input: { text: 'a\na\n' },
+            maxRetries: 0,
+            assignedPrincipalId: worker.result.principalId,
+          },
+        ],
+      });
+      await transitionTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-s2-exhausted-ready',
+        taskId: exhaustedTask.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+      });
+      await claimStep(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: worker.result.principalId,
+        stepId: exhaustedTask.result.steps[0]!.stepId,
+        idempotencyKey: 'claim-s2-exhausted-1',
+        leaseTtlMs: 50,
+      });
+      await new Promise((r) => setTimeout(r, 100));
+
+      const subEstimateTask = await createTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-s2-sub-est',
+        title: 'High-Priority Under-Estimate T1 Step',
+        priority: 95,
+        envelopeId: subEstimateEnv.result.envelopeId,
+        steps: [
+          {
+            stepKey: 's1',
+            executionTier: 'T1',
+            input: { prompt: 'below 1000 estimate' },
+            assignedPrincipalId: worker.result.principalId,
+            envelopeId: subEstimateEnv.result.envelopeId,
+          },
+        ],
+      });
+      await transitionTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-s2-sub-est-ready',
+        taskId: subEstimateTask.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+      });
+
+      const runnableLowTask = await createTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-s2-runnable-low',
+        title: 'Low-Priority Funded Runnable T1',
+        priority: 10,
+        envelopeId: fundedEnv.result.envelopeId,
+        steps: [
+          {
+            stepKey: 's1',
+            executionTier: 'T1',
+            input: { prompt: 'must run despite exhausted and under-estimate high-priority steps' },
+            assignedPrincipalId: worker.result.principalId,
+            envelopeId: fundedEnv.result.envelopeId,
+          },
+        ],
+      });
+      await transitionTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-s2-runnable-low-ready',
+        taskId: runnableLowTask.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+      });
+
+      const cappedApp = createOpcServer({
+        ...prodDeps,
+        backgroundWorkers: { enabled: true, autoStart: false, maxStepsPerTick: 1 },
+      });
+      cleanupCallbacks.push(() => cappedApp.close());
+      const cappedRuntime = getOpcServerBackgroundRuntime(cappedApp)!;
+
+      const f002Tick = await cappedRuntime.tick();
+      expect(f002Tick.errors).toEqual([]);
+      expect(f002Tick.executedSteps).toBe(1);
+      const lowRunnableAfter = await pool.query<{ readonly status: string }>(
+        'SELECT status FROM opc.task WHERE company_id = $1 AND id = $2',
+        [seeded.companyId, runnableLowTask.result.taskId],
+      );
+      expect(lowRunnableAfter.rows[0]!.status).toBe('VERIFYING');
+
+      // --- 4. F-003: Continuity degradation (READ_ONLY / CORE_ONLY) blocks background dispatch & queue promotion ---
+      const provAcct = await registerProviderAccount(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'prov-s2-1',
+        providerName: 'openai-primary',
+        accountFingerprint: `fp-s2-${randomUUID()}`,
+        credentialRef: 'vault://prod/openai-primary',
+      });
+      const planId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.provider_continuity_plan (
+           company_id, id, provider_key, primary_account_id, degradation_tier,
+           max_429_backoff_ms, emergency_reserve_slots, aging_threshold_seconds
+         ) VALUES ($1, $2, 'openai-primary', $3, 'READ_ONLY', 1000, 1, 60)`,
+        [seeded.companyId, planId, provAcct.result.providerAccountId],
+      );
+
+      // Enqueue a ticket while slot is occupied, then free slot -> READ_ONLY MUST block both promotion and step execution
+      const slotHold = await requestGatewaySlot(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: worker.result.principalId,
+        idempotencyKey: 'cont-hold-1',
+        requestKind: 'model.chat',
+        requestKey: `cont-hold-${randomUUID()}`,
+        dispatchTtlMs: 30_000,
+      });
+      const queuedCont = await requestGatewaySlot(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: worker.result.principalId,
+        idempotencyKey: 'cont-q-1',
+        requestKind: 'model.chat',
+        requestKey: `cont-q-${randomUUID()}`,
+        priority: 10,
+      });
+      expect(queuedCont.result.state).toBe('QUEUED');
+      await cancelQueuedTicket(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'cont-cancel-hold-1',
+        ticketId: slotHold.result.ticketId,
+        reason: 'free_slot_under_read_only',
+      });
+
+      const contTask = await createTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-s2-cont-low',
+        title: 'Continuity Gated Low-Priority T0',
+        priority: 10,
+        steps: [
+          {
+            stepKey: 's1',
+            executionTier: 'T0',
+            capabilityRef: 'text.dedupe_lines',
+            input: { text: 'c\nc\n' },
+            assignedPrincipalId: worker.result.principalId,
+          },
+        ],
+      });
+      await transitionTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-s2-cont-low-ready',
+        taskId: contTask.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+      });
+
+      const roTick = await runtime.tick();
+      expect(roTick.executedSteps).toBe(0);
+      expect(roTick.promotedTickets).toBe(0);
+      const roPromo = await promoteQueuedTickets(pool, seeded.companyId);
+      expect(roPromo.promotedCount).toBe(0);
+
+      // CORE_ONLY: still blocks priority=10 step & ticket, but allows priority=60 step
+      await pool.query(
+        `UPDATE opc.provider_continuity_plan SET degradation_tier = 'CORE_ONLY' WHERE company_id = $1 AND id = $2`,
+        [seeded.companyId, planId],
+      );
+      const coreTask = await createTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-s2-cont-core',
+        title: 'Continuity Core-Priority T0',
+        priority: 60,
+        steps: [
+          {
+            stepKey: 's1',
+            executionTier: 'T0',
+            capabilityRef: 'text.dedupe_lines',
+            input: { text: 'core\ncore\n' },
+            assignedPrincipalId: worker.result.principalId,
+          },
+        ],
+      });
+      await transitionTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-s2-cont-core-ready',
+        taskId: coreTask.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+      });
+
+      const coreTick = await runtime.tick();
+      expect(coreTick.errors).toEqual([]);
+      expect(coreTick.executedSteps).toBe(1);
+      expect(coreTick.promotedTickets).toBe(0);
+      const coreStatuses = await pool.query<{ readonly id: string; readonly status: string }>(
+        'SELECT id, status FROM opc.task WHERE company_id = $1 AND id = ANY($2::uuid[])',
+        [seeded.companyId, [contTask.result.taskId, coreTask.result.taskId] as TaskId[]],
+      );
+      expect(coreStatuses.rows.find((r) => r.id === coreTask.result.taskId)!.status).toBe('VERIFYING');
+      expect(coreStatuses.rows.find((r) => r.id === contTask.result.taskId)!.status).toBe('READY');
+
+      // Restore FULL -> low-priority step runs and low-priority queued ticket promotes!
+      await pool.query(
+        `UPDATE opc.provider_continuity_plan SET degradation_tier = 'FULL' WHERE company_id = $1 AND id = $2`,
+        [seeded.companyId, planId],
+      );
+      const fullTick = await runtime.tick();
+      expect(fullTick.errors).toEqual([]);
+      expect(fullTick.executedSteps).toBe(1);
+      expect(fullTick.promotedTickets).toBe(1);
+
+      // --- 5. F-004: Real autoStartWorkers=true Fastify listen/close lifecycle + production-wired M3 & M7 HTTP staging endpoints ---
+      const autoDeps = createProductionServerDepsFromEnv(
+        {
+          ...baseEnv,
+          OPC_BACKGROUND_POLL_MS: '40',
+        },
+        { pool, autoStartWorkers: true },
+      );
+      const liveApp = createOpcServer(autoDeps);
+      cleanupCallbacks.push(() => liveApp.close());
+      const liveAddress = await liveApp.listen({ host: '127.0.0.1', port: 0 });
+      expect(getOpcServerBackgroundRuntime(liveApp)?.running).toBe(true);
+
+      // Submit a READY T0 task and verify the background timer automatically executes it WITHOUT calling runtime.tick()!
+      const autoTask = await createTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-s2-autostart',
+        title: 'AutoStart Timer T0 Task',
+        steps: [
+          {
+            stepKey: 's1',
+            executionTier: 'T0',
+            capabilityRef: 'text.dedupe_lines',
+            input: { text: 'auto\nauto\n' },
+            assignedPrincipalId: worker.result.principalId,
+          },
+        ],
+      });
+      await transitionTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-s2-autostart-ready',
+        taskId: autoTask.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+      });
+
+      let autoTaskStatus = 'READY';
+      for (let i = 0; i < 40; i += 1) {
+        const st = await pool.query<{ readonly status: string }>(
+          'SELECT status FROM opc.task WHERE company_id = $1 AND id = $2',
+          [seeded.companyId, autoTask.result.taskId],
+        );
+        autoTaskStatus = st.rows[0]!.status;
+        if (autoTaskStatus === 'VERIFYING') {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(autoTaskStatus).toBe('VERIFYING');
+
+      const workerToken = worker.result.apiToken!;
+
+      // Exercise real M3 /api/evolution/proposals/:id/rd over HTTP on the default production-wired server (real Docker!)
+      const m3PropRes = await fetch(`${liveAddress}/api/evolution/proposals`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${seeded.founderToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          title: 'Production-Wired M3 Sandbox R&D Check',
+          targetCapabilitySlug: 'text.prod_wired_check',
+          baselineHash: 'a'.repeat(64),
+          touchedPaths: ['packages/runtime/src/context/prod-wired-m3.ts'],
+          costCapMicroUsd: '1000000',
+          idempotencyKey: 's2-m3-prop-1',
+        }),
+      });
+      expect(m3PropRes.status).toBe(201);
+      const m3PropJson = (await m3PropRes.json()) as { readonly proposalId: string };
+
+      const m3RdRes = await fetch(
+        `${liveAddress}/api/evolution/proposals/${m3PropJson.proposalId}/rd`,
+        {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${workerToken}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            rdClientRequestKey: `s2-m3-rd-${randomUUID()}`,
+            capabilityKind: 'Tool',
+            toolName: 'text.prod_wired_check',
+            command: [
+              'python3',
+              '-c',
+              "import json; open('/output/tool.py','w').write('def run(x): return x\\n'); open('/output/receipt.json','w').write(json.dumps({'ok': True}))",
+            ],
+            outputFilePaths: ['tool.py', 'receipt.json'],
+            entryScriptPath: 'tool.py',
+            idempotencyKey: 's2-m3-rd-exec-1',
+          }),
+        },
+      );
+      expect(m3RdRes.status).toBe(200);
+      const m3RdJson = (await m3RdRes.json()) as {
+        readonly proposal: { readonly status: string };
+      };
+      expect(m3RdJson.proposal.status).toBe('REVIEW');
+
+      // Exercise real M7 /api/self-rd/proposals/:id/build over HTTP on the default production-wired server (real Docker!)
+      const m7DiagRes = await fetch(`${liveAddress}/api/self-rd/diagnose`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${seeded.founderToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          extraSignals: [
+            {
+              signalKey: 's2:prod:wired:check',
+              source: 'SLO_BURN',
+              severity: 'HIGH',
+              evidenceRefs: [`task:${autoTask.result.taskId}`],
+              measuredCostMicroUsd: '1000',
+              latencyP95Ms: 250,
+              occurrenceCount: 3,
+              summary: 'Production-wired staging build probe',
+            },
+          ],
+          idempotencyKey: 's2-m7-diag-1',
+        }),
+      });
+      expect(m7DiagRes.status).toBe(201);
+      const m7DiagJson = (await m7DiagRes.json()) as {
+        readonly findings: ReadonlyArray<{ readonly findingId: string }>;
+      };
+      const findingId = m7DiagJson.findings[0]!.findingId;
+
+      const m7PropRes = await fetch(`${liveAddress}/api/self-rd/proposals`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${seeded.founderToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          findingId,
+          title: 'Production-Wired M7 Staging Build Check',
+          baseRelease: 'release-base-1',
+          baselineHash: 'b'.repeat(64),
+          scopeRef: 'packages/runtime/src/context/prod-wired-probe.ts',
+          riskLevel: 'HIGH',
+          evidenceRefs: [`task:${autoTask.result.taskId}`],
+          targetMetrics: { latencyP95Ms: 120 },
+          costCapMicroUsd: '2000000',
+          trafficCapBps: 1000,
+          rollbackPlan: {
+            previousReleaseRef: 'release-base-1',
+            dataMigrationCompatible: true,
+          },
+          proposerPrincipalId: seeded.founderPrincipalId,
+          implementerPrincipalId: worker.result.principalId,
+          idempotencyKey: 's2-m7-prop-1',
+        }),
+      });
+      expect(m7PropRes.status).toBe(201);
+      const m7PropJson = (await m7PropRes.json()) as { readonly proposalId: string };
+
+      const m7BuildRes = await fetch(
+        `${liveAddress}/api/self-rd/proposals/${m7PropJson.proposalId}/build`,
+        {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${workerToken}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            clientRequestKey: `s2-m7-build-${randomUUID()}`,
+            idempotencyKey: 's2-m7-build-exec-1',
+          }),
+        },
+      );
+      expect(m7BuildRes.status).toBe(200);
+      const m7BuildJson = (await m7BuildRes.json()) as {
+        readonly blocked: boolean;
+        readonly buildReceipt: { readonly networkMode: string; readonly prodCredsPresent: boolean };
+      };
+      expect(m7BuildJson.blocked).toBe(false);
+      expect(m7BuildJson.buildReceipt.networkMode).toBe('none');
+      expect(m7BuildJson.buildReceipt.prodCredsPresent).toBe(false);
     });
   });
 });
