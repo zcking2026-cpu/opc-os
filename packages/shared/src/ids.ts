@@ -86,6 +86,16 @@ export type AssetRetirementId = BrandId<'AssetRetirementId'>;
 export type ContinuityPlanId = BrandId<'ContinuityPlanId'>;
 export type ContinuityDrillId = BrandId<'ContinuityDrillId'>;
 export type DegradationEventId = BrandId<'DegradationEventId'>;
+export type WeightPolicyId = BrandId<'WeightPolicyId'>;
+export type CalibrationSnapshotId = BrandId<'CalibrationSnapshotId'>;
+export type CognitiveStrategyId = BrandId<'CognitiveStrategyId'>;
+export type SpeculativeRunId = BrandId<'SpeculativeRunId'>;
+export type ComputePoolId = BrandId<'ComputePoolId'>;
+export type ComputeNodeId = BrandId<'ComputeNodeId'>;
+export type ComputeLeaseId = BrandId<'ComputeLeaseId'>;
+export type TrainingDatasetId = BrandId<'TrainingDatasetId'>;
+export type DistillationJobId = BrandId<'DistillationJobId'>;
+export type DistillationCheckpointId = BrandId<'DistillationCheckpointId'>;
 
 export const CompanyIdSchema = createBrandIdSchema('CompanyId');
 export const PrincipalIdSchema = createBrandIdSchema('PrincipalId');
@@ -142,6 +152,16 @@ export const AssetRetirementIdSchema = createBrandIdSchema('AssetRetirementId');
 export const ContinuityPlanIdSchema = createBrandIdSchema('ContinuityPlanId');
 export const ContinuityDrillIdSchema = createBrandIdSchema('ContinuityDrillId');
 export const DegradationEventIdSchema = createBrandIdSchema('DegradationEventId');
+export const WeightPolicyIdSchema = createBrandIdSchema('WeightPolicyId');
+export const CalibrationSnapshotIdSchema = createBrandIdSchema('CalibrationSnapshotId');
+export const CognitiveStrategyIdSchema = createBrandIdSchema('CognitiveStrategyId');
+export const SpeculativeRunIdSchema = createBrandIdSchema('SpeculativeRunId');
+export const ComputePoolIdSchema = createBrandIdSchema('ComputePoolId');
+export const ComputeNodeIdSchema = createBrandIdSchema('ComputeNodeId');
+export const ComputeLeaseIdSchema = createBrandIdSchema('ComputeLeaseId');
+export const TrainingDatasetIdSchema = createBrandIdSchema('TrainingDatasetId');
+export const DistillationJobIdSchema = createBrandIdSchema('DistillationJobId');
+export const DistillationCheckpointIdSchema = createBrandIdSchema('DistillationCheckpointId');
 
 export function companyId(value: string): CompanyId {
   return parseBrandId(CompanyIdSchema, value, 'CompanyId');
@@ -361,4 +381,44 @@ export function continuityDrillId(value: string): ContinuityDrillId {
 
 export function degradationEventId(value: string): DegradationEventId {
   return parseBrandId(DegradationEventIdSchema, value, 'DegradationEventId');
+}
+
+export function weightPolicyId(value: string): WeightPolicyId {
+  return parseBrandId(WeightPolicyIdSchema, value, 'WeightPolicyId');
+}
+
+export function calibrationSnapshotId(value: string): CalibrationSnapshotId {
+  return parseBrandId(CalibrationSnapshotIdSchema, value, 'CalibrationSnapshotId');
+}
+
+export function cognitiveStrategyId(value: string): CognitiveStrategyId {
+  return parseBrandId(CognitiveStrategyIdSchema, value, 'CognitiveStrategyId');
+}
+
+export function speculativeRunId(value: string): SpeculativeRunId {
+  return parseBrandId(SpeculativeRunIdSchema, value, 'SpeculativeRunId');
+}
+
+export function computePoolId(value: string): ComputePoolId {
+  return parseBrandId(ComputePoolIdSchema, value, 'ComputePoolId');
+}
+
+export function computeNodeId(value: string): ComputeNodeId {
+  return parseBrandId(ComputeNodeIdSchema, value, 'ComputeNodeId');
+}
+
+export function computeLeaseId(value: string): ComputeLeaseId {
+  return parseBrandId(ComputeLeaseIdSchema, value, 'ComputeLeaseId');
+}
+
+export function trainingDatasetId(value: string): TrainingDatasetId {
+  return parseBrandId(TrainingDatasetIdSchema, value, 'TrainingDatasetId');
+}
+
+export function distillationJobId(value: string): DistillationJobId {
+  return parseBrandId(DistillationJobIdSchema, value, 'DistillationJobId');
+}
+
+export function distillationCheckpointId(value: string): DistillationCheckpointId {
+  return parseBrandId(DistillationCheckpointIdSchema, value, 'DistillationCheckpointId');
 }
