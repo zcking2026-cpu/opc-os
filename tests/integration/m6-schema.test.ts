@@ -489,6 +489,8 @@ describe('M6 PostgreSQL Schema (0006_m6_resource_optimization.sql)', () => {
         { n: 100, k: 80, u: 0, lb: 7000, act: 'HOLD', pw: 5000, nw: 5000, d: 0, reasons: '{}', dig: sha256Hex('s8') },
         // invalid snapshot_digest
         { n: 100, k: 80, u: 0, lb: 7000, act: 'HOLD', pw: 5000, nw: 5000, d: 0, reasons: '[]', dig: 'not-hex' },
+        // HOLD cannot change weight
+        { n: 100, k: 80, u: 0, lb: 7000, act: 'HOLD', pw: 5000, nw: 5100, d: 100, reasons: '[]', dig: sha256Hex('s9') },
       ]) {
         await expectPgError(
           pool.query(
@@ -567,13 +569,15 @@ describe('M6 PostgreSQL Schema (0006_m6_resource_optimization.sql)', () => {
       const seed = await seedM6Core(pool);
 
       const expId = randomUUID();
+      const runningExpId = randomUUID();
       const otherExpId = randomUUID();
       await pool.query(
         `INSERT INTO opc.experiment (
            company_id, id, name, status, protocol_hash, dataset_ref, holdout_hash, rubric_hash, created_by_principal_id
          ) VALUES
            ($1, $2, 'M6 Strategy Holdout', 'COMPLETED', $3, 'ds://holdout', $4, $5, $6),
-           ($7, $8, 'Other Exp', 'COMPLETED', $3, 'ds://other', $4, $5, $9)`,
+           ($1, $7, 'M6 Strategy Running', 'RUNNING', $3, 'ds://running', $4, $5, $6),
+           ($8, $9, 'Other Exp', 'COMPLETED', $3, 'ds://other', $4, $5, $10)`,
         [
           seed.companyId,
           expId,
@@ -581,6 +585,7 @@ describe('M6 PostgreSQL Schema (0006_m6_resource_optimization.sql)', () => {
           sha256Hex('holdout'),
           sha256Hex('rubric'),
           seed.ownerId,
+          runningExpId,
           seed.otherCompanyId,
           otherExpId,
           seed.otherPrincipalId,
@@ -748,6 +753,144 @@ describe('M6 PostgreSQL Schema (0006_m6_resource_optimization.sql)', () => {
         { code: '23514' },
       );
 
+      // ACTIVE with non-COMPLETED experiment rejected (P0001) on INSERT and UPDATE
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.cognitive_strategy_profile (
+             id, company_id, name, domain, tier, model_ref,
+             rag_config_json, capabilities_json, cost_profile_json,
+             verification_tier, reasoning_effort, data_residency,
+             quality_lower_bound_bps, fit_score_bps, status, experiment_id, approved_by_principal_id
+           ) VALUES (
+             $1, $2, 'active-running-exp', 'finance', 'T2', 'm2',
+             '{}'::jsonb, '{}'::jsonb, '{}'::jsonb,
+             'eval', 'high', 'US',
+             9000, 8000, 'ACTIVE', $3, $4
+           )`,
+          [randomUUID(), seed.companyId, runningExpId, seed.approverId],
+        ),
+        { code: 'P0001' },
+      );
+
+      // Lifecycle & guard_cognitive_strategy_profile_mutation tests
+      const stratLifeId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.cognitive_strategy_profile (
+           id, company_id, name, domain, tier, model_ref,
+           rag_config_json, capabilities_json, cost_profile_json,
+           verification_tier, reasoning_effort, data_residency,
+           quality_lower_bound_bps, fit_score_bps, status
+         ) VALUES (
+           $1, $2, 'strat-lifecycle', 'finance', 'T2', 'm2',
+           '{}'::jsonb, '{}'::jsonb, '{}'::jsonb,
+           'eval', 'medium', 'US',
+           8500, 8200, 'DRAFT'
+         )`,
+        [stratLifeId, seed.companyId],
+      );
+
+      await expectPgError(
+        pool.query('DELETE FROM opc.cognitive_strategy_profile WHERE id = $1', [stratLifeId]),
+        { code: 'P0001' },
+      );
+      await expectPgError(
+        pool.query('UPDATE opc.cognitive_strategy_profile SET company_id = $2 WHERE id = $1', [
+          stratLifeId,
+          seed.otherCompanyId,
+        ]),
+        { code: 'P0001' },
+      );
+      await expectPgError(
+        pool.query('UPDATE opc.cognitive_strategy_profile SET id = $2 WHERE id = $1', [
+          stratLifeId,
+          randomUUID(),
+        ]),
+        { code: 'P0001' },
+      );
+      await expectPgError(
+        pool.query(
+          "UPDATE opc.cognitive_strategy_profile SET created_at = '2026-01-01T00:00:00Z' WHERE id = $1",
+          [stratLifeId],
+        ),
+        { code: 'P0001' },
+      );
+      // Forbidden DRAFT -> ACTIVE & DRAFT -> FROZEN transitions
+      await expectPgError(
+        pool.query(
+          `UPDATE opc.cognitive_strategy_profile
+           SET status = 'ACTIVE', experiment_id = $2, approved_by_principal_id = $3, version = 2
+           WHERE id = $1`,
+          [stratLifeId, expId, seed.approverId],
+        ),
+        { code: 'P0001' },
+      );
+      await expectPgError(
+        pool.query("UPDATE opc.cognitive_strategy_profile SET status = 'FROZEN', version = 2 WHERE id = $1", [
+          stratLifeId,
+        ]),
+        { code: 'P0001' },
+      );
+
+      // DRAFT -> CANDIDATE -> ACTIVE (rejecting runningExpId first) -> FROZEN -> CANDIDATE -> RETIRED
+      await expect(
+        pool.query(
+          "UPDATE opc.cognitive_strategy_profile SET status = 'CANDIDATE', version = 2 WHERE id = $1",
+          [stratLifeId],
+        ),
+      ).resolves.toBeDefined();
+      await expectPgError(
+        pool.query('UPDATE opc.cognitive_strategy_profile SET version = 1 WHERE id = $1', [stratLifeId]),
+        { code: 'P0001' },
+      );
+      await expectPgError(
+        pool.query(
+          `UPDATE opc.cognitive_strategy_profile
+           SET status = 'ACTIVE', experiment_id = $2, approved_by_principal_id = $3, version = 3
+           WHERE id = $1`,
+          [stratLifeId, runningExpId, seed.approverId],
+        ),
+        { code: 'P0001' },
+      );
+      await expect(
+        pool.query(
+          `UPDATE opc.cognitive_strategy_profile
+           SET status = 'ACTIVE', experiment_id = $2, approved_by_principal_id = $3, version = 3
+           WHERE id = $1`,
+          [stratLifeId, expId, seed.approverId],
+        ),
+      ).resolves.toBeDefined();
+      await expectPgError(
+        pool.query("UPDATE opc.cognitive_strategy_profile SET status = 'DRAFT', version = 4 WHERE id = $1", [
+          stratLifeId,
+        ]),
+        { code: 'P0001' },
+      );
+      await expect(
+        pool.query("UPDATE opc.cognitive_strategy_profile SET status = 'FROZEN', version = 4 WHERE id = $1", [
+          stratLifeId,
+        ]),
+      ).resolves.toBeDefined();
+      await expect(
+        pool.query(
+          "UPDATE opc.cognitive_strategy_profile SET status = 'CANDIDATE', version = 5 WHERE id = $1",
+          [stratLifeId],
+        ),
+      ).resolves.toBeDefined();
+      await expect(
+        pool.query("UPDATE opc.cognitive_strategy_profile SET status = 'RETIRED', version = 6 WHERE id = $1", [
+          stratLifeId,
+        ]),
+      ).resolves.toBeDefined();
+      for (const badPostRetire of ['DRAFT', 'CANDIDATE', 'ACTIVE', 'FROZEN'] as const) {
+        await expectPgError(
+          pool.query('UPDATE opc.cognitive_strategy_profile SET status = $2, version = 7 WHERE id = $1', [
+            stratLifeId,
+            badPostRetire,
+          ]),
+          { code: 'P0001' },
+        );
+      }
+
       // Seed task + step for speculative_execution_run
       const taskId = randomUUID();
       const stepId = randomUUID();
@@ -806,14 +949,27 @@ describe('M6 PostgreSQL Schema (0006_m6_resource_optimization.sql)', () => {
       );
 
       // speculative_execution_run rejections (23514)
+      const twoBranches = '[{"branchRef":"a"},{"branchRef":"b"}]';
       for (const badSpec of [
-        { iso: false, blk: true, cnt: 2, win: 'b1', cap: 1000, cost: 500, br: '[]' },
-        { iso: true, blk: false, cnt: 2, win: 'b1', cap: 1000, cost: 500, br: '[]' },
-        { iso: true, blk: true, cnt: 1, win: 'b1', cap: 1000, cost: 500, br: '[]' },
-        { iso: true, blk: true, cnt: 2, win: 'b1', cap: 1000, cost: 1001, br: '[]' },
-        { iso: true, blk: true, cnt: 2, win: 'b1', cap: -1, cost: 0, br: '[]' },
-        { iso: true, blk: true, cnt: 2, win: ' \t ', cap: 1000, cost: 500, br: '[]' },
+        { iso: false, blk: true, cnt: 2, win: 'b1', cap: 1000, cost: 500, br: twoBranches },
+        { iso: true, blk: false, cnt: 2, win: 'b1', cap: 1000, cost: 500, br: twoBranches },
+        { iso: true, blk: true, cnt: 1, win: 'b1', cap: 1000, cost: 500, br: '[{"branchRef":"a"}]' },
+        { iso: true, blk: true, cnt: 2, win: 'b1', cap: 1000, cost: 1001, br: twoBranches },
+        { iso: true, blk: true, cnt: 2, win: 'b1', cap: -1, cost: 0, br: twoBranches },
+        { iso: true, blk: true, cnt: 2, win: ' \t ', cap: 1000, cost: 500, br: twoBranches },
         { iso: true, blk: true, cnt: 2, win: null, cap: 1000, cost: 500, br: '{}' },
+        // jsonb_array_length(branches_json) <> branch_count parity rejections
+        { iso: true, blk: true, cnt: 2, win: null, cap: 1000, cost: 500, br: '[]' },
+        { iso: true, blk: true, cnt: 2, win: null, cap: 1000, cost: 500, br: '[{"branchRef":"a"}]' },
+        {
+          iso: true,
+          blk: true,
+          cnt: 2,
+          win: null,
+          cap: 1000,
+          cost: 500,
+          br: '[{"branchRef":"a"},{"branchRef":"b"},{"branchRef":"c"}]',
+        },
       ]) {
         await expectPgError(
           pool.query(
@@ -860,9 +1016,9 @@ describe('M6 PostgreSQL Schema (0006_m6_resource_optimization.sql)', () => {
              ) VALUES (
                $1, $2, $3, $4, true, true,
                2, NULL, 1000, 500,
-               '[]'::jsonb, $5
+               $5::jsonb, $6
              )`,
-            [randomUUID(), seed.companyId, tId, sId, pId],
+            [randomUUID(), seed.companyId, tId, sId, twoBranches, pId],
           ),
           { code: '23503' },
         );
@@ -949,12 +1105,12 @@ describe('M6 PostgreSQL Schema (0006_m6_resource_optimization.sql)', () => {
             `INSERT INTO opc.compute_pool (
                id, company_id, pool_key, placement, region, data_residency_policy, isolation_level,
                vram_capacity_mb, vram_reserved_mb, slot_capacity, slots_reserved, emergency_reserve_slots,
-               max_temp_celsius, observed_temp_celsius, max_observation_age_sec,
+               max_temp_celsius, observed_temp_celsius, max_observation_age_sec, observed_at,
                hw_amortization_micro_usd_per_hour, energy_micro_usd_per_hour, status
              ) VALUES (
                $1, $2, $3, 'LOCAL_GPU', 'local', 'LOCAL_ONLY', 'CONTAINER',
                $4, $5, $6, $7, $8,
-               $9, $10, $11,
+               $9, $10, $11, clock_timestamp(),
                $12, $13, 'ONLINE'
              )`,
             [
@@ -969,9 +1125,32 @@ describe('M6 PostgreSQL Schema (0006_m6_resource_optimization.sql)', () => {
               badPool.maxT,
               badPool.obsT,
               badPool.age,
-              badPool.hw ?? 0,
-              badPool.en ?? 0,
+              badPool.hw,
+              badPool.en,
             ],
+          ),
+          { code: '23514' },
+        );
+      }
+
+      // observed telemetry fields without observed_at rejected (23514)
+      for (const [obsV, obsS, obsT] of [
+        [1024, null, null],
+        [null, 2, null],
+        [null, null, 55],
+      ] as const) {
+        await expectPgError(
+          pool.query(
+            `INSERT INTO opc.compute_pool (
+               id, company_id, pool_key, placement, region, data_residency_policy, isolation_level,
+               vram_capacity_mb, observed_vram_mb, slot_capacity, observed_slots, max_temp_celsius,
+               observed_temp_celsius, observed_at, status
+             ) VALUES (
+               $1, $2, $3, 'LOCAL_GPU', 'local', 'LOCAL_ONLY', 'CONTAINER',
+               4096, $4, 4, $5, 85,
+               $6, NULL, 'ONLINE'
+             )`,
+            [randomUUID(), seed.companyId, `missing-obs-at-${randomUUID()}`, obsV, obsS, obsT],
           ),
           { code: '23514' },
         );
@@ -1039,6 +1218,55 @@ describe('M6 PostgreSQL Schema (0006_m6_resource_optimization.sql)', () => {
           [randomUUID(), seed.companyId, poolAId, seed.otherPrincipalId],
         ),
         { code: '23503' },
+      );
+
+      // guard_compute_node_registration_mutation: DELETE blocked, identity locked, FENCED -> ACTIVE blocked, version decrement blocked
+      await expectPgError(
+        pool.query('DELETE FROM opc.compute_node_registration WHERE id = $1', [nodePoolAId]),
+        { code: 'P0001' },
+      );
+      for (const [sql, params] of [
+        [
+          'UPDATE opc.compute_node_registration SET company_id = $2 WHERE id = $1',
+          [nodePoolAId, seed.otherCompanyId],
+        ],
+        [
+          'UPDATE opc.compute_node_registration SET id = $2 WHERE id = $1',
+          [nodePoolAId, randomUUID()],
+        ],
+        [
+          'UPDATE opc.compute_node_registration SET pool_id = $2 WHERE id = $1',
+          [nodePoolAId, poolBId],
+        ],
+        [
+          'UPDATE opc.compute_node_registration SET service_principal_id = $2 WHERE id = $1',
+          [nodePoolAId, seed.ownerId],
+        ],
+        [
+          "UPDATE opc.compute_node_registration SET boot_nonce = 'tamper-nonce' WHERE id = $1",
+          [nodePoolAId],
+        ],
+        [
+          "UPDATE opc.compute_node_registration SET created_at = '2026-01-01T00:00:00Z' WHERE id = $1",
+          [nodePoolAId],
+        ],
+      ] as const) {
+        await expectPgError(pool.query(sql, [...params]), { code: 'P0001' });
+      }
+      await expect(
+        pool.query("UPDATE opc.compute_node_registration SET status = 'FENCED', version = 2 WHERE id = $1", [
+          nodePoolBId,
+        ]),
+      ).resolves.toBeDefined();
+      await expectPgError(
+        pool.query('UPDATE opc.compute_node_registration SET version = 1 WHERE id = $1', [nodePoolBId]),
+        { code: 'P0001' },
+      );
+      await expectPgError(
+        pool.query("UPDATE opc.compute_node_registration SET status = 'ACTIVE', version = 3 WHERE id = $1", [
+          nodePoolBId,
+        ]),
+        { code: 'P0001' },
       );
 
       // compute_lease: node belonging to poolB paired with poolA rejected by composite FK (23503)
@@ -1162,10 +1390,10 @@ describe('M6 PostgreSQL Schema (0006_m6_resource_optimization.sql)', () => {
       await expect(
         pool.query(
           `INSERT INTO opc.compute_lease (
-             id, company_id, pool_id, node_id, holder_principal_id,
+             id, company_id, pool_id, node_id, holder_principal_id, task_id, step_id,
              vram_reserved_mb, slots_reserved, state, lease_epoch, fallback_used, fallback_target_ref
-           ) VALUES ($1, $2, $3, $4, $5, 4096, 1, 'ACTIVE', 2, true, 'gateway://eu-west')`,
-          [leaseReleaseId, seed.companyId, poolAId, nodePoolAId, seed.serviceId],
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, 4096, 1, 'ACTIVE', 2, true, 'gateway://eu-west')`,
+          [leaseReleaseId, seed.companyId, poolAId, nodePoolAId, seed.serviceId, leaseTaskId, leaseStepId],
         ),
       ).resolves.toBeDefined();
       await expect(
@@ -1185,36 +1413,28 @@ describe('M6 PostgreSQL Schema (0006_m6_resource_optimization.sql)', () => {
       );
 
       // Locked fields cannot be modified (P0001)
-      await expectPgError(
-        pool.query('UPDATE opc.compute_lease SET company_id = $2 WHERE id = $1', [
-          leaseReleaseId,
-          seed.otherCompanyId,
-        ]),
-        { code: 'P0001' },
-      );
-      await expectPgError(
-        pool.query('UPDATE opc.compute_lease SET id = $2 WHERE id = $1', [leaseReleaseId, randomUUID()]),
-        { code: 'P0001' },
-      );
-      await expectPgError(
-        pool.query('UPDATE opc.compute_lease SET pool_id = $2 WHERE id = $1', [leaseReleaseId, poolBId]),
-        { code: 'P0001' },
-      );
-      await expectPgError(
-        pool.query('UPDATE opc.compute_lease SET holder_principal_id = $2 WHERE id = $1', [
-          leaseReleaseId,
-          seed.ownerId,
-        ]),
-        { code: 'P0001' },
-      );
-      await expectPgError(
-        pool.query('UPDATE opc.compute_lease SET vram_reserved_mb = 2048 WHERE id = $1', [leaseReleaseId]),
-        { code: 'P0001' },
-      );
-      await expectPgError(
-        pool.query('UPDATE opc.compute_lease SET slots_reserved = 2 WHERE id = $1', [leaseReleaseId]),
-        { code: 'P0001' },
-      );
+      for (const [sql, params] of [
+        ['UPDATE opc.compute_lease SET company_id = $2 WHERE id = $1', [leaseReleaseId, seed.otherCompanyId]],
+        ['UPDATE opc.compute_lease SET id = $2 WHERE id = $1', [leaseReleaseId, randomUUID()]],
+        ['UPDATE opc.compute_lease SET pool_id = $2 WHERE id = $1', [leaseReleaseId, poolBId]],
+        ['UPDATE opc.compute_lease SET holder_principal_id = $2 WHERE id = $1', [leaseReleaseId, seed.ownerId]],
+        ['UPDATE opc.compute_lease SET vram_reserved_mb = 2048 WHERE id = $1', [leaseReleaseId]],
+        ['UPDATE opc.compute_lease SET slots_reserved = 2 WHERE id = $1', [leaseReleaseId]],
+        ['UPDATE opc.compute_lease SET node_id = NULL WHERE id = $1', [leaseReleaseId]],
+        ['UPDATE opc.compute_lease SET task_id = NULL WHERE id = $1', [leaseReleaseId]],
+        ['UPDATE opc.compute_lease SET step_id = NULL WHERE id = $1', [leaseReleaseId]],
+        ['UPDATE opc.compute_lease SET fallback_used = false WHERE id = $1', [leaseReleaseId]],
+        [
+          "UPDATE opc.compute_lease SET fallback_target_ref = 'gateway://tamper' WHERE id = $1",
+          [leaseReleaseId],
+        ],
+        [
+          "UPDATE opc.compute_lease SET acquired_at = '2026-01-01T00:00:00Z' WHERE id = $1",
+          [leaseReleaseId],
+        ],
+      ] as const) {
+        await expectPgError(pool.query(sql, [...params]), { code: 'P0001' });
+      }
 
       // Lowering lease_epoch blocked (P0001)
       await expectPgError(
@@ -1360,7 +1580,55 @@ describe('M6 PostgreSQL Schema (0006_m6_resource_optimization.sql)', () => {
         [otherDatasetId, seed.otherCompanyId, sha256Hex('ds-other'), seed.otherPrincipalId],
       );
 
-      // Test guard_training_dataset_mutation: DELETE blocked, TAINTED_REVOKED cannot resurrect
+      // Test guard_training_dataset_mutation: DELETE blocked, immutable fields locked, DRAFT -> VERIFIED locks config, TAINTED_REVOKED cannot resurrect
+      const draftDsId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.training_dataset (
+           id, company_id, name, split, rights_ref, provider_tos_allows_distillation, pii_cleared,
+           residency_region, status, source_refs_json, dataset_digest, expires_at, created_by_principal_id
+         ) VALUES (
+           $1, $2, 'ds-draft-lifecycle', 'TRAIN', 'rights:draft', true, true,
+           'LOCAL_ONLY', 'DRAFT', '["mem://draft"]'::jsonb, $3, now() + interval '30 days', $4
+         )`,
+        [draftDsId, seed.companyId, sha256Hex('ds-draft'), seed.ownerId],
+      );
+      for (const [sql, params] of [
+        ['DELETE FROM opc.training_dataset WHERE id = $1', [draftDsId]],
+        ['UPDATE opc.training_dataset SET company_id = $2 WHERE id = $1', [draftDsId, seed.otherCompanyId]],
+        ['UPDATE opc.training_dataset SET id = $2 WHERE id = $1', [draftDsId, randomUUID()]],
+        ['UPDATE opc.training_dataset SET created_by_principal_id = $2 WHERE id = $1', [draftDsId, seed.approverId]],
+        ["UPDATE opc.training_dataset SET split = 'VALIDATION' WHERE id = $1", [draftDsId]],
+        ['UPDATE opc.training_dataset SET source_refs_json = \'["mem://tamper"]\'::jsonb WHERE id = $1', [draftDsId]],
+        ['UPDATE opc.training_dataset SET dataset_digest = $2 WHERE id = $1', [draftDsId, sha256Hex('tamper')]],
+        ["UPDATE opc.training_dataset SET created_at = '2026-01-01T00:00:00Z' WHERE id = $1", [draftDsId]],
+      ] as const) {
+        await expectPgError(pool.query(sql, [...params]), { code: 'P0001' });
+      }
+      // Mutable while DRAFT, locked once leaving DRAFT
+      await expect(
+        pool.query("UPDATE opc.training_dataset SET name = 'ds-draft-v2', status = 'VERIFIED', version = 2 WHERE id = $1", [
+          draftDsId,
+        ]),
+      ).resolves.toBeDefined();
+      for (const [sql, params] of [
+        ["UPDATE opc.training_dataset SET name = 'ds-tamper' WHERE id = $1", [draftDsId]],
+        ["UPDATE opc.training_dataset SET rights_ref = 'rights:tamper' WHERE id = $1", [draftDsId]],
+        ['UPDATE opc.training_dataset SET provider_tos_allows_distillation = false WHERE id = $1', [draftDsId]],
+        ['UPDATE opc.training_dataset SET pii_cleared = false WHERE id = $1', [draftDsId]],
+        ["UPDATE opc.training_dataset SET residency_region = 'US' WHERE id = $1", [draftDsId]],
+        ["UPDATE opc.training_dataset SET expires_at = now() + interval '1 day' WHERE id = $1", [draftDsId]],
+        ["UPDATE opc.training_dataset SET status = 'DRAFT', version = 3 WHERE id = $1", [draftDsId]],
+      ] as const) {
+        await expectPgError(pool.query(sql, [...params]), { code: 'P0001' });
+      }
+      await expect(
+        pool.query("UPDATE opc.training_dataset SET status = 'EXPIRED', version = 3 WHERE id = $1", [draftDsId]),
+      ).resolves.toBeDefined();
+      await expectPgError(
+        pool.query("UPDATE opc.training_dataset SET status = 'VERIFIED', version = 4 WHERE id = $1", [draftDsId]),
+        { code: 'P0001' },
+      );
+
       const taintDsId = randomUUID();
       await pool.query(
         `INSERT INTO opc.training_dataset (
@@ -1381,16 +1649,15 @@ describe('M6 PostgreSQL Schema (0006_m6_resource_optimization.sql)', () => {
           taintDsId,
         ]),
       ).resolves.toBeDefined();
-      await expectPgError(
-        pool.query("UPDATE opc.training_dataset SET status = 'VERIFIED', version = 3 WHERE id = $1", [
-          taintDsId,
-        ]),
-        { code: 'P0001' },
-      );
-      await expectPgError(
-        pool.query("UPDATE opc.training_dataset SET status = 'DRAFT', version = 3 WHERE id = $1", [taintDsId]),
-        { code: 'P0001' },
-      );
+      for (const badStatus of ['VERIFIED', 'DRAFT', 'EXPIRED'] as const) {
+        await expectPgError(
+          pool.query('UPDATE opc.training_dataset SET status = $2, version = 3 WHERE id = $1', [
+            taintDsId,
+            badStatus,
+          ]),
+          { code: 'P0001' },
+        );
+      }
 
       // distillation_job: DB-level SoD & positive statuses
       await expectPgError(
@@ -1453,11 +1720,98 @@ describe('M6 PostgreSQL Schema (0006_m6_resource_optimization.sql)', () => {
         ).resolves.toBeDefined();
       }
       const mainJobId = jobIds[2]!; // COMPLETED
+      const pendingJobId = jobIds[0]!; // PENDING
+      const runningJobId = jobIds[1]!; // RUNNING
+      const stoppedBudgetJobId = jobIds[3]!; // STOPPED_BUDGET
+      const stoppedNoGainJobId = jobIds[4]!; // STOPPED_NO_GAIN
+      const taintedAbortedJobId = jobIds[5]!; // TAINTED_ABORTED
 
-      // Seed capability_identity + capability_version + evaluation_record in companyId and otherCompanyId
+      // guard_distillation_job_mutation tests
+      await expectPgError(pool.query('DELETE FROM opc.distillation_job WHERE id = $1', [pendingJobId]), {
+        code: 'P0001',
+      });
+      for (const [sql, params] of [
+        ['UPDATE opc.distillation_job SET company_id = $2 WHERE id = $1', [pendingJobId, seed.otherCompanyId]],
+        ['UPDATE opc.distillation_job SET id = $2 WHERE id = $1', [pendingJobId, randomUUID()]],
+        ['UPDATE opc.distillation_job SET dataset_id = $2 WHERE id = $1', [pendingJobId, validationDatasetId]],
+        ["UPDATE opc.distillation_job SET teacher_model_ref = 'tamper' WHERE id = $1", [pendingJobId]],
+        ["UPDATE opc.distillation_job SET student_base_ref = 'tamper' WHERE id = $1", [pendingJobId]],
+        ["UPDATE opc.distillation_job SET baseline_comparison_ref = 'tamper' WHERE id = $1", [pendingJobId]],
+        ['UPDATE opc.distillation_job SET research_budget_cap_micro_usd = 1 WHERE id = $1', [pendingJobId]],
+        ['UPDATE opc.distillation_job SET owner_principal_id = $2 WHERE id = $1', [pendingJobId, seed.approverId]],
+        [
+          'UPDATE opc.distillation_job SET evaluator_principal_id = $2 WHERE id = $1',
+          [pendingJobId, seed.approverId],
+        ],
+        [
+          "UPDATE opc.distillation_job SET created_at = '2026-01-01T00:00:00Z' WHERE id = $1",
+          [pendingJobId],
+        ],
+        ['UPDATE opc.distillation_job SET actual_cost_micro_usd = 1199999 WHERE id = $1', [pendingJobId]],
+        ['UPDATE opc.distillation_job SET version = 0 WHERE id = $1', [pendingJobId]],
+      ] as const) {
+        await expectPgError(pool.query(sql, [...params]), { code: 'P0001' });
+      }
+      // Valid transitions: PENDING -> RUNNING -> COMPLETED, and COMPLETED -> TAINTED_ABORTED
+      const jobFlowId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.distillation_job (
+           id, company_id, dataset_id, teacher_model_ref, student_base_ref, baseline_comparison_ref,
+           research_budget_cap_micro_usd, actual_cost_micro_usd, status, owner_principal_id, evaluator_principal_id
+         ) VALUES ($1, $2, $3, 't', 's', 'b', 5000000, 100, 'PENDING', $4, $5)`,
+        [jobFlowId, seed.companyId, verifiedDatasetId, seed.ownerId, seed.evaluatorId],
+      );
+      await expect(
+        pool.query(
+          "UPDATE opc.distillation_job SET status = 'RUNNING', actual_cost_micro_usd = 500, version = 2 WHERE id = $1",
+          [jobFlowId],
+        ),
+      ).resolves.toBeDefined();
+      await expectPgError(
+        pool.query("UPDATE opc.distillation_job SET status = 'PENDING', version = 3 WHERE id = $1", [jobFlowId]),
+        { code: 'P0001' },
+      );
+      await expect(
+        pool.query(
+          "UPDATE opc.distillation_job SET status = 'COMPLETED', actual_cost_micro_usd = 1000, version = 3 WHERE id = $1",
+          [jobFlowId],
+        ),
+      ).resolves.toBeDefined();
+      await expectPgError(
+        pool.query("UPDATE opc.distillation_job SET status = 'RUNNING', version = 4 WHERE id = $1", [jobFlowId]),
+        { code: 'P0001' },
+      );
+      await expect(
+        pool.query("UPDATE opc.distillation_job SET status = 'TAINTED_ABORTED', version = 4 WHERE id = $1", [
+          jobFlowId,
+        ]),
+      ).resolves.toBeDefined();
+      // Terminal job states cannot transition out
+      for (const [termId, badNext] of [
+        [runningJobId, 'PENDING'],
+        [stoppedBudgetJobId, 'RUNNING'],
+        [stoppedNoGainJobId, 'COMPLETED'],
+        [taintedAbortedJobId, 'PENDING'],
+        [jobFlowId, 'COMPLETED'],
+      ] as const) {
+        await expectPgError(
+          pool.query('UPDATE opc.distillation_job SET status = $2, version = 10 WHERE id = $1', [
+            termId,
+            badNext,
+          ]),
+          { code: 'P0001' },
+        );
+      }
+
+      // Seed capability_identity (Model + non-Model) + capability_version + evaluation_record (PASS, FAIL, owner-reviewer, service-reviewer)
       const capId = randomUUID();
       const capVerId = randomUUID();
+      const skillCapId = randomUUID();
+      const skillCapVerId = randomUUID();
       const evalId = randomUUID();
+      const failEvalId = randomUUID();
+      const ownerReviewerEvalId = randomUUID();
+      const serviceReviewerEvalId = randomUUID();
       const otherCapId = randomUUID();
       const otherCapVerId = randomUUID();
       const otherEvalId = randomUUID();
@@ -1466,12 +1820,14 @@ describe('M6 PostgreSQL Schema (0006_m6_resource_optimization.sql)', () => {
         `INSERT INTO opc.capability_identity (company_id, id, slug, kind, owner_org_id, owner_principal_id)
          VALUES
            ($1, $2, 'distilled-finance-7b', 'Model', $3, $4),
-           ($5, $6, 'other-distilled-7b', 'Model', $7, $8)`,
+           ($1, $5, 'non-model-skill', 'Skill', $3, $4),
+           ($6, $7, 'other-distilled-7b', 'Model', $8, $9)`,
         [
           seed.companyId,
           capId,
           seed.rootOrgId,
           seed.ownerId,
+          skillCapId,
           seed.otherCompanyId,
           otherCapId,
           seed.otherOrgId,
@@ -1483,13 +1839,18 @@ describe('M6 PostgreSQL Schema (0006_m6_resource_optimization.sql)', () => {
            company_id, id, capability_id, version, kind, status, producer_principal_id, content_hash
          ) VALUES
            ($1, $2, $3, 1, 'Model', 'DRAFT', $4, $5),
-           ($6, $7, $8, 1, 'Model', 'DRAFT', $9, $10)`,
+           ($1, $6, $7, 1, 'Skill', 'DRAFT', $8, $9),
+           ($10, $11, $12, 1, 'Model', 'DRAFT', $13, $14)`,
         [
           seed.companyId,
           capVerId,
           capId,
           seed.ownerId,
           sha256Hex('cap-v1'),
+          skillCapVerId,
+          skillCapId,
+          seed.approverId,
+          sha256Hex('skill-v1'),
           seed.otherCompanyId,
           otherCapVerId,
           otherCapId,
@@ -1503,7 +1864,10 @@ describe('M6 PostgreSQL Schema (0006_m6_resource_optimization.sql)', () => {
            dataset_ref, dataset_hash, rubric_hash, verdict
          ) VALUES
            ($1, $2, $3, $4, $5, 'ds://holdout', $6, $7, 'PASS'),
-           ($8, $9, $10, $11, $12, 'ds://other-holdout', $6, $7, 'PASS')`,
+           ($1, $8, $3, $4, $5, 'ds://holdout-fail', $6, $7, 'FAIL'),
+           ($1, $9, $10, $11, $4, 'ds://holdout-owner-rev', $6, $7, 'PASS'),
+           ($1, $12, $3, $4, $13, 'ds://holdout-svc-rev', $6, $7, 'PASS'),
+           ($14, $15, $16, $17, $18, 'ds://other-holdout', $6, $7, 'PASS')`,
         [
           seed.companyId,
           evalId,
@@ -1512,6 +1876,12 @@ describe('M6 PostgreSQL Schema (0006_m6_resource_optimization.sql)', () => {
           seed.evaluatorId,
           sha256Hex('holdout-eval'),
           sha256Hex('rubric-eval'),
+          failEvalId,
+          ownerReviewerEvalId,
+          skillCapVerId,
+          seed.approverId,
+          serviceReviewerEvalId,
+          seed.serviceId,
           seed.otherCompanyId,
           otherEvalId,
           otherCapVerId,
@@ -1534,6 +1904,134 @@ describe('M6 PostgreSQL Schema (0006_m6_resource_optimization.sql)', () => {
           [randomUUID(), seed.companyId, mainJobId, verifiedDatasetId, seed.ownerId, sha256Hex('ckpt-sod'), evalId],
         ),
         { code: '23514' },
+      );
+
+      // 1b. 3-domain SoD table CHECKs: approved_by_principal_id cannot equal owner_principal_id or evaluator_principal_id (23514)
+      for (const badApproverId of [seed.ownerId, seed.evaluatorId]) {
+        await expectPgError(
+          pool.query(
+            `INSERT INTO opc.distillation_checkpoint (
+               id, company_id, job_id, dataset_id, owner_principal_id, artifact_digest,
+               holdout_eval_id, evaluator_principal_id, holdout_non_inferior, net_economic_gain_micro_usd,
+               status, registered_capability_id, approved_by_principal_id
+             ) VALUES (
+               $1, $2, $3, $4, $5, $6,
+               $7, $8, true, 500000,
+               'REGISTERED_MODEL', $9, $10
+             )`,
+            [
+              randomUUID(),
+              seed.companyId,
+              mainJobId,
+              verifiedDatasetId,
+              seed.ownerId,
+              sha256Hex(`ckpt-3sod-${badApproverId}`),
+              evalId,
+              seed.evaluatorId,
+              capId,
+              badApproverId,
+            ],
+          ),
+          { code: '23514' },
+        );
+      }
+
+      // 1c. Trigger cross-table verification: FAIL eval, eval reviewer = owner, eval reviewer = approver, non-Model capability (P0001)
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.distillation_checkpoint (
+             id, company_id, job_id, dataset_id, owner_principal_id, artifact_digest,
+             holdout_eval_id, evaluator_principal_id, holdout_non_inferior, net_economic_gain_micro_usd, status
+           ) VALUES (
+             $1, $2, $3, $4, $5, $6,
+             $7, $8, true, 500000, 'APPROVED_CANDIDATE'
+           )`,
+          [
+            randomUUID(),
+            seed.companyId,
+            mainJobId,
+            verifiedDatasetId,
+            seed.ownerId,
+            sha256Hex('ckpt-fail-eval'),
+            failEvalId,
+            seed.evaluatorId,
+          ],
+        ),
+        { code: 'P0001' },
+      );
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.distillation_checkpoint (
+             id, company_id, job_id, dataset_id, owner_principal_id, artifact_digest,
+             holdout_eval_id, evaluator_principal_id, holdout_non_inferior, net_economic_gain_micro_usd, status
+           ) VALUES (
+             $1, $2, $3, $4, $5, $6,
+             $7, $8, true, 500000, 'APPROVED_CANDIDATE'
+           )`,
+          [
+            randomUUID(),
+            seed.companyId,
+            mainJobId,
+            verifiedDatasetId,
+            seed.ownerId,
+            sha256Hex('ckpt-owner-rev'),
+            ownerReviewerEvalId,
+            seed.evaluatorId,
+          ],
+        ),
+        { code: 'P0001' },
+      );
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.distillation_checkpoint (
+             id, company_id, job_id, dataset_id, owner_principal_id, artifact_digest,
+             holdout_eval_id, evaluator_principal_id, holdout_non_inferior, net_economic_gain_micro_usd,
+             status, registered_capability_id, approved_by_principal_id
+           ) VALUES (
+             $1, $2, $3, $4, $5, $6,
+             $7, $8, true, 500000,
+             'REGISTERED_MODEL', $9, $10
+           )`,
+          [
+            randomUUID(),
+            seed.companyId,
+            mainJobId,
+            verifiedDatasetId,
+            seed.ownerId,
+            sha256Hex('ckpt-svc-rev'),
+            serviceReviewerEvalId,
+            seed.evaluatorId,
+            capId,
+            seed.serviceId,
+          ],
+        ),
+        { code: 'P0001' },
+      );
+      await expectPgError(
+        pool.query(
+          `INSERT INTO opc.distillation_checkpoint (
+             id, company_id, job_id, dataset_id, owner_principal_id, artifact_digest,
+             holdout_eval_id, evaluator_principal_id, holdout_non_inferior, net_economic_gain_micro_usd,
+             status, registered_capability_id, approved_by_principal_id
+           ) VALUES (
+             $1, $2, $3, $4, $5, $6,
+             $7, $8, true, 500000,
+             'REGISTERED_MODEL', $9, $10
+           )`,
+          [
+            randomUUID(),
+            seed.companyId,
+            mainJobId,
+            verifiedDatasetId,
+            seed.ownerId,
+            sha256Hex('ckpt-non-model-cap'),
+            evalId,
+            seed.evaluatorId,
+            skillCapId,
+            seed.approverId,
+          ],
+        ),
+        { code: 'P0001' },
       );
 
       // 2. Spoofed dataset_id for job_id rejected (23503)
@@ -1704,6 +2202,19 @@ describe('M6 PostgreSQL Schema (0006_m6_resource_optimization.sql)', () => {
         ),
       ).resolves.toBeDefined();
 
+      // EVALUATING -> REGISTERED_MODEL directly without APPROVED_CANDIDATE forbidden (P0001)
+      await expectPgError(
+        pool.query(
+          `UPDATE opc.distillation_checkpoint
+           SET status = 'REGISTERED_MODEL', holdout_eval_id = $2, evaluator_principal_id = $3,
+               holdout_non_inferior = true, net_economic_gain_micro_usd = 2500000,
+               registered_capability_id = $4, approved_by_principal_id = $5, version = 2
+           WHERE id = $1`,
+          [ckptId, evalId, seed.evaluatorId, capId, seed.approverId],
+        ),
+        { code: 'P0001' },
+      );
+
       await expect(
         pool.query(
           `UPDATE opc.distillation_checkpoint
@@ -1713,6 +2224,23 @@ describe('M6 PostgreSQL Schema (0006_m6_resource_optimization.sql)', () => {
           [ckptId, evalId, seed.evaluatorId],
         ),
       ).resolves.toBeDefined();
+
+      // Once APPROVED_CANDIDATE, evaluation evidence & economics are locked, and rollback to EVALUATING is forbidden (P0001)
+      for (const [sql, params] of [
+        [
+          'UPDATE opc.distillation_checkpoint SET holdout_eval_id = $2 WHERE id = $1',
+          [ckptId, serviceReviewerEvalId],
+        ],
+        [
+          'UPDATE opc.distillation_checkpoint SET evaluator_principal_id = $2 WHERE id = $1',
+          [ckptId, seed.serviceId],
+        ],
+        ['UPDATE opc.distillation_checkpoint SET holdout_non_inferior = false WHERE id = $1', [ckptId]],
+        ['UPDATE opc.distillation_checkpoint SET net_economic_gain_micro_usd = 9999999 WHERE id = $1', [ckptId]],
+        ["UPDATE opc.distillation_checkpoint SET status = 'EVALUATING', version = 3 WHERE id = $1", [ckptId]],
+      ] as const) {
+        await expectPgError(pool.query(sql, [...params]), { code: 'P0001' });
+      }
 
       await expect(
         pool.query(
@@ -1724,18 +2252,23 @@ describe('M6 PostgreSQL Schema (0006_m6_resource_optimization.sql)', () => {
         ),
       ).resolves.toBeDefined();
 
-      // Immutable artifact_digest & monotonic version enforcement (P0001)
-      await expectPgError(
-        pool.query('UPDATE opc.distillation_checkpoint SET artifact_digest = $2 WHERE id = $1', [
-          ckptId,
-          sha256Hex('tamper-digest'),
-        ]),
-        { code: 'P0001' },
-      );
-      await expectPgError(
-        pool.query('UPDATE opc.distillation_checkpoint SET version = 2 WHERE id = $1', [ckptId]),
-        { code: 'P0001' },
-      );
+      // Immutable artifact_digest, created_at, post-REGISTERED_MODEL capability/approver locks, and transition/version enforcement (P0001)
+      for (const [sql, params] of [
+        [
+          'UPDATE opc.distillation_checkpoint SET artifact_digest = $2 WHERE id = $1',
+          [ckptId, sha256Hex('tamper-digest')],
+        ],
+        [
+          "UPDATE opc.distillation_checkpoint SET created_at = '2026-01-01T00:00:00Z' WHERE id = $1",
+          [ckptId],
+        ],
+        ['UPDATE opc.distillation_checkpoint SET registered_capability_id = $2 WHERE id = $1', [ckptId, skillCapId]],
+        ['UPDATE opc.distillation_checkpoint SET approved_by_principal_id = $2 WHERE id = $1', [ckptId, seed.serviceId]],
+        ["UPDATE opc.distillation_checkpoint SET status = 'APPROVED_CANDIDATE', version = 4 WHERE id = $1", [ckptId]],
+        ['UPDATE opc.distillation_checkpoint SET version = 2 WHERE id = $1', [ckptId]],
+      ] as const) {
+        await expectPgError(pool.query(sql, [...params]), { code: 'P0001' });
+      }
 
       await expect(
         pool.query(

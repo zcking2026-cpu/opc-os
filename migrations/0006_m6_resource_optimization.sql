@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS opc.calibration_snapshot (
   recorded_by_principal_id uuid NOT NULL,
   recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   UNIQUE (company_id, id),
+  CHECK (action <> 'HOLD' OR next_weight_bps = previous_weight_bps),
   CHECK (unknown_count <= sample_size AND observed_passes <= sample_size - unknown_count),
   CHECK (
     (sample_size = 0 AND quality_lower_bound_bps = 0)
@@ -141,6 +142,68 @@ CREATE INDEX IF NOT EXISTS idx_cognitive_strategy_profile_company_experiment
   ON opc.cognitive_strategy_profile (company_id, experiment_id)
   WHERE experiment_id IS NOT NULL;
 
+CREATE OR REPLACE FUNCTION opc.guard_cognitive_strategy_profile_mutation()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  v_exp_status text;
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    RAISE EXCEPTION 'cognitive_strategy_profile cannot be deleted';
+  END IF;
+
+  IF TG_OP = 'UPDATE' THEN
+    IF NEW.company_id IS DISTINCT FROM OLD.company_id
+      OR NEW.id IS DISTINCT FROM OLD.id
+      OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
+      RAISE EXCEPTION 'cognitive_strategy_profile identity and created_at are immutable';
+    END IF;
+
+    IF NOT (
+      (OLD.status = 'DRAFT' AND NEW.status IN ('DRAFT', 'CANDIDATE', 'RETIRED'))
+      OR (OLD.status = 'CANDIDATE' AND NEW.status IN ('CANDIDATE', 'ACTIVE', 'FROZEN', 'RETIRED'))
+      OR (OLD.status = 'ACTIVE' AND NEW.status IN ('ACTIVE', 'FROZEN', 'RETIRED'))
+      OR (OLD.status = 'FROZEN' AND NEW.status IN ('FROZEN', 'CANDIDATE', 'ACTIVE', 'RETIRED'))
+      OR (OLD.status = 'RETIRED' AND NEW.status = 'RETIRED')
+    ) THEN
+      RAISE EXCEPTION 'forbidden cognitive_strategy_profile status transition from % to %',
+        OLD.status, NEW.status;
+    END IF;
+
+    IF NEW.version < OLD.version THEN
+      RAISE EXCEPTION 'cognitive_strategy_profile version cannot decrease (% < %)',
+        NEW.version, OLD.version;
+    END IF;
+
+    IF NEW.updated_at IS NOT DISTINCT FROM OLD.updated_at THEN
+      NEW.updated_at := clock_timestamp();
+    END IF;
+  END IF;
+
+  IF NEW.status = 'ACTIVE' AND NEW.experiment_id IS NOT NULL THEN
+    SELECT e.status
+      INTO v_exp_status
+      FROM opc.experiment e
+      WHERE e.company_id = NEW.company_id
+        AND e.id = NEW.experiment_id;
+
+    IF FOUND AND v_exp_status IS DISTINCT FROM 'COMPLETED' THEN
+      RAISE EXCEPTION 'cognitive_strategy_profile cannot enter ACTIVE with experiment % status % (COMPLETED required)',
+        NEW.experiment_id, v_exp_status;
+    END IF;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_cognitive_strategy_profile_guard ON opc.cognitive_strategy_profile;
+CREATE TRIGGER trg_cognitive_strategy_profile_guard
+  BEFORE INSERT OR UPDATE OR DELETE ON opc.cognitive_strategy_profile
+  FOR EACH ROW
+  EXECUTE FUNCTION opc.guard_cognitive_strategy_profile_mutation();
+
 CREATE TABLE IF NOT EXISTS opc.speculative_execution_run (
   id uuid PRIMARY KEY,
   company_id uuid NOT NULL REFERENCES opc.company(id),
@@ -157,7 +220,10 @@ CREATE TABLE IF NOT EXISTS opc.speculative_execution_run (
     total_branches_cost_micro_usd >= 0
     AND total_branches_cost_micro_usd <= root_budget_cap_micro_usd
   ),
-  branches_json jsonb NOT NULL CHECK (jsonb_typeof(branches_json) = 'array'),
+  branches_json jsonb NOT NULL CHECK (
+    jsonb_typeof(branches_json) = 'array'
+    AND jsonb_array_length(branches_json) = branch_count
+  ),
   recorded_by_principal_id uuid NOT NULL,
   recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   UNIQUE (company_id, id),
@@ -222,7 +288,11 @@ CREATE TABLE IF NOT EXISTS opc.compute_pool (
   created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   UNIQUE (company_id, id),
-  UNIQUE (company_id, pool_key)
+  UNIQUE (company_id, pool_key),
+  CHECK (
+    (observed_vram_mb IS NULL AND observed_slots IS NULL AND observed_temp_celsius IS NULL)
+    OR observed_at IS NOT NULL
+  )
 );
 
 CREATE INDEX IF NOT EXISTS idx_compute_pool_company_status_placement
@@ -254,6 +324,47 @@ CREATE INDEX IF NOT EXISTS idx_compute_node_registration_company_pool_status
 
 CREATE INDEX IF NOT EXISTS idx_compute_node_registration_company_principal
   ON opc.compute_node_registration (company_id, service_principal_id);
+
+CREATE OR REPLACE FUNCTION opc.guard_compute_node_registration_mutation()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    RAISE EXCEPTION 'compute_node_registration cannot be deleted';
+  END IF;
+
+  IF NEW.company_id IS DISTINCT FROM OLD.company_id
+    OR NEW.id IS DISTINCT FROM OLD.id
+    OR NEW.pool_id IS DISTINCT FROM OLD.pool_id
+    OR NEW.service_principal_id IS DISTINCT FROM OLD.service_principal_id
+    OR NEW.boot_nonce IS DISTINCT FROM OLD.boot_nonce
+    OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
+    RAISE EXCEPTION 'compute_node_registration identity, pool, principal, boot_nonce, and created_at are immutable';
+  END IF;
+
+  IF OLD.status = 'FENCED' AND NEW.status = 'ACTIVE' THEN
+    RAISE EXCEPTION 'fenced compute_node_registration cannot resurrect to ACTIVE';
+  END IF;
+
+  IF NEW.version < OLD.version THEN
+    RAISE EXCEPTION 'compute_node_registration version cannot decrease (% < %)',
+      NEW.version, OLD.version;
+  END IF;
+
+  IF NEW.updated_at IS NOT DISTINCT FROM OLD.updated_at THEN
+    NEW.updated_at := clock_timestamp();
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_compute_node_registration_guard ON opc.compute_node_registration;
+CREATE TRIGGER trg_compute_node_registration_guard
+  BEFORE UPDATE OR DELETE ON opc.compute_node_registration
+  FOR EACH ROW
+  EXECUTE FUNCTION opc.guard_compute_node_registration_mutation();
 
 CREATE TABLE IF NOT EXISTS opc.compute_lease (
   id uuid PRIMARY KEY,
@@ -312,10 +423,16 @@ BEGIN
   IF NEW.company_id IS DISTINCT FROM OLD.company_id
     OR NEW.id IS DISTINCT FROM OLD.id
     OR NEW.pool_id IS DISTINCT FROM OLD.pool_id
+    OR NEW.node_id IS DISTINCT FROM OLD.node_id
     OR NEW.holder_principal_id IS DISTINCT FROM OLD.holder_principal_id
+    OR NEW.task_id IS DISTINCT FROM OLD.task_id
+    OR NEW.step_id IS DISTINCT FROM OLD.step_id
     OR NEW.vram_reserved_mb IS DISTINCT FROM OLD.vram_reserved_mb
-    OR NEW.slots_reserved IS DISTINCT FROM OLD.slots_reserved THEN
-    RAISE EXCEPTION 'compute_lease identity, pool, holder, and reserved quantities are immutable';
+    OR NEW.slots_reserved IS DISTINCT FROM OLD.slots_reserved
+    OR NEW.fallback_used IS DISTINCT FROM OLD.fallback_used
+    OR NEW.fallback_target_ref IS DISTINCT FROM OLD.fallback_target_ref
+    OR NEW.acquired_at IS DISTINCT FROM OLD.acquired_at THEN
+    RAISE EXCEPTION 'compute_lease identity, pool, node, holder, task/step, fallback, acquired_at, and reserved quantities are immutable';
   END IF;
 
   IF OLD.state IN ('RELEASED', 'FENCED') THEN
@@ -390,12 +507,32 @@ BEGIN
 
   IF NEW.company_id IS DISTINCT FROM OLD.company_id
     OR NEW.id IS DISTINCT FROM OLD.id
-    OR NEW.created_by_principal_id IS DISTINCT FROM OLD.created_by_principal_id THEN
-    RAISE EXCEPTION 'training_dataset identity and creator are immutable';
+    OR NEW.created_by_principal_id IS DISTINCT FROM OLD.created_by_principal_id
+    OR NEW.split IS DISTINCT FROM OLD.split
+    OR NEW.source_refs_json IS DISTINCT FROM OLD.source_refs_json
+    OR NEW.dataset_digest IS DISTINCT FROM OLD.dataset_digest
+    OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
+    RAISE EXCEPTION 'training_dataset identity, creator, split, source_refs, digest, and created_at are immutable';
   END IF;
 
-  IF OLD.status = 'TAINTED_REVOKED' AND NEW.status <> 'TAINTED_REVOKED' THEN
-    RAISE EXCEPTION 'tainted/revoked training_dataset cannot resurrect to %', NEW.status;
+  IF OLD.status <> 'DRAFT' AND (
+    NEW.name IS DISTINCT FROM OLD.name
+    OR NEW.rights_ref IS DISTINCT FROM OLD.rights_ref
+    OR NEW.provider_tos_allows_distillation IS DISTINCT FROM OLD.provider_tos_allows_distillation
+    OR NEW.pii_cleared IS DISTINCT FROM OLD.pii_cleared
+    OR NEW.residency_region IS DISTINCT FROM OLD.residency_region
+    OR NEW.expires_at IS DISTINCT FROM OLD.expires_at
+  ) THEN
+    RAISE EXCEPTION 'training_dataset configuration is locked once status leaves DRAFT';
+  END IF;
+
+  IF NOT (
+    (OLD.status = 'DRAFT' AND NEW.status IN ('DRAFT', 'VERIFIED', 'EXPIRED', 'TAINTED_REVOKED'))
+    OR (OLD.status = 'VERIFIED' AND NEW.status IN ('VERIFIED', 'EXPIRED', 'TAINTED_REVOKED'))
+    OR (OLD.status = 'EXPIRED' AND NEW.status IN ('EXPIRED', 'TAINTED_REVOKED'))
+    OR (OLD.status = 'TAINTED_REVOKED' AND NEW.status = 'TAINTED_REVOKED')
+  ) THEN
+    RAISE EXCEPTION 'forbidden training_dataset status transition from % to %', OLD.status, NEW.status;
   END IF;
 
   IF NEW.version < OLD.version THEN
@@ -451,6 +588,62 @@ CREATE INDEX IF NOT EXISTS idx_distillation_job_company_dataset
 CREATE INDEX IF NOT EXISTS idx_distillation_job_company_owner
   ON opc.distillation_job (company_id, owner_principal_id);
 
+CREATE OR REPLACE FUNCTION opc.guard_distillation_job_mutation()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    RAISE EXCEPTION 'distillation_job cannot be deleted';
+  END IF;
+
+  IF NEW.company_id IS DISTINCT FROM OLD.company_id
+    OR NEW.id IS DISTINCT FROM OLD.id
+    OR NEW.dataset_id IS DISTINCT FROM OLD.dataset_id
+    OR NEW.teacher_model_ref IS DISTINCT FROM OLD.teacher_model_ref
+    OR NEW.student_base_ref IS DISTINCT FROM OLD.student_base_ref
+    OR NEW.baseline_comparison_ref IS DISTINCT FROM OLD.baseline_comparison_ref
+    OR NEW.research_budget_cap_micro_usd IS DISTINCT FROM OLD.research_budget_cap_micro_usd
+    OR NEW.owner_principal_id IS DISTINCT FROM OLD.owner_principal_id
+    OR NEW.evaluator_principal_id IS DISTINCT FROM OLD.evaluator_principal_id
+    OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
+    RAISE EXCEPTION 'distillation_job immutable configuration and principals cannot be modified';
+  END IF;
+
+  IF NOT (
+    (OLD.status = 'PENDING' AND NEW.status IN ('PENDING', 'RUNNING', 'COMPLETED', 'STOPPED_BUDGET', 'STOPPED_NO_GAIN', 'TAINTED_ABORTED'))
+    OR (OLD.status = 'RUNNING' AND NEW.status IN ('RUNNING', 'COMPLETED', 'STOPPED_BUDGET', 'STOPPED_NO_GAIN', 'TAINTED_ABORTED'))
+    OR (OLD.status = 'COMPLETED' AND NEW.status IN ('COMPLETED', 'TAINTED_ABORTED'))
+    OR (OLD.status = 'STOPPED_BUDGET' AND NEW.status = 'STOPPED_BUDGET')
+    OR (OLD.status = 'STOPPED_NO_GAIN' AND NEW.status = 'STOPPED_NO_GAIN')
+    OR (OLD.status = 'TAINTED_ABORTED' AND NEW.status = 'TAINTED_ABORTED')
+  ) THEN
+    RAISE EXCEPTION 'forbidden distillation_job status transition from % to %', OLD.status, NEW.status;
+  END IF;
+
+  IF NEW.actual_cost_micro_usd < OLD.actual_cost_micro_usd THEN
+    RAISE EXCEPTION 'distillation_job actual_cost_micro_usd cannot decrease (% < %)',
+      NEW.actual_cost_micro_usd, OLD.actual_cost_micro_usd;
+  END IF;
+
+  IF NEW.version < OLD.version THEN
+    RAISE EXCEPTION 'distillation_job version cannot decrease (% < %)', NEW.version, OLD.version;
+  END IF;
+
+  IF NEW.updated_at IS NOT DISTINCT FROM OLD.updated_at THEN
+    NEW.updated_at := clock_timestamp();
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_distillation_job_guard ON opc.distillation_job;
+CREATE TRIGGER trg_distillation_job_guard
+  BEFORE UPDATE OR DELETE ON opc.distillation_job
+  FOR EACH ROW
+  EXECUTE FUNCTION opc.guard_distillation_job_mutation();
+
 CREATE TABLE IF NOT EXISTS opc.distillation_checkpoint (
   id uuid PRIMARY KEY,
   company_id uuid NOT NULL REFERENCES opc.company(id),
@@ -475,6 +668,13 @@ CREATE TABLE IF NOT EXISTS opc.distillation_checkpoint (
   updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   UNIQUE (company_id, id),
   CHECK (evaluator_principal_id IS NULL OR evaluator_principal_id <> owner_principal_id),
+  CHECK (
+    approved_by_principal_id IS NULL
+    OR (
+      approved_by_principal_id <> owner_principal_id
+      AND (evaluator_principal_id IS NULL OR approved_by_principal_id <> evaluator_principal_id)
+    )
+  ),
   CHECK (
     status NOT IN ('APPROVED_CANDIDATE', 'REGISTERED_MODEL')
     OR (
@@ -516,34 +716,101 @@ CREATE OR REPLACE FUNCTION opc.guard_distillation_checkpoint_mutation()
 RETURNS trigger
 LANGUAGE plpgsql
 AS $$
+DECLARE
+  v_eval_verdict text;
+  v_eval_reviewer_id uuid;
+  v_cap_kind text;
 BEGIN
   IF TG_OP = 'DELETE' THEN
     RAISE EXCEPTION 'distillation_checkpoint cannot be deleted';
   END IF;
 
-  IF NEW.company_id IS DISTINCT FROM OLD.company_id
-    OR NEW.id IS DISTINCT FROM OLD.id
-    OR NEW.job_id IS DISTINCT FROM OLD.job_id
-    OR NEW.dataset_id IS DISTINCT FROM OLD.dataset_id
-    OR NEW.owner_principal_id IS DISTINCT FROM OLD.owner_principal_id
-    OR NEW.artifact_digest IS DISTINCT FROM OLD.artifact_digest THEN
-    RAISE EXCEPTION 'distillation_checkpoint identity, job lineage, and artifact_digest are immutable';
+  IF TG_OP = 'UPDATE' THEN
+    IF NEW.company_id IS DISTINCT FROM OLD.company_id
+      OR NEW.id IS DISTINCT FROM OLD.id
+      OR NEW.job_id IS DISTINCT FROM OLD.job_id
+      OR NEW.dataset_id IS DISTINCT FROM OLD.dataset_id
+      OR NEW.owner_principal_id IS DISTINCT FROM OLD.owner_principal_id
+      OR NEW.artifact_digest IS DISTINCT FROM OLD.artifact_digest
+      OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
+      RAISE EXCEPTION 'distillation_checkpoint identity, job lineage, artifact_digest, and created_at are immutable';
+    END IF;
+
+    IF NOT (
+      (OLD.status = 'EVALUATING' AND NEW.status IN ('EVALUATING', 'APPROVED_CANDIDATE', 'QUARANTINED', 'RETIRED'))
+      OR (OLD.status = 'APPROVED_CANDIDATE' AND NEW.status IN ('APPROVED_CANDIDATE', 'REGISTERED_MODEL', 'QUARANTINED', 'RETIRED'))
+      OR (OLD.status = 'REGISTERED_MODEL' AND NEW.status IN ('REGISTERED_MODEL', 'QUARANTINED', 'RETIRED'))
+      OR (OLD.status = 'QUARANTINED' AND NEW.status IN ('QUARANTINED', 'RETIRED'))
+      OR (OLD.status = 'RETIRED' AND NEW.status = 'RETIRED')
+    ) THEN
+      RAISE EXCEPTION 'forbidden distillation_checkpoint status transition from % to %',
+        OLD.status, NEW.status;
+    END IF;
+
+    IF OLD.status IN ('APPROVED_CANDIDATE', 'REGISTERED_MODEL') AND (
+      NEW.holdout_eval_id IS DISTINCT FROM OLD.holdout_eval_id
+      OR NEW.evaluator_principal_id IS DISTINCT FROM OLD.evaluator_principal_id
+      OR NEW.holdout_non_inferior IS DISTINCT FROM OLD.holdout_non_inferior
+      OR NEW.net_economic_gain_micro_usd IS DISTINCT FROM OLD.net_economic_gain_micro_usd
+    ) THEN
+      RAISE EXCEPTION 'distillation_checkpoint holdout evaluation and economics are locked once APPROVED_CANDIDATE';
+    END IF;
+
+    IF OLD.status = 'REGISTERED_MODEL' AND (
+      NEW.registered_capability_id IS DISTINCT FROM OLD.registered_capability_id
+      OR NEW.approved_by_principal_id IS DISTINCT FROM OLD.approved_by_principal_id
+    ) THEN
+      RAISE EXCEPTION 'distillation_checkpoint registered capability and approver are locked once REGISTERED_MODEL';
+    END IF;
+
+    IF NEW.version < OLD.version THEN
+      RAISE EXCEPTION 'distillation_checkpoint version cannot decrease (% < %)', NEW.version, OLD.version;
+    END IF;
+
+    IF NEW.updated_at IS NOT DISTINCT FROM OLD.updated_at THEN
+      NEW.updated_at := clock_timestamp();
+    END IF;
   END IF;
 
-  IF OLD.status = 'QUARANTINED' AND NEW.status NOT IN ('QUARANTINED', 'RETIRED') THEN
-    RAISE EXCEPTION 'quarantined distillation_checkpoint cannot resurrect to %', NEW.status;
+  IF NEW.status IN ('APPROVED_CANDIDATE', 'REGISTERED_MODEL') AND NEW.holdout_eval_id IS NOT NULL THEN
+    SELECT er.verdict, er.reviewer_principal_id
+      INTO v_eval_verdict, v_eval_reviewer_id
+      FROM opc.evaluation_record er
+      WHERE er.company_id = NEW.company_id
+        AND er.id = NEW.holdout_eval_id;
+
+    IF FOUND THEN
+      IF v_eval_verdict IS DISTINCT FROM 'PASS' THEN
+        RAISE EXCEPTION 'distillation_checkpoint % cannot cite evaluation_record % with verdict %',
+          NEW.status, NEW.holdout_eval_id, v_eval_verdict;
+      END IF;
+
+      IF v_eval_reviewer_id = NEW.owner_principal_id THEN
+        RAISE EXCEPTION 'distillation_checkpoint % evaluation_record % reviewer cannot be owner',
+          NEW.status, NEW.holdout_eval_id;
+      END IF;
+
+      IF NEW.approved_by_principal_id IS NOT NULL
+        AND NEW.approved_by_principal_id IS DISTINCT FROM NEW.owner_principal_id
+        AND (NEW.evaluator_principal_id IS NULL OR NEW.approved_by_principal_id IS DISTINCT FROM NEW.evaluator_principal_id)
+        AND v_eval_reviewer_id = NEW.approved_by_principal_id THEN
+        RAISE EXCEPTION 'distillation_checkpoint % evaluation_record % reviewer cannot be approver',
+          NEW.status, NEW.holdout_eval_id;
+      END IF;
+    END IF;
   END IF;
 
-  IF OLD.status = 'RETIRED' AND NEW.status <> 'RETIRED' THEN
-    RAISE EXCEPTION 'retired distillation_checkpoint cannot transition to %', NEW.status;
-  END IF;
+  IF NEW.status = 'REGISTERED_MODEL' AND NEW.registered_capability_id IS NOT NULL THEN
+    SELECT ci.kind
+      INTO v_cap_kind
+      FROM opc.capability_identity ci
+      WHERE ci.company_id = NEW.company_id
+        AND ci.id = NEW.registered_capability_id;
 
-  IF NEW.version < OLD.version THEN
-    RAISE EXCEPTION 'distillation_checkpoint version cannot decrease (% < %)', NEW.version, OLD.version;
-  END IF;
-
-  IF NEW.updated_at IS NOT DISTINCT FROM OLD.updated_at THEN
-    NEW.updated_at := clock_timestamp();
+    IF FOUND AND v_cap_kind IS DISTINCT FROM 'Model' THEN
+      RAISE EXCEPTION 'distillation_checkpoint registered_capability_id % must be kind Model, got %',
+        NEW.registered_capability_id, v_cap_kind;
+    END IF;
   END IF;
 
   RETURN NEW;
@@ -552,6 +819,6 @@ $$;
 
 DROP TRIGGER IF EXISTS trg_distillation_checkpoint_guard ON opc.distillation_checkpoint;
 CREATE TRIGGER trg_distillation_checkpoint_guard
-  BEFORE UPDATE OR DELETE ON opc.distillation_checkpoint
+  BEFORE INSERT OR UPDATE OR DELETE ON opc.distillation_checkpoint
   FOR EACH ROW
   EXECUTE FUNCTION opc.guard_distillation_checkpoint_mutation();
