@@ -1,4 +1,8 @@
 import type {
+  StagingCiVerificationPort,
+  StagingPatchSandboxPort,
+} from '@opc/evolution';
+import type {
   EmbeddingProviderPort,
   LocalArtifactStore,
   ManagedMcpGateway,
@@ -25,6 +29,8 @@ export interface CreateOpcServerDeps {
   readonly sandboxRunner?: SandboxRunnerPort;
   readonly codingRuntime?: SandboxedCodingRuntimeAdapter;
   readonly artifactStore?: LocalArtifactStore;
+  readonly stagingPatchRunner?: StagingPatchSandboxPort;
+  readonly stagingCiVerifier?: StagingCiVerificationPort;
 }
 
 const OPC_ERROR_HTTP_STATUS: Readonly<Record<OpcErrorCode, number>> = {
@@ -111,6 +117,12 @@ export function createOpcServer(deps: CreateOpcServerDeps): FastifyInstance {
     ...(deps.sandboxRunner !== undefined ? { sandboxRunner: deps.sandboxRunner } : {}),
     ...(deps.codingRuntime !== undefined ? { codingRuntime: deps.codingRuntime } : {}),
     ...(deps.artifactStore !== undefined ? { artifactStore: deps.artifactStore } : {}),
+    ...(deps.stagingPatchRunner !== undefined
+      ? { stagingPatchRunner: deps.stagingPatchRunner }
+      : {}),
+    ...(deps.stagingCiVerifier !== undefined
+      ? { stagingCiVerifier: deps.stagingCiVerifier }
+      : {}),
   });
 
   return app;

@@ -201,7 +201,7 @@ export function ResourceOptimizationTab(props: ResourceOptimizationTabProps) {
     onRevokeTrainingSource,
   } = props;
 
-  const [policyReason, setPolicyReason] = useState<string>('Operator action via Founder Console v1.2');
+  const [policyReason, setPolicyReason] = useState<string>('Operator action via Founder Console v1.3');
   const [leaseUnknownReason, setLeaseUnknownReason] = useState<string>(
     'Telemetry link disconnected; hold capacity pending evidence',
   );

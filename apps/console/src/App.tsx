@@ -109,15 +109,22 @@ import {
   fetchContinuityDrills,
   fetchContinuityPlans,
   fetchDegradationState,
+  fetchDiagnosisFindings,
   fetchDistillationCheckpoints,
   fetchDistillationJobs,
   fetchOperationWindows,
+  fetchReleaseDecisions,
   fetchRetrospectives,
+  fetchRollbackLogs,
   fetchSloSnapshots,
   fetchSpeculativeRuns,
+  fetchSystemChangeProposals,
   fetchTechDebtItems,
   fetchTrainingDatasets,
   fetchWeightPolicies,
+  fetchBuildAttestations,
+  fetchCanaryRollouts,
+  fetchCanaryTelemetry,
   freezeOrRollbackWeightPolicyApi,
   markComputeLeaseUnknownApi,
   recordRetrospectiveApi,
@@ -126,6 +133,8 @@ import {
   registerTechDebtItemApi,
   releaseComputeLeaseApi,
   revokeTrainingSourceApi,
+  runSelfDiagnosisScanApi,
+  executeManualSystemRollbackApi,
   transitionDegradationTierApi,
   transitionOperationWindowApi,
   transitionTechDebtItemApi,
@@ -139,7 +148,10 @@ import {
   type AssetRetirementRecordDto,
   type AttentionInboxDto,
   type BackupSnapshotDto,
+  type BuildAttestationDto,
   type CalibrationSnapshotDto,
+  type CanaryRolloutStateDto,
+  type CanaryTelemetryObservationDto,
   type CapabilityListEntryDto,
   type ChangeProposalDto,
   type CognitiveStrategyDto,
@@ -177,12 +189,17 @@ import {
   type RevenueFiveStateSummaryDto,
   type RevokeMemoryResponseDto,
   type RevokeTrainingSourceResultDto,
+  type RollbackExecutionLogDto,
   type RoutingWeightPolicyDto,
+  type RunSelfDiagnosisScanResultDto,
   type ScanProactiveUtcSlotResultDto,
+  type SelfDiagnosisFindingDto,
   type ServiceContractDto,
   type SloSnapshotDto,
   type SpeculativeExecutionRunDto,
   type SupportCaseDto,
+  type SystemChangeProposalDto,
+  type SystemReleaseDecisionDto,
   type TechDebtItemDto,
   type TrainingDatasetDto,
 } from './api';
@@ -197,6 +214,7 @@ import { ProactiveAttentionTab } from './components/ProactiveAttentionTab';
 import { ReplayDrTab } from './components/ReplayDrTab';
 import { ResourceOptimizationTab } from './components/ResourceOptimizationTab';
 import { RoutesHandoffsTab } from './components/RoutesHandoffsTab';
+import { SelfRdTab } from './components/SelfRdTab';
 
 const TOKEN_STORAGE_KEY = 'opc_founder_token';
 
@@ -213,7 +231,8 @@ type ConsoleTabId =
   | 'proactive'
   | 'reliability'
   | 'maturity'
-  | 'optimize';
+  | 'optimize'
+  | 'self-rd';
 
 const CONSOLE_TABS: readonly { readonly id: ConsoleTabId; readonly label: string }[] = [
   { id: 'overview', label: 'Control Overview' },
@@ -228,6 +247,7 @@ const CONSOLE_TABS: readonly { readonly id: ConsoleTabId; readonly label: string
   { id: 'reliability', label: 'Replay & DR Reliability' },
   { id: 'maturity', label: 'Maturity & Continuity' },
   { id: 'optimize', label: 'Resource Optimization' },
+  { id: 'self-rd', label: 'Self-R&D & Canary' },
 ];
 
 function isAbortException(err: unknown): boolean {
@@ -341,6 +361,23 @@ export function App() {
   >([]);
   const [lastDistillRevocation, setLastDistillRevocation] =
     useState<RevokeTrainingSourceResultDto | null>(null);
+
+  // Phase 7 M7 state projections
+  const [diagnosisFindings, setDiagnosisFindings] = useState<
+    readonly SelfDiagnosisFindingDto[]
+  >([]);
+  const [lastDiagnosisScan, setLastDiagnosisScan] =
+    useState<RunSelfDiagnosisScanResultDto | null>(null);
+  const [systemProposals, setSystemProposals] = useState<readonly SystemChangeProposalDto[]>([]);
+  const [buildAttestations, setBuildAttestations] = useState<readonly BuildAttestationDto[]>([]);
+  const [releaseDecisions, setReleaseDecisions] = useState<readonly SystemReleaseDecisionDto[]>(
+    [],
+  );
+  const [canaryRollouts, setCanaryRollouts] = useState<readonly CanaryRolloutStateDto[]>([]);
+  const [canaryTelemetry, setCanaryTelemetry] = useState<
+    readonly CanaryTelemetryObservationDto[]
+  >([]);
+  const [rollbackLogs, setRollbackLogs] = useState<readonly RollbackExecutionLogDto[]>([]);
 
   const [errorBanner, setErrorBanner] = useState<{
     code: string;
@@ -460,6 +497,14 @@ export function App() {
     setDistillationJobs([]);
     setDistillationCheckpoints([]);
     setLastDistillRevocation(null);
+    setDiagnosisFindings([]);
+    setLastDiagnosisScan(null);
+    setSystemProposals([]);
+    setBuildAttestations([]);
+    setReleaseDecisions([]);
+    setCanaryRollouts([]);
+    setCanaryTelemetry([]);
+    setRollbackLogs([]);
     setRearmApprovalRef('');
     setRearmInventoryRef('');
     setStopReason('operator_emergency_stop');
@@ -540,6 +585,13 @@ export function App() {
           datasetList,
           distillJobList,
           checkpointList,
+          findingList,
+          sysProposalList,
+          attestationList,
+          releaseDecisionList,
+          rolloutList,
+          canaryTelList,
+          rollbackLogList,
         ] = await Promise.all([
           fetchOverview(tokenToUse, controller.signal),
           fetchPendingApprovals(tokenToUse, controller.signal),
@@ -584,6 +636,13 @@ export function App() {
           fetchTrainingDatasets(tokenToUse, controller.signal),
           fetchDistillationJobs(tokenToUse, controller.signal),
           fetchDistillationCheckpoints(tokenToUse, controller.signal),
+          fetchDiagnosisFindings(tokenToUse, controller.signal),
+          fetchSystemChangeProposals(tokenToUse, controller.signal),
+          fetchBuildAttestations(tokenToUse, controller.signal),
+          fetchReleaseDecisions(tokenToUse, controller.signal),
+          fetchCanaryRollouts(tokenToUse, controller.signal),
+          fetchCanaryTelemetry(tokenToUse, controller.signal),
+          fetchRollbackLogs(tokenToUse, controller.signal),
         ]);
         if (
           reqId !== requestSeqRef.current ||
@@ -684,6 +743,13 @@ export function App() {
         setTrainingDatasets(datasetList);
         setDistillationJobs(distillJobList);
         setDistillationCheckpoints(checkpointList);
+        setDiagnosisFindings(findingList);
+        setSystemProposals(sysProposalList);
+        setBuildAttestations(attestationList);
+        setReleaseDecisions(releaseDecisionList);
+        setCanaryRollouts(rolloutList);
+        setCanaryTelemetry(canaryTelList);
+        setRollbackLogs(rollbackLogList);
         if (selectedExperimentIdRef.current === currentSelectedExpId) {
           if (targetExp !== undefined) {
             selectedExperimentIdRef.current = targetExp.experimentId;
@@ -1319,7 +1385,7 @@ export function App() {
         tokenForRequest,
         item.approvalId,
         item.paramsHash,
-        'Approved via Founder Console v1.2',
+        'Approved via Founder Console v1.3',
       );
     });
   };
@@ -1415,10 +1481,11 @@ export function App() {
       <header className="panel auth-bar">
         <div className="brand-group">
           <div>
-            <div className="brand-title">OPC OS — Founder Console v1.2</div>
+            <div className="brand-title">OPC OS — Founder Console v1.3</div>
             <div className="brand-sub">
               Deterministic Kernel, Org LCA, Memory/RAG, Evolution Lab, Business/Revenue,
-              Proactive/Attention, DR, Maturity/Continuity &amp; Resource Optimization v1.2
+              Proactive/Attention, DR, Maturity/Continuity, Resource Optimization &amp; Controlled
+              Self-R&amp;D v1.3
             </div>
           </div>
           <span className={`pill ${statusPillClass}`}>{connectionStatus}</span>
@@ -1500,8 +1567,9 @@ export function App() {
             &amp; Hybrid RAG, Capabilities &amp; Skills, Autonomous R&amp;D &amp; A/B/C Lab,
             Business &amp; Five-State Revenue, Bounded Proactive Missions &amp; Attention Inbox,
             Offline Replay &amp; recovery_epoch DR Drills, Maturity &amp; Continuity (SLO Windows,
-            Tech Debt Retirement &amp; 5-Tier Degradation), and Resource Optimization (Routing
-            Calibration, Heterogeneous Compute &amp; Model Distillation).
+            Tech Debt Retirement &amp; 5-Tier Degradation), Resource Optimization (Routing
+            Calibration, Heterogeneous Compute &amp; Model Distillation), and Self-R&amp;D &amp;
+            Canary (Self-Diagnosis, Isolated Staging/CI Attestations &amp; XI-15 Rollback Guard).
           </p>
         </section>
       ) : (
@@ -2216,7 +2284,7 @@ export function App() {
                     token,
                     id,
                     expectedStateVersion,
-                    'Revoked via Founder Console v1.2',
+                    'Revoked via Founder Console v1.3',
                   );
                 })
               }
@@ -2232,7 +2300,7 @@ export function App() {
                     agentPrincipalId,
                     targetLifecycle,
                     unknownDependencies,
-                    'Lifecycle action via Founder Console v1.2',
+                    'Lifecycle action via Founder Console v1.3',
                   );
                   if (activeTokenRef.current === token) {
                     retirementAbortRef.current?.abort();
@@ -2283,7 +2351,7 @@ export function App() {
                     token,
                     memId,
                     verdict,
-                    'Verified via Founder Console v1.2',
+                    'Verified via Founder Console v1.3',
                   );
                 })
               }
@@ -2299,7 +2367,7 @@ export function App() {
                     conflictId,
                     winningMemoryId,
                     true,
-                    'Resolved via Founder Console v1.2',
+                    'Resolved via Founder Console v1.3',
                   );
                 })
               }
@@ -2328,7 +2396,7 @@ export function App() {
                     capId,
                     capVersionId,
                     targetStatus,
-                    `Published ${targetStatus} via Founder Console v1.2`,
+                    `Published ${targetStatus} via Founder Console v1.3`,
                   );
                 })
               }
@@ -2639,6 +2707,34 @@ export function App() {
                   if (activeTokenRef.current === token) {
                     setLastDistillRevocation(res);
                   }
+                })
+              }
+            />
+          )}
+
+          {activeTab === 'self-rd' && (
+            <SelfRdTab
+              findings={diagnosisFindings}
+              lastDiagnosisScan={lastDiagnosisScan}
+              proposals={systemProposals}
+              attestations={buildAttestations}
+              decisions={releaseDecisions}
+              rollouts={canaryRollouts}
+              telemetry={canaryTelemetry}
+              rollbackLogs={rollbackLogs}
+              busyAction={busyAction}
+              onValidationError={reportValidationError}
+              onRunSelfDiagnosisScan={async (input) =>
+                await runMutation(async (token) => {
+                  const res = await runSelfDiagnosisScanApi(token, input);
+                  if (activeTokenRef.current === token) {
+                    setLastDiagnosisScan(res);
+                  }
+                })
+              }
+              onExecuteManualRollback={async (rolloutId, input) =>
+                await runMutation(async (token) => {
+                  await executeManualSystemRollbackApi(token, rolloutId, input);
                 })
               }
             />

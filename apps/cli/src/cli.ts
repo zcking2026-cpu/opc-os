@@ -4,6 +4,8 @@ import {
   ASSET_RETIREMENT_DECISIONS,
   ATTENTION_ITEM_STATUSES,
   CALIBRATION_ACTIONS,
+  CANARY_GUARD_ACTIONS,
+  CANARY_ROLLOUT_STATUSES,
   CAPABILITY_KINDS,
   CHANGE_PROPOSAL_STATUSES,
   COGNITIVE_STRATEGY_STATUSES,
@@ -16,16 +18,21 @@ import {
   CONTINUITY_DRILL_KINDS,
   CONTINUITY_FAILURE_CAUSES,
   DEGRADATION_TIERS,
+  DIAGNOSIS_SEVERITIES,
+  DIAGNOSIS_SIGNAL_SOURCES,
   DISTILLATION_CHECKPOINT_STATUSES,
   DISTILLATION_JOB_STATUSES,
   EPISTEMIC_TYPES,
+  EVALUATION_VERDICTS,
   EXPERIMENT_STATUSES,
   MEMORY_KINDS,
   MEMORY_STATUSES,
   OPERATION_WINDOW_STATUSES,
   PRODUCT_STATUSES,
   PROJECT_STATUSES,
+  RELEASE_DECISION_KINDS,
   REPLAY_MODES,
+  SYSTEM_PROPOSAL_STATUSES,
   TECH_DEBT_STATUSES,
   TRAINING_DATASET_SPLITS,
   TRAINING_DATASET_STATUSES,
@@ -34,6 +41,8 @@ import {
   type AssetRetirementDecision,
   type AttentionItemStatus,
   type CalibrationAction,
+  type CanaryGuardAction,
+  type CanaryRolloutStatus,
   type CapabilityKind,
   type ChangeProposalStatus,
   type CognitiveStrategyStatus,
@@ -46,16 +55,21 @@ import {
   type ContinuityDrillKind,
   type ContinuityFailureCause,
   type DegradationTier,
+  type DiagnosisSeverity,
+  type DiagnosisSignalSource,
   type DistillationCheckpointStatus,
   type DistillationJobStatus,
   type EpistemicType,
+  type EvaluationVerdict,
   type ExperimentStatus,
   type MemoryKind,
   type MemoryStatus,
   type OperationWindowStatus,
   type ProductStatus,
   type ProjectStatus,
+  type ReleaseDecisionKind,
   type ReplayMode,
+  type SystemProposalStatus,
   type TechDebtStatus,
   type TrainingDatasetSplit,
   type TrainingDatasetStatus,
@@ -64,19 +78,27 @@ import {
 import {
   WEIGHT_POLICY_OPERATIONS,
   evaluateExperimentReport,
+  executeManualSystemRollback,
   freezeOrRollbackWeightPolicy,
+  listBuildAttestations,
   listCalibrationSnapshots,
+  listCanaryRollouts,
+  listCanaryTelemetry,
   listCapabilities,
   listChangeProposals,
   listCognitiveStrategies,
   listComputeLeases,
   listComputeNodes,
   listComputePools,
+  listDiagnosisFindings,
   listDistillationCheckpoints,
   listDistillationJobs,
   listExperiments,
   listMemories,
+  listReleaseDecisions,
+  listRollbackLogs,
   listSpeculativeRuns,
+  listSystemChangeProposals,
   listTrainingDatasets,
   listWeightPolicies,
   markComputeLeaseUnknown,
@@ -87,6 +109,7 @@ import {
   releaseComputeLease,
   revokeMemoryOrSource,
   revokeTrainingSourceAndQuarantine,
+  runSelfDiagnosisScan,
   type WeightPolicyOperation,
 } from '@opc/evolution';
 import {
@@ -155,12 +178,14 @@ import {
 import {
   OpcError,
   backupSnapshotId,
+  canaryRolloutId,
   capabilityId,
   companyId,
   computeLeaseId,
   computePoolId,
   continuityPlanId,
   customerRefId,
+  diagnosisFindingId,
   distillationJobId,
   experimentId,
   memoryId,
@@ -174,6 +199,7 @@ import {
   serviceContractId,
   sloSnapshotId,
   stepId,
+  systemChangeProposalId,
   taskId,
   techDebtId,
   trainingDatasetId,
@@ -270,6 +296,15 @@ const HELP_TEXT = [
   '  opc distill jobs list --token <bearer> [--server-url <url>] [--dataset-id <uuid>] [--status <status>] [--limit <n>] [--json]',
   '  opc distill checkpoints list --token <bearer> [--server-url <url>] [--job-id <uuid>] [--dataset-id <uuid>] [--status <status>] [--limit <n>] [--json]',
   '  opc distill revoke --token <bearer> [--server-url <url>] --source-ref <ref> --reason <text> [--max-lineage-nodes <n>] [--idempotency-key <key>] [--json]',
+  '  opc self-rd diagnose --token <bearer> [--server-url <url>] [--lookback-hours <int>] [--slo-threshold-bps <int>] [--min-repetition <int>] [--cost-threshold-micro-usd <int>] [--idempotency-key <key>] [--json]',
+  '  opc self-rd findings list --token <bearer> [--server-url <url>] [--source <source>] [--severity <severity>] [--limit <n>] [--json]',
+  '  opc self-rd proposals list --token <bearer> [--server-url <url>] [--finding-id <uuid>] [--status <status>] [--mutex-group <group>] [--limit <n>] [--json]',
+  '  opc self-rd attestations list --token <bearer> [--server-url <url>] [--proposal-id <uuid>] [--verdict <PASS|FAIL|UNKNOWN>] [--limit <n>] [--json]',
+  '  opc self-rd decisions list --token <bearer> [--server-url <url>] [--proposal-id <uuid>] [--decision <REJECT|CANARY|PROMOTE|REVOKE>] [--limit <n>] [--json]',
+  '  opc self-rd rollouts list --token <bearer> [--server-url <url>] [--proposal-id <uuid>] [--status <status>] [--mutex-group <group>] [--limit <n>] [--json]',
+  '  opc self-rd telemetry list --token <bearer> [--server-url <url>] [--rollout-id <uuid>] [--action <action>] [--limit <n>] [--json]',
+  '  opc self-rd rollbacks list --token <bearer> [--server-url <url>] [--proposal-id <uuid>] [--rollout-id <uuid>] [--limit <n>] [--json]',
+  '  opc self-rd rollback [<rolloutId>] [--rollout-id <uuid>] --token <bearer> [--server-url <url>] --reason <text> [--reconcile-refs <a,b>] [--mark-irreversible-reconciled] [--idempotency-key <key>] [--json]',
   '',
 ].join('\n');
 
@@ -391,6 +426,30 @@ function optionalNonNegativeIntFlag(
     return undefined;
   }
   return requireNonNegativeIntFlag(flags, name);
+}
+
+function optionalSignedIntFlag(
+  flags: ReadonlyMap<string, string>,
+  name: string,
+): number | undefined {
+  if (!flags.has(name)) {
+    return undefined;
+  }
+  const raw = requireStringFlag(flags, name);
+  if (!/^-?\d+$/.test(raw)) {
+    throw new OpcError('VALIDATION_ERROR', `Flag --${name} must be an integer`, {
+      flag: name,
+      value: raw,
+    });
+  }
+  const num = Number(raw);
+  if (!Number.isSafeInteger(num)) {
+    throw new OpcError('VALIDATION_ERROR', `Flag --${name} is out of safe integer range`, {
+      flag: name,
+      value: raw,
+    });
+  }
+  return num;
 }
 
 function optionalPositiveIntFlag(
@@ -2565,6 +2624,462 @@ async function handleDistillCli(
   );
 }
 
+async function handleSelfRdCli(
+  argv: readonly string[],
+  deps: CliDeps,
+  bus: CommandBus,
+): Promise<CliResult> {
+  const group = argv[1];
+  const action = argv[2];
+
+  if (group === 'diagnose') {
+    const flags = parseFlags(
+      argv.slice(2),
+      new Set([
+        'token',
+        'server-url',
+        'lookback-hours',
+        'slo-threshold-bps',
+        'min-repetition',
+        'cost-threshold-micro-usd',
+        'idempotency-key',
+        'json',
+      ]),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const lookbackHours = optionalPositiveIntFlag(flags, 'lookback-hours');
+    if (lookbackHours !== undefined && lookbackHours > 8760) {
+      throw new OpcError('VALIDATION_ERROR', 'Flag --lookback-hours must be between 1 and 8760', {
+        flag: 'lookback-hours',
+        value: lookbackHours,
+      });
+    }
+    const sloErrorBudgetThresholdBps = optionalSignedIntFlag(flags, 'slo-threshold-bps');
+    if (
+      sloErrorBudgetThresholdBps !== undefined &&
+      (sloErrorBudgetThresholdBps < -10_000 || sloErrorBudgetThresholdBps > 10_000)
+    ) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'Flag --slo-threshold-bps must be between -10000 and 10000',
+        { flag: 'slo-threshold-bps', value: sloErrorBudgetThresholdBps },
+      );
+    }
+    const minRepetitionCount = optionalPositiveIntFlag(flags, 'min-repetition');
+    const costAnomalyThresholdMicroUsd = optionalSignedInt64MicroUsdFlag(
+      flags,
+      'cost-threshold-micro-usd',
+    );
+    const idempotencyKey = optionalStringFlag(flags, 'idempotency-key') ?? randomUUID();
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      return okCliResult(
+        await callServerApi(serverUrl, token, 'POST', '/api/self-rd/diagnose', {
+          ...(lookbackHours !== undefined ? { lookbackHours } : {}),
+          ...(sloErrorBudgetThresholdBps !== undefined ? { sloErrorBudgetThresholdBps } : {}),
+          ...(minRepetitionCount !== undefined ? { minRepetitionCount } : {}),
+          ...(costAnomalyThresholdMicroUsd !== undefined
+            ? { costAnomalyThresholdMicroUsd: costAnomalyThresholdMicroUsd.toString() }
+            : {}),
+          idempotencyKey,
+        }),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await runSelfDiagnosisScan(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      idempotencyKey,
+      ...(lookbackHours !== undefined ? { lookbackHours } : {}),
+      ...(sloErrorBudgetThresholdBps !== undefined ? { sloErrorBudgetThresholdBps } : {}),
+      ...(minRepetitionCount !== undefined ? { minRepetitionCount } : {}),
+      ...(costAnomalyThresholdMicroUsd !== undefined
+        ? { costAnomalyThresholdMicroUsd: nonNegativeMicroUsd(costAnomalyThresholdMicroUsd) }
+        : {}),
+    });
+    return okCliResult(execResult.result);
+  }
+
+  if (group === 'findings' && action === 'list') {
+    const flags = parseFlags(
+      argv.slice(3),
+      new Set(['token', 'server-url', 'source', 'severity', 'limit', 'json']),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const rawSource = optionalStringFlag(flags, 'source');
+    const signalSource =
+      rawSource !== undefined
+        ? assertCliEnum<DiagnosisSignalSource>(rawSource, DIAGNOSIS_SIGNAL_SOURCES, 'source')
+        : undefined;
+    const rawSeverity = optionalStringFlag(flags, 'severity');
+    const severity =
+      rawSeverity !== undefined
+        ? assertCliEnum<DiagnosisSeverity>(rawSeverity, DIAGNOSIS_SEVERITIES, 'severity')
+        : undefined;
+    const limit = optionalPositiveIntFlag(flags, 'limit');
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      const params = new URLSearchParams();
+      if (signalSource !== undefined) params.set('signalSource', signalSource);
+      if (severity !== undefined) params.set('severity', severity);
+      if (limit !== undefined) params.set('limit', String(limit));
+      return okCliResult(
+        await callServerApi(
+          serverUrl,
+          token,
+          'GET',
+          `/api/self-rd/findings${buildQuerySuffix(params)}`,
+        ),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await listDiagnosisFindings(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      ...(signalSource !== undefined ? { signalSource } : {}),
+      ...(severity !== undefined ? { severity } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+    return okCliResult({ findings: execResult.result });
+  }
+
+  if (group === 'proposals' && action === 'list') {
+    const flags = parseFlags(
+      argv.slice(3),
+      new Set(['token', 'server-url', 'finding-id', 'status', 'mutex-group', 'limit', 'json']),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const rawFindingId = optionalStringFlag(flags, 'finding-id');
+    if (rawFindingId !== undefined) assertUuidValue(rawFindingId, 'finding-id');
+    const rawStatus = optionalStringFlag(flags, 'status');
+    const status =
+      rawStatus !== undefined
+        ? assertCliEnum<SystemProposalStatus>(rawStatus, SYSTEM_PROPOSAL_STATUSES, 'status')
+        : undefined;
+    const mutexGroup = optionalStringFlag(flags, 'mutex-group');
+    const limit = optionalPositiveIntFlag(flags, 'limit');
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      const params = new URLSearchParams();
+      if (rawFindingId !== undefined) params.set('findingId', rawFindingId);
+      if (status !== undefined) params.set('status', status);
+      if (mutexGroup !== undefined) params.set('mutexGroup', mutexGroup);
+      if (limit !== undefined) params.set('limit', String(limit));
+      return okCliResult(
+        await callServerApi(
+          serverUrl,
+          token,
+          'GET',
+          `/api/self-rd/proposals${buildQuerySuffix(params)}`,
+        ),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await listSystemChangeProposals(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      ...(rawFindingId !== undefined ? { findingId: diagnosisFindingId(rawFindingId) } : {}),
+      ...(status !== undefined ? { status } : {}),
+      ...(mutexGroup !== undefined ? { mutexGroup } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+    return okCliResult({ proposals: execResult.result });
+  }
+
+  if (group === 'attestations' && action === 'list') {
+    const flags = parseFlags(
+      argv.slice(3),
+      new Set(['token', 'server-url', 'proposal-id', 'verdict', 'limit', 'json']),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const rawProposalId = optionalStringFlag(flags, 'proposal-id');
+    if (rawProposalId !== undefined) assertUuidValue(rawProposalId, 'proposal-id');
+    const rawVerdict = optionalStringFlag(flags, 'verdict');
+    const verdict =
+      rawVerdict !== undefined
+        ? assertCliEnum<EvaluationVerdict>(rawVerdict, EVALUATION_VERDICTS, 'verdict')
+        : undefined;
+    const limit = optionalPositiveIntFlag(flags, 'limit');
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      const params = new URLSearchParams();
+      if (rawProposalId !== undefined) params.set('proposalId', rawProposalId);
+      if (verdict !== undefined) params.set('verdict', verdict);
+      if (limit !== undefined) params.set('limit', String(limit));
+      return okCliResult(
+        await callServerApi(
+          serverUrl,
+          token,
+          'GET',
+          `/api/self-rd/attestations${buildQuerySuffix(params)}`,
+        ),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await listBuildAttestations(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      ...(rawProposalId !== undefined
+        ? { proposalId: systemChangeProposalId(rawProposalId) }
+        : {}),
+      ...(verdict !== undefined ? { verdict } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+    return okCliResult({ attestations: execResult.result });
+  }
+
+  if (group === 'decisions' && action === 'list') {
+    const flags = parseFlags(
+      argv.slice(3),
+      new Set(['token', 'server-url', 'proposal-id', 'decision', 'limit', 'json']),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const rawProposalId = optionalStringFlag(flags, 'proposal-id');
+    if (rawProposalId !== undefined) assertUuidValue(rawProposalId, 'proposal-id');
+    const rawDecision = optionalStringFlag(flags, 'decision');
+    const decision =
+      rawDecision !== undefined
+        ? assertCliEnum<ReleaseDecisionKind>(rawDecision, RELEASE_DECISION_KINDS, 'decision')
+        : undefined;
+    const limit = optionalPositiveIntFlag(flags, 'limit');
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      const params = new URLSearchParams();
+      if (rawProposalId !== undefined) params.set('proposalId', rawProposalId);
+      if (decision !== undefined) params.set('decision', decision);
+      if (limit !== undefined) params.set('limit', String(limit));
+      return okCliResult(
+        await callServerApi(
+          serverUrl,
+          token,
+          'GET',
+          `/api/self-rd/decisions${buildQuerySuffix(params)}`,
+        ),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await listReleaseDecisions(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      ...(rawProposalId !== undefined
+        ? { proposalId: systemChangeProposalId(rawProposalId) }
+        : {}),
+      ...(decision !== undefined ? { decision } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+    return okCliResult({ decisions: execResult.result });
+  }
+
+  if (group === 'rollouts' && action === 'list') {
+    const flags = parseFlags(
+      argv.slice(3),
+      new Set(['token', 'server-url', 'proposal-id', 'status', 'mutex-group', 'limit', 'json']),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const rawProposalId = optionalStringFlag(flags, 'proposal-id');
+    if (rawProposalId !== undefined) assertUuidValue(rawProposalId, 'proposal-id');
+    const rawStatus = optionalStringFlag(flags, 'status');
+    const status =
+      rawStatus !== undefined
+        ? assertCliEnum<CanaryRolloutStatus>(rawStatus, CANARY_ROLLOUT_STATUSES, 'status')
+        : undefined;
+    const mutexGroup = optionalStringFlag(flags, 'mutex-group');
+    const limit = optionalPositiveIntFlag(flags, 'limit');
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      const params = new URLSearchParams();
+      if (rawProposalId !== undefined) params.set('proposalId', rawProposalId);
+      if (status !== undefined) params.set('status', status);
+      if (mutexGroup !== undefined) params.set('mutexGroup', mutexGroup);
+      if (limit !== undefined) params.set('limit', String(limit));
+      return okCliResult(
+        await callServerApi(
+          serverUrl,
+          token,
+          'GET',
+          `/api/self-rd/rollouts${buildQuerySuffix(params)}`,
+        ),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await listCanaryRollouts(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      ...(rawProposalId !== undefined
+        ? { proposalId: systemChangeProposalId(rawProposalId) }
+        : {}),
+      ...(status !== undefined ? { status } : {}),
+      ...(mutexGroup !== undefined ? { mutexGroup } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+    return okCliResult({ rollouts: execResult.result });
+  }
+
+  if (group === 'telemetry' && action === 'list') {
+    const flags = parseFlags(
+      argv.slice(3),
+      new Set(['token', 'server-url', 'rollout-id', 'action', 'limit', 'json']),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const rawRolloutId = optionalStringFlag(flags, 'rollout-id');
+    if (rawRolloutId !== undefined) assertUuidValue(rawRolloutId, 'rollout-id');
+    const rawAction = optionalStringFlag(flags, 'action');
+    const actionTaken =
+      rawAction !== undefined
+        ? assertCliEnum<CanaryGuardAction>(rawAction, CANARY_GUARD_ACTIONS, 'action')
+        : undefined;
+    const limit = optionalPositiveIntFlag(flags, 'limit');
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      const params = new URLSearchParams();
+      if (rawRolloutId !== undefined) params.set('rolloutId', rawRolloutId);
+      if (actionTaken !== undefined) params.set('actionTaken', actionTaken);
+      if (limit !== undefined) params.set('limit', String(limit));
+      return okCliResult(
+        await callServerApi(
+          serverUrl,
+          token,
+          'GET',
+          `/api/self-rd/telemetry${buildQuerySuffix(params)}`,
+        ),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await listCanaryTelemetry(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      ...(rawRolloutId !== undefined ? { rolloutId: canaryRolloutId(rawRolloutId) } : {}),
+      ...(actionTaken !== undefined ? { actionTaken } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+    return okCliResult({ observations: execResult.result });
+  }
+
+  if (group === 'rollbacks' && action === 'list') {
+    const flags = parseFlags(
+      argv.slice(3),
+      new Set(['token', 'server-url', 'proposal-id', 'rollout-id', 'limit', 'json']),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const rawProposalId = optionalStringFlag(flags, 'proposal-id');
+    if (rawProposalId !== undefined) assertUuidValue(rawProposalId, 'proposal-id');
+    const rawRolloutId = optionalStringFlag(flags, 'rollout-id');
+    if (rawRolloutId !== undefined) assertUuidValue(rawRolloutId, 'rollout-id');
+    const limit = optionalPositiveIntFlag(flags, 'limit');
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      const params = new URLSearchParams();
+      if (rawProposalId !== undefined) params.set('proposalId', rawProposalId);
+      if (rawRolloutId !== undefined) params.set('rolloutId', rawRolloutId);
+      if (limit !== undefined) params.set('limit', String(limit));
+      return okCliResult(
+        await callServerApi(
+          serverUrl,
+          token,
+          'GET',
+          `/api/self-rd/rollbacks${buildQuerySuffix(params)}`,
+        ),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await listRollbackLogs(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      ...(rawProposalId !== undefined
+        ? { proposalId: systemChangeProposalId(rawProposalId) }
+        : {}),
+      ...(rawRolloutId !== undefined ? { rolloutId: canaryRolloutId(rawRolloutId) } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+    return okCliResult({ rollbacks: execResult.result });
+  }
+
+  if (group === 'rollback') {
+    const { id: rawRolloutId, flags } = extractPositionalUuidAndFlags(
+      argv.slice(2),
+      'rollout-id',
+      'Rollout ID',
+      new Set([
+        'token',
+        'server-url',
+        'rollout-id',
+        'reason',
+        'reconcile-refs',
+        'mark-irreversible-reconciled',
+        'idempotency-key',
+        'json',
+      ]),
+      new Set(['mark-irreversible-reconciled', 'json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const reason = requireStringFlag(flags, 'reason');
+    const reconcileRefs = optionalCsvListFlag(flags, 'reconcile-refs');
+    const markIrreversibleReconciled = optionalBooleanFlag(flags, 'mark-irreversible-reconciled');
+    const idempotencyKey = optionalStringFlag(flags, 'idempotency-key') ?? randomUUID();
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      return okCliResult(
+        await callServerApi(
+          serverUrl,
+          token,
+          'POST',
+          `/api/self-rd/rollouts/${encodeURIComponent(rawRolloutId)}/rollback`,
+          {
+            reason,
+            ...(reconcileRefs !== undefined ? { reconcileRefs } : {}),
+            ...(markIrreversibleReconciled !== undefined
+              ? { markIrreversibleReconciled }
+              : {}),
+            idempotencyKey,
+          },
+        ),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await executeManualSystemRollback(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      idempotencyKey,
+      rolloutId: canaryRolloutId(rawRolloutId),
+      reason,
+      ...(reconcileRefs !== undefined ? { reconcileRefs } : {}),
+      ...(markIrreversibleReconciled !== undefined ? { markIrreversibleReconciled } : {}),
+    });
+    return okCliResult(execResult.result);
+  }
+
+  throw new OpcError(
+    'VALIDATION_ERROR',
+    `Unknown self-rd subcommand: ${String(group)} ${String(action ?? '')}`.trim(),
+  );
+}
+
 /**
  * Executes an `opc` CLI invocation deterministically without calling `process.exit()`.
  */
@@ -4264,6 +4779,10 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
 
     if (cmd === 'distill') {
       return await handleDistillCli(argv, deps, bus);
+    }
+
+    if (cmd === 'self-rd') {
+      return await handleSelfRdCli(argv, deps, bus);
     }
 
     throw new OpcError('VALIDATION_ERROR', `Unknown command: ${String(cmd)}`);
