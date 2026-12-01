@@ -62,6 +62,7 @@ import {
 } from './http-utils.js';
 import { registerMaturityRoutes } from './maturity-routes.js';
 import { registerOperationsRoutes } from './operations-routes.js';
+import { registerOptimizationRoutes } from './optimization-routes.js';
 import { registerOrgRoutes } from './org-routes.js';
 
 export type OverviewQuotaView = Omit<QuotaOverview, 'companyId'>;
@@ -1095,6 +1096,9 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
 
   // Phase 5 M5 Maturity & SLO Windows, Tech Debt / Controlled Retirement & Provider Continuity endpoints
   registerMaturityRoutes(app, { pool, bus });
+
+  // Phase 6 M6 Resource Optimization, Heterogeneous Compute & Distillation Research endpoints
+  registerOptimizationRoutes(app, { pool, bus });
 
   // Static SPA serving for built Founder Console bundle (when present)
   let realDistRoot: string | null = null;

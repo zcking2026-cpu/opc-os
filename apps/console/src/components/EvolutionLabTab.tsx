@@ -49,7 +49,7 @@ export interface EvolutionLabTabProps {
 
 export function EvolutionLabTab(props: EvolutionLabTabProps) {
   function defaultDecisionReason(decision: ChangeDecisionDtoType): string {
-    return `Governance ${decision} via Console v1.1`;
+    return `Governance ${decision} via Console v1.2`;
   }
 
   const {

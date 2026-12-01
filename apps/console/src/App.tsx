@@ -101,17 +101,31 @@ import {
   executeContinuityDrillApi,
   fetchAssetInventoryHealth,
   fetchAssetRetirements,
+  fetchCalibrationSnapshots,
+  fetchCognitiveStrategies,
+  fetchComputeLeases,
+  fetchComputeNodes,
+  fetchComputePools,
   fetchContinuityDrills,
   fetchContinuityPlans,
   fetchDegradationState,
+  fetchDistillationCheckpoints,
+  fetchDistillationJobs,
   fetchOperationWindows,
   fetchRetrospectives,
   fetchSloSnapshots,
+  fetchSpeculativeRuns,
   fetchTechDebtItems,
+  fetchTrainingDatasets,
+  fetchWeightPolicies,
+  freezeOrRollbackWeightPolicyApi,
+  markComputeLeaseUnknownApi,
   recordRetrospectiveApi,
   registerContinuityPlanApi,
   registerOperationWindowApi,
   registerTechDebtItemApi,
+  releaseComputeLeaseApi,
+  revokeTrainingSourceApi,
   transitionDegradationTierApi,
   transitionOperationWindowApi,
   transitionTechDebtItemApi,
@@ -125,13 +139,20 @@ import {
   type AssetRetirementRecordDto,
   type AttentionInboxDto,
   type BackupSnapshotDto,
+  type CalibrationSnapshotDto,
   type CapabilityListEntryDto,
   type ChangeProposalDto,
+  type CognitiveStrategyDto,
   type CommercialFactListEntryDto,
+  type ComputeLeaseDto,
+  type ComputeNodeDto,
+  type ComputePoolDto,
   type ContinuityDrillRecordDto,
   type ContinuityPlanDto,
   type CurrentDegradationStateDto,
   type CustomerCommitmentListEntryDto,
+  type DistillationCheckpointDto,
+  type DistillationJobDto,
   type ExperimentListEntryDto,
   type ExperimentReportDto,
   type GetExperimentResponseDto,
@@ -155,11 +176,15 @@ import {
   type RecoveryDrillDto,
   type RevenueFiveStateSummaryDto,
   type RevokeMemoryResponseDto,
+  type RevokeTrainingSourceResultDto,
+  type RoutingWeightPolicyDto,
   type ScanProactiveUtcSlotResultDto,
   type ServiceContractDto,
   type SloSnapshotDto,
+  type SpeculativeExecutionRunDto,
   type SupportCaseDto,
   type TechDebtItemDto,
+  type TrainingDatasetDto,
 } from './api';
 import { BusinessRevenueTab } from './components/BusinessRevenueTab';
 import { CapabilitiesTab } from './components/CapabilitiesTab';
@@ -170,6 +195,7 @@ import { MemoryRagTab } from './components/MemoryRagTab';
 import { OrgServicesTab } from './components/OrgServicesTab';
 import { ProactiveAttentionTab } from './components/ProactiveAttentionTab';
 import { ReplayDrTab } from './components/ReplayDrTab';
+import { ResourceOptimizationTab } from './components/ResourceOptimizationTab';
 import { RoutesHandoffsTab } from './components/RoutesHandoffsTab';
 
 const TOKEN_STORAGE_KEY = 'opc_founder_token';
@@ -186,7 +212,8 @@ type ConsoleTabId =
   | 'business'
   | 'proactive'
   | 'reliability'
-  | 'maturity';
+  | 'maturity'
+  | 'optimize';
 
 const CONSOLE_TABS: readonly { readonly id: ConsoleTabId; readonly label: string }[] = [
   { id: 'overview', label: 'Control Overview' },
@@ -200,6 +227,7 @@ const CONSOLE_TABS: readonly { readonly id: ConsoleTabId; readonly label: string
   { id: 'proactive', label: 'Proactive & Attention' },
   { id: 'reliability', label: 'Replay & DR Reliability' },
   { id: 'maturity', label: 'Maturity & Continuity' },
+  { id: 'optimize', label: 'Resource Optimization' },
 ];
 
 function isAbortException(err: unknown): boolean {
@@ -293,6 +321,26 @@ export function App() {
     [],
   );
   const [degradationState, setDegradationState] = useState<CurrentDegradationStateDto | null>(null);
+
+  // Phase 6 M6 state projections
+  const [weightPolicies, setWeightPolicies] = useState<readonly RoutingWeightPolicyDto[]>([]);
+  const [calibrationSnapshots, setCalibrationSnapshots] = useState<
+    readonly CalibrationSnapshotDto[]
+  >([]);
+  const [cognitiveStrategies, setCognitiveStrategies] = useState<
+    readonly CognitiveStrategyDto[]
+  >([]);
+  const [speculativeRuns, setSpeculativeRuns] = useState<readonly SpeculativeExecutionRunDto[]>([]);
+  const [computePools, setComputePools] = useState<readonly ComputePoolDto[]>([]);
+  const [computeNodes, setComputeNodes] = useState<readonly ComputeNodeDto[]>([]);
+  const [computeLeases, setComputeLeases] = useState<readonly ComputeLeaseDto[]>([]);
+  const [trainingDatasets, setTrainingDatasets] = useState<readonly TrainingDatasetDto[]>([]);
+  const [distillationJobs, setDistillationJobs] = useState<readonly DistillationJobDto[]>([]);
+  const [distillationCheckpoints, setDistillationCheckpoints] = useState<
+    readonly DistillationCheckpointDto[]
+  >([]);
+  const [lastDistillRevocation, setLastDistillRevocation] =
+    useState<RevokeTrainingSourceResultDto | null>(null);
 
   const [errorBanner, setErrorBanner] = useState<{
     code: string;
@@ -401,6 +449,17 @@ export function App() {
     setContinuityPlans([]);
     setContinuityDrills([]);
     setDegradationState(null);
+    setWeightPolicies([]);
+    setCalibrationSnapshots([]);
+    setCognitiveStrategies([]);
+    setSpeculativeRuns([]);
+    setComputePools([]);
+    setComputeNodes([]);
+    setComputeLeases([]);
+    setTrainingDatasets([]);
+    setDistillationJobs([]);
+    setDistillationCheckpoints([]);
+    setLastDistillRevocation(null);
     setRearmApprovalRef('');
     setRearmInventoryRef('');
     setStopReason('operator_emergency_stop');
@@ -471,6 +530,16 @@ export function App() {
           planList,
           contDrillList,
           degState,
+          policyList,
+          snapshotM6List,
+          strategyList,
+          speculativeList,
+          poolList,
+          nodeList,
+          leaseList,
+          datasetList,
+          distillJobList,
+          checkpointList,
         ] = await Promise.all([
           fetchOverview(tokenToUse, controller.signal),
           fetchPendingApprovals(tokenToUse, controller.signal),
@@ -505,6 +574,16 @@ export function App() {
           fetchContinuityPlans(tokenToUse, controller.signal),
           fetchContinuityDrills(tokenToUse, controller.signal),
           fetchDegradationState(tokenToUse, controller.signal),
+          fetchWeightPolicies(tokenToUse, controller.signal),
+          fetchCalibrationSnapshots(tokenToUse, controller.signal),
+          fetchCognitiveStrategies(tokenToUse, controller.signal),
+          fetchSpeculativeRuns(tokenToUse, controller.signal),
+          fetchComputePools(tokenToUse, controller.signal),
+          fetchComputeNodes(tokenToUse, controller.signal),
+          fetchComputeLeases(tokenToUse, controller.signal),
+          fetchTrainingDatasets(tokenToUse, controller.signal),
+          fetchDistillationJobs(tokenToUse, controller.signal),
+          fetchDistillationCheckpoints(tokenToUse, controller.signal),
         ]);
         if (
           reqId !== requestSeqRef.current ||
@@ -595,6 +674,16 @@ export function App() {
         setContinuityPlans(planList);
         setContinuityDrills(contDrillList);
         setDegradationState(degState);
+        setWeightPolicies(policyList);
+        setCalibrationSnapshots(snapshotM6List);
+        setCognitiveStrategies(strategyList);
+        setSpeculativeRuns(speculativeList);
+        setComputePools(poolList);
+        setComputeNodes(nodeList);
+        setComputeLeases(leaseList);
+        setTrainingDatasets(datasetList);
+        setDistillationJobs(distillJobList);
+        setDistillationCheckpoints(checkpointList);
         if (selectedExperimentIdRef.current === currentSelectedExpId) {
           if (targetExp !== undefined) {
             selectedExperimentIdRef.current = targetExp.experimentId;
@@ -1230,7 +1319,7 @@ export function App() {
         tokenForRequest,
         item.approvalId,
         item.paramsHash,
-        'Approved via Founder Console v1.1',
+        'Approved via Founder Console v1.2',
       );
     });
   };
@@ -1326,10 +1415,10 @@ export function App() {
       <header className="panel auth-bar">
         <div className="brand-group">
           <div>
-            <div className="brand-title">OPC OS — Founder Console v1.1</div>
+            <div className="brand-title">OPC OS — Founder Console v1.2</div>
             <div className="brand-sub">
               Deterministic Kernel, Org LCA, Memory/RAG, Evolution Lab, Business/Revenue,
-              Proactive/Attention, DR &amp; Maturity/Continuity v1.1
+              Proactive/Attention, DR, Maturity/Continuity &amp; Resource Optimization v1.2
             </div>
           </div>
           <span className={`pill ${statusPillClass}`}>{connectionStatus}</span>
@@ -1410,8 +1499,9 @@ export function App() {
             tree, service directory, cross-org LCA routes, mailbox/handoffs, HR manifests, Memory
             &amp; Hybrid RAG, Capabilities &amp; Skills, Autonomous R&amp;D &amp; A/B/C Lab,
             Business &amp; Five-State Revenue, Bounded Proactive Missions &amp; Attention Inbox,
-            Offline Replay &amp; recovery_epoch DR Drills, and Maturity &amp; Continuity (SLO Windows,
-            Tech Debt Retirement &amp; 5-Tier Degradation).
+            Offline Replay &amp; recovery_epoch DR Drills, Maturity &amp; Continuity (SLO Windows,
+            Tech Debt Retirement &amp; 5-Tier Degradation), and Resource Optimization (Routing
+            Calibration, Heterogeneous Compute &amp; Model Distillation).
           </p>
         </section>
       ) : (
@@ -2126,7 +2216,7 @@ export function App() {
                     token,
                     id,
                     expectedStateVersion,
-                    'Revoked via Founder Console v1.1',
+                    'Revoked via Founder Console v1.2',
                   );
                 })
               }
@@ -2142,7 +2232,7 @@ export function App() {
                     agentPrincipalId,
                     targetLifecycle,
                     unknownDependencies,
-                    'Lifecycle action via Founder Console v1.1',
+                    'Lifecycle action via Founder Console v1.2',
                   );
                   if (activeTokenRef.current === token) {
                     retirementAbortRef.current?.abort();
@@ -2193,7 +2283,7 @@ export function App() {
                     token,
                     memId,
                     verdict,
-                    'Verified via Founder Console v1.1',
+                    'Verified via Founder Console v1.2',
                   );
                 })
               }
@@ -2209,7 +2299,7 @@ export function App() {
                     conflictId,
                     winningMemoryId,
                     true,
-                    'Resolved via Founder Console v1.1',
+                    'Resolved via Founder Console v1.2',
                   );
                 })
               }
@@ -2238,7 +2328,7 @@ export function App() {
                     capId,
                     capVersionId,
                     targetStatus,
-                    `Published ${targetStatus} via Founder Console v1.1`,
+                    `Published ${targetStatus} via Founder Console v1.2`,
                   );
                 })
               }
@@ -2508,6 +2598,47 @@ export function App() {
               onExecuteContinuityDrill={async (id, input) =>
                 await runMutation(async (token) => {
                   await executeContinuityDrillApi(token, id, input);
+                })
+              }
+            />
+          )}
+
+          {activeTab === 'optimize' && (
+            <ResourceOptimizationTab
+              weightPolicies={weightPolicies}
+              calibrationSnapshots={calibrationSnapshots}
+              cognitiveStrategies={cognitiveStrategies}
+              speculativeRuns={speculativeRuns}
+              computePools={computePools}
+              computeNodes={computeNodes}
+              computeLeases={computeLeases}
+              trainingDatasets={trainingDatasets}
+              distillationJobs={distillationJobs}
+              distillationCheckpoints={distillationCheckpoints}
+              lastDistillRevocation={lastDistillRevocation}
+              busyAction={busyAction}
+              onValidationError={reportValidationError}
+              onFreezeOrRollbackPolicy={async (id, input) =>
+                await runMutation(async (token) => {
+                  await freezeOrRollbackWeightPolicyApi(token, id, input);
+                })
+              }
+              onMarkLeaseUnknown={async (leaseId, reason) =>
+                await runMutation(async (token) => {
+                  await markComputeLeaseUnknownApi(token, leaseId, { reason });
+                })
+              }
+              onReleaseLease={async (leaseId, input) =>
+                await runMutation(async (token) => {
+                  await releaseComputeLeaseApi(token, leaseId, input);
+                })
+              }
+              onRevokeTrainingSource={async (input) =>
+                await runMutation(async (token) => {
+                  const res = await revokeTrainingSourceApi(token, input);
+                  if (activeTokenRef.current === token) {
+                    setLastDistillRevocation(res);
+                  }
                 })
               }
             />

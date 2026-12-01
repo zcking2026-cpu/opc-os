@@ -36,7 +36,7 @@ export function CapabilitiesTab(props: CapabilitiesTabProps) {
   const [kindFilter, setKindFilter] = useState<'ALL' | CapabilityKindDto>('ALL');
   const [enabledOnly, setEnabledOnly] = useState<boolean>(false);
   const [selectedVersionByCap, setSelectedVersionByCap] = useState<Record<string, string>>({});
-  const [reasonInput, setReasonInput] = useState<string>('Operator governance action via Console v1.1');
+  const [reasonInput, setReasonInput] = useState<string>('Operator governance action via Console v1.2');
 
   const filteredCapabilities = useMemo(
     () =>
