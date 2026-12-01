@@ -1102,6 +1102,73 @@ describe('M6 Task 4: Heterogeneous Compute Pools, Node Fencing, Atomic GPU Lease
       expect(emergencyLease.result.admittedPool.slotsReserved).toBe(4);
       expect(emergencyLease.result.admittedPool.vramReservedMb).toBe(16_384);
 
+      // Mark normalLease UNKNOWN_DISCONNECTED: unrelated agent griefing blocked (FORBIDDEN + DENY audit)
+      const grieferAgent = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'p-rc-griefer-agent',
+        kind: 'agent',
+        name: 'Griefer Agent',
+        permissions: ['org.request.route'],
+      });
+      const deniesBeforeGrief = await countDeniedAudits(pool, seeded.companyId);
+      await expectOpcErrorCode(
+        markComputeLeaseUnknown(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: grieferAgent.result.principalId,
+          idempotencyKey: 'rc-grief-unknown',
+          leaseId: normalLease.result.lease.leaseId,
+          reason: 'grief_attempt',
+        }),
+        'FORBIDDEN',
+      );
+      expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBeforeGrief + 1);
+
+      // Cross-principal agent lease acquisition blocked (FORBIDDEN + DENY audit)
+      await expectOpcErrorCode(
+        acquireComputeLease(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: grieferAgent.result.principalId,
+          idempotencyKey: 'rc-cross-holder-agent',
+          poolId: localOnlyPool.result.poolId,
+          holderPrincipalId: agent.result.principalId,
+          requiredVramMb: 1_024,
+          requiredSlots: 1,
+          isEmergency: true,
+          requiredResidency: 'LOCAL_ONLY',
+          allowRemoteFallback: false,
+        }),
+        'FORBIDDEN',
+      );
+      expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBeforeGrief + 2);
+
+      // Non-ACTIVE lifecycle agent holder (CREATED / SUSPENDED) blocked (FORBIDDEN + DENY audit)
+      const createdLifecycleAgent = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'p-rc-created-agent',
+        kind: 'agent',
+        name: 'Unactivated Agent',
+        agentLifecycle: 'CREATED',
+        permissions: ['org.request.route'],
+      });
+      await expectOpcErrorCode(
+        acquireComputeLease(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'rc-non-active-agent-holder',
+          poolId: localOnlyPool.result.poolId,
+          holderPrincipalId: createdLifecycleAgent.result.principalId,
+          requiredVramMb: 1_024,
+          requiredSlots: 1,
+          isEmergency: true,
+          requiredResidency: 'LOCAL_ONLY',
+          allowRemoteFallback: false,
+        }),
+        'FORBIDDEN',
+      );
+      expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBeforeGrief + 3);
+
       // Mark normalLease UNKNOWN_DISCONNECTED -> MUST retain 12288 MB & 3 slots in pool!
       const markedUnknown = await markComputeLeaseUnknown(bus, {
         companyId: seeded.companyId,
@@ -1653,12 +1720,98 @@ describe('M6 Task 4: Heterogeneous Compute Pools, Node Fencing, Atomic GPU Lease
         'QUOTA_EXCEEDED',
       );
 
-      // Stale primary pool that triggers fallback freezes primary to DEGRADED without losing holds
+      // Fallback target pool MUST have placement REMOTE_GATEWAY (rejects LOCAL_CPU / LOCAL_GPU target)
+      const localVpcSecondaryPool = await registerComputePool(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'rc-pool-vpc-local-2',
+        poolKey: 'cpu-vpc-secondary',
+        placement: 'LOCAL_CPU',
+        region: 'eu-central',
+        dataResidencyPolicy: 'PRIVATE_VPC',
+        isolationLevel: 'VM_SANDBOX',
+        vramCapacityMb: 16_384,
+        slotCapacity: 8,
+        emergencyReserveSlots: 0,
+        maxTempCelsius: 90,
+        maxObservationAgeSec: 60,
+        hwAmortizationMicroUsdPerHour: microUsd(500_000n),
+        energyMicroUsdPerHour: microUsd(50_000n),
+      });
+      await updateComputePoolObservation(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: hostSvc.result.principalId,
+        idempotencyKey: 'rc-obs-vpc-local-2',
+        poolId: localVpcSecondaryPool.result.poolId,
+        expectedVersion: 1,
+        observedVramMb: 16_384,
+        observedSlots: 8,
+        observedTempCelsius: 48,
+        capacityEvidenceRef: 'host://cpu-vpc-secondary/health',
+      });
+      const deniesBeforeNonRemoteFb = await countDeniedAudits(pool, seeded.companyId);
+      await expectOpcErrorCode(
+        acquireComputeLease(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: agent.result.principalId,
+          idempotencyKey: 'rc-fb-non-remote-placement',
+          poolId: vpcLocalPool.result.poolId,
+          holderPrincipalId: agent.result.principalId,
+          requiredVramMb: 2_048,
+          requiredSlots: 1,
+          isEmergency: false,
+          requiredResidency: 'PRIVATE_VPC',
+          allowRemoteFallback: true,
+          remoteResidencyAllowed: true,
+          fallback: {
+            targetPoolId: localVpcSecondaryPool.result.poolId,
+            contextRebuilt: true,
+            tokenizerRecalculated: true,
+            qualityFloorVerified: true,
+            remoteResidencyAllowed: true,
+          },
+        }),
+        'FORBIDDEN',
+      );
+      expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBeforeNonRemoteFb + 1);
+
+      // Case-insensitive self-fallback (uppercase UUID equal to poolId) rejected with VALIDATION_ERROR
+      await expectOpcErrorCode(
+        acquireComputeLease(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: agent.result.principalId,
+          idempotencyKey: 'rc-fb-self-upper',
+          poolId: vpcLocalPool.result.poolId,
+          holderPrincipalId: agent.result.principalId,
+          requiredVramMb: 2_048,
+          requiredSlots: 1,
+          isEmergency: false,
+          requiredResidency: 'PRIVATE_VPC',
+          allowRemoteFallback: true,
+          remoteResidencyAllowed: true,
+          fallback: {
+            targetPoolId: computePoolId(vpcLocalPool.result.poolId.toUpperCase()),
+            contextRebuilt: true,
+            tokenizerRecalculated: true,
+            qualityFloorVerified: true,
+            remoteResidencyAllowed: true,
+          },
+        }),
+        'VALIDATION_ERROR',
+      );
+
+      // Stale primary pool that triggers FALLBACK_REMOTE freezes primary to DEGRADED without losing holds!
+      await pool.query(
+        `UPDATE opc.compute_pool
+         SET observed_at = clock_timestamp() - interval '300 seconds'
+         WHERE company_id = $1 AND id = $2`,
+        [seeded.companyId, vpcLocalPool.result.poolId],
+      );
       const staleFallbackAdmit = await acquireComputeLease(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: agent.result.principalId,
         idempotencyKey: 'rc-fb-from-stale',
-        poolId: vpcLocalPool.result.poolId,
+        poolId: computePoolId(vpcLocalPool.result.poolId.toUpperCase()),
         holderPrincipalId: agent.result.principalId,
         requiredVramMb: 4_096,
         requiredSlots: 0, // VRAM-only reservation also works!
@@ -1674,12 +1827,30 @@ describe('M6 Task 4: Heterogeneous Compute Pools, Node Fencing, Atomic GPU Lease
           remoteResidencyAllowed: true,
         },
       });
+      expect(staleFallbackAdmit.result.placementDecision.decision).toBe('FALLBACK_REMOTE');
+      expect(staleFallbackAdmit.result.placementDecision.freezePool).toBe(true);
+      expect(staleFallbackAdmit.result.placementDecision.primaryRejectionReasons).toContain(
+        'stale_pool_observation',
+      );
       expect(staleFallbackAdmit.result.lease.vramReservedMb).toBe(4_096);
       expect(staleFallbackAdmit.result.lease.slotsReserved).toBe(0);
       expect(staleFallbackAdmit.result.admittedPool.vramReservedMb).toBe(4_096);
       expect(staleFallbackAdmit.result.admittedPool.slotsReserved).toBe(0);
 
-      // Unrelated agent cannot release another principal's lease (FORBIDDEN), while holder agent can
+      const poolsAfterStaleFb = await listComputePools(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+      });
+      const vpcLocalAfterStaleFb = poolsAfterStaleFb.result.find(
+        (p) => p.poolId === vpcLocalPool.result.poolId,
+      )!;
+      expect(vpcLocalAfterStaleFb.status).toBe('DEGRADED');
+      expect(vpcLocalAfterStaleFb.vramReservedMb).toBe(8_192);
+      expect(vpcLocalAfterStaleFb.slotsReserved).toBe(1);
+
+      // Unrelated agent cannot release another principal's lease (FORBIDDEN),
+      // and holder agent cannot supply durationMsOverride (FORBIDDEN + DENY audit),
+      // while holder agent releasing without durationMsOverride succeeds!
       const otherAgent = await createPrincipal(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: seeded.founderPrincipalId,
@@ -1698,13 +1869,26 @@ describe('M6 Task 4: Heterogeneous Compute Pools, Node Fencing, Atomic GPU Lease
         }),
         'FORBIDDEN',
       );
+      const deniesBeforeOverride = await countDeniedAudits(pool, seeded.companyId);
+      await expectOpcErrorCode(
+        releaseComputeLease(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: agent.result.principalId,
+          idempotencyKey: 'rc-agent-duration-override-denied',
+          leaseId: staleFallbackAdmit.result.lease.leaseId,
+          releaseEvidenceRef: 'gateway://eu-central/agent-spoof-zero-duration',
+          durationMsOverride: 0,
+        }),
+        'FORBIDDEN',
+      );
+      expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBeforeOverride + 1);
+
       const holderRelease = await releaseComputeLease(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: agent.result.principalId,
         idempotencyKey: 'rc-holder-agent-release',
         leaseId: staleFallbackAdmit.result.lease.leaseId,
         releaseEvidenceRef: 'gateway://eu-central/vram-only-released',
-        durationMsOverride: 0,
       });
       expect(holderRelease.result.lease.state).toBe('RELEASED');
       expect(holderRelease.result.pool.vramReservedMb).toBe(0);

@@ -1797,7 +1797,7 @@ export async function acquireComputeLease(
       throw new OpcError('VALIDATION_ERROR', 'fallback.targetPoolId must be a valid UUID');
     }
     const targetPoolId = computePoolId(input.fallback.targetPoolId);
-    if (targetPoolId === validPoolId) {
+    if (targetPoolId.toLowerCase() === validPoolId.toLowerCase()) {
       throw new OpcError(
         'VALIDATION_ERROR',
         'fallback.targetPoolId must differ from primary poolId',
@@ -1890,7 +1890,11 @@ export async function acquireComputeLease(
           const poolIdsToLock = [
             validPoolId,
             ...(normalizedFallback !== undefined ? [normalizedFallback.targetPoolId] : []),
-          ].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+          ].sort((a, b) => {
+            const al = a.toLowerCase();
+            const bl = b.toLowerCase();
+            return al < bl ? -1 : al > bl ? 1 : 0;
+          });
 
           const lockedPools = new Map<string, RawComputePoolRow>();
           for (const lockPoolId of poolIdsToLock) {
@@ -1903,18 +1907,18 @@ export async function acquireComputeLease(
             );
             const pRow = pRes.rows[0];
             if (pRow !== undefined) {
-              lockedPools.set(lockPoolId, pRow);
+              lockedPools.set(lockPoolId.toLowerCase(), pRow);
             }
           }
 
-          const primaryPoolRow = lockedPools.get(validPoolId);
+          const primaryPoolRow = lockedPools.get(validPoolId.toLowerCase());
           if (primaryPoolRow === undefined) {
             throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Compute pool not found or access denied');
           }
 
           let targetPoolRow: RawComputePoolRow | undefined;
           if (normalizedFallback !== undefined) {
-            targetPoolRow = lockedPools.get(normalizedFallback.targetPoolId);
+            targetPoolRow = lockedPools.get(normalizedFallback.targetPoolId.toLowerCase());
             if (targetPoolRow === undefined) {
               throw new OpcError(
                 'NOT_FOUND_OR_FORBIDDEN',
@@ -1923,8 +1927,28 @@ export async function acquireComputeLease(
             }
           }
 
-          const holderRes = await tx.client.query<{ readonly id: string; readonly active: boolean }>(
-            `SELECT id, active
+          if (
+            tx.actor.kind === 'agent' &&
+            tx.actor.principalId.toLowerCase() !== validHolderPrincipalId.toLowerCase()
+          ) {
+            denyAdmission(
+              'FORBIDDEN',
+              'Agent principals can only acquire compute leases for themselves as holderPrincipalId',
+              validPoolId,
+              {
+                actorPrincipalId: tx.actor.principalId,
+                holderPrincipalId: validHolderPrincipalId,
+              },
+            );
+          }
+
+          const holderRes = await tx.client.query<{
+            readonly id: string;
+            readonly kind: string;
+            readonly active: boolean;
+            readonly agent_lifecycle: string | null;
+          }>(
+            `SELECT id, kind, active, agent_lifecycle
              FROM opc.principal
              WHERE company_id = $1 AND id = $2`,
             [tx.companyId, validHolderPrincipalId],
@@ -1936,12 +1960,20 @@ export async function acquireComputeLease(
               'Holder principal not found or access denied',
             );
           }
-          if (!holderRow.active) {
+          if (
+            !holderRow.active ||
+            (holderRow.kind === 'agent' && holderRow.agent_lifecycle !== 'ACTIVE')
+          ) {
             denyAdmission(
               'FORBIDDEN',
-              'Compute lease holder principal is inactive',
+              'Compute lease holder principal is inactive or agent lifecycle is not ACTIVE',
               validPoolId,
-              { holderPrincipalId: validHolderPrincipalId },
+              {
+                holderPrincipalId: validHolderPrincipalId,
+                holderKind: holderRow.kind,
+                holderActive: holderRow.active,
+                agentLifecycle: holderRow.agent_lifecycle,
+              },
             );
           }
 
@@ -1963,7 +1995,7 @@ export async function acquireComputeLease(
                 'Compute node not found or access denied',
               );
             }
-            if (nodeRow.pool_id !== validPoolId) {
+            if (nodeRow.pool_id.toLowerCase() !== validPoolId.toLowerCase()) {
               throw new OpcError(
                 'VALIDATION_ERROR',
                 `Compute node ${validNodeId} does not belong to pool ${validPoolId}`,
@@ -1999,7 +2031,10 @@ export async function acquireComputeLease(
             if (stepRow === undefined) {
               throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Step not found or access denied');
             }
-            if (validTaskId !== null && stepRow.task_id !== validTaskId) {
+            if (
+              validTaskId !== null &&
+              stepRow.task_id.toLowerCase() !== validTaskId.toLowerCase()
+            ) {
               throw new OpcError(
                 'VALIDATION_ERROR',
                 `Step ${validStepId} does not belong to task ${validTaskId}`,
@@ -2060,6 +2095,18 @@ export async function acquireComputeLease(
               throw new OpcError(
                 'VALIDATION_ERROR',
                 'Fallback decision reached without target pool context',
+              );
+            }
+            if (targetPoolRow.placement !== 'REMOTE_GATEWAY') {
+              denyAdmission(
+                'FORBIDDEN',
+                'Remote fallback target pool must have placement REMOTE_GATEWAY',
+                targetPoolRow.id,
+                {
+                  poolId: validPoolId,
+                  targetPoolId: targetPoolRow.id,
+                  targetPlacement: targetPoolRow.placement,
+                },
               );
             }
             const targetSnapshot = buildPlacementSnapshot(targetPoolRow, tx.nowMs);
@@ -2238,76 +2285,86 @@ export async function markComputeLeaseUnknown(
   const validLeaseId = computeLeaseId(input.leaseId);
   const reason = assertNonEmptyText(input.reason, 'reason');
 
-  const execResult = await bus.execute<ComputeLeaseRecord>({
-    command: 'RouteOrgRequest',
-    companyId: input.companyId,
-    actorPrincipalId: input.actorPrincipalId,
-    idempotencyKey: input.idempotencyKey,
-    payload: {
-      action: 'mark_compute_lease_unknown',
-      leaseId: validLeaseId,
-      reason,
-    },
-    resolveAuthContext: async (tx) =>
-      await collectNestedCompanyContext(tx.client, tx.companyId, [
-        { table: 'opc.compute_lease', id: validLeaseId },
-      ]),
-    handler: async (tx) => {
-      const existingRes = await tx.client.query<RawComputeLeaseRow>(
-        `SELECT ${COMPUTE_LEASE_COLUMNS}
-         FROM opc.compute_lease
-         WHERE company_id = $1 AND id = $2
-         FOR UPDATE`,
-        [tx.companyId, validLeaseId],
-      );
-      const leaseRow = existingRes.rows[0];
-      if (leaseRow === undefined) {
-        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Compute lease not found or access denied');
-      }
-
-      if (leaseRow.state !== 'ACTIVE') {
-        throw new OpcError(
-          'INVALID_STATE_TRANSITION',
-          `Cannot mark compute lease ${validLeaseId} UNKNOWN_DISCONNECTED from state ${leaseRow.state}`,
-          { leaseId: validLeaseId, currentState: leaseRow.state },
-        );
-      }
-
-      // Intentionally do NOT decrement opc.compute_pool.vram_reserved_mb or slots_reserved.
-      const updateRes = await tx.client.query<RawComputeLeaseRow>(
-        `UPDATE opc.compute_lease
-         SET state = 'UNKNOWN_DISCONNECTED',
-             lease_epoch = lease_epoch + 1,
-             updated_at = $3::timestamptz
-         WHERE company_id = $1 AND id = $2
-         RETURNING ${COMPUTE_LEASE_COLUMNS}`,
-        [tx.companyId, validLeaseId, tx.nowIso],
-      );
-      const record = mapComputeLeaseRow(updateRes.rows[0]!);
-
-      return {
-        result: record,
-        receiptResult: serializeForCommandReceipt(record) as ComputeLeaseRecord,
-        targetType: 'compute_lease',
-        targetId: record.leaseId,
-        auditSummary: `Marked compute lease ${record.leaseId} UNKNOWN_DISCONNECTED (${reason})`,
-        auditMetadata: {
-          poolId: record.poolId,
-          previousState: leaseRow.state,
-          state: record.state,
-          leaseEpoch: record.leaseEpoch.toString(),
-          vramReservedMb: record.vramReservedMb,
-          slotsReserved: record.slotsReserved,
+  const execResult = await executeWithDeniedAudit(
+    async (setDeniedAudit) =>
+      await bus.execute<ComputeLeaseRecord>({
+        command: 'RouteOrgRequest',
+        companyId: input.companyId,
+        actorPrincipalId: input.actorPrincipalId,
+        idempotencyKey: input.idempotencyKey,
+        payload: {
+          action: 'mark_compute_lease_unknown',
+          leaseId: validLeaseId,
           reason,
         },
-        events: [
-          {
-            eventType: 'COMPUTE_LEASE_MARKED_UNKNOWN',
-            aggregateType: 'compute_lease',
-            aggregateId: record.leaseId,
-            correlationKey: record.poolId,
-            payload: {
-              leaseId: record.leaseId,
+        resolveAuthContext: async (tx) =>
+          await collectNestedCompanyContext(tx.client, tx.companyId, [
+            { table: 'opc.compute_lease', id: validLeaseId },
+          ]),
+        handler: async (tx) => {
+          const existingRes = await tx.client.query<RawComputeLeaseRow>(
+            `SELECT ${COMPUTE_LEASE_COLUMNS}
+             FROM opc.compute_lease
+             WHERE company_id = $1 AND id = $2
+             FOR UPDATE`,
+            [tx.companyId, validLeaseId],
+          );
+          const leaseRow = existingRes.rows[0];
+          if (leaseRow === undefined) {
+            throw new OpcError(
+              'NOT_FOUND_OR_FORBIDDEN',
+              'Compute lease not found or access denied',
+            );
+          }
+
+          if (tx.actor.kind === 'agent' && tx.actor.principalId !== leaseRow.holder_principal_id) {
+            setDeniedAudit({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'RouteOrgRequest',
+              targetType: 'compute_lease',
+              targetId: validLeaseId,
+              reason:
+                'Unrelated agent cannot mark another principal compute lease UNKNOWN_DISCONNECTED',
+              metadata: {
+                leaseId: validLeaseId,
+                holderPrincipalId: leaseRow.holder_principal_id,
+              },
+            });
+            throw new OpcError(
+              'FORBIDDEN',
+              'Unrelated agent cannot mark another principal compute lease UNKNOWN_DISCONNECTED',
+              { leaseId: validLeaseId },
+            );
+          }
+
+          if (leaseRow.state !== 'ACTIVE') {
+            throw new OpcError(
+              'INVALID_STATE_TRANSITION',
+              `Cannot mark compute lease ${validLeaseId} UNKNOWN_DISCONNECTED from state ${leaseRow.state}`,
+              { leaseId: validLeaseId, currentState: leaseRow.state },
+            );
+          }
+
+          // Intentionally do NOT decrement opc.compute_pool.vram_reserved_mb or slots_reserved.
+          const updateRes = await tx.client.query<RawComputeLeaseRow>(
+            `UPDATE opc.compute_lease
+             SET state = 'UNKNOWN_DISCONNECTED',
+                 lease_epoch = lease_epoch + 1,
+                 updated_at = $3::timestamptz
+             WHERE company_id = $1 AND id = $2
+             RETURNING ${COMPUTE_LEASE_COLUMNS}`,
+            [tx.companyId, validLeaseId, tx.nowIso],
+          );
+          const record = mapComputeLeaseRow(updateRes.rows[0]!);
+
+          return {
+            result: record,
+            receiptResult: serializeForCommandReceipt(record) as ComputeLeaseRecord,
+            targetType: 'compute_lease',
+            targetId: record.leaseId,
+            auditSummary: `Marked compute lease ${record.leaseId} UNKNOWN_DISCONNECTED (${reason})`,
+            auditMetadata: {
               poolId: record.poolId,
               previousState: leaseRow.state,
               state: record.state,
@@ -2316,11 +2373,29 @@ export async function markComputeLeaseUnknown(
               slotsReserved: record.slotsReserved,
               reason,
             },
-          },
-        ],
-      };
-    },
-  });
+            events: [
+              {
+                eventType: 'COMPUTE_LEASE_MARKED_UNKNOWN',
+                aggregateType: 'compute_lease',
+                aggregateId: record.leaseId,
+                correlationKey: record.poolId,
+                payload: {
+                  leaseId: record.leaseId,
+                  poolId: record.poolId,
+                  previousState: leaseRow.state,
+                  state: record.state,
+                  leaseEpoch: record.leaseEpoch.toString(),
+                  vramReservedMb: record.vramReservedMb,
+                  slotsReserved: record.slotsReserved,
+                  reason,
+                },
+              },
+            ],
+          };
+        },
+      }),
+    bus,
+  );
 
   if (execResult.replayed) {
     return {
@@ -2452,6 +2527,26 @@ export async function releaseComputeLease(
             throw new OpcError(
               'FORBIDDEN',
               'Unrelated agent cannot release another principal compute lease',
+              { leaseId: validLeaseId },
+            );
+          }
+
+          if (durationMsOverride !== undefined && tx.actor.kind === 'agent') {
+            setDeniedAudit({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'RouteOrgRequest',
+              targetType: 'compute_lease',
+              targetId: validLeaseId,
+              reason: 'Agent principals cannot supply durationMsOverride on compute lease release',
+              metadata: {
+                leaseId: validLeaseId,
+                durationMsOverride,
+              },
+            });
+            throw new OpcError(
+              'FORBIDDEN',
+              'Agent principals cannot supply durationMsOverride on compute lease release',
               { leaseId: validLeaseId },
             );
           }
