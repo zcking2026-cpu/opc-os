@@ -1810,4 +1810,562 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
       await rm(tempStoreDir, { recursive: true, force: true });
     }
   }, 45_000);
+
+  it('enforces authoritative rdCostMicroUsd, cumulative CI cost cap, deterministic CI failure rejection, least-privilege replay without view.query, stale preflight rejection, phase_c_err_fail replay, and metadata key pinning', async () => {
+    const tempStoreDir = await mkdtemp(join(tmpdir(), 'opc-m7-rev-fixes-'));
+
+    try {
+      await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+        const seeded = await bootstrapCompany(pool, {
+          companyName: 'M7 Review Hardening Corp',
+          capMicroUsd: microUsd(30_000_000n),
+          quotaPolicy: DEFAULT_QUOTA,
+          idempotencyKey: 'boot-m7-rev-fixes',
+        });
+        const bus = new CommandBus(pool);
+        const artifactStore = new LocalArtifactStore(tempStoreDir);
+
+        const proposer = await createPrincipal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'rev-prop',
+          kind: 'agent',
+          name: 'Proposer',
+          permissions: ['org.request.route'],
+        });
+        // Least-privilege implementer: ONLY org.request.route (NO view.query!)
+        const leastImpl = await createPrincipal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'rev-impl-lp',
+          kind: 'agent',
+          name: 'Least Privilege Implementer',
+          permissions: ['org.request.route'],
+        });
+        // Least-privilege verifier: ONLY step.verify (NO view.query!)
+        const leastVer = await createPrincipal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'rev-ver-lp',
+          kind: 'service',
+          name: 'Least Privilege Verifier',
+          permissions: ['step.verify'],
+        });
+
+        const baselineHash = sha256Hex('baseline-rev-fixes');
+        const scopeRef = 'packages/runtime/src/context/rev-fixes.ts';
+
+        const makeMockRunner = () => ({
+          runStagingBuild: vi.fn(async (req: Parameters<StagingPatchSandboxPort['runStagingBuild']>[0]) => ({
+            status: 'completed' as const,
+            clientRequestKey: req.clientRequestKey,
+            unifiedDiff: [
+              `diff --git a/${scopeRef} b/${scopeRef}`,
+              'new file mode 100644',
+              '--- /dev/null',
+              `+++ b/${scopeRef}`,
+              '@@ -0,0 +1,1 @@',
+              '+export const REV = 1;',
+            ].join('\n'),
+            sourceContent: 'export const REV = 1;\n',
+            sandboxImageDigest: 'python:3.11-alpine@sha256:revtest',
+            networkMode: 'none',
+            prodCredsPresent: false,
+            rdCostMicroUsd: microUsd(25_000n),
+          })),
+        });
+
+        // 1. Authoritative rdCostMicroUsd tamper check BEFORE CI container + cumulative CI cost budget
+        const runner1 = makeMockRunner();
+        const { proposalId: costPropId } = await seedFindingAndProposal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: proposer.result.principalId,
+          proposerPrincipalId: proposer.result.principalId,
+          implementerPrincipalId: leastImpl.result.principalId,
+          scopeRef,
+          baselineHash,
+          costCapMicroUsd: microUsd(60_000n),
+          keyPrefix: 'rev-cost',
+        });
+        const built1 = await executeStagingPatchBuild(
+          bus,
+          { stagingRunner: runner1, artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: leastImpl.result.principalId,
+            idempotencyKey: 'rev-build-1',
+            proposalId: costPropId,
+            clientRequestKey: `ck-rev-1-${randomUUID()}`,
+            rdCostMicroUsd: microUsd(25_000n),
+          },
+        );
+        const r1 = built1.result.buildReceipt!;
+        expect(runner1.runStagingBuild).toHaveBeenCalledTimes(1);
+
+        // 1a. Fake rdCostMicroUsd: 0n -> CONFLICT_CAS + DENY audit BEFORE CI runner launches
+        const ciSpy1 = vi.fn(async (req: Parameters<StagingCiVerificationPort['verifyCandidateInSandbox']>[0]) => ({
+          sampleSize: 10,
+          observedPasses: 10,
+          unknownCount: 0,
+          verdict: 'PASS' as const,
+          networkMode: 'none',
+          prodCredsPresent: false,
+          sandboxImageDigest: req.sandboxImageDigest,
+          ciCostMicroUsd: microUsd(5_000n),
+        }));
+        const deniesBeforeFakeRd = await countDeniedAudits(pool, seeded.companyId);
+        await expectOpcErrorCode(
+          verifyStagingBuildAttestation(
+            bus,
+            { ciVerifier: { verifyCandidateInSandbox: ciSpy1 }, artifactStore },
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: leastVer.result.principalId,
+              idempotencyKey: 'rev-fake-rd-cost',
+              proposalId: costPropId,
+              unifiedDiff: r1.unifiedDiff,
+              sourceDigest: r1.sourceDigest,
+              dependenciesLockDigest: r1.dependenciesLockDigest,
+              sandboxImageDigest: r1.sandboxImageDigest,
+              rdCostMicroUsd: nonNegativeMicroUsd(0n),
+              ciCostMicroUsd: microUsd(5_000n),
+            },
+          ),
+          'CONFLICT_CAS',
+        );
+        expect(ciSpy1).toHaveBeenCalledTimes(0);
+        expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBeforeFakeRd + 1);
+
+        // 1b. First CI verify UNKNOWN (25_000 RD + 25_000 CI = 50_000 <= 60_000), then second CI verify
+        //     where caller claims ciCostMicroUsd=5_000n but ciResult reports 15_000n -> cumulative = 25_000 + 25_000 + 15_000 = 65_000 > 60_000 -> FAIL + REJECTED!
+        const firstUnkRes = await verifyStagingBuildAttestation(
+          bus,
+          {
+            ciVerifier: {
+              verifyCandidateInSandbox: async (req) => ({
+                sampleSize: 10,
+                observedPasses: 0,
+                unknownCount: 10,
+                verdict: 'UNKNOWN',
+                networkMode: 'none',
+                prodCredsPresent: false,
+                sandboxImageDigest: req.sandboxImageDigest,
+                ciCostMicroUsd: microUsd(25_000n),
+              }),
+            },
+            artifactStore,
+          },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: leastVer.result.principalId,
+            idempotencyKey: 'rev-cum-ci-1',
+            proposalId: costPropId,
+            unifiedDiff: r1.unifiedDiff,
+            sourceDigest: r1.sourceDigest,
+            dependenciesLockDigest: r1.dependenciesLockDigest,
+            sandboxImageDigest: r1.sandboxImageDigest,
+            rdCostMicroUsd: r1.rdCostMicroUsd,
+            ciCostMicroUsd: microUsd(1_000n),
+          },
+        );
+        expect(firstUnkRes.result.attestation.ciCostMicroUsd).toBe(microUsd(25_000n));
+        expect(firstUnkRes.result.proposal.status).toBe('REVIEW');
+
+        const secondCumOverRes = await verifyStagingBuildAttestation(
+          bus,
+          {
+            ciVerifier: {
+              verifyCandidateInSandbox: async (req) => ({
+                sampleSize: 10,
+                observedPasses: 10,
+                unknownCount: 0,
+                verdict: 'PASS',
+                networkMode: 'none',
+                prodCredsPresent: false,
+                sandboxImageDigest: req.sandboxImageDigest,
+                ciCostMicroUsd: microUsd(15_000n),
+              }),
+            },
+            artifactStore,
+          },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: leastVer.result.principalId,
+            idempotencyKey: 'rev-cum-ci-2',
+            proposalId: costPropId,
+            unifiedDiff: r1.unifiedDiff,
+            sourceDigest: r1.sourceDigest,
+            dependenciesLockDigest: r1.dependenciesLockDigest,
+            sandboxImageDigest: r1.sandboxImageDigest,
+            rdCostMicroUsd: r1.rdCostMicroUsd,
+            ciCostMicroUsd: microUsd(5_000n),
+          },
+        );
+        expect(secondCumOverRes.result.attestation.ciCostMicroUsd).toBe(microUsd(15_000n));
+        expect(secondCumOverRes.result.attestation.verdict).toBe('FAIL');
+        expect(secondCumOverRes.result.proposal.status).toBe('REJECTED');
+
+        // 2. Deterministic CI test failure (observedPasses=5, sampleSize=10, unknownCount=0) MUST yield FAIL -> REJECTED even if ciResult claims PASS
+        const { proposalId: failRatePropId } = await seedFindingAndProposal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: proposer.result.principalId,
+          proposerPrincipalId: proposer.result.principalId,
+          implementerPrincipalId: leastImpl.result.principalId,
+          scopeRef,
+          baselineHash,
+          costCapMicroUsd: microUsd(100_000n),
+          keyPrefix: 'rev-fail-rate',
+        });
+        const built2 = await executeStagingPatchBuild(
+          bus,
+          { stagingRunner: makeMockRunner(), artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: leastImpl.result.principalId,
+            idempotencyKey: 'rev-build-2',
+            proposalId: failRatePropId,
+            clientRequestKey: `ck-rev-2-${randomUUID()}`,
+            rdCostMicroUsd: microUsd(25_000n),
+          },
+        );
+        const r2 = built2.result.buildReceipt!;
+        const partialFailRes = await verifyStagingBuildAttestation(
+          bus,
+          {
+            ciVerifier: {
+              verifyCandidateInSandbox: async (req) => ({
+                sampleSize: 10,
+                observedPasses: 5,
+                unknownCount: 0,
+                verdict: 'PASS',
+                networkMode: 'none',
+                prodCredsPresent: false,
+                sandboxImageDigest: req.sandboxImageDigest,
+              }),
+            },
+            artifactStore,
+          },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: leastVer.result.principalId,
+            idempotencyKey: 'rev-partial-fail',
+            proposalId: failRatePropId,
+            unifiedDiff: r2.unifiedDiff,
+            sourceDigest: r2.sourceDigest,
+            dependenciesLockDigest: r2.dependenciesLockDigest,
+            sandboxImageDigest: r2.sandboxImageDigest,
+            rdCostMicroUsd: r2.rdCostMicroUsd,
+            ciCostMicroUsd: microUsd(5_000n),
+          },
+        );
+        expect(partialFailRes.result.attestation.verdict).toBe('FAIL');
+        expect(partialFailRes.result.proposal.status).toBe('REJECTED');
+
+        // 3. Least-privilege replay (NO view.query!) for BOTH executeStagingPatchBuild and verifyStagingBuildAttestation
+        const replayRunner = makeMockRunner();
+        const { proposalId: lpPropId } = await seedFindingAndProposal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: proposer.result.principalId,
+          proposerPrincipalId: proposer.result.principalId,
+          implementerPrincipalId: leastImpl.result.principalId,
+          scopeRef,
+          baselineHash,
+          costCapMicroUsd: microUsd(100_000n),
+          keyPrefix: 'rev-lp-replay',
+        });
+        const ckLp = `ck-rev-lp-${randomUUID()}`;
+        const lpBuild1 = await executeStagingPatchBuild(
+          bus,
+          { stagingRunner: replayRunner, artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: leastImpl.result.principalId,
+            idempotencyKey: 'rev-lp-build',
+            proposalId: lpPropId,
+            clientRequestKey: ckLp,
+            rdCostMicroUsd: microUsd(25_000n),
+          },
+        );
+        const lpBuildReplay = await executeStagingPatchBuild(
+          bus,
+          { stagingRunner: replayRunner, artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: leastImpl.result.principalId,
+            idempotencyKey: 'rev-lp-build',
+            proposalId: lpPropId,
+            clientRequestKey: ckLp,
+            rdCostMicroUsd: microUsd(25_000n),
+          },
+        );
+        expect(lpBuildReplay.replayed).toBe(true);
+        expect(replayRunner.runStagingBuild).toHaveBeenCalledTimes(1);
+        expect(lpBuildReplay.result.buildReceipt?.rdCostMicroUsd).toBe(microUsd(25_000n));
+        expect(lpBuildReplay.result.proposal.candidateHash).toBe(
+          lpBuild1.result.proposal.candidateHash,
+        );
+
+        const lpCiRunner = {
+          verifyCandidateInSandbox: vi.fn(
+            async (req: Parameters<StagingCiVerificationPort['verifyCandidateInSandbox']>[0]) => ({
+              sampleSize: 10,
+              observedPasses: 8,
+              unknownCount: 2,
+              verdict: 'PASS' as const,
+              networkMode: 'none',
+              prodCredsPresent: false,
+              sandboxImageDigest: req.sandboxImageDigest,
+            }),
+          ),
+        };
+        const rLp = lpBuild1.result.buildReceipt!;
+        const lpVer1 = await verifyStagingBuildAttestation(
+          bus,
+          { ciVerifier: lpCiRunner, artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: leastVer.result.principalId,
+            idempotencyKey: 'rev-lp-verify',
+            proposalId: lpPropId,
+            unifiedDiff: rLp.unifiedDiff,
+            sourceDigest: rLp.sourceDigest,
+            dependenciesLockDigest: rLp.dependenciesLockDigest,
+            sandboxImageDigest: rLp.sandboxImageDigest,
+            rdCostMicroUsd: rLp.rdCostMicroUsd,
+            ciCostMicroUsd: microUsd(5_000n),
+          },
+        );
+        const lpVerReplay = await verifyStagingBuildAttestation(
+          bus,
+          { ciVerifier: lpCiRunner, artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: leastVer.result.principalId,
+            idempotencyKey: 'rev-lp-verify',
+            proposalId: lpPropId,
+            unifiedDiff: rLp.unifiedDiff,
+            sourceDigest: rLp.sourceDigest,
+            dependenciesLockDigest: rLp.dependenciesLockDigest,
+            sandboxImageDigest: rLp.sandboxImageDigest,
+            rdCostMicroUsd: rLp.rdCostMicroUsd,
+            ciCostMicroUsd: microUsd(5_000n),
+          },
+        );
+        expect(lpVerReplay.replayed).toBe(true);
+        expect(lpCiRunner.verifyCandidateInSandbox).toHaveBeenCalledTimes(1);
+        expect(lpVerReplay.result.attestation.attestationId).toBe(
+          lpVer1.result.attestation.attestationId,
+        );
+        expect(lpVerReplay.result.proposal.status).toBe('EXPERIMENT');
+
+        // 4. Stale :preflight replay after proposal already transitioned MUST reject INVALID_STATE_TRANSITION WITHOUT calling CI sandbox
+        const { proposalId: stalePropId } = await seedFindingAndProposal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: proposer.result.principalId,
+          proposerPrincipalId: proposer.result.principalId,
+          implementerPrincipalId: leastImpl.result.principalId,
+          scopeRef,
+          baselineHash,
+          costCapMicroUsd: microUsd(100_000n),
+          keyPrefix: 'rev-stale-preflight',
+        });
+        const builtStale = await executeStagingPatchBuild(
+          bus,
+          { stagingRunner: makeMockRunner(), artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: leastImpl.result.principalId,
+            idempotencyKey: 'rev-build-stale',
+            proposalId: stalePropId,
+            clientRequestKey: `ck-rev-stale-${randomUUID()}`,
+            rdCostMicroUsd: microUsd(25_000n),
+          },
+        );
+        const rStale = builtStale.result.buildReceipt!;
+        let staleCaught: unknown;
+        try {
+          await verifyStagingBuildAttestation(
+            bus,
+            {
+              ciVerifier: {
+                verifyCandidateInSandbox: async () => {
+                  throw new Error('Transient CI runner crash after preflight');
+                },
+              },
+              artifactStore,
+            },
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: leastVer.result.principalId,
+              idempotencyKey: 'rev-stale-verify-key',
+              proposalId: stalePropId,
+              unifiedDiff: rStale.unifiedDiff,
+              sourceDigest: rStale.sourceDigest,
+              dependenciesLockDigest: rStale.dependenciesLockDigest,
+              sandboxImageDigest: rStale.sandboxImageDigest,
+              rdCostMicroUsd: rStale.rdCostMicroUsd,
+              ciCostMicroUsd: microUsd(5_000n),
+            },
+          );
+        } catch (error) {
+          staleCaught = error;
+        }
+        expect(staleCaught).toBeInstanceOf(Error);
+
+        // Transition proposal to EXPERIMENT under a different idempotencyKey
+        await verifyStagingBuildAttestation(
+          bus,
+          { ciVerifier: lpCiRunner, artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: leastVer.result.principalId,
+            idempotencyKey: 'rev-stale-winner-key',
+            proposalId: stalePropId,
+            unifiedDiff: rStale.unifiedDiff,
+            sourceDigest: rStale.sourceDigest,
+            dependenciesLockDigest: rStale.dependenciesLockDigest,
+            sandboxImageDigest: rStale.sandboxImageDigest,
+            rdCostMicroUsd: rStale.rdCostMicroUsd,
+            ciCostMicroUsd: microUsd(5_000n),
+          },
+        );
+
+        const staleReplayCiSpy = vi.fn(async () => ({
+          sampleSize: 10,
+          observedPasses: 10,
+          unknownCount: 0,
+          verdict: 'PASS' as const,
+          networkMode: 'none',
+          prodCredsPresent: false,
+          sandboxImageDigest: rStale.sandboxImageDigest,
+        }));
+        await expectOpcErrorCode(
+          verifyStagingBuildAttestation(
+            bus,
+            { ciVerifier: { verifyCandidateInSandbox: staleReplayCiSpy }, artifactStore },
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: leastVer.result.principalId,
+              idempotencyKey: 'rev-stale-verify-key',
+              proposalId: stalePropId,
+              unifiedDiff: rStale.unifiedDiff,
+              sourceDigest: rStale.sourceDigest,
+              dependenciesLockDigest: rStale.dependenciesLockDigest,
+              sandboxImageDigest: rStale.sandboxImageDigest,
+              rdCostMicroUsd: rStale.rdCostMicroUsd,
+              ciCostMicroUsd: microUsd(5_000n),
+            },
+          ),
+          'INVALID_STATE_TRANSITION',
+        );
+        expect(staleReplayCiSpy).toHaveBeenCalledTimes(0);
+
+        // 5. :phase_c_err_fail replay preserves FORBIDDEN and never misreports UNKNOWN_EXTERNAL_EFFECT
+        const { proposalId: errFailPropId } = await seedFindingAndProposal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: proposer.result.principalId,
+          proposerPrincipalId: proposer.result.principalId,
+          implementerPrincipalId: leastImpl.result.principalId,
+          scopeRef,
+          baselineHash,
+          costCapMicroUsd: microUsd(100_000n),
+          keyPrefix: 'rev-err-fail',
+        });
+        const errFailRunner: StagingPatchSandboxPort = {
+          runStagingBuild: vi.fn(async () => {
+            throw new OpcError('FORBIDDEN', 'Sandbox runner blocked disallowed file escape');
+          }),
+        };
+        const ckErrFail = `ck-err-fail-${randomUUID()}`;
+        await expectOpcErrorCode(
+          executeStagingPatchBuild(
+            bus,
+            { stagingRunner: errFailRunner, artifactStore },
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: leastImpl.result.principalId,
+              idempotencyKey: 'rev-err-fail-build',
+              proposalId: errFailPropId,
+              clientRequestKey: ckErrFail,
+            },
+          ),
+          'FORBIDDEN',
+        );
+        await expectOpcErrorCode(
+          executeStagingPatchBuild(
+            bus,
+            { stagingRunner: errFailRunner, artifactStore },
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: leastImpl.result.principalId,
+              idempotencyKey: 'rev-err-fail-build',
+              proposalId: errFailPropId,
+              clientRequestKey: ckErrFail,
+            },
+          ),
+          'FORBIDDEN',
+        );
+        expect(errFailRunner.runStagingBuild).toHaveBeenCalledTimes(1);
+
+        // 6. Metadata key pinning: caller metadata cannot overwrite client_request_key or proposal_id
+        let capturedTaskJson: Record<string, unknown> | null = null;
+        const fakeSandbox: SandboxRunnerPort = {
+          run: vi.fn(async (req) => {
+            const rawTask = req.inputFiles?.['task.json'];
+            if (typeof rawTask === 'string') {
+              capturedTaskJson = JSON.parse(rawTask) as Record<string, unknown>;
+            }
+            return {
+              runId: req.runId,
+              exitCode: 0,
+              stdout: 'ok',
+              stderr: '',
+              durationMs: 10,
+              timedOut: false,
+              outputs: {
+                'patch.diff': [
+                  `diff --git a/${scopeRef} b/${scopeRef}`,
+                  'new file mode 100644',
+                  '--- /dev/null',
+                  `+++ b/${scopeRef}`,
+                  '@@ -0,0 +1,1 @@',
+                  '+export const META = 1;',
+                ].join('\n'),
+                'source.txt': 'export const META = 1;\n',
+                'test_result.json': JSON.stringify({ passed: true, networkMode: 'none', prodCredsPresent: false }),
+                'receipt.json': JSON.stringify({ status: 'completed', clientRequestKey: 'ck-pin-test' }),
+              },
+            };
+          }),
+        };
+        const pinnedRunner = createDockerStagingPatchRunner({
+          sandboxRunner: fakeSandbox,
+          artifactStore,
+        });
+        await pinnedRunner.runStagingBuild({
+          companyId: seeded.companyId,
+          proposalId: lpPropId,
+          clientRequestKey: 'ck-pin-test',
+          scopeRef,
+          baseRelease: 'v1.8.0',
+          baselineHash,
+          networkMode: 'none',
+          env: {},
+          task: {
+            metadata: {
+              client_request_key: 'spoofed-ck',
+              proposal_id: 'spoofed-prop',
+              custom_tag: 'kept',
+            },
+          },
+        });
+        const capturedMeta = (capturedTaskJson?.['metadata'] ?? {}) as Record<string, unknown>;
+        expect(capturedMeta['client_request_key']).toBe('ck-pin-test');
+        expect(capturedMeta['proposal_id']).toBe(lpPropId);
+        expect(capturedMeta['custom_tag']).toBe('kept');
+      });
+    } finally {
+      await rm(tempStoreDir, { recursive: true, force: true });
+    }
+  }, 45_000);
 });

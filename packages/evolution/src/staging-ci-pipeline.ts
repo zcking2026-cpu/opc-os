@@ -1253,56 +1253,16 @@ async function evaluateProposalFirewallInTx(
   };
 }
 
-async function lookupCommandReceiptInTx<T>(
-  bus: CommandBus,
-  params: {
-    readonly companyId: CompanyId;
-    readonly actorPrincipalId: PrincipalId;
-    readonly targetId: string;
-    readonly targetType: string;
-    readonly command: 'RouteOrgRequest' | 'VerifyStep';
-    readonly idempotencyKey: string;
-    readonly viewName: string;
-  },
-): Promise<T | null> {
-  try {
-    const res = await bus.execute<T | null>({
-      command: 'QueryAuthorizedView',
-      companyId: params.companyId,
-      actorPrincipalId: params.actorPrincipalId,
-      payload: {
-        view: params.viewName,
-        targetId: params.targetId,
-        idempotencyKey: params.idempotencyKey,
-      },
-      handler: async (tx) => {
-        const receiptRes = await tx.client.query<{ readonly result_json: unknown }>(
-          `SELECT result_json
-           FROM opc.command_receipt
-           WHERE company_id = $1
-             AND principal_id = $2
-             AND operation = $3
-             AND status = 'SUCCEEDED'
-             AND idempotency_key = $4
-           LIMIT 1`,
-          [tx.companyId, tx.actor.principalId, params.command, params.idempotencyKey],
-        );
-        const found = receiptRes.rows[0];
-        return {
-          result: found !== undefined ? (found.result_json as T) : null,
-          targetType: params.targetType,
-          targetId: params.targetId,
-          auditSummary: `Replay lookup for ${params.viewName}`,
-        };
-      },
-    });
-    return res.result;
-  } catch (error: unknown) {
-    if (error instanceof OpcError && error.code === 'FORBIDDEN') {
-      return null;
-    }
-    throw error;
+class ReplayPendingSettlementError extends Error {
+  constructor() {
+    super('Replay pending settlement');
   }
+}
+
+interface PhaseCErrFailReceipt {
+  readonly errorCode: 'FORBIDDEN' | 'VALIDATION_ERROR';
+  readonly reason: string;
+  readonly proposal: SystemChangeProposalRecord;
 }
 
 // ============================================================================
@@ -1405,9 +1365,9 @@ export function createDockerStagingPatchRunner(
         ...assertSafeCodingEnv(req.task.env),
       });
       const safeMetadata = assertSafeCodingMetadata({
+        ...(req.task.metadata ?? {}),
         client_request_key: req.clientRequestKey,
         proposal_id: req.proposalId,
-        ...(req.task.metadata ?? {}),
       });
 
       const taskId = req.task.taskId?.trim() || `m7-stage-${req.proposalId.slice(0, 8)}`;
@@ -2163,46 +2123,155 @@ export async function executeStagingPatchBuild(
     bus,
   );
 
-  // Handle idempotent replay without re-running Docker sandbox
+  // Handle idempotent replay without re-running Docker sandbox (RouteOrgRequest only; no view.query needed)
   if (phaseAResult.replayed) {
-    const cachedPhaseC = await lookupCommandReceiptInTx<ExecuteStagingPatchBuildResult>(bus, {
-      companyId: input.companyId,
-      actorPrincipalId: input.actorPrincipalId,
-      targetId: targetProposalId,
-      targetType: 'system_change_proposal',
-      command: 'RouteOrgRequest',
-      idempotencyKey: `${input.idempotencyKey}:phase_c`,
-      viewName: 'LookupStagingBuildPhaseCReplay',
-    });
-    if (cachedPhaseC !== null) {
-      return {
-        commandId: phaseAResult.commandId,
-        operation: 'RouteOrgRequest',
-        companyId: phaseAResult.companyId,
-        actorPrincipalId: phaseAResult.actorPrincipalId,
-        replayed: true,
-        requestHash: phaseAResult.requestHash,
-        result: reviveStagingBuildResult(cachedPhaseC),
-      };
-    }
+    const replayRes = await executeWithDeniedAudit(
+      async (setDeniedAudit) =>
+        await bus.execute<ExecuteStagingPatchBuildResult>({
+          command: 'RouteOrgRequest',
+          companyId: input.companyId,
+          actorPrincipalId: input.actorPrincipalId,
+          idempotencyKey: `${input.idempotencyKey}:phase_c_replay`,
+          payload: {
+            action: 'staging_build_phase_c_replay',
+            ...canonicalCommandParams,
+          },
+          resolveAuthContext: async (tx) =>
+            await collectProposalCompanyContext(tx.client, tx.companyId, targetProposalId),
+          handler: async (tx) => {
+            const receiptRes = await tx.client.query<{
+              readonly idempotency_key: string;
+              readonly result_json: unknown;
+            }>(
+              `SELECT idempotency_key, result_json
+               FROM opc.command_receipt
+               WHERE company_id = $1
+                 AND principal_id = $2
+                 AND operation = 'RouteOrgRequest'
+                 AND status = 'SUCCEEDED'
+                 AND idempotency_key = ANY($3::text[])`,
+              [
+                tx.companyId,
+                tx.actor.principalId,
+                [
+                  `${input.idempotencyKey}:phase_c`,
+                  `${input.idempotencyKey}:phase_c_err_fail`,
+                  `${input.idempotencyKey}:phase_c_unknown`,
+                ],
+              ],
+            );
 
-    await bus.recordDeniedAudit({
-      companyId: input.companyId,
-      principalId: input.actorPrincipalId,
-      operation: 'RouteOrgRequest',
-      targetType: 'system_change_proposal',
-      targetId: targetProposalId,
-      reason: 'Prior staging dispatch is UNKNOWN or incomplete; reconcile before retrying',
-      metadata: {
-        action: 'execute_staging_patch_build_replay_unknown',
-        clientRequestKey,
-      },
-    });
-    throw new OpcError(
-      'UNKNOWN_EXTERNAL_EFFECT',
-      'Prior staging dispatch is UNKNOWN; reconcile before retrying',
-      { proposalId: targetProposalId, clientRequestKey },
+            const phaseCRow = receiptRes.rows.find(
+              (r) => r.idempotency_key === `${input.idempotencyKey}:phase_c`,
+            );
+            if (phaseCRow !== undefined) {
+              const revived = reviveStagingBuildResult(
+                phaseCRow.result_json as ExecuteStagingPatchBuildResult,
+              );
+              return {
+                result: revived,
+                receiptResult: serializeForReceipt(revived) as ExecuteStagingPatchBuildResult,
+                targetType: 'system_change_proposal',
+                targetId: targetProposalId,
+                auditSummary: `Replayed staging build Phase C result for proposal ${targetProposalId}`,
+              };
+            }
+
+            const errFailRow = receiptRes.rows.find(
+              (r) => r.idempotency_key === `${input.idempotencyKey}:phase_c_err_fail`,
+            );
+            if (errFailRow !== undefined) {
+              const errRec = parseJsonRecord(errFailRow.result_json);
+              const errCode =
+                errRec['errorCode'] === 'VALIDATION_ERROR' ? 'VALIDATION_ERROR' : 'FORBIDDEN';
+              const errReason =
+                typeof errRec['reason'] === 'string' && errRec['reason'].trim().length > 0
+                  ? errRec['reason']
+                  : 'Prior staging build failed security validation';
+              throw new OpcError(errCode, errReason, {
+                proposalId: targetProposalId,
+                clientRequestKey,
+              });
+            }
+
+            const row = await loadSystemProposalInTx(
+              tx.client,
+              tx.companyId,
+              targetProposalId,
+              true,
+            );
+            if (row === null) {
+              throw new OpcError(
+                'NOT_FOUND_OR_FORBIDDEN',
+                'System change proposal not found or access denied',
+              );
+            }
+
+            const unknownRow = receiptRes.rows.find(
+              (r) => r.idempotency_key === `${input.idempotencyKey}:phase_c_unknown`,
+            );
+            if (
+              unknownRow !== undefined ||
+              row.rd_runtime_state === 'UNKNOWN' ||
+              row.rd_runtime_state === 'DISPATCHED'
+            ) {
+              const reason =
+                'Prior staging dispatch is UNKNOWN or incomplete; reconcile before retrying';
+              setDeniedAudit({
+                companyId: tx.companyId,
+                principalId: tx.actor.principalId,
+                operation: 'RouteOrgRequest',
+                targetType: 'system_change_proposal',
+                targetId: targetProposalId,
+                reason,
+                metadata: {
+                  action: 'execute_staging_patch_build_replay_unknown',
+                  clientRequestKey,
+                  rdRuntimeState: row.rd_runtime_state,
+                },
+              });
+              throw new OpcError('UNKNOWN_EXTERNAL_EFFECT', reason, {
+                proposalId: targetProposalId,
+                clientRequestKey,
+              });
+            }
+
+            if (row.rd_runtime_state === 'FAILED' || row.status === 'REJECTED') {
+              throw new OpcError(
+                'FORBIDDEN',
+                `Prior staging build failed validation (status=${row.status}, rdRuntimeState=${row.rd_runtime_state})`,
+                {
+                  proposalId: targetProposalId,
+                  clientRequestKey,
+                  status: row.status,
+                  rdRuntimeState: row.rd_runtime_state,
+                },
+              );
+            }
+
+            throw new OpcError(
+              'CONFLICT_CAS',
+              `Proposal staging build already progressed to status=${row.status}, rdRuntimeState=${row.rd_runtime_state}`,
+              {
+                proposalId: targetProposalId,
+                status: row.status,
+                rdRuntimeState: row.rd_runtime_state,
+              },
+            );
+          },
+        }),
+      bus,
     );
+
+    return {
+      commandId: phaseAResult.commandId,
+      operation: 'RouteOrgRequest',
+      companyId: phaseAResult.companyId,
+      actorPrincipalId: phaseAResult.actorPrincipalId,
+      replayed: true,
+      requestHash: phaseAResult.requestHash,
+      result: reviveStagingBuildResult(replayRes.result),
+    };
   }
 
   const preparedProposal = reviveSystemProposalRecord(phaseAResult.result);
@@ -2298,7 +2367,9 @@ export async function executeStagingPatchBuild(
       error instanceof OpcError &&
       (error.code === 'FORBIDDEN' || error.code === 'VALIDATION_ERROR')
     ) {
-      await bus.execute<SystemChangeProposalRecord>({
+      const errCode = error.code;
+      const errMessage = error.message;
+      await bus.execute<PhaseCErrFailReceipt>({
         command: 'RouteOrgRequest',
         companyId: input.companyId,
         actorPrincipalId: input.actorPrincipalId,
@@ -2307,7 +2378,7 @@ export async function executeStagingPatchBuild(
           action: 'staging_build_phase_c_error_fail',
           proposalId: targetProposalId,
           clientRequestKey,
-          code: error.code,
+          code: errCode,
         },
         resolveAuthContext: async (tx) =>
           await collectProposalCompanyContext(tx.client, tx.companyId, targetProposalId),
@@ -2324,7 +2395,9 @@ export async function executeStagingPatchBuild(
               'System change proposal not found or access denied',
             );
           }
-          assertSystemProposalTransition(row.status, 'REJECTED');
+          if (row.status !== 'REJECTED') {
+            assertSystemProposalTransition(row.status, 'REJECTED');
+          }
           const updatedRes = await tx.client.query<RawSystemChangeProposalRow>(
             `UPDATE opc.system_change_proposal
              SET status = 'REJECTED',
@@ -2343,16 +2416,21 @@ export async function executeStagingPatchBuild(
             targetId: targetProposalId,
             commandReceiptId: null,
             decision: 'DENY',
-            reason: error.message,
+            reason: errMessage,
             metadata: { action: 'execute_staging_patch_build', clientRequestKey },
           });
           const proposal = mapSystemProposalRow(updatedRes.rows[0]!);
+          const errReceipt: PhaseCErrFailReceipt = {
+            errorCode: errCode,
+            reason: errMessage,
+            proposal,
+          };
           return {
-            result: proposal,
-            receiptResult: serializeForReceipt(proposal) as SystemChangeProposalRecord,
+            result: errReceipt,
+            receiptResult: serializeForReceipt(errReceipt) as PhaseCErrFailReceipt,
             targetType: 'system_change_proposal',
             targetId: targetProposalId,
-            auditSummary: `Staging build failed security validation: ${error.message}`,
+            auditSummary: `Staging build failed security validation: ${errMessage}`,
             events: [
               {
                 eventType: 'STAGING_BUILD_FAILED',
@@ -2362,7 +2440,7 @@ export async function executeStagingPatchBuild(
                 payload: {
                   proposalId: targetProposalId,
                   rdClientRequestKey: clientRequestKey,
-                  reason: error.message,
+                  reason: errMessage,
                 },
               },
             ],
@@ -2693,6 +2771,7 @@ async function assertProposalReadyForAttestationInTx(params: {
   readonly sourceDigest: string;
   readonly dependenciesLockDigest: string;
   readonly sandboxImageDigest: string;
+  readonly rdCostMicroUsd: MicroUsd;
   readonly setDeniedAudit: (entry: DeniedAuditEntry) => void;
 }): Promise<RawSystemChangeProposalRow> {
   const row = await loadSystemProposalInTx(
@@ -2791,6 +2870,49 @@ async function assertProposalReadyForAttestationInTx(params: {
       },
     });
     throw new OpcError('CONFLICT_CAS', reason, { proposalId: params.targetProposalId });
+  }
+
+  const completedEventRes = await params.client.query<{
+    readonly rd_cost_micro_usd: string | null;
+  }>(
+    `SELECT payload_json->>'rdCostMicroUsd' AS rd_cost_micro_usd
+     FROM opc.outbox_event
+     WHERE company_id = $1
+       AND aggregate_type = 'system_change_proposal'
+       AND aggregate_id = $2
+       AND event_type = 'STAGING_BUILD_COMPLETED'
+       AND payload_json->>'candidateHash' = $3
+     ORDER BY stream_sequence DESC
+     LIMIT 1`,
+    [params.companyId, params.targetProposalId, row.candidate_hash],
+  );
+  const rawRecordedRdCost = completedEventRes.rows[0]?.rd_cost_micro_usd;
+  if (rawRecordedRdCost !== undefined && rawRecordedRdCost !== null) {
+    const recordedRdCost = nonNegativeMicroUsd(
+      parseBigIntColumn(rawRecordedRdCost, 'outbox_event.payload_json.rdCostMicroUsd'),
+    );
+    if (params.rdCostMicroUsd < recordedRdCost) {
+      const reason = `Attestation rdCostMicroUsd (${params.rdCostMicroUsd.toString()}) is below recorded staging build cost (${recordedRdCost.toString()})`;
+      params.setDeniedAudit({
+        companyId: params.companyId,
+        principalId: params.actorPrincipalId,
+        operation: 'VerifyStep',
+        targetType: 'system_change_proposal',
+        targetId: params.targetProposalId,
+        reason,
+        metadata: {
+          action: 'verify_staging_build_attestation',
+          recordedRdCostMicroUsd: recordedRdCost.toString(),
+          claimedRdCostMicroUsd: params.rdCostMicroUsd.toString(),
+          candidateHash: row.candidate_hash,
+        },
+      });
+      throw new OpcError('CONFLICT_CAS', reason, {
+        proposalId: params.targetProposalId,
+        recordedRdCostMicroUsd: recordedRdCost.toString(),
+        claimedRdCostMicroUsd: params.rdCostMicroUsd.toString(),
+      });
+    }
   }
 
   return row;
@@ -2902,6 +3024,7 @@ export async function verifyStagingBuildAttestation(
             sourceDigest,
             dependenciesLockDigest,
             sandboxImageDigest,
+            rdCostMicroUsd,
             setDeniedAudit,
           });
           const proposal = mapSystemProposalRow(row);
@@ -2917,17 +3040,75 @@ export async function verifyStagingBuildAttestation(
     bus,
   );
 
-  // If preflight replayed, return existing :verify receipt if already committed (avoiding redundant Docker run)
+  // If preflight replayed, check existing :verify receipt via VerifyStep (no view.query needed) and validate live proposal state
   if (preflightRes.replayed) {
-    const cachedVerify = await lookupCommandReceiptInTx<VerifyStagingBuildAttestationResult>(bus, {
-      companyId: input.companyId,
-      actorPrincipalId: input.actorPrincipalId,
-      targetId: targetProposalId,
-      targetType: 'system_change_proposal',
-      command: 'VerifyStep',
-      idempotencyKey: `${input.idempotencyKey}:verify`,
-      viewName: 'LookupVerifyAttestationReplay',
-    });
+    let cachedVerify: VerifyStagingBuildAttestationResult | null = null;
+    try {
+      const replayCheckRes = await executeWithDeniedAudit(
+        async (setDeniedAudit) =>
+          await bus.execute<VerifyStagingBuildAttestationResult>({
+            command: 'VerifyStep',
+            companyId: input.companyId,
+            actorPrincipalId: input.actorPrincipalId,
+            idempotencyKey: `${input.idempotencyKey}:verify_replay`,
+            payload: {
+              action: 'verify_staging_attestation_replay',
+              ...canonicalVerifyParams,
+            },
+            resolveAuthContext: async (tx) =>
+              await resolveSystemProposalVerifyAuthContext(tx, targetProposalId, setDeniedAudit),
+            handler: async (tx) => {
+              const receiptRes = await tx.client.query<{ readonly result_json: unknown }>(
+                `SELECT result_json
+                 FROM opc.command_receipt
+                 WHERE company_id = $1
+                   AND principal_id = $2
+                   AND operation = 'VerifyStep'
+                   AND status = 'SUCCEEDED'
+                   AND idempotency_key = $3
+                 LIMIT 1`,
+                [tx.companyId, tx.actor.principalId, `${input.idempotencyKey}:verify`],
+              );
+              const found = receiptRes.rows[0];
+              if (found !== undefined) {
+                const revived = reviveVerifyAttestationResult(
+                  found.result_json as VerifyStagingBuildAttestationResult,
+                );
+                return {
+                  result: revived,
+                  receiptResult: serializeForReceipt(revived) as VerifyStagingBuildAttestationResult,
+                  targetType: 'build_attestation',
+                  targetId: revived.attestation.attestationId,
+                  auditSummary: `Replayed BuildAttestation verification ${revived.attestation.attestationId} for proposal ${targetProposalId}`,
+                };
+              }
+
+              await assertProposalReadyForAttestationInTx({
+                client: tx.client,
+                companyId: tx.companyId,
+                actorPrincipalId: tx.actor.principalId,
+                actorKind: tx.actor.kind,
+                targetProposalId,
+                computedDiffDigest,
+                sourceDigest,
+                dependenciesLockDigest,
+                sandboxImageDigest,
+                rdCostMicroUsd,
+                setDeniedAudit,
+              });
+
+              throw new ReplayPendingSettlementError();
+            },
+          }),
+        bus,
+      );
+      cachedVerify = reviveVerifyAttestationResult(replayCheckRes.result);
+    } catch (error: unknown) {
+      if (!(error instanceof ReplayPendingSettlementError)) {
+        throw error;
+      }
+    }
+
     if (cachedVerify !== null) {
       return {
         commandId: preflightRes.commandId,
@@ -2936,7 +3117,7 @@ export async function verifyStagingBuildAttestation(
         actorPrincipalId: preflightRes.actorPrincipalId,
         replayed: true,
         requestHash: preflightRes.requestHash,
-        result: reviveVerifyAttestationResult(cachedVerify),
+        result: cachedVerify,
       };
     }
   }
@@ -2996,6 +3177,7 @@ export async function verifyStagingBuildAttestation(
             sourceDigest,
             dependenciesLockDigest,
             sandboxImageDigest,
+            rdCostMicroUsd,
             setDeniedAudit,
           });
 
@@ -3056,14 +3238,28 @@ export async function verifyStagingBuildAttestation(
             combinedRegressionPassed,
           });
 
+          const reportedCiCost =
+            ciResult.ciCostMicroUsd !== undefined
+              ? nonNegativeMicroUsd(ciResult.ciCostMicroUsd)
+              : ciCostMicroUsd;
           const effectiveCiCostMicroUsd = nonNegativeMicroUsd(
-            ciResult.ciCostMicroUsd ?? ciCostMicroUsd,
+            reportedCiCost > ciCostMicroUsd ? reportedCiCost : ciCostMicroUsd,
+          );
+          const priorCiRes = await tx.client.query<{ readonly total_ci: string }>(
+            `SELECT COALESCE(SUM(ci_cost_micro_usd), 0)::text AS total_ci
+             FROM opc.build_attestation
+             WHERE company_id = $1 AND proposal_id = $2`,
+            [tx.companyId, targetProposalId],
+          );
+          const priorCiCost = parseBigIntColumn(
+            priorCiRes.rows[0]?.total_ci ?? '0',
+            'build_attestation.ci_cost_micro_usd_sum',
           );
           const costCap = parseBigIntColumn(
             row.cost_cap_micro_usd,
             'system_change_proposal.cost_cap_micro_usd',
           );
-          const budgetOk = rdCostMicroUsd + effectiveCiCostMicroUsd <= costCap;
+          const budgetOk = rdCostMicroUsd + priorCiCost + effectiveCiCostMicroUsd <= costCap;
 
           let finalVerdict: EvaluationVerdict;
           if (!fwEval.firewallDecision.allowed || !budgetOk) {
@@ -3073,7 +3269,8 @@ export async function verifyStagingBuildAttestation(
           } else if (
             ciVerdict === 'PASS' &&
             sampleSize >= minRequiredSamples &&
-            observedPasses > 0
+            observedPasses > 0 &&
+            observedPasses === sampleSize - unknownCount
           ) {
             finalVerdict = 'PASS';
           } else {
@@ -3235,6 +3432,7 @@ export async function verifyStagingBuildAttestation(
               observedPasses,
               unknownCount,
               rdCostMicroUsd: rdCostMicroUsd.toString(),
+              priorCiCostMicroUsd: priorCiCost.toString(),
               ciCostMicroUsd: effectiveCiCostMicroUsd.toString(),
               budgetOk,
               nextStatus,
