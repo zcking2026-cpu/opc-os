@@ -716,9 +716,71 @@ export class OpcServerBackgroundRuntime {
                  AND sd.step_id = s.id
                  AND dep.status <> 'SUCCEEDED'
              )
+             AND (
+               s.execution_tier = 'T0'
+               OR (
+                 $2::boolean = true
+                 AND EXISTS (
+                   SELECT 1
+                   FROM opc.principal p_settle
+                   JOIN opc.grant_record g_settle
+                     ON g_settle.company_id = p_settle.company_id
+                    AND g_settle.principal_id = p_settle.id
+                    AND g_settle.revoked_at IS NULL
+                    AND (g_settle.expires_at IS NULL OR g_settle.expires_at > clock_timestamp())
+                   WHERE p_settle.company_id = s.company_id
+                     AND p_settle.active = true
+                     AND p_settle.kind IN ('human', 'service')
+                     AND g_settle.permission = 'usage.settle'
+                 )
+                 AND (
+                   (
+                     COALESCE(s.envelope_id, t.envelope_id) IS NOT NULL
+                     AND EXISTS (
+                       SELECT 1
+                       FROM opc.envelope e_bound
+                       JOIN opc.budget_account ba_bound
+                         ON ba_bound.company_id = e_bound.company_id
+                        AND ba_bound.id = e_bound.account_id
+                       WHERE e_bound.company_id = s.company_id
+                         AND e_bound.id = COALESCE(s.envelope_id, t.envelope_id)
+                         AND ba_bound.frozen = false
+                         AND e_bound.free > 0
+                     )
+                   )
+                   OR (
+                     COALESCE(s.envelope_id, t.envelope_id) IS NULL
+                     AND EXISTS (
+                       SELECT 1
+                       FROM opc.envelope e_fallback
+                       JOIN opc.budget_account ba_fallback
+                         ON ba_fallback.company_id = e_fallback.company_id
+                        AND ba_fallback.id = e_fallback.account_id
+                       WHERE e_fallback.company_id = s.company_id
+                         AND ba_fallback.frozen = false
+                         AND e_fallback.free > 0
+                     )
+                   )
+                 )
+               )
+             )
+             AND EXISTS (
+               SELECT 1
+               FROM opc.principal p_work
+               JOIN opc.grant_record g_work
+                 ON g_work.company_id = p_work.company_id
+                AND g_work.principal_id = p_work.id
+                AND g_work.revoked_at IS NULL
+                AND (g_work.expires_at IS NULL OR g_work.expires_at > clock_timestamp())
+               WHERE p_work.company_id = s.company_id
+                 AND p_work.active = true
+                 AND p_work.kind IN ('agent', 'service')
+                 AND (p_work.kind <> 'agent' OR p_work.agent_lifecycle = 'ACTIVE')
+                 AND g_work.permission = 'step.claim'
+             )
            ORDER BY t.priority DESC, s.created_at ASC
            LIMIT $1`,
-          [this.#maxStepsPerTick],
+          [this.#maxStepsPerTick, this.#modelGateway !== undefined],
         );
 
         for (const candidate of stepsRes.rows) {
@@ -865,7 +927,7 @@ export class OpcServerBackgroundRuntime {
         `SELECT e.id
          FROM opc.envelope e
          JOIN opc.budget_account ba ON ba.company_id = e.company_id AND ba.id = e.account_id
-         WHERE e.company_id = $1 AND ba.frozen = false
+         WHERE e.company_id = $1 AND ba.frozen = false AND e.free > 0
          ORDER BY e.created_at ASC
          LIMIT 1`,
         [cid],
@@ -947,7 +1009,7 @@ export class OpcServerBackgroundRuntime {
         idempotencyKey: `bg-settle:${candidate.step_id}:${execOutcome.runId}:${execOutcome.status}:${execOutcome.modelCalls}`,
         envelopeId: toEnvelopeId(targetEnvelopeId),
         providerAccount: providerAccountId ?? 'model-gateway',
-        billLine: 'background_harness_execution',
+        billLine: `bg:${candidate.step_id}:${execOutcome.runId}:${execOutcome.status}:${execOutcome.modelCalls}`,
         amountMicroUsd: nonNegativeMicroUsd(totalIncurred),
         taskId: toTaskId(candidate.task_id),
         stepId: toStepId(candidate.step_id),

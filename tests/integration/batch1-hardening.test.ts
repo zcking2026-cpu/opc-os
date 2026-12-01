@@ -679,24 +679,91 @@ describe('Batch 1 Hardening (M0-M2 CrossVerify Remediation)', () => {
       );
       expect(BigInt(subAfterRecover.rows[0]!.acked_seq)).toBeGreaterThan(0n);
 
-      // F-008: Verify non-wildcard subscription delivers every authorized event returned by readEvents without silently acking undelivered events
+      // F-008 & F-010: Verify non-wildcard aggregate-scoped subscription delivers exact matching event (where scope_ref != event_type) and only acks after HTTP 200
+      const scopedTask = await createTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-scoped-webhook-1',
+        title: 'Scoped Webhook Task',
+        steps: [
+          {
+            stepKey: 's1',
+            executionTier: 'T0',
+            capabilityRef: 'text.dedupe_lines',
+            input: { text: 'scoped\nscoped\n' },
+          },
+        ],
+      });
+      const scopedRef = `task:${scopedTask.result.taskId}`;
       const scopedSubRes = await configureEventSubscription(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: seeded.founderPrincipalId,
         purpose: SYSTEM_WEBHOOK_OUTBOX_PURPOSE,
-        scopeRef: 'scoped.audit.stream',
+        scopeRef: scopedRef,
       });
-      const beforeScopedCount = webhookServer.deliveries.filter((d) => d.statusCode === 200).length;
-      const tickScoped = await restartedRuntime.tick();
-      const afterScopedCount = webhookServer.deliveries.filter((d) => d.statusCode === 200).length;
-      const scopedAckRes = await pool.query<{ readonly acked_seq: string; readonly base_outbox_seq: string }>(
+
+      // Emit a real event matching aggregate_type:aggregate_id (event_type = 'task.transitioned' != scopeRef)
+      await transitionTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-scoped-webhook-ready',
+        taskId: scopedTask.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+      });
+
+      const scopedEventRes = await pool.query<{
+        readonly id: string;
+        readonly stream_sequence: string;
+        readonly event_type: string;
+      }>(
+        `SELECT id, stream_sequence, event_type
+         FROM opc.outbox_event
+         WHERE company_id = $1
+           AND aggregate_type = 'task'
+           AND aggregate_id = $2
+           AND stream_sequence > $3
+         ORDER BY stream_sequence ASC`,
+        [seeded.companyId, scopedTask.result.taskId, scopedSubRes.result.baseOutboxSeq],
+      );
+      expect(scopedEventRes.rows.length).toBeGreaterThanOrEqual(1);
+      const targetScopedEvent = scopedEventRes.rows[0]!;
+      expect(targetScopedEvent.event_type).not.toBe(scopedRef);
+
+      // Fail webhook -> scoped subscription cursor MUST NOT advance
+      webhookServer.setShouldFail(true);
+      await restartedRuntime.tick();
+      const scopedBeforeRecover = await pool.query<{
+        readonly acked_seq: string;
+        readonly base_outbox_seq: string;
+      }>(
         'SELECT acked_seq, base_outbox_seq FROM opc.event_subscription WHERE company_id = $1 AND id = $2',
         [seeded.companyId, scopedSubRes.result.subscriptionId],
       );
-      const ackedDelta =
-        BigInt(scopedAckRes.rows[0]!.acked_seq) - BigInt(scopedAckRes.rows[0]!.base_outbox_seq);
-      expect(afterScopedCount - beforeScopedCount).toBe(tickScoped.deliveredWebhooks);
-      expect(BigInt(afterScopedCount - beforeScopedCount)).toBe(ackedDelta);
+      expect(BigInt(scopedBeforeRecover.rows[0]!.acked_seq)).toBe(
+        BigInt(scopedBeforeRecover.rows[0]!.base_outbox_seq),
+      );
+
+      // Recover webhook -> exact scoped event ID MUST be delivered with HTTP 200 and cursor MUST advance to it
+      webhookServer.setShouldFail(false);
+      const beforeScopedCount = webhookServer.deliveries.filter((d) => d.statusCode === 200).length;
+      const tickScoped = await restartedRuntime.tick();
+      const okAfterScoped = webhookServer.deliveries.filter((d) => d.statusCode === 200);
+      expect(tickScoped.deliveredWebhooks).toBeGreaterThanOrEqual(1);
+      expect(okAfterScoped.length - beforeScopedCount).toBeGreaterThanOrEqual(1);
+      expect(
+        okAfterScoped
+          .slice(beforeScopedCount)
+          .some((d) => d.headers['x-opc-event-id'] === targetScopedEvent.id),
+      ).toBe(true);
+
+      const scopedAckRes = await pool.query<{ readonly acked_seq: string }>(
+        'SELECT acked_seq FROM opc.event_subscription WHERE company_id = $1 AND id = $2',
+        [seeded.companyId, scopedSubRes.result.subscriptionId],
+      );
+      expect(BigInt(scopedAckRes.rows[0]!.acked_seq)).toBeGreaterThanOrEqual(
+        BigInt(targetScopedEvent.stream_sequence),
+      );
     });
   });
 
@@ -883,6 +950,300 @@ describe('Batch 1 Hardening (M0-M2 CrossVerify Remediation)', () => {
         [seeded.companyId, expireStepId],
       );
       expect(stepExpired.rows[0]!.status).toBe('FAILED');
+    });
+  });
+
+  it('B1 F-006 & F-009: settles multiple consecutive positive-cost executions for the same provider account and prevents ineligible steps from starving runnable steps', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const artifactDir = await mkdtemp(join(tmpdir(), 'opc-batch1-multi-'));
+      cleanupCallbacks.push(async () => rm(artifactDir, { recursive: true, force: true }));
+
+      const sseServer = await startLoopbackSseServer(
+        JSON.stringify({
+          type: 'complete',
+          outputText: 'multi-settlement-ok',
+          summary: 'Completed positive-cost T1 step',
+        }),
+      );
+      cleanupCallbacks.push(() => sseServer.close());
+
+      const baseEnv = {
+        OPC_DATABASE_URL: 'postgresql://opc:opc_dev_only@127.0.0.1:54329/opc_dev',
+        OPC_ARTIFACT_DIR: artifactDir,
+        OPC_MODEL_BASE_URL: sseServer.baseUrl,
+        OPC_MODEL_API_KEY: 'loopback-key',
+        OPC_MODEL_DEFAULT: 'gpt-4o-mini-loopback',
+      };
+
+      // Part 1 (F-006): Two consecutive positive-cost T1 executions on the same company & provider account MUST both settle cleanly
+      const prodDeps = createProductionServerDepsFromEnv(baseEnv, {
+        pool,
+        autoStartWorkers: false,
+      });
+      const app = createOpcServer(prodDeps);
+      cleanupCallbacks.push(() => app.close());
+      const runtime = getOpcServerBackgroundRuntime(app)!;
+      const bus = prodDeps.bus!;
+
+      const seeded = await bootstrapCompany(pool, {
+        companyName: 'Multi-Settle & Anti-Starvation Corp',
+        capMicroUsd: microUsd(10_000_000n),
+        quotaPolicy: DEFAULT_QUOTA,
+        idempotencyKey: 'boot-multi-1',
+      });
+
+      const fundedEnv = await openEnvelope(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'env-multi-funded',
+        accountId: seeded.budgetAccountId,
+        capMicroUsd: microUsd(5_000_000n),
+      });
+
+      const zeroEnv = await openEnvelope(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'env-multi-zero',
+        accountId: seeded.budgetAccountId,
+        capMicroUsd: microUsd(0n),
+      });
+
+      const worker = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'p-multi-worker',
+        kind: 'agent',
+        name: 'Multi Worker',
+        permissions: [
+          'step.claim',
+          'step.result.submit',
+          'view.query',
+          'org.request.route',
+          'action.prepare',
+        ],
+      });
+
+      const t1First = await createTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-multi-t1-a',
+        title: 'Consecutive Billable Task A',
+        envelopeId: fundedEnv.result.envelopeId,
+        steps: [
+          {
+            stepKey: 's1',
+            executionTier: 'T1',
+            input: { prompt: 'First paid call' },
+            assignedPrincipalId: worker.result.principalId,
+            envelopeId: fundedEnv.result.envelopeId,
+          },
+        ],
+      });
+      await transitionTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-multi-t1-a-ready',
+        taskId: t1First.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+      });
+
+      const t1Second = await createTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-multi-t1-b',
+        title: 'Consecutive Billable Task B',
+        envelopeId: fundedEnv.result.envelopeId,
+        steps: [
+          {
+            stepKey: 's1',
+            executionTier: 'T1',
+            input: { prompt: 'Second paid call' },
+            assignedPrincipalId: worker.result.principalId,
+            envelopeId: fundedEnv.result.envelopeId,
+          },
+        ],
+      });
+      await transitionTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-multi-t1-b-ready',
+        taskId: t1Second.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+      });
+
+      const multiTick = await runtime.tick();
+      expect(multiTick.errors).toEqual([]);
+      expect(multiTick.executedSteps).toBe(2);
+
+      const usageRows = await pool.query<{
+        readonly task_id: string;
+        readonly provider_account: string;
+        readonly bill_line: string;
+        readonly amount: string;
+      }>(
+        `SELECT task_id, provider_account, bill_line, amount
+         FROM opc.usage_entry
+         WHERE company_id = $1 AND task_id = ANY($2::uuid[])
+         ORDER BY created_at ASC`,
+        [seeded.companyId, [t1First.result.taskId, t1Second.result.taskId] as TaskId[]],
+      );
+      expect(usageRows.rows).toHaveLength(2);
+      expect(usageRows.rows[0]!.provider_account).toBe(usageRows.rows[1]!.provider_account);
+      expect(usageRows.rows[0]!.bill_line).not.toBe(usageRows.rows[1]!.bill_line);
+      expect(BigInt(usageRows.rows[0]!.amount) + BigInt(usageRows.rows[1]!.amount)).toBe(360n);
+
+      const envConservation = await pool.query<{
+        readonly cap: string;
+        readonly free: string;
+        readonly delegated: string;
+        readonly held: string;
+        readonly risk: string;
+        readonly actual: string;
+      }>(
+        'SELECT cap, free, delegated, held, risk, actual FROM opc.envelope WHERE company_id = $1 AND id = $2',
+        [seeded.companyId, fundedEnv.result.envelopeId],
+      );
+      const envRow = envConservation.rows[0]!;
+      expect(BigInt(envRow.actual)).toBe(360n);
+      expect(
+        BigInt(envRow.free) +
+          BigInt(envRow.delegated) +
+          BigInt(envRow.held) +
+          BigInt(envRow.risk) +
+          BigInt(envRow.actual),
+      ).toBe(BigInt(envRow.cap));
+
+      // Part 2 (F-009A): Two high-priority T1 steps with exhausted (zero-free) budget MUST NOT starve a lower-priority funded T1 step when maxStepsPerTick=1
+      for (const idx of [1, 2]) {
+        const blocked = await createTask(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: `task-starve-zero-${idx}`,
+          title: `High-Priority Zero-Budget T1 #${idx}`,
+          priority: 95,
+          envelopeId: zeroEnv.result.envelopeId,
+          steps: [
+            {
+              stepKey: 's1',
+              executionTier: 'T1',
+              input: { prompt: 'Unfunded high priority' },
+              assignedPrincipalId: worker.result.principalId,
+              envelopeId: zeroEnv.result.envelopeId,
+            },
+          ],
+        });
+        await transitionTask(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: `task-starve-zero-${idx}-ready`,
+          taskId: blocked.result.taskId,
+          targetStatus: 'READY',
+          expectedVersion: 1,
+        });
+      }
+
+      const lowPriorityFundedT1 = await createTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-starve-low-funded',
+        title: 'Low-Priority Funded T1',
+        priority: 10,
+        envelopeId: fundedEnv.result.envelopeId,
+        steps: [
+          {
+            stepKey: 's1',
+            executionTier: 'T1',
+            input: { prompt: 'Should run despite unfunded higher-priority steps' },
+            assignedPrincipalId: worker.result.principalId,
+            envelopeId: fundedEnv.result.envelopeId,
+          },
+        ],
+      });
+      await transitionTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-starve-low-funded-ready',
+        taskId: lowPriorityFundedT1.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+      });
+
+      const cappedApp = createOpcServer({
+        ...prodDeps,
+        backgroundWorkers: {
+          enabled: true,
+          autoStart: false,
+          maxStepsPerTick: 1,
+        },
+      });
+      cleanupCallbacks.push(() => cappedApp.close());
+      const cappedRuntime = getOpcServerBackgroundRuntime(cappedApp)!;
+
+      const antiStarveBudgetTick = await cappedRuntime.tick();
+      expect(antiStarveBudgetTick.errors).toEqual([]);
+      expect(antiStarveBudgetTick.executedSteps).toBe(1);
+
+      const lowFundedStatus = await pool.query<{ readonly status: string }>(
+        'SELECT status FROM opc.task WHERE company_id = $1 AND id = $2',
+        [seeded.companyId, lowPriorityFundedT1.result.taskId],
+      );
+      expect(lowFundedStatus.rows[0]!.status).toBe('VERIFYING');
+
+      // Part 3 (F-009B): Without modelGateway configured and maxStepsPerTick=1, high-priority T1 steps MUST NOT starve a lower-priority T0 step
+      const lowPriorityT0 = await createTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-starve-low-t0',
+        title: 'Low-Priority Runnable T0',
+        priority: 5,
+        steps: [
+          {
+            stepKey: 's1',
+            executionTier: 'T0',
+            capabilityRef: 'text.dedupe_lines',
+            input: { text: 'x\nx\ny\n' },
+            assignedPrincipalId: worker.result.principalId,
+          },
+        ],
+      });
+      await transitionTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-starve-low-t0-ready',
+        taskId: lowPriorityT0.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+      });
+
+      const noModelDeps = createProductionServerDepsFromEnv(
+        {
+          OPC_DATABASE_URL: 'postgresql://opc:opc_dev_only@127.0.0.1:54329/opc_dev',
+          OPC_ARTIFACT_DIR: artifactDir,
+        },
+        { pool, autoStartWorkers: false },
+      );
+      const noModelApp = createOpcServer({
+        ...noModelDeps,
+        backgroundWorkers: {
+          enabled: true,
+          autoStart: false,
+          maxStepsPerTick: 1,
+        },
+      });
+      cleanupCallbacks.push(() => noModelApp.close());
+      const noModelRuntime = getOpcServerBackgroundRuntime(noModelApp)!;
+
+      const antiStarveNoModelTick = await noModelRuntime.tick();
+      expect(antiStarveNoModelTick.errors).toEqual([]);
+      expect(antiStarveNoModelTick.executedSteps).toBe(1);
+
+      const lowT0Status = await pool.query<{ readonly status: string }>(
+        'SELECT status FROM opc.task WHERE company_id = $1 AND id = $2',
+        [seeded.companyId, lowPriorityT0.result.taskId],
+      );
+      expect(lowT0Status.rows[0]!.status).toBe('VERIFYING');
     });
   });
 });
