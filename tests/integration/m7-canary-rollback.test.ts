@@ -13,6 +13,7 @@ import {
   listRollbackLogs,
   recordCanaryTelemetryAndGuard,
   registerComputePool,
+  releaseComputeLease,
   runSelfDiagnosisScan,
   updateComputePoolObservation,
   verifyStagingBuildAttestation,
@@ -702,6 +703,27 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
       });
       expect(obsRes.result.observation.actionTaken).toBe('CONTINUE');
 
+      // 12b. qualityNonInferior: false blocks PROMOTE (FORBIDDEN + DENY audit)
+      const deniesBeforeQualityPromote = await countDeniedAudits(pool, companyA.companyId);
+      await expectOpcErrorCode(
+        issueSystemReleaseDecision(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: humanApprover.result.principalId,
+          idempotencyKey: 'dec-promote-quality-fail',
+          proposalId,
+          attestationId,
+          decision: 'PROMOTE',
+          currentBaselineHash: baselineHash,
+          expiresAtIso: futureIso,
+          rolloutPolicy: { initialTrafficBps: 500 },
+          fullCostComparison: validCostComparison,
+          qualityNonInferior: false,
+          securityGatesPassed: true,
+        }),
+        'FORBIDDEN',
+      );
+      expect(await countDeniedAudits(pool, companyA.companyId)).toBe(deniesBeforeQualityPromote + 1);
+
       // 13. Valid PROMOTE now succeeds and transitions rollout -> PROMOTED and proposal -> ACTIVE
       const promoteRes = await issueSystemReleaseDecision(bus, {
         companyId: companyA.companyId,
@@ -721,6 +743,110 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
       expect(promoteRes.result.proposal.status).toBe('ACTIVE');
       expect(promoteRes.result.rollout!.status).toBe('PROMOTED');
       expect(promoteRes.result.rollout!.currentTrafficBps).toBe(2_000);
+
+      // 14. REVOKE on an ACTIVE proposal with a PROMOTED rollout transitions ACTIVE -> QUARANTINED and PROMOTED -> QUARANTINED
+      const revokeActiveRes = await issueSystemReleaseDecision(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: humanApprover.result.principalId,
+        idempotencyKey: 'dec-revoke-active-promoted',
+        proposalId,
+        attestationId,
+        decision: 'REVOKE',
+        currentBaselineHash: baselineHash,
+        expiresAtIso: futureIso,
+        rolloutPolicy: { initialTrafficBps: 0 },
+        fullCostComparison: validCostComparison,
+        qualityNonInferior: false,
+        securityGatesPassed: true,
+        reason: 'Post-promotion human revoke',
+      });
+      expect(revokeActiveRes.result.decision.decision).toBe('REVOKE');
+      expect(revokeActiveRes.result.proposal.status).toBe('QUARANTINED');
+      expect(revokeActiveRes.result.rollout!.status).toBe('QUARANTINED');
+      expect(revokeActiveRes.result.rollout!.currentTrafficBps).toBe(0);
+      expect(revokeActiveRes.result.rollout!.fencedWorkerEpoch).toBe(2n);
+      expect(revokeActiveRes.result.rollbackLog).not.toBeNull();
+
+      // 15. CANARY rejected with BUDGET_EXCEEDED + DENY audit when cumulative R&D + CI exceeds proposal.costCapMicroUsd
+      const budgetSeed = await seedExperimentProposalAndAttestation(bus, {
+        companyId: companyA.companyId,
+        proposerPrincipalId: proposerAgent.result.principalId,
+        implementerPrincipalId: implementerAgent.result.principalId,
+        verifierPrincipalId: verifierService.result.principalId,
+        scopeRef: 'packages/runtime/src/context/budget-overrun-canary.ts',
+        baselineHash,
+        keyPrefix: 'rel-budget-overrun',
+        costCapMicroUsd: 100_000n,
+        rdCostMicroUsd: 50_000n,
+        ciCostMicroUsd: 40_000n,
+      });
+      const existingAttRow = await pool.query<{
+        readonly candidate_hash: string;
+        readonly source_digest: string;
+        readonly diff_digest: string;
+        readonly dependencies_lock_digest: string;
+        readonly sandbox_image_digest: string;
+      }>(
+        `SELECT candidate_hash, source_digest, diff_digest, dependencies_lock_digest, sandbox_image_digest
+         FROM opc.build_attestation WHERE id = $1`,
+        [budgetSeed.attestationId],
+      );
+      const attMeta = existingAttRow.rows[0]!;
+      await pool.query(
+        `INSERT INTO opc.build_attestation (
+           id, company_id, proposal_id, baseline_hash, candidate_hash, scope_ref,
+           source_digest, diff_digest, dependencies_lock_digest, sandbox_image_digest,
+           network_mode, prod_creds_present, firewall_passed, ast_blast_radius_json,
+           proposer_principal_id, implementer_principal_id, verifier_principal_id,
+           sample_size, observed_passes, unknown_count, verdict,
+           rd_cost_micro_usd, ci_cost_micro_usd, attestation_digest
+         ) VALUES (
+           $1, $2, $3, $4, $5, 'packages/runtime/src/context/budget-overrun-canary.ts',
+           $6, $7, $8, $9,
+           'none', false, true, '{}'::jsonb,
+           $10, $11, $12,
+           1, 0, 1, 'UNKNOWN',
+           50000, 30000, $13
+         )`,
+        [
+          randomUUID(),
+          companyA.companyId,
+          budgetSeed.proposalId,
+          baselineHash,
+          attMeta.candidate_hash,
+          attMeta.source_digest,
+          attMeta.diff_digest,
+          attMeta.dependencies_lock_digest,
+          attMeta.sandbox_image_digest,
+          proposerAgent.result.principalId,
+          implementerAgent.result.principalId,
+          verifierService.result.principalId,
+          sha256Hex('extra-unknown-ci-cost'),
+        ],
+      );
+      const deniesBeforeBudgetCanary = await countDeniedAudits(pool, companyA.companyId);
+      await expectOpcErrorCode(
+        issueSystemReleaseDecision(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: humanApprover.result.principalId,
+          idempotencyKey: 'dec-canary-budget-exceeded',
+          proposalId: budgetSeed.proposalId,
+          attestationId: budgetSeed.attestationId,
+          decision: 'CANARY',
+          currentBaselineHash: baselineHash,
+          expiresAtIso: futureIso,
+          rolloutPolicy: { initialTrafficBps: 500 },
+          fullCostComparison: {
+            baselineFullCostMicroUsd: microUsd(500_000n),
+            candidateMaintenanceMicroUsd: microUsd(20_000n),
+            candidateExecutionMicroUsd: microUsd(20_000n),
+          },
+          qualityNonInferior: true,
+          securityGatesPassed: true,
+        }),
+        'BUDGET_EXCEEDED',
+      );
+      expect(await countDeniedAudits(pool, companyA.companyId)).toBe(deniesBeforeBudgetCanary + 1);
     });
   }, 45_000);
 
@@ -870,6 +996,44 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
         securityGatesPassed: true,
       });
       expect(p2Canary.result.rollout!.status).toBe('CANARY_ACTIVE');
+
+      // Record healthy canary telemetry on P2, then attempt PROMOTE without combinedRegressionPassed -> FORBIDDEN + DENY audit
+      await recordCanaryTelemetryAndGuard(bus, {
+        companyId: company.companyId,
+        actorPrincipalId: approver.result.principalId,
+        idempotencyKey: 'mtx-p2-tel-ok',
+        rolloutId: p2Canary.result.rollout!.rolloutId,
+        requestedTrafficBps: 400,
+        sampleSize: 10,
+        observedPasses: 10,
+        unknownCount: 0,
+        errorBudgetRemainingBps: 900,
+        sloBreached: false,
+        securityAlert: false,
+        qualityRegression: false,
+        incrementalCostMicroUsd: microUsd(5_000n),
+        combinedRegressionPassed: true,
+      });
+      const deniesBeforePromoteOverlap = await countDeniedAudits(pool, company.companyId);
+      await expectOpcErrorCode(
+        issueSystemReleaseDecision(bus, {
+          companyId: company.companyId,
+          actorPrincipalId: approver.result.principalId,
+          idempotencyKey: 'mtx-p2-promote-overlap-deny',
+          proposalId: p2.proposalId,
+          attestationId: p2.attestationId,
+          decision: 'PROMOTE',
+          currentBaselineHash: baselineHash,
+          expiresAtIso: futureIso,
+          combinedRegressionPassed: false,
+          rolloutPolicy: { initialTrafficBps: 400 },
+          fullCostComparison: costOk,
+          qualityNonInferior: true,
+          securityGatesPassed: true,
+        }),
+        'FORBIDDEN',
+      );
+      expect(await countDeniedAudits(pool, company.companyId)).toBe(deniesBeforePromoteOverlap + 1);
 
       // Seed active kernel lease so REVOKE proves lease fencing
       const task = await createTask(bus, {
@@ -1228,6 +1392,48 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
         ],
       );
 
+      // 0a. Agent principal (even with org.request.route) is blocked FORBIDDEN + DENY audit on recordCanaryTelemetryAndGuard
+      const deniesBeforeAgentTelemetry = await countDeniedAudits(pool, company.companyId);
+      await expectOpcErrorCode(
+        recordCanaryTelemetryAndGuard(bus, {
+          companyId: company.companyId,
+          actorPrincipalId: worker.result.principalId,
+          idempotencyKey: 'grd-agent-telemetry-deny',
+          rolloutId,
+          requestedTrafficBps: 1_200,
+          sampleSize: 25,
+          observedPasses: 25,
+          unknownCount: 0,
+          errorBudgetRemainingBps: 950,
+          sloBreached: false,
+          securityAlert: false,
+          qualityRegression: false,
+          incrementalCostMicroUsd: microUsd(1_000n),
+        }),
+        'FORBIDDEN',
+      );
+      expect(await countDeniedAudits(pool, company.companyId)).toBe(deniesBeforeAgentTelemetry + 1);
+
+      // 0b. requestedTrafficBps === 0 is rejected with VALIDATION_ERROR
+      await expectOpcErrorCode(
+        recordCanaryTelemetryAndGuard(bus, {
+          companyId: company.companyId,
+          actorPrincipalId: approver.result.principalId,
+          idempotencyKey: 'grd-zero-traffic-deny',
+          rolloutId,
+          requestedTrafficBps: 0,
+          sampleSize: 10,
+          observedPasses: 10,
+          unknownCount: 0,
+          errorBudgetRemainingBps: 900,
+          sloBreached: false,
+          securityAlert: false,
+          qualityRegression: false,
+          incrementalCostMicroUsd: microUsd(1_000n),
+        }),
+        'VALIDATION_ERROR',
+      );
+
       // 1. Healthy expansion within trafficCapBps (500 -> 1200)
       const expandRes = await recordCanaryTelemetryAndGuard(bus, {
         companyId: company.companyId,
@@ -1344,7 +1550,7 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
         'SELECT state FROM opc.compute_lease WHERE id = $1',
         [computeLease.result.lease.leaseId],
       );
-      expect(computeLeaseRow.rows[0]!.state).toBe('FENCED');
+      expect(computeLeaseRow.rows[0]!.state).toBe('UNKNOWN_DISCONNECTED');
 
       const poolAfterFence = await pool.query<{
         readonly vram_reserved_mb: number;
@@ -1352,7 +1558,19 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
       }>('SELECT vram_reserved_mb, slots_reserved FROM opc.compute_pool WHERE id = $1', [
         poolRes.result.poolId,
       ]);
-      expect(poolAfterFence.rows[0]).toEqual({ vram_reserved_mb: 0, slots_reserved: 0 });
+      expect(poolAfterFence.rows[0]).toEqual({ vram_reserved_mb: 4_096, slots_reserved: 1 });
+
+      // Host reconciles the UNKNOWN_DISCONNECTED compute lease with releaseEvidenceRef to free pool holds
+      const releasedCompute = await releaseComputeLease(bus, {
+        companyId: company.companyId,
+        actorPrincipalId: company.founderPrincipalId,
+        idempotencyKey: 'grd-release-unknown-compute',
+        leaseId: computeLease.result.lease.leaseId,
+        releaseEvidenceRef: 'host://gpu-0/reclaimed-after-rollback',
+      });
+      expect(releasedCompute.result.lease.state).toBe('RELEASED');
+      expect(releasedCompute.result.pool.vramReservedMb).toBe(0);
+      expect(releasedCompute.result.pool.slotsReserved).toBe(0);
 
       // Verify XI-15: 100% of historical facts preserved untouched
       expect(
@@ -1563,6 +1781,29 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
       expect(postHaltExpand.result.rollout.status).toBe('HALTED_MIGRATION');
       expect(postHaltExpand.result.rollout.currentTrafficBps).toBe(500);
 
+      // PROMOTE rejected on HALTED_MIGRATION rollout (INVALID_STATE_TRANSITION)
+      await expectOpcErrorCode(
+        issueSystemReleaseDecision(bus, {
+          companyId: company.companyId,
+          actorPrincipalId: approver.result.principalId,
+          idempotencyKey: 'grd-mig-promote-halted',
+          proposalId: migSeed.proposalId,
+          attestationId: migSeed.attestationId,
+          decision: 'PROMOTE',
+          currentBaselineHash: baselineHash,
+          expiresAtIso: '2099-01-01T00:00:00.000Z',
+          rolloutPolicy: { initialTrafficBps: 500 },
+          fullCostComparison: {
+            baselineFullCostMicroUsd: microUsd(300_000n),
+            candidateMaintenanceMicroUsd: microUsd(40_000n),
+            candidateExecutionMicroUsd: microUsd(40_000n),
+          },
+          qualityNonInferior: true,
+          securityGatesPassed: true,
+        }),
+        'INVALID_STATE_TRANSITION',
+      );
+
       // Idempotent replay of recordCanaryTelemetryAndGuard revives BigInts cleanly
       const breachReplay = await recordCanaryTelemetryAndGuard(bus, {
         companyId: company.companyId,
@@ -1760,6 +2001,21 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
       expect(haltManual.result.rollout.status).toBe('HALTED_MIGRATION');
       expect(haltManual.result.rollout.currentTrafficBps).toBe(500);
       expect(haltManual.result.rollbackLog.dataMigrationCompatible).toBe(false);
+
+      // Second manual rollback after HALTED_MIGRATION completes transition HALTED_MIGRATION -> QUARANTINED / ROLLED_BACK
+      const secondManualAfterHalt = await executeManualSystemRollback(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: opsService.result.principalId,
+        idempotencyKey: 'mq-svc-complete-after-halt',
+        rolloutId: incompatCanary.result.rollout!.rolloutId,
+        reason: 'Schema reconciled; completing manual quarantine rollback',
+        markIrreversibleReconciled: true,
+      });
+      expect(secondManualAfterHalt.result.haltedForIncompatibleMigration).toBe(false);
+      expect(secondManualAfterHalt.result.rollout.status).toBe('QUARANTINED');
+      expect(secondManualAfterHalt.result.rollout.currentTrafficBps).toBe(0);
+      expect(secondManualAfterHalt.result.proposal.status).toBe('ROLLED_BACK');
+      expect(secondManualAfterHalt.result.rollbackLog.dataMigrationCompatible).toBe(false);
 
       // 2. Compatible manual rollback completes cleanly to QUARANTINED / ROLLED_BACK
       const compatSeed = await seedExperimentProposalAndAttestation(bus, {

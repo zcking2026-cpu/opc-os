@@ -1337,15 +1337,11 @@ async function fenceActiveWorkersForCanaryInTx(
     }
   }
 
-  // 2. Fence active M6 compute leases and release their reserved pool capacity cleanly
+  // 2. Fence active M6 compute leases as UNKNOWN_DISCONNECTED while preserving pool holds
+  //    until releaseComputeLease reconciles with verified host releaseEvidenceRef (LIFE-06-04).
   const computeLeaseRefs = (
-    await client.query<{
-      readonly id: string;
-      readonly pool_id: string;
-      readonly vram_reserved_mb: string | number;
-      readonly slots_reserved: string | number;
-    }>(
-      `SELECT id, pool_id, vram_reserved_mb, slots_reserved
+    await client.query<{ readonly id: string }>(
+      `SELECT id
        FROM opc.compute_lease
        WHERE company_id = $1
          AND state = 'ACTIVE'
@@ -1355,58 +1351,25 @@ async function fenceActiveWorkersForCanaryInTx(
   ).rows;
 
   if (computeLeaseRefs.length > 0) {
-    const poolIds = [...new Set(computeLeaseRefs.map((r) => r.pool_id))].sort();
     const computeLeaseIds = computeLeaseRefs.map((r) => r.id).sort();
 
-    await client.query(
-      `SELECT id FROM opc.compute_pool WHERE company_id = $1 AND id = ANY($2::uuid[]) ORDER BY id ASC FOR UPDATE`,
-      [targetCompanyId, poolIds],
-    );
     await client.query(
       `SELECT id FROM opc.compute_lease WHERE company_id = $1 AND id = ANY($2::uuid[]) ORDER BY id ASC FOR UPDATE`,
       [targetCompanyId, computeLeaseIds],
     );
 
-    const fencedComputeRes = await client.query<{
-      readonly id: string;
-      readonly pool_id: string;
-      readonly vram_reserved_mb: string | number;
-      readonly slots_reserved: string | number;
-    }>(
+    const fencedComputeRes = await client.query<{ readonly id: string }>(
       `UPDATE opc.compute_lease
-       SET state = 'FENCED',
+       SET state = 'UNKNOWN_DISCONNECTED',
            lease_epoch = lease_epoch + 1,
            updated_at = $3::timestamptz
        WHERE company_id = $1
          AND id = ANY($2::uuid[])
          AND state = 'ACTIVE'
-       RETURNING id, pool_id, vram_reserved_mb, slots_reserved`,
+       RETURNING id`,
       [targetCompanyId, computeLeaseIds, nowIso],
     );
     fencedCount += fencedComputeRes.rows.length;
-
-    const releaseByPool = new Map<string, { vram: number; slots: number }>();
-    for (const row of fencedComputeRes.rows) {
-      const vram = parseSafeIntColumn(row.vram_reserved_mb, 'compute_lease.vram_reserved_mb');
-      const slots = parseSafeIntColumn(row.slots_reserved, 'compute_lease.slots_reserved');
-      const curr = releaseByPool.get(row.pool_id) ?? { vram: 0, slots: 0 };
-      curr.vram += vram;
-      curr.slots += slots;
-      releaseByPool.set(row.pool_id, curr);
-    }
-
-    for (const poolIdValue of [...releaseByPool.keys()].sort()) {
-      const release = releaseByPool.get(poolIdValue)!;
-      await client.query(
-        `UPDATE opc.compute_pool
-         SET vram_reserved_mb = GREATEST(0, vram_reserved_mb - $3),
-             slots_reserved = GREATEST(0, slots_reserved - $4),
-             version = version + 1,
-             updated_at = $5::timestamptz
-         WHERE company_id = $1 AND id = $2`,
-        [targetCompanyId, poolIdValue, release.vram, release.slots, nowIso],
-      );
-    }
   }
 
   return fencedCount;
@@ -2253,6 +2216,38 @@ export async function issueSystemReleaseDecision(
               costCapMicroUsd: proposalCostCapMicroUsd.toString(),
             });
           }
+          if (decisionKind === 'PROMOTE') {
+            const rolloutCumulativeCost = nonNegativeMicroUsd(
+              parseBigIntColumn(
+                lockedPromoteRollout!.cumulative_cost_micro_usd,
+                'canary_rollout_state.cumulative_cost_micro_usd',
+              ),
+            );
+            if (rolloutCumulativeCost > proposalCostCapMicroUsd) {
+              const budgetReason = `Canary cumulativeCostMicroUsd (${rolloutCumulativeCost.toString()}) exceeds proposal costCapMicroUsd (${proposalCostCapMicroUsd.toString()})`;
+              setDeniedAudit({
+                companyId: tx.companyId,
+                principalId: tx.actor.principalId,
+                operation: 'PublishCapability',
+                targetType: 'system_change_proposal',
+                targetId: targetProposalId,
+                reason: budgetReason,
+                metadata: {
+                  action: 'issue_system_release_decision',
+                  decision: 'PROMOTE',
+                  rolloutId: lockedPromoteRollout!.id,
+                  cumulativeCostMicroUsd: rolloutCumulativeCost.toString(),
+                  costCapMicroUsd: proposalCostCapMicroUsd.toString(),
+                },
+              });
+              throw new OpcError('BUDGET_EXCEEDED', budgetReason, {
+                proposalId: targetProposalId,
+                rolloutId: lockedPromoteRollout!.id,
+                cumulativeCostMicroUsd: rolloutCumulativeCost.toString(),
+                costCapMicroUsd: proposalCostCapMicroUsd.toString(),
+              });
+            }
+          }
 
           // 10. Persist immutable opc.system_release_decision & transition proposal + rollout
           const decisionRecord = await buildAndInsertDecision(gateResult.netSavingsMicroUsd);
@@ -2478,7 +2473,7 @@ export async function recordCanaryTelemetryAndGuard(
   const requestedTrafficBps = assertBoundedInt(
     input.requestedTrafficBps,
     'requestedTrafficBps',
-    0,
+    1,
     FULL_BPS,
   );
   const sampleSize = assertNonNegativePgInt32(
@@ -2529,7 +2524,7 @@ export async function recordCanaryTelemetryAndGuard(
     input.reason !== undefined ? assertNonEmptyText(input.reason, 'reason') : undefined;
 
   const execRes = await executeWithDeniedAudit(
-    async () =>
+    async (setDeniedAudit) =>
       await bus.execute<RecordCanaryTelemetryAndGuardResult>({
         command: 'RouteOrgRequest',
         companyId: input.companyId,
@@ -2557,6 +2552,26 @@ export async function recordCanaryTelemetryAndGuard(
             { table: 'opc.canary_rollout_state', id: targetRolloutId },
           ]),
         handler: async (tx) => {
+          if (tx.actor.kind === 'agent') {
+            const denyReason = 'Agent principals cannot record canary telemetry or expand traffic';
+            setDeniedAudit({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'RouteOrgRequest',
+              targetType: 'canary_rollout_state',
+              targetId: targetRolloutId,
+              reason: denyReason,
+              metadata: {
+                action: 'record_canary_telemetry_and_guard',
+                actorKind: tx.actor.kind,
+              },
+            });
+            throw new OpcError('FORBIDDEN', denyReason, {
+              rolloutId: targetRolloutId,
+              actorKind: tx.actor.kind,
+            });
+          }
+
           const rolloutRes = await tx.client.query<RawCanaryRolloutStateRow>(
             `SELECT ${CANARY_ROLLOUT_STATE_COLUMNS}
              FROM opc.canary_rollout_state
