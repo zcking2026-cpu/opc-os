@@ -133,6 +133,11 @@ const DISTILLATION_CHECKPOINT_STATUS_SET: ReadonlySet<string> = new Set(
   DISTILLATION_CHECKPOINT_STATUSES,
 );
 const ACTOR_KIND_SET: ReadonlySet<string> = new Set(ACTOR_KINDS);
+const LOCAL_ONLY_RESIDENCY_POLICIES: ReadonlySet<string> = new Set([
+  'LOCAL_ONLY',
+  'PRIVATE_LOCAL',
+  'AIR_GAPPED',
+]);
 
 function compareCodeUnits(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -392,6 +397,20 @@ export function evaluateRoutingWeightCalibration(
       'VALIDATION_ERROR',
       `minWeightBps (${minWeightBps}) cannot exceed maxWeightBps (${maxWeightBps})`,
       { minWeightBps, maxWeightBps },
+    );
+  }
+  if (staticBaselineWeightBps < minWeightBps || staticBaselineWeightBps > maxWeightBps) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      `staticBaselineWeightBps (${staticBaselineWeightBps}) must be within [minWeightBps (${minWeightBps}), maxWeightBps (${maxWeightBps})]`,
+      { staticBaselineWeightBps, minWeightBps, maxWeightBps },
+    );
+  }
+  if (currentWeightBps < minWeightBps || currentWeightBps > maxWeightBps) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      `currentWeightBps (${currentWeightBps}) must be within [minWeightBps (${minWeightBps}), maxWeightBps (${maxWeightBps})]`,
+      { currentWeightBps, minWeightBps, maxWeightBps },
     );
   }
   const maxStepDeltaBps = assertBoundedInt('maxStepDeltaBps', obj['maxStepDeltaBps'], 0, FULL_BPS);
@@ -853,9 +872,12 @@ export function evaluateJointCognitiveStrategy(
     .filter((candidate) => candidate.paretoOptimal)
     .map((candidate) => candidate.profileId);
 
+  const selected =
+    rankedFeasible.find((candidate) => candidate.paretoOptimal) ?? rankedFeasible[0]!;
+
   return {
     status: 'SELECTED',
-    selected: rankedFeasible[0]!,
+    selected,
     rankedFeasible,
     paretoFrontierIds,
     rejections,
@@ -1121,13 +1143,14 @@ export function evaluateComputePlacementAndFallback(
     COMPUTE_POOL_STATUS_SET,
     poolObj['status'],
   );
-  if (poolObj['placement'] !== undefined) {
-    assertEnumMember<ComputePlacement>(
-      'pool.placement',
-      COMPUTE_PLACEMENT_SET,
-      poolObj['placement'],
-    );
-  }
+  const placement =
+    poolObj['placement'] !== undefined
+      ? assertEnumMember<ComputePlacement>(
+          'pool.placement',
+          COMPUTE_PLACEMENT_SET,
+          poolObj['placement'],
+        )
+      : undefined;
   const vramCapacityMb = assertNonNegativeSafeInt('pool.vramCapacityMb', poolObj['vramCapacityMb']);
   const vramReservedMb = assertNonNegativeSafeInt('pool.vramReservedMb', poolObj['vramReservedMb']);
   const slotsCapacity = assertNonNegativeSafeInt('pool.slotsCapacity', poolObj['slotsCapacity']);
@@ -1203,7 +1226,14 @@ export function evaluateComputePlacementAndFallback(
     primaryReasons.push('stale_pool_observation');
     freezeAnomaly = true;
   }
-  if (observedTempCelsius !== null && observedTempCelsius > maxTempCelsius) {
+  const requiresThermalTelemetry =
+    placement === undefined || placement === 'LOCAL_GPU' || placement === 'EDGE';
+  if (observedTempCelsius === null) {
+    if (requiresThermalTelemetry) {
+      primaryReasons.push('missing_thermal_observation');
+      freezeAnomaly = true;
+    }
+  } else if (observedTempCelsius > maxTempCelsius) {
     primaryReasons.push('thermal_limit_exceeded');
     freezeAnomaly = true;
   }
@@ -1269,15 +1299,20 @@ export function evaluateComputePlacementAndFallback(
       fbObj['qualityFloorVerified'],
     );
 
-    const hasExplicitAllow =
-      requestRemoteResidencyAllowed !== undefined || fallbackRemoteResidencyAllowed !== undefined;
+    const normalizedRequiredResidency = requiredResidency.trim().toUpperCase();
+    const normalizedPoolResidency = poolDataResidencyPolicy.trim().toUpperCase();
+    const localOnlyRestricted =
+      LOCAL_ONLY_RESIDENCY_POLICIES.has(normalizedRequiredResidency) ||
+      LOCAL_ONLY_RESIDENCY_POLICIES.has(normalizedPoolResidency);
     const remoteResidencyAllowed =
-      hasExplicitAllow &&
-      requestRemoteResidencyAllowed !== false &&
-      fallbackRemoteResidencyAllowed !== false;
+      requestRemoteResidencyAllowed === true && fallbackRemoteResidencyAllowed !== false;
 
     const fallbackReasons: string[] = [];
-    if (!remoteResidencyAllowed || targetResidencyPolicy !== requiredResidency) {
+    if (
+      localOnlyRestricted ||
+      !remoteResidencyAllowed ||
+      targetResidencyPolicy !== requiredResidency
+    ) {
       fallbackReasons.push('fallback_residency_or_export_forbidden');
     }
     if (!contextRebuilt) {
@@ -1539,7 +1574,7 @@ export function evaluateDistillationDatasetEligibility(
   const expired = assertBoolean('expired', obj['expired']);
 
   const reasons: string[] = [];
-  if (split === 'HOLDOUT') {
+  if (split.trim().toUpperCase() === 'HOLDOUT') {
     reasons.push('holdout_split_strictly_forbidden_for_training');
   } else if (!TRAINING_DATASET_SPLIT_SET.has(split)) {
     reasons.push('invalid_training_dataset_split');
@@ -1678,9 +1713,12 @@ export function evaluateDistillationCheckpointPromotion(
   }
   if (checkpointStatus === 'QUARANTINED') {
     reasons.push('checkpoint_already_quarantined');
-  }
-  if (checkpointStatus === 'RETIRED') {
+  } else if (checkpointStatus === 'RETIRED') {
     reasons.push('checkpoint_already_retired');
+  } else if (checkpointStatus === 'REGISTERED_MODEL') {
+    reasons.push('checkpoint_already_registered_model');
+  } else if (checkpointStatus !== 'APPROVED_CANDIDATE') {
+    reasons.push('checkpoint_not_yet_approved_candidate');
   }
   if (approverKind !== 'human') {
     reasons.push('human_only_distilled_model_approval_required');

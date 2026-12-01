@@ -560,6 +560,28 @@ describe('evaluateRoutingWeightCalibration (LIFE-06-01, WGT-012, INT-014)', () =
         ),
       'VALIDATION_ERROR',
     );
+    expectOpcError(
+      () =>
+        evaluateRoutingWeightCalibration(
+          baseCalibrationInput({
+            minWeightBps: 2000,
+            maxWeightBps: 8000,
+            staticBaselineWeightBps: 1500,
+          }),
+        ),
+      'VALIDATION_ERROR',
+    );
+    expectOpcError(
+      () =>
+        evaluateRoutingWeightCalibration(
+          baseCalibrationInput({
+            minWeightBps: 2000,
+            maxWeightBps: 8000,
+            currentWeightBps: 8500,
+          }),
+        ),
+      'VALIDATION_ERROR',
+    );
   });
 });
 
@@ -714,6 +736,35 @@ describe('evaluateJointCognitiveStrategy & evaluateSpeculativeSandboxCommit (LIF
       'pareto-fast-high',
     ]);
     expect(res.paretoFrontierIds).toEqual(['pareto-balanced', 'pareto-fast-high']);
+  });
+
+  it('picks a Pareto-optimal minimum-cost winner when a minimum-cost candidate with higher fitScore is strictly Pareto-dominated', () => {
+    const res = evaluateJointCognitiveStrategy({
+      requirements: baseStrategyRequirements({ qualityFloorBps: 8000 }),
+      candidates: [
+        baseStrategyCandidate({
+          profileId: 'a-dominated',
+          inferenceCostMicroUsd: 10_000n,
+          tailLatencyMs: 1200,
+          qualityLowerBoundBps: 8600,
+          fitScoreBps: 9500,
+        }),
+        baseStrategyCandidate({
+          profileId: 'b-pareto',
+          inferenceCostMicroUsd: 10_000n,
+          tailLatencyMs: 600,
+          qualityLowerBoundBps: 9200,
+          fitScoreBps: 8000,
+        }),
+      ],
+    });
+
+    expect(res.status).toBe('SELECTED');
+    expect(res.rankedFeasible[0]?.profileId).toBe('a-dominated');
+    expect(res.rankedFeasible[0]?.paretoOptimal).toBe(false);
+    expect(res.selected?.profileId).toBe('b-pareto');
+    expect(res.selected?.paretoOptimal).toBe(true);
+    expect(res.paretoFrontierIds).toEqual(['b-pareto']);
   });
 
   it('enforces sandbox isolation, zero side effects, all-branch billing, and single winner commit (SCH-009)', () => {
@@ -1132,6 +1183,136 @@ describe('evaluateComputePlacementAndFallback & computeAmortizedComputeCostMicro
       'fallback_tokenizer_not_recalculated',
       'fallback_quality_floor_unverified',
     ]);
+
+    // Unconditionally forbids remote fallback for LOCAL_ONLY / PRIVATE_LOCAL / AIR_GAPPED even when flags are true
+    for (const restrictedResidency of ['LOCAL_ONLY', 'local_only', 'PRIVATE_LOCAL', 'AIR_GAPPED']) {
+      const restrictedFallback = evaluateComputePlacementAndFallback(
+        baseComputePlacementInput({
+          pool: {
+            status: 'OFFLINE',
+            vramCapacityMb: 24576,
+            vramReservedMb: 0,
+            slotsCapacity: 8,
+            slotsReserved: 0,
+            emergencyReserveSlots: 1,
+            observedVramMb: 24576,
+            observedSlots: 8,
+            observationAgeSec: 2,
+            maxObservationAgeSec: 30,
+            observedTempCelsius: 60,
+            maxTempCelsius: 85,
+            dataResidencyPolicy: restrictedResidency,
+          },
+          request: {
+            requiredVramMb: 4096,
+            requiredSlots: 1,
+            isEmergency: false,
+            requiredResidency: restrictedResidency,
+            allowRemoteFallback: true,
+            remoteResidencyAllowed: true,
+          },
+          fallback: {
+            targetResidencyPolicy: restrictedResidency,
+            remoteResidencyAllowed: true,
+            contextRebuilt: true,
+            tokenizerRecalculated: true,
+            qualityFloorVerified: true,
+          },
+        }),
+      );
+      expect(restrictedFallback.decision).toBe('DENY_FREEZE');
+      expect(restrictedFallback.reasons).toContain('fallback_residency_or_export_forbidden');
+    }
+
+    // Fallback context alone cannot authorize remote export when request omitted remoteResidencyAllowed
+    const requestOmittedOptIn = evaluateComputePlacementAndFallback(
+      baseComputePlacementInput({
+        pool: {
+          status: 'OFFLINE',
+          vramCapacityMb: 24576,
+          vramReservedMb: 0,
+          slotsCapacity: 8,
+          slotsReserved: 0,
+          emergencyReserveSlots: 1,
+          observedVramMb: 24576,
+          observedSlots: 8,
+          observationAgeSec: 2,
+          maxObservationAgeSec: 30,
+          observedTempCelsius: 60,
+          maxTempCelsius: 85,
+          dataResidencyPolicy: 'PRIVATE_VPC',
+        },
+        request: {
+          requiredVramMb: 4096,
+          requiredSlots: 1,
+          isEmergency: false,
+          requiredResidency: 'PRIVATE_VPC',
+          allowRemoteFallback: true,
+          remoteResidencyAllowed: undefined,
+        },
+        fallback: {
+          targetResidencyPolicy: 'PRIVATE_VPC',
+          remoteResidencyAllowed: true,
+          contextRebuilt: true,
+          tokenizerRecalculated: true,
+          qualityFloorVerified: true,
+        },
+      }),
+    );
+    expect(requestOmittedOptIn.decision).toBe('DENY_FREEZE');
+    expect(requestOmittedOptIn.reasons).toContain('fallback_residency_or_export_forbidden');
+
+    // Null thermal observation freezes LOCAL_GPU / EDGE / undefined placement, while REMOTE_GATEWAY / LOCAL_CPU allow null
+    for (const thermalRequiredPlacement of ['LOCAL_GPU', 'EDGE', undefined] as const) {
+      const missingThermal = evaluateComputePlacementAndFallback(
+        baseComputePlacementInput({
+          pool: {
+            status: 'ONLINE',
+            placement: thermalRequiredPlacement,
+            vramCapacityMb: 24576,
+            vramReservedMb: 0,
+            slotsCapacity: 8,
+            slotsReserved: 0,
+            emergencyReserveSlots: 1,
+            observedVramMb: 24576,
+            observedSlots: 8,
+            observationAgeSec: 2,
+            maxObservationAgeSec: 30,
+            observedTempCelsius: null,
+            maxTempCelsius: 85,
+            dataResidencyPolicy: 'LOCAL_ONLY',
+          },
+        }),
+      );
+      expect(missingThermal.decision).toBe('DENY_FREEZE');
+      expect(missingThermal.freezePool).toBe(true);
+      expect(missingThermal.reasons).toContain('missing_thermal_observation');
+    }
+
+    for (const nonThermalPlacement of ['REMOTE_GATEWAY', 'LOCAL_CPU'] as const) {
+      const allowedWithoutThermal = evaluateComputePlacementAndFallback(
+        baseComputePlacementInput({
+          pool: {
+            status: 'ONLINE',
+            placement: nonThermalPlacement,
+            vramCapacityMb: 24576,
+            vramReservedMb: 0,
+            slotsCapacity: 8,
+            slotsReserved: 0,
+            emergencyReserveSlots: 1,
+            observedVramMb: 24576,
+            observedSlots: 8,
+            observationAgeSec: 2,
+            maxObservationAgeSec: 30,
+            observedTempCelsius: null,
+            maxTempCelsius: 85,
+            dataResidencyPolicy: 'LOCAL_ONLY',
+          },
+        }),
+      );
+      expect(allowedWithoutThermal.decision).toBe('ADMIT_PRIMARY');
+      expect(allowedWithoutThermal.admitted).toBe(true);
+    }
   });
 
   it('computes exact BigInt ceiling amortized compute cost and conserves largest-remainder allocation', () => {
@@ -1242,6 +1423,18 @@ describe('Distillation Dataset Eligibility & Checkpoint Promotion (LIFE-06-03, R
     });
     expect(unknownSplit.eligible).toBe(false);
     expect(unknownSplit.reasons).toEqual(['invalid_training_dataset_split']);
+
+    const lowercaseHoldout = evaluateDistillationDatasetEligibility({
+      split: ' holdout ',
+      rightsRef: 'license:ok',
+      providerTosAllowsDistillation: true,
+      piiCleared: true,
+      upstreamRevokedCount: 0,
+      sourceCount: 1,
+      expired: false,
+    });
+    expect(lowercaseHoldout.eligible).toBe(false);
+    expect(lowercaseHoldout.reasons).toEqual(['holdout_split_strictly_forbidden_for_training']);
   });
 
   it('enforces anti-fake-unlearning quarantine, human-only approval, SoD, holdout non-inferiority, economic gain, and budget cap', () => {
@@ -1271,6 +1464,27 @@ describe('Distillation Dataset Eligibility & Checkpoint Promotion (LIFE-06-03, R
     expect(alreadyQuarantined.eligible).toBe(false);
     expect(alreadyQuarantined.mustQuarantine).toBe(true);
     expect(alreadyQuarantined.reasons).toEqual(['checkpoint_already_quarantined']);
+
+    const registeredModel = evaluateDistillationCheckpointPromotion(
+      baseCheckpointPromotionInput({ checkpointStatus: 'REGISTERED_MODEL' }),
+    );
+    expect(registeredModel.eligible).toBe(false);
+    expect(registeredModel.mustQuarantine).toBe(false);
+    expect(registeredModel.reasons).toEqual(['checkpoint_already_registered_model']);
+
+    const evaluatingCheckpoint = evaluateDistillationCheckpointPromotion(
+      baseCheckpointPromotionInput({ checkpointStatus: 'EVALUATING' }),
+    );
+    expect(evaluatingCheckpoint.eligible).toBe(false);
+    expect(evaluatingCheckpoint.mustQuarantine).toBe(false);
+    expect(evaluatingCheckpoint.reasons).toEqual(['checkpoint_not_yet_approved_candidate']);
+
+    const retiredCheckpoint = evaluateDistillationCheckpointPromotion(
+      baseCheckpointPromotionInput({ checkpointStatus: 'RETIRED' }),
+    );
+    expect(retiredCheckpoint.eligible).toBe(false);
+    expect(retiredCheckpoint.mustQuarantine).toBe(false);
+    expect(retiredCheckpoint.reasons).toEqual(['checkpoint_already_retired']);
 
     const agentApprove = evaluateDistillationCheckpointPromotion(
       baseCheckpointPromotionInput({
