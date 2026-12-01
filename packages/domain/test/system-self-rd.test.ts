@@ -855,6 +855,71 @@ describe('inspectSystemPatchFirewallAndAst (EVO-005, INV-011, RCX-04, ADV-11)', 
     expect(spacedRes.allowed).toBe(true);
     expect(spacedRes.touchedPaths).toEqual(['packages/evolution/tools/my helper.ts']);
   });
+
+  it('blocks scheme-prefixed protected paths and colon-delimited coupled subsystems while allowing benign capabilities', () => {
+    const schemeProtected = [
+      'file:packages/evolution/src/self-diagnosis.ts',
+      'module:apps/server/src/auth.ts',
+      'scope:package.json',
+      'capability:packages/domain/src/budget.ts',
+      './packages\\kernel\\src\\bus.ts',
+    ];
+    for (const ref of schemeProtected) {
+      const viaExtra = inspectSystemPatchFirewallAndAst({
+        unifiedDiff: '',
+        extraTouchedPaths: [ref],
+        lineageTargetRefs: [ref],
+        lineageClosureComplete: true,
+        mutexGroup: null,
+        overlappingMutexRolloutCount: 0,
+        combinedRegressionPassed: false,
+      });
+      expect(viaExtra.allowed).toBe(false);
+      expect(viaExtra.code).toBe('FORBIDDEN');
+    }
+
+    for (const benignRef of [
+      'capability:news-deduper',
+      'packages/runtime/src/context/helper.ts',
+    ]) {
+      const benign = inspectSystemPatchFirewallAndAst({
+        unifiedDiff: '',
+        extraTouchedPaths: [benignRef],
+        lineageTargetRefs: [benignRef],
+        lineageClosureComplete: true,
+        mutexGroup: null,
+        overlappingMutexRolloutCount: 0,
+        combinedRegressionPassed: false,
+      });
+      expect(benign.allowed).toBe(true);
+      expect(benign.code).toBe('OK');
+    }
+
+    const coupledColonBlocked = inspectSystemPatchFirewallAndAst({
+      unifiedDiff: '',
+      extraTouchedPaths: ['capability:context-router'],
+      lineageTargetRefs: ['capability:context-router'],
+      lineageClosureComplete: true,
+      mutexGroup: null,
+      overlappingMutexRolloutCount: 0,
+      combinedRegressionPassed: false,
+    });
+    expect(coupledColonBlocked.allowed).toBe(false);
+    expect(coupledColonBlocked.code).toBe('FORBIDDEN');
+    expect(coupledColonBlocked.coupledPairsTriggered).toContain('context:router');
+
+    const coupledColonWithMutex = inspectSystemPatchFirewallAndAst({
+      unifiedDiff: '',
+      extraTouchedPaths: ['capability:context-router'],
+      lineageTargetRefs: ['capability:context-router'],
+      lineageClosureComplete: true,
+      mutexGroup: 'mutex-context-router',
+      overlappingMutexRolloutCount: 0,
+      combinedRegressionPassed: false,
+    });
+    expect(coupledColonWithMutex.allowed).toBe(true);
+    expect(coupledColonWithMutex.coupledPairsTriggered).toContain('context:router');
+  });
 });
 
 describe('evaluateBuildAttestationAndReleaseGate (LIFE-07-02, RCX-04, R-05)', () => {

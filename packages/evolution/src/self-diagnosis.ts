@@ -461,6 +461,7 @@ function validateRollbackPlan(rawPlan: unknown): SystemRollbackPlan {
       field: 'rollbackPlan',
     });
   }
+  assertNoPrototypeKeys(rawPlan, 'rollbackPlan');
   const previousReleaseRef = assertNonEmptyText(
     typeof rawPlan['previousReleaseRef'] === 'string' ? rawPlan['previousReleaseRef'] : '',
     'rollbackPlan.previousReleaseRef',
@@ -486,6 +487,119 @@ function validateRollbackPlan(rawPlan: unknown): SystemRollbackPlan {
   return {
     previousReleaseRef,
     dataMigrationCompatible,
+  };
+}
+
+function assertStringField(value: unknown, field: string): string {
+  if (typeof value !== 'string') {
+    throw new OpcError('VALIDATION_ERROR', `${field} must be a string`, { field });
+  }
+  return value;
+}
+
+function sanitizeExtraSignalItem(raw: unknown, index: number): SelfDiagnosisSignalInput {
+  if (!isPlainRecord(raw)) {
+    throw new OpcError('VALIDATION_ERROR', `extraSignals[${index}] must be a plain object`, {
+      index,
+    });
+  }
+  assertNoPrototypeKeys(raw, `extraSignals[${index}]`);
+
+  const signalKey = assertNonEmptyText(
+    assertStringField(raw['signalKey'], `extraSignals[${index}].signalKey`),
+    `extraSignals[${index}].signalKey`,
+  );
+  const source = assertValidEnum<DiagnosisSignalSource>(
+    raw['source'],
+    DIAGNOSIS_SIGNAL_SOURCE_SET,
+    `extraSignals[${index}].source`,
+  );
+  const severity = assertValidEnum<DiagnosisSeverity>(
+    raw['severity'],
+    DIAGNOSIS_SEVERITY_SET,
+    `extraSignals[${index}].severity`,
+  );
+  const evidenceRefs = normalizeEvidenceRefsInput(
+    raw['evidenceRefs'],
+    `extraSignals[${index}].evidenceRefs`,
+  );
+  const measuredCostMicroUsd = assertNonNegativeMicroUsdBigInt(
+    raw['measuredCostMicroUsd'],
+    `extraSignals[${index}].measuredCostMicroUsd`,
+  );
+  const latencyP95Ms = assertBoundedInt(
+    raw['latencyP95Ms'],
+    `extraSignals[${index}].latencyP95Ms`,
+    0,
+    PG_INT4_MAX,
+  );
+  const occurrenceCount = assertBoundedInt(
+    raw['occurrenceCount'],
+    `extraSignals[${index}].occurrenceCount`,
+    -PG_INT4_MAX,
+    PG_INT4_MAX,
+  );
+  const summary = assertNonEmptyText(
+    assertStringField(raw['summary'], `extraSignals[${index}].summary`),
+    `extraSignals[${index}].summary`,
+  );
+
+  const reusableCapabilitySlugs =
+    raw['reusableCapabilitySlugs'] !== undefined
+      ? assertStringArrayTrimmedNonEmpty(
+          raw['reusableCapabilitySlugs'],
+          `extraSignals[${index}].reusableCapabilitySlugs`,
+        )
+      : undefined;
+
+  return {
+    signalKey,
+    source,
+    severity,
+    evidenceRefs,
+    measuredCostMicroUsd,
+    latencyP95Ms,
+    occurrenceCount,
+    summary,
+    ...(reusableCapabilitySlugs !== undefined ? { reusableCapabilitySlugs } : {}),
+  };
+}
+
+function mergeAuthoritativeDiagnosisSignal(
+  authoritative: SelfDiagnosisSignalInput,
+  incoming: SelfDiagnosisSignalInput,
+): SelfDiagnosisSignalInput {
+  const mergedEvidence = [
+    ...new Set([
+      ...authoritative.evidenceRefs.map((e) => e.trim()).filter((e) => e.length > 0),
+      ...incoming.evidenceRefs.map((e) => e.trim()).filter((e) => e.length > 0),
+    ]),
+  ];
+  const mergedSlugs = [
+    ...new Set([
+      ...(authoritative.reusableCapabilitySlugs ?? [])
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0),
+      ...(incoming.reusableCapabilitySlugs ?? [])
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0),
+    ]),
+  ].sort(compareCodeUnits);
+
+  return {
+    signalKey: authoritative.signalKey.trim(),
+    // Live PG16 telemetry remains authoritative on source, severity, and summary
+    source: authoritative.source,
+    severity: authoritative.severity,
+    summary: authoritative.summary,
+    evidenceRefs: mergedEvidence,
+    measuredCostMicroUsd:
+      incoming.measuredCostMicroUsd > authoritative.measuredCostMicroUsd
+        ? incoming.measuredCostMicroUsd
+        : authoritative.measuredCostMicroUsd,
+    latencyP95Ms: Math.max(authoritative.latencyP95Ms, incoming.latencyP95Ms),
+    occurrenceCount: Math.max(authoritative.occurrenceCount, incoming.occurrenceCount),
+    reusableCapabilitySlugs: mergedSlugs,
   };
 }
 
@@ -1121,8 +1235,9 @@ async function collectLiveDiagnosisTelemetryInTx(
         `SELECT COALESCE(SUM(amount), 0)::bigint AS total_amount
          FROM opc.usage_entry
          WHERE company_id = $1
-           AND task_id = ANY($2::uuid[])`,
-        [targetCompanyId, taskIdArr],
+           AND task_id = ANY($2::uuid[])
+           AND created_at >= $3::timestamptz`,
+        [targetCompanyId, taskIdArr, params.lookbackCutoffIso],
       );
       const rawAmt = parseBigIntColumn(
         costRes.rows[0]?.total_amount ?? 0,
@@ -1281,6 +1396,9 @@ async function collectLiveDiagnosisTelemetryInTx(
   }
 
   // 6. M5 opc.tech_debt_item & M1 opc.usage_entry (COMPLEXITY_COST)
+  // Note: Active open tech-debt items (`OPEN`, `TRIAGED`, `MITIGATING`) represent ongoing
+  // carrying upkeep liability rather than point-in-time historical events, so they intentionally
+  // surface regardless of original registration `created_at` age while upkeep meets threshold.
   const techDebtRes = await client.query<{
     readonly id: string;
     readonly asset_ref: string;
@@ -1386,19 +1504,83 @@ async function collectLiveDiagnosisTelemetryInTx(
 // 4096-Bounded Reverse Lineage & Coupled Subsystem Helpers
 // ============================================================================
 
+function isRelativePathLike(ref: string): boolean {
+  if (ref.startsWith('/') || ref.startsWith('\\') || ref.includes(':')) {
+    return false;
+  }
+  return ref.includes('/') || ref.includes('\\') || ref.startsWith('.');
+}
+
+function normalizePathLikePreservingTraversal(rawPath: string): string {
+  const forward = rawPath.replaceAll('\\', '/').replace(/\/+/g, '/');
+  if (forward.includes('..') || forward.includes('%')) {
+    return forward;
+  }
+  const kept: string[] = [];
+  for (const seg of forward.split('/')) {
+    if (seg === '' || seg === '.') {
+      continue;
+    }
+    kept.push(seg);
+  }
+  return kept.length > 0 ? kept.join('/') : '.';
+}
+
+function canonicalizeRelativeScopeRef(rawScopeRef: string): string {
+  if (!isRelativePathLike(rawScopeRef)) {
+    return rawScopeRef;
+  }
+  return normalizePathLikePreservingTraversal(rawScopeRef);
+}
+
+function expandLineageSeedVariants(rawSeed: string): readonly string[] {
+  const trimmed = rawSeed.trim();
+  if (trimmed.length === 0) {
+    return [];
+  }
+  const variants = new Set<string>([trimmed.toLowerCase()]);
+
+  const schemeMatch = /^([a-zA-Z][a-zA-Z0-9._+-]*):(.*)$/.exec(trimmed);
+  if (schemeMatch !== null) {
+    const schemeLower = schemeMatch[1]!.toLowerCase();
+    const rawBody = schemeMatch[2] ?? '';
+    const leadingSlashesTrimmed = rawBody.replaceAll('\\', '/').replace(/^\/+/, '');
+    const normalizedBody = normalizePathLikePreservingTraversal(leadingSlashesTrimmed).toLowerCase();
+    if (normalizedBody.length > 0 && normalizedBody !== '.') {
+      variants.add(`${schemeLower}:${normalizedBody}`);
+      if (isRelativePathLike(normalizedBody)) {
+        variants.add(normalizedBody);
+      }
+    }
+  } else if (!trimmed.startsWith('/') && !trimmed.startsWith('\\')) {
+    const normalized = normalizePathLikePreservingTraversal(trimmed).toLowerCase();
+    if (normalized.length > 0) {
+      variants.add(normalized);
+    }
+  }
+
+  return [...variants];
+}
+
 async function computeReverseLineageClosureInTx(
   client: PoolClient,
   targetCompanyId: CompanyId,
   scopeRef: string,
   lineageTargetRefs: readonly string[],
   maxLineageNodes: number,
+  extraSeedRefs: readonly string[] = [],
 ): Promise<{
   readonly lineageComplete: boolean;
   readonly impactedRefs: readonly string[];
   readonly dependencyClosureHash: string;
 }> {
-  const seeds = [...new Set([scopeRef, ...lineageTargetRefs])];
-  const lowerSeeds = [...new Set(seeds.map((s) => s.toLowerCase()))];
+  const lowerSeedSet = new Set<string>();
+  for (const seed of [scopeRef, ...extraSeedRefs, ...lineageTargetRefs]) {
+    for (const variant of expandLineageSeedVariants(seed)) {
+      lowerSeedSet.add(variant);
+    }
+  }
+  const lowerSeeds = [...lowerSeedSet];
 
   const revRes = await client.query<{ readonly ref: string }>(
     `WITH RECURSIVE rev_closure(ref) AS (
@@ -1406,18 +1588,43 @@ async function computeReverseLineageClosureInTx(
        FROM opc.asset_lineage_edge e
        WHERE e.company_id = $1
          AND e.relation IN ('DERIVED_FROM', 'USES', 'TRAINS_ON')
-         AND lower(e.target_ref) = ANY($2::text[])
+         AND (
+           lower(e.target_ref) = ANY($2::text[])
+           OR regexp_replace(
+             regexp_replace(replace(lower(e.target_ref), '\\', '/'), '/+', '/', 'g'),
+             '^(\\./)+',
+             ''
+           ) = ANY($2::text[])
+         )
        UNION
        SELECT e.source_ref
        FROM rev_closure c
        JOIN opc.asset_lineage_edge e
          ON e.company_id = $1
         AND e.relation IN ('DERIVED_FROM', 'USES', 'TRAINS_ON')
-        AND lower(e.target_ref) = lower(c.ref)
+        AND (
+          lower(e.target_ref) = lower(c.ref)
+          OR regexp_replace(
+            regexp_replace(replace(lower(e.target_ref), '\\', '/'), '/+', '/', 'g'),
+            '^(\\./)+',
+            ''
+          ) = regexp_replace(
+            regexp_replace(replace(lower(c.ref), '\\', '/'), '/+', '/', 'g'),
+            '^(\\./)+',
+            ''
+          )
+        )
      )
      SELECT DISTINCT ref
      FROM rev_closure
-     WHERE NOT (lower(ref) = ANY($2::text[]))
+     WHERE NOT (
+       lower(ref) = ANY($2::text[])
+       OR regexp_replace(
+         regexp_replace(replace(lower(ref), '\\', '/'), '/+', '/', 'g'),
+         '^(\\./)+',
+         ''
+       ) = ANY($2::text[])
+     )
      ORDER BY ref ASC
      LIMIT $3`,
     [targetCompanyId, lowerSeeds, maxLineageNodes + 1],
@@ -1454,8 +1661,13 @@ function normalizeCoupledSubsystems(
     if (trimmed.length > 0) {
       result.add(trimmed);
     }
+    for (const token of trimmed.split(/[/\\:._-]+/)) {
+      if (COUPLED_SUBSYSTEM_TOKENS.has(token)) {
+        result.add(token);
+      }
+    }
   }
-  for (const token of scopeRef.toLowerCase().split(/[/\\._-]+/)) {
+  for (const token of scopeRef.toLowerCase().split(/[/\\:._-]+/)) {
     if (COUPLED_SUBSYSTEM_TOKENS.has(token)) {
       result.add(token);
     }
@@ -1507,8 +1719,9 @@ export async function runSelfDiagnosisScan(
     if (!Array.isArray(input.extraSignals)) {
       throw new OpcError('VALIDATION_ERROR', 'extraSignals must be an array');
     }
-    evaluateSelfDiagnosisSignals({ signals: input.extraSignals });
-    validatedExtraSignals = input.extraSignals;
+    const sanitized = input.extraSignals.map((raw, idx) => sanitizeExtraSignalItem(raw, idx));
+    evaluateSelfDiagnosisSignals({ signals: sanitized });
+    validatedExtraSignals = sanitized;
   }
 
   const execResult = await bus.execute<RunSelfDiagnosisScanResult>({
@@ -1549,17 +1762,61 @@ export async function runSelfDiagnosisScan(
           ]),
         ].sort(compareCodeUnits);
         return {
-          ...sig,
+          signalKey: sig.signalKey,
+          source: sig.source,
+          severity: sig.severity,
+          evidenceRefs: [...sig.evidenceRefs],
+          measuredCostMicroUsd: sig.measuredCostMicroUsd,
+          latencyP95Ms: sig.latencyP95Ms,
+          occurrenceCount: sig.occurrenceCount,
+          summary: sig.summary,
           reusableCapabilitySlugs: combinedSlugs,
         };
       });
 
-      const allSignals: SelfDiagnosisSignalInput[] = [
-        ...telemetry.signals,
-        ...mergedExtraSignals,
-      ];
+      // Evaluate caller extraSignals independently first so internal duplicate VALIDATION_ERROR
+      // and speculative rejectedSignals are preserved before reconciling with live PG16 telemetry.
+      const extraEval = evaluateSelfDiagnosisSignals({ signals: mergedExtraSignals });
+      const reconciledMap = new Map<string, SelfDiagnosisSignalInput>();
 
-      const evaluated = evaluateSelfDiagnosisSignals({ signals: allSignals });
+      for (const liveSig of telemetry.signals) {
+        const key = liveSig.signalKey.trim();
+        const existing = reconciledMap.get(key);
+        reconciledMap.set(
+          key,
+          existing === undefined ? liveSig : mergeAuthoritativeDiagnosisSignal(existing, liveSig),
+        );
+      }
+
+      for (const extraAccepted of extraEval.accepted) {
+        const key = extraAccepted.signalKey.trim();
+        const incomingSignal: SelfDiagnosisSignalInput = {
+          signalKey: key,
+          source: extraAccepted.source,
+          severity: extraAccepted.severity,
+          evidenceRefs: [...extraAccepted.evidenceRefs],
+          measuredCostMicroUsd: extraAccepted.measuredCostMicroUsd,
+          latencyP95Ms: extraAccepted.latencyP95Ms,
+          occurrenceCount: extraAccepted.occurrenceCount,
+          summary: extraAccepted.summary,
+          reusableCapabilitySlugs: [...extraAccepted.reusableCapabilitySlugs],
+        };
+        const existingLive = reconciledMap.get(key);
+        reconciledMap.set(
+          key,
+          existingLive === undefined
+            ? incomingSignal
+            : mergeAuthoritativeDiagnosisSignal(existingLive, incomingSignal),
+        );
+      }
+
+      const evaluated = evaluateSelfDiagnosisSignals({
+        signals: [...reconciledMap.values()],
+      });
+      const combinedRejectedSignals: RejectedDiagnosisSignal[] = [
+        ...extraEval.rejected,
+        ...evaluated.rejected,
+      ];
 
       const findings: SelfDiagnosisFindingRecord[] = [];
       const events: {
@@ -1642,7 +1899,7 @@ export async function runSelfDiagnosisScan(
 
       const out: RunSelfDiagnosisScanResult = {
         findings,
-        rejectedSignals: evaluated.rejected,
+        rejectedSignals: combinedRejectedSignals,
         activeCapabilityCount: telemetry.activeCapabilities.length,
       };
 
@@ -1651,14 +1908,14 @@ export async function runSelfDiagnosisScan(
         receiptResult: serializeForCommandReceipt(out) as RunSelfDiagnosisScanResult,
         targetType: 'self_diagnosis_finding',
         targetId: findings[0]?.findingId ?? tx.companyId,
-        auditSummary: `Self-diagnosis scan recorded ${findings.length} verified finding(s) and rejected ${evaluated.rejected.length} speculative signal(s) (activeCapabilities=${telemetry.activeCapabilities.length})`,
+        auditSummary: `Self-diagnosis scan recorded ${findings.length} verified finding(s) and rejected ${combinedRejectedSignals.length} speculative signal(s) (activeCapabilities=${telemetry.activeCapabilities.length})`,
         auditMetadata: {
           lookbackHours,
           sloErrorBudgetThresholdBps,
           minRepetitionCount,
           costAnomalyThresholdMicroUsd: costAnomalyThresholdMicroUsd.toString(),
           acceptedCount: findings.length,
-          rejectedCount: evaluated.rejected.length,
+          rejectedCount: combinedRejectedSignals.length,
           activeCapabilityCount: telemetry.activeCapabilities.length,
         },
         events,
@@ -1694,7 +1951,8 @@ export async function createSystemChangeProposal(
   const title = assertNonEmptyText(input.title, 'title');
   const baseRelease = assertNonEmptyText(input.baseRelease, 'baseRelease');
   const baselineHash = assertSha256Hex(input.baselineHash, 'baselineHash');
-  const scopeRef = assertNonEmptyText(input.scopeRef, 'scopeRef');
+  const rawScopeRef = assertNonEmptyText(input.scopeRef, 'scopeRef');
+  const scopeRef = canonicalizeRelativeScopeRef(rawScopeRef);
   const mutexGroup =
     input.mutexGroup !== undefined && input.mutexGroup !== null
       ? assertNonEmptyText(input.mutexGroup, 'mutexGroup')
@@ -1886,6 +2144,7 @@ export async function createSystemChangeProposal(
             scopeRef,
             lineageTargetRefs,
             maxLineageNodes,
+            rawScopeRef !== scopeRef ? [rawScopeRef] : [],
           );
 
           if (!closure.lineageComplete) {
@@ -1898,14 +2157,12 @@ export async function createSystemChangeProposal(
 
           // 4. Protected-Domain Scope Gate & Coupled-Subsystem Pre-Registration Check (EVO-005, INV-011, ADV-11)
           const combinedLineageTargetRefs = [
-            ...new Set([...lineageTargetRefs, ...closure.impactedRefs]),
+            ...new Set([scopeRef, ...lineageTargetRefs, ...closure.impactedRefs]),
           ];
           const firewall = inspectSystemPatchFirewallAndAst({
             unifiedDiff: '',
             extraTouchedPaths: [scopeRef],
-            ...(combinedLineageTargetRefs.length > 0
-              ? { lineageTargetRefs: combinedLineageTargetRefs }
-              : {}),
+            lineageTargetRefs: combinedLineageTargetRefs,
             lineageClosureComplete: closure.lineageComplete,
             touchedSubsystems: normalizedSubsystems,
             mutexGroup,

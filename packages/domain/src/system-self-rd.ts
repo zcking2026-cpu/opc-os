@@ -2242,82 +2242,116 @@ function scanAddedDiffLinesAst(blocks: readonly DiffFileAddedBlock[]): AstViolat
   return violations;
 }
 
+function normalizePathCandidateForDomainCheck(rawCandidate: string): string {
+  const collapsed = rawCandidate.trim().toLowerCase().replaceAll('\\', '/').replace(/\/+/g, '/');
+  const segments = collapsed
+    .split('/')
+    .filter((seg, idx) => seg !== '.' && (seg !== '' || idx === 0));
+  return segments.join('/');
+}
+
 function collectM7ProtectedDomainsForPath(rawPath: string): ProtectedEvolutionDomain[] {
-  const lower = rawPath.trim().toLowerCase().replaceAll('\\', '/').replace(/\/+/g, '/');
-  const underscored = lower.replaceAll('-', '_');
+  const normalizedFull = normalizePathCandidateForDomainCheck(rawPath);
   const domains = new Set<ProtectedEvolutionDomain>();
 
-  if (/(?:^|\/)packages\/kernel(?:\/|$)/.test(lower)) {
-    domains.add('kernel');
-  }
-  if (/(?:^|\/)packages\/shared(?:\/|$)/.test(lower)) {
-    domains.add('kernel');
-  }
-  if (/(?:^|\/)migrations(?:\/|$)/.test(lower)) {
-    domains.add('kernel');
-    domains.add('authz_policy');
-    domains.add('budget_ledger');
-  }
-  if (/(?:^|\/)packages\/domain\/(?:src|dist)\/(?:authorization|commands)(?:\.|$)/.test(lower)) {
-    domains.add('authz_policy');
-  }
-  if (/(?:^|\/)packages\/domain\/(?:src|dist)\/(?:budget|quota)(?:\.|$)/.test(lower)) {
-    domains.add('budget_ledger');
-  }
-  if (
-    /(?:^|\/)packages\/domain\/(?:src|dist)\/(?:system-self-rd|resource-optimization|maturity-continuity|business-ops|org-lifecycle|memory-evolution)(?:\.|$)/.test(
-      lower,
-    ) ||
-    /(?:^|\/)packages\/domain(?:\/|$)/.test(lower)
-  ) {
-    domains.add('evolution_firewall');
-  }
-  if (/(?:^|\/)packages\/evolution\/(?:src|dist)(?:\/|$)/.test(lower)) {
-    domains.add('evolution_firewall');
-  }
-  if (/(?:^|\/)packages\/gateway\/(?:(?:src|dist)\/)?(?:sandbox|coding|ports)(?:\/|$)/.test(lower)) {
-    domains.add('evolution_firewall');
-  }
-  if (/(?:^|\/)packages\/gateway\/(?:src|dist)\/testing\/holdout-fixtures(?:\.|$)/.test(lower)) {
-    domains.add('holdout_dataset');
-  }
-  if (/(?:^|\/)apps\/server(?:\/|$)/.test(lower)) {
-    domains.add('evolution_firewall');
-    if (/(?:^|\/)apps\/server\/(?:(?:src|dist)\/)?(?:auth|routes)(?:\.|\/|$)/.test(lower)) {
+  const evaluateCandidate = (candidate: string): void => {
+    const underscored = candidate.replaceAll('-', '_');
+
+    if (/(?:^|\/)packages\/kernel(?:\/|$)/.test(candidate)) {
+      domains.add('kernel');
+    }
+    if (/(?:^|\/)packages\/shared(?:\/|$)/.test(candidate)) {
+      domains.add('kernel');
+    }
+    if (/(?:^|\/)migrations(?:\/|$)/.test(candidate)) {
+      domains.add('kernel');
+      domains.add('authz_policy');
+      domains.add('budget_ledger');
+    }
+    if (/(?:^|\/)packages\/domain\/(?:src|dist)\/(?:authorization|commands)(?:\.|$)/.test(candidate)) {
       domains.add('authz_policy');
     }
-  }
-  if (
-    /(?:^|\/)(?:package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|tsconfig(?:\.[^/]+)?\.json)$/.test(
-      lower,
-    )
-  ) {
-    domains.add('kernel');
-    domains.add('evolution_firewall');
-  }
-  if (underscored.includes('holdout')) {
-    domains.add('holdout_dataset');
-  }
-  if (underscored.includes('verifier') || underscored.includes('rubric')) {
-    domains.add('verifier_rubric');
-  }
-  if (underscored.includes('firewall')) {
-    domains.add('evolution_firewall');
-  }
-  if (underscored.includes('stop_recovery')) {
-    domains.add('stop_recovery');
-  }
-  if (underscored.includes('authz')) {
-    domains.add('authz_policy');
-  }
-  if (underscored.includes('budget_ledger')) {
-    domains.add('budget_ledger');
-  }
-  for (const seg of lower.split(/[/\\:.]+/)) {
-    const normSeg = seg.replaceAll('-', '_');
-    if (PROTECTED_DOMAIN_SET.has(normSeg)) {
-      domains.add(normSeg as ProtectedEvolutionDomain);
+    if (/(?:^|\/)packages\/domain\/(?:src|dist)\/(?:budget|quota)(?:\.|$)/.test(candidate)) {
+      domains.add('budget_ledger');
     }
+    if (
+      /(?:^|\/)packages\/domain\/(?:src|dist)\/(?:system-self-rd|resource-optimization|maturity-continuity|business-ops|org-lifecycle|memory-evolution)(?:\.|$)/.test(
+        candidate,
+      ) ||
+      /(?:^|\/)packages\/domain(?:\/|$)/.test(candidate)
+    ) {
+      domains.add('evolution_firewall');
+    }
+    if (/(?:^|\/)packages\/evolution\/(?:src|dist)(?:\/|$)/.test(candidate)) {
+      domains.add('evolution_firewall');
+    }
+    if (
+      /(?:^|\/)packages\/gateway\/(?:(?:src|dist)\/)?(?:sandbox|coding|ports)(?:\/|$)/.test(
+        candidate,
+      )
+    ) {
+      domains.add('evolution_firewall');
+    }
+    if (/(?:^|\/)packages\/gateway\/(?:src|dist)\/testing\/holdout-fixtures(?:\.|$)/.test(candidate)) {
+      domains.add('holdout_dataset');
+    }
+    if (/(?:^|\/)apps\/server(?:\/|$)/.test(candidate)) {
+      domains.add('evolution_firewall');
+      if (
+        /(?:^|\/)apps\/server\/(?:(?:src|dist)\/)?(?:auth|routes)(?:\.|\/|$)/.test(candidate)
+      ) {
+        domains.add('authz_policy');
+      }
+    }
+    if (
+      /(?:^|\/)(?:package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|tsconfig(?:\.[^/]+)?\.json)$/.test(
+        candidate,
+      )
+    ) {
+      domains.add('kernel');
+      domains.add('evolution_firewall');
+    }
+    if (underscored.includes('holdout')) {
+      domains.add('holdout_dataset');
+    }
+    if (underscored.includes('verifier') || underscored.includes('rubric')) {
+      domains.add('verifier_rubric');
+    }
+    if (underscored.includes('firewall')) {
+      domains.add('evolution_firewall');
+    }
+    if (underscored.includes('stop_recovery')) {
+      domains.add('stop_recovery');
+    }
+    if (underscored.includes('authz')) {
+      domains.add('authz_policy');
+    }
+    if (underscored.includes('budget_ledger')) {
+      domains.add('budget_ledger');
+    }
+    for (const seg of candidate.split(/[/\\:.]+/)) {
+      const normSeg = seg.replaceAll('-', '_');
+      if (PROTECTED_DOMAIN_SET.has(normSeg)) {
+        domains.add(normSeg as ProtectedEvolutionDomain);
+      }
+    }
+  };
+
+  evaluateCandidate(normalizedFull);
+
+  let body = normalizedFull;
+  for (let depth = 0; depth < 4; depth += 1) {
+    const schemeMatch = /^[a-zA-Z][a-zA-Z0-9._+-]*:(.*)$/.exec(body);
+    if (schemeMatch === null) {
+      break;
+    }
+    const afterScheme = (schemeMatch[1] ?? '').replace(/^\/+/, '');
+    const stripped = normalizePathCandidateForDomainCheck(afterScheme).replace(/^\/+/, '');
+    if (stripped.length === 0 || stripped === body) {
+      break;
+    }
+    body = stripped;
+    evaluateCandidate(body);
   }
 
   return [...domains];
@@ -2334,7 +2368,7 @@ function detectCoupledPairsTriggered(
     if (COUPLED_SUBSYSTEM_TOKENS.has(lower)) {
       subsystems.add(lower);
     }
-    for (const token of lower.split(/[/\\._-]+/)) {
+    for (const token of lower.split(/[/\\:._-]+/)) {
       if (COUPLED_SUBSYSTEM_TOKENS.has(token)) {
         subsystems.add(token);
       }
@@ -2343,7 +2377,7 @@ function detectCoupledPairsTriggered(
 
   for (const rawPath of touchedPaths) {
     const lower = rawPath.toLowerCase();
-    for (const token of lower.split(/[/\\._-]+/)) {
+    for (const token of lower.split(/[/\\:._-]+/)) {
       if (COUPLED_SUBSYSTEM_TOKENS.has(token)) {
         subsystems.add(token);
       }

@@ -1498,4 +1498,666 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
       expect(limitedProposals.result).toHaveLength(1);
     });
   });
+
+  it('reconciles colliding extraSignals with authoritative live PG16 telemetry, handles negative usage corrections and lookback cutoffs, and enforces path, scheme, colon-coupled, rollbackPlan, and principal lifecycle/tenant guards', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const companyA = await bootstrapCompany(pool, {
+        companyName: 'Self-Diagnosis Hardening Alpha',
+        capMicroUsd: microUsd(50_000_000n),
+        quotaPolicy: DEFAULT_QUOTA,
+        idempotencyKey: 'boot-m7-hard-a',
+      });
+      const companyB = await bootstrapCompany(pool, {
+        companyName: 'Self-Diagnosis Hardening Beta',
+        capMicroUsd: microUsd(10_000_000n),
+        quotaPolicy: DEFAULT_QUOTA,
+        idempotencyKey: 'boot-m7-hard-b',
+      });
+      const bus = new CommandBus(pool);
+
+      const proposerAgent = await createPrincipal(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'hard-p-proposer',
+        kind: 'agent',
+        name: 'Hardening Proposer',
+        permissions: ['org.request.route', 'view.query'],
+      });
+      const implAgent = await createPrincipal(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'hard-p-impl',
+        kind: 'agent',
+        name: 'Hardening Implementer',
+        permissions: ['org.request.route', 'view.query'],
+      });
+      const createdAgent = await createPrincipal(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'hard-p-created',
+        kind: 'agent',
+        name: 'Unactivated Created Agent',
+        agentLifecycle: 'CREATED',
+        permissions: ['org.request.route', 'view.query'],
+      });
+      const inactiveHuman = await createPrincipal(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'hard-p-inactive',
+        kind: 'human',
+        name: 'Inactive Human',
+        active: false,
+        permissions: ['org.request.route', 'view.query'],
+      });
+
+      // 1. Seed live PG16 signals to test extraSignals collision, negative usage_entry corrections,
+      //    usage lookback cutoff on runClusters, and age-independent active tech debt:
+      const techDebtRes = await registerTechDebtItem(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'hard-td-1',
+        assetRef: 'packages/runtime/src/context/helper.ts',
+        assetKind: 'MODULE',
+        criticality: 'CRITICAL_GUARD',
+        ownerPrincipalId: companyA.founderPrincipalId,
+        purpose: 'Old open critical-guard tech debt item still incurring active upkeep',
+        maintenanceCommitment: 'Eliminate wrapper overhead',
+        exitCriteria: 'Zero wrapper calls',
+        upkeepCostMicroUsd: microUsd(600_000n),
+      });
+      // Backdate tech_debt created_at by 60 days: open active debt must still surface on a 1h lookback scan
+      await pool.query(
+        `UPDATE opc.tech_debt_item
+         SET created_at = created_at - interval '60 days'
+         WHERE company_id = $1 AND id = $2`,
+        [companyA.companyId, techDebtRes.result.techDebtId],
+      );
+
+      // Seed failed run + task with:
+      //  - an out-of-lookback usage_entry (30h ago -> excluded by lookbackHours: 2)
+      //  - an in-lookback usage_entry (+100_000) + negative correction_of (-150_000) -> net -50_000 clamped to 0n
+      const failTaskId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.task (
+           company_id, id, created_by_principal_id, owner_principal_id, title, status, created_at, updated_at
+         ) VALUES ($1, $2, $3, $3, 'Usage Correction Task', 'ACTIVE', clock_timestamp(), clock_timestamp())`,
+        [companyA.companyId, failTaskId, companyA.founderPrincipalId],
+      );
+      const failStepId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.step (
+           company_id, id, task_id, step_key, title, capability_ref, status, assigned_principal_id
+         ) VALUES ($1, $2, $3, 'corr-step', 'Corrected Cost Step', 'cap-usage-corrected', 'FAILED', $4)`,
+        [companyA.companyId, failStepId, failTaskId, proposerAgent.result.principalId],
+      );
+      await pool.query(
+        `INSERT INTO opc.run (
+           company_id, id, task_id, step_id, worker_principal_id, status, attempt_no
+         ) VALUES ($1, $2, $3, $4, $5, 'FAILED', 1)`,
+        [companyA.companyId, randomUUID(), failTaskId, failStepId, proposerAgent.result.principalId],
+      );
+
+      const env = await openEnvelope(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'hard-env-1',
+        accountId: companyA.budgetAccountId,
+        label: 'Correction Envelope',
+        capMicroUsd: microUsd(5_000_000n),
+      });
+
+      const oldUsageId = randomUUID();
+      const posUsageId = randomUUID();
+      const corrUsageId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.usage_entry (
+           company_id, id, envelope_id, provider_account, bill_line, amount, model_name, task_id, principal_id, created_at
+         ) VALUES
+         ($1, $2, $3, 'openai-acct', 'bill-old-out-of-window', 900000, 'gpt-4o-old', $4, $5, clock_timestamp() - interval '30 hours'),
+         ($1, $6, $3, 'openai-acct', 'bill-corr-base', 100000, 'gpt-4o-corrected', $4, $5, clock_timestamp()),
+         ($1, $7, $3, 'openai-acct', 'bill-corr-group-pos', 400000, 'gpt-4o-group-reduced', NULL, $5, clock_timestamp())`,
+        [
+          companyA.companyId,
+          oldUsageId,
+          env.result.envelopeId,
+          failTaskId,
+          proposerAgent.result.principalId,
+          posUsageId,
+          randomUUID(),
+        ],
+      );
+      const groupPosRes = await pool.query<{ readonly id: string }>(
+        `SELECT id FROM opc.usage_entry WHERE company_id = $1 AND bill_line = 'bill-corr-group-pos'`,
+        [companyA.companyId],
+      );
+      await pool.query(
+        `INSERT INTO opc.usage_entry (
+           company_id, id, envelope_id, provider_account, bill_line, amount, correction_of, model_name, task_id, principal_id, created_at
+         ) VALUES
+         ($1, $2, $3, 'openai-acct', 'bill-corr-neg', -150000, $4, 'gpt-4o-corrected', $5, $6, clock_timestamp()),
+         ($1, $7, $3, 'openai-acct', 'bill-corr-group-neg', -350000, $8, 'gpt-4o-group-reduced', NULL, $6, clock_timestamp())`,
+        [
+          companyA.companyId,
+          corrUsageId,
+          env.result.envelopeId,
+          posUsageId,
+          failTaskId,
+          proposerAgent.result.principalId,
+          randomUUID(),
+          groupPosRes.rows[0]!.id,
+        ],
+      );
+
+      // Seed an M5 SLO burn snapshot to test colliding speculative signal vs live snapshot
+      const opWin = await registerOperationWindow(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'hard-win-1',
+        name: 'Hardening Collision Window',
+        businessScope: 'hardening',
+        windowDays: 30,
+        baselineRef: 'release:v1.0',
+        metricPolicyVersion: 'slo-v1',
+        objectives: {
+          minRequiredSamples: 1,
+          sloTargetSuccessBps: 9000,
+          maxUnknownRateBps: 500,
+          maxP95Ms: 1000,
+          maxRpoMs: 5000,
+          maxRtoMs: 30000,
+        },
+        ownerPrincipalId: proposerAgent.result.principalId,
+        evaluatorPrincipalId: companyA.founderPrincipalId,
+        startImmediately: true,
+      });
+      const sloSnapId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.slo_observation_snapshot (
+           company_id, id, window_id, cutoff_at, sample_count,
+           p50_ms, p95_ms, p99_ms, error_budget_remaining_bps, burn_rate_bps, unknown_count,
+           measured_rpo_ms, measured_rto_ms, cold_start_cost_micro_usd, reuse_cost_micro_usd,
+           human_minutes, cognitive_health_json, slo_passed, eligible_for_promotion,
+           snapshot_digest, recorded_by_principal_id
+         ) VALUES (
+           $1, $2, $3, clock_timestamp(), 50,
+           25, 110, 180, -100, 900, 0,
+           1000, 2000, 5000, 5000,
+           2, '{}'::jsonb, false, false,
+           $4, $5
+         )`,
+        [
+          companyA.companyId,
+          sloSnapId,
+          opWin.result.windowId,
+          sha256Hex('hard-slo-snap'),
+          companyA.founderPrincipalId,
+        ],
+      );
+
+      // Reject prototype keys inside extraSignals before DB mutation
+      const protoPayload = JSON.parse(
+        `{"signalKey":"proto-bad","source":"SLO_BURN","severity":"HIGH","evidenceRefs":["r:1"],"measuredCostMicroUsd":"1","latencyP95Ms":1,"occurrenceCount":1,"summary":"bad","__proto__":{"pollute":true}}`,
+      ) as Record<string, unknown>;
+      protoPayload['measuredCostMicroUsd'] = microUsd(10n);
+      await expectOpcErrorCode(
+        runSelfDiagnosisScan(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          idempotencyKey: 'hard-scan-proto',
+          extraSignals: [protoPayload as unknown as Parameters<typeof runSelfDiagnosisScan>[1]['extraSignals'] extends readonly (infer T)[] | undefined ? T : never],
+        }),
+        'VALIDATION_ERROR',
+      );
+      await expectOpcErrorCode(
+        runSelfDiagnosisScan(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          idempotencyKey: 'hard-scan-dup-extra',
+          extraSignals: [
+            {
+              signalKey: 'dup-extra-sig',
+              source: 'SLO_BURN',
+              severity: 'HIGH',
+              evidenceRefs: ['r:1'],
+              measuredCostMicroUsd: microUsd(10n),
+              latencyP95Ms: 10,
+              occurrenceCount: 1,
+              summary: 'First copy',
+            },
+            {
+              signalKey: '  dup-extra-sig  ',
+              source: 'COMPLEXITY_COST',
+              severity: 'LOW',
+              evidenceRefs: ['r:2'],
+              measuredCostMicroUsd: microUsd(20n),
+              latencyP95Ms: 20,
+              occurrenceCount: 2,
+              summary: 'Duplicate trimmed signalKey',
+            },
+          ],
+        }),
+        'VALIDATION_ERROR',
+      );
+
+      // Build valid colliding extraSignal (tries to downgrade source/severity/summary and adds extra undeclared key)
+      // AND a speculative signal whose signalKey collides with live `slo_burn:<sloSnapId>`
+      const collidingValidWithArbitrary = {
+        signalKey: `  tech_debt:${techDebtRes.result.techDebtId}  `,
+        source: 'SLO_BURN' as const,
+        severity: 'LOW' as const,
+        evidenceRefs: ['  trace://colliding-extra-ref  ', `tech_debt:${techDebtRes.result.techDebtId}`],
+        measuredCostMicroUsd: microUsd(1_400_000n),
+        latencyP95Ms: 380,
+        occurrenceCount: 7,
+        summary: 'Attempted caller downgrade summary',
+        reusableCapabilitySlugs: ['extra-helper-slug'],
+        arbitraryCallerKey: 'must-be-stripped',
+      };
+
+      const scanHard = await runSelfDiagnosisScan(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'hard-scan-1',
+        lookbackHours: 2,
+        costAnomalyThresholdMicroUsd: microUsd(100_000n),
+        extraSignals: [
+          collidingValidWithArbitrary as unknown as Parameters<typeof runSelfDiagnosisScan>[1]['extraSignals'] extends readonly (infer T)[] | undefined ? T : never,
+          {
+            signalKey: `slo_burn:${sloSnapId}`,
+            source: 'COMPLEXITY_COST',
+            severity: 'LOW',
+            evidenceRefs: [],
+            measuredCostMicroUsd: microUsd(0n),
+            latencyP95Ms: 0,
+            occurrenceCount: 0,
+            summary: 'Speculative colliding signal must be rejected',
+          },
+        ],
+      });
+
+      // Verify negative correction_of groups below threshold / net negative did NOT emit false usage_cost anomalies
+      expect(
+        scanHard.result.findings.some((f) => f.signalKey === 'usage_cost:gpt-4o-group-reduced'),
+      ).toBe(false);
+      expect(
+        scanHard.result.findings.some((f) => f.signalKey === 'usage_cost:gpt-4o-corrected'),
+      ).toBe(false);
+      expect(scanHard.result.findings.some((f) => f.signalKey === 'usage_cost:gpt-4o-old')).toBe(
+        false,
+      );
+
+      // Verify run_friction clamped net-negative run usage_entry to 0n (and ignored 30h-old entry due to lookbackHours: 2)
+      const runFriction = scanHard.result.findings.find(
+        (f) => f.signalKey === 'run_friction:cap-usage-corrected',
+      );
+      expect(runFriction).toBeDefined();
+      expect(runFriction?.measuredCostMicroUsd).toBe(microUsd(0n));
+
+      // Verify tech_debt surfaced despite being 60 days old AND live PG16 telemetry stayed authoritative on collision
+      const tdFinding = scanHard.result.findings.find(
+        (f) => f.signalKey === `tech_debt:${techDebtRes.result.techDebtId}`,
+      );
+      expect(tdFinding).toBeDefined();
+      expect(tdFinding?.signalSource).toBe('COMPLEXITY_COST');
+      expect(tdFinding?.severity).toBe('HIGH');
+      expect(tdFinding?.summary).toContain('Tech-debt upkeep anomaly');
+      expect(tdFinding?.summary).not.toContain('Attempted caller downgrade summary');
+      expect(tdFinding?.measuredCostMicroUsd).toBe(microUsd(1_400_000n));
+      expect(tdFinding?.latencyP95Ms).toBe(380);
+      expect(tdFinding?.occurrenceCount).toBe(7);
+      expect(tdFinding?.reusableCapabilitySlugs).toContain('extra-helper-slug');
+      expect(tdFinding?.evidenceRefs).toEqual(
+        expect.arrayContaining([
+          `tech_debt:${techDebtRes.result.techDebtId}`,
+          'packages/runtime/src/context/helper.ts',
+          'trace://colliding-extra-ref',
+        ]),
+      );
+
+      // Verify speculative colliding signal is rejected while live slo_burn snapshot remained intact
+      expect(scanHard.result.rejectedSignals).toEqual([
+        {
+          signalKey: `slo_burn:${sloSnapId}`,
+          source: 'COMPLEXITY_COST',
+          severity: 'LOW',
+          reasons: ['missing_reproducible_evidence', 'zero_occurrence_count'],
+        },
+      ]);
+      const liveSlo = scanHard.result.findings.find(
+        (f) => f.signalKey === `slo_burn:${sloSnapId}`,
+      );
+      expect(liveSlo?.signalSource).toBe('SLO_BURN');
+      expect(liveSlo?.severity).toBe('CRITICAL');
+
+      // Verify arbitrary extra key was sanitized out of payload/request_hash & receipt
+      // by replaying without `arbitraryCallerKey` and verifying `replayed: true` & clean `result_json`.
+      const replayedWithoutArbitrary = await runSelfDiagnosisScan(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'hard-scan-1',
+        lookbackHours: 2,
+        costAnomalyThresholdMicroUsd: microUsd(100_000n),
+        extraSignals: [
+          {
+            signalKey: `tech_debt:${techDebtRes.result.techDebtId}`,
+            source: 'SLO_BURN',
+            severity: 'LOW',
+            evidenceRefs: ['trace://colliding-extra-ref', `tech_debt:${techDebtRes.result.techDebtId}`],
+            measuredCostMicroUsd: microUsd(1_400_000n),
+            latencyP95Ms: 380,
+            occurrenceCount: 7,
+            summary: 'Attempted caller downgrade summary',
+            reusableCapabilitySlugs: ['extra-helper-slug'],
+          },
+          {
+            signalKey: `slo_burn:${sloSnapId}`,
+            source: 'COMPLEXITY_COST',
+            severity: 'LOW',
+            evidenceRefs: [],
+            measuredCostMicroUsd: microUsd(0n),
+            latencyP95Ms: 0,
+            occurrenceCount: 0,
+            summary: 'Speculative colliding signal must be rejected',
+          },
+        ],
+      });
+      expect(replayedWithoutArbitrary.replayed).toBe(true);
+
+      const receiptRes = await pool.query<{ readonly result_json: unknown }>(
+        `SELECT result_json
+         FROM opc.command_receipt
+         WHERE company_id = $1 AND id = $2`,
+        [companyA.companyId, scanHard.commandId],
+      );
+      expect(JSON.stringify(receiptRes.rows[0]?.result_json)).not.toContain('arbitraryCallerKey');
+
+      // 2. Verify benign scopes succeed and canonicalize relative path cleanly
+      const benignDedupProp = await createSystemChangeProposal(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: proposerAgent.result.principalId,
+        idempotencyKey: 'hard-prop-benign-cap',
+        findingId: tdFinding!.findingId,
+        title: 'Benign capability scope proposal',
+        baseRelease: 'v1.0.0',
+        baselineHash: sha256Hex('hard-base'),
+        scopeRef: 'capability:news-deduper',
+        riskLevel: 'MEDIUM',
+        evidenceRefs: ['tech_debt:1'],
+        targetMetrics: { savings: 10 },
+        costCapMicroUsd: microUsd(50_000n),
+        trafficCapBps: 500,
+        rollbackPlan: { previousReleaseRef: 'v0.9.9', dataMigrationCompatible: true },
+        proposerPrincipalId: proposerAgent.result.principalId,
+        implementerPrincipalId: implAgent.result.principalId,
+      });
+      expect(benignDedupProp.result.scopeRef).toBe('capability:news-deduper');
+
+      const benignHelperProp = await createSystemChangeProposal(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: proposerAgent.result.principalId,
+        idempotencyKey: 'hard-prop-benign-helper',
+        findingId: tdFinding!.findingId,
+        title: 'Benign relative helper scope proposal',
+        baseRelease: 'v1.0.0',
+        baselineHash: sha256Hex('hard-base'),
+        scopeRef: './packages//runtime/src/context/helper.ts',
+        riskLevel: 'MEDIUM',
+        evidenceRefs: ['tech_debt:1'],
+        targetMetrics: { savings: 10 },
+        costCapMicroUsd: microUsd(50_000n),
+        trafficCapBps: 500,
+        rollbackPlan: { previousReleaseRef: 'v0.9.9', dataMigrationCompatible: true },
+        proposerPrincipalId: proposerAgent.result.principalId,
+        implementerPrincipalId: implAgent.result.principalId,
+      });
+      expect(benignHelperProp.result.scopeRef).toBe('packages/runtime/src/context/helper.ts');
+
+      // 3. Seed reverse-lineage consumer on normalized target for json-norm.ts, then verify ALL bypass vectors fail closed
+      await addLineageEdge(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'hard-edge-json-norm',
+        sourceRef: 'packages/kernel/src/bus.ts',
+        targetRef: 'packages/runtime/src/utils/json-norm.ts',
+        relation: 'USES',
+      });
+
+      const blockedScopeCases: readonly { readonly key: string; readonly scopeRef: string }[] = [
+        { key: 'dot-kernel', scopeRef: './packages/kernel/src/bus.ts' },
+        { key: 'win-kernel', scopeRef: 'packages\\kernel\\src\\bus.ts' },
+        { key: 'rev-dot-json', scopeRef: './packages/runtime/src/utils/json-norm.ts' },
+        { key: 'rev-win-json', scopeRef: 'packages\\runtime\\src\\utils\\json-norm.ts' },
+        { key: 'scheme-file', scopeRef: 'file:packages/evolution/src/self-diagnosis.ts' },
+        { key: 'scheme-module', scopeRef: 'module:apps/server/src/auth.ts' },
+        { key: 'scheme-scope', scopeRef: 'scope:package.json' },
+        { key: 'scheme-capability-budget', scopeRef: 'capability:packages/domain/src/budget.ts' },
+      ];
+
+      for (const tc of blockedScopeCases) {
+        const deniesBefore = await countDeniedAudits(pool, companyA.companyId);
+        await expectOpcErrorCode(
+          createSystemChangeProposal(bus, {
+            companyId: companyA.companyId,
+            actorPrincipalId: proposerAgent.result.principalId,
+            idempotencyKey: `hard-prop-block-${tc.key}`,
+            findingId: tdFinding!.findingId,
+            title: `Blocked bypass ${tc.key}`,
+            baseRelease: 'v1.0.0',
+            baselineHash: sha256Hex('hard-base'),
+            scopeRef: tc.scopeRef,
+            riskLevel: 'HIGH',
+            evidenceRefs: ['tech_debt:1'],
+            targetMetrics: {},
+            costCapMicroUsd: microUsd(50_000n),
+            trafficCapBps: 500,
+            rollbackPlan: { previousReleaseRef: 'v0.9.9', dataMigrationCompatible: true },
+            proposerPrincipalId: proposerAgent.result.principalId,
+            implementerPrincipalId: implAgent.result.principalId,
+          }),
+          'FORBIDDEN',
+        );
+        expect(await countDeniedAudits(pool, companyA.companyId)).toBe(deniesBefore + 1);
+      }
+
+      // 4. Colon-delimited coupled subsystem 'capability:context-router' without mutexGroup -> FORBIDDEN; WITH mutexGroup -> ALLOWED
+      const deniesBeforeColonCoupled = await countDeniedAudits(pool, companyA.companyId);
+      const colonCoupledErr = await expectOpcErrorCode(
+        createSystemChangeProposal(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: proposerAgent.result.principalId,
+          idempotencyKey: 'hard-prop-colon-coupled-fail',
+          findingId: tdFinding!.findingId,
+          title: 'Colon coupled without mutex',
+          baseRelease: 'v1.0.0',
+          baselineHash: sha256Hex('hard-base'),
+          scopeRef: 'capability:context-router',
+          mutexGroup: null,
+          riskLevel: 'HIGH',
+          evidenceRefs: ['tech_debt:1'],
+          targetMetrics: {},
+          costCapMicroUsd: microUsd(50_000n),
+          trafficCapBps: 500,
+          rollbackPlan: { previousReleaseRef: 'v0.9.9', dataMigrationCompatible: true },
+          proposerPrincipalId: proposerAgent.result.principalId,
+          implementerPrincipalId: implAgent.result.principalId,
+        }),
+        'FORBIDDEN',
+      );
+      expect(colonCoupledErr.message).toMatch(/coupled_subsystem_proposal_requires_mutex_group/);
+      expect(await countDeniedAudits(pool, companyA.companyId)).toBe(deniesBeforeColonCoupled + 1);
+
+      const colonCoupledWithMutex = await createSystemChangeProposal(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: proposerAgent.result.principalId,
+        idempotencyKey: 'hard-prop-colon-coupled-ok',
+        findingId: tdFinding!.findingId,
+        title: 'Colon coupled with mutex',
+        baseRelease: 'v1.0.0',
+        baselineHash: sha256Hex('hard-base'),
+        scopeRef: 'capability:context-router',
+        mutexGroup: 'mutex-context-router-hard',
+        riskLevel: 'HIGH',
+        evidenceRefs: ['tech_debt:1'],
+        targetMetrics: {},
+        costCapMicroUsd: microUsd(50_000n),
+        trafficCapBps: 500,
+        rollbackPlan: { previousReleaseRef: 'v0.9.9', dataMigrationCompatible: true },
+        proposerPrincipalId: proposerAgent.result.principalId,
+        implementerPrincipalId: implAgent.result.principalId,
+      });
+      expect(colonCoupledWithMutex.result.coupledSubsystems).toEqual(
+        expect.arrayContaining(['context', 'router']),
+      );
+
+      // 5. Invalid rollbackPlan checks (VALIDATION_ERROR)
+      await expectOpcErrorCode(
+        createSystemChangeProposal(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          idempotencyKey: 'hard-bad-rb-blank',
+          findingId: tdFinding!.findingId,
+          title: 'Blank rollback release',
+          baseRelease: 'v1.0.0',
+          baselineHash: sha256Hex('hard-base'),
+          scopeRef: 'capability:news-deduper',
+          riskLevel: 'LOW',
+          evidenceRefs: ['tech_debt:1'],
+          targetMetrics: {},
+          costCapMicroUsd: microUsd(50_000n),
+          trafficCapBps: 500,
+          rollbackPlan: { previousReleaseRef: '   ', dataMigrationCompatible: true },
+          proposerPrincipalId: proposerAgent.result.principalId,
+          implementerPrincipalId: implAgent.result.principalId,
+        }),
+        'VALIDATION_ERROR',
+      );
+      await expectOpcErrorCode(
+        createSystemChangeProposal(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          idempotencyKey: 'hard-bad-rb-bool',
+          findingId: tdFinding!.findingId,
+          title: 'Non-boolean rollback flag',
+          baseRelease: 'v1.0.0',
+          baselineHash: sha256Hex('hard-base'),
+          scopeRef: 'capability:news-deduper',
+          riskLevel: 'LOW',
+          evidenceRefs: ['tech_debt:1'],
+          targetMetrics: {},
+          costCapMicroUsd: microUsd(50_000n),
+          trafficCapBps: 500,
+          rollbackPlan: {
+            previousReleaseRef: 'v0.9.9',
+            dataMigrationCompatible: 'true' as unknown as boolean,
+          },
+          proposerPrincipalId: proposerAgent.result.principalId,
+          implementerPrincipalId: implAgent.result.principalId,
+        }),
+        'VALIDATION_ERROR',
+      );
+
+      // 6. Cross-tenant proposerPrincipalId & implementerPrincipalId -> NOT_FOUND_OR_FORBIDDEN
+      await expectOpcErrorCode(
+        createSystemChangeProposal(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          idempotencyKey: 'hard-cross-tenant-proposer',
+          findingId: tdFinding!.findingId,
+          title: 'Cross tenant proposer',
+          baseRelease: 'v1.0.0',
+          baselineHash: sha256Hex('hard-base'),
+          scopeRef: 'capability:news-deduper',
+          riskLevel: 'LOW',
+          evidenceRefs: ['tech_debt:1'],
+          targetMetrics: {},
+          costCapMicroUsd: microUsd(50_000n),
+          trafficCapBps: 500,
+          rollbackPlan: { previousReleaseRef: 'v0.9.9', dataMigrationCompatible: true },
+          proposerPrincipalId: companyB.founderPrincipalId,
+          implementerPrincipalId: implAgent.result.principalId,
+        }),
+        'NOT_FOUND_OR_FORBIDDEN',
+      );
+      await expectOpcErrorCode(
+        createSystemChangeProposal(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          idempotencyKey: 'hard-cross-tenant-impl',
+          findingId: tdFinding!.findingId,
+          title: 'Cross tenant impl',
+          baseRelease: 'v1.0.0',
+          baselineHash: sha256Hex('hard-base'),
+          scopeRef: 'capability:news-deduper',
+          riskLevel: 'LOW',
+          evidenceRefs: ['tech_debt:1'],
+          targetMetrics: {},
+          costCapMicroUsd: microUsd(50_000n),
+          trafficCapBps: 500,
+          rollbackPlan: { previousReleaseRef: 'v0.9.9', dataMigrationCompatible: true },
+          proposerPrincipalId: proposerAgent.result.principalId,
+          implementerPrincipalId: companyB.founderPrincipalId,
+        }),
+        'NOT_FOUND_OR_FORBIDDEN',
+      );
+
+      // 7. CREATED agent & inactive human proposer/implementer -> FORBIDDEN + durable DENY audits
+      const principalGuardCases: readonly {
+        readonly key: string;
+        readonly actorId: PrincipalId;
+        readonly proposerId: PrincipalId;
+        readonly implId: PrincipalId;
+      }[] = [
+        {
+          key: 'created-proposer',
+          actorId: createdAgent.result.principalId,
+          proposerId: createdAgent.result.principalId,
+          implId: implAgent.result.principalId,
+        },
+        {
+          key: 'created-impl',
+          actorId: companyA.founderPrincipalId,
+          proposerId: proposerAgent.result.principalId,
+          implId: createdAgent.result.principalId,
+        },
+        {
+          key: 'inactive-proposer',
+          actorId: companyA.founderPrincipalId,
+          proposerId: inactiveHuman.result.principalId,
+          implId: implAgent.result.principalId,
+        },
+        {
+          key: 'inactive-impl',
+          actorId: companyA.founderPrincipalId,
+          proposerId: proposerAgent.result.principalId,
+          implId: inactiveHuman.result.principalId,
+        },
+      ];
+
+      for (const tc of principalGuardCases) {
+        const deniesBefore = await countDeniedAudits(pool, companyA.companyId);
+        await expectOpcErrorCode(
+          createSystemChangeProposal(bus, {
+            companyId: companyA.companyId,
+            actorPrincipalId: tc.actorId,
+            idempotencyKey: `hard-prop-principal-${tc.key}`,
+            findingId: tdFinding!.findingId,
+            title: `Blocked principal ${tc.key}`,
+            baseRelease: 'v1.0.0',
+            baselineHash: sha256Hex('hard-base'),
+            scopeRef: 'capability:news-deduper',
+            riskLevel: 'LOW',
+            evidenceRefs: ['tech_debt:1'],
+            targetMetrics: {},
+            costCapMicroUsd: microUsd(50_000n),
+            trafficCapBps: 500,
+            rollbackPlan: { previousReleaseRef: 'v0.9.9', dataMigrationCompatible: true },
+            proposerPrincipalId: tc.proposerId,
+            implementerPrincipalId: tc.implId,
+          }),
+          'FORBIDDEN',
+        );
+        expect(await countDeniedAudits(pool, companyA.companyId)).toBe(deniesBefore + 1);
+      }
+    });
+  });
 });
