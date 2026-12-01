@@ -277,8 +277,8 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
   const [winName, setWinName] = useState<string>('30-Day Production Baseline');
   const [winScope, setWinScope] = useState<string>('full-company');
   const [winDays, setWinDays] = useState<string>('30');
-  const [winBaselineRef, setWinBaselineRef] = useState<string>('baseline:v1.1');
-  const [winPolicyVer, setWinPolicyVer] = useState<string>('slo-v1.1');
+  const [winBaselineRef, setWinBaselineRef] = useState<string>('baseline:v1.2');
+  const [winPolicyVer, setWinPolicyVer] = useState<string>('slo-v1.2');
   const [winOwnerId, setWinOwnerId] = useState<string>('');
   const [winEvaluatorId, setWinEvaluatorId] = useState<string>('');
   const [winMinSamples, setWinMinSamples] = useState<string>('20');

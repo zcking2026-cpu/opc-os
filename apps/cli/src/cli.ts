@@ -3,12 +3,21 @@ import {
   ASSET_CRITICALITY_LEVELS,
   ASSET_RETIREMENT_DECISIONS,
   ATTENTION_ITEM_STATUSES,
+  CALIBRATION_ACTIONS,
   CAPABILITY_KINDS,
   CHANGE_PROPOSAL_STATUSES,
+  COGNITIVE_STRATEGY_STATUSES,
+  COGNITIVE_TIERS,
   COMMITMENT_STATUSES,
+  COMPUTE_LEASE_STATES,
+  COMPUTE_NODE_STATUSES,
+  COMPUTE_PLACEMENTS,
+  COMPUTE_POOL_STATUSES,
   CONTINUITY_DRILL_KINDS,
   CONTINUITY_FAILURE_CAUSES,
   DEGRADATION_TIERS,
+  DISTILLATION_CHECKPOINT_STATUSES,
+  DISTILLATION_JOB_STATUSES,
   EPISTEMIC_TYPES,
   EXPERIMENT_STATUSES,
   MEMORY_KINDS,
@@ -18,15 +27,27 @@ import {
   PROJECT_STATUSES,
   REPLAY_MODES,
   TECH_DEBT_STATUSES,
+  TRAINING_DATASET_SPLITS,
+  TRAINING_DATASET_STATUSES,
+  WEIGHT_POLICY_MODES,
   type AssetCriticalityLevel,
   type AssetRetirementDecision,
   type AttentionItemStatus,
+  type CalibrationAction,
   type CapabilityKind,
   type ChangeProposalStatus,
+  type CognitiveStrategyStatus,
+  type CognitiveTier,
   type CommitmentStatus,
+  type ComputeLeaseState,
+  type ComputeNodeStatus,
+  type ComputePlacement,
+  type ComputePoolStatus,
   type ContinuityDrillKind,
   type ContinuityFailureCause,
   type DegradationTier,
+  type DistillationCheckpointStatus,
+  type DistillationJobStatus,
   type EpistemicType,
   type ExperimentStatus,
   type MemoryKind,
@@ -36,18 +57,37 @@ import {
   type ProjectStatus,
   type ReplayMode,
   type TechDebtStatus,
+  type TrainingDatasetSplit,
+  type TrainingDatasetStatus,
+  type WeightPolicyMode,
 } from '@opc/domain';
 import {
+  WEIGHT_POLICY_OPERATIONS,
   evaluateExperimentReport,
+  freezeOrRollbackWeightPolicy,
+  listCalibrationSnapshots,
   listCapabilities,
   listChangeProposals,
+  listCognitiveStrategies,
+  listComputeLeases,
+  listComputeNodes,
+  listComputePools,
+  listDistillationCheckpoints,
+  listDistillationJobs,
   listExperiments,
   listMemories,
+  listSpeculativeRuns,
+  listTrainingDatasets,
+  listWeightPolicies,
+  markComputeLeaseUnknown,
   proposeMemory,
   publishCapability,
   quarantineOrRevokeCapability,
   queryHybridRag,
+  releaseComputeLease,
   revokeMemoryOrSource,
+  revokeTrainingSourceAndQuarantine,
+  type WeightPolicyOperation,
 } from '@opc/evolution';
 import {
   DeterministicEmbeddingProvider,
@@ -117,8 +157,11 @@ import {
   backupSnapshotId,
   capabilityId,
   companyId,
+  computeLeaseId,
+  computePoolId,
   continuityPlanId,
   customerRefId,
+  distillationJobId,
   experimentId,
   memoryId,
   missionId,
@@ -130,8 +173,11 @@ import {
   productId,
   serviceContractId,
   sloSnapshotId,
+  stepId,
   taskId,
   techDebtId,
+  trainingDatasetId,
+  weightPolicyId,
   type OpcErrorCode,
 } from '@opc/shared';
 import type { Pool } from 'pg';
@@ -210,6 +256,20 @@ const HELP_TEXT = [
   '  opc continuity drills list --token <bearer> [--server-url <url>] [--plan-id <uuid>] [--kind <kind>] [--verdict <PASS|FAIL|UNKNOWN>] [--limit <n>] [--json]',
   '  opc continuity degradation status --token <bearer> [--server-url <url>] [--plan-id <uuid>] [--limit <n>] [--json]',
   '  opc continuity degradation set <planId> --token <bearer> [--server-url <url>] --expected-version <n> --next-tier <tier> --reason <text> [--failure-cause <cause>] [--idempotency-key <key>] [--json]',
+  '  opc optimize policies list --token <bearer> [--server-url <url>] [--scope <scope>] [--mode <MANUAL|HYBRID|AUTO>] [--frozen true|false] [--limit <n>] [--json]',
+  '  opc optimize policies freeze-rollback <policyId> --token <bearer> [--server-url <url>] --expected-version <n> --operation <FREEZE|ROLLBACK_TO_BASELINE|UNFREEZE> --reason <text> [--idempotency-key <key>] [--json]',
+  '  opc optimize snapshots list --token <bearer> [--server-url <url>] [--policy-id <uuid>] [--profile-key <key>] [--domain <domain>] [--action <HOLD|ADJUST|FREEZE_ROLLBACK>] [--limit <n>] [--json]',
+  '  opc optimize strategies list --token <bearer> [--server-url <url>] [--domain <domain>] [--status <status>] [--tier <T0..T5>] [--limit <n>] [--json]',
+  '  opc optimize speculative list --token <bearer> [--server-url <url>] [--task-id <uuid>] [--step-id <uuid>] [--limit <n>] [--json]',
+  '  opc compute pools list --token <bearer> [--server-url <url>] [--placement <placement>] [--status <status>] [--region <region>] [--limit <n>] [--json]',
+  '  opc compute nodes list --token <bearer> [--server-url <url>] [--pool-id <uuid>] [--status <status>] [--limit <n>] [--json]',
+  '  opc compute leases list --token <bearer> [--server-url <url>] [--pool-id <uuid>] [--state <state>] [--holder-id <uuid>] [--limit <n>] [--json]',
+  '  opc compute leases mark-unknown <leaseId> --token <bearer> [--server-url <url>] --reason <text> [--idempotency-key <key>] [--json]',
+  '  opc compute leases release <leaseId> --token <bearer> [--server-url <url>] --evidence-ref <ref> [--duration-ms <int>] [--idempotency-key <key>] [--json]',
+  '  opc distill datasets list --token <bearer> [--server-url <url>] [--split <TRAIN|VALIDATION>] [--status <status>] [--limit <n>] [--json]',
+  '  opc distill jobs list --token <bearer> [--server-url <url>] [--dataset-id <uuid>] [--status <status>] [--limit <n>] [--json]',
+  '  opc distill checkpoints list --token <bearer> [--server-url <url>] [--job-id <uuid>] [--dataset-id <uuid>] [--status <status>] [--limit <n>] [--json]',
+  '  opc distill revoke --token <bearer> [--server-url <url>] --source-ref <ref> --reason <text> [--max-lineage-nodes <n>] [--idempotency-key <key>] [--json]',
   '',
 ].join('\n');
 
@@ -1821,6 +1881,687 @@ async function handleContinuityCli(
   throw new OpcError(
     'VALIDATION_ERROR',
     `Unknown continuity subcommand: ${String(group)} ${String(action)}`.trim(),
+  );
+}
+
+function optionalUuidFlag(flags: ReadonlyMap<string, string>, name: string): string | undefined {
+  const value = optionalStringFlag(flags, name);
+  return value !== undefined ? assertUuidValue(value, name) : undefined;
+}
+
+async function handleOptimizeCli(
+  argv: readonly string[],
+  deps: CliDeps,
+  bus: CommandBus,
+): Promise<CliResult> {
+  const group = argv[1];
+  const action = argv[2];
+
+  if (group === 'policies' && action === 'list') {
+    const flags = parseFlags(
+      argv.slice(3),
+      new Set(['token', 'server-url', 'scope', 'mode', 'frozen', 'limit', 'json']),
+      new Set(['frozen', 'json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const scope = optionalStringFlag(flags, 'scope');
+    const rawMode = optionalStringFlag(flags, 'mode');
+    const mode =
+      rawMode !== undefined
+        ? assertCliEnum<WeightPolicyMode>(rawMode, WEIGHT_POLICY_MODES, 'mode')
+        : undefined;
+    const frozen = optionalBooleanFlag(flags, 'frozen');
+    const limit = optionalPositiveIntFlag(flags, 'limit');
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      const params = new URLSearchParams();
+      if (scope !== undefined) params.set('scope', scope);
+      if (mode !== undefined) params.set('mode', mode);
+      if (frozen !== undefined) params.set('frozen', String(frozen));
+      if (limit !== undefined) params.set('limit', String(limit));
+      return okCliResult(
+        await callServerApi(
+          serverUrl,
+          token,
+          'GET',
+          `/api/optimize/weight-policies${buildQuerySuffix(params)}`,
+        ),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await listWeightPolicies(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      ...(scope !== undefined ? { scope } : {}),
+      ...(mode !== undefined ? { mode } : {}),
+      ...(frozen !== undefined ? { frozen } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+    return okCliResult({ policies: execResult.result });
+  }
+
+  if (group === 'policies' && action === 'freeze-rollback') {
+    const { id: resolvedPolicyId, flags } = extractPositionalUuidAndFlags(
+      argv.slice(3),
+      'policy-id',
+      'policyId',
+      new Set([
+        'token',
+        'server-url',
+        'policy-id',
+        'expected-version',
+        'operation',
+        'reason',
+        'idempotency-key',
+        'json',
+      ]),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const expectedVersion = requirePositiveIntFlag(flags, 'expected-version');
+    const operation = assertCliEnum<WeightPolicyOperation>(
+      requireStringFlag(flags, 'operation'),
+      WEIGHT_POLICY_OPERATIONS,
+      'operation',
+    );
+    const reason = requireStringFlag(flags, 'reason');
+    const idempotencyKey = optionalStringFlag(flags, 'idempotency-key') ?? randomUUID();
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      return okCliResult(
+        await callServerApi(
+          serverUrl,
+          token,
+          'POST',
+          `/api/optimize/weight-policies/${resolvedPolicyId}/freeze-rollback`,
+          {
+            expectedVersion,
+            operation,
+            reason,
+            idempotencyKey,
+          },
+        ),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await freezeOrRollbackWeightPolicy(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      idempotencyKey,
+      policyId: weightPolicyId(resolvedPolicyId),
+      expectedVersion,
+      operation,
+      reason,
+    });
+    return okCliResult(execResult.result);
+  }
+
+  if (group === 'snapshots' && action === 'list') {
+    const flags = parseFlags(
+      argv.slice(3),
+      new Set(['token', 'server-url', 'policy-id', 'profile-key', 'domain', 'action', 'limit', 'json']),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const rawPolicyId = optionalUuidFlag(flags, 'policy-id');
+    const profileKey = optionalStringFlag(flags, 'profile-key');
+    const domain = optionalStringFlag(flags, 'domain');
+    const rawAction = optionalStringFlag(flags, 'action');
+    const snapshotAction =
+      rawAction !== undefined
+        ? assertCliEnum<CalibrationAction>(rawAction, CALIBRATION_ACTIONS, 'action')
+        : undefined;
+    const limit = optionalPositiveIntFlag(flags, 'limit');
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      const params = new URLSearchParams();
+      if (rawPolicyId !== undefined) params.set('policyId', rawPolicyId);
+      if (profileKey !== undefined) params.set('profileKey', profileKey);
+      if (domain !== undefined) params.set('domain', domain);
+      if (snapshotAction !== undefined) params.set('action', snapshotAction);
+      if (limit !== undefined) params.set('limit', String(limit));
+      return okCliResult(
+        await callServerApi(
+          serverUrl,
+          token,
+          'GET',
+          `/api/optimize/calibration-snapshots${buildQuerySuffix(params)}`,
+        ),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await listCalibrationSnapshots(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      ...(rawPolicyId !== undefined ? { policyId: weightPolicyId(rawPolicyId) } : {}),
+      ...(profileKey !== undefined ? { profileKey } : {}),
+      ...(domain !== undefined ? { domain } : {}),
+      ...(snapshotAction !== undefined ? { action: snapshotAction } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+    return okCliResult({ snapshots: execResult.result });
+  }
+
+  if (group === 'strategies' && action === 'list') {
+    const flags = parseFlags(
+      argv.slice(3),
+      new Set(['token', 'server-url', 'domain', 'status', 'tier', 'limit', 'json']),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const domain = optionalStringFlag(flags, 'domain');
+    const rawStatus = optionalStringFlag(flags, 'status');
+    const status =
+      rawStatus !== undefined
+        ? assertCliEnum<CognitiveStrategyStatus>(
+            rawStatus,
+            COGNITIVE_STRATEGY_STATUSES,
+            'status',
+          )
+        : undefined;
+    const rawTier = optionalStringFlag(flags, 'tier');
+    const tier =
+      rawTier !== undefined
+        ? assertCliEnum<CognitiveTier>(rawTier, COGNITIVE_TIERS, 'tier')
+        : undefined;
+    const limit = optionalPositiveIntFlag(flags, 'limit');
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      const params = new URLSearchParams();
+      if (domain !== undefined) params.set('domain', domain);
+      if (status !== undefined) params.set('status', status);
+      if (tier !== undefined) params.set('tier', tier);
+      if (limit !== undefined) params.set('limit', String(limit));
+      return okCliResult(
+        await callServerApi(
+          serverUrl,
+          token,
+          'GET',
+          `/api/optimize/strategies${buildQuerySuffix(params)}`,
+        ),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await listCognitiveStrategies(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      ...(domain !== undefined ? { domain } : {}),
+      ...(status !== undefined ? { status } : {}),
+      ...(tier !== undefined ? { tier } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+    return okCliResult({ strategies: execResult.result });
+  }
+
+  if (group === 'speculative' && action === 'list') {
+    const flags = parseFlags(
+      argv.slice(3),
+      new Set(['token', 'server-url', 'task-id', 'step-id', 'limit', 'json']),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const rawTaskId = optionalUuidFlag(flags, 'task-id');
+    const rawStepId = optionalUuidFlag(flags, 'step-id');
+    const limit = optionalPositiveIntFlag(flags, 'limit');
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      const params = new URLSearchParams();
+      if (rawTaskId !== undefined) params.set('taskId', rawTaskId);
+      if (rawStepId !== undefined) params.set('stepId', rawStepId);
+      if (limit !== undefined) params.set('limit', String(limit));
+      return okCliResult(
+        await callServerApi(
+          serverUrl,
+          token,
+          'GET',
+          `/api/optimize/speculative-runs${buildQuerySuffix(params)}`,
+        ),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await listSpeculativeRuns(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      ...(rawTaskId !== undefined ? { taskId: taskId(rawTaskId) } : {}),
+      ...(rawStepId !== undefined ? { stepId: stepId(rawStepId) } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+    return okCliResult({ runs: execResult.result });
+  }
+
+  throw new OpcError(
+    'VALIDATION_ERROR',
+    `Unknown optimize subcommand: ${String(group)} ${String(action)}`.trim(),
+  );
+}
+
+async function handleComputeCli(
+  argv: readonly string[],
+  deps: CliDeps,
+  bus: CommandBus,
+): Promise<CliResult> {
+  const group = argv[1];
+  const action = argv[2];
+
+  if (group === 'pools' && action === 'list') {
+    const flags = parseFlags(
+      argv.slice(3),
+      new Set(['token', 'server-url', 'placement', 'status', 'region', 'limit', 'json']),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const rawPlacement = optionalStringFlag(flags, 'placement');
+    const placement =
+      rawPlacement !== undefined
+        ? assertCliEnum<ComputePlacement>(rawPlacement, COMPUTE_PLACEMENTS, 'placement')
+        : undefined;
+    const rawStatus = optionalStringFlag(flags, 'status');
+    const status =
+      rawStatus !== undefined
+        ? assertCliEnum<ComputePoolStatus>(rawStatus, COMPUTE_POOL_STATUSES, 'status')
+        : undefined;
+    const region = optionalStringFlag(flags, 'region');
+    const limit = optionalPositiveIntFlag(flags, 'limit');
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      const params = new URLSearchParams();
+      if (placement !== undefined) params.set('placement', placement);
+      if (status !== undefined) params.set('status', status);
+      if (region !== undefined) params.set('region', region);
+      if (limit !== undefined) params.set('limit', String(limit));
+      return okCliResult(
+        await callServerApi(serverUrl, token, 'GET', `/api/compute/pools${buildQuerySuffix(params)}`),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await listComputePools(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      ...(placement !== undefined ? { placement } : {}),
+      ...(status !== undefined ? { status } : {}),
+      ...(region !== undefined ? { region } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+    return okCliResult({ pools: execResult.result });
+  }
+
+  if (group === 'nodes' && action === 'list') {
+    const flags = parseFlags(
+      argv.slice(3),
+      new Set(['token', 'server-url', 'pool-id', 'status', 'limit', 'json']),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const rawPoolId = optionalUuidFlag(flags, 'pool-id');
+    const rawStatus = optionalStringFlag(flags, 'status');
+    const status =
+      rawStatus !== undefined
+        ? assertCliEnum<ComputeNodeStatus>(rawStatus, COMPUTE_NODE_STATUSES, 'status')
+        : undefined;
+    const limit = optionalPositiveIntFlag(flags, 'limit');
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      const params = new URLSearchParams();
+      if (rawPoolId !== undefined) params.set('poolId', rawPoolId);
+      if (status !== undefined) params.set('status', status);
+      if (limit !== undefined) params.set('limit', String(limit));
+      return okCliResult(
+        await callServerApi(serverUrl, token, 'GET', `/api/compute/nodes${buildQuerySuffix(params)}`),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await listComputeNodes(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      ...(rawPoolId !== undefined ? { poolId: computePoolId(rawPoolId) } : {}),
+      ...(status !== undefined ? { status } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+    return okCliResult({ nodes: execResult.result });
+  }
+
+  if (group === 'leases' && action === 'list') {
+    const flags = parseFlags(
+      argv.slice(3),
+      new Set(['token', 'server-url', 'pool-id', 'state', 'holder-id', 'limit', 'json']),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const rawPoolId = optionalUuidFlag(flags, 'pool-id');
+    const rawState = optionalStringFlag(flags, 'state');
+    const state =
+      rawState !== undefined
+        ? assertCliEnum<ComputeLeaseState>(rawState, COMPUTE_LEASE_STATES, 'state')
+        : undefined;
+    const rawHolderId = optionalUuidFlag(flags, 'holder-id');
+    const limit = optionalPositiveIntFlag(flags, 'limit');
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      const params = new URLSearchParams();
+      if (rawPoolId !== undefined) params.set('poolId', rawPoolId);
+      if (state !== undefined) params.set('state', state);
+      if (rawHolderId !== undefined) params.set('holderPrincipalId', rawHolderId);
+      if (limit !== undefined) params.set('limit', String(limit));
+      return okCliResult(
+        await callServerApi(serverUrl, token, 'GET', `/api/compute/leases${buildQuerySuffix(params)}`),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await listComputeLeases(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      ...(rawPoolId !== undefined ? { poolId: computePoolId(rawPoolId) } : {}),
+      ...(state !== undefined ? { state } : {}),
+      ...(rawHolderId !== undefined ? { holderPrincipalId: principalId(rawHolderId) } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+    return okCliResult({ leases: execResult.result });
+  }
+
+  if (group === 'leases' && action === 'mark-unknown') {
+    const { id: resolvedLeaseId, flags } = extractPositionalUuidAndFlags(
+      argv.slice(3),
+      'lease-id',
+      'leaseId',
+      new Set(['token', 'server-url', 'lease-id', 'reason', 'idempotency-key', 'json']),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const reason = requireStringFlag(flags, 'reason');
+    const idempotencyKey = optionalStringFlag(flags, 'idempotency-key') ?? randomUUID();
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      return okCliResult(
+        await callServerApi(
+          serverUrl,
+          token,
+          'POST',
+          `/api/compute/leases/${resolvedLeaseId}/mark-unknown`,
+          {
+            reason,
+            idempotencyKey,
+          },
+        ),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await markComputeLeaseUnknown(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      idempotencyKey,
+      leaseId: computeLeaseId(resolvedLeaseId),
+      reason,
+    });
+    return okCliResult(execResult.result);
+  }
+
+  if (group === 'leases' && action === 'release') {
+    const { id: resolvedLeaseId, flags } = extractPositionalUuidAndFlags(
+      argv.slice(3),
+      'lease-id',
+      'leaseId',
+      new Set([
+        'token',
+        'server-url',
+        'lease-id',
+        'evidence-ref',
+        'duration-ms',
+        'idempotency-key',
+        'json',
+      ]),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const releaseEvidenceRef = requireStringFlag(flags, 'evidence-ref');
+    const durationMsOverride = optionalNonNegativeIntFlag(flags, 'duration-ms');
+    const idempotencyKey = optionalStringFlag(flags, 'idempotency-key') ?? randomUUID();
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      return okCliResult(
+        await callServerApi(
+          serverUrl,
+          token,
+          'POST',
+          `/api/compute/leases/${resolvedLeaseId}/release`,
+          {
+            releaseEvidenceRef,
+            ...(durationMsOverride !== undefined ? { durationMsOverride } : {}),
+            idempotencyKey,
+          },
+        ),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await releaseComputeLease(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      idempotencyKey,
+      leaseId: computeLeaseId(resolvedLeaseId),
+      releaseEvidenceRef,
+      ...(durationMsOverride !== undefined ? { durationMsOverride } : {}),
+    });
+    return okCliResult(execResult.result);
+  }
+
+  throw new OpcError(
+    'VALIDATION_ERROR',
+    `Unknown compute subcommand: ${String(group)} ${String(action)}`.trim(),
+  );
+}
+
+async function handleDistillCli(
+  argv: readonly string[],
+  deps: CliDeps,
+  bus: CommandBus,
+): Promise<CliResult> {
+  const group = argv[1];
+  const action = argv[2];
+
+  if (group === 'datasets' && action === 'list') {
+    const flags = parseFlags(
+      argv.slice(3),
+      new Set(['token', 'server-url', 'split', 'status', 'limit', 'json']),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const rawSplit = optionalStringFlag(flags, 'split');
+    const split =
+      rawSplit !== undefined
+        ? assertCliEnum<TrainingDatasetSplit>(rawSplit, TRAINING_DATASET_SPLITS, 'split')
+        : undefined;
+    const rawStatus = optionalStringFlag(flags, 'status');
+    const status =
+      rawStatus !== undefined
+        ? assertCliEnum<TrainingDatasetStatus>(rawStatus, TRAINING_DATASET_STATUSES, 'status')
+        : undefined;
+    const limit = optionalPositiveIntFlag(flags, 'limit');
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      const params = new URLSearchParams();
+      if (split !== undefined) params.set('split', split);
+      if (status !== undefined) params.set('status', status);
+      if (limit !== undefined) params.set('limit', String(limit));
+      return okCliResult(
+        await callServerApi(
+          serverUrl,
+          token,
+          'GET',
+          `/api/distill/datasets${buildQuerySuffix(params)}`,
+        ),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await listTrainingDatasets(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      ...(split !== undefined ? { split } : {}),
+      ...(status !== undefined ? { status } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+    return okCliResult({ datasets: execResult.result });
+  }
+
+  if (group === 'jobs' && action === 'list') {
+    const flags = parseFlags(
+      argv.slice(3),
+      new Set(['token', 'server-url', 'dataset-id', 'status', 'limit', 'json']),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const rawDatasetId = optionalUuidFlag(flags, 'dataset-id');
+    const rawStatus = optionalStringFlag(flags, 'status');
+    const status =
+      rawStatus !== undefined
+        ? assertCliEnum<DistillationJobStatus>(rawStatus, DISTILLATION_JOB_STATUSES, 'status')
+        : undefined;
+    const limit = optionalPositiveIntFlag(flags, 'limit');
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      const params = new URLSearchParams();
+      if (rawDatasetId !== undefined) params.set('datasetId', rawDatasetId);
+      if (status !== undefined) params.set('status', status);
+      if (limit !== undefined) params.set('limit', String(limit));
+      return okCliResult(
+        await callServerApi(serverUrl, token, 'GET', `/api/distill/jobs${buildQuerySuffix(params)}`),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await listDistillationJobs(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      ...(rawDatasetId !== undefined ? { datasetId: trainingDatasetId(rawDatasetId) } : {}),
+      ...(status !== undefined ? { status } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+    return okCliResult({ jobs: execResult.result });
+  }
+
+  if (group === 'checkpoints' && action === 'list') {
+    const flags = parseFlags(
+      argv.slice(3),
+      new Set(['token', 'server-url', 'job-id', 'dataset-id', 'status', 'limit', 'json']),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const rawJobId = optionalUuidFlag(flags, 'job-id');
+    const rawDatasetId = optionalUuidFlag(flags, 'dataset-id');
+    const rawStatus = optionalStringFlag(flags, 'status');
+    const status =
+      rawStatus !== undefined
+        ? assertCliEnum<DistillationCheckpointStatus>(
+            rawStatus,
+            DISTILLATION_CHECKPOINT_STATUSES,
+            'status',
+          )
+        : undefined;
+    const limit = optionalPositiveIntFlag(flags, 'limit');
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      const params = new URLSearchParams();
+      if (rawJobId !== undefined) params.set('jobId', rawJobId);
+      if (rawDatasetId !== undefined) params.set('datasetId', rawDatasetId);
+      if (status !== undefined) params.set('status', status);
+      if (limit !== undefined) params.set('limit', String(limit));
+      return okCliResult(
+        await callServerApi(
+          serverUrl,
+          token,
+          'GET',
+          `/api/distill/checkpoints${buildQuerySuffix(params)}`,
+        ),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await listDistillationCheckpoints(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      ...(rawJobId !== undefined ? { jobId: distillationJobId(rawJobId) } : {}),
+      ...(rawDatasetId !== undefined ? { datasetId: trainingDatasetId(rawDatasetId) } : {}),
+      ...(status !== undefined ? { status } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+    return okCliResult({ checkpoints: execResult.result });
+  }
+
+  if (group === 'revoke') {
+    const flags = parseFlags(
+      argv.slice(2),
+      new Set([
+        'token',
+        'server-url',
+        'source-ref',
+        'reason',
+        'max-lineage-nodes',
+        'idempotency-key',
+        'json',
+      ]),
+      new Set(['json']),
+    );
+    const serverUrl = resolveOptionalServerUrl(flags, deps);
+    const revokedSourceRef = requireStringFlag(flags, 'source-ref');
+    const reason = requireStringFlag(flags, 'reason');
+    const maxLineageNodes = optionalPositiveIntFlag(flags, 'max-lineage-nodes');
+    if (maxLineageNodes !== undefined && maxLineageNodes > 4096) {
+      throw new OpcError('VALIDATION_ERROR', 'Flag --max-lineage-nodes must be <= 4096', {
+        flag: 'max-lineage-nodes',
+        value: maxLineageNodes,
+      });
+    }
+    const idempotencyKey = optionalStringFlag(flags, 'idempotency-key') ?? randomUUID();
+
+    if (serverUrl !== undefined) {
+      const token = resolveRawBearerToken(flags, deps.defaultToken);
+      return okCliResult(
+        await callServerApi(serverUrl, token, 'POST', '/api/distill/revoke-source', {
+          revokedSourceRef,
+          reason,
+          ...(maxLineageNodes !== undefined ? { maxLineageNodes } : {}),
+          idempotencyKey,
+        }),
+      );
+    }
+
+    const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+    const execResult = await revokeTrainingSourceAndQuarantine(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      idempotencyKey,
+      revokedSourceRef,
+      reason,
+      ...(maxLineageNodes !== undefined ? { maxLineageNodes } : {}),
+    });
+    return okCliResult(execResult.result);
+  }
+
+  throw new OpcError(
+    'VALIDATION_ERROR',
+    `Unknown distill subcommand: ${String(group)} ${String(action)}`.trim(),
   );
 }
 
@@ -3511,6 +4252,18 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
 
     if (cmd === 'continuity') {
       return await handleContinuityCli(argv, deps, bus);
+    }
+
+    if (cmd === 'optimize') {
+      return await handleOptimizeCli(argv, deps, bus);
+    }
+
+    if (cmd === 'compute') {
+      return await handleComputeCli(argv, deps, bus);
+    }
+
+    if (cmd === 'distill') {
+      return await handleDistillCli(argv, deps, bus);
     }
 
     throw new OpcError('VALIDATION_ERROR', `Unknown command: ${String(cmd)}`);

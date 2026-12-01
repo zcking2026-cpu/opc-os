@@ -3738,3 +3738,807 @@ export async function fetchDegradationState(
     ...(signal !== undefined ? { signal } : {}),
   });
 }
+
+
+// --- Phase 6 M6 DTOs & API Helpers ---
+
+export const WEIGHT_POLICY_MODES_LIST = ['MANUAL', 'HYBRID', 'AUTO'] as const;
+export type WeightPolicyModeDto = (typeof WEIGHT_POLICY_MODES_LIST)[number];
+
+export const WEIGHT_POLICY_OPERATIONS_LIST = [
+  'FREEZE',
+  'ROLLBACK_TO_BASELINE',
+  'UNFREEZE',
+] as const;
+export type WeightPolicyOperationDto = (typeof WEIGHT_POLICY_OPERATIONS_LIST)[number];
+
+export type CalibrationActionDto = 'HOLD' | 'ADJUST' | 'FREEZE_ROLLBACK';
+
+export const COGNITIVE_TIERS_LIST = ['T0', 'T1', 'T2', 'T3', 'T4', 'T5'] as const;
+export type CognitiveTierDto = (typeof COGNITIVE_TIERS_LIST)[number];
+
+export type CognitiveStrategyStatusDto =
+  | 'DRAFT'
+  | 'CANDIDATE'
+  | 'ACTIVE'
+  | 'FROZEN'
+  | 'RETIRED';
+
+export const COMPUTE_PLACEMENTS_LIST = [
+  'LOCAL_GPU',
+  'LOCAL_CPU',
+  'REMOTE_GATEWAY',
+  'EDGE',
+] as const;
+export type ComputePlacementDto = (typeof COMPUTE_PLACEMENTS_LIST)[number];
+
+export type ComputePoolStatusDto = 'ONLINE' | 'DRAINING' | 'DEGRADED' | 'ISOLATED' | 'OFFLINE';
+export type ComputeNodeStatusDto = 'ACTIVE' | 'DRAINING' | 'FENCED' | 'OFFLINE';
+export type ComputeLeaseStateDto = 'ACTIVE' | 'RELEASED' | 'UNKNOWN_DISCONNECTED' | 'FENCED';
+
+export type TrainingDatasetSplitDto = 'TRAIN' | 'VALIDATION';
+export type TrainingDatasetStatusDto = 'DRAFT' | 'VERIFIED' | 'TAINTED_REVOKED' | 'EXPIRED';
+export type DistillationJobStatusDto =
+  | 'PENDING'
+  | 'RUNNING'
+  | 'COMPLETED'
+  | 'STOPPED_BUDGET'
+  | 'STOPPED_NO_GAIN'
+  | 'TAINTED_ABORTED';
+export type DistillationCheckpointStatusDto =
+  | 'EVALUATING'
+  | 'APPROVED_CANDIDATE'
+  | 'REGISTERED_MODEL'
+  | 'QUARANTINED'
+  | 'RETIRED';
+
+export interface WeightBoundsDto {
+  readonly minWeightBps: number;
+  readonly maxWeightBps: number;
+  readonly maxStepDeltaBps: number;
+}
+
+export interface RoutingWeightPolicyDto {
+  readonly policyId: string;
+  readonly companyId: string;
+  readonly scope: string;
+  readonly mode: WeightPolicyModeDto;
+  readonly frozen: boolean;
+  readonly bounds: WeightBoundsDto;
+  readonly fixedWeights: Readonly<Record<string, number>>;
+  readonly activeWeights: Readonly<Record<string, number>>;
+  readonly explorationCapMicroUsd: string;
+  readonly explorationSpentMicroUsd: string;
+  readonly cooldownSeconds: number;
+  readonly minSampleSize: number;
+  readonly hysteresisMinGainBps: number;
+  readonly qualityFloorBps: number;
+  readonly approvalRef: string;
+  readonly policyDigest: string;
+  readonly lastCalibratedAtIso: string | null;
+  readonly approvedByPrincipalId: string;
+  readonly version: number;
+  readonly createdAtIso: string;
+  readonly updatedAtIso: string;
+}
+
+export interface CalibrationSnapshotDto {
+  readonly snapshotId: string;
+  readonly companyId: string;
+  readonly policyId: string;
+  readonly profileKey: string;
+  readonly domain: string;
+  readonly providerVersionTag: string;
+  readonly sampleSize: number;
+  readonly observedPasses: number;
+  readonly unknownCount: number;
+  readonly qualityLowerBoundBps: number;
+  readonly action: CalibrationActionDto;
+  readonly previousWeightBps: number;
+  readonly nextWeightBps: number;
+  readonly deltaBps: number;
+  readonly reasons: readonly string[];
+  readonly snapshotDigest: string;
+  readonly recordedByPrincipalId: string;
+  readonly recordedAtIso: string;
+}
+
+export interface CognitiveStrategyRagConfigDto {
+  readonly rrfK?: number;
+  readonly maxRetrievalRounds?: number;
+  readonly useReranker?: boolean;
+  readonly contextTokenBudget?: number;
+}
+
+export interface CognitiveStrategyCapabilitiesDto {
+  readonly allowedResidencies: readonly string[];
+  readonly supportedModalities: readonly string[];
+  readonly supportsStructuredOutput: boolean;
+  readonly supportsTools: boolean;
+  readonly supportsReasoningEffort: boolean;
+  readonly versionPinned: boolean;
+}
+
+export interface CognitiveStrategyCostProfileDto {
+  readonly inferenceCostMicroUsd: string;
+  readonly retrievalCostMicroUsd: string;
+  readonly toolCostMicroUsd: string;
+  readonly verificationCostMicroUsd: string;
+  readonly reworkProbUpperBps: number;
+  readonly reworkCostMicroUsd: string;
+  readonly delayLossMicroUsd: string;
+  readonly scarceQuotaOpportunityCostMicroUsd: string;
+  readonly tailLatencyMs: number;
+}
+
+export interface CognitiveStrategyDto {
+  readonly strategyId: string;
+  readonly companyId: string;
+  readonly name: string;
+  readonly domain: string;
+  readonly tier: CognitiveTierDto;
+  readonly modelRef: string | null;
+  readonly deterministicProgramRef: string | null;
+  readonly ragConfig: CognitiveStrategyRagConfigDto;
+  readonly capabilities: CognitiveStrategyCapabilitiesDto;
+  readonly costProfile: CognitiveStrategyCostProfileDto;
+  readonly verificationTier: string;
+  readonly reasoningEffort: string;
+  readonly dataResidency: string;
+  readonly qualityLowerBoundBps: number;
+  readonly fitScoreBps: number;
+  readonly status: CognitiveStrategyStatusDto;
+  readonly experimentId: string | null;
+  readonly approvedByPrincipalId: string | null;
+  readonly version: number;
+  readonly createdAtIso: string;
+  readonly updatedAtIso: string;
+}
+
+export interface SpeculativeBranchDto {
+  readonly branchRef: string;
+  readonly costMicroUsd: string;
+  readonly verifiedPassed: boolean;
+  readonly qualityScoreBps: number;
+  readonly attemptedExternalSideEffect: boolean;
+}
+
+export interface SpeculativeExecutionRunDto {
+  readonly speculativeRunId: string;
+  readonly companyId: string;
+  readonly taskId: string;
+  readonly stepId: string;
+  readonly sandboxIsolated: true;
+  readonly externalSideEffectsBlocked: true;
+  readonly branchCount: number;
+  readonly winnerBranchRef: string | null;
+  readonly discardedBranchRefs: readonly string[];
+  readonly rootBudgetCapMicroUsd: string;
+  readonly totalBranchesCostMicroUsd: string;
+  readonly losersMustNotPublish: true;
+  readonly branches: readonly SpeculativeBranchDto[];
+  readonly recordedByPrincipalId: string;
+  readonly recordedAtIso: string;
+}
+
+export interface ComputePoolDto {
+  readonly poolId: string;
+  readonly companyId: string;
+  readonly poolKey: string;
+  readonly placement: ComputePlacementDto;
+  readonly region: string;
+  readonly dataResidencyPolicy: string;
+  readonly isolationLevel: string;
+  readonly vramCapacityMb: number;
+  readonly observedVramMb: number | null;
+  readonly vramReservedMb: number;
+  readonly slotCapacity: number;
+  readonly observedSlots: number | null;
+  readonly slotsReserved: number;
+  readonly emergencyReserveSlots: number;
+  readonly maxTempCelsius: number;
+  readonly observedTempCelsius: number | null;
+  readonly maxObservationAgeSec: number;
+  readonly observedAtIso: string | null;
+  readonly capacityEvidenceRef: string | null;
+  readonly hwAmortizationMicroUsdPerHour: string;
+  readonly energyMicroUsdPerHour: string;
+  readonly status: ComputePoolStatusDto;
+  readonly version: number;
+  readonly createdAtIso: string;
+  readonly updatedAtIso: string;
+}
+
+export interface ComputeNodeDto {
+  readonly nodeId: string;
+  readonly companyId: string;
+  readonly poolId: string;
+  readonly servicePrincipalId: string;
+  readonly deploymentVersion: string;
+  readonly failureDomain: string;
+  readonly bootNonce: string;
+  readonly activeSessionRef: string;
+  readonly status: ComputeNodeStatusDto;
+  readonly lastHeartbeatAtIso: string;
+  readonly version: number;
+  readonly createdAtIso: string;
+  readonly updatedAtIso: string;
+}
+
+export interface ComputeLeaseDto {
+  readonly leaseId: string;
+  readonly companyId: string;
+  readonly poolId: string;
+  readonly nodeId: string | null;
+  readonly holderPrincipalId: string;
+  readonly taskId: string | null;
+  readonly stepId: string | null;
+  readonly vramReservedMb: number;
+  readonly slotsReserved: number;
+  readonly state: ComputeLeaseStateDto;
+  readonly leaseEpoch: string;
+  readonly fallbackUsed: boolean;
+  readonly fallbackTargetRef: string | null;
+  readonly releaseEvidenceRef: string | null;
+  readonly releasedAtIso: string | null;
+  readonly amortizedCostMicroUsd: string;
+  readonly acquiredAtIso: string;
+  readonly updatedAtIso: string;
+}
+
+export interface TrainingDatasetDto {
+  readonly datasetId: string;
+  readonly companyId: string;
+  readonly name: string;
+  readonly split: TrainingDatasetSplitDto;
+  readonly rightsRef: string;
+  readonly providerTosAllowsDistillation: boolean;
+  readonly piiCleared: boolean;
+  readonly residencyRegion: string;
+  readonly status: TrainingDatasetStatusDto;
+  readonly sourceRefs: readonly string[];
+  readonly datasetDigest: string;
+  readonly expiresAtIso: string;
+  readonly createdByPrincipalId: string;
+  readonly version: number;
+  readonly createdAtIso: string;
+  readonly updatedAtIso: string;
+}
+
+export interface DistillationJobDto {
+  readonly jobId: string;
+  readonly companyId: string;
+  readonly datasetId: string;
+  readonly teacherModelRef: string;
+  readonly studentBaseRef: string;
+  readonly baselineComparisonRef: string;
+  readonly researchBudgetCapMicroUsd: string;
+  readonly actualCostMicroUsd: string;
+  readonly status: DistillationJobStatusDto;
+  readonly ownerPrincipalId: string;
+  readonly evaluatorPrincipalId: string;
+  readonly version: number;
+  readonly createdAtIso: string;
+  readonly updatedAtIso: string;
+}
+
+export interface DistillationCheckpointDto {
+  readonly checkpointId: string;
+  readonly companyId: string;
+  readonly jobId: string;
+  readonly datasetId: string;
+  readonly ownerPrincipalId: string;
+  readonly artifactDigest: string;
+  readonly holdoutEvalId: string | null;
+  readonly evaluatorPrincipalId: string | null;
+  readonly holdoutNonInferior: boolean;
+  readonly netEconomicGainMicroUsd: string;
+  readonly status: DistillationCheckpointStatusDto;
+  readonly registeredCapabilityId: string | null;
+  readonly approvedByPrincipalId: string | null;
+  readonly quarantineReason: string | null;
+  readonly version: number;
+  readonly createdAtIso: string;
+  readonly updatedAtIso: string;
+}
+
+export interface RevokeTrainingSourceResultDto {
+  readonly revokedSourceRef: string;
+  readonly lineageClosureComplete: boolean;
+  readonly taintedDatasetIds: readonly string[];
+  readonly abortedJobIds: readonly string[];
+  readonly quarantinedCheckpointIds: readonly string[];
+  readonly quarantinedCapabilityIds: readonly string[];
+  readonly disclosureNote: string;
+}
+
+export async function fetchWeightPolicies(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly RoutingWeightPolicyDto[]> {
+  const data = await requestJson<{ readonly policies: readonly RoutingWeightPolicyDto[] }>(
+    '/api/optimize/weight-policies',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.policies;
+}
+
+export async function registerWeightPolicyApi(
+  token: string,
+  input: {
+    readonly scope: string;
+    readonly mode: WeightPolicyModeDto;
+    readonly bounds: WeightBoundsDto;
+    readonly fixedWeights: Readonly<Record<string, number>>;
+    readonly explorationCapMicroUsd: string;
+    readonly cooldownSeconds: number;
+    readonly minSampleSize: number;
+    readonly hysteresisMinGainBps: number;
+    readonly qualityFloorBps: number;
+    readonly approvalRef: string;
+    readonly expectedVersion?: number;
+  },
+): Promise<RoutingWeightPolicyDto> {
+  return await requestJson<RoutingWeightPolicyDto>('/api/optimize/weight-policies', token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function runCalibrationApi(
+  token: string,
+  policyId: string,
+  input: {
+    readonly profileKey: string;
+    readonly domain: string;
+    readonly providerVersionTag: string;
+    readonly sampleSize: number;
+    readonly observedPasses: number;
+    readonly unknownCount: number;
+    readonly proposedWeightBps: number;
+    readonly candidateNetGainBps: number;
+    readonly versionDriftDetected: boolean;
+    readonly explorationCostMicroUsd?: string;
+  },
+): Promise<unknown> {
+  return await requestJson(
+    `/api/optimize/weight-policies/${encodeURIComponent(policyId)}/calibrate`,
+    token,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        ...input,
+        idempotencyKey: newIdempotencyKey(),
+      }),
+    },
+  );
+}
+
+export async function freezeOrRollbackWeightPolicyApi(
+  token: string,
+  policyId: string,
+  input: {
+    readonly expectedVersion: number;
+    readonly operation: WeightPolicyOperationDto;
+    readonly reason: string;
+  },
+): Promise<RoutingWeightPolicyDto> {
+  return await requestJson<RoutingWeightPolicyDto>(
+    `/api/optimize/weight-policies/${encodeURIComponent(policyId)}/freeze-rollback`,
+    token,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        ...input,
+        idempotencyKey: newIdempotencyKey(),
+      }),
+    },
+  );
+}
+
+export async function fetchCalibrationSnapshots(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly CalibrationSnapshotDto[]> {
+  const data = await requestJson<{ readonly snapshots: readonly CalibrationSnapshotDto[] }>(
+    '/api/optimize/calibration-snapshots',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.snapshots;
+}
+
+export async function fetchCognitiveStrategies(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly CognitiveStrategyDto[]> {
+  const data = await requestJson<{ readonly strategies: readonly CognitiveStrategyDto[] }>(
+    '/api/optimize/strategies',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.strategies;
+}
+
+export async function registerCognitiveStrategyApi(
+  token: string,
+  input: {
+    readonly name: string;
+    readonly domain: string;
+    readonly tier: CognitiveTierDto;
+    readonly modelRef?: string | null;
+    readonly deterministicProgramRef?: string | null;
+    readonly ragConfig: CognitiveStrategyRagConfigDto;
+    readonly capabilities: CognitiveStrategyCapabilitiesDto;
+    readonly costProfile: CognitiveStrategyCostProfileDto;
+    readonly verificationTier: string;
+    readonly reasoningEffort: string;
+    readonly dataResidency: string;
+    readonly qualityLowerBoundBps: number;
+    readonly fitScoreBps: number;
+    readonly initialStatus?: 'DRAFT' | 'CANDIDATE';
+  },
+): Promise<CognitiveStrategyDto> {
+  return await requestJson<CognitiveStrategyDto>('/api/optimize/strategies', token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function promoteCognitiveStrategyApi(
+  token: string,
+  strategyId: string,
+  input: {
+    readonly expectedVersion: number;
+    readonly nextStatus: 'CANDIDATE' | 'ACTIVE' | 'FROZEN' | 'RETIRED';
+    readonly experimentId?: string;
+    readonly minHoldoutSamples?: number;
+    readonly qualityFloorBps?: number;
+    readonly reason?: string;
+  },
+): Promise<CognitiveStrategyDto> {
+  return await requestJson<CognitiveStrategyDto>(
+    `/api/optimize/strategies/${encodeURIComponent(strategyId)}/promote`,
+    token,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        ...input,
+        idempotencyKey: newIdempotencyKey(),
+      }),
+    },
+  );
+}
+
+export async function selectOptimalCognitiveStrategyApi(
+  token: string,
+  input: {
+    readonly domain: string;
+    readonly requirements: {
+      readonly requiredResidency: string;
+      readonly requiredModalities: readonly string[];
+      readonly requiresStructuredOutput: boolean;
+      readonly requiresTools: boolean;
+      readonly requiresReasoningEffort: boolean;
+      readonly deterministicCapable: boolean;
+      readonly qualityFloorBps: number;
+      readonly deadlineMs: number;
+      readonly maxBudgetMicroUsd: string;
+    };
+    readonly includeCandidates?: boolean;
+    readonly unavailablePoolResidencies?: readonly string[];
+    readonly authorizedStrategyIds?: readonly string[];
+  },
+  signal?: AbortSignal,
+): Promise<unknown> {
+  return await requestJson('/api/optimize/strategies/select', token, {
+    method: 'POST',
+    body: JSON.stringify(input),
+    ...(signal !== undefined ? { signal } : {}),
+  });
+}
+
+export async function fetchSpeculativeRuns(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly SpeculativeExecutionRunDto[]> {
+  const data = await requestJson<{ readonly runs: readonly SpeculativeExecutionRunDto[] }>(
+    '/api/optimize/speculative-runs',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.runs;
+}
+
+export async function fetchComputePools(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly ComputePoolDto[]> {
+  const data = await requestJson<{ readonly pools: readonly ComputePoolDto[] }>(
+    '/api/compute/pools',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.pools;
+}
+
+export async function registerComputePoolApi(
+  token: string,
+  input: {
+    readonly poolKey: string;
+    readonly placement: ComputePlacementDto;
+    readonly region: string;
+    readonly dataResidencyPolicy: string;
+    readonly isolationLevel: string;
+    readonly vramCapacityMb: number;
+    readonly slotCapacity: number;
+    readonly emergencyReserveSlots: number;
+    readonly maxTempCelsius: number;
+    readonly maxObservationAgeSec: number;
+    readonly hwAmortizationMicroUsdPerHour: string;
+    readonly energyMicroUsdPerHour: string;
+    readonly status?: ComputePoolStatusDto;
+    readonly expectedVersion?: number;
+  },
+): Promise<ComputePoolDto> {
+  return await requestJson<ComputePoolDto>('/api/compute/pools', token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function updateComputePoolObservationApi(
+  token: string,
+  poolId: string,
+  input: {
+    readonly expectedVersion: number;
+    readonly observedVramMb: number | null;
+    readonly observedSlots: number | null;
+    readonly observedTempCelsius: number | null;
+    readonly capacityEvidenceRef: string;
+    readonly observedAtIso?: string;
+  },
+): Promise<ComputePoolDto> {
+  return await requestJson<ComputePoolDto>(
+    `/api/compute/pools/${encodeURIComponent(poolId)}/observation`,
+    token,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        ...input,
+        idempotencyKey: newIdempotencyKey(),
+      }),
+    },
+  );
+}
+
+export async function fetchComputeNodes(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly ComputeNodeDto[]> {
+  const data = await requestJson<{ readonly nodes: readonly ComputeNodeDto[] }>(
+    '/api/compute/nodes',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.nodes;
+}
+
+export async function fetchComputeLeases(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly ComputeLeaseDto[]> {
+  const data = await requestJson<{ readonly leases: readonly ComputeLeaseDto[] }>(
+    '/api/compute/leases',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.leases;
+}
+
+export async function acquireComputeLeaseApi(
+  token: string,
+  input: {
+    readonly poolId: string;
+    readonly nodeId?: string | null;
+    readonly holderPrincipalId: string;
+    readonly taskId?: string | null;
+    readonly stepId?: string | null;
+    readonly requiredVramMb: number;
+    readonly requiredSlots: number;
+    readonly isEmergency: boolean;
+    readonly requiredResidency: string;
+    readonly allowRemoteFallback: boolean;
+    readonly remoteResidencyAllowed?: boolean;
+    readonly fallback?: {
+      readonly targetPoolId: string;
+      readonly contextRebuilt: boolean;
+      readonly tokenizerRecalculated: boolean;
+      readonly qualityFloorVerified: boolean;
+      readonly remoteResidencyAllowed?: boolean;
+    };
+  },
+): Promise<unknown> {
+  return await requestJson('/api/compute/leases/acquire', token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function markComputeLeaseUnknownApi(
+  token: string,
+  leaseId: string,
+  input: {
+    readonly reason: string;
+  },
+): Promise<ComputeLeaseDto> {
+  return await requestJson<ComputeLeaseDto>(
+    `/api/compute/leases/${encodeURIComponent(leaseId)}/mark-unknown`,
+    token,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        ...input,
+        idempotencyKey: newIdempotencyKey(),
+      }),
+    },
+  );
+}
+
+export async function releaseComputeLeaseApi(
+  token: string,
+  leaseId: string,
+  input: {
+    readonly releaseEvidenceRef: string;
+    readonly durationMsOverride?: number;
+    readonly consumers?: readonly { readonly consumerId: string; readonly weight: string }[];
+  },
+): Promise<unknown> {
+  return await requestJson(`/api/compute/leases/${encodeURIComponent(leaseId)}/release`, token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function fetchTrainingDatasets(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly TrainingDatasetDto[]> {
+  const data = await requestJson<{ readonly datasets: readonly TrainingDatasetDto[] }>(
+    '/api/distill/datasets',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.datasets;
+}
+
+export async function registerTrainingDatasetApi(
+  token: string,
+  input: {
+    readonly name: string;
+    readonly split: string;
+    readonly rightsRef: string;
+    readonly providerTosAllowsDistillation: boolean;
+    readonly piiCleared: boolean;
+    readonly residencyRegion: string;
+    readonly sourceRefs: readonly string[];
+    readonly expiresAtIso: string;
+  },
+): Promise<TrainingDatasetDto> {
+  return await requestJson<TrainingDatasetDto>('/api/distill/datasets', token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function fetchDistillationJobs(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly DistillationJobDto[]> {
+  const data = await requestJson<{ readonly jobs: readonly DistillationJobDto[] }>(
+    '/api/distill/jobs',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.jobs;
+}
+
+export async function createDistillationJobApi(
+  token: string,
+  input: {
+    readonly datasetId: string;
+    readonly teacherModelRef: string;
+    readonly studentBaseRef: string;
+    readonly baselineComparisonRef: string;
+    readonly researchBudgetCapMicroUsd: string;
+    readonly ownerPrincipalId: string;
+    readonly evaluatorPrincipalId: string;
+    readonly actualCostMicroUsd?: string;
+  },
+): Promise<DistillationJobDto> {
+  return await requestJson<DistillationJobDto>('/api/distill/jobs', token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function fetchDistillationCheckpoints(
+  token: string,
+  signal?: AbortSignal,
+): Promise<readonly DistillationCheckpointDto[]> {
+  const data = await requestJson<{ readonly checkpoints: readonly DistillationCheckpointDto[] }>(
+    '/api/distill/checkpoints',
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return data.checkpoints;
+}
+
+export async function revokeTrainingSourceApi(
+  token: string,
+  input: {
+    readonly revokedSourceRef: string;
+    readonly reason: string;
+    readonly maxLineageNodes?: number;
+  },
+): Promise<RevokeTrainingSourceResultDto> {
+  return await requestJson<RevokeTrainingSourceResultDto>('/api/distill/revoke-source', token, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}

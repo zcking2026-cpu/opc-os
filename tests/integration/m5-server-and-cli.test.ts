@@ -1195,17 +1195,17 @@ describe('M5 Task 6: Control Plane M5 API, opc CLI & Founder Console v1.1', () =
         expect(evalSnapsHttp.statusCode).toBe(200);
         expect((evalSnapsHttp.json() as { snapshots: unknown[] }).snapshots).toHaveLength(1);
 
-        // --- E. Verify Founder Console v1.1 Build Contains All 11 Tabs & v1.1 Title ---
+        // --- E. Verify Founder Console Build Contains Maturity & Continuity Tab ---
         expect(existsSync(resolve(tempConsoleDistDir, 'index.html'))).toBe(true);
         const indexHtml = await readFile(resolve(tempConsoleDistDir, 'index.html'), 'utf8');
-        expect(indexHtml).toContain('<title>OPC OS — Founder Console v1.1</title>');
+        expect(indexHtml).toContain('<title>OPC OS — Founder Console');
 
         const assetFiles = await readdir(resolve(tempConsoleDistDir, 'assets'));
         const jsAsset = assetFiles.find((f) => f.endsWith('.js'));
         expect(jsAsset).toBeDefined();
         const jsText = await readFile(resolve(tempConsoleDistDir, 'assets', jsAsset!), 'utf8');
         expect(jsText).toContain('Maturity & Continuity');
-        expect(jsText).toContain('Founder Console v1.1');
+        expect(jsText).toContain('Founder Console');
       } finally {
         await app.close();
       }
