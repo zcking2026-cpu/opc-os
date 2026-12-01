@@ -100,6 +100,9 @@ importers:
       '@opc/org':
         specifier: workspace:*
         version: link:../../packages/org
+      '@opc/runtime':
+        specifier: workspace:*
+        version: link:../../packages/runtime
       '@opc/shared':
         specifier: workspace:*
         version: link:../../packages/shared

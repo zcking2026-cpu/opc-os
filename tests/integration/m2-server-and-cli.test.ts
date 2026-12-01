@@ -670,7 +670,7 @@ describe('M2 Task 7: Control Plane M2 API, opc CLI & Founder Console v0.2', () =
         const badReleaseRes = await app.inject({
           method: 'POST',
           url: `/api/org/routes/${recomputed.orgRouteId}/release-result`,
-          headers: { authorization: `Bearer ${founderToken}` },
+          headers: { authorization: `Bearer ${targetWorker.result.apiToken!}` },
           payload: {
             returnToOrgId: installBody.orgs.hr.id,
             purpose: 'onboarding_video',
@@ -685,7 +685,7 @@ describe('M2 Task 7: Control Plane M2 API, opc CLI & Founder Console v0.2', () =
         const goodReleaseRes = await app.inject({
           method: 'POST',
           url: `/api/org/routes/${recomputed.orgRouteId}/release-result`,
-          headers: { authorization: `Bearer ${founderToken}` },
+          headers: { authorization: `Bearer ${targetWorker.result.apiToken!}` },
           payload: {
             returnToOrgId: installBody.orgs.hr.id,
             purpose: 'onboarding_video',

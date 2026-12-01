@@ -2094,6 +2094,59 @@ export async function releaseCrossOrgResult(
           throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Source organization not found or access denied');
         }
 
+        const targetOrgNode = nodeMap.get(targetOrgId);
+        if (targetOrgNode === undefined) {
+          throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Target organization not found or access denied');
+        }
+
+        const isActorBoundToTargetOrg = (() => {
+          if (targetOrgNode.ownerPrincipalId === tx.actor.principalId) {
+            return true;
+          }
+          if (tx.actor.orgId === null) {
+            return false;
+          }
+          let cursor: OrgId | null = tx.actor.orgId;
+          let hops = 0;
+          const maxSteps = nodeMap.size + 1;
+          while (cursor !== null && hops <= maxSteps) {
+            if (cursor === targetOrgId) {
+              return true;
+            }
+            const node = nodeMap.get(cursor);
+            cursor = node?.parentOrgId ?? null;
+            hops += 1;
+          }
+          return false;
+        })();
+
+        if (!isActorBoundToTargetOrg) {
+          const bindReason =
+            'Authenticated sender is not bound to routed target organization or its owner';
+          deniedAuditEntry = {
+            companyId: tx.companyId,
+            principalId: tx.actor.principalId,
+            operation: 'RouteOrgRequest',
+            targetType: 'org_route_record',
+            targetId: latestRow.id,
+            reason: bindReason,
+            metadata: {
+              action: 'release_cross_org_result',
+              orgRouteId: latestRow.id,
+              taskId: targetTaskId,
+              targetOrgId,
+              actorOrgId: tx.actor.orgId,
+              targetOwnerPrincipalId: targetOrgNode.ownerPrincipalId,
+            },
+          };
+          throw new OpcError('FORBIDDEN', bindReason, {
+            orgRouteId: latestRow.id,
+            taskId: targetTaskId,
+            targetOrgId,
+            actorPrincipalId: tx.actor.principalId,
+          });
+        }
+
         const sourcePrincipalRow = await loadPrincipalStatusRow(
           tx.client,
           tx.companyId,

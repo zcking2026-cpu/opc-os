@@ -6,6 +6,7 @@ import type {
   EmbeddingProviderPort,
   LocalArtifactStore,
   ManagedMcpGateway,
+  ModelGatewayPort,
   SandboxRunnerPort,
   SandboxedCodingRuntimeAdapter,
   WebhookNotificationAdapter,
@@ -14,10 +15,31 @@ import { CommandBus } from '@opc/kernel';
 import { OpcError, type OpcErrorCode } from '@opc/shared';
 import Fastify, { type FastifyInstance } from 'fastify';
 import type { Pool } from 'pg';
+import {
+  OpcServerBackgroundRuntime,
+  type BackgroundRuntimeOptions,
+} from './background-runtime.js';
 import { serializeJsonSafe } from './http-utils.js';
 import { registerOpcRoutes } from './routes.js';
 
 export type { OverviewQuotaView, OverviewResponse } from './routes.js';
+export {
+  OpcServerBackgroundRuntime,
+  SYSTEM_WEBHOOK_OUTBOX_PURPOSE,
+  createKernelRuntimePort,
+  type BackgroundRuntimeOptions,
+  type BackgroundTickSummary,
+} from './background-runtime.js';
+
+const BACKGROUND_RUNTIME_SYMBOL = Symbol.for('opc.server.backgroundRuntime');
+
+export function getOpcServerBackgroundRuntime(
+  app: FastifyInstance,
+): OpcServerBackgroundRuntime | undefined {
+  return (app as unknown as Record<symbol, OpcServerBackgroundRuntime | undefined>)[
+    BACKGROUND_RUNTIME_SYMBOL
+  ];
+}
 
 export interface CreateOpcServerDeps {
   readonly pool: Pool;
@@ -25,12 +47,14 @@ export interface CreateOpcServerDeps {
   readonly notifier?: WebhookNotificationAdapter;
   readonly consoleDistDir?: string;
   readonly embeddingProvider?: EmbeddingProviderPort;
+  readonly modelGateway?: ModelGatewayPort;
   readonly mcpGateway?: ManagedMcpGateway;
   readonly sandboxRunner?: SandboxRunnerPort;
   readonly codingRuntime?: SandboxedCodingRuntimeAdapter;
   readonly artifactStore?: LocalArtifactStore;
   readonly stagingPatchRunner?: StagingPatchSandboxPort;
   readonly stagingCiVerifier?: StagingCiVerificationPort;
+  readonly backgroundWorkers?: BackgroundRuntimeOptions;
 }
 
 const OPC_ERROR_HTTP_STATUS: Readonly<Record<OpcErrorCode, number>> = {
@@ -124,6 +148,28 @@ export function createOpcServer(deps: CreateOpcServerDeps): FastifyInstance {
       ? { stagingCiVerifier: deps.stagingCiVerifier }
       : {}),
   });
+
+  if (deps.backgroundWorkers?.enabled === true) {
+    const runtime = new OpcServerBackgroundRuntime({
+      pool: deps.pool,
+      bus,
+      ...(deps.artifactStore !== undefined ? { artifactStore: deps.artifactStore } : {}),
+      ...(deps.modelGateway !== undefined ? { modelGateway: deps.modelGateway } : {}),
+      ...(deps.mcpGateway !== undefined ? { mcpGateway: deps.mcpGateway } : {}),
+      ...(deps.notifier !== undefined ? { notifier: deps.notifier } : {}),
+      options: deps.backgroundWorkers,
+    });
+    (app as unknown as Record<symbol, OpcServerBackgroundRuntime>)[BACKGROUND_RUNTIME_SYMBOL] =
+      runtime;
+    if (deps.backgroundWorkers.autoStart !== false) {
+      app.addHook('onReady', async () => {
+        runtime.start();
+      });
+    }
+    app.addHook('onClose', async () => {
+      await runtime.stop();
+    });
+  }
 
   return app;
 }

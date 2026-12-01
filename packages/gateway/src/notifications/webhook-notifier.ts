@@ -22,6 +22,7 @@ export type WebhookChannel = 'generic' | 'feishu' | 'telegram' | 'slack';
  * Structured notification payload delivered by `WebhookNotificationAdapter`.
  */
 export interface NotificationPayload {
+  readonly eventId?: string;
   readonly eventKind: NotificationEventKind;
   readonly companyId: string;
   readonly title: string;
@@ -217,6 +218,9 @@ export class WebhookNotificationAdapter {
       ...this.#extraHeaders,
       'Content-Type': 'application/json; charset=utf-8',
     };
+    if (payload.eventId !== undefined && payload.eventId.trim().length > 0) {
+      headers['X-OPC-Event-Id'] = payload.eventId.trim();
+    }
     if (this.#secret !== undefined && this.#secret.length > 0) {
       headers['X-OPC-Signature'] = signWebhookBody(bodyJson, this.#secret);
     }

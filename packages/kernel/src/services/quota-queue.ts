@@ -25,16 +25,19 @@ import {
   type TaskId,
   type TicketId,
 } from '@opc/shared';
-import type { PoolClient } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import {
   CommandBus,
   type CommandExecutionResult,
   type CommandOutboxEventInput,
 } from '../bus.js';
+import { withTransaction } from '../db/client.js';
 import {
+  appendOutboxEvent,
   assertNonEmptyText,
   assertPositiveSafeInt,
   assertUuidString,
+  lockCompanyGuard,
   parseBigIntColumn,
   parseNonNegativeBigIntInput,
   parseSafeIntColumn,
@@ -2257,5 +2260,68 @@ export async function cancelQueuedTicket(
         events,
       };
     },
+  });
+}
+
+export interface PromoteQueuedTicketsResult {
+  readonly companyId: CompanyId;
+  readonly promoted: readonly PromotedTicketSummary[];
+  readonly promotedCount: number;
+  readonly occupiedSlots: number;
+  readonly remainingEligibleQueuedCount: number;
+  readonly eventsEmitted: number;
+}
+
+/**
+ * Background worker transactional queue promoter.
+ * Acquires canonical locks (`company_guard` -> `agent_quota_policy` -> `provider_account`/`provider_limit_rule`),
+ * expires stale tickets, promotes eligible `QUEUED` tickets via `grantEligibleQueuedTicketsInTx`,
+ * and durably appends all emitted events to `opc.outbox_event`.
+ */
+export async function promoteQueuedTickets(
+  pool: Pool,
+  targetCompanyId: CompanyId,
+  options?: { readonly agingHalfLifeMs?: number },
+): Promise<PromoteQueuedTicketsResult> {
+  const validCompanyId = companyId(targetCompanyId);
+  const agingHalfLifeMs =
+    options?.agingHalfLifeMs !== undefined
+      ? assertPositiveSafeInt(options.agingHalfLifeMs, 'agingHalfLifeMs')
+      : undefined;
+
+  return await withTransaction(pool, async (client) => {
+    const guard = await lockCompanyGuard(client, validCompanyId);
+    const { policy } = await lockQuotaPolicyForUpdate(client, validCompanyId);
+    const lockedCatalog = await lockProviderAccountsAndRules(client, validCompanyId);
+
+    const promotion = await grantEligibleQueuedTicketsInTx(client, {
+      companyId: validCompanyId,
+      policy,
+      companyStopped: guard.stopped,
+      nowMs: guard.nowMs,
+      ...(agingHalfLifeMs !== undefined ? { agingHalfLifeMs } : {}),
+      lockedCatalog,
+    });
+
+    for (const ev of promotion.events) {
+      await appendOutboxEvent(client, {
+        companyId: validCompanyId,
+        eventType: ev.eventType,
+        ...(ev.eventId !== undefined ? { eventId: ev.eventId } : {}),
+        ...(ev.correlationKey !== undefined ? { correlationKey: ev.correlationKey } : {}),
+        ...(ev.aggregateType !== undefined ? { aggregateType: ev.aggregateType } : {}),
+        ...(ev.aggregateId !== undefined ? { aggregateId: ev.aggregateId } : {}),
+        ...(ev.payload !== undefined ? { payload: ev.payload } : {}),
+      });
+    }
+
+    return {
+      companyId: validCompanyId,
+      promoted: promotion.promoted,
+      promotedCount: promotion.promoted.length,
+      occupiedSlots: promotion.occupiedSlots,
+      remainingEligibleQueuedCount: promotion.remainingEligibleQueuedCount,
+      eventsEmitted: promotion.events.length,
+    };
   });
 }
