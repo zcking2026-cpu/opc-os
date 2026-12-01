@@ -15,3 +15,4 @@ export * from './evolution-pipeline.js';
 export * from './execution-rag-and-experiments.js';
 export * from './routing-calibration.js';
 export * from './heterogeneous-compute.js';
+export * from './distillation-research.js';
