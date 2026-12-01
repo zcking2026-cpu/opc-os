@@ -18,6 +18,7 @@ import {
   registerArtifact,
   releaseOrObserveTicket,
   requestGatewaySlot,
+  settleUsage,
   submitStepOutcome,
   wakeDueWaits,
 } from '@opc/kernel';
@@ -51,10 +52,12 @@ import {
 import {
   OpcError,
   companyId as toCompanyId,
+  envelopeId as toEnvelopeId,
   microUsd,
   nonNegativeMicroUsd,
   principalId as toPrincipalId,
   stepId as toStepId,
+  taskId as toTaskId,
   type CompanyId,
   type MicroUsd,
   type PrincipalId,
@@ -612,16 +615,6 @@ export class OpcServerBackgroundRuntime {
               if (this.#stopped) {
                 break;
               }
-              if (sub.scope_ref !== '*' && ev.eventType !== sub.scope_ref) {
-                await ackEvents(this.#bus, {
-                  companyId: cid,
-                  actorPrincipalId: actorPid,
-                  subscriptionId: sub.id,
-                  generation,
-                  ackedSeq: ev.streamSequence,
-                });
-                continue;
-              }
 
               const receipt = await this.#notifier.notify({
                 eventId: ev.eventId,
@@ -683,7 +676,23 @@ export class OpcServerBackgroundRuntime {
            FROM opc.step s
            JOIN opc.task t ON t.company_id = s.company_id AND t.id = s.task_id
            JOIN opc.company_guard cg ON cg.company_id = s.company_id
-           WHERE s.status IN ('READY', 'READY_TO_RESUME')
+           WHERE (
+               s.status IN ('READY', 'READY_TO_RESUME', 'RETRY_READY')
+               OR (
+                 s.status IN ('LEASED', 'RUNNING')
+                 AND NOT EXISTS (
+                   SELECT 1
+                   FROM opc.lease l_live
+                   WHERE l_live.company_id = s.company_id
+                     AND l_live.step_id = s.id
+                     AND l_live.active = true
+                     AND l_live.revoked = false
+                     AND l_live.expires_at > clock_timestamp()
+                     AND l_live.stop_epoch = cg.stop_epoch
+                     AND l_live.recovery_epoch = cg.recovery_epoch
+                 )
+               )
+             )
              AND t.status IN ('READY', 'ACTIVE')
              AND cg.stopped = false
              AND NOT EXISTS (
@@ -692,7 +701,20 @@ export class OpcServerBackgroundRuntime {
                WHERE l.company_id = s.company_id
                  AND l.step_id = s.id
                  AND l.active = true
+                 AND l.revoked = false
                  AND l.expires_at > clock_timestamp()
+                 AND l.stop_epoch = cg.stop_epoch
+                 AND l.recovery_epoch = cg.recovery_epoch
+             )
+             AND NOT EXISTS (
+               SELECT 1
+               FROM opc.step_dependency sd
+               JOIN opc.step dep
+                 ON dep.company_id = sd.company_id
+                AND dep.id = sd.depends_on_step_id
+               WHERE sd.company_id = s.company_id
+                 AND sd.step_id = s.id
+                 AND dep.status <> 'SUCCEEDED'
              )
            ORDER BY t.priority DESC, s.created_at ASC
            LIMIT $1`,
@@ -805,6 +827,26 @@ export class OpcServerBackgroundRuntime {
     const reconcilerPrincipalId =
       reconcilerRes.rows[0] !== undefined ? toPrincipalId(reconcilerRes.rows[0].id) : undefined;
 
+    // Resolve usage settler principal (human | service with usage.settle)
+    const settlerRes = await this.#pool.query<{ readonly id: string }>(
+      `SELECT p.id
+       FROM opc.principal p
+       JOIN opc.grant_record g
+         ON g.company_id = p.company_id
+        AND g.principal_id = p.id
+        AND g.revoked_at IS NULL
+        AND (g.expires_at IS NULL OR g.expires_at > clock_timestamp())
+       WHERE p.company_id = $1
+         AND p.active = true
+         AND p.kind IN ('human', 'service')
+         AND g.permission = 'usage.settle'
+       ORDER BY p.created_at ASC
+       LIMIT 1`,
+      [cid],
+    );
+    const settlerPrincipalId =
+      settlerRes.rows[0] !== undefined ? toPrincipalId(settlerRes.rows[0].id) : undefined;
+
     // Resolve active provider account (optional)
     const providerRes = await this.#pool.query<{ readonly id: string }>(
       `SELECT id
@@ -816,18 +858,52 @@ export class OpcServerBackgroundRuntime {
     );
     const providerAccountId = providerRes.rows[0]?.id ?? null;
 
-    // Resolve remaining budget from step/task envelope
-    let remainingBudgetMicroUsd: MicroUsd = nonNegativeMicroUsd(1_000_000n);
-    const targetEnvelopeId = candidate.step_envelope_id ?? candidate.task_envelope_id;
+    // Resolve authoritative budget envelope (step -> task -> company root envelope)
+    let targetEnvelopeId = candidate.step_envelope_id ?? candidate.task_envelope_id;
+    if (targetEnvelopeId === null) {
+      const fallbackEnvRes = await this.#pool.query<{ readonly id: string }>(
+        `SELECT e.id
+         FROM opc.envelope e
+         JOIN opc.budget_account ba ON ba.company_id = e.company_id AND ba.id = e.account_id
+         WHERE e.company_id = $1 AND ba.frozen = false
+         ORDER BY e.created_at ASC
+         LIMIT 1`,
+        [cid],
+      );
+      targetEnvelopeId = fallbackEnvRes.rows[0]?.id ?? null;
+    }
+
+    let remainingBudgetMicroUsd: MicroUsd = nonNegativeMicroUsd(0n);
+    let envelopeFrozen = false;
     if (targetEnvelopeId !== null) {
-      const envRes = await this.#pool.query<{ readonly free: string | number | bigint; readonly held: string | number | bigint }>(
-        `SELECT free, held FROM opc.envelope WHERE company_id = $1 AND id = $2`,
+      const envRes = await this.#pool.query<{
+        readonly free: string | number | bigint;
+        readonly held: string | number | bigint;
+        readonly frozen: boolean;
+      }>(
+        `SELECT e.free, e.held, ba.frozen
+         FROM opc.envelope e
+         JOIN opc.budget_account ba ON ba.company_id = e.company_id AND ba.id = e.account_id
+         WHERE e.company_id = $1 AND e.id = $2`,
         [cid, targetEnvelopeId],
       );
       const envRow = envRes.rows[0];
       if (envRow !== undefined) {
-        const available = BigInt(envRow.free) + BigInt(envRow.held);
+        envelopeFrozen = envRow.frozen;
+        const available = BigInt(envRow.free);
         remainingBudgetMicroUsd = nonNegativeMicroUsd(available >= 0n ? available : 0n);
+      }
+    }
+
+    // Fail closed for billable non-T0 execution when budget envelope/settler is unavailable or frozen
+    if (candidate.execution_tier !== 'T0') {
+      if (
+        targetEnvelopeId === null ||
+        settlerPrincipalId === undefined ||
+        envelopeFrozen ||
+        remainingBudgetMicroUsd <= 0n
+      ) {
+        return false;
       }
     }
 
@@ -845,7 +921,7 @@ export class OpcServerBackgroundRuntime {
       artifactStore: this.#artifactStore,
     });
 
-    await harness.executeStep({
+    const execOutcome = await harness.executeStep({
       companyId: cid,
       actorPrincipalId: workerPrincipalId,
       ...(reconcilerPrincipalId !== undefined ? { reconcilerPrincipalId } : {}),
@@ -860,6 +936,30 @@ export class OpcServerBackgroundRuntime {
       minQualityScore: 70,
       remainingBudgetMicroUsd,
     });
+
+    // Authoritatively settle incurred model + tool costs in opc.usage_entry & opc.envelope
+    const totalIncurred =
+      execOutcome.totalModelCostMicroUsd + execOutcome.totalToolCostMicroUsd;
+    if (totalIncurred > 0n && targetEnvelopeId !== null && settlerPrincipalId !== undefined) {
+      await settleUsage(this.#bus, {
+        companyId: cid,
+        actorPrincipalId: settlerPrincipalId,
+        idempotencyKey: `bg-settle:${candidate.step_id}:${execOutcome.runId}:${execOutcome.status}:${execOutcome.modelCalls}`,
+        envelopeId: toEnvelopeId(targetEnvelopeId),
+        providerAccount: providerAccountId ?? 'model-gateway',
+        billLine: 'background_harness_execution',
+        amountMicroUsd: nonNegativeMicroUsd(totalIncurred),
+        taskId: toTaskId(candidate.task_id),
+        stepId: toStepId(candidate.step_id),
+        principalId: workerPrincipalId,
+        metadata: {
+          runId: execOutcome.runId,
+          outcomeStatus: execOutcome.status,
+          modelCostMicroUsd: execOutcome.totalModelCostMicroUsd.toString(),
+          toolCostMicroUsd: execOutcome.totalToolCostMicroUsd.toString(),
+        },
+      });
+    }
 
     return true;
   }

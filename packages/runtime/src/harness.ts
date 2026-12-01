@@ -541,7 +541,7 @@ interface MutableLoopContext {
 }
 
 type QuotaInvokeOutcome =
-  | { readonly kind: 'queued'; readonly ticketId: TicketId }
+  | { readonly kind: 'queued'; readonly ticketId: TicketId; readonly expiresAtIso: string }
   | { readonly kind: 'aborted' }
   | { readonly kind: 'ok'; readonly text: string };
 
@@ -1007,7 +1007,7 @@ export class AgentHarness {
       });
 
       if (slot.state === 'QUEUED') {
-        return { kind: 'queued', ticketId: slot.ticketId };
+        return { kind: 'queued', ticketId: slot.ticketId, expiresAtIso: slot.expiresAtIso };
       }
       if (slot.state !== 'RESERVED') {
         throw new OpcError(
@@ -1125,6 +1125,7 @@ export class AgentHarness {
   async #parkForQuotaWait(
     ctx: MutableLoopContext,
     ticketId: TicketId,
+    expiresAtIso: string,
   ): Promise<HarnessExecutionResult> {
     ctx.pendingQuotaTicketId = ticketId;
     const checkpointId = await this.#persistLoopCheckpoint(ctx);
@@ -1142,6 +1143,7 @@ export class AgentHarness {
       waitKind: 'EVENT',
       matchEventType: 'quota.request_ready',
       matchCorrelationKey: ticketId,
+      ...(expiresAtIso.trim().length > 0 ? { deadlineAtIso: expiresAtIso } : {}),
     });
 
     return {
@@ -1539,6 +1541,7 @@ export class AgentHarness {
       });
 
       let queuedTicketId: TicketId | null = null;
+      let queuedTicketExpiresAtIso = '';
       let abortedMidStream = false;
       let decision: ModelDecision;
 
@@ -1563,6 +1566,7 @@ export class AgentHarness {
             );
             if (outcome.kind === 'queued') {
               queuedTicketId = outcome.ticketId;
+              queuedTicketExpiresAtIso = outcome.expiresAtIso;
               return JSON.stringify({
                 type: 'complete',
                 outputText: '__QUEUED__',
@@ -1589,7 +1593,7 @@ export class AgentHarness {
       }
 
       if (queuedTicketId !== null) {
-        return await this.#parkForQuotaWait(ctx, queuedTicketId);
+        return await this.#parkForQuotaWait(ctx, queuedTicketId, queuedTicketExpiresAtIso);
       }
 
       if (abortedMidStream) {

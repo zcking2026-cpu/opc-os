@@ -625,6 +625,37 @@ describe('Batch 1 Hardening (M0-M2 CrossVerify Remediation)', () => {
         { title: 'Auto T1 Synthesis', status: 'VERIFYING' },
       ]);
 
+      // F-006: Verify T1 model cost was authoritatively settled in opc.usage_entry & opc.envelope (conservation preserved!)
+      const usageRes = await pool.query<{ readonly amount: string }>(
+        `SELECT amount FROM opc.usage_entry WHERE company_id = $1 AND task_id = $2`,
+        [seeded.companyId, t1Task.result.taskId],
+      );
+      expect(usageRes.rows.length).toBeGreaterThanOrEqual(1);
+      const settledAmount = usageRes.rows.reduce((sum, r) => sum + BigInt(r.amount), 0n);
+      // 40 input * 1.5 + 20 output * 6 = 60 + 120 = 180 micro-USD
+      expect(settledAmount).toBe(180n);
+
+      const envAfterRes = await pool.query<{
+        readonly cap: string;
+        readonly free: string;
+        readonly delegated: string;
+        readonly held: string;
+        readonly risk: string;
+        readonly actual: string;
+      }>('SELECT cap, free, delegated, held, risk, actual FROM opc.envelope WHERE company_id = $1 AND id = $2', [
+        seeded.companyId,
+        rootEnvelopeId,
+      ]);
+      const envAfter = envAfterRes.rows[0]!;
+      expect(BigInt(envAfter.actual)).toBe(180n);
+      expect(
+        BigInt(envAfter.free) +
+          BigInt(envAfter.delegated) +
+          BigInt(envAfter.held) +
+          BigInt(envAfter.risk) +
+          BigInt(envAfter.actual),
+      ).toBe(BigInt(envAfter.cap));
+
       // 8. Simulate server restart + webhook recovery (HTTP 200) -> durable cursor resumes & acks
       webhookServer.setShouldFail(false);
       const restartedApp = createOpcServer(prodDeps);
@@ -647,6 +678,211 @@ describe('Batch 1 Hardening (M0-M2 CrossVerify Remediation)', () => {
         [seeded.companyId, subRes.result.subscriptionId],
       );
       expect(BigInt(subAfterRecover.rows[0]!.acked_seq)).toBeGreaterThan(0n);
+
+      // F-008: Verify non-wildcard subscription delivers every authorized event returned by readEvents without silently acking undelivered events
+      const scopedSubRes = await configureEventSubscription(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        purpose: SYSTEM_WEBHOOK_OUTBOX_PURPOSE,
+        scopeRef: 'scoped.audit.stream',
+      });
+      const beforeScopedCount = webhookServer.deliveries.filter((d) => d.statusCode === 200).length;
+      const tickScoped = await restartedRuntime.tick();
+      const afterScopedCount = webhookServer.deliveries.filter((d) => d.statusCode === 200).length;
+      const scopedAckRes = await pool.query<{ readonly acked_seq: string; readonly base_outbox_seq: string }>(
+        'SELECT acked_seq, base_outbox_seq FROM opc.event_subscription WHERE company_id = $1 AND id = $2',
+        [seeded.companyId, scopedSubRes.result.subscriptionId],
+      );
+      const ackedDelta =
+        BigInt(scopedAckRes.rows[0]!.acked_seq) - BigInt(scopedAckRes.rows[0]!.base_outbox_seq);
+      expect(afterScopedCount - beforeScopedCount).toBe(tickScoped.deliveredWebhooks);
+      expect(BigInt(afterScopedCount - beforeScopedCount)).toBe(ackedDelta);
+    });
+  });
+
+  it('B1 F-001 & F-007: recovers interrupted RUNNING steps after lease expiry and expires bounded quota waits without stranding steps in WAITING', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const artifactDir = await mkdtemp(join(tmpdir(), 'opc-batch1-rec-'));
+      cleanupCallbacks.push(async () => rm(artifactDir, { recursive: true, force: true }));
+
+      const sseServer = await startLoopbackSseServer(
+        JSON.stringify({
+          type: 'complete',
+          outputText: 'recovered-output',
+          summary: 'Recovered after lease expiry',
+        }),
+      );
+      cleanupCallbacks.push(() => sseServer.close());
+
+      const prodDeps = createProductionServerDepsFromEnv(
+        {
+          OPC_DATABASE_URL: 'postgresql://opc:opc_dev_only@127.0.0.1:54329/opc_dev',
+          OPC_ARTIFACT_DIR: artifactDir,
+          OPC_MODEL_BASE_URL: sseServer.baseUrl,
+          OPC_MODEL_API_KEY: 'loopback-key',
+          OPC_MODEL_DEFAULT: 'gpt-4o-mini-loopback',
+        },
+        { pool, autoStartWorkers: false },
+      );
+      const app = createOpcServer(prodDeps);
+      cleanupCallbacks.push(() => app.close());
+      const runtime = getOpcServerBackgroundRuntime(app)!;
+      const bus = prodDeps.bus!;
+
+      const seeded = await bootstrapCompany(pool, {
+        companyName: 'Lease Recovery & Quota Expiry Corp',
+        capMicroUsd: microUsd(10_000_000n),
+        quotaPolicy: {
+          maxAgents: 10,
+          maxRequests: 1,
+          maxQueued: 5,
+          maxWaitMs: 120,
+        },
+        idempotencyKey: 'boot-rec-1',
+      });
+
+      const envRes = await openEnvelope(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'env-rec-1',
+        accountId: seeded.budgetAccountId,
+        capMicroUsd: microUsd(5_000_000n),
+      });
+
+      const worker = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'p-rec-worker',
+        kind: 'agent',
+        name: 'Recovery Worker',
+        permissions: [
+          'step.claim',
+          'step.result.submit',
+          'view.query',
+          'org.request.route',
+          'action.prepare',
+        ],
+      });
+
+      // 1. F-001: Create T0 step, claim it with a tiny 60ms lease (leaving step in RUNNING), let lease expire -> worker MUST recover it!
+      const crashTask = await createTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-crash-1',
+        title: 'Interrupted Running Step',
+        envelopeId: envRes.result.envelopeId,
+        steps: [
+          {
+            stepKey: 's1',
+            executionTier: 'T0',
+            capabilityRef: 'text.dedupe_lines',
+            input: { text: 'p\np\nq\n' },
+            assignedPrincipalId: worker.result.principalId,
+            envelopeId: envRes.result.envelopeId,
+          },
+        ],
+      });
+      await transitionTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-crash-ready',
+        taskId: crashTask.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+      });
+      const crashStepId = crashTask.result.steps[0]!.stepId;
+      const staleClaim = await claimStep(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: worker.result.principalId,
+        stepId: crashStepId,
+        idempotencyKey: 'claim-crash-1',
+        leaseTtlMs: 60,
+      });
+      expect(staleClaim.result.stepStatus).toBe('RUNNING');
+
+      await new Promise((r) => setTimeout(r, 120));
+
+      const recTick = await runtime.tick();
+      expect(recTick.errors).toEqual([]);
+      expect(recTick.executedSteps).toBeGreaterThanOrEqual(1);
+
+      const crashTaskAfter = await pool.query<{ readonly status: string }>(
+        'SELECT status FROM opc.task WHERE company_id = $1 AND id = $2',
+        [seeded.companyId, crashTask.result.taskId],
+      );
+      expect(crashTaskAfter.rows[0]!.status).toBe('VERIFYING');
+
+      const oldRunAfter = await pool.query<{ readonly status: string }>(
+        'SELECT status FROM opc.run WHERE company_id = $1 AND id = $2',
+        [seeded.companyId, staleClaim.result.runId],
+      );
+      expect(oldRunAfter.rows[0]!.status).toBe('LOST');
+
+      // 2. F-007: Occupy the only request slot (long TTL), enqueue a T1 step whose queued ticket expires in maxWaitMs=120ms -> wait expires cleanly to FAILED (never stranded in WAITING!)
+      const blocker = await requestGatewaySlot(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: worker.result.principalId,
+        idempotencyKey: 'blocker-slot-1',
+        requestKind: 'model.chat',
+        requestKey: `blocker-${randomUUID()}`,
+        dispatchTtlMs: 30_000,
+      });
+      expect(blocker.result.state).toBe('RESERVED');
+
+      const expireTask = await createTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-expire-quota',
+        title: 'Quota Expiry Bound Task',
+        envelopeId: envRes.result.envelopeId,
+        steps: [
+          {
+            stepKey: 's1',
+            executionTier: 'T1',
+            input: { prompt: 'hello' },
+            assignedPrincipalId: worker.result.principalId,
+            envelopeId: envRes.result.envelopeId,
+          },
+        ],
+      });
+      await transitionTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'task-expire-ready',
+        taskId: expireTask.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+      });
+      const expireStepId = expireTask.result.steps[0]!.stepId;
+
+      // Tick 1: step claims, sees slot busy, parks in WAITING_QUOTA with deadlineAtIso = ticket.expiresAtIso
+      await runtime.tick();
+      const waitParked = await pool.query<{ readonly state: string; readonly deadline_at: Date | null }>(
+        'SELECT state, deadline_at FROM opc.wait_registration WHERE company_id = $1 AND step_id = $2',
+        [seeded.companyId, expireStepId],
+      );
+      expect(waitParked.rows).toHaveLength(1);
+      expect(waitParked.rows[0]!.state).toBe('PENDING');
+      expect(waitParked.rows[0]!.deadline_at).not.toBeNull();
+
+      // Wait past maxWaitMs (120ms) so queued ticket & EVENT wait expire
+      await new Promise((r) => setTimeout(r, 200));
+
+      const expireTick = await runtime.tick();
+      expect(expireTick.errors).toEqual([]);
+      expect(expireTick.expiredWaits).toBeGreaterThanOrEqual(1);
+
+      const waitExpired = await pool.query<{ readonly state: string }>(
+        'SELECT state FROM opc.wait_registration WHERE company_id = $1 AND step_id = $2',
+        [seeded.companyId, expireStepId],
+      );
+      expect(waitExpired.rows[0]!.state).toBe('EXPIRED');
+
+      const stepExpired = await pool.query<{ readonly status: string }>(
+        'SELECT status FROM opc.step WHERE company_id = $1 AND id = $2',
+        [seeded.companyId, expireStepId],
+      );
+      expect(stepExpired.rows[0]!.status).toBe('FAILED');
     });
   });
 });
