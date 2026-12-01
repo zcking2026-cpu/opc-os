@@ -96,6 +96,12 @@ export type ComputeLeaseId = BrandId<'ComputeLeaseId'>;
 export type TrainingDatasetId = BrandId<'TrainingDatasetId'>;
 export type DistillationJobId = BrandId<'DistillationJobId'>;
 export type DistillationCheckpointId = BrandId<'DistillationCheckpointId'>;
+export type DiagnosisFindingId = BrandId<'DiagnosisFindingId'>;
+export type SystemChangeProposalId = BrandId<'SystemChangeProposalId'>;
+export type BuildAttestationId = BrandId<'BuildAttestationId'>;
+export type ReleaseDecisionId = BrandId<'ReleaseDecisionId'>;
+export type CanaryRolloutId = BrandId<'CanaryRolloutId'>;
+export type RollbackLogId = BrandId<'RollbackLogId'>;
 
 export const CompanyIdSchema = createBrandIdSchema('CompanyId');
 export const PrincipalIdSchema = createBrandIdSchema('PrincipalId');
@@ -162,6 +168,12 @@ export const ComputeLeaseIdSchema = createBrandIdSchema('ComputeLeaseId');
 export const TrainingDatasetIdSchema = createBrandIdSchema('TrainingDatasetId');
 export const DistillationJobIdSchema = createBrandIdSchema('DistillationJobId');
 export const DistillationCheckpointIdSchema = createBrandIdSchema('DistillationCheckpointId');
+export const DiagnosisFindingIdSchema = createBrandIdSchema('DiagnosisFindingId');
+export const SystemChangeProposalIdSchema = createBrandIdSchema('SystemChangeProposalId');
+export const BuildAttestationIdSchema = createBrandIdSchema('BuildAttestationId');
+export const ReleaseDecisionIdSchema = createBrandIdSchema('ReleaseDecisionId');
+export const CanaryRolloutIdSchema = createBrandIdSchema('CanaryRolloutId');
+export const RollbackLogIdSchema = createBrandIdSchema('RollbackLogId');
 
 export function companyId(value: string): CompanyId {
   return parseBrandId(CompanyIdSchema, value, 'CompanyId');
@@ -421,4 +433,28 @@ export function distillationJobId(value: string): DistillationJobId {
 
 export function distillationCheckpointId(value: string): DistillationCheckpointId {
   return parseBrandId(DistillationCheckpointIdSchema, value, 'DistillationCheckpointId');
+}
+
+export function diagnosisFindingId(value: string): DiagnosisFindingId {
+  return parseBrandId(DiagnosisFindingIdSchema, value, 'DiagnosisFindingId');
+}
+
+export function systemChangeProposalId(value: string): SystemChangeProposalId {
+  return parseBrandId(SystemChangeProposalIdSchema, value, 'SystemChangeProposalId');
+}
+
+export function buildAttestationId(value: string): BuildAttestationId {
+  return parseBrandId(BuildAttestationIdSchema, value, 'BuildAttestationId');
+}
+
+export function releaseDecisionId(value: string): ReleaseDecisionId {
+  return parseBrandId(ReleaseDecisionIdSchema, value, 'ReleaseDecisionId');
+}
+
+export function canaryRolloutId(value: string): CanaryRolloutId {
+  return parseBrandId(CanaryRolloutIdSchema, value, 'CanaryRolloutId');
+}
+
+export function rollbackLogId(value: string): RollbackLogId {
+  return parseBrandId(RollbackLogIdSchema, value, 'RollbackLogId');
 }

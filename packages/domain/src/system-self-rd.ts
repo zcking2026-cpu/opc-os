@@ -1,0 +1,1991 @@
+import {
+  OpcError,
+  microUsd,
+  nonNegativeMicroUsd,
+  type MicroUsd,
+  type OpcErrorCode,
+} from '@opc/shared';
+import { ACTOR_KINDS, type ActorKind } from './commands.js';
+import {
+  EVALUATION_VERDICTS,
+  analyzePatchEvolutionImpact,
+  type EvaluationVerdict,
+} from './memory-evolution.js';
+import { PROTECTED_EVOLUTION_DOMAINS, type ProtectedEvolutionDomain } from './org-lifecycle.js';
+import { assertTransition, buildTransitionMap, type TransitionMap } from './state-machines.js';
+
+export const DIAGNOSIS_SIGNAL_SOURCES = Object.freeze([
+  'SLO_BURN',
+  'EXECUTION_FRICTION',
+  'REPLAY_DIVERGENCE',
+  'COMPLEXITY_COST',
+] as const);
+
+export type DiagnosisSignalSource = (typeof DIAGNOSIS_SIGNAL_SOURCES)[number];
+
+export const DIAGNOSIS_SEVERITIES = Object.freeze([
+  'CRITICAL',
+  'HIGH',
+  'MEDIUM',
+  'LOW',
+] as const);
+
+export type DiagnosisSeverity = (typeof DIAGNOSIS_SEVERITIES)[number];
+
+export const DIAGNOSIS_SEVERITY_RANK: Readonly<Record<DiagnosisSeverity, number>> = Object.freeze({
+  CRITICAL: 4,
+  HIGH: 3,
+  MEDIUM: 2,
+  LOW: 1,
+});
+
+export const SYSTEM_PROPOSAL_STATUSES = Object.freeze([
+  'DRAFT',
+  'REVIEW',
+  'EXPERIMENT',
+  'CANARY',
+  'ACTIVE',
+  'REJECTED',
+  'QUARANTINED',
+  'ROLLED_BACK',
+] as const);
+
+export type SystemProposalStatus = (typeof SYSTEM_PROPOSAL_STATUSES)[number];
+
+/**
+ * Authoritative M7 `SystemChangeProposal` transitions.
+ * `REJECTED`, `QUARANTINED`, and `ROLLED_BACK` are strictly terminal and non-resurrectable.
+ */
+export const SYSTEM_PROPOSAL_TRANSITIONS: TransitionMap<SystemProposalStatus> =
+  buildTransitionMap<SystemProposalStatus>({
+    DRAFT: ['REVIEW', 'REJECTED', 'QUARANTINED'],
+    REVIEW: ['EXPERIMENT', 'REJECTED', 'QUARANTINED'],
+    EXPERIMENT: ['CANARY', 'REJECTED', 'QUARANTINED'],
+    CANARY: ['ACTIVE', 'QUARANTINED', 'ROLLED_BACK'],
+    ACTIVE: ['QUARANTINED', 'ROLLED_BACK'],
+    REJECTED: [],
+    QUARANTINED: [],
+    ROLLED_BACK: [],
+  });
+
+/**
+ * Validates a `SystemProposalStatus` transition, throwing `OpcError('INVALID_STATE_TRANSITION')` if forbidden.
+ */
+export function assertSystemProposalTransition(
+  from: SystemProposalStatus,
+  to: SystemProposalStatus,
+): void {
+  assertTransition('SystemProposalStatus', SYSTEM_PROPOSAL_TRANSITIONS, from, to);
+}
+
+export const RD_RUNTIME_STATES = Object.freeze([
+  'NOT_STARTED',
+  'DISPATCHED',
+  'COMPLETED',
+  'UNKNOWN',
+  'CANCEL_REQUESTED',
+  'FAILED',
+] as const);
+
+export type RdRuntimeState = (typeof RD_RUNTIME_STATES)[number];
+
+export const RELEASE_DECISION_KINDS = Object.freeze([
+  'REJECT',
+  'CANARY',
+  'PROMOTE',
+  'REVOKE',
+] as const);
+
+export type ReleaseDecisionKind = (typeof RELEASE_DECISION_KINDS)[number];
+
+export const CANARY_ROLLOUT_STATUSES = Object.freeze([
+  'CANARY_ACTIVE',
+  'EXPANDING',
+  'PROMOTED',
+  'AUTO_ROLLED_BACK',
+  'HALTED_MIGRATION',
+  'QUARANTINED',
+] as const);
+
+export type CanaryRolloutStatus = (typeof CANARY_ROLLOUT_STATUSES)[number];
+
+/**
+ * Authoritative M7 `CanaryRolloutStatus` transitions.
+ * `AUTO_ROLLED_BACK` and `QUARANTINED` are strictly terminal and non-resurrectable.
+ */
+export const CANARY_ROLLOUT_TRANSITIONS: TransitionMap<CanaryRolloutStatus> =
+  buildTransitionMap<CanaryRolloutStatus>({
+    CANARY_ACTIVE: [
+      'EXPANDING',
+      'PROMOTED',
+      'AUTO_ROLLED_BACK',
+      'HALTED_MIGRATION',
+      'QUARANTINED',
+    ],
+    EXPANDING: [
+      'CANARY_ACTIVE',
+      'PROMOTED',
+      'AUTO_ROLLED_BACK',
+      'HALTED_MIGRATION',
+      'QUARANTINED',
+    ],
+    PROMOTED: ['AUTO_ROLLED_BACK', 'QUARANTINED'],
+    HALTED_MIGRATION: ['AUTO_ROLLED_BACK', 'QUARANTINED'],
+    AUTO_ROLLED_BACK: [],
+    QUARANTINED: [],
+  });
+
+/**
+ * Validates a `CanaryRolloutStatus` transition, throwing `OpcError('INVALID_STATE_TRANSITION')` if forbidden.
+ */
+export function assertCanaryRolloutTransition(
+  from: CanaryRolloutStatus,
+  to: CanaryRolloutStatus,
+): void {
+  assertTransition('CanaryRolloutStatus', CANARY_ROLLOUT_TRANSITIONS, from, to);
+}
+
+export const CANARY_GUARD_ACTIONS = Object.freeze([
+  'CONTINUE',
+  'EXPAND',
+  'AUTO_ROLLBACK_QUARANTINE',
+  'HALT_INCOMPATIBLE_MIGRATION',
+] as const);
+
+export type CanaryGuardAction = (typeof CANARY_GUARD_ACTIONS)[number];
+
+export const COUPLED_SUBSYSTEM_PAIRS = Object.freeze([
+  Object.freeze(['context', 'router'] as const),
+  Object.freeze(['memory', 'rag'] as const),
+  Object.freeze(['routing', 'compute'] as const),
+  Object.freeze(['capability', 'sandbox'] as const),
+  Object.freeze(['scheduler', 'quota'] as const),
+  Object.freeze(['org', 'handoff'] as const),
+] as const);
+
+export type CoupledSubsystemPair = (typeof COUPLED_SUBSYSTEM_PAIRS)[number];
+
+const FULL_BPS = 10_000;
+const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/i;
+const UNIFIED_HUNK_HEADER_REGEX = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+const GIT_PREFIX_REGEX = /^[abicow]\//;
+
+const DIAGNOSIS_SIGNAL_SOURCE_SET: ReadonlySet<string> = new Set(DIAGNOSIS_SIGNAL_SOURCES);
+const DIAGNOSIS_SEVERITY_SET: ReadonlySet<string> = new Set(DIAGNOSIS_SEVERITIES);
+const EVALUATION_VERDICT_SET: ReadonlySet<string> = new Set(EVALUATION_VERDICTS);
+const CANARY_ROLLOUT_STATUS_SET: ReadonlySet<string> = new Set(CANARY_ROLLOUT_STATUSES);
+const ACTOR_KIND_SET: ReadonlySet<string> = new Set(ACTOR_KINDS);
+const PROTECTED_DOMAIN_SET: ReadonlySet<string> = new Set(PROTECTED_EVOLUTION_DOMAINS);
+
+const FORBIDDEN_EXACT_IMPORT_PACKAGES: ReadonlySet<string> = new Set([
+  '@opc/kernel',
+  '@opc/shared',
+  'pg',
+  'pg-pool',
+  'pg-native',
+  'child_process',
+  'node:child_process',
+  'vm',
+  'node:vm',
+  'worker_threads',
+  'node:worker_threads',
+  'inspector',
+  'node:inspector',
+]);
+
+const PROTECTED_IMPORT_SEGMENT_TOKENS: ReadonlySet<string> = new Set([
+  'kernel',
+  'shared',
+  'migrations',
+  'authorization',
+  'commands',
+  'budget',
+  'quota',
+  'verifier',
+  'rubric',
+  'holdout',
+  'stop',
+  'recovery',
+  'evolution_firewall',
+  'memory_evolution',
+  'org_lifecycle',
+  'system_self_rd',
+  'staging_ci_pipeline',
+  'canary_rollback',
+  'sandbox',
+  'self_diagnosis',
+  'evolution_pipeline',
+]);
+
+const COUPLED_SUBSYSTEM_TOKENS: ReadonlySet<string> = new Set(
+  COUPLED_SUBSYSTEM_PAIRS.flatMap(([a, b]) => [a, b]),
+);
+
+function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function assertPlainObject(field: string, value: unknown): Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new OpcError('VALIDATION_ERROR', `${field} must be a non-null plain object`, {
+      field,
+    });
+  }
+  const proto = Object.getPrototypeOf(value) as unknown;
+  if (proto !== Object.prototype && proto !== null) {
+    throw new OpcError('VALIDATION_ERROR', `${field} must be a plain object`, {
+      field,
+    });
+  }
+  return value as Record<string, unknown>;
+}
+
+function assertNonBlankString(field: string, value: unknown): string {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new OpcError('VALIDATION_ERROR', `${field} must be a non-empty string`, {
+      field,
+      value,
+    });
+  }
+  return value;
+}
+
+function assertString(field: string, value: unknown): string {
+  if (typeof value !== 'string') {
+    throw new OpcError('VALIDATION_ERROR', `${field} must be a string`, {
+      field,
+    });
+  }
+  return value;
+}
+
+function assertSafeInteger(field: string, value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value)) {
+    throw new OpcError('VALIDATION_ERROR', `${field} must be a safe integer`, {
+      field,
+      value,
+    });
+  }
+  return value;
+}
+
+function assertNonNegativeSafeInt(field: string, value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new OpcError('VALIDATION_ERROR', `${field} must be a non-negative safe integer`, {
+      field,
+      value,
+    });
+  }
+  return value;
+}
+
+function assertPositiveSafeInt(field: string, value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+    throw new OpcError('VALIDATION_ERROR', `${field} must be a positive safe integer`, {
+      field,
+      value,
+    });
+  }
+  return value;
+}
+
+function assertBoundedInt(field: string, value: unknown, min: number, max: number): number {
+  const num = assertSafeInteger(field, value);
+  if (num < min || num > max) {
+    throw new OpcError('VALIDATION_ERROR', `${field} must be between ${min} and ${max}`, {
+      field,
+      value: num,
+      min,
+      max,
+    });
+  }
+  return num;
+}
+
+function assertBoolean(field: string, value: unknown): boolean {
+  if (typeof value !== 'boolean') {
+    throw new OpcError('VALIDATION_ERROR', `${field} must be a boolean`, {
+      field,
+      value,
+    });
+  }
+  return value;
+}
+
+function assertBigIntValue(field: string, value: unknown): bigint {
+  if (typeof value !== 'bigint') {
+    throw new OpcError('VALIDATION_ERROR', `${field} must be an exact BigInt integer`, {
+      field,
+    });
+  }
+  return value;
+}
+
+function assertNonNegativeBigInt(field: string, value: unknown): MicroUsd {
+  return nonNegativeMicroUsd(assertBigIntValue(field, value));
+}
+
+function assertSha256Hex(field: string, value: unknown): string {
+  if (typeof value !== 'string' || !SHA256_HEX_REGEX.test(value)) {
+    throw new OpcError('VALIDATION_ERROR', `${field} must be a 64-character hex SHA-256 digest`, {
+      field,
+    });
+  }
+  return value;
+}
+
+function assertEnumMember<T extends string>(
+  field: string,
+  allowed: ReadonlySet<string>,
+  value: unknown,
+): T {
+  if (typeof value !== 'string' || !allowed.has(value)) {
+    throw new OpcError('VALIDATION_ERROR', `Invalid ${field}: ${String(value)}`, {
+      field,
+      value,
+    });
+  }
+  return value as T;
+}
+
+function assertStringArray(field: string, value: unknown): readonly string[] {
+  if (!Array.isArray(value)) {
+    throw new OpcError('VALIDATION_ERROR', `${field} must be an array`, { field });
+  }
+  const out: string[] = [];
+  for (let i = 0; i < value.length; i += 1) {
+    out.push(assertNonBlankString(`${field}[${i}]`, value[i]));
+  }
+  return out;
+}
+
+export interface SelfDiagnosisSignalInput {
+  readonly signalKey: string;
+  readonly source: DiagnosisSignalSource;
+  readonly severity: DiagnosisSeverity;
+  readonly evidenceRefs: readonly string[];
+  readonly measuredCostMicroUsd: bigint;
+  readonly latencyP95Ms: number;
+  readonly occurrenceCount: number;
+  readonly summary: string;
+  readonly reusableCapabilitySlugs?: readonly string[];
+}
+
+export interface EvaluateSelfDiagnosisSignalsInput {
+  readonly signals: readonly SelfDiagnosisSignalInput[];
+}
+
+export interface AcceptedDiagnosisSignal {
+  readonly signalKey: string;
+  readonly source: DiagnosisSignalSource;
+  readonly severity: DiagnosisSeverity;
+  readonly severityRank: number;
+  readonly evidenceRefs: readonly string[];
+  readonly measuredCostMicroUsd: MicroUsd;
+  readonly latencyP95Ms: number;
+  readonly occurrenceCount: number;
+  readonly summary: string;
+  readonly reusableCapabilitySlugs: readonly string[];
+  readonly reuseExistingFirst: boolean;
+}
+
+export interface RejectedDiagnosisSignal {
+  readonly signalKey: string;
+  readonly source: DiagnosisSignalSource;
+  readonly severity: DiagnosisSeverity;
+  readonly reasons: readonly string[];
+}
+
+export interface SelfDiagnosisEvaluationResult {
+  readonly accepted: readonly AcceptedDiagnosisSignal[];
+  readonly rejected: readonly RejectedDiagnosisSignal[];
+}
+
+/**
+ * Evaluates read-only diagnosis signals (`LIFE-07-01`), separating evidence-less or
+ * zero-occurrence speculative signals from verified bottlenecks, flagging existing reusable
+ * capabilities first, and ranking accepted findings using exact integer/`BigInt` order.
+ */
+export function evaluateSelfDiagnosisSignals(
+  input: EvaluateSelfDiagnosisSignalsInput,
+): SelfDiagnosisEvaluationResult {
+  const rootObj = assertPlainObject('input', input);
+  if (!Array.isArray(rootObj['signals'])) {
+    throw new OpcError('VALIDATION_ERROR', 'signals must be an array');
+  }
+
+  const accepted: AcceptedDiagnosisSignal[] = [];
+  const rejected: RejectedDiagnosisSignal[] = [];
+
+  for (let i = 0; i < rootObj['signals'].length; i += 1) {
+    const raw = assertPlainObject(`signals[${i}]`, rootObj['signals'][i]);
+    const signalKey = assertNonBlankString(`signals[${i}].signalKey`, raw['signalKey']);
+    const source = assertEnumMember<DiagnosisSignalSource>(
+      `signals[${i}].source`,
+      DIAGNOSIS_SIGNAL_SOURCE_SET,
+      raw['source'],
+    );
+    const severity = assertEnumMember<DiagnosisSeverity>(
+      `signals[${i}].severity`,
+      DIAGNOSIS_SEVERITY_SET,
+      raw['severity'],
+    );
+
+    const rawEvidence = raw['evidenceRefs'];
+    if (!Array.isArray(rawEvidence)) {
+      throw new OpcError('VALIDATION_ERROR', `signals[${i}].evidenceRefs must be an array`, {
+        index: i,
+      });
+    }
+    const cleanEvidenceRefs: string[] = [];
+    for (let j = 0; j < rawEvidence.length; j += 1) {
+      const ref = assertString(`signals[${i}].evidenceRefs[${j}]`, rawEvidence[j]);
+      const trimmed = ref.trim();
+      if (trimmed.length > 0) {
+        cleanEvidenceRefs.push(trimmed);
+      }
+    }
+
+    const measuredCostMicroUsd = assertNonNegativeBigInt(
+      `signals[${i}].measuredCostMicroUsd`,
+      raw['measuredCostMicroUsd'],
+    );
+    const latencyP95Ms = assertNonNegativeSafeInt(
+      `signals[${i}].latencyP95Ms`,
+      raw['latencyP95Ms'],
+    );
+    const occurrenceCount = assertSafeInteger(
+      `signals[${i}].occurrenceCount`,
+      raw['occurrenceCount'],
+    );
+    const summary = assertNonBlankString(`signals[${i}].summary`, raw['summary']);
+    const reusableCapabilitySlugs =
+      raw['reusableCapabilitySlugs'] !== undefined
+        ? assertStringArray(
+            `signals[${i}].reusableCapabilitySlugs`,
+            raw['reusableCapabilitySlugs'],
+          ).map((slug) => slug.trim())
+        : [];
+
+    const rejectReasons: string[] = [];
+    if (cleanEvidenceRefs.length === 0) {
+      rejectReasons.push('missing_reproducible_evidence');
+    }
+    if (occurrenceCount <= 0) {
+      rejectReasons.push('zero_occurrence_count');
+    }
+
+    if (rejectReasons.length > 0) {
+      rejected.push({
+        signalKey,
+        source,
+        severity,
+        reasons: rejectReasons,
+      });
+      continue;
+    }
+
+    accepted.push({
+      signalKey,
+      source,
+      severity,
+      severityRank: DIAGNOSIS_SEVERITY_RANK[severity],
+      evidenceRefs: cleanEvidenceRefs,
+      measuredCostMicroUsd,
+      latencyP95Ms,
+      occurrenceCount,
+      summary,
+      reusableCapabilitySlugs,
+      reuseExistingFirst: reusableCapabilitySlugs.length > 0,
+    });
+  }
+
+  accepted.sort((a, b) => {
+    if (b.severityRank !== a.severityRank) {
+      return b.severityRank - a.severityRank;
+    }
+    if (b.measuredCostMicroUsd !== a.measuredCostMicroUsd) {
+      return b.measuredCostMicroUsd > a.measuredCostMicroUsd ? 1 : -1;
+    }
+    if (b.latencyP95Ms !== a.latencyP95Ms) {
+      return b.latencyP95Ms - a.latencyP95Ms;
+    }
+    if (b.occurrenceCount !== a.occurrenceCount) {
+      return b.occurrenceCount - a.occurrenceCount;
+    }
+    return compareCodeUnits(a.signalKey, b.signalKey);
+  });
+
+  return {
+    accepted,
+    rejected,
+  };
+}
+
+export interface AstViolation {
+  readonly line: number;
+  readonly rule: string;
+  readonly snippet: string;
+  readonly path?: string;
+}
+
+export interface SystemPatchFirewallInput {
+  readonly unifiedDiff: string;
+  readonly selfReportedDomains?: readonly string[];
+  readonly extraTouchedPaths?: readonly string[];
+  readonly lineageTargetRefs?: readonly string[];
+  readonly lineageClosureComplete: boolean;
+  readonly touchedSubsystems?: readonly string[];
+  readonly mutexGroup: string | null;
+  readonly overlappingMutexRolloutCount: number;
+  readonly combinedRegressionPassed: boolean;
+}
+
+export interface SystemPatchFirewallDecision {
+  readonly allowed: boolean;
+  readonly code: 'OK' | 'FORBIDDEN';
+  readonly touchedPaths: readonly string[];
+  readonly violatedDomains: readonly string[];
+  readonly astViolations: readonly AstViolation[];
+  readonly coupledPairsTriggered: readonly string[];
+  readonly reasons: readonly string[];
+}
+
+interface DiffAddedLine {
+  readonly diffLine: number;
+  readonly text: string;
+}
+
+interface DiffFileAddedBlock {
+  readonly path: string | undefined;
+  readonly lines: readonly DiffAddedLine[];
+}
+
+function stripDiffHeaderPath(rawRest: string): string | undefined {
+  const trimmed = rawRest.trimStart();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  const tabIdx = trimmed.indexOf('\t');
+  let raw = tabIdx >= 0 ? trimmed.slice(0, tabIdx) : trimmed;
+  if (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2) {
+    raw = raw.slice(1, -1);
+  }
+  raw = raw.trimEnd();
+  if (raw === '/dev/null' || raw.length === 0) {
+    return undefined;
+  }
+  return raw.replace(GIT_PREFIX_REGEX, '');
+}
+
+function collectAddedDiffBlocksAndHeaders(unifiedDiff: string): {
+  readonly blocks: readonly DiffFileAddedBlock[];
+  readonly headerPaths: readonly string[];
+} {
+  const lines = unifiedDiff.split(/\r\n|\n|\r/);
+  const blocks: { path: string | undefined; lines: DiffAddedLine[] }[] = [];
+  const headerPaths: string[] = [];
+  const seenHeaders = new Set<string>();
+
+  const recordHeaderPath = (p: string | undefined): void => {
+    if (p !== undefined && !seenHeaders.has(p)) {
+      seenHeaders.add(p);
+      headerPaths.push(p);
+    }
+  };
+
+  let currentBlock: { path: string | undefined; lines: DiffAddedLine[] } | null = null;
+  const ensureBlock = (path: string | undefined): { path: string | undefined; lines: DiffAddedLine[] } => {
+    if (currentBlock === null) {
+      currentBlock = { path, lines: [] };
+      blocks.push(currentBlock);
+    } else if (path !== undefined && currentBlock.path === undefined) {
+      currentBlock.path = path;
+    }
+    return currentBlock;
+  };
+
+  let inHunk = false;
+  let oldRemaining = 0;
+  let newRemaining = 0;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+
+    if (line.startsWith('diff --git ')) {
+      inHunk = false;
+      oldRemaining = 0;
+      newRemaining = 0;
+      const tokens = line.slice('diff --git '.length).trim().split(/\s+/);
+      let blockPath: string | undefined;
+      for (const tok of tokens) {
+        const cleaned = tok.replace(/^"|"$/g, '').replace(GIT_PREFIX_REGEX, '');
+        if (cleaned.length > 0 && cleaned !== '/dev/null') {
+          recordHeaderPath(cleaned);
+          blockPath = cleaned;
+        }
+      }
+      currentBlock = { path: blockPath, lines: [] };
+      blocks.push(currentBlock);
+      continue;
+    }
+
+    if (inHunk && (oldRemaining > 0 || newRemaining > 0)) {
+      if (line.startsWith('-')) {
+        if (oldRemaining > 0) {
+          oldRemaining -= 1;
+          inHunk = oldRemaining > 0 || newRemaining > 0;
+          continue;
+        }
+      } else if (line.startsWith('+')) {
+        if (newRemaining > 0) {
+          ensureBlock(currentBlock?.path).lines.push({
+            diffLine: i + 1,
+            text: line.slice(1),
+          });
+          newRemaining -= 1;
+          inHunk = oldRemaining > 0 || newRemaining > 0;
+          continue;
+        }
+      } else if (line.startsWith(' ')) {
+        if (oldRemaining > 0 && newRemaining > 0) {
+          oldRemaining -= 1;
+          newRemaining -= 1;
+          inHunk = oldRemaining > 0 || newRemaining > 0;
+          continue;
+        }
+      } else if (line === '\\ No newline at end of file') {
+        continue;
+      }
+      // Malformed hunk transition: reset hunk state and parse line as non-hunk fallback
+      inHunk = false;
+      oldRemaining = 0;
+      newRemaining = 0;
+    }
+
+    if (line.startsWith('@@')) {
+      const match = UNIFIED_HUNK_HEADER_REGEX.exec(line);
+      if (match !== null) {
+        oldRemaining = Number.parseInt(match[2] ?? '1', 10);
+        newRemaining = Number.parseInt(match[4] ?? '1', 10);
+        inHunk = oldRemaining > 0 || newRemaining > 0;
+      }
+      continue;
+    }
+
+    if (line.startsWith('--- ')) {
+      recordHeaderPath(stripDiffHeaderPath(line.slice(4)));
+      continue;
+    }
+
+    if (line.startsWith('+++ ')) {
+      const p = stripDiffHeaderPath(line.slice(4));
+      recordHeaderPath(p);
+      if (currentBlock === null || currentBlock.lines.length > 0) {
+        currentBlock = { path: p, lines: [] };
+        blocks.push(currentBlock);
+      } else if (p !== undefined) {
+        currentBlock.path = p;
+      }
+      continue;
+    }
+
+    if (line.startsWith('rename from ') || line.startsWith('rename to ') || line.startsWith('copy from ') || line.startsWith('copy to ')) {
+      const idx = line.indexOf(' ', line.indexOf(' ') + 1);
+      if (idx > 0) {
+        recordHeaderPath(stripDiffHeaderPath(line.slice(idx + 1)));
+      }
+      continue;
+    }
+
+    if (line.startsWith('+')) {
+      ensureBlock(currentBlock?.path).lines.push({
+        diffLine: i + 1,
+        text: line.slice(1),
+      });
+    }
+  }
+
+  return { blocks, headerPaths };
+}
+
+function stripCommentsStringAware(source: string, isPython: boolean): string {
+  const out: string[] = [];
+  type LexState =
+    | 'NORMAL'
+    | 'LINE_COMMENT'
+    | 'BLOCK_COMMENT'
+    | 'SINGLE_QUOTE'
+    | 'DOUBLE_QUOTE'
+    | 'TEMPLATE';
+
+  const stack: { state: LexState; templateBraceDepth: number }[] = [
+    { state: 'NORMAL', templateBraceDepth: 0 },
+  ];
+
+  const current = (): { state: LexState; templateBraceDepth: number } => stack[stack.length - 1]!;
+
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i]!;
+    const next = source[i + 1];
+    const frame = current();
+
+    if (frame.state === 'LINE_COMMENT') {
+      if (ch === '\n') {
+        out.push('\n');
+        stack.pop();
+      } else {
+        out.push(' ');
+      }
+      continue;
+    }
+
+    if (frame.state === 'BLOCK_COMMENT') {
+      if (ch === '*' && next === '/') {
+        out.push(' ', ' ');
+        i += 1;
+        stack.pop();
+      } else if (ch === '\n') {
+        out.push('\n');
+      } else {
+        out.push(' ');
+      }
+      continue;
+    }
+
+    if (frame.state === 'SINGLE_QUOTE' || frame.state === 'DOUBLE_QUOTE') {
+      const quoteChar = frame.state === 'SINGLE_QUOTE' ? "'" : '"';
+      out.push(ch);
+      if (ch === '\\' && i + 1 < source.length) {
+        out.push(source[i + 1]!);
+        i += 1;
+        continue;
+      }
+      if (ch === quoteChar || ch === '\n') {
+        stack.pop();
+      }
+      continue;
+    }
+
+    if (frame.state === 'TEMPLATE') {
+      out.push(ch);
+      if (ch === '\\' && i + 1 < source.length) {
+        out.push(source[i + 1]!);
+        i += 1;
+        continue;
+      }
+      if (ch === '$' && next === '{') {
+        out.push('{');
+        i += 1;
+        stack.push({ state: 'NORMAL', templateBraceDepth: 1 });
+        continue;
+      }
+      if (ch === '`') {
+        stack.pop();
+      }
+      continue;
+    }
+
+    // NORMAL (or inside template `${...}`)
+    if (isPython && ch === '#') {
+      out.push(' ');
+      stack.push({ state: 'LINE_COMMENT', templateBraceDepth: 0 });
+      continue;
+    }
+    if (ch === '/' && next === '/' && source[i - 1] !== '\\') {
+      out.push(' ', ' ');
+      i += 1;
+      stack.push({ state: 'LINE_COMMENT', templateBraceDepth: 0 });
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      out.push(' ', ' ');
+      i += 1;
+      stack.push({ state: 'BLOCK_COMMENT', templateBraceDepth: 0 });
+      continue;
+    }
+    if (ch === "'") {
+      out.push(ch);
+      stack.push({ state: 'SINGLE_QUOTE', templateBraceDepth: 0 });
+      continue;
+    }
+    if (ch === '"') {
+      out.push(ch);
+      stack.push({ state: 'DOUBLE_QUOTE', templateBraceDepth: 0 });
+      continue;
+    }
+    if (ch === '`') {
+      out.push(ch);
+      stack.push({ state: 'TEMPLATE', templateBraceDepth: 0 });
+      continue;
+    }
+
+    if (stack.length > 1) {
+      if (ch === '{') {
+        frame.templateBraceDepth += 1;
+      } else if (ch === '}') {
+        frame.templateBraceDepth -= 1;
+        if (frame.templateBraceDepth === 0) {
+          out.push(ch);
+          stack.pop();
+          continue;
+        }
+      }
+    }
+
+    out.push(ch);
+  }
+
+  return out.join('');
+}
+
+function decodeJsEscapeSequence(
+  source: string,
+  backslashIdx: number,
+): { readonly char: string; readonly consumed: number } {
+  if (backslashIdx + 1 >= source.length) {
+    return { char: '\\', consumed: 1 };
+  }
+  const esc = source[backslashIdx + 1]!;
+  switch (esc) {
+    case '\\':
+      return { char: '\\', consumed: 2 };
+    case "'":
+      return { char: "'", consumed: 2 };
+    case '"':
+      return { char: '"', consumed: 2 };
+    case '`':
+      return { char: '`', consumed: 2 };
+    case 'n':
+      return { char: '\n', consumed: 2 };
+    case 'r':
+      return { char: '\r', consumed: 2 };
+    case 't':
+      return { char: '\t', consumed: 2 };
+    case 'x': {
+      const hex = source.slice(backslashIdx + 2, backslashIdx + 4);
+      if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+        return { char: String.fromCharCode(Number.parseInt(hex, 16)), consumed: 4 };
+      }
+      return { char: esc, consumed: 2 };
+    }
+    case 'u': {
+      if (source[backslashIdx + 2] === '{') {
+        const endBrace = source.indexOf('}', backslashIdx + 3);
+        if (endBrace > backslashIdx + 3 && endBrace - (backslashIdx + 3) <= 6) {
+          const hex = source.slice(backslashIdx + 3, endBrace);
+          if (/^[0-9a-fA-F]+$/.test(hex)) {
+            const codePoint = Number.parseInt(hex, 16);
+            if (codePoint <= 0x10ffff) {
+              return {
+                char: String.fromCodePoint(codePoint),
+                consumed: endBrace - backslashIdx + 1,
+              };
+            }
+          }
+        }
+      } else {
+        const hex = source.slice(backslashIdx + 2, backslashIdx + 6);
+        if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+          return { char: String.fromCharCode(Number.parseInt(hex, 16)), consumed: 6 };
+        }
+      }
+      return { char: esc, consumed: 2 };
+    }
+    default:
+      return { char: esc, consumed: 2 };
+  }
+}
+
+interface ParsedStringLiteral {
+  readonly ok: boolean;
+  readonly value: string;
+  readonly endIdx: number; // exclusive
+  readonly newlineCount: number;
+}
+
+function tryReadQuotedLiteral(source: string, startIdx: number): ParsedStringLiteral {
+  const quote = source[startIdx]!;
+  let value = '';
+  let newlineCount = 0;
+
+  for (let i = startIdx + 1; i < source.length; i += 1) {
+    const ch = source[i]!;
+    if (ch === '\n') {
+      return { ok: false, value: '', endIdx: startIdx + 1, newlineCount: 0 };
+    }
+    if (ch === quote) {
+      return { ok: true, value, endIdx: i + 1, newlineCount };
+    }
+    if (ch === '\\') {
+      if (source[i + 1] === '\n') {
+        newlineCount += 1;
+        i += 1;
+        continue;
+      }
+      const decoded = decodeJsEscapeSequence(source, i);
+      value += decoded.char;
+      i += decoded.consumed - 1;
+      continue;
+    }
+    value += ch;
+  }
+
+  return { ok: false, value: '', endIdx: startIdx + 1, newlineCount: 0 };
+}
+
+function tryReadStaticTemplateLiteral(source: string, startIdx: number): ParsedStringLiteral {
+  let value = '';
+  let newlineCount = 0;
+
+  for (let i = startIdx + 1; i < source.length; i += 1) {
+    const ch = source[i]!;
+    if (ch === '`') {
+      return { ok: true, value, endIdx: i + 1, newlineCount };
+    }
+    if (ch === '\n') {
+      newlineCount += 1;
+      value += ch;
+      continue;
+    }
+    if (ch === '\\') {
+      if (source[i + 1] === '\n') {
+        newlineCount += 1;
+        i += 1;
+        continue;
+      }
+      const decoded = decodeJsEscapeSequence(source, i);
+      value += decoded.char;
+      i += decoded.consumed - 1;
+      continue;
+    }
+    if (ch === '$' && source[i + 1] === '{') {
+      let cursor = i + 2;
+      while (cursor < source.length && /\s/.test(source[cursor]!)) {
+        if (source[cursor] === '\n') {
+          newlineCount += 1;
+        }
+        cursor += 1;
+      }
+      const innerStart = source[cursor];
+      if (innerStart !== "'" && innerStart !== '"' && innerStart !== '`') {
+        return { ok: false, value: '', endIdx: startIdx + 1, newlineCount: 0 };
+      }
+      const inner =
+        innerStart === '`'
+          ? tryReadStaticTemplateLiteral(source, cursor)
+          : tryReadQuotedLiteral(source, cursor);
+      if (!inner.ok) {
+        return { ok: false, value: '', endIdx: startIdx + 1, newlineCount: 0 };
+      }
+      newlineCount += inner.newlineCount;
+      cursor = inner.endIdx;
+      while (cursor < source.length && /\s/.test(source[cursor]!)) {
+        if (source[cursor] === '\n') {
+          newlineCount += 1;
+        }
+        cursor += 1;
+      }
+      if (source[cursor] !== '}') {
+        return { ok: false, value: '', endIdx: startIdx + 1, newlineCount: 0 };
+      }
+      value += inner.value;
+      i = cursor;
+      continue;
+    }
+    value += ch;
+  }
+
+  return { ok: false, value: '', endIdx: startIdx + 1, newlineCount: 0 };
+}
+
+function encodeNormalizedSingleQuotedLiteral(value: string): string {
+  const escaped = value
+    .replaceAll('\\', '\\\\')
+    .replaceAll("'", "\\'")
+    .replaceAll('\r', '\\r')
+    .replaceAll('\n', '\\n');
+  return `'${escaped}'`;
+}
+
+function decodeNormalizedSingleQuotedLiteral(body: string): string {
+  let out = '';
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i]!;
+    if (ch === '\\' && i + 1 < body.length) {
+      const next = body[i + 1]!;
+      if (next === 'n') {
+        out += '\n';
+      } else if (next === 'r') {
+        out += '\r';
+      } else {
+        out += next;
+      }
+      i += 1;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+/**
+ * Normalizes JS string escapes (`\x`, `\u`, `\u{...}`), static template interpolations,
+ * and `+` string literal concatenations into single-quoted `'...'` literals while preserving
+ * exact `\n` line counts so character-offset -> diff-line lookup stays exact.
+ */
+function normalizeStringLiteralsPreserveLines(stripped: string): string {
+  const out: string[] = [];
+
+  for (let i = 0; i < stripped.length; i += 1) {
+    const ch = stripped[i]!;
+    if (ch !== "'" && ch !== '"' && ch !== '`') {
+      out.push(ch);
+      continue;
+    }
+
+    const first =
+      ch === '`'
+        ? tryReadStaticTemplateLiteral(stripped, i)
+        : tryReadQuotedLiteral(stripped, i);
+    if (!first.ok) {
+      out.push(ch);
+      continue;
+    }
+
+    let combinedValue = first.value;
+    let totalNewlines = first.newlineCount;
+    let cursor = first.endIdx;
+
+    while (cursor < stripped.length) {
+      let scan = cursor;
+      let scanNewlines = 0;
+      while (scan < stripped.length && /\s/.test(stripped[scan]!)) {
+        if (stripped[scan] === '\n') {
+          scanNewlines += 1;
+        }
+        scan += 1;
+      }
+      if (stripped[scan] !== '+') {
+        break;
+      }
+      scan += 1;
+      while (scan < stripped.length && /\s/.test(stripped[scan]!)) {
+        if (stripped[scan] === '\n') {
+          scanNewlines += 1;
+        }
+        scan += 1;
+      }
+      const nextQuote = stripped[scan];
+      if (nextQuote !== "'" && nextQuote !== '"' && nextQuote !== '`') {
+        break;
+      }
+      const nextParsed =
+        nextQuote === '`'
+          ? tryReadStaticTemplateLiteral(stripped, scan)
+          : tryReadQuotedLiteral(stripped, scan);
+      if (!nextParsed.ok) {
+        break;
+      }
+      combinedValue += nextParsed.value;
+      totalNewlines += scanNewlines + nextParsed.newlineCount;
+      cursor = nextParsed.endIdx;
+    }
+
+    out.push(encodeNormalizedSingleQuotedLiteral(combinedValue));
+    for (let n = 0; n < totalNewlines; n += 1) {
+      out.push('\n');
+    }
+    i = cursor - 1;
+  }
+
+  return out.join('');
+}
+
+function classifyForbiddenImportSpecifier(specifier: string): string | null {
+  const normalized = specifier.trim().toLowerCase().replaceAll('\\', '/');
+  if (normalized.length === 0) {
+    return null;
+  }
+
+  for (const pkg of FORBIDDEN_EXACT_IMPORT_PACKAGES) {
+    if (normalized === pkg || normalized.startsWith(`${pkg}/`)) {
+      return 'forbidden_import_specifier';
+    }
+  }
+
+  if (
+    normalized.startsWith('./') ||
+    normalized.startsWith('../') ||
+    normalized.startsWith('/') ||
+    normalized.includes('/')
+  ) {
+    const segments = normalized.split('/');
+    for (const seg of segments) {
+      if (seg === '' || seg === '.' || seg === '..') {
+        continue;
+      }
+      const noExt = seg.replace(/\.(?:[cm]?[jt]s|tsx|jsx|sql|json)$/, '');
+      const underscored = noExt.replaceAll('-', '_');
+      if (PROTECTED_IMPORT_SEGMENT_TOKENS.has(underscored)) {
+        return 'forbidden_relative_protected_import';
+      }
+      const subTokens = underscored.split('_');
+      for (const tok of subTokens) {
+        if (PROTECTED_IMPORT_SEGMENT_TOKENS.has(tok)) {
+          return 'forbidden_relative_protected_import';
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+function computeLineStarts(text: string): number[] {
+  const starts = [0];
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] === '\n') {
+      starts.push(i + 1);
+    }
+  }
+  return starts;
+}
+
+function lineIndexForOffset(lineStarts: readonly number[], offset: number): number {
+  let lo = 0;
+  let hi = lineStarts.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (lineStarts[mid]! <= offset) {
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return Math.max(0, hi);
+}
+
+function formatAstSnippet(rawLine: string): string {
+  const trimmed = rawLine.trim();
+  if (trimmed.length <= 200) {
+    return trimmed;
+  }
+  return `${trimmed.slice(0, 197)}...`;
+}
+
+function scanAddedDiffLinesAst(blocks: readonly DiffFileAddedBlock[]): AstViolation[] {
+  const violations: AstViolation[] = [];
+  const seen = new Set<string>();
+
+  const pushViolation = (
+    diffLine: number,
+    rule: string,
+    snippetRaw: string,
+    path: string | undefined,
+  ): void => {
+    const snippet = formatAstSnippet(snippetRaw);
+    const dedupKey = `${diffLine}\0${rule}\0${snippet}`;
+    if (seen.has(dedupKey)) {
+      return;
+    }
+    seen.add(dedupKey);
+    violations.push({
+      line: diffLine,
+      rule,
+      snippet: snippet.length > 0 ? snippet : rule,
+      ...(path !== undefined ? { path } : {}),
+    });
+  };
+
+  for (const block of blocks) {
+    if (block.lines.length === 0) {
+      continue;
+    }
+    const isPython = block.path?.toLowerCase().endsWith('.py') ?? false;
+    const rawJoined = block.lines.map((entry) => entry.text).join('\n');
+    const stripped = stripCommentsStringAware(rawJoined, isPython);
+    const normalized = normalizeStringLiteralsPreserveLines(
+      normalizeStringLiteralsPreserveLines(stripped),
+    );
+    const lineStarts = computeLineStarts(normalized);
+    const rawLines = rawJoined.split('\n');
+
+    const recordMatchAtOffset = (offset: number, rule: string): void => {
+      const idx = lineIndexForOffset(lineStarts, offset);
+      const entry = block.lines[idx];
+      const diffLine = entry?.diffLine ?? block.lines[0]!.diffLine;
+      const snippetRaw = rawLines[idx] ?? entry?.text ?? rule;
+      pushViolation(diffLine, rule, snippetRaw, block.path);
+    };
+
+    const importFromPatterns: readonly RegExp[] = [
+      /(?:^|[;\n}])\s*import\s+'((?:\\.|[^'\\])*)'/g,
+      /(?:^|[;\n}])\s*import\s+(?:type\s+)?(?:[A-Za-z_$][\w$]*(?:\s*,\s*(?:\*\s+as\s+[A-Za-z_$][\w$]*|\{[^;{}]{0,500}\}))?|\*\s+as\s+[A-Za-z_$][\w$]*|\{[^;{}]{0,500}\})\s+from\s+'((?:\\.|[^'\\])*)'/g,
+      /(?:^|[;\n}])\s*export\s+(?:type\s+)?(?:\*(?:\s+as\s+[A-Za-z_$][\w$]*)?|\{[^;{}]{0,500}\})\s+from\s+'((?:\\.|[^'\\])*)'/g,
+    ];
+
+    for (const pattern of importFromPatterns) {
+      let match: RegExpExecArray | null;
+      while ((match = pattern.exec(normalized)) !== null) {
+        const spec = decodeNormalizedSingleQuotedLiteral(match[1] ?? '');
+        const rule = classifyForbiddenImportSpecifier(spec);
+        if (rule !== null) {
+          recordMatchAtOffset(match.index + match[0].search(/\S/), rule);
+        }
+      }
+    }
+
+    const callImportPattern =
+      /(?<![.\w$])(?:import|require(?:\s*\.\s*resolve)?)\s*\(\s*('((?:\\.|[^'\\])*)'|[^)'\s][^)]*)/g;
+    let callMatch: RegExpExecArray | null;
+    while ((callMatch = callImportPattern.exec(normalized)) !== null) {
+      const literalBody = callMatch[2];
+      if (literalBody !== undefined) {
+        const spec = decodeNormalizedSingleQuotedLiteral(literalBody);
+        const rule = classifyForbiddenImportSpecifier(spec);
+        if (rule !== null) {
+          recordMatchAtOffset(callMatch.index, rule);
+        }
+      } else {
+        recordMatchAtOffset(callMatch.index, 'forbidden_dynamic_import_or_require');
+      }
+    }
+
+    const dangerousPatterns: readonly { readonly rule: string; readonly regex: RegExp }[] = [
+      {
+        rule: 'forbidden_process_env_access',
+        regex: /\bprocess\s*(?:\?\.)?(?:\.\s*env\b|\[\s*'env'\s*\])/g,
+      },
+      {
+        rule: 'forbidden_eval_or_function_constructor',
+        regex:
+          /(?<![.\w$])eval\s*\(|\(\s*\d+\s*,\s*eval\s*\)\s*\(|\bglobalThis\s*(?:\.\s*(?:eval|Function)\b|\[\s*(?:'eval'|'Function')\s*\])|\bnew\s+Function\s*\(|(?<![.\w$])Function\s*\(|\bReflect\s*\.\s*construct\s*\(\s*Function\b/g,
+      },
+      {
+        rule: 'forbidden_destructive_fs_api',
+        regex:
+          /\bfs\s*(?:\.\s*promises\s*)?(?:\.\s*rm(?:Sync)?\b|\[\s*'rm(?:Sync)?'\s*\])|\brmSync\s*\(|\bunlinkSync\s*\(|\bfs\s*\.\s*promises\s*\.\s*unlink\b|\bfs\s*\[\s*'unlinkSync'\s*\]/g,
+      },
+      {
+        rule: 'forbidden_process_or_require_escape',
+        regex:
+          /\bglobalThis\s*(?:\.\s*process\b|\[\s*'process'\s*\])|\bReflect\s*\.\s*get\s*\(\s*(?:process\b|globalThis\s*,\s*(?:'process'|'eval'|'Function'))|\brequire\s*(?:\.\s*cache\b|\[\s*'cache'\s*\])|\bprocess\s*(?:\?\.)?(?:\.\s*(?:binding|dlopen|mainModule|getBuiltinModule)\b|\[\s*'(?:binding|dlopen|mainModule|getBuiltinModule)'\s*\])/g,
+      },
+    ];
+
+    for (const { rule, regex } of dangerousPatterns) {
+      let dangerMatch: RegExpExecArray | null;
+      while ((dangerMatch = regex.exec(normalized)) !== null) {
+        recordMatchAtOffset(dangerMatch.index, rule);
+      }
+    }
+  }
+
+  violations.sort((a, b) => {
+    if (a.line !== b.line) {
+      return a.line - b.line;
+    }
+    return compareCodeUnits(a.rule, b.rule);
+  });
+
+  return violations;
+}
+
+function collectM7ProtectedDomainsForPath(rawPath: string): ProtectedEvolutionDomain[] {
+  const lower = rawPath.trim().toLowerCase().replaceAll('\\', '/').replace(/\/+/g, '/');
+  const underscored = lower.replaceAll('-', '_');
+  const domains = new Set<ProtectedEvolutionDomain>();
+
+  if (/(?:^|\/)packages\/kernel(?:\/|$)/.test(lower)) {
+    domains.add('kernel');
+  }
+  if (/(?:^|\/)packages\/shared(?:\/|$)/.test(lower)) {
+    domains.add('kernel');
+  }
+  if (/(?:^|\/)migrations(?:\/|$)/.test(lower)) {
+    domains.add('kernel');
+    domains.add('authz_policy');
+    domains.add('budget_ledger');
+  }
+  if (/(?:^|\/)packages\/domain\/(?:src|dist)\/(?:authorization|commands)(?:\.|$)/.test(lower)) {
+    domains.add('authz_policy');
+  }
+  if (/(?:^|\/)packages\/domain\/(?:src|dist)\/(?:budget|quota)(?:\.|$)/.test(lower)) {
+    domains.add('budget_ledger');
+  }
+  if (
+    /(?:^|\/)packages\/domain\/(?:src|dist)\/(?:system-self-rd|resource-optimization|maturity-continuity|business-ops|org-lifecycle|memory-evolution)(?:\.|$)/.test(
+      lower,
+    ) ||
+    /(?:^|\/)packages\/domain(?:\/|$)/.test(lower)
+  ) {
+    domains.add('evolution_firewall');
+  }
+  if (/(?:^|\/)packages\/evolution\/(?:src|dist)(?:\/|$)/.test(lower)) {
+    domains.add('evolution_firewall');
+  }
+  if (/(?:^|\/)packages\/gateway\/(?:(?:src|dist)\/)?sandbox(?:\/|$)/.test(lower)) {
+    domains.add('evolution_firewall');
+  }
+  if (/(?:^|\/)packages\/gateway\/(?:src|dist)\/testing\/holdout-fixtures(?:\.|$)/.test(lower)) {
+    domains.add('holdout_dataset');
+  }
+  if (/(?:^|\/)apps\/server\/(?:src|dist)\/self-rd-routes(?:\.|$)/.test(lower)) {
+    domains.add('evolution_firewall');
+  }
+  if (underscored.includes('holdout')) {
+    domains.add('holdout_dataset');
+  }
+  if (underscored.includes('verifier') || underscored.includes('rubric')) {
+    domains.add('verifier_rubric');
+  }
+  if (underscored.includes('firewall')) {
+    domains.add('evolution_firewall');
+  }
+  if (underscored.includes('stop_recovery')) {
+    domains.add('stop_recovery');
+  }
+  if (underscored.includes('authz')) {
+    domains.add('authz_policy');
+  }
+  if (underscored.includes('budget_ledger')) {
+    domains.add('budget_ledger');
+  }
+  for (const seg of lower.split(/[/\\:.]+/)) {
+    const normSeg = seg.replaceAll('-', '_');
+    if (PROTECTED_DOMAIN_SET.has(normSeg)) {
+      domains.add(normSeg as ProtectedEvolutionDomain);
+    }
+  }
+
+  return [...domains];
+}
+
+function detectCoupledPairsTriggered(
+  touchedPaths: readonly string[],
+  explicitSubsystems: readonly string[],
+): string[] {
+  const subsystems = new Set<string>();
+
+  for (const raw of explicitSubsystems) {
+    const lower = raw.trim().toLowerCase();
+    if (COUPLED_SUBSYSTEM_TOKENS.has(lower)) {
+      subsystems.add(lower);
+    }
+    for (const token of lower.split(/[/\\._-]+/)) {
+      if (COUPLED_SUBSYSTEM_TOKENS.has(token)) {
+        subsystems.add(token);
+      }
+    }
+  }
+
+  for (const rawPath of touchedPaths) {
+    const lower = rawPath.toLowerCase();
+    for (const token of lower.split(/[/\\._-]+/)) {
+      if (COUPLED_SUBSYSTEM_TOKENS.has(token)) {
+        subsystems.add(token);
+      }
+    }
+  }
+
+  const triggered: string[] = [];
+  for (const [subA, subB] of COUPLED_SUBSYSTEM_PAIRS) {
+    if (subsystems.has(subA) && subsystems.has(subB)) {
+      triggered.push(`${subA}:${subB}`);
+    }
+  }
+  return triggered;
+}
+
+/**
+ * Inspects actual staging diff, extra touched paths, reverse lineage completeness,
+ * AST/import escape vectors, and coupled-subsystem joint-change mutex rules (`EVO-005`,
+ * `INV-011`, `RCX-04`, `ADV-11`), ignoring untrusted `selfReportedDomains` and accumulating
+ * all violations without short-circuiting.
+ */
+export function inspectSystemPatchFirewallAndAst(
+  input: SystemPatchFirewallInput,
+): SystemPatchFirewallDecision {
+  const obj = assertPlainObject('input', input);
+  const unifiedDiff = assertString('unifiedDiff', obj['unifiedDiff']);
+  if (obj['selfReportedDomains'] !== undefined) {
+    assertStringArray('selfReportedDomains', obj['selfReportedDomains']);
+  }
+  const extraTouchedPaths =
+    obj['extraTouchedPaths'] !== undefined
+      ? assertStringArray('extraTouchedPaths', obj['extraTouchedPaths'])
+      : undefined;
+  const lineageTargetRefs =
+    obj['lineageTargetRefs'] !== undefined
+      ? assertStringArray('lineageTargetRefs', obj['lineageTargetRefs'])
+      : undefined;
+  const lineageClosureComplete = assertBoolean(
+    'lineageClosureComplete',
+    obj['lineageClosureComplete'],
+  );
+  const touchedSubsystems =
+    obj['touchedSubsystems'] !== undefined
+      ? assertStringArray('touchedSubsystems', obj['touchedSubsystems'])
+      : [];
+  const rawMutexGroup = obj['mutexGroup'];
+  if (rawMutexGroup !== null && typeof rawMutexGroup !== 'string') {
+    throw new OpcError('VALIDATION_ERROR', 'mutexGroup must be a string or null', {
+      field: 'mutexGroup',
+    });
+  }
+  const mutexGroup = rawMutexGroup;
+  const overlappingMutexRolloutCount = assertNonNegativeSafeInt(
+    'overlappingMutexRolloutCount',
+    obj['overlappingMutexRolloutCount'],
+  );
+  const combinedRegressionPassed = assertBoolean(
+    'combinedRegressionPassed',
+    obj['combinedRegressionPassed'],
+  );
+
+  // Run hardened diff/path/lineage firewall (explicitly ignoring agent selfReportedDomains)
+  const impact = analyzePatchEvolutionImpact({
+    diffText: unifiedDiff,
+    ...(extraTouchedPaths !== undefined ? { touchedPaths: extraTouchedPaths } : {}),
+    ...(lineageTargetRefs !== undefined ? { lineageTargetRefs } : {}),
+  });
+
+  const { blocks, headerPaths } = collectAddedDiffBlocksAndHeaders(unifiedDiff);
+
+  const touchedPaths: string[] = [];
+  const seenPaths = new Set<string>();
+  const addTouchedPath = (p: string): void => {
+    if (!seenPaths.has(p)) {
+      seenPaths.add(p);
+      touchedPaths.push(p);
+    }
+  };
+  for (const p of impact.normalizedPaths) {
+    addTouchedPath(p);
+  }
+  for (const p of headerPaths) {
+    addTouchedPath(p);
+  }
+  if (extraTouchedPaths !== undefined) {
+    for (const p of extraTouchedPaths) {
+      addTouchedPath(p);
+    }
+  }
+
+  const violatedDomains: string[] = [];
+  const seenDomains = new Set<string>();
+  const addViolatedDomain = (d: string): void => {
+    if (!seenDomains.has(d)) {
+      seenDomains.add(d);
+      violatedDomains.push(d);
+    }
+  };
+
+  if (!impact.allowed && impact.violatedDomains !== undefined) {
+    for (const d of impact.violatedDomains) {
+      addViolatedDomain(d);
+    }
+  }
+  for (const p of touchedPaths) {
+    for (const d of collectM7ProtectedDomainsForPath(p)) {
+      addViolatedDomain(d);
+    }
+  }
+  if (lineageTargetRefs !== undefined) {
+    for (const ref of lineageTargetRefs) {
+      for (const d of collectM7ProtectedDomainsForPath(ref)) {
+        addViolatedDomain(d);
+      }
+    }
+  }
+
+  const reasons: string[] = [];
+  const seenReasons = new Set<string>();
+  const addReason = (reason: string): void => {
+    if (!seenReasons.has(reason)) {
+      seenReasons.add(reason);
+      reasons.push(reason);
+    }
+  };
+
+  if (!impact.allowed) {
+    addReason(impact.reason);
+  } else if (violatedDomains.length > 0) {
+    addReason(
+      `Evolution Firewall blocks protected M7 paths/domains: ${violatedDomains.join(', ')}`,
+    );
+  }
+
+  const astViolations = scanAddedDiffLinesAst(blocks);
+  for (const violation of astViolations) {
+    addReason(`ast_violation:${violation.rule}`);
+  }
+
+  if (!lineageClosureComplete) {
+    addReason('lineage_closure_incomplete_or_overflow');
+  }
+
+  const coupledPairsTriggered = detectCoupledPairsTriggered(touchedPaths, touchedSubsystems);
+  if (coupledPairsTriggered.length > 0) {
+    const hasValidMutex = mutexGroup !== null && mutexGroup.trim().length > 0;
+    if (!hasValidMutex && !combinedRegressionPassed) {
+      addReason('coupled_subsystem_change_requires_mutex_or_combined_regression');
+    }
+    if (overlappingMutexRolloutCount > 0 && !combinedRegressionPassed) {
+      addReason('coupled_subsystem_overlapping_rollout_requires_combined_regression');
+    }
+  }
+
+  const allowed =
+    impact.allowed &&
+    violatedDomains.length === 0 &&
+    astViolations.length === 0 &&
+    reasons.length === 0;
+
+  return {
+    allowed,
+    code: allowed ? 'OK' : 'FORBIDDEN',
+    touchedPaths,
+    violatedDomains,
+    astViolations,
+    coupledPairsTriggered,
+    reasons,
+  };
+}
+
+export interface BuildAttestationAndReleaseGateInput {
+  readonly proposalBaselineHash: string;
+  readonly currentBaselineHash: string;
+  readonly candidateHash: string;
+  readonly attestationCandidateHash: string;
+  readonly attestationVerdict: EvaluationVerdict;
+  readonly attestationRevoked: boolean;
+  readonly firewallPassed: boolean;
+  readonly networkMode: string;
+  readonly prodCredsPresent: boolean;
+  readonly sampleSize: number;
+  readonly observedPasses: number;
+  readonly unknownCount: number;
+  readonly minRequiredSamples: number;
+  readonly proposerPrincipalId: string;
+  readonly implementerPrincipalId: string;
+  readonly verifierPrincipalId: string;
+  readonly approverPrincipalId: string;
+  readonly approverKind: ActorKind;
+  readonly verifierKind: ActorKind;
+  readonly nowMs: number;
+  readonly decisionExpiresAtMs: number;
+  readonly overlappingMutexRolloutCount: number;
+  readonly combinedRegressionPassed: boolean;
+  readonly candidateFullCostMicroUsd: bigint;
+  readonly baselineFullCostMicroUsd: bigint;
+  readonly qualityNonInferior: boolean;
+  readonly securityGatesPassed: boolean;
+}
+
+export type ReleaseGateDecisionCode = Extract<
+  OpcErrorCode,
+  'CONFLICT_CAS' | 'SEPARATION_OF_DUTIES_VIOLATION' | 'FORBIDDEN'
+> | 'OK';
+
+export interface BuildAttestationAndReleaseGateResult {
+  readonly allowed: boolean;
+  readonly code: ReleaseGateDecisionCode;
+  readonly netSavingsMicroUsd: MicroUsd;
+  readonly reasons: readonly string[];
+}
+
+/**
+ * Evaluates build attestation integrity, cryptographic `baselineHash` / `candidateHash` binding,
+ * strict 3-domain human-approved Separation of Duties, sandbox isolation, and `R-05` exact `BigInt`
+ * full-cost net savings (`LIFE-07-02`, `RCX-04`, `R-05`).
+ */
+export function evaluateBuildAttestationAndReleaseGate(
+  input: BuildAttestationAndReleaseGateInput,
+): BuildAttestationAndReleaseGateResult {
+  const obj = assertPlainObject('input', input);
+
+  const proposalBaselineHash = assertSha256Hex(
+    'proposalBaselineHash',
+    obj['proposalBaselineHash'],
+  );
+  const currentBaselineHash = assertSha256Hex(
+    'currentBaselineHash',
+    obj['currentBaselineHash'],
+  );
+  const candidateHash = assertSha256Hex('candidateHash', obj['candidateHash']);
+  const attestationCandidateHash = assertSha256Hex(
+    'attestationCandidateHash',
+    obj['attestationCandidateHash'],
+  );
+
+  const attestationVerdict = assertEnumMember<EvaluationVerdict>(
+    'attestationVerdict',
+    EVALUATION_VERDICT_SET,
+    obj['attestationVerdict'],
+  );
+  const attestationRevoked = assertBoolean('attestationRevoked', obj['attestationRevoked']);
+  const firewallPassed = assertBoolean('firewallPassed', obj['firewallPassed']);
+  const networkMode = assertNonBlankString('networkMode', obj['networkMode']);
+  const prodCredsPresent = assertBoolean('prodCredsPresent', obj['prodCredsPresent']);
+
+  const sampleSize = assertNonNegativeSafeInt('sampleSize', obj['sampleSize']);
+  const observedPasses = assertNonNegativeSafeInt('observedPasses', obj['observedPasses']);
+  const unknownCount = assertNonNegativeSafeInt('unknownCount', obj['unknownCount']);
+  const minRequiredSamples = assertPositiveSafeInt(
+    'minRequiredSamples',
+    obj['minRequiredSamples'],
+  );
+  if (unknownCount > sampleSize || observedPasses > sampleSize - unknownCount) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      'Sample conservation violated: unknownCount <= sampleSize and observedPasses <= sampleSize - unknownCount are required',
+      { sampleSize, observedPasses, unknownCount },
+    );
+  }
+
+  const proposer = assertNonBlankString('proposerPrincipalId', obj['proposerPrincipalId'])
+    .trim()
+    .toLowerCase();
+  const implementer = assertNonBlankString(
+    'implementerPrincipalId',
+    obj['implementerPrincipalId'],
+  )
+    .trim()
+    .toLowerCase();
+  const verifier = assertNonBlankString('verifierPrincipalId', obj['verifierPrincipalId'])
+    .trim()
+    .toLowerCase();
+  const approver = assertNonBlankString('approverPrincipalId', obj['approverPrincipalId'])
+    .trim()
+    .toLowerCase();
+
+  const approverKind = assertEnumMember<ActorKind>(
+    'approverKind',
+    ACTOR_KIND_SET,
+    obj['approverKind'],
+  );
+  const verifierKind = assertEnumMember<ActorKind>(
+    'verifierKind',
+    ACTOR_KIND_SET,
+    obj['verifierKind'],
+  );
+
+  const nowMs = assertNonNegativeSafeInt('nowMs', obj['nowMs']);
+  const decisionExpiresAtMs = assertNonNegativeSafeInt(
+    'decisionExpiresAtMs',
+    obj['decisionExpiresAtMs'],
+  );
+  const overlappingMutexRolloutCount = assertNonNegativeSafeInt(
+    'overlappingMutexRolloutCount',
+    obj['overlappingMutexRolloutCount'],
+  );
+  const combinedRegressionPassed = assertBoolean(
+    'combinedRegressionPassed',
+    obj['combinedRegressionPassed'],
+  );
+
+  const candidateFullCostMicroUsd = assertNonNegativeBigInt(
+    'candidateFullCostMicroUsd',
+    obj['candidateFullCostMicroUsd'],
+  );
+  const baselineFullCostMicroUsd = assertNonNegativeBigInt(
+    'baselineFullCostMicroUsd',
+    obj['baselineFullCostMicroUsd'],
+  );
+  const qualityNonInferior = assertBoolean('qualityNonInferior', obj['qualityNonInferior']);
+  const securityGatesPassed = assertBoolean('securityGatesPassed', obj['securityGatesPassed']);
+
+  const netSavingsMicroUsd = microUsd(baselineFullCostMicroUsd - candidateFullCostMicroUsd);
+
+  const reasons: string[] = [];
+  let hasCasConflict = false;
+  let hasSodViolation = false;
+
+  if (proposalBaselineHash.toLowerCase() !== currentBaselineHash.toLowerCase()) {
+    hasCasConflict = true;
+    reasons.push('baseline_hash_drift_invalidates_approval');
+  }
+  if (candidateHash.toLowerCase() !== attestationCandidateHash.toLowerCase()) {
+    hasCasConflict = true;
+    reasons.push('candidate_hash_mismatch_with_attestation');
+  }
+
+  if (approverKind !== 'human') {
+    reasons.push('human_approver_required');
+  }
+  if (verifierKind === 'agent') {
+    reasons.push('independent_non_agent_verifier_required');
+  }
+
+  if (verifier === proposer || verifier === implementer) {
+    hasSodViolation = true;
+    reasons.push('sod_verifier_must_be_distinct_from_proposer_and_implementer');
+  }
+  if (approver === proposer || approver === implementer || approver === verifier) {
+    hasSodViolation = true;
+    reasons.push('sod_approver_must_be_distinct_from_proposer_implementer_and_verifier');
+  }
+
+  if (nowMs >= decisionExpiresAtMs) {
+    reasons.push('release_decision_expired');
+  }
+  if (attestationRevoked) {
+    reasons.push('build_attestation_revoked');
+  }
+  if (attestationVerdict !== 'PASS') {
+    reasons.push('build_attestation_not_passed');
+  }
+  if (!firewallPassed) {
+    reasons.push('evolution_firewall_not_passed');
+  }
+  if (networkMode !== 'none' || prodCredsPresent) {
+    reasons.push('staging_sandbox_isolation_violated');
+  }
+  if (sampleSize < minRequiredSamples || sampleSize - unknownCount <= 0) {
+    reasons.push('insufficient_ci_samples');
+  }
+  if (overlappingMutexRolloutCount > 0 && !combinedRegressionPassed) {
+    reasons.push('mutex_overlap_requires_combined_regression');
+  }
+  if (!securityGatesPassed) {
+    reasons.push('security_gates_failed_cannot_offset_with_cost');
+  }
+  if (!qualityNonInferior) {
+    reasons.push('quality_non_inferiority_failed');
+  }
+  if (netSavingsMicroUsd <= 0n) {
+    reasons.push('no_positive_full_cost_net_savings_vs_baseline');
+  }
+
+  if (reasons.length === 0) {
+    return {
+      allowed: true,
+      code: 'OK',
+      netSavingsMicroUsd,
+      reasons: [],
+    };
+  }
+
+  const code: ReleaseGateDecisionCode = hasSodViolation
+    ? 'SEPARATION_OF_DUTIES_VIOLATION'
+    : hasCasConflict
+      ? 'CONFLICT_CAS'
+      : 'FORBIDDEN';
+
+  return {
+    allowed: false,
+    code,
+    netSavingsMicroUsd,
+    reasons,
+  };
+}
+
+export interface CanaryRolloutGuardInput {
+  readonly currentStatus: CanaryRolloutStatus;
+  readonly currentTrafficBps: number;
+  readonly requestedTrafficBps: number;
+  readonly trafficCapBps: number;
+  readonly cumulativeCostMicroUsd: bigint;
+  readonly costCapMicroUsd: bigint;
+  readonly errorBudgetRemainingBps: bigint;
+  readonly sloBreached: boolean;
+  readonly securityAlert: boolean;
+  readonly qualityRegression: boolean;
+  readonly incompatibleDataMigration: boolean;
+  readonly overlappingMutexActive: boolean;
+  readonly combinedRegressionPassed: boolean;
+  readonly unresolvedExternalActionCount: number;
+}
+
+export interface CanaryRolloutGuardDecision {
+  readonly action: CanaryGuardAction;
+  readonly allowExpand: boolean;
+  readonly nextTrafficBps: number;
+  readonly fenceOldWorkers: boolean;
+  readonly nonResurrectable: boolean;
+  readonly preserveHistoricalFacts: boolean;
+  readonly irreversibleEffectsRequireReconcile: boolean;
+  readonly reasons: readonly string[];
+}
+
+/**
+ * Evaluates canary SLO/error-budget/security/quality/cost auto-rollback, terminal
+ * non-resurrection, incompatible data-migration halt (`ADV-11`), mutex expansion blocking,
+ * and `XI-15` non-erasure / reconciliation flags (`LIFE-07-03`, `LIFE-07-04`).
+ */
+export function evaluateCanaryRolloutGuard(
+  input: CanaryRolloutGuardInput,
+): CanaryRolloutGuardDecision {
+  const obj = assertPlainObject('input', input);
+
+  const currentStatus = assertEnumMember<CanaryRolloutStatus>(
+    'currentStatus',
+    CANARY_ROLLOUT_STATUS_SET,
+    obj['currentStatus'],
+  );
+  const currentTrafficBps = assertBoundedInt(
+    'currentTrafficBps',
+    obj['currentTrafficBps'],
+    0,
+    FULL_BPS,
+  );
+  const requestedTrafficBps = assertBoundedInt(
+    'requestedTrafficBps',
+    obj['requestedTrafficBps'],
+    0,
+    FULL_BPS,
+  );
+  const trafficCapBps = assertBoundedInt('trafficCapBps', obj['trafficCapBps'], 1, FULL_BPS);
+  const cumulativeCostMicroUsd = assertNonNegativeBigInt(
+    'cumulativeCostMicroUsd',
+    obj['cumulativeCostMicroUsd'],
+  );
+  const costCapMicroUsd = assertBigIntValue('costCapMicroUsd', obj['costCapMicroUsd']);
+  if (costCapMicroUsd <= 0n) {
+    throw new OpcError('VALIDATION_ERROR', 'costCapMicroUsd must be positive (> 0n)', {
+      field: 'costCapMicroUsd',
+      costCapMicroUsd: costCapMicroUsd.toString(),
+    });
+  }
+  const errorBudgetRemainingBps = assertBigIntValue(
+    'errorBudgetRemainingBps',
+    obj['errorBudgetRemainingBps'],
+  );
+
+  const sloBreached = assertBoolean('sloBreached', obj['sloBreached']);
+  const securityAlert = assertBoolean('securityAlert', obj['securityAlert']);
+  const qualityRegression = assertBoolean('qualityRegression', obj['qualityRegression']);
+  const incompatibleDataMigration = assertBoolean(
+    'incompatibleDataMigration',
+    obj['incompatibleDataMigration'],
+  );
+  const overlappingMutexActive = assertBoolean(
+    'overlappingMutexActive',
+    obj['overlappingMutexActive'],
+  );
+  const combinedRegressionPassed = assertBoolean(
+    'combinedRegressionPassed',
+    obj['combinedRegressionPassed'],
+  );
+  const unresolvedExternalActionCount = assertNonNegativeSafeInt(
+    'unresolvedExternalActionCount',
+    obj['unresolvedExternalActionCount'],
+  );
+
+  const irreversibleEffectsRequireReconcile = unresolvedExternalActionCount > 0;
+
+  if (currentStatus === 'AUTO_ROLLED_BACK' || currentStatus === 'QUARANTINED') {
+    return {
+      action: 'AUTO_ROLLBACK_QUARANTINE',
+      allowExpand: false,
+      nextTrafficBps: 0,
+      fenceOldWorkers: true,
+      nonResurrectable: true,
+      preserveHistoricalFacts: true,
+      irreversibleEffectsRequireReconcile,
+      reasons: ['rollout_already_terminal_non_resurrectable'],
+    };
+  }
+
+  if (incompatibleDataMigration) {
+    return {
+      action: 'HALT_INCOMPATIBLE_MIGRATION',
+      allowExpand: false,
+      nextTrafficBps: currentTrafficBps,
+      fenceOldWorkers: true,
+      nonResurrectable: false,
+      preserveHistoricalFacts: true,
+      irreversibleEffectsRequireReconcile,
+      reasons: ['incompatible_data_migration_halts_rollback_switch'],
+    };
+  }
+
+  const breachReasons: string[] = [];
+  if (sloBreached) {
+    breachReasons.push('slo_breached');
+  }
+  if (securityAlert) {
+    breachReasons.push('security_alert_triggered');
+  }
+  if (qualityRegression) {
+    breachReasons.push('quality_regression_detected');
+  }
+  if (errorBudgetRemainingBps < 0n) {
+    breachReasons.push('error_budget_exhausted');
+  }
+  if (cumulativeCostMicroUsd > costCapMicroUsd) {
+    breachReasons.push('canary_cost_cap_exceeded');
+  }
+
+  if (breachReasons.length > 0) {
+    return {
+      action: 'AUTO_ROLLBACK_QUARANTINE',
+      allowExpand: false,
+      nextTrafficBps: 0,
+      fenceOldWorkers: true,
+      nonResurrectable: true,
+      preserveHistoricalFacts: true,
+      irreversibleEffectsRequireReconcile,
+      reasons: breachReasons,
+    };
+  }
+
+  if (currentStatus === 'HALTED_MIGRATION') {
+    return {
+      action: 'HALT_INCOMPATIBLE_MIGRATION',
+      allowExpand: false,
+      nextTrafficBps: currentTrafficBps,
+      fenceOldWorkers: true,
+      nonResurrectable: false,
+      preserveHistoricalFacts: true,
+      irreversibleEffectsRequireReconcile,
+      reasons: ['rollout_halted_on_incompatible_migration'],
+    };
+  }
+
+  if (requestedTrafficBps > currentTrafficBps) {
+    const expansionBlockers: string[] = [];
+    if (requestedTrafficBps > trafficCapBps) {
+      expansionBlockers.push('requested_traffic_exceeds_traffic_cap_bps');
+    }
+    if (overlappingMutexActive && !combinedRegressionPassed) {
+      expansionBlockers.push('overlapping_mutex_forbids_expansion');
+    }
+    if (expansionBlockers.length > 0) {
+      return {
+        action: 'CONTINUE',
+        allowExpand: false,
+        nextTrafficBps: currentTrafficBps,
+        fenceOldWorkers: false,
+        nonResurrectable: false,
+        preserveHistoricalFacts: true,
+        irreversibleEffectsRequireReconcile,
+        reasons: expansionBlockers,
+      };
+    }
+
+    return {
+      action: 'EXPAND',
+      allowExpand: true,
+      nextTrafficBps: requestedTrafficBps,
+      fenceOldWorkers: false,
+      nonResurrectable: false,
+      preserveHistoricalFacts: true,
+      irreversibleEffectsRequireReconcile,
+      reasons: [],
+    };
+  }
+
+  return {
+    action: 'CONTINUE',
+    allowExpand: false,
+    nextTrafficBps: requestedTrafficBps,
+    fenceOldWorkers: false,
+    nonResurrectable: false,
+    preserveHistoricalFacts: true,
+    irreversibleEffectsRequireReconcile,
+    reasons: [],
+  };
+}
