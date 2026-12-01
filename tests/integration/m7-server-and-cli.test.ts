@@ -486,6 +486,100 @@ describe('M7 Task 6: Control Plane M7 Self-R&D API, opc CLI & Founder Console v1
         const indAgentTokenA = independentAgentA.result.apiToken!;
 
         // 4. Cross-tenant isolation (404 NOT_FOUND_OR_FORBIDDEN) even with forged x-company-id/x-principal-id headers!
+        // Plus M7 review hardening: invalid sandbox task bounds/paths and case-insensitive reserved inputFiles
+        // must fail cleanly with 400 VALIDATION_ERROR WITHOUT transitioning the DRAFT proposal to REJECTED.
+        const preBuildBadCases: Array<{ readonly label: string; readonly body: unknown }> = [
+          {
+            label: 'memoryMb > 16384',
+            body: {
+              clientRequestKey: 'ck-bad-mem',
+              stagingTask: { memoryMb: 32_768 },
+              idempotencyKey: 'm7-bad-mem',
+            },
+          },
+          {
+            label: 'cpus > 64',
+            body: {
+              clientRequestKey: 'ck-bad-cpus',
+              stagingTask: { cpus: 128 },
+              idempotencyKey: 'm7-bad-cpus',
+            },
+          },
+          {
+            label: 'pidsLimit > 4096',
+            body: {
+              clientRequestKey: 'ck-bad-pids',
+              stagingTask: { pidsLimit: 4_097 },
+              idempotencyKey: 'm7-bad-pids',
+            },
+          },
+          {
+            label: 'image starting with dash',
+            body: {
+              clientRequestKey: 'ck-bad-img',
+              stagingTask: { image: '--bad' },
+              idempotencyKey: 'm7-bad-img',
+            },
+          },
+          {
+            label: 'outputFilePaths parent traversal',
+            body: {
+              clientRequestKey: 'ck-bad-outpath',
+              stagingTask: { outputFilePaths: ['../escape'] },
+              idempotencyKey: 'm7-bad-outpath',
+            },
+          },
+          {
+            label: 'sourceOutputPath Windows DOS reserved name',
+            body: {
+              clientRequestKey: 'ck-bad-dos',
+              stagingTask: { sourceOutputPath: 'CON.ts' },
+              idempotencyKey: 'm7-bad-dos',
+            },
+          },
+          {
+            label: 'case-insensitive Task.json overwrite',
+            body: {
+              clientRequestKey: 'ck-bad-task-json',
+              stagingTask: { inputFiles: { 'Task.json': '{}' } },
+              idempotencyKey: 'm7-bad-task-json',
+            },
+          },
+          {
+            label: 'normalized ./Task.json overwrite',
+            body: {
+              clientRequestKey: 'ck-bad-dot-task-json',
+              stagingTask: { inputFiles: { './Task.json': '{}' } },
+              idempotencyKey: 'm7-bad-dot-task-json',
+            },
+          },
+        ];
+        for (const badCase of preBuildBadCases) {
+          const badRes = await httpJson(
+            `${baseUrl}/api/self-rd/proposals/${seededA.proposalId}/build`,
+            {
+              method: 'POST',
+              token: implTokenA,
+              body: badCase.body,
+            },
+          );
+          expect(badRes.status, badCase.label).toBe(400);
+          expect((badRes.json['error'] as { code: string }).code, badCase.label).toBe(
+            'VALIDATION_ERROR',
+          );
+        }
+
+        const propsBeforeCleanBuild = await httpJson<{
+          proposals: Array<{ proposalId: string; status: string; rdRuntimeState: string }>;
+        }>(`${baseUrl}/api/self-rd/proposals?findingId=${seededA.findingId}`, {
+          method: 'GET',
+          token: founderTokenA,
+        });
+        expect(propsBeforeCleanBuild.status).toBe(200);
+        expect(
+          propsBeforeCleanBuild.json.proposals.find((p) => p.proposalId === seededA.proposalId),
+        ).toMatchObject({ status: 'DRAFT', rdRuntimeState: 'NOT_STARTED' });
+
         const forgedHeaders = {
           'x-company-id': companyB.companyId,
           'x-principal-id': companyB.founderPrincipalId,
@@ -615,6 +709,39 @@ describe('M7 Task 6: Control Plane M7 Self-R&D API, opc CLI & Founder Console v1
         expect((proposerVerify.json['error'] as { code: string }).code).toBe(
           'SEPARATION_OF_DUTIES_VIOLATION',
         );
+
+        // 5b. Case-insensitive reserved CI filenames & invalid CI sandbox specs return 400 VALIDATION_ERROR without bricking proposal
+        const badVerifyCases: Array<{ readonly label: string; readonly ciVerification: unknown }> = [
+          { label: 'Patch.diff', ciVerification: { inputFiles: { 'Patch.diff': 'fake' } } },
+          { label: './Patch.diff', ciVerification: { inputFiles: { './Patch.diff': 'fake' } } },
+          { label: 'Ci_spec.json', ciVerification: { inputFiles: { 'Ci_spec.json': '{}' } } },
+          { label: 'Source.txt', ciVerification: { inputFiles: { 'Source.txt': 'fake' } } },
+          { label: 'ci image --bad', ciVerification: { image: '--bad' } },
+          { label: 'ci ../escape', ciVerification: { outputFilePaths: ['../escape'] } },
+        ];
+        for (const badVer of badVerifyCases) {
+          const badVerRes = await httpJson(
+            `${baseUrl}/api/self-rd/proposals/${seededA.proposalId}/verify`,
+            {
+              method: 'POST',
+              token: verTokenA,
+              body: {
+                unifiedDiff: rcpt.unifiedDiff,
+                sourceDigest: rcpt.sourceDigest,
+                dependenciesLockDigest: rcpt.dependenciesLockDigest,
+                sandboxImageDigest: rcpt.sandboxImageDigest,
+                rdCostMicroUsd: rcpt.rdCostMicroUsd,
+                ciCostMicroUsd: '5000',
+                ciVerification: badVer.ciVerification,
+                idempotencyKey: `m7-bad-ver-${badVer.label}`,
+              },
+            },
+          );
+          expect(badVerRes.status, badVer.label).toBe(400);
+          expect((badVerRes.json['error'] as { code: string }).code, badVer.label).toBe(
+            'VALIDATION_ERROR',
+          );
+        }
 
         // Clean service verify succeeds
         const svcVerify = await httpJson<{ attestation: { attestationId: string } }>(

@@ -80,6 +80,9 @@ const FORBIDDEN_CI_INPUT_KEYS = new Set([
   '__proto__',
 ]);
 const ALLOWED_RD_EXECUTABLES = new Set<string>(['python3', 'python', 'node', 'sh']);
+const SANDBOX_IMAGE_REF_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._/:@-]{0,255}$/;
+const SANDBOX_FORBIDDEN_SEGMENTS = new Set(['.', '..', '__proto__', 'constructor', 'prototype']);
+const WINDOWS_RESERVED_DEVICE_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 
 const M7_UNSIGNED_MICRO_USD_SCHEMA = MICRO_USD_INPUT_SCHEMA.refine(
   (value) => value <= MAX_SIGNED_INT64,
@@ -118,6 +121,53 @@ const SAFE_STRING_RECORD_SCHEMA = z.record(z.string()).superRefine((obj, ctx) =>
   }
 });
 
+function getSandboxRelativePathIssue(relPath: string): string | null {
+  if (relPath.length === 0) {
+    return 'Empty sandbox path is not allowed';
+  }
+  if (relPath.includes('\0')) {
+    return 'Null byte in sandbox path is not allowed';
+  }
+  if (relPath.includes('\\')) {
+    return 'Backslashes are not allowed in sandbox path';
+  }
+  if (relPath.includes(':')) {
+    return 'Colons are not allowed in sandbox path';
+  }
+  if (relPath.startsWith('/')) {
+    return 'Absolute paths are not allowed in sandbox path';
+  }
+  const segments = relPath.split('/');
+  for (const segment of segments) {
+    if (segment.length === 0 || SANDBOX_FORBIDDEN_SEGMENTS.has(segment)) {
+      return `Unsafe path segment '${segment}' in sandbox path`;
+    }
+    if (/[. ]$/.test(segment)) {
+      return `Trailing dot or space in segment '${segment}' is not allowed`;
+    }
+    const dotIndex = segment.indexOf('.');
+    const baseName = dotIndex === -1 ? segment : segment.slice(0, dotIndex);
+    if (WINDOWS_RESERVED_DEVICE_NAMES.test(baseName)) {
+      return `Reserved DOS device name '${segment}' is not allowed`;
+    }
+  }
+  return null;
+}
+
+const SAFE_SANDBOX_RELATIVE_PATH_SCHEMA = z
+  .string()
+  .min(1)
+  .max(256)
+  .superRefine((relPath, ctx) => {
+    const issue = getSandboxRelativePathIssue(relPath);
+    if (issue !== null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: issue,
+      });
+    }
+  });
+
 function buildSafeInputFilesSchema(reservedKeys: ReadonlySet<string>) {
   return z.record(z.string()).superRefine((files, ctx) => {
     const keys = Object.getOwnPropertyNames(files);
@@ -130,7 +180,8 @@ function buildSafeInputFilesSchema(reservedKeys: ReadonlySet<string>) {
     }
     let totalBytes = 0;
     for (const key of keys) {
-      if (reservedKeys.has(key)) {
+      const normalized = key.replaceAll('\\', '/').replace(/^\.\//, '').toLowerCase();
+      if (reservedKeys.has(normalized)) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           message: `inputFiles contains reserved key '${key}'`,
@@ -141,6 +192,14 @@ function buildSafeInputFilesSchema(reservedKeys: ReadonlySet<string>) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           message: 'inputFiles key must be between 1 and 256 characters',
+        });
+        return;
+      }
+      const pathIssue = getSandboxRelativePathIssue(key);
+      if (pathIssue !== null) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `inputFiles key '${key}' is invalid: ${pathIssue}`,
         });
         return;
       }
@@ -252,18 +311,23 @@ const STAGING_TASK_SPEC_SCHEMA = z
     taskId: z.string().trim().min(1).optional(),
     workspacePath: z.string().trim().min(1).optional(),
     prompt: z.string().optional(),
-    image: z.string().trim().min(1).optional(),
+    image: z
+      .string()
+      .trim()
+      .min(1)
+      .regex(SANDBOX_IMAGE_REF_REGEX, 'Invalid sandbox image reference')
+      .optional(),
     command: SAFE_COMMAND_ARRAY_SCHEMA.optional(),
     inputFiles: RD_INPUT_FILES_SCHEMA.optional(),
-    outputFilePaths: z.array(z.string().trim().min(1)).max(32).optional(),
+    outputFilePaths: z.array(SAFE_SANDBOX_RELATIVE_PATH_SCHEMA).max(32).optional(),
     env: SAFE_STRING_RECORD_SCHEMA.optional(),
     metadata: SAFE_STRING_RECORD_SCHEMA.optional(),
     timeoutMs: z.number().int().positive().max(300_000).optional(),
-    memoryMb: z.number().int().positive().optional(),
-    cpus: z.number().positive().optional(),
-    pidsLimit: z.number().int().positive().optional(),
-    sourceOutputPath: z.string().trim().min(1).optional(),
-    dependenciesLockPath: z.string().trim().min(1).optional(),
+    memoryMb: z.number().int().min(16).max(16_384).optional(),
+    cpus: z.number().finite().positive().max(64).optional(),
+    pidsLimit: z.number().int().min(1).max(4_096).optional(),
+    sourceOutputPath: SAFE_SANDBOX_RELATIVE_PATH_SCHEMA.optional(),
+    dependenciesLockPath: SAFE_SANDBOX_RELATIVE_PATH_SCHEMA.optional(),
   })
   .strict();
 
@@ -283,10 +347,15 @@ const EXECUTE_STAGING_BUILD_BODY_SCHEMA = z
 
 const CI_VERIFICATION_TASK_SPEC_SCHEMA = z
   .object({
-    image: z.string().trim().min(1).optional(),
+    image: z
+      .string()
+      .trim()
+      .min(1)
+      .regex(SANDBOX_IMAGE_REF_REGEX, 'Invalid sandbox image reference')
+      .optional(),
     command: SAFE_COMMAND_ARRAY_SCHEMA.optional(),
     inputFiles: CI_INPUT_FILES_SCHEMA.optional(),
-    outputFilePaths: z.array(z.string().trim().min(1)).max(32).optional(),
+    outputFilePaths: z.array(SAFE_SANDBOX_RELATIVE_PATH_SCHEMA).max(32).optional(),
     env: SAFE_STRING_RECORD_SCHEMA.optional(),
     timeoutMs: z.number().int().positive().max(300_000).optional(),
     sourceContent: z.string().optional(),

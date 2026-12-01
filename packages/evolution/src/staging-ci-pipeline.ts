@@ -1306,6 +1306,33 @@ function buildSafeCiRunId(proposalId: string): string {
   return `ci_${proposalId.replace(/-/g, '').slice(0, 16)}_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
 }
 
+const RESERVED_STAGING_INPUT_FILES: ReadonlySet<string> = new Set(['task.json']);
+const RESERVED_CI_INPUT_FILES: ReadonlySet<string> = new Set([
+  'patch.diff',
+  'ci_spec.json',
+  'source.txt',
+]);
+
+function assertNoReservedSandboxInputFiles(
+  inputFiles: Readonly<Record<string, string | Uint8Array>> | undefined,
+  reservedLowerKeys: ReadonlySet<string>,
+  label: string,
+): void {
+  if (inputFiles === undefined) {
+    return;
+  }
+  for (const rawKey of Object.getOwnPropertyNames(inputFiles)) {
+    const normalized = rawKey.replaceAll('\\', '/').replace(/^\.\//, '').toLowerCase();
+    if (reservedLowerKeys.has(normalized) || PROTOTYPE_KEY_SET.has(normalized)) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `${label} cannot override reserved sandbox input "${rawKey}"`,
+        { key: rawKey },
+      );
+    }
+  }
+}
+
 function assertNetworkModeNoneOnTask(task: unknown): void {
   if (
     typeof task === 'object' &&
@@ -1376,6 +1403,12 @@ export function createDockerStagingPatchRunner(
       const image = req.task.image?.trim() || defaultImage;
       const timeoutMs = req.task.timeoutMs ?? defaultTimeoutMs;
 
+      assertNoReservedSandboxInputFiles(
+        req.task.inputFiles,
+        RESERVED_STAGING_INPUT_FILES,
+        'stagingTask.inputFiles',
+      );
+
       const inputFiles: Record<string, string | Uint8Array> = {
         ...(req.task.inputFiles ?? {}),
       };
@@ -1389,23 +1422,21 @@ export function createDockerStagingPatchRunner(
         command = ['python3', '/input/build.py'];
       }
 
-      if (inputFiles['task.json'] === undefined) {
-        inputFiles['task.json'] = JSON.stringify(
-          {
-            taskId,
-            clientRequestKey: req.clientRequestKey,
-            proposalId: req.proposalId,
-            scopeRef: req.scopeRef,
-            baseRelease: req.baseRelease,
-            baselineHash: req.baselineHash,
-            workspacePath,
-            prompt,
-            metadata: safeMetadata,
-          },
-          null,
-          2,
-        );
-      }
+      inputFiles['task.json'] = JSON.stringify(
+        {
+          taskId,
+          clientRequestKey: req.clientRequestKey,
+          proposalId: req.proposalId,
+          scopeRef: req.scopeRef,
+          baseRelease: req.baseRelease,
+          baselineHash: req.baselineHash,
+          workspacePath,
+          prompt,
+          metadata: safeMetadata,
+        },
+        null,
+        2,
+      );
 
       const sourceOutputPath = assertSafeRelativeOutputPath(
         req.task.sourceOutputPath,
@@ -1645,7 +1676,14 @@ export function createDockerStagingCiVerifier(
       const timeoutMs = req.task?.timeoutMs ?? defaultTimeoutMs;
       const minRequiredSamples = req.task?.minRequiredSamples ?? 1;
 
+      assertNoReservedSandboxInputFiles(
+        req.task?.inputFiles,
+        RESERVED_CI_INPUT_FILES,
+        'ciVerification.inputFiles',
+      );
+
       const inputFiles: Record<string, string | Uint8Array> = {
+        ...(req.task?.inputFiles ?? {}),
         'patch.diff': req.unifiedDiff,
         'ci_spec.json': JSON.stringify(
           {
@@ -1662,7 +1700,6 @@ export function createDockerStagingCiVerifier(
           2,
         ),
         ...(req.task?.sourceContent !== undefined ? { 'source.txt': req.task.sourceContent } : {}),
-        ...(req.task?.inputFiles ?? {}),
       };
 
       let command: readonly string[];

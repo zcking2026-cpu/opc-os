@@ -2363,6 +2363,51 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
         expect(capturedMeta['client_request_key']).toBe('ck-pin-test');
         expect(capturedMeta['proposal_id']).toBe(lpPropId);
         expect(capturedMeta['custom_tag']).toBe('kept');
+
+        // 7. Fail-closed rejection of case-insensitive / normalized reserved filenames in BOTH runner & verifier ports
+        await expectOpcErrorCode(
+          pinnedRunner.runStagingBuild({
+            companyId: seeded.companyId,
+            proposalId: lpPropId,
+            clientRequestKey: 'ck-reserved-task-json',
+            scopeRef,
+            baseRelease: 'v1.8.0',
+            baselineHash,
+            networkMode: 'none',
+            env: {},
+            task: {
+              inputFiles: { './Task.json': '{}' },
+            },
+          }),
+          'VALIDATION_ERROR',
+        );
+
+        const directCiVerifier = createDockerStagingCiVerifier({
+          sandboxRunner: fakeSandbox,
+          artifactStore,
+        });
+        for (const reservedCiKey of ['Patch.diff', './Patch.diff', 'Ci_spec.json', 'Source.txt']) {
+          await expectOpcErrorCode(
+            directCiVerifier.verifyCandidateInSandbox({
+              companyId: seeded.companyId,
+              proposalId: lpPropId,
+              scopeRef,
+              baselineHash,
+              candidateHash: sha256Hex('cand-reserved'),
+              unifiedDiff: 'diff --git a/x b/x\n@@ -0,0 +1,1 @@\n+x\n',
+              diffDigest: sha256Hex('diff --git a/x b/x\n@@ -0,0 +1,1 @@\n+x\n'),
+              sourceDigest: sha256Hex('x\n'),
+              dependenciesLockDigest: sha256Hex('lock'),
+              sandboxImageDigest: 'python:3.11-alpine',
+              networkMode: 'none',
+              env: {},
+              task: {
+                inputFiles: { [reservedCiKey]: 'evil-override' },
+              },
+            }),
+            'VALIDATION_ERROR',
+          );
+        }
       });
     } finally {
       await rm(tempStoreDir, { recursive: true, force: true });
