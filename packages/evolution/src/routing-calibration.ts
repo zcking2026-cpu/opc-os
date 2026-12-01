@@ -1168,10 +1168,13 @@ function mapSpeculativeRunRow(row: RawSpeculativeRunRow): SpeculativeExecutionRu
     if (!isPlainRecord(entry)) {
       throw new OpcError('VALIDATION_ERROR', `Invalid speculative branch at index ${idx}`);
     }
-    const branchRef = assertNonEmptyText(
-      String(entry['branchRef'] ?? ''),
-      `branches[${idx}].branchRef`,
-    );
+    if (typeof entry['branchRef'] !== 'string') {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `branches[${idx}].branchRef must be a non-empty string`,
+      );
+    }
+    const branchRef = assertNonEmptyText(entry['branchRef'], `branches[${idx}].branchRef`);
     const costMicroUsd = parseExactNonNegativeMicroUsd(
       entry['costMicroUsd'],
       `branches[${idx}].costMicroUsd`,
@@ -2317,8 +2320,12 @@ export async function promoteCognitiveStrategy(
             }
             const verifiedExpId = targetExperimentId!;
 
-            const expRes = await tx.client.query<{ readonly id: string; readonly status: string }>(
-              `SELECT id, status
+            const expRes = await tx.client.query<{
+              readonly id: string;
+              readonly status: string;
+              readonly max_allowed_regression_bps: string | number;
+            }>(
+              `SELECT id, status, max_allowed_regression_bps
                FROM opc.experiment
                WHERE company_id = $1 AND id = $2`,
               [tx.companyId, verifiedExpId],
@@ -2440,10 +2447,14 @@ export async function promoteCognitiveStrategy(
             });
 
             const baselineStats = variantStats.find((s) => s.role === 'BASELINE');
-            if (baselineStats === undefined || baselineStats.recordedOutcomes === 0) {
+            if (
+              baselineStats === undefined ||
+              baselineStats.recordedOutcomes === 0 ||
+              baselineStats.sampleSize < minHoldoutSamples
+            ) {
               denyPromotion(
-                `Holdout experiment ${verifiedExpId} lacks recorded BASELINE outcomes`,
-                { variantStats },
+                `Holdout experiment ${verifiedExpId} lacks sufficient recorded BASELINE outcomes (sampleSize=${baselineStats?.sampleSize ?? 0}, minHoldoutSamples=${minHoldoutSamples})`,
+                { variantStats, minHoldoutSamples },
               );
             }
             const verifiedBaseline = baselineStats!;
@@ -2456,30 +2467,52 @@ export async function promoteCognitiveStrategy(
               );
             }
 
-            const requiredFloorBps = qualityFloorBps ?? verifiedBaseline.lowerBoundBps;
-            const matchedArm = treatmentStats.find((s) => s.armCode === existingRow.name);
-            const candidateArms = matchedArm !== undefined ? [matchedArm] : treatmentStats;
-
-            const passingArm = candidateArms.find(
-              (arm) =>
-                arm.sampleSize >= minHoldoutSamples &&
-                arm.recordedOutcomes > 0 &&
-                arm.passCount > 0 &&
-                arm.lowerBoundBps >= requiredFloorBps,
+            const matchedArm = treatmentStats.find(
+              (s) => s.armCode === existingRow.name || s.armCode === existingRow.id,
             );
-
-            if (passingArm === undefined) {
+            if (matchedArm === undefined) {
               denyPromotion(
-                `Holdout non-inferiority gate failed for experiment ${verifiedExpId} (requiredFloorBps=${requiredFloorBps}, minHoldoutSamples=${minHoldoutSamples})`,
+                `Holdout experiment ${verifiedExpId} has no matching VARIANT arm for strategy '${existingRow.name}' (${existingRow.id})`,
                 {
-                  requiredFloorBps,
-                  minHoldoutSamples,
-                  baselineLowerBoundBps: verifiedBaseline.lowerBoundBps,
-                  treatmentArms: candidateArms,
+                  strategyName: existingRow.name,
+                  strategyId: existingRow.id,
+                  availableArms: treatmentStats.map((s) => s.armCode),
                 },
               );
             }
-            const winnerArm = passingArm!;
+            const winnerArm = matchedArm!;
+
+            const maxAllowedRegressionBps = parseSafeIntColumn(
+              expRow.max_allowed_regression_bps,
+              'experiment.max_allowed_regression_bps',
+            );
+            const nonInferiorFloorBps = Math.max(
+              0,
+              verifiedBaseline.lowerBoundBps - maxAllowedRegressionBps,
+            );
+            const requiredFloorBps =
+              qualityFloorBps !== undefined
+                ? Math.max(qualityFloorBps, nonInferiorFloorBps)
+                : nonInferiorFloorBps;
+
+            if (
+              winnerArm.sampleSize < minHoldoutSamples ||
+              winnerArm.recordedOutcomes === 0 ||
+              winnerArm.passCount === 0 ||
+              winnerArm.lowerBoundBps < requiredFloorBps
+            ) {
+              denyPromotion(
+                `Holdout non-inferiority gate failed for experiment ${verifiedExpId} arm '${winnerArm.armCode}' (lowerBoundBps=${winnerArm.lowerBoundBps}, requiredFloorBps=${requiredFloorBps}, sampleSize=${winnerArm.sampleSize}, minHoldoutSamples=${minHoldoutSamples})`,
+                {
+                  requiredFloorBps,
+                  nonInferiorFloorBps,
+                  maxAllowedRegressionBps,
+                  minHoldoutSamples,
+                  baselineLowerBoundBps: verifiedBaseline.lowerBoundBps,
+                  treatmentArm: winnerArm,
+                },
+              );
+            }
 
             holdoutAuditDetail = {
               experimentId: verifiedExpId,
@@ -2559,6 +2592,61 @@ export async function promoteCognitiveStrategy(
     };
   }
   return execResult;
+}
+
+interface RawComputePoolHealthRow {
+  readonly data_residency_policy: string;
+  readonly placement: string;
+  readonly vram_capacity_mb: string | number;
+  readonly observed_vram_mb: string | number | null;
+  readonly vram_reserved_mb: string | number;
+  readonly slot_capacity: string | number;
+  readonly observed_slots: string | number | null;
+  readonly slots_reserved: string | number;
+  readonly max_temp_celsius: string | number;
+  readonly observed_temp_celsius: string | number | null;
+  readonly max_observation_age_sec: string | number;
+  readonly observed_at: Date | string | null;
+  readonly status: string;
+}
+
+function isComputePoolHealthyForStrategy(row: RawComputePoolHealthRow, nowMs: number): boolean {
+  if (row.status !== 'ONLINE') {
+    return false;
+  }
+  if (row.observed_vram_mb === null || row.observed_slots === null || row.observed_at === null) {
+    return false;
+  }
+  const observedAtMs = parseTimestampColumn(row.observed_at, 'compute_pool.observed_at').ms;
+  const maxObservationAgeSec = parseSafeIntColumn(
+    row.max_observation_age_sec,
+    'compute_pool.max_observation_age_sec',
+  );
+  const observationAgeSec = Math.max(0, Math.floor((nowMs - observedAtMs) / 1000));
+  if (observationAgeSec > maxObservationAgeSec) {
+    return false;
+  }
+  const maxTempCelsius = parseSafeIntColumn(row.max_temp_celsius, 'compute_pool.max_temp_celsius');
+  const observedTempCelsius =
+    row.observed_temp_celsius !== null
+      ? parseSafeIntColumn(row.observed_temp_celsius, 'compute_pool.observed_temp_celsius')
+      : null;
+  const thermalOk =
+    observedTempCelsius !== null
+      ? observedTempCelsius <= maxTempCelsius
+      : row.placement === 'REMOTE_GATEWAY' || row.placement === 'LOCAL_CPU';
+  if (!thermalOk) {
+    return false;
+  }
+  const observedVramMb = parseSafeIntColumn(row.observed_vram_mb, 'compute_pool.observed_vram_mb');
+  const vramReservedMb = parseSafeIntColumn(row.vram_reserved_mb, 'compute_pool.vram_reserved_mb');
+  const slotCapacity = parseSafeIntColumn(row.slot_capacity, 'compute_pool.slot_capacity');
+  const observedSlots = parseSafeIntColumn(row.observed_slots, 'compute_pool.observed_slots');
+  const slotsReserved = parseSafeIntColumn(row.slots_reserved, 'compute_pool.slots_reserved');
+  if (observedVramMb < vramReservedMb || observedSlots < slotsReserved) {
+    return false;
+  }
+  return Math.min(slotCapacity, observedSlots) > slotsReserved;
 }
 
 /**
@@ -2649,33 +2737,43 @@ export async function selectOptimalCognitiveStrategy(
         [tx.companyId, domain, allowedStatuses],
       );
 
-      const poolRes = await tx.client.query<{
-        readonly data_residency_policy: string;
-        readonly status: string;
-      }>(
-        `SELECT data_residency_policy, status
+      const poolRes = await tx.client.query<RawComputePoolHealthRow>(
+        `SELECT
+           data_residency_policy,
+           placement,
+           vram_capacity_mb,
+           observed_vram_mb,
+           vram_reserved_mb,
+           slot_capacity,
+           observed_slots,
+           slots_reserved,
+           max_temp_celsius,
+           observed_temp_celsius,
+           max_observation_age_sec,
+           observed_at,
+           status
          FROM opc.compute_pool
          WHERE company_id = $1`,
         [tx.companyId],
       );
 
-      const poolStatusesByResidency = new Map<string, string[]>();
+      const poolsByResidency = new Map<string, RawComputePoolHealthRow[]>();
       for (const pRow of poolRes.rows) {
-        const list = poolStatusesByResidency.get(pRow.data_residency_policy);
+        const list = poolsByResidency.get(pRow.data_residency_policy);
         if (list !== undefined) {
-          list.push(pRow.status);
+          list.push(pRow);
         } else {
-          poolStatusesByResidency.set(pRow.data_residency_policy, [pRow.status]);
+          poolsByResidency.set(pRow.data_residency_policy, [pRow]);
         }
       }
 
       const candidates: CognitiveStrategyCandidate[] = stratRes.rows.map((row) => {
         const strategy = mapCognitiveStrategyRow(row);
-        const matchingPoolStatuses = poolStatusesByResidency.get(strategy.dataResidency);
+        const matchingPools = poolsByResidency.get(strategy.dataResidency);
         const livePoolAvailable =
-          matchingPoolStatuses === undefined ||
-          matchingPoolStatuses.length === 0 ||
-          matchingPoolStatuses.some((status) => status === 'ONLINE');
+          matchingPools === undefined ||
+          matchingPools.length === 0 ||
+          matchingPools.some((poolRow) => isComputePoolHealthyForStrategy(poolRow, tx.nowMs));
 
         const poolAvailable = !unavailableResidencies.has(strategy.dataResidency) && livePoolAvailable;
         const authorized = authorizedIds === null ? true : authorizedIds.has(strategy.strategyId);
@@ -2833,10 +2931,13 @@ export async function recordSpeculativeExecutionRun(
     if (!isPlainRecord(raw)) {
       throw new OpcError('VALIDATION_ERROR', `branches[${idx}] must be a plain object`);
     }
-    const branchRef = assertNonEmptyText(
-      String(raw['branchRef'] ?? ''),
-      `branches[${idx}].branchRef`,
-    );
+    if (typeof raw['branchRef'] !== 'string') {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `branches[${idx}].branchRef must be a non-empty string`,
+      );
+    }
+    const branchRef = assertNonEmptyText(raw['branchRef'], `branches[${idx}].branchRef`);
     if (seenRefs.has(branchRef)) {
       throw new OpcError('VALIDATION_ERROR', `Duplicate branchRef in branches: ${branchRef}`, {
         branchRef,

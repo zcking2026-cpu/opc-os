@@ -144,11 +144,16 @@ async function seedHoldoutExperiment(
     readonly runnerId: PrincipalId;
     readonly keyPrefix: string;
     readonly baselineVerdicts: readonly ('PASS' | 'FAIL' | 'UNKNOWN')[];
-    readonly treatmentVerdicts: readonly ('PASS' | 'FAIL' | 'UNKNOWN' | null)[];
+    readonly treatmentVerdicts?: readonly ('PASS' | 'FAIL' | 'UNKNOWN' | null)[];
     readonly completeStatus?: 'COMPLETED' | 'ABORTED' | null;
     readonly armCode?: string;
     readonly extraVariantVerdicts?: readonly ('PASS' | 'FAIL' | 'UNKNOWN')[];
     readonly extraArmCode?: string;
+    readonly variants?: readonly {
+      readonly armCode: string;
+      readonly verdicts: readonly ('PASS' | 'FAIL' | 'UNKNOWN' | null)[];
+    }[];
+    readonly maxAllowedRegressionBps?: number;
   },
 ): Promise<ExperimentId> {
   const exp = await createExperiment(bus, {
@@ -160,7 +165,7 @@ async function seedHoldoutExperiment(
     datasetRef: `holdout:${params.keyPrefix}`,
     holdoutHash: sha256Hex(`${params.keyPrefix}-holdout`),
     rubricHash: sha256Hex(`${params.keyPrefix}-rubric`),
-    maxAllowedRegressionBps: 0,
+    maxAllowedRegressionBps: params.maxAllowedRegressionBps ?? 0,
     amortizationRuns: 10,
   });
 
@@ -174,34 +179,49 @@ async function seedHoldoutExperiment(
     namespaceKey: `ns:${params.keyPrefix}:base`,
   });
 
-  const treatVar = await registerExperimentVariant(bus, {
-    companyId: params.companyId,
-    actorPrincipalId: params.humanId,
-    idempotencyKey: `${params.keyPrefix}-var-treat`,
-    experimentId: exp.result.experimentId,
-    armCode: params.armCode ?? 'TREATMENT',
-    role: 'VARIANT',
-    namespaceKey: `ns:${params.keyPrefix}:treat`,
-  });
+  const variantSpecs: {
+    readonly armCode: string;
+    readonly verdicts: readonly ('PASS' | 'FAIL' | 'UNKNOWN' | null)[];
+  }[] =
+    params.variants !== undefined
+      ? [...params.variants]
+      : [
+          ...(params.treatmentVerdicts !== undefined
+            ? [{ armCode: params.armCode ?? 'TREATMENT', verdicts: params.treatmentVerdicts }]
+            : []),
+          ...(params.extraVariantVerdicts !== undefined
+            ? [{ armCode: params.extraArmCode ?? 'EXTRA_VARIANT', verdicts: params.extraVariantVerdicts }]
+            : []),
+        ];
 
-  let extraVarId: string | null = null;
-  if (params.extraVariantVerdicts !== undefined) {
-    const extraVar = await registerExperimentVariant(bus, {
+  const registeredVariants: {
+    readonly variantId: typeof baseVar.result.variantId;
+    readonly namespaceKey: string;
+    readonly verdicts: readonly ('PASS' | 'FAIL' | 'UNKNOWN' | null)[];
+  }[] = [];
+
+  for (let idx = 0; idx < variantSpecs.length; idx += 1) {
+    const spec = variantSpecs[idx]!;
+    const ns = `ns:${params.keyPrefix}:var-${idx}`;
+    const v = await registerExperimentVariant(bus, {
       companyId: params.companyId,
       actorPrincipalId: params.humanId,
-      idempotencyKey: `${params.keyPrefix}-var-extra`,
+      idempotencyKey: `${params.keyPrefix}-var-${idx}`,
       experimentId: exp.result.experimentId,
-      armCode: params.extraArmCode ?? 'EXTRA_VARIANT',
+      armCode: spec.armCode,
       role: 'VARIANT',
-      namespaceKey: `ns:${params.keyPrefix}:extra`,
+      namespaceKey: ns,
     });
-    extraVarId = extraVar.result.variantId;
+    registeredVariants.push({
+      variantId: v.result.variantId,
+      namespaceKey: ns,
+      verdicts: spec.verdicts,
+    });
   }
 
   const sampleCount = Math.max(
     params.baselineVerdicts.length,
-    params.treatmentVerdicts.length,
-    params.extraVariantVerdicts?.length ?? 0,
+    ...variantSpecs.map((v) => v.verdicts.length),
   );
   const sampleKeys = Array.from({ length: sampleCount }, (_, i) => `sample-${i + 1}`);
   const assigned = await assignExperimentSamples(bus, {
@@ -215,14 +235,6 @@ async function seedHoldoutExperiment(
   const baseAssigns = assigned.result.assignments.filter(
     (a) => a.variantId === baseVar.result.variantId,
   );
-  const treatAssigns = assigned.result.assignments.filter(
-    (a) => a.variantId === treatVar.result.variantId,
-  );
-  const extraAssigns =
-    extraVarId !== null
-      ? assigned.result.assignments.filter((a) => a.variantId === extraVarId)
-      : [];
-
   for (let i = 0; i < params.baselineVerdicts.length; i += 1) {
     const verdict = params.baselineVerdicts[i]!;
     await recordExperimentOutcome(bus, {
@@ -239,38 +251,25 @@ async function seedHoldoutExperiment(
     });
   }
 
-  for (let i = 0; i < params.treatmentVerdicts.length; i += 1) {
-    const verdict = params.treatmentVerdicts[i];
-    if (verdict === null || verdict === undefined) {
-      continue;
-    }
-    await recordExperimentOutcome(bus, {
-      companyId: params.companyId,
-      actorPrincipalId: params.runnerId,
-      idempotencyKey: `${params.keyPrefix}-out-treat-${i}`,
-      experimentId: exp.result.experimentId,
-      variantId: treatVar.result.variantId,
-      assignmentId: treatAssigns[i]!.assignmentId,
-      namespaceKey: `ns:${params.keyPrefix}:treat`,
-      verdict,
-      directInferenceMicroUsd: microUsd(2_000n),
-      durationMs: 120,
-    });
-  }
-
-  if (params.extraVariantVerdicts !== undefined && extraVarId !== null) {
-    for (let i = 0; i < params.extraVariantVerdicts.length; i += 1) {
+  for (let vIdx = 0; vIdx < registeredVariants.length; vIdx += 1) {
+    const regVar = registeredVariants[vIdx]!;
+    const varAssigns = assigned.result.assignments.filter((a) => a.variantId === regVar.variantId);
+    for (let i = 0; i < regVar.verdicts.length; i += 1) {
+      const verdict = regVar.verdicts[i];
+      if (verdict === null || verdict === undefined) {
+        continue;
+      }
       await recordExperimentOutcome(bus, {
         companyId: params.companyId,
         actorPrincipalId: params.runnerId,
-        idempotencyKey: `${params.keyPrefix}-out-extra-${i}`,
+        idempotencyKey: `${params.keyPrefix}-out-v${vIdx}-${i}`,
         experimentId: exp.result.experimentId,
-        variantId: extraVarId as typeof treatVar.result.variantId,
-        assignmentId: extraAssigns[i]!.assignmentId,
-        namespaceKey: `ns:${params.keyPrefix}:extra`,
-        verdict: params.extraVariantVerdicts[i]!,
-        directInferenceMicroUsd: microUsd(3_000n),
-        durationMs: 180,
+        variantId: regVar.variantId,
+        assignmentId: varAssigns[i]!.assignmentId,
+        namespaceKey: regVar.namespaceKey,
+        verdict,
+        directInferenceMicroUsd: microUsd(2_000n),
+        durationMs: 120,
       });
     }
   }
@@ -760,19 +759,64 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
       expect(driftRollback.result.policy.activeWeights).toEqual({ fast: 4_000, deep: 5_000 });
       expect(driftRollback.result.policy.version).toBe(7);
 
+      // Running calibration on ALREADY-frozen policy with versionDriftDetected: true still produces FREEZE_ROLLBACK cleanly
+      const alreadyFrozenDrift = await runRoutingWeightCalibration(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: opsService.result.principalId,
+        idempotencyKey: 'cal-already-frozen-drift',
+        policyId: autoReg1.result.policyId,
+        profileKey: 'deep',
+        domain: 'coding',
+        providerVersionTag: 'model-v3-drift',
+        sampleSize: 100,
+        observedPasses: 100,
+        unknownCount: 0,
+        proposedWeightBps: 5_400,
+        candidateNetGainBps: 500,
+        versionDriftDetected: true,
+      });
+      expect(alreadyFrozenDrift.result.decision.action).toBe('FREEZE_ROLLBACK');
+      expect(alreadyFrozenDrift.result.decision.reasons).toContain(
+        'provider_or_profile_version_drift_detected',
+      );
+      expect(alreadyFrozenDrift.result.policy.frozen).toBe(true);
+      expect(alreadyFrozenDrift.result.policy.activeWeights).toEqual({ fast: 4_000, deep: 5_000 });
+      expect(alreadyFrozenDrift.result.policy.version).toBe(8);
+
       // Explicit FREEZE & ROLLBACK_TO_BASELINE via freezeOrRollbackWeightPolicy
       const explicitRollback = await freezeOrRollbackWeightPolicy(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: seeded.founderPrincipalId,
         idempotencyKey: 'wp-rollback-explicit',
         policyId: autoReg1.result.policyId,
-        expectedVersion: 7,
+        expectedVersion: 8,
         operation: 'ROLLBACK_TO_BASELINE',
         reason: 'Manual emergency baseline pin',
       });
       expect(explicitRollback.result.frozen).toBe(true);
       expect(explicitRollback.result.activeWeights).toEqual({ fast: 4_000, deep: 5_000 });
-      expect(explicitRollback.result.version).toBe(8);
+      expect(explicitRollback.result.version).toBe(9);
+
+      // CAS update removing a previously active profile key ('deep') and adding 'turbo' cleanly drops 'deep' from activeWeights
+      const removedKeyUpdate = await registerWeightPolicy(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'wp-remove-key-v10',
+        scope: 'domain:coding',
+        mode: 'AUTO',
+        bounds: { minWeightBps: 2_000, maxWeightBps: 5_500, maxStepDeltaBps: 500 },
+        fixedWeights: { fast: 4_000, turbo: 5_000 },
+        explorationCapMicroUsd: microUsd(50_000n),
+        cooldownSeconds: 0,
+        minSampleSize: 20,
+        hysteresisMinGainBps: 100,
+        qualityFloorBps: 7_000,
+        approvalRef: 'approval:coding-v3-drop-deep',
+        expectedVersion: 9,
+      });
+      expect(removedKeyUpdate.result.version).toBe(10);
+      expect(removedKeyUpdate.result.activeWeights).toEqual({ fast: 4_000, turbo: 5_000 });
+      expect(Object.hasOwn(removedKeyUpdate.result.activeWeights, 'deep')).toBe(false);
 
       // List views + cross-tenant isolation
       const policies = await listWeightPolicies(bus, {
@@ -1108,6 +1152,7 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         humanId: seeded.founderPrincipalId,
         runnerId: agent.result.principalId,
         keyPrefix: 'running-holdout',
+        armCode: 't2-local-rag-cheap',
         baselineVerdicts: ['PASS', 'PASS', 'PASS', 'PASS', 'PASS'],
         treatmentVerdicts: ['PASS', 'PASS', 'PASS', 'PASS', 'PASS'],
         completeStatus: null,
@@ -1137,6 +1182,7 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         humanId: seeded.founderPrincipalId,
         runnerId: agent.result.principalId,
         keyPrefix: 'failing-holdout',
+        armCode: 't2-local-rag-cheap',
         baselineVerdicts: ['PASS', 'PASS', 'PASS', 'PASS', 'PASS', 'PASS'],
         treatmentVerdicts: ['PASS', 'PASS', 'PASS', 'PASS', null, null],
         completeStatus: 'COMPLETED',
@@ -1157,17 +1203,196 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
       );
       expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBefore + 2);
 
-      // Passing COMPLETED A/B/C holdout experiment (baseline 6/6 PASS, treatment 6/6 PASS, extra regressed arm 3/6)
+      // Low caller qualityFloorBps CANNOT weaken baseline non-inferiority!
+      await expectOpcErrorCode(
+        promoteCognitiveStrategy(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'prom-low-floor-cannot-weaken',
+          strategyId: t2Cheap.result.strategyId,
+          expectedVersion: 1,
+          nextStatus: 'ACTIVE',
+          experimentId: failingExpId,
+          minHoldoutSamples: 6,
+          qualityFloorBps: 1_000,
+        }),
+        'FORBIDDEN',
+      );
+      expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBefore + 3);
+
+      // Passing COMPLETED A/B/C holdout experiment with matching VARIANT arms for t2, t3, t0 alongside regressed EXTRA_VARIANT
       const passingExpId = await seedHoldoutExperiment(bus, {
         companyId: seeded.companyId,
         humanId: seeded.founderPrincipalId,
         runnerId: agent.result.principalId,
         keyPrefix: 'passing-holdout',
         baselineVerdicts: ['PASS', 'PASS', 'PASS', 'PASS', 'PASS', 'PASS'],
-        treatmentVerdicts: ['PASS', 'PASS', 'PASS', 'PASS', 'PASS', 'PASS'],
-        extraVariantVerdicts: ['PASS', 'PASS', 'PASS', 'FAIL', 'UNKNOWN', 'FAIL'],
+        variants: [
+          {
+            armCode: 't2-local-rag-cheap',
+            verdicts: ['PASS', 'PASS', 'PASS', 'PASS', 'PASS', 'PASS'],
+          },
+          {
+            armCode: 't3-remote-frontier',
+            verdicts: ['PASS', 'PASS', 'PASS', 'PASS', 'PASS', 'PASS'],
+          },
+          {
+            armCode: 't0-deterministic-parser',
+            verdicts: ['PASS', 'PASS', 'PASS', 'PASS', 'PASS', 'PASS'],
+          },
+          {
+            armCode: 'EXTRA_VARIANT',
+            verdicts: ['PASS', 'PASS', 'PASS', 'FAIL', 'UNKNOWN', 'FAIL'],
+          },
+        ],
         completeStatus: 'COMPLETED',
       });
+
+      // Strategy matching regressed arm 'EXTRA_VARIANT' CANNOT piggyback on passing arms (and low qualityFloorBps cannot weaken)!
+      const regressedStrat = await registerCognitiveStrategy(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'strat-extra-regressed-reg',
+        name: 'EXTRA_VARIANT',
+        domain: 'dedup',
+        tier: 'T2',
+        modelRef: 'regressed-model',
+        ragConfig: {},
+        capabilities: {
+          allowedResidencies: ['US'],
+          supportedModalities: ['text'],
+          supportsStructuredOutput: true,
+          supportsTools: true,
+          supportsReasoningEffort: false,
+          versionPinned: true,
+        },
+        costProfile: {
+          inferenceCostMicroUsd: 1_000n,
+          retrievalCostMicroUsd: 0n,
+          toolCostMicroUsd: 0n,
+          verificationCostMicroUsd: 500n,
+          reworkProbUpperBps: 1_000,
+          reworkCostMicroUsd: 2_000n,
+          delayLossMicroUsd: 0n,
+          scarceQuotaOpportunityCostMicroUsd: 0n,
+          tailLatencyMs: 200,
+        },
+        verificationTier: 'rubric',
+        reasoningEffort: 'low',
+        dataResidency: 'US',
+        qualityLowerBoundBps: 7_000,
+        fitScoreBps: 7_000,
+      });
+
+      await expectOpcErrorCode(
+        promoteCognitiveStrategy(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'prom-regressed-arm-fail',
+          strategyId: regressedStrat.result.strategyId,
+          expectedVersion: 1,
+          nextStatus: 'ACTIVE',
+          experimentId: passingExpId,
+          minHoldoutSamples: 6,
+          qualityFloorBps: 500,
+        }),
+        'FORBIDDEN',
+      );
+      expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBefore + 4);
+
+      // Unmatched strategy name CANNOT piggyback on passing arms in passingExpId!
+      const unmatchedStrat = await registerCognitiveStrategy(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'strat-unmatched-reg',
+        name: 'unmatched-strategy-no-arm',
+        domain: 'dedup',
+        tier: 'T2',
+        modelRef: 'untested-model',
+        ragConfig: {},
+        capabilities: {
+          allowedResidencies: ['US'],
+          supportedModalities: ['text'],
+          supportsStructuredOutput: true,
+          supportsTools: true,
+          supportsReasoningEffort: false,
+          versionPinned: true,
+        },
+        costProfile: {
+          inferenceCostMicroUsd: 1_000n,
+          retrievalCostMicroUsd: 0n,
+          toolCostMicroUsd: 0n,
+          verificationCostMicroUsd: 500n,
+          reworkProbUpperBps: 0,
+          reworkCostMicroUsd: 0n,
+          delayLossMicroUsd: 0n,
+          scarceQuotaOpportunityCostMicroUsd: 0n,
+          tailLatencyMs: 200,
+        },
+        verificationTier: 'rubric',
+        reasoningEffort: 'low',
+        dataResidency: 'US',
+        qualityLowerBoundBps: 9_000,
+        fitScoreBps: 9_000,
+      });
+
+      await expectOpcErrorCode(
+        promoteCognitiveStrategy(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'prom-unmatched-arm-fail',
+          strategyId: unmatchedStrat.result.strategyId,
+          expectedVersion: 1,
+          nextStatus: 'ACTIVE',
+          experimentId: passingExpId,
+          minHoldoutSamples: 6,
+        }),
+        'FORBIDDEN',
+      );
+      expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBefore + 5);
+
+      // High caller qualityFloorBps tightens gate above baseline lower bound and denies promotion
+      await expectOpcErrorCode(
+        promoteCognitiveStrategy(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'prom-tightened-floor-fail',
+          strategyId: t2Cheap.result.strategyId,
+          expectedVersion: 1,
+          nextStatus: 'ACTIVE',
+          experimentId: passingExpId,
+          minHoldoutSamples: 6,
+          qualityFloorBps: 9_500,
+        }),
+        'FORBIDDEN',
+      );
+      expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBefore + 6);
+
+      // Baseline sampleSize < minHoldoutSamples blocked even if treatment had >= minHoldoutSamples
+      const smallBaseExpId = await seedHoldoutExperiment(bus, {
+        companyId: seeded.companyId,
+        humanId: seeded.founderPrincipalId,
+        runnerId: agent.result.principalId,
+        keyPrefix: 'small-baseline-holdout',
+        armCode: 't2-local-rag-cheap',
+        baselineVerdicts: ['PASS', 'PASS'],
+        treatmentVerdicts: ['PASS', 'PASS'],
+        completeStatus: 'COMPLETED',
+      });
+      await expectOpcErrorCode(
+        promoteCognitiveStrategy(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'prom-small-base-fail',
+          strategyId: t2Cheap.result.strategyId,
+          expectedVersion: 1,
+          nextStatus: 'ACTIVE',
+          experimentId: smallBaseExpId,
+          minHoldoutSamples: 5,
+        }),
+        'FORBIDDEN',
+      );
+      expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBefore + 7);
 
       // Insufficient minHoldoutSamples still blocked
       await expectOpcErrorCode(
@@ -1183,6 +1408,7 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         }),
         'FORBIDDEN',
       );
+      expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBefore + 8);
 
       // Promote t2Cheap, t3Expensive, and t0Cand to ACTIVE
       const t2Active = await promoteCognitiveStrategy(bus, {
@@ -1200,6 +1426,46 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
       expect(t2Active.result.experimentId).toBe(passingExpId);
       expect(t2Active.result.approvedByPrincipalId).toBe(seeded.founderPrincipalId);
       expect(t2Active.result.version).toBe(2);
+
+      // Test FROZEN -> ACTIVE lifecycle (rejected without experimentId, allowed with valid passingExpId)
+      const t2Frozen = await promoteCognitiveStrategy(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'prom-t2-freeze',
+        strategyId: t2Cheap.result.strategyId,
+        expectedVersion: 2,
+        nextStatus: 'FROZEN',
+        reason: 'Temporary freeze check',
+      });
+      expect(t2Frozen.result.status).toBe('FROZEN');
+      expect(t2Frozen.result.version).toBe(3);
+
+      await expectOpcErrorCode(
+        promoteCognitiveStrategy(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'prom-t2-unfreeze-no-exp',
+          strategyId: t2Cheap.result.strategyId,
+          expectedVersion: 3,
+          nextStatus: 'ACTIVE',
+        }),
+        'FORBIDDEN',
+      );
+      expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBefore + 9);
+
+      const t2Reactivated = await promoteCognitiveStrategy(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'prom-t2-reactivate-ok',
+        strategyId: t2Cheap.result.strategyId,
+        expectedVersion: 3,
+        nextStatus: 'ACTIVE',
+        experimentId: passingExpId,
+        minHoldoutSamples: 6,
+        reason: 'Re-activated with holdout proof',
+      });
+      expect(t2Reactivated.result.status).toBe('ACTIVE');
+      expect(t2Reactivated.result.version).toBe(4);
 
       const t3Active = await promoteCognitiveStrategy(bus, {
         companyId: seeded.companyId,
@@ -1377,38 +1643,141 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         reasons: ['deterministic_t0_cannot_be_overridden_by_llm'],
       });
 
-      // Live opc.compute_pool isolation marks matching LOCAL_ONLY pool unavailable
+      // Live opc.compute_pool isolation and unhealthy ONLINE telemetry checks for LOCAL_ONLY
+      const localPoolId = randomUUID();
       await pool.query(
         `INSERT INTO opc.compute_pool (
            id, company_id, pool_key, placement, region, data_residency_policy,
-           isolation_level, vram_capacity_mb, slot_capacity, max_temp_celsius, status
+           isolation_level, vram_capacity_mb, slot_capacity, max_temp_celsius, max_observation_age_sec, status
          ) VALUES (
            $1, $2, 'gpu-local-1', 'LOCAL_GPU', 'local', 'LOCAL_ONLY',
-           'dedicated', 24576, 4, 85, 'ISOLATED'
+           'dedicated', 24576, 4, 85, 60, 'ISOLATED'
          )`,
-        [randomUUID(), seeded.companyId],
+        [localPoolId, seeded.companyId],
       );
+      const localOnlyRequirements = {
+        requiredResidency: 'LOCAL_ONLY',
+        requiredModalities: ['text'],
+        requiresStructuredOutput: true,
+        requiresTools: true,
+        requiresReasoningEffort: false,
+        deterministicCapable: true,
+        qualityFloorBps: 8_500,
+        deadlineMs: 500,
+        maxBudgetMicroUsd: microUsd(100_000n),
+      };
       const poolIsolated = await selectOptimalCognitiveStrategy(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: agent.result.principalId,
         domain: 'dedup',
-        requirements: {
-          requiredResidency: 'LOCAL_ONLY',
-          requiredModalities: ['text'],
-          requiresStructuredOutput: true,
-          requiresTools: true,
-          requiresReasoningEffort: false,
-          deterministicCapable: true,
-          qualityFloorBps: 8_500,
-          deadlineMs: 500,
-          maxBudgetMicroUsd: microUsd(100_000n),
-        },
+        requirements: localOnlyRequirements,
       });
       expect(poolIsolated.result.status).toBe('NO_FEASIBLE_PROFILE');
       expect(
         poolIsolated.result.rejections.find((r) => r.profileId === t0Active.result.strategyId)
           ?.reasons,
       ).toContain('compute_pool_unavailable');
+
+      // ONLINE pool with NULL observation telemetry MUST still be unavailable
+      await pool.query(
+        `UPDATE opc.compute_pool
+         SET status = 'ONLINE'
+         WHERE company_id = $1 AND id = $2`,
+        [seeded.companyId, localPoolId],
+      );
+      const poolNullTelemetry = await selectOptimalCognitiveStrategy(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: agent.result.principalId,
+        domain: 'dedup',
+        requirements: localOnlyRequirements,
+      });
+      expect(poolNullTelemetry.result.status).toBe('NO_FEASIBLE_PROFILE');
+      expect(
+        poolNullTelemetry.result.rejections.find((r) => r.profileId === t0Active.result.strategyId)
+          ?.reasons,
+      ).toContain('compute_pool_unavailable');
+
+      // ONLINE pool with stale observed_at (> max_observation_age_sec) MUST be unavailable
+      await pool.query(
+        `UPDATE opc.compute_pool
+         SET observed_vram_mb = 24576,
+             observed_slots = 4,
+             observed_temp_celsius = 62,
+             observed_at = clock_timestamp() - interval '300 seconds'
+         WHERE company_id = $1 AND id = $2`,
+        [seeded.companyId, localPoolId],
+      );
+      const poolStaleTelemetry = await selectOptimalCognitiveStrategy(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: agent.result.principalId,
+        domain: 'dedup',
+        requirements: localOnlyRequirements,
+      });
+      expect(poolStaleTelemetry.result.status).toBe('NO_FEASIBLE_PROFILE');
+      expect(
+        poolStaleTelemetry.result.rejections.find((r) => r.profileId === t0Active.result.strategyId)
+          ?.reasons,
+      ).toContain('compute_pool_unavailable');
+
+      // ONLINE pool with observed_temp_celsius > max_temp_celsius MUST be unavailable
+      await pool.query(
+        `UPDATE opc.compute_pool
+         SET observed_temp_celsius = 95,
+             observed_at = clock_timestamp()
+         WHERE company_id = $1 AND id = $2`,
+        [seeded.companyId, localPoolId],
+      );
+      const poolOverheated = await selectOptimalCognitiveStrategy(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: agent.result.principalId,
+        domain: 'dedup',
+        requirements: localOnlyRequirements,
+      });
+      expect(poolOverheated.result.status).toBe('NO_FEASIBLE_PROFILE');
+      expect(
+        poolOverheated.result.rejections.find((r) => r.profileId === t0Active.result.strategyId)
+          ?.reasons,
+      ).toContain('compute_pool_unavailable');
+
+      // ONLINE pool with exhausted slots (min(slot_capacity, observed_slots) <= slots_reserved) MUST be unavailable
+      await pool.query(
+        `UPDATE opc.compute_pool
+         SET observed_temp_celsius = 62,
+             slots_reserved = 4,
+             observed_slots = 4,
+             observed_at = clock_timestamp()
+         WHERE company_id = $1 AND id = $2`,
+        [seeded.companyId, localPoolId],
+      );
+      const poolNoSlots = await selectOptimalCognitiveStrategy(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: agent.result.principalId,
+        domain: 'dedup',
+        requirements: localOnlyRequirements,
+      });
+      expect(poolNoSlots.result.status).toBe('NO_FEASIBLE_PROFILE');
+      expect(
+        poolNoSlots.result.rejections.find((r) => r.profileId === t0Active.result.strategyId)
+          ?.reasons,
+      ).toContain('compute_pool_unavailable');
+
+      // ONLINE pool with fresh, cool, available capacity succeeds!
+      await pool.query(
+        `UPDATE opc.compute_pool
+         SET slots_reserved = 1,
+             observed_slots = 4,
+             observed_at = clock_timestamp()
+         WHERE company_id = $1 AND id = $2`,
+        [seeded.companyId, localPoolId],
+      );
+      const poolHealthy = await selectOptimalCognitiveStrategy(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: agent.result.principalId,
+        domain: 'dedup',
+        requirements: localOnlyRequirements,
+      });
+      expect(poolHealthy.result.status).toBe('SELECTED');
+      expect(poolHealthy.result.selected?.profileId).toBe(t0Active.result.strategyId);
 
       // listCognitiveStrategies + cross-tenant isolation
       const listed = await listCognitiveStrategies(bus, {
@@ -1470,6 +1839,37 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         steps: [{ stepKey: 's1', title: 'Other step' }],
       });
       const otherSId = otherTask.result.steps[0]!.stepId;
+
+      // Non-string branchRef rejected with VALIDATION_ERROR (no String(...) coercion)
+      await expectOpcErrorCode(
+        recordSpeculativeExecutionRun(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: runnerAgent.result.principalId,
+          idempotencyKey: 'spec-non-string-branch-ref',
+          taskId: tId,
+          stepId: sId,
+          sandboxIsolated: true,
+          externalSideEffectsBlocked: true,
+          rootBudgetCapMicroUsd: microUsd(100_000n),
+          branches: [
+            {
+              branchRef: 123 as unknown as string,
+              costMicroUsd: microUsd(10_000n),
+              verifiedPassed: true,
+              qualityScoreBps: 9_000,
+              attemptedExternalSideEffect: false,
+            },
+            {
+              branchRef: 'b2',
+              costMicroUsd: microUsd(10_000n),
+              verifiedPassed: false,
+              qualityScoreBps: 7_000,
+              attemptedExternalSideEffect: false,
+            },
+          ],
+        }),
+        'VALIDATION_ERROR',
+      );
 
       const deniesBefore = await countDeniedAudits(pool, seeded.companyId);
 
