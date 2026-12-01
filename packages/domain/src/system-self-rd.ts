@@ -1087,13 +1087,20 @@ function stripCommentsStringAware(source: string, isPython: boolean): string {
     }
 
     if (frame.state === 'REGEX') {
-      out.push(ch);
       if (ch === '\\' && i + 1 < source.length) {
-        out.push(source[i + 1]!);
+        const escaped = source[i + 1]!;
+        if (escaped === '\n') {
+          out.push(' ', '\n');
+          stack.pop();
+          current().lastTokenKind = 'REGEX_BEFORE';
+        } else {
+          out.push(' ', ' ');
+        }
         i += 1;
         continue;
       }
       if (ch === '[') {
+        out.push(' ');
         stack.push({
           state: 'REGEX_CHAR_CLASS',
           templateBraceDepth: 0,
@@ -1104,35 +1111,52 @@ function stripCommentsStringAware(source: string, isPython: boolean): string {
         continue;
       }
       if (ch === '/') {
+        out.push('/');
         stack.pop();
         current().lastTokenKind = 'CLOSE';
         continue;
       }
       if (ch === '\n') {
+        out.push('\n');
         stack.pop();
         current().lastTokenKind = 'REGEX_BEFORE';
+        continue;
       }
+      out.push(' ');
       continue;
     }
 
     if (frame.state === 'REGEX_CHAR_CLASS') {
-      out.push(ch);
       if (ch === '\\' && i + 1 < source.length) {
-        out.push(source[i + 1]!);
+        const escaped = source[i + 1]!;
+        if (escaped === '\n') {
+          out.push(' ', '\n');
+          stack.pop();
+          if (current().state === 'REGEX') {
+            stack.pop();
+          }
+          current().lastTokenKind = 'REGEX_BEFORE';
+        } else {
+          out.push(' ', ' ');
+        }
         i += 1;
         continue;
       }
       if (ch === ']') {
+        out.push(' ');
         stack.pop();
         continue;
       }
       if (ch === '\n') {
+        out.push('\n');
         stack.pop();
         if (current().state === 'REGEX') {
           stack.pop();
         }
         current().lastTokenKind = 'REGEX_BEFORE';
+        continue;
       }
+      out.push(' ');
       continue;
     }
 
