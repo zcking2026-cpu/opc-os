@@ -4,6 +4,7 @@ import {
   type CanaryRuntimeTargetResolution,
 } from '@opc/evolution';
 import {
+  HttpModelGateway,
   LocalArtifactStore,
   ManagedMcpGateway,
   WebhookNotificationAdapter,
@@ -1954,29 +1955,58 @@ export class OpcServerBackgroundRuntime {
     ];
 
     if (this.#modelGateway !== undefined) {
-      const caps = this.#modelGateway.describe();
-      const capList: string[] = [];
-      if (caps.supportsStreaming) {
-        capList.push('streaming');
+      if (this.#modelGateway instanceof HttpModelGateway) {
+        for (const entry of this.#modelGateway.getCatalog()) {
+          const capList: string[] = [];
+          if (entry.supportsStreaming) {
+            capList.push('streaming');
+          }
+          if (entry.supportsJsonMode) {
+            capList.push('json_mode');
+          }
+          if (entry.supportsToolCalls) {
+            capList.push('tool_calls');
+          }
+          profiles.push({
+            profileId: `model-${entry.providerId}-${entry.modelId}`,
+            supportedTiers: [...entry.supportedTiers],
+            modelId: entry.modelId,
+            providerId: entry.providerId,
+            dataRegions: [...this.#allowedDataRegions],
+            capabilities: capList,
+            maxSensitivity: 'confidential',
+            qualityScore: entry.qualityScore,
+            expectedLatencyMs: entry.expectedLatencyMs,
+            expectedModelCostMicroUsd: entry.expectedModelCostMicroUsd,
+          });
+        }
+      } else {
+        const listedCaps = this.#modelGateway.listModels?.() ?? [this.#modelGateway.describe()];
+        for (const caps of listedCaps) {
+          const capList: string[] = [];
+          if (caps.supportsStreaming) {
+            capList.push('streaming');
+          }
+          if (caps.supportsJsonMode) {
+            capList.push('json_mode');
+          }
+          if (caps.supportsToolCalls) {
+            capList.push('tool_calls');
+          }
+          profiles.push({
+            profileId: `model-${caps.providerId}-${caps.modelId}`,
+            supportedTiers: ['T1', 'T2', 'T3', 'T4', 'T5'],
+            modelId: caps.modelId,
+            providerId: caps.providerId,
+            dataRegions: [...this.#allowedDataRegions],
+            capabilities: capList,
+            maxSensitivity: 'confidential',
+            qualityScore: 90,
+            expectedLatencyMs: 500,
+            expectedModelCostMicroUsd: nonNegativeMicroUsd(1_000n),
+          });
+        }
       }
-      if (caps.supportsJsonMode) {
-        capList.push('json_mode');
-      }
-      if (caps.supportsToolCalls) {
-        capList.push('tool_calls');
-      }
-      profiles.push({
-        profileId: `model-${caps.providerId}-${caps.modelId}`,
-        supportedTiers: ['T1', 'T2', 'T3', 'T4', 'T5'],
-        modelId: caps.modelId,
-        providerId: caps.providerId,
-        dataRegions: [...this.#allowedDataRegions],
-        capabilities: capList,
-        maxSensitivity: 'confidential',
-        qualityScore: 90,
-        expectedLatencyMs: 500,
-        expectedModelCostMicroUsd: nonNegativeMicroUsd(1_000n),
-      });
     }
 
     return profiles;

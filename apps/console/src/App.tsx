@@ -36,6 +36,7 @@ import {
   fetchManifests,
   fetchMemories,
   fetchMemoryConflicts,
+  fetchModelCatalog,
   fetchOrgRoutes,
   fetchOrgTree,
   fetchOverview,
@@ -173,6 +174,7 @@ import {
   type MailboxMessageDto,
   type MemoryConflictDto,
   type MemoryListEntryDto,
+  type ModelCatalogDto,
   type OfflineReplayDebugResultDto,
   type OperationWindowDto,
   type OperationalRetrospectiveDto,
@@ -278,6 +280,7 @@ export function App() {
   const [activeTab, setActiveTab] = useState<ConsoleTabId>('overview');
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [overview, setOverview] = useState<OverviewDto | null>(null);
+  const [modelCatalog, setModelCatalog] = useState<ModelCatalogDto | null>(null);
   const [approvals, setApprovals] = useState<readonly PendingApprovalDto[]>([]);
   const [events, setEvents] = useState<readonly OutboxEventDto[]>([]);
 
@@ -444,6 +447,7 @@ export function App() {
     retirementEvalAbortRef.current?.abort();
     retirementEvalAbortRef.current = null;
     setOrgTree(null);
+    setModelCatalog(null);
     setServices([]);
     setOrgRoutes([]);
     setMailbox([]);
@@ -543,6 +547,7 @@ export function App() {
       try {
         const [
           ov,
+          modelsRes,
           pending,
           tree,
           svcList,
@@ -594,6 +599,7 @@ export function App() {
           rollbackLogList,
         ] = await Promise.all([
           fetchOverview(tokenToUse, controller.signal),
+          fetchModelCatalog(tokenToUse, controller.signal).catch(() => null),
           fetchPendingApprovals(tokenToUse, controller.signal),
           fetchOrgTree(tokenToUse, controller.signal),
           fetchServiceContracts(tokenToUse, controller.signal),
@@ -700,6 +706,7 @@ export function App() {
         }
 
         setOverview(ov);
+        setModelCatalog(modelsRes);
         setApprovals(pending);
         setEvents([...recent].reverse());
         setOrgTree(tree);
@@ -1759,6 +1766,74 @@ export function App() {
                     Update Quota (CAS v{overview.quota.version})
                   </button>
                 </form>
+              </section>
+
+              <section className="panel">
+                <div className="section-header">
+                  <h2 className="section-title">Model Gateway Catalog</h2>
+                  <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                    {modelCatalog?.configured ? (
+                      <>
+                        <span className="pill pill-emerald">
+                          {modelCatalog.providerId ?? 'gateway'} · {modelCatalog.models.length}{' '}
+                          models
+                        </span>
+                        {modelCatalog.defaultModelId !== null && (
+                          <span className="pill pill-sky">
+                            default: {modelCatalog.defaultModelId}
+                          </span>
+                        )}
+                      </>
+                    ) : (
+                      <span className="pill pill-muted">Not Configured</span>
+                    )}
+                  </div>
+                </div>
+
+                {modelCatalog === null || !modelCatalog.configured || modelCatalog.models.length === 0 ? (
+                  <p className="empty-state">
+                    No model gateway configured (set OPC_MODEL_BASE_URL / OPC_MODEL_CATALOG_PRESET).
+                  </p>
+                ) : (
+                  <div style={{ overflowX: 'auto' }}>
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>Model ID</th>
+                          <th>Display Name</th>
+                          <th>Tiers</th>
+                          <th>Context / Max Out</th>
+                          <th>Input / 1M</th>
+                          <th>Output / 1M</th>
+                          <th>Quality</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {modelCatalog.models.map((m) => (
+                          <tr key={m.modelId}>
+                            <td className="mono">
+                              {m.modelId}{' '}
+                              {m.isDefault && <span className="pill pill-sky">DEFAULT</span>}
+                            </td>
+                            <td>{m.displayName}</td>
+                            <td className="mono">{m.supportedTiers.join(', ')}</td>
+                            <td className="mono tabular">
+                              {Math.round(m.maxContextTokens / 1000)}k /{' '}
+                              {Math.round(m.maxOutputTokens / 1000)}k
+                            </td>
+                            <td className="mono tabular">
+                              {formatMicroUsdString(m.inputMicroUsdPerMillion)}
+                            </td>
+                            <td className="mono tabular">
+                              {formatMicroUsdString(m.outputMicroUsdPerMillion)}
+                            </td>
+                            <td className="mono tabular">{m.qualityScore}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
               </section>
 
               <div className="two-col">

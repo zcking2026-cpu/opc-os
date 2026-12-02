@@ -128,6 +128,31 @@ export interface OverviewDto {
   readonly pendingApprovalsCount: number;
 }
 
+export interface ConfiguredModelCatalogItemDto {
+  readonly modelId: string;
+  readonly displayName: string;
+  readonly providerId: string;
+  readonly maxContextTokens: number;
+  readonly maxOutputTokens: number;
+  readonly supportsStreaming: boolean;
+  readonly supportsToolCalls: boolean;
+  readonly supportsJsonMode: boolean;
+  readonly inputMicroUsdPerMillion: string;
+  readonly outputMicroUsdPerMillion: string;
+  readonly supportedTiers: readonly string[];
+  readonly qualityScore: number;
+  readonly expectedLatencyMs: number;
+  readonly expectedModelCostMicroUsd: string;
+  readonly isDefault: boolean;
+}
+
+export interface ModelCatalogDto {
+  readonly configured: boolean;
+  readonly providerId: string | null;
+  readonly defaultModelId: string | null;
+  readonly models: readonly ConfiguredModelCatalogItemDto[];
+}
+
 export interface PendingApprovalDto {
   readonly approvalId: string;
   readonly companyId: string;
@@ -420,6 +445,16 @@ async function requestJson<T>(
 
 export async function fetchOverview(token: string, signal?: AbortSignal): Promise<OverviewDto> {
   return await requestJson<OverviewDto>('/api/overview', token, {
+    method: 'GET',
+    ...(signal !== undefined ? { signal } : {}),
+  });
+}
+
+export async function fetchModelCatalog(
+  token: string,
+  signal?: AbortSignal,
+): Promise<ModelCatalogDto> {
+  return await requestJson<ModelCatalogDto>('/api/models', token, {
     method: 'GET',
     ...(signal !== undefined ? { signal } : {}),
   });

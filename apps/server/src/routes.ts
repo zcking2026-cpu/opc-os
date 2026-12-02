@@ -10,14 +10,15 @@ import type {
   StagingCiVerificationPort,
   StagingPatchSandboxPort,
 } from '@opc/evolution';
-import type {
-  EmbeddingProviderPort,
-  LocalArtifactStore,
-  ManagedMcpGateway,
-  ModelGatewayPort,
-  SandboxRunnerPort,
-  SandboxedCodingRuntimeAdapter,
-  WebhookNotificationAdapter,
+import {
+  HttpModelGateway,
+  type EmbeddingProviderPort,
+  type LocalArtifactStore,
+  type ManagedMcpGateway,
+  type ModelGatewayPort,
+  type SandboxRunnerPort,
+  type SandboxedCodingRuntimeAdapter,
+  type WebhookNotificationAdapter,
 } from '@opc/gateway';
 import {
   CommandBus,
@@ -105,6 +106,31 @@ export interface OverviewResponse {
   };
   readonly tasks: readonly TaskDetailView[];
   readonly pendingApprovalsCount: number;
+}
+
+export interface ConfiguredModelCatalogItemView {
+  readonly modelId: string;
+  readonly displayName: string;
+  readonly providerId: string;
+  readonly maxContextTokens: number;
+  readonly maxOutputTokens: number;
+  readonly supportsStreaming: boolean;
+  readonly supportsToolCalls: boolean;
+  readonly supportsJsonMode: boolean;
+  readonly inputMicroUsdPerMillion: string;
+  readonly outputMicroUsdPerMillion: string;
+  readonly supportedTiers: readonly string[];
+  readonly qualityScore: number;
+  readonly expectedLatencyMs: number;
+  readonly expectedModelCostMicroUsd: string;
+  readonly isDefault: boolean;
+}
+
+export interface ModelCatalogResponse {
+  readonly configured: boolean;
+  readonly providerId: string | null;
+  readonly defaultModelId: string | null;
+  readonly models: readonly ConfiguredModelCatalogItemView[];
 }
 
 export interface RegisterOpcRoutesOptions {
@@ -686,6 +712,88 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
           targetType: 'company',
           targetId: tx.companyId,
           auditSummary: 'Read founder overview snapshot',
+        };
+      },
+    });
+
+    return await reply.code(200).send(execResult.result);
+  });
+
+  // GET /api/models — Configured model gateway catalog (read-only authorized view)
+  app.get('/api/models', async (request, reply) => {
+    const auth = await authenticateBearerRequest(pool, request);
+
+    const execResult = await bus.execute<ModelCatalogResponse>({
+      command: 'QueryAuthorizedView',
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      payload: { view: 'ModelCatalog' },
+      handler: async (tx) => {
+        if (modelGateway === undefined) {
+          return {
+            result: {
+              configured: false,
+              providerId: null,
+              defaultModelId: null,
+              models: [],
+            },
+            targetType: 'company',
+            targetId: tx.companyId,
+            auditSummary: 'Read model gateway catalog (unconfigured)',
+          };
+        }
+
+        const primaryCaps = modelGateway.describe();
+        let models: ConfiguredModelCatalogItemView[];
+        if (modelGateway instanceof HttpModelGateway) {
+          models = modelGateway.getCatalog().map((entry) => ({
+            modelId: entry.modelId,
+            displayName: entry.displayName,
+            providerId: entry.providerId,
+            maxContextTokens: entry.maxContextTokens,
+            maxOutputTokens: entry.maxOutputTokens,
+            supportsStreaming: entry.supportsStreaming,
+            supportsToolCalls: entry.supportsToolCalls,
+            supportsJsonMode: entry.supportsJsonMode,
+            inputMicroUsdPerMillion: entry.pricing.inputMicroUsdPerMillion.toString(),
+            outputMicroUsdPerMillion: entry.pricing.outputMicroUsdPerMillion.toString(),
+            supportedTiers: [...entry.supportedTiers],
+            qualityScore: entry.qualityScore,
+            expectedLatencyMs: entry.expectedLatencyMs,
+            expectedModelCostMicroUsd: entry.expectedModelCostMicroUsd.toString(),
+            isDefault: entry.modelId === primaryCaps.modelId,
+          }));
+        } else {
+          const listed = modelGateway.listModels?.() ?? [primaryCaps];
+          models = listed.map((caps) => ({
+            modelId: caps.modelId,
+            displayName: caps.modelId,
+            providerId: caps.providerId,
+            maxContextTokens: caps.maxContextTokens,
+            maxOutputTokens: caps.maxOutputTokens,
+            supportsStreaming: caps.supportsStreaming,
+            supportsToolCalls: caps.supportsToolCalls,
+            supportsJsonMode: caps.supportsJsonMode,
+            inputMicroUsdPerMillion: '0',
+            outputMicroUsdPerMillion: '0',
+            supportedTiers: ['T1', 'T2', 'T3', 'T4', 'T5'],
+            qualityScore: 90,
+            expectedLatencyMs: 500,
+            expectedModelCostMicroUsd: '1000',
+            isDefault: caps.modelId === primaryCaps.modelId,
+          }));
+        }
+
+        return {
+          result: {
+            configured: true,
+            providerId: primaryCaps.providerId,
+            defaultModelId: primaryCaps.modelId,
+            models,
+          },
+          targetType: 'company',
+          targetId: tx.companyId,
+          auditSummary: `Read model gateway catalog (${models.length} models)`,
         };
       },
     });

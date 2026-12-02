@@ -12,9 +12,16 @@ import {
   ManagedMcpGateway,
   SandboxedCodingRuntimeAdapter,
   WebhookNotificationAdapter,
+  buildPricingMapFromCatalog,
   createSandboxScriptTool,
+  fetchOpenAiModelsCatalog,
+  resolveModelCatalogPreset,
+  type ModelCatalogEntry,
+  type ModelExecutionTier,
+  type ModelPricing,
 } from '@opc/gateway';
 import { CommandBus, createPgPool } from '@opc/kernel';
+import { nonNegativeMicroUsd } from '@opc/shared';
 import {
   DEFAULT_DR_MIGRATIONS_DIR,
   FileExternalEpochAnchor,
@@ -88,6 +95,135 @@ export interface ProductionServerEnvOverrides {
   readonly repoRoot?: string;
   readonly selfRdSuitesDir?: string;
   readonly autoStartWorkers?: boolean;
+  readonly discoveredModels?: readonly ModelCatalogEntry[];
+}
+
+const ALLOWED_MODEL_TIERS: ReadonlySet<string> = new Set(['T1', 'T2', 'T3', 'T4', 'T5']);
+
+function parsePrefixFilters(raw: string | undefined): readonly string[] {
+  if (raw === undefined || raw.trim().length === 0) {
+    return [];
+  }
+  return raw
+    .split(',')
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+}
+
+function parseModelCatalogJson(
+  raw: string,
+  defaultProviderId: string,
+  fallbackPricing: ModelPricing,
+): readonly ModelCatalogEntry[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    throw new Error(
+      `Invalid OPC_MODEL_CATALOG_JSON: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  if (!Array.isArray(parsed)) {
+    throw new Error('OPC_MODEL_CATALOG_JSON must be a JSON array of model definitions');
+  }
+
+  const entries: ModelCatalogEntry[] = [];
+  for (const item of parsed) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      throw new Error('Each OPC_MODEL_CATALOG_JSON entry must be a JSON object');
+    }
+    const rec = item as Record<string, unknown>;
+    const rawId = rec['modelId'] ?? rec['id'];
+    if (typeof rawId !== 'string' || rawId.trim().length === 0) {
+      throw new Error('Each OPC_MODEL_CATALOG_JSON entry must define a non-empty id/modelId');
+    }
+    const modelId = rawId.trim();
+    const displayName =
+      typeof rec['displayName'] === 'string' && rec['displayName'].trim().length > 0
+        ? rec['displayName'].trim()
+        : modelId;
+    const providerId =
+      typeof rec['providerId'] === 'string' && rec['providerId'].trim().length > 0
+        ? rec['providerId'].trim()
+        : defaultProviderId;
+    const inputMicroUsdPerMillion = parseNonNegativeBigIntEnv(
+      rec['inputMicroUsdPerMillion'] !== undefined ? String(rec['inputMicroUsdPerMillion']) : undefined,
+      fallbackPricing.inputMicroUsdPerMillion,
+    );
+    const outputMicroUsdPerMillion = parseNonNegativeBigIntEnv(
+      rec['outputMicroUsdPerMillion'] !== undefined
+        ? String(rec['outputMicroUsdPerMillion'])
+        : undefined,
+      fallbackPricing.outputMicroUsdPerMillion,
+    );
+    const rawTiers = Array.isArray(rec['supportedTiers'])
+      ? rec['supportedTiers'].filter(
+          (t): t is ModelExecutionTier => typeof t === 'string' && ALLOWED_MODEL_TIERS.has(t),
+        )
+      : (['T1', 'T2', 'T3', 'T4', 'T5'] as const);
+    const supportedTiers: readonly ModelExecutionTier[] =
+      rawTiers.length > 0 ? rawTiers : ['T1', 'T2', 'T3', 'T4', 'T5'];
+
+    entries.push({
+      modelId,
+      displayName,
+      providerId,
+      pricing: { inputMicroUsdPerMillion, outputMicroUsdPerMillion },
+      maxContextTokens:
+        typeof rec['maxContextTokens'] === 'number' &&
+        Number.isInteger(rec['maxContextTokens']) &&
+        rec['maxContextTokens'] > 0
+          ? rec['maxContextTokens']
+          : 128_000,
+      maxOutputTokens:
+        typeof rec['maxOutputTokens'] === 'number' &&
+        Number.isInteger(rec['maxOutputTokens']) &&
+        rec['maxOutputTokens'] > 0
+          ? rec['maxOutputTokens']
+          : 16_384,
+      supportsStreaming:
+        typeof rec['supportsStreaming'] === 'boolean' ? rec['supportsStreaming'] : true,
+      supportsToolCalls:
+        typeof rec['supportsToolCalls'] === 'boolean' ? rec['supportsToolCalls'] : true,
+      supportsJsonMode:
+        typeof rec['supportsJsonMode'] === 'boolean' ? rec['supportsJsonMode'] : true,
+      supportedTiers,
+      qualityScore:
+        typeof rec['qualityScore'] === 'number' && Number.isFinite(rec['qualityScore'])
+          ? rec['qualityScore']
+          : 90,
+      expectedLatencyMs:
+        typeof rec['expectedLatencyMs'] === 'number' &&
+        Number.isFinite(rec['expectedLatencyMs']) &&
+        rec['expectedLatencyMs'] >= 0
+          ? rec['expectedLatencyMs']
+          : 500,
+      expectedModelCostMicroUsd: nonNegativeMicroUsd(
+        parseNonNegativeBigIntEnv(
+          rec['expectedModelCostMicroUsd'] !== undefined
+            ? String(rec['expectedModelCostMicroUsd'])
+            : undefined,
+          1_000n,
+        ),
+      ),
+    });
+  }
+  return entries;
+}
+
+function mergeCatalogEntries(
+  ...lists: readonly (readonly ModelCatalogEntry[] | undefined)[]
+): readonly ModelCatalogEntry[] {
+  const byId = new Map<string, ModelCatalogEntry>();
+  for (const list of lists) {
+    if (list === undefined) {
+      continue;
+    }
+    for (const entry of list) {
+      byId.set(entry.modelId, entry);
+    }
+  }
+  return [...byId.values()];
 }
 
 /**
@@ -196,7 +332,15 @@ export function createProductionServerDepsFromEnv(
 
   const modelBaseUrl = env['OPC_MODEL_BASE_URL']?.trim();
   const modelApiKey = env['OPC_MODEL_API_KEY']?.trim();
-  const defaultModel = env['OPC_MODEL_DEFAULT']?.trim() || DEFAULT_MODEL_ID;
+  const catalogPresetRaw = env['OPC_MODEL_CATALOG_PRESET']?.trim();
+  const catalogJsonRaw = env['OPC_MODEL_CATALOG_JSON']?.trim();
+  const explicitProviderId = env['OPC_MODEL_PROVIDER_ID']?.trim();
+  const inferredProviderId =
+    explicitProviderId !== undefined && explicitProviderId.length > 0
+      ? explicitProviderId
+      : catalogPresetRaw !== undefined && catalogPresetRaw.toLowerCase().startsWith('magpie')
+        ? 'magpie'
+        : undefined;
   const inputMicroUsdPerMillion = parseNonNegativeBigIntEnv(
     env['OPC_MODEL_INPUT_MICRO_USD_PER_M'],
     DEFAULT_INPUT_PRICE_MICRO_USD_PER_M,
@@ -205,18 +349,52 @@ export function createProductionServerDepsFromEnv(
     env['OPC_MODEL_OUTPUT_MICRO_USD_PER_M'],
     DEFAULT_OUTPUT_PRICE_MICRO_USD_PER_M,
   );
+  const fallbackModelPricing: ModelPricing = {
+    inputMicroUsdPerMillion,
+    outputMicroUsdPerMillion,
+  };
+
+  const presetCatalog =
+    catalogPresetRaw !== undefined && catalogPresetRaw.length > 0
+      ? resolveModelCatalogPreset(catalogPresetRaw)
+      : undefined;
+  const jsonCatalog =
+    catalogJsonRaw !== undefined && catalogJsonRaw.length > 0
+      ? parseModelCatalogJson(
+          catalogJsonRaw,
+          inferredProviderId ?? 'http-openai',
+          fallbackModelPricing,
+        )
+      : undefined;
+  const mergedCatalog = mergeCatalogEntries(presetCatalog, overrides.discoveredModels, jsonCatalog);
+
+  const explicitDefaultModel = env['OPC_MODEL_DEFAULT']?.trim();
+  const defaultModel =
+    explicitDefaultModel !== undefined && explicitDefaultModel.length > 0
+      ? explicitDefaultModel
+      : mergedCatalog.some((m) => m.modelId === 'codex/gpt-6.2-sol')
+        ? 'codex/gpt-6.2-sol'
+        : mergedCatalog[0]?.modelId ?? DEFAULT_MODEL_ID;
+
+  const catalogPricing = buildPricingMapFromCatalog(mergedCatalog);
+  const pricingByModel: Record<string, ModelPricing> = {
+    ...catalogPricing,
+    ...(!Object.hasOwn(catalogPricing, defaultModel)
+      ? {
+          [defaultModel]: fallbackModelPricing,
+        }
+      : {}),
+  };
+
   const modelGateway =
     modelBaseUrl !== undefined && modelBaseUrl.length > 0
       ? new HttpModelGateway({
           baseUrl: modelBaseUrl,
           ...(modelApiKey !== undefined && modelApiKey.length > 0 ? { apiKey: modelApiKey } : {}),
+          ...(inferredProviderId !== undefined ? { providerId: inferredProviderId } : {}),
           defaultModel,
-          pricingByModel: {
-            [defaultModel]: {
-              inputMicroUsdPerMillion,
-              outputMicroUsdPerMillion,
-            },
-          },
+          pricingByModel,
+          ...(mergedCatalog.length > 0 ? { models: mergedCatalog } : {}),
         })
       : undefined;
 
@@ -267,7 +445,37 @@ export async function startServerFromEnv(): Promise<void> {
   const host = process.env['HOST']?.trim() || DEFAULT_HOST;
   const port = parsePort(process.env['PORT']);
 
-  const deps = createProductionServerDepsFromEnv(process.env);
+  const modelBaseUrl = process.env['OPC_MODEL_BASE_URL']?.trim();
+  const discoverModels = process.env['OPC_MODEL_DISCOVER']?.trim() === '1';
+  let discoveredModels: readonly ModelCatalogEntry[] | undefined;
+
+  if (modelBaseUrl !== undefined && modelBaseUrl.length > 0 && discoverModels) {
+    const modelApiKey = process.env['OPC_MODEL_API_KEY']?.trim();
+    const prefixFilters = parsePrefixFilters(process.env['OPC_MODEL_FILTER_PREFIXES']);
+    const providerId =
+      process.env['OPC_MODEL_PROVIDER_ID']?.trim() ||
+      (process.env['OPC_MODEL_CATALOG_PRESET']?.trim().toLowerCase().startsWith('magpie')
+        ? 'magpie'
+        : undefined);
+    try {
+      discoveredModels = await fetchOpenAiModelsCatalog({
+        baseUrl: modelBaseUrl,
+        ...(modelApiKey !== undefined && modelApiKey.length > 0 ? { apiKey: modelApiKey } : {}),
+        ...(prefixFilters.length > 0 ? { prefixFilters } : {}),
+        ...(providerId !== undefined ? { providerId } : {}),
+      });
+    } catch (error: unknown) {
+      const detail = error instanceof Error ? error.message : String(error);
+      process.stderr.write(
+        `Warning: OPC_MODEL_DISCOVER failed (${detail}); falling back to configured preset/default model\n`,
+      );
+    }
+  }
+
+  const deps = createProductionServerDepsFromEnv(
+    process.env,
+    discoveredModels !== undefined ? { discoveredModels } : {},
+  );
   const app = createOpcServer(deps);
 
   const shutdown = async (): Promise<void> => {
@@ -281,6 +489,13 @@ export async function startServerFromEnv(): Promise<void> {
 
   const address = await app.listen({ host, port });
   process.stdout.write(`OPC OS Server listening at ${address}\n`);
+  if (deps.modelGateway instanceof HttpModelGateway) {
+    const caps = deps.modelGateway.describe();
+    const catalog = deps.modelGateway.getCatalog();
+    process.stdout.write(
+      `OPC OS Model Gateway: ${caps.providerId} (${catalog.length} models, default=${caps.modelId})\n`,
+    );
+  }
 }
 
 if (isExecutedDirectly()) {

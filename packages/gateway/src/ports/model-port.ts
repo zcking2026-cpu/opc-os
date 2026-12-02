@@ -78,5 +78,6 @@ export type ModelStreamEvent =
  */
 export interface ModelGatewayPort {
   describe(): ModelCapabilities;
+  listModels?(): readonly ModelCapabilities[];
   invokeStream(req: ModelInvokeRequest, signal?: AbortSignal): AsyncIterable<ModelStreamEvent>;
 }
