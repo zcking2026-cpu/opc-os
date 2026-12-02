@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type { Stats } from 'node:fs';
+import { createReadStream, createWriteStream, type Stats, type WriteStream } from 'node:fs';
 import { lstat, mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, posix, relative, resolve, sep, win32 } from 'node:path';
 import { OpcError } from '@opc/shared';
@@ -20,7 +20,26 @@ export interface WriteArtifactContentInput {
 }
 
 /**
- * Content-addressed receipt returned by `LocalArtifactStore.writeContent`.
+ * Input for streaming content into `LocalArtifactStore` with bounded disk/memory usage.
+ */
+export interface WriteArtifactStreamInput {
+  readonly companyId: string;
+  readonly logicalId: string;
+  readonly stream: AsyncIterable<Uint8Array>;
+  readonly maxBytes: number;
+  readonly signal?: AbortSignal;
+}
+
+/**
+ * Verified on-disk path and byte length returned by `LocalArtifactStore.resolveVerifiedPath`.
+ */
+export interface VerifiedArtifactPath {
+  readonly path: string;
+  readonly byteLength: number;
+}
+
+/**
+ * Content-addressed receipt returned by `LocalArtifactStore.writeContent` or `writeStream`.
  */
 export interface StoredArtifactReceipt {
   readonly storageRef: string;
@@ -230,6 +249,126 @@ async function resolveSafeExistingFile(
   return realTarget;
 }
 
+async function hashFileStreaming(filePath: string): Promise<string> {
+  const hash = createHash('sha256');
+  const stream = createReadStream(filePath);
+  for await (const chunk of stream) {
+    hash.update(chunk as Buffer);
+  }
+  return hash.digest('hex');
+}
+
+async function destroyWriteStreamAndWait(ws: WriteStream): Promise<void> {
+  if (ws.closed) {
+    return;
+  }
+  await new Promise<void>((resolveClose) => {
+    const done = (): void => {
+      ws.off('close', done);
+      ws.off('error', done);
+      resolveClose();
+    };
+    ws.once('close', done);
+    ws.once('error', done);
+    ws.destroy();
+  });
+}
+
+async function finishWriteStreamAndWait(ws: WriteStream): Promise<void> {
+  if (ws.closed) {
+    return;
+  }
+  await new Promise<void>((resolveFinish, rejectFinish) => {
+    let finished = false;
+    const cleanup = (): void => {
+      ws.off('error', onError);
+      ws.off('finish', onFinish);
+      ws.off('close', onClose);
+    };
+    const onError = (err: Error): void => {
+      cleanup();
+      rejectFinish(err);
+    };
+    const onFinish = (): void => {
+      finished = true;
+    };
+    const onClose = (): void => {
+      cleanup();
+      if (finished || ws.writableFinished) {
+        resolveFinish();
+      } else {
+        rejectFinish(new Error('Write stream closed before finishing'));
+      }
+    };
+    ws.once('error', onError);
+    ws.once('finish', onFinish);
+    ws.once('close', onClose);
+    ws.end();
+  });
+}
+
+async function writeChunkToStream(ws: WriteStream, chunk: Buffer): Promise<void> {
+  if (chunk.byteLength === 0) {
+    return;
+  }
+  if (ws.destroyed || ws.closed) {
+    throw new Error('Artifact write stream is closed');
+  }
+  await new Promise<void>((resolveWrite, rejectWrite) => {
+    const onError = (err: Error): void => {
+      ws.off('drain', onDrain);
+      rejectWrite(err);
+    };
+    const onDrain = (): void => {
+      ws.off('error', onError);
+      resolveWrite();
+    };
+    ws.once('error', onError);
+    const ok = ws.write(chunk, (err) => {
+      if (err !== null && err !== undefined) {
+        ws.off('error', onError);
+        ws.off('drain', onDrain);
+        rejectWrite(err);
+      }
+    });
+    if (ok) {
+      ws.off('error', onError);
+      resolveWrite();
+    } else {
+      ws.once('drain', onDrain);
+    }
+  });
+}
+
+async function nextIteratorResultWithAbort<T>(
+  iterator: AsyncIterator<T>,
+  signal: AbortSignal | undefined,
+  logicalId: string,
+): Promise<IteratorResult<T>> {
+  if (signal === undefined) {
+    return await iterator.next();
+  }
+  if (signal.aborted) {
+    throw new OpcError('VALIDATION_ERROR', 'Artifact stream aborted', { logicalId });
+  }
+  return await new Promise<IteratorResult<T>>((resolveNext, rejectNext) => {
+    const onAbort = (): void => {
+      rejectNext(new OpcError('VALIDATION_ERROR', 'Artifact stream aborted', { logicalId }));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    iterator.next().then(
+      (res) => {
+        signal.removeEventListener('abort', onAbort);
+        resolveNext(res);
+      },
+      (err: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        rejectNext(err);
+      },
+    );
+  });
+}
+
 async function resolveSafeRootDir(
   rootDir: string,
   createIfMissing: boolean,
@@ -348,6 +487,205 @@ export class LocalArtifactStore {
       storageRef,
       contentHash,
       byteLength: payload.byteLength,
+    };
+  }
+
+  async writeStream(input: WriteArtifactStreamInput): Promise<StoredArtifactReceipt> {
+    validateCompanyIdToken(input.companyId);
+    validateRelativeSegments(input.logicalId, 'logicalId');
+    if (!Number.isSafeInteger(input.maxBytes) || input.maxBytes <= 0) {
+      throw new OpcError('VALIDATION_ERROR', 'Artifact stream maxBytes must be a positive integer', {
+        maxBytes: input.maxBytes,
+      });
+    }
+    if (input.signal?.aborted) {
+      throw new OpcError('VALIDATION_ERROR', 'Artifact stream aborted', {
+        logicalId: input.logicalId,
+      });
+    }
+
+    const realRoot = await resolveSafeRootDir(this.rootDir, true);
+    const stagingDir = await ensureSafeContainedDirectory(realRoot, ['.staging']);
+    const tempPath = join(stagingDir, `stream-${randomUUID()}.tmp`);
+
+    const hash = createHash('sha256');
+    let byteLength = 0;
+
+    const ws = createWriteStream(tempPath, { flags: 'wx' });
+    let streamError: unknown;
+    ws.on('error', (err) => {
+      streamError = err;
+    });
+
+    const iterator = input.stream[Symbol.asyncIterator]();
+    let streamClosedCleanly = false;
+
+    try {
+      while (true) {
+        if (streamError !== undefined) {
+          throw streamError;
+        }
+        const next = await nextIteratorResultWithAbort(iterator, input.signal, input.logicalId);
+        if (next.done) {
+          break;
+        }
+        if (input.signal?.aborted) {
+          throw new OpcError('VALIDATION_ERROR', 'Artifact stream aborted', {
+            logicalId: input.logicalId,
+          });
+        }
+        const rawChunk = next.value;
+        if (!(rawChunk instanceof Uint8Array)) {
+          throw new OpcError('VALIDATION_ERROR', 'Artifact stream chunk must be a Uint8Array', {
+            logicalId: input.logicalId,
+          });
+        }
+        const chunkBuf = Buffer.from(rawChunk.buffer, rawChunk.byteOffset, rawChunk.byteLength);
+        const nextByteLength = byteLength + chunkBuf.byteLength;
+        if (nextByteLength > input.maxBytes) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            `Artifact stream exceeded maxBytes (${input.maxBytes})`,
+            {
+              logicalId: input.logicalId,
+              maxBytes: input.maxBytes,
+              byteLength: nextByteLength,
+            },
+          );
+        }
+        if (chunkBuf.byteLength > 0) {
+          hash.update(chunkBuf);
+          await writeChunkToStream(ws, chunkBuf);
+          byteLength = nextByteLength;
+        }
+      }
+
+      if (streamError !== undefined) {
+        throw streamError;
+      }
+      if (input.signal?.aborted) {
+        throw new OpcError('VALIDATION_ERROR', 'Artifact stream aborted', {
+          logicalId: input.logicalId,
+        });
+      }
+
+      await finishWriteStreamAndWait(ws);
+      streamClosedCleanly = true;
+
+      const contentHash = hash.digest('hex');
+      const prefix = contentHash.slice(0, 2);
+      const storageRef = `blobs/${prefix}/${contentHash}`;
+
+      const blobDir = await ensureSafeContainedDirectory(realRoot, ['blobs', prefix]);
+      const blobPath = join(blobDir, contentHash);
+
+      const existingStat = await lstat(blobPath).catch((error: unknown) => {
+        if (isErrnoException(error) && error.code === 'ENOENT') {
+          return null;
+        }
+        throw error;
+      });
+
+      if (existingStat !== null) {
+        if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            'Refusing symlink or non-file at existing blob path',
+            { storageRef },
+          );
+        }
+        const existingHash = await hashFileStreaming(blobPath);
+        if (existingHash !== contentHash) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            'Artifact content hash mismatch (tampering detected)',
+            {
+              storageRef,
+              expectedContentHash: contentHash,
+              actualContentHash: existingHash,
+            },
+          );
+        }
+        return {
+          storageRef,
+          contentHash,
+          byteLength,
+        };
+      }
+
+      try {
+        await rename(tempPath, blobPath);
+      } catch (renameErr: unknown) {
+        // Handle concurrent write of the exact same content hash cleanly.
+        const racedStat = await lstat(blobPath).catch(() => null);
+        if (racedStat !== null && !racedStat.isSymbolicLink() && racedStat.isFile()) {
+          const racedHash = await hashFileStreaming(blobPath);
+          if (racedHash === contentHash) {
+            return {
+              storageRef,
+              contentHash,
+              byteLength,
+            };
+          }
+        }
+        throw renameErr;
+      }
+
+      return {
+        storageRef,
+        contentHash,
+        byteLength,
+      };
+    } catch (err: unknown) {
+      if (typeof iterator.return === 'function') {
+        await iterator.return().catch(() => undefined);
+      }
+      if (!streamClosedCleanly) {
+        await destroyWriteStreamAndWait(ws);
+      }
+      throw err;
+    } finally {
+      if (!streamClosedCleanly) {
+        await destroyWriteStreamAndWait(ws);
+      }
+      await rm(tempPath, { force: true }).catch(() => undefined);
+    }
+  }
+
+  async resolveVerifiedPath(
+    storageRef: string,
+    expectedContentHash: string,
+  ): Promise<VerifiedArtifactPath> {
+    const validExpectedHash = validateSha256Hex(expectedContentHash, 'expectedContentHash');
+    const segments = validateRelativeSegments(storageRef, 'storageRef');
+
+    const realRoot = await resolveSafeRootDir(this.rootDir, false, storageRef);
+    const safeTarget = await resolveSafeExistingFile(realRoot, segments, storageRef);
+    const targetStat = await lstat(safeTarget);
+    if (targetStat.isSymbolicLink() || !targetStat.isFile()) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `Artifact target is not a safe regular file: ${storageRef}`,
+        { storageRef },
+      );
+    }
+
+    const actualHash = await hashFileStreaming(safeTarget);
+    if (actualHash !== validExpectedHash) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'Artifact content hash mismatch (tampering detected)',
+        {
+          storageRef,
+          expectedContentHash: validExpectedHash,
+          actualContentHash: actualHash,
+        },
+      );
+    }
+
+    return {
+      path: safeTarget,
+      byteLength: targetStat.size,
     };
   }
 

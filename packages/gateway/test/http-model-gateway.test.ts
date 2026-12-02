@@ -4,6 +4,9 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { OpcError, nonNegativeMicroUsd } from '@opc/shared';
 import {
   HttpModelGateway,
+  MAGPIE_CODEX_MODELS,
+  buildPricingMapFromCatalog,
+  fetchOpenAiModelsCatalog,
   type ModelGatewayPort,
   type ModelStreamEvent,
 } from '../src/index.js';
@@ -408,5 +411,129 @@ describe('HttpModelGateway', () => {
     expect((authErr as OpcError).code).toBe('UNAUTHORIZED');
     expect((authErr as Error).message).not.toContain(secretKey);
     expect(JSON.stringify(authErr)).not.toContain(secretKey);
+  });
+
+  it('serializes user contentParts into OpenAI multimodal array while preserving tool message serialization and vision capabilities', async () => {
+    const server = await startLoopbackServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+      res.write('data: {"id":"1","choices":[{"delta":{"content":"Described image"}}]}\n\n');
+      res.write(
+        'data: {"id":"2","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1500,"completion_tokens":10}}\n\n',
+      );
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+    activeClose = server.close;
+
+    const gateway = new HttpModelGateway({
+      baseUrl: server.baseUrl,
+      apiKey: 'sk-vision-test',
+      providerId: 'magpie',
+      defaultModel: 'codex/gpt-6.2-sol',
+      pricingByModel: buildPricingMapFromCatalog(MAGPIE_CODEX_MODELS),
+      models: MAGPIE_CODEX_MODELS,
+    });
+
+    // Vision capability metadata propagated from MAGPIE_CODEX_MODELS
+    expect(gateway.describe().supportsVision).toBe(true);
+    expect(gateway.describe().maxImageInputTokensEstimate).toBe(1_500);
+    expect(gateway.listModels().every((m) => m.supportsVision === true)).toBe(true);
+    expect(gateway.listModels().every((m) => m.maxImageInputTokensEstimate === 1_500)).toBe(true);
+
+    const events: ModelStreamEvent[] = [];
+    for await (const ev of gateway.invokeStream({
+      requestId: 'req-multimodal',
+      messages: [
+        { role: 'system', content: 'You are a vision analyst.' },
+        {
+          role: 'user',
+          content: 'Describe this chart',
+          contentParts: [
+            { type: 'text', text: 'Describe this chart' },
+            {
+              type: 'image_url',
+              imageUrl: { url: 'data:image/png;base64,iVBORw0KGgo=', detail: 'high' },
+            },
+            {
+              type: 'image_url',
+              imageUrl: { url: 'data:image/jpeg;base64,/9j/4AAQ' },
+            },
+          ],
+        },
+        { role: 'tool', name: 'inspect_media', content: '{"width":800,"height":600}' },
+      ],
+    })) {
+      events.push(ev);
+    }
+
+    expect(server.requests).toHaveLength(1);
+    const body = JSON.parse(server.requests[0]!.bodyText) as {
+      readonly messages: readonly Record<string, unknown>[];
+    };
+    expect(body.messages).toEqual([
+      { role: 'system', content: 'You are a vision analyst.' },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Describe this chart' },
+          {
+            type: 'image_url',
+            image_url: { url: 'data:image/png;base64,iVBORw0KGgo=', detail: 'high' },
+          },
+          {
+            type: 'image_url',
+            image_url: { url: 'data:image/jpeg;base64,/9j/4AAQ' },
+          },
+        ],
+      },
+      {
+        role: 'user',
+        content: '[Tool Result: inspect_media]\n{"width":800,"height":600}',
+      },
+    ]);
+
+    const done = events.find(
+      (e): e is Extract<ModelStreamEvent, { type: 'done' }> => e.type === 'done',
+    );
+    expect(done?.fullText).toBe('Described image');
+
+    // Catalog vision detection via input_modalities and architecture.modality + preset preservation
+    const fetchedCatalog = await fetchOpenAiModelsCatalog({
+      baseUrl: 'http://127.0.0.1:3425/v1',
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 'codex/gpt-6.2-sol',
+                pricing: { prompt: '0.000002', completion: '0.00001' },
+              },
+              {
+                id: 'custom/vision-modalities',
+                input_modalities: ['text', 'image'],
+                pricing: { prompt: '0.000001', completion: '0.000004' },
+              },
+              {
+                id: 'custom/vision-arch',
+                architecture: { modality: 'text+image->text' },
+                pricing: { prompt: '0.000001', completion: '0.000004' },
+              },
+              {
+                id: 'custom/text-only',
+                input_modalities: ['text'],
+                pricing: { prompt: '0.000001', completion: '0.000004' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+    });
+
+    const byId = new Map(fetchedCatalog.map((m) => [m.modelId, m]));
+    expect(byId.get('codex/gpt-6.2-sol')?.supportsVision).toBe(true);
+    expect(byId.get('codex/gpt-6.2-sol')?.maxImageInputTokensEstimate).toBe(1_500);
+    expect(byId.get('custom/vision-modalities')?.supportsVision).toBe(true);
+    expect(byId.get('custom/vision-arch')?.supportsVision).toBe(true);
+    expect(byId.get('custom/text-only')?.supportsVision).toBeUndefined();
   });
 });

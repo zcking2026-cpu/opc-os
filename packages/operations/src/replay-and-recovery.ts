@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
+import { createReadStream } from 'node:fs';
 import { mkdir, open, readFile, rename, rm, stat } from 'node:fs/promises';
 import { hostname, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -571,6 +572,23 @@ interface RawRecoveryDrillRow {
   readonly created_at: Date | string;
 }
 
+const MAX_INLINE_MEDIA_BLOB_BYTES = 2 * 1024 * 1024;
+const MAX_TOTAL_INLINE_BLOB_BYTES = 16 * 1024 * 1024;
+
+interface RawMediaAttachmentRow {
+  readonly id: string;
+  readonly thread_id: string | null;
+  readonly task_id: string | null;
+  readonly direction: string;
+  readonly safe_filename: string;
+  readonly media_kind: string;
+  readonly mime_type: string;
+  readonly byte_length: string | number;
+  readonly content_hash: string;
+  readonly storage_ref: string;
+  readonly created_at: Date | string;
+}
+
 interface BackupManifestArtifactEntry {
   readonly artifactVersionId: string;
   readonly taskId: string;
@@ -579,6 +597,20 @@ interface BackupManifestArtifactEntry {
   readonly contentHash: string;
   readonly storageRef: string;
   readonly byteLength: string;
+}
+
+interface BackupManifestMediaEntry {
+  readonly mediaAttachmentId: string;
+  readonly threadId: string | null;
+  readonly taskId: string | null;
+  readonly direction: string;
+  readonly safeFilename: string;
+  readonly mediaKind: string;
+  readonly mimeType: string;
+  readonly contentHash: string;
+  readonly storageRef: string;
+  readonly byteLength: string;
+  readonly sidecar: boolean;
 }
 
 interface BackupManifestArtifactBlob {
@@ -613,6 +645,7 @@ interface BackupManifestDocument {
   readonly createdAtIso: string;
   readonly createdByPrincipalId: PrincipalId;
   readonly artifactVersions: readonly BackupManifestArtifactEntry[];
+  readonly mediaAttachments?: readonly BackupManifestMediaEntry[];
   readonly artifactBlobs?: readonly BackupManifestArtifactBlob[];
   readonly tableDump?: readonly BackupManifestTableDumpEntry[];
   readonly memoryRevocations: readonly BackupManifestRevocationEntry[];
@@ -3298,6 +3331,135 @@ function mapBackupSnapshotRow(row: RawBackupSnapshotRow): BackupSnapshotView {
   };
 }
 
+async function tableExistsInClient(client: PoolClient, qualifiedName: string): Promise<boolean> {
+  const res = await client.query<{ readonly reg: string | null }>(
+    'SELECT to_regclass($1) AS reg',
+    [qualifiedName],
+  );
+  const reg = res.rows[0]?.reg;
+  return reg !== null && reg !== undefined;
+}
+
+async function restoreManifestMediaBlobs(params: {
+  readonly companyId: CompanyId;
+  readonly mediaAttachments: readonly BackupManifestMediaEntry[] | undefined;
+  readonly restoredInlineRefs: ReadonlyMap<string, string>;
+  readonly sourceArtifactStore: LocalArtifactStore;
+  readonly targetArtifactStore: LocalArtifactStore;
+  readonly errors: string[];
+}): Promise<void> {
+  const {
+    companyId: targetCompanyId,
+    mediaAttachments,
+    restoredInlineRefs,
+    sourceArtifactStore,
+    targetArtifactStore,
+    errors,
+  } = params;
+  if (!Array.isArray(mediaAttachments) || mediaAttachments.length === 0) {
+    return;
+  }
+
+  const restoredSidecarRefs = new Set<string>();
+  for (const media of mediaAttachments) {
+    const inlineHash = restoredInlineRefs.get(media.storageRef);
+    if (inlineHash !== undefined) {
+      if (inlineHash !== media.contentHash) {
+        errors.push(`restore_media_hash_mismatch(${media.mediaAttachmentId})`);
+        continue;
+      }
+      try {
+        await targetArtifactStore.resolveVerifiedPath(media.storageRef, media.contentHash);
+      } catch (error) {
+        errors.push(
+          error instanceof Error
+            ? `restore_media(${media.mediaAttachmentId}):${error.message}`
+            : `restore_media(${media.mediaAttachmentId}):verification_failed`,
+        );
+      }
+      continue;
+    }
+
+    if (media.sidecar === true) {
+      if (restoredSidecarRefs.has(media.storageRef)) {
+        continue;
+      }
+      try {
+        const verifiedSrc = await sourceArtifactStore.resolveVerifiedPath(
+          media.storageRef,
+          media.contentHash,
+        );
+        const stored = await targetArtifactStore.writeStream({
+          companyId: targetCompanyId,
+          logicalId: `restored-media/${media.contentHash}`,
+          stream: createReadStream(verifiedSrc.path),
+          maxBytes: Math.max(1, verifiedSrc.byteLength),
+        });
+        if (stored.contentHash !== media.contentHash || stored.storageRef !== media.storageRef) {
+          errors.push(
+            `restore_media_sidecar_ref_mismatch(${media.mediaAttachmentId}:${stored.storageRef}!=${media.storageRef})`,
+          );
+          continue;
+        }
+        await targetArtifactStore.resolveVerifiedPath(media.storageRef, media.contentHash);
+        restoredSidecarRefs.add(media.storageRef);
+      } catch (error) {
+        errors.push(
+          error instanceof Error
+            ? `restore_media_sidecar(${media.mediaAttachmentId}):${error.message}`
+            : `restore_media_sidecar(${media.mediaAttachmentId}):verification_failed`,
+        );
+      }
+      continue;
+    }
+
+    errors.push(`restore_media_blob_missing(${media.mediaAttachmentId})`);
+  }
+}
+
+async function verifyRestoredMediaAttachmentsInTx(
+  targetClient: PoolClient,
+  targetCompanyId: CompanyId,
+  targetArtifactStore: LocalArtifactStore,
+  errors: string[],
+): Promise<void> {
+  if (!(await tableExistsInClient(targetClient, 'opc.media_attachment'))) {
+    return;
+  }
+  const targetMediaRes = await targetClient.query<{
+    readonly id: string;
+    readonly storage_ref: string;
+    readonly content_hash: string;
+    readonly byte_length: string | number;
+  }>(
+    `SELECT id, storage_ref, content_hash, byte_length
+     FROM opc.media_attachment
+     WHERE company_id = $1
+     ORDER BY created_at ASC, id ASC`,
+    [targetCompanyId],
+  );
+  for (const media of targetMediaRes.rows) {
+    try {
+      const verified = await targetArtifactStore.resolveVerifiedPath(
+        media.storage_ref,
+        media.content_hash,
+      );
+      const declaredBytes = parseBigIntColumn(media.byte_length, 'media_attachment.byte_length');
+      if (BigInt(verified.byteLength) !== declaredBytes) {
+        errors.push(
+          `restored_media(${media.id}):byte_length_mismatch(${verified.byteLength}!=${declaredBytes.toString()})`,
+        );
+      }
+    } catch (error) {
+      errors.push(
+        error instanceof Error
+          ? `restored_media(${media.id}):${error.message}`
+          : `restored_media(${media.id}):verification_failed`,
+      );
+    }
+  }
+}
+
 /**
  * Captures a verified backup snapshot (`PublishCapability`, `human | service` only):
  * - Verifies EVERY tenant `opc.artifact_version` blob on disk via `LocalArtifactStore.readVerified`
@@ -3356,12 +3518,29 @@ export async function createVerifiedBackupSnapshot(
         [tx.companyId],
       );
 
-      // Fail closed if ANY registered artifact blob is missing or tampered on disk!
+      const hasMediaTable = await tableExistsInClient(tx.client, 'opc.media_attachment');
+      const mediaRows: readonly RawMediaAttachmentRow[] = hasMediaTable
+        ? (
+            await tx.client.query<RawMediaAttachmentRow>(
+              `SELECT id, thread_id, task_id, direction, safe_filename, media_kind, mime_type,
+                      byte_length, content_hash, storage_ref, created_at
+               FROM opc.media_attachment
+               WHERE company_id = $1
+               ORDER BY created_at ASC, id ASC`,
+              [tx.companyId],
+            )
+          ).rows
+        : [];
+      const mediaStorageRefs = new Set<string>(mediaRows.map((m) => m.storage_ref));
+
+      // Fail closed if ANY registered artifact or media blob is missing or tampered on disk!
       const artifactEntries: BackupManifestArtifactEntry[] = [];
       const artifactBlobs: BackupManifestArtifactBlob[] = [];
       const seenBlobStorageRefs = new Set<string>();
+      const inlineBlobStorageRefs = new Set<string>();
+      let totalInlineBlobBytes = 0;
+
       for (const art of artifactRes.rows) {
-        const verifiedBytes = await artifactStore.readVerified(art.storage_ref, art.content_hash);
         artifactEntries.push({
           artifactVersionId: art.id,
           taskId: art.task_id,
@@ -3371,8 +3550,19 @@ export async function createVerifiedBackupSnapshot(
           storageRef: art.storage_ref,
           byteLength: parseBigIntColumn(art.byte_length, 'artifact_version.byte_length').toString(),
         });
+
+        if (mediaStorageRefs.has(art.storage_ref)) {
+          // Verify streaming without loading large shared media blobs into RAM; inline decision
+          // happens under the shared media inline budget below.
+          await artifactStore.resolveVerifiedPath(art.storage_ref, art.content_hash);
+          continue;
+        }
+
+        const verifiedBytes = await artifactStore.readVerified(art.storage_ref, art.content_hash);
         if (!seenBlobStorageRefs.has(art.storage_ref)) {
           seenBlobStorageRefs.add(art.storage_ref);
+          inlineBlobStorageRefs.add(art.storage_ref);
+          totalInlineBlobBytes += verifiedBytes.byteLength;
           artifactBlobs.push({
             storageRef: art.storage_ref,
             contentHash: art.content_hash,
@@ -3380,6 +3570,67 @@ export async function createVerifiedBackupSnapshot(
             contentBase64: Buffer.from(verifiedBytes).toString('base64'),
           });
         }
+      }
+
+      const mediaEntries: BackupManifestMediaEntry[] = [];
+      for (const media of mediaRows) {
+        const verified = await artifactStore.resolveVerifiedPath(
+          media.storage_ref,
+          media.content_hash,
+        );
+        const declaredBytes = parseBigIntColumn(media.byte_length, 'media_attachment.byte_length');
+        if (BigInt(verified.byteLength) !== declaredBytes) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            `Media attachment ${media.id} byte length mismatch on disk (${verified.byteLength} != ${declaredBytes.toString()})`,
+            {
+              mediaAttachmentId: media.id,
+              storageRef: media.storage_ref,
+              expectedByteLength: declaredBytes.toString(),
+              actualByteLength: verified.byteLength,
+            },
+          );
+        }
+
+        let isSidecar = false;
+        if (inlineBlobStorageRefs.has(media.storage_ref)) {
+          isSidecar = false;
+        } else if (seenBlobStorageRefs.has(media.storage_ref)) {
+          isSidecar = true;
+        } else {
+          seenBlobStorageRefs.add(media.storage_ref);
+          if (
+            verified.byteLength <= MAX_INLINE_MEDIA_BLOB_BYTES &&
+            totalInlineBlobBytes + verified.byteLength <= MAX_TOTAL_INLINE_BLOB_BYTES
+          ) {
+            const rawBytes = await readFile(verified.path);
+            artifactBlobs.push({
+              storageRef: media.storage_ref,
+              contentHash: media.content_hash,
+              byteLength: rawBytes.byteLength,
+              contentBase64: rawBytes.toString('base64'),
+            });
+            inlineBlobStorageRefs.add(media.storage_ref);
+            totalInlineBlobBytes += rawBytes.byteLength;
+            isSidecar = false;
+          } else {
+            isSidecar = true;
+          }
+        }
+
+        mediaEntries.push({
+          mediaAttachmentId: media.id,
+          threadId: media.thread_id,
+          taskId: media.task_id,
+          direction: media.direction,
+          safeFilename: media.safe_filename,
+          mediaKind: media.media_kind,
+          mimeType: media.mime_type,
+          contentHash: media.content_hash,
+          storageRef: media.storage_ref,
+          byteLength: declaredBytes.toString(),
+          sidecar: isSidecar,
+        });
       }
 
       const revRes = await tx.client.query<RawMemoryRevocationRow>(
@@ -3418,6 +3669,7 @@ export async function createVerifiedBackupSnapshot(
         createdAtIso: tx.nowIso,
         createdByPrincipalId: tx.actor.principalId,
         artifactVersions: artifactEntries,
+        ...(mediaEntries.length > 0 ? { mediaAttachments: mediaEntries } : {}),
         artifactBlobs,
         tableDump,
         memoryRevocations: revEntries,
@@ -3434,11 +3686,18 @@ export async function createVerifiedBackupSnapshot(
         bytes: canonicalizeJson(manifestDoc),
       });
 
+      const allDependencyStorageRefs = [
+        ...new Set([
+          ...artifactEntries.map((e) => e.storageRef),
+          ...mediaEntries.map((m) => m.storageRef),
+        ]),
+      ];
+
       const persistedFeedCuts = {
         ...liveCuts,
         artifactDependencies: {
           artifactVersionIds: artifactEntries.map((e) => e.artifactVersionId),
-          storageRefs: artifactEntries.map((e) => e.storageRef),
+          storageRefs: allDependencyStorageRefs,
         },
         baselineReceiptIds,
       };
@@ -4148,7 +4407,7 @@ export async function executeDisasterRecoveryDrill(
           for (const art of liveArtifactsRes.rows) {
             liveArtifactById.set(art.id, art);
             try {
-              await artifactStore.readVerified(art.storage_ref, art.content_hash);
+              await artifactStore.resolveVerifiedPath(art.storage_ref, art.content_hash);
               sourceVerifiedArtifactCount += 1;
             } catch (error) {
               sourceObjectErrors.push(
@@ -4166,7 +4425,7 @@ export async function executeDisasterRecoveryDrill(
                   `manifest_artifact_missing_in_db(${mArt.artifactVersionId})`,
                 );
                 try {
-                  await artifactStore.readVerified(mArt.storageRef, mArt.contentHash);
+                  await artifactStore.resolveVerifiedPath(mArt.storageRef, mArt.contentHash);
                 } catch (error) {
                   sourceObjectErrors.push(
                     error instanceof Error
@@ -4180,6 +4439,56 @@ export async function executeDisasterRecoveryDrill(
               ) {
                 sourceObjectErrors.push(
                   `manifest_artifact_metadata_mismatch(${mArt.artifactVersionId})`,
+                );
+              }
+            }
+          }
+
+          const liveMediaById = new Map<string, RawMediaAttachmentRow>();
+          if (await tableExistsInClient(tx.client, 'opc.media_attachment')) {
+            const liveMediaRes = await tx.client.query<RawMediaAttachmentRow>(
+              `SELECT id, thread_id, task_id, direction, safe_filename, media_kind, mime_type,
+                      byte_length, content_hash, storage_ref, created_at
+               FROM opc.media_attachment
+               WHERE company_id = $1
+               ORDER BY created_at ASC, id ASC`,
+              [tx.companyId],
+            );
+            for (const media of liveMediaRes.rows) {
+              liveMediaById.set(media.id, media);
+              try {
+                await artifactStore.resolveVerifiedPath(media.storage_ref, media.content_hash);
+              } catch (error) {
+                sourceObjectErrors.push(
+                  error instanceof Error
+                    ? `media(${media.id}):${error.message}`
+                    : `media(${media.id}):verification_failed`,
+                );
+              }
+            }
+          }
+          if (parsedManifest !== null && Array.isArray(parsedManifest.mediaAttachments)) {
+            for (const mMedia of parsedManifest.mediaAttachments) {
+              const dbMedia = liveMediaById.get(mMedia.mediaAttachmentId);
+              if (dbMedia === undefined) {
+                sourceObjectErrors.push(
+                  `manifest_media_missing_in_db(${mMedia.mediaAttachmentId})`,
+                );
+                try {
+                  await artifactStore.resolveVerifiedPath(mMedia.storageRef, mMedia.contentHash);
+                } catch (error) {
+                  sourceObjectErrors.push(
+                    error instanceof Error
+                      ? `manifest_media(${mMedia.mediaAttachmentId}):${error.message}`
+                      : `manifest_media(${mMedia.mediaAttachmentId}):verification_failed`,
+                  );
+                }
+              } else if (
+                dbMedia.content_hash !== mMedia.contentHash ||
+                dbMedia.storage_ref !== mMedia.storageRef
+              ) {
+                sourceObjectErrors.push(
+                  `manifest_media_metadata_mismatch(${mMedia.mediaAttachmentId})`,
                 );
               }
             }
@@ -4648,7 +4957,8 @@ export async function executeDisasterRecoveryDrill(
         }
 
         if (targetCanRestore) {
-          // 3d. Restore every artifact blob & manifest into the independent empty target artifactStore.
+          // 3d. Restore every artifact blob, media sidecar blob & manifest into the independent empty target artifactStore.
+          const restoredInlineRefs = new Map<string, string>();
           for (const blob of artifactBlobs) {
             const rawBytes = Buffer.from(blob.contentBase64, 'base64');
             const actualHash = createHash('sha256').update(rawBytes).digest('hex');
@@ -4668,7 +4978,17 @@ export async function executeDisasterRecoveryDrill(
               continue;
             }
             await activeRestoreTarget.artifactStore.readVerified(blob.storageRef, blob.contentHash);
+            restoredInlineRefs.set(blob.storageRef, blob.contentHash);
           }
+
+          await restoreManifestMediaBlobs({
+            companyId: input.companyId,
+            mediaAttachments: parsedManifest.mediaAttachments,
+            restoredInlineRefs,
+            sourceArtifactStore: artifactStore,
+            targetArtifactStore: activeRestoreTarget.artifactStore,
+            errors: objectVerificationErrors,
+          });
 
           await activeRestoreTarget.artifactStore.writeContent({
             companyId: input.companyId,
@@ -4913,7 +5233,7 @@ export async function executeDisasterRecoveryDrill(
             );
             for (const art of targetArtsRes.rows) {
               try {
-                await activeRestoreTarget!.artifactStore.readVerified(
+                await activeRestoreTarget!.artifactStore.resolveVerifiedPath(
                   art.storage_ref,
                   art.content_hash,
                 );
@@ -4926,6 +5246,13 @@ export async function executeDisasterRecoveryDrill(
                 );
               }
             }
+
+            await verifyRestoredMediaAttachmentsInTx(
+              targetClient,
+              input.companyId,
+              activeRestoreTarget!.artifactStore,
+              objectVerificationErrors,
+            );
 
             // Verify all backup + post-backup tombstones exist and ZERO memories resurrected on restored target DB.
             const targetRevRes = await targetClient.query<{ readonly id: string }>(
@@ -5658,7 +5985,8 @@ export async function restoreFromBackupBundle(
     );
   }
 
-  // 4. Restore verified artifact blobs & manifest into the independent target artifact store.
+  // 4. Restore verified artifact blobs, media sidecars & manifest into the independent target artifact store.
+  const offlineRestoredInlineRefs = new Map<string, string>();
   for (const blob of artifactBlobs) {
     const decoded = Buffer.from(blob.contentBase64, 'base64');
     const decodedSha = createHash('sha256').update(decoded).digest('hex');
@@ -5673,6 +6001,23 @@ export async function restoreFromBackupBundle(
       logicalId: `dr-restored/${blob.contentHash}`,
       bytes: decoded,
     });
+    offlineRestoredInlineRefs.set(blob.storageRef, blob.contentHash);
+  }
+  const offlineMediaRestoreErrors: string[] = [];
+  await restoreManifestMediaBlobs({
+    companyId: validCompanyId,
+    mediaAttachments: parsedManifest.mediaAttachments,
+    restoredInlineRefs: offlineRestoredInlineRefs,
+    sourceArtifactStore: input.backupArtifactStore,
+    targetArtifactStore: input.restoreTarget.artifactStore,
+    errors: offlineMediaRestoreErrors,
+  });
+  if (offlineMediaRestoreErrors.length > 0) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      `Failed to restore media blobs from backup bundle: ${offlineMediaRestoreErrors.join('; ')}`,
+      { errors: offlineMediaRestoreErrors },
+    );
   }
   await input.restoreTarget.artifactStore.writeContent({
     companyId: validCompanyId,
@@ -5944,7 +6289,10 @@ export async function restoreFromBackupBundle(
     );
     for (const art of targetArtsRes.rows) {
       try {
-        await input.restoreTarget.artifactStore.readVerified(art.storage_ref, art.content_hash);
+        await input.restoreTarget.artifactStore.resolveVerifiedPath(
+          art.storage_ref,
+          art.content_hash,
+        );
         restoredVerifiedArtifactCount += 1;
       } catch (error) {
         objectVerificationErrors.push(
@@ -5954,6 +6302,13 @@ export async function restoreFromBackupBundle(
         );
       }
     }
+
+    await verifyRestoredMediaAttachmentsInTx(
+      targetClient,
+      validCompanyId,
+      input.restoreTarget.artifactStore,
+      objectVerificationErrors,
+    );
 
     // Verify all backup + archived post-backup revocation tombstones and ZERO resurrected memories.
     const targetRevRes = await targetClient.query<{ readonly id: string }>(
@@ -6468,6 +6823,13 @@ export async function evaluateArtifactGcPlan(
                   if (typeof item['storageRef'] === 'string') {
                     backupStorageRefs.add(item['storageRef']);
                   }
+                }
+              }
+            }
+            if (isPlainRecord(parsed) && Array.isArray(parsed['mediaAttachments'])) {
+              for (const item of parsed['mediaAttachments']) {
+                if (isPlainRecord(item) && typeof item['storageRef'] === 'string') {
+                  backupStorageRefs.add(item['storageRef']);
                 }
               }
             }

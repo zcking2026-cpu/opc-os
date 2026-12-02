@@ -1,6 +1,7 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   evaluateCommandAuthorization,
+  hasActiveGrant,
   type ActorKind,
   type StepStatus,
   type TaskStatus,
@@ -13,6 +14,7 @@ import {
   type LocalArtifactStore,
   type ManagedMcpGateway,
   type ModelCatalogEntry,
+  type ModelContentPart,
   type ModelGatewayPort,
   type ModelMessage,
   type ModelPricing,
@@ -31,6 +33,7 @@ import {
   requestGatewaySlot,
   reserveBudget,
   settleUsage,
+  withTransaction,
   type CommandExecutionResult,
   type ExecutionTier,
   type RequestTicketView,
@@ -61,6 +64,19 @@ import type { FastifyInstance } from 'fastify';
 import type { Pool, PoolClient } from 'pg';
 import { z } from 'zod';
 import { authenticateBearerRequest } from './auth.js';
+import {
+  authorizeThreadAccess,
+  parsePublicProposalFromUnknown,
+  parseReferencedTasksFromMeta,
+  toMediaAttachmentPublicView,
+  toPublicProposalView,
+  type AuthorizedThreadRecord,
+  type ConversationTurnState,
+  type MediaAttachmentPublicView,
+  type MediaDirection,
+  type MediaKind,
+  type PublicProposalView,
+} from './founder-threads-routes.js';
 import { UUID_PARAM_SCHEMA, parseWithZod } from './http-utils.js';
 
 export interface RegisterFounderDeskRoutesOptions {
@@ -123,6 +139,7 @@ export interface UserDeliverableStepView {
   readonly deliverableTruncated: boolean;
   readonly deliverableUnavailableReason: string | null;
   readonly submittedAtIso: string | null;
+  readonly mediaDeliverables: readonly MediaAttachmentPublicView[];
 }
 
 export interface StepUsageByModelView {
@@ -158,6 +175,7 @@ export interface TaskDeliverablesUserResponse {
   readonly waitingReason: string | null;
   readonly canCompleteTask: boolean;
   readonly hasFailedSteps: boolean;
+  readonly inputAttachments: readonly MediaAttachmentPublicView[];
   readonly steps: readonly UserDeliverableStepView[];
 }
 
@@ -174,6 +192,7 @@ export interface TaskDeliverablesOpsResponse {
   readonly canCompleteTask: boolean;
   readonly hasFailedSteps: boolean;
   readonly totalCostMicroUsd: string;
+  readonly inputAttachments: readonly MediaAttachmentPublicView[];
   readonly steps: readonly OpsDeliverableStepView[];
 }
 
@@ -199,6 +218,12 @@ export interface FounderDeskChatResponse {
   readonly referencedTasks: readonly FounderDeskReferencedTaskView[];
   readonly degraded: boolean;
   readonly degradedReason: string | null;
+  readonly threadId?: string;
+  readonly userMessageId?: string;
+  readonly assistantMessageId?: string;
+  readonly userAttachments?: readonly MediaAttachmentPublicView[];
+  readonly publicProposal?: PublicProposalView | null;
+  readonly proposalId?: string;
 }
 
 const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/;
@@ -210,6 +235,16 @@ const MAX_CHAT_OUTPUT_TOKENS = 1_500;
 const CHAT_STREAM_TIMEOUT_MS = 30_000;
 const MIN_CHAT_RESERVE_MICRO_USD = 20_000n;
 const PREFERRED_CHAT_MODEL_ID = 'codex/gpt-6.2-sol';
+const MAX_VISION_IMAGES_PER_TURN = 4;
+const MAX_VISION_IMAGE_BYTES = 4 * 1024 * 1024;
+const DEFAULT_IMAGE_INPUT_TOKEN_ESTIMATE = 1_500;
+const MAX_THREAD_HISTORY_MESSAGES = 18;
+const VISION_IMAGE_MIME_TYPES: ReadonlySet<string> = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+]);
 const FALLBACK_CHAT_PRICING: ModelPricing = {
   inputMicroUsdPerMillion: 2_000_000n,
   outputMicroUsdPerMillion: 10_000_000n,
@@ -253,7 +288,9 @@ const CHAT_MESSAGE_SCHEMA = z
 const FOUNDER_DESK_CHAT_BODY_SCHEMA = z
   .object({
     requestId: z.string().uuid(),
+    threadId: z.string().uuid().optional(),
     messages: z.array(CHAT_MESSAGE_SCHEMA).min(1).max(20),
+    attachmentIds: z.array(z.string().uuid()).max(8).optional(),
     preferredIntensity: PROPOSAL_INTENSITY_SCHEMA.optional(),
     focusTaskId: z.string().uuid().optional(),
     focusStepId: z.string().uuid().optional(),
@@ -350,10 +387,48 @@ class DeskDegradedError extends Error {
   }
 }
 
-interface ActiveOrgOption {
+class PreEffectVisionRejectedError extends Error {
+  readonly causeError: OpcError;
+
+  constructor(causeError: OpcError) {
+    super(`Pre-effect vision rejection: ${causeError.message}`);
+    this.name = 'PreEffectVisionRejectedError';
+    this.causeError = causeError;
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
+export interface ActiveOrgOption {
   readonly id: string;
   readonly name: string;
   readonly mandate: string;
+}
+
+/**
+ * Loads all active organizations for a company in deterministic root-first order.
+ */
+export async function loadActiveOrgsInTx(
+  client: PoolClient,
+  targetCompanyId: CompanyId,
+): Promise<ActiveOrgOption[]> {
+  const orgRows = (
+    await client.query<{
+      readonly id: string;
+      readonly name: string;
+      readonly mandate: string | null;
+    }>(
+      `SELECT id, name, mandate
+       FROM opc.organization
+       WHERE company_id = $1 AND status = 'ACTIVE'
+       ORDER BY (parent_org_id IS NOT NULL) ASC, created_at ASC, id ASC`,
+      [targetCompanyId],
+    )
+  ).rows;
+  return orgRows.map((row) => ({
+    id: row.id,
+    name: row.name,
+    mandate: row.mandate ?? '',
+  }));
 }
 
 interface RawProposalInput {
@@ -384,7 +459,7 @@ function mapIntensityToTier(intensity: ProposalIntensity): ProposalExecutionTier
   }
 }
 
-function mapTaskBusinessStatus(status: TaskStatus | string): string {
+export function mapTaskBusinessStatus(status: TaskStatus | string): string {
   switch (status) {
     case 'DRAFT':
       return '草稿';
@@ -463,7 +538,7 @@ function computeStepReviewStatus(
   return 'NONE';
 }
 
-function isCanonicalArtifactStorageRef(storageRef: string, contentHash: string): boolean {
+export function isCanonicalArtifactStorageRef(storageRef: string, contentHash: string): boolean {
   if (!SHA256_HEX_REGEX.test(contentHash)) {
     return false;
   }
@@ -775,7 +850,7 @@ function extractApprovalTargetRef(params: Record<string, unknown>, businessKey: 
   return businessKey;
 }
 
-async function checkPrincipalFounderDeskGrants(
+export async function checkPrincipalFounderDeskGrants(
   client: PoolClient,
   targetCompanyId: CompanyId,
   targetPrincipalId: PrincipalId,
@@ -823,17 +898,29 @@ interface SelectedChatModelInfo {
   readonly providerId: string;
   readonly pricing: ModelPricing;
   readonly floorMicroUsd: bigint;
+  readonly supportsVision: boolean;
+  readonly maxImageInputTokensEstimate: number;
 }
 
-function selectFounderDeskChatModel(modelGateway: ModelGatewayPort): SelectedChatModelInfo {
+function selectFounderDeskChatModel(
+  modelGateway: ModelGatewayPort,
+  preferVision = false,
+): SelectedChatModelInfo {
   const defaultCaps = modelGateway.describe();
   if (modelGateway instanceof HttpModelGateway) {
     const catalog = modelGateway.getCatalog();
-    const preferred: ModelCatalogEntry | undefined = catalog.find(
-      (entry) => entry.modelId === PREFERRED_CHAT_MODEL_ID,
-    );
-    const chosen =
-      preferred ?? catalog.find((entry) => entry.modelId === defaultCaps.modelId) ?? catalog[0];
+    const preferred = catalog.find((entry) => entry.modelId === PREFERRED_CHAT_MODEL_ID);
+    const defaultEntry = catalog.find((entry) => entry.modelId === defaultCaps.modelId);
+    const visionCandidate = preferVision
+      ? (preferred?.supportsVision === true
+          ? preferred
+          : defaultEntry?.supportsVision === true
+            ? defaultEntry
+            : catalog.find((entry) => entry.supportsVision === true))
+      : undefined;
+
+    const chosen: ModelCatalogEntry | undefined =
+      visionCandidate ?? preferred ?? defaultEntry ?? catalog[0];
     if (chosen !== undefined) {
       const expected = BigInt(chosen.expectedModelCostMicroUsd);
       return {
@@ -842,27 +929,51 @@ function selectFounderDeskChatModel(modelGateway: ModelGatewayPort): SelectedCha
         pricing: chosen.pricing,
         floorMicroUsd:
           expected > MIN_CHAT_RESERVE_MICRO_USD ? expected : MIN_CHAT_RESERVE_MICRO_USD,
+        supportsVision: chosen.supportsVision === true,
+        maxImageInputTokensEstimate:
+          chosen.maxImageInputTokensEstimate ?? DEFAULT_IMAGE_INPUT_TOKEN_ESTIMATE,
       };
     }
   }
 
   const listed = modelGateway.listModels?.() ?? [defaultCaps];
   const preferredCaps = listed.find((caps) => caps.modelId === PREFERRED_CHAT_MODEL_ID);
-  const chosenCaps = preferredCaps ?? defaultCaps;
+  const visionCaps = preferVision
+    ? (preferredCaps?.supportsVision === true
+        ? preferredCaps
+        : defaultCaps.supportsVision === true
+          ? defaultCaps
+          : listed.find((caps) => caps.supportsVision === true))
+    : undefined;
+  const chosenCaps = visionCaps ?? preferredCaps ?? defaultCaps;
   return {
     modelId: chosenCaps.modelId,
     providerId: chosenCaps.providerId,
     pricing: FALLBACK_CHAT_PRICING,
     floorMicroUsd: MIN_CHAT_RESERVE_MICRO_USD,
+    supportsVision: chosenCaps.supportsVision === true,
+    maxImageInputTokensEstimate:
+      chosenCaps.maxImageInputTokensEstimate ?? DEFAULT_IMAGE_INPUT_TOKEN_ESTIMATE,
   };
 }
 
-function estimateTokensForMessages(messages: readonly ModelMessage[]): number {
+function estimateTokensForMessages(
+  messages: readonly ModelMessage[],
+  imageTokenEstimatePerImage = DEFAULT_IMAGE_INPUT_TOKEN_ESTIMATE,
+): number {
   let totalUtf8Bytes = 0;
+  let totalImageTokens = 0;
   for (const msg of messages) {
     totalUtf8Bytes += Buffer.byteLength(msg.content, 'utf8') + 16;
+    if (msg.contentParts !== undefined) {
+      for (const part of msg.contentParts) {
+        if (part.type === 'image_url') {
+          totalImageTokens += imageTokenEstimatePerImage;
+        }
+      }
+    }
   }
-  return Math.max(1, Math.ceil(totalUtf8Bytes / 3));
+  return Math.max(1, Math.ceil(totalUtf8Bytes / 3) + totalImageTokens);
 }
 
 function computeAttemptReserveMicroUsd(
@@ -876,6 +987,41 @@ function computeAttemptReserveMicroUsd(
     pricing,
   );
   return nonNegativeMicroUsd(estimated > floorMicroUsd ? estimated : floorMicroUsd);
+}
+
+function formatAttachmentBytesSummary(byteLength: number): string {
+  if (byteLength < 1_024) {
+    return `${byteLength} B`;
+  }
+  if (byteLength < 1024 * 1024) {
+    return `${(byteLength / 1024).toFixed(1)} KB`;
+  }
+  return `${(byteLength / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatUserMessageWithAttachments(
+  content: string,
+  attachments: readonly {
+    readonly filename: string;
+    readonly mimeType: string;
+    readonly byteLength: number;
+  }[],
+): string {
+  if (attachments.length === 0) {
+    return content;
+  }
+  const summaryLines = attachments.map(
+    (att) =>
+      `[附件: ${att.filename}, 类型: ${att.mimeType}, 大小: ${formatAttachmentBytesSummary(att.byteLength)}]`,
+  );
+  return `${content}\n${summaryLines.join('\n')}`;
+}
+
+function isUnsupportedVisionRejectionError(err: OpcError): boolean {
+  const combined = `${err.message} ${err.details !== undefined ? JSON.stringify(err.details) : ''}`;
+  return /\b(images?|vision|multimodal|modalit(?:y|ies)|image_url|unsupported[\s_]+content|invalid[\s_]+content)\b/i.test(
+    combined,
+  );
 }
 
 interface QueuedVerifiedExcerptRef {
@@ -965,6 +1111,25 @@ interface ProjectedDeskTask {
   }[];
 }
 
+interface FocusedTaskPromptMediaItem {
+  readonly filename: string;
+  readonly mediaKind: MediaKind;
+  readonly mimeType: string;
+  readonly byteLength: number;
+  readonly stepTitle: string | null;
+}
+
+interface FocusedTaskThreadContext {
+  readonly taskId: string;
+  readonly title: string;
+  readonly goal: string;
+  readonly status: TaskStatus;
+  readonly businessStatus: string;
+  readonly acceptanceCriteria: readonly string[];
+  readonly inputMedia: readonly FocusedTaskPromptMediaItem[];
+  readonly outputMedia: readonly FocusedTaskPromptMediaItem[];
+}
+
 interface FounderDeskContextProjection {
   readonly companyName: string;
   readonly companyStopped: boolean;
@@ -977,6 +1142,7 @@ interface FounderDeskContextProjection {
   readonly pendingApprovalSummaries: readonly string[];
   readonly verifiedExcerptRefs: readonly QueuedVerifiedExcerptRef[];
   readonly focusedDeliverableRef: FocusedDeliverableSnapshotRef | null;
+  readonly focusedTaskContext: FocusedTaskThreadContext | null;
   readonly providerAccountId: string | null;
   readonly fundedEnvelopes: readonly {
     readonly envelopeId: EnvelopeId;
@@ -1086,6 +1252,52 @@ function buildFounderDeskSystemPrompt(params: {
       lines.push(`<<<UNTRUSTED_VERIFIED_DELIVERABLE_EXCERPT task="${item.taskTitle}" step="${item.stepTitle}">>>`);
       lines.push(item.excerpt);
       lines.push('<<<END_UNTRUSTED_VERIFIED_DELIVERABLE_EXCERPT>>>');
+    }
+  }
+
+  if (projection.focusedTaskContext !== null) {
+    const fTask = projection.focusedTaskContext;
+    lines.push('');
+    lines.push('[FOCUSED_TASK_THREAD_CONTEXT]');
+    lines.push(`当前所在任务专属对话：${fTask.title} [ref:${fTask.taskId}] | 当前状态：${fTask.businessStatus}`);
+    if (fTask.goal.length > 0) {
+      lines.push(`任务目标：${fTask.goal.slice(0, 500)}`);
+    }
+    if (fTask.acceptanceCriteria.length > 0) {
+      lines.push(`验收标准：${fTask.acceptanceCriteria.slice(0, 6).join('；')}`);
+    }
+    if (fTask.inputMedia.length > 0) {
+      lines.push('任务已关联输入素材：');
+      for (const item of fTask.inputMedia) {
+        lines.push(
+          `- ${item.filename}（${item.mimeType}，${formatAttachmentBytesSummary(item.byteLength)}）`,
+        );
+      }
+    }
+    if (fTask.outputMedia.length > 0) {
+      lines.push('任务已产出媒体成果：');
+      for (const item of fTask.outputMedia) {
+        const stepPart = item.stepTitle !== null ? `，来自步骤「${item.stepTitle}」` : '';
+        lines.push(
+          `- ${item.filename}（${item.mimeType}，${formatAttachmentBytesSummary(item.byteLength)}${stepPart}）`,
+        );
+      }
+    }
+    if (fTask.status === 'COMPLETED') {
+      lines.push('');
+      lines.push('[COMPLETED_TASK_FOLLOW_UP_CONTEXT]');
+      lines.push(
+        '说明：当前任务已处于“已完成”状态，但本任务专属对话永久保持开放，支持继续追问与下一阶段延续：',
+      );
+      lines.push(
+        '- 若负责人围绕该已完成任务的交付成果追问细节、索要总结或讨论后续使用方式，请选择 mode="status_answer"，严格依据已验收成果与产出媒体列表作答，并将当前任务 ID 放入 referencedTaskIds。',
+      );
+      lines.push(
+        '- 若负责人提出基于当前成果的新一轮制作/迭代需求且关键细节尚未明确，请选择 mode="clarify" 进行追问。',
+      );
+      lines.push(
+        '- 若负责人已清晰提出基于当前成果的下一阶段新任务需求，请选择 mode="proposal" 生成新的 taskProposal（供负责人确认后发起下一阶段新任务）。',
+      );
     }
   }
 
@@ -1232,6 +1444,7 @@ export function registerFounderDeskRoutes(
   options: RegisterFounderDeskRoutesOptions,
 ): void {
   const { pool, bus, modelGateway, artifactStore, externalMcpManager } = options;
+  const inFlightTurns = new Set<string>();
 
   // 1. GET /api/session — Server-authoritative principal identity & Founder Desk eligibility
   app.get('/api/session', async (request, reply) => {
@@ -1502,6 +1715,7 @@ export function registerFounderDeskRoutes(
       readonly provenanceValid: boolean;
       readonly hasArtifactRef: boolean;
       readonly usageByModel: readonly StepUsageByModelView[];
+      readonly mediaDeliverables: readonly MediaAttachmentPublicView[];
     }
 
     interface InternalTaskDeliverablesSnapshot {
@@ -1515,6 +1729,7 @@ export function registerFounderDeskRoutes(
       readonly canCompleteTask: boolean;
       readonly hasFailedSteps: boolean;
       readonly totalCostMicroUsd: string;
+      readonly inputAttachments: readonly MediaAttachmentPublicView[];
       readonly steps: readonly InternalStepDeliverableSnapshot[];
     }
 
@@ -1557,8 +1772,9 @@ export function registerFounderDeskRoutes(
             readonly status: TaskStatus;
             readonly version: string | number;
             readonly envelope_id: string | null;
+            readonly created_by_principal_id: string;
           }>(
-            `SELECT id, title, goal, acceptance_criteria, status, version, envelope_id
+            `SELECT id, title, goal, acceptance_criteria, status, version, envelope_id, created_by_principal_id
              FROM opc.task
              WHERE company_id = $1 AND id = $2`,
             [tx.companyId, targetTaskId],
@@ -1593,6 +1809,7 @@ export function registerFounderDeskRoutes(
           await tx.client.query<{
             readonly id: string;
             readonly step_id: string;
+            readonly run_id: string;
             readonly producer_principal_id: string;
             readonly verifier_principal_id: string | null;
             readonly verdict: string;
@@ -1610,6 +1827,7 @@ export function registerFounderDeskRoutes(
             `SELECT DISTINCT ON (sr.step_id)
                sr.id,
                sr.step_id,
+               sr.run_id,
                sr.producer_principal_id,
                sr.verifier_principal_id,
                sr.verdict,
@@ -1655,6 +1873,148 @@ export function registerFounderDeskRoutes(
         ).rows;
 
         const latestResultByStepId = new Map(latestResultRows.map((row) => [row.step_id, row]));
+
+        const mediaTableExistsRes = await tx.client.query<{ readonly exists: string | null }>(
+          `SELECT to_regclass('opc.media_attachment')::text AS exists`,
+        );
+        const hasMediaTable =
+          mediaTableExistsRes.rows[0]?.exists !== null &&
+          mediaTableExistsRes.rows[0]?.exists !== undefined;
+
+        const inputAttachments: MediaAttachmentPublicView[] = [];
+        const mediaDeliverablesByStepId = new Map<string, MediaAttachmentPublicView[]>();
+
+        if (hasMediaTable) {
+          const inputMediaRows = (
+            await tx.client.query<{
+              readonly id: string;
+              readonly original_filename: string;
+              readonly media_kind: MediaKind;
+              readonly mime_type: string;
+              readonly byte_length: string | number;
+              readonly direction: MediaDirection;
+              readonly thread_id: string | null;
+              readonly message_id: string | null;
+              readonly task_id: string | null;
+              readonly step_id: string | null;
+              readonly meta_json: unknown;
+              readonly created_at: Date | string;
+            }>(
+              `SELECT id, original_filename, media_kind, mime_type, byte_length, direction,
+                      thread_id, message_id, task_id, step_id, meta_json, created_at
+               FROM opc.media_attachment
+               WHERE company_id = $1
+                 AND task_id = $2
+                 AND direction = 'input'
+               ORDER BY created_at ASC, id ASC`,
+              [tx.companyId, targetTaskId],
+            )
+          ).rows;
+
+          for (const row of inputMediaRows) {
+            inputAttachments.push(toMediaAttachmentPublicView(row));
+          }
+
+          const isHumanReviewerOrCreator =
+            tx.actor.kind === 'human' &&
+            (hasActiveGrant(tx.actor.grants, 'step.verify', tx.nowMs) ||
+              taskRow.created_by_principal_id === tx.actor.principalId);
+
+          const outputMediaRows = (
+            await tx.client.query<{
+              readonly id: string;
+              readonly original_filename: string;
+              readonly media_kind: MediaKind;
+              readonly mime_type: string;
+              readonly byte_length: string | number;
+              readonly direction: MediaDirection;
+              readonly thread_id: string | null;
+              readonly message_id: string | null;
+              readonly task_id: string | null;
+              readonly step_id: string;
+              readonly run_id: string;
+              readonly content_hash: string;
+              readonly storage_ref: string;
+              readonly meta_json: unknown;
+              readonly created_at: Date | string;
+              readonly sr_verdict: string;
+              readonly av_id: string | null;
+              readonly av_content_hash: string | null;
+              readonly av_storage_ref: string | null;
+              readonly has_committed_register_provenance: boolean | null;
+            }>(
+              `SELECT
+                 ma.id, ma.original_filename, ma.media_kind, ma.mime_type, ma.byte_length,
+                 ma.direction, ma.thread_id, ma.message_id, ma.task_id, ma.step_id, ma.run_id,
+                 ma.content_hash, ma.storage_ref, ma.meta_json, ma.created_at,
+                 sr.verdict AS sr_verdict,
+                 av.id AS av_id,
+                 av.content_hash AS av_content_hash,
+                 av.storage_ref AS av_storage_ref,
+                 CASE
+                   WHEN av.id IS NULL THEN false
+                   ELSE EXISTS (
+                     SELECT 1
+                     FROM opc.audit_log al
+                     JOIN opc.command_receipt cr
+                       ON cr.company_id = al.company_id
+                      AND cr.id = al.command_receipt_id
+                     WHERE al.company_id = av.company_id
+                       AND al.target_type = 'artifact_version'
+                       AND al.target_id = av.id::text
+                       AND al.decision = 'ALLOW'
+                       AND al.operation IN ('SubmitStepOutcome', 'PublishCapability')
+                       AND cr.status = 'SUCCEEDED'
+                       AND cr.result_json->>'artifactId' = av.id::text
+                       AND cr.result_json->>'contentHash' = av.content_hash
+                       AND cr.result_json->>'storageRef' = av.storage_ref
+                   )
+                 END AS has_committed_register_provenance
+               FROM opc.media_attachment ma
+               JOIN opc.step_result sr
+                 ON sr.company_id = ma.company_id
+                AND sr.step_id = ma.step_id
+                AND sr.run_id = ma.run_id
+               JOIN opc.artifact_version av
+                 ON av.company_id = ma.company_id
+                AND av.id = ma.artifact_id
+                AND av.task_id = ma.task_id
+               WHERE ma.company_id = $1
+                 AND ma.task_id = $2
+                 AND ma.direction = 'output'
+                 AND ma.step_id IS NOT NULL
+                 AND ma.run_id IS NOT NULL
+                 AND ma.artifact_id IS NOT NULL
+               ORDER BY ma.created_at ASC, ma.id ASC`,
+              [tx.companyId, targetTaskId],
+            )
+          ).rows;
+
+          for (const row of outputMediaRows) {
+            const latestSr = latestResultByStepId.get(row.step_id);
+            if (latestSr === undefined || latestSr.run_id !== row.run_id) {
+              continue;
+            }
+            const verdictAllowed =
+              row.sr_verdict === 'PASS' ||
+              (row.sr_verdict === 'PENDING' && isHumanReviewerOrCreator);
+            if (!verdictAllowed) {
+              continue;
+            }
+            const verifiedArtifact =
+              row.av_id !== null &&
+              row.av_content_hash === row.content_hash &&
+              row.av_storage_ref === row.storage_ref &&
+              isCanonicalArtifactStorageRef(row.storage_ref, row.content_hash) &&
+              row.has_committed_register_provenance === true;
+            if (!verifiedArtifact) {
+              continue;
+            }
+            const list = mediaDeliverablesByStepId.get(row.step_id) ?? [];
+            list.push(toMediaAttachmentPublicView(row));
+            mediaDeliverablesByStepId.set(row.step_id, list);
+          }
+        }
 
         const usageByStepId = new Map<string, StepUsageByModelView[]>();
         let totalCostMicroUsd = 0n;
@@ -1819,6 +2179,7 @@ export function registerFounderDeskRoutes(
             provenanceValid,
             hasArtifactRef,
             usageByModel: usageByStepId.get(s.id) ?? [],
+            mediaDeliverables: mediaDeliverablesByStepId.get(s.id) ?? [],
           };
         });
 
@@ -1848,6 +2209,7 @@ export function registerFounderDeskRoutes(
             canCompleteTask,
             hasFailedSteps,
             totalCostMicroUsd: totalCostMicroUsd.toString(),
+            inputAttachments,
             steps,
           },
           targetType: 'task',
@@ -1909,6 +2271,7 @@ export function registerFounderDeskRoutes(
           deliverableTruncated,
           deliverableUnavailableReason,
           submittedAtIso: s.submittedAtIso,
+          mediaDeliverables: s.mediaDeliverables,
         };
 
         return { baseStep, raw: s };
@@ -1928,6 +2291,7 @@ export function registerFounderDeskRoutes(
         waitingReason: snapshot.waitingReason,
         canCompleteTask: snapshot.canCompleteTask,
         hasFailedSteps: snapshot.hasFailedSteps,
+        inputAttachments: snapshot.inputAttachments,
         steps: resolvedSteps.map((entry) => entry.baseStep),
       };
       return await reply.code(200).send(userResponse);
@@ -1946,6 +2310,7 @@ export function registerFounderDeskRoutes(
       canCompleteTask: snapshot.canCompleteTask,
       hasFailedSteps: snapshot.hasFailedSteps,
       totalCostMicroUsd: snapshot.totalCostMicroUsd,
+      inputAttachments: snapshot.inputAttachments,
       steps: resolvedSteps.map(({ baseStep, raw }) => ({
         ...baseStep,
         stepKey: raw.stepKey,
@@ -2032,135 +2397,855 @@ export function registerFounderDeskRoutes(
       'founder desk chat body',
     );
 
-    const selectedModel =
-      modelGateway !== undefined ? selectFounderDeskChatModel(modelGateway) : null;
-    const handoffKeyAttempt0 = `desk-handoff:${auth.principalId}:${body.requestId}:0`;
+    interface InternalAttachmentInfo {
+      readonly publicView: MediaAttachmentPublicView;
+      readonly storageRef: string;
+      readonly contentHash: string;
+    }
 
-    // Step 1: Authorized read-only projection + admission prerequisite discovery (short locked tx)
-    const contextExec = await bus.execute<FounderDeskContextProjection>({
-      command: 'QueryAuthorizedView',
-      companyId: auth.companyId,
-      actorPrincipalId: auth.principalId,
-      payload: { view: 'FounderDeskContext', requestId: body.requestId },
-      handler: async (tx) => {
-        const grants = await checkPrincipalFounderDeskGrants(
-          tx.client,
-          tx.companyId,
-          auth.principalId,
+    interface HistoryTurnRecord {
+      readonly role: 'user' | 'assistant';
+      readonly content: string;
+      readonly attachments: readonly InternalAttachmentInfo[];
+    }
+
+    interface ClaimedUserTurn {
+      readonly id: string;
+      readonly seqNo: number;
+      readonly turnState: ConversationTurnState;
+    }
+
+    const requestedAttachmentIds = [...new Set(body.attachmentIds ?? [])];
+    const sortedAttachmentIds = [...requestedAttachmentIds].sort();
+    const latestInputMessage = body.messages[body.messages.length - 1]!;
+
+    let authorizedThread: AuthorizedThreadRecord | null = null;
+    let claimedUserTurn: ClaimedUserTurn | null = null;
+    let ownsInFlightKey = false;
+    let inFlightKey: string | null = null;
+    let threadHistoryTurns: HistoryTurnRecord[] = [];
+    let latestTurnAttachments: InternalAttachmentInfo[] = [];
+
+    // Authorize grants upfront + claim durable turn when threadId is provided
+    if (body.threadId !== undefined) {
+      if (latestInputMessage.role !== 'user') {
+        throw new OpcError('VALIDATION_ERROR', 'Last chat message must have role "user"');
+      }
+
+      await bus.execute<{ readonly ok: true }>({
+        command: 'QueryAuthorizedView',
+        companyId: auth.companyId,
+        actorPrincipalId: auth.principalId,
+        payload: {
+          view: 'FounderDeskThreadChatAuth',
+          threadId: body.threadId,
+          requestId: body.requestId,
+        },
+        handler: async (tx) => {
+          const grants = await checkPrincipalFounderDeskGrants(
+            tx.client,
+            tx.companyId,
+            auth.principalId,
+          );
+          if (!grants.hasViewQuery || !grants.hasTaskCreate) {
+            throw new OpcError(
+              'FORBIDDEN',
+              'Founder Desk chat requires active view.query and task.create grants',
+            );
+          }
+          return {
+            result: { ok: true },
+            targetType: 'company',
+            targetId: tx.companyId,
+            auditSummary: 'Authorized Founder Desk threaded chat grants',
+          };
+        },
+      });
+
+      authorizedThread = await authorizeThreadAccess(bus, {
+        companyId: auth.companyId,
+        actorPrincipalId: auth.principalId,
+        threadId: body.threadId,
+        requireHuman: true,
+      });
+
+      if (
+        authorizedThread.kind === 'task' &&
+        body.focusTaskId !== undefined &&
+        body.focusTaskId !== authorizedThread.taskId
+      ) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          'focusTaskId does not match target task thread',
         );
-        if (!grants.hasViewQuery || !grants.hasTaskCreate) {
-          throw new OpcError(
-            'FORBIDDEN',
-            'Founder Desk chat requires active view.query and task.create grants',
+      }
+
+      const effectiveTaskScopeForDigest =
+        authorizedThread.kind === 'task'
+          ? authorizedThread.taskId
+          : (body.focusTaskId ?? null);
+
+      const requestDigest = createHash('sha256')
+        .update(
+          canonicalizeJson({
+            content: latestInputMessage.content,
+            attachmentIds: sortedAttachmentIds,
+            focusTaskId: effectiveTaskScopeForDigest,
+            focusStepId: body.focusStepId ?? null,
+            preferredIntensity: body.preferredIntensity ?? null,
+          }),
+          'utf8',
+        )
+        .digest('hex');
+
+      inFlightKey = `${auth.companyId}:${authorizedThread.id}:${body.requestId}`;
+      if (inFlightTurns.has(inFlightKey)) {
+        throw new OpcError('RESOURCE_BUSY', 'Founder Desk turn is already being processed');
+      }
+
+      type RawAttachmentQueryRow = {
+        readonly id: string;
+        readonly uploaded_by_principal_id: string;
+        readonly thread_id: string | null;
+        readonly message_id: string | null;
+        readonly task_id: string | null;
+        readonly step_id: string | null;
+        readonly direction: MediaDirection;
+        readonly original_filename: string;
+        readonly media_kind: MediaKind;
+        readonly mime_type: string;
+        readonly byte_length: string | number;
+        readonly content_hash: string;
+        readonly storage_ref: string;
+        readonly meta_json: unknown;
+        readonly created_at: Date | string;
+      };
+
+      const toInternalAttachment = (row: RawAttachmentQueryRow): InternalAttachmentInfo => ({
+        publicView: toMediaAttachmentPublicView(row),
+        storageRef: row.storage_ref,
+        contentHash: row.content_hash,
+      });
+
+      const claimOutcome = await withTransaction(pool, async (client) => {
+        await client.query(
+          'SELECT id FROM opc.conversation_thread WHERE company_id = $1 AND id = $2 FOR UPDATE',
+          [auth.companyId, authorizedThread!.id],
+        );
+
+        const existingRows = (
+          await client.query<{
+            readonly id: string;
+            readonly seq_no: string | number;
+            readonly role: 'user' | 'assistant';
+            readonly author_principal_id: string | null;
+            readonly content: string;
+            readonly mode: 'clarify' | 'proposal' | 'status_answer' | null;
+            readonly request_digest: string | null;
+            readonly turn_state: ConversationTurnState;
+            readonly meta_json: unknown;
+          }>(
+            `SELECT id, seq_no, role, author_principal_id, content, mode, request_digest, turn_state, meta_json
+             FROM opc.conversation_message
+             WHERE company_id = $1 AND thread_id = $2 AND request_id = $3
+             ORDER BY seq_no ASC`,
+            [auth.companyId, authorizedThread!.id, body.requestId],
+          )
+        ).rows;
+
+        const existingUser = existingRows.find((r) => r.role === 'user');
+        const existingAssistant = existingRows.find((r) => r.role === 'assistant');
+
+        if (existingUser !== undefined) {
+          if (
+            existingUser.author_principal_id !== auth.principalId ||
+            existingUser.request_digest !== requestDigest
+          ) {
+            throw new OpcError(
+              'IDEMPOTENCY_CONFLICT',
+              'Thread requestId already used with a different payload or principal',
+              { requestId: body.requestId, threadId: authorizedThread!.id },
+            );
+          }
+
+          const boundAttRows = (
+            await client.query<RawAttachmentQueryRow>(
+              `SELECT id, uploaded_by_principal_id, thread_id, message_id, task_id, step_id,
+                      direction, original_filename, media_kind, mime_type, byte_length,
+                      content_hash, storage_ref, meta_json, created_at
+               FROM opc.media_attachment
+               WHERE company_id = $1 AND message_id = $2
+               ORDER BY created_at ASC, id ASC`,
+              [auth.companyId, existingUser.id],
+            )
+          ).rows;
+          const boundPublicAttachments = boundAttRows.map((row) =>
+            toMediaAttachmentPublicView(row),
+          );
+
+          if (existingAssistant !== undefined) {
+            const meta = isRecord(existingAssistant.meta_json) ? existingAssistant.meta_json : {};
+            const followUpQuestions = Array.isArray(meta['followUpQuestions'])
+              ? meta['followUpQuestions'].filter((q): q is string => typeof q === 'string')
+              : [];
+            const referencedTasks = parseReferencedTasksFromMeta(meta['referencedTasks']);
+            const publicProposal =
+              existingAssistant.mode === 'proposal'
+                ? parsePublicProposalFromUnknown(meta['publicProposal'])
+                : null;
+            const proposalId =
+              typeof meta['proposalId'] === 'string' && meta['proposalId'].trim().length > 0
+                ? meta['proposalId'].trim()
+                : undefined;
+            let proposal: NormalizedProposal | null = null;
+            if (publicProposal !== null) {
+              const activeOrgs = await loadActiveOrgsInTx(client, auth.companyId);
+              proposal = normalizeTaskProposal(publicProposal, activeOrgs);
+            }
+
+            return {
+              kind: 'replay' as const,
+              response: {
+                requestId: body.requestId,
+                mode: existingAssistant.mode ?? 'status_answer',
+                reply: existingAssistant.content,
+                followUpQuestions,
+                proposal,
+                referencedTasks,
+                degraded: meta['degraded'] === true,
+                degradedReason:
+                  typeof meta['degradedReason'] === 'string' ? meta['degradedReason'] : null,
+                threadId: authorizedThread!.id,
+                userMessageId: existingUser.id,
+                assistantMessageId: existingAssistant.id,
+                userAttachments: boundPublicAttachments,
+                publicProposal,
+                ...(proposalId !== undefined ? { proposalId } : {}),
+              } satisfies FounderDeskChatResponse,
+            };
+          }
+
+          if (inFlightTurns.has(inFlightKey!)) {
+            throw new OpcError('RESOURCE_BUSY', 'Founder Desk turn is already being processed');
+          }
+
+          if (
+            existingUser.turn_state === 'HANDED_OFF' ||
+            existingUser.turn_state === 'INTERRUPTED'
+          ) {
+            if (existingUser.turn_state === 'HANDED_OFF') {
+              await client.query(
+                `UPDATE opc.conversation_message
+                 SET turn_state = 'INTERRUPTED'
+                 WHERE company_id = $1 AND id = $2`,
+                [auth.companyId, existingUser.id],
+              );
+            }
+            const maxSeqRes = await client.query<{ readonly max_seq: string | number }>(
+              `SELECT COALESCE(MAX(seq_no), 0) AS max_seq
+               FROM opc.conversation_message
+               WHERE company_id = $1 AND thread_id = $2`,
+              [auth.companyId, authorizedThread!.id],
+            );
+            const assistantSeq =
+              parseSafeIntColumn(maxSeqRes.rows[0]?.max_seq ?? 0, 'conversation_message.seq_no') +
+              1;
+            const assistantId = randomUUID();
+            const interruptedReply =
+              '上一轮对话在模型响应过程中意外中断，为避免重复计费已安全中止。请重新发送一条新消息继续。';
+            const interruptedMeta = {
+              followUpQuestions: [],
+              referencedTasks: [],
+              degraded: true,
+              degradedReason: 'interrupted_previous_attempt',
+            };
+            await client.query(
+              `INSERT INTO opc.conversation_message (
+                 company_id, id, thread_id, seq_no, role, author_principal_id, content,
+                 mode, request_id, request_digest, turn_state, meta_json
+               ) VALUES (
+                 $1, $2, $3, $4, 'assistant', NULL, $5,
+                 'status_answer', $6, NULL, 'COMPLETED', $7::jsonb
+               )`,
+              [
+                auth.companyId,
+                assistantId,
+                authorizedThread!.id,
+                assistantSeq,
+                interruptedReply,
+                body.requestId,
+                canonicalizeJson(interruptedMeta),
+              ],
+            );
+            await client.query(
+              `UPDATE opc.conversation_thread
+               SET updated_at = clock_timestamp()
+               WHERE company_id = $1 AND id = $2`,
+              [auth.companyId, authorizedThread!.id],
+            );
+
+            return {
+              kind: 'replay' as const,
+              response: {
+                requestId: body.requestId,
+                mode: 'status_answer',
+                reply: interruptedReply,
+                followUpQuestions: [],
+                proposal: null,
+                referencedTasks: [],
+                degraded: true,
+                degradedReason: 'interrupted_previous_attempt',
+                threadId: authorizedThread!.id,
+                userMessageId: existingUser.id,
+                assistantMessageId: assistantId,
+                userAttachments: boundPublicAttachments,
+                publicProposal: null,
+              } satisfies FounderDeskChatResponse,
+            };
+          }
+
+          // turn_state === 'CLAIMED': resume cleanly
+          const boundIdsSorted = boundAttRows.map((a) => a.id).sort();
+          if (
+            boundIdsSorted.length !== sortedAttachmentIds.length ||
+            boundIdsSorted.some((id, idx) => id !== sortedAttachmentIds[idx])
+          ) {
+            throw new OpcError(
+              'IDEMPOTENCY_CONFLICT',
+              'Claimed turn attachments do not match request attachmentIds',
+            );
+          }
+
+          inFlightTurns.add(inFlightKey!);
+          ownsInFlightKey = true;
+
+          const claimedSeq = parseSafeIntColumn(existingUser.seq_no, 'conversation_message.seq_no');
+          const historyRows = (
+            await client.query<{
+              readonly id: string;
+              readonly role: 'user' | 'assistant';
+              readonly content: string;
+            }>(
+              `SELECT id, role, content
+               FROM opc.conversation_message
+               WHERE company_id = $1 AND thread_id = $2 AND seq_no <= $3
+               ORDER BY seq_no DESC
+               LIMIT ${MAX_THREAD_HISTORY_MESSAGES}`,
+              [auth.companyId, authorizedThread!.id, claimedSeq],
+            )
+          ).rows.reverse();
+
+          const histIds = historyRows.map((h) => h.id);
+          const histAttRows =
+            histIds.length > 0
+              ? (
+                  await client.query<RawAttachmentQueryRow>(
+                    `SELECT id, uploaded_by_principal_id, thread_id, message_id, task_id, step_id,
+                            direction, original_filename, media_kind, mime_type, byte_length,
+                            content_hash, storage_ref, meta_json, created_at
+                     FROM opc.media_attachment
+                     WHERE company_id = $1 AND message_id = ANY($2::uuid[])
+                     ORDER BY created_at ASC, id ASC`,
+                    [auth.companyId, histIds],
+                  )
+                ).rows
+              : [];
+
+          const histAttMap = new Map<string, InternalAttachmentInfo[]>();
+          for (const a of histAttRows) {
+            if (a.message_id === null) {
+              continue;
+            }
+            const list = histAttMap.get(a.message_id) ?? [];
+            list.push(toInternalAttachment(a));
+            histAttMap.set(a.message_id, list);
+          }
+
+          return {
+            kind: 'proceed' as const,
+            userTurn: {
+              id: existingUser.id,
+              seqNo: claimedSeq,
+              turnState: existingUser.turn_state,
+            },
+            history: historyRows.map((h) => ({
+              role: h.role,
+              content: h.content,
+              attachments: histAttMap.get(h.id) ?? [],
+            })),
+            latestAttachments: boundAttRows.map(toInternalAttachment),
+          };
+        }
+
+        // Fresh turn: validate attachments and claim next seq_no
+        let boundRows: RawAttachmentQueryRow[] = [];
+        if (requestedAttachmentIds.length > 0) {
+          boundRows = (
+            await client.query<RawAttachmentQueryRow>(
+              `SELECT id, uploaded_by_principal_id, thread_id, message_id, task_id, step_id,
+                      direction, original_filename, media_kind, mime_type, byte_length,
+                      content_hash, storage_ref, meta_json, created_at
+               FROM opc.media_attachment
+               WHERE company_id = $1 AND id = ANY($2::uuid[])
+               FOR UPDATE`,
+              [auth.companyId, requestedAttachmentIds],
+            )
+          ).rows;
+
+          const byId = new Map(boundRows.map((r) => [r.id, r]));
+          for (const attId of requestedAttachmentIds) {
+            const att = byId.get(attId);
+            if (att === undefined || att.direction !== 'input') {
+              throw new OpcError(
+                'NOT_FOUND_OR_FORBIDDEN',
+                'Attachment not found or not accessible',
+                { attachmentId: attId },
+              );
+            }
+            if (att.message_id !== null) {
+              throw new OpcError(
+                'CONFLICT_CAS',
+                'Attachment is already bound to another conversation message',
+                { attachmentId: attId },
+              );
+            }
+            const canBindPrincipalOrTask =
+              att.uploaded_by_principal_id === auth.principalId ||
+              (authorizedThread!.kind === 'task' &&
+                authorizedThread!.taskId !== null &&
+                att.task_id === authorizedThread!.taskId);
+            const threadMatches =
+              att.thread_id === null || att.thread_id === authorizedThread!.id;
+            const taskMatches =
+              att.task_id === null ||
+              (authorizedThread!.kind === 'task' && att.task_id === authorizedThread!.taskId);
+
+            if (!canBindPrincipalOrTask || !threadMatches || !taskMatches) {
+              throw new OpcError(
+                'NOT_FOUND_OR_FORBIDDEN',
+                'Attachment does not belong to this principal or thread',
+                { attachmentId: attId },
+              );
+            }
+          }
+          boundRows = requestedAttachmentIds.map((id) => byId.get(id)!);
+        }
+
+        const maxSeqRes = await client.query<{ readonly max_seq: string | number }>(
+          `SELECT COALESCE(MAX(seq_no), 0) AS max_seq
+           FROM opc.conversation_message
+           WHERE company_id = $1 AND thread_id = $2`,
+          [auth.companyId, authorizedThread!.id],
+        );
+        const nextSeqNo =
+          parseSafeIntColumn(maxSeqRes.rows[0]?.max_seq ?? 0, 'conversation_message.seq_no') + 1;
+        const userMessageId = randomUUID();
+        const userMeta: Record<string, unknown> = {};
+        if (effectiveTaskScopeForDigest !== null) {
+          userMeta['focusTaskId'] = effectiveTaskScopeForDigest;
+        }
+        if (body.focusStepId !== undefined) {
+          userMeta['focusStepId'] = body.focusStepId;
+        }
+
+        await client.query(
+          `INSERT INTO opc.conversation_message (
+             company_id, id, thread_id, seq_no, role, author_principal_id, content,
+             mode, request_id, request_digest, turn_state, meta_json
+           ) VALUES (
+             $1, $2, $3, $4, 'user', $5, $6,
+             NULL, $7, $8, 'CLAIMED', $9::jsonb
+           )`,
+          [
+            auth.companyId,
+            userMessageId,
+            authorizedThread!.id,
+            nextSeqNo,
+            auth.principalId,
+            latestInputMessage.content,
+            body.requestId,
+            requestDigest,
+            canonicalizeJson(userMeta),
+          ],
+        );
+
+        let finalBoundRows = boundRows;
+        if (requestedAttachmentIds.length > 0) {
+          const updatedAttRes = await client.query<RawAttachmentQueryRow>(
+            `UPDATE opc.media_attachment
+             SET message_id = $3,
+                 thread_id = COALESCE(thread_id, $4),
+                 task_id = COALESCE(task_id, $5)
+             WHERE company_id = $1
+               AND id = ANY($2::uuid[])
+               AND message_id IS NULL
+             RETURNING id, uploaded_by_principal_id, thread_id, message_id, task_id, step_id,
+                       direction, original_filename, media_kind, mime_type, byte_length,
+                       content_hash, storage_ref, meta_json, created_at`,
+            [
+              auth.companyId,
+              requestedAttachmentIds,
+              userMessageId,
+              authorizedThread!.id,
+              authorizedThread!.kind === 'task' ? authorizedThread!.taskId : null,
+            ],
+          );
+          const updatedById = new Map(updatedAttRes.rows.map((r) => [r.id, r]));
+          finalBoundRows = requestedAttachmentIds.map(
+            (id) => updatedById.get(id) ?? boundRows.find((r) => r.id === id)!,
           );
         }
 
-        const companyRes = await tx.client.query<{ readonly name: string }>(
-          `SELECT name FROM opc.company WHERE id = $1`,
-          [tx.companyId],
+        await client.query(
+          `UPDATE opc.conversation_thread
+           SET updated_at = clock_timestamp()
+           WHERE company_id = $1 AND id = $2`,
+          [auth.companyId, authorizedThread!.id],
         );
-        const companyName = companyRes.rows[0]?.name ?? 'Company';
-        const continuityBlocked = await checkContinuityBlockedInTx(tx.client, tx.companyId);
 
-        const priorHandoffRes = await tx.client.query<{ readonly id: string }>(
-          `SELECT id
-           FROM opc.command_receipt
-           WHERE company_id = $1
-             AND operation = 'RouteOrgRequest'
-             AND idempotency_key = $2
-           LIMIT 1`,
-          [tx.companyId, handoffKeyAttempt0],
-        );
-        const alreadyDispatched = priorHandoffRes.rows.length > 0;
+        inFlightTurns.add(inFlightKey!);
+        ownsInFlightKey = true;
 
-        const orgRows = (
-          await tx.client.query<{
+        const historyRows = (
+          await client.query<{
             readonly id: string;
-            readonly name: string;
-            readonly mandate: string | null;
+            readonly role: 'user' | 'assistant';
+            readonly content: string;
           }>(
-            `SELECT id, name, mandate
-             FROM opc.organization
-             WHERE company_id = $1 AND status = 'ACTIVE'
-             ORDER BY (parent_org_id IS NOT NULL) ASC, created_at ASC, id ASC`,
-            [tx.companyId],
+            `SELECT id, role, content
+             FROM opc.conversation_message
+             WHERE company_id = $1 AND thread_id = $2 AND seq_no <= $3
+             ORDER BY seq_no DESC
+             LIMIT ${MAX_THREAD_HISTORY_MESSAGES}`,
+            [auth.companyId, authorizedThread!.id, nextSeqNo],
           )
-        ).rows;
-        const activeOrgs: ActiveOrgOption[] = orgRows.map((row) => ({
-          id: row.id,
-          name: row.name,
-          mandate: row.mandate ?? '',
-        }));
+        ).rows.reverse();
 
-        const taskRows = (
-          await tx.client.query<{
-            readonly id: string;
-            readonly title: string;
-            readonly goal: string;
-            readonly acceptance_criteria: unknown;
-            readonly status: TaskStatus;
-          }>(
-            `SELECT id, title, goal, acceptance_criteria, status
-             FROM opc.task
-             WHERE company_id = $1
-             ORDER BY updated_at DESC, created_at DESC, id ASC
-             LIMIT 30`,
-            [tx.companyId],
-          )
-        ).rows;
+        const histIds = historyRows.map((h) => h.id);
+        const histAttRows =
+          histIds.length > 0
+            ? (
+                await client.query<RawAttachmentQueryRow>(
+                  `SELECT id, uploaded_by_principal_id, thread_id, message_id, task_id, step_id,
+                          direction, original_filename, media_kind, mime_type, byte_length,
+                          content_hash, storage_ref, meta_json, created_at
+                   FROM opc.media_attachment
+                   WHERE company_id = $1 AND message_id = ANY($2::uuid[])
+                   ORDER BY created_at ASC, id ASC`,
+                  [auth.companyId, histIds],
+                )
+              ).rows
+            : [];
 
-        const taskIds = taskRows.map((t) => t.id);
-        const stepsByTask = new Map<
-          string,
-          {
-            readonly id: string;
-            readonly title: string;
-            readonly status: StepStatus;
-          }[]
-        >();
-        const latestResultsByStep = new Map<
-          string,
-          {
-            readonly step_id: string;
-            readonly task_id: string;
-            readonly producer_principal_id: string;
-            readonly verifier_principal_id: string | null;
-            readonly verdict: string;
-            readonly output_json: unknown;
-            readonly artifact_id: string | null;
-            readonly submitted_at_ms: number;
-            readonly verified_at_ms: number | null;
-            readonly av_id: string | null;
-            readonly av_producer_principal_id: string | null;
-            readonly av_content_hash: string | null;
-            readonly av_storage_ref: string | null;
-            readonly has_committed_register_provenance: boolean;
+        const histAttMap = new Map<string, InternalAttachmentInfo[]>();
+        for (const a of histAttRows) {
+          if (a.message_id === null) {
+            continue;
           }
-        >();
+          const list = histAttMap.get(a.message_id) ?? [];
+          list.push(toInternalAttachment(a));
+          histAttMap.set(a.message_id, list);
+        }
 
-        if (taskIds.length > 0) {
-          const stepRows = (
+        return {
+          kind: 'proceed' as const,
+          userTurn: {
+            id: userMessageId,
+            seqNo: nextSeqNo,
+            turnState: 'CLAIMED' as ConversationTurnState,
+          },
+          history: historyRows.map((h) => ({
+            role: h.role,
+            content: h.content,
+            attachments: histAttMap.get(h.id) ?? [],
+          })),
+          latestAttachments: finalBoundRows.map(toInternalAttachment),
+        };
+      });
+
+      if (claimOutcome.kind === 'replay') {
+        return await reply.code(200).send(claimOutcome.response);
+      }
+
+      claimedUserTurn = claimOutcome.userTurn;
+      threadHistoryTurns = claimOutcome.history;
+      latestTurnAttachments = claimOutcome.latestAttachments;
+    } else if (requestedAttachmentIds.length > 0) {
+      // Stateless request with unattached attachments
+      const statRows = (
+        await pool.query<{
+          readonly id: string;
+          readonly uploaded_by_principal_id: string;
+          readonly thread_id: string | null;
+          readonly message_id: string | null;
+          readonly task_id: string | null;
+          readonly step_id: string | null;
+          readonly direction: MediaDirection;
+          readonly original_filename: string;
+          readonly media_kind: MediaKind;
+          readonly mime_type: string;
+          readonly byte_length: string | number;
+          readonly content_hash: string;
+          readonly storage_ref: string;
+          readonly meta_json: unknown;
+          readonly created_at: Date | string;
+        }>(
+          `SELECT id, uploaded_by_principal_id, thread_id, message_id, task_id, step_id,
+                  direction, original_filename, media_kind, mime_type, byte_length,
+                  content_hash, storage_ref, meta_json, created_at
+           FROM opc.media_attachment
+           WHERE company_id = $1 AND id = ANY($2::uuid[])`,
+          [auth.companyId, requestedAttachmentIds],
+        )
+      ).rows;
+      const byId = new Map(statRows.map((r) => [r.id, r]));
+      for (const attId of requestedAttachmentIds) {
+        const row = byId.get(attId);
+        if (
+          row === undefined ||
+          row.direction !== 'input' ||
+          row.task_id !== null ||
+          row.uploaded_by_principal_id !== auth.principalId
+        ) {
+          throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Attachment not found or access denied', {
+            attachmentId: attId,
+          });
+        }
+        latestTurnAttachments.push({
+          publicView: toMediaAttachmentPublicView(row),
+          storageRef: row.storage_ref,
+          contentHash: row.content_hash,
+        });
+      }
+    }
+
+    const effectiveFocusTaskId =
+      authorizedThread?.kind === 'task' && authorizedThread.taskId !== null
+        ? authorizedThread.taskId
+        : body.focusTaskId;
+
+    const latestUserAttachmentsPublic = latestTurnAttachments.map((a) => a.publicView);
+    const eligibleVisionImages = latestTurnAttachments
+      .filter(
+        (a) =>
+          VISION_IMAGE_MIME_TYPES.has(a.publicView.mimeType) &&
+          a.publicView.byteLength > 0 &&
+          a.publicView.byteLength <= MAX_VISION_IMAGE_BYTES,
+      )
+      .slice(0, MAX_VISION_IMAGES_PER_TURN);
+
+    const selectedModel =
+      modelGateway !== undefined
+        ? selectFounderDeskChatModel(modelGateway, eligibleVisionImages.length > 0)
+        : null;
+    const handoffKeyAttempt0 =
+      claimedUserTurn !== null
+        ? `desk-handoff:${claimedUserTurn.id}:0`
+        : `desk-handoff:${auth.principalId}:${body.requestId}:0`;
+
+    let markedHandedOff = false;
+
+    const persistThreadCompletion = async (
+      res: FounderDeskChatResponse,
+      focusedStepTitleValue: string | null,
+    ): Promise<FounderDeskChatResponse> => {
+      if (claimedUserTurn === null || authorizedThread === null) {
+        const publicProposal = res.proposal !== null ? toPublicProposalView(res.proposal) : null;
+        return {
+          ...res,
+          ...(latestUserAttachmentsPublic.length > 0
+            ? { userAttachments: latestUserAttachmentsPublic }
+            : {}),
+          ...(publicProposal !== null ? { publicProposal } : {}),
+        };
+      }
+
+      const publicProposal = res.proposal !== null ? toPublicProposalView(res.proposal) : null;
+      const proposalId = publicProposal !== null ? randomUUID() : undefined;
+
+      const assistantMessageId = await withTransaction(pool, async (client) => {
+        await client.query(
+          'SELECT id FROM opc.conversation_thread WHERE company_id = $1 AND id = $2 FOR UPDATE',
+          [auth.companyId, authorizedThread.id],
+        );
+
+        const maxSeqRes = await client.query<{ readonly max_seq: string | number }>(
+          `SELECT COALESCE(MAX(seq_no), 0) AS max_seq
+           FROM opc.conversation_message
+           WHERE company_id = $1 AND thread_id = $2`,
+          [auth.companyId, authorizedThread.id],
+        );
+        const assistantSeq =
+          parseSafeIntColumn(maxSeqRes.rows[0]?.max_seq ?? 0, 'conversation_message.seq_no') + 1;
+        const msgId = randomUUID();
+
+        // Strictly project meta_json through public allowlist (ZERO executionTier or stepKey!)
+        const metaJson: Record<string, unknown> = {
+          followUpQuestions: [...res.followUpQuestions],
+          referencedTasks: [...res.referencedTasks],
+          degraded: res.degraded,
+        };
+        if (res.degradedReason !== null) {
+          metaJson['degradedReason'] = res.degradedReason;
+        }
+        if (proposalId !== undefined && publicProposal !== null) {
+          metaJson['proposalId'] = proposalId;
+          metaJson['publicProposal'] = publicProposal;
+        }
+        if (effectiveFocusTaskId !== undefined) {
+          metaJson['focusTaskId'] = effectiveFocusTaskId;
+        }
+        if (body.focusStepId !== undefined) {
+          metaJson['focusStepId'] = body.focusStepId;
+        }
+        if (focusedStepTitleValue !== null) {
+          metaJson['focusStepTitle'] = focusedStepTitleValue;
+        }
+
+        await client.query(
+          `INSERT INTO opc.conversation_message (
+             company_id, id, thread_id, seq_no, role, author_principal_id, content,
+             mode, request_id, request_digest, turn_state, meta_json
+           ) VALUES (
+             $1, $2, $3, $4, 'assistant', NULL, $5,
+             $6, $7, NULL, 'COMPLETED', $8::jsonb
+           )
+           ON CONFLICT (company_id, thread_id, request_id, role) WHERE request_id IS NOT NULL
+           DO NOTHING`,
+          [
+            auth.companyId,
+            msgId,
+            authorizedThread.id,
+            assistantSeq,
+            res.reply,
+            res.mode,
+            body.requestId,
+            canonicalizeJson(metaJson),
+          ],
+        );
+
+        await client.query(
+          `UPDATE opc.conversation_message
+           SET turn_state = 'COMPLETED'
+           WHERE company_id = $1 AND id = $2`,
+          [auth.companyId, claimedUserTurn.id],
+        );
+
+        await client.query(
+          `UPDATE opc.conversation_thread
+           SET updated_at = clock_timestamp()
+           WHERE company_id = $1 AND id = $2`,
+          [auth.companyId, authorizedThread.id],
+        );
+
+        return msgId;
+      });
+
+      return {
+        ...res,
+        threadId: authorizedThread.id,
+        userMessageId: claimedUserTurn.id,
+        assistantMessageId,
+        userAttachments: latestUserAttachmentsPublic,
+        publicProposal,
+        ...(proposalId !== undefined ? { proposalId } : {}),
+      };
+    };
+
+    try {
+      // Step 1: Authorized read-only projection + admission prerequisite discovery (short locked tx)
+      const contextExec = await bus.execute<FounderDeskContextProjection>({
+        command: 'QueryAuthorizedView',
+        companyId: auth.companyId,
+        actorPrincipalId: auth.principalId,
+        payload: { view: 'FounderDeskContext', requestId: body.requestId },
+        handler: async (tx) => {
+          const grants = await checkPrincipalFounderDeskGrants(
+            tx.client,
+            tx.companyId,
+            auth.principalId,
+          );
+          if (!grants.hasViewQuery || !grants.hasTaskCreate) {
+            throw new OpcError(
+              'FORBIDDEN',
+              'Founder Desk chat requires active view.query and task.create grants',
+            );
+          }
+
+          const companyRes = await tx.client.query<{ readonly name: string }>(
+            `SELECT name FROM opc.company WHERE id = $1`,
+            [tx.companyId],
+          );
+          const companyName = companyRes.rows[0]?.name ?? 'Company';
+          const continuityBlocked = await checkContinuityBlockedInTx(tx.client, tx.companyId);
+
+          const priorHandoffRes = await tx.client.query<{ readonly id: string }>(
+            `SELECT id
+             FROM opc.command_receipt
+             WHERE company_id = $1
+               AND operation = 'RouteOrgRequest'
+               AND idempotency_key = $2
+             LIMIT 1`,
+            [tx.companyId, handoffKeyAttempt0],
+          );
+          const alreadyDispatched =
+            claimedUserTurn === null && priorHandoffRes.rows.length > 0;
+
+          const activeOrgs = await loadActiveOrgsInTx(tx.client, tx.companyId);
+
+          const taskRows = (
             await tx.client.query<{
               readonly id: string;
-              readonly task_id: string;
               readonly title: string;
-              readonly status: StepStatus;
+              readonly goal: string;
+              readonly acceptance_criteria: unknown;
+              readonly status: TaskStatus;
+              readonly created_by_principal_id: string;
             }>(
-              `SELECT id, task_id, title, status
-               FROM opc.step
-               WHERE company_id = $1 AND task_id = ANY($2::uuid[])
-               ORDER BY created_at ASC, id ASC`,
-              [tx.companyId, taskIds],
+              `SELECT id, title, goal, acceptance_criteria, status, created_by_principal_id
+               FROM opc.task
+               WHERE company_id = $1
+               ORDER BY updated_at DESC, created_at DESC, id ASC
+               LIMIT 30`,
+              [tx.companyId],
             )
           ).rows;
-          for (const s of stepRows) {
-            const list = stepsByTask.get(s.task_id) ?? [];
-            list.push({ id: s.id, title: s.title, status: s.status });
-            stepsByTask.set(s.task_id, list);
+
+          // Ensure effectiveFocusTaskId is always present in projection.tasks even if off-cap
+          if (
+            effectiveFocusTaskId !== undefined &&
+            !taskRows.some((t) => t.id === effectiveFocusTaskId)
+          ) {
+            const extraTaskRes = await tx.client.query<{
+              readonly id: string;
+              readonly title: string;
+              readonly goal: string;
+              readonly acceptance_criteria: unknown;
+              readonly status: TaskStatus;
+              readonly created_by_principal_id: string;
+            }>(
+              `SELECT id, title, goal, acceptance_criteria, status, created_by_principal_id
+               FROM opc.task
+               WHERE company_id = $1 AND id = $2`,
+              [tx.companyId, effectiveFocusTaskId],
+            );
+            if (extraTaskRes.rows[0] !== undefined) {
+              taskRows.unshift(extraTaskRes.rows[0]);
+            }
           }
 
-          const resultRows = (
-            await tx.client.query<{
+          const taskIds = taskRows.map((t) => t.id);
+          const stepsByTask = new Map<
+            string,
+            {
+              readonly id: string;
+              readonly title: string;
+              readonly status: StepStatus;
+            }[]
+          >();
+          const latestResultsByStep = new Map<
+            string,
+            {
               readonly step_id: string;
               readonly task_id: string;
               readonly producer_principal_id: string;
@@ -2168,452 +3253,605 @@ export function registerFounderDeskRoutes(
               readonly verdict: string;
               readonly output_json: unknown;
               readonly artifact_id: string | null;
-              readonly submitted_at: Date | string;
-              readonly verified_at: Date | string | null;
+              readonly submitted_at_ms: number;
+              readonly verified_at_ms: number | null;
               readonly av_id: string | null;
               readonly av_producer_principal_id: string | null;
               readonly av_content_hash: string | null;
               readonly av_storage_ref: string | null;
-              readonly has_committed_register_provenance: boolean | null;
-            }>(
-              `SELECT DISTINCT ON (sr.step_id)
-                 sr.step_id,
-                 sr.task_id,
-                 sr.producer_principal_id,
-                 sr.verifier_principal_id,
-                 sr.verdict,
-                 sr.output_json,
-                 sr.artifact_id,
-                 sr.submitted_at,
-                 sr.verified_at,
-                 av.id AS av_id,
-                 av.producer_principal_id AS av_producer_principal_id,
-                 av.content_hash AS av_content_hash,
-                 av.storage_ref AS av_storage_ref,
-                 CASE
-                   WHEN av.id IS NULL THEN false
-                   ELSE EXISTS (
-                     SELECT 1
-                     FROM opc.audit_log al
-                     JOIN opc.command_receipt cr
-                       ON cr.company_id = al.company_id
-                      AND cr.id = al.command_receipt_id
-                     WHERE al.company_id = av.company_id
-                       AND al.target_type = 'artifact_version'
-                       AND al.target_id = av.id::text
-                       AND al.decision = 'ALLOW'
-                       AND al.operation IN ('SubmitStepOutcome', 'PublishCapability')
-                       AND cr.status = 'SUCCEEDED'
-                       AND cr.result_json->>'artifactId' = av.id::text
-                       AND cr.result_json->>'contentHash' = av.content_hash
-                       AND cr.result_json->>'storageRef' = av.storage_ref
-                   )
-                 END AS has_committed_register_provenance
-               FROM opc.step_result sr
-               LEFT JOIN opc.artifact_version av
-                 ON av.company_id = sr.company_id
-                AND av.task_id = sr.task_id
-                AND av.step_id = sr.step_id
-                AND av.id = sr.artifact_id
-               WHERE sr.company_id = $1
-                 AND sr.task_id = ANY($2::uuid[])
-               ORDER BY sr.step_id, sr.submitted_at DESC, sr.id DESC`,
-              [tx.companyId, taskIds],
-            )
-          ).rows;
-
-          for (const row of resultRows) {
-            latestResultsByStep.set(row.step_id, {
-              step_id: row.step_id,
-              task_id: row.task_id,
-              producer_principal_id: row.producer_principal_id,
-              verifier_principal_id: row.verifier_principal_id,
-              verdict: row.verdict,
-              output_json: row.output_json,
-              artifact_id: row.artifact_id,
-              submitted_at_ms: parseTimestampColumn(row.submitted_at, 'step_result.submitted_at').ms,
-              verified_at_ms:
-                row.verified_at !== null
-                  ? parseTimestampColumn(row.verified_at, 'step_result.verified_at').ms
-                  : null,
-              av_id: row.av_id,
-              av_producer_principal_id: row.av_producer_principal_id,
-              av_content_hash: row.av_content_hash,
-              av_storage_ref: row.av_storage_ref,
-              has_committed_register_provenance: row.has_committed_register_provenance === true,
-            });
-          }
-        }
-
-        const verifiedCandidates: {
-          readonly ref: QueuedVerifiedExcerptRef;
-          readonly sortTs: number;
-        }[] = [];
-
-        const tasks: ProjectedDeskTask[] = taskRows.map((taskRow) => {
-          const rawSteps = stepsByTask.get(taskRow.id) ?? [];
-          let latestVerifiedSummary: string | null = null;
-          let hasPendingReview = false;
-          let hasNeedsRework = false;
-          let hasFailed = false;
-          let allApproved = rawSteps.length > 0;
-
-          const projectedSteps = rawSteps.map((s) => {
-            const sr = latestResultsByStep.get(s.id);
-            const reviewStatus = computeStepReviewStatus(s.status, sr?.verdict ?? null);
-            if (reviewStatus === 'PENDING_REVIEW') {
-              hasPendingReview = true;
+              readonly has_committed_register_provenance: boolean;
             }
-            if (reviewStatus === 'NEEDS_REWORK') {
-              hasNeedsRework = true;
-            }
-            if (reviewStatus === 'FAILED') {
-              hasFailed = true;
-            }
-            if (reviewStatus !== 'APPROVED') {
-              allApproved = false;
+          >();
+
+          if (taskIds.length > 0) {
+            const stepRows = (
+              await tx.client.query<{
+                readonly id: string;
+                readonly task_id: string;
+                readonly title: string;
+                readonly status: StepStatus;
+              }>(
+                `SELECT id, task_id, title, status
+                 FROM opc.step
+                 WHERE company_id = $1 AND task_id = ANY($2::uuid[])
+                 ORDER BY created_at ASC, id ASC`,
+                [tx.companyId, taskIds],
+              )
+            ).rows;
+            for (const s of stepRows) {
+              const list = stepsByTask.get(s.task_id) ?? [];
+              list.push({ id: s.id, title: s.title, status: s.status });
+              stepsByTask.set(s.task_id, list);
             }
 
-            const isIndependentlyVerifiedPass =
-              sr !== undefined &&
-              sr.verdict === 'PASS' &&
-              sr.verifier_principal_id !== null &&
-              sr.verifier_principal_id !== sr.producer_principal_id;
+            const resultRows = (
+              await tx.client.query<{
+                readonly step_id: string;
+                readonly task_id: string;
+                readonly producer_principal_id: string;
+                readonly verifier_principal_id: string | null;
+                readonly verdict: string;
+                readonly output_json: unknown;
+                readonly artifact_id: string | null;
+                readonly submitted_at: Date | string;
+                readonly verified_at: Date | string | null;
+                readonly av_id: string | null;
+                readonly av_producer_principal_id: string | null;
+                readonly av_content_hash: string | null;
+                readonly av_storage_ref: string | null;
+                readonly has_committed_register_provenance: boolean | null;
+              }>(
+                `SELECT DISTINCT ON (sr.step_id)
+                   sr.step_id,
+                   sr.task_id,
+                   sr.producer_principal_id,
+                   sr.verifier_principal_id,
+                   sr.verdict,
+                   sr.output_json,
+                   sr.artifact_id,
+                   sr.submitted_at,
+                   sr.verified_at,
+                   av.id AS av_id,
+                   av.producer_principal_id AS av_producer_principal_id,
+                   av.content_hash AS av_content_hash,
+                   av.storage_ref AS av_storage_ref,
+                   CASE
+                     WHEN av.id IS NULL THEN false
+                     ELSE EXISTS (
+                       SELECT 1
+                       FROM opc.audit_log al
+                       JOIN opc.command_receipt cr
+                         ON cr.company_id = al.company_id
+                        AND cr.id = al.command_receipt_id
+                       WHERE al.company_id = av.company_id
+                         AND al.target_type = 'artifact_version'
+                         AND al.target_id = av.id::text
+                         AND al.decision = 'ALLOW'
+                         AND al.operation IN ('SubmitStepOutcome', 'PublishCapability')
+                         AND cr.status = 'SUCCEEDED'
+                         AND cr.result_json->>'artifactId' = av.id::text
+                         AND cr.result_json->>'contentHash' = av.content_hash
+                         AND cr.result_json->>'storageRef' = av.storage_ref
+                     )
+                   END AS has_committed_register_provenance
+                 FROM opc.step_result sr
+                 LEFT JOIN opc.artifact_version av
+                   ON av.company_id = sr.company_id
+                  AND av.task_id = sr.task_id
+                  AND av.step_id = sr.step_id
+                  AND av.id = sr.artifact_id
+                 WHERE sr.company_id = $1
+                   AND sr.task_id = ANY($2::uuid[])
+                 ORDER BY sr.step_id, sr.submitted_at DESC, sr.id DESC`,
+                [tx.companyId, taskIds],
+              )
+            ).rows;
 
-            const verifiedSummary = isIndependentlyVerifiedPass
-              ? extractResultSummary(sr.output_json)
-              : null;
-            if (verifiedSummary !== null) {
-              latestVerifiedSummary = verifiedSummary;
-            }
-
-            // Queue ONLY independently verified PASS artifacts with canonical blob path & committed provenance
-            if (
-              isIndependentlyVerifiedPass &&
-              sr.av_id !== null &&
-              sr.av_storage_ref !== null &&
-              sr.av_content_hash !== null &&
-              sr.av_producer_principal_id !== null &&
-              sr.av_producer_principal_id === sr.producer_principal_id &&
-              isCanonicalArtifactStorageRef(sr.av_storage_ref, sr.av_content_hash) &&
-              sr.has_committed_register_provenance
-            ) {
-              verifiedCandidates.push({
-                ref: {
-                  taskId: taskRow.id,
-                  taskTitle: taskRow.title,
-                  stepId: s.id,
-                  stepTitle: s.title,
-                  storageRef: sr.av_storage_ref,
-                  contentHash: sr.av_content_hash,
-                },
-                sortTs: sr.verified_at_ms ?? sr.submitted_at_ms,
+            for (const row of resultRows) {
+              latestResultsByStep.set(row.step_id, {
+                step_id: row.step_id,
+                task_id: row.task_id,
+                producer_principal_id: row.producer_principal_id,
+                verifier_principal_id: row.verifier_principal_id,
+                verdict: row.verdict,
+                output_json: row.output_json,
+                artifact_id: row.artifact_id,
+                submitted_at_ms: parseTimestampColumn(row.submitted_at, 'step_result.submitted_at').ms,
+                verified_at_ms:
+                  row.verified_at !== null
+                    ? parseTimestampColumn(row.verified_at, 'step_result.verified_at').ms
+                    : null,
+                av_id: row.av_id,
+                av_producer_principal_id: row.av_producer_principal_id,
+                av_content_hash: row.av_content_hash,
+                av_storage_ref: row.av_storage_ref,
+                has_committed_register_provenance: row.has_committed_register_provenance === true,
               });
             }
+          }
+
+          const verifiedCandidates: {
+            readonly ref: QueuedVerifiedExcerptRef;
+            readonly sortTs: number;
+            readonly isFocusedTask: boolean;
+          }[] = [];
+
+          const tasks: ProjectedDeskTask[] = taskRows.map((taskRow) => {
+            const rawSteps = stepsByTask.get(taskRow.id) ?? [];
+            let latestVerifiedSummary: string | null = null;
+            let hasPendingReview = false;
+            let hasNeedsRework = false;
+            let hasFailed = false;
+            let allApproved = rawSteps.length > 0;
+
+            const projectedSteps = rawSteps.map((s) => {
+              const sr = latestResultsByStep.get(s.id);
+              const reviewStatus = computeStepReviewStatus(s.status, sr?.verdict ?? null);
+              if (reviewStatus === 'PENDING_REVIEW') {
+                hasPendingReview = true;
+              }
+              if (reviewStatus === 'NEEDS_REWORK') {
+                hasNeedsRework = true;
+              }
+              if (reviewStatus === 'FAILED') {
+                hasFailed = true;
+              }
+              if (reviewStatus !== 'APPROVED') {
+                allApproved = false;
+              }
+
+              const isIndependentlyVerifiedPass =
+                sr !== undefined &&
+                sr.verdict === 'PASS' &&
+                sr.verifier_principal_id !== null &&
+                sr.verifier_principal_id !== sr.producer_principal_id;
+
+              const verifiedSummary = isIndependentlyVerifiedPass
+                ? extractResultSummary(sr.output_json)
+                : null;
+              if (verifiedSummary !== null) {
+                latestVerifiedSummary = verifiedSummary;
+              }
+
+              // Queue ONLY independently verified PASS artifacts with canonical blob path & committed provenance
+              if (
+                isIndependentlyVerifiedPass &&
+                sr.av_id !== null &&
+                sr.av_storage_ref !== null &&
+                sr.av_content_hash !== null &&
+                sr.av_producer_principal_id !== null &&
+                sr.av_producer_principal_id === sr.producer_principal_id &&
+                isCanonicalArtifactStorageRef(sr.av_storage_ref, sr.av_content_hash) &&
+                sr.has_committed_register_provenance
+              ) {
+                verifiedCandidates.push({
+                  ref: {
+                    taskId: taskRow.id,
+                    taskTitle: taskRow.title,
+                    stepId: s.id,
+                    stepTitle: s.title,
+                    storageRef: sr.av_storage_ref,
+                    contentHash: sr.av_content_hash,
+                  },
+                  sortTs: sr.verified_at_ms ?? sr.submitted_at_ms,
+                  isFocusedTask: effectiveFocusTaskId === taskRow.id,
+                });
+              }
+
+              return {
+                stepId: s.id,
+                title: s.title,
+                businessStatus: mapStepBusinessStatus(s.status),
+                reviewStatus,
+                verifiedSummary,
+              };
+            });
+
+            const overallReviewStatus: StepReviewStatus = hasPendingReview
+              ? 'PENDING_REVIEW'
+              : hasNeedsRework
+                ? 'NEEDS_REWORK'
+                : hasFailed
+                  ? 'FAILED'
+                  : allApproved
+                    ? 'APPROVED'
+                    : 'NONE';
+
+            const groundedSummary =
+              latestVerifiedSummary ??
+              (hasPendingReview
+                ? '产出已提交，等待你验收确认'
+                : taskRow.goal.trim().length > 0
+                  ? taskRow.goal.trim().slice(0, 160)
+                  : null);
 
             return {
-              stepId: s.id,
-              title: s.title,
-              businessStatus: mapStepBusinessStatus(s.status),
-              reviewStatus,
-              verifiedSummary,
+              taskId: taskRow.id,
+              title: taskRow.title,
+              goal: taskRow.goal,
+              acceptanceCriteria: normalizeAcceptanceCriteria(taskRow.acceptance_criteria),
+              status: taskRow.status,
+              businessStatus: mapTaskBusinessStatus(taskRow.status),
+              overallReviewStatus,
+              groundedSummary,
+              steps: projectedSteps,
             };
           });
 
-          const overallReviewStatus: StepReviewStatus = hasPendingReview
-            ? 'PENDING_REVIEW'
-            : hasNeedsRework
-              ? 'NEEDS_REWORK'
-              : hasFailed
-                ? 'FAILED'
-                : allApproved
-                  ? 'APPROVED'
-                  : 'NONE';
+          verifiedCandidates.sort((a, b) => {
+            if (a.isFocusedTask !== b.isFocusedTask) {
+              return a.isFocusedTask ? -1 : 1;
+            }
+            return b.sortTs - a.sortTs;
+          });
+          const verifiedExcerptRefs = verifiedCandidates
+            .slice(0, MAX_PROMPT_VERIFIED_EXCERPTS)
+            .map((item) => item.ref);
 
-          const groundedSummary =
-            latestVerifiedSummary ??
-            (hasPendingReview
-              ? '产出已提交，等待你验收确认'
-              : taskRow.goal.trim().length > 0
-                ? taskRow.goal.trim().slice(0, 160)
-                : null);
+          let focusedDeliverableRef: FocusedDeliverableSnapshotRef | null = null;
+          let focusedTaskContext: FocusedTaskThreadContext | null = null;
+          if (effectiveFocusTaskId !== undefined) {
+            const focusedTaskMeta = taskRows.find((t) => t.id === effectiveFocusTaskId);
+            if (focusedTaskMeta !== undefined) {
+              const inputMedia: FocusedTaskPromptMediaItem[] = [];
+              const outputMedia: FocusedTaskPromptMediaItem[] = [];
 
-          return {
-            taskId: taskRow.id,
-            title: taskRow.title,
-            goal: taskRow.goal,
-            acceptanceCriteria: normalizeAcceptanceCriteria(taskRow.acceptance_criteria),
-            status: taskRow.status,
-            businessStatus: mapTaskBusinessStatus(taskRow.status),
-            overallReviewStatus,
-            groundedSummary,
-            steps: projectedSteps,
-          };
-        });
+              const mediaExistsRes = await tx.client.query<{ readonly exists: string | null }>(
+                `SELECT to_regclass('opc.media_attachment')::text AS exists`,
+              );
+              const hasMediaTable =
+                mediaExistsRes.rows[0]?.exists !== null &&
+                mediaExistsRes.rows[0]?.exists !== undefined;
 
-        verifiedCandidates.sort((a, b) => b.sortTs - a.sortTs);
-        const verifiedExcerptRefs = verifiedCandidates
-          .slice(0, MAX_PROMPT_VERIFIED_EXCERPTS)
-          .map((item) => item.ref);
+              if (hasMediaTable) {
+                const isReviewerOrCreator =
+                  hasActiveGrant(tx.actor.grants, 'step.verify', tx.nowMs) ||
+                  focusedTaskMeta.created_by_principal_id === tx.actor.principalId;
+                const mediaRows = (
+                  await tx.client.query<{
+                    readonly original_filename: string;
+                    readonly media_kind: MediaKind;
+                    readonly mime_type: string;
+                    readonly byte_length: string | number;
+                    readonly direction: MediaDirection;
+                    readonly step_title: string | null;
+                    readonly sr_verdict: string | null;
+                  }>(
+                    `SELECT
+                       ma.original_filename,
+                       ma.media_kind,
+                       ma.mime_type,
+                       ma.byte_length,
+                       ma.direction,
+                       s.title AS step_title,
+                       sr.verdict AS sr_verdict
+                     FROM opc.media_attachment ma
+                     LEFT JOIN opc.step s
+                       ON s.company_id = ma.company_id
+                      AND s.id = ma.step_id
+                     LEFT JOIN opc.step_result sr
+                       ON ma.direction = 'output'
+                      AND sr.company_id = ma.company_id
+                      AND sr.step_id = ma.step_id
+                      AND sr.run_id = ma.run_id
+                     WHERE ma.company_id = $1
+                       AND ma.task_id = $2
+                     ORDER BY ma.created_at ASC, ma.id ASC`,
+                    [tx.companyId, effectiveFocusTaskId],
+                  )
+                ).rows;
 
-        let focusedDeliverableRef: FocusedDeliverableSnapshotRef | null = null;
-        if (body.focusTaskId !== undefined) {
-          const focusRow = (
-            await tx.client.query<{
-              readonly task_id: string;
-              readonly task_title: string;
-              readonly step_id: string;
-              readonly step_title: string;
-              readonly step_status: StepStatus;
-              readonly result_id: string | null;
-              readonly producer_principal_id: string | null;
-              readonly verdict: string | null;
-              readonly output_json: unknown;
-              readonly verification_notes: string | null;
-              readonly artifact_id: string | null;
-              readonly av_id: string | null;
-              readonly av_producer_principal_id: string | null;
-              readonly av_content_hash: string | null;
-              readonly av_storage_ref: string | null;
-              readonly has_committed_register_provenance: boolean | null;
-            }>(
-              `SELECT
-                 t.id AS task_id,
-                 t.title AS task_title,
-                 s.id AS step_id,
-                 s.title AS step_title,
-                 s.status AS step_status,
-                 sr.id AS result_id,
-                 sr.producer_principal_id,
-                 sr.verdict,
-                 sr.output_json,
-                 sr.verification_notes,
-                 sr.artifact_id,
-                 av.id AS av_id,
-                 av.producer_principal_id AS av_producer_principal_id,
-                 av.content_hash AS av_content_hash,
-                 av.storage_ref AS av_storage_ref,
-                 CASE
-                   WHEN av.id IS NULL THEN false
-                   ELSE EXISTS (
-                     SELECT 1
-                     FROM opc.audit_log al
-                     JOIN opc.command_receipt cr
-                       ON cr.company_id = al.company_id
-                      AND cr.id = al.command_receipt_id
-                     WHERE al.company_id = av.company_id
-                       AND al.target_type = 'artifact_version'
-                       AND al.target_id = av.id::text
-                       AND al.decision = 'ALLOW'
-                       AND al.operation IN ('SubmitStepOutcome', 'PublishCapability')
-                       AND cr.status = 'SUCCEEDED'
-                       AND cr.result_json->>'artifactId' = av.id::text
-                       AND cr.result_json->>'contentHash' = av.content_hash
-                       AND cr.result_json->>'storageRef' = av.storage_ref
-                   )
-                 END AS has_committed_register_provenance
-               FROM opc.task t
-               JOIN opc.step s
-                 ON s.company_id = t.company_id
-                AND s.task_id = t.id
-               LEFT JOIN LATERAL (
-                 SELECT
-                   r.id,
-                   r.company_id,
-                   r.task_id,
-                   r.step_id,
-                   r.producer_principal_id,
-                   r.verdict,
-                   r.output_json,
-                   r.verification_notes,
-                   r.artifact_id,
-                   r.submitted_at
-                 FROM opc.step_result r
-                 WHERE r.company_id = s.company_id
-                   AND r.task_id = s.task_id
-                   AND r.step_id = s.id
-                 ORDER BY r.submitted_at DESC, r.id DESC
-                 LIMIT 1
-               ) sr ON true
-               LEFT JOIN opc.artifact_version av
-                 ON av.company_id = sr.company_id
-                AND av.task_id = sr.task_id
-                AND av.step_id = sr.step_id
-                AND av.id = sr.artifact_id
-               WHERE t.company_id = $1
-                 AND t.id = $2
-                 AND ($3::uuid IS NULL OR s.id = $3::uuid)
-               ORDER BY
-                 (s.status = 'VERIFYING') DESC,
-                 sr.submitted_at DESC NULLS LAST,
-                 s.created_at DESC,
-                 s.id DESC
-               LIMIT 1`,
-              [tx.companyId, body.focusTaskId, body.focusStepId ?? null],
-            )
-          ).rows[0];
+                for (const mRow of mediaRows) {
+                  const item: FocusedTaskPromptMediaItem = {
+                    filename: mRow.original_filename,
+                    mediaKind: mRow.media_kind,
+                    mimeType: mRow.mime_type,
+                    byteLength: parseSafeIntColumn(mRow.byte_length, 'media_attachment.byte_length'),
+                    stepTitle: mRow.step_title,
+                  };
+                  if (mRow.direction === 'input') {
+                    inputMedia.push(item);
+                  } else if (
+                    mRow.sr_verdict === 'PASS' ||
+                    (mRow.sr_verdict === 'PENDING' && isReviewerOrCreator)
+                  ) {
+                    outputMedia.push(item);
+                  }
+                }
+              }
 
-          if (focusRow !== undefined) {
-            const hasArtifactRef = focusRow.result_id !== null && focusRow.artifact_id !== null;
-            const provenanceValid =
-              hasArtifactRef &&
-              focusRow.av_id !== null &&
-              focusRow.av_storage_ref !== null &&
-              focusRow.av_content_hash !== null &&
-              focusRow.producer_principal_id !== null &&
-              focusRow.av_producer_principal_id !== null &&
-              focusRow.av_producer_principal_id === focusRow.producer_principal_id &&
-              isCanonicalArtifactStorageRef(focusRow.av_storage_ref, focusRow.av_content_hash) &&
-              focusRow.has_committed_register_provenance === true;
+              focusedTaskContext = {
+                taskId: focusedTaskMeta.id,
+                title: focusedTaskMeta.title,
+                goal: focusedTaskMeta.goal,
+                status: focusedTaskMeta.status,
+                businessStatus: mapTaskBusinessStatus(focusedTaskMeta.status),
+                acceptanceCriteria: normalizeAcceptanceCriteria(focusedTaskMeta.acceptance_criteria),
+                inputMedia,
+                outputMedia,
+              };
+            }
 
-            const fallbackOutputText =
-              focusRow.result_id !== null &&
-              !hasArtifactRef &&
-              isRecord(focusRow.output_json) &&
-              typeof focusRow.output_json['outputText'] === 'string' &&
-              focusRow.output_json['outputText'].trim().length > 0
-                ? focusRow.output_json['outputText'].trim()
-                : null;
+            if (body.focusTaskId !== undefined || body.focusStepId !== undefined) {
+              const focusRow = (
+                await tx.client.query<{
+                  readonly task_id: string;
+                  readonly task_title: string;
+                  readonly step_id: string;
+                  readonly step_title: string;
+                  readonly step_status: StepStatus;
+                  readonly result_id: string | null;
+                  readonly producer_principal_id: string | null;
+                  readonly verdict: string | null;
+                  readonly output_json: unknown;
+                  readonly verification_notes: string | null;
+                  readonly artifact_id: string | null;
+                  readonly av_id: string | null;
+                  readonly av_producer_principal_id: string | null;
+                  readonly av_content_hash: string | null;
+                  readonly av_storage_ref: string | null;
+                  readonly has_committed_register_provenance: boolean | null;
+                }>(
+                  `SELECT
+                     t.id AS task_id,
+                     t.title AS task_title,
+                     s.id AS step_id,
+                     s.title AS step_title,
+                     s.status AS step_status,
+                     sr.id AS result_id,
+                     sr.producer_principal_id,
+                     sr.verdict,
+                     sr.output_json,
+                     sr.verification_notes,
+                     sr.artifact_id,
+                     av.id AS av_id,
+                     av.producer_principal_id AS av_producer_principal_id,
+                     av.content_hash AS av_content_hash,
+                     av.storage_ref AS av_storage_ref,
+                     CASE
+                       WHEN av.id IS NULL THEN false
+                       ELSE EXISTS (
+                         SELECT 1
+                         FROM opc.audit_log al
+                         JOIN opc.command_receipt cr
+                           ON cr.company_id = al.company_id
+                          AND cr.id = al.command_receipt_id
+                         WHERE al.company_id = av.company_id
+                           AND al.target_type = 'artifact_version'
+                           AND al.target_id = av.id::text
+                           AND al.decision = 'ALLOW'
+                           AND al.operation IN ('SubmitStepOutcome', 'PublishCapability')
+                           AND cr.status = 'SUCCEEDED'
+                           AND cr.result_json->>'artifactId' = av.id::text
+                           AND cr.result_json->>'contentHash' = av.content_hash
+                           AND cr.result_json->>'storageRef' = av.storage_ref
+                       )
+                     END AS has_committed_register_provenance
+                   FROM opc.task t
+                   JOIN opc.step s
+                     ON s.company_id = t.company_id
+                    AND s.task_id = t.id
+                   LEFT JOIN LATERAL (
+                     SELECT
+                       r.id,
+                       r.company_id,
+                       r.task_id,
+                       r.step_id,
+                       r.producer_principal_id,
+                       r.verdict,
+                       r.output_json,
+                       r.verification_notes,
+                       r.artifact_id,
+                       r.submitted_at
+                     FROM opc.step_result r
+                     WHERE r.company_id = s.company_id
+                       AND r.task_id = s.task_id
+                       AND r.step_id = s.id
+                     ORDER BY r.submitted_at DESC, r.id DESC
+                     LIMIT 1
+                   ) sr ON true
+                   LEFT JOIN opc.artifact_version av
+                     ON av.company_id = sr.company_id
+                    AND av.task_id = sr.task_id
+                    AND av.step_id = sr.step_id
+                    AND av.id = sr.artifact_id
+                   WHERE t.company_id = $1
+                     AND t.id = $2
+                     AND ($3::uuid IS NULL OR s.id = $3::uuid)
+                   ORDER BY
+                     (s.status = 'VERIFYING') DESC,
+                     sr.submitted_at DESC NULLS LAST,
+                     s.created_at DESC,
+                     s.id DESC
+                   LIMIT 1`,
+                  [tx.companyId, effectiveFocusTaskId, body.focusStepId ?? null],
+                )
+              ).rows[0];
 
-            focusedDeliverableRef = {
-              taskId: focusRow.task_id,
-              taskTitle: focusRow.task_title,
-              stepId: focusRow.step_id,
-              stepTitle: focusRow.step_title,
-              stepBusinessStatus: mapStepBusinessStatus(focusRow.step_status),
-              reviewStatus: computeStepReviewStatus(focusRow.step_status, focusRow.verdict),
-              summary:
-                focusRow.result_id !== null ? extractResultSummary(focusRow.output_json) : null,
-              verificationNotes:
-                focusRow.verification_notes !== null && focusRow.verification_notes.trim().length > 0
-                  ? focusRow.verification_notes.trim()
-                  : null,
-              fallbackOutputText,
-              storageRef: focusRow.av_storage_ref,
-              contentHash: focusRow.av_content_hash,
-              provenanceValid,
-              hasArtifactRef,
-            };
+              if (focusRow !== undefined) {
+                const hasArtifactRef = focusRow.result_id !== null && focusRow.artifact_id !== null;
+                const provenanceValid =
+                  hasArtifactRef &&
+                  focusRow.av_id !== null &&
+                  focusRow.av_storage_ref !== null &&
+                  focusRow.av_content_hash !== null &&
+                  focusRow.producer_principal_id !== null &&
+                  focusRow.av_producer_principal_id !== null &&
+                  focusRow.av_producer_principal_id === focusRow.producer_principal_id &&
+                  isCanonicalArtifactStorageRef(focusRow.av_storage_ref, focusRow.av_content_hash) &&
+                  focusRow.has_committed_register_provenance === true;
+
+                const fallbackOutputText =
+                  focusRow.result_id !== null &&
+                  !hasArtifactRef &&
+                  isRecord(focusRow.output_json) &&
+                  typeof focusRow.output_json['outputText'] === 'string' &&
+                  focusRow.output_json['outputText'].trim().length > 0
+                    ? focusRow.output_json['outputText'].trim()
+                    : null;
+
+                focusedDeliverableRef = {
+                  taskId: focusRow.task_id,
+                  taskTitle: focusRow.task_title,
+                  stepId: focusRow.step_id,
+                  stepTitle: focusRow.step_title,
+                  stepBusinessStatus: mapStepBusinessStatus(focusRow.step_status),
+                  reviewStatus: computeStepReviewStatus(focusRow.step_status, focusRow.verdict),
+                  summary:
+                    focusRow.result_id !== null ? extractResultSummary(focusRow.output_json) : null,
+                  verificationNotes:
+                    focusRow.verification_notes !== null &&
+                    focusRow.verification_notes.trim().length > 0
+                      ? focusRow.verification_notes.trim()
+                      : null,
+                  fallbackOutputText,
+                  storageRef: focusRow.av_storage_ref,
+                  contentHash: focusRow.av_content_hash,
+                  provenanceValid,
+                  hasArtifactRef,
+                };
+              }
+            }
           }
-        }
 
-        // Pending approvals count + sanitized business summaries only
-        const pendingCountRes = await tx.client.query<{ readonly cnt: string | number }>(
-          `SELECT COUNT(*) AS cnt
-           FROM opc.approval
-           WHERE company_id = $1
-             AND status = 'PENDING'
-             AND expires_at > clock_timestamp()`,
-          [tx.companyId],
-        );
-        const pendingApprovalsCount = parseSafeIntColumn(
-          pendingCountRes.rows[0]?.cnt ?? 0,
-          'founder_desk.pendingApprovalsCount',
-        );
-
-        const pendingApprovalRows = (
-          await tx.client.query<{
-            readonly capability_ref: string;
-            readonly business_key: string;
-            readonly params_json: Record<string, unknown>;
-            readonly estimated_cost: string | number;
-          }>(
-            `SELECT a.capability_ref, ai.business_key, ai.params_json, ai.estimated_cost
-             FROM opc.approval a
-             JOIN opc.action_intent ai
-               ON ai.company_id = a.company_id
-              AND ai.id = a.action_intent_id
-             WHERE a.company_id = $1
-               AND a.status = 'PENDING'
-               AND a.expires_at > clock_timestamp()
-             ORDER BY a.created_at ASC, a.id ASC
-             LIMIT 20`,
-            [tx.companyId],
-          )
-        ).rows;
-        const pendingApprovalSummaries = pendingApprovalRows.map((row) =>
-          buildApprovalBusinessSummary({
-            capabilityRef: row.capability_ref,
-            targetRef: extractApprovalTargetRef(row.params_json, row.business_key),
-            estimatedCostMicroUsd: parseBigIntColumn(
-              row.estimated_cost,
-              'action_intent.estimated_cost',
-            ).toString(),
-          }),
-        );
-
-        // Admission prerequisites resolved inside the same read transaction
-        let providerAccountId: string | null = null;
-        if (selectedModel !== null) {
-          const providerRes = await tx.client.query<{ readonly id: string }>(
-            `SELECT id
-             FROM opc.provider_account
+          // Pending approvals count + sanitized business summaries only
+          const pendingCountRes = await tx.client.query<{ readonly cnt: string | number }>(
+            `SELECT COUNT(*) AS cnt
+             FROM opc.approval
              WHERE company_id = $1
-               AND status = 'ACTIVE'
-               AND (
-                 credential_ref = 'env://OPC_MODEL_API_KEY'
-                 OR lower(provider_name) = lower($2)
-               )
-             ORDER BY
-               CASE
-                 WHEN credential_ref = 'env://OPC_MODEL_API_KEY' AND lower(provider_name) = lower($2) THEN 0
-                 WHEN credential_ref = 'env://OPC_MODEL_API_KEY' THEN 1
-                 ELSE 2
-               END,
-               created_at ASC,
-               id ASC
-             LIMIT 1`,
-            [tx.companyId, selectedModel.providerId],
-          );
-          providerAccountId = providerRes.rows[0]?.id ?? null;
-        }
-
-        const envRows = (
-          await tx.client.query<{
-            readonly id: string;
-            readonly free: string | number;
-          }>(
-            `SELECT e.id, e.free
-             FROM opc.envelope e
-             JOIN opc.budget_account ba
-               ON ba.company_id = e.company_id
-              AND ba.id = e.account_id
-             WHERE e.company_id = $1
-               AND ba.frozen = false
-               AND e.frozen = false
-               AND e.closed = false
-               AND e.free > 0
-             ORDER BY e.free DESC, e.created_at ASC, e.id ASC`,
+               AND status = 'PENDING'
+               AND expires_at > clock_timestamp()`,
             [tx.companyId],
-          )
-        ).rows;
-        const fundedEnvelopes = envRows.map((row) => ({
-          envelopeId: envelopeId(row.id),
-          freeMicroUsd: parseBigIntColumn(row.free, 'envelope.free').toString(),
-        }));
+          );
+          const pendingApprovalsCount = parseSafeIntColumn(
+            pendingCountRes.rows[0]?.cnt ?? 0,
+            'founder_desk.pendingApprovalsCount',
+          );
 
-        const ticketActorRes = await tx.client.query<{ readonly id: string }>(
-          `SELECT p.id
-           FROM opc.principal p
-           JOIN opc.grant_record g
-             ON g.company_id = p.company_id
-            AND g.principal_id = p.id
-            AND g.revoked_at IS NULL
-            AND (g.expires_at IS NULL OR g.expires_at > clock_timestamp())
-           WHERE p.company_id = $1
-             AND p.active = true
-             AND p.kind = 'service'
-             AND g.permission = 'org.request.route'
-           ORDER BY p.created_at ASC, p.id ASC
-           LIMIT 1`,
-          [tx.companyId],
-        );
-        const ticketActorPrincipalId =
-          ticketActorRes.rows[0] !== undefined ? principalId(ticketActorRes.rows[0].id) : null;
+          const pendingApprovalRows = (
+            await tx.client.query<{
+              readonly capability_ref: string;
+              readonly business_key: string;
+              readonly params_json: Record<string, unknown>;
+              readonly estimated_cost: string | number;
+            }>(
+              `SELECT a.capability_ref, ai.business_key, ai.params_json, ai.estimated_cost
+               FROM opc.approval a
+               JOIN opc.action_intent ai
+                 ON ai.company_id = a.company_id
+                AND ai.id = a.action_intent_id
+               WHERE a.company_id = $1
+                 AND a.status = 'PENDING'
+                 AND a.expires_at > clock_timestamp()
+               ORDER BY a.created_at ASC, a.id ASC
+               LIMIT 20`,
+              [tx.companyId],
+            )
+          ).rows;
+          const pendingApprovalSummaries = pendingApprovalRows.map((row) =>
+            buildApprovalBusinessSummary({
+              capabilityRef: row.capability_ref,
+              targetRef: extractApprovalTargetRef(row.params_json, row.business_key),
+              estimatedCostMicroUsd: parseBigIntColumn(
+                row.estimated_cost,
+                'action_intent.estimated_cost',
+              ).toString(),
+            }),
+          );
 
-        let reconcilerPrincipalId: PrincipalId | null = null;
-        if (ticketActorPrincipalId !== null) {
-          const reconcilerRes = await tx.client.query<{ readonly id: string }>(
+          // Admission prerequisites resolved inside the same read transaction
+          let providerAccountId: string | null = null;
+          if (selectedModel !== null) {
+            const providerRes = await tx.client.query<{ readonly id: string }>(
+              `SELECT id
+               FROM opc.provider_account
+               WHERE company_id = $1
+                 AND status = 'ACTIVE'
+                 AND (
+                   credential_ref = 'env://OPC_MODEL_API_KEY'
+                   OR lower(provider_name) = lower($2)
+                 )
+               ORDER BY
+                 CASE
+                   WHEN credential_ref = 'env://OPC_MODEL_API_KEY' AND lower(provider_name) = lower($2) THEN 0
+                   WHEN credential_ref = 'env://OPC_MODEL_API_KEY' THEN 1
+                   ELSE 2
+                 END,
+                 created_at ASC,
+                 id ASC
+               LIMIT 1`,
+              [tx.companyId, selectedModel.providerId],
+            );
+            providerAccountId = providerRes.rows[0]?.id ?? null;
+          }
+
+          const envRows = (
+            await tx.client.query<{
+              readonly id: string;
+              readonly free: string | number;
+            }>(
+              `SELECT e.id, e.free
+               FROM opc.envelope e
+               JOIN opc.budget_account ba
+                 ON ba.company_id = e.company_id
+                AND ba.id = e.account_id
+               WHERE e.company_id = $1
+                 AND ba.frozen = false
+                 AND e.frozen = false
+                 AND e.closed = false
+                 AND e.free > 0
+               ORDER BY e.free DESC, e.created_at ASC, e.id ASC`,
+              [tx.companyId],
+            )
+          ).rows;
+          const fundedEnvelopes = envRows.map((row) => ({
+            envelopeId: envelopeId(row.id),
+            freeMicroUsd: parseBigIntColumn(row.free, 'envelope.free').toString(),
+          }));
+
+          const ticketActorRes = await tx.client.query<{ readonly id: string }>(
+            `SELECT p.id
+             FROM opc.principal p
+             JOIN opc.grant_record g
+               ON g.company_id = p.company_id
+              AND g.principal_id = p.id
+              AND g.revoked_at IS NULL
+              AND (g.expires_at IS NULL OR g.expires_at > clock_timestamp())
+             WHERE p.company_id = $1
+               AND p.active = true
+               AND p.kind = 'service'
+               AND g.permission = 'org.request.route'
+             ORDER BY p.created_at ASC, p.id ASC
+             LIMIT 1`,
+            [tx.companyId],
+          );
+          const ticketActorPrincipalId =
+            ticketActorRes.rows[0] !== undefined ? principalId(ticketActorRes.rows[0].id) : null;
+
+          let reconcilerPrincipalId: PrincipalId | null = null;
+          if (ticketActorPrincipalId !== null) {
+            const reconcilerRes = await tx.client.query<{ readonly id: string }>(
+              `SELECT p.id
+               FROM opc.principal p
+               JOIN opc.grant_record g
+                 ON g.company_id = p.company_id
+                AND g.principal_id = p.id
+                AND g.revoked_at IS NULL
+                AND (g.expires_at IS NULL OR g.expires_at > clock_timestamp())
+               WHERE p.company_id = $1
+                 AND p.active = true
+                 AND p.kind IN ('human', 'service')
+                 AND p.id <> $2
+                 AND g.permission = 'action.reconcile'
+               ORDER BY CASE WHEN p.id = $3 THEN 0 ELSE 1 END, p.created_at ASC, p.id ASC
+               LIMIT 1`,
+              [tx.companyId, ticketActorPrincipalId, auth.principalId],
+            );
+            reconcilerPrincipalId =
+              reconcilerRes.rows[0] !== undefined ? principalId(reconcilerRes.rows[0].id) : null;
+          }
+
+          const settlerRes = await tx.client.query<{ readonly id: string }>(
             `SELECT p.id
              FROM opc.principal p
              JOIN opc.grant_record g
@@ -2624,729 +3862,823 @@ export function registerFounderDeskRoutes(
              WHERE p.company_id = $1
                AND p.active = true
                AND p.kind IN ('human', 'service')
-               AND p.id <> $2
-               AND g.permission = 'action.reconcile'
-             ORDER BY CASE WHEN p.id = $3 THEN 0 ELSE 1 END, p.created_at ASC, p.id ASC
+               AND g.permission = 'usage.settle'
+             ORDER BY CASE WHEN p.id = $2 THEN 0 ELSE 1 END, p.created_at ASC, p.id ASC
              LIMIT 1`,
-            [tx.companyId, ticketActorPrincipalId, auth.principalId],
+            [tx.companyId, auth.principalId],
           );
-          reconcilerPrincipalId =
-            reconcilerRes.rows[0] !== undefined ? principalId(reconcilerRes.rows[0].id) : null;
-        }
+          const settlerPrincipalId =
+            settlerRes.rows[0] !== undefined ? principalId(settlerRes.rows[0].id) : null;
 
-        const settlerRes = await tx.client.query<{ readonly id: string }>(
-          `SELECT p.id
-           FROM opc.principal p
-           JOIN opc.grant_record g
-             ON g.company_id = p.company_id
-            AND g.principal_id = p.id
-            AND g.revoked_at IS NULL
-            AND (g.expires_at IS NULL OR g.expires_at > clock_timestamp())
-           WHERE p.company_id = $1
-             AND p.active = true
-             AND p.kind IN ('human', 'service')
-             AND g.permission = 'usage.settle'
-           ORDER BY CASE WHEN p.id = $2 THEN 0 ELSE 1 END, p.created_at ASC, p.id ASC
-           LIMIT 1`,
-          [tx.companyId, auth.principalId],
+          return {
+            result: {
+              companyName,
+              companyStopped: tx.guard.stopped,
+              continuityBlocked,
+              stopEpoch: tx.guard.stopEpoch,
+              alreadyDispatched,
+              activeOrgs,
+              tasks,
+              pendingApprovalsCount,
+              pendingApprovalSummaries,
+              verifiedExcerptRefs,
+              focusedDeliverableRef,
+              focusedTaskContext,
+              providerAccountId,
+              fundedEnvelopes,
+              ticketActorPrincipalId,
+              reconcilerPrincipalId,
+              settlerPrincipalId,
+            },
+            targetType: 'company',
+            targetId: tx.companyId,
+            auditSummary: `Loaded Founder Desk context (${tasks.length} tasks)`,
+          };
+        },
+      });
+
+      // SQL transaction is now CLOSED before any disk or network I/O!
+      const projection = contextExec.result;
+      const focusedStepTitle = projection.focusedDeliverableRef?.stepTitle ?? null;
+
+      // Duplicate/already-dispatched stateless requestId replay MUST fail closed with 409 without sending HTTP
+      if (projection.alreadyDispatched) {
+        throw new OpcError(
+          'IDEMPOTENCY_CONFLICT',
+          'Founder Desk chat requestId has already been dispatched',
+          { requestId: body.requestId },
         );
-        const settlerPrincipalId =
-          settlerRes.rows[0] !== undefined ? principalId(settlerRes.rows[0].id) : null;
+      }
 
-        return {
-          result: {
-            companyName,
-            companyStopped: tx.guard.stopped,
-            continuityBlocked,
-            stopEpoch: tx.guard.stopEpoch,
-            alreadyDispatched,
-            activeOrgs,
-            tasks,
-            pendingApprovalsCount,
-            pendingApprovalSummaries,
-            verifiedExcerptRefs,
-            focusedDeliverableRef,
-            providerAccountId,
-            fundedEnvelopes,
-            ticketActorPrincipalId,
-            reconcilerPrincipalId,
-            settlerPrincipalId,
-          },
-          targetType: 'company',
-          targetId: tx.companyId,
-          auditSummary: `Loaded Founder Desk context (${tasks.length} tasks)`,
-        };
-      },
-    });
-
-    // SQL transaction is now CLOSED before any disk or network I/O!
-    const projection = contextExec.result;
-
-    // Duplicate/already-dispatched requestId replay MUST fail closed with 409 without sending HTTP
-    if (projection.alreadyDispatched) {
-      throw new OpcError(
-        'IDEMPOTENCY_CONFLICT',
-        'Founder Desk chat requestId has already been dispatched',
-        { requestId: body.requestId },
-      );
-    }
-
-    // Read verified artifact excerpts safely after tx closes
-    const verifiedExcerpts: {
-      readonly taskId: string;
-      readonly taskTitle: string;
-      readonly stepTitle: string;
-      readonly excerpt: string;
-    }[] = [];
-    if (artifactStore !== undefined) {
-      for (const ref of projection.verifiedExcerptRefs) {
-        try {
-          const bytes = await artifactStore.readVerified(ref.storageRef, ref.contentHash);
-          const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes).trim();
-          if (text.length > 0) {
-            verifiedExcerpts.push({
-              taskId: ref.taskId,
-              taskTitle: ref.taskTitle,
-              stepTitle: ref.stepTitle,
-              excerpt: text.slice(0, MAX_PROMPT_EXCERPT_CHARS),
-            });
+      // Read verified artifact excerpts safely after tx closes
+      const verifiedExcerpts: {
+        readonly taskId: string;
+        readonly taskTitle: string;
+        readonly stepTitle: string;
+        readonly excerpt: string;
+      }[] = [];
+      if (artifactStore !== undefined) {
+        for (const ref of projection.verifiedExcerptRefs) {
+          try {
+            const bytes = await artifactStore.readVerified(ref.storageRef, ref.contentHash);
+            const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes).trim();
+            if (text.length > 0) {
+              verifiedExcerpts.push({
+                taskId: ref.taskId,
+                taskTitle: ref.taskTitle,
+                stepTitle: ref.stepTitle,
+                excerpt: text.slice(0, MAX_PROMPT_EXCERPT_CHARS),
+              });
+            }
+          } catch {
+            // Skip unreadable artifact safely
           }
-        } catch {
-          // Skip unreadable artifact safely
         }
       }
-    }
 
-    let focusedDeliverable: ResolvedFocusedDeliverableContext | null = null;
-    if (projection.focusedDeliverableRef !== null) {
-      const ref = projection.focusedDeliverableRef;
-      let excerpt: string | null = null;
-      let excerptTruncated = false;
+      let focusedDeliverable: ResolvedFocusedDeliverableContext | null = null;
+      if (projection.focusedDeliverableRef !== null) {
+        const ref = projection.focusedDeliverableRef;
+        let excerpt: string | null = null;
+        let excerptTruncated = false;
+
+        if (
+          ref.hasArtifactRef &&
+          ref.provenanceValid &&
+          ref.storageRef !== null &&
+          ref.contentHash !== null &&
+          artifactStore !== undefined
+        ) {
+          try {
+            const bytes = await artifactStore.readVerified(ref.storageRef, ref.contentHash);
+            const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes).trim();
+            if (text.length > 0) {
+              excerptTruncated = text.length > MAX_FOCUSED_DELIVERABLE_EXCERPT_CHARS;
+              excerpt = excerptTruncated
+                ? text.slice(0, MAX_FOCUSED_DELIVERABLE_EXCERPT_CHARS)
+                : text;
+            }
+          } catch {
+            // Skip unreadable artifact safely
+          }
+        } else if (!ref.hasArtifactRef && ref.fallbackOutputText !== null) {
+          excerptTruncated = ref.fallbackOutputText.length > MAX_FOCUSED_DELIVERABLE_EXCERPT_CHARS;
+          excerpt = excerptTruncated
+            ? ref.fallbackOutputText.slice(0, MAX_FOCUSED_DELIVERABLE_EXCERPT_CHARS)
+            : ref.fallbackOutputText;
+        }
+
+        focusedDeliverable = {
+          taskId: ref.taskId,
+          taskTitle: ref.taskTitle,
+          stepId: ref.stepId,
+          stepTitle: ref.stepTitle,
+          stepBusinessStatus: ref.stepBusinessStatus,
+          reviewStatus: ref.reviewStatus,
+          summary: ref.summary,
+          verificationNotes: ref.verificationNotes,
+          excerpt,
+          excerptTruncated,
+        };
+      }
+
+      // Step 2: Deterministic read-only fallback whenever prerequisites fail
+      const sendDegraded = async (reason: string) => {
+        const degradedRes = buildDegradedFallbackResponse({
+          requestId: body.requestId,
+          projection,
+          reason,
+        });
+        const finalRes = await persistThreadCompletion(degradedRes, focusedStepTitle);
+        return await reply.code(200).send(finalRes);
+      };
+
+      if (modelGateway === undefined || selectedModel === null) {
+        return await sendDegraded('model_gateway_unconfigured');
+      }
+
+      if (projection.companyStopped || projection.continuityBlocked) {
+        return await sendDegraded('company_stopped');
+      }
+
+      if (projection.providerAccountId === null) {
+        return await sendDegraded('provider_binding_missing');
+      }
 
       if (
-        ref.hasArtifactRef &&
-        ref.provenanceValid &&
-        ref.storageRef !== null &&
-        ref.contentHash !== null &&
-        artifactStore !== undefined
+        projection.ticketActorPrincipalId === null ||
+        projection.reconcilerPrincipalId === null ||
+        projection.settlerPrincipalId === null
       ) {
-        try {
-          const bytes = await artifactStore.readVerified(ref.storageRef, ref.contentHash);
-          const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes).trim();
-          if (text.length > 0) {
-            excerptTruncated = text.length > MAX_FOCUSED_DELIVERABLE_EXCERPT_CHARS;
-            excerpt = excerptTruncated
-              ? text.slice(0, MAX_FOCUSED_DELIVERABLE_EXCERPT_CHARS)
-              : text;
-          }
-        } catch {
-          // Skip unreadable artifact safely
-        }
-      } else if (!ref.hasArtifactRef && ref.fallbackOutputText !== null) {
-        excerptTruncated = ref.fallbackOutputText.length > MAX_FOCUSED_DELIVERABLE_EXCERPT_CHARS;
-        excerpt = excerptTruncated
-          ? ref.fallbackOutputText.slice(0, MAX_FOCUSED_DELIVERABLE_EXCERPT_CHARS)
-          : ref.fallbackOutputText;
+        return await sendDegraded('admission_actors_missing');
       }
 
-      focusedDeliverable = {
-        taskId: ref.taskId,
-        taskTitle: ref.taskTitle,
-        stepId: ref.stepId,
-        stepTitle: ref.stepTitle,
-        stepBusinessStatus: ref.stepBusinessStatus,
-        reviewStatus: ref.reviewStatus,
-        summary: ref.summary,
-        verificationNotes: ref.verificationNotes,
-        excerpt,
-        excerptTruncated,
-      };
-    }
+      const externalCapabilitiesSummary = summarizeExternalCapabilitiesForDesk(externalMcpManager);
+      const systemPrompt = buildFounderDeskSystemPrompt({
+        projection,
+        verifiedExcerpts,
+        focusedDeliverable,
+        externalCapabilitiesSummary,
+        preferredIntensity: body.preferredIntensity,
+      });
 
-    // Step 2: Deterministic read-only fallback whenever prerequisites fail
-    if (modelGateway === undefined || selectedModel === null) {
-      return await reply.code(200).send(
-        buildDegradedFallbackResponse({
-          requestId: body.requestId,
-          projection,
-          reason: 'model_gateway_unconfigured',
-        }),
+      // Read verified vision image payloads (only when selectedModel.supportsVision === true)
+      const visionImageUrls: string[] = [];
+      if (
+        eligibleVisionImages.length > 0 &&
+        selectedModel.supportsVision &&
+        artifactStore !== undefined
+      ) {
+        for (const img of eligibleVisionImages) {
+          try {
+            const bytes = await artifactStore.readVerified(img.storageRef, img.contentHash);
+            if (bytes.byteLength > 0 && bytes.byteLength <= MAX_VISION_IMAGE_BYTES) {
+              const b64 = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString(
+                'base64',
+              );
+              visionImageUrls.push(`data:${img.publicView.mimeType};base64,${b64}`);
+            }
+          } catch {
+            // Skip unreadable image gracefully
+          }
+        }
+      }
+
+      const conversationTurns: readonly HistoryTurnRecord[] =
+        claimedUserTurn !== null
+          ? threadHistoryTurns
+          : body.messages.map((m, idx) => ({
+              role: m.role,
+              content: m.content,
+              attachments: idx === body.messages.length - 1 ? latestTurnAttachments : [],
+            }));
+
+      const textOnlyBaseMessages: readonly ModelMessage[] = [
+        { role: 'system', content: systemPrompt },
+        ...conversationTurns.map((turn) => ({
+          role: turn.role,
+          content:
+            turn.role === 'user'
+              ? formatUserMessageWithAttachments(
+                  turn.content,
+                  turn.attachments.map((a) => a.publicView),
+                )
+              : turn.content,
+        })),
+      ];
+
+      const lastTurnIndex = textOnlyBaseMessages.length - 1;
+      const hasVisionPayload =
+        visionImageUrls.length > 0 &&
+        lastTurnIndex >= 1 &&
+        textOnlyBaseMessages[lastTurnIndex]?.role === 'user';
+
+      const primaryBaseMessages: readonly ModelMessage[] = hasVisionPayload
+        ? textOnlyBaseMessages.map((msg, idx) => {
+            if (idx !== lastTurnIndex) {
+              return msg;
+            }
+            const parts: ModelContentPart[] = [
+              { type: 'text', text: msg.content },
+              ...visionImageUrls.map(
+                (url): ModelContentPart => ({
+                  type: 'image_url',
+                  imageUrl: { url, detail: 'low' },
+                }),
+              ),
+            ];
+            return {
+              ...msg,
+              contentParts: parts,
+            };
+          })
+        : textOnlyBaseMessages;
+
+      const initialEstimatedPromptTokens = estimateTokensForMessages(
+        primaryBaseMessages,
+        selectedModel.maxImageInputTokensEstimate,
       );
-    }
-
-    if (projection.companyStopped || projection.continuityBlocked) {
-      return await reply.code(200).send(
-        buildDegradedFallbackResponse({
-          requestId: body.requestId,
-          projection,
-          reason: 'company_stopped',
-        }),
-      );
-    }
-
-    if (projection.providerAccountId === null) {
-      return await reply.code(200).send(
-        buildDegradedFallbackResponse({
-          requestId: body.requestId,
-          projection,
-          reason: 'provider_binding_missing',
-        }),
-      );
-    }
-
-    if (
-      projection.ticketActorPrincipalId === null ||
-      projection.reconcilerPrincipalId === null ||
-      projection.settlerPrincipalId === null
-    ) {
-      return await reply.code(200).send(
-        buildDegradedFallbackResponse({
-          requestId: body.requestId,
-          projection,
-          reason: 'admission_actors_missing',
-        }),
-      );
-    }
-
-    const externalCapabilitiesSummary = summarizeExternalCapabilitiesForDesk(externalMcpManager);
-    const systemPrompt = buildFounderDeskSystemPrompt({
-      projection,
-      verifiedExcerpts,
-      focusedDeliverable,
-      externalCapabilitiesSummary,
-      preferredIntensity: body.preferredIntensity,
-    });
-    const baseMessages: readonly ModelMessage[] = [
-      { role: 'system', content: systemPrompt },
-      ...body.messages.map((m) => ({ role: m.role, content: m.content })),
-    ];
-
-    const initialEstimatedPromptTokens = estimateTokensForMessages(baseMessages);
-    const initialAttemptReserve = computeAttemptReserveMicroUsd(
-      initialEstimatedPromptTokens,
-      selectedModel.pricing,
-      selectedModel.floorMicroUsd,
-    );
-    const targetEnvelope = projection.fundedEnvelopes.find(
-      (env) => BigInt(env.freeMicroUsd) >= initialAttemptReserve,
-    );
-    if (targetEnvelope === undefined) {
-      return await reply.code(200).send(
-        buildDegradedFallbackResponse({
-          requestId: body.requestId,
-          projection,
-          reason: 'insufficient_budget',
-        }),
-      );
-    }
-
-    const providerAccountId = projection.providerAccountId;
-    const ticketActorPrincipalId = projection.ticketActorPrincipalId;
-    const reconcilerPrincipalId = projection.reconcilerPrincipalId;
-    const settlerPrincipalId = projection.settlerPrincipalId;
-    const targetEnvelopeId = targetEnvelope.envelopeId;
-
-    const inputDigest = createHash('sha256')
-      .update(
-        canonicalizeJson({
-          companyId: auth.companyId,
-          principalId: auth.principalId,
-          requestId: body.requestId,
-          preferredIntensity: body.preferredIntensity ?? null,
-          focusTaskId: body.focusTaskId ?? null,
-          focusStepId: body.focusStepId ?? null,
-          messages: body.messages,
-        }),
-        'utf8',
-      )
-      .digest('hex');
-
-    // Step 3: Per-attempt kernel admission, metering, idempotency & cleanup
-    const executeMeteredChatAttempt = async (
-      attemptIndex: 0 | 1,
-      invokeMessages: readonly ModelMessage[],
-    ): Promise<string> => {
-      const keyBase = `${auth.principalId}:${body.requestId}:${attemptIndex}`;
-      const reserveKey = `desk-res:${keyBase}`;
-      const slotKey = `desk-slot:${keyBase}`;
-      const handoffKey = `desk-handoff:${keyBase}`;
-      const settleKey = `desk-settle:${keyBase}`;
-      const billLine = `desk:${keyBase}`;
-
-      const estimatedPromptTokens = estimateTokensForMessages(invokeMessages);
-      const requestedTokens = estimatedPromptTokens + MAX_CHAT_OUTPUT_TOKENS;
-      const attemptReserveMicroUsd = computeAttemptReserveMicroUsd(
-        estimatedPromptTokens,
+      const initialAttemptReserve = computeAttemptReserveMicroUsd(
+        initialEstimatedPromptTokens,
         selectedModel.pricing,
         selectedModel.floorMicroUsd,
       );
-
-      // 3.1 Reserve budget
-      let reserveExec: CommandExecutionResult<ReserveBudgetResult>;
-      try {
-        reserveExec = await reserveBudget(bus, {
-          companyId: auth.companyId,
-          actorPrincipalId: ticketActorPrincipalId,
-          idempotencyKey: reserveKey,
-          envelopeId: targetEnvelopeId,
-          amountMicroUsd: attemptReserveMicroUsd,
-          principalId: auth.principalId,
-        });
-      } catch (err: unknown) {
-        if (
-          err instanceof OpcError &&
-          (err.code === 'BUDGET_EXCEEDED' || err.code === 'COMPANY_STOPPED')
-        ) {
-          throw new DeskDegradedError(
-            err.code === 'COMPANY_STOPPED' ? 'company_stopped' : 'insufficient_budget',
-          );
-        }
-        throw err;
+      const targetEnvelope = projection.fundedEnvelopes.find(
+        (env) => BigInt(env.freeMicroUsd) >= initialAttemptReserve,
+      );
+      if (targetEnvelope === undefined) {
+        return await sendDegraded('insufficient_budget');
       }
 
-      const reservationId = reserveExec.result.reservationId;
-      const reservationIsFresh = !reserveExec.replayed;
+      const providerAccountId = projection.providerAccountId;
+      const ticketActorPrincipalId = projection.ticketActorPrincipalId;
+      const reconcilerPrincipalId = projection.reconcilerPrincipalId;
+      const settlerPrincipalId = projection.settlerPrincipalId;
+      const targetEnvelopeId = targetEnvelope.envelopeId;
 
-      // 3.2 Request gateway quota slot (binds inputDigest in payload)
-      let slotExec: CommandExecutionResult<RequestTicketView>;
-      try {
-        slotExec = await requestGatewaySlot(bus, {
-          companyId: auth.companyId,
-          actorPrincipalId: ticketActorPrincipalId,
-          idempotencyKey: slotKey,
-          providerAccountId,
-          deploymentRef: selectedModel.modelId,
-          requestKind: 'founder_desk_chat',
-          requestKey: `desk:${keyBase}`,
-          payload: {
-            reason: `founder_desk_chat:${inputDigest}`,
-            inputDigest,
-            attemptIndex,
+      const inputDigest = createHash('sha256')
+        .update(
+          canonicalizeJson({
+            companyId: auth.companyId,
+            principalId: auth.principalId,
             requestId: body.requestId,
-            modelId: selectedModel.modelId,
-          },
-          requestedTokens,
-          requestTimeoutMs: CHAT_STREAM_TIMEOUT_MS,
-          dispatchTtlMs: CHAT_STREAM_TIMEOUT_MS,
-        });
-      } catch (err: unknown) {
-        if (reservationIsFresh) {
-          await releaseReservation(bus, {
-            companyId: auth.companyId,
-            actorPrincipalId: ticketActorPrincipalId,
-            idempotencyKey: `desk-rel-slot-err:${keyBase}`,
-            reservationId,
-          }).catch(() => undefined);
-        }
-        if (
-          err instanceof OpcError &&
-          (err.code === 'RESOURCE_BUSY' ||
-            err.code === 'QUOTA_EXCEEDED' ||
-            err.code === 'COMPANY_STOPPED')
-        ) {
-          throw new DeskDegradedError(
-            err.code === 'COMPANY_STOPPED' ? 'company_stopped' : 'quota_busy',
-          );
-        }
-        throw err;
-      }
+            threadId: authorizedThread?.id ?? null,
+            attachmentIds: sortedAttachmentIds,
+            preferredIntensity: body.preferredIntensity ?? null,
+            focusTaskId: effectiveFocusTaskId ?? null,
+            focusStepId: body.focusStepId ?? null,
+            messages: body.messages,
+          }),
+          'utf8',
+        )
+        .digest('hex');
 
-      const ticketId = slotExec.result.ticketId;
+      // Step 3: Per-attempt kernel admission, metering, idempotency & cleanup
+      const executeMeteredChatAttempt = async (
+        attemptIndex: number,
+        invokeMessages: readonly ModelMessage[],
+        allowVisionRejectionWrap: boolean,
+      ): Promise<string> => {
+        const keyBase =
+          claimedUserTurn !== null
+            ? `${claimedUserTurn.id}:${attemptIndex}`
+            : `${auth.principalId}:${body.requestId}:${attemptIndex}`;
+        const reserveKey = `desk-res:${keyBase}`;
+        const slotKey = `desk-slot:${keyBase}`;
+        const handoffKey = `desk-handoff:${keyBase}`;
+        const settleKey = `desk-settle:${keyBase}`;
+        const billLine = `desk:${keyBase}`;
 
-      if (slotExec.result.state === 'QUEUED') {
-        if (!slotExec.replayed) {
-          await cancelQueuedTicket(bus, {
-            companyId: auth.companyId,
-            actorPrincipalId: ticketActorPrincipalId,
-            idempotencyKey: `desk-cancel-q:${keyBase}`,
-            ticketId,
-            reason: 'founder_desk_chat_queued_degrade',
-          }).catch(() => undefined);
-        }
-        if (reservationIsFresh) {
-          await releaseReservation(bus, {
-            companyId: auth.companyId,
-            actorPrincipalId: ticketActorPrincipalId,
-            idempotencyKey: `desk-rel-q:${keyBase}`,
-            reservationId,
-          }).catch(() => undefined);
-        }
-        throw new DeskDegradedError('quota_busy');
-      }
-
-      if (slotExec.result.state !== 'RESERVED') {
-        if (reservationIsFresh) {
-          await releaseReservation(bus, {
-            companyId: auth.companyId,
-            actorPrincipalId: ticketActorPrincipalId,
-            idempotencyKey: `desk-rel-state:${keyBase}`,
-            reservationId,
-          }).catch(() => undefined);
-        }
-        throw new OpcError(
-          'IDEMPOTENCY_CONFLICT',
-          `Founder Desk request ticket is in non-dispatchable state ${slotExec.result.state}`,
-          { requestId: body.requestId, attemptIndex, state: slotExec.result.state },
+        const estimatedPromptTokens = estimateTokensForMessages(
+          invokeMessages,
+          selectedModel.maxImageInputTokensEstimate,
         );
-      }
+        const requestedTokens = estimatedPromptTokens + MAX_CHAT_OUTPUT_TOKENS;
+        const attemptReserveMicroUsd = computeAttemptReserveMicroUsd(
+          estimatedPromptTokens,
+          selectedModel.pricing,
+          selectedModel.floorMicroUsd,
+        );
 
-      // 3.3 Final commit gate before outbound network I/O: markTicketHandoff
-      let handoffExec: CommandExecutionResult<RequestTicketView>;
-      try {
-        handoffExec = await markTicketHandoff(bus, {
-          companyId: auth.companyId,
-          actorPrincipalId: ticketActorPrincipalId,
-          idempotencyKey: handoffKey,
-          ticketId,
-          expectedStopEpoch: projection.stopEpoch,
-        });
-      } catch (err: unknown) {
-        if (
-          slotExec.replayed &&
-          err instanceof OpcError &&
-          err.code === 'INVALID_STATE_TRANSITION'
-        ) {
+        // 3.1 Reserve budget
+        let reserveExec: CommandExecutionResult<ReserveBudgetResult>;
+        try {
+          reserveExec = await reserveBudget(bus, {
+            companyId: auth.companyId,
+            actorPrincipalId: ticketActorPrincipalId,
+            idempotencyKey: reserveKey,
+            envelopeId: targetEnvelopeId,
+            amountMicroUsd: attemptReserveMicroUsd,
+            principalId: auth.principalId,
+          });
+        } catch (err: unknown) {
+          if (
+            err instanceof OpcError &&
+            (err.code === 'BUDGET_EXCEEDED' || err.code === 'COMPANY_STOPPED')
+          ) {
+            throw new DeskDegradedError(
+              err.code === 'COMPANY_STOPPED' ? 'company_stopped' : 'insufficient_budget',
+            );
+          }
+          throw err;
+        }
+
+        const reservationId = reserveExec.result.reservationId;
+        const reservationIsFresh = !reserveExec.replayed;
+
+        // 3.2 Request gateway quota slot (binds inputDigest in payload)
+        let slotExec: CommandExecutionResult<RequestTicketView>;
+        try {
+          slotExec = await requestGatewaySlot(bus, {
+            companyId: auth.companyId,
+            actorPrincipalId: ticketActorPrincipalId,
+            idempotencyKey: slotKey,
+            providerAccountId,
+            deploymentRef: selectedModel.modelId,
+            requestKind: 'founder_desk_chat',
+            requestKey: `desk:${keyBase}`,
+            payload: {
+              reason: `founder_desk_chat:${inputDigest}`,
+              inputDigest,
+              attemptIndex,
+              requestId: body.requestId,
+              modelId: selectedModel.modelId,
+            },
+            requestedTokens,
+            requestTimeoutMs: CHAT_STREAM_TIMEOUT_MS,
+            dispatchTtlMs: CHAT_STREAM_TIMEOUT_MS,
+          });
+        } catch (err: unknown) {
+          if (reservationIsFresh) {
+            await releaseReservation(bus, {
+              companyId: auth.companyId,
+              actorPrincipalId: ticketActorPrincipalId,
+              idempotencyKey: `desk-rel-slot-err:${keyBase}`,
+              reservationId,
+            }).catch(() => undefined);
+          }
+          if (
+            err instanceof OpcError &&
+            (err.code === 'RESOURCE_BUSY' ||
+              err.code === 'QUOTA_EXCEEDED' ||
+              err.code === 'COMPANY_STOPPED')
+          ) {
+            throw new DeskDegradedError(
+              err.code === 'COMPANY_STOPPED' ? 'company_stopped' : 'quota_busy',
+            );
+          }
+          throw err;
+        }
+
+        const ticketId = slotExec.result.ticketId;
+
+        if (slotExec.result.state === 'QUEUED') {
+          if (!slotExec.replayed) {
+            await cancelQueuedTicket(bus, {
+              companyId: auth.companyId,
+              actorPrincipalId: ticketActorPrincipalId,
+              idempotencyKey: `desk-cancel-q:${keyBase}`,
+              ticketId,
+              reason: 'founder_desk_chat_queued_degrade',
+            }).catch(() => undefined);
+          }
+          if (reservationIsFresh) {
+            await releaseReservation(bus, {
+              companyId: auth.companyId,
+              actorPrincipalId: ticketActorPrincipalId,
+              idempotencyKey: `desk-rel-q:${keyBase}`,
+              reservationId,
+            }).catch(() => undefined);
+          }
+          throw new DeskDegradedError('quota_busy');
+        }
+
+        if (slotExec.result.state !== 'RESERVED') {
+          if (reservationIsFresh) {
+            await releaseReservation(bus, {
+              companyId: auth.companyId,
+              actorPrincipalId: ticketActorPrincipalId,
+              idempotencyKey: `desk-rel-state:${keyBase}`,
+              reservationId,
+            }).catch(() => undefined);
+          }
           throw new OpcError(
             'IDEMPOTENCY_CONFLICT',
-            'Founder Desk chat requestId has already been processed',
+            `Founder Desk request ticket is in non-dispatchable state ${slotExec.result.state}`,
+            { requestId: body.requestId, attemptIndex, state: slotExec.result.state },
+          );
+        }
+
+        // 3.3 Final commit gate before outbound network I/O: markTicketHandoff
+        let handoffExec: CommandExecutionResult<RequestTicketView>;
+        try {
+          handoffExec = await markTicketHandoff(bus, {
+            companyId: auth.companyId,
+            actorPrincipalId: ticketActorPrincipalId,
+            idempotencyKey: handoffKey,
+            ticketId,
+            expectedStopEpoch: projection.stopEpoch,
+          });
+        } catch (err: unknown) {
+          if (
+            slotExec.replayed &&
+            err instanceof OpcError &&
+            err.code === 'INVALID_STATE_TRANSITION'
+          ) {
+            throw new OpcError(
+              'IDEMPOTENCY_CONFLICT',
+              'Founder Desk chat requestId has already been processed',
+              { requestId: body.requestId, attemptIndex },
+            );
+          }
+          if (!slotExec.replayed) {
+            await cancelQueuedTicket(bus, {
+              companyId: auth.companyId,
+              actorPrincipalId: ticketActorPrincipalId,
+              idempotencyKey: `desk-cancel-ho:${keyBase}`,
+              ticketId,
+              reason: 'founder_desk_handoff_failed',
+            }).catch(() => undefined);
+          }
+          if (reservationIsFresh) {
+            await releaseReservation(bus, {
+              companyId: auth.companyId,
+              actorPrincipalId: ticketActorPrincipalId,
+              idempotencyKey: `desk-rel-ho:${keyBase}`,
+              reservationId,
+            }).catch(() => undefined);
+          }
+          if (
+            err instanceof OpcError &&
+            (err.code === 'COMPANY_STOPPED' ||
+              err.code === 'RESOURCE_BUSY' ||
+              err.code === 'FENCING_EPOCH_STALE' ||
+              err.code === 'INVALID_STATE_TRANSITION')
+          ) {
+            throw new DeskDegradedError(
+              err.code === 'COMPANY_STOPPED' || err.code === 'FENCING_EPOCH_STALE'
+                ? 'company_stopped'
+                : 'quota_busy',
+            );
+          }
+          throw err;
+        }
+
+        if (handoffExec.replayed) {
+          throw new OpcError(
+            'IDEMPOTENCY_CONFLICT',
+            'Founder Desk chat request has already been dispatched',
             { requestId: body.requestId, attemptIndex },
           );
         }
-        if (!slotExec.replayed) {
-          await cancelQueuedTicket(bus, {
-            companyId: auth.companyId,
-            actorPrincipalId: ticketActorPrincipalId,
-            idempotencyKey: `desk-cancel-ho:${keyBase}`,
-            ticketId,
-            reason: 'founder_desk_handoff_failed',
-          }).catch(() => undefined);
+
+        // Mark durable user turn HANDED_OFF right before outbound provider stream (standalone query outside lock)
+        if (claimedUserTurn !== null && !markedHandedOff) {
+          await pool.query(
+            `UPDATE opc.conversation_message
+             SET turn_state = 'HANDED_OFF'
+             WHERE company_id = $1 AND id = $2 AND turn_state = 'CLAIMED'`,
+            [auth.companyId, claimedUserTurn.id],
+          );
+          markedHandedOff = true;
         }
-        if (reservationIsFresh) {
-          await releaseReservation(bus, {
+
+        // 3.4 Outbound streaming call with strict 30s AbortController timeout
+        const controller = new AbortController();
+        const timeoutHandle = setTimeout(() => {
+          controller.abort(
+            new OpcError(
+              'UNKNOWN_EXTERNAL_EFFECT',
+              `Founder Desk model request timed out after ${CHAT_STREAM_TIMEOUT_MS}ms`,
+              { requestId: body.requestId, attemptIndex },
+            ),
+          );
+        }, CHAT_STREAM_TIMEOUT_MS);
+
+        let emittedChunks = 0;
+        let collectedText = '';
+        let finalUsage: ModelTokenUsage | null = null;
+        let sawAuthoritativeUsage = false;
+        let streamCompleted = false;
+        let streamError: unknown = null;
+
+        try {
+          for await (const event of modelGateway.invokeStream(
+            {
+              requestId: `desk:${body.requestId}:${attemptIndex}`,
+              model: selectedModel.modelId,
+              messages: invokeMessages,
+              maxOutputTokens: MAX_CHAT_OUTPUT_TOKENS,
+              responseFormat: { type: 'json_object' },
+              metadata: {
+                source: 'founder_desk_chat',
+                companyId: auth.companyId,
+                requestId: body.requestId,
+                attemptIndex: String(attemptIndex),
+              },
+            },
+            controller.signal,
+          )) {
+            if (event.type === 'chunk') {
+              emittedChunks += 1;
+              collectedText += event.delta;
+            } else if (event.type === 'usage') {
+              finalUsage = event.usage;
+              if (event.usageReported === true) {
+                sawAuthoritativeUsage = true;
+              } else if (event.usageReported === false) {
+                sawAuthoritativeUsage = false;
+              } else if (
+                event.usage.inputTokens > 0 ||
+                event.usage.outputTokens > 0 ||
+                event.usage.costMicroUsd > 0n
+              ) {
+                sawAuthoritativeUsage = true;
+              }
+            } else if (event.type === 'done') {
+              if (event.fullText.length > 0) {
+                collectedText = event.fullText;
+              }
+              finalUsage = event.usage;
+              if (event.usageReported === true) {
+                sawAuthoritativeUsage = true;
+              } else if (event.usageReported === false) {
+                sawAuthoritativeUsage = false;
+              } else if (
+                event.usage.inputTokens > 0 ||
+                event.usage.outputTokens > 0 ||
+                event.usage.costMicroUsd > 0n
+              ) {
+                sawAuthoritativeUsage = true;
+              }
+              streamCompleted = true;
+            }
+          }
+        } catch (err: unknown) {
+          streamError = err;
+        } finally {
+          clearTimeout(timeoutHandle);
+        }
+
+        // 3.5 Authoritative cleanup, settlement & ticket reconciliation
+        if (streamError === null && streamCompleted) {
+          if (sawAuthoritativeUsage && finalUsage !== null) {
+            if (finalUsage.costMicroUsd > 0n) {
+              try {
+                await settleUsage(bus, {
+                  companyId: auth.companyId,
+                  actorPrincipalId: settlerPrincipalId,
+                  idempotencyKey: settleKey,
+                  envelopeId: targetEnvelopeId,
+                  reservationId,
+                  providerAccount: providerAccountId,
+                  billLine,
+                  amountMicroUsd: finalUsage.costMicroUsd,
+                  inputTokens: finalUsage.inputTokens,
+                  outputTokens: finalUsage.outputTokens,
+                  modelName: selectedModel.modelId,
+                  principalId: auth.principalId,
+                  businessScope: 'founder_desk_chat',
+                  metadata: {
+                    source: 'founder_desk_chat',
+                    requestId: body.requestId,
+                    attemptIndex,
+                    inputDigest,
+                    providerAccountId,
+                  },
+                });
+              } catch (settleErr: unknown) {
+                await moveReservationToRisk(bus, {
+                  companyId: auth.companyId,
+                  actorPrincipalId: ticketActorPrincipalId,
+                  idempotencyKey: `desk-risk-settle:${keyBase}`,
+                  reservationId,
+                }).catch(() => undefined);
+                await releaseOrObserveTicket(bus, {
+                  companyId: auth.companyId,
+                  actorPrincipalId: reconcilerPrincipalId,
+                  idempotencyKey: `desk-tkt-settle-err:${keyBase}`,
+                  ticketId,
+                  outcome: 'UNKNOWN',
+                  evidenceRef: `desk-settle-err:${body.requestId}:${attemptIndex}`,
+                }).catch(() => undefined);
+                throw settleErr;
+              }
+            } else {
+              try {
+                await releaseReservation(bus, {
+                  companyId: auth.companyId,
+                  actorPrincipalId: ticketActorPrincipalId,
+                  idempotencyKey: `desk-rel-zero:${keyBase}`,
+                  reservationId,
+                });
+              } catch (releaseErr: unknown) {
+                await releaseOrObserveTicket(bus, {
+                  companyId: auth.companyId,
+                  actorPrincipalId: reconcilerPrincipalId,
+                  idempotencyKey: `desk-tkt-zero-err:${keyBase}`,
+                  ticketId,
+                  outcome: 'UNKNOWN',
+                  evidenceRef: `desk-release-err:${body.requestId}:${attemptIndex}`,
+                }).catch(() => undefined);
+                throw releaseErr;
+              }
+            }
+
+            await releaseOrObserveTicket(bus, {
+              companyId: auth.companyId,
+              actorPrincipalId: reconcilerPrincipalId,
+              idempotencyKey: `desk-tkt-rel:${keyBase}`,
+              ticketId,
+              outcome: 'RELEASED',
+              evidenceRef: `desk-ok:${body.requestId}:${attemptIndex}`,
+            });
+            return collectedText;
+          }
+
+          // Completed stream WITHOUT authoritative usage -> preserve funds at risk & mark ticket UNKNOWN
+          await moveReservationToRisk(bus, {
             companyId: auth.companyId,
             actorPrincipalId: ticketActorPrincipalId,
-            idempotencyKey: `desk-rel-ho:${keyBase}`,
+            idempotencyKey: `desk-risk-nousage:${keyBase}`,
             reservationId,
           }).catch(() => undefined);
-        }
-        if (
-          err instanceof OpcError &&
-          (err.code === 'COMPANY_STOPPED' ||
-            err.code === 'RESOURCE_BUSY' ||
-            err.code === 'FENCING_EPOCH_STALE' ||
-            err.code === 'INVALID_STATE_TRANSITION')
-        ) {
-          throw new DeskDegradedError(
-            err.code === 'COMPANY_STOPPED' || err.code === 'FENCING_EPOCH_STALE'
-              ? 'company_stopped'
-              : 'quota_busy',
-          );
-        }
-        throw err;
-      }
-
-      if (handoffExec.replayed) {
-        throw new OpcError(
-          'IDEMPOTENCY_CONFLICT',
-          'Founder Desk chat request has already been dispatched',
-          { requestId: body.requestId, attemptIndex },
-        );
-      }
-
-      // 3.4 Outbound streaming call with strict 30s AbortController timeout
-      const controller = new AbortController();
-      const timeoutHandle = setTimeout(() => {
-        controller.abort(
-          new OpcError(
-            'UNKNOWN_EXTERNAL_EFFECT',
-            `Founder Desk model request timed out after ${CHAT_STREAM_TIMEOUT_MS}ms`,
-            { requestId: body.requestId, attemptIndex },
-          ),
-        );
-      }, CHAT_STREAM_TIMEOUT_MS);
-
-      let emittedChunks = 0;
-      let collectedText = '';
-      let finalUsage: ModelTokenUsage | null = null;
-      let sawAuthoritativeUsage = false;
-      let streamCompleted = false;
-      let streamError: unknown = null;
-
-      try {
-        for await (const event of modelGateway.invokeStream(
-          {
-            requestId: `desk:${body.requestId}:${attemptIndex}`,
-            model: selectedModel.modelId,
-            messages: invokeMessages,
-            maxOutputTokens: MAX_CHAT_OUTPUT_TOKENS,
-            responseFormat: { type: 'json_object' },
-            metadata: {
-              source: 'founder_desk_chat',
-              companyId: auth.companyId,
-              requestId: body.requestId,
-              attemptIndex: String(attemptIndex),
-            },
-          },
-          controller.signal,
-        )) {
-          if (event.type === 'chunk') {
-            emittedChunks += 1;
-            collectedText += event.delta;
-          } else if (event.type === 'usage') {
-            finalUsage = event.usage;
-            if (event.usageReported === true) {
-              sawAuthoritativeUsage = true;
-            } else if (event.usageReported === false) {
-              sawAuthoritativeUsage = false;
-            } else if (
-              event.usage.inputTokens > 0 ||
-              event.usage.outputTokens > 0 ||
-              event.usage.costMicroUsd > 0n
-            ) {
-              sawAuthoritativeUsage = true;
-            }
-          } else if (event.type === 'done') {
-            if (event.fullText.length > 0) {
-              collectedText = event.fullText;
-            }
-            finalUsage = event.usage;
-            if (event.usageReported === true) {
-              sawAuthoritativeUsage = true;
-            } else if (event.usageReported === false) {
-              sawAuthoritativeUsage = false;
-            } else if (
-              event.usage.inputTokens > 0 ||
-              event.usage.outputTokens > 0 ||
-              event.usage.costMicroUsd > 0n
-            ) {
-              sawAuthoritativeUsage = true;
-            }
-            streamCompleted = true;
-          }
-        }
-      } catch (err: unknown) {
-        streamError = err;
-      } finally {
-        clearTimeout(timeoutHandle);
-      }
-
-      // 3.5 Authoritative cleanup, settlement & ticket reconciliation
-      if (streamError === null && streamCompleted) {
-        if (sawAuthoritativeUsage && finalUsage !== null) {
-          if (finalUsage.costMicroUsd > 0n) {
-            try {
-              // Omitting reservedToConsumeMicroUsd atomically consumes the reservation
-              // and returns any unused held headroom back to envelope.free.
-              await settleUsage(bus, {
-                companyId: auth.companyId,
-                actorPrincipalId: settlerPrincipalId,
-                idempotencyKey: settleKey,
-                envelopeId: targetEnvelopeId,
-                reservationId,
-                providerAccount: providerAccountId,
-                billLine,
-                amountMicroUsd: finalUsage.costMicroUsd,
-                inputTokens: finalUsage.inputTokens,
-                outputTokens: finalUsage.outputTokens,
-                modelName: selectedModel.modelId,
-                principalId: auth.principalId,
-                businessScope: 'founder_desk_chat',
-                metadata: {
-                  source: 'founder_desk_chat',
-                  requestId: body.requestId,
-                  attemptIndex,
-                  inputDigest,
-                  providerAccountId,
-                },
-              });
-            } catch (settleErr: unknown) {
-              await moveReservationToRisk(bus, {
-                companyId: auth.companyId,
-                actorPrincipalId: ticketActorPrincipalId,
-                idempotencyKey: `desk-risk-settle:${keyBase}`,
-                reservationId,
-              }).catch(() => undefined);
-              await releaseOrObserveTicket(bus, {
-                companyId: auth.companyId,
-                actorPrincipalId: reconcilerPrincipalId,
-                idempotencyKey: `desk-tkt-settle-err:${keyBase}`,
-                ticketId,
-                outcome: 'UNKNOWN',
-                evidenceRef: `desk-settle-err:${body.requestId}:${attemptIndex}`,
-              }).catch(() => undefined);
-              throw settleErr;
-            }
-          } else {
-            try {
-              await releaseReservation(bus, {
-                companyId: auth.companyId,
-                actorPrincipalId: ticketActorPrincipalId,
-                idempotencyKey: `desk-rel-zero:${keyBase}`,
-                reservationId,
-              });
-            } catch (releaseErr: unknown) {
-              await releaseOrObserveTicket(bus, {
-                companyId: auth.companyId,
-                actorPrincipalId: reconcilerPrincipalId,
-                idempotencyKey: `desk-tkt-zero-err:${keyBase}`,
-                ticketId,
-                outcome: 'UNKNOWN',
-                evidenceRef: `desk-release-err:${body.requestId}:${attemptIndex}`,
-              }).catch(() => undefined);
-              throw releaseErr;
-            }
-          }
-
           await releaseOrObserveTicket(bus, {
             companyId: auth.companyId,
             actorPrincipalId: reconcilerPrincipalId,
-            idempotencyKey: `desk-tkt-rel:${keyBase}`,
+            idempotencyKey: `desk-tkt-nousage:${keyBase}`,
             ticketId,
-            outcome: 'RELEASED',
-            evidenceRef: `desk-ok:${body.requestId}:${attemptIndex}`,
-          });
+            outcome: 'UNKNOWN',
+            evidenceRef: `desk-missing-usage:${body.requestId}:${attemptIndex}`,
+          }).catch(() => undefined);
           return collectedText;
         }
 
-        // Completed stream WITHOUT authoritative usage -> preserve funds at risk & mark ticket UNKNOWN
+        // Deterministic pre-effect 4xx error (zero chunks emitted) -> safe release
+        if (
+          streamError instanceof OpcError &&
+          emittedChunks === 0 &&
+          PRE_EFFECT_CLIENT_ERROR_CODES.has(streamError.code)
+        ) {
+          await releaseOrObserveTicket(bus, {
+            companyId: auth.companyId,
+            actorPrincipalId: reconcilerPrincipalId,
+            idempotencyKey: `desk-tkt-rej:${keyBase}`,
+            ticketId,
+            outcome: 'RELEASED',
+            evidenceRef: `desk-rejected:${streamError.code}:${body.requestId}:${attemptIndex}`,
+          }).catch(() => undefined);
+          await releaseReservation(bus, {
+            companyId: auth.companyId,
+            actorPrincipalId: ticketActorPrincipalId,
+            idempotencyKey: `desk-rel-rej:${keyBase}`,
+            reservationId,
+          }).catch(() => undefined);
+
+          if (allowVisionRejectionWrap && isUnsupportedVisionRejectionError(streamError)) {
+            throw new PreEffectVisionRejectedError(streamError);
+          }
+          throw streamError;
+        }
+
+        // Transport error, timeout, 5xx, abort, or mid-stream interruption -> AT_RISK + UNKNOWN
         await moveReservationToRisk(bus, {
           companyId: auth.companyId,
           actorPrincipalId: ticketActorPrincipalId,
-          idempotencyKey: `desk-risk-nousage:${keyBase}`,
+          idempotencyKey: `desk-risk-err:${keyBase}`,
           reservationId,
         }).catch(() => undefined);
         await releaseOrObserveTicket(bus, {
           companyId: auth.companyId,
           actorPrincipalId: reconcilerPrincipalId,
-          idempotencyKey: `desk-tkt-nousage:${keyBase}`,
+          idempotencyKey: `desk-tkt-unk:${keyBase}`,
           ticketId,
           outcome: 'UNKNOWN',
-          evidenceRef: `desk-missing-usage:${body.requestId}:${attemptIndex}`,
+          evidenceRef: `desk-unknown:${body.requestId}:${attemptIndex}`,
         }).catch(() => undefined);
-        return collectedText;
-      }
 
-      // Deterministic pre-effect 4xx error (zero chunks emitted) -> safe release
-      if (
-        streamError instanceof OpcError &&
-        emittedChunks === 0 &&
-        PRE_EFFECT_CLIENT_ERROR_CODES.has(streamError.code)
-      ) {
-        await releaseOrObserveTicket(bus, {
-          companyId: auth.companyId,
-          actorPrincipalId: reconcilerPrincipalId,
-          idempotencyKey: `desk-tkt-rej:${keyBase}`,
-          ticketId,
-          outcome: 'RELEASED',
-          evidenceRef: `desk-rejected:${streamError.code}:${body.requestId}:${attemptIndex}`,
-        }).catch(() => undefined);
-        await releaseReservation(bus, {
-          companyId: auth.companyId,
-          actorPrincipalId: ticketActorPrincipalId,
-          idempotencyKey: `desk-rel-rej:${keyBase}`,
-          reservationId,
-        }).catch(() => undefined);
-        throw streamError;
-      }
-
-      // Transport error, timeout, 5xx, abort, or mid-stream interruption -> AT_RISK + UNKNOWN
-      await moveReservationToRisk(bus, {
-        companyId: auth.companyId,
-        actorPrincipalId: ticketActorPrincipalId,
-        idempotencyKey: `desk-risk-err:${keyBase}`,
-        reservationId,
-      }).catch(() => undefined);
-      await releaseOrObserveTicket(bus, {
-        companyId: auth.companyId,
-        actorPrincipalId: reconcilerPrincipalId,
-        idempotencyKey: `desk-tkt-unk:${keyBase}`,
-        ticketId,
-        outcome: 'UNKNOWN',
-        evidenceRef: `desk-unknown:${body.requestId}:${attemptIndex}`,
-      }).catch(() => undefined);
-
-      if (streamError !== null) {
-        throw streamError;
-      }
-      throw new OpcError(
-        'UNKNOWN_EXTERNAL_EFFECT',
-        'Founder Desk model stream terminated unexpectedly without completion event',
-        { requestId: body.requestId, attemptIndex },
-      );
-    };
-
-    // Step 4: Strict structured parsing with bounded 1-retry repair (both attempts independently metered)
-    let parsedOutput: z.output<typeof FOUNDER_DESK_MODEL_OUTPUT_SCHEMA>;
-    try {
-      parsedOutput = await parseStructuredWithRepair(
-        FOUNDER_DESK_MODEL_OUTPUT_SCHEMA,
-        async (repairContext) => {
-          const attemptIndex: 0 | 1 = repairContext === null ? 0 : 1;
-          const invokeMessages: readonly ModelMessage[] =
-            repairContext === null
-              ? baseMessages
-              : [
-                  ...baseMessages,
-                  { role: 'assistant', content: repairContext.previousRawText.slice(0, 4_000) },
-                  { role: 'user', content: formatStructuredRepairPrompt(repairContext) },
-                ];
-          return await executeMeteredChatAttempt(attemptIndex, invokeMessages);
-        },
-        1,
-      );
-    } catch (err: unknown) {
-      if (err instanceof DeskDegradedError) {
-        return await reply.code(200).send(
-          buildDegradedFallbackResponse({
-            requestId: body.requestId,
-            projection,
-            reason: err.reason,
-          }),
+        if (streamError !== null) {
+          throw streamError;
+        }
+        throw new OpcError(
+          'UNKNOWN_EXTERNAL_EFFECT',
+          'Founder Desk model stream terminated unexpectedly without completion event',
+          { requestId: body.requestId, attemptIndex },
         );
+      };
+
+      // Step 4: Strict structured parsing with vision fallback (attempt 1) + bounded 1-retry repair
+      let activeBaseMessages: readonly ModelMessage[] = primaryBaseMessages;
+      let nextAttemptIndex = 0;
+      let usedVisionFallback = false;
+
+      let parsedOutput: z.output<typeof FOUNDER_DESK_MODEL_OUTPUT_SCHEMA>;
+      try {
+        parsedOutput = await parseStructuredWithRepair(
+          FOUNDER_DESK_MODEL_OUTPUT_SCHEMA,
+          async (repairContext) => {
+            if (repairContext === null) {
+              const primaryAttempt = nextAttemptIndex;
+              nextAttemptIndex += 1;
+              try {
+                return await executeMeteredChatAttempt(
+                  primaryAttempt,
+                  activeBaseMessages,
+                  hasVisionPayload && !usedVisionFallback,
+                );
+              } catch (attemptErr: unknown) {
+                if (
+                  hasVisionPayload &&
+                  !usedVisionFallback &&
+                  attemptErr instanceof PreEffectVisionRejectedError
+                ) {
+                  usedVisionFallback = true;
+                  activeBaseMessages = textOnlyBaseMessages;
+                  const fallbackAttempt = nextAttemptIndex;
+                  nextAttemptIndex += 1;
+                  return await executeMeteredChatAttempt(fallbackAttempt, activeBaseMessages, false);
+                }
+                throw attemptErr;
+              }
+            }
+
+            const repairAttempt = nextAttemptIndex;
+            nextAttemptIndex += 1;
+            const repairMessages: readonly ModelMessage[] = [
+              ...activeBaseMessages,
+              { role: 'assistant', content: repairContext.previousRawText.slice(0, 4_000) },
+              { role: 'user', content: formatStructuredRepairPrompt(repairContext) },
+            ];
+            return await executeMeteredChatAttempt(repairAttempt, repairMessages, false);
+          },
+          1,
+        );
+      } catch (err: unknown) {
+        if (err instanceof DeskDegradedError) {
+          return await sendDegraded(err.reason);
+        }
+        if (claimedUserTurn !== null && markedHandedOff) {
+          await pool
+            .query(
+              `UPDATE opc.conversation_message
+               SET turn_state = 'INTERRUPTED'
+               WHERE company_id = $1 AND id = $2 AND turn_state = 'HANDED_OFF'`,
+              [auth.companyId, claimedUserTurn.id],
+            )
+            .catch(() => undefined);
+        }
+        if (err instanceof PreEffectVisionRejectedError) {
+          throw err.causeError;
+        }
+        throw err;
       }
-      throw err;
+
+      // Ground referencedTaskIds strictly against authorized SQL tasks
+      const taskById = new Map(projection.tasks.map((t) => [t.taskId, t]));
+      const seenTaskIds = new Set<string>();
+      const referencedTasks: FounderDeskReferencedTaskView[] = [];
+      for (const candidateId of parsedOutput.referencedTaskIds ?? []) {
+        if (seenTaskIds.has(candidateId)) {
+          continue;
+        }
+        const grounded = taskById.get(candidateId);
+        if (grounded !== undefined) {
+          seenTaskIds.add(candidateId);
+          referencedTasks.push({
+            taskId: grounded.taskId,
+            title: grounded.title,
+            status: grounded.status,
+            businessStatus: grounded.businessStatus,
+            summary: grounded.groundedSummary,
+            reviewStatus: grounded.overallReviewStatus,
+          });
+        }
+      }
+
+      const normalizedProposal: NormalizedProposal | null =
+        parsedOutput.mode === 'proposal' &&
+        parsedOutput.taskProposal !== undefined &&
+        parsedOutput.taskProposal !== null
+          ? normalizeTaskProposal(parsedOutput.taskProposal, projection.activeOrgs)
+          : null;
+
+      const baseResponse: FounderDeskChatResponse = {
+        requestId: body.requestId,
+        mode: parsedOutput.mode,
+        reply: parsedOutput.reply,
+        followUpQuestions: parsedOutput.followUpQuestions ?? [],
+        proposal: normalizedProposal,
+        referencedTasks,
+        degraded: false,
+        degradedReason: null,
+      };
+
+      const finalResponse = await persistThreadCompletion(baseResponse, focusedStepTitle);
+      return await reply.code(200).send(finalResponse);
+    } finally {
+      if (ownsInFlightKey && inFlightKey !== null) {
+        inFlightTurns.delete(inFlightKey);
+      }
     }
-
-    // Ground referencedTaskIds strictly against authorized SQL tasks
-    const taskById = new Map(projection.tasks.map((t) => [t.taskId, t]));
-    const seenTaskIds = new Set<string>();
-    const referencedTasks: FounderDeskReferencedTaskView[] = [];
-    for (const candidateId of parsedOutput.referencedTaskIds ?? []) {
-      if (seenTaskIds.has(candidateId)) {
-        continue;
-      }
-      const grounded = taskById.get(candidateId);
-      if (grounded !== undefined) {
-        seenTaskIds.add(candidateId);
-        referencedTasks.push({
-          taskId: grounded.taskId,
-          title: grounded.title,
-          status: grounded.status,
-          businessStatus: grounded.businessStatus,
-          summary: grounded.groundedSummary,
-          reviewStatus: grounded.overallReviewStatus,
-        });
-      }
-    }
-
-    const normalizedProposal: NormalizedProposal | null =
-      parsedOutput.mode === 'proposal' &&
-      parsedOutput.taskProposal !== undefined &&
-      parsedOutput.taskProposal !== null
-        ? normalizeTaskProposal(parsedOutput.taskProposal, projection.activeOrgs)
-        : null;
-
-    const response: FounderDeskChatResponse = {
-      requestId: body.requestId,
-      mode: parsedOutput.mode,
-      reply: parsedOutput.reply,
-      followUpQuestions: parsedOutput.followUpQuestions ?? [],
-      proposal: normalizedProposal,
-      referencedTasks,
-      degraded: false,
-      degradedReason: null,
-    };
-
-    return await reply.code(200).send(response);
   });
 }

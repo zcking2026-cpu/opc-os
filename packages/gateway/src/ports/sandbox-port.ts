@@ -8,13 +8,25 @@ export interface SandboxRunRequest {
   readonly image?: string;
   readonly command: readonly string[];
   readonly inputFiles?: Readonly<Record<string, string | Uint8Array>>;
+  readonly inputHostFiles?: Readonly<Record<string, string>>;
   readonly outputFilePaths?: readonly string[];
+  readonly binaryOutputFilePaths?: readonly string[];
+  readonly onBinaryOutput?: (
+    relPath: string,
+    verifiedHostPath: string,
+    byteLength: number,
+  ) => Promise<void>;
   readonly env?: Readonly<Record<string, string>>;
   readonly networkMode: SandboxNetworkMode;
   readonly timeoutMs: number;
   readonly memoryMb?: number;
   readonly cpus?: number;
   readonly pidsLimit?: number;
+  readonly tmpfsSizeMb?: number;
+  readonly maxStagedInputBytes?: number;
+  readonly maxBinaryOutputBytes?: number;
+  readonly maxTotalOutputBytes?: number;
+  readonly maxTotalOutputFiles?: number;
   readonly signal?: AbortSignal;
 }
 

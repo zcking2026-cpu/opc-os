@@ -134,7 +134,7 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
     const allMigrationFiles = (await readdir(REPO_MIGRATIONS_DIR))
       .filter((f) => f.endsWith('.sql'))
       .sort();
-    const pre0008Files = allMigrationFiles.filter((f) => !f.startsWith('0008_'));
+    const pre0008Files = allMigrationFiles.filter((f) => f < '0008_');
     for (const file of pre0008Files) {
       await copyFile(join(REPO_MIGRATIONS_DIR, file), join(pre0008Dir, file));
     }
@@ -200,7 +200,7 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
 
         // Apply 0008 via runMigrations (verifies 0000-0007 checksums preserved!)
         const migRes = await runMigrations(pool, REPO_MIGRATIONS_DIR);
-        expect(migRes.applied).toEqual(['0008_tier1_tier2_hardening.sql']);
+        expect(migRes.applied[0]).toBe('0008_tier1_tier2_hardening.sql');
 
         // Re-execute raw 0008 SQL directly to prove 100% DDL idempotency
         await pool.query(sql0008);

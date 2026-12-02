@@ -76,6 +76,7 @@ import {
   computeApprovalReviewRef,
   registerFounderDeskRoutes,
 } from './founder-desk-routes.js';
+import { registerFounderThreadsRoutes } from './founder-threads-routes.js';
 import {
   UUID_PARAM_SCHEMA,
   parseWithZod,
@@ -886,6 +887,64 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
     const body = parseWithZod(TRANSITION_TASK_BODY_SCHEMA, request.body, 'task transition body');
     const idempotencyKey = resolveIdempotencyKey(body.idempotencyKey, request);
 
+    if (body.targetStatus === 'READY') {
+      const taskDispatchRes = await pool.query<{
+        readonly status: TaskStatus;
+        readonly dispatch_id: string | null;
+      }>(
+        `SELECT status, metadata_json->>'founderProposalDispatchId' AS dispatch_id
+         FROM opc.task
+         WHERE company_id = $1 AND id = $2`,
+        [auth.companyId, params.id],
+      );
+      const taskMetaRow = taskDispatchRes.rows[0];
+      if (
+        taskMetaRow !== undefined &&
+        taskMetaRow.status === 'DRAFT' &&
+        taskMetaRow.dispatch_id !== null &&
+        taskMetaRow.dispatch_id.trim().length > 0
+      ) {
+        const dispatchId = taskMetaRow.dispatch_id.trim();
+        const uuidPattern =
+          /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+        if (!uuidPattern.test(dispatchId)) {
+          throw new OpcError(
+            'INVALID_STATE_TRANSITION',
+            'Proposal attachments and thread must be bound before transitioning task to READY',
+          );
+        }
+        const tableCheck = await pool.query<{ readonly exists: string | null }>(
+          `SELECT to_regclass('opc.proposal_dispatch')::text AS exists`,
+        );
+        if (tableCheck.rows[0]?.exists === null || tableCheck.rows[0]?.exists === undefined) {
+          throw new OpcError(
+            'INVALID_STATE_TRANSITION',
+            'Proposal attachments and thread must be bound before transitioning task to READY',
+          );
+        }
+        const dispatchRes = await pool.query<{
+          readonly phase: string;
+          readonly task_id: string | null;
+        }>(
+          `SELECT phase, task_id
+           FROM opc.proposal_dispatch
+           WHERE company_id = $1 AND id = $2`,
+          [auth.companyId, dispatchId],
+        );
+        const dispatchRow = dispatchRes.rows[0];
+        if (
+          dispatchRow === undefined ||
+          dispatchRow.task_id !== params.id ||
+          (dispatchRow.phase !== 'BOUND' && dispatchRow.phase !== 'DISPATCHED')
+        ) {
+          throw new OpcError(
+            'INVALID_STATE_TRANSITION',
+            'Proposal attachments and thread must be bound before transitioning task to READY',
+          );
+        }
+      }
+    }
+
     const execResult = await transitionTask(bus, {
       companyId: auth.companyId,
       actorPrincipalId: auth.principalId,
@@ -1356,6 +1415,14 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
     ...(artifactStore !== undefined ? { artifactStore } : {}),
     ...(mcpGateway !== undefined ? { mcpGateway } : {}),
     ...(externalMcpManager !== undefined ? { externalMcpManager } : {}),
+  });
+
+  // Phase A persistent threads, streaming media upload/Range playback, and proposal dispatch
+  registerFounderThreadsRoutes(app, {
+    pool,
+    bus,
+    ...(artifactStore !== undefined ? { artifactStore } : {}),
+    ...(modelGateway !== undefined ? { modelGateway } : {}),
   });
 
   // External MCP server management & live tool inspection endpoints (AI Ops)

@@ -44,6 +44,8 @@ export interface HttpModelGatewayOptions {
   readonly maxOutputTokens?: number;
   readonly supportsToolCalls?: boolean;
   readonly supportsJsonMode?: boolean;
+  readonly supportsVision?: boolean;
+  readonly maxImageInputTokensEstimate?: number;
   readonly timeoutMs?: number;
   readonly fetchFn?: FetchLike;
 }
@@ -257,6 +259,12 @@ export class HttpModelGateway implements ModelGatewayPort {
           supportsStreaming: true,
           supportsToolCalls: options.supportsToolCalls ?? true,
           supportsJsonMode: options.supportsJsonMode ?? true,
+          ...(options.supportsVision !== undefined
+            ? { supportsVision: options.supportsVision }
+            : {}),
+          ...(options.maxImageInputTokensEstimate !== undefined
+            ? { maxImageInputTokensEstimate: options.maxImageInputTokensEstimate }
+            : {}),
           supportedTiers: ['T1', 'T2', 'T3', 'T4', 'T5'],
           qualityScore: 90,
           expectedLatencyMs: 500,
@@ -264,6 +272,10 @@ export class HttpModelGateway implements ModelGatewayPort {
         });
       }
     }
+
+    const resolvedSupportsVision = options.supportsVision ?? defaultEntry?.supportsVision;
+    const resolvedMaxImageInputTokensEstimate =
+      options.maxImageInputTokensEstimate ?? defaultEntry?.maxImageInputTokensEstimate;
 
     this.#apiKey = options.apiKey;
     this.#defaultModel = options.defaultModel;
@@ -277,6 +289,10 @@ export class HttpModelGateway implements ModelGatewayPort {
       supportsStreaming: defaultEntry?.supportsStreaming ?? true,
       supportsToolCalls: options.supportsToolCalls ?? defaultEntry?.supportsToolCalls ?? true,
       supportsJsonMode: options.supportsJsonMode ?? defaultEntry?.supportsJsonMode ?? true,
+      ...(resolvedSupportsVision !== undefined ? { supportsVision: resolvedSupportsVision } : {}),
+      ...(resolvedMaxImageInputTokensEstimate !== undefined
+        ? { maxImageInputTokensEstimate: resolvedMaxImageInputTokensEstimate }
+        : {}),
       maxContextTokens: options.maxContextTokens ?? defaultEntry?.maxContextTokens ?? 128_000,
       maxOutputTokens: options.maxOutputTokens ?? defaultEntry?.maxOutputTokens ?? 16_384,
     };
@@ -326,9 +342,27 @@ export class HttpModelGateway implements ModelGatewayPort {
             content: `[Tool Result: ${toolName}]\n${message.content}`,
           };
         }
+        const serializedContent: unknown =
+          message.role === 'user' &&
+          message.contentParts !== undefined &&
+          message.contentParts.length > 0
+            ? message.contentParts.map((part) =>
+                part.type === 'text'
+                  ? { type: 'text', text: part.text }
+                  : {
+                      type: 'image_url',
+                      image_url: {
+                        url: part.imageUrl.url,
+                        ...(part.imageUrl.detail !== undefined
+                          ? { detail: part.imageUrl.detail }
+                          : {}),
+                      },
+                    },
+              )
+            : message.content;
         const serialized: Record<string, unknown> = {
           role: message.role,
-          content: message.content,
+          content: serializedContent,
         };
         if (message.name !== undefined) {
           serialized['name'] = message.name;

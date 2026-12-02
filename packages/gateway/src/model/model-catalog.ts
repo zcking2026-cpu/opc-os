@@ -18,6 +18,8 @@ export interface ModelCatalogEntry {
   readonly supportsStreaming: boolean;
   readonly supportsToolCalls: boolean;
   readonly supportsJsonMode: boolean;
+  readonly supportsVision?: boolean;
+  readonly maxImageInputTokensEstimate?: number;
   readonly supportedTiers: readonly ModelExecutionTier[];
   readonly qualityScore: number;
   readonly expectedLatencyMs: number;
@@ -48,6 +50,8 @@ export const MAGPIE_CODEX_MODELS: readonly ModelCatalogEntry[] = [
     supportsStreaming: true,
     supportsToolCalls: true,
     supportsJsonMode: true,
+    supportsVision: true,
+    maxImageInputTokensEstimate: 1_500,
     supportedTiers: ['T1'],
     qualityScore: 82,
     expectedLatencyMs: 350,
@@ -66,6 +70,8 @@ export const MAGPIE_CODEX_MODELS: readonly ModelCatalogEntry[] = [
     supportsStreaming: true,
     supportsToolCalls: true,
     supportsJsonMode: true,
+    supportsVision: true,
+    maxImageInputTokensEstimate: 1_500,
     supportedTiers: ['T1'],
     qualityScore: 80,
     expectedLatencyMs: 400,
@@ -84,6 +90,8 @@ export const MAGPIE_CODEX_MODELS: readonly ModelCatalogEntry[] = [
     supportsStreaming: true,
     supportsToolCalls: true,
     supportsJsonMode: true,
+    supportsVision: true,
+    maxImageInputTokensEstimate: 1_500,
     supportedTiers: ['T2'],
     qualityScore: 88,
     expectedLatencyMs: 600,
@@ -102,6 +110,8 @@ export const MAGPIE_CODEX_MODELS: readonly ModelCatalogEntry[] = [
     supportsStreaming: true,
     supportsToolCalls: true,
     supportsJsonMode: true,
+    supportsVision: true,
+    maxImageInputTokensEstimate: 1_500,
     supportedTiers: ['T2', 'T3'],
     qualityScore: 93,
     expectedLatencyMs: 750,
@@ -120,6 +130,8 @@ export const MAGPIE_CODEX_MODELS: readonly ModelCatalogEntry[] = [
     supportsStreaming: true,
     supportsToolCalls: true,
     supportsJsonMode: true,
+    supportsVision: true,
+    maxImageInputTokensEstimate: 1_500,
     supportedTiers: ['T2', 'T3'],
     qualityScore: 91,
     expectedLatencyMs: 800,
@@ -138,6 +150,8 @@ export const MAGPIE_CODEX_MODELS: readonly ModelCatalogEntry[] = [
     supportsStreaming: true,
     supportsToolCalls: true,
     supportsJsonMode: true,
+    supportsVision: true,
+    maxImageInputTokensEstimate: 1_500,
     supportedTiers: ['T2', 'T3'],
     qualityScore: 90,
     expectedLatencyMs: 850,
@@ -156,6 +170,8 @@ export const MAGPIE_CODEX_MODELS: readonly ModelCatalogEntry[] = [
     supportsStreaming: true,
     supportsToolCalls: true,
     supportsJsonMode: true,
+    supportsVision: true,
+    maxImageInputTokensEstimate: 1_500,
     supportedTiers: ['T2', 'T3'],
     qualityScore: 87,
     expectedLatencyMs: 900,
@@ -174,6 +190,8 @@ export const MAGPIE_CODEX_MODELS: readonly ModelCatalogEntry[] = [
     supportsStreaming: true,
     supportsToolCalls: true,
     supportsJsonMode: true,
+    supportsVision: true,
+    maxImageInputTokensEstimate: 1_500,
     supportedTiers: ['T3', 'T4'],
     qualityScore: 92,
     expectedLatencyMs: 1_100,
@@ -192,6 +210,8 @@ export const MAGPIE_CODEX_MODELS: readonly ModelCatalogEntry[] = [
     supportsStreaming: true,
     supportsToolCalls: true,
     supportsJsonMode: true,
+    supportsVision: true,
+    maxImageInputTokensEstimate: 1_500,
     supportedTiers: ['T4', 'T5'],
     qualityScore: 98,
     expectedLatencyMs: 1_500,
@@ -210,6 +230,8 @@ export const MAGPIE_CODEX_MODELS: readonly ModelCatalogEntry[] = [
     supportsStreaming: true,
     supportsToolCalls: true,
     supportsJsonMode: true,
+    supportsVision: true,
+    maxImageInputTokensEstimate: 1_500,
     supportedTiers: ['T4', 'T5'],
     qualityScore: 96,
     expectedLatencyMs: 1_600,
@@ -247,6 +269,10 @@ export function catalogEntryToCapabilities(entry: ModelCatalogEntry): ModelCapab
     supportsStreaming: entry.supportsStreaming,
     supportsToolCalls: entry.supportsToolCalls,
     supportsJsonMode: entry.supportsJsonMode,
+    ...(entry.supportsVision !== undefined ? { supportsVision: entry.supportsVision } : {}),
+    ...(entry.maxImageInputTokensEstimate !== undefined
+      ? { maxImageInputTokensEstimate: entry.maxImageInputTokensEstimate }
+      : {}),
     maxContextTokens: entry.maxContextTokens,
     maxOutputTokens: entry.maxOutputTokens,
   };
@@ -511,6 +537,23 @@ export function parseOpenAiModelsCatalog(
         ? rawItem['owned_by'].trim()
         : 'http-openai');
 
+    const rawInputModalities = rawItem['input_modalities'];
+    const rawArchitecture = rawItem['architecture'];
+    const hasImageInInputModalities =
+      Array.isArray(rawInputModalities) &&
+      rawInputModalities.some((m) => typeof m === 'string' && m.toLowerCase() === 'image');
+    const hasImageInArchitecture =
+      isRecord(rawArchitecture) &&
+      ((typeof rawArchitecture['modality'] === 'string' &&
+        rawArchitecture['modality'].toLowerCase().includes('image')) ||
+        (Array.isArray(rawArchitecture['input_modalities']) &&
+          rawArchitecture['input_modalities'].some(
+            (m) => typeof m === 'string' && m.toLowerCase() === 'image',
+          )));
+    const detectedVision = hasImageInInputModalities || hasImageInArchitecture;
+    const supportsVision = detectedVision ? true : template?.supportsVision;
+    const maxImageInputTokensEstimate = template?.maxImageInputTokensEstimate;
+
     const inferred = inferTierMetadataFromPrice({
       inputMicroUsdPerMillion,
       outputMicroUsdPerMillion,
@@ -528,6 +571,8 @@ export function parseOpenAiModelsCatalog(
       supportsStreaming: template?.supportsStreaming ?? true,
       supportsToolCalls,
       supportsJsonMode: template?.supportsJsonMode ?? true,
+      ...(supportsVision !== undefined ? { supportsVision } : {}),
+      ...(maxImageInputTokensEstimate !== undefined ? { maxImageInputTokensEstimate } : {}),
       supportedTiers: template?.supportedTiers ?? inferred.supportedTiers,
       qualityScore: template?.qualityScore ?? inferred.qualityScore,
       expectedLatencyMs: template?.expectedLatencyMs ?? inferred.expectedLatencyMs,

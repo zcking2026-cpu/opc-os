@@ -222,6 +222,7 @@ export function createOpcServer(deps: CreateOpcServerDeps): FastifyInstance {
       ...(deps.modelGateway !== undefined ? { modelGateway: deps.modelGateway } : {}),
       ...(deps.mcpGateway !== undefined ? { mcpGateway: deps.mcpGateway } : {}),
       ...(deps.notifier !== undefined ? { notifier: deps.notifier } : {}),
+      ...(deps.sandboxRunner !== undefined ? { sandboxRunner: deps.sandboxRunner } : {}),
       options: deps.backgroundWorkers,
     });
     (app as unknown as Record<symbol, OpcServerBackgroundRuntime>)[BACKGROUND_RUNTIME_SYMBOL] =

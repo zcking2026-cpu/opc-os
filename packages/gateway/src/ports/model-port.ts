@@ -3,11 +3,25 @@ import type { MicroUsd } from '@opc/shared';
 export type ModelMessageRole = 'system' | 'user' | 'assistant' | 'tool';
 
 /**
+ * Multimodal content part for user messages sent to vision-capable models.
+ */
+export type ModelContentPart =
+  | { readonly type: 'text'; readonly text: string }
+  | {
+      readonly type: 'image_url';
+      readonly imageUrl: {
+        readonly url: string;
+        readonly detail?: 'auto' | 'low' | 'high';
+      };
+    };
+
+/**
  * Single conversation message sent to a model gateway.
  */
 export interface ModelMessage {
   readonly role: ModelMessageRole;
   readonly content: string;
+  readonly contentParts?: readonly ModelContentPart[];
   readonly name?: string;
   readonly toolCallId?: string;
 }
@@ -25,6 +39,8 @@ export interface ModelCapabilities {
   readonly supportsStreaming: boolean;
   readonly supportsToolCalls: boolean;
   readonly supportsJsonMode: boolean;
+  readonly supportsVision?: boolean;
+  readonly maxImageInputTokensEstimate?: number;
   readonly maxContextTokens: number;
   readonly maxOutputTokens: number;
 }

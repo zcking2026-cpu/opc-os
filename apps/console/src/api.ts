@@ -195,6 +195,20 @@ export type StepReviewStatus =
   | 'NEEDS_REWORK'
   | 'FAILED';
 
+export interface MediaAttachmentPublicDto {
+  readonly attachmentId: string;
+  readonly filename: string;
+  readonly mediaKind: 'image' | 'video' | 'audio' | 'document' | 'other';
+  readonly mimeType: string;
+  readonly byteLength: number;
+  readonly direction: 'input' | 'output';
+  readonly summary: string | null;
+  readonly threadId: string | null;
+  readonly taskId: string | null;
+  readonly stepId: string | null;
+  readonly createdAtIso: string;
+}
+
 export interface TaskDeliverableStepUserDto {
   readonly stepId: string;
   readonly title: string;
@@ -210,6 +224,7 @@ export interface TaskDeliverableStepUserDto {
   readonly deliverableUnavailableReason: string | null;
   readonly submittedAtIso: string | null;
   readonly verificationNotes?: string | null;
+  readonly mediaDeliverables?: readonly MediaAttachmentPublicDto[];
 }
 
 export interface TaskDeliverablesUserDto {
@@ -225,6 +240,7 @@ export interface TaskDeliverablesUserDto {
   readonly canCompleteTask: boolean;
   readonly hasFailedSteps: boolean;
   readonly steps: readonly TaskDeliverableStepUserDto[];
+  readonly inputAttachments?: readonly MediaAttachmentPublicDto[];
 }
 
 export interface StepModelUsageDto {
@@ -305,6 +321,125 @@ export interface FounderDeskReferencedTaskDto {
   readonly reviewStatus: string;
 }
 
+export interface PublicProposalStepDto {
+  readonly title: string;
+  readonly intensity: ProposalIntensity;
+  readonly dependsOnStepIndexes: readonly number[];
+}
+
+export interface PublicProposalDto {
+  readonly title: string;
+  readonly goal: string;
+  readonly acceptanceCriteria: readonly string[];
+  readonly orgName: string | null;
+  readonly intensity: ProposalIntensity;
+  readonly steps: readonly PublicProposalStepDto[];
+}
+
+export interface PublicDispatchSnapshotDto {
+  readonly dispatchRef: string;
+  readonly proposalId: string;
+  readonly phase: 'PREPARED' | 'CREATED' | 'BOUND' | 'DISPATCHED' | 'FAILED';
+  readonly taskId: string | null;
+  readonly taskThreadId: string | null;
+  readonly taskStatus: string | null;
+  readonly taskBusinessStatus: string | null;
+  readonly publicProposal: PublicProposalDto;
+  readonly attachmentIds: readonly string[];
+  readonly lastPublicError: string | null;
+  readonly updatedAtIso: string;
+}
+
+export interface FounderThreadSummaryDto {
+  readonly threadId: string;
+  readonly kind: 'inbox' | 'task';
+  readonly taskId: string | null;
+  readonly title: string;
+  readonly messageCount: number;
+  readonly attachmentCount: number;
+  readonly lastMessagePreview: string | null;
+  readonly updatedAtIso: string;
+}
+
+export interface FounderTaskThreadItemDto {
+  readonly taskId: string;
+  readonly threadId: string | null;
+  readonly title: string;
+  readonly status: string;
+  readonly businessStatus: string;
+  readonly needsReview: boolean;
+  readonly messageCount: number;
+  readonly attachmentCount: number;
+  readonly lastMessagePreview: string | null;
+  readonly updatedAtIso: string;
+}
+
+export interface ListFounderThreadsResponseDto {
+  readonly inboxThread: FounderThreadSummaryDto;
+  readonly taskThreads: readonly FounderTaskThreadItemDto[];
+  readonly totalTasks: number;
+  readonly hasMore: boolean;
+}
+
+export interface FounderThreadMessageDto {
+  readonly messageId: string;
+  readonly seqNo: number;
+  readonly role: 'user' | 'assistant';
+  readonly content: string;
+  readonly createdAtIso: string;
+  readonly mode?: 'clarify' | 'proposal' | 'status_answer';
+  readonly followUpQuestions?: readonly string[];
+  readonly proposalId?: string;
+  readonly proposal?: PublicProposalDto;
+  readonly dispatch?: PublicDispatchSnapshotDto;
+  readonly referencedTasks?: readonly FounderDeskReferencedTaskDto[];
+  readonly degraded?: boolean;
+  readonly focusTaskId?: string;
+  readonly focusStepId?: string;
+  readonly focusStepTitle?: string;
+  readonly attachments: readonly MediaAttachmentPublicDto[];
+}
+
+export interface ThreadMessagesResponseDto {
+  readonly thread: FounderThreadSummaryDto;
+  readonly taskStatus: string | null;
+  readonly taskBusinessStatus: string | null;
+  readonly messages: readonly FounderThreadMessageDto[];
+  readonly threadAttachments: readonly MediaAttachmentPublicDto[];
+}
+
+export interface MediaStreamTicketDto {
+  readonly ticket: string;
+  readonly url: string;
+  readonly downloadUrl: string;
+  readonly expiresAtIso: string;
+}
+
+export interface DispatchProposalInThreadInput {
+  readonly sourceMessageId: string;
+  readonly proposalId: string;
+  readonly draft: PublicProposalDto;
+  readonly attachmentIds?: readonly string[];
+}
+
+export interface DispatchProposalInThreadResponseDto {
+  readonly dispatch: PublicDispatchSnapshotDto;
+  readonly taskId: string;
+  readonly taskThreadId: string;
+  readonly taskStatus: string;
+  readonly taskVersion: number;
+}
+
+export interface SendFounderDeskChatInput {
+  readonly requestId: string;
+  readonly messages: readonly FounderDeskChatMessageDto[];
+  readonly preferredIntensity?: ProposalIntensity;
+  readonly focusTaskId?: string;
+  readonly focusStepId?: string;
+  readonly threadId?: string;
+  readonly attachmentIds?: readonly string[];
+}
+
 export interface FounderDeskChatResponseDto {
   readonly requestId: string;
   readonly mode: 'clarify' | 'proposal' | 'status_answer';
@@ -314,6 +449,12 @@ export interface FounderDeskChatResponseDto {
   readonly referencedTasks: readonly FounderDeskReferencedTaskDto[];
   readonly degraded: boolean;
   readonly degradedReason: string | null;
+  readonly threadId?: string;
+  readonly userMessageId?: string;
+  readonly assistantMessageId?: string;
+  readonly userAttachments?: readonly MediaAttachmentPublicDto[];
+  readonly publicProposal?: PublicProposalDto | null;
+  readonly proposalId?: string;
 }
 
 export interface CreateTaskStepPayload {
@@ -742,6 +883,12 @@ export function formatUserFacingError(err: unknown): string {
     if (err.code === 'IDEMPOTENCY_CONFLICT') {
       return '该操作已提交或存在状态冲突，请刷新后核对最新进度。';
     }
+    if (err.status === 413 || err.code === 'PAYLOAD_TOO_LARGE' || err.code === 'FILE_TOO_LARGE') {
+      return '上传文件超出大小限制，请压缩或精简后再试。';
+    }
+    if (err.status === 415 || err.code === 'UNSUPPORTED_MEDIA_TYPE') {
+      return '暂不支持该文件格式，请更换为常见图片、音视频或文档格式。';
+    }
     if (err.status === 400 || err.code === 'VALIDATION_ERROR') {
       return '填写的内容格式不完整或存在冲突，请检查后重试。';
     }
@@ -828,13 +975,7 @@ export async function normalizeFounderProposalApi(
 
 export async function sendFounderDeskChatApi(
   token: string,
-  input: {
-    readonly requestId: string;
-    readonly messages: readonly FounderDeskChatMessageDto[];
-    readonly preferredIntensity?: ProposalIntensity;
-    readonly focusTaskId?: string;
-    readonly focusStepId?: string;
-  },
+  input: SendFounderDeskChatInput,
   signal?: AbortSignal,
 ): Promise<FounderDeskChatResponseDto> {
   return await requestJson<FounderDeskChatResponseDto>('/api/founder-desk/chat', token, {
@@ -852,8 +993,325 @@ export async function sendFounderDeskChatApi(
       ...(input.focusStepId !== undefined && input.focusStepId.trim().length > 0
         ? { focusStepId: input.focusStepId.trim() }
         : {}),
+      ...(input.threadId !== undefined && input.threadId.trim().length > 0
+        ? { threadId: input.threadId.trim() }
+        : {}),
+      ...(input.attachmentIds !== undefined && input.attachmentIds.length > 0
+        ? { attachmentIds: input.attachmentIds }
+        : {}),
     }),
   });
+}
+
+export async function listFounderThreadsApi(
+  token: string,
+  options?: {
+    readonly q?: string;
+    readonly limit?: number;
+    readonly offset?: number;
+    readonly signal?: AbortSignal;
+  },
+): Promise<ListFounderThreadsResponseDto> {
+  const params = new URLSearchParams();
+  if (options?.q !== undefined && options.q.trim().length > 0) {
+    params.set('q', options.q.trim());
+  }
+  params.set('limit', String(options?.limit ?? 50));
+  params.set('offset', String(options?.offset ?? 0));
+  return await requestJson<ListFounderThreadsResponseDto>(
+    `/api/founder-desk/threads?${params.toString()}`,
+    token,
+    {
+      method: 'GET',
+      ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+    },
+  );
+}
+
+export async function createOrOpenFounderThreadApi(
+  token: string,
+  input:
+    | { readonly kind: 'inbox'; readonly archivePrevious?: boolean }
+    | { readonly kind: 'task'; readonly taskId: string },
+  signal?: AbortSignal,
+): Promise<FounderThreadSummaryDto> {
+  const body =
+    input.kind === 'inbox'
+      ? {
+          kind: 'inbox',
+          ...(input.archivePrevious !== undefined
+            ? { archivePrevious: input.archivePrevious }
+            : {}),
+        }
+      : {
+          kind: 'task',
+          taskId: input.taskId,
+        };
+  const data = await requestJson<{ readonly thread: FounderThreadSummaryDto }>(
+    '/api/founder-desk/threads',
+    token,
+    {
+      method: 'POST',
+      ...(signal !== undefined ? { signal } : {}),
+      body: JSON.stringify(body),
+    },
+  );
+  return data.thread;
+}
+
+export async function fetchThreadMessagesApi(
+  token: string,
+  threadId: string,
+  signal?: AbortSignal,
+): Promise<ThreadMessagesResponseDto> {
+  return await requestJson<ThreadMessagesResponseDto>(
+    `/api/founder-desk/threads/${encodeURIComponent(threadId)}/messages`,
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+}
+
+function createAbortError(message: string): Error {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+interface UploadProgressEventLike {
+  readonly lengthComputable: boolean;
+  readonly loaded: number;
+  readonly total: number;
+}
+
+interface XmlHttpRequestLike {
+  readonly status: number;
+  readonly statusText: string;
+  readonly responseText: string;
+  readonly upload: {
+    onprogress: ((evt: UploadProgressEventLike) => void) | null;
+  };
+  onabort: (() => void) | null;
+  onerror: (() => void) | null;
+  onload: (() => void) | null;
+  open(method: string, url: string, async?: boolean): void;
+  setRequestHeader(name: string, value: string): void;
+  send(body: Blob): void;
+  abort(): void;
+}
+
+type XmlHttpRequestCtor = new () => XmlHttpRequestLike;
+
+export function uploadFounderAttachmentApi(
+  token: string,
+  file: File,
+  options?: {
+    readonly threadId?: string;
+    readonly taskId?: string;
+    readonly onProgress?: (pct: number) => void;
+    readonly signal?: AbortSignal;
+  },
+): Promise<MediaAttachmentPublicDto> {
+  const XhrCtor = (globalThis as { readonly XMLHttpRequest?: XmlHttpRequestCtor }).XMLHttpRequest;
+  if (XhrCtor === undefined) {
+    return (async (): Promise<MediaAttachmentPublicDto> => {
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/octet-stream',
+        'X-OPC-Filename': encodeURIComponent(file.name || 'attachment'),
+        'X-OPC-Mime-Type': file.type || 'application/octet-stream',
+      };
+      if (options?.threadId !== undefined && options.threadId.trim().length > 0) {
+        headers['X-OPC-Thread-Id'] = options.threadId.trim();
+      }
+      if (options?.taskId !== undefined && options.taskId.trim().length > 0) {
+        headers['X-OPC-Task-Id'] = options.taskId.trim();
+      }
+      const res = await fetch('/api/founder-desk/attachments', {
+        method: 'POST',
+        headers,
+        body: file,
+        ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+      });
+      const text = await res.text();
+      if (!res.ok) {
+        let code = `HTTP_${res.status}`;
+        let message = `Request failed (${res.status})`;
+        let details: unknown;
+        try {
+          const parsed = JSON.parse(text) as ApiErrorBody;
+          if (parsed.error?.code) code = parsed.error.code;
+          if (parsed.error?.message) message = parsed.error.message;
+          details = parsed.error?.details;
+        } catch {
+          // keep fallback
+        }
+        throw new OpcApiError(res.status, code, message, details);
+      }
+      options?.onProgress?.(100);
+      const parsed = JSON.parse(text) as { readonly attachment?: MediaAttachmentPublicDto };
+      if (parsed.attachment === undefined) {
+        throw new Error('Invalid attachment upload response');
+      }
+      return parsed.attachment;
+    })();
+  }
+
+  return new Promise<MediaAttachmentPublicDto>((resolve, reject) => {
+    const signal = options?.signal;
+    if (signal?.aborted) {
+      reject(createAbortError('Upload aborted'));
+      return;
+    }
+
+    const xhr = new XhrCtor();
+    let settled = false;
+
+    const cleanup = (): void => {
+      if (signal !== undefined) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    const finishResolve = (value: MediaAttachmentPublicDto): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      resolve(value);
+    };
+
+    const finishReject = (err: unknown): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const onAbort = (): void => {
+      try {
+        xhr.abort();
+      } catch {
+        // ignore abort exceptions
+      }
+      finishReject(createAbortError('Upload aborted'));
+    };
+
+    if (signal !== undefined) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    xhr.open('POST', '/api/founder-desk/attachments', true);
+    xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.setRequestHeader('X-OPC-Filename', encodeURIComponent(file.name || 'attachment'));
+    xhr.setRequestHeader('X-OPC-Mime-Type', file.type || 'application/octet-stream');
+    if (options?.threadId !== undefined && options.threadId.trim().length > 0) {
+      xhr.setRequestHeader('X-OPC-Thread-Id', options.threadId.trim());
+    }
+    if (options?.taskId !== undefined && options.taskId.trim().length > 0) {
+      xhr.setRequestHeader('X-OPC-Task-Id', options.taskId.trim());
+    }
+
+    xhr.upload.onprogress = (evt: UploadProgressEventLike): void => {
+      if (evt.lengthComputable && evt.total > 0) {
+        const pct = Math.min(100, Math.max(0, Math.round((evt.loaded / evt.total) * 100)));
+        options?.onProgress?.(pct);
+      }
+    };
+
+    xhr.onabort = (): void => {
+      finishReject(createAbortError('Upload aborted'));
+    };
+
+    xhr.onerror = (): void => {
+      finishReject(new Error('Network error while uploading attachment'));
+    };
+
+    xhr.onload = (): void => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        options?.onProgress?.(100);
+        try {
+          const parsed = JSON.parse(xhr.responseText) as {
+            readonly attachment?: MediaAttachmentPublicDto;
+          };
+          if (parsed.attachment === undefined) {
+            finishReject(new Error('Invalid attachment upload response'));
+            return;
+          }
+          finishResolve(parsed.attachment);
+        } catch (parseErr: unknown) {
+          finishReject(parseErr);
+        }
+        return;
+      }
+
+      let code = `HTTP_${xhr.status}`;
+      let message = xhr.statusText || 'Upload failed';
+      let details: unknown;
+      try {
+        const parsed = JSON.parse(xhr.responseText) as ApiErrorBody;
+        if (parsed.error?.code !== undefined) {
+          code = parsed.error.code;
+        }
+        if (parsed.error?.message !== undefined) {
+          message = parsed.error.message;
+        }
+        if (parsed.error?.details !== undefined) {
+          details = parsed.error.details;
+        }
+      } catch {
+        // keep status text fallback
+      }
+      finishReject(new OpcApiError(xhr.status, code, message, details));
+    };
+
+    xhr.send(file);
+  });
+}
+
+export async function issueMediaStreamTicketApi(
+  token: string,
+  attachmentId: string,
+  signal?: AbortSignal,
+): Promise<MediaStreamTicketDto> {
+  return await requestJson<MediaStreamTicketDto>(
+    `/api/media/${encodeURIComponent(attachmentId)}/stream-ticket`,
+    token,
+    {
+      method: 'POST',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+}
+
+export async function dispatchProposalInThreadApi(
+  token: string,
+  threadId: string,
+  input: DispatchProposalInThreadInput,
+  signal?: AbortSignal,
+): Promise<DispatchProposalInThreadResponseDto> {
+  return await requestJson<DispatchProposalInThreadResponseDto>(
+    `/api/founder-desk/threads/${encodeURIComponent(threadId)}/dispatch-proposal`,
+    token,
+    {
+      method: 'POST',
+      ...(signal !== undefined ? { signal } : {}),
+      body: JSON.stringify({
+        sourceMessageId: input.sourceMessageId,
+        proposalId: input.proposalId,
+        draft: input.draft,
+        ...(input.attachmentIds !== undefined && input.attachmentIds.length > 0
+          ? { attachmentIds: input.attachmentIds }
+          : {}),
+      }),
+    },
+  );
 }
 
 export async function approvePendingAction(

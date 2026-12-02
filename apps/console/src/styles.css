@@ -1103,11 +1103,14 @@ th {
 /* --- Chat Composer --- */
 
 .founder-composer {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 8px;
   padding-top: 10px;
   border-top: 1px solid var(--border);
+  border-radius: 8px;
+  transition: border-color 0.15s ease, background 0.15s ease;
 }
 
 .founder-composer-input {
@@ -2068,4 +2071,672 @@ th {
 .mcp-tools-table th,
 .mcp-tools-table td {
   padding: 6px 8px;
+}
+
+/* --- Founder Workspace Phase A: Per-Task Threads, Multimodal Composer & Playable Media --- */
+
+.fw-thread-switcher {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.fw-thread-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+}
+
+.fw-thread-tab,
+.fw-thread-picker-trigger {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  border-radius: 7px;
+  padding: 5px 10px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.fw-thread-tab:hover,
+.fw-thread-picker-trigger:hover {
+  color: var(--text);
+  background: var(--surface-elevated);
+}
+
+.fw-thread-tab-active {
+  background: rgba(2, 132, 199, 0.22);
+  border-color: rgba(56, 189, 248, 0.48);
+  color: #f0f9ff;
+}
+
+.fw-thread-tab-active:hover {
+  background: rgba(2, 132, 199, 0.3);
+  color: #ffffff;
+}
+
+.fw-thread-tab-task {
+  max-width: 300px;
+}
+
+.fw-thread-tab-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 190px;
+}
+
+.fw-thread-count {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.18);
+  color: #e2e8f0;
+}
+
+.fw-thread-pill-mini {
+  padding: 1px 7px;
+  font-size: 10px;
+  letter-spacing: 0.02em;
+  text-transform: none;
+  flex-shrink: 0;
+}
+
+.fw-thread-picker-trigger {
+  margin-left: auto;
+  border-color: var(--border);
+  background: var(--surface-elevated);
+  color: var(--text);
+}
+
+.fw-thread-picker-trigger-open {
+  border-color: var(--sky);
+  background: var(--sky-bg);
+  color: #e0f2fe;
+}
+
+.fw-caret {
+  font-size: 10px;
+  opacity: 0.85;
+}
+
+.fw-thread-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  right: 0;
+  z-index: 30;
+  background: var(--surface);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  border-radius: 10px;
+  box-shadow: 0 18px 40px rgba(2, 6, 23, 0.72);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.fw-thread-popover-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.fw-thread-search-input {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  padding: 6px 10px;
+}
+
+.fw-thread-popover-notice {
+  margin: 0;
+  padding: 8px 10px;
+}
+
+.fw-thread-popover-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 320px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.fw-thread-popover-empty {
+  padding: 16px 10px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.fw-thread-item {
+  width: 100%;
+  text-align: left;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 9px 11px;
+  color: var(--text);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.fw-thread-item:hover {
+  border-color: rgba(56, 189, 248, 0.5);
+  background: #1b2840;
+}
+
+.fw-thread-item-active {
+  border-color: var(--sky);
+  background: rgba(56, 189, 248, 0.12);
+}
+
+.fw-thread-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.fw-thread-item-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fw-thread-item-preview {
+  font-size: 12px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fw-thread-item-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.fw-thread-popover-footer {
+  display: flex;
+  justify-content: center;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+
+/* --- Post-COMPLETED Continuity Banner --- */
+
+.fw-completed-continuity-banner {
+  background: var(--emerald-bg);
+  border: 1px solid rgba(16, 185, 129, 0.38);
+  border-radius: 8px;
+  padding: 9px 12px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: #d1fae5;
+}
+
+/* --- Proposal Card Additions --- */
+
+.fw-proposal-header-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.fw-proposal-attach-pill {
+  text-transform: none;
+  letter-spacing: 0.01em;
+}
+
+.fw-proposal-error-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+/* --- Multimodal Composer & Upload Chips --- */
+
+.fw-hidden-file-input {
+  display: none;
+}
+
+.fw-composer-dragover {
+  border: 2px dashed var(--sky);
+  background: rgba(56, 189, 248, 0.08);
+  padding: 10px;
+}
+
+.fw-drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  background: rgba(11, 17, 32, 0.88);
+  border: 2px dashed var(--sky);
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  text-align: center;
+  font-size: 13px;
+  font-weight: 600;
+  color: #e0f2fe;
+  pointer-events: none;
+}
+
+.fw-upload-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.fw-upload-chip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 8px;
+  min-width: 190px;
+  max-width: 280px;
+  flex: 0 1 auto;
+}
+
+.fw-upload-chip-ready {
+  border-color: rgba(16, 185, 129, 0.42);
+}
+
+.fw-upload-chip-uploading {
+  border-color: rgba(56, 189, 248, 0.45);
+}
+
+.fw-upload-chip-error {
+  border-color: rgba(239, 68, 68, 0.5);
+  background: rgba(239, 68, 68, 0.08);
+}
+
+.fw-upload-thumb {
+  width: 36px;
+  height: 36px;
+  border-radius: 6px;
+  object-fit: cover;
+  border: 1px solid var(--border);
+  flex-shrink: 0;
+  background: var(--bg);
+}
+
+.fw-upload-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 6px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 16px;
+  flex-shrink: 0;
+}
+
+.fw-upload-chip-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.fw-upload-chip-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.fw-upload-chip-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fw-upload-chip-size {
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.fw-upload-progress-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.fw-upload-progress-track {
+  flex: 1;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.fw-upload-progress-fill {
+  height: 100%;
+  background: var(--sky);
+  border-radius: 999px;
+  transition: width 0.12s linear;
+}
+
+.fw-upload-progress-pct {
+  font-size: 10.5px;
+  color: var(--sky);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.fw-upload-status-ok {
+  font-size: 11px;
+  color: var(--emerald);
+}
+
+.fw-upload-status-err {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: #fca5a5;
+}
+
+.fw-upload-retry-btn {
+  border: none;
+  background: transparent;
+  color: var(--sky);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0;
+  text-decoration: underline;
+}
+
+.fw-upload-remove-btn {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.fw-upload-remove-btn:hover {
+  background: rgba(148, 163, 184, 0.18);
+  color: var(--text);
+}
+
+.fw-composer-left-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.fw-attach-btn {
+  border-color: rgba(56, 189, 248, 0.4);
+  background: var(--sky-bg);
+  color: #e0f2fe;
+}
+
+.fw-attach-btn:hover:not(:disabled) {
+  background: rgba(56, 189, 248, 0.24);
+  border-color: var(--sky);
+}
+
+/* --- Playable Media Deliverables & Chat Bubble Attachments --- */
+
+.fw-bubble-attachments {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.fw-step-media-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 4px;
+}
+
+.fw-media-grid,
+.fw-media-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.fw-media-card {
+  background: var(--surface-elevated);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.fw-media-card-chat {
+  background: rgba(11, 17, 32, 0.7);
+}
+
+.fw-media-card-deliverable {
+  border-color: rgba(56, 189, 248, 0.32);
+}
+
+.fw-media-stage {
+  background: #060b16;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px;
+}
+
+.fw-media-kind-audio .fw-media-stage {
+  padding: 10px 12px;
+}
+
+.fw-media-video {
+  width: 100%;
+  max-height: 320px;
+  border-radius: 6px;
+  background: #000000;
+  display: block;
+}
+
+.fw-media-card-chat .fw-media-video {
+  max-height: 220px;
+}
+
+.fw-media-audio {
+  width: 100%;
+  display: block;
+}
+
+.fw-media-img-link {
+  display: block;
+  max-width: 100%;
+  line-height: 0;
+}
+
+.fw-media-img {
+  max-width: 100%;
+  max-height: 260px;
+  border-radius: 6px;
+  object-fit: contain;
+  display: block;
+}
+
+.fw-media-card-chat .fw-media-img {
+  max-height: 180px;
+}
+
+.fw-media-placeholder {
+  width: 100%;
+  min-height: 64px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 12px;
+  font-size: 12px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.fw-media-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+}
+
+.fw-media-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.fw-media-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.fw-media-kind-pill {
+  padding: 1px 6px;
+  font-size: 10px;
+  text-transform: none;
+  flex-shrink: 0;
+}
+
+.fw-media-filename {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fw-media-sub {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.fw-media-summary {
+  font-size: 12px;
+  color: #cbd5e1;
+  line-height: 1.5;
+  margin-top: 2px;
+}
+
+.fw-media-inline-error {
+  font-size: 11.5px;
+  color: #fca5a5;
+}
+
+.fw-media-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.fw-media-link-btn {
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* --- Right Pane Thread-Sync & Pinned Legacy Task --- */
+
+.fw-pinned-legacy-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.fw-task-card-thread-synced {
+  border-color: rgba(56, 189, 248, 0.55);
+}
+
+@media (max-width: 640px) {
+  .fw-thread-tabs {
+    gap: 4px;
+  }
+
+  .fw-thread-picker-trigger {
+    margin-left: 0;
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .fw-thread-tab-task {
+    max-width: 100%;
+  }
+
+  .fw-upload-chip {
+    max-width: 100%;
+    width: 100%;
+  }
 }

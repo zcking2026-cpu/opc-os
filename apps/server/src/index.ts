@@ -411,6 +411,12 @@ export function createProductionServerDepsFromEnv(
     env['OPC_BACKGROUND_POLL_MS'],
     DEFAULT_BACKGROUND_POLL_MS,
   );
+  const mediaSandboxImage = env['OPC_MEDIA_SANDBOX_IMAGE']?.trim() || 'opc-media-sandbox:local';
+  const rawMaxCompanyMediaBytes = env['OPC_MAX_COMPANY_MEDIA_BYTES']?.trim();
+  const maxCompanyMediaBytes =
+    rawMaxCompanyMediaBytes !== undefined && /^\d+$/.test(rawMaxCompanyMediaBytes)
+      ? BigInt(rawMaxCompanyMediaBytes)
+      : undefined;
 
   const pool = overrides.pool ?? createPgPool(databaseUrl);
   const drAnchorDir = resolveDefaultDrAnchorDir(env, overrides.cwd);
@@ -446,6 +452,10 @@ export function createProductionServerDepsFromEnv(
       enabled: backgroundEnabled,
       autoStart: overrides.autoStartWorkers ?? true,
       pollIntervalMs,
+      mediaSandboxImage,
+      ...(maxCompanyMediaBytes !== undefined && maxCompanyMediaBytes > 0n
+        ? { maxCompanyMediaBytes }
+        : {}),
     },
   };
 }
