@@ -244,6 +244,7 @@ async function seedHoldoutExperiment(
         armRunner: {
           executeArm: async () => ({
             outputBytes: `${params.keyPrefix}-base-${i}`,
+            evaluatedVerdict: verdict,
             directInferenceMicroUsd: microUsd(5_000n),
             durationMs: 250,
           }),
@@ -286,6 +287,7 @@ async function seedHoldoutExperiment(
           armRunner: {
             executeArm: async () => ({
               outputBytes: `${params.keyPrefix}-v${vIdx}-${i}`,
+              evaluatedVerdict: verdict,
               directInferenceMicroUsd: microUsd(2_000n),
               durationMs: 120,
             }),

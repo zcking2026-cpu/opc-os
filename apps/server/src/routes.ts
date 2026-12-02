@@ -3,6 +3,8 @@ import { readFile, realpath, stat } from 'node:fs/promises';
 import { extname, isAbsolute, relative, resolve } from 'node:path';
 import { TASK_STATUSES, type TaskStatus } from '@opc/domain';
 import type {
+  ExperimentArmRunnerPort,
+  ExperimentOutputEvaluatorPort,
   StagingCiVerificationPort,
   StagingPatchSandboxPort,
 } from '@opc/evolution';
@@ -108,6 +110,8 @@ export interface RegisterOpcRoutesOptions {
   readonly sandboxRunner?: SandboxRunnerPort;
   readonly codingRuntime?: SandboxedCodingRuntimeAdapter;
   readonly artifactStore?: LocalArtifactStore;
+  readonly experimentArmRunner?: ExperimentArmRunnerPort;
+  readonly experimentOutputEvaluator?: ExperimentOutputEvaluatorPort;
   readonly drDeps?: DisasterRecoveryRuntimeDeps;
   readonly stagingPatchRunner?: StagingPatchSandboxPort;
   readonly stagingCiVerifier?: StagingCiVerificationPort;
@@ -318,6 +322,8 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
     sandboxRunner,
     codingRuntime,
     artifactStore,
+    experimentArmRunner,
+    experimentOutputEvaluator,
     drDeps,
     stagingPatchRunner,
     stagingCiVerifier,
@@ -899,7 +905,8 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
         : {}),
       ...(body.reason !== undefined ? { reason: body.reason } : {}),
       idempotencyKey,
-    });
+    },
+    drDeps?.epochAnchor !== undefined ? { recoveryAuthority: drDeps.epochAnchor } : undefined);
 
     return await reply.code(200).send(
       serializeJsonSafe({
@@ -1097,6 +1104,8 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
     ...(sandboxRunner !== undefined ? { sandboxRunner } : {}),
     ...(codingRuntime !== undefined ? { codingRuntime } : {}),
     ...(artifactStore !== undefined ? { artifactStore } : {}),
+    ...(experimentArmRunner !== undefined ? { experimentArmRunner } : {}),
+    ...(experimentOutputEvaluator !== undefined ? { experimentOutputEvaluator } : {}),
   });
 
   // Phase 4 M4 Business Ops, Five-State Revenue, Proactive/Attention, Replay & DR endpoints

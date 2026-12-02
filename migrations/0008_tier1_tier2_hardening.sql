@@ -77,6 +77,12 @@ $$;
 ALTER TABLE opc.company_guard
   ADD COLUMN IF NOT EXISTS fenced_source_permanently boolean NOT NULL DEFAULT false;
 
+ALTER TABLE opc.company_guard
+  ADD COLUMN IF NOT EXISTS dr_handover_target_id text NULL;
+
+ALTER TABLE opc.company_guard
+  ADD COLUMN IF NOT EXISTS dr_handover_completed boolean NOT NULL DEFAULT false;
+
 ALTER TABLE opc.recovery_drill
   ADD COLUMN IF NOT EXISTS stop_epoch_at_drill bigint NOT NULL DEFAULT 0;
 
@@ -228,6 +234,7 @@ CREATE TABLE IF NOT EXISTS opc.experiment_arm_execution (
   namespace_key text NOT NULL CHECK (btrim(namespace_key, E' \t\r\n') <> ''),
   pinned_capability_version_id uuid NULL,
   output_sha256 text NOT NULL CHECK (output_sha256 ~ '^[0-9a-f]{64}$'),
+  evaluated_verdict text NOT NULL DEFAULT 'PASS' CHECK (evaluated_verdict IN ('PASS', 'FAIL', 'UNKNOWN')),
   direct_inference_micro_usd bigint NOT NULL DEFAULT 0 CHECK (direct_inference_micro_usd >= 0),
   embedding_micro_usd bigint NOT NULL DEFAULT 0 CHECK (embedding_micro_usd >= 0),
   tool_sandbox_micro_usd bigint NOT NULL DEFAULT 0 CHECK (tool_sandbox_micro_usd >= 0),
@@ -251,6 +258,27 @@ CREATE TABLE IF NOT EXISTS opc.experiment_arm_execution (
 
 CREATE INDEX IF NOT EXISTS idx_experiment_arm_execution_assignment
   ON opc.experiment_arm_execution (company_id, experiment_id, variant_id, assignment_id, recorded_at DESC);
+
+ALTER TABLE opc.experiment_arm_execution
+  ADD COLUMN IF NOT EXISTS evaluated_verdict text NOT NULL DEFAULT 'PASS';
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_constraint c
+    JOIN pg_class t ON t.oid = c.conrelid
+    JOIN pg_namespace n ON n.oid = t.relnamespace
+    WHERE n.nspname = 'opc'
+      AND t.relname = 'experiment_arm_execution'
+      AND c.conname = 'chk_experiment_arm_execution_evaluated_verdict'
+  ) THEN
+    ALTER TABLE opc.experiment_arm_execution
+      ADD CONSTRAINT chk_experiment_arm_execution_evaluated_verdict
+      CHECK (evaluated_verdict IN ('PASS', 'FAIL', 'UNKNOWN'));
+  END IF;
+END
+$$;
 
 DROP TRIGGER IF EXISTS trg_experiment_arm_execution_immutable ON opc.experiment_arm_execution;
 CREATE TRIGGER trg_experiment_arm_execution_immutable

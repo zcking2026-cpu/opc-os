@@ -22,6 +22,8 @@ export interface CompanyGuardRow {
   readonly requiresDrRearm: boolean;
   readonly drRequiredRecoveryEpoch: number | null;
   readonly fencedSourcePermanently: boolean;
+  readonly drHandoverTargetId: string | null;
+  readonly drHandoverCompleted: boolean;
   readonly eventSeq: bigint;
   readonly updatedAtIso: string;
   readonly nowMs: number;
@@ -67,6 +69,8 @@ interface RawGuardRow {
   readonly requires_dr_rearm: boolean;
   readonly dr_required_recovery_epoch: string | number | null;
   readonly fenced_source_permanently: boolean;
+  readonly dr_handover_target_id: string | null;
+  readonly dr_handover_completed: boolean;
   readonly event_seq: string | number;
   readonly updated_at: Date | string;
   readonly db_now: Date | string;
@@ -217,6 +221,8 @@ export async function lockCompanyGuard(
        requires_dr_rearm,
        dr_required_recovery_epoch,
        fenced_source_permanently,
+       dr_handover_target_id,
+       dr_handover_completed,
        event_seq,
        updated_at,
        clock_timestamp() AS db_now
@@ -248,6 +254,11 @@ export async function lockCompanyGuard(
           )
         : null,
     fencedSourcePermanently: row.fenced_source_permanently === true,
+    drHandoverTargetId:
+      typeof row.dr_handover_target_id === 'string' && row.dr_handover_target_id.trim().length > 0
+        ? row.dr_handover_target_id.trim()
+        : null,
+    drHandoverCompleted: row.dr_handover_completed === true,
     eventSeq: parseBigIntColumn(row.event_seq, 'company_guard.event_seq'),
     updatedAtIso: updatedAt.iso,
     nowMs: dbNow.ms,

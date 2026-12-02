@@ -47,6 +47,8 @@ import {
   verifyChangeCandidate,
   verifyMemory,
   type CapabilityScopeCeiling,
+  type ExperimentArmRunnerPort,
+  type ExperimentOutputEvaluatorPort,
 } from '@opc/evolution';
 import {
   DeterministicEmbeddingProvider,
@@ -95,6 +97,8 @@ export interface RegisterEvolutionRoutesOptions {
   readonly sandboxRunner?: SandboxRunnerPort;
   readonly codingRuntime?: SandboxedCodingRuntimeAdapter;
   readonly artifactStore?: LocalArtifactStore;
+  readonly experimentArmRunner?: ExperimentArmRunnerPort;
+  readonly experimentOutputEvaluator?: ExperimentOutputEvaluatorPort;
 }
 
 const FORBIDDEN_MAP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -565,12 +569,6 @@ const EXECUTE_ASSIGNMENT_BODY_SCHEMA = z
   .object({
     samplePayload: z.record(z.unknown()).optional(),
     timeoutMs: z.number().int().positive().max(300_000).optional(),
-    directInferenceMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
-    embeddingMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
-    toolSandboxMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
-    retryFailureMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
-    verificationMicroUsd: MICRO_USD_INPUT_SCHEMA.optional(),
-    durationMs: z.number().int().nonnegative().optional(),
     idempotencyKey: z.string().trim().min(1).optional(),
   })
   .strict();
@@ -626,7 +624,16 @@ export function registerEvolutionRoutes(
   app: FastifyInstance,
   options: RegisterEvolutionRoutesOptions,
 ): void {
-  const { pool, bus, mcpGateway, sandboxRunner, codingRuntime, artifactStore } = options;
+  const {
+    pool,
+    bus,
+    mcpGateway,
+    sandboxRunner,
+    codingRuntime,
+    artifactStore,
+    experimentArmRunner,
+    experimentOutputEvaluator,
+  } = options;
   const embeddingProvider = options.embeddingProvider ?? new DeterministicEmbeddingProvider();
 
   // --- Memory & Bi-Temporal Hybrid RAG ---
@@ -1472,6 +1479,10 @@ export function registerEvolutionRoutes(
     const execResult = await executeExperimentAssignment(
       bus,
       {
+        ...(experimentArmRunner !== undefined ? { armRunner: experimentArmRunner } : {}),
+        ...(experimentOutputEvaluator !== undefined
+          ? { outputEvaluator: experimentOutputEvaluator }
+          : {}),
         ...(sandboxRunner !== undefined ? { sandboxRunner } : {}),
         ...(artifactStore !== undefined ? { artifactStore } : {}),
       },
@@ -1483,22 +1494,6 @@ export function registerEvolutionRoutes(
         assignmentId: params.assignmentId,
         ...(body.samplePayload !== undefined ? { samplePayload: body.samplePayload } : {}),
         ...(body.timeoutMs !== undefined ? { timeoutMs: body.timeoutMs } : {}),
-        ...(body.directInferenceMicroUsd !== undefined
-          ? { directInferenceMicroUsd: body.directInferenceMicroUsd }
-          : {}),
-        ...(body.embeddingMicroUsd !== undefined
-          ? { embeddingMicroUsd: body.embeddingMicroUsd }
-          : {}),
-        ...(body.toolSandboxMicroUsd !== undefined
-          ? { toolSandboxMicroUsd: body.toolSandboxMicroUsd }
-          : {}),
-        ...(body.retryFailureMicroUsd !== undefined
-          ? { retryFailureMicroUsd: body.retryFailureMicroUsd }
-          : {}),
-        ...(body.verificationMicroUsd !== undefined
-          ? { verificationMicroUsd: body.verificationMicroUsd }
-          : {}),
-        ...(body.durationMs !== undefined ? { durationMs: body.durationMs } : {}),
       },
     );
 

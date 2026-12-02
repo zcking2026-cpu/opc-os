@@ -36,7 +36,6 @@ import {
 import {
   CommandBus,
   bootstrapCompany,
-  createPgPool,
   createPrincipal,
   createTask,
   openEnvelope,
@@ -52,6 +51,7 @@ import {
   createVerifiedBackupSnapshot,
   executeDisasterRecoveryDrill,
   recordCommercialFact,
+  restoreFromBackupBundle,
   runOfflineReplayDebug,
 } from '../../packages/operations/src/index.js';
 import {
@@ -487,9 +487,84 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
           'CONFLICT_CAS',
         );
 
-        // 5. Execute REAL persistent independent PG16 + empty artifact store failover restore!
+        // 5a. B2 F-008 Crash-after-target-restore test: Target A commits its local restore, then
+        //     process crashes BEFORE Step 4 source finalization & Step 5 external authority handover!
         const liveApprovalSha =
           sameTargetDrill.result.feedReconciliation.approval_idempotency.liveSha256;
+        const abortedTargetA = await createEphemeralPgRestoreTarget({
+          sourcePool: pool,
+          migrationsDir: REPO_MIGRATIONS_DIR,
+          label: 'b2_aborted_a',
+        });
+        if (abortedTargetA.cleanup !== undefined) {
+          cleanupFns.push(abortedTargetA.cleanup);
+        }
+
+        await expect(
+          executeDisasterRecoveryDrill(
+            bus,
+            sourceStore,
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: seeded.founderPrincipalId,
+              idempotencyKey: 'b2-drill-crash-after-target-a',
+              backupSnapshotId: backup.result.snapshotId,
+              externalAnchorEpoch: epochAfterCrash,
+              reconciliationInventoryRef: 'dr:inv-aborted-a',
+              approvalRef: 'appr:aborted-a',
+              reconciledFeedCuts: {
+                approval_idempotency: {
+                  reconciled: true,
+                  sha256: liveApprovalSha,
+                  note: 'Reconciled pre-crash',
+                },
+              },
+            },
+            {
+              epochAnchor,
+              restoreTarget: abortedTargetA,
+              permanentFailover: true,
+              onPhaseComplete: (phase) => {
+                if (phase === 'target_restored') {
+                  throw new Error('SIMULATED_CRASH_AFTER_TARGET_A_COMMIT');
+                }
+              },
+            },
+          ),
+        ).rejects.toThrow(/SIMULATED_CRASH_AFTER_TARGET_A_COMMIT/);
+
+        // Target A MUST remain INELIGIBLE to rearm even though it locally restored and committed!
+        const abortedTargetABus = new CommandBus(abortedTargetA.pool);
+        const abortedTargetAGuard = await abortedTargetA.pool.query<{
+          readonly stop_epoch: string;
+          readonly recovery_epoch: string;
+          readonly dr_handover_completed: boolean;
+        }>(
+          'SELECT stop_epoch, recovery_epoch, dr_handover_completed FROM opc.company_guard WHERE company_id = $1',
+          [seeded.companyId],
+        );
+        expect(abortedTargetAGuard.rows[0]?.dr_handover_completed).toBe(false);
+        const abortedAStopEpoch = Number(abortedTargetAGuard.rows[0]!.stop_epoch);
+        const abortedARecEpoch = Number(abortedTargetAGuard.rows[0]!.recovery_epoch);
+        await expectOpcErrorCode(
+          rearmCompany(
+            abortedTargetABus,
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: seeded.founderPrincipalId,
+              idempotencyKey: 'b2-aborted-a-rearm-blocked',
+              expectedStopEpoch: abortedAStopEpoch,
+              expectedRecoveryEpoch: abortedARecEpoch,
+              reconciliationInventoryRef: 'dr:inv-aborted-a',
+              approvalRef: 'appr:aborted-a-rearm',
+            },
+            { recoveryAuthority: epochAnchor },
+          ),
+          'CONFLICT_CAS',
+        );
+
+        // 5b. Execute REAL persistent independent PG16 + empty artifact store failover restore into Target B!
+        const epochAfterAbortA = await epochAnchor.readAnchorEpoch(seeded.companyId);
         const persistentTarget = await createEphemeralPgRestoreTarget({
           sourcePool: pool,
           migrationsDir: REPO_MIGRATIONS_DIR,
@@ -507,7 +582,7 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
             actorPrincipalId: seeded.founderPrincipalId,
             idempotencyKey: 'b2-drill-real-failover',
             backupSnapshotId: backup.result.snapshotId,
-            externalAnchorEpoch: epochAfterCrash,
+            externalAnchorEpoch: epochAfterAbortA,
             reconciliationInventoryRef: 'dr:inv-real-failover-2026',
             approvalRef: 'appr:dr-failover-exec',
             reconciledFeedCuts: {
@@ -531,10 +606,114 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
         expect(failoverDrill.result.restoredTargetDigest).toMatch(/^[0-9a-f]{64}$/);
         expect(failoverDrill.result.replayedPostBackupRevocationCount).toBe(1);
         expect(failoverDrill.result.sourceFencedPermanently).toBe(true);
-        expect(failoverDrill.result.newRecoveryEpoch).toBe(epochAfterCrash + 1);
-        expect(await epochAnchor.readAnchorEpoch(seeded.companyId)).toBe(
-          failoverDrill.result.newRecoveryEpoch,
+        expect(failoverDrill.result.newRecoveryEpoch).toBe(epochAfterAbortA + 1);
+        const authorityAfterB = await epochAnchor.readAuthorityState(seeded.companyId);
+        expect(authorityAfterB.recoveryEpoch).toBe(failoverDrill.result.newRecoveryEpoch);
+        expect(authorityAfterB.activeOwnerTargetId).toBe(persistentTarget.targetId);
+        expect(authorityAfterB.activeOwnerEpoch).toBe(failoverDrill.result.newRecoveryEpoch);
+
+        // Even if someone manually forces dr_handover_completed = true on stale Target A, external
+        // recovery authority owns Target B so Target A STILL CANNOT rearm (FORBIDDEN)!
+        await abortedTargetA.pool.query(
+          'UPDATE opc.company_guard SET dr_handover_completed = true WHERE company_id = $1',
+          [seeded.companyId],
         );
+        await expectOpcErrorCode(
+          rearmCompany(
+            abortedTargetABus,
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: seeded.founderPrincipalId,
+              idempotencyKey: 'b2-aborted-a-rearm-superseded',
+              expectedStopEpoch: abortedAStopEpoch,
+              expectedRecoveryEpoch: abortedARecEpoch,
+              reconciliationInventoryRef: 'dr:inv-aborted-a',
+              approvalRef: 'appr:aborted-a-superseded',
+            },
+            { recoveryAuthority: epochAnchor },
+          ),
+          'FORBIDDEN',
+        );
+
+        // 5c. B2 F-002 Standalone source-less recovery from backup bundle ONLY (ZERO source DB connection)!
+        //     Create a separate backup bundle copy, restore into a brand-new persistent target without
+        //     touching the source pool, replay an externally archived post-backup revocation, and rearm!
+        const standaloneTarget = await createEphemeralPgRestoreTarget({
+          sourcePool: pool,
+          migrationsDir: REPO_MIGRATIONS_DIR,
+          label: 'b2_sourceless',
+        });
+        if (standaloneTarget.cleanup !== undefined) {
+          cleanupFns.push(standaloneTarget.cleanup);
+        }
+        const standaloneAnchor = new FileExternalEpochAnchor(join(tempBase, 'standalone-anchor'));
+        const agentAnchor = new FileExternalEpochAnchor(join(tempBase, 'agent-attempt-anchor'));
+        // Principals lacking company.stop/company.rearm grants MUST be rejected with FORBIDDEN on source-less restore, leaving target DB rolled back cleanly.
+        await expectOpcErrorCode(
+          restoreFromBackupBundle({
+            backupArtifactStore: sourceStore,
+            manifestStorageRef: backup.result.manifestStorageRef,
+            expectedManifestSha256: backup.result.manifestSha256,
+            companyId: seeded.companyId,
+            actorPrincipalId: reviewer.result.principalId,
+            externalAnchorEpoch: 10,
+            reconciliationInventoryRef: 'dr:inv-unauthorized-forbidden',
+            approvalRef: 'appr:unauthorized-forbidden',
+            epochAnchor: agentAnchor,
+            restoreTarget: standaloneTarget,
+            migrationsDir: REPO_MIGRATIONS_DIR,
+          }),
+          'FORBIDDEN',
+        );
+        const standaloneRes = await restoreFromBackupBundle({
+          backupArtifactStore: sourceStore,
+          manifestStorageRef: backup.result.manifestStorageRef,
+          expectedManifestSha256: backup.result.manifestSha256,
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          externalAnchorEpoch: 10,
+          reconciliationInventoryRef: 'dr:inv-sourceless-2026',
+          approvalRef: 'appr:sourceless-restore',
+          postBackupRevocations: [
+            {
+              revocationId: randomUUID(),
+              targetRef: `memory:${memProposed.result.memory.memoryId}`,
+              memoryId: memProposed.result.memory.memoryId,
+              sourceRef: 'doc:post-backup-revoked-secret',
+              revokedByPrincipalId: seeded.founderPrincipalId,
+              reason: 'Archived revocation replayed after total source site loss',
+              impactedRefs: [`memory:${memProposed.result.memory.memoryId}`],
+            },
+          ],
+          epochAnchor: standaloneAnchor,
+          restoreTarget: standaloneTarget,
+          migrationsDir: REPO_MIGRATIONS_DIR,
+        });
+        expect(standaloneRes.verdict).toBe('REARM_CANDIDATE');
+        expect(standaloneRes.restoreVerified).toBe(true);
+        expect(standaloneRes.replayedPostBackupRevocationCount).toBe(1);
+        expect(standaloneRes.newRecoveryEpoch).toBe(11);
+        const standaloneBus = new CommandBus(standaloneTarget.pool);
+        const standaloneRag = await queryHybridRag(standaloneBus, embedder, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          queryText: 'topsecret999 dr post backup revocation verification payload',
+        });
+        expect(standaloneRag.result.hits).toHaveLength(0);
+        const standaloneRearm = await rearmCompany(
+          standaloneBus,
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: seeded.founderPrincipalId,
+            idempotencyKey: 'b2-sourceless-rearm-ok',
+            expectedStopEpoch: standaloneRes.stopEpochAfterDrill,
+            expectedRecoveryEpoch: standaloneRes.newRecoveryEpoch,
+            reconciliationInventoryRef: 'dr:inv-sourceless-2026',
+            approvalRef: 'appr:sourceless-rearm',
+          },
+          { recoveryAuthority: standaloneAnchor },
+        );
+        expect(standaloneRearm.result.stopped).toBe(false);
 
         // 6. Verify independent artifact store has the restored blob EVEN AFTER deleting source artifact dir!
         await rm(sourceArtDir, { recursive: true, force: true });
@@ -555,52 +734,81 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
 
         // 8. Old source site is PERMANENTLY FENCED and can NEVER be rearmed (prevents split-brain)!
         await expectOpcErrorCode(
-          rearmCompany(bus, {
-            companyId: seeded.companyId,
-            actorPrincipalId: seeded.founderPrincipalId,
-            idempotencyKey: 'b2-old-source-rearm-blocked',
-            expectedStopEpoch: failoverDrill.result.stopEpochAfterDrill,
-            expectedRecoveryEpoch: failoverDrill.result.newRecoveryEpoch,
-            reconciliationInventoryRef: 'dr:inv-real-failover-2026',
-            approvalRef: 'appr:split-brain-attempt',
-          }),
+          rearmCompany(
+            bus,
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: seeded.founderPrincipalId,
+              idempotencyKey: 'b2-old-source-rearm-blocked',
+              expectedStopEpoch: failoverDrill.result.stopEpochAfterDrill,
+              expectedRecoveryEpoch: failoverDrill.result.newRecoveryEpoch,
+              reconciliationInventoryRef: 'dr:inv-real-failover-2026',
+              approvalRef: 'appr:split-brain-attempt',
+            },
+            { recoveryAuthority: epochAnchor },
+          ),
           'FORBIDDEN',
         );
 
-        // 9. Restored target site enforces B2 F-001 DR rearm proof, then resumes normal operations + ordinary stop/rearm!
+        // 9. Restored target site enforces B2 F-001 DR rearm proof & external authority ownership!
+        //    Missing recoveryAuthority on a persistent failover target MUST fail closed!
         await expectOpcErrorCode(
           rearmCompany(targetBus, {
             companyId: seeded.companyId,
             actorPrincipalId: seeded.founderPrincipalId,
-            idempotencyKey: 'b2-target-rearm-missing-inv',
+            idempotencyKey: 'b2-target-rearm-missing-authority',
             expectedStopEpoch: failoverDrill.result.stopEpochAfterDrill,
             expectedRecoveryEpoch: failoverDrill.result.newRecoveryEpoch,
-            approvalRef: 'appr:missing-inv',
+            reconciliationInventoryRef: 'dr:inv-real-failover-2026',
+            approvalRef: 'appr:missing-authority',
           }),
           'CONFLICT_CAS',
         );
         await expectOpcErrorCode(
-          rearmCompany(targetBus, {
-            companyId: seeded.companyId,
-            actorPrincipalId: seeded.founderPrincipalId,
-            idempotencyKey: 'b2-target-rearm-fake-inv',
-            expectedStopEpoch: failoverDrill.result.stopEpochAfterDrill,
-            expectedRecoveryEpoch: failoverDrill.result.newRecoveryEpoch,
-            reconciliationInventoryRef: 'dr:inv-forged',
-            approvalRef: 'appr:fake-inv',
-          }),
+          rearmCompany(
+            targetBus,
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: seeded.founderPrincipalId,
+              idempotencyKey: 'b2-target-rearm-missing-inv',
+              expectedStopEpoch: failoverDrill.result.stopEpochAfterDrill,
+              expectedRecoveryEpoch: failoverDrill.result.newRecoveryEpoch,
+              approvalRef: 'appr:missing-inv',
+            },
+            { recoveryAuthority: epochAnchor },
+          ),
+          'CONFLICT_CAS',
+        );
+        await expectOpcErrorCode(
+          rearmCompany(
+            targetBus,
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: seeded.founderPrincipalId,
+              idempotencyKey: 'b2-target-rearm-fake-inv',
+              expectedStopEpoch: failoverDrill.result.stopEpochAfterDrill,
+              expectedRecoveryEpoch: failoverDrill.result.newRecoveryEpoch,
+              reconciliationInventoryRef: 'dr:inv-forged',
+              approvalRef: 'appr:fake-inv',
+            },
+            { recoveryAuthority: epochAnchor },
+          ),
           'CONFLICT_CAS',
         );
 
-        const targetRearmed = await rearmCompany(targetBus, {
-          companyId: seeded.companyId,
-          actorPrincipalId: seeded.founderPrincipalId,
-          idempotencyKey: 'b2-target-rearm-ok',
-          expectedStopEpoch: failoverDrill.result.stopEpochAfterDrill,
-          expectedRecoveryEpoch: failoverDrill.result.newRecoveryEpoch,
-          reconciliationInventoryRef: 'dr:inv-real-failover-2026',
-          approvalRef: 'appr:target-rearm',
-        });
+        const targetRearmed = await rearmCompany(
+          targetBus,
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: seeded.founderPrincipalId,
+            idempotencyKey: 'b2-target-rearm-ok',
+            expectedStopEpoch: failoverDrill.result.stopEpochAfterDrill,
+            expectedRecoveryEpoch: failoverDrill.result.newRecoveryEpoch,
+            reconciliationInventoryRef: 'dr:inv-real-failover-2026',
+            approvalRef: 'appr:target-rearm',
+          },
+          { recoveryAuthority: epochAnchor },
+        );
         expect(targetRearmed.result.stopped).toBe(false);
         expect(targetRearmed.result.recoveryEpoch).toBe(failoverDrill.result.newRecoveryEpoch + 1);
 
@@ -964,7 +1172,39 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
         verdict: 'PASS',
       });
 
-      const app = createOpcServer({ pool, bus });
+      // First verify an unconfigured server (NO armRunner & NO sandbox script) FAILS CLOSED with 0 receipts!
+      const unconfiguredApp = createOpcServer({ pool, bus });
+      const app = createOpcServer({
+        pool,
+        bus,
+        experimentArmRunner: {
+          executeArm: async (req) => {
+            if (req.armCode === 'ARM_A') {
+              return {
+                outputBytes: `trusted-run:ARM_A:${req.sampleKey}`,
+                directInferenceMicroUsd: microUsd(50_000n),
+                durationMs: 900,
+              };
+            }
+            if (req.armCode === 'ARM_FAIL') {
+              return {
+                outputBytes: 'wrong-regression-output',
+                toolSandboxMicroUsd: microUsd(500n),
+                durationMs: 20,
+              };
+            }
+            return {
+              outputBytes: `trusted-run:ARM_C:${req.sampleKey}`,
+              toolSandboxMicroUsd: microUsd(2_000n),
+              durationMs: 40,
+            };
+          },
+        },
+        experimentOutputEvaluator: {
+          evaluateOutput: ({ outputBytes }) =>
+            String(outputBytes) === 'wrong-regression-output' ? 'FAIL' : 'PASS',
+        },
+      });
       const founderHeaders = { authorization: `Bearer ${seeded.founderToken!}` };
       const runnerHeaders = { authorization: `Bearer ${runner.result.apiToken!}` };
 
@@ -1009,8 +1249,20 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
             idempotencyKey: 'b2-exp-var-c',
           },
         });
+        const varFailRes = await app.inject({
+          method: 'POST',
+          url: `/api/experiments/${expId}/variants`,
+          headers: founderHeaders,
+          payload: {
+            armCode: 'ARM_FAIL',
+            role: 'VARIANT',
+            namespaceKey: 'ns:prov:fail',
+            idempotencyKey: 'b2-exp-var-fail',
+          },
+        });
         const varAId = (varARes.json() as { variantId: string }).variantId;
         const varCId = (varCRes.json() as { variantId: string }).variantId;
+        const varFailId = (varFailRes.json() as { variantId: string }).variantId;
 
         const assignRes = await app.inject({
           method: 'POST',
@@ -1023,6 +1275,35 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
         ).assignments;
         const assignA = assignments.find((a) => a.variantId === varAId)!;
         const assignC = assignments.find((a) => a.variantId === varCId)!;
+        const assignFail = assignments.find((a) => a.variantId === varFailId)!;
+
+        // 0a. Unconfigured server (no armRunner & no runnable sandbox) MUST refuse to mint any receipt!
+        const noRunnerRes = await unconfiguredApp.inject({
+          method: 'POST',
+          url: `/api/experiments/${expId}/assignments/${assignA.assignmentId}/execute`,
+          headers: runnerHeaders,
+          payload: { idempotencyKey: 'b2-exec-no-runner' },
+        });
+        expect(noRunnerRes.statusCode).toBe(400);
+        expect(noRunnerRes.json()).toMatchObject({ error: { code: 'VALIDATION_ERROR' } });
+        const receiptCntRes = await pool.query<{ readonly cnt: string }>(
+          'SELECT COUNT(*)::text AS cnt FROM opc.experiment_arm_execution WHERE company_id = $1',
+          [seeded.companyId],
+        );
+        expect(Number(receiptCntRes.rows[0]!.cnt)).toBe(0);
+
+        // 0b. Caller-supplied cost/duration overrides on /execute MUST be rejected with 400 VALIDATION_ERROR!
+        const spoofCostExecRes = await app.inject({
+          method: 'POST',
+          url: `/api/experiments/${expId}/assignments/${assignA.assignmentId}/execute`,
+          headers: runnerHeaders,
+          payload: {
+            directInferenceMicroUsd: '1',
+            durationMs: 1,
+            idempotencyKey: 'b2-exec-spoof-cost',
+          },
+        });
+        expect(spoofCostExecRes.statusCode).toBe(400);
 
         // 1. Missing executionId over HTTP -> 400 VALIDATION_ERROR
         const missingExecRes = await app.inject({
@@ -1039,14 +1320,12 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
         });
         expect(missingExecRes.statusCode).toBe(400);
 
-        // 2. Execute ARM_A via HTTP /execute
+        // 2. Execute ARM_A via wired HTTP /execute (trusted runtime measures cost=50000, duration=900, verdict=PASS)
         const execARes = await app.inject({
           method: 'POST',
           url: `/api/experiments/${expId}/assignments/${assignA.assignmentId}/execute`,
           headers: runnerHeaders,
           payload: {
-            directInferenceMicroUsd: '50000',
-            durationMs: 900,
             idempotencyKey: 'b2-exec-a-1',
           },
         });
@@ -1054,10 +1333,59 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
         const execA = execARes.json() as {
           executionId: string;
           outputSha256: string;
+          evaluatedVerdict: string;
+          directInferenceMicroUsd: string;
+          durationMs: number;
           executionDigest: string;
         };
         expect(execA.outputSha256).toMatch(/^[0-9a-f]{64}$/);
+        expect(execA.evaluatedVerdict).toBe('PASS');
+        expect(execA.directInferenceMicroUsd).toBe('50000');
+        expect(execA.durationMs).toBe(900);
         expect(execA.executionDigest).toMatch(/^[0-9a-f]{64}$/);
+
+        // 2b. Execute ARM_FAIL -> evaluator returns FAIL; attempting to submit PASS MUST be rejected (403 FORBIDDEN)!
+        const execFailRes = await app.inject({
+          method: 'POST',
+          url: `/api/experiments/${expId}/assignments/${assignFail.assignmentId}/execute`,
+          headers: runnerHeaders,
+          payload: { idempotencyKey: 'b2-exec-fail-1' },
+        });
+        expect(execFailRes.statusCode).toBe(201);
+        const execFail = execFailRes.json() as { executionId: string; evaluatedVerdict: string };
+        expect(execFail.evaluatedVerdict).toBe('FAIL');
+
+        const forgedPassOnFailRes = await app.inject({
+          method: 'POST',
+          url: `/api/experiments/${expId}/outcomes`,
+          headers: runnerHeaders,
+          payload: {
+            variantId: varFailId,
+            assignmentId: assignFail.assignmentId,
+            executionId: execFail.executionId,
+            namespaceKey: 'ns:prov:fail',
+            verdict: 'PASS',
+            idempotencyKey: 'b2-out-forged-pass-on-fail',
+          },
+        });
+        expect(forgedPassOnFailRes.statusCode).toBe(403);
+        expect(forgedPassOnFailRes.json()).toMatchObject({ error: { code: 'FORBIDDEN' } });
+
+        // Recording truthful FAIL verdict succeeds!
+        const truthfulFailRes = await app.inject({
+          method: 'POST',
+          url: `/api/experiments/${expId}/outcomes`,
+          headers: runnerHeaders,
+          payload: {
+            variantId: varFailId,
+            assignmentId: assignFail.assignmentId,
+            executionId: execFail.executionId,
+            namespaceKey: 'ns:prov:fail',
+            verdict: 'FAIL',
+            idempotencyKey: 'b2-out-truthful-fail',
+          },
+        });
+        expect(truthfulFailRes.statusCode).toBe(201);
 
         // 3. Cross-arm replay: using ARM_A's executionId for ARM_C's outcome -> 403 FORBIDDEN + DENY audit!
         const deniesBeforeCrossArm = await countDeniedAudits(
@@ -1125,8 +1453,6 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
           url: `/api/experiments/${expId}/assignments/${assignC.assignmentId}/execute`,
           headers: runnerHeaders,
           payload: {
-            toolSandboxMicroUsd: '2000',
-            durationMs: 40,
             idempotencyKey: 'b2-exec-c-1',
           },
         });
@@ -1186,7 +1512,10 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
         expect(reportRes.statusCode).toBe(200);
         expect(reportRes.json()).toMatchObject({
           unverifiedLegacyCount: 0,
-          comparisons: [expect.objectContaining({ armCode: 'ARM_C', promoteEligible: true })],
+          comparisons: expect.arrayContaining([
+            expect.objectContaining({ armCode: 'ARM_C', promoteEligible: true }),
+            expect.objectContaining({ armCode: 'ARM_FAIL', promoteEligible: false }),
+          ]),
         });
 
         // 7. Legacy pre-0008 experiment_outcome row (execution_id IS NULL) MUST be flagged and blocked from promotion!
@@ -1231,15 +1560,22 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
         // Baseline has valid provenance; Variant C has a legacy execution_id IS NULL row!
         const legExecA = await executeExperimentAssignment(
           bus,
-          undefined,
+          {
+            armRunner: {
+              executeArm: async () => ({
+                outputBytes: 'leg-arm-a-out',
+                evaluatedVerdict: 'PASS',
+                directInferenceMicroUsd: microUsd(50_000n),
+                durationMs: 500,
+              }),
+            },
+          },
           {
             companyId: seeded.companyId,
             actorPrincipalId: runner.result.principalId,
             idempotencyKey: 'b2-leg-exec-a',
             experimentId: legExp.result.experimentId,
             assignmentId: legAssignA.assignmentId,
-            directInferenceMicroUsd: microUsd(50_000n),
-            durationMs: 500,
           },
         );
         await recordExperimentOutcome(bus, {
@@ -1285,6 +1621,7 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
         expect(legReport.result.unverifiedLegacyCount).toBe(1);
         expect(legReport.result.comparisons[0]!.promoteEligible).toBe(false);
       } finally {
+        await unconfiguredApp.close();
         await app.close();
       }
     });

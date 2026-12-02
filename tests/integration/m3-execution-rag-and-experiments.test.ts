@@ -1364,6 +1364,7 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
         readonly key: string;
         readonly expId: typeof exp.result.experimentId;
         readonly assignmentId: string;
+        readonly evaluatedVerdict?: 'PASS' | 'FAIL' | 'UNKNOWN';
         readonly directInferenceMicroUsd?: ReturnType<typeof microUsd>;
         readonly embeddingMicroUsd?: ReturnType<typeof microUsd>;
         readonly toolSandboxMicroUsd?: ReturnType<typeof microUsd>;
@@ -1376,6 +1377,9 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
             armRunner: {
               executeArm: async () => ({
                 outputBytes: `abc:${params.key}`,
+                ...(params.evaluatedVerdict !== undefined
+                  ? { evaluatedVerdict: params.evaluatedVerdict }
+                  : {}),
                 ...(params.directInferenceMicroUsd !== undefined
                   ? { directInferenceMicroUsd: params.directInferenceMicroUsd }
                   : {}),
@@ -1519,19 +1523,17 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
 
       // Arm C-Regressed: ultra cheap but sample 5 is UNKNOWN (and test outcome revision append on sample 0)
       const regressedAssignments = byArmCode.get('C_REGRESSED') ?? [];
-      let regExec0Id = '';
       for (const [idx, a] of regressedAssignments.entries()) {
+        const expectedVerdict = idx === 5 ? 'UNKNOWN' : idx === 0 ? 'FAIL' : 'PASS';
         const execReg = await runArmExec({
           key: `abc-reg-${idx}`,
           expId: exp.result.experimentId,
           assignmentId: a.assignmentId,
+          evaluatedVerdict: expectedVerdict,
           toolSandboxMicroUsd: microUsd(500n),
           verificationMicroUsd: microUsd(500n),
           durationMs: 30,
         });
-        if (idx === 0) {
-          regExec0Id = execReg.result.executionId;
-        }
         await recordExperimentOutcome(bus, {
           companyId: seeded.companyId,
           actorPrincipalId: runnerAgent.result.principalId,
@@ -1541,14 +1543,23 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
           assignmentId: a.assignmentId,
           executionId: execReg.result.executionId,
           namespaceKey: 'ns:abc:arm-c-regressed',
-          verdict: idx === 5 ? 'UNKNOWN' : idx === 0 ? 'FAIL' : 'PASS',
+          verdict: expectedVerdict,
           toolSandboxMicroUsd: microUsd(500n),
           verificationMicroUsd: microUsd(500n),
           durationMs: 30,
           humanMinutes: 1,
         });
       }
-      // Append revision 2 for sample 0 (switching FAIL -> PASS) while sample 5 stays UNKNOWN
+      // Re-execute sample 0 with PASS and append revision 2 (switching FAIL -> PASS) while sample 5 stays UNKNOWN
+      const regExec0Rev2 = await runArmExec({
+        key: 'abc-reg-0-rev2',
+        expId: exp.result.experimentId,
+        assignmentId: regressedAssignments[0]!.assignmentId,
+        evaluatedVerdict: 'PASS',
+        toolSandboxMicroUsd: microUsd(500n),
+        verificationMicroUsd: microUsd(500n),
+        durationMs: 30,
+      });
       await recordExperimentOutcome(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: runnerAgent.result.principalId,
@@ -1556,7 +1567,7 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
         experimentId: exp.result.experimentId,
         variantId: armRegressed.result.variantId,
         assignmentId: regressedAssignments[0]!.assignmentId,
-        executionId: regExec0Id,
+        executionId: regExec0Rev2.result.executionId,
         namespaceKey: 'ns:abc:arm-c-regressed',
         verdict: 'PASS',
         toolSandboxMicroUsd: microUsd(500n),

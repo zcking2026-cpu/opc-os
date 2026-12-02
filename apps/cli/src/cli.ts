@@ -122,6 +122,7 @@ import {
   CommandBus,
   EXECUTION_TIERS,
   bootstrapCompany,
+  createPgPool,
   createTask,
   getQuotaOverview,
   rearmCompany,
@@ -164,6 +165,7 @@ import {
   registerContinuityPlan,
   registerOperationWindow,
   registerTechDebtItem,
+  restoreFromBackupBundle,
   restorePriorAssetVersion,
   runOfflineReplayDebug,
   scanProactiveUtcSlot,
@@ -3298,6 +3300,7 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
           'expected-recovery-epoch',
           'approval-ref',
           'reconciliation-inventory-ref',
+          'anchor-dir',
           'reason',
           'idempotency-key',
         ]),
@@ -3307,6 +3310,7 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
       const expectedRecoveryEpoch = optionalNonNegativeIntFlag(flags, 'expected-recovery-epoch');
       const approvalRef = requireStringFlag(flags, 'approval-ref');
       const reconciliationInventoryRef = optionalStringFlag(flags, 'reconciliation-inventory-ref');
+      const anchorDir = optionalStringFlag(flags, 'anchor-dir');
       const reason = optionalStringFlag(flags, 'reason');
       const idempotencyKey = optionalStringFlag(flags, 'idempotency-key') ?? randomUUID();
 
@@ -3323,16 +3327,22 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
         });
       } else {
         const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
-        const execResult = await rearmCompany(bus, {
-          companyId: auth.companyId,
-          actorPrincipalId: auth.principalId,
-          expectedStopEpoch,
-          ...(expectedRecoveryEpoch !== undefined ? { expectedRecoveryEpoch } : {}),
-          approvalRef,
-          ...(reconciliationInventoryRef !== undefined ? { reconciliationInventoryRef } : {}),
-          ...(reason !== undefined ? { reason } : {}),
-          idempotencyKey,
-        });
+        const execResult = await rearmCompany(
+          bus,
+          {
+            companyId: auth.companyId,
+            actorPrincipalId: auth.principalId,
+            expectedStopEpoch,
+            ...(expectedRecoveryEpoch !== undefined ? { expectedRecoveryEpoch } : {}),
+            approvalRef,
+            ...(reconciliationInventoryRef !== undefined ? { reconciliationInventoryRef } : {}),
+            ...(reason !== undefined ? { reason } : {}),
+            idempotencyKey,
+          },
+          anchorDir !== undefined
+            ? { recoveryAuthority: new FileExternalEpochAnchor(anchorDir) }
+            : undefined,
+        );
         data = execResult.result;
       }
 
@@ -4679,6 +4689,72 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
           stderr: '',
           data,
         };
+      }
+
+      if (sub === 'restore') {
+        const flags = parseFlags(
+          argv.slice(2),
+          new Set([
+            'backup-artifact-dir',
+            'manifest-ref',
+            'manifest-sha256',
+            'company-id',
+            'actor-principal-id',
+            'external-anchor-epoch',
+            'reconciliation-inventory-ref',
+            'anchor-dir',
+            'target-db-url',
+            'target-artifact-dir',
+            'target-id',
+            'approval-ref',
+            'migrations-dir',
+          ]),
+        );
+        const backupArtifactDir = requireStringFlag(flags, 'backup-artifact-dir');
+        const manifestStorageRef = requireStringFlag(flags, 'manifest-ref');
+        const expectedManifestSha256 = requireStringFlag(flags, 'manifest-sha256');
+        const rawCompanyId = requireStringFlag(flags, 'company-id');
+        assertUuidValue(rawCompanyId, 'company-id');
+        const rawActorId = requireStringFlag(flags, 'actor-principal-id');
+        assertUuidValue(rawActorId, 'actor-principal-id');
+        const externalAnchorEpoch = requireNonNegativeIntFlag(flags, 'external-anchor-epoch');
+        const reconciliationInventoryRef = requireStringFlag(flags, 'reconciliation-inventory-ref');
+        const anchorDir = requireStringFlag(flags, 'anchor-dir');
+        const targetDbUrl = requireStringFlag(flags, 'target-db-url');
+        const targetArtifactDir = requireStringFlag(flags, 'target-artifact-dir');
+        const targetId = optionalStringFlag(flags, 'target-id') ?? `target_${randomUUID().slice(0, 8)}`;
+        const approvalRef = optionalStringFlag(flags, 'approval-ref');
+        const migrationsDir = optionalStringFlag(flags, 'migrations-dir') ?? DEFAULT_DR_MIGRATIONS_DIR;
+
+        const targetPool = createPgPool(targetDbUrl);
+        try {
+          const data = await restoreFromBackupBundle({
+            backupArtifactStore: new LocalArtifactStore(backupArtifactDir),
+            manifestStorageRef,
+            expectedManifestSha256,
+            companyId: companyId(rawCompanyId),
+            actorPrincipalId: principalId(rawActorId),
+            externalAnchorEpoch,
+            reconciliationInventoryRef,
+            ...(approvalRef !== undefined ? { approvalRef } : {}),
+            epochAnchor: new FileExternalEpochAnchor(anchorDir),
+            restoreTarget: {
+              pool: targetPool,
+              artifactStore: new LocalArtifactStore(targetArtifactDir),
+              targetId,
+              migrationsDir,
+            },
+            migrationsDir,
+          });
+          return {
+            exitCode: 0,
+            stdout: serializeCliJson(data),
+            stderr: '',
+            data,
+          };
+        } finally {
+          await targetPool.end().catch(() => undefined);
+        }
       }
 
       if (sub === 'drills') {

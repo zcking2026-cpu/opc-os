@@ -1355,14 +1355,30 @@ export interface RearmCompanyResult {
   readonly reason: string | null;
 }
 
+export interface ExternalRecoveryAuthorityStateSnapshot {
+  readonly recoveryEpoch: number;
+  readonly activeOwnerTargetId: string | null;
+  readonly activeOwnerEpoch: number | null;
+}
+
+export interface ExternalRecoveryAuthorityReader {
+  readAuthorityState(companyId: CompanyId): Promise<ExternalRecoveryAuthorityStateSnapshot>;
+}
+
+export interface RearmCompanyDeps {
+  readonly recoveryAuthority?: ExternalRecoveryAuthorityReader | undefined;
+}
+
 /**
- * Safely rearms a stopped company after validating `expectedStopEpoch` (and optional `expectedRecoveryEpoch`) CAS
- * and a non-empty `approvalRef`.
+ * Safely rearms a stopped company after validating `expectedStopEpoch` (and optional `expectedRecoveryEpoch`) CAS,
+ * DR drill verdict/inventory, completed failover handover + external authority ownership (when restored to a persistent
+ * failover target), and a non-empty `approvalRef`.
  * Increments BOTH `stop_epoch` and `recovery_epoch`, clears `stopped`, and NEVER revives old leases.
  */
 export async function rearmCompany(
   bus: CommandBus,
   input: RearmCompanyInput,
+  deps?: RearmCompanyDeps,
 ): Promise<CommandExecutionResult<RearmCompanyResult>> {
   const expectedStopEpoch = assertNonNegativeSafeInt(input.expectedStopEpoch, 'expectedStopEpoch');
   const expectedRecoveryEpoch =
@@ -1524,6 +1540,52 @@ export async function rearmCompany(
             },
           );
         }
+
+        // B2 F-008: Persistent failover targets MUST have completed handover AND hold current single-target
+        // ownership in the external recovery authority before rearming.
+        if (tx.guard.drHandoverTargetId !== null) {
+          if (!tx.guard.drHandoverCompleted) {
+            throw new OpcError(
+              'CONFLICT_CAS',
+              'Cannot rearm failover target: disaster recovery handover did not complete on this target',
+              {
+                companyId: tx.companyId,
+                targetId: tx.guard.drHandoverTargetId,
+                recoveryEpoch: tx.guard.recoveryEpoch,
+              },
+            );
+          }
+          if (deps?.recoveryAuthority === undefined) {
+            throw new OpcError(
+              'CONFLICT_CAS',
+              'Cannot rearm failover target without external recovery authority verification',
+              {
+                companyId: tx.companyId,
+                targetId: tx.guard.drHandoverTargetId,
+                recoveryEpoch: tx.guard.recoveryEpoch,
+              },
+            );
+          }
+          const authority = await deps.recoveryAuthority.readAuthorityState(tx.companyId);
+          if (
+            authority.activeOwnerTargetId !== tx.guard.drHandoverTargetId ||
+            authority.activeOwnerEpoch !== tx.guard.recoveryEpoch ||
+            authority.recoveryEpoch !== tx.guard.recoveryEpoch
+          ) {
+            throw new OpcError(
+              'FORBIDDEN',
+              'Failover target is not the current external recovery authority owner for this recovery_epoch',
+              {
+                companyId: tx.companyId,
+                targetId: tx.guard.drHandoverTargetId,
+                localRecoveryEpoch: tx.guard.recoveryEpoch,
+                authorityRecoveryEpoch: authority.recoveryEpoch,
+                authorityOwnerTargetId: authority.activeOwnerTargetId,
+                authorityOwnerEpoch: authority.activeOwnerEpoch,
+              },
+            );
+          }
+        }
       }
 
       const updateSql =
@@ -1534,6 +1596,8 @@ export async function rearmCompany(
                  recovery_epoch = recovery_epoch + 1,
                  requires_dr_rearm = false,
                  dr_required_recovery_epoch = NULL,
+                 dr_handover_target_id = NULL,
+                 dr_handover_completed = false,
                  updated_at = clock_timestamp()
              WHERE company_id = $1
                AND stop_epoch = $2
@@ -1547,6 +1611,8 @@ export async function rearmCompany(
                  recovery_epoch = recovery_epoch + 1,
                  requires_dr_rearm = false,
                  dr_required_recovery_epoch = NULL,
+                 dr_handover_target_id = NULL,
+                 dr_handover_completed = false,
                  updated_at = clock_timestamp()
              WHERE company_id = $1
                AND stop_epoch = $2

@@ -1,4 +1,6 @@
 import type {
+  ExperimentArmRunnerPort,
+  ExperimentOutputEvaluatorPort,
   StagingCiVerificationPort,
   StagingPatchSandboxPort,
 } from '@opc/evolution';
@@ -53,6 +55,8 @@ export interface CreateOpcServerDeps {
   readonly sandboxRunner?: SandboxRunnerPort;
   readonly codingRuntime?: SandboxedCodingRuntimeAdapter;
   readonly artifactStore?: LocalArtifactStore;
+  readonly experimentArmRunner?: ExperimentArmRunnerPort;
+  readonly experimentOutputEvaluator?: ExperimentOutputEvaluatorPort;
   readonly drDeps?: DisasterRecoveryRuntimeDeps;
   readonly stagingPatchRunner?: StagingPatchSandboxPort;
   readonly stagingCiVerifier?: StagingCiVerificationPort;
@@ -143,6 +147,12 @@ export function createOpcServer(deps: CreateOpcServerDeps): FastifyInstance {
     ...(deps.sandboxRunner !== undefined ? { sandboxRunner: deps.sandboxRunner } : {}),
     ...(deps.codingRuntime !== undefined ? { codingRuntime: deps.codingRuntime } : {}),
     ...(deps.artifactStore !== undefined ? { artifactStore: deps.artifactStore } : {}),
+    ...(deps.experimentArmRunner !== undefined
+      ? { experimentArmRunner: deps.experimentArmRunner }
+      : {}),
+    ...(deps.experimentOutputEvaluator !== undefined
+      ? { experimentOutputEvaluator: deps.experimentOutputEvaluator }
+      : {}),
     ...(deps.drDeps !== undefined ? { drDeps: deps.drDeps } : {}),
     ...(deps.stagingPatchRunner !== undefined
       ? { stagingPatchRunner: deps.stagingPatchRunner }

@@ -164,6 +164,7 @@ async function seedCompletedHoldoutExperiment(
         armRunner: {
           executeArm: async () => ({
             outputBytes: `lg06-base-${i}`,
+            evaluatedVerdict: i === 0 ? 'FAIL' : 'PASS',
             directInferenceMicroUsd: microUsd(4_000n),
             durationMs: 200,
           }),

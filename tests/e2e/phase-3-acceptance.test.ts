@@ -1230,6 +1230,74 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
           sandboxRunner,
           codingRuntime,
           artifactStore,
+          experimentArmRunner: {
+            executeArm: async (req) => {
+              if (req.armCode === 'ARM_C') {
+                const toolRes = await mcpGateway.callTool({
+                  callId: `exp-armc-${req.assignmentId.slice(0, 8)}-${randomUUID().slice(0, 6)}`,
+                  toolName: 'tools.arm_c_deduper',
+                  arguments: (req.samplePayload ?? {
+                    datasetId: HOLDOUT_NEWS_BATCH_V1.datasetId,
+                    items: stripHoldoutLabels(),
+                  }) as Record<string, unknown>,
+                });
+                const canonicalOut = canonicalizeJson(toolRes.output);
+                return {
+                  outputBytes: canonicalOut,
+                  evaluatedVerdict:
+                    !toolRes.isError && sha256Hex(canonicalOut) === EXPECTED_HOLDOUT_SHA256
+                      ? 'PASS'
+                      : 'FAIL',
+                  directInferenceMicroUsd: microUsd(0n),
+                  toolSandboxMicroUsd: microUsd(2_500n),
+                  verificationMicroUsd: microUsd(2_000n),
+                  durationMs: 45,
+                };
+              }
+              if (req.armCode === 'ARM_A') {
+                const out = canonicalizeJson(HOLDOUT_NEWS_BATCH_V1.expectedCanonicalOutput);
+                return {
+                  outputBytes: out,
+                  evaluatedVerdict: 'PASS',
+                  directInferenceMicroUsd: microUsd(150_000n),
+                  verificationMicroUsd: microUsd(5_000n),
+                  durationMs: 25000,
+                };
+              }
+              if (req.armCode === 'ARM_B') {
+                const out = canonicalizeJson(HOLDOUT_NEWS_BATCH_V1.expectedCanonicalOutput);
+                return {
+                  outputBytes: out,
+                  evaluatedVerdict: 'PASS',
+                  directInferenceMicroUsd: microUsd(65_000n),
+                  embeddingMicroUsd: microUsd(2_000n),
+                  verificationMicroUsd: microUsd(5_000n),
+                  durationMs: 4500,
+                };
+              }
+              if (req.armCode === 'FROZEN_C') {
+                const out = canonicalizeJson(HOLDOUT_NEWS_BATCH_V1.expectedCanonicalOutput);
+                return {
+                  outputBytes: out,
+                  evaluatedVerdict: 'PASS',
+                  directInferenceMicroUsd: microUsd(150_000n),
+                  verificationMicroUsd: microUsd(5_000n),
+                  durationMs: 24500,
+                };
+              }
+              const isTimeoutSample = req.sampleKey === 'holdout-v1-run-2';
+              return {
+                outputBytes: isTimeoutSample
+                  ? `timeout:${req.assignmentId}`
+                  : canonicalizeJson(HOLDOUT_NEWS_BATCH_V1.expectedCanonicalOutput),
+                evaluatedVerdict: isTimeoutSample ? 'UNKNOWN' : 'PASS',
+                timedOut: isTimeoutSample,
+                toolSandboxMicroUsd: microUsd(500n),
+                verificationMicroUsd: microUsd(500n),
+                durationMs: 25,
+              };
+            },
+          },
         });
         try {
           const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
@@ -1651,6 +1719,74 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
           sandboxRunner,
           codingRuntime,
           artifactStore,
+          experimentArmRunner: {
+            executeArm: async (req) => {
+              if (req.armCode === 'ARM_C') {
+                const toolRes = await mcpGateway.callTool({
+                  callId: `exp-armc-${req.assignmentId.slice(0, 8)}-${randomUUID().slice(0, 6)}`,
+                  toolName: 'tools.arm_c_deduper',
+                  arguments: (req.samplePayload ?? {
+                    datasetId: HOLDOUT_NEWS_BATCH_V1.datasetId,
+                    items: stripHoldoutLabels(),
+                  }) as Record<string, unknown>,
+                });
+                const canonicalOut = canonicalizeJson(toolRes.output);
+                return {
+                  outputBytes: canonicalOut,
+                  evaluatedVerdict:
+                    !toolRes.isError && sha256Hex(canonicalOut) === EXPECTED_HOLDOUT_SHA256
+                      ? 'PASS'
+                      : 'FAIL',
+                  directInferenceMicroUsd: microUsd(0n),
+                  toolSandboxMicroUsd: microUsd(2_500n),
+                  verificationMicroUsd: microUsd(2_000n),
+                  durationMs: 45,
+                };
+              }
+              if (req.armCode === 'ARM_A') {
+                const out = canonicalizeJson(HOLDOUT_NEWS_BATCH_V1.expectedCanonicalOutput);
+                return {
+                  outputBytes: out,
+                  evaluatedVerdict: 'PASS',
+                  directInferenceMicroUsd: microUsd(150_000n),
+                  verificationMicroUsd: microUsd(5_000n),
+                  durationMs: 25000,
+                };
+              }
+              if (req.armCode === 'ARM_B') {
+                const out = canonicalizeJson(HOLDOUT_NEWS_BATCH_V1.expectedCanonicalOutput);
+                return {
+                  outputBytes: out,
+                  evaluatedVerdict: 'PASS',
+                  directInferenceMicroUsd: microUsd(65_000n),
+                  embeddingMicroUsd: microUsd(2_000n),
+                  verificationMicroUsd: microUsd(5_000n),
+                  durationMs: 4500,
+                };
+              }
+              if (req.armCode === 'FROZEN_C') {
+                const out = canonicalizeJson(HOLDOUT_NEWS_BATCH_V1.expectedCanonicalOutput);
+                return {
+                  outputBytes: out,
+                  evaluatedVerdict: 'PASS',
+                  directInferenceMicroUsd: microUsd(150_000n),
+                  verificationMicroUsd: microUsd(5_000n),
+                  durationMs: 24500,
+                };
+              }
+              const isTimeoutSample = req.sampleKey === 'holdout-v1-run-2';
+              return {
+                outputBytes: isTimeoutSample
+                  ? `timeout:${req.assignmentId}`
+                  : canonicalizeJson(HOLDOUT_NEWS_BATCH_V1.expectedCanonicalOutput),
+                evaluatedVerdict: isTimeoutSample ? 'UNKNOWN' : 'PASS',
+                timedOut: isTimeoutSample,
+                toolSandboxMicroUsd: microUsd(500n),
+                verificationMicroUsd: microUsd(500n),
+                durationMs: 25,
+              };
+            },
+          },
         });
         try {
           const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
@@ -2178,9 +2314,6 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
             datasetId: HOLDOUT_NEWS_BATCH_V1.datasetId,
             items: strippedItems,
           },
-          directInferenceMicroUsd: '0',
-          toolSandboxMicroUsd: '2500',
-          verificationMicroUsd: '2000',
           idempotencyKey: 'p3-s3-exec-c-0',
         });
         expect(armCExec0.outputSha256).toBe(EXPECTED_HOLDOUT_SHA256);
@@ -2347,9 +2480,6 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
           });
           const execA = await execAssignmentOverHttp(a.assignmentId, {
             samplePayload: { outputSha256: runOut.outputSha256 },
-            directInferenceMicroUsd: runOut.modelCostMicroUsd.toString(),
-            verificationMicroUsd: '5000',
-            durationMs: 25000,
             idempotencyKey: `p3-s3-exec-a-${idx}`,
           });
           const outRes = await httpJson(`${baseUrl}/api/experiments/${expId}/outcomes`, {
@@ -2401,10 +2531,6 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
           });
           const execB = await execAssignmentOverHttp(a.assignmentId, {
             samplePayload: { outputSha256: runOut.outputSha256 },
-            directInferenceMicroUsd: runOut.modelCostMicroUsd.toString(),
-            embeddingMicroUsd: '2000',
-            verificationMicroUsd: '5000',
-            durationMs: 4500,
             idempotencyKey: `p3-s3-exec-b-${idx}`,
           });
           const outRes = await httpJson(`${baseUrl}/api/experiments/${expId}/outcomes`, {
@@ -2450,9 +2576,6 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
                     datasetId: HOLDOUT_NEWS_BATCH_V1.datasetId,
                     items: strippedItems,
                   },
-                  directInferenceMicroUsd: '0',
-                  toolSandboxMicroUsd: '2500',
-                  verificationMicroUsd: '2000',
                   idempotencyKey: `p3-s3-exec-c-${idx}`,
                 });
           expect(execC.outputSha256).toBe(EXPECTED_HOLDOUT_SHA256);
@@ -2488,9 +2611,6 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
           });
           const execFc = await execAssignmentOverHttp(a.assignmentId, {
             samplePayload: { outputSha256: runOut.outputSha256 },
-            directInferenceMicroUsd: runOut.modelCostMicroUsd.toString(),
-            verificationMicroUsd: '5000',
-            durationMs: 24500,
             idempotencyKey: `p3-s3-exec-fc-${idx}`,
           });
           const outRes = await httpJson(`${baseUrl}/api/experiments/${expId}/outcomes`, {
@@ -2515,9 +2635,6 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
         // Execute ARM_C_REGRESSED (ultra-cheap cost, 1 PASS + 1 UNKNOWN -> must fail non-inferiority)
         const regressedAssignments = assignFor(armCRegressed.variantId);
         const execReg0 = await execAssignmentOverHttp(regressedAssignments[0]!.assignmentId, {
-          toolSandboxMicroUsd: '500',
-          verificationMicroUsd: '500',
-          durationMs: 25,
           idempotencyKey: 'p3-s3-exec-creg-0',
         });
         const regOut0 = await httpJson(`${baseUrl}/api/experiments/${expId}/outcomes`, {
@@ -2539,9 +2656,6 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
         expect(regOut0.status).toBe(201);
 
         const execReg1 = await execAssignmentOverHttp(regressedAssignments[1]!.assignmentId, {
-          toolSandboxMicroUsd: '500',
-          verificationMicroUsd: '500',
-          durationMs: 25,
           idempotencyKey: 'p3-s3-exec-creg-1',
         });
         const regOut1 = await httpJson(`${baseUrl}/api/experiments/${expId}/outcomes`, {
