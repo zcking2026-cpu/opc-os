@@ -557,7 +557,8 @@ export class OpcServerBackgroundRuntime {
           p.maxSensitivity !== 'public' &&
           p.dataRegions.some((r) => allowedRegionSet.has(r))
         ) {
-          const c = BigInt(p.expectedModelCostMicroUsd);
+          const c =
+            BigInt(p.expectedModelCostMicroUsd) + BigInt(p.expectedToolCostMicroUsd ?? 0n);
           const normalized = c > 0n ? c : 1n;
           if (minCost === null || normalized < minCost) {
             minCost = normalized;
@@ -1363,14 +1364,22 @@ export class OpcServerBackgroundRuntime {
       const meteredModelGateway: ModelGatewayPort = {
         describe: () => baseModelGateway.describe(),
         invokeStream: async function* (req, signal) {
+          let settledForRequest = false;
           for await (const event of baseModelGateway.invokeStream(req, signal)) {
-            if (event.type === 'usage' && event.usage.costMicroUsd > 0n) {
+            const eventUsage =
+              event.type === 'usage'
+                ? event.usage
+                : event.type === 'done' && !settledForRequest
+                  ? event.usage
+                  : undefined;
+            if (eventUsage !== undefined && eventUsage.costMicroUsd > 0n) {
+              settledForRequest = true;
               await settleTrustedCharge({
                 idempotencyKey: `bg-gw-settle:${candidate.step_id}:${req.requestId}`,
                 billLine: `bg:${candidate.step_id}:${req.requestId}`,
-                amountMicroUsd: event.usage.costMicroUsd,
-                inputTokens: event.usage.inputTokens,
-                outputTokens: event.usage.outputTokens,
+                amountMicroUsd: eventUsage.costMicroUsd,
+                inputTokens: eventUsage.inputTokens,
+                outputTokens: eventUsage.outputTokens,
                 ...(req.model !== undefined ? { modelName: req.model } : {}),
                 metadata: {
                   source: 'trusted_model_gateway',
