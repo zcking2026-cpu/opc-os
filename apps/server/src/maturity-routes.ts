@@ -10,6 +10,11 @@ import {
   TECH_DEBT_STATUSES,
   type CognitiveHealthDimension,
 } from '@opc/domain';
+import type {
+  ManagedMcpGateway,
+  McpGatewayPort,
+  ModelGatewayPort,
+} from '@opc/gateway';
 import type { CommandBus } from '@opc/kernel';
 import {
   CONTINUITY_DRILL_VERDICTS,
@@ -37,6 +42,7 @@ import {
   transitionTechDebtItem,
   type CognitiveObservationInput,
   type CognitiveThresholdConfig,
+  type ContinuityDrillRuntimeDeps,
   type ContinuityFallbackTarget,
   type OperationWindowObjectives,
 } from '@opc/operations';
@@ -48,7 +54,9 @@ import {
   operationWindowId,
   principalId,
   retrospectiveId,
+  runId,
   sloSnapshotId,
+  stepId,
   techDebtId,
 } from '@opc/shared';
 import type { FastifyInstance } from 'fastify';
@@ -68,6 +76,10 @@ import {
 export interface RegisterMaturityRoutesOptions {
   readonly pool: Pool;
   readonly bus: CommandBus;
+  readonly modelGateway?: ModelGatewayPort | undefined;
+  readonly fallbackModelGateway?: ModelGatewayPort | undefined;
+  readonly mcpGateway?: ManagedMcpGateway | McpGatewayPort | undefined;
+  readonly continuityDeps?: ContinuityDrillRuntimeDeps | undefined;
 }
 
 const MAX_SIGNED_INT64 = (1n << 63n) - 1n;
@@ -387,7 +399,15 @@ const EXECUTE_CONTINUITY_DRILL_BODY_SCHEMA = z
     backoffMs: z.number().int().nonnegative().optional(),
     fairAgingCandidates: z.array(FAIR_AGING_CANDIDATE_SCHEMA).optional(),
     workerPrincipalId: z.string().uuid().optional(),
+    drainedWorkerPrincipalId: z.string().uuid().optional(),
+    drainWorker: z.boolean().optional(),
     applyDegradationTier: z.boolean().optional(),
+    checkpointId: z.string().uuid().optional(),
+    affectedStepId: z.string().uuid().optional(),
+    affectedRunId: z.string().uuid().optional(),
+    unknownAttemptId: z.string().uuid().optional(),
+    previousMcpGeneration: z.number().int().nonnegative().optional(),
+    currentMcpGeneration: z.number().int().nonnegative().optional(),
     idempotencyKey: z.string().trim().min(1).optional(),
   })
   .strict();
@@ -895,46 +915,89 @@ export function registerMaturityRoutes(
     );
     const idempotencyKey = resolveIdempotencyKey(body.idempotencyKey, request);
 
-    const execResult = await executeProviderContinuityDrill(bus, {
-      companyId: auth.companyId,
-      actorPrincipalId: auth.principalId,
-      idempotencyKey,
-      ...(body.drillId !== undefined ? { drillId: continuityDrillId(body.drillId) } : {}),
-      planId: continuityPlanId(params.planId),
-      drillKind: body.drillKind,
-      failureCause: body.failureCause,
-      requestedFailoverMode: body.requestedFailoverMode,
-      accountSwitchAttempted: body.accountSwitchAttempted,
-      ...(body.capabilityEscalationAttempted !== undefined
-        ? { capabilityEscalationAttempted: body.capabilityEscalationAttempted }
-        : {}),
-      ...(body.retryUnknownAttempted !== undefined
-        ? { retryUnknownAttempted: body.retryUnknownAttempted }
-        : {}),
-      ...(body.simulatedUnknownActionCount !== undefined
-        ? { simulatedUnknownActionCount: body.simulatedUnknownActionCount }
-        : {}),
-      sourceCounters: body.sourceCounters,
-      targetCounters: body.targetCounters,
-      sourceLeaseRef: body.sourceLeaseRef,
-      targetLeaseRef: body.targetLeaseRef,
-      sourceManifestRef: body.sourceManifestRef,
-      targetManifestRef: body.targetManifestRef,
-      ...(body.nativeResumeContext !== undefined
-        ? { nativeResumeContext: body.nativeResumeContext }
-        : {}),
-      ...(body.mcpContext !== undefined ? { mcpContext: body.mcpContext } : {}),
-      ...(body.backoffMs !== undefined ? { backoffMs: body.backoffMs } : {}),
-      ...(body.fairAgingCandidates !== undefined
-        ? { fairAgingCandidates: body.fairAgingCandidates }
-        : {}),
-      ...(body.workerPrincipalId !== undefined
-        ? { workerPrincipalId: principalId(body.workerPrincipalId) }
-        : {}),
-      ...(body.applyDegradationTier !== undefined
-        ? { applyDegradationTier: body.applyDegradationTier }
-        : {}),
-    });
+    // B3 F-002: Pass primary and fallback model gateways distinctly; NEVER substitute
+    // the ordinary primary modelGateway as fallbackModelGateway.
+    const primaryModelGateway =
+      options.continuityDeps?.primaryModelGateway ?? options.modelGateway;
+    const fallbackModelGateway =
+      options.continuityDeps?.fallbackModelGateway ?? options.fallbackModelGateway;
+    const mcpGateway = options.continuityDeps?.mcpGateway ?? options.mcpGateway;
+
+    const drillRuntimeDeps: ContinuityDrillRuntimeDeps | undefined =
+      primaryModelGateway !== undefined ||
+      fallbackModelGateway !== undefined ||
+      mcpGateway !== undefined
+        ? {
+            ...(primaryModelGateway !== undefined ? { primaryModelGateway } : {}),
+            ...(fallbackModelGateway !== undefined ? { fallbackModelGateway } : {}),
+            ...(mcpGateway !== undefined ? { mcpGateway } : {}),
+          }
+        : undefined;
+
+    const execResult = await executeProviderContinuityDrill(
+      bus,
+      {
+        companyId: auth.companyId,
+        actorPrincipalId: auth.principalId,
+        idempotencyKey,
+        ...(body.drillId !== undefined ? { drillId: continuityDrillId(body.drillId) } : {}),
+        planId: continuityPlanId(params.planId),
+        drillKind: body.drillKind,
+        failureCause: body.failureCause,
+        requestedFailoverMode: body.requestedFailoverMode,
+        accountSwitchAttempted: body.accountSwitchAttempted,
+        ...(body.capabilityEscalationAttempted !== undefined
+          ? { capabilityEscalationAttempted: body.capabilityEscalationAttempted }
+          : {}),
+        ...(body.retryUnknownAttempted !== undefined
+          ? { retryUnknownAttempted: body.retryUnknownAttempted }
+          : {}),
+        ...(body.simulatedUnknownActionCount !== undefined
+          ? { simulatedUnknownActionCount: body.simulatedUnknownActionCount }
+          : {}),
+        sourceCounters: body.sourceCounters,
+        targetCounters: body.targetCounters,
+        sourceLeaseRef: body.sourceLeaseRef,
+        targetLeaseRef: body.targetLeaseRef,
+        sourceManifestRef: body.sourceManifestRef,
+        targetManifestRef: body.targetManifestRef,
+        ...(body.nativeResumeContext !== undefined
+          ? { nativeResumeContext: body.nativeResumeContext }
+          : {}),
+        ...(body.mcpContext !== undefined ? { mcpContext: body.mcpContext } : {}),
+        ...(body.backoffMs !== undefined ? { backoffMs: body.backoffMs } : {}),
+        ...(body.fairAgingCandidates !== undefined
+          ? { fairAgingCandidates: body.fairAgingCandidates }
+          : {}),
+        ...(body.workerPrincipalId !== undefined
+          ? { workerPrincipalId: principalId(body.workerPrincipalId) }
+          : {}),
+        ...(body.drainedWorkerPrincipalId !== undefined
+          ? { drainedWorkerPrincipalId: principalId(body.drainedWorkerPrincipalId) }
+          : {}),
+        ...(body.drainWorker !== undefined ? { drainWorker: body.drainWorker } : {}),
+        ...(body.applyDegradationTier !== undefined
+          ? { applyDegradationTier: body.applyDegradationTier }
+          : {}),
+        ...(body.checkpointId !== undefined ? { checkpointId: body.checkpointId } : {}),
+        ...(body.affectedStepId !== undefined
+          ? { affectedStepId: stepId(body.affectedStepId) }
+          : {}),
+        ...(body.affectedRunId !== undefined
+          ? { affectedRunId: runId(body.affectedRunId) }
+          : {}),
+        ...(body.unknownAttemptId !== undefined
+          ? { unknownAttemptId: body.unknownAttemptId }
+          : {}),
+        ...(body.previousMcpGeneration !== undefined
+          ? { previousMcpGeneration: body.previousMcpGeneration }
+          : {}),
+        ...(body.currentMcpGeneration !== undefined
+          ? { currentMcpGeneration: body.currentMcpGeneration }
+          : {}),
+      },
+      drillRuntimeDeps,
+    );
 
     return await sendCommandResult(reply, execResult, 201);
   });

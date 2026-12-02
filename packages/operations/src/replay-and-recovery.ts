@@ -1,4 +1,9 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, open, readFile, rename, rm, stat } from 'node:fs/promises';
+import { hostname, tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   DR_RECONCILIATION_FEEDS,
   MAX_ARTIFACT_GC_REF_SCAN,
@@ -21,16 +26,19 @@ import {
   type RunStatus,
   type StepStatus,
 } from '@opc/domain';
-import type { LocalArtifactStore } from '@opc/gateway';
+import { LocalArtifactStore } from '@opc/gateway';
 import {
   CommandBus,
   assertNonEmptyText,
   assertNonNegativeSafeInt,
   assertPositiveSafeInt,
   assertUuidString,
+  createPgPool,
   parseBigIntColumn,
   parseSafeIntColumn,
   parseTimestampColumn,
+  runMigrations,
+  withTransaction,
   type CommandExecutionResult,
   type DeniedAuditEntry,
   type PartialAuthContextOverrides,
@@ -40,6 +48,7 @@ import {
   backupSnapshotId,
   canonicalizeJson,
   companyId,
+  computeCommandDigest,
   memoryId,
   principalId,
   recoveryDrillId,
@@ -51,9 +60,10 @@ import {
   type RecoveryDrillId,
   type TaskId,
 } from '@opc/shared';
-import type { PoolClient } from 'pg';
+import type { Pool, PoolClient, PoolConfig } from 'pg';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SAFE_PG_IDENTIFIER_REGEX = /^[a-z_][a-z0-9_]*$/;
 const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/;
 const STRICT_ISO_WITH_TZ_PATTERN =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
@@ -61,6 +71,11 @@ const REPLAY_OR_SIMULATION_EVIDENCE_REGEX = /^\s*(replay|simulation):/i;
 const PG_INT4_MAX = 2_147_483_647;
 const ARTIFACT_GC_REF_SCAN_LIMIT = MAX_ARTIFACT_GC_REF_SCAN + 1;
 const EXTERNAL_DR_PRODUCER_SENTINEL = principalId('00000000-0000-0000-0000-000000000000');
+
+export const DEFAULT_DR_MIGRATIONS_DIR = resolve(
+  dirname(fileURLToPath(import.meta.url)),
+  '../../../migrations',
+);
 
 const REPLAY_MODE_SET: ReadonlySet<string> = new Set(REPLAY_MODES);
 const ALLOWED_OFFLINE_REPLAY_MODES: ReadonlySet<ReplayMode> = new Set([
@@ -111,6 +126,14 @@ export interface RunOfflineReplayDebugInput {
   readonly inspectReceiptMemoryRefs?: boolean | undefined;
 }
 
+export interface ReplayTraceVerificationView {
+  readonly matched: boolean;
+  readonly code: 'MATCHED' | 'DIVERGED' | 'MISSING_FIXTURE' | 'NOT_APPLICABLE';
+  readonly divergenceIndex: number | null;
+  readonly reason: string | null;
+  readonly verifiedCount: number;
+}
+
 export interface RunOfflineReplayDebugResult {
   readonly companyId: CompanyId;
   readonly mode: 'INSPECT' | 'OFFLINE_REPLAY';
@@ -118,6 +141,7 @@ export interface RunOfflineReplayDebugResult {
   readonly diverged: boolean;
   readonly divergenceIndex: number | null;
   readonly divergenceReason: string | null;
+  readonly traceVerification: ReplayTraceVerificationView;
   readonly allowed: boolean;
   readonly breakpointBlocked: boolean;
   readonly blockingReasons: readonly string[];
@@ -195,6 +219,198 @@ export interface DrFeedReconciliationDetail extends DrFeedReconciliationStatus {
   readonly liveRowCount: number;
 }
 
+export interface ExternalRecoveryAuthorityState {
+  readonly recoveryEpoch: number;
+  readonly activeOwnerTargetId: string | null;
+  readonly activeOwnerEpoch: number | null;
+  readonly handoverCompletedAtIso: string | null;
+  readonly previousActiveOwnerEpoch: number | null;
+  readonly pendingPriorOwnerFencingTargetId: string | null;
+}
+
+export interface ExternalAuthorityAdvanceTransition {
+  readonly previousState: ExternalRecoveryAuthorityState;
+  readonly nextState: ExternalRecoveryAuthorityState;
+}
+
+export interface FileExternalEpochAnchorOptions {
+  readonly lockLeaseMs?: number | undefined;
+  readonly lockAcquireTimeoutMs?: number | undefined;
+}
+
+const DEFAULT_DEPLOYMENT_ROOT_DIR = resolve(
+  dirname(fileURLToPath(import.meta.url)),
+  '..',
+  '..',
+  '..',
+);
+
+/**
+ * Resolves the canonical shared external recovery-authority directory across
+ * production server, production CLI, and direct DR commands, independent of
+ * per-package `process.cwd()`.
+ */
+export function resolveDefaultDrAnchorDir(
+  env: NodeJS.ProcessEnv = process.env,
+  baseDir?: string,
+): string {
+  const configured = env['OPC_DR_ANCHOR_DIR']?.trim();
+  if (configured !== undefined && configured.length > 0) {
+    return resolve(configured);
+  }
+  return resolve(baseDir ?? DEFAULT_DEPLOYMENT_ROOT_DIR, '.opc-dr-anchors');
+}
+
+export interface ExternalRecoveryEpochAnchorPort {
+  readAnchorEpoch(companyId: CompanyId): Promise<number>;
+  advanceAnchorEpoch(companyId: CompanyId, minNextEpoch: number): Promise<number>;
+  advanceAnchorEpochTransition?(
+    companyId: CompanyId,
+    minNextEpoch: number,
+  ): Promise<ExternalAuthorityAdvanceTransition>;
+  readAuthorityState(companyId: CompanyId): Promise<ExternalRecoveryAuthorityState>;
+  commitHandoverOwner(
+    companyId: CompanyId,
+    expectedEpoch: number,
+    targetId: string,
+  ): Promise<ExternalRecoveryAuthorityState>;
+  advanceActiveOwnerEpoch(
+    companyId: CompanyId,
+    expectedEpoch: number,
+    targetId: string,
+    nextEpoch: number,
+  ): Promise<ExternalRecoveryAuthorityState>;
+  withCompanyFence?<T>(companyId: CompanyId, fn: () => Promise<T>): Promise<T>;
+}
+
+export interface DisasterRecoveryRestoreTarget {
+  readonly pool: Pool;
+  readonly artifactStore: LocalArtifactStore;
+  readonly targetId: string;
+  readonly migrationsDir?: string | undefined;
+  readonly cleanup?: (() => Promise<void>) | undefined;
+}
+
+export interface DisasterRecoveryRuntimeDeps {
+  readonly epochAnchor?: ExternalRecoveryEpochAnchorPort | undefined;
+  readonly restoreTarget?: DisasterRecoveryRestoreTarget | undefined;
+  readonly createRestoreTarget?: (params: {
+    readonly companyId: CompanyId;
+    readonly drillId: RecoveryDrillId;
+  }) => Promise<DisasterRecoveryRestoreTarget>;
+  readonly migrationsDir?: string | undefined;
+  /**
+   * When true (default when an explicit persistent `restoreTarget` is supplied), marks the
+   * source site `fenced_source_permanently = true` upon `REARM_CANDIDATE` so the old site can
+   * never be rearmed. Ephemeral verification drills created via `createRestoreTarget` default
+   * to `false` because the ephemeral target database is dropped immediately after verification.
+   */
+  readonly permanentFailover?: boolean | undefined;
+  /**
+   * Optional lifecycle observer invoked between atomic DR handover phases (primarily for
+   * deterministic crash-boundary verification and operator telemetry).
+   */
+  readonly onPhaseComplete?:
+    | ((phase: 'anchor_advanced' | 'target_restored' | 'source_finalized') => Promise<void> | void)
+    | undefined;
+}
+
+export interface PostBackupRevocationArchiveEntry {
+  readonly revocationId: string;
+  readonly targetRef: string;
+  readonly memoryId?: string | null | undefined;
+  readonly sourceRef: string;
+  readonly revokedByPrincipalId?: PrincipalId | undefined;
+  readonly reason: string;
+  readonly revocationEpoch?: number | undefined;
+  readonly impactComplete?: boolean | undefined;
+  readonly impactedRefs?: readonly string[] | undefined;
+  readonly quarantinedCapabilityIds?: readonly string[] | undefined;
+  readonly createdAtIso?: string | undefined;
+}
+
+export interface PostBackupReconciliationBundle {
+  readonly schemaVersion: 1;
+  readonly companyId: CompanyId;
+  readonly backupSnapshotId: BackupSnapshotId;
+  readonly capturedAtIso: string;
+  readonly postBackupRevocations: readonly PostBackupRevocationArchiveEntry[];
+  readonly reconciledFeedCuts: Readonly<Partial<Record<DrReconciliationFeed, ReconciledFeedCutInput>>>;
+  readonly bundleSha256: string;
+}
+
+export function createPostBackupReconciliationBundle(input: {
+  readonly companyId: CompanyId;
+  readonly backupSnapshotId: BackupSnapshotId;
+  readonly capturedAtIso: string;
+  readonly postBackupRevocations: readonly PostBackupRevocationArchiveEntry[];
+  readonly reconciledFeedCuts?:
+    | Readonly<Partial<Record<DrReconciliationFeed, ReconciledFeedCutInput>>>
+    | undefined;
+}): { readonly bundle: PostBackupReconciliationBundle; readonly canonicalJson: string; readonly bundleSha256: string } {
+  const validCid = companyId(input.companyId);
+  const validSnapId = backupSnapshotId(input.backupSnapshotId);
+  const parsedCaptured = parseStrictIsoTimestamp(input.capturedAtIso, 'capturedAtIso');
+  if (parsedCaptured === null) {
+    throw new OpcError('VALIDATION_ERROR', 'capturedAtIso must be a valid ISO-8601 timestamp');
+  }
+  const feedCuts = input.reconciledFeedCuts ?? {};
+  const body = {
+    schemaVersion: 1 as const,
+    companyId: validCid,
+    backupSnapshotId: validSnapId,
+    capturedAtIso: parsedCaptured.iso,
+    postBackupRevocations: input.postBackupRevocations,
+    reconciledFeedCuts: feedCuts,
+  };
+  const bundleSha256 = sha256Canonical(body);
+  const bundle: PostBackupReconciliationBundle = {
+    ...body,
+    bundleSha256,
+  };
+  return {
+    bundle,
+    canonicalJson: canonicalizeJson(bundle),
+    bundleSha256,
+  };
+}
+
+export interface RestoreFromBackupBundleInput {
+  readonly backupArtifactStore: LocalArtifactStore;
+  readonly manifestStorageRef: string;
+  readonly expectedManifestSha256: string;
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly drillId?: RecoveryDrillId | undefined;
+  readonly externalAnchorEpoch: number;
+  readonly reconciliationInventoryRef: string;
+  readonly approvalRef?: string | undefined;
+  readonly approved?: boolean | undefined;
+  readonly fenceOldSite?: boolean | undefined;
+  /**
+   * Required when transferring ownership away from an already-active recovery target recorded in
+   * `epochAnchor` (proves operator verified the prior active site is fenced before rearming the new target).
+   */
+  readonly priorActiveOwnerFencedConfirmationRef?: string | undefined;
+  readonly rpoMs?: number | undefined;
+  /**
+   * Cryptographically verifiable post-backup reconciliation bundle proving revocations & feed cuts
+   * are current through the recovery cut (required to earn `REARM_CANDIDATE` on source-less restore).
+   */
+  readonly reconciliationBundle?: PostBackupReconciliationBundle | undefined;
+  readonly expectedReconciliationBundleSha256?: string | undefined;
+  readonly reconciledFeedCuts?:
+    | Readonly<Partial<Record<DrReconciliationFeed, ReconciledFeedCutInput>>>
+    | undefined;
+  readonly postBackupRevocations?: readonly PostBackupRevocationArchiveEntry[] | undefined;
+  readonly epochAnchor: ExternalRecoveryEpochAnchorPort;
+  readonly restoreTarget: DisasterRecoveryRestoreTarget;
+  readonly migrationsDir?: string | undefined;
+  readonly onPhaseComplete?:
+    | ((phase: 'anchor_advanced' | 'target_restored') => Promise<void> | void)
+    | undefined;
+}
+
 export interface RecoveryDrillView {
   readonly drillId: RecoveryDrillId;
   readonly companyId: CompanyId;
@@ -218,6 +434,11 @@ export interface RecoveryDrillView {
   readonly unresolvedUnknownTicketCount: number;
   readonly reconciliationInventoryRef: string;
   readonly approvalRef: string | null;
+  readonly restoreVerified: boolean;
+  readonly restoredTargetId: string | null;
+  readonly restoredTargetDigest: string | null;
+  readonly replayedPostBackupRevocationCount: number;
+  readonly sourceFencedPermanently: boolean;
   readonly executedByPrincipalId: PrincipalId;
   readonly createdAtIso: string;
 }
@@ -337,6 +558,9 @@ interface RawRecoveryDrillRow {
   readonly prior_recovery_epoch: string | number;
   readonly external_anchor_epoch: string | number;
   readonly new_recovery_epoch: string | number;
+  readonly stop_epoch_at_drill: string | number;
+  readonly restore_verified: boolean;
+  readonly restored_target_digest: string | null;
   readonly rpo_ms: number;
   readonly rto_ms: number;
   readonly guards_json: unknown;
@@ -357,6 +581,21 @@ interface BackupManifestArtifactEntry {
   readonly byteLength: string;
 }
 
+interface BackupManifestArtifactBlob {
+  readonly storageRef: string;
+  readonly contentHash: string;
+  readonly byteLength: number;
+  readonly contentBase64: string;
+}
+
+interface BackupManifestTableDumpEntry {
+  readonly tableName: string;
+  readonly columns: readonly string[];
+  readonly rowCount: number;
+  readonly sha256: string;
+  readonly rowsJson: string;
+}
+
 interface BackupManifestRevocationEntry {
   readonly revocationId: string;
   readonly targetRef: string;
@@ -366,7 +605,7 @@ interface BackupManifestRevocationEntry {
 }
 
 interface BackupManifestDocument {
-  readonly schemaVersion: 1;
+  readonly schemaVersion: 1 | 2;
   readonly snapshotId: BackupSnapshotId;
   readonly companyId: CompanyId;
   readonly stopEpochAtBackup: number;
@@ -374,6 +613,8 @@ interface BackupManifestDocument {
   readonly createdAtIso: string;
   readonly createdByPrincipalId: PrincipalId;
   readonly artifactVersions: readonly BackupManifestArtifactEntry[];
+  readonly artifactBlobs?: readonly BackupManifestArtifactBlob[];
+  readonly tableDump?: readonly BackupManifestTableDumpEntry[];
   readonly memoryRevocations: readonly BackupManifestRevocationEntry[];
   readonly feedCuts: Readonly<Record<DrReconciliationFeed, DrFeedCut>>;
   readonly backupReceiptMeta: {
@@ -659,6 +900,1042 @@ function maxIso(values: readonly (string | null)[]): string | null {
   return maxVal;
 }
 
+function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
+  return error instanceof Error && 'code' in error;
+}
+
+function normalizeFsPathForComparison(rawPath: string): string {
+  const resolved = resolve(rawPath);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return isErrnoException(err) && err.code === 'EPERM';
+  }
+}
+
+/**
+ * Out-of-band file-backed monotonic recovery_epoch anchor stored strictly outside PostgreSQL.
+ * Persists a SHA-256-verified JSON envelope using atomic `write temp -> fsync -> rename`.
+ */
+export class FileExternalEpochAnchor implements ExternalRecoveryEpochAnchorPort {
+  readonly anchorDir: string;
+  readonly #lockLeaseMs: number;
+  readonly #lockAcquireTimeoutMs: number;
+  readonly #companyQueues = new Map<string, Promise<unknown>>();
+  readonly #heldCompanyLocks = new AsyncLocalStorage<ReadonlySet<string>>();
+
+  constructor(anchorDir: string, options?: FileExternalEpochAnchorOptions) {
+    if (typeof anchorDir !== 'string' || anchorDir.trim().length === 0 || anchorDir.includes('\0')) {
+      throw new OpcError('VALIDATION_ERROR', 'FileExternalEpochAnchor anchorDir must be non-empty');
+    }
+    const leaseMs = options?.lockLeaseMs ?? 30_000;
+    const timeoutMs = options?.lockAcquireTimeoutMs ?? 15_000;
+    if (!Number.isSafeInteger(leaseMs) || leaseMs < 50) {
+      throw new OpcError('VALIDATION_ERROR', 'FileExternalEpochAnchor lockLeaseMs must be >= 50');
+    }
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 100) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'FileExternalEpochAnchor lockAcquireTimeoutMs must be >= 100',
+      );
+    }
+    this.anchorDir = resolve(anchorDir);
+    this.#lockLeaseMs = leaseMs;
+    this.#lockAcquireTimeoutMs = timeoutMs;
+  }
+
+  #resolveAnchorFilePath(cid: CompanyId): string {
+    const validCid = companyId(cid);
+    if (!UUID_REGEX.test(validCid)) {
+      throw new OpcError('VALIDATION_ERROR', 'companyId must be a valid UUID for epoch anchor');
+    }
+    return join(this.anchorDir, `${validCid.toLowerCase()}.json`);
+  }
+
+  async readAuthorityState(cid: CompanyId): Promise<ExternalRecoveryAuthorityState> {
+    const validCid = companyId(cid);
+    const filePath = this.#resolveAnchorFilePath(validCid);
+    let raw: string;
+    try {
+      raw = await readFile(filePath, 'utf8');
+    } catch (error: unknown) {
+      if (isErrnoException(error) && error.code === 'ENOENT') {
+        return {
+          recoveryEpoch: 0,
+          activeOwnerTargetId: null,
+          activeOwnerEpoch: null,
+          handoverCompletedAtIso: null,
+          previousActiveOwnerEpoch: null,
+          pendingPriorOwnerFencingTargetId: null,
+        };
+      }
+      throw error;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw) as unknown;
+    } catch {
+      throw new OpcError('VALIDATION_ERROR', 'External recovery_epoch anchor file is corrupt JSON', {
+        companyId: validCid,
+      });
+    }
+    if (!isPlainRecord(parsed)) {
+      throw new OpcError('VALIDATION_ERROR', 'External recovery_epoch anchor envelope is invalid', {
+        companyId: validCid,
+      });
+    }
+    const schemaVersion = parsed['schemaVersion'];
+    const storedCompanyId = parsed['companyId'];
+    const epoch = parsed['epoch'];
+    const updatedAtIso = parsed['updatedAtIso'];
+    const storedSha256 = parsed['sha256'];
+    if (
+      (schemaVersion !== 1 && schemaVersion !== 2 && schemaVersion !== 3) ||
+      storedCompanyId !== validCid ||
+      typeof epoch !== 'number' ||
+      !Number.isSafeInteger(epoch) ||
+      epoch < 0 ||
+      typeof updatedAtIso !== 'string' ||
+      typeof storedSha256 !== 'string'
+    ) {
+      throw new OpcError('VALIDATION_ERROR', 'External recovery_epoch anchor envelope is malformed', {
+        companyId: validCid,
+      });
+    }
+
+    if (schemaVersion === 1) {
+      const expectedSha = sha256Canonical({
+        schemaVersion: 1,
+        companyId: validCid,
+        epoch,
+        updatedAtIso,
+      });
+      if (storedSha256 !== expectedSha) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          'External recovery_epoch anchor checksum mismatch (tampering detected)',
+          { companyId: validCid },
+        );
+      }
+      return {
+        recoveryEpoch: epoch,
+        activeOwnerTargetId: null,
+        activeOwnerEpoch: null,
+        handoverCompletedAtIso: null,
+        previousActiveOwnerEpoch: null,
+        pendingPriorOwnerFencingTargetId: null,
+      };
+    }
+
+    const activeOwnerTargetId = parsed['activeOwnerTargetId'];
+    const activeOwnerEpoch = parsed['activeOwnerEpoch'];
+    const handoverCompletedAtIso = parsed['handoverCompletedAtIso'];
+    if (
+      (activeOwnerTargetId !== null &&
+        (typeof activeOwnerTargetId !== 'string' || activeOwnerTargetId.trim().length === 0)) ||
+      (activeOwnerEpoch !== null &&
+        (typeof activeOwnerEpoch !== 'number' ||
+          !Number.isSafeInteger(activeOwnerEpoch) ||
+          activeOwnerEpoch < 0)) ||
+      (handoverCompletedAtIso !== null && typeof handoverCompletedAtIso !== 'string')
+    ) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'External recovery_epoch authority ownership fields are malformed',
+        { companyId: validCid },
+      );
+    }
+
+    if (schemaVersion === 2) {
+      const expectedSha = sha256Canonical({
+        schemaVersion: 2,
+        companyId: validCid,
+        epoch,
+        activeOwnerTargetId,
+        activeOwnerEpoch,
+        handoverCompletedAtIso,
+        updatedAtIso,
+      });
+      if (storedSha256 !== expectedSha) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          'External recovery_epoch anchor checksum mismatch (tampering detected)',
+          { companyId: validCid },
+        );
+      }
+      return {
+        recoveryEpoch: epoch,
+        activeOwnerTargetId,
+        activeOwnerEpoch,
+        handoverCompletedAtIso,
+        previousActiveOwnerEpoch: null,
+        pendingPriorOwnerFencingTargetId: null,
+      };
+    }
+
+    const previousActiveOwnerEpoch = parsed['previousActiveOwnerEpoch'];
+    const pendingPriorOwnerFencingTargetId = parsed['pendingPriorOwnerFencingTargetId'];
+    if (
+      (previousActiveOwnerEpoch !== null &&
+        (typeof previousActiveOwnerEpoch !== 'number' ||
+          !Number.isSafeInteger(previousActiveOwnerEpoch) ||
+          previousActiveOwnerEpoch < 0)) ||
+      (pendingPriorOwnerFencingTargetId !== null &&
+        (typeof pendingPriorOwnerFencingTargetId !== 'string' ||
+          pendingPriorOwnerFencingTargetId.trim().length === 0))
+    ) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'External recovery_epoch authority fencing fields are malformed',
+        { companyId: validCid },
+      );
+    }
+
+    const expectedSha = sha256Canonical({
+      schemaVersion: 3,
+      companyId: validCid,
+      epoch,
+      activeOwnerTargetId,
+      activeOwnerEpoch,
+      handoverCompletedAtIso,
+      previousActiveOwnerEpoch,
+      pendingPriorOwnerFencingTargetId,
+      updatedAtIso,
+    });
+    if (storedSha256 !== expectedSha) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'External recovery_epoch anchor checksum mismatch (tampering detected)',
+        { companyId: validCid },
+      );
+    }
+    return {
+      recoveryEpoch: epoch,
+      activeOwnerTargetId,
+      activeOwnerEpoch,
+      handoverCompletedAtIso,
+      previousActiveOwnerEpoch,
+      pendingPriorOwnerFencingTargetId,
+    };
+  }
+
+  async readAnchorEpoch(cid: CompanyId): Promise<number> {
+    const state = await this.readAuthorityState(cid);
+    return state.recoveryEpoch;
+  }
+
+  async #writeAuthorityStateAtomic(
+    validCid: CompanyId,
+    nextState: ExternalRecoveryAuthorityState,
+  ): Promise<ExternalRecoveryAuthorityState> {
+    await mkdir(this.anchorDir, { recursive: true });
+    const updatedAtIso = new Date().toISOString();
+    const sha256 = sha256Canonical({
+      schemaVersion: 3,
+      companyId: validCid,
+      epoch: nextState.recoveryEpoch,
+      activeOwnerTargetId: nextState.activeOwnerTargetId,
+      activeOwnerEpoch: nextState.activeOwnerEpoch,
+      handoverCompletedAtIso: nextState.handoverCompletedAtIso,
+      previousActiveOwnerEpoch: nextState.previousActiveOwnerEpoch,
+      pendingPriorOwnerFencingTargetId: nextState.pendingPriorOwnerFencingTargetId,
+      updatedAtIso,
+    });
+    const payload = canonicalizeJson({
+      schemaVersion: 3,
+      companyId: validCid,
+      epoch: nextState.recoveryEpoch,
+      activeOwnerTargetId: nextState.activeOwnerTargetId,
+      activeOwnerEpoch: nextState.activeOwnerEpoch,
+      handoverCompletedAtIso: nextState.handoverCompletedAtIso,
+      previousActiveOwnerEpoch: nextState.previousActiveOwnerEpoch,
+      pendingPriorOwnerFencingTargetId: nextState.pendingPriorOwnerFencingTargetId,
+      updatedAtIso,
+      sha256,
+    });
+    const targetPath = this.#resolveAnchorFilePath(validCid);
+    const tempPath = join(this.anchorDir, `.${validCid.toLowerCase()}.${randomUUID()}.tmp`);
+    const handle = await open(tempPath, 'wx');
+    try {
+      await handle.writeFile(payload, 'utf8');
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    try {
+      await rename(tempPath, targetPath);
+    } catch (err) {
+      await rm(tempPath, { force: true }).catch(() => undefined);
+      throw err;
+    }
+    return nextState;
+  }
+
+  #resolveLockFilePath(validCid: CompanyId): string {
+    return join(this.anchorDir, `.${validCid.toLowerCase()}.lock`);
+  }
+
+  #resolveReclaimCoordPath(validCid: CompanyId): string {
+    return join(this.anchorDir, `.${validCid.toLowerCase()}.lock.coord`);
+  }
+
+  async #withReclaimCoordinatorLock<T>(validCid: CompanyId, fn: () => Promise<T>): Promise<T> {
+    await mkdir(this.anchorDir, { recursive: true });
+    const coordPath = this.#resolveReclaimCoordPath(validCid);
+    const deadlineMs = Date.now() + Math.min(5_000, this.#lockAcquireTimeoutMs);
+    const coordToken = randomUUID();
+    const localHost = hostname();
+
+    while (true) {
+      try {
+        const coordHandle = await open(coordPath, 'wx');
+        try {
+          await coordHandle.writeFile(
+            JSON.stringify({ token: coordToken, pid: process.pid, host: localHost }),
+            'utf8',
+          );
+          await coordHandle.sync();
+        } finally {
+          await coordHandle.close();
+        }
+        try {
+          return await fn();
+        } finally {
+          try {
+            const raw = await readFile(coordPath, 'utf8');
+            const parsed = JSON.parse(raw) as { readonly token?: unknown };
+            if (parsed.token === coordToken) {
+              await rm(coordPath, { force: true }).catch(() => undefined);
+            }
+          } catch {
+            // Already absent.
+          }
+        }
+      } catch (error) {
+        if (!isErrnoException(error) || error.code !== 'EEXIST') {
+          throw error;
+        }
+        try {
+          const info = await stat(coordPath);
+          if (Date.now() - info.mtimeMs > 5_000) {
+            const raw = await readFile(coordPath, 'utf8').catch(() => '');
+            let ownerAlive = false;
+            try {
+              const parsed = JSON.parse(raw) as { readonly pid?: unknown; readonly host?: unknown };
+              if (
+                parsed.host === localHost &&
+                typeof parsed.pid === 'number' &&
+                isProcessAlive(parsed.pid)
+              ) {
+                ownerAlive = true;
+              }
+            } catch {
+              ownerAlive = false;
+            }
+            if (!ownerAlive) {
+              await rm(coordPath, { force: true }).catch(() => undefined);
+              continue;
+            }
+          }
+        } catch {
+          continue;
+        }
+        if (Date.now() >= deadlineMs) {
+          throw new OpcError(
+            'RESOURCE_BUSY',
+            `Timed out acquiring lock coordinator for company ${validCid}`,
+            { companyId: validCid, coordPath },
+          );
+        }
+        await new Promise((resolveDelay) => setTimeout(resolveDelay, 5));
+      }
+    }
+  }
+
+  async #acquireCrossProcessLock(validCid: CompanyId): Promise<() => Promise<void>> {
+    await mkdir(this.anchorDir, { recursive: true });
+    const lockPath = this.#resolveLockFilePath(validCid);
+    const deadlineMs = Date.now() + this.#lockAcquireTimeoutMs;
+    const myToken = randomUUID();
+    const localHost = hostname();
+    const renewIntervalMs = Math.max(15, Math.floor(this.#lockLeaseMs / 3));
+
+    while (true) {
+      try {
+        const handle = await open(lockPath, 'wx');
+        try {
+          await handle.writeFile(
+            JSON.stringify({
+              token: myToken,
+              pid: process.pid,
+              host: localHost,
+              leaseMs: this.#lockLeaseMs,
+              acquiredAtIso: new Date().toISOString(),
+            }),
+            'utf8',
+          );
+          await handle.sync();
+        } catch (writeErr) {
+          await handle.close().catch(() => undefined);
+          await rm(lockPath, { force: true }).catch(() => undefined);
+          throw writeErr;
+        }
+
+        // Continuously renew lease mtime while the holder is live so long-running
+        // transactions never lose exclusivity after lockLeaseMs (F-003).
+        let released = false;
+        let renewing = false;
+        const renewTimer = setInterval(() => {
+          if (released || renewing) {
+            return;
+          }
+          renewing = true;
+          const now = new Date();
+          void handle
+            .utimes(now, now)
+            .catch(() => undefined)
+            .finally(() => {
+              renewing = false;
+            });
+        }, renewIntervalMs);
+        renewTimer.unref();
+
+        return async () => {
+          if (released) {
+            return;
+          }
+          released = true;
+          clearInterval(renewTimer);
+          await this.#withReclaimCoordinatorLock(validCid, async () => {
+            let waitTries = 0;
+            while (renewing && waitTries < 40) {
+              waitTries += 1;
+              await new Promise((r) => setTimeout(r, 5));
+            }
+            let ownedByMe = false;
+            try {
+              const raw = await readFile(lockPath, 'utf8');
+              const parsed = JSON.parse(raw) as { readonly token?: unknown };
+              ownedByMe = parsed.token === myToken;
+            } catch {
+              ownedByMe = false;
+            }
+            await handle.close().catch(() => undefined);
+            if (ownedByMe) {
+              await rm(lockPath, { force: true }).catch(() => undefined);
+            }
+          });
+        };
+      } catch (error) {
+        if (!isErrnoException(error) || error.code !== 'EEXIST') {
+          throw error;
+        }
+        try {
+          const info = await stat(lockPath);
+          if (Date.now() - info.mtimeMs > this.#lockLeaseMs) {
+            const raw = await readFile(lockPath, 'utf8').catch(() => '');
+            let parsed: {
+              readonly token?: unknown;
+              readonly pid?: unknown;
+              readonly host?: unknown;
+            } | null = null;
+            try {
+              parsed = JSON.parse(raw) as {
+                readonly token?: unknown;
+                readonly pid?: unknown;
+                readonly host?: unknown;
+              };
+            } catch {
+              parsed = null;
+            }
+            const observedToken =
+              parsed !== null && typeof parsed.token === 'string' ? parsed.token : null;
+            const holderSameHostAlive =
+              parsed !== null &&
+              parsed.host === localHost &&
+              typeof parsed.pid === 'number' &&
+              isProcessAlive(parsed.pid);
+
+            // Never steal a lock owned by a live holder process (F-003).
+            if (!holderSameHostAlive) {
+              // Serialize stale reclamation through the coordinator lock and re-verify
+              // the exact token + liveness before removal so replacement locks can never
+              // be deleted or renamed (F-008).
+              await this.#withReclaimCoordinatorLock(validCid, async () => {
+                let latestInfo;
+                try {
+                  latestInfo = await stat(lockPath);
+                } catch {
+                  return;
+                }
+                if (Date.now() - latestInfo.mtimeMs <= this.#lockLeaseMs) {
+                  return;
+                }
+                const latestRaw = await readFile(lockPath, 'utf8').catch(() => '');
+                let latestParsed: {
+                  readonly token?: unknown;
+                  readonly pid?: unknown;
+                  readonly host?: unknown;
+                } | null = null;
+                try {
+                  latestParsed = JSON.parse(latestRaw) as {
+                    readonly token?: unknown;
+                    readonly pid?: unknown;
+                    readonly host?: unknown;
+                  };
+                } catch {
+                  latestParsed = null;
+                }
+                const latestToken =
+                  latestParsed !== null && typeof latestParsed.token === 'string'
+                    ? latestParsed.token
+                    : null;
+                if (latestToken !== observedToken) {
+                  return;
+                }
+                if (
+                  latestParsed !== null &&
+                  latestParsed.host === localHost &&
+                  typeof latestParsed.pid === 'number' &&
+                  isProcessAlive(latestParsed.pid)
+                ) {
+                  return;
+                }
+                await rm(lockPath, { force: true }).catch(() => undefined);
+              });
+              continue;
+            }
+          }
+        } catch {
+          continue;
+        }
+        if (Date.now() >= deadlineMs) {
+          throw new OpcError(
+            'RESOURCE_BUSY',
+            `Timed out acquiring external recovery authority lock for company ${validCid}`,
+            { companyId: validCid, lockPath },
+          );
+        }
+        await new Promise((resolveDelay) => setTimeout(resolveDelay, 10));
+      }
+    }
+  }
+
+  async #runSerialized<T>(validCid: CompanyId, fn: () => Promise<T>): Promise<T> {
+    const held = this.#heldCompanyLocks.getStore();
+    if (held !== undefined && held.has(validCid)) {
+      return await fn();
+    }
+    const prev = this.#companyQueues.get(validCid) ?? Promise.resolve();
+    const run = prev
+      .catch(() => undefined)
+      .then(async () => {
+        const releaseLock = await this.#acquireCrossProcessLock(validCid);
+        try {
+          const nextHeld = new Set(held ?? []);
+          nextHeld.add(validCid);
+          return await this.#heldCompanyLocks.run(nextHeld, fn);
+        } finally {
+          await releaseLock();
+        }
+      });
+    this.#companyQueues.set(validCid, run);
+    try {
+      return await run;
+    } finally {
+      if (this.#companyQueues.get(validCid) === run) {
+        this.#companyQueues.delete(validCid);
+      }
+    }
+  }
+
+  async withCompanyFence<T>(cid: CompanyId, fn: () => Promise<T>): Promise<T> {
+    const validCid = companyId(cid);
+    return await this.#runSerialized(validCid, fn);
+  }
+
+  async advanceAnchorEpochTransition(
+    cid: CompanyId,
+    minNextEpoch: number,
+  ): Promise<ExternalAuthorityAdvanceTransition> {
+    const validCid = companyId(cid);
+    const validMinNext = assertNonNegativeSafeInt(minNextEpoch, 'minNextEpoch');
+    return await this.#runSerialized(validCid, async () => {
+      const previousState = await this.readAuthorityState(validCid);
+      const nextEpoch = Math.max(previousState.recoveryEpoch, validMinNext);
+      const epochAdvanced = nextEpoch > previousState.recoveryEpoch;
+      const pendingPriorOwner = epochAdvanced
+        ? (previousState.activeOwnerTargetId ?? previousState.pendingPriorOwnerFencingTargetId)
+        : previousState.pendingPriorOwnerFencingTargetId;
+      const nextState = await this.#writeAuthorityStateAtomic(validCid, {
+        recoveryEpoch: nextEpoch,
+        // Advancing to a new epoch immediately revokes any prior target ownership until confirmed handover completes.
+        activeOwnerTargetId: epochAdvanced ? null : previousState.activeOwnerTargetId,
+        activeOwnerEpoch: epochAdvanced ? null : previousState.activeOwnerEpoch,
+        handoverCompletedAtIso: epochAdvanced ? null : previousState.handoverCompletedAtIso,
+        previousActiveOwnerEpoch: epochAdvanced ? null : previousState.previousActiveOwnerEpoch,
+        pendingPriorOwnerFencingTargetId: pendingPriorOwner,
+      });
+      return { previousState, nextState };
+    });
+  }
+
+  async advanceAnchorEpoch(cid: CompanyId, minNextEpoch: number): Promise<number> {
+    const transition = await this.advanceAnchorEpochTransition(cid, minNextEpoch);
+    return transition.nextState.recoveryEpoch;
+  }
+
+  async commitHandoverOwner(
+    cid: CompanyId,
+    expectedEpoch: number,
+    targetId: string,
+  ): Promise<ExternalRecoveryAuthorityState> {
+    const validCid = companyId(cid);
+    const validExpectedEpoch = assertNonNegativeSafeInt(expectedEpoch, 'expectedEpoch');
+    const validTargetId = assertNonEmptyText(targetId, 'targetId');
+    return await this.#runSerialized(validCid, async () => {
+      const current = await this.readAuthorityState(validCid);
+      if (current.recoveryEpoch !== validExpectedEpoch) {
+        throw new OpcError(
+          'CONFLICT_CAS',
+          `External recovery authority epoch moved before handover commit (expected ${validExpectedEpoch}, actual ${current.recoveryEpoch})`,
+          {
+            companyId: validCid,
+            expectedEpoch: validExpectedEpoch,
+            actualEpoch: current.recoveryEpoch,
+            targetId: validTargetId,
+          },
+        );
+      }
+      if (
+        current.activeOwnerEpoch === validExpectedEpoch &&
+        current.activeOwnerTargetId !== null &&
+        current.activeOwnerTargetId !== validTargetId
+      ) {
+        throw new OpcError(
+          'CONFLICT_CAS',
+          `External recovery authority epoch ${validExpectedEpoch} is already owned by target ${current.activeOwnerTargetId}`,
+          {
+            companyId: validCid,
+            expectedEpoch: validExpectedEpoch,
+            existingOwnerTargetId: current.activeOwnerTargetId,
+            requestedTargetId: validTargetId,
+          },
+        );
+      }
+      const completedAtIso = current.handoverCompletedAtIso ?? new Date().toISOString();
+      return await this.#writeAuthorityStateAtomic(validCid, {
+        recoveryEpoch: validExpectedEpoch,
+        activeOwnerTargetId: validTargetId,
+        activeOwnerEpoch: validExpectedEpoch,
+        handoverCompletedAtIso: completedAtIso,
+        previousActiveOwnerEpoch: null,
+        pendingPriorOwnerFencingTargetId: null,
+      });
+    });
+  }
+
+  async advanceActiveOwnerEpoch(
+    cid: CompanyId,
+    expectedEpoch: number,
+    targetId: string,
+    nextEpoch: number,
+  ): Promise<ExternalRecoveryAuthorityState> {
+    const validCid = companyId(cid);
+    const validExpectedEpoch = assertNonNegativeSafeInt(expectedEpoch, 'expectedEpoch');
+    const validTargetId = assertNonEmptyText(targetId, 'targetId');
+    const validNextEpoch = assertNonNegativeSafeInt(nextEpoch, 'nextEpoch');
+    if (validNextEpoch <= validExpectedEpoch) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `nextEpoch (${validNextEpoch}) must exceed expectedEpoch (${validExpectedEpoch})`,
+      );
+    }
+    return await this.#runSerialized(validCid, async () => {
+      const current = await this.readAuthorityState(validCid);
+      if (
+        current.recoveryEpoch !== validExpectedEpoch ||
+        current.activeOwnerTargetId !== validTargetId ||
+        current.activeOwnerEpoch !== validExpectedEpoch
+      ) {
+        throw new OpcError(
+          'FORBIDDEN',
+          `External recovery authority ownership mismatch while advancing active owner epoch for target '${validTargetId}'`,
+          {
+            companyId: validCid,
+            targetId: validTargetId,
+            expectedEpoch: validExpectedEpoch,
+            actualEpoch: current.recoveryEpoch,
+            actualOwnerTargetId: current.activeOwnerTargetId,
+            actualOwnerEpoch: current.activeOwnerEpoch,
+          },
+        );
+      }
+      return await this.#writeAuthorityStateAtomic(validCid, {
+        recoveryEpoch: validNextEpoch,
+        activeOwnerTargetId: validTargetId,
+        activeOwnerEpoch: validNextEpoch,
+        handoverCompletedAtIso: current.handoverCompletedAtIso ?? new Date().toISOString(),
+        previousActiveOwnerEpoch: validExpectedEpoch,
+        pendingPriorOwnerFencingTargetId: null,
+      });
+    });
+  }
+}
+
+function buildTargetDatabaseUrl(sourcePool: Pool, targetDbName: string): string {
+  const opts = (sourcePool as unknown as { readonly options?: PoolConfig }).options ?? {};
+  if (typeof opts.connectionString === 'string' && opts.connectionString.trim().length > 0) {
+    const parsed = new URL(opts.connectionString);
+    parsed.pathname = `/${targetDbName}`;
+    return parsed.toString();
+  }
+  const user = encodeURIComponent(opts.user ?? 'postgres');
+  const password =
+    typeof opts.password === 'string' && opts.password.length > 0
+      ? `:${encodeURIComponent(opts.password)}`
+      : '';
+  const host = opts.host ?? '127.0.0.1';
+  const port = opts.port ?? 5432;
+  return `postgresql://${user}${password}@${host}:${port}/${targetDbName}`;
+}
+
+/**
+ * Provisions a brand-new independent empty PostgreSQL database and brand-new empty
+ * `LocalArtifactStore` directory on the same PostgreSQL server for genuine end-to-end DR restore.
+ */
+export async function createEphemeralPgRestoreTarget(params: {
+  readonly sourcePool: Pool;
+  readonly migrationsDir?: string | undefined;
+  readonly artifactBaseDir?: string | undefined;
+  readonly label?: string | undefined;
+}): Promise<DisasterRecoveryRestoreTarget> {
+  const suffix = randomUUID().replace(/-/g, '').slice(0, 16);
+  const rawPrefix = params.label ? params.label.toLowerCase().replace(/[^a-z0-9_]/g, '_') : 'opc_dr';
+  const safePrefix = rawPrefix.slice(0, 24) || 'opc_dr';
+  const dbName = `${safePrefix}_restore_${suffix}`;
+  if (!SAFE_PG_IDENTIFIER_REGEX.test(dbName)) {
+    throw new OpcError('VALIDATION_ERROR', `Generated invalid target database identifier: ${dbName}`);
+  }
+
+  await params.sourcePool.query(`CREATE DATABASE "${dbName}"`);
+  const targetUrl = buildTargetDatabaseUrl(params.sourcePool, dbName);
+  const targetPool = createPgPool(targetUrl);
+  const artifactRoot = join(params.artifactBaseDir ?? tmpdir(), `opc-dr-store-${dbName}`);
+  await mkdir(artifactRoot, { recursive: true });
+  const targetStore = new LocalArtifactStore(artifactRoot);
+
+  const adminUrl = buildTargetDatabaseUrl(params.sourcePool, 'postgres');
+
+  const cleanup = async (): Promise<void> => {
+    await targetPool.end().catch(() => undefined);
+    const adminPool = createPgPool(adminUrl);
+    try {
+      await adminPool
+        .query(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`)
+        .catch(async () => {
+          await adminPool
+            .query(
+              `SELECT pg_terminate_backend(pid)
+               FROM pg_stat_activity
+               WHERE datname = $1 AND pid <> pg_backend_pid()`,
+              [dbName],
+            )
+            .catch(() => undefined);
+          await adminPool.query(`DROP DATABASE IF EXISTS "${dbName}"`).catch(() => undefined);
+        });
+    } finally {
+      await adminPool.end().catch(() => undefined);
+    }
+    await rm(artifactRoot, { recursive: true, force: true }).catch(() => undefined);
+  };
+
+  return {
+    pool: targetPool,
+    artifactStore: targetStore,
+    targetId: dbName,
+    migrationsDir: params.migrationsDir ?? DEFAULT_DR_MIGRATIONS_DIR,
+    cleanup,
+  };
+}
+
+function assertSafePgIdentifier(name: string, label: string): string {
+  if (!SAFE_PG_IDENTIFIER_REGEX.test(name)) {
+    throw new OpcError('VALIDATION_ERROR', `Unsafe PostgreSQL identifier in ${label}: ${name}`);
+  }
+  return name;
+}
+
+/**
+ * Discovers all `opc.*` base tables in deterministic FK-topological order and dumps all rows
+ * belonging to `targetCompanyId` losslessly via `to_jsonb` (excluding `GENERATED ALWAYS` columns).
+ */
+async function captureTenantTableDumpInTx(
+  client: PoolClient,
+  targetCompanyId: CompanyId,
+): Promise<readonly BackupManifestTableDumpEntry[]> {
+  const tablesRes = await client.query<{ readonly table_name: string }>(
+    `SELECT table_name
+     FROM information_schema.tables
+     WHERE table_schema = 'opc' AND table_type = 'BASE TABLE'
+     ORDER BY table_name ASC`,
+  );
+  const allTables = tablesRes.rows.map((r) => assertSafePgIdentifier(r.table_name, 'table_name'));
+  const tableSet = new Set(allTables);
+
+  const colsRes = await client.query<{
+    readonly table_name: string;
+    readonly column_name: string;
+    readonly is_generated: string;
+  }>(
+    `SELECT table_name, column_name, is_generated
+     FROM information_schema.columns
+     WHERE table_schema = 'opc'
+     ORDER BY table_name ASC, ordinal_position ASC`,
+  );
+  const nonGeneratedColsByTable = new Map<string, string[]>();
+  const hasCompanyIdCol = new Set<string>();
+  for (const row of colsRes.rows) {
+    if (!tableSet.has(row.table_name)) {
+      continue;
+    }
+    const col = assertSafePgIdentifier(row.column_name, 'column_name');
+    if (col === 'company_id') {
+      hasCompanyIdCol.add(row.table_name);
+    }
+    if (row.is_generated === 'NEVER') {
+      let list = nonGeneratedColsByTable.get(row.table_name);
+      if (list === undefined) {
+        list = [];
+        nonGeneratedColsByTable.set(row.table_name, list);
+      }
+      list.push(col);
+    }
+  }
+
+  // Build FK dependency graph across schema `opc` for deterministic topological ordering.
+  const fkRes = await client.query<{
+    readonly child_table: string;
+    readonly parent_table: string;
+  }>(
+    `SELECT DISTINCT child_rel.relname AS child_table, parent_rel.relname AS parent_table
+     FROM pg_constraint con
+     JOIN pg_class child_rel ON child_rel.oid = con.conrelid
+     JOIN pg_namespace child_ns ON child_ns.oid = child_rel.relnamespace
+     JOIN pg_class parent_rel ON parent_rel.oid = con.confrelid
+     JOIN pg_namespace parent_ns ON parent_ns.oid = parent_rel.relnamespace
+     WHERE con.contype = 'f'
+       AND child_ns.nspname = 'opc'
+       AND parent_ns.nspname = 'opc'`,
+  );
+
+  const inDegree = new Map<string, number>();
+  const dependents = new Map<string, Set<string>>();
+  for (const t of allTables) {
+    inDegree.set(t, 0);
+    dependents.set(t, new Set());
+  }
+  for (const fk of fkRes.rows) {
+    if (
+      fk.child_table === fk.parent_table ||
+      !tableSet.has(fk.child_table) ||
+      !tableSet.has(fk.parent_table)
+    ) {
+      continue;
+    }
+    const deps = dependents.get(fk.parent_table)!;
+    if (!deps.has(fk.child_table)) {
+      deps.add(fk.child_table);
+      inDegree.set(fk.child_table, (inDegree.get(fk.child_table) ?? 0) + 1);
+    }
+  }
+
+  const orderedTables: string[] = [];
+  const remaining = new Set(allTables);
+  while (remaining.size > 0) {
+    const ready = [...remaining]
+      .filter((t) => (inDegree.get(t) ?? 0) === 0)
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const nextBatch =
+      ready.length > 0
+        ? [ready[0]!]
+        : [[...remaining].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))[0]!];
+    for (const current of nextBatch) {
+      remaining.delete(current);
+      orderedTables.push(current);
+      for (const dep of dependents.get(current) ?? []) {
+        if (remaining.has(dep)) {
+          inDegree.set(dep, Math.max(0, (inDegree.get(dep) ?? 1) - 1));
+        }
+      }
+    }
+  }
+
+  const entries: BackupManifestTableDumpEntry[] = [];
+  for (const tableName of orderedTables) {
+    const cols = nonGeneratedColsByTable.get(tableName) ?? [];
+    if (cols.length === 0) {
+      continue;
+    }
+    let whereSql: string;
+    if (tableName === 'company') {
+      whereSql = 'WHERE id = $1';
+    } else if (hasCompanyIdCol.has(tableName)) {
+      whereSql = 'WHERE company_id = $1';
+    } else {
+      continue;
+    }
+    const dumpRes = await client.query<{
+      readonly rows_json: string;
+      readonly row_count: string;
+    }>(
+      `SELECT COALESCE(jsonb_agg(to_jsonb(sub))::text, '[]') AS rows_json,
+              COUNT(*)::text AS row_count
+       FROM (
+         SELECT * FROM opc."${tableName}" ${whereSql} ORDER BY 1
+       ) sub`,
+      [targetCompanyId],
+    );
+    const rowCount = Number.parseInt(dumpRes.rows[0]?.row_count ?? '0', 10);
+    if (rowCount === 0) {
+      continue;
+    }
+    const rowsJson = dumpRes.rows[0]!.rows_json;
+    entries.push({
+      tableName,
+      columns: cols,
+      rowCount,
+      sha256: sha256Hex(rowsJson),
+      rowsJson,
+    });
+  }
+  return entries;
+}
+
+interface PostBackupRevocationReplayBundle {
+  readonly revocationsJson: string;
+  readonly revocationIds: readonly string[];
+  readonly revisionsJson: string;
+  readonly revisionColumns: readonly string[];
+  readonly invalidatedHeads: readonly {
+    readonly memoryId: string;
+    readonly currentVersion: number;
+    readonly latestStatus: string;
+    readonly revocationEpoch: number;
+    readonly stale: boolean;
+  }[];
+  readonly quarantinedCapabilityIds: readonly string[];
+}
+
+async function capturePostBackupRevocationsInTx(
+  client: PoolClient,
+  targetCompanyId: CompanyId,
+  snapshotRevocationIds: readonly string[],
+): Promise<PostBackupRevocationReplayBundle> {
+  const revRes = await client.query<{
+    readonly rows_json: string;
+    readonly ids: readonly string[] | null;
+  }>(
+    `SELECT COALESCE(jsonb_agg(to_jsonb(sub))::text, '[]') AS rows_json,
+            ARRAY_AGG(sub.id) AS ids
+     FROM (
+       SELECT *
+       FROM opc.memory_revocation
+       WHERE company_id = $1
+         AND NOT (id = ANY($2::uuid[]))
+       ORDER BY revocation_epoch ASC, id ASC
+     ) sub`,
+    [targetCompanyId, snapshotRevocationIds],
+  );
+  const revocationIds = (revRes.rows[0]?.ids ?? []).filter((id): id is string => typeof id === 'string');
+  const revocationsJson = revRes.rows[0]?.rows_json ?? '[]';
+
+  if (revocationIds.length === 0) {
+    return {
+      revocationsJson: '[]',
+      revocationIds: [],
+      revisionsJson: '[]',
+      revisionColumns: [],
+      invalidatedHeads: [],
+      quarantinedCapabilityIds: [],
+    };
+  }
+
+  const headRes = await client.query<{
+    readonly memory_id: string;
+    readonly current_version: string | number;
+    readonly latest_status: string;
+    readonly revocation_epoch: string | number;
+    readonly stale: boolean;
+  }>(
+    `SELECT memory_id, current_version, latest_status, revocation_epoch, stale
+     FROM opc.memory_head
+     WHERE company_id = $1
+       AND (revocation_epoch > 0 OR stale = true OR latest_status IN ('INVALIDATED', 'DELETED'))
+     ORDER BY memory_id ASC`,
+    [targetCompanyId],
+  );
+  const invalidatedHeads = headRes.rows.map((h) => ({
+    memoryId: h.memory_id,
+    currentVersion: parseSafeIntColumn(h.current_version, 'memory_head.current_version'),
+    latestStatus: h.latest_status,
+    revocationEpoch: parseSafeIntColumn(h.revocation_epoch, 'memory_head.revocation_epoch'),
+    stale: h.stale,
+  }));
+
+  const affectedMemoryIds = invalidatedHeads.map((h) => h.memoryId);
+  let revisionsJson = '[]';
+  let revisionColumns: string[] = [];
+  if (affectedMemoryIds.length > 0) {
+    const revColRes = await client.query<{ readonly column_name: string }>(
+      `SELECT column_name
+       FROM information_schema.columns
+       WHERE table_schema = 'opc'
+         AND table_name = 'memory_revision'
+         AND is_generated = 'NEVER'
+       ORDER BY ordinal_position ASC`,
+    );
+    revisionColumns = revColRes.rows.map((r) => assertSafePgIdentifier(r.column_name, 'memory_revision.col'));
+    const memRevRes = await client.query<{ readonly rows_json: string }>(
+      `SELECT COALESCE(jsonb_agg(to_jsonb(sub))::text, '[]') AS rows_json
+       FROM (
+         SELECT *
+         FROM opc.memory_revision
+         WHERE company_id = $1
+           AND memory_id = ANY($2::uuid[])
+         ORDER BY memory_id ASC, version ASC
+       ) sub`,
+      [targetCompanyId, affectedMemoryIds],
+    );
+    revisionsJson = memRevRes.rows[0]?.rows_json ?? '[]';
+  }
+
+  const capHeadRes = await client.query<{ readonly capability_id: string }>(
+    `SELECT capability_id
+     FROM opc.capability_head
+     WHERE company_id = $1 AND quarantined = true
+     ORDER BY capability_id ASC`,
+    [targetCompanyId],
+  );
+
+  return {
+    revocationsJson,
+    revocationIds,
+    revisionsJson,
+    revisionColumns,
+    invalidatedHeads,
+    quarantinedCapabilityIds: capHeadRes.rows.map((r) => r.capability_id),
+  };
+}
+
 // ============================================================================
 // 1. Offline Deterministic Replay Debugger (DBG-01, DBG-02, DBG-T01..T12)
 // ============================================================================
@@ -683,6 +1960,12 @@ export async function runOfflineReplayDebug(
     });
   }
   const requestedMode = rawMode as ReplayMode;
+  if (input.observedCalls !== undefined) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      'observedCalls cannot be supplied by caller; authoritative trace is loaded from PostgreSQL',
+    );
+  }
 
   const fromParsed = parseStrictIsoTimestamp(input.fromIso, 'fromIso');
   const cutoffParsed = parseStrictIsoTimestamp(input.eventCutoffIso, 'eventCutoffIso');
@@ -736,19 +2019,16 @@ export async function runOfflineReplayDebug(
   );
 
   const expectedTraceRefs = extractMemoryAndSourceRefsFromTraceCalls(input.expectedFixtureCalls);
-  const observedTraceRefs = extractMemoryAndSourceRefsFromTraceCalls(input.observedCalls);
   const preflightMemoryIds = [
     ...new Set<MemoryId>([
       ...explicitMemoryIds,
       ...expectedTraceRefs.memoryIds,
-      ...observedTraceRefs.memoryIds,
     ]),
   ].sort();
   const preflightSourceRefs = [
     ...new Set<string>([
       ...explicitSourceRefs,
       ...expectedTraceRefs.sourceRefs,
-      ...observedTraceRefs.sourceRefs,
     ]),
   ].sort();
 
@@ -762,7 +2042,7 @@ export async function runOfflineReplayDebug(
     limit,
     hasBreakpoint: breakpointConfig !== null,
     expectedFixtureCount: input.expectedFixtureCalls?.length ?? null,
-    observedCallsCount: input.observedCalls?.length ?? null,
+    observedCallsCount: null,
     referencedMemoryIds: preflightMemoryIds,
     referencedSourceRefs: preflightSourceRefs,
     inspectReceiptMemoryRefs,
@@ -1210,10 +2490,36 @@ export async function runOfflineReplayDebug(
             }
           }
 
-          // Strict trace sequence verification (DBG-T01, DBG-T02).
-          const observedCalls = input.observedCalls ?? dbObservedCalls;
-          const expectedCalls = input.expectedFixtureCalls ?? observedCalls;
-          const traceVerification = verifyReplayTraceSequence(expectedCalls, observedCalls);
+          // Strict trace sequence verification (DBG-T01, DBG-T02):
+          // NEVER self-compare observedCalls against itself, and NEVER accept caller-spoofed observedCalls.
+          const observedCalls = dbObservedCalls;
+          let traceDiverged = false;
+          let traceDivergenceIndex: number | null = null;
+          let traceDivergenceReason: string | null = null;
+          let traceVerifiedCount = 0;
+          let traceVerificationCode: ReplayTraceVerificationView['code'] = 'NOT_APPLICABLE';
+
+          if (input.expectedFixtureCalls !== undefined) {
+            const traceVerification = verifyReplayTraceSequence(
+              input.expectedFixtureCalls,
+              observedCalls,
+            );
+            traceDiverged = traceVerification.diverged;
+            traceDivergenceIndex = traceVerification.valid
+              ? null
+              : traceVerification.divergenceIndex;
+            traceDivergenceReason = traceVerification.valid ? null : traceVerification.reason;
+            traceVerifiedCount = traceVerification.valid ? traceVerification.verifiedCount : 0;
+            traceVerificationCode = traceVerification.valid ? 'MATCHED' : 'DIVERGED';
+          } else if (safeMode === 'OFFLINE_REPLAY') {
+            traceDiverged = true;
+            traceDivergenceIndex = 0;
+            traceDivergenceReason =
+              'MISSING_FIXTURE: expectedFixtureCalls is required for deterministic offline replay';
+            traceVerificationCode = 'MISSING_FIXTURE';
+            allowed = false;
+            blockingReasons = [...blockingReasons, 'MISSING_FIXTURE'];
+          }
 
           // Read-only ledger invariant verification: BigInt envelope conservation & commercial_fact digests.
           const envRes = await tx.client.query<{
@@ -1278,7 +2584,7 @@ export async function runOfflineReplayDebug(
 
           const valid =
             allowed &&
-            !traceVerification.diverged &&
+            !traceDiverged &&
             envelopeConservationOk &&
             commercialFactDigestsOk;
 
@@ -1286,9 +2592,16 @@ export async function runOfflineReplayDebug(
             companyId: tx.companyId,
             mode: safeMode,
             valid,
-            diverged: traceVerification.diverged,
-            divergenceIndex: traceVerification.valid ? null : traceVerification.divergenceIndex,
-            divergenceReason: traceVerification.valid ? null : traceVerification.reason,
+            diverged: traceDiverged,
+            divergenceIndex: traceDivergenceIndex,
+            divergenceReason: traceDivergenceReason,
+            traceVerification: {
+              matched: !traceDiverged && traceVerificationCode !== 'MISSING_FIXTURE',
+              code: traceVerificationCode,
+              divergenceIndex: traceDivergenceIndex,
+              reason: traceDivergenceReason,
+              verifiedCount: traceVerifiedCount,
+            },
             allowed,
             breakpointBlocked,
             blockingReasons,
@@ -1299,7 +2612,7 @@ export async function runOfflineReplayDebug(
             checkedEnvelopeCount: envRes.rows.length,
             checkedCommercialFactCount: factRes.rows.length,
             checkedReceiptCount: receiptRes.rows.length,
-            verifiedCount: traceVerification.valid ? traceVerification.verifiedCount : 0,
+            verifiedCount: traceVerifiedCount,
             observedCalls,
             fromIso: fromParsed?.iso ?? null,
             eventCutoffIso: cutoffParsed?.iso ?? null,
@@ -1310,7 +2623,7 @@ export async function runOfflineReplayDebug(
             result,
             targetType: 'replay_debug',
             targetId: tx.companyId,
-            auditSummary: `Executed offline replay (${safeMode}): valid=${String(valid)}, diverged=${String(traceVerification.diverged)}, receipts=${receiptRes.rows.length}`,
+            auditSummary: `Executed offline replay (${safeMode}): valid=${String(valid)}, diverged=${String(traceDiverged)}, receipts=${receiptRes.rows.length}`,
           };
         },
       }),
@@ -2010,6 +3323,7 @@ export async function createVerifiedBackupSnapshot(
     companyId: input.companyId,
     actorPrincipalId: input.actorPrincipalId,
     idempotencyKey: input.idempotencyKey,
+    isolationLevel: 'REPEATABLE READ',
     payload: {
       action: 'create_verified_backup_snapshot',
       snapshotId: requestedSnapshotId,
@@ -2044,8 +3358,10 @@ export async function createVerifiedBackupSnapshot(
 
       // Fail closed if ANY registered artifact blob is missing or tampered on disk!
       const artifactEntries: BackupManifestArtifactEntry[] = [];
+      const artifactBlobs: BackupManifestArtifactBlob[] = [];
+      const seenBlobStorageRefs = new Set<string>();
       for (const art of artifactRes.rows) {
-        await artifactStore.readVerified(art.storage_ref, art.content_hash);
+        const verifiedBytes = await artifactStore.readVerified(art.storage_ref, art.content_hash);
         artifactEntries.push({
           artifactVersionId: art.id,
           taskId: art.task_id,
@@ -2055,6 +3371,15 @@ export async function createVerifiedBackupSnapshot(
           storageRef: art.storage_ref,
           byteLength: parseBigIntColumn(art.byte_length, 'artifact_version.byte_length').toString(),
         });
+        if (!seenBlobStorageRefs.has(art.storage_ref)) {
+          seenBlobStorageRefs.add(art.storage_ref);
+          artifactBlobs.push({
+            storageRef: art.storage_ref,
+            contentHash: art.content_hash,
+            byteLength: verifiedBytes.byteLength,
+            contentBase64: Buffer.from(verifiedBytes).toString('base64'),
+          });
+        }
       }
 
       const revRes = await tx.client.query<RawMemoryRevocationRow>(
@@ -2081,8 +3406,11 @@ export async function createVerifiedBackupSnapshot(
         tx.companyId,
       );
 
+      // Capture dependency-closed topological tenant table dump under company_guard FOR UPDATE.
+      const tableDump = await captureTenantTableDumpInTx(tx.client, tx.companyId);
+
       const manifestDoc: BackupManifestDocument = {
-        schemaVersion: 1,
+        schemaVersion: 2,
         snapshotId: assignedSnapshotId,
         companyId: tx.companyId,
         stopEpochAtBackup: tx.guard.stopEpoch,
@@ -2090,6 +3418,8 @@ export async function createVerifiedBackupSnapshot(
         createdAtIso: tx.nowIso,
         createdByPrincipalId: tx.actor.principalId,
         artifactVersions: artifactEntries,
+        artifactBlobs,
+        tableDump,
         memoryRevocations: revEntries,
         feedCuts: liveCuts,
         backupReceiptMeta: {
@@ -2162,6 +3492,73 @@ export async function createVerifiedBackupSnapshot(
       };
     },
   });
+}
+
+async function invalidateRevokedMemoryHeadsInTx(
+  client: PoolClient,
+  targetCompanyId: CompanyId,
+  nowIso: string,
+): Promise<number> {
+  const toInvalidate = await client.query<{
+    readonly memory_id: string;
+    readonly current_version: string | number;
+  }>(
+    `SELECT mh.memory_id, mh.current_version
+     FROM opc.memory_head mh
+     WHERE mh.company_id = $1
+       AND mh.latest_status = 'PROMOTED'
+       AND EXISTS (
+         SELECT 1
+         FROM opc.memory_revocation r
+         WHERE r.company_id = mh.company_id
+           AND (
+             r.memory_id = mh.memory_id
+             OR r.impacted_refs_json ? ('memory:' || mh.memory_id::text)
+             OR EXISTS (
+               SELECT 1
+               FROM opc.memory_revision mr
+               WHERE mr.company_id = mh.company_id
+                 AND mr.memory_id = mh.memory_id
+                 AND mr.source_ref = r.source_ref
+             )
+           )
+       )
+     ORDER BY mh.memory_id ASC
+     FOR UPDATE`,
+    [targetCompanyId],
+  );
+  for (const row of toInvalidate.rows) {
+    const curVer = parseSafeIntColumn(row.current_version, 'memory_head.current_version');
+    const nextVer = curVer + 1;
+    await client.query(
+      `INSERT INTO opc.memory_revision (
+         company_id, id, memory_id, version, previous_version, kind, epistemic_type,
+         status, title, content_text, content_ref, content_hash, source_ref, rights_ref,
+         proposer_principal_id, evidence_refs_json, valid_from, valid_until, recorded_at,
+         verification_id, verified_version, embedding, embedding_index_version, search_tsv
+       )
+       SELECT
+         company_id, $4::uuid, memory_id, $5::bigint, version, kind, epistemic_type,
+         'INVALIDATED', title, content_text, content_ref, content_hash, source_ref, rights_ref,
+         proposer_principal_id, evidence_refs_json, valid_from, valid_until, $6::timestamptz,
+         NULL, NULL, embedding, embedding_index_version, search_tsv
+       FROM opc.memory_revision
+       WHERE company_id = $1 AND memory_id = $2 AND version = $3`,
+      [targetCompanyId, row.memory_id, curVer, randomUUID(), nextVer, nowIso],
+    );
+    await client.query(
+      `UPDATE opc.memory_head
+       SET current_version = $3::bigint,
+           latest_status = 'INVALIDATED',
+           stale = true,
+           revocation_epoch = GREATEST(revocation_epoch, 1),
+           head_cas_version = head_cas_version + 1,
+           updated_at = $4::timestamptz
+       WHERE company_id = $1 AND memory_id = $2`,
+      [targetCompanyId, row.memory_id, nextVer, nowIso],
+    );
+  }
+  return toInvalidate.rows.length;
 }
 
 /**
@@ -2309,22 +3706,27 @@ async function fenceCompanyLeasesForDrInTx(
 }
 
 /**
- * Executes an independent `recovery_epoch` Disaster Recovery Backup-Restore Drill (`ReconcileFact`,
- * `human | service` ONLY, safely executable while company is stopped):
- * 1. Verifies `externalAnchorEpoch >= max(guard.recoveryEpoch, backup.recoveryEpochAtBackup)` (`CONFLICT_CAS` + `DENY` audit on stale anchor).
- * 2. Fences old site: sets `stopped = true`, bumps `stop_epoch`, monotonically advances `recovery_epoch`,
- *    revokes ALL active/unrevoked `opc.lease` rows (resetting interrupted `LEASED`/`RUNNING` steps to `RETRY_READY` and runs to `LOST`)
- *    AND ALL active `agent` `opc.api_token` rows.
- * 3. Re-verifies backup manifest + every tenant `opc.artifact_version` blob on disk (`objectsVerified`).
- * 4. Confirms all backup `opc.memory_revocation` tombstones remain active & non-resurrected (`currentPolicyVerified`, `DBG-T11`).
- * 5. Reconciles all 6 mandatory DR feeds while keeping unresolved `HANDOFF_MARKED`/`UNKNOWN` actions isolated (`unknownIsolated`).
- * 6. Evaluates all 7 guards via `evaluateRecoveryReadiness` (`'REARM_CANDIDATE'` vs `'KEEP_STOPPED'`),
- *    records measured `rpoMs`/`rtoMs`, inserts immutable `opc.recovery_drill`, and emits `dr.recovery_drill.recorded`.
+ * Executes an independent 4-step crash-safe `recovery_epoch` Disaster Recovery Backup-Restore Drill
+ * (`ReconcileFact`, `human | service` ONLY, safely executable while company is stopped):
+ * 1. **Fence Source Site**: validates `externalAnchorEpoch >= max(guard.recoveryEpoch, backup.recoveryEpochAtBackup, persistedAnchorEpoch)`,
+ *    stops source site (`stopped = true`, `stop_epoch + 1`, `requires_dr_rearm = true`), fences ALL active/unrevoked `opc.lease` rows
+ *    and active `agent` `opc.api_token` rows, and captures post-backup `opc.memory_revocation` tombstones.
+ * 2. **Write-Ahead External Anchor Advance**: durably advances `drDeps.epochAnchor` (`write temp -> fsync -> rename`)
+ *    BEFORE touching the target database so crash-retry is monotonic and split-brain-safe.
+ * 3. **Independent Target Database & Artifact Store Restore**: verifies target PG16 DB & `LocalArtifactStore` are genuinely
+ *    independent and empty, runs migrations `0000`–`0008`, restores all topological tenant rows & SHA-256-verified artifact blobs,
+ *    replays post-backup `opc.memory_revocation` tombstones under live triggers/FKs (`DBG-T11`), recomputes all 6 feeds directly on
+ *    the restored target DB, updates target `company_guard`, and records immutable `opc.recovery_drill` on the restored target DB.
+ * 4. **Source Finalization**: persists matching immutable `opc.recovery_drill` (`stop_epoch_at_drill`, `restore_verified`,
+ *    `restored_target_digest`), marks source `fenced_source_permanently = true` on persistent failover `REARM_CANDIDATE`,
+ *    and fails closed (`restoreVerified = false`, `objectsVerified = false`, `verdict = 'KEEP_STOPPED'`) if `epochAnchor`
+ *    or an independent `restoreTarget`/`createRestoreTarget` is missing or invalid.
  */
 export async function executeDisasterRecoveryDrill(
   bus: CommandBus,
   artifactStore: LocalArtifactStore,
   input: ExecuteDisasterRecoveryDrillInput,
+  drDeps?: DisasterRecoveryRuntimeDeps,
 ): Promise<CommandExecutionResult<RecoveryDrillView>> {
   const startedAtMs = Date.now();
   const requestedDrillId = input.drillId !== undefined ? recoveryDrillId(input.drillId) : null;
@@ -2354,7 +3756,10 @@ export async function executeDisasterRecoveryDrill(
       const entry = input.reconciledFeedCuts[feed];
       if (entry !== undefined) {
         if (typeof entry.reconciled !== 'boolean') {
-          throw new OpcError('VALIDATION_ERROR', `reconciledFeedCuts.${feed}.reconciled must be a boolean`);
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            `reconciledFeedCuts.${feed}.reconciled must be a boolean`,
+          );
         }
         if (entry.sha256 !== undefined && !SHA256_HEX_REGEX.test(entry.sha256)) {
           throw new OpcError(
@@ -2417,15 +3822,84 @@ export async function executeDisasterRecoveryDrill(
     guards: normalizedGuards,
     reconciledFeedCuts: normalizedFeedOverrides,
   };
+  const finalRequestHash = computeCommandDigest({
+    operation: 'ReconcileFact',
+    companyId: companyId(input.companyId),
+    principalId: principalId(input.actorPrincipalId),
+    payload: busPayload,
+  });
 
-  return await executeWithDeniedAudit(
+  // Read out-of-band external recovery_epoch anchor BEFORE opening Phase 1 DB transaction.
+  const persistedAnchorEpoch =
+    drDeps?.epochAnchor !== undefined
+      ? await drDeps.epochAnchor.readAnchorEpoch(input.companyId)
+      : null;
+
+  interface Phase1FenceState {
+    readonly drillId: RecoveryDrillId;
+    readonly alreadyCompletedView?: RecoveryDrillView;
+    readonly backupRow?: RawBackupSnapshotRow;
+    readonly backupCreatedIso?: string;
+    readonly priorRecoveryEpoch?: number;
+    readonly backupRecoveryEpoch?: number;
+    readonly minRequiredAnchorEpoch?: number;
+    readonly targetNewRecoveryEpoch?: number;
+    readonly stopEpochAfterDrill?: number;
+    readonly revokedLeaseCount?: number;
+    readonly revokedAgentTokenCount?: number;
+    readonly sourceDbIdentity?: {
+      readonly db: string;
+      readonly addr: string | null;
+      readonly port: number | null;
+    };
+    readonly parsedManifest?: BackupManifestDocument | null;
+    readonly sourceObjectErrors?: readonly string[];
+    readonly sourceVerifiedArtifactCount?: number;
+    readonly sourceMissingRevocationTombstoneIds?: readonly string[];
+    readonly sourceResurrectedMemoryCount?: number;
+    readonly postBackupRevocations?: PostBackupRevocationReplayBundle;
+    readonly backupFeedCuts?: Readonly<Record<DrReconciliationFeed, DrFeedCut>>;
+    readonly liveCutResult?: Awaited<ReturnType<typeof computeDrFeedCutsInTx>>;
+    readonly rpoMs?: number;
+    readonly nowIso?: string;
+  }
+
+  const onDrillDeniedError = (error: unknown): DeniedAuditEntry | null => {
+    if (
+      error instanceof OpcError &&
+      (error.code === 'FORBIDDEN' || error.code === 'CONFLICT_CAS')
+    ) {
+      return {
+        companyId: input.companyId,
+        principalId: input.actorPrincipalId,
+        operation: 'ReconcileFact',
+        targetType: 'recovery_drill',
+        targetId: requestedDrillId ?? targetBackupId,
+        reason: error.message,
+        metadata: {
+          backupSnapshotId: targetBackupId,
+          externalAnchorEpoch,
+          reconciliationInventoryRef,
+        },
+      };
+    }
+    return null;
+  };
+
+  // ==========================================================================
+  // STEP 1: Fence Source Site & Snapshot Post-Backup Revocations (Source TX)
+  // ==========================================================================
+  const phase1Res = await executeWithDeniedAudit(
     async (setDeniedAudit) =>
-      await bus.execute<RecoveryDrillView>({
+      await bus.execute<Phase1FenceState>({
         command: 'ReconcileFact',
         companyId: input.companyId,
         actorPrincipalId: input.actorPrincipalId,
-        idempotencyKey: input.idempotencyKey,
-        payload: busPayload,
+        idempotencyKey: `${input.idempotencyKey}:phase1_fence`,
+        payload: {
+          ...busPayload,
+          phase: 'phase1_fence',
+        },
         resolveAuthContext: async (tx) => {
           const nested = await collectNestedCompanyContext(tx.client, tx.companyId, [
             { table: 'opc.backup_snapshot', id: targetBackupId, requireExists: true },
@@ -2437,12 +3911,50 @@ export async function executeDisasterRecoveryDrill(
               ...(nested.resource?.nestedCompanyIds !== undefined
                 ? { nestedCompanyIds: nested.resource.nestedCompanyIds }
                 : {}),
-              // DR drills reconcile infrastructure & external anchor state rather than an internal step producer.
               producerPrincipalId: EXTERNAL_DR_PRODUCER_SENTINEL,
             },
           };
         },
         handler: async (tx) => {
+          // Short-circuit if the final Step 4 receipt already succeeded under input.idempotencyKey.
+          const existingFinalRes = await tx.client.query<{
+            readonly request_hash: string;
+            readonly status: string;
+            readonly result_json: unknown;
+          }>(
+            `SELECT request_hash, status, result_json
+             FROM opc.command_receipt
+             WHERE company_id = $1
+               AND operation = 'ReconcileFact'
+               AND idempotency_key = $2`,
+            [tx.companyId, input.idempotencyKey],
+          );
+          const existingFinal = existingFinalRes.rows[0];
+          if (existingFinal !== undefined) {
+            if (existingFinal.request_hash !== finalRequestHash) {
+              throw new OpcError(
+                'IDEMPOTENCY_CONFLICT',
+                'Idempotency key already used with different DR drill payload',
+              );
+            }
+            if (existingFinal.status === 'SUCCEEDED' && isPlainRecord(existingFinal.result_json)) {
+              const cachedView = existingFinal.result_json as unknown as RecoveryDrillView;
+              return {
+                result: {
+                  drillId: cachedView.drillId,
+                  alreadyCompletedView: cachedView,
+                },
+                receiptResult: {
+                  drillId: cachedView.drillId,
+                  alreadyCompletedView: cachedView,
+                },
+                targetType: 'recovery_drill',
+                targetId: cachedView.drillId,
+                auditSummary: `Idempotent replay of completed DR drill ${cachedView.drillId}`,
+              };
+            }
+          }
+
           const assignedDrillId = requestedDrillId ?? recoveryDrillId(randomUUID());
           if (requestedDrillId !== null) {
             const dupRes = await tx.client.query<{ readonly id: string }>(
@@ -2482,10 +3994,14 @@ export async function executeDisasterRecoveryDrill(
             backupRow.created_at,
             'backup_snapshot.created_at',
           );
-          const minRequiredAnchorEpoch = Math.max(priorRecoveryEpoch, backupRecoveryEpoch);
+          const minRequiredAnchorEpoch = Math.max(
+            priorRecoveryEpoch,
+            backupRecoveryEpoch,
+            persistedAnchorEpoch ?? 0,
+          );
 
           if (externalAnchorEpoch < minRequiredAnchorEpoch) {
-            const denyReason = `Stale externalAnchorEpoch (${externalAnchorEpoch}) cannot roll back below max(priorRecoveryEpoch=${priorRecoveryEpoch}, backupRecoveryEpoch=${backupRecoveryEpoch})`;
+            const denyReason = `Stale externalAnchorEpoch (${externalAnchorEpoch}) cannot roll back below max(priorRecoveryEpoch=${priorRecoveryEpoch}, backupRecoveryEpoch=${backupRecoveryEpoch}, persistedAnchorEpoch=${persistedAnchorEpoch ?? 0})`;
             setDeniedAudit({
               companyId: tx.companyId,
               principalId: tx.actor.principalId,
@@ -2497,45 +4013,43 @@ export async function executeDisasterRecoveryDrill(
                 backupSnapshotId: targetBackupId,
                 priorRecoveryEpoch,
                 backupRecoveryEpoch,
+                persistedAnchorEpoch,
                 externalAnchorEpoch,
               },
             });
             throw new OpcError('CONFLICT_CAS', denyReason, {
               priorRecoveryEpoch,
               backupRecoveryEpoch,
+              persistedAnchorEpoch,
               externalAnchorEpoch,
             });
           }
 
           const targetNewRecoveryEpoch =
-            Math.max(priorRecoveryEpoch, backupRecoveryEpoch, externalAnchorEpoch) + 1;
+            Math.max(
+              priorRecoveryEpoch,
+              backupRecoveryEpoch,
+              externalAnchorEpoch,
+              persistedAnchorEpoch ?? 0,
+            ) + 1;
 
-          // 1. Old-site fencing: stop company, advance stop_epoch + recovery_epoch, revoke leases & agent tokens.
-          const fencedGuardRes = await tx.client.query<{
-            readonly stop_epoch: string | number;
-            readonly recovery_epoch: string | number;
-          }>(
+          // Fence source site: stop company, bump stop_epoch, mark requires_dr_rearm = true.
+          // Note: source recovery_epoch is committed in Step 4 AFTER Step 2 external anchor advance.
+          const fencedGuardRes = await tx.client.query<{ readonly stop_epoch: string | number }>(
             `UPDATE opc.company_guard
              SET stopped = true,
                  stop_epoch = stop_epoch + 1,
-                 recovery_epoch = GREATEST(recovery_epoch, $2, $3) + 1,
+                 requires_dr_rearm = true,
+                 dr_required_recovery_epoch = $2,
                  updated_at = clock_timestamp()
              WHERE company_id = $1
-             RETURNING stop_epoch, recovery_epoch`,
-            [tx.companyId, backupRecoveryEpoch, externalAnchorEpoch],
+             RETURNING stop_epoch`,
+            [tx.companyId, targetNewRecoveryEpoch],
           );
-          const fencedGuard = fencedGuardRes.rows[0]!;
           const stopEpochAfterDrill = parseSafeIntColumn(
-            fencedGuard.stop_epoch,
+            fencedGuardRes.rows[0]!.stop_epoch,
             'company_guard.stop_epoch',
           );
-          const newRecoveryEpoch = parseSafeIntColumn(
-            fencedGuard.recovery_epoch,
-            'company_guard.recovery_epoch',
-          );
-          if (newRecoveryEpoch !== targetNewRecoveryEpoch) {
-            throw new OpcError('CONFLICT_CAS', 'Recovery epoch computation diverged');
-          }
 
           let revokedLeaseCount = 0;
           let revokedAgentTokenCount = 0;
@@ -2561,14 +4075,25 @@ export async function executeDisasterRecoveryDrill(
             revokedAgentTokenCount = tokRevRes.rows.length;
           }
 
+          const dbIdRes = await tx.client.query<{
+            readonly db: string;
+            readonly addr: string | null;
+            readonly port: number | null;
+          }>(
+            `SELECT current_database() AS db,
+                    inet_server_addr()::text AS addr,
+                    inet_server_port() AS port`,
+          );
+          const sourceDbIdentity = dbIdRes.rows[0]!;
+
           const backupFeedCuts = extractFeedCutsFromSnapshotJson(backupRow.feed_cuts_json);
           const expectedBackupArtifactCount = parseSafeIntColumn(
             backupRow.artifact_count,
             'backup_snapshot.artifact_count',
           );
 
-          // 2. Backup manifest & object integrity verification + manifest-to-DB parity.
-          const objectVerificationErrors: string[] = [];
+          // Verify source backup manifest & source object store parity.
+          const sourceObjectErrors: string[] = [];
           let parsedManifest: BackupManifestDocument | null = null;
           try {
             const manifestBytes = await artifactStore.readVerified(
@@ -2583,7 +4108,7 @@ export async function executeDisasterRecoveryDrill(
             ) {
               parsedManifest = rawParsed as unknown as BackupManifestDocument;
               if (rawParsed['recoveryEpochAtBackup'] !== backupRecoveryEpoch) {
-                objectVerificationErrors.push(
+                sourceObjectErrors.push(
                   `manifest_recovery_epoch_mismatch(${String(rawParsed['recoveryEpochAtBackup'])}!=${backupRecoveryEpoch})`,
                 );
               }
@@ -2591,21 +4116,21 @@ export async function executeDisasterRecoveryDrill(
                 !isPlainRecord(rawParsed['feedCuts']) ||
                 sha256Canonical(rawParsed['feedCuts']) !== sha256Canonical(backupFeedCuts)
               ) {
-                objectVerificationErrors.push('manifest_feed_cuts_mismatch');
+                sourceObjectErrors.push('manifest_feed_cuts_mismatch');
               }
               if (
                 !Array.isArray(rawParsed['artifactVersions']) ||
                 rawParsed['artifactVersions'].length !== expectedBackupArtifactCount
               ) {
-                objectVerificationErrors.push(
+                sourceObjectErrors.push(
                   `manifest_artifact_count_mismatch(${Array.isArray(rawParsed['artifactVersions']) ? rawParsed['artifactVersions'].length : 'invalid'}!=${expectedBackupArtifactCount})`,
                 );
               }
             } else {
-              objectVerificationErrors.push('manifest_identity_mismatch');
+              sourceObjectErrors.push('manifest_identity_mismatch');
             }
           } catch (error) {
-            objectVerificationErrors.push(
+            sourceObjectErrors.push(
               error instanceof Error ? `manifest:${error.message}` : 'manifest:verification_failed',
             );
           }
@@ -2618,17 +4143,15 @@ export async function executeDisasterRecoveryDrill(
              ORDER BY created_at ASC, id ASC`,
             [tx.companyId],
           );
-          let verifiedArtifactCount = 0;
-          const seenVerifiedIds = new Set<string>();
+          let sourceVerifiedArtifactCount = 0;
           const liveArtifactById = new Map<string, RawArtifactVersionRow>();
           for (const art of liveArtifactsRes.rows) {
-            seenVerifiedIds.add(art.id);
             liveArtifactById.set(art.id, art);
             try {
               await artifactStore.readVerified(art.storage_ref, art.content_hash);
-              verifiedArtifactCount += 1;
+              sourceVerifiedArtifactCount += 1;
             } catch (error) {
-              objectVerificationErrors.push(
+              sourceObjectErrors.push(
                 error instanceof Error
                   ? `artifact(${art.id}):${error.message}`
                   : `artifact(${art.id}):verification_failed`,
@@ -2639,13 +4162,13 @@ export async function executeDisasterRecoveryDrill(
             for (const mArt of parsedManifest.artifactVersions) {
               const dbArt = liveArtifactById.get(mArt.artifactVersionId);
               if (dbArt === undefined) {
-                objectVerificationErrors.push(
+                sourceObjectErrors.push(
                   `manifest_artifact_missing_in_db(${mArt.artifactVersionId})`,
                 );
                 try {
                   await artifactStore.readVerified(mArt.storageRef, mArt.contentHash);
                 } catch (error) {
-                  objectVerificationErrors.push(
+                  sourceObjectErrors.push(
                     error instanceof Error
                       ? `manifest_artifact(${mArt.artifactVersionId}):${error.message}`
                       : `manifest_artifact(${mArt.artifactVersionId}):verification_failed`,
@@ -2655,16 +4178,14 @@ export async function executeDisasterRecoveryDrill(
                 dbArt.content_hash !== mArt.contentHash ||
                 dbArt.storage_ref !== mArt.storageRef
               ) {
-                objectVerificationErrors.push(
+                sourceObjectErrors.push(
                   `manifest_artifact_metadata_mismatch(${mArt.artifactVersionId})`,
                 );
               }
             }
           }
-          const objectsVerified =
-            objectVerificationErrors.length === 0 && (input.guards?.objectsVerified ?? true);
 
-          // 3. Policy & memory_revocation tombstone verification (DBG-T11: revoked memories cannot resurrect!).
+          // Check source revocations & capture post-backup memory revocations for target replay.
           const liveRevRes = await tx.client.query<RawMemoryRevocationRow>(
             `SELECT id, target_ref, memory_id, source_ref, revocation_epoch,
                     impact_complete, impacted_count, impacted_refs_json, created_at
@@ -2673,14 +4194,22 @@ export async function executeDisasterRecoveryDrill(
             [tx.companyId],
           );
           const liveRevIds = new Set(liveRevRes.rows.map((r) => r.id));
-          const missingRevocationTombstoneIds: string[] = [];
+          const sourceMissingRevocationTombstoneIds: string[] = [];
+          const snapshotRevocationIds: string[] = [];
           if (parsedManifest !== null && Array.isArray(parsedManifest.memoryRevocations)) {
             for (const mRev of parsedManifest.memoryRevocations) {
+              snapshotRevocationIds.push(mRev.revocationId);
               if (!liveRevIds.has(mRev.revocationId)) {
-                missingRevocationTombstoneIds.push(mRev.revocationId);
+                sourceMissingRevocationTombstoneIds.push(mRev.revocationId);
               }
             }
           }
+
+          const postBackupRevocations = await capturePostBackupRevocationsInTx(
+            tx.client,
+            tx.companyId,
+            snapshotRevocationIds,
+          );
 
           const resurrectedMemRes = await tx.client.query<{ readonly memory_id: string }>(
             `SELECT mh.memory_id
@@ -2709,13 +4238,6 @@ export async function executeDisasterRecoveryDrill(
             [tx.companyId],
           );
 
-          const currentPolicyVerified =
-            parsedManifest !== null &&
-            missingRevocationTombstoneIds.length === 0 &&
-            resurrectedMemRes.rows.length === 0 &&
-            (input.guards?.currentPolicyVerified ?? true);
-
-          // 4. Recompute live 6-feed cuts & reconcile against backup cuts + acknowledged post-backup cuts.
           let baselineReceiptIds: Set<string> | undefined;
           if (
             isPlainRecord(backupRow.feed_cuts_json) &&
@@ -2733,121 +4255,6 @@ export async function executeDisasterRecoveryDrill(
             ...(baselineReceiptIds !== undefined ? { baselineReceiptIds } : {}),
           });
 
-          const feedReconciliation = {} as Record<DrReconciliationFeed, DrFeedReconciliationDetail>;
-          const domainFeeds = {} as Record<DrReconciliationFeed, DrFeedReconciliationStatus>;
-          let allFeedsReconciled = true;
-
-          for (const feed of DR_RECONCILIATION_FEEDS) {
-            const backupCut = backupFeedCuts[feed];
-            const liveCut = liveCutResult.liveCuts[feed];
-            const override = normalizedFeedOverrides[feed];
-
-            const unresolvedCount =
-              override?.unresolvedCount ??
-              (feed === 'actions'
-                ? liveCutResult.unresolvedUnknownDispatchCount
-                : feed === 'request_resources'
-                  ? liveCutResult.unresolvedUnknownTicketCount
-                  : 0);
-
-            const backupShaValid = SHA256_HEX_REGEX.test(backupCut.sha256);
-            const comparableLiveSha =
-              feed === 'approval_idempotency'
-                ? liveCutResult.baselineComparableApprovalIdempotencySha256
-                : liveCut.sha256;
-            const feedMatchesBackup = backupShaValid && comparableLiveSha === backupCut.sha256;
-
-            let reconciled: boolean;
-            let note: string | undefined = override?.note;
-
-            if (!backupShaValid) {
-              reconciled = false;
-              note =
-                note ?? `backup snapshot feed cut sha256 for ${feed} is missing or malformed`;
-            } else if (override !== undefined) {
-              if (!override.reconciled) {
-                reconciled = false;
-              } else if (!feedMatchesBackup) {
-                if (override.sha256 === undefined) {
-                  reconciled = false;
-                  note =
-                    note ??
-                    `feed ${feed} drifted from backup; acknowledged live cut sha256 is required`;
-                } else if (override.sha256 !== liveCut.sha256) {
-                  reconciled = false;
-                  note =
-                    note ??
-                    `acknowledged sha256 (${override.sha256}) does not match live feed cut (${liveCut.sha256})`;
-                } else {
-                  reconciled = true;
-                }
-              } else if (override.sha256 !== undefined && override.sha256 !== liveCut.sha256) {
-                reconciled = false;
-                note =
-                  note ??
-                  `acknowledged sha256 (${override.sha256}) does not match live feed cut (${liveCut.sha256})`;
-              } else {
-                reconciled = true;
-              }
-            } else {
-              reconciled = feedMatchesBackup;
-            }
-
-            if (!reconciled) {
-              allFeedsReconciled = false;
-            }
-
-            feedReconciliation[feed] = {
-              reconciled,
-              unresolvedCount,
-              ...(note !== undefined ? { note } : {}),
-              backupSha256: backupCut.sha256 || null,
-              liveSha256: liveCut.sha256,
-              backupRowCount: backupCut.rowCount,
-              liveRowCount: liveCut.rowCount,
-            };
-            domainFeeds[feed] = {
-              reconciled,
-              unresolvedCount,
-              ...(note !== undefined ? { note } : {}),
-            };
-          }
-
-          // 5. Evaluate all 7 guards + 6 feeds via @opc/domain evaluateRecoveryReadiness.
-          const oldSiteFenced =
-            fenceOldSite &&
-            liveCutResult.activeUnfencedLeaseCount === 0 &&
-            liveCutResult.activeAgentTokenCount === 0 &&
-            (input.guards?.oldSiteFenced ?? true);
-          const externalAnchorCurrent =
-            externalAnchorEpoch >= minRequiredAnchorEpoch &&
-            (input.guards?.externalAnchorCurrent ?? true);
-          const occupancyReconciled =
-            allFeedsReconciled && (input.guards?.occupancyReconciled ?? true);
-          const unknownIsolated =
-            liveCutResult.unisolatedInFlightDispatchCount === 0 &&
-            (input.guards?.unknownIsolated ?? true);
-
-          const guards: RecoveryGuards = {
-            oldSiteFenced,
-            externalAnchorCurrent,
-            objectsVerified,
-            currentPolicyVerified,
-            occupancyReconciled,
-            unknownIsolated,
-            approved: approvedFlag,
-          };
-
-          const readiness = evaluateRecoveryReadiness({
-            backupRecoveryEpoch,
-            priorRecoveryEpoch,
-            externalAnchorEpoch,
-            newRecoveryEpoch,
-            guards,
-            feeds: domainFeeds,
-          });
-
-          // 6. Measure RPO and RTO (non-negative int32).
           const latestTxRes = await tx.client.query<{ readonly latest_tx_at: Date | string }>(
             `SELECT GREATEST(
                COALESCE((SELECT MAX(created_at) FROM opc.command_receipt WHERE company_id = $1), $2::timestamptz),
@@ -2864,143 +4271,1949 @@ export async function executeDisasterRecoveryDrill(
             'latest_tx_at',
           ).ms;
           const rpoMs = Math.max(0, Math.min(PG_INT4_MAX, Math.round(latestTxMs - backupCreated.ms)));
-          const rtoMs = Math.max(0, Math.min(PG_INT4_MAX, Math.round(Date.now() - startedAtMs)));
-
-          const insertRes = await tx.client.query<RawRecoveryDrillRow>(
-            `INSERT INTO opc.recovery_drill (
-               company_id, id, backup_snapshot_id, prior_recovery_epoch,
-               external_anchor_epoch, new_recovery_epoch, rpo_ms, rto_ms,
-               guards_json, feed_reconciliation_json, verdict,
-               reconciliation_inventory_ref, executed_by_principal_id, created_at
-             ) VALUES (
-               $1, $2, $3, $4, $5, $6, $7, $8,
-               $9::jsonb, $10::jsonb, $11, $12, $13, $14::timestamptz
-             )
-             RETURNING company_id, id, backup_snapshot_id, prior_recovery_epoch,
-                       external_anchor_epoch, new_recovery_epoch, rpo_ms, rto_ms,
-                       guards_json, feed_reconciliation_json, verdict,
-                       reconciliation_inventory_ref, executed_by_principal_id, created_at`,
-            [
-              tx.companyId,
-              assignedDrillId,
-              targetBackupId,
-              priorRecoveryEpoch,
-              externalAnchorEpoch,
-              newRecoveryEpoch,
-              rpoMs,
-              rtoMs,
-              canonicalizeJson(guards),
-              canonicalizeJson(feedReconciliation),
-              readiness.verdict,
-              reconciliationInventoryRef,
-              tx.actor.principalId,
-              tx.nowIso,
-            ],
-          );
-          const drillRow = insertRes.rows[0]!;
-
-          const view: RecoveryDrillView = {
-            drillId: recoveryDrillId(drillRow.id),
-            companyId: companyId(drillRow.company_id),
-            backupSnapshotId: backupSnapshotId(drillRow.backup_snapshot_id),
-            priorRecoveryEpoch: parseSafeIntColumn(
-              drillRow.prior_recovery_epoch,
-              'recovery_drill.prior_recovery_epoch',
-            ),
-            externalAnchorEpoch: parseSafeIntColumn(
-              drillRow.external_anchor_epoch,
-              'recovery_drill.external_anchor_epoch',
-            ),
-            newRecoveryEpoch: parseSafeIntColumn(
-              drillRow.new_recovery_epoch,
-              'recovery_drill.new_recovery_epoch',
-            ),
-            stopEpochAfterDrill,
-            rpoMs: drillRow.rpo_ms,
-            rtoMs: drillRow.rto_ms,
-            guards,
-            feedReconciliation,
-            verdict: drillRow.verdict,
-            blockingReasons: readiness.blockingReasons,
-            revokedLeaseCount,
-            revokedAgentTokenCount,
-            verifiedArtifactCount,
-            objectVerificationErrors,
-            missingRevocationTombstoneIds,
-            unresolvedUnknownDispatchCount: liveCutResult.unresolvedUnknownDispatchCount,
-            unresolvedUnknownTicketCount: liveCutResult.unresolvedUnknownTicketCount,
-            reconciliationInventoryRef: drillRow.reconciliation_inventory_ref,
-            approvalRef,
-            executedByPrincipalId: principalId(drillRow.executed_by_principal_id),
-            createdAtIso: parseTimestampColumn(drillRow.created_at, 'recovery_drill.created_at').iso,
-          };
 
           return {
-            result: view,
-            targetType: 'recovery_drill',
-            targetId: view.drillId,
-            auditSummary: `Executed DR drill ${view.drillId}: verdict=${view.verdict}, recoveryEpoch=${view.priorRecoveryEpoch}->${view.newRecoveryEpoch}, rpoMs=${view.rpoMs}, rtoMs=${view.rtoMs}`,
-            auditMetadata: {
-              backupSnapshotId: targetBackupId,
-              reconciliationInventoryRef,
-              ...(approvalRef !== null ? { approvalRef } : {}),
-              verdict: view.verdict,
+            result: {
+              drillId: assignedDrillId,
+              backupRow,
+              backupCreatedIso: backupCreated.iso,
+              priorRecoveryEpoch,
+              backupRecoveryEpoch,
+              minRequiredAnchorEpoch,
+              targetNewRecoveryEpoch,
+              stopEpochAfterDrill,
               revokedLeaseCount,
               revokedAgentTokenCount,
+              sourceDbIdentity,
+              parsedManifest,
+              sourceObjectErrors,
+              sourceVerifiedArtifactCount,
+              sourceMissingRevocationTombstoneIds,
+              sourceResurrectedMemoryCount: resurrectedMemRes.rows.length,
+              postBackupRevocations,
+              backupFeedCuts,
+              liveCutResult,
+              rpoMs,
+              nowIso: tx.nowIso,
             },
-            events: [
-              {
-                eventType: 'dr.recovery_drill.recorded',
-                aggregateType: 'recovery_drill',
-                aggregateId: view.drillId,
-                correlationKey: targetBackupId,
-                payload: {
-                  drillId: view.drillId,
-                  backupSnapshotId: targetBackupId,
-                  priorRecoveryEpoch: view.priorRecoveryEpoch,
-                  externalAnchorEpoch: view.externalAnchorEpoch,
-                  newRecoveryEpoch: view.newRecoveryEpoch,
-                  stopEpochAfterDrill: view.stopEpochAfterDrill,
-                  rpoMs: view.rpoMs,
-                  rtoMs: view.rtoMs,
-                  verdict: view.verdict,
-                  blockingReasons: view.blockingReasons,
-                  revokedLeaseCount,
-                  revokedAgentTokenCount,
-                  verifiedArtifactCount,
-                  objectVerificationErrors,
-                  missingRevocationTombstoneIds,
-                  approvalRef,
-                  reconciliationInventoryRef,
-                },
-              },
-            ],
+            // Keep persisted receipt compact and tagged with `drillId` so computeDrFeedCutsInTx treats it as a DR drill receipt.
+            receiptResult: {
+              drillId: assignedDrillId,
+              stopEpochAfterDrill,
+              targetNewRecoveryEpoch,
+            },
+            targetType: 'recovery_drill',
+            targetId: assignedDrillId,
+            auditSummary: `Fenced source site for DR drill ${assignedDrillId} (stopEpoch=${stopEpochAfterDrill}, targetRecoveryEpoch=${targetNewRecoveryEpoch}, revokedLeases=${revokedLeaseCount}, revokedAgentTokens=${revokedAgentTokenCount})`,
           };
         },
       }),
     bus,
-    (error) => {
-      if (
-        error instanceof OpcError &&
-        (error.code === 'FORBIDDEN' || error.code === 'CONFLICT_CAS')
-      ) {
-        return {
+    onDrillDeniedError,
+  );
+
+  // Handle idempotent replay of a previously completed drill (zero duplicate side effects).
+  if (phase1Res.result.alreadyCompletedView !== undefined) {
+    return {
+      commandId: phase1Res.commandId,
+      operation: 'ReconcileFact',
+      companyId: input.companyId,
+      actorPrincipalId: input.actorPrincipalId,
+      replayed: true,
+      requestHash: finalRequestHash,
+      result: phase1Res.result.alreadyCompletedView,
+    };
+  }
+  if (phase1Res.replayed || phase1Res.result.backupRow === undefined) {
+    return await executeWithDeniedAudit(
+      async () =>
+        await bus.execute<RecoveryDrillView>({
+          command: 'ReconcileFact',
           companyId: input.companyId,
-          principalId: input.actorPrincipalId,
-          operation: 'ReconcileFact',
-          targetType: 'recovery_drill',
-          targetId: requestedDrillId ?? targetBackupId,
-          reason: error.message,
-          metadata: {
-            backupSnapshotId: targetBackupId,
-            externalAnchorEpoch,
-            reconciliationInventoryRef,
+          actorPrincipalId: input.actorPrincipalId,
+          idempotencyKey: input.idempotencyKey,
+          payload: busPayload,
+          resolveAuthContext: async (tx) => ({
+            resource: {
+              companyId: tx.companyId,
+              producerPrincipalId: EXTERNAL_DR_PRODUCER_SENTINEL,
+            },
+          }),
+          handler: async () => {
+            throw new OpcError(
+              'CONFLICT_CAS',
+              'DR drill Phase 1 fenced source site earlier without completing finalization; retry with a new idempotencyKey and externalAnchorEpoch >= current external anchor',
+              { drillId: phase1Res.result.drillId },
+            );
           },
+        }),
+      bus,
+      onDrillDeniedError,
+    );
+  }
+
+  const p1 = phase1Res.result;
+  const assignedDrillId = p1.drillId;
+  const backupRow: RawBackupSnapshotRow = p1.backupRow!;
+  const priorRecoveryEpoch = p1.priorRecoveryEpoch!;
+  const backupRecoveryEpoch = p1.backupRecoveryEpoch!;
+  const minRequiredAnchorEpoch = p1.minRequiredAnchorEpoch!;
+  const stopEpochAfterDrill = p1.stopEpochAfterDrill!;
+  const revokedLeaseCount = p1.revokedLeaseCount!;
+  const revokedAgentTokenCount = p1.revokedAgentTokenCount!;
+  const parsedManifest = p1.parsedManifest ?? null;
+  const postBackupRevocations = p1.postBackupRevocations!;
+  const backupFeedCuts = p1.backupFeedCuts!;
+  const liveCutResult = p1.liveCutResult!;
+  const rpoMs = p1.rpoMs!;
+  const phase1NowIso = p1.nowIso!;
+
+  const objectVerificationErrors: string[] = [...(p1.sourceObjectErrors ?? [])];
+  const missingRevocationTombstoneIds: string[] = [
+    ...(p1.sourceMissingRevocationTombstoneIds ?? []),
+  ];
+  const extraBlockingReasons: string[] = [];
+
+  // ==========================================================================
+  // STEP 2: Write-Ahead External Recovery Epoch Anchor Advance
+  // ==========================================================================
+  let finalRecoveryEpoch = p1.targetNewRecoveryEpoch!;
+  let externalAnchorVerified = false;
+  if (drDeps?.epochAnchor !== undefined) {
+    const advancedEpoch = await drDeps.epochAnchor.advanceAnchorEpoch(
+      input.companyId,
+      p1.targetNewRecoveryEpoch!,
+    );
+    finalRecoveryEpoch = Math.max(p1.targetNewRecoveryEpoch!, advancedEpoch);
+    externalAnchorVerified = true;
+    if (drDeps.onPhaseComplete !== undefined) {
+      await drDeps.onPhaseComplete('anchor_advanced');
+    }
+  } else {
+    extraBlockingReasons.push('external_epoch_anchor_unconfigured');
+  }
+
+  // ==========================================================================
+  // STEP 3: Independent Target DB & Artifact Store Restore + Verification
+  // ==========================================================================
+  let activeRestoreTarget: DisasterRecoveryRestoreTarget | null = null;
+  let ownsRestoreTarget = false;
+  const permanentFailover =
+    drDeps?.permanentFailover ?? (drDeps?.restoreTarget !== undefined ? true : false);
+
+  let restoreVerified = false;
+  let restoredTargetId: string | null = null;
+  let restoredTargetDigest: string | null = null;
+  let restoredVerifiedArtifactCount = 0;
+  let replayedPostBackupRevocationCount = 0;
+  let restoredCutResult: Awaited<ReturnType<typeof computeDrFeedCutsInTx>> | null = null;
+  let restoredResurrectedMemoryCount = 0;
+
+  // Prepare feed reconciliation & guards; updated after independent target restore.
+  const evaluateFinalReadiness = (params: {
+    readonly restoreOk: boolean;
+    readonly restoredCuts: Awaited<ReturnType<typeof computeDrFeedCutsInTx>> | null;
+    readonly replayedRevCount: number;
+    readonly targetResurrectedCount: number;
+    readonly anchorVerified: boolean;
+  }): {
+    readonly guards: RecoveryGuards;
+    readonly feedReconciliation: Record<DrReconciliationFeed, DrFeedReconciliationDetail>;
+    readonly verdict: RecoveryVerdict;
+    readonly blockingReasons: readonly string[];
+  } => {
+    const feedReconciliation = {} as Record<DrReconciliationFeed, DrFeedReconciliationDetail>;
+    const domainFeeds = {} as Record<DrReconciliationFeed, DrFeedReconciliationStatus>;
+    let allFeedsReconciled = true;
+
+    for (const feed of DR_RECONCILIATION_FEEDS) {
+      const backupCut = backupFeedCuts[feed];
+      const liveCut = liveCutResult.liveCuts[feed];
+      const override = normalizedFeedOverrides[feed];
+
+      const unresolvedCount =
+        override?.unresolvedCount ??
+        (feed === 'actions'
+          ? liveCutResult.unresolvedUnknownDispatchCount
+          : feed === 'request_resources'
+            ? liveCutResult.unresolvedUnknownTicketCount
+            : 0);
+
+      const backupShaValid = SHA256_HEX_REGEX.test(backupCut.sha256);
+      const comparableLiveSha =
+        feed === 'approval_idempotency'
+          ? liveCutResult.baselineComparableApprovalIdempotencySha256
+          : liveCut.sha256;
+      const feedMatchesBackup = backupShaValid && comparableLiveSha === backupCut.sha256;
+      const postBackupRevocationsReconciledOnTarget =
+        feed === 'revocations_deletions' &&
+        params.replayedRevCount > 0 &&
+        params.restoreOk &&
+        params.targetResurrectedCount === 0 &&
+        params.restoredCuts !== null &&
+        params.restoredCuts.liveCuts.revocations_deletions.sha256 === liveCut.sha256;
+
+      let reconciled: boolean;
+      let note: string | undefined = override?.note;
+
+      if (!backupShaValid) {
+        reconciled = false;
+        note = note ?? `backup snapshot feed cut sha256 for ${feed} is missing or malformed`;
+      } else if (override !== undefined) {
+        if (!override.reconciled) {
+          reconciled = false;
+        } else if (!feedMatchesBackup && !postBackupRevocationsReconciledOnTarget) {
+          if (override.sha256 === undefined) {
+            reconciled = false;
+            note =
+              note ??
+              `feed ${feed} drifted from backup; acknowledged live cut sha256 is required`;
+          } else if (override.sha256 !== liveCut.sha256) {
+            reconciled = false;
+            note =
+              note ??
+              `acknowledged sha256 (${override.sha256}) does not match live feed cut (${liveCut.sha256})`;
+          } else {
+            reconciled = true;
+          }
+        } else if (override.sha256 !== undefined && override.sha256 !== liveCut.sha256) {
+          reconciled = false;
+          note =
+            note ??
+            `acknowledged sha256 (${override.sha256}) does not match live feed cut (${liveCut.sha256})`;
+        } else {
+          reconciled = true;
+        }
+      } else {
+        reconciled = feedMatchesBackup || postBackupRevocationsReconciledOnTarget;
+      }
+
+      if (!reconciled) {
+        allFeedsReconciled = false;
+      }
+
+      feedReconciliation[feed] = {
+        reconciled,
+        unresolvedCount,
+        ...(note !== undefined ? { note } : {}),
+        backupSha256: backupCut.sha256 || null,
+        liveSha256: liveCut.sha256,
+        backupRowCount: backupCut.rowCount,
+        liveRowCount: liveCut.rowCount,
+      };
+      domainFeeds[feed] = {
+        reconciled,
+        unresolvedCount,
+        ...(note !== undefined ? { note } : {}),
+      };
+    }
+
+    const oldSiteFenced =
+      fenceOldSite &&
+      liveCutResult.activeUnfencedLeaseCount === 0 &&
+      liveCutResult.activeAgentTokenCount === 0 &&
+      (input.guards?.oldSiteFenced ?? true);
+    const externalAnchorCurrent =
+      params.anchorVerified &&
+      externalAnchorEpoch >= minRequiredAnchorEpoch &&
+      (input.guards?.externalAnchorCurrent ?? true);
+    const objectsVerified =
+      params.restoreOk &&
+      objectVerificationErrors.length === 0 &&
+      (input.guards?.objectsVerified ?? true);
+    const currentPolicyVerified =
+      parsedManifest !== null &&
+      missingRevocationTombstoneIds.length === 0 &&
+      (p1.sourceResurrectedMemoryCount ?? 0) === 0 &&
+      params.targetResurrectedCount === 0 &&
+      (input.guards?.currentPolicyVerified ?? true);
+    const occupancyReconciled =
+      allFeedsReconciled && (input.guards?.occupancyReconciled ?? true);
+    const unknownIsolated =
+      liveCutResult.unisolatedInFlightDispatchCount === 0 &&
+      (params.restoredCuts === null || params.restoredCuts.unisolatedInFlightDispatchCount === 0) &&
+      (input.guards?.unknownIsolated ?? true);
+
+    const guards: RecoveryGuards = {
+      oldSiteFenced,
+      externalAnchorCurrent,
+      objectsVerified,
+      currentPolicyVerified,
+      occupancyReconciled,
+      unknownIsolated,
+      approved: approvedFlag,
+    };
+
+    const readiness = evaluateRecoveryReadiness({
+      backupRecoveryEpoch,
+      priorRecoveryEpoch,
+      externalAnchorEpoch,
+      newRecoveryEpoch: finalRecoveryEpoch,
+      guards,
+      feeds: domainFeeds,
+    });
+
+    const combinedBlocking = [...new Set([...readiness.blockingReasons, ...extraBlockingReasons])];
+    const finalVerdict: RecoveryVerdict =
+      readiness.verdict === 'REARM_CANDIDATE' && params.restoreOk && extraBlockingReasons.length === 0
+        ? 'REARM_CANDIDATE'
+        : 'KEEP_STOPPED';
+
+    return {
+      guards,
+      feedReconciliation,
+      verdict: finalVerdict,
+      blockingReasons: combinedBlocking,
+    };
+  };
+
+  let finalEvaluation: ReturnType<typeof evaluateFinalReadiness>;
+
+  try {
+    if (drDeps?.restoreTarget !== undefined) {
+      activeRestoreTarget = drDeps.restoreTarget;
+      ownsRestoreTarget = false;
+    } else if (drDeps?.createRestoreTarget !== undefined) {
+      activeRestoreTarget = await drDeps.createRestoreTarget({
+        companyId: input.companyId,
+        drillId: assignedDrillId,
+      });
+      ownsRestoreTarget = true;
+    } else {
+      objectVerificationErrors.push('independent_restore_target_unconfigured');
+      extraBlockingReasons.push('independent_restore_target_unconfigured');
+    }
+
+    if (activeRestoreTarget !== null) {
+      restoredTargetId = activeRestoreTarget.targetId;
+      let targetCanRestore = true;
+
+      // 3a. Verify target DB & artifact store are genuinely independent from source.
+      const targetDbIdRes = await activeRestoreTarget.pool.query<{
+        readonly db: string;
+        readonly addr: string | null;
+        readonly port: number | null;
+      }>(
+        `SELECT current_database() AS db,
+                inet_server_addr()::text AS addr,
+                inet_server_port() AS port`,
+      );
+      const targetDbId = targetDbIdRes.rows[0]!;
+      if (
+        targetDbId.db === p1.sourceDbIdentity!.db &&
+        targetDbId.addr === p1.sourceDbIdentity!.addr &&
+        targetDbId.port === p1.sourceDbIdentity!.port
+      ) {
+        objectVerificationErrors.push('restore_target_db_not_independent');
+        extraBlockingReasons.push('restore_target_db_not_independent');
+        targetCanRestore = false;
+      }
+      if (
+        normalizeFsPathForComparison(activeRestoreTarget.artifactStore.rootDir) ===
+        normalizeFsPathForComparison(artifactStore.rootDir)
+      ) {
+        objectVerificationErrors.push('restore_target_artifact_store_not_independent');
+        extraBlockingReasons.push('restore_target_artifact_store_not_independent');
+        targetCanRestore = false;
+      }
+
+      // 3b. Verify manifest includes schemaVersion=2 topological tableDump + artifactBlobs.
+      const tableDump = parsedManifest?.tableDump;
+      const artifactBlobs = parsedManifest?.artifactBlobs;
+      if (
+        parsedManifest === null ||
+        parsedManifest.schemaVersion !== 2 ||
+        !Array.isArray(tableDump) ||
+        tableDump.length === 0 ||
+        !Array.isArray(artifactBlobs)
+      ) {
+        objectVerificationErrors.push('manifest_table_dump_missing_or_invalid');
+        targetCanRestore = false;
+      }
+
+      if (targetCanRestore && parsedManifest !== null && tableDump !== undefined && artifactBlobs !== undefined) {
+        // 3c. Apply migrations 0000–0008 on the independent target DB and ensure tenant does not exist yet.
+        const migrationsDir =
+          activeRestoreTarget.migrationsDir ?? drDeps?.migrationsDir ?? DEFAULT_DR_MIGRATIONS_DIR;
+        await runMigrations(activeRestoreTarget.pool, migrationsDir);
+
+        const existingCompanyRes = await activeRestoreTarget.pool.query<{ readonly id: string }>(
+          'SELECT id FROM opc.company WHERE id = $1',
+          [input.companyId],
+        );
+        if (existingCompanyRes.rows.length > 0) {
+          objectVerificationErrors.push('restore_target_not_empty');
+          extraBlockingReasons.push('restore_target_not_empty');
+          targetCanRestore = false;
+        }
+
+        if (targetCanRestore) {
+          // 3d. Restore every artifact blob & manifest into the independent empty target artifactStore.
+          for (const blob of artifactBlobs) {
+            const rawBytes = Buffer.from(blob.contentBase64, 'base64');
+            const actualHash = createHash('sha256').update(rawBytes).digest('hex');
+            if (actualHash !== blob.contentHash) {
+              objectVerificationErrors.push(`restore_blob_hash_mismatch(${blob.storageRef})`);
+              continue;
+            }
+            const stored = await activeRestoreTarget.artifactStore.writeContent({
+              companyId: input.companyId,
+              logicalId: `restored/${blob.contentHash}`,
+              bytes: rawBytes,
+            });
+            if (stored.storageRef !== blob.storageRef) {
+              objectVerificationErrors.push(
+                `restore_blob_storage_ref_mismatch(${stored.storageRef}!=${blob.storageRef})`,
+              );
+              continue;
+            }
+            await activeRestoreTarget.artifactStore.readVerified(blob.storageRef, blob.contentHash);
+          }
+
+          await activeRestoreTarget.artifactStore.writeContent({
+            companyId: input.companyId,
+            logicalId: `backup-manifest/${targetBackupId}.json`,
+            bytes: canonicalizeJson(parsedManifest),
+          });
+          await activeRestoreTarget.artifactStore.readVerified(
+            backupRow.manifest_storage_ref,
+            backupRow.manifest_sha256,
+          );
+
+          // 3e. Restore full topological tenant dump + replay post-backup revocations in ONE atomic target TX.
+          const restoredTableCounts: Record<string, number> = {};
+          await withTransaction(activeRestoreTarget.pool, async (targetClient) => {
+            const targetColsRes = await targetClient.query<{
+              readonly table_name: string;
+              readonly column_name: string;
+            }>(
+              `SELECT table_name, column_name
+               FROM information_schema.columns
+               WHERE table_schema = 'opc' AND is_generated = 'NEVER'`,
+            );
+            const validColsByTable = new Map<string, Set<string>>();
+            for (const c of targetColsRes.rows) {
+              let set = validColsByTable.get(c.table_name);
+              if (set === undefined) {
+                set = new Set();
+                validColsByTable.set(c.table_name, set);
+              }
+              set.add(c.column_name);
+            }
+
+            await targetClient.query(`SET LOCAL session_replication_role = 'replica'`);
+            for (const entry of tableDump) {
+              const safeTable = assertSafePgIdentifier(entry.tableName, 'tableDump.tableName');
+              if (sha256Hex(entry.rowsJson) !== entry.sha256) {
+                throw new OpcError(
+                  'VALIDATION_ERROR',
+                  `Backup table dump SHA-256 mismatch for opc.${safeTable}`,
+                );
+              }
+              const validColSet = validColsByTable.get(safeTable);
+              if (validColSet === undefined) {
+                throw new OpcError(
+                  'VALIDATION_ERROR',
+                  `Target schema missing restored table opc.${safeTable}`,
+                );
+              }
+              const cols = entry.columns
+                .map((c) => assertSafePgIdentifier(c, `tableDump.${safeTable}.col`))
+                .filter((c) => validColSet.has(c));
+              if (cols.length === 0) {
+                continue;
+              }
+              const quotedCols = cols.map((c) => `"${c}"`).join(', ');
+              const insRes = await targetClient.query(
+                `INSERT INTO opc."${safeTable}" (${quotedCols})
+                 SELECT ${quotedCols}
+                 FROM jsonb_populate_recordset(NULL::opc."${safeTable}", $1::jsonb)`,
+                [entry.rowsJson],
+              );
+              const insertedCount = insRes.rowCount ?? 0;
+              if (insertedCount !== entry.rowCount) {
+                throw new OpcError(
+                  'VALIDATION_ERROR',
+                  `Restored row count mismatch on opc.${safeTable} (${insertedCount} != ${entry.rowCount})`,
+                );
+              }
+              restoredTableCounts[safeTable] = insertedCount;
+            }
+            await targetClient.query(`SET LOCAL session_replication_role = 'origin'`);
+
+            // Ensure backup_snapshot row itself exists on target DB so recovery_drill FK holds.
+            await targetClient.query(
+              `INSERT INTO opc.backup_snapshot (
+                 company_id, id, stop_epoch_at_backup, recovery_epoch_at_backup,
+                 manifest_storage_ref, manifest_sha256, artifact_count,
+                 feed_cuts_json, created_by_principal_id, created_at
+               ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10::timestamptz)
+               ON CONFLICT (id) DO NOTHING`,
+              [
+                backupRow.company_id,
+                backupRow.id,
+                backupRow.stop_epoch_at_backup,
+                backupRow.recovery_epoch_at_backup,
+                backupRow.manifest_storage_ref,
+                backupRow.manifest_sha256,
+                backupRow.artifact_count,
+                canonicalizeJson(backupRow.feed_cuts_json),
+                backupRow.created_by_principal_id,
+                toIsoString(backupRow.created_at) ?? phase1NowIso,
+              ],
+            );
+
+            // Replay post-backup memory_revocation tombstones + affected memory_revision / memory_head under live triggers/FKs!
+            if (postBackupRevocations.revocationIds.length > 0) {
+              const revInsertRes = await targetClient.query<{ readonly id: string }>(
+                `INSERT INTO opc.memory_revocation (
+                   company_id, id, target_ref, memory_id, source_ref, revoked_by_principal_id,
+                   reason, revocation_epoch, impact_complete, impacted_count, impacted_refs_json, created_at
+                 )
+                 SELECT
+                   src.company_id,
+                   src.id,
+                   src.target_ref,
+                   CASE
+                     WHEN src.memory_id IS NOT NULL
+                      AND EXISTS (
+                        SELECT 1 FROM opc.memory_identity mi
+                        WHERE mi.company_id = src.company_id AND mi.id = src.memory_id
+                      )
+                     THEN src.memory_id
+                     ELSE NULL
+                   END,
+                   src.source_ref,
+                   CASE
+                     WHEN EXISTS (
+                       SELECT 1 FROM opc.principal p
+                       WHERE p.company_id = src.company_id AND p.id = src.revoked_by_principal_id
+                     )
+                     THEN src.revoked_by_principal_id
+                     ELSE $2::uuid
+                   END,
+                   src.reason,
+                   src.revocation_epoch,
+                   src.impact_complete,
+                   src.impacted_count,
+                   src.impacted_refs_json,
+                   src.created_at
+                 FROM jsonb_populate_recordset(NULL::opc.memory_revocation, $1::jsonb) src
+                 ON CONFLICT (id) DO NOTHING
+                 RETURNING id`,
+                [postBackupRevocations.revocationsJson, input.actorPrincipalId],
+              );
+              replayedPostBackupRevocationCount = revInsertRes.rows.length;
+
+              if (postBackupRevocations.revisionColumns.length > 0) {
+                const validRevCols = postBackupRevocations.revisionColumns.map((c) =>
+                  assertSafePgIdentifier(c, 'memory_revision.col'),
+                );
+                const quotedRevCols = validRevCols.map((c) => `"${c}"`).join(', ');
+                const selectRevCols = validRevCols.map((c) => `src."${c}"`).join(', ');
+                await targetClient.query(
+                  `INSERT INTO opc.memory_revision (${quotedRevCols})
+                   SELECT ${selectRevCols}
+                   FROM jsonb_populate_recordset(NULL::opc.memory_revision, $1::jsonb) src
+                   WHERE EXISTS (
+                     SELECT 1 FROM opc.memory_identity mi
+                     WHERE mi.company_id = src.company_id AND mi.id = src.memory_id
+                   )
+                   ON CONFLICT (id) DO NOTHING`,
+                  [postBackupRevocations.revisionsJson],
+                );
+              }
+
+              for (const h of postBackupRevocations.invalidatedHeads) {
+                await targetClient.query(
+                  `UPDATE opc.memory_head
+                   SET current_version = GREATEST(current_version, $3),
+                       latest_status = $4,
+                       revocation_epoch = GREATEST(revocation_epoch, $5),
+                       stale = (stale OR $6),
+                       head_cas_version = head_cas_version + 1,
+                       updated_at = $7::timestamptz
+                   WHERE company_id = $1 AND memory_id = $2`,
+                  [
+                    input.companyId,
+                    h.memoryId,
+                    h.currentVersion,
+                    h.latestStatus,
+                    h.revocationEpoch,
+                    h.stale,
+                    phase1NowIso,
+                  ],
+                );
+              }
+
+              // Belt-and-suspenders: append INVALIDATED revision & invalidate any restored PROMOTED head referenced by ANY replayed revocation.
+              await invalidateRevokedMemoryHeadsInTx(targetClient, input.companyId, phase1NowIso);
+
+              if (postBackupRevocations.quarantinedCapabilityIds.length > 0) {
+                await targetClient.query(
+                  `UPDATE opc.capability_head
+                   SET quarantined = true,
+                       enabled = false,
+                       head_cas_version = head_cas_version + 1,
+                       updated_at = $3::timestamptz
+                   WHERE company_id = $1
+                     AND capability_id = ANY($2::uuid[])`,
+                  [input.companyId, postBackupRevocations.quarantinedCapabilityIds, phase1NowIso],
+                );
+              }
+            }
+
+            // Fence any leases & agent tokens captured in the backup snapshot on the restored target DB.
+            if (fenceOldSite) {
+              await fenceCompanyLeasesForDrInTx(targetClient, input.companyId, phase1NowIso);
+              await targetClient.query(
+                `UPDATE opc.api_token t
+                 SET revoked_at = $2::timestamptz
+                 FROM opc.principal p
+                 WHERE t.company_id = $1
+                   AND t.company_id = p.company_id
+                   AND t.principal_id = p.id
+                   AND p.kind = 'agent'
+                   AND t.revoked_at IS NULL`,
+                [input.companyId, phase1NowIso],
+              );
+            }
+
+            // Set restored target company_guard to stopped + requires_dr_rearm + finalRecoveryEpoch.
+            // Persistent failover targets stay INELIGIBLE (dr_handover_completed = false) until
+            // Step 4 source finalization AND Step 5 external authority ownership handover commit!
+            await targetClient.query(
+              `UPDATE opc.company_guard
+               SET stopped = true,
+                   stop_epoch = $2,
+                   recovery_epoch = $3,
+                   requires_dr_rearm = true,
+                   dr_required_recovery_epoch = $3,
+                   fenced_source_permanently = false,
+                   dr_handover_target_id = $4,
+                   dr_handover_completed = false,
+                   updated_at = clock_timestamp()
+               WHERE company_id = $1`,
+              [
+                input.companyId,
+                stopEpochAfterDrill,
+                finalRecoveryEpoch,
+                permanentFailover ? activeRestoreTarget!.targetId : null,
+              ],
+            );
+
+            // Verify every restored artifact row against independent target artifactStore.
+            const targetArtsRes = await targetClient.query<RawArtifactVersionRow>(
+              `SELECT id, task_id, logical_id, version, content_hash, storage_ref,
+                      byte_length, verification_ref, created_at
+               FROM opc.artifact_version
+               WHERE company_id = $1
+               ORDER BY created_at ASC, id ASC`,
+              [input.companyId],
+            );
+            for (const art of targetArtsRes.rows) {
+              try {
+                await activeRestoreTarget!.artifactStore.readVerified(
+                  art.storage_ref,
+                  art.content_hash,
+                );
+                restoredVerifiedArtifactCount += 1;
+              } catch (error) {
+                objectVerificationErrors.push(
+                  error instanceof Error
+                    ? `restored_artifact(${art.id}):${error.message}`
+                    : `restored_artifact(${art.id}):verification_failed`,
+                );
+              }
+            }
+
+            // Verify all backup + post-backup tombstones exist and ZERO memories resurrected on restored target DB.
+            const targetRevRes = await targetClient.query<{ readonly id: string }>(
+              'SELECT id FROM opc.memory_revocation WHERE company_id = $1',
+              [input.companyId],
+            );
+            const targetRevIds = new Set(targetRevRes.rows.map((r) => r.id));
+            for (const mRev of parsedManifest.memoryRevocations) {
+              if (!targetRevIds.has(mRev.revocationId)) {
+                missingRevocationTombstoneIds.push(`target:${mRev.revocationId}`);
+              }
+            }
+            for (const postRevId of postBackupRevocations.revocationIds) {
+              if (!targetRevIds.has(postRevId)) {
+                missingRevocationTombstoneIds.push(`target_post_backup:${postRevId}`);
+              }
+            }
+
+            const targetResurrectedRes = await targetClient.query<{ readonly memory_id: string }>(
+              `SELECT mh.memory_id
+               FROM opc.memory_head mh
+               WHERE mh.company_id = $1
+                 AND mh.latest_status = 'PROMOTED'
+                 AND (
+                   mh.revocation_epoch > 0
+                   OR EXISTS (
+                     SELECT 1
+                     FROM opc.memory_revocation r
+                     WHERE r.company_id = mh.company_id
+                       AND (
+                         r.memory_id = mh.memory_id
+                         OR r.impacted_refs_json ? ('memory:' || mh.memory_id::text)
+                         OR EXISTS (
+                           SELECT 1
+                           FROM opc.memory_revision mr
+                           WHERE mr.company_id = mh.company_id
+                             AND mr.memory_id = mh.memory_id
+                             AND mr.source_ref = r.source_ref
+                         )
+                       )
+                   )
+                 )`,
+              [input.companyId],
+            );
+            restoredResurrectedMemoryCount = targetResurrectedRes.rows.length;
+
+            // Recompute all 6 mandatory DR feeds directly on the restored target database!
+            restoredCutResult = await computeDrFeedCutsInTx(targetClient, input.companyId);
+
+            // Verify lossless restore of the 5 non-revocation feeds against backupFeedCuts.
+            for (const feed of DR_RECONCILIATION_FEEDS) {
+              if (feed === 'revocations_deletions') {
+                if (
+                  replayedPostBackupRevocationCount === 0 &&
+                  restoredCutResult.liveCuts.revocations_deletions.sha256 !==
+                    backupFeedCuts.revocations_deletions.sha256
+                ) {
+                  objectVerificationErrors.push('restored_feed_mismatch:revocations_deletions');
+                }
+                continue;
+              }
+              if (restoredCutResult.liveCuts[feed].sha256 !== backupFeedCuts[feed].sha256) {
+                objectVerificationErrors.push(`restored_feed_mismatch:${feed}`);
+              }
+            }
+
+            restoreVerified =
+              objectVerificationErrors.length === 0 &&
+              missingRevocationTombstoneIds.length === 0 &&
+              restoredResurrectedMemoryCount === 0;
+
+            restoredTargetDigest = sha256Canonical({
+              targetId: activeRestoreTarget!.targetId,
+              companyId: input.companyId,
+              backupSnapshotId: targetBackupId,
+              newRecoveryEpoch: finalRecoveryEpoch,
+              restoredTableCounts,
+              replayedPostBackupRevocationCount,
+              restoredFeedCuts: restoredCutResult.liveCuts,
+            });
+
+            const targetEval = evaluateFinalReadiness({
+              restoreOk: restoreVerified,
+              restoredCuts: restoredCutResult,
+              replayedRevCount: replayedPostBackupRevocationCount,
+              targetResurrectedCount: restoredResurrectedMemoryCount,
+              anchorVerified: externalAnchorVerified,
+            });
+            const rtoMsOnTarget = Math.max(
+              0,
+              Math.min(PG_INT4_MAX, Math.round(Date.now() - startedAtMs)),
+            );
+
+            // Persist immutable opc.recovery_drill directly on the restored target DB!
+            await targetClient.query(
+              `INSERT INTO opc.recovery_drill (
+                 company_id, id, backup_snapshot_id, prior_recovery_epoch,
+                 external_anchor_epoch, new_recovery_epoch, stop_epoch_at_drill,
+                 restore_verified, restored_target_digest, rpo_ms, rto_ms,
+                 guards_json, feed_reconciliation_json, verdict,
+                 reconciliation_inventory_ref, executed_by_principal_id, created_at
+               ) VALUES (
+                 $1, $2, $3, $4,
+                 $5, $6, $7,
+                 $8, $9, $10, $11,
+                 $12::jsonb, $13::jsonb, $14,
+                 $15, $16, $17::timestamptz
+               )`,
+              [
+                input.companyId,
+                assignedDrillId,
+                targetBackupId,
+                priorRecoveryEpoch,
+                externalAnchorEpoch,
+                finalRecoveryEpoch,
+                stopEpochAfterDrill,
+                restoreVerified,
+                restoredTargetDigest,
+                rpoMs,
+                rtoMsOnTarget,
+                canonicalizeJson(targetEval.guards),
+                canonicalizeJson(targetEval.feedReconciliation),
+                targetEval.verdict,
+                reconciliationInventoryRef,
+                input.actorPrincipalId,
+                phase1NowIso,
+              ],
+            );
+          });
+          if (drDeps?.onPhaseComplete !== undefined) {
+            await drDeps.onPhaseComplete('target_restored');
+          }
+        }
+      }
+    }
+
+    finalEvaluation = evaluateFinalReadiness({
+      restoreOk: restoreVerified,
+      restoredCuts: restoredCutResult,
+      replayedRevCount: replayedPostBackupRevocationCount,
+      targetResurrectedCount: restoredResurrectedMemoryCount,
+      anchorVerified: externalAnchorVerified,
+    });
+
+    // ========================================================================
+    // STEP 4: Finalize Source DB Recovery Drill & Permanent Source Fencing
+    // ========================================================================
+    const sourceFencedPermanently =
+      permanentFailover && finalEvaluation.verdict === 'REARM_CANDIDATE' && restoreVerified;
+    const verifiedArtifactCount =
+      restoreVerified && restoredVerifiedArtifactCount > 0
+        ? restoredVerifiedArtifactCount
+        : (p1.sourceVerifiedArtifactCount ?? 0);
+
+    const sourceFinalResult = await executeWithDeniedAudit(
+      async () =>
+        await bus.execute<RecoveryDrillView>({
+          command: 'ReconcileFact',
+          companyId: input.companyId,
+          actorPrincipalId: input.actorPrincipalId,
+          idempotencyKey: input.idempotencyKey,
+          payload: busPayload,
+          resolveAuthContext: async (tx) => {
+            const nested = await collectNestedCompanyContext(tx.client, tx.companyId, [
+              { table: 'opc.backup_snapshot', id: targetBackupId, requireExists: true },
+              { table: 'opc.recovery_drill', id: requestedDrillId },
+            ]);
+            return {
+              resource: {
+                companyId: tx.companyId,
+                ...(nested.resource?.nestedCompanyIds !== undefined
+                  ? { nestedCompanyIds: nested.resource.nestedCompanyIds }
+                  : {}),
+                producerPrincipalId: EXTERNAL_DR_PRODUCER_SENTINEL,
+              },
+            };
+          },
+          handler: async (tx) => {
+            // Advance source company_guard.recovery_epoch & DR rearm requirements atomically
+            // with strict stop_epoch CAS against Phase 1 so concurrent source mutation fails closed.
+            const guardUpd = await tx.client.query<{ readonly company_id: string }>(
+              `UPDATE opc.company_guard
+               SET stopped = true,
+                   recovery_epoch = GREATEST(recovery_epoch, $2),
+                   requires_dr_rearm = true,
+                   dr_required_recovery_epoch = GREATEST(recovery_epoch, $2),
+                   fenced_source_permanently = (fenced_source_permanently OR $3),
+                   updated_at = clock_timestamp()
+               WHERE company_id = $1
+                 AND stop_epoch = $4
+               RETURNING company_id`,
+              [tx.companyId, finalRecoveryEpoch, sourceFencedPermanently, stopEpochAfterDrill],
+            );
+            if (guardUpd.rows.length === 0) {
+              throw new OpcError(
+                'CONFLICT_CAS',
+                'Source company_guard stop_epoch changed during DR failover finalization',
+                {
+                  companyId: tx.companyId,
+                  expectedStopEpoch: stopEpochAfterDrill,
+                  actualStopEpoch: tx.guard.stopEpoch,
+                },
+              );
+            }
+
+            const rtoMs = Math.max(0, Math.min(PG_INT4_MAX, Math.round(Date.now() - startedAtMs)));
+
+            const insertRes = await tx.client.query<RawRecoveryDrillRow>(
+              `INSERT INTO opc.recovery_drill (
+                 company_id, id, backup_snapshot_id, prior_recovery_epoch,
+                 external_anchor_epoch, new_recovery_epoch, stop_epoch_at_drill,
+                 restore_verified, restored_target_digest, rpo_ms, rto_ms,
+                 guards_json, feed_reconciliation_json, verdict,
+                 reconciliation_inventory_ref, executed_by_principal_id, created_at
+               ) VALUES (
+                 $1, $2, $3, $4,
+                 $5, $6, $7,
+                 $8, $9, $10, $11,
+                 $12::jsonb, $13::jsonb, $14,
+                 $15, $16, $17::timestamptz
+               )
+               RETURNING company_id, id, backup_snapshot_id, prior_recovery_epoch,
+                         external_anchor_epoch, new_recovery_epoch, stop_epoch_at_drill,
+                         restore_verified, restored_target_digest, rpo_ms, rto_ms,
+                         guards_json, feed_reconciliation_json, verdict,
+                         reconciliation_inventory_ref, executed_by_principal_id, created_at`,
+              [
+                tx.companyId,
+                assignedDrillId,
+                targetBackupId,
+                priorRecoveryEpoch,
+                externalAnchorEpoch,
+                finalRecoveryEpoch,
+                stopEpochAfterDrill,
+                restoreVerified,
+                restoredTargetDigest,
+                rpoMs,
+                rtoMs,
+                canonicalizeJson(finalEvaluation.guards),
+                canonicalizeJson(finalEvaluation.feedReconciliation),
+                finalEvaluation.verdict,
+                reconciliationInventoryRef,
+                tx.actor.principalId,
+                tx.nowIso,
+              ],
+            );
+            const drillRow = insertRes.rows[0]!;
+
+            const view: RecoveryDrillView = {
+              drillId: recoveryDrillId(drillRow.id),
+              companyId: companyId(drillRow.company_id),
+              backupSnapshotId: backupSnapshotId(drillRow.backup_snapshot_id),
+              priorRecoveryEpoch: parseSafeIntColumn(
+                drillRow.prior_recovery_epoch,
+                'recovery_drill.prior_recovery_epoch',
+              ),
+              externalAnchorEpoch: parseSafeIntColumn(
+                drillRow.external_anchor_epoch,
+                'recovery_drill.external_anchor_epoch',
+              ),
+              newRecoveryEpoch: parseSafeIntColumn(
+                drillRow.new_recovery_epoch,
+                'recovery_drill.new_recovery_epoch',
+              ),
+              stopEpochAfterDrill: parseSafeIntColumn(
+                drillRow.stop_epoch_at_drill,
+                'recovery_drill.stop_epoch_at_drill',
+              ),
+              rpoMs: drillRow.rpo_ms,
+              rtoMs: drillRow.rto_ms,
+              guards: finalEvaluation.guards,
+              feedReconciliation: finalEvaluation.feedReconciliation,
+              verdict: drillRow.verdict,
+              blockingReasons: finalEvaluation.blockingReasons,
+              revokedLeaseCount,
+              revokedAgentTokenCount,
+              verifiedArtifactCount,
+              objectVerificationErrors,
+              missingRevocationTombstoneIds,
+              unresolvedUnknownDispatchCount: liveCutResult.unresolvedUnknownDispatchCount,
+              unresolvedUnknownTicketCount: liveCutResult.unresolvedUnknownTicketCount,
+              reconciliationInventoryRef: drillRow.reconciliation_inventory_ref,
+              approvalRef,
+              restoreVerified: drillRow.restore_verified,
+              restoredTargetId,
+              restoredTargetDigest: drillRow.restored_target_digest,
+              replayedPostBackupRevocationCount,
+              sourceFencedPermanently,
+              executedByPrincipalId: principalId(drillRow.executed_by_principal_id),
+              createdAtIso: parseTimestampColumn(
+                drillRow.created_at,
+                'recovery_drill.created_at',
+              ).iso,
+            };
+
+            return {
+              result: view,
+              targetType: 'recovery_drill',
+              targetId: view.drillId,
+              auditSummary: `Executed DR drill ${view.drillId}: verdict=${view.verdict}, restoreVerified=${String(view.restoreVerified)}, recoveryEpoch=${view.priorRecoveryEpoch}->${view.newRecoveryEpoch}, rpoMs=${view.rpoMs}, rtoMs=${view.rtoMs}`,
+              auditMetadata: {
+                backupSnapshotId: targetBackupId,
+                reconciliationInventoryRef,
+                ...(approvalRef !== null ? { approvalRef } : {}),
+                verdict: view.verdict,
+                restoreVerified: view.restoreVerified,
+                restoredTargetId,
+                restoredTargetDigest: view.restoredTargetDigest,
+                replayedPostBackupRevocationCount,
+                sourceFencedPermanently,
+                revokedLeaseCount,
+                revokedAgentTokenCount,
+              },
+              events: [
+                {
+                  eventType: 'dr.recovery_drill.recorded',
+                  aggregateType: 'recovery_drill',
+                  aggregateId: view.drillId,
+                  correlationKey: targetBackupId,
+                  payload: {
+                    drillId: view.drillId,
+                    backupSnapshotId: targetBackupId,
+                    priorRecoveryEpoch: view.priorRecoveryEpoch,
+                    externalAnchorEpoch: view.externalAnchorEpoch,
+                    newRecoveryEpoch: view.newRecoveryEpoch,
+                    stopEpochAfterDrill: view.stopEpochAfterDrill,
+                    rpoMs: view.rpoMs,
+                    rtoMs: view.rtoMs,
+                    verdict: view.verdict,
+                    restoreVerified: view.restoreVerified,
+                    restoredTargetId,
+                    restoredTargetDigest: view.restoredTargetDigest,
+                    replayedPostBackupRevocationCount,
+                    sourceFencedPermanently,
+                    blockingReasons: view.blockingReasons,
+                    revokedLeaseCount,
+                    revokedAgentTokenCount,
+                    verifiedArtifactCount,
+                    objectVerificationErrors,
+                    missingRevocationTombstoneIds,
+                    approvalRef,
+                    reconciliationInventoryRef,
+                  },
+                },
+              ],
+            };
+          },
+        }),
+      bus,
+      onDrillDeniedError,
+    );
+
+    if (drDeps?.onPhaseComplete !== undefined) {
+      await drDeps.onPhaseComplete('source_finalized');
+    }
+
+    // ========================================================================
+    // STEP 5: Commit Single-Target Ownership in External Recovery Authority &
+    //         Unlock Target Eligibility (B2 F-008)
+    // ========================================================================
+    if (
+      permanentFailover &&
+      sourceFinalResult.result.verdict === 'REARM_CANDIDATE' &&
+      restoreVerified &&
+      activeRestoreTarget !== null &&
+      drDeps?.epochAnchor !== undefined
+    ) {
+      await drDeps.epochAnchor.commitHandoverOwner(
+        input.companyId,
+        finalRecoveryEpoch,
+        activeRestoreTarget.targetId,
+      );
+      await activeRestoreTarget.pool.query(
+        `UPDATE opc.company_guard
+         SET dr_handover_completed = true,
+             updated_at = clock_timestamp()
+         WHERE company_id = $1
+           AND recovery_epoch = $2
+           AND dr_handover_target_id = $3`,
+        [input.companyId, finalRecoveryEpoch, activeRestoreTarget.targetId],
+      );
+    }
+
+    return sourceFinalResult;
+  } finally {
+    if (ownsRestoreTarget && activeRestoreTarget?.cleanup !== undefined) {
+      await activeRestoreTarget.cleanup().catch(() => undefined);
+    }
+  }
+}
+
+/**
+ * Standalone source-less disaster recovery entry point (B2 F-002 & B2 F-008):
+ * Restores a tenant purely from an independently verifiable `schemaVersion: 2` backup manifest
+ * bundle in `backupArtifactStore` + external recovery authority (`epochAnchor`) into an
+ * independent empty persistent `restoreTarget`, WITHOUT requiring any source PostgreSQL
+ * database or source backup catalog.
+ *
+ * Guarantees:
+ * - Verifies manifest SHA-256 against `expectedManifestSha256`, per-table dump SHA-256 digests,
+ *   and every embedded artifact blob SHA-256 before writing anything.
+ * - Advances the external recovery epoch write-ahead before touching `restoreTarget`.
+ * - Restores blobs + topological tables atomically, replays optional archived post-backup
+ *   memory revocations under live triggers, fences all restored leases & agent API tokens,
+ *   verifies every artifact + zero resurrected memories + all 6 reconciliation feeds directly
+ *   on `restoreTarget.pool`, and keeps `restoreTarget` ineligible (`dr_handover_completed = false`)
+ *   until single-target ownership is atomically bound in `epochAnchor`.
+ */
+export async function restoreFromBackupBundle(
+  input: RestoreFromBackupBundleInput,
+): Promise<RecoveryDrillView> {
+  const startedAtMs = Date.now();
+  const validCompanyId = companyId(input.companyId);
+  const validActorId = principalId(input.actorPrincipalId);
+  const assignedDrillId =
+    input.drillId !== undefined ? recoveryDrillId(input.drillId) : recoveryDrillId(randomUUID());
+  const manifestStorageRef = assertNonEmptyText(input.manifestStorageRef, 'manifestStorageRef');
+  const expectedManifestSha256 = assertNonEmptyText(
+    input.expectedManifestSha256,
+    'expectedManifestSha256',
+  ).toLowerCase();
+  if (!SHA256_HEX_REGEX.test(expectedManifestSha256)) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      'expectedManifestSha256 must be a lowercase 64-char SHA-256 hex string',
+    );
+  }
+  const externalAnchorEpoch = assertNonNegativeSafeInt(
+    input.externalAnchorEpoch,
+    'externalAnchorEpoch',
+  );
+  const reconciliationInventoryRef = assertNonEmptyText(
+    input.reconciliationInventoryRef,
+    'reconciliationInventoryRef',
+  );
+  const approvalRef =
+    input.approvalRef !== undefined ? assertNonEmptyText(input.approvalRef, 'approvalRef') : null;
+  const approvedFlag = input.approved ?? approvalRef !== null;
+  const fenceOldSite = input.fenceOldSite ?? true;
+  const priorActiveOwnerFencedConfirmationRef =
+    input.priorActiveOwnerFencedConfirmationRef !== undefined
+      ? assertNonEmptyText(
+          input.priorActiveOwnerFencedConfirmationRef,
+          'priorActiveOwnerFencedConfirmationRef',
+        )
+      : null;
+  const rpoMs =
+    input.rpoMs !== undefined ? Math.min(PG_INT4_MAX, assertNonNegativeSafeInt(input.rpoMs, 'rpoMs')) : 0;
+
+  // 1. Read & cryptographically verify the backup bundle manifest strictly from backupArtifactStore.
+  const rawManifestBytes = await input.backupArtifactStore.readVerified(
+    manifestStorageRef,
+    expectedManifestSha256,
+  );
+  let parsedManifest: BackupManifestDocument | null = null;
+  try {
+    const rawParsed = JSON.parse(Buffer.from(rawManifestBytes).toString('utf8')) as unknown;
+    if (isPlainRecord(rawParsed) && rawParsed['schemaVersion'] === 2) {
+      parsedManifest = rawParsed as unknown as BackupManifestDocument;
+    }
+  } catch {
+    parsedManifest = null;
+  }
+  if (parsedManifest === null || parsedManifest.schemaVersion !== 2) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      'Backup bundle manifest is malformed or not schemaVersion 2',
+      { manifestStorageRef },
+    );
+  }
+  if (parsedManifest.companyId !== validCompanyId) {
+    throw new OpcError(
+      'NOT_FOUND_OR_FORBIDDEN',
+      'Backup bundle manifest does not belong to target companyId',
+      { companyId: validCompanyId },
+    );
+  }
+
+  // 1b. Verify post-backup reconciliation bundle (B2 F-002):
+  // Without a cryptographically verified reconciliation bundle bound to this company, backup snapshot,
+  // and a timestamp >= manifest.createdAtIso, standalone recovery MUST remain KEEP_STOPPED!
+  let hasVerifiedReconciliationBundle = false;
+  let effectivePostBackupRevocations: readonly PostBackupRevocationArchiveEntry[] =
+    input.postBackupRevocations ?? [];
+  let effectiveFeedOverridesSource:
+    | Readonly<Partial<Record<DrReconciliationFeed, ReconciledFeedCutInput>>>
+    | undefined = input.reconciledFeedCuts;
+
+  if (input.reconciliationBundle !== undefined) {
+    const bundle = input.reconciliationBundle;
+    const expectedBundleSha = assertNonEmptyText(
+      input.expectedReconciliationBundleSha256 ?? '',
+      'expectedReconciliationBundleSha256',
+    ).toLowerCase();
+    if (!SHA256_HEX_REGEX.test(expectedBundleSha)) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'expectedReconciliationBundleSha256 must be a lowercase 64-char SHA-256 hex string',
+      );
+    }
+    if (bundle.schemaVersion !== 1) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'Post-backup reconciliation bundle must have schemaVersion 1',
+      );
+    }
+    if (bundle.companyId !== validCompanyId) {
+      throw new OpcError(
+        'NOT_FOUND_OR_FORBIDDEN',
+        'Post-backup reconciliation bundle does not belong to target companyId',
+      );
+    }
+    if (bundle.backupSnapshotId !== parsedManifest.snapshotId) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'Post-backup reconciliation bundle backupSnapshotId does not match backup manifest snapshotId',
+        {
+          bundleSnapshotId: bundle.backupSnapshotId,
+          manifestSnapshotId: parsedManifest.snapshotId,
+        },
+      );
+    }
+    const capturedParsed = parseStrictIsoTimestamp(bundle.capturedAtIso, 'reconciliationBundle.capturedAtIso');
+    const manifestCreatedParsed = parseStrictIsoTimestamp(
+      parsedManifest.createdAtIso,
+      'manifest.createdAtIso',
+    );
+    if (capturedParsed === null || manifestCreatedParsed === null) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'reconciliationBundle.capturedAtIso and manifest.createdAtIso must be valid ISO-8601 timestamps',
+      );
+    }
+    if (capturedParsed.ms < manifestCreatedParsed.ms) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'Post-backup reconciliation bundle capturedAtIso precedes backup manifest createdAtIso',
+        {
+          bundleCapturedAtIso: capturedParsed.iso,
+          manifestCreatedAtIso: manifestCreatedParsed.iso,
+        },
+      );
+    }
+    if (!Array.isArray(bundle.postBackupRevocations)) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'reconciliationBundle.postBackupRevocations must be an array',
+      );
+    }
+    const computedBundleSha = sha256Canonical({
+      schemaVersion: 1,
+      companyId: bundle.companyId,
+      backupSnapshotId: bundle.backupSnapshotId,
+      capturedAtIso: bundle.capturedAtIso,
+      postBackupRevocations: bundle.postBackupRevocations,
+      reconciledFeedCuts: bundle.reconciledFeedCuts,
+    });
+    if (bundle.bundleSha256 !== computedBundleSha || computedBundleSha !== expectedBundleSha) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'Post-backup reconciliation bundle SHA-256 verification failed',
+        {
+          expectedBundleSha,
+          computedBundleSha,
+        },
+      );
+    }
+    hasVerifiedReconciliationBundle = true;
+    effectivePostBackupRevocations = bundle.postBackupRevocations;
+    effectiveFeedOverridesSource = bundle.reconciledFeedCuts;
+  }
+
+  const normalizedFeedOverrides: Partial<Record<DrReconciliationFeed, ReconciledFeedCutInput>> = {};
+  if (effectiveFeedOverridesSource !== undefined) {
+    for (const feed of DR_RECONCILIATION_FEEDS) {
+      const entry = effectiveFeedOverridesSource[feed];
+      if (entry !== undefined) {
+        if (typeof entry.reconciled !== 'boolean') {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            `reconciledFeedCuts.${feed}.reconciled must be a boolean`,
+          );
+        }
+        if (entry.sha256 !== undefined && !SHA256_HEX_REGEX.test(entry.sha256)) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            `reconciledFeedCuts.${feed}.sha256 must be a 64-char hex digest`,
+          );
+        }
+        normalizedFeedOverrides[feed] = {
+          reconciled: entry.reconciled,
+          ...(entry.sha256 !== undefined ? { sha256: entry.sha256 } : {}),
+          ...(entry.unresolvedCount !== undefined
+            ? {
+                unresolvedCount: assertNonNegativeSafeInt(
+                  entry.unresolvedCount,
+                  `reconciledFeedCuts.${feed}.unresolvedCount`,
+                ),
+              }
+            : {}),
+          ...(entry.note !== undefined
+            ? { note: assertNonEmptyText(entry.note, `reconciledFeedCuts.${feed}.note`) }
+            : {}),
         };
       }
-      return null;
-    },
+    }
+  }
+  const rawTableDump = parsedManifest.tableDump;
+  const rawArtifactBlobs = parsedManifest.artifactBlobs;
+  if (
+    rawTableDump === undefined ||
+    !Array.isArray(rawTableDump) ||
+    rawTableDump.length === 0 ||
+    rawArtifactBlobs === undefined ||
+    !Array.isArray(rawArtifactBlobs)
+  ) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      'Backup bundle manifest is missing topological tableDump or artifactBlobs',
+      { manifestStorageRef },
+    );
+  }
+  const tableDump: readonly BackupManifestTableDumpEntry[] = rawTableDump;
+  const artifactBlobs: readonly BackupManifestArtifactBlob[] = rawArtifactBlobs;
+  if (
+    normalizeFsPathForComparison(input.restoreTarget.artifactStore.rootDir) ===
+    normalizeFsPathForComparison(input.backupArtifactStore.rootDir)
+  ) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      'Restore target artifactStore must be independent from backupArtifactStore',
+    );
+  }
+
+  // 2. Atomically validate external anchor monotonicity and advance write-ahead inside ONE
+  //    fenced transition so no concurrent restore can install an active owner between read and
+  //    write-ahead advance without being captured as the displaced owner requiring confirmation (F-011).
+  const backupRecoveryEpoch = parsedManifest.recoveryEpochAtBackup;
+  const executeFencedAdvance = async (): Promise<{
+    readonly authorityBefore: ExternalRecoveryAuthorityState;
+    readonly authorityAfterAdvance: ExternalRecoveryAuthorityState;
+    readonly priorRecoveryEpoch: number;
+    readonly minRequiredAnchorEpoch: number;
+    readonly finalRecoveryEpoch: number;
+  }> => {
+    const initialBefore = await input.epochAnchor.readAuthorityState(validCompanyId);
+    const initialPriorEpoch = Math.max(backupRecoveryEpoch, initialBefore.recoveryEpoch);
+    if (externalAnchorEpoch < initialPriorEpoch) {
+      throw new OpcError(
+        'CONFLICT_CAS',
+        `externalAnchorEpoch (${externalAnchorEpoch}) must be >= ${initialPriorEpoch} (max of backup and persisted external anchor)`,
+        {
+          externalAnchorEpoch,
+          backupRecoveryEpoch,
+          persistedAnchorEpoch: initialBefore.recoveryEpoch,
+        },
+      );
+    }
+
+    const targetMinEpoch = Math.max(initialPriorEpoch, externalAnchorEpoch) + 1;
+    if (input.epochAnchor.advanceAnchorEpochTransition !== undefined) {
+      const transition = await input.epochAnchor.advanceAnchorEpochTransition(
+        validCompanyId,
+        targetMinEpoch,
+      );
+      const actualPriorEpoch = Math.max(backupRecoveryEpoch, transition.previousState.recoveryEpoch);
+      if (externalAnchorEpoch < actualPriorEpoch) {
+        throw new OpcError(
+          'CONFLICT_CAS',
+          `externalAnchorEpoch (${externalAnchorEpoch}) fell behind authoritative epoch ${actualPriorEpoch} during fenced advance`,
+          {
+            externalAnchorEpoch,
+            backupRecoveryEpoch,
+            persistedAnchorEpoch: transition.previousState.recoveryEpoch,
+          },
+        );
+      }
+      return {
+        authorityBefore: transition.previousState,
+        authorityAfterAdvance: transition.nextState,
+        priorRecoveryEpoch: actualPriorEpoch,
+        minRequiredAnchorEpoch: actualPriorEpoch,
+        finalRecoveryEpoch: transition.nextState.recoveryEpoch,
+      };
+    }
+
+    const advancedEpoch = Math.max(
+      targetMinEpoch,
+      await input.epochAnchor.advanceAnchorEpoch(validCompanyId, targetMinEpoch),
+    );
+    const afterAdvance = await input.epochAnchor.readAuthorityState(validCompanyId);
+    return {
+      authorityBefore: initialBefore,
+      authorityAfterAdvance: afterAdvance,
+      priorRecoveryEpoch: initialPriorEpoch,
+      minRequiredAnchorEpoch: initialPriorEpoch,
+      finalRecoveryEpoch: advancedEpoch,
+    };
+  };
+
+  const fencedAdvance =
+    input.epochAnchor.withCompanyFence !== undefined
+      ? await input.epochAnchor.withCompanyFence(validCompanyId, executeFencedAdvance)
+      : await executeFencedAdvance();
+  const {
+    authorityBefore,
+    authorityAfterAdvance,
+    priorRecoveryEpoch,
+    minRequiredAnchorEpoch,
+    finalRecoveryEpoch,
+  } = fencedAdvance;
+  if (input.onPhaseComplete !== undefined) {
+    await input.onPhaseComplete('anchor_advanced');
+  }
+
+  // 3. Apply migrations on independent persistent target & verify target does not contain tenant yet.
+  const migrationsDir =
+    input.restoreTarget.migrationsDir ?? input.migrationsDir ?? DEFAULT_DR_MIGRATIONS_DIR;
+  await runMigrations(input.restoreTarget.pool, migrationsDir);
+
+  const existingCompanyRes = await input.restoreTarget.pool.query<{ readonly id: string }>(
+    'SELECT id FROM opc.company WHERE id = $1',
+    [validCompanyId],
   );
+  if (existingCompanyRes.rows.length > 0) {
+    throw new OpcError(
+      'CONFLICT_CAS',
+      'Restore target database already contains tenant rows; provide a clean empty target',
+      { companyId: validCompanyId, targetId: input.restoreTarget.targetId },
+    );
+  }
+
+  // 4. Restore verified artifact blobs & manifest into the independent target artifact store.
+  for (const blob of artifactBlobs) {
+    const decoded = Buffer.from(blob.contentBase64, 'base64');
+    const decodedSha = createHash('sha256').update(decoded).digest('hex');
+    if (decodedSha !== blob.contentHash) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `Backup artifact blob checksum mismatch for ${blob.storageRef}`,
+      );
+    }
+    await input.restoreTarget.artifactStore.writeContent({
+      companyId: validCompanyId,
+      logicalId: `dr-restored/${blob.contentHash}`,
+      bytes: decoded,
+    });
+  }
+  await input.restoreTarget.artifactStore.writeContent({
+    companyId: validCompanyId,
+    logicalId: `dr-backups/${parsedManifest.snapshotId}.json`,
+    bytes: rawManifestBytes,
+  });
+
+  const nowIso = new Date().toISOString();
+  const objectVerificationErrors: string[] = [];
+  const missingRevocationTombstoneIds: string[] = [];
+  const restoredTableCounts: Record<string, number> = {};
+  let restoredVerifiedArtifactCount = 0;
+  let replayedPostBackupRevocationCount = 0;
+  let revokedLeaseCount = 0;
+  let revokedAgentTokenCount = 0;
+  let stopEpochAfterDrill = parsedManifest.stopEpochAtBackup + 1;
+
+  const targetBackupId = backupSnapshotId(parsedManifest.snapshotId);
+  const backupFeedCuts = parsedManifest.feedCuts;
+  const archivedRevocations = effectivePostBackupRevocations;
+
+  let finalView!: RecoveryDrillView;
+  await withTransaction(input.restoreTarget.pool, async (targetClient) => {
+    const targetColsRes = await targetClient.query<{
+      readonly table_name: string;
+      readonly column_name: string;
+    }>(
+      `SELECT table_name, column_name
+       FROM information_schema.columns
+       WHERE table_schema = 'opc' AND is_generated = 'NEVER'`,
+    );
+    const validColsByTable = new Map<string, Set<string>>();
+    for (const c of targetColsRes.rows) {
+      let set = validColsByTable.get(c.table_name);
+      if (set === undefined) {
+        set = new Set();
+        validColsByTable.set(c.table_name, set);
+      }
+      set.add(c.column_name);
+    }
+
+    await targetClient.query(`SET LOCAL session_replication_role = 'replica'`);
+    for (const entry of tableDump) {
+      const safeTable = assertSafePgIdentifier(entry.tableName, 'tableDump.tableName');
+      if (sha256Hex(entry.rowsJson) !== entry.sha256) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          `Backup table dump SHA-256 mismatch for opc.${safeTable}`,
+        );
+      }
+      const validColSet = validColsByTable.get(safeTable);
+      if (validColSet === undefined) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          `Target schema missing restored table opc.${safeTable}`,
+        );
+      }
+      const cols = entry.columns
+        .map((c) => assertSafePgIdentifier(c, `tableDump.${safeTable}.col`))
+        .filter((c) => validColSet.has(c));
+      if (cols.length === 0) {
+        continue;
+      }
+      const quotedCols = cols.map((c) => `"${c}"`).join(', ');
+      const insRes = await targetClient.query(
+        `INSERT INTO opc."${safeTable}" (${quotedCols})
+         SELECT ${quotedCols}
+         FROM jsonb_populate_recordset(NULL::opc."${safeTable}", $1::jsonb)`,
+        [entry.rowsJson],
+      );
+      const insertedCount = insRes.rowCount ?? 0;
+      if (insertedCount !== entry.rowCount) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          `Restored row count mismatch on opc.${safeTable} (${insertedCount} != ${entry.rowCount})`,
+        );
+      }
+      restoredTableCounts[safeTable] = insertedCount;
+    }
+    await targetClient.query(`SET LOCAL session_replication_role = 'origin'`);
+
+    // Enforce RBAC & anti-agent guard directly against the restored tenant authority tables
+    // (no source DB/CommandBus is available during source-less disaster recovery).
+    const actorRes = await targetClient.query<{
+      readonly kind: string;
+      readonly active: boolean;
+    }>(
+      `SELECT kind, active
+       FROM opc.principal
+       WHERE company_id = $1 AND id = $2`,
+      [validCompanyId, validActorId],
+    );
+    const actorRow = actorRes.rows[0];
+    if (actorRow === undefined || !actorRow.active || actorRow.kind === 'agent') {
+      throw new OpcError(
+        'FORBIDDEN',
+        'Source-less DR restore requires an active human or service principal in the restored tenant',
+        { actorPrincipalId: validActorId },
+      );
+    }
+    const grantRes = await targetClient.query<{ readonly id: string }>(
+      `SELECT id
+       FROM opc.grant_record
+       WHERE company_id = $1
+         AND principal_id = $2
+         AND permission IN ('company.stop', 'company.rearm')
+         AND revoked_at IS NULL
+         AND (expires_at IS NULL OR expires_at > $3::timestamptz)
+       LIMIT 1`,
+      [validCompanyId, validActorId, nowIso],
+    );
+    if (grantRes.rows.length === 0) {
+      throw new OpcError(
+        'FORBIDDEN',
+        'Actor lacks active company.stop or company.rearm grant for source-less DR restore',
+        { actorPrincipalId: validActorId },
+      );
+    }
+
+    // Ensure backup_snapshot row exists on target DB (constructed solely from verified manifest!).
+    const manifestCreatedBy = parsedManifest.createdByPrincipalId ?? validActorId;
+    await targetClient.query(
+      `INSERT INTO opc.backup_snapshot (
+         company_id, id, stop_epoch_at_backup, recovery_epoch_at_backup,
+         manifest_storage_ref, manifest_sha256, artifact_count,
+         feed_cuts_json, created_by_principal_id, created_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10::timestamptz)
+       ON CONFLICT (id) DO NOTHING`,
+      [
+        validCompanyId,
+        targetBackupId,
+        parsedManifest.stopEpochAtBackup,
+        parsedManifest.recoveryEpochAtBackup,
+        manifestStorageRef,
+        expectedManifestSha256,
+        parsedManifest.artifactVersions.length,
+        canonicalizeJson(backupFeedCuts),
+        manifestCreatedBy,
+        parsedManifest.createdAtIso,
+      ],
+    );
+
+    // Replay externally archived post-backup revocations under live triggers/FKs.
+    const quarantinedCapIds: string[] = [];
+    for (const rev of archivedRevocations) {
+      const revId = assertUuidString(rev.revocationId, 'postBackupRevocations.revocationId');
+      const revActorId = rev.revokedByPrincipalId
+        ? principalId(rev.revokedByPrincipalId)
+        : validActorId;
+      const revMemoryId =
+        rev.memoryId !== undefined && rev.memoryId !== null
+          ? assertUuidString(rev.memoryId, 'postBackupRevocations.memoryId')
+          : null;
+      const impactedRefs = rev.impactedRefs ?? [];
+      const revIns = await targetClient.query<{ readonly id: string }>(
+        `INSERT INTO opc.memory_revocation (
+           company_id, id, target_ref, memory_id, source_ref, revoked_by_principal_id,
+           reason, revocation_epoch, impact_complete, impacted_count, impacted_refs_json, created_at
+         )
+         SELECT
+           $1, $2, $3,
+           CASE
+             WHEN $4::uuid IS NOT NULL AND EXISTS (
+               SELECT 1 FROM opc.memory_identity mi WHERE mi.company_id = $1 AND mi.id = $4::uuid
+             ) THEN $4::uuid
+             ELSE NULL
+           END,
+           $5,
+           CASE
+             WHEN EXISTS (SELECT 1 FROM opc.principal p WHERE p.company_id = $1 AND p.id = $6::uuid)
+             THEN $6::uuid
+             ELSE $7::uuid
+           END,
+           $8, $9, $10, $11, $12::jsonb, $13::timestamptz
+         ON CONFLICT (id) DO NOTHING
+         RETURNING id`,
+        [
+          validCompanyId,
+          revId,
+          assertNonEmptyText(rev.targetRef, 'postBackupRevocations.targetRef'),
+          revMemoryId,
+          assertNonEmptyText(rev.sourceRef, 'postBackupRevocations.sourceRef'),
+          revActorId,
+          validActorId,
+          assertNonEmptyText(rev.reason, 'postBackupRevocations.reason'),
+          rev.revocationEpoch ?? 1,
+          rev.impactComplete ?? true,
+          impactedRefs.length,
+          canonicalizeJson(impactedRefs),
+          rev.createdAtIso ?? nowIso,
+        ],
+      );
+      replayedPostBackupRevocationCount += revIns.rows.length;
+      if (rev.quarantinedCapabilityIds !== undefined) {
+        for (const cid of rev.quarantinedCapabilityIds) {
+          quarantinedCapIds.push(assertUuidString(cid, 'quarantinedCapabilityIds'));
+        }
+      }
+    }
+
+    if (archivedRevocations.length > 0) {
+      await invalidateRevokedMemoryHeadsInTx(targetClient, validCompanyId, nowIso);
+      if (quarantinedCapIds.length > 0) {
+        await targetClient.query(
+          `UPDATE opc.capability_head
+           SET quarantined = true,
+               enabled = false,
+               head_cas_version = head_cas_version + 1,
+               updated_at = $3::timestamptz
+           WHERE company_id = $1
+             AND capability_id = ANY($2::uuid[])`,
+          [validCompanyId, quarantinedCapIds, nowIso],
+        );
+      }
+    }
+
+    // Fence restored leases & agent API tokens on target.
+    if (fenceOldSite) {
+      revokedLeaseCount = await fenceCompanyLeasesForDrInTx(targetClient, validCompanyId, nowIso);
+      const tokRes = await targetClient.query<{ readonly id: string }>(
+        `UPDATE opc.api_token t
+         SET revoked_at = $2::timestamptz
+         FROM opc.principal p
+         WHERE t.company_id = $1
+           AND t.company_id = p.company_id
+           AND t.principal_id = p.id
+           AND p.kind = 'agent'
+           AND t.revoked_at IS NULL
+         RETURNING t.id`,
+        [validCompanyId, nowIso],
+      );
+      revokedAgentTokenCount = tokRes.rows.length;
+    }
+
+    // Read restored guard stop_epoch and advance it while keeping target ineligible until handover completes.
+    const guardRes = await targetClient.query<{ readonly stop_epoch: string | number }>(
+      'SELECT stop_epoch FROM opc.company_guard WHERE company_id = $1 FOR UPDATE',
+      [validCompanyId],
+    );
+    const restoredStopEpoch = parseSafeIntColumn(
+      guardRes.rows[0]?.stop_epoch ?? parsedManifest.stopEpochAtBackup,
+      'company_guard.stop_epoch',
+    );
+    stopEpochAfterDrill = Math.max(restoredStopEpoch, parsedManifest.stopEpochAtBackup) + 1;
+
+    await targetClient.query(
+      `UPDATE opc.company_guard
+       SET stopped = true,
+           stop_epoch = $2,
+           recovery_epoch = $3,
+           requires_dr_rearm = true,
+           dr_required_recovery_epoch = $3,
+           fenced_source_permanently = false,
+           dr_handover_target_id = $4,
+           dr_handover_completed = false,
+           updated_at = clock_timestamp()
+       WHERE company_id = $1`,
+      [validCompanyId, stopEpochAfterDrill, finalRecoveryEpoch, input.restoreTarget.targetId],
+    );
+
+    // Verify every restored artifact blob against independent target artifactStore.
+    const targetArtsRes = await targetClient.query<RawArtifactVersionRow>(
+      `SELECT id, task_id, logical_id, version, content_hash, storage_ref,
+              byte_length, verification_ref, created_at
+       FROM opc.artifact_version
+       WHERE company_id = $1
+       ORDER BY created_at ASC, id ASC`,
+      [validCompanyId],
+    );
+    for (const art of targetArtsRes.rows) {
+      try {
+        await input.restoreTarget.artifactStore.readVerified(art.storage_ref, art.content_hash);
+        restoredVerifiedArtifactCount += 1;
+      } catch (error) {
+        objectVerificationErrors.push(
+          error instanceof Error
+            ? `restored_artifact(${art.id}):${error.message}`
+            : `restored_artifact(${art.id}):verification_failed`,
+        );
+      }
+    }
+
+    // Verify all backup + archived post-backup revocation tombstones and ZERO resurrected memories.
+    const targetRevRes = await targetClient.query<{ readonly id: string }>(
+      'SELECT id FROM opc.memory_revocation WHERE company_id = $1',
+      [validCompanyId],
+    );
+    const targetRevIds = new Set(targetRevRes.rows.map((r) => r.id));
+    for (const mRev of parsedManifest.memoryRevocations) {
+      if (!targetRevIds.has(mRev.revocationId)) {
+        missingRevocationTombstoneIds.push(`target:${mRev.revocationId}`);
+      }
+    }
+    for (const postRev of archivedRevocations) {
+      if (!targetRevIds.has(postRev.revocationId)) {
+        missingRevocationTombstoneIds.push(`target_post_backup:${postRev.revocationId}`);
+      }
+    }
+
+    const targetResurrectedRes = await targetClient.query<{ readonly memory_id: string }>(
+      `SELECT mh.memory_id
+       FROM opc.memory_head mh
+       WHERE mh.company_id = $1
+         AND mh.latest_status = 'PROMOTED'
+         AND (
+           mh.revocation_epoch > 0
+           OR EXISTS (
+             SELECT 1
+             FROM opc.memory_revocation r
+             WHERE r.company_id = mh.company_id
+               AND (
+                 r.memory_id = mh.memory_id
+                 OR r.impacted_refs_json ? ('memory:' || mh.memory_id::text)
+                 OR EXISTS (
+                   SELECT 1
+                   FROM opc.memory_revision mr
+                   WHERE mr.company_id = mh.company_id
+                     AND mr.memory_id = mh.memory_id
+                     AND mr.source_ref = r.source_ref
+                 )
+               )
+           )
+         )`,
+      [validCompanyId],
+    );
+    const restoredResurrectedMemoryCount = targetResurrectedRes.rows.length;
+
+    // Recompute all 6 DR feeds directly on target DB and verify lossless match against backup cuts.
+    const restoredCutResult = await computeDrFeedCutsInTx(targetClient, validCompanyId);
+    const feedReconciliation = {} as Record<DrReconciliationFeed, DrFeedReconciliationDetail>;
+    const domainFeeds = {} as Record<DrReconciliationFeed, DrFeedReconciliationStatus>;
+    let allFeedsReconciled = true;
+
+    for (const feed of DR_RECONCILIATION_FEEDS) {
+      const backupCut = backupFeedCuts[feed];
+      const liveCut = restoredCutResult.liveCuts[feed];
+      const override = normalizedFeedOverrides[feed];
+      const unresolvedCount =
+        override?.unresolvedCount ??
+        (feed === 'actions'
+          ? restoredCutResult.unresolvedUnknownDispatchCount
+          : feed === 'request_resources'
+            ? restoredCutResult.unresolvedUnknownTicketCount
+            : 0);
+
+      const backupShaValid = SHA256_HEX_REGEX.test(backupCut.sha256);
+      const feedMatchesBackup = backupShaValid && liveCut.sha256 === backupCut.sha256;
+      const postBackupRevsReconciled =
+        feed === 'revocations_deletions' &&
+        replayedPostBackupRevocationCount > 0 &&
+        restoredResurrectedMemoryCount === 0 &&
+        missingRevocationTombstoneIds.length === 0;
+
+      let reconciled: boolean;
+      let note = override?.note;
+      if (!backupShaValid) {
+        reconciled = false;
+        note = note ?? `backup manifest feed cut sha256 for ${feed} is invalid`;
+      } else if (override !== undefined) {
+        reconciled = override.reconciled && override.sha256 === liveCut.sha256;
+        if (override.reconciled && override.sha256 !== liveCut.sha256) {
+          note = `reconciledFeedCuts.${feed}.sha256 does not match restored target cut`;
+        }
+      } else if (feedMatchesBackup || postBackupRevsReconciled) {
+        reconciled = true;
+      } else {
+        reconciled = false;
+        objectVerificationErrors.push(`restored_feed_mismatch:${feed}`);
+        note = `restored feed ${feed} sha256 diverged from backup cut`;
+      }
+
+      if (!reconciled) {
+        allFeedsReconciled = false;
+      }
+
+      feedReconciliation[feed] = {
+        reconciled,
+        unresolvedCount,
+        ...(note !== undefined ? { note } : {}),
+        backupSha256: backupCut.sha256 || null,
+        liveSha256: liveCut.sha256,
+        backupRowCount: backupCut.rowCount,
+        liveRowCount: liveCut.rowCount,
+      };
+      domainFeeds[feed] = {
+        reconciled,
+        unresolvedCount,
+        ...(note !== undefined ? { note } : {}),
+      };
+    }
+
+    if (!hasVerifiedReconciliationBundle) {
+      objectVerificationErrors.push('missing_verified_post_backup_reconciliation_bundle');
+    }
+    const priorOwnerRequiringConfirmation =
+      authorityBefore.activeOwnerTargetId ??
+      authorityBefore.pendingPriorOwnerFencingTargetId ??
+      authorityAfterAdvance.pendingPriorOwnerFencingTargetId ??
+      null;
+    const priorActiveOwnerConfirmedFenced =
+      priorOwnerRequiringConfirmation === null ||
+      priorActiveOwnerFencedConfirmationRef !== null;
+    if (!priorActiveOwnerConfirmedFenced) {
+      objectVerificationErrors.push(
+        `prior_active_owner_not_confirmed_fenced:${priorOwnerRequiringConfirmation}`,
+      );
+    }
+
+    const restoreVerified =
+      objectVerificationErrors.length === 0 &&
+      missingRevocationTombstoneIds.length === 0 &&
+      restoredResurrectedMemoryCount === 0;
+
+    const guards: RecoveryGuards = {
+      oldSiteFenced:
+        fenceOldSite &&
+        priorActiveOwnerConfirmedFenced &&
+        restoredCutResult.activeUnfencedLeaseCount === 0 &&
+        restoredCutResult.activeAgentTokenCount === 0,
+      externalAnchorCurrent: externalAnchorEpoch >= minRequiredAnchorEpoch,
+      objectsVerified: restoreVerified,
+      currentPolicyVerified:
+        hasVerifiedReconciliationBundle &&
+        missingRevocationTombstoneIds.length === 0 &&
+        restoredResurrectedMemoryCount === 0,
+      occupancyReconciled: hasVerifiedReconciliationBundle && allFeedsReconciled,
+      unknownIsolated: restoredCutResult.unisolatedInFlightDispatchCount === 0,
+      approved: approvedFlag,
+    };
+
+    const readiness = evaluateRecoveryReadiness({
+      backupRecoveryEpoch,
+      priorRecoveryEpoch,
+      externalAnchorEpoch,
+      newRecoveryEpoch: finalRecoveryEpoch,
+      guards,
+      feeds: domainFeeds,
+    });
+
+    const restoredTargetDigest = sha256Canonical({
+      targetId: input.restoreTarget.targetId,
+      companyId: validCompanyId,
+      backupSnapshotId: targetBackupId,
+      newRecoveryEpoch: finalRecoveryEpoch,
+      restoredTableCounts,
+      replayedPostBackupRevocationCount,
+      restoredFeedCuts: restoredCutResult.liveCuts,
+    });
+    const rtoMs = Math.max(0, Math.min(PG_INT4_MAX, Math.round(Date.now() - startedAtMs)));
+
+    await targetClient.query(
+      `INSERT INTO opc.recovery_drill (
+         company_id, id, backup_snapshot_id, prior_recovery_epoch,
+         external_anchor_epoch, new_recovery_epoch, stop_epoch_at_drill,
+         restore_verified, restored_target_digest, rpo_ms, rto_ms,
+         guards_json, feed_reconciliation_json, verdict,
+         reconciliation_inventory_ref, executed_by_principal_id, created_at
+       ) VALUES (
+         $1, $2, $3, $4,
+         $5, $6, $7,
+         $8, $9, $10, $11,
+         $12::jsonb, $13::jsonb, $14,
+         $15, $16, $17::timestamptz
+       )`,
+      [
+        validCompanyId,
+        assignedDrillId,
+        targetBackupId,
+        priorRecoveryEpoch,
+        externalAnchorEpoch,
+        finalRecoveryEpoch,
+        stopEpochAfterDrill,
+        restoreVerified,
+        restoredTargetDigest,
+        rpoMs,
+        rtoMs,
+        canonicalizeJson(guards),
+        canonicalizeJson(feedReconciliation),
+        readiness.verdict,
+        reconciliationInventoryRef,
+        validActorId,
+        nowIso,
+      ],
+    );
+
+    finalView = {
+      drillId: assignedDrillId,
+      companyId: validCompanyId,
+      backupSnapshotId: targetBackupId,
+      priorRecoveryEpoch,
+      externalAnchorEpoch,
+      newRecoveryEpoch: finalRecoveryEpoch,
+      stopEpochAfterDrill,
+      rpoMs,
+      rtoMs,
+      guards,
+      feedReconciliation,
+      verdict: readiness.verdict,
+      blockingReasons: readiness.blockingReasons,
+      revokedLeaseCount,
+      revokedAgentTokenCount,
+      verifiedArtifactCount: restoredVerifiedArtifactCount,
+      objectVerificationErrors,
+      missingRevocationTombstoneIds,
+      unresolvedUnknownDispatchCount: restoredCutResult.unresolvedUnknownDispatchCount,
+      unresolvedUnknownTicketCount: restoredCutResult.unresolvedUnknownTicketCount,
+      reconciliationInventoryRef,
+      approvalRef,
+      restoreVerified,
+      restoredTargetId: input.restoreTarget.targetId,
+      restoredTargetDigest,
+      replayedPostBackupRevocationCount,
+      sourceFencedPermanently: true,
+      executedByPrincipalId: validActorId,
+      createdAtIso: nowIso,
+    };
+  });
+
+  if (input.onPhaseComplete !== undefined) {
+    await input.onPhaseComplete('target_restored');
+  }
+
+  // Commit single-target handover ownership in external authority ONLY AFTER target tx commits cleanly!
+  if (finalView.verdict === 'REARM_CANDIDATE' && finalView.restoreVerified) {
+    await input.epochAnchor.commitHandoverOwner(
+      validCompanyId,
+      finalRecoveryEpoch,
+      input.restoreTarget.targetId,
+    );
+    await input.restoreTarget.pool.query(
+      `UPDATE opc.company_guard
+       SET dr_handover_completed = true,
+           updated_at = clock_timestamp()
+       WHERE company_id = $1
+         AND recovery_epoch = $2
+         AND dr_handover_target_id = $3`,
+      [validCompanyId, finalRecoveryEpoch, input.restoreTarget.targetId],
+    );
+  }
+
+  return finalView;
 }
 
 // ============================================================================
@@ -3590,7 +6803,8 @@ export async function listRecoveryDrills(
     handler: async (tx) => {
       const res = await tx.client.query<RawRecoveryDrillRow>(
         `SELECT company_id, id, backup_snapshot_id, prior_recovery_epoch,
-                external_anchor_epoch, new_recovery_epoch, rpo_ms, rto_ms,
+                external_anchor_epoch, new_recovery_epoch, stop_epoch_at_drill,
+                restore_verified, restored_target_digest, rpo_ms, rto_ms,
                 guards_json, feed_reconciliation_json, verdict,
                 reconciliation_inventory_ref, executed_by_principal_id, created_at
          FROM opc.recovery_drill
@@ -3681,7 +6895,10 @@ export async function listRecoveryDrills(
           priorRecoveryEpoch,
           externalAnchorEpoch,
           newRecoveryEpoch,
-          stopEpochAfterDrill: readSafeMetaInt('stopEpochAfterDrill', tx.guard.stopEpoch),
+          stopEpochAfterDrill: parseSafeIntColumn(
+            row.stop_epoch_at_drill,
+            'recovery_drill.stop_epoch_at_drill',
+          ),
           rpoMs: row.rpo_ms,
           rtoMs: row.rto_ms,
           guards,
@@ -3698,6 +6915,17 @@ export async function listRecoveryDrills(
           reconciliationInventoryRef: row.reconciliation_inventory_ref,
           approvalRef:
             typeof outboxMeta?.['approvalRef'] === 'string' ? outboxMeta['approvalRef'] : null,
+          restoreVerified: row.restore_verified,
+          restoredTargetId:
+            typeof outboxMeta?.['restoredTargetId'] === 'string'
+              ? outboxMeta['restoredTargetId']
+              : null,
+          restoredTargetDigest: row.restored_target_digest,
+          replayedPostBackupRevocationCount: readSafeMetaInt(
+            'replayedPostBackupRevocationCount',
+            0,
+          ),
+          sourceFencedPermanently: outboxMeta?.['sourceFencedPermanently'] === true,
           executedByPrincipalId: principalId(row.executed_by_principal_id),
           createdAtIso: parseTimestampColumn(row.created_at, 'recovery_drill.created_at').iso,
         };

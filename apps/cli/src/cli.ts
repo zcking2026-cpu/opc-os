@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import {
   ASSET_CRITICALITY_LEVELS,
   ASSET_RETIREMENT_DECISIONS,
@@ -121,6 +123,7 @@ import {
   CommandBus,
   EXECUTION_TIERS,
   bootstrapCompany,
+  createPgPool,
   createTask,
   getQuotaOverview,
   rearmCompany,
@@ -128,14 +131,18 @@ import {
   setQuotaPolicy,
   stopCompany,
   type ExecutionTier,
+  type ExternalRecoveryAuthorityReader,
   type QuotaOverview,
   type ResolvedBearerIdentity,
 } from '@opc/kernel';
 import {
   CONTINUITY_DRILL_VERDICTS,
+  DEFAULT_DR_MIGRATIONS_DIR,
+  FileExternalEpochAnchor,
   RETROSPECTIVE_VERDICTS,
   buildAssetInventoryHealth,
   captureSloObservationSnapshot,
+  createEphemeralPgRestoreTarget,
   createVerifiedBackupSnapshot,
   evaluateArtifactGcPlan,
   evaluateAssetRetirementReadiness,
@@ -160,13 +167,16 @@ import {
   registerContinuityPlan,
   registerOperationWindow,
   registerTechDebtItem,
+  restoreFromBackupBundle,
   restorePriorAssetVersion,
+  resolveDefaultDrAnchorDir,
   runOfflineReplayDebug,
   scanProactiveUtcSlot,
   transitionDegradationTier,
   transitionOperationWindow,
   transitionTechDebtItem,
   type ContinuityDrillVerdict,
+  type PostBackupReconciliationBundle,
   type RetrospectiveVerdict,
 } from '@opc/operations';
 import {
@@ -211,6 +221,7 @@ import type { Pool } from 'pg';
 export interface CliDeps {
   readonly pool: Pool;
   readonly bus?: CommandBus;
+  readonly recoveryAuthority?: ExternalRecoveryAuthorityReader;
   readonly defaultToken?: string;
   readonly serverUrl?: string;
   readonly embeddingProvider?: EmbeddingProviderPort;
@@ -233,7 +244,7 @@ const HELP_TEXT = [
   '  opc init --name <name> --cap-micro-usd <int> --max-agents <int> --max-requests <int> --max-queued <int> --max-wait-ms <int> [--company-id <uuid>] [--founder-name <name>] [--idempotency-key <key>]',
   '  opc quota show --token <bearer>',
   '  opc quota set --token <bearer> --expected-version <int> --max-agents <int> --max-requests <int> --max-queued <int> --max-wait-ms <int> [--approval-ref <ref>] [--idempotency-key <key>]',
-  '  opc task create --token <bearer> --title <title> [--goal <text>] [--goal-ref <ref>] [--plan-ref <ref>] [--contract-ref <ref>] [--step-key <key>] [--step-title <title>] [--execution-tier <T0..T5>] [--idempotency-key <key>]',
+  '  opc task create --token <bearer> [--server-url <url>] --title <title> [--goal <text>] [--goal-ref <ref>] [--plan-ref <ref>] [--contract-ref <ref>] [--business-scope <scope>] [--step-key <key>] [--step-title <title>] [--execution-tier <T0..T5>] [--idempotency-key <key>] [--json]',
   '  opc stop --token <bearer> [--reason <text>] [--idempotency-key <key>]',
   '  opc rearm --token <bearer> [--server-url <url>] --expected-stop-epoch <int> [--expected-recovery-epoch <int>] --approval-ref <ref> [--reconciliation-inventory-ref <ref>] [--reason <text>] [--idempotency-key <key>]',
   '  opc org install-blueprint --token <bearer> [--idempotency-key <key>]',
@@ -291,7 +302,7 @@ const HELP_TEXT = [
   '  opc compute nodes list --token <bearer> [--server-url <url>] [--pool-id <uuid>] [--status <status>] [--limit <n>] [--json]',
   '  opc compute leases list --token <bearer> [--server-url <url>] [--pool-id <uuid>] [--state <state>] [--holder-id <uuid>] [--limit <n>] [--json]',
   '  opc compute leases mark-unknown <leaseId> --token <bearer> [--server-url <url>] --reason <text> [--idempotency-key <key>] [--json]',
-  '  opc compute leases release <leaseId> --token <bearer> [--server-url <url>] --evidence-ref <ref> [--duration-ms <int>] [--idempotency-key <key>] [--json]',
+  '  opc compute leases release <leaseId> --token <bearer> [--server-url <url>] --evidence-ref <ref|uuid> [--duration-ms <int>] [--idempotency-key <key>] [--json]',
   '  opc distill datasets list --token <bearer> [--server-url <url>] [--split <TRAIN|VALIDATION>] [--status <status>] [--limit <n>] [--json]',
   '  opc distill jobs list --token <bearer> [--server-url <url>] [--dataset-id <uuid>] [--status <status>] [--limit <n>] [--json]',
   '  opc distill checkpoints list --token <bearer> [--server-url <url>] [--job-id <uuid>] [--dataset-id <uuid>] [--status <status>] [--limit <n>] [--json]',
@@ -3093,7 +3104,20 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
       };
     }
 
-    const bus = deps.bus ?? new CommandBus(deps.pool);
+    const envAnchorDir = process.env['OPC_DR_ANCHOR_DIR']?.trim();
+    const resolvedRecoveryAuthority =
+      deps.recoveryAuthority ??
+      (envAnchorDir !== undefined && envAnchorDir.length > 0
+        ? new FileExternalEpochAnchor(envAnchorDir)
+        : undefined);
+    const bus =
+      deps.bus ??
+      new CommandBus(
+        deps.pool,
+        resolvedRecoveryAuthority !== undefined
+          ? { recoveryAuthority: resolvedRecoveryAuthority }
+          : undefined,
+      );
     const cmd = argv[0];
 
     if (cmd === 'init') {
@@ -3202,23 +3226,28 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
           argv.slice(2),
           new Set([
             'token',
+            'server-url',
             'title',
             'goal',
             'goal-ref',
             'plan-ref',
             'contract-ref',
+            'business-scope',
             'step-key',
             'step-title',
             'execution-tier',
             'idempotency-key',
+            'json',
           ]),
+          new Set(['json']),
         );
-        const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+        const serverUrl = resolveOptionalServerUrl(flags, deps);
         const title = requireStringFlag(flags, 'title');
         const goal = optionalStringFlag(flags, 'goal');
         const goalRef = optionalStringFlag(flags, 'goal-ref');
         const planRef = optionalStringFlag(flags, 'plan-ref');
         const contractRef = optionalStringFlag(flags, 'contract-ref');
+        const businessScope = optionalStringFlag(flags, 'business-scope');
         const stepKey = optionalStringFlag(flags, 'step-key') ?? 'step-1';
         const stepTitle = optionalStringFlag(flags, 'step-title') ?? title;
         const rawTier = optionalStringFlag(flags, 'execution-tier') ?? 'T0';
@@ -3233,13 +3262,36 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
           ...(contractRef !== undefined ? { contractRef } : {}),
         };
         const resolvedGoal = goal ?? goalRef;
+        const idempotencyKey = optionalStringFlag(flags, 'idempotency-key') ?? randomUUID();
 
+        if (serverUrl !== undefined) {
+          const token = resolveRawBearerToken(flags, deps.defaultToken);
+          return okCliResult(
+            await callServerApi(serverUrl, token, 'POST', '/api/tasks', {
+              title,
+              ...(resolvedGoal !== undefined ? { goal: resolvedGoal } : {}),
+              ...(businessScope !== undefined ? { businessScope } : {}),
+              ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
+              steps: [
+                {
+                  stepKey,
+                  title: stepTitle,
+                  executionTier,
+                },
+              ],
+              idempotencyKey,
+            }),
+          );
+        }
+
+        const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
         const execResult = await createTask(bus, {
           companyId: auth.companyId,
           actorPrincipalId: auth.principalId,
-          idempotencyKey: optionalStringFlag(flags, 'idempotency-key') ?? randomUUID(),
+          idempotencyKey,
           title,
           ...(resolvedGoal !== undefined ? { goal: resolvedGoal } : {}),
+          ...(businessScope !== undefined ? { businessScope } : {}),
           ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
           steps: [
             {
@@ -3250,12 +3302,7 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
           ],
         });
 
-        return {
-          exitCode: 0,
-          stdout: serializeCliJson(execResult.result),
-          stderr: '',
-          data: execResult.result,
-        };
+        return okCliResult(execResult.result);
       }
 
       throw new OpcError('VALIDATION_ERROR', `Unknown task subcommand: ${String(sub)}`);
@@ -3294,6 +3341,7 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
           'expected-recovery-epoch',
           'approval-ref',
           'reconciliation-inventory-ref',
+          'anchor-dir',
           'reason',
           'idempotency-key',
         ]),
@@ -3303,6 +3351,7 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
       const expectedRecoveryEpoch = optionalNonNegativeIntFlag(flags, 'expected-recovery-epoch');
       const approvalRef = requireStringFlag(flags, 'approval-ref');
       const reconciliationInventoryRef = optionalStringFlag(flags, 'reconciliation-inventory-ref');
+      const anchorDir = optionalStringFlag(flags, 'anchor-dir');
       const reason = optionalStringFlag(flags, 'reason');
       const idempotencyKey = optionalStringFlag(flags, 'idempotency-key') ?? randomUUID();
 
@@ -3319,16 +3368,22 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
         });
       } else {
         const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
-        const execResult = await rearmCompany(bus, {
-          companyId: auth.companyId,
-          actorPrincipalId: auth.principalId,
-          expectedStopEpoch,
-          ...(expectedRecoveryEpoch !== undefined ? { expectedRecoveryEpoch } : {}),
-          approvalRef,
-          ...(reconciliationInventoryRef !== undefined ? { reconciliationInventoryRef } : {}),
-          ...(reason !== undefined ? { reason } : {}),
-          idempotencyKey,
-        });
+        const execResult = await rearmCompany(
+          bus,
+          {
+            companyId: auth.companyId,
+            actorPrincipalId: auth.principalId,
+            expectedStopEpoch,
+            ...(expectedRecoveryEpoch !== undefined ? { expectedRecoveryEpoch } : {}),
+            approvalRef,
+            ...(reconciliationInventoryRef !== undefined ? { reconciliationInventoryRef } : {}),
+            ...(reason !== undefined ? { reason } : {}),
+            idempotencyKey,
+          },
+          anchorDir !== undefined
+            ? { recoveryAuthority: new FileExternalEpochAnchor(anchorDir) }
+            : undefined,
+        );
         data = execResult.result;
       }
 
@@ -4642,16 +4697,36 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
             );
           }
           const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
-          const execResult = await executeDisasterRecoveryDrill(bus, store, {
-            companyId: auth.companyId,
-            actorPrincipalId: auth.principalId,
-            idempotencyKey,
-            backupSnapshotId: backupSnapshotId(rawBackupSnapshotId),
-            externalAnchorEpoch,
-            reconciliationInventoryRef,
-            ...(approvalRef !== undefined ? { approvalRef } : {}),
-            fenceOldSite,
-          });
+          const drillEpochAnchor =
+            resolvedRecoveryAuthority instanceof FileExternalEpochAnchor
+              ? resolvedRecoveryAuthority
+              : envAnchorDir !== undefined && envAnchorDir.length > 0
+                ? new FileExternalEpochAnchor(resolveDefaultDrAnchorDir())
+                : new FileExternalEpochAnchor(join(store.rootDir, '.opc-dr-anchors'));
+          const execResult = await executeDisasterRecoveryDrill(
+            bus,
+            store,
+            {
+              companyId: auth.companyId,
+              actorPrincipalId: auth.principalId,
+              idempotencyKey,
+              backupSnapshotId: backupSnapshotId(rawBackupSnapshotId),
+              externalAnchorEpoch,
+              reconciliationInventoryRef,
+              ...(approvalRef !== undefined ? { approvalRef } : {}),
+              fenceOldSite,
+            },
+            {
+              epochAnchor: drillEpochAnchor,
+              createRestoreTarget: async ({ drillId }) =>
+                await createEphemeralPgRestoreTarget({
+                  sourcePool: deps.pool,
+                  migrationsDir: DEFAULT_DR_MIGRATIONS_DIR,
+                  label: `clidr_${drillId.slice(0, 6)}`,
+                }),
+              migrationsDir: DEFAULT_DR_MIGRATIONS_DIR,
+            },
+          );
           data = execResult.result;
         }
 
@@ -4661,6 +4736,154 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
           stderr: '',
           data,
         };
+      }
+
+      if (sub === 'restore') {
+        const flags = parseFlags(
+          argv.slice(2),
+          new Set([
+            'backup-artifact-dir',
+            'manifest-ref',
+            'manifest-sha256',
+            'company-id',
+            'actor-principal-id',
+            'external-anchor-epoch',
+            'reconciliation-inventory-ref',
+            'reconciliation-bundle-file',
+            'reconciliation-bundle-sha256',
+            'prior-owner-fenced-ref',
+            'anchor-dir',
+            'target-db-url',
+            'target-artifact-dir',
+            'target-id',
+            'approval-ref',
+            'migrations-dir',
+          ]),
+        );
+        const backupArtifactDir = requireStringFlag(flags, 'backup-artifact-dir');
+        const manifestStorageRef = requireStringFlag(flags, 'manifest-ref');
+        const expectedManifestSha256 = requireStringFlag(flags, 'manifest-sha256');
+        const rawCompanyId = requireStringFlag(flags, 'company-id');
+        assertUuidValue(rawCompanyId, 'company-id');
+        const rawActorId = requireStringFlag(flags, 'actor-principal-id');
+        assertUuidValue(rawActorId, 'actor-principal-id');
+        const externalAnchorEpoch = requireNonNegativeIntFlag(flags, 'external-anchor-epoch');
+        const reconciliationInventoryRef = requireStringFlag(flags, 'reconciliation-inventory-ref');
+        const reconciliationBundleFile = optionalStringFlag(flags, 'reconciliation-bundle-file');
+        const reconciliationBundleSha256 = optionalStringFlag(flags, 'reconciliation-bundle-sha256');
+        const priorOwnerFencedRef = optionalStringFlag(flags, 'prior-owner-fenced-ref');
+        const configuredAnchorDir =
+          resolvedRecoveryAuthority instanceof FileExternalEpochAnchor
+            ? resolvedRecoveryAuthority.anchorDir
+            : envAnchorDir !== undefined && envAnchorDir.length > 0
+              ? resolveDefaultDrAnchorDir()
+              : undefined;
+        const explicitAnchorDir = optionalStringFlag(flags, 'anchor-dir');
+        const normalizeDirForCmp = (p: string): string => {
+          const r = resolve(p);
+          return process.platform === 'win32' ? r.toLowerCase() : r;
+        };
+        if (
+          configuredAnchorDir !== undefined &&
+          explicitAnchorDir !== undefined &&
+          normalizeDirForCmp(explicitAnchorDir) !== normalizeDirForCmp(configuredAnchorDir)
+        ) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            `--anchor-dir (${resolve(explicitAnchorDir)}) does not match configured external recovery authority (${configuredAnchorDir})`,
+            {
+              suppliedAnchorDir: resolve(explicitAnchorDir),
+              configuredAnchorDir,
+            },
+          );
+        }
+        const anchorDir = explicitAnchorDir ?? configuredAnchorDir;
+        if (anchorDir === undefined) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            'Missing required --anchor-dir (or OPC_DR_ANCHOR_DIR) for dr restore',
+          );
+        }
+        const restoreEpochAnchor =
+          resolvedRecoveryAuthority instanceof FileExternalEpochAnchor &&
+          normalizeDirForCmp(anchorDir) === normalizeDirForCmp(resolvedRecoveryAuthority.anchorDir)
+            ? resolvedRecoveryAuthority
+            : new FileExternalEpochAnchor(anchorDir);
+        const targetDbUrl = requireStringFlag(flags, 'target-db-url');
+        const targetArtifactDir = requireStringFlag(flags, 'target-artifact-dir');
+        const targetId = optionalStringFlag(flags, 'target-id') ?? `target_${randomUUID().slice(0, 8)}`;
+        const approvalRef = optionalStringFlag(flags, 'approval-ref');
+        const migrationsDir = optionalStringFlag(flags, 'migrations-dir') ?? DEFAULT_DR_MIGRATIONS_DIR;
+
+        let parsedReconciliationBundle: PostBackupReconciliationBundle | undefined;
+        let expectedBundleSha: string | undefined;
+        if (reconciliationBundleFile !== undefined || reconciliationBundleSha256 !== undefined) {
+          if (reconciliationBundleFile === undefined || reconciliationBundleSha256 === undefined) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              'Both --reconciliation-bundle-file and --reconciliation-bundle-sha256 must be provided together',
+            );
+          }
+          const rawBundleText = await readFile(reconciliationBundleFile, 'utf8');
+          let rawParsed: unknown;
+          try {
+            rawParsed = JSON.parse(rawBundleText);
+          } catch {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              'Reconciliation bundle file is not valid JSON',
+              { reconciliationBundleFile },
+            );
+          }
+          if (typeof rawParsed !== 'object' || rawParsed === null || Array.isArray(rawParsed)) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              'Reconciliation bundle JSON must be an object',
+              { reconciliationBundleFile },
+            );
+          }
+          parsedReconciliationBundle = rawParsed as PostBackupReconciliationBundle;
+          expectedBundleSha = reconciliationBundleSha256;
+        }
+
+        const targetPool = createPgPool(targetDbUrl);
+        try {
+          const data = await restoreFromBackupBundle({
+            backupArtifactStore: new LocalArtifactStore(backupArtifactDir),
+            manifestStorageRef,
+            expectedManifestSha256,
+            companyId: companyId(rawCompanyId),
+            actorPrincipalId: principalId(rawActorId),
+            externalAnchorEpoch,
+            reconciliationInventoryRef,
+            ...(parsedReconciliationBundle !== undefined
+              ? {
+                  reconciliationBundle: parsedReconciliationBundle,
+                  expectedReconciliationBundleSha256: expectedBundleSha,
+                }
+              : {}),
+            ...(priorOwnerFencedRef !== undefined
+              ? { priorActiveOwnerFencedConfirmationRef: priorOwnerFencedRef }
+              : {}),
+            ...(approvalRef !== undefined ? { approvalRef } : {}),
+            epochAnchor: restoreEpochAnchor,
+            restoreTarget: {
+              pool: targetPool,
+              artifactStore: new LocalArtifactStore(targetArtifactDir),
+              targetId,
+              migrationsDir,
+            },
+            migrationsDir,
+          });
+          return {
+            exitCode: 0,
+            stdout: serializeCliJson(data),
+            stderr: '',
+            data,
+          };
+        } finally {
+          await targetPool.end().catch(() => undefined);
+        }
       }
 
       if (sub === 'drills') {

@@ -6,6 +6,7 @@ import {
   completeExperiment,
   createExperiment,
   evaluateExperimentReport,
+  executeExperimentAssignment,
   getExperiment,
   listExperiments,
   publishCapability,
@@ -1075,6 +1076,29 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
       ).rejects.toThrow(/immutable fact cannot be modified or deleted/);
 
       // Cross-namespace outcome write -> FORBIDDEN + durable DENY audit!
+      const armCExec0 = await executeExperimentAssignment(
+        bus,
+        {
+          armRunner: {
+            executeArm: async () => ({
+              outputBytes: 'arm-c-sample-0',
+              toolSandboxMicroUsd: microUsd(500n),
+              durationMs: 40,
+            }),
+          },
+          outputEvaluator: {
+            evaluateOutput: ({ outputBytes }) =>
+              String(outputBytes) === 'arm-c-sample-0' ? 'PASS' : 'FAIL',
+          },
+        },
+        {
+          companyId: seeded.companyId,
+          actorPrincipalId: agent.result.principalId,
+          idempotencyKey: 'exec-c-0',
+          experimentId: exp.result.experimentId,
+          assignmentId: armCAssignments[0]!.assignmentId,
+        },
+      );
       const beforeDenies = await countDeniedAudits(pool, seeded.companyId);
       await expectOpcErrorCode(
         recordExperimentOutcome(bus, {
@@ -1084,6 +1108,7 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
           experimentId: exp.result.experimentId,
           variantId: armC.result.variantId,
           assignmentId: armCAssignments[0]!.assignmentId,
+          executionId: armCExec0.result.executionId,
           namespaceKey: 'ns:proto:arm-a',
           verdict: 'PASS',
           directInferenceMicroUsd: microUsd(0n),
@@ -1103,6 +1128,7 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
           experimentId: exp.result.experimentId,
           variantId: armC.result.variantId,
           assignmentId: armAAssignments[0]!.assignmentId,
+          executionId: armCExec0.result.executionId,
           namespaceKey: 'ns:proto:arm-c',
           verdict: 'PASS',
         }),
@@ -1111,6 +1137,29 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
 
       // Record PASS for both baseline assignments, and ONLY 1 PASS for Arm C (leaving news-002 unrecorded!)
       for (const [idx, a] of armAAssignments.entries()) {
+        const execA = await executeExperimentAssignment(
+          bus,
+          {
+            armRunner: {
+              executeArm: async () => ({
+                outputBytes: `arm-a-sample-${idx}`,
+                directInferenceMicroUsd: microUsd(10_000n),
+                durationMs: 500,
+              }),
+            },
+            outputEvaluator: {
+              evaluateOutput: ({ outputBytes }) =>
+                String(outputBytes) === `arm-a-sample-${idx}` ? 'PASS' : 'FAIL',
+            },
+          },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: agent.result.principalId,
+            idempotencyKey: `exec-a-${idx}`,
+            experimentId: exp.result.experimentId,
+            assignmentId: a.assignmentId,
+          },
+        );
         await recordExperimentOutcome(bus, {
           companyId: seeded.companyId,
           actorPrincipalId: agent.result.principalId,
@@ -1118,6 +1167,7 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
           experimentId: exp.result.experimentId,
           variantId: armA.result.variantId,
           assignmentId: a.assignmentId,
+          executionId: execA.result.executionId,
           namespaceKey: 'ns:proto:arm-a',
           verdict: 'PASS',
           directInferenceMicroUsd: microUsd(10_000n),
@@ -1131,6 +1181,7 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
         experimentId: exp.result.experimentId,
         variantId: armC.result.variantId,
         assignmentId: armCAssignments[0]!.assignmentId,
+        executionId: armCExec0.result.executionId,
         namespaceKey: 'ns:proto:arm-c',
         verdict: 'PASS',
         toolSandboxMicroUsd: microUsd(500n),
@@ -1170,6 +1221,7 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
           experimentId: exp.result.experimentId,
           variantId: armC.result.variantId,
           assignmentId: armCAssignments[1]!.assignmentId,
+          executionId: armCExec0.result.executionId,
           namespaceKey: 'ns:proto:arm-c',
           verdict: 'PASS',
         }),
@@ -1316,10 +1368,66 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
         byArmCode.set(a.armCode, list);
       }
 
-      const canonicalSha = HOLDOUT_NEWS_BATCH_V1.expectedContentSha256;
+      const runArmExec = async (params: {
+        readonly key: string;
+        readonly expId: typeof exp.result.experimentId;
+        readonly assignmentId: string;
+        readonly evaluatedVerdict?: 'PASS' | 'FAIL' | 'UNKNOWN';
+        readonly directInferenceMicroUsd?: ReturnType<typeof microUsd>;
+        readonly embeddingMicroUsd?: ReturnType<typeof microUsd>;
+        readonly toolSandboxMicroUsd?: ReturnType<typeof microUsd>;
+        readonly verificationMicroUsd?: ReturnType<typeof microUsd>;
+        readonly durationMs: number;
+      }) =>
+        await executeExperimentAssignment(
+          bus,
+          {
+            armRunner: {
+              executeArm: async () => ({
+                outputBytes: `abc:${params.key}`,
+                ...(params.evaluatedVerdict === 'UNKNOWN' ? { timedOut: true } : {}),
+                ...(params.directInferenceMicroUsd !== undefined
+                  ? { directInferenceMicroUsd: params.directInferenceMicroUsd }
+                  : {}),
+                ...(params.embeddingMicroUsd !== undefined
+                  ? { embeddingMicroUsd: params.embeddingMicroUsd }
+                  : {}),
+                ...(params.toolSandboxMicroUsd !== undefined
+                  ? { toolSandboxMicroUsd: params.toolSandboxMicroUsd }
+                  : {}),
+                ...(params.verificationMicroUsd !== undefined
+                  ? { verificationMicroUsd: params.verificationMicroUsd }
+                  : {}),
+                durationMs: params.durationMs,
+              }),
+            },
+            outputEvaluator: {
+              evaluateOutput: ({ timedOut, outputBytes }) => {
+                if (timedOut) return 'UNKNOWN';
+                if (params.evaluatedVerdict !== undefined) return params.evaluatedVerdict;
+                return String(outputBytes) === `abc:${params.key}` ? 'PASS' : 'FAIL';
+              },
+            },
+          },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: runnerAgent.result.principalId,
+            idempotencyKey: `exec:${params.key}`,
+            experimentId: params.expId,
+            assignmentId: params.assignmentId,
+          },
+        );
 
       // Arm A (BASELINE): pure LLM -> 15_000n inference + 2_000n verify per sample = 102_000n total
       for (const [idx, a] of (byArmCode.get('A_BASELINE') ?? []).entries()) {
+        const execA = await runArmExec({
+          key: `abc-a-${idx}`,
+          expId: exp.result.experimentId,
+          assignmentId: a.assignmentId,
+          directInferenceMicroUsd: microUsd(15_000n),
+          verificationMicroUsd: microUsd(2_000n),
+          durationMs: 1200,
+        });
         await recordExperimentOutcome(bus, {
           companyId: seeded.companyId,
           actorPrincipalId: runnerAgent.result.principalId,
@@ -1327,9 +1435,10 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
           experimentId: exp.result.experimentId,
           variantId: armA.result.variantId,
           assignmentId: a.assignmentId,
+          executionId: execA.result.executionId,
           namespaceKey: 'ns:abc:arm-a',
           verdict: 'PASS',
-          outputSha256: canonicalSha,
+          outputSha256: execA.result.outputSha256,
           directInferenceMicroUsd: microUsd(15_000n),
           verificationMicroUsd: microUsd(2_000n),
           durationMs: 1200,
@@ -1339,6 +1448,15 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
 
       // Arm B (Execution RAG): 8_000n inference + 1_000n embedding + 2_000n verify per sample = 66_000n + 3_000n maintenance = 69_000n
       for (const [idx, a] of (byArmCode.get('B_EXECUTION_RAG') ?? []).entries()) {
+        const execB = await runArmExec({
+          key: `abc-b-${idx}`,
+          expId: exp.result.experimentId,
+          assignmentId: a.assignmentId,
+          directInferenceMicroUsd: microUsd(8_000n),
+          embeddingMicroUsd: microUsd(1_000n),
+          verificationMicroUsd: microUsd(2_000n),
+          durationMs: 700,
+        });
         await recordExperimentOutcome(bus, {
           companyId: seeded.companyId,
           actorPrincipalId: runnerAgent.result.principalId,
@@ -1346,9 +1464,10 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
           experimentId: exp.result.experimentId,
           variantId: armB.result.variantId,
           assignmentId: a.assignmentId,
+          executionId: execB.result.executionId,
           namespaceKey: 'ns:abc:arm-b',
           verdict: 'PASS',
-          outputSha256: canonicalSha,
+          outputSha256: execB.result.outputSha256,
           directInferenceMicroUsd: microUsd(8_000n),
           embeddingMicroUsd: microUsd(1_000n),
           verificationMicroUsd: microUsd(2_000n),
@@ -1359,6 +1478,15 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
 
       // Arm C (Promoted deterministic MCP Tool): 0n inference, 1_500n sandbox + 1_500n verify per sample = 18_000n + 36_000n R&D + 12_000n maint = 66_000n total
       for (const [idx, a] of (byArmCode.get('C_PROMOTED_TOOL') ?? []).entries()) {
+        const execC = await runArmExec({
+          key: `abc-c-${idx}`,
+          expId: exp.result.experimentId,
+          assignmentId: a.assignmentId,
+          directInferenceMicroUsd: microUsd(0n),
+          toolSandboxMicroUsd: microUsd(1_500n),
+          verificationMicroUsd: microUsd(1_500n),
+          durationMs: 65,
+        });
         await recordExperimentOutcome(bus, {
           companyId: seeded.companyId,
           actorPrincipalId: runnerAgent.result.principalId,
@@ -1366,9 +1494,10 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
           experimentId: exp.result.experimentId,
           variantId: armC.result.variantId,
           assignmentId: a.assignmentId,
+          executionId: execC.result.executionId,
           namespaceKey: 'ns:abc:arm-c',
           verdict: 'PASS',
-          outputSha256: canonicalSha,
+          outputSha256: execC.result.outputSha256,
           directInferenceMicroUsd: microUsd(0n),
           toolSandboxMicroUsd: microUsd(1_500n),
           verificationMicroUsd: microUsd(1_500n),
@@ -1379,6 +1508,14 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
 
       // Arm Frozen-C: isolated control matching baseline cost (zero learned-tool leakage!)
       for (const [idx, a] of (byArmCode.get('FROZEN_C') ?? []).entries()) {
+        const execFc = await runArmExec({
+          key: `abc-fc-${idx}`,
+          expId: exp.result.experimentId,
+          assignmentId: a.assignmentId,
+          directInferenceMicroUsd: microUsd(15_000n),
+          verificationMicroUsd: microUsd(2_000n),
+          durationMs: 1180,
+        });
         await recordExperimentOutcome(bus, {
           companyId: seeded.companyId,
           actorPrincipalId: runnerAgent.result.principalId,
@@ -1386,9 +1523,10 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
           experimentId: exp.result.experimentId,
           variantId: armFrozenC.result.variantId,
           assignmentId: a.assignmentId,
+          executionId: execFc.result.executionId,
           namespaceKey: 'ns:abc:frozen-c',
           verdict: 'PASS',
-          outputSha256: canonicalSha,
+          outputSha256: execFc.result.outputSha256,
           directInferenceMicroUsd: microUsd(15_000n),
           verificationMicroUsd: microUsd(2_000n),
           durationMs: 1180,
@@ -1399,6 +1537,16 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
       // Arm C-Regressed: ultra cheap but sample 5 is UNKNOWN (and test outcome revision append on sample 0)
       const regressedAssignments = byArmCode.get('C_REGRESSED') ?? [];
       for (const [idx, a] of regressedAssignments.entries()) {
+        const expectedVerdict = idx === 5 ? 'UNKNOWN' : idx === 0 ? 'FAIL' : 'PASS';
+        const execReg = await runArmExec({
+          key: `abc-reg-${idx}`,
+          expId: exp.result.experimentId,
+          assignmentId: a.assignmentId,
+          evaluatedVerdict: expectedVerdict,
+          toolSandboxMicroUsd: microUsd(500n),
+          verificationMicroUsd: microUsd(500n),
+          durationMs: 30,
+        });
         await recordExperimentOutcome(bus, {
           companyId: seeded.companyId,
           actorPrincipalId: runnerAgent.result.principalId,
@@ -1406,15 +1554,25 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
           experimentId: exp.result.experimentId,
           variantId: armRegressed.result.variantId,
           assignmentId: a.assignmentId,
+          executionId: execReg.result.executionId,
           namespaceKey: 'ns:abc:arm-c-regressed',
-          verdict: idx === 5 ? 'UNKNOWN' : idx === 0 ? 'FAIL' : 'PASS',
+          verdict: expectedVerdict,
           toolSandboxMicroUsd: microUsd(500n),
           verificationMicroUsd: microUsd(500n),
           durationMs: 30,
           humanMinutes: 1,
         });
       }
-      // Append revision 2 for sample 0 (switching FAIL -> PASS) while sample 5 stays UNKNOWN
+      // Re-execute sample 0 with PASS and append revision 2 (switching FAIL -> PASS) while sample 5 stays UNKNOWN
+      const regExec0Rev2 = await runArmExec({
+        key: 'abc-reg-0-rev2',
+        expId: exp.result.experimentId,
+        assignmentId: regressedAssignments[0]!.assignmentId,
+        evaluatedVerdict: 'PASS',
+        toolSandboxMicroUsd: microUsd(500n),
+        verificationMicroUsd: microUsd(500n),
+        durationMs: 30,
+      });
       await recordExperimentOutcome(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: runnerAgent.result.principalId,
@@ -1422,6 +1580,7 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
         experimentId: exp.result.experimentId,
         variantId: armRegressed.result.variantId,
         assignmentId: regressedAssignments[0]!.assignmentId,
+        executionId: regExec0Rev2.result.executionId,
         namespaceKey: 'ns:abc:arm-c-regressed',
         verdict: 'PASS',
         toolSandboxMicroUsd: microUsd(500n),
@@ -1549,6 +1708,13 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
         (a) => a.variantId === abortVar.result.variantId,
       );
       for (const [idx, a] of abortBaseAssigns.entries()) {
+        const execAbBase = await runArmExec({
+          key: `abc-abort-a-${idx}`,
+          expId: expToAbort.result.experimentId,
+          assignmentId: a.assignmentId,
+          directInferenceMicroUsd: microUsd(10_000n),
+          durationMs: 500,
+        });
         await recordExperimentOutcome(bus, {
           companyId: seeded.companyId,
           actorPrincipalId: runnerAgent.result.principalId,
@@ -1556,6 +1722,7 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
           experimentId: expToAbort.result.experimentId,
           variantId: abortBase.result.variantId,
           assignmentId: a.assignmentId,
+          executionId: execAbBase.result.executionId,
           namespaceKey: 'ns:abort:a',
           verdict: 'PASS',
           directInferenceMicroUsd: microUsd(10_000n),
@@ -1563,6 +1730,13 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
         });
       }
       // Record only 1 of 2 for C_CHEAP initially to test missingOutcomeCount on getExperiment, then record the 2nd
+      const execAbC0 = await runArmExec({
+        key: 'abc-abort-c-0',
+        expId: expToAbort.result.experimentId,
+        assignmentId: abortVarAssigns[0]!.assignmentId,
+        toolSandboxMicroUsd: microUsd(100n),
+        durationMs: 20,
+      });
       await recordExperimentOutcome(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: runnerAgent.result.principalId,
@@ -1570,6 +1744,7 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
         experimentId: expToAbort.result.experimentId,
         variantId: abortVar.result.variantId,
         assignmentId: abortVarAssigns[0]!.assignmentId,
+        executionId: execAbC0.result.executionId,
         namespaceKey: 'ns:abort:c',
         verdict: 'PASS',
         toolSandboxMicroUsd: microUsd(100n),
@@ -1587,6 +1762,13 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
       expect(midVarDetail.latestOutcomeCount).toBe(1);
       expect(midVarDetail.missingOutcomeCount).toBe(1);
 
+      const execAbC1 = await runArmExec({
+        key: 'abc-abort-c-1',
+        expId: expToAbort.result.experimentId,
+        assignmentId: abortVarAssigns[1]!.assignmentId,
+        toolSandboxMicroUsd: microUsd(100n),
+        durationMs: 20,
+      });
       await recordExperimentOutcome(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: runnerAgent.result.principalId,
@@ -1594,6 +1776,7 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
         experimentId: expToAbort.result.experimentId,
         variantId: abortVar.result.variantId,
         assignmentId: abortVarAssigns[1]!.assignmentId,
+        executionId: execAbC1.result.executionId,
         namespaceKey: 'ns:abort:c',
         verdict: 'PASS',
         toolSandboxMicroUsd: microUsd(100n),

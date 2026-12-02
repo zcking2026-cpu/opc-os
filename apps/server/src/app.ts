@@ -1,4 +1,8 @@
 import type {
+  ComputeWorkerTerminationVerifierPort,
+  ExperimentArmRunnerPort,
+  ExperimentOutputEvaluatorPort,
+  SpeculativeExecutionRuntimeDeps,
   StagingCiVerificationPort,
   StagingPatchSandboxPort,
 } from '@opc/evolution';
@@ -6,18 +10,44 @@ import type {
   EmbeddingProviderPort,
   LocalArtifactStore,
   ManagedMcpGateway,
+  ModelGatewayPort,
   SandboxRunnerPort,
   SandboxedCodingRuntimeAdapter,
   WebhookNotificationAdapter,
 } from '@opc/gateway';
 import { CommandBus } from '@opc/kernel';
-import { OpcError, type OpcErrorCode } from '@opc/shared';
+import type {
+  ContinuityDrillRuntimeDeps,
+  DisasterRecoveryRuntimeDeps,
+} from '@opc/operations';
+import { OpcError, type OpcErrorCode, type PrincipalId } from '@opc/shared';
 import Fastify, { type FastifyInstance } from 'fastify';
 import type { Pool } from 'pg';
+import {
+  OpcServerBackgroundRuntime,
+  type BackgroundRuntimeOptions,
+} from './background-runtime.js';
 import { serializeJsonSafe } from './http-utils.js';
 import { registerOpcRoutes } from './routes.js';
 
 export type { OverviewQuotaView, OverviewResponse } from './routes.js';
+export {
+  OpcServerBackgroundRuntime,
+  SYSTEM_WEBHOOK_OUTBOX_PURPOSE,
+  createKernelRuntimePort,
+  type BackgroundRuntimeOptions,
+  type BackgroundTickSummary,
+} from './background-runtime.js';
+
+const BACKGROUND_RUNTIME_SYMBOL = Symbol.for('opc.server.backgroundRuntime');
+
+export function getOpcServerBackgroundRuntime(
+  app: FastifyInstance,
+): OpcServerBackgroundRuntime | undefined {
+  return (app as unknown as Record<symbol, OpcServerBackgroundRuntime | undefined>)[
+    BACKGROUND_RUNTIME_SYMBOL
+  ];
+}
 
 export interface CreateOpcServerDeps {
   readonly pool: Pool;
@@ -25,12 +55,24 @@ export interface CreateOpcServerDeps {
   readonly notifier?: WebhookNotificationAdapter;
   readonly consoleDistDir?: string;
   readonly embeddingProvider?: EmbeddingProviderPort;
+  readonly modelGateway?: ModelGatewayPort;
+  readonly fallbackModelGateway?: ModelGatewayPort;
   readonly mcpGateway?: ManagedMcpGateway;
   readonly sandboxRunner?: SandboxRunnerPort;
   readonly codingRuntime?: SandboxedCodingRuntimeAdapter;
   readonly artifactStore?: LocalArtifactStore;
+  readonly experimentArmRunner?: ExperimentArmRunnerPort;
+  readonly experimentOutputEvaluator?: ExperimentOutputEvaluatorPort;
+  readonly computeTerminationVerifier?: ComputeWorkerTerminationVerifierPort;
+  readonly speculativeBranchEvaluator?: SpeculativeExecutionRuntimeDeps['branchOutputEvaluator'];
+  readonly speculativeCostMeter?: SpeculativeExecutionRuntimeDeps['measureBranchCost'];
+  readonly speculativeSettlerPrincipalId?: PrincipalId;
+  readonly speculativeTrustedVerifierPrincipalId?: PrincipalId;
+  readonly continuityDeps?: ContinuityDrillRuntimeDeps;
+  readonly drDeps?: DisasterRecoveryRuntimeDeps;
   readonly stagingPatchRunner?: StagingPatchSandboxPort;
   readonly stagingCiVerifier?: StagingCiVerificationPort;
+  readonly backgroundWorkers?: BackgroundRuntimeOptions;
 }
 
 const OPC_ERROR_HTTP_STATUS: Readonly<Record<OpcErrorCode, number>> = {
@@ -54,7 +96,14 @@ const OPC_ERROR_HTTP_STATUS: Readonly<Record<OpcErrorCode, number>> = {
  * Builds the OPC OS Phase 1-3 Fastify 5 monolith API + static Founder Console server.
  */
 export function createOpcServer(deps: CreateOpcServerDeps): FastifyInstance {
-  const bus = deps.bus ?? new CommandBus(deps.pool);
+  const bus =
+    deps.bus ??
+    new CommandBus(
+      deps.pool,
+      deps.drDeps?.epochAnchor !== undefined
+        ? { recoveryAuthority: deps.drDeps.epochAnchor }
+        : undefined,
+    );
   const app = Fastify({
     logger: false,
     forceCloseConnections: true,
@@ -113,10 +162,37 @@ export function createOpcServer(deps: CreateOpcServerDeps): FastifyInstance {
     ...(deps.embeddingProvider !== undefined
       ? { embeddingProvider: deps.embeddingProvider }
       : {}),
+    ...(deps.modelGateway !== undefined ? { modelGateway: deps.modelGateway } : {}),
+    ...(deps.fallbackModelGateway !== undefined
+      ? { fallbackModelGateway: deps.fallbackModelGateway }
+      : {}),
     ...(deps.mcpGateway !== undefined ? { mcpGateway: deps.mcpGateway } : {}),
     ...(deps.sandboxRunner !== undefined ? { sandboxRunner: deps.sandboxRunner } : {}),
     ...(deps.codingRuntime !== undefined ? { codingRuntime: deps.codingRuntime } : {}),
     ...(deps.artifactStore !== undefined ? { artifactStore: deps.artifactStore } : {}),
+    ...(deps.experimentArmRunner !== undefined
+      ? { experimentArmRunner: deps.experimentArmRunner }
+      : {}),
+    ...(deps.experimentOutputEvaluator !== undefined
+      ? { experimentOutputEvaluator: deps.experimentOutputEvaluator }
+      : {}),
+    ...(deps.computeTerminationVerifier !== undefined
+      ? { computeTerminationVerifier: deps.computeTerminationVerifier }
+      : {}),
+    ...(deps.speculativeBranchEvaluator !== undefined
+      ? { speculativeBranchEvaluator: deps.speculativeBranchEvaluator }
+      : {}),
+    ...(deps.speculativeCostMeter !== undefined
+      ? { speculativeCostMeter: deps.speculativeCostMeter }
+      : {}),
+    ...(deps.speculativeSettlerPrincipalId !== undefined
+      ? { speculativeSettlerPrincipalId: deps.speculativeSettlerPrincipalId }
+      : {}),
+    ...(deps.speculativeTrustedVerifierPrincipalId !== undefined
+      ? { speculativeTrustedVerifierPrincipalId: deps.speculativeTrustedVerifierPrincipalId }
+      : {}),
+    ...(deps.continuityDeps !== undefined ? { continuityDeps: deps.continuityDeps } : {}),
+    ...(deps.drDeps !== undefined ? { drDeps: deps.drDeps } : {}),
     ...(deps.stagingPatchRunner !== undefined
       ? { stagingPatchRunner: deps.stagingPatchRunner }
       : {}),
@@ -124,6 +200,28 @@ export function createOpcServer(deps: CreateOpcServerDeps): FastifyInstance {
       ? { stagingCiVerifier: deps.stagingCiVerifier }
       : {}),
   });
+
+  if (deps.backgroundWorkers?.enabled === true) {
+    const runtime = new OpcServerBackgroundRuntime({
+      pool: deps.pool,
+      bus,
+      ...(deps.artifactStore !== undefined ? { artifactStore: deps.artifactStore } : {}),
+      ...(deps.modelGateway !== undefined ? { modelGateway: deps.modelGateway } : {}),
+      ...(deps.mcpGateway !== undefined ? { mcpGateway: deps.mcpGateway } : {}),
+      ...(deps.notifier !== undefined ? { notifier: deps.notifier } : {}),
+      options: deps.backgroundWorkers,
+    });
+    (app as unknown as Record<symbol, OpcServerBackgroundRuntime>)[BACKGROUND_RUNTIME_SYMBOL] =
+      runtime;
+    if (deps.backgroundWorkers.autoStart !== false) {
+      app.addHook('onReady', async () => {
+        runtime.start();
+      });
+    }
+    app.addHook('onClose', async () => {
+      await runtime.stop();
+    });
+  }
 
   return app;
 }

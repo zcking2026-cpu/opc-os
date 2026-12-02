@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   DEFAULT_RRF_K,
   EVALUATION_VERDICTS,
@@ -15,10 +15,13 @@ import {
   type ExperimentStatus,
 } from '@opc/domain';
 import {
+  HOLDOUT_NEWS_BATCH_V1,
   buildSafeTsQueryString,
   formatPgVectorLiteral,
   normalizeBilingualLexicalText,
   type EmbeddingProviderPort,
+  type LocalArtifactStore,
+  type SandboxRunnerPort,
 } from '@opc/gateway';
 import {
   CommandBus,
@@ -38,8 +41,10 @@ import {
 import {
   MAX_CANONICAL_JSON_DEPTH,
   OpcError,
+  canonicalizeJson,
   capabilityId,
   companyId,
+  computeCommandDigest,
   executionExperienceId,
   experimentId,
   manifestId,
@@ -252,12 +257,137 @@ export interface ExperimentAssignmentView {
   readonly createdAtIso: string;
 }
 
+export interface ExperimentOutputEvaluatorPort {
+  evaluateOutput(req: {
+    readonly companyId: CompanyId;
+    readonly experimentId: ExperimentId;
+    readonly variantId: VariantId;
+    readonly assignmentId: string;
+    readonly armCode: string;
+    readonly sampleKey: string;
+    readonly outputBytes: Uint8Array | string;
+    readonly outputSha256: string;
+    readonly timedOut: boolean;
+    readonly exitCode: number;
+  }): Promise<EvaluationVerdict> | EvaluationVerdict;
+}
+
+export interface ExperimentArmRunnerPort {
+  executeArm(req: {
+    readonly companyId: CompanyId;
+    readonly experimentId: ExperimentId;
+    readonly variantId: VariantId;
+    readonly assignmentId: string;
+    readonly armCode: string;
+    readonly namespaceKey: string;
+    readonly datasetRef: string;
+    readonly holdoutHash: string;
+    readonly rubricHash: string;
+    readonly sampleKey: string;
+    readonly sampleInput: Record<string, unknown>;
+    readonly pinnedCapabilityVersionId: string | null;
+    readonly capabilityArtifactRef: string | null;
+    readonly capabilityContentHash: string | null;
+    readonly capabilitySpec: Record<string, unknown> | null;
+  }): Promise<{
+    readonly outputBytes: Uint8Array | string;
+    readonly evaluatedVerdict?: EvaluationVerdict;
+    readonly exitCode?: number;
+    readonly timedOut?: boolean;
+    readonly directInferenceMicroUsd?: MicroUsd;
+    readonly embeddingMicroUsd?: MicroUsd;
+    readonly toolSandboxMicroUsd?: MicroUsd;
+    readonly retryFailureMicroUsd?: MicroUsd;
+    readonly verificationMicroUsd?: MicroUsd;
+    readonly durationMs?: number;
+  }>;
+}
+
+export interface ExecuteExperimentAssignmentDeps {
+  readonly armRunner?: ExperimentArmRunnerPort;
+  readonly sandboxRunner?: SandboxRunnerPort;
+  readonly artifactStore?: LocalArtifactStore;
+  readonly outputEvaluator?: ExperimentOutputEvaluatorPort;
+  readonly expectedOutputSha256BySampleKey?: Readonly<Record<string, string>>;
+  readonly sampleInputResolver?: (req: {
+    readonly companyId: CompanyId;
+    readonly experimentId: ExperimentId;
+    readonly variantId: VariantId;
+    readonly assignmentId: string;
+    readonly datasetRef: string;
+    readonly holdoutHash: string;
+    readonly rubricHash: string;
+    readonly sampleKey: string;
+    readonly namespaceKey: string;
+  }) => Promise<Record<string, unknown>> | Record<string, unknown>;
+  readonly measureSandboxCostMicroUsd?: (metrics: {
+    readonly durationMs: number;
+    readonly scriptBytes: number;
+    readonly outputBytes: number;
+    readonly timedOut: boolean;
+    readonly exitCode: number;
+  }) => MicroUsd;
+}
+
+export interface ExecuteExperimentAssignmentInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly idempotencyKey: string;
+  readonly experimentId: ExperimentId;
+  readonly assignmentId: string;
+  readonly timeoutMs?: number;
+  readonly providerAccountId?: string | null | undefined;
+  readonly providerVersionTag?: string | null | undefined;
+  readonly profileKey?: string | null | undefined;
+  readonly domain?: string | null | undefined;
+  readonly targetReleaseHash?: string | null | undefined;
+  readonly proposalId?: string | null | undefined;
+  readonly scopeRef?: string | null | undefined;
+  readonly workloadUnitKey?: string | null | undefined;
+}
+
+export type ExecuteExperimentArmInput = ExecuteExperimentAssignmentInput;
+
+export interface ExperimentArmExecutionView {
+  readonly executionId: string;
+  readonly companyId: CompanyId;
+  readonly experimentId: ExperimentId;
+  readonly variantId: VariantId;
+  readonly assignmentId: string;
+  readonly armCode: string;
+  readonly namespaceKey: string;
+  readonly pinnedCapabilityVersionId: string | null;
+  readonly sampleKey: string;
+  readonly outputSha256: string;
+  readonly evaluatedVerdict: EvaluationVerdict;
+  readonly directInferenceMicroUsd: string;
+  readonly embeddingMicroUsd: string;
+  readonly toolSandboxMicroUsd: string;
+  readonly retryFailureMicroUsd: string;
+  readonly verificationMicroUsd: string;
+  readonly durationMs: number;
+  readonly executedByPrincipalId: PrincipalId;
+  readonly executionDigest: string;
+  readonly recordedAtIso: string;
+  readonly providerAccountId: string | null;
+  readonly providerVersionTag: string | null;
+  readonly profileKey: string | null;
+  readonly domain: string | null;
+  readonly targetReleaseHash: string | null;
+  readonly proposalId: string | null;
+  readonly scopeRef: string | null;
+  readonly workloadUnitKey: string | null;
+}
+
+export type ExperimentArmExecutionRecord = ExperimentArmExecutionView;
+
 export interface ExperimentOutcomeView {
   readonly outcomeId: string;
   readonly companyId: CompanyId;
   readonly experimentId: ExperimentId;
   readonly variantId: VariantId;
   readonly assignmentId: string;
+  readonly executionId: string | null;
   readonly revision: number;
   readonly verdict: EvaluationVerdict;
   readonly outputSha256: string | null;
@@ -320,6 +450,7 @@ export interface RecordExperimentOutcomeInput {
   readonly experimentId: ExperimentId;
   readonly variantId: VariantId;
   readonly assignmentId: string;
+  readonly executionId: string;
   readonly namespaceKey: string;
   readonly verdict: EvaluationVerdict;
   readonly outputSha256?: string | null;
@@ -355,11 +486,13 @@ export interface ExperimentArmAuditDetail {
   readonly totalHumanMinutes: number;
   readonly recordedOutcomesCount: number;
   readonly missingOutcomesCount: number;
+  readonly unverifiedLegacyCount: number;
 }
 
 export interface ExperimentReportResult {
   readonly experiment: ExperimentView;
   readonly aborted: boolean;
+  readonly unverifiedLegacyCount: number;
   readonly variants: readonly ExperimentVariantView[];
   readonly assignmentCountPerArm: number;
   readonly totalAssignments: number;
@@ -458,12 +591,42 @@ interface RawExperimentAssignmentRow {
   readonly created_at: Date | string;
 }
 
+interface RawExperimentArmExecutionRow {
+  readonly id: string;
+  readonly company_id: string;
+  readonly experiment_id: string;
+  readonly variant_id: string;
+  readonly assignment_id: string;
+  readonly namespace_key: string;
+  readonly pinned_capability_version_id: string | null;
+  readonly output_sha256: string;
+  readonly evaluated_verdict: EvaluationVerdict;
+  readonly direct_inference_micro_usd: string | number;
+  readonly embedding_micro_usd: string | number;
+  readonly tool_sandbox_micro_usd: string | number;
+  readonly retry_failure_micro_usd: string | number;
+  readonly verification_micro_usd: string | number;
+  readonly duration_ms: string | number;
+  readonly executed_by_principal_id: string;
+  readonly execution_digest: string;
+  readonly recorded_at: Date | string;
+  readonly provider_account_id: string | null;
+  readonly provider_version_tag: string | null;
+  readonly profile_key: string | null;
+  readonly domain: string | null;
+  readonly target_release_hash: string | null;
+  readonly proposal_id: string | null;
+  readonly scope_ref: string | null;
+  readonly workload_unit_key: string | null;
+}
+
 interface RawExperimentOutcomeRow {
   readonly company_id: string;
   readonly id: string;
   readonly experiment_id: string;
   readonly variant_id: string;
   readonly assignment_id: string;
+  readonly execution_id: string | null;
   readonly revision: string | number;
   readonly verdict: EvaluationVerdict;
   readonly output_sha256: string | null;
@@ -491,8 +654,18 @@ const EXPERIMENT_VARIANT_COLUMNS = `
   created_at
 `;
 
+const EXPERIMENT_ARM_EXECUTION_COLUMNS = `
+  id, company_id, experiment_id, variant_id, assignment_id, namespace_key,
+  pinned_capability_version_id, output_sha256, evaluated_verdict, direct_inference_micro_usd,
+  embedding_micro_usd, tool_sandbox_micro_usd, retry_failure_micro_usd,
+  verification_micro_usd, duration_ms, executed_by_principal_id,
+  execution_digest, recorded_at,
+  provider_account_id, provider_version_tag, profile_key, domain,
+  target_release_hash, proposal_id, scope_ref, workload_unit_key
+`;
+
 const EXPERIMENT_OUTCOME_COLUMNS = `
-  company_id, id, experiment_id, variant_id, assignment_id, revision, verdict,
+  company_id, id, experiment_id, variant_id, assignment_id, execution_id, revision, verdict,
   output_sha256, direct_inference_micro_usd, embedding_micro_usd, tool_sandbox_micro_usd,
   retry_failure_micro_usd, verification_micro_usd, duration_ms, human_minutes,
   evidence_ref, recorded_by_principal_id, created_at
@@ -776,7 +949,10 @@ type TenantRefTable =
   | 'opc.agent_manifest_version'
   | 'opc.experiment'
   | 'opc.experiment_variant'
-  | 'opc.experiment_assignment';
+  | 'opc.experiment_assignment'
+  | 'opc.experiment_arm_execution'
+  | 'opc.provider_account'
+  | 'opc.system_change_proposal';
 
 async function collectNestedCompanyContext(
   client: PoolClient,
@@ -956,6 +1132,57 @@ function mapExperimentVariantRow(row: RawExperimentVariantRow): ExperimentVarian
   };
 }
 
+function mapExperimentArmExecutionRow(
+  row: RawExperimentArmExecutionRow,
+  meta: { readonly armCode: string; readonly sampleKey: string },
+): ExperimentArmExecutionView {
+  return {
+    executionId: row.id,
+    companyId: companyId(row.company_id),
+    experimentId: experimentId(row.experiment_id),
+    variantId: variantId(row.variant_id),
+    assignmentId: row.assignment_id,
+    armCode: meta.armCode,
+    namespaceKey: row.namespace_key,
+    pinnedCapabilityVersionId: row.pinned_capability_version_id,
+    sampleKey: meta.sampleKey,
+    outputSha256: row.output_sha256,
+    evaluatedVerdict: row.evaluated_verdict,
+    directInferenceMicroUsd: parseBigIntColumn(
+      row.direct_inference_micro_usd,
+      'experiment_arm_execution.direct_inference_micro_usd',
+    ).toString(),
+    embeddingMicroUsd: parseBigIntColumn(
+      row.embedding_micro_usd,
+      'experiment_arm_execution.embedding_micro_usd',
+    ).toString(),
+    toolSandboxMicroUsd: parseBigIntColumn(
+      row.tool_sandbox_micro_usd,
+      'experiment_arm_execution.tool_sandbox_micro_usd',
+    ).toString(),
+    retryFailureMicroUsd: parseBigIntColumn(
+      row.retry_failure_micro_usd,
+      'experiment_arm_execution.retry_failure_micro_usd',
+    ).toString(),
+    verificationMicroUsd: parseBigIntColumn(
+      row.verification_micro_usd,
+      'experiment_arm_execution.verification_micro_usd',
+    ).toString(),
+    durationMs: parseSafeIntColumn(row.duration_ms, 'experiment_arm_execution.duration_ms'),
+    executedByPrincipalId: principalId(row.executed_by_principal_id),
+    executionDigest: row.execution_digest,
+    recordedAtIso: parseTimestampColumn(row.recorded_at, 'experiment_arm_execution.recorded_at').iso,
+    providerAccountId: row.provider_account_id ?? null,
+    providerVersionTag: row.provider_version_tag ?? null,
+    profileKey: row.profile_key ?? null,
+    domain: row.domain ?? null,
+    targetReleaseHash: row.target_release_hash ?? null,
+    proposalId: row.proposal_id ?? null,
+    scopeRef: row.scope_ref ?? null,
+    workloadUnitKey: row.workload_unit_key ?? null,
+  };
+}
+
 function mapExperimentOutcomeRow(row: RawExperimentOutcomeRow): ExperimentOutcomeView {
   return {
     outcomeId: row.id,
@@ -963,6 +1190,7 @@ function mapExperimentOutcomeRow(row: RawExperimentOutcomeRow): ExperimentOutcom
     experimentId: experimentId(row.experiment_id),
     variantId: variantId(row.variant_id),
     assignmentId: row.assignment_id,
+    executionId: row.execution_id,
     revision: parseSafeIntColumn(row.revision, 'experiment_outcome.revision'),
     verdict: row.verdict,
     outputSha256: row.output_sha256,
@@ -1974,11 +2202,992 @@ export async function assignExperimentSamples(
   });
 }
 
+function sha256BytesHex(data: Uint8Array | string): string {
+  return createHash('sha256').update(data).digest('hex');
+}
+
+const DISALLOWED_EXPERIMENT_CAP_STATUSES: ReadonlySet<string> = new Set([
+  'QUARANTINED',
+  'REJECTED',
+  'RETIRED',
+]);
+
+/**
+ * Executes a single frozen `experiment_assignment` inside its variant's isolated `namespace_key`
+ * and pinned `capability_version_id`, persisting an immutable `opc.experiment_arm_execution`
+ * provenance receipt bound by composite FKs (`RouteOrgRequest`).
+ */
+export async function executeExperimentAssignment(
+  bus: CommandBus,
+  deps: ExecuteExperimentAssignmentDeps | undefined,
+  input: ExecuteExperimentAssignmentInput,
+): Promise<CommandExecutionResult<ExperimentArmExecutionView>> {
+  const targetExpId = experimentId(input.experimentId);
+  const targetAssignId = assertUuidString(input.assignmentId, 'assignmentId');
+  const normalizedIdempotencyKey = assertNonEmptyText(input.idempotencyKey, 'idempotencyKey');
+  const timeoutMs =
+    input.timeoutMs !== undefined ? assertPositiveSafeInt(input.timeoutMs, 'timeoutMs') : 30_000;
+  if (Object.hasOwn(input as unknown as Record<string, unknown>, 'samplePayload')) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      'Caller-supplied samplePayload is forbidden; experiment inputs must bind to the frozen assignment sample',
+    );
+  }
+  const targetProviderAccountId =
+    input.providerAccountId !== undefined && input.providerAccountId !== null
+      ? assertUuidString(input.providerAccountId, 'providerAccountId')
+      : null;
+  const suppliedProviderVersionTag = normalizeOptionalNonEmptyText(
+    input.providerVersionTag,
+    'providerVersionTag',
+  );
+  const profileKey = normalizeOptionalNonEmptyText(input.profileKey, 'profileKey');
+  const domain = normalizeOptionalNonEmptyText(input.domain, 'domain');
+  const targetReleaseHash =
+    input.targetReleaseHash !== undefined && input.targetReleaseHash !== null
+      ? assertSha256Hex(input.targetReleaseHash, 'targetReleaseHash')
+      : null;
+  const targetProposalId =
+    input.proposalId !== undefined && input.proposalId !== null
+      ? assertUuidString(input.proposalId, 'proposalId')
+      : null;
+  const scopeRef = normalizeOptionalNonEmptyText(input.scopeRef, 'scopeRef');
+  const workloadUnitKey = normalizeOptionalNonEmptyText(
+    input.workloadUnitKey,
+    'workloadUnitKey',
+  );
+
+  interface LoadedAssignmentTarget {
+    readonly experimentStatus: ExperimentStatus;
+    readonly datasetRef: string;
+    readonly holdoutHash: string;
+    readonly rubricHash: string;
+    readonly variantId: VariantId;
+    readonly armCode: string;
+    readonly namespaceKey: string;
+    readonly sampleKey: string;
+    readonly pinnedCapabilityVersionId: string | null;
+    readonly capabilityStatus: string | null;
+    readonly capabilityArtifactRef: string | null;
+    readonly capabilityContentHash: string | null;
+    readonly capabilitySpec: Record<string, unknown> | null;
+  }
+
+  interface ExecutionPreflightReservation {
+    readonly reservationId: string;
+    readonly stopEpoch: number;
+    readonly recoveryEpoch: number;
+    readonly authoritativeProviderVersionTag: string | null;
+    readonly loaded: LoadedAssignmentTarget;
+  }
+
+  interface MeasuredExecutionOutput {
+    readonly expectedVariantId: VariantId;
+    readonly expectedNamespaceKey: string;
+    readonly expectedPinnedCapVerId: string | null;
+    readonly outputSha256: string;
+    readonly evaluatedVerdict: EvaluationVerdict;
+    readonly directInferenceMicroUsd: MicroUsd;
+    readonly embeddingMicroUsd: MicroUsd;
+    readonly toolSandboxMicroUsd: MicroUsd;
+    readonly retryFailureMicroUsd: MicroUsd;
+    readonly verificationMicroUsd: MicroUsd;
+    readonly durationMs: number;
+  }
+
+  const optionalProvenancePayload: Record<string, string> = {
+    ...(targetProviderAccountId !== null ? { providerAccountId: targetProviderAccountId } : {}),
+    ...(suppliedProviderVersionTag !== null
+      ? { providerVersionTag: suppliedProviderVersionTag }
+      : {}),
+    ...(profileKey !== null ? { profileKey } : {}),
+    ...(domain !== null ? { domain } : {}),
+    ...(targetReleaseHash !== null ? { targetReleaseHash } : {}),
+    ...(targetProposalId !== null ? { proposalId: targetProposalId } : {}),
+    ...(scopeRef !== null ? { scopeRef } : {}),
+    ...(workloadUnitKey !== null ? { workloadUnitKey } : {}),
+  };
+
+  const finalPayload: Record<string, unknown> = {
+    action: 'execute_experiment_assignment',
+    experimentId: targetExpId,
+    assignmentId: targetAssignId,
+    timeoutMs,
+    ...optionalProvenancePayload,
+  };
+  const expectedFinalRequestHash = computeCommandDigest({
+    operation: 'RouteOrgRequest',
+    companyId: input.companyId,
+    principalId: input.actorPrincipalId,
+    payload: finalPayload,
+  });
+  const reserveIdempotencyKey = `exp_exec_reserve:${normalizedIdempotencyKey}`;
+
+  // Phase 1 (B2 F-010): Authorize mutation (`RouteOrgRequest`), enforce company stop guard /
+  // continuity tier / external recovery authority, validate runtime & frozen assignment state,
+  // and reserve the idempotency slot atomically BEFORE dispatching any arm runner or sandbox!
+  const preflightRes = await executeWithDeniedAudit(
+    async (setDeniedAudit) =>
+      await bus.execute<ExecutionPreflightReservation>({
+        command: 'RouteOrgRequest',
+        companyId: input.companyId,
+        actorPrincipalId: input.actorPrincipalId,
+        idempotencyKey: reserveIdempotencyKey,
+        payload: {
+          action: 'reserve_experiment_assignment_execution',
+          experimentId: targetExpId,
+          assignmentId: targetAssignId,
+          timeoutMs,
+          ...optionalProvenancePayload,
+          finalIdempotencyKey: normalizedIdempotencyKey,
+          expectedFinalRequestHash,
+        },
+        resolveAuthContext: async (tx) =>
+          await collectNestedCompanyContext(tx.client, tx.companyId, [
+            { table: 'opc.experiment', id: targetExpId },
+            { table: 'opc.experiment_assignment', id: targetAssignId },
+            { table: 'opc.provider_account', id: targetProviderAccountId },
+            { table: 'opc.system_change_proposal', id: targetProposalId },
+          ]),
+        handler: async (tx) => {
+          // Guard against collision with an unrelated prior RouteOrgRequest using input.idempotencyKey.
+          const existingFinalRes = await tx.client.query<{
+            readonly id: string;
+            readonly request_hash: string;
+          }>(
+            `SELECT id, request_hash
+             FROM opc.command_receipt
+             WHERE company_id = $1 AND operation = 'RouteOrgRequest' AND idempotency_key = $2`,
+            [tx.companyId, normalizedIdempotencyKey],
+          );
+          const existingFinal = existingFinalRes.rows[0];
+          if (existingFinal !== undefined && existingFinal.request_hash !== expectedFinalRequestHash) {
+            throw new OpcError(
+              'IDEMPOTENCY_CONFLICT',
+              'Idempotency key was already used with a different command payload',
+              { idempotencyKey: normalizedIdempotencyKey },
+            );
+          }
+
+          let authoritativeProviderVersionTag: string | null = suppliedProviderVersionTag;
+          if (targetProviderAccountId !== null) {
+            const acctRes = await tx.client.query<{ readonly provider_version_tag: string }>(
+              `SELECT provider_version_tag
+               FROM opc.provider_account
+               WHERE company_id = $1 AND id = $2`,
+              [tx.companyId, targetProviderAccountId],
+            );
+            const acctRow = acctRes.rows[0];
+            if (acctRow === undefined) {
+              throw new OpcError(
+                'NOT_FOUND_OR_FORBIDDEN',
+                'Provider account not found or access denied',
+              );
+            }
+            const dbTag = assertNonEmptyText(
+              acctRow.provider_version_tag,
+              'provider_account.provider_version_tag',
+            );
+            if (suppliedProviderVersionTag !== null && suppliedProviderVersionTag !== dbTag) {
+              throw new OpcError(
+                'VALIDATION_ERROR',
+                `Caller providerVersionTag '${suppliedProviderVersionTag}' disagrees with authoritative provider_account.provider_version_tag '${dbTag}'`,
+                {
+                  providerAccountId: targetProviderAccountId,
+                  suppliedProviderVersionTag,
+                  authoritativeProviderVersionTag: dbTag,
+                },
+              );
+            }
+            authoritativeProviderVersionTag = dbTag;
+          }
+
+          if (targetProposalId !== null) {
+            const propRes = await tx.client.query<{ readonly id: string }>(
+              `SELECT id
+               FROM opc.system_change_proposal
+               WHERE company_id = $1 AND id = $2`,
+              [tx.companyId, targetProposalId],
+            );
+            if (propRes.rows[0] === undefined) {
+              throw new OpcError(
+                'NOT_FOUND_OR_FORBIDDEN',
+                'System change proposal not found or access denied',
+              );
+            }
+          }
+
+          const hasExternalRuntime =
+            deps?.armRunner !== undefined ||
+            (deps?.sandboxRunner !== undefined && deps?.artifactStore !== undefined);
+          if (!hasExternalRuntime) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              'Isolated experiment arm execution requires a configured armRunner or sandboxRunner + artifactStore',
+              { experimentId: targetExpId, assignmentId: targetAssignId },
+            );
+          }
+
+          const res = await tx.client.query<{
+            readonly experiment_status: ExperimentStatus;
+            readonly dataset_ref: string;
+            readonly holdout_hash: string;
+            readonly rubric_hash: string;
+            readonly variant_id: string;
+            readonly arm_code: string;
+            readonly namespace_key: string;
+            readonly sample_key: string;
+            readonly capability_version_id: string | null;
+            readonly cap_status: string | null;
+            readonly cap_artifact_ref: string | null;
+            readonly cap_content_hash: string | null;
+            readonly cap_spec_json: unknown;
+          }>(
+            `SELECT
+               e.status AS experiment_status,
+               e.dataset_ref,
+               e.holdout_hash,
+               e.rubric_hash,
+               ev.id AS variant_id,
+               ev.arm_code,
+               ev.namespace_key,
+               ea.sample_key,
+               ev.capability_version_id,
+               cv.status AS cap_status,
+               cv.artifact_ref AS cap_artifact_ref,
+               cv.content_hash AS cap_content_hash,
+               cv.spec_json AS cap_spec_json
+             FROM opc.experiment_assignment ea
+             JOIN opc.experiment e
+               ON e.company_id = ea.company_id
+              AND e.id = ea.experiment_id
+             JOIN opc.experiment_variant ev
+               ON ev.company_id = ea.company_id
+              AND ev.experiment_id = ea.experiment_id
+              AND ev.id = ea.variant_id
+             LEFT JOIN opc.capability_version cv
+               ON cv.company_id = ev.company_id
+              AND cv.id = ev.capability_version_id
+             WHERE ea.company_id = $1
+               AND ea.experiment_id = $2
+               AND ea.id = $3`,
+            [tx.companyId, targetExpId, targetAssignId],
+          );
+          const row = res.rows[0];
+          if (row === undefined) {
+            throw new OpcError(
+              'NOT_FOUND_OR_FORBIDDEN',
+              'Experiment assignment not found or access denied',
+            );
+          }
+          if (row.experiment_status !== 'RUNNING') {
+            throw new OpcError(
+              'INVALID_STATE_TRANSITION',
+              `Cannot execute assignment when experiment is in ${row.experiment_status} status`,
+              { experimentId: targetExpId, status: row.experiment_status },
+            );
+          }
+          if (row.cap_status !== null && DISALLOWED_EXPERIMENT_CAP_STATUSES.has(row.cap_status)) {
+            const reason = `Cannot execute experiment arm against ${row.cap_status} capability version`;
+            setDeniedAudit({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'RouteOrgRequest',
+              targetType: 'experiment_assignment',
+              targetId: targetAssignId,
+              reason,
+              metadata: {
+                experimentId: targetExpId,
+                pinnedCapabilityVersionId: row.capability_version_id,
+                capabilityStatus: row.cap_status,
+              },
+            });
+            throw new OpcError('FORBIDDEN', reason, {
+              experimentId: targetExpId,
+              pinnedCapabilityVersionId: row.capability_version_id,
+              capabilityStatus: row.cap_status,
+            });
+          }
+
+          const capSpec = row.cap_spec_json !== null ? parseJsonRecord(row.cap_spec_json) : null;
+          const canRunViaSandboxScript =
+            deps?.sandboxRunner !== undefined &&
+            deps?.artifactStore !== undefined &&
+            capSpec !== null &&
+            typeof capSpec['scriptStorageRef'] === 'string' &&
+            typeof capSpec['scriptContentHash'] === 'string';
+          if (deps?.armRunner === undefined && !canRunViaSandboxScript) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              'Experiment arm cannot be executed: no armRunner configured and pinned capability version lacks a runnable sandbox script',
+              {
+                experimentId: targetExpId,
+                assignmentId: targetAssignId,
+                variantId: row.variant_id,
+                pinnedCapabilityVersionId: row.capability_version_id,
+              },
+            );
+          }
+
+          const reservationId = randomUUID();
+          return {
+            result: {
+              reservationId,
+              stopEpoch: tx.guard.stopEpoch,
+              recoveryEpoch: tx.guard.recoveryEpoch,
+              authoritativeProviderVersionTag,
+              loaded: {
+                experimentStatus: row.experiment_status,
+                datasetRef: row.dataset_ref,
+                holdoutHash: row.holdout_hash,
+                rubricHash: row.rubric_hash,
+                variantId: variantId(row.variant_id),
+                armCode: row.arm_code,
+                namespaceKey: row.namespace_key,
+                sampleKey: row.sample_key,
+                pinnedCapabilityVersionId: row.capability_version_id,
+                capabilityStatus: row.cap_status,
+                capabilityArtifactRef: row.cap_artifact_ref,
+                capabilityContentHash: row.cap_content_hash,
+                capabilitySpec: capSpec,
+              },
+            },
+            targetType: 'experiment_assignment',
+            targetId: targetAssignId,
+            auditSummary: `Authorized & reserved experiment assignment ${targetAssignId} execution (reservationId=${reservationId})`,
+          };
+        },
+      }),
+    bus,
+  );
+
+  // If the preflight reservation already existed for this idempotencyKey, replay the finalized
+  // receipt if completed or fail closed WITHOUT re-dispatching the runner/sandbox!
+  if (preflightRes.replayed) {
+    return await bus.execute<ExperimentArmExecutionView>({
+      command: 'RouteOrgRequest',
+      companyId: input.companyId,
+      actorPrincipalId: input.actorPrincipalId,
+      idempotencyKey: normalizedIdempotencyKey,
+      payload: finalPayload,
+      resolveAuthContext: async (tx) =>
+        await collectNestedCompanyContext(tx.client, tx.companyId, [
+          { table: 'opc.experiment', id: targetExpId },
+          { table: 'opc.experiment_assignment', id: targetAssignId },
+          { table: 'opc.provider_account', id: targetProviderAccountId },
+          { table: 'opc.system_change_proposal', id: targetProposalId },
+        ]),
+      handler: async () => {
+        throw new OpcError(
+          'CONFLICT_CAS',
+          'Experiment assignment execution for this idempotencyKey was already dispatched without a finalized receipt',
+          {
+            experimentId: targetExpId,
+            assignmentId: targetAssignId,
+            idempotencyKey: normalizedIdempotencyKey,
+          },
+        );
+      },
+    });
+  }
+
+  const reserved = preflightRes.result;
+  const loaded = reserved.loaded;
+
+  // Bind execution input strictly to the frozen experiment + assignment sample (B2 F-006).
+  const frozenSampleInput: Record<string, unknown> =
+    deps?.sampleInputResolver !== undefined
+      ? await deps.sampleInputResolver({
+          companyId: input.companyId,
+          experimentId: targetExpId,
+          variantId: loaded.variantId,
+          assignmentId: targetAssignId,
+          datasetRef: loaded.datasetRef,
+          holdoutHash: loaded.holdoutHash,
+          rubricHash: loaded.rubricHash,
+          sampleKey: loaded.sampleKey,
+          namespaceKey: loaded.namespaceKey,
+        })
+      : loaded.datasetRef === HOLDOUT_NEWS_BATCH_V1.datasetId
+        ? {
+            datasetId: HOLDOUT_NEWS_BATCH_V1.datasetId,
+            sampleKey: loaded.sampleKey,
+            namespaceKey: loaded.namespaceKey,
+            items: HOLDOUT_NEWS_BATCH_V1.items.map(
+              ({ id, source, publishedAt, title, url, summary, tags }) => ({
+                id,
+                source,
+                publishedAt,
+                title,
+                url,
+                summary,
+                tags: [...tags],
+              }),
+            ),
+          }
+        : {
+            datasetRef: loaded.datasetRef,
+            holdoutHash: loaded.holdoutHash,
+            sampleKey: loaded.sampleKey,
+            namespaceKey: loaded.namespaceKey,
+          };
+
+  const builtinHoldoutExpectedSha = sha256BytesHex(
+    canonicalizeJson(HOLDOUT_NEWS_BATCH_V1.expectedCanonicalOutput),
+  );
+  const resolveTrustedExpectedSha256 = (): string | null => {
+    const fromMap = deps?.expectedOutputSha256BySampleKey?.[loaded.sampleKey];
+    if (typeof fromMap === 'string' && SHA256_HEX_PATTERN.test(fromMap)) {
+      return fromMap;
+    }
+    if (
+      loaded.datasetRef === HOLDOUT_NEWS_BATCH_V1.datasetId &&
+      loaded.holdoutHash === builtinHoldoutExpectedSha
+    ) {
+      return builtinHoldoutExpectedSha;
+    }
+    return null;
+  };
+
+  let measuredOutput: MeasuredExecutionOutput;
+  const startedMs = Date.now();
+  if (deps?.armRunner !== undefined) {
+    const armOut = await deps.armRunner.executeArm({
+      companyId: input.companyId,
+      experimentId: targetExpId,
+      variantId: loaded.variantId,
+      assignmentId: targetAssignId,
+      armCode: loaded.armCode,
+      namespaceKey: loaded.namespaceKey,
+      datasetRef: loaded.datasetRef,
+      holdoutHash: loaded.holdoutHash,
+      rubricHash: loaded.rubricHash,
+      sampleKey: loaded.sampleKey,
+      sampleInput: frozenSampleInput,
+      pinnedCapabilityVersionId: loaded.pinnedCapabilityVersionId,
+      capabilityArtifactRef: loaded.capabilityArtifactRef,
+      capabilityContentHash: loaded.capabilityContentHash,
+      capabilitySpec: loaded.capabilitySpec,
+    });
+    const elapsedMs = Math.max(1, Date.now() - startedMs);
+    const outSha256 = sha256BytesHex(armOut.outputBytes);
+    const timedOut = armOut.timedOut === true;
+    const exitCode = armOut.exitCode ?? (timedOut ? 124 : 0);
+
+    // B2 F-006: Never assign PASS without a trusted outputEvaluator OR a verified expected digest
+    // for the frozen sample. Unverified exit-0 runs fail closed to UNKNOWN.
+    let evaluatedVerdict: EvaluationVerdict;
+    if (deps.outputEvaluator !== undefined) {
+      evaluatedVerdict = assertValidEnum<EvaluationVerdict>(
+        await deps.outputEvaluator.evaluateOutput({
+          companyId: input.companyId,
+          experimentId: targetExpId,
+          variantId: loaded.variantId,
+          assignmentId: targetAssignId,
+          armCode: loaded.armCode,
+          sampleKey: loaded.sampleKey,
+          outputBytes: armOut.outputBytes,
+          outputSha256: outSha256,
+          timedOut,
+          exitCode,
+        }),
+        EVALUATION_VERDICT_SET,
+        'evaluatedVerdict',
+      );
+    } else if (timedOut) {
+      evaluatedVerdict = 'UNKNOWN';
+    } else if (exitCode !== 0) {
+      evaluatedVerdict = 'FAIL';
+    } else {
+      const expectedSha = resolveTrustedExpectedSha256();
+      if (expectedSha !== null) {
+        evaluatedVerdict = outSha256 === expectedSha ? 'PASS' : 'FAIL';
+      } else if (armOut.evaluatedVerdict === 'FAIL') {
+        evaluatedVerdict = 'FAIL';
+      } else {
+        evaluatedVerdict = 'UNKNOWN';
+      }
+    }
+
+    measuredOutput = {
+      expectedVariantId: loaded.variantId,
+      expectedNamespaceKey: loaded.namespaceKey,
+      expectedPinnedCapVerId: loaded.pinnedCapabilityVersionId,
+      outputSha256: outSha256,
+      evaluatedVerdict,
+      directInferenceMicroUsd:
+        armOut.directInferenceMicroUsd !== undefined
+          ? assertMicroUsdBigInt(armOut.directInferenceMicroUsd, 'armRunner.directInferenceMicroUsd')
+          : microUsd(0n),
+      embeddingMicroUsd:
+        armOut.embeddingMicroUsd !== undefined
+          ? assertMicroUsdBigInt(armOut.embeddingMicroUsd, 'armRunner.embeddingMicroUsd')
+          : microUsd(0n),
+      toolSandboxMicroUsd:
+        armOut.toolSandboxMicroUsd !== undefined
+          ? assertMicroUsdBigInt(armOut.toolSandboxMicroUsd, 'armRunner.toolSandboxMicroUsd')
+          : microUsd(0n),
+      retryFailureMicroUsd:
+        armOut.retryFailureMicroUsd !== undefined
+          ? assertMicroUsdBigInt(armOut.retryFailureMicroUsd, 'armRunner.retryFailureMicroUsd')
+          : microUsd(0n),
+      verificationMicroUsd:
+        armOut.verificationMicroUsd !== undefined
+          ? assertMicroUsdBigInt(armOut.verificationMicroUsd, 'armRunner.verificationMicroUsd')
+          : microUsd(0n),
+      durationMs: assertNonNegativePgInt32(armOut.durationMs ?? elapsedMs, 'durationMs'),
+    };
+  } else if (
+    deps?.sandboxRunner !== undefined &&
+    deps?.artifactStore !== undefined &&
+    loaded.capabilitySpec !== null &&
+    typeof loaded.capabilitySpec['scriptStorageRef'] === 'string' &&
+    typeof loaded.capabilitySpec['scriptContentHash'] === 'string'
+  ) {
+    const scriptBytes = await deps.artifactStore.readVerified(
+      loaded.capabilitySpec['scriptStorageRef'],
+      loaded.capabilitySpec['scriptContentHash'],
+    );
+    const sandboxRes = await deps.sandboxRunner.run({
+      runId: `exp_${targetAssignId.replace(/-/g, '').slice(0, 16)}_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+      command: ['python3', '/input/script.py', '/input/input.json', '/output/output.json'],
+      networkMode: 'none',
+      timeoutMs,
+      env: {
+        OPC_EXPERIMENT_NAMESPACE: loaded.namespaceKey,
+        OPC_SAMPLE_KEY: loaded.sampleKey,
+      },
+      inputFiles: {
+        'script.py': scriptBytes,
+        'input.json': JSON.stringify(frozenSampleInput),
+      },
+      outputFilePaths: ['output.json'],
+    });
+    const elapsedMs = Math.max(1, Date.now() - startedMs);
+    const rawOutput = sandboxRes.outputs['output.json'] ?? sandboxRes.stdout;
+    let canonicalOutputBytes = rawOutput;
+    try {
+      canonicalOutputBytes = canonicalizeJson(JSON.parse(rawOutput) as unknown);
+    } catch {
+      // Non-JSON stdout/file output is hashed verbatim.
+    }
+    const sandboxExitCode = sandboxRes.exitCode ?? (sandboxRes.timedOut ? 124 : -1);
+    const effectiveOutputBytes = sandboxRes.timedOut
+      ? `timeout:${targetAssignId}:${sandboxRes.stderr}`
+      : sandboxExitCode !== 0
+        ? `exit_${String(sandboxExitCode)}:${sandboxRes.stderr || canonicalOutputBytes}`
+        : canonicalOutputBytes;
+    const outSha256 = sha256BytesHex(effectiveOutputBytes);
+
+    let evaluatedVerdict: EvaluationVerdict;
+    if (deps.outputEvaluator !== undefined) {
+      evaluatedVerdict = assertValidEnum<EvaluationVerdict>(
+        await deps.outputEvaluator.evaluateOutput({
+          companyId: input.companyId,
+          experimentId: targetExpId,
+          variantId: loaded.variantId,
+          assignmentId: targetAssignId,
+          armCode: loaded.armCode,
+          sampleKey: loaded.sampleKey,
+          outputBytes: effectiveOutputBytes,
+          outputSha256: outSha256,
+          timedOut: sandboxRes.timedOut,
+          exitCode: sandboxExitCode,
+        }),
+        EVALUATION_VERDICT_SET,
+        'evaluatedVerdict',
+      );
+    } else if (sandboxRes.timedOut) {
+      evaluatedVerdict = 'UNKNOWN';
+    } else if (sandboxExitCode !== 0) {
+      evaluatedVerdict = 'FAIL';
+    } else {
+      const expectedSha = resolveTrustedExpectedSha256();
+      if (expectedSha !== null) {
+        evaluatedVerdict = outSha256 === expectedSha ? 'PASS' : 'FAIL';
+      } else {
+        // Fail closed: without an outputEvaluator or a verified expected digest for the frozen sample,
+        // an exit-0 process output cannot be certified as PASS.
+        evaluatedVerdict = 'UNKNOWN';
+      }
+    }
+
+    const measuredSandboxCost =
+      deps.measureSandboxCostMicroUsd !== undefined
+        ? assertMicroUsdBigInt(
+            deps.measureSandboxCostMicroUsd({
+              durationMs: elapsedMs,
+              scriptBytes: scriptBytes.byteLength,
+              outputBytes: Buffer.byteLength(effectiveOutputBytes, 'utf8'),
+              timedOut: sandboxRes.timedOut,
+              exitCode: sandboxExitCode,
+            }),
+            'measureSandboxCostMicroUsd',
+          )
+        : microUsd(BigInt(Math.max(100, elapsedMs)));
+
+    measuredOutput = {
+      expectedVariantId: loaded.variantId,
+      expectedNamespaceKey: loaded.namespaceKey,
+      expectedPinnedCapVerId: loaded.pinnedCapabilityVersionId,
+      outputSha256: outSha256,
+      evaluatedVerdict,
+      directInferenceMicroUsd: microUsd(0n),
+      embeddingMicroUsd: microUsd(0n),
+      toolSandboxMicroUsd: measuredSandboxCost,
+      retryFailureMicroUsd:
+        evaluatedVerdict === 'PASS' ? microUsd(0n) : measuredSandboxCost,
+      verificationMicroUsd: microUsd(0n),
+      durationMs: assertNonNegativePgInt32(elapsedMs, 'durationMs'),
+    };
+  } else {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      'Experiment arm cannot be executed: no armRunner configured and pinned capability version lacks a runnable sandbox script',
+      {
+        experimentId: targetExpId,
+        assignmentId: targetAssignId,
+        variantId: loaded.variantId,
+        pinnedCapabilityVersionId: loaded.pinnedCapabilityVersionId,
+      },
+    );
+  }
+
+  return await executeWithDeniedAudit(
+    async (setDeniedAudit) =>
+      await bus.execute<ExperimentArmExecutionView>({
+        command: 'RouteOrgRequest',
+        companyId: input.companyId,
+        actorPrincipalId: input.actorPrincipalId,
+        idempotencyKey: normalizedIdempotencyKey,
+        payload: finalPayload,
+        resolveAuthContext: async (tx) =>
+          await collectNestedCompanyContext(tx.client, tx.companyId, [
+            { table: 'opc.experiment', id: targetExpId },
+            { table: 'opc.experiment_assignment', id: targetAssignId },
+            { table: 'opc.provider_account', id: targetProviderAccountId },
+            { table: 'opc.system_change_proposal', id: targetProposalId },
+          ]),
+        handler: async (tx) => {
+          // Bind receipt commit to the authorized preflight reservation & guard epochs (B2 F-010).
+          if (
+            tx.guard.stopEpoch !== reserved.stopEpoch ||
+            tx.guard.recoveryEpoch !== reserved.recoveryEpoch
+          ) {
+            throw new OpcError(
+              'FENCING_EPOCH_STALE',
+              'Company stop_epoch or recovery_epoch changed during experiment arm execution',
+              {
+                reservedStopEpoch: reserved.stopEpoch,
+                actualStopEpoch: tx.guard.stopEpoch,
+                reservedRecoveryEpoch: reserved.recoveryEpoch,
+                actualRecoveryEpoch: tx.guard.recoveryEpoch,
+              },
+            );
+          }
+          const reserveReceiptRes = await tx.client.query<{ readonly id: string }>(
+            `SELECT id
+             FROM opc.command_receipt
+             WHERE company_id = $1
+               AND operation = 'RouteOrgRequest'
+               AND idempotency_key = $2
+               AND id = $3`,
+            [tx.companyId, reserveIdempotencyKey, preflightRes.commandId],
+          );
+          if (reserveReceiptRes.rows[0] === undefined) {
+            throw new OpcError(
+              'CONFLICT_CAS',
+              'Experiment execution preflight reservation receipt is missing',
+              { reservationId: reserved.reservationId },
+            );
+          }
+
+          // Canonical lock order: experiment -> experiment_variant -> experiment_assignment
+          const expRes = await tx.client.query<RawExperimentRow>(
+            `SELECT ${EXPERIMENT_COLUMNS}
+             FROM opc.experiment
+             WHERE company_id = $1 AND id = $2
+             FOR UPDATE`,
+            [tx.companyId, targetExpId],
+          );
+          const expRow = expRes.rows[0];
+          if (expRow === undefined) {
+            throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Experiment not found or access denied');
+          }
+          if (expRow.status !== 'RUNNING') {
+            throw new OpcError(
+              'INVALID_STATE_TRANSITION',
+              `Cannot execute assignment when experiment is in ${expRow.status} status`,
+              { experimentId: targetExpId, status: expRow.status },
+            );
+          }
+
+          const assignLookup = await tx.client.query<{ readonly variant_id: string }>(
+            `SELECT variant_id
+             FROM opc.experiment_assignment
+             WHERE company_id = $1 AND experiment_id = $2 AND id = $3`,
+            [tx.companyId, targetExpId, targetAssignId],
+          );
+          const assignMeta = assignLookup.rows[0];
+          if (assignMeta === undefined) {
+            throw new OpcError(
+              'NOT_FOUND_OR_FORBIDDEN',
+              'Experiment assignment not found or access denied',
+            );
+          }
+
+          const varRes = await tx.client.query<RawExperimentVariantRow>(
+            `SELECT ${EXPERIMENT_VARIANT_COLUMNS}
+             FROM opc.experiment_variant
+             WHERE company_id = $1 AND experiment_id = $2 AND id = $3
+             FOR UPDATE`,
+            [tx.companyId, targetExpId, assignMeta.variant_id],
+          );
+          const varRow = varRes.rows[0];
+          if (varRow === undefined) {
+            throw new OpcError(
+              'NOT_FOUND_OR_FORBIDDEN',
+              'Experiment variant not found or access denied',
+            );
+          }
+
+          const assignRes = await tx.client.query<RawExperimentAssignmentRow>(
+            `SELECT company_id, id, experiment_id, variant_id, sample_key, created_at
+             FROM opc.experiment_assignment
+             WHERE company_id = $1 AND experiment_id = $2 AND variant_id = $3 AND id = $4
+             FOR UPDATE`,
+            [tx.companyId, targetExpId, varRow.id, targetAssignId],
+          );
+          const assignRow = assignRes.rows[0];
+          if (assignRow === undefined) {
+            throw new OpcError(
+              'NOT_FOUND_OR_FORBIDDEN',
+              'Experiment assignment not found or access denied',
+            );
+          }
+
+          if (varRow.capability_version_id !== null) {
+            const capVerRes = await tx.client.query<{
+              readonly status: string;
+              readonly content_hash: string;
+            }>(
+              `SELECT status, content_hash
+               FROM opc.capability_version
+               WHERE company_id = $1 AND id = $2`,
+              [tx.companyId, varRow.capability_version_id],
+            );
+            const capVer = capVerRes.rows[0];
+            if (capVer === undefined || DISALLOWED_EXPERIMENT_CAP_STATUSES.has(capVer.status)) {
+              const reason = 'Pinned capability version for experiment arm is unavailable or quarantined';
+              setDeniedAudit({
+                companyId: tx.companyId,
+                principalId: tx.actor.principalId,
+                operation: 'RouteOrgRequest',
+                targetType: 'experiment_assignment',
+                targetId: targetAssignId,
+                reason,
+                metadata: {
+                  experimentId: targetExpId,
+                  variantId: varRow.id,
+                  pinnedCapabilityVersionId: varRow.capability_version_id,
+                  status: capVer?.status ?? null,
+                },
+              });
+              throw new OpcError('FORBIDDEN', reason, {
+                experimentId: targetExpId,
+                pinnedCapabilityVersionId: varRow.capability_version_id,
+              });
+            }
+          }
+
+          if (
+            measuredOutput.expectedVariantId !== varRow.id ||
+            measuredOutput.expectedNamespaceKey !== varRow.namespace_key ||
+            measuredOutput.expectedPinnedCapVerId !== varRow.capability_version_id
+          ) {
+            throw new OpcError(
+              'CONFLICT_CAS',
+              'Experiment variant configuration drifted during arm execution',
+              { experimentId: targetExpId, assignmentId: targetAssignId },
+            );
+          }
+
+          const resolvedProviderVersionTag = reserved.authoritativeProviderVersionTag;
+          if (targetProviderAccountId !== null) {
+            const acctCheckRes = await tx.client.query<{ readonly provider_version_tag: string }>(
+              `SELECT provider_version_tag
+               FROM opc.provider_account
+               WHERE company_id = $1 AND id = $2`,
+              [tx.companyId, targetProviderAccountId],
+            );
+            const acctCheck = acctCheckRes.rows[0];
+            if (acctCheck === undefined) {
+              throw new OpcError(
+                'NOT_FOUND_OR_FORBIDDEN',
+                'Provider account not found or access denied',
+              );
+            }
+            if (acctCheck.provider_version_tag !== resolvedProviderVersionTag) {
+              throw new OpcError(
+                'CONFLICT_CAS',
+                'Provider account version tag drifted during experiment arm execution',
+                {
+                  providerAccountId: targetProviderAccountId,
+                  reservedVersionTag: resolvedProviderVersionTag,
+                  actualVersionTag: acctCheck.provider_version_tag,
+                },
+              );
+            }
+          }
+
+          if (targetProposalId !== null) {
+            const propCheckRes = await tx.client.query<{ readonly id: string }>(
+              `SELECT id
+               FROM opc.system_change_proposal
+               WHERE company_id = $1 AND id = $2`,
+              [tx.companyId, targetProposalId],
+            );
+            if (propCheckRes.rows[0] === undefined) {
+              throw new OpcError(
+                'NOT_FOUND_OR_FORBIDDEN',
+                'System change proposal not found or access denied',
+              );
+            }
+          }
+
+          const resolvedOutputSha256 = measuredOutput.outputSha256;
+          const resolvedVerdict = measuredOutput.evaluatedVerdict;
+          const resolvedDirect = measuredOutput.directInferenceMicroUsd;
+          const resolvedEmbedding = measuredOutput.embeddingMicroUsd;
+          const resolvedToolSandbox = measuredOutput.toolSandboxMicroUsd;
+          const resolvedRetryFailure = measuredOutput.retryFailureMicroUsd;
+          const resolvedVerification = measuredOutput.verificationMicroUsd;
+          const resolvedDurationMs = measuredOutput.durationMs;
+
+          const provenanceDigestFields: Record<string, string> = {
+            ...(targetProviderAccountId !== null
+              ? { providerAccountId: targetProviderAccountId }
+              : {}),
+            ...(resolvedProviderVersionTag !== null
+              ? { providerVersionTag: resolvedProviderVersionTag }
+              : {}),
+            ...(profileKey !== null ? { profileKey } : {}),
+            ...(domain !== null ? { domain } : {}),
+            ...(targetReleaseHash !== null ? { targetReleaseHash } : {}),
+            ...(targetProposalId !== null ? { proposalId: targetProposalId } : {}),
+            ...(scopeRef !== null ? { scopeRef } : {}),
+            ...(workloadUnitKey !== null ? { workloadUnitKey } : {}),
+          };
+
+          const executionDigest = sha256BytesHex(
+            canonicalizeJson({
+              companyId: tx.companyId,
+              reservationId: reserved.reservationId,
+              experimentId: targetExpId,
+              variantId: varRow.id,
+              assignmentId: targetAssignId,
+              namespaceKey: varRow.namespace_key,
+              pinnedCapabilityVersionId: varRow.capability_version_id,
+              outputSha256: resolvedOutputSha256,
+              evaluatedVerdict: resolvedVerdict,
+              directInferenceMicroUsd: resolvedDirect.toString(),
+              embeddingMicroUsd: resolvedEmbedding.toString(),
+              toolSandboxMicroUsd: resolvedToolSandbox.toString(),
+              retryFailureMicroUsd: resolvedRetryFailure.toString(),
+              verificationMicroUsd: resolvedVerification.toString(),
+              durationMs: resolvedDurationMs,
+              ...provenanceDigestFields,
+            }),
+          );
+
+          const newExecutionId = randomUUID();
+          const insertRes = await tx.client.query<RawExperimentArmExecutionRow>(
+            `INSERT INTO opc.experiment_arm_execution (
+               id, company_id, experiment_id, variant_id, assignment_id, namespace_key,
+               pinned_capability_version_id, output_sha256, evaluated_verdict, direct_inference_micro_usd,
+               embedding_micro_usd, tool_sandbox_micro_usd, retry_failure_micro_usd,
+               verification_micro_usd, duration_ms, executed_by_principal_id, execution_digest,
+               provider_account_id, provider_version_tag, profile_key, domain,
+               target_release_hash, proposal_id, scope_ref, workload_unit_key
+             ) VALUES (
+               $1, $2, $3, $4, $5, $6,
+               $7, $8, $9, $10,
+               $11, $12, $13,
+               $14, $15, $16, $17,
+               $18, $19, $20, $21,
+               $22, $23, $24, $25
+             )
+             RETURNING ${EXPERIMENT_ARM_EXECUTION_COLUMNS}`,
+            [
+              newExecutionId,
+              tx.companyId,
+              targetExpId,
+              varRow.id,
+              targetAssignId,
+              varRow.namespace_key,
+              varRow.capability_version_id,
+              resolvedOutputSha256,
+              resolvedVerdict,
+              resolvedDirect.toString(),
+              resolvedEmbedding.toString(),
+              resolvedToolSandbox.toString(),
+              resolvedRetryFailure.toString(),
+              resolvedVerification.toString(),
+              resolvedDurationMs,
+              tx.actor.principalId,
+              executionDigest,
+              targetProviderAccountId,
+              resolvedProviderVersionTag,
+              profileKey,
+              domain,
+              targetReleaseHash,
+              targetProposalId,
+              scopeRef,
+              workloadUnitKey,
+            ],
+          );
+
+          const view = mapExperimentArmExecutionRow(insertRes.rows[0]!, {
+            armCode: varRow.arm_code,
+            sampleKey: assignRow.sample_key,
+          });
+          return {
+            result: view,
+            targetType: 'experiment_arm_execution',
+            targetId: newExecutionId,
+            auditSummary: `Executed arm '${varRow.arm_code}' assignment ${targetAssignId} in namespace '${varRow.namespace_key}' (executionId=${newExecutionId})`,
+            events: [
+              {
+                eventType: 'experiment.arm_executed',
+                aggregateType: 'experiment',
+                aggregateId: targetExpId,
+                correlationKey: targetExpId,
+                payload: {
+                  experimentId: targetExpId,
+                  variantId: varRow.id,
+                  assignmentId: targetAssignId,
+                  executionId: newExecutionId,
+                  armCode: varRow.arm_code,
+                  namespaceKey: varRow.namespace_key,
+                  pinnedCapabilityVersionId: varRow.capability_version_id,
+                  outputSha256: resolvedOutputSha256,
+                  ...provenanceDigestFields,
+                },
+              },
+            ],
+          };
+        },
+      }),
+    bus,
+  );
+}
+
 /**
  * Records an immutable revisioned outcome for a frozen `experiment_assignment` (`RouteOrgRequest`).
- * Enforces canonical lock order (`experiment -> experiment_variant -> experiment_assignment`) and
- * hard namespace isolation (`input.namespaceKey === variant.namespaceKey`, failing with `FORBIDDEN`
- * plus durable `DENY` audit on mismatch).
+ * Enforces canonical lock order (`experiment -> experiment_variant -> experiment_assignment`),
+ * hard namespace isolation, AND mandatory `opc.experiment_arm_execution` provenance verification
+ * (B2 F-006: rejects missing, cross-arm, cross-assignment, or cost/hash-tampered submissions
+ * with `FORBIDDEN` + durable post-rollback `DENY` audit).
  */
 export async function recordExperimentOutcome(
   bus: CommandBus,
@@ -1987,37 +3196,43 @@ export async function recordExperimentOutcome(
   const targetExpId = experimentId(input.experimentId);
   const targetVarId = variantId(input.variantId);
   const targetAssignId = assertUuidString(input.assignmentId, 'assignmentId');
+  const targetExecutionId = assertUuidString(input.executionId, 'executionId');
   const namespaceKey = assertNonEmptyText(input.namespaceKey, 'namespaceKey');
   const verdict = assertValidEnum<EvaluationVerdict>(
     input.verdict,
     EVALUATION_VERDICT_SET,
     'verdict',
   );
-  const outputSha256 =
-    input.outputSha256 !== undefined && input.outputSha256 !== null
-      ? assertSha256Hex(input.outputSha256, 'outputSha256')
-      : null;
-  const directInferenceMicroUsd =
+  const suppliedOutputSha256 =
+    input.outputSha256 !== undefined
+      ? input.outputSha256 !== null
+        ? assertSha256Hex(input.outputSha256, 'outputSha256')
+        : null
+      : undefined;
+  const suppliedDirectInference =
     input.directInferenceMicroUsd !== undefined
       ? assertMicroUsdBigInt(input.directInferenceMicroUsd, 'directInferenceMicroUsd')
-      : microUsd(0n);
-  const embeddingMicroUsd =
+      : undefined;
+  const suppliedEmbedding =
     input.embeddingMicroUsd !== undefined
       ? assertMicroUsdBigInt(input.embeddingMicroUsd, 'embeddingMicroUsd')
-      : microUsd(0n);
-  const toolSandboxMicroUsd =
+      : undefined;
+  const suppliedToolSandbox =
     input.toolSandboxMicroUsd !== undefined
       ? assertMicroUsdBigInt(input.toolSandboxMicroUsd, 'toolSandboxMicroUsd')
-      : microUsd(0n);
-  const retryFailureMicroUsd =
+      : undefined;
+  const suppliedRetryFailure =
     input.retryFailureMicroUsd !== undefined
       ? assertMicroUsdBigInt(input.retryFailureMicroUsd, 'retryFailureMicroUsd')
-      : microUsd(0n);
-  const verificationMicroUsd =
+      : undefined;
+  const suppliedVerification =
     input.verificationMicroUsd !== undefined
       ? assertMicroUsdBigInt(input.verificationMicroUsd, 'verificationMicroUsd')
-      : microUsd(0n);
-  const durationMs = assertNonNegativePgInt32(input.durationMs ?? 0, 'durationMs');
+      : undefined;
+  const suppliedDurationMs =
+    input.durationMs !== undefined
+      ? assertNonNegativePgInt32(input.durationMs, 'durationMs')
+      : undefined;
   const humanMinutes = assertNonNegativePgInt32(input.humanMinutes ?? 0, 'humanMinutes');
   const evidenceRef = normalizeOptionalNonEmptyText(input.evidenceRef, 'evidenceRef');
 
@@ -2033,15 +3248,16 @@ export async function recordExperimentOutcome(
           experimentId: targetExpId,
           variantId: targetVarId,
           assignmentId: targetAssignId,
+          executionId: targetExecutionId,
           namespaceKey,
           verdict,
-          outputSha256,
-          directInferenceMicroUsd: directInferenceMicroUsd.toString(),
-          embeddingMicroUsd: embeddingMicroUsd.toString(),
-          toolSandboxMicroUsd: toolSandboxMicroUsd.toString(),
-          retryFailureMicroUsd: retryFailureMicroUsd.toString(),
-          verificationMicroUsd: verificationMicroUsd.toString(),
-          durationMs,
+          outputSha256: suppliedOutputSha256 ?? null,
+          directInferenceMicroUsd: suppliedDirectInference?.toString() ?? null,
+          embeddingMicroUsd: suppliedEmbedding?.toString() ?? null,
+          toolSandboxMicroUsd: suppliedToolSandbox?.toString() ?? null,
+          retryFailureMicroUsd: suppliedRetryFailure?.toString() ?? null,
+          verificationMicroUsd: suppliedVerification?.toString() ?? null,
+          durationMs: suppliedDurationMs ?? null,
           humanMinutes,
           evidenceRef,
         },
@@ -2050,6 +3266,7 @@ export async function recordExperimentOutcome(
             { table: 'opc.experiment', id: targetExpId },
             { table: 'opc.experiment_variant', id: targetVarId },
             { table: 'opc.experiment_assignment', id: targetAssignId },
+            { table: 'opc.experiment_arm_execution', id: targetExecutionId },
           ]),
         handler: async (tx) => {
           // Canonical lock order: experiment -> experiment_variant -> experiment_assignment
@@ -2100,6 +3317,7 @@ export async function recordExperimentOutcome(
                 experimentId: targetExpId,
                 variantId: targetVarId,
                 assignmentId: targetAssignId,
+                executionId: targetExecutionId,
                 expectedNamespaceKey: varRow.namespace_key,
                 suppliedNamespaceKey: namespaceKey,
               },
@@ -2129,6 +3347,166 @@ export async function recordExperimentOutcome(
             );
           }
 
+          // Verify authoritative immutable opc.experiment_arm_execution provenance (B2 F-006).
+          const execRes = await tx.client.query<RawExperimentArmExecutionRow>(
+            `SELECT ${EXPERIMENT_ARM_EXECUTION_COLUMNS}
+             FROM opc.experiment_arm_execution
+             WHERE company_id = $1 AND id = $2`,
+            [tx.companyId, targetExecutionId],
+          );
+          const execRow = execRes.rows[0];
+          if (execRow === undefined) {
+            const reason = 'Experiment outcome requires a verified experiment_arm_execution record';
+            setDeniedAudit({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'RouteOrgRequest',
+              targetType: 'experiment_outcome',
+              targetId: targetAssignId,
+              reason,
+              metadata: {
+                experimentId: targetExpId,
+                variantId: targetVarId,
+                assignmentId: targetAssignId,
+                executionId: targetExecutionId,
+              },
+            });
+            throw new OpcError('FORBIDDEN', reason, {
+              experimentId: targetExpId,
+              variantId: targetVarId,
+              assignmentId: targetAssignId,
+              executionId: targetExecutionId,
+            });
+          }
+
+          if (
+            execRow.experiment_id !== targetExpId ||
+            execRow.variant_id !== targetVarId ||
+            execRow.assignment_id !== targetAssignId ||
+            execRow.namespace_key !== varRow.namespace_key ||
+            execRow.pinned_capability_version_id !== varRow.capability_version_id
+          ) {
+            const reason =
+              'Experiment execution provenance mismatch: executionId does not belong to (experimentId, variantId, assignmentId, namespaceKey, pinnedCapabilityVersionId)';
+            setDeniedAudit({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'RouteOrgRequest',
+              targetType: 'experiment_outcome',
+              targetId: targetAssignId,
+              reason,
+              metadata: {
+                experimentId: targetExpId,
+                variantId: targetVarId,
+                assignmentId: targetAssignId,
+                executionId: targetExecutionId,
+                execExperimentId: execRow.experiment_id,
+                execVariantId: execRow.variant_id,
+                execAssignmentId: execRow.assignment_id,
+                execNamespaceKey: execRow.namespace_key,
+                execPinnedCapabilityVersionId: execRow.pinned_capability_version_id,
+              },
+            });
+            throw new OpcError('FORBIDDEN', reason, {
+              experimentId: targetExpId,
+              variantId: targetVarId,
+              assignmentId: targetAssignId,
+              executionId: targetExecutionId,
+            });
+          }
+
+          const authDirectInference = nonNegativeMicroUsd(
+            parseBigIntColumn(
+              execRow.direct_inference_micro_usd,
+              'experiment_arm_execution.direct_inference_micro_usd',
+            ),
+          );
+          const authEmbedding = nonNegativeMicroUsd(
+            parseBigIntColumn(
+              execRow.embedding_micro_usd,
+              'experiment_arm_execution.embedding_micro_usd',
+            ),
+          );
+          const authToolSandbox = nonNegativeMicroUsd(
+            parseBigIntColumn(
+              execRow.tool_sandbox_micro_usd,
+              'experiment_arm_execution.tool_sandbox_micro_usd',
+            ),
+          );
+          const authRetryFailure = nonNegativeMicroUsd(
+            parseBigIntColumn(
+              execRow.retry_failure_micro_usd,
+              'experiment_arm_execution.retry_failure_micro_usd',
+            ),
+          );
+          const authVerification = nonNegativeMicroUsd(
+            parseBigIntColumn(
+              execRow.verification_micro_usd,
+              'experiment_arm_execution.verification_micro_usd',
+            ),
+          );
+          const authDurationMs = parseSafeIntColumn(
+            execRow.duration_ms,
+            'experiment_arm_execution.duration_ms',
+          );
+          const authOutputSha256 = execRow.output_sha256;
+          const authVerdict = execRow.evaluated_verdict;
+
+          const tamperedFields: string[] = [];
+          if (verdict !== authVerdict) {
+            tamperedFields.push('verdict');
+          }
+          if (suppliedOutputSha256 !== undefined && suppliedOutputSha256 !== authOutputSha256) {
+            tamperedFields.push('outputSha256');
+          }
+          if (
+            suppliedDirectInference !== undefined &&
+            suppliedDirectInference !== authDirectInference
+          ) {
+            tamperedFields.push('directInferenceMicroUsd');
+          }
+          if (suppliedEmbedding !== undefined && suppliedEmbedding !== authEmbedding) {
+            tamperedFields.push('embeddingMicroUsd');
+          }
+          if (suppliedToolSandbox !== undefined && suppliedToolSandbox !== authToolSandbox) {
+            tamperedFields.push('toolSandboxMicroUsd');
+          }
+          if (suppliedRetryFailure !== undefined && suppliedRetryFailure !== authRetryFailure) {
+            tamperedFields.push('retryFailureMicroUsd');
+          }
+          if (suppliedVerification !== undefined && suppliedVerification !== authVerification) {
+            tamperedFields.push('verificationMicroUsd');
+          }
+          if (suppliedDurationMs !== undefined && suppliedDurationMs !== authDurationMs) {
+            tamperedFields.push('durationMs');
+          }
+
+          if (tamperedFields.length > 0) {
+            const reason = `Experiment outcome values disagree with authoritative arm execution receipt: ${tamperedFields.join(', ')}`;
+            setDeniedAudit({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'RouteOrgRequest',
+              targetType: 'experiment_outcome',
+              targetId: targetAssignId,
+              reason,
+              metadata: {
+                experimentId: targetExpId,
+                variantId: targetVarId,
+                assignmentId: targetAssignId,
+                executionId: targetExecutionId,
+                tamperedFields,
+              },
+            });
+            throw new OpcError('FORBIDDEN', reason, {
+              experimentId: targetExpId,
+              variantId: targetVarId,
+              assignmentId: targetAssignId,
+              executionId: targetExecutionId,
+              tamperedFields,
+            });
+          }
+
           const revRes = await tx.client.query<{ readonly max_rev: string | number }>(
             `SELECT COALESCE(MAX(revision), 0) AS max_rev
              FROM opc.experiment_outcome
@@ -2141,15 +3519,15 @@ export async function recordExperimentOutcome(
           const newOutcomeId = randomUUID();
           const insertedRes = await tx.client.query<RawExperimentOutcomeRow>(
             `INSERT INTO opc.experiment_outcome (
-               company_id, id, experiment_id, variant_id, assignment_id, revision, verdict,
+               company_id, id, experiment_id, variant_id, assignment_id, execution_id, revision, verdict,
                output_sha256, direct_inference_micro_usd, embedding_micro_usd, tool_sandbox_micro_usd,
                retry_failure_micro_usd, verification_micro_usd, duration_ms, human_minutes,
                evidence_ref, recorded_by_principal_id
              ) VALUES (
-               $1, $2, $3, $4, $5, $6, $7,
-               $8, $9, $10, $11,
-               $12, $13, $14, $15,
-               $16, $17
+               $1, $2, $3, $4, $5, $6, $7, $8,
+               $9, $10, $11, $12,
+               $13, $14, $15, $16,
+               $17, $18
              )
              RETURNING ${EXPERIMENT_OUTCOME_COLUMNS}`,
             [
@@ -2158,15 +3536,16 @@ export async function recordExperimentOutcome(
               targetExpId,
               targetVarId,
               targetAssignId,
+              targetExecutionId,
               nextRevision,
               verdict,
-              outputSha256,
-              directInferenceMicroUsd.toString(),
-              embeddingMicroUsd.toString(),
-              toolSandboxMicroUsd.toString(),
-              retryFailureMicroUsd.toString(),
-              verificationMicroUsd.toString(),
-              durationMs,
+              authOutputSha256,
+              authDirectInference.toString(),
+              authEmbedding.toString(),
+              authToolSandbox.toString(),
+              authRetryFailure.toString(),
+              authVerification.toString(),
+              authDurationMs,
               humanMinutes,
               evidenceRef,
               tx.actor.principalId,
@@ -2178,7 +3557,7 @@ export async function recordExperimentOutcome(
             result: view,
             targetType: 'experiment_outcome',
             targetId: newOutcomeId,
-            auditSummary: `Recorded ${verdict} outcome rev ${nextRevision} for arm '${varRow.arm_code}' assignment ${targetAssignId}`,
+            auditSummary: `Recorded ${verdict} outcome rev ${nextRevision} for arm '${varRow.arm_code}' assignment ${targetAssignId} (executionId=${targetExecutionId})`,
             events: [
               {
                 eventType: 'experiment.outcome_recorded',
@@ -2189,6 +3568,7 @@ export async function recordExperimentOutcome(
                   experimentId: targetExpId,
                   variantId: targetVarId,
                   assignmentId: targetAssignId,
+                  executionId: targetExecutionId,
                   outcomeId: newOutcomeId,
                   armCode: varRow.arm_code,
                   namespaceKey,
@@ -2389,6 +3769,9 @@ export async function evaluateExperimentReport(
 
       const armInputs: AbcArmEconomicsInput[] = [];
       const armDetails: ExperimentArmAuditDetail[] = [];
+      const unverifiedLegacyByArmCode = new Map<string, number>();
+      let baselineUnverifiedLegacyCount = 0;
+      let totalUnverifiedLegacyCount = 0;
 
       for (const varRow of variantsRes.rows) {
         const varAssignments = assignmentsByVariant.get(varRow.id) ?? [];
@@ -2406,6 +3789,7 @@ export async function evaluateExperimentReport(
         let unknownCount = 0;
         let recordedOutcomesCount = 0;
         let missingOutcomesCount = 0;
+        let unverifiedLegacyCount = 0;
 
         let directInference = 0n;
         let embedding = 0n;
@@ -2424,6 +3808,9 @@ export async function evaluateExperimentReport(
           }
 
           recordedOutcomesCount += 1;
+          if (outcome.execution_id === null) {
+            unverifiedLegacyCount += 1;
+          }
           if (outcome.verdict === 'PASS') {
             verifiedPassCount += 1;
           } else if (outcome.verdict === 'FAIL') {
@@ -2460,6 +3847,12 @@ export async function evaluateExperimentReport(
             outcome.human_minutes,
             'experiment_outcome.human_minutes',
           );
+        }
+
+        unverifiedLegacyByArmCode.set(varRow.arm_code, unverifiedLegacyCount);
+        totalUnverifiedLegacyCount += unverifiedLegacyCount;
+        if (varRow.role === 'BASELINE') {
+          baselineUnverifiedLegacyCount += unverifiedLegacyCount;
         }
 
         const totalRdCost = nonNegativeMicroUsd(
@@ -2510,6 +3903,7 @@ export async function evaluateExperimentReport(
           totalHumanMinutes,
           recordedOutcomesCount,
           missingOutcomesCount,
+          unverifiedLegacyCount,
         });
       }
 
@@ -2519,20 +3913,19 @@ export async function evaluateExperimentReport(
       });
 
       const aborted = expView.status === 'ABORTED';
-      const comparisons: AbcVariantComparison[] = aborted
-        ? rawEconomics.comparisons.map((cmp) => ({
-            ...cmp,
-            promoteEligible: false,
-          }))
-        : [...rawEconomics.comparisons];
-      const economics: AbcEconomicsReport = aborted
-        ? { ...rawEconomics, comparisons }
-        : rawEconomics;
+      const comparisons: AbcVariantComparison[] = rawEconomics.comparisons.map((cmp) => {
+        const variantLegacyCount = unverifiedLegacyByArmCode.get(cmp.armCode) ?? 0;
+        const blockedByProvenance =
+          aborted || baselineUnverifiedLegacyCount > 0 || variantLegacyCount > 0;
+        return blockedByProvenance ? { ...cmp, promoteEligible: false } : cmp;
+      });
+      const economics: AbcEconomicsReport = { ...rawEconomics, comparisons };
 
       const assignmentCountPerArm = assignRes.rows.length / variantsRes.rows.length;
       const result: ExperimentReportResult = {
         experiment: expView,
         aborted,
+        unverifiedLegacyCount: totalUnverifiedLegacyCount,
         variants: variantViews,
         assignmentCountPerArm,
         totalAssignments: assignRes.rows.length,

@@ -10,6 +10,7 @@ import { runCli } from '../../apps/cli/src/cli.js';
 import { createOpcServer } from '../../apps/server/src/app.js';
 import { serializeJsonSafe } from '../../apps/server/src/http-utils.js';
 import {
+  computeEmptyCapabilityBaselineHash,
   createExperiment,
   proposeMemory,
   registerCapabilityVersion,
@@ -138,7 +139,42 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
       });
 
       // Server created WITHOUT codingRuntime / sandboxRunner / artifactStore
-      const app = createOpcServer({ pool, bus });
+      const app = createOpcServer({
+        pool,
+        bus,
+        experimentArmRunner: {
+          executeArm: async (req) => {
+            if (req.armCode === 'A') {
+              return {
+                outputBytes: `http-exp:${req.armCode}:${req.sampleKey}`,
+                evaluatedVerdict: 'PASS',
+                directInferenceMicroUsd: microUsd(200_000n),
+                durationMs: 2500,
+              };
+            }
+            if (req.armCode === 'C') {
+              return {
+                outputBytes: `http-exp:${req.armCode}:${req.sampleKey}`,
+                evaluatedVerdict: 'PASS',
+                toolSandboxMicroUsd: microUsd(2_000n),
+                durationMs: 40,
+              };
+            }
+            return {
+              outputBytes: `http-exp:${req.armCode}:${req.sampleKey}`,
+              timedOut: req.sampleKey === 'batch-2',
+              toolSandboxMicroUsd: microUsd(1_000n),
+              durationMs: 30,
+            };
+          },
+        },
+        experimentOutputEvaluator: {
+          evaluateOutput: ({ armCode, sampleKey, outputBytes, timedOut }) => {
+            if (timedOut) return 'UNKNOWN';
+            return String(outputBytes) === `http-exp:${armCode}:${sampleKey}` ? 'PASS' : 'FAIL';
+          },
+        },
+      });
       try {
         // 1. Missing or invalid Bearer token -> 401 UNAUTHORIZED
         const unauthChecks: Array<{
@@ -238,7 +274,7 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
           payload: {
             title: 'Unwired R&D probe',
             targetCapabilitySlug: 'tools.unwired',
-            baselineHash: sha256Hex('base-unwired'),
+            baselineHash: computeEmptyCapabilityBaselineHash('tools.unwired'),
             touchedPaths: ['tools/news_deduper/dedupe_news.py'],
             costCapMicroUsd: '100000',
             idempotencyKey: 'unwired-prop-1',
@@ -512,7 +548,42 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
         idempotencyKey: 'm3-mem-unauth-reader',
       });
 
-      const app = createOpcServer({ pool, bus });
+      const app = createOpcServer({
+        pool,
+        bus,
+        experimentArmRunner: {
+          executeArm: async (req) => {
+            if (req.armCode === 'A') {
+              return {
+                outputBytes: `http-exp:${req.armCode}:${req.sampleKey}`,
+                evaluatedVerdict: 'PASS',
+                directInferenceMicroUsd: microUsd(200_000n),
+                durationMs: 2500,
+              };
+            }
+            if (req.armCode === 'C') {
+              return {
+                outputBytes: `http-exp:${req.armCode}:${req.sampleKey}`,
+                evaluatedVerdict: 'PASS',
+                toolSandboxMicroUsd: microUsd(2_000n),
+                durationMs: 40,
+              };
+            }
+            return {
+              outputBytes: `http-exp:${req.armCode}:${req.sampleKey}`,
+              timedOut: req.sampleKey === 'batch-2',
+              toolSandboxMicroUsd: microUsd(1_000n),
+              durationMs: 30,
+            };
+          },
+        },
+        experimentOutputEvaluator: {
+          evaluateOutput: ({ armCode, sampleKey, outputBytes, timedOut }) => {
+            if (timedOut) return 'UNKNOWN';
+            return String(outputBytes) === `http-exp:${armCode}:${sampleKey}` ? 'PASS' : 'FAIL';
+          },
+        },
+      });
       try {
         const authorHeaders = { authorization: `Bearer ${author.result.apiToken!}` };
         const reviewerHeaders = { authorization: `Bearer ${reviewer.result.apiToken!}` };
@@ -887,7 +958,42 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
         idempotencyKey: 'm3-cap-reviewer',
       });
 
-      const app = createOpcServer({ pool, bus });
+      const app = createOpcServer({
+        pool,
+        bus,
+        experimentArmRunner: {
+          executeArm: async (req) => {
+            if (req.armCode === 'A') {
+              return {
+                outputBytes: `http-exp:${req.armCode}:${req.sampleKey}`,
+                evaluatedVerdict: 'PASS',
+                directInferenceMicroUsd: microUsd(200_000n),
+                durationMs: 2500,
+              };
+            }
+            if (req.armCode === 'C') {
+              return {
+                outputBytes: `http-exp:${req.armCode}:${req.sampleKey}`,
+                evaluatedVerdict: 'PASS',
+                toolSandboxMicroUsd: microUsd(2_000n),
+                durationMs: 40,
+              };
+            }
+            return {
+              outputBytes: `http-exp:${req.armCode}:${req.sampleKey}`,
+              timedOut: req.sampleKey === 'batch-2',
+              toolSandboxMicroUsd: microUsd(1_000n),
+              durationMs: 30,
+            };
+          },
+        },
+        experimentOutputEvaluator: {
+          evaluateOutput: ({ armCode, sampleKey, outputBytes, timedOut }) => {
+            if (timedOut) return 'UNKNOWN';
+            return String(outputBytes) === `http-exp:${armCode}:${sampleKey}` ? 'PASS' : 'FAIL';
+          },
+        },
+      });
       try {
         const producerHeaders = { authorization: `Bearer ${producer.result.apiToken!}` };
         const reviewerHeaders = { authorization: `Bearer ${reviewer.result.apiToken!}` };
@@ -1151,7 +1257,7 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
           const implHeaders = { authorization: `Bearer ${implementer.result.apiToken!}` };
           const evalHeaders = { authorization: `Bearer ${evaluator.result.apiToken!}` };
           const founderHeaders = { authorization: `Bearer ${boot.founderToken!}` };
-          const baselineHash = sha256Hex('repo-baseline-v1');
+          const baselineHash = computeEmptyCapabilityBaselineHash('tools.news_deduper');
 
           // 1. Evolution Firewall protected-path attack -> 403 FORBIDDEN + durable DENY audit
           const denyBefore = await countDeniedAudits(pool, boot.companyId);
@@ -1290,6 +1396,7 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
           expect(mcpGateway.hasTool('news.dedupe_batch')).toBe(false);
 
           // 7. POST /api/capabilities/:id/quarantine unregisters live MCP tool whose spec.toolName !== capability.slug!
+          const aliasBaselineHash = computeEmptyCapabilityBaselineHash('tools.news_alias');
           const aliasPropRes = await app.inject({
             method: 'POST',
             url: '/api/evolution/proposals',
@@ -1297,7 +1404,7 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
             payload: {
               title: 'Build Alias News Deduper Tool',
               targetCapabilitySlug: 'tools.news_alias',
-              baselineHash,
+              baselineHash: aliasBaselineHash,
               touchedPaths: ['tools/news_deduper/dedupe_news.py'],
               trafficCapBps: 1000,
               costCapMicroUsd: '500000',
@@ -1339,7 +1446,7 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
             headers: founderHeaders,
             payload: {
               decision: 'PROMOTE',
-              currentBaselineHash: baselineHash,
+              currentBaselineHash: aliasBaselineHash,
               toolName: 'news.alias_live_tool',
               reason: 'Promote alias tool for capability quarantine test',
               idempotencyKey: 'http-evo-promote-alias',
@@ -1392,6 +1499,7 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
           expect(upstreamMemRes.statusCode).toBe(201);
           const upstreamMem = upstreamMemRes.json() as { memory: { memoryId: string } };
 
+          const derivedBaselineHash = computeEmptyCapabilityBaselineHash('tools.news_derived');
           const derivedPropRes = await app.inject({
             method: 'POST',
             url: '/api/evolution/proposals',
@@ -1399,7 +1507,7 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
             payload: {
               title: 'Build Memory-Derived News Deduper Tool',
               targetCapabilitySlug: 'tools.news_derived',
-              baselineHash,
+              baselineHash: derivedBaselineHash,
               touchedPaths: ['tools/news_deduper/dedupe_news.py'],
               trafficCapBps: 1000,
               costCapMicroUsd: '500000',
@@ -1441,7 +1549,7 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
             headers: founderHeaders,
             payload: {
               decision: 'PROMOTE',
-              currentBaselineHash: baselineHash,
+              currentBaselineHash: derivedBaselineHash,
               toolName: 'news.derived_live_tool',
               reason: 'Promote derived tool for memory revocation unregister regression',
               idempotencyKey: 'http-evo-promote-derived',
@@ -1548,7 +1656,42 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
         idempotencyKey: 'm3-exp-producer',
       });
 
-      const app = createOpcServer({ pool, bus });
+      const app = createOpcServer({
+        pool,
+        bus,
+        experimentArmRunner: {
+          executeArm: async (req) => {
+            if (req.armCode === 'A') {
+              return {
+                outputBytes: `http-exp:${req.armCode}:${req.sampleKey}`,
+                evaluatedVerdict: 'PASS',
+                directInferenceMicroUsd: microUsd(200_000n),
+                durationMs: 2500,
+              };
+            }
+            if (req.armCode === 'C') {
+              return {
+                outputBytes: `http-exp:${req.armCode}:${req.sampleKey}`,
+                evaluatedVerdict: 'PASS',
+                toolSandboxMicroUsd: microUsd(2_000n),
+                durationMs: 40,
+              };
+            }
+            return {
+              outputBytes: `http-exp:${req.armCode}:${req.sampleKey}`,
+              timedOut: req.sampleKey === 'batch-2',
+              toolSandboxMicroUsd: microUsd(1_000n),
+              durationMs: 30,
+            };
+          },
+        },
+        experimentOutputEvaluator: {
+          evaluateOutput: ({ armCode, sampleKey, outputBytes, timedOut }) => {
+            if (timedOut) return 'UNKNOWN';
+            return String(outputBytes) === `http-exp:${armCode}:${sampleKey}` ? 'PASS' : 'FAIL';
+          },
+        },
+      });
       try {
         const founderHeaders = { authorization: `Bearer ${boot.founderToken!}` };
         const producerHeaders = { authorization: `Bearer ${producer.result.apiToken!}` };
@@ -1756,7 +1899,24 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
 
         const assignFor = (vId: string) => assigned.assignments.filter((a) => a.variantId === vId);
 
+        const execHttpAssignment = async (
+          assignmentId: string,
+          body: Record<string, unknown>,
+        ): Promise<{ readonly executionId: string; readonly outputSha256: string }> => {
+          const execRes = await app.inject({
+            method: 'POST',
+            url: `/api/experiments/${exp.experimentId}/assignments/${assignmentId}/execute`,
+            headers: producerHeaders,
+            payload: body,
+          });
+          expect(execRes.statusCode).toBe(201);
+          return execRes.json() as { readonly executionId: string; readonly outputSha256: string };
+        };
+
         // Cross-namespace outcome rejected -> 403 FORBIDDEN + DENY audit
+        const armCExec0 = await execHttpAssignment(assignFor(armC.variantId)[0]!.assignmentId, {
+          idempotencyKey: 'exec-c-0',
+        });
         const crossNsRes = await app.inject({
           method: 'POST',
           url: `/api/experiments/${exp.experimentId}/outcomes`,
@@ -1764,6 +1924,7 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
           payload: {
             variantId: armC.variantId,
             assignmentId: assignFor(armC.variantId)[0]!.assignmentId,
+            executionId: armCExec0.executionId,
             namespaceKey: 'ns-arm-a',
             verdict: 'PASS',
             idempotencyKey: 'http-exp-cross-ns',
@@ -1774,6 +1935,9 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
 
         // Record outcomes for A (expensive LLM PASS), C (cheap deterministic PASS), C_BAD (1 PASS + 1 UNKNOWN)
         for (const [idx, a] of assignFor(armA.variantId).entries()) {
+          const execA = await execHttpAssignment(a.assignmentId, {
+            idempotencyKey: `exec-a-${idx}`,
+          });
           const r = await app.inject({
             method: 'POST',
             url: `/api/experiments/${exp.experimentId}/outcomes`,
@@ -1781,6 +1945,7 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
             payload: {
               variantId: armA.variantId,
               assignmentId: a.assignmentId,
+              executionId: execA.executionId,
               namespaceKey: 'ns-arm-a',
               verdict: 'PASS',
               directInferenceMicroUsd: '200000',
@@ -1792,6 +1957,12 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
         }
 
         for (const [idx, a] of assignFor(armC.variantId).entries()) {
+          const execC =
+            idx === 0
+              ? armCExec0
+              : await execHttpAssignment(a.assignmentId, {
+                  idempotencyKey: `exec-c-${idx}`,
+                });
           const r = await app.inject({
             method: 'POST',
             url: `/api/experiments/${exp.experimentId}/outcomes`,
@@ -1799,6 +1970,7 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
             payload: {
               variantId: armC.variantId,
               assignmentId: a.assignmentId,
+              executionId: execC.executionId,
               namespaceKey: 'ns-arm-c',
               verdict: 'PASS',
               toolSandboxMicroUsd: '2000',
@@ -1810,6 +1982,9 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
         }
 
         const badAssignments = assignFor(armCBad.variantId);
+        const execBad0 = await execHttpAssignment(badAssignments[0]!.assignmentId, {
+          idempotencyKey: 'exec-cbad-0',
+        });
         const badOut0Res = await app.inject({
           method: 'POST',
           url: `/api/experiments/${exp.experimentId}/outcomes`,
@@ -1817,6 +1992,7 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
           payload: {
             variantId: armCBad.variantId,
             assignmentId: badAssignments[0]!.assignmentId,
+            executionId: execBad0.executionId,
             namespaceKey: 'ns-arm-c-bad',
             verdict: 'PASS',
             toolSandboxMicroUsd: '1000',
@@ -1825,6 +2001,9 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
           },
         });
         expect(badOut0Res.statusCode).toBe(201);
+        const execBad1 = await execHttpAssignment(badAssignments[1]!.assignmentId, {
+          idempotencyKey: 'exec-cbad-1',
+        });
         const badOut1Res = await app.inject({
           method: 'POST',
           url: `/api/experiments/${exp.experimentId}/outcomes`,
@@ -1832,6 +2011,7 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
           payload: {
             variantId: armCBad.variantId,
             assignmentId: badAssignments[1]!.assignmentId,
+            executionId: execBad1.executionId,
             namespaceKey: 'ns-arm-c-bad',
             verdict: 'UNKNOWN',
             toolSandboxMicroUsd: '1000',
@@ -1952,7 +2132,22 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
       });
 
       const founderToken = boot.founderToken!;
-      const app = createOpcServer({ pool, bus, consoleDistDir: tempConsoleDistDir });
+      const app = createOpcServer({
+        pool,
+        bus,
+        consoleDistDir: tempConsoleDistDir,
+        experimentArmRunner: {
+          executeArm: async (req) => ({
+            outputBytes: `cli-exp:${req.armCode}:${req.sampleKey}`,
+            directInferenceMicroUsd: microUsd(150_000n),
+            durationMs: 1000,
+          }),
+        },
+        experimentOutputEvaluator: {
+          evaluateOutput: ({ armCode, sampleKey, outputBytes }) =>
+            String(outputBytes) === `cli-exp:${armCode}:${sampleKey}` ? 'PASS' : 'FAIL',
+        },
+      });
       try {
         const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
 
@@ -2184,7 +2379,7 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
           body: JSON.stringify({
             title: 'CLI Evolution Proposal',
             targetCapabilitySlug: 'tools.cli_demo',
-            baselineHash: sha256Hex('cli-base'),
+            baselineHash: computeEmptyCapabilityBaselineHash('tools.cli_demo'),
             touchedPaths: ['tools/cli_demo/run.py'],
             costCapMicroUsd: '100000',
             idempotencyKey: 'cli-evo-prop',
@@ -2251,6 +2446,21 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
         const assignData = (await assignResp.json()) as {
           assignments: Array<{ assignmentId: string }>;
         };
+        const cliExecResp = await fetch(
+          `${baseUrl}/api/experiments/${expData.experimentId}/assignments/${assignData.assignments[0]!.assignmentId}/execute`,
+          {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${founderToken}`,
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify({
+              idempotencyKey: 'cli-exp-exec',
+            }),
+          },
+        );
+        expect(cliExecResp.status).toBe(201);
+        const cliExecData = (await cliExecResp.json()) as { executionId: string };
         const outResp = await fetch(`${baseUrl}/api/experiments/${expData.experimentId}/outcomes`, {
           method: 'POST',
           headers: {
@@ -2260,6 +2470,7 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
           body: JSON.stringify({
             variantId: baseVar.variantId,
             assignmentId: assignData.assignments[0]!.assignmentId,
+            executionId: cliExecData.executionId,
             namespaceKey: 'cli-ns-a',
             verdict: 'PASS',
             directInferenceMicroUsd: '150000',

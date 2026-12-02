@@ -7,6 +7,8 @@ import { describe, expect, it } from 'vitest';
 import { runCli } from '../../apps/cli/src/cli.js';
 import { createOpcServer } from '../../apps/server/src/app.js';
 import {
+  DEFAULT_BUILTIN_PY_BASELINE_SOURCE,
+  DEFAULT_BUILTIN_TS_BASELINE_SOURCE,
   acquireComputeLease,
   addLineageEdge,
   proposeChange,
@@ -31,6 +33,8 @@ import {
   createPrincipal,
   createTask,
   openEnvelope,
+  settleUsage,
+  submitStepOutcome,
   transitionTask,
   withIsolatedTestDb,
 } from '../../packages/kernel/src/index.js';
@@ -40,7 +44,15 @@ import {
   registerTechDebtItem,
   transitionOperationWindow,
 } from '../../packages/operations/src/index.js';
-import { microUsd, type CompanyId, type OrgId, type PrincipalId } from '../../packages/shared/src/index.js';
+import {
+  microUsd,
+  nonNegativeMicroUsd,
+  type CompanyId,
+  type EnvelopeId,
+  type OrgId,
+  type PrincipalId,
+  type SystemChangeProposalId,
+} from '../../packages/shared/src/index.js';
 
 type PgPool = Parameters<Parameters<typeof withIsolatedTestDb>[1]>[0];
 
@@ -90,6 +102,112 @@ function listManagedContainersByPrefix(prefix: string): string {
     ['ps', '-a', '--filter', 'label=opc.managed=true', '--filter', `name=${prefix}`, '--format', '{{.Names}}'],
     { encoding: 'utf8' },
   ).trim();
+}
+
+async function seedCohortMeasuredUsage(
+  bus: CommandBus,
+  params: {
+    readonly companyId: CompanyId;
+    readonly actorPrincipalId: PrincipalId;
+    readonly envelopeId: EnvelopeId;
+    readonly scopeRef: string;
+    readonly targetHash: string;
+    readonly canaryProposalId?: SystemChangeProposalId;
+    readonly totalAmountMicroUsd: bigint;
+    readonly runCount: number;
+    readonly keyPrefix: string;
+    readonly modelName: string;
+    readonly workloadUnitKey?: string;
+  },
+): Promise<readonly string[]> {
+  const svcWorker = await createPrincipal(bus, {
+    companyId: params.companyId,
+    actorPrincipalId: params.actorPrincipalId,
+    idempotencyKey: `${params.keyPrefix}-svc-worker`,
+    kind: 'service',
+    name: `Cohort Worker ${params.keyPrefix}`,
+    permissions: ['task.create', 'task.transition', 'step.claim', 'step.result.submit', 'usage.settle'],
+  });
+  const workerId = svcWorker.result.principalId;
+  const task = await createTask(bus, {
+    companyId: params.companyId,
+    actorPrincipalId: params.actorPrincipalId,
+    idempotencyKey: `${params.keyPrefix}-task`,
+    title: `Cohort ${params.keyPrefix}`,
+    businessScope: params.scopeRef,
+    envelopeId: params.envelopeId,
+    ...(params.workloadUnitKey !== undefined
+      ? { metadata: { workloadUnitKey: params.workloadUnitKey } }
+      : {}),
+    steps: Array.from({ length: params.runCount }, (_, i) => ({
+      stepKey: `s-${i}`,
+      title: `Cohort step ${i}`,
+      capabilityRef: params.scopeRef,
+      assignedPrincipalId: workerId,
+    })),
+  });
+  await transitionTask(bus, {
+    companyId: params.companyId,
+    actorPrincipalId: params.actorPrincipalId,
+    idempotencyKey: `${params.keyPrefix}-ready`,
+    taskId: task.result.taskId,
+    targetStatus: 'READY',
+    expectedVersion: 1,
+  });
+
+  const perRun = params.totalAmountMicroUsd / BigInt(params.runCount);
+  const remainder = params.totalAmountMicroUsd % BigInt(params.runCount);
+  const usageIds: string[] = [];
+  for (let i = 0; i < params.runCount; i += 1) {
+    const step = task.result.steps[i]!;
+    const amount = i === 0 ? perRun + remainder : perRun;
+    const claimed = await claimStep(bus, {
+      companyId: params.companyId,
+      actorPrincipalId: workerId,
+      idempotencyKey: `${params.keyPrefix}-claim-${i}`,
+      stepId: step.stepId,
+      executedReleaseHash: params.targetHash,
+      ...(params.canaryProposalId !== undefined
+        ? { canaryProposalId: params.canaryProposalId }
+        : {}),
+    });
+    const settled = await settleUsage(bus, {
+      companyId: params.companyId,
+      actorPrincipalId: params.actorPrincipalId,
+      idempotencyKey: `${params.keyPrefix}-settle-${i}`,
+      envelopeId: params.envelopeId,
+      providerAccount: 'openai:main',
+      billLine: `${params.keyPrefix}-bill-${i}`,
+      amountMicroUsd: nonNegativeMicroUsd(amount),
+      modelName: params.modelName,
+      taskId: task.result.taskId,
+      stepId: step.stepId,
+      runId: claimed.result.runId,
+      principalId: workerId,
+      businessScope: params.scopeRef,
+      executedReleaseHash: params.targetHash,
+      metadata: {
+        runId: claimed.result.runId,
+        ...(params.workloadUnitKey !== undefined
+          ? { workloadUnitKey: params.workloadUnitKey }
+          : {}),
+      },
+    });
+    await submitStepOutcome(bus, {
+      kind: 'submit_result',
+      companyId: params.companyId,
+      actorPrincipalId: workerId,
+      taskId: task.result.taskId,
+      stepId: step.stepId,
+      runId: claimed.result.runId,
+      leaseId: claimed.result.leaseId,
+      fencingEpoch: claimed.result.fencingEpoch,
+      idempotencyKey: `${params.keyPrefix}-submit-${i}`,
+      output: { ok: true },
+    });
+    usageIds.push(settled.result.usageEntryId);
+  }
+  return usageIds;
 }
 
 function makeDiffBuilderScript(scopeRef: string, sourceLines: readonly string[]): string {
@@ -536,7 +654,21 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
           expect(await countDeniedAudits(pool, company.companyId)).toBe(deniesBefore + 1);
         }
 
-        // 3. Valid evidence-backed proposal succeeds & is queryable via CLI HTTP + Direct-DB
+        // 3. Register scope baseline & create valid evidence-backed proposal -> queryable via CLI HTTP + Direct-DB
+        const safeScopeRef = 'packages/runtime/src/context/safe-norm.ts';
+        const safeBaselineHash = sha256Hex(DEFAULT_BUILTIN_TS_BASELINE_SOURCE);
+        const regBaseRes = await httpJson(`${baseUrl}/api/self-rd/baselines`, {
+          method: 'POST',
+          token: founderToken,
+          body: {
+            scopeRef: safeScopeRef,
+            baselineHash: safeBaselineHash,
+            activeReleaseRef: 'v1.3.0',
+            idempotencyKey: 'lg07-p1-reg-base',
+          },
+        });
+        expect(regBaseRes.status).toBe(201);
+
         const validProp = await httpJson<{ proposalId: string; status: string }>(
           `${baseUrl}/api/self-rd/proposals`,
           {
@@ -546,8 +678,8 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
               findingId: frictionFinding.findingId,
               title: 'Safe bounded context normalizer',
               baseRelease: 'v1.3.0',
-              baselineHash: sha256Hex('lg07-p1-baseline'),
-              scopeRef: 'packages/runtime/src/context/safe-norm.ts',
+              baselineHash: safeBaselineHash,
+              scopeRef: safeScopeRef,
               mutexGroup: 'ctx-router-safe-mutex',
               coupledSubsystems: ['context'],
               riskLevel: 'MEDIUM',
@@ -654,7 +786,8 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
           const propToken = proposer.result.apiToken!;
           const implToken = implementer.result.apiToken!;
           const verToken = verifier.result.apiToken!;
-          const baselineHash = sha256Hex('lg07-p2-baseline');
+          const tsBaselineHash = sha256Hex(DEFAULT_BUILTIN_TS_BASELINE_SOURCE);
+          const pyBaselineHash = sha256Hex(DEFAULT_BUILTIN_PY_BASELINE_SOURCE);
 
           const diagRes = await httpJson<{ findings: Array<{ findingId: string; evidenceRefs: string[] }> }>(
             `${baseUrl}/api/self-rd/diagnose`,
@@ -667,6 +800,18 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
           const finding = diagRes.json.findings[0]!;
 
           const createProp = async (key: string, scopeRef: string) => {
+            const bHash = scopeRef.endsWith('.py') ? pyBaselineHash : tsBaselineHash;
+            const regRes = await httpJson(`${baseUrl}/api/self-rd/baselines`, {
+              method: 'POST',
+              token: founderToken,
+              body: {
+                scopeRef,
+                baselineHash: bHash,
+                activeReleaseRef: 'v1.3.0',
+                idempotencyKey: `lg07-p2-base-${key}`,
+              },
+            });
+            expect(regRes.status, `baseline ${key}`).toBe(201);
             const res = await httpJson<{ proposalId: string }>(`${baseUrl}/api/self-rd/proposals`, {
               method: 'POST',
               token: propToken,
@@ -674,7 +819,7 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
                 findingId: finding.findingId,
                 title: `P2 ${key}`,
                 baseRelease: 'v1.3.0',
-                baselineHash,
+                baselineHash: bHash,
                 scopeRef,
                 mutexGroup: 'p2-ctx-mutex',
                 riskLevel: 'MEDIUM',
@@ -892,7 +1037,6 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
               sandboxImageDigest: rcpt.sandboxImageDigest,
               rdCostMicroUsd: rcpt.rdCostMicroUsd,
               ciCostMicroUsd: '12000',
-              ciVerification: { sourceContent: rcpt.sourceContent },
               idempotencyKey: 'lg07-p2-verify-clean',
             },
           });
@@ -1009,7 +1153,7 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
         try {
           const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
           const founderToken = company.founderToken!;
-          const baselineHash = sha256Hex('lg07-p3-baseline');
+          const baselineHash = sha256Hex(DEFAULT_BUILTIN_TS_BASELINE_SOURCE);
           const diagRes = await httpJson<{ findings: Array<{ findingId: string; evidenceRefs: string[] }> }>(
             `${baseUrl}/api/self-rd/diagnose`,
             {
@@ -1020,7 +1164,28 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
           );
           const finding = diagRes.json.findings[0]!;
 
+          const p3CostEnv = await openEnvelope(bus, {
+            companyId: company.companyId,
+            actorPrincipalId: company.founderPrincipalId,
+            idempotencyKey: 'lg07-p3-cost-env',
+            accountId: company.budgetAccountId as never,
+            label: 'lg07-p3-cost-env',
+            capMicroUsd: microUsd(10_000_000n),
+          });
+
           const buildAndVerify = async (key: string, scopeRef: string, dataMigrationCompatible: boolean) => {
+            const regRes = await httpJson(`${baseUrl}/api/self-rd/baselines`, {
+              method: 'POST',
+              token: founderToken,
+              body: {
+                scopeRef,
+                baselineHash,
+                activeReleaseRef: 'v1.3.0',
+                idempotencyKey: `p3-base-${key}`,
+              },
+            });
+            expect(regRes.status, `baseline ${key}`).toBe(201);
+
             const pRes = await httpJson<{ proposalId: string }>(`${baseUrl}/api/self-rd/proposals`, {
               method: 'POST',
               token: proposer.result.apiToken!,
@@ -1046,6 +1211,7 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
             const proposalId = pRes.json.proposalId;
 
             const bRes = await httpJson<{
+              proposal: { candidateHash: string };
               buildReceipt: {
                 unifiedDiff: string;
                 sourceDigest: string;
@@ -1065,6 +1231,7 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
             });
             expect(bRes.status).toBe(200);
             const rcpt = bRes.json.buildReceipt;
+            const candidateHash = bRes.json.proposal.candidateHash;
 
             const vRes = await httpJson<{ attestation: { attestationId: string } }>(
               `${baseUrl}/api/self-rd/proposals/${proposalId}/verify`,
@@ -1078,13 +1245,94 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
                   sandboxImageDigest: rcpt.sandboxImageDigest,
                   rdCostMicroUsd: rcpt.rdCostMicroUsd,
                   ciCostMicroUsd: '20000',
-                  ciVerification: { sourceContent: rcpt.sourceContent },
                   idempotencyKey: `p3-verify-${key}`,
                 },
               },
             );
             expect(vRes.status).toBe(201);
-            return { proposalId, attestationId: vRes.json.attestation.attestationId };
+
+            const workloadUnitKey = `p3-workload-${key}`;
+            const baseUsageIds = await seedCohortMeasuredUsage(bus, {
+              companyId: company.companyId,
+              actorPrincipalId: company.founderPrincipalId,
+              envelopeId: p3CostEnv.result.envelopeId,
+              scopeRef,
+              targetHash: baselineHash,
+              totalAmountMicroUsd: 350_000n,
+              runCount: 20,
+              keyPrefix: `p3-base-cohort-${key}`,
+              modelName: 'baseline-model',
+              workloadUnitKey,
+            });
+            const candUsageIds = await seedCohortMeasuredUsage(bus, {
+              companyId: company.companyId,
+              actorPrincipalId: company.founderPrincipalId,
+              envelopeId: p3CostEnv.result.envelopeId,
+              scopeRef,
+              targetHash: candidateHash,
+              canaryProposalId: proposalId as SystemChangeProposalId,
+              totalAmountMicroUsd: 40_000n,
+              runCount: 20,
+              keyPrefix: `p3-cand-cohort-${key}`,
+              modelName: 'candidate-model',
+              workloadUnitKey,
+            });
+            const baseMeas = await httpJson<{ measurementId: string }>(
+              `${baseUrl}/api/self-rd/cost-measurements`,
+              {
+                method: 'POST',
+                token: founderToken,
+                body: {
+                  role: 'BASELINE',
+                  scopeRef,
+                  targetHash: baselineHash,
+                  workloadUnitKey,
+                  sampleSize: 20,
+                  observationWindowSeconds: 1,
+                  sourceKind: 'MEASURED_LEDGER',
+                  maintenanceMicroUsd: '0',
+                  humanMinutes: 0,
+                  humanMinutesCostMicroUsd: '0',
+                  usageEntryIds: [...baseUsageIds],
+                  evidenceRefs: baseUsageIds.map((id) => `usage_entry:${id}`),
+                  idempotencyKey: `p3-cost-base-${key}`,
+                },
+              },
+            );
+            expect(baseMeas.status, `baseMeas ${key}`).toBe(201);
+            const candMeas = await httpJson<{ measurementId: string }>(
+              `${baseUrl}/api/self-rd/cost-measurements`,
+              {
+                method: 'POST',
+                token: founderToken,
+                body: {
+                  role: 'CANDIDATE',
+                  scopeRef,
+                  targetHash: candidateHash,
+                  proposalId,
+                  workloadUnitKey,
+                  sampleSize: 20,
+                  observationWindowSeconds: 1,
+                  sourceKind: 'MEASURED_LEDGER',
+                  maintenanceMicroUsd: '40000',
+                  humanMinutes: 0,
+                  humanMinutesCostMicroUsd: '0',
+                  usageEntryIds: [...candUsageIds],
+                  evidenceRefs: candUsageIds.map((id) => `usage_entry:${id}`),
+                  idempotencyKey: `p3-cost-cand-${key}`,
+                },
+              },
+            );
+            expect(candMeas.status, `candMeas ${key}`).toBe(201);
+
+            return {
+              proposalId,
+              attestationId: vRes.json.attestation.attestationId,
+              baselineMeasurementId: baseMeas.json.measurementId,
+              candidateMeasurementId: candMeas.json.measurementId,
+              workloadUnitKey,
+              scopeRef,
+            };
           };
 
           const pA = await buildAndVerify('canary-a', 'packages/runtime/src/context/p3-a.ts', true);
@@ -1102,11 +1350,8 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
                 currentBaselineHash: baselineHash,
                 expiresAtIso: '2099-01-01T00:00:00.000Z',
                 rolloutPolicy: { initialTrafficBps: 500 },
-                fullCostComparison: {
-                  baselineFullCostMicroUsd: '300000',
-                  candidateMaintenanceMicroUsd: '20000',
-                  candidateExecutionMicroUsd: '20000',
-                },
+                baselineMeasurementId: pA.baselineMeasurementId,
+                candidateMeasurementId: pA.candidateMeasurementId,
                 qualityNonInferior: true,
                 securityGatesPassed: true,
                 idempotencyKey: `p3-nh-${randomUUID()}`,
@@ -1131,11 +1376,8 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
                   currentBaselineHash: baselineHash,
                   expiresAtIso: '2099-01-01T00:00:00.000Z',
                   rolloutPolicy: { initialTrafficBps: 500 },
-                  fullCostComparison: {
-                    baselineFullCostMicroUsd: '300000',
-                    candidateMaintenanceMicroUsd: '20000',
-                    candidateExecutionMicroUsd: '20000',
-                  },
+                  baselineMeasurementId: pA.baselineMeasurementId,
+                  candidateMeasurementId: pA.candidateMeasurementId,
                   qualityNonInferior: true,
                   securityGatesPassed: true,
                   idempotencyKey: `p3-sod-${randomUUID()}`,
@@ -1158,11 +1400,8 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
                 currentBaselineHash: sha256Hex('drifted-hash'),
                 expiresAtIso: '2099-01-01T00:00:00.000Z',
                 rolloutPolicy: { initialTrafficBps: 500 },
-                fullCostComparison: {
-                  baselineFullCostMicroUsd: '300000',
-                  candidateMaintenanceMicroUsd: '20000',
-                  candidateExecutionMicroUsd: '20000',
-                },
+                baselineMeasurementId: pA.baselineMeasurementId,
+                candidateMeasurementId: pA.candidateMeasurementId,
                 qualityNonInferior: true,
                 securityGatesPassed: true,
                 idempotencyKey: 'p3-drift',
@@ -1172,7 +1411,43 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
           expect(driftRes.status).toBe(409);
           expect(driftRes.json.error.code).toBe('CONFLICT_CAS');
 
-          // R-05 negative net savings (authoritative rd 40k + ci 20k + maint 80k + exec 80k = 220k >= 200k baseline) -> 403
+          // R-05 negative net savings (authoritative rd 40k + ci 20k + maint 40k + exec 40k = 140k >= 100k baseline) -> 403
+          const lowBaseUsageIds = await seedCohortMeasuredUsage(bus, {
+            companyId: company.companyId,
+            actorPrincipalId: company.founderPrincipalId,
+            envelopeId: p3CostEnv.result.envelopeId,
+            scopeRef: pA.scopeRef,
+            targetHash: baselineHash,
+            totalAmountMicroUsd: 100_000n,
+            runCount: 20,
+            keyPrefix: 'p3-lowbase-cohort',
+            modelName: 'baseline-model',
+            workloadUnitKey: pA.workloadUnitKey,
+          });
+          const lowBaseMeas = await httpJson<{ measurementId: string }>(
+            `${baseUrl}/api/self-rd/cost-measurements`,
+            {
+              method: 'POST',
+              token: founderToken,
+              body: {
+                role: 'BASELINE',
+                scopeRef: pA.scopeRef,
+                targetHash: baselineHash,
+                workloadUnitKey: pA.workloadUnitKey,
+                sampleSize: 20,
+                observationWindowSeconds: 1,
+                sourceKind: 'MEASURED_LEDGER',
+                maintenanceMicroUsd: '0',
+                humanMinutes: 0,
+                humanMinutesCostMicroUsd: '0',
+                usageEntryIds: [...lowBaseUsageIds],
+                evidenceRefs: lowBaseUsageIds.map((id) => `usage_entry:${id}`),
+                idempotencyKey: 'p3-r05-low-base',
+              },
+            },
+          );
+          expect(lowBaseMeas.status).toBe(201);
+
           const r05Res = await httpJson<{ error: { code: string; message: string } }>(
             `${baseUrl}/api/self-rd/proposals/${pA.proposalId}/decisions`,
             {
@@ -1184,11 +1459,8 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
                 currentBaselineHash: baselineHash,
                 expiresAtIso: '2099-01-01T00:00:00.000Z',
                 rolloutPolicy: { initialTrafficBps: 500 },
-                fullCostComparison: {
-                  baselineFullCostMicroUsd: '200000',
-                  candidateMaintenanceMicroUsd: '80000',
-                  candidateExecutionMicroUsd: '80000',
-                },
+                baselineMeasurementId: lowBaseMeas.json.measurementId,
+                candidateMeasurementId: pA.candidateMeasurementId,
                 qualityNonInferior: true,
                 securityGatesPassed: true,
                 idempotencyKey: 'p3-r05-fail',
@@ -1210,11 +1482,8 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
               currentBaselineHash: baselineHash,
               expiresAtIso: '2099-01-01T00:00:00.000Z',
               rolloutPolicy: { initialTrafficBps: 500, maxStepBps: 500 },
-              fullCostComparison: {
-                baselineFullCostMicroUsd: '350000',
-                candidateMaintenanceMicroUsd: '40000',
-                candidateExecutionMicroUsd: '40000',
-              },
+              baselineMeasurementId: pA.baselineMeasurementId,
+              candidateMeasurementId: pA.candidateMeasurementId,
               qualityNonInferior: true,
               securityGatesPassed: true,
               idempotencyKey: 'p3-canary-a',
@@ -1223,7 +1492,7 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
           expect(canaryA.status).toBe(201);
           const rolloutIdA = canaryA.json.rollout.rolloutId;
 
-          // ADV-11 overlapping same mutex_group blocked without combinedRegressionPassed
+          // ADV-11 overlapping same mutex_group blocked without combinedRegressionAttestationId
           const overlapDeny = await httpJson(`${baseUrl}/api/self-rd/proposals/${pB.proposalId}/decisions`, {
             method: 'POST',
             token: approver.result.apiToken!,
@@ -1232,13 +1501,9 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
               decision: 'CANARY',
               currentBaselineHash: baselineHash,
               expiresAtIso: '2099-01-01T00:00:00.000Z',
-              combinedRegressionPassed: false,
               rolloutPolicy: { initialTrafficBps: 400 },
-              fullCostComparison: {
-                baselineFullCostMicroUsd: '350000',
-                candidateMaintenanceMicroUsd: '40000',
-                candidateExecutionMicroUsd: '40000',
-              },
+              baselineMeasurementId: pB.baselineMeasurementId,
+              candidateMeasurementId: pB.candidateMeasurementId,
               qualityNonInferior: true,
               securityGatesPassed: true,
               idempotencyKey: 'p3-overlap-deny',
@@ -1446,11 +1711,8 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
                 currentBaselineHash: baselineHash,
                 expiresAtIso: '2099-01-01T00:00:00.000Z',
                 rolloutPolicy: { initialTrafficBps: 500 },
-                fullCostComparison: {
-                  baselineFullCostMicroUsd: '350000',
-                  candidateMaintenanceMicroUsd: '40000',
-                  candidateExecutionMicroUsd: '40000',
-                },
+                baselineMeasurementId: pMig.baselineMeasurementId,
+                candidateMeasurementId: pMig.candidateMeasurementId,
                 qualityNonInferior: true,
                 securityGatesPassed: true,
                 idempotencyKey: 'p3-mig-canary',
@@ -1586,8 +1848,20 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
             },
           );
           const finding = diagRes.json.findings[0]!;
-          const baselineHash = sha256Hex('lg07-p4-baseline');
+          const baselineHash = sha256Hex(DEFAULT_BUILTIN_TS_BASELINE_SOURCE);
           const scopeRef = 'packages/runtime/src/context/clean-replacement.ts';
+
+          const regBaseRes = await httpJson(`${baseUrl}/api/self-rd/baselines`, {
+            method: 'POST',
+            token: founderToken,
+            body: {
+              scopeRef,
+              baselineHash,
+              activeReleaseRef: 'v1.3.0',
+              idempotencyKey: 'lg07-p4-reg-base',
+            },
+          });
+          expect(regBaseRes.status).toBe(201);
 
           const propRes = await httpJson<{ proposalId: string }>(`${baseUrl}/api/self-rd/proposals`, {
             method: 'POST',
@@ -1615,6 +1889,7 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
 
           const buildRes = await httpJson<{
             blocked: boolean;
+            proposal: { candidateHash: string };
             buildReceipt: {
               unifiedDiff: string;
               sourceDigest: string;
@@ -1635,6 +1910,7 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
           expect(buildRes.status).toBe(200);
           expect(buildRes.json.blocked).toBe(false);
           const rcpt = buildRes.json.buildReceipt;
+          const candidateHash = buildRes.json.proposal.candidateHash;
 
           const verRes = await httpJson<{ attestation: { attestationId: string; verdict: string } }>(
             `${baseUrl}/api/self-rd/proposals/${proposalId}/verify`,
@@ -1648,7 +1924,6 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
                 sandboxImageDigest: rcpt.sandboxImageDigest,
                 rdCostMicroUsd: rcpt.rdCostMicroUsd,
                 ciCostMicroUsd: '15000',
-                ciVerification: { sourceContent: rcpt.sourceContent },
                 idempotencyKey: 'lg07-p4-verify',
               },
             },
@@ -1656,11 +1931,77 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
           expect(verRes.status).toBe(201);
           expect(verRes.json.attestation.verdict).toBe('PASS');
 
-          const costComparison = {
-            baselineFullCostMicroUsd: '900719925474099900',
-            candidateMaintenanceMicroUsd: '20000',
-            candidateExecutionMicroUsd: '25000',
-          };
+          const p4Env = await openEnvelope(bus, {
+            companyId: company.companyId,
+            actorPrincipalId: company.founderPrincipalId,
+            idempotencyKey: 'lg07-p4-cost-env',
+            accountId: company.budgetAccountId as never,
+            label: 'lg07-p4-cost-env',
+            capMicroUsd: microUsd(1_000_000n),
+          });
+          const p4CandUsageIds = await seedCohortMeasuredUsage(bus, {
+            companyId: company.companyId,
+            actorPrincipalId: company.founderPrincipalId,
+            envelopeId: p4Env.result.envelopeId,
+            scopeRef,
+            targetHash: candidateHash,
+            canaryProposalId: proposalId as SystemChangeProposalId,
+            totalAmountMicroUsd: 25_000n,
+            runCount: 25,
+            keyPrefix: 'lg07-p4-cand-cohort',
+            modelName: 'candidate-model',
+            workloadUnitKey: 'lg07-p4-workload',
+          });
+
+          const baseMeasP4 = await httpJson<{ measurementId: string }>(
+            `${baseUrl}/api/self-rd/cost-measurements`,
+            {
+              method: 'POST',
+              token: founderToken,
+              body: {
+                role: 'BASELINE',
+                scopeRef,
+                targetHash: baselineHash,
+                workloadUnitKey: 'lg07-p4-workload',
+                sampleSize: 25,
+                observationWindowSeconds: 60,
+                sourceKind: 'HUMAN_FROZEN_BASELINE',
+                directExecutionMicroUsd: '900719925474099900',
+                maintenanceMicroUsd: '0',
+                humanMinutes: 0,
+                humanMinutesCostMicroUsd: '0',
+                evidenceRefs: [`system_scope_baseline:${scopeRef}`],
+                idempotencyKey: 'lg07-p4-cost-base',
+              },
+            },
+          );
+          expect(baseMeasP4.status).toBe(201);
+
+          const candMeasP4 = await httpJson<{ measurementId: string }>(
+            `${baseUrl}/api/self-rd/cost-measurements`,
+            {
+              method: 'POST',
+              token: founderToken,
+              body: {
+                role: 'CANDIDATE',
+                scopeRef,
+                targetHash: candidateHash,
+                proposalId,
+                workloadUnitKey: 'lg07-p4-workload',
+                sampleSize: 25,
+                observationWindowSeconds: 1,
+                sourceKind: 'MEASURED_LEDGER',
+                maintenanceMicroUsd: '20000',
+                humanMinutes: 0,
+                humanMinutesCostMicroUsd: '0',
+                usageEntryIds: [...p4CandUsageIds],
+                evidenceRefs: p4CandUsageIds.map((id) => `usage_entry:${id}`),
+                idempotencyKey: 'lg07-p4-cost-cand',
+              },
+            },
+          );
+          expect(candMeasP4.status).toBe(201);
+
           // netSavings = 900719925474099900 - (30000 + 15000 + 20000 + 25000) = 900719925474009900
           const expectedNetSavings = '900719925474009900';
 
@@ -1676,7 +2017,8 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
               currentBaselineHash: baselineHash,
               expiresAtIso: '2099-01-01T00:00:00.000Z',
               rolloutPolicy: { initialTrafficBps: 1_000, maxStepBps: 1_000 },
-              fullCostComparison: costComparison,
+              baselineMeasurementId: baseMeasP4.json.measurementId,
+              candidateMeasurementId: candMeasP4.json.measurementId,
               qualityNonInferior: true,
               securityGatesPassed: true,
               idempotencyKey: 'lg07-p4-canary',
@@ -1723,7 +2065,8 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
               currentBaselineHash: baselineHash,
               expiresAtIso: '2099-01-01T00:00:00.000Z',
               rolloutPolicy: { initialTrafficBps: 1_000, maxStepBps: 1_000 },
-              fullCostComparison: costComparison,
+              baselineMeasurementId: baseMeasP4.json.measurementId,
+              candidateMeasurementId: candMeasP4.json.measurementId,
               qualityNonInferior: true,
               securityGatesPassed: true,
               idempotencyKey: 'lg07-p4-promote',
@@ -1734,6 +2077,21 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
           expect(promoteRes.json.proposal.status).toBe('ACTIVE');
           expect(promoteRes.json.rollout.status).toBe('PROMOTED');
           expect(promoteRes.json.netSavingsMicroUsd).toBe(expectedNetSavings);
+
+          // Runtime router now routes 100% traffic to PROMOTED candidate!
+          const promotedRouteRes = await httpJson<{
+            selectedTarget: string;
+            rolloutStatus: string;
+            targetHash: string;
+          }>(`${baseUrl}/api/self-rd/runtime/route`, {
+            method: 'POST',
+            token: founderToken,
+            body: { scopeRef, routingKey: 'p4-promoted-check' },
+          });
+          expect(promotedRouteRes.status).toBe(200);
+          expect(promotedRouteRes.json.selectedTarget).toBe('CANDIDATE');
+          expect(promotedRouteRes.json.rolloutStatus).toBe('PROMOTED');
+          expect(promotedRouteRes.json.targetHash).toBe(candidateHash);
 
           // Verify promoted state & exact BigInt savings via CLI in BOTH HTTP and Direct-DB modes!
           const cliDecisionsHttp = await runCli(

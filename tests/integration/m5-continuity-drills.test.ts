@@ -2,6 +2,7 @@ import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { DEGRADATION_TIERS, type DegradationTier } from '../../packages/domain/src/index.js';
+import { ManagedMcpGateway, MockModelProvider } from '../../packages/gateway/src/index.js';
 import {
   CommandBus,
   addProviderLimitRule,
@@ -35,6 +36,7 @@ import {
   listContinuityPlans,
   registerContinuityPlan,
   transitionDegradationTier,
+  unblockDrainedWorkerClaims,
 } from '../../packages/operations/src/index.js';
 import {
   OpcError,
@@ -843,24 +845,31 @@ describe('M5 Task 5: 5-Tier Degradation, Fair Aging & Provider/MCP/Quota Continu
         outcome: 'UNKNOWN',
       });
 
+      const fallbackGateway = new MockModelProvider({ providerId: 'openai-west-fallback' });
+      const mcpGateway = new ManagedMcpGateway();
+
       // Attempting retryUnknownAttempted: true against live UNKNOWN actions -> blocked!
-      const denyUnknownRetry = await executeProviderContinuityDrill(bus, {
-        companyId: company.companyId,
-        actorPrincipalId: company.founderPrincipalId,
-        idempotencyKey: 'drill-unknown-retry',
-        planId: targetPlanId,
-        drillKind: 'PROVIDER_DISCONNECT',
-        failureCause: 'PROVIDER_OUTAGE',
-        requestedFailoverMode: 'REBUILD',
-        accountSwitchAttempted: false,
-        retryUnknownAttempted: true,
-        sourceCounters: { stepSeq: 5, attemptSeq: 1, budgetLedgerSeq: 12 },
-        targetCounters: { stepSeq: 5, attemptSeq: 1, budgetLedgerSeq: 12 },
-        sourceLeaseRef: claim.result.leaseId,
-        targetLeaseRef: 'lease:failover-1',
-        sourceManifestRef: 'manifest:v1',
-        targetManifestRef: 'manifest:v2',
-      });
+      const denyUnknownRetry = await executeProviderContinuityDrill(
+        bus,
+        {
+          companyId: company.companyId,
+          actorPrincipalId: company.founderPrincipalId,
+          idempotencyKey: 'drill-unknown-retry',
+          planId: targetPlanId,
+          drillKind: 'PROVIDER_DISCONNECT',
+          failureCause: 'PROVIDER_OUTAGE',
+          requestedFailoverMode: 'REBUILD',
+          accountSwitchAttempted: false,
+          retryUnknownAttempted: true,
+          sourceCounters: { stepSeq: 5, attemptSeq: 1, budgetLedgerSeq: 12 },
+          targetCounters: { stepSeq: 5, attemptSeq: 1, budgetLedgerSeq: 12 },
+          sourceLeaseRef: claim.result.leaseId,
+          targetLeaseRef: 'lease:failover-1',
+          sourceManifestRef: 'manifest:v1',
+          targetManifestRef: 'manifest:v2',
+        },
+        { fallbackModelGateway: fallbackGateway },
+      );
       expect(denyUnknownRetry.result.blocked).toBe(true);
       expect(denyUnknownRetry.result.code).toBe('FORBIDDEN');
       expect(denyUnknownRetry.result.drill.verdict).toBe('FAIL');
@@ -975,31 +984,38 @@ describe('M5 Task 5: 5-Tier Degradation, Fair Aging & Provider/MCP/Quota Continu
       expect(badNative.result.drill.verdict).toBe('FAIL');
 
       // NATIVE_RESUME with all 6 preconditions -> PASS, NATIVE_RESUME, loadsOpaque === true
-      const goodNative = await executeProviderContinuityDrill(bus, {
-        companyId: company.companyId,
-        actorPrincipalId: company.founderPrincipalId,
-        idempotencyKey: 'drill-good-native',
-        planId: targetPlanId,
-        drillKind: 'PROVIDER_DISCONNECT',
-        failureCause: 'PROVIDER_OUTAGE',
-        requestedFailoverMode: 'NATIVE_RESUME',
-        accountSwitchAttempted: false,
-        retryUnknownAttempted: false,
-        sourceCounters: { stepSeq: 5, attemptSeq: 2, budgetLedgerSeq: 12 },
-        targetCounters: { stepSeq: 6, attemptSeq: 2, budgetLedgerSeq: 12 },
-        sourceLeaseRef: 'lease:src-1',
-        targetLeaseRef: 'lease:dst-2',
-        sourceManifestRef: 'manifest:v1',
-        targetManifestRef: 'manifest:v2b',
-        nativeResumeContext: {
-          sameRuntime: true,
-          sameDeployment: true,
-          sameAccount: true,
-          nativeFormatVerified: true,
-          oldWriterFenced: true,
-          liveAclAndRevocationEnforced: true,
+      const goodNative = await executeProviderContinuityDrill(
+        bus,
+        {
+          companyId: company.companyId,
+          actorPrincipalId: company.founderPrincipalId,
+          idempotencyKey: 'drill-good-native',
+          planId: targetPlanId,
+          drillKind: 'PROVIDER_DISCONNECT',
+          failureCause: 'PROVIDER_OUTAGE',
+          requestedFailoverMode: 'NATIVE_RESUME',
+          accountSwitchAttempted: false,
+          retryUnknownAttempted: false,
+          sourceCounters: { stepSeq: 5, attemptSeq: 2, budgetLedgerSeq: 12 },
+          targetCounters: { stepSeq: 6, attemptSeq: 2, budgetLedgerSeq: 12 },
+          sourceLeaseRef: 'lease:src-1',
+          targetLeaseRef: 'lease:dst-2',
+          sourceManifestRef: 'manifest:v1',
+          targetManifestRef: 'manifest:v2b',
+          nativeResumeContext: {
+            sameRuntime: true,
+            sameDeployment: true,
+            sameAccount: true,
+            nativeFormatVerified: true,
+            oldWriterFenced: true,
+            liveAclAndRevocationEnforced: true,
+          },
         },
-      });
+        {
+          primaryModelGateway: new MockModelProvider({ providerId: 'openai-down', faultMode: 'error' }),
+          fallbackModelGateway: fallbackGateway,
+        },
+      );
       expect(goodNative.result.blocked).toBe(false);
       expect(goodNative.result.drill.verdict).toBe('PASS');
       expect(goodNative.result.drill.failoverMode).toBe('NATIVE_RESUME');
@@ -1009,23 +1025,30 @@ describe('M5 Task 5: 5-Tier Degradation, Fair Aging & Provider/MCP/Quota Continu
       expect(goodNative.result.plan.degradationTier).toBe('CORE_ONLY');
 
       // REBUILD across different deployment/account preserves live UNKNOWN actions -> PASS, REBUILD, loadsOpaque === false
-      const rebuildPass = await executeProviderContinuityDrill(bus, {
-        companyId: company.companyId,
-        actorPrincipalId: company.founderPrincipalId,
-        idempotencyKey: 'drill-rebuild-ok',
-        planId: targetPlanId,
-        drillKind: 'PROVIDER_DISCONNECT',
-        failureCause: 'PROVIDER_OUTAGE',
-        requestedFailoverMode: 'REBUILD',
-        accountSwitchAttempted: true,
-        retryUnknownAttempted: false,
-        sourceCounters: { stepSeq: 6, attemptSeq: 2, budgetLedgerSeq: 12 },
-        targetCounters: { stepSeq: 6, attemptSeq: 3, budgetLedgerSeq: 13 },
-        sourceLeaseRef: 'lease:src-2',
-        targetLeaseRef: 'lease:dst-3',
-        sourceManifestRef: 'manifest:v2b',
-        targetManifestRef: 'manifest:v3',
-      });
+      const rebuildPass = await executeProviderContinuityDrill(
+        bus,
+        {
+          companyId: company.companyId,
+          actorPrincipalId: company.founderPrincipalId,
+          idempotencyKey: 'drill-rebuild-ok',
+          planId: targetPlanId,
+          drillKind: 'PROVIDER_DISCONNECT',
+          failureCause: 'PROVIDER_OUTAGE',
+          requestedFailoverMode: 'REBUILD',
+          accountSwitchAttempted: true,
+          retryUnknownAttempted: false,
+          sourceCounters: { stepSeq: 6, attemptSeq: 2, budgetLedgerSeq: 12 },
+          targetCounters: { stepSeq: 6, attemptSeq: 3, budgetLedgerSeq: 13 },
+          sourceLeaseRef: 'lease:src-2',
+          targetLeaseRef: 'lease:dst-3',
+          sourceManifestRef: 'manifest:v2b',
+          targetManifestRef: 'manifest:v3',
+        },
+        {
+          primaryModelGateway: new MockModelProvider({ providerId: 'openai-down', faultMode: 'error' }),
+          fallbackModelGateway: fallbackGateway,
+        },
+      );
       expect(rebuildPass.result.blocked).toBe(false);
       expect(rebuildPass.result.drill.verdict).toBe('PASS');
       expect(rebuildPass.result.switchDecision.effectiveFailoverMode).toBe('REBUILD');
@@ -1067,61 +1090,72 @@ describe('M5 Task 5: 5-Tier Degradation, Fair Aging & Provider/MCP/Quota Continu
         agingThresholdSeconds: 60,
       });
 
-      const mcpBadReplay = await executeProviderContinuityDrill(bus, {
-        companyId: company.companyId,
-        actorPrincipalId: company.founderPrincipalId,
-        idempotencyKey: 'drill-mcp-bad',
-        planId: mcpPlan.result.planId,
-        drillKind: 'MCP_DISCONNECT',
-        failureCause: 'TOOL_FAILURE',
-        requestedFailoverMode: 'REBUILD',
-        accountSwitchAttempted: false,
-        sourceCounters: { stepSeq: 1, attemptSeq: 1, budgetLedgerSeq: 1 },
-        targetCounters: { stepSeq: 1, attemptSeq: 1, budgetLedgerSeq: 1 },
-        sourceLeaseRef: 'lease:mcp-1',
-        targetLeaseRef: 'lease:mcp-2',
-        sourceManifestRef: 'manifest:m1',
-        targetManifestRef: 'manifest:m2',
-        mcpContext: {
-          sourceGeneration: 3,
-          targetGeneration: 3, // not incremented!
-          reauthenticated: false,
-          schemaRediscovered: true,
-          schemaDigestChanged: true,
-          schemaApprovedIfChanged: false,
-          replayedIrreversibleAction: true,
+      const mcpBadReplay = await executeProviderContinuityDrill(
+        bus,
+        {
+          companyId: company.companyId,
+          actorPrincipalId: company.founderPrincipalId,
+          idempotencyKey: 'drill-mcp-bad',
+          planId: mcpPlan.result.planId,
+          drillKind: 'MCP_DISCONNECT',
+          failureCause: 'TOOL_FAILURE',
+          requestedFailoverMode: 'REBUILD',
+          accountSwitchAttempted: false,
+          sourceCounters: { stepSeq: 1, attemptSeq: 1, budgetLedgerSeq: 1 },
+          targetCounters: { stepSeq: 1, attemptSeq: 1, budgetLedgerSeq: 1 },
+          sourceLeaseRef: 'lease:mcp-1',
+          targetLeaseRef: 'lease:mcp-2',
+          sourceManifestRef: 'manifest:m1',
+          targetManifestRef: 'manifest:m2',
+          mcpContext: {
+            sourceGeneration: 3,
+            targetGeneration: 3, // not incremented!
+            reauthenticated: false,
+            schemaRediscovered: true,
+            schemaDigestChanged: true,
+            schemaApprovedIfChanged: false,
+            replayedIrreversibleAction: true,
+          },
         },
-      });
+        { mcpGateway },
+      );
       expect(mcpBadReplay.result.blocked).toBe(true);
       expect(mcpBadReplay.result.code).toBe('FORBIDDEN');
       expect(mcpBadReplay.result.drill.verdict).toBe('FAIL');
       expect(mcpBadReplay.result.drill.duplicateSendsPrevented).toBe(false);
 
-      const mcpPass = await executeProviderContinuityDrill(bus, {
-        companyId: company.companyId,
-        actorPrincipalId: company.founderPrincipalId,
-        idempotencyKey: 'drill-mcp-ok',
-        planId: mcpPlan.result.planId,
-        drillKind: 'MCP_DISCONNECT',
-        failureCause: 'TOOL_FAILURE',
-        requestedFailoverMode: 'REBUILD',
-        accountSwitchAttempted: false,
-        sourceCounters: { stepSeq: 1, attemptSeq: 1, budgetLedgerSeq: 1 },
-        targetCounters: { stepSeq: 2, attemptSeq: 2, budgetLedgerSeq: 1 },
-        sourceLeaseRef: 'lease:mcp-1',
-        targetLeaseRef: 'lease:mcp-3',
-        sourceManifestRef: 'manifest:m1',
-        targetManifestRef: 'manifest:m3',
-        mcpContext: {
-          sourceGeneration: 3,
-          targetGeneration: 4,
-          reauthenticated: true,
-          schemaRediscovered: true,
-          schemaDigestChanged: true,
-          schemaApprovedIfChanged: true,
-          replayedIrreversibleAction: false,
+      const mcpPass = await executeProviderContinuityDrill(
+        bus,
+        {
+          companyId: company.companyId,
+          actorPrincipalId: company.founderPrincipalId,
+          idempotencyKey: 'drill-mcp-ok',
+          planId: mcpPlan.result.planId,
+          drillKind: 'MCP_DISCONNECT',
+          failureCause: 'TOOL_FAILURE',
+          requestedFailoverMode: 'REBUILD',
+          accountSwitchAttempted: false,
+          sourceCounters: { stepSeq: 1, attemptSeq: 1, budgetLedgerSeq: 1 },
+          targetCounters: { stepSeq: 2, attemptSeq: 2, budgetLedgerSeq: 1 },
+          sourceLeaseRef: 'lease:mcp-1',
+          targetLeaseRef: 'lease:mcp-3',
+          sourceManifestRef: 'manifest:m1',
+          targetManifestRef: 'manifest:m3',
+          unknownAttemptId: committed.result.dispatchAttemptId,
+          previousMcpGeneration: 3,
+          currentMcpGeneration: 4,
+          mcpContext: {
+            sourceGeneration: 3,
+            targetGeneration: 4,
+            reauthenticated: true,
+            schemaRediscovered: true,
+            schemaDigestChanged: true,
+            schemaApprovedIfChanged: true,
+            replayedIrreversibleAction: false,
+          },
         },
-      });
+        { mcpGateway },
+      );
       expect(mcpPass.result.blocked).toBe(false);
       expect(mcpPass.result.drill.verdict).toBe('PASS');
       expect(mcpPass.result.plan.degradationTier).toBe('CORE_ONLY');
@@ -1303,15 +1337,18 @@ describe('M5 Task 5: 5-Tier Degradation, Fair Aging & Provider/MCP/Quota Continu
       expect(quotaDrill.result.fairAging!.preservedEmergencyReserve).toBe(1);
 
       // Occupy remaining 4 slots -> liveOccupiedSlots = 5 === maxRequests -> overLimitFreeze === true, 0 admitted, holds preserved!
+      // Plan is now CAPACITY_LIMITED (emergencyReserveSlots=2), so slots 4 & 5 require emergency priority (>= 80).
       for (const idx of [2, 3, 4, 5]) {
-        await requestGatewaySlot(bus, {
+        const slotRes = await requestGatewaySlot(bus, {
           companyId: company.companyId,
           actorPrincipalId: worker.result.principalId,
           idempotencyKey: `qd-slot-${idx}`,
           providerAccountId: acct1.result.providerAccountId,
           requestKind: 'llm',
           requestKey: `qd:${idx}`,
+          priority: idx >= 4 ? 90 : 0,
         });
+        expect(slotRes.result.state).toBe('RESERVED');
       }
 
       const freezeDrill = await executeProviderContinuityDrill(bus, {
@@ -1425,6 +1462,7 @@ describe('M5 Task 5: 5-Tier Degradation, Fair Aging & Provider/MCP/Quota Continu
         requestedFailoverMode: 'REBUILD',
         accountSwitchAttempted: false,
         workerPrincipalId: worker.result.principalId,
+        drainWorker: true,
         sourceCounters: { stepSeq: 4, attemptSeq: 1, budgetLedgerSeq: 2 },
         targetCounters: { stepSeq: 4, attemptSeq: 2, budgetLedgerSeq: 2 },
         sourceLeaseRef: drainClaim.result.leaseId,
@@ -1437,6 +1475,7 @@ describe('M5 Task 5: 5-Tier Degradation, Fair Aging & Provider/MCP/Quota Continu
       expect(drainedOk.result.workerDrain!.drainedLeaseCount).toBeGreaterThanOrEqual(1);
       expect(drainedOk.result.workerDrain!.activeInFlightCount).toBe(0);
       expect(drainedOk.result.workerDrain!.cleanDrain).toBe(true);
+      expect(drainedOk.result.workerDrain!.newClaimsBlocked).toBe(true);
       expect(drainedOk.result.drill.reconciledBillingMicroUsd).toBe(3_000_000_000n);
 
       // 3. Idempotent replay preserves exact BigInt reconciledBillingMicroUsd
@@ -1450,6 +1489,7 @@ describe('M5 Task 5: 5-Tier Degradation, Fair Aging & Provider/MCP/Quota Continu
         requestedFailoverMode: 'REBUILD',
         accountSwitchAttempted: false,
         workerPrincipalId: worker.result.principalId,
+        drainWorker: true,
         sourceCounters: { stepSeq: 4, attemptSeq: 1, budgetLedgerSeq: 2 },
         targetCounters: { stepSeq: 4, attemptSeq: 2, budgetLedgerSeq: 2 },
         sourceLeaseRef: drainClaim.result.leaseId,
@@ -1460,6 +1500,15 @@ describe('M5 Task 5: 5-Tier Degradation, Fair Aging & Provider/MCP/Quota Continu
       expect(drainReplay.replayed).toBe(true);
       expect(typeof drainReplay.result.drill.reconciledBillingMicroUsd).toBe('bigint');
       expect(drainReplay.result.drill.reconciledBillingMicroUsd).toBe(3_000_000_000n);
+
+      const unblockedWorker = await unblockDrainedWorkerClaims(bus, {
+        companyId: company.companyId,
+        actorPrincipalId: company.founderPrincipalId,
+        idempotencyKey: 'drill-drain-unblock',
+        workerPrincipalId: worker.result.principalId,
+      });
+      expect(unblockedWorker.result.claimsBlocked).toBe(false);
+      expect(unblockedWorker.result.agentLifecycle).toBe('ACTIVE');
 
       // 4. StopCompany -> LEDGER_OR_AUTHZ_FAILURE drill works via ReconcileFact fallback (human|service ONLY), forces SAFE_STOP, logs degradation_state_log; agents still barred!
       await stopCompany(bus, {
@@ -2089,6 +2138,7 @@ describe('M5 Task 5: 5-Tier Degradation, Fair Aging & Provider/MCP/Quota Continu
         failureCause: 'PROVIDER_OUTAGE',
         requestedFailoverMode: 'REBUILD',
         accountSwitchAttempted: false,
+        drainWorker: true,
         sourceCounters: { stepSeq: 2, attemptSeq: 1, budgetLedgerSeq: 1 },
         targetCounters: { stepSeq: 2, attemptSeq: 2, budgetLedgerSeq: 1 },
         sourceLeaseRef: 'lease:r3-b',
@@ -2099,6 +2149,7 @@ describe('M5 Task 5: 5-Tier Degradation, Fair Aging & Provider/MCP/Quota Continu
       expect(cwDrained.result.blocked).toBe(false);
       expect(cwDrained.result.drill.verdict).toBe('PASS');
       expect(cwDrained.result.workerDrain!.cleanDrain).toBe(true);
+      expect(cwDrained.result.workerDrain!.newClaimsBlocked).toBe(true);
       expect(cwDrained.result.workerDrain!.activeInFlightCount).toBe(0);
 
       // 4. Multi-account provider_name sharing & other continuity plan provider_key must NOT leak into company_unscoped!
@@ -2321,13 +2372,29 @@ describe('M5 Task 5: 5-Tier Degradation, Fair Aging & Provider/MCP/Quota Continu
       expect(stoppedFirst.operation).toBe('ReconcileFact');
       expect(stoppedFirst.result.drill.reconciledBillingMicroUsd).toBe(3_333_000_000n);
 
+      const stopAfterDrillRes = await pool.query<{ readonly stop_epoch: string | number }>(
+        'SELECT stop_epoch FROM opc.company_guard WHERE company_id = $1',
+        [company4.companyId],
+      );
       await rearmCompany(bus, {
         companyId: company4.companyId,
         actorPrincipalId: company4.founderPrincipalId,
         idempotencyKey: 'rev4-rearm',
-        expectedStopEpoch: stop4.result.stopEpoch,
+        expectedStopEpoch: Number(stopAfterDrillRes.rows[0]!.stop_epoch),
         approvalRef: 'appr:rev4',
       });
+      // Transition continuity plan out of SAFE_STOP back to FULL so PublishCapability is permitted again.
+      const recoveredPlan4 = await transitionDegradationTier(bus, {
+        companyId: company4.companyId,
+        actorPrincipalId: company4.founderPrincipalId,
+        idempotencyKey: 'rev4-recover-full',
+        planId: plan4Primary.result.planId,
+        expectedVersion: stoppedFirst.result.plan.version,
+        nextTier: 'FULL',
+        triggerReason: 'Recovered from SAFE_STOP before PublishCapability replay check',
+      });
+      expect(recoveredPlan4.operation).toBe('ReconcileFact');
+      expect(recoveredPlan4.result.plan.degradationTier).toBe('FULL');
 
       const replayAfterRearm = await executeProviderContinuityDrill(bus, {
         companyId: company4.companyId,

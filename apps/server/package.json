@@ -22,6 +22,7 @@
     "@opc/kernel": "workspace:*",
     "@opc/operations": "workspace:*",
     "@opc/org": "workspace:*",
+    "@opc/runtime": "workspace:*",
     "@opc/shared": "workspace:*",
     "fastify": "^5.2.0",
     "pg": "^8.15.6",

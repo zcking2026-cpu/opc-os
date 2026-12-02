@@ -55,6 +55,7 @@ import {
   releaseReservationInTx,
   type ReservationStatus,
 } from './budget.js';
+import { assertCanaryWorkerEpochActiveInTx } from './tasks.js';
 
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
 const DEFAULT_APPROVAL_TTL_MS = 24 * 60 * 60 * 1000;
@@ -845,6 +846,42 @@ async function lockAndVerifyLeaseInOrder(
     stopEpoch: leaseStopEpoch,
     recoveryEpoch: leaseRecoveryEpoch,
   };
+}
+
+async function assertRunsCanaryWorkerEpochActiveInTx(
+  client: PoolClient,
+  targetCompanyId: CompanyId,
+  runIds: readonly (string | null | undefined)[],
+): Promise<void> {
+  const uniqueRunIds = [...new Set(runIds.filter((id): id is string => typeof id === 'string' && id.length > 0))];
+  for (const targetRunId of uniqueRunIds) {
+    const runCanaryRow = (
+      await client.query<{
+        readonly canary_rollout_id: string | null;
+        readonly canary_worker_epoch: string | number | null;
+      }>(
+        `SELECT canary_rollout_id, canary_worker_epoch
+         FROM opc.run
+         WHERE company_id = $1 AND id = $2`,
+        [targetCompanyId, targetRunId],
+      )
+    ).rows[0];
+    if (runCanaryRow !== undefined && runCanaryRow.canary_rollout_id !== null) {
+      if (runCanaryRow.canary_worker_epoch === null) {
+        throw new OpcError(
+          'FENCING_EPOCH_STALE',
+          'Canary run is missing canary_worker_epoch fencing metadata',
+          { runId: targetRunId, rolloutId: runCanaryRow.canary_rollout_id },
+        );
+      }
+      await assertCanaryWorkerEpochActiveInTx(
+        client,
+        targetCompanyId,
+        runCanaryRow.canary_rollout_id,
+        parseSafeIntColumn(runCanaryRow.canary_worker_epoch, 'run.canary_worker_epoch'),
+      );
+    }
+  }
 }
 
 async function lockEnvelopeBeforeTaskIfNeeded(
@@ -2008,6 +2045,12 @@ export async function commitAction(
         });
       }
 
+      // Effect-boundary canary worker epoch fence (B4 F-007): reject fenced/rolled-back canary runs before committing external actions.
+      await assertRunsCanaryWorkerEpochActiveInTx(tx.client, tx.companyId, [
+        leaseInfo.runId,
+        intentRow.run_id,
+      ]);
+
       if (!intentRow.requires_approval && intentRow.status === 'PREPARED') {
         assertActionTransition('PREPARED', 'AUTHORIZED');
         assertActionTransition('AUTHORIZED', 'DISPATCH_INTENT');
@@ -2319,6 +2362,13 @@ export async function markAttemptHandoff(
           'Dispatch attempt stop_epoch does not match current company_guard stop_epoch',
         );
       }
+
+      // Effect-boundary canary worker epoch fence (B4 F-007): block outbound handoff if canary worker epoch was fenced.
+      await assertRunsCanaryWorkerEpochActiveInTx(tx.client, tx.companyId, [
+        leaseInfo.runId,
+        attemptRow.run_id,
+        intentRow.run_id,
+      ]);
 
       if (attemptRow.status !== 'AUTHORIZED') {
         throw new OpcError(

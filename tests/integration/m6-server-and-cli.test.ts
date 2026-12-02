@@ -1,9 +1,10 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { runCli } from '../../apps/cli/src/cli.js';
 import { createOpcServer } from '../../apps/server/src/app.js';
@@ -12,7 +13,9 @@ import {
   assignExperimentSamples,
   completeExperiment,
   createDistillationJob,
+  createDockerComputeTerminationVerifier,
   createExperiment,
+  executeExperimentAssignment,
   proposeMemory,
   promoteMemory,
   recordCapabilityEvaluation,
@@ -28,15 +31,28 @@ import {
   updateComputePoolObservation,
   verifyMemory,
 } from '../../packages/evolution/src/index.js';
-import { DeterministicEmbeddingProvider } from '../../packages/gateway/src/index.js';
+import {
+  DeterministicEmbeddingProvider,
+  DockerSandboxRunner,
+  LocalArtifactStore,
+} from '../../packages/gateway/src/index.js';
 import {
   CommandBus,
   bootstrapCompany,
+  claimStep,
   createPrincipal,
   createTask,
+  openEnvelope,
+  registerProviderAccount,
+  settleUsage,
+  submitStepOutcome,
+  transitionTask,
+  verifyStep,
   withIsolatedTestDb,
 } from '../../packages/kernel/src/index.js';
 import { microUsd, type CompanyId, type ExperimentId, type PrincipalId } from '../../packages/shared/src/index.js';
+
+const execFileAsync = promisify(execFile);
 
 const REPO_MIGRATIONS_DIR = resolve(process.cwd(), 'migrations');
 const CONSOLE_DIR = resolve(process.cwd(), 'apps/console');
@@ -131,6 +147,28 @@ async function seedCompletedHoldoutExperiment(
 
   const baseAssigns = assigned.result.assignments.filter((a) => a.variantId === baseVar.result.variantId);
   for (let i = 0; i < baseAssigns.length; i += 1) {
+    const exec = await executeExperimentAssignment(
+      bus,
+      {
+        armRunner: {
+          executeArm: async () => ({
+            outputBytes: `${params.keyPrefix}-base-${i}`,
+            directInferenceMicroUsd: microUsd(4_000n),
+            durationMs: 180,
+          }),
+        },
+        outputEvaluator: {
+          evaluateOutput: () => (i === 0 ? 'FAIL' : 'PASS'),
+        },
+      },
+      {
+        companyId: params.companyId,
+        actorPrincipalId: params.runnerId,
+        idempotencyKey: `${params.keyPrefix}-base-exec-${i}`,
+        experimentId: exp.result.experimentId,
+        assignmentId: baseAssigns[i]!.assignmentId,
+      },
+    );
     await recordExperimentOutcome(bus, {
       companyId: params.companyId,
       actorPrincipalId: params.runnerId,
@@ -138,6 +176,7 @@ async function seedCompletedHoldoutExperiment(
       experimentId: exp.result.experimentId,
       variantId: baseVar.result.variantId,
       assignmentId: baseAssigns[i]!.assignmentId,
+      executionId: exec.result.executionId,
       namespaceKey: `ns:${params.keyPrefix}:base`,
       verdict: i === 0 ? 'FAIL' : 'PASS',
       directInferenceMicroUsd: microUsd(4_000n),
@@ -149,6 +188,29 @@ async function seedCompletedHoldoutExperiment(
     const entry = variantEntries[vIdx]!;
     const vAssigns = assigned.result.assignments.filter((a) => a.variantId === entry.variantId);
     for (let i = 0; i < vAssigns.length; i += 1) {
+      const exec = await executeExperimentAssignment(
+        bus,
+        {
+          armRunner: {
+            executeArm: async () => ({
+              outputBytes: `${params.keyPrefix}-var-${vIdx}-${i}`,
+              directInferenceMicroUsd: microUsd(2_000n),
+              durationMs: 90,
+            }),
+          },
+          outputEvaluator: {
+            evaluateOutput: ({ outputBytes }) =>
+              String(outputBytes) === `${params.keyPrefix}-var-${vIdx}-${i}` ? 'PASS' : 'FAIL',
+          },
+        },
+        {
+          companyId: params.companyId,
+          actorPrincipalId: params.runnerId,
+          idempotencyKey: `${params.keyPrefix}-var-${vIdx}-exec-${i}`,
+          experimentId: exp.result.experimentId,
+          assignmentId: vAssigns[i]!.assignmentId,
+        },
+      );
       await recordExperimentOutcome(bus, {
         companyId: params.companyId,
         actorPrincipalId: params.runnerId,
@@ -156,6 +218,7 @@ async function seedCompletedHoldoutExperiment(
         experimentId: exp.result.experimentId,
         variantId: entry.variantId,
         assignmentId: vAssigns[i]!.assignmentId,
+        executionId: exec.result.executionId,
         namespaceKey: entry.ns,
         verdict: 'PASS',
         directInferenceMicroUsd: microUsd(2_000n),
@@ -443,7 +506,7 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
         const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
         const fakeUuid = randomUUID();
 
-        // 1. All 30 M6 endpoints require Bearer auth -> 401 UNAUTHORIZED
+        // 1. All 35 M6 endpoints require Bearer auth -> 401 UNAUTHORIZED
         const unauthCases: Array<{
           method: 'GET' | 'POST';
           path: string;
@@ -451,6 +514,8 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
         }> = [
           { method: 'POST', path: '/api/optimize/weight-policies', body: {} },
           { method: 'GET', path: '/api/optimize/weight-policies' },
+          { method: 'POST', path: '/api/optimize/feedback-observations', body: {} },
+          { method: 'GET', path: '/api/optimize/feedback-observations' },
           { method: 'POST', path: `/api/optimize/weight-policies/${fakeUuid}/calibrate`, body: {} },
           { method: 'POST', path: `/api/optimize/weight-policies/${fakeUuid}/freeze-rollback`, body: {} },
           { method: 'GET', path: '/api/optimize/calibration-snapshots' },
@@ -459,6 +524,7 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
           { method: 'POST', path: `/api/optimize/strategies/${fakeUuid}/promote`, body: {} },
           { method: 'POST', path: '/api/optimize/strategies/select', body: {} },
           { method: 'POST', path: '/api/optimize/speculative-runs', body: {} },
+          { method: 'POST', path: '/api/optimize/speculative-runs/execute', body: {} },
           { method: 'GET', path: '/api/optimize/speculative-runs' },
           { method: 'POST', path: '/api/compute/pools', body: {} },
           { method: 'GET', path: '/api/compute/pools' },
@@ -470,6 +536,8 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
           { method: 'POST', path: `/api/compute/leases/${fakeUuid}/mark-unknown`, body: {} },
           { method: 'POST', path: `/api/compute/leases/${fakeUuid}/release`, body: {} },
           { method: 'GET', path: '/api/compute/leases' },
+          { method: 'POST', path: `/api/compute/leases/${fakeUuid}/termination-evidence`, body: {} },
+          { method: 'GET', path: '/api/compute/termination-evidence' },
           { method: 'POST', path: '/api/distill/datasets', body: {} },
           { method: 'GET', path: '/api/distill/datasets' },
           { method: 'POST', path: '/api/distill/jobs', body: {} },
@@ -480,7 +548,7 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
           { method: 'GET', path: '/api/distill/checkpoints' },
           { method: 'POST', path: '/api/distill/revoke-source', body: {} },
         ];
-        expect(unauthCases).toHaveLength(30);
+        expect(unauthCases).toHaveLength(35);
 
         for (const c of unauthCases) {
           const res = await httpJson(baseUrl + c.path, {
@@ -496,13 +564,14 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
 
         // 2. Malformed UUID params -> 400 VALIDATION_ERROR
         for (const [path, body] of [
-          ['/api/optimize/weight-policies/bad-uuid/calibrate', { profileKey: 'fast', domain: 'd', providerVersionTag: 'v1', sampleSize: 1, observedPasses: 1, unknownCount: 0, proposedWeightBps: 5000, candidateNetGainBps: 0, versionDriftDetected: false, idempotencyKey: 'k1' }],
+          ['/api/optimize/weight-policies/bad-uuid/calibrate', { profileKey: 'fast', domain: 'd', providerAccountId: fakeUuid, providerVersionTag: 'v1', sampleSize: 1, observedPasses: 1, unknownCount: 0, proposedWeightBps: 5000, candidateNetGainBps: 0, versionDriftDetected: false, idempotencyKey: 'k1' }],
           ['/api/optimize/weight-policies/bad-uuid/freeze-rollback', { expectedVersion: 1, operation: 'FREEZE', reason: 'r', idempotencyKey: 'k2' }],
           ['/api/optimize/strategies/bad-uuid/promote', { expectedVersion: 1, nextStatus: 'FROZEN', idempotencyKey: 'k3' }],
           ['/api/compute/pools/bad-uuid/observation', { expectedVersion: 1, observedVramMb: 1000, observedSlots: 1, observedTempCelsius: 50, capacityEvidenceRef: 'ev', idempotencyKey: 'k4' }],
           ['/api/compute/nodes/bad-uuid/heartbeat', { bootNonce: 'b', activeSessionRef: 's', idempotencyKey: 'k5' }],
           ['/api/compute/leases/bad-uuid/mark-unknown', { reason: 'r', idempotencyKey: 'k6' }],
           ['/api/compute/leases/bad-uuid/release', { releaseEvidenceRef: 'ev', idempotencyKey: 'k7' }],
+          ['/api/compute/leases/bad-uuid/termination-evidence', { idempotencyKey: 'k7b' }],
           ['/api/distill/jobs/bad-uuid/checkpoints', { artifactDigest: sha256Hex('a'), actualCostMicroUsd: '100', idempotencyKey: 'k8' }],
           ['/api/distill/checkpoints/bad-uuid/evaluate', { holdoutEvalId: fakeUuid, holdoutNonInferior: true, holdoutSampleSize: 10, holdoutUnknownCount: 0, minHoldoutSamples: 5, netEconomicGainMicroUsd: '100', idempotencyKey: 'k9' }],
           ['/api/distill/checkpoints/bad-uuid/approve-register', { capabilitySlug: 'm1', capabilityTitle: 'M1', versionLabel: 'v1', artifactRef: 'art://1', reason: 'ok', idempotencyKey: 'k10' }],
@@ -539,12 +608,14 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
           '/api/optimize/weight-policies?limit=0',
           '/api/optimize/weight-policies?limit=501',
           '/api/optimize/weight-policies?frozen=maybe',
+          '/api/optimize/feedback-observations?policyId=bad-uuid',
           '/api/optimize/calibration-snapshots?policyId=bad-uuid',
           '/api/optimize/strategies?limit=1e2',
           '/api/optimize/speculative-runs?taskId=bad',
           '/api/compute/pools?limit=501',
           '/api/compute/nodes?poolId=bad',
           '/api/compute/leases?holderPrincipalId=bad',
+          '/api/compute/termination-evidence?leaseId=bad-uuid',
           '/api/distill/datasets?limit=0',
           '/api/distill/jobs?datasetId=bad',
           '/api/distill/checkpoints?jobId=bad',
@@ -662,6 +733,7 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
             body: {
               profileKey: 'fast',
               domain: 'coding',
+              providerAccountId: fakeUuid,
               providerVersionTag: 'v1',
               sampleSize: 20,
               observedPasses: 19,
@@ -671,6 +743,21 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
               versionDriftDetected: false,
               idempotencyKey: 'ag-cal',
             },
+          },
+          {
+            path: '/api/optimize/feedback-observations',
+            body: {
+              policyId: policyA.result.policyId,
+              profileKey: 'fast',
+              domain: 'coding',
+              providerAccountId: fakeUuid,
+              stepResultId: fakeUuid,
+              idempotencyKey: 'ag-obs-fb',
+            },
+          },
+          {
+            path: `/api/compute/leases/${fakeUuid}/termination-evidence`,
+            body: { idempotencyKey: 'ag-term-ev' },
           },
           {
             path: `/api/optimize/weight-policies/${policyA.result.policyId}/freeze-rollback`,
@@ -794,6 +881,7 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
             {
               profileKey: 'fast',
               domain: 'coding',
+              providerAccountId: fakeUuid,
               providerVersionTag: 'v1',
               sampleSize: 20,
               observedPasses: 20,
@@ -803,6 +891,23 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
               versionDriftDetected: false,
               idempotencyKey: 'x-cal',
             },
+          ],
+          [
+            'POST',
+            '/api/optimize/feedback-observations',
+            {
+              policyId: policyB.result.policyId,
+              profileKey: 'fast',
+              domain: 'coding',
+              providerAccountId: fakeUuid,
+              stepResultId: fakeUuid,
+              idempotencyKey: 'x-fb-obs',
+            },
+          ],
+          [
+            'POST',
+            `/api/compute/leases/${leaseB.result.lease.leaseId}/termination-evidence`,
+            { idempotencyKey: 'x-term-ev' },
           ],
           [
             'POST',
@@ -880,12 +985,17 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
   });
 
   it('exercises M6 HTTP routes (BigInt > 2^53 & idempotent replay), opc optimize/compute/distill CLI in HTTP + Direct-DB modes, and Console v1.2 build', async () => {
+    const tempArtDir = await mkdtemp(join(tmpdir(), 'opc-m6-srv-art-'));
+    const containerPrefix = `opc-m6-srv-${randomUUID().slice(0, 8)}-`;
+    try {
     await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
       const bus = new CommandBus(pool);
       const embedder = new DeterministicEmbeddingProvider();
+      const sandboxRunner = new DockerSandboxRunner({ containerNamePrefix: containerPrefix });
+      const artifactStore = new LocalArtifactStore(tempArtDir);
       const seeded = await bootstrapCompany(pool, {
         companyName: 'M6 Control Plane Corp',
-        capMicroUsd: microUsd(50_000_000_000n),
+        capMicroUsd: microUsd(100_000_000_000_000_000n),
         quotaPolicy: { maxAgents: 10, maxRequests: 10, maxQueued: 20, maxWaitMs: 60_000 },
         idempotencyKey: 'm6-cp-boot',
       });
@@ -896,7 +1006,7 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
         orgId: seeded.rootOrgId,
         kind: 'human',
         name: 'M6 Independent Evaluator',
-        permissions: ['capability.publish', 'step.verify', 'org.request.route', 'view.query'],
+        permissions: ['capability.publish', 'step.verify', 'org.request.route', 'usage.settle', 'view.query'],
         issueApiToken: true,
       });
       const hostSvc = await createPrincipal(bus, {
@@ -906,7 +1016,7 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
         orgId: seeded.rootOrgId,
         kind: 'service',
         name: 'M6 Host Compute Daemon',
-        permissions: ['capability.publish', 'org.request.route', 'step.verify', 'view.query'],
+        permissions: ['capability.publish', 'org.request.route', 'step.verify', 'usage.settle', 'view.query'],
         issueApiToken: true,
       });
       const ownerAgent = await createPrincipal(bus, {
@@ -917,7 +1027,13 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
         kind: 'agent',
         name: 'M6 Worker Agent',
         agentLifecycle: 'ACTIVE',
-        permissions: ['org.request.route', 'task.create', 'view.query'],
+        permissions: [
+          'org.request.route',
+          'task.create',
+          'step.claim',
+          'step.result.submit',
+          'view.query',
+        ],
         issueApiToken: true,
       });
 
@@ -928,10 +1044,51 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
         title: 'M6 Speculative Task',
         steps: [{ stepKey: 's1', title: 'Step 1' }],
       });
+      await transitionTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'm6-cp-task-ready',
+        taskId: createdTask.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: createdTask.result.version,
+      });
       const tId = createdTask.result.taskId;
       const sId = createdTask.result.steps[0]!.stepId;
 
-      const app = createOpcServer({ pool, bus, consoleDistDir: tempConsoleDistDir });
+      const specEnvelope = await openEnvelope(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'm6-cp-spec-env',
+        accountId: seeded.budgetAccountId,
+        ownerPrincipalId: ownerAgent.result.principalId,
+        label: 'M6 Server Speculative Envelope',
+        capMicroUsd: microUsd(20_000_000_000_000_000n),
+      });
+
+      const providerAcct = await registerProviderAccount(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'm6-cp-prov-1',
+        providerName: 'openai-cp',
+        accountFingerprint: `fp-m6-cp-${randomUUID()}`,
+        credentialRef: 'secret://m6-cp/openai',
+        providerVersionTag: 'model-v1',
+      });
+
+      const app = createOpcServer({
+        pool,
+        bus,
+        consoleDistDir: tempConsoleDistDir,
+        sandboxRunner,
+        artifactStore,
+        computeTerminationVerifier: createDockerComputeTerminationVerifier(),
+        speculativeCostMeter: ({ branchRef }) =>
+          branchRef === 'b1' ? microUsd(9007199254740990n) : microUsd(5n),
+        speculativeBranchEvaluator: ({ outputText }) =>
+          outputText === 'ok-b1' ? { passed: true, qualityScoreBps: 9000 } : 'FAIL',
+        speculativeSettlerPrincipalId: hostSvc.result.principalId,
+        speculativeTrustedVerifierPrincipalId: hostSvc.result.principalId,
+      });
       try {
         const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
         const founderToken = seeded.founderToken!;
@@ -949,6 +1106,7 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
               mode: 'AUTO',
               bounds: { minWeightBps: 1000, maxWeightBps: 8000, maxStepDeltaBps: 500 },
               fixedWeights: { fast: 4000, deep: 6000 },
+              baselineCostMicroUsd: '10000',
               explorationCapMicroUsd: '9007199254740993',
               cooldownSeconds: 0,
               minSampleSize: 20,
@@ -973,6 +1131,7 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
               mode: 'AUTO',
               bounds: { minWeightBps: 1000, maxWeightBps: 8000, maxStepDeltaBps: 500 },
               fixedWeights: { fast: 4000, deep: 6000 },
+              baselineCostMicroUsd: '10000',
               explorationCapMicroUsd: '9007199254740993',
               cooldownSeconds: 0,
               minSampleSize: 20,
@@ -987,6 +1146,105 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
         expect(wpReplay.json.replayed).toBe(true);
         expect(wpReplay.json.explorationCapMicroUsd).toBe('9007199254740993');
 
+        // Seed 25 verified step_result observations via settled usage_entry + POST /api/optimize/feedback-observations
+        const obsEnvelope = await openEnvelope(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'm6-cp-obs-env',
+          accountId: seeded.budgetAccountId,
+          ownerPrincipalId: seeded.founderPrincipalId,
+          label: 'M6 CP Observation Budget',
+          capMicroUsd: microUsd(1_000_000n),
+        });
+        const obsTask = await createTask(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'm6-cp-obs-task',
+          title: 'HTTP Calibration Observations',
+          steps: Array.from({ length: 25 }, (_, i) => ({ stepKey: `obs-${i}`, title: `Obs ${i}` })),
+        });
+        await transitionTask(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'm6-cp-obs-ready',
+          taskId: obsTask.result.taskId,
+          targetStatus: 'READY',
+          expectedVersion: obsTask.result.version,
+        });
+        for (let i = 0; i < 25; i += 1) {
+          const step = obsTask.result.steps[i]!;
+          const claimed = await claimStep(bus, {
+            companyId: seeded.companyId,
+            actorPrincipalId: ownerAgent.result.principalId,
+            stepId: step.stepId,
+            idempotencyKey: `m6-cp-obs-claim-${i}`,
+          });
+          const submitted = await submitStepOutcome(bus, {
+            kind: 'submit_result',
+            companyId: seeded.companyId,
+            actorPrincipalId: ownerAgent.result.principalId,
+            taskId: obsTask.result.taskId,
+            stepId: step.stepId,
+            runId: claimed.result.runId,
+            leaseId: claimed.result.leaseId,
+            fencingEpoch: claimed.result.fencingEpoch,
+            idempotencyKey: `m6-cp-obs-sub-${i}`,
+            output: { i },
+          });
+          if (submitted.result.kind !== 'submit_result') {
+            throw new Error('Expected submit_result');
+          }
+          await verifyStep(bus, {
+            companyId: seeded.companyId,
+            actorPrincipalId: evaluator.result.principalId,
+            stepId: step.stepId,
+            verdict: i === 24 ? 'FAIL' : 'PASS',
+            evidenceRef: `ev://cp-obs/${i}`,
+            idempotencyKey: `m6-cp-obs-ver-${i}`,
+          });
+          await settleUsage(bus, {
+            companyId: seeded.companyId,
+            actorPrincipalId: hostSvc.result.principalId,
+            idempotencyKey: `m6-cp-obs-usage-${i}`,
+            envelopeId: obsEnvelope.result.envelopeId,
+            providerAccount: providerAcct.result.providerAccountId,
+            billLine: `cp-obs-bill-${i}`,
+            amountMicroUsd: microUsd(9_750n),
+            taskId: obsTask.result.taskId,
+            stepId: step.stepId,
+            runId: claimed.result.runId,
+            principalId: ownerAgent.result.principalId,
+            metadata: {
+              runId: claimed.result.runId,
+              profileKey: 'fast',
+              domain: 'coding',
+            },
+          });
+          const fbPost = await httpJson<{ observationId: string }>(
+            baseUrl + '/api/optimize/feedback-observations',
+            {
+              method: 'POST',
+              token: founderToken,
+              body: {
+                policyId: wpCreate.json.policyId,
+                profileKey: 'fast',
+                domain: 'coding',
+                providerAccountId: providerAcct.result.providerAccountId,
+                stepResultId: submitted.result.stepResultId,
+                idempotencyKey: `http-fb-obs-${i}`,
+              },
+            },
+          );
+          expect(fbPost.status).toBe(201);
+        }
+
+        const fbList = await httpJson<{ observations: unknown[] }>(
+          baseUrl + `/api/optimize/feedback-observations?policyId=${wpCreate.json.policyId}`,
+          { method: 'GET', token: founderToken },
+        );
+        expect(fbList.status).toBe(200);
+        expect(fbList.json.observations).toHaveLength(25);
+
         const calRes = await httpJson<{
           policy: { version: number; activeWeights: Record<string, number> };
           decision: { action: string };
@@ -996,14 +1254,14 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
           body: {
             profileKey: 'fast',
             domain: 'coding',
+            providerAccountId: providerAcct.result.providerAccountId,
             providerVersionTag: 'model-v1',
-            sampleSize: 100,
-            observedPasses: 96,
+            sampleSize: 25,
+            observedPasses: 24,
             unknownCount: 0,
             proposedWeightBps: 5000,
-            candidateNetGainBps: 250,
+            candidateNetGainBps: 236,
             versionDriftDetected: false,
-            explorationCostMicroUsd: '1000',
             idempotencyKey: 'http-cal-1',
           },
         });
@@ -1157,19 +1415,34 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
         expect(selRes.json.selected.expectedTotalCostMicroUsd).toBe('9007199254740993');
 
         const specRes = await httpJson<{ speculativeRunId: string; totalBranchesCostMicroUsd: string }>(
-          baseUrl + '/api/optimize/speculative-runs',
+          baseUrl + '/api/optimize/speculative-runs/execute',
           {
             method: 'POST',
             token: ownerAgent.result.apiToken!,
             body: {
+              speculationBatchKey: 'http-spec-batch-1',
               taskId: tId,
               stepId: sId,
-              sandboxIsolated: true,
-              externalSideEffectsBlocked: true,
+              envelopeId: specEnvelope.result.envelopeId,
               rootBudgetCapMicroUsd: '9007199254740999',
+              producerPrincipalId: ownerAgent.result.principalId,
               branches: [
-                { branchRef: 'b1', costMicroUsd: '9007199254740990', verifiedPassed: true, qualityScoreBps: 9000, attemptedExternalSideEffect: false },
-                { branchRef: 'b2', costMicroUsd: '5', verifiedPassed: false, qualityScoreBps: 5000, attemptedExternalSideEffect: false },
+                {
+                  branchRef: 'b1',
+                  reservedMicroUsd: '9007199254740990',
+                  scriptSource: "open('/output/out.txt', 'w').write('ok-b1')\n",
+                  outputFilePath: 'out.txt',
+                  timeoutMs: 15_000,
+                  qualityScoreBps: 9000,
+                },
+                {
+                  branchRef: 'b2',
+                  reservedMicroUsd: '5',
+                  scriptSource: 'import sys\nsys.exit(1)\n',
+                  outputFilePath: 'out.txt',
+                  timeoutMs: 15_000,
+                  qualityScoreBps: 5000,
+                },
               ],
               idempotencyKey: 'http-spec-1',
             },
@@ -1252,7 +1525,14 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
         expect(hbRes.status).toBe(200);
         expect(hbRes.json.activeSessionRef).toBe('sess-cp-2');
 
-        const leaseRes = await httpJson<{ lease: { leaseId: string; state: string } }>(
+        const leaseRes = await httpJson<{
+          lease: {
+            leaseId: string;
+            state: string;
+            workloadRef: string | null;
+            boundBootNonce: string | null;
+          };
+        }>(
           baseUrl + '/api/compute/leases/acquire',
           {
             method: 'POST',
@@ -1296,7 +1576,64 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
         expect(cliMarkUnkHttp.exitCode, cliMarkUnkHttp.stderr).toBe(0);
         expect(JSON.parse(cliMarkUnkHttp.stdout)).toMatchObject({ state: 'UNKNOWN_DISCONNECTED' });
 
-        // CLI release in Direct-DB mode
+        // Fence node + record verified termination evidence via HTTP before releasing UNKNOWN_DISCONNECTED lease (`B3 F-006`)
+        const fenceRes = await httpJson(
+          baseUrl + `/api/compute/nodes/${nodeRes.json.nodeId}/heartbeat`,
+          {
+            method: 'POST',
+            token: founderToken,
+            body: {
+              bootNonce: 'cp-boot-nonce-1',
+              activeSessionRef: 'sess-cp-fenced',
+              nextStatus: 'FENCED',
+              idempotencyKey: 'http-node-fence-1',
+            },
+          },
+        );
+        expect(fenceRes.status).toBe(200);
+
+        const termContainerName = `${containerPrefix}term-lease1`;
+        let termEvRes: { readonly status: number; readonly json: { evidenceId: string; verifiedStopped: boolean } };
+        try {
+          await execFileAsync('docker', [
+            'run',
+            '--name',
+            termContainerName,
+            '--network=none',
+            '--label',
+            `opc.compute_lease_id=${leaseId1}`,
+            '--label',
+            `opc.compute_node_id=${nodeRes.json.nodeId}`,
+            '--label',
+            `opc.boot_nonce=${leaseRes.json.lease.boundBootNonce!}`,
+            '--label',
+            `opc.workload_ref=${leaseRes.json.lease.workloadRef!}`,
+            'python:3.11-alpine',
+            'true',
+          ]);
+
+          termEvRes = await httpJson<{ evidenceId: string; verifiedStopped: boolean }>(
+            baseUrl + `/api/compute/leases/${leaseId1}/termination-evidence`,
+            {
+              method: 'POST',
+              token: svcToken,
+              body: { idempotencyKey: 'http-term-ev-1' },
+            },
+          );
+          expect(termEvRes.status).toBe(201);
+          expect(termEvRes.json.verifiedStopped).toBe(true);
+        } finally {
+          await execFileAsync('docker', ['rm', '-f', termContainerName]).catch(() => undefined);
+        }
+
+        const termListRes = await httpJson<{ evidence: Array<{ evidenceId: string }> }>(
+          baseUrl + `/api/compute/termination-evidence?leaseId=${leaseId1}`,
+          { method: 'GET', token: founderToken },
+        );
+        expect(termListRes.status).toBe(200);
+        expect(termListRes.json.evidence.some((e) => e.evidenceId === termEvRes.json.evidenceId)).toBe(true);
+
+        // CLI release in Direct-DB mode using verified termination evidence UUID
         const cliRelDb = await runCli(
           [
             'compute',
@@ -1304,7 +1641,7 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
             'release',
             leaseId1,
             '--evidence-ref',
-            'nvidia-smi://released-verified',
+            termEvRes.json.evidenceId,
             '--duration-ms',
             '3600000',
             '--idempotency-key',
@@ -1593,6 +1930,17 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
       } finally {
         await app.close();
       }
+      const { stdout: leftoverContainers } = await execFileAsync('docker', [
+        'ps',
+        '-a',
+        '-q',
+        '--filter',
+        `name=${containerPrefix}`,
+      ]);
+      expect(leftoverContainers.trim()).toBe('');
     });
+    } finally {
+      await rm(tempArtDir, { recursive: true, force: true });
+    }
   });
 });

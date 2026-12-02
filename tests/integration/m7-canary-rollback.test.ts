@@ -1,7 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { resolve } from 'node:path';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  DEFAULT_BUILTIN_TS_BASELINE_SOURCE,
   acquireComputeLease,
   createSystemChangeProposal,
   executeManualSystemRollback,
@@ -12,30 +15,39 @@ import {
   listReleaseDecisions,
   listRollbackLogs,
   recordCanaryTelemetryAndGuard,
+  recordComputeTerminationEvidence,
+  recordCostMeasurement,
   registerComputePool,
+  registerSystemScopeBaseline,
   releaseComputeLease,
+  runCombinedRegressionAttestation,
   runSelfDiagnosisScan,
   updateComputePoolObservation,
   verifyStagingBuildAttestation,
   type StagingCiVerificationPort,
   type StagingPatchSandboxPort,
 } from '../../packages/evolution/src/index.js';
+import { LocalArtifactStore } from '../../packages/gateway/src/index.js';
 import {
   CommandBus,
   bootstrapCompany,
   claimStep,
   createPrincipal,
   createTask,
+  openEnvelope,
+  settleUsage,
+  submitStepOutcome,
   transitionTask,
   withIsolatedTestDb,
 } from '../../packages/kernel/src/index.js';
+import { registerTechDebtItem } from '../../packages/operations/src/index.js';
 import {
   OpcError,
   microUsd,
   nonNegativeMicroUsd,
   type BuildAttestationId,
-  type CanaryRolloutId,
   type CompanyId,
+  type EnvelopeId,
   type PrincipalId,
   type SystemChangeProposalId,
 } from '../../packages/shared/src/index.js';
@@ -105,25 +117,25 @@ function makeCleanStagingRunner(
 ): StagingPatchSandboxPort {
   const sourceContent = [
     `// Candidate patch for ${scopeRef}`,
-    'export function optimizeContextWindow(input: string): string {',
-    '  return input.trim().replace(/\\s+/g, " ");',
+    'export function normalizeWhitespace(text: string): string {',
+    '  return text.trim().replace(/\\s+/g, " ");',
     '}',
     '',
   ].join('\n');
+  const baseLines = DEFAULT_BUILTIN_TS_BASELINE_SOURCE.trimEnd().split('\n');
+  const candLines = sourceContent.trimEnd().split('\n');
   const unifiedDiff = [
     `diff --git a/${scopeRef} b/${scopeRef}`,
-    'new file mode 100644',
-    '--- /dev/null',
+    `--- a/${scopeRef}`,
     `+++ b/${scopeRef}`,
-    '@@ -0,0 +1,4 @@',
-    ...sourceContent
-      .trimEnd()
-      .split('\n')
-      .map((line) => `+${line}`),
+    `@@ -1,${baseLines.length} +1,${candLines.length} @@`,
+    ...baseLines.map((line) => `-${line}`),
+    ...candLines.map((line) => `+${line}`),
     '',
   ].join('\n');
 
   return {
+    resolveBaselineSource: async () => DEFAULT_BUILTIN_TS_BASELINE_SOURCE,
     runStagingBuild: async (req) => ({
       status: 'completed',
       clientRequestKey: req.clientRequestKey,
@@ -141,6 +153,7 @@ function makeCleanStagingRunner(
 
 function makeCleanCiVerifier(ciCostMicroUsd: bigint): StagingCiVerificationPort {
   return {
+    resolveBaselineSource: async () => DEFAULT_BUILTIN_TS_BASELINE_SOURCE,
     verifyCandidateInSandbox: async (req) => ({
       sampleSize: 10,
       observedPasses: 10,
@@ -155,13 +168,219 @@ function makeCleanCiVerifier(ciCostMicroUsd: bigint): StagingCiVerificationPort 
   };
 }
 
-async function seedExperimentProposalAndAttestation(
+async function seedCohortMeasuredUsage(
   bus: CommandBus,
   params: {
     readonly companyId: CompanyId;
+    readonly actorPrincipalId: PrincipalId;
+    readonly envelopeId: EnvelopeId;
+    readonly scopeRef: string;
+    readonly targetHash: string;
+    readonly canaryProposalId?: SystemChangeProposalId;
+    readonly totalAmountMicroUsd: bigint;
+    readonly runCount: number;
+    readonly keyPrefix: string;
+    readonly modelName: string;
+    readonly workloadUnitKey?: string;
+  },
+): Promise<readonly string[]> {
+  const svcWorker = await createPrincipal(bus, {
+    companyId: params.companyId,
+    actorPrincipalId: params.actorPrincipalId,
+    idempotencyKey: `${params.keyPrefix}-svc-worker`,
+    kind: 'service',
+    name: `Cohort Worker ${params.keyPrefix}`,
+    permissions: ['task.create', 'task.transition', 'step.claim', 'step.result.submit', 'usage.settle'],
+  });
+  const workerId = svcWorker.result.principalId;
+  const task = await createTask(bus, {
+    companyId: params.companyId,
+    actorPrincipalId: params.actorPrincipalId,
+    idempotencyKey: `${params.keyPrefix}-task`,
+    title: `Cohort ${params.keyPrefix}`,
+    businessScope: params.scopeRef,
+    envelopeId: params.envelopeId,
+    ...(params.workloadUnitKey !== undefined
+      ? { metadata: { workloadUnitKey: params.workloadUnitKey } }
+      : {}),
+    steps: Array.from({ length: params.runCount }, (_, i) => ({
+      stepKey: `s-${i}`,
+      title: `Cohort step ${i}`,
+      capabilityRef: params.scopeRef,
+      assignedPrincipalId: workerId,
+    })),
+  });
+  await transitionTask(bus, {
+    companyId: params.companyId,
+    actorPrincipalId: params.actorPrincipalId,
+    idempotencyKey: `${params.keyPrefix}-ready`,
+    taskId: task.result.taskId,
+    targetStatus: 'READY',
+    expectedVersion: 1,
+  });
+
+  const perRun = params.totalAmountMicroUsd / BigInt(params.runCount);
+  const remainder = params.totalAmountMicroUsd % BigInt(params.runCount);
+  const usageIds: string[] = [];
+  for (let i = 0; i < params.runCount; i += 1) {
+    const step = task.result.steps[i]!;
+    const amount = i === 0 ? perRun + remainder : perRun;
+    const claimed = await claimStep(bus, {
+      companyId: params.companyId,
+      actorPrincipalId: workerId,
+      idempotencyKey: `${params.keyPrefix}-claim-${i}`,
+      stepId: step.stepId,
+      executedReleaseHash: params.targetHash,
+      ...(params.canaryProposalId !== undefined
+        ? { canaryProposalId: params.canaryProposalId }
+        : {}),
+    });
+    const settled = await settleUsage(bus, {
+      companyId: params.companyId,
+      actorPrincipalId: params.actorPrincipalId,
+      idempotencyKey: `${params.keyPrefix}-settle-${i}`,
+      envelopeId: params.envelopeId,
+      providerAccount: 'openai:main',
+      billLine: `${params.keyPrefix}-bill-${i}`,
+      amountMicroUsd: nonNegativeMicroUsd(amount),
+      modelName: params.modelName,
+      taskId: task.result.taskId,
+      stepId: step.stepId,
+      runId: claimed.result.runId,
+      principalId: workerId,
+      businessScope: params.scopeRef,
+      executedReleaseHash: params.targetHash,
+      metadata: {
+        runId: claimed.result.runId,
+        ...(params.workloadUnitKey !== undefined
+          ? { workloadUnitKey: params.workloadUnitKey }
+          : {}),
+      },
+    });
+    await submitStepOutcome(bus, {
+      kind: 'submit_result',
+      companyId: params.companyId,
+      actorPrincipalId: workerId,
+      taskId: task.result.taskId,
+      stepId: step.stepId,
+      runId: claimed.result.runId,
+      leaseId: claimed.result.leaseId,
+      fencingEpoch: claimed.result.fencingEpoch,
+      idempotencyKey: `${params.keyPrefix}-submit-${i}`,
+      output: { ok: true },
+    });
+    usageIds.push(settled.result.usageEntryId);
+  }
+  return usageIds;
+}
+
+async function recordMeasuredCostPair(
+  pool: TestPool,
+  bus: CommandBus,
+  params: {
+    readonly companyId: CompanyId;
+    readonly actorPrincipalId: PrincipalId;
+    readonly scopeRef: string;
+    readonly baselineHash: string;
+    readonly candidateHash: string;
+    readonly proposalId: SystemChangeProposalId;
+    readonly keyPrefix: string;
+    readonly baselineDirectMicroUsd: bigint;
+    readonly candidateDirectMicroUsd: bigint;
+    readonly candidateMaintenanceMicroUsd: bigint;
+    readonly workloadUnitKey?: string;
+  },
+): Promise<{ readonly baselineMeasurementId: string; readonly candidateMeasurementId: string }> {
+  const accountRes = await pool.query<{ readonly id: string }>(
+    'SELECT id FROM opc.budget_account WHERE company_id = $1 LIMIT 1',
+    [params.companyId],
+  );
+  const env = await openEnvelope(bus, {
+    companyId: params.companyId,
+    actorPrincipalId: params.actorPrincipalId,
+    idempotencyKey: `${params.keyPrefix}-cost-env`,
+    accountId: accountRes.rows[0]!.id as never,
+    label: `${params.keyPrefix}-cost-env`,
+    capMicroUsd: microUsd(2_000_000n),
+  });
+  const workloadUnitKey = params.workloadUnitKey ?? `${params.keyPrefix}-workload-1k`;
+  const baseUsageIds = await seedCohortMeasuredUsage(bus, {
+    companyId: params.companyId,
+    actorPrincipalId: params.actorPrincipalId,
+    envelopeId: env.result.envelopeId,
+    scopeRef: params.scopeRef,
+    targetHash: params.baselineHash,
+    totalAmountMicroUsd: params.baselineDirectMicroUsd,
+    runCount: 20,
+    keyPrefix: `${params.keyPrefix}-base-cohort`,
+    modelName: 'baseline-model',
+    workloadUnitKey,
+  });
+  const candUsageIds = await seedCohortMeasuredUsage(bus, {
+    companyId: params.companyId,
+    actorPrincipalId: params.actorPrincipalId,
+    envelopeId: env.result.envelopeId,
+    scopeRef: params.scopeRef,
+    targetHash: params.candidateHash,
+    canaryProposalId: params.proposalId,
+    totalAmountMicroUsd: params.candidateDirectMicroUsd,
+    runCount: 20,
+    keyPrefix: `${params.keyPrefix}-cand-cohort`,
+    modelName: 'candidate-model',
+    workloadUnitKey,
+  });
+
+  const baseRec = await recordCostMeasurement(bus, {
+    companyId: params.companyId,
+    actorPrincipalId: params.actorPrincipalId,
+    idempotencyKey: `${params.keyPrefix}-cost-base`,
+    role: 'BASELINE',
+    scopeRef: params.scopeRef,
+    targetHash: params.baselineHash,
+    workloadUnitKey,
+    sampleSize: 20,
+    observationWindowSeconds: 1,
+    sourceKind: 'MEASURED_LEDGER',
+    maintenanceMicroUsd: nonNegativeMicroUsd(0n),
+    humanMinutes: 0,
+    humanMinutesCostMicroUsd: nonNegativeMicroUsd(0n),
+    usageEntryIds: baseUsageIds,
+    evidenceRefs: baseUsageIds.map((id) => `usage_entry:${id}`),
+  });
+  const candRec = await recordCostMeasurement(bus, {
+    companyId: params.companyId,
+    actorPrincipalId: params.actorPrincipalId,
+    idempotencyKey: `${params.keyPrefix}-cost-cand`,
+    role: 'CANDIDATE',
+    scopeRef: params.scopeRef,
+    targetHash: params.candidateHash,
+    proposalId: params.proposalId,
+    workloadUnitKey,
+    sampleSize: 20,
+    observationWindowSeconds: 1,
+    sourceKind: 'MEASURED_LEDGER',
+    maintenanceMicroUsd: nonNegativeMicroUsd(params.candidateMaintenanceMicroUsd),
+    humanMinutes: 0,
+    humanMinutesCostMicroUsd: nonNegativeMicroUsd(0n),
+    usageEntryIds: candUsageIds,
+    evidenceRefs: candUsageIds.map((id) => `usage_entry:${id}`),
+  });
+  return {
+    baselineMeasurementId: baseRec.result.measurementId,
+    candidateMeasurementId: candRec.result.measurementId,
+  };
+}
+
+async function seedExperimentProposalAndAttestation(
+  pool: TestPool,
+  bus: CommandBus,
+  params: {
+    readonly companyId: CompanyId;
+    readonly founderPrincipalId: PrincipalId;
     readonly proposerPrincipalId: PrincipalId;
     readonly implementerPrincipalId: PrincipalId;
     readonly verifierPrincipalId: PrincipalId;
+    readonly artifactStore: LocalArtifactStore;
     readonly scopeRef: string;
     readonly baselineHash: string;
     readonly keyPrefix: string;
@@ -172,36 +391,63 @@ async function seedExperimentProposalAndAttestation(
     readonly dataMigrationCompatible?: boolean;
     readonly rdCostMicroUsd?: bigint;
     readonly ciCostMicroUsd?: bigint;
+    readonly baselineDirectMicroUsd?: bigint;
+    readonly candidateDirectMicroUsd?: bigint;
+    readonly candidateMaintenanceMicroUsd?: bigint;
   },
 ): Promise<{
   readonly proposalId: SystemChangeProposalId;
   readonly attestationId: BuildAttestationId;
   readonly baselineHash: string;
+  readonly candidateHash: string;
+  readonly baselineMeasurementId: string;
+  readonly candidateMeasurementId: string;
 }> {
+  const baseArt = await params.artifactStore.writeContent({
+    companyId: params.companyId,
+    logicalId: `baselines/${params.keyPrefix}/v1.9.0.ts`,
+    bytes: DEFAULT_BUILTIN_TS_BASELINE_SOURCE,
+  });
+  await registerSystemScopeBaseline(bus, {
+    companyId: params.companyId,
+    actorPrincipalId: params.founderPrincipalId,
+    idempotencyKey: `${params.keyPrefix}-baseline-reg`,
+    scopeRef: params.scopeRef,
+    baselineHash: params.baselineHash,
+    activeReleaseRef: 'v1.9.0',
+    artifactRef: baseArt.storageRef,
+    artifactSha256: baseArt.contentHash,
+  });
+
+  await registerTechDebtItem(bus, {
+    companyId: params.companyId,
+    actorPrincipalId: params.founderPrincipalId,
+    idempotencyKey: `${params.keyPrefix}-debt`,
+    assetRef: params.scopeRef,
+    assetKind: 'MODULE',
+    criticality: 'CRITICAL_GUARD',
+    ownerPrincipalId: params.founderPrincipalId,
+    purpose: `High upkeep hotspot on ${params.scopeRef}`,
+    maintenanceCommitment: 'Weekly check',
+    exitCriteria: 'Automate normalization',
+    upkeepCostMicroUsd: microUsd(400_000n),
+  });
+
   const scan = await runSelfDiagnosisScan(bus, {
     companyId: params.companyId,
     actorPrincipalId: params.proposerPrincipalId,
     idempotencyKey: `${params.keyPrefix}-scan`,
-    extraSignals: [
-      {
-        signalKey: `${params.keyPrefix}-sig`,
-        source: 'SLO_BURN',
-        severity: 'HIGH',
-        evidenceRefs: [`slo://${params.keyPrefix}`, `trace://${params.keyPrefix}`],
-        measuredCostMicroUsd: microUsd(400_000n),
-        latencyP95Ms: 380,
-        occurrenceCount: 12,
-        summary: `SLO burn hotspot on ${params.scopeRef}`,
-      },
-    ],
+    costAnomalyThresholdMicroUsd: microUsd(100_000n),
   });
-  const findingId = scan.result.findings[0]!.findingId;
+  const matchingFinding =
+    scan.result.findings.find((f) => f.evidenceRefs.includes(params.scopeRef)) ??
+    scan.result.findings[0]!;
 
   const prop = await createSystemChangeProposal(bus, {
     companyId: params.companyId,
     actorPrincipalId: params.proposerPrincipalId,
     idempotencyKey: `${params.keyPrefix}-prop`,
-    findingId,
+    findingId: matchingFinding.findingId,
     title: `Proposal ${params.keyPrefix}`,
     baseRelease: 'v1.9.0',
     baselineHash: params.baselineHash,
@@ -211,7 +457,7 @@ async function seedExperimentProposalAndAttestation(
       ? { coupledSubsystems: params.coupledSubsystems }
       : {}),
     riskLevel: 'HIGH',
-    evidenceRefs: [`slo://${params.keyPrefix}`],
+    evidenceRefs: [...matchingFinding.evidenceRefs],
     targetMetrics: { p95TargetMs: 150, expectedSavingsMicroUsd: '120000' },
     costCapMicroUsd: microUsd(params.costCapMicroUsd ?? 500_000n),
     trafficCapBps: params.trafficCapBps ?? 2_000,
@@ -228,14 +474,16 @@ async function seedExperimentProposalAndAttestation(
 
   const built = await executeStagingPatchBuild(
     bus,
-    { stagingRunner: makeCleanStagingRunner(params.scopeRef, rdCost) },
+    {
+      stagingRunner: makeCleanStagingRunner(params.scopeRef, rdCost),
+      artifactStore: params.artifactStore,
+    },
     {
       companyId: params.companyId,
       actorPrincipalId: params.implementerPrincipalId,
       idempotencyKey: `${params.keyPrefix}-build`,
       proposalId: prop.result.proposalId,
       clientRequestKey: `ck-${params.keyPrefix}-${randomUUID()}`,
-      combinedRegressionPassed: true,
       rdCostMicroUsd: nonNegativeMicroUsd(rdCost),
     },
   );
@@ -243,7 +491,10 @@ async function seedExperimentProposalAndAttestation(
 
   const verified = await verifyStagingBuildAttestation(
     bus,
-    { ciVerifier: makeCleanCiVerifier(ciCost) },
+    {
+      ciVerifier: makeCleanCiVerifier(ciCost),
+      artifactStore: params.artifactStore,
+    },
     {
       companyId: params.companyId,
       actorPrincipalId: params.verifierPrincipalId,
@@ -255,22 +506,41 @@ async function seedExperimentProposalAndAttestation(
       sandboxImageDigest: receipt.sandboxImageDigest,
       rdCostMicroUsd: receipt.rdCostMicroUsd,
       ciCostMicroUsd: nonNegativeMicroUsd(ciCost),
-      combinedRegressionPassed: true,
     },
   );
 
   expect(verified.result.attestation.verdict).toBe('PASS');
   expect(verified.result.proposal.status).toBe('EXPERIMENT');
 
+  const candidateHash = verified.result.attestation.candidateHash;
+  const measurements = await recordMeasuredCostPair(pool, bus, {
+    companyId: params.companyId,
+    actorPrincipalId: params.founderPrincipalId,
+    scopeRef: params.scopeRef,
+    baselineHash: params.baselineHash,
+    candidateHash,
+    proposalId: prop.result.proposalId,
+    keyPrefix: params.keyPrefix,
+    baselineDirectMicroUsd: params.baselineDirectMicroUsd ?? 300_000n,
+    candidateDirectMicroUsd: params.candidateDirectMicroUsd ?? 50_000n,
+    candidateMaintenanceMicroUsd: params.candidateMaintenanceMicroUsd ?? 60_000n,
+  });
+
   return {
     proposalId: prop.result.proposalId,
     attestationId: verified.result.attestation.attestationId,
     baselineHash: params.baselineHash,
+    candidateHash,
+    baselineMeasurementId: measurements.baselineMeasurementId,
+    candidateMeasurementId: measurements.candidateMeasurementId,
   };
 }
 
 describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Full-Cost Gate & Canary Auto-Rollback', () => {
   it('enforces human-only PublishCapability, 3-domain SoD, baselineHash drift, expiry/revocation/security/R-05 cost inclusion, and telemetry-gated promotion', async () => {
+    const tempStoreDir = await mkdtemp(join(tmpdir(), 'opc-m7-cr-t1-'));
+    const artifactStore = new LocalArtifactStore(tempStoreDir);
+    try {
     await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
       const companyA = await bootstrapCompany(pool, {
         companyName: 'M7 Canary Release Alpha',
@@ -351,13 +621,15 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
         permissions: ['capability.publish', 'org.request.route', 'view.query'],
       });
 
-      const baselineHash = sha256Hex('baseline-v1.9.0');
+      const baselineHash = sha256Hex(DEFAULT_BUILTIN_TS_BASELINE_SOURCE);
       const scopeRef = 'packages/runtime/src/context/window-trimmer.ts';
-      const { proposalId, attestationId } = await seedExperimentProposalAndAttestation(bus, {
+      const seededMain = await seedExperimentProposalAndAttestation(pool, bus, {
         companyId: companyA.companyId,
+        founderPrincipalId: companyA.founderPrincipalId,
         proposerPrincipalId: proposerAgent.result.principalId,
         implementerPrincipalId: implementerAgent.result.principalId,
         verifierPrincipalId: verifierService.result.principalId,
+        artifactStore,
         scopeRef,
         baselineHash,
         keyPrefix: 'rel-main',
@@ -365,15 +637,15 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
         trafficCapBps: 2_000,
         rdCostMicroUsd: 60_000n,
         ciCostMicroUsd: 40_000n,
+        baselineDirectMicroUsd: 300_000n,
+        candidateDirectMicroUsd: 50_000n,
+        candidateMaintenanceMicroUsd: 60_000n,
       });
+      const { proposalId, attestationId, baselineMeasurementId, candidateMeasurementId } =
+        seededMain;
 
       const futureIso = '2099-01-01T00:00:00.000Z';
       const pastIso = '2020-01-01T00:00:00.000Z';
-      const validCostComparison = {
-        baselineFullCostMicroUsd: microUsd(300_000n),
-        candidateMaintenanceMicroUsd: microUsd(60_000n),
-        candidateExecutionMicroUsd: microUsd(50_000n),
-      };
 
       // 1. Agent actor blocked FORBIDDEN + DENY audit even with capability.publish grant
       const deniesBeforeAgent = await countDeniedAudits(pool, companyA.companyId);
@@ -388,10 +660,11 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
           currentBaselineHash: baselineHash,
           expiresAtIso: futureIso,
           rolloutPolicy: { initialTrafficBps: 500 },
-          fullCostComparison: validCostComparison,
+          baselineMeasurementId,
+          candidateMeasurementId,
           qualityNonInferior: true,
           securityGatesPassed: true,
-        }),
+        }, { artifactStore }),
         'FORBIDDEN',
       );
       expect(await countDeniedAudits(pool, companyA.companyId)).toBe(deniesBeforeAgent + 1);
@@ -409,10 +682,11 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
           currentBaselineHash: baselineHash,
           expiresAtIso: futureIso,
           rolloutPolicy: { initialTrafficBps: 500 },
-          fullCostComparison: validCostComparison,
+          baselineMeasurementId,
+          candidateMeasurementId,
           qualityNonInferior: true,
           securityGatesPassed: true,
-        }),
+        }, { artifactStore }),
         'FORBIDDEN',
       );
       expect(await countDeniedAudits(pool, companyA.companyId)).toBe(deniesBeforeService + 1);
@@ -429,19 +703,22 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
           currentBaselineHash: baselineHash,
           expiresAtIso: futureIso,
           rolloutPolicy: { initialTrafficBps: 500 },
-          fullCostComparison: validCostComparison,
+          baselineMeasurementId,
+          candidateMeasurementId,
           qualityNonInferior: true,
           securityGatesPassed: true,
-        }),
+        }, { artifactStore }),
         'NOT_FOUND_OR_FORBIDDEN',
       );
 
       // 4. 3-Domain SoD collusion checks (approver === proposer, approver === implementer, approver === verifier)
-      const sodSeed = await seedExperimentProposalAndAttestation(bus, {
+      const sodSeed = await seedExperimentProposalAndAttestation(pool, bus, {
         companyId: companyA.companyId,
+        founderPrincipalId: companyA.founderPrincipalId,
         proposerPrincipalId: humanProposer.result.principalId,
         implementerPrincipalId: humanImplementer.result.principalId,
         verifierPrincipalId: humanVerifier.result.principalId,
+        artifactStore,
         scopeRef: 'packages/runtime/src/context/sod-check.ts',
         baselineHash,
         keyPrefix: 'rel-sod',
@@ -463,10 +740,11 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
             currentBaselineHash: baselineHash,
             expiresAtIso: futureIso,
             rolloutPolicy: { initialTrafficBps: 500 },
-            fullCostComparison: validCostComparison,
+            baselineMeasurementId: sodSeed.baselineMeasurementId,
+            candidateMeasurementId: sodSeed.candidateMeasurementId,
             qualityNonInferior: true,
             securityGatesPassed: true,
-          }),
+          }, { artifactStore }),
           'SEPARATION_OF_DUTIES_VIOLATION',
         );
         expect(await countDeniedAudits(pool, companyA.companyId)).toBe(deniesBeforeSod + 1);
@@ -485,10 +763,11 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
           currentBaselineHash: sha256Hex('drifted-baseline-v1.9.1'),
           expiresAtIso: futureIso,
           rolloutPolicy: { initialTrafficBps: 500 },
-          fullCostComparison: validCostComparison,
+          baselineMeasurementId,
+          candidateMeasurementId,
           qualityNonInferior: true,
           securityGatesPassed: true,
-        }),
+        }, { artifactStore }),
         'CONFLICT_CAS',
       );
       expect(await countDeniedAudits(pool, companyA.companyId)).toBe(deniesBeforeDrift + 1);
@@ -506,10 +785,11 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
           currentBaselineHash: baselineHash,
           expiresAtIso: pastIso,
           rolloutPolicy: { initialTrafficBps: 500 },
-          fullCostComparison: validCostComparison,
+          baselineMeasurementId,
+          candidateMeasurementId,
           qualityNonInferior: true,
           securityGatesPassed: true,
-        }),
+        }, { artifactStore }),
         'FORBIDDEN',
       );
       expect(await countDeniedAudits(pool, companyA.companyId)).toBe(deniesBeforeExp + 1);
@@ -528,10 +808,11 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
           expiresAtIso: futureIso,
           attestationRevoked: true,
           rolloutPolicy: { initialTrafficBps: 500 },
-          fullCostComparison: validCostComparison,
+          baselineMeasurementId,
+          candidateMeasurementId,
           qualityNonInferior: true,
           securityGatesPassed: true,
-        }),
+        }, { artifactStore }),
         'FORBIDDEN',
       );
       expect(await countDeniedAudits(pool, companyA.companyId)).toBe(deniesBeforeRevoked + 1);
@@ -549,17 +830,55 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
           currentBaselineHash: baselineHash,
           expiresAtIso: futureIso,
           rolloutPolicy: { initialTrafficBps: 500 },
-          fullCostComparison: validCostComparison,
+          baselineMeasurementId,
+          candidateMeasurementId,
           qualityNonInferior: true,
           securityGatesPassed: false,
-        }),
+        }, { artifactStore }),
         'FORBIDDEN',
       );
       expect(await countDeniedAudits(pool, companyA.companyId)).toBe(deniesBeforeSec + 1);
 
       // 9. R-05 authoritative R&D + CI inclusion check:
-      //    baseline=200_000, caller maintenance(60_000)+exec(50_000)=110_000 looks cheaper on paper,
+      //    baseline=200_000, candidate maintenance(60_000)+exec(50_000)=110_000 looks cheaper on paper,
       //    but authoritative rdCost(60_000) + ciCost(40_000) = 100_000 pushes candidate full cost to 210_000 (> 200_000)!
+      const envForLowBase = await openEnvelope(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'rel-main-lowbase-env',
+        accountId: companyA.budgetAccountId,
+        label: 'rel-main-lowbase-env',
+        capMicroUsd: microUsd(1_000_000n),
+      });
+      const lowBaseUsageIds = await seedCohortMeasuredUsage(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        envelopeId: envForLowBase.result.envelopeId,
+        scopeRef,
+        targetHash: baselineHash,
+        totalAmountMicroUsd: 200_000n,
+        runCount: 20,
+        keyPrefix: 'rel-main-lowbase-cohort',
+        modelName: 'baseline-model',
+        workloadUnitKey: 'rel-main-workload-1k',
+      });
+      const lowBaselineMeasurement = await recordCostMeasurement(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'rel-main-lowbase-cost',
+        role: 'BASELINE',
+        scopeRef,
+        targetHash: baselineHash,
+        workloadUnitKey: 'rel-main-workload-1k',
+        sampleSize: 20,
+        observationWindowSeconds: 1,
+        sourceKind: 'MEASURED_LEDGER',
+        maintenanceMicroUsd: nonNegativeMicroUsd(0n),
+        humanMinutes: 0,
+        humanMinutesCostMicroUsd: nonNegativeMicroUsd(0n),
+        usageEntryIds: lowBaseUsageIds,
+        evidenceRefs: lowBaseUsageIds.map((id) => `usage_entry:${id}`),
+      });
       const deniesBeforeCost = await countDeniedAudits(pool, companyA.companyId);
       const costErr = await expectOpcErrorCode(
         issueSystemReleaseDecision(bus, {
@@ -572,14 +891,11 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
           currentBaselineHash: baselineHash,
           expiresAtIso: futureIso,
           rolloutPolicy: { initialTrafficBps: 500 },
-          fullCostComparison: {
-            baselineFullCostMicroUsd: microUsd(200_000n),
-            candidateMaintenanceMicroUsd: microUsd(60_000n),
-            candidateExecutionMicroUsd: microUsd(50_000n),
-          },
+          baselineMeasurementId: lowBaselineMeasurement.result.measurementId,
+          candidateMeasurementId,
           qualityNonInferior: true,
           securityGatesPassed: true,
-        }),
+        }, { artifactStore }),
         'FORBIDDEN',
       );
       expect(costErr.message).toMatch(/no_positive_full_cost_net_savings_vs_baseline/);
@@ -597,10 +913,11 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
           currentBaselineHash: baselineHash,
           expiresAtIso: futureIso,
           rolloutPolicy: { initialTrafficBps: 500 },
-          fullCostComparison: validCostComparison,
+          baselineMeasurementId,
+          candidateMeasurementId,
           qualityNonInferior: true,
           securityGatesPassed: true,
-        }),
+        }, { artifactStore }),
         'INVALID_STATE_TRANSITION',
       );
 
@@ -622,10 +939,11 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
           minObservationSamples: 10,
           autoRollbackOnSloBreach: true,
         },
-        fullCostComparison: validCostComparison,
+        baselineMeasurementId,
+        candidateMeasurementId,
         qualityNonInferior: true,
         securityGatesPassed: true,
-      });
+      }, { artifactStore });
 
       expect(canaryDecision.replayed).toBe(false);
       expect(canaryDecision.result.decision.decision).toBe('CANARY');
@@ -655,10 +973,11 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
           minObservationSamples: 10,
           autoRollbackOnSloBreach: true,
         },
-        fullCostComparison: validCostComparison,
+        baselineMeasurementId,
+        candidateMeasurementId,
         qualityNonInferior: true,
         securityGatesPassed: true,
-      });
+      }, { artifactStore });
       expect(canaryReplay.replayed).toBe(true);
       expect(typeof canaryReplay.result.netSavingsMicroUsd).toBe('bigint');
       expect(canaryReplay.result.netSavingsMicroUsd).toBe(microUsd(90_000n));
@@ -677,10 +996,11 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
           currentBaselineHash: baselineHash,
           expiresAtIso: futureIso,
           rolloutPolicy: { initialTrafficBps: 500 },
-          fullCostComparison: validCostComparison,
+          baselineMeasurementId,
+          candidateMeasurementId,
           qualityNonInferior: true,
           securityGatesPassed: true,
-        }),
+        }, { artifactStore }),
         'FORBIDDEN',
       );
       expect(await countDeniedAudits(pool, companyA.companyId)).toBe(deniesBeforeZeroTelemetry + 1);
@@ -716,10 +1036,11 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
           currentBaselineHash: baselineHash,
           expiresAtIso: futureIso,
           rolloutPolicy: { initialTrafficBps: 500 },
-          fullCostComparison: validCostComparison,
+          baselineMeasurementId,
+          candidateMeasurementId,
           qualityNonInferior: false,
           securityGatesPassed: true,
-        }),
+        }, { artifactStore }),
         'FORBIDDEN',
       );
       expect(await countDeniedAudits(pool, companyA.companyId)).toBe(deniesBeforeQualityPromote + 1);
@@ -735,10 +1056,11 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
         currentBaselineHash: baselineHash,
         expiresAtIso: futureIso,
         rolloutPolicy: { initialTrafficBps: 500 },
-        fullCostComparison: validCostComparison,
+        baselineMeasurementId,
+        candidateMeasurementId,
         qualityNonInferior: true,
         securityGatesPassed: true,
-      });
+      }, { artifactStore });
       expect(promoteRes.result.decision.decision).toBe('PROMOTE');
       expect(promoteRes.result.proposal.status).toBe('ACTIVE');
       expect(promoteRes.result.rollout!.status).toBe('PROMOTED');
@@ -755,7 +1077,6 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
         currentBaselineHash: baselineHash,
         expiresAtIso: futureIso,
         rolloutPolicy: { initialTrafficBps: 0 },
-        fullCostComparison: validCostComparison,
         qualityNonInferior: false,
         securityGatesPassed: true,
         reason: 'Post-promotion human revoke',
@@ -768,17 +1089,22 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
       expect(revokeActiveRes.result.rollbackLog).not.toBeNull();
 
       // 15. CANARY rejected with BUDGET_EXCEEDED + DENY audit when cumulative R&D + CI exceeds proposal.costCapMicroUsd
-      const budgetSeed = await seedExperimentProposalAndAttestation(bus, {
+      const budgetSeed = await seedExperimentProposalAndAttestation(pool, bus, {
         companyId: companyA.companyId,
+        founderPrincipalId: companyA.founderPrincipalId,
         proposerPrincipalId: proposerAgent.result.principalId,
         implementerPrincipalId: implementerAgent.result.principalId,
         verifierPrincipalId: verifierService.result.principalId,
+        artifactStore,
         scopeRef: 'packages/runtime/src/context/budget-overrun-canary.ts',
         baselineHash,
         keyPrefix: 'rel-budget-overrun',
         costCapMicroUsd: 100_000n,
         rdCostMicroUsd: 50_000n,
         ciCostMicroUsd: 40_000n,
+        baselineDirectMicroUsd: 500_000n,
+        candidateDirectMicroUsd: 20_000n,
+        candidateMaintenanceMicroUsd: 20_000n,
       });
       const existingAttRow = await pool.query<{
         readonly candidate_hash: string;
@@ -836,21 +1162,24 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
           currentBaselineHash: baselineHash,
           expiresAtIso: futureIso,
           rolloutPolicy: { initialTrafficBps: 500 },
-          fullCostComparison: {
-            baselineFullCostMicroUsd: microUsd(500_000n),
-            candidateMaintenanceMicroUsd: microUsd(20_000n),
-            candidateExecutionMicroUsd: microUsd(20_000n),
-          },
+          baselineMeasurementId: budgetSeed.baselineMeasurementId,
+          candidateMeasurementId: budgetSeed.candidateMeasurementId,
           qualityNonInferior: true,
           securityGatesPassed: true,
-        }),
+        }, { artifactStore }),
         'BUDGET_EXCEEDED',
       );
       expect(await countDeniedAudits(pool, companyA.companyId)).toBe(deniesBeforeBudgetCanary + 1);
     });
+    } finally {
+      await rm(tempStoreDir, { recursive: true, force: true });
+    }
   }, 45_000);
 
   it('enforces mutex_group overlap exclusivity (ADV-11), human REJECT, and human REVOKE with worker fencing', async () => {
+    const tempStoreDir = await mkdtemp(join(tmpdir(), 'opc-m7-cr-t2-'));
+    const artifactStore = new LocalArtifactStore(tempStoreDir);
+    try {
     await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
       const company = await bootstrapCompany(pool, {
         companyName: 'M7 Mutex & Revoke Corp',
@@ -901,45 +1230,55 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
         permissions: ['task.create', 'task.transition', 'step.claim', 'step.result.submit'],
       });
 
-      const baselineHash = sha256Hex('baseline-mutex-v1');
-      const p1 = await seedExperimentProposalAndAttestation(bus, {
+      const baselineHash = sha256Hex(DEFAULT_BUILTIN_TS_BASELINE_SOURCE);
+      const p1 = await seedExperimentProposalAndAttestation(pool, bus, {
         companyId: company.companyId,
+        founderPrincipalId: company.founderPrincipalId,
         proposerPrincipalId: proposer.result.principalId,
         implementerPrincipalId: implementer.result.principalId,
         verifierPrincipalId: verifier.result.principalId,
+        artifactStore,
         scopeRef: 'packages/runtime/src/routing/slot-a.ts',
         baselineHash,
         mutexGroup: 'routing-compute-mutex',
         coupledSubsystems: ['routing'],
         keyPrefix: 'mtx-p1',
+        baselineDirectMicroUsd: 300_000n,
+        candidateDirectMicroUsd: 40_000n,
+        candidateMaintenanceMicroUsd: 50_000n,
       });
-      const p2 = await seedExperimentProposalAndAttestation(bus, {
+      const p2 = await seedExperimentProposalAndAttestation(pool, bus, {
         companyId: company.companyId,
+        founderPrincipalId: company.founderPrincipalId,
         proposerPrincipalId: proposer.result.principalId,
         implementerPrincipalId: implementer.result.principalId,
         verifierPrincipalId: verifier.result.principalId,
+        artifactStore,
         scopeRef: 'packages/runtime/src/compute/slot-b.ts',
         baselineHash,
         mutexGroup: 'routing-compute-mutex',
         coupledSubsystems: ['compute'],
         keyPrefix: 'mtx-p2',
+        baselineDirectMicroUsd: 300_000n,
+        candidateDirectMicroUsd: 40_000n,
+        candidateMaintenanceMicroUsd: 50_000n,
       });
-      const p3 = await seedExperimentProposalAndAttestation(bus, {
+      const p3 = await seedExperimentProposalAndAttestation(pool, bus, {
         companyId: company.companyId,
+        founderPrincipalId: company.founderPrincipalId,
         proposerPrincipalId: proposer.result.principalId,
         implementerPrincipalId: implementer.result.principalId,
         verifierPrincipalId: verifier.result.principalId,
+        artifactStore,
         scopeRef: 'packages/runtime/src/context/reject-c.ts',
         baselineHash,
         keyPrefix: 'mtx-p3',
+        baselineDirectMicroUsd: 120_000n,
+        candidateDirectMicroUsd: 70_000n,
+        candidateMaintenanceMicroUsd: 80_000n,
       });
 
       const futureIso = '2099-01-01T00:00:00.000Z';
-      const costOk = {
-        baselineFullCostMicroUsd: microUsd(300_000n),
-        candidateMaintenanceMicroUsd: microUsd(50_000n),
-        candidateExecutionMicroUsd: microUsd(40_000n),
-      };
 
       // Start CANARY on P1
       await issueSystemReleaseDecision(bus, {
@@ -952,12 +1291,13 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
         currentBaselineHash: baselineHash,
         expiresAtIso: futureIso,
         rolloutPolicy: { initialTrafficBps: 400 },
-        fullCostComparison: costOk,
+        baselineMeasurementId: p1.baselineMeasurementId,
+        candidateMeasurementId: p1.candidateMeasurementId,
         qualityNonInferior: true,
         securityGatesPassed: true,
-      });
+      }, { artifactStore });
 
-      // Attempt CANARY on overlapping mutex P2 WITHOUT combinedRegressionPassed -> FORBIDDEN
+      // Attempt CANARY on overlapping mutex P2 WITHOUT combinedRegressionAttestationId -> FORBIDDEN
       const deniesBeforeOverlap = await countDeniedAudits(pool, company.companyId);
       await expectOpcErrorCode(
         issueSystemReleaseDecision(bus, {
@@ -969,17 +1309,24 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
           decision: 'CANARY',
           currentBaselineHash: baselineHash,
           expiresAtIso: futureIso,
-          combinedRegressionPassed: false,
           rolloutPolicy: { initialTrafficBps: 400 },
-          fullCostComparison: costOk,
+          baselineMeasurementId: p2.baselineMeasurementId,
+          candidateMeasurementId: p2.candidateMeasurementId,
           qualityNonInferior: true,
           securityGatesPassed: true,
-        }),
+        }, { artifactStore }),
         'FORBIDDEN',
       );
       expect(await countDeniedAudits(pool, company.companyId)).toBe(deniesBeforeOverlap + 1);
 
-      // Overlap WITH combinedRegressionPassed: true -> succeeds
+      // Run real combined regression attestation covering [p1, p2] -> CANARY on overlapping P2 succeeds
+      const combinedAtt = await runCombinedRegressionAttestation(bus, makeCleanCiVerifier(40_000n), {
+        companyId: company.companyId,
+        actorPrincipalId: verifier.result.principalId,
+        idempotencyKey: 'mtx-comb-p1-p2',
+        mutexGroup: 'routing-compute-mutex',
+        proposalIds: [p1.proposalId, p2.proposalId],
+      });
       const p2Canary = await issueSystemReleaseDecision(bus, {
         companyId: company.companyId,
         actorPrincipalId: approver.result.principalId,
@@ -989,21 +1336,22 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
         decision: 'CANARY',
         currentBaselineHash: baselineHash,
         expiresAtIso: futureIso,
-        combinedRegressionPassed: true,
+        combinedRegressionAttestationId: combinedAtt.result.attestationId,
         rolloutPolicy: { initialTrafficBps: 400 },
-        fullCostComparison: costOk,
+        baselineMeasurementId: p2.baselineMeasurementId,
+        candidateMeasurementId: p2.candidateMeasurementId,
         qualityNonInferior: true,
         securityGatesPassed: true,
-      });
+      }, { artifactStore });
       expect(p2Canary.result.rollout!.status).toBe('CANARY_ACTIVE');
 
-      // Record healthy canary telemetry on P2, then attempt PROMOTE without combinedRegressionPassed -> FORBIDDEN + DENY audit
+      // Record healthy canary telemetry on P2 (expanding 400 -> 800 with combinedRegressionAttestationId), then attempt PROMOTE without combinedRegressionAttestationId -> FORBIDDEN + DENY audit
       await recordCanaryTelemetryAndGuard(bus, {
         companyId: company.companyId,
         actorPrincipalId: approver.result.principalId,
         idempotencyKey: 'mtx-p2-tel-ok',
         rolloutId: p2Canary.result.rollout!.rolloutId,
-        requestedTrafficBps: 400,
+        requestedTrafficBps: 800,
         sampleSize: 10,
         observedPasses: 10,
         unknownCount: 0,
@@ -1012,7 +1360,7 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
         securityAlert: false,
         qualityRegression: false,
         incrementalCostMicroUsd: microUsd(5_000n),
-        combinedRegressionPassed: true,
+        combinedRegressionAttestationId: combinedAtt.result.attestationId,
       });
       const deniesBeforePromoteOverlap = await countDeniedAudits(pool, company.companyId);
       await expectOpcErrorCode(
@@ -1025,12 +1373,12 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
           decision: 'PROMOTE',
           currentBaselineHash: baselineHash,
           expiresAtIso: futureIso,
-          combinedRegressionPassed: false,
           rolloutPolicy: { initialTrafficBps: 400 },
-          fullCostComparison: costOk,
+          baselineMeasurementId: p2.baselineMeasurementId,
+          candidateMeasurementId: p2.candidateMeasurementId,
           qualityNonInferior: true,
           securityGatesPassed: true,
-        }),
+        }, { artifactStore }),
         'FORBIDDEN',
       );
       expect(await countDeniedAudits(pool, company.companyId)).toBe(deniesBeforePromoteOverlap + 1);
@@ -1075,7 +1423,6 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
         currentBaselineHash: baselineHash,
         expiresAtIso: futureIso,
         rolloutPolicy: { initialTrafficBps: 0 },
-        fullCostComparison: costOk,
         qualityNonInferior: false,
         securityGatesPassed: true,
         reason: 'Emergency human revoke',
@@ -1106,14 +1453,13 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
           currentBaselineHash: baselineHash,
           expiresAtIso: futureIso,
           rolloutPolicy: { initialTrafficBps: 0 },
-          fullCostComparison: costOk,
           qualityNonInferior: false,
           securityGatesPassed: true,
         }),
         'INVALID_STATE_TRANSITION',
       );
 
-      // Human REJECT on P3
+      // Human REJECT on P3 (baseline 120k - (rd 60k + ci 40k + maint 80k + exec 70k) = -130k)
       const rejectRes = await issueSystemReleaseDecision(bus, {
         companyId: company.companyId,
         actorPrincipalId: approver.result.principalId,
@@ -1124,11 +1470,8 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
         currentBaselineHash: baselineHash,
         expiresAtIso: futureIso,
         rolloutPolicy: { initialTrafficBps: 0 },
-        fullCostComparison: {
-          baselineFullCostMicroUsd: microUsd(120_000n),
-          candidateMaintenanceMicroUsd: microUsd(80_000n),
-          candidateExecutionMicroUsd: microUsd(70_000n),
-        },
+        baselineMeasurementId: p3.baselineMeasurementId,
+        candidateMeasurementId: p3.candidateMeasurementId,
         qualityNonInferior: false,
         securityGatesPassed: true,
         reason: 'Insufficient savings',
@@ -1138,9 +1481,15 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
       expect(rejectRes.result.netSavingsMicroUsd).toBe(microUsd(-130_000n));
       expect(rejectRes.result.rollout).toBeNull();
     });
+    } finally {
+      await rm(tempStoreDir, { recursive: true, force: true });
+    }
   }, 45_000);
 
   it('auto-rolls back on SLO/error-budget/cost/security breach, fences kernel & compute leases, preserves XI-15 historical facts, blocks resurrection, and halts on incompatible migration (ADV-11)', async () => {
+    const tempStoreDir = await mkdtemp(join(tmpdir(), 'opc-m7-cr-t3-'));
+    const artifactStore = new LocalArtifactStore(tempStoreDir);
+    try {
     await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
       const company = await bootstrapCompany(pool, {
         companyName: 'M7 Canary Guard Corp',
@@ -1197,18 +1546,23 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
         ],
       });
 
-      const baselineHash = sha256Hex('baseline-guard-v1');
-      const seeded = await seedExperimentProposalAndAttestation(bus, {
+      const baselineHash = sha256Hex(DEFAULT_BUILTIN_TS_BASELINE_SOURCE);
+      const seeded = await seedExperimentProposalAndAttestation(pool, bus, {
         companyId: company.companyId,
+        founderPrincipalId: company.founderPrincipalId,
         proposerPrincipalId: proposer.result.principalId,
         implementerPrincipalId: implementer.result.principalId,
         verifierPrincipalId: verifier.result.principalId,
+        artifactStore,
         scopeRef: 'packages/runtime/src/context/canary-target.ts',
         baselineHash,
         costCapMicroUsd: 200_000n,
         trafficCapBps: 2_000,
         rdCostMicroUsd: 30_000n,
         ciCostMicroUsd: 20_000n,
+        baselineDirectMicroUsd: 300_000n,
+        candidateDirectMicroUsd: 40_000n,
+        candidateMaintenanceMicroUsd: 40_000n,
         keyPrefix: 'grd-main',
       });
 
@@ -1223,14 +1577,11 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
         expiresAtIso: '2099-01-01T00:00:00.000Z',
         initialTrafficBps: 500,
         rolloutPolicy: { initialTrafficBps: 500 },
-        fullCostComparison: {
-          baselineFullCostMicroUsd: microUsd(300_000n),
-          candidateMaintenanceMicroUsd: microUsd(40_000n),
-          candidateExecutionMicroUsd: microUsd(40_000n),
-        },
+        baselineMeasurementId: seeded.baselineMeasurementId,
+        candidateMeasurementId: seeded.candidateMeasurementId,
         qualityNonInferior: true,
         securityGatesPassed: true,
-      });
+      }, { artifactStore });
       const rolloutId = canary.result.rollout!.rolloutId;
 
       // Seed active opc.lease + opc.compute_lease + XI-15 historical rows + live UNKNOWN external effects
@@ -1560,13 +1911,29 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
       ]);
       expect(poolAfterFence.rows[0]).toEqual({ vram_reserved_mb: 4_096, slots_reserved: 1 });
 
-      // Host reconciles the UNKNOWN_DISCONNECTED compute lease with releaseEvidenceRef to free pool holds
+      // Host records verified termination evidence for UNKNOWN_DISCONNECTED compute lease before releasing pool holds
+      const termEvidence = await recordComputeTerminationEvidence(
+        bus,
+        {
+          verifyWorkerTerminated: async (req) => ({
+            terminated: true,
+            verifierSource: 'test_terminal_exit_verifier',
+            exitEvidenceHash: sha256Hex(`terminated:${req.leaseId}:${req.leaseEpoch}`),
+          }),
+        },
+        {
+          companyId: company.companyId,
+          actorPrincipalId: company.founderPrincipalId,
+          idempotencyKey: 'grd-compute-term-ev',
+          leaseId: computeLease.result.lease.leaseId,
+        },
+      );
       const releasedCompute = await releaseComputeLease(bus, {
         companyId: company.companyId,
         actorPrincipalId: company.founderPrincipalId,
         idempotencyKey: 'grd-release-unknown-compute',
         leaseId: computeLease.result.lease.leaseId,
-        releaseEvidenceRef: 'host://gpu-0/reclaimed-after-rollback',
+        releaseEvidenceRef: termEvidence.result.evidenceId,
       });
       expect(releasedCompute.result.lease.state).toBe('RELEASED');
       expect(releasedCompute.result.pool.vramReservedMb).toBe(0);
@@ -1639,11 +2006,8 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
           currentBaselineHash: baselineHash,
           expiresAtIso: '2099-01-01T00:00:00.000Z',
           rolloutPolicy: { initialTrafficBps: 500 },
-          fullCostComparison: {
-            baselineFullCostMicroUsd: microUsd(300_000n),
-            candidateMaintenanceMicroUsd: microUsd(40_000n),
-            candidateExecutionMicroUsd: microUsd(40_000n),
-          },
+          baselineMeasurementId: seeded.baselineMeasurementId,
+          candidateMeasurementId: seeded.candidateMeasurementId,
           qualityNonInferior: true,
           securityGatesPassed: true,
         }),
@@ -1651,17 +2015,22 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
       );
 
       // 4. Cost-cap exceedance auto-rollback on a fresh canary
-      const costSeed = await seedExperimentProposalAndAttestation(bus, {
+      const costSeed = await seedExperimentProposalAndAttestation(pool, bus, {
         companyId: company.companyId,
+        founderPrincipalId: company.founderPrincipalId,
         proposerPrincipalId: proposer.result.principalId,
         implementerPrincipalId: implementer.result.principalId,
         verifierPrincipalId: verifier.result.principalId,
+        artifactStore,
         scopeRef: 'packages/runtime/src/context/cost-cap-target.ts',
         baselineHash,
         costCapMicroUsd: 100_000n,
         trafficCapBps: 2_000,
         rdCostMicroUsd: 30_000n,
         ciCostMicroUsd: 20_000n,
+        baselineDirectMicroUsd: 300_000n,
+        candidateDirectMicroUsd: 40_000n,
+        candidateMaintenanceMicroUsd: 40_000n,
         keyPrefix: 'grd-cost-cap',
       });
       const costCanary = await issueSystemReleaseDecision(bus, {
@@ -1675,14 +2044,11 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
         expiresAtIso: '2099-01-01T00:00:00.000Z',
         initialTrafficBps: 500,
         rolloutPolicy: { initialTrafficBps: 500 },
-        fullCostComparison: {
-          baselineFullCostMicroUsd: microUsd(300_000n),
-          candidateMaintenanceMicroUsd: microUsd(40_000n),
-          candidateExecutionMicroUsd: microUsd(40_000n),
-        },
+        baselineMeasurementId: costSeed.baselineMeasurementId,
+        candidateMeasurementId: costSeed.candidateMeasurementId,
         qualityNonInferior: true,
         securityGatesPassed: true,
-      });
+      }, { artifactStore });
       const costBreach = await recordCanaryTelemetryAndGuard(bus, {
         companyId: company.companyId,
         actorPrincipalId: approver.result.principalId,
@@ -1704,17 +2070,22 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
       expect(costBreach.result.proposal.status).toBe('QUARANTINED');
 
       // 5. incompatibleDataMigration -> HALT_INCOMPATIBLE_MIGRATION (ADV-11) & blocks expansion
-      const migSeed = await seedExperimentProposalAndAttestation(bus, {
+      const migSeed = await seedExperimentProposalAndAttestation(pool, bus, {
         companyId: company.companyId,
+        founderPrincipalId: company.founderPrincipalId,
         proposerPrincipalId: proposer.result.principalId,
         implementerPrincipalId: implementer.result.principalId,
         verifierPrincipalId: verifier.result.principalId,
+        artifactStore,
         scopeRef: 'packages/runtime/src/context/mig-target.ts',
         baselineHash,
         costCapMicroUsd: 200_000n,
         trafficCapBps: 2_000,
         rdCostMicroUsd: 30_000n,
         ciCostMicroUsd: 20_000n,
+        baselineDirectMicroUsd: 300_000n,
+        candidateDirectMicroUsd: 40_000n,
+        candidateMaintenanceMicroUsd: 40_000n,
         keyPrefix: 'grd-mig',
       });
       const migCanary = await issueSystemReleaseDecision(bus, {
@@ -1728,14 +2099,11 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
         expiresAtIso: '2099-01-01T00:00:00.000Z',
         initialTrafficBps: 500,
         rolloutPolicy: { initialTrafficBps: 500 },
-        fullCostComparison: {
-          baselineFullCostMicroUsd: microUsd(300_000n),
-          candidateMaintenanceMicroUsd: microUsd(40_000n),
-          candidateExecutionMicroUsd: microUsd(40_000n),
-        },
+        baselineMeasurementId: migSeed.baselineMeasurementId,
+        candidateMeasurementId: migSeed.candidateMeasurementId,
         qualityNonInferior: true,
         securityGatesPassed: true,
-      });
+      }, { artifactStore });
       const haltRes = await recordCanaryTelemetryAndGuard(bus, {
         companyId: company.companyId,
         actorPrincipalId: approver.result.principalId,
@@ -1793,14 +2161,11 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
           currentBaselineHash: baselineHash,
           expiresAtIso: '2099-01-01T00:00:00.000Z',
           rolloutPolicy: { initialTrafficBps: 500 },
-          fullCostComparison: {
-            baselineFullCostMicroUsd: microUsd(300_000n),
-            candidateMaintenanceMicroUsd: microUsd(40_000n),
-            candidateExecutionMicroUsd: microUsd(40_000n),
-          },
+          baselineMeasurementId: migSeed.baselineMeasurementId,
+          candidateMeasurementId: migSeed.candidateMeasurementId,
           qualityNonInferior: true,
           securityGatesPassed: true,
-        }),
+        }, { artifactStore }),
         'INVALID_STATE_TRANSITION',
       );
 
@@ -1828,17 +2193,22 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
       expect(typeof breachReplay.result.rollbackLog!.fencedWorkerEpoch).toBe('bigint');
 
       // 6. Security alert & quality regression trigger AUTO_ROLLBACK_QUARANTINE
-      const secSeed = await seedExperimentProposalAndAttestation(bus, {
+      const secSeed = await seedExperimentProposalAndAttestation(pool, bus, {
         companyId: company.companyId,
+        founderPrincipalId: company.founderPrincipalId,
         proposerPrincipalId: proposer.result.principalId,
         implementerPrincipalId: implementer.result.principalId,
         verifierPrincipalId: verifier.result.principalId,
+        artifactStore,
         scopeRef: 'packages/runtime/src/context/sec-alert-target.ts',
         baselineHash,
         costCapMicroUsd: 200_000n,
         trafficCapBps: 2_000,
         rdCostMicroUsd: 30_000n,
         ciCostMicroUsd: 20_000n,
+        baselineDirectMicroUsd: 300_000n,
+        candidateDirectMicroUsd: 40_000n,
+        candidateMaintenanceMicroUsd: 40_000n,
         keyPrefix: 'grd-sec-alert',
       });
       const secCanary = await issueSystemReleaseDecision(bus, {
@@ -1852,14 +2222,11 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
         expiresAtIso: '2099-01-01T00:00:00.000Z',
         initialTrafficBps: 500,
         rolloutPolicy: { initialTrafficBps: 500 },
-        fullCostComparison: {
-          baselineFullCostMicroUsd: microUsd(300_000n),
-          candidateMaintenanceMicroUsd: microUsd(40_000n),
-          candidateExecutionMicroUsd: microUsd(40_000n),
-        },
+        baselineMeasurementId: secSeed.baselineMeasurementId,
+        candidateMeasurementId: secSeed.candidateMeasurementId,
         qualityNonInferior: true,
         securityGatesPassed: true,
-      });
+      }, { artifactStore });
       const secBreach = await recordCanaryTelemetryAndGuard(bus, {
         companyId: company.companyId,
         actorPrincipalId: approver.result.principalId,
@@ -1883,9 +2250,15 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
       expect(secBreach.result.rollout.status).toBe('AUTO_ROLLED_BACK');
       expect(secBreach.result.proposal.status).toBe('QUARANTINED');
     });
+    } finally {
+      await rm(tempStoreDir, { recursive: true, force: true });
+    }
   }, 45_000);
 
   it('executes manual system rollback (PublishCapability human/service, incompatible migration halt ADV-11, XI-15) and enforces zero-receipt QueryAuthorizedView with BigInt revival and tenant isolation', async () => {
+    const tempStoreDir = await mkdtemp(join(tmpdir(), 'opc-m7-cr-t4-'));
+    const artifactStore = new LocalArtifactStore(tempStoreDir);
+    try {
     await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
       const companyA = await bootstrapCompany(pool, {
         companyName: 'M7 Manual & Query Alpha',
@@ -1942,17 +2315,22 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
         permissions: ['capability.publish', 'org.request.route', 'view.query'],
       });
 
-      const baselineHash = sha256Hex('baseline-manual-v1');
+      const baselineHash = sha256Hex(DEFAULT_BUILTIN_TS_BASELINE_SOURCE);
 
       // 1. Incompatible migration manual rollback halts first (ADV-11)
-      const incompatSeed = await seedExperimentProposalAndAttestation(bus, {
+      const incompatSeed = await seedExperimentProposalAndAttestation(pool, bus, {
         companyId: companyA.companyId,
+        founderPrincipalId: companyA.founderPrincipalId,
         proposerPrincipalId: proposer.result.principalId,
         implementerPrincipalId: implementer.result.principalId,
         verifierPrincipalId: opsService.result.principalId,
+        artifactStore,
         scopeRef: 'packages/runtime/src/context/incompat-manual.ts',
         baselineHash,
         dataMigrationCompatible: false,
+        baselineDirectMicroUsd: 300_000n,
+        candidateDirectMicroUsd: 40_000n,
+        candidateMaintenanceMicroUsd: 40_000n,
         keyPrefix: 'mq-incompat',
       });
       const incompatCanary = await issueSystemReleaseDecision(bus, {
@@ -1966,14 +2344,11 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
         expiresAtIso: '2099-01-01T00:00:00.000Z',
         initialTrafficBps: 500,
         rolloutPolicy: { initialTrafficBps: 500 },
-        fullCostComparison: {
-          baselineFullCostMicroUsd: microUsd(300_000n),
-          candidateMaintenanceMicroUsd: microUsd(40_000n),
-          candidateExecutionMicroUsd: microUsd(40_000n),
-        },
+        baselineMeasurementId: incompatSeed.baselineMeasurementId,
+        candidateMeasurementId: incompatSeed.candidateMeasurementId,
         qualityNonInferior: true,
         securityGatesPassed: true,
-      });
+      }, { artifactStore });
 
       // Agent blocked FORBIDDEN + DENY audit on executeManualSystemRollback
       const deniesBeforeAgentManual = await countDeniedAudits(pool, companyA.companyId);
@@ -2018,14 +2393,19 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
       expect(secondManualAfterHalt.result.rollbackLog.dataMigrationCompatible).toBe(false);
 
       // 2. Compatible manual rollback completes cleanly to QUARANTINED / ROLLED_BACK
-      const compatSeed = await seedExperimentProposalAndAttestation(bus, {
+      const compatSeed = await seedExperimentProposalAndAttestation(pool, bus, {
         companyId: companyA.companyId,
+        founderPrincipalId: companyA.founderPrincipalId,
         proposerPrincipalId: proposer.result.principalId,
         implementerPrincipalId: implementer.result.principalId,
         verifierPrincipalId: opsService.result.principalId,
+        artifactStore,
         scopeRef: 'packages/runtime/src/context/compat-manual.ts',
         baselineHash,
         dataMigrationCompatible: true,
+        baselineDirectMicroUsd: 300_000n,
+        candidateDirectMicroUsd: 40_000n,
+        candidateMaintenanceMicroUsd: 40_000n,
         keyPrefix: 'mq-compat',
       });
       const compatCanary = await issueSystemReleaseDecision(bus, {
@@ -2039,14 +2419,11 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
         expiresAtIso: '2099-01-01T00:00:00.000Z',
         initialTrafficBps: 500,
         rolloutPolicy: { initialTrafficBps: 500 },
-        fullCostComparison: {
-          baselineFullCostMicroUsd: microUsd(300_000n),
-          candidateMaintenanceMicroUsd: microUsd(40_000n),
-          candidateExecutionMicroUsd: microUsd(40_000n),
-        },
+        baselineMeasurementId: compatSeed.baselineMeasurementId,
+        candidateMeasurementId: compatSeed.candidateMeasurementId,
         qualityNonInferior: true,
         securityGatesPassed: true,
-      });
+      }, { artifactStore });
 
       await recordCanaryTelemetryAndGuard(bus, {
         companyId: companyA.companyId,
@@ -2183,5 +2560,8 @@ describe('M7 Task 5: 3-Domain SoD Release Decisions, baselineHash Drift, R-05 Fu
       });
       expect(betaRollouts.result).toHaveLength(0);
     });
+    } finally {
+      await rm(tempStoreDir, { recursive: true, force: true });
+    }
   }, 45_000);
 });

@@ -120,6 +120,7 @@ export interface CommandExecutionRequest<TResult> {
   readonly actorPrincipalId: PrincipalId;
   readonly idempotencyKey?: string;
   readonly payload: unknown;
+  readonly isolationLevel?: 'READ COMMITTED' | 'REPEATABLE READ' | undefined;
   readonly resolveAuthContext?: (tx: LockedCommandTx) => Promise<PartialAuthContextOverrides>;
   readonly handler: CommandHandler<TResult>;
 }
@@ -233,14 +234,49 @@ function isAgentExecutionRevoked(actor: TrustedActorSnapshot): boolean {
   );
 }
 
+export interface ExternalRecoveryAuthorityStateSnapshot {
+  readonly recoveryEpoch: number;
+  readonly activeOwnerTargetId: string | null;
+  readonly activeOwnerEpoch: number | null;
+  readonly previousActiveOwnerEpoch?: number | null | undefined;
+  readonly pendingPriorOwnerFencingTargetId?: string | null | undefined;
+}
+
+export interface ExternalRecoveryAuthorityReader {
+  readAuthorityState(companyId: CompanyId): Promise<ExternalRecoveryAuthorityStateSnapshot>;
+  advanceActiveOwnerEpoch?(
+    companyId: CompanyId,
+    expectedEpoch: number,
+    targetId: string,
+    nextEpoch: number,
+  ): Promise<ExternalRecoveryAuthorityStateSnapshot>;
+  withCompanyFence?<T>(companyId: CompanyId, fn: () => Promise<T>): Promise<T>;
+}
+
+export interface CommandBusOptions {
+  readonly recoveryAuthority?: ExternalRecoveryAuthorityReader | undefined;
+}
+
 /**
  * Deterministic PostgreSQL-backed Command Bus.
  * Every command executes inside a single `company_guard` `FOR UPDATE` transaction with
  * DB-backed principal/grant resolution, `@opc/domain` policy/SoD evaluation, RFC 8785 idempotency,
- * immutable receipt/audit persistence, and monotonic outbox event emission.
+ * immutable receipt/audit persistence, external recovery-authority split-brain fencing, and
+ * monotonic outbox event emission.
  */
 export class CommandBus {
-  constructor(private readonly pool: Pool) {}
+  readonly #recoveryAuthority: ExternalRecoveryAuthorityReader | undefined;
+
+  constructor(
+    private readonly pool: Pool,
+    options?: CommandBusOptions,
+  ) {
+    this.#recoveryAuthority = options?.recoveryAuthority;
+  }
+
+  get recoveryAuthority(): ExternalRecoveryAuthorityReader | undefined {
+    return this.#recoveryAuthority;
+  }
 
   async execute<TResult>(
     req: CommandExecutionRequest<TResult>,
@@ -267,54 +303,176 @@ export class CommandBus {
       payload: req.payload,
     });
 
-    return await withTransaction(this.pool, async (client) => {
-      // 1. Lock company_guard and read authoritative PostgreSQL clock_timestamp().
-      const guard = await lockCompanyGuard(client, validCompanyId);
+    const executeInTx = async (): Promise<CommandExecutionResult<TResult>> =>
+      await withTransaction(
+        this.pool,
+        async (client) => {
+          // 1. Lock company_guard and read authoritative PostgreSQL clock_timestamp().
+          const guard = await lockCompanyGuard(client, validCompanyId);
 
-      // 2. Load trusted principal & active grants from DB.
-      const actor = await loadTrustedActor(client, validCompanyId, validActorId);
+          // 2. Load trusted principal & active grants from DB.
+          const actor = await loadTrustedActor(client, validCompanyId, validActorId);
 
-      const tx: LockedCommandTx = {
-        client,
-        companyId: validCompanyId,
-        command: req.command,
-        actor,
-        guard,
-        nowMs: guard.nowMs,
-        nowIso: guard.nowIso,
-        requestHash,
-        ...(normalizedIdempotencyKey !== undefined
-          ? { idempotencyKey: normalizedIdempotencyKey }
-          : {}),
-      };
+          const tx: LockedCommandTx = {
+            client,
+            companyId: validCompanyId,
+            command: req.command,
+            actor,
+            guard,
+            nowMs: guard.nowMs,
+            nowIso: guard.nowIso,
+            requestHash,
+            ...(normalizedIdempotencyKey !== undefined
+              ? { idempotencyKey: normalizedIdempotencyKey }
+              : {}),
+          };
 
-      // 3. Resolve resource/lease anchors inside lock & evaluate @opc/domain authorization.
-      const authOverrides =
-        spec !== undefined && actor.active && req.resolveAuthContext !== undefined
-          ? await req.resolveAuthContext(tx)
-          : undefined;
+          // 3. Resolve resource/lease anchors inside lock & evaluate @opc/domain authorization.
+          const authOverrides =
+            spec !== undefined && actor.active && req.resolveAuthContext !== undefined
+              ? await req.resolveAuthContext(tx)
+              : undefined;
 
-      const resource: TrustedResourceContext = {
-        companyId: validCompanyId,
-        ...authOverrides?.resource,
-      };
-      const executionRevoked =
-        authOverrides?.executionRevoked ?? isAgentExecutionRevoked(actor);
+          const resource: TrustedResourceContext = {
+            companyId: validCompanyId,
+            ...authOverrides?.resource,
+          };
+          const executionRevoked =
+            authOverrides?.executionRevoked ?? isAgentExecutionRevoked(actor);
 
-      const authContext: TrustedAuthContext = {
-        command: req.command,
-        nowMs: guard.nowMs,
-        companyStopped: guard.stopped,
-        actor,
-        resource,
-        ...(executionRevoked ? { executionRevoked: true } : {}),
-        ...(authOverrides?.lease !== undefined ? { lease: authOverrides.lease } : {}),
-      };
+          // 2b. Check persisted continuity degradation tier atomically under company_guard lock.
+          let effectiveCompanyStopped = guard.stopped;
+          let blockedByReadOnly = false;
+          if (!effectiveCompanyStopped) {
+            const regRes = await client.query<{ readonly exists: string | null }>(
+              `SELECT to_regclass('opc.provider_continuity_plan')::text AS exists`,
+            );
+            if (regRes.rows[0]?.exists !== null && regRes.rows[0]?.exists !== undefined) {
+              const tierRes = await client.query<{ readonly degradation_tier: string }>(
+                `SELECT degradation_tier
+                 FROM opc.provider_continuity_plan
+                 WHERE company_id = $1
+                   AND degradation_tier IN ('SAFE_STOP', 'READ_ONLY')`,
+                [validCompanyId],
+              );
+              const hasSafeStop = tierRes.rows.some((r) => r.degradation_tier === 'SAFE_STOP');
+              const hasReadOnly = tierRes.rows.some((r) => r.degradation_tier === 'READ_ONLY');
+              const payloadAction =
+                typeof req.payload === 'object' && req.payload !== null
+                  ? (req.payload as Record<string, unknown>)['action']
+                  : undefined;
+              const isReleaseReservationCleanup =
+                req.command === 'RouteOrgRequest' && payloadAction === 'release_reservation';
 
-      const decision = evaluateCommandAuthorization(authContext);
-      if (!decision.allowed) {
-        throw new OpcError(decision.code, decision.reason);
-      }
+              if (hasSafeStop) {
+                // SAFE_STOP mirrors guard.stopped = true under COMMAND_POLICY_REGISTRY
+                // (allowing QueryAuthorizedView, StopCompany, RearmCompany, ReconcileFact, SettleUsage,
+                // plus release_reservation cleanup; PublishCapability is NOT permitted under SAFE_STOP).
+                if (!isReleaseReservationCleanup) {
+                  effectiveCompanyStopped = true;
+                }
+              } else if (hasReadOnly) {
+                // READ_ONLY permits allowWhenCompanyStopped commands, release_reservation cleanup,
+                // and human/service transition_degradation_tier recovery out of READ_ONLY.
+                const isReadOnlyAllowedRecovery =
+                  actor.kind !== 'agent' &&
+                  (req.command === 'RouteOrgRequest' || req.command === 'PublishCapability') &&
+                  payloadAction === 'transition_degradation_tier';
+                if (!isReleaseReservationCleanup && !isReadOnlyAllowedRecovery) {
+                  effectiveCompanyStopped = true;
+                  blockedByReadOnly = true;
+                }
+              }
+            }
+          }
+
+          const authContext: TrustedAuthContext = {
+            command: req.command,
+            nowMs: guard.nowMs,
+            companyStopped: effectiveCompanyStopped,
+            actor,
+            resource,
+            ...(executionRevoked ? { executionRevoked: true } : {}),
+            ...(authOverrides?.lease !== undefined ? { lease: authOverrides.lease } : {}),
+          };
+
+          const decision = evaluateCommandAuthorization(authContext);
+          if (!decision.allowed) {
+            if (decision.code === 'COMPANY_STOPPED' && blockedByReadOnly) {
+              throw new OpcError(
+                'COMPANY_STOPPED',
+                'Company continuity plan is in READ_ONLY degradation tier',
+              );
+            }
+            throw new OpcError(decision.code, decision.reason);
+          }
+
+          // 3b. External recovery authority split-brain fencing (B2 F-008 / F-002 / F-003):
+          // For protected mutating commands (disallowed when stopped), fail closed if a recorded
+          // failover site lacks its external authority, and verify recovery_epoch + ownership
+          // while holding the per-company authority fence across the PostgreSQL COMMIT.
+          if (spec !== undefined && spec.mutating && !spec.allowWhenCompanyStopped) {
+            if (this.#recoveryAuthority === undefined) {
+              if (guard.drHandoverTargetId !== null) {
+                throw new OpcError(
+                  'FENCING_EPOCH_STALE',
+                  `External recovery authority is required for protected mutations on failover site '${guard.drHandoverTargetId}'`,
+                  {
+                    companyId: validCompanyId,
+                    localTargetId: guard.drHandoverTargetId,
+                    localRecoveryEpoch: guard.recoveryEpoch,
+                  },
+                );
+              }
+            } else {
+              const authority = await this.#recoveryAuthority.readAuthorityState(validCompanyId);
+              if (authority.recoveryEpoch > guard.recoveryEpoch) {
+                throw new OpcError(
+                  'FENCING_EPOCH_STALE',
+                  `Site recovery_epoch (${guard.recoveryEpoch}) has been superseded by external recovery authority epoch (${authority.recoveryEpoch})`,
+                  {
+                    companyId: validCompanyId,
+                    localRecoveryEpoch: guard.recoveryEpoch,
+                    authorityRecoveryEpoch: authority.recoveryEpoch,
+                    authorityOwnerTargetId: authority.activeOwnerTargetId,
+                  },
+                );
+              }
+              if (
+                authority.activeOwnerTargetId !== null &&
+                authority.activeOwnerTargetId !== guard.drHandoverTargetId
+              ) {
+                throw new OpcError(
+                  'FENCING_EPOCH_STALE',
+                  `External recovery authority active ownership belongs to target '${authority.activeOwnerTargetId}', fencing this site`,
+                  {
+                    companyId: validCompanyId,
+                    localTargetId: guard.drHandoverTargetId,
+                    authorityOwnerTargetId: authority.activeOwnerTargetId,
+                    authorityOwnerEpoch: authority.activeOwnerEpoch,
+                  },
+                );
+              }
+              if (
+                guard.drHandoverTargetId !== null &&
+                (authority.activeOwnerTargetId !== guard.drHandoverTargetId ||
+                  authority.activeOwnerEpoch !== guard.recoveryEpoch ||
+                  authority.pendingPriorOwnerFencingTargetId === guard.drHandoverTargetId)
+              ) {
+                throw new OpcError(
+                  'FENCING_EPOCH_STALE',
+                  `Site target '${guard.drHandoverTargetId}' does not hold active external recovery authority ownership at recovery_epoch ${guard.recoveryEpoch}`,
+                  {
+                    companyId: validCompanyId,
+                    localTargetId: guard.drHandoverTargetId,
+                    localRecoveryEpoch: guard.recoveryEpoch,
+                    authorityOwnerTargetId: authority.activeOwnerTargetId,
+                    authorityOwnerEpoch: authority.activeOwnerEpoch,
+                  },
+                );
+              }
+            }
+          }
 
       // 4. Idempotency receipt check for mutating commands (and any command specifying idempotencyKey).
       const shouldTrackReceipt =
@@ -425,7 +583,18 @@ export class CommandBus {
         requestHash,
         result: output.result,
       };
-    });
+        },
+        req.isolationLevel !== undefined ? { isolationLevel: req.isolationLevel } : undefined,
+      );
+
+    if (
+      spec !== undefined &&
+      spec.mutating &&
+      this.#recoveryAuthority?.withCompanyFence !== undefined
+    ) {
+      return await this.#recoveryAuthority.withCompanyFence(validCompanyId, executeInTx);
+    }
+    return await executeInTx();
   }
 
   /**

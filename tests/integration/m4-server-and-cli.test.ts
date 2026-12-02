@@ -24,7 +24,9 @@ import {
   withIsolatedTestDb,
 } from '../../packages/kernel/src/index.js';
 import {
+  FileExternalEpochAnchor,
   authorizeCustomerCommitment,
+  createEphemeralPgRestoreTarget,
   createProduct,
   createProject,
   createVerifiedBackupSnapshot,
@@ -1269,6 +1271,16 @@ describe('M4 Task 7: Control Plane M4 API, opc CLI & Founder Console v1.0', () =
           pool,
           bus,
           artifactStore,
+          drDeps: {
+            epochAnchor: new FileExternalEpochAnchor(join(storeDir, 'dr-anchors')),
+            createRestoreTarget: async ({ drillId }) =>
+              await createEphemeralPgRestoreTarget({
+                sourcePool: pool,
+                migrationsDir: REPO_MIGRATIONS_DIR,
+                label: `m4http_${drillId.slice(0, 6)}`,
+              }),
+            migrationsDir: REPO_MIGRATIONS_DIR,
+          },
           consoleDistDir: tempConsoleDistDir,
         });
         const founderHeaders = { authorization: `Bearer ${seeded.founderToken!}` };
@@ -1838,146 +1850,6 @@ describe('M4 Task 7: Control Plane M4 API, opc CLI & Founder Console v1.0', () =
             reconciliationInventoryRef: 'dr:cli-http-inv',
           });
 
-          // CLI opc dr drill & opc rearm in direct-DB mode (both --no-fence-old-site KEEP_STOPPED and fenced REARM_CANDIDATE + CAS 409)
-          const cliPreStopBkpDb = await runCli(
-            [
-              'dr',
-              'backup',
-              '--artifact-dir',
-              storeDir,
-              '--idempotency-key',
-              'cli-bkp-prestop-db',
-              '--token',
-              founderToken,
-            ],
-            { pool },
-          );
-          expect(cliPreStopBkpDb.exitCode, cliPreStopBkpDb.stderr).toBe(0);
-          const preStopDbBkp = JSON.parse(cliPreStopBkpDb.stdout) as {
-            snapshotId: string;
-            recoveryEpochAtBackup: number;
-          };
-
-          await stopCompany(bus, {
-            companyId: seeded.companyId,
-            actorPrincipalId: seeded.founderPrincipalId,
-            idempotencyKey: 'cli-dr-stop-db',
-            reason: 'Pre CLI DB DR drill',
-          });
-
-          const cliDrillDbUnfenced = await runCli(
-            [
-              'dr',
-              'drill',
-              '--backup-snapshot-id',
-              preStopDbBkp.snapshotId,
-              '--external-anchor-epoch',
-              String(preStopDbBkp.recoveryEpochAtBackup),
-              '--reconciliation-inventory-ref',
-              'dr:cli-db-unfenced',
-              '--approval-ref',
-              'appr:cli-dr-db-unfence',
-              '--no-fence-old-site',
-              '--artifact-dir',
-              storeDir,
-              '--idempotency-key',
-              'cli-drill-db-unfence',
-              '--token',
-              founderToken,
-            ],
-            { pool },
-          );
-          expect(cliDrillDbUnfenced.exitCode, cliDrillDbUnfenced.stderr).toBe(0);
-          const unFencedParsed = JSON.parse(cliDrillDbUnfenced.stdout) as {
-            verdict: string;
-            newRecoveryEpoch: number;
-            guards: { oldSiteFenced: boolean };
-          };
-          expect(unFencedParsed).toMatchObject({
-            verdict: 'KEEP_STOPPED',
-            guards: { oldSiteFenced: false },
-          });
-
-          const cliDrillDbFenced = await runCli(
-            [
-              'dr',
-              'drill',
-              '--backup-snapshot-id',
-              preStopDbBkp.snapshotId,
-              '--external-anchor-epoch',
-              String(unFencedParsed.newRecoveryEpoch),
-              '--reconciliation-inventory-ref',
-              'dr:cli-db-inv',
-              '--approval-ref',
-              'appr:cli-dr-db-fence',
-              '--artifact-dir',
-              storeDir,
-              '--idempotency-key',
-              'cli-drill-db-fence',
-              '--token',
-              founderToken,
-            ],
-            { pool },
-          );
-          expect(cliDrillDbFenced.exitCode, cliDrillDbFenced.stderr).toBe(0);
-          const drillDbParsed = JSON.parse(cliDrillDbFenced.stdout) as {
-            verdict: string;
-            stopEpochAfterDrill: number;
-            newRecoveryEpoch: number;
-          };
-          expect(drillDbParsed.verdict).toBe('REARM_CANDIDATE');
-          expect(drillDbParsed.newRecoveryEpoch).toBe(unFencedParsed.newRecoveryEpoch + 1);
-
-          const cliRearmDbStale = await runCli(
-            [
-              'rearm',
-              '--expected-stop-epoch',
-              String(drillDbParsed.stopEpochAfterDrill),
-              '--expected-recovery-epoch',
-              String(drillDbParsed.newRecoveryEpoch - 1),
-              '--approval-ref',
-              'appr:cli-rearm-db',
-              '--reconciliation-inventory-ref',
-              'dr:cli-db-inv',
-              '--idempotency-key',
-              'cli-rearm-db-stale',
-              '--token',
-              founderToken,
-            ],
-            { pool },
-          );
-          expect(cliRearmDbStale.exitCode).toBe(1);
-          expect(JSON.parse(cliRearmDbStale.stderr)).toMatchObject({
-            error: { code: 'CONFLICT_CAS' },
-          });
-
-          const cliRearmDbValid = await runCli(
-            [
-              'rearm',
-              '--expected-stop-epoch',
-              String(drillDbParsed.stopEpochAfterDrill),
-              '--expected-recovery-epoch',
-              String(drillDbParsed.newRecoveryEpoch),
-              '--approval-ref',
-              'appr:cli-rearm-db',
-              '--reconciliation-inventory-ref',
-              'dr:cli-db-inv',
-              '--reason',
-              'CLI DB recovery complete',
-              '--idempotency-key',
-              'cli-rearm-db-valid',
-              '--token',
-              founderToken,
-            ],
-            { pool },
-          );
-          expect(cliRearmDbValid.exitCode, cliRearmDbValid.stderr).toBe(0);
-          expect(JSON.parse(cliRearmDbValid.stdout)).toMatchObject({
-            stopped: false,
-            recoveryEpoch: drillDbParsed.newRecoveryEpoch + 1,
-            reconciliationInventoryRef: 'dr:cli-db-inv',
-          });
-
           // M4 CLI validation & auth error cases
           const cliErrorCases: Array<{ args: string[]; expectedCode: string }> = [
             { args: ['business', 'unknown', '--token', founderToken], expectedCode: 'VALIDATION_ERROR' },
@@ -1994,7 +1866,7 @@ describe('M4 Task 7: Control Plane M4 API, opc CLI & Founder Console v1.0', () =
                 'dr',
                 'drill',
                 '--backup-snapshot-id',
-                preStopDbBkp.snapshotId,
+                cliDbBkp.snapshotId,
                 '--external-anchor-epoch',
                 '1',
                 '--reconciliation-inventory-ref',
@@ -2037,6 +1909,163 @@ describe('M4 Task 7: Control Plane M4 API, opc CLI & Founder Console v1.0', () =
         } finally {
           await app.close();
         }
+      });
+    } finally {
+      await rm(storeDir, { recursive: true, force: true });
+    }
+  });
+
+  it('executes direct-DB CLI opc dr drill (--no-fence-old-site KEEP_STOPPED and fenced REARM_CANDIDATE) and opc rearm CAS', async () => {
+    const storeDir = await mkdtemp(join(tmpdir(), 'opc-m4-cli-dr-db-'));
+    try {
+      await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+        const bus = new CommandBus(pool);
+        const seeded = await bootstrapCompany(pool, {
+          companyName: 'M4 Direct-DB CLI DR Corp',
+          capMicroUsd: microUsd(20_000_000n),
+          quotaPolicy: { maxAgents: 10, maxRequests: 10, maxQueued: 20, maxWaitMs: 5_000 },
+          idempotencyKey: 'm4-db-dr-boot',
+        });
+        const founderToken = seeded.founderToken!;
+
+        const cliPreStopBkpDb = await runCli(
+          [
+            'dr',
+            'backup',
+            '--artifact-dir',
+            storeDir,
+            '--idempotency-key',
+            'cli-bkp-prestop-db',
+            '--token',
+            founderToken,
+          ],
+          { pool },
+        );
+        expect(cliPreStopBkpDb.exitCode, cliPreStopBkpDb.stderr).toBe(0);
+        const preStopDbBkp = JSON.parse(cliPreStopBkpDb.stdout) as {
+          snapshotId: string;
+          recoveryEpochAtBackup: number;
+        };
+
+        await stopCompany(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'cli-dr-stop-db',
+          reason: 'Pre CLI DB DR drill',
+        });
+
+        const cliDrillDbUnfenced = await runCli(
+          [
+            'dr',
+            'drill',
+            '--backup-snapshot-id',
+            preStopDbBkp.snapshotId,
+            '--external-anchor-epoch',
+            String(preStopDbBkp.recoveryEpochAtBackup),
+            '--reconciliation-inventory-ref',
+            'dr:cli-db-unfenced',
+            '--approval-ref',
+            'appr:cli-dr-db-unfence',
+            '--no-fence-old-site',
+            '--artifact-dir',
+            storeDir,
+            '--idempotency-key',
+            'cli-drill-db-unfence',
+            '--token',
+            founderToken,
+          ],
+          { pool },
+        );
+        expect(cliDrillDbUnfenced.exitCode, cliDrillDbUnfenced.stderr).toBe(0);
+        const unFencedParsed = JSON.parse(cliDrillDbUnfenced.stdout) as {
+          verdict: string;
+          newRecoveryEpoch: number;
+          guards: { oldSiteFenced: boolean };
+        };
+        expect(unFencedParsed).toMatchObject({
+          verdict: 'KEEP_STOPPED',
+          guards: { oldSiteFenced: false },
+        });
+
+        const cliDrillDbFenced = await runCli(
+          [
+            'dr',
+            'drill',
+            '--backup-snapshot-id',
+            preStopDbBkp.snapshotId,
+            '--external-anchor-epoch',
+            String(unFencedParsed.newRecoveryEpoch),
+            '--reconciliation-inventory-ref',
+            'dr:cli-db-inv',
+            '--approval-ref',
+            'appr:cli-dr-db-fence',
+            '--artifact-dir',
+            storeDir,
+            '--idempotency-key',
+            'cli-drill-db-fence',
+            '--token',
+            founderToken,
+          ],
+          { pool },
+        );
+        expect(cliDrillDbFenced.exitCode, cliDrillDbFenced.stderr).toBe(0);
+        const drillDbParsed = JSON.parse(cliDrillDbFenced.stdout) as {
+          verdict: string;
+          stopEpochAfterDrill: number;
+          newRecoveryEpoch: number;
+        };
+        expect(drillDbParsed.verdict).toBe('REARM_CANDIDATE');
+        expect(drillDbParsed.newRecoveryEpoch).toBe(unFencedParsed.newRecoveryEpoch + 1);
+
+        const cliRearmDbStale = await runCli(
+          [
+            'rearm',
+            '--expected-stop-epoch',
+            String(drillDbParsed.stopEpochAfterDrill),
+            '--expected-recovery-epoch',
+            String(drillDbParsed.newRecoveryEpoch - 1),
+            '--approval-ref',
+            'appr:cli-rearm-db',
+            '--reconciliation-inventory-ref',
+            'dr:cli-db-inv',
+            '--idempotency-key',
+            'cli-rearm-db-stale',
+            '--token',
+            founderToken,
+          ],
+          { pool },
+        );
+        expect(cliRearmDbStale.exitCode).toBe(1);
+        expect(JSON.parse(cliRearmDbStale.stderr)).toMatchObject({
+          error: { code: 'CONFLICT_CAS' },
+        });
+
+        const cliRearmDbValid = await runCli(
+          [
+            'rearm',
+            '--expected-stop-epoch',
+            String(drillDbParsed.stopEpochAfterDrill),
+            '--expected-recovery-epoch',
+            String(drillDbParsed.newRecoveryEpoch),
+            '--approval-ref',
+            'appr:cli-rearm-db',
+            '--reconciliation-inventory-ref',
+            'dr:cli-db-inv',
+            '--reason',
+            'CLI DB recovery complete',
+            '--idempotency-key',
+            'cli-rearm-db-valid',
+            '--token',
+            founderToken,
+          ],
+          { pool },
+        );
+        expect(cliRearmDbValid.exitCode, cliRearmDbValid.stderr).toBe(0);
+        expect(JSON.parse(cliRearmDbValid.stdout)).toMatchObject({
+          stopped: false,
+          recoveryEpoch: drillDbParsed.newRecoveryEpoch + 1,
+          reconciliationInventoryRef: 'dr:cli-db-inv',
+        });
       });
     } finally {
       await rm(storeDir, { recursive: true, force: true });

@@ -16,6 +16,7 @@ import {
   recordCapabilityEvaluation,
   recordExecutionExperience,
   registerCapabilityVersion,
+  registerSystemScopeBaseline,
   runSelfDiagnosisScan,
   transitionCapabilityVersion,
 } from '../../packages/evolution/src/index.js';
@@ -378,6 +379,54 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
       });
       expect(sloSnap.result.sloPassed).toBe(false);
 
+      // Seed a live PG16 CRITICAL SLO snapshot with > MAX_SAFE_INTEGER BigInt cost & reusable slug match
+      const hugeBigIntCost = microUsd(9_007_199_254_740_993n);
+      const bigOpWindow = await registerOperationWindow(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'diag-op-win-bigint',
+        name: 'Context Cache Deduper BigInt SLO',
+        businessScope: 'context-cache-deduper',
+        windowDays: 30,
+        baselineRef: 'release:v1.0.0',
+        metricPolicyVersion: 'slo-v1',
+        objectives: {
+          minRequiredSamples: 1,
+          sloTargetSuccessBps: 9500,
+          maxUnknownRateBps: 200,
+          maxP95Ms: 400,
+          maxRpoMs: 5000,
+          maxRtoMs: 30000,
+        },
+        ownerPrincipalId: proposerAgent.result.principalId,
+        evaluatorPrincipalId: reviewerHuman.result.principalId,
+        startImmediately: true,
+      });
+      const bigSloSnapId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.slo_observation_snapshot (
+           company_id, id, window_id, cutoff_at, sample_count,
+           p50_ms, p95_ms, p99_ms, error_budget_remaining_bps, burn_rate_bps, unknown_count,
+           measured_rpo_ms, measured_rto_ms, cold_start_cost_micro_usd, reuse_cost_micro_usd,
+           human_minutes, cognitive_health_json, slo_passed, eligible_for_promotion,
+           snapshot_digest, recorded_by_principal_id
+         ) VALUES (
+           $1, $2, $3, clock_timestamp(), 4,
+           80, 320, 480, -250, 1200, 0,
+           1000, 2000, $4, 0,
+           5, '{}'::jsonb, false, false,
+           $5, $6
+         )`,
+        [
+          companyA.companyId,
+          bigSloSnapId,
+          bigOpWindow.result.windowId,
+          hugeBigIntCost.toString(),
+          sha256Hex('big-slo-snap'),
+          reviewerHuman.result.principalId,
+        ],
+      );
+
       // 3. Seed M3 execution_experience failures & repetitions (EXECUTION_FRICTION)
       await recordExecutionExperience(bus, embedder, {
         companyId: companyA.companyId,
@@ -455,9 +504,8 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
       });
 
       // 6. Execute runSelfDiagnosisScan with extraSignals including:
-      //    - a valid extra signal with > MAX_SAFE_INTEGER BigInt cost
+      //    - an unverified caller extra signal (B4 F-005: MUST be rejected into rejectedSignals, never persisted!)
       //    - two speculative zero-evidence / zero-occurrence signals that MUST be rejected!
-      const hugeBigIntCost = microUsd(9_007_199_254_740_993n);
       const scanRes = await runSelfDiagnosisScan(bus, {
         companyId: companyA.companyId,
         actorPrincipalId: proposerAgent.result.principalId,
@@ -475,7 +523,7 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
             measuredCostMicroUsd: hugeBigIntCost,
             latencyP95Ms: 320,
             occurrenceCount: 4,
-            summary: 'Exact BigInt cost spike in context-cache-deduper',
+            summary: 'Unverified caller BigInt cost spike in context-cache-deduper',
           },
           {
             signalKey: 'speculative-no-evidence',
@@ -504,7 +552,7 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
       expect(scanRes.replayed).toBe(false);
       expect(scanRes.result.activeCapabilityCount).toBe(1);
 
-      // Speculative signals rejected and NOT persisted to DB
+      // Unverified caller signal & speculative signals rejected and NOT persisted to DB
       expect(scanRes.result.rejectedSignals).toEqual([
         {
           signalKey: 'speculative-no-evidence',
@@ -518,11 +566,17 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
           severity: 'HIGH',
           reasons: ['missing_reproducible_evidence', 'zero_occurrence_count'],
         },
+        {
+          signalKey: 'extra-bigint-critical',
+          source: 'COMPLEXITY_COST',
+          severity: 'CRITICAL',
+          reasons: ['unverified_caller_signal'],
+        },
       ]);
 
       const dbSpeculative = await pool.query(
         `SELECT id FROM opc.self_diagnosis_finding
-         WHERE company_id = $1 AND signal_key IN ('speculative-no-evidence', 'speculative-zero-occ')`,
+         WHERE company_id = $1 AND signal_key IN ('extra-bigint-critical', 'speculative-no-evidence', 'speculative-zero-occ')`,
         [companyA.companyId],
       );
       expect(dbSpeculative.rows).toHaveLength(0);
@@ -533,9 +587,9 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
         expect(sources.has(expectedSource), `Missing signal source ${expectedSource}`).toBe(true);
       }
 
-      // Deterministic ranking: CRITICAL first, highest BigInt measuredCostMicroUsd first
+      // Deterministic ranking: CRITICAL first, highest BigInt measuredCostMicroUsd first (from live PG16 SLO snapshot!)
       const firstFinding = scanRes.result.findings[0]!;
-      expect(firstFinding.signalKey).toBe('extra-bigint-critical');
+      expect(firstFinding.signalKey).toBe(`slo_burn:${bigSloSnapId}`);
       expect(firstFinding.measuredCostMicroUsd).toBe(hugeBigIntCost);
       expect(typeof firstFinding.measuredCostMicroUsd).toBe('bigint');
 
@@ -547,7 +601,9 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
       expect(firstFinding.reusableCapabilitySlugs).not.toContain('disabled-context-cache');
 
       // Verify SLO_BURN, EXECUTION_FRICTION, REPLAY_DIVERGENCE, COMPLEXITY_COST evidence refs
-      const sloFinding = scanRes.result.findings.find((f) => f.signalSource === 'SLO_BURN');
+      const sloFinding = scanRes.result.findings.find(
+        (f) => f.signalKey === `slo_burn:${sloSnap.result.snapshotId}`,
+      );
       expect(sloFinding?.evidenceRefs).toContain(`slo_snapshot:${sloSnap.result.snapshotId}`);
       expect(sloFinding?.evidenceRefs).toContain(`operation_window:${opWindow.result.windowId}`);
       expect(sloFinding?.severity).toBe('CRITICAL');
@@ -612,7 +668,7 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
             measuredCostMicroUsd: hugeBigIntCost,
             latencyP95Ms: 320,
             occurrenceCount: 4,
-            summary: 'Exact BigInt cost spike in context-cache-deduper',
+            summary: 'Unverified caller BigInt cost spike in context-cache-deduper',
           },
           {
             signalKey: 'speculative-no-evidence',
@@ -682,7 +738,7 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
       expect(allListed.operation).toBe('QueryAuthorizedView');
       expect(allListed.commandId).toBeNull();
       expect(allListed.result).toHaveLength(scanRes.result.findings.length);
-      const bigListed = allListed.result.find((f) => f.signalKey === 'extra-bigint-critical');
+      const bigListed = allListed.result.find((f) => f.signalKey === `slo_burn:${bigSloSnapId}`);
       expect(bigListed?.measuredCostMicroUsd).toBe(hugeBigIntCost);
       expect(typeof bigListed?.measuredCostMicroUsd).toBe('bigint');
 
@@ -750,22 +806,136 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
         permissions: ['org.request.route', 'view.query'],
       });
 
+      const candidateScope = 'packages/runtime/src/context/cache-helper.ts';
+      const baselineHash = sha256Hex('release-v1.4.0-baseline');
+      const overflowScope = 'packages/runtime/src/cache/overflow-target.ts';
+
+      // Register trusted scope baselines (human/service only)
+      const regCandBase = await registerSystemScopeBaseline(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'prop-reg-base-cand',
+        scopeRef: candidateScope,
+        baselineHash,
+        activeReleaseRef: 'v1.4.0',
+      });
+      expect(regCandBase.result.activeArtifactRef).toBeNull();
+      expect(regCandBase.result.activeArtifactSha256).toBeNull();
+      expect(regCandBase.result.scopeHalted).toBe(false);
+      expect(regCandBase.result.version).toBe(1);
+
+      const overflowArtifactSha = sha256Hex('release-v1.4.0-overflow-artifact');
+      const overflowArtifactRef = `blobs/${overflowArtifactSha.slice(0, 2)}/${overflowArtifactSha}`;
+      const regOverflowBase = await registerSystemScopeBaseline(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'prop-reg-base-overflow',
+        scopeRef: overflowScope,
+        baselineHash,
+        activeReleaseRef: 'v1.4.0',
+        artifactRef: overflowArtifactRef,
+        artifactSha256: overflowArtifactSha,
+      });
+      expect(regOverflowBase.result.activeArtifactRef).toBe(overflowArtifactRef);
+      expect(regOverflowBase.result.activeArtifactSha256).toBe(overflowArtifactSha);
+
+      const baselineHistoryRes = await pool.query<{
+        readonly scope_ref: string;
+        readonly baseline_hash: string;
+        readonly release_ref: string;
+        readonly artifact_ref: string | null;
+        readonly artifact_sha256: string | null;
+        readonly sequence_no: string;
+      }>(
+        `SELECT scope_ref, baseline_hash, release_ref, artifact_ref, artifact_sha256, sequence_no::text AS sequence_no
+         FROM opc.system_scope_baseline_history
+         WHERE company_id = $1
+         ORDER BY scope_ref ASC, sequence_no ASC`,
+        [companyA.companyId],
+      );
+      expect(baselineHistoryRes.rows).toEqual([
+        {
+          scope_ref: overflowScope,
+          baseline_hash: baselineHash,
+          release_ref: 'v1.4.0',
+          artifact_ref: overflowArtifactRef,
+          artifact_sha256: overflowArtifactSha,
+          sequence_no: '1',
+        },
+        {
+          scope_ref: candidateScope,
+          baseline_hash: baselineHash,
+          release_ref: 'v1.4.0',
+          artifact_ref: null,
+          artifact_sha256: null,
+          sequence_no: '1',
+        },
+      ]);
+
+      // Seed real PG16 telemetry for Company A (SLO burn) and Company B (Tech Debt)
+      const winA = await registerOperationWindow(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'prop-win-a',
+        name: 'Cache Helper SLO Window',
+        businessScope: candidateScope,
+        windowDays: 30,
+        baselineRef: 'v1.4.0',
+        metricPolicyVersion: 'slo-v1',
+        objectives: {
+          minRequiredSamples: 1,
+          sloTargetSuccessBps: 9500,
+          maxUnknownRateBps: 200,
+          maxP95Ms: 400,
+          maxRpoMs: 5000,
+          maxRtoMs: 30000,
+        },
+        ownerPrincipalId: proposerAgent.result.principalId,
+        evaluatorPrincipalId: companyA.founderPrincipalId,
+        startImmediately: true,
+      });
+      const sloSnapAId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.slo_observation_snapshot (
+           company_id, id, window_id, cutoff_at, sample_count,
+           p50_ms, p95_ms, p99_ms, error_budget_remaining_bps, burn_rate_bps, unknown_count,
+           measured_rpo_ms, measured_rto_ms, cold_start_cost_micro_usd, reuse_cost_micro_usd,
+           human_minutes, cognitive_health_json, slo_passed, eligible_for_promotion,
+           snapshot_digest, recorded_by_principal_id
+         ) VALUES (
+           $1, $2, $3, clock_timestamp(), 15,
+           120, 650, 820, 200, 750, 0,
+           1000, 2000, 250000, 150000,
+           5, '{}'::jsonb, false, false,
+           $4, $5
+         )`,
+        [
+          companyA.companyId,
+          sloSnapAId,
+          winA.result.windowId,
+          sha256Hex('prop-slo-snap-a'),
+          companyA.founderPrincipalId,
+        ],
+      );
+
+      await registerTechDebtItem(bus, {
+        companyId: companyB.companyId,
+        actorPrincipalId: companyB.founderPrincipalId,
+        idempotencyKey: 'prop-td-b',
+        assetRef: 'packages/runtime/src/other/tenant-b-debt.ts',
+        assetKind: 'MODULE',
+        criticality: 'STANDARD',
+        ownerPrincipalId: companyB.founderPrincipalId,
+        purpose: 'Tenant B finding',
+        maintenanceCommitment: 'Tenant B maintenance',
+        exitCriteria: 'Done',
+        upkeepCostMicroUsd: microUsd(200_000n),
+      });
+
       const scanA = await runSelfDiagnosisScan(bus, {
         companyId: companyA.companyId,
         actorPrincipalId: proposerAgent.result.principalId,
         idempotencyKey: 'prop-scan-a',
-        extraSignals: [
-          {
-            signalKey: 'cache-latency-hotspot',
-            source: 'SLO_BURN',
-            severity: 'HIGH',
-            evidenceRefs: ['slo_snapshot:win-cache-1', 'trace://cache-span-42'],
-            measuredCostMicroUsd: microUsd(400_000n),
-            latencyP95Ms: 650,
-            occurrenceCount: 15,
-            summary: 'Context cache helper p95 regression',
-          },
-        ],
       });
       const findingA = scanA.result.findings[0]!;
 
@@ -773,23 +943,8 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
         companyId: companyB.companyId,
         actorPrincipalId: companyB.founderPrincipalId,
         idempotencyKey: 'prop-scan-b',
-        extraSignals: [
-          {
-            signalKey: 'tenant-b-hotspot',
-            source: 'COMPLEXITY_COST',
-            severity: 'MEDIUM',
-            evidenceRefs: ['tech_debt:tb-1'],
-            measuredCostMicroUsd: microUsd(200_000n),
-            latencyP95Ms: 120,
-            occurrenceCount: 3,
-            summary: 'Tenant B finding',
-          },
-        ],
       });
       const findingB = scanB.result.findings[0]!;
-
-      const candidateScope = 'packages/runtime/src/context/cache-helper.ts';
-      const baselineHash = sha256Hex('release-v1.4.0-baseline');
 
       // Seed valid reverse lineage dependents on candidateScope
       await addLineageEdge(bus, {
@@ -823,7 +978,7 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
         mutexGroup: 'mutex-context-router',
         coupledSubsystems: ['context', 'router'],
         riskLevel: 'HIGH',
-        evidenceRefs: ['bench://context-cache-p95'],
+        evidenceRefs: [`slo_snapshot:${sloSnapAId}`, `system_scope_baseline:${candidateScope}`],
         targetMetrics: { targetP95Ms: 220, expectedSavingsMicroUsd: '350000' },
         costCapMicroUsd: hugeCostCap,
         trafficCapBps: 2500,
@@ -855,9 +1010,9 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
       expect(created.result.trafficCapBps).toBe(2500);
       expect(created.result.evidenceRefs).toEqual(
         expect.arrayContaining([
-          'bench://context-cache-p95',
-          'slo_snapshot:win-cache-1',
-          'trace://cache-span-42',
+          `slo_snapshot:${sloSnapAId}`,
+          `operation_window:${winA.result.windowId}`,
+          `system_scope_baseline:${candidateScope}`,
         ]),
       );
 
@@ -899,7 +1054,7 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
         mutexGroup: 'mutex-context-router',
         coupledSubsystems: ['context', 'router'],
         riskLevel: 'HIGH',
-        evidenceRefs: ['bench://context-cache-p95'],
+        evidenceRefs: [`slo_snapshot:${sloSnapAId}`, `system_scope_baseline:${candidateScope}`],
         targetMetrics: { targetP95Ms: 220, expectedSavingsMicroUsd: '350000' },
         costCapMicroUsd: hugeCostCap,
         trafficCapBps: 2500,
@@ -939,7 +1094,7 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
             baselineHash,
             scopeRef: protectedScopes[i]!,
             riskLevel: 'HIGH',
-            evidenceRefs: ['slo_snapshot:win-cache-1'],
+            evidenceRefs: [`slo_snapshot:${sloSnapAId}`],
             targetMetrics: { p95TargetMs: 100 },
             costCapMicroUsd: microUsd(100_000n),
             trafficCapBps: 500,
@@ -965,7 +1120,7 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
           baselineHash,
           scopeRef: candidateScope,
           riskLevel: 'HIGH',
-          evidenceRefs: ['slo_snapshot:win-cache-1'],
+          evidenceRefs: [`slo_snapshot:${sloSnapAId}`],
           targetMetrics: { p95TargetMs: 100 },
           costCapMicroUsd: microUsd(100_000n),
           trafficCapBps: 500,
@@ -1018,7 +1173,7 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
           mutexGroup: null,
           coupledSubsystems: ['context', 'router'],
           riskLevel: 'HIGH',
-          evidenceRefs: ['slo_snapshot:win-cache-1'],
+          evidenceRefs: [`slo_snapshot:${sloSnapAId}`],
           targetMetrics: { p95TargetMs: 150 },
           costCapMicroUsd: microUsd(100_000n),
           trafficCapBps: 500,
@@ -1032,7 +1187,6 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
       expect(await countDeniedAudits(pool, companyA.companyId)).toBe(deniesBeforeCoupled + 1);
 
       // 5. Reject reverse lineage overflow (> maxLineageNodes) fail-closed with FORBIDDEN + DENY audit
-      const overflowScope = 'packages/runtime/src/cache/overflow-target.ts';
       for (let i = 0; i < 6; i += 1) {
         await addLineageEdge(bus, {
           companyId: companyA.companyId,
@@ -1055,7 +1209,7 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
           baselineHash,
           scopeRef: overflowScope,
           riskLevel: 'HIGH',
-          evidenceRefs: ['slo_snapshot:win-cache-1'],
+          evidenceRefs: [`slo_snapshot:${sloSnapAId}`],
           targetMetrics: { p95TargetMs: 150 },
           costCapMicroUsd: microUsd(100_000n),
           trafficCapBps: 500,
@@ -1082,7 +1236,7 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
           baselineHash,
           scopeRef: candidateScope,
           riskLevel: 'LOW',
-          evidenceRefs: ['slo_snapshot:win-cache-1'],
+          evidenceRefs: [`slo_snapshot:${sloSnapAId}`],
           targetMetrics: {},
           costCapMicroUsd: microUsd(100_000n),
           trafficCapBps: 500,
@@ -1106,7 +1260,7 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
           baselineHash,
           scopeRef: candidateScope,
           riskLevel: 'LOW',
-          evidenceRefs: ['slo_snapshot:win-cache-1'],
+          evidenceRefs: [`slo_snapshot:${sloSnapAId}`],
           targetMetrics: {},
           costCapMicroUsd: microUsd(100_000n),
           trafficCapBps: 500,
@@ -1128,7 +1282,7 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
           baselineHash,
           scopeRef: candidateScope,
           riskLevel: 'LOW',
-          evidenceRefs: ['slo_snapshot:win-cache-1'],
+          evidenceRefs: [`slo_snapshot:${sloSnapAId}`],
           targetMetrics: {},
           costCapMicroUsd: microUsd(100_000n),
           trafficCapBps: 500,
@@ -1360,6 +1514,24 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
       });
       expect(limitedFindings.result).toHaveLength(2);
 
+      // Register baselines for Block 3 scopes
+      await registerSystemScopeBaseline(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'edge-reg-base-json',
+        scopeRef: 'packages/runtime/src/utils/safe-json.ts',
+        baselineHash: sha256Hex('edge-base'),
+        activeReleaseRef: 'v1.0.0',
+      });
+      await registerSystemScopeBaseline(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'edge-reg-base-replay',
+        scopeRef: 'packages/runtime/src/utils/safe-replay-check.ts',
+        baselineHash: sha256Hex('edge-base'),
+        activeReleaseRef: 'v1.0.0',
+      });
+
       // 5. Protected reverse-lineage consumer pointing into clean candidateScope -> FORBIDDEN + DENY audit
       const protectedDownstreamScope = 'packages/runtime/src/utils/json-norm.ts';
       await addLineageEdge(bus, {
@@ -1382,7 +1554,7 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
           baselineHash: sha256Hex('edge-base'),
           scopeRef: protectedDownstreamScope,
           riskLevel: 'HIGH',
-          evidenceRefs: ['execution_experience:1'],
+          evidenceRefs: [repSuccess!.evidenceRefs[0]!],
           targetMetrics: { p95TargetMs: 100 },
           costCapMicroUsd: microUsd(50_000n),
           trafficCapBps: 500,
@@ -1416,7 +1588,7 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
           baselineHash: sha256Hex('edge-base'),
           scopeRef: 'packages/runtime/src/utils/safe-json.ts',
           riskLevel: 'MEDIUM',
-          evidenceRefs: ['execution_experience:1'],
+          evidenceRefs: [repSuccess!.evidenceRefs[0]!],
           targetMetrics: { p95TargetMs: 100 },
           costCapMicroUsd: microUsd(50_000n),
           trafficCapBps: 500,
@@ -1439,7 +1611,7 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
         baselineHash: sha256Hex('edge-base'),
         scopeRef: 'packages/runtime/src/utils/safe-json.ts',
         riskLevel: 'LOW',
-        evidenceRefs: ['execution_experience:1'],
+        evidenceRefs: [repSuccess!.evidenceRefs[0]!],
         targetMetrics: { p95TargetMs: 100 },
         costCapMicroUsd: microUsd(50_000n),
         trafficCapBps: 500,
@@ -1460,7 +1632,7 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
           baselineHash: sha256Hex('edge-base'),
           scopeRef: 'packages/runtime/src/utils/safe-json.ts',
           riskLevel: 'LOW',
-          evidenceRefs: ['execution_experience:1'],
+          evidenceRefs: [repSuccess!.evidenceRefs[0]!],
           targetMetrics: { p95TargetMs: 100 },
           costCapMicroUsd: microUsd(50_000n),
           trafficCapBps: 500,
@@ -1481,7 +1653,7 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
         baselineHash: sha256Hex('edge-base'),
         scopeRef: 'packages/runtime/src/utils/safe-replay-check.ts',
         riskLevel: 'MEDIUM',
-        evidenceRefs: ['recovery_drill:1'],
+        evidenceRefs: [drillDiv!.evidenceRefs[0]!],
         targetMetrics: { p95TargetMs: 90 },
         costCapMicroUsd: microUsd(60_000n),
         trafficCapBps: 1000,
@@ -1793,7 +1965,8 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
       expect(runFriction).toBeDefined();
       expect(runFriction?.measuredCostMicroUsd).toBe(microUsd(0n));
 
-      // Verify tech_debt surfaced despite being 60 days old AND live PG16 telemetry stayed authoritative on collision
+      // Verify tech_debt surfaced despite being 60 days old AND live PG16 telemetry stayed authoritative
+      // while mismatched/unverified colliding extraSignals were rejected into rejectedSignals (B4 F-005)
       const tdFinding = scanHard.result.findings.find(
         (f) => f.signalKey === `tech_debt:${techDebtRes.result.techDebtId}`,
       );
@@ -1802,25 +1975,28 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
       expect(tdFinding?.severity).toBe('HIGH');
       expect(tdFinding?.summary).toContain('Tech-debt upkeep anomaly');
       expect(tdFinding?.summary).not.toContain('Attempted caller downgrade summary');
-      expect(tdFinding?.measuredCostMicroUsd).toBe(microUsd(1_400_000n));
-      expect(tdFinding?.latencyP95Ms).toBe(380);
-      expect(tdFinding?.occurrenceCount).toBe(7);
-      expect(tdFinding?.reusableCapabilitySlugs).toContain('extra-helper-slug');
-      expect(tdFinding?.evidenceRefs).toEqual(
-        expect.arrayContaining([
-          `tech_debt:${techDebtRes.result.techDebtId}`,
-          'packages/runtime/src/context/helper.ts',
-          'trace://colliding-extra-ref',
-        ]),
-      );
+      expect(tdFinding?.measuredCostMicroUsd).toBe(microUsd(600_000n));
+      expect(tdFinding?.latencyP95Ms).toBe(0);
+      expect(tdFinding?.occurrenceCount).toBe(1);
+      expect(tdFinding?.reusableCapabilitySlugs).toEqual([]);
+      expect(tdFinding?.evidenceRefs).toEqual([
+        `tech_debt:${techDebtRes.result.techDebtId}`,
+        'packages/runtime/src/context/helper.ts',
+      ]);
 
-      // Verify speculative colliding signal is rejected while live slo_burn snapshot remained intact
+      // Verify both unverified colliding signal and speculative colliding signal are rejected while live slo_burn snapshot remained intact
       expect(scanHard.result.rejectedSignals).toEqual([
         {
           signalKey: `slo_burn:${sloSnapId}`,
           source: 'COMPLEXITY_COST',
           severity: 'LOW',
           reasons: ['missing_reproducible_evidence', 'zero_occurrence_count'],
+        },
+        {
+          signalKey: `tech_debt:${techDebtRes.result.techDebtId}`,
+          source: 'SLO_BURN',
+          severity: 'LOW',
+          reasons: ['unverified_caller_signal'],
         },
       ]);
       const liveSlo = scanHard.result.findings.find(
@@ -1871,6 +2047,33 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
       );
       expect(JSON.stringify(receiptRes.rows[0]?.result_json)).not.toContain('arbitraryCallerKey');
 
+      // Register trusted scope baselines for Block 4 benign scopes
+      const hardEvidenceRef = `tech_debt:${techDebtRes.result.techDebtId}`;
+      await registerSystemScopeBaseline(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'hard-reg-base-deduper',
+        scopeRef: 'capability:news-deduper',
+        baselineHash: sha256Hex('hard-base'),
+        activeReleaseRef: 'v1.0.0',
+      });
+      await registerSystemScopeBaseline(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'hard-reg-base-helper',
+        scopeRef: 'packages/runtime/src/context/helper.ts',
+        baselineHash: sha256Hex('hard-base'),
+        activeReleaseRef: 'v1.0.0',
+      });
+      await registerSystemScopeBaseline(bus, {
+        companyId: companyA.companyId,
+        actorPrincipalId: companyA.founderPrincipalId,
+        idempotencyKey: 'hard-reg-base-ctx-router',
+        scopeRef: 'capability:context-router',
+        baselineHash: sha256Hex('hard-base'),
+        activeReleaseRef: 'v1.0.0',
+      });
+
       // 2. Verify benign scopes succeed and canonicalize relative path cleanly
       const benignDedupProp = await createSystemChangeProposal(bus, {
         companyId: companyA.companyId,
@@ -1882,7 +2085,7 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
         baselineHash: sha256Hex('hard-base'),
         scopeRef: 'capability:news-deduper',
         riskLevel: 'MEDIUM',
-        evidenceRefs: ['tech_debt:1'],
+        evidenceRefs: [hardEvidenceRef],
         targetMetrics: { savings: 10 },
         costCapMicroUsd: microUsd(50_000n),
         trafficCapBps: 500,
@@ -1902,7 +2105,7 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
         baselineHash: sha256Hex('hard-base'),
         scopeRef: './packages//runtime/src/context/helper.ts',
         riskLevel: 'MEDIUM',
-        evidenceRefs: ['tech_debt:1'],
+        evidenceRefs: [hardEvidenceRef],
         targetMetrics: { savings: 10 },
         costCapMicroUsd: microUsd(50_000n),
         trafficCapBps: 500,
@@ -1946,7 +2149,7 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
             baselineHash: sha256Hex('hard-base'),
             scopeRef: tc.scopeRef,
             riskLevel: 'HIGH',
-            evidenceRefs: ['tech_debt:1'],
+            evidenceRefs: [hardEvidenceRef],
             targetMetrics: {},
             costCapMicroUsd: microUsd(50_000n),
             trafficCapBps: 500,
@@ -1973,7 +2176,7 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
           scopeRef: 'capability:context-router',
           mutexGroup: null,
           riskLevel: 'HIGH',
-          evidenceRefs: ['tech_debt:1'],
+          evidenceRefs: [hardEvidenceRef],
           targetMetrics: {},
           costCapMicroUsd: microUsd(50_000n),
           trafficCapBps: 500,
@@ -1997,7 +2200,7 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
         scopeRef: 'capability:context-router',
         mutexGroup: 'mutex-context-router-hard',
         riskLevel: 'HIGH',
-        evidenceRefs: ['tech_debt:1'],
+        evidenceRefs: [hardEvidenceRef],
         targetMetrics: {},
         costCapMicroUsd: microUsd(50_000n),
         trafficCapBps: 500,
@@ -2021,7 +2224,7 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
           baselineHash: sha256Hex('hard-base'),
           scopeRef: 'capability:news-deduper',
           riskLevel: 'LOW',
-          evidenceRefs: ['tech_debt:1'],
+          evidenceRefs: [hardEvidenceRef],
           targetMetrics: {},
           costCapMicroUsd: microUsd(50_000n),
           trafficCapBps: 500,
@@ -2042,7 +2245,7 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
           baselineHash: sha256Hex('hard-base'),
           scopeRef: 'capability:news-deduper',
           riskLevel: 'LOW',
-          evidenceRefs: ['tech_debt:1'],
+          evidenceRefs: [hardEvidenceRef],
           targetMetrics: {},
           costCapMicroUsd: microUsd(50_000n),
           trafficCapBps: 500,
@@ -2068,7 +2271,7 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
           baselineHash: sha256Hex('hard-base'),
           scopeRef: 'capability:news-deduper',
           riskLevel: 'LOW',
-          evidenceRefs: ['tech_debt:1'],
+          evidenceRefs: [hardEvidenceRef],
           targetMetrics: {},
           costCapMicroUsd: microUsd(50_000n),
           trafficCapBps: 500,
@@ -2089,7 +2292,7 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
           baselineHash: sha256Hex('hard-base'),
           scopeRef: 'capability:news-deduper',
           riskLevel: 'LOW',
-          evidenceRefs: ['tech_debt:1'],
+          evidenceRefs: [hardEvidenceRef],
           targetMetrics: {},
           costCapMicroUsd: microUsd(50_000n),
           trafficCapBps: 500,
@@ -2146,7 +2349,7 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
             baselineHash: sha256Hex('hard-base'),
             scopeRef: 'capability:news-deduper',
             riskLevel: 'LOW',
-            evidenceRefs: ['tech_debt:1'],
+            evidenceRefs: [hardEvidenceRef],
             targetMetrics: {},
             costCapMicroUsd: microUsd(50_000n),
             trafficCapBps: 500,

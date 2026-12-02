@@ -44,6 +44,10 @@ import {
   withIsolatedTestDb,
 } from '../../packages/kernel/src/index.js';
 import {
+  FileExternalEpochAnchor,
+  createEphemeralPgRestoreTarget,
+} from '../../packages/operations/src/index.js';
+import {
   OpcError,
   microUsd,
   type CompanyId,
@@ -2385,6 +2389,16 @@ describe('Phase 4 End-to-End Acceptance Suite (OPC OS M4 v1.0: G21, G22, FT-18, 
             bus,
             embeddingProvider,
             artifactStore,
+            drDeps: {
+              epochAnchor: new FileExternalEpochAnchor(join(tempStoreDir, 'dr-anchors')),
+              createRestoreTarget: async ({ drillId }) =>
+                await createEphemeralPgRestoreTarget({
+                  sourcePool: pool,
+                  migrationsDir: REPO_MIGRATIONS_DIR,
+                  label: `p4e2e_${drillId.slice(0, 6)}`,
+                }),
+              migrationsDir: REPO_MIGRATIONS_DIR,
+            },
           });
           try {
             const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
@@ -2758,7 +2772,7 @@ describe('Phase 4 End-to-End Acceptance Suite (OPC OS M4 v1.0: G21, G22, FT-18, 
                 'replay',
                 'run',
                 '--mode',
-                'OFFLINE_REPLAY',
+                'INSPECT',
                 '--event-cutoff-iso',
                 historicalCutoffIso,
                 '--server-url',
@@ -2775,6 +2789,30 @@ describe('Phase 4 End-to-End Acceptance Suite (OPC OS M4 v1.0: G21, G22, FT-18, 
               envelopeConservationOk: true,
               commercialPromotionAllowed: false,
               zeroProductionWritesVerified: true,
+            });
+
+            // B2 F-004: OFFLINE_REPLAY without expectedFixtureCalls MUST fail closed (MISSING_FIXTURE)
+            const cliMissingFixtureRes = await runCli(
+              [
+                'replay',
+                'run',
+                '--mode',
+                'OFFLINE_REPLAY',
+                '--event-cutoff-iso',
+                historicalCutoffIso,
+                '--server-url',
+                baseUrl,
+                '--token',
+                founderToken,
+              ],
+              { pool },
+            );
+            expect(cliMissingFixtureRes.exitCode, cliMissingFixtureRes.stderr).toBe(0);
+            expect(JSON.parse(cliMissingFixtureRes.stdout)).toMatchObject({
+              valid: false,
+              diverged: true,
+              allowed: false,
+              divergenceIndex: 0,
             });
 
             // Assert ZERO production DB writes after INSPECT + HTTP OFFLINE_REPLAY + CLI OFFLINE_REPLAY!

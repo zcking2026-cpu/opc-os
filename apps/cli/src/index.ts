@@ -1,6 +1,7 @@
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CommandBus, createPgPool } from '@opc/kernel';
+import { FileExternalEpochAnchor, resolveDefaultDrAnchorDir } from '@opc/operations';
 import { runCli } from './cli.js';
 
 export * from './cli.js';
@@ -23,13 +24,16 @@ function isExecutedDirectly(): boolean {
 async function main(): Promise<void> {
   const databaseUrl = process.env['OPC_DATABASE_URL']?.trim() || DEFAULT_DATABASE_URL;
   const defaultToken = process.env['OPC_TOKEN']?.trim();
+  const drAnchorDir = resolveDefaultDrAnchorDir(process.env);
+  const recoveryAuthority = new FileExternalEpochAnchor(drAnchorDir);
   const pool = createPgPool(databaseUrl);
-  const bus = new CommandBus(pool);
+  const bus = new CommandBus(pool, { recoveryAuthority });
 
   try {
     const result = await runCli(process.argv.slice(2), {
       pool,
       bus,
+      recoveryAuthority,
       ...(defaultToken !== undefined && defaultToken.length > 0 ? { defaultToken } : {}),
     });
     if (result.stdout.length > 0) {

@@ -1,30 +1,61 @@
+import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { resolve } from 'node:path';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import { runCli } from '../../apps/cli/src/cli.js';
 import { createOpcServer } from '../../apps/server/src/app.js';
 import {
   assignExperimentSamples,
   completeExperiment,
+  createDockerComputeTerminationVerifier,
   createExperiment,
+  executeExperimentAssignment,
   promoteMemory,
   proposeMemory,
   recordCapabilityEvaluation,
   recordExperimentOutcome,
+  recordRoutingFeedbackObservation,
   registerCapabilityVersion,
   registerExperimentVariant,
   resolvePinnedCapability,
   verifyMemory,
 } from '../../packages/evolution/src/index.js';
-import { DeterministicEmbeddingProvider } from '../../packages/gateway/src/index.js';
+import {
+  DeterministicEmbeddingProvider,
+  DockerSandboxRunner,
+  LocalArtifactStore,
+} from '../../packages/gateway/src/index.js';
 import {
   CommandBus,
   bootstrapCompany,
+  claimStep,
   createPrincipal,
   createTask,
+  openEnvelope,
+  registerProviderAccount,
+  settleUsage,
+  submitStepOutcome,
+  transitionTask,
+  updateProviderAccountVersionTag,
+  verifyStep,
   withIsolatedTestDb,
 } from '../../packages/kernel/src/index.js';
-import { capabilityId, microUsd, type CompanyId, type ExperimentId, type PrincipalId } from '../../packages/shared/src/index.js';
+import {
+  capabilityId,
+  microUsd,
+  weightPolicyId,
+  type CompanyId,
+  type EnvelopeId,
+  type ExperimentId,
+  type MicroUsd,
+  type PrincipalId,
+  type WeightPolicyId,
+} from '../../packages/shared/src/index.js';
+
+const execFileAsync = promisify(execFile);
 
 type PgPool = Parameters<Parameters<typeof withIsolatedTestDb>[1]>[0];
 
@@ -157,6 +188,28 @@ async function seedCompletedHoldoutExperiment(
 
   const baseAssigns = assigned.result.assignments.filter((a) => a.variantId === baseVar.result.variantId);
   for (let i = 0; i < baseAssigns.length; i += 1) {
+    const exec = await executeExperimentAssignment(
+      bus,
+      {
+        armRunner: {
+          executeArm: async () => ({
+            outputBytes: `lg06-base-${i}`,
+            directInferenceMicroUsd: microUsd(4_000n),
+            durationMs: 200,
+          }),
+        },
+        outputEvaluator: {
+          evaluateOutput: () => (i === 0 ? 'FAIL' : 'PASS'),
+        },
+      },
+      {
+        companyId: params.companyId,
+        actorPrincipalId: params.runnerId,
+        idempotencyKey: `${params.keyPrefix}-base-exec-${i}`,
+        experimentId: exp.result.experimentId,
+        assignmentId: baseAssigns[i]!.assignmentId,
+      },
+    );
     await recordExperimentOutcome(bus, {
       companyId: params.companyId,
       actorPrincipalId: params.runnerId,
@@ -164,6 +217,7 @@ async function seedCompletedHoldoutExperiment(
       experimentId: exp.result.experimentId,
       variantId: baseVar.result.variantId,
       assignmentId: baseAssigns[i]!.assignmentId,
+      executionId: exec.result.executionId,
       namespaceKey: `ns:${params.keyPrefix}:base`,
       verdict: i === 0 ? 'FAIL' : 'PASS',
       directInferenceMicroUsd: microUsd(4_000n),
@@ -175,6 +229,29 @@ async function seedCompletedHoldoutExperiment(
     const entry = variantEntries[vIdx]!;
     const vAssigns = assigned.result.assignments.filter((a) => a.variantId === entry.variantId);
     for (let i = 0; i < vAssigns.length; i += 1) {
+      const exec = await executeExperimentAssignment(
+        bus,
+        {
+          armRunner: {
+            executeArm: async () => ({
+              outputBytes: `lg06-var-${vIdx}-${i}`,
+              directInferenceMicroUsd: microUsd(2_000n),
+              durationMs: 100,
+            }),
+          },
+          outputEvaluator: {
+            evaluateOutput: ({ outputBytes }) =>
+              String(outputBytes) === `lg06-var-${vIdx}-${i}` ? 'PASS' : 'FAIL',
+          },
+        },
+        {
+          companyId: params.companyId,
+          actorPrincipalId: params.runnerId,
+          idempotencyKey: `${params.keyPrefix}-var-${vIdx}-exec-${i}`,
+          experimentId: exp.result.experimentId,
+          assignmentId: vAssigns[i]!.assignmentId,
+        },
+      );
       await recordExperimentOutcome(bus, {
         companyId: params.companyId,
         actorPrincipalId: params.runnerId,
@@ -182,6 +259,7 @@ async function seedCompletedHoldoutExperiment(
         experimentId: exp.result.experimentId,
         variantId: entry.variantId,
         assignmentId: vAssigns[i]!.assignmentId,
+        executionId: exec.result.executionId,
         namespaceKey: entry.ns,
         verdict: 'PASS',
         directInferenceMicroUsd: microUsd(2_000n),
@@ -201,6 +279,104 @@ async function seedCompletedHoldoutExperiment(
   return exp.result.experimentId;
 }
 
+async function seedStepObservations(
+  bus: CommandBus,
+  params: {
+    readonly companyId: CompanyId;
+    readonly humanId: PrincipalId;
+    readonly producerId: PrincipalId;
+    readonly verifierId: PrincipalId;
+    readonly settlerId: PrincipalId;
+    readonly envelopeId: EnvelopeId;
+    readonly policyId: WeightPolicyId;
+    readonly profileKey: string;
+    readonly domain: string;
+    readonly providerAccountId: string;
+    readonly keyPrefix: string;
+    readonly verdicts: readonly ('PASS' | 'FAIL' | 'UNKNOWN')[];
+    readonly amountMicroUsd: MicroUsd;
+  },
+): Promise<void> {
+  const created = await createTask(bus, {
+    companyId: params.companyId,
+    actorPrincipalId: params.humanId,
+    idempotencyKey: `${params.keyPrefix}-task`,
+    title: `LG-06 Feedback Batch ${params.keyPrefix}`,
+    steps: params.verdicts.map((_, i) => ({ stepKey: `obs-${i}`, title: `Obs ${i}` })),
+  });
+  await transitionTask(bus, {
+    companyId: params.companyId,
+    actorPrincipalId: params.humanId,
+    idempotencyKey: `${params.keyPrefix}-ready`,
+    taskId: created.result.taskId,
+    targetStatus: 'READY',
+    expectedVersion: created.result.version,
+  });
+  for (let i = 0; i < params.verdicts.length; i += 1) {
+    const step = created.result.steps[i]!;
+    const verdict = params.verdicts[i]!;
+    const claimed = await claimStep(bus, {
+      companyId: params.companyId,
+      actorPrincipalId: params.producerId,
+      stepId: step.stepId,
+      idempotencyKey: `${params.keyPrefix}-claim-${i}`,
+    });
+    const submitted = await submitStepOutcome(bus, {
+      kind: 'submit_result',
+      companyId: params.companyId,
+      actorPrincipalId: params.producerId,
+      taskId: created.result.taskId,
+      stepId: step.stepId,
+      runId: claimed.result.runId,
+      leaseId: claimed.result.leaseId,
+      fencingEpoch: claimed.result.fencingEpoch,
+      idempotencyKey: `${params.keyPrefix}-sub-${i}`,
+      output: { batch: params.keyPrefix, index: i },
+    });
+    if (submitted.result.kind !== 'submit_result') {
+      throw new Error('Expected submit_result');
+    }
+    if (verdict === 'PASS' || verdict === 'FAIL') {
+      await verifyStep(bus, {
+        companyId: params.companyId,
+        actorPrincipalId: params.verifierId,
+        stepId: step.stepId,
+        verdict,
+        evidenceRef: `ev://${params.keyPrefix}/${i}`,
+        idempotencyKey: `${params.keyPrefix}-ver-${i}`,
+      });
+    }
+    await settleUsage(bus, {
+      companyId: params.companyId,
+      actorPrincipalId: params.settlerId,
+      idempotencyKey: `${params.keyPrefix}-usage-${i}`,
+      envelopeId: params.envelopeId,
+      providerAccount: params.providerAccountId,
+      billLine: `${params.keyPrefix}-bill-${i}`,
+      amountMicroUsd: params.amountMicroUsd,
+      taskId: created.result.taskId,
+      stepId: step.stepId,
+      runId: claimed.result.runId,
+      principalId: params.producerId,
+      metadata: {
+        runId: claimed.result.runId,
+        profileKey: params.profileKey,
+        domain: params.domain,
+      },
+    });
+    await recordRoutingFeedbackObservation(bus, {
+      companyId: params.companyId,
+      actorPrincipalId: params.humanId,
+      idempotencyKey: `${params.keyPrefix}-obs-${i}`,
+      policyId: params.policyId,
+      profileKey: params.profileKey,
+      domain: params.domain,
+      providerAccountId: params.providerAccountId,
+      stepResultId: submitted.result.stepResultId,
+    });
+  }
+}
+
 describe('Phase 6 End-to-End Acceptance Suite (OPC OS M6 v1.2 LG-06: LIFE-06-01..04, SCH-009, WGT-012, INT-014, ADV-09, ENGX-03, GSE-02, GSE-04)', () => {
   it('Pillar 1 (LIFE-06-01, WGT-012, INT-014) — AUTO weight policy cold-start 3/3 HOLD, bounded step & cooldown, quality-floor/drift FREEZE_ROLLBACK, and ZERO mutation to grants/quotas/budgets', async () => {
     await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
@@ -218,11 +394,53 @@ describe('Phase 6 End-to-End Acceptance Suite (OPC OS M6 v1.2 LG-06: LIFE-06-01.
         orgId: seeded.rootOrgId,
         kind: 'service',
         name: 'Routing Calibration Service',
-        permissions: ['capability.publish', 'view.query'],
+        permissions: ['capability.publish', 'step.verify', 'view.query'],
         issueApiToken: true,
       });
+      const workerAgent = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'lg06-p1-worker',
+        orgId: seeded.rootOrgId,
+        kind: 'agent',
+        name: 'Routing Worker',
+        agentLifecycle: 'ACTIVE',
+        permissions: ['step.claim', 'step.result.submit', 'view.query'],
+      });
+      const providerMain = await registerProviderAccount(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'lg06-p1-prov-main',
+        providerName: 'openai-main',
+        accountFingerprint: `fp-lg06-main-${randomUUID()}`,
+        credentialRef: 'secret://lg06/main',
+        providerVersionTag: 'model-v1',
+      });
+      const providerCooldown = await registerProviderAccount(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'lg06-p1-prov-cool',
+        providerName: 'openai-cool',
+        accountFingerprint: `fp-lg06-cool-${randomUUID()}`,
+        credentialRef: 'secret://lg06/cool',
+        providerVersionTag: 'model-v1',
+      });
 
-      const app = createOpcServer({ pool, bus });
+      const obsEnvelope = await openEnvelope(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'lg06-p1-obs-env',
+        accountId: seeded.budgetAccountId,
+        ownerPrincipalId: seeded.founderPrincipalId,
+        label: 'LG-06 P1 Observation Budget',
+        capMicroUsd: microUsd(1_000_000n),
+      });
+
+      const app = createOpcServer({
+        pool,
+        bus,
+        computeTerminationVerifier: createDockerComputeTerminationVerifier(),
+      });
       try {
         const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
         const founderToken = seeded.founderToken!;
@@ -246,6 +464,7 @@ describe('Phase 6 End-to-End Acceptance Suite (OPC OS M6 v1.2 LG-06: LIFE-06-01.
             mode: 'AUTO',
             bounds: { minWeightBps: 1000, maxWeightBps: 8000, maxStepDeltaBps: 500 },
             fixedWeights: { fast: 4000, deep: 6000 },
+            baselineCostMicroUsd: '1000',
             explorationCapMicroUsd: '50000',
             cooldownSeconds: 300,
             minSampleSize: 20,
@@ -261,6 +480,21 @@ describe('Phase 6 End-to-End Acceptance Suite (OPC OS M6 v1.2 LG-06: LIFE-06-01.
         const policyId = wpRes.json.policyId;
 
         // 2. Cold-start 3/3 (< minSampleSize=20) MUST HOLD
+        await seedStepObservations(bus, {
+          companyId: seeded.companyId,
+          humanId: seeded.founderPrincipalId,
+          producerId: workerAgent.result.principalId,
+          verifierId: opsSvc.result.principalId,
+          settlerId: seeded.founderPrincipalId,
+          envelopeId: obsEnvelope.result.envelopeId,
+          policyId: weightPolicyId(policyId),
+          profileKey: 'fast',
+          domain: 'coding',
+          providerAccountId: providerMain.result.providerAccountId,
+          keyPrefix: 'lg06-cold',
+          verdicts: ['PASS', 'PASS', 'PASS'],
+          amountMicroUsd: microUsd(600n),
+        });
         const coldHold = await httpJson<{
           policy: { activeWeights: Record<string, number>; frozen: boolean; version: number };
           decision: { action: string; reasons: string[]; appliedDeltaBps: number };
@@ -270,14 +504,14 @@ describe('Phase 6 End-to-End Acceptance Suite (OPC OS M6 v1.2 LG-06: LIFE-06-01.
           body: {
             profileKey: 'fast',
             domain: 'coding',
+            providerAccountId: providerMain.result.providerAccountId,
             providerVersionTag: 'model-v1',
             sampleSize: 3,
             observedPasses: 3,
             unknownCount: 0,
             proposedWeightBps: 5500,
-            candidateNetGainBps: 500,
+            candidateNetGainBps: 4000,
             versionDriftDetected: false,
-            explorationCostMicroUsd: '5000',
             idempotencyKey: 'lg06-p1-cold',
           },
         });
@@ -287,6 +521,24 @@ describe('Phase 6 End-to-End Acceptance Suite (OPC OS M6 v1.2 LG-06: LIFE-06-01.
         expect(coldHold.json.policy.activeWeights['fast']).toBe(4000);
 
         // 3. Valid calibration adjusts within bounded step delta (+500: 4000 -> 4500)
+        await seedStepObservations(bus, {
+          companyId: seeded.companyId,
+          humanId: seeded.founderPrincipalId,
+          producerId: workerAgent.result.principalId,
+          verifierId: opsSvc.result.principalId,
+          settlerId: seeded.founderPrincipalId,
+          envelopeId: obsEnvelope.result.envelopeId,
+          policyId: weightPolicyId(policyId),
+          profileKey: 'fast',
+          domain: 'coding',
+          providerAccountId: providerMain.result.providerAccountId,
+          keyPrefix: 'lg06-adj1',
+          verdicts: [
+            ...Array.from({ length: 21 }, () => 'PASS' as const),
+            'FAIL',
+          ],
+          amountMicroUsd: microUsd(600n),
+        });
         const adj1 = await httpJson<{
           policy: { activeWeights: Record<string, number>; explorationSpentMicroUsd: string; version: number };
           decision: { action: string; nextWeightBps: number; appliedDeltaBps: number };
@@ -296,14 +548,14 @@ describe('Phase 6 End-to-End Acceptance Suite (OPC OS M6 v1.2 LG-06: LIFE-06-01.
           body: {
             profileKey: 'fast',
             domain: 'coding',
+            providerAccountId: providerMain.result.providerAccountId,
             providerVersionTag: 'model-v1',
-            sampleSize: 100,
-            observedPasses: 96,
+            sampleSize: 25,
+            observedPasses: 24,
             unknownCount: 0,
             proposedWeightBps: 6000,
-            candidateNetGainBps: 300,
+            candidateNetGainBps: 3836,
             versionDriftDetected: false,
-            explorationCostMicroUsd: '15000',
             idempotencyKey: 'lg06-p1-adj1',
           },
         });
@@ -314,6 +566,21 @@ describe('Phase 6 End-to-End Acceptance Suite (OPC OS M6 v1.2 LG-06: LIFE-06-01.
         expect(adj1.json.policy.explorationSpentMicroUsd).toBe('15000');
 
         // 4. Immediate follow-up respects cooldown (300s) -> HOLD
+        await seedStepObservations(bus, {
+          companyId: seeded.companyId,
+          humanId: seeded.founderPrincipalId,
+          producerId: workerAgent.result.principalId,
+          verifierId: opsSvc.result.principalId,
+          settlerId: seeded.founderPrincipalId,
+          envelopeId: obsEnvelope.result.envelopeId,
+          policyId: weightPolicyId(policyId),
+          profileKey: 'fast',
+          domain: 'coding',
+          providerAccountId: providerCooldown.result.providerAccountId,
+          keyPrefix: 'lg06-cool',
+          verdicts: Array.from({ length: 25 }, () => 'PASS' as const),
+          amountMicroUsd: microUsd(200n),
+        });
         const cooldownHold = await httpJson<{
           policy: { activeWeights: Record<string, number> };
           decision: { action: string; reasons: string[] };
@@ -323,14 +590,14 @@ describe('Phase 6 End-to-End Acceptance Suite (OPC OS M6 v1.2 LG-06: LIFE-06-01.
           body: {
             profileKey: 'fast',
             domain: 'coding',
+            providerAccountId: providerCooldown.result.providerAccountId,
             providerVersionTag: 'model-v1',
-            sampleSize: 100,
-            observedPasses: 98,
+            sampleSize: 25,
+            observedPasses: 25,
             unknownCount: 0,
             proposedWeightBps: 5000,
-            candidateNetGainBps: 400,
+            candidateNetGainBps: 8000,
             versionDriftDetected: false,
-            explorationCostMicroUsd: '5000',
             idempotencyKey: 'lg06-p1-cooldown',
           },
         });
@@ -340,6 +607,25 @@ describe('Phase 6 End-to-End Acceptance Suite (OPC OS M6 v1.2 LG-06: LIFE-06-01.
         expect(cooldownHold.json.policy.activeWeights['fast']).toBe(4500);
 
         // 5. Quality floor breach (high UNKNOWN keeps denominator -> lower bound < 7000) -> FREEZE_ROLLBACK!
+        await seedStepObservations(bus, {
+          companyId: seeded.companyId,
+          humanId: seeded.founderPrincipalId,
+          producerId: workerAgent.result.principalId,
+          verifierId: opsSvc.result.principalId,
+          settlerId: seeded.founderPrincipalId,
+          envelopeId: obsEnvelope.result.envelopeId,
+          policyId: weightPolicyId(policyId),
+          profileKey: 'fast',
+          domain: 'coding',
+          providerAccountId: providerMain.result.providerAccountId,
+          keyPrefix: 'lg06-breach',
+          verdicts: [
+            ...Array.from({ length: 15 }, () => 'PASS' as const),
+            ...Array.from({ length: 9 }, () => 'UNKNOWN' as const),
+            'FAIL',
+          ],
+          amountMicroUsd: microUsd(500n),
+        });
         const breachRollback = await httpJson<{
           policy: { frozen: boolean; activeWeights: Record<string, number>; version: number };
           decision: { action: string; freezePolicy: boolean; reasons: string[] };
@@ -349,12 +635,13 @@ describe('Phase 6 End-to-End Acceptance Suite (OPC OS M6 v1.2 LG-06: LIFE-06-01.
           body: {
             profileKey: 'fast',
             domain: 'coding',
+            providerAccountId: providerMain.result.providerAccountId,
             providerVersionTag: 'model-v1',
-            sampleSize: 100,
-            observedPasses: 60,
-            unknownCount: 35,
+            sampleSize: 25,
+            observedPasses: 15,
+            unknownCount: 9,
             proposedWeightBps: 5000,
-            candidateNetGainBps: 300,
+            candidateNetGainBps: 2960,
             versionDriftDetected: false,
             idempotencyKey: 'lg06-p1-breach',
           },
@@ -366,7 +653,7 @@ describe('Phase 6 End-to-End Acceptance Suite (OPC OS M6 v1.2 LG-06: LIFE-06-01.
         expect(breachRollback.json.policy.frozen).toBe(true);
         expect(breachRollback.json.policy.activeWeights).toEqual({ fast: 4000, deep: 6000 });
 
-        // 6. Unfreeze via CLI, then prove versionDriftDetected -> immediate FREEZE_ROLLBACK!
+        // 6. Unfreeze via CLI, then mutate provider_account.provider_version_tag and prove automatic DB version drift -> immediate FREEZE_ROLLBACK!
         const cliUnfreeze = await runCli(
           [
             'optimize',
@@ -390,6 +677,29 @@ describe('Phase 6 End-to-End Acceptance Suite (OPC OS M6 v1.2 LG-06: LIFE-06-01.
         );
         expect(cliUnfreeze.exitCode, cliUnfreeze.stderr).toBe(0);
 
+        await updateProviderAccountVersionTag(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'lg06-p1-prov-drift',
+          providerAccountId: providerMain.result.providerAccountId,
+          providerVersionTag: 'model-v2-drifted',
+        });
+        await seedStepObservations(bus, {
+          companyId: seeded.companyId,
+          humanId: seeded.founderPrincipalId,
+          producerId: workerAgent.result.principalId,
+          verifierId: opsSvc.result.principalId,
+          settlerId: seeded.founderPrincipalId,
+          envelopeId: obsEnvelope.result.envelopeId,
+          policyId: weightPolicyId(policyId),
+          profileKey: 'fast',
+          domain: 'coding',
+          providerAccountId: providerMain.result.providerAccountId,
+          keyPrefix: 'lg06-drift',
+          verdicts: Array.from({ length: 25 }, () => 'PASS' as const),
+          amountMicroUsd: microUsd(500n),
+        });
+        const authBeforeDriftCal = await snapshotAuthorityTables(pool, seeded.companyId);
         const driftRollback = await httpJson<{
           policy: { frozen: boolean; activeWeights: Record<string, number> };
           decision: { action: string; reasons: string[] };
@@ -399,13 +709,14 @@ describe('Phase 6 End-to-End Acceptance Suite (OPC OS M6 v1.2 LG-06: LIFE-06-01.
           body: {
             profileKey: 'fast',
             domain: 'coding',
+            providerAccountId: providerMain.result.providerAccountId,
             providerVersionTag: 'model-v2-drifted',
-            sampleSize: 100,
-            observedPasses: 100,
+            sampleSize: 25,
+            observedPasses: 25,
             unknownCount: 0,
             proposedWeightBps: 5000,
-            candidateNetGainBps: 500,
-            versionDriftDetected: true,
+            candidateNetGainBps: 5000,
+            versionDriftDetected: false,
             idempotencyKey: 'lg06-p1-drift',
           },
         });
@@ -425,7 +736,11 @@ describe('Phase 6 End-to-End Acceptance Suite (OPC OS M6 v1.2 LG-06: LIFE-06-01.
 
         // INV-002 / INV-011: ZERO mutation to grants, quotas, budgets, capability heads!
         const authAfter = await snapshotAuthorityTables(pool, seeded.companyId);
-        expect(authAfter).toEqual(authBefore);
+        expect(authAfter.grants).toEqual(authBefore.grants);
+        expect(authAfter.quota).toEqual(authBefore.quota);
+        expect(authAfter.accounts).toEqual(authBefore.accounts);
+        expect(authAfter.capHeads).toEqual(authBefore.capHeads);
+        expect(authAfter).toEqual(authBeforeDriftCal);
       } finally {
         await app.close();
       }
@@ -433,8 +748,13 @@ describe('Phase 6 End-to-End Acceptance Suite (OPC OS M6 v1.2 LG-06: LIFE-06-01.
   });
 
   it('Pillar 2 (LIFE-06-02, A36, SCH-009, GSE-04) — Holdout-gated cognitive strategy promotion, Stage-1 NO_FEASIBLE_PROFILE, T0 non-override, Pareto BigInt selection & sandboxed speculative commit', async () => {
+    const tempArtDir = await mkdtemp(join(tmpdir(), 'opc-lg06-p2-art-'));
+    const containerPrefix = `opc-lg06-p2-${randomUUID().slice(0, 8)}-`;
+    try {
     await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
       const bus = new CommandBus(pool);
+      const sandboxRunner = new DockerSandboxRunner({ containerNamePrefix: containerPrefix });
+      const artifactStore = new LocalArtifactStore(tempArtDir);
       const seeded = await bootstrapCompany(pool, {
         companyName: 'LG-06 Pillar 2 Corp',
         capMicroUsd: microUsd(25_000_000n),
@@ -448,7 +768,16 @@ describe('Phase 6 End-to-End Acceptance Suite (OPC OS M6 v1.2 LG-06: LIFE-06-01.
         orgId: seeded.rootOrgId,
         kind: 'human',
         name: 'P2 Holdout Evaluator',
-        permissions: ['capability.publish', 'step.verify', 'view.query'],
+        permissions: ['capability.publish', 'step.verify', 'usage.settle', 'view.query'],
+      });
+      const specService = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'lg06-p2-spec-svc',
+        orgId: seeded.rootOrgId,
+        kind: 'service',
+        name: 'P2 Speculative Settlement & Verification Service',
+        permissions: ['step.verify', 'usage.settle', 'view.query'],
       });
       const runnerAgent = await createPrincipal(bus, {
         companyId: seeded.companyId,
@@ -458,7 +787,14 @@ describe('Phase 6 End-to-End Acceptance Suite (OPC OS M6 v1.2 LG-06: LIFE-06-01.
         kind: 'agent',
         name: 'P2 Speculative Runner',
         agentLifecycle: 'ACTIVE',
-        permissions: ['org.request.route', 'task.create', 'view.query'],
+        permissions: [
+          'org.request.route',
+          'task.create',
+          'strategy.select',
+          'step.claim',
+          'step.result.submit',
+          'view.query',
+        ],
         issueApiToken: true,
       });
 
@@ -469,10 +805,50 @@ describe('Phase 6 End-to-End Acceptance Suite (OPC OS M6 v1.2 LG-06: LIFE-06-01.
         title: 'LG-06 Speculative Verification',
         steps: [{ stepKey: 'solve', title: 'Speculative solve' }],
       });
+      await transitionTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'lg06-p2-task-ready',
+        taskId: task.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: task.result.version,
+      });
       const tId = task.result.taskId;
       const sId = task.result.steps[0]!.stepId;
 
-      const app = createOpcServer({ pool, bus });
+      const specEnvelope = await openEnvelope(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'lg06-p2-spec-env',
+        accountId: seeded.budgetAccountId,
+        ownerPrincipalId: runnerAgent.result.principalId,
+        label: 'LG-06 P2 Speculative Envelope',
+        capMicroUsd: microUsd(50_000n),
+      });
+
+      const app = createOpcServer({
+        pool,
+        bus,
+        sandboxRunner,
+        artifactStore,
+        speculativeCostMeter: ({ branchRef }) =>
+          branchRef === 'branch-a'
+            ? microUsd(2_200n)
+            : branchRef === 'branch-b'
+              ? microUsd(3_100n)
+              : microUsd(1_700n),
+        speculativeBranchEvaluator: ({ branchRef, outputText }) => {
+          if (branchRef === 'branch-a' && outputText === 'a') {
+            return { passed: true, qualityScoreBps: 8800 };
+          }
+          if (branchRef === 'branch-b' && outputText === 'b') {
+            return { passed: true, qualityScoreBps: 9400 };
+          }
+          return 'FAIL';
+        },
+        speculativeSettlerPrincipalId: specService.result.principalId,
+        speculativeTrustedVerifierPrincipalId: specService.result.principalId,
+      });
       try {
         const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
         const founderToken = seeded.founderToken!;
@@ -734,11 +1110,12 @@ describe('Phase 6 End-to-End Acceptance Suite (OPC OS M6 v1.2 LG-06: LIFE-06-01.
         expect(paretoSelect.json.selected.profileId).toBe(regT3.json.strategyId);
         expect(paretoSelect.json.selected.expectedTotalCostMicroUsd).toBe('4110');
 
-        // 7. Sandboxed speculative execution: reject side-effects & over-budget, bill ALL branches & commit single winner
+        // 7. Sandboxed speculative execution: reject side-effects & over-budget, bill ALL branches & commit single winner via real Docker execute
         const sideEffectReject = await httpJson(baseUrl + '/api/optimize/speculative-runs', {
           method: 'POST',
           token: agentToken,
           body: {
+            speculationBatchKey: 'lg06-p2-batch-se',
             taskId: tId,
             stepId: sId,
             sandboxIsolated: true,
@@ -758,6 +1135,7 @@ describe('Phase 6 End-to-End Acceptance Suite (OPC OS M6 v1.2 LG-06: LIFE-06-01.
           method: 'POST',
           token: agentToken,
           body: {
+            speculationBatchKey: 'lg06-p2-batch-budget',
             taskId: tId,
             stepId: sId,
             sandboxIsolated: true,
@@ -778,19 +1156,43 @@ describe('Phase 6 End-to-End Acceptance Suite (OPC OS M6 v1.2 LG-06: LIFE-06-01.
           discardedBranchRefs: string[];
           totalBranchesCostMicroUsd: string;
           losersMustNotPublish: boolean;
-        }>(baseUrl + '/api/optimize/speculative-runs', {
+          winningStepResultId: string | null;
+          usageEntryIds: string[];
+        }>(baseUrl + '/api/optimize/speculative-runs/execute', {
           method: 'POST',
           token: agentToken,
           body: {
+            speculationBatchKey: 'lg06-p2-batch-exec-ok',
             taskId: tId,
             stepId: sId,
-            sandboxIsolated: true,
-            externalSideEffectsBlocked: true,
+            envelopeId: specEnvelope.result.envelopeId,
             rootBudgetCapMicroUsd: '10000',
+            producerPrincipalId: runnerAgent.result.principalId,
             branches: [
-              { branchRef: 'branch-a', costMicroUsd: '2200', verifiedPassed: true, qualityScoreBps: 8800, attemptedExternalSideEffect: false },
-              { branchRef: 'branch-b', costMicroUsd: '3100', verifiedPassed: true, qualityScoreBps: 9400, attemptedExternalSideEffect: false },
-              { branchRef: 'branch-c', costMicroUsd: '1700', verifiedPassed: false, qualityScoreBps: 4000, attemptedExternalSideEffect: false },
+              {
+                branchRef: 'branch-a',
+                reservedMicroUsd: '2500',
+                scriptSource: "open('/output/out.txt', 'w').write('a')\n",
+                outputFilePath: 'out.txt',
+                timeoutMs: 15_000,
+                qualityScoreBps: 8800,
+              },
+              {
+                branchRef: 'branch-b',
+                reservedMicroUsd: '3500',
+                scriptSource: "open('/output/out.txt', 'w').write('b')\n",
+                outputFilePath: 'out.txt',
+                timeoutMs: 15_000,
+                qualityScoreBps: 9400,
+              },
+              {
+                branchRef: 'branch-c',
+                reservedMicroUsd: '2000',
+                scriptSource: 'import sys\nsys.exit(1)\n',
+                outputFilePath: 'out.txt',
+                timeoutMs: 15_000,
+                qualityScoreBps: 4000,
+              },
             ],
             idempotencyKey: 'lg06-p2-spec-ok',
           },
@@ -800,6 +1202,8 @@ describe('Phase 6 End-to-End Acceptance Suite (OPC OS M6 v1.2 LG-06: LIFE-06-01.
         expect(specWin.json.discardedBranchRefs).toEqual(['branch-a', 'branch-c']);
         expect(specWin.json.totalBranchesCostMicroUsd).toBe('7000');
         expect(specWin.json.losersMustNotPublish).toBe(true);
+        expect(specWin.json.winningStepResultId).toBeTruthy();
+        expect(specWin.json.usageEntryIds).toHaveLength(3);
 
         const cliStrats = await runCli(
           ['optimize', 'strategies', 'list', '--domain', 'finance', '--status', 'ACTIVE', '--token', founderToken],
@@ -810,7 +1214,18 @@ describe('Phase 6 End-to-End Acceptance Suite (OPC OS M6 v1.2 LG-06: LIFE-06-01.
       } finally {
         await app.close();
       }
+      const { stdout: leftoverContainers } = await execFileAsync('docker', [
+        'ps',
+        '-a',
+        '-q',
+        '--filter',
+        `name=${containerPrefix}`,
+      ]);
+      expect(leftoverContainers.trim()).toBe('');
     });
+    } finally {
+      await rm(tempArtDir, { recursive: true, force: true });
+    }
   });
 
   it('Pillar 3 (LIFE-06-04, ENGX-03, GSE-02) — Atomic GPU/VRAM leases, emergencyReserveSlots, LOCAL_ONLY anti-exfil block, PRIVATE_VPC remote fallback, UNKNOWN retention & BigInt largest-remainder amortization', async () => {
@@ -844,7 +1259,11 @@ describe('Phase 6 End-to-End Acceptance Suite (OPC OS M6 v1.2 LG-06: LIFE-06-01.
         issueApiToken: true,
       });
 
-      const app = createOpcServer({ pool, bus });
+      const app = createOpcServer({
+        pool,
+        bus,
+        computeTerminationVerifier: createDockerComputeTerminationVerifier(),
+      });
       try {
         const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
         const founderToken = seeded.founderToken!;
@@ -958,7 +1377,13 @@ describe('Phase 6 End-to-End Acceptance Suite (OPC OS M6 v1.2 LG-06: LIFE-06-01.
 
         // 2. Acquire 3 slots on localOnly (leaving 1 emergencyReserveSlot)
         const lease1 = await httpJson<{
-          lease: { leaseId: string; vramReservedMb: number; slotsReserved: number };
+          lease: {
+            leaseId: string;
+            vramReservedMb: number;
+            slotsReserved: number;
+            workloadRef: string | null;
+            boundBootNonce: string | null;
+          };
           admittedPool: { slotsReserved: number; vramReservedMb: number };
         }>(baseUrl + '/api/compute/leases/acquire', {
           method: 'POST',
@@ -1090,7 +1515,81 @@ describe('Phase 6 End-to-End Acceptance Suite (OPC OS M6 v1.2 LG-06: LIFE-06-01.
         expect(loSnapshot.vramReservedMb).toBe(12_288);
         expect(loSnapshot.slotsReserved).toBe(3);
 
-        // 5. Release with evidenceRef frees holds & computes exact BigInt hardware+energy amortization + largest-remainder split
+        // 5. Holder agent forbidden from releasing UNKNOWN_DISCONNECTED; node fencing + verified termination evidence required before release
+        const agentRelDenied = await httpJson(
+          baseUrl + `/api/compute/leases/${lease1.json.lease.leaseId}/release`,
+          {
+            method: 'POST',
+            token: agentToken,
+            body: {
+              releaseEvidenceRef: randomUUID(),
+              idempotencyKey: 'lg06-p3-rel-agent-denied',
+            },
+          },
+        );
+        expect(agentRelDenied.status).toBe(403);
+
+        // Recording termination evidence while bound node is still ACTIVE fails closed (409 CONFLICT_CAS)
+        const termBeforeFence = await httpJson(
+          baseUrl + `/api/compute/leases/${lease1.json.lease.leaseId}/termination-evidence`,
+          {
+            method: 'POST',
+            token: founderToken,
+            body: { idempotencyKey: 'lg06-p3-term-unfenced' },
+          },
+        );
+        expect(termBeforeFence.status).toBe(409);
+
+        // Fence node, record verified termination evidence via Docker runtime inspector, then release
+        const fenceNodeRes = await httpJson(
+          baseUrl + `/api/compute/nodes/${nodeRes.json.nodeId}/heartbeat`,
+          {
+            method: 'POST',
+            token: founderToken,
+            body: {
+              bootNonce: 'lg06-boot-1',
+              activeSessionRef: 'sess-lg06-fenced',
+              nextStatus: 'FENCED',
+              idempotencyKey: 'lg06-p3-node-fence',
+            },
+          },
+        );
+        expect(fenceNodeRes.status).toBe(200);
+
+        const termContainerName = `opc-lg06-p3-term-${randomUUID().slice(0, 8)}`;
+        let termEvRes: { readonly status: number; readonly json: { evidenceId: string; verifiedStopped: boolean } };
+        try {
+          await execFileAsync('docker', [
+            'run',
+            '--name',
+            termContainerName,
+            '--network=none',
+            '--label',
+            `opc.compute_lease_id=${lease1.json.lease.leaseId}`,
+            '--label',
+            `opc.compute_node_id=${nodeRes.json.nodeId}`,
+            '--label',
+            `opc.boot_nonce=${lease1.json.lease.boundBootNonce!}`,
+            '--label',
+            `opc.workload_ref=${lease1.json.lease.workloadRef!}`,
+            'python:3.11-alpine',
+            'true',
+          ]);
+
+          termEvRes = await httpJson<{ evidenceId: string; verifiedStopped: boolean }>(
+            baseUrl + `/api/compute/leases/${lease1.json.lease.leaseId}/termination-evidence`,
+            {
+              method: 'POST',
+              token: svcToken,
+              body: { idempotencyKey: 'lg06-p3-term-ok' },
+            },
+          );
+          expect(termEvRes.status).toBe(201);
+          expect(termEvRes.json.verifiedStopped).toBe(true);
+        } finally {
+          await execFileAsync('docker', ['rm', '-f', termContainerName]).catch(() => undefined);
+        }
+
         const relRes = await httpJson<{
           lease: { state: string; amortizedCostMicroUsd: string };
           pool: { vramReservedMb: number; slotsReserved: number };
@@ -1105,7 +1604,7 @@ describe('Phase 6 End-to-End Acceptance Suite (OPC OS M6 v1.2 LG-06: LIFE-06-01.
           method: 'POST',
           token: founderToken,
           body: {
-            releaseEvidenceRef: 'nvidia-smi://lg06-release-proof',
+            releaseEvidenceRef: termEvRes.json.evidenceId,
             durationMsOverride: 1_000, // 1s out of 3600s -> 1000 hw + 200 energy = 1200 total!
             consumers: [
               { consumerId: 'task-alpha', weight: '1' },
@@ -1206,7 +1705,11 @@ describe('Phase 6 End-to-End Acceptance Suite (OPC OS M6 v1.2 LG-06: LIFE-06-01.
         expectedVersion: 2,
       });
 
-      const app = createOpcServer({ pool, bus });
+      const app = createOpcServer({
+        pool,
+        bus,
+        computeTerminationVerifier: createDockerComputeTerminationVerifier(),
+      });
       try {
         const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
         const founderToken = seeded.founderToken!;

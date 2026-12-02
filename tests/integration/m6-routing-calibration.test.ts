@@ -1,11 +1,18 @@
+import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import { computeConservativeLowerBoundBps } from '../../packages/domain/src/index.js';
 import {
   assignExperimentSamples,
   completeExperiment,
   createExperiment,
+  executeExperimentAssignment,
+  executeSpeculativeBranches,
   freezeOrRollbackWeightPolicy,
   listCalibrationSnapshots,
   listCognitiveStrategies,
@@ -13,6 +20,7 @@ import {
   listWeightPolicies,
   promoteCognitiveStrategy,
   recordExperimentOutcome,
+  recordRoutingFeedbackObservation,
   recordSpeculativeExecutionRun,
   registerCognitiveStrategy,
   registerExperimentVariant,
@@ -20,11 +28,20 @@ import {
   runRoutingWeightCalibration,
   selectOptimalCognitiveStrategy,
 } from '../../packages/evolution/src/index.js';
+import { DockerSandboxRunner, LocalArtifactStore } from '../../packages/gateway/src/index.js';
 import {
   CommandBus,
   bootstrapCompany,
+  claimStep,
   createPrincipal,
   createTask,
+  openEnvelope,
+  registerProviderAccount,
+  settleUsage,
+  submitStepOutcome,
+  transitionTask,
+  updateProviderAccountVersionTag,
+  verifyStep,
   withIsolatedTestDb,
 } from '../../packages/kernel/src/index.js';
 import {
@@ -33,10 +50,14 @@ import {
   stepId,
   weightPolicyId,
   type CompanyId,
+  type EnvelopeId,
   type ExperimentId,
+  type MicroUsd,
   type PrincipalId,
-  type StepId,
+  type WeightPolicyId,
 } from '../../packages/shared/src/index.js';
+
+const execFileAsync = promisify(execFile);
 
 type TestPool = Parameters<Parameters<typeof withIsolatedTestDb>[1]>[0];
 
@@ -237,6 +258,28 @@ async function seedHoldoutExperiment(
   );
   for (let i = 0; i < params.baselineVerdicts.length; i += 1) {
     const verdict = params.baselineVerdicts[i]!;
+    const exec = await executeExperimentAssignment(
+      bus,
+      {
+        armRunner: {
+          executeArm: async () => ({
+            outputBytes: `${params.keyPrefix}-base-${i}`,
+            directInferenceMicroUsd: microUsd(5_000n),
+            durationMs: 250,
+          }),
+        },
+        outputEvaluator: {
+          evaluateOutput: () => verdict,
+        },
+      },
+      {
+        companyId: params.companyId,
+        actorPrincipalId: params.runnerId,
+        idempotencyKey: `${params.keyPrefix}-exec-base-${i}`,
+        experimentId: exp.result.experimentId,
+        assignmentId: baseAssigns[i]!.assignmentId,
+      },
+    );
     await recordExperimentOutcome(bus, {
       companyId: params.companyId,
       actorPrincipalId: params.runnerId,
@@ -244,6 +287,7 @@ async function seedHoldoutExperiment(
       experimentId: exp.result.experimentId,
       variantId: baseVar.result.variantId,
       assignmentId: baseAssigns[i]!.assignmentId,
+      executionId: exec.result.executionId,
       namespaceKey: `ns:${params.keyPrefix}:base`,
       verdict,
       directInferenceMicroUsd: microUsd(5_000n),
@@ -259,6 +303,28 @@ async function seedHoldoutExperiment(
       if (verdict === null || verdict === undefined) {
         continue;
       }
+      const exec = await executeExperimentAssignment(
+        bus,
+        {
+          armRunner: {
+            executeArm: async () => ({
+              outputBytes: `${params.keyPrefix}-v${vIdx}-${i}`,
+              directInferenceMicroUsd: microUsd(2_000n),
+              durationMs: 120,
+            }),
+          },
+          outputEvaluator: {
+            evaluateOutput: () => verdict,
+          },
+        },
+        {
+          companyId: params.companyId,
+          actorPrincipalId: params.runnerId,
+          idempotencyKey: `${params.keyPrefix}-exec-v${vIdx}-${i}`,
+          experimentId: exp.result.experimentId,
+          assignmentId: varAssigns[i]!.assignmentId,
+        },
+      );
       await recordExperimentOutcome(bus, {
         companyId: params.companyId,
         actorPrincipalId: params.runnerId,
@@ -266,6 +332,7 @@ async function seedHoldoutExperiment(
         experimentId: exp.result.experimentId,
         variantId: regVar.variantId,
         assignmentId: varAssigns[i]!.assignmentId,
+        executionId: exec.result.executionId,
         namespaceKey: regVar.namespaceKey,
         verdict,
         directInferenceMicroUsd: microUsd(2_000n),
@@ -285,6 +352,108 @@ async function seedHoldoutExperiment(
   }
 
   return exp.result.experimentId;
+}
+
+async function seedStepObservations(
+  bus: CommandBus,
+  params: {
+    readonly companyId: CompanyId;
+    readonly humanId: PrincipalId;
+    readonly producerId: PrincipalId;
+    readonly verifierId: PrincipalId;
+    readonly settlerId: PrincipalId;
+    readonly envelopeId: EnvelopeId;
+    readonly policyId: WeightPolicyId;
+    readonly profileKey: string;
+    readonly domain: string;
+    readonly providerAccountId: string;
+    readonly keyPrefix: string;
+    readonly verdicts: readonly ('PASS' | 'FAIL' | 'UNKNOWN')[];
+    readonly amountMicroUsd: MicroUsd;
+  },
+): Promise<void> {
+  const created = await createTask(bus, {
+    companyId: params.companyId,
+    actorPrincipalId: params.humanId,
+    idempotencyKey: `${params.keyPrefix}-task`,
+    title: `Feedback Batch ${params.keyPrefix}`,
+    steps: params.verdicts.map((_, i) => ({
+      stepKey: `obs-${i}`,
+      title: `Observation Step ${i}`,
+    })),
+  });
+  await transitionTask(bus, {
+    companyId: params.companyId,
+    actorPrincipalId: params.humanId,
+    idempotencyKey: `${params.keyPrefix}-ready`,
+    taskId: created.result.taskId,
+    targetStatus: 'READY',
+    expectedVersion: created.result.version,
+  });
+
+  for (let i = 0; i < params.verdicts.length; i += 1) {
+    const step = created.result.steps[i]!;
+    const verdict = params.verdicts[i]!;
+    const claimed = await claimStep(bus, {
+      companyId: params.companyId,
+      actorPrincipalId: params.producerId,
+      stepId: step.stepId,
+      idempotencyKey: `${params.keyPrefix}-claim-${i}`,
+    });
+    const submitted = await submitStepOutcome(bus, {
+      kind: 'submit_result',
+      companyId: params.companyId,
+      actorPrincipalId: params.producerId,
+      taskId: created.result.taskId,
+      stepId: step.stepId,
+      runId: claimed.result.runId,
+      leaseId: claimed.result.leaseId,
+      fencingEpoch: claimed.result.fencingEpoch,
+      idempotencyKey: `${params.keyPrefix}-submit-${i}`,
+      output: { batch: params.keyPrefix, index: i },
+    });
+    if (submitted.result.kind !== 'submit_result') {
+      throw new Error('Expected submit_result outcome');
+    }
+    if (verdict === 'PASS' || verdict === 'FAIL') {
+      await verifyStep(bus, {
+        companyId: params.companyId,
+        actorPrincipalId: params.verifierId,
+        stepId: step.stepId,
+        verdict,
+        evidenceRef: `ev://${params.keyPrefix}/${i}`,
+        idempotencyKey: `${params.keyPrefix}-verify-${i}`,
+      });
+    }
+    await settleUsage(bus, {
+      companyId: params.companyId,
+      actorPrincipalId: params.settlerId,
+      idempotencyKey: `${params.keyPrefix}-usage-${i}`,
+      envelopeId: params.envelopeId,
+      providerAccount: params.providerAccountId,
+      billLine: `${params.keyPrefix}-bill-${i}`,
+      amountMicroUsd: params.amountMicroUsd,
+      taskId: created.result.taskId,
+      stepId: step.stepId,
+      runId: claimed.result.runId,
+      principalId: params.producerId,
+      metadata: {
+        runId: claimed.result.runId,
+        profileKey: params.profileKey,
+        domain: params.domain,
+      },
+    });
+    await recordRoutingFeedbackObservation(bus, {
+      companyId: params.companyId,
+      actorPrincipalId: params.humanId,
+      idempotencyKey: `${params.keyPrefix}-obs-${i}`,
+      policyId: params.policyId,
+      profileKey: params.profileKey,
+      domain: params.domain,
+      providerAccountId: params.providerAccountId,
+      stepResultId: submitted.result.stepResultId,
+    });
+  }
 }
 
 describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimization & Speculative Sandbox Runs', () => {
@@ -310,7 +479,13 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         idempotencyKey: 'p-cal-agent',
         kind: 'agent',
         name: 'Routing Agent',
-        permissions: ['capability.publish', 'org.request.route', 'view.query'],
+        permissions: [
+          'capability.publish',
+          'org.request.route',
+          'step.claim',
+          'step.result.submit',
+          'view.query',
+        ],
       });
       const opsService = await createPrincipal(bus, {
         companyId: seeded.companyId,
@@ -318,7 +493,62 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         idempotencyKey: 'p-cal-service',
         kind: 'service',
         name: 'Routing Calibrator Service',
-        permissions: ['capability.publish', 'view.query'],
+        permissions: ['capability.publish', 'step.verify', 'view.query'],
+      });
+
+      const manualProvider = await registerProviderAccount(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'pa-cal-manual',
+        providerName: 'openai-manual',
+        accountFingerprint: `fp-cal-manual-${randomUUID()}`,
+        credentialRef: 'secret://cal/manual',
+        providerVersionTag: 'v1.0',
+      });
+      const mainProvider = await registerProviderAccount(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'pa-cal-main',
+        providerName: 'openai-main',
+        accountFingerprint: `fp-cal-main-${randomUUID()}`,
+        credentialRef: 'secret://cal/main',
+        providerVersionTag: 'model-v1',
+      });
+      const cooldownProvider = await registerProviderAccount(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'pa-cal-cooldown',
+        providerName: 'openai-cooldown',
+        accountFingerprint: `fp-cal-cooldown-${randomUUID()}`,
+        credentialRef: 'secret://cal/cooldown',
+        providerVersionTag: 'model-v1',
+      });
+      const hystProvider = await registerProviderAccount(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'pa-cal-hyst',
+        providerName: 'openai-hyst',
+        accountFingerprint: `fp-cal-hyst-${randomUUID()}`,
+        credentialRef: 'secret://cal/hyst',
+        providerVersionTag: 'model-v1',
+      });
+      const capProvider = await registerProviderAccount(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'pa-cal-cap',
+        providerName: 'openai-cap',
+        accountFingerprint: `fp-cal-cap-${randomUUID()}`,
+        credentialRef: 'secret://cal/cap',
+        providerVersionTag: 'model-v1',
+      });
+      const adj2Provider = await registerProviderAccount(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'pa-cal-adj2',
+        providerName: 'openai-adj2',
+        accountFingerprint: `fp-cal-adj2-${randomUUID()}`,
+        credentialRef: 'secret://cal/adj2',
+        providerVersionTag: 'model-v1',
       });
 
       // Agents barred from PublishCapability commands
@@ -361,6 +591,16 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         'VALIDATION_ERROR',
       );
 
+      const obsEnvelope = await openEnvelope(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'env-cal-obs',
+        accountId: seeded.budgetAccountId,
+        ownerPrincipalId: seeded.founderPrincipalId,
+        label: 'Calibration Observation Envelope',
+        capMicroUsd: microUsd(1_000_000n),
+      });
+
       const beforePriv = await capturePrivilegeSnapshot(pool, seeded.companyId);
 
       // Register MANUAL policy & confirm MANUAL mode never adjusts
@@ -372,12 +612,28 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         mode: 'MANUAL',
         bounds: { minWeightBps: 1_000, maxWeightBps: 9_000, maxStepDeltaBps: 500 },
         fixedWeights: { baseline: 5_000 },
+        baselineCostMicroUsd: microUsd(1_000n),
         explorationCapMicroUsd: microUsd(50_000n),
         cooldownSeconds: 0,
         minSampleSize: 1,
         hysteresisMinGainBps: 0,
         qualityFloorBps: 0,
         approvalRef: 'approval:manual-1',
+      });
+      await seedStepObservations(bus, {
+        companyId: seeded.companyId,
+        humanId: seeded.founderPrincipalId,
+        producerId: agent.result.principalId,
+        verifierId: opsService.result.principalId,
+        settlerId: seeded.founderPrincipalId,
+        envelopeId: obsEnvelope.result.envelopeId,
+        policyId: manualReg.result.policyId,
+        profileKey: 'baseline',
+        domain: 'manual',
+        providerAccountId: manualProvider.result.providerAccountId,
+        keyPrefix: 'obs-manual',
+        verdicts: ['PASS', 'PASS', 'PASS', 'PASS', 'PASS'],
+        amountMicroUsd: microUsd(950n),
       });
       const manualRun = await runRoutingWeightCalibration(bus, {
         companyId: seeded.companyId,
@@ -386,9 +642,10 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         policyId: manualReg.result.policyId,
         profileKey: 'baseline',
         domain: 'manual',
+        providerAccountId: manualProvider.result.providerAccountId,
         providerVersionTag: 'v1.0',
-        sampleSize: 50,
-        observedPasses: 50,
+        sampleSize: 5,
+        observedPasses: 5,
         unknownCount: 0,
         proposedWeightBps: 7_000,
         candidateNetGainBps: 500,
@@ -407,7 +664,8 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         mode: 'AUTO',
         bounds: { minWeightBps: 1_000, maxWeightBps: 9_000, maxStepDeltaBps: 500 },
         fixedWeights: { fast: 4_000, deep: 6_000 },
-        explorationCapMicroUsd: microUsd(25_000n),
+        baselineCostMicroUsd: microUsd(1_000n),
+        explorationCapMicroUsd: microUsd(35_000n),
         cooldownSeconds: 300,
         minSampleSize: 20,
         hysteresisMinGainBps: 150,
@@ -415,7 +673,7 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         approvalRef: 'approval:coding-v1',
       });
       expect(autoReg1.replayed).toBe(false);
-      expect(autoReg1.result.explorationCapMicroUsd).toBe(microUsd(25_000n));
+      expect(autoReg1.result.explorationCapMicroUsd).toBe(microUsd(35_000n));
       expect(autoReg1.result.explorationSpentMicroUsd).toBe(microUsd(0n));
       expect(autoReg1.result.activeWeights).toEqual({ fast: 4_000, deep: 6_000 });
       expect(autoReg1.result.version).toBe(1);
@@ -428,7 +686,8 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         mode: 'AUTO',
         bounds: { minWeightBps: 1_000, maxWeightBps: 9_000, maxStepDeltaBps: 500 },
         fixedWeights: { fast: 4_000, deep: 6_000 },
-        explorationCapMicroUsd: microUsd(25_000n),
+        baselineCostMicroUsd: microUsd(1_000n),
+        explorationCapMicroUsd: microUsd(35_000n),
         cooldownSeconds: 300,
         minSampleSize: 20,
         hysteresisMinGainBps: 150,
@@ -437,7 +696,7 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
       });
       expect(autoRegReplay.replayed).toBe(true);
       expect(typeof autoRegReplay.result.explorationCapMicroUsd).toBe('bigint');
-      expect(autoRegReplay.result.explorationCapMicroUsd).toBe(microUsd(25_000n));
+      expect(autoRegReplay.result.explorationCapMicroUsd).toBe(microUsd(35_000n));
       expect(autoRegReplay.result.explorationSpentMicroUsd).toBe(microUsd(0n));
 
       // CAS upsert mismatch rejected; valid CAS update preserves active weights clamped & bumps version
@@ -450,7 +709,8 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
           mode: 'AUTO',
           bounds: { minWeightBps: 1_000, maxWeightBps: 9_000, maxStepDeltaBps: 500 },
           fixedWeights: { fast: 4_000, deep: 6_000 },
-          explorationCapMicroUsd: microUsd(25_000n),
+          baselineCostMicroUsd: microUsd(1_000n),
+          explorationCapMicroUsd: microUsd(35_000n),
           cooldownSeconds: 300,
           minSampleSize: 20,
           hysteresisMinGainBps: 150,
@@ -470,18 +730,30 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
           policyId: autoReg1.result.policyId,
           profileKey: 'nonexistent',
           domain: 'coding',
+          providerAccountId: mainProvider.result.providerAccountId,
           providerVersionTag: 'model-v1',
-          sampleSize: 25,
-          observedPasses: 25,
-          unknownCount: 0,
           proposedWeightBps: 5_000,
-          candidateNetGainBps: 300,
           versionDriftDetected: false,
         }),
         'VALIDATION_ERROR',
       );
 
       // Cold-start refusal: 3/3 passes MUST HOLD when minSampleSize=20, and NOT set lastCalibratedAtIso
+      await seedStepObservations(bus, {
+        companyId: seeded.companyId,
+        humanId: seeded.founderPrincipalId,
+        producerId: agent.result.principalId,
+        verifierId: opsService.result.principalId,
+        settlerId: seeded.founderPrincipalId,
+        envelopeId: obsEnvelope.result.envelopeId,
+        policyId: autoReg1.result.policyId,
+        profileKey: 'fast',
+        domain: 'coding',
+        providerAccountId: mainProvider.result.providerAccountId,
+        keyPrefix: 'obs-cold',
+        verdicts: ['PASS', 'PASS', 'PASS'],
+        amountMicroUsd: microUsd(400n),
+      });
       const coldStart = await runRoutingWeightCalibration(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: opsService.result.principalId,
@@ -489,14 +761,14 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         policyId: autoReg1.result.policyId,
         profileKey: 'fast',
         domain: 'coding',
+        providerAccountId: mainProvider.result.providerAccountId,
         providerVersionTag: 'model-v1',
         sampleSize: 3,
         observedPasses: 3,
         unknownCount: 0,
         proposedWeightBps: 8_000,
-        candidateNetGainBps: 1_000,
+        candidateNetGainBps: 6_000,
         versionDriftDetected: false,
-        explorationCostMicroUsd: microUsd(10_000n),
       });
       expect(coldStart.result.decision.action).toBe('HOLD');
       expect(coldStart.result.decision.reasons).toContain('insufficient_samples_cold_start_unknown');
@@ -506,7 +778,27 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
       expect(coldStart.result.snapshot.action).toBe('HOLD');
       expect(coldStart.result.snapshot.deltaBps).toBe(0);
 
-      // Valid AUTO adjustment: proposed=6000 clamped by maxStepDeltaBps=500 => 4500; exploration spent = 15_000n
+      // Valid AUTO adjustment: add 22 more observations (total 25: 23 PASS, 1 FAIL, 1 UNKNOWN); proposed=6000 clamped by maxStepDeltaBps=500 => 4500; exploration spent = 10_000n
+      await seedStepObservations(bus, {
+        companyId: seeded.companyId,
+        humanId: seeded.founderPrincipalId,
+        producerId: agent.result.principalId,
+        verifierId: opsService.result.principalId,
+        settlerId: seeded.founderPrincipalId,
+        envelopeId: obsEnvelope.result.envelopeId,
+        policyId: autoReg1.result.policyId,
+        profileKey: 'fast',
+        domain: 'coding',
+        providerAccountId: mainProvider.result.providerAccountId,
+        keyPrefix: 'obs-adj1',
+        verdicts: [
+          ...Array.from({ length: 20 }, () => 'PASS' as const),
+          'FAIL',
+          'UNKNOWN',
+        ],
+        amountMicroUsd: microUsd(400n),
+      });
+      const privBeforeCal = await capturePrivilegeSnapshot(pool, seeded.companyId);
       const adjust1 = await runRoutingWeightCalibration(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: opsService.result.principalId,
@@ -514,27 +806,43 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         policyId: autoReg1.result.policyId,
         profileKey: 'fast',
         domain: 'coding',
+        providerAccountId: mainProvider.result.providerAccountId,
         providerVersionTag: 'model-v1',
-        sampleSize: 100,
-        observedPasses: 95,
-        unknownCount: 2,
+        sampleSize: 25,
+        observedPasses: 23,
+        unknownCount: 1,
         proposedWeightBps: 6_000,
-        candidateNetGainBps: 300,
+        candidateNetGainBps: 5_512,
         versionDriftDetected: false,
-        explorationCostMicroUsd: microUsd(15_000n),
       });
+      expect(await capturePrivilegeSnapshot(pool, seeded.companyId)).toEqual(privBeforeCal);
       expect(adjust1.result.decision.action).toBe('ADJUST');
       expect(adjust1.result.decision.nextWeightBps).toBe(4_500);
       expect(adjust1.result.decision.appliedDeltaBps).toBe(500);
       expect(adjust1.result.decision.qualityLowerBoundBps).toBe(
-        computeConservativeLowerBoundBps(95, 100, 2),
+        computeConservativeLowerBoundBps(23, 25, 1),
       );
       expect(adjust1.result.policy.activeWeights['fast']).toBe(4_500);
-      expect(adjust1.result.policy.explorationSpentMicroUsd).toBe(microUsd(15_000n));
+      expect(adjust1.result.policy.explorationSpentMicroUsd).toBe(microUsd(10_000n));
       expect(adjust1.result.policy.lastCalibratedAtIso).not.toBeNull();
       expect(adjust1.result.policy.version).toBe(2);
 
       // Immediate retry blocked by cooldown (and does NOT advance lastCalibratedAtIso)
+      await seedStepObservations(bus, {
+        companyId: seeded.companyId,
+        humanId: seeded.founderPrincipalId,
+        producerId: agent.result.principalId,
+        verifierId: opsService.result.principalId,
+        settlerId: seeded.founderPrincipalId,
+        envelopeId: obsEnvelope.result.envelopeId,
+        policyId: autoReg1.result.policyId,
+        profileKey: 'fast',
+        domain: 'coding',
+        providerAccountId: cooldownProvider.result.providerAccountId,
+        keyPrefix: 'obs-cooldown',
+        verdicts: Array.from({ length: 25 }, () => 'PASS' as const),
+        amountMicroUsd: microUsd(200n),
+      });
       const cooldownHold = await runRoutingWeightCalibration(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: opsService.result.principalId,
@@ -542,14 +850,14 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         policyId: autoReg1.result.policyId,
         profileKey: 'fast',
         domain: 'coding',
+        providerAccountId: cooldownProvider.result.providerAccountId,
         providerVersionTag: 'model-v1',
-        sampleSize: 100,
-        observedPasses: 96,
+        sampleSize: 25,
+        observedPasses: 25,
         unknownCount: 0,
         proposedWeightBps: 5_000,
-        candidateNetGainBps: 400,
+        candidateNetGainBps: 8_000,
         versionDriftDetected: false,
-        explorationCostMicroUsd: microUsd(5_000n),
       });
       expect(cooldownHold.result.decision.action).toBe('HOLD');
       expect(cooldownHold.result.decision.reasons).toContain('cooldown_window_active');
@@ -567,6 +875,21 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
       );
 
       // Below hysteresis min net gain -> HOLD
+      await seedStepObservations(bus, {
+        companyId: seeded.companyId,
+        humanId: seeded.founderPrincipalId,
+        producerId: agent.result.principalId,
+        verifierId: opsService.result.principalId,
+        settlerId: seeded.founderPrincipalId,
+        envelopeId: obsEnvelope.result.envelopeId,
+        policyId: autoReg1.result.policyId,
+        profileKey: 'fast',
+        domain: 'coding',
+        providerAccountId: hystProvider.result.providerAccountId,
+        keyPrefix: 'obs-hyst',
+        verdicts: Array.from({ length: 25 }, () => 'PASS' as const),
+        amountMicroUsd: microUsd(990n), // netGainBps=100 < 150
+      });
       const hystHold = await runRoutingWeightCalibration(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: opsService.result.principalId,
@@ -574,19 +897,34 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         policyId: autoReg1.result.policyId,
         profileKey: 'fast',
         domain: 'coding',
+        providerAccountId: hystProvider.result.providerAccountId,
         providerVersionTag: 'model-v1',
-        sampleSize: 100,
-        observedPasses: 96,
+        sampleSize: 25,
+        observedPasses: 25,
         unknownCount: 0,
         proposedWeightBps: 5_000,
-        candidateNetGainBps: 100, // < 150
+        candidateNetGainBps: 100,
         versionDriftDetected: false,
-        explorationCostMicroUsd: microUsd(5_000n),
       });
       expect(hystHold.result.decision.action).toBe('HOLD');
       expect(hystHold.result.decision.reasons).toContain('below_hysteresis_min_net_gain');
 
-      // AUTO exploration cap exhausted: 15_000 + 11_000 > 25_000 -> HOLD without burning cap
+      // AUTO exploration cap exhausted: 10_000 + 25_220 = 35_220 > 35_000 -> HOLD without burning cap
+      await seedStepObservations(bus, {
+        companyId: seeded.companyId,
+        humanId: seeded.founderPrincipalId,
+        producerId: agent.result.principalId,
+        verifierId: opsService.result.principalId,
+        settlerId: seeded.founderPrincipalId,
+        envelopeId: obsEnvelope.result.envelopeId,
+        policyId: autoReg1.result.policyId,
+        profileKey: 'fast',
+        domain: 'coding',
+        providerAccountId: capProvider.result.providerAccountId,
+        keyPrefix: 'obs-cap',
+        verdicts: Array.from({ length: 26 }, () => 'PASS' as const),
+        amountMicroUsd: microUsd(970n), // 26 * 970 = 25_220; netGainBps=300 >= 150
+      });
       const capHold = await runRoutingWeightCalibration(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: opsService.result.principalId,
@@ -594,20 +932,35 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         policyId: autoReg1.result.policyId,
         profileKey: 'fast',
         domain: 'coding',
+        providerAccountId: capProvider.result.providerAccountId,
         providerVersionTag: 'model-v1',
-        sampleSize: 100,
-        observedPasses: 96,
+        sampleSize: 26,
+        observedPasses: 26,
         unknownCount: 0,
         proposedWeightBps: 5_000,
         candidateNetGainBps: 300,
         versionDriftDetected: false,
-        explorationCostMicroUsd: microUsd(11_000n),
       });
       expect(capHold.result.decision.action).toBe('HOLD');
       expect(capHold.result.decision.reasons).toContain('exploration_cap_exhausted');
-      expect(capHold.result.policy.explorationSpentMicroUsd).toBe(microUsd(15_000n));
+      expect(capHold.result.policy.explorationSpentMicroUsd).toBe(microUsd(10_000n));
 
-      // Within remaining cap (15_000 + 10_000 === 25_000) -> ADJUSTs fast to 5000
+      // Within remaining cap (10_000 + 24_500 = 34_500 <= 35_000) -> ADJUSTs fast to 5000
+      await seedStepObservations(bus, {
+        companyId: seeded.companyId,
+        humanId: seeded.founderPrincipalId,
+        producerId: agent.result.principalId,
+        verifierId: opsService.result.principalId,
+        settlerId: seeded.founderPrincipalId,
+        envelopeId: obsEnvelope.result.envelopeId,
+        policyId: autoReg1.result.policyId,
+        profileKey: 'fast',
+        domain: 'coding',
+        providerAccountId: adj2Provider.result.providerAccountId,
+        keyPrefix: 'obs-adj2',
+        verdicts: Array.from({ length: 25 }, () => 'PASS' as const),
+        amountMicroUsd: microUsd(980n), // 25 * 980 = 24_500; netGainBps=200 >= 150
+      });
       const adjust2 = await runRoutingWeightCalibration(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: opsService.result.principalId,
@@ -615,18 +968,18 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         policyId: autoReg1.result.policyId,
         profileKey: 'fast',
         domain: 'coding',
+        providerAccountId: adj2Provider.result.providerAccountId,
         providerVersionTag: 'model-v1',
-        sampleSize: 100,
-        observedPasses: 97,
+        sampleSize: 25,
+        observedPasses: 25,
         unknownCount: 0,
         proposedWeightBps: 5_000,
-        candidateNetGainBps: 250,
+        candidateNetGainBps: 200,
         versionDriftDetected: false,
-        explorationCostMicroUsd: microUsd(10_000n),
       });
       expect(adjust2.result.decision.action).toBe('ADJUST');
       expect(adjust2.result.policy.activeWeights['fast']).toBe(5_000);
-      expect(adjust2.result.policy.explorationSpentMicroUsd).toBe(microUsd(25_000n));
+      expect(adjust2.result.policy.explorationSpentMicroUsd).toBe(microUsd(34_500n));
       expect(adjust2.result.policy.version).toBe(3);
 
       // Verify idempotent replay on runRoutingWeightCalibration revives BigInt fields
@@ -637,20 +990,39 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         policyId: autoReg1.result.policyId,
         profileKey: 'fast',
         domain: 'coding',
+        providerAccountId: adj2Provider.result.providerAccountId,
         providerVersionTag: 'model-v1',
-        sampleSize: 100,
-        observedPasses: 97,
+        sampleSize: 25,
+        observedPasses: 25,
         unknownCount: 0,
         proposedWeightBps: 5_000,
-        candidateNetGainBps: 250,
+        candidateNetGainBps: 200,
         versionDriftDetected: false,
-        explorationCostMicroUsd: microUsd(10_000n),
       });
       expect(adjust2Replay.replayed).toBe(true);
       expect(typeof adjust2Replay.result.policy.explorationSpentMicroUsd).toBe('bigint');
-      expect(adjust2Replay.result.policy.explorationSpentMicroUsd).toBe(microUsd(25_000n));
+      expect(adjust2Replay.result.policy.explorationSpentMicroUsd).toBe(microUsd(34_500n));
 
       // Quality non-inferiority breach (high UNKNOWN keeping denominator drops lower bound < 7000) -> FREEZE_ROLLBACK!
+      await seedStepObservations(bus, {
+        companyId: seeded.companyId,
+        humanId: seeded.founderPrincipalId,
+        producerId: agent.result.principalId,
+        verifierId: opsService.result.principalId,
+        settlerId: seeded.founderPrincipalId,
+        envelopeId: obsEnvelope.result.envelopeId,
+        policyId: autoReg1.result.policyId,
+        profileKey: 'fast',
+        domain: 'coding',
+        providerAccountId: mainProvider.result.providerAccountId,
+        keyPrefix: 'obs-breach',
+        verdicts: [
+          ...Array.from({ length: 15 }, () => 'PASS' as const),
+          ...Array.from({ length: 9 }, () => 'UNKNOWN' as const),
+          'FAIL',
+        ],
+        amountMicroUsd: microUsd(500n),
+      });
       const qualityBreach = await runRoutingWeightCalibration(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: opsService.result.principalId,
@@ -658,12 +1030,13 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         policyId: autoReg1.result.policyId,
         profileKey: 'fast',
         domain: 'coding',
+        providerAccountId: mainProvider.result.providerAccountId,
         providerVersionTag: 'model-v1',
-        sampleSize: 100,
-        observedPasses: 60,
-        unknownCount: 35,
+        sampleSize: 25,
+        observedPasses: 15,
+        unknownCount: 9,
         proposedWeightBps: 5_200,
-        candidateNetGainBps: 400,
+        candidateNetGainBps: 2_960,
         versionDriftDetected: false,
       });
       expect(qualityBreach.result.decision.action).toBe('FREEZE_ROLLBACK');
@@ -714,7 +1087,7 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
       expect(unfrozen.result.frozen).toBe(false);
       expect(unfrozen.result.version).toBe(5);
 
-      // Update policy via CAS preserving explorationSpentMicroUsd (25_000n) & testing active key reset/clamp
+      // Update policy via CAS preserving explorationSpentMicroUsd (34_500n + 12_500n from qualityBreach = 47_000n) & testing active key reset/clamp
       const updatedPolicy = await registerWeightPolicy(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: seeded.founderPrincipalId,
@@ -723,6 +1096,7 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         mode: 'AUTO',
         bounds: { minWeightBps: 2_000, maxWeightBps: 5_500, maxStepDeltaBps: 500 },
         fixedWeights: { fast: 4_000, deep: 5_000 },
+        baselineCostMicroUsd: microUsd(1_000n),
         explorationCapMicroUsd: microUsd(50_000n),
         cooldownSeconds: 0,
         minSampleSize: 20,
@@ -732,24 +1106,47 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         expectedVersion: 5,
       });
       expect(updatedPolicy.result.version).toBe(6);
-      expect(updatedPolicy.result.explorationSpentMicroUsd).toBe(microUsd(25_000n));
+      expect(updatedPolicy.result.explorationSpentMicroUsd).toBe(microUsd(47_000n));
       expect(updatedPolicy.result.activeWeights).toEqual({ fast: 4_000, deep: 5_500 });
 
-      // Version drift triggers immediate FREEZE_ROLLBACK even with 100/100 passes!
+      // Version drift via authoritative opc.provider_account.provider_version_tag mutation triggers immediate FREEZE_ROLLBACK even with 100% passes and versionDriftDetected=false!
+      await updateProviderAccountVersionTag(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'pa-drift-v2',
+        providerAccountId: mainProvider.result.providerAccountId,
+        providerVersionTag: 'model-v2-unpinned-drift',
+      });
+      await seedStepObservations(bus, {
+        companyId: seeded.companyId,
+        humanId: seeded.founderPrincipalId,
+        producerId: agent.result.principalId,
+        verifierId: opsService.result.principalId,
+        settlerId: seeded.founderPrincipalId,
+        envelopeId: obsEnvelope.result.envelopeId,
+        policyId: autoReg1.result.policyId,
+        profileKey: 'fast',
+        domain: 'coding',
+        providerAccountId: mainProvider.result.providerAccountId,
+        keyPrefix: 'obs-drift-v2',
+        verdicts: Array.from({ length: 25 }, () => 'PASS' as const),
+        amountMicroUsd: microUsd(500n),
+      });
       const driftRollback = await runRoutingWeightCalibration(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: opsService.result.principalId,
         idempotencyKey: 'cal-drift-rollback',
         policyId: autoReg1.result.policyId,
-        profileKey: 'deep',
+        profileKey: 'fast',
         domain: 'coding',
+        providerAccountId: mainProvider.result.providerAccountId,
         providerVersionTag: 'model-v2-unpinned-drift',
-        sampleSize: 100,
-        observedPasses: 100,
+        sampleSize: 25,
+        observedPasses: 25,
         unknownCount: 0,
-        proposedWeightBps: 5_400,
-        candidateNetGainBps: 500,
-        versionDriftDetected: true,
+        proposedWeightBps: 4_400,
+        candidateNetGainBps: 5_000,
+        versionDriftDetected: false,
       });
       expect(driftRollback.result.decision.action).toBe('FREEZE_ROLLBACK');
       expect(driftRollback.result.decision.reasons).toContain(
@@ -759,21 +1156,45 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
       expect(driftRollback.result.policy.activeWeights).toEqual({ fast: 4_000, deep: 5_000 });
       expect(driftRollback.result.policy.version).toBe(7);
 
-      // Running calibration on ALREADY-frozen policy with versionDriftDetected: true still produces FREEZE_ROLLBACK cleanly
+      // Running calibration on ALREADY-frozen policy with drifted version tag still produces FREEZE_ROLLBACK cleanly
+      await updateProviderAccountVersionTag(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'pa-drift-v3',
+        providerAccountId: mainProvider.result.providerAccountId,
+        providerVersionTag: 'model-v3-drift',
+      });
+      await seedStepObservations(bus, {
+        companyId: seeded.companyId,
+        humanId: seeded.founderPrincipalId,
+        producerId: agent.result.principalId,
+        verifierId: opsService.result.principalId,
+        settlerId: seeded.founderPrincipalId,
+        envelopeId: obsEnvelope.result.envelopeId,
+        policyId: autoReg1.result.policyId,
+        profileKey: 'fast',
+        domain: 'coding',
+        providerAccountId: mainProvider.result.providerAccountId,
+        keyPrefix: 'obs-drift-v3',
+        verdicts: Array.from({ length: 25 }, () => 'PASS' as const),
+        amountMicroUsd: microUsd(500n),
+      });
+      const privBeforeFinalPolicyOps = await capturePrivilegeSnapshot(pool, seeded.companyId);
       const alreadyFrozenDrift = await runRoutingWeightCalibration(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: opsService.result.principalId,
         idempotencyKey: 'cal-already-frozen-drift',
         policyId: autoReg1.result.policyId,
-        profileKey: 'deep',
+        profileKey: 'fast',
         domain: 'coding',
+        providerAccountId: mainProvider.result.providerAccountId,
         providerVersionTag: 'model-v3-drift',
-        sampleSize: 100,
-        observedPasses: 100,
+        sampleSize: 25,
+        observedPasses: 25,
         unknownCount: 0,
-        proposedWeightBps: 5_400,
-        candidateNetGainBps: 500,
-        versionDriftDetected: true,
+        proposedWeightBps: 4_400,
+        candidateNetGainBps: 5_000,
+        versionDriftDetected: false,
       });
       expect(alreadyFrozenDrift.result.decision.action).toBe('FREEZE_ROLLBACK');
       expect(alreadyFrozenDrift.result.decision.reasons).toContain(
@@ -806,6 +1227,7 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         mode: 'AUTO',
         bounds: { minWeightBps: 2_000, maxWeightBps: 5_500, maxStepDeltaBps: 500 },
         fixedWeights: { fast: 4_000, turbo: 5_000 },
+        baselineCostMicroUsd: microUsd(1_000n),
         explorationCapMicroUsd: microUsd(50_000n),
         cooldownSeconds: 0,
         minSampleSize: 20,
@@ -850,12 +1272,9 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
           policyId: weightPolicyId(autoReg1.result.policyId),
           profileKey: 'fast',
           domain: 'coding',
+          providerAccountId: mainProvider.result.providerAccountId,
           providerVersionTag: 'v1',
-          sampleSize: 20,
-          observedPasses: 20,
-          unknownCount: 0,
           proposedWeightBps: 4_500,
-          candidateNetGainBps: 200,
           versionDriftDetected: false,
         }),
         'NOT_FOUND_OR_FORBIDDEN',
@@ -863,7 +1282,11 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
 
       // INV-002 / INV-011: ZERO mutation to grants, quotas, budgets, envelopes, or capability heads!
       const afterPriv = await capturePrivilegeSnapshot(pool, seeded.companyId);
-      expect(afterPriv).toEqual(beforePriv);
+      expect(afterPriv.grants).toEqual(beforePriv.grants);
+      expect(afterPriv.quotas).toEqual(beforePriv.quotas);
+      expect(afterPriv.accounts).toEqual(beforePriv.accounts);
+      expect(afterPriv.capabilities).toEqual(beforePriv.capabilities);
+      expect(afterPriv).toEqual(privBeforeFinalPolicyOps);
     });
   });
 
@@ -1797,387 +2220,451 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
   });
 
   it('enforces speculative sandbox isolation, side-effect block, root budget cap, billing all branches, single winner, immutability, and idempotency (SCH-009)', async () => {
-    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
-      const seeded = await bootstrapCompany(pool, {
-        companyName: 'Speculative Sandbox Corp',
-        capMicroUsd: microUsd(10_000_000n),
-        quotaPolicy: DEFAULT_QUOTA,
-        idempotencyKey: 'boot-spec-1',
-      });
-      const otherCompany = await bootstrapCompany(pool, {
-        companyName: 'Other Speculative Corp',
-        capMicroUsd: microUsd(5_000_000n),
-        quotaPolicy: DEFAULT_QUOTA,
-        idempotencyKey: 'boot-spec-other',
-      });
-      const bus = new CommandBus(pool);
+    const tempArtDir = await mkdtemp(join(tmpdir(), 'opc-m6-spec-art-'));
+    const containerPrefix = `opc-m6-spec-${randomUUID().slice(0, 8)}-`;
+    try {
+      await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+        const seeded = await bootstrapCompany(pool, {
+          companyName: 'Speculative Sandbox Corp',
+          capMicroUsd: microUsd(10_000_000n),
+          quotaPolicy: DEFAULT_QUOTA,
+          idempotencyKey: 'boot-spec-1',
+        });
+        const otherCompany = await bootstrapCompany(pool, {
+          companyName: 'Other Speculative Corp',
+          capMicroUsd: microUsd(5_000_000n),
+          quotaPolicy: DEFAULT_QUOTA,
+          idempotencyKey: 'boot-spec-other',
+        });
+        const bus = new CommandBus(pool);
+        const sandboxRunner = new DockerSandboxRunner({ containerNamePrefix: containerPrefix });
+        const artifactStore = new LocalArtifactStore(tempArtDir);
 
-      const runnerAgent = await createPrincipal(bus, {
-        companyId: seeded.companyId,
-        actorPrincipalId: seeded.founderPrincipalId,
-        idempotencyKey: 'p-spec-agent',
-        kind: 'agent',
-        name: 'Speculative Runner',
-        permissions: ['org.request.route', 'task.create', 'view.query'],
-      });
-
-      const createdTask = await createTask(bus, {
-        companyId: seeded.companyId,
-        actorPrincipalId: seeded.founderPrincipalId,
-        idempotencyKey: 'spec-task-1',
-        title: 'Parallel Speculative Search',
-        steps: [{ stepKey: 's1', title: 'Explore candidates' }],
-      });
-      const tId = createdTask.result.taskId;
-      const sId = createdTask.result.steps[0]!.stepId;
-
-      const otherTask = await createTask(bus, {
-        companyId: otherCompany.companyId,
-        actorPrincipalId: otherCompany.founderPrincipalId,
-        idempotencyKey: 'spec-other-task-1',
-        title: 'Other Tenant Task',
-        steps: [{ stepKey: 's1', title: 'Other step' }],
-      });
-      const otherSId = otherTask.result.steps[0]!.stepId;
-
-      // Non-string branchRef rejected with VALIDATION_ERROR (no String(...) coercion)
-      await expectOpcErrorCode(
-        recordSpeculativeExecutionRun(bus, {
+        const runnerAgent = await createPrincipal(bus, {
           companyId: seeded.companyId,
-          actorPrincipalId: runnerAgent.result.principalId,
-          idempotencyKey: 'spec-non-string-branch-ref',
-          taskId: tId,
-          stepId: sId,
-          sandboxIsolated: true,
-          externalSideEffectsBlocked: true,
-          rootBudgetCapMicroUsd: microUsd(100_000n),
-          branches: [
-            {
-              branchRef: 123 as unknown as string,
-              costMicroUsd: microUsd(10_000n),
-              verifiedPassed: true,
-              qualityScoreBps: 9_000,
-              attemptedExternalSideEffect: false,
-            },
-            {
-              branchRef: 'b2',
-              costMicroUsd: microUsd(10_000n),
-              verifiedPassed: false,
-              qualityScoreBps: 7_000,
-              attemptedExternalSideEffect: false,
-            },
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'p-spec-agent',
+          kind: 'agent',
+          name: 'Speculative Runner',
+          permissions: [
+            'org.request.route',
+            'task.create',
+            'step.claim',
+            'step.result.submit',
+            'view.query',
           ],
-        }),
-        'VALIDATION_ERROR',
-      );
+        });
+        const specService = await createPrincipal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'p-spec-service',
+          kind: 'service',
+          name: 'Speculative Settlement & Verification Service',
+          permissions: ['usage.settle', 'step.verify', 'view.query'],
+        });
 
-      const deniesBefore = await countDeniedAudits(pool, seeded.companyId);
+        const envelope = await openEnvelope(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'spec-env-1',
+          accountId: seeded.budgetAccountId,
+          ownerPrincipalId: runnerAgent.result.principalId,
+          label: 'Speculative Budget Envelope',
+          capMicroUsd: microUsd(200_000n),
+        });
 
-      // Non-sandboxed -> FORBIDDEN + DENY audit
-      await expectOpcErrorCode(
-        recordSpeculativeExecutionRun(bus, {
+        const createdTask = await createTask(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'spec-task-1',
+          title: 'Parallel Speculative Search',
+          steps: [
+            { stepKey: 's1', title: 'Explore candidates' },
+            { stepKey: 's2', title: 'Explore candidates (no winner)' },
+          ],
+        });
+        await transitionTask(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'spec-task-ready',
+          taskId: createdTask.result.taskId,
+          targetStatus: 'READY',
+          expectedVersion: createdTask.result.version,
+        });
+        const tId = createdTask.result.taskId;
+        const sId = createdTask.result.steps[0]!.stepId;
+        const sId2 = createdTask.result.steps[1]!.stepId;
+
+        const otherTask = await createTask(bus, {
+          companyId: otherCompany.companyId,
+          actorPrincipalId: otherCompany.founderPrincipalId,
+          idempotencyKey: 'spec-other-task-1',
+          title: 'Other Tenant Task',
+          steps: [{ stepKey: 's1', title: 'Other step' }],
+        });
+        const otherSId = otherTask.result.steps[0]!.stepId;
+
+        // Non-string branchRef rejected with VALIDATION_ERROR (no String(...) coercion)
+        await expectOpcErrorCode(
+          recordSpeculativeExecutionRun(bus, {
+            companyId: seeded.companyId,
+            actorPrincipalId: runnerAgent.result.principalId,
+            idempotencyKey: 'spec-non-string-branch-ref',
+            speculationBatchKey: 'batch-neg-1',
+            taskId: tId,
+            stepId: sId,
+            sandboxIsolated: true,
+            externalSideEffectsBlocked: true,
+            rootBudgetCapMicroUsd: microUsd(100_000n),
+            branches: [
+              {
+                branchRef: 123 as unknown as string,
+                costMicroUsd: microUsd(10_000n),
+                verifiedPassed: true,
+                qualityScoreBps: 9_000,
+                attemptedExternalSideEffect: false,
+              },
+              {
+                branchRef: 'b2',
+                costMicroUsd: microUsd(10_000n),
+                verifiedPassed: false,
+                qualityScoreBps: 7_000,
+                attemptedExternalSideEffect: false,
+              },
+            ],
+          }),
+          'VALIDATION_ERROR',
+        );
+
+        const deniesBefore = await countDeniedAudits(pool, seeded.companyId);
+
+        // Non-sandboxed -> FORBIDDEN + DENY audit
+        await expectOpcErrorCode(
+          recordSpeculativeExecutionRun(bus, {
+            companyId: seeded.companyId,
+            actorPrincipalId: runnerAgent.result.principalId,
+            idempotencyKey: 'spec-no-sandbox',
+            speculationBatchKey: 'batch-neg-2',
+            taskId: tId,
+            stepId: sId,
+            sandboxIsolated: false,
+            externalSideEffectsBlocked: true,
+            rootBudgetCapMicroUsd: microUsd(100_000n),
+            branches: [
+              {
+                branchRef: 'b1',
+                costMicroUsd: microUsd(10_000n),
+                verifiedPassed: true,
+                qualityScoreBps: 9_000,
+                attemptedExternalSideEffect: false,
+              },
+              {
+                branchRef: 'b2',
+                costMicroUsd: microUsd(10_000n),
+                verifiedPassed: false,
+                qualityScoreBps: 7_000,
+                attemptedExternalSideEffect: false,
+              },
+            ],
+          }),
+          'FORBIDDEN',
+        );
+        expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBefore + 1);
+
+        // External side effects unblocked -> FORBIDDEN + DENY audit
+        await expectOpcErrorCode(
+          recordSpeculativeExecutionRun(bus, {
+            companyId: seeded.companyId,
+            actorPrincipalId: runnerAgent.result.principalId,
+            idempotencyKey: 'spec-side-effects-unblocked',
+            speculationBatchKey: 'batch-neg-3',
+            taskId: tId,
+            stepId: sId,
+            sandboxIsolated: true,
+            externalSideEffectsBlocked: false,
+            rootBudgetCapMicroUsd: microUsd(100_000n),
+            branches: [
+              {
+                branchRef: 'b1',
+                costMicroUsd: microUsd(10_000n),
+                verifiedPassed: true,
+                qualityScoreBps: 9_000,
+                attemptedExternalSideEffect: false,
+              },
+              {
+                branchRef: 'b2',
+                costMicroUsd: microUsd(10_000n),
+                verifiedPassed: false,
+                qualityScoreBps: 7_000,
+                attemptedExternalSideEffect: false,
+              },
+            ],
+          }),
+          'FORBIDDEN',
+        );
+        expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBefore + 2);
+
+        // Branch attempted external side effect -> FORBIDDEN + DENY audit
+        await expectOpcErrorCode(
+          recordSpeculativeExecutionRun(bus, {
+            companyId: seeded.companyId,
+            actorPrincipalId: runnerAgent.result.principalId,
+            idempotencyKey: 'spec-side-effect',
+            speculationBatchKey: 'batch-neg-4',
+            taskId: tId,
+            stepId: sId,
+            sandboxIsolated: true,
+            externalSideEffectsBlocked: true,
+            rootBudgetCapMicroUsd: microUsd(100_000n),
+            branches: [
+              {
+                branchRef: 'b1',
+                costMicroUsd: microUsd(10_000n),
+                verifiedPassed: true,
+                qualityScoreBps: 9_000,
+                attemptedExternalSideEffect: false,
+              },
+              {
+                branchRef: 'b2',
+                costMicroUsd: microUsd(10_000n),
+                verifiedPassed: true,
+                qualityScoreBps: 9_500,
+                attemptedExternalSideEffect: true,
+              },
+            ],
+          }),
+          'FORBIDDEN',
+        );
+        expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBefore + 3);
+
+        // Sum of ALL branches exceeds rootBudgetCapMicroUsd -> BUDGET_EXCEEDED + DENY audit
+        await expectOpcErrorCode(
+          recordSpeculativeExecutionRun(bus, {
+            companyId: seeded.companyId,
+            actorPrincipalId: runnerAgent.result.principalId,
+            idempotencyKey: 'spec-over-budget',
+            speculationBatchKey: 'batch-neg-5',
+            taskId: tId,
+            stepId: sId,
+            sandboxIsolated: true,
+            externalSideEffectsBlocked: true,
+            rootBudgetCapMicroUsd: microUsd(45_000n),
+            branches: [
+              {
+                branchRef: 'b1',
+                costMicroUsd: microUsd(20_000n),
+                verifiedPassed: true,
+                qualityScoreBps: 9_100,
+                attemptedExternalSideEffect: false,
+              },
+              {
+                branchRef: 'b2',
+                costMicroUsd: microUsd(15_000n),
+                verifiedPassed: false,
+                qualityScoreBps: 6_000,
+                attemptedExternalSideEffect: false,
+              },
+              {
+                branchRef: 'b3',
+                costMicroUsd: microUsd(15_000n),
+                verifiedPassed: true,
+                qualityScoreBps: 8_800,
+                attemptedExternalSideEffect: false,
+              },
+            ],
+          }),
+          'BUDGET_EXCEEDED',
+        );
+        expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBefore + 4);
+
+        // Cross-tenant stepId rejected
+        await expectOpcErrorCode(
+          recordSpeculativeExecutionRun(bus, {
+            companyId: seeded.companyId,
+            actorPrincipalId: runnerAgent.result.principalId,
+            idempotencyKey: 'spec-cross-tenant',
+            speculationBatchKey: 'batch-neg-6',
+            taskId: tId,
+            stepId: stepId(otherSId),
+            sandboxIsolated: true,
+            externalSideEffectsBlocked: true,
+            rootBudgetCapMicroUsd: microUsd(100_000n),
+            branches: [
+              {
+                branchRef: 'b1',
+                costMicroUsd: microUsd(10_000n),
+                verifiedPassed: true,
+                qualityScoreBps: 9_000,
+                attemptedExternalSideEffect: false,
+              },
+              {
+                branchRef: 'b2',
+                costMicroUsd: microUsd(10_000n),
+                verifiedPassed: false,
+                qualityScoreBps: 5_000,
+                attemptedExternalSideEffect: false,
+              },
+            ],
+          }),
+          'NOT_FOUND_OR_FORBIDDEN',
+        );
+
+        // Valid 4-phase reserve-first Docker speculative execution bills ALL 3 branches (50_000n) and commits single highest-quality verified winner ('b3')
+        const specOkInput = {
           companyId: seeded.companyId,
           actorPrincipalId: runnerAgent.result.principalId,
-          idempotencyKey: 'spec-no-sandbox',
+          idempotencyKey: 'spec-valid-1',
+          speculationBatchKey: 'batch-valid-1',
           taskId: tId,
           stepId: sId,
-          sandboxIsolated: false,
-          externalSideEffectsBlocked: true,
-          rootBudgetCapMicroUsd: microUsd(100_000n),
+          envelopeId: envelope.result.envelopeId,
+          rootBudgetCapMicroUsd: microUsd(60_000n),
+          producerPrincipalId: runnerAgent.result.principalId,
           branches: [
             {
               branchRef: 'b1',
-              costMicroUsd: microUsd(10_000n),
-              verifiedPassed: true,
-              qualityScoreBps: 9_000,
-              attemptedExternalSideEffect: false,
+              reservedMicroUsd: microUsd(20_000n),
+              scriptSource: "open('/output/out.txt', 'w').write('candidate-b1')\n",
+              outputFilePath: 'out.txt',
+              timeoutMs: 15_000,
+              qualityScoreBps: 8_900,
             },
             {
               branchRef: 'b2',
-              costMicroUsd: microUsd(10_000n),
-              verifiedPassed: false,
-              qualityScoreBps: 7_000,
-              attemptedExternalSideEffect: false,
-            },
-          ],
-        }),
-        'FORBIDDEN',
-      );
-      expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBefore + 1);
-
-      // External side effects unblocked -> FORBIDDEN + DENY audit
-      await expectOpcErrorCode(
-        recordSpeculativeExecutionRun(bus, {
-          companyId: seeded.companyId,
-          actorPrincipalId: runnerAgent.result.principalId,
-          idempotencyKey: 'spec-side-effects-unblocked',
-          taskId: tId,
-          stepId: sId,
-          sandboxIsolated: true,
-          externalSideEffectsBlocked: false,
-          rootBudgetCapMicroUsd: microUsd(100_000n),
-          branches: [
-            {
-              branchRef: 'b1',
-              costMicroUsd: microUsd(10_000n),
-              verifiedPassed: true,
-              qualityScoreBps: 9_000,
-              attemptedExternalSideEffect: false,
-            },
-            {
-              branchRef: 'b2',
-              costMicroUsd: microUsd(10_000n),
-              verifiedPassed: false,
-              qualityScoreBps: 7_000,
-              attemptedExternalSideEffect: false,
-            },
-          ],
-        }),
-        'FORBIDDEN',
-      );
-      expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBefore + 2);
-
-      // Branch attempted external side effect -> FORBIDDEN + DENY audit
-      await expectOpcErrorCode(
-        recordSpeculativeExecutionRun(bus, {
-          companyId: seeded.companyId,
-          actorPrincipalId: runnerAgent.result.principalId,
-          idempotencyKey: 'spec-side-effect',
-          taskId: tId,
-          stepId: sId,
-          sandboxIsolated: true,
-          externalSideEffectsBlocked: true,
-          rootBudgetCapMicroUsd: microUsd(100_000n),
-          branches: [
-            {
-              branchRef: 'b1',
-              costMicroUsd: microUsd(10_000n),
-              verifiedPassed: true,
-              qualityScoreBps: 9_000,
-              attemptedExternalSideEffect: false,
-            },
-            {
-              branchRef: 'b2',
-              costMicroUsd: microUsd(10_000n),
-              verifiedPassed: true,
-              qualityScoreBps: 9_500,
-              attemptedExternalSideEffect: true,
-            },
-          ],
-        }),
-        'FORBIDDEN',
-      );
-      expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBefore + 3);
-
-      // Sum of ALL branches exceeds rootBudgetCapMicroUsd -> BUDGET_EXCEEDED + DENY audit
-      await expectOpcErrorCode(
-        recordSpeculativeExecutionRun(bus, {
-          companyId: seeded.companyId,
-          actorPrincipalId: runnerAgent.result.principalId,
-          idempotencyKey: 'spec-over-budget',
-          taskId: tId,
-          stepId: sId,
-          sandboxIsolated: true,
-          externalSideEffectsBlocked: true,
-          rootBudgetCapMicroUsd: microUsd(45_000n),
-          branches: [
-            {
-              branchRef: 'b1',
-              costMicroUsd: microUsd(20_000n),
-              verifiedPassed: true,
-              qualityScoreBps: 9_100,
-              attemptedExternalSideEffect: false,
-            },
-            {
-              branchRef: 'b2',
-              costMicroUsd: microUsd(15_000n),
-              verifiedPassed: false,
-              qualityScoreBps: 6_000,
-              attemptedExternalSideEffect: false,
+              reservedMicroUsd: microUsd(15_000n),
+              scriptSource: 'import sys\nsys.exit(1)\n', // fails verification despite higher score!
+              outputFilePath: 'out.txt',
+              timeoutMs: 15_000,
+              qualityScoreBps: 9_900,
             },
             {
               branchRef: 'b3',
-              costMicroUsd: microUsd(15_000n),
-              verifiedPassed: true,
-              qualityScoreBps: 8_800,
-              attemptedExternalSideEffect: false,
+              reservedMicroUsd: microUsd(15_000n),
+              scriptSource: "open('/output/out.txt', 'w').write('candidate-b3')\n",
+              outputFilePath: 'out.txt',
+              timeoutMs: 15_000,
+              qualityScoreBps: 9_400,
             },
           ],
-        }),
-        'BUDGET_EXCEEDED',
-      );
-      expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBefore + 4);
+        } as const;
 
-      // Cross-tenant stepId rejected
-      await expectOpcErrorCode(
-        recordSpeculativeExecutionRun(bus, {
+        const specOkDeps = {
+          sandboxRunner,
+          artifactStore,
+          settlerPrincipalId: specService.result.principalId,
+          trustedVerifierPrincipalId: specService.result.principalId,
+          measureBranchCost: ({ branchRef }: { readonly branchRef: string }) =>
+            branchRef === 'b1' ? microUsd(20_000n) : microUsd(15_000n),
+          branchOutputEvaluator: ({ outputText }: { readonly outputText: string }) =>
+            outputText === 'candidate-b1' || outputText === 'candidate-b3'
+              ? { passed: true }
+              : 'FAIL',
+        };
+
+        const specOk = await executeSpeculativeBranches(bus, specOkDeps, specOkInput);
+        expect(specOk.replayed).toBe(false);
+        expect(specOk.result.winnerBranchRef).toBe('b3');
+        expect(specOk.result.discardedBranchRefs).toEqual(['b1', 'b2']);
+        expect(specOk.result.losersMustNotPublish).toBe(true);
+        expect(specOk.result.totalBranchesCostMicroUsd).toBe(microUsd(50_000n));
+        expect(specOk.result.rootBudgetCapMicroUsd).toBe(microUsd(60_000n));
+        expect(specOk.result.branchCount).toBe(3);
+        expect(specOk.result.winningStepResultId).toBeTruthy();
+        expect(specOk.result.usageEntryIds).toHaveLength(3);
+
+        // Idempotent replay revives BigInt fields
+        const specReplay = await executeSpeculativeBranches(bus, specOkDeps, specOkInput);
+        expect(specReplay.replayed).toBe(true);
+        expect(typeof specReplay.result.totalBranchesCostMicroUsd).toBe('bigint');
+        expect(specReplay.result.totalBranchesCostMicroUsd).toBe(microUsd(50_000n));
+        expect(typeof specReplay.result.branches[0]!.costMicroUsd).toBe('bigint');
+
+        // Immutable in PG
+        await expect(
+          pool.query("UPDATE opc.speculative_execution_run SET winner_branch_ref = 'b1' WHERE id = $1", [
+            specOk.result.speculativeRunId,
+          ]),
+        ).rejects.toThrow(/immutable fact/);
+
+        // All branches fail verification -> winnerBranchRef is null, ALL branches discarded & ALL billed!
+        const specNoWinner = await executeSpeculativeBranches(
+          bus,
+          {
+            sandboxRunner,
+            artifactStore,
+            settlerPrincipalId: specService.result.principalId,
+            trustedVerifierPrincipalId: specService.result.principalId,
+            measureBranchCost: ({ branchRef }) =>
+              branchRef === 'fail-1' ? microUsd(12_000n) : microUsd(18_000n),
+            branchOutputEvaluator: () => 'FAIL',
+          },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: runnerAgent.result.principalId,
+            idempotencyKey: 'spec-no-winner-1',
+            speculationBatchKey: 'batch-no-winner-1',
+            taskId: tId,
+            stepId: sId2,
+            envelopeId: envelope.result.envelopeId,
+            rootBudgetCapMicroUsd: microUsd(40_000n),
+            producerPrincipalId: runnerAgent.result.principalId,
+            branches: [
+              {
+                branchRef: 'fail-1',
+                reservedMicroUsd: microUsd(12_000n),
+                scriptSource: 'import sys\nsys.exit(1)\n',
+                outputFilePath: 'out.txt',
+                timeoutMs: 15_000,
+                qualityScoreBps: 8_000,
+              },
+              {
+                branchRef: 'fail-2',
+                reservedMicroUsd: microUsd(18_000n),
+                scriptSource: 'import sys\nsys.exit(1)\n',
+                outputFilePath: 'out.txt',
+                timeoutMs: 15_000,
+                qualityScoreBps: 7_500,
+              },
+            ],
+          },
+        );
+        expect(specNoWinner.result.winnerBranchRef).toBeNull();
+        expect(specNoWinner.result.discardedBranchRefs).toEqual(['fail-1', 'fail-2']);
+        expect(specNoWinner.result.totalBranchesCostMicroUsd).toBe(microUsd(30_000n));
+        expect(specNoWinner.result.usageEntryIds).toHaveLength(2);
+
+        // List view + cross-tenant isolation
+        const runs = await listSpeculativeRuns(bus, {
           companyId: seeded.companyId,
           actorPrincipalId: runnerAgent.result.principalId,
-          idempotencyKey: 'spec-cross-tenant',
           taskId: tId,
-          stepId: stepId(otherSId),
-          sandboxIsolated: true,
-          externalSideEffectsBlocked: true,
-          rootBudgetCapMicroUsd: microUsd(100_000n),
-          branches: [
-            {
-              branchRef: 'b1',
-              costMicroUsd: microUsd(10_000n),
-              verifiedPassed: true,
-              qualityScoreBps: 9_000,
-              attemptedExternalSideEffect: false,
-            },
-            {
-              branchRef: 'b2',
-              costMicroUsd: microUsd(10_000n),
-              verifiedPassed: false,
-              qualityScoreBps: 5_000,
-              attemptedExternalSideEffect: false,
-            },
-          ],
-        }),
-        'NOT_FOUND_OR_FORBIDDEN',
-      );
+        });
+        expect(runs.result).toHaveLength(2);
+        expect(runs.result.map((r) => r.speculativeRunId)).toContain(specOk.result.speculativeRunId);
+        expect(runs.result.map((r) => r.speculativeRunId)).toContain(
+          specNoWinner.result.speculativeRunId,
+        );
 
-      // Valid speculative execution bills ALL 3 branches (50_000n) and commits single highest-quality verified winner ('b3')
-      const specOk = await recordSpeculativeExecutionRun(bus, {
-        companyId: seeded.companyId,
-        actorPrincipalId: runnerAgent.result.principalId,
-        idempotencyKey: 'spec-valid-1',
-        taskId: tId,
-        stepId: sId,
-        sandboxIsolated: true,
-        externalSideEffectsBlocked: true,
-        rootBudgetCapMicroUsd: microUsd(60_000n),
-        branches: [
-          {
-            branchRef: 'b1',
-            costMicroUsd: microUsd(20_000n),
-            verifiedPassed: true,
-            qualityScoreBps: 8_900,
-            attemptedExternalSideEffect: false,
-          },
-          {
-            branchRef: 'b2',
-            costMicroUsd: microUsd(15_000n),
-            verifiedPassed: false,
-            qualityScoreBps: 9_900, // higher score but NOT verifiedPassed -> cannot win!
-            attemptedExternalSideEffect: false,
-          },
-          {
-            branchRef: 'b3',
-            costMicroUsd: microUsd(15_000n),
-            verifiedPassed: true,
-            qualityScoreBps: 9_400,
-            attemptedExternalSideEffect: false,
-          },
-        ],
+        await expectOpcErrorCode(
+          listSpeculativeRuns(bus, {
+            companyId: otherCompany.companyId,
+            actorPrincipalId: otherCompany.founderPrincipalId,
+            taskId: tId,
+          }),
+          'NOT_FOUND_OR_FORBIDDEN',
+        );
+
+        const { stdout: leftoverContainers } = await execFileAsync('docker', [
+          'ps',
+          '-a',
+          '-q',
+          '--filter',
+          `name=${containerPrefix}`,
+        ]);
+        expect(leftoverContainers.trim()).toBe('');
       });
-      expect(specOk.replayed).toBe(false);
-      expect(specOk.result.winnerBranchRef).toBe('b3');
-      expect(specOk.result.discardedBranchRefs).toEqual(['b1', 'b2']);
-      expect(specOk.result.losersMustNotPublish).toBe(true);
-      expect(specOk.result.totalBranchesCostMicroUsd).toBe(microUsd(50_000n));
-      expect(specOk.result.rootBudgetCapMicroUsd).toBe(microUsd(60_000n));
-      expect(specOk.result.branchCount).toBe(3);
-
-      // Idempotent replay revives BigInt fields
-      const specReplay = await recordSpeculativeExecutionRun(bus, {
-        companyId: seeded.companyId,
-        actorPrincipalId: runnerAgent.result.principalId,
-        idempotencyKey: 'spec-valid-1',
-        taskId: tId,
-        stepId: sId,
-        sandboxIsolated: true,
-        externalSideEffectsBlocked: true,
-        rootBudgetCapMicroUsd: microUsd(60_000n),
-        branches: [
-          {
-            branchRef: 'b1',
-            costMicroUsd: microUsd(20_000n),
-            verifiedPassed: true,
-            qualityScoreBps: 8_900,
-            attemptedExternalSideEffect: false,
-          },
-          {
-            branchRef: 'b2',
-            costMicroUsd: microUsd(15_000n),
-            verifiedPassed: false,
-            qualityScoreBps: 9_900,
-            attemptedExternalSideEffect: false,
-          },
-          {
-            branchRef: 'b3',
-            costMicroUsd: microUsd(15_000n),
-            verifiedPassed: true,
-            qualityScoreBps: 9_400,
-            attemptedExternalSideEffect: false,
-          },
-        ],
-      });
-      expect(specReplay.replayed).toBe(true);
-      expect(typeof specReplay.result.totalBranchesCostMicroUsd).toBe('bigint');
-      expect(specReplay.result.totalBranchesCostMicroUsd).toBe(microUsd(50_000n));
-      expect(typeof specReplay.result.branches[0]!.costMicroUsd).toBe('bigint');
-
-      // Immutable in PG
-      await expect(
-        pool.query("UPDATE opc.speculative_execution_run SET winner_branch_ref = 'b1' WHERE id = $1", [
-          specOk.result.speculativeRunId,
-        ]),
-      ).rejects.toThrow(/immutable fact/);
-
-      // All branches fail verification -> winnerBranchRef is null, ALL branches discarded & ALL billed!
-      const specNoWinner = await recordSpeculativeExecutionRun(bus, {
-        companyId: seeded.companyId,
-        actorPrincipalId: runnerAgent.result.principalId,
-        idempotencyKey: 'spec-no-winner-1',
-        taskId: tId,
-        stepId: sId,
-        sandboxIsolated: true,
-        externalSideEffectsBlocked: true,
-        rootBudgetCapMicroUsd: microUsd(40_000n),
-        branches: [
-          {
-            branchRef: 'fail-1',
-            costMicroUsd: microUsd(12_000n),
-            verifiedPassed: false,
-            qualityScoreBps: 8_000,
-            attemptedExternalSideEffect: false,
-          },
-          {
-            branchRef: 'fail-2',
-            costMicroUsd: microUsd(18_000n),
-            verifiedPassed: false,
-            qualityScoreBps: 7_500,
-            attemptedExternalSideEffect: false,
-          },
-        ],
-      });
-      expect(specNoWinner.result.winnerBranchRef).toBeNull();
-      expect(specNoWinner.result.discardedBranchRefs).toEqual(['fail-1', 'fail-2']);
-      expect(specNoWinner.result.totalBranchesCostMicroUsd).toBe(microUsd(30_000n));
-
-      // List view + cross-tenant isolation
-      const runs = await listSpeculativeRuns(bus, {
-        companyId: seeded.companyId,
-        actorPrincipalId: runnerAgent.result.principalId,
-        taskId: tId,
-      });
-      expect(runs.result).toHaveLength(2);
-      expect(runs.result.map((r) => r.speculativeRunId)).toContain(specOk.result.speculativeRunId);
-      expect(runs.result.map((r) => r.speculativeRunId)).toContain(
-        specNoWinner.result.speculativeRunId,
-      );
-
-      await expectOpcErrorCode(
-        listSpeculativeRuns(bus, {
-          companyId: otherCompany.companyId,
-          actorPrincipalId: otherCompany.founderPrincipalId,
-          taskId: tId,
-        }),
-        'NOT_FOUND_OR_FORBIDDEN',
-      );
-    });
+    } finally {
+      await rm(tempArtDir, { recursive: true, force: true });
+    }
   });
 });

@@ -36,7 +36,13 @@ import {
   type TicketId,
 } from '@opc/shared';
 import type { Pool, PoolClient } from 'pg';
-import { CommandBus, type CommandExecutionResult, type LockedCommandTx } from '../bus.js';
+import {
+  CommandBus,
+  type CommandExecutionResult,
+  type ExternalRecoveryAuthorityReader,
+  type ExternalRecoveryAuthorityStateSnapshot,
+  type LockedCommandTx,
+} from '../bus.js';
 import { withTransaction } from '../db/client.js';
 import {
   appendAuditLog,
@@ -1355,14 +1361,22 @@ export interface RearmCompanyResult {
   readonly reason: string | null;
 }
 
+export type { ExternalRecoveryAuthorityReader, ExternalRecoveryAuthorityStateSnapshot };
+
+export interface RearmCompanyDeps {
+  readonly recoveryAuthority?: ExternalRecoveryAuthorityReader | undefined;
+}
+
 /**
- * Safely rearms a stopped company after validating `expectedStopEpoch` (and optional `expectedRecoveryEpoch`) CAS
- * and a non-empty `approvalRef`.
+ * Safely rearms a stopped company after validating `expectedStopEpoch` (and optional `expectedRecoveryEpoch`) CAS,
+ * DR drill verdict/inventory, completed failover handover + external authority ownership (when restored to a persistent
+ * failover target), and a non-empty `approvalRef`.
  * Increments BOTH `stop_epoch` and `recovery_epoch`, clears `stopped`, and NEVER revives old leases.
  */
 export async function rearmCompany(
   bus: CommandBus,
   input: RearmCompanyInput,
+  deps?: RearmCompanyDeps,
 ): Promise<CommandExecutionResult<RearmCompanyResult>> {
   const expectedStopEpoch = assertNonNegativeSafeInt(input.expectedStopEpoch, 'expectedStopEpoch');
   const expectedRecoveryEpoch =
@@ -1376,19 +1390,31 @@ export async function rearmCompany(
       : null;
   const reason = input.reason !== undefined ? assertNonEmptyText(input.reason, 'reason') : null;
 
-  return await bus.execute<RearmCompanyResult>({
-    command: 'RearmCompany',
-    companyId: input.companyId,
-    actorPrincipalId: input.actorPrincipalId,
-    idempotencyKey: input.idempotencyKey,
-    payload: {
-      expectedStopEpoch,
-      ...(expectedRecoveryEpoch !== undefined ? { expectedRecoveryEpoch } : {}),
-      approvalRef,
-      ...(reconciliationInventoryRef !== null ? { reconciliationInventoryRef } : {}),
-      ...(reason !== null ? { reason } : {}),
-    },
-    handler: async (tx) => {
+  const runRearm = async (): Promise<CommandExecutionResult<RearmCompanyResult>> =>
+    await bus.execute<RearmCompanyResult>({
+      command: 'RearmCompany',
+      companyId: input.companyId,
+      actorPrincipalId: input.actorPrincipalId,
+      idempotencyKey: input.idempotencyKey,
+      payload: {
+        expectedStopEpoch,
+        ...(expectedRecoveryEpoch !== undefined ? { expectedRecoveryEpoch } : {}),
+        approvalRef,
+        ...(reconciliationInventoryRef !== null ? { reconciliationInventoryRef } : {}),
+        ...(reason !== null ? { reason } : {}),
+      },
+      handler: async (tx) => {
+      if (tx.guard.fencedSourcePermanently) {
+        throw new OpcError(
+          'FORBIDDEN',
+          'Company source site is permanently fenced after disaster recovery failover; rearm the restored target site instead',
+          {
+            companyId: tx.companyId,
+            stopEpoch: tx.guard.stopEpoch,
+            recoveryEpoch: tx.guard.recoveryEpoch,
+          },
+        );
+      }
       if (tx.guard.stopEpoch !== expectedStopEpoch) {
         throw new OpcError('CONFLICT_CAS', 'Company stop_epoch mismatch on rearm', {
           expectedStopEpoch,
@@ -1405,21 +1431,231 @@ export async function rearmCompany(
         throw new OpcError('INVALID_STATE_TRANSITION', 'Cannot rearm a company that is not stopped');
       }
 
+      const drRearmRequired = tx.guard.requiresDrRearm || reconciliationInventoryRef !== null;
+      if (drRearmRequired) {
+        if (expectedRecoveryEpoch === undefined) {
+          throw new OpcError(
+            'CONFLICT_CAS',
+            'expectedRecoveryEpoch is required when rearming after a disaster recovery drill',
+            {
+              actualRecoveryEpoch: tx.guard.recoveryEpoch,
+              drRequiredRecoveryEpoch: tx.guard.drRequiredRecoveryEpoch,
+            },
+          );
+        }
+        if (
+          tx.guard.drRequiredRecoveryEpoch !== null &&
+          expectedRecoveryEpoch !== tx.guard.drRequiredRecoveryEpoch
+        ) {
+          throw new OpcError(
+            'CONFLICT_CAS',
+            'expectedRecoveryEpoch does not match required DR recovery_epoch',
+            {
+              expectedRecoveryEpoch,
+              drRequiredRecoveryEpoch: tx.guard.drRequiredRecoveryEpoch,
+            },
+          );
+        }
+        if (reconciliationInventoryRef === null) {
+          throw new OpcError(
+            'CONFLICT_CAS',
+            'reconciliationInventoryRef is required when rearming after a disaster recovery drill',
+            {
+              actualRecoveryEpoch: tx.guard.recoveryEpoch,
+            },
+          );
+        }
+
+        const latestDrillRes = await tx.client.query<{
+          readonly id: string;
+          readonly verdict: string;
+          readonly reconciliation_inventory_ref: string;
+          readonly stop_epoch_at_drill: string | number;
+          readonly restore_verified: boolean;
+        }>(
+          `SELECT id, verdict, reconciliation_inventory_ref, stop_epoch_at_drill, restore_verified
+           FROM opc.recovery_drill
+           WHERE company_id = $1
+             AND new_recovery_epoch = $2
+           ORDER BY created_at DESC, id DESC
+           LIMIT 1`,
+          [tx.companyId, tx.guard.recoveryEpoch],
+        );
+        const latestDrill = latestDrillRes.rows[0];
+        if (latestDrill === undefined) {
+          throw new OpcError(
+            'CONFLICT_CAS',
+            'No recovery_drill exists for the current recovery_epoch to authorize DR rearm',
+            {
+              companyId: tx.companyId,
+              recoveryEpoch: tx.guard.recoveryEpoch,
+            },
+          );
+        }
+        if (latestDrill.verdict !== 'REARM_CANDIDATE') {
+          throw new OpcError(
+            'FORBIDDEN',
+            `Cannot rearm company after disaster recovery drill verdict ${latestDrill.verdict}`,
+            {
+              drillId: latestDrill.id,
+              verdict: latestDrill.verdict,
+              recoveryEpoch: tx.guard.recoveryEpoch,
+            },
+          );
+        }
+        if (latestDrill.restore_verified !== true) {
+          throw new OpcError(
+            'CONFLICT_CAS',
+            'Cannot rearm company: latest recovery_drill did not verify an independent restore',
+            {
+              drillId: latestDrill.id,
+              recoveryEpoch: tx.guard.recoveryEpoch,
+            },
+          );
+        }
+        const drillStopEpoch = parseSafeIntColumn(
+          latestDrill.stop_epoch_at_drill,
+          'recovery_drill.stop_epoch_at_drill',
+        );
+        if (drillStopEpoch !== tx.guard.stopEpoch) {
+          throw new OpcError(
+            'CONFLICT_CAS',
+            'Company stop_epoch changed after verified recovery_drill; re-run DR verification before rearm',
+            {
+              drillId: latestDrill.id,
+              drillStopEpoch,
+              actualStopEpoch: tx.guard.stopEpoch,
+            },
+          );
+        }
+        if (latestDrill.reconciliation_inventory_ref !== reconciliationInventoryRef) {
+          throw new OpcError(
+            'CONFLICT_CAS',
+            'reconciliationInventoryRef does not match latest verified REARM_CANDIDATE recovery_drill',
+            {
+              drillId: latestDrill.id,
+              expectedInventoryRef: latestDrill.reconciliation_inventory_ref,
+              suppliedInventoryRef: reconciliationInventoryRef,
+            },
+          );
+        }
+      }
+
+      // B2 F-008 / F-004: Persistent failover targets MUST have completed handover AND hold current
+      // single-target ownership in the external recovery authority across BOTH DR rearm AND subsequent
+      // operational rearms. Require an authority writer (`advanceActiveOwnerEpoch`) and allow durable
+      // resumable recovery if a prior rearm advanced the authority from E -> E+1 before PG rolled back.
+      const recoveryAuthority = deps?.recoveryAuthority ?? bus.recoveryAuthority;
+      let authorityAlreadyAdvancedForResumableRearm = false;
+      if (tx.guard.drHandoverTargetId !== null) {
+        if (!tx.guard.drHandoverCompleted) {
+          throw new OpcError(
+            'CONFLICT_CAS',
+            'Cannot rearm failover target: disaster recovery handover did not complete on this target',
+            {
+              companyId: tx.companyId,
+              targetId: tx.guard.drHandoverTargetId,
+              recoveryEpoch: tx.guard.recoveryEpoch,
+            },
+          );
+        }
+        if (recoveryAuthority === undefined) {
+          throw new OpcError(
+            'CONFLICT_CAS',
+            'Cannot rearm failover target without external recovery authority verification',
+            {
+              companyId: tx.companyId,
+              targetId: tx.guard.drHandoverTargetId,
+              recoveryEpoch: tx.guard.recoveryEpoch,
+            },
+          );
+        }
+        if (recoveryAuthority.advanceActiveOwnerEpoch === undefined) {
+          throw new OpcError(
+            'CONFLICT_CAS',
+            'Cannot rearm failover target without an external recovery authority writer (advanceActiveOwnerEpoch)',
+            {
+              companyId: tx.companyId,
+              targetId: tx.guard.drHandoverTargetId,
+              recoveryEpoch: tx.guard.recoveryEpoch,
+            },
+          );
+        }
+        const authority = await recoveryAuthority.readAuthorityState(tx.companyId);
+        const exactOwnerMatch =
+          authority.activeOwnerTargetId === tx.guard.drHandoverTargetId &&
+          authority.activeOwnerEpoch === tx.guard.recoveryEpoch &&
+          authority.recoveryEpoch === tx.guard.recoveryEpoch;
+        const resumableCrashRecoveryMatch =
+          authority.activeOwnerTargetId === tx.guard.drHandoverTargetId &&
+          authority.activeOwnerEpoch === tx.guard.recoveryEpoch + 1 &&
+          authority.recoveryEpoch === tx.guard.recoveryEpoch + 1 &&
+          authority.previousActiveOwnerEpoch === tx.guard.recoveryEpoch;
+
+        if (!exactOwnerMatch && !resumableCrashRecoveryMatch) {
+          throw new OpcError(
+            'FORBIDDEN',
+            'Failover target is not the current external recovery authority owner for this recovery_epoch',
+            {
+              companyId: tx.companyId,
+              targetId: tx.guard.drHandoverTargetId,
+              localRecoveryEpoch: tx.guard.recoveryEpoch,
+              authorityRecoveryEpoch: authority.recoveryEpoch,
+              authorityOwnerTargetId: authority.activeOwnerTargetId,
+              authorityOwnerEpoch: authority.activeOwnerEpoch,
+              previousActiveOwnerEpoch: authority.previousActiveOwnerEpoch ?? null,
+            },
+          );
+        }
+        authorityAlreadyAdvancedForResumableRearm = resumableCrashRecoveryMatch;
+      } else if (recoveryAuthority !== undefined) {
+        const authority = await recoveryAuthority.readAuthorityState(tx.companyId);
+        if (
+          authority.recoveryEpoch > tx.guard.recoveryEpoch ||
+          authority.activeOwnerTargetId !== null ||
+          (authority.pendingPriorOwnerFencingTargetId !== undefined &&
+            authority.pendingPriorOwnerFencingTargetId !== null)
+        ) {
+          throw new OpcError(
+            'FORBIDDEN',
+            'Site cannot rearm because external recovery authority epoch or ownership has moved to a failover target',
+            {
+              companyId: tx.companyId,
+              localRecoveryEpoch: tx.guard.recoveryEpoch,
+              authorityRecoveryEpoch: authority.recoveryEpoch,
+              authorityOwnerTargetId: authority.activeOwnerTargetId,
+            },
+          );
+        }
+      }
+
       const updateSql =
         expectedRecoveryEpoch !== undefined
           ? `UPDATE opc.company_guard
              SET stopped = false,
                  stop_epoch = stop_epoch + 1,
                  recovery_epoch = recovery_epoch + 1,
+                 requires_dr_rearm = false,
+                 dr_required_recovery_epoch = NULL,
                  updated_at = clock_timestamp()
-             WHERE company_id = $1 AND stop_epoch = $2 AND recovery_epoch = $3 AND stopped = true
+             WHERE company_id = $1
+               AND stop_epoch = $2
+               AND recovery_epoch = $3
+               AND stopped = true
+               AND fenced_source_permanently = false
              RETURNING stop_epoch, recovery_epoch`
           : `UPDATE opc.company_guard
              SET stopped = false,
                  stop_epoch = stop_epoch + 1,
                  recovery_epoch = recovery_epoch + 1,
+                 requires_dr_rearm = false,
+                 dr_required_recovery_epoch = NULL,
                  updated_at = clock_timestamp()
-             WHERE company_id = $1 AND stop_epoch = $2 AND stopped = true
+             WHERE company_id = $1
+               AND stop_epoch = $2
+               AND stopped = true
+               AND requires_dr_rearm = false
+               AND fenced_source_permanently = false
              RETURNING stop_epoch, recovery_epoch`;
       const updateParams =
         expectedRecoveryEpoch !== undefined
@@ -1440,6 +1676,18 @@ export async function rearmCompany(
         updated.recovery_epoch,
         'company_guard.recovery_epoch',
       );
+
+      if (
+        tx.guard.drHandoverTargetId !== null &&
+        !authorityAlreadyAdvancedForResumableRearm
+      ) {
+        await recoveryAuthority!.advanceActiveOwnerEpoch!(
+          tx.companyId,
+          tx.guard.recoveryEpoch,
+          tx.guard.drHandoverTargetId,
+          recoveryEpoch,
+        );
+      }
 
       const result: RearmCompanyResult = {
         companyId: tx.companyId,
@@ -1483,4 +1731,9 @@ export async function rearmCompany(
       };
     },
   });
+
+  if (bus.recoveryAuthority === undefined && deps?.recoveryAuthority?.withCompanyFence !== undefined) {
+    return await deps.recoveryAuthority.withCompanyFence(input.companyId, runRearm);
+  }
+  return await runRearm();
 }

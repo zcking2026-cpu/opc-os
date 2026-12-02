@@ -1,4 +1,6 @@
-import { randomUUID } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { promisify } from 'node:util';
 import {
   COMPUTE_LEASE_STATES,
   COMPUTE_NODE_STATUSES,
@@ -7,6 +9,7 @@ import {
   MAX_COMPUTE_ALLOCATION_CONSUMERS,
   computeAmortizedComputeCostMicroUsd,
   evaluateComputePlacementAndFallback,
+  hasActiveGrant,
   type AmortizedComputeCostResult,
   type ComputeCostConsumerWeight,
   type ComputeLeaseState,
@@ -31,6 +34,7 @@ import {
 } from '@opc/kernel';
 import {
   OpcError,
+  canonicalizeJson,
   companyId,
   computeLeaseId,
   computeNodeId,
@@ -51,7 +55,20 @@ import {
 } from '@opc/shared';
 import type { PoolClient } from 'pg';
 
+const execFileAsync = promisify(execFile);
+
 const MAX_OBSERVED_CLOCK_SKEW_MS = 5_000;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
+const DOCKER_TERMINATION_VERIFIER_SOURCE = 'docker_runtime_inspect';
+const DEFAULT_DOCKER_INSPECT_TIMEOUT_MS = 10_000;
+const DOCKER_ZERO_FINISHED_AT = '0001-01-01T00:00:00Z';
+const SAFE_DOCKER_CONTAINER_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/;
+const TERMINATED_DOCKER_CONTAINER_STATES: ReadonlySet<string> = new Set(['exited', 'dead']);
+const FENCED_OR_OFFLINE_NODE_STATUSES: ReadonlySet<ComputeNodeStatus> = new Set([
+  'FENCED',
+  'OFFLINE',
+]);
 const COMPUTE_PLACEMENT_SET: ReadonlySet<string> = new Set(COMPUTE_PLACEMENTS);
 const COMPUTE_POOL_STATUS_SET: ReadonlySet<string> = new Set(COMPUTE_POOL_STATUSES);
 const COMPUTE_NODE_STATUS_SET: ReadonlySet<string> = new Set(COMPUTE_NODE_STATUSES);
@@ -191,6 +208,8 @@ export interface ComputeLeaseRecord {
   readonly amortizedCostMicroUsd: MicroUsd;
   readonly acquiredAtIso: string;
   readonly updatedAtIso: string;
+  readonly workloadRef: string | null;
+  readonly boundBootNonce: string | null;
 }
 
 export interface AcquireComputeLeaseFallbackInput {
@@ -207,6 +226,7 @@ export interface AcquireComputeLeaseInput {
   readonly idempotencyKey: string;
   readonly poolId: ComputePoolId;
   readonly nodeId?: ComputeNodeId | null | undefined;
+  readonly workloadRef?: string | null | undefined;
   readonly holderPrincipalId: PrincipalId;
   readonly taskId?: TaskId | null | undefined;
   readonly stepId?: StepId | null | undefined;
@@ -252,6 +272,64 @@ export interface ReleaseComputeLeaseResult {
   readonly lease: ComputeLeaseRecord;
   readonly pool: ComputePoolRecord;
   readonly amortization: AmortizedComputeCostResult;
+}
+
+export interface ComputeWorkerTerminationCheckRequest {
+  readonly companyId: CompanyId;
+  readonly leaseId: ComputeLeaseId;
+  readonly nodeId: ComputeNodeId | null;
+  readonly bootNonce: string | null;
+  readonly workloadRef: string | null;
+  readonly leaseEpoch: number;
+}
+
+export type ComputeWorkerTerminationCheckInput = ComputeWorkerTerminationCheckRequest;
+
+export interface ComputeWorkerTerminationCheckResult {
+  readonly terminated: boolean;
+  readonly verifierSource: string;
+  readonly exitEvidenceHash: string;
+  readonly reason?: string | undefined;
+}
+
+export interface ComputeWorkerTerminationVerifierPort {
+  verifyWorkerTerminated(
+    req: ComputeWorkerTerminationCheckRequest,
+  ): Promise<ComputeWorkerTerminationCheckResult>;
+}
+
+export interface DockerComputeTerminationVerifierOptions {
+  readonly dockerBinary?: string | undefined;
+  readonly timeoutMs?: number | undefined;
+}
+
+export interface RecordComputeTerminationEvidenceInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly idempotencyKey: string;
+  readonly leaseId: ComputeLeaseId;
+}
+
+export interface ComputeTerminationEvidenceView {
+  readonly evidenceId: string;
+  readonly companyId: CompanyId;
+  readonly leaseId: ComputeLeaseId;
+  readonly nodeId: ComputeNodeId | null;
+  readonly bootNonce: string | null;
+  readonly leaseEpoch: number;
+  readonly verifierSource: string;
+  readonly exitEvidenceHash: string;
+  readonly verifiedStopped: true;
+  readonly verifiedByPrincipalId: PrincipalId;
+  readonly recordedAtIso: string;
+}
+
+export interface ListComputeTerminationEvidenceInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly leaseId?: ComputeLeaseId | undefined;
+  readonly nodeId?: ComputeNodeId | undefined;
+  readonly limit?: number | undefined;
 }
 
 export interface ListComputePoolsInput {
@@ -347,6 +425,22 @@ interface RawComputeLeaseRow {
   readonly amortized_cost_micro_usd: string | number;
   readonly acquired_at: Date | string;
   readonly updated_at: Date | string;
+  readonly workload_ref: string | null;
+  readonly bound_boot_nonce: string | null;
+}
+
+interface RawComputeTerminationEvidenceRow {
+  readonly id: string;
+  readonly company_id: string;
+  readonly lease_id: string;
+  readonly node_id: string | null;
+  readonly boot_nonce: string | null;
+  readonly lease_epoch: string | number;
+  readonly verifier_source: string;
+  readonly exit_evidence_hash: string;
+  readonly verified_stopped: boolean;
+  readonly verified_by_principal_id: string;
+  readonly recorded_at: Date | string;
 }
 
 const COMPUTE_POOL_COLUMNS = `
@@ -366,12 +460,23 @@ const COMPUTE_NODE_COLUMNS = `
 const COMPUTE_LEASE_COLUMNS = `
   id, company_id, pool_id, node_id, holder_principal_id, task_id, step_id,
   vram_reserved_mb, slots_reserved, state, lease_epoch, fallback_used, fallback_target_ref,
-  release_evidence_ref, released_at, amortized_cost_micro_usd, acquired_at, updated_at
+  release_evidence_ref, released_at, amortized_cost_micro_usd, acquired_at, updated_at,
+  workload_ref, bound_boot_nonce
+`;
+
+const COMPUTE_TERMINATION_EVIDENCE_COLUMNS = `
+  id, company_id, lease_id, node_id, boot_nonce, lease_epoch,
+  verifier_source, exit_evidence_hash, verified_stopped,
+  verified_by_principal_id, recorded_at
 `;
 
 // ============================================================================
 // Validation, Serialization & Revival Helpers
 // ============================================================================
+
+function sha256Canonical(value: unknown): string {
+  return createHash('sha256').update(canonicalizeJson(value), 'utf8').digest('hex');
+}
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
@@ -746,6 +851,36 @@ function mapComputeLeaseRow(row: RawComputeLeaseRow): ComputeLeaseRecord {
     ),
     acquiredAtIso: parseTimestampColumn(row.acquired_at, 'compute_lease.acquired_at').iso,
     updatedAtIso: parseTimestampColumn(row.updated_at, 'compute_lease.updated_at').iso,
+    workloadRef: row.workload_ref,
+    boundBootNonce: row.bound_boot_nonce,
+  };
+}
+
+function mapComputeTerminationEvidenceRow(
+  row: RawComputeTerminationEvidenceRow,
+): ComputeTerminationEvidenceView {
+  if (row.verified_stopped !== true) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      'Corrupted compute_termination_evidence row: verified_stopped must be true',
+      { evidenceId: row.id },
+    );
+  }
+  return {
+    evidenceId: row.id,
+    companyId: companyId(row.company_id),
+    leaseId: computeLeaseId(row.lease_id),
+    nodeId: row.node_id !== null ? computeNodeId(row.node_id) : null,
+    bootNonce: row.boot_nonce,
+    leaseEpoch: parseSafeIntColumn(row.lease_epoch, 'compute_termination_evidence.lease_epoch'),
+    verifierSource: row.verifier_source,
+    exitEvidenceHash: row.exit_evidence_hash,
+    verifiedStopped: true,
+    verifiedByPrincipalId: principalId(row.verified_by_principal_id),
+    recordedAtIso: parseTimestampColumn(
+      row.recorded_at,
+      'compute_termination_evidence.recorded_at',
+    ).iso,
   };
 }
 
@@ -1757,6 +1892,13 @@ export async function acquireComputeLease(
   const validPoolId = computePoolId(input.poolId);
   const validNodeId =
     input.nodeId !== undefined && input.nodeId !== null ? computeNodeId(input.nodeId) : null;
+  const explicitNullNodeId = input.nodeId === null;
+  const explicitWorkloadRef: string | null | undefined =
+    input.workloadRef === undefined
+      ? undefined
+      : input.workloadRef === null
+        ? null
+        : assertNonEmptyText(input.workloadRef, 'workloadRef');
   const validHolderPrincipalId = principalId(input.holderPrincipalId);
   const validTaskId =
     input.taskId !== undefined && input.taskId !== null ? taskId(input.taskId) : null;
@@ -1839,6 +1981,7 @@ export async function acquireComputeLease(
           action: 'acquire_compute_lease',
           poolId: validPoolId,
           nodeId: validNodeId,
+          ...(explicitWorkloadRef !== undefined ? { workloadRef: explicitWorkloadRef } : {}),
           holderPrincipalId: validHolderPrincipalId,
           taskId: validTaskId,
           stepId: validStepId,
@@ -1977,15 +2120,19 @@ export async function acquireComputeLease(
             );
           }
 
+          let primaryResolvedNodeId: ComputeNodeId | null = null;
+          let primaryNodeBootNonce: string | null = null;
           if (validNodeId !== null) {
             const nodeRes = await tx.client.query<{
               readonly id: string;
               readonly pool_id: string;
               readonly status: ComputeNodeStatus;
+              readonly boot_nonce: string;
             }>(
-              `SELECT id, pool_id, status
+              `SELECT id, pool_id, status, boot_nonce
                FROM opc.compute_node_registration
-               WHERE company_id = $1 AND id = $2`,
+               WHERE company_id = $1 AND id = $2
+               FOR SHARE`,
               [tx.companyId, validNodeId],
             );
             const nodeRow = nodeRes.rows[0];
@@ -2010,6 +2157,8 @@ export async function acquireComputeLease(
                 { poolId: validPoolId, nodeId: validNodeId, nodeStatus: nodeRow.status },
               );
             }
+            primaryResolvedNodeId = computeNodeId(nodeRow.id);
+            primaryNodeBootNonce = nodeRow.boot_nonce;
           }
 
           if (validTaskId !== null) {
@@ -2086,9 +2235,35 @@ export async function acquireComputeLease(
           }
 
           let admittedPoolRow: RawComputePoolRow;
-          let leasedNodeId: ComputeNodeId | null = validNodeId;
+          let leasedNodeId: ComputeNodeId | null = primaryResolvedNodeId;
+          let boundBootNonce: string | null = primaryNodeBootNonce;
           let fallbackUsed = false;
           let fallbackTargetRef: string | null = null;
+
+          const selectHealthyPoolNode = async (
+            targetPoolId: string,
+          ): Promise<{ readonly nodeId: ComputeNodeId; readonly bootNonce: string } | null> => {
+            const selectedNodeRes = await tx.client.query<{
+              readonly id: string;
+              readonly boot_nonce: string;
+            }>(
+              `SELECT id, boot_nonce
+               FROM opc.compute_node_registration
+               WHERE company_id = $1 AND pool_id = $2 AND status = 'ACTIVE'
+               ORDER BY last_heartbeat_at DESC, id ASC
+               LIMIT 1
+               FOR SHARE`,
+              [tx.companyId, targetPoolId],
+            );
+            const selectedNode = selectedNodeRes.rows[0];
+            if (selectedNode === undefined) {
+              return null;
+            }
+            return {
+              nodeId: computeNodeId(selectedNode.id),
+              bootNonce: selectedNode.boot_nonce,
+            };
+          };
 
           if (decision.decision === 'FALLBACK_REMOTE') {
             if (targetPoolRow === undefined || normalizedFallback === undefined) {
@@ -2163,6 +2338,14 @@ export async function acquireComputeLease(
             );
             admittedPoolRow = targetUpdRes.rows[0]!;
             leasedNodeId = null;
+            boundBootNonce = null;
+            if (!explicitNullNodeId) {
+              const selectedFallbackNode = await selectHealthyPoolNode(admittedPoolRow.id);
+              if (selectedFallbackNode !== null) {
+                leasedNodeId = selectedFallbackNode.nodeId;
+                boundBootNonce = selectedFallbackNode.bootNonce;
+              }
+            }
             fallbackUsed = true;
             fallbackTargetRef = `compute_pool:${targetPoolRow.id}`;
           } else {
@@ -2177,19 +2360,30 @@ export async function acquireComputeLease(
               [tx.companyId, validPoolId, requiredVramMb, requiredSlots, tx.nowIso],
             );
             admittedPoolRow = primaryUpdRes.rows[0]!;
+            if (leasedNodeId === null && !explicitNullNodeId) {
+              const selectedPrimaryNode = await selectHealthyPoolNode(admittedPoolRow.id);
+              if (selectedPrimaryNode !== null) {
+                leasedNodeId = selectedPrimaryNode.nodeId;
+                boundBootNonce = selectedPrimaryNode.bootNonce;
+              }
+            }
           }
 
           const newLeaseId = computeLeaseId(randomUUID());
+          const resolvedWorkloadRef: string | null =
+            explicitWorkloadRef === undefined ? `workload:${newLeaseId}` : explicitWorkloadRef;
           const initialEpoch = 1n;
           const leaseInsertRes = await tx.client.query<RawComputeLeaseRow>(
             `INSERT INTO opc.compute_lease (
                id, company_id, pool_id, node_id, holder_principal_id, task_id, step_id,
                vram_reserved_mb, slots_reserved, state, lease_epoch, fallback_used, fallback_target_ref,
-               release_evidence_ref, released_at, amortized_cost_micro_usd, acquired_at, updated_at
+               release_evidence_ref, released_at, amortized_cost_micro_usd, acquired_at, updated_at,
+               workload_ref, bound_boot_nonce
              ) VALUES (
                $1, $2, $3, $4, $5, $6, $7,
                $8, $9, 'ACTIVE', $10, $11, $12,
-               NULL, NULL, 0, $13::timestamptz, $13::timestamptz
+               NULL, NULL, 0, $13::timestamptz, $13::timestamptz,
+               $14, $15
              )
              RETURNING ${COMPUTE_LEASE_COLUMNS}`,
             [
@@ -2206,6 +2400,8 @@ export async function acquireComputeLease(
               fallbackUsed,
               fallbackTargetRef,
               tx.nowIso,
+              resolvedWorkloadRef,
+              boundBootNonce,
             ],
           );
 
@@ -2227,6 +2423,8 @@ export async function acquireComputeLease(
               poolId: admittedPool.poolId,
               requestedPoolId: validPoolId,
               nodeId: lease.nodeId,
+              workloadRef: lease.workloadRef,
+              boundBootNonce: lease.boundBootNonce,
               holderPrincipalId: lease.holderPrincipalId,
               vramReservedMb: lease.vramReservedMb,
               slotsReserved: lease.slotsReserved,
@@ -2246,6 +2444,8 @@ export async function acquireComputeLease(
                   poolId: admittedPool.poolId,
                   requestedPoolId: validPoolId,
                   nodeId: lease.nodeId,
+                  workloadRef: lease.workloadRef,
+                  boundBootNonce: lease.boundBootNonce,
                   holderPrincipalId: lease.holderPrincipalId,
                   taskId: lease.taskId,
                   stepId: lease.stepId,
@@ -2407,9 +2607,898 @@ export async function markComputeLeaseUnknown(
 }
 
 /**
+ * Production Docker/runtime worker termination verifier (`B3 F-006`).
+ * Requires dispatch-bound `(nodeId, bootNonce, workloadRef)` identity on the lease, enumerates
+ * containers matching `label=opc.compute_lease_id=<leaseId>` via `docker ps -a`, fails closed on
+ * empty listings, and runs `docker inspect` on every returned container to prove all 4 identity
+ * labels match and every container is in a terminal `exited`/`dead` state with a valid `FinishedAt`.
+ */
+export function createDockerComputeTerminationVerifier(
+  options?: DockerComputeTerminationVerifierOptions,
+): ComputeWorkerTerminationVerifierPort {
+  const dockerBinary =
+    options?.dockerBinary !== undefined
+      ? assertNonEmptyText(options.dockerBinary, 'dockerBinary')
+      : 'docker';
+  const timeoutMs =
+    options?.timeoutMs !== undefined
+      ? assertPositiveSafeInt(options.timeoutMs, 'timeoutMs')
+      : DEFAULT_DOCKER_INSPECT_TIMEOUT_MS;
+
+  return {
+    async verifyWorkerTerminated(
+      req: ComputeWorkerTerminationCheckRequest,
+    ): Promise<ComputeWorkerTerminationCheckResult> {
+      const validLeaseId = computeLeaseId(req.leaseId);
+      const validLeaseEpoch = assertPositiveSafeInt(req.leaseEpoch, 'leaseEpoch');
+      const validNodeId =
+        typeof req.nodeId === 'string' && req.nodeId.trim().length > 0
+          ? computeNodeId(req.nodeId.trim())
+          : null;
+      const validBootNonce =
+        typeof req.bootNonce === 'string' && req.bootNonce.trim().length > 0
+          ? req.bootNonce.trim()
+          : null;
+      const validWorkloadRef =
+        typeof req.workloadRef === 'string' && req.workloadRef.trim().length > 0
+          ? req.workloadRef.trim()
+          : null;
+
+      const missingIdentityFields: string[] = [];
+      if (validNodeId === null) {
+        missingIdentityFields.push('nodeId');
+      }
+      if (validBootNonce === null) {
+        missingIdentityFields.push('bootNonce');
+      }
+      if (validWorkloadRef === null) {
+        missingIdentityFields.push('workloadRef');
+      }
+      if (missingIdentityFields.length > 0) {
+        return {
+          terminated: false,
+          verifierSource: DOCKER_TERMINATION_VERIFIER_SOURCE,
+          exitEvidenceHash: sha256Canonical({
+            leaseId: validLeaseId,
+            nodeId: validNodeId,
+            bootNonce: validBootNonce,
+            workloadRef: validWorkloadRef,
+            leaseEpoch: validLeaseEpoch,
+            missingIdentityFields,
+          }),
+          reason: `Compute lease is missing bound dispatch identity (${missingIdentityFields.join(', ')}); cannot prove workload termination`,
+        };
+      }
+
+      const failClosed = (
+        reason: string,
+        details: Record<string, unknown>,
+      ): ComputeWorkerTerminationCheckResult => ({
+        terminated: false,
+        verifierSource: DOCKER_TERMINATION_VERIFIER_SOURCE,
+        exitEvidenceHash: sha256Canonical({
+          leaseId: validLeaseId,
+          nodeId: validNodeId,
+          bootNonce: validBootNonce,
+          workloadRef: validWorkloadRef,
+          leaseEpoch: validLeaseEpoch,
+          ...details,
+        }),
+        reason,
+      });
+
+      try {
+        const { stdout: psStdout } = await execFileAsync(
+          dockerBinary,
+          [
+            'ps',
+            '-a',
+            '--filter',
+            `label=opc.compute_lease_id=${validLeaseId}`,
+            '--format',
+            '{{.ID}}',
+          ],
+          {
+            encoding: 'utf8',
+            timeout: timeoutMs,
+            windowsHide: true,
+            maxBuffer: 1024 * 1024,
+          },
+        );
+
+        const containerIds = Array.from(
+          new Set(
+            psStdout
+              .split(/\r?\n/)
+              .map((line) => line.trim())
+              .filter((line) => line.length > 0),
+          ),
+        ).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+        if (containerIds.length === 0) {
+          return failClosed(
+            'No observed container on owning Docker runtime for bound compute lease; empty listing is not proof of workload termination',
+            { containerIds: [] },
+          );
+        }
+
+        const statuses: string[] = [];
+        const exitCodes: (number | null)[] = [];
+        const finishedAts: string[] = [];
+
+        for (const containerId of containerIds) {
+          if (!SAFE_DOCKER_CONTAINER_ID_PATTERN.test(containerId)) {
+            return failClosed(`Invalid container ID returned by Docker runtime: ${containerId}`, {
+              containerIds,
+              containerId,
+            });
+          }
+
+          const { stdout: inspectStdout } = await execFileAsync(
+            dockerBinary,
+            ['inspect', containerId],
+            {
+              encoding: 'utf8',
+              timeout: timeoutMs,
+              windowsHide: true,
+              maxBuffer: 4 * 1024 * 1024,
+            },
+          );
+
+          let parsedInspect: unknown;
+          try {
+            parsedInspect = JSON.parse(inspectStdout);
+          } catch {
+            return failClosed(`Malformed JSON from docker inspect for container ${containerId}`, {
+              containerIds,
+              containerId,
+            });
+          }
+
+          if (!Array.isArray(parsedInspect) || parsedInspect.length !== 1) {
+            return failClosed(
+              `Unexpected docker inspect result count for container ${containerId}`,
+              {
+                containerIds,
+                containerId,
+                inspectCount: Array.isArray(parsedInspect) ? parsedInspect.length : null,
+              },
+            );
+          }
+
+          const inspected: unknown = parsedInspect[0];
+          if (!isPlainRecord(inspected)) {
+            return failClosed(`Malformed docker inspect record for container ${containerId}`, {
+              containerIds,
+              containerId,
+            });
+          }
+
+          const config = inspected['Config'];
+          const labels = isPlainRecord(config) ? config['Labels'] : undefined;
+          if (!isPlainRecord(labels)) {
+            return failClosed(`Container ${containerId} is missing Config.Labels metadata`, {
+              containerIds,
+              containerId,
+            });
+          }
+
+          const mismatchedLabels: string[] = [];
+          if (labels['opc.compute_lease_id'] !== validLeaseId) {
+            mismatchedLabels.push('opc.compute_lease_id');
+          }
+          if (labels['opc.compute_node_id'] !== validNodeId) {
+            mismatchedLabels.push('opc.compute_node_id');
+          }
+          if (labels['opc.boot_nonce'] !== validBootNonce) {
+            mismatchedLabels.push('opc.boot_nonce');
+          }
+          if (labels['opc.workload_ref'] !== validWorkloadRef) {
+            mismatchedLabels.push('opc.workload_ref');
+          }
+          if (mismatchedLabels.length > 0) {
+            return failClosed(
+              `Container ${containerId} has mismatched compute lease identity labels: ${mismatchedLabels.join(', ')}`,
+              {
+                containerIds,
+                containerId,
+                mismatchedLabels,
+              },
+            );
+          }
+
+          const state = inspected['State'];
+          if (!isPlainRecord(state)) {
+            return failClosed(`Container ${containerId} is missing State metadata`, {
+              containerIds,
+              containerId,
+            });
+          }
+
+          const rawRunning = state['Running'];
+          const rawRestarting = state['Restarting'];
+          const rawPaused = state['Paused'];
+          const normalizedStatus =
+            typeof state['Status'] === 'string' ? state['Status'].trim().toLowerCase() : '';
+          const rawFinishedAt =
+            typeof state['FinishedAt'] === 'string' ? state['FinishedAt'].trim() : '';
+          const parsedFinishedMs =
+            rawFinishedAt.length > 0 ? Date.parse(rawFinishedAt) : Number.NaN;
+          const exitCode =
+            typeof state['ExitCode'] === 'number' && Number.isSafeInteger(state['ExitCode'])
+              ? state['ExitCode']
+              : null;
+
+          if (rawRunning !== false || rawRestarting === true || rawPaused === true) {
+            return failClosed(
+              `Compute lease container ${containerId} is still running or active (status=${normalizedStatus || 'unknown'})`,
+              {
+                containerIds,
+                containerId,
+                running: rawRunning,
+                status: normalizedStatus,
+                finishedAt: rawFinishedAt,
+              },
+            );
+          }
+
+          if (!TERMINATED_DOCKER_CONTAINER_STATES.has(normalizedStatus)) {
+            return failClosed(
+              `Compute lease container ${containerId} is in non-terminated state: ${normalizedStatus || 'unknown'}`,
+              {
+                containerIds,
+                containerId,
+                status: normalizedStatus,
+                finishedAt: rawFinishedAt,
+              },
+            );
+          }
+
+          if (
+            rawFinishedAt.length === 0 ||
+            rawFinishedAt === DOCKER_ZERO_FINISHED_AT ||
+            !Number.isFinite(parsedFinishedMs) ||
+            parsedFinishedMs <= 0
+          ) {
+            return failClosed(
+              `Compute lease container ${containerId} does not have a valid terminal FinishedAt timestamp`,
+              {
+                containerIds,
+                containerId,
+                status: normalizedStatus,
+                finishedAt: rawFinishedAt,
+              },
+            );
+          }
+
+          statuses.push(normalizedStatus);
+          exitCodes.push(exitCode);
+          finishedAts.push(rawFinishedAt);
+        }
+
+        const exitEvidenceHash = sha256Canonical({
+          containerIds,
+          leaseId: validLeaseId,
+          nodeId: validNodeId,
+          bootNonce: validBootNonce,
+          workloadRef: validWorkloadRef,
+          statuses,
+          exitCodes,
+          finishedAts,
+        });
+
+        return {
+          terminated: true,
+          verifierSource: DOCKER_TERMINATION_VERIFIER_SOURCE,
+          exitEvidenceHash,
+        };
+      } catch (error: unknown) {
+        const errMessage =
+          error instanceof Error && error.message.trim().length > 0
+            ? error.message.trim()
+            : String(error);
+        const reason = `Docker runtime inspection failed: ${errMessage}`;
+        return failClosed(reason, { error: errMessage });
+      }
+    },
+  };
+}
+
+/**
+ * Verifies out-of-band worker process/container termination and persists an immutable
+ * `opc.compute_termination_evidence` record (`PublishCapability`, `human | service` ONLY, `B3 F-006`).
+ *
+ * Phase 1 (`QueryAuthorizedView`, outside write lock) resolves lease/node/boot_nonce/lease_epoch
+ * and rejects `agent` principals with a durable post-rollback `DENY` audit.
+ * Phase 2 invokes `verifier.verifyWorkerTerminated(...)` outside any DB lock and fails closed
+ * with `CONFLICT_CAS` unless `terminated === true` with valid source and SHA-256 digest.
+ * Phase 3 (`PublishCapability`) re-verifies actor kind, locks lease `FOR UPDATE` (and node
+ * `FOR SHARE`), confirms `UNKNOWN_DISCONNECTED` + unchanged `lease_epoch` + `FENCED`/`OFFLINE`
+ * node with unchanged `boot_nonce`, and inserts immutable evidence into PG16.
+ */
+export async function recordComputeTerminationEvidence(
+  bus: CommandBus,
+  verifier: ComputeWorkerTerminationVerifierPort,
+  input: RecordComputeTerminationEvidenceInput,
+): Promise<CommandExecutionResult<ComputeTerminationEvidenceView>> {
+  const validCompanyId = companyId(input.companyId);
+  const validActorPrincipalId = principalId(input.actorPrincipalId);
+  const validLeaseId = computeLeaseId(input.leaseId);
+  const normalizedIdempotencyKey = assertNonEmptyText(input.idempotencyKey, 'idempotencyKey');
+  if (
+    verifier === null ||
+    typeof verifier !== 'object' ||
+    typeof verifier.verifyWorkerTerminated !== 'function'
+  ) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      'verifier implementing ComputeWorkerTerminationVerifierPort is required',
+    );
+  }
+
+  interface TerminationPreflightSnapshot {
+    readonly existingReceiptFound: boolean;
+    readonly leaseId: ComputeLeaseId;
+    readonly nodeId: ComputeNodeId | null;
+    readonly bootNonce: string | null;
+    readonly workloadRef: string | null;
+    readonly leaseEpoch: number;
+  }
+
+  // Phase 1: Preflight read via QueryAuthorizedView (outside write lock)
+  const preflight = await executeWithDeniedAudit(
+    async (setDeniedAudit) =>
+      await bus.execute<TerminationPreflightSnapshot>({
+        command: 'QueryAuthorizedView',
+        companyId: validCompanyId,
+        actorPrincipalId: validActorPrincipalId,
+        payload: {
+          view: 'ComputeTerminationEvidencePreflight',
+          leaseId: validLeaseId,
+        },
+        resolveAuthContext: async (tx) =>
+          await collectNestedCompanyContext(tx.client, tx.companyId, [
+            { table: 'opc.compute_lease', id: validLeaseId },
+          ]),
+        handler: async (tx) => {
+          if (tx.actor.kind === 'agent') {
+            setDeniedAudit({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'PublishCapability',
+              targetType: 'compute_termination_evidence',
+              targetId: validLeaseId,
+              reason: 'Agent principals cannot record compute termination evidence',
+              metadata: {
+                leaseId: validLeaseId,
+                actorKind: tx.actor.kind,
+              },
+            });
+            throw new OpcError(
+              'FORBIDDEN',
+              'Agent principals cannot record compute termination evidence',
+              { leaseId: validLeaseId, actorKind: tx.actor.kind },
+            );
+          }
+
+          if (!hasActiveGrant(tx.actor.grants, 'capability.publish', tx.nowMs)) {
+            setDeniedAudit({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'PublishCapability',
+              targetType: 'compute_termination_evidence',
+              targetId: validLeaseId,
+              reason: 'Missing active grant for permission capability.publish',
+              metadata: {
+                leaseId: validLeaseId,
+                actorKind: tx.actor.kind,
+              },
+            });
+            throw new OpcError(
+              'FORBIDDEN',
+              'Missing active grant for permission capability.publish',
+              { leaseId: validLeaseId },
+            );
+          }
+
+          // Allow clean idempotent replay even if the lease has since been released.
+          const existingReceiptRes = await tx.client.query<{ readonly id: string }>(
+            `SELECT id
+             FROM opc.command_receipt
+             WHERE company_id = $1
+               AND principal_id = $2
+               AND operation = 'PublishCapability'
+               AND idempotency_key = $3`,
+            [tx.companyId, tx.actor.principalId, normalizedIdempotencyKey],
+          );
+          if (existingReceiptRes.rows[0] !== undefined) {
+            return {
+              result: {
+                existingReceiptFound: true,
+                leaseId: validLeaseId,
+                nodeId: null,
+                bootNonce: null,
+                workloadRef: null,
+                leaseEpoch: 0,
+              },
+              targetType: 'compute_lease',
+              targetId: validLeaseId,
+              auditSummary: `Preflight detected existing PublishCapability receipt for compute lease ${validLeaseId}`,
+            };
+          }
+
+          if (tx.guard.stopped) {
+            throw new OpcError(
+              'COMPANY_STOPPED',
+              'Command PublishCapability is blocked while company is stopped',
+            );
+          }
+
+          const leaseRes = await tx.client.query<RawComputeLeaseRow>(
+            `SELECT ${COMPUTE_LEASE_COLUMNS}
+             FROM opc.compute_lease
+             WHERE company_id = $1 AND id = $2`,
+            [tx.companyId, validLeaseId],
+          );
+          const leaseRow = leaseRes.rows[0];
+          if (leaseRow === undefined) {
+            throw new OpcError(
+              'NOT_FOUND_OR_FORBIDDEN',
+              'Compute lease not found or access denied',
+            );
+          }
+
+          if (leaseRow.state !== 'UNKNOWN_DISCONNECTED') {
+            throw new OpcError(
+              'CONFLICT_CAS',
+              `Compute lease ${validLeaseId} must be in UNKNOWN_DISCONNECTED state to record termination evidence (found ${leaseRow.state})`,
+              { leaseId: validLeaseId, currentState: leaseRow.state },
+            );
+          }
+
+          const canonicalLeaseId = computeLeaseId(leaseRow.id);
+          const checkedLeaseEpoch = parseSafeIntColumn(
+            leaseRow.lease_epoch,
+            'compute_lease.lease_epoch',
+          );
+          const checkedWorkloadRef: string | null = leaseRow.workload_ref;
+          let checkedNodeId: ComputeNodeId | null = null;
+          let checkedBootNonce: string | null = null;
+
+          if (leaseRow.node_id !== null) {
+            const nodeRes = await tx.client.query<RawComputeNodeRow>(
+              `SELECT ${COMPUTE_NODE_COLUMNS}
+               FROM opc.compute_node_registration
+               WHERE company_id = $1 AND id = $2`,
+              [tx.companyId, leaseRow.node_id],
+            );
+            const nodeRow = nodeRes.rows[0];
+            if (nodeRow === undefined) {
+              throw new OpcError(
+                'NOT_FOUND_OR_FORBIDDEN',
+                'Compute node registration not found or access denied',
+              );
+            }
+            if (!FENCED_OR_OFFLINE_NODE_STATUSES.has(nodeRow.status)) {
+              throw new OpcError(
+                'CONFLICT_CAS',
+                `Compute node ${nodeRow.id} must be FENCED or OFFLINE before recording termination evidence (found ${nodeRow.status})`,
+                {
+                  leaseId: canonicalLeaseId,
+                  nodeId: nodeRow.id,
+                  nodeStatus: nodeRow.status,
+                },
+              );
+            }
+            if (
+              leaseRow.bound_boot_nonce !== null &&
+              leaseRow.bound_boot_nonce !== nodeRow.boot_nonce
+            ) {
+              throw new OpcError(
+                'CONFLICT_CAS',
+                `Compute lease ${canonicalLeaseId} bound_boot_nonce does not match compute node ${nodeRow.id} boot_nonce`,
+                {
+                  leaseId: canonicalLeaseId,
+                  nodeId: nodeRow.id,
+                  boundBootNonce: leaseRow.bound_boot_nonce,
+                  nodeBootNonce: nodeRow.boot_nonce,
+                },
+              );
+            }
+            checkedNodeId = computeNodeId(nodeRow.id);
+            checkedBootNonce = leaseRow.bound_boot_nonce ?? nodeRow.boot_nonce;
+          } else if (leaseRow.bound_boot_nonce !== null) {
+            throw new OpcError(
+              'CONFLICT_CAS',
+              `Compute lease ${canonicalLeaseId} has bound_boot_nonce without a bound node_id`,
+              {
+                leaseId: canonicalLeaseId,
+                boundBootNonce: leaseRow.bound_boot_nonce,
+              },
+            );
+          }
+
+          return {
+            result: {
+              existingReceiptFound: false,
+              leaseId: canonicalLeaseId,
+              nodeId: checkedNodeId,
+              bootNonce: checkedBootNonce,
+              workloadRef: checkedWorkloadRef,
+              leaseEpoch: checkedLeaseEpoch,
+            },
+            targetType: 'compute_lease',
+            targetId: canonicalLeaseId,
+            auditSummary: `Preflight read compute lease ${canonicalLeaseId} for termination verification`,
+          };
+        },
+      }),
+    bus,
+  );
+
+  // Phase 2: Invoke worker termination verifier OUTSIDE DB lock
+  let verifiedCheck: {
+    readonly verifierSource: string;
+    readonly exitEvidenceHash: string;
+  } | null = null;
+
+  if (!preflight.result.existingReceiptFound) {
+    const {
+      leaseId: checkedLeaseId,
+      nodeId: checkedNodeId,
+      bootNonce: checkedBootNonce,
+      workloadRef: checkedWorkloadRef,
+      leaseEpoch: checkedLeaseEpoch,
+    } = preflight.result;
+
+    let check: ComputeWorkerTerminationCheckResult;
+    try {
+      check = await verifier.verifyWorkerTerminated({
+        companyId: validCompanyId,
+        leaseId: checkedLeaseId,
+        nodeId: checkedNodeId,
+        bootNonce: checkedBootNonce,
+        workloadRef: checkedWorkloadRef,
+        leaseEpoch: checkedLeaseEpoch,
+      });
+    } catch (error: unknown) {
+      if (error instanceof OpcError) {
+        throw error;
+      }
+      const errMsg =
+        error instanceof Error && error.message.trim().length > 0
+          ? error.message.trim()
+          : 'worker_not_confirmed_terminated';
+      throw new OpcError('CONFLICT_CAS', errMsg, {
+        leaseId: checkedLeaseId,
+        nodeId: checkedNodeId,
+        bootNonce: checkedBootNonce,
+        workloadRef: checkedWorkloadRef,
+        leaseEpoch: checkedLeaseEpoch,
+      });
+    }
+
+    if (check === null || typeof check !== 'object' || check.terminated !== true) {
+      const failureReason =
+        check !== null &&
+        typeof check === 'object' &&
+        typeof check.reason === 'string' &&
+        check.reason.trim().length > 0
+          ? check.reason.trim()
+          : 'worker_not_confirmed_terminated';
+      throw new OpcError('CONFLICT_CAS', failureReason, {
+        leaseId: checkedLeaseId,
+        nodeId: checkedNodeId,
+        bootNonce: checkedBootNonce,
+        workloadRef: checkedWorkloadRef,
+        leaseEpoch: checkedLeaseEpoch,
+        verifierSource:
+          check !== null && typeof check === 'object' && typeof check.verifierSource === 'string'
+            ? check.verifierSource
+            : null,
+        exitEvidenceHash:
+          check !== null && typeof check === 'object' && typeof check.exitEvidenceHash === 'string'
+            ? check.exitEvidenceHash
+            : null,
+      });
+    }
+
+    const verifierSource = assertNonEmptyText(
+      typeof check.verifierSource === 'string' ? check.verifierSource : '',
+      'verifierSource',
+    );
+    const exitEvidenceHash =
+      typeof check.exitEvidenceHash === 'string' ? check.exitEvidenceHash.trim() : '';
+    if (!SHA256_HEX_PATTERN.test(exitEvidenceHash)) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'verifier exitEvidenceHash must be a 64-character lowercase SHA-256 hex digest',
+        { leaseId: validLeaseId, verifierSource },
+      );
+    }
+
+    verifiedCheck = {
+      verifierSource,
+      exitEvidenceHash,
+    };
+  }
+
+  // Phase 3: Atomic commit inside PublishCapability transaction
+  return await executeWithDeniedAudit(
+    async (setDeniedAudit) =>
+      await bus.execute<ComputeTerminationEvidenceView>({
+        command: 'PublishCapability',
+        companyId: validCompanyId,
+        actorPrincipalId: validActorPrincipalId,
+        idempotencyKey: normalizedIdempotencyKey,
+        payload: {
+          action: 'record_compute_termination_evidence',
+          leaseId: validLeaseId,
+        },
+        resolveAuthContext: async (tx) =>
+          await collectNestedCompanyContext(tx.client, tx.companyId, [
+            { table: 'opc.compute_lease', id: validLeaseId },
+          ]),
+        handler: async (tx) => {
+          if (tx.actor.kind === 'agent') {
+            setDeniedAudit({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'PublishCapability',
+              targetType: 'compute_termination_evidence',
+              targetId: validLeaseId,
+              reason: 'Agent principals cannot record compute termination evidence',
+              metadata: {
+                leaseId: validLeaseId,
+                actorKind: tx.actor.kind,
+              },
+            });
+            throw new OpcError(
+              'FORBIDDEN',
+              'Agent principals cannot record compute termination evidence',
+              { leaseId: validLeaseId, actorKind: tx.actor.kind },
+            );
+          }
+
+          if (verifiedCheck === null) {
+            throw new OpcError('CONFLICT_CAS', 'worker_not_confirmed_terminated', {
+              leaseId: validLeaseId,
+            });
+          }
+
+          const {
+            leaseId: checkedLeaseId,
+            nodeId: checkedNodeId,
+            bootNonce: checkedBootNonce,
+            workloadRef: checkedWorkloadRef,
+            leaseEpoch: checkedLeaseEpoch,
+          } = preflight.result;
+
+          const leaseRes = await tx.client.query<RawComputeLeaseRow>(
+            `SELECT ${COMPUTE_LEASE_COLUMNS}
+             FROM opc.compute_lease
+             WHERE company_id = $1 AND id = $2
+             FOR UPDATE`,
+            [tx.companyId, validLeaseId],
+          );
+          const leaseRow = leaseRes.rows[0];
+          if (leaseRow === undefined) {
+            throw new OpcError(
+              'NOT_FOUND_OR_FORBIDDEN',
+              'Compute lease not found or access denied',
+            );
+          }
+
+          if (leaseRow.state !== 'UNKNOWN_DISCONNECTED') {
+            throw new OpcError(
+              'CONFLICT_CAS',
+              `Compute lease ${checkedLeaseId} must be UNKNOWN_DISCONNECTED to record termination evidence (found ${leaseRow.state})`,
+              { leaseId: checkedLeaseId, currentState: leaseRow.state },
+            );
+          }
+
+          const currentLeaseEpoch = parseSafeIntColumn(
+            leaseRow.lease_epoch,
+            'compute_lease.lease_epoch',
+          );
+          if (currentLeaseEpoch !== checkedLeaseEpoch) {
+            throw new OpcError(
+              'CONFLICT_CAS',
+              `Compute lease ${checkedLeaseId} lease_epoch drifted during termination verification (expected ${checkedLeaseEpoch}, found ${currentLeaseEpoch})`,
+              {
+                leaseId: checkedLeaseId,
+                checkedLeaseEpoch,
+                currentLeaseEpoch,
+              },
+            );
+          }
+
+          if (leaseRow.node_id !== checkedNodeId) {
+            throw new OpcError(
+              'CONFLICT_CAS',
+              `Compute lease ${checkedLeaseId} node_id drifted during termination verification`,
+              {
+                leaseId: checkedLeaseId,
+                checkedNodeId,
+                currentNodeId: leaseRow.node_id,
+              },
+            );
+          }
+
+          if (leaseRow.workload_ref !== checkedWorkloadRef) {
+            throw new OpcError(
+              'CONFLICT_CAS',
+              `Compute lease ${checkedLeaseId} workload_ref drifted during termination verification`,
+              {
+                leaseId: checkedLeaseId,
+                checkedWorkloadRef,
+                currentWorkloadRef: leaseRow.workload_ref,
+              },
+            );
+          }
+
+          if (leaseRow.node_id !== null) {
+            const nodeRes = await tx.client.query<RawComputeNodeRow>(
+              `SELECT ${COMPUTE_NODE_COLUMNS}
+               FROM opc.compute_node_registration
+               WHERE company_id = $1 AND id = $2
+               FOR SHARE`,
+              [tx.companyId, leaseRow.node_id],
+            );
+            const nodeRow = nodeRes.rows[0];
+            if (nodeRow === undefined) {
+              throw new OpcError(
+                'CONFLICT_CAS',
+                `Compute node ${leaseRow.node_id} not found during termination evidence commit`,
+                { leaseId: checkedLeaseId, nodeId: leaseRow.node_id },
+              );
+            }
+            if (!FENCED_OR_OFFLINE_NODE_STATUSES.has(nodeRow.status)) {
+              throw new OpcError(
+                'CONFLICT_CAS',
+                `Compute node ${nodeRow.id} must be FENCED or OFFLINE before recording termination evidence (found ${nodeRow.status})`,
+                {
+                  leaseId: checkedLeaseId,
+                  nodeId: nodeRow.id,
+                  nodeStatus: nodeRow.status,
+                },
+              );
+            }
+            if (
+              leaseRow.bound_boot_nonce !== null &&
+              leaseRow.bound_boot_nonce !== nodeRow.boot_nonce
+            ) {
+              throw new OpcError(
+                'CONFLICT_CAS',
+                `Compute lease ${checkedLeaseId} bound_boot_nonce does not match compute node ${nodeRow.id} boot_nonce`,
+                {
+                  leaseId: checkedLeaseId,
+                  nodeId: nodeRow.id,
+                  boundBootNonce: leaseRow.bound_boot_nonce,
+                  currentBootNonce: nodeRow.boot_nonce,
+                },
+              );
+            }
+            const effectiveBootNonce = leaseRow.bound_boot_nonce ?? nodeRow.boot_nonce;
+            if (effectiveBootNonce !== checkedBootNonce || nodeRow.boot_nonce !== checkedBootNonce) {
+              throw new OpcError(
+                'CONFLICT_CAS',
+                `Compute node ${nodeRow.id} boot_nonce drifted during termination verification`,
+                {
+                  leaseId: checkedLeaseId,
+                  nodeId: nodeRow.id,
+                  checkedBootNonce,
+                  currentBootNonce: nodeRow.boot_nonce,
+                  boundBootNonce: leaseRow.bound_boot_nonce,
+                },
+              );
+            }
+          } else {
+            if (leaseRow.bound_boot_nonce !== null) {
+              throw new OpcError(
+                'CONFLICT_CAS',
+                `Compute lease ${checkedLeaseId} has bound_boot_nonce without a bound node_id`,
+                {
+                  leaseId: checkedLeaseId,
+                  boundBootNonce: leaseRow.bound_boot_nonce,
+                },
+              );
+            }
+            if (checkedBootNonce !== null) {
+              throw new OpcError(
+                'CONFLICT_CAS',
+                `Compute lease ${checkedLeaseId} boot_nonce drifted during termination verification`,
+                {
+                  leaseId: checkedLeaseId,
+                  checkedBootNonce,
+                },
+              );
+            }
+          }
+
+          const evidenceId = randomUUID();
+          const insertRes = await tx.client.query<RawComputeTerminationEvidenceRow>(
+            `INSERT INTO opc.compute_termination_evidence (
+               id, company_id, lease_id, node_id, boot_nonce, lease_epoch,
+               verifier_source, exit_evidence_hash, verified_stopped,
+               verified_by_principal_id, recorded_at
+             ) VALUES (
+               $1, $2, $3, $4, $5, $6,
+               $7, $8, true,
+               $9, $10::timestamptz
+             )
+             RETURNING ${COMPUTE_TERMINATION_EVIDENCE_COLUMNS}`,
+            [
+              evidenceId,
+              tx.companyId,
+              checkedLeaseId,
+              checkedNodeId,
+              checkedBootNonce,
+              currentLeaseEpoch.toString(),
+              verifiedCheck.verifierSource,
+              verifiedCheck.exitEvidenceHash,
+              tx.actor.principalId,
+              tx.nowIso,
+            ],
+          );
+
+          const view = mapComputeTerminationEvidenceRow(insertRes.rows[0]!);
+          return {
+            result: view,
+            targetType: 'compute_termination_evidence',
+            targetId: view.evidenceId,
+            auditSummary: `Recorded verified compute termination evidence ${view.evidenceId} for lease ${view.leaseId} (source=${view.verifierSource})`,
+            auditMetadata: {
+              evidenceId: view.evidenceId,
+              leaseId: view.leaseId,
+              nodeId: view.nodeId,
+              bootNonce: view.bootNonce,
+              workloadRef: checkedWorkloadRef,
+              leaseEpoch: view.leaseEpoch,
+              verifierSource: view.verifierSource,
+              exitEvidenceHash: view.exitEvidenceHash,
+              verifiedStopped: view.verifiedStopped,
+            },
+            events: [
+              {
+                eventType: 'COMPUTE_TERMINATION_EVIDENCE_RECORDED',
+                aggregateType: 'compute_lease',
+                aggregateId: view.leaseId,
+                correlationKey: leaseRow.pool_id,
+                payload: {
+                  evidenceId: view.evidenceId,
+                  leaseId: view.leaseId,
+                  poolId: leaseRow.pool_id,
+                  nodeId: view.nodeId,
+                  bootNonce: view.bootNonce,
+                  workloadRef: checkedWorkloadRef,
+                  leaseEpoch: view.leaseEpoch,
+                  verifierSource: view.verifierSource,
+                  exitEvidenceHash: view.exitEvidenceHash,
+                  verifiedStopped: view.verifiedStopped,
+                  verifiedByPrincipalId: view.verifiedByPrincipalId,
+                  recordedAtIso: view.recordedAtIso,
+                },
+              },
+            ],
+          };
+        },
+      }),
+    bus,
+  );
+}
+
+/**
  * Releases an `ACTIVE` or `UNKNOWN_DISCONNECTED` compute lease (`RouteOrgRequest`) upon verified
  * `releaseEvidenceRef`, atomically freeing pool VRAM/slots and computing exact `BigInt` hardware
  * amortization + energy cost + deterministic largest-remainder consumer allocations.
+ *
+ * For `UNKNOWN_DISCONNECTED` leases (`B3 F-006`):
+ * - `agent` principals (even the lease holder) are strictly forbidden (`FORBIDDEN` + `DENY` audit).
+ * - `releaseEvidenceRef` must reference an existing verified `opc.compute_termination_evidence` UUID
+ *   matching `(company_id, lease_id, lease_epoch, verified_stopped = true)` and node state
+ *   (`FENCED`/`OFFLINE` when bound to a node), or release fails closed with `CONFLICT_CAS` + `DENY`
+ *   audit leaving `opc.compute_pool` VRAM/slots untouched.
  */
 export async function releaseComputeLease(
   bus: CommandBus,
@@ -2511,6 +3600,29 @@ export async function releaseComputeLease(
             );
           }
 
+          if (leaseRow.state === 'UNKNOWN_DISCONNECTED' && tx.actor.kind === 'agent') {
+            setDeniedAudit({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'RouteOrgRequest',
+              targetType: 'compute_lease',
+              targetId: validLeaseId,
+              reason:
+                'Agent principals cannot release UNKNOWN_DISCONNECTED compute leases; human or service operator with verified termination evidence is required',
+              metadata: {
+                leaseId: validLeaseId,
+                state: leaseRow.state,
+                holderPrincipalId: leaseRow.holder_principal_id,
+                actorKind: tx.actor.kind,
+              },
+            });
+            throw new OpcError(
+              'FORBIDDEN',
+              'Agent principals cannot release UNKNOWN_DISCONNECTED compute leases; human or service operator with verified termination evidence is required',
+              { leaseId: validLeaseId, state: leaseRow.state },
+            );
+          }
+
           if (tx.actor.kind === 'agent' && tx.actor.principalId !== leaseRow.holder_principal_id) {
             setDeniedAudit({
               companyId: tx.companyId,
@@ -2557,6 +3669,149 @@ export async function releaseComputeLease(
               `Cannot release compute lease ${validLeaseId} from terminal state ${leaseRow.state}`,
               { leaseId: validLeaseId, currentState: leaseRow.state },
             );
+          }
+
+          let verifiedTerminationEvidence: RawComputeTerminationEvidenceRow | null = null;
+          if (leaseRow.state === 'UNKNOWN_DISCONNECTED') {
+            const leaseState = leaseRow.state;
+            const currentLeaseEpoch = parseBigIntColumn(
+              leaseRow.lease_epoch,
+              'compute_lease.lease_epoch',
+            );
+
+            function denyUnverifiedDisconnectedRelease(
+              detailReason: string,
+              extraMetadata: Record<string, unknown> = {},
+            ): never {
+              setDeniedAudit({
+                companyId: tx.companyId,
+                principalId: tx.actor.principalId,
+                operation: 'RouteOrgRequest',
+                targetType: 'compute_lease',
+                targetId: validLeaseId,
+                reason: detailReason,
+                metadata: {
+                  leaseId: validLeaseId,
+                  state: leaseState,
+                  leaseEpoch: currentLeaseEpoch.toString(),
+                  releaseEvidenceRef,
+                  ...extraMetadata,
+                },
+              });
+              throw new OpcError(
+                'CONFLICT_CAS',
+                'UNKNOWN_DISCONNECTED compute lease requires verified opc.compute_termination_evidence matching current lease_epoch before releasing capacity',
+                {
+                  leaseId: validLeaseId,
+                  leaseEpoch: currentLeaseEpoch.toString(),
+                  releaseEvidenceRef,
+                  reason: detailReason,
+                  ...extraMetadata,
+                },
+              );
+            }
+
+            if (!UUID_PATTERN.test(releaseEvidenceRef)) {
+              denyUnverifiedDisconnectedRelease(
+                'releaseEvidenceRef must be a valid opc.compute_termination_evidence UUID for UNKNOWN_DISCONNECTED lease release',
+              );
+            }
+
+            const evidenceRes = await tx.client.query<RawComputeTerminationEvidenceRow>(
+              `SELECT ${COMPUTE_TERMINATION_EVIDENCE_COLUMNS}
+               FROM opc.compute_termination_evidence
+               WHERE company_id = $1
+                 AND id = $2
+                 AND lease_id = $3
+                 AND lease_epoch = $4
+                 AND verified_stopped = true`,
+              [tx.companyId, releaseEvidenceRef, validLeaseId, currentLeaseEpoch.toString()],
+            );
+            const evidenceRow = evidenceRes.rows[0];
+            if (evidenceRow === undefined) {
+              denyUnverifiedDisconnectedRelease(
+                'No verified opc.compute_termination_evidence row matches leaseId and current lease_epoch',
+              );
+            }
+
+            if (leaseRow.node_id !== null) {
+              if (evidenceRow.node_id !== leaseRow.node_id) {
+                denyUnverifiedDisconnectedRelease(
+                  'Termination evidence node_id does not match compute lease node_id',
+                  {
+                    expectedNodeId: leaseRow.node_id,
+                    evidenceNodeId: evidenceRow.node_id,
+                  },
+                );
+              }
+
+              const nodeRes = await tx.client.query<RawComputeNodeRow>(
+                `SELECT ${COMPUTE_NODE_COLUMNS}
+                 FROM opc.compute_node_registration
+                 WHERE company_id = $1 AND id = $2
+                 FOR SHARE`,
+                [tx.companyId, leaseRow.node_id],
+              );
+              const nodeRow = nodeRes.rows[0];
+              if (nodeRow === undefined) {
+                denyUnverifiedDisconnectedRelease(
+                  'Compute node registration for UNKNOWN_DISCONNECTED lease not found',
+                  { nodeId: leaseRow.node_id },
+                );
+              }
+              if (!FENCED_OR_OFFLINE_NODE_STATUSES.has(nodeRow.status)) {
+                denyUnverifiedDisconnectedRelease(
+                  `Compute node ${nodeRow.id} must remain FENCED or OFFLINE before releasing UNKNOWN_DISCONNECTED lease (found ${nodeRow.status})`,
+                  {
+                    nodeId: nodeRow.id,
+                    nodeStatus: nodeRow.status,
+                  },
+                );
+              }
+              if (evidenceRow.boot_nonce !== nodeRow.boot_nonce) {
+                denyUnverifiedDisconnectedRelease(
+                  'Termination evidence boot_nonce does not match compute node boot_nonce',
+                  {
+                    nodeId: nodeRow.id,
+                    expectedBootNonce: nodeRow.boot_nonce,
+                    evidenceBootNonce: evidenceRow.boot_nonce,
+                  },
+                );
+              }
+              if (
+                leaseRow.bound_boot_nonce !== null &&
+                (evidenceRow.boot_nonce !== leaseRow.bound_boot_nonce ||
+                  nodeRow.boot_nonce !== leaseRow.bound_boot_nonce)
+              ) {
+                denyUnverifiedDisconnectedRelease(
+                  'Termination evidence boot_nonce does not match compute lease bound_boot_nonce',
+                  {
+                    nodeId: nodeRow.id,
+                    expectedBoundBootNonce: leaseRow.bound_boot_nonce,
+                    nodeBootNonce: nodeRow.boot_nonce,
+                    evidenceBootNonce: evidenceRow.boot_nonce,
+                  },
+                );
+              }
+            } else {
+              if (evidenceRow.node_id !== null) {
+                denyUnverifiedDisconnectedRelease(
+                  'Termination evidence node_id must be null for node-unbound compute lease',
+                  { evidenceNodeId: evidenceRow.node_id },
+                );
+              }
+              if (evidenceRow.boot_nonce !== leaseRow.bound_boot_nonce) {
+                denyUnverifiedDisconnectedRelease(
+                  'Termination evidence boot_nonce does not match compute lease bound_boot_nonce',
+                  {
+                    expectedBoundBootNonce: leaseRow.bound_boot_nonce,
+                    evidenceBootNonce: evidenceRow.boot_nonce,
+                  },
+                );
+              }
+            }
+
+            verifiedTerminationEvidence = evidenceRow;
           }
 
           const poolRes = await tx.client.query<RawComputePoolRow>(
@@ -2664,6 +3919,13 @@ export async function releaseComputeLease(
               poolId: pool.poolId,
               previousState: leaseRow.state,
               releaseEvidenceRef,
+              ...(verifiedTerminationEvidence !== null
+                ? {
+                    terminationEvidenceId: verifiedTerminationEvidence.id,
+                    terminationVerifierSource: verifiedTerminationEvidence.verifier_source,
+                    terminationExitEvidenceHash: verifiedTerminationEvidence.exit_evidence_hash,
+                  }
+                : {}),
               durationMs: amortization.durationMs,
               hardwareCostMicroUsd: amortization.hardwareCostMicroUsd.toString(),
               energyCostMicroUsd: amortization.energyCostMicroUsd.toString(),
@@ -2683,6 +3945,13 @@ export async function releaseComputeLease(
                   holderPrincipalId: lease.holderPrincipalId,
                   previousState: leaseRow.state,
                   releaseEvidenceRef,
+                  ...(verifiedTerminationEvidence !== null
+                    ? {
+                        terminationEvidenceId: verifiedTerminationEvidence.id,
+                        terminationVerifierSource: verifiedTerminationEvidence.verifier_source,
+                        terminationExitEvidenceHash: verifiedTerminationEvidence.exit_evidence_hash,
+                      }
+                    : {}),
                   durationMs: amortization.durationMs,
                   hardwareCostMicroUsd: amortization.hardwareCostMicroUsd.toString(),
                   energyCostMicroUsd: amortization.energyCostMicroUsd.toString(),
@@ -2886,4 +4155,53 @@ export async function listComputeLeases(
     };
   }
   return execResult;
+}
+
+/**
+ * Lists immutable verified compute termination evidence rows (`QueryAuthorizedView`, zero
+ * `opc.command_receipt` writes).
+ */
+export async function listComputeTerminationEvidence(
+  bus: CommandBus,
+  input: ListComputeTerminationEvidenceInput,
+): Promise<CommandExecutionResult<readonly ComputeTerminationEvidenceView[]>> {
+  const leaseFilter = input.leaseId !== undefined ? computeLeaseId(input.leaseId) : null;
+  const nodeFilter = input.nodeId !== undefined ? computeNodeId(input.nodeId) : null;
+  const limit = parseLimit(input.limit, 50, 500);
+
+  return await bus.execute<readonly ComputeTerminationEvidenceView[]>({
+    command: 'QueryAuthorizedView',
+    companyId: input.companyId,
+    actorPrincipalId: input.actorPrincipalId,
+    payload: {
+      view: 'ListComputeTerminationEvidence',
+      leaseId: leaseFilter,
+      nodeId: nodeFilter,
+      limit,
+    },
+    resolveAuthContext: async (tx) =>
+      await collectNestedCompanyContext(tx.client, tx.companyId, [
+        { table: 'opc.compute_lease', id: leaseFilter },
+        { table: 'opc.compute_node_registration', id: nodeFilter },
+      ]),
+    handler: async (tx) => {
+      const res = await tx.client.query<RawComputeTerminationEvidenceRow>(
+        `SELECT ${COMPUTE_TERMINATION_EVIDENCE_COLUMNS}
+         FROM opc.compute_termination_evidence
+         WHERE company_id = $1
+           AND ($2::uuid IS NULL OR lease_id = $2)
+           AND ($3::uuid IS NULL OR node_id = $3)
+         ORDER BY recorded_at DESC, id ASC
+         LIMIT $4`,
+        [tx.companyId, leaseFilter, nodeFilter, limit],
+      );
+      const records = res.rows.map(mapComputeTerminationEvidenceRow);
+      return {
+        result: records,
+        targetType: 'compute_termination_evidence',
+        targetId: leaseFilter ?? nodeFilter ?? tx.companyId,
+        auditSummary: `Listed ${records.length} compute termination evidence record(s)`,
+      };
+    },
+  });
 }

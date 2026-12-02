@@ -30,7 +30,12 @@ import {
   type TaskId,
 } from '@opc/shared';
 import type { PoolClient } from 'pg';
-import { CommandBus, type CommandExecutionResult, type CommandOutboxEventInput } from '../bus.js';
+import {
+  CommandBus,
+  type CommandExecutionResult,
+  type CommandOutboxEventInput,
+  type DeniedAuditEntry,
+} from '../bus.js';
 import {
   assertNonEmptyText,
   assertNonNegativePgInt32,
@@ -57,6 +62,18 @@ export type StepVerificationVerdict = (typeof STEP_VERIFICATION_VERDICTS)[number
 const DEFAULT_LEASE_TTL_MS = 30_000;
 const PG_INT4_MIN = -2_147_483_648;
 const PG_INT4_MAX = 2_147_483_647;
+const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
+
+function assertSha256Hex(rawHash: string, field: string): string {
+  if (typeof rawHash !== 'string' || !SHA256_HEX_PATTERN.test(rawHash)) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      `${field} must be a 64-character lowercase SHA-256 hex digest`,
+      { field, value: rawHash },
+    );
+  }
+  return rawHash;
+}
 
 export interface CreateTaskStepInput {
   readonly stepId?: StepId;
@@ -77,6 +94,7 @@ export interface CreateTaskInput {
   readonly idempotencyKey: string;
   readonly taskId?: TaskId;
   readonly orgId?: OrgId | null;
+  readonly businessScope?: string | null;
   readonly title: string;
   readonly goal?: string;
   readonly acceptanceCriteria?: readonly unknown[];
@@ -106,6 +124,7 @@ export interface CreateTaskResult {
   readonly taskId: TaskId;
   readonly companyId: CompanyId;
   readonly orgId: OrgId | null;
+  readonly businessScope: string | null;
   readonly createdByPrincipalId: PrincipalId;
   readonly title: string;
   readonly goal: string;
@@ -155,6 +174,11 @@ export interface ClaimStepInput {
   readonly stepId: StepId;
   readonly idempotencyKey: string;
   readonly leaseTtlMs?: number;
+  readonly canaryRolloutId?: string | null;
+  readonly canaryWorkerEpoch?: number | null;
+  readonly executedReleaseHash?: string | null | undefined;
+  readonly executedArtifactRef?: string | null | undefined;
+  readonly canaryProposalId?: string | null | undefined;
 }
 
 export interface ClaimStepResult {
@@ -176,6 +200,11 @@ export interface ClaimStepResult {
   readonly capabilityRef: string | null;
   readonly stepInput: Record<string, unknown>;
   readonly latestCheckpoint: StepCheckpointView | null;
+  readonly canaryRolloutId: string | null;
+  readonly canaryWorkerEpoch: number | null;
+  readonly executedReleaseHash: string | null;
+  readonly executedArtifactRef: string | null;
+  readonly canaryProposalId: string | null;
 }
 
 export interface StepOutcomeBaseInput {
@@ -336,6 +365,7 @@ export interface TaskSummaryView {
   readonly taskId: TaskId;
   readonly companyId: CompanyId;
   readonly orgId: OrgId | null;
+  readonly businessScope: string | null;
   readonly createdByPrincipalId: PrincipalId;
   readonly title: string;
   readonly goal: string;
@@ -401,6 +431,7 @@ interface RawTaskSummaryRow {
   readonly id: string;
   readonly company_id: string;
   readonly org_id: string | null;
+  readonly business_scope: string | null;
   readonly created_by_principal_id: string;
   readonly title: string;
   readonly goal: string;
@@ -417,16 +448,89 @@ interface RawTaskSummaryRow {
 }
 
 const TASK_SUMMARY_COLUMNS = `
-  id, company_id, org_id, created_by_principal_id, title, goal,
+  id, company_id, org_id, business_scope, created_by_principal_id, title, goal,
   acceptance_criteria, status, envelope_id, priority, plan_version,
   metadata_json, version, created_at, updated_at, completed_at
 `;
+
+const ACTIVE_CANARY_EXECUTION_STATUSES = new Set([
+  'CANARY_ACTIVE',
+  'EXPANDING',
+  'PROMOTED',
+]);
+
+/**
+ * Effect-boundary canary worker epoch fence executed inside a PostgreSQL commit transaction.
+ * Locks `opc.canary_rollout_state` `FOR SHARE` and rejects stale or rolled-back/halted/quarantined
+ * canary workers with `OpcError('FENCING_EPOCH_STALE')`.
+ */
+export async function assertCanaryWorkerEpochActiveInTx(
+  client: PoolClient,
+  targetCompanyId: CompanyId,
+  rolloutId: string,
+  workerEpoch: number,
+): Promise<void> {
+  const validCompanyId = companyId(targetCompanyId);
+  const validRolloutId = assertUuidString(rolloutId, 'canaryRolloutId');
+  const validWorkerEpoch = assertPositiveSafeInt(workerEpoch, 'canaryWorkerEpoch');
+
+  const regRes = await client.query<{ readonly exists: string | null }>(
+    `SELECT to_regclass('opc.canary_rollout_state')::text AS exists`,
+  );
+  if (regRes.rows[0]?.exists === null || regRes.rows[0]?.exists === undefined) {
+    throw new OpcError(
+      'FENCING_EPOCH_STALE',
+      'Canary rollout state table is unavailable for canary worker fencing',
+      { rolloutId: validRolloutId, workerEpoch: validWorkerEpoch },
+    );
+  }
+
+  const res = await client.query<{
+    readonly status: string;
+    readonly fenced_worker_epoch: string | number;
+  }>(
+    `SELECT status, fenced_worker_epoch
+     FROM opc.canary_rollout_state
+     WHERE company_id = $1 AND id = $2
+     FOR SHARE`,
+    [validCompanyId, validRolloutId],
+  );
+  const row = res.rows[0];
+  if (row === undefined) {
+    throw new OpcError(
+      'FENCING_EPOCH_STALE',
+      `Canary rollout ${validRolloutId} not found for company`,
+      { rolloutId: validRolloutId, workerEpoch: validWorkerEpoch },
+    );
+  }
+
+  const currentFencedEpoch = parseSafeIntColumn(
+    row.fenced_worker_epoch,
+    'canary_rollout_state.fenced_worker_epoch',
+  );
+  if (
+    !ACTIVE_CANARY_EXECUTION_STATUSES.has(row.status) ||
+    validWorkerEpoch < currentFencedEpoch
+  ) {
+    throw new OpcError(
+      'FENCING_EPOCH_STALE',
+      `Canary worker epoch ${validWorkerEpoch} is fenced by rollout ${validRolloutId} (status=${row.status}, fenced_worker_epoch=${currentFencedEpoch})`,
+      {
+        rolloutId: validRolloutId,
+        workerEpoch: validWorkerEpoch,
+        rolloutStatus: row.status,
+        fencedWorkerEpoch: currentFencedEpoch,
+      },
+    );
+  }
+}
 
 function mapTaskSummaryRow(row: RawTaskSummaryRow): TaskSummaryView {
   return {
     taskId: taskId(row.id),
     companyId: companyId(row.company_id),
     orgId: row.org_id !== null ? orgId(row.org_id) : null,
+    businessScope: row.business_scope,
     createdByPrincipalId: principalId(row.created_by_principal_id),
     title: row.title,
     goal: row.goal,
@@ -776,6 +880,10 @@ export async function createTask(
   const requestedTaskId = input.taskId !== undefined ? taskId(input.taskId) : null;
   const requestedOrgId =
     input.orgId !== undefined && input.orgId !== null ? orgId(input.orgId) : input.orgId;
+  const businessScope =
+    input.businessScope !== undefined && input.businessScope !== null
+      ? assertNonEmptyText(input.businessScope, 'businessScope')
+      : null;
   const title = assertNonEmptyText(input.title, 'title');
   const goal = typeof input.goal === 'string' ? input.goal : '';
   if (input.goal !== undefined && typeof input.goal !== 'string') {
@@ -805,6 +913,7 @@ export async function createTask(
     payload: {
       taskId: requestedTaskId,
       orgId: requestedOrgId ?? null,
+      businessScope,
       title,
       goal,
       acceptanceCriteria,
@@ -910,13 +1019,14 @@ export async function createTask(
 
       await tx.client.query(
         `INSERT INTO opc.task (
-           company_id, id, org_id, created_by_principal_id, title, goal,
+           company_id, id, org_id, business_scope, created_by_principal_id, title, goal,
            acceptance_criteria, status, envelope_id, priority, plan_version, metadata_json, version
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, 'DRAFT', $8, $9, 1, $10::jsonb, 1)`,
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, 'DRAFT', $9, $10, 1, $11::jsonb, 1)`,
         [
           tx.companyId,
           targetTaskId,
           resolvedOrgId,
+          businessScope,
           tx.actor.principalId,
           title,
           goal,
@@ -988,6 +1098,7 @@ export async function createTask(
         taskId: targetTaskId,
         companyId: tx.companyId,
         orgId: resolvedOrgId,
+        businessScope,
         createdByPrincipalId: tx.actor.principalId,
         title,
         goal,
@@ -1013,6 +1124,7 @@ export async function createTask(
             correlationKey: targetTaskId,
             payload: {
               taskId: targetTaskId,
+              businessScope,
               title,
               status: 'DRAFT',
               stepCount: createdSteps.length,
@@ -1215,33 +1327,128 @@ export async function claimStep(
       ? assertPositiveSafeInt(input.leaseTtlMs, 'leaseTtlMs')
       : DEFAULT_LEASE_TTL_MS;
 
-  return await bus.execute<ClaimStepResult>({
-    command: 'ClaimStep',
-    companyId: input.companyId,
-    actorPrincipalId: input.actorPrincipalId,
-    idempotencyKey: input.idempotencyKey,
-    payload: {
-      stepId: validStepId,
-      leaseTtlMs,
-    },
-    resolveAuthContext: async (tx) => {
-      const stepRow = (
-        await tx.client.query<{ readonly company_id: string }>(
-          'SELECT company_id FROM opc.step WHERE id = $1',
-          [validStepId],
-        )
-      ).rows[0];
-      if (stepRow === undefined) {
-        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Step not found or access denied');
-      }
-      return {
-        resource: {
-          companyId: companyId(stepRow.company_id),
-        },
-      };
-    },
-    handler: async (tx) => {
-      const lookupRes = await tx.client.query<{ readonly task_id: string }>(
+  const hasCanaryRolloutId =
+    input.canaryRolloutId !== undefined && input.canaryRolloutId !== null;
+  const hasCanaryWorkerEpoch =
+    input.canaryWorkerEpoch !== undefined && input.canaryWorkerEpoch !== null;
+  if (hasCanaryRolloutId !== hasCanaryWorkerEpoch) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      'canaryRolloutId and canaryWorkerEpoch must either both be provided or both be omitted/null',
+    );
+  }
+  const canaryRolloutId = hasCanaryRolloutId
+    ? assertUuidString(input.canaryRolloutId!, 'canaryRolloutId')
+    : null;
+  const canaryWorkerEpoch = hasCanaryWorkerEpoch
+    ? assertPositiveSafeInt(input.canaryWorkerEpoch!, 'canaryWorkerEpoch')
+    : null;
+  const executedReleaseHash =
+    input.executedReleaseHash !== undefined && input.executedReleaseHash !== null
+      ? assertSha256Hex(input.executedReleaseHash, 'executedReleaseHash')
+      : null;
+  const executedArtifactRef =
+    input.executedArtifactRef !== undefined && input.executedArtifactRef !== null
+      ? assertNonEmptyText(input.executedArtifactRef, 'executedArtifactRef')
+      : null;
+  const canaryProposalId =
+    input.canaryProposalId !== undefined && input.canaryProposalId !== null
+      ? assertUuidString(input.canaryProposalId, 'canaryProposalId')
+      : null;
+
+  let deniedAuditEntry: DeniedAuditEntry | null = null;
+  try {
+    const execResult = await bus.execute<ClaimStepResult>({
+      command: 'ClaimStep',
+      companyId: input.companyId,
+      actorPrincipalId: input.actorPrincipalId,
+      idempotencyKey: input.idempotencyKey,
+      payload: {
+        stepId: validStepId,
+        leaseTtlMs,
+        ...(canaryRolloutId !== null ? { canaryRolloutId, canaryWorkerEpoch } : {}),
+        ...(executedReleaseHash !== null ? { executedReleaseHash } : {}),
+        ...(executedArtifactRef !== null ? { executedArtifactRef } : {}),
+        ...(canaryProposalId !== null ? { canaryProposalId } : {}),
+      },
+      resolveAuthContext: async (tx) => {
+        const stepRow = (
+          await tx.client.query<{ readonly company_id: string }>(
+            'SELECT company_id FROM opc.step WHERE id = $1',
+            [validStepId],
+          )
+        ).rows[0];
+        if (stepRow === undefined) {
+          throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Step not found or access denied');
+        }
+        const nestedCompanyIds: CompanyId[] = [];
+        if (canaryRolloutId !== null) {
+          const regRes = await tx.client.query<{ readonly exists: string | null }>(
+            `SELECT to_regclass('opc.canary_rollout_state')::text AS exists`,
+          );
+          if (regRes.rows[0]?.exists !== null && regRes.rows[0]?.exists !== undefined) {
+            const rolloutRow = (
+              await tx.client.query<{ readonly company_id: string }>(
+                'SELECT company_id FROM opc.canary_rollout_state WHERE id = $1',
+                [canaryRolloutId],
+              )
+            ).rows[0];
+            if (rolloutRow !== undefined) {
+              nestedCompanyIds.push(companyId(rolloutRow.company_id));
+            }
+          }
+        }
+        if (canaryProposalId !== null) {
+          const propRegRes = await tx.client.query<{ readonly exists: string | null }>(
+            `SELECT to_regclass('opc.system_change_proposal')::text AS exists`,
+          );
+          if (propRegRes.rows[0]?.exists !== null && propRegRes.rows[0]?.exists !== undefined) {
+            const proposalRow = (
+              await tx.client.query<{ readonly company_id: string }>(
+                'SELECT company_id FROM opc.system_change_proposal WHERE id = $1',
+                [canaryProposalId],
+              )
+            ).rows[0];
+            if (proposalRow !== undefined) {
+              nestedCompanyIds.push(companyId(proposalRow.company_id));
+            }
+          }
+        }
+        return {
+          resource: {
+            companyId: companyId(stepRow.company_id),
+            ...(nestedCompanyIds.length > 0 ? { nestedCompanyIds } : {}),
+          },
+        };
+      },
+      handler: async (tx) => {
+        const principalBlockRes = await tx.client.query<{ readonly claims_blocked: boolean }>(
+          `SELECT claims_blocked
+           FROM opc.principal
+           WHERE company_id = $1 AND id = $2`,
+          [tx.companyId, tx.actor.principalId],
+        );
+        if (principalBlockRes.rows[0]?.claims_blocked === true) {
+          const reason = 'Principal is drained and blocked from claiming new steps';
+          deniedAuditEntry = {
+            companyId: tx.companyId,
+            principalId: tx.actor.principalId,
+            operation: 'ClaimStep',
+            targetType: 'step',
+            targetId: validStepId,
+            reason,
+            metadata: {
+              principalId: tx.actor.principalId,
+              stepId: validStepId,
+              claimsBlocked: true,
+            },
+          };
+          throw new OpcError('FORBIDDEN', reason, {
+            principalId: tx.actor.principalId,
+          });
+        }
+
+        const lookupRes = await tx.client.query<{ readonly task_id: string }>(
         'SELECT task_id FROM opc.step WHERE company_id = $1 AND id = $2',
         [tx.companyId, validStepId],
       );
@@ -1477,14 +1684,35 @@ export async function claimStep(
 
       let targetRunId: RunId | null = null;
       let nextAttemptNo = 0;
+      let effectiveCanaryRolloutId: string | null = canaryRolloutId;
+      let effectiveCanaryWorkerEpoch: number | null = canaryWorkerEpoch;
+      let effectiveExecutedReleaseHash: string | null = executedReleaseHash;
+      let effectiveExecutedArtifactRef: string | null = executedArtifactRef;
+      let effectiveCanaryProposalId: string | null = canaryProposalId;
+
+      if (canaryRolloutId !== null && canaryWorkerEpoch !== null) {
+        await assertCanaryWorkerEpochActiveInTx(
+          tx.client,
+          tx.companyId,
+          canaryRolloutId,
+          canaryWorkerEpoch,
+        );
+      }
 
       if (effectiveStepStatus === 'READY_TO_RESUME') {
         const checkpointedRunRes = await tx.client.query<{
           readonly id: string;
           readonly status: RunStatus;
           readonly attempt_no: number;
+          readonly canary_rollout_id: string | null;
+          readonly canary_worker_epoch: string | number | null;
+          readonly executed_release_hash: string | null;
+          readonly executed_artifact_ref: string | null;
+          readonly canary_proposal_id: string | null;
         }>(
-          `SELECT id, status, attempt_no
+          `SELECT
+             id, status, attempt_no, canary_rollout_id, canary_worker_epoch,
+             executed_release_hash, executed_artifact_ref, canary_proposal_id
            FROM opc.run
            WHERE company_id = $1 AND step_id = $2 AND status = 'CHECKPOINTED'
            ORDER BY updated_at DESC, attempt_no DESC, id DESC
@@ -1494,6 +1722,81 @@ export async function claimStep(
         );
         const checkpointedRun = checkpointedRunRes.rows[0];
         if (checkpointedRun !== undefined) {
+          if (checkpointedRun.canary_rollout_id !== null) {
+            if (checkpointedRun.canary_worker_epoch === null) {
+              throw new OpcError(
+                'FENCING_EPOCH_STALE',
+                'Checkpointed canary run is missing canary_worker_epoch fencing metadata',
+                { runId: checkpointedRun.id, rolloutId: checkpointedRun.canary_rollout_id },
+              );
+            }
+            const checkpointedEpoch = parseSafeIntColumn(
+              checkpointedRun.canary_worker_epoch,
+              'run.canary_worker_epoch',
+            );
+            await assertCanaryWorkerEpochActiveInTx(
+              tx.client,
+              tx.companyId,
+              checkpointedRun.canary_rollout_id,
+              checkpointedEpoch,
+            );
+            if (effectiveCanaryRolloutId === null) {
+              effectiveCanaryRolloutId = checkpointedRun.canary_rollout_id;
+              effectiveCanaryWorkerEpoch = checkpointedEpoch;
+            }
+          }
+          if (
+            executedReleaseHash !== null &&
+            checkpointedRun.executed_release_hash !== null &&
+            executedReleaseHash !== checkpointedRun.executed_release_hash
+          ) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              'ClaimStep executedReleaseHash conflicts with checkpointed run executed_release_hash',
+              {
+                runId: checkpointedRun.id,
+                executedReleaseHash,
+                existingExecutedReleaseHash: checkpointedRun.executed_release_hash,
+              },
+            );
+          }
+          if (
+            executedArtifactRef !== null &&
+            checkpointedRun.executed_artifact_ref !== null &&
+            executedArtifactRef !== checkpointedRun.executed_artifact_ref
+          ) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              'ClaimStep executedArtifactRef conflicts with checkpointed run executed_artifact_ref',
+              {
+                runId: checkpointedRun.id,
+                executedArtifactRef,
+                existingExecutedArtifactRef: checkpointedRun.executed_artifact_ref,
+              },
+            );
+          }
+          if (
+            canaryProposalId !== null &&
+            checkpointedRun.canary_proposal_id !== null &&
+            canaryProposalId.toLowerCase() !== checkpointedRun.canary_proposal_id.toLowerCase()
+          ) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              'ClaimStep canaryProposalId conflicts with checkpointed run canary_proposal_id',
+              {
+                runId: checkpointedRun.id,
+                canaryProposalId,
+                existingCanaryProposalId: checkpointedRun.canary_proposal_id,
+              },
+            );
+          }
+          effectiveExecutedReleaseHash =
+            executedReleaseHash ?? checkpointedRun.executed_release_hash ?? null;
+          effectiveExecutedArtifactRef =
+            executedArtifactRef ?? checkpointedRun.executed_artifact_ref ?? null;
+          effectiveCanaryProposalId =
+            canaryProposalId ?? checkpointedRun.canary_proposal_id ?? null;
+
           assertRunTransition(checkpointedRun.status, 'RUNNING');
           targetRunId = runId(checkpointedRun.id);
           nextAttemptNo = checkpointedRun.attempt_no;
@@ -1501,10 +1804,24 @@ export async function claimStep(
             `UPDATE opc.run
              SET status = 'RUNNING',
                  worker_principal_id = $3,
+                 canary_rollout_id = $4,
+                 canary_worker_epoch = $5,
+                 executed_release_hash = $6,
+                 executed_artifact_ref = $7,
+                 canary_proposal_id = $8,
                  version = version + 1,
                  updated_at = clock_timestamp()
              WHERE company_id = $1 AND id = $2`,
-            [tx.companyId, targetRunId, tx.actor.principalId],
+            [
+              tx.companyId,
+              targetRunId,
+              tx.actor.principalId,
+              effectiveCanaryRolloutId,
+              effectiveCanaryWorkerEpoch,
+              effectiveExecutedReleaseHash,
+              effectiveExecutedArtifactRef,
+              effectiveCanaryProposalId,
+            ],
           );
         }
       }
@@ -1526,8 +1843,9 @@ export async function claimStep(
         await tx.client.query(
           `INSERT INTO opc.run (
              company_id, id, task_id, step_id, worker_principal_id,
-             status, attempt_no, started_at, version
-           ) VALUES ($1, $2, $3, $4, $5, 'RUNNING', $6, clock_timestamp(), 1)`,
+             status, attempt_no, started_at, canary_rollout_id, canary_worker_epoch,
+             executed_release_hash, executed_artifact_ref, canary_proposal_id, version
+           ) VALUES ($1, $2, $3, $4, $5, 'RUNNING', $6, clock_timestamp(), $7, $8, $9, $10, $11, 1)`,
           [
             tx.companyId,
             targetRunId,
@@ -1535,6 +1853,11 @@ export async function claimStep(
             validStepId,
             tx.actor.principalId,
             nextAttemptNo,
+            effectiveCanaryRolloutId,
+            effectiveCanaryWorkerEpoch,
+            effectiveExecutedReleaseHash,
+            effectiveExecutedArtifactRef,
+            effectiveCanaryProposalId,
           ],
         );
       }
@@ -1609,6 +1932,11 @@ export async function claimStep(
           recoveryEpoch: tx.guard.recoveryEpoch,
           attemptNo: nextAttemptNo,
           expiresAt,
+          canaryRolloutId: effectiveCanaryRolloutId,
+          canaryWorkerEpoch: effectiveCanaryWorkerEpoch,
+          executedReleaseHash: effectiveExecutedReleaseHash,
+          executedArtifactRef: effectiveExecutedArtifactRef,
+          canaryProposalId: effectiveCanaryProposalId,
         },
       });
 
@@ -1632,14 +1960,34 @@ export async function claimStep(
           capabilityRef: stepRow.capability_ref,
           stepInput: stepRow.input_json,
           latestCheckpoint,
+          canaryRolloutId: effectiveCanaryRolloutId,
+          canaryWorkerEpoch: effectiveCanaryWorkerEpoch,
+          executedReleaseHash: effectiveExecutedReleaseHash,
+          executedArtifactRef: effectiveExecutedArtifactRef,
+          canaryProposalId: effectiveCanaryProposalId,
         },
         targetType: 'step',
         targetId: validStepId,
         auditSummary: `Claimed step ${stepRow.step_key} (epoch=${newEpoch}, attempt=${nextAttemptNo})`,
         events,
       };
-    },
-  });
+      },
+    });
+    return {
+      ...execResult,
+      result: {
+        ...execResult.result,
+        executedReleaseHash: execResult.result.executedReleaseHash ?? null,
+        executedArtifactRef: execResult.result.executedArtifactRef ?? null,
+        canaryProposalId: execResult.result.canaryProposalId ?? null,
+      },
+    };
+  } catch (error) {
+    if (deniedAuditEntry !== null) {
+      await bus.recordDeniedAudit(deniedAuditEntry);
+    }
+    throw error;
+  }
 }
 
 /**
@@ -1852,8 +2200,15 @@ export async function submitStepOutcome(
         )
       ).rows[0];
       const runRow = (
-        await tx.client.query<{ readonly status: RunStatus }>(
-          `SELECT status FROM opc.run WHERE company_id = $1 AND id = $2 FOR UPDATE`,
+        await tx.client.query<{
+          readonly status: RunStatus;
+          readonly canary_rollout_id: string | null;
+          readonly canary_worker_epoch: string | number | null;
+        }>(
+          `SELECT status, canary_rollout_id, canary_worker_epoch
+           FROM opc.run
+           WHERE company_id = $1 AND id = $2
+           FOR UPDATE`,
           [tx.companyId, validRunId],
         )
       ).rows[0];
@@ -1910,6 +2265,22 @@ export async function submitStepOutcome(
         leaseRecoveryEpoch !== tx.guard.recoveryEpoch
       ) {
         throw new OpcError('FENCING_EPOCH_STALE', 'Lease or fencing epoch is stale');
+      }
+
+      if (runRow.canary_rollout_id !== null) {
+        if (runRow.canary_worker_epoch === null) {
+          throw new OpcError(
+            'FENCING_EPOCH_STALE',
+            'Canary run is missing canary_worker_epoch fencing metadata',
+            { runId: validRunId, rolloutId: runRow.canary_rollout_id },
+          );
+        }
+        await assertCanaryWorkerEpochActiveInTx(
+          tx.client,
+          tx.companyId,
+          runRow.canary_rollout_id,
+          parseSafeIntColumn(runRow.canary_worker_epoch, 'run.canary_worker_epoch'),
+        );
       }
 
       if (stepRow.status !== 'RUNNING' || runRow.status !== 'RUNNING') {

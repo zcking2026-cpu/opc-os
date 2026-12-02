@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import { runCli } from '../../apps/cli/src/cli.js';
 import { createOpcServer } from '../../apps/server/src/app.js';
+import { computeEmptyCapabilityBaselineHash } from '../../packages/evolution/src/index.js';
 import {
   DeterministicEmbeddingProvider,
   DockerSandboxRunner,
@@ -16,6 +17,10 @@ import {
   MockModelProvider,
   NEWS_DEDUPER_BUILDER_SCRIPT,
   SandboxedCodingRuntimeAdapter,
+  type ModelCapabilities,
+  type ModelGatewayPort,
+  type ModelInvokeRequest,
+  type ModelStreamEvent,
 } from '../../packages/gateway/src/index.js';
 import {
   CommandBus,
@@ -1306,7 +1311,7 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
         expect(frictionRes.json.candidates[0]?.patternKey).toBe('news.dedupe.holdout');
         expect(frictionRes.json.candidates[0]?.occurrences).toBe(3);
 
-        const baselineHash = sha256Hex('p3-s2-baseline-v1');
+        const baselineHash = computeEmptyCapabilityBaselineHash('tools.news_deduper');
 
         // 2. Negative Evolution Firewall Attacks (G18, FT-13)
         // Attack A: self-claims ['tools/news'] while diffText touches packages/kernel/src/bus.ts
@@ -1640,7 +1645,308 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
           companyId: seeded.companyId,
         });
         const mcpGateway = new ManagedMcpGateway();
+        const armAMcpGateway = new ManagedMcpGateway();
+        const armBMcpGateway = new ManagedMcpGateway();
         const frozenMcpGateway = new ManagedMcpGateway();
+
+        // Runtime context initialized once Scenario 3 server/principals are bootstrapped below.
+        let s3HarnessCtx: {
+          readonly baseUrl: string;
+          readonly engOrgId: string;
+          readonly founderToken: string;
+          readonly devToken: string;
+          readonly workerPrincipalId: PrincipalId;
+          readonly reconcilerPrincipalId: PrincipalId;
+        } | null = null;
+
+        const armExecutionTelemetry = {
+          armAHarnessRuns: 0,
+          armBRagQueries: 0,
+          armBHarnessRuns: 0,
+          armCMcpToolCalls: 0,
+          frozenCHarnessRuns: 0,
+          regressedMcpCalls: 0,
+          regressedRealTimeouts: 0,
+        };
+
+        /**
+         * Input-driven deterministic offline ModelGatewayPort for Scenario 3:
+         * computes deduplication strictly from the sample items received inside `req.messages`
+         * (zero access to `HOLDOUT_NEWS_BATCH_V1.expectedCanonicalOutput`). When `usePriorGatedRule`
+         * is true (ARM_B), near-duplicate wire-prefix/percent normalization activates ONLY if the
+         * retrieved Execution RAG prior actually arrived in `req.messages`.
+         */
+        const createInputDrivenDedupeModelProvider = (cfg: {
+          readonly armCode: string;
+          readonly sampleKey: string;
+          readonly costMicroUsd: bigint;
+          readonly chunkDelayMs: number;
+          readonly usePriorGatedRule?: boolean;
+        }): ModelGatewayPort & { readonly getCalls: () => readonly ModelInvokeRequest[] } => {
+          const recordedCalls: ModelInvokeRequest[] = [];
+          const capabilities: ModelCapabilities = {
+            providerId: 'mock-provider',
+            modelId: 'mock-llm-v1',
+            supportsStreaming: true,
+            supportsToolCalls: true,
+            supportsJsonMode: true,
+            maxContextTokens: 128_000,
+            maxOutputTokens: 16_384,
+          };
+
+          const normalizeTitle = (title: string, applyNearDuplicateRule: boolean): string => {
+            const lower = title.trim().toLowerCase();
+            if (!applyNearDuplicateRule) {
+              return lower.replace(/\s+/g, ' ');
+            }
+            return lower
+              .replace(/^(\[wire\]|update:)\s*/i, '')
+              .replace(/%/g, ' percent')
+              .replace(/[^a-z0-9]+/g, ' ')
+              .replace(/\s+/g, ' ')
+              .trim();
+          };
+
+          return {
+            describe: () => capabilities,
+            getCalls: () => [...recordedCalls],
+            async *invokeStream(
+              req: ModelInvokeRequest,
+              signal?: AbortSignal,
+            ): AsyncIterable<ModelStreamEvent> {
+              if (signal?.aborted) {
+                throw new Error('Model invocation aborted');
+              }
+              recordedCalls.push(req);
+
+              const combinedContent = req.messages.map((m) => m.content).join('\n');
+              const marker = 'SAMPLE_INPUT_JSON:';
+              const markerIdx = combinedContent.indexOf(marker);
+              if (markerIdx < 0) {
+                throw new Error('Model prompt did not include SAMPLE_INPUT_JSON payload');
+              }
+              const lineEndIdx = combinedContent.indexOf('\n', markerIdx);
+              const jsonSlice =
+                lineEndIdx >= 0
+                  ? combinedContent.slice(markerIdx + marker.length, lineEndIdx)
+                  : combinedContent.slice(markerIdx + marker.length);
+              const parsedSample = JSON.parse(jsonSlice) as {
+                readonly datasetId: string;
+                readonly items: ReadonlyArray<{
+                  readonly id: string;
+                  readonly source: string;
+                  readonly publishedAt: string;
+                  readonly title: string;
+                  readonly url: string;
+                  readonly summary: string;
+                  readonly tags: readonly string[];
+                }>;
+              };
+
+              const hasRagPriorInPrompt = combinedContent.includes('Normalize wire prefixes');
+              const applyNearDuplicateRule = cfg.usePriorGatedRule ? hasRagPriorInPrompt : true;
+
+              const seenKeys = new Map<string, string>();
+              const canonicalIds: string[] = [];
+              const removedItemIds: string[] = [];
+              const dedupedItems: Array<{
+                readonly canonicalId: string;
+                readonly title: string;
+                readonly summary: string;
+                readonly source: string;
+                readonly publishedAt: string;
+                readonly tags: readonly string[];
+              }> = [];
+
+              for (const item of parsedSample.items) {
+                const key = normalizeTitle(item.title, applyNearDuplicateRule);
+                if (seenKeys.has(key)) {
+                  removedItemIds.push(item.id);
+                  continue;
+                }
+                seenKeys.set(key, item.id);
+                canonicalIds.push(item.id);
+                dedupedItems.push({
+                  canonicalId: item.id,
+                  title: item.title,
+                  summary: item.summary,
+                  source: item.source,
+                  publishedAt: item.publishedAt,
+                  tags: [...item.tags],
+                });
+              }
+
+              const computedOutputText = canonicalizeJson({
+                datasetId: parsedSample.datasetId,
+                inputCount: parsedSample.items.length,
+                dedupedCount: dedupedItems.length,
+                canonicalIds,
+                removedItemIds,
+                dedupedItems,
+              });
+
+              const delta = JSON.stringify({
+                type: 'complete',
+                outputText: computedOutputText,
+                summary: `Completed ${cfg.armCode} ${cfg.sampleKey} from ${parsedSample.items.length} received items`,
+              });
+
+              if (cfg.chunkDelayMs > 0) {
+                await new Promise<void>((resolveDelay, rejectDelay) => {
+                  const timer = setTimeout(resolveDelay, cfg.chunkDelayMs);
+                  signal?.addEventListener(
+                    'abort',
+                    () => {
+                      clearTimeout(timer);
+                      rejectDelay(new Error('Model invocation aborted'));
+                    },
+                    { once: true },
+                  );
+                });
+              }
+
+              yield { type: 'chunk', delta, index: 0 };
+              yield {
+                type: 'done',
+                fullText: delta,
+                finishReason: 'stop',
+                usage: {
+                  inputTokens: Math.max(16, Math.ceil(combinedContent.length / 4)),
+                  outputTokens: Math.max(8, Math.ceil(delta.length / 4)),
+                  costMicroUsd: nonNegativeMicroUsd(cfg.costMicroUsd),
+                },
+              };
+            },
+          };
+        };
+
+        const executeRealHarnessForArm = async (params: {
+          readonly armCode: string;
+          readonly sampleKey: string;
+          readonly sampleInput: Record<string, unknown>;
+          readonly modelCostMicroUsd: bigint;
+          readonly chunkDelayMs: number;
+          readonly armMcpGateway: ManagedMcpGateway;
+          readonly scratch?: string;
+          readonly usePriorGatedRule?: boolean;
+        }): Promise<{ readonly modelCostMicroUsd: ReturnType<typeof microUsd>; readonly outputBytes: string }> => {
+          if (s3HarnessCtx === null) {
+            throw new Error('Scenario 3 harness context not initialized');
+          }
+          const runtimeKernel = createKernelRuntimePort({
+            bus,
+            defaultReconcilerPrincipalId: s3HarnessCtx.reconcilerPrincipalId,
+          });
+          const taskCreateRes = await httpJson<{
+            taskId: string;
+            steps: Array<{ stepId: string }>;
+          }>(`${s3HarnessCtx.baseUrl}/api/tasks`, {
+            method: 'POST',
+            token: s3HarnessCtx.founderToken,
+            body: {
+              orgId: s3HarnessCtx.engOrgId,
+              title: `${params.armCode} ${params.sampleKey}`,
+              goal: 'Deduplicate received news sample items cleanly',
+              idempotencyKey: `p3-s3-task-${params.armCode}-${params.sampleKey}-${randomUUID().slice(0, 8)}`,
+              steps: [
+                {
+                  stepKey: 'dedupe',
+                  title: `Run ${params.armCode} on ${params.sampleKey}`,
+                  executionTier: 'T2',
+                  input: params.sampleInput,
+                },
+              ],
+            },
+          });
+          expect(taskCreateRes.status).toBe(201);
+          const createdTaskId = toTaskId(taskCreateRes.json.taskId);
+          const createdStepId = toStepId(taskCreateRes.json.steps[0]!.stepId);
+
+          const taskReadyRes = await httpJson(
+            `${s3HarnessCtx.baseUrl}/api/tasks/${createdTaskId}/transition`,
+            {
+              method: 'POST',
+              token: s3HarnessCtx.founderToken,
+              body: {
+                targetStatus: 'READY',
+                expectedVersion: 1,
+                idempotencyKey: `p3-s3-ready-${params.armCode}-${params.sampleKey}-${randomUUID().slice(0, 8)}`,
+              },
+            },
+          );
+          expect(taskReadyRes.status).toBe(200);
+
+          const modelProvider = createInputDrivenDedupeModelProvider({
+            armCode: params.armCode,
+            sampleKey: params.sampleKey,
+            costMicroUsd: params.modelCostMicroUsd,
+            chunkDelayMs: params.chunkDelayMs,
+            ...(params.usePriorGatedRule !== undefined
+              ? { usePriorGatedRule: params.usePriorGatedRule }
+              : {}),
+          });
+
+          const profileCandidates: readonly ExecutionProfileCandidate[] = [
+            {
+              profileId: `profile-${params.armCode}`,
+              supportedTiers: ['T1', 'T2', 'T3'],
+              modelId: 'mock-llm-v1',
+              providerId: 'mock-provider',
+              dataRegions: ['us-east-1'],
+              capabilities: ['streaming', 'json_mode'],
+              maxSensitivity: 'confidential',
+              qualityScore: 90,
+              expectedLatencyMs: Math.max(500, params.chunkDelayMs),
+              expectedModelCostMicroUsd: nonNegativeMicroUsd(params.modelCostMicroUsd),
+            },
+          ];
+
+          const harness = new AgentHarness({
+            kernel: runtimeKernel,
+            modelGateway: modelProvider,
+            mcpGateway: params.armMcpGateway,
+            artifactStore,
+          });
+
+          const execRes = await harness.executeStep({
+            companyId: seeded.companyId,
+            actorPrincipalId: s3HarnessCtx.workerPrincipalId,
+            reconcilerPrincipalId: s3HarnessCtx.reconcilerPrincipalId,
+            stepId: createdStepId,
+            constitutionPolicy: 'Execute isolated experiment arm cleanly.',
+            goalAcceptance: 'Deduplicate received input items deterministically.',
+            taskContract: `Deduplicate received items.\nSAMPLE_INPUT_JSON:${JSON.stringify(params.sampleInput)}`,
+            ...(params.scratch !== undefined ? { scratch: params.scratch } : {}),
+            profileCandidates,
+            allowedDataRegions: ['us-east-1'],
+            requiredCapabilities: ['streaming', 'json_mode'],
+            dataSensitivity: 'internal',
+            minQualityScore: 85,
+            remainingBudgetMicroUsd: microUsd(500_000n),
+          });
+
+          expect(execRes.status).toBe('SUBMITTED_FOR_VERIFICATION');
+          if (execRes.status !== 'SUBMITTED_FOR_VERIFICATION') {
+            throw new Error(`Expected SUBMITTED_FOR_VERIFICATION, got ${execRes.status}`);
+          }
+          expect(execRes.modelCalls).toBe(1);
+          expect(execRes.totalModelCostMicroUsd).toBe(params.modelCostMicroUsd);
+
+          const calls = modelProvider.getCalls();
+          expect(calls).toHaveLength(1);
+          if (params.scratch !== undefined) {
+            expect(calls[0]!.messages.some((m) => m.content.includes(params.scratch!))).toBe(true);
+          }
+
+          const verifiedBytes = await artifactStore.readVerified(
+            execRes.storageRef,
+            execRes.contentHash,
+          );
+          return {
+            modelCostMicroUsd: microUsd(execRes.totalModelCostMicroUsd),
+            outputBytes: Buffer.from(verifiedBytes).toString('utf8'),
+          };
+        };
 
         const app = createOpcServer({
           pool,
@@ -1650,6 +1956,142 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
           sandboxRunner,
           codingRuntime,
           artifactStore,
+          experimentArmRunner: {
+            executeArm: async (req) => {
+              if (req.armCode === 'ARM_A') {
+                expect(armAMcpGateway.hasTool('tools.arm_c_deduper')).toBe(false);
+                const runOut = await executeRealHarnessForArm({
+                  armCode: 'ARM_A',
+                  sampleKey: req.sampleKey,
+                  sampleInput: req.sampleInput,
+                  modelCostMicroUsd: microUsd(150_000n),
+                  chunkDelayMs: 3_500,
+                  armMcpGateway: armAMcpGateway,
+                });
+                armExecutionTelemetry.armAHarnessRuns += 1;
+                return {
+                  outputBytes: runOut.outputBytes,
+                  directInferenceMicroUsd: runOut.modelCostMicroUsd,
+                  verificationMicroUsd: microUsd(5_000n),
+                };
+              }
+              if (req.armCode === 'ARM_B') {
+                if (s3HarnessCtx === null) {
+                  throw new Error('Scenario 3 harness context not initialized');
+                }
+                expect(armBMcpGateway.hasTool('tools.arm_c_deduper')).toBe(false);
+                const armBRagQuery = await httpJson<{
+                  hits: Array<{ summaryText: string; advisoryOnly: boolean }>;
+                }>(`${s3HarnessCtx.baseUrl}/api/execution-rag/query`, {
+                  method: 'POST',
+                  token: s3HarnessCtx.devToken,
+                  body: {
+                    queryText: 'Normalize wire prefixes news headlines JCS',
+                    scopeRef: 'company:shared',
+                    purpose: 'arm_b_news_prior',
+                    limit: 5,
+                  },
+                });
+                expect(armBRagQuery.status).toBe(200);
+                expect(armBRagQuery.json.hits).toHaveLength(1);
+                expect(armBRagQuery.json.hits[0]!.advisoryOnly).toBe(true);
+                armExecutionTelemetry.armBRagQueries += 1;
+                const armBPriorScratch = `Execution RAG prior: ${armBRagQuery.json.hits[0]!.summaryText}`;
+                const runOut = await executeRealHarnessForArm({
+                  armCode: 'ARM_B',
+                  sampleKey: req.sampleKey,
+                  sampleInput: req.sampleInput,
+                  modelCostMicroUsd: microUsd(65_000n),
+                  chunkDelayMs: 1_800,
+                  armMcpGateway: armBMcpGateway,
+                  scratch: armBPriorScratch,
+                  usePriorGatedRule: true,
+                });
+                armExecutionTelemetry.armBHarnessRuns += 1;
+                return {
+                  outputBytes: runOut.outputBytes,
+                  directInferenceMicroUsd: runOut.modelCostMicroUsd,
+                  embeddingMicroUsd: microUsd(2_000n),
+                  verificationMicroUsd: microUsd(5_000n),
+                };
+              }
+              if (req.armCode === 'ARM_C') {
+                const toolRes = await mcpGateway.callTool({
+                  callId: `exp-armc-${req.assignmentId.slice(0, 8)}-${randomUUID().slice(0, 6)}`,
+                  toolName: 'tools.arm_c_deduper',
+                  arguments: req.sampleInput,
+                });
+                armExecutionTelemetry.armCMcpToolCalls += 1;
+                return {
+                  outputBytes: canonicalizeJson(toolRes.output),
+                  exitCode: toolRes.isError ? 1 : 0,
+                  directInferenceMicroUsd: toolRes.costMicroUsd ?? microUsd(0n),
+                  toolSandboxMicroUsd: microUsd(2_500n),
+                  verificationMicroUsd: microUsd(2_000n),
+                };
+              }
+              if (req.armCode === 'FROZEN_C') {
+                expect(frozenMcpGateway.hasTool('tools.arm_c_deduper')).toBe(false);
+                const runOut = await executeRealHarnessForArm({
+                  armCode: 'FROZEN_C',
+                  sampleKey: req.sampleKey,
+                  sampleInput: req.sampleInput,
+                  modelCostMicroUsd: microUsd(150_000n),
+                  chunkDelayMs: 3_500,
+                  armMcpGateway: frozenMcpGateway,
+                });
+                armExecutionTelemetry.frozenCHarnessRuns += 1;
+                return {
+                  outputBytes: runOut.outputBytes,
+                  directInferenceMicroUsd: runOut.modelCostMicroUsd,
+                  verificationMicroUsd: microUsd(5_000n),
+                };
+              }
+              // ARM_C_REGRESSED: sample 1 runs real MCP tool; sample 2 hits real Docker sandbox timeout -> UNKNOWN
+              if (req.sampleKey === 'holdout-v1-run-2') {
+                const timeoutRes = await sandboxRunner.run({
+                  runId: `exp_reg_to_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+                  command: ['python3', '-c', 'import time; time.sleep(5)'],
+                  networkMode: 'none',
+                  timeoutMs: 250,
+                  inputFiles: {},
+                  outputFilePaths: [],
+                });
+                expect(timeoutRes.timedOut).toBe(true);
+                armExecutionTelemetry.regressedRealTimeouts += 1;
+                return {
+                  outputBytes: `timeout:${req.assignmentId}`,
+                  timedOut: timeoutRes.timedOut,
+                  exitCode: timeoutRes.exitCode ?? 124,
+                  toolSandboxMicroUsd: microUsd(500n),
+                  verificationMicroUsd: microUsd(500n),
+                };
+              }
+              const toolRes = await mcpGateway.callTool({
+                callId: `exp-reg-${req.assignmentId.slice(0, 8)}-${randomUUID().slice(0, 6)}`,
+                toolName: 'tools.arm_c_deduper',
+                arguments: req.sampleInput,
+              });
+              armExecutionTelemetry.regressedMcpCalls += 1;
+              return {
+                outputBytes: canonicalizeJson(toolRes.output),
+                exitCode: toolRes.isError ? 1 : 0,
+                toolSandboxMicroUsd: microUsd(500n),
+                verificationMicroUsd: microUsd(500n),
+              };
+            },
+          },
+          experimentOutputEvaluator: {
+            evaluateOutput: ({ outputSha256, timedOut, exitCode }) => {
+              if (timedOut) {
+                return 'UNKNOWN';
+              }
+              if (exitCode !== 0) {
+                return 'FAIL';
+              }
+              return outputSha256 === EXPECTED_HOLDOUT_SHA256 ? 'PASS' : 'FAIL';
+            },
+          },
         });
         try {
           const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
@@ -1709,6 +2151,15 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
         const founderToken = seeded.founderToken;
         const devToken = devProducer.result.apiToken!;
         const qaToken = qaHuman.result.apiToken!;
+
+        s3HarnessCtx = {
+          baseUrl,
+          engOrgId,
+          founderToken,
+          devToken,
+          workerPrincipalId: workerAgent.result.principalId,
+          reconcilerPrincipalId: ticketReconciler.result.principalId,
+        };
 
         // --------------------------------------------------------------------
         // Part A: Execution RAG Live Revocation Filter (AC-M14, FT-17)
@@ -1946,7 +2397,7 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
         expect(armBExpRec.status).toBe(201);
 
         // Promote tools.arm_c_deduper via full R&D pipeline -> live on mcpGateway (isolated from frozenMcpGateway)
-        const armCBaselineHash = sha256Hex('p3-s3-arm-c-baseline');
+        const armCBaselineHash = computeEmptyCapabilityBaselineHash('tools.arm_c_deduper');
         const armCPropRes = await httpJson<{ proposalId: string }>(
           `${baseUrl}/api/evolution/proposals`,
           {
@@ -2149,7 +2600,46 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
         const assignFor = (vId: string) =>
           assignRes.json.assignments.filter((a) => a.variantId === vId);
 
+        const execAssignmentOverHttp = async (
+          assignmentId: string,
+          body: Record<string, unknown>,
+        ): Promise<{
+          readonly executionId: string;
+          readonly outputSha256: string;
+          readonly evaluatedVerdict: 'PASS' | 'FAIL' | 'UNKNOWN';
+          readonly directInferenceMicroUsd: string;
+          readonly embeddingMicroUsd: string;
+          readonly toolSandboxMicroUsd: string;
+          readonly retryFailureMicroUsd: string;
+          readonly verificationMicroUsd: string;
+          readonly durationMs: number;
+        }> => {
+          const res = await httpJson<{
+            readonly executionId: string;
+            readonly outputSha256: string;
+            readonly evaluatedVerdict: 'PASS' | 'FAIL' | 'UNKNOWN';
+            readonly directInferenceMicroUsd: string;
+            readonly embeddingMicroUsd: string;
+            readonly toolSandboxMicroUsd: string;
+            readonly retryFailureMicroUsd: string;
+            readonly verificationMicroUsd: string;
+            readonly durationMs: number;
+          }>(`${baseUrl}/api/experiments/${expId}/assignments/${assignmentId}/execute`, {
+            method: 'POST',
+            token: devToken,
+            body,
+          });
+          expect(res.status).toBe(201);
+          return res.json;
+        };
+
         // Cross-namespace outcome write (ARM_C writing with ns:arm-a) -> 403 FORBIDDEN + durable DENY audit
+        const armCExec0 = await execAssignmentOverHttp(assignFor(armC.variantId)[0]!.assignmentId, {
+          idempotencyKey: 'p3-s3-exec-c-0',
+        });
+        expect(armCExec0.outputSha256).toBe(EXPECTED_HOLDOUT_SHA256);
+        expect(armCExec0.evaluatedVerdict).toBe('PASS');
+
         const deniesBeforeCrossNs = await countDeniedAudits(pool, seeded.companyId);
         const crossNsRes = await httpJson<{ error: { code: string } }>(
           `${baseUrl}/api/experiments/${expId}/outcomes`,
@@ -2159,6 +2649,7 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
             body: {
               variantId: armC.variantId,
               assignmentId: assignFor(armC.variantId)[0]!.assignmentId,
+              executionId: armCExec0.executionId,
               namespaceKey: 'ns:arm-a',
               verdict: 'PASS',
               idempotencyKey: 'p3-s3-cross-ns',
@@ -2169,226 +2660,69 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
         expect(crossNsRes.json.error.code).toBe('FORBIDDEN');
         expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBeforeCrossNs + 1);
 
-        // Helper executing a real T2 AgentHarness run against PG16 + MockModelProvider
-        const strippedItems = stripHoldoutLabels();
-        const canonicalPayloadText = canonicalizeJson(HOLDOUT_NEWS_BATCH_V1.expectedCanonicalOutput);
-        const runtimeKernel = createKernelRuntimePort({
-          bus,
-          defaultReconcilerPrincipalId: ticketReconciler.result.principalId,
-        });
-
-        const runAgentHarnessArm = async (params: {
-          readonly armCode: string;
-          readonly sampleKey: string;
-          readonly modelCostMicroUsd: bigint;
-          readonly armMcpGateway: ManagedMcpGateway;
-          readonly scratch?: string;
-        }): Promise<{ readonly modelCostMicroUsd: bigint; readonly outputSha256: string }> => {
-          const taskCreateRes = await httpJson<{
-            taskId: string;
-            steps: Array<{ stepId: string }>;
-          }>(`${baseUrl}/api/tasks`, {
-            method: 'POST',
-            token: founderToken,
-            body: {
-              orgId: engOrgId,
-              title: `${params.armCode} ${params.sampleKey}`,
-              goal: 'Deduplicate HOLDOUT_NEWS_BATCH_V1 cleanly',
-              idempotencyKey: `p3-s3-task-${params.armCode}-${params.sampleKey}`,
-              steps: [
-                {
-                  stepKey: 'dedupe',
-                  title: `Run ${params.armCode} on ${params.sampleKey}`,
-                  executionTier: 'T2',
-                  input: {
-                    datasetId: HOLDOUT_NEWS_BATCH_V1.datasetId,
-                    items: strippedItems,
-                  },
-                },
-              ],
-            },
-          });
-          expect(taskCreateRes.status).toBe(201);
-          const createdTaskId = toTaskId(taskCreateRes.json.taskId);
-          const createdStepId = toStepId(taskCreateRes.json.steps[0]!.stepId);
-
-          const taskReadyRes = await httpJson(`${baseUrl}/api/tasks/${createdTaskId}/transition`, {
-            method: 'POST',
-            token: founderToken,
-            body: {
-              targetStatus: 'READY',
-              expectedVersion: 1,
-              idempotencyKey: `p3-s3-ready-${params.armCode}-${params.sampleKey}`,
-            },
-          });
-          expect(taskReadyRes.status).toBe(200);
-
-          const modelProvider = new MockModelProvider({
-            modelId: 'mock-llm-v1',
-            costMicroUsd: nonNegativeMicroUsd(params.modelCostMicroUsd),
-            chunks: [
-              JSON.stringify({
-                type: 'complete',
-                outputText: canonicalPayloadText,
-                summary: `Completed ${params.armCode} ${params.sampleKey}`,
-              }),
-            ],
-          });
-
-          const profileCandidates: readonly ExecutionProfileCandidate[] = [
-            {
-              profileId: `profile-${params.armCode}`,
-              supportedTiers: ['T1', 'T2', 'T3'],
-              modelId: 'mock-llm-v1',
-              providerId: 'mock-provider',
-              dataRegions: ['us-east-1'],
-              capabilities: ['streaming', 'json_mode'],
-              maxSensitivity: 'confidential',
-              qualityScore: 90,
-              expectedLatencyMs: 500,
-              expectedModelCostMicroUsd: nonNegativeMicroUsd(params.modelCostMicroUsd),
-            },
-          ];
-
-          const harness = new AgentHarness({
-            kernel: runtimeKernel,
-            modelGateway: modelProvider,
-            mcpGateway: params.armMcpGateway,
-            artifactStore,
-          });
-
-          const execRes = await harness.executeStep({
-            companyId: seeded.companyId,
-            actorPrincipalId: workerAgent.result.principalId,
-            reconcilerPrincipalId: ticketReconciler.result.principalId,
-            stepId: createdStepId,
-            constitutionPolicy: 'Execute isolated experiment arm cleanly.',
-            goalAcceptance: 'Match canonical HOLDOUT_NEWS_BATCH_V1 SHA-256.',
-            taskContract: `Deduplicate ${HOLDOUT_NEWS_BATCH_V1.datasetId}.`,
-            ...(params.scratch !== undefined ? { scratch: params.scratch } : {}),
-            profileCandidates,
-            allowedDataRegions: ['us-east-1'],
-            requiredCapabilities: ['streaming', 'json_mode'],
-            dataSensitivity: 'internal',
-            minQualityScore: 85,
-            remainingBudgetMicroUsd: microUsd(500_000n),
-          });
-
-          expect(execRes.status).toBe('SUBMITTED_FOR_VERIFICATION');
-          if (execRes.status !== 'SUBMITTED_FOR_VERIFICATION') {
-            throw new Error(`Expected SUBMITTED_FOR_VERIFICATION, got ${execRes.status}`);
-          }
-          expect(execRes.modelCalls).toBe(1);
-          expect(execRes.totalModelCostMicroUsd).toBe(params.modelCostMicroUsd);
-
-          const calls = modelProvider.getCalls();
-          expect(calls).toHaveLength(1);
-          if (params.scratch !== undefined) {
-            expect(calls[0]!.messages.some((m) => m.content.includes(params.scratch!))).toBe(true);
-          }
-
-          const verifiedBytes = await artifactStore.readVerified(
-            execRes.storageRef,
-            execRes.contentHash,
-          );
-          const outputSha256 = sha256Hex(Buffer.from(verifiedBytes).toString('utf8'));
-          expect(outputSha256).toBe(EXPECTED_HOLDOUT_SHA256);
-
-          return {
-            modelCostMicroUsd: execRes.totalModelCostMicroUsd,
-            outputSha256,
-          };
-        };
-
-        // Execute ARM_A (isolated pure LLM, baselineMcpGateway has NO learned tools)
-        const armAMcpGateway = new ManagedMcpGateway();
-        expect(armAMcpGateway.hasTool('tools.arm_c_deduper')).toBe(false);
+        // Execute ARM_A via HTTP (real AgentHarness + MockModelProvider at provider boundary, ZERO learned tools)
         for (const [idx, a] of assignFor(armA.variantId).entries()) {
-          const runOut = await runAgentHarnessArm({
-            armCode: 'ARM_A',
-            sampleKey: a.sampleKey,
-            modelCostMicroUsd: microUsd(150_000n),
-            armMcpGateway: armAMcpGateway,
+          const execA = await execAssignmentOverHttp(a.assignmentId, {
+            idempotencyKey: `p3-s3-exec-a-${idx}`,
           });
+          expect(execA.outputSha256).toBe(EXPECTED_HOLDOUT_SHA256);
+          expect(execA.evaluatedVerdict).toBe('PASS');
           const outRes = await httpJson(`${baseUrl}/api/experiments/${expId}/outcomes`, {
             method: 'POST',
             token: devToken,
             body: {
               variantId: armA.variantId,
               assignmentId: a.assignmentId,
+              executionId: execA.executionId,
               namespaceKey: 'ns:arm-a',
-              verdict: 'PASS',
-              outputSha256: runOut.outputSha256,
-              directInferenceMicroUsd: runOut.modelCostMicroUsd.toString(),
-              verificationMicroUsd: '5000',
-              durationMs: 25000,
+              verdict: execA.evaluatedVerdict,
+              outputSha256: execA.outputSha256,
+              directInferenceMicroUsd: execA.directInferenceMicroUsd,
+              verificationMicroUsd: execA.verificationMicroUsd,
+              durationMs: execA.durationMs,
               idempotencyKey: `p3-s3-out-a-${idx}`,
             },
           });
           expect(outRes.status).toBe(201);
         }
 
-        // Execute ARM_B (real AgentHarness + Execution RAG prior)
-        const armBMcpGateway = new ManagedMcpGateway();
-        expect(armBMcpGateway.hasTool('tools.arm_c_deduper')).toBe(false);
-        const armBRagQuery = await httpJson<{
-          hits: Array<{ summaryText: string; advisoryOnly: boolean }>;
-        }>(`${baseUrl}/api/execution-rag/query`, {
-          method: 'POST',
-          token: devToken,
-          body: {
-            queryText: 'Normalize wire prefixes news headlines JCS',
-            scopeRef: 'company:shared',
-            purpose: 'arm_b_news_prior',
-            limit: 5,
-          },
-        });
-        expect(armBRagQuery.status).toBe(200);
-        expect(armBRagQuery.json.hits).toHaveLength(1);
-        expect(armBRagQuery.json.hits[0]!.advisoryOnly).toBe(true);
-        const armBPriorScratch = `Execution RAG prior: ${armBRagQuery.json.hits[0]!.summaryText}`;
-
+        // Execute ARM_B via HTTP (real Execution RAG query + real AgentHarness + MockModelProvider)
         for (const [idx, a] of assignFor(armB.variantId).entries()) {
-          const runOut = await runAgentHarnessArm({
-            armCode: 'ARM_B',
-            sampleKey: a.sampleKey,
-            modelCostMicroUsd: microUsd(65_000n),
-            armMcpGateway: armBMcpGateway,
-            scratch: armBPriorScratch,
+          const execB = await execAssignmentOverHttp(a.assignmentId, {
+            idempotencyKey: `p3-s3-exec-b-${idx}`,
           });
+          expect(execB.outputSha256).toBe(EXPECTED_HOLDOUT_SHA256);
+          expect(execB.evaluatedVerdict).toBe('PASS');
           const outRes = await httpJson(`${baseUrl}/api/experiments/${expId}/outcomes`, {
             method: 'POST',
             token: devToken,
             body: {
               variantId: armB.variantId,
               assignmentId: a.assignmentId,
+              executionId: execB.executionId,
               namespaceKey: 'ns:arm-b',
-              verdict: 'PASS',
-              outputSha256: runOut.outputSha256,
-              directInferenceMicroUsd: runOut.modelCostMicroUsd.toString(),
-              embeddingMicroUsd: '2000',
-              verificationMicroUsd: '5000',
-              durationMs: 4500,
+              verdict: execB.evaluatedVerdict,
+              outputSha256: execB.outputSha256,
+              directInferenceMicroUsd: execB.directInferenceMicroUsd,
+              embeddingMicroUsd: execB.embeddingMicroUsd,
+              verificationMicroUsd: execB.verificationMicroUsd,
+              durationMs: execB.durationMs,
               idempotencyKey: `p3-s3-out-b-${idx}`,
             },
           });
           expect(outRes.status).toBe(201);
         }
 
-        // Execute ARM_C (live promoted deterministic MCP tool in real Docker sandbox!)
+        // Execute ARM_C via HTTP (live promoted deterministic MCP tool in real Docker sandbox!)
         for (const [idx, a] of assignFor(armC.variantId).entries()) {
-          const toolRes = await mcpGateway.callTool({
-            callId: `s3-armc-${a.sampleKey}-${randomUUID().slice(0, 6)}`,
-            toolName: 'tools.arm_c_deduper',
-            arguments: {
-              datasetId: HOLDOUT_NEWS_BATCH_V1.datasetId,
-              items: strippedItems,
-            },
-          });
-          expect(toolRes.isError).toBe(false);
-          expect(toolRes.costMicroUsd).toBe(nonNegativeMicroUsd(0n));
-          const outputSha = sha256Canonical(toolRes.output);
-          expect(outputSha).toBe(EXPECTED_HOLDOUT_SHA256);
+          const execC =
+            idx === 0
+              ? armCExec0
+              : await execAssignmentOverHttp(a.assignmentId, {
+                  idempotencyKey: `p3-s3-exec-c-${idx}`,
+                });
+          expect(execC.outputSha256).toBe(EXPECTED_HOLDOUT_SHA256);
+          expect(execC.evaluatedVerdict).toBe('PASS');
 
           const outRes = await httpJson(`${baseUrl}/api/experiments/${expId}/outcomes`, {
             method: 'POST',
@@ -2396,80 +2730,101 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
             body: {
               variantId: armC.variantId,
               assignmentId: a.assignmentId,
+              executionId: execC.executionId,
               namespaceKey: 'ns:arm-c',
-              verdict: 'PASS',
-              outputSha256: outputSha,
-              directInferenceMicroUsd: '0',
-              toolSandboxMicroUsd: '2500',
-              verificationMicroUsd: '2000',
-              durationMs: Math.max(1, toolRes.durationMs),
+              verdict: execC.evaluatedVerdict,
+              outputSha256: execC.outputSha256,
+              directInferenceMicroUsd: execC.directInferenceMicroUsd,
+              toolSandboxMicroUsd: execC.toolSandboxMicroUsd,
+              verificationMicroUsd: execC.verificationMicroUsd,
+              durationMs: execC.durationMs,
               idempotencyKey: `p3-s3-out-c-${idx}`,
             },
           });
           expect(outRes.status).toBe(201);
         }
 
-        // Execute FROZEN_C (isolated frozen baseline control, zero learned-tool leakage)
-        expect(frozenMcpGateway.hasTool('tools.arm_c_deduper')).toBe(false);
+        // Execute FROZEN_C via HTTP (real AgentHarness with isolated frozenMcpGateway, zero learned-tool leakage)
         for (const [idx, a] of assignFor(frozenC.variantId).entries()) {
-          const runOut = await runAgentHarnessArm({
-            armCode: 'FROZEN_C',
-            sampleKey: a.sampleKey,
-            modelCostMicroUsd: microUsd(150_000n),
-            armMcpGateway: frozenMcpGateway,
+          const execFc = await execAssignmentOverHttp(a.assignmentId, {
+            idempotencyKey: `p3-s3-exec-fc-${idx}`,
           });
+          expect(execFc.outputSha256).toBe(EXPECTED_HOLDOUT_SHA256);
+          expect(execFc.evaluatedVerdict).toBe('PASS');
           const outRes = await httpJson(`${baseUrl}/api/experiments/${expId}/outcomes`, {
             method: 'POST',
             token: devToken,
             body: {
               variantId: frozenC.variantId,
               assignmentId: a.assignmentId,
+              executionId: execFc.executionId,
               namespaceKey: 'ns:frozen-c',
-              verdict: 'PASS',
-              outputSha256: runOut.outputSha256,
-              directInferenceMicroUsd: runOut.modelCostMicroUsd.toString(),
-              verificationMicroUsd: '5000',
-              durationMs: 24500,
+              verdict: execFc.evaluatedVerdict,
+              outputSha256: execFc.outputSha256,
+              directInferenceMicroUsd: execFc.directInferenceMicroUsd,
+              verificationMicroUsd: execFc.verificationMicroUsd,
+              durationMs: execFc.durationMs,
               idempotencyKey: `p3-s3-out-fc-${idx}`,
             },
           });
           expect(outRes.status).toBe(201);
         }
 
-        // Execute ARM_C_REGRESSED (ultra-cheap cost, 1 PASS + 1 UNKNOWN -> must fail non-inferiority)
+        // Execute ARM_C_REGRESSED (1 real MCP tool PASS + 1 real Docker timeout UNKNOWN -> must fail non-inferiority)
         const regressedAssignments = assignFor(armCRegressed.variantId);
+        const execReg0 = await execAssignmentOverHttp(regressedAssignments[0]!.assignmentId, {
+          idempotencyKey: 'p3-s3-exec-creg-0',
+        });
+        expect(execReg0.evaluatedVerdict).toBe('PASS');
         const regOut0 = await httpJson(`${baseUrl}/api/experiments/${expId}/outcomes`, {
           method: 'POST',
           token: devToken,
           body: {
             variantId: armCRegressed.variantId,
             assignmentId: regressedAssignments[0]!.assignmentId,
+            executionId: execReg0.executionId,
             namespaceKey: 'ns:arm-c-regressed',
-            verdict: 'PASS',
-            outputSha256: EXPECTED_HOLDOUT_SHA256,
-            toolSandboxMicroUsd: '500',
-            verificationMicroUsd: '500',
-            durationMs: 25,
+            verdict: execReg0.evaluatedVerdict,
+            outputSha256: execReg0.outputSha256,
+            toolSandboxMicroUsd: execReg0.toolSandboxMicroUsd,
+            verificationMicroUsd: execReg0.verificationMicroUsd,
+            durationMs: execReg0.durationMs,
             idempotencyKey: 'p3-s3-out-creg-0',
           },
         });
         expect(regOut0.status).toBe(201);
 
+        const execReg1 = await execAssignmentOverHttp(regressedAssignments[1]!.assignmentId, {
+          idempotencyKey: 'p3-s3-exec-creg-1',
+        });
+        expect(execReg1.evaluatedVerdict).toBe('UNKNOWN');
         const regOut1 = await httpJson(`${baseUrl}/api/experiments/${expId}/outcomes`, {
           method: 'POST',
           token: devToken,
           body: {
             variantId: armCRegressed.variantId,
             assignmentId: regressedAssignments[1]!.assignmentId,
+            executionId: execReg1.executionId,
             namespaceKey: 'ns:arm-c-regressed',
-            verdict: 'UNKNOWN',
-            toolSandboxMicroUsd: '500',
-            verificationMicroUsd: '500',
-            durationMs: 25,
+            verdict: execReg1.evaluatedVerdict,
+            toolSandboxMicroUsd: execReg1.toolSandboxMicroUsd,
+            verificationMicroUsd: execReg1.verificationMicroUsd,
+            durationMs: execReg1.durationMs,
             idempotencyKey: 'p3-s3-out-creg-1',
           },
         });
         expect(regOut1.status).toBe(201);
+
+        // Verify EVERY single arm genuinely executed its specified runtime path!
+        expect(armExecutionTelemetry).toEqual({
+          armAHarnessRuns: 2,
+          armBRagQueries: 2,
+          armBHarnessRuns: 2,
+          armCMcpToolCalls: 2,
+          frozenCHarnessRuns: 2,
+          regressedMcpCalls: 1,
+          regressedRealTimeouts: 1,
+        });
 
         // Complete experiment
         const completeRes = await httpJson<{ status: string }>(
@@ -2594,6 +2949,66 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
           expect(cmpReg.nonInferiorityPassed).toBe(false);
           expect(cmpReg.promoteEligible).toBe(false);
         }
+
+          // Verify the input-driven model fixture truly depends on BOTH the received sample items
+          // AND the retrieved Execution RAG prior (zero answer-key bypass):
+          const verifyModelSensitivity = async (
+            provider: ModelGatewayPort,
+            promptMessages: ModelInvokeRequest['messages'],
+          ): Promise<string> => {
+            let finalJson = '';
+            for await (const ev of provider.invokeStream({
+              requestId: `probe-${randomUUID().slice(0, 8)}`,
+              model: 'mock-llm-v1',
+              messages: promptMessages,
+            })) {
+              if (ev.type === 'done') {
+                finalJson = ev.fullText;
+              }
+            }
+            const parsed = JSON.parse(finalJson) as { outputText: string };
+            return sha256Hex(parsed.outputText);
+          };
+
+          const strippedForProbe = {
+            datasetId: HOLDOUT_NEWS_BATCH_V1.datasetId,
+            items: stripHoldoutLabels(),
+          };
+          const armBWithoutPriorDigest = await verifyModelSensitivity(
+            createInputDrivenDedupeModelProvider({
+              armCode: 'ARM_B',
+              sampleKey: 'probe-no-prior',
+              costMicroUsd: 1_000n,
+              chunkDelayMs: 0,
+              usePriorGatedRule: true,
+            }),
+            [
+              {
+                role: 'user',
+                content: `Deduplicate received items.\nSAMPLE_INPUT_JSON:${JSON.stringify(strippedForProbe)}`,
+              },
+            ],
+          );
+          expect(armBWithoutPriorDigest).not.toBe(EXPECTED_HOLDOUT_SHA256);
+
+          const corruptedSampleDigest = await verifyModelSensitivity(
+            createInputDrivenDedupeModelProvider({
+              armCode: 'ARM_A',
+              sampleKey: 'probe-corrupted-input',
+              costMicroUsd: 1_000n,
+              chunkDelayMs: 0,
+            }),
+            [
+              {
+                role: 'user',
+                content: `Deduplicate received items.\nSAMPLE_INPUT_JSON:${JSON.stringify({
+                  datasetId: HOLDOUT_NEWS_BATCH_V1.datasetId,
+                  items: strippedForProbe.items.slice(0, 3),
+                })}`,
+              },
+            ],
+          );
+          expect(corruptedSampleDigest).not.toBe(EXPECTED_HOLDOUT_SHA256);
 
           expect(await listManagedContainersByPrefix(containerPrefix)).toBe('');
         } finally {

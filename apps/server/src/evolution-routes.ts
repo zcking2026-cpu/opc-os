@@ -18,6 +18,7 @@ import {
   decideChangeProposal,
   detectRepetitionFriction,
   evaluateExperimentReport,
+  executeExperimentAssignment,
   getChangeProposal,
   getExperiment,
   listCapabilities,
@@ -46,6 +47,8 @@ import {
   verifyChangeCandidate,
   verifyMemory,
   type CapabilityScopeCeiling,
+  type ExperimentArmRunnerPort,
+  type ExperimentOutputEvaluatorPort,
 } from '@opc/evolution';
 import {
   DeterministicEmbeddingProvider,
@@ -94,6 +97,8 @@ export interface RegisterEvolutionRoutesOptions {
   readonly sandboxRunner?: SandboxRunnerPort;
   readonly codingRuntime?: SandboxedCodingRuntimeAdapter;
   readonly artifactStore?: LocalArtifactStore;
+  readonly experimentArmRunner?: ExperimentArmRunnerPort;
+  readonly experimentOutputEvaluator?: ExperimentOutputEvaluatorPort;
 }
 
 const FORBIDDEN_MAP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -418,7 +423,7 @@ const PROPOSE_CHANGE_BODY_SCHEMA = z
   .object({
     title: z.string().trim().min(1),
     targetCapabilitySlug: z.string().trim().min(1),
-    baselineHash: SHA256_HEX_SCHEMA,
+    baselineHash: SHA256_HEX_SCHEMA.optional(),
     touchedPaths: z.array(z.string()),
     diffText: z.string().optional(),
     lineageTargetRefs: z.array(z.string()).optional(),
@@ -553,10 +558,25 @@ const ASSIGN_SAMPLES_BODY_SCHEMA = z
   })
   .strict();
 
+const EXECUTE_ASSIGNMENT_PARAMS_SCHEMA = z
+  .object({
+    experimentId: z.string().uuid(),
+    assignmentId: z.string().uuid(),
+  })
+  .strict();
+
+const EXECUTE_ASSIGNMENT_BODY_SCHEMA = z
+  .object({
+    timeoutMs: z.number().int().positive().max(300_000).optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
+
 const RECORD_OUTCOME_BODY_SCHEMA = z
   .object({
     variantId: z.string().uuid(),
     assignmentId: z.string().uuid(),
+    executionId: z.string().uuid(),
     namespaceKey: z.string().trim().min(1),
     verdict: z.enum(EVALUATION_VERDICTS),
     outputSha256: SHA256_HEX_SCHEMA.nullable().optional(),
@@ -603,7 +623,16 @@ export function registerEvolutionRoutes(
   app: FastifyInstance,
   options: RegisterEvolutionRoutesOptions,
 ): void {
-  const { pool, bus, mcpGateway, sandboxRunner, codingRuntime, artifactStore } = options;
+  const {
+    pool,
+    bus,
+    mcpGateway,
+    sandboxRunner,
+    codingRuntime,
+    artifactStore,
+    experimentArmRunner,
+    experimentOutputEvaluator,
+  } = options;
   const embeddingProvider = options.embeddingProvider ?? new DeterministicEmbeddingProvider();
 
   // --- Memory & Bi-Temporal Hybrid RAG ---
@@ -1127,7 +1156,7 @@ export function registerEvolutionRoutes(
       idempotencyKey,
       title: body.title,
       targetCapabilitySlug: body.targetCapabilitySlug,
-      baselineHash: body.baselineHash,
+      ...(body.baselineHash !== undefined ? { baselineHash: body.baselineHash } : {}),
       touchedPaths: body.touchedPaths,
       ...(body.diffText !== undefined ? { diffText: body.diffText } : {}),
       ...(body.lineageTargetRefs !== undefined
@@ -1432,6 +1461,43 @@ export function registerEvolutionRoutes(
     return await sendCommandResult(reply, execResult, 200);
   });
 
+  app.post('/api/experiments/:experimentId/assignments/:assignmentId/execute', async (request, reply) => {
+    const auth = await authenticateBearerRequest(pool, request);
+    const params = parseWithZod(
+      EXECUTE_ASSIGNMENT_PARAMS_SCHEMA,
+      request.params,
+      'execute experiment assignment params',
+    );
+    const body = parseWithZod(
+      EXECUTE_ASSIGNMENT_BODY_SCHEMA,
+      normalizeEmptyBody(request.body),
+      'execute experiment assignment body',
+    );
+    const idempotencyKey = resolveIdempotencyKey(body.idempotencyKey, request);
+
+    const execResult = await executeExperimentAssignment(
+      bus,
+      {
+        ...(experimentArmRunner !== undefined ? { armRunner: experimentArmRunner } : {}),
+        ...(experimentOutputEvaluator !== undefined
+          ? { outputEvaluator: experimentOutputEvaluator }
+          : {}),
+        ...(sandboxRunner !== undefined ? { sandboxRunner } : {}),
+        ...(artifactStore !== undefined ? { artifactStore } : {}),
+      },
+      {
+        companyId: auth.companyId,
+        actorPrincipalId: auth.principalId,
+        idempotencyKey,
+        experimentId: experimentId(params.experimentId),
+        assignmentId: params.assignmentId,
+        ...(body.timeoutMs !== undefined ? { timeoutMs: body.timeoutMs } : {}),
+      },
+    );
+
+    return await sendCommandResult(reply, execResult, 201);
+  });
+
   app.post('/api/experiments/:experimentId/outcomes', async (request, reply) => {
     const auth = await authenticateBearerRequest(pool, request);
     const params = parseWithZod(EXPERIMENT_ID_PARAM_SCHEMA, request.params, 'experimentId param');
@@ -1449,6 +1515,7 @@ export function registerEvolutionRoutes(
       experimentId: experimentId(params.experimentId),
       variantId: variantId(body.variantId),
       assignmentId: body.assignmentId,
+      executionId: body.executionId,
       namespaceKey: body.namespaceKey,
       verdict: body.verdict,
       ...(body.outputSha256 !== undefined ? { outputSha256: body.outputSha256 } : {}),

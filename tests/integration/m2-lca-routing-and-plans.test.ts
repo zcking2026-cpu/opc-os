@@ -1378,10 +1378,19 @@ describe('M2 Task 4: @opc/org LCA Routing, DataReleaseGate, Mid-Flight Rerouting
         'INVALID_STATE_TRANSITION',
       );
 
-      // Release using latest route handle v3 succeeds as route_version = 4 ('RELEASED').
-      const released = await releaseCrossOrgResult(bus, {
+      // Release using latest route handle v3 as a principal bound to Engineering succeeds as route_version = 4 ('RELEASED').
+      const engReleaser = await createPrincipal(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: seeded.founderPrincipalId,
+        orgId: engineering.id,
+        kind: 'service',
+        name: 'Engineering Infra Releaser',
+        permissions: ['org.request.route'],
+        idempotencyKey: 'p-eng-releaser-reroute',
+      });
+      const released = await releaseCrossOrgResult(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: engReleaser.result.principalId,
         orgRouteId: recomputedV3.result.orgRouteId,
         returnToOrgId: media.id,
         purpose: 'infra.check',

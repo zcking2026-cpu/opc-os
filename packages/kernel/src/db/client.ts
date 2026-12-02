@@ -14,6 +14,10 @@ export function createPgPool(connectionString: string): Pool {
   return pool;
 }
 
+export interface TransactionOptions {
+  readonly isolationLevel?: 'READ COMMITTED' | 'REPEATABLE READ' | undefined;
+}
+
 /**
  * Execute `fn` inside a single PostgreSQL transaction, committing on success and
  * rolling back on any thrown error before releasing the client.
@@ -21,11 +25,16 @@ export function createPgPool(connectionString: string): Pool {
 export async function withTransaction<T>(
   pool: Pool,
   fn: (client: PoolClient) => Promise<T>,
+  options?: TransactionOptions,
 ): Promise<T> {
   const client = await pool.connect();
   let destroyClient = false;
   try {
-    await client.query('BEGIN');
+    const beginSql =
+      options?.isolationLevel === 'REPEATABLE READ'
+        ? 'BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ'
+        : 'BEGIN';
+    await client.query(beginSql);
     const result = await fn(client);
     await client.query('COMMIT');
     return result;

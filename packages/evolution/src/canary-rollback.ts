@@ -25,12 +25,14 @@ import {
   type StepStatus,
   type SystemProposalStatus,
 } from '@opc/domain';
+import type { LocalArtifactStore } from '@opc/gateway';
 import {
   CommandBus,
   assertNonEmptyText,
   assertNonNegativePgInt32,
   assertNonNegativeSafeInt,
   assertPositiveSafeInt,
+  assertUuidString,
   parseBigIntColumn,
   parseSafeIntColumn,
   parseTimestampColumn,
@@ -61,11 +63,16 @@ import {
   type SystemChangeProposalId,
 } from '@opc/shared';
 import type { PoolClient } from 'pg';
-import type { SystemChangeProposalRecord, SystemRollbackPlan } from './self-diagnosis.js';
+import {
+  canonicalizeRelativeScopeRef,
+  type SystemChangeProposalRecord,
+  type SystemRollbackPlan,
+} from './self-diagnosis.js';
 
 const FULL_BPS = 10_000;
 const PG_INT4_MAX = 2_147_483_647;
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/i;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const STRICT_ISO_WITH_TZ_PATTERN =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 const PROTOTYPE_KEY_SET: ReadonlySet<string> = new Set([
@@ -136,6 +143,27 @@ const ROLLBACK_EXECUTION_LOG_COLUMNS = `
   reason, recorded_at
 `;
 
+const COST_MEASUREMENT_RECORD_COLUMNS = `
+  id, company_id, role, scope_ref, target_hash, proposal_id,
+  workload_unit_key, sample_size, observation_window_seconds, source_kind,
+  direct_execution_micro_usd, maintenance_micro_usd, human_minutes,
+  human_minutes_cost_micro_usd, full_cost_micro_usd, evidence_refs_json,
+  measurement_digest, recorded_by_principal_id, recorded_at
+`;
+
+export const COST_MEASUREMENT_ROLES = ['BASELINE', 'CANDIDATE'] as const;
+export type CostMeasurementRole = (typeof COST_MEASUREMENT_ROLES)[number];
+
+export const COST_MEASUREMENT_SOURCE_KINDS = [
+  'MEASURED_LEDGER',
+  'EXPERIMENT_OUTCOME',
+  'HUMAN_FROZEN_BASELINE',
+] as const;
+export type CostMeasurementSourceKind = (typeof COST_MEASUREMENT_SOURCE_KINDS)[number];
+
+const COST_MEASUREMENT_ROLE_SET: ReadonlySet<string> = new Set(COST_MEASUREMENT_ROLES);
+const COST_MEASUREMENT_SOURCE_KIND_SET: ReadonlySet<string> = new Set(COST_MEASUREMENT_SOURCE_KINDS);
+
 // ============================================================================
 // Public Input & Record Interfaces
 // ============================================================================
@@ -147,13 +175,65 @@ export interface SystemRolloutPolicyInput {
   readonly autoRollbackOnSloBreach?: boolean | undefined;
 }
 
-export interface SystemFullCostComparisonInput {
-  readonly baselineFullCostMicroUsd: MicroUsd;
-  readonly candidateMaintenanceMicroUsd: MicroUsd;
-  readonly candidateExecutionMicroUsd: MicroUsd;
-  readonly candidateHumanMinutesCostMicroUsd?: MicroUsd | undefined;
-  readonly humanBaselineMinutes?: number | undefined;
-  readonly candidateHumanMinutes?: number | undefined;
+export interface CostMeasurementRecordView {
+  readonly measurementId: string;
+  readonly companyId: CompanyId;
+  readonly role: CostMeasurementRole;
+  readonly scopeRef: string;
+  readonly targetHash: string;
+  readonly proposalId: SystemChangeProposalId | null;
+  readonly workloadUnitKey: string;
+  readonly sampleSize: number;
+  readonly observationWindowSeconds: number;
+  readonly sourceKind: CostMeasurementSourceKind;
+  readonly directExecutionMicroUsd: MicroUsd;
+  readonly maintenanceMicroUsd: MicroUsd;
+  readonly humanMinutes: number;
+  readonly humanMinutesCostMicroUsd: MicroUsd;
+  readonly fullCostMicroUsd: MicroUsd;
+  readonly evidenceRefs: readonly string[];
+  readonly measurementDigest: string;
+  readonly recordedByPrincipalId: PrincipalId;
+  readonly recordedAtIso: string;
+}
+
+export interface RecordCostMeasurementInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly idempotencyKey: string;
+  readonly role: CostMeasurementRole;
+  readonly scopeRef: string;
+  readonly targetHash: string;
+  readonly proposalId?: SystemChangeProposalId | undefined;
+  readonly workloadUnitKey: string;
+  readonly sampleSize?: number | undefined;
+  readonly observationWindowSeconds?: number | undefined;
+  readonly sourceKind: CostMeasurementSourceKind;
+  readonly maintenanceMicroUsd: MicroUsd;
+  readonly humanMinutes: number;
+  readonly humanMinutesCostMicroUsd: MicroUsd;
+  readonly evidenceRefs: readonly string[];
+  readonly usageEntryIds?: readonly string[] | undefined;
+  readonly sloSnapshotIds?: readonly string[] | undefined;
+  readonly experimentOutcomeIds?: readonly string[] | undefined;
+  readonly experimentId?: string | undefined;
+  readonly variantId?: string | undefined;
+  readonly directExecutionMicroUsd?: MicroUsd | undefined;
+}
+
+export interface ListCostMeasurementsInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly scopeRef?: string | undefined;
+  readonly role?: CostMeasurementRole | undefined;
+  readonly targetHash?: string | undefined;
+  readonly proposalId?: SystemChangeProposalId | undefined;
+  readonly workloadUnitKey?: string | undefined;
+  readonly limit?: number | undefined;
+}
+
+export interface IssueSystemReleaseDecisionDeps {
+  readonly artifactStore?: LocalArtifactStore | undefined;
 }
 
 export interface IssueSystemReleaseDecisionInput {
@@ -163,15 +243,16 @@ export interface IssueSystemReleaseDecisionInput {
   readonly proposalId: SystemChangeProposalId;
   readonly attestationId: BuildAttestationId;
   readonly decision: ReleaseDecisionKind;
-  readonly currentBaselineHash: string;
+  readonly currentBaselineHash?: string | undefined;
   readonly expiresAtIso: string;
   readonly initialTrafficBps?: number | undefined;
   readonly rolloutPolicy: SystemRolloutPolicyInput;
-  readonly fullCostComparison: SystemFullCostComparisonInput;
+  readonly baselineMeasurementId?: string | undefined;
+  readonly candidateMeasurementId?: string | undefined;
   readonly qualityNonInferior: boolean;
   readonly securityGatesPassed: boolean;
   readonly minRequiredSamples?: number | undefined;
-  readonly combinedRegressionPassed?: boolean | undefined;
+  readonly combinedRegressionAttestationId?: string | undefined;
   readonly attestationRevoked?: boolean | undefined;
   readonly reason?: string | undefined;
 }
@@ -276,7 +357,7 @@ export interface RecordCanaryTelemetryAndGuardInput {
   readonly qualityRegression: boolean;
   readonly incompatibleDataMigration?: boolean | undefined;
   readonly incrementalCostMicroUsd: MicroUsd;
-  readonly combinedRegressionPassed?: boolean | undefined;
+  readonly combinedRegressionAttestationId?: string | undefined;
   readonly reconcileRefs?: readonly string[] | undefined;
   readonly reason?: string | undefined;
 }
@@ -380,6 +461,8 @@ interface RawBuildAttestationGateRow {
   readonly baseline_hash: string;
   readonly candidate_hash: string;
   readonly scope_ref: string;
+  readonly candidate_artifact_ref: string | null;
+  readonly candidate_artifact_sha256: string | null;
   readonly network_mode: string;
   readonly prod_creds_present: boolean;
   readonly firewall_passed: boolean;
@@ -469,6 +552,43 @@ interface RawRollbackExecutionLogRow {
   readonly executed_by_principal_id: string;
   readonly reason: string;
   readonly recorded_at: Date | string;
+}
+
+interface RawCostMeasurementRecordRow {
+  readonly id: string;
+  readonly company_id: string;
+  readonly role: CostMeasurementRole;
+  readonly scope_ref: string;
+  readonly target_hash: string;
+  readonly proposal_id: string | null;
+  readonly workload_unit_key: string;
+  readonly sample_size: string | number;
+  readonly observation_window_seconds: string | number;
+  readonly source_kind: CostMeasurementSourceKind;
+  readonly direct_execution_micro_usd: string | number | bigint;
+  readonly maintenance_micro_usd: string | number | bigint;
+  readonly human_minutes: string | number;
+  readonly human_minutes_cost_micro_usd: string | number | bigint;
+  readonly full_cost_micro_usd: string | number | bigint;
+  readonly evidence_refs_json: unknown;
+  readonly measurement_digest: string;
+  readonly recorded_by_principal_id: string;
+  readonly recorded_at: Date | string;
+}
+
+interface RawCombinedRegressionAttestationRow {
+  readonly id: string;
+  readonly company_id: string;
+  readonly mutex_group: string;
+  readonly covered_proposals_json: unknown;
+  readonly network_mode: string;
+  readonly prod_creds_present: boolean;
+  readonly firewall_passed: boolean;
+  readonly sample_size: string | number;
+  readonly observed_passes: string | number;
+  readonly unknown_count: string | number;
+  readonly verdict: string;
+  readonly verifier_principal_id: string;
 }
 
 // ============================================================================
@@ -723,63 +843,70 @@ function normalizeRolloutPolicyInput(rawPolicy: unknown): {
   };
 }
 
-function normalizeFullCostComparisonInput(rawInput: unknown): {
-  readonly baselineFullCostMicroUsd: MicroUsd;
-  readonly candidateMaintenanceMicroUsd: MicroUsd;
-  readonly candidateExecutionMicroUsd: MicroUsd;
-  readonly candidateHumanMinutesCostMicroUsd: MicroUsd;
-  readonly humanBaselineMinutes: number | undefined;
-  readonly candidateHumanMinutes: number | undefined;
-} {
-  if (!isPlainRecord(rawInput)) {
-    throw new OpcError('VALIDATION_ERROR', 'fullCostComparison must be a plain object', {
-      field: 'fullCostComparison',
-    });
-  }
-  assertNoPrototypeKeys(rawInput, 'fullCostComparison');
-
-  const baselineFullCostMicroUsd = assertNonNegativeMicroUsdBigInt(
-    rawInput['baselineFullCostMicroUsd'],
-    'fullCostComparison.baselineFullCostMicroUsd',
-  );
-  const candidateMaintenanceMicroUsd = assertNonNegativeMicroUsdBigInt(
-    rawInput['candidateMaintenanceMicroUsd'],
-    'fullCostComparison.candidateMaintenanceMicroUsd',
-  );
-  const candidateExecutionMicroUsd = assertNonNegativeMicroUsdBigInt(
-    rawInput['candidateExecutionMicroUsd'],
-    'fullCostComparison.candidateExecutionMicroUsd',
-  );
-  const candidateHumanMinutesCostMicroUsd =
-    rawInput['candidateHumanMinutesCostMicroUsd'] !== undefined
-      ? assertNonNegativeMicroUsdBigInt(
-          rawInput['candidateHumanMinutesCostMicroUsd'],
-          'fullCostComparison.candidateHumanMinutesCostMicroUsd',
-        )
-      : nonNegativeMicroUsd(0n);
-
-  const humanBaselineMinutes =
-    rawInput['humanBaselineMinutes'] !== undefined
-      ? assertUnknownNonNegativeSafeInt(
-          rawInput['humanBaselineMinutes'],
-          'fullCostComparison.humanBaselineMinutes',
-        )
-      : undefined;
-  const candidateHumanMinutes =
-    rawInput['candidateHumanMinutes'] !== undefined
-      ? assertUnknownNonNegativeSafeInt(
-          rawInput['candidateHumanMinutes'],
-          'fullCostComparison.candidateHumanMinutes',
-        )
-      : undefined;
-
+function mapCostMeasurementRow(row: RawCostMeasurementRecordRow): CostMeasurementRecordView {
   return {
-    baselineFullCostMicroUsd,
-    candidateMaintenanceMicroUsd,
-    candidateExecutionMicroUsd,
-    candidateHumanMinutesCostMicroUsd,
-    humanBaselineMinutes,
-    candidateHumanMinutes,
+    measurementId: row.id,
+    companyId: companyId(row.company_id),
+    role: assertValidEnum<CostMeasurementRole>(
+      row.role,
+      COST_MEASUREMENT_ROLE_SET,
+      'cost_measurement_record.role',
+    ),
+    scopeRef: row.scope_ref,
+    targetHash: row.target_hash,
+    proposalId: row.proposal_id !== null ? systemChangeProposalId(row.proposal_id) : null,
+    workloadUnitKey: row.workload_unit_key,
+    sampleSize: parseSafeIntColumn(row.sample_size, 'cost_measurement_record.sample_size'),
+    observationWindowSeconds: parseSafeIntColumn(
+      row.observation_window_seconds,
+      'cost_measurement_record.observation_window_seconds',
+    ),
+    sourceKind: assertValidEnum<CostMeasurementSourceKind>(
+      row.source_kind,
+      COST_MEASUREMENT_SOURCE_KIND_SET,
+      'cost_measurement_record.source_kind',
+    ),
+    directExecutionMicroUsd: nonNegativeMicroUsd(
+      parseBigIntColumn(
+        row.direct_execution_micro_usd,
+        'cost_measurement_record.direct_execution_micro_usd',
+      ),
+    ),
+    maintenanceMicroUsd: nonNegativeMicroUsd(
+      parseBigIntColumn(row.maintenance_micro_usd, 'cost_measurement_record.maintenance_micro_usd'),
+    ),
+    humanMinutes: parseSafeIntColumn(row.human_minutes, 'cost_measurement_record.human_minutes'),
+    humanMinutesCostMicroUsd: nonNegativeMicroUsd(
+      parseBigIntColumn(
+        row.human_minutes_cost_micro_usd,
+        'cost_measurement_record.human_minutes_cost_micro_usd',
+      ),
+    ),
+    fullCostMicroUsd: nonNegativeMicroUsd(
+      parseBigIntColumn(row.full_cost_micro_usd, 'cost_measurement_record.full_cost_micro_usd'),
+    ),
+    evidenceRefs: parseJsonStringArray(row.evidence_refs_json),
+    measurementDigest: row.measurement_digest,
+    recordedByPrincipalId: principalId(row.recorded_by_principal_id),
+    recordedAtIso: parseTimestampColumn(row.recorded_at, 'cost_measurement_record.recorded_at').iso,
+  };
+}
+
+function reviveCostMeasurementRecord(record: CostMeasurementRecordView): CostMeasurementRecordView {
+  return {
+    ...record,
+    directExecutionMicroUsd: nonNegativeMicroUsd(
+      reviveBigInt(record.directExecutionMicroUsd, 'costMeasurement.directExecutionMicroUsd'),
+    ),
+    maintenanceMicroUsd: nonNegativeMicroUsd(
+      reviveBigInt(record.maintenanceMicroUsd, 'costMeasurement.maintenanceMicroUsd'),
+    ),
+    humanMinutesCostMicroUsd: nonNegativeMicroUsd(
+      reviveBigInt(record.humanMinutesCostMicroUsd, 'costMeasurement.humanMinutesCostMicroUsd'),
+    ),
+    fullCostMicroUsd: nonNegativeMicroUsd(
+      reviveBigInt(record.fullCostMicroUsd, 'costMeasurement.fullCostMicroUsd'),
+    ),
   };
 }
 
@@ -1132,7 +1259,14 @@ async function executeWithDeniedAudit<TResult>(
 type CanaryTenantTable =
   | 'opc.system_change_proposal'
   | 'opc.build_attestation'
-  | 'opc.canary_rollout_state';
+  | 'opc.canary_rollout_state'
+  | 'opc.cost_measurement_record'
+  | 'opc.combined_regression_attestation'
+  | 'opc.usage_entry'
+  | 'opc.slo_observation_snapshot'
+  | 'opc.experiment'
+  | 'opc.experiment_variant'
+  | 'opc.experiment_outcome';
 
 interface TenantRefCheck {
   readonly table: CanaryTenantTable;
@@ -1146,7 +1280,7 @@ async function collectNestedCompanyContext(
 ): Promise<PartialAuthContextOverrides> {
   const nestedCompanyIds: CompanyId[] = [];
   for (const ref of refs) {
-    if (ref.id === undefined || ref.id === null) {
+    if (ref.id === undefined || ref.id === null || !UUID_PATTERN.test(ref.id)) {
       continue;
     }
     const res = await client.query<{ readonly company_id: string }>(
@@ -1434,6 +1568,1507 @@ async function insertRollbackExecutionLogInTx(
   return mapRollbackLogRow(res.rows[0]!);
 }
 
+interface RawSystemScopeBaselineRow {
+  readonly company_id: string;
+  readonly scope_ref: string;
+  readonly current_baseline_hash: string;
+  readonly active_proposal_id: string | null;
+  readonly active_release_ref: string;
+  readonly previous_baseline_hash: string | null;
+  readonly previous_release_ref: string | null;
+  readonly previous_proposal_id: string | null;
+  readonly active_artifact_ref: string | null;
+  readonly active_artifact_sha256: string | null;
+  readonly scope_halted: boolean;
+  readonly version: string | number;
+}
+
+interface OverlappingMutexRolloutRef {
+  readonly rolloutId: string;
+  readonly proposalId: string;
+  readonly candidateHash: string | null;
+}
+
+const COST_EVIDENCE_UUID_TABLE_MAP: Readonly<Record<string, string>> = {
+  usage_entry: 'opc.usage_entry',
+  slo_snapshot: 'opc.slo_observation_snapshot',
+  operation_window: 'opc.operation_window',
+  experiment_outcome: 'opc.experiment_outcome',
+  experiment_arm_execution: 'opc.experiment_arm_execution',
+  experiment: 'opc.experiment',
+  commercial_fact: 'opc.commercial_fact',
+  artifact_version: 'opc.artifact_version',
+  artifact: 'opc.artifact_version',
+  approval: 'opc.approval',
+  approval_record: 'opc.approval',
+  task: 'opc.task',
+  run: 'opc.run',
+  step: 'opc.step',
+  step_result: 'opc.step_result',
+  tech_debt: 'opc.tech_debt_item',
+  tech_debt_item: 'opc.tech_debt_item',
+  execution_experience: 'opc.execution_experience',
+  self_diagnosis_finding: 'opc.self_diagnosis_finding',
+  diagnosis_finding: 'opc.self_diagnosis_finding',
+  system_change_proposal: 'opc.system_change_proposal',
+  build_attestation: 'opc.build_attestation',
+  audit_log: 'opc.audit_log',
+  outbox_event: 'opc.outbox_event',
+  recovery_drill: 'opc.recovery_drill',
+  backup_snapshot: 'opc.backup_snapshot',
+};
+
+function rejectRemovedInputFields(rawInput: unknown, forbiddenFields: readonly string[]): void {
+  if (!isPlainRecord(rawInput)) {
+    return;
+  }
+  for (const field of forbiddenFields) {
+    if (Object.hasOwn(rawInput, field) && rawInput[field] !== undefined) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `Caller-supplied '${field}' is no longer accepted; server derives this value from authoritative PostgreSQL records`,
+        { field },
+      );
+    }
+  }
+}
+
+function assertOptionalUuidArray(raw: unknown, field: string): readonly string[] | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(raw)) {
+    throw new OpcError('VALIDATION_ERROR', `${field} must be an array of UUID strings`, { field });
+  }
+  const dedup: string[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < raw.length; i += 1) {
+    const valid = assertUuidString(raw[i], `${field}[${i}]`);
+    const lower = valid.toLowerCase();
+    if (!seen.has(lower)) {
+      seen.add(lower);
+      dedup.push(valid);
+    }
+  }
+  return dedup;
+}
+
+function extractPrefixedUuidEvidenceRefs(
+  evidenceRefs: readonly string[],
+  prefix: string,
+): readonly string[] {
+  const fullPrefix = `${prefix}:`;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const ref of evidenceRefs) {
+    if (!ref.toLowerCase().startsWith(fullPrefix)) {
+      continue;
+    }
+    const candidate = ref.slice(fullPrefix.length).trim();
+    if (UUID_PATTERN.test(candidate)) {
+      const lower = candidate.toLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        out.push(candidate);
+      }
+    }
+  }
+  return out;
+}
+
+interface RestoreScopeBaselineResult {
+  readonly restored: boolean;
+  readonly scopeHalted: boolean;
+  readonly restoredBaselineHash: string | null;
+  readonly restoredProposalId: string | null;
+}
+
+/**
+ * Quarantine-safe rollback resolution on `opc.system_scope_baseline` (`B4 F-003` + `B4 F-010`).
+ * Verifies ownership under `FOR UPDATE` + `version` CAS (preventing non-owner rollbacks from
+ * clobbering newer healthy active baselines), walks `opc.system_scope_baseline_history` in
+ * `ORDER BY sequence_no DESC` skipping any quarantined proposal/rollout/hash, restores the
+ * newest eligible non-quarantined predecessor, or sets `scope_halted = true` and halts active
+ * canary rollouts on that scope when no eligible predecessor exists.
+ */
+async function restoreScopeBaselineIfOwnerInTx(
+  client: PoolClient,
+  targetCompanyId: CompanyId,
+  scopeRef: string,
+  proposalId: string,
+  candidateHash: string | null,
+): Promise<RestoreScopeBaselineResult> {
+  const res = await client.query<{
+    readonly current_baseline_hash: string;
+    readonly active_proposal_id: string | null;
+    readonly scope_halted: boolean;
+    readonly version: string | number;
+  }>(
+    `SELECT current_baseline_hash, active_proposal_id, scope_halted, version
+     FROM opc.system_scope_baseline
+     WHERE company_id = $1 AND scope_ref = $2
+     FOR UPDATE`,
+    [targetCompanyId, scopeRef],
+  );
+  const row = res.rows[0];
+  if (row === undefined || row.active_proposal_id === null) {
+    return {
+      restored: false,
+      scopeHalted: row?.scope_halted === true,
+      restoredBaselineHash: null,
+      restoredProposalId: null,
+    };
+  }
+
+  const activeProposalId = row.active_proposal_id;
+  const ownerMatched = activeProposalId.toLowerCase() === proposalId.toLowerCase();
+  if (!ownerMatched) {
+    const activeQuarantineRes = await client.query<{ readonly is_quarantined: boolean }>(
+      `SELECT (
+         COALESCE(p.status, '') = 'QUARANTINED'
+         OR EXISTS (
+           SELECT 1
+           FROM opc.canary_rollout_state crs
+           WHERE crs.company_id = $1
+             AND crs.proposal_id = $2
+             AND crs.status = 'QUARANTINED'
+         )
+         OR EXISTS (
+           SELECT 1
+           FROM opc.system_change_proposal pq
+           WHERE pq.company_id = $1
+             AND pq.scope_ref = $3
+             AND pq.candidate_hash = $4
+             AND pq.status = 'QUARANTINED'
+         )
+       ) AS is_quarantined
+       FROM opc.system_change_proposal p
+       WHERE p.company_id = $1 AND p.id = $2`,
+      [targetCompanyId, activeProposalId, scopeRef, row.current_baseline_hash],
+    );
+    if (activeQuarantineRes.rows[0]?.is_quarantined !== true) {
+      return {
+        restored: false,
+        scopeHalted: row.scope_halted,
+        restoredBaselineHash: null,
+        restoredProposalId: null,
+      };
+    }
+  }
+
+  const excludedProposalId = ownerMatched ? proposalId : activeProposalId;
+  const excludedCandidateHash = ownerMatched
+    ? (candidateHash ?? row.current_baseline_hash)
+    : row.current_baseline_hash;
+  const expectedVersion = parseSafeIntColumn(row.version, 'system_scope_baseline.version');
+
+  const eligibleRes = await client.query<{
+    readonly baseline_hash: string;
+    readonly release_ref: string;
+    readonly proposal_id: string | null;
+    readonly artifact_ref: string | null;
+    readonly artifact_sha256: string | null;
+  }>(
+    `SELECT h.baseline_hash, h.release_ref, h.proposal_id, h.artifact_ref, h.artifact_sha256
+     FROM opc.system_scope_baseline_history h
+     LEFT JOIN opc.system_change_proposal p
+       ON p.company_id = h.company_id
+      AND p.id = h.proposal_id
+     WHERE h.company_id = $1
+       AND h.scope_ref = $2
+       AND h.proposal_id IS DISTINCT FROM $3::uuid
+       AND h.proposal_id IS DISTINCT FROM $5::uuid
+       AND h.baseline_hash <> $4
+       AND ($6::text IS NULL OR h.baseline_hash <> $6)
+       AND (
+         h.proposal_id IS NULL
+         OR (
+           p.status IS NOT NULL
+           AND p.status <> 'QUARANTINED'
+           AND NOT EXISTS (
+             SELECT 1
+             FROM opc.canary_rollout_state crs_h
+             WHERE crs_h.company_id = h.company_id
+               AND crs_h.proposal_id = h.proposal_id
+               AND crs_h.status = 'QUARANTINED'
+           )
+         )
+       )
+       AND NOT EXISTS (
+         SELECT 1
+         FROM opc.system_change_proposal p_q
+         WHERE p_q.company_id = h.company_id
+           AND p_q.scope_ref = h.scope_ref
+           AND p_q.candidate_hash = h.baseline_hash
+           AND p_q.status = 'QUARANTINED'
+       )
+       AND NOT EXISTS (
+         SELECT 1
+         FROM opc.canary_rollout_state crs_q
+         JOIN opc.system_change_proposal p_r
+           ON p_r.company_id = crs_q.company_id
+          AND p_r.id = crs_q.proposal_id
+         WHERE crs_q.company_id = h.company_id
+           AND p_r.scope_ref = h.scope_ref
+           AND p_r.candidate_hash = h.baseline_hash
+           AND crs_q.status = 'QUARANTINED'
+       )
+     ORDER BY h.sequence_no DESC
+     LIMIT 2`,
+    [
+      targetCompanyId,
+      scopeRef,
+      excludedProposalId,
+      excludedCandidateHash,
+      proposalId,
+      candidateHash,
+    ],
+  );
+
+  const prev = eligibleRes.rows[0];
+  if (prev !== undefined) {
+    const priorPrev = eligibleRes.rows[1] ?? null;
+    const updRes = await client.query<{ readonly version: string | number }>(
+      `UPDATE opc.system_scope_baseline
+       SET current_baseline_hash = $3,
+           active_release_ref = $4,
+           active_proposal_id = $5,
+           active_artifact_ref = $6,
+           active_artifact_sha256 = $7,
+           previous_baseline_hash = $8,
+           previous_release_ref = $9,
+           previous_proposal_id = $10,
+           scope_halted = false,
+           version = version + 1,
+           updated_at = clock_timestamp()
+       WHERE company_id = $1
+         AND scope_ref = $2
+         AND active_proposal_id = $11
+         AND version = $12
+       RETURNING version`,
+      [
+        targetCompanyId,
+        scopeRef,
+        prev.baseline_hash,
+        prev.release_ref,
+        prev.proposal_id,
+        prev.artifact_ref,
+        prev.artifact_sha256,
+        priorPrev?.baseline_hash ?? null,
+        priorPrev?.release_ref ?? null,
+        priorPrev?.proposal_id ?? null,
+        activeProposalId,
+        expectedVersion,
+      ],
+    );
+    return {
+      restored: updRes.rows.length > 0,
+      scopeHalted: false,
+      restoredBaselineHash: prev.baseline_hash,
+      restoredProposalId: prev.proposal_id,
+    };
+  }
+
+  // No eligible non-quarantined predecessor remains: fail closed by halting scope and non-terminal canaries
+  const haltRes = await client.query<{ readonly version: string | number }>(
+    `UPDATE opc.system_scope_baseline
+     SET active_proposal_id = NULL,
+         active_artifact_ref = NULL,
+         active_artifact_sha256 = NULL,
+         previous_baseline_hash = NULL,
+         previous_release_ref = NULL,
+         previous_proposal_id = NULL,
+         scope_halted = true,
+         version = version + 1,
+         updated_at = clock_timestamp()
+     WHERE company_id = $1
+       AND scope_ref = $2
+       AND active_proposal_id = $3
+       AND version = $4
+     RETURNING version`,
+    [targetCompanyId, scopeRef, activeProposalId, expectedVersion],
+  );
+
+  if (haltRes.rows.length > 0) {
+    const activeCanaryRows = await client.query<{ readonly id: string }>(
+      `SELECT crs.id
+       FROM opc.canary_rollout_state crs
+       JOIN opc.system_change_proposal scp
+         ON scp.company_id = crs.company_id
+        AND scp.id = crs.proposal_id
+       WHERE crs.company_id = $1
+         AND scp.scope_ref = $2
+         AND crs.status IN ('CANARY_ACTIVE', 'EXPANDING')
+       ORDER BY crs.id ASC
+       FOR UPDATE OF crs`,
+      [targetCompanyId, scopeRef],
+    );
+    if (activeCanaryRows.rows.length > 0) {
+      await client.query(
+        `UPDATE opc.canary_rollout_state
+         SET status = 'HALTED_MIGRATION',
+             current_traffic_bps = 0,
+             fenced_worker_epoch = fenced_worker_epoch + 1,
+             rollback_reason = COALESCE(rollback_reason, 'scope_halted_no_eligible_predecessor'),
+             version = version + 1,
+             updated_at = clock_timestamp()
+         WHERE company_id = $1
+           AND id = ANY($2::uuid[])
+           AND status IN ('CANARY_ACTIVE', 'EXPANDING')`,
+        [targetCompanyId, activeCanaryRows.rows.map((r) => r.id)],
+      );
+    }
+  }
+
+  return {
+    restored: false,
+    scopeHalted: true,
+    restoredBaselineHash: null,
+    restoredProposalId: null,
+  };
+}
+
+async function loadOverlappingMutexRolloutsInTx(
+  client: PoolClient,
+  targetCompanyId: CompanyId,
+  mutexGroup: string,
+  excludeProposalId: string,
+): Promise<readonly OverlappingMutexRolloutRef[]> {
+  const res = await client.query<{
+    readonly rollout_id: string;
+    readonly proposal_id: string;
+    readonly candidate_hash: string | null;
+  }>(
+    `SELECT crs.id AS rollout_id, crs.proposal_id, scp.candidate_hash
+     FROM opc.canary_rollout_state crs
+     JOIN opc.system_change_proposal scp
+       ON scp.company_id = crs.company_id
+      AND scp.id = crs.proposal_id
+     WHERE crs.company_id = $1
+       AND crs.mutex_group = $2
+       AND crs.proposal_id <> $3
+       AND crs.status IN ('CANARY_ACTIVE', 'EXPANDING', 'HALTED_MIGRATION')
+     ORDER BY crs.id ASC
+     FOR SHARE OF crs`,
+    [targetCompanyId, mutexGroup, excludeProposalId],
+  );
+  return res.rows.map((row) => ({
+    rolloutId: row.rollout_id,
+    proposalId: row.proposal_id,
+    candidateHash: row.candidate_hash,
+  }));
+}
+
+async function verifyCombinedRegressionAttestationInTx(
+  client: PoolClient,
+  params: {
+    readonly companyId: CompanyId;
+    readonly attestationId: string;
+    readonly expectedMutexGroup: string;
+    readonly requiredProposals: readonly {
+      readonly proposalId: string;
+      readonly candidateHash: string | null;
+    }[];
+    readonly audit: {
+      readonly principalId: PrincipalId;
+      readonly operation: 'PublishCapability' | 'RouteOrgRequest';
+      readonly targetType: 'system_change_proposal' | 'canary_rollout_state';
+      readonly targetId: string;
+    };
+    readonly setDeniedAudit: (entry: DeniedAuditEntry) => void;
+  },
+): Promise<RawCombinedRegressionAttestationRow> {
+  const res = await client.query<
+    RawCombinedRegressionAttestationRow & { readonly verifier_kind: ActorKind }
+  >(
+    `SELECT cra.id, cra.company_id, cra.mutex_group, cra.covered_proposals_json,
+            cra.network_mode, cra.prod_creds_present, cra.firewall_passed,
+            cra.sample_size, cra.observed_passes, cra.unknown_count,
+            cra.verdict, cra.verifier_principal_id, p.kind AS verifier_kind
+     FROM opc.combined_regression_attestation cra
+     JOIN opc.principal p
+       ON p.company_id = cra.company_id
+      AND p.id = cra.verifier_principal_id
+     WHERE cra.company_id = $1 AND cra.id = $2`,
+    [params.companyId, params.attestationId],
+  );
+  const row = res.rows[0];
+  const denyAndThrow = (
+    code: 'FORBIDDEN' | 'CONFLICT_CAS',
+    reason: string,
+    extra: Record<string, unknown> = {},
+  ): never => {
+    params.setDeniedAudit({
+      companyId: params.companyId,
+      principalId: params.audit.principalId,
+      operation: params.audit.operation,
+      targetType: params.audit.targetType,
+      targetId: params.audit.targetId,
+      reason,
+      metadata: {
+        combinedRegressionAttestationId: params.attestationId,
+        expectedMutexGroup: params.expectedMutexGroup,
+        ...extra,
+      },
+    });
+    throw new OpcError(code, reason, {
+      combinedRegressionAttestationId: params.attestationId,
+      expectedMutexGroup: params.expectedMutexGroup,
+      ...extra,
+    });
+  };
+
+  if (row === undefined) {
+    return denyAndThrow(
+      'FORBIDDEN',
+      `Combined regression attestation '${params.attestationId}' not found in tenant`,
+    );
+  }
+  if (row.verifier_kind === 'agent') {
+    return denyAndThrow(
+      'FORBIDDEN',
+      'Combined regression attestation verifier principal cannot be kind agent',
+    );
+  }
+  if (row.mutex_group !== params.expectedMutexGroup) {
+    return denyAndThrow(
+      'CONFLICT_CAS',
+      `Combined regression attestation mutexGroup '${row.mutex_group}' does not match '${params.expectedMutexGroup}'`,
+      { attestationMutexGroup: row.mutex_group },
+    );
+  }
+  const sampleSize = parseSafeIntColumn(row.sample_size, 'combined_regression_attestation.sample_size');
+  const observedPasses = parseSafeIntColumn(
+    row.observed_passes,
+    'combined_regression_attestation.observed_passes',
+  );
+  const unknownCount = parseSafeIntColumn(
+    row.unknown_count,
+    'combined_regression_attestation.unknown_count',
+  );
+  if (
+    row.verdict !== 'PASS' ||
+    !row.firewall_passed ||
+    row.network_mode !== 'none' ||
+    row.prod_creds_present !== false ||
+    unknownCount !== 0 ||
+    sampleSize <= 0 ||
+    observedPasses <= 0 ||
+    observedPasses > sampleSize
+  ) {
+    return denyAndThrow('FORBIDDEN', 'Combined regression attestation did not cleanly pass sandbox CI gates', {
+      verdict: row.verdict,
+      firewallPassed: row.firewall_passed,
+      networkMode: row.network_mode,
+      prodCredsPresent: row.prod_creds_present,
+      sampleSize,
+      observedPasses,
+      unknownCount,
+    });
+  }
+
+  if (!Array.isArray(row.covered_proposals_json)) {
+    return denyAndThrow('FORBIDDEN', 'Combined regression attestation covered_proposals_json is malformed');
+  }
+  const coveredMap = new Map<string, string>();
+  for (const item of row.covered_proposals_json) {
+    if (!isPlainRecord(item)) {
+      continue;
+    }
+    const rawPropId = item['proposalId'];
+    const rawCandHash = item['candidateHash'];
+    if (
+      typeof rawPropId !== 'string' ||
+      !UUID_PATTERN.test(rawPropId) ||
+      typeof rawCandHash !== 'string' ||
+      !SHA256_HEX_PATTERN.test(rawCandHash)
+    ) {
+      continue;
+    }
+    const key = rawPropId.toLowerCase();
+    const hashLower = rawCandHash.toLowerCase();
+    const existingHash = coveredMap.get(key);
+    if (existingHash !== undefined && existingHash !== hashLower) {
+      return denyAndThrow(
+        'CONFLICT_CAS',
+        `Combined regression attestation contains conflicting candidateHash entries for proposal '${rawPropId}'`,
+      );
+    }
+    coveredMap.set(key, hashLower);
+  }
+
+  const missingOrStale: string[] = [];
+  for (const reqProp of params.requiredProposals) {
+    const reqHash = reqProp.candidateHash?.toLowerCase() ?? null;
+    const coveredHash = coveredMap.get(reqProp.proposalId.toLowerCase());
+    if (reqHash === null || coveredHash === undefined || coveredHash !== reqHash) {
+      missingOrStale.push(reqProp.proposalId);
+    }
+  }
+  if (missingOrStale.length > 0) {
+    return denyAndThrow(
+      'CONFLICT_CAS',
+      'Combined regression attestation is stale or partial and does not cover all live overlapping mutex candidates',
+      { missingOrStaleProposalIds: missingOrStale },
+    );
+  }
+
+  return row;
+}
+
+async function verifyCostEvidenceRefsInTx(
+  client: PoolClient,
+  params: {
+    readonly companyId: CompanyId;
+    readonly scopeRef: string;
+    readonly rawScopeRef: string;
+    readonly evidenceRefs: readonly string[];
+    readonly requireAllVerified: boolean;
+  },
+): Promise<{ readonly valid: boolean; readonly rejectedRefs: readonly string[] }> {
+  const rejectedRefs: string[] = [];
+
+  for (const ref of params.evidenceRefs) {
+    const colonIdx = ref.indexOf(':');
+    if (colonIdx <= 0) {
+      if (params.requireAllVerified) {
+        rejectedRefs.push(ref);
+      }
+      continue;
+    }
+
+    const prefix = ref.slice(0, colonIdx).toLowerCase();
+    const suffix = ref.slice(colonIdx + 1).trim();
+    if (suffix.length === 0) {
+      rejectedRefs.push(ref);
+      continue;
+    }
+
+    if (prefix === 'system_scope_baseline') {
+      const normalizedSuffix = canonicalizeRelativeScopeRef(suffix);
+      if (normalizedSuffix !== params.scopeRef && suffix !== params.rawScopeRef) {
+        rejectedRefs.push(ref);
+        continue;
+      }
+      const res = await client.query<{ readonly exists: number }>(
+        `SELECT 1 AS exists
+         FROM opc.system_scope_baseline
+         WHERE company_id = $1 AND scope_ref = $2
+         LIMIT 1`,
+        [params.companyId, params.scopeRef],
+      );
+      if (res.rows.length === 0) {
+        rejectedRefs.push(ref);
+      }
+      continue;
+    }
+
+    const targetTable = COST_EVIDENCE_UUID_TABLE_MAP[prefix];
+    if (targetTable !== undefined) {
+      if (!UUID_PATTERN.test(suffix)) {
+        rejectedRefs.push(ref);
+        continue;
+      }
+      const res = await client.query<{ readonly exists: number }>(
+        `SELECT 1 AS exists FROM ${targetTable} WHERE company_id = $1 AND id = $2 LIMIT 1`,
+        [params.companyId, suffix],
+      );
+      if (res.rows.length === 0) {
+        rejectedRefs.push(ref);
+      }
+      continue;
+    }
+
+    if (params.requireAllVerified) {
+      rejectedRefs.push(ref);
+    }
+  }
+
+  return {
+    valid: rejectedRefs.length === 0,
+    rejectedRefs,
+  };
+}
+
+function matchesNormalizedScopeCandidate(
+  candidate: string | null | undefined,
+  normalizedScopeRef: string,
+  rawScopeRef: string,
+): boolean {
+  if (candidate === null || candidate === undefined) {
+    return false;
+  }
+  const trimmed = candidate.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  if (trimmed === normalizedScopeRef || trimmed === rawScopeRef) {
+    return true;
+  }
+  try {
+    return canonicalizeRelativeScopeRef(trimmed) === normalizedScopeRef;
+  } catch {
+    return false;
+  }
+}
+
+function computeDerivedObservationWindowSeconds(
+  minStartMs: number | null,
+  maxEndMs: number | null,
+): number {
+  if (minStartMs === null || maxEndMs === null || maxEndMs <= minStartMs) {
+    return 1;
+  }
+  const spanSeconds = Math.ceil((maxEndMs - minStartMs) / 1000);
+  return Math.max(1, Math.min(PG_INT4_MAX, spanSeconds));
+}
+
+async function resolveMeasuredCohortCostAndSampleInTx(
+  client: PoolClient,
+  params: {
+    readonly companyId: CompanyId;
+    readonly role: CostMeasurementRole;
+    readonly sourceKind: 'MEASURED_LEDGER' | 'EXPERIMENT_OUTCOME';
+    readonly targetHash: string;
+    readonly proposalId: SystemChangeProposalId | null;
+    readonly workloadUnitKey: string;
+    readonly requestedSampleSize: number | undefined;
+    readonly requestedObservationWindowSeconds: number | undefined;
+    readonly usageEntryIds: readonly string[];
+    readonly sloSnapshotIds: readonly string[];
+    readonly experimentOutcomeIds: readonly string[];
+    readonly experimentId: string | undefined;
+    readonly variantId: string | undefined;
+    readonly actorPrincipalId: PrincipalId;
+    readonly scopeRef: string;
+    readonly rawScopeRef: string;
+    readonly setDeniedAudit: (entry: DeniedAuditEntry) => void;
+  },
+): Promise<{
+  readonly directExecutionMicroUsd: MicroUsd;
+  readonly sampleSize: number;
+  readonly observationWindowSeconds: number;
+  readonly derivedRefs: readonly string[];
+}> {
+  const derivedRefs: string[] = [];
+  const denyCohort = (
+    code: 'FORBIDDEN' | 'CONFLICT_CAS' | 'VALIDATION_ERROR',
+    reason: string,
+    extra: Record<string, unknown> = {},
+  ): never => {
+    params.setDeniedAudit({
+      companyId: params.companyId,
+      principalId: params.actorPrincipalId,
+      operation: 'PublishCapability',
+      targetType: 'cost_measurement_record',
+      targetId: params.proposalId ?? params.scopeRef,
+      reason,
+      metadata: {
+        action: 'record_cost_measurement',
+        role: params.role,
+        sourceKind: params.sourceKind,
+        scopeRef: params.scopeRef,
+        targetHash: params.targetHash,
+        proposalId: params.proposalId,
+        workloadUnitKey: params.workloadUnitKey,
+        ...extra,
+      },
+    });
+    throw new OpcError(code, reason, {
+      role: params.role,
+      sourceKind: params.sourceKind,
+      scopeRef: params.scopeRef,
+      ...extra,
+    });
+  };
+
+  if (params.sourceKind === 'MEASURED_LEDGER') {
+    if (params.usageEntryIds.length === 0) {
+      return denyCohort(
+        'VALIDATION_ERROR',
+        'MEASURED_LEDGER cost measurement requires non-empty usageEntryIds',
+      );
+    }
+    if (params.role === 'CANDIDATE' && params.sloSnapshotIds.length > 0) {
+      return denyCohort(
+        'FORBIDDEN',
+        'Unattributed sloSnapshotIds cannot be used for CANDIDATE MEASURED_LEDGER cost derivation',
+        { sloSnapshotIds: params.sloSnapshotIds },
+      );
+    }
+
+    const usageRes = await client.query<{
+      readonly usage_entry_id: string;
+      readonly usage_amount: string | number | bigint;
+      readonly usage_task_id: string | null;
+      readonly usage_step_id: string | null;
+      readonly usage_business_scope: string | null;
+      readonly usage_executed_release_hash: string | null;
+      readonly usage_metadata_json: unknown;
+      readonly usage_created_at: Date | string;
+      readonly run_id: string | null;
+      readonly run_task_id: string | null;
+      readonly run_step_id: string | null;
+      readonly run_canary_proposal_id: string | null;
+      readonly run_executed_release_hash: string | null;
+      readonly run_started_at: Date | string | null;
+      readonly run_ended_at: Date | string | null;
+      readonly step_capability_ref: string | null;
+      readonly task_business_scope: string | null;
+      readonly task_metadata_json: unknown;
+      readonly rollout_proposal_id: string | null;
+    }>(
+      `SELECT
+         ue.id AS usage_entry_id,
+         ue.amount AS usage_amount,
+         ue.task_id AS usage_task_id,
+         ue.step_id AS usage_step_id,
+         ue.business_scope AS usage_business_scope,
+         ue.executed_release_hash AS usage_executed_release_hash,
+         ue.metadata_json AS usage_metadata_json,
+         ue.created_at AS usage_created_at,
+         r.id AS run_id,
+         r.task_id AS run_task_id,
+         r.step_id AS run_step_id,
+         r.canary_proposal_id AS run_canary_proposal_id,
+         r.executed_release_hash AS run_executed_release_hash,
+         r.started_at AS run_started_at,
+         r.ended_at AS run_ended_at,
+         s.capability_ref AS step_capability_ref,
+         t.business_scope AS task_business_scope,
+         t.metadata_json AS task_metadata_json,
+         crs.proposal_id AS rollout_proposal_id
+       FROM opc.usage_entry ue
+       LEFT JOIN LATERAL (
+         SELECT r_cand.*
+         FROM opc.run r_cand
+         WHERE r_cand.company_id = ue.company_id
+           AND (
+             (
+               (ue.metadata_json->>'runId') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+               AND r_cand.id = (ue.metadata_json->>'runId')::uuid
+             )
+             OR (
+               NOT COALESCE((ue.metadata_json->>'runId') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', false)
+               AND ue.step_id IS NOT NULL
+               AND r_cand.step_id = ue.step_id
+             )
+           )
+         ORDER BY
+           CASE
+             WHEN ue.executed_release_hash IS NOT NULL
+              AND r_cand.executed_release_hash = ue.executed_release_hash THEN 0
+             ELSE 1
+           END,
+           r_cand.attempt_no DESC,
+           r_cand.updated_at DESC,
+           r_cand.id DESC
+         LIMIT 1
+       ) r ON true
+       LEFT JOIN opc.step s
+         ON s.company_id = ue.company_id
+        AND s.id = COALESCE(ue.step_id, r.step_id)
+       LEFT JOIN opc.task t
+         ON t.company_id = ue.company_id
+        AND t.id = COALESCE(ue.task_id, r.task_id, s.task_id)
+       LEFT JOIN opc.canary_rollout_state crs
+         ON crs.company_id = r.company_id
+        AND crs.id = r.canary_rollout_id
+       WHERE ue.company_id = $1
+         AND ue.id = ANY($2::uuid[])`,
+      [params.companyId, [...params.usageEntryIds]],
+    );
+    if (usageRes.rows.length !== params.usageEntryIds.length) {
+      throw new OpcError(
+        'NOT_FOUND_OR_FORBIDDEN',
+        'One or more usageEntryIds do not exist within this company',
+      );
+    }
+
+    let totalMicroUsd = 0n;
+    const distinctRunIds = new Set<string>();
+    let minStartMs: number | null = null;
+    let maxEndMs: number | null = null;
+
+    for (const row of usageRes.rows) {
+      if (row.run_id === null) {
+        return denyCohort(
+          'FORBIDDEN',
+          `Usage entry '${row.usage_entry_id}' does not belong to a verified opc.run`,
+          { usageEntryId: row.usage_entry_id },
+        );
+      }
+      if (
+        (row.usage_step_id !== null &&
+          row.run_step_id !== null &&
+          row.usage_step_id.toLowerCase() !== row.run_step_id.toLowerCase()) ||
+        (row.usage_task_id !== null &&
+          row.run_task_id !== null &&
+          row.usage_task_id.toLowerCase() !== row.run_task_id.toLowerCase())
+      ) {
+        return denyCohort(
+          'FORBIDDEN',
+          `Usage entry '${row.usage_entry_id}' step/task provenance conflicts with linked run '${row.run_id}'`,
+          { usageEntryId: row.usage_entry_id, runId: row.run_id },
+        );
+      }
+
+      const scopeMatched =
+        matchesNormalizedScopeCandidate(row.step_capability_ref, params.scopeRef, params.rawScopeRef) ||
+        matchesNormalizedScopeCandidate(row.task_business_scope, params.scopeRef, params.rawScopeRef) ||
+        matchesNormalizedScopeCandidate(
+          row.usage_business_scope,
+          params.scopeRef,
+          params.rawScopeRef,
+        );
+      if (!scopeMatched) {
+        return denyCohort(
+          'FORBIDDEN',
+          `Usage entry '${row.usage_entry_id}' scope does not match '${params.scopeRef}'`,
+          {
+            usageEntryId: row.usage_entry_id,
+            stepCapabilityRef: row.step_capability_ref,
+            taskBusinessScope: row.task_business_scope,
+            usageBusinessScope: row.usage_business_scope,
+          },
+        );
+      }
+
+      if (
+        row.usage_executed_release_hash !== null &&
+        row.run_executed_release_hash !== null &&
+        row.usage_executed_release_hash.toLowerCase() !==
+          row.run_executed_release_hash.toLowerCase()
+      ) {
+        return denyCohort(
+          'CONFLICT_CAS',
+          `Usage entry '${row.usage_entry_id}' executed_release_hash conflicts with run '${row.run_id}' executed_release_hash`,
+          {
+            usageEntryId: row.usage_entry_id,
+            runId: row.run_id,
+            usageReleaseHash: row.usage_executed_release_hash,
+            runReleaseHash: row.run_executed_release_hash,
+          },
+        );
+      }
+
+      const effectiveReleaseHash =
+        row.usage_executed_release_hash ?? row.run_executed_release_hash;
+      if (effectiveReleaseHash === null) {
+        return denyCohort(
+          'FORBIDDEN',
+          `Usage entry '${row.usage_entry_id}' and run '${row.run_id}' lack explicit executed_release_hash provenance`,
+          { usageEntryId: row.usage_entry_id, runId: row.run_id },
+        );
+      }
+      if (effectiveReleaseHash.toLowerCase() !== params.targetHash.toLowerCase()) {
+        return denyCohort(
+          'CONFLICT_CAS',
+          `Usage entry '${row.usage_entry_id}' executed_release_hash '${effectiveReleaseHash}' does not match measurement targetHash '${params.targetHash}'`,
+          {
+            usageEntryId: row.usage_entry_id,
+            runId: row.run_id,
+            actualReleaseHash: effectiveReleaseHash,
+          },
+        );
+      }
+
+      if (params.role === 'CANDIDATE') {
+        if (
+          row.run_canary_proposal_id !== null &&
+          row.rollout_proposal_id !== null &&
+          row.run_canary_proposal_id.toLowerCase() !== row.rollout_proposal_id.toLowerCase()
+        ) {
+          return denyCohort(
+            'FORBIDDEN',
+            `Run '${row.run_id}' has conflicting canary_proposal_id vs rollout proposal_id`,
+            { usageEntryId: row.usage_entry_id, runId: row.run_id },
+          );
+        }
+        const effectiveProposalId = row.run_canary_proposal_id ?? row.rollout_proposal_id;
+        if (
+          effectiveProposalId === null ||
+          params.proposalId === null ||
+          effectiveProposalId.toLowerCase() !== params.proposalId.toLowerCase()
+        ) {
+          return denyCohort(
+            'FORBIDDEN',
+            `CANDIDATE usage entry '${row.usage_entry_id}' run '${row.run_id}' is not attributed to proposal '${String(params.proposalId)}'`,
+            {
+              usageEntryId: row.usage_entry_id,
+              runId: row.run_id,
+              runProposalId: effectiveProposalId,
+            },
+          );
+        }
+      }
+
+      const usageMeta = isPlainRecord(row.usage_metadata_json) ? row.usage_metadata_json : {};
+      const taskMeta = isPlainRecord(row.task_metadata_json) ? row.task_metadata_json : {};
+      const rawUsageRunId = usageMeta['runId'];
+      if (
+        rawUsageRunId !== undefined &&
+        rawUsageRunId !== null &&
+        (typeof rawUsageRunId !== 'string' ||
+          rawUsageRunId.toLowerCase() !== row.run_id.toLowerCase())
+      ) {
+        return denyCohort(
+          'FORBIDDEN',
+          `Usage entry '${row.usage_entry_id}' metadata runId '${String(rawUsageRunId)}' conflicts with linked run '${row.run_id}'`,
+          { usageEntryId: row.usage_entry_id, runId: row.run_id, metaRunId: rawUsageRunId },
+        );
+      }
+      const usageWorkload = usageMeta['workloadUnitKey'];
+      if (
+        usageWorkload !== undefined &&
+        usageWorkload !== null &&
+        usageWorkload !== params.workloadUnitKey
+      ) {
+        return denyCohort(
+          'FORBIDDEN',
+          `Usage entry '${row.usage_entry_id}' metadata workloadUnitKey '${String(usageWorkload)}' does not match '${params.workloadUnitKey}'`,
+          { usageEntryId: row.usage_entry_id, actualWorkloadUnitKey: usageWorkload },
+        );
+      }
+      const taskWorkload = taskMeta['workloadUnitKey'];
+      if (
+        taskWorkload !== undefined &&
+        taskWorkload !== null &&
+        taskWorkload !== params.workloadUnitKey
+      ) {
+        return denyCohort(
+          'FORBIDDEN',
+          `Task for usage entry '${row.usage_entry_id}' workloadUnitKey '${String(taskWorkload)}' does not match '${params.workloadUnitKey}'`,
+          { usageEntryId: row.usage_entry_id, actualWorkloadUnitKey: taskWorkload },
+        );
+      }
+
+      distinctRunIds.add(row.run_id);
+      totalMicroUsd += parseBigIntColumn(row.usage_amount, 'usage_entry.amount');
+
+      const createdMs = parseTimestampColumn(row.usage_created_at, 'usage_entry.created_at').ms;
+      const startMs =
+        row.run_started_at !== null
+          ? parseTimestampColumn(row.run_started_at, 'run.started_at').ms
+          : createdMs;
+      const rawEndMs =
+        row.run_ended_at !== null
+          ? parseTimestampColumn(row.run_ended_at, 'run.ended_at').ms
+          : createdMs;
+      const endMs = rawEndMs >= startMs ? rawEndMs : startMs;
+      minStartMs = minStartMs === null || startMs < minStartMs ? startMs : minStartMs;
+      maxEndMs = maxEndMs === null || endMs > maxEndMs ? endMs : maxEndMs;
+
+      derivedRefs.push(`usage_entry:${row.usage_entry_id}`);
+      derivedRefs.push(`run:${row.run_id}`);
+    }
+
+    if (params.sloSnapshotIds.length > 0) {
+      const sloRes = await client.query<{
+        readonly id: string;
+        readonly cold_start_cost_micro_usd: string | number | bigint;
+        readonly reuse_cost_micro_usd: string | number | bigint;
+        readonly window_business_scope: string;
+      }>(
+        `SELECT sos.id,
+                sos.cold_start_cost_micro_usd,
+                sos.reuse_cost_micro_usd,
+                ow.business_scope AS window_business_scope
+         FROM opc.slo_observation_snapshot sos
+         JOIN opc.operation_window ow
+           ON ow.company_id = sos.company_id
+          AND ow.id = sos.window_id
+         WHERE sos.company_id = $1
+           AND sos.id = ANY($2::uuid[])`,
+        [params.companyId, [...params.sloSnapshotIds]],
+      );
+      if (sloRes.rows.length !== params.sloSnapshotIds.length) {
+        throw new OpcError(
+          'NOT_FOUND_OR_FORBIDDEN',
+          'One or more sloSnapshotIds do not exist within this company',
+        );
+      }
+      for (const row of sloRes.rows) {
+        if (
+          !matchesNormalizedScopeCandidate(
+            row.window_business_scope,
+            params.scopeRef,
+            params.rawScopeRef,
+          )
+        ) {
+          return denyCohort(
+            'FORBIDDEN',
+            `SLO snapshot '${row.id}' operation_window.business_scope '${row.window_business_scope}' does not match '${params.scopeRef}'`,
+            { sloSnapshotId: row.id, windowBusinessScope: row.window_business_scope },
+          );
+        }
+        totalMicroUsd +=
+          parseBigIntColumn(
+            row.cold_start_cost_micro_usd,
+            'slo_observation_snapshot.cold_start_cost_micro_usd',
+          ) +
+          parseBigIntColumn(
+            row.reuse_cost_micro_usd,
+            'slo_observation_snapshot.reuse_cost_micro_usd',
+          );
+        derivedRefs.push(`slo_snapshot:${row.id}`);
+      }
+    }
+
+    if (totalMicroUsd < 0n) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `Derived MEASURED_LEDGER directExecutionMicroUsd cannot be negative (${totalMicroUsd.toString()})`,
+      );
+    }
+
+    const derivedSampleSize = distinctRunIds.size;
+    if (
+      params.requestedSampleSize !== undefined &&
+      params.requestedSampleSize !== derivedSampleSize
+    ) {
+      return denyCohort(
+        'FORBIDDEN',
+        `Requested sampleSize (${params.requestedSampleSize}) does not match DB-derived distinct run count (${derivedSampleSize})`,
+        {
+          requestedSampleSize: params.requestedSampleSize,
+          derivedSampleSize,
+        },
+      );
+    }
+
+    const derivedSpanSeconds = computeDerivedObservationWindowSeconds(minStartMs, maxEndMs);
+    if (
+      params.requestedObservationWindowSeconds !== undefined &&
+      params.requestedObservationWindowSeconds > derivedSpanSeconds
+    ) {
+      return denyCohort(
+        'FORBIDDEN',
+        `Requested observationWindowSeconds (${params.requestedObservationWindowSeconds}) exceeds verified DB cohort span (${derivedSpanSeconds}s)`,
+        {
+          requestedObservationWindowSeconds: params.requestedObservationWindowSeconds,
+          derivedObservationWindowSeconds: derivedSpanSeconds,
+        },
+      );
+    }
+
+    return {
+      directExecutionMicroUsd: nonNegativeMicroUsd(totalMicroUsd),
+      sampleSize: derivedSampleSize,
+      observationWindowSeconds:
+        params.requestedObservationWindowSeconds ?? derivedSpanSeconds,
+      derivedRefs: [...new Set(derivedRefs)],
+    };
+  }
+
+  // sourceKind === 'EXPERIMENT_OUTCOME'
+  interface JoinedExperimentOutcomeRow {
+    readonly eo_id: string;
+    readonly execution_id: string | null;
+    readonly eae_id: string | null;
+    readonly eae_target_release_hash: string | null;
+    readonly eae_proposal_id: string | null;
+    readonly eae_scope_ref: string | null;
+    readonly eae_workload_unit_key: string | null;
+    readonly eae_direct_inference_micro_usd: string | number | bigint | null;
+    readonly eae_embedding_micro_usd: string | number | bigint | null;
+    readonly eae_tool_sandbox_micro_usd: string | number | bigint | null;
+    readonly eae_retry_failure_micro_usd: string | number | bigint | null;
+    readonly eae_verification_micro_usd: string | number | bigint | null;
+    readonly eae_recorded_at: Date | string | null;
+  }
+
+  let outcomeRows: JoinedExperimentOutcomeRow[];
+
+  if (params.experimentOutcomeIds.length > 0) {
+    const res = await client.query<JoinedExperimentOutcomeRow>(
+      `SELECT
+         eo.id AS eo_id,
+         eo.execution_id,
+         eae.id AS eae_id,
+         eae.target_release_hash AS eae_target_release_hash,
+         eae.proposal_id AS eae_proposal_id,
+         eae.scope_ref AS eae_scope_ref,
+         eae.workload_unit_key AS eae_workload_unit_key,
+         eae.direct_inference_micro_usd AS eae_direct_inference_micro_usd,
+         eae.embedding_micro_usd AS eae_embedding_micro_usd,
+         eae.tool_sandbox_micro_usd AS eae_tool_sandbox_micro_usd,
+         eae.retry_failure_micro_usd AS eae_retry_failure_micro_usd,
+         eae.verification_micro_usd AS eae_verification_micro_usd,
+         eae.recorded_at AS eae_recorded_at
+       FROM opc.experiment_outcome eo
+       LEFT JOIN opc.experiment_arm_execution eae
+         ON eae.company_id = eo.company_id
+        AND eae.id = eo.execution_id
+       WHERE eo.company_id = $1
+         AND eo.id = ANY($2::uuid[])
+         AND ($3::uuid IS NULL OR eo.experiment_id = $3)
+         AND ($4::uuid IS NULL OR eo.variant_id = $4)`,
+      [
+        params.companyId,
+        [...params.experimentOutcomeIds],
+        params.experimentId ?? null,
+        params.variantId ?? null,
+      ],
+    );
+    if (res.rows.length !== params.experimentOutcomeIds.length) {
+      throw new OpcError(
+        'NOT_FOUND_OR_FORBIDDEN',
+        'One or more experimentOutcomeIds do not exist or do not match the specified experiment/variant',
+      );
+    }
+    outcomeRows = res.rows;
+  } else {
+    const varRes = await client.query<{ readonly id: string }>(
+      `SELECT id
+       FROM opc.experiment_variant
+       WHERE company_id = $1 AND experiment_id = $2 AND id = $3`,
+      [params.companyId, params.experimentId!, params.variantId!],
+    );
+    if (varRes.rows.length === 0) {
+      throw new OpcError(
+        'NOT_FOUND_OR_FORBIDDEN',
+        'Experiment variant not found or access denied',
+      );
+    }
+    const res = await client.query<JoinedExperimentOutcomeRow>(
+      `SELECT
+         eo.id AS eo_id,
+         eo.execution_id,
+         eae.id AS eae_id,
+         eae.target_release_hash AS eae_target_release_hash,
+         eae.proposal_id AS eae_proposal_id,
+         eae.scope_ref AS eae_scope_ref,
+         eae.workload_unit_key AS eae_workload_unit_key,
+         eae.direct_inference_micro_usd AS eae_direct_inference_micro_usd,
+         eae.embedding_micro_usd AS eae_embedding_micro_usd,
+         eae.tool_sandbox_micro_usd AS eae_tool_sandbox_micro_usd,
+         eae.retry_failure_micro_usd AS eae_retry_failure_micro_usd,
+         eae.verification_micro_usd AS eae_verification_micro_usd,
+         eae.recorded_at AS eae_recorded_at
+       FROM opc.experiment_outcome eo
+       LEFT JOIN opc.experiment_arm_execution eae
+         ON eae.company_id = eo.company_id
+        AND eae.id = eo.execution_id
+       WHERE eo.company_id = $1
+         AND eo.experiment_id = $2
+         AND eo.variant_id = $3
+       ORDER BY eo.created_at ASC, eo.id ASC`,
+      [params.companyId, params.experimentId!, params.variantId!],
+    );
+    outcomeRows = res.rows;
+    if (outcomeRows.length === 0) {
+      return denyCohort(
+        'FORBIDDEN',
+        'Experiment variant has zero recorded outcomes with execution provenance',
+        {
+          experimentId: params.experimentId,
+          variantId: params.variantId,
+        },
+      );
+    }
+  }
+
+  const verifiedExecutions = new Map<string, { readonly cost: bigint; readonly recordedMs: number }>();
+  for (const row of outcomeRows) {
+    if (row.execution_id === null || row.eae_id === null || row.eae_recorded_at === null) {
+      return denyCohort(
+        'FORBIDDEN',
+        `Experiment outcome '${row.eo_id}' lacks verified experiment_arm_execution provenance`,
+        { experimentOutcomeId: row.eo_id },
+      );
+    }
+    if (!matchesNormalizedScopeCandidate(row.eae_scope_ref, params.scopeRef, params.rawScopeRef)) {
+      return denyCohort(
+        'FORBIDDEN',
+        `Experiment execution '${row.eae_id}' scope_ref '${String(row.eae_scope_ref)}' does not match '${params.scopeRef}'`,
+        {
+          experimentOutcomeId: row.eo_id,
+          executionId: row.eae_id,
+          actualScopeRef: row.eae_scope_ref,
+        },
+      );
+    }
+    if (row.eae_target_release_hash === null) {
+      return denyCohort(
+        'FORBIDDEN',
+        `Experiment execution '${row.eae_id}' lacks target_release_hash attribution`,
+        { experimentOutcomeId: row.eo_id, executionId: row.eae_id },
+      );
+    }
+    if (row.eae_target_release_hash.toLowerCase() !== params.targetHash.toLowerCase()) {
+      return denyCohort(
+        'CONFLICT_CAS',
+        `Experiment execution '${row.eae_id}' target_release_hash '${row.eae_target_release_hash}' does not match '${params.targetHash}'`,
+        {
+          experimentOutcomeId: row.eo_id,
+          executionId: row.eae_id,
+          actualReleaseHash: row.eae_target_release_hash,
+        },
+      );
+    }
+    if (params.role === 'CANDIDATE') {
+      if (
+        row.eae_proposal_id === null ||
+        params.proposalId === null ||
+        row.eae_proposal_id.toLowerCase() !== params.proposalId.toLowerCase()
+      ) {
+        return denyCohort(
+          'FORBIDDEN',
+          `Experiment execution '${row.eae_id}' proposal_id '${String(row.eae_proposal_id)}' does not match '${String(params.proposalId)}'`,
+          {
+            experimentOutcomeId: row.eo_id,
+            executionId: row.eae_id,
+            actualProposalId: row.eae_proposal_id,
+          },
+        );
+      }
+    }
+    if (
+      row.eae_workload_unit_key !== null &&
+      row.eae_workload_unit_key !== params.workloadUnitKey
+    ) {
+      return denyCohort(
+        'FORBIDDEN',
+        `Experiment execution '${row.eae_id}' workload_unit_key '${row.eae_workload_unit_key}' does not match '${params.workloadUnitKey}'`,
+        {
+          experimentOutcomeId: row.eo_id,
+          executionId: row.eae_id,
+          actualWorkloadUnitKey: row.eae_workload_unit_key,
+        },
+      );
+    }
+
+    if (!verifiedExecutions.has(row.eae_id)) {
+      const execCost =
+        parseBigIntColumn(
+          row.eae_direct_inference_micro_usd!,
+          'experiment_arm_execution.direct_inference_micro_usd',
+        ) +
+        parseBigIntColumn(
+          row.eae_embedding_micro_usd!,
+          'experiment_arm_execution.embedding_micro_usd',
+        ) +
+        parseBigIntColumn(
+          row.eae_tool_sandbox_micro_usd!,
+          'experiment_arm_execution.tool_sandbox_micro_usd',
+        ) +
+        parseBigIntColumn(
+          row.eae_retry_failure_micro_usd!,
+          'experiment_arm_execution.retry_failure_micro_usd',
+        ) +
+        parseBigIntColumn(
+          row.eae_verification_micro_usd!,
+          'experiment_arm_execution.verification_micro_usd',
+        );
+      const recordedMs = parseTimestampColumn(
+        row.eae_recorded_at,
+        'experiment_arm_execution.recorded_at',
+      ).ms;
+      verifiedExecutions.set(row.eae_id, { cost: execCost, recordedMs });
+    }
+
+    derivedRefs.push(`experiment_outcome:${row.eo_id}`);
+    derivedRefs.push(`experiment_arm_execution:${row.eae_id}`);
+  }
+
+  let totalExpMicroUsd = 0n;
+  let minRecordedMs: number | null = null;
+  let maxRecordedMs: number | null = null;
+  for (const entry of verifiedExecutions.values()) {
+    totalExpMicroUsd += entry.cost;
+    minRecordedMs =
+      minRecordedMs === null || entry.recordedMs < minRecordedMs ? entry.recordedMs : minRecordedMs;
+    maxRecordedMs =
+      maxRecordedMs === null || entry.recordedMs > maxRecordedMs ? entry.recordedMs : maxRecordedMs;
+  }
+
+  const derivedSampleSize = verifiedExecutions.size;
+  if (
+    params.requestedSampleSize !== undefined &&
+    params.requestedSampleSize !== derivedSampleSize
+  ) {
+    return denyCohort(
+      'FORBIDDEN',
+      `Requested sampleSize (${params.requestedSampleSize}) does not match DB-derived distinct execution count (${derivedSampleSize})`,
+      {
+        requestedSampleSize: params.requestedSampleSize,
+        derivedSampleSize,
+      },
+    );
+  }
+
+  const derivedSpanSeconds = computeDerivedObservationWindowSeconds(minRecordedMs, maxRecordedMs);
+  if (
+    params.requestedObservationWindowSeconds !== undefined &&
+    params.requestedObservationWindowSeconds > derivedSpanSeconds
+  ) {
+    return denyCohort(
+      'FORBIDDEN',
+      `Requested observationWindowSeconds (${params.requestedObservationWindowSeconds}) exceeds verified experiment execution span (${derivedSpanSeconds}s)`,
+      {
+        requestedObservationWindowSeconds: params.requestedObservationWindowSeconds,
+        derivedObservationWindowSeconds: derivedSpanSeconds,
+      },
+    );
+  }
+
+  return {
+    directExecutionMicroUsd: nonNegativeMicroUsd(totalExpMicroUsd),
+    sampleSize: derivedSampleSize,
+    observationWindowSeconds: params.requestedObservationWindowSeconds ?? derivedSpanSeconds,
+    derivedRefs: [...new Set(derivedRefs)],
+  };
+}
+
+async function loadAndVerifyCostMeasurementPairInTx(
+  client: PoolClient,
+  params: {
+    readonly companyId: CompanyId;
+    readonly baselineMeasurementId: string;
+    readonly candidateMeasurementId: string;
+    readonly scopeRef: string;
+    readonly liveBaselineHash: string;
+    readonly candidateHash: string;
+    readonly proposalId: string;
+    readonly minRequiredSamples: number;
+    readonly approverPrincipalId: PrincipalId;
+    readonly decisionKind: ReleaseDecisionKind;
+    readonly setDeniedAudit: (entry: DeniedAuditEntry) => void;
+  },
+): Promise<{
+  readonly baseline: CostMeasurementRecordView;
+  readonly candidate: CostMeasurementRecordView;
+}> {
+  const baseRes = await client.query<RawCostMeasurementRecordRow>(
+    `SELECT ${COST_MEASUREMENT_RECORD_COLUMNS}
+     FROM opc.cost_measurement_record
+     WHERE company_id = $1 AND id = $2`,
+    [params.companyId, params.baselineMeasurementId],
+  );
+  const rawBase = baseRes.rows[0];
+  if (rawBase === undefined) {
+    throw new OpcError(
+      'NOT_FOUND_OR_FORBIDDEN',
+      `Baseline cost measurement '${params.baselineMeasurementId}' not found or access denied`,
+    );
+  }
+
+  const candRes = await client.query<RawCostMeasurementRecordRow>(
+    `SELECT ${COST_MEASUREMENT_RECORD_COLUMNS}
+     FROM opc.cost_measurement_record
+     WHERE company_id = $1 AND id = $2`,
+    [params.companyId, params.candidateMeasurementId],
+  );
+  const rawCand = candRes.rows[0];
+  if (rawCand === undefined) {
+    throw new OpcError(
+      'NOT_FOUND_OR_FORBIDDEN',
+      `Candidate cost measurement '${params.candidateMeasurementId}' not found or access denied`,
+    );
+  }
+
+  const baseline = mapCostMeasurementRow(rawBase);
+  const candidate = mapCostMeasurementRow(rawCand);
+
+  const denyMeasurement = (
+    code: 'FORBIDDEN' | 'CONFLICT_CAS',
+    reason: string,
+    extra: Record<string, unknown> = {},
+  ): never => {
+    params.setDeniedAudit({
+      companyId: params.companyId,
+      principalId: params.approverPrincipalId,
+      operation: 'PublishCapability',
+      targetType: 'system_change_proposal',
+      targetId: params.proposalId,
+      reason,
+      metadata: {
+        action: 'issue_system_release_decision',
+        decision: params.decisionKind,
+        baselineMeasurementId: params.baselineMeasurementId,
+        candidateMeasurementId: params.candidateMeasurementId,
+        ...extra,
+      },
+    });
+    throw new OpcError(code, reason, {
+      proposalId: params.proposalId,
+      baselineMeasurementId: params.baselineMeasurementId,
+      candidateMeasurementId: params.candidateMeasurementId,
+      ...extra,
+    });
+  };
+
+  if (baseline.role !== 'BASELINE') {
+    denyMeasurement('FORBIDDEN', `baselineMeasurementId must have role BASELINE, got ${baseline.role}`);
+  }
+  if (baseline.scopeRef !== params.scopeRef) {
+    denyMeasurement(
+      'FORBIDDEN',
+      `Baseline cost measurement scopeRef '${baseline.scopeRef}' does not match proposal scopeRef '${params.scopeRef}'`,
+    );
+  }
+  if (baseline.targetHash !== params.liveBaselineHash) {
+    denyMeasurement(
+      'CONFLICT_CAS',
+      `Baseline cost measurement targetHash '${baseline.targetHash}' does not match live baseline '${params.liveBaselineHash}'`,
+      { liveBaselineHash: params.liveBaselineHash, measurementTargetHash: baseline.targetHash },
+    );
+  }
+
+  if (candidate.role !== 'CANDIDATE') {
+    denyMeasurement('FORBIDDEN', `candidateMeasurementId must have role CANDIDATE, got ${candidate.role}`);
+  }
+  if (candidate.scopeRef !== params.scopeRef) {
+    denyMeasurement(
+      'FORBIDDEN',
+      `Candidate cost measurement scopeRef '${candidate.scopeRef}' does not match proposal scopeRef '${params.scopeRef}'`,
+    );
+  }
+  if (candidate.proposalId === null || candidate.proposalId.toLowerCase() !== params.proposalId.toLowerCase()) {
+    denyMeasurement(
+      'FORBIDDEN',
+      `Candidate cost measurement proposalId '${String(candidate.proposalId)}' does not match '${params.proposalId}'`,
+    );
+  }
+  if (candidate.targetHash !== params.candidateHash) {
+    denyMeasurement(
+      'CONFLICT_CAS',
+      `Candidate cost measurement targetHash '${candidate.targetHash}' does not match proposal candidateHash '${params.candidateHash}'`,
+      { expectedCandidateHash: params.candidateHash, measurementTargetHash: candidate.targetHash },
+    );
+  }
+  if (candidate.sourceKind === 'HUMAN_FROZEN_BASELINE') {
+    denyMeasurement(
+      'FORBIDDEN',
+      'Candidate cost measurement cannot use HUMAN_FROZEN_BASELINE sourceKind',
+    );
+  }
+
+  if (baseline.workloadUnitKey !== candidate.workloadUnitKey) {
+    denyMeasurement(
+      'FORBIDDEN',
+      `Baseline workloadUnitKey '${baseline.workloadUnitKey}' does not match candidate workloadUnitKey '${candidate.workloadUnitKey}'`,
+      {
+        baselineWorkloadUnitKey: baseline.workloadUnitKey,
+        candidateWorkloadUnitKey: candidate.workloadUnitKey,
+      },
+    );
+  }
+  if (candidate.sampleSize < params.minRequiredSamples) {
+    denyMeasurement(
+      'FORBIDDEN',
+      `Candidate cost measurement sampleSize (${candidate.sampleSize}) is below minRequiredSamples (${params.minRequiredSamples})`,
+      {
+        candidateSampleSize: candidate.sampleSize,
+        minRequiredSamples: params.minRequiredSamples,
+      },
+    );
+  }
+
+  return { baseline, candidate };
+}
+
 // ============================================================================
 // 1. Human-Only 3-Domain SoD System Release Decision (`PublishCapability`)
 // ============================================================================
@@ -1448,7 +3083,18 @@ async function insertRollbackExecutionLogInTx(
 export async function issueSystemReleaseDecision(
   bus: CommandBus,
   input: IssueSystemReleaseDecisionInput,
+  deps?: IssueSystemReleaseDecisionDeps,
 ): Promise<CommandExecutionResult<IssueSystemReleaseDecisionResult>> {
+  rejectRemovedInputFields(input, [
+    'combinedRegressionPassed',
+    'fullCostComparison',
+    'baselineFullCostMicroUsd',
+    'candidateDirectCostMicroUsd',
+    'candidateExecutionMicroUsd',
+    'candidateMaintenanceMicroUsd',
+    'candidateHumanMinutesCostMicroUsd',
+  ]);
+
   const targetProposalId = systemChangeProposalId(input.proposalId);
   const targetAttestationId = buildAttestationId(input.attestationId);
   const decisionKind = assertValidEnum<ReleaseDecisionKind>(
@@ -1456,7 +3102,10 @@ export async function issueSystemReleaseDecision(
     RELEASE_DECISION_KIND_SET,
     'decision',
   );
-  const currentBaselineHash = assertSha256Hex(input.currentBaselineHash, 'currentBaselineHash');
+  const requestedBaselineHash =
+    input.currentBaselineHash !== undefined
+      ? assertSha256Hex(input.currentBaselineHash, 'currentBaselineHash')
+      : undefined;
   const expiresAt = parseStrictIsoTimestamp(input.expiresAtIso, 'expiresAtIso');
   const { policyJson, initialTrafficBps: policyInitialBps } = normalizeRolloutPolicyInput(
     input.rolloutPolicy,
@@ -1466,17 +3115,34 @@ export async function issueSystemReleaseDecision(
       ? assertBoundedInt(input.initialTrafficBps, 'initialTrafficBps', 0, FULL_BPS)
       : undefined;
   const requestedTrafficBps = explicitInitialTrafficBps ?? policyInitialBps;
-  const costInput = normalizeFullCostComparisonInput(input.fullCostComparison);
+  const baselineMeasurementId =
+    input.baselineMeasurementId !== undefined
+      ? assertUuidString(input.baselineMeasurementId, 'baselineMeasurementId')
+      : undefined;
+  const candidateMeasurementId =
+    input.candidateMeasurementId !== undefined
+      ? assertUuidString(input.candidateMeasurementId, 'candidateMeasurementId')
+      : undefined;
+  const combinedRegressionAttestationId =
+    input.combinedRegressionAttestationId !== undefined
+      ? assertUuidString(input.combinedRegressionAttestationId, 'combinedRegressionAttestationId')
+      : undefined;
+  if (
+    (decisionKind === 'CANARY' || decisionKind === 'PROMOTE') &&
+    (baselineMeasurementId === undefined || candidateMeasurementId === undefined)
+  ) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      `${decisionKind} decision requires both baselineMeasurementId and candidateMeasurementId`,
+      { decision: decisionKind },
+    );
+  }
   const qualityNonInferior = assertBooleanField(input.qualityNonInferior, 'qualityNonInferior');
   const securityGatesPassed = assertBooleanField(input.securityGatesPassed, 'securityGatesPassed');
   const minRequiredSamples =
     input.minRequiredSamples !== undefined
       ? assertPositiveSafeInt(input.minRequiredSamples, 'minRequiredSamples')
       : 1;
-  const combinedRegressionPassed = assertBooleanField(
-    input.combinedRegressionPassed ?? false,
-    'combinedRegressionPassed',
-  );
   const attestationRevoked = assertBooleanField(
     input.attestationRevoked ?? false,
     'attestationRevoked',
@@ -1496,23 +3162,16 @@ export async function issueSystemReleaseDecision(
           proposalId: targetProposalId,
           attestationId: targetAttestationId,
           decision: decisionKind,
-          currentBaselineHash,
+          currentBaselineHash: requestedBaselineHash ?? null,
           expiresAtIso: expiresAt.iso,
           initialTrafficBps: requestedTrafficBps ?? null,
           rolloutPolicy: policyJson,
-          fullCostComparison: {
-            baselineFullCostMicroUsd: costInput.baselineFullCostMicroUsd.toString(),
-            candidateMaintenanceMicroUsd: costInput.candidateMaintenanceMicroUsd.toString(),
-            candidateExecutionMicroUsd: costInput.candidateExecutionMicroUsd.toString(),
-            candidateHumanMinutesCostMicroUsd:
-              costInput.candidateHumanMinutesCostMicroUsd.toString(),
-            humanBaselineMinutes: costInput.humanBaselineMinutes ?? null,
-            candidateHumanMinutes: costInput.candidateHumanMinutes ?? null,
-          },
+          baselineMeasurementId: baselineMeasurementId ?? null,
+          candidateMeasurementId: candidateMeasurementId ?? null,
+          combinedRegressionAttestationId: combinedRegressionAttestationId ?? null,
           qualityNonInferior,
           securityGatesPassed,
           minRequiredSamples,
-          combinedRegressionPassed,
           attestationRevoked,
           reason: reason ?? null,
         },
@@ -1520,6 +3179,9 @@ export async function issueSystemReleaseDecision(
           await collectNestedCompanyContext(tx.client, tx.companyId, [
             { table: 'opc.system_change_proposal', id: targetProposalId },
             { table: 'opc.build_attestation', id: targetAttestationId },
+            { table: 'opc.cost_measurement_record', id: baselineMeasurementId },
+            { table: 'opc.cost_measurement_record', id: candidateMeasurementId },
+            { table: 'opc.combined_regression_attestation', id: combinedRegressionAttestationId },
           ]),
         handler: async (tx) => {
           // 1. Strict Human-Only Gate (blocks service principals even with capability.publish!)
@@ -1544,7 +3206,21 @@ export async function issueSystemReleaseDecision(
             });
           }
 
-          // 2. Lock proposal & load matching build attestation within tenant
+          // 2. Canonical Lock Order: canary_rollout_state (when PROMOTE/REVOKE) -> system_change_proposal
+          let prelockedRollout: RawCanaryRolloutStateRow | null = null;
+          if (decisionKind === 'PROMOTE' || decisionKind === 'REVOKE') {
+            const preRolloutRes = await tx.client.query<RawCanaryRolloutStateRow>(
+              `SELECT ${CANARY_ROLLOUT_STATE_COLUMNS}
+               FROM opc.canary_rollout_state
+               WHERE company_id = $1 AND proposal_id = $2
+               ORDER BY created_at DESC, id ASC
+               LIMIT 1
+               FOR UPDATE`,
+              [tx.companyId, targetProposalId],
+            );
+            prelockedRollout = preRolloutRes.rows[0] ?? null;
+          }
+
           const propRes = await tx.client.query<RawSystemChangeProposalRow>(
             `SELECT ${SYSTEM_CHANGE_PROPOSAL_COLUMNS}
              FROM opc.system_change_proposal
@@ -1562,6 +3238,7 @@ export async function issueSystemReleaseDecision(
 
           const attRes = await tx.client.query<RawBuildAttestationGateRow>(
             `SELECT id, company_id, proposal_id, baseline_hash, candidate_hash, scope_ref,
+                    candidate_artifact_ref, candidate_artifact_sha256,
                     network_mode, prod_creds_present, firewall_passed,
                     proposer_principal_id, implementer_principal_id, verifier_principal_id,
                     sample_size, observed_passes, unknown_count, verdict,
@@ -1592,7 +3269,7 @@ export async function issueSystemReleaseDecision(
             );
           }
 
-          // 3. Load authoritative R&D + cumulative CI costs from opc.build_attestation (never trust caller omission!)
+          // 3. Load authoritative R&D + cumulative CI costs from opc.build_attestation
           const costSumRes = await tx.client.query<{
             readonly total_ci_cost: string;
             readonly max_rd_cost: string;
@@ -1623,36 +3300,6 @@ export async function issueSystemReleaseDecision(
           const attestationCiCost = nonNegativeMicroUsd(
             parseBigIntColumn(attRow.ci_cost_micro_usd, 'build_attestation.ci_cost_micro_usd'),
           );
-
-          const candidateTotalFullCostMicroUsd = nonNegativeMicroUsd(
-            authoritativeRdCost +
-              totalCiCost +
-              costInput.candidateMaintenanceMicroUsd +
-              costInput.candidateExecutionMicroUsd +
-              costInput.candidateHumanMinutesCostMicroUsd,
-          );
-          const netSavingsMicroUsd = microUsd(
-            costInput.baselineFullCostMicroUsd - candidateTotalFullCostMicroUsd,
-          );
-
-          const fullCostComparisonRecord: Record<string, unknown> = {
-            baselineFullCostMicroUsd: costInput.baselineFullCostMicroUsd.toString(),
-            rdCostMicroUsd: authoritativeRdCost.toString(),
-            totalCiCostMicroUsd: totalCiCost.toString(),
-            attestationCiCostMicroUsd: attestationCiCost.toString(),
-            candidateMaintenanceMicroUsd: costInput.candidateMaintenanceMicroUsd.toString(),
-            candidateExecutionMicroUsd: costInput.candidateExecutionMicroUsd.toString(),
-            candidateHumanMinutesCostMicroUsd:
-              costInput.candidateHumanMinutesCostMicroUsd.toString(),
-            candidateTotalFullCostMicroUsd: candidateTotalFullCostMicroUsd.toString(),
-            netSavingsMicroUsd: netSavingsMicroUsd.toString(),
-            ...(costInput.humanBaselineMinutes !== undefined
-              ? { humanBaselineMinutes: costInput.humanBaselineMinutes }
-              : {}),
-            ...(costInput.candidateHumanMinutes !== undefined
-              ? { candidateHumanMinutes: costInput.candidateHumanMinutes }
-              : {}),
-          };
 
           // 4. Enforce strict 3-domain SoD across ALL decision kinds (matches 0007 CHECK constraint)
           const proposerNorm = propRow.proposer_principal_id.toLowerCase();
@@ -1742,6 +3389,7 @@ export async function issueSystemReleaseDecision(
 
           const buildAndInsertDecision = async (
             effectiveNetSavings: MicroUsd,
+            costComparisonRecord: Readonly<Record<string, unknown>>,
           ): Promise<SystemReleaseDecisionRecord> => {
             const newDecisionId = releaseDecisionId(randomUUID());
             const decisionDigest = sha256Canonical({
@@ -1758,7 +3406,7 @@ export async function issueSystemReleaseDecision(
               verifierPrincipalId: attRow.verifier_principal_id,
               approverPrincipalId: tx.actor.principalId,
               rolloutPolicy: policyJson,
-              fullCostComparison: fullCostComparisonRecord,
+              fullCostComparison: costComparisonRecord,
               netSavingsMicroUsd: effectiveNetSavings.toString(),
               expiresAtIso: expiresAt.iso,
               recordedAtIso: tx.nowIso,
@@ -1793,7 +3441,7 @@ export async function issueSystemReleaseDecision(
                 attRow.verifier_principal_id,
                 tx.actor.principalId,
                 canonicalizeJson(policyJson),
-                canonicalizeJson(fullCostComparisonRecord),
+                canonicalizeJson(costComparisonRecord),
                 effectiveNetSavings.toString(),
                 expiresAt.iso,
                 tx.nowIso,
@@ -1827,9 +3475,58 @@ export async function issueSystemReleaseDecision(
               });
             }
 
+            let netSavingsMicroUsd = microUsd(0n - (authoritativeRdCost + totalCiCost));
+            let rejectCostComparisonRecord: Record<string, unknown> = {
+              mode: 'REJECT_OR_REVOKE_NO_MEASUREMENTS',
+              rdCostMicroUsd: authoritativeRdCost.toString(),
+              totalCiCostMicroUsd: totalCiCost.toString(),
+              attestationCiCostMicroUsd: attestationCiCost.toString(),
+              candidateTotalFullCostMicroUsd: (authoritativeRdCost + totalCiCost).toString(),
+              netSavingsMicroUsd: netSavingsMicroUsd.toString(),
+            };
+
+            if (baselineMeasurementId !== undefined && candidateMeasurementId !== undefined) {
+              const bRes = await tx.client.query<RawCostMeasurementRecordRow>(
+                `SELECT ${COST_MEASUREMENT_RECORD_COLUMNS}
+                 FROM opc.cost_measurement_record
+                 WHERE company_id = $1 AND id = $2`,
+                [tx.companyId, baselineMeasurementId],
+              );
+              const cRes = await tx.client.query<RawCostMeasurementRecordRow>(
+                `SELECT ${COST_MEASUREMENT_RECORD_COLUMNS}
+                 FROM opc.cost_measurement_record
+                 WHERE company_id = $1 AND id = $2`,
+                [tx.companyId, candidateMeasurementId],
+              );
+              if (bRes.rows[0] !== undefined && cRes.rows[0] !== undefined) {
+                const bRec = mapCostMeasurementRow(bRes.rows[0]);
+                const cRec = mapCostMeasurementRow(cRes.rows[0]);
+                const candTotal = nonNegativeMicroUsd(
+                  authoritativeRdCost + totalCiCost + cRec.fullCostMicroUsd,
+                );
+                netSavingsMicroUsd = microUsd(bRec.fullCostMicroUsd - candTotal);
+                rejectCostComparisonRecord = {
+                  mode: 'REJECT_OR_REVOKE_WITH_MEASUREMENTS',
+                  baselineMeasurementId: bRec.measurementId,
+                  candidateMeasurementId: cRec.measurementId,
+                  workloadUnitKey: cRec.workloadUnitKey,
+                  baselineFullCostMicroUsd: bRec.fullCostMicroUsd.toString(),
+                  rdCostMicroUsd: authoritativeRdCost.toString(),
+                  totalCiCostMicroUsd: totalCiCost.toString(),
+                  attestationCiCostMicroUsd: attestationCiCost.toString(),
+                  candidateFullCostMicroUsd: cRec.fullCostMicroUsd.toString(),
+                  candidateTotalFullCostMicroUsd: candTotal.toString(),
+                  netSavingsMicroUsd: netSavingsMicroUsd.toString(),
+                };
+              }
+            }
+
             if (decisionKind === 'REJECT') {
               assertSystemProposalTransition(propRow.status, 'REJECTED');
-              const decisionRecord = await buildAndInsertDecision(netSavingsMicroUsd);
+              const decisionRecord = await buildAndInsertDecision(
+                netSavingsMicroUsd,
+                rejectCostComparisonRecord,
+              );
 
               const updPropRes = await tx.client.query<RawSystemChangeProposalRow>(
                 `UPDATE opc.system_change_proposal
@@ -1886,7 +3583,10 @@ export async function issueSystemReleaseDecision(
 
             // decisionKind === 'REVOKE'
             assertSystemProposalTransition(propRow.status, 'QUARANTINED');
-            const decisionRecord = await buildAndInsertDecision(netSavingsMicroUsd);
+            const decisionRecord = await buildAndInsertDecision(
+              netSavingsMicroUsd,
+              rejectCostComparisonRecord,
+            );
 
             const updPropRes = await tx.client.query<RawSystemChangeProposalRow>(
               `UPDATE opc.system_change_proposal
@@ -1899,20 +3599,11 @@ export async function issueSystemReleaseDecision(
             );
             const updatedProposal = mapSystemProposalRow(updPropRes.rows[0]!);
 
-            const existingRolloutRes = await tx.client.query<RawCanaryRolloutStateRow>(
-              `SELECT ${CANARY_ROLLOUT_STATE_COLUMNS}
-               FROM opc.canary_rollout_state
-               WHERE company_id = $1 AND proposal_id = $2
-               ORDER BY created_at DESC, id ASC
-               LIMIT 1
-               FOR UPDATE`,
-              [tx.companyId, targetProposalId],
-            );
-            const existingRollout = existingRolloutRes.rows[0];
+            const existingRollout = prelockedRollout;
             let updatedRollout: CanaryRolloutStateRecord | null = null;
             let rollbackLogRecord: RollbackExecutionLogRecord | null = null;
 
-            if (existingRollout !== undefined) {
+            if (existingRollout !== null) {
               assertCanaryRolloutTransition(existingRollout.status, 'QUARANTINED');
               const revokeReason = reason ?? 'revoked_by_human';
               const fencedWorkerCount = await fenceActiveWorkersForCanaryInTx(
@@ -1955,6 +3646,14 @@ export async function issueSystemReleaseDecision(
                 recordedAtIso: tx.nowIso,
               });
             }
+
+            await restoreScopeBaselineIfOwnerInTx(
+              tx.client,
+              tx.companyId,
+              propRow.scope_ref,
+              propRow.id,
+              propRow.candidate_hash,
+            );
 
             const result: IssueSystemReleaseDecisionResult = {
               decision: decisionRecord,
@@ -2024,18 +3723,9 @@ export async function issueSystemReleaseDecision(
                 { proposalId: targetProposalId, status: propRow.status },
               );
             }
-            const rolloutRes = await tx.client.query<RawCanaryRolloutStateRow>(
-              `SELECT ${CANARY_ROLLOUT_STATE_COLUMNS}
-               FROM opc.canary_rollout_state
-               WHERE company_id = $1 AND proposal_id = $2
-               ORDER BY created_at DESC, id ASC
-               LIMIT 1
-               FOR UPDATE`,
-              [tx.companyId, targetProposalId],
-            );
-            const rolloutRow = rolloutRes.rows[0];
+            const rolloutRow = prelockedRollout;
             if (
-              rolloutRow === undefined ||
+              rolloutRow === null ||
               (rolloutRow.status !== 'CANARY_ACTIVE' && rolloutRow.status !== 'EXPANDING')
             ) {
               throw new OpcError(
@@ -2112,26 +3802,309 @@ export async function issueSystemReleaseDecision(
             });
           }
 
-          // 8. Query live overlapping active rollouts in same mutex_group (ADV-11)
-          let overlappingMutexRolloutCount = 0;
-          if (propRow.mutex_group !== null) {
-            const mutexRes = await tx.client.query<{ readonly cnt: string }>(
-              `SELECT COUNT(*)::text AS cnt
-               FROM opc.canary_rollout_state
-               WHERE company_id = $1
-                 AND mutex_group = $2
-                 AND proposal_id <> $3
-                 AND status IN ('CANARY_ACTIVE', 'EXPANDING', 'HALTED_MIGRATION')`,
-              [tx.companyId, propRow.mutex_group, targetProposalId],
+          // 8a-pre. Enforce immutable attested artifact binding & store integrity before release (B4 F-007)
+          if (
+            attRow.candidate_artifact_ref === null ||
+            attRow.candidate_artifact_ref.trim().length === 0 ||
+            attRow.candidate_artifact_sha256 === null ||
+            !SHA256_HEX_PATTERN.test(attRow.candidate_artifact_sha256)
+          ) {
+            const missingArtifactReason = `Build attestation '${targetAttestationId}' lacks executable artifact binding (candidate_artifact_ref / candidate_artifact_sha256)`;
+            setDeniedAudit({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'PublishCapability',
+              targetType: 'system_change_proposal',
+              targetId: targetProposalId,
+              reason: missingArtifactReason,
+              metadata: {
+                action: 'issue_system_release_decision',
+                decision: decisionKind,
+                attestationId: targetAttestationId,
+                candidateArtifactRef: attRow.candidate_artifact_ref,
+                candidateArtifactSha256: attRow.candidate_artifact_sha256,
+              },
+            });
+            throw new OpcError('FORBIDDEN', missingArtifactReason, {
+              proposalId: targetProposalId,
+              attestationId: targetAttestationId,
+            });
+          }
+
+          if (deps?.artifactStore !== undefined) {
+            try {
+              const verifiedBytes = await deps.artifactStore.readVerified(
+                attRow.candidate_artifact_ref,
+                attRow.candidate_artifact_sha256,
+              );
+              const computedSha = createHash('sha256').update(verifiedBytes).digest('hex');
+              if (computedSha !== attRow.candidate_artifact_sha256.toLowerCase()) {
+                throw new OpcError(
+                  'VALIDATION_ERROR',
+                  'Candidate artifact SHA-256 mismatch against build attestation',
+                  {
+                    candidateArtifactRef: attRow.candidate_artifact_ref,
+                    expectedSha256: attRow.candidate_artifact_sha256,
+                    actualSha256: computedSha,
+                  },
+                );
+              }
+            } catch (err: unknown) {
+              const verifyReason =
+                err instanceof Error
+                  ? `Candidate artifact verification failed: ${err.message}`
+                  : 'Candidate artifact verification failed';
+              setDeniedAudit({
+                companyId: tx.companyId,
+                principalId: tx.actor.principalId,
+                operation: 'PublishCapability',
+                targetType: 'system_change_proposal',
+                targetId: targetProposalId,
+                reason: verifyReason,
+                metadata: {
+                  action: 'issue_system_release_decision',
+                  decision: decisionKind,
+                  attestationId: targetAttestationId,
+                  candidateArtifactRef: attRow.candidate_artifact_ref,
+                  candidateArtifactSha256: attRow.candidate_artifact_sha256,
+                },
+              });
+              if (err instanceof OpcError) {
+                throw err;
+              }
+              throw new OpcError('FORBIDDEN', verifyReason, {
+                proposalId: targetProposalId,
+                attestationId: targetAttestationId,
+              });
+            }
+          }
+
+          // 8a. Authoritative Live Scope Baseline Registry Lock & Drift CAS (B4 F-003 / F-010)
+          const scopeBaselineRes = await tx.client.query<RawSystemScopeBaselineRow>(
+            `SELECT company_id, scope_ref, current_baseline_hash, active_proposal_id,
+                    active_release_ref, previous_baseline_hash, previous_release_ref,
+                    previous_proposal_id, active_artifact_ref, active_artifact_sha256,
+                    scope_halted, version
+             FROM opc.system_scope_baseline
+             WHERE company_id = $1 AND scope_ref = $2
+             FOR UPDATE`,
+            [tx.companyId, propRow.scope_ref],
+          );
+          const scopeBaselineRow = scopeBaselineRes.rows[0];
+          if (scopeBaselineRow === undefined) {
+            throw new OpcError(
+              'NOT_FOUND_OR_FORBIDDEN',
+              `Authoritative system_scope_baseline not registered for scope '${propRow.scope_ref}'`,
+              { proposalId: targetProposalId, scopeRef: propRow.scope_ref },
             );
-            overlappingMutexRolloutCount = Number.parseInt(mutexRes.rows[0]?.cnt ?? '0', 10);
+          }
+          if (scopeBaselineRow.scope_halted) {
+            const haltedReason = `Authoritative system_scope_baseline for scope '${propRow.scope_ref}' is halted with no clean non-quarantined predecessor`;
+            setDeniedAudit({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'PublishCapability',
+              targetType: 'system_change_proposal',
+              targetId: targetProposalId,
+              reason: haltedReason,
+              metadata: {
+                action: 'issue_system_release_decision',
+                decision: decisionKind,
+                scopeRef: propRow.scope_ref,
+                scopeHalted: true,
+              },
+            });
+            throw new OpcError('FORBIDDEN', haltedReason, {
+              proposalId: targetProposalId,
+              scopeRef: propRow.scope_ref,
+              scopeHalted: true,
+            });
+          }
+          if (scopeBaselineRow.active_proposal_id !== null) {
+            const activeQuarantineCheck = await tx.client.query<{ readonly quarantined: boolean }>(
+              `SELECT (
+                 EXISTS (
+                   SELECT 1
+                   FROM opc.system_change_proposal p
+                   WHERE p.company_id = $1 AND p.id = $2 AND p.status = 'QUARANTINED'
+                 )
+                 OR EXISTS (
+                   SELECT 1
+                   FROM opc.canary_rollout_state crs
+                   WHERE crs.company_id = $1 AND crs.proposal_id = $2 AND crs.status = 'QUARANTINED'
+                 )
+               ) AS quarantined`,
+              [tx.companyId, scopeBaselineRow.active_proposal_id],
+            );
+            if (activeQuarantineCheck.rows[0]?.quarantined === true) {
+              const quarantineReason = `Current active baseline proposal '${scopeBaselineRow.active_proposal_id}' for scope '${propRow.scope_ref}' is quarantined`;
+              setDeniedAudit({
+                companyId: tx.companyId,
+                principalId: tx.actor.principalId,
+                operation: 'PublishCapability',
+                targetType: 'system_change_proposal',
+                targetId: targetProposalId,
+                reason: quarantineReason,
+                metadata: {
+                  action: 'issue_system_release_decision',
+                  decision: decisionKind,
+                  scopeRef: propRow.scope_ref,
+                  activeProposalId: scopeBaselineRow.active_proposal_id,
+                },
+              });
+              throw new OpcError('FORBIDDEN', quarantineReason, {
+                proposalId: targetProposalId,
+                scopeRef: propRow.scope_ref,
+                activeProposalId: scopeBaselineRow.active_proposal_id,
+              });
+            }
+          }
+          const liveBaselineHash = scopeBaselineRow.current_baseline_hash;
+          if (
+            liveBaselineHash !== propRow.baseline_hash ||
+            (requestedBaselineHash !== undefined && requestedBaselineHash !== liveBaselineHash)
+          ) {
+            const casReason =
+              liveBaselineHash !== propRow.baseline_hash
+                ? `Authoritative scope baseline (${liveBaselineHash}) has drifted from proposal baseline (${propRow.baseline_hash})`
+                : `Caller currentBaselineHash (${requestedBaselineHash}) does not match live scope baseline (${liveBaselineHash})`;
+            setDeniedAudit({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'PublishCapability',
+              targetType: 'system_change_proposal',
+              targetId: targetProposalId,
+              reason: casReason,
+              metadata: {
+                action: 'issue_system_release_decision',
+                decision: decisionKind,
+                scopeRef: propRow.scope_ref,
+                proposalBaselineHash: propRow.baseline_hash,
+                liveBaselineHash,
+                ...(requestedBaselineHash !== undefined
+                  ? { callerCurrentBaselineHash: requestedBaselineHash }
+                  : {}),
+              },
+            });
+            throw new OpcError('CONFLICT_CAS', casReason, {
+              proposalId: targetProposalId,
+              scopeRef: propRow.scope_ref,
+              proposalBaselineHash: propRow.baseline_hash,
+              liveBaselineHash,
+              ...(requestedBaselineHash !== undefined
+                ? { callerCurrentBaselineHash: requestedBaselineHash }
+                : {}),
+            });
+          }
+
+          // 8b. Authoritative Full-Cost Comparable Measurements (B4 F-008)
+          const targetCandidateHash = propRow.candidate_hash ?? attRow.candidate_hash;
+          const { baseline: baselineMeasurement, candidate: candidateMeasurement } =
+            await loadAndVerifyCostMeasurementPairInTx(tx.client, {
+              companyId: tx.companyId,
+              baselineMeasurementId: baselineMeasurementId!,
+              candidateMeasurementId: candidateMeasurementId!,
+              scopeRef: propRow.scope_ref,
+              liveBaselineHash,
+              candidateHash: targetCandidateHash,
+              proposalId: targetProposalId,
+              minRequiredSamples,
+              approverPrincipalId: tx.actor.principalId,
+              decisionKind,
+              setDeniedAudit,
+            });
+
+          const candidateTotalFullCostMicroUsd = nonNegativeMicroUsd(
+            authoritativeRdCost + totalCiCost + candidateMeasurement.fullCostMicroUsd,
+          );
+          const computedNetSavingsMicroUsd = microUsd(
+            baselineMeasurement.fullCostMicroUsd - candidateTotalFullCostMicroUsd,
+          );
+          const fullCostComparisonRecord: Record<string, unknown> = {
+            baselineMeasurementId: baselineMeasurement.measurementId,
+            candidateMeasurementId: candidateMeasurement.measurementId,
+            workloadUnitKey: candidateMeasurement.workloadUnitKey,
+            baselineSourceKind: baselineMeasurement.sourceKind,
+            candidateSourceKind: candidateMeasurement.sourceKind,
+            baselineSampleSize: baselineMeasurement.sampleSize,
+            candidateSampleSize: candidateMeasurement.sampleSize,
+            baselineMeasurementDigest: baselineMeasurement.measurementDigest,
+            candidateMeasurementDigest: candidateMeasurement.measurementDigest,
+            baselineFullCostMicroUsd: baselineMeasurement.fullCostMicroUsd.toString(),
+            rdCostMicroUsd: authoritativeRdCost.toString(),
+            totalCiCostMicroUsd: totalCiCost.toString(),
+            attestationCiCostMicroUsd: attestationCiCost.toString(),
+            candidateDirectExecutionMicroUsd:
+              candidateMeasurement.directExecutionMicroUsd.toString(),
+            candidateMaintenanceMicroUsd: candidateMeasurement.maintenanceMicroUsd.toString(),
+            candidateHumanMinutes: candidateMeasurement.humanMinutes,
+            candidateHumanMinutesCostMicroUsd:
+              candidateMeasurement.humanMinutesCostMicroUsd.toString(),
+            candidateMeasurementFullCostMicroUsd: candidateMeasurement.fullCostMicroUsd.toString(),
+            candidateTotalFullCostMicroUsd: candidateTotalFullCostMicroUsd.toString(),
+            netSavingsMicroUsd: computedNetSavingsMicroUsd.toString(),
+          };
+
+          // 8c. Live Overlapping Mutex Rollouts & Combined Regression Attestation (B4 F-006)
+          const overlappingRollouts =
+            propRow.mutex_group !== null
+              ? await loadOverlappingMutexRolloutsInTx(
+                  tx.client,
+                  tx.companyId,
+                  propRow.mutex_group,
+                  targetProposalId,
+                )
+              : [];
+          const overlappingMutexRolloutCount = overlappingRollouts.length;
+          let combinedRegressionPassed = false;
+          if (overlappingMutexRolloutCount > 0 && combinedRegressionAttestationId !== undefined) {
+            await verifyCombinedRegressionAttestationInTx(tx.client, {
+              companyId: tx.companyId,
+              attestationId: combinedRegressionAttestationId,
+              expectedMutexGroup: propRow.mutex_group!,
+              requiredProposals: [
+                { proposalId: targetProposalId, candidateHash: targetCandidateHash },
+                ...overlappingRollouts.map((r) => ({
+                  proposalId: r.proposalId,
+                  candidateHash: r.candidateHash,
+                })),
+              ],
+              audit: {
+                principalId: tx.actor.principalId,
+                operation: 'PublishCapability',
+                targetType: 'system_change_proposal',
+                targetId: targetProposalId,
+              },
+              setDeniedAudit,
+            });
+            combinedRegressionPassed = true;
+          } else if (
+            combinedRegressionAttestationId !== undefined &&
+            propRow.mutex_group !== null
+          ) {
+            await verifyCombinedRegressionAttestationInTx(tx.client, {
+              companyId: tx.companyId,
+              attestationId: combinedRegressionAttestationId,
+              expectedMutexGroup: propRow.mutex_group,
+              requiredProposals: [
+                { proposalId: targetProposalId, candidateHash: targetCandidateHash },
+              ],
+              audit: {
+                principalId: tx.actor.principalId,
+                operation: 'PublishCapability',
+                targetType: 'system_change_proposal',
+                targetId: targetProposalId,
+              },
+              setDeniedAudit,
+            });
+            combinedRegressionPassed = true;
           }
 
           // 9. Call pure domain Release Gate evaluator
           const gateResult = evaluateBuildAttestationAndReleaseGate({
             proposalBaselineHash: propRow.baseline_hash,
-            currentBaselineHash,
-            candidateHash: propRow.candidate_hash ?? attRow.candidate_hash,
+            currentBaselineHash: liveBaselineHash,
+            candidateHash: targetCandidateHash,
             attestationCandidateHash: attRow.candidate_hash,
             attestationVerdict: attRow.verdict,
             attestationRevoked: isRevoked,
@@ -2159,7 +4132,7 @@ export async function issueSystemReleaseDecision(
             overlappingMutexRolloutCount,
             combinedRegressionPassed,
             candidateFullCostMicroUsd: candidateTotalFullCostMicroUsd,
-            baselineFullCostMicroUsd: costInput.baselineFullCostMicroUsd,
+            baselineFullCostMicroUsd: baselineMeasurement.fullCostMicroUsd,
             qualityNonInferior,
             securityGatesPassed,
           });
@@ -2250,7 +4223,10 @@ export async function issueSystemReleaseDecision(
           }
 
           // 10. Persist immutable opc.system_release_decision & transition proposal + rollout
-          const decisionRecord = await buildAndInsertDecision(gateResult.netSavingsMicroUsd);
+          const decisionRecord = await buildAndInsertDecision(
+            gateResult.netSavingsMicroUsd,
+            fullCostComparisonRecord,
+          );
 
           if (decisionKind === 'CANARY') {
             assertSystemProposalTransition(propRow.status, 'CANARY');
@@ -2377,6 +4353,104 @@ export async function issueSystemReleaseDecision(
           );
           const activeProposal = mapSystemProposalRow(updPropRes.rows[0]!);
 
+          // Atomically append immutable baseline history & advance authoritative opc.system_scope_baseline (B4 F-003 / F-007 / F-010)
+          const promotedReleaseRef = `release:${targetProposalId}:${targetCandidateHash.slice(0, 12)}`;
+          const expectedBaselineVersion = parseSafeIntColumn(
+            scopeBaselineRow.version,
+            'system_scope_baseline.version',
+          );
+          const histMetaRes = await tx.client.query<{
+            readonly row_count: string;
+            readonly max_seq: string;
+          }>(
+            `SELECT COUNT(*)::text AS row_count,
+                    COALESCE(MAX(sequence_no), 0)::text AS max_seq
+             FROM opc.system_scope_baseline_history
+             WHERE company_id = $1 AND scope_ref = $2`,
+            [tx.companyId, propRow.scope_ref],
+          );
+          const existingHistoryCount = Number.parseInt(histMetaRes.rows[0]?.row_count ?? '0', 10);
+          let nextHistorySeq = BigInt(histMetaRes.rows[0]?.max_seq ?? '0') + 1n;
+
+          if (existingHistoryCount === 0) {
+            await tx.client.query(
+              `INSERT INTO opc.system_scope_baseline_history (
+                 id, company_id, scope_ref, baseline_hash, release_ref,
+                 proposal_id, artifact_ref, artifact_sha256, sequence_no, recorded_at
+               ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::timestamptz)`,
+              [
+                randomUUID(),
+                tx.companyId,
+                propRow.scope_ref,
+                scopeBaselineRow.current_baseline_hash,
+                scopeBaselineRow.active_release_ref,
+                scopeBaselineRow.active_proposal_id,
+                scopeBaselineRow.active_artifact_ref,
+                scopeBaselineRow.active_artifact_sha256,
+                nextHistorySeq.toString(),
+                tx.nowIso,
+              ],
+            );
+            nextHistorySeq += 1n;
+          }
+
+          await tx.client.query(
+            `INSERT INTO opc.system_scope_baseline_history (
+               id, company_id, scope_ref, baseline_hash, release_ref,
+               proposal_id, artifact_ref, artifact_sha256, sequence_no, recorded_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::timestamptz)`,
+            [
+              randomUUID(),
+              tx.companyId,
+              propRow.scope_ref,
+              targetCandidateHash,
+              promotedReleaseRef,
+              targetProposalId,
+              attRow.candidate_artifact_ref,
+              attRow.candidate_artifact_sha256,
+              nextHistorySeq.toString(),
+              tx.nowIso,
+            ],
+          );
+
+          const updBaselineRes = await tx.client.query<{ readonly version: string | number }>(
+            `UPDATE opc.system_scope_baseline
+             SET previous_baseline_hash = current_baseline_hash,
+                 previous_release_ref = active_release_ref,
+                 previous_proposal_id = active_proposal_id,
+                 current_baseline_hash = $3,
+                 active_proposal_id = $4,
+                 active_release_ref = $5,
+                 active_artifact_ref = $6,
+                 active_artifact_sha256 = $7,
+                 scope_halted = false,
+                 version = version + 1,
+                 updated_at = clock_timestamp()
+             WHERE company_id = $1 AND scope_ref = $2 AND version = $8
+             RETURNING version`,
+            [
+              tx.companyId,
+              propRow.scope_ref,
+              targetCandidateHash,
+              targetProposalId,
+              promotedReleaseRef,
+              attRow.candidate_artifact_ref,
+              attRow.candidate_artifact_sha256,
+              expectedBaselineVersion,
+            ],
+          );
+          if (updBaselineRes.rows.length === 0) {
+            throw new OpcError(
+              'CONFLICT_CAS',
+              `Concurrent modification detected on system_scope_baseline for scope '${propRow.scope_ref}'`,
+              {
+                proposalId: targetProposalId,
+                scopeRef: propRow.scope_ref,
+                expectedVersion: expectedBaselineVersion,
+              },
+            );
+          }
+
           const result: IssueSystemReleaseDecisionResult = {
             decision: decisionRecord,
             proposal: activeProposal,
@@ -2400,6 +4474,7 @@ export async function issueSystemReleaseDecision(
               rolloutId: promotedRollout.rolloutId,
               trafficBps: promotedRollout.currentTrafficBps,
               netSavingsMicroUsd: gateResult.netSavingsMicroUsd.toString(),
+              promotedBaselineHash: targetCandidateHash,
             },
             events: [
               {
@@ -2417,6 +4492,7 @@ export async function issueSystemReleaseDecision(
                   rolloutStatus: promotedRollout.status,
                   currentTrafficBps: promotedRollout.currentTrafficBps,
                   netSavingsMicroUsd: gateResult.netSavingsMicroUsd.toString(),
+                  promotedBaselineHash: targetCandidateHash,
                   decisionDigest: decisionRecord.decisionDigest,
                 },
               },
@@ -2469,6 +4545,8 @@ export async function recordCanaryTelemetryAndGuard(
   bus: CommandBus,
   input: RecordCanaryTelemetryAndGuardInput,
 ): Promise<CommandExecutionResult<RecordCanaryTelemetryAndGuardResult>> {
+  rejectRemovedInputFields(input, ['combinedRegressionPassed']);
+
   const targetRolloutId = canaryRolloutId(input.rolloutId);
   const requestedTrafficBps = assertBoundedInt(
     input.requestedTrafficBps,
@@ -2512,10 +4590,10 @@ export async function recordCanaryTelemetryAndGuard(
     input.incrementalCostMicroUsd,
     'incrementalCostMicroUsd',
   );
-  const combinedRegressionPassed = assertBooleanField(
-    input.combinedRegressionPassed ?? false,
-    'combinedRegressionPassed',
-  );
+  const combinedRegressionAttestationId =
+    input.combinedRegressionAttestationId !== undefined
+      ? assertUuidString(input.combinedRegressionAttestationId, 'combinedRegressionAttestationId')
+      : undefined;
   const callerReconcileRefs =
     input.reconcileRefs !== undefined
       ? assertStringArrayTrimmedNonEmpty(input.reconcileRefs, 'reconcileRefs')
@@ -2543,13 +4621,14 @@ export async function recordCanaryTelemetryAndGuard(
           qualityRegression,
           incompatibleDataMigration,
           incrementalCostMicroUsd: incrementalCostMicroUsd.toString(),
-          combinedRegressionPassed,
+          combinedRegressionAttestationId: combinedRegressionAttestationId ?? null,
           reconcileRefs: callerReconcileRefs,
           reason: reason ?? null,
         },
         resolveAuthContext: async (tx) =>
           await collectNestedCompanyContext(tx.client, tx.companyId, [
             { table: 'opc.canary_rollout_state', id: targetRolloutId },
+            { table: 'opc.combined_regression_attestation', id: combinedRegressionAttestationId },
           ]),
         handler: async (tx) => {
           if (tx.actor.kind === 'agent') {
@@ -2620,19 +4699,16 @@ export async function recordCanaryTelemetryAndGuard(
             );
           }
 
-          let overlappingMutexActive = false;
-          if (rolloutRow.mutex_group !== null) {
-            const mutexRes = await tx.client.query<{ readonly cnt: string }>(
-              `SELECT COUNT(*)::text AS cnt
-               FROM opc.canary_rollout_state
-               WHERE company_id = $1
-                 AND mutex_group = $2
-                 AND proposal_id <> $3
-                 AND status IN ('CANARY_ACTIVE', 'EXPANDING', 'HALTED_MIGRATION')`,
-              [tx.companyId, rolloutRow.mutex_group, rolloutRow.proposal_id],
-            );
-            overlappingMutexActive = Number.parseInt(mutexRes.rows[0]?.cnt ?? '0', 10) > 0;
-          }
+          const overlappingRollouts =
+            rolloutRow.mutex_group !== null
+              ? await loadOverlappingMutexRolloutsInTx(
+                  tx.client,
+                  tx.companyId,
+                  rolloutRow.mutex_group,
+                  rolloutRow.proposal_id,
+                )
+              : [];
+          const overlappingMutexActive = overlappingRollouts.length > 0;
 
           const unknownEffects = await collectLiveUnknownExternalEffectsInTx(
             tx.client,
@@ -2665,6 +4741,86 @@ export async function recordCanaryTelemetryAndGuard(
           const projectedCumulativeCost = nonNegativeMicroUsd(
             currentCumulativeCost + incrementalCostMicroUsd,
           );
+
+          const isBreachOrHalt =
+            incompatibleDataMigration ||
+            sloBreached ||
+            securityAlert ||
+            qualityRegression ||
+            errorBudgetRemainingBps < 0 ||
+            projectedCumulativeCost > costCapMicroUsd ||
+            rolloutRow.status === 'HALTED_MIGRATION';
+
+          let combinedRegressionPassed = false;
+          if (
+            !isBreachOrHalt &&
+            requestedTrafficBps > currentTrafficBps &&
+            rolloutRow.status !== 'PROMOTED'
+          ) {
+            if (overlappingMutexActive) {
+              if (combinedRegressionAttestationId === undefined) {
+                const overlapDenyReason = `Expanding canary rollout ${targetRolloutId} while overlapping mutex_group '${rolloutRow.mutex_group}' rollouts are active requires a verified combinedRegressionAttestationId`;
+                setDeniedAudit({
+                  companyId: tx.companyId,
+                  principalId: tx.actor.principalId,
+                  operation: 'RouteOrgRequest',
+                  targetType: 'canary_rollout_state',
+                  targetId: targetRolloutId,
+                  reason: overlapDenyReason,
+                  metadata: {
+                    action: 'record_canary_telemetry_and_guard',
+                    mutexGroup: rolloutRow.mutex_group,
+                    overlappingProposalIds: overlappingRollouts.map((r) => r.proposalId),
+                  },
+                });
+                throw new OpcError('FORBIDDEN', overlapDenyReason, {
+                  rolloutId: targetRolloutId,
+                  mutexGroup: rolloutRow.mutex_group,
+                  overlappingProposalIds: overlappingRollouts.map((r) => r.proposalId),
+                });
+              }
+              await verifyCombinedRegressionAttestationInTx(tx.client, {
+                companyId: tx.companyId,
+                attestationId: combinedRegressionAttestationId,
+                expectedMutexGroup: rolloutRow.mutex_group!,
+                requiredProposals: [
+                  { proposalId: propRow.id, candidateHash: propRow.candidate_hash },
+                  ...overlappingRollouts.map((r) => ({
+                    proposalId: r.proposalId,
+                    candidateHash: r.candidateHash,
+                  })),
+                ],
+                audit: {
+                  principalId: tx.actor.principalId,
+                  operation: 'RouteOrgRequest',
+                  targetType: 'canary_rollout_state',
+                  targetId: targetRolloutId,
+                },
+                setDeniedAudit,
+              });
+              combinedRegressionPassed = true;
+            } else if (
+              combinedRegressionAttestationId !== undefined &&
+              rolloutRow.mutex_group !== null
+            ) {
+              await verifyCombinedRegressionAttestationInTx(tx.client, {
+                companyId: tx.companyId,
+                attestationId: combinedRegressionAttestationId,
+                expectedMutexGroup: rolloutRow.mutex_group,
+                requiredProposals: [
+                  { proposalId: propRow.id, candidateHash: propRow.candidate_hash },
+                ],
+                audit: {
+                  principalId: tx.actor.principalId,
+                  operation: 'RouteOrgRequest',
+                  targetType: 'canary_rollout_state',
+                  targetId: targetRolloutId,
+                },
+                setDeniedAudit,
+              });
+              combinedRegressionPassed = true;
+            }
+          }
 
           const guardDecision = evaluateCanaryRolloutGuard({
             currentStatus: rolloutRow.status,
@@ -2768,6 +4924,14 @@ export async function recordCanaryTelemetryAndGuard(
               [tx.companyId, propRow.id],
             );
             const updatedProposal = mapSystemProposalRow(updPropRes.rows[0]!);
+
+            await restoreScopeBaselineIfOwnerInTx(
+              tx.client,
+              tx.companyId,
+              propRow.scope_ref,
+              propRow.id,
+              propRow.candidate_hash,
+            );
 
             const rollbackLog = await insertRollbackExecutionLogInTx(tx.client, {
               companyId: tx.companyId,
@@ -3276,6 +5440,14 @@ export async function executeManualSystemRollback(
           );
           const rolledBackProposal = mapSystemProposalRow(updPropRes.rows[0]!);
 
+          await restoreScopeBaselineIfOwnerInTx(
+            tx.client,
+            tx.companyId,
+            propRow.scope_ref,
+            propRow.id,
+            propRow.candidate_hash,
+          );
+
           const irreversibleEffectsReconciled =
             combinedReconcileRefs.length === 0 ||
             (markIrreversibleReconciled && unknownEffects.count === 0);
@@ -3633,6 +5805,605 @@ export async function listRollbackLogs(
     return {
       ...execRes,
       result: execRes.result.map(reviveRollbackLogRecord),
+    };
+  }
+  return execRes;
+}
+
+// ============================================================================
+// 5. Authoritative Full-Cost Measurement Registry (`B4 F-008`)
+// ============================================================================
+
+/**
+ * Records an immutable authoritative `opc.cost_measurement_record` (`PublishCapability`,
+ * `human | service` ONLY). For `MEASURED_LEDGER` and `EXPERIMENT_OUTCOME`, derives
+ * `directExecutionMicroUsd` strictly from persisted PostgreSQL ledger/SLO/experiment rows
+ * (never accepting caller-spoofed execution costs). Permits `HUMAN_FROZEN_BASELINE`
+ * strictly for `BASELINE` role with verified tenant PG16 evidence references.
+ */
+export async function recordCostMeasurement(
+  bus: CommandBus,
+  input: RecordCostMeasurementInput,
+): Promise<CommandExecutionResult<CostMeasurementRecordView>> {
+  const role = assertValidEnum<CostMeasurementRole>(input.role, COST_MEASUREMENT_ROLE_SET, 'role');
+  const rawScopeRef = assertNonEmptyText(input.scopeRef, 'scopeRef');
+  const scopeRef = canonicalizeRelativeScopeRef(rawScopeRef);
+  const targetHash = assertSha256Hex(input.targetHash, 'targetHash');
+  const proposalId = input.proposalId !== undefined ? systemChangeProposalId(input.proposalId) : null;
+  const workloadUnitKey = assertNonEmptyText(input.workloadUnitKey, 'workloadUnitKey');
+  const requestedSampleSize =
+    input.sampleSize !== undefined
+      ? assertBoundedInt(input.sampleSize, 'sampleSize', 1, PG_INT4_MAX)
+      : undefined;
+  const requestedObservationWindowSeconds =
+    input.observationWindowSeconds !== undefined
+      ? assertBoundedInt(input.observationWindowSeconds, 'observationWindowSeconds', 1, PG_INT4_MAX)
+      : undefined;
+  const sourceKind = assertValidEnum<CostMeasurementSourceKind>(
+    input.sourceKind,
+    COST_MEASUREMENT_SOURCE_KIND_SET,
+    'sourceKind',
+  );
+  if (role === 'CANDIDATE' && sourceKind === 'HUMAN_FROZEN_BASELINE') {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      'CANDIDATE cost measurements cannot use HUMAN_FROZEN_BASELINE sourceKind',
+      { role, sourceKind },
+    );
+  }
+  if (role === 'CANDIDATE' && proposalId === null) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      'CANDIDATE cost measurements require proposalId',
+      { role },
+    );
+  }
+
+  const maintenanceMicroUsd = assertNonNegativeMicroUsdBigInt(
+    input.maintenanceMicroUsd,
+    'maintenanceMicroUsd',
+  );
+  const humanMinutes = assertNonNegativePgInt32(
+    assertUnknownNonNegativeSafeInt(input.humanMinutes, 'humanMinutes'),
+    'humanMinutes',
+  );
+  const humanMinutesCostMicroUsd = assertNonNegativeMicroUsdBigInt(
+    input.humanMinutesCostMicroUsd,
+    'humanMinutesCostMicroUsd',
+  );
+
+  const evidenceRefs = [...new Set(assertStringArrayTrimmedNonEmpty(input.evidenceRefs, 'evidenceRefs'))];
+  if (evidenceRefs.length === 0) {
+    throw new OpcError('VALIDATION_ERROR', 'evidenceRefs must be non-empty', {
+      field: 'evidenceRefs',
+    });
+  }
+
+  const explicitUsageEntryIds = assertOptionalUuidArray(input.usageEntryIds, 'usageEntryIds');
+  const explicitSloSnapshotIds = assertOptionalUuidArray(input.sloSnapshotIds, 'sloSnapshotIds');
+  const explicitOutcomeIds = assertOptionalUuidArray(
+    input.experimentOutcomeIds,
+    'experimentOutcomeIds',
+  );
+  const experimentId =
+    input.experimentId !== undefined
+      ? assertUuidString(input.experimentId, 'experimentId')
+      : undefined;
+  const variantId =
+    input.variantId !== undefined ? assertUuidString(input.variantId, 'variantId') : undefined;
+
+  let usageEntryIds: readonly string[] = [];
+  let sloSnapshotIds: readonly string[] = [];
+  let experimentOutcomeIds: readonly string[] = [];
+  let humanDirectExecutionMicroUsd: MicroUsd | undefined;
+
+  if (sourceKind === 'HUMAN_FROZEN_BASELINE') {
+    if (requestedSampleSize === undefined) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'HUMAN_FROZEN_BASELINE cost measurement requires sampleSize',
+        { sourceKind },
+      );
+    }
+    if (requestedObservationWindowSeconds === undefined) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'HUMAN_FROZEN_BASELINE cost measurement requires observationWindowSeconds',
+        { sourceKind },
+      );
+    }
+    if (input.directExecutionMicroUsd === undefined) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'HUMAN_FROZEN_BASELINE cost measurement requires directExecutionMicroUsd',
+        { sourceKind },
+      );
+    }
+    humanDirectExecutionMicroUsd = assertNonNegativeMicroUsdBigInt(
+      input.directExecutionMicroUsd,
+      'directExecutionMicroUsd',
+    );
+  } else {
+    if (input.directExecutionMicroUsd !== undefined) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `Caller-supplied directExecutionMicroUsd is forbidden when sourceKind is ${sourceKind}; server derives it authoritatively from PostgreSQL`,
+        { sourceKind },
+      );
+    }
+    if (sourceKind === 'MEASURED_LEDGER') {
+      usageEntryIds =
+        explicitUsageEntryIds ?? extractPrefixedUuidEvidenceRefs(evidenceRefs, 'usage_entry');
+      sloSnapshotIds =
+        explicitSloSnapshotIds ?? extractPrefixedUuidEvidenceRefs(evidenceRefs, 'slo_snapshot');
+      if (usageEntryIds.length === 0) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          'MEASURED_LEDGER requires non-empty usageEntryIds',
+          { sourceKind },
+        );
+      }
+    } else {
+      // EXPERIMENT_OUTCOME
+      if ((experimentId !== undefined) !== (variantId !== undefined)) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          'experimentId and variantId must either both be provided or both be omitted',
+          { sourceKind },
+        );
+      }
+      experimentOutcomeIds =
+        explicitOutcomeIds ?? extractPrefixedUuidEvidenceRefs(evidenceRefs, 'experiment_outcome');
+      if (
+        experimentOutcomeIds.length === 0 &&
+        (experimentId === undefined || variantId === undefined)
+      ) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          'EXPERIMENT_OUTCOME requires experimentOutcomeIds or (experimentId, variantId)',
+          { sourceKind },
+        );
+      }
+    }
+  }
+
+  const execRes = await executeWithDeniedAudit(
+    async (setDeniedAudit) =>
+      await bus.execute<CostMeasurementRecordView>({
+        command: 'PublishCapability',
+        companyId: input.companyId,
+        actorPrincipalId: input.actorPrincipalId,
+        idempotencyKey: input.idempotencyKey,
+        payload: {
+          action: 'record_cost_measurement',
+          role,
+          scopeRef,
+          targetHash,
+          proposalId,
+          workloadUnitKey,
+          requestedSampleSize: requestedSampleSize ?? null,
+          requestedObservationWindowSeconds: requestedObservationWindowSeconds ?? null,
+          sourceKind,
+          maintenanceMicroUsd: maintenanceMicroUsd.toString(),
+          humanMinutes,
+          humanMinutesCostMicroUsd: humanMinutesCostMicroUsd.toString(),
+          evidenceRefs,
+          usageEntryIds,
+          sloSnapshotIds,
+          experimentOutcomeIds,
+          experimentId: experimentId ?? null,
+          variantId: variantId ?? null,
+          humanDirectExecutionMicroUsd:
+            humanDirectExecutionMicroUsd !== undefined
+              ? humanDirectExecutionMicroUsd.toString()
+              : null,
+        },
+        resolveAuthContext: async (tx) =>
+          await collectNestedCompanyContext(tx.client, tx.companyId, [
+            { table: 'opc.system_change_proposal', id: proposalId },
+            ...usageEntryIds.map((id) => ({ table: 'opc.usage_entry' as const, id })),
+            ...sloSnapshotIds.map((id) => ({
+              table: 'opc.slo_observation_snapshot' as const,
+              id,
+            })),
+            ...experimentOutcomeIds.map((id) => ({
+              table: 'opc.experiment_outcome' as const,
+              id,
+            })),
+            { table: 'opc.experiment', id: experimentId },
+            { table: 'opc.experiment_variant', id: variantId },
+          ]),
+        handler: async (tx) => {
+          if (tx.actor.kind === 'agent') {
+            const denyReason = `Agent principals cannot record authoritative cost measurements (got actor kind '${tx.actor.kind}')`;
+            setDeniedAudit({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'PublishCapability',
+              targetType: 'cost_measurement_record',
+              targetId: proposalId ?? scopeRef,
+              reason: denyReason,
+              metadata: {
+                action: 'record_cost_measurement',
+                role,
+                scopeRef,
+                actorKind: tx.actor.kind,
+              },
+            });
+            throw new OpcError('FORBIDDEN', denyReason, {
+              role,
+              scopeRef,
+              actorKind: tx.actor.kind,
+            });
+          }
+
+          if (sourceKind === 'HUMAN_FROZEN_BASELINE' && tx.actor.kind !== 'human') {
+            const denyReason = `HUMAN_FROZEN_BASELINE cost measurements require human actor kind (got '${tx.actor.kind}')`;
+            setDeniedAudit({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'PublishCapability',
+              targetType: 'cost_measurement_record',
+              targetId: proposalId ?? scopeRef,
+              reason: denyReason,
+              metadata: {
+                action: 'record_cost_measurement',
+                role,
+                scopeRef,
+                sourceKind,
+                actorKind: tx.actor.kind,
+              },
+            });
+            throw new OpcError('FORBIDDEN', denyReason, {
+              role,
+              scopeRef,
+              sourceKind,
+              actorKind: tx.actor.kind,
+            });
+          }
+
+          if (proposalId !== null) {
+            const propRes = await tx.client.query<{
+              readonly scope_ref: string;
+              readonly candidate_hash: string | null;
+            }>(
+              `SELECT scope_ref, candidate_hash
+               FROM opc.system_change_proposal
+               WHERE company_id = $1 AND id = $2`,
+              [tx.companyId, proposalId],
+            );
+            const propRow = propRes.rows[0];
+            if (propRow === undefined) {
+              throw new OpcError(
+                'NOT_FOUND_OR_FORBIDDEN',
+                'System change proposal not found or access denied',
+              );
+            }
+            if (propRow.scope_ref !== scopeRef) {
+              const scopeDeny = `Cost measurement scopeRef '${scopeRef}' does not match proposal scopeRef '${propRow.scope_ref}'`;
+              setDeniedAudit({
+                companyId: tx.companyId,
+                principalId: tx.actor.principalId,
+                operation: 'PublishCapability',
+                targetType: 'cost_measurement_record',
+                targetId: proposalId,
+                reason: scopeDeny,
+                metadata: {
+                  action: 'record_cost_measurement',
+                  scopeRef,
+                  proposalScopeRef: propRow.scope_ref,
+                },
+              });
+              throw new OpcError('FORBIDDEN', scopeDeny, {
+                proposalId,
+                scopeRef,
+                proposalScopeRef: propRow.scope_ref,
+              });
+            }
+            if (
+              role === 'CANDIDATE' &&
+              (propRow.candidate_hash === null || propRow.candidate_hash !== targetHash)
+            ) {
+              const hashDeny = `Candidate cost measurement targetHash (${targetHash}) does not match proposal candidateHash (${String(propRow.candidate_hash)})`;
+              setDeniedAudit({
+                companyId: tx.companyId,
+                principalId: tx.actor.principalId,
+                operation: 'PublishCapability',
+                targetType: 'cost_measurement_record',
+                targetId: proposalId,
+                reason: hashDeny,
+                metadata: {
+                  action: 'record_cost_measurement',
+                  targetHash,
+                  proposalCandidateHash: propRow.candidate_hash,
+                },
+              });
+              throw new OpcError('CONFLICT_CAS', hashDeny, {
+                proposalId,
+                targetHash,
+                proposalCandidateHash: propRow.candidate_hash,
+              });
+            }
+          }
+
+          const refVerify = await verifyCostEvidenceRefsInTx(tx.client, {
+            companyId: tx.companyId,
+            scopeRef,
+            rawScopeRef,
+            evidenceRefs,
+            requireAllVerified: sourceKind === 'HUMAN_FROZEN_BASELINE',
+          });
+          if (!refVerify.valid) {
+            const evDeny = 'Cost measurement evidenceRefs contain unverified or cross-tenant references';
+            setDeniedAudit({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'PublishCapability',
+              targetType: 'cost_measurement_record',
+              targetId: proposalId ?? scopeRef,
+              reason: evDeny,
+              metadata: {
+                action: 'record_cost_measurement',
+                sourceKind,
+                rejectedRefs: refVerify.rejectedRefs,
+              },
+            });
+            throw new OpcError('FORBIDDEN', evDeny, {
+              sourceKind,
+              rejectedRefs: refVerify.rejectedRefs,
+            });
+          }
+
+          let directExecutionMicroUsd: MicroUsd;
+          let sampleSize: number;
+          let observationWindowSeconds: number;
+          let storedEvidenceRefs: readonly string[] = evidenceRefs;
+
+          if (sourceKind === 'HUMAN_FROZEN_BASELINE') {
+            directExecutionMicroUsd = humanDirectExecutionMicroUsd!;
+            sampleSize = requestedSampleSize!;
+            observationWindowSeconds = requestedObservationWindowSeconds!;
+          } else {
+            const derived = await resolveMeasuredCohortCostAndSampleInTx(tx.client, {
+              companyId: tx.companyId,
+              role,
+              sourceKind,
+              targetHash,
+              proposalId,
+              workloadUnitKey,
+              requestedSampleSize,
+              requestedObservationWindowSeconds,
+              usageEntryIds,
+              sloSnapshotIds,
+              experimentOutcomeIds,
+              experimentId,
+              variantId,
+              actorPrincipalId: tx.actor.principalId,
+              scopeRef,
+              rawScopeRef,
+              setDeniedAudit,
+            });
+            directExecutionMicroUsd = derived.directExecutionMicroUsd;
+            sampleSize = derived.sampleSize;
+            observationWindowSeconds = derived.observationWindowSeconds;
+            storedEvidenceRefs = [...new Set([...evidenceRefs, ...derived.derivedRefs])];
+          }
+
+          const fullCostMicroUsd = nonNegativeMicroUsd(
+            directExecutionMicroUsd + maintenanceMicroUsd + humanMinutesCostMicroUsd,
+          );
+          const measurementId = randomUUID();
+          const measurementDigest = sha256Canonical({
+            measurementId,
+            companyId: tx.companyId,
+            role,
+            scopeRef,
+            targetHash,
+            proposalId,
+            workloadUnitKey,
+            sampleSize,
+            observationWindowSeconds,
+            sourceKind,
+            directExecutionMicroUsd: directExecutionMicroUsd.toString(),
+            maintenanceMicroUsd: maintenanceMicroUsd.toString(),
+            humanMinutes,
+            humanMinutesCostMicroUsd: humanMinutesCostMicroUsd.toString(),
+            fullCostMicroUsd: fullCostMicroUsd.toString(),
+            evidenceRefs: [...storedEvidenceRefs],
+            recordedByPrincipalId: tx.actor.principalId,
+            recordedAtIso: tx.nowIso,
+          });
+
+          const insRes = await tx.client.query<RawCostMeasurementRecordRow>(
+            `INSERT INTO opc.cost_measurement_record (
+               id, company_id, role, scope_ref, target_hash, proposal_id,
+               workload_unit_key, sample_size, observation_window_seconds, source_kind,
+               direct_execution_micro_usd, maintenance_micro_usd, human_minutes,
+               human_minutes_cost_micro_usd, full_cost_micro_usd, evidence_refs_json,
+               measurement_digest, recorded_by_principal_id, recorded_at
+             ) VALUES (
+               $1, $2, $3, $4, $5, $6,
+               $7, $8, $9, $10,
+               $11, $12, $13,
+               $14, $15, $16::jsonb,
+               $17, $18, $19::timestamptz
+             )
+             RETURNING ${COST_MEASUREMENT_RECORD_COLUMNS}`,
+            [
+              measurementId,
+              tx.companyId,
+              role,
+              scopeRef,
+              targetHash,
+              proposalId,
+              workloadUnitKey,
+              sampleSize,
+              observationWindowSeconds,
+              sourceKind,
+              directExecutionMicroUsd.toString(),
+              maintenanceMicroUsd.toString(),
+              humanMinutes,
+              humanMinutesCostMicroUsd.toString(),
+              fullCostMicroUsd.toString(),
+              JSON.stringify(storedEvidenceRefs),
+              measurementDigest,
+              tx.actor.principalId,
+              tx.nowIso,
+            ],
+          );
+
+          const record = mapCostMeasurementRow(insRes.rows[0]!);
+          return {
+            result: record,
+            receiptResult: serializeForCommandReceipt(record) as CostMeasurementRecordView,
+            targetType: 'cost_measurement_record',
+            targetId: record.measurementId,
+            auditSummary: `Recorded ${record.role} ${record.sourceKind} cost measurement ${record.measurementId} for '${record.scopeRef}' (workload='${record.workloadUnitKey}', fullCostMicroUsd=${record.fullCostMicroUsd.toString()})`,
+            auditMetadata: {
+              measurementId: record.measurementId,
+              role: record.role,
+              scopeRef: record.scopeRef,
+              targetHash: record.targetHash,
+              proposalId: record.proposalId,
+              workloadUnitKey: record.workloadUnitKey,
+              sourceKind: record.sourceKind,
+              directExecutionMicroUsd: record.directExecutionMicroUsd.toString(),
+              fullCostMicroUsd: record.fullCostMicroUsd.toString(),
+              measurementDigest: record.measurementDigest,
+            },
+            events: [
+              {
+                eventType: 'COST_MEASUREMENT_RECORDED',
+                aggregateType: 'cost_measurement_record',
+                aggregateId: record.measurementId,
+                correlationKey: record.proposalId ?? record.scopeRef,
+                payload: {
+                  measurementId: record.measurementId,
+                  role: record.role,
+                  scopeRef: record.scopeRef,
+                  targetHash: record.targetHash,
+                  proposalId: record.proposalId,
+                  workloadUnitKey: record.workloadUnitKey,
+                  sampleSize: record.sampleSize,
+                  sourceKind: record.sourceKind,
+                  directExecutionMicroUsd: record.directExecutionMicroUsd.toString(),
+                  fullCostMicroUsd: record.fullCostMicroUsd.toString(),
+                  measurementDigest: record.measurementDigest,
+                },
+              },
+            ],
+          };
+        },
+      }),
+    bus,
+    (error) => {
+      if (error instanceof OpcError && error.code === 'FORBIDDEN') {
+        return {
+          companyId: input.companyId,
+          principalId: input.actorPrincipalId,
+          operation: 'PublishCapability',
+          targetType: 'cost_measurement_record',
+          targetId: proposalId ?? scopeRef,
+          reason: error.message,
+          metadata: { action: 'record_cost_measurement', role, scopeRef },
+        };
+      }
+      return null;
+    },
+  );
+
+  if (execRes.replayed) {
+    return {
+      ...execRes,
+      result: reviveCostMeasurementRecord(execRes.result),
+    };
+  }
+  return execRes;
+}
+
+/**
+ * Lists tenant immutable `opc.cost_measurement_record` records (`QueryAuthorizedView`, zero receipts).
+ */
+export async function listCostMeasurements(
+  bus: CommandBus,
+  input: ListCostMeasurementsInput,
+): Promise<CommandExecutionResult<readonly CostMeasurementRecordView[]>> {
+  const scopeFilter =
+    input.scopeRef !== undefined
+      ? canonicalizeRelativeScopeRef(assertNonEmptyText(input.scopeRef, 'scopeRef'))
+      : null;
+  const roleFilter =
+    input.role !== undefined
+      ? assertValidEnum<CostMeasurementRole>(input.role, COST_MEASUREMENT_ROLE_SET, 'role')
+      : null;
+  const targetHashFilter =
+    input.targetHash !== undefined ? assertSha256Hex(input.targetHash, 'targetHash') : null;
+  const proposalFilter =
+    input.proposalId !== undefined ? systemChangeProposalId(input.proposalId) : null;
+  const workloadFilter =
+    input.workloadUnitKey !== undefined
+      ? assertNonEmptyText(input.workloadUnitKey, 'workloadUnitKey')
+      : null;
+  const limit = parseLimit(input.limit, 50, 500);
+
+  const execRes = await bus.execute<readonly CostMeasurementRecordView[]>({
+    command: 'QueryAuthorizedView',
+    companyId: input.companyId,
+    actorPrincipalId: input.actorPrincipalId,
+    payload: {
+      view: 'ListCostMeasurements',
+      scopeRef: scopeFilter,
+      role: roleFilter,
+      targetHash: targetHashFilter,
+      proposalId: proposalFilter,
+      workloadUnitKey: workloadFilter,
+      limit,
+    },
+    resolveAuthContext: async (tx) =>
+      proposalFilter !== null
+        ? await collectNestedCompanyContext(tx.client, tx.companyId, [
+            { table: 'opc.system_change_proposal', id: proposalFilter },
+          ])
+        : {},
+    handler: async (tx) => {
+      const res = await tx.client.query<RawCostMeasurementRecordRow>(
+        `SELECT ${COST_MEASUREMENT_RECORD_COLUMNS}
+         FROM opc.cost_measurement_record
+         WHERE company_id = $1
+           AND ($2::text IS NULL OR scope_ref = $2)
+           AND ($3::text IS NULL OR role = $3)
+           AND ($4::text IS NULL OR target_hash = $4)
+           AND ($5::uuid IS NULL OR proposal_id = $5)
+           AND ($6::text IS NULL OR workload_unit_key = $6)
+         ORDER BY recorded_at DESC, id ASC
+         LIMIT $7`,
+        [
+          tx.companyId,
+          scopeFilter,
+          roleFilter,
+          targetHashFilter,
+          proposalFilter,
+          workloadFilter,
+          limit,
+        ],
+      );
+      const records = res.rows.map(mapCostMeasurementRow);
+      return {
+        result: records,
+        receiptResult: serializeForCommandReceipt(
+          records,
+        ) as readonly CostMeasurementRecordView[],
+        targetType: 'cost_measurement_record',
+        targetId: proposalFilter ?? scopeFilter ?? tx.companyId,
+        auditSummary: `Listed ${records.length} cost measurement record(s)`,
+      };
+    },
+  });
+
+  if (execRes.replayed) {
+    return {
+      ...execRes,
+      result: execRes.result.map(reviveCostMeasurementRecord),
     };
   }
   return execRes;

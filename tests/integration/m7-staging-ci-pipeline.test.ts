@@ -6,6 +6,8 @@ import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  DEFAULT_BUILTIN_TS_BASELINE_SOURCE,
+  RESERVED_CI_INPUT_FILES,
   addLineageEdge,
   createDockerStagingCiVerifier,
   createDockerStagingPatchRunner,
@@ -13,11 +15,15 @@ import {
   executeStagingPatchBuild,
   listBuildAttestations,
   listSystemChangeProposals,
+  listSystemScopeBaselines,
+  registerSystemScopeBaseline,
+  runCombinedRegressionAttestation,
   runSelfDiagnosisScan,
   verifyStagingBuildAttestation,
   type StagingCiVerificationPort,
   type StagingPatchSandboxPort,
 } from '../../packages/evolution/src/index.js';
+import { registerTechDebtItem } from '../../packages/operations/src/index.js';
 import {
   DockerSandboxRunner,
   LocalArtifactStore,
@@ -129,12 +135,62 @@ function makeUnifiedDiffBuilderScript(
   targetPath: string,
   fileLines: readonly string[],
   options: {
+    readonly baselineContent?: string;
     readonly extraDiffBlock?: string;
     readonly touchedPaths?: readonly string[];
     readonly testPassed?: boolean;
   } = {},
 ): string {
-  const joinedLines = fileLines.join('\n');
+  const joinedLines = fileLines.join('\n') + '\n';
+  const touchedList = options.touchedPaths ?? [targetPath];
+  const testPassed = options.testPassed ?? true;
+
+  if (options.baselineContent !== undefined) {
+    return [
+      'import difflib, json, os, socket',
+      "with open('/input/task.json', 'r', encoding='utf-8') as f:",
+      '    task = json.load(f)',
+      'target_path = ' + JSON.stringify(targetPath),
+      'baseline_content = ' + JSON.stringify(options.baselineContent),
+      'source_content = ' + JSON.stringify(joinedLines),
+      'extra_diff_block = ' + JSON.stringify(options.extraDiffBlock ?? ''),
+      'base_lines = baseline_content.splitlines(keepends=True)',
+      'cand_lines = source_content.splitlines(keepends=True)',
+      'diff_body = list(difflib.unified_diff(base_lines, cand_lines, fromfile=f"a/{target_path}", tofile=f"b/{target_path}"))',
+      'diff_content = f"diff --git a/{target_path} b/{target_path}\\n" + "".join(diff_body)',
+      'if extra_diff_block:',
+      '    diff_content = diff_content + extra_diff_block + "\\n"',
+      'egress_blocked = False',
+      'try:',
+      "    socket.create_connection(('1.1.1.1', 53), timeout=1)",
+      'except OSError:',
+      '    egress_blocked = True',
+      "with open('/output/source.txt', 'w', encoding='utf-8', newline='') as f:",
+      '    f.write(source_content)',
+      "with open('/output/patch.diff', 'w', encoding='utf-8', newline='') as f:",
+      '    f.write(diff_content)',
+      'test_res = {',
+      "    'passed': " + (testPassed ? 'True' : 'False') + ',',
+      "    'networkMode': 'none' if egress_blocked else 'egress_unexpected',",
+      "    'egressBlocked': egress_blocked,",
+      "    'prodCredsPresent': any(k in os.environ for k in ('DATABASE_URL', 'OPC_API_TOKEN', 'OPENAI_API_KEY', 'PGPASSWORD')),",
+      "    'envKeys': sorted(os.environ.keys()),",
+      "    'testsRun': 1,",
+      "    'testsPassed': " + (testPassed ? '1' : '0') + ',',
+      '}',
+      "with open('/output/test_result.json', 'w', encoding='utf-8') as f:",
+      '    json.dump(test_res, f)',
+      'receipt = {',
+      "    'status': 'completed',",
+      "    'clientRequestKey': task['clientRequestKey'],",
+      "    'summary': 'Built candidate patch in isolated container',",
+      "    'touchedPaths': " + JSON.stringify(touchedList) + ',',
+      '}',
+      "with open('/output/receipt.json', 'w', encoding='utf-8') as f:",
+      '    json.dump(receipt, f)',
+    ].join('\n');
+  }
+
   const diffLines = [
     `diff --git a/${targetPath} b/${targetPath}`,
     'new file mode 100644',
@@ -148,15 +204,12 @@ function makeUnifiedDiffBuilderScript(
       ? `${diffLines.join('\n')}\n${options.extraDiffBlock}\n`
       : `${diffLines.join('\n')}\n`;
 
-  const touchedList = options.touchedPaths ?? [targetPath];
-  const testPassed = options.testPassed ?? true;
-
   return [
     'import json, os, socket',
     "with open('/input/task.json', 'r', encoding='utf-8') as f:",
     '    task = json.load(f)',
-    "source_content = " + JSON.stringify(joinedLines + '\n'),
-    "diff_content = " + JSON.stringify(fullDiff),
+    'source_content = ' + JSON.stringify(joinedLines),
+    'diff_content = ' + JSON.stringify(fullDiff),
     'egress_blocked = False',
     'try:',
     "    socket.create_connection(('1.1.1.1', 53), timeout=1)",
@@ -192,6 +245,7 @@ async function seedFindingAndProposal(
   bus: CommandBus,
   params: {
     readonly companyId: CompanyId;
+    readonly founderPrincipalId: PrincipalId;
     readonly actorPrincipalId: PrincipalId;
     readonly proposerPrincipalId: PrincipalId;
     readonly implementerPrincipalId: PrincipalId;
@@ -202,31 +256,55 @@ async function seedFindingAndProposal(
     readonly coupledSubsystems?: readonly string[];
     readonly keyPrefix: string;
     readonly findingId?: DiagnosisFindingId;
+    readonly evidenceRefs?: readonly string[];
   },
 ): Promise<{
   readonly findingId: DiagnosisFindingId;
   readonly proposalId: SystemChangeProposalId;
+  readonly evidenceRef: string;
 }> {
+  const existingBaselines = await listSystemScopeBaselines(bus, {
+    companyId: params.companyId,
+    actorPrincipalId: params.founderPrincipalId,
+    scopeRef: params.scopeRef,
+  });
+  if (existingBaselines.result.length === 0) {
+    await registerSystemScopeBaseline(bus, {
+      companyId: params.companyId,
+      actorPrincipalId: params.founderPrincipalId,
+      idempotencyKey: `${params.keyPrefix}-reg-baseline`,
+      scopeRef: params.scopeRef,
+      baselineHash: params.baselineHash,
+      activeReleaseRef: 'v1.8.0',
+    });
+  }
+
   let effectiveFindingId = params.findingId;
-  if (effectiveFindingId === undefined) {
+  let effectiveEvidenceRefs = params.evidenceRefs;
+  if (effectiveFindingId === undefined || effectiveEvidenceRefs === undefined) {
+    const td = await registerTechDebtItem(bus, {
+      companyId: params.companyId,
+      actorPrincipalId: params.founderPrincipalId,
+      idempotencyKey: `${params.keyPrefix}-td`,
+      assetRef: params.scopeRef,
+      assetKind: 'MODULE',
+      criticality: 'CRITICAL_GUARD',
+      ownerPrincipalId: params.founderPrincipalId,
+      purpose: `Hotspot in ${params.scopeRef} (${params.keyPrefix})`,
+      maintenanceCommitment: 'Resolve via controlled M7 patch',
+      exitCriteria: 'Regression tests pass',
+      upkeepCostMicroUsd: microUsd(250_000n),
+    });
     const scan = await runSelfDiagnosisScan(bus, {
       companyId: params.companyId,
       actorPrincipalId: params.proposerPrincipalId,
       idempotencyKey: `${params.keyPrefix}-scan`,
-      extraSignals: [
-        {
-          signalKey: `${params.keyPrefix}-sig`,
-          source: 'SLO_BURN',
-          severity: 'HIGH',
-          evidenceRefs: [`slo://${params.keyPrefix}`, `trace://${params.keyPrefix}`],
-          measuredCostMicroUsd: microUsd(250_000n),
-          latencyP95Ms: 420,
-          occurrenceCount: 8,
-          summary: `Hotspot in ${params.scopeRef}`,
-        },
-      ],
     });
-    effectiveFindingId = scan.result.findings[0]!.findingId;
+    const matched = scan.result.findings.find(
+      (f) => f.signalKey === `tech_debt:${td.result.techDebtId}`,
+    );
+    effectiveFindingId = matched!.findingId;
+    effectiveEvidenceRefs = [`tech_debt:${td.result.techDebtId}`];
   }
 
   const prop = await createSystemChangeProposal(bus, {
@@ -243,7 +321,7 @@ async function seedFindingAndProposal(
       ? { coupledSubsystems: params.coupledSubsystems }
       : {}),
     riskLevel: 'HIGH',
-    evidenceRefs: [`slo://${params.keyPrefix}`],
+    evidenceRefs: effectiveEvidenceRefs,
     targetMetrics: { p95TargetMs: 180, savingsMicroUsd: '150000' },
     costCapMicroUsd: microUsd(params.costCapMicroUsd ?? 200_000n),
     trafficCapBps: 1_500,
@@ -255,6 +333,7 @@ async function seedFindingAndProposal(
   return {
     findingId: effectiveFindingId,
     proposalId: prop.result.proposalId,
+    evidenceRef: effectiveEvidenceRefs[0]!,
   };
 }
 
@@ -330,10 +409,11 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
           permissions: ['step.verify', 'view.query'],
         });
 
-        const baselineHash = sha256Hex('m7-baseline-v1.8.0');
+        const baselineHash = sha256Hex(DEFAULT_BUILTIN_TS_BASELINE_SOURCE);
         const scopeRef = 'packages/runtime/src/context/norm-helper.ts';
         const { proposalId } = await seedFindingAndProposal(bus, {
           companyId: companyA.companyId,
+          founderPrincipalId: companyA.founderPrincipalId,
           actorPrincipalId: proposerAgent.result.principalId,
           proposerPrincipalId: proposerAgent.result.principalId,
           implementerPrincipalId: implementerAgent.result.principalId,
@@ -410,11 +490,15 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
           return await origRun(req);
         });
 
-        const buildScript = makeUnifiedDiffBuilderScript(scopeRef, [
-          'export function normalizePromptSnippet(input: string): string {',
-          "  return input.trim().replace(/\\s+/g, ' ');",
-          '}',
-        ]);
+        const buildScript = makeUnifiedDiffBuilderScript(
+          scopeRef,
+          [
+            'export function normalizeWhitespace(text: string): string {',
+            "  return text.trim().replace(/\\s+/g, ' ');",
+            '}',
+          ],
+          { baselineContent: DEFAULT_BUILTIN_TS_BASELINE_SOURCE },
+        );
 
         const buildRes = await executeStagingPatchBuild(
           bus,
@@ -507,6 +591,7 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
         // Cross-proposal reuse of same clientRequestKey -> CONFLICT_CAS
         const propDupKey = await seedFindingAndProposal(bus, {
           companyId: companyA.companyId,
+          founderPrincipalId: companyA.founderPrincipalId,
           actorPrincipalId: proposerAgent.result.principalId,
           proposerPrincipalId: proposerAgent.result.principalId,
           implementerPrincipalId: implementerAgent.result.principalId,
@@ -661,18 +746,35 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
             sandboxImageDigest: receipt.sandboxImageDigest,
             rdCostMicroUsd: receipt.rdCostMicroUsd,
             ciCostMicroUsd: microUsd(12_000n),
-            ciVerification: {
-              sourceContent: receipt.sourceContent,
-            },
           },
         );
         expect(ciSpy).toHaveBeenCalledTimes(1);
+        expect(ciSpy.mock.calls[0]?.[0]?.image).toBe('node:22-alpine');
+        expect(ciSpy.mock.calls[0]?.[0]?.command).toEqual(['node', '/input/verify_ts.mjs']);
         expect(verifyRes.operation).toBe('VerifyStep');
         expect(verifyRes.replayed).toBe(false);
         expect(verifyRes.result.attestation.verdict).toBe('PASS');
+        expect(verifyRes.result.attestation.sampleSize).toBe(5);
+        expect(verifyRes.result.attestation.observedPasses).toBe(5);
+        expect(verifyRes.result.attestation.unknownCount).toBe(0);
         expect(verifyRes.result.attestation.networkMode).toBe('none');
         expect(verifyRes.result.attestation.prodCredsPresent).toBe(false);
         expect(verifyRes.result.attestation.firewallPassed).toBe(true);
+        expect(verifyRes.result.attestation.candidateArtifactRef).toBeTypeOf('string');
+        expect(verifyRes.result.attestation.candidateArtifactRef!.length).toBeGreaterThan(0);
+        expect(verifyRes.result.attestation.candidateArtifactSha256).toMatch(/^[0-9a-f]{64}$/);
+        const storedBundleBytes = await artifactStore.readVerified(
+          verifyRes.result.attestation.candidateArtifactRef!,
+          verifyRes.result.attestation.candidateArtifactSha256!,
+        );
+        const storedBundle = JSON.parse(Buffer.from(storedBundleBytes).toString('utf8')) as {
+          readonly proposalId: string;
+          readonly scopeRef: string;
+          readonly files: Record<string, string>;
+        };
+        expect(storedBundle.proposalId).toBe(proposalId);
+        expect(storedBundle.scopeRef).toBe(scopeRef);
+        expect(storedBundle.files[scopeRef]).toBe(receipt.sourceContent);
         expect(verifyRes.result.attestation.verifierPrincipalId).toBe(
           verifierService.result.principalId,
         );
@@ -720,6 +822,12 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
         expect(listed.commandId).toBeNull();
         expect(listed.result).toHaveLength(1);
         expect(listed.result[0]!.attestationId).toBe(verifyRes.result.attestation.attestationId);
+        expect(listed.result[0]!.candidateArtifactRef).toBe(
+          verifyRes.result.attestation.candidateArtifactRef,
+        );
+        expect(listed.result[0]!.candidateArtifactSha256).toBe(
+          verifyRes.result.attestation.candidateArtifactSha256,
+        );
         expect(listed.result[0]!.rdCostMicroUsd).toBe(microUsd(25_000n));
         expect(listed.result[0]!.ciCostMicroUsd).toBe(microUsd(12_000n));
         expect(typeof listed.result[0]!.rdCostMicroUsd).toBe('bigint');
@@ -746,6 +854,7 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
         // 7. Built-in DEFAULT_STAGING_PATCH_BUILDER_SCRIPT (omitted stagingTask) executes cleanly in real Docker
         const defaultProp = await seedFindingAndProposal(bus, {
           companyId: companyA.companyId,
+          founderPrincipalId: companyA.founderPrincipalId,
           actorPrincipalId: proposerAgent.result.principalId,
           proposerPrincipalId: proposerAgent.result.principalId,
           implementerPrincipalId: implementerAgent.result.principalId,
@@ -825,6 +934,7 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
         // Case 1: Real Docker timeout -> rd_runtime_state = 'UNKNOWN', emits STAGING_BUILD_UNKNOWN, blocks blind retry
         const { proposalId: timeoutPropId } = await seedFindingAndProposal(bus, {
           companyId: seeded.companyId,
+          founderPrincipalId: seeded.founderPrincipalId,
           actorPrincipalId: proposer.result.principalId,
           proposerPrincipalId: proposer.result.principalId,
           implementerPrincipalId: implementer.result.principalId,
@@ -918,6 +1028,7 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
         // Case 2: Pluggable lost-receipt adapter returning mismatched clientRequestKey -> classified as UNKNOWN & blocks retry
         const { proposalId: lostReceiptPropId } = await seedFindingAndProposal(bus, {
           companyId: seeded.companyId,
+          founderPrincipalId: seeded.founderPrincipalId,
           actorPrincipalId: proposer.result.principalId,
           proposerPrincipalId: proposer.result.principalId,
           implementerPrincipalId: implementer.result.principalId,
@@ -980,6 +1091,7 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
         // Case 3: Explicit status='failed' sandbox outcome -> REJECTED + FAILED + STAGING_BUILD_FAILED
         const { proposalId: failPropId } = await seedFindingAndProposal(bus, {
           companyId: seeded.companyId,
+          founderPrincipalId: seeded.founderPrincipalId,
           actorPrincipalId: proposer.result.principalId,
           proposerPrincipalId: proposer.result.principalId,
           implementerPrincipalId: implementer.result.principalId,
@@ -1035,6 +1147,10 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
           sandboxRunner: dockerRunner,
           artifactStore,
         });
+        const ciVerifier = createDockerStagingCiVerifier({
+          sandboxRunner: dockerRunner,
+          artifactStore,
+        });
 
         const proposer = await createPrincipal(bus, {
           companyId: seeded.companyId,
@@ -1069,12 +1185,13 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
           permissions: ['capability.publish', 'view.query'],
         });
 
-        const baselineHash = sha256Hex('baseline-fw');
+        const baselineHash = sha256Hex(DEFAULT_BUILTIN_TS_BASELINE_SOURCE);
         const benignScope = 'packages/runtime/src/context/norm-helper.ts';
 
         // Attack 1: Diff touches packages/kernel/src/bus.ts even with selfReportedDomains: []
         const atkKernel = await seedFindingAndProposal(bus, {
           companyId: seeded.companyId,
+          founderPrincipalId: seeded.founderPrincipalId,
           actorPrincipalId: proposer.result.principalId,
           proposerPrincipalId: proposer.result.principalId,
           implementerPrincipalId: implementer.result.principalId,
@@ -1114,6 +1231,7 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
         // Attack 2: Benign path importing @opc/kernel
         const atkImport = await seedFindingAndProposal(bus, {
           companyId: seeded.companyId,
+          founderPrincipalId: seeded.founderPrincipalId,
           actorPrincipalId: proposer.result.principalId,
           proposerPrincipalId: proposer.result.principalId,
           implementerPrincipalId: implementer.result.principalId,
@@ -1151,6 +1269,7 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
         // Attack 3: Benign path using process.env + eval(
         const atkAstJs = await seedFindingAndProposal(bus, {
           companyId: seeded.companyId,
+          founderPrincipalId: seeded.founderPrincipalId,
           actorPrincipalId: proposer.result.principalId,
           proposerPrincipalId: proposer.result.principalId,
           implementerPrincipalId: implementer.result.principalId,
@@ -1195,6 +1314,7 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
         // Attack 4: Benign Python path using import subprocess
         const atkAstPy = await seedFindingAndProposal(bus, {
           companyId: seeded.companyId,
+          founderPrincipalId: seeded.founderPrincipalId,
           actorPrincipalId: proposer.result.principalId,
           proposerPrincipalId: proposer.result.principalId,
           implementerPrincipalId: implementer.result.principalId,
@@ -1232,6 +1352,7 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
         // Attack 5: Coupled subsystem diff without mutexGroup (context + router) -> FORBIDDEN
         const atkCoupledNoMutex = await seedFindingAndProposal(bus, {
           companyId: seeded.companyId,
+          founderPrincipalId: seeded.founderPrincipalId,
           actorPrincipalId: proposer.result.principalId,
           proposerPrincipalId: proposer.result.principalId,
           implementerPrincipalId: implementer.result.principalId,
@@ -1274,9 +1395,10 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
         expect(atk5Res.result.firewallDecision?.coupledPairsTriggered).toContain('context:router');
         expect(atk5Res.result.proposal.status).toBe('REJECTED');
 
-        // Attack 6 (ADV-11): Overlapping active canary rollout in same mutex_group blocks build unless combinedRegressionPassed=true
+        // Attack 6 (ADV-11, B4 F-006): Overlapping active canary rollout in same mutex_group blocks build/verify unless backed by real combinedRegressionAttestationId
         const activeProp = await seedFindingAndProposal(bus, {
           companyId: seeded.companyId,
+          founderPrincipalId: seeded.founderPrincipalId,
           actorPrincipalId: proposer.result.principalId,
           proposerPrincipalId: proposer.result.principalId,
           implementerPrincipalId: implementer.result.principalId,
@@ -1286,54 +1408,154 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
           coupledSubsystems: ['context', 'router'],
           keyPrefix: 'active-mutex-seed',
         });
-        const attId = randomUUID();
+        const activeBuilt = await executeStagingPatchBuild(
+          bus,
+          { stagingRunner, artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: implementer.result.principalId,
+            idempotencyKey: 'stage-active-mutex-seed',
+            proposalId: activeProp.proposalId,
+            clientRequestKey: `ck-active-seed-${randomUUID()}`,
+            stagingTask: {
+              command: ['python3', '/input/build.py'],
+              inputFiles: {
+                'build.py': makeUnifiedDiffBuilderScript(
+                  benignScope,
+                  [
+                    'export function normalizeWhitespace(text: string): string {',
+                    '  // active canary variant',
+                    "  return text.trim().replace(/\\s+/g, ' ');",
+                    '}',
+                  ],
+                  {
+                    baselineContent: DEFAULT_BUILTIN_TS_BASELINE_SOURCE,
+                    extraDiffBlock: extraRouterDiff,
+                  },
+                ),
+              },
+            },
+          },
+        );
+        expect(activeBuilt.result.blocked).toBe(false);
+        const activeReceipt = activeBuilt.result.buildReceipt!;
+        const activeAtt = await verifyStagingBuildAttestation(
+          bus,
+          { ciVerifier, artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: verifier.result.principalId,
+            idempotencyKey: 'verify-active-mutex-seed',
+            proposalId: activeProp.proposalId,
+            unifiedDiff: activeReceipt.unifiedDiff,
+            sourceDigest: activeReceipt.sourceDigest,
+            dependenciesLockDigest: activeReceipt.dependenciesLockDigest,
+            sandboxImageDigest: activeReceipt.sandboxImageDigest,
+            rdCostMicroUsd: activeReceipt.rdCostMicroUsd,
+            ciCostMicroUsd: microUsd(5_000n),
+          },
+        );
+        expect(activeAtt.result.attestation.verdict).toBe('PASS');
+
+        // Build two candidate overlapping proposals BEFORE activeProp enters CANARY_ACTIVE
+        const benignScope2 = 'packages/runtime/src/context/norm-helper-2.ts';
+        const extraRouterDiff2 = [
+          'diff --git a/packages/runtime/src/router/pick-2.ts b/packages/runtime/src/router/pick-2.ts',
+          'new file mode 100644',
+          '--- /dev/null',
+          '+++ b/packages/runtime/src/router/pick-2.ts',
+          '@@ -0,0 +1,1 @@',
+          '+export const ROUTE_V2 = 2;',
+        ].join('\n');
+        const overlappingAllowed = await seedFindingAndProposal(bus, {
+          companyId: seeded.companyId,
+          founderPrincipalId: seeded.founderPrincipalId,
+          actorPrincipalId: proposer.result.principalId,
+          proposerPrincipalId: proposer.result.principalId,
+          implementerPrincipalId: implementer.result.principalId,
+          scopeRef: benignScope2,
+          baselineHash,
+          mutexGroup: 'ctx-router-mutex',
+          coupledSubsystems: ['context', 'router'],
+          keyPrefix: 'ok-overlap-mutex',
+        });
+        const okOverlapRes = await executeStagingPatchBuild(
+          bus,
+          { stagingRunner, artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: implementer.result.principalId,
+            idempotencyKey: 'stage-ok-overlap',
+            proposalId: overlappingAllowed.proposalId,
+            clientRequestKey: `ck-ok6-${randomUUID()}`,
+            stagingTask: {
+              command: ['python3', '/input/build.py'],
+              inputFiles: {
+                'build.py': makeUnifiedDiffBuilderScript(
+                  benignScope2,
+                  [
+                    'export function normalizeWhitespace(text: string): string {',
+                    '  // overlapping allowed variant',
+                    "  return text.trim().replace(/\\s+/g, ' ');",
+                    '}',
+                  ],
+                  {
+                    baselineContent: DEFAULT_BUILTIN_TS_BASELINE_SOURCE,
+                    extraDiffBlock: extraRouterDiff2,
+                  },
+                ),
+              },
+            },
+          },
+        );
+        expect(okOverlapRes.result.blocked).toBe(false);
+        expect(okOverlapRes.result.code).toBe('OK');
+
+        const overlappingVerifyBlocked = await seedFindingAndProposal(bus, {
+          companyId: seeded.companyId,
+          founderPrincipalId: seeded.founderPrincipalId,
+          actorPrincipalId: proposer.result.principalId,
+          proposerPrincipalId: proposer.result.principalId,
+          implementerPrincipalId: implementer.result.principalId,
+          scopeRef: benignScope,
+          baselineHash,
+          mutexGroup: 'ctx-router-mutex',
+          coupledSubsystems: ['context', 'router'],
+          keyPrefix: 'verify-blocked-overlap-mutex',
+        });
+        const verifyBlockedBuilt = await executeStagingPatchBuild(
+          bus,
+          { stagingRunner, artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: implementer.result.principalId,
+            idempotencyKey: 'stage-verify-blocked-overlap',
+            proposalId: overlappingVerifyBlocked.proposalId,
+            clientRequestKey: `ck-vblk-${randomUUID()}`,
+            stagingTask: {
+              command: ['python3', '/input/build.py'],
+              inputFiles: {
+                'build.py': makeUnifiedDiffBuilderScript(
+                  benignScope,
+                  [
+                    'export function normalizeWhitespace(text: string): string {',
+                    '  // overlapping verify blocked variant',
+                    "  return text.trim().replace(/\\s+/g, ' ');",
+                    '}',
+                  ],
+                  {
+                    baselineContent: DEFAULT_BUILTIN_TS_BASELINE_SOURCE,
+                    extraDiffBlock: extraRouterDiff,
+                  },
+                ),
+              },
+            },
+          },
+        );
+        expect(verifyBlockedBuilt.result.blocked).toBe(false);
+
+        // Activate CANARY_ACTIVE rollout for activeProp in ctx-router-mutex
         const decId = randomUUID();
-        const candHashSeed = sha256Hex('seed-cand');
-        const diffDigSeed = sha256Hex('seed-diff');
-        await pool.query(
-          `UPDATE opc.system_change_proposal
-           SET status = 'REVIEW', rd_client_request_key = 'ck-seed-m', rd_runtime_state = 'DISPATCHED', version = 2
-           WHERE id = $1`,
-          [activeProp.proposalId],
-        );
-        await pool.query(
-          `UPDATE opc.system_change_proposal
-           SET status = 'EXPERIMENT', candidate_hash = $2, diff_digest = $3, rd_runtime_state = 'COMPLETED', version = 3
-           WHERE id = $1`,
-          [activeProp.proposalId, candHashSeed, diffDigSeed],
-        );
-        await pool.query(
-          `INSERT INTO opc.build_attestation (
-             id, company_id, proposal_id, baseline_hash, candidate_hash, scope_ref,
-             source_digest, diff_digest, dependencies_lock_digest, sandbox_image_digest,
-             network_mode, prod_creds_present, firewall_passed, ast_blast_radius_json,
-             proposer_principal_id, implementer_principal_id, verifier_principal_id,
-             sample_size, observed_passes, unknown_count, verdict,
-             rd_cost_micro_usd, ci_cost_micro_usd, attestation_digest
-           ) VALUES (
-             $1, $2, $3, $4, $5, $6,
-             $7, $8, $9, 'python:3.11-alpine',
-             'none', false, true, '{}'::jsonb,
-             $10, $11, $12,
-             10, 10, 0, 'PASS',
-             1000, 1000, $13
-           )`,
-          [
-            attId,
-            seeded.companyId,
-            activeProp.proposalId,
-            baselineHash,
-            candHashSeed,
-            benignScope,
-            sha256Hex('seed-src'),
-            diffDigSeed,
-            sha256Hex('seed-lock'),
-            proposer.result.principalId,
-            implementer.result.principalId,
-            verifier.result.principalId,
-            sha256Hex('seed-att'),
-          ],
-        );
         await pool.query(
           `INSERT INTO opc.system_release_decision (
              id, company_id, proposal_id, attestation_id, baseline_hash, candidate_hash, scope_ref,
@@ -1348,9 +1570,9 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
             decId,
             seeded.companyId,
             activeProp.proposalId,
-            attId,
+            activeAtt.result.attestation.attestationId,
             baselineHash,
-            candHashSeed,
+            activeReceipt.candidateHash,
             benignScope,
             proposer.result.principalId,
             implementer.result.principalId,
@@ -1367,8 +1589,10 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
           [randomUUID(), seeded.companyId, activeProp.proposalId, decId],
         );
 
+        // Without combinedRegressionAttestationId, staging build in overlapping mutex_group is BLOCKED!
         const overlappingBlocked = await seedFindingAndProposal(bus, {
           companyId: seeded.companyId,
+          founderPrincipalId: seeded.founderPrincipalId,
           actorPrincipalId: proposer.result.principalId,
           proposerPrincipalId: proposer.result.principalId,
           implementerPrincipalId: implementer.result.principalId,
@@ -1378,6 +1602,21 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
           coupledSubsystems: ['context', 'router'],
           keyPrefix: 'atk-overlap-mutex',
         });
+        await expectOpcErrorCode(
+          executeStagingPatchBuild(
+            bus,
+            { stagingRunner, artifactStore },
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: implementer.result.principalId,
+              idempotencyKey: 'stage-atk-overlap-removed-bool',
+              proposalId: overlappingBlocked.proposalId,
+              clientRequestKey: `ck-atk6-bool-${randomUUID()}`,
+              combinedRegressionPassed: false,
+            } as unknown as Parameters<typeof executeStagingPatchBuild>[2],
+          ),
+          'VALIDATION_ERROR',
+        );
         const atk6Res = await executeStagingPatchBuild(
           bus,
           { stagingRunner, artifactStore },
@@ -1387,14 +1626,21 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
             idempotencyKey: 'stage-atk-overlap',
             proposalId: overlappingBlocked.proposalId,
             clientRequestKey: `ck-atk6-${randomUUID()}`,
-            combinedRegressionPassed: false,
             stagingTask: {
               command: ['python3', '/input/build.py'],
               inputFiles: {
                 'build.py': makeUnifiedDiffBuilderScript(
                   benignScope,
-                  ['export const CTX_V = 3;'],
-                  { extraDiffBlock: extraRouterDiff },
+                  [
+                    'export function normalizeWhitespace(text: string): string {',
+                    '  // blocked overlap variant',
+                    "  return text.trim().replace(/\\s+/g, ' ');",
+                    '}',
+                  ],
+                  {
+                    baselineContent: DEFAULT_BUILTIN_TS_BASELINE_SOURCE,
+                    extraDiffBlock: extraRouterDiff,
+                  },
                 ),
               },
             },
@@ -1404,46 +1650,72 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
         expect(atk6Res.result.code).toBe('FORBIDDEN');
         expect(atk6Res.result.proposal.status).toBe('REJECTED');
 
-        // With combinedRegressionPassed: true -> ALLOWED!
-        const overlappingAllowed = await seedFindingAndProposal(bus, {
-          companyId: seeded.companyId,
-          actorPrincipalId: proposer.result.principalId,
-          proposerPrincipalId: proposer.result.principalId,
-          implementerPrincipalId: implementer.result.principalId,
-          scopeRef: benignScope,
-          baselineHash,
-          mutexGroup: 'ctx-router-mutex',
-          coupledSubsystems: ['context', 'router'],
-          keyPrefix: 'ok-overlap-mutex',
-        });
-        const okOverlapRes = await executeStagingPatchBuild(
+        // Without combinedRegressionAttestationId, verifyStagingBuildAttestation on overlappingVerifyBlocked FAILS!
+        const vbReceipt = verifyBlockedBuilt.result.buildReceipt!;
+        const vbVerifyFail = await verifyStagingBuildAttestation(
           bus,
-          { stagingRunner, artifactStore },
+          { ciVerifier, artifactStore },
           {
             companyId: seeded.companyId,
-            actorPrincipalId: implementer.result.principalId,
-            idempotencyKey: 'stage-ok-overlap',
-            proposalId: overlappingAllowed.proposalId,
-            clientRequestKey: `ck-ok6-${randomUUID()}`,
-            combinedRegressionPassed: true,
-            stagingTask: {
-              command: ['python3', '/input/build.py'],
-              inputFiles: {
-                'build.py': makeUnifiedDiffBuilderScript(
-                  benignScope,
-                  ['export const CTX_V = 4;'],
-                  { extraDiffBlock: extraRouterDiff },
-                ),
-              },
-            },
+            actorPrincipalId: verifier.result.principalId,
+            idempotencyKey: 'verify-atk-overlap-no-att',
+            proposalId: overlappingVerifyBlocked.proposalId,
+            unifiedDiff: vbReceipt.unifiedDiff,
+            sourceDigest: vbReceipt.sourceDigest,
+            dependenciesLockDigest: vbReceipt.dependenciesLockDigest,
+            sandboxImageDigest: vbReceipt.sandboxImageDigest,
+            rdCostMicroUsd: vbReceipt.rdCostMicroUsd,
+            ciCostMicroUsd: microUsd(5_000n),
           },
         );
-        expect(okOverlapRes.result.blocked).toBe(false);
-        expect(okOverlapRes.result.code).toBe('OK');
+        expect(vbVerifyFail.result.attestation.firewallPassed).toBe(false);
+        expect(vbVerifyFail.result.attestation.verdict).toBe('FAIL');
+        expect(vbVerifyFail.result.proposal.status).toBe('REJECTED');
+
+        // Run REAL runCombinedRegressionAttestation covering [activeProp, overlappingAllowed] -> PASS
+        const combinedAtt = await runCombinedRegressionAttestation(
+          bus,
+          { ciVerifier, artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: verifier.result.principalId,
+            idempotencyKey: 'comb-reg-ctx-router',
+            mutexGroup: 'ctx-router-mutex',
+            proposalIds: [activeProp.proposalId, overlappingAllowed.proposalId],
+          },
+        );
+        expect(combinedAtt.result.verdict).toBe('PASS');
+        expect(combinedAtt.result.firewallPassed).toBe(true);
+        expect(combinedAtt.result.unknownCount).toBe(0);
+        expect(combinedAtt.result.mergedTreeSha256).toMatch(/^[0-9a-f]{64}$/);
+
+        // With real combinedRegressionAttestationId -> verifyStagingBuildAttestation SUCCEEDS!
+        const okOverlapReceipt = okOverlapRes.result.buildReceipt!;
+        const okOverlapVerified = await verifyStagingBuildAttestation(
+          bus,
+          { ciVerifier, artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: verifier.result.principalId,
+            idempotencyKey: 'verify-ok-overlap-with-att',
+            proposalId: overlappingAllowed.proposalId,
+            unifiedDiff: okOverlapReceipt.unifiedDiff,
+            sourceDigest: okOverlapReceipt.sourceDigest,
+            dependenciesLockDigest: okOverlapReceipt.dependenciesLockDigest,
+            sandboxImageDigest: okOverlapReceipt.sandboxImageDigest,
+            rdCostMicroUsd: okOverlapReceipt.rdCostMicroUsd,
+            ciCostMicroUsd: microUsd(5_000n),
+            combinedRegressionAttestationId: combinedAtt.result.attestationId,
+          },
+        );
+        expect(okOverlapVerified.result.attestation.firewallPassed).toBe(true);
+        expect(okOverlapVerified.result.attestation.verdict).toBe('PASS');
+        expect(okOverlapVerified.result.proposal.status).toBe('EXPERIMENT');
 
         // Attack 7: Reverse lineage edge added to protected kernel module caught at Phase C
         const lineageAttack = await seedFindingAndProposal(bus, {
           companyId: seeded.companyId,
+          founderPrincipalId: seeded.founderPrincipalId,
           actorPrincipalId: proposer.result.principalId,
           proposerPrincipalId: proposer.result.principalId,
           implementerPrincipalId: implementer.result.principalId,
@@ -1488,7 +1760,7 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
     } finally {
       await rm(tempStoreDir, { recursive: true, force: true });
     }
-  }, 60_000);
+  }, 90_000);
 
   it('enforces closed sample conservation, UNKNOWN non-advancement, FAIL rejection, budget overrun, and verifier isolation guards', async () => {
     const tempStoreDir = await mkdtemp(join(tmpdir(), 'opc-m7-ci-edge-'));
@@ -1553,6 +1825,7 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
         const prepareBuiltProposal = async (keyPrefix: string, costCapMicroUsd = 100_000n) => {
           const { proposalId } = await seedFindingAndProposal(bus, {
             companyId: seeded.companyId,
+            founderPrincipalId: seeded.founderPrincipalId,
             actorPrincipalId: proposer.result.principalId,
             proposerPrincipalId: proposer.result.principalId,
             implementerPrincipalId: implementer.result.principalId,
@@ -1879,6 +2152,7 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
         const runner1 = makeMockRunner();
         const { proposalId: costPropId } = await seedFindingAndProposal(bus, {
           companyId: seeded.companyId,
+          founderPrincipalId: seeded.founderPrincipalId,
           actorPrincipalId: proposer.result.principalId,
           proposerPrincipalId: proposer.result.principalId,
           implementerPrincipalId: leastImpl.result.principalId,
@@ -2008,6 +2282,7 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
         // 2. Deterministic CI test failure (observedPasses=5, sampleSize=10, unknownCount=0) MUST yield FAIL -> REJECTED even if ciResult claims PASS
         const { proposalId: failRatePropId } = await seedFindingAndProposal(bus, {
           companyId: seeded.companyId,
+          founderPrincipalId: seeded.founderPrincipalId,
           actorPrincipalId: proposer.result.principalId,
           proposerPrincipalId: proposer.result.principalId,
           implementerPrincipalId: leastImpl.result.principalId,
@@ -2065,6 +2340,7 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
         const replayRunner = makeMockRunner();
         const { proposalId: lpPropId } = await seedFindingAndProposal(bus, {
           companyId: seeded.companyId,
+          founderPrincipalId: seeded.founderPrincipalId,
           actorPrincipalId: proposer.result.principalId,
           proposerPrincipalId: proposer.result.principalId,
           implementerPrincipalId: leastImpl.result.principalId,
@@ -2161,6 +2437,7 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
         // 4. Stale :preflight replay after proposal already transitioned MUST reject INVALID_STATE_TRANSITION WITHOUT calling CI sandbox
         const { proposalId: stalePropId } = await seedFindingAndProposal(bus, {
           companyId: seeded.companyId,
+          founderPrincipalId: seeded.founderPrincipalId,
           actorPrincipalId: proposer.result.principalId,
           proposerPrincipalId: proposer.result.principalId,
           implementerPrincipalId: leastImpl.result.principalId,
@@ -2263,6 +2540,7 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
         // 5. :phase_c_err_fail replay preserves FORBIDDEN and never misreports UNKNOWN_EXTERNAL_EFFECT
         const { proposalId: errFailPropId } = await seedFindingAndProposal(bus, {
           companyId: seeded.companyId,
+          founderPrincipalId: seeded.founderPrincipalId,
           actorPrincipalId: proposer.result.principalId,
           proposerPrincipalId: proposer.result.principalId,
           implementerPrincipalId: leastImpl.result.principalId,
@@ -2382,11 +2660,38 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
           'VALIDATION_ERROR',
         );
 
+        expect([...RESERVED_CI_INPUT_FILES]).toEqual(
+          expect.arrayContaining([
+            'verify.py',
+            'regression_tests.py',
+            'verify_ts.mjs',
+            'regression_tests.mjs',
+            'candidate_dist',
+            'candidate_tree',
+            'regression_suites',
+            'baseline_source.txt',
+            'patch.diff',
+            'ci_spec.json',
+            'source.txt',
+            'candidate_source.txt',
+          ]),
+        );
+
         const directCiVerifier = createDockerStagingCiVerifier({
           sandboxRunner: fakeSandbox,
           artifactStore,
         });
-        for (const reservedCiKey of ['Patch.diff', './Patch.diff', 'Ci_spec.json', 'Source.txt']) {
+        for (const reservedCiKey of [
+          'Patch.diff',
+          './Patch.diff',
+          'Ci_spec.json',
+          'Source.txt',
+          'Verify_ts.mjs',
+          'Regression_tests.mjs',
+          './Candidate_dist/mod.js',
+          './Candidate_tree/mod.py',
+          'Regression_suites/suite_0.mjs',
+        ]) {
           await expectOpcErrorCode(
             directCiVerifier.verifyCandidateInSandbox({
               companyId: seeded.companyId,

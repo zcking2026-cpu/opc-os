@@ -735,7 +735,7 @@ describe('M5 Task 6: Control Plane M5 API, opc CLI & Founder Console v1.1', () =
           headers: founderHeaders,
           payload: {
             name: '30-Day CP Window',
-            businessScope: 'full-company',
+            businessScope: '*',
             windowDays: 30,
             baselineRef: 'baseline:cp-v1',
             metricPolicyVersion: 'slo-v1.1',
@@ -764,7 +764,7 @@ describe('M5 Task 6: Control Plane M5 API, opc CLI & Founder Console v1.1', () =
           headers: founderHeaders,
           payload: {
             name: '30-Day CP Window',
-            businessScope: 'full-company',
+            businessScope: '*',
             windowDays: 30,
             baselineRef: 'baseline:cp-v1',
             metricPolicyVersion: 'slo-v1.1',

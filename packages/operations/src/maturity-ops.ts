@@ -1488,21 +1488,38 @@ export async function captureSloObservationSnapshot(
           ? endsParsed.iso
           : requestedCutoffIso;
 
+      const windowBusinessScope = winRow.business_scope.trim();
+      const isScopedWindow = windowBusinessScope !== '*';
+
       // 1. Live PG16 step runs in [started_at, effectiveCutoffIso]
+      const runParams: unknown[] = isScopedWindow
+        ? [tx.companyId, startedParsed.iso, effectiveCutoffIso, windowBusinessScope]
+        : [tx.companyId, startedParsed.iso, effectiveCutoffIso];
       const runsRes = await tx.client.query<{
         readonly status: string;
         readonly start_ts: Date | string;
         readonly end_ts: Date | string | null;
       }>(
         `SELECT
-           status,
-           COALESCE(started_at, created_at) AS start_ts,
-           COALESCE(ended_at, CASE WHEN status IN ('SUCCEEDED', 'FAILED', 'CANCELLED', 'LOST') THEN updated_at ELSE NULL END) AS end_ts
-         FROM opc.run
-         WHERE company_id = $1
-           AND COALESCE(started_at, created_at) >= $2::timestamptz
-           AND COALESCE(started_at, created_at) <= $3::timestamptz`,
-        [tx.companyId, startedParsed.iso, effectiveCutoffIso],
+           r.status,
+           COALESCE(r.started_at, r.created_at) AS start_ts,
+           COALESCE(r.ended_at, CASE WHEN r.status IN ('SUCCEEDED', 'FAILED', 'CANCELLED', 'LOST') THEN r.updated_at ELSE NULL END) AS end_ts
+         FROM opc.run r
+         ${
+           isScopedWindow
+             ? `LEFT JOIN opc.task t
+                  ON t.company_id = r.company_id
+                 AND t.id = r.task_id
+                LEFT JOIN opc.organization o
+                  ON o.company_id = t.company_id
+                 AND o.id = t.org_id`
+             : ''
+         }
+         WHERE r.company_id = $1
+           AND COALESCE(r.started_at, r.created_at) >= $2::timestamptz
+           AND COALESCE(r.started_at, r.created_at) <= $3::timestamptz
+           ${isScopedWindow ? 'AND COALESCE(t.business_scope, o.name) = $4' : ''}`,
+        runParams,
       );
 
       let totalAttempts = 0;
@@ -1533,13 +1550,27 @@ export async function captureSloObservationSnapshot(
       }
 
       // 2. Live PG16 dispatch_attempt (including UNKNOWN external effects) in [started_at, effectiveCutoffIso]
+      const dispatchParams: unknown[] = isScopedWindow
+        ? [tx.companyId, startedParsed.iso, effectiveCutoffIso, windowBusinessScope]
+        : [tx.companyId, startedParsed.iso, effectiveCutoffIso];
       const dispatchRes = await tx.client.query<{ readonly status: string }>(
-        `SELECT status
-         FROM opc.dispatch_attempt
-         WHERE company_id = $1
-           AND COALESCE(handoff_at, created_at) >= $2::timestamptz
-           AND COALESCE(handoff_at, created_at) <= $3::timestamptz`,
-        [tx.companyId, startedParsed.iso, effectiveCutoffIso],
+        `SELECT da.status
+         FROM opc.dispatch_attempt da
+         ${
+           isScopedWindow
+             ? `LEFT JOIN opc.task t
+                  ON t.company_id = da.company_id
+                 AND t.id = da.task_id
+                LEFT JOIN opc.organization o
+                  ON o.company_id = t.company_id
+                 AND o.id = t.org_id`
+             : ''
+         }
+         WHERE da.company_id = $1
+           AND COALESCE(da.handoff_at, da.created_at) >= $2::timestamptz
+           AND COALESCE(da.handoff_at, da.created_at) <= $3::timestamptz
+           ${isScopedWindow ? 'AND COALESCE(t.business_scope, o.name) = $4' : ''}`,
+        dispatchParams,
       );
       for (const da of dispatchRes.rows) {
         totalAttempts += 1;
@@ -1549,20 +1580,40 @@ export async function captureSloObservationSnapshot(
       }
 
       // Include any orphan UNKNOWN request tickets not already represented by a dispatch_attempt row.
+      const unlinkedTicketParams: unknown[] = isScopedWindow
+        ? [tx.companyId, startedParsed.iso, effectiveCutoffIso, windowBusinessScope]
+        : [tx.companyId, startedParsed.iso, effectiveCutoffIso];
       const unlinkedTicketRes = await tx.client.query<{ readonly cnt: string }>(
         `SELECT COUNT(*)::text AS cnt
-         FROM opc.agent_request_ticket t
-         WHERE t.company_id = $1
-           AND t.state = 'UNKNOWN'
-           AND COALESCE(t.handoff_at, t.admitted_at, t.queued_at) >= $2::timestamptz
-           AND COALESCE(t.handoff_at, t.admitted_at, t.queued_at) <= $3::timestamptz
+         FROM opc.agent_request_ticket art
+         ${
+           isScopedWindow
+             ? `LEFT JOIN opc.run r
+                  ON r.company_id = art.company_id
+                 AND r.id = art.run_id
+                LEFT JOIN opc.step s
+                  ON s.company_id = art.company_id
+                 AND s.id = art.step_id
+                LEFT JOIN opc.task t
+                  ON t.company_id = art.company_id
+                 AND t.id = COALESCE(art.task_id, r.task_id, s.task_id)
+                LEFT JOIN opc.organization o
+                  ON o.company_id = t.company_id
+                 AND o.id = t.org_id`
+             : ''
+         }
+         WHERE art.company_id = $1
+           AND art.state = 'UNKNOWN'
+           AND COALESCE(art.handoff_at, art.admitted_at, art.queued_at) >= $2::timestamptz
+           AND COALESCE(art.handoff_at, art.admitted_at, art.queued_at) <= $3::timestamptz
+           ${isScopedWindow ? 'AND COALESCE(t.business_scope, o.name) = $4' : ''}
            AND NOT EXISTS (
              SELECT 1
              FROM opc.dispatch_attempt da
-             WHERE da.company_id = t.company_id
-               AND da.ticket_id = t.id
+             WHERE da.company_id = art.company_id
+               AND da.ticket_id = art.id
            )`,
-        [tx.companyId, startedParsed.iso, effectiveCutoffIso],
+        unlinkedTicketParams,
       );
       const unlinkedUnknownTickets = Number.parseInt(unlinkedTicketRes.rows[0]!.cnt, 10);
       totalAttempts += unlinkedUnknownTickets;
@@ -1571,6 +1622,9 @@ export async function captureSloObservationSnapshot(
       assertNonNegativePgInt32(totalAttempts, 'sampleCount');
 
       // 3. Live PG16 usage_entry exact BigInt cold-start vs reuse separation
+      const usageParams: unknown[] = isScopedWindow
+        ? [tx.companyId, startedParsed.iso, effectiveCutoffIso, windowBusinessScope]
+        : [tx.companyId, startedParsed.iso, effectiveCutoffIso];
       const usageRes = await tx.client.query<{
         readonly id: string;
         readonly amount: string | number | bigint;
@@ -1580,22 +1634,72 @@ export async function captureSloObservationSnapshot(
         readonly bill_line: string;
         readonly metadata_json: unknown;
       }>(
-        `SELECT id, amount, correction_of, task_id, step_id, bill_line, metadata_json
-         FROM opc.usage_entry
-         WHERE company_id = $1
-           AND created_at >= $2::timestamptz
-           AND created_at <= $3::timestamptz
-         ORDER BY created_at ASC, id ASC`,
-        [tx.companyId, startedParsed.iso, effectiveCutoffIso],
+        `SELECT u.id, u.amount, u.correction_of, u.task_id, u.step_id, u.bill_line, u.metadata_json
+         FROM opc.usage_entry u
+         ${
+           isScopedWindow
+             ? `LEFT JOIN opc.task t
+                  ON t.company_id = u.company_id
+                 AND t.id = u.task_id
+                LEFT JOIN opc.organization o
+                  ON o.company_id = t.company_id
+                 AND o.id = t.org_id
+                LEFT JOIN opc.usage_entry pu
+                  ON pu.company_id = u.company_id
+                 AND pu.id = u.correction_of
+                LEFT JOIN opc.task pt
+                  ON pt.company_id = pu.company_id
+                 AND pt.id = pu.task_id
+                LEFT JOIN opc.organization po
+                  ON po.company_id = pt.company_id
+                 AND po.id = pt.org_id`
+             : ''
+         }
+         WHERE u.company_id = $1
+           AND u.created_at >= $2::timestamptz
+           AND u.created_at <= $3::timestamptz
+           ${
+             isScopedWindow
+               ? `AND (
+                    CASE
+                      WHEN u.task_id IS NOT NULL THEN COALESCE(t.business_scope, o.name)
+                      WHEN u.business_scope IS NOT NULL THEN u.business_scope
+                      WHEN u.correction_of IS NOT NULL THEN (
+                        CASE
+                          WHEN pu.task_id IS NOT NULL THEN COALESCE(pt.business_scope, po.name)
+                          ELSE pu.business_scope
+                        END
+                      )
+                      ELSE NULL
+                    END
+                  ) = $4`
+               : ''
+           }
+         ORDER BY u.created_at ASC, u.id ASC`,
+        usageParams,
       );
 
+      const priorTaskParams: unknown[] = isScopedWindow
+        ? [tx.companyId, startedParsed.iso, windowBusinessScope]
+        : [tx.companyId, startedParsed.iso];
       const priorTaskIdsRes = await tx.client.query<{ readonly task_id: string }>(
-        `SELECT DISTINCT task_id
-         FROM opc.usage_entry
-         WHERE company_id = $1
-           AND task_id IS NOT NULL
-           AND created_at < $2::timestamptz`,
-        [tx.companyId, startedParsed.iso],
+        `SELECT DISTINCT u.task_id
+         FROM opc.usage_entry u
+         ${
+           isScopedWindow
+             ? `LEFT JOIN opc.task t
+                  ON t.company_id = u.company_id
+                 AND t.id = u.task_id
+                LEFT JOIN opc.organization o
+                  ON o.company_id = t.company_id
+                 AND o.id = t.org_id`
+             : ''
+         }
+         WHERE u.company_id = $1
+           AND u.task_id IS NOT NULL
+           AND u.created_at < $2::timestamptz
+           ${isScopedWindow ? 'AND COALESCE(t.business_scope, o.name) = $3' : ''}`,
+        priorTaskParams,
       );
       const tasksWithPriorUsage = new Set(priorTaskIdsRes.rows.map((r) => r.task_id));
 

@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  computeEmptyCapabilityBaselineHash,
   decideChangeProposal,
   detectRepetitionFriction,
   getChangeProposal,
@@ -194,7 +195,7 @@ describe('M3 Task 5: Sandboxed Coding Runtime, Evolution Firewall & Autonomous R
           permissions: ['org.request.route', 'view.query'],
         });
 
-        const baselineHash = sha256Hex('baseline-v1');
+        const baselineHash = computeEmptyCapabilityBaselineHash('rogue-news-deduper');
 
         // 1. Direct protected paths rejected at proposeChange + durable DENY audit
         const protectedPaths = [
@@ -297,7 +298,7 @@ describe('M3 Task 5: Sandboxed Coding Runtime, Evolution Firewall & Autonomous R
           idempotencyKey: 'prop-secret-env',
           title: 'Benign proposal',
           targetCapabilitySlug: 'secret-check-tool',
-          baselineHash,
+          baselineHash: computeEmptyCapabilityBaselineHash('secret-check-tool'),
           touchedPaths: ['tools/news_deduper/dedupe_news.py'],
           costCapMicroUsd: microUsd(100_000n),
         });
@@ -415,7 +416,7 @@ describe('M3 Task 5: Sandboxed Coding Runtime, Evolution Firewall & Autonomous R
         expect(BigInt(topCandidate.avgCostMicroUsd)).toBe(50_000n);
 
         // 2. Propose change
-        const baselineHash = sha256Hex('repo-baseline-commit-1');
+        const baselineHash = computeEmptyCapabilityBaselineHash('news.deduper.v1');
         const proposalRes = await proposeChange(bus, {
           companyId: seeded.companyId,
           actorPrincipalId: authorAgent.result.principalId,
@@ -564,13 +565,14 @@ describe('M3 Task 5: Sandboxed Coding Runtime, Evolution Firewall & Autonomous R
         expect(deniesAfterDrift).toBe(deniesBeforeDrift + 1);
 
         // 6c. 3-domain SoD collusion check (evaluator human with capability.publish cannot approve own evaluated capability if they evaluated it; test founder/qaHuman collusion)
+        const sodBaselineHash = computeEmptyCapabilityBaselineHash('news.deduper.sod.test');
         const qaVerifProp = await proposeChange(bus, {
           companyId: seeded.companyId,
           actorPrincipalId: authorAgent.result.principalId,
           idempotencyKey: 'prop-sod-human',
           title: 'SoD human test proposal',
           targetCapabilitySlug: 'news.deduper.sod.test',
-          baselineHash,
+          baselineHash: sodBaselineHash,
           touchedPaths: ['tools/news_deduper/dedupe_news.py'],
           costCapMicroUsd: microUsd(50_000n),
         });
@@ -606,7 +608,7 @@ describe('M3 Task 5: Sandboxed Coding Runtime, Evolution Firewall & Autonomous R
               idempotencyKey: 'decide-sod-human-collude',
               proposalId: qaVerifProp.result.proposalId,
               decision: 'PROMOTE',
-              currentBaselineHash: baselineHash,
+              currentBaselineHash: sodBaselineHash,
               reason: 'Evaluator trying to self-approve',
             },
           ),
@@ -768,7 +770,7 @@ describe('M3 Task 5: Sandboxed Coding Runtime, Evolution Firewall & Autonomous R
           idempotencyKey: 'prop-unk-1',
           title: 'Timeout R&D test',
           targetCapabilitySlug: 'unknown-rd-tool',
-          baselineHash: sha256Hex('baseline-unk'),
+          baselineHash: computeEmptyCapabilityBaselineHash('unknown-rd-tool'),
           touchedPaths: ['tools/news_deduper/dedupe_news.py'],
           costCapMicroUsd: microUsd(50_000n),
         });
@@ -857,7 +859,7 @@ describe('M3 Task 5: Sandboxed Coding Runtime, Evolution Firewall & Autonomous R
           idempotencyKey: 'prop-unk-2',
           title: 'Second proposal duplicate key check',
           targetCapabilitySlug: 'dup-rd-key-tool',
-          baselineHash: sha256Hex('baseline-unk-2'),
+          baselineHash: computeEmptyCapabilityBaselineHash('dup-rd-key-tool'),
           touchedPaths: ['tools/news_deduper/dedupe_news.py'],
           costCapMicroUsd: microUsd(50_000n),
         });
@@ -957,7 +959,7 @@ describe('M3 Task 5: Sandboxed Coding Runtime, Evolution Firewall & Autonomous R
           permissions: ['capability.publish', 'view.query'],
         });
 
-        const baselineHash = sha256Hex('baseline-qa-verdict');
+        const baselineHash = computeEmptyCapabilityBaselineHash('qa.hang.tool');
 
         // 1. Candidate that hangs during QA -> verdict=UNKNOWN, proposal stays REVIEW
         const hangProp = await proposeChange(bus, {
@@ -1038,7 +1040,7 @@ describe('M3 Task 5: Sandboxed Coding Runtime, Evolution Firewall & Autonomous R
           idempotencyKey: 'prop-qa-wrong',
           title: 'Wrong output candidate',
           targetCapabilitySlug: 'qa.wrong.tool',
-          baselineHash,
+          baselineHash: computeEmptyCapabilityBaselineHash('qa.wrong.tool'),
           touchedPaths: ['tools/news_deduper/dedupe_news.py'],
           costCapMicroUsd: microUsd(50_000n),
         });
@@ -1103,7 +1105,7 @@ describe('M3 Task 5: Sandboxed Coding Runtime, Evolution Firewall & Autonomous R
         });
         const bus = new CommandBus(pool);
         const artifactStore = new LocalArtifactStore(tempStoreDir);
-        const baselineHash = sha256Hex('baseline-rogue-rcpt');
+        const baselineHash = computeEmptyCapabilityBaselineHash('rogue.hasown.tool');
 
         const proposer = await createPrincipal(bus, {
           companyId: seeded.companyId,
@@ -1227,7 +1229,7 @@ describe('M3 Task 5: Sandboxed Coding Runtime, Evolution Firewall & Autonomous R
           idempotencyKey: 'prop-bad-touched',
           title: 'Malformed touchedPaths test',
           targetCapabilitySlug: 'rogue.touched.tool',
-          baselineHash,
+          baselineHash: computeEmptyCapabilityBaselineHash('rogue.touched.tool'),
           touchedPaths: ['tools/news_deduper/dedupe_news.py'],
           costCapMicroUsd: microUsd(50_000n),
         });
@@ -1323,7 +1325,7 @@ describe('M3 Task 5: Sandboxed Coding Runtime, Evolution Firewall & Autonomous R
           permissions: ['capability.publish', 'view.query'],
         });
 
-        const baselineHash = sha256Hex('baseline-gov-fix');
+        const baselineHash = computeEmptyCapabilityBaselineHash('news.canary.v1');
 
         // 1. Cumulative eval_cost_micro_usd + IDEMPOTENCY_CONFLICT + CANARY -> REJECT unregister
         const budgetProp = await proposeChange(bus, {
@@ -1502,13 +1504,14 @@ describe('M3 Task 5: Sandboxed Coding Runtime, Evolution Firewall & Autonomous R
         );
 
         // 2. Stale PASS evaluationId superseded by a newer FAIL evaluation must be rejected!
+        const staleBaselineHash = computeEmptyCapabilityBaselineHash('news.stale.eval.v1');
         const staleProp = await proposeChange(bus, {
           companyId: seeded.companyId,
           actorPrincipalId: proposer.result.principalId,
           idempotencyKey: 'prop-stale-eval',
           title: 'Stale eval check',
           targetCapabilitySlug: 'news.stale.eval.v1',
-          baselineHash,
+          baselineHash: staleBaselineHash,
           touchedPaths: ['tools/news_deduper/dedupe_news.py'],
           costCapMicroUsd: microUsd(50_000n),
         });
@@ -1559,7 +1562,7 @@ describe('M3 Task 5: Sandboxed Coding Runtime, Evolution Firewall & Autonomous R
               proposalId: staleProp.result.proposalId,
               decision: 'PROMOTE',
               evaluationId: olderPassEvalId,
-              currentBaselineHash: baselineHash,
+              currentBaselineHash: staleBaselineHash,
               reason: 'Attempt to resurrect older PASS eval',
             },
           ),

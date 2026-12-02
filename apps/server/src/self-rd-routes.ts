@@ -8,6 +8,9 @@ import {
   SYSTEM_PROPOSAL_STATUSES,
 } from '@opc/domain';
 import {
+  COST_MEASUREMENT_ROLES,
+  COST_MEASUREMENT_SOURCE_KINDS,
+  RESERVED_CI_INPUT_FILES,
   createSystemChangeProposal,
   executeManualSystemRollback,
   executeStagingPatchBuild,
@@ -15,13 +18,20 @@ import {
   listBuildAttestations,
   listCanaryRollouts,
   listCanaryTelemetry,
+  listCostMeasurements,
   listDiagnosisFindings,
   listReleaseDecisions,
   listRollbackLogs,
   listSystemChangeProposals,
+  listSystemScopeBaselines,
   recordCanaryTelemetryAndGuard,
+  recordCostMeasurement,
+  registerSystemScopeBaseline,
+  resolveCanaryRuntimeTarget,
+  runCombinedRegressionAttestation,
   runSelfDiagnosisScan,
   verifyStagingBuildAttestation,
+  type CanaryRuntimeTargetResolution,
   type RunSelfDiagnosisScanInput,
   type StagingCiVerificationPort,
   type StagingCiVerificationTaskSpec,
@@ -72,9 +82,7 @@ const MAX_PG_INT32 = 2_147_483_647;
 const FORBIDDEN_MAP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const FORBIDDEN_RD_INPUT_KEYS = new Set(['task.json', 'constructor', 'prototype', '__proto__']);
 const FORBIDDEN_CI_INPUT_KEYS = new Set([
-  'patch.diff',
-  'ci_spec.json',
-  'source.txt',
+  ...RESERVED_CI_INPUT_FILES,
   'constructor',
   'prototype',
   '__proto__',
@@ -180,8 +188,12 @@ function buildSafeInputFilesSchema(reservedKeys: ReadonlySet<string>) {
     }
     let totalBytes = 0;
     for (const key of keys) {
-      const normalized = key.replaceAll('\\', '/').replace(/^\.\//, '').toLowerCase();
-      if (reservedKeys.has(normalized)) {
+      const normalized = key.replaceAll('\\', '/').replace(/^(?:\.\/|\/)+/, '').toLowerCase();
+      const segments = normalized.split('/');
+      if (
+        reservedKeys.has(normalized) ||
+        segments.some((seg) => reservedKeys.has(seg) || FORBIDDEN_MAP_KEYS.has(seg))
+      ) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           message: `inputFiles contains reserved key '${key}'`,
@@ -264,12 +276,30 @@ const ROLLBACK_PLAN_SCHEMA = z
   })
   .strict();
 
+const REGISTER_SYSTEM_SCOPE_BASELINE_BODY_SCHEMA = z
+  .object({
+    scopeRef: z.string().trim().min(1),
+    baselineHash: SHA256_HEX_SCHEMA,
+    activeReleaseRef: z.string().trim().min(1),
+    artifactRef: z.string().trim().min(1).nullable().optional(),
+    artifactSha256: SHA256_HEX_SCHEMA.nullable().optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
+
+const LIST_SYSTEM_SCOPE_BASELINES_QUERY_SCHEMA = z
+  .object({
+    scopeRef: z.string().trim().min(1).optional(),
+    limit: positiveIntQuerySchema(500).optional(),
+  })
+  .strict();
+
 const CREATE_SYSTEM_PROPOSAL_BODY_SCHEMA = z
   .object({
     findingId: z.string().uuid(),
     title: z.string().trim().min(1),
     baseRelease: z.string().trim().min(1),
-    baselineHash: SHA256_HEX_SCHEMA,
+    baselineHash: SHA256_HEX_SCHEMA.optional(),
     scopeRef: z.string().trim().min(1),
     mutexGroup: z.string().trim().min(1).nullable().optional(),
     coupledSubsystems: z.array(z.string().trim().min(1)).optional(),
@@ -339,7 +369,7 @@ const EXECUTE_STAGING_BUILD_BODY_SCHEMA = z
     extraTouchedPaths: z.array(z.string().trim().min(1)).optional(),
     lineageTargetRefs: z.array(z.string().trim().min(1)).optional(),
     dependenciesLockDigest: SHA256_HEX_SCHEMA.optional(),
-    combinedRegressionPassed: z.boolean().optional(),
+    combinedRegressionAttestationId: z.string().uuid().optional(),
     rdCostMicroUsd: M7_UNSIGNED_MICRO_USD_SCHEMA.optional(),
     idempotencyKey: z.string().trim().min(1).optional(),
   })
@@ -353,7 +383,6 @@ const CI_VERIFICATION_TASK_SPEC_SCHEMA = z
       .min(1)
       .regex(SANDBOX_IMAGE_REF_REGEX, 'Invalid sandbox image reference')
       .optional(),
-    command: SAFE_COMMAND_ARRAY_SCHEMA.optional(),
     inputFiles: CI_INPUT_FILES_SCHEMA.optional(),
     outputFilePaths: z.array(SAFE_SANDBOX_RELATIVE_PATH_SCHEMA).max(32).optional(),
     env: SAFE_STRING_RECORD_SCHEMA.optional(),
@@ -372,10 +401,19 @@ const VERIFY_BUILD_ATTESTATION_BODY_SCHEMA = z
     rdCostMicroUsd: M7_UNSIGNED_MICRO_USD_SCHEMA,
     ciCostMicroUsd: M7_UNSIGNED_MICRO_USD_SCHEMA,
     ciVerification: CI_VERIFICATION_TASK_SPEC_SCHEMA.optional(),
-    combinedRegressionPassed: z.boolean().optional(),
+    combinedRegressionAttestationId: z.string().uuid().optional(),
     minRequiredSamples: z.number().int().positive().max(100_000).optional(),
     extraTouchedPaths: z.array(z.string().trim().min(1)).optional(),
     lineageTargetRefs: z.array(z.string().trim().min(1)).optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
+
+const RUN_COMBINED_REGRESSION_BODY_SCHEMA = z
+  .object({
+    mutexGroup: z.string().trim().min(1),
+    proposalIds: z.array(z.string().uuid()).min(2),
+    minRequiredSamples: z.number().int().positive().max(100_000).optional(),
     idempotencyKey: z.string().trim().min(1).optional(),
   })
   .strict();
@@ -388,7 +426,42 @@ const LIST_BUILD_ATTESTATIONS_QUERY_SCHEMA = z
   })
   .strict();
 
-// --- Release Decisions, Canary Rollouts, Telemetry & Rollback Schemas ---
+// --- Authoritative Cost Measurements, Release Decisions, Canary Rollouts, Telemetry & Rollback Schemas ---
+
+const RECORD_COST_MEASUREMENT_BODY_SCHEMA = z
+  .object({
+    role: z.enum(COST_MEASUREMENT_ROLES),
+    scopeRef: z.string().trim().min(1),
+    targetHash: CASE_INSENSITIVE_SHA256_HEX_SCHEMA,
+    proposalId: z.string().uuid().optional(),
+    workloadUnitKey: z.string().trim().min(1),
+    sampleSize: z.number().int().min(1).max(MAX_PG_INT32),
+    observationWindowSeconds: z.number().int().min(1).max(MAX_PG_INT32),
+    sourceKind: z.enum(COST_MEASUREMENT_SOURCE_KINDS),
+    directExecutionMicroUsd: M7_UNSIGNED_MICRO_USD_SCHEMA.optional(),
+    maintenanceMicroUsd: M7_UNSIGNED_MICRO_USD_SCHEMA,
+    humanMinutes: z.number().int().min(0).max(MAX_PG_INT32),
+    humanMinutesCostMicroUsd: M7_UNSIGNED_MICRO_USD_SCHEMA,
+    usageEntryIds: z.array(z.string().uuid()).optional(),
+    sloSnapshotIds: z.array(z.string().uuid()).optional(),
+    experimentOutcomeIds: z.array(z.string().uuid()).optional(),
+    experimentId: z.string().uuid().optional(),
+    variantId: z.string().uuid().optional(),
+    evidenceRefs: z.array(z.string().trim().min(1)).min(1),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
+
+const LIST_COST_MEASUREMENTS_QUERY_SCHEMA = z
+  .object({
+    scopeRef: z.string().trim().min(1).optional(),
+    role: z.enum(COST_MEASUREMENT_ROLES).optional(),
+    targetHash: CASE_INSENSITIVE_SHA256_HEX_SCHEMA.optional(),
+    proposalId: z.string().uuid().optional(),
+    workloadUnitKey: z.string().trim().min(1).optional(),
+    limit: positiveIntQuerySchema(500).optional(),
+  })
+  .strict();
 
 const ROLLOUT_POLICY_INPUT_SCHEMA = z
   .object({
@@ -399,30 +472,20 @@ const ROLLOUT_POLICY_INPUT_SCHEMA = z
   })
   .strict();
 
-const FULL_COST_COMPARISON_SCHEMA = z
-  .object({
-    baselineFullCostMicroUsd: M7_UNSIGNED_MICRO_USD_SCHEMA,
-    candidateMaintenanceMicroUsd: M7_UNSIGNED_MICRO_USD_SCHEMA,
-    candidateExecutionMicroUsd: M7_UNSIGNED_MICRO_USD_SCHEMA,
-    candidateHumanMinutesCostMicroUsd: M7_UNSIGNED_MICRO_USD_SCHEMA.optional(),
-    humanBaselineMinutes: z.number().int().nonnegative().optional(),
-    candidateHumanMinutes: z.number().int().nonnegative().optional(),
-  })
-  .strict();
-
 const ISSUE_RELEASE_DECISION_BODY_SCHEMA = z
   .object({
     attestationId: z.string().uuid(),
     decision: z.enum(RELEASE_DECISION_KINDS),
-    currentBaselineHash: CASE_INSENSITIVE_SHA256_HEX_SCHEMA,
+    currentBaselineHash: CASE_INSENSITIVE_SHA256_HEX_SCHEMA.optional(),
     expiresAtIso: z.string().trim().min(1),
     initialTrafficBps: z.number().int().min(0).max(10_000).optional(),
     rolloutPolicy: ROLLOUT_POLICY_INPUT_SCHEMA,
-    fullCostComparison: FULL_COST_COMPARISON_SCHEMA,
+    baselineMeasurementId: z.string().uuid().optional(),
+    candidateMeasurementId: z.string().uuid().optional(),
     qualityNonInferior: z.boolean(),
     securityGatesPassed: z.boolean(),
     minRequiredSamples: z.number().int().positive().optional(),
-    combinedRegressionPassed: z.boolean().optional(),
+    combinedRegressionAttestationId: z.string().uuid().optional(),
     attestationRevoked: z.boolean().optional(),
     reason: z.string().optional(),
     idempotencyKey: z.string().trim().min(1).optional(),
@@ -458,7 +521,7 @@ const RECORD_CANARY_TELEMETRY_BODY_SCHEMA = z
     qualityRegression: z.boolean(),
     incompatibleDataMigration: z.boolean().optional(),
     incrementalCostMicroUsd: M7_UNSIGNED_MICRO_USD_SCHEMA,
-    combinedRegressionPassed: z.boolean().optional(),
+    combinedRegressionAttestationId: z.string().uuid().optional(),
     reconcileRefs: z.array(z.string().trim().min(1)).optional(),
     reason: z.string().optional(),
     idempotencyKey: z.string().trim().min(1).optional(),
@@ -487,6 +550,13 @@ const LIST_ROLLBACK_LOGS_QUERY_SCHEMA = z
     proposalId: z.string().uuid().optional(),
     rolloutId: z.string().uuid().optional(),
     limit: positiveIntQuerySchema(500).optional(),
+  })
+  .strict();
+
+const CANARY_RUNTIME_ROUTE_BODY_SCHEMA = z
+  .object({
+    scopeRef: z.string().trim().min(1),
+    routingKey: z.string().trim().min(1),
   })
   .strict();
 
@@ -519,7 +589,6 @@ function toCiVerificationSpec(
 ): StagingCiVerificationTaskSpec {
   return {
     ...(raw.image !== undefined ? { image: raw.image } : {}),
-    ...(raw.command !== undefined ? { command: raw.command } : {}),
     ...(raw.inputFiles !== undefined ? { inputFiles: raw.inputFiles } : {}),
     ...(raw.outputFilePaths !== undefined ? { outputFilePaths: raw.outputFilePaths } : {}),
     ...(raw.env !== undefined ? { env: raw.env } : {}),
@@ -615,6 +684,49 @@ export function registerSelfRdRoutes(
     return await reply.code(200).send(serializeJsonSafe({ findings: execResult.result }));
   });
 
+  // --- Authoritative Scope Baselines ---
+
+  app.post('/api/self-rd/baselines', async (request, reply) => {
+    const auth = await authenticateBearerRequest(pool, request);
+    const body = parseWithZod(
+      REGISTER_SYSTEM_SCOPE_BASELINE_BODY_SCHEMA,
+      request.body,
+      'register system scope baseline body',
+    );
+    const idempotencyKey = resolveIdempotencyKey(body.idempotencyKey, request);
+
+    const execResult = await registerSystemScopeBaseline(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      idempotencyKey,
+      scopeRef: body.scopeRef,
+      baselineHash: body.baselineHash,
+      activeReleaseRef: body.activeReleaseRef,
+      ...(body.artifactRef !== undefined ? { artifactRef: body.artifactRef } : {}),
+      ...(body.artifactSha256 !== undefined ? { artifactSha256: body.artifactSha256 } : {}),
+    });
+
+    return await sendCommandResult(reply, execResult, 201);
+  });
+
+  app.get('/api/self-rd/baselines', async (request, reply) => {
+    const auth = await authenticateBearerRequest(pool, request);
+    const query = parseWithZod(
+      LIST_SYSTEM_SCOPE_BASELINES_QUERY_SCHEMA,
+      request.query,
+      'list system scope baselines query',
+    );
+
+    const execResult = await listSystemScopeBaselines(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      ...(query.scopeRef !== undefined ? { scopeRef: query.scopeRef } : {}),
+      ...(query.limit !== undefined ? { limit: query.limit } : {}),
+    });
+
+    return await reply.code(200).send(serializeJsonSafe({ baselines: execResult.result }));
+  });
+
   app.post('/api/self-rd/proposals', async (request, reply) => {
     const auth = await authenticateBearerRequest(pool, request);
     const body = parseWithZod(
@@ -631,7 +743,7 @@ export function registerSelfRdRoutes(
       findingId: diagnosisFindingId(body.findingId),
       title: body.title,
       baseRelease: body.baseRelease,
-      baselineHash: body.baselineHash,
+      ...(body.baselineHash !== undefined ? { baselineHash: body.baselineHash } : {}),
       scopeRef: body.scopeRef,
       ...(body.mutexGroup !== undefined ? { mutexGroup: body.mutexGroup } : {}),
       ...(body.coupledSubsystems !== undefined
@@ -734,8 +846,8 @@ export function registerSelfRdRoutes(
         ...(body.dependenciesLockDigest !== undefined
           ? { dependenciesLockDigest: body.dependenciesLockDigest }
           : {}),
-        ...(body.combinedRegressionPassed !== undefined
-          ? { combinedRegressionPassed: body.combinedRegressionPassed }
+        ...(body.combinedRegressionAttestationId !== undefined
+          ? { combinedRegressionAttestationId: body.combinedRegressionAttestationId }
           : {}),
         ...(body.rdCostMicroUsd !== undefined ? { rdCostMicroUsd: body.rdCostMicroUsd } : {}),
       },
@@ -782,8 +894,8 @@ export function registerSelfRdRoutes(
         ...(body.ciVerification !== undefined
           ? { ciVerification: toCiVerificationSpec(body.ciVerification) }
           : {}),
-        ...(body.combinedRegressionPassed !== undefined
-          ? { combinedRegressionPassed: body.combinedRegressionPassed }
+        ...(body.combinedRegressionAttestationId !== undefined
+          ? { combinedRegressionAttestationId: body.combinedRegressionAttestationId }
           : {}),
         ...(body.minRequiredSamples !== undefined
           ? { minRequiredSamples: body.minRequiredSamples }
@@ -821,7 +933,105 @@ export function registerSelfRdRoutes(
     return await reply.code(200).send(serializeJsonSafe({ attestations: execResult.result }));
   });
 
-  // --- 3-Domain SoD Release Decisions, Canary Telemetry & Rollback ---
+  app.post('/api/self-rd/combined-regressions', async (request, reply) => {
+    const auth = await authenticateBearerRequest(pool, request);
+    const body = parseWithZod(
+      RUN_COMBINED_REGRESSION_BODY_SCHEMA,
+      request.body,
+      'run combined regression attestation body',
+    );
+    const idempotencyKey = resolveIdempotencyKey(body.idempotencyKey, request);
+
+    if (stagingCiVerifier === undefined) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'Isolated CI verification runtime dependencies (stagingCiVerifier) are not configured on this server',
+      );
+    }
+
+    const execResult = await runCombinedRegressionAttestation(bus, stagingCiVerifier, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      idempotencyKey,
+      mutexGroup: body.mutexGroup,
+      proposalIds: body.proposalIds.map((id) => systemChangeProposalId(id)),
+      ...(body.minRequiredSamples !== undefined
+        ? { minRequiredSamples: body.minRequiredSamples }
+        : {}),
+      ...(artifactStore !== undefined ? { artifactStore } : {}),
+      ...(sandboxRunner !== undefined ? { sandboxRunner } : {}),
+    });
+
+    return await sendCommandResult(reply, execResult, 201);
+  });
+
+  // --- Authoritative Cost Measurements, 3-Domain SoD Release Decisions, Canary Telemetry & Rollback ---
+
+  app.post('/api/self-rd/cost-measurements', async (request, reply) => {
+    const auth = await authenticateBearerRequest(pool, request);
+    const body = parseWithZod(
+      RECORD_COST_MEASUREMENT_BODY_SCHEMA,
+      request.body,
+      'record cost measurement body',
+    );
+    const idempotencyKey = resolveIdempotencyKey(body.idempotencyKey, request);
+
+    const execResult = await recordCostMeasurement(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      idempotencyKey,
+      role: body.role,
+      scopeRef: body.scopeRef,
+      targetHash: body.targetHash,
+      ...(body.proposalId !== undefined
+        ? { proposalId: systemChangeProposalId(body.proposalId) }
+        : {}),
+      workloadUnitKey: body.workloadUnitKey,
+      sampleSize: body.sampleSize,
+      observationWindowSeconds: body.observationWindowSeconds,
+      sourceKind: body.sourceKind,
+      ...(body.directExecutionMicroUsd !== undefined
+        ? { directExecutionMicroUsd: body.directExecutionMicroUsd }
+        : {}),
+      maintenanceMicroUsd: body.maintenanceMicroUsd,
+      humanMinutes: body.humanMinutes,
+      humanMinutesCostMicroUsd: body.humanMinutesCostMicroUsd,
+      ...(body.usageEntryIds !== undefined ? { usageEntryIds: body.usageEntryIds } : {}),
+      ...(body.sloSnapshotIds !== undefined ? { sloSnapshotIds: body.sloSnapshotIds } : {}),
+      ...(body.experimentOutcomeIds !== undefined
+        ? { experimentOutcomeIds: body.experimentOutcomeIds }
+        : {}),
+      ...(body.experimentId !== undefined ? { experimentId: body.experimentId } : {}),
+      ...(body.variantId !== undefined ? { variantId: body.variantId } : {}),
+      evidenceRefs: body.evidenceRefs,
+    });
+
+    return await sendCommandResult(reply, execResult, 201);
+  });
+
+  app.get('/api/self-rd/cost-measurements', async (request, reply) => {
+    const auth = await authenticateBearerRequest(pool, request);
+    const query = parseWithZod(
+      LIST_COST_MEASUREMENTS_QUERY_SCHEMA,
+      request.query,
+      'list cost measurements query',
+    );
+
+    const execResult = await listCostMeasurements(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      ...(query.scopeRef !== undefined ? { scopeRef: query.scopeRef } : {}),
+      ...(query.role !== undefined ? { role: query.role } : {}),
+      ...(query.targetHash !== undefined ? { targetHash: query.targetHash } : {}),
+      ...(query.proposalId !== undefined
+        ? { proposalId: systemChangeProposalId(query.proposalId) }
+        : {}),
+      ...(query.workloadUnitKey !== undefined ? { workloadUnitKey: query.workloadUnitKey } : {}),
+      ...(query.limit !== undefined ? { limit: query.limit } : {}),
+    });
+
+    return await reply.code(200).send(serializeJsonSafe({ costMeasurements: execResult.result }));
+  });
 
   app.post('/api/self-rd/proposals/:proposalId/decisions', async (request, reply) => {
     const auth = await authenticateBearerRequest(pool, request);
@@ -833,62 +1043,57 @@ export function registerSelfRdRoutes(
     );
     const idempotencyKey = resolveIdempotencyKey(body.idempotencyKey, request);
 
-    const execResult = await issueSystemReleaseDecision(bus, {
-      companyId: auth.companyId,
-      actorPrincipalId: auth.principalId,
-      idempotencyKey,
-      proposalId: systemChangeProposalId(params.proposalId),
-      attestationId: buildAttestationId(body.attestationId),
-      decision: body.decision,
-      currentBaselineHash: body.currentBaselineHash,
-      expiresAtIso: body.expiresAtIso,
-      ...(body.initialTrafficBps !== undefined
-        ? { initialTrafficBps: body.initialTrafficBps }
-        : {}),
-      rolloutPolicy: {
-        ...(body.rolloutPolicy.initialTrafficBps !== undefined
-          ? { initialTrafficBps: body.rolloutPolicy.initialTrafficBps }
+    const execResult = await issueSystemReleaseDecision(
+      bus,
+      {
+        companyId: auth.companyId,
+        actorPrincipalId: auth.principalId,
+        idempotencyKey,
+        proposalId: systemChangeProposalId(params.proposalId),
+        attestationId: buildAttestationId(body.attestationId),
+        decision: body.decision,
+        ...(body.currentBaselineHash !== undefined
+          ? { currentBaselineHash: body.currentBaselineHash }
           : {}),
-        ...(body.rolloutPolicy.maxStepBps !== undefined
-          ? { maxStepBps: body.rolloutPolicy.maxStepBps }
+        expiresAtIso: body.expiresAtIso,
+        ...(body.initialTrafficBps !== undefined
+          ? { initialTrafficBps: body.initialTrafficBps }
           : {}),
-        ...(body.rolloutPolicy.minObservationSamples !== undefined
-          ? { minObservationSamples: body.rolloutPolicy.minObservationSamples }
+        rolloutPolicy: {
+          ...(body.rolloutPolicy.initialTrafficBps !== undefined
+            ? { initialTrafficBps: body.rolloutPolicy.initialTrafficBps }
+            : {}),
+          ...(body.rolloutPolicy.maxStepBps !== undefined
+            ? { maxStepBps: body.rolloutPolicy.maxStepBps }
+            : {}),
+          ...(body.rolloutPolicy.minObservationSamples !== undefined
+            ? { minObservationSamples: body.rolloutPolicy.minObservationSamples }
+            : {}),
+          ...(body.rolloutPolicy.autoRollbackOnSloBreach !== undefined
+            ? { autoRollbackOnSloBreach: body.rolloutPolicy.autoRollbackOnSloBreach }
+            : {}),
+        },
+        ...(body.baselineMeasurementId !== undefined
+          ? { baselineMeasurementId: body.baselineMeasurementId }
           : {}),
-        ...(body.rolloutPolicy.autoRollbackOnSloBreach !== undefined
-          ? { autoRollbackOnSloBreach: body.rolloutPolicy.autoRollbackOnSloBreach }
+        ...(body.candidateMeasurementId !== undefined
+          ? { candidateMeasurementId: body.candidateMeasurementId }
           : {}),
+        qualityNonInferior: body.qualityNonInferior,
+        securityGatesPassed: body.securityGatesPassed,
+        ...(body.minRequiredSamples !== undefined
+          ? { minRequiredSamples: body.minRequiredSamples }
+          : {}),
+        ...(body.combinedRegressionAttestationId !== undefined
+          ? { combinedRegressionAttestationId: body.combinedRegressionAttestationId }
+          : {}),
+        ...(body.attestationRevoked !== undefined
+          ? { attestationRevoked: body.attestationRevoked }
+          : {}),
+        ...(body.reason !== undefined ? { reason: body.reason } : {}),
       },
-      fullCostComparison: {
-        baselineFullCostMicroUsd: body.fullCostComparison.baselineFullCostMicroUsd,
-        candidateMaintenanceMicroUsd: body.fullCostComparison.candidateMaintenanceMicroUsd,
-        candidateExecutionMicroUsd: body.fullCostComparison.candidateExecutionMicroUsd,
-        ...(body.fullCostComparison.candidateHumanMinutesCostMicroUsd !== undefined
-          ? {
-              candidateHumanMinutesCostMicroUsd:
-                body.fullCostComparison.candidateHumanMinutesCostMicroUsd,
-            }
-          : {}),
-        ...(body.fullCostComparison.humanBaselineMinutes !== undefined
-          ? { humanBaselineMinutes: body.fullCostComparison.humanBaselineMinutes }
-          : {}),
-        ...(body.fullCostComparison.candidateHumanMinutes !== undefined
-          ? { candidateHumanMinutes: body.fullCostComparison.candidateHumanMinutes }
-          : {}),
-      },
-      qualityNonInferior: body.qualityNonInferior,
-      securityGatesPassed: body.securityGatesPassed,
-      ...(body.minRequiredSamples !== undefined
-        ? { minRequiredSamples: body.minRequiredSamples }
-        : {}),
-      ...(body.combinedRegressionPassed !== undefined
-        ? { combinedRegressionPassed: body.combinedRegressionPassed }
-        : {}),
-      ...(body.attestationRevoked !== undefined
-        ? { attestationRevoked: body.attestationRevoked }
-        : {}),
-      ...(body.reason !== undefined ? { reason: body.reason } : {}),
-    });
+      artifactStore !== undefined ? { artifactStore } : undefined,
+    );
 
     return await sendCommandResult(reply, execResult, 201);
   });
@@ -963,8 +1168,8 @@ export function registerSelfRdRoutes(
         ? { incompatibleDataMigration: body.incompatibleDataMigration }
         : {}),
       incrementalCostMicroUsd: body.incrementalCostMicroUsd,
-      ...(body.combinedRegressionPassed !== undefined
-        ? { combinedRegressionPassed: body.combinedRegressionPassed }
+      ...(body.combinedRegressionAttestationId !== undefined
+        ? { combinedRegressionAttestationId: body.combinedRegressionAttestationId }
         : {}),
       ...(body.reconcileRefs !== undefined ? { reconcileRefs: body.reconcileRefs } : {}),
       ...(body.reason !== undefined ? { reason: body.reason } : {}),
@@ -1040,5 +1245,43 @@ export function registerSelfRdRoutes(
     });
 
     return await reply.code(200).send(serializeJsonSafe({ rollbacks: execResult.result }));
+  });
+
+  // --- Canary Runtime Routing Inspection / Dispatch ---
+
+  app.post('/api/self-rd/runtime/route', async (request, reply) => {
+    const auth = await authenticateBearerRequest(pool, request);
+    const body = parseWithZod(
+      CANARY_RUNTIME_ROUTE_BODY_SCHEMA,
+      request.body,
+      'canary runtime route body',
+    );
+
+    const execResult = await bus.execute<CanaryRuntimeTargetResolution>({
+      command: 'QueryAuthorizedView',
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      payload: {
+        view: 'CanaryRuntimeRoute',
+        scopeRef: body.scopeRef,
+        routingKey: body.routingKey,
+      },
+      handler: async (tx) => {
+        const resolution = await resolveCanaryRuntimeTarget(
+          tx.client,
+          tx.companyId,
+          body.scopeRef,
+          body.routingKey,
+        );
+        return {
+          result: resolution,
+          targetType: 'canary_rollout_state',
+          targetId: resolution.rolloutId ?? resolution.scopeRef,
+          auditSummary: `Resolved canary runtime target '${resolution.selectedTarget}' for scope '${resolution.scopeRef}'`,
+        };
+      },
+    });
+
+    return await reply.code(200).send(serializeJsonSafe(execResult.result));
   });
 }

@@ -291,6 +291,7 @@ async function forceRemoveContainer(
     }
   }
 
+  let sawEmptyAfterForceKill = false;
   for (let attempt = 0; attempt < 20; attempt += 1) {
     try {
       const { stdout } = await execFileAsync(
@@ -303,9 +304,19 @@ async function forceRemoveContainer(
         },
       );
       if (stdout.trim().length === 0) {
+        if (forceKillFirst && !sawEmptyAfterForceKill) {
+          sawEmptyAfterForceKill = true;
+          await new Promise((resolveDelay) => setTimeout(resolveDelay, 300));
+          continue;
+        }
         return;
       }
-      await execFileAsync(dockerBinary, ['rm', '-f', containerName], {
+      sawEmptyAfterForceKill = false;
+      const containerIds = stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0);
+      await execFileAsync(dockerBinary, ['rm', '-f', containerName, ...containerIds], {
         env: hostEnv,
         timeout: 3_000,
         windowsHide: true,
