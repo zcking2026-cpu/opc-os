@@ -20,6 +20,8 @@ import {
   runId,
   stepId,
   taskId,
+  type ActionId,
+  type ApprovalId,
   type CompanyId,
   type EnvelopeId,
   type LeaseId,
@@ -47,6 +49,10 @@ import {
   serializeJsonObject,
 } from '../repositories/guard.js';
 import {
+  revokeStepApprovalsInTx,
+  type StepExternalAttemptRef,
+} from './actions.js';
+import {
   normalizeWaitSpec,
   registerWaitInsideTx,
   type WaitKind,
@@ -55,6 +61,9 @@ import {
 
 export const EXECUTION_TIERS = ['T0', 'T1', 'T2', 'T3', 'T4', 'T5'] as const;
 export type ExecutionTier = (typeof EXECUTION_TIERS)[number];
+
+export const STEP_FALLBACK_POLICIES = ['BLOCK', 'REASSIGN_QUALIFIED'] as const;
+export type StepFallbackPolicy = (typeof STEP_FALLBACK_POLICIES)[number];
 
 export const STEP_VERIFICATION_VERDICTS = ['PASS', 'RETRY', 'FAIL'] as const;
 export type StepVerificationVerdict = (typeof STEP_VERIFICATION_VERDICTS)[number];
@@ -86,6 +95,10 @@ export interface CreateTaskStepInput {
   readonly assignedPrincipalId?: PrincipalId | null;
   readonly envelopeId?: EnvelopeId | null;
   readonly dependsOnStepKeys?: readonly string[];
+  readonly requiredCapabilities?: readonly string[];
+  readonly requiredRoleRef?: string | null;
+  readonly fallbackPolicy?: StepFallbackPolicy;
+  readonly acceptanceCriteria?: readonly string[];
 }
 
 export interface CreateTaskInput {
@@ -102,6 +115,7 @@ export interface CreateTaskInput {
   readonly priority?: number;
   readonly metadata?: Record<string, unknown>;
   readonly steps: readonly CreateTaskStepInput[];
+  readonly requireValidT0Binding?: boolean;
 }
 
 export interface CreatedStepSummary {
@@ -118,6 +132,12 @@ export interface CreatedStepSummary {
   readonly assignedPrincipalId: PrincipalId | null;
   readonly envelopeId: EnvelopeId | null;
   readonly dependsOnStepKeys: readonly string[];
+  readonly planVersion: number;
+  readonly inActivePlan: boolean;
+  readonly requiredCapabilities: readonly string[];
+  readonly requiredRoleRef: string | null;
+  readonly fallbackPolicy: StepFallbackPolicy;
+  readonly acceptanceCriteria: readonly string[];
 }
 
 export interface CreateTaskResult {
@@ -248,11 +268,28 @@ export interface SubmitResultOutcomeInput extends StepOutcomeBaseInput {
   readonly artifactId?: string | null;
 }
 
+export interface ClarificationOutcomeInput extends StepOutcomeBaseInput {
+  readonly kind: 'request_clarification';
+  readonly anchorId: string;
+  readonly anchorSequence: bigint | number | string;
+  readonly threadId?: string | null;
+  readonly question: string;
+  readonly rationale: string;
+  readonly options?: readonly string[];
+  readonly requiredMaterials?: readonly string[];
+  readonly resumeHint?: string;
+  readonly correlationKey: string;
+  readonly deadlineMs?: number;
+  readonly checkpointPayload?: Record<string, unknown>;
+  readonly checkpointArtifactId?: string | null;
+}
+
 export type SubmitStepOutcomeInput =
   | HeartbeatOutcomeInput
   | CheckpointOutcomeInput
   | RegisterWaitOutcomeInput
-  | SubmitResultOutcomeInput;
+  | SubmitResultOutcomeInput
+  | ClarificationOutcomeInput;
 
 export interface HeartbeatOutcomeResult {
   readonly kind: 'heartbeat';
@@ -313,11 +350,29 @@ export interface SubmitResultOutcomeResult {
   readonly artifactId: string | null;
 }
 
+export interface ClarificationOutcomeResult {
+  readonly kind: 'request_clarification';
+  readonly companyId: CompanyId;
+  readonly taskId: TaskId;
+  readonly stepId: StepId;
+  readonly runId: RunId;
+  readonly leaseId: LeaseId;
+  readonly planVersion: number;
+  readonly clarificationId: string;
+  readonly waitId: string;
+  readonly waitState: WaitRegistrationState;
+  readonly stepStatus: StepStatus;
+  readonly runStatus: RunStatus;
+  readonly correlationKey: string;
+  readonly checkpointId: string | null;
+}
+
 export type SubmitStepOutcomeResult =
   | HeartbeatOutcomeResult
   | CheckpointOutcomeResult
   | RegisterWaitOutcomeResult
-  | SubmitResultOutcomeResult;
+  | SubmitResultOutcomeResult
+  | ClarificationOutcomeResult;
 
 export interface VerifyStepInput {
   readonly companyId: CompanyId;
@@ -360,6 +415,13 @@ export interface TaskStepView {
   readonly envelopeId: EnvelopeId | null;
   readonly version: number;
   readonly dependsOnStepIds: readonly StepId[];
+  readonly planVersion?: number;
+  readonly inActivePlan?: boolean;
+  readonly requiredCapabilities?: readonly string[];
+  readonly requiredRoleRef?: string | null;
+  readonly fallbackPolicy?: StepFallbackPolicy;
+  readonly acceptanceCriteria?: readonly string[];
+  readonly blockedReason?: string | null;
 }
 
 export interface TaskSummaryView {
@@ -375,6 +437,10 @@ export interface TaskSummaryView {
   readonly envelopeId: EnvelopeId | null;
   readonly priority: number;
   readonly planVersion: number;
+  readonly paused?: boolean;
+  readonly pausedReason?: string | null;
+  readonly pausedAt?: string | null;
+  readonly blockedReason?: string | null;
   readonly metadata: Record<string, unknown>;
   readonly version: number;
   readonly createdAt: string;
@@ -398,6 +464,10 @@ interface NormalizedStepDef {
   readonly assignedPrincipalId: PrincipalId | null;
   readonly envelopeId: EnvelopeId | null;
   readonly dependsOnStepKeys: readonly string[];
+  readonly requiredCapabilities: readonly string[];
+  readonly requiredRoleRef: string | null;
+  readonly fallbackPolicy: StepFallbackPolicy;
+  readonly acceptanceCriteria: readonly string[];
 }
 
 interface RawLeaseAuthRow {
@@ -441,6 +511,10 @@ interface RawTaskSummaryRow {
   readonly envelope_id: string | null;
   readonly priority: number;
   readonly plan_version: number;
+  readonly paused: boolean;
+  readonly paused_reason: string | null;
+  readonly paused_at: Date | string | null;
+  readonly blocked_reason: string | null;
   readonly metadata_json: Record<string, unknown>;
   readonly version: string | number;
   readonly created_at: Date | string;
@@ -451,6 +525,7 @@ interface RawTaskSummaryRow {
 const TASK_SUMMARY_COLUMNS = `
   id, company_id, org_id, business_scope, created_by_principal_id, title, goal,
   acceptance_criteria, status, envelope_id, priority, plan_version,
+  paused, paused_reason, paused_at, blocked_reason,
   metadata_json, version, created_at, updated_at, completed_at
 `;
 
@@ -540,6 +615,13 @@ function mapTaskSummaryRow(row: RawTaskSummaryRow): TaskSummaryView {
     envelopeId: row.envelope_id !== null ? envelopeId(row.envelope_id) : null,
     priority: row.priority,
     planVersion: row.plan_version,
+    paused: row.paused === true,
+    pausedReason: row.paused_reason ?? null,
+    pausedAt:
+      row.paused_at !== null && row.paused_at !== undefined
+        ? parseTimestampColumn(row.paused_at, 'task.paused_at').iso
+        : null,
+    blockedReason: row.blocked_reason ?? null,
     metadata: row.metadata_json,
     version: parseSafeIntColumn(row.version, 'task.version'),
     createdAt: parseTimestampColumn(row.created_at, 'task.created_at').iso,
@@ -585,18 +667,107 @@ function assertSignedInt32(value: number, field: string): number {
   return value;
 }
 
-function validateNormalizedSteps(rawSteps: readonly CreateTaskStepInput[]): readonly NormalizedStepDef[] {
-  if (!Array.isArray(rawSteps) || rawSteps.length === 0) {
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function normalizeStringArrayField(raw: unknown, field: string): readonly string[] {
+  if (raw === undefined) {
+    return [];
+  }
+  if (!Array.isArray(raw)) {
+    throw new OpcError('VALIDATION_ERROR', `${field} must be an array of strings`, { field });
+  }
+  const result: string[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    if (typeof item !== 'string' || item.trim().length === 0) {
+      throw new OpcError('VALIDATION_ERROR', `${field}[${i}] must be a non-empty string`, {
+        field,
+        index: i,
+      });
+    }
+    result.push(item.trim());
+  }
+  return result;
+}
+
+function parseJsonStringArray(raw: unknown): readonly string[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  return raw.filter((v): v is string => typeof v === 'string');
+}
+
+function normalizeFallbackPolicy(raw: unknown, field: string): StepFallbackPolicy {
+  if (raw === undefined) {
+    return 'BLOCK';
+  }
+  if (raw !== 'BLOCK' && raw !== 'REASSIGN_QUALIFIED') {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      `${field} must be BLOCK or REASSIGN_QUALIFIED`,
+      { field, value: raw },
+    );
+  }
+  return raw;
+}
+
+function validateStepInputArguments(inputObj: Record<string, unknown>, field: string): void {
+  if ('arguments' in inputObj && inputObj['arguments'] !== undefined) {
+    if (!isPlainRecord(inputObj['arguments'])) {
+      throw new OpcError('VALIDATION_ERROR', `${field}.arguments must be a plain object`, {
+        field,
+      });
+    }
+    canonicalizeJson(inputObj['arguments']);
+  }
+}
+
+function assertValidT0StepBinding(
+  stepKey: string,
+  capabilityRef: string | null,
+  inputObj: Record<string, unknown>,
+  fieldPrefix: string,
+): void {
+  validateStepInputArguments(inputObj, `${fieldPrefix}.input`);
+  const rawToolName = inputObj['toolName'];
+  const hasToolName = typeof rawToolName === 'string' && rawToolName.trim().length > 0;
+  if (capabilityRef === null && !hasToolName) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      `T0 step "${stepKey}" requires capabilityRef or input.toolName`,
+      { stepKey },
+    );
+  }
+}
+
+function normalizeStepDefs(
+  rawSteps: readonly CreateTaskStepInput[],
+  options?: {
+    readonly requireValidT0Binding?: boolean;
+    readonly allowEmpty?: boolean;
+    readonly fieldPrefix?: string;
+  },
+): readonly NormalizedStepDef[] {
+  if (!Array.isArray(rawSteps)) {
+    throw new OpcError('VALIDATION_ERROR', 'steps must be an array');
+  }
+  if (rawSteps.length === 0) {
+    if (options?.allowEmpty === true) {
+      return [];
+    }
     throw new OpcError('VALIDATION_ERROR', 'Task must declare at least one step');
   }
 
+  const fieldPrefix = options?.fieldPrefix ?? 'steps';
   const seenKeys = new Set<string>();
   const seenIds = new Set<StepId>();
   const normalized: NormalizedStepDef[] = [];
 
   for (let i = 0; i < rawSteps.length; i++) {
     const raw = rawSteps[i]!;
-    const stepKey = assertNonEmptyText(raw.stepKey, `steps[${i}].stepKey`);
+    const stepKey = assertNonEmptyText(raw.stepKey, `${fieldPrefix}[${i}].stepKey`);
     if (seenKeys.has(stepKey)) {
       throw new OpcError('VALIDATION_ERROR', `Duplicate stepKey "${stepKey}"`, { stepKey });
     }
@@ -624,14 +795,19 @@ function validateNormalizedSteps(rawSteps: readonly CreateTaskStepInput[]): read
 
     const capabilityRef =
       raw.capabilityRef !== undefined && raw.capabilityRef !== null
-        ? assertNonEmptyText(raw.capabilityRef, `steps[${i}].capabilityRef`)
+        ? assertNonEmptyText(raw.capabilityRef, `${fieldPrefix}[${i}].capabilityRef`)
         : null;
 
     const inputObj = raw.input ?? {};
-    const inputJson = serializeJsonObject(inputObj, `steps[${i}].input`);
+    const inputJson = serializeJsonObject(inputObj, `${fieldPrefix}[${i}].input`);
+    validateStepInputArguments(inputObj, `${fieldPrefix}[${i}].input`);
+    if (options?.requireValidT0Binding === true && tier === 'T0') {
+      assertValidT0StepBinding(stepKey, capabilityRef, inputObj, `${fieldPrefix}[${i}]`);
+    }
+
     const maxRetries =
       raw.maxRetries !== undefined
-        ? assertNonNegativePgInt32(raw.maxRetries, `steps[${i}].maxRetries`)
+        ? assertNonNegativePgInt32(raw.maxRetries, `${fieldPrefix}[${i}].maxRetries`)
         : 3;
 
     const assignedPrincipalId =
@@ -641,12 +817,29 @@ function validateNormalizedSteps(rawSteps: readonly CreateTaskStepInput[]): read
     const stepEnvelopeId =
       raw.envelopeId !== undefined && raw.envelopeId !== null ? envelopeId(raw.envelopeId) : null;
 
+    const requiredCapabilities = normalizeStringArrayField(
+      raw.requiredCapabilities,
+      `${fieldPrefix}[${i}].requiredCapabilities`,
+    );
+    const requiredRoleRef =
+      raw.requiredRoleRef !== undefined && raw.requiredRoleRef !== null
+        ? assertNonEmptyText(raw.requiredRoleRef, `${fieldPrefix}[${i}].requiredRoleRef`)
+        : null;
+    const fallbackPolicy = normalizeFallbackPolicy(
+      raw.fallbackPolicy,
+      `${fieldPrefix}[${i}].fallbackPolicy`,
+    );
+    const acceptanceCriteria = normalizeStringArrayField(
+      raw.acceptanceCriteria,
+      `${fieldPrefix}[${i}].acceptanceCriteria`,
+    );
+
     const depKeys: string[] = [];
     const seenDepKeys = new Set<string>();
     for (let j = 0; j < (raw.dependsOnStepKeys?.length ?? 0); j++) {
       const depKey = assertNonEmptyText(
         raw.dependsOnStepKeys![j]!,
-        `steps[${i}].dependsOnStepKeys[${j}]`,
+        `${fieldPrefix}[${i}].dependsOnStepKeys[${j}]`,
       );
       if (depKey === stepKey) {
         throw new OpcError('VALIDATION_ERROR', `Step "${stepKey}" cannot depend on itself`, {
@@ -671,27 +864,32 @@ function validateNormalizedSteps(rawSteps: readonly CreateTaskStepInput[]): read
       assignedPrincipalId,
       envelopeId: stepEnvelopeId,
       dependsOnStepKeys: depKeys,
+      requiredCapabilities,
+      requiredRoleRef,
+      fallbackPolicy,
+      acceptanceCriteria,
     });
   }
 
-  // Verify every dependency references a declared step and the dependency graph is acyclic.
-  const depMap = new Map<string, readonly string[]>();
-  for (const s of normalized) {
-    for (const depKey of s.dependsOnStepKeys) {
-      if (!seenKeys.has(depKey)) {
+  return normalized;
+}
+
+function assertAcyclicStepGraph(depMap: ReadonlyMap<string, readonly string[]>): void {
+  for (const [stepKey, deps] of depMap.entries()) {
+    for (const depKey of deps) {
+      if (!depMap.has(depKey)) {
         throw new OpcError(
           'VALIDATION_ERROR',
-          `Step "${s.stepKey}" references unknown dependency "${depKey}"`,
-          { stepKey: s.stepKey, unknownDependency: depKey },
+          `Step "${stepKey}" references unknown or inactive dependency "${depKey}"`,
+          { stepKey, unknownDependency: depKey },
         );
       }
     }
-    depMap.set(s.stepKey, s.dependsOnStepKeys);
   }
 
   const visitState = new Map<string, 0 | 1 | 2>();
-  for (const s of normalized) {
-    visitState.set(s.stepKey, 0);
+  for (const key of depMap.keys()) {
+    visitState.set(key, 0);
   }
 
   const dfs = (key: string): void => {
@@ -711,12 +909,23 @@ function validateNormalizedSteps(rawSteps: readonly CreateTaskStepInput[]): read
     visitState.set(key, 2);
   };
 
-  for (const s of normalized) {
-    if (visitState.get(s.stepKey) === 0) {
-      dfs(s.stepKey);
+  for (const key of depMap.keys()) {
+    if (visitState.get(key) === 0) {
+      dfs(key);
     }
   }
+}
 
+function validateNormalizedSteps(
+  rawSteps: readonly CreateTaskStepInput[],
+  options?: { readonly requireValidT0Binding?: boolean },
+): readonly NormalizedStepDef[] {
+  const normalized = normalizeStepDefs(rawSteps, options);
+  const depMap = new Map<string, readonly string[]>();
+  for (const s of normalized) {
+    depMap.set(s.stepKey, s.dependsOnStepKeys);
+  }
+  assertAcyclicStepGraph(depMap);
   return normalized;
 }
 
@@ -904,7 +1113,11 @@ export async function createTask(
     input.priority !== undefined ? assertSignedInt32(input.priority, 'priority') : 0;
   const metadataObj = input.metadata ?? {};
   const metadataJson = serializeJsonObject(metadataObj, 'metadata');
-  const steps = validateNormalizedSteps(input.steps);
+  const steps = validateNormalizedSteps(input.steps, {
+    ...(input.requireValidT0Binding !== undefined
+      ? { requireValidT0Binding: input.requireValidT0Binding }
+      : {}),
+  });
 
   return await bus.execute<CreateTaskResult>({
     command: 'CreateTask',
@@ -932,6 +1145,10 @@ export async function createTask(
         assignedPrincipalId: s.assignedPrincipalId,
         envelopeId: s.envelopeId,
         dependsOnStepKeys: s.dependsOnStepKeys,
+        requiredCapabilities: s.requiredCapabilities,
+        requiredRoleRef: s.requiredRoleRef,
+        fallbackPolicy: s.fallbackPolicy,
+        acceptanceCriteria: s.acceptanceCriteria,
       })),
     },
     resolveAuthContext: async (tx) => {
@@ -1048,8 +1265,10 @@ export async function createTask(
         await tx.client.query(
           `INSERT INTO opc.step (
              company_id, id, task_id, step_key, title, execution_tier, capability_ref,
-             input_json, status, epoch, max_retries, retry_count, assigned_principal_id, envelope_id, version
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, 'READY', 0, $9, 0, $10, $11, 1)`,
+             input_json, status, epoch, max_retries, retry_count, assigned_principal_id, envelope_id,
+             plan_version, in_active_plan, required_capabilities_json, required_role_ref,
+             fallback_policy, acceptance_criteria_json, version
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, 'READY', 0, $9, 0, $10, $11, 1, true, $12::jsonb, $13, $14, $15::jsonb, 1)`,
           [
             tx.companyId,
             assignedStepId,
@@ -1062,6 +1281,10 @@ export async function createTask(
             s.maxRetries,
             s.assignedPrincipalId,
             s.envelopeId,
+            JSON.stringify(s.requiredCapabilities),
+            s.requiredRoleRef,
+            s.fallbackPolicy,
+            JSON.stringify(s.acceptanceCriteria),
           ],
         );
 
@@ -1079,6 +1302,12 @@ export async function createTask(
           assignedPrincipalId: s.assignedPrincipalId,
           envelopeId: s.envelopeId,
           dependsOnStepKeys: s.dependsOnStepKeys,
+          planVersion: 1,
+          inActivePlan: true,
+          requiredCapabilities: s.requiredCapabilities,
+          requiredRoleRef: s.requiredRoleRef,
+          fallbackPolicy: s.fallbackPolicy,
+          acceptanceCriteria: s.acceptanceCriteria,
         });
       }
 
@@ -1228,7 +1457,7 @@ export async function transitionTask(
                  AND sr.verifier_principal_id <> sr.producer_principal_id
              ) AS has_pass_verdict
            FROM opc.step s
-           WHERE s.company_id = $1 AND s.task_id = $2
+           WHERE s.company_id = $1 AND s.task_id = $2 AND s.in_active_plan = true
            ORDER BY s.created_at ASC, s.id ASC`,
           [tx.companyId, validTaskId],
         );
@@ -1464,8 +1693,10 @@ export async function claimStep(
         readonly id: string;
         readonly status: TaskStatus;
         readonly version: string | number;
+        readonly paused: boolean;
+        readonly paused_reason: string | null;
       }>(
-        `SELECT id, status, version
+        `SELECT id, status, version, paused, paused_reason
          FROM opc.task
          WHERE company_id = $1 AND id = $2
          FOR UPDATE`,
@@ -1487,10 +1718,11 @@ export async function claimStep(
         readonly max_retries: number;
         readonly retry_count: number;
         readonly version: string | number;
+        readonly in_active_plan: boolean;
       }>(
         `SELECT
            id, step_key, execution_tier, capability_ref, input_json,
-           status, epoch, max_retries, retry_count, version
+           status, epoch, max_retries, retry_count, version, in_active_plan
          FROM opc.step
          WHERE company_id = $1 AND id = $2
          FOR UPDATE`,
@@ -1499,6 +1731,20 @@ export async function claimStep(
       const stepRow = stepRes.rows[0];
       if (stepRow === undefined) {
         throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Step not found or access denied');
+      }
+      if (!stepRow.in_active_plan) {
+        throw new OpcError(
+          'INVALID_STATE_TRANSITION',
+          'Cannot claim step that is not in the active plan',
+          { taskId: targetTaskId, stepId: validStepId },
+        );
+      }
+      if (taskRow.paused === true) {
+        throw new OpcError('INVALID_STATE_TRANSITION', 'Task is paused', {
+          taskId: targetTaskId,
+          stepId: validStepId,
+          pausedReason: taskRow.paused_reason,
+        });
       }
 
       const events: CommandOutboxEventInput[] = [];
@@ -1547,7 +1793,7 @@ export async function claimStep(
          JOIN opc.step s
            ON s.company_id = d.company_id
           AND s.id = d.depends_on_step_id
-         WHERE d.company_id = $1 AND d.step_id = $2`,
+         WHERE d.company_id = $1 AND d.step_id = $2 AND s.in_active_plan = true`,
         [tx.companyId, validStepId],
       );
       const unmetDeps = depRes.rows.filter((d) => d.status !== 'SUCCEEDED');
@@ -2088,6 +2334,57 @@ export async function submitStepOutcome(
       };
       break;
     }
+    case 'request_clarification': {
+      const spec = normalizeWaitSpec({
+        anchorId: input.anchorId,
+        anchorSequence: input.anchorSequence,
+        waitKind: 'EVENT',
+        matchEventType: 'clarification.answered',
+        matchCorrelationKey: input.correlationKey,
+        ...(input.deadlineMs !== undefined ? { deadlineMs: input.deadlineMs } : {}),
+      });
+      const question = assertNonEmptyText(input.question, 'question');
+      const rationale = assertNonEmptyText(input.rationale, 'rationale');
+      const threadId =
+        input.threadId !== undefined && input.threadId !== null
+          ? assertUuidString(input.threadId, 'threadId')
+          : null;
+      const options = normalizeStringArrayField(input.options, 'options');
+      const requiredMaterials = normalizeStringArrayField(
+        input.requiredMaterials,
+        'requiredMaterials',
+      );
+      const resumeHint =
+        input.resumeHint !== undefined ? input.resumeHint.trim() : '';
+      if (input.checkpointPayload !== undefined) {
+        serializeJsonObject(input.checkpointPayload, 'checkpointPayload');
+      }
+      const checkpointArtifactId =
+        input.checkpointArtifactId !== undefined && input.checkpointArtifactId !== null
+          ? assertUuidString(input.checkpointArtifactId, 'checkpointArtifactId')
+          : null;
+      normalizedPayload = {
+        kind: 'request_clarification',
+        taskId: requestedTaskId,
+        stepId: validStepId,
+        runId: validRunId,
+        leaseId: validLeaseId,
+        fencingEpoch,
+        anchorId: spec.anchorId,
+        anchorSequence: spec.anchorSequence.toString(),
+        threadId,
+        question,
+        rationale,
+        options,
+        requiredMaterials,
+        resumeHint,
+        correlationKey: spec.matchCorrelationKey,
+        deadlineMs: spec.deadlineMs,
+        checkpointPayload: input.checkpointPayload ?? null,
+        checkpointArtifactId,
+      };
+      break;
+    }
     default: {
       throw new OpcError('VALIDATION_ERROR', `Unsupported step outcome kind`);
     }
@@ -2100,6 +2397,23 @@ export async function submitStepOutcome(
     idempotencyKey: input.idempotencyKey,
     payload: normalizedPayload,
     resolveAuthContext: async (tx) => {
+      const nestedCompanyIds: CompanyId[] = [];
+      if (
+        input.kind === 'request_clarification' &&
+        input.threadId !== undefined &&
+        input.threadId !== null
+      ) {
+        const threadRow = (
+          await tx.client.query<{ readonly company_id: string }>(
+            'SELECT company_id FROM opc.conversation_thread WHERE id = $1',
+            [assertUuidString(input.threadId, 'threadId')],
+          )
+        ).rows[0];
+        if (threadRow !== undefined) {
+          nestedCompanyIds.push(companyId(threadRow.company_id));
+        }
+      }
+
       const leaseRes = await tx.client.query<RawLeaseAuthRow>(
         `SELECT
            l.id,
@@ -2125,14 +2439,20 @@ export async function submitStepOutcome(
       const row = leaseRes.rows[0];
       if (row === undefined) {
         return {
-          resource: { companyId: tx.companyId },
+          resource: {
+            companyId: tx.companyId,
+            ...(nestedCompanyIds.length > 0 ? { nestedCompanyIds } : {}),
+          },
         };
       }
 
       const leaseCompanyId = companyId(row.company_id);
       if (leaseCompanyId !== tx.companyId) {
         return {
-          resource: { companyId: leaseCompanyId },
+          resource: {
+            companyId: leaseCompanyId,
+            ...(nestedCompanyIds.length > 0 ? { nestedCompanyIds } : {}),
+          },
         };
       }
 
@@ -2148,6 +2468,7 @@ export async function submitStepOutcome(
         resource: {
           companyId: leaseCompanyId,
           currentFencingEpoch: effectiveCurrentEpoch,
+          ...(nestedCompanyIds.length > 0 ? { nestedCompanyIds } : {}),
         },
         lease: {
           active: row.active && stopEpochsMatch,
@@ -2189,14 +2510,18 @@ export async function submitStepOutcome(
 
       // Canonical lock order: task -> step -> run -> lease.
       const taskRow = (
-        await tx.client.query<{ readonly status: TaskStatus }>(
-          `SELECT status FROM opc.task WHERE company_id = $1 AND id = $2 FOR UPDATE`,
+        await tx.client.query<{ readonly status: TaskStatus; readonly plan_version: number }>(
+          `SELECT status, plan_version FROM opc.task WHERE company_id = $1 AND id = $2 FOR UPDATE`,
           [tx.companyId, targetTaskId],
         )
       ).rows[0];
       const stepRow = (
-        await tx.client.query<{ readonly status: StepStatus; readonly epoch: string | number }>(
-          `SELECT status, epoch FROM opc.step WHERE company_id = $1 AND id = $2 FOR UPDATE`,
+        await tx.client.query<{
+          readonly status: StepStatus;
+          readonly epoch: string | number;
+          readonly in_active_plan: boolean;
+        }>(
+          `SELECT status, epoch, in_active_plan FROM opc.step WHERE company_id = $1 AND id = $2 FOR UPDATE`,
           [tx.companyId, validStepId],
         )
       ).rows[0];
@@ -2289,6 +2614,13 @@ export async function submitStepOutcome(
           'INVALID_STATE_TRANSITION',
           `Step (${stepRow.status}) and Run (${runRow.status}) must both be RUNNING`,
           { stepStatus: stepRow.status, runStatus: runRow.status },
+        );
+      }
+      if (!stepRow.in_active_plan) {
+        throw new OpcError(
+          'INVALID_STATE_TRANSITION',
+          'Cannot submit outcome for step that is not in the active plan',
+          { taskId: targetTaskId, stepId: validStepId },
         );
       }
 
@@ -2539,7 +2871,7 @@ export async function submitStepOutcome(
           let nextTaskStatus: TaskStatus = taskRow.status;
           if (taskRow.status === 'ACTIVE') {
             const allStepStatuses = await tx.client.query<{ readonly status: StepStatus }>(
-              `SELECT status FROM opc.step WHERE company_id = $1 AND task_id = $2`,
+              `SELECT status FROM opc.step WHERE company_id = $1 AND task_id = $2 AND in_active_plan = true`,
               [tx.companyId, targetTaskId],
             );
             const allReadyForVerify =
@@ -2598,6 +2930,174 @@ export async function submitStepOutcome(
             targetId: stepResultId,
             auditSummary: `Submitted result ${stepResultId} for step ${validStepId} (VERIFYING)`,
             events: submitEvents,
+          };
+        }
+
+        case 'request_clarification': {
+          const spec = normalizeWaitSpec({
+            anchorId: input.anchorId,
+            anchorSequence: input.anchorSequence,
+            waitKind: 'EVENT',
+            matchEventType: 'clarification.answered',
+            matchCorrelationKey: input.correlationKey,
+            ...(input.deadlineMs !== undefined ? { deadlineMs: input.deadlineMs } : {}),
+          });
+          const question = assertNonEmptyText(input.question, 'question');
+          const rationale = assertNonEmptyText(input.rationale, 'rationale');
+          const validThreadId =
+            input.threadId !== undefined && input.threadId !== null
+              ? assertUuidString(input.threadId, 'threadId')
+              : null;
+          const options = normalizeStringArrayField(input.options, 'options');
+          const requiredMaterials = normalizeStringArrayField(
+            input.requiredMaterials,
+            'requiredMaterials',
+          );
+          const resumeHint =
+            input.resumeHint !== undefined ? input.resumeHint.trim() : '';
+
+          if (validThreadId !== null) {
+            const threadCheck = await tx.client.query<{ readonly id: string }>(
+              `SELECT id FROM opc.conversation_thread WHERE company_id = $1 AND id = $2 FOR SHARE`,
+              [tx.companyId, validThreadId],
+            );
+            if (threadCheck.rows[0] === undefined) {
+              throw new OpcError(
+                'NOT_FOUND_OR_FORBIDDEN',
+                'Conversation thread not found or access denied',
+              );
+            }
+          }
+
+          const existingOpen = await tx.client.query<{ readonly id: string }>(
+            `SELECT id
+             FROM opc.clarification_request
+             WHERE company_id = $1 AND step_id = $2 AND status = 'OPEN'
+             FOR UPDATE`,
+            [tx.companyId, validStepId],
+          );
+          if (existingOpen.rows.length > 0) {
+            throw new OpcError('CONFLICT_CAS', 'Step already has an OPEN clarification request', {
+              stepId: validStepId,
+              clarificationId: existingOpen.rows[0]!.id,
+            });
+          }
+
+          let checkpointId: string | null = null;
+          const clarificationEvents: CommandOutboxEventInput[] = [];
+          if (input.checkpointPayload !== undefined) {
+            const validCpArtifact = await validateArtifactBelongsToTask(
+              tx.client,
+              tx.companyId,
+              targetTaskId,
+              input.checkpointArtifactId,
+            );
+            const cp = await insertStepCheckpoint(tx.client, {
+              companyId: tx.companyId,
+              taskId: targetTaskId,
+              stepId: validStepId,
+              runId: validRunId,
+              leaseId: validLeaseId,
+              payload: input.checkpointPayload,
+              artifactId: validCpArtifact,
+            });
+            checkpointId = cp.checkpointId;
+            clarificationEvents.push(
+              buildStepCheckpointedEvent({
+                taskId: targetTaskId,
+                stepId: validStepId,
+                runId: validRunId,
+                leaseId: validLeaseId,
+                checkpoint: cp,
+              }),
+            );
+          }
+
+          const clarificationId = randomUUID();
+          await tx.client.query(
+            `INSERT INTO opc.clarification_request (
+               company_id, id, thread_id, task_id, step_id, run_id, plan_version,
+               question, rationale, options_json, required_materials_json, resume_hint,
+               correlation_key, status, idempotency_key
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12, $13, 'OPEN', $14)`,
+            [
+              tx.companyId,
+              clarificationId,
+              validThreadId,
+              targetTaskId,
+              validStepId,
+              validRunId,
+              taskRow.plan_version,
+              question,
+              rationale,
+              JSON.stringify(options),
+              JSON.stringify(requiredMaterials),
+              resumeHint,
+              spec.matchCorrelationKey!,
+              tx.idempotencyKey!,
+            ],
+          );
+
+          const reg = await registerWaitInsideTx(tx.client, {
+            companyId: tx.companyId,
+            taskId: targetTaskId,
+            stepId: validStepId,
+            runId: validRunId,
+            leaseId: validLeaseId,
+            anchorId: spec.anchorId,
+            anchorSequence: spec.anchorSequence,
+            waitKind: 'EVENT',
+            matchEventType: 'clarification.answered',
+            matchCorrelationKey: spec.matchCorrelationKey,
+            deadlineMs: spec.deadlineMs,
+            deadlineAtIso: null,
+            currentStepStatus: stepRow.status,
+            currentRunStatus: runRow.status,
+          });
+          clarificationEvents.push(...reg.events);
+          clarificationEvents.push({
+            eventType: 'clarification.requested',
+            aggregateType: 'clarification_request',
+            aggregateId: clarificationId,
+            correlationKey: spec.matchCorrelationKey!,
+            payload: {
+              clarificationId,
+              threadId: validThreadId,
+              taskId: targetTaskId,
+              stepId: validStepId,
+              runId: validRunId,
+              planVersion: taskRow.plan_version,
+              waitId: reg.waitId,
+              correlationKey: spec.matchCorrelationKey!,
+              question,
+              rationale,
+              options,
+              requiredMaterials,
+              resumeHint,
+            },
+          });
+
+          return {
+            result: {
+              kind: 'request_clarification',
+              companyId: tx.companyId,
+              taskId: targetTaskId,
+              stepId: validStepId,
+              runId: validRunId,
+              leaseId: validLeaseId,
+              planVersion: taskRow.plan_version,
+              clarificationId,
+              waitId: reg.waitId,
+              waitState: reg.waitState,
+              stepStatus: reg.stepStatus,
+              runStatus: reg.runStatus,
+              correlationKey: spec.matchCorrelationKey!,
+              checkpointId,
+            },
+            targetType: 'clarification_request',
+            targetId: clarificationId,
+            auditSummary: `Requested clarification ${clarificationId} for step ${validStepId}`,
+            events: clarificationEvents,
           };
         }
       }
@@ -2717,8 +3217,9 @@ export async function verifyStep(
           readonly retry_count: number;
           readonly max_retries: number;
           readonly version: string | number;
+          readonly in_active_plan: boolean;
         }>(
-          `SELECT status, retry_count, max_retries, version
+          `SELECT status, retry_count, max_retries, version, in_active_plan
            FROM opc.step
            WHERE company_id = $1 AND id = $2
            FOR UPDATE`,
@@ -2728,6 +3229,13 @@ export async function verifyStep(
 
       if (taskRow === undefined || stepRow === undefined) {
         throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Task or step not found or access denied');
+      }
+      if (!stepRow.in_active_plan) {
+        throw new OpcError(
+          'INVALID_STATE_TRANSITION',
+          'Cannot verify step that is not in the active plan',
+          { taskId: targetTaskId, stepId: validStepId },
+        );
       }
 
       const pendingResult = (
@@ -3010,10 +3518,19 @@ export async function getTask(
         readonly assigned_principal_id: string | null;
         readonly envelope_id: string | null;
         readonly version: string | number;
+        readonly plan_version: number;
+        readonly in_active_plan: boolean;
+        readonly required_capabilities_json: unknown;
+        readonly required_role_ref: string | null;
+        readonly fallback_policy: StepFallbackPolicy;
+        readonly acceptance_criteria_json: unknown;
+        readonly blocked_reason: string | null;
       }>(
         `SELECT
            id, step_key, title, execution_tier, capability_ref, input_json,
-           status, epoch, max_retries, retry_count, assigned_principal_id, envelope_id, version
+           status, epoch, max_retries, retry_count, assigned_principal_id, envelope_id, version,
+           plan_version, in_active_plan, required_capabilities_json, required_role_ref,
+           fallback_policy, acceptance_criteria_json, blocked_reason
          FROM opc.step
          WHERE company_id = $1 AND task_id = $2
          ORDER BY created_at ASC, id ASC`,
@@ -3054,6 +3571,13 @@ export async function getTask(
           envelopeId: s.envelope_id !== null ? envelopeId(s.envelope_id) : null,
           version: parseSafeIntColumn(s.version, 'step.version'),
           dependsOnStepIds: depsByStep.get(s.id) ?? [],
+          planVersion: s.plan_version,
+          inActivePlan: s.in_active_plan === true,
+          requiredCapabilities: parseJsonStringArray(s.required_capabilities_json),
+          requiredRoleRef: s.required_role_ref ?? null,
+          fallbackPolicy: s.fallback_policy ?? 'BLOCK',
+          acceptanceCriteria: parseJsonStringArray(s.acceptance_criteria_json),
+          blockedReason: s.blocked_reason ?? null,
         })),
       };
 
@@ -3164,6 +3688,2036 @@ export async function getLatestStepCheckpoint(
         targetType: 'step',
         targetId: validStepId,
         auditSummary: `Queried latest checkpoint for step ${validStepId}`,
+      };
+    },
+  });
+}
+
+// ============================================================================
+// Clarification Answer, Task Replan & Safe Task Controls (F-001..F-010)
+// ============================================================================
+
+export interface AnswerClarificationRequestInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly idempotencyKey: string;
+  readonly clarificationId: string;
+  readonly answerText: string;
+  readonly answerAttachmentIds?: readonly string[];
+}
+
+export interface AnswerClarificationRequestResult {
+  readonly clarificationId: string;
+  readonly taskId: TaskId;
+  readonly stepId: StepId;
+  readonly runId: RunId;
+  readonly threadId: string | null;
+  readonly correlationKey: string;
+  readonly status: 'ANSWERED';
+  readonly answerText: string;
+  readonly answerAttachmentIds: readonly string[];
+  readonly answeredByPrincipalId: PrincipalId;
+  readonly answeredAt: string;
+}
+
+export interface ReplanUpdateStepInput {
+  readonly stepKey: string;
+  readonly title?: string;
+  readonly executionTier?: ExecutionTier;
+  readonly capabilityRef?: string | null;
+  readonly input?: Record<string, unknown>;
+  readonly maxRetries?: number;
+  readonly assignedPrincipalId?: PrincipalId | null;
+  readonly envelopeId?: EnvelopeId | null;
+  readonly dependsOnStepKeys?: readonly string[];
+  readonly requiredCapabilities?: readonly string[];
+  readonly requiredRoleRef?: string | null;
+  readonly fallbackPolicy?: StepFallbackPolicy;
+  readonly acceptanceCriteria?: readonly string[];
+}
+
+export interface ReplanTaskInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly idempotencyKey: string;
+  readonly taskId: TaskId;
+  readonly expectedVersion: number;
+  readonly expectedPlanVersion: number;
+  readonly proposerPrincipalId?: PrincipalId | null;
+  readonly title?: string;
+  readonly goal?: string;
+  readonly acceptanceCriteria?: readonly unknown[];
+  readonly changeSummary: string;
+  readonly reuseStepKeys?: readonly string[];
+  readonly cancelStepKeys?: readonly string[];
+  readonly supersedeStepKeys?: readonly string[];
+  readonly updateSteps?: readonly ReplanUpdateStepInput[];
+  readonly addSteps?: readonly CreateTaskStepInput[];
+  readonly invalidateApprovalsForStepKeys?: readonly string[];
+  readonly invalidateAllPendingApprovals?: boolean;
+}
+
+export interface ReplanTaskResult {
+  readonly taskId: TaskId;
+  readonly companyId: CompanyId;
+  readonly status: TaskStatus;
+  readonly version: number;
+  readonly previousPlanVersion: number;
+  readonly planVersion: number;
+  readonly planVersionRecordId: string;
+  readonly changeSummary: string;
+  readonly reusedStepKeys: readonly string[];
+  readonly cancelledStepKeys: readonly string[];
+  readonly supersededStepKeys: readonly string[];
+  readonly updatedStepKeys: readonly string[];
+  readonly addedStepKeys: readonly string[];
+  readonly invalidatedApprovalIds: readonly ApprovalId[];
+  readonly cancelledActionIntentIds: readonly ActionId[];
+  readonly unresolvedExternalAttempts: readonly StepExternalAttemptRef[];
+  readonly steps: readonly TaskStepView[];
+}
+
+export interface PauseTaskInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly idempotencyKey: string;
+  readonly taskId: TaskId;
+  readonly expectedVersion: number;
+  readonly reason: string;
+}
+
+export interface PauseTaskResult {
+  readonly taskId: TaskId;
+  readonly companyId: CompanyId;
+  readonly status: TaskStatus;
+  readonly paused: true;
+  readonly pausedReason: string;
+  readonly pausedAt: string;
+  readonly version: number;
+}
+
+export interface ResumeTaskInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly idempotencyKey: string;
+  readonly taskId: TaskId;
+  readonly expectedVersion: number;
+  readonly reason?: string;
+}
+
+export interface ResumeTaskResult {
+  readonly taskId: TaskId;
+  readonly companyId: CompanyId;
+  readonly status: TaskStatus;
+  readonly paused: false;
+  readonly pausedReason: null;
+  readonly pausedAt: null;
+  readonly version: number;
+}
+
+export interface CancelTaskSafeInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly idempotencyKey: string;
+  readonly taskId: TaskId;
+  readonly expectedVersion: number;
+  readonly reason: string;
+}
+
+export interface CancelTaskSafeResult {
+  readonly taskId: TaskId;
+  readonly companyId: CompanyId;
+  readonly fromStatus: TaskStatus;
+  readonly status: 'CANCELLED';
+  readonly version: number;
+  readonly cancelledStepKeys: readonly string[];
+  readonly alreadyCompletedStepKeys: readonly string[];
+  readonly invalidatedApprovalIds: readonly ApprovalId[];
+  readonly cancelledActionIntentIds: readonly ActionId[];
+  readonly confirmedExternalActions: readonly StepExternalAttemptRef[];
+  readonly unresolvedExternalActions: readonly StepExternalAttemptRef[];
+}
+
+const TERMINAL_TASK_STATUSES = new Set<TaskStatus>(['COMPLETED', 'FAILED', 'CANCELLED']);
+const TERMINAL_STEP_STATUSES = new Set<StepStatus>(['SUCCEEDED', 'FAILED', 'CANCELLED', 'LOST']);
+const TERMINAL_RUN_STATUSES = new Set<RunStatus>(['SUCCEEDED', 'FAILED', 'CANCELLED', 'LOST']);
+
+async function cancelStepAndRunsInTx(
+  client: PoolClient,
+  params: {
+    readonly companyId: CompanyId;
+    readonly stepId: StepId;
+    readonly currentStepStatus: StepStatus;
+    readonly markInactive: boolean;
+  },
+): Promise<void> {
+  if (
+    params.currentStepStatus === 'LEASED' ||
+    params.currentStepStatus === 'RUNNING' ||
+    params.currentStepStatus === 'VERIFYING'
+  ) {
+    assertStepTransition(params.currentStepStatus, 'CANCELLING');
+    assertStepTransition('CANCELLING', 'CANCELLED');
+  } else {
+    assertStepTransition(params.currentStepStatus, 'CANCELLED');
+  }
+
+  await client.query(
+    `UPDATE opc.step
+     SET status = 'CANCELLED',
+         in_active_plan = CASE WHEN $3 THEN false ELSE in_active_plan END,
+         epoch = epoch + 1,
+         version = version + 1,
+         updated_at = clock_timestamp()
+     WHERE company_id = $1 AND id = $2`,
+    [params.companyId, params.stepId, params.markInactive],
+  );
+
+  await client.query(
+    `UPDATE opc.lease
+     SET active = false,
+         revoked = true,
+         released_at = clock_timestamp()
+     WHERE company_id = $1 AND step_id = $2 AND active = true`,
+    [params.companyId, params.stepId],
+  );
+
+  const runRows = (
+    await client.query<{ readonly id: string; readonly status: RunStatus }>(
+      `SELECT id, status
+       FROM opc.run
+       WHERE company_id = $1 AND step_id = $2
+       ORDER BY id ASC
+       FOR UPDATE`,
+      [params.companyId, params.stepId],
+    )
+  ).rows;
+  for (const r of runRows) {
+    if (TERMINAL_RUN_STATUSES.has(r.status)) {
+      continue;
+    }
+    if (r.status === 'RUNNING' || r.status === 'WAITING' || r.status === 'CHECKPOINTED') {
+      assertRunTransition(r.status, 'CANCELLING');
+      assertRunTransition('CANCELLING', 'CANCELLED');
+    } else {
+      assertRunTransition(r.status, 'CANCELLED');
+    }
+    await client.query(
+      `UPDATE opc.run
+       SET status = 'CANCELLED',
+           ended_at = COALESCE(ended_at, clock_timestamp()),
+           version = version + 1,
+           updated_at = clock_timestamp()
+       WHERE company_id = $1 AND id = $2`,
+      [params.companyId, r.id],
+    );
+  }
+
+  await client.query(
+    `UPDATE opc.wait_registration
+     SET state = 'CANCELLED',
+         version = version + 1,
+         resolved_at = clock_timestamp()
+     WHERE company_id = $1 AND step_id = $2 AND state = 'PENDING'`,
+    [params.companyId, params.stepId],
+  );
+
+  await client.query(
+    `UPDATE opc.clarification_request
+     SET status = 'CANCELLED'
+     WHERE company_id = $1 AND step_id = $2 AND status = 'OPEN'`,
+    [params.companyId, params.stepId],
+  );
+}
+
+/**
+ * Answers an `OPEN` clarification request (human-only, F-008) and emits `clarification.answered`
+ * so `wakeDueWaits` resumes the parked step without touching `opc.approval`.
+ */
+export async function answerClarificationRequest(
+  bus: CommandBus,
+  input: AnswerClarificationRequestInput,
+): Promise<CommandExecutionResult<AnswerClarificationRequestResult>> {
+  const validClarificationId = assertUuidString(input.clarificationId, 'clarificationId');
+  const answerText = assertNonEmptyText(input.answerText, 'answerText');
+  const rawAttachmentIds = input.answerAttachmentIds ?? [];
+  if (!Array.isArray(rawAttachmentIds)) {
+    throw new OpcError('VALIDATION_ERROR', 'answerAttachmentIds must be an array of UUIDs');
+  }
+  const answerAttachmentIds: string[] = [];
+  const seenAttIds = new Set<string>();
+  for (let i = 0; i < rawAttachmentIds.length; i += 1) {
+    const validAttId = assertUuidString(rawAttachmentIds[i]!, `answerAttachmentIds[${i}]`);
+    if (!seenAttIds.has(validAttId)) {
+      seenAttIds.add(validAttId);
+      answerAttachmentIds.push(validAttId);
+    }
+  }
+
+  return await bus.execute<AnswerClarificationRequestResult>({
+    command: 'TransitionTask',
+    companyId: input.companyId,
+    actorPrincipalId: input.actorPrincipalId,
+    idempotencyKey: input.idempotencyKey,
+    payload: {
+      action: 'answer_clarification_request',
+      clarificationId: validClarificationId,
+      answerText,
+      answerAttachmentIds,
+    },
+    resolveAuthContext: async (tx) => {
+      const clarRow = (
+        await tx.client.query<{ readonly company_id: string }>(
+          'SELECT company_id FROM opc.clarification_request WHERE id = $1',
+          [validClarificationId],
+        )
+      ).rows[0];
+      if (clarRow === undefined) {
+        throw new OpcError(
+          'NOT_FOUND_OR_FORBIDDEN',
+          'Clarification request not found or access denied',
+        );
+      }
+
+      const nestedCompanyIds: CompanyId[] = [];
+      if (answerAttachmentIds.length > 0) {
+        const attRows = (
+          await tx.client.query<{ readonly id: string; readonly company_id: string }>(
+            'SELECT id, company_id FROM opc.media_attachment WHERE id = ANY($1::uuid[])',
+            [answerAttachmentIds],
+          )
+        ).rows;
+        if (attRows.length !== answerAttachmentIds.length) {
+          throw new OpcError(
+            'NOT_FOUND_OR_FORBIDDEN',
+            'Media attachment not found or access denied',
+          );
+        }
+        for (const r of attRows) {
+          nestedCompanyIds.push(companyId(r.company_id));
+        }
+      }
+
+      return {
+        resource: {
+          companyId: companyId(clarRow.company_id),
+          ...(nestedCompanyIds.length > 0 ? { nestedCompanyIds } : {}),
+        },
+      };
+    },
+    handler: async (tx) => {
+      if (tx.actor.kind !== 'human') {
+        throw new OpcError(
+          'FORBIDDEN',
+          'Only human principals can answer clarification requests',
+          { principalId: tx.actor.principalId, kind: tx.actor.kind },
+        );
+      }
+
+      const preLookup = (
+        await tx.client.query<{ readonly task_id: string; readonly step_id: string }>(
+          'SELECT task_id, step_id FROM opc.clarification_request WHERE company_id = $1 AND id = $2',
+          [tx.companyId, validClarificationId],
+        )
+      ).rows[0];
+      if (preLookup === undefined) {
+        throw new OpcError(
+          'NOT_FOUND_OR_FORBIDDEN',
+          'Clarification request not found or access denied',
+        );
+      }
+
+      const targetTaskId = taskId(preLookup.task_id);
+      const targetStepId = stepId(preLookup.step_id);
+
+      // Canonical lock order: task -> step -> clarification_request -> media_attachment.
+      const taskRow = (
+        await tx.client.query<{ readonly status: TaskStatus }>(
+          'SELECT status FROM opc.task WHERE company_id = $1 AND id = $2 FOR UPDATE',
+          [tx.companyId, targetTaskId],
+        )
+      ).rows[0];
+      const stepRow = (
+        await tx.client.query<{ readonly status: StepStatus; readonly in_active_plan: boolean }>(
+          'SELECT status, in_active_plan FROM opc.step WHERE company_id = $1 AND id = $2 FOR SHARE',
+          [tx.companyId, targetStepId],
+        )
+      ).rows[0];
+      const clarRow = (
+        await tx.client.query<{
+          readonly id: string;
+          readonly thread_id: string | null;
+          readonly task_id: string;
+          readonly step_id: string;
+          readonly run_id: string;
+          readonly correlation_key: string;
+          readonly status: 'OPEN' | 'ANSWERED' | 'CANCELLED' | 'EXPIRED';
+        }>(
+          `SELECT id, thread_id, task_id, step_id, run_id, correlation_key, status
+           FROM opc.clarification_request
+           WHERE company_id = $1 AND id = $2
+           FOR UPDATE`,
+          [tx.companyId, validClarificationId],
+        )
+      ).rows[0];
+
+      if (taskRow === undefined || stepRow === undefined || clarRow === undefined) {
+        throw new OpcError(
+          'NOT_FOUND_OR_FORBIDDEN',
+          'Clarification request or target task/step not found',
+        );
+      }
+      if (TERMINAL_TASK_STATUSES.has(taskRow.status) || taskRow.status === 'CANCELLING') {
+        throw new OpcError(
+          'INVALID_STATE_TRANSITION',
+          `Cannot answer clarification while task is in status ${taskRow.status}`,
+          { taskId: targetTaskId, status: taskRow.status },
+        );
+      }
+      if (!stepRow.in_active_plan || stepRow.status === 'CANCELLED' || stepRow.status === 'CANCELLING') {
+        throw new OpcError(
+          'INVALID_STATE_TRANSITION',
+          `Cannot answer clarification for inactive or cancelled step (status=${stepRow.status})`,
+          { stepId: targetStepId, status: stepRow.status, inActivePlan: stepRow.in_active_plan },
+        );
+      }
+      if (clarRow.status !== 'OPEN') {
+        throw new OpcError(
+          'INVALID_STATE_TRANSITION',
+          `Clarification request is in status ${clarRow.status} and cannot be answered`,
+          { clarificationId: validClarificationId, status: clarRow.status },
+        );
+      }
+
+      if (answerAttachmentIds.length > 0) {
+        const attRows = (
+          await tx.client.query<{
+            readonly id: string;
+            readonly task_id: string | null;
+            readonly thread_id: string | null;
+            readonly uploaded_by_principal_id: string;
+          }>(
+            `SELECT id, task_id, thread_id, uploaded_by_principal_id
+             FROM opc.media_attachment
+             WHERE company_id = $1 AND id = ANY($2::uuid[])
+             ORDER BY id ASC
+             FOR UPDATE`,
+            [tx.companyId, answerAttachmentIds],
+          )
+        ).rows;
+        if (attRows.length !== answerAttachmentIds.length) {
+          throw new OpcError(
+            'NOT_FOUND_OR_FORBIDDEN',
+            'Media attachment not found or access denied',
+          );
+        }
+        for (const att of attRows) {
+          const boundToSameTask = att.task_id === targetTaskId;
+          const unboundAndBelongsToContext =
+            att.task_id === null &&
+            ((clarRow.thread_id !== null && att.thread_id === clarRow.thread_id) ||
+              att.uploaded_by_principal_id === tx.actor.principalId);
+          if (!boundToSameTask && !unboundAndBelongsToContext) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              `Media attachment ${att.id} does not belong to this clarification task, thread, or actor`,
+              { attachmentId: att.id, taskId: targetTaskId },
+            );
+          }
+        }
+        await tx.client.query(
+          `UPDATE opc.media_attachment
+           SET task_id = COALESCE(task_id, $3)
+           WHERE company_id = $1 AND id = ANY($2::uuid[])`,
+          [tx.companyId, answerAttachmentIds, targetTaskId],
+        );
+      }
+
+      const updRes = await tx.client.query<{ readonly answered_at: Date | string }>(
+        `UPDATE opc.clarification_request
+         SET status = 'ANSWERED',
+             answer_text = $3,
+             answer_attachment_ids = $4::uuid[],
+             answered_by_principal_id = $5,
+             answered_at = clock_timestamp()
+         WHERE company_id = $1 AND id = $2 AND status = 'OPEN'
+         RETURNING answered_at`,
+        [
+          tx.companyId,
+          validClarificationId,
+          answerText,
+          answerAttachmentIds,
+          tx.actor.principalId,
+        ],
+      );
+      if (updRes.rows[0] === undefined) {
+        throw new OpcError('CONFLICT_CAS', 'Clarification request is no longer OPEN');
+      }
+      const answeredAt = parseTimestampColumn(
+        updRes.rows[0].answered_at,
+        'clarification_request.answered_at',
+      ).iso;
+
+      const targetRunId = runId(clarRow.run_id);
+      const validThreadId = clarRow.thread_id;
+
+      return {
+        result: {
+          clarificationId: validClarificationId,
+          taskId: targetTaskId,
+          stepId: targetStepId,
+          runId: targetRunId,
+          threadId: validThreadId,
+          correlationKey: clarRow.correlation_key,
+          status: 'ANSWERED',
+          answerText,
+          answerAttachmentIds,
+          answeredByPrincipalId: tx.actor.principalId,
+          answeredAt,
+        },
+        targetType: 'clarification_request',
+        targetId: validClarificationId,
+        auditSummary: `Answered clarification ${validClarificationId} for step ${targetStepId}`,
+        events: [
+          {
+            eventType: 'clarification.answered',
+            aggregateType: 'clarification_request',
+            aggregateId: validClarificationId,
+            correlationKey: clarRow.correlation_key,
+            payload: {
+              clarificationId: validClarificationId,
+              taskId: targetTaskId,
+              stepId: targetStepId,
+              runId: targetRunId,
+              threadId: validThreadId,
+              correlationKey: clarRow.correlation_key,
+              answerText,
+              answerAttachmentIds,
+              answeredByPrincipalId: tx.actor.principalId,
+              answeredAt,
+            },
+          },
+        ],
+      };
+    },
+  });
+}
+
+function normalizeUniqueStepKeyList(raw: unknown, field: string): readonly string[] {
+  if (raw === undefined) {
+    return [];
+  }
+  if (!Array.isArray(raw)) {
+    throw new OpcError('VALIDATION_ERROR', `${field} must be an array of stepKeys`, { field });
+  }
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < raw.length; i += 1) {
+    const key = assertNonEmptyText(raw[i] as string, `${field}[${i}]`);
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push(key);
+    }
+  }
+  return result;
+}
+
+/**
+ * Atomically replans an in-flight task DAG (`RouteOrgRequest`, human-only, F-001..F-005),
+ * preserving untouched completed steps, cancelling/superseding removed steps, revoking affected approvals,
+ * validating acyclicity & T0 bindings, bumping `task.plan_version`, and recording `opc.plan_version`.
+ */
+export async function replanTask(
+  bus: CommandBus,
+  input: ReplanTaskInput,
+): Promise<CommandExecutionResult<ReplanTaskResult>> {
+  const validTaskId = taskId(input.taskId);
+  const expectedVersion = assertPositiveSafeInt(input.expectedVersion, 'expectedVersion');
+  const expectedPlanVersion = assertPositiveSafeInt(
+    input.expectedPlanVersion,
+    'expectedPlanVersion',
+  );
+  const proposerPrincipalId =
+    input.proposerPrincipalId !== undefined && input.proposerPrincipalId !== null
+      ? principalId(input.proposerPrincipalId)
+      : null;
+  const newTitle = input.title !== undefined ? assertNonEmptyText(input.title, 'title') : undefined;
+  if (input.goal !== undefined && typeof input.goal !== 'string') {
+    throw new OpcError('VALIDATION_ERROR', 'goal must be a string');
+  }
+  const newGoal = input.goal;
+  if (input.acceptanceCriteria !== undefined && !Array.isArray(input.acceptanceCriteria)) {
+    throw new OpcError('VALIDATION_ERROR', 'acceptanceCriteria must be an array');
+  }
+  const newAcceptanceCriteriaJson =
+    input.acceptanceCriteria !== undefined ? canonicalizeJson(input.acceptanceCriteria) : undefined;
+  const changeSummary = assertNonEmptyText(input.changeSummary, 'changeSummary');
+
+  const reuseStepKeys = normalizeUniqueStepKeyList(input.reuseStepKeys, 'reuseStepKeys');
+  const cancelStepKeys = normalizeUniqueStepKeyList(input.cancelStepKeys, 'cancelStepKeys');
+  const supersedeStepKeys = normalizeUniqueStepKeyList(
+    input.supersedeStepKeys,
+    'supersedeStepKeys',
+  );
+  const invalidateApprovalsForStepKeys = normalizeUniqueStepKeyList(
+    input.invalidateApprovalsForStepKeys,
+    'invalidateApprovalsForStepKeys',
+  );
+  const invalidateAllPendingApprovals = input.invalidateAllPendingApprovals === true;
+
+  const rawUpdateSteps = input.updateSteps ?? [];
+  if (!Array.isArray(rawUpdateSteps)) {
+    throw new OpcError('VALIDATION_ERROR', 'updateSteps must be an array');
+  }
+  const seenUpdateKeys = new Set<string>();
+  interface NormalizedUpdateStep {
+    readonly stepKey: string;
+    readonly title?: string;
+    readonly executionTier?: ExecutionTier;
+    readonly capabilityRef?: string | null;
+    readonly input?: Record<string, unknown>;
+    readonly maxRetries?: number;
+    readonly assignedPrincipalId?: PrincipalId | null;
+    readonly envelopeId?: EnvelopeId | null;
+    readonly dependsOnStepKeys?: readonly string[];
+    readonly requiredCapabilities?: readonly string[];
+    readonly requiredRoleRef?: string | null;
+    readonly fallbackPolicy?: StepFallbackPolicy;
+    readonly acceptanceCriteria?: readonly string[];
+  }
+  const updateSteps: NormalizedUpdateStep[] = [];
+  for (let i = 0; i < rawUpdateSteps.length; i += 1) {
+    const raw = rawUpdateSteps[i]!;
+    const stepKey = assertNonEmptyText(raw.stepKey, `updateSteps[${i}].stepKey`);
+    if (seenUpdateKeys.has(stepKey)) {
+      throw new OpcError('VALIDATION_ERROR', `Duplicate updateSteps stepKey "${stepKey}"`, {
+        stepKey,
+      });
+    }
+    seenUpdateKeys.add(stepKey);
+
+    if (raw.executionTier !== undefined && !EXECUTION_TIERS.includes(raw.executionTier)) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `Invalid executionTier "${String(raw.executionTier)}"`,
+        { stepKey, executionTier: raw.executionTier },
+      );
+    }
+    if (raw.input !== undefined) {
+      serializeJsonObject(raw.input, `updateSteps[${i}].input`);
+      validateStepInputArguments(raw.input, `updateSteps[${i}].input`);
+    }
+    let normalizedDeps: readonly string[] | undefined;
+    if (raw.dependsOnStepKeys !== undefined) {
+      normalizedDeps = normalizeUniqueStepKeyList(
+        raw.dependsOnStepKeys,
+        `updateSteps[${i}].dependsOnStepKeys`,
+      );
+      if (normalizedDeps.includes(stepKey)) {
+        throw new OpcError('VALIDATION_ERROR', `Step "${stepKey}" cannot depend on itself`, {
+          stepKey,
+        });
+      }
+    }
+
+    updateSteps.push({
+      stepKey,
+      ...(raw.title !== undefined ? { title: raw.title.trim() } : {}),
+      ...(raw.executionTier !== undefined ? { executionTier: raw.executionTier } : {}),
+      ...(raw.capabilityRef !== undefined
+        ? {
+            capabilityRef:
+              raw.capabilityRef !== null
+                ? assertNonEmptyText(raw.capabilityRef, `updateSteps[${i}].capabilityRef`)
+                : null,
+          }
+        : {}),
+      ...(raw.input !== undefined ? { input: raw.input } : {}),
+      ...(raw.maxRetries !== undefined
+        ? { maxRetries: assertNonNegativePgInt32(raw.maxRetries, `updateSteps[${i}].maxRetries`) }
+        : {}),
+      ...(raw.assignedPrincipalId !== undefined
+        ? {
+            assignedPrincipalId:
+              raw.assignedPrincipalId !== null ? principalId(raw.assignedPrincipalId) : null,
+          }
+        : {}),
+      ...(raw.envelopeId !== undefined
+        ? { envelopeId: raw.envelopeId !== null ? envelopeId(raw.envelopeId) : null }
+        : {}),
+      ...(normalizedDeps !== undefined ? { dependsOnStepKeys: normalizedDeps } : {}),
+      ...(raw.requiredCapabilities !== undefined
+        ? {
+            requiredCapabilities: normalizeStringArrayField(
+              raw.requiredCapabilities,
+              `updateSteps[${i}].requiredCapabilities`,
+            ),
+          }
+        : {}),
+      ...(raw.requiredRoleRef !== undefined
+        ? {
+            requiredRoleRef:
+              raw.requiredRoleRef !== null
+                ? assertNonEmptyText(raw.requiredRoleRef, `updateSteps[${i}].requiredRoleRef`)
+                : null,
+          }
+        : {}),
+      ...(raw.fallbackPolicy !== undefined
+        ? {
+            fallbackPolicy: normalizeFallbackPolicy(
+              raw.fallbackPolicy,
+              `updateSteps[${i}].fallbackPolicy`,
+            ),
+          }
+        : {}),
+      ...(raw.acceptanceCriteria !== undefined
+        ? {
+            acceptanceCriteria: normalizeStringArrayField(
+              raw.acceptanceCriteria,
+              `updateSteps[${i}].acceptanceCriteria`,
+            ),
+          }
+        : {}),
+    });
+  }
+
+  const addSteps = normalizeStepDefs(input.addSteps ?? [], {
+    requireValidT0Binding: true,
+    allowEmpty: true,
+    fieldPrefix: 'addSteps',
+  });
+
+  // Check mutual exclusivity among stepKey groups upfront.
+  const roleByKey = new Map<string, string>();
+  const registerRole = (key: string, role: string): void => {
+    const prev = roleByKey.get(key);
+    if (prev !== undefined) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `Step "${key}" cannot appear in both ${prev} and ${role}`,
+        { stepKey: key, roles: [prev, role] },
+      );
+    }
+    roleByKey.set(key, role);
+  };
+  for (const k of reuseStepKeys) registerRole(k, 'reuseStepKeys');
+  for (const k of cancelStepKeys) registerRole(k, 'cancelStepKeys');
+  for (const k of supersedeStepKeys) registerRole(k, 'supersedeStepKeys');
+  for (const u of updateSteps) registerRole(u.stepKey, 'updateSteps');
+
+  return await bus.execute<ReplanTaskResult>({
+    command: 'RouteOrgRequest',
+    companyId: input.companyId,
+    actorPrincipalId: input.actorPrincipalId,
+    idempotencyKey: input.idempotencyKey,
+    payload: {
+      action: 'replan_task',
+      taskId: validTaskId,
+      expectedVersion,
+      expectedPlanVersion,
+      proposerPrincipalId,
+      title: newTitle ?? null,
+      goal: newGoal ?? null,
+      acceptanceCriteria: input.acceptanceCriteria ?? null,
+      changeSummary,
+      reuseStepKeys,
+      cancelStepKeys,
+      supersedeStepKeys,
+      updateSteps,
+      addSteps: addSteps.map((s) => ({
+        stepId: s.stepId,
+        stepKey: s.stepKey,
+        title: s.title,
+        executionTier: s.executionTier,
+        capabilityRef: s.capabilityRef,
+        input: s.input,
+        maxRetries: s.maxRetries,
+        assignedPrincipalId: s.assignedPrincipalId,
+        envelopeId: s.envelopeId,
+        dependsOnStepKeys: s.dependsOnStepKeys,
+        requiredCapabilities: s.requiredCapabilities,
+        requiredRoleRef: s.requiredRoleRef,
+        fallbackPolicy: s.fallbackPolicy,
+        acceptanceCriteria: s.acceptanceCriteria,
+      })),
+      invalidateApprovalsForStepKeys,
+      invalidateAllPendingApprovals,
+    },
+    resolveAuthContext: async (tx) => {
+      const row = (
+        await tx.client.query<{ readonly company_id: string }>(
+          'SELECT company_id FROM opc.task WHERE id = $1',
+          [validTaskId],
+        )
+      ).rows[0];
+      if (row === undefined) {
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Task not found or access denied');
+      }
+
+      const envelopeIdsToCheck: string[] = [];
+      const principalIdsToCheck: string[] = [];
+      if (proposerPrincipalId !== null) {
+        principalIdsToCheck.push(proposerPrincipalId);
+      }
+      for (const u of updateSteps) {
+        if (u.envelopeId !== undefined && u.envelopeId !== null) {
+          envelopeIdsToCheck.push(u.envelopeId);
+        }
+        if (u.assignedPrincipalId !== undefined && u.assignedPrincipalId !== null) {
+          principalIdsToCheck.push(u.assignedPrincipalId);
+        }
+      }
+      for (const s of addSteps) {
+        if (s.envelopeId !== null) {
+          envelopeIdsToCheck.push(s.envelopeId);
+        }
+        if (s.assignedPrincipalId !== null) {
+          principalIdsToCheck.push(s.assignedPrincipalId);
+        }
+      }
+
+      const nestedCompanyIds: CompanyId[] = [
+        ...(await resolveReferencedCompanyIds(
+          tx.client,
+          'opc.envelope',
+          envelopeIdsToCheck,
+          'Envelope',
+        )),
+        ...(await resolveReferencedCompanyIds(
+          tx.client,
+          'opc.principal',
+          principalIdsToCheck,
+          'Principal',
+        )),
+      ];
+
+      return {
+        resource: {
+          companyId: companyId(row.company_id),
+          ...(nestedCompanyIds.length > 0 ? { nestedCompanyIds } : {}),
+        },
+      };
+    },
+    handler: async (tx) => {
+      if (tx.actor.kind !== 'human') {
+        throw new OpcError('FORBIDDEN', 'Only human principals can replan tasks', {
+          principalId: tx.actor.principalId,
+          kind: tx.actor.kind,
+        });
+      }
+
+      const taskRow = (
+        await tx.client.query<{
+          readonly id: string;
+          readonly title: string;
+          readonly goal: string;
+          readonly acceptance_criteria: unknown[];
+          readonly status: TaskStatus;
+          readonly plan_version: number;
+          readonly version: string | number;
+        }>(
+          `SELECT id, title, goal, acceptance_criteria, status, plan_version, version
+           FROM opc.task
+           WHERE company_id = $1 AND id = $2
+           FOR UPDATE`,
+          [tx.companyId, validTaskId],
+        )
+      ).rows[0];
+      if (taskRow === undefined) {
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Task not found or access denied');
+      }
+
+      const currentVersion = parseSafeIntColumn(taskRow.version, 'task.version');
+      if (currentVersion !== expectedVersion || taskRow.plan_version !== expectedPlanVersion) {
+        throw new OpcError('CONFLICT_CAS', 'Task version or plan_version mismatch', {
+          expectedVersion,
+          actualVersion: currentVersion,
+          expectedPlanVersion,
+          actualPlanVersion: taskRow.plan_version,
+        });
+      }
+
+      if (TERMINAL_TASK_STATUSES.has(taskRow.status) || taskRow.status === 'CANCELLING') {
+        throw new OpcError(
+          'INVALID_STATE_TRANSITION',
+          `Cannot replan task in status ${taskRow.status}`,
+          { taskId: validTaskId, status: taskRow.status },
+        );
+      }
+
+      interface LockedStepRow {
+        readonly id: string;
+        readonly step_key: string;
+        readonly title: string;
+        readonly execution_tier: ExecutionTier;
+        readonly capability_ref: string | null;
+        readonly input_json: Record<string, unknown>;
+        readonly status: StepStatus;
+        readonly epoch: string | number;
+        readonly max_retries: number;
+        readonly retry_count: number;
+        readonly assigned_principal_id: string | null;
+        readonly envelope_id: string | null;
+        readonly version: string | number;
+        readonly plan_version: number;
+        readonly in_active_plan: boolean;
+        readonly required_capabilities_json: unknown;
+        readonly required_role_ref: string | null;
+        readonly fallback_policy: StepFallbackPolicy;
+        readonly acceptance_criteria_json: unknown;
+        readonly blocked_reason: string | null;
+      }
+
+      const existingStepRows = (
+        await tx.client.query<LockedStepRow>(
+          `SELECT
+             id, step_key, title, execution_tier, capability_ref, input_json,
+             status, epoch, max_retries, retry_count, assigned_principal_id, envelope_id, version,
+             plan_version, in_active_plan, required_capabilities_json, required_role_ref,
+             fallback_policy, acceptance_criteria_json, blocked_reason
+           FROM opc.step
+           WHERE company_id = $1 AND task_id = $2
+           ORDER BY created_at ASC, id ASC
+           FOR UPDATE`,
+          [tx.companyId, validTaskId],
+        )
+      ).rows;
+
+      const existingDepRows = (
+        await tx.client.query<{ readonly step_id: string; readonly depends_on_step_id: string }>(
+          `SELECT step_id, depends_on_step_id
+           FROM opc.step_dependency
+           WHERE company_id = $1 AND task_id = $2
+           FOR UPDATE`,
+          [tx.companyId, validTaskId],
+        )
+      ).rows;
+
+      const existingPlanRows = (
+        await tx.client.query<{
+          readonly id: string;
+          readonly version_num: number;
+          readonly status: string;
+        }>(
+          `SELECT id, version_num, status
+           FROM opc.plan_version
+           WHERE company_id = $1 AND task_id = $2
+           ORDER BY version_num ASC
+           FOR UPDATE`,
+          [tx.companyId, validTaskId],
+        )
+      ).rows;
+
+      const stepByKey = new Map<string, LockedStepRow>();
+      const stepById = new Map<string, LockedStepRow>();
+      for (const s of existingStepRows) {
+        stepByKey.set(s.step_key, s);
+        stepById.set(s.id, s);
+      }
+
+      const requireActiveExistingStep = (key: string, field: string): LockedStepRow => {
+        const s = stepByKey.get(key);
+        if (s === undefined) {
+          throw new OpcError('VALIDATION_ERROR', `${field} references unknown stepKey "${key}"`, {
+            stepKey: key,
+          });
+        }
+        if (!s.in_active_plan) {
+          throw new OpcError(
+            'INVALID_STATE_TRANSITION',
+            `${field} step "${key}" is already inactive/superseded`,
+            { stepKey: key, status: s.status },
+          );
+        }
+        return s;
+      };
+
+      for (const k of reuseStepKeys) {
+        requireActiveExistingStep(k, 'reuseStepKeys');
+      }
+
+      const stepsToCancel: LockedStepRow[] = [];
+      for (const k of cancelStepKeys) {
+        const s = requireActiveExistingStep(k, 'cancelStepKeys');
+        if (s.status === 'SUCCEEDED') {
+          throw new OpcError(
+            'INVALID_STATE_TRANSITION',
+            `Cannot cancel already SUCCEEDED step "${k}"; use supersedeStepKeys to replace it`,
+            { stepKey: k, status: s.status },
+          );
+        }
+        if (TERMINAL_STEP_STATUSES.has(s.status)) {
+          throw new OpcError(
+            'INVALID_STATE_TRANSITION',
+            `Cannot cancel terminal step "${k}" in status ${s.status}; use supersedeStepKeys instead`,
+            { stepKey: k, status: s.status },
+          );
+        }
+        stepsToCancel.push(s);
+      }
+
+      const stepsToSupersede: LockedStepRow[] = [];
+      for (const k of supersedeStepKeys) {
+        const s = requireActiveExistingStep(k, 'supersedeStepKeys');
+        if (!TERMINAL_STEP_STATUSES.has(s.status)) {
+          throw new OpcError(
+            'INVALID_STATE_TRANSITION',
+            `Only terminal steps (SUCCEEDED/FAILED/LOST) can be superseded; use cancelStepKeys for step "${k}" (status=${s.status})`,
+            { stepKey: k, status: s.status },
+          );
+        }
+        stepsToSupersede.push(s);
+      }
+
+      const stepsToUpdate: Array<{
+        readonly existing: LockedStepRow;
+        readonly update: NormalizedUpdateStep;
+        readonly effectiveTier: ExecutionTier;
+        readonly effectiveCapabilityRef: string | null;
+        readonly effectiveInput: Record<string, unknown>;
+      }> = [];
+      for (const u of updateSteps) {
+        const s = requireActiveExistingStep(u.stepKey, 'updateSteps');
+        if (s.status !== 'READY' && s.status !== 'RETRY_READY') {
+          throw new OpcError(
+            'INVALID_STATE_TRANSITION',
+            `Updated step "${u.stepKey}" must be READY or RETRY_READY (current=${s.status})`,
+            { stepKey: u.stepKey, status: s.status },
+          );
+        }
+        const effectiveTier = u.executionTier ?? s.execution_tier;
+        const effectiveCapabilityRef =
+          u.capabilityRef !== undefined ? u.capabilityRef : s.capability_ref;
+        const effectiveInput = u.input !== undefined ? u.input : s.input_json;
+        if (effectiveTier === 'T0') {
+          assertValidT0StepBinding(
+            u.stepKey,
+            effectiveCapabilityRef,
+            effectiveInput,
+            `updateSteps[${u.stepKey}]`,
+          );
+        }
+        stepsToUpdate.push({
+          existing: s,
+          update: u,
+          effectiveTier,
+          effectiveCapabilityRef,
+          effectiveInput,
+        });
+      }
+
+      for (const s of addSteps) {
+        if (stepByKey.has(s.stepKey)) {
+          throw new OpcError(
+            'CONFLICT_CAS',
+            `Added stepKey "${s.stepKey}" already exists on task`,
+            { stepKey: s.stepKey },
+          );
+        }
+      }
+      const explicitAddStepIds = addSteps
+        .map((s) => s.stepId)
+        .filter((id): id is StepId => id !== null);
+      if (explicitAddStepIds.length > 0) {
+        const dupAddIds = await tx.client.query<{ readonly id: string }>(
+          'SELECT id FROM opc.step WHERE id = ANY($1::uuid[])',
+          [explicitAddStepIds],
+        );
+        if (dupAddIds.rows.length > 0) {
+          throw new OpcError('CONFLICT_CAS', 'Requested added step ID already exists', {
+            stepId: dupAddIds.rows[0]!.id,
+          });
+        }
+      }
+
+      const approvalTargetStepIds: StepId[] = [];
+      for (const k of invalidateApprovalsForStepKeys) {
+        const s = stepByKey.get(k);
+        if (s === undefined) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            `invalidateApprovalsForStepKeys references unknown stepKey "${k}"`,
+            { stepKey: k },
+          );
+        }
+        approvalTargetStepIds.push(stepId(s.id));
+      }
+
+      // Compute and validate final active step DAG before mutating anything.
+      const existingDepKeysByStepKey = new Map<string, string[]>();
+      for (const d of existingDepRows) {
+        const child = stepById.get(d.step_id);
+        const parent = stepById.get(d.depends_on_step_id);
+        if (child !== undefined && parent !== undefined) {
+          const list = existingDepKeysByStepKey.get(child.step_key) ?? [];
+          list.push(parent.step_key);
+          existingDepKeysByStepKey.set(child.step_key, list);
+        }
+      }
+
+      const cancelledOrSupersededKeys = new Set<string>([...cancelStepKeys, ...supersedeStepKeys]);
+      const updateMap = new Map(stepsToUpdate.map((entry) => [entry.update.stepKey, entry]));
+      const finalActiveDepMap = new Map<string, readonly string[]>();
+
+      for (const s of existingStepRows) {
+        if (!s.in_active_plan || cancelledOrSupersededKeys.has(s.step_key)) {
+          continue;
+        }
+        const upd = updateMap.get(s.step_key);
+        const deps =
+          upd?.update.dependsOnStepKeys !== undefined
+            ? upd.update.dependsOnStepKeys
+            : (existingDepKeysByStepKey.get(s.step_key) ?? []);
+        finalActiveDepMap.set(s.step_key, deps);
+      }
+      for (const s of addSteps) {
+        finalActiveDepMap.set(s.stepKey, s.dependsOnStepKeys);
+      }
+
+      if (finalActiveDepMap.size === 0) {
+        throw new OpcError('VALIDATION_ERROR', 'Replanned task must retain at least one active step');
+      }
+      assertAcyclicStepGraph(finalActiveDepMap);
+
+      const newPlanVersion = taskRow.plan_version + 1;
+      const events: CommandOutboxEventInput[] = [];
+
+      // 1. Cancel removed non-terminal steps & deactivate leases/runs/waits/clarifications.
+      for (const s of stepsToCancel) {
+        await cancelStepAndRunsInTx(tx.client, {
+          companyId: tx.companyId,
+          stepId: stepId(s.id),
+          currentStepStatus: s.status,
+          markInactive: true,
+        });
+      }
+
+      // 2. Supersede terminal steps (keep historical status immutable, remove from active plan).
+      for (const s of stepsToSupersede) {
+        await tx.client.query(
+          `UPDATE opc.step
+           SET in_active_plan = false,
+               version = version + 1,
+               updated_at = clock_timestamp()
+           WHERE company_id = $1 AND id = $2`,
+          [tx.companyId, s.id],
+        );
+        await tx.client.query(
+          `UPDATE opc.wait_registration
+           SET state = 'CANCELLED',
+               version = version + 1,
+               resolved_at = clock_timestamp()
+           WHERE company_id = $1 AND step_id = $2 AND state = 'PENDING'`,
+          [tx.companyId, s.id],
+        );
+        await tx.client.query(
+          `UPDATE opc.clarification_request
+           SET status = 'CANCELLED'
+           WHERE company_id = $1 AND step_id = $2 AND status = 'OPEN'`,
+          [tx.companyId, s.id],
+        );
+      }
+
+      // 3. Update editable steps (READY / RETRY_READY).
+      const stepIdByKey = new Map<string, StepId>();
+      for (const s of existingStepRows) {
+        stepIdByKey.set(s.step_key, stepId(s.id));
+      }
+
+      for (const entry of stepsToUpdate) {
+        const s = entry.existing;
+        const u = entry.update;
+        const nextTitle = u.title !== undefined ? u.title : s.title;
+        const nextInputJson = serializeJsonObject(
+          entry.effectiveInput,
+          `updateSteps[${u.stepKey}].input`,
+        );
+        const nextMaxRetries = u.maxRetries !== undefined ? u.maxRetries : s.max_retries;
+        const nextAssignedPrincipalId =
+          u.assignedPrincipalId !== undefined ? u.assignedPrincipalId : s.assigned_principal_id;
+        const nextEnvelopeId = u.envelopeId !== undefined ? u.envelopeId : s.envelope_id;
+        const nextRequiredCaps =
+          u.requiredCapabilities !== undefined
+            ? u.requiredCapabilities
+            : parseJsonStringArray(s.required_capabilities_json);
+        const nextRequiredRoleRef =
+          u.requiredRoleRef !== undefined ? u.requiredRoleRef : s.required_role_ref;
+        const nextFallbackPolicy = u.fallbackPolicy !== undefined ? u.fallbackPolicy : s.fallback_policy;
+        const nextAcceptanceCriteria =
+          u.acceptanceCriteria !== undefined
+            ? u.acceptanceCriteria
+            : parseJsonStringArray(s.acceptance_criteria_json);
+
+        await tx.client.query(
+          `UPDATE opc.step
+           SET title = $3,
+               execution_tier = $4,
+               capability_ref = $5,
+               input_json = $6::jsonb,
+               max_retries = $7,
+               assigned_principal_id = $8,
+               envelope_id = $9,
+               required_capabilities_json = $10::jsonb,
+               required_role_ref = $11,
+               fallback_policy = $12,
+               acceptance_criteria_json = $13::jsonb,
+               plan_version = $14,
+               blocked_reason = NULL,
+               version = version + 1,
+               updated_at = clock_timestamp()
+           WHERE company_id = $1 AND id = $2`,
+          [
+            tx.companyId,
+            s.id,
+            nextTitle,
+            entry.effectiveTier,
+            entry.effectiveCapabilityRef,
+            nextInputJson,
+            nextMaxRetries,
+            nextAssignedPrincipalId,
+            nextEnvelopeId,
+            JSON.stringify(nextRequiredCaps),
+            nextRequiredRoleRef,
+            nextFallbackPolicy,
+            JSON.stringify(nextAcceptanceCriteria),
+            newPlanVersion,
+          ],
+        );
+      }
+
+      // 4. Insert newly added steps.
+      for (const s of addSteps) {
+        const assignedStepId = s.stepId ?? stepId(randomUUID());
+        stepIdByKey.set(s.stepKey, assignedStepId);
+        await tx.client.query(
+          `INSERT INTO opc.step (
+             company_id, id, task_id, step_key, title, execution_tier, capability_ref,
+             input_json, status, epoch, max_retries, retry_count, assigned_principal_id, envelope_id,
+             plan_version, in_active_plan, required_capabilities_json, required_role_ref,
+             fallback_policy, acceptance_criteria_json, version
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, 'READY', 0, $9, 0, $10, $11, $12, true, $13::jsonb, $14, $15, $16::jsonb, 1)`,
+          [
+            tx.companyId,
+            assignedStepId,
+            validTaskId,
+            s.stepKey,
+            s.title,
+            s.executionTier,
+            s.capabilityRef,
+            s.inputJson,
+            s.maxRetries,
+            s.assignedPrincipalId,
+            s.envelopeId,
+            newPlanVersion,
+            JSON.stringify(s.requiredCapabilities),
+            s.requiredRoleRef,
+            s.fallbackPolicy,
+            JSON.stringify(s.acceptanceCriteria),
+          ],
+        );
+      }
+
+      // Replace dependency edges for updated steps, and insert dependency edges for added steps.
+      for (const entry of stepsToUpdate) {
+        if (entry.update.dependsOnStepKeys !== undefined) {
+          await tx.client.query(
+            `DELETE FROM opc.step_dependency
+             WHERE company_id = $1 AND task_id = $2 AND step_id = $3`,
+            [tx.companyId, validTaskId, entry.existing.id],
+          );
+          for (const depKey of entry.update.dependsOnStepKeys) {
+            const upstreamId = stepIdByKey.get(depKey)!;
+            await tx.client.query(
+              `INSERT INTO opc.step_dependency (
+                 company_id, id, task_id, step_id, depends_on_step_id
+               ) VALUES ($1, $2, $3, $4, $5)`,
+              [tx.companyId, randomUUID(), validTaskId, entry.existing.id, upstreamId],
+            );
+          }
+        }
+      }
+
+      for (const s of addSteps) {
+        const dependentId = stepIdByKey.get(s.stepKey)!;
+        for (const depKey of s.dependsOnStepKeys) {
+          const upstreamId = stepIdByKey.get(depKey)!;
+          await tx.client.query(
+            `INSERT INTO opc.step_dependency (
+               company_id, id, task_id, step_id, depends_on_step_id
+             ) VALUES ($1, $2, $3, $4, $5)`,
+            [tx.companyId, randomUUID(), validTaskId, dependentId, upstreamId],
+          );
+        }
+      }
+
+      // 5. Revoke pending/active approvals & cancel unsent attempts on affected steps.
+      const revocationStepIds = invalidateAllPendingApprovals
+        ? existingStepRows.map((s) => stepId(s.id))
+        : [
+            ...stepsToCancel.map((s) => stepId(s.id)),
+            ...stepsToSupersede.map((s) => stepId(s.id)),
+            ...stepsToUpdate.map((e) => stepId(e.existing.id)),
+            ...approvalTargetStepIds,
+          ];
+      const revocation = await revokeStepApprovalsInTx(tx, {
+        stepIds: revocationStepIds,
+        revokerPrincipalId: tx.actor.principalId,
+        reason: `Task replanned to plan_version ${newPlanVersion}: ${changeSummary}`,
+      });
+      events.push(...revocation.events);
+
+      // 6. Re-read task steps & dependencies, compute task status transition, update task + plan_version.
+      const finalStepRows = (
+        await tx.client.query<LockedStepRow>(
+          `SELECT
+             id, step_key, title, execution_tier, capability_ref, input_json,
+             status, epoch, max_retries, retry_count, assigned_principal_id, envelope_id, version,
+             plan_version, in_active_plan, required_capabilities_json, required_role_ref,
+             fallback_policy, acceptance_criteria_json, blocked_reason
+           FROM opc.step
+           WHERE company_id = $1 AND task_id = $2
+           ORDER BY created_at ASC, id ASC`,
+          [tx.companyId, validTaskId],
+        )
+      ).rows;
+
+      const finalDepRows = (
+        await tx.client.query<{ readonly step_id: string; readonly depends_on_step_id: string }>(
+          `SELECT step_id, depends_on_step_id
+           FROM opc.step_dependency
+           WHERE company_id = $1 AND task_id = $2`,
+          [tx.companyId, validTaskId],
+        )
+      ).rows;
+      const depsByStep = new Map<string, StepId[]>();
+      for (const d of finalDepRows) {
+        const list = depsByStep.get(d.step_id) ?? [];
+        list.push(stepId(d.depends_on_step_id));
+        depsByStep.set(d.step_id, list);
+      }
+
+      const activeSteps = finalStepRows.filter((s) => s.in_active_plan);
+      const hasActiveRunnableSteps = activeSteps.some(
+        (s) => s.status !== 'SUCCEEDED' && s.status !== 'VERIFYING',
+      );
+      const allActiveReadyForVerify =
+        activeSteps.length > 0 &&
+        activeSteps.every((s) => s.status === 'SUCCEEDED' || s.status === 'VERIFYING');
+
+      let nextTaskStatus: TaskStatus = taskRow.status;
+      if (
+        (taskRow.status === 'VERIFYING' ||
+          taskRow.status === 'BLOCKED' ||
+          taskRow.status === 'STALE') &&
+        hasActiveRunnableSteps
+      ) {
+        assertTaskTransition(taskRow.status, 'ACTIVE');
+        nextTaskStatus = 'ACTIVE';
+      } else if (
+        taskRow.status === 'WAITING_APPROVAL' &&
+        (hasActiveRunnableSteps || allActiveReadyForVerify)
+      ) {
+        const remainingPendingAppRes = await tx.client.query<{ readonly id: string }>(
+          `SELECT a.id
+           FROM opc.approval a
+           JOIN opc.action_intent ai
+             ON ai.company_id = a.company_id
+            AND ai.id = a.action_intent_id
+           JOIN opc.step s
+             ON s.company_id = ai.company_id
+            AND s.id = ai.step_id
+           WHERE a.company_id = $1
+             AND ai.task_id = $2
+             AND s.in_active_plan = true
+             AND a.status = 'PENDING'
+           LIMIT 1`,
+          [tx.companyId, validTaskId],
+        );
+        if (remainingPendingAppRes.rows.length === 0) {
+          assertTaskTransition('WAITING_APPROVAL', 'ACTIVE');
+          if (allActiveReadyForVerify) {
+            assertTaskTransition('ACTIVE', 'VERIFYING');
+            nextTaskStatus = 'VERIFYING';
+          } else {
+            nextTaskStatus = 'ACTIVE';
+          }
+        }
+      } else if (
+        (taskRow.status === 'BLOCKED' || taskRow.status === 'STALE') &&
+        allActiveReadyForVerify
+      ) {
+        assertTaskTransition(taskRow.status, 'ACTIVE');
+        assertTaskTransition('ACTIVE', 'VERIFYING');
+        nextTaskStatus = 'VERIFYING';
+      } else if (taskRow.status === 'ACTIVE' && allActiveReadyForVerify) {
+        assertTaskTransition('ACTIVE', 'VERIFYING');
+        nextTaskStatus = 'VERIFYING';
+      }
+
+      const taskUpdateRes = await tx.client.query<{ readonly version: string | number }>(
+        `UPDATE opc.task
+         SET plan_version = $3,
+             status = $4,
+             title = COALESCE($5, title),
+             goal = COALESCE($6, goal),
+             acceptance_criteria = COALESCE($7::jsonb, acceptance_criteria),
+             blocked_reason = NULL,
+             version = version + 1,
+             updated_at = clock_timestamp()
+         WHERE company_id = $1 AND id = $2 AND version = $8 AND plan_version = $9
+         RETURNING version`,
+        [
+          tx.companyId,
+          validTaskId,
+          newPlanVersion,
+          nextTaskStatus,
+          newTitle ?? null,
+          newGoal ?? null,
+          newAcceptanceCriteriaJson ?? null,
+          expectedVersion,
+          expectedPlanVersion,
+        ],
+      );
+      if (taskUpdateRes.rows[0] === undefined) {
+        throw new OpcError('CONFLICT_CAS', 'Task CAS update conflicted during replan');
+      }
+      const nextVersion = parseSafeIntColumn(taskUpdateRes.rows[0].version, 'task.version');
+
+      if (nextTaskStatus !== taskRow.status) {
+        events.push({
+          eventType: 'task.transitioned',
+          aggregateType: 'task',
+          aggregateId: validTaskId,
+          correlationKey: validTaskId,
+          payload: {
+            taskId: validTaskId,
+            fromStatus: taskRow.status,
+            toStatus: nextTaskStatus,
+            version: nextVersion,
+            reason: 'task_replanned',
+            completedAt: null,
+          },
+        });
+      }
+
+      const maxPlanVersionNum = existingPlanRows.reduce(
+        (max, r) => Math.max(max, r.version_num),
+        0,
+      );
+      const planVersionRecordNum = Math.max(newPlanVersion, maxPlanVersionNum + 1);
+      const planVersionRecordId = randomUUID();
+      const activePlanStepsSnapshot = activeSteps.map((s) => ({
+        stepId: s.id,
+        stepKey: s.step_key,
+        executionTier: s.execution_tier,
+        capabilityRef: s.capability_ref,
+        planVersion: s.plan_version,
+        status: s.status,
+      }));
+
+      const canActivateWithSoD =
+        proposerPrincipalId !== null && proposerPrincipalId !== tx.actor.principalId;
+      if (canActivateWithSoD) {
+        await tx.client.query(
+          `UPDATE opc.plan_version
+           SET status = 'SUPERSEDED',
+               version = version + 1,
+               updated_at = clock_timestamp()
+           WHERE company_id = $1 AND task_id = $2 AND status = 'ACTIVE'`,
+          [tx.companyId, validTaskId],
+        );
+        await tx.client.query(
+          `INSERT INTO opc.plan_version (
+             company_id, id, task_id, version_num, steps_json, status,
+             proposer_principal_id, validator_principal_id, validation_notes
+           ) VALUES ($1, $2, $3, $4, $5::jsonb, 'ACTIVE', $6, $7, $8)`,
+          [
+            tx.companyId,
+            planVersionRecordId,
+            validTaskId,
+            planVersionRecordNum,
+            JSON.stringify(activePlanStepsSnapshot),
+            proposerPrincipalId,
+            tx.actor.principalId,
+            changeSummary,
+          ],
+        );
+      } else {
+        await tx.client.query(
+          `INSERT INTO opc.plan_version (
+             company_id, id, task_id, version_num, steps_json, status,
+             proposer_principal_id, validator_principal_id, validation_notes
+           ) VALUES ($1, $2, $3, $4, $5::jsonb, 'DRAFT', $6, NULL, $7)`,
+          [
+            tx.companyId,
+            planVersionRecordId,
+            validTaskId,
+            planVersionRecordNum,
+            JSON.stringify(activePlanStepsSnapshot),
+            tx.actor.principalId,
+            changeSummary,
+          ],
+        );
+      }
+
+      const updatedKeySet = new Set(stepsToUpdate.map((e) => e.update.stepKey));
+      const addedKeySet = new Set(addSteps.map((s) => s.stepKey));
+      const reusedStepKeys = activeSteps
+        .filter((s) => !updatedKeySet.has(s.step_key) && !addedKeySet.has(s.step_key))
+        .map((s) => s.step_key);
+      const cancelledStepKeys = stepsToCancel.map((s) => s.step_key);
+      const supersededStepKeys = stepsToSupersede.map((s) => s.step_key);
+      const updatedStepKeys = stepsToUpdate.map((e) => e.update.stepKey);
+      const addedStepKeys = addSteps.map((s) => s.stepKey);
+
+      events.push({
+        eventType: 'task.replanned',
+        aggregateType: 'task',
+        aggregateId: validTaskId,
+        correlationKey: validTaskId,
+        payload: {
+          taskId: validTaskId,
+          previousPlanVersion: taskRow.plan_version,
+          planVersion: newPlanVersion,
+          planVersionRecordId,
+          version: nextVersion,
+          status: nextTaskStatus,
+          changeSummary,
+          reusedStepKeys,
+          cancelledStepKeys,
+          supersededStepKeys,
+          updatedStepKeys,
+          addedStepKeys,
+          invalidatedApprovalIds: revocation.invalidatedApprovalIds,
+          cancelledActionIntentIds: revocation.cancelledActionIntentIds,
+          unresolvedExternalAttempts: revocation.unresolvedExternalAttempts,
+        },
+      });
+
+      const stepViews: TaskStepView[] = finalStepRows.map((s) => ({
+        stepId: stepId(s.id),
+        stepKey: s.step_key,
+        title: s.title,
+        executionTier: s.execution_tier,
+        capabilityRef: s.capability_ref,
+        input: s.input_json,
+        status: s.status,
+        epoch: parseSafeIntColumn(s.epoch, 'step.epoch'),
+        maxRetries: s.max_retries,
+        retryCount: s.retry_count,
+        assignedPrincipalId:
+          s.assigned_principal_id !== null ? principalId(s.assigned_principal_id) : null,
+        envelopeId: s.envelope_id !== null ? envelopeId(s.envelope_id) : null,
+        version: parseSafeIntColumn(s.version, 'step.version'),
+        dependsOnStepIds: depsByStep.get(s.id) ?? [],
+        planVersion: s.plan_version,
+        inActivePlan: s.in_active_plan === true,
+        requiredCapabilities: parseJsonStringArray(s.required_capabilities_json),
+        requiredRoleRef: s.required_role_ref ?? null,
+        fallbackPolicy: s.fallback_policy ?? 'BLOCK',
+        acceptanceCriteria: parseJsonStringArray(s.acceptance_criteria_json),
+        blockedReason: s.blocked_reason ?? null,
+      }));
+
+      return {
+        result: {
+          taskId: validTaskId,
+          companyId: tx.companyId,
+          status: nextTaskStatus,
+          version: nextVersion,
+          previousPlanVersion: taskRow.plan_version,
+          planVersion: newPlanVersion,
+          planVersionRecordId,
+          changeSummary,
+          reusedStepKeys,
+          cancelledStepKeys,
+          supersededStepKeys,
+          updatedStepKeys,
+          addedStepKeys,
+          invalidatedApprovalIds: revocation.invalidatedApprovalIds,
+          cancelledActionIntentIds: revocation.cancelledActionIntentIds,
+          unresolvedExternalAttempts: revocation.unresolvedExternalAttempts,
+          steps: stepViews,
+        },
+        targetType: 'task',
+        targetId: validTaskId,
+        auditSummary: `Replanned task ${validTaskId} (plan_version ${taskRow.plan_version} -> ${newPlanVersion})`,
+        events,
+      };
+    },
+  });
+}
+
+/**
+ * Pauses a non-terminal task (`TransitionTask`, human-only, F-010) so `claimStep` refuses new step claims.
+ */
+export async function pauseTask(
+  bus: CommandBus,
+  input: PauseTaskInput,
+): Promise<CommandExecutionResult<PauseTaskResult>> {
+  const validTaskId = taskId(input.taskId);
+  const expectedVersion = assertPositiveSafeInt(input.expectedVersion, 'expectedVersion');
+  const reason = assertNonEmptyText(input.reason, 'reason');
+
+  return await bus.execute<PauseTaskResult>({
+    command: 'TransitionTask',
+    companyId: input.companyId,
+    actorPrincipalId: input.actorPrincipalId,
+    idempotencyKey: input.idempotencyKey,
+    payload: {
+      action: 'pause_task',
+      taskId: validTaskId,
+      expectedVersion,
+      reason,
+    },
+    resolveAuthContext: async (tx) => {
+      const row = (
+        await tx.client.query<{ readonly company_id: string }>(
+          'SELECT company_id FROM opc.task WHERE id = $1',
+          [validTaskId],
+        )
+      ).rows[0];
+      if (row === undefined) {
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Task not found or access denied');
+      }
+      return { resource: { companyId: companyId(row.company_id) } };
+    },
+    handler: async (tx) => {
+      if (tx.actor.kind !== 'human') {
+        throw new OpcError('FORBIDDEN', 'Only human principals can pause tasks', {
+          principalId: tx.actor.principalId,
+          kind: tx.actor.kind,
+        });
+      }
+
+      const taskRow = (
+        await tx.client.query<{
+          readonly status: TaskStatus;
+          readonly paused: boolean;
+          readonly version: string | number;
+        }>(
+          `SELECT status, paused, version
+           FROM opc.task
+           WHERE company_id = $1 AND id = $2
+           FOR UPDATE`,
+          [tx.companyId, validTaskId],
+        )
+      ).rows[0];
+      if (taskRow === undefined) {
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Task not found or access denied');
+      }
+      const currentVersion = parseSafeIntColumn(taskRow.version, 'task.version');
+      if (currentVersion !== expectedVersion) {
+        throw new OpcError('CONFLICT_CAS', 'Task version mismatch', {
+          expectedVersion,
+          actualVersion: currentVersion,
+        });
+      }
+      if (TERMINAL_TASK_STATUSES.has(taskRow.status) || taskRow.status === 'CANCELLING') {
+        throw new OpcError(
+          'INVALID_STATE_TRANSITION',
+          `Cannot pause task in status ${taskRow.status}`,
+          { taskId: validTaskId, status: taskRow.status },
+        );
+      }
+      if (taskRow.paused) {
+        throw new OpcError('INVALID_STATE_TRANSITION', 'Task is already paused', {
+          taskId: validTaskId,
+        });
+      }
+
+      const updRes = await tx.client.query<{
+        readonly version: string | number;
+        readonly paused_at: Date | string;
+      }>(
+        `UPDATE opc.task
+         SET paused = true,
+             paused_reason = $3,
+             paused_at = clock_timestamp(),
+             version = version + 1,
+             updated_at = clock_timestamp()
+         WHERE company_id = $1 AND id = $2 AND version = $4
+         RETURNING version, paused_at`,
+        [tx.companyId, validTaskId, reason, expectedVersion],
+      );
+      if (updRes.rows[0] === undefined) {
+        throw new OpcError('CONFLICT_CAS', 'Task pause CAS conflicted');
+      }
+      const nextVersion = parseSafeIntColumn(updRes.rows[0].version, 'task.version');
+      const pausedAt = parseTimestampColumn(updRes.rows[0].paused_at, 'task.paused_at').iso;
+
+      return {
+        result: {
+          taskId: validTaskId,
+          companyId: tx.companyId,
+          status: taskRow.status,
+          paused: true,
+          pausedReason: reason,
+          pausedAt,
+          version: nextVersion,
+        },
+        targetType: 'task',
+        targetId: validTaskId,
+        auditSummary: `Paused task ${validTaskId}: ${reason}`,
+        events: [
+          {
+            eventType: 'task.paused',
+            aggregateType: 'task',
+            aggregateId: validTaskId,
+            correlationKey: validTaskId,
+            payload: {
+              taskId: validTaskId,
+              status: taskRow.status,
+              paused: true,
+              pausedReason: reason,
+              pausedAt,
+              version: nextVersion,
+            },
+          },
+        ],
+      };
+    },
+  });
+}
+
+/**
+ * Resumes a paused task (`TransitionTask`, human-only, F-010).
+ */
+export async function resumeTask(
+  bus: CommandBus,
+  input: ResumeTaskInput,
+): Promise<CommandExecutionResult<ResumeTaskResult>> {
+  const validTaskId = taskId(input.taskId);
+  const expectedVersion = assertPositiveSafeInt(input.expectedVersion, 'expectedVersion');
+  const reason =
+    input.reason !== undefined ? assertNonEmptyText(input.reason, 'reason') : null;
+
+  return await bus.execute<ResumeTaskResult>({
+    command: 'TransitionTask',
+    companyId: input.companyId,
+    actorPrincipalId: input.actorPrincipalId,
+    idempotencyKey: input.idempotencyKey,
+    payload: {
+      action: 'resume_task',
+      taskId: validTaskId,
+      expectedVersion,
+      reason,
+    },
+    resolveAuthContext: async (tx) => {
+      const row = (
+        await tx.client.query<{ readonly company_id: string }>(
+          'SELECT company_id FROM opc.task WHERE id = $1',
+          [validTaskId],
+        )
+      ).rows[0];
+      if (row === undefined) {
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Task not found or access denied');
+      }
+      return { resource: { companyId: companyId(row.company_id) } };
+    },
+    handler: async (tx) => {
+      if (tx.actor.kind !== 'human') {
+        throw new OpcError('FORBIDDEN', 'Only human principals can resume tasks', {
+          principalId: tx.actor.principalId,
+          kind: tx.actor.kind,
+        });
+      }
+
+      const taskRow = (
+        await tx.client.query<{
+          readonly status: TaskStatus;
+          readonly paused: boolean;
+          readonly version: string | number;
+        }>(
+          `SELECT status, paused, version
+           FROM opc.task
+           WHERE company_id = $1 AND id = $2
+           FOR UPDATE`,
+          [tx.companyId, validTaskId],
+        )
+      ).rows[0];
+      if (taskRow === undefined) {
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Task not found or access denied');
+      }
+      const currentVersion = parseSafeIntColumn(taskRow.version, 'task.version');
+      if (currentVersion !== expectedVersion) {
+        throw new OpcError('CONFLICT_CAS', 'Task version mismatch', {
+          expectedVersion,
+          actualVersion: currentVersion,
+        });
+      }
+      if (TERMINAL_TASK_STATUSES.has(taskRow.status) || taskRow.status === 'CANCELLING') {
+        throw new OpcError(
+          'INVALID_STATE_TRANSITION',
+          `Cannot resume task in status ${taskRow.status}`,
+          { taskId: validTaskId, status: taskRow.status },
+        );
+      }
+      if (!taskRow.paused) {
+        throw new OpcError('INVALID_STATE_TRANSITION', 'Task is not paused', {
+          taskId: validTaskId,
+        });
+      }
+
+      const updRes = await tx.client.query<{ readonly version: string | number }>(
+        `UPDATE opc.task
+         SET paused = false,
+             paused_reason = NULL,
+             paused_at = NULL,
+             version = version + 1,
+             updated_at = clock_timestamp()
+         WHERE company_id = $1 AND id = $2 AND version = $3
+         RETURNING version`,
+        [tx.companyId, validTaskId, expectedVersion],
+      );
+      if (updRes.rows[0] === undefined) {
+        throw new OpcError('CONFLICT_CAS', 'Task resume CAS conflicted');
+      }
+      const nextVersion = parseSafeIntColumn(updRes.rows[0].version, 'task.version');
+
+      return {
+        result: {
+          taskId: validTaskId,
+          companyId: tx.companyId,
+          status: taskRow.status,
+          paused: false,
+          pausedReason: null,
+          pausedAt: null,
+          version: nextVersion,
+        },
+        targetType: 'task',
+        targetId: validTaskId,
+        auditSummary: `Resumed task ${validTaskId}`,
+        events: [
+          {
+            eventType: 'task.resumed',
+            aggregateType: 'task',
+            aggregateId: validTaskId,
+            correlationKey: validTaskId,
+            payload: {
+              taskId: validTaskId,
+              status: taskRow.status,
+              paused: false,
+              reason,
+              version: nextVersion,
+            },
+          },
+        ],
+      };
+    },
+  });
+}
+
+/**
+ * Safely cancels a non-terminal task (`TransitionTask`, human-only, F-004, F-010):
+ * cancels all non-terminal steps/leases/runs/waits/clarifications, revokes pending/active approvals,
+ * marks provably unsent `AUTHORIZED` dispatch attempts `NOT_SENT`, and preserves `SUCCEEDED` steps
+ * plus `HANDOFF_MARKED`/`UNKNOWN`/`EFFECT_CONFIRMED` external dispatch attempts intact.
+ */
+export async function cancelTaskSafe(
+  bus: CommandBus,
+  input: CancelTaskSafeInput,
+): Promise<CommandExecutionResult<CancelTaskSafeResult>> {
+  const validTaskId = taskId(input.taskId);
+  const expectedVersion = assertPositiveSafeInt(input.expectedVersion, 'expectedVersion');
+  const reason = assertNonEmptyText(input.reason, 'reason');
+
+  return await bus.execute<CancelTaskSafeResult>({
+    command: 'TransitionTask',
+    companyId: input.companyId,
+    actorPrincipalId: input.actorPrincipalId,
+    idempotencyKey: input.idempotencyKey,
+    payload: {
+      action: 'cancel_task_safe',
+      taskId: validTaskId,
+      expectedVersion,
+      reason,
+    },
+    resolveAuthContext: async (tx) => {
+      const row = (
+        await tx.client.query<{ readonly company_id: string }>(
+          'SELECT company_id FROM opc.task WHERE id = $1',
+          [validTaskId],
+        )
+      ).rows[0];
+      if (row === undefined) {
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Task not found or access denied');
+      }
+      return { resource: { companyId: companyId(row.company_id) } };
+    },
+    handler: async (tx) => {
+      if (tx.actor.kind !== 'human') {
+        throw new OpcError('FORBIDDEN', 'Only human principals can cancel tasks', {
+          principalId: tx.actor.principalId,
+          kind: tx.actor.kind,
+        });
+      }
+
+      const taskRow = (
+        await tx.client.query<{
+          readonly status: TaskStatus;
+          readonly version: string | number;
+        }>(
+          `SELECT status, version
+           FROM opc.task
+           WHERE company_id = $1 AND id = $2
+           FOR UPDATE`,
+          [tx.companyId, validTaskId],
+        )
+      ).rows[0];
+      if (taskRow === undefined) {
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Task not found or access denied');
+      }
+      const currentVersion = parseSafeIntColumn(taskRow.version, 'task.version');
+      if (currentVersion !== expectedVersion) {
+        throw new OpcError('CONFLICT_CAS', 'Task version mismatch', {
+          expectedVersion,
+          actualVersion: currentVersion,
+        });
+      }
+      if (TERMINAL_TASK_STATUSES.has(taskRow.status)) {
+        throw new OpcError(
+          'INVALID_STATE_TRANSITION',
+          `Cannot cancel task already in terminal status ${taskRow.status}`,
+          { taskId: validTaskId, status: taskRow.status },
+        );
+      }
+
+      if (taskRow.status === 'ACTIVE' || taskRow.status === 'VERIFYING') {
+        assertTaskTransition(taskRow.status, 'CANCELLING');
+        assertTaskTransition('CANCELLING', 'CANCELLED');
+      } else {
+        assertTaskTransition(taskRow.status, 'CANCELLED');
+      }
+
+      const stepRows = (
+        await tx.client.query<{
+          readonly id: string;
+          readonly step_key: string;
+          readonly status: StepStatus;
+        }>(
+          `SELECT id, step_key, status
+           FROM opc.step
+           WHERE company_id = $1 AND task_id = $2
+           ORDER BY created_at ASC, id ASC
+           FOR UPDATE`,
+          [tx.companyId, validTaskId],
+        )
+      ).rows;
+
+      const cancelledStepKeys: string[] = [];
+      const alreadyCompletedStepKeys: string[] = [];
+      for (const s of stepRows) {
+        if (s.status === 'SUCCEEDED') {
+          alreadyCompletedStepKeys.push(s.step_key);
+          continue;
+        }
+        if (TERMINAL_STEP_STATUSES.has(s.status)) {
+          continue;
+        }
+        await cancelStepAndRunsInTx(tx.client, {
+          companyId: tx.companyId,
+          stepId: stepId(s.id),
+          currentStepStatus: s.status,
+          markInactive: false,
+        });
+        cancelledStepKeys.push(s.step_key);
+      }
+
+      // Defensive sweep across all task waits/clarifications.
+      await tx.client.query(
+        `UPDATE opc.wait_registration
+         SET state = 'CANCELLED',
+             version = version + 1,
+             resolved_at = clock_timestamp()
+         WHERE company_id = $1 AND task_id = $2 AND state = 'PENDING'`,
+        [tx.companyId, validTaskId],
+      );
+      await tx.client.query(
+        `UPDATE opc.clarification_request
+         SET status = 'CANCELLED'
+         WHERE company_id = $1 AND task_id = $2 AND status = 'OPEN'`,
+        [tx.companyId, validTaskId],
+      );
+
+      const revocation = await revokeStepApprovalsInTx(tx, {
+        stepIds: stepRows.map((s) => stepId(s.id)),
+        revokerPrincipalId: tx.actor.principalId,
+        reason: `Task cancelled safely: ${reason}`,
+      });
+
+      const taskUpdateRes = await tx.client.query<{ readonly version: string | number }>(
+        `UPDATE opc.task
+         SET status = 'CANCELLED',
+             paused = false,
+             paused_reason = NULL,
+             paused_at = NULL,
+             version = version + 1,
+             updated_at = clock_timestamp()
+         WHERE company_id = $1 AND id = $2 AND version = $3
+         RETURNING version`,
+        [tx.companyId, validTaskId, expectedVersion],
+      );
+      if (taskUpdateRes.rows[0] === undefined) {
+        throw new OpcError('CONFLICT_CAS', 'Task cancel CAS conflicted');
+      }
+      const nextVersion = parseSafeIntColumn(taskUpdateRes.rows[0].version, 'task.version');
+
+      const events: CommandOutboxEventInput[] = [
+        ...revocation.events,
+        {
+          eventType: 'task.transitioned',
+          aggregateType: 'task',
+          aggregateId: validTaskId,
+          correlationKey: validTaskId,
+          payload: {
+            taskId: validTaskId,
+            fromStatus: taskRow.status,
+            toStatus: 'CANCELLED',
+            version: nextVersion,
+            reason,
+            completedAt: null,
+          },
+        },
+        {
+          eventType: 'task.cancelled_safe',
+          aggregateType: 'task',
+          aggregateId: validTaskId,
+          correlationKey: validTaskId,
+          payload: {
+            taskId: validTaskId,
+            fromStatus: taskRow.status,
+            status: 'CANCELLED',
+            version: nextVersion,
+            reason,
+            cancelledStepKeys,
+            alreadyCompletedStepKeys,
+            invalidatedApprovalIds: revocation.invalidatedApprovalIds,
+            cancelledActionIntentIds: revocation.cancelledActionIntentIds,
+            confirmedExternalActions: revocation.confirmedExternalAttempts,
+            unresolvedExternalActions: revocation.unresolvedExternalAttempts,
+          },
+        },
+      ];
+
+      return {
+        result: {
+          taskId: validTaskId,
+          companyId: tx.companyId,
+          fromStatus: taskRow.status,
+          status: 'CANCELLED',
+          version: nextVersion,
+          cancelledStepKeys,
+          alreadyCompletedStepKeys,
+          invalidatedApprovalIds: revocation.invalidatedApprovalIds,
+          cancelledActionIntentIds: revocation.cancelledActionIntentIds,
+          confirmedExternalActions: revocation.confirmedExternalAttempts,
+          unresolvedExternalActions: revocation.unresolvedExternalAttempts,
+        },
+        targetType: 'task',
+        targetId: validTaskId,
+        auditSummary: `Safely cancelled task ${validTaskId} (${cancelledStepKeys.length} cancelled, ${alreadyCompletedStepKeys.length} preserved)`,
+        events,
       };
     },
   });

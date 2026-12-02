@@ -219,6 +219,9 @@ export function createOpcServer(deps: CreateOpcServerDeps): FastifyInstance {
       pool: deps.pool,
       bus,
       ...(deps.artifactStore !== undefined ? { artifactStore: deps.artifactStore } : {}),
+      ...(deps.embeddingProvider !== undefined
+        ? { embeddingProvider: deps.embeddingProvider }
+        : {}),
       ...(deps.modelGateway !== undefined ? { modelGateway: deps.modelGateway } : {}),
       ...(deps.mcpGateway !== undefined ? { mcpGateway: deps.mcpGateway } : {}),
       ...(deps.notifier !== undefined ? { notifier: deps.notifier } : {}),

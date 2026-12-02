@@ -5,6 +5,7 @@ import {
   evaluateCommandAuthorization,
   type ActionIntentStatus,
   type DispatchAttemptStatus,
+  type StepStatus,
 } from '@opc/domain';
 import {
   OpcError,
@@ -748,6 +749,8 @@ async function lockAndVerifyLeaseInOrder(
   readonly epoch: number;
   readonly stopEpoch: number;
   readonly recoveryEpoch: number;
+  readonly stepStatus: StepStatus;
+  readonly inActivePlan: boolean;
 }> {
   const leaseLookup = await tx.client.query<{
     readonly task_id: string;
@@ -774,8 +777,12 @@ async function lockAndVerifyLeaseInOrder(
     [tx.companyId, targetTaskId],
   );
   const stepRow = (
-    await tx.client.query<{ readonly epoch: string | number }>(
-      `SELECT epoch FROM opc.step WHERE company_id = $1 AND id = $2 FOR UPDATE`,
+    await tx.client.query<{
+      readonly epoch: string | number;
+      readonly status: StepStatus;
+      readonly in_active_plan: boolean;
+    }>(
+      `SELECT epoch, status, in_active_plan FROM opc.step WHERE company_id = $1 AND id = $2 FOR UPDATE`,
       [tx.companyId, targetStepId],
     )
   ).rows[0];
@@ -845,6 +852,8 @@ async function lockAndVerifyLeaseInOrder(
     epoch: leaseEpoch,
     stopEpoch: leaseStopEpoch,
     recoveryEpoch: leaseRecoveryEpoch,
+    stepStatus: stepRow.status,
+    inActivePlan: stepRow.in_active_plan,
   };
 }
 
@@ -1053,8 +1062,13 @@ export async function prepareAction(
       }
 
       const stepRow = (
-        await tx.client.query<{ readonly id: string; readonly task_id: string }>(
-          'SELECT id, task_id FROM opc.step WHERE company_id = $1 AND id = $2 FOR SHARE',
+        await tx.client.query<{
+          readonly id: string;
+          readonly task_id: string;
+          readonly status: StepStatus;
+          readonly in_active_plan: boolean;
+        }>(
+          'SELECT id, task_id, status, in_active_plan FROM opc.step WHERE company_id = $1 AND id = $2 FOR SHARE',
           [tx.companyId, targetStepId],
         )
       ).rows[0];
@@ -1066,6 +1080,22 @@ export async function prepareAction(
           taskId: targetTaskId,
           stepId: targetStepId,
         });
+      }
+      if (
+        !stepRow.in_active_plan ||
+        stepRow.status === 'CANCELLED' ||
+        stepRow.status === 'CANCELLING'
+      ) {
+        throw new OpcError(
+          'INVALID_STATE_TRANSITION',
+          `Cannot prepare action for inactive or cancelled step (status=${stepRow.status}, inActivePlan=${String(stepRow.in_active_plan)})`,
+          {
+            taskId: targetTaskId,
+            stepId: targetStepId,
+            stepStatus: stepRow.status,
+            inActivePlan: stepRow.in_active_plan,
+          },
+        );
       }
 
       const runRow = (
@@ -1639,7 +1669,7 @@ export async function approveAction(
       };
     },
     handler: async (tx) => {
-      // Non-locking lookup to find action_intent_id if only approvalId was provided, then lock approval -> action_intent.
+      // Non-locking lookup to find action_intent_id/task_id/step_id, then lock in canonical order: task -> step -> approval -> action_intent.
       let targetActionId = requestedActionId;
       if (targetActionId === undefined) {
         const appRef = (
@@ -1652,6 +1682,44 @@ export async function approveAction(
           throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Approval not found or access denied');
         }
         targetActionId = actionId(appRef.action_intent_id);
+      }
+
+      const preIntentScope = (
+        await tx.client.query<{ readonly task_id: string; readonly step_id: string }>(
+          'SELECT task_id, step_id FROM opc.action_intent WHERE company_id = $1 AND id = $2',
+          [tx.companyId, targetActionId],
+        )
+      ).rows[0];
+      if (preIntentScope === undefined) {
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Action intent not found or access denied');
+      }
+
+      await tx.client.query(
+        'SELECT id FROM opc.task WHERE company_id = $1 AND id = $2 FOR SHARE',
+        [tx.companyId, preIntentScope.task_id],
+      );
+      const stepRow = (
+        await tx.client.query<{ readonly status: StepStatus; readonly in_active_plan: boolean }>(
+          'SELECT status, in_active_plan FROM opc.step WHERE company_id = $1 AND id = $2 FOR SHARE',
+          [tx.companyId, preIntentScope.step_id],
+        )
+      ).rows[0];
+      if (
+        stepRow === undefined ||
+        !stepRow.in_active_plan ||
+        stepRow.status === 'CANCELLED' ||
+        stepRow.status === 'CANCELLING'
+      ) {
+        throw new OpcError(
+          'INVALID_STATE_TRANSITION',
+          `Cannot approve action for inactive or cancelled step (status=${stepRow?.status ?? 'MISSING'}, inActivePlan=${String(stepRow?.in_active_plan ?? false)})`,
+          {
+            actionIntentId: targetActionId,
+            stepId: preIntentScope.step_id,
+            stepStatus: stepRow?.status ?? null,
+            inActivePlan: stepRow?.in_active_plan ?? false,
+          },
+        );
       }
 
       const approvalQuery =
@@ -1953,6 +2021,22 @@ export async function commitAction(
     handler: async (tx) => {
       // Canonical lock order: task -> step -> run -> lease -> agent_request_ticket -> approval -> action_intent -> dispatch_attempt -> reservation.
       const leaseInfo = await lockAndVerifyLeaseInOrder(tx, validLeaseId, fencingEpoch);
+      if (
+        !leaseInfo.inActivePlan ||
+        leaseInfo.stepStatus === 'CANCELLED' ||
+        leaseInfo.stepStatus === 'CANCELLING'
+      ) {
+        throw new OpcError(
+          'INVALID_STATE_TRANSITION',
+          `Cannot commit action for inactive or cancelled step (status=${leaseInfo.stepStatus}, inActivePlan=${String(leaseInfo.inActivePlan)})`,
+          {
+            actionIntentId: validActionId,
+            stepId: leaseInfo.stepId,
+            stepStatus: leaseInfo.stepStatus,
+            inActivePlan: leaseInfo.inActivePlan,
+          },
+        );
+      }
 
       if (requestedTicketId !== null) {
         const tRow = (
@@ -2330,6 +2414,22 @@ export async function markAttemptHandoff(
       }
 
       const leaseInfo = await lockAndVerifyLeaseInOrder(tx, validLeaseId, fencingEpoch);
+      if (
+        !leaseInfo.inActivePlan ||
+        leaseInfo.stepStatus === 'CANCELLED' ||
+        leaseInfo.stepStatus === 'CANCELLING'
+      ) {
+        throw new OpcError(
+          'INVALID_STATE_TRANSITION',
+          `Cannot mark dispatch handoff for inactive or cancelled step (status=${leaseInfo.stepStatus}, inActivePlan=${String(leaseInfo.inActivePlan)})`,
+          {
+            dispatchAttemptId: validAttemptId,
+            stepId: leaseInfo.stepId,
+            stepStatus: leaseInfo.stepStatus,
+            inActivePlan: leaseInfo.inActivePlan,
+          },
+        );
+      }
 
       const intentRow = (
         await tx.client.query<RawActionIntentRow>(
@@ -3301,4 +3401,247 @@ export async function registerArtifact(
       };
     },
   });
+}
+
+export interface StepExternalAttemptRef {
+  readonly dispatchAttemptId: string;
+  readonly actionIntentId: ActionId;
+  readonly stepId: StepId;
+  readonly status: DispatchAttemptStatus;
+}
+
+export interface RevokeStepApprovalsTxInput {
+  readonly stepIds: readonly StepId[];
+  readonly revokerPrincipalId: PrincipalId;
+  readonly reason: string;
+}
+
+export interface RevokeStepApprovalsTxResult {
+  readonly invalidatedApprovalIds: readonly ApprovalId[];
+  readonly cancelledActionIntentIds: readonly ActionId[];
+  readonly notSentAttemptIds: readonly string[];
+  readonly unresolvedExternalAttempts: readonly StepExternalAttemptRef[];
+  readonly confirmedExternalAttempts: readonly StepExternalAttemptRef[];
+  readonly events: readonly CommandOutboxEventInput[];
+}
+
+const UNRESOLVED_ATTEMPT_STATUSES = new Set<DispatchAttemptStatus>([
+  'HANDOFF_MARKED',
+  'ACKNOWLEDGED',
+  'UNKNOWN',
+]);
+
+/**
+ * Revokes all `PENDING`/`ACTIVE` approvals, cancels unsent `action_intent`s,
+ * and marks pre-handoff `AUTHORIZED` `dispatch_attempt` rows `NOT_SENT` for a set of steps
+ * inside an active `company_guard` + `task` + `step`-locked transaction (F-002, F-003, F-004).
+ * Never mutates `HANDOFF_MARKED`, `ACKNOWLEDGED`, `UNKNOWN`, or `EFFECT_CONFIRMED` attempts.
+ */
+export async function revokeStepApprovalsInTx(
+  tx: LockedCommandTx,
+  input: RevokeStepApprovalsTxInput,
+): Promise<RevokeStepApprovalsTxResult> {
+  const uniqueStepIds = [...new Set(input.stepIds.map((s) => stepId(s)))];
+  if (uniqueStepIds.length === 0) {
+    return {
+      invalidatedApprovalIds: [],
+      cancelledActionIntentIds: [],
+      notSentAttemptIds: [],
+      unresolvedExternalAttempts: [],
+      confirmedExternalAttempts: [],
+      events: [],
+    };
+  }
+
+  const revokerPrincipalId = principalId(input.revokerPrincipalId);
+  const reason = assertNonEmptyText(input.reason, 'reason');
+
+  // Lock order after task -> step: approval -> action_intent -> dispatch_attempt.
+  const approvalRows = (
+    await tx.client.query<{
+      readonly id: string;
+      readonly action_intent_id: string;
+      readonly status: ApprovalStatus;
+    }>(
+      `SELECT a.id, a.action_intent_id, a.status
+       FROM opc.approval a
+       JOIN opc.action_intent ai
+         ON ai.company_id = a.company_id
+        AND ai.id = a.action_intent_id
+       WHERE a.company_id = $1
+         AND ai.step_id = ANY($2::uuid[])
+         AND a.status IN ('PENDING', 'ACTIVE')
+       ORDER BY a.id ASC
+       FOR UPDATE OF a`,
+      [tx.companyId, uniqueStepIds],
+    )
+  ).rows;
+
+  const intentRows = (
+    await tx.client.query<{
+      readonly id: string;
+      readonly step_id: string;
+      readonly status: ActionIntentStatus;
+    }>(
+      `SELECT id, step_id, status
+       FROM opc.action_intent
+       WHERE company_id = $1 AND step_id = ANY($2::uuid[])
+       ORDER BY id ASC
+       FOR UPDATE`,
+      [tx.companyId, uniqueStepIds],
+    )
+  ).rows;
+
+  const intentIds = intentRows.map((r) => r.id);
+  const attemptRows =
+    intentIds.length > 0
+      ? (
+          await tx.client.query<{
+            readonly id: string;
+            readonly action_intent_id: string;
+            readonly step_id: string;
+            readonly status: DispatchAttemptStatus;
+          }>(
+            `SELECT id, action_intent_id, step_id, status
+             FROM opc.dispatch_attempt
+             WHERE company_id = $1 AND action_intent_id = ANY($2::uuid[])
+             ORDER BY id ASC
+             FOR UPDATE`,
+            [tx.companyId, intentIds],
+          )
+        ).rows
+      : [];
+
+  const events: CommandOutboxEventInput[] = [];
+  const invalidatedApprovalIds: ApprovalId[] = [];
+  if (approvalRows.length > 0) {
+    const approvalIds = approvalRows.map((r) => r.id);
+    await tx.client.query(
+      `UPDATE opc.approval
+       SET status = 'REVOKED',
+           revoked_by_principal_id = $3,
+           revoked_reason = $4,
+           revoked_at = clock_timestamp(),
+           version = version + 1,
+           updated_at = clock_timestamp()
+       WHERE company_id = $1
+         AND id = ANY($2::uuid[])
+         AND status IN ('PENDING', 'ACTIVE')`,
+      [tx.companyId, approvalIds, revokerPrincipalId, reason],
+    );
+    for (const row of approvalRows) {
+      const appId = approvalId(row.id);
+      invalidatedApprovalIds.push(appId);
+      events.push({
+        eventType: 'action.approval_revoked',
+        aggregateType: 'action_intent',
+        aggregateId: row.action_intent_id,
+        correlationKey: row.action_intent_id,
+        payload: {
+          approvalId: appId,
+          actionIntentId: row.action_intent_id,
+          previousStatus: row.status,
+          revokedByPrincipalId: revokerPrincipalId,
+          revokedReason: reason,
+        },
+      });
+    }
+  }
+
+  const notSentAttemptIds: string[] = [];
+  const unresolvedExternalAttempts: StepExternalAttemptRef[] = [];
+  const confirmedExternalAttempts: StepExternalAttemptRef[] = [];
+  const blockedIntentIds = new Set<string>();
+
+  for (const att of attemptRows) {
+    if (att.status === 'AUTHORIZED') {
+      assertDispatchAttemptTransition(att.status, 'NOT_SENT');
+      await tx.client.query(
+        `UPDATE opc.dispatch_attempt
+         SET status = 'NOT_SENT',
+             outcome_at = COALESCE(outcome_at, clock_timestamp()),
+             error_detail = COALESCE(error_detail, $3),
+             version = version + 1,
+             updated_at = clock_timestamp()
+         WHERE company_id = $1 AND id = $2 AND status = 'AUTHORIZED'`,
+        [tx.companyId, att.id, reason],
+      );
+      notSentAttemptIds.push(att.id);
+      events.push({
+        eventType: 'action.outcome_recorded',
+        aggregateType: 'action_intent',
+        aggregateId: att.action_intent_id,
+        correlationKey: att.action_intent_id,
+        payload: {
+          dispatchAttemptId: att.id,
+          actionIntentId: att.action_intent_id,
+          attemptStatus: 'NOT_SENT',
+          reason,
+        },
+      });
+    } else if (UNRESOLVED_ATTEMPT_STATUSES.has(att.status)) {
+      blockedIntentIds.add(att.action_intent_id);
+      unresolvedExternalAttempts.push({
+        dispatchAttemptId: att.id,
+        actionIntentId: actionId(att.action_intent_id),
+        stepId: stepId(att.step_id),
+        status: att.status,
+      });
+    } else if (att.status === 'EFFECT_CONFIRMED') {
+      blockedIntentIds.add(att.action_intent_id);
+      confirmedExternalAttempts.push({
+        dispatchAttemptId: att.id,
+        actionIntentId: actionId(att.action_intent_id),
+        stepId: stepId(att.step_id),
+        status: att.status,
+      });
+    }
+  }
+
+  const cancelledActionIntentIds: ActionId[] = [];
+  for (const intent of intentRows) {
+    if (blockedIntentIds.has(intent.id)) {
+      continue;
+    }
+    if (
+      intent.status === 'PREPARED' ||
+      intent.status === 'AUTHORIZED' ||
+      intent.status === 'DISPATCH_INTENT' ||
+      intent.status === 'RETRY_READY' ||
+      intent.status === 'PROPOSED'
+    ) {
+      assertActionTransition(intent.status, 'CANCELLED');
+      await tx.client.query(
+        `UPDATE opc.action_intent
+         SET status = 'CANCELLED',
+             version = version + 1,
+             updated_at = clock_timestamp()
+         WHERE company_id = $1 AND id = $2`,
+        [tx.companyId, intent.id],
+      );
+      const validAid = actionId(intent.id);
+      cancelledActionIntentIds.push(validAid);
+      events.push({
+        eventType: 'action.cancelled',
+        aggregateType: 'action_intent',
+        aggregateId: validAid,
+        correlationKey: validAid,
+        payload: {
+          actionIntentId: validAid,
+          stepId: intent.step_id,
+          previousStatus: intent.status,
+          reason,
+        },
+      });
+    }
+  }
+
+  return {
+    invalidatedApprovalIds,
+    cancelledActionIntentIds,
+    notSentAttemptIds,
+    unresolvedExternalAttempts,
+    confirmedExternalAttempts,
+    events,
+  };
 }

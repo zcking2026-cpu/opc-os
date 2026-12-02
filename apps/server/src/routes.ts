@@ -2,7 +2,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { extname, isAbsolute, relative, resolve } from 'node:path';
-import { TASK_STATUSES, type TaskStatus } from '@opc/domain';
+import { TASK_STATUSES, hasActiveGrant, type TaskStatus } from '@opc/domain';
 import type {
   ComputeWorkerTerminationVerifierPort,
   ExperimentArmRunnerPort,
@@ -66,12 +66,13 @@ import {
   type StepId,
   type TaskId,
 } from '@opc/shared';
-import type { FastifyInstance, FastifyReply } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Pool } from 'pg';
 import { z } from 'zod';
 import { authenticateBearerRequest } from './auth.js';
 import { registerEvolutionRoutes } from './evolution-routes.js';
 import {
+  buildApprovalBusinessPreview,
   buildApprovalBusinessSummary,
   computeApprovalReviewRef,
   registerFounderDeskRoutes,
@@ -179,6 +180,10 @@ const CREATE_TASK_STEP_SCHEMA = z.object({
   assignedPrincipalId: z.string().uuid().nullable().optional(),
   envelopeId: z.string().uuid().nullable().optional(),
   dependsOnStepKeys: z.array(z.string().trim().min(1)).optional(),
+  requiredCapabilities: z.array(z.string().trim().min(1)).max(24).optional(),
+  requiredRoleRef: z.string().trim().min(1).max(200).nullable().optional(),
+  fallbackPolicy: z.enum(['BLOCK', 'REASSIGN_QUALIFIED']).optional(),
+  acceptanceCriteria: z.array(z.string().trim().min(1)).max(24).optional(),
 });
 
 const CREATE_TASK_BODY_SCHEMA = z
@@ -196,6 +201,7 @@ const CREATE_TASK_BODY_SCHEMA = z
     priority: z.number().int().optional(),
     metadata: z.record(z.unknown()).optional(),
     steps: z.array(CREATE_TASK_STEP_SCHEMA).min(1),
+    requireStrictT0: z.boolean().optional(),
     idempotencyKey: z.string().trim().min(1).optional(),
   })
   .strict();
@@ -564,6 +570,17 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
           updatedAtIso: parseTimestampColumn(row.updated_at, 'envelope.updated_at').iso,
         }));
 
+        const orchColCheck = await tx.client.query<{ readonly cnt: string | number }>(
+          `SELECT COUNT(*) AS cnt
+           FROM information_schema.columns
+           WHERE table_schema = 'opc'
+             AND (
+               (table_name = 'task' AND column_name = 'paused')
+               OR (table_name = 'step' AND column_name = 'in_active_plan')
+             )`,
+        );
+        const hasOrch0010Cols = Number(orchColCheck.rows[0]?.cnt ?? 0) === 2;
+
         const taskRows = (
           await tx.client.query<{
             readonly id: string;
@@ -578,20 +595,35 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
             readonly envelope_id: string | null;
             readonly priority: number;
             readonly plan_version: number;
+            readonly paused: boolean;
+            readonly paused_reason: string | null;
+            readonly paused_at: Date | string | null;
+            readonly blocked_reason: string | null;
             readonly metadata_json: Record<string, unknown>;
             readonly version: string | number;
             readonly created_at: Date | string;
             readonly updated_at: Date | string;
             readonly completed_at: Date | string | null;
           }>(
-            `SELECT
-               id, company_id, org_id, business_scope, created_by_principal_id, title, goal,
-               acceptance_criteria, status, envelope_id, priority, plan_version,
-               metadata_json, version, created_at, updated_at, completed_at
-             FROM opc.task
-             WHERE company_id = $1
-             ORDER BY priority DESC, created_at ASC
-             LIMIT 100`,
+            hasOrch0010Cols
+              ? `SELECT
+                   id, company_id, org_id, business_scope, created_by_principal_id, title, goal,
+                   acceptance_criteria, status, envelope_id, priority, plan_version,
+                   paused, paused_reason, paused_at, blocked_reason,
+                   metadata_json, version, created_at, updated_at, completed_at
+                 FROM opc.task
+                 WHERE company_id = $1
+                 ORDER BY priority DESC, created_at ASC
+                 LIMIT 100`
+              : `SELECT
+                   id, company_id, org_id, business_scope, created_by_principal_id, title, goal,
+                   acceptance_criteria, status, envelope_id, priority, plan_version,
+                   false AS paused, NULL::text AS paused_reason, NULL::timestamptz AS paused_at, NULL::text AS blocked_reason,
+                   metadata_json, version, created_at, updated_at, completed_at
+                 FROM opc.task
+                 WHERE company_id = $1
+                 ORDER BY priority DESC, created_at ASC
+                 LIMIT 100`,
             [tx.companyId],
           )
         ).rows;
@@ -630,13 +662,25 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
             readonly assigned_principal_id: string | null;
             readonly envelope_id: string | null;
             readonly version: string | number;
+            readonly plan_version: number;
+            readonly in_active_plan: boolean;
+            readonly blocked_reason: string | null;
           }>(
-            `SELECT
-               id, task_id, step_key, title, execution_tier, capability_ref, input_json,
-               status, epoch, max_retries, retry_count, assigned_principal_id, envelope_id, version
-             FROM opc.step
-             WHERE company_id = $1 AND task_id = ANY($2::uuid[])
-             ORDER BY created_at ASC, id ASC`,
+            hasOrch0010Cols
+              ? `SELECT
+                   id, task_id, step_key, title, execution_tier, capability_ref, input_json,
+                   status, epoch, max_retries, retry_count, assigned_principal_id, envelope_id, version,
+                   plan_version, in_active_plan, blocked_reason
+                 FROM opc.step
+                 WHERE company_id = $1 AND task_id = ANY($2::uuid[])
+                 ORDER BY created_at ASC, id ASC`
+              : `SELECT
+                   id, task_id, step_key, title, execution_tier, capability_ref, input_json,
+                   status, epoch, max_retries, retry_count, assigned_principal_id, envelope_id, version,
+                   1 AS plan_version, true AS in_active_plan, NULL::text AS blocked_reason
+                 FROM opc.step
+                 WHERE company_id = $1 AND task_id = ANY($2::uuid[])
+                 ORDER BY created_at ASC, id ASC`,
             [tx.companyId, taskIds],
           );
 
@@ -657,6 +701,9 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
                 s.assigned_principal_id !== null ? principalId(s.assigned_principal_id) : null,
               envelopeId: s.envelope_id !== null ? envelopeId(s.envelope_id) : null,
               version: parseSafeIntColumn(s.version, 'step.version'),
+              planVersion: s.plan_version,
+              inActivePlan: s.in_active_plan === true,
+              blockedReason: s.blocked_reason,
               dependsOnStepIds: depsByStep.get(s.id) ?? [],
             });
             stepsByTask.set(s.task_id, list);
@@ -676,6 +723,13 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
           envelopeId: row.envelope_id !== null ? envelopeId(row.envelope_id) : null,
           priority: row.priority,
           planVersion: row.plan_version,
+          paused: row.paused === true,
+          pausedReason: row.paused_reason,
+          pausedAt:
+            row.paused_at !== null
+              ? parseTimestampColumn(row.paused_at, 'task.paused_at').iso
+              : null,
+          blockedReason: row.blocked_reason,
           metadata: row.metadata_json,
           version: parseSafeIntColumn(row.version, 'task.version'),
           createdAt: parseTimestampColumn(row.created_at, 'task.created_at').iso,
@@ -825,6 +879,19 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
     const body = parseWithZod(CREATE_TASK_BODY_SCHEMA, request.body, 'task creation body');
     const idempotencyKey = resolveIdempotencyKey(body.idempotencyKey, request);
 
+    for (const step of body.steps) {
+      if (step.input !== undefined && 'arguments' in step.input && step.input['arguments'] !== undefined) {
+        const rawArgs = step.input['arguments'];
+        if (typeof rawArgs !== 'object' || rawArgs === null || Array.isArray(rawArgs)) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            `Step "${step.stepKey}" input.arguments must be a plain object`,
+            { stepKey: step.stepKey },
+          );
+        }
+      }
+    }
+
     const metadata: Record<string, unknown> = {
       ...(body.metadata ?? {}),
       ...(body.goalRef !== undefined ? { goalRef: body.goalRef } : {}),
@@ -852,6 +919,7 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
         : {}),
       ...(body.priority !== undefined ? { priority: body.priority } : {}),
       ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
+      ...(body.requireStrictT0 === true ? { requireValidT0Binding: true } : {}),
       steps: body.steps.map((s) => ({
         stepKey: s.stepKey,
         ...(s.stepId !== undefined ? { stepId: stepId(s.stepId) } : {}),
@@ -870,6 +938,14 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
           ? { envelopeId: s.envelopeId !== null ? envelopeId(s.envelopeId) : null }
           : {}),
         ...(s.dependsOnStepKeys !== undefined ? { dependsOnStepKeys: s.dependsOnStepKeys } : {}),
+        ...(s.requiredCapabilities !== undefined
+          ? { requiredCapabilities: s.requiredCapabilities }
+          : {}),
+        ...(s.requiredRoleRef !== undefined ? { requiredRoleRef: s.requiredRoleRef } : {}),
+        ...(s.fallbackPolicy !== undefined ? { fallbackPolicy: s.fallbackPolicy } : {}),
+        ...(s.acceptanceCriteria !== undefined
+          ? { acceptanceCriteria: s.acceptanceCriteria }
+          : {}),
       })),
     });
 
@@ -987,8 +1063,11 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
     });
   });
 
-  // GET /api/approvals/pending
-  app.get('/api/approvals/pending', async (request, reply) => {
+  // GET /api/approvals/pending and GET /api/approvals
+  const handleListApprovals = async (
+    request: FastifyRequest,
+    reply: FastifyReply,
+  ) => {
     const auth = await authenticateBearerRequest(pool, request);
     const query = parseWithZod(LIST_APPROVALS_QUERY_SCHEMA, request.query, 'approvals query');
 
@@ -1002,25 +1081,64 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
       ...(query.limit !== undefined ? { limit: query.limit } : {}),
     });
 
-    const approvals = execResult.result.map((item) => ({
-      ...item,
-      businessSummary: buildApprovalBusinessSummary({
-        capabilityRef: item.capabilityRef,
-        targetRef: item.targetRef,
-        estimatedCostMicroUsd: item.estimatedCostMicroUsd,
+    const approveGrantExec = await bus.execute<{ readonly canApprove: boolean }>({
+      command: 'QueryAuthorizedView',
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      payload: { view: 'ApprovalsPreviewAuthCheck' },
+      handler: async (tx) => ({
+        result: {
+          canApprove:
+            tx.actor.kind === 'human' &&
+            hasActiveGrant(tx.actor.grants, 'action.approve', tx.nowMs),
+        },
+        targetType: 'company',
+        targetId: tx.companyId,
+        auditSummary: 'Checked action.approve eligibility for rich approval previews',
       }),
-      reviewRef: computeApprovalReviewRef({
+    });
+    const hasApproveGrant = approveGrantExec.result.canApprove;
+
+    const approvals = execResult.result.map((item) => {
+      const reviewRef = computeApprovalReviewRef({
         companyId: item.companyId,
         approvalId: item.approvalId,
         paramsHash: item.paramsHash,
         expiresAtIso: item.expiresAt,
-      }),
-    }));
+      });
+      const canSeeRichPreview =
+        hasApproveGrant && item.requesterPrincipalId !== auth.principalId;
+
+      return {
+        ...item,
+        businessSummary: buildApprovalBusinessSummary({
+          capabilityRef: item.capabilityRef,
+          targetRef: item.targetRef,
+          estimatedCostMicroUsd: item.estimatedCostMicroUsd,
+        }),
+        ...(canSeeRichPreview
+          ? {
+              businessPreview: buildApprovalBusinessPreview({
+                capabilityRef: item.capabilityRef,
+                targetRef: item.targetRef,
+                businessKey: item.businessKey,
+                params: item.params,
+                paramsHash: item.paramsHash,
+                reviewRef,
+                estimatedCostMicroUsd: item.estimatedCostMicroUsd,
+              }),
+            }
+          : {}),
+        reviewRef,
+      };
+    });
 
     return await reply.code(200).send({
       approvals,
     });
-  });
+  };
+  app.get('/api/approvals/pending', handleListApprovals);
+  app.get('/api/approvals', handleListApprovals);
 
   // POST /api/approvals/:id/approve
   app.post('/api/approvals/:id/approve', async (request, reply) => {
@@ -1415,6 +1533,7 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
     ...(artifactStore !== undefined ? { artifactStore } : {}),
     ...(mcpGateway !== undefined ? { mcpGateway } : {}),
     ...(externalMcpManager !== undefined ? { externalMcpManager } : {}),
+    ...(sandboxRunner !== undefined ? { hasMediaSandbox: true } : {}),
   });
 
   // Phase A persistent threads, streaming media upload/Range playback, and proposal dispatch
@@ -1423,6 +1542,9 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
     bus,
     ...(artifactStore !== undefined ? { artifactStore } : {}),
     ...(modelGateway !== undefined ? { modelGateway } : {}),
+    ...(mcpGateway !== undefined ? { mcpGateway } : {}),
+    ...(externalMcpManager !== undefined ? { externalMcpManager } : {}),
+    ...(sandboxRunner !== undefined ? { hasMediaSandbox: true } : {}),
   });
 
   // External MCP server management & live tool inspection endpoints (AI Ops)

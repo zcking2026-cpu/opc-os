@@ -98,6 +98,10 @@ export interface TaskDto {
   readonly status: string;
   readonly priority: number;
   readonly version: number;
+  readonly planVersion?: number;
+  readonly paused?: boolean;
+  readonly pausedReason?: string | null;
+  readonly blockedReason?: string | null;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly completedAt: string | null;
@@ -158,6 +162,19 @@ export interface ModelCatalogDto {
   readonly models: readonly ConfiguredModelCatalogItemDto[];
 }
 
+export interface ApprovalBusinessPreviewFieldDto {
+  readonly label: string;
+  readonly value: string;
+  readonly multiline?: boolean;
+}
+
+export interface ApprovalBusinessPreviewDto {
+  readonly kind: 'file_diff' | 'email' | 'publish' | 'payment' | 'generic';
+  readonly title: string;
+  readonly summary: string;
+  readonly fields: readonly ApprovalBusinessPreviewFieldDto[];
+}
+
 export interface PendingApprovalDto {
   readonly approvalId: string;
   readonly companyId: string;
@@ -177,6 +194,7 @@ export interface PendingApprovalDto {
   readonly expiresAt: string;
   readonly createdAt: string;
   readonly businessSummary?: string;
+  readonly businessPreview?: ApprovalBusinessPreviewDto | null;
   readonly reviewRef?: string;
 }
 
@@ -209,6 +227,59 @@ export interface MediaAttachmentPublicDto {
   readonly createdAtIso: string;
 }
 
+export interface OpenClarificationDto {
+  readonly clarificationId: string;
+  readonly taskId: string;
+  readonly stepId: string;
+  readonly stepTitle: string;
+  readonly planVersion: number;
+  readonly question: string;
+  readonly rationale: string;
+  readonly options: readonly string[];
+  readonly requiredMaterials: readonly string[];
+  readonly resumeHint: string;
+  readonly createdAtIso: string;
+}
+
+export interface DeliverableSourceDto {
+  readonly kind: 'attachment' | 'memory' | 'execution_rag' | 'upstream_step';
+  readonly id: string;
+  readonly title: string;
+  readonly sourceRef?: string | null;
+  readonly version?: number | null;
+  readonly timestampIso?: string | null;
+  readonly excerptSummary?: string | null;
+}
+
+export interface AcceptanceCheckDto {
+  readonly criterion: string;
+  readonly status: 'AUTO_PASSED' | 'NEEDS_USER_REVIEW' | 'FAILED';
+  readonly detail: string;
+}
+
+export interface StepDiagnosticsDrawerDto {
+  readonly executorRole: string | null;
+  readonly selectionReason: string;
+  readonly strategySummary: string | null;
+  readonly ragStatus: string | null;
+  readonly stepId: string;
+  readonly epoch: number;
+  readonly artifactId: string | null;
+}
+
+export interface TaskStatusNarrativeDto {
+  readonly completedSummary: string;
+  readonly blockedSummary: string | null;
+  readonly nextSummary: string;
+}
+
+export interface SupersededStepSummaryDto {
+  readonly stepId: string;
+  readonly title: string;
+  readonly planVersion: number;
+  readonly status: string;
+}
+
 export interface TaskDeliverableStepUserDto {
   readonly stepId: string;
   readonly title: string;
@@ -225,6 +296,14 @@ export interface TaskDeliverableStepUserDto {
   readonly submittedAtIso: string | null;
   readonly verificationNotes?: string | null;
   readonly mediaDeliverables?: readonly MediaAttachmentPublicDto[];
+  readonly planVersion?: number;
+  readonly blockedCode?: string | null;
+  readonly blockedNextAction?: string | null;
+  readonly actualCostUsdFormatted?: string | null;
+  readonly sources?: readonly DeliverableSourceDto[];
+  readonly acceptanceChecks?: readonly AcceptanceCheckDto[];
+  readonly limitations?: readonly string[];
+  readonly diagnostics?: StepDiagnosticsDrawerDto | null;
 }
 
 export interface TaskDeliverablesUserDto {
@@ -241,6 +320,14 @@ export interface TaskDeliverablesUserDto {
   readonly hasFailedSteps: boolean;
   readonly steps: readonly TaskDeliverableStepUserDto[];
   readonly inputAttachments?: readonly MediaAttachmentPublicDto[];
+  readonly planVersion?: number;
+  readonly paused?: boolean;
+  readonly pausedReason?: string | null;
+  readonly blockedReason?: string | null;
+  readonly actualCostUsdFormatted?: string | null;
+  readonly statusNarrative?: TaskStatusNarrativeDto | null;
+  readonly openClarifications?: readonly OpenClarificationDto[];
+  readonly supersededSteps?: readonly SupersededStepSummaryDto[];
 }
 
 export interface StepModelUsageDto {
@@ -381,13 +468,54 @@ export interface ListFounderThreadsResponseDto {
   readonly hasMore: boolean;
 }
 
+export type FounderDeskChatMode =
+  | 'clarify'
+  | 'proposal'
+  | 'status_answer'
+  | 'qa'
+  | 'plan_revision'
+  | 'clarification_answered'
+  | 'approval_guidance'
+  | 'task_control';
+
+export interface PlanRevisionAddStepDto {
+  readonly title: string;
+  readonly intensity?: ProposalIntensity;
+  readonly dependsOnStepIndexes?: readonly number[];
+  readonly dimensions?: readonly string[];
+}
+
+export interface PlanRevisionProposalDto {
+  readonly summary: string;
+  readonly impactSummary: string;
+  readonly newGoal?: string | null;
+  readonly newAcceptanceCriteria?: readonly string[];
+  readonly reuseStepKeys: readonly string[];
+  readonly cancelStepKeys: readonly string[];
+  readonly supersedeStepKeys?: readonly string[];
+  readonly addSteps: readonly PlanRevisionAddStepDto[];
+  readonly willInvalidateApprovals?: boolean;
+  readonly addedDimensions?: readonly string[];
+}
+
+export interface CapabilityBlockerDto {
+  readonly capability: string;
+  readonly reason: string;
+  readonly alternative: string;
+}
+
+export interface TaskControlSuggestionDto {
+  readonly action: 'pause' | 'resume' | 'cancel';
+  readonly reason: string;
+}
+
 export interface FounderThreadMessageDto {
   readonly messageId: string;
   readonly seqNo: number;
   readonly role: 'user' | 'assistant';
   readonly content: string;
   readonly createdAtIso: string;
-  readonly mode?: 'clarify' | 'proposal' | 'status_answer';
+  readonly mode?: FounderDeskChatMode;
   readonly followUpQuestions?: readonly string[];
   readonly proposalId?: string;
   readonly proposal?: PublicProposalDto;
@@ -397,6 +525,10 @@ export interface FounderThreadMessageDto {
   readonly focusTaskId?: string;
   readonly focusStepId?: string;
   readonly focusStepTitle?: string;
+  readonly planRevision?: PlanRevisionProposalDto | null;
+  readonly capabilityBlockers?: readonly CapabilityBlockerDto[];
+  readonly taskControlSuggestion?: TaskControlSuggestionDto | null;
+  readonly clarificationAnsweredId?: string | null;
   readonly attachments: readonly MediaAttachmentPublicDto[];
 }
 
@@ -442,7 +574,7 @@ export interface SendFounderDeskChatInput {
 
 export interface FounderDeskChatResponseDto {
   readonly requestId: string;
-  readonly mode: 'clarify' | 'proposal' | 'status_answer';
+  readonly mode: FounderDeskChatMode;
   readonly reply: string;
   readonly followUpQuestions: readonly string[];
   readonly proposal: NormalizedFounderProposalDto | null;
@@ -455,12 +587,110 @@ export interface FounderDeskChatResponseDto {
   readonly userAttachments?: readonly MediaAttachmentPublicDto[];
   readonly publicProposal?: PublicProposalDto | null;
   readonly proposalId?: string;
+  readonly planRevision?: PlanRevisionProposalDto | null;
+  readonly capabilityBlockers?: readonly CapabilityBlockerDto[];
+  readonly taskControlSuggestion?: TaskControlSuggestionDto | null;
+  readonly clarificationAnsweredId?: string | null;
+}
+
+export interface ReplanTaskInDeskInput {
+  readonly expectedVersion: number;
+  readonly expectedPlanVersion: number;
+  readonly changeSummary: string;
+  readonly newGoal?: string | null;
+  readonly newAcceptanceCriteria?: readonly string[];
+  readonly reuseStepKeys?: readonly string[];
+  readonly cancelStepKeys?: readonly string[];
+  readonly supersedeStepKeys?: readonly string[];
+  readonly addSteps?: readonly PlanRevisionAddStepDto[];
+  readonly invalidateAllPendingApprovals?: boolean;
+  readonly idempotencyKey?: string;
+}
+
+export interface ReplanTaskInDeskResponseDto {
+  readonly taskId: string;
+  readonly version?: number;
+  readonly planVersion: number;
+  readonly status?: string;
+  readonly reusedStepKeys?: readonly string[];
+  readonly cancelledStepKeys?: readonly string[];
+  readonly addedStepKeys?: readonly string[];
+  readonly invalidatedApprovalIds?: readonly string[];
+  readonly summary?: string;
+}
+
+export interface PauseTaskInDeskInput {
+  readonly expectedVersion: number;
+  readonly reason?: string;
+  readonly idempotencyKey?: string;
+}
+
+export interface PauseTaskInDeskResponseDto {
+  readonly taskId: string;
+  readonly version?: number;
+  readonly paused?: boolean;
+  readonly pausedReason?: string | null;
+}
+
+export interface ResumeTaskInDeskInput {
+  readonly expectedVersion: number;
+  readonly idempotencyKey?: string;
+}
+
+export interface ResumeTaskInDeskResponseDto {
+  readonly taskId: string;
+  readonly version?: number;
+  readonly paused?: boolean;
+}
+
+export type CancelExternalActionItemDto =
+  | string
+  | {
+      readonly actionIntentId?: string;
+      readonly capabilityRef?: string;
+      readonly targetRef?: string;
+      readonly status?: string;
+      readonly summary?: string;
+    };
+
+export interface CancelTaskInDeskInput {
+  readonly expectedVersion: number;
+  readonly reason?: string;
+  readonly idempotencyKey?: string;
+}
+
+export interface CancelTaskInDeskResponseDto {
+  readonly taskId: string;
+  readonly version?: number;
+  readonly status?: string;
+  readonly cancelledStepKeys?: readonly string[];
+  readonly alreadyCompletedStepKeys?: readonly string[];
+  readonly confirmedExternalActions?: readonly CancelExternalActionItemDto[];
+  readonly committedExternalActions?: readonly CancelExternalActionItemDto[];
+  readonly unresolvedExternalActions?: readonly CancelExternalActionItemDto[];
+  readonly invalidatedApprovalIds?: readonly string[];
+}
+
+export interface AnswerClarificationInput {
+  readonly answerText: string;
+  readonly attachmentIds?: readonly string[];
+  readonly idempotencyKey?: string;
+}
+
+export interface AnswerClarificationResponseDto {
+  readonly clarificationId: string;
+  readonly taskId?: string;
+  readonly stepId?: string;
+  readonly status?: string;
+  readonly resumed?: boolean;
 }
 
 export interface CreateTaskStepPayload {
   readonly stepKey: string;
   readonly title?: string;
   readonly executionTier: 'T0' | 'T1' | 'T2' | 'T3' | 'T4' | 'T5';
+  readonly capabilityRef?: string;
+  readonly input?: Record<string, unknown>;
   readonly dependsOnStepKeys?: readonly string[];
 }
 
@@ -470,6 +700,8 @@ export type CreateTaskApiInput =
       readonly goal: string;
       readonly stepKey: string;
       readonly executionTier: 'T0' | 'T1' | 'T2' | 'T3' | 'T4' | 'T5';
+      readonly capabilityRef?: string;
+      readonly input?: Record<string, unknown>;
       readonly acceptanceCriteria?: readonly string[];
       readonly orgId?: string | null;
       readonly idempotencyKey?: string;
@@ -882,6 +1114,9 @@ export function formatUserFacingError(err: unknown): string {
     }
     if (err.code === 'IDEMPOTENCY_CONFLICT') {
       return '该操作已提交或存在状态冲突，请刷新后核对最新进度。';
+    }
+    if (err.code === 'INVALID_STATE_TRANSITION') {
+      return '当前任务状态暂不支持该操作，请刷新后查看最新进展。';
     }
     if (err.status === 413 || err.code === 'PAYLOAD_TOO_LARGE' || err.code === 'FILE_TOO_LARGE') {
       return '上传文件超出大小限制，请压缩或精简后再试。';
@@ -1314,6 +1549,132 @@ export async function dispatchProposalInThreadApi(
   );
 }
 
+export async function replanTaskInDeskApi(
+  token: string,
+  taskId: string,
+  body: ReplanTaskInDeskInput,
+  signal?: AbortSignal,
+): Promise<ReplanTaskInDeskResponseDto> {
+  return await requestJson<ReplanTaskInDeskResponseDto>(
+    `/api/founder-desk/tasks/${encodeURIComponent(taskId)}/replan`,
+    token,
+    {
+      method: 'POST',
+      ...(signal !== undefined ? { signal } : {}),
+      body: JSON.stringify({
+        expectedVersion: body.expectedVersion,
+        expectedPlanVersion: body.expectedPlanVersion,
+        changeSummary: body.changeSummary,
+        ...(body.newGoal !== undefined && body.newGoal !== null
+          ? { newGoal: body.newGoal }
+          : {}),
+        ...(body.newAcceptanceCriteria !== undefined
+          ? { newAcceptanceCriteria: body.newAcceptanceCriteria }
+          : {}),
+        ...(body.reuseStepKeys !== undefined ? { reuseStepKeys: body.reuseStepKeys } : {}),
+        ...(body.cancelStepKeys !== undefined ? { cancelStepKeys: body.cancelStepKeys } : {}),
+        ...(body.supersedeStepKeys !== undefined
+          ? { supersedeStepKeys: body.supersedeStepKeys }
+          : {}),
+        ...(body.addSteps !== undefined ? { addSteps: body.addSteps } : {}),
+        ...(body.invalidateAllPendingApprovals !== undefined
+          ? { invalidateAllPendingApprovals: body.invalidateAllPendingApprovals }
+          : {}),
+        idempotencyKey: body.idempotencyKey ?? newIdempotencyKey(),
+      }),
+    },
+  );
+}
+
+export async function pauseTaskInDeskApi(
+  token: string,
+  taskId: string,
+  body: PauseTaskInDeskInput,
+  signal?: AbortSignal,
+): Promise<PauseTaskInDeskResponseDto> {
+  return await requestJson<PauseTaskInDeskResponseDto>(
+    `/api/founder-desk/tasks/${encodeURIComponent(taskId)}/pause`,
+    token,
+    {
+      method: 'POST',
+      ...(signal !== undefined ? { signal } : {}),
+      body: JSON.stringify({
+        expectedVersion: body.expectedVersion,
+        ...(body.reason !== undefined && body.reason.trim().length > 0
+          ? { reason: body.reason.trim() }
+          : {}),
+        idempotencyKey: body.idempotencyKey ?? newIdempotencyKey(),
+      }),
+    },
+  );
+}
+
+export async function resumeTaskInDeskApi(
+  token: string,
+  taskId: string,
+  body: ResumeTaskInDeskInput,
+  signal?: AbortSignal,
+): Promise<ResumeTaskInDeskResponseDto> {
+  return await requestJson<ResumeTaskInDeskResponseDto>(
+    `/api/founder-desk/tasks/${encodeURIComponent(taskId)}/resume`,
+    token,
+    {
+      method: 'POST',
+      ...(signal !== undefined ? { signal } : {}),
+      body: JSON.stringify({
+        expectedVersion: body.expectedVersion,
+        idempotencyKey: body.idempotencyKey ?? newIdempotencyKey(),
+      }),
+    },
+  );
+}
+
+export async function cancelTaskInDeskApi(
+  token: string,
+  taskId: string,
+  body: CancelTaskInDeskInput,
+  signal?: AbortSignal,
+): Promise<CancelTaskInDeskResponseDto> {
+  return await requestJson<CancelTaskInDeskResponseDto>(
+    `/api/founder-desk/tasks/${encodeURIComponent(taskId)}/cancel`,
+    token,
+    {
+      method: 'POST',
+      ...(signal !== undefined ? { signal } : {}),
+      body: JSON.stringify({
+        expectedVersion: body.expectedVersion,
+        ...(body.reason !== undefined && body.reason.trim().length > 0
+          ? { reason: body.reason.trim() }
+          : {}),
+        idempotencyKey: body.idempotencyKey ?? newIdempotencyKey(),
+      }),
+    },
+  );
+}
+
+export async function answerClarificationApi(
+  token: string,
+  clarificationId: string,
+  body: AnswerClarificationInput,
+  signal?: AbortSignal,
+): Promise<AnswerClarificationResponseDto> {
+  return await requestJson<AnswerClarificationResponseDto>(
+    `/api/founder-desk/clarifications/${encodeURIComponent(clarificationId)}/answer`,
+    token,
+    {
+      method: 'POST',
+      ...(signal !== undefined ? { signal } : {}),
+      body: JSON.stringify({
+        answerText: body.answerText,
+        ...(body.attachmentIds !== undefined && body.attachmentIds.length > 0
+          ? { attachmentIds: body.attachmentIds }
+          : {}),
+        idempotencyKey: body.idempotencyKey ?? newIdempotencyKey(),
+      }),
+    },
+  );
+}
+
 export async function approvePendingAction(
   token: string,
   approvalId: string,
@@ -1425,6 +1786,8 @@ export async function createTaskApi(
             stepKey: input.stepKey,
             title: input.title,
             executionTier: input.executionTier,
+            ...(input.capabilityRef !== undefined ? { capabilityRef: input.capabilityRef } : {}),
+            ...(input.input !== undefined ? { input: input.input } : {}),
           },
         ];
 
@@ -1443,6 +1806,10 @@ export async function createTaskApi(
         stepKey: step.stepKey,
         ...(step.title !== undefined ? { title: step.title } : {}),
         executionTier: step.executionTier,
+        ...(step.capabilityRef !== undefined && step.capabilityRef.trim().length > 0
+          ? { capabilityRef: step.capabilityRef.trim() }
+          : {}),
+        ...(step.input !== undefined ? { input: step.input } : {}),
         ...(step.dependsOnStepKeys !== undefined && step.dependsOnStepKeys.length > 0
           ? { dependsOnStepKeys: step.dependsOnStepKeys }
           : {}),

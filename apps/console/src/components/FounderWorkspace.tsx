@@ -13,7 +13,9 @@ import {
 } from 'react';
 import {
   OpcApiError,
+  answerClarificationApi,
   approvePendingActionByReviewRef,
+  cancelTaskInDeskApi,
   createOrOpenFounderThreadApi,
   dispatchProposalInThreadApi,
   fetchTaskDeliverablesUser,
@@ -22,23 +24,36 @@ import {
   issueMediaStreamTicketApi,
   listFounderThreadsApi,
   newIdempotencyKey,
+  pauseTaskInDeskApi,
+  replanTaskInDeskApi,
+  resumeTaskInDeskApi,
   sendFounderDeskChatApi,
   transitionTaskApi,
   uploadFounderAttachmentApi,
   verifyStepApi,
+  type AcceptanceCheckDto,
+  type ApprovalBusinessPreviewDto,
+  type CancelExternalActionItemDto,
+  type CancelTaskInDeskResponseDto,
+  type CapabilityBlockerDto,
+  type DeliverableSourceDto,
   type FounderDeskChatMessageDto,
+  type FounderDeskChatMode,
   type FounderDeskReferencedTaskDto,
   type FounderTaskThreadItemDto,
   type FounderThreadMessageDto,
   type FounderThreadSummaryDto,
   type MediaAttachmentPublicDto,
   type MediaStreamTicketDto,
+  type OpenClarificationDto,
   type PendingApprovalDto,
+  type PlanRevisionProposalDto,
   type ProposalIntensity,
   type PublicDispatchSnapshotDto,
   type PublicProposalDto,
   type SessionIdentityDto,
   type StepReviewStatus,
+  type TaskControlSuggestionDto,
   type TaskDeliverableStepUserDto,
   type TaskDeliverablesUserDto,
   type TaskDto,
@@ -84,7 +99,7 @@ interface ChatTurnItem {
   readonly role: 'user' | 'assistant';
   readonly content: string;
   readonly createdAtIso: string;
-  readonly mode?: 'clarify' | 'proposal' | 'status_answer';
+  readonly mode?: FounderDeskChatMode;
   readonly followUpQuestions?: readonly string[];
   readonly proposalId?: string;
   readonly draft?: EditableProposalDraft;
@@ -94,7 +109,16 @@ interface ChatTurnItem {
   readonly focusTaskId?: string;
   readonly focusStepId?: string;
   readonly focusStepTitle?: string;
+  readonly planRevision?: PlanRevisionProposalDto | null;
+  readonly capabilityBlockers?: readonly CapabilityBlockerDto[];
+  readonly taskControlSuggestion?: TaskControlSuggestionDto | null;
+  readonly clarificationAnsweredId?: string | null;
   readonly attachments: readonly MediaAttachmentPublicDto[];
+}
+
+interface AppliedReplanState {
+  readonly planVersion: number;
+  readonly invalidatedApprovalsCount: number;
 }
 
 interface PendingUploadItem {
@@ -261,6 +285,18 @@ function mapThreadMessageToTurn(msg: FounderThreadMessageDto): ChatTurnItem {
     ...(msg.focusTaskId !== undefined ? { focusTaskId: msg.focusTaskId } : {}),
     ...(msg.focusStepId !== undefined ? { focusStepId: msg.focusStepId } : {}),
     ...(msg.focusStepTitle !== undefined ? { focusStepTitle: msg.focusStepTitle } : {}),
+    ...(msg.planRevision !== undefined && msg.planRevision !== null
+      ? { planRevision: msg.planRevision }
+      : {}),
+    ...(msg.capabilityBlockers !== undefined && msg.capabilityBlockers.length > 0
+      ? { capabilityBlockers: [...msg.capabilityBlockers] }
+      : {}),
+    ...(msg.taskControlSuggestion !== undefined && msg.taskControlSuggestion !== null
+      ? { taskControlSuggestion: msg.taskControlSuggestion }
+      : {}),
+    ...(msg.clarificationAnsweredId !== undefined && msg.clarificationAnsweredId !== null
+      ? { clarificationAnsweredId: msg.clarificationAnsweredId }
+      : {}),
     attachments: [...msg.attachments],
   };
 }
@@ -455,7 +491,108 @@ function buildTaskFingerprint(task: TaskDto | undefined): string {
     return '';
   }
   const stepsPart = task.steps.map((s) => `${s.stepId}:${s.status}:${s.version}`).join(',');
-  return `${task.taskId}|${task.status}|${task.version}|${task.updatedAt}|${stepsPart}`;
+  return `${task.taskId}|${task.status}|${task.version}|${task.planVersion ?? 1}|${task.paused === true ? '1' : '0'}|${task.blockedReason ?? ''}|${task.updatedAt}|${stepsPart}`;
+}
+
+function isTerminalTaskStatus(status: string | null | undefined): boolean {
+  return status === 'COMPLETED' || status === 'FAILED' || status === 'CANCELLED';
+}
+
+function formatSourceKindBadge(kind: DeliverableSourceDto['kind']): {
+  readonly label: string;
+  readonly pillClass: string;
+} {
+  switch (kind) {
+    case 'attachment':
+      return { label: '上传材料', pillClass: 'pill-sky' };
+    case 'memory':
+      return { label: '企业记忆', pillClass: 'pill-emerald' };
+    case 'execution_rag':
+      return { label: '执行经验', pillClass: 'pill-amber' };
+    case 'upstream_step':
+    default:
+      return { label: '上游产出', pillClass: 'pill-muted' };
+  }
+}
+
+function formatAcceptanceCheckBadge(status: AcceptanceCheckDto['status']): {
+  readonly icon: string;
+  readonly label: string;
+  readonly className: string;
+} {
+  switch (status) {
+    case 'AUTO_PASSED':
+      return { icon: '✓', label: '系统已自动核验', className: 'fw-check-passed' };
+    case 'FAILED':
+      return { icon: '✕', label: '未通过', className: 'fw-check-failed' };
+    case 'NEEDS_USER_REVIEW':
+    default:
+      return { icon: '◎', label: '待你确认', className: 'fw-check-review' };
+  }
+}
+
+function formatApprovalPreviewKind(kind: ApprovalBusinessPreviewDto['kind']): {
+  readonly label: string;
+  readonly pillClass: string;
+} {
+  switch (kind) {
+    case 'file_diff':
+      return { label: '文件变更', pillClass: 'pill-sky' };
+    case 'email':
+      return { label: '发送邮件', pillClass: 'pill-amber' };
+    case 'publish':
+      return { label: '对外发布', pillClass: 'pill-amber' };
+    case 'payment':
+      return { label: '资金支付', pillClass: 'pill-crimson' };
+    case 'generic':
+    default:
+      return { label: '高风险操作', pillClass: 'pill-amber' };
+  }
+}
+
+function formatCancelExternalActionItem(item: CancelExternalActionItemDto): string {
+  if (typeof item === 'string') {
+    return item;
+  }
+  if (item.summary !== undefined && item.summary.trim().length > 0) {
+    return item.summary.trim();
+  }
+  const parts = [item.capabilityRef, item.targetRef, item.status]
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+  if (parts.length > 0) {
+    return parts.join(' · ');
+  }
+  return item.actionIntentId ?? '外部操作';
+}
+
+function mergeCancelExternalActions(
+  receipt: CancelTaskInDeskResponseDto,
+): readonly string[] {
+  const raw = [
+    ...(receipt.confirmedExternalActions ?? []),
+    ...(receipt.committedExternalActions ?? []),
+  ];
+  const seen = new Set<string>();
+  const labels: string[] = [];
+  for (const item of raw) {
+    const label = formatCancelExternalActionItem(item);
+    if (!seen.has(label)) {
+      seen.add(label);
+      labels.push(label);
+    }
+  }
+  return labels;
+}
+
+function formatTaskControlActionLabel(action: TaskControlSuggestionDto['action']): string {
+  switch (action) {
+    case 'pause':
+      return '暂停任务';
+    case 'resume':
+      return '继续执行';
+    case 'cancel':
+      return '取消任务';
+  }
 }
 
 function triggerBrowserDownload(url: string, filename: string): void {
@@ -891,6 +1028,35 @@ export function FounderWorkspace({
   const [focusedReview, setFocusedReview] = useState<FocusedReviewTarget | null>(null);
   const [filledFeedbackTurnId, setFilledFeedbackTurnId] = useState<string | null>(null);
 
+  // Delegation controls, clarifications, and mid-flight plan revisions
+  const [clarificationDraftById, setClarificationDraftById] = useState<
+    Readonly<Record<string, string>>
+  >({});
+  const [clarificationAttachReadyById, setClarificationAttachReadyById] = useState<
+    Readonly<Record<string, boolean>>
+  >({});
+  const [answeringClarificationId, setAnsweringClarificationId] = useState<string | null>(null);
+  const [clarificationErrorById, setClarificationErrorById] = useState<
+    Readonly<Record<string, string>>
+  >({});
+  const [confirmCancelTaskId, setConfirmCancelTaskId] = useState<string | null>(null);
+  const [cancelReasonByTask, setCancelReasonByTask] = useState<Readonly<Record<string, string>>>(
+    {},
+  );
+  const [cancelReceiptByTask, setCancelReceiptByTask] = useState<
+    Readonly<Record<string, CancelTaskInDeskResponseDto>>
+  >({});
+  const [confirmCancelSuggestionTurnId, setConfirmCancelSuggestionTurnId] = useState<string | null>(
+    null,
+  );
+  const [replanningTurnId, setReplanningTurnId] = useState<string | null>(null);
+  const [appliedReplanByTurnId, setAppliedReplanByTurnId] = useState<
+    Readonly<Record<string, AppliedReplanState>>
+  >({});
+  const [replanErrorByTurnId, setReplanErrorByTurnId] = useState<Readonly<Record<string, string>>>(
+    {},
+  );
+
   // Refs for fresh state inside async handlers
   const inboxThreadRef = useRef<FounderThreadSummaryDto | null>(inboxThread);
   inboxThreadRef.current = inboxThread;
@@ -922,6 +1088,22 @@ export function FounderWorkspace({
   const focusedReviewRef = useRef<FocusedReviewTarget | null>(focusedReview);
   focusedReviewRef.current = focusedReview;
 
+  const deliverablesByTaskRef =
+    useRef<Readonly<Record<string, TaskDeliverablesUserDto>>>(deliverablesByTask);
+  deliverablesByTaskRef.current = deliverablesByTask;
+
+  const clarificationDraftByIdRef =
+    useRef<Readonly<Record<string, string>>>(clarificationDraftById);
+  clarificationDraftByIdRef.current = clarificationDraftById;
+
+  const clarificationAttachReadyByIdRef = useRef<Readonly<Record<string, boolean>>>(
+    clarificationAttachReadyById,
+  );
+  clarificationAttachReadyByIdRef.current = clarificationAttachReadyById;
+
+  const cancelReasonByTaskRef = useRef<Readonly<Record<string, string>>>(cancelReasonByTask);
+  cancelReasonByTaskRef.current = cancelReasonByTask;
+
   const filledFeedbackTimerRef = useRef<number | null>(null);
   const searchDebounceTimerRef = useRef<number | null>(null);
   const dragDepthRef = useRef<number>(0);
@@ -935,7 +1117,10 @@ export function FounderWorkspace({
   const confirmAbortRef = useRef<AbortController | null>(null);
   const deliverablesAbortRef = useRef<AbortController | null>(null);
   const deliverablesReqSeqRef = useRef<number>(0);
+  const activeThreadDeliverablesAbortRef = useRef<AbortController | null>(null);
   const actionAbortRef = useRef<AbortController | null>(null);
+  const replanAbortRef = useRef<AbortController | null>(null);
+  const clarificationAbortRef = useRef<AbortController | null>(null);
   const uploadAbortMapRef = useRef<Map<string, AbortController>>(new Map());
 
   // DOM refs
@@ -944,6 +1129,7 @@ export function FounderWorkspace({
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const threadPickerContainerRef = useRef<HTMLDivElement | null>(null);
   const threadSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const clarificationInputRefs = useRef<Map<string, HTMLTextAreaElement>>(new Map());
 
   const clearAllPendingUploads = useCallback((): void => {
     for (const controller of uploadAbortMapRef.current.values()) {
@@ -970,8 +1156,14 @@ export function FounderWorkspace({
     confirmAbortRef.current = null;
     deliverablesAbortRef.current?.abort();
     deliverablesAbortRef.current = null;
+    activeThreadDeliverablesAbortRef.current?.abort();
+    activeThreadDeliverablesAbortRef.current = null;
     actionAbortRef.current?.abort();
     actionAbortRef.current = null;
+    replanAbortRef.current?.abort();
+    replanAbortRef.current = null;
+    clarificationAbortRef.current?.abort();
+    clarificationAbortRef.current = null;
     for (const controller of uploadAbortMapRef.current.values()) {
       controller.abort();
     }
@@ -1373,6 +1565,17 @@ export function FounderWorkspace({
     setReviewNotesByStepId({});
     setFocusedReview(null);
     setFilledFeedbackTurnId(null);
+    setClarificationDraftById({});
+    setClarificationAttachReadyById({});
+    setAnsweringClarificationId(null);
+    setClarificationErrorById({});
+    setConfirmCancelTaskId(null);
+    setCancelReasonByTask({});
+    setCancelReceiptByTask({});
+    setConfirmCancelSuggestionTurnId(null);
+    setReplanningTurnId(null);
+    setAppliedReplanByTurnId({});
+    setReplanErrorByTurnId({});
 
     if (filledFeedbackTimerRef.current !== null) {
       window.clearTimeout(filledFeedbackTimerRef.current);
@@ -1612,6 +1815,58 @@ export function FounderWorkspace({
     }
     return tasksById.get(activeThread.taskId);
   }, [activeThread, tasksById]);
+
+  const activeLiveTaskFingerprint = buildTaskFingerprint(activeLiveTask);
+
+  // Keep deliverables hydrated for the active task thread even when its right-pane card is collapsed,
+  // so open clarifications and planVersion remain visible in the chat workspace.
+  useEffect(() => {
+    const threadTaskId =
+      activeThread?.kind === 'task' && activeThread.taskId !== null ? activeThread.taskId : null;
+    if (threadTaskId === null || threadTaskId === selectedTaskId || token.trim().length === 0) {
+      return;
+    }
+    const gen = connectionGenRef.current;
+    activeThreadDeliverablesAbortRef.current?.abort();
+    const controller = new AbortController();
+    activeThreadDeliverablesAbortRef.current = controller;
+
+    void fetchTaskDeliverablesUser(token, threadTaskId, controller.signal)
+      .then((data) => {
+        if (gen !== connectionGenRef.current || controller.signal.aborted) {
+          return;
+        }
+        setDeliverablesByTask((prev) => ({
+          ...prev,
+          [threadTaskId]: data,
+        }));
+      })
+      .catch((err: unknown) => {
+        if (gen !== connectionGenRef.current || controller.signal.aborted || isAbortException(err)) {
+          return;
+        }
+        if (err instanceof OpcApiError && err.status === 401) {
+          onUnauthorized(gen);
+        }
+      })
+      .finally(() => {
+        if (activeThreadDeliverablesAbortRef.current === controller) {
+          activeThreadDeliverablesAbortRef.current = null;
+        }
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [
+    activeLiveTaskFingerprint,
+    activeThread?.kind,
+    activeThread?.taskId,
+    connectionGenRef,
+    onUnauthorized,
+    selectedTaskId,
+    token,
+  ]);
 
   const resolvedActiveTaskStatus = activeLiveTask?.status ?? activeThreadTaskStatus;
   const isCompletedTaskThread =
@@ -2321,6 +2576,20 @@ export function FounderWorkspace({
                 focusStepId: activeFocus.stepId,
                 focusStepTitle: activeFocus.stepTitle,
               }
+            : fallbackTaskFocus !== undefined
+              ? { focusTaskId: fallbackTaskFocus }
+              : {}),
+          ...(res.planRevision !== undefined && res.planRevision !== null
+            ? { planRevision: res.planRevision }
+            : {}),
+          ...(res.capabilityBlockers !== undefined && res.capabilityBlockers.length > 0
+            ? { capabilityBlockers: [...res.capabilityBlockers] }
+            : {}),
+          ...(res.taskControlSuggestion !== undefined && res.taskControlSuggestion !== null
+            ? { taskControlSuggestion: res.taskControlSuggestion }
+            : {}),
+          ...(res.clarificationAnsweredId !== undefined && res.clarificationAnsweredId !== null
+            ? { clarificationAnsweredId: res.clarificationAnsweredId }
             : {}),
           attachments: [],
         };
@@ -2349,6 +2618,18 @@ export function FounderWorkspace({
           });
         }
 
+        if (
+          res.mode === 'clarification_answered' ||
+          (res.clarificationAnsweredId !== undefined && res.clarificationAnsweredId !== null)
+        ) {
+          const refreshTaskId =
+            activeThreadRef.current?.kind === 'task' ? activeThreadRef.current.taskId : null;
+          if (refreshTaskId !== null) {
+            void loadTaskDeliverables(refreshTaskId, true);
+          }
+          void onRefreshOverview();
+        }
+
         void loadThreadList(threadSearchQueryRef.current, 0, false);
       } catch (err: unknown) {
         if (gen !== connectionGenRef.current || controller.signal.aborted || isAbortException(err)) {
@@ -2371,7 +2652,9 @@ export function FounderWorkspace({
     [
       connectionGenRef,
       ensureActiveThreadForAction,
+      loadTaskDeliverables,
       loadThreadList,
+      onRefreshOverview,
       onUnauthorized,
       preferredIntensity,
       sendingChat,
@@ -2895,6 +3178,615 @@ export function FounderWorkspace({
     [approvingId, connectionGenRef, onRefreshOverview, onUnauthorized, token],
   );
 
+  const resolveTaskVersionForControl = useCallback(
+    async (
+      taskId: string,
+      expectedVersionOverride: number | undefined,
+      signal: AbortSignal,
+    ): Promise<number> => {
+      if (expectedVersionOverride !== undefined) {
+        return expectedVersionOverride;
+      }
+      const fresh = await fetchTaskDeliverablesUser(token, taskId, signal);
+      setDeliverablesByTask((prev) => ({
+        ...prev,
+        [taskId]: fresh,
+      }));
+      return fresh.version;
+    },
+    [token],
+  );
+
+  const handlePauseOrResumeTask = useCallback(
+    async (
+      taskId: string,
+      action: 'pause' | 'resume',
+      expectedVersionOverride?: number,
+    ): Promise<void> => {
+      if (
+        taskActionBusyId !== null ||
+        verifyingStepId !== null ||
+        answeringClarificationId !== null ||
+        companyStopped ||
+        token.trim().length === 0
+      ) {
+        return;
+      }
+      const gen = connectionGenRef.current;
+      const currentToken = token;
+
+      actionAbortRef.current?.abort();
+      const controller = new AbortController();
+      actionAbortRef.current = controller;
+      setTaskActionBusyId(taskId);
+      setConfirmCancelTaskId((curr) => (curr === taskId ? null : curr));
+
+      try {
+        const expectedVersion = await resolveTaskVersionForControl(
+          taskId,
+          expectedVersionOverride,
+          controller.signal,
+        );
+        if (gen !== connectionGenRef.current || controller.signal.aborted) {
+          return;
+        }
+        if (action === 'pause') {
+          await pauseTaskInDeskApi(
+            currentToken,
+            taskId,
+            {
+              expectedVersion,
+              reason: '创始人在用户工作台暂停任务',
+              idempotencyKey: newIdempotencyKey(),
+            },
+            controller.signal,
+          );
+        } else {
+          await resumeTaskInDeskApi(
+            currentToken,
+            taskId,
+            {
+              expectedVersion,
+              idempotencyKey: newIdempotencyKey(),
+            },
+            controller.signal,
+          );
+        }
+        if (gen !== connectionGenRef.current || controller.signal.aborted) {
+          return;
+        }
+        setTaskNoticeByTask((prev) => ({
+          ...prev,
+          [taskId]: {
+            tone: 'info',
+            text:
+              action === 'pause'
+                ? '任务已暂停执行，你可随时点击「继续执行」恢复推进。'
+                : '任务已恢复执行，AI 将继续按当前方案推进。',
+          },
+        }));
+        await Promise.all([loadTaskDeliverables(taskId, true), onRefreshOverview()]);
+        void loadThreadList(threadSearchQueryRef.current, 0, false);
+      } catch (err: unknown) {
+        if (gen !== connectionGenRef.current || controller.signal.aborted || isAbortException(err)) {
+          return;
+        }
+        if (err instanceof OpcApiError && err.status === 401) {
+          onUnauthorized(gen);
+          return;
+        }
+        if (err instanceof OpcApiError && err.status === 409 && err.code === 'CONFLICT_CAS') {
+          setTaskNoticeByTask((prev) => ({
+            ...prev,
+            [taskId]: { tone: 'warn', text: '任务状态刚刚发生了变化，已为你刷新最新进度。' },
+          }));
+          await Promise.all([loadTaskDeliverables(taskId, true), onRefreshOverview()]);
+          return;
+        }
+        setTaskNoticeByTask((prev) => ({
+          ...prev,
+          [taskId]: { tone: 'warn', text: formatUserFacingError(err) },
+        }));
+      } finally {
+        if (actionAbortRef.current === controller) {
+          actionAbortRef.current = null;
+        }
+        if (gen === connectionGenRef.current) {
+          setTaskActionBusyId((curr) => (curr === taskId ? null : curr));
+        }
+      }
+    },
+    [
+      answeringClarificationId,
+      companyStopped,
+      connectionGenRef,
+      loadTaskDeliverables,
+      loadThreadList,
+      onRefreshOverview,
+      onUnauthorized,
+      resolveTaskVersionForControl,
+      taskActionBusyId,
+      token,
+      verifyingStepId,
+    ],
+  );
+
+  const handleConfirmCancelTask = useCallback(
+    async (
+      taskId: string,
+      expectedVersionOverride?: number,
+      reasonOverride?: string,
+    ): Promise<void> => {
+      if (
+        taskActionBusyId !== null ||
+        verifyingStepId !== null ||
+        answeringClarificationId !== null ||
+        companyStopped ||
+        token.trim().length === 0
+      ) {
+        return;
+      }
+      const gen = connectionGenRef.current;
+      const currentToken = token;
+
+      actionAbortRef.current?.abort();
+      const controller = new AbortController();
+      actionAbortRef.current = controller;
+      setTaskActionBusyId(taskId);
+
+      const trimmedReason =
+        (reasonOverride ?? cancelReasonByTaskRef.current[taskId] ?? '').trim() ||
+        '创始人在用户工作台取消任务';
+
+      try {
+        const expectedVersion = await resolveTaskVersionForControl(
+          taskId,
+          expectedVersionOverride,
+          controller.signal,
+        );
+        if (gen !== connectionGenRef.current || controller.signal.aborted) {
+          return;
+        }
+        const receipt = await cancelTaskInDeskApi(
+          currentToken,
+          taskId,
+          {
+            expectedVersion,
+            reason: trimmedReason,
+            idempotencyKey: newIdempotencyKey(),
+          },
+          controller.signal,
+        );
+        if (gen !== connectionGenRef.current || controller.signal.aborted) {
+          return;
+        }
+        setConfirmCancelTaskId((curr) => (curr === taskId ? null : curr));
+        setConfirmCancelSuggestionTurnId(null);
+        setCancelReasonByTask((prev) => {
+          if (!(taskId in prev)) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[taskId];
+          return next;
+        });
+        setCancelReceiptByTask((prev) => ({
+          ...prev,
+          [taskId]: receipt,
+        }));
+        setTaskNoticeByTask((prev) => ({
+          ...prev,
+          [taskId]: {
+            tone: 'info',
+            text: '任务已取消。下方已如实列出中止步骤、保留步骤与外部操作回执。',
+          },
+        }));
+        setSelectedTaskId(taskId);
+        if (activeThreadRef.current?.taskId === taskId) {
+          activeThreadTaskStatusRef.current = 'CANCELLED';
+          setActiveThreadTaskStatus('CANCELLED');
+        }
+        await Promise.all([loadTaskDeliverables(taskId, true), onRefreshOverview()]);
+        void loadThreadList(threadSearchQueryRef.current, 0, false);
+      } catch (err: unknown) {
+        if (gen !== connectionGenRef.current || controller.signal.aborted || isAbortException(err)) {
+          return;
+        }
+        if (err instanceof OpcApiError && err.status === 401) {
+          onUnauthorized(gen);
+          return;
+        }
+        if (err instanceof OpcApiError && err.status === 409 && err.code === 'CONFLICT_CAS') {
+          setTaskNoticeByTask((prev) => ({
+            ...prev,
+            [taskId]: { tone: 'warn', text: '任务状态刚刚发生了变化，已为你刷新最新进度。' },
+          }));
+          await Promise.all([loadTaskDeliverables(taskId, true), onRefreshOverview()]);
+          return;
+        }
+        setTaskNoticeByTask((prev) => ({
+          ...prev,
+          [taskId]: { tone: 'warn', text: formatUserFacingError(err) },
+        }));
+      } finally {
+        if (actionAbortRef.current === controller) {
+          actionAbortRef.current = null;
+        }
+        if (gen === connectionGenRef.current) {
+          setTaskActionBusyId((curr) => (curr === taskId ? null : curr));
+        }
+      }
+    },
+    [
+      answeringClarificationId,
+      companyStopped,
+      connectionGenRef,
+      loadTaskDeliverables,
+      loadThreadList,
+      onRefreshOverview,
+      onUnauthorized,
+      resolveTaskVersionForControl,
+      taskActionBusyId,
+      token,
+      verifyingStepId,
+    ],
+  );
+
+  const handleAnswerClarification = useCallback(
+    async (clarification: OpenClarificationDto): Promise<void> => {
+      if (
+        answeringClarificationId !== null ||
+        companyStopped ||
+        session === null ||
+        !session.canUseFounderDesk ||
+        token.trim().length === 0
+      ) {
+        return;
+      }
+
+      const rawAnswer = (
+        clarificationDraftByIdRef.current[clarification.clarificationId] ?? ''
+      ).trim();
+      const shouldAttachPending =
+        clarificationAttachReadyByIdRef.current[clarification.clarificationId] !== false;
+      const readyUploadsToAttach = shouldAttachPending
+        ? pendingUploadsRef.current.filter(
+            (item) => item.status === 'ready' && item.attachment !== null,
+          )
+        : [];
+      const attachmentIds = readyUploadsToAttach
+        .map((item) => item.attachment?.attachmentId)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0);
+
+      if (rawAnswer.length === 0 && attachmentIds.length === 0) {
+        setClarificationErrorById((prev) => ({
+          ...prev,
+          [clarification.clarificationId]: '请输入你的补充说明，或先在左侧上传所需材料后再提交。',
+        }));
+        return;
+      }
+
+      const gen = connectionGenRef.current;
+      const currentToken = token;
+      const effectiveAnswer =
+        rawAnswer.length > 0 ? rawAnswer : '已上传所需补充材料，请结合附件继续执行。';
+
+      clarificationAbortRef.current?.abort();
+      const controller = new AbortController();
+      clarificationAbortRef.current = controller;
+
+      setAnsweringClarificationId(clarification.clarificationId);
+      setClarificationErrorById((prev) => {
+        if (!(clarification.clarificationId in prev)) {
+          return prev;
+        }
+        const next = { ...prev };
+        delete next[clarification.clarificationId];
+        return next;
+      });
+
+      try {
+        await answerClarificationApi(
+          currentToken,
+          clarification.clarificationId,
+          {
+            answerText: effectiveAnswer,
+            ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
+            idempotencyKey: newIdempotencyKey(),
+          },
+          controller.signal,
+        );
+        if (gen !== connectionGenRef.current || controller.signal.aborted) {
+          return;
+        }
+
+        setClarificationDraftById((prev) => {
+          if (!(clarification.clarificationId in prev)) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[clarification.clarificationId];
+          return next;
+        });
+
+        if (readyUploadsToAttach.length > 0) {
+          const sentLocalIds = new Set(readyUploadsToAttach.map((item) => item.localId));
+          for (const item of readyUploadsToAttach) {
+            if (item.previewUrl !== null) {
+              URL.revokeObjectURL(item.previewUrl);
+            }
+          }
+          setPendingUploads((prev) => {
+            const next = prev.filter((item) => !sentLocalIds.has(item.localId));
+            pendingUploadsRef.current = next;
+            return next;
+          });
+        }
+
+        setTaskNoticeByTask((prev) => ({
+          ...prev,
+          [clarification.taskId]: {
+            tone: 'info',
+            text: `已提交对「${clarification.stepTitle}」的补充信息，AI 正在恢复继续执行。`,
+          },
+        }));
+
+        await Promise.all([loadTaskDeliverables(clarification.taskId, true), onRefreshOverview()]);
+        void loadThreadList(threadSearchQueryRef.current, 0, false);
+        if (
+          activeThreadRef.current?.kind === 'task' &&
+          activeThreadRef.current.taskId === clarification.taskId
+        ) {
+          void openThreadById(activeThreadRef.current.threadId, {
+            silent: true,
+            preserveUploads: true,
+          });
+        }
+      } catch (err: unknown) {
+        if (gen !== connectionGenRef.current || controller.signal.aborted || isAbortException(err)) {
+          return;
+        }
+        if (err instanceof OpcApiError && err.status === 401) {
+          onUnauthorized(gen);
+          return;
+        }
+        setClarificationErrorById((prev) => ({
+          ...prev,
+          [clarification.clarificationId]: formatUserFacingError(err),
+        }));
+      } finally {
+        if (clarificationAbortRef.current === controller) {
+          clarificationAbortRef.current = null;
+        }
+        if (gen === connectionGenRef.current) {
+          setAnsweringClarificationId((curr) =>
+            curr === clarification.clarificationId ? null : curr,
+          );
+        }
+      }
+    },
+    [
+      answeringClarificationId,
+      companyStopped,
+      connectionGenRef,
+      loadTaskDeliverables,
+      loadThreadList,
+      onRefreshOverview,
+      onUnauthorized,
+      openThreadById,
+      session,
+      token,
+    ],
+  );
+
+  const handleApplyPlanRevision = useCallback(
+    async (turn: ChatTurnItem): Promise<void> => {
+      const revision = turn.planRevision;
+      if (
+        revision === undefined ||
+        revision === null ||
+        replanningTurnId !== null ||
+        companyStopped ||
+        session === null ||
+        !session.canUseFounderDesk ||
+        token.trim().length === 0
+      ) {
+        return;
+      }
+
+      const targetTaskId =
+        turn.focusTaskId ??
+        (activeThreadRef.current?.kind === 'task' ? activeThreadRef.current.taskId : null) ??
+        selectedTaskId;
+
+      if (targetTaskId === null || targetTaskId.trim().length === 0) {
+        setReplanErrorByTurnId((prev) => ({
+          ...prev,
+          [turn.id]: '未定位到需要调整的任务，请先点击右侧对应任务或进入该任务会话。',
+        }));
+        return;
+      }
+
+      const gen = connectionGenRef.current;
+      const currentToken = token;
+
+      replanAbortRef.current?.abort();
+      const controller = new AbortController();
+      replanAbortRef.current = controller;
+
+      setReplanningTurnId(turn.id);
+      setReplanErrorByTurnId((prev) => {
+        if (!(turn.id in prev)) {
+          return prev;
+        }
+        const next = { ...prev };
+        delete next[turn.id];
+        return next;
+      });
+
+      try {
+        let expectedVersion: number;
+        let expectedPlanVersion: number;
+        try {
+          const freshDeliverable = await fetchTaskDeliverablesUser(
+            currentToken,
+            targetTaskId,
+            controller.signal,
+          );
+          if (gen !== connectionGenRef.current || controller.signal.aborted) {
+            return;
+          }
+          setDeliverablesByTask((prev) => ({
+            ...prev,
+            [targetTaskId]: freshDeliverable,
+          }));
+          expectedVersion = freshDeliverable.version;
+          expectedPlanVersion = freshDeliverable.planVersion ?? 1;
+        } catch (fetchErr: unknown) {
+          if (isAbortException(fetchErr) || controller.signal.aborted) {
+            return;
+          }
+          if (fetchErr instanceof OpcApiError && fetchErr.status === 401) {
+            onUnauthorized(gen);
+            return;
+          }
+          const fallbackTask = tasksById.get(targetTaskId);
+          const fallbackDeliverable = deliverablesByTaskRef.current[targetTaskId];
+          if (fallbackDeliverable !== undefined) {
+            expectedVersion = fallbackDeliverable.version;
+            expectedPlanVersion = fallbackDeliverable.planVersion ?? 1;
+          } else if (fallbackTask !== undefined) {
+            expectedVersion = fallbackTask.version;
+            expectedPlanVersion = fallbackTask.planVersion ?? 1;
+          } else {
+            throw fetchErr;
+          }
+        }
+
+        const res = await replanTaskInDeskApi(
+          currentToken,
+          targetTaskId,
+          {
+            expectedVersion,
+            expectedPlanVersion,
+            changeSummary: revision.summary,
+            ...(revision.newGoal !== undefined && revision.newGoal !== null
+              ? { newGoal: revision.newGoal }
+              : {}),
+            ...(revision.newAcceptanceCriteria !== undefined &&
+            revision.newAcceptanceCriteria.length > 0
+              ? { newAcceptanceCriteria: revision.newAcceptanceCriteria }
+              : {}),
+            reuseStepKeys: revision.reuseStepKeys,
+            cancelStepKeys: revision.cancelStepKeys,
+            ...(revision.supersedeStepKeys !== undefined && revision.supersedeStepKeys.length > 0
+              ? { supersedeStepKeys: revision.supersedeStepKeys }
+              : {}),
+            addSteps: revision.addSteps,
+            ...(revision.willInvalidateApprovals !== undefined
+              ? { invalidateAllPendingApprovals: revision.willInvalidateApprovals }
+              : {}),
+            idempotencyKey: newIdempotencyKey(),
+          },
+          controller.signal,
+        );
+
+        if (gen !== connectionGenRef.current || controller.signal.aborted) {
+          return;
+        }
+
+        const invalidatedCount = res.invalidatedApprovalIds?.length ?? 0;
+        setAppliedReplanByTurnId((prev) => ({
+          ...prev,
+          [turn.id]: {
+            planVersion: res.planVersion,
+            invalidatedApprovalsCount: invalidatedCount,
+          },
+        }));
+        setTaskFilter('all');
+        setSelectedTaskId(targetTaskId);
+        setTaskNoticeByTask((prev) => ({
+          ...prev,
+          [targetTaskId]: {
+            tone: 'info',
+            text:
+              invalidatedCount > 0
+                ? `已升级至方案 v${res.planVersion} 并继续执行，同时自动作废 ${invalidatedCount} 项旧待审批事项。`
+                : `已升级至方案 v${res.planVersion} 并继续执行。`,
+          },
+        }));
+
+        await Promise.all([loadTaskDeliverables(targetTaskId, true), onRefreshOverview()]);
+        void loadThreadList(threadSearchQueryRef.current, 0, false);
+        if (
+          activeThreadRef.current?.kind === 'task' &&
+          activeThreadRef.current.taskId === targetTaskId
+        ) {
+          void openThreadById(activeThreadRef.current.threadId, {
+            silent: true,
+            preserveUploads: true,
+          });
+        }
+      } catch (err: unknown) {
+        if (gen !== connectionGenRef.current || controller.signal.aborted || isAbortException(err)) {
+          return;
+        }
+        if (err instanceof OpcApiError && err.status === 401) {
+          onUnauthorized(gen);
+          return;
+        }
+        if (err instanceof OpcApiError && err.status === 409 && err.code === 'CONFLICT_CAS') {
+          setReplanErrorByTurnId((prev) => ({
+            ...prev,
+            [turn.id]: '任务状态刚刚更新，已为你刷新最新版本，可再次点击确认更新计划。',
+          }));
+          await Promise.all([loadTaskDeliverables(targetTaskId, true), onRefreshOverview()]);
+          return;
+        }
+        setReplanErrorByTurnId((prev) => ({
+          ...prev,
+          [turn.id]: formatUserFacingError(err),
+        }));
+      } finally {
+        if (replanAbortRef.current === controller) {
+          replanAbortRef.current = null;
+        }
+        if (gen === connectionGenRef.current) {
+          setReplanningTurnId((curr) => (curr === turn.id ? null : curr));
+        }
+      }
+    },
+    [
+      companyStopped,
+      connectionGenRef,
+      loadTaskDeliverables,
+      loadThreadList,
+      onRefreshOverview,
+      onUnauthorized,
+      openThreadById,
+      replanningTurnId,
+      selectedTaskId,
+      session,
+      tasksById,
+      token,
+    ],
+  );
+
+  const handleFocusClarificationCard = useCallback(
+    (taskId: string, clarificationId: string): void => {
+      setTaskFilter('all');
+      setSelectedTaskId(taskId);
+      window.requestAnimationFrame(() => {
+        const inputEl = clarificationInputRefs.current.get(clarificationId);
+        if (inputEl !== undefined) {
+          inputEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          inputEl.focus();
+        }
+      });
+    },
+    [],
+  );
+
   const canUseDesk = session?.canUseFounderDesk ?? false;
   const hasUploadingAttachments = pendingUploads.some((item) => item.status === 'uploading');
   const readyUploadCount = pendingUploads.filter(
@@ -2928,6 +3820,28 @@ export function FounderWorkspace({
     });
   }, [activeLiveTask, activeThread, activeThreadTaskBusinessStatus, activeThreadTaskStatus]);
 
+  const activeThreadOpenClarifications = useMemo(() => {
+    if (activeThread?.kind !== 'task' || activeThread.taskId === null) {
+      return [] as readonly OpenClarificationDto[];
+    }
+    return deliverablesByTask[activeThread.taskId]?.openClarifications ?? [];
+  }, [activeThread, deliverablesByTask]);
+
+  const resolveStepDisplayName = useCallback(
+    (taskId: string | null | undefined, stepKey: string): string => {
+      if (taskId === null || taskId === undefined) {
+        return stepKey;
+      }
+      const task = tasksById.get(taskId);
+      const matched = task?.steps.find((s) => s.stepKey === stepKey);
+      if (matched !== undefined && matched.title.trim().length > 0) {
+        return matched.title;
+      }
+      return stepKey;
+    },
+    [tasksById],
+  );
+
   const renderTaskDetailSection = (
     taskId: string,
     taskTitle: string,
@@ -2938,6 +3852,17 @@ export function FounderWorkspace({
   ) => {
     const isTaskThreadActive =
       activeThread?.kind === 'task' && activeThread.taskId === taskId;
+    const cancelReceipt = cancelReceiptByTask[taskId];
+    const isCancelConfirming = confirmCancelTaskId === taskId;
+    const isNonTerminal =
+      deliverables !== undefined && !isTerminalTaskStatus(deliverables.status);
+    const taskControlBusy =
+      taskActionBusyId !== null ||
+      verifyingStepId !== null ||
+      answeringClarificationId !== null ||
+      companyStopped;
+    const openClarifications = deliverables?.openClarifications ?? [];
+    const supersededSteps = deliverables?.supersededSteps ?? [];
 
     return (
       <div className="founder-task-detail">
@@ -2953,6 +3878,382 @@ export function FounderWorkspace({
           <div className="empty-state">正在加载任务详情与交付成果...</div>
         ) : deliverables !== undefined ? (
           <>
+            {/* Plan Version, Actual Cost & Control Bar */}
+            <div className="fw-task-summary-bar">
+              <div className="fw-task-summary-metrics">
+                <span className="pill pill-muted fw-mini-badge">
+                  当前计划版本：v{deliverables.planVersion ?? 1}
+                </span>
+                {deliverables.actualCostUsdFormatted !== undefined &&
+                  deliverables.actualCostUsdFormatted !== null &&
+                  deliverables.actualCostUsdFormatted.trim().length > 0 && (
+                    <span className="fw-cost-badge">
+                      实际费用：<strong>{deliverables.actualCostUsdFormatted}</strong>
+                    </span>
+                  )}
+                {deliverables.paused === true && (
+                  <span className="pill pill-amber fw-mini-badge">已暂停</span>
+                )}
+              </div>
+
+              {isNonTerminal && (
+                <div className="fw-task-controls-bar">
+                  {deliverables.paused === true ? (
+                    <button
+                      type="button"
+                      className="btn btn-emerald btn-sm"
+                      disabled={taskControlBusy}
+                      onClick={() =>
+                        void handlePauseOrResumeTask(
+                          deliverables.taskId,
+                          'resume',
+                          deliverables.version,
+                        )
+                      }
+                    >
+                      {taskActionBusyId === deliverables.taskId ? '处理中...' : '继续执行'}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={taskControlBusy}
+                      onClick={() =>
+                        void handlePauseOrResumeTask(
+                          deliverables.taskId,
+                          'pause',
+                          deliverables.version,
+                        )
+                      }
+                    >
+                      {taskActionBusyId === deliverables.taskId ? '处理中...' : '暂停任务'}
+                    </button>
+                  )}
+
+                  {!isCancelConfirming && (
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      disabled={taskControlBusy}
+                      onClick={() => setConfirmCancelTaskId(deliverables.taskId)}
+                    >
+                      取消任务
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Inline Two-Click Cancel Confirmation */}
+            {isNonTerminal && isCancelConfirming && (
+              <div className="fw-cancel-confirm-box" role="region" aria-label="确认取消任务">
+                <div className="fw-cancel-confirm-title">确认取消该任务？</div>
+                <div className="fw-cancel-confirm-copy">
+                  取消后将安全中止尚未完成的步骤并作废旧的待审批事项；已完成步骤与已执行的外部操作不会被撤销，取消后将展示如实回执。
+                </div>
+                <input
+                  type="text"
+                  className="fw-cancel-reason-input"
+                  placeholder="可选：填写取消原因（如：需求方向调整）"
+                  value={cancelReasonByTask[deliverables.taskId] ?? ''}
+                  disabled={taskControlBusy}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setCancelReasonByTask((prev) => ({
+                      ...prev,
+                      [deliverables.taskId]: nextVal,
+                    }));
+                  }}
+                />
+                <div className="fw-cancel-confirm-actions">
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-sm"
+                    disabled={taskControlBusy}
+                    onClick={() =>
+                      void handleConfirmCancelTask(deliverables.taskId, deliverables.version)
+                    }
+                  >
+                    {taskActionBusyId === deliverables.taskId ? '正在取消...' : '确认取消任务'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={taskActionBusyId === deliverables.taskId}
+                    onClick={() => setConfirmCancelTaskId(null)}
+                  >
+                    先不取消
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Factual Cancellation Receipt */}
+            {cancelReceipt !== undefined && (
+              <div className="fw-cancel-receipt" role="status">
+                <div className="fw-cancel-receipt-head">任务取消回执（真实执行记录）</div>
+                <div className="fw-cancel-receipt-grid">
+                  <div>
+                    <span className="founder-detail-label">已中止步骤：</span>
+                    <span>
+                      {(cancelReceipt.cancelledStepKeys?.length ?? 0) > 0
+                        ? cancelReceipt.cancelledStepKeys!
+                            .map((k) => resolveStepDisplayName(taskId, k))
+                            .join('、')
+                        : '无'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="founder-detail-label">已完成并保留的步骤：</span>
+                    <span>
+                      {(cancelReceipt.alreadyCompletedStepKeys?.length ?? 0) > 0
+                        ? cancelReceipt.alreadyCompletedStepKeys!
+                            .map((k) => resolveStepDisplayName(taskId, k))
+                            .join('、')
+                        : '无'}
+                    </span>
+                  </div>
+                  {mergeCancelExternalActions(cancelReceipt).length > 0 && (
+                    <div className="fw-cancel-receipt-warn">
+                      <span className="founder-detail-label">
+                        已确认执行的外部操作（未自动撤销）：
+                      </span>
+                      <ul>
+                        {mergeCancelExternalActions(cancelReceipt).map((label, idx) => (
+                          <li key={`${taskId}-ext-ok-${idx}`}>{label}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {(cancelReceipt.unresolvedExternalActions?.length ?? 0) > 0 && (
+                    <div className="fw-cancel-receipt-warn">
+                      <span className="founder-detail-label">状态待核实的外部操作：</span>
+                      <ul>
+                        {cancelReceipt.unresolvedExternalActions!.map((item, idx) => (
+                          <li key={`${taskId}-ext-un-${idx}`}>
+                            {formatCancelExternalActionItem(item)}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {(cancelReceipt.invalidatedApprovalIds?.length ?? 0) > 0 && (
+                    <div>
+                      <span className="founder-detail-label">已自动作废待审批：</span>
+                      <span>{cancelReceipt.invalidatedApprovalIds!.length} 项</span>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Paused / Blocked Task-Level Banners */}
+            {deliverables.paused === true &&
+              deliverables.pausedReason !== undefined &&
+              deliverables.pausedReason !== null &&
+              deliverables.pausedReason.trim().length > 0 && (
+                <div className="banner-warn">任务已暂停：{deliverables.pausedReason}</div>
+              )}
+
+            {deliverables.blockedReason !== undefined &&
+              deliverables.blockedReason !== null &&
+              deliverables.blockedReason.trim().length > 0 && (
+                <div className="fw-step-blocked-callout" role="alert">
+                  <strong>任务当前已阻塞：</strong>
+                  <span>{deliverables.blockedReason}</span>
+                </div>
+              )}
+
+            {/* 3-Item Live Status Narrative (strictly from persisted statusNarrative) */}
+            {deliverables.statusNarrative !== undefined &&
+              deliverables.statusNarrative !== null && (
+                <div className="fw-narrative-grid" aria-label="任务实时进展摘要">
+                  <div className="fw-narrative-item">
+                    <div className="fw-narrative-label">已完成</div>
+                    <div className="fw-narrative-text">
+                      {deliverables.statusNarrative.completedSummary}
+                    </div>
+                  </div>
+                  <div
+                    className={`fw-narrative-item ${
+                      deliverables.statusNarrative.blockedSummary !== null &&
+                      deliverables.statusNarrative.blockedSummary.trim().length > 0
+                        ? 'fw-narrative-blocked'
+                        : ''
+                    }`}
+                  >
+                    <div className="fw-narrative-label">当前卡点</div>
+                    <div className="fw-narrative-text">
+                      {deliverables.statusNarrative.blockedSummary !== null &&
+                      deliverables.statusNarrative.blockedSummary.trim().length > 0
+                        ? deliverables.statusNarrative.blockedSummary
+                        : '暂无卡点'}
+                    </div>
+                  </div>
+                  <div className="fw-narrative-item">
+                    <div className="fw-narrative-label">下一步</div>
+                    <div className="fw-narrative-text">
+                      {deliverables.statusNarrative.nextSummary}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+            {/* Inline Agent Clarification Cards */}
+            {openClarifications.length > 0 && (
+              <div className="fw-clarification-list">
+                {openClarifications.map((clar) => {
+                  const draftVal = clarificationDraftById[clar.clarificationId] ?? '';
+                  const attachReadyChecked =
+                    clarificationAttachReadyById[clar.clarificationId] !== false;
+                  const isSubmittingClar = answeringClarificationId === clar.clarificationId;
+                  const clarError = clarificationErrorById[clar.clarificationId];
+                  const clarDisabled =
+                    answeringClarificationId !== null || companyStopped || !canUseDesk;
+
+                  return (
+                    <div
+                      key={clar.clarificationId}
+                      className="fw-clarification-card"
+                      role="region"
+                      aria-label="需要你补充信息才能继续"
+                    >
+                      <div className="fw-clarification-head">
+                        <div className="fw-clarification-head-left">
+                          <span className="pill pill-amber">需要你补充信息才能继续</span>
+                          <strong className="fw-clarification-step">{clar.stepTitle}</strong>
+                          <span className="pill pill-muted fw-mini-badge">
+                            方案 v{clar.planVersion}
+                          </span>
+                        </div>
+                        {clar.createdAtIso.trim().length > 0 && (
+                          <span className="founder-deliverable-time">
+                            {formatChineseTime(clar.createdAtIso)}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="fw-clarification-question">{clar.question}</div>
+
+                      {clar.rationale.trim().length > 0 && (
+                        <div className="fw-clarification-meta-row">
+                          <span className="founder-detail-label">为什么这会影响执行：</span>
+                          <span>{clar.rationale}</span>
+                        </div>
+                      )}
+
+                      {clar.options.length > 0 && (
+                        <div className="fw-clarification-options">
+                          <div className="founder-detail-label">可快速选择或点击填入：</div>
+                          <div className="founder-starter-chips">
+                            {clar.options.map((opt, optIdx) => (
+                              <button
+                                key={`${clar.clarificationId}-opt-${optIdx}`}
+                                type="button"
+                                className="founder-chip founder-chip-followup"
+                                disabled={clarDisabled}
+                                onClick={() => {
+                                  setClarificationDraftById((prev) => ({
+                                    ...prev,
+                                    [clar.clarificationId]:
+                                      (prev[clar.clarificationId] ?? '').trim().length > 0
+                                        ? `${prev[clar.clarificationId]}\n${opt}`
+                                        : opt,
+                                  }));
+                                  clarificationInputRefs.current.get(clar.clarificationId)?.focus();
+                                }}
+                              >
+                                {opt}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {clar.requiredMaterials.length > 0 && (
+                        <div className="fw-clarification-materials">
+                          <span className="founder-detail-label">建议补充的材料：</span>
+                          <span>{clar.requiredMaterials.join('、')}</span>
+                        </div>
+                      )}
+
+                      {clar.resumeHint.trim().length > 0 && (
+                        <div className="fw-clarification-meta-row">
+                          <span className="founder-detail-label">回答后如何继续：</span>
+                          <span>{clar.resumeHint}</span>
+                        </div>
+                      )}
+
+                      <textarea
+                        ref={(el) => {
+                          if (el !== null) {
+                            clarificationInputRefs.current.set(clar.clarificationId, el);
+                          } else {
+                            clarificationInputRefs.current.delete(clar.clarificationId);
+                          }
+                        }}
+                        className="founder-review-textarea"
+                        rows={3}
+                        disabled={clarDisabled}
+                        value={draftVal}
+                        placeholder="请输入你的补充说明或决策；如需上传材料，可先在左侧添加素材后勾选随回答附带..."
+                        onChange={(e) => {
+                          const nextVal = e.target.value;
+                          setClarificationDraftById((prev) => ({
+                            ...prev,
+                            [clar.clarificationId]: nextVal,
+                          }));
+                        }}
+                      />
+
+                      {readyUploadCount > 0 && (
+                        <label className="fw-clarification-attach-check">
+                          <input
+                            type="checkbox"
+                            checked={attachReadyChecked}
+                            disabled={clarDisabled}
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              setClarificationAttachReadyById((prev) => ({
+                                ...prev,
+                                [clar.clarificationId]: checked,
+                              }));
+                            }}
+                          />
+                          <span>同时附带左侧输入框已上传的 {readyUploadCount} 个素材</span>
+                        </label>
+                      )}
+
+                      {clarError !== undefined && (
+                        <div className="banner-warn">{clarError}</div>
+                      )}
+
+                      <div className="founder-step-actions">
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          disabled={clarDisabled}
+                          onClick={() => void handleAnswerClarification(clar)}
+                        >
+                          {isSubmittingClar ? '提交中...' : '提交回答并继续执行'}
+                        </button>
+                        {canUseDesk && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={clarDisabled}
+                            onClick={() => fileInputRef.current?.click()}
+                          >
+                            + 上传补充材料
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
             {deliverables.goal.trim().length > 0 && (
               <div className="founder-detail-section">
                 <div className="founder-detail-label">核心目标</div>
@@ -3009,6 +4310,10 @@ export function FounderWorkspace({
                   verifyingStepId !== null || taskActionBusyId !== null || companyStopped;
                 const stepMedia = step.mediaDeliverables ?? [];
                 const hasMediaDeliverables = stepMedia.length > 0;
+                const stepSources = step.sources ?? [];
+                const stepChecks = step.acceptanceChecks ?? [];
+                const stepLimitations = step.limitations ?? [];
+                const stepDiagnostics = step.diagnostics ?? null;
 
                 return (
                   <div key={step.stepId} className="founder-deliverable-card">
@@ -3025,6 +4330,15 @@ export function FounderWorkspace({
                         交付时间：{formatChineseTime(step.submittedAtIso)}
                       </div>
                     )}
+
+                    {step.blockedNextAction !== undefined &&
+                      step.blockedNextAction !== null &&
+                      step.blockedNextAction.trim().length > 0 && (
+                        <div className="fw-step-blocked-callout" role="alert">
+                          <strong>当前步骤已阻塞 · 下一步建议：</strong>
+                          <span>{step.blockedNextAction}</span>
+                        </div>
+                      )}
 
                     {step.summary !== null && step.summary.trim().length > 0 && (
                       <div className="founder-deliverable-summary">
@@ -3076,6 +4390,156 @@ export function FounderWorkspace({
                           ))}
                         </div>
                       </div>
+                    )}
+
+                    {/* Sources & Citations */}
+                    {stepSources.length > 0 && (
+                      <div className="fw-sources-section">
+                        <div className="founder-detail-label">
+                          来源与引用证据（{stepSources.length}）
+                        </div>
+                        <div className="fw-sources-list">
+                          {stepSources.map((source, sIdx) => {
+                            const kindBadge = formatSourceKindBadge(source.kind);
+                            return (
+                              <div key={`${step.stepId}-src-${source.id}-${sIdx}`} className="fw-source-item">
+                                <div className="fw-source-head">
+                                  <span className={`pill fw-mini-badge ${kindBadge.pillClass}`}>
+                                    {kindBadge.label}
+                                  </span>
+                                  <strong className="fw-source-title">{source.title}</strong>
+                                  {source.version !== undefined && source.version !== null && (
+                                    <span className="fw-source-meta">v{source.version}</span>
+                                  )}
+                                  {source.timestampIso !== undefined &&
+                                    source.timestampIso !== null &&
+                                    source.timestampIso.trim().length > 0 && (
+                                      <span className="fw-source-meta">
+                                        {formatChineseTime(source.timestampIso)}
+                                      </span>
+                                    )}
+                                </div>
+                                {source.sourceRef !== undefined &&
+                                  source.sourceRef !== null &&
+                                  source.sourceRef.trim().length > 0 &&
+                                  source.sourceRef.trim() !== source.title.trim() && (
+                                    <div className="fw-source-ref">来源标识：{source.sourceRef}</div>
+                                  )}
+                                {source.excerptSummary !== undefined &&
+                                  source.excerptSummary !== null &&
+                                  source.excerptSummary.trim().length > 0 && (
+                                    <div className="fw-source-excerpt">{source.excerptSummary}</div>
+                                  )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Acceptance Criteria Checks */}
+                    {stepChecks.length > 0 && (
+                      <div className="fw-checks-section">
+                        <div className="founder-detail-label">验收标准核验</div>
+                        <div className="fw-checks-list">
+                          {stepChecks.map((check, cIdx) => {
+                            const checkBadge = formatAcceptanceCheckBadge(check.status);
+                            return (
+                              <div
+                                key={`${step.stepId}-chk-${cIdx}`}
+                                className={`fw-check-item ${checkBadge.className}`}
+                              >
+                                <div className="fw-check-top">
+                                  <span className="fw-check-badge">
+                                    {checkBadge.icon} {checkBadge.label}
+                                  </span>
+                                  <span className="fw-check-criterion">{check.criterion}</span>
+                                </div>
+                                {check.detail.trim().length > 0 && (
+                                  <div className="fw-check-detail">{check.detail}</div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Known Limitations / Unfinished Items */}
+                    {stepLimitations.length > 0 && (
+                      <div className="fw-limitations-section">
+                        <div className="founder-detail-label">已知限制 / 未完成事项</div>
+                        <ul className="fw-limitations-list">
+                          {stepLimitations.map((limitation, lIdx) => (
+                            <li key={`${step.stepId}-lim-${lIdx}`}>{limitation}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                    {/* Step Plan Version & Cost Footer + Collapsed Technical Diagnostics */}
+                    {(step.planVersion !== undefined ||
+                      (step.actualCostUsdFormatted !== undefined &&
+                        step.actualCostUsdFormatted !== null &&
+                        step.actualCostUsdFormatted.trim().length > 0)) && (
+                      <div className="fw-step-footer-meta">
+                        {step.planVersion !== undefined && <span>方案 v{step.planVersion}</span>}
+                        {step.actualCostUsdFormatted !== undefined &&
+                          step.actualCostUsdFormatted !== null &&
+                          step.actualCostUsdFormatted.trim().length > 0 && (
+                            <span>实际费用：{step.actualCostUsdFormatted}</span>
+                          )}
+                      </div>
+                    )}
+
+                    {stepDiagnostics !== null && (
+                      <details className="fw-diagnostics-drawer">
+                        <summary className="fw-diagnostics-summary">展开查看技术诊断详情</summary>
+                        <div className="fw-diagnostics-grid">
+                          <div>
+                            <span className="fw-diag-k">执行角色</span>
+                            <span className="fw-diag-v">
+                              {stepDiagnostics.executorRole ?? '未指定'}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="fw-diag-k">派单依据</span>
+                            <span className="fw-diag-v">{stepDiagnostics.selectionReason}</span>
+                          </div>
+                          <div>
+                            <span className="fw-diag-k">策略摘要</span>
+                            <span className="fw-diag-v">
+                              {stepDiagnostics.strategySummary ?? '默认路由'}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="fw-diag-k">执行经验检索</span>
+                            <span className="fw-diag-v">
+                              {stepDiagnostics.ragStatus ?? '未记录'}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="fw-diag-k">步骤 / 纪元</span>
+                            <span className="fw-diag-v mono">
+                              {stepDiagnostics.stepId} · epoch {stepDiagnostics.epoch}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="fw-diag-k">产出标识</span>
+                            <span className="fw-diag-v mono">
+                              {stepDiagnostics.artifactId ?? '无'}
+                            </span>
+                          </div>
+                          {step.blockedCode !== undefined &&
+                            step.blockedCode !== null &&
+                            step.blockedCode.trim().length > 0 && (
+                              <div>
+                                <span className="fw-diag-k">阻塞代码</span>
+                                <span className="fw-diag-v mono">{step.blockedCode}</span>
+                              </div>
+                            )}
+                        </div>
+                      </details>
                     )}
 
                     {step.verificationNotes !== undefined &&
@@ -3161,6 +4625,24 @@ export function FounderWorkspace({
                 );
               })}
             </div>
+
+            {supersededSteps.length > 0 && (
+              <details className="fw-superseded-details">
+                <summary className="fw-diagnostics-summary">
+                  历史方案已替换 / 取消步骤（{supersededSteps.length}）
+                </summary>
+                <div className="fw-superseded-list">
+                  {supersededSteps.map((oldStep) => (
+                    <div key={oldStep.stepId} className="fw-superseded-item">
+                      <span>{oldStep.title}</span>
+                      <span className="fw-source-meta">
+                        方案 v{oldStep.planVersion} · {oldStep.status}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </details>
+            )}
 
             {/* Task-Level Action Footer */}
             <div className="founder-task-actions">
@@ -3633,6 +5115,310 @@ export function FounderWorkspace({
                     </div>
                   )}
 
+                  {(turn.mode === 'clarification_answered' ||
+                    (turn.clarificationAnsweredId !== undefined &&
+                      turn.clarificationAnsweredId !== null)) && (
+                    <div className="fw-clarification-answered-pill">
+                      ✓ 已记录你的补充说明，原步骤已恢复继续执行
+                    </div>
+                  )}
+
+                  {turn.mode === 'approval_guidance' && (
+                    <div className="fw-guidance-banner">
+                      涉及高风险操作不会通过对话自动同意。请前往右侧「待你拍板」核对内容后，点击对应项的「同意执行」。
+                    </div>
+                  )}
+
+                  {turn.capabilityBlockers !== undefined && turn.capabilityBlockers.length > 0 && (
+                    <div className="fw-blocker-card" role="region" aria-label="能力缺口与替代建议">
+                      <div className="fw-blocker-head">
+                        <span className="pill pill-crimson fw-mini-badge">能力缺口与替代建议</span>
+                      </div>
+                      <div className="fw-blocker-list">
+                        {turn.capabilityBlockers.map((blocker, bIdx) => (
+                          <div key={`${turn.id}-blk-${bIdx}`} className="fw-blocker-item">
+                            <div className="fw-blocker-cap">{blocker.capability}</div>
+                            <div className="fw-blocker-row">
+                              <span className="founder-detail-label">受阻原因：</span>
+                              <span>{blocker.reason}</span>
+                            </div>
+                            <div className="fw-blocker-row">
+                              <span className="founder-detail-label">替代建议：</span>
+                              <span>{blocker.alternative}</span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {turn.taskControlSuggestion !== undefined &&
+                    turn.taskControlSuggestion !== null && (() => {
+                      const suggestion = turn.taskControlSuggestion;
+                      const suggestionTaskId =
+                        turn.focusTaskId ??
+                        (activeThread?.kind === 'task' ? activeThread.taskId : null) ??
+                        selectedTaskId;
+                      const isConfirmingSuggestedCancel =
+                        confirmCancelSuggestionTurnId === turn.id;
+                      const suggestionDisabled =
+                        suggestionTaskId === null ||
+                        taskActionBusyId !== null ||
+                        verifyingStepId !== null ||
+                        companyStopped ||
+                        !canUseDesk;
+
+                      return (
+                        <div className="fw-control-suggestion-card">
+                          <div className="fw-control-suggestion-copy">
+                            <span className="pill pill-sky fw-mini-badge">任务控制建议</span>
+                            <span>{suggestion.reason}</span>
+                          </div>
+                          <div className="fw-control-suggestion-actions">
+                            {suggestion.action === 'cancel' ? (
+                              isConfirmingSuggestedCancel ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="btn btn-danger btn-sm"
+                                    disabled={suggestionDisabled}
+                                    onClick={() => {
+                                      if (suggestionTaskId !== null) {
+                                        void handleConfirmCancelTask(
+                                          suggestionTaskId,
+                                          undefined,
+                                          suggestion.reason,
+                                        );
+                                      }
+                                    }}
+                                  >
+                                    {taskActionBusyId === suggestionTaskId
+                                      ? '正在取消...'
+                                      : '再次确认取消任务'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm"
+                                    onClick={() => setConfirmCancelSuggestionTurnId(null)}
+                                  >
+                                    取消
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="btn btn-danger btn-sm"
+                                  disabled={suggestionDisabled}
+                                  onClick={() => setConfirmCancelSuggestionTurnId(turn.id)}
+                                >
+                                  {formatTaskControlActionLabel(suggestion.action)}
+                                </button>
+                              )
+                            ) : (
+                              <button
+                                type="button"
+                                className={`btn btn-sm ${
+                                  suggestion.action === 'resume' ? 'btn-emerald' : 'btn-primary'
+                                }`}
+                                disabled={suggestionDisabled}
+                                onClick={() => {
+                                  if (suggestionTaskId !== null) {
+                                    void handlePauseOrResumeTask(
+                                      suggestionTaskId,
+                                      suggestion.action === 'resume' ? 'resume' : 'pause',
+                                    );
+                                  }
+                                }}
+                              >
+                                {taskActionBusyId === suggestionTaskId
+                                  ? '处理中...'
+                                  : formatTaskControlActionLabel(suggestion.action)}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })()}
+
+                  {turn.planRevision !== undefined &&
+                    turn.planRevision !== null && (() => {
+                      const rev = turn.planRevision;
+                      const applied = appliedReplanByTurnId[turn.id];
+                      const replanError = replanErrorByTurnId[turn.id];
+                      const isApplying = replanningTurnId === turn.id;
+                      const revTaskId =
+                        turn.focusTaskId ??
+                        (activeThread?.kind === 'task' ? activeThread.taskId : null) ??
+                        selectedTaskId;
+                      const removedKeys = [
+                        ...rev.cancelStepKeys,
+                        ...(rev.supersedeStepKeys ?? []),
+                      ];
+
+                      return (
+                        <div
+                          className="fw-revision-card"
+                          role="region"
+                          aria-label="方案变更确认"
+                        >
+                          <div className="founder-proposal-header">
+                            <div className="fw-proposal-header-left">
+                              <span className="founder-proposal-badge">方案变更确认</span>
+                              {rev.addedDimensions !== undefined &&
+                                rev.addedDimensions.length > 0 &&
+                                rev.addedDimensions.map((dim, dIdx) => (
+                                  <span
+                                    key={`${turn.id}-dim-${dIdx}`}
+                                    className="pill pill-sky fw-mini-badge"
+                                  >
+                                    + {dim}
+                                  </span>
+                                ))}
+                            </div>
+                            {applied !== undefined ? (
+                              <span className="pill pill-emerald">
+                                已升级至方案 v{applied.planVersion}
+                              </span>
+                            ) : (
+                              <span className="pill pill-amber">待确认变更</span>
+                            )}
+                          </div>
+
+                          <div className="fw-revision-summary">{rev.summary}</div>
+
+                          {rev.impactSummary.trim().length > 0 && (
+                            <div className="fw-revision-impact">
+                              <span className="founder-detail-label">影响说明：</span>
+                              <span>{rev.impactSummary}</span>
+                            </div>
+                          )}
+
+                          {rev.willInvalidateApprovals === true && (
+                            <div className="fw-revision-warn" role="alert">
+                              旧的待审批事项将自动作废，避免参数错配
+                            </div>
+                          )}
+
+                          {rev.newGoal !== undefined &&
+                            rev.newGoal !== null &&
+                            rev.newGoal.trim().length > 0 && (
+                              <div className="fw-revision-meta-block">
+                                <div className="founder-detail-label">更新后目标</div>
+                                <div className="founder-detail-text">{rev.newGoal}</div>
+                              </div>
+                            )}
+
+                          {rev.newAcceptanceCriteria !== undefined &&
+                            rev.newAcceptanceCriteria.length > 0 && (
+                              <div className="fw-revision-meta-block">
+                                <div className="founder-detail-label">更新后验收标准</div>
+                                <ul className="founder-criteria-list">
+                                  {rev.newAcceptanceCriteria.map((ac, acIdx) => (
+                                    <li key={`${turn.id}-rev-ac-${acIdx}`}>{ac}</li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+
+                          <div className="fw-revision-diff-grid">
+                            {rev.reuseStepKeys.length > 0 && (
+                              <div className="fw-revision-diff-group fw-revision-step-reused">
+                                <div className="fw-revision-diff-label">
+                                  保留复用（{rev.reuseStepKeys.length}）
+                                </div>
+                                <ul>
+                                  {rev.reuseStepKeys.map((key, kIdx) => (
+                                    <li key={`${turn.id}-reuse-${kIdx}`}>
+                                      {resolveStepDisplayName(revTaskId, key)}
+                                    </li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+
+                            {rev.addSteps.length > 0 && (
+                              <div className="fw-revision-diff-group fw-revision-step-added">
+                                <div className="fw-revision-diff-label">
+                                  新增 / 更新（{rev.addSteps.length}）
+                                </div>
+                                <ul>
+                                  {rev.addSteps.map((step, sIdx) => (
+                                    <li key={`${turn.id}-add-${sIdx}`}>
+                                      <span>{step.title}</span>
+                                      {step.intensity !== undefined && (
+                                        <span className="fw-source-meta">
+                                          {' '}
+                                          · {INTENSITY_LABELS[step.intensity]}
+                                        </span>
+                                      )}
+                                      {step.dimensions !== undefined &&
+                                        step.dimensions.length > 0 && (
+                                          <span className="fw-source-meta">
+                                            {' '}
+                                            [{step.dimensions.join(' / ')}]
+                                          </span>
+                                        )}
+                                    </li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+
+                            {removedKeys.length > 0 && (
+                              <div className="fw-revision-diff-group fw-revision-step-cancelled">
+                                <div className="fw-revision-diff-label">
+                                  取消 / 替换（{removedKeys.length}）
+                                </div>
+                                <ul>
+                                  {removedKeys.map((key, rIdx) => (
+                                    <li key={`${turn.id}-cancel-${rIdx}`}>
+                                      {resolveStepDisplayName(revTaskId, key)}
+                                    </li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+                          </div>
+
+                          {replanError !== undefined && (
+                            <div className="banner-warn">{replanError}</div>
+                          )}
+
+                          {applied !== undefined ? (
+                            <div className="fw-revision-applied-banner">
+                              已升级至方案 v{applied.planVersion} 并继续执行
+                              {applied.invalidatedApprovalsCount > 0
+                                ? `（已自动作废 ${applied.invalidatedApprovalsCount} 项旧审批）`
+                                : ''}
+                            </div>
+                          ) : (
+                            <div className="founder-proposal-actions">
+                              <button
+                                type="button"
+                                className="btn btn-emerald btn-sm"
+                                disabled={
+                                  replanningTurnId !== null ||
+                                  companyStopped ||
+                                  !canUseDesk ||
+                                  revTaskId === null
+                                }
+                                onClick={() => void handleApplyPlanRevision(turn)}
+                              >
+                                {isApplying
+                                  ? '正在更新计划...'
+                                  : '确认更新计划并继续执行'}
+                              </button>
+                              {revTaskId === null && (
+                                <span className="founder-hint-muted">
+                                  请先在右侧选中对应任务再确认更新
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+
                   {turn.followUpQuestions !== undefined && turn.followUpQuestions.length > 0 && (
                     <div className="founder-followup-block">
                       <div className="founder-sub-label">可点击快速补充说明：</div>
@@ -4019,6 +5805,56 @@ export function FounderWorkspace({
           </div>
         )}
 
+        {activeThreadOpenClarifications.length > 0 && (() => {
+          const primaryClar = activeThreadOpenClarifications[0];
+          if (primaryClar === undefined) {
+            return null;
+          }
+          return (
+            <div className="fw-composer-clarification-strip" role="status">
+              <div className="fw-composer-clarification-top">
+                <div className="fw-composer-clarification-title">
+                  <span className="pill pill-amber fw-mini-badge">
+                    等待你补充（{activeThreadOpenClarifications.length}）
+                  </span>
+                  <strong>{primaryClar.stepTitle}：</strong>
+                  <span>{primaryClar.question}</span>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() =>
+                    handleFocusClarificationCard(primaryClar.taskId, primaryClar.clarificationId)
+                  }
+                >
+                  去右侧卡片回复
+                </button>
+              </div>
+              {primaryClar.options.length > 0 && (
+                <div className="fw-composer-clarification-chips">
+                  {primaryClar.options.slice(0, 4).map((opt, idx) => (
+                    <button
+                      key={`strip-opt-${primaryClar.clarificationId}-${idx}`}
+                      type="button"
+                      className="founder-chip founder-chip-followup"
+                      disabled={!canUseDesk || sendingChat}
+                      onClick={() => {
+                        setComposerText(opt);
+                        composerInputRef.current?.focus();
+                      }}
+                    >
+                      {opt}
+                    </button>
+                  ))}
+                  <span className="founder-hint-muted">
+                    也可直接在此输入框回答，系统会自动唤醒原步骤继续执行
+                  </span>
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
         <form
           className={`founder-composer ${isDragOver ? 'fw-composer-dragover' : ''}`}
           onDragEnter={handleComposerDragEnter}
@@ -4225,28 +6061,70 @@ export function FounderWorkspace({
             )}
 
             <div className="founder-approval-list">
-              {approvals.map((item) => (
-                <div key={item.approvalId} className="founder-approval-item">
-                  <div className="founder-approval-copy">
-                    <div className="founder-approval-summary">
-                      {item.businessSummary !== undefined && item.businessSummary.trim().length > 0
-                        ? item.businessSummary
-                        : '待确认的高风险操作'}
+              {approvals.map((item) => {
+                const preview = item.businessPreview ?? null;
+                const previewKindBadge =
+                  preview !== null ? formatApprovalPreviewKind(preview.kind) : null;
+
+                return (
+                  <div key={item.approvalId} className="founder-approval-item">
+                    <div className="founder-approval-copy">
+                      {preview !== null ? (
+                        <div className="fw-approval-preview">
+                          <div className="fw-approval-preview-head">
+                            {previewKindBadge !== null && (
+                              <span className={`pill fw-mini-badge ${previewKindBadge.pillClass}`}>
+                                {previewKindBadge.label}
+                              </span>
+                            )}
+                            <strong className="founder-approval-summary">{preview.title}</strong>
+                          </div>
+                          {preview.summary.trim().length > 0 && (
+                            <div className="fw-approval-preview-summary">{preview.summary}</div>
+                          )}
+                          {preview.fields.length > 0 && (
+                            <div className="fw-approval-preview-fields">
+                              {preview.fields.map((field, fIdx) => (
+                                <div
+                                  key={`${item.approvalId}-pf-${fIdx}`}
+                                  className={`fw-approval-preview-field ${
+                                    field.multiline ? 'fw-approval-preview-field-multiline' : ''
+                                  }`}
+                                >
+                                  <span className="fw-approval-field-label">{field.label}</span>
+                                  {field.multiline ? (
+                                    <pre className="fw-approval-preview-pre">{field.value}</pre>
+                                  ) : (
+                                    <span className="fw-approval-field-value">{field.value}</span>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="founder-approval-summary">
+                          {item.businessSummary !== undefined &&
+                          item.businessSummary.trim().length > 0
+                            ? item.businessSummary
+                            : '待确认的高风险操作'}
+                        </div>
+                      )}
+                      <div className="founder-approval-meta">
+                        有效期至 {formatChineseTime(item.expiresAt)}
+                      </div>
                     </div>
-                    <div className="founder-approval-meta">
-                      有效期至 {formatChineseTime(item.expiresAt)}
-                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-emerald btn-sm"
+                      disabled={approvingId !== null || companyStopped}
+                      onClick={() => void handleApproveDecision(item)}
+                    >
+                      {approvingId === item.approvalId ? '提交中...' : '同意执行'}
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    className="btn btn-emerald btn-sm"
-                    disabled={approvingId !== null || companyStopped}
-                    onClick={() => void handleApproveDecision(item)}
-                  >
-                    {approvingId === item.approvalId ? '提交中...' : '同意执行'}
-                  </button>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         )}
@@ -4284,35 +6162,51 @@ export function FounderWorkspace({
                         activeThread?.title ??
                         '历史任务'}
                     </span>
-                    <span
-                      className={`pill ${
-                        getTaskStatusBadge(
-                          pinnedLegacyDeliverables?.status ??
-                            pinnedLegacyThreadItem?.status ??
-                            activeThreadTaskStatus,
-                          {
-                            businessStatus:
-                              pinnedLegacyDeliverables?.businessStatus ??
-                              pinnedLegacyThreadItem?.businessStatus ??
-                              activeThreadTaskBusinessStatus,
-                          },
-                        ).pillClass
-                      }`}
-                    >
-                      {
-                        getTaskStatusBadge(
-                          pinnedLegacyDeliverables?.status ??
-                            pinnedLegacyThreadItem?.status ??
-                            activeThreadTaskStatus,
-                          {
-                            businessStatus:
-                              pinnedLegacyDeliverables?.businessStatus ??
-                              pinnedLegacyThreadItem?.businessStatus ??
-                              activeThreadTaskBusinessStatus,
-                          },
-                        ).label
-                      }
-                    </span>
+                    <div className="fw-task-badges">
+                      {pinnedLegacyDeliverables?.planVersion !== undefined && (
+                        <span className="pill pill-muted fw-mini-badge">
+                          方案 v{pinnedLegacyDeliverables.planVersion}
+                        </span>
+                      )}
+                      {pinnedLegacyDeliverables?.paused === true && (
+                        <span className="pill pill-amber fw-mini-badge">已暂停</span>
+                      )}
+                      {(pinnedLegacyDeliverables?.openClarifications?.length ?? 0) > 0 && (
+                        <span className="pill pill-amber fw-mini-badge">等待你补充</span>
+                      )}
+                      {(pinnedLegacyDeliverables?.blockedReason ?? '').trim().length > 0 && (
+                        <span className="pill pill-crimson fw-mini-badge">已阻塞</span>
+                      )}
+                      <span
+                        className={`pill ${
+                          getTaskStatusBadge(
+                            pinnedLegacyDeliverables?.status ??
+                              pinnedLegacyThreadItem?.status ??
+                              activeThreadTaskStatus,
+                            {
+                              businessStatus:
+                                pinnedLegacyDeliverables?.businessStatus ??
+                                pinnedLegacyThreadItem?.businessStatus ??
+                                activeThreadTaskBusinessStatus,
+                            },
+                          ).pillClass
+                        }`}
+                      >
+                        {
+                          getTaskStatusBadge(
+                            pinnedLegacyDeliverables?.status ??
+                              pinnedLegacyThreadItem?.status ??
+                              activeThreadTaskStatus,
+                            {
+                              businessStatus:
+                                pinnedLegacyDeliverables?.businessStatus ??
+                                pinnedLegacyThreadItem?.businessStatus ??
+                                activeThreadTaskBusinessStatus,
+                            },
+                          ).label
+                        }
+                      </span>
+                    </div>
                   </div>
                   <div className="founder-task-meta">
                     <span>
@@ -4361,6 +6255,12 @@ export function FounderWorkspace({
                   loadingDeliverableTaskId === task.taskId && deliverables === undefined;
                 const deliverableError = deliverableErrorByTask[task.taskId];
                 const taskNotice = taskNoticeByTask[task.taskId];
+                const planVersion = deliverables?.planVersion ?? task.planVersion;
+                const isPaused = deliverables?.paused ?? task.paused ?? false;
+                const hasOpenClarifications =
+                  (deliverables?.openClarifications?.length ?? 0) > 0;
+                const isBlocked =
+                  (deliverables?.blockedReason ?? task.blockedReason ?? '').trim().length > 0;
 
                 return (
                   <article
@@ -4377,7 +6277,23 @@ export function FounderWorkspace({
                     >
                       <div className="founder-task-card-top">
                         <span className="founder-task-title">{task.title}</span>
-                        <span className={`pill ${badge.pillClass}`}>{badge.label}</span>
+                        <div className="fw-task-badges">
+                          {planVersion !== undefined && (
+                            <span className="pill pill-muted fw-mini-badge">
+                              方案 v{planVersion}
+                            </span>
+                          )}
+                          {isPaused && (
+                            <span className="pill pill-amber fw-mini-badge">已暂停</span>
+                          )}
+                          {hasOpenClarifications && (
+                            <span className="pill pill-amber fw-mini-badge">等待你补充</span>
+                          )}
+                          {isBlocked && (
+                            <span className="pill pill-crimson fw-mini-badge">已阻塞</span>
+                          )}
+                          <span className={`pill ${badge.pillClass}`}>{badge.label}</span>
+                        </div>
                       </div>
                       <div className="founder-task-meta">
                         <span>

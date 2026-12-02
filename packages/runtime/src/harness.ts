@@ -294,6 +294,39 @@ export interface KernelRegisterArtifactResult {
   readonly byteLength: string;
 }
 
+export interface KernelSubmitClarificationInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly taskId?: TaskId;
+  readonly stepId: StepId;
+  readonly runId: RunId;
+  readonly leaseId: LeaseId;
+  readonly fencingEpoch: number;
+  readonly idempotencyKey: string;
+  readonly anchorId: string;
+  readonly anchorSequence: string;
+  readonly threadId?: string | null;
+  readonly question: string;
+  readonly rationale: string;
+  readonly options?: readonly string[];
+  readonly requiredMaterials?: readonly string[];
+  readonly resumeHint?: string;
+  readonly correlationKey: string;
+  readonly deadlineMs?: number;
+  readonly checkpointPayload?: Record<string, unknown>;
+  readonly checkpointArtifactId?: string | null;
+}
+
+export interface KernelSubmitClarificationResult {
+  readonly clarificationId: string;
+  readonly waitId: string;
+  readonly waitState: 'PENDING' | 'CONSUMED' | 'EXPIRED' | 'CANCELLED';
+  readonly stepStatus: StepStatus;
+  readonly runStatus: RunStatus;
+  readonly correlationKey: string;
+  readonly checkpointId: string | null;
+}
+
 /**
  * Narrow hexagonal port decoupling `@opc/runtime` from `@opc/kernel` and PostgreSQL.
  */
@@ -303,6 +336,9 @@ export interface RuntimeKernelPort {
   saveCheckpoint(input: KernelSaveCheckpointInput): Promise<KernelSaveCheckpointResult>;
   registerWait(input: KernelRegisterWaitInput): Promise<KernelRegisterWaitResult>;
   submitStepResult(input: KernelSubmitStepResultInput): Promise<KernelSubmitStepResultOutput>;
+  submitClarificationRequest?: (
+    input: KernelSubmitClarificationInput,
+  ) => Promise<KernelSubmitClarificationResult>;
   requestGatewaySlot(input: KernelRequestGatewaySlotInput): Promise<KernelRequestGatewaySlotResult>;
   markTicketHandoff(input: KernelMarkTicketHandoffInput): Promise<KernelMarkTicketHandoffResult>;
   releaseOrObserveTicket(
@@ -335,6 +371,16 @@ export const ModelDecisionSchema = z.discriminatedUnion('type', [
       estimatedCostMicroUsd: z
         .union([z.string().regex(/^\d+$/), z.number().int().nonnegative()])
         .optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('ask_user'),
+      question: z.string().trim().min(1).max(1000),
+      rationale: z.string().trim().min(1).max(1000),
+      options: z.array(z.string().trim().min(1).max(200)).max(6).optional(),
+      requiredMaterials: z.array(z.string().trim().min(1).max(200)).max(6).optional(),
+      resumeHint: z.string().trim().min(1).max(400).optional(),
     })
     .strict(),
   z
@@ -409,6 +455,7 @@ export interface HarnessExecuteStepInput {
   readonly actorPrincipalId: PrincipalId;
   readonly reconcilerPrincipalId?: PrincipalId;
   readonly stepId: StepId;
+  readonly threadId?: string | null;
   readonly claimIdempotencyKey?: string;
   readonly leaseTtlMs?: number;
   readonly providerAccountId?: string | null;
@@ -476,6 +523,20 @@ export type HarnessExecutionResult =
       readonly actionIntentId: ActionId;
       readonly approvalId: ApprovalId | null;
       readonly waitId: string;
+      readonly checkpointId: string;
+      readonly totalModelCostMicroUsd: MicroUsd;
+      readonly totalToolCostMicroUsd: MicroUsd;
+      readonly modelCalls: number;
+    }
+  | {
+      readonly status: 'WAITING_CLARIFICATION';
+      readonly taskId: TaskId;
+      readonly stepId: StepId;
+      readonly runId: RunId;
+      readonly leaseId: LeaseId;
+      readonly clarificationId: string;
+      readonly waitId: string;
+      readonly correlationKey: string;
       readonly checkpointId: string;
       readonly totalModelCostMicroUsd: MicroUsd;
       readonly totalToolCostMicroUsd: MicroUsd;
@@ -805,6 +866,41 @@ export class AgentHarness {
     checkpointState: HarnessCheckpointState,
   ): Promise<HarnessExecutionResult> {
     const { toolName, toolArgs } = resolveT0ToolRequest(claim);
+    const tools = await this.#mcpGateway.listTools();
+    const descriptor = tools.find((tool) => tool.name === toolName);
+    if (descriptor === undefined) {
+      throw new OpcError(
+        'NOT_FOUND_OR_FORBIDDEN',
+        `Deterministic T0 tool "${toolName}" is not registered`,
+        { stepId: claim.stepId, toolName },
+      );
+    }
+    if (descriptor.riskTier !== 'T0' || descriptor.idempotent !== true) {
+      throw new OpcError(
+        'FORBIDDEN',
+        `Tool "${toolName}" is not eligible for deterministic T0 execution`,
+        {
+          stepId: claim.stepId,
+          toolName,
+          riskTier: descriptor.riskTier,
+          idempotent: descriptor.idempotent,
+        },
+      );
+    }
+    const gatewayWithCheck = this.#mcpGateway as McpGatewayPort & {
+      readonly isDeterministicReadOnlyTool?: (name: string) => boolean;
+    };
+    if (
+      typeof gatewayWithCheck.isDeterministicReadOnlyTool === 'function' &&
+      !gatewayWithCheck.isDeterministicReadOnlyTool(toolName)
+    ) {
+      throw new OpcError(
+        'FORBIDDEN',
+        `Tool "${toolName}" is not a deterministic read-only T0 tool`,
+        { stepId: claim.stepId, toolName },
+      );
+    }
+
     const logicalId = input.artifactLogicalId ?? `step-${claim.stepId}-output`;
     let totalToolCost = BigInt(checkpointState.totalToolCostMicroUsd);
     const totalModelCost = BigInt(checkpointState.totalModelCostMicroUsd);
@@ -905,6 +1001,26 @@ export class AgentHarness {
     };
   }
 
+  #buildCheckpointPayload(ctx: MutableLoopContext): Record<string, unknown> {
+    return {
+      schemaVersion: 1,
+      iteration: ctx.iteration,
+      workingState: ctx.workingState,
+      evidenceRefs: ctx.evidenceRefs,
+      episodicHistory: ctx.episodicHistory,
+      completedActionKeys: ctx.completedActionKeys,
+      loopDetectorState: ctx.loopDetector.exportState(),
+      totalModelCostMicroUsd: ctx.totalModelCost.toString(),
+      totalToolCostMicroUsd: ctx.totalToolCost.toString(),
+      modelCalls: ctx.modelCalls,
+      pendingQuotaTicketId: ctx.pendingQuotaTicketId,
+      submittedArtifact: ctx.submittedArtifact,
+      checkpointSeq: ctx.checkpointSeq,
+      slotSeq: ctx.slotSeq,
+      heartbeatSeq: ctx.heartbeatSeq,
+    };
+  }
+
   async #persistLoopCheckpoint(ctx: MutableLoopContext): Promise<string> {
     ctx.checkpointSeq += 1;
     const saved = await this.#kernel.saveCheckpoint({
@@ -916,23 +1032,7 @@ export class AgentHarness {
       leaseId: ctx.claim.leaseId,
       fencingEpoch: ctx.claim.fencingEpoch,
       idempotencyKey: `cp:${ctx.claim.stepId}:${ctx.claim.runId}:${ctx.claim.fencingEpoch}:${ctx.checkpointSeq}`,
-      payload: {
-        schemaVersion: 1,
-        iteration: ctx.iteration,
-        workingState: ctx.workingState,
-        evidenceRefs: ctx.evidenceRefs,
-        episodicHistory: ctx.episodicHistory,
-        completedActionKeys: ctx.completedActionKeys,
-        loopDetectorState: ctx.loopDetector.exportState(),
-        totalModelCostMicroUsd: ctx.totalModelCost.toString(),
-        totalToolCostMicroUsd: ctx.totalToolCost.toString(),
-        modelCalls: ctx.modelCalls,
-        pendingQuotaTicketId: ctx.pendingQuotaTicketId,
-        submittedArtifact: ctx.submittedArtifact,
-        checkpointSeq: ctx.checkpointSeq,
-        slotSeq: ctx.slotSeq,
-        heartbeatSeq: ctx.heartbeatSeq,
-      },
+      payload: this.#buildCheckpointPayload(ctx),
     });
     return saved.checkpointId;
   }
@@ -1384,6 +1484,101 @@ export class AgentHarness {
     };
   }
 
+  async #handleAskUserDecision(
+    ctx: MutableLoopContext,
+    decision: Extract<ModelDecision, { readonly type: 'ask_user' }>,
+  ): Promise<HarnessExecutionResult> {
+    const submitClarification = this.#kernel.submitClarificationRequest;
+    if (submitClarification === undefined) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'Clarification requests are not enabled on this runtime kernel port',
+        { stepId: ctx.claim.stepId },
+      );
+    }
+
+    const options = decision.options ?? [];
+    const requiredMaterials = decision.requiredMaterials ?? [];
+    const signature = buildCanonicalActionSignature({
+      kind: 'ask_user',
+      tool: 'ask_user',
+      args: {
+        question: decision.question,
+        rationale: decision.rationale,
+        options,
+        requiredMaterials,
+      },
+    });
+    const loopCheck = ctx.loopDetector.record(signature);
+    if (loopCheck.looped) {
+      return await this.#buildHaltedLoopResult(ctx, loopCheck.reason!, signature);
+    }
+
+    const clarificationIter = ctx.iteration;
+    const correlationKey = `clarify:${ctx.claim.stepId}:${ctx.claim.runId}:${ctx.claim.fencingEpoch}:${clarificationIter}`;
+    ctx.episodicHistory.push({
+      role: 'assistant',
+      content: canonicalizeJson(decision),
+    });
+    ctx.episodicHistory.push({
+      role: 'user',
+      content: `Waiting for user clarification (${correlationKey}): ${decision.question}`,
+    });
+    ctx.evidenceRefs.push(`clarification:${correlationKey}`);
+    ctx.workingState = {
+      ...ctx.workingState,
+      pendingClarification: {
+        correlationKey,
+        question: decision.question,
+        rationale: decision.rationale,
+        options,
+        requiredMaterials,
+        ...(decision.resumeHint !== undefined ? { resumeHint: decision.resumeHint } : {}),
+      },
+    };
+    ctx.iteration += 1;
+    ctx.checkpointSeq += 1;
+    const checkpointPayload = this.#buildCheckpointPayload(ctx);
+
+    const res = await submitClarification({
+      companyId: ctx.input.companyId,
+      actorPrincipalId: ctx.input.actorPrincipalId,
+      taskId: ctx.claim.taskId,
+      stepId: ctx.claim.stepId,
+      runId: ctx.claim.runId,
+      leaseId: ctx.claim.leaseId,
+      fencingEpoch: ctx.claim.fencingEpoch,
+      idempotencyKey: `clarify:${ctx.claim.stepId}:${ctx.claim.runId}:${ctx.claim.fencingEpoch}:${clarificationIter}`,
+      anchorId: ctx.claim.anchorId,
+      anchorSequence: ctx.claim.anchorSequence,
+      ...(ctx.input.threadId !== undefined ? { threadId: ctx.input.threadId } : {}),
+      question: decision.question,
+      rationale: decision.rationale,
+      ...(decision.options !== undefined ? { options: decision.options } : {}),
+      ...(decision.requiredMaterials !== undefined
+        ? { requiredMaterials: decision.requiredMaterials }
+        : {}),
+      ...(decision.resumeHint !== undefined ? { resumeHint: decision.resumeHint } : {}),
+      correlationKey,
+      checkpointPayload,
+    });
+
+    return {
+      status: 'WAITING_CLARIFICATION',
+      taskId: ctx.claim.taskId,
+      stepId: ctx.claim.stepId,
+      runId: ctx.claim.runId,
+      leaseId: ctx.claim.leaseId,
+      clarificationId: res.clarificationId,
+      waitId: res.waitId,
+      correlationKey: res.correlationKey,
+      checkpointId: res.checkpointId ?? '',
+      totalModelCostMicroUsd: microUsd(ctx.totalModelCost),
+      totalToolCostMicroUsd: microUsd(ctx.totalToolCost),
+      modelCalls: ctx.modelCalls,
+    };
+  }
+
   async #handleCompleteDecision(
     ctx: MutableLoopContext,
     decision: Extract<ModelDecision, { readonly type: 'complete' }>,
@@ -1625,6 +1820,10 @@ export class AgentHarness {
           return haltedOrWait;
         }
         continue;
+      }
+
+      if (decision.type === 'ask_user') {
+        return await this.#handleAskUserDecision(ctx, decision);
       }
 
       return await this.#handleCompleteDecision(ctx, decision);

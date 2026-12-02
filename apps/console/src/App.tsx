@@ -299,6 +299,31 @@ const CONSOLE_TABS: readonly { readonly id: ConsoleTabId; readonly label: string
   { id: 'self-rd', label: 'Self-R&D & Canary' },
 ];
 
+type OpsT0ToolName = 'text.dedupe_lines' | 'text.analyze_sources';
+
+const OPS_T0_TOOL_DEFAULT_ARGS: Readonly<Record<OpsT0ToolName, string>> = {
+  'text.dedupe_lines': JSON.stringify({ text: 'line1\nline1\nline2' }, null, 2),
+  'text.analyze_sources': JSON.stringify(
+    {
+      sources: [
+        {
+          id: 'src-1',
+          title: 'Source A',
+          text: 'Pricing: $99/mo\nSLA: 99.9%',
+        },
+        {
+          id: 'src-2',
+          title: 'Source B',
+          text: 'Pricing: $129/mo\nSLA: 99.95%',
+        },
+      ],
+      dimensions: ['Pricing', 'SLA'],
+    },
+    null,
+    2,
+  ),
+};
+
 function isAbortException(err: unknown): boolean {
   return typeof err === 'object' && err !== null && 'name' in err && err.name === 'AbortError';
 }
@@ -533,7 +558,12 @@ export function App() {
   const [taskTitleInput, setTaskTitleInput] = useState<string>('');
   const [taskGoalInput, setTaskGoalInput] = useState<string>('');
   const [taskStepKeyInput, setTaskStepKeyInput] = useState<string>('step-1');
-  const [taskTierInput, setTaskTierInput] = useState<'T0' | 'T1' | 'T2' | 'T3' | 'T4' | 'T5'>('T0');
+  const [taskTierInput, setTaskTierInput] = useState<'T0' | 'T1' | 'T2' | 'T3' | 'T4' | 'T5'>('T1');
+  const [taskT0CapabilityInput, setTaskT0CapabilityInput] =
+    useState<OpsT0ToolName>('text.dedupe_lines');
+  const [taskT0ArgsJsonInput, setTaskT0ArgsJsonInput] = useState<string>(
+    OPS_T0_TOOL_DEFAULT_ARGS['text.dedupe_lines'],
+  );
 
   const clearM2State = useCallback((): void => {
     ragSeqRef.current += 1;
@@ -1720,12 +1750,46 @@ export function App() {
     if (taskTitleInput.trim().length === 0) {
       return;
     }
+
+    let t0Binding:
+      | {
+          readonly capabilityRef: string;
+          readonly input: Record<string, unknown>;
+        }
+      | undefined;
+
+    if (taskTierInput === 'T0') {
+      const capabilityRef = taskT0CapabilityInput.trim();
+      if (capabilityRef.length === 0) {
+        reportValidationError('T0 steps require a deterministic tool (capabilityRef).');
+        return;
+      }
+      let parsedArgs: unknown;
+      try {
+        parsedArgs = JSON.parse(taskT0ArgsJsonInput);
+      } catch {
+        reportValidationError('T0 Tool Arguments JSON is invalid. Please provide a valid JSON object.');
+        return;
+      }
+      if (typeof parsedArgs !== 'object' || parsedArgs === null || Array.isArray(parsedArgs)) {
+        reportValidationError('T0 Tool Arguments JSON must be a JSON object.');
+        return;
+      }
+      t0Binding = {
+        capabilityRef,
+        input: {
+          arguments: parsedArgs as Record<string, unknown>,
+        },
+      };
+    }
+
     await runMutation(async (tokenForRequest) => {
       await createTaskApi(tokenForRequest, {
         title: taskTitleInput.trim(),
         goal: taskGoalInput.trim(),
         stepKey: taskStepKeyInput.trim() || 'step-1',
         executionTier: taskTierInput,
+        ...(t0Binding !== undefined ? t0Binding : {}),
       });
       if (activeTokenRef.current === tokenForRequest) {
         setTaskTitleInput('');
@@ -2447,7 +2511,7 @@ export function App() {
                         )
                       }
                     >
-                      <option value="T0">T0</option>
+                      <option value="T0">T0 (Deterministic Tool)</option>
                       <option value="T1">T1</option>
                       <option value="T2">T2</option>
                       <option value="T3">T3</option>
@@ -2458,10 +2522,43 @@ export function App() {
                   <button
                     type="submit"
                     className="btn btn-primary"
-                    disabled={busyAction || taskTitleInput.trim().length === 0}
+                    disabled={
+                      busyAction ||
+                      taskTitleInput.trim().length === 0 ||
+                      (taskTierInput === 'T0' && taskT0CapabilityInput.trim().length === 0)
+                    }
                   >
                     Create Task
                   </button>
+
+                  {taskTierInput === 'T0' && (
+                    <div className="ops-t0-config-row">
+                      <label className="field">
+                        <span>Deterministic Tool (capabilityRef) *</span>
+                        <select
+                          value={taskT0CapabilityInput}
+                          onChange={(e) => {
+                            const nextTool = e.target.value as OpsT0ToolName;
+                            setTaskT0CapabilityInput(nextTool);
+                            setTaskT0ArgsJsonInput(OPS_T0_TOOL_DEFAULT_ARGS[nextTool]);
+                          }}
+                        >
+                          <option value="text.dedupe_lines">text.dedupe_lines</option>
+                          <option value="text.analyze_sources">text.analyze_sources</option>
+                        </select>
+                      </label>
+                      <label className="field ops-t0-args-field">
+                        <span>Tool Arguments JSON *</span>
+                        <textarea
+                          className="ops-t0-args-textarea mono"
+                          rows={4}
+                          value={taskT0ArgsJsonInput}
+                          onChange={(e) => setTaskT0ArgsJsonInput(e.target.value)}
+                          placeholder='{"text":"line1\nline1\nline2"}'
+                        />
+                      </label>
+                    </div>
+                  )}
                 </form>
 
                 {overview.tasks.length === 0 ? (

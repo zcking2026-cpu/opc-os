@@ -6,6 +6,7 @@ import {
   createRepoBaselineAndSuiteResolver,
 } from '@opc/evolution';
 import {
+  DeterministicEmbeddingProvider,
   DockerSandboxRunner,
   ExternalMcpManager,
   HttpModelGateway,
@@ -18,6 +19,7 @@ import {
   fetchOpenAiModelsCatalog,
   parseExternalMcpConfigsJson,
   resolveModelCatalogPreset,
+  type EmbeddingProviderPort,
   type ModelCatalogEntry,
   type ModelExecutionTier,
   type ModelPricing,
@@ -98,6 +100,7 @@ export interface ProductionServerEnvOverrides {
   readonly selfRdSuitesDir?: string;
   readonly autoStartWorkers?: boolean;
   readonly discoveredModels?: readonly ModelCatalogEntry[];
+  readonly embeddingProvider?: EmbeddingProviderPort;
 }
 
 const ALLOWED_MODEL_TIERS: ReadonlySet<string> = new Set(['T1', 'T2', 'T3', 'T4', 'T5']);
@@ -407,6 +410,17 @@ export function createProductionServerDepsFromEnv(
       : undefined;
 
   const backgroundEnabled = env['OPC_DISABLE_BACKGROUND_WORKERS']?.trim() !== '1';
+  const embeddingProviderMode = env['OPC_EMBEDDING_PROVIDER']?.trim().toLowerCase();
+  const embeddingIndexVersion = env['OPC_EMBEDDING_INDEX_VERSION']?.trim();
+  const embeddingProvider =
+    overrides.embeddingProvider ??
+    (embeddingProviderMode === 'deterministic'
+      ? new DeterministicEmbeddingProvider(
+          embeddingIndexVersion !== undefined && embeddingIndexVersion.length > 0
+            ? { indexVersion: embeddingIndexVersion }
+            : undefined,
+        )
+      : undefined);
   const pollIntervalMs = parsePositiveIntEnv(
     env['OPC_BACKGROUND_POLL_MS'],
     DEFAULT_BACKGROUND_POLL_MS,
@@ -443,6 +457,7 @@ export function createProductionServerDepsFromEnv(
     drDeps,
     mcpGateway,
     externalMcpManager,
+    ...(embeddingProvider !== undefined ? { embeddingProvider } : {}),
     ...(modelGateway !== undefined ? { modelGateway } : {}),
     ...(sandboxRunner !== undefined ? { sandboxRunner } : {}),
     ...(codingRuntime !== undefined ? { codingRuntime } : {}),

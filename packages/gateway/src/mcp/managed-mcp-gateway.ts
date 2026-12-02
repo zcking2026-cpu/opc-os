@@ -174,6 +174,207 @@ const TEXT_DEDUPE_INPUT_SCHEMA = z
   })
   .strict();
 
+const ANALYZE_SOURCES_INPUT_SCHEMA = z
+  .object({
+    sources: z
+      .array(
+        z
+          .object({
+            id: z.string().trim().min(1),
+            title: z.string().trim().min(1),
+            text: z.string().min(1),
+          })
+          .strict(),
+      )
+      .min(1)
+      .max(20),
+    dimensions: z.array(z.string().trim().min(1)).min(1).max(12),
+    maxExcerptChars: z.number().int().min(40).max(600).optional(),
+  })
+  .strict();
+
+type AnalyzeSourcesInput = z.infer<typeof ANALYZE_SOURCES_INPUT_SCHEMA>;
+
+function tokenizeDimensionQuery(dimension: string): readonly string[] {
+  const normalized = dimension.trim().toLowerCase();
+  const tokens: string[] = [];
+  const seen = new Set<string>();
+  const addToken = (tok: string): void => {
+    if (tok.length > 0 && !seen.has(tok)) {
+      seen.add(tok);
+      tokens.push(tok);
+    }
+  };
+
+  if (normalized.length > 0) {
+    addToken(normalized);
+  }
+
+  for (const match of normalized.matchAll(/[a-z0-9_]+/g)) {
+    const word = match[0];
+    if (word.length >= 2) {
+      addToken(word);
+    }
+  }
+
+  for (const match of normalized.matchAll(/[\u4e00-\u9fff]+/g)) {
+    const seg = match[0];
+    if (seg.length === 1) {
+      addToken(seg);
+      continue;
+    }
+    addToken(seg);
+    for (let i = 0; i <= seg.length - 2; i += 1) {
+      addToken(seg.slice(i, i + 2));
+    }
+  }
+
+  return tokens;
+}
+
+function countDeterministicWords(text: string): number {
+  let count = 0;
+  for (const _m of text.matchAll(/[A-Za-z0-9_]+|[\u4e00-\u9fff]/g)) {
+    count += 1;
+  }
+  return count;
+}
+
+function truncateExcerpt(line: string, maxChars: number): string {
+  if (line.length <= maxChars) {
+    return line;
+  }
+  return `${line.slice(0, Math.max(1, maxChars - 1))}…`;
+}
+
+function analyzeSourcesDeterministically(input: AnalyzeSourcesInput): Record<string, unknown> {
+  const maxExcerptChars = input.maxExcerptChars ?? 220;
+
+  interface IndexedSource {
+    readonly id: string;
+    readonly title: string;
+    readonly lines: readonly { readonly lineNumber: number; readonly text: string }[];
+    readonly nonEmptyLines: readonly { readonly lineNumber: number; readonly text: string }[];
+  }
+
+  const indexedSources: IndexedSource[] = [];
+  const sourceMetrics: Array<Record<string, unknown>> = [];
+
+  for (const src of input.sources) {
+    const normalized = src.text.replace(/\r\n/g, '\n');
+    const rawLines = normalized.split('\n');
+    const lines = rawLines.map((lineText, idx) => ({
+      lineNumber: idx + 1,
+      text: lineText.trim(),
+    }));
+    const nonEmptyLines = lines.filter((l) => l.text.length > 0);
+    indexedSources.push({
+      id: src.id,
+      title: src.title,
+      lines,
+      nonEmptyLines,
+    });
+    sourceMetrics.push({
+      id: src.id,
+      title: src.title,
+      lineCount: lines.length,
+      nonEmptyLineCount: nonEmptyLines.length,
+      wordCount: countDeterministicWords(normalized),
+      charCount: normalized.length,
+    });
+  }
+
+  const citationsMap = new Map<string, Record<string, unknown>>();
+  const dimensionMatrix: Array<Record<string, unknown>> = [];
+  const summaryLines: string[] = [
+    `# Deterministic Source Analysis (${input.sources.length} sources, ${input.dimensions.length} dimensions)`,
+    '',
+    '## Source Metrics',
+    ...sourceMetrics.map(
+      (m) =>
+        `- **${String(m['title'])}** (\`${String(m['id'])}\`): ${String(m['lineCount'])} lines (${String(m['nonEmptyLineCount'])} non-empty), ${String(m['wordCount'])} words, ${String(m['charCount'])} chars`,
+    ),
+    '',
+    '## Dimension Matrix',
+  ];
+
+  for (const dimension of input.dimensions) {
+    const tokens = tokenizeDimensionQuery(dimension);
+    const entries: Array<Record<string, unknown>> = [];
+    let matchedSourceCount = 0;
+
+    summaryLines.push(`### ${dimension}`);
+
+    for (const src of indexedSources) {
+      const candidates = src.nonEmptyLines.length > 0 ? src.nonEmptyLines : src.lines.slice(0, 1);
+      let bestLine = candidates[0] ?? { lineNumber: 1, text: '' };
+      let bestScore = 0;
+
+      for (const line of candidates) {
+        const lower = line.text.toLowerCase();
+        let score = 0;
+        for (const tok of tokens) {
+          if (lower.includes(tok)) {
+            score += tok === tokens[0] ? 2 : 1;
+          }
+        }
+        if (score > bestScore) {
+          bestScore = score;
+          bestLine = line;
+        }
+      }
+
+      const matched = bestScore > 0;
+      if (matched) {
+        matchedSourceCount += 1;
+      }
+
+      const citation = `[来源: ${src.title} #L${bestLine.lineNumber}]`;
+      const excerptBody = truncateExcerpt(bestLine.text, maxExcerptChars);
+      const excerpt = excerptBody.length > 0 ? `${excerptBody} ${citation}` : citation;
+
+      entries.push({
+        sourceId: src.id,
+        sourceTitle: src.title,
+        matched,
+        score: bestScore,
+        lineNumber: bestLine.lineNumber,
+        citation,
+        excerpt,
+      });
+
+      const citKey = `${src.id}#${bestLine.lineNumber}`;
+      if (!citationsMap.has(citKey)) {
+        citationsMap.set(citKey, {
+          sourceId: src.id,
+          sourceTitle: src.title,
+          lineNumber: bestLine.lineNumber,
+          citation,
+          excerpt,
+        });
+      }
+
+      summaryLines.push(`- ${src.title} (${matched ? 'matched' : 'fallback'}): ${excerpt}`);
+    }
+
+    summaryLines.push('');
+    dimensionMatrix.push({
+      dimension,
+      matchedSourceCount,
+      entries,
+    });
+  }
+
+  return {
+    sourceCount: input.sources.length,
+    dimensionCount: input.dimensions.length,
+    sourceMetrics,
+    dimensionMatrix,
+    citations: Array.from(citationsMap.values()),
+    markdownSummary: summaryLines.join('\n').trimEnd(),
+  };
+}
+
 const SANDBOX_SCRIPT_INPUT_SCHEMA = z
   .object({
     command: z.array(z.string().min(1)).min(1),
@@ -276,6 +477,54 @@ export class ManagedMcpGateway implements McpGatewayPort {
       },
       execute: ({ text }) => dedupeLines(text),
     });
+
+    this.registerTool({
+      name: 'text.analyze_sources',
+      description:
+        'Deterministically analyzes source texts across dimensions, emitting line-level citations [来源: <title> #L<line>], metrics, matrix, and markdown summary.',
+      inputSchema: ANALYZE_SOURCES_INPUT_SCHEMA,
+      sideEffect: 'read',
+      riskTier: 'T0',
+      idempotent: true,
+      defaultCostMicroUsd: nonNegativeMicroUsd(0n),
+      outputSchema: {
+        type: 'object',
+        required: [
+          'sourceCount',
+          'dimensionCount',
+          'sourceMetrics',
+          'dimensionMatrix',
+          'citations',
+          'markdownSummary',
+        ],
+        properties: {
+          sourceCount: { type: 'integer', minimum: 1 },
+          dimensionCount: { type: 'integer', minimum: 1 },
+          sourceMetrics: { type: 'array' },
+          dimensionMatrix: { type: 'array' },
+          citations: { type: 'array' },
+          markdownSummary: { type: 'string' },
+        },
+        additionalProperties: false,
+      },
+      execute: (args) => analyzeSourcesDeterministically(args),
+    });
+  }
+
+  /**
+   * Returns whether a registered tool is a deterministic read-only T0 capability (`sideEffect === 'read'`, `idempotent === true`, `riskTier === 'T0'`).
+   */
+  isDeterministicReadOnlyTool(toolName: string): boolean {
+    if (typeof toolName !== 'string') {
+      return false;
+    }
+    const tool = this.#tools.get(toolName);
+    return (
+      tool !== undefined &&
+      tool.sideEffect === 'read' &&
+      tool.descriptor.idempotent === true &&
+      tool.descriptor.riskTier === 'T0'
+    );
   }
 
   /**

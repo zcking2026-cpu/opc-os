@@ -13,14 +13,26 @@ import {
   hasActiveGrant,
   type TaskStatus,
 } from '@opc/domain';
-import type { LocalArtifactStore, ModelGatewayPort } from '@opc/gateway';
+import type {
+  ExternalMcpManager,
+  LocalArtifactStore,
+  ManagedMcpGateway,
+  ModelGatewayPort,
+} from '@opc/gateway';
 import {
   CommandBus,
+  answerClarificationRequest,
+  cancelTaskSafe,
   createTask,
   parseSafeIntColumn,
   parseTimestampColumn,
+  pauseTask,
+  replanTask,
+  resumeTask,
   transitionTask,
   withTransaction,
+  type CreateTaskStepInput,
+  type ExecutionTier,
 } from '@opc/kernel';
 import {
   OpcError,
@@ -42,22 +54,37 @@ import type { Pool, PoolClient } from 'pg';
 import { z } from 'zod';
 import { authenticateBearerRequest } from './auth.js';
 import {
+  buildValidatedT0StepInput,
   checkPrincipalFounderDeskGrants,
+  describeDeterministicCapabilityLabel,
   isCanonicalArtifactStorageRef,
+  isTextMaterialAttachment,
+  listRawGatewayTools,
   loadActiveOrgsInTx,
+  loadLiveCapabilityCatalogInTx,
   mapTaskBusinessStatus,
   normalizeTaskProposal,
+  resolveDeterministicCapabilityFromLabel,
+  sanitizeTargetRefForBusinessSummary,
+  type CapabilityBlockerView,
+  type ConversationMessageMode,
   type FounderDeskReferencedTaskView,
   type NormalizedProposal,
+  type PlanRevisionProposalView,
   type ProposalIntensity,
+  type RawProposalStepInput,
+  type TaskControlSuggestionView,
 } from './founder-desk-routes.js';
-import { UUID_PARAM_SCHEMA, parseWithZod } from './http-utils.js';
+import { UUID_PARAM_SCHEMA, parseWithZod, resolveIdempotencyKey } from './http-utils.js';
 
 export interface RegisterFounderThreadsRoutesOptions {
   readonly pool: Pool;
   readonly bus: CommandBus;
   readonly artifactStore?: LocalArtifactStore | undefined;
   readonly modelGateway?: ModelGatewayPort | undefined;
+  readonly mcpGateway?: ManagedMcpGateway | undefined;
+  readonly externalMcpManager?: ExternalMcpManager | undefined;
+  readonly hasMediaSandbox?: boolean | undefined;
 }
 
 export type MediaKind = 'image' | 'video' | 'audio' | 'document' | 'other';
@@ -85,6 +112,9 @@ export interface PublicProposalStepView {
   readonly title: string;
   readonly intensity: ProposalIntensity;
   readonly dependsOnStepIndexes: readonly number[];
+  readonly capabilityLabel?: string | null;
+  readonly requiredRoleRef?: string | null;
+  readonly dimensions?: readonly string[];
 }
 
 export interface PublicProposalView {
@@ -154,7 +184,7 @@ export interface FounderThreadMessageView {
   readonly seqNo: number;
   readonly role: 'user' | 'assistant';
   readonly content: string;
-  readonly mode?: 'clarify' | 'proposal' | 'status_answer';
+  readonly mode?: ConversationMessageMode;
   readonly requestId?: string;
   readonly turnState: ConversationTurnState;
   readonly followUpQuestions: readonly string[];
@@ -167,6 +197,11 @@ export interface FounderThreadMessageView {
   readonly focusTaskId?: string;
   readonly focusStepId?: string;
   readonly focusStepTitle?: string;
+  readonly planRevision?: PlanRevisionProposalView | null;
+  readonly capabilityBlockers?: readonly CapabilityBlockerView[];
+  readonly taskControlSuggestion?: TaskControlSuggestionView | null;
+  readonly clarificationId?: string;
+  readonly clarificationAnsweredId?: string | null;
   readonly degraded: boolean;
   readonly degradedReason?: string;
   readonly attachments: readonly MediaAttachmentPublicView[];
@@ -312,6 +347,14 @@ const DISPATCH_PROPOSAL_STEP_SCHEMA = z
     title: z.string().trim().min(1).max(300),
     intensity: PROPOSAL_INTENSITY_SCHEMA.optional(),
     dependsOnStepIndexes: z.array(z.number().int()).optional(),
+    stepKind: z.enum(['analysis_t0', 'llm']).optional(),
+    executionMode: z.enum(['deterministic_tool', 'agent']).optional(),
+    capabilityRef: z.string().trim().min(1).max(200).nullable().optional(),
+    capabilityLabel: z.string().trim().min(1).max(200).nullable().optional(),
+    requiredRoleRef: z.string().trim().min(1).max(200).nullable().optional(),
+    requiredCapabilities: z.array(z.string().trim().min(1).max(200)).max(12).optional(),
+    dimensions: z.array(z.string().trim().min(1).max(200)).max(12).optional(),
+    acceptanceCriteria: z.array(z.string().trim().min(1).max(500)).max(12).optional(),
   })
   .strict();
 
@@ -332,6 +375,58 @@ const DISPATCH_PROPOSAL_BODY_SCHEMA = z
     proposalId: z.string().trim().min(1).max(128),
     draft: DISPATCH_PROPOSAL_DRAFT_SCHEMA,
     attachmentIds: z.array(z.string().uuid()).max(16).optional(),
+  })
+  .strict();
+
+const REPLAN_ADD_STEP_SCHEMA = z
+  .object({
+    title: z.string().trim().min(1).max(300),
+    intensity: PROPOSAL_INTENSITY_SCHEMA.optional(),
+    stepKey: z.string().trim().min(1).max(120).optional(),
+    executionTier: z.enum(['T0', 'T1', 'T2', 'T3']).optional(),
+    executionMode: z.enum(['deterministic_tool', 'agent']).optional(),
+    stepKind: z.enum(['analysis_t0', 'llm']).optional(),
+    capabilityRef: z.string().trim().min(1).max(200).nullable().optional(),
+    capabilityLabel: z.string().trim().min(1).max(200).nullable().optional(),
+    requiredRoleRef: z.string().trim().min(1).max(200).nullable().optional(),
+    requiredCapabilities: z.array(z.string().trim().min(1).max(200)).max(12).optional(),
+    dimensions: z.array(z.string().trim().min(1).max(200)).max(12).optional(),
+    acceptanceCriteria: z.array(z.string().trim().min(1).max(500)).max(12).optional(),
+    dependsOnStepIndexes: z.array(z.number().int()).max(12).optional(),
+    dependsOnStepKeys: z.array(z.string().trim().min(1).max(120)).max(12).optional(),
+    input: z.record(z.unknown()).optional(),
+  })
+  .strict();
+
+const REPLAN_TASK_BODY_SCHEMA = z
+  .object({
+    expectedVersion: z.number().int().positive(),
+    expectedPlanVersion: z.number().int().positive(),
+    changeSummary: z.string().trim().min(1).max(2_000),
+    newGoal: z.string().trim().min(1).max(4_000).nullable().optional(),
+    newAcceptanceCriteria: z.array(z.string().trim().min(1).max(500)).max(12).optional(),
+    reuseStepKeys: z.array(z.string().trim().min(1).max(120)).max(20).optional(),
+    cancelStepKeys: z.array(z.string().trim().min(1).max(120)).max(20).optional(),
+    supersedeStepKeys: z.array(z.string().trim().min(1).max(120)).max(20).optional(),
+    addSteps: z.array(REPLAN_ADD_STEP_SCHEMA).max(10).optional(),
+    invalidateAllPendingApprovals: z.boolean().optional(),
+    idempotencyKey: z.string().trim().min(1).max(200).optional(),
+  })
+  .strict();
+
+const TASK_CONTROL_BODY_SCHEMA = z
+  .object({
+    expectedVersion: z.number().int().positive(),
+    reason: z.string().trim().min(1).max(600).optional(),
+    idempotencyKey: z.string().trim().min(1).max(200).optional(),
+  })
+  .strict();
+
+const ANSWER_CLARIFICATION_BODY_SCHEMA = z
+  .object({
+    answerText: z.string().trim().min(1).max(4_000),
+    attachmentIds: z.array(z.string().uuid()).max(16).optional(),
+    idempotencyKey: z.string().trim().min(1).max(200).optional(),
   })
   .strict();
 
@@ -507,11 +602,32 @@ export function toPublicProposalView(
     acceptanceCriteria: [...proposal.acceptanceCriteria],
     orgName: proposal.orgName ?? null,
     intensity: proposal.intensity,
-    steps: proposal.steps.map((step) => ({
-      title: step.title,
-      intensity: step.intensity ?? proposal.intensity,
-      dependsOnStepIndexes: [...(step.dependsOnStepIndexes ?? [])],
-    })),
+    steps: proposal.steps.map((step) => {
+      const capLabel =
+        'capabilityLabel' in step &&
+        typeof step.capabilityLabel === 'string' &&
+        step.capabilityLabel.trim().length > 0
+          ? step.capabilityLabel.trim()
+          : null;
+      const roleRef =
+        'requiredRoleRef' in step &&
+        typeof step.requiredRoleRef === 'string' &&
+        step.requiredRoleRef.trim().length > 0
+          ? step.requiredRoleRef.trim()
+          : null;
+      const dims =
+        'dimensions' in step && Array.isArray(step.dimensions)
+          ? step.dimensions.filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
+          : [];
+      return {
+        title: step.title,
+        intensity: step.intensity ?? proposal.intensity,
+        dependsOnStepIndexes: [...(step.dependsOnStepIndexes ?? [])],
+        ...(capLabel !== null ? { capabilityLabel: capLabel } : {}),
+        ...(roleRef !== null ? { requiredRoleRef: roleRef } : {}),
+        ...(dims.length > 0 ? { dimensions: dims } : {}),
+      };
+    }),
   };
 }
 
@@ -557,10 +673,26 @@ export function parsePublicProposalFromUnknown(raw: unknown): PublicProposalView
           (idx): idx is number => typeof idx === 'number' && Number.isInteger(idx) && idx >= 0,
         )
       : [];
+    const capLabel =
+      typeof item['capabilityLabel'] === 'string' && item['capabilityLabel'].trim().length > 0
+        ? item['capabilityLabel'].trim()
+        : null;
+    const roleRef =
+      typeof item['requiredRoleRef'] === 'string' && item['requiredRoleRef'].trim().length > 0
+        ? item['requiredRoleRef'].trim()
+        : null;
+    const dims = Array.isArray(item['dimensions'])
+      ? item['dimensions']
+          .filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
+          .map((d) => d.trim())
+      : [];
     steps.push({
       title: stepTitle,
       intensity: stepIntensity,
       dependsOnStepIndexes: deps,
+      ...(capLabel !== null ? { capabilityLabel: capLabel } : {}),
+      ...(roleRef !== null ? { requiredRoleRef: roleRef } : {}),
+      ...(dims.length > 0 ? { dimensions: dims } : {}),
     });
   }
 
@@ -718,7 +850,7 @@ function buildFounderThreadMessageView(params: {
     readonly seq_no: string | number;
     readonly role: 'user' | 'assistant';
     readonly content: string;
-    readonly mode: 'clarify' | 'proposal' | 'status_answer' | null;
+    readonly mode: ConversationMessageMode | null;
     readonly request_id: string | null;
     readonly turn_state: ConversationTurnState;
     readonly meta_json: unknown;
@@ -777,6 +909,29 @@ function buildFounderThreadMessageView(params: {
       ? meta['focusStepTitle'].trim().slice(0, 300)
       : null;
 
+  const planRevision =
+    row.mode === 'plan_revision' && isRecord(meta['planRevision'])
+      ? (meta['planRevision'] as unknown as PlanRevisionProposalView)
+      : null;
+  const capabilityBlockers = Array.isArray(meta['capabilityBlockers'])
+    ? (meta['capabilityBlockers'] as unknown as readonly CapabilityBlockerView[])
+    : [];
+  const taskControlSuggestion =
+    row.mode === 'task_control' && isRecord(meta['taskControlSuggestion'])
+      ? (meta['taskControlSuggestion'] as unknown as TaskControlSuggestionView)
+      : null;
+  const clarificationId =
+    typeof meta['clarificationId'] === 'string' && UUID_REGEX.test(meta['clarificationId'])
+      ? meta['clarificationId']
+      : null;
+  const clarificationAnsweredId =
+    typeof meta['clarificationAnsweredId'] === 'string' &&
+    UUID_REGEX.test(meta['clarificationAnsweredId'])
+      ? meta['clarificationAnsweredId']
+      : meta['clarificationAnsweredId'] === null
+        ? null
+        : undefined;
+
   const dispatchRef = dispatch?.dispatchRef ?? rawDispatchRef;
 
   return {
@@ -797,6 +952,11 @@ function buildFounderThreadMessageView(params: {
     ...(focusTaskId !== null ? { focusTaskId } : {}),
     ...(focusStepId !== null ? { focusStepId } : {}),
     ...(focusStepTitle !== null ? { focusStepTitle } : {}),
+    ...(planRevision !== null ? { planRevision } : {}),
+    ...(capabilityBlockers.length > 0 ? { capabilityBlockers } : {}),
+    ...(taskControlSuggestion !== null ? { taskControlSuggestion } : {}),
+    ...(clarificationId !== null ? { clarificationId } : {}),
+    ...(clarificationAnsweredId !== undefined ? { clarificationAnsweredId } : {}),
     degraded,
     ...(degradedReason !== null ? { degradedReason } : {}),
     attachments,
@@ -1516,7 +1676,96 @@ export function registerFounderThreadsRoutes(
   app: FastifyInstance,
   deps: RegisterFounderThreadsRoutesOptions,
 ): void {
-  const { pool, bus, artifactStore } = deps;
+  const { pool, bus, artifactStore, mcpGateway, hasMediaSandbox } = deps;
+
+  const appendTaskThreadSystemNote = async (params: {
+    readonly companyId: CompanyId;
+    readonly actorPrincipalId: PrincipalId;
+    readonly taskId: string;
+    readonly content: string;
+    readonly mode: ConversationMessageMode;
+    readonly requestIdSeed: string;
+    readonly meta?: Record<string, unknown>;
+  }): Promise<void> => {
+    const requestIdVal = deterministicUuidFromSeed(params.requestIdSeed);
+    await withTransaction(pool, async (client) => {
+      const taskRow = (
+        await client.query<{ readonly id: string; readonly title: string }>(
+          'SELECT id, title FROM opc.task WHERE company_id = $1 AND id = $2 FOR SHARE',
+          [params.companyId, params.taskId],
+        )
+      ).rows[0];
+      if (taskRow === undefined) {
+        return;
+      }
+
+      const candidateThreadId = randomUUID();
+      const threadRes = await client.query<{ readonly id: string }>(
+        `INSERT INTO opc.conversation_thread (
+           company_id, id, created_by_principal_id, kind, task_id, title, archived
+         ) VALUES ($1, $2, $3, 'task', $4, $5, false)
+         ON CONFLICT (company_id, task_id) WHERE task_id IS NOT NULL
+         DO UPDATE SET updated_at = clock_timestamp()
+         RETURNING id`,
+        [params.companyId, candidateThreadId, params.actorPrincipalId, taskRow.id, taskRow.title],
+      );
+      const taskThreadId = threadRes.rows[0]!.id;
+
+      await client.query(
+        'SELECT id FROM opc.conversation_thread WHERE company_id = $1 AND id = $2 FOR UPDATE',
+        [params.companyId, taskThreadId],
+      );
+
+      const existing = await client.query<{ readonly id: string }>(
+        `SELECT id
+         FROM opc.conversation_message
+         WHERE company_id = $1 AND thread_id = $2 AND request_id = $3 AND role = 'assistant'`,
+        [params.companyId, taskThreadId, requestIdVal],
+      );
+      if (existing.rows.length > 0) {
+        return;
+      }
+
+      const seqRes = await client.query<{ readonly max_seq: string | number }>(
+        `SELECT COALESCE(MAX(seq_no), 0) AS max_seq
+         FROM opc.conversation_message
+         WHERE company_id = $1 AND thread_id = $2`,
+        [params.companyId, taskThreadId],
+      );
+      const nextSeq =
+        parseSafeIntColumn(seqRes.rows[0]?.max_seq ?? 0, 'conversation_message.seq_no') + 1;
+
+      const metaJson: Record<string, unknown> = {
+        followUpQuestions: [],
+        referencedTasks: [],
+        degraded: false,
+        focusTaskId: taskRow.id,
+        ...(params.meta ?? {}),
+      };
+
+      await client.query(
+        `INSERT INTO opc.conversation_message (
+           company_id, id, thread_id, seq_no, role, author_principal_id, content,
+           mode, request_id, request_digest, turn_state, meta_json
+         ) VALUES (
+           $1, $2, $3, $4, 'assistant', NULL, $5,
+           $6, $7, NULL, 'COMPLETED', $8::jsonb
+         )
+         ON CONFLICT (company_id, thread_id, request_id, role) WHERE request_id IS NOT NULL
+         DO NOTHING`,
+        [
+          params.companyId,
+          randomUUID(),
+          taskThreadId,
+          nextSeq,
+          params.content,
+          params.mode,
+          requestIdVal,
+          canonicalizeJson(metaJson),
+        ],
+      );
+    }).catch(() => undefined);
+  };
 
   const envSecret = process.env['OPC_MEDIA_TICKET_SECRET'];
   const ticketSigningKey: Buffer =
@@ -2556,7 +2805,7 @@ export function registerFounderThreadsRoutes(
           readonly seq_no: string | number;
           readonly role: 'user' | 'assistant';
           readonly content: string;
-          readonly mode: 'clarify' | 'proposal' | 'status_answer' | null;
+          readonly mode: ConversationMessageMode | null;
           readonly request_id: string | null;
           readonly turn_state: ConversationTurnState;
           readonly meta_json: unknown;
@@ -2759,6 +3008,7 @@ export function registerFounderThreadsRoutes(
       requireHuman: true,
     });
 
+    const gatewayTools = await listRawGatewayTools(mcpGateway);
     const normalizedAttachmentIds = [...new Set(body.attachmentIds ?? [])];
 
     // Step 0: Validate source message, attachments, normalize draft, and idempotently create/load opc.proposal_dispatch
@@ -2775,8 +3025,11 @@ export function registerFounderThreadsRoutes(
           readonly role: string;
           readonly mode: string | null;
           readonly proposal_id_meta: string | null;
+          readonly server_proposal_steps: unknown;
         }>(
-          `SELECT id, seq_no, role, mode, meta_json->>'proposalId' AS proposal_id_meta
+          `SELECT id, seq_no, role, mode,
+                  meta_json->>'proposalId' AS proposal_id_meta,
+                  meta_json->'serverProposalSteps' AS server_proposal_steps
            FROM opc.conversation_message
            WHERE company_id = $1 AND thread_id = $2 AND id = $3`,
           [auth.companyId, sourceThread.id, body.sourceMessageId],
@@ -2795,22 +3048,106 @@ export function registerFounderThreadsRoutes(
         );
       }
 
-      const activeOrgs = await loadActiveOrgsInTx(client, auth.companyId);
-      const normalizedProposal = normalizeTaskProposal(body.draft, activeOrgs);
-      const publicProposal = toPublicProposalView(normalizedProposal);
+      const existingRow = (
+        await client.query<RawProposalDispatchRow>(
+          `SELECT
+             pd.*,
+             t.status AS live_task_status,
+             t.version AS live_task_version
+           FROM opc.proposal_dispatch pd
+           LEFT JOIN opc.task t
+             ON t.company_id = pd.company_id
+            AND t.id = pd.task_id
+           WHERE pd.company_id = $1 AND pd.thread_id = $2 AND pd.proposal_id = $3
+           FOR UPDATE OF pd`,
+          [auth.companyId, sourceThread.id, body.proposalId],
+        )
+      ).rows[0];
 
-      if (normalizedAttachmentIds.length > 0) {
+      // Inherit COMPLETED parent task context (attachments & verified deliverables) for follow-up dispatches
+      let parentTaskId: string | null = null;
+      const inheritedDeliverables: {
+        readonly stepId: string;
+        readonly stepTitle: string;
+        readonly artifactId: string | null;
+        readonly summary: string | null;
+      }[] = [];
+      const inheritedAttachmentIds: string[] = [];
+
+      if (sourceThread.kind === 'task' && sourceThread.taskId !== null) {
+        const parentTaskRow = (
+          await client.query<{ readonly id: string; readonly status: TaskStatus }>(
+            'SELECT id, status FROM opc.task WHERE company_id = $1 AND id = $2 FOR SHARE',
+            [auth.companyId, sourceThread.taskId],
+          )
+        ).rows[0];
+        if (parentTaskRow !== undefined && parentTaskRow.status === 'COMPLETED') {
+          parentTaskId = parentTaskRow.id;
+          const parentAtts = (
+            await client.query<{ readonly id: string }>(
+              `SELECT id
+               FROM opc.media_attachment
+               WHERE company_id = $1 AND task_id = $2 AND direction = 'input'
+               ORDER BY created_at ASC, id ASC
+               LIMIT 16`,
+              [auth.companyId, parentTaskRow.id],
+            )
+          ).rows;
+          for (const a of parentAtts) {
+            inheritedAttachmentIds.push(a.id);
+          }
+
+          const parentDelivs = (
+            await client.query<{
+              readonly step_id: string;
+              readonly step_title: string;
+              readonly artifact_id: string | null;
+              readonly summary: string | null;
+            }>(
+              `SELECT DISTINCT ON (sr.step_id)
+                 sr.step_id,
+                 s.title AS step_title,
+                 sr.artifact_id,
+                 sr.output_json->>'summary' AS summary
+               FROM opc.step_result sr
+               JOIN opc.step s
+                 ON s.company_id = sr.company_id
+                AND s.id = sr.step_id
+               WHERE sr.company_id = $1
+                 AND sr.task_id = $2
+                 AND sr.verdict = 'PASS'
+                 AND sr.verifier_principal_id IS NOT NULL
+                 AND sr.verifier_principal_id <> sr.producer_principal_id
+               ORDER BY sr.step_id, sr.submitted_at DESC`,
+              [auth.companyId, parentTaskRow.id],
+            )
+          ).rows;
+          for (const d of parentDelivs.slice(0, 5)) {
+            inheritedDeliverables.push({
+              stepId: d.step_id,
+              stepTitle: d.step_title,
+              artifactId: d.artifact_id,
+              summary: d.summary !== null && d.summary.trim().length > 0 ? d.summary.trim() : null,
+            });
+          }
+        }
+      }
+
+      const effectiveAttachmentIds = [...new Set([...normalizedAttachmentIds, ...inheritedAttachmentIds])];
+
+      const textAttachmentRows: RawMediaAttachmentRow[] = [];
+      if (effectiveAttachmentIds.length > 0) {
         const attRows = (
           await client.query<RawMediaAttachmentRow>(
             `SELECT *
              FROM opc.media_attachment
              WHERE company_id = $1 AND id = ANY($2::uuid[])`,
-            [auth.companyId, normalizedAttachmentIds],
+            [auth.companyId, effectiveAttachmentIds],
           )
         ).rows;
 
         const attMap = new Map(attRows.map((a) => [a.id, a]));
-        for (const attId of normalizedAttachmentIds) {
+        for (const attId of effectiveAttachmentIds) {
           const att = attMap.get(attId);
           if (att === undefined || att.direction !== 'input') {
             throw new OpcError(
@@ -2832,24 +3169,115 @@ export function registerFounderThreadsRoutes(
               { attachmentId: attId },
             );
           }
+          textAttachmentRows.push(att);
         }
       }
 
-      const existingRow = (
-        await client.query<RawProposalDispatchRow>(
-          `SELECT
-             pd.*,
-             t.status AS live_task_status,
-             t.version AS live_task_version
-           FROM opc.proposal_dispatch pd
-           LEFT JOIN opc.task t
-             ON t.company_id = pd.company_id
-            AND t.id = pd.task_id
-           WHERE pd.company_id = $1 AND pd.thread_id = $2 AND pd.proposal_id = $3
-           FOR UPDATE OF pd`,
-          [auth.companyId, sourceThread.id, body.proposalId],
+      const candidateDispatchId = existingRow !== undefined ? existingRow.id : randomUUID();
+      const clonedTextAttachmentIds = textAttachmentRows
+        .filter((att) =>
+          isTextMaterialAttachment({
+            mimeType: att.mime_type,
+            filename: att.original_filename,
+            mediaKind: att.media_kind,
+          }),
         )
-      ).rows[0];
+        .map((att) => deterministicUuidFromSeed(`clone-att:${candidateDispatchId}:${att.id}`));
+
+      const serverStepsRaw = Array.isArray(srcMsgRow.server_proposal_steps)
+        ? (srcMsgRow.server_proposal_steps as readonly unknown[])
+        : [];
+      const mergedDraftSteps: RawProposalStepInput[] = body.draft.steps.map((draftStep, idx) => {
+        const srv = serverStepsRaw.length === body.draft.steps.length ? serverStepsRaw[idx] : undefined;
+        const srvRec = isRecord(srv) ? srv : null;
+        const srvTier = srvRec !== null ? srvRec['executionTier'] : undefined;
+        const srvCapRef =
+          srvRec !== null && typeof srvRec['capabilityRef'] === 'string'
+            ? srvRec['capabilityRef']
+            : null;
+        const srvRoleRef =
+          srvRec !== null && typeof srvRec['requiredRoleRef'] === 'string'
+            ? srvRec['requiredRoleRef']
+            : null;
+        const srvReqCaps =
+          srvRec !== null && Array.isArray(srvRec['requiredCapabilities'])
+            ? srvRec['requiredCapabilities'].filter(
+                (c): c is string => typeof c === 'string' && c.trim().length > 0,
+              )
+            : [];
+        const srvDims =
+          srvRec !== null && Array.isArray(srvRec['dimensions'])
+            ? srvRec['dimensions'].filter(
+                (d): d is string => typeof d === 'string' && d.trim().length > 0,
+              )
+            : [];
+        const srvAC =
+          srvRec !== null && Array.isArray(srvRec['acceptanceCriteria'])
+            ? srvRec['acceptanceCriteria'].filter(
+                (c): c is string => typeof c === 'string' && c.trim().length > 0,
+              )
+            : [];
+        const srvInput = srvRec !== null && isRecord(srvRec['input']) ? srvRec['input'] : undefined;
+
+        const effectiveCapRef =
+          draftStep.capabilityRef !== undefined
+            ? draftStep.capabilityRef
+            : draftStep.capabilityLabel !== undefined
+              ? resolveDeterministicCapabilityFromLabel(draftStep.capabilityLabel)
+              : srvCapRef;
+        const effectiveExecMode =
+          draftStep.executionMode ??
+          (draftStep.stepKind === 'analysis_t0' || srvTier === 'T0'
+            ? 'deterministic_tool'
+            : undefined);
+        const effectiveRoleRef =
+          draftStep.requiredRoleRef !== undefined ? draftStep.requiredRoleRef : srvRoleRef;
+        const effectiveDims =
+          draftStep.dimensions !== undefined ? draftStep.dimensions : srvDims;
+        const effectiveReqCaps =
+          draftStep.requiredCapabilities !== undefined ? draftStep.requiredCapabilities : srvReqCaps;
+        const effectiveAC =
+          draftStep.acceptanceCriteria !== undefined ? draftStep.acceptanceCriteria : srvAC;
+
+        return {
+          title: draftStep.title,
+          ...(draftStep.intensity !== undefined ? { intensity: draftStep.intensity } : {}),
+          ...(draftStep.dependsOnStepIndexes !== undefined
+            ? { dependsOnStepIndexes: draftStep.dependsOnStepIndexes }
+            : {}),
+          ...(draftStep.stepKind !== undefined ? { stepKind: draftStep.stepKind } : {}),
+          ...(effectiveExecMode !== undefined ? { executionMode: effectiveExecMode } : {}),
+          ...(effectiveCapRef !== null && effectiveCapRef !== undefined
+            ? { capabilityRef: effectiveCapRef }
+            : {}),
+          ...(draftStep.capabilityLabel !== undefined
+            ? { capabilityLabel: draftStep.capabilityLabel }
+            : {}),
+          ...(effectiveRoleRef !== null && effectiveRoleRef !== undefined
+            ? { requiredRoleRef: effectiveRoleRef }
+            : {}),
+          ...(effectiveReqCaps.length > 0 ? { requiredCapabilities: effectiveReqCaps } : {}),
+          ...(effectiveDims.length > 0 ? { dimensions: effectiveDims } : {}),
+          ...(effectiveAC.length > 0 ? { acceptanceCriteria: effectiveAC } : {}),
+          ...(srvInput !== undefined ? { input: srvInput } : {}),
+        };
+      });
+
+      const activeOrgs = await loadActiveOrgsInTx(client, auth.companyId);
+      const liveCatalog = await loadLiveCapabilityCatalogInTx(client, auth.companyId, {
+        gatewayTools,
+        ...(hasMediaSandbox !== undefined ? { hasMediaSandbox } : {}),
+      });
+      const normalizedProposal = normalizeTaskProposal(
+        { ...body.draft, steps: mergedDraftSteps },
+        activeOrgs,
+        {
+          liveToolNames: liveCatalog.liveToolNames,
+          activeRoleRefs: liveCatalog.activeRoleRefs,
+          textAttachmentIds: clonedTextAttachmentIds,
+        },
+      );
+      const publicProposal = toPublicProposalView(normalizedProposal);
 
       if (existingRow !== undefined) {
         if (
@@ -2867,7 +3295,7 @@ export function registerFounderThreadsRoutes(
         if (
           existingPublic === null ||
           canonicalizeJson(existingPublic) !== canonicalizeJson(publicProposal) ||
-          !stringArraysEqual(existingFrozenAtts, normalizedAttachmentIds)
+          !stringArraysEqual(existingFrozenAtts, effectiveAttachmentIds)
         ) {
           throw new OpcError(
             'CONFLICT_CAS',
@@ -2886,11 +3314,13 @@ export function registerFounderThreadsRoutes(
         return {
           row: existingRow,
           normalizedProposal,
+          parentTaskId,
+          inheritedDeliverables,
           sourceMessageSeqNo: parseSafeIntColumn(srcMsgRow.seq_no, 'conversation_message.seq_no'),
         };
       }
 
-      const dispatchId = randomUUID();
+      const dispatchId = candidateDispatchId;
       const createIdempotencyKey = `prop-create:${dispatchId}`;
       const readyIdempotencyKey = `prop-ready:${dispatchId}`;
 
@@ -2918,7 +3348,7 @@ export function registerFounderThreadsRoutes(
           readyIdempotencyKey,
           canonicalizeJson(normalizedProposal),
           canonicalizeJson(publicProposal),
-          normalizedAttachmentIds,
+          effectiveAttachmentIds,
         ],
       );
 
@@ -2932,6 +3362,8 @@ export function registerFounderThreadsRoutes(
       return {
         row: insertedRes.rows[0]!,
         normalizedProposal,
+        parentTaskId,
+        inheritedDeliverables,
         sourceMessageSeqNo: parseSafeIntColumn(srcMsgRow.seq_no, 'conversation_message.seq_no'),
       };
     });
@@ -2977,11 +3409,26 @@ export function registerFounderThreadsRoutes(
             metadata: {
               founderProposalDispatchId: dispatchRow.id,
               sourceThreadId: sourceThread.id,
+              ...(prepared.parentTaskId !== null ? { parentTaskId: prepared.parentTaskId } : {}),
+              ...(prepared.inheritedDeliverables.length > 0
+                ? { inheritedDeliverables: prepared.inheritedDeliverables }
+                : {}),
             },
             steps: normalizedProposal.steps.map((step) => ({
               stepKey: step.stepKey,
               title: step.title,
               executionTier: step.executionTier,
+              ...(step.capabilityRef !== null ? { capabilityRef: step.capabilityRef } : {}),
+              ...(step.input !== undefined ? { input: step.input } : {}),
+              ...(step.requiredCapabilities.length > 0
+                ? { requiredCapabilities: step.requiredCapabilities }
+                : {}),
+              ...(step.requiredRoleRef !== null
+                ? { requiredRoleRef: step.requiredRoleRef }
+                : {}),
+              ...(step.acceptanceCriteria.length > 0
+                ? { acceptanceCriteria: step.acceptanceCriteria }
+                : {}),
               ...(step.dependsOnStepKeys.length > 0
                 ? { dependsOnStepKeys: step.dependsOnStepKeys }
                 : {}),
@@ -3084,7 +3531,7 @@ export function registerFounderThreadsRoutes(
                 readonly role: 'user' | 'assistant';
                 readonly author_principal_id: string | null;
                 readonly content: string;
-                readonly mode: 'clarify' | 'proposal' | 'status_answer' | null;
+                readonly mode: ConversationMessageMode | null;
                 readonly meta_json: unknown;
                 readonly created_at: Date | string;
               }>(
@@ -3153,6 +3600,27 @@ export function registerFounderThreadsRoutes(
                 if (srcMsg.id === body.sourceMessageId) {
                   seededMeta['dispatchRef'] = lockedDispatch.id;
                 }
+              }
+              if (srcMsg.mode === 'plan_revision' && isRecord(rawMeta['planRevision'])) {
+                seededMeta['planRevision'] = rawMeta['planRevision'];
+              }
+              if (Array.isArray(rawMeta['capabilityBlockers'])) {
+                seededMeta['capabilityBlockers'] = rawMeta['capabilityBlockers'];
+              }
+              if (
+                srcMsg.mode === 'task_control' &&
+                isRecord(rawMeta['taskControlSuggestion'])
+              ) {
+                seededMeta['taskControlSuggestion'] = rawMeta['taskControlSuggestion'];
+              }
+              if (typeof rawMeta['clarificationId'] === 'string') {
+                seededMeta['clarificationId'] = rawMeta['clarificationId'];
+              }
+              if (
+                typeof rawMeta['clarificationAnsweredId'] === 'string' ||
+                rawMeta['clarificationAnsweredId'] === null
+              ) {
+                seededMeta['clarificationAnsweredId'] = rawMeta['clarificationAnsweredId'];
               }
 
               await client.query(
@@ -3250,6 +3718,72 @@ export function registerFounderThreadsRoutes(
                   ],
                 );
               }
+            }
+
+            // Synchronize initial opc.plan_version v1 row idempotently
+            const existingPlanV1 = await client.query<{ readonly id: string }>(
+              `SELECT id
+               FROM opc.plan_version
+               WHERE company_id = $1 AND task_id = $2 AND version_num = 1`,
+              [auth.companyId, targetTaskId],
+            );
+            if (existingPlanV1.rows.length === 0) {
+              const serviceProposer = (
+                await client.query<{ readonly id: string }>(
+                  `SELECT id
+                   FROM opc.principal
+                   WHERE company_id = $1
+                     AND active = true
+                     AND kind = 'service'
+                     AND id <> $2
+                   ORDER BY created_at ASC, id ASC
+                   LIMIT 1`,
+                  [auth.companyId, auth.principalId],
+                )
+              ).rows[0];
+              const stepSnapshotRows = (
+                await client.query<{
+                  readonly id: string;
+                  readonly step_key: string;
+                  readonly execution_tier: string;
+                  readonly capability_ref: string | null;
+                  readonly status: string;
+                }>(
+                  `SELECT id, step_key, execution_tier, capability_ref, status
+                   FROM opc.step
+                   WHERE company_id = $1 AND task_id = $2
+                   ORDER BY created_at ASC, id ASC`,
+                  [auth.companyId, targetTaskId],
+                )
+              ).rows;
+              const stepsJsonSnapshot = stepSnapshotRows.map((s) => ({
+                stepId: s.id,
+                stepKey: s.step_key,
+                executionTier: s.execution_tier,
+                capabilityRef: s.capability_ref,
+                planVersion: 1,
+                status: s.status,
+              }));
+              const hasDistinctProposer = serviceProposer !== undefined;
+              await client.query(
+                `INSERT INTO opc.plan_version (
+                   company_id, id, task_id, version_num, steps_json, status,
+                   proposer_principal_id, validator_principal_id, validation_notes
+                 ) VALUES (
+                   $1, $2, $3, 1, $4::jsonb, $5, $6, $7, $8
+                 )
+                 ON CONFLICT (company_id, task_id, version_num) DO NOTHING`,
+                [
+                  auth.companyId,
+                  deterministicUuidFromSeed(`plan-v1:${targetTaskId}`),
+                  targetTaskId,
+                  canonicalizeJson(stepsJsonSnapshot),
+                  hasDistinctProposer ? 'ACTIVE' : 'DRAFT',
+                  hasDistinctProposer ? serviceProposer.id : auth.principalId,
+                  hasDistinctProposer ? auth.principalId : null,
+                  '创始人在用户工作台确认立项初始执行方案 v1',
+                ],
+              );
             }
 
             const boundRes = await client.query<RawProposalDispatchRow>(
@@ -3402,5 +3936,743 @@ export function registerFounderThreadsRoutes(
     } finally {
       inFlightDispatches.delete(inFlightKey);
     }
+  });
+
+  // 8. POST /api/founder-desk/tasks/:id/replan — Human-only mid-flight DAG replanning
+  app.post('/api/founder-desk/tasks/:id/replan', async (request, reply) => {
+    const auth = await authenticateBearerRequest(pool, request);
+    if (auth.kind !== 'human') {
+      throw new OpcError('FORBIDDEN', 'Task replanning is restricted to human principals');
+    }
+
+    const params = parseWithZod(UUID_PARAM_SCHEMA, request.params, 'task id param');
+    const body = parseWithZod(REPLAN_TASK_BODY_SCHEMA, request.body, 'replan task body');
+    const idempotencyKey = resolveIdempotencyKey(body.idempotencyKey, request);
+    const targetTaskId = taskId(params.id);
+    const gatewayTools = await listRawGatewayTools(mcpGateway);
+
+    const prep = await bus.execute<{
+      readonly proposerPrincipalId: PrincipalId | null;
+      readonly taskAcceptanceCriteria: readonly string[];
+      readonly existingSteps: readonly {
+        readonly id: string;
+        readonly stepKey: string;
+        readonly status: string;
+        readonly inActivePlan: boolean;
+        readonly capabilityRef: string | null;
+      }[];
+      readonly existingDepKeysByStepKey: ReadonlyMap<string, readonly string[]>;
+      readonly textAttachmentIds: readonly string[];
+      readonly liveToolNames: ReadonlySet<string>;
+      readonly serviceContractCaps: ReadonlySet<string>;
+      readonly blockedCapabilities: ReadonlySet<string>;
+    }>({
+      command: 'QueryAuthorizedView',
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      payload: { view: 'AuthorizeTaskReplan', taskId: targetTaskId },
+      resolveAuthContext: async (tx) => {
+        const row = (
+          await tx.client.query<{ readonly company_id: string }>(
+            'SELECT company_id FROM opc.task WHERE id = $1',
+            [targetTaskId],
+          )
+        ).rows[0];
+        if (row === undefined) {
+          throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Task not found or access denied');
+        }
+        return { resource: { companyId: companyId(row.company_id) } };
+      },
+      handler: async (tx) => {
+        if (tx.actor.kind !== 'human') {
+          throw new OpcError('FORBIDDEN', 'Task replanning requires a human principal');
+        }
+        const grants = await checkPrincipalFounderDeskGrants(
+          tx.client,
+          tx.companyId,
+          auth.principalId,
+        );
+        const hasTransition = hasActiveGrant(tx.actor.grants, 'task.transition', tx.nowMs);
+        const hasRoute = hasActiveGrant(tx.actor.grants, 'org.request.route', tx.nowMs);
+        if (!grants.hasViewQuery || !hasTransition || !hasRoute) {
+          throw new OpcError(
+            'FORBIDDEN',
+            'Task replanning requires active view.query, task.transition, and org.request.route grants',
+          );
+        }
+
+        const taskRow = (
+          await tx.client.query<{
+            readonly id: string;
+            readonly acceptance_criteria: unknown;
+            readonly metadata_json: unknown;
+          }>(
+            `SELECT id, acceptance_criteria, metadata_json
+             FROM opc.task
+             WHERE company_id = $1 AND id = $2`,
+            [tx.companyId, targetTaskId],
+          )
+        ).rows[0];
+        if (taskRow === undefined) {
+          throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Task not found or access denied');
+        }
+
+        const stepRows = (
+          await tx.client.query<{
+            readonly id: string;
+            readonly step_key: string;
+            readonly status: string;
+            readonly in_active_plan: boolean;
+            readonly capability_ref: string | null;
+          }>(
+            `SELECT id, step_key, status, in_active_plan, capability_ref
+             FROM opc.step
+             WHERE company_id = $1 AND task_id = $2
+             ORDER BY created_at ASC, id ASC`,
+            [tx.companyId, targetTaskId],
+          )
+        ).rows;
+
+        const depRows = (
+          await tx.client.query<{ readonly step_id: string; readonly depends_on_step_id: string }>(
+            `SELECT step_id, depends_on_step_id
+             FROM opc.step_dependency
+             WHERE company_id = $1 AND task_id = $2`,
+            [tx.companyId, targetTaskId],
+          )
+        ).rows;
+        const keyById = new Map(stepRows.map((s) => [s.id, s.step_key]));
+        const depMap = new Map<string, string[]>();
+        for (const d of depRows) {
+          const childKey = keyById.get(d.step_id);
+          const parentKey = keyById.get(d.depends_on_step_id);
+          if (childKey !== undefined && parentKey !== undefined) {
+            const list = depMap.get(childKey) ?? [];
+            list.push(parentKey);
+            depMap.set(childKey, list);
+          }
+        }
+
+        const parentTaskIdMeta =
+          isRecord(taskRow.metadata_json) &&
+          typeof taskRow.metadata_json['parentTaskId'] === 'string' &&
+          UUID_REGEX.test(taskRow.metadata_json['parentTaskId'])
+            ? taskRow.metadata_json['parentTaskId']
+            : null;
+        const attTaskScopeIds =
+          parentTaskIdMeta !== null ? [targetTaskId, parentTaskIdMeta] : [targetTaskId];
+
+        const attRows = (
+          await tx.client.query<{
+            readonly id: string;
+            readonly original_filename: string;
+            readonly media_kind: MediaKind;
+            readonly mime_type: string;
+          }>(
+            `SELECT id, original_filename, media_kind, mime_type
+             FROM opc.media_attachment
+             WHERE company_id = $1
+               AND task_id = ANY($2::uuid[])
+               AND direction = 'input'
+             ORDER BY (task_id = $3) DESC, created_at ASC, id ASC`,
+            [tx.companyId, attTaskScopeIds, targetTaskId],
+          )
+        ).rows;
+        const textAttachmentIds = attRows
+          .filter((a) =>
+            isTextMaterialAttachment({
+              mimeType: a.mime_type,
+              filename: a.original_filename,
+              mediaKind: a.media_kind,
+            }),
+          )
+          .map((a) => a.id);
+
+        const liveCatalog = await loadLiveCapabilityCatalogInTx(tx.client, tx.companyId, {
+          gatewayTools,
+          ...(hasMediaSandbox !== undefined ? { hasMediaSandbox } : {}),
+        });
+
+        const svcRes = await tx.client.query<{ readonly id: string }>(
+          `SELECT id
+           FROM opc.principal
+           WHERE company_id = $1
+             AND active = true
+             AND kind = 'service'
+             AND id <> $2
+           ORDER BY created_at ASC, id ASC
+           LIMIT 1`,
+          [tx.companyId, auth.principalId],
+        );
+
+        const taskAC = Array.isArray(taskRow.acceptance_criteria)
+          ? taskRow.acceptance_criteria.filter(
+              (c): c is string => typeof c === 'string' && c.trim().length > 0,
+            )
+          : [];
+
+        return {
+          result: {
+            proposerPrincipalId:
+              svcRes.rows[0] !== undefined ? principalId(svcRes.rows[0].id) : null,
+            taskAcceptanceCriteria: taskAC,
+            existingSteps: stepRows.map((s) => ({
+              id: s.id,
+              stepKey: s.step_key,
+              status: s.status,
+              inActivePlan: s.in_active_plan,
+              capabilityRef: s.capability_ref,
+            })),
+            existingDepKeysByStepKey: depMap,
+            textAttachmentIds,
+            liveToolNames: liveCatalog.liveToolNames,
+            serviceContractCaps: new Set(liveCatalog.serviceContractCaps),
+            blockedCapabilities: new Set(liveCatalog.blockedCapabilities),
+          },
+          targetType: 'task',
+          targetId: targetTaskId,
+          auditSummary: `Prepared Founder Desk replan for task ${targetTaskId}`,
+        };
+      },
+    });
+
+    const ctx = prep.result;
+    const stepByKey = new Map(ctx.existingSteps.map((s) => [s.stepKey, s]));
+    const terminalStatuses = new Set(['SUCCEEDED', 'FAILED', 'LOST', 'CANCELLED']);
+
+    // Partition cancel vs supersede cleanly for valid active steps; pass unknown/inactive through for kernel validation
+    const cancelSet = new Set<string>();
+    const supersedeSet = new Set<string>();
+    for (const k of body.cancelStepKeys ?? []) {
+      const existing = stepByKey.get(k);
+      if (existing === undefined || !existing.inActivePlan) {
+        cancelSet.add(k);
+      } else if (terminalStatuses.has(existing.status)) {
+        supersedeSet.add(k);
+      } else {
+        cancelSet.add(k);
+      }
+    }
+    for (const k of body.supersedeStepKeys ?? []) {
+      const existing = stepByKey.get(k);
+      if (existing === undefined || !existing.inActivePlan) {
+        supersedeSet.add(k);
+      } else if (terminalStatuses.has(existing.status)) {
+        supersedeSet.add(k);
+      } else {
+        cancelSet.add(k);
+      }
+    }
+    const finalCancelKeys = [...cancelSet];
+    const finalSupersedeKeys = [...supersedeSet];
+    const finalReuseKeys = [...new Set(body.reuseStepKeys ?? [])].filter(
+      (k) => !cancelSet.has(k) && !supersedeSet.has(k),
+    );
+
+    const usedStepKeys = new Set(ctx.existingSteps.map((s) => s.stepKey));
+    let nextStepCounter = ctx.existingSteps.length + 1;
+    const rawAddSteps = body.addSteps ?? [];
+    const assignedAddKeys: string[] = rawAddSteps.map((s) => {
+      if (typeof s.stepKey === 'string' && s.stepKey.trim().length > 0 && !usedStepKeys.has(s.stepKey.trim())) {
+        const chosen = s.stepKey.trim();
+        usedStepKeys.add(chosen);
+        return chosen;
+      }
+      while (usedStepKeys.has(`step-${nextStepCounter}`)) {
+        nextStepCounter += 1;
+      }
+      const generated = `step-${nextStepCounter}`;
+      usedStepKeys.add(generated);
+      nextStepCounter += 1;
+      return generated;
+    });
+
+    const effectiveTaskAC = body.newAcceptanceCriteria ?? ctx.taskAcceptanceCriteria;
+
+    const compiledAddSteps: CreateTaskStepInput[] = rawAddSteps.map((raw, idx) => {
+      const stepKey = assignedAddKeys[idx]!;
+      const labelMappedCap = resolveDeterministicCapabilityFromLabel(raw.capabilityLabel);
+      const rawCap =
+        typeof raw.capabilityRef === 'string' && raw.capabilityRef.trim().length > 0
+          ? raw.capabilityRef.trim()
+          : labelMappedCap;
+
+      const dims = (raw.dimensions ?? [])
+        .map((d) => d.trim())
+        .filter((d) => d.length > 0);
+      const reqCaps = (raw.requiredCapabilities ?? [])
+        .map((c) => c.trim())
+        .filter((c) => c.length > 0);
+      for (const reqCap of reqCaps) {
+        if (
+          ctx.blockedCapabilities.has(reqCap) ||
+          (!ctx.liveToolNames.has(reqCap) &&
+            !ctx.serviceContractCaps.has(reqCap) &&
+            reqCap !== 'materials.list_and_read')
+        ) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            `Requested requiredCapability "${reqCap}" is unavailable in live catalog`,
+            { stepKey, capability: reqCap },
+          );
+        }
+      }
+
+      const wantsT0 =
+        raw.executionTier === 'T0' ||
+        raw.executionMode === 'deterministic_tool' ||
+        raw.stepKind === 'analysis_t0' ||
+        rawCap === 'text.analyze_sources' ||
+        rawCap === 'text.dedupe_lines' ||
+        rawCap === 'materials.list_and_read';
+
+      let executionTier: ExecutionTier;
+      let capabilityRef: string | null = null;
+      let stepInput: Record<string, unknown> | undefined = raw.input;
+
+      if (wantsT0) {
+        const candidateTool = rawCap ?? 'text.analyze_sources';
+        const isAvailable =
+          !ctx.blockedCapabilities.has(candidateTool) &&
+          (ctx.liveToolNames.has(candidateTool) || candidateTool === 'materials.list_and_read');
+        const builtInput = isAvailable
+          ? buildValidatedT0StepInput({
+              toolName: candidateTool,
+              rawInput: raw.input,
+              attachmentIds: ctx.textAttachmentIds,
+              dimensions: dims,
+              fallbackDimensions: effectiveTaskAC,
+            })
+          : null;
+        if (builtInput !== null) {
+          executionTier = 'T0';
+          capabilityRef = candidateTool;
+          stepInput = builtInput;
+        } else if (raw.executionTier === 'T0') {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            `Deterministic T0 tool "${candidateTool}" is unavailable or missing valid arguments`,
+            { stepKey, toolName: candidateTool },
+          );
+        } else {
+          executionTier = 'T1';
+          capabilityRef = null;
+        }
+      } else {
+        if (rawCap !== null) {
+          if (
+            ctx.blockedCapabilities.has(rawCap) ||
+            (!ctx.liveToolNames.has(rawCap) &&
+              !ctx.serviceContractCaps.has(rawCap) &&
+              rawCap !== 'materials.list_and_read')
+          ) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              `Requested capabilityRef "${rawCap}" is unavailable or disabled`,
+              { stepKey, capabilityRef: rawCap },
+            );
+          }
+          capabilityRef = rawCap;
+        }
+        const rawInt = raw.intensity ?? 'standard';
+        executionTier =
+          raw.executionTier ??
+          (rawInt === 'light' ? 'T1' : rawInt === 'deep' ? 'T3' : 'T2');
+      }
+
+      const stepAC = (raw.acceptanceCriteria ?? [])
+        .map((c) => c.trim())
+        .filter((c) => c.length > 0);
+      if (executionTier !== 'T0' && dims.length > 0) {
+        stepInput = {
+          ...(stepInput ?? {}),
+          dimensions: dims,
+        };
+        const dimSummary = `需重点核验新增维度：${dims.join('、')}`;
+        if (!stepAC.includes(dimSummary)) {
+          stepAC.push(dimSummary);
+        }
+      }
+
+      const resolvedDeps: string[] = [];
+      const seenDeps = new Set<string>();
+      for (const dk of raw.dependsOnStepKeys ?? []) {
+        if (!seenDeps.has(dk)) {
+          seenDeps.add(dk);
+          resolvedDeps.push(dk);
+        }
+      }
+      for (const depIdx of raw.dependsOnStepIndexes ?? []) {
+        if (!Number.isInteger(depIdx) || depIdx < 0 || depIdx >= rawAddSteps.length || depIdx === idx) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            `addSteps[${idx}].dependsOnStepIndexes contains invalid index ${depIdx}`,
+            { stepKey, depIdx },
+          );
+        }
+        const targetKey = assignedAddKeys[depIdx]!;
+        if (!seenDeps.has(targetKey)) {
+          seenDeps.add(targetKey);
+          resolvedDeps.push(targetKey);
+        }
+      }
+
+      if (
+        rawAddSteps.length === 1 &&
+        executionTier !== 'T0' &&
+        raw.dependsOnStepKeys === undefined &&
+        raw.dependsOnStepIndexes === undefined
+      ) {
+        const replacedParentDeps = new Set<string>();
+        for (const rk of [...finalCancelKeys, ...finalSupersedeKeys]) {
+          for (const parentKey of ctx.existingDepKeysByStepKey.get(rk) ?? []) {
+            replacedParentDeps.add(parentKey);
+          }
+        }
+        for (const existing of ctx.existingSteps) {
+          if (
+            existing.inActivePlan &&
+            existing.status === 'SUCCEEDED' &&
+            !cancelSet.has(existing.stepKey) &&
+            !supersedeSet.has(existing.stepKey) &&
+            (replacedParentDeps.has(existing.stepKey) ||
+              existing.capabilityRef === 'text.analyze_sources')
+          ) {
+            if (!seenDeps.has(existing.stepKey)) {
+              seenDeps.add(existing.stepKey);
+              resolvedDeps.push(existing.stepKey);
+            }
+          }
+        }
+      }
+
+      const roleRef =
+        typeof raw.requiredRoleRef === 'string' && raw.requiredRoleRef.trim().length > 0
+          ? raw.requiredRoleRef.trim()
+          : null;
+
+      return {
+        stepKey,
+        title: raw.title.trim(),
+        executionTier,
+        ...(capabilityRef !== null ? { capabilityRef } : {}),
+        ...(stepInput !== undefined ? { input: stepInput } : {}),
+        ...(reqCaps.length > 0 ? { requiredCapabilities: reqCaps } : {}),
+        ...(roleRef !== null ? { requiredRoleRef: roleRef } : {}),
+        ...(stepAC.length > 0 ? { acceptanceCriteria: stepAC } : {}),
+        ...(resolvedDeps.length > 0 ? { dependsOnStepKeys: resolvedDeps } : {}),
+      };
+    });
+
+    const replanExec = await replanTask(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      idempotencyKey,
+      taskId: targetTaskId,
+      expectedVersion: body.expectedVersion,
+      expectedPlanVersion: body.expectedPlanVersion,
+      proposerPrincipalId: ctx.proposerPrincipalId,
+      ...(body.newGoal !== undefined && body.newGoal !== null ? { goal: body.newGoal } : {}),
+      ...(body.newAcceptanceCriteria !== undefined
+        ? { acceptanceCriteria: body.newAcceptanceCriteria }
+        : {}),
+      changeSummary: body.changeSummary,
+      ...(finalReuseKeys.length > 0 ? { reuseStepKeys: finalReuseKeys } : {}),
+      ...(finalCancelKeys.length > 0 ? { cancelStepKeys: finalCancelKeys } : {}),
+      ...(finalSupersedeKeys.length > 0 ? { supersedeStepKeys: finalSupersedeKeys } : {}),
+      ...(compiledAddSteps.length > 0 ? { addSteps: compiledAddSteps } : {}),
+      ...(body.invalidateAllPendingApprovals !== undefined
+        ? { invalidateAllPendingApprovals: body.invalidateAllPendingApprovals }
+        : {}),
+    });
+
+    const r = replanExec.result;
+    const invCount = r.invalidatedApprovalIds.length;
+    const noteText =
+      invCount > 0
+        ? `方案已确认升级至 v${r.planVersion}（${body.changeSummary}），复用 ${r.reusedStepKeys.length} 个既有步骤、新增 ${r.addedStepKeys.length} 个步骤，并自动作废 ${invCount} 项旧待审批操作。`
+        : `方案已确认升级至 v${r.planVersion}（${body.changeSummary}），复用 ${r.reusedStepKeys.length} 个既有步骤、新增 ${r.addedStepKeys.length} 个步骤，系统将继续调度执行。`;
+
+    await appendTaskThreadSystemNote({
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      taskId: r.taskId,
+      content: noteText,
+      mode: 'plan_revision',
+      requestIdSeed: `replan-note:${r.taskId}:${r.planVersion}:${idempotencyKey}`,
+    });
+
+    return await reply.code(200).send({
+      taskId: r.taskId,
+      version: r.version,
+      planVersion: r.planVersion,
+      status: r.status,
+      reusedStepKeys: r.reusedStepKeys,
+      cancelledStepKeys: r.cancelledStepKeys,
+      supersededStepKeys: r.supersededStepKeys,
+      addedStepKeys: r.addedStepKeys,
+      invalidatedApprovalIds: r.invalidatedApprovalIds,
+      unresolvedExternalAttempts: r.unresolvedExternalAttempts,
+      summary: body.changeSummary,
+    });
+  });
+
+  // 9. POST /api/founder-desk/tasks/:id/pause — Human-only safe task pause
+  app.post('/api/founder-desk/tasks/:id/pause', async (request, reply) => {
+    const auth = await authenticateBearerRequest(pool, request);
+    if (auth.kind !== 'human') {
+      throw new OpcError('FORBIDDEN', 'Task pause is restricted to human principals');
+    }
+
+    const params = parseWithZod(UUID_PARAM_SCHEMA, request.params, 'task id param');
+    const body = parseWithZod(TASK_CONTROL_BODY_SCHEMA, request.body, 'pause task body');
+    const idempotencyKey = resolveIdempotencyKey(body.idempotencyKey, request);
+    const reason = body.reason ?? '创始人在用户工作台暂停任务推进';
+
+    const pauseExec = await pauseTask(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      idempotencyKey,
+      taskId: taskId(params.id),
+      expectedVersion: body.expectedVersion,
+      reason,
+    });
+
+    const p = pauseExec.result;
+    await appendTaskThreadSystemNote({
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      taskId: p.taskId,
+      content: `任务已暂停推进（${p.pausedReason}），在恢复继续前不会再领取或执行后续步骤。`,
+      mode: 'task_control',
+      requestIdSeed: `pause-note:${p.taskId}:${p.version}:${idempotencyKey}`,
+    });
+
+    return await reply.code(200).send({
+      taskId: p.taskId,
+      version: p.version,
+      status: p.status,
+      paused: p.paused,
+      pausedReason: p.pausedReason,
+      pausedAt: p.pausedAt,
+    });
+  });
+
+  // 10. POST /api/founder-desk/tasks/:id/resume — Human-only task resume
+  app.post('/api/founder-desk/tasks/:id/resume', async (request, reply) => {
+    const auth = await authenticateBearerRequest(pool, request);
+    if (auth.kind !== 'human') {
+      throw new OpcError('FORBIDDEN', 'Task resume is restricted to human principals');
+    }
+
+    const params = parseWithZod(UUID_PARAM_SCHEMA, request.params, 'task id param');
+    const body = parseWithZod(TASK_CONTROL_BODY_SCHEMA, request.body, 'resume task body');
+    const idempotencyKey = resolveIdempotencyKey(body.idempotencyKey, request);
+
+    const resumeExec = await resumeTask(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      idempotencyKey,
+      taskId: taskId(params.id),
+      expectedVersion: body.expectedVersion,
+      ...(body.reason !== undefined ? { reason: body.reason } : {}),
+    });
+
+    const res = resumeExec.result;
+    await appendTaskThreadSystemNote({
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      taskId: res.taskId,
+      content: '任务已恢复推进，后台执行调度将在下一轮继续跟进处理。',
+      mode: 'task_control',
+      requestIdSeed: `resume-note:${res.taskId}:${res.version}:${idempotencyKey}`,
+    });
+
+    return await reply.code(200).send({
+      taskId: res.taskId,
+      version: res.version,
+      status: res.status,
+      paused: res.paused,
+      pausedReason: res.pausedReason,
+      pausedAt: res.pausedAt,
+    });
+  });
+
+  // 11. POST /api/founder-desk/tasks/:id/cancel — Human-only safe task cancel with external action report
+  app.post('/api/founder-desk/tasks/:id/cancel', async (request, reply) => {
+    const auth = await authenticateBearerRequest(pool, request);
+    if (auth.kind !== 'human') {
+      throw new OpcError('FORBIDDEN', 'Task cancel is restricted to human principals');
+    }
+
+    const params = parseWithZod(UUID_PARAM_SCHEMA, request.params, 'task id param');
+    const body = parseWithZod(TASK_CONTROL_BODY_SCHEMA, request.body, 'cancel task body');
+    const idempotencyKey = resolveIdempotencyKey(body.idempotencyKey, request);
+    const reason = body.reason ?? '创始人在用户工作台安全取消任务';
+
+    const cancelExec = await cancelTaskSafe(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      idempotencyKey,
+      taskId: taskId(params.id),
+      expectedVersion: body.expectedVersion,
+      reason,
+    });
+
+    const c = cancelExec.result;
+    const allIntentIds = [
+      ...new Set([
+        ...c.confirmedExternalActions.map((a) => a.actionIntentId),
+        ...c.unresolvedExternalActions.map((a) => a.actionIntentId),
+      ]),
+    ];
+
+    const intentInfoMap = new Map<
+      string,
+      {
+        readonly capabilityRef: string;
+        readonly targetRef: string | null;
+      }
+    >();
+    if (allIntentIds.length > 0) {
+      const intentRows = (
+        await pool.query<{
+          readonly id: string;
+          readonly capability_ref: string;
+          readonly business_key: string;
+          readonly params_json: Record<string, unknown>;
+        }>(
+          `SELECT id, capability_ref, business_key, params_json
+           FROM opc.action_intent
+           WHERE company_id = $1 AND id = ANY($2::uuid[])`,
+          [auth.companyId, allIntentIds],
+        )
+      ).rows;
+      for (const row of intentRows) {
+        let rawTarget = row.business_key;
+        if (isRecord(row.params_json)) {
+          for (const k of ['targetRef', 'target', 'url', 'endpoint', 'recipient']) {
+            if (typeof row.params_json[k] === 'string' && row.params_json[k].trim().length > 0) {
+              rawTarget = row.params_json[k].trim();
+              break;
+            }
+          }
+        }
+        intentInfoMap.set(row.id, {
+          capabilityRef: row.capability_ref,
+          targetRef: sanitizeTargetRefForBusinessSummary(rawTarget),
+        });
+      }
+    }
+
+    const mapExternalAttempt = (
+      ref: {
+        readonly actionIntentId: string;
+        readonly status: string;
+      },
+      summaryLabel: string,
+    ) => {
+      const info = intentInfoMap.get(ref.actionIntentId);
+      const cap = info?.capabilityRef ?? '外部动作';
+      const target = info?.targetRef ?? null;
+      return {
+        actionIntentId: ref.actionIntentId,
+        capabilityRef: cap,
+        ...(target !== null ? { targetRef: target } : {}),
+        status: ref.status,
+        summary: target !== null ? `${cap}（${target}）：${summaryLabel}` : `${cap}：${summaryLabel}`,
+      };
+    };
+
+    const confirmedExternalActions = c.confirmedExternalActions.map((a) =>
+      mapExternalAttempt(a, '已提交外部执行（不可回滚）'),
+    );
+    const unresolvedExternalActions = c.unresolvedExternalActions.map((a) =>
+      mapExternalAttempt(a, '外部投递状态待人工对账确认'),
+    );
+
+    const summaryParts = [
+      `任务已安全取消：中止 ${c.cancelledStepKeys.length} 个未完成步骤`,
+      `保留 ${c.alreadyCompletedStepKeys.length} 个已完成步骤记录`,
+    ];
+    if (c.invalidatedApprovalIds.length > 0) {
+      summaryParts.push(`自动作废 ${c.invalidatedApprovalIds.length} 项待审批操作`);
+    }
+    if (confirmedExternalActions.length > 0) {
+      summaryParts.push(`其中 ${confirmedExternalActions.length} 项已发出外部操作已客观留痕`);
+    }
+    if (unresolvedExternalActions.length > 0) {
+      summaryParts.push(`另有 ${unresolvedExternalActions.length} 项外部操作结果待核对`);
+    }
+
+    await appendTaskThreadSystemNote({
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      taskId: c.taskId,
+      content: `${summaryParts.join('，')}。`,
+      mode: 'task_control',
+      requestIdSeed: `cancel-note:${c.taskId}:${c.version}:${idempotencyKey}`,
+    });
+
+    return await reply.code(200).send({
+      taskId: c.taskId,
+      version: c.version,
+      status: c.status,
+      cancelledStepKeys: c.cancelledStepKeys,
+      alreadyCompletedStepKeys: c.alreadyCompletedStepKeys,
+      confirmedExternalActions,
+      committedExternalActions: confirmedExternalActions,
+      unresolvedExternalActions,
+      invalidatedApprovalIds: c.invalidatedApprovalIds,
+    });
+  });
+
+  // 12. POST /api/founder-desk/clarifications/:id/answer — Human-only inline clarification reply
+  app.post('/api/founder-desk/clarifications/:id/answer', async (request, reply) => {
+    const auth = await authenticateBearerRequest(pool, request);
+    if (auth.kind !== 'human') {
+      throw new OpcError('FORBIDDEN', 'Answering clarifications is restricted to human principals');
+    }
+
+    const params = parseWithZod(UUID_PARAM_SCHEMA, request.params, 'clarification id param');
+    const body = parseWithZod(
+      ANSWER_CLARIFICATION_BODY_SCHEMA,
+      request.body,
+      'answer clarification body',
+    );
+    const idempotencyKey = resolveIdempotencyKey(body.idempotencyKey, request);
+    const attachmentIds = body.attachmentIds !== undefined ? [...new Set(body.attachmentIds)] : [];
+
+    const clarExec = await answerClarificationRequest(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      idempotencyKey,
+      clarificationId: params.id,
+      answerText: body.answerText,
+      ...(attachmentIds.length > 0 ? { answerAttachmentIds: attachmentIds } : {}),
+    });
+
+    const ans = clarExec.result;
+    await appendTaskThreadSystemNote({
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      taskId: ans.taskId,
+      content: `已提交澄清补充：「${body.answerText.trim().slice(0, 180)}」。原暂停步骤已唤醒并将继续执行。`,
+      mode: 'clarification_answered',
+      requestIdSeed: `clar-note:${ans.clarificationId}:${idempotencyKey}`,
+      meta: {
+        clarificationId: ans.clarificationId,
+        clarificationAnsweredId: ans.clarificationId,
+        focusStepId: ans.stepId,
+      },
+    });
+
+    return await reply.code(200).send({
+      clarificationId: ans.clarificationId,
+      taskId: ans.taskId,
+      stepId: ans.stepId,
+      status: ans.status,
+      resumed: true,
+    });
   });
 }
