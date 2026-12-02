@@ -162,11 +162,16 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
             }
             return {
               outputBytes: `http-exp:${req.armCode}:${req.sampleKey}`,
-              evaluatedVerdict: req.sampleKey === 'batch-2' ? 'UNKNOWN' : 'PASS',
               timedOut: req.sampleKey === 'batch-2',
               toolSandboxMicroUsd: microUsd(1_000n),
               durationMs: 30,
             };
+          },
+        },
+        experimentOutputEvaluator: {
+          evaluateOutput: ({ armCode, sampleKey, outputBytes, timedOut }) => {
+            if (timedOut) return 'UNKNOWN';
+            return String(outputBytes) === `http-exp:${armCode}:${sampleKey}` ? 'PASS' : 'FAIL';
           },
         },
       });
@@ -566,11 +571,16 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
             }
             return {
               outputBytes: `http-exp:${req.armCode}:${req.sampleKey}`,
-              evaluatedVerdict: req.sampleKey === 'batch-2' ? 'UNKNOWN' : 'PASS',
               timedOut: req.sampleKey === 'batch-2',
               toolSandboxMicroUsd: microUsd(1_000n),
               durationMs: 30,
             };
+          },
+        },
+        experimentOutputEvaluator: {
+          evaluateOutput: ({ armCode, sampleKey, outputBytes, timedOut }) => {
+            if (timedOut) return 'UNKNOWN';
+            return String(outputBytes) === `http-exp:${armCode}:${sampleKey}` ? 'PASS' : 'FAIL';
           },
         },
       });
@@ -971,11 +981,16 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
             }
             return {
               outputBytes: `http-exp:${req.armCode}:${req.sampleKey}`,
-              evaluatedVerdict: req.sampleKey === 'batch-2' ? 'UNKNOWN' : 'PASS',
               timedOut: req.sampleKey === 'batch-2',
               toolSandboxMicroUsd: microUsd(1_000n),
               durationMs: 30,
             };
+          },
+        },
+        experimentOutputEvaluator: {
+          evaluateOutput: ({ armCode, sampleKey, outputBytes, timedOut }) => {
+            if (timedOut) return 'UNKNOWN';
+            return String(outputBytes) === `http-exp:${armCode}:${sampleKey}` ? 'PASS' : 'FAIL';
           },
         },
       });
@@ -1664,11 +1679,16 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
             }
             return {
               outputBytes: `http-exp:${req.armCode}:${req.sampleKey}`,
-              evaluatedVerdict: req.sampleKey === 'batch-2' ? 'UNKNOWN' : 'PASS',
               timedOut: req.sampleKey === 'batch-2',
               toolSandboxMicroUsd: microUsd(1_000n),
               durationMs: 30,
             };
+          },
+        },
+        experimentOutputEvaluator: {
+          evaluateOutput: ({ armCode, sampleKey, outputBytes, timedOut }) => {
+            if (timedOut) return 'UNKNOWN';
+            return String(outputBytes) === `http-exp:${armCode}:${sampleKey}` ? 'PASS' : 'FAIL';
           },
         },
       });
@@ -2119,10 +2139,13 @@ describe('M3 Task 7: Control Plane M3 API, opc CLI & Founder Console v0.3', () =
         experimentArmRunner: {
           executeArm: async (req) => ({
             outputBytes: `cli-exp:${req.armCode}:${req.sampleKey}`,
-            evaluatedVerdict: 'PASS',
             directInferenceMicroUsd: microUsd(150_000n),
             durationMs: 1000,
           }),
+        },
+        experimentOutputEvaluator: {
+          evaluateOutput: ({ armCode, sampleKey, outputBytes }) =>
+            String(outputBytes) === `cli-exp:${armCode}:${sampleKey}` ? 'PASS' : 'FAIL',
         },
       });
       try {

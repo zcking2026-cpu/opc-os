@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, open, readFile, rename, rm } from 'node:fs/promises';
+import { mkdir, open, readFile, rename, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -225,6 +225,12 @@ export interface ExternalRecoveryEpochAnchorPort {
     expectedEpoch: number,
     targetId: string,
   ): Promise<ExternalRecoveryAuthorityState>;
+  advanceActiveOwnerEpoch(
+    companyId: CompanyId,
+    expectedEpoch: number,
+    targetId: string,
+    nextEpoch: number,
+  ): Promise<ExternalRecoveryAuthorityState>;
 }
 
 export interface DisasterRecoveryRestoreTarget {
@@ -273,6 +279,52 @@ export interface PostBackupRevocationArchiveEntry {
   readonly createdAtIso?: string | undefined;
 }
 
+export interface PostBackupReconciliationBundle {
+  readonly schemaVersion: 1;
+  readonly companyId: CompanyId;
+  readonly backupSnapshotId: BackupSnapshotId;
+  readonly capturedAtIso: string;
+  readonly postBackupRevocations: readonly PostBackupRevocationArchiveEntry[];
+  readonly reconciledFeedCuts: Readonly<Partial<Record<DrReconciliationFeed, ReconciledFeedCutInput>>>;
+  readonly bundleSha256: string;
+}
+
+export function createPostBackupReconciliationBundle(input: {
+  readonly companyId: CompanyId;
+  readonly backupSnapshotId: BackupSnapshotId;
+  readonly capturedAtIso: string;
+  readonly postBackupRevocations: readonly PostBackupRevocationArchiveEntry[];
+  readonly reconciledFeedCuts?:
+    | Readonly<Partial<Record<DrReconciliationFeed, ReconciledFeedCutInput>>>
+    | undefined;
+}): { readonly bundle: PostBackupReconciliationBundle; readonly canonicalJson: string; readonly bundleSha256: string } {
+  const validCid = companyId(input.companyId);
+  const validSnapId = backupSnapshotId(input.backupSnapshotId);
+  const parsedCaptured = parseStrictIsoTimestamp(input.capturedAtIso, 'capturedAtIso');
+  if (parsedCaptured === null) {
+    throw new OpcError('VALIDATION_ERROR', 'capturedAtIso must be a valid ISO-8601 timestamp');
+  }
+  const feedCuts = input.reconciledFeedCuts ?? {};
+  const body = {
+    schemaVersion: 1 as const,
+    companyId: validCid,
+    backupSnapshotId: validSnapId,
+    capturedAtIso: parsedCaptured.iso,
+    postBackupRevocations: input.postBackupRevocations,
+    reconciledFeedCuts: feedCuts,
+  };
+  const bundleSha256 = sha256Canonical(body);
+  const bundle: PostBackupReconciliationBundle = {
+    ...body,
+    bundleSha256,
+  };
+  return {
+    bundle,
+    canonicalJson: canonicalizeJson(bundle),
+    bundleSha256,
+  };
+}
+
 export interface RestoreFromBackupBundleInput {
   readonly backupArtifactStore: LocalArtifactStore;
   readonly manifestStorageRef: string;
@@ -285,7 +337,18 @@ export interface RestoreFromBackupBundleInput {
   readonly approvalRef?: string | undefined;
   readonly approved?: boolean | undefined;
   readonly fenceOldSite?: boolean | undefined;
+  /**
+   * Required when transferring ownership away from an already-active recovery target recorded in
+   * `epochAnchor` (proves operator verified the prior active site is fenced before rearming the new target).
+   */
+  readonly priorActiveOwnerFencedConfirmationRef?: string | undefined;
   readonly rpoMs?: number | undefined;
+  /**
+   * Cryptographically verifiable post-backup reconciliation bundle proving revocations & feed cuts
+   * are current through the recovery cut (required to earn `REARM_CANDIDATE` on source-less restore).
+   */
+  readonly reconciliationBundle?: PostBackupReconciliationBundle | undefined;
+  readonly expectedReconciliationBundleSha256?: string | undefined;
   readonly reconciledFeedCuts?:
     | Readonly<Partial<Record<DrReconciliationFeed, ReconciledFeedCutInput>>>
     | undefined;
@@ -981,9 +1044,69 @@ export class FileExternalEpochAnchor implements ExternalRecoveryEpochAnchorPort 
     return nextState;
   }
 
+  #resolveLockFilePath(validCid: CompanyId): string {
+    return join(this.anchorDir, `.${validCid.toLowerCase()}.lock`);
+  }
+
+  async #acquireCrossProcessLock(validCid: CompanyId): Promise<() => Promise<void>> {
+    await mkdir(this.anchorDir, { recursive: true });
+    const lockPath = this.#resolveLockFilePath(validCid);
+    const deadlineMs = Date.now() + 5_000;
+    const staleLockAgeMs = 30_000;
+
+    while (true) {
+      try {
+        const handle = await open(lockPath, 'wx');
+        try {
+          await handle.writeFile(
+            JSON.stringify({ pid: process.pid, acquiredAtIso: new Date().toISOString() }),
+            'utf8',
+          );
+          await handle.sync();
+        } finally {
+          await handle.close();
+        }
+        return async () => {
+          await rm(lockPath, { force: true }).catch(() => undefined);
+        };
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== 'EEXIST') {
+          throw error;
+        }
+        try {
+          const info = await stat(lockPath);
+          if (Date.now() - info.mtimeMs > staleLockAgeMs) {
+            await rm(lockPath, { force: true }).catch(() => undefined);
+            continue;
+          }
+        } catch {
+          continue;
+        }
+        if (Date.now() >= deadlineMs) {
+          throw new OpcError(
+            'RESOURCE_BUSY',
+            `Timed out acquiring external recovery authority lock for company ${validCid}`,
+            { companyId: validCid, lockPath },
+          );
+        }
+        await new Promise((resolveDelay) => setTimeout(resolveDelay, 10));
+      }
+    }
+  }
+
   async #runSerialized<T>(validCid: CompanyId, fn: () => Promise<T>): Promise<T> {
     const prev = this.#companyQueues.get(validCid) ?? Promise.resolve();
-    const run = prev.catch(() => undefined).then(fn);
+    const run = prev
+      .catch(() => undefined)
+      .then(async () => {
+        const releaseLock = await this.#acquireCrossProcessLock(validCid);
+        try {
+          return await fn();
+        } finally {
+          await releaseLock();
+        }
+      });
     this.#companyQueues.set(validCid, run);
     try {
       return await run;
@@ -1056,6 +1179,51 @@ export class FileExternalEpochAnchor implements ExternalRecoveryEpochAnchorPort 
         activeOwnerTargetId: validTargetId,
         activeOwnerEpoch: validExpectedEpoch,
         handoverCompletedAtIso: completedAtIso,
+      });
+    });
+  }
+
+  async advanceActiveOwnerEpoch(
+    cid: CompanyId,
+    expectedEpoch: number,
+    targetId: string,
+    nextEpoch: number,
+  ): Promise<ExternalRecoveryAuthorityState> {
+    const validCid = companyId(cid);
+    const validExpectedEpoch = assertNonNegativeSafeInt(expectedEpoch, 'expectedEpoch');
+    const validTargetId = assertNonEmptyText(targetId, 'targetId');
+    const validNextEpoch = assertNonNegativeSafeInt(nextEpoch, 'nextEpoch');
+    if (validNextEpoch <= validExpectedEpoch) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `nextEpoch (${validNextEpoch}) must exceed expectedEpoch (${validExpectedEpoch})`,
+      );
+    }
+    return await this.#runSerialized(validCid, async () => {
+      const current = await this.readAuthorityState(validCid);
+      if (
+        current.recoveryEpoch !== validExpectedEpoch ||
+        current.activeOwnerTargetId !== validTargetId ||
+        current.activeOwnerEpoch !== validExpectedEpoch
+      ) {
+        throw new OpcError(
+          'FORBIDDEN',
+          `External recovery authority ownership mismatch while advancing active owner epoch for target '${validTargetId}'`,
+          {
+            companyId: validCid,
+            targetId: validTargetId,
+            expectedEpoch: validExpectedEpoch,
+            actualEpoch: current.recoveryEpoch,
+            actualOwnerTargetId: current.activeOwnerTargetId,
+            actualOwnerEpoch: current.activeOwnerEpoch,
+          },
+        );
+      }
+      return await this.#writeAuthorityStateAtomic(validCid, {
+        recoveryEpoch: validNextEpoch,
+        activeOwnerTargetId: validTargetId,
+        activeOwnerEpoch: validNextEpoch,
+        handoverCompletedAtIso: current.handoverCompletedAtIso ?? new Date().toISOString(),
       });
     });
   }
@@ -4813,12 +4981,143 @@ export async function restoreFromBackupBundle(
     input.approvalRef !== undefined ? assertNonEmptyText(input.approvalRef, 'approvalRef') : null;
   const approvedFlag = input.approved ?? approvalRef !== null;
   const fenceOldSite = input.fenceOldSite ?? true;
+  const priorActiveOwnerFencedConfirmationRef =
+    input.priorActiveOwnerFencedConfirmationRef !== undefined
+      ? assertNonEmptyText(
+          input.priorActiveOwnerFencedConfirmationRef,
+          'priorActiveOwnerFencedConfirmationRef',
+        )
+      : null;
   const rpoMs =
     input.rpoMs !== undefined ? Math.min(PG_INT4_MAX, assertNonNegativeSafeInt(input.rpoMs, 'rpoMs')) : 0;
+
+  // 1. Read & cryptographically verify the backup bundle manifest strictly from backupArtifactStore.
+  const rawManifestBytes = await input.backupArtifactStore.readVerified(
+    manifestStorageRef,
+    expectedManifestSha256,
+  );
+  let parsedManifest: BackupManifestDocument | null = null;
+  try {
+    const rawParsed = JSON.parse(Buffer.from(rawManifestBytes).toString('utf8')) as unknown;
+    if (isPlainRecord(rawParsed) && rawParsed['schemaVersion'] === 2) {
+      parsedManifest = rawParsed as unknown as BackupManifestDocument;
+    }
+  } catch {
+    parsedManifest = null;
+  }
+  if (parsedManifest === null || parsedManifest.schemaVersion !== 2) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      'Backup bundle manifest is malformed or not schemaVersion 2',
+      { manifestStorageRef },
+    );
+  }
+  if (parsedManifest.companyId !== validCompanyId) {
+    throw new OpcError(
+      'NOT_FOUND_OR_FORBIDDEN',
+      'Backup bundle manifest does not belong to target companyId',
+      { companyId: validCompanyId },
+    );
+  }
+
+  // 1b. Verify post-backup reconciliation bundle (B2 F-002):
+  // Without a cryptographically verified reconciliation bundle bound to this company, backup snapshot,
+  // and a timestamp >= manifest.createdAtIso, standalone recovery MUST remain KEEP_STOPPED!
+  let hasVerifiedReconciliationBundle = false;
+  let effectivePostBackupRevocations: readonly PostBackupRevocationArchiveEntry[] =
+    input.postBackupRevocations ?? [];
+  let effectiveFeedOverridesSource:
+    | Readonly<Partial<Record<DrReconciliationFeed, ReconciledFeedCutInput>>>
+    | undefined = input.reconciledFeedCuts;
+
+  if (input.reconciliationBundle !== undefined) {
+    const bundle = input.reconciliationBundle;
+    const expectedBundleSha = assertNonEmptyText(
+      input.expectedReconciliationBundleSha256 ?? '',
+      'expectedReconciliationBundleSha256',
+    ).toLowerCase();
+    if (!SHA256_HEX_REGEX.test(expectedBundleSha)) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'expectedReconciliationBundleSha256 must be a lowercase 64-char SHA-256 hex string',
+      );
+    }
+    if (bundle.schemaVersion !== 1) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'Post-backup reconciliation bundle must have schemaVersion 1',
+      );
+    }
+    if (bundle.companyId !== validCompanyId) {
+      throw new OpcError(
+        'NOT_FOUND_OR_FORBIDDEN',
+        'Post-backup reconciliation bundle does not belong to target companyId',
+      );
+    }
+    if (bundle.backupSnapshotId !== parsedManifest.snapshotId) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'Post-backup reconciliation bundle backupSnapshotId does not match backup manifest snapshotId',
+        {
+          bundleSnapshotId: bundle.backupSnapshotId,
+          manifestSnapshotId: parsedManifest.snapshotId,
+        },
+      );
+    }
+    const capturedParsed = parseStrictIsoTimestamp(bundle.capturedAtIso, 'reconciliationBundle.capturedAtIso');
+    const manifestCreatedParsed = parseStrictIsoTimestamp(
+      parsedManifest.createdAtIso,
+      'manifest.createdAtIso',
+    );
+    if (capturedParsed === null || manifestCreatedParsed === null) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'reconciliationBundle.capturedAtIso and manifest.createdAtIso must be valid ISO-8601 timestamps',
+      );
+    }
+    if (capturedParsed.ms < manifestCreatedParsed.ms) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'Post-backup reconciliation bundle capturedAtIso precedes backup manifest createdAtIso',
+        {
+          bundleCapturedAtIso: capturedParsed.iso,
+          manifestCreatedAtIso: manifestCreatedParsed.iso,
+        },
+      );
+    }
+    if (!Array.isArray(bundle.postBackupRevocations)) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'reconciliationBundle.postBackupRevocations must be an array',
+      );
+    }
+    const computedBundleSha = sha256Canonical({
+      schemaVersion: 1,
+      companyId: bundle.companyId,
+      backupSnapshotId: bundle.backupSnapshotId,
+      capturedAtIso: bundle.capturedAtIso,
+      postBackupRevocations: bundle.postBackupRevocations,
+      reconciledFeedCuts: bundle.reconciledFeedCuts,
+    });
+    if (bundle.bundleSha256 !== computedBundleSha || computedBundleSha !== expectedBundleSha) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'Post-backup reconciliation bundle SHA-256 verification failed',
+        {
+          expectedBundleSha,
+          computedBundleSha,
+        },
+      );
+    }
+    hasVerifiedReconciliationBundle = true;
+    effectivePostBackupRevocations = bundle.postBackupRevocations;
+    effectiveFeedOverridesSource = bundle.reconciledFeedCuts;
+  }
+
   const normalizedFeedOverrides: Partial<Record<DrReconciliationFeed, ReconciledFeedCutInput>> = {};
-  if (input.reconciledFeedCuts !== undefined) {
+  if (effectiveFeedOverridesSource !== undefined) {
     for (const feed of DR_RECONCILIATION_FEEDS) {
-      const entry = input.reconciledFeedCuts[feed];
+      const entry = effectiveFeedOverridesSource[feed];
       if (entry !== undefined) {
         if (typeof entry.reconciled !== 'boolean') {
           throw new OpcError(
@@ -4849,35 +5148,6 @@ export async function restoreFromBackupBundle(
         };
       }
     }
-  }
-
-  // 1. Read & cryptographically verify the backup bundle manifest strictly from backupArtifactStore.
-  const rawManifestBytes = await input.backupArtifactStore.readVerified(
-    manifestStorageRef,
-    expectedManifestSha256,
-  );
-  let parsedManifest: BackupManifestDocument | null = null;
-  try {
-    const rawParsed = JSON.parse(Buffer.from(rawManifestBytes).toString('utf8')) as unknown;
-    if (isPlainRecord(rawParsed) && rawParsed['schemaVersion'] === 2) {
-      parsedManifest = rawParsed as unknown as BackupManifestDocument;
-    }
-  } catch {
-    parsedManifest = null;
-  }
-  if (parsedManifest === null || parsedManifest.schemaVersion !== 2) {
-    throw new OpcError(
-      'VALIDATION_ERROR',
-      'Backup bundle manifest is malformed or not schemaVersion 2',
-      { manifestStorageRef },
-    );
-  }
-  if (parsedManifest.companyId !== validCompanyId) {
-    throw new OpcError(
-      'NOT_FOUND_OR_FORBIDDEN',
-      'Backup bundle manifest does not belong to target companyId',
-      { companyId: validCompanyId },
-    );
   }
   const rawTableDump = parsedManifest.tableDump;
   const rawArtifactBlobs = parsedManifest.artifactBlobs;
@@ -4983,7 +5253,7 @@ export async function restoreFromBackupBundle(
 
   const targetBackupId = backupSnapshotId(parsedManifest.snapshotId);
   const backupFeedCuts = parsedManifest.feedCuts;
-  const archivedRevocations = input.postBackupRevocations ?? [];
+  const archivedRevocations = effectivePostBackupRevocations;
 
   let finalView!: RecoveryDrillView;
   await withTransaction(input.restoreTarget.pool, async (targetClient) => {
@@ -5355,6 +5625,18 @@ export async function restoreFromBackupBundle(
       };
     }
 
+    if (!hasVerifiedReconciliationBundle) {
+      objectVerificationErrors.push('missing_verified_post_backup_reconciliation_bundle');
+    }
+    const priorActiveOwnerConfirmedFenced =
+      authorityBefore.activeOwnerTargetId === null ||
+      priorActiveOwnerFencedConfirmationRef !== null;
+    if (!priorActiveOwnerConfirmedFenced) {
+      objectVerificationErrors.push(
+        `prior_active_owner_not_confirmed_fenced:${authorityBefore.activeOwnerTargetId}`,
+      );
+    }
+
     const restoreVerified =
       objectVerificationErrors.length === 0 &&
       missingRevocationTombstoneIds.length === 0 &&
@@ -5363,13 +5645,16 @@ export async function restoreFromBackupBundle(
     const guards: RecoveryGuards = {
       oldSiteFenced:
         fenceOldSite &&
+        priorActiveOwnerConfirmedFenced &&
         restoredCutResult.activeUnfencedLeaseCount === 0 &&
         restoredCutResult.activeAgentTokenCount === 0,
       externalAnchorCurrent: externalAnchorEpoch >= minRequiredAnchorEpoch,
       objectsVerified: restoreVerified,
       currentPolicyVerified:
-        missingRevocationTombstoneIds.length === 0 && restoredResurrectedMemoryCount === 0,
-      occupancyReconciled: allFeedsReconciled,
+        hasVerifiedReconciliationBundle &&
+        missingRevocationTombstoneIds.length === 0 &&
+        restoredResurrectedMemoryCount === 0,
+      occupancyReconciled: hasVerifiedReconciliationBundle && allFeedsReconciled,
       unknownIsolated: restoredCutResult.unisolatedInFlightDispatchCount === 0,
       approved: approvedFlag,
     };

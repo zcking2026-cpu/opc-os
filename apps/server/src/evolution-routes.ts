@@ -567,7 +567,6 @@ const EXECUTE_ASSIGNMENT_PARAMS_SCHEMA = z
 
 const EXECUTE_ASSIGNMENT_BODY_SCHEMA = z
   .object({
-    samplePayload: z.record(z.unknown()).optional(),
     timeoutMs: z.number().int().positive().max(300_000).optional(),
     idempotencyKey: z.string().trim().min(1).optional(),
   })
@@ -1492,7 +1491,6 @@ export function registerEvolutionRoutes(
         idempotencyKey,
         experimentId: experimentId(params.experimentId),
         assignmentId: params.assignmentId,
-        ...(body.samplePayload !== undefined ? { samplePayload: body.samplePayload } : {}),
         ...(body.timeoutMs !== undefined ? { timeoutMs: body.timeoutMs } : {}),
       },
     );

@@ -233,14 +233,46 @@ function isAgentExecutionRevoked(actor: TrustedActorSnapshot): boolean {
   );
 }
 
+export interface ExternalRecoveryAuthorityStateSnapshot {
+  readonly recoveryEpoch: number;
+  readonly activeOwnerTargetId: string | null;
+  readonly activeOwnerEpoch: number | null;
+}
+
+export interface ExternalRecoveryAuthorityReader {
+  readAuthorityState(companyId: CompanyId): Promise<ExternalRecoveryAuthorityStateSnapshot>;
+  advanceActiveOwnerEpoch?(
+    companyId: CompanyId,
+    expectedEpoch: number,
+    targetId: string,
+    nextEpoch: number,
+  ): Promise<ExternalRecoveryAuthorityStateSnapshot>;
+}
+
+export interface CommandBusOptions {
+  readonly recoveryAuthority?: ExternalRecoveryAuthorityReader | undefined;
+}
+
 /**
  * Deterministic PostgreSQL-backed Command Bus.
  * Every command executes inside a single `company_guard` `FOR UPDATE` transaction with
  * DB-backed principal/grant resolution, `@opc/domain` policy/SoD evaluation, RFC 8785 idempotency,
- * immutable receipt/audit persistence, and monotonic outbox event emission.
+ * immutable receipt/audit persistence, external recovery-authority split-brain fencing, and
+ * monotonic outbox event emission.
  */
 export class CommandBus {
-  constructor(private readonly pool: Pool) {}
+  readonly #recoveryAuthority: ExternalRecoveryAuthorityReader | undefined;
+
+  constructor(
+    private readonly pool: Pool,
+    options?: CommandBusOptions,
+  ) {
+    this.#recoveryAuthority = options?.recoveryAuthority;
+  }
+
+  get recoveryAuthority(): ExternalRecoveryAuthorityReader | undefined {
+    return this.#recoveryAuthority;
+  }
 
   async execute<TResult>(
     req: CommandExecutionRequest<TResult>,
@@ -349,6 +381,62 @@ export class CommandBus {
       const decision = evaluateCommandAuthorization(authContext);
       if (!decision.allowed) {
         throw new OpcError(decision.code, decision.reason);
+      }
+
+      // 3b. External recovery authority split-brain fencing (B2 F-008):
+      // For protected mutating commands (disallowed when stopped), verify that this site's
+      // recovery_epoch and ownership have NOT been superseded in the external recovery authority.
+      if (
+        this.#recoveryAuthority !== undefined &&
+        spec !== undefined &&
+        spec.mutating &&
+        !spec.allowWhenCompanyStopped
+      ) {
+        const authority = await this.#recoveryAuthority.readAuthorityState(validCompanyId);
+        if (authority.recoveryEpoch > guard.recoveryEpoch) {
+          throw new OpcError(
+            'FENCING_EPOCH_STALE',
+            `Site recovery_epoch (${guard.recoveryEpoch}) has been superseded by external recovery authority epoch (${authority.recoveryEpoch})`,
+            {
+              companyId: validCompanyId,
+              localRecoveryEpoch: guard.recoveryEpoch,
+              authorityRecoveryEpoch: authority.recoveryEpoch,
+              authorityOwnerTargetId: authority.activeOwnerTargetId,
+            },
+          );
+        }
+        if (
+          authority.activeOwnerTargetId !== null &&
+          authority.activeOwnerTargetId !== guard.drHandoverTargetId
+        ) {
+          throw new OpcError(
+            'FENCING_EPOCH_STALE',
+            `External recovery authority active ownership belongs to target '${authority.activeOwnerTargetId}', fencing this site`,
+            {
+              companyId: validCompanyId,
+              localTargetId: guard.drHandoverTargetId,
+              authorityOwnerTargetId: authority.activeOwnerTargetId,
+              authorityOwnerEpoch: authority.activeOwnerEpoch,
+            },
+          );
+        }
+        if (
+          guard.drHandoverTargetId !== null &&
+          (authority.activeOwnerTargetId !== guard.drHandoverTargetId ||
+            authority.activeOwnerEpoch !== guard.recoveryEpoch)
+        ) {
+          throw new OpcError(
+            'FENCING_EPOCH_STALE',
+            `Site target '${guard.drHandoverTargetId}' does not hold active external recovery authority ownership at recovery_epoch ${guard.recoveryEpoch}`,
+            {
+              companyId: validCompanyId,
+              localTargetId: guard.drHandoverTargetId,
+              localRecoveryEpoch: guard.recoveryEpoch,
+              authorityOwnerTargetId: authority.activeOwnerTargetId,
+              authorityOwnerEpoch: authority.activeOwnerEpoch,
+            },
+          );
+        }
       }
 
       // 4. Idempotency receipt check for mutating commands (and any command specifying idempotencyKey).

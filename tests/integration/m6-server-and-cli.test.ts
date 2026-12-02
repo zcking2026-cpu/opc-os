@@ -138,10 +138,12 @@ async function seedCompletedHoldoutExperiment(
         armRunner: {
           executeArm: async () => ({
             outputBytes: `${params.keyPrefix}-base-${i}`,
-            evaluatedVerdict: i === 0 ? 'FAIL' : 'PASS',
             directInferenceMicroUsd: microUsd(4_000n),
             durationMs: 180,
           }),
+        },
+        outputEvaluator: {
+          evaluateOutput: () => (i === 0 ? 'FAIL' : 'PASS'),
         },
       },
       {
@@ -180,6 +182,10 @@ async function seedCompletedHoldoutExperiment(
               directInferenceMicroUsd: microUsd(2_000n),
               durationMs: 90,
             }),
+          },
+          outputEvaluator: {
+            evaluateOutput: ({ outputBytes }) =>
+              String(outputBytes) === `${params.keyPrefix}-var-${vIdx}-${i}` ? 'PASS' : 'FAIL',
           },
         },
         {

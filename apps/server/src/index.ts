@@ -204,11 +204,12 @@ export function createProductionServerDepsFromEnv(
   );
 
   const pool = overrides.pool ?? createPgPool(databaseUrl);
-  const bus = overrides.bus ?? new CommandBus(pool);
   const drAnchorDir = env['OPC_DR_ANCHOR_DIR']?.trim() || resolve(baseDir, '.opc-dr-anchors');
   const drMigrationsDir = env['OPC_MIGRATIONS_DIR']?.trim() || DEFAULT_DR_MIGRATIONS_DIR;
+  const drEpochAnchor = new FileExternalEpochAnchor(resolve(drAnchorDir));
+  const bus = overrides.bus ?? new CommandBus(pool, { recoveryAuthority: drEpochAnchor });
   const drDeps = {
-    epochAnchor: new FileExternalEpochAnchor(resolve(drAnchorDir)),
+    epochAnchor: drEpochAnchor,
     createRestoreTarget: async ({ drillId }: { readonly drillId: string }) =>
       await createEphemeralPgRestoreTarget({
         sourcePool: pool,

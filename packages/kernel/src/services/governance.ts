@@ -36,7 +36,13 @@ import {
   type TicketId,
 } from '@opc/shared';
 import type { Pool, PoolClient } from 'pg';
-import { CommandBus, type CommandExecutionResult, type LockedCommandTx } from '../bus.js';
+import {
+  CommandBus,
+  type CommandExecutionResult,
+  type ExternalRecoveryAuthorityReader,
+  type ExternalRecoveryAuthorityStateSnapshot,
+  type LockedCommandTx,
+} from '../bus.js';
 import { withTransaction } from '../db/client.js';
 import {
   appendAuditLog,
@@ -1355,15 +1361,7 @@ export interface RearmCompanyResult {
   readonly reason: string | null;
 }
 
-export interface ExternalRecoveryAuthorityStateSnapshot {
-  readonly recoveryEpoch: number;
-  readonly activeOwnerTargetId: string | null;
-  readonly activeOwnerEpoch: number | null;
-}
-
-export interface ExternalRecoveryAuthorityReader {
-  readAuthorityState(companyId: CompanyId): Promise<ExternalRecoveryAuthorityStateSnapshot>;
-}
+export type { ExternalRecoveryAuthorityReader, ExternalRecoveryAuthorityStateSnapshot };
 
 export interface RearmCompanyDeps {
   readonly recoveryAuthority?: ExternalRecoveryAuthorityReader | undefined;
@@ -1540,51 +1538,71 @@ export async function rearmCompany(
             },
           );
         }
+      }
 
-        // B2 F-008: Persistent failover targets MUST have completed handover AND hold current single-target
-        // ownership in the external recovery authority before rearming.
-        if (tx.guard.drHandoverTargetId !== null) {
-          if (!tx.guard.drHandoverCompleted) {
-            throw new OpcError(
-              'CONFLICT_CAS',
-              'Cannot rearm failover target: disaster recovery handover did not complete on this target',
-              {
-                companyId: tx.companyId,
-                targetId: tx.guard.drHandoverTargetId,
-                recoveryEpoch: tx.guard.recoveryEpoch,
-              },
-            );
-          }
-          if (deps?.recoveryAuthority === undefined) {
-            throw new OpcError(
-              'CONFLICT_CAS',
-              'Cannot rearm failover target without external recovery authority verification',
-              {
-                companyId: tx.companyId,
-                targetId: tx.guard.drHandoverTargetId,
-                recoveryEpoch: tx.guard.recoveryEpoch,
-              },
-            );
-          }
-          const authority = await deps.recoveryAuthority.readAuthorityState(tx.companyId);
-          if (
-            authority.activeOwnerTargetId !== tx.guard.drHandoverTargetId ||
-            authority.activeOwnerEpoch !== tx.guard.recoveryEpoch ||
-            authority.recoveryEpoch !== tx.guard.recoveryEpoch
-          ) {
-            throw new OpcError(
-              'FORBIDDEN',
-              'Failover target is not the current external recovery authority owner for this recovery_epoch',
-              {
-                companyId: tx.companyId,
-                targetId: tx.guard.drHandoverTargetId,
-                localRecoveryEpoch: tx.guard.recoveryEpoch,
-                authorityRecoveryEpoch: authority.recoveryEpoch,
-                authorityOwnerTargetId: authority.activeOwnerTargetId,
-                authorityOwnerEpoch: authority.activeOwnerEpoch,
-              },
-            );
-          }
+      // B2 F-008: Persistent failover targets MUST have completed handover AND hold current single-target
+      // ownership in the external recovery authority across BOTH DR rearm AND subsequent operational rearms.
+      // Likewise, when a recoveryAuthority is wired on an ordinary site (drHandoverTargetId === null),
+      // rearm is blocked if another failover target owns the authority or moved the external epoch ahead.
+      const recoveryAuthority = deps?.recoveryAuthority ?? bus.recoveryAuthority;
+      if (tx.guard.drHandoverTargetId !== null) {
+        if (!tx.guard.drHandoverCompleted) {
+          throw new OpcError(
+            'CONFLICT_CAS',
+            'Cannot rearm failover target: disaster recovery handover did not complete on this target',
+            {
+              companyId: tx.companyId,
+              targetId: tx.guard.drHandoverTargetId,
+              recoveryEpoch: tx.guard.recoveryEpoch,
+            },
+          );
+        }
+        if (recoveryAuthority === undefined) {
+          throw new OpcError(
+            'CONFLICT_CAS',
+            'Cannot rearm failover target without external recovery authority verification',
+            {
+              companyId: tx.companyId,
+              targetId: tx.guard.drHandoverTargetId,
+              recoveryEpoch: tx.guard.recoveryEpoch,
+            },
+          );
+        }
+        const authority = await recoveryAuthority.readAuthorityState(tx.companyId);
+        if (
+          authority.activeOwnerTargetId !== tx.guard.drHandoverTargetId ||
+          authority.activeOwnerEpoch !== tx.guard.recoveryEpoch ||
+          authority.recoveryEpoch !== tx.guard.recoveryEpoch
+        ) {
+          throw new OpcError(
+            'FORBIDDEN',
+            'Failover target is not the current external recovery authority owner for this recovery_epoch',
+            {
+              companyId: tx.companyId,
+              targetId: tx.guard.drHandoverTargetId,
+              localRecoveryEpoch: tx.guard.recoveryEpoch,
+              authorityRecoveryEpoch: authority.recoveryEpoch,
+              authorityOwnerTargetId: authority.activeOwnerTargetId,
+              authorityOwnerEpoch: authority.activeOwnerEpoch,
+            },
+          );
+        }
+      } else if (recoveryAuthority !== undefined) {
+        const authority = await recoveryAuthority.readAuthorityState(tx.companyId);
+        if (
+          authority.recoveryEpoch > tx.guard.recoveryEpoch ||
+          authority.activeOwnerTargetId !== null
+        ) {
+          throw new OpcError(
+            'FORBIDDEN',
+            'Site cannot rearm because external recovery authority epoch or ownership has moved to a failover target',
+            {
+              companyId: tx.companyId,
+              localRecoveryEpoch: tx.guard.recoveryEpoch,
+              authorityRecoveryEpoch: authority.recoveryEpoch,
+              authorityOwnerTargetId: authority.activeOwnerTargetId,
+            },
+          );
         }
       }
 
@@ -1596,8 +1614,6 @@ export async function rearmCompany(
                  recovery_epoch = recovery_epoch + 1,
                  requires_dr_rearm = false,
                  dr_required_recovery_epoch = NULL,
-                 dr_handover_target_id = NULL,
-                 dr_handover_completed = false,
                  updated_at = clock_timestamp()
              WHERE company_id = $1
                AND stop_epoch = $2
@@ -1611,8 +1627,6 @@ export async function rearmCompany(
                  recovery_epoch = recovery_epoch + 1,
                  requires_dr_rearm = false,
                  dr_required_recovery_epoch = NULL,
-                 dr_handover_target_id = NULL,
-                 dr_handover_completed = false,
                  updated_at = clock_timestamp()
              WHERE company_id = $1
                AND stop_epoch = $2
@@ -1639,6 +1653,18 @@ export async function rearmCompany(
         updated.recovery_epoch,
         'company_guard.recovery_epoch',
       );
+
+      if (
+        tx.guard.drHandoverTargetId !== null &&
+        recoveryAuthority?.advanceActiveOwnerEpoch !== undefined
+      ) {
+        await recoveryAuthority.advanceActiveOwnerEpoch(
+          tx.companyId,
+          tx.guard.recoveryEpoch,
+          tx.guard.drHandoverTargetId,
+          recoveryEpoch,
+        );
+      }
 
       const result: RearmCompanyResult = {
         companyId: tx.companyId,

@@ -1086,6 +1086,10 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
               durationMs: 40,
             }),
           },
+          outputEvaluator: {
+            evaluateOutput: ({ outputBytes }) =>
+              String(outputBytes) === 'arm-c-sample-0' ? 'PASS' : 'FAIL',
+          },
         },
         {
           companyId: seeded.companyId,
@@ -1142,6 +1146,10 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
                 directInferenceMicroUsd: microUsd(10_000n),
                 durationMs: 500,
               }),
+            },
+            outputEvaluator: {
+              evaluateOutput: ({ outputBytes }) =>
+                String(outputBytes) === `arm-a-sample-${idx}` ? 'PASS' : 'FAIL',
             },
           },
           {
@@ -1377,9 +1385,7 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
             armRunner: {
               executeArm: async () => ({
                 outputBytes: `abc:${params.key}`,
-                ...(params.evaluatedVerdict !== undefined
-                  ? { evaluatedVerdict: params.evaluatedVerdict }
-                  : {}),
+                ...(params.evaluatedVerdict === 'UNKNOWN' ? { timedOut: true } : {}),
                 ...(params.directInferenceMicroUsd !== undefined
                   ? { directInferenceMicroUsd: params.directInferenceMicroUsd }
                   : {}),
@@ -1394,6 +1400,13 @@ describe('M3 Task 6: Execution RAG (Live Capability Filter) & Namespace-Isolated
                   : {}),
                 durationMs: params.durationMs,
               }),
+            },
+            outputEvaluator: {
+              evaluateOutput: ({ timedOut, outputBytes }) => {
+                if (timedOut) return 'UNKNOWN';
+                if (params.evaluatedVerdict !== undefined) return params.evaluatedVerdict;
+                return String(outputBytes) === `abc:${params.key}` ? 'PASS' : 'FAIL';
+              },
             },
           },
           {

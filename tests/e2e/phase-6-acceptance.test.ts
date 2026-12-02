@@ -164,10 +164,12 @@ async function seedCompletedHoldoutExperiment(
         armRunner: {
           executeArm: async () => ({
             outputBytes: `lg06-base-${i}`,
-            evaluatedVerdict: i === 0 ? 'FAIL' : 'PASS',
             directInferenceMicroUsd: microUsd(4_000n),
             durationMs: 200,
           }),
+        },
+        outputEvaluator: {
+          evaluateOutput: () => (i === 0 ? 'FAIL' : 'PASS'),
         },
       },
       {
@@ -206,6 +208,10 @@ async function seedCompletedHoldoutExperiment(
               directInferenceMicroUsd: microUsd(2_000n),
               durationMs: 100,
             }),
+          },
+          outputEvaluator: {
+            evaluateOutput: ({ outputBytes }) =>
+              String(outputBytes) === `lg06-var-${vIdx}-${i}` ? 'PASS' : 'FAIL',
           },
         },
         {

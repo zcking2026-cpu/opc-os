@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   ASSET_CRITICALITY_LEVELS,
@@ -173,6 +174,7 @@ import {
   transitionOperationWindow,
   transitionTechDebtItem,
   type ContinuityDrillVerdict,
+  type PostBackupReconciliationBundle,
   type RetrospectiveVerdict,
 } from '@opc/operations';
 import {
@@ -4702,6 +4704,9 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
             'actor-principal-id',
             'external-anchor-epoch',
             'reconciliation-inventory-ref',
+            'reconciliation-bundle-file',
+            'reconciliation-bundle-sha256',
+            'prior-owner-fenced-ref',
             'anchor-dir',
             'target-db-url',
             'target-artifact-dir',
@@ -4719,12 +4724,46 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
         assertUuidValue(rawActorId, 'actor-principal-id');
         const externalAnchorEpoch = requireNonNegativeIntFlag(flags, 'external-anchor-epoch');
         const reconciliationInventoryRef = requireStringFlag(flags, 'reconciliation-inventory-ref');
+        const reconciliationBundleFile = optionalStringFlag(flags, 'reconciliation-bundle-file');
+        const reconciliationBundleSha256 = optionalStringFlag(flags, 'reconciliation-bundle-sha256');
+        const priorOwnerFencedRef = optionalStringFlag(flags, 'prior-owner-fenced-ref');
         const anchorDir = requireStringFlag(flags, 'anchor-dir');
         const targetDbUrl = requireStringFlag(flags, 'target-db-url');
         const targetArtifactDir = requireStringFlag(flags, 'target-artifact-dir');
         const targetId = optionalStringFlag(flags, 'target-id') ?? `target_${randomUUID().slice(0, 8)}`;
         const approvalRef = optionalStringFlag(flags, 'approval-ref');
         const migrationsDir = optionalStringFlag(flags, 'migrations-dir') ?? DEFAULT_DR_MIGRATIONS_DIR;
+
+        let parsedReconciliationBundle: PostBackupReconciliationBundle | undefined;
+        let expectedBundleSha: string | undefined;
+        if (reconciliationBundleFile !== undefined || reconciliationBundleSha256 !== undefined) {
+          if (reconciliationBundleFile === undefined || reconciliationBundleSha256 === undefined) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              'Both --reconciliation-bundle-file and --reconciliation-bundle-sha256 must be provided together',
+            );
+          }
+          const rawBundleText = await readFile(reconciliationBundleFile, 'utf8');
+          let rawParsed: unknown;
+          try {
+            rawParsed = JSON.parse(rawBundleText);
+          } catch {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              'Reconciliation bundle file is not valid JSON',
+              { reconciliationBundleFile },
+            );
+          }
+          if (typeof rawParsed !== 'object' || rawParsed === null || Array.isArray(rawParsed)) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              'Reconciliation bundle JSON must be an object',
+              { reconciliationBundleFile },
+            );
+          }
+          parsedReconciliationBundle = rawParsed as PostBackupReconciliationBundle;
+          expectedBundleSha = reconciliationBundleSha256;
+        }
 
         const targetPool = createPgPool(targetDbUrl);
         try {
@@ -4736,6 +4775,15 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
             actorPrincipalId: principalId(rawActorId),
             externalAnchorEpoch,
             reconciliationInventoryRef,
+            ...(parsedReconciliationBundle !== undefined
+              ? {
+                  reconciliationBundle: parsedReconciliationBundle,
+                  expectedReconciliationBundleSha256: expectedBundleSha,
+                }
+              : {}),
+            ...(priorOwnerFencedRef !== undefined
+              ? { priorActiveOwnerFencedConfirmationRef: priorOwnerFencedRef }
+              : {}),
             ...(approvalRef !== undefined ? { approvalRef } : {}),
             epochAnchor: new FileExternalEpochAnchor(anchorDir),
             restoreTarget: {
