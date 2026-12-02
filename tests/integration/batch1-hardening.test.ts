@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -11,6 +11,7 @@ import {
   createProductionServerDepsFromEnv,
   getOpcServerBackgroundRuntime,
 } from '../../apps/server/src/index.js';
+import { DEFAULT_BUILTIN_TS_BASELINE_SOURCE } from '../../packages/evolution/src/index.js';
 import {
   HttpModelGateway,
   LocalArtifactStore,
@@ -18,6 +19,7 @@ import {
   WebhookNotificationAdapter,
   signWebhookBody,
 } from '../../packages/gateway/src/index.js';
+import { registerTechDebtItem } from '../../packages/operations/src/index.js';
 import {
   CommandBus,
   approveAction,
@@ -579,7 +581,7 @@ describe('Batch 1 Hardening (M0-M2 CrossVerify Remediation)', () => {
         idempotencyKey: 'q-t1',
         requestKind: 'model.chat',
         requestKey: `req-${randomUUID()}`,
-        dispatchTtlMs: 60,
+        dispatchTtlMs: 300,
       });
       expect(ticket1.result.state).toBe('RESERVED');
 
@@ -594,7 +596,7 @@ describe('Batch 1 Hardening (M0-M2 CrossVerify Remediation)', () => {
       expect(ticket2.result.state).toBe('QUEUED');
 
       // Wait briefly so TIMER deadline and ticket1 dispatchTtl expire naturally
-      await new Promise((r) => setTimeout(r, 120));
+      await new Promise((r) => setTimeout(r, 360));
 
       // 6. Run built-in background runtime tick (webhook server still returning 500!)
       const tick1 = await runtime!.tick();
@@ -2063,6 +2065,40 @@ describe('Batch 1 Hardening (M0-M2 CrossVerify Remediation)', () => {
       expect(m3VerifyJson.evaluation.verdict).toBe('PASS');
 
       // Exercise real M7 /api/self-rd/proposals/:id/build AND /verify over HTTP on the default production-wired server (real Docker!)
+      const m7ScopeRef = 'packages/runtime/src/context/prod-wired-probe.ts';
+      const m7BaselineHash = createHash('sha256')
+        .update(DEFAULT_BUILTIN_TS_BASELINE_SOURCE, 'utf8')
+        .digest('hex');
+
+      await registerTechDebtItem(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 's2-m7-seed-debt-1',
+        assetKind: 'WORKFLOW',
+        assetRef: m7ScopeRef,
+        criticality: 'STANDARD',
+        ownerPrincipalId: seeded.founderPrincipalId,
+        purpose: 'Production-wired staging build probe debt',
+        maintenanceCommitment: 'Weekly SLO check',
+        exitCriteria: 'P95 latency below 120ms',
+        upkeepCostMicroUsd: microUsd(2_000_000n),
+      });
+
+      const m7BaselineRes = await fetch(`${liveAddress}/api/self-rd/baselines`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${seeded.founderToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          scopeRef: m7ScopeRef,
+          baselineHash: m7BaselineHash,
+          activeReleaseRef: 'release-base-1',
+          idempotencyKey: 's2-m7-baseline-1',
+        }),
+      });
+      expect(m7BaselineRes.status).toBe(201);
+
       const m7DiagRes = await fetch(`${liveAddress}/api/self-rd/diagnose`, {
         method: 'POST',
         headers: {
@@ -2070,26 +2106,19 @@ describe('Batch 1 Hardening (M0-M2 CrossVerify Remediation)', () => {
           'content-type': 'application/json',
         },
         body: JSON.stringify({
-          extraSignals: [
-            {
-              signalKey: 's2:prod:wired:check',
-              source: 'SLO_BURN',
-              severity: 'HIGH',
-              evidenceRefs: [`task:${autoTask.result.taskId}`],
-              measuredCostMicroUsd: '1000',
-              latencyP95Ms: 250,
-              occurrenceCount: 3,
-              summary: 'Production-wired staging build probe',
-            },
-          ],
           idempotencyKey: 's2-m7-diag-1',
         }),
       });
       expect(m7DiagRes.status).toBe(201);
       const m7DiagJson = (await m7DiagRes.json()) as {
-        readonly findings: ReadonlyArray<{ readonly findingId: string }>;
+        readonly findings: ReadonlyArray<{
+          readonly findingId: string;
+          readonly evidenceRefs: readonly string[];
+        }>;
       };
+      expect(m7DiagJson.findings.length).toBeGreaterThanOrEqual(1);
       const findingId = m7DiagJson.findings[0]!.findingId;
+      const findingEvidenceRefs = m7DiagJson.findings[0]!.evidenceRefs;
 
       const m7PropRes = await fetch(`${liveAddress}/api/self-rd/proposals`, {
         method: 'POST',
@@ -2101,10 +2130,10 @@ describe('Batch 1 Hardening (M0-M2 CrossVerify Remediation)', () => {
           findingId,
           title: 'Production-Wired M7 Staging Build Check',
           baseRelease: 'release-base-1',
-          baselineHash: 'b'.repeat(64),
-          scopeRef: 'packages/runtime/src/context/prod-wired-probe.ts',
+          baselineHash: m7BaselineHash,
+          scopeRef: m7ScopeRef,
           riskLevel: 'HIGH',
-          evidenceRefs: [`task:${autoTask.result.taskId}`],
+          evidenceRefs: findingEvidenceRefs,
           targetMetrics: { latencyP95Ms: 120 },
           costCapMicroUsd: '2000000',
           trafficCapBps: 1000,
