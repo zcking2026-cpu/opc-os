@@ -13,6 +13,7 @@ import {
   completeExperiment,
   createDistillationJob,
   createExperiment,
+  executeExperimentAssignment,
   proposeMemory,
   promoteMemory,
   recordCapabilityEvaluation,
@@ -131,6 +132,25 @@ async function seedCompletedHoldoutExperiment(
 
   const baseAssigns = assigned.result.assignments.filter((a) => a.variantId === baseVar.result.variantId);
   for (let i = 0; i < baseAssigns.length; i += 1) {
+    const exec = await executeExperimentAssignment(
+      bus,
+      {
+        armRunner: {
+          executeArm: async () => ({
+            outputBytes: `${params.keyPrefix}-base-${i}`,
+            directInferenceMicroUsd: microUsd(4_000n),
+            durationMs: 180,
+          }),
+        },
+      },
+      {
+        companyId: params.companyId,
+        actorPrincipalId: params.runnerId,
+        idempotencyKey: `${params.keyPrefix}-base-exec-${i}`,
+        experimentId: exp.result.experimentId,
+        assignmentId: baseAssigns[i]!.assignmentId,
+      },
+    );
     await recordExperimentOutcome(bus, {
       companyId: params.companyId,
       actorPrincipalId: params.runnerId,
@@ -138,6 +158,7 @@ async function seedCompletedHoldoutExperiment(
       experimentId: exp.result.experimentId,
       variantId: baseVar.result.variantId,
       assignmentId: baseAssigns[i]!.assignmentId,
+      executionId: exec.result.executionId,
       namespaceKey: `ns:${params.keyPrefix}:base`,
       verdict: i === 0 ? 'FAIL' : 'PASS',
       directInferenceMicroUsd: microUsd(4_000n),
@@ -149,6 +170,25 @@ async function seedCompletedHoldoutExperiment(
     const entry = variantEntries[vIdx]!;
     const vAssigns = assigned.result.assignments.filter((a) => a.variantId === entry.variantId);
     for (let i = 0; i < vAssigns.length; i += 1) {
+      const exec = await executeExperimentAssignment(
+        bus,
+        {
+          armRunner: {
+            executeArm: async () => ({
+              outputBytes: `${params.keyPrefix}-var-${vIdx}-${i}`,
+              directInferenceMicroUsd: microUsd(2_000n),
+              durationMs: 90,
+            }),
+          },
+        },
+        {
+          companyId: params.companyId,
+          actorPrincipalId: params.runnerId,
+          idempotencyKey: `${params.keyPrefix}-var-${vIdx}-exec-${i}`,
+          experimentId: exp.result.experimentId,
+          assignmentId: vAssigns[i]!.assignmentId,
+        },
+      );
       await recordExperimentOutcome(bus, {
         companyId: params.companyId,
         actorPrincipalId: params.runnerId,
@@ -156,6 +196,7 @@ async function seedCompletedHoldoutExperiment(
         experimentId: exp.result.experimentId,
         variantId: entry.variantId,
         assignmentId: vAssigns[i]!.assignmentId,
+        executionId: exec.result.executionId,
         namespaceKey: entry.ns,
         verdict: 'PASS',
         directInferenceMicroUsd: microUsd(2_000n),

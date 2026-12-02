@@ -14,6 +14,11 @@ import {
   createSandboxScriptTool,
 } from '@opc/gateway';
 import { CommandBus, createPgPool } from '@opc/kernel';
+import {
+  DEFAULT_DR_MIGRATIONS_DIR,
+  FileExternalEpochAnchor,
+  createEphemeralPgRestoreTarget,
+} from '@opc/operations';
 import type { Pool } from 'pg';
 import { createOpcServer, type CreateOpcServerDeps } from './app.js';
 
@@ -200,6 +205,18 @@ export function createProductionServerDepsFromEnv(
 
   const pool = overrides.pool ?? createPgPool(databaseUrl);
   const bus = overrides.bus ?? new CommandBus(pool);
+  const drAnchorDir = env['OPC_DR_ANCHOR_DIR']?.trim() || resolve(baseDir, '.opc-dr-anchors');
+  const drMigrationsDir = env['OPC_MIGRATIONS_DIR']?.trim() || DEFAULT_DR_MIGRATIONS_DIR;
+  const drDeps = {
+    epochAnchor: new FileExternalEpochAnchor(resolve(drAnchorDir)),
+    createRestoreTarget: async ({ drillId }: { readonly drillId: string }) =>
+      await createEphemeralPgRestoreTarget({
+        sourcePool: pool,
+        migrationsDir: drMigrationsDir,
+        label: `opc_dr_${drillId.replace(/-/g, '').slice(0, 8)}`,
+      }),
+    migrationsDir: drMigrationsDir,
+  };
 
   return {
     pool,
@@ -207,6 +224,7 @@ export function createProductionServerDepsFromEnv(
     ...(notifier !== undefined ? { notifier } : {}),
     consoleDistDir,
     artifactStore,
+    drDeps,
     mcpGateway,
     ...(modelGateway !== undefined ? { modelGateway } : {}),
     ...(sandboxRunner !== undefined ? { sandboxRunner } : {}),

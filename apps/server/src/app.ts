@@ -12,6 +12,7 @@ import type {
   WebhookNotificationAdapter,
 } from '@opc/gateway';
 import { CommandBus } from '@opc/kernel';
+import type { DisasterRecoveryRuntimeDeps } from '@opc/operations';
 import { OpcError, type OpcErrorCode } from '@opc/shared';
 import Fastify, { type FastifyInstance } from 'fastify';
 import type { Pool } from 'pg';
@@ -52,6 +53,7 @@ export interface CreateOpcServerDeps {
   readonly sandboxRunner?: SandboxRunnerPort;
   readonly codingRuntime?: SandboxedCodingRuntimeAdapter;
   readonly artifactStore?: LocalArtifactStore;
+  readonly drDeps?: DisasterRecoveryRuntimeDeps;
   readonly stagingPatchRunner?: StagingPatchSandboxPort;
   readonly stagingCiVerifier?: StagingCiVerificationPort;
   readonly backgroundWorkers?: BackgroundRuntimeOptions;
@@ -141,6 +143,7 @@ export function createOpcServer(deps: CreateOpcServerDeps): FastifyInstance {
     ...(deps.sandboxRunner !== undefined ? { sandboxRunner: deps.sandboxRunner } : {}),
     ...(deps.codingRuntime !== undefined ? { codingRuntime: deps.codingRuntime } : {}),
     ...(deps.artifactStore !== undefined ? { artifactStore: deps.artifactStore } : {}),
+    ...(deps.drDeps !== undefined ? { drDeps: deps.drDeps } : {}),
     ...(deps.stagingPatchRunner !== undefined
       ? { stagingPatchRunner: deps.stagingPatchRunner }
       : {}),

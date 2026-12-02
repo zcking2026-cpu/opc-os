@@ -2013,7 +2013,6 @@ describe('Batch 1 Hardening (M0-M2 CrossVerify Remediation)', () => {
         body: JSON.stringify({
           title: 'Production-Wired M3 Sandbox R&D Check',
           targetCapabilitySlug: 'text.prod_wired_check',
-          baselineHash: 'a'.repeat(64),
           touchedPaths: ['packages/runtime/src/context/prod-wired-m3.ts'],
           costCapMicroUsd: '1000000',
           idempotencyKey: 's2-m3-prop-1',

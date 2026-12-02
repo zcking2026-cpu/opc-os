@@ -24,7 +24,9 @@ import {
   withIsolatedTestDb,
 } from '../../packages/kernel/src/index.js';
 import {
+  FileExternalEpochAnchor,
   authorizeCustomerCommitment,
+  createEphemeralPgRestoreTarget,
   createProduct,
   createProject,
   createVerifiedBackupSnapshot,
@@ -1269,6 +1271,16 @@ describe('M4 Task 7: Control Plane M4 API, opc CLI & Founder Console v1.0', () =
           pool,
           bus,
           artifactStore,
+          drDeps: {
+            epochAnchor: new FileExternalEpochAnchor(join(storeDir, 'dr-anchors')),
+            createRestoreTarget: async ({ drillId }) =>
+              await createEphemeralPgRestoreTarget({
+                sourcePool: pool,
+                migrationsDir: REPO_MIGRATIONS_DIR,
+                label: `m4http_${drillId.slice(0, 6)}`,
+              }),
+            migrationsDir: REPO_MIGRATIONS_DIR,
+          },
           consoleDistDir: tempConsoleDistDir,
         });
         const founderHeaders = { authorization: `Bearer ${seeded.founderToken!}` };

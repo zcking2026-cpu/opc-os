@@ -187,7 +187,7 @@ export interface ProposeChangeInput {
   readonly idempotencyKey: string;
   readonly title: string;
   readonly targetCapabilitySlug: string;
-  readonly baselineHash: string;
+  readonly baselineHash?: string;
   readonly touchedPaths: readonly string[];
   readonly diffText?: string;
   readonly lineageTargetRefs?: readonly string[];
@@ -369,6 +369,90 @@ function sha256Hex(value: string): string {
 
 function sha256Canonical(value: unknown): string {
   return sha256Hex(canonicalizeJson(value));
+}
+
+/**
+ * Deterministic canonical baseline hash for a capability slug whose `opc.capability_head`
+ * does not yet have an active version (`active_version_id IS NULL`).
+ */
+export function computeEmptyCapabilityBaselineHash(targetCapabilitySlug: string): string {
+  return sha256Hex(`capability_head:empty:${targetCapabilitySlug}`);
+}
+
+interface AuthoritativeCapabilityBaseline {
+  readonly hasActiveVersion: boolean;
+  readonly baselineHash: string;
+  readonly activeVersionId: string | null;
+}
+
+async function resolveAuthoritativeCapabilityBaselineInTx(
+  client: PoolClient,
+  targetCompanyId: CompanyId,
+  targetCapabilitySlug: string,
+  lockedHead?: LockedCapabilityTarget['head'] | null,
+): Promise<AuthoritativeCapabilityBaseline> {
+  if (lockedHead !== undefined && lockedHead !== null) {
+    if (lockedHead.activeVersionId === null) {
+      return {
+        hasActiveVersion: false,
+        baselineHash: computeEmptyCapabilityBaselineHash(targetCapabilitySlug),
+        activeVersionId: null,
+      };
+    }
+    const verRes = await client.query<{ readonly content_hash: string }>(
+      `SELECT content_hash
+       FROM opc.capability_version
+       WHERE company_id = $1 AND id = $2`,
+      [targetCompanyId, lockedHead.activeVersionId],
+    );
+    const activeVer = verRes.rows[0];
+    if (activeVer === undefined) {
+      throw new OpcError(
+        'CONFLICT_CAS',
+        'Active capability_head version referenced in PostgreSQL could not be resolved',
+        { targetCapabilitySlug, activeVersionId: lockedHead.activeVersionId },
+      );
+    }
+    return {
+      hasActiveVersion: true,
+      baselineHash: activeVer.content_hash,
+      activeVersionId: lockedHead.activeVersionId,
+    };
+  }
+
+  const headRes = await client.query<{
+    readonly active_version_id: string | null;
+    readonly active_content_hash: string | null;
+  }>(
+    `SELECT ch.active_version_id, av.content_hash AS active_content_hash
+     FROM opc.capability_identity ci
+     JOIN opc.capability_head ch
+       ON ch.company_id = ci.company_id
+      AND ch.capability_id = ci.id
+     LEFT JOIN opc.capability_version av
+       ON av.company_id = ch.company_id
+      AND av.id = ch.active_version_id
+     WHERE ci.company_id = $1 AND ci.slug = $2
+     FOR SHARE OF ch`,
+    [targetCompanyId, targetCapabilitySlug],
+  );
+  const headRow = headRes.rows[0];
+  if (
+    headRow !== undefined &&
+    headRow.active_version_id !== null &&
+    headRow.active_content_hash !== null
+  ) {
+    return {
+      hasActiveVersion: true,
+      baselineHash: headRow.active_content_hash,
+      activeVersionId: headRow.active_version_id,
+    };
+  }
+  return {
+    hasActiveVersion: false,
+    baselineHash: computeEmptyCapabilityBaselineHash(targetCapabilitySlug),
+    activeVersionId: null,
+  };
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -1088,7 +1172,10 @@ export async function proposeChange(
 ): Promise<CommandExecutionResult<ChangeProposalView>> {
   const title = assertNonEmptyText(input.title, 'title');
   const targetCapabilitySlug = assertValidSlug(input.targetCapabilitySlug);
-  const baselineHash = assertSha256Hex(input.baselineHash, 'baselineHash');
+  const requestedBaselineHash =
+    input.baselineHash !== undefined
+      ? assertSha256Hex(input.baselineHash, 'baselineHash')
+      : undefined;
   const trafficCapBps = parseTrafficCapBps(input.trafficCapBps);
   const costCapMicroUsd = assertMicroUsdBigInt(input.costCapMicroUsd, 'costCapMicroUsd');
 
@@ -1113,7 +1200,7 @@ export async function proposeChange(
           action: 'propose_change',
           title,
           targetCapabilitySlug,
-          baselineHash,
+          baselineHash: requestedBaselineHash ?? null,
           touchedPaths: [...input.touchedPaths],
           diffText: input.diffText ?? null,
           lineageTargetRefs: input.lineageTargetRefs ? [...input.lineageTargetRefs] : null,
@@ -1124,6 +1211,14 @@ export async function proposeChange(
           costCapMicroUsd: costCapMicroUsd.toString(),
         },
         handler: async (tx) => {
+          // Run Trusted Change-Impact Firewall FIRST so forbidden path/domain attacks ALWAYS yield 403 FORBIDDEN + DENY audit.
+          const liveBaseline = await resolveAuthoritativeCapabilityBaselineInTx(
+            tx.client,
+            tx.companyId,
+            targetCapabilitySlug,
+          );
+          const authoritativeBaselineHash = liveBaseline.baselineHash;
+
           const impact = analyzePatchEvolutionImpact({
             touchedPaths: input.touchedPaths,
             ...(input.diffText !== undefined ? { diffText: input.diffText } : {}),
@@ -1133,7 +1228,7 @@ export async function proposeChange(
             ...(input.agentSelfReportedDomains !== undefined
               ? { agentSelfReportedDomains: input.agentSelfReportedDomains }
               : {}),
-            baselineHash,
+            baselineHash: requestedBaselineHash ?? authoritativeBaselineHash,
             authorPrincipalId: tx.actor.principalId,
           });
 
@@ -1162,6 +1257,34 @@ export async function proposeChange(
             });
           }
 
+          // Enforce authoritative live capability_head baseline match from PostgreSQL (B2 F-005).
+          if (
+            requestedBaselineHash !== undefined &&
+            requestedBaselineHash !== authoritativeBaselineHash
+          ) {
+            const driftReason = `Proposal baselineHash (${requestedBaselineHash}) does not match authoritative live capability head baseline (${authoritativeBaselineHash})`;
+            setDeniedAudit({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'RouteOrgRequest',
+              targetType: 'change_proposal',
+              targetId: null,
+              reason: driftReason,
+              metadata: {
+                action: 'propose_change',
+                targetCapabilitySlug,
+                requestedBaselineHash,
+                liveBaselineHash: authoritativeBaselineHash,
+                activeVersionId: liveBaseline.activeVersionId,
+              },
+            });
+            throw new OpcError('CONFLICT_CAS', driftReason, {
+              targetCapabilitySlug,
+              requestedBaselineHash,
+              liveBaselineHash: authoritativeBaselineHash,
+            });
+          }
+
           const diffDigest =
             input.diffText !== undefined && input.diffText.trim().length > 0
               ? sha256Hex(input.diffText)
@@ -1181,7 +1304,7 @@ export async function proposeChange(
               tx.actor.principalId,
               title,
               targetCapabilitySlug,
-              baselineHash,
+              authoritativeBaselineHash,
               JSON.stringify(impact.normalizedPaths),
               diffDigest,
               trafficCapBps,
@@ -1204,7 +1327,7 @@ export async function proposeChange(
                 payload: {
                   proposalId: newProposalId,
                   targetCapabilitySlug,
-                  baselineHash,
+                  baselineHash: authoritativeBaselineHash,
                   touchedPaths: [...impact.normalizedPaths],
                 },
               },
@@ -2849,27 +2972,91 @@ export async function decideChangeProposal(
               });
             }
 
-            // 2b. Baseline hash drift check (FT-15)
-            if (currentBaselineHash === undefined || currentBaselineHash !== row.baseline_hash) {
-              const driftReason = `Baseline hash drifted from proposal baselineHash (${row.baseline_hash})`;
-              setDeniedAudit({
-                companyId: tx.companyId,
-                principalId: tx.actor.principalId,
-                operation: 'PublishCapability',
-                targetType: 'change_proposal',
-                targetId: targetProposalId,
-                reason: driftReason,
-                metadata: {
-                  decision,
+            // 2b. Authoritative PostgreSQL capability_head baseline drift check (FT-15, B2 F-005).
+            const liveBaseline = await resolveAuthoritativeCapabilityBaselineInTx(
+              tx.client,
+              tx.companyId,
+              capTarget.capability.slug,
+              capTarget.head,
+            );
+            const isSelfCanaryPromote = row.status === 'CANARY' && decision === 'PROMOTE';
+
+            if (isSelfCanaryPromote) {
+              if (capTarget.head.activeVersionId !== row.target_capability_version_id) {
+                const driftReason = `Capability head drifted while proposal was in CANARY (activeVersionId=${capTarget.head.activeVersionId ?? 'null'} != target=${row.target_capability_version_id})`;
+                setDeniedAudit({
+                  companyId: tx.companyId,
+                  principalId: tx.actor.principalId,
+                  operation: 'PublishCapability',
+                  targetType: 'change_proposal',
+                  targetId: targetProposalId,
+                  reason: driftReason,
+                  metadata: {
+                    decision,
+                    expectedBaselineHash: row.baseline_hash,
+                    liveBaselineHash: liveBaseline.baselineHash,
+                    activeVersionId: capTarget.head.activeVersionId,
+                    targetCapabilityVersionId: row.target_capability_version_id,
+                  },
+                });
+                throw new OpcError('CONFLICT_CAS', driftReason, {
+                  proposalId: targetProposalId,
                   expectedBaselineHash: row.baseline_hash,
+                  liveBaselineHash: liveBaseline.baselineHash,
+                });
+              }
+              if (currentBaselineHash !== undefined && currentBaselineHash !== row.baseline_hash) {
+                const driftReason = `Supplied currentBaselineHash (${currentBaselineHash}) drifted from CANARY proposal baselineHash (${row.baseline_hash})`;
+                setDeniedAudit({
+                  companyId: tx.companyId,
+                  principalId: tx.actor.principalId,
+                  operation: 'PublishCapability',
+                  targetType: 'change_proposal',
+                  targetId: targetProposalId,
+                  reason: driftReason,
+                  metadata: {
+                    decision,
+                    expectedBaselineHash: row.baseline_hash,
+                    currentBaselineHash,
+                  },
+                });
+                throw new OpcError('CONFLICT_CAS', driftReason, {
+                  proposalId: targetProposalId,
+                  expectedBaselineHash: row.baseline_hash,
+                  currentBaselineHash,
+                });
+              }
+              effectiveBaselineHash = row.baseline_hash;
+            } else {
+              if (
+                liveBaseline.baselineHash !== row.baseline_hash ||
+                (currentBaselineHash !== undefined &&
+                  currentBaselineHash !== liveBaseline.baselineHash)
+              ) {
+                const driftReason = `Authoritative capability head baseline (${liveBaseline.baselineHash}) drifted from proposal baselineHash (${row.baseline_hash})`;
+                setDeniedAudit({
+                  companyId: tx.companyId,
+                  principalId: tx.actor.principalId,
+                  operation: 'PublishCapability',
+                  targetType: 'change_proposal',
+                  targetId: targetProposalId,
+                  reason: driftReason,
+                  metadata: {
+                    decision,
+                    expectedBaselineHash: row.baseline_hash,
+                    liveBaselineHash: liveBaseline.baselineHash,
+                    currentBaselineHash: currentBaselineHash ?? null,
+                    activeVersionId: liveBaseline.activeVersionId,
+                  },
+                });
+                throw new OpcError('CONFLICT_CAS', driftReason, {
+                  proposalId: targetProposalId,
+                  expectedBaselineHash: row.baseline_hash,
+                  liveBaselineHash: liveBaseline.baselineHash,
                   currentBaselineHash: currentBaselineHash ?? null,
-                },
-              });
-              throw new OpcError('CONFLICT_CAS', driftReason, {
-                proposalId: targetProposalId,
-                expectedBaselineHash: row.baseline_hash,
-                currentBaselineHash: currentBaselineHash ?? null,
-              });
+                });
+              }
+              effectiveBaselineHash = liveBaseline.baselineHash;
             }
 
             // 2c. State transition check
@@ -2992,7 +3179,7 @@ export async function decideChangeProposal(
                 touchedPaths,
                 diffText: resolvedStoredDiff.diffText,
                 baselineHash: row.baseline_hash,
-                expectedBaselineHash: currentBaselineHash,
+                expectedBaselineHash: effectiveBaselineHash,
                 authorPrincipalId: principalId(row.proposer_principal_id),
                 ...(row.implementer_principal_id !== null
                   ? { implementerPrincipalId: principalId(row.implementer_principal_id) }
@@ -3029,7 +3216,7 @@ export async function decideChangeProposal(
               touchedPaths,
               ...(input.diffText !== undefined ? { diffText: input.diffText } : {}),
               baselineHash: row.baseline_hash,
-              expectedBaselineHash: currentBaselineHash,
+              expectedBaselineHash: effectiveBaselineHash,
               authorPrincipalId: principalId(row.proposer_principal_id),
               ...(row.implementer_principal_id !== null
                 ? { implementerPrincipalId: principalId(row.implementer_principal_id) }
@@ -3074,7 +3261,6 @@ export async function decideChangeProposal(
               allEvents.push(...pubOut.events);
             }
 
-            effectiveBaselineHash = currentBaselineHash;
             decisionEvaluationId = evaluationId(evalRow.id);
 
             const scriptStorageRef =

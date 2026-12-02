@@ -6,6 +6,7 @@ import {
   assignExperimentSamples,
   completeExperiment,
   createExperiment,
+  executeExperimentAssignment,
   freezeOrRollbackWeightPolicy,
   listCalibrationSnapshots,
   listCognitiveStrategies,
@@ -237,6 +238,25 @@ async function seedHoldoutExperiment(
   );
   for (let i = 0; i < params.baselineVerdicts.length; i += 1) {
     const verdict = params.baselineVerdicts[i]!;
+    const exec = await executeExperimentAssignment(
+      bus,
+      {
+        armRunner: {
+          executeArm: async () => ({
+            outputBytes: `${params.keyPrefix}-base-${i}`,
+            directInferenceMicroUsd: microUsd(5_000n),
+            durationMs: 250,
+          }),
+        },
+      },
+      {
+        companyId: params.companyId,
+        actorPrincipalId: params.runnerId,
+        idempotencyKey: `${params.keyPrefix}-exec-base-${i}`,
+        experimentId: exp.result.experimentId,
+        assignmentId: baseAssigns[i]!.assignmentId,
+      },
+    );
     await recordExperimentOutcome(bus, {
       companyId: params.companyId,
       actorPrincipalId: params.runnerId,
@@ -244,6 +264,7 @@ async function seedHoldoutExperiment(
       experimentId: exp.result.experimentId,
       variantId: baseVar.result.variantId,
       assignmentId: baseAssigns[i]!.assignmentId,
+      executionId: exec.result.executionId,
       namespaceKey: `ns:${params.keyPrefix}:base`,
       verdict,
       directInferenceMicroUsd: microUsd(5_000n),
@@ -259,6 +280,25 @@ async function seedHoldoutExperiment(
       if (verdict === null || verdict === undefined) {
         continue;
       }
+      const exec = await executeExperimentAssignment(
+        bus,
+        {
+          armRunner: {
+            executeArm: async () => ({
+              outputBytes: `${params.keyPrefix}-v${vIdx}-${i}`,
+              directInferenceMicroUsd: microUsd(2_000n),
+              durationMs: 120,
+            }),
+          },
+        },
+        {
+          companyId: params.companyId,
+          actorPrincipalId: params.runnerId,
+          idempotencyKey: `${params.keyPrefix}-exec-v${vIdx}-${i}`,
+          experimentId: exp.result.experimentId,
+          assignmentId: varAssigns[i]!.assignmentId,
+        },
+      );
       await recordExperimentOutcome(bus, {
         companyId: params.companyId,
         actorPrincipalId: params.runnerId,
@@ -266,6 +306,7 @@ async function seedHoldoutExperiment(
         experimentId: exp.result.experimentId,
         variantId: regVar.variantId,
         assignmentId: varAssigns[i]!.assignmentId,
+        executionId: exec.result.executionId,
         namespaceKey: regVar.namespaceKey,
         verdict,
         directInferenceMicroUsd: microUsd(2_000n),

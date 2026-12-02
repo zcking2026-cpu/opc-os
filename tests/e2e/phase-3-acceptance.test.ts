@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import { runCli } from '../../apps/cli/src/cli.js';
 import { createOpcServer } from '../../apps/server/src/app.js';
+import { computeEmptyCapabilityBaselineHash } from '../../packages/evolution/src/index.js';
 import {
   DeterministicEmbeddingProvider,
   DockerSandboxRunner,
@@ -1306,7 +1307,7 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
         expect(frictionRes.json.candidates[0]?.patternKey).toBe('news.dedupe.holdout');
         expect(frictionRes.json.candidates[0]?.occurrences).toBe(3);
 
-        const baselineHash = sha256Hex('p3-s2-baseline-v1');
+        const baselineHash = computeEmptyCapabilityBaselineHash('tools.news_deduper');
 
         // 2. Negative Evolution Firewall Attacks (G18, FT-13)
         // Attack A: self-claims ['tools/news'] while diffText touches packages/kernel/src/bus.ts
@@ -1946,7 +1947,7 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
         expect(armBExpRec.status).toBe(201);
 
         // Promote tools.arm_c_deduper via full R&D pipeline -> live on mcpGateway (isolated from frozenMcpGateway)
-        const armCBaselineHash = sha256Hex('p3-s3-arm-c-baseline');
+        const armCBaselineHash = computeEmptyCapabilityBaselineHash('tools.arm_c_deduper');
         const armCPropRes = await httpJson<{ proposalId: string }>(
           `${baseUrl}/api/evolution/proposals`,
           {
@@ -2149,7 +2150,41 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
         const assignFor = (vId: string) =>
           assignRes.json.assignments.filter((a) => a.variantId === vId);
 
+        const execAssignmentOverHttp = async (
+          assignmentId: string,
+          body: Record<string, unknown>,
+        ): Promise<{
+          readonly executionId: string;
+          readonly outputSha256: string;
+          readonly durationMs: number;
+        }> => {
+          const res = await httpJson<{
+            readonly executionId: string;
+            readonly outputSha256: string;
+            readonly durationMs: number;
+          }>(`${baseUrl}/api/experiments/${expId}/assignments/${assignmentId}/execute`, {
+            method: 'POST',
+            token: devToken,
+            body,
+          });
+          expect(res.status).toBe(201);
+          return res.json;
+        };
+
         // Cross-namespace outcome write (ARM_C writing with ns:arm-a) -> 403 FORBIDDEN + durable DENY audit
+        const strippedItems = stripHoldoutLabels();
+        const armCExec0 = await execAssignmentOverHttp(assignFor(armC.variantId)[0]!.assignmentId, {
+          samplePayload: {
+            datasetId: HOLDOUT_NEWS_BATCH_V1.datasetId,
+            items: strippedItems,
+          },
+          directInferenceMicroUsd: '0',
+          toolSandboxMicroUsd: '2500',
+          verificationMicroUsd: '2000',
+          idempotencyKey: 'p3-s3-exec-c-0',
+        });
+        expect(armCExec0.outputSha256).toBe(EXPECTED_HOLDOUT_SHA256);
+
         const deniesBeforeCrossNs = await countDeniedAudits(pool, seeded.companyId);
         const crossNsRes = await httpJson<{ error: { code: string } }>(
           `${baseUrl}/api/experiments/${expId}/outcomes`,
@@ -2159,6 +2194,7 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
             body: {
               variantId: armC.variantId,
               assignmentId: assignFor(armC.variantId)[0]!.assignmentId,
+              executionId: armCExec0.executionId,
               namespaceKey: 'ns:arm-a',
               verdict: 'PASS',
               idempotencyKey: 'p3-s3-cross-ns',
@@ -2170,7 +2206,6 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
         expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesBeforeCrossNs + 1);
 
         // Helper executing a real T2 AgentHarness run against PG16 + MockModelProvider
-        const strippedItems = stripHoldoutLabels();
         const canonicalPayloadText = canonicalizeJson(HOLDOUT_NEWS_BATCH_V1.expectedCanonicalOutput);
         const runtimeKernel = createKernelRuntimePort({
           bus,
@@ -2310,15 +2345,23 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
             modelCostMicroUsd: microUsd(150_000n),
             armMcpGateway: armAMcpGateway,
           });
+          const execA = await execAssignmentOverHttp(a.assignmentId, {
+            samplePayload: { outputSha256: runOut.outputSha256 },
+            directInferenceMicroUsd: runOut.modelCostMicroUsd.toString(),
+            verificationMicroUsd: '5000',
+            durationMs: 25000,
+            idempotencyKey: `p3-s3-exec-a-${idx}`,
+          });
           const outRes = await httpJson(`${baseUrl}/api/experiments/${expId}/outcomes`, {
             method: 'POST',
             token: devToken,
             body: {
               variantId: armA.variantId,
               assignmentId: a.assignmentId,
+              executionId: execA.executionId,
               namespaceKey: 'ns:arm-a',
               verdict: 'PASS',
-              outputSha256: runOut.outputSha256,
+              outputSha256: execA.outputSha256,
               directInferenceMicroUsd: runOut.modelCostMicroUsd.toString(),
               verificationMicroUsd: '5000',
               durationMs: 25000,
@@ -2356,15 +2399,24 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
             armMcpGateway: armBMcpGateway,
             scratch: armBPriorScratch,
           });
+          const execB = await execAssignmentOverHttp(a.assignmentId, {
+            samplePayload: { outputSha256: runOut.outputSha256 },
+            directInferenceMicroUsd: runOut.modelCostMicroUsd.toString(),
+            embeddingMicroUsd: '2000',
+            verificationMicroUsd: '5000',
+            durationMs: 4500,
+            idempotencyKey: `p3-s3-exec-b-${idx}`,
+          });
           const outRes = await httpJson(`${baseUrl}/api/experiments/${expId}/outcomes`, {
             method: 'POST',
             token: devToken,
             body: {
               variantId: armB.variantId,
               assignmentId: a.assignmentId,
+              executionId: execB.executionId,
               namespaceKey: 'ns:arm-b',
               verdict: 'PASS',
-              outputSha256: runOut.outputSha256,
+              outputSha256: execB.outputSha256,
               directInferenceMicroUsd: runOut.modelCostMicroUsd.toString(),
               embeddingMicroUsd: '2000',
               verificationMicroUsd: '5000',
@@ -2390,19 +2442,35 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
           const outputSha = sha256Canonical(toolRes.output);
           expect(outputSha).toBe(EXPECTED_HOLDOUT_SHA256);
 
+          const execC =
+            idx === 0
+              ? armCExec0
+              : await execAssignmentOverHttp(a.assignmentId, {
+                  samplePayload: {
+                    datasetId: HOLDOUT_NEWS_BATCH_V1.datasetId,
+                    items: strippedItems,
+                  },
+                  directInferenceMicroUsd: '0',
+                  toolSandboxMicroUsd: '2500',
+                  verificationMicroUsd: '2000',
+                  idempotencyKey: `p3-s3-exec-c-${idx}`,
+                });
+          expect(execC.outputSha256).toBe(EXPECTED_HOLDOUT_SHA256);
+
           const outRes = await httpJson(`${baseUrl}/api/experiments/${expId}/outcomes`, {
             method: 'POST',
             token: devToken,
             body: {
               variantId: armC.variantId,
               assignmentId: a.assignmentId,
+              executionId: execC.executionId,
               namespaceKey: 'ns:arm-c',
               verdict: 'PASS',
-              outputSha256: outputSha,
+              outputSha256: execC.outputSha256,
               directInferenceMicroUsd: '0',
               toolSandboxMicroUsd: '2500',
               verificationMicroUsd: '2000',
-              durationMs: Math.max(1, toolRes.durationMs),
+              durationMs: execC.durationMs,
               idempotencyKey: `p3-s3-out-c-${idx}`,
             },
           });
@@ -2418,15 +2486,23 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
             modelCostMicroUsd: microUsd(150_000n),
             armMcpGateway: frozenMcpGateway,
           });
+          const execFc = await execAssignmentOverHttp(a.assignmentId, {
+            samplePayload: { outputSha256: runOut.outputSha256 },
+            directInferenceMicroUsd: runOut.modelCostMicroUsd.toString(),
+            verificationMicroUsd: '5000',
+            durationMs: 24500,
+            idempotencyKey: `p3-s3-exec-fc-${idx}`,
+          });
           const outRes = await httpJson(`${baseUrl}/api/experiments/${expId}/outcomes`, {
             method: 'POST',
             token: devToken,
             body: {
               variantId: frozenC.variantId,
               assignmentId: a.assignmentId,
+              executionId: execFc.executionId,
               namespaceKey: 'ns:frozen-c',
               verdict: 'PASS',
-              outputSha256: runOut.outputSha256,
+              outputSha256: execFc.outputSha256,
               directInferenceMicroUsd: runOut.modelCostMicroUsd.toString(),
               verificationMicroUsd: '5000',
               durationMs: 24500,
@@ -2438,15 +2514,22 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
 
         // Execute ARM_C_REGRESSED (ultra-cheap cost, 1 PASS + 1 UNKNOWN -> must fail non-inferiority)
         const regressedAssignments = assignFor(armCRegressed.variantId);
+        const execReg0 = await execAssignmentOverHttp(regressedAssignments[0]!.assignmentId, {
+          toolSandboxMicroUsd: '500',
+          verificationMicroUsd: '500',
+          durationMs: 25,
+          idempotencyKey: 'p3-s3-exec-creg-0',
+        });
         const regOut0 = await httpJson(`${baseUrl}/api/experiments/${expId}/outcomes`, {
           method: 'POST',
           token: devToken,
           body: {
             variantId: armCRegressed.variantId,
             assignmentId: regressedAssignments[0]!.assignmentId,
+            executionId: execReg0.executionId,
             namespaceKey: 'ns:arm-c-regressed',
             verdict: 'PASS',
-            outputSha256: EXPECTED_HOLDOUT_SHA256,
+            outputSha256: execReg0.outputSha256,
             toolSandboxMicroUsd: '500',
             verificationMicroUsd: '500',
             durationMs: 25,
@@ -2455,12 +2538,19 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
         });
         expect(regOut0.status).toBe(201);
 
+        const execReg1 = await execAssignmentOverHttp(regressedAssignments[1]!.assignmentId, {
+          toolSandboxMicroUsd: '500',
+          verificationMicroUsd: '500',
+          durationMs: 25,
+          idempotencyKey: 'p3-s3-exec-creg-1',
+        });
         const regOut1 = await httpJson(`${baseUrl}/api/experiments/${expId}/outcomes`, {
           method: 'POST',
           token: devToken,
           body: {
             variantId: armCRegressed.variantId,
             assignmentId: regressedAssignments[1]!.assignmentId,
+            executionId: execReg1.executionId,
             namespaceKey: 'ns:arm-c-regressed',
             verdict: 'UNKNOWN',
             toolSandboxMicroUsd: '500',

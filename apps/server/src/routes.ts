@@ -39,6 +39,7 @@ import {
   type TaskDetailView,
   type TaskStepView,
 } from '@opc/kernel';
+import type { DisasterRecoveryRuntimeDeps } from '@opc/operations';
 import {
   OpcError,
   actionId,
@@ -107,6 +108,7 @@ export interface RegisterOpcRoutesOptions {
   readonly sandboxRunner?: SandboxRunnerPort;
   readonly codingRuntime?: SandboxedCodingRuntimeAdapter;
   readonly artifactStore?: LocalArtifactStore;
+  readonly drDeps?: DisasterRecoveryRuntimeDeps;
   readonly stagingPatchRunner?: StagingPatchSandboxPort;
   readonly stagingCiVerifier?: StagingCiVerificationPort;
 }
@@ -316,6 +318,7 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
     sandboxRunner,
     codingRuntime,
     artifactStore,
+    drDeps,
     stagingPatchRunner,
     stagingCiVerifier,
   } = options;
@@ -1101,6 +1104,7 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
     pool,
     bus,
     ...(artifactStore !== undefined ? { artifactStore } : {}),
+    ...(drDeps !== undefined ? { drDeps } : {}),
   });
 
   // Phase 5 M5 Maturity & SLO Windows, Tech Debt / Controlled Retirement & Provider Continuity endpoints

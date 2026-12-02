@@ -19,6 +19,9 @@ export interface CompanyGuardRow {
   readonly stopEpoch: number;
   readonly recoveryEpoch: number;
   readonly stopped: boolean;
+  readonly requiresDrRearm: boolean;
+  readonly drRequiredRecoveryEpoch: number | null;
+  readonly fencedSourcePermanently: boolean;
   readonly eventSeq: bigint;
   readonly updatedAtIso: string;
   readonly nowMs: number;
@@ -61,6 +64,9 @@ interface RawGuardRow {
   readonly stop_epoch: string | number;
   readonly recovery_epoch: string | number;
   readonly stopped: boolean;
+  readonly requires_dr_rearm: boolean;
+  readonly dr_required_recovery_epoch: string | number | null;
+  readonly fenced_source_permanently: boolean;
   readonly event_seq: string | number;
   readonly updated_at: Date | string;
   readonly db_now: Date | string;
@@ -208,6 +214,9 @@ export async function lockCompanyGuard(
        stop_epoch,
        recovery_epoch,
        stopped,
+       requires_dr_rearm,
+       dr_required_recovery_epoch,
+       fenced_source_permanently,
        event_seq,
        updated_at,
        clock_timestamp() AS db_now
@@ -230,6 +239,15 @@ export async function lockCompanyGuard(
     stopEpoch: parseSafeIntColumn(row.stop_epoch, 'company_guard.stop_epoch'),
     recoveryEpoch: parseSafeIntColumn(row.recovery_epoch, 'company_guard.recovery_epoch'),
     stopped: row.stopped,
+    requiresDrRearm: row.requires_dr_rearm === true,
+    drRequiredRecoveryEpoch:
+      row.dr_required_recovery_epoch !== null && row.dr_required_recovery_epoch !== undefined
+        ? parseSafeIntColumn(
+            row.dr_required_recovery_epoch,
+            'company_guard.dr_required_recovery_epoch',
+          )
+        : null,
+    fencedSourcePermanently: row.fenced_source_permanently === true,
     eventSeq: parseBigIntColumn(row.event_seq, 'company_guard.event_seq'),
     updatedAtIso: updatedAt.iso,
     nowMs: dbNow.ms,

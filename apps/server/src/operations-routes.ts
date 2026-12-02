@@ -60,6 +60,7 @@ import {
   transitionSupportCase,
   updateAttentionSilencePolicy,
   bindInitiativeTask,
+  type DisasterRecoveryRuntimeDeps,
   type ReconciledFeedCutInput,
   type ReplayBreakpointInput,
 } from '@opc/operations';
@@ -106,6 +107,7 @@ export interface RegisterOperationsRoutesOptions {
   readonly pool: Pool;
   readonly bus: CommandBus;
   readonly artifactStore?: LocalArtifactStore;
+  readonly drDeps?: DisasterRecoveryRuntimeDeps;
 }
 
 const CURRENCY_CODE_SCHEMA = z
@@ -670,7 +672,6 @@ const RUN_REPLAY_BODY_SCHEMA = z
       .strict()
       .optional(),
     expectedFixtureCalls: z.array(REPLAY_TRACE_CALL_SCHEMA).optional(),
-    observedCalls: z.array(REPLAY_TRACE_CALL_SCHEMA).optional(),
     referencedMemoryIds: z.array(z.string().uuid()).optional(),
     referencedSourceRefs: z.array(z.string().trim().min(1)).optional(),
     inspectReceiptMemoryRefs: z.boolean().optional(),
@@ -788,7 +789,7 @@ export function registerOperationsRoutes(
   app: FastifyInstance,
   options: RegisterOperationsRoutesOptions,
 ): void {
-  const { pool, bus, artifactStore } = options;
+  const { pool, bus, artifactStore, drDeps } = options;
 
   // ============================================================================
   // Commercial Operations (/api/business/*)
@@ -1793,9 +1794,6 @@ export function registerOperationsRoutes(
       ...(body.expectedFixtureCalls !== undefined
         ? { expectedFixtureCalls: mapReplayTraceCalls(body.expectedFixtureCalls) }
         : {}),
-      ...(body.observedCalls !== undefined
-        ? { observedCalls: mapReplayTraceCalls(body.observedCalls) }
-        : {}),
       ...(body.referencedMemoryIds !== undefined
         ? { referencedMemoryIds: body.referencedMemoryIds.map((id) => memoryId(id)) }
         : {}),
@@ -1923,20 +1921,25 @@ export function registerOperationsRoutes(
           }
         : undefined;
 
-    const execResult = await executeDisasterRecoveryDrill(bus, artifactStore, {
-      companyId: auth.companyId,
-      actorPrincipalId: auth.principalId,
-      idempotencyKey,
-      ...(body.drillId !== undefined ? { drillId: recoveryDrillId(body.drillId) } : {}),
-      backupSnapshotId: backupSnapshotId(body.backupSnapshotId),
-      externalAnchorEpoch: body.externalAnchorEpoch,
-      reconciliationInventoryRef: body.reconciliationInventoryRef,
-      ...(body.approvalRef !== undefined ? { approvalRef: body.approvalRef } : {}),
-      ...(body.approved !== undefined ? { approved: body.approved } : {}),
-      ...(body.fenceOldSite !== undefined ? { fenceOldSite: body.fenceOldSite } : {}),
-      ...(guards !== undefined ? { guards } : {}),
-      ...(reconciledFeedCuts !== undefined ? { reconciledFeedCuts } : {}),
-    });
+    const execResult = await executeDisasterRecoveryDrill(
+      bus,
+      artifactStore,
+      {
+        companyId: auth.companyId,
+        actorPrincipalId: auth.principalId,
+        idempotencyKey,
+        ...(body.drillId !== undefined ? { drillId: recoveryDrillId(body.drillId) } : {}),
+        backupSnapshotId: backupSnapshotId(body.backupSnapshotId),
+        externalAnchorEpoch: body.externalAnchorEpoch,
+        reconciliationInventoryRef: body.reconciliationInventoryRef,
+        ...(body.approvalRef !== undefined ? { approvalRef: body.approvalRef } : {}),
+        ...(body.approved !== undefined ? { approved: body.approved } : {}),
+        ...(body.fenceOldSite !== undefined ? { fenceOldSite: body.fenceOldSite } : {}),
+        ...(guards !== undefined ? { guards } : {}),
+        ...(reconciledFeedCuts !== undefined ? { reconciledFeedCuts } : {}),
+      },
+      drDeps,
+    );
 
     return await sendCommandResult(reply, execResult, 201);
   });

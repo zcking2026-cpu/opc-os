@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import {
   ASSET_CRITICALITY_LEVELS,
   ASSET_RETIREMENT_DECISIONS,
@@ -133,9 +134,12 @@ import {
 } from '@opc/kernel';
 import {
   CONTINUITY_DRILL_VERDICTS,
+  DEFAULT_DR_MIGRATIONS_DIR,
+  FileExternalEpochAnchor,
   RETROSPECTIVE_VERDICTS,
   buildAssetInventoryHealth,
   captureSloObservationSnapshot,
+  createEphemeralPgRestoreTarget,
   createVerifiedBackupSnapshot,
   evaluateArtifactGcPlan,
   evaluateAssetRetirementReadiness,
@@ -4642,16 +4646,30 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
             );
           }
           const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
-          const execResult = await executeDisasterRecoveryDrill(bus, store, {
-            companyId: auth.companyId,
-            actorPrincipalId: auth.principalId,
-            idempotencyKey,
-            backupSnapshotId: backupSnapshotId(rawBackupSnapshotId),
-            externalAnchorEpoch,
-            reconciliationInventoryRef,
-            ...(approvalRef !== undefined ? { approvalRef } : {}),
-            fenceOldSite,
-          });
+          const execResult = await executeDisasterRecoveryDrill(
+            bus,
+            store,
+            {
+              companyId: auth.companyId,
+              actorPrincipalId: auth.principalId,
+              idempotencyKey,
+              backupSnapshotId: backupSnapshotId(rawBackupSnapshotId),
+              externalAnchorEpoch,
+              reconciliationInventoryRef,
+              ...(approvalRef !== undefined ? { approvalRef } : {}),
+              fenceOldSite,
+            },
+            {
+              epochAnchor: new FileExternalEpochAnchor(join(store.rootDir, '.dr-anchors')),
+              createRestoreTarget: async ({ drillId }) =>
+                await createEphemeralPgRestoreTarget({
+                  sourcePool: deps.pool,
+                  migrationsDir: DEFAULT_DR_MIGRATIONS_DIR,
+                  label: `clidr_${drillId.slice(0, 6)}`,
+                }),
+              migrationsDir: DEFAULT_DR_MIGRATIONS_DIR,
+            },
+          );
           data = execResult.result;
         }
 

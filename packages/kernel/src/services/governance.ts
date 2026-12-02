@@ -1389,6 +1389,17 @@ export async function rearmCompany(
       ...(reason !== null ? { reason } : {}),
     },
     handler: async (tx) => {
+      if (tx.guard.fencedSourcePermanently) {
+        throw new OpcError(
+          'FORBIDDEN',
+          'Company source site is permanently fenced after disaster recovery failover; rearm the restored target site instead',
+          {
+            companyId: tx.companyId,
+            stopEpoch: tx.guard.stopEpoch,
+            recoveryEpoch: tx.guard.recoveryEpoch,
+          },
+        );
+      }
       if (tx.guard.stopEpoch !== expectedStopEpoch) {
         throw new OpcError('CONFLICT_CAS', 'Company stop_epoch mismatch on rearm', {
           expectedStopEpoch,
@@ -1405,21 +1416,143 @@ export async function rearmCompany(
         throw new OpcError('INVALID_STATE_TRANSITION', 'Cannot rearm a company that is not stopped');
       }
 
+      const drRearmRequired = tx.guard.requiresDrRearm || reconciliationInventoryRef !== null;
+      if (drRearmRequired) {
+        if (expectedRecoveryEpoch === undefined) {
+          throw new OpcError(
+            'CONFLICT_CAS',
+            'expectedRecoveryEpoch is required when rearming after a disaster recovery drill',
+            {
+              actualRecoveryEpoch: tx.guard.recoveryEpoch,
+              drRequiredRecoveryEpoch: tx.guard.drRequiredRecoveryEpoch,
+            },
+          );
+        }
+        if (
+          tx.guard.drRequiredRecoveryEpoch !== null &&
+          expectedRecoveryEpoch !== tx.guard.drRequiredRecoveryEpoch
+        ) {
+          throw new OpcError(
+            'CONFLICT_CAS',
+            'expectedRecoveryEpoch does not match required DR recovery_epoch',
+            {
+              expectedRecoveryEpoch,
+              drRequiredRecoveryEpoch: tx.guard.drRequiredRecoveryEpoch,
+            },
+          );
+        }
+        if (reconciliationInventoryRef === null) {
+          throw new OpcError(
+            'CONFLICT_CAS',
+            'reconciliationInventoryRef is required when rearming after a disaster recovery drill',
+            {
+              actualRecoveryEpoch: tx.guard.recoveryEpoch,
+            },
+          );
+        }
+
+        const latestDrillRes = await tx.client.query<{
+          readonly id: string;
+          readonly verdict: string;
+          readonly reconciliation_inventory_ref: string;
+          readonly stop_epoch_at_drill: string | number;
+          readonly restore_verified: boolean;
+        }>(
+          `SELECT id, verdict, reconciliation_inventory_ref, stop_epoch_at_drill, restore_verified
+           FROM opc.recovery_drill
+           WHERE company_id = $1
+             AND new_recovery_epoch = $2
+           ORDER BY created_at DESC, id DESC
+           LIMIT 1`,
+          [tx.companyId, tx.guard.recoveryEpoch],
+        );
+        const latestDrill = latestDrillRes.rows[0];
+        if (latestDrill === undefined) {
+          throw new OpcError(
+            'CONFLICT_CAS',
+            'No recovery_drill exists for the current recovery_epoch to authorize DR rearm',
+            {
+              companyId: tx.companyId,
+              recoveryEpoch: tx.guard.recoveryEpoch,
+            },
+          );
+        }
+        if (latestDrill.verdict !== 'REARM_CANDIDATE') {
+          throw new OpcError(
+            'FORBIDDEN',
+            `Cannot rearm company after disaster recovery drill verdict ${latestDrill.verdict}`,
+            {
+              drillId: latestDrill.id,
+              verdict: latestDrill.verdict,
+              recoveryEpoch: tx.guard.recoveryEpoch,
+            },
+          );
+        }
+        if (latestDrill.restore_verified !== true) {
+          throw new OpcError(
+            'CONFLICT_CAS',
+            'Cannot rearm company: latest recovery_drill did not verify an independent restore',
+            {
+              drillId: latestDrill.id,
+              recoveryEpoch: tx.guard.recoveryEpoch,
+            },
+          );
+        }
+        const drillStopEpoch = parseSafeIntColumn(
+          latestDrill.stop_epoch_at_drill,
+          'recovery_drill.stop_epoch_at_drill',
+        );
+        if (drillStopEpoch !== tx.guard.stopEpoch) {
+          throw new OpcError(
+            'CONFLICT_CAS',
+            'Company stop_epoch changed after verified recovery_drill; re-run DR verification before rearm',
+            {
+              drillId: latestDrill.id,
+              drillStopEpoch,
+              actualStopEpoch: tx.guard.stopEpoch,
+            },
+          );
+        }
+        if (latestDrill.reconciliation_inventory_ref !== reconciliationInventoryRef) {
+          throw new OpcError(
+            'CONFLICT_CAS',
+            'reconciliationInventoryRef does not match latest verified REARM_CANDIDATE recovery_drill',
+            {
+              drillId: latestDrill.id,
+              expectedInventoryRef: latestDrill.reconciliation_inventory_ref,
+              suppliedInventoryRef: reconciliationInventoryRef,
+            },
+          );
+        }
+      }
+
       const updateSql =
         expectedRecoveryEpoch !== undefined
           ? `UPDATE opc.company_guard
              SET stopped = false,
                  stop_epoch = stop_epoch + 1,
                  recovery_epoch = recovery_epoch + 1,
+                 requires_dr_rearm = false,
+                 dr_required_recovery_epoch = NULL,
                  updated_at = clock_timestamp()
-             WHERE company_id = $1 AND stop_epoch = $2 AND recovery_epoch = $3 AND stopped = true
+             WHERE company_id = $1
+               AND stop_epoch = $2
+               AND recovery_epoch = $3
+               AND stopped = true
+               AND fenced_source_permanently = false
              RETURNING stop_epoch, recovery_epoch`
           : `UPDATE opc.company_guard
              SET stopped = false,
                  stop_epoch = stop_epoch + 1,
                  recovery_epoch = recovery_epoch + 1,
+                 requires_dr_rearm = false,
+                 dr_required_recovery_epoch = NULL,
                  updated_at = clock_timestamp()
-             WHERE company_id = $1 AND stop_epoch = $2 AND stopped = true
+             WHERE company_id = $1
+               AND stop_epoch = $2
+               AND stopped = true
+               AND requires_dr_rearm = false
+               AND fenced_source_permanently = false
              RETURNING stop_epoch, recovery_epoch`;
       const updateParams =
         expectedRecoveryEpoch !== undefined

@@ -43,7 +43,9 @@ import {
   withIsolatedTestDb,
 } from '../../packages/kernel/src/index.js';
 import {
+  FileExternalEpochAnchor,
   authorizeCustomerCommitment,
+  createEphemeralPgRestoreTarget,
   createProduct,
   createVerifiedBackupSnapshot,
   evaluateArtifactGcPlan,
@@ -57,6 +59,7 @@ import {
   registerCustomerRef,
   runOfflineReplayDebug,
   transitionProduct,
+  type DisasterRecoveryRuntimeDeps,
 } from '../../packages/operations/src/index.js';
 import {
   OpcError,
@@ -633,16 +636,6 @@ describe('M4 Task 6: Offline Replay Debugger, recovery_epoch DR Drill & Two-Phas
           companyId: companyA.companyId,
           actorPrincipalId: companyA.founderPrincipalId,
           mode: 'OFFLINE_REPLAY',
-          observedCalls: [
-            {
-              tick: 1,
-              key: 'k-mem-trace',
-              operation: 'QueryHybridRag',
-              target: `memory:${toBeRevokedMem.result.memory.memoryId}`,
-              requestHash: 'b'.repeat(64),
-              outcome: 'OBSERVED',
-            },
-          ],
           expectedFixtureCalls: [
             {
               tick: 1,
@@ -1207,15 +1200,30 @@ describe('M4 Task 6: Offline Replay Debugger, recovery_epoch DR Drill & Two-Phas
         );
 
         // 6) Execute first DR drill with guard failure (unknownIsolated: false) -> KEEP_STOPPED!
-        const keepStoppedDrill = await executeDisasterRecoveryDrill(bus, temp.store, {
-          companyId: companyA.companyId,
-          actorPrincipalId: companyA.founderPrincipalId,
-          idempotencyKey: 'dr-drill-keep-stopped',
-          backupSnapshotId: backup.result.snapshotId,
-          externalAnchorEpoch: 5,
-          reconciliationInventoryRef: 'dr:inv-keep-stopped',
-          guards: { unknownIsolated: false },
-        });
+        const drDeps: DisasterRecoveryRuntimeDeps = {
+          epochAnchor: new FileExternalEpochAnchor(join(temp.dir, 'dr-anchors')),
+          createRestoreTarget: async ({ drillId }) =>
+            await createEphemeralPgRestoreTarget({
+              sourcePool: pool,
+              migrationsDir: REPO_MIGRATIONS_DIR,
+              label: `m4t_${drillId.slice(0, 6)}`,
+            }),
+          migrationsDir: REPO_MIGRATIONS_DIR,
+        };
+        const keepStoppedDrill = await executeDisasterRecoveryDrill(
+          bus,
+          temp.store,
+          {
+            companyId: companyA.companyId,
+            actorPrincipalId: companyA.founderPrincipalId,
+            idempotencyKey: 'dr-drill-keep-stopped',
+            backupSnapshotId: backup.result.snapshotId,
+            externalAnchorEpoch: 5,
+            reconciliationInventoryRef: 'dr:inv-keep-stopped',
+            guards: { unknownIsolated: false },
+          },
+          drDeps,
+        );
         expect(keepStoppedDrill.result.verdict).toBe('KEEP_STOPPED');
         expect(keepStoppedDrill.result.blockingReasons).toContain('guard_failed:unknownIsolated');
         expect(keepStoppedDrill.result.newRecoveryEpoch).toBe(6);
@@ -1228,14 +1236,19 @@ describe('M4 Task 6: Offline Replay Debugger, recovery_epoch DR Drill & Two-Phas
           'recovery_drill',
         );
         await expectOpcErrorCode(
-          executeDisasterRecoveryDrill(bus, temp.store, {
-            companyId: companyA.companyId,
-            actorPrincipalId: companyA.founderPrincipalId,
-            idempotencyKey: 'dr-drill-stale-anchor',
-            backupSnapshotId: backup.result.snapshotId,
-            externalAnchorEpoch: 4,
-            reconciliationInventoryRef: 'dr:inv-stale-anchor',
-          }),
+          executeDisasterRecoveryDrill(
+            bus,
+            temp.store,
+            {
+              companyId: companyA.companyId,
+              actorPrincipalId: companyA.founderPrincipalId,
+              idempotencyKey: 'dr-drill-stale-anchor',
+              backupSnapshotId: backup.result.snapshotId,
+              externalAnchorEpoch: 4,
+              reconciliationInventoryRef: 'dr:inv-stale-anchor',
+            },
+            drDeps,
+          ),
           'CONFLICT_CAS',
         );
         expect(await countDeniedAudits(pool, companyA.companyId, 'recovery_drill')).toBeGreaterThan(
@@ -1243,15 +1256,20 @@ describe('M4 Task 6: Offline Replay Debugger, recovery_epoch DR Drill & Two-Phas
         );
 
         // 8) Execute full DR drill WITH valid externalAnchorEpoch >= 6 and all guards passing -> REARM_CANDIDATE!
-        const drill = await executeDisasterRecoveryDrill(bus, temp.store, {
-          companyId: companyA.companyId,
-          actorPrincipalId: companyA.founderPrincipalId,
-          idempotencyKey: 'dr-drill-valid-1',
-          backupSnapshotId: backup.result.snapshotId,
-          externalAnchorEpoch: 10,
-          reconciliationInventoryRef: 'dr:inv-2026-12-01',
-          approvalRef: 'appr:dr-exec-1',
-        });
+        const drill = await executeDisasterRecoveryDrill(
+          bus,
+          temp.store,
+          {
+            companyId: companyA.companyId,
+            actorPrincipalId: companyA.founderPrincipalId,
+            idempotencyKey: 'dr-drill-valid-1',
+            backupSnapshotId: backup.result.snapshotId,
+            externalAnchorEpoch: 10,
+            reconciliationInventoryRef: 'dr:inv-2026-12-01',
+            approvalRef: 'appr:dr-exec-1',
+          },
+          drDeps,
+        );
         expect(drill.operation).toBe('ReconcileFact');
         expect(drill.result.verdict).toBe('REARM_CANDIDATE');
         expect(drill.result.blockingReasons).toEqual([]);
@@ -1593,14 +1611,30 @@ describe('M4 Task 6: Offline Replay Debugger, recovery_epoch DR Drill & Two-Phas
         const savedBlob = await readFile(join(temp.dir, art.storageRef));
         await writeFile(join(temp.dir, art.storageRef), 'TAMPERED-POST-BACKUP');
 
-        const failedDrill = await executeDisasterRecoveryDrill(bus, temp.store, {
-          companyId: seeded.companyId,
-          actorPrincipalId: seeded.founderPrincipalId,
-          idempotencyKey: 'drift-drill-1',
-          backupSnapshotId: backup.result.snapshotId,
-          externalAnchorEpoch: 2,
-          reconciliationInventoryRef: 'dr:inv-drift-1',
-        });
+        const driftDrDeps: DisasterRecoveryRuntimeDeps = {
+          epochAnchor: new FileExternalEpochAnchor(join(temp.dir, 'dr-anchors-drift')),
+          createRestoreTarget: async ({ drillId }) =>
+            await createEphemeralPgRestoreTarget({
+              sourcePool: pool,
+              migrationsDir: REPO_MIGRATIONS_DIR,
+              label: `m4d_${drillId.slice(0, 6)}`,
+            }),
+          migrationsDir: REPO_MIGRATIONS_DIR,
+        };
+
+        const failedDrill = await executeDisasterRecoveryDrill(
+          bus,
+          temp.store,
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: seeded.founderPrincipalId,
+            idempotencyKey: 'drift-drill-1',
+            backupSnapshotId: backup.result.snapshotId,
+            externalAnchorEpoch: 2,
+            reconciliationInventoryRef: 'dr:inv-drift-1',
+          },
+          driftDrDeps,
+        );
         expect(failedDrill.result.verdict).toBe('KEEP_STOPPED');
         expect(failedDrill.result.guards.objectsVerified).toBe(false);
         expect(failedDrill.result.objectVerificationErrors.length).toBeGreaterThan(0);
@@ -1619,18 +1653,23 @@ describe('M4 Task 6: Offline Replay Debugger, recovery_epoch DR Drill & Two-Phas
           failedDrill.result.feedReconciliation.approval_idempotency.liveSha256;
 
         // Omitting sha256 on a drifted feed MUST fail closed (KEEP_STOPPED), even with reconciled: true!
-        const missingShaDrill = await executeDisasterRecoveryDrill(bus, temp.store, {
-          companyId: seeded.companyId,
-          actorPrincipalId: seeded.founderPrincipalId,
-          idempotencyKey: 'drift-drill-missing-sha',
-          backupSnapshotId: backup.result.snapshotId,
-          externalAnchorEpoch: 4,
-          reconciliationInventoryRef: 'dr:inv-drift-missing-sha',
-          reconciledFeedCuts: {
-            usage: { reconciled: true },
-            approval_idempotency: { reconciled: true },
+        const missingShaDrill = await executeDisasterRecoveryDrill(
+          bus,
+          temp.store,
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: seeded.founderPrincipalId,
+            idempotencyKey: 'drift-drill-missing-sha',
+            backupSnapshotId: backup.result.snapshotId,
+            externalAnchorEpoch: 4,
+            reconciliationInventoryRef: 'dr:inv-drift-missing-sha',
+            reconciledFeedCuts: {
+              usage: { reconciled: true },
+              approval_idempotency: { reconciled: true },
+            },
           },
-        });
+          driftDrDeps,
+        );
         expect(missingShaDrill.result.verdict).toBe('KEEP_STOPPED');
         expect(missingShaDrill.result.feedReconciliation.usage.reconciled).toBe(false);
         expect(missingShaDrill.result.feedReconciliation.usage.note).toContain('sha256');
@@ -1640,61 +1679,76 @@ describe('M4 Task 6: Offline Replay Debugger, recovery_epoch DR Drill & Two-Phas
         expect(missingShaDrill.result.blockingReasons).toContain('unreconciled_feed:usage');
 
         // Wrong sha256 on a drifted feed MUST also fail closed!
-        const wrongShaDrill = await executeDisasterRecoveryDrill(bus, temp.store, {
-          companyId: seeded.companyId,
-          actorPrincipalId: seeded.founderPrincipalId,
-          idempotencyKey: 'drift-drill-wrong-sha',
-          backupSnapshotId: backup.result.snapshotId,
-          externalAnchorEpoch: 5,
-          reconciliationInventoryRef: 'dr:inv-drift-wrong-sha',
-          reconciledFeedCuts: {
-            usage: { reconciled: true, sha256: '0'.repeat(64) },
-            approval_idempotency: { reconciled: true, sha256: liveApprovalIdempotencySha },
+        const wrongShaDrill = await executeDisasterRecoveryDrill(
+          bus,
+          temp.store,
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: seeded.founderPrincipalId,
+            idempotencyKey: 'drift-drill-wrong-sha',
+            backupSnapshotId: backup.result.snapshotId,
+            externalAnchorEpoch: 5,
+            reconciliationInventoryRef: 'dr:inv-drift-wrong-sha',
+            reconciledFeedCuts: {
+              usage: { reconciled: true, sha256: '0'.repeat(64) },
+              approval_idempotency: { reconciled: true, sha256: liveApprovalIdempotencySha },
+            },
           },
-        });
+          driftDrDeps,
+        );
         expect(wrongShaDrill.result.verdict).toBe('KEEP_STOPPED');
         expect(wrongShaDrill.result.feedReconciliation.usage.reconciled).toBe(false);
 
         // guards.approved: false overrides top-level approved: true (fail-closed) -> KEEP_STOPPED!
-        const unapprovedGuardDrill = await executeDisasterRecoveryDrill(bus, temp.store, {
-          companyId: seeded.companyId,
-          actorPrincipalId: seeded.founderPrincipalId,
-          idempotencyKey: 'drift-drill-unapproved-guard',
-          backupSnapshotId: backup.result.snapshotId,
-          externalAnchorEpoch: 6,
-          reconciliationInventoryRef: 'dr:inv-drift-unapproved',
-          approved: true,
-          guards: { approved: false },
-          reconciledFeedCuts: {
-            usage: { reconciled: true, sha256: liveUsageSha },
-            approval_idempotency: { reconciled: true, sha256: liveApprovalIdempotencySha },
+        const unapprovedGuardDrill = await executeDisasterRecoveryDrill(
+          bus,
+          temp.store,
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: seeded.founderPrincipalId,
+            idempotencyKey: 'drift-drill-unapproved-guard',
+            backupSnapshotId: backup.result.snapshotId,
+            externalAnchorEpoch: 6,
+            reconciliationInventoryRef: 'dr:inv-drift-unapproved',
+            approved: true,
+            guards: { approved: false },
+            reconciledFeedCuts: {
+              usage: { reconciled: true, sha256: liveUsageSha },
+              approval_idempotency: { reconciled: true, sha256: liveApprovalIdempotencySha },
+            },
           },
-        });
+          driftDrDeps,
+        );
         expect(unapprovedGuardDrill.result.verdict).toBe('KEEP_STOPPED');
         expect(unapprovedGuardDrill.result.guards.approved).toBe(false);
         expect(unapprovedGuardDrill.result.blockingReasons).toEqual(['guard_failed:approved']);
 
         // Exact liveCut.sha256 + approval succeeds -> REARM_CANDIDATE!
-        const reconciledDrill = await executeDisasterRecoveryDrill(bus, temp.store, {
-          companyId: seeded.companyId,
-          actorPrincipalId: seeded.founderPrincipalId,
-          idempotencyKey: 'drift-drill-2',
-          backupSnapshotId: backup.result.snapshotId,
-          externalAnchorEpoch: 7,
-          reconciliationInventoryRef: 'dr:inv-drift-2',
-          reconciledFeedCuts: {
-            usage: {
-              reconciled: true,
-              sha256: liveUsageSha,
-              note: 'Reconciled post-backup Stripe CASH_IN evt_post_backup_1',
-            },
-            approval_idempotency: {
-              reconciled: true,
-              sha256: liveApprovalIdempotencySha,
-              note: 'Reconciled post-backup ReconcileFact receipt for evt_post_backup_1',
+        const reconciledDrill = await executeDisasterRecoveryDrill(
+          bus,
+          temp.store,
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: seeded.founderPrincipalId,
+            idempotencyKey: 'drift-drill-2',
+            backupSnapshotId: backup.result.snapshotId,
+            externalAnchorEpoch: 7,
+            reconciliationInventoryRef: 'dr:inv-drift-2',
+            reconciledFeedCuts: {
+              usage: {
+                reconciled: true,
+                sha256: liveUsageSha,
+                note: 'Reconciled post-backup Stripe CASH_IN evt_post_backup_1',
+              },
+              approval_idempotency: {
+                reconciled: true,
+                sha256: liveApprovalIdempotencySha,
+                note: 'Reconciled post-backup ReconcileFact receipt for evt_post_backup_1',
+              },
             },
           },
-        });
+          driftDrDeps,
+        );
         expect(reconciledDrill.result.verdict).toBe('REARM_CANDIDATE');
         expect(reconciledDrill.result.guards.objectsVerified).toBe(true);
         expect(reconciledDrill.result.feedReconciliation.usage.reconciled).toBe(true);
@@ -1703,16 +1757,30 @@ describe('M4 Task 6: Offline Replay Debugger, recovery_epoch DR Drill & Two-Phas
         );
         expect(reconciledDrill.result.blockingReasons).toEqual([]);
 
-        // Verify backwards-compatible rearmCompany omits reconciliationInventoryRef key when omitted
-        const rearmedNoInv = await rearmCompany(bus, {
+        // B2 F-001: Omitting expectedRecoveryEpoch / reconciliationInventoryRef after a DR drill MUST be rejected!
+        await expectOpcErrorCode(
+          rearmCompany(bus, {
+            companyId: seeded.companyId,
+            actorPrincipalId: seeded.founderPrincipalId,
+            idempotencyKey: 'drift-rearm-missing-dr-proof',
+            expectedStopEpoch: reconciledDrill.result.stopEpochAfterDrill,
+            approvalRef: 'appr:drift-rearm',
+          }),
+          'CONFLICT_CAS',
+        );
+
+        // Providing matching expectedRecoveryEpoch + reconciliationInventoryRef succeeds cleanly!
+        const rearmedVerified = await rearmCompany(bus, {
           companyId: seeded.companyId,
           actorPrincipalId: seeded.founderPrincipalId,
-          idempotencyKey: 'drift-rearm-compat',
+          idempotencyKey: 'drift-rearm-verified',
           expectedStopEpoch: reconciledDrill.result.stopEpochAfterDrill,
+          expectedRecoveryEpoch: reconciledDrill.result.newRecoveryEpoch,
+          reconciliationInventoryRef: 'dr:inv-drift-2',
           approvalRef: 'appr:drift-rearm',
         });
-        expect(rearmedNoInv.result.stopped).toBe(false);
-        expect(Object.hasOwn(rearmedNoInv.result, 'reconciliationInventoryRef')).toBe(false);
+        expect(rearmedVerified.result.stopped).toBe(false);
+        expect(rearmedVerified.result.reconciliationInventoryRef).toBe('dr:inv-drift-2');
       });
     } finally {
       await rm(temp.dir, { recursive: true, force: true });
