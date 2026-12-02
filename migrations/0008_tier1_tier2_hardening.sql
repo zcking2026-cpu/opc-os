@@ -406,7 +406,7 @@ CREATE TABLE IF NOT EXISTS opc.speculative_branch_receipt (
   usage_entry_id uuid NULL,
   artifact_ref text NULL,
   output_sha256 text NULL CHECK (output_sha256 IS NULL OR output_sha256 ~ '^[0-9a-f]{64}$'),
-  status text NOT NULL CHECK (status IN ('RESERVED', 'EXECUTED', 'SETTLED', 'FAILED', 'RELEASED')),
+  status text NOT NULL CHECK (status IN ('RESERVED', 'EXECUTED', 'SETTLED', 'FAILED', 'RELEASED', 'UNKNOWN')),
   recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   UNIQUE (company_id, id),
@@ -656,6 +656,242 @@ BEGIN
       ADD CONSTRAINT fk_run_canary_rollout_state
       FOREIGN KEY (company_id, canary_rollout_id)
       REFERENCES opc.canary_rollout_state(company_id, id);
+  END IF;
+END
+$$;
+
+-- ============================================================================
+-- 9. Round-3 Hardening Additions (B3 F-002/F-004/F-005/F-006/F-009 & B4 F-006/F-007/F-008/F-010)
+-- ============================================================================
+
+-- 9.1 Worker drain claim block flag on opc.principal (B3 F-002)
+ALTER TABLE opc.principal
+  ADD COLUMN IF NOT EXISTS claims_blocked boolean NOT NULL DEFAULT false;
+
+-- 9.2 Atomic continuity probe idempotency claim table (B3 F-009)
+CREATE TABLE IF NOT EXISTS opc.continuity_probe_claim (
+  company_id uuid NOT NULL REFERENCES opc.company(id),
+  idempotency_key text NOT NULL CHECK (btrim(idempotency_key, E' \t\r\n') <> ''),
+  request_hash text NOT NULL CHECK (request_hash ~ '^[0-9a-f]{64}$'),
+  plan_id uuid NOT NULL,
+  claimed_by_principal_id uuid NOT NULL,
+  status text NOT NULL DEFAULT 'IN_FLIGHT' CHECK (status IN ('IN_FLIGHT', 'COMPLETED', 'FAILED')),
+  claimed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY (company_id, idempotency_key),
+  FOREIGN KEY (company_id, plan_id) REFERENCES opc.provider_continuity_plan(company_id, id),
+  FOREIGN KEY (company_id, claimed_by_principal_id) REFERENCES opc.principal(company_id, id)
+);
+
+-- 9.3 Trusted execution attribution & frozen baseline cost for routing calibration (B3 F-004)
+ALTER TABLE opc.routing_weight_policy
+  ADD COLUMN IF NOT EXISTS baseline_cost_micro_usd bigint NULL;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_constraint c
+    JOIN pg_class t ON t.oid = c.conrelid
+    JOIN pg_namespace n ON n.oid = t.relnamespace
+    WHERE n.nspname = 'opc'
+      AND t.relname = 'routing_weight_policy'
+      AND c.conname = 'chk_routing_weight_policy_baseline_cost'
+  ) THEN
+    ALTER TABLE opc.routing_weight_policy
+      ADD CONSTRAINT chk_routing_weight_policy_baseline_cost
+      CHECK (baseline_cost_micro_usd IS NULL OR baseline_cost_micro_usd > 0);
+  END IF;
+END
+$$;
+
+ALTER TABLE opc.routing_feedback_observation
+  ADD COLUMN IF NOT EXISTS baseline_cost_micro_usd bigint NULL;
+
+ALTER TABLE opc.experiment_arm_execution
+  ADD COLUMN IF NOT EXISTS provider_account_id uuid NULL;
+
+ALTER TABLE opc.experiment_arm_execution
+  ADD COLUMN IF NOT EXISTS provider_version_tag text NULL;
+
+ALTER TABLE opc.experiment_arm_execution
+  ADD COLUMN IF NOT EXISTS profile_key text NULL;
+
+ALTER TABLE opc.experiment_arm_execution
+  ADD COLUMN IF NOT EXISTS domain text NULL;
+
+ALTER TABLE opc.experiment_arm_execution
+  ADD COLUMN IF NOT EXISTS target_release_hash text NULL;
+
+ALTER TABLE opc.experiment_arm_execution
+  ADD COLUMN IF NOT EXISTS proposal_id uuid NULL;
+
+ALTER TABLE opc.experiment_arm_execution
+  ADD COLUMN IF NOT EXISTS scope_ref text NULL;
+
+ALTER TABLE opc.experiment_arm_execution
+  ADD COLUMN IF NOT EXISTS workload_unit_key text NULL;
+
+-- 9.4 Speculative branch receipt UNKNOWN status support (upgrade-safe for existing DBs, B3 F-005)
+DO $$
+DECLARE
+  v_conname text;
+BEGIN
+  SELECT c.conname INTO v_conname
+  FROM pg_constraint c
+  JOIN pg_class t ON t.oid = c.conrelid
+  JOIN pg_namespace n ON n.oid = t.relnamespace
+  WHERE n.nspname = 'opc'
+    AND t.relname = 'speculative_branch_receipt'
+    AND c.contype = 'c'
+    AND pg_get_constraintdef(c.oid) LIKE '%status%'
+    AND pg_get_constraintdef(c.oid) NOT LIKE '%UNKNOWN%'
+  LIMIT 1;
+  IF v_conname IS NOT NULL THEN
+    EXECUTE format('ALTER TABLE opc.speculative_branch_receipt DROP CONSTRAINT %I', v_conname);
+    ALTER TABLE opc.speculative_branch_receipt
+      ADD CONSTRAINT chk_speculative_branch_receipt_status
+      CHECK (status IN ('RESERVED', 'EXECUTED', 'SETTLED', 'FAILED', 'RELEASED', 'UNKNOWN'));
+  END IF;
+END
+$$;
+
+-- 9.5 Compute lease dispatch-time workload identity binding (B3 F-006)
+ALTER TABLE opc.compute_lease
+  ADD COLUMN IF NOT EXISTS workload_ref text NULL;
+
+ALTER TABLE opc.compute_lease
+  ADD COLUMN IF NOT EXISTS bound_boot_nonce text NULL;
+
+-- 9.6 Attested executable artifact mapping & merged-tree combined regression digest (B4 F-006/F-007)
+ALTER TABLE opc.build_attestation
+  ADD COLUMN IF NOT EXISTS candidate_artifact_ref text NULL;
+
+ALTER TABLE opc.build_attestation
+  ADD COLUMN IF NOT EXISTS candidate_artifact_sha256 text NULL;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_constraint c
+    JOIN pg_class t ON t.oid = c.conrelid
+    JOIN pg_namespace n ON n.oid = t.relnamespace
+    WHERE n.nspname = 'opc'
+      AND t.relname = 'build_attestation'
+      AND c.conname = 'chk_build_attestation_candidate_artifact_sha256'
+  ) THEN
+    ALTER TABLE opc.build_attestation
+      ADD CONSTRAINT chk_build_attestation_candidate_artifact_sha256
+      CHECK (candidate_artifact_sha256 IS NULL OR candidate_artifact_sha256 ~ '^[0-9a-f]{64}$');
+  END IF;
+END
+$$;
+
+ALTER TABLE opc.combined_regression_attestation
+  ADD COLUMN IF NOT EXISTS merged_tree_sha256 text NULL;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_constraint c
+    JOIN pg_class t ON t.oid = c.conrelid
+    JOIN pg_namespace n ON n.oid = t.relnamespace
+    WHERE n.nspname = 'opc'
+      AND t.relname = 'combined_regression_attestation'
+      AND c.conname = 'chk_combined_regression_merged_tree_sha256'
+  ) THEN
+    ALTER TABLE opc.combined_regression_attestation
+      ADD CONSTRAINT chk_combined_regression_merged_tree_sha256
+      CHECK (merged_tree_sha256 IS NULL OR merged_tree_sha256 ~ '^[0-9a-f]{64}$');
+  END IF;
+END
+$$;
+
+-- 9.7 Scope baseline artifact mapping, halt flag & immutable predecessor lineage history (B4 F-007/F-010)
+ALTER TABLE opc.system_scope_baseline
+  ADD COLUMN IF NOT EXISTS active_artifact_ref text NULL;
+
+ALTER TABLE opc.system_scope_baseline
+  ADD COLUMN IF NOT EXISTS active_artifact_sha256 text NULL;
+
+ALTER TABLE opc.system_scope_baseline
+  ADD COLUMN IF NOT EXISTS previous_proposal_id uuid NULL;
+
+ALTER TABLE opc.system_scope_baseline
+  ADD COLUMN IF NOT EXISTS scope_halted boolean NOT NULL DEFAULT false;
+
+CREATE TABLE IF NOT EXISTS opc.system_scope_baseline_history (
+  id uuid PRIMARY KEY,
+  company_id uuid NOT NULL REFERENCES opc.company(id),
+  scope_ref text NOT NULL CHECK (btrim(scope_ref, E' \t\r\n') <> ''),
+  baseline_hash text NOT NULL CHECK (baseline_hash ~ '^[0-9a-f]{64}$'),
+  release_ref text NOT NULL CHECK (btrim(release_ref, E' \t\r\n') <> ''),
+  proposal_id uuid NULL,
+  artifact_ref text NULL,
+  artifact_sha256 text NULL CHECK (artifact_sha256 IS NULL OR artifact_sha256 ~ '^[0-9a-f]{64}$'),
+  sequence_no bigint NOT NULL CHECK (sequence_no >= 1),
+  recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  UNIQUE (company_id, id),
+  UNIQUE (company_id, scope_ref, sequence_no),
+  FOREIGN KEY (company_id, proposal_id) REFERENCES opc.system_change_proposal(company_id, id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_system_scope_baseline_history_lookup
+  ON opc.system_scope_baseline_history (company_id, scope_ref, sequence_no DESC);
+
+DROP TRIGGER IF EXISTS trg_system_scope_baseline_history_immutable ON opc.system_scope_baseline_history;
+CREATE TRIGGER trg_system_scope_baseline_history_immutable
+  BEFORE UPDATE OR DELETE ON opc.system_scope_baseline_history
+  FOR EACH ROW
+  EXECUTE FUNCTION opc.protect_immutable_fact();
+
+-- 9.8 Explicit executed-release identity on opc.run & opc.usage_entry (B4 F-007/F-008)
+ALTER TABLE opc.run
+  ADD COLUMN IF NOT EXISTS executed_release_hash text NULL;
+
+ALTER TABLE opc.run
+  ADD COLUMN IF NOT EXISTS executed_artifact_ref text NULL;
+
+ALTER TABLE opc.run
+  ADD COLUMN IF NOT EXISTS canary_proposal_id uuid NULL;
+
+ALTER TABLE opc.usage_entry
+  ADD COLUMN IF NOT EXISTS executed_release_hash text NULL;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_constraint c
+    JOIN pg_class t ON t.oid = c.conrelid
+    JOIN pg_namespace n ON n.oid = t.relnamespace
+    WHERE n.nspname = 'opc'
+      AND t.relname = 'run'
+      AND c.conname = 'chk_run_executed_release_hash'
+  ) THEN
+    ALTER TABLE opc.run
+      ADD CONSTRAINT chk_run_executed_release_hash
+      CHECK (executed_release_hash IS NULL OR executed_release_hash ~ '^[0-9a-f]{64}$');
+  END IF;
+END
+$$;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_constraint c
+    JOIN pg_class t ON t.oid = c.conrelid
+    JOIN pg_namespace n ON n.oid = t.relnamespace
+    WHERE n.nspname = 'opc'
+      AND t.relname = 'usage_entry'
+      AND c.conname = 'chk_usage_entry_executed_release_hash'
+  ) THEN
+    ALTER TABLE opc.usage_entry
+      ADD CONSTRAINT chk_usage_entry_executed_release_hash
+      CHECK (executed_release_hash IS NULL OR executed_release_hash ~ '^[0-9a-f]{64}$');
   END IF;
 END
 $$;

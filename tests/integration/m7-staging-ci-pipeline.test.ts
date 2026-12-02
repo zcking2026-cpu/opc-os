@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_BUILTIN_TS_BASELINE_SOURCE,
+  RESERVED_CI_INPUT_FILES,
   addLineageEdge,
   createDockerStagingCiVerifier,
   createDockerStagingPatchRunner,
@@ -748,6 +749,8 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
           },
         );
         expect(ciSpy).toHaveBeenCalledTimes(1);
+        expect(ciSpy.mock.calls[0]?.[0]?.image).toBe('node:22-alpine');
+        expect(ciSpy.mock.calls[0]?.[0]?.command).toEqual(['node', '/input/verify_ts.mjs']);
         expect(verifyRes.operation).toBe('VerifyStep');
         expect(verifyRes.replayed).toBe(false);
         expect(verifyRes.result.attestation.verdict).toBe('PASS');
@@ -757,6 +760,21 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
         expect(verifyRes.result.attestation.networkMode).toBe('none');
         expect(verifyRes.result.attestation.prodCredsPresent).toBe(false);
         expect(verifyRes.result.attestation.firewallPassed).toBe(true);
+        expect(verifyRes.result.attestation.candidateArtifactRef).toBeTypeOf('string');
+        expect(verifyRes.result.attestation.candidateArtifactRef!.length).toBeGreaterThan(0);
+        expect(verifyRes.result.attestation.candidateArtifactSha256).toMatch(/^[0-9a-f]{64}$/);
+        const storedBundleBytes = await artifactStore.readVerified(
+          verifyRes.result.attestation.candidateArtifactRef!,
+          verifyRes.result.attestation.candidateArtifactSha256!,
+        );
+        const storedBundle = JSON.parse(Buffer.from(storedBundleBytes).toString('utf8')) as {
+          readonly proposalId: string;
+          readonly scopeRef: string;
+          readonly files: Record<string, string>;
+        };
+        expect(storedBundle.proposalId).toBe(proposalId);
+        expect(storedBundle.scopeRef).toBe(scopeRef);
+        expect(storedBundle.files[scopeRef]).toBe(receipt.sourceContent);
         expect(verifyRes.result.attestation.verifierPrincipalId).toBe(
           verifierService.result.principalId,
         );
@@ -804,6 +822,12 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
         expect(listed.commandId).toBeNull();
         expect(listed.result).toHaveLength(1);
         expect(listed.result[0]!.attestationId).toBe(verifyRes.result.attestation.attestationId);
+        expect(listed.result[0]!.candidateArtifactRef).toBe(
+          verifyRes.result.attestation.candidateArtifactRef,
+        );
+        expect(listed.result[0]!.candidateArtifactSha256).toBe(
+          verifyRes.result.attestation.candidateArtifactSha256,
+        );
         expect(listed.result[0]!.rdCostMicroUsd).toBe(microUsd(25_000n));
         expect(listed.result[0]!.ciCostMicroUsd).toBe(microUsd(12_000n));
         expect(typeof listed.result[0]!.rdCostMicroUsd).toBe('bigint');
@@ -1663,6 +1687,7 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
         expect(combinedAtt.result.verdict).toBe('PASS');
         expect(combinedAtt.result.firewallPassed).toBe(true);
         expect(combinedAtt.result.unknownCount).toBe(0);
+        expect(combinedAtt.result.mergedTreeSha256).toMatch(/^[0-9a-f]{64}$/);
 
         // With real combinedRegressionAttestationId -> verifyStagingBuildAttestation SUCCEEDS!
         const okOverlapReceipt = okOverlapRes.result.buildReceipt!;
@@ -2635,11 +2660,38 @@ describe('M7 Task 4: Isolated Docker Staging Build, AST/Diff Firewall, UNKNOWN N
           'VALIDATION_ERROR',
         );
 
+        expect([...RESERVED_CI_INPUT_FILES]).toEqual(
+          expect.arrayContaining([
+            'verify.py',
+            'regression_tests.py',
+            'verify_ts.mjs',
+            'regression_tests.mjs',
+            'candidate_dist',
+            'candidate_tree',
+            'regression_suites',
+            'baseline_source.txt',
+            'patch.diff',
+            'ci_spec.json',
+            'source.txt',
+            'candidate_source.txt',
+          ]),
+        );
+
         const directCiVerifier = createDockerStagingCiVerifier({
           sandboxRunner: fakeSandbox,
           artifactStore,
         });
-        for (const reservedCiKey of ['Patch.diff', './Patch.diff', 'Ci_spec.json', 'Source.txt']) {
+        for (const reservedCiKey of [
+          'Patch.diff',
+          './Patch.diff',
+          'Ci_spec.json',
+          'Source.txt',
+          'Verify_ts.mjs',
+          'Regression_tests.mjs',
+          './Candidate_dist/mod.js',
+          './Candidate_tree/mod.py',
+          'Regression_suites/suite_0.mjs',
+        ]) {
           await expectOpcErrorCode(
             directCiVerifier.verifyCandidateInSandbox({
               companyId: seeded.companyId,

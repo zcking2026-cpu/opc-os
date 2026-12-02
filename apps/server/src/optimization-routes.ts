@@ -79,6 +79,7 @@ import {
   taskId,
   trainingDatasetId,
   weightPolicyId,
+  type PrincipalId,
 } from '@opc/shared';
 import type { FastifyInstance } from 'fastify';
 import type { Pool } from 'pg';
@@ -105,6 +106,9 @@ export interface RegisterOptimizationRoutesOptions {
   readonly artifactStore?: LocalArtifactStore | undefined;
   readonly computeTerminationVerifier?: ComputeWorkerTerminationVerifierPort | undefined;
   readonly speculativeBranchEvaluator?: SpeculativeExecutionRuntimeDeps['branchOutputEvaluator'] | undefined;
+  readonly speculativeCostMeter?: SpeculativeExecutionRuntimeDeps['measureBranchCost'] | undefined;
+  readonly speculativeSettlerPrincipalId?: PrincipalId | undefined;
+  readonly speculativeTrustedVerifierPrincipalId?: PrincipalId | undefined;
 }
 
 const MAX_SIGNED_INT64 = (1n << 63n) - 1n;
@@ -169,6 +173,7 @@ const REGISTER_WEIGHT_POLICY_BODY_SCHEMA = z
     mode: z.enum(WEIGHT_POLICY_MODES),
     bounds: WEIGHT_BOUNDS_SCHEMA,
     fixedWeights: WEIGHT_MAP_SCHEMA,
+    baselineCostMicroUsd: M6_POSITIVE_MICRO_USD_SCHEMA.nullable().optional(),
     explorationCapMicroUsd: M6_UNSIGNED_MICRO_USD_SCHEMA,
     cooldownSeconds: z.number().int().min(0).max(MAX_PG_INT32),
     minSampleSize: z.number().int().min(1).max(MAX_PG_INT32),
@@ -195,8 +200,8 @@ const RECORD_FEEDBACK_OBSERVATION_BODY_SCHEMA = z
     profileKey: z.string().trim().min(1),
     domain: z.string().trim().min(1),
     providerAccountId: z.string().uuid(),
-    netGainBps: z.number().int().min(MIN_PG_INT32).max(MAX_PG_INT32),
     stepResultId: z.string().uuid().optional(),
+    baselineStepResultId: z.string().uuid().optional(),
     experimentOutcomeId: z.string().uuid().optional(),
     idempotencyKey: z.string().trim().min(1).optional(),
   })
@@ -226,7 +231,6 @@ const RUN_CALIBRATION_BODY_SCHEMA = z
     unknownCount: z.number().int().min(0).max(MAX_PG_INT32).optional(),
     candidateNetGainBps: z.number().int().min(MIN_PG_INT32).max(MAX_PG_INT32).optional(),
     versionDriftDetected: z.boolean().optional(),
-    explorationCostMicroUsd: M6_UNSIGNED_MICRO_USD_SCHEMA.optional(),
     idempotencyKey: z.string().trim().min(1).optional(),
   })
   .strict();
@@ -397,7 +401,6 @@ const EXECUTE_SPECULATIVE_BRANCH_SCHEMA = z
     memoryMb: z.number().int().min(16).max(16_384).optional(),
     cpus: z.number().finite().positive().max(64).optional(),
     qualityScoreBps: z.number().int().min(0).max(10_000).optional(),
-    actualCostMicroUsd: M6_UNSIGNED_MICRO_USD_SCHEMA.optional(),
     providerAccount: z.string().trim().min(1).optional(),
   })
   .strict();
@@ -410,8 +413,6 @@ const EXECUTE_SPECULATIVE_BRANCHES_BODY_SCHEMA = z
     envelopeId: z.string().uuid(),
     rootBudgetCapMicroUsd: M6_UNSIGNED_MICRO_USD_SCHEMA,
     producerPrincipalId: z.string().uuid(),
-    verifierPrincipalId: z.string().uuid(),
-    settlerPrincipalId: z.string().uuid().optional(),
     runId: z.string().uuid().optional(),
     leaseId: z.string().uuid().optional(),
     fencingEpoch: z.number().int().positive().optional(),
@@ -514,6 +515,7 @@ const ACQUIRE_COMPUTE_LEASE_BODY_SCHEMA = z
   .object({
     poolId: z.string().uuid(),
     nodeId: z.string().uuid().nullable().optional(),
+    workloadRef: z.string().trim().min(1).nullable().optional(),
     holderPrincipalId: z.string().uuid(),
     taskId: z.string().uuid().nullable().optional(),
     stepId: z.string().uuid().nullable().optional(),
@@ -696,7 +698,16 @@ export function registerOptimizationRoutes(
   app: FastifyInstance,
   options: RegisterOptimizationRoutesOptions,
 ): void {
-  const { pool, bus, sandboxRunner, artifactStore, speculativeBranchEvaluator } = options;
+  const {
+    pool,
+    bus,
+    sandboxRunner,
+    artifactStore,
+    speculativeBranchEvaluator,
+    speculativeCostMeter,
+    speculativeSettlerPrincipalId,
+    speculativeTrustedVerifierPrincipalId,
+  } = options;
   const computeTerminationVerifier =
     options.computeTerminationVerifier ?? createDockerComputeTerminationVerifier();
 
@@ -721,6 +732,9 @@ export function registerOptimizationRoutes(
       mode: body.mode,
       bounds: body.bounds,
       fixedWeights: body.fixedWeights,
+      ...(body.baselineCostMicroUsd !== undefined
+        ? { baselineCostMicroUsd: body.baselineCostMicroUsd }
+        : {}),
       explorationCapMicroUsd: body.explorationCapMicroUsd,
       cooldownSeconds: body.cooldownSeconds,
       minSampleSize: body.minSampleSize,
@@ -770,8 +784,10 @@ export function registerOptimizationRoutes(
       profileKey: body.profileKey,
       domain: body.domain,
       providerAccountId: body.providerAccountId,
-      netGainBps: body.netGainBps,
       ...(body.stepResultId !== undefined ? { stepResultId: body.stepResultId } : {}),
+      ...(body.baselineStepResultId !== undefined
+        ? { baselineStepResultId: body.baselineStepResultId }
+        : {}),
       ...(body.experimentOutcomeId !== undefined
         ? { experimentOutcomeId: body.experimentOutcomeId }
         : {}),
@@ -837,9 +853,6 @@ export function registerOptimizationRoutes(
         : {}),
       ...(body.versionDriftDetected !== undefined
         ? { versionDriftDetected: body.versionDriftDetected }
-        : {}),
-      ...(body.explorationCostMicroUsd !== undefined
-        ? { explorationCostMicroUsd: body.explorationCostMicroUsd }
         : {}),
     });
 
@@ -1055,9 +1068,6 @@ export function registerOptimizationRoutes(
       ...(branch.memoryMb !== undefined ? { memoryMb: branch.memoryMb } : {}),
       ...(branch.cpus !== undefined ? { cpus: branch.cpus } : {}),
       ...(branch.qualityScoreBps !== undefined ? { qualityScoreBps: branch.qualityScoreBps } : {}),
-      ...(branch.actualCostMicroUsd !== undefined
-        ? { actualCostMicroUsd: branch.actualCostMicroUsd }
-        : {}),
       ...(branch.providerAccount !== undefined ? { providerAccount: branch.providerAccount } : {}),
     }));
 
@@ -1068,6 +1078,15 @@ export function registerOptimizationRoutes(
         artifactStore,
         ...(speculativeBranchEvaluator !== undefined
           ? { branchOutputEvaluator: speculativeBranchEvaluator }
+          : {}),
+        ...(speculativeCostMeter !== undefined
+          ? { measureBranchCost: speculativeCostMeter }
+          : {}),
+        ...(speculativeSettlerPrincipalId !== undefined
+          ? { settlerPrincipalId: speculativeSettlerPrincipalId }
+          : {}),
+        ...(speculativeTrustedVerifierPrincipalId !== undefined
+          ? { trustedVerifierPrincipalId: speculativeTrustedVerifierPrincipalId }
           : {}),
       },
       {
@@ -1080,10 +1099,6 @@ export function registerOptimizationRoutes(
         envelopeId: envelopeId(body.envelopeId),
         rootBudgetCapMicroUsd: body.rootBudgetCapMicroUsd,
         producerPrincipalId: principalId(body.producerPrincipalId),
-        verifierPrincipalId: principalId(body.verifierPrincipalId),
-        ...(body.settlerPrincipalId !== undefined
-          ? { settlerPrincipalId: principalId(body.settlerPrincipalId) }
-          : {}),
         ...(body.runId !== undefined ? { runId: runId(body.runId) } : {}),
         ...(body.leaseId !== undefined ? { leaseId: leaseId(body.leaseId) } : {}),
         ...(body.fencingEpoch !== undefined ? { fencingEpoch: body.fencingEpoch } : {}),
@@ -1270,6 +1285,7 @@ export function registerOptimizationRoutes(
       ...(body.nodeId !== undefined
         ? { nodeId: body.nodeId !== null ? computeNodeId(body.nodeId) : null }
         : {}),
+      ...(body.workloadRef !== undefined ? { workloadRef: body.workloadRef } : {}),
       holderPrincipalId: principalId(body.holderPrincipalId),
       ...(body.taskId !== undefined
         ? { taskId: body.taskId !== null ? taskId(body.taskId) : null }

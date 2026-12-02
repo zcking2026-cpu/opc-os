@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import {
   createDockerStagingCiVerifier,
   createDockerStagingPatchRunner,
+  createRepoBaselineAndSuiteResolver,
 } from '@opc/evolution';
 import {
   DockerSandboxRunner,
@@ -84,6 +85,8 @@ export interface ProductionServerEnvOverrides {
   readonly pool?: Pool;
   readonly bus?: CommandBus;
   readonly cwd?: string;
+  readonly repoRoot?: string;
+  readonly selfRdSuitesDir?: string;
   readonly autoStartWorkers?: boolean;
 }
 
@@ -145,12 +148,26 @@ export function createProductionServerDepsFromEnv(
         })
       : undefined;
 
+  const rawSuitesDir = overrides.selfRdSuitesDir?.trim() || env['OPC_SELF_RD_SUITES_DIR']?.trim();
+  const selfRdSuitesDir =
+    rawSuitesDir !== undefined && rawSuitesDir.length > 0
+      ? resolve(baseDir, rawSuitesDir)
+      : undefined;
+  const repoRoot = resolve(baseDir, overrides.repoRoot ?? resolve(currentDir, '../../..'));
+  const tsSandboxImage = env['OPC_TS_SANDBOX_IMAGE']?.trim() || 'node:22-alpine';
+
+  const baselineAndSuiteResolver = createRepoBaselineAndSuiteResolver({
+    repoRoot,
+    ...(selfRdSuitesDir !== undefined ? { suitesDir: selfRdSuitesDir } : {}),
+  });
+
   const stagingPatchRunner =
     sandboxRunner !== undefined
       ? createDockerStagingPatchRunner({
           sandboxRunner,
           ...(codingRuntime !== undefined ? { codingRuntime } : {}),
           artifactStore,
+          resolveBaselineSource: baselineAndSuiteResolver.resolveBaselineSource,
           ...(sandboxImage !== undefined && sandboxImage.length > 0
             ? { defaultImage: sandboxImage }
             : {}),
@@ -161,6 +178,11 @@ export function createProductionServerDepsFromEnv(
     sandboxRunner !== undefined
       ? createDockerStagingCiVerifier({
           sandboxRunner,
+          artifactStore,
+          tsSandboxImage,
+          repoRootDir: repoRoot,
+          resolveBaselineAndSuite: baselineAndSuiteResolver.resolveBaselineAndSuite,
+          resolveCombinedSuite: baselineAndSuiteResolver.resolveCombinedSuite,
           ...(sandboxImage !== undefined && sandboxImage.length > 0
             ? { defaultImage: sandboxImage }
             : {}),

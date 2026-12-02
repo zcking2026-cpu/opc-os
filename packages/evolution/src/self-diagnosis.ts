@@ -209,11 +209,17 @@ export interface SystemScopeBaselineView {
   readonly activeReleaseRef: string;
   readonly previousBaselineHash: string | null;
   readonly previousReleaseRef: string | null;
+  readonly activeArtifactRef: string | null;
+  readonly activeArtifactSha256: string | null;
+  readonly previousProposalId: SystemChangeProposalId | null;
+  readonly scopeHalted: boolean;
   readonly registeredByPrincipalId: PrincipalId;
   readonly version: number;
   readonly createdAtIso: string;
   readonly updatedAtIso: string;
 }
+
+export type SystemScopeBaselineRecord = SystemScopeBaselineView;
 
 export interface RegisterSystemScopeBaselineInput {
   readonly companyId: CompanyId;
@@ -222,6 +228,8 @@ export interface RegisterSystemScopeBaselineInput {
   readonly scopeRef: string;
   readonly baselineHash: string;
   readonly activeReleaseRef: string;
+  readonly artifactRef?: string | null | undefined;
+  readonly artifactSha256?: string | null | undefined;
 }
 
 export interface ListSystemScopeBaselinesInput {
@@ -308,6 +316,10 @@ interface RawSystemScopeBaselineRow {
   readonly active_release_ref: string;
   readonly previous_baseline_hash: string | null;
   readonly previous_release_ref: string | null;
+  readonly active_artifact_ref: string | null;
+  readonly active_artifact_sha256: string | null;
+  readonly previous_proposal_id: string | null;
+  readonly scope_halted: boolean;
   readonly registered_by_principal_id: string;
   readonly version: string | number;
   readonly created_at: Date | string;
@@ -342,6 +354,7 @@ const SYSTEM_CHANGE_PROPOSAL_COLUMNS = `
 const SYSTEM_SCOPE_BASELINE_COLUMNS = `
   company_id, scope_ref, current_baseline_hash, active_proposal_id,
   active_release_ref, previous_baseline_hash, previous_release_ref,
+  active_artifact_ref, active_artifact_sha256, previous_proposal_id, scope_halted,
   registered_by_principal_id, version, created_at, updated_at
 `;
 
@@ -856,6 +869,11 @@ function mapSystemScopeBaselineRow(row: RawSystemScopeBaselineRow): SystemScopeB
     activeReleaseRef: row.active_release_ref,
     previousBaselineHash: row.previous_baseline_hash,
     previousReleaseRef: row.previous_release_ref,
+    activeArtifactRef: row.active_artifact_ref,
+    activeArtifactSha256: row.active_artifact_sha256,
+    previousProposalId:
+      row.previous_proposal_id !== null ? systemChangeProposalId(row.previous_proposal_id) : null,
+    scopeHalted: Boolean(row.scope_halted),
     registeredByPrincipalId: principalId(row.registered_by_principal_id),
     version: parseSafeIntColumn(row.version, 'system_scope_baseline.version'),
     createdAtIso: parseTimestampColumn(row.created_at, 'system_scope_baseline.created_at').iso,
@@ -2803,6 +2821,25 @@ export async function registerSystemScopeBaseline(
   const scopeRef = canonicalizeRelativeScopeRef(rawScopeRef);
   const baselineHash = assertSha256Hex(input.baselineHash, 'baselineHash');
   const activeReleaseRef = assertNonEmptyText(input.activeReleaseRef, 'activeReleaseRef');
+  const artifactRef =
+    input.artifactRef !== undefined && input.artifactRef !== null
+      ? (() => {
+          const valid = assertNonEmptyText(
+            assertStringField(input.artifactRef, 'artifactRef'),
+            'artifactRef',
+          );
+          if (valid.includes('\0')) {
+            throw new OpcError('VALIDATION_ERROR', 'artifactRef cannot contain null bytes', {
+              field: 'artifactRef',
+            });
+          }
+          return valid;
+        })()
+      : null;
+  const artifactSha256 =
+    input.artifactSha256 !== undefined && input.artifactSha256 !== null
+      ? assertSha256Hex(input.artifactSha256, 'artifactSha256')
+      : null;
 
   return await executeWithDeniedAudit(
     async (setDeniedAudit) =>
@@ -2816,6 +2853,8 @@ export async function registerSystemScopeBaseline(
           scopeRef,
           baselineHash,
           activeReleaseRef,
+          artifactRef,
+          artifactSha256,
         },
         handler: async (tx) => {
           if (tx.actor.kind === 'agent') {
@@ -2863,14 +2902,45 @@ export async function registerSystemScopeBaseline(
             `INSERT INTO opc.system_scope_baseline (
                company_id, scope_ref, current_baseline_hash, active_proposal_id,
                active_release_ref, previous_baseline_hash, previous_release_ref,
+               active_artifact_ref, active_artifact_sha256, previous_proposal_id, scope_halted,
                registered_by_principal_id, version, created_at, updated_at
              ) VALUES (
                $1, $2, $3, NULL,
                $4, NULL, NULL,
-               $5, 1, $6::timestamptz, $6::timestamptz
+               $6, $7, NULL, false,
+               $5, 1, $8::timestamptz, $8::timestamptz
              )
              RETURNING ${SYSTEM_SCOPE_BASELINE_COLUMNS}`,
-            [tx.companyId, scopeRef, baselineHash, activeReleaseRef, tx.actor.principalId, tx.nowIso],
+            [
+              tx.companyId,
+              scopeRef,
+              baselineHash,
+              activeReleaseRef,
+              tx.actor.principalId,
+              artifactRef,
+              artifactSha256,
+              tx.nowIso,
+            ],
+          );
+
+          await tx.client.query(
+            `INSERT INTO opc.system_scope_baseline_history (
+               id, company_id, scope_ref, baseline_hash, release_ref,
+               proposal_id, artifact_ref, artifact_sha256, sequence_no, recorded_at
+             ) VALUES (
+               $1, $2, $3, $4, $5,
+               NULL, $6, $7, 1, $8::timestamptz
+             )`,
+            [
+              randomUUID(),
+              tx.companyId,
+              scopeRef,
+              baselineHash,
+              activeReleaseRef,
+              artifactRef,
+              artifactSha256,
+              tx.nowIso,
+            ],
           );
 
           const record = mapSystemScopeBaselineRow(insertRes.rows[0]!);
@@ -2884,6 +2954,8 @@ export async function registerSystemScopeBaseline(
               scopeRef: record.scopeRef,
               currentBaselineHash: record.currentBaselineHash,
               activeReleaseRef: record.activeReleaseRef,
+              activeArtifactRef: record.activeArtifactRef,
+              activeArtifactSha256: record.activeArtifactSha256,
               version: record.version,
             },
             events: [
@@ -2896,6 +2968,8 @@ export async function registerSystemScopeBaseline(
                   scopeRef: record.scopeRef,
                   currentBaselineHash: record.currentBaselineHash,
                   activeReleaseRef: record.activeReleaseRef,
+                  activeArtifactRef: record.activeArtifactRef,
+                  activeArtifactSha256: record.activeArtifactSha256,
                   registeredByPrincipalId: record.registeredByPrincipalId,
                   version: record.version,
                 },

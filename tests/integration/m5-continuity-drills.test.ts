@@ -36,6 +36,7 @@ import {
   listContinuityPlans,
   registerContinuityPlan,
   transitionDegradationTier,
+  unblockDrainedWorkerClaims,
 } from '../../packages/operations/src/index.js';
 import {
   OpcError,
@@ -1010,7 +1011,10 @@ describe('M5 Task 5: 5-Tier Degradation, Fair Aging & Provider/MCP/Quota Continu
             liveAclAndRevocationEnforced: true,
           },
         },
-        { fallbackModelGateway: fallbackGateway },
+        {
+          primaryModelGateway: new MockModelProvider({ providerId: 'openai-down', faultMode: 'error' }),
+          fallbackModelGateway: fallbackGateway,
+        },
       );
       expect(goodNative.result.blocked).toBe(false);
       expect(goodNative.result.drill.verdict).toBe('PASS');
@@ -1040,7 +1044,10 @@ describe('M5 Task 5: 5-Tier Degradation, Fair Aging & Provider/MCP/Quota Continu
           sourceManifestRef: 'manifest:v2b',
           targetManifestRef: 'manifest:v3',
         },
-        { fallbackModelGateway: fallbackGateway },
+        {
+          primaryModelGateway: new MockModelProvider({ providerId: 'openai-down', faultMode: 'error' }),
+          fallbackModelGateway: fallbackGateway,
+        },
       );
       expect(rebuildPass.result.blocked).toBe(false);
       expect(rebuildPass.result.drill.verdict).toBe('PASS');
@@ -1134,6 +1141,9 @@ describe('M5 Task 5: 5-Tier Degradation, Fair Aging & Provider/MCP/Quota Continu
           targetLeaseRef: 'lease:mcp-3',
           sourceManifestRef: 'manifest:m1',
           targetManifestRef: 'manifest:m3',
+          unknownAttemptId: committed.result.dispatchAttemptId,
+          previousMcpGeneration: 3,
+          currentMcpGeneration: 4,
           mcpContext: {
             sourceGeneration: 3,
             targetGeneration: 4,
@@ -1452,6 +1462,7 @@ describe('M5 Task 5: 5-Tier Degradation, Fair Aging & Provider/MCP/Quota Continu
         requestedFailoverMode: 'REBUILD',
         accountSwitchAttempted: false,
         workerPrincipalId: worker.result.principalId,
+        drainWorker: true,
         sourceCounters: { stepSeq: 4, attemptSeq: 1, budgetLedgerSeq: 2 },
         targetCounters: { stepSeq: 4, attemptSeq: 2, budgetLedgerSeq: 2 },
         sourceLeaseRef: drainClaim.result.leaseId,
@@ -1464,6 +1475,7 @@ describe('M5 Task 5: 5-Tier Degradation, Fair Aging & Provider/MCP/Quota Continu
       expect(drainedOk.result.workerDrain!.drainedLeaseCount).toBeGreaterThanOrEqual(1);
       expect(drainedOk.result.workerDrain!.activeInFlightCount).toBe(0);
       expect(drainedOk.result.workerDrain!.cleanDrain).toBe(true);
+      expect(drainedOk.result.workerDrain!.newClaimsBlocked).toBe(true);
       expect(drainedOk.result.drill.reconciledBillingMicroUsd).toBe(3_000_000_000n);
 
       // 3. Idempotent replay preserves exact BigInt reconciledBillingMicroUsd
@@ -1477,6 +1489,7 @@ describe('M5 Task 5: 5-Tier Degradation, Fair Aging & Provider/MCP/Quota Continu
         requestedFailoverMode: 'REBUILD',
         accountSwitchAttempted: false,
         workerPrincipalId: worker.result.principalId,
+        drainWorker: true,
         sourceCounters: { stepSeq: 4, attemptSeq: 1, budgetLedgerSeq: 2 },
         targetCounters: { stepSeq: 4, attemptSeq: 2, budgetLedgerSeq: 2 },
         sourceLeaseRef: drainClaim.result.leaseId,
@@ -1487,6 +1500,15 @@ describe('M5 Task 5: 5-Tier Degradation, Fair Aging & Provider/MCP/Quota Continu
       expect(drainReplay.replayed).toBe(true);
       expect(typeof drainReplay.result.drill.reconciledBillingMicroUsd).toBe('bigint');
       expect(drainReplay.result.drill.reconciledBillingMicroUsd).toBe(3_000_000_000n);
+
+      const unblockedWorker = await unblockDrainedWorkerClaims(bus, {
+        companyId: company.companyId,
+        actorPrincipalId: company.founderPrincipalId,
+        idempotencyKey: 'drill-drain-unblock',
+        workerPrincipalId: worker.result.principalId,
+      });
+      expect(unblockedWorker.result.claimsBlocked).toBe(false);
+      expect(unblockedWorker.result.agentLifecycle).toBe('ACTIVE');
 
       // 4. StopCompany -> LEDGER_OR_AUTHZ_FAILURE drill works via ReconcileFact fallback (human|service ONLY), forces SAFE_STOP, logs degradation_state_log; agents still barred!
       await stopCompany(bus, {
@@ -2116,6 +2138,7 @@ describe('M5 Task 5: 5-Tier Degradation, Fair Aging & Provider/MCP/Quota Continu
         failureCause: 'PROVIDER_OUTAGE',
         requestedFailoverMode: 'REBUILD',
         accountSwitchAttempted: false,
+        drainWorker: true,
         sourceCounters: { stepSeq: 2, attemptSeq: 1, budgetLedgerSeq: 1 },
         targetCounters: { stepSeq: 2, attemptSeq: 2, budgetLedgerSeq: 1 },
         sourceLeaseRef: 'lease:r3-b',
@@ -2126,6 +2149,7 @@ describe('M5 Task 5: 5-Tier Degradation, Fair Aging & Provider/MCP/Quota Continu
       expect(cwDrained.result.blocked).toBe(false);
       expect(cwDrained.result.drill.verdict).toBe('PASS');
       expect(cwDrained.result.workerDrain!.cleanDrain).toBe(true);
+      expect(cwDrained.result.workerDrain!.newClaimsBlocked).toBe(true);
       expect(cwDrained.result.workerDrain!.activeInFlightCount).toBe(0);
 
       // 4. Multi-account provider_name sharing & other continuity plan provider_key must NOT leak into company_unscoped!

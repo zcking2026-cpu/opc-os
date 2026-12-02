@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   resolveCanaryRuntimeTarget,
   type CanaryRuntimeTargetResolution,
@@ -8,7 +8,12 @@ import {
   ManagedMcpGateway,
   WebhookNotificationAdapter,
   type McpGatewayPort,
+  type McpToolCallRequest,
+  type McpToolCallResult,
   type ModelGatewayPort,
+  type ModelInvokeRequest,
+  type ModelMessage,
+  type ModelStreamEvent,
   type NotificationEventKind,
 } from '@opc/gateway';
 import {
@@ -68,12 +73,177 @@ import {
   type CompanyId,
   type MicroUsd,
   type PrincipalId,
+  type RunId,
 } from '@opc/shared';
 import type { Pool } from 'pg';
 
 export const SYSTEM_WEBHOOK_OUTBOX_PURPOSE = 'system.webhook_outbox';
 const DEFAULT_POLL_INTERVAL_MS = 1_000;
 const DEFAULT_MAX_STEPS_PER_TICK = 4;
+const MAX_VERIFIED_ARTIFACT_CONTEXT_CHARS = 32_768;
+
+interface VerifiedReleaseExecutionBinding {
+  readonly selectedTarget: 'CANDIDATE' | 'BASELINE';
+  readonly scopeRef: string;
+  readonly rolloutId: string | null;
+  readonly workerEpoch: number | null;
+  readonly proposalId: string | null;
+  readonly executedReleaseHash: string | null;
+  readonly executedArtifactRef: string | null;
+  readonly executedArtifactSha256: string | null;
+  readonly verifiedArtifactContent: string | null;
+}
+
+function sha256BytesHex(bytes: Uint8Array): string {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+function buildControlledReleaseDirective(binding: VerifiedReleaseExecutionBinding): string {
+  const headerLines = [
+    '[CONTROLLED_RELEASE_EXECUTION_BINDING]',
+    `target=${binding.selectedTarget}`,
+    `scopeRef=${binding.scopeRef}`,
+    `executedReleaseHash=${binding.executedReleaseHash ?? 'none'}`,
+    `executedArtifactRef=${binding.executedArtifactRef ?? 'none'}`,
+    `executedArtifactSha256=${binding.executedArtifactSha256 ?? 'none'}`,
+  ];
+  if (binding.verifiedArtifactContent === null) {
+    return headerLines.join('\n');
+  }
+  const excerpt =
+    binding.verifiedArtifactContent.length > MAX_VERIFIED_ARTIFACT_CONTEXT_CHARS
+      ? binding.verifiedArtifactContent.slice(0, MAX_VERIFIED_ARTIFACT_CONTEXT_CHARS)
+      : binding.verifiedArtifactContent;
+  return [
+    ...headerLines,
+    `--- BEGIN VERIFIED RELEASE ARTIFACT (${binding.verifiedArtifactContent.length} chars) ---`,
+    excerpt,
+    '--- END VERIFIED RELEASE ARTIFACT ---',
+  ].join('\n');
+}
+
+async function verifyBoundArtifactInStore(
+  artifactStore: LocalArtifactStore,
+  artifactRef: string,
+  expectedSha256: string,
+): Promise<Uint8Array> {
+  const bytes = await artifactStore.readVerified(artifactRef, expectedSha256);
+  const actualSha = sha256BytesHex(bytes);
+  if (actualSha !== expectedSha256.toLowerCase()) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      'Release artifact SHA-256 mismatch against attested hash (tampering detected)',
+      {
+        artifactRef,
+        expectedSha256,
+        actualSha256: actualSha,
+      },
+    );
+  }
+  return bytes;
+}
+
+function buildBindingGatewayMetadata(binding: VerifiedReleaseExecutionBinding): Record<string, string> {
+  return {
+    canaryTarget: binding.selectedTarget,
+    scopeRef: binding.scopeRef,
+    ...(binding.executedReleaseHash !== null
+      ? { executedReleaseHash: binding.executedReleaseHash }
+      : {}),
+    ...(binding.executedArtifactRef !== null
+      ? { executedArtifactRef: binding.executedArtifactRef }
+      : {}),
+    ...(binding.executedArtifactSha256 !== null
+      ? { executedArtifactSha256: binding.executedArtifactSha256 }
+      : {}),
+    ...(binding.rolloutId !== null ? { canaryRolloutId: binding.rolloutId } : {}),
+    ...(binding.workerEpoch !== null ? { canaryWorkerEpoch: String(binding.workerEpoch) } : {}),
+    ...(binding.proposalId !== null ? { canaryProposalId: binding.proposalId } : {}),
+  };
+}
+
+function createArtifactBoundModelGateway(
+  delegate: ModelGatewayPort,
+  artifactStore: LocalArtifactStore,
+  binding: VerifiedReleaseExecutionBinding,
+): ModelGatewayPort {
+  const bindingMetadata = buildBindingGatewayMetadata(binding);
+  const directive = buildControlledReleaseDirective(binding);
+
+  return {
+    describe: () => delegate.describe(),
+    async *invokeStream(
+      req: ModelInvokeRequest,
+      signal?: AbortSignal,
+    ): AsyncIterable<ModelStreamEvent> {
+      if (binding.executedArtifactRef !== null && binding.executedArtifactSha256 !== null) {
+        await verifyBoundArtifactInStore(
+          artifactStore,
+          binding.executedArtifactRef,
+          binding.executedArtifactSha256,
+        );
+      }
+
+      const messagesWithReleaseBinding: ModelMessage[] =
+        req.messages.length > 0 && req.messages[0]!.role === 'system'
+          ? [
+              {
+                ...req.messages[0]!,
+                content: `${directive}\n\n${req.messages[0]!.content}`,
+              },
+              ...req.messages.slice(1),
+            ]
+          : [{ role: 'system', content: directive }, ...req.messages];
+
+      const boundReq: ModelInvokeRequest = {
+        ...req,
+        messages: messagesWithReleaseBinding,
+        metadata: {
+          ...(req.metadata ?? {}),
+          ...bindingMetadata,
+        },
+      };
+
+      for await (const event of delegate.invokeStream(boundReq, signal)) {
+        yield event;
+      }
+    },
+  };
+}
+
+function createArtifactBoundMcpGateway(
+  delegate: McpGatewayPort,
+  artifactStore: LocalArtifactStore,
+  binding: VerifiedReleaseExecutionBinding,
+): McpGatewayPort {
+  const bindingMetadata = buildBindingGatewayMetadata(binding);
+
+  return {
+    listTools: () => delegate.listTools(),
+    callTool: async (
+      req: McpToolCallRequest,
+      signal?: AbortSignal,
+    ): Promise<McpToolCallResult> => {
+      if (binding.executedArtifactRef !== null && binding.executedArtifactSha256 !== null) {
+        await verifyBoundArtifactInStore(
+          artifactStore,
+          binding.executedArtifactRef,
+          binding.executedArtifactSha256,
+        );
+      }
+      return await delegate.callTool(
+        {
+          ...req,
+          metadata: {
+            ...(req.metadata ?? {}),
+            ...bindingMetadata,
+          },
+        },
+        signal,
+      );
+    },
+  };
+}
 
 /**
  * Production hexagonal bridge mapping `@opc/runtime`'s narrow `RuntimeKernelPort`
@@ -83,23 +253,41 @@ export function createKernelRuntimePort(deps: {
   readonly bus: CommandBus;
   readonly defaultReconcilerPrincipalId?: PrincipalId;
   readonly canaryContext?: {
-    readonly rolloutId: string;
-    readonly workerEpoch: number;
+    readonly rolloutId?: string | null;
+    readonly workerEpoch?: number | null;
+    readonly executedReleaseHash?: string | null;
+    readonly executedArtifactRef?: string | null;
+    readonly canaryProposalId?: string | null;
   };
 }): RuntimeKernelPort {
   return {
     async claimStep(input: KernelClaimStepInput): Promise<KernelClaimStepResult> {
+      const ctx = deps.canaryContext;
+      const hasCanaryFencing =
+        ctx?.rolloutId !== undefined &&
+        ctx.rolloutId !== null &&
+        ctx.workerEpoch !== undefined &&
+        ctx.workerEpoch !== null;
       const execResult = await claimStep(deps.bus, {
         companyId: input.companyId,
         actorPrincipalId: input.actorPrincipalId,
         stepId: input.stepId,
         idempotencyKey: input.idempotencyKey,
         ...(input.leaseTtlMs !== undefined ? { leaseTtlMs: input.leaseTtlMs } : {}),
-        ...(deps.canaryContext !== undefined
+        ...(hasCanaryFencing
           ? {
-              canaryRolloutId: deps.canaryContext.rolloutId,
-              canaryWorkerEpoch: deps.canaryContext.workerEpoch,
+              canaryRolloutId: ctx.rolloutId!,
+              canaryWorkerEpoch: ctx.workerEpoch!,
             }
+          : {}),
+        ...(ctx?.executedReleaseHash !== undefined
+          ? { executedReleaseHash: ctx.executedReleaseHash }
+          : {}),
+        ...(ctx?.executedArtifactRef !== undefined
+          ? { executedArtifactRef: ctx.executedArtifactRef }
+          : {}),
+        ...(ctx?.canaryProposalId !== undefined
+          ? { canaryProposalId: ctx.canaryProposalId }
           : {}),
       });
       return execResult.result;
@@ -1298,10 +1486,146 @@ export class OpcServerBackgroundRuntime {
 
     const alreadySettledMicroUsd = await this.#getAlreadySettledStepCost(cid, candidate.step_id);
 
+    // Resolve live M7 canary runtime target (B4 F-007 / F-010) BEFORE reserving budget or claiming the step
+    const canaryScopeCandidates = [
+      candidate.step_capability_ref?.trim() || null,
+      candidate.task_business_scope?.trim() || null,
+    ].filter(
+      (scope, idx, arr): scope is string =>
+        scope !== null &&
+        scope !== '*' &&
+        !scope.includes('..') &&
+        !scope.startsWith('/') &&
+        !scope.includes(':') &&
+        arr.indexOf(scope) === idx,
+    );
+    let canaryResolution: CanaryRuntimeTargetResolution | null = null;
+    if (canaryScopeCandidates.length > 0 && (await this.#checkCanaryRolloutTable())) {
+      for (const candidateScope of canaryScopeCandidates) {
+        const resolved = await resolveCanaryRuntimeTarget(
+          this.#pool,
+          cid,
+          candidateScope,
+          candidate.step_id,
+        );
+        if (canaryResolution === null) {
+          canaryResolution = resolved;
+        } else if (
+          !canaryResolution.scopeHalted &&
+          canaryResolution.rolloutId === null &&
+          canaryResolution.targetHash === null &&
+          canaryResolution.artifactRef === null &&
+          (resolved.scopeHalted ||
+            resolved.rolloutId !== null ||
+            resolved.targetHash !== null ||
+            resolved.artifactRef !== null)
+        ) {
+          canaryResolution = resolved;
+        }
+        if (resolved.scopeHalted || resolved.rolloutId !== null) {
+          canaryResolution = resolved;
+          break;
+        }
+      }
+      if (canaryResolution !== null) {
+        this.#onCanaryRouteResolved?.(canaryResolution, candidate.step_id);
+      }
+    }
+
+    if (canaryResolution?.scopeHalted === true) {
+      return false;
+    }
+
+    let releaseBinding: VerifiedReleaseExecutionBinding | null = null;
+    if (
+      canaryResolution !== null &&
+      (canaryResolution.selectedTarget === 'CANDIDATE' ||
+        canaryResolution.rolloutId !== null ||
+        canaryResolution.targetHash !== null ||
+        canaryResolution.artifactRef !== null ||
+        canaryResolution.migrationHalted)
+    ) {
+      if (canaryResolution.selectedTarget === 'CANDIDATE') {
+        if (
+          canaryResolution.migrationHalted ||
+          canaryResolution.rolloutId === null ||
+          canaryResolution.workerEpoch === null ||
+          canaryResolution.proposalId === null ||
+          canaryResolution.targetHash === null ||
+          canaryResolution.artifactRef === null ||
+          canaryResolution.artifactSha256 === null
+        ) {
+          throw new OpcError(
+            'FORBIDDEN',
+            'Candidate canary target lacks attested executable artifact binding or active fencing epoch',
+            {
+              stepId: candidate.step_id,
+              scopeRef: canaryResolution.scopeRef,
+              rolloutId: canaryResolution.rolloutId,
+              workerEpoch: canaryResolution.workerEpoch,
+              proposalId: canaryResolution.proposalId,
+              targetHash: canaryResolution.targetHash,
+              artifactRef: canaryResolution.artifactRef,
+              migrationHalted: canaryResolution.migrationHalted,
+            },
+          );
+        }
+        const artifactBytes = await verifyBoundArtifactInStore(
+          this.#artifactStore,
+          canaryResolution.artifactRef,
+          canaryResolution.artifactSha256,
+        );
+        releaseBinding = {
+          selectedTarget: 'CANDIDATE',
+          scopeRef: canaryResolution.scopeRef,
+          rolloutId: canaryResolution.rolloutId,
+          workerEpoch: canaryResolution.workerEpoch,
+          proposalId: canaryResolution.proposalId,
+          executedReleaseHash: canaryResolution.targetHash,
+          executedArtifactRef: canaryResolution.artifactRef,
+          executedArtifactSha256: canaryResolution.artifactSha256,
+          verifiedArtifactContent: Buffer.from(artifactBytes).toString('utf8'),
+        };
+      } else {
+        if ((canaryResolution.artifactRef !== null) !== (canaryResolution.artifactSha256 !== null)) {
+          throw new OpcError(
+            'FORBIDDEN',
+            'Baseline release target has incomplete artifact binding metadata',
+            {
+              stepId: candidate.step_id,
+              scopeRef: canaryResolution.scopeRef,
+              artifactRef: canaryResolution.artifactRef,
+            },
+          );
+        }
+        let verifiedBaselineContent: string | null = null;
+        if (canaryResolution.artifactRef !== null && canaryResolution.artifactSha256 !== null) {
+          const baselineBytes = await verifyBoundArtifactInStore(
+            this.#artifactStore,
+            canaryResolution.artifactRef,
+            canaryResolution.artifactSha256,
+          );
+          verifiedBaselineContent = Buffer.from(baselineBytes).toString('utf8');
+        }
+        releaseBinding = {
+          selectedTarget: 'BASELINE',
+          scopeRef: canaryResolution.scopeRef,
+          rolloutId: null,
+          workerEpoch: null,
+          proposalId: null,
+          executedReleaseHash: canaryResolution.targetHash,
+          executedArtifactRef: canaryResolution.artifactRef,
+          executedArtifactSha256: canaryResolution.artifactSha256,
+          verifiedArtifactContent: verifiedBaselineContent,
+        };
+      }
+    }
+
     // Reserve exact execution allowance BEFORE running AgentHarness so normal usage never exceeds held funds or freezes the envelope
     let activeReservationId: string | null = null;
     let remainingHeldOnReservation = 0n;
     let reserverPrincipalId: PrincipalId | null = null;
+    let claimedRunId: RunId | null = null;
     this.#activeStepIds.add(candidate.step_id);
     try {
       if (
@@ -1349,6 +1673,11 @@ export class OpcServerBackgroundRuntime {
         remainingHeldOnReservation + alreadySettledMicroUsd,
       );
 
+      const settleBusinessScope =
+        candidate.task_business_scope?.trim() ||
+        (releaseBinding !== null ? releaseBinding.scopeRef : null);
+      const executedReleaseHashToSettle = releaseBinding?.executedReleaseHash ?? null;
+
       const settleTrustedCharge = async (charge: {
         readonly billLine: string;
         readonly idempotencyKey: string;
@@ -1356,6 +1685,7 @@ export class OpcServerBackgroundRuntime {
         readonly inputTokens?: number;
         readonly outputTokens?: number;
         readonly modelName?: string;
+        readonly runId?: RunId;
         readonly metadata: Record<string, unknown>;
       }): Promise<void> => {
         if (
@@ -1365,6 +1695,7 @@ export class OpcServerBackgroundRuntime {
         ) {
           return;
         }
+        const effectiveRunId = charge.runId ?? claimedRunId;
         const consumeFromHeld =
           activeReservationId !== null && remainingHeldOnReservation > 0n
             ? charge.amountMicroUsd <= remainingHeldOnReservation
@@ -1390,8 +1721,16 @@ export class OpcServerBackgroundRuntime {
           ...(charge.modelName !== undefined ? { modelName: charge.modelName } : {}),
           taskId: toTaskId(candidate.task_id),
           stepId: toStepId(candidate.step_id),
+          ...(effectiveRunId !== null ? { runId: effectiveRunId } : {}),
           principalId: workerPrincipalId,
-          metadata: charge.metadata,
+          ...(settleBusinessScope !== null ? { businessScope: settleBusinessScope } : {}),
+          ...(executedReleaseHashToSettle !== null
+            ? { executedReleaseHash: executedReleaseHashToSettle }
+            : {}),
+          metadata: {
+            ...charge.metadata,
+            ...(effectiveRunId !== null ? { runId: effectiveRunId } : {}),
+          },
         });
         remainingHeldOnReservation -= consumeFromHeld;
         if (remainingHeldOnReservation <= 0n) {
@@ -1400,58 +1739,81 @@ export class OpcServerBackgroundRuntime {
         }
       };
 
-      // Resolve live M7 canary runtime target (B4 F-007) before selecting gateway and claiming the step
-      const canaryScopeCandidates = [
-        candidate.step_capability_ref?.trim() || null,
-        candidate.task_business_scope?.trim() || null,
-      ].filter(
-        (scope, idx, arr): scope is string =>
-          scope !== null &&
-          scope !== '*' &&
-          !scope.includes('..') &&
-          !scope.startsWith('/') &&
-          !scope.includes(':') &&
-          arr.indexOf(scope) === idx,
-      );
-      let canaryResolution: CanaryRuntimeTargetResolution | null = null;
-      if (canaryScopeCandidates.length > 0 && (await this.#checkCanaryRolloutTable())) {
-        for (const candidateScope of canaryScopeCandidates) {
-          const resolved = await resolveCanaryRuntimeTarget(
-            this.#pool,
-            cid,
-            candidateScope,
-            candidate.step_id,
-          );
-          if (canaryResolution === null) {
-            canaryResolution = resolved;
-          }
-          if (resolved.rolloutId !== null) {
-            canaryResolution = resolved;
-            break;
-          }
-        }
-        if (canaryResolution !== null) {
-          this.#onCanaryRouteResolved?.(canaryResolution, candidate.step_id);
-        }
-      }
-
-      const activeCanaryContext =
-        canaryResolution !== null &&
-        !canaryResolution.migrationHalted &&
-        canaryResolution.selectedTarget === 'CANDIDATE' &&
-        canaryResolution.rolloutId !== null &&
-        canaryResolution.workerEpoch !== null
+      const kernelCanaryContext =
+        releaseBinding !== null && releaseBinding.selectedTarget === 'CANDIDATE'
           ? {
-              rolloutId: canaryResolution.rolloutId,
-              workerEpoch: canaryResolution.workerEpoch,
+              rolloutId: releaseBinding.rolloutId,
+              workerEpoch: releaseBinding.workerEpoch,
+              canaryProposalId: releaseBinding.proposalId,
+              executedReleaseHash: releaseBinding.executedReleaseHash,
+              executedArtifactRef: releaseBinding.executedArtifactRef,
             }
-          : undefined;
+          : releaseBinding !== null &&
+              (releaseBinding.executedReleaseHash !== null ||
+                releaseBinding.executedArtifactRef !== null)
+            ? {
+                executedReleaseHash: releaseBinding.executedReleaseHash,
+                executedArtifactRef: releaseBinding.executedArtifactRef,
+              }
+            : undefined;
 
       // Server-owned trusted metering proxies settle real gateway/tool usage immediately on receipt (never trusting agent step outputs)
+      const rawModelDelegate =
+        releaseBinding?.selectedTarget === 'CANDIDATE'
+          ? (this.#canaryModelGateway ?? this.#modelGateway)
+          : this.#modelGateway;
+      if (
+        releaseBinding?.selectedTarget === 'CANDIDATE' &&
+        rawModelDelegate === undefined &&
+        candidate.execution_tier !== 'T0'
+      ) {
+        throw new OpcError(
+          'FORBIDDEN',
+          'Cannot execute CANDIDATE billable step without an active model gateway',
+          {
+            stepId: candidate.step_id,
+            scopeRef: releaseBinding.scopeRef,
+            rolloutId: releaseBinding.rolloutId,
+          },
+        );
+      }
       const baseModelGateway =
-        (activeCanaryContext !== undefined ? this.#canaryModelGateway : undefined) ??
-        this.#modelGateway ??
-        buildUnavailableModelGateway();
+        rawModelDelegate !== undefined
+          ? releaseBinding !== null
+            ? createArtifactBoundModelGateway(
+                rawModelDelegate,
+                this.#artifactStore,
+                releaseBinding,
+              )
+            : rawModelDelegate
+          : buildUnavailableModelGateway();
+
+      const buildChargeBindingMetadata = (): Record<string, unknown> =>
+        releaseBinding !== null
+          ? {
+              canaryTarget: releaseBinding.selectedTarget,
+              canaryMigrationHalted: canaryResolution?.migrationHalted ?? false,
+              ...(releaseBinding.executedReleaseHash !== null
+                ? { executedReleaseHash: releaseBinding.executedReleaseHash }
+                : {}),
+              ...(releaseBinding.executedArtifactRef !== null
+                ? { executedArtifactRef: releaseBinding.executedArtifactRef }
+                : {}),
+              ...(releaseBinding.selectedTarget === 'CANDIDATE'
+                ? {
+                    canaryRolloutId: releaseBinding.rolloutId,
+                    canaryWorkerEpoch: releaseBinding.workerEpoch,
+                    canaryProposalId: releaseBinding.proposalId,
+                  }
+                : {}),
+            }
+          : canaryResolution !== null
+            ? {
+                canaryTarget: 'BASELINE',
+                canaryMigrationHalted: canaryResolution.migrationHalted,
+              }
+            : {};
+
       const meteredModelGateway: ModelGatewayPort = {
         describe: () => baseModelGateway.describe(),
         invokeStream: async function* (req, signal) {
@@ -1472,21 +1834,11 @@ export class OpcServerBackgroundRuntime {
                 inputTokens: eventUsage.inputTokens,
                 outputTokens: eventUsage.outputTokens,
                 ...(req.model !== undefined ? { modelName: req.model } : {}),
+                ...(claimedRunId !== null ? { runId: claimedRunId } : {}),
                 metadata: {
                   source: 'trusted_model_gateway',
                   requestId: req.requestId,
-                  ...(activeCanaryContext !== undefined
-                    ? {
-                        canaryTarget: 'CANDIDATE',
-                        canaryRolloutId: activeCanaryContext.rolloutId,
-                        canaryWorkerEpoch: activeCanaryContext.workerEpoch,
-                      }
-                    : canaryResolution !== null
-                      ? {
-                          canaryTarget: 'BASELINE',
-                          canaryMigrationHalted: canaryResolution.migrationHalted,
-                        }
-                      : {}),
+                  ...buildChargeBindingMetadata(),
                 },
               });
             }
@@ -1495,7 +1847,10 @@ export class OpcServerBackgroundRuntime {
         },
       };
 
-      const baseMcpGateway = this.#mcpGateway;
+      const baseMcpGateway =
+        releaseBinding !== null
+          ? createArtifactBoundMcpGateway(this.#mcpGateway, this.#artifactStore, releaseBinding)
+          : this.#mcpGateway;
       const meteredMcpGateway: McpGatewayPort = {
         listTools: () => baseMcpGateway.listTools(),
         callTool: async (req, signal) => {
@@ -1505,10 +1860,12 @@ export class OpcServerBackgroundRuntime {
               idempotencyKey: `bg-tool-settle:${candidate.step_id}:${req.callId}`,
               billLine: `bg-tool:${candidate.step_id}:${req.callId}`,
               amountMicroUsd: toolRes.costMicroUsd,
+              ...(claimedRunId !== null ? { runId: claimedRunId } : {}),
               metadata: {
                 source: 'trusted_mcp_gateway',
                 toolName: req.toolName,
                 callId: req.callId,
+                ...buildChargeBindingMetadata(),
               },
             });
           }
@@ -1517,13 +1874,21 @@ export class OpcServerBackgroundRuntime {
       };
 
       const profiles = this.#buildProfileCandidates();
-      const kernelPort = createKernelRuntimePort({
+      const baseKernelPort = createKernelRuntimePort({
         bus: this.#bus,
         ...(reconcilerPrincipalId !== undefined
           ? { defaultReconcilerPrincipalId: reconcilerPrincipalId }
           : {}),
-        ...(activeCanaryContext !== undefined ? { canaryContext: activeCanaryContext } : {}),
+        ...(kernelCanaryContext !== undefined ? { canaryContext: kernelCanaryContext } : {}),
       });
+      const kernelPort: RuntimeKernelPort = {
+        ...baseKernelPort,
+        claimStep: async (claimInput) => {
+          const claimed = await baseKernelPort.claimStep(claimInput);
+          claimedRunId = claimed.runId;
+          return claimed;
+        },
+      };
       const harness = new AgentHarness({
         kernel: kernelPort,
         modelGateway: meteredModelGateway,
@@ -1540,6 +1905,9 @@ export class OpcServerBackgroundRuntime {
         constitutionPolicy: 'All external side-effects require deterministic kernel authorization and approval when required.',
         goalAcceptance: candidate.task_goal || candidate.task_title,
         taskContract: `${candidate.task_title} / ${candidate.step_title}`,
+        ...(releaseBinding !== null
+          ? { scratch: buildControlledReleaseDirective(releaseBinding) }
+          : {}),
         profileCandidates: profiles,
         allowedDataRegions: this.#allowedDataRegions,
         dataSensitivity: 'internal',

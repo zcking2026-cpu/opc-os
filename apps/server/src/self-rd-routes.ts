@@ -188,11 +188,12 @@ function buildSafeInputFilesSchema(reservedKeys: ReadonlySet<string>) {
     }
     let totalBytes = 0;
     for (const key of keys) {
-      const normalized = key.replaceAll('\\', '/').replace(/^\.\//, '').toLowerCase();
-      const baseSegment = normalized.includes('/')
-        ? normalized.slice(normalized.lastIndexOf('/') + 1)
-        : normalized;
-      if (reservedKeys.has(normalized) || reservedKeys.has(baseSegment)) {
+      const normalized = key.replaceAll('\\', '/').replace(/^(?:\.\/|\/)+/, '').toLowerCase();
+      const segments = normalized.split('/');
+      if (
+        reservedKeys.has(normalized) ||
+        segments.some((seg) => reservedKeys.has(seg) || FORBIDDEN_MAP_KEYS.has(seg))
+      ) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           message: `inputFiles contains reserved key '${key}'`,
@@ -280,6 +281,8 @@ const REGISTER_SYSTEM_SCOPE_BASELINE_BODY_SCHEMA = z
     scopeRef: z.string().trim().min(1),
     baselineHash: SHA256_HEX_SCHEMA,
     activeReleaseRef: z.string().trim().min(1),
+    artifactRef: z.string().trim().min(1).nullable().optional(),
+    artifactSha256: SHA256_HEX_SCHEMA.nullable().optional(),
     idempotencyKey: z.string().trim().min(1).optional(),
   })
   .strict();
@@ -699,6 +702,8 @@ export function registerSelfRdRoutes(
       scopeRef: body.scopeRef,
       baselineHash: body.baselineHash,
       activeReleaseRef: body.activeReleaseRef,
+      ...(body.artifactRef !== undefined ? { artifactRef: body.artifactRef } : {}),
+      ...(body.artifactSha256 !== undefined ? { artifactSha256: body.artifactSha256 } : {}),
     });
 
     return await sendCommandResult(reply, execResult, 201);
@@ -1038,53 +1043,57 @@ export function registerSelfRdRoutes(
     );
     const idempotencyKey = resolveIdempotencyKey(body.idempotencyKey, request);
 
-    const execResult = await issueSystemReleaseDecision(bus, {
-      companyId: auth.companyId,
-      actorPrincipalId: auth.principalId,
-      idempotencyKey,
-      proposalId: systemChangeProposalId(params.proposalId),
-      attestationId: buildAttestationId(body.attestationId),
-      decision: body.decision,
-      ...(body.currentBaselineHash !== undefined
-        ? { currentBaselineHash: body.currentBaselineHash }
-        : {}),
-      expiresAtIso: body.expiresAtIso,
-      ...(body.initialTrafficBps !== undefined
-        ? { initialTrafficBps: body.initialTrafficBps }
-        : {}),
-      rolloutPolicy: {
-        ...(body.rolloutPolicy.initialTrafficBps !== undefined
-          ? { initialTrafficBps: body.rolloutPolicy.initialTrafficBps }
+    const execResult = await issueSystemReleaseDecision(
+      bus,
+      {
+        companyId: auth.companyId,
+        actorPrincipalId: auth.principalId,
+        idempotencyKey,
+        proposalId: systemChangeProposalId(params.proposalId),
+        attestationId: buildAttestationId(body.attestationId),
+        decision: body.decision,
+        ...(body.currentBaselineHash !== undefined
+          ? { currentBaselineHash: body.currentBaselineHash }
           : {}),
-        ...(body.rolloutPolicy.maxStepBps !== undefined
-          ? { maxStepBps: body.rolloutPolicy.maxStepBps }
+        expiresAtIso: body.expiresAtIso,
+        ...(body.initialTrafficBps !== undefined
+          ? { initialTrafficBps: body.initialTrafficBps }
           : {}),
-        ...(body.rolloutPolicy.minObservationSamples !== undefined
-          ? { minObservationSamples: body.rolloutPolicy.minObservationSamples }
+        rolloutPolicy: {
+          ...(body.rolloutPolicy.initialTrafficBps !== undefined
+            ? { initialTrafficBps: body.rolloutPolicy.initialTrafficBps }
+            : {}),
+          ...(body.rolloutPolicy.maxStepBps !== undefined
+            ? { maxStepBps: body.rolloutPolicy.maxStepBps }
+            : {}),
+          ...(body.rolloutPolicy.minObservationSamples !== undefined
+            ? { minObservationSamples: body.rolloutPolicy.minObservationSamples }
+            : {}),
+          ...(body.rolloutPolicy.autoRollbackOnSloBreach !== undefined
+            ? { autoRollbackOnSloBreach: body.rolloutPolicy.autoRollbackOnSloBreach }
+            : {}),
+        },
+        ...(body.baselineMeasurementId !== undefined
+          ? { baselineMeasurementId: body.baselineMeasurementId }
           : {}),
-        ...(body.rolloutPolicy.autoRollbackOnSloBreach !== undefined
-          ? { autoRollbackOnSloBreach: body.rolloutPolicy.autoRollbackOnSloBreach }
+        ...(body.candidateMeasurementId !== undefined
+          ? { candidateMeasurementId: body.candidateMeasurementId }
           : {}),
+        qualityNonInferior: body.qualityNonInferior,
+        securityGatesPassed: body.securityGatesPassed,
+        ...(body.minRequiredSamples !== undefined
+          ? { minRequiredSamples: body.minRequiredSamples }
+          : {}),
+        ...(body.combinedRegressionAttestationId !== undefined
+          ? { combinedRegressionAttestationId: body.combinedRegressionAttestationId }
+          : {}),
+        ...(body.attestationRevoked !== undefined
+          ? { attestationRevoked: body.attestationRevoked }
+          : {}),
+        ...(body.reason !== undefined ? { reason: body.reason } : {}),
       },
-      ...(body.baselineMeasurementId !== undefined
-        ? { baselineMeasurementId: body.baselineMeasurementId }
-        : {}),
-      ...(body.candidateMeasurementId !== undefined
-        ? { candidateMeasurementId: body.candidateMeasurementId }
-        : {}),
-      qualityNonInferior: body.qualityNonInferior,
-      securityGatesPassed: body.securityGatesPassed,
-      ...(body.minRequiredSamples !== undefined
-        ? { minRequiredSamples: body.minRequiredSamples }
-        : {}),
-      ...(body.combinedRegressionAttestationId !== undefined
-        ? { combinedRegressionAttestationId: body.combinedRegressionAttestationId }
-        : {}),
-      ...(body.attestationRevoked !== undefined
-        ? { attestationRevoked: body.attestationRevoked }
-        : {}),
-      ...(body.reason !== undefined ? { reason: body.reason } : {}),
-    });
+      artifactStore !== undefined ? { artifactStore } : undefined,
+    );
 
     return await sendCommandResult(reply, execResult, 201);
   });

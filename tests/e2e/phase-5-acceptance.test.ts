@@ -1394,6 +1394,9 @@ describe('Phase 5 End-to-End Acceptance Suite (OPC OS M5 v1.1 LG-05: LIFE-05-01.
               targetLeaseRef: 'lease:mcp-3',
               sourceManifestRef: 'man:mcp-1',
               targetManifestRef: 'man:mcp-3',
+              unknownAttemptId: committed.result.dispatchAttemptId,
+              previousMcpGeneration: 1,
+              currentMcpGeneration: 2,
               mcpContext: {
                 sourceGeneration: 1,
                 targetGeneration: 2,

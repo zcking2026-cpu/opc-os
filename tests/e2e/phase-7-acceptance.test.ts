@@ -33,6 +33,8 @@ import {
   createPrincipal,
   createTask,
   openEnvelope,
+  settleUsage,
+  submitStepOutcome,
   transitionTask,
   withIsolatedTestDb,
 } from '../../packages/kernel/src/index.js';
@@ -42,7 +44,15 @@ import {
   registerTechDebtItem,
   transitionOperationWindow,
 } from '../../packages/operations/src/index.js';
-import { microUsd, type CompanyId, type OrgId, type PrincipalId } from '../../packages/shared/src/index.js';
+import {
+  microUsd,
+  nonNegativeMicroUsd,
+  type CompanyId,
+  type EnvelopeId,
+  type OrgId,
+  type PrincipalId,
+  type SystemChangeProposalId,
+} from '../../packages/shared/src/index.js';
 
 type PgPool = Parameters<Parameters<typeof withIsolatedTestDb>[1]>[0];
 
@@ -92,6 +102,112 @@ function listManagedContainersByPrefix(prefix: string): string {
     ['ps', '-a', '--filter', 'label=opc.managed=true', '--filter', `name=${prefix}`, '--format', '{{.Names}}'],
     { encoding: 'utf8' },
   ).trim();
+}
+
+async function seedCohortMeasuredUsage(
+  bus: CommandBus,
+  params: {
+    readonly companyId: CompanyId;
+    readonly actorPrincipalId: PrincipalId;
+    readonly envelopeId: EnvelopeId;
+    readonly scopeRef: string;
+    readonly targetHash: string;
+    readonly canaryProposalId?: SystemChangeProposalId;
+    readonly totalAmountMicroUsd: bigint;
+    readonly runCount: number;
+    readonly keyPrefix: string;
+    readonly modelName: string;
+    readonly workloadUnitKey?: string;
+  },
+): Promise<readonly string[]> {
+  const svcWorker = await createPrincipal(bus, {
+    companyId: params.companyId,
+    actorPrincipalId: params.actorPrincipalId,
+    idempotencyKey: `${params.keyPrefix}-svc-worker`,
+    kind: 'service',
+    name: `Cohort Worker ${params.keyPrefix}`,
+    permissions: ['task.create', 'task.transition', 'step.claim', 'step.result.submit', 'usage.settle'],
+  });
+  const workerId = svcWorker.result.principalId;
+  const task = await createTask(bus, {
+    companyId: params.companyId,
+    actorPrincipalId: params.actorPrincipalId,
+    idempotencyKey: `${params.keyPrefix}-task`,
+    title: `Cohort ${params.keyPrefix}`,
+    businessScope: params.scopeRef,
+    envelopeId: params.envelopeId,
+    ...(params.workloadUnitKey !== undefined
+      ? { metadata: { workloadUnitKey: params.workloadUnitKey } }
+      : {}),
+    steps: Array.from({ length: params.runCount }, (_, i) => ({
+      stepKey: `s-${i}`,
+      title: `Cohort step ${i}`,
+      capabilityRef: params.scopeRef,
+      assignedPrincipalId: workerId,
+    })),
+  });
+  await transitionTask(bus, {
+    companyId: params.companyId,
+    actorPrincipalId: params.actorPrincipalId,
+    idempotencyKey: `${params.keyPrefix}-ready`,
+    taskId: task.result.taskId,
+    targetStatus: 'READY',
+    expectedVersion: 1,
+  });
+
+  const perRun = params.totalAmountMicroUsd / BigInt(params.runCount);
+  const remainder = params.totalAmountMicroUsd % BigInt(params.runCount);
+  const usageIds: string[] = [];
+  for (let i = 0; i < params.runCount; i += 1) {
+    const step = task.result.steps[i]!;
+    const amount = i === 0 ? perRun + remainder : perRun;
+    const claimed = await claimStep(bus, {
+      companyId: params.companyId,
+      actorPrincipalId: workerId,
+      idempotencyKey: `${params.keyPrefix}-claim-${i}`,
+      stepId: step.stepId,
+      executedReleaseHash: params.targetHash,
+      ...(params.canaryProposalId !== undefined
+        ? { canaryProposalId: params.canaryProposalId }
+        : {}),
+    });
+    const settled = await settleUsage(bus, {
+      companyId: params.companyId,
+      actorPrincipalId: params.actorPrincipalId,
+      idempotencyKey: `${params.keyPrefix}-settle-${i}`,
+      envelopeId: params.envelopeId,
+      providerAccount: 'openai:main',
+      billLine: `${params.keyPrefix}-bill-${i}`,
+      amountMicroUsd: nonNegativeMicroUsd(amount),
+      modelName: params.modelName,
+      taskId: task.result.taskId,
+      stepId: step.stepId,
+      runId: claimed.result.runId,
+      principalId: workerId,
+      businessScope: params.scopeRef,
+      executedReleaseHash: params.targetHash,
+      metadata: {
+        runId: claimed.result.runId,
+        ...(params.workloadUnitKey !== undefined
+          ? { workloadUnitKey: params.workloadUnitKey }
+          : {}),
+      },
+    });
+    await submitStepOutcome(bus, {
+      kind: 'submit_result',
+      companyId: params.companyId,
+      actorPrincipalId: workerId,
+      taskId: task.result.taskId,
+      stepId: step.stepId,
+      runId: claimed.result.runId,
+      leaseId: claimed.result.leaseId,
+      fencingEpoch: claimed.result.fencingEpoch,
+      idempotencyKey: `${params.keyPrefix}-submit-${i}`,
+      output: { ok: true },
+    });
+    usageIds.push(settled.result.usageEntryId);
+  }
+  return usageIds;
 }
 
 function makeDiffBuilderScript(scopeRef: string, sourceLines: readonly string[]): string {
@@ -1135,25 +1251,32 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
             );
             expect(vRes.status).toBe(201);
 
-            const baseUsageId = randomUUID();
-            const candUsageId = randomUUID();
-            await pool.query(
-              `INSERT INTO opc.usage_entry (
-                 company_id, id, envelope_id, provider_account, bill_line, amount, model_name, principal_id
-               ) VALUES
-                 ($1, $2, $3, 'openai:main', $4, 350000, 'baseline-model', $5),
-                 ($1, $6, $3, 'openai:main', $7, 40000, 'candidate-model', $5)`,
-              [
-                company.companyId,
-                baseUsageId,
-                p3CostEnv.result.envelopeId,
-                `p3-base-bill-${key}`,
-                company.founderPrincipalId,
-                candUsageId,
-                `p3-cand-bill-${key}`,
-              ],
-            );
             const workloadUnitKey = `p3-workload-${key}`;
+            const baseUsageIds = await seedCohortMeasuredUsage(bus, {
+              companyId: company.companyId,
+              actorPrincipalId: company.founderPrincipalId,
+              envelopeId: p3CostEnv.result.envelopeId,
+              scopeRef,
+              targetHash: baselineHash,
+              totalAmountMicroUsd: 350_000n,
+              runCount: 20,
+              keyPrefix: `p3-base-cohort-${key}`,
+              modelName: 'baseline-model',
+              workloadUnitKey,
+            });
+            const candUsageIds = await seedCohortMeasuredUsage(bus, {
+              companyId: company.companyId,
+              actorPrincipalId: company.founderPrincipalId,
+              envelopeId: p3CostEnv.result.envelopeId,
+              scopeRef,
+              targetHash: candidateHash,
+              canaryProposalId: proposalId as SystemChangeProposalId,
+              totalAmountMicroUsd: 40_000n,
+              runCount: 20,
+              keyPrefix: `p3-cand-cohort-${key}`,
+              modelName: 'candidate-model',
+              workloadUnitKey,
+            });
             const baseMeas = await httpJson<{ measurementId: string }>(
               `${baseUrl}/api/self-rd/cost-measurements`,
               {
@@ -1165,13 +1288,13 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
                   targetHash: baselineHash,
                   workloadUnitKey,
                   sampleSize: 20,
-                  observationWindowSeconds: 60,
+                  observationWindowSeconds: 1,
                   sourceKind: 'MEASURED_LEDGER',
                   maintenanceMicroUsd: '0',
                   humanMinutes: 0,
                   humanMinutesCostMicroUsd: '0',
-                  usageEntryIds: [baseUsageId],
-                  evidenceRefs: [`usage_entry:${baseUsageId}`],
+                  usageEntryIds: [...baseUsageIds],
+                  evidenceRefs: baseUsageIds.map((id) => `usage_entry:${id}`),
                   idempotencyKey: `p3-cost-base-${key}`,
                 },
               },
@@ -1189,13 +1312,13 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
                   proposalId,
                   workloadUnitKey,
                   sampleSize: 20,
-                  observationWindowSeconds: 60,
+                  observationWindowSeconds: 1,
                   sourceKind: 'MEASURED_LEDGER',
                   maintenanceMicroUsd: '40000',
                   humanMinutes: 0,
                   humanMinutesCostMicroUsd: '0',
-                  usageEntryIds: [candUsageId],
-                  evidenceRefs: [`usage_entry:${candUsageId}`],
+                  usageEntryIds: [...candUsageIds],
+                  evidenceRefs: candUsageIds.map((id) => `usage_entry:${id}`),
                   idempotencyKey: `p3-cost-cand-${key}`,
                 },
               },
@@ -1289,13 +1412,18 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
           expect(driftRes.json.error.code).toBe('CONFLICT_CAS');
 
           // R-05 negative net savings (authoritative rd 40k + ci 20k + maint 40k + exec 40k = 140k >= 100k baseline) -> 403
-          const lowBaseUsageId = randomUUID();
-          await pool.query(
-            `INSERT INTO opc.usage_entry (
-               company_id, id, envelope_id, provider_account, bill_line, amount, model_name, principal_id
-             ) VALUES ($1, $2, $3, 'openai:main', 'p3-low-base-bill', 100000, 'baseline-model', $4)`,
-            [company.companyId, lowBaseUsageId, p3CostEnv.result.envelopeId, company.founderPrincipalId],
-          );
+          const lowBaseUsageIds = await seedCohortMeasuredUsage(bus, {
+            companyId: company.companyId,
+            actorPrincipalId: company.founderPrincipalId,
+            envelopeId: p3CostEnv.result.envelopeId,
+            scopeRef: pA.scopeRef,
+            targetHash: baselineHash,
+            totalAmountMicroUsd: 100_000n,
+            runCount: 20,
+            keyPrefix: 'p3-lowbase-cohort',
+            modelName: 'baseline-model',
+            workloadUnitKey: pA.workloadUnitKey,
+          });
           const lowBaseMeas = await httpJson<{ measurementId: string }>(
             `${baseUrl}/api/self-rd/cost-measurements`,
             {
@@ -1307,13 +1435,13 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
                 targetHash: baselineHash,
                 workloadUnitKey: pA.workloadUnitKey,
                 sampleSize: 20,
-                observationWindowSeconds: 60,
+                observationWindowSeconds: 1,
                 sourceKind: 'MEASURED_LEDGER',
                 maintenanceMicroUsd: '0',
                 humanMinutes: 0,
                 humanMinutesCostMicroUsd: '0',
-                usageEntryIds: [lowBaseUsageId],
-                evidenceRefs: [`usage_entry:${lowBaseUsageId}`],
+                usageEntryIds: [...lowBaseUsageIds],
+                evidenceRefs: lowBaseUsageIds.map((id) => `usage_entry:${id}`),
                 idempotencyKey: 'p3-r05-low-base',
               },
             },
@@ -1811,13 +1939,19 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
             label: 'lg07-p4-cost-env',
             capMicroUsd: microUsd(1_000_000n),
           });
-          const p4CandUsageId = randomUUID();
-          await pool.query(
-            `INSERT INTO opc.usage_entry (
-               company_id, id, envelope_id, provider_account, bill_line, amount, model_name, principal_id
-             ) VALUES ($1, $2, $3, 'openai:main', 'lg07-p4-cand-bill', 25000, 'candidate-model', $4)`,
-            [company.companyId, p4CandUsageId, p4Env.result.envelopeId, company.founderPrincipalId],
-          );
+          const p4CandUsageIds = await seedCohortMeasuredUsage(bus, {
+            companyId: company.companyId,
+            actorPrincipalId: company.founderPrincipalId,
+            envelopeId: p4Env.result.envelopeId,
+            scopeRef,
+            targetHash: candidateHash,
+            canaryProposalId: proposalId as SystemChangeProposalId,
+            totalAmountMicroUsd: 25_000n,
+            runCount: 25,
+            keyPrefix: 'lg07-p4-cand-cohort',
+            modelName: 'candidate-model',
+            workloadUnitKey: 'lg07-p4-workload',
+          });
 
           const baseMeasP4 = await httpJson<{ measurementId: string }>(
             `${baseUrl}/api/self-rd/cost-measurements`,
@@ -1855,13 +1989,13 @@ describe('Phase 7 End-to-End Acceptance Suite (OPC OS M7 v1.3 LG-07: LIFE-07-01.
                 proposalId,
                 workloadUnitKey: 'lg07-p4-workload',
                 sampleSize: 25,
-                observationWindowSeconds: 60,
+                observationWindowSeconds: 1,
                 sourceKind: 'MEASURED_LEDGER',
                 maintenanceMicroUsd: '20000',
                 humanMinutes: 0,
                 humanMinutesCostMicroUsd: '0',
-                usageEntryIds: [p4CandUsageId],
-                evidenceRefs: [`usage_entry:${p4CandUsageId}`],
+                usageEntryIds: [...p4CandUsageIds],
+                evidenceRefs: p4CandUsageIds.map((id) => `usage_entry:${id}`),
                 idempotencyKey: 'lg07-p4-cost-cand',
               },
             },

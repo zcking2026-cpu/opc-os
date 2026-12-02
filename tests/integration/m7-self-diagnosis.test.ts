@@ -811,7 +811,7 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
       const overflowScope = 'packages/runtime/src/cache/overflow-target.ts';
 
       // Register trusted scope baselines (human/service only)
-      await registerSystemScopeBaseline(bus, {
+      const regCandBase = await registerSystemScopeBaseline(bus, {
         companyId: companyA.companyId,
         actorPrincipalId: companyA.founderPrincipalId,
         idempotencyKey: 'prop-reg-base-cand',
@@ -819,14 +819,58 @@ describe('M7 Task 3: Live Self-Diagnosis Scanner & Evidence-Backed SystemChangeP
         baselineHash,
         activeReleaseRef: 'v1.4.0',
       });
-      await registerSystemScopeBaseline(bus, {
+      expect(regCandBase.result.activeArtifactRef).toBeNull();
+      expect(regCandBase.result.activeArtifactSha256).toBeNull();
+      expect(regCandBase.result.scopeHalted).toBe(false);
+      expect(regCandBase.result.version).toBe(1);
+
+      const overflowArtifactSha = sha256Hex('release-v1.4.0-overflow-artifact');
+      const overflowArtifactRef = `blobs/${overflowArtifactSha.slice(0, 2)}/${overflowArtifactSha}`;
+      const regOverflowBase = await registerSystemScopeBaseline(bus, {
         companyId: companyA.companyId,
         actorPrincipalId: companyA.founderPrincipalId,
         idempotencyKey: 'prop-reg-base-overflow',
         scopeRef: overflowScope,
         baselineHash,
         activeReleaseRef: 'v1.4.0',
+        artifactRef: overflowArtifactRef,
+        artifactSha256: overflowArtifactSha,
       });
+      expect(regOverflowBase.result.activeArtifactRef).toBe(overflowArtifactRef);
+      expect(regOverflowBase.result.activeArtifactSha256).toBe(overflowArtifactSha);
+
+      const baselineHistoryRes = await pool.query<{
+        readonly scope_ref: string;
+        readonly baseline_hash: string;
+        readonly release_ref: string;
+        readonly artifact_ref: string | null;
+        readonly artifact_sha256: string | null;
+        readonly sequence_no: string;
+      }>(
+        `SELECT scope_ref, baseline_hash, release_ref, artifact_ref, artifact_sha256, sequence_no::text AS sequence_no
+         FROM opc.system_scope_baseline_history
+         WHERE company_id = $1
+         ORDER BY scope_ref ASC, sequence_no ASC`,
+        [companyA.companyId],
+      );
+      expect(baselineHistoryRes.rows).toEqual([
+        {
+          scope_ref: overflowScope,
+          baseline_hash: baselineHash,
+          release_ref: 'v1.4.0',
+          artifact_ref: overflowArtifactRef,
+          artifact_sha256: overflowArtifactSha,
+          sequence_no: '1',
+        },
+        {
+          scope_ref: candidateScope,
+          baseline_hash: baselineHash,
+          release_ref: 'v1.4.0',
+          artifact_ref: null,
+          artifact_sha256: null,
+          sequence_no: '1',
+        },
+      ]);
 
       // Seed real PG16 telemetry for Company A (SLO burn) and Company B (Tech Debt)
       const winA = await registerOperationWindow(bus, {

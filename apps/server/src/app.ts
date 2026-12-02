@@ -20,7 +20,7 @@ import type {
   ContinuityDrillRuntimeDeps,
   DisasterRecoveryRuntimeDeps,
 } from '@opc/operations';
-import { OpcError, type OpcErrorCode } from '@opc/shared';
+import { OpcError, type OpcErrorCode, type PrincipalId } from '@opc/shared';
 import Fastify, { type FastifyInstance } from 'fastify';
 import type { Pool } from 'pg';
 import {
@@ -65,6 +65,9 @@ export interface CreateOpcServerDeps {
   readonly experimentOutputEvaluator?: ExperimentOutputEvaluatorPort;
   readonly computeTerminationVerifier?: ComputeWorkerTerminationVerifierPort;
   readonly speculativeBranchEvaluator?: SpeculativeExecutionRuntimeDeps['branchOutputEvaluator'];
+  readonly speculativeCostMeter?: SpeculativeExecutionRuntimeDeps['measureBranchCost'];
+  readonly speculativeSettlerPrincipalId?: PrincipalId;
+  readonly speculativeTrustedVerifierPrincipalId?: PrincipalId;
   readonly continuityDeps?: ContinuityDrillRuntimeDeps;
   readonly drDeps?: DisasterRecoveryRuntimeDeps;
   readonly stagingPatchRunner?: StagingPatchSandboxPort;
@@ -178,6 +181,15 @@ export function createOpcServer(deps: CreateOpcServerDeps): FastifyInstance {
       : {}),
     ...(deps.speculativeBranchEvaluator !== undefined
       ? { speculativeBranchEvaluator: deps.speculativeBranchEvaluator }
+      : {}),
+    ...(deps.speculativeCostMeter !== undefined
+      ? { speculativeCostMeter: deps.speculativeCostMeter }
+      : {}),
+    ...(deps.speculativeSettlerPrincipalId !== undefined
+      ? { speculativeSettlerPrincipalId: deps.speculativeSettlerPrincipalId }
+      : {}),
+    ...(deps.speculativeTrustedVerifierPrincipalId !== undefined
+      ? { speculativeTrustedVerifierPrincipalId: deps.speculativeTrustedVerifierPrincipalId }
       : {}),
     ...(deps.continuityDeps !== undefined ? { continuityDeps: deps.continuityDeps } : {}),
     ...(deps.drDeps !== undefined ? { drDeps: deps.drDeps } : {}),

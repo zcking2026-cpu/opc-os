@@ -17,6 +17,7 @@ import {
   nonNegativeMicroUsd,
   orgId,
   principalId,
+  runId,
   stepId,
   taskId,
   type CompanyId,
@@ -24,6 +25,7 @@ import {
   type MicroUsd,
   type OrgId,
   type PrincipalId,
+  type RunId,
   type StepId,
   type TaskId,
 } from '@opc/shared';
@@ -44,6 +46,19 @@ import {
 } from '../repositories/guard.js';
 
 export type ReservationStatus = 'HELD' | 'AT_RISK' | 'SETTLED' | 'RELEASED';
+
+const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
+
+function assertSha256Hex(rawHash: string, field: string): string {
+  if (typeof rawHash !== 'string' || !SHA256_HEX_PATTERN.test(rawHash)) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      `${field} must be a 64-character lowercase SHA-256 hex digest`,
+      { field, value: rawHash },
+    );
+  }
+  return rawHash;
+}
 
 export interface EnvelopeView {
   readonly envelopeId: EnvelopeId;
@@ -208,8 +223,10 @@ export interface SettleUsageInput {
   readonly modelName?: string | null;
   readonly taskId?: TaskId | null;
   readonly stepId?: StepId | null;
+  readonly runId?: RunId | null | undefined;
   readonly principalId?: PrincipalId | null;
   readonly businessScope?: string | null;
+  readonly executedReleaseHash?: string | null | undefined;
   readonly metadata?: Record<string, unknown>;
 }
 
@@ -227,6 +244,7 @@ export interface SettleUsageResult {
   readonly outputTokens: string | null;
   readonly modelName: string | null;
   readonly businessScope: string | null;
+  readonly executedReleaseHash: string | null;
   readonly envelope: EnvelopeView;
   readonly accountFrozen: boolean;
 }
@@ -400,7 +418,8 @@ async function collectNestedCompanyIdsForRefs(
       | 'opc.principal'
       | 'opc.organization'
       | 'opc.task'
-      | 'opc.step';
+      | 'opc.step'
+      | 'opc.run';
     readonly id: string | null | undefined;
   }[],
 ): Promise<readonly CompanyId[]> {
@@ -425,7 +444,7 @@ async function ensureReferencedEntitiesExistInCompany(
   client: PoolClient,
   targetCompanyId: CompanyId,
   refs: readonly {
-    readonly table: 'opc.principal' | 'opc.organization' | 'opc.task' | 'opc.step';
+    readonly table: 'opc.principal' | 'opc.organization' | 'opc.task' | 'opc.step' | 'opc.run';
     readonly id: string | null;
     readonly label: string;
   }[],
@@ -1515,10 +1534,10 @@ export async function settleUsage(
   bus: CommandBus,
   input: SettleUsageInput,
 ): Promise<CommandExecutionResult<SettleUsageResult>> {
-  const usageEntryId =
+  const requestedUsageEntryId =
     input.usageEntryId !== undefined
       ? assertUuidString(input.usageEntryId, 'usageEntryId')
-      : randomUUID();
+      : null;
   const targetEnvelopeId = envelopeId(input.envelopeId);
   const targetReservationId =
     input.reservationId !== undefined && input.reservationId !== null
@@ -1569,6 +1588,8 @@ export async function settleUsage(
     input.taskId !== undefined && input.taskId !== null ? taskId(input.taskId) : null;
   const targetStepId =
     input.stepId !== undefined && input.stepId !== null ? stepId(input.stepId) : null;
+  const targetRunId =
+    input.runId !== undefined && input.runId !== null ? runId(input.runId) : null;
   const targetPrincipalId =
     input.principalId !== undefined && input.principalId !== null
       ? principalId(input.principalId)
@@ -1577,16 +1598,20 @@ export async function settleUsage(
     input.businessScope !== undefined && input.businessScope !== null
       ? assertNonEmptyText(input.businessScope, 'businessScope')
       : null;
+  const normalizedExecutedReleaseHash =
+    input.executedReleaseHash !== undefined && input.executedReleaseHash !== null
+      ? assertSha256Hex(input.executedReleaseHash, 'executedReleaseHash')
+      : null;
   const metadataObj = input.metadata ?? {};
   const metadataJson = serializeJsonObject(metadataObj, 'metadata');
 
-  return await bus.execute<SettleUsageResult>({
+  const execResult = await bus.execute<SettleUsageResult>({
     command: 'SettleUsage',
     companyId: input.companyId,
     actorPrincipalId: input.actorPrincipalId,
     idempotencyKey: input.idempotencyKey,
     payload: {
-      usageEntryId,
+      usageEntryId: requestedUsageEntryId,
       envelopeId: targetEnvelopeId,
       reservationId: targetReservationId,
       providerAccount,
@@ -1600,8 +1625,12 @@ export async function settleUsage(
       modelName,
       taskId: targetTaskId,
       stepId: targetStepId,
+      ...(targetRunId !== null ? { runId: targetRunId } : {}),
       principalId: targetPrincipalId,
       businessScope: requestedBusinessScope,
+      ...(normalizedExecutedReleaseHash !== null
+        ? { executedReleaseHash: normalizedExecutedReleaseHash }
+        : {}),
       metadata: metadataObj,
     },
     resolveAuthContext: async (tx) => {
@@ -1611,6 +1640,7 @@ export async function settleUsage(
         { table: 'opc.usage_entry', id: correctionOf },
         { table: 'opc.task', id: targetTaskId },
         { table: 'opc.step', id: targetStepId },
+        { table: 'opc.run', id: targetRunId },
         { table: 'opc.principal', id: targetPrincipalId },
       ]);
       return {
@@ -1621,9 +1651,12 @@ export async function settleUsage(
       };
     },
     handler: async (tx) => {
+      const usageEntryId = requestedUsageEntryId ?? randomUUID();
+
       await ensureReferencedEntitiesExistInCompany(tx.client, tx.companyId, [
         { table: 'opc.task', id: targetTaskId, label: 'Task' },
         { table: 'opc.step', id: targetStepId, label: 'Step' },
+        { table: 'opc.run', id: targetRunId, label: 'Run' },
         { table: 'opc.principal', id: targetPrincipalId, label: 'Principal' },
       ]);
 
@@ -1666,6 +1699,198 @@ export async function settleUsage(
             : null;
         effectiveBusinessScope =
           requestedBusinessScope ?? taskScopeRow.business_scope ?? normalizedOrgName ?? null;
+      }
+
+      // Resolve linked opc.run executed_release_hash and detect caller conflicts (B4 F-008).
+      let runExecutedReleaseHash: string | null = null;
+      if (targetRunId !== null) {
+        const runRes = await tx.client.query<{
+          readonly id: string;
+          readonly task_id: string;
+          readonly step_id: string | null;
+          readonly executed_release_hash: string | null;
+        }>(
+          `SELECT id, task_id, step_id, executed_release_hash
+           FROM opc.run
+           WHERE company_id = $1 AND id = $2`,
+          [tx.companyId, targetRunId],
+        );
+        const runRow = runRes.rows[0];
+        if (runRow === undefined) {
+          throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Run not found or access denied');
+        }
+        if (targetTaskId !== null && runRow.task_id !== targetTaskId) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            'SettleUsage runId does not belong to specified taskId',
+            {
+              runId: targetRunId,
+              taskId: targetTaskId,
+              runTaskId: runRow.task_id,
+            },
+          );
+        }
+        if (targetStepId !== null && runRow.step_id !== targetStepId) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            'SettleUsage runId does not belong to specified stepId',
+            {
+              runId: targetRunId,
+              stepId: targetStepId,
+              runStepId: runRow.step_id,
+            },
+          );
+        }
+        runExecutedReleaseHash = runRow.executed_release_hash;
+      } else if (targetStepId !== null) {
+        const latestRunRes = await tx.client.query<{
+          readonly id: string;
+          readonly executed_release_hash: string | null;
+        }>(
+          `SELECT id, executed_release_hash
+           FROM opc.run
+           WHERE company_id = $1 AND step_id = $2
+           ORDER BY attempt_no DESC, updated_at DESC, id DESC
+           LIMIT 1`,
+          [tx.companyId, targetStepId],
+        );
+        runExecutedReleaseHash = latestRunRes.rows[0]?.executed_release_hash ?? null;
+      }
+
+      if (
+        normalizedExecutedReleaseHash !== null &&
+        runExecutedReleaseHash !== null &&
+        normalizedExecutedReleaseHash !== runExecutedReleaseHash
+      ) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          'SettleUsage executedReleaseHash conflicts with linked run executed_release_hash',
+          {
+            runId: targetRunId,
+            stepId: targetStepId,
+            executedReleaseHash: normalizedExecutedReleaseHash,
+            runExecutedReleaseHash,
+          },
+        );
+      }
+
+      const resolvedExecutedReleaseHash: string | null =
+        normalizedExecutedReleaseHash ?? runExecutedReleaseHash ?? null;
+
+      // Authoritative execution-time providerVersionTag stamping (B3 F-004).
+      let matchedProviderAcct: {
+        readonly id: string;
+        readonly provider_version_tag: string;
+      } | null = null;
+
+      const directProviderRes = await tx.client.query<{
+        readonly id: string;
+        readonly provider_version_tag: string;
+      }>(
+        `SELECT id, provider_version_tag
+         FROM opc.provider_account
+         WHERE company_id = $1
+           AND (id::text = lower($2) OR account_fingerprint = $2)
+         ORDER BY CASE WHEN id::text = lower($2) THEN 0 ELSE 1 END
+         LIMIT 1`,
+        [tx.companyId, providerAccount],
+      );
+      matchedProviderAcct = directProviderRes.rows[0] ?? null;
+
+      const hasCallerProviderAccountId =
+        Object.hasOwn(metadataObj, 'providerAccountId') &&
+        metadataObj['providerAccountId'] !== undefined &&
+        metadataObj['providerAccountId'] !== null;
+      const callerProviderAccountIdRaw = hasCallerProviderAccountId
+        ? metadataObj['providerAccountId']
+        : undefined;
+
+      if (matchedProviderAcct === null) {
+        const byNameRes = await tx.client.query<{
+          readonly id: string;
+          readonly provider_version_tag: string;
+        }>(
+          `SELECT id, provider_version_tag
+           FROM opc.provider_account
+           WHERE company_id = $1 AND provider_name = $2
+           LIMIT 2`,
+          [tx.companyId, providerAccount],
+        );
+        if (byNameRes.rows.length === 1) {
+          matchedProviderAcct = byNameRes.rows[0]!;
+        }
+      }
+
+      if (
+        matchedProviderAcct === null &&
+        typeof callerProviderAccountIdRaw === 'string' &&
+        callerProviderAccountIdRaw.trim().length > 0
+      ) {
+        const metaProviderRes = await tx.client.query<{
+          readonly id: string;
+          readonly provider_version_tag: string;
+        }>(
+          `SELECT id, provider_version_tag
+           FROM opc.provider_account
+           WHERE company_id = $1 AND id::text = lower($2)
+           LIMIT 1`,
+          [tx.companyId, callerProviderAccountIdRaw.trim()],
+        );
+        matchedProviderAcct = metaProviderRes.rows[0] ?? null;
+      }
+
+      let effectiveMetadataJson = metadataJson;
+      if (matchedProviderAcct !== null) {
+        if (hasCallerProviderAccountId) {
+          if (
+            typeof callerProviderAccountIdRaw !== 'string' ||
+            callerProviderAccountIdRaw.trim().toLowerCase() !==
+              matchedProviderAcct.id.toLowerCase()
+          ) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              'SettleUsage metadata.providerAccountId conflicts with resolved provider_account',
+              {
+                providerAccount,
+                callerProviderAccountId: callerProviderAccountIdRaw,
+                resolvedProviderAccountId: matchedProviderAcct.id,
+              },
+            );
+          }
+        }
+        const authoritativeProviderVersionTag = assertNonEmptyText(
+          matchedProviderAcct.provider_version_tag,
+          'provider_account.provider_version_tag',
+        );
+        if (
+          Object.hasOwn(metadataObj, 'providerVersionTag') &&
+          metadataObj['providerVersionTag'] !== undefined &&
+          metadataObj['providerVersionTag'] !== null
+        ) {
+          const callerVersionTag = metadataObj['providerVersionTag'];
+          if (
+            typeof callerVersionTag !== 'string' ||
+            callerVersionTag.trim() !== authoritativeProviderVersionTag
+          ) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              'SettleUsage metadata.providerVersionTag conflicts with authoritative provider_account.provider_version_tag',
+              {
+                providerAccountId: matchedProviderAcct.id,
+                callerProviderVersionTag: callerVersionTag,
+                authoritativeProviderVersionTag,
+              },
+            );
+          }
+        }
+        effectiveMetadataJson = serializeJsonObject(
+          {
+            ...metadataObj,
+            providerAccountId: matchedProviderAcct.id,
+            providerVersionTag: authoritativeProviderVersionTag,
+          },
+          'metadata',
+        );
       }
 
       const envLookup = await tx.client.query<{ readonly account_id: string }>(
@@ -1985,8 +2210,8 @@ export async function settleUsage(
         `INSERT INTO opc.usage_entry (
            company_id, id, envelope_id, reservation_id, provider_account, bill_line,
            amount, correction_of, input_tokens, output_tokens, model_name,
-           task_id, step_id, principal_id, business_scope, metadata_json
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::jsonb)`,
+           task_id, step_id, principal_id, business_scope, executed_release_hash, metadata_json
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17::jsonb)`,
         [
           tx.companyId,
           usageEntryId,
@@ -2003,7 +2228,8 @@ export async function settleUsage(
           targetStepId,
           targetPrincipalId,
           effectiveBusinessScope,
-          metadataJson,
+          resolvedExecutedReleaseHash,
+          effectiveMetadataJson,
         ],
       );
 
@@ -2044,6 +2270,13 @@ export async function settleUsage(
             amountMicroUsd: rawAmount.toString(),
             correctionOf,
             businessScope: effectiveBusinessScope,
+            executedReleaseHash: resolvedExecutedReleaseHash,
+            ...(matchedProviderAcct !== null
+              ? {
+                  providerAccountId: matchedProviderAcct.id,
+                  providerVersionTag: matchedProviderAcct.provider_version_tag,
+                }
+              : {}),
             envelopeActualMicroUsd: envView.actualMicroUsd,
             envelopeFreeMicroUsd: envView.freeMicroUsd,
             envelopeNetOverspendMicroUsd: envView.netOverspendMicroUsd,
@@ -2081,6 +2314,7 @@ export async function settleUsage(
         outputTokens: outputTokens !== null ? outputTokens.toString() : null,
         modelName,
         businessScope: effectiveBusinessScope,
+        executedReleaseHash: resolvedExecutedReleaseHash,
         envelope: envView,
         accountFrozen,
       };
@@ -2097,6 +2331,14 @@ export async function settleUsage(
       };
     },
   });
+
+  return {
+    ...execResult,
+    result: {
+      ...execResult.result,
+      executedReleaseHash: execResult.result.executedReleaseHash ?? null,
+    },
+  };
 }
 
 async function resolveSingleResourceCompanyAuth(

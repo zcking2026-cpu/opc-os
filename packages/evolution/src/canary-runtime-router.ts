@@ -30,10 +30,13 @@ export interface CanaryRuntimeTargetResolution {
   readonly rolloutStatus: CanaryRolloutStatus | null;
   readonly proposalId: SystemChangeProposalId | null;
   readonly targetHash: string | null;
+  readonly artifactRef: string | null;
+  readonly artifactSha256: string | null;
   readonly workerEpoch: number | null;
   readonly trafficBps: number;
   readonly bucketBps: number;
   readonly migrationHalted: boolean;
+  readonly scopeHalted: boolean;
 }
 
 interface RawCanaryRouteSnapshotRow {
@@ -44,8 +47,14 @@ interface RawCanaryRouteSnapshotRow {
   readonly fenced_worker_epoch: string | number | bigint | null;
   readonly proposal_baseline_hash: string | null;
   readonly proposal_candidate_hash: string | null;
+  readonly candidate_artifact_ref: string | null;
+  readonly candidate_artifact_sha256: string | null;
   readonly current_baseline_hash: string | null;
   readonly previous_baseline_hash: string | null;
+  readonly active_artifact_ref: string | null;
+  readonly active_artifact_sha256: string | null;
+  readonly scope_halted: boolean | null;
+  readonly active_proposal_quarantined: boolean | null;
 }
 
 function sha256Hex(value: string): string {
@@ -74,7 +83,7 @@ function parseCanaryRolloutStatus(raw: string): CanaryRolloutStatus {
 /**
  * Resolves live production execution target (`CANDIDATE` vs `BASELINE`) for a tenant
  * self-R&D `scopeRef` and deterministic `routingKey`, honoring all 6 canary rollout
- * statuses including `HALTED_MIGRATION` fail-closed baseline pinning (`B4 F-007`).
+ * statuses, `scope_halted` fail-closed state (`B4 F-010`), and attested artifact identity (`B4 F-007`).
  */
 export async function resolveCanaryRuntimeTarget(
   pool: Pool | PoolClient,
@@ -100,11 +109,23 @@ export async function resolveCanaryRuntimeTarget(
          crs.current_traffic_bps,
          crs.fenced_worker_epoch,
          scp.baseline_hash AS proposal_baseline_hash,
-         scp.candidate_hash AS proposal_candidate_hash
+         scp.candidate_hash AS proposal_candidate_hash,
+         ba.candidate_artifact_ref,
+         ba.candidate_artifact_sha256
        FROM opc.canary_rollout_state crs
        JOIN opc.system_change_proposal scp
          ON scp.company_id = crs.company_id
         AND scp.id = crs.proposal_id
+       LEFT JOIN LATERAL (
+         SELECT ba_cand.candidate_artifact_ref, ba_cand.candidate_artifact_sha256
+         FROM opc.build_attestation ba_cand
+         WHERE ba_cand.company_id = crs.company_id
+           AND ba_cand.proposal_id = crs.proposal_id
+           AND ba_cand.candidate_hash = scp.candidate_hash
+           AND ba_cand.verdict = 'PASS'
+         ORDER BY ba_cand.recorded_at DESC, ba_cand.id DESC
+         LIMIT 1
+       ) ba ON true
        WHERE crs.company_id = $1
          AND scp.scope_ref = $2
        ORDER BY crs.created_at DESC, crs.id DESC
@@ -112,11 +133,30 @@ export async function resolveCanaryRuntimeTarget(
      ),
      scope_baseline AS (
        SELECT
-         current_baseline_hash,
-         previous_baseline_hash
-       FROM opc.system_scope_baseline
-       WHERE company_id = $1
-         AND scope_ref = $2
+         sb.current_baseline_hash,
+         sb.previous_baseline_hash,
+         sb.active_artifact_ref,
+         sb.active_artifact_sha256,
+         sb.scope_halted,
+         (
+           sb.active_proposal_id IS NOT NULL
+           AND (
+             p_active.status = 'QUARANTINED'
+             OR EXISTS (
+               SELECT 1
+               FROM opc.canary_rollout_state crs_active
+               WHERE crs_active.company_id = sb.company_id
+                 AND crs_active.proposal_id = sb.active_proposal_id
+                 AND crs_active.status = 'QUARANTINED'
+             )
+           )
+         ) AS active_proposal_quarantined
+       FROM opc.system_scope_baseline sb
+       LEFT JOIN opc.system_change_proposal p_active
+         ON p_active.company_id = sb.company_id
+        AND p_active.id = sb.active_proposal_id
+       WHERE sb.company_id = $1
+         AND sb.scope_ref = $2
      )
      SELECT
        lr.rollout_id,
@@ -126,8 +166,14 @@ export async function resolveCanaryRuntimeTarget(
        lr.fenced_worker_epoch,
        lr.proposal_baseline_hash,
        lr.proposal_candidate_hash,
+       lr.candidate_artifact_ref,
+       lr.candidate_artifact_sha256,
        sb.current_baseline_hash,
-       sb.previous_baseline_hash
+       sb.previous_baseline_hash,
+       sb.active_artifact_ref,
+       sb.active_artifact_sha256,
+       sb.scope_halted,
+       sb.active_proposal_quarantined
      FROM scope_baseline sb
      FULL OUTER JOIN latest_rollout lr ON true
      LIMIT 1`,
@@ -137,6 +183,42 @@ export async function resolveCanaryRuntimeTarget(
   const row = res.rows[0];
   const currentBaselineHash = row?.current_baseline_hash ?? null;
   const previousBaselineHash = row?.previous_baseline_hash ?? null;
+  const activeArtifactRef = row?.active_artifact_ref ?? null;
+  const activeArtifactSha256 = row?.active_artifact_sha256 ?? null;
+  const scopeHalted =
+    row?.scope_halted === true || row?.active_proposal_quarantined === true;
+
+  if (scopeHalted) {
+    const rolloutIdVal =
+      row?.rollout_id !== null && row?.rollout_id !== undefined
+        ? canaryRolloutId(row.rollout_id)
+        : null;
+    const proposalIdVal =
+      row?.proposal_id !== null && row?.proposal_id !== undefined
+        ? systemChangeProposalId(row.proposal_id)
+        : null;
+    const rolloutStatus =
+      row?.rollout_status !== null && row?.rollout_status !== undefined
+        ? parseCanaryRolloutStatus(row.rollout_status)
+        : null;
+    return {
+      companyId: validCompanyId,
+      scopeRef: normalizedScopeRef,
+      routingKey: normalizedRoutingKey,
+      selectedTarget: 'BASELINE',
+      rolloutId: rolloutIdVal,
+      rolloutStatus,
+      proposalId: proposalIdVal,
+      targetHash: null,
+      artifactRef: null,
+      artifactSha256: null,
+      workerEpoch: null,
+      trafficBps: 0,
+      bucketBps,
+      migrationHalted: true,
+      scopeHalted: true,
+    };
+  }
 
   if (row === undefined || row.rollout_id === null || row.rollout_status === null) {
     return {
@@ -148,10 +230,13 @@ export async function resolveCanaryRuntimeTarget(
       rolloutStatus: null,
       proposalId: null,
       targetHash: currentBaselineHash,
+      artifactRef: activeArtifactRef,
+      artifactSha256: activeArtifactSha256,
       workerEpoch: null,
       trafficBps: 0,
       bucketBps,
       migrationHalted: false,
+      scopeHalted: false,
     };
   }
 
@@ -177,10 +262,13 @@ export async function resolveCanaryRuntimeTarget(
       rolloutStatus,
       proposalId: proposalIdVal,
       targetHash: row.proposal_candidate_hash ?? currentBaselineHash,
+      artifactRef: row.candidate_artifact_ref ?? null,
+      artifactSha256: row.candidate_artifact_sha256 ?? null,
       workerEpoch,
       trafficBps: currentTrafficBps,
       bucketBps,
       migrationHalted: false,
+      scopeHalted: false,
     };
   }
 
@@ -200,10 +288,17 @@ export async function resolveCanaryRuntimeTarget(
       rolloutStatus,
       proposalId: proposalIdVal,
       targetHash,
+      artifactRef:
+        selectedTarget === 'CANDIDATE' ? (row.candidate_artifact_ref ?? null) : activeArtifactRef,
+      artifactSha256:
+        selectedTarget === 'CANDIDATE'
+          ? (row.candidate_artifact_sha256 ?? null)
+          : activeArtifactSha256,
       workerEpoch: selectedTarget === 'CANDIDATE' ? workerEpoch : null,
       trafficBps: currentTrafficBps,
       bucketBps,
       migrationHalted: false,
+      scopeHalted: false,
     };
   }
 
@@ -217,10 +312,13 @@ export async function resolveCanaryRuntimeTarget(
       rolloutStatus,
       proposalId: proposalIdVal,
       targetHash: previousBaselineHash ?? row.proposal_baseline_hash ?? currentBaselineHash,
+      artifactRef: activeArtifactRef,
+      artifactSha256: activeArtifactSha256,
       workerEpoch: null,
       trafficBps: 0,
       bucketBps,
       migrationHalted: true,
+      scopeHalted: false,
     };
   }
 
@@ -234,10 +332,13 @@ export async function resolveCanaryRuntimeTarget(
     rolloutStatus,
     proposalId: proposalIdVal,
     targetHash: currentBaselineHash ?? row.proposal_baseline_hash ?? previousBaselineHash ?? null,
+    artifactRef: activeArtifactRef,
+    artifactSha256: activeArtifactSha256,
     workerEpoch: null,
     trafficBps: 0,
     bucketBps,
     migrationHalted: false,
+    scopeHalted: false,
   };
 }
 
@@ -271,11 +372,22 @@ export async function assertCanaryWorkerEpochActiveInTx(
   const res = await client.query<{
     readonly status: string;
     readonly fenced_worker_epoch: string | number | bigint;
+    readonly proposal_status: string | null;
+    readonly scope_halted: boolean | null;
   }>(
-    `SELECT status, fenced_worker_epoch
-     FROM opc.canary_rollout_state
-     WHERE company_id = $1 AND id = $2
-     FOR SHARE`,
+    `SELECT crs.status,
+            crs.fenced_worker_epoch,
+            scp.status AS proposal_status,
+            sb.scope_halted
+     FROM opc.canary_rollout_state crs
+     LEFT JOIN opc.system_change_proposal scp
+       ON scp.company_id = crs.company_id
+      AND scp.id = crs.proposal_id
+     LEFT JOIN opc.system_scope_baseline sb
+       ON sb.company_id = crs.company_id
+      AND sb.scope_ref = scp.scope_ref
+     WHERE crs.company_id = $1 AND crs.id = $2
+     FOR SHARE OF crs`,
     [validCompanyId, validRolloutId],
   );
   const row = res.rows[0];
@@ -284,6 +396,24 @@ export async function assertCanaryWorkerEpochActiveInTx(
       'FENCING_EPOCH_STALE',
       `Canary rollout '${validRolloutId}' not found for company '${validCompanyId}'`,
       { rolloutId: validRolloutId, workerEpoch },
+    );
+  }
+
+  if (
+    row.scope_halted === true ||
+    row.proposal_status === 'QUARANTINED' ||
+    row.proposal_status === 'ROLLED_BACK' ||
+    row.proposal_status === 'REJECTED'
+  ) {
+    throw new OpcError(
+      'FENCING_EPOCH_STALE',
+      `Canary rollout '${validRolloutId}' scope or proposal is fenced (scopeHalted=${String(row.scope_halted)}, proposalStatus=${String(row.proposal_status)})`,
+      {
+        rolloutId: validRolloutId,
+        scopeHalted: row.scope_halted === true,
+        proposalStatus: row.proposal_status,
+        workerEpoch,
+      },
     );
   }
 

@@ -336,7 +336,17 @@ export interface ExecuteExperimentAssignmentInput {
   readonly experimentId: ExperimentId;
   readonly assignmentId: string;
   readonly timeoutMs?: number;
+  readonly providerAccountId?: string | null | undefined;
+  readonly providerVersionTag?: string | null | undefined;
+  readonly profileKey?: string | null | undefined;
+  readonly domain?: string | null | undefined;
+  readonly targetReleaseHash?: string | null | undefined;
+  readonly proposalId?: string | null | undefined;
+  readonly scopeRef?: string | null | undefined;
+  readonly workloadUnitKey?: string | null | undefined;
 }
+
+export type ExecuteExperimentArmInput = ExecuteExperimentAssignmentInput;
 
 export interface ExperimentArmExecutionView {
   readonly executionId: string;
@@ -359,7 +369,17 @@ export interface ExperimentArmExecutionView {
   readonly executedByPrincipalId: PrincipalId;
   readonly executionDigest: string;
   readonly recordedAtIso: string;
+  readonly providerAccountId: string | null;
+  readonly providerVersionTag: string | null;
+  readonly profileKey: string | null;
+  readonly domain: string | null;
+  readonly targetReleaseHash: string | null;
+  readonly proposalId: string | null;
+  readonly scopeRef: string | null;
+  readonly workloadUnitKey: string | null;
 }
+
+export type ExperimentArmExecutionRecord = ExperimentArmExecutionView;
 
 export interface ExperimentOutcomeView {
   readonly outcomeId: string;
@@ -590,6 +610,14 @@ interface RawExperimentArmExecutionRow {
   readonly executed_by_principal_id: string;
   readonly execution_digest: string;
   readonly recorded_at: Date | string;
+  readonly provider_account_id: string | null;
+  readonly provider_version_tag: string | null;
+  readonly profile_key: string | null;
+  readonly domain: string | null;
+  readonly target_release_hash: string | null;
+  readonly proposal_id: string | null;
+  readonly scope_ref: string | null;
+  readonly workload_unit_key: string | null;
 }
 
 interface RawExperimentOutcomeRow {
@@ -631,7 +659,9 @@ const EXPERIMENT_ARM_EXECUTION_COLUMNS = `
   pinned_capability_version_id, output_sha256, evaluated_verdict, direct_inference_micro_usd,
   embedding_micro_usd, tool_sandbox_micro_usd, retry_failure_micro_usd,
   verification_micro_usd, duration_ms, executed_by_principal_id,
-  execution_digest, recorded_at
+  execution_digest, recorded_at,
+  provider_account_id, provider_version_tag, profile_key, domain,
+  target_release_hash, proposal_id, scope_ref, workload_unit_key
 `;
 
 const EXPERIMENT_OUTCOME_COLUMNS = `
@@ -920,7 +950,9 @@ type TenantRefTable =
   | 'opc.experiment'
   | 'opc.experiment_variant'
   | 'opc.experiment_assignment'
-  | 'opc.experiment_arm_execution';
+  | 'opc.experiment_arm_execution'
+  | 'opc.provider_account'
+  | 'opc.system_change_proposal';
 
 async function collectNestedCompanyContext(
   client: PoolClient,
@@ -1140,6 +1172,14 @@ function mapExperimentArmExecutionRow(
     executedByPrincipalId: principalId(row.executed_by_principal_id),
     executionDigest: row.execution_digest,
     recordedAtIso: parseTimestampColumn(row.recorded_at, 'experiment_arm_execution.recorded_at').iso,
+    providerAccountId: row.provider_account_id ?? null,
+    providerVersionTag: row.provider_version_tag ?? null,
+    profileKey: row.profile_key ?? null,
+    domain: row.domain ?? null,
+    targetReleaseHash: row.target_release_hash ?? null,
+    proposalId: row.proposal_id ?? null,
+    scopeRef: row.scope_ref ?? null,
+    workloadUnitKey: row.workload_unit_key ?? null,
   };
 }
 
@@ -2193,6 +2233,29 @@ export async function executeExperimentAssignment(
       'Caller-supplied samplePayload is forbidden; experiment inputs must bind to the frozen assignment sample',
     );
   }
+  const targetProviderAccountId =
+    input.providerAccountId !== undefined && input.providerAccountId !== null
+      ? assertUuidString(input.providerAccountId, 'providerAccountId')
+      : null;
+  const suppliedProviderVersionTag = normalizeOptionalNonEmptyText(
+    input.providerVersionTag,
+    'providerVersionTag',
+  );
+  const profileKey = normalizeOptionalNonEmptyText(input.profileKey, 'profileKey');
+  const domain = normalizeOptionalNonEmptyText(input.domain, 'domain');
+  const targetReleaseHash =
+    input.targetReleaseHash !== undefined && input.targetReleaseHash !== null
+      ? assertSha256Hex(input.targetReleaseHash, 'targetReleaseHash')
+      : null;
+  const targetProposalId =
+    input.proposalId !== undefined && input.proposalId !== null
+      ? assertUuidString(input.proposalId, 'proposalId')
+      : null;
+  const scopeRef = normalizeOptionalNonEmptyText(input.scopeRef, 'scopeRef');
+  const workloadUnitKey = normalizeOptionalNonEmptyText(
+    input.workloadUnitKey,
+    'workloadUnitKey',
+  );
 
   interface LoadedAssignmentTarget {
     readonly experimentStatus: ExperimentStatus;
@@ -2214,6 +2277,7 @@ export async function executeExperimentAssignment(
     readonly reservationId: string;
     readonly stopEpoch: number;
     readonly recoveryEpoch: number;
+    readonly authoritativeProviderVersionTag: string | null;
     readonly loaded: LoadedAssignmentTarget;
   }
 
@@ -2231,11 +2295,25 @@ export async function executeExperimentAssignment(
     readonly durationMs: number;
   }
 
+  const optionalProvenancePayload: Record<string, string> = {
+    ...(targetProviderAccountId !== null ? { providerAccountId: targetProviderAccountId } : {}),
+    ...(suppliedProviderVersionTag !== null
+      ? { providerVersionTag: suppliedProviderVersionTag }
+      : {}),
+    ...(profileKey !== null ? { profileKey } : {}),
+    ...(domain !== null ? { domain } : {}),
+    ...(targetReleaseHash !== null ? { targetReleaseHash } : {}),
+    ...(targetProposalId !== null ? { proposalId: targetProposalId } : {}),
+    ...(scopeRef !== null ? { scopeRef } : {}),
+    ...(workloadUnitKey !== null ? { workloadUnitKey } : {}),
+  };
+
   const finalPayload: Record<string, unknown> = {
     action: 'execute_experiment_assignment',
     experimentId: targetExpId,
     assignmentId: targetAssignId,
     timeoutMs,
+    ...optionalProvenancePayload,
   };
   const expectedFinalRequestHash = computeCommandDigest({
     operation: 'RouteOrgRequest',
@@ -2260,6 +2338,7 @@ export async function executeExperimentAssignment(
           experimentId: targetExpId,
           assignmentId: targetAssignId,
           timeoutMs,
+          ...optionalProvenancePayload,
           finalIdempotencyKey: normalizedIdempotencyKey,
           expectedFinalRequestHash,
         },
@@ -2267,6 +2346,8 @@ export async function executeExperimentAssignment(
           await collectNestedCompanyContext(tx.client, tx.companyId, [
             { table: 'opc.experiment', id: targetExpId },
             { table: 'opc.experiment_assignment', id: targetAssignId },
+            { table: 'opc.provider_account', id: targetProviderAccountId },
+            { table: 'opc.system_change_proposal', id: targetProposalId },
           ]),
         handler: async (tx) => {
           // Guard against collision with an unrelated prior RouteOrgRequest using input.idempotencyKey.
@@ -2286,6 +2367,54 @@ export async function executeExperimentAssignment(
               'Idempotency key was already used with a different command payload',
               { idempotencyKey: normalizedIdempotencyKey },
             );
+          }
+
+          let authoritativeProviderVersionTag: string | null = suppliedProviderVersionTag;
+          if (targetProviderAccountId !== null) {
+            const acctRes = await tx.client.query<{ readonly provider_version_tag: string }>(
+              `SELECT provider_version_tag
+               FROM opc.provider_account
+               WHERE company_id = $1 AND id = $2`,
+              [tx.companyId, targetProviderAccountId],
+            );
+            const acctRow = acctRes.rows[0];
+            if (acctRow === undefined) {
+              throw new OpcError(
+                'NOT_FOUND_OR_FORBIDDEN',
+                'Provider account not found or access denied',
+              );
+            }
+            const dbTag = assertNonEmptyText(
+              acctRow.provider_version_tag,
+              'provider_account.provider_version_tag',
+            );
+            if (suppliedProviderVersionTag !== null && suppliedProviderVersionTag !== dbTag) {
+              throw new OpcError(
+                'VALIDATION_ERROR',
+                `Caller providerVersionTag '${suppliedProviderVersionTag}' disagrees with authoritative provider_account.provider_version_tag '${dbTag}'`,
+                {
+                  providerAccountId: targetProviderAccountId,
+                  suppliedProviderVersionTag,
+                  authoritativeProviderVersionTag: dbTag,
+                },
+              );
+            }
+            authoritativeProviderVersionTag = dbTag;
+          }
+
+          if (targetProposalId !== null) {
+            const propRes = await tx.client.query<{ readonly id: string }>(
+              `SELECT id
+               FROM opc.system_change_proposal
+               WHERE company_id = $1 AND id = $2`,
+              [tx.companyId, targetProposalId],
+            );
+            if (propRes.rows[0] === undefined) {
+              throw new OpcError(
+                'NOT_FOUND_OR_FORBIDDEN',
+                'System change proposal not found or access denied',
+              );
+            }
           }
 
           const hasExternalRuntime =
@@ -2406,6 +2535,7 @@ export async function executeExperimentAssignment(
               reservationId,
               stopEpoch: tx.guard.stopEpoch,
               recoveryEpoch: tx.guard.recoveryEpoch,
+              authoritativeProviderVersionTag,
               loaded: {
                 experimentStatus: row.experiment_status,
                 datasetRef: row.dataset_ref,
@@ -2444,6 +2574,8 @@ export async function executeExperimentAssignment(
         await collectNestedCompanyContext(tx.client, tx.companyId, [
           { table: 'opc.experiment', id: targetExpId },
           { table: 'opc.experiment_assignment', id: targetAssignId },
+          { table: 'opc.provider_account', id: targetProviderAccountId },
+          { table: 'opc.system_change_proposal', id: targetProposalId },
         ]),
       handler: async () => {
         throw new OpcError(
@@ -2733,6 +2865,8 @@ export async function executeExperimentAssignment(
           await collectNestedCompanyContext(tx.client, tx.companyId, [
             { table: 'opc.experiment', id: targetExpId },
             { table: 'opc.experiment_assignment', id: targetAssignId },
+            { table: 'opc.provider_account', id: targetProviderAccountId },
+            { table: 'opc.system_change_proposal', id: targetProposalId },
           ]),
         handler: async (tx) => {
           // Bind receipt commit to the authorized preflight reservation & guard epochs (B2 F-010).
@@ -2878,6 +3012,49 @@ export async function executeExperimentAssignment(
             );
           }
 
+          const resolvedProviderVersionTag = reserved.authoritativeProviderVersionTag;
+          if (targetProviderAccountId !== null) {
+            const acctCheckRes = await tx.client.query<{ readonly provider_version_tag: string }>(
+              `SELECT provider_version_tag
+               FROM opc.provider_account
+               WHERE company_id = $1 AND id = $2`,
+              [tx.companyId, targetProviderAccountId],
+            );
+            const acctCheck = acctCheckRes.rows[0];
+            if (acctCheck === undefined) {
+              throw new OpcError(
+                'NOT_FOUND_OR_FORBIDDEN',
+                'Provider account not found or access denied',
+              );
+            }
+            if (acctCheck.provider_version_tag !== resolvedProviderVersionTag) {
+              throw new OpcError(
+                'CONFLICT_CAS',
+                'Provider account version tag drifted during experiment arm execution',
+                {
+                  providerAccountId: targetProviderAccountId,
+                  reservedVersionTag: resolvedProviderVersionTag,
+                  actualVersionTag: acctCheck.provider_version_tag,
+                },
+              );
+            }
+          }
+
+          if (targetProposalId !== null) {
+            const propCheckRes = await tx.client.query<{ readonly id: string }>(
+              `SELECT id
+               FROM opc.system_change_proposal
+               WHERE company_id = $1 AND id = $2`,
+              [tx.companyId, targetProposalId],
+            );
+            if (propCheckRes.rows[0] === undefined) {
+              throw new OpcError(
+                'NOT_FOUND_OR_FORBIDDEN',
+                'System change proposal not found or access denied',
+              );
+            }
+          }
+
           const resolvedOutputSha256 = measuredOutput.outputSha256;
           const resolvedVerdict = measuredOutput.evaluatedVerdict;
           const resolvedDirect = measuredOutput.directInferenceMicroUsd;
@@ -2886,6 +3063,21 @@ export async function executeExperimentAssignment(
           const resolvedRetryFailure = measuredOutput.retryFailureMicroUsd;
           const resolvedVerification = measuredOutput.verificationMicroUsd;
           const resolvedDurationMs = measuredOutput.durationMs;
+
+          const provenanceDigestFields: Record<string, string> = {
+            ...(targetProviderAccountId !== null
+              ? { providerAccountId: targetProviderAccountId }
+              : {}),
+            ...(resolvedProviderVersionTag !== null
+              ? { providerVersionTag: resolvedProviderVersionTag }
+              : {}),
+            ...(profileKey !== null ? { profileKey } : {}),
+            ...(domain !== null ? { domain } : {}),
+            ...(targetReleaseHash !== null ? { targetReleaseHash } : {}),
+            ...(targetProposalId !== null ? { proposalId: targetProposalId } : {}),
+            ...(scopeRef !== null ? { scopeRef } : {}),
+            ...(workloadUnitKey !== null ? { workloadUnitKey } : {}),
+          };
 
           const executionDigest = sha256BytesHex(
             canonicalizeJson({
@@ -2904,6 +3096,7 @@ export async function executeExperimentAssignment(
               retryFailureMicroUsd: resolvedRetryFailure.toString(),
               verificationMicroUsd: resolvedVerification.toString(),
               durationMs: resolvedDurationMs,
+              ...provenanceDigestFields,
             }),
           );
 
@@ -2913,12 +3106,16 @@ export async function executeExperimentAssignment(
                id, company_id, experiment_id, variant_id, assignment_id, namespace_key,
                pinned_capability_version_id, output_sha256, evaluated_verdict, direct_inference_micro_usd,
                embedding_micro_usd, tool_sandbox_micro_usd, retry_failure_micro_usd,
-               verification_micro_usd, duration_ms, executed_by_principal_id, execution_digest
+               verification_micro_usd, duration_ms, executed_by_principal_id, execution_digest,
+               provider_account_id, provider_version_tag, profile_key, domain,
+               target_release_hash, proposal_id, scope_ref, workload_unit_key
              ) VALUES (
                $1, $2, $3, $4, $5, $6,
                $7, $8, $9, $10,
                $11, $12, $13,
-               $14, $15, $16, $17
+               $14, $15, $16, $17,
+               $18, $19, $20, $21,
+               $22, $23, $24, $25
              )
              RETURNING ${EXPERIMENT_ARM_EXECUTION_COLUMNS}`,
             [
@@ -2939,6 +3136,14 @@ export async function executeExperimentAssignment(
               resolvedDurationMs,
               tx.actor.principalId,
               executionDigest,
+              targetProviderAccountId,
+              resolvedProviderVersionTag,
+              profileKey,
+              domain,
+              targetReleaseHash,
+              targetProposalId,
+              scopeRef,
+              workloadUnitKey,
             ],
           );
 
@@ -2966,6 +3171,7 @@ export async function executeExperimentAssignment(
                   namespaceKey: varRow.namespace_key,
                   pinnedCapabilityVersionId: varRow.capability_version_id,
                   outputSha256: resolvedOutputSha256,
+                  ...provenanceDigestFields,
                 },
               },
             ],

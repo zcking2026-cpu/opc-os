@@ -59,6 +59,7 @@ import {
   stepId,
   taskId,
   type CompanyId,
+  type PrincipalId,
   type StepId,
   type TaskId,
 } from '@opc/shared';
@@ -122,6 +123,9 @@ export interface RegisterOpcRoutesOptions {
   readonly experimentOutputEvaluator?: ExperimentOutputEvaluatorPort;
   readonly computeTerminationVerifier?: ComputeWorkerTerminationVerifierPort;
   readonly speculativeBranchEvaluator?: SpeculativeExecutionRuntimeDeps['branchOutputEvaluator'];
+  readonly speculativeCostMeter?: SpeculativeExecutionRuntimeDeps['measureBranchCost'];
+  readonly speculativeSettlerPrincipalId?: PrincipalId;
+  readonly speculativeTrustedVerifierPrincipalId?: PrincipalId;
   readonly continuityDeps?: ContinuityDrillRuntimeDeps;
   readonly drDeps?: DisasterRecoveryRuntimeDeps;
   readonly stagingPatchRunner?: StagingPatchSandboxPort;
@@ -342,6 +346,9 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
     experimentOutputEvaluator,
     computeTerminationVerifier,
     speculativeBranchEvaluator,
+    speculativeCostMeter,
+    speculativeSettlerPrincipalId,
+    speculativeTrustedVerifierPrincipalId,
     continuityDeps,
     drDeps,
     stagingPatchRunner,
@@ -1156,6 +1163,11 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
     ...(artifactStore !== undefined ? { artifactStore } : {}),
     ...(computeTerminationVerifier !== undefined ? { computeTerminationVerifier } : {}),
     ...(speculativeBranchEvaluator !== undefined ? { speculativeBranchEvaluator } : {}),
+    ...(speculativeCostMeter !== undefined ? { speculativeCostMeter } : {}),
+    ...(speculativeSettlerPrincipalId !== undefined ? { speculativeSettlerPrincipalId } : {}),
+    ...(speculativeTrustedVerifierPrincipalId !== undefined
+      ? { speculativeTrustedVerifierPrincipalId }
+      : {}),
   });
 
   // Phase 7 M7 Controlled Self-Diagnosis, Isolated Staging/CI & Canary Rollback endpoints

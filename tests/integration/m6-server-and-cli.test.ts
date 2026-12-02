@@ -44,6 +44,7 @@ import {
   createTask,
   openEnvelope,
   registerProviderAccount,
+  settleUsage,
   submitStepOutcome,
   transitionTask,
   verifyStep,
@@ -750,7 +751,6 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
               profileKey: 'fast',
               domain: 'coding',
               providerAccountId: fakeUuid,
-              netGainBps: 100,
               stepResultId: fakeUuid,
               idempotencyKey: 'ag-obs-fb',
             },
@@ -900,7 +900,6 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
               profileKey: 'fast',
               domain: 'coding',
               providerAccountId: fakeUuid,
-              netGainBps: 100,
               stepResultId: fakeUuid,
               idempotencyKey: 'x-fb-obs',
             },
@@ -1017,7 +1016,7 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
         orgId: seeded.rootOrgId,
         kind: 'service',
         name: 'M6 Host Compute Daemon',
-        permissions: ['capability.publish', 'org.request.route', 'step.verify', 'view.query'],
+        permissions: ['capability.publish', 'org.request.route', 'step.verify', 'usage.settle', 'view.query'],
         issueApiToken: true,
       });
       const ownerAgent = await createPrincipal(bus, {
@@ -1083,6 +1082,12 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
         sandboxRunner,
         artifactStore,
         computeTerminationVerifier: createDockerComputeTerminationVerifier(),
+        speculativeCostMeter: ({ branchRef }) =>
+          branchRef === 'b1' ? microUsd(9007199254740990n) : microUsd(5n),
+        speculativeBranchEvaluator: ({ outputText }) =>
+          outputText === 'ok-b1' ? { passed: true, qualityScoreBps: 9000 } : 'FAIL',
+        speculativeSettlerPrincipalId: hostSvc.result.principalId,
+        speculativeTrustedVerifierPrincipalId: hostSvc.result.principalId,
       });
       try {
         const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
@@ -1101,6 +1106,7 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
               mode: 'AUTO',
               bounds: { minWeightBps: 1000, maxWeightBps: 8000, maxStepDeltaBps: 500 },
               fixedWeights: { fast: 4000, deep: 6000 },
+              baselineCostMicroUsd: '10000',
               explorationCapMicroUsd: '9007199254740993',
               cooldownSeconds: 0,
               minSampleSize: 20,
@@ -1125,6 +1131,7 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
               mode: 'AUTO',
               bounds: { minWeightBps: 1000, maxWeightBps: 8000, maxStepDeltaBps: 500 },
               fixedWeights: { fast: 4000, deep: 6000 },
+              baselineCostMicroUsd: '10000',
               explorationCapMicroUsd: '9007199254740993',
               cooldownSeconds: 0,
               minSampleSize: 20,
@@ -1139,7 +1146,16 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
         expect(wpReplay.json.replayed).toBe(true);
         expect(wpReplay.json.explorationCapMicroUsd).toBe('9007199254740993');
 
-        // Seed 25 verified step_result observations via POST /api/optimize/feedback-observations
+        // Seed 25 verified step_result observations via settled usage_entry + POST /api/optimize/feedback-observations
+        const obsEnvelope = await openEnvelope(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'm6-cp-obs-env',
+          accountId: seeded.budgetAccountId,
+          ownerPrincipalId: seeded.founderPrincipalId,
+          label: 'M6 CP Observation Budget',
+          capMicroUsd: microUsd(1_000_000n),
+        });
         const obsTask = await createTask(bus, {
           companyId: seeded.companyId,
           actorPrincipalId: seeded.founderPrincipalId,
@@ -1186,6 +1202,24 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
             evidenceRef: `ev://cp-obs/${i}`,
             idempotencyKey: `m6-cp-obs-ver-${i}`,
           });
+          await settleUsage(bus, {
+            companyId: seeded.companyId,
+            actorPrincipalId: hostSvc.result.principalId,
+            idempotencyKey: `m6-cp-obs-usage-${i}`,
+            envelopeId: obsEnvelope.result.envelopeId,
+            providerAccount: providerAcct.result.providerAccountId,
+            billLine: `cp-obs-bill-${i}`,
+            amountMicroUsd: microUsd(9_750n),
+            taskId: obsTask.result.taskId,
+            stepId: step.stepId,
+            runId: claimed.result.runId,
+            principalId: ownerAgent.result.principalId,
+            metadata: {
+              runId: claimed.result.runId,
+              profileKey: 'fast',
+              domain: 'coding',
+            },
+          });
           const fbPost = await httpJson<{ observationId: string }>(
             baseUrl + '/api/optimize/feedback-observations',
             {
@@ -1196,7 +1230,6 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
                 profileKey: 'fast',
                 domain: 'coding',
                 providerAccountId: providerAcct.result.providerAccountId,
-                netGainBps: 250,
                 stepResultId: submitted.result.stepResultId,
                 idempotencyKey: `http-fb-obs-${i}`,
               },
@@ -1227,9 +1260,8 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
             observedPasses: 24,
             unknownCount: 0,
             proposedWeightBps: 5000,
-            candidateNetGainBps: 250,
+            candidateNetGainBps: 236,
             versionDriftDetected: false,
-            explorationCostMicroUsd: '1000',
             idempotencyKey: 'http-cal-1',
           },
         });
@@ -1394,13 +1426,10 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
               envelopeId: specEnvelope.result.envelopeId,
               rootBudgetCapMicroUsd: '9007199254740999',
               producerPrincipalId: ownerAgent.result.principalId,
-              verifierPrincipalId: evaluator.result.principalId,
-              settlerPrincipalId: evaluator.result.principalId,
               branches: [
                 {
                   branchRef: 'b1',
                   reservedMicroUsd: '9007199254740990',
-                  actualCostMicroUsd: '9007199254740990',
                   scriptSource: "open('/output/out.txt', 'w').write('ok-b1')\n",
                   outputFilePath: 'out.txt',
                   timeoutMs: 15_000,
@@ -1409,7 +1438,6 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
                 {
                   branchRef: 'b2',
                   reservedMicroUsd: '5',
-                  actualCostMicroUsd: '5',
                   scriptSource: 'import sys\nsys.exit(1)\n',
                   outputFilePath: 'out.txt',
                   timeoutMs: 15_000,
@@ -1497,7 +1525,14 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
         expect(hbRes.status).toBe(200);
         expect(hbRes.json.activeSessionRef).toBe('sess-cp-2');
 
-        const leaseRes = await httpJson<{ lease: { leaseId: string; state: string } }>(
+        const leaseRes = await httpJson<{
+          lease: {
+            leaseId: string;
+            state: string;
+            workloadRef: string | null;
+            boundBootNonce: string | null;
+          };
+        }>(
           baseUrl + '/api/compute/leases/acquire',
           {
             method: 'POST',
@@ -1557,16 +1592,39 @@ describe('M6 Task 6: Control Plane M6 API, opc CLI & Founder Console v1.2', () =
         );
         expect(fenceRes.status).toBe(200);
 
-        const termEvRes = await httpJson<{ evidenceId: string; verifiedStopped: boolean }>(
-          baseUrl + `/api/compute/leases/${leaseId1}/termination-evidence`,
-          {
-            method: 'POST',
-            token: svcToken,
-            body: { idempotencyKey: 'http-term-ev-1' },
-          },
-        );
-        expect(termEvRes.status).toBe(201);
-        expect(termEvRes.json.verifiedStopped).toBe(true);
+        const termContainerName = `${containerPrefix}term-lease1`;
+        let termEvRes: { readonly status: number; readonly json: { evidenceId: string; verifiedStopped: boolean } };
+        try {
+          await execFileAsync('docker', [
+            'run',
+            '--name',
+            termContainerName,
+            '--network=none',
+            '--label',
+            `opc.compute_lease_id=${leaseId1}`,
+            '--label',
+            `opc.compute_node_id=${nodeRes.json.nodeId}`,
+            '--label',
+            `opc.boot_nonce=${leaseRes.json.lease.boundBootNonce!}`,
+            '--label',
+            `opc.workload_ref=${leaseRes.json.lease.workloadRef!}`,
+            'python:3.11-alpine',
+            'true',
+          ]);
+
+          termEvRes = await httpJson<{ evidenceId: string; verifiedStopped: boolean }>(
+            baseUrl + `/api/compute/leases/${leaseId1}/termination-evidence`,
+            {
+              method: 'POST',
+              token: svcToken,
+              body: { idempotencyKey: 'http-term-ev-1' },
+            },
+          );
+          expect(termEvRes.status).toBe(201);
+          expect(termEvRes.json.verifiedStopped).toBe(true);
+        } finally {
+          await execFileAsync('docker', ['rm', '-f', termContainerName]).catch(() => undefined);
+        }
 
         const termListRes = await httpJson<{ evidence: Array<{ evidenceId: string }> }>(
           baseUrl + `/api/compute/termination-evidence?leaseId=${leaseId1}`,

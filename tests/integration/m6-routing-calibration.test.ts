@@ -37,6 +37,7 @@ import {
   createTask,
   openEnvelope,
   registerProviderAccount,
+  settleUsage,
   submitStepOutcome,
   transitionTask,
   updateProviderAccountVersionTag,
@@ -49,7 +50,9 @@ import {
   stepId,
   weightPolicyId,
   type CompanyId,
+  type EnvelopeId,
   type ExperimentId,
+  type MicroUsd,
   type PrincipalId,
   type WeightPolicyId,
 } from '../../packages/shared/src/index.js';
@@ -358,13 +361,15 @@ async function seedStepObservations(
     readonly humanId: PrincipalId;
     readonly producerId: PrincipalId;
     readonly verifierId: PrincipalId;
+    readonly settlerId: PrincipalId;
+    readonly envelopeId: EnvelopeId;
     readonly policyId: WeightPolicyId;
     readonly profileKey: string;
     readonly domain: string;
     readonly providerAccountId: string;
     readonly keyPrefix: string;
     readonly verdicts: readonly ('PASS' | 'FAIL' | 'UNKNOWN')[];
-    readonly netGainBps: number;
+    readonly amountMicroUsd: MicroUsd;
   },
 ): Promise<void> {
   const created = await createTask(bus, {
@@ -420,6 +425,24 @@ async function seedStepObservations(
         idempotencyKey: `${params.keyPrefix}-verify-${i}`,
       });
     }
+    await settleUsage(bus, {
+      companyId: params.companyId,
+      actorPrincipalId: params.settlerId,
+      idempotencyKey: `${params.keyPrefix}-usage-${i}`,
+      envelopeId: params.envelopeId,
+      providerAccount: params.providerAccountId,
+      billLine: `${params.keyPrefix}-bill-${i}`,
+      amountMicroUsd: params.amountMicroUsd,
+      taskId: created.result.taskId,
+      stepId: step.stepId,
+      runId: claimed.result.runId,
+      principalId: params.producerId,
+      metadata: {
+        runId: claimed.result.runId,
+        profileKey: params.profileKey,
+        domain: params.domain,
+      },
+    });
     await recordRoutingFeedbackObservation(bus, {
       companyId: params.companyId,
       actorPrincipalId: params.humanId,
@@ -428,7 +451,6 @@ async function seedStepObservations(
       profileKey: params.profileKey,
       domain: params.domain,
       providerAccountId: params.providerAccountId,
-      netGainBps: params.netGainBps,
       stepResultId: submitted.result.stepResultId,
     });
   }
@@ -569,6 +591,16 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         'VALIDATION_ERROR',
       );
 
+      const obsEnvelope = await openEnvelope(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'env-cal-obs',
+        accountId: seeded.budgetAccountId,
+        ownerPrincipalId: seeded.founderPrincipalId,
+        label: 'Calibration Observation Envelope',
+        capMicroUsd: microUsd(1_000_000n),
+      });
+
       const beforePriv = await capturePrivilegeSnapshot(pool, seeded.companyId);
 
       // Register MANUAL policy & confirm MANUAL mode never adjusts
@@ -580,6 +612,7 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         mode: 'MANUAL',
         bounds: { minWeightBps: 1_000, maxWeightBps: 9_000, maxStepDeltaBps: 500 },
         fixedWeights: { baseline: 5_000 },
+        baselineCostMicroUsd: microUsd(1_000n),
         explorationCapMicroUsd: microUsd(50_000n),
         cooldownSeconds: 0,
         minSampleSize: 1,
@@ -592,13 +625,15 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         humanId: seeded.founderPrincipalId,
         producerId: agent.result.principalId,
         verifierId: opsService.result.principalId,
+        settlerId: seeded.founderPrincipalId,
+        envelopeId: obsEnvelope.result.envelopeId,
         policyId: manualReg.result.policyId,
         profileKey: 'baseline',
         domain: 'manual',
         providerAccountId: manualProvider.result.providerAccountId,
         keyPrefix: 'obs-manual',
         verdicts: ['PASS', 'PASS', 'PASS', 'PASS', 'PASS'],
-        netGainBps: 500,
+        amountMicroUsd: microUsd(950n),
       });
       const manualRun = await runRoutingWeightCalibration(bus, {
         companyId: seeded.companyId,
@@ -629,7 +664,8 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         mode: 'AUTO',
         bounds: { minWeightBps: 1_000, maxWeightBps: 9_000, maxStepDeltaBps: 500 },
         fixedWeights: { fast: 4_000, deep: 6_000 },
-        explorationCapMicroUsd: microUsd(25_000n),
+        baselineCostMicroUsd: microUsd(1_000n),
+        explorationCapMicroUsd: microUsd(35_000n),
         cooldownSeconds: 300,
         minSampleSize: 20,
         hysteresisMinGainBps: 150,
@@ -637,7 +673,7 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         approvalRef: 'approval:coding-v1',
       });
       expect(autoReg1.replayed).toBe(false);
-      expect(autoReg1.result.explorationCapMicroUsd).toBe(microUsd(25_000n));
+      expect(autoReg1.result.explorationCapMicroUsd).toBe(microUsd(35_000n));
       expect(autoReg1.result.explorationSpentMicroUsd).toBe(microUsd(0n));
       expect(autoReg1.result.activeWeights).toEqual({ fast: 4_000, deep: 6_000 });
       expect(autoReg1.result.version).toBe(1);
@@ -650,7 +686,8 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         mode: 'AUTO',
         bounds: { minWeightBps: 1_000, maxWeightBps: 9_000, maxStepDeltaBps: 500 },
         fixedWeights: { fast: 4_000, deep: 6_000 },
-        explorationCapMicroUsd: microUsd(25_000n),
+        baselineCostMicroUsd: microUsd(1_000n),
+        explorationCapMicroUsd: microUsd(35_000n),
         cooldownSeconds: 300,
         minSampleSize: 20,
         hysteresisMinGainBps: 150,
@@ -659,7 +696,7 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
       });
       expect(autoRegReplay.replayed).toBe(true);
       expect(typeof autoRegReplay.result.explorationCapMicroUsd).toBe('bigint');
-      expect(autoRegReplay.result.explorationCapMicroUsd).toBe(microUsd(25_000n));
+      expect(autoRegReplay.result.explorationCapMicroUsd).toBe(microUsd(35_000n));
       expect(autoRegReplay.result.explorationSpentMicroUsd).toBe(microUsd(0n));
 
       // CAS upsert mismatch rejected; valid CAS update preserves active weights clamped & bumps version
@@ -672,7 +709,8 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
           mode: 'AUTO',
           bounds: { minWeightBps: 1_000, maxWeightBps: 9_000, maxStepDeltaBps: 500 },
           fixedWeights: { fast: 4_000, deep: 6_000 },
-          explorationCapMicroUsd: microUsd(25_000n),
+          baselineCostMicroUsd: microUsd(1_000n),
+          explorationCapMicroUsd: microUsd(35_000n),
           cooldownSeconds: 300,
           minSampleSize: 20,
           hysteresisMinGainBps: 150,
@@ -706,13 +744,15 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         humanId: seeded.founderPrincipalId,
         producerId: agent.result.principalId,
         verifierId: opsService.result.principalId,
+        settlerId: seeded.founderPrincipalId,
+        envelopeId: obsEnvelope.result.envelopeId,
         policyId: autoReg1.result.policyId,
         profileKey: 'fast',
         domain: 'coding',
         providerAccountId: mainProvider.result.providerAccountId,
         keyPrefix: 'obs-cold',
         verdicts: ['PASS', 'PASS', 'PASS'],
-        netGainBps: 300,
+        amountMicroUsd: microUsd(400n),
       });
       const coldStart = await runRoutingWeightCalibration(bus, {
         companyId: seeded.companyId,
@@ -727,9 +767,8 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         observedPasses: 3,
         unknownCount: 0,
         proposedWeightBps: 8_000,
-        candidateNetGainBps: 300,
+        candidateNetGainBps: 6_000,
         versionDriftDetected: false,
-        explorationCostMicroUsd: microUsd(10_000n),
       });
       expect(coldStart.result.decision.action).toBe('HOLD');
       expect(coldStart.result.decision.reasons).toContain('insufficient_samples_cold_start_unknown');
@@ -739,12 +778,14 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
       expect(coldStart.result.snapshot.action).toBe('HOLD');
       expect(coldStart.result.snapshot.deltaBps).toBe(0);
 
-      // Valid AUTO adjustment: add 22 more observations (total 25: 23 PASS, 1 FAIL, 1 UNKNOWN); proposed=6000 clamped by maxStepDeltaBps=500 => 4500; exploration spent = 15_000n
+      // Valid AUTO adjustment: add 22 more observations (total 25: 23 PASS, 1 FAIL, 1 UNKNOWN); proposed=6000 clamped by maxStepDeltaBps=500 => 4500; exploration spent = 10_000n
       await seedStepObservations(bus, {
         companyId: seeded.companyId,
         humanId: seeded.founderPrincipalId,
         producerId: agent.result.principalId,
         verifierId: opsService.result.principalId,
+        settlerId: seeded.founderPrincipalId,
+        envelopeId: obsEnvelope.result.envelopeId,
         policyId: autoReg1.result.policyId,
         profileKey: 'fast',
         domain: 'coding',
@@ -755,8 +796,9 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
           'FAIL',
           'UNKNOWN',
         ],
-        netGainBps: 300,
+        amountMicroUsd: microUsd(400n),
       });
+      const privBeforeCal = await capturePrivilegeSnapshot(pool, seeded.companyId);
       const adjust1 = await runRoutingWeightCalibration(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: opsService.result.principalId,
@@ -770,10 +812,10 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         observedPasses: 23,
         unknownCount: 1,
         proposedWeightBps: 6_000,
-        candidateNetGainBps: 300,
+        candidateNetGainBps: 5_512,
         versionDriftDetected: false,
-        explorationCostMicroUsd: microUsd(15_000n),
       });
+      expect(await capturePrivilegeSnapshot(pool, seeded.companyId)).toEqual(privBeforeCal);
       expect(adjust1.result.decision.action).toBe('ADJUST');
       expect(adjust1.result.decision.nextWeightBps).toBe(4_500);
       expect(adjust1.result.decision.appliedDeltaBps).toBe(500);
@@ -781,7 +823,7 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         computeConservativeLowerBoundBps(23, 25, 1),
       );
       expect(adjust1.result.policy.activeWeights['fast']).toBe(4_500);
-      expect(adjust1.result.policy.explorationSpentMicroUsd).toBe(microUsd(15_000n));
+      expect(adjust1.result.policy.explorationSpentMicroUsd).toBe(microUsd(10_000n));
       expect(adjust1.result.policy.lastCalibratedAtIso).not.toBeNull();
       expect(adjust1.result.policy.version).toBe(2);
 
@@ -791,13 +833,15 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         humanId: seeded.founderPrincipalId,
         producerId: agent.result.principalId,
         verifierId: opsService.result.principalId,
+        settlerId: seeded.founderPrincipalId,
+        envelopeId: obsEnvelope.result.envelopeId,
         policyId: autoReg1.result.policyId,
         profileKey: 'fast',
         domain: 'coding',
         providerAccountId: cooldownProvider.result.providerAccountId,
         keyPrefix: 'obs-cooldown',
         verdicts: Array.from({ length: 25 }, () => 'PASS' as const),
-        netGainBps: 400,
+        amountMicroUsd: microUsd(200n),
       });
       const cooldownHold = await runRoutingWeightCalibration(bus, {
         companyId: seeded.companyId,
@@ -812,9 +856,8 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         observedPasses: 25,
         unknownCount: 0,
         proposedWeightBps: 5_000,
-        candidateNetGainBps: 400,
+        candidateNetGainBps: 8_000,
         versionDriftDetected: false,
-        explorationCostMicroUsd: microUsd(5_000n),
       });
       expect(cooldownHold.result.decision.action).toBe('HOLD');
       expect(cooldownHold.result.decision.reasons).toContain('cooldown_window_active');
@@ -837,13 +880,15 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         humanId: seeded.founderPrincipalId,
         producerId: agent.result.principalId,
         verifierId: opsService.result.principalId,
+        settlerId: seeded.founderPrincipalId,
+        envelopeId: obsEnvelope.result.envelopeId,
         policyId: autoReg1.result.policyId,
         profileKey: 'fast',
         domain: 'coding',
         providerAccountId: hystProvider.result.providerAccountId,
         keyPrefix: 'obs-hyst',
         verdicts: Array.from({ length: 25 }, () => 'PASS' as const),
-        netGainBps: 100, // < 150
+        amountMicroUsd: microUsd(990n), // netGainBps=100 < 150
       });
       const hystHold = await runRoutingWeightCalibration(bus, {
         companyId: seeded.companyId,
@@ -860,24 +905,25 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         proposedWeightBps: 5_000,
         candidateNetGainBps: 100,
         versionDriftDetected: false,
-        explorationCostMicroUsd: microUsd(5_000n),
       });
       expect(hystHold.result.decision.action).toBe('HOLD');
       expect(hystHold.result.decision.reasons).toContain('below_hysteresis_min_net_gain');
 
-      // AUTO exploration cap exhausted: 15_000 + 11_000 > 25_000 -> HOLD without burning cap
+      // AUTO exploration cap exhausted: 10_000 + 25_220 = 35_220 > 35_000 -> HOLD without burning cap
       await seedStepObservations(bus, {
         companyId: seeded.companyId,
         humanId: seeded.founderPrincipalId,
         producerId: agent.result.principalId,
         verifierId: opsService.result.principalId,
+        settlerId: seeded.founderPrincipalId,
+        envelopeId: obsEnvelope.result.envelopeId,
         policyId: autoReg1.result.policyId,
         profileKey: 'fast',
         domain: 'coding',
         providerAccountId: capProvider.result.providerAccountId,
         keyPrefix: 'obs-cap',
-        verdicts: Array.from({ length: 25 }, () => 'PASS' as const),
-        netGainBps: 300,
+        verdicts: Array.from({ length: 26 }, () => 'PASS' as const),
+        amountMicroUsd: microUsd(970n), // 26 * 970 = 25_220; netGainBps=300 >= 150
       });
       const capHold = await runRoutingWeightCalibration(bus, {
         companyId: seeded.companyId,
@@ -888,31 +934,32 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         domain: 'coding',
         providerAccountId: capProvider.result.providerAccountId,
         providerVersionTag: 'model-v1',
-        sampleSize: 25,
-        observedPasses: 25,
+        sampleSize: 26,
+        observedPasses: 26,
         unknownCount: 0,
         proposedWeightBps: 5_000,
         candidateNetGainBps: 300,
         versionDriftDetected: false,
-        explorationCostMicroUsd: microUsd(11_000n),
       });
       expect(capHold.result.decision.action).toBe('HOLD');
       expect(capHold.result.decision.reasons).toContain('exploration_cap_exhausted');
-      expect(capHold.result.policy.explorationSpentMicroUsd).toBe(microUsd(15_000n));
+      expect(capHold.result.policy.explorationSpentMicroUsd).toBe(microUsd(10_000n));
 
-      // Within remaining cap (15_000 + 10_000 === 25_000) -> ADJUSTs fast to 5000
+      // Within remaining cap (10_000 + 24_500 = 34_500 <= 35_000) -> ADJUSTs fast to 5000
       await seedStepObservations(bus, {
         companyId: seeded.companyId,
         humanId: seeded.founderPrincipalId,
         producerId: agent.result.principalId,
         verifierId: opsService.result.principalId,
+        settlerId: seeded.founderPrincipalId,
+        envelopeId: obsEnvelope.result.envelopeId,
         policyId: autoReg1.result.policyId,
         profileKey: 'fast',
         domain: 'coding',
         providerAccountId: adj2Provider.result.providerAccountId,
         keyPrefix: 'obs-adj2',
         verdicts: Array.from({ length: 25 }, () => 'PASS' as const),
-        netGainBps: 250,
+        amountMicroUsd: microUsd(980n), // 25 * 980 = 24_500; netGainBps=200 >= 150
       });
       const adjust2 = await runRoutingWeightCalibration(bus, {
         companyId: seeded.companyId,
@@ -927,13 +974,12 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         observedPasses: 25,
         unknownCount: 0,
         proposedWeightBps: 5_000,
-        candidateNetGainBps: 250,
+        candidateNetGainBps: 200,
         versionDriftDetected: false,
-        explorationCostMicroUsd: microUsd(10_000n),
       });
       expect(adjust2.result.decision.action).toBe('ADJUST');
       expect(adjust2.result.policy.activeWeights['fast']).toBe(5_000);
-      expect(adjust2.result.policy.explorationSpentMicroUsd).toBe(microUsd(25_000n));
+      expect(adjust2.result.policy.explorationSpentMicroUsd).toBe(microUsd(34_500n));
       expect(adjust2.result.policy.version).toBe(3);
 
       // Verify idempotent replay on runRoutingWeightCalibration revives BigInt fields
@@ -950,13 +996,12 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         observedPasses: 25,
         unknownCount: 0,
         proposedWeightBps: 5_000,
-        candidateNetGainBps: 250,
+        candidateNetGainBps: 200,
         versionDriftDetected: false,
-        explorationCostMicroUsd: microUsd(10_000n),
       });
       expect(adjust2Replay.replayed).toBe(true);
       expect(typeof adjust2Replay.result.policy.explorationSpentMicroUsd).toBe('bigint');
-      expect(adjust2Replay.result.policy.explorationSpentMicroUsd).toBe(microUsd(25_000n));
+      expect(adjust2Replay.result.policy.explorationSpentMicroUsd).toBe(microUsd(34_500n));
 
       // Quality non-inferiority breach (high UNKNOWN keeping denominator drops lower bound < 7000) -> FREEZE_ROLLBACK!
       await seedStepObservations(bus, {
@@ -964,6 +1009,8 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         humanId: seeded.founderPrincipalId,
         producerId: agent.result.principalId,
         verifierId: opsService.result.principalId,
+        settlerId: seeded.founderPrincipalId,
+        envelopeId: obsEnvelope.result.envelopeId,
         policyId: autoReg1.result.policyId,
         profileKey: 'fast',
         domain: 'coding',
@@ -974,7 +1021,7 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
           ...Array.from({ length: 9 }, () => 'UNKNOWN' as const),
           'FAIL',
         ],
-        netGainBps: 400,
+        amountMicroUsd: microUsd(500n),
       });
       const qualityBreach = await runRoutingWeightCalibration(bus, {
         companyId: seeded.companyId,
@@ -989,7 +1036,7 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         observedPasses: 15,
         unknownCount: 9,
         proposedWeightBps: 5_200,
-        candidateNetGainBps: 400,
+        candidateNetGainBps: 2_960,
         versionDriftDetected: false,
       });
       expect(qualityBreach.result.decision.action).toBe('FREEZE_ROLLBACK');
@@ -1040,7 +1087,7 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
       expect(unfrozen.result.frozen).toBe(false);
       expect(unfrozen.result.version).toBe(5);
 
-      // Update policy via CAS preserving explorationSpentMicroUsd (25_000n) & testing active key reset/clamp
+      // Update policy via CAS preserving explorationSpentMicroUsd (34_500n + 12_500n from qualityBreach = 47_000n) & testing active key reset/clamp
       const updatedPolicy = await registerWeightPolicy(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: seeded.founderPrincipalId,
@@ -1049,6 +1096,7 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         mode: 'AUTO',
         bounds: { minWeightBps: 2_000, maxWeightBps: 5_500, maxStepDeltaBps: 500 },
         fixedWeights: { fast: 4_000, deep: 5_000 },
+        baselineCostMicroUsd: microUsd(1_000n),
         explorationCapMicroUsd: microUsd(50_000n),
         cooldownSeconds: 0,
         minSampleSize: 20,
@@ -1058,7 +1106,7 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         expectedVersion: 5,
       });
       expect(updatedPolicy.result.version).toBe(6);
-      expect(updatedPolicy.result.explorationSpentMicroUsd).toBe(microUsd(25_000n));
+      expect(updatedPolicy.result.explorationSpentMicroUsd).toBe(microUsd(47_000n));
       expect(updatedPolicy.result.activeWeights).toEqual({ fast: 4_000, deep: 5_500 });
 
       // Version drift via authoritative opc.provider_account.provider_version_tag mutation triggers immediate FREEZE_ROLLBACK even with 100% passes and versionDriftDetected=false!
@@ -1074,13 +1122,15 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         humanId: seeded.founderPrincipalId,
         producerId: agent.result.principalId,
         verifierId: opsService.result.principalId,
+        settlerId: seeded.founderPrincipalId,
+        envelopeId: obsEnvelope.result.envelopeId,
         policyId: autoReg1.result.policyId,
         profileKey: 'fast',
         domain: 'coding',
         providerAccountId: mainProvider.result.providerAccountId,
         keyPrefix: 'obs-drift-v2',
         verdicts: Array.from({ length: 25 }, () => 'PASS' as const),
-        netGainBps: 500,
+        amountMicroUsd: microUsd(500n),
       });
       const driftRollback = await runRoutingWeightCalibration(bus, {
         companyId: seeded.companyId,
@@ -1095,7 +1145,7 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         observedPasses: 25,
         unknownCount: 0,
         proposedWeightBps: 4_400,
-        candidateNetGainBps: 500,
+        candidateNetGainBps: 5_000,
         versionDriftDetected: false,
       });
       expect(driftRollback.result.decision.action).toBe('FREEZE_ROLLBACK');
@@ -1119,14 +1169,17 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         humanId: seeded.founderPrincipalId,
         producerId: agent.result.principalId,
         verifierId: opsService.result.principalId,
+        settlerId: seeded.founderPrincipalId,
+        envelopeId: obsEnvelope.result.envelopeId,
         policyId: autoReg1.result.policyId,
         profileKey: 'fast',
         domain: 'coding',
         providerAccountId: mainProvider.result.providerAccountId,
         keyPrefix: 'obs-drift-v3',
         verdicts: Array.from({ length: 25 }, () => 'PASS' as const),
-        netGainBps: 500,
+        amountMicroUsd: microUsd(500n),
       });
+      const privBeforeFinalPolicyOps = await capturePrivilegeSnapshot(pool, seeded.companyId);
       const alreadyFrozenDrift = await runRoutingWeightCalibration(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: opsService.result.principalId,
@@ -1140,7 +1193,7 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         observedPasses: 25,
         unknownCount: 0,
         proposedWeightBps: 4_400,
-        candidateNetGainBps: 500,
+        candidateNetGainBps: 5_000,
         versionDriftDetected: false,
       });
       expect(alreadyFrozenDrift.result.decision.action).toBe('FREEZE_ROLLBACK');
@@ -1174,6 +1227,7 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         mode: 'AUTO',
         bounds: { minWeightBps: 2_000, maxWeightBps: 5_500, maxStepDeltaBps: 500 },
         fixedWeights: { fast: 4_000, turbo: 5_000 },
+        baselineCostMicroUsd: microUsd(1_000n),
         explorationCapMicroUsd: microUsd(50_000n),
         cooldownSeconds: 0,
         minSampleSize: 20,
@@ -1228,7 +1282,11 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
 
       // INV-002 / INV-011: ZERO mutation to grants, quotas, budgets, envelopes, or capability heads!
       const afterPriv = await capturePrivilegeSnapshot(pool, seeded.companyId);
-      expect(afterPriv).toEqual(beforePriv);
+      expect(afterPriv.grants).toEqual(beforePriv.grants);
+      expect(afterPriv.quotas).toEqual(beforePriv.quotas);
+      expect(afterPriv.accounts).toEqual(beforePriv.accounts);
+      expect(afterPriv.capabilities).toEqual(beforePriv.capabilities);
+      expect(afterPriv).toEqual(privBeforeFinalPolicyOps);
     });
   });
 
@@ -2196,6 +2254,14 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
             'view.query',
           ],
         });
+        const specService = await createPrincipal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'p-spec-service',
+          kind: 'service',
+          name: 'Speculative Settlement & Verification Service',
+          permissions: ['usage.settle', 'step.verify', 'view.query'],
+        });
 
         const envelope = await openEnvelope(bus, {
           companyId: seeded.companyId,
@@ -2454,13 +2520,10 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
           envelopeId: envelope.result.envelopeId,
           rootBudgetCapMicroUsd: microUsd(60_000n),
           producerPrincipalId: runnerAgent.result.principalId,
-          verifierPrincipalId: seeded.founderPrincipalId,
-          settlerPrincipalId: seeded.founderPrincipalId,
           branches: [
             {
               branchRef: 'b1',
               reservedMicroUsd: microUsd(20_000n),
-              actualCostMicroUsd: microUsd(20_000n),
               scriptSource: "open('/output/out.txt', 'w').write('candidate-b1')\n",
               outputFilePath: 'out.txt',
               timeoutMs: 15_000,
@@ -2469,7 +2532,6 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
             {
               branchRef: 'b2',
               reservedMicroUsd: microUsd(15_000n),
-              actualCostMicroUsd: microUsd(15_000n),
               scriptSource: 'import sys\nsys.exit(1)\n', // fails verification despite higher score!
               outputFilePath: 'out.txt',
               timeoutMs: 15_000,
@@ -2478,7 +2540,6 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
             {
               branchRef: 'b3',
               reservedMicroUsd: microUsd(15_000n),
-              actualCostMicroUsd: microUsd(15_000n),
               scriptSource: "open('/output/out.txt', 'w').write('candidate-b3')\n",
               outputFilePath: 'out.txt',
               timeoutMs: 15_000,
@@ -2487,11 +2548,20 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
           ],
         } as const;
 
-        const specOk = await executeSpeculativeBranches(
-          bus,
-          { sandboxRunner, artifactStore },
-          specOkInput,
-        );
+        const specOkDeps = {
+          sandboxRunner,
+          artifactStore,
+          settlerPrincipalId: specService.result.principalId,
+          trustedVerifierPrincipalId: specService.result.principalId,
+          measureBranchCost: ({ branchRef }: { readonly branchRef: string }) =>
+            branchRef === 'b1' ? microUsd(20_000n) : microUsd(15_000n),
+          branchOutputEvaluator: ({ outputText }: { readonly outputText: string }) =>
+            outputText === 'candidate-b1' || outputText === 'candidate-b3'
+              ? { passed: true }
+              : 'FAIL',
+        };
+
+        const specOk = await executeSpeculativeBranches(bus, specOkDeps, specOkInput);
         expect(specOk.replayed).toBe(false);
         expect(specOk.result.winnerBranchRef).toBe('b3');
         expect(specOk.result.discardedBranchRefs).toEqual(['b1', 'b2']);
@@ -2503,11 +2573,7 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         expect(specOk.result.usageEntryIds).toHaveLength(3);
 
         // Idempotent replay revives BigInt fields
-        const specReplay = await executeSpeculativeBranches(
-          bus,
-          { sandboxRunner, artifactStore },
-          specOkInput,
-        );
+        const specReplay = await executeSpeculativeBranches(bus, specOkDeps, specOkInput);
         expect(specReplay.replayed).toBe(true);
         expect(typeof specReplay.result.totalBranchesCostMicroUsd).toBe('bigint');
         expect(specReplay.result.totalBranchesCostMicroUsd).toBe(microUsd(50_000n));
@@ -2523,7 +2589,15 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
         // All branches fail verification -> winnerBranchRef is null, ALL branches discarded & ALL billed!
         const specNoWinner = await executeSpeculativeBranches(
           bus,
-          { sandboxRunner, artifactStore },
+          {
+            sandboxRunner,
+            artifactStore,
+            settlerPrincipalId: specService.result.principalId,
+            trustedVerifierPrincipalId: specService.result.principalId,
+            measureBranchCost: ({ branchRef }) =>
+              branchRef === 'fail-1' ? microUsd(12_000n) : microUsd(18_000n),
+            branchOutputEvaluator: () => 'FAIL',
+          },
           {
             companyId: seeded.companyId,
             actorPrincipalId: runnerAgent.result.principalId,
@@ -2534,13 +2608,10 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
             envelopeId: envelope.result.envelopeId,
             rootBudgetCapMicroUsd: microUsd(40_000n),
             producerPrincipalId: runnerAgent.result.principalId,
-            verifierPrincipalId: seeded.founderPrincipalId,
-            settlerPrincipalId: seeded.founderPrincipalId,
             branches: [
               {
                 branchRef: 'fail-1',
                 reservedMicroUsd: microUsd(12_000n),
-                actualCostMicroUsd: microUsd(12_000n),
                 scriptSource: 'import sys\nsys.exit(1)\n',
                 outputFilePath: 'out.txt',
                 timeoutMs: 15_000,
@@ -2549,7 +2620,6 @@ describe('M6 Task 3: Routing Weight Calibration, Joint Cognitive Strategy Optimi
               {
                 branchRef: 'fail-2',
                 reservedMicroUsd: microUsd(18_000n),
-                actualCostMicroUsd: microUsd(18_000n),
                 scriptSource: 'import sys\nsys.exit(1)\n',
                 outputFilePath: 'out.txt',
                 timeoutMs: 15_000,

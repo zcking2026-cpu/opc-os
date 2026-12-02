@@ -1,11 +1,19 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { createOpcServer } from '../../apps/server/src/app.js';
 import type { CognitiveHealthDimension } from '../../packages/domain/src/index.js';
 import {
   ManagedMcpGateway,
   MockModelProvider,
   type McpGatewayPort,
+  type McpToolCallRequest,
+  type McpToolCallResult,
+  type McpToolDescriptor,
+  type ModelCapabilities,
+  type ModelGatewayPort,
+  type ModelInvokeRequest,
+  type ModelStreamEvent,
 } from '../../packages/gateway/src/index.js';
 import {
   CommandBus,
@@ -25,6 +33,8 @@ import {
   requestGatewaySlot,
   setQuotaPolicy,
   settleUsage,
+  stopCompany,
+  submitStepOutcome,
   transitionTask,
   withIsolatedTestDb,
 } from '../../packages/kernel/src/index.js';
@@ -36,6 +46,7 @@ import {
   registerContinuityPlan,
   registerOperationWindow,
   transitionDegradationTier,
+  unblockDrainedWorkerClaims,
   type OperationWindowObjectives,
 } from '../../packages/operations/src/index.js';
 import {
@@ -1590,6 +1601,7 @@ describe('Batch 3 M5 Hardening (B3 F-003 Scoped SLO Isolation & B3 F-002 Live De
       expect(drainWithFence.result.blocked).toBe(false);
       expect(drainWithFence.result.drill.verdict).toBe('PASS');
       expect(drainWithFence.result.workerDrain!.cleanDrain).toBe(true);
+      expect(drainWithFence.result.workerDrain!.newClaimsBlocked).toBe(true);
       expect(drainWithFence.result.workerDrain!.fencedLeaseCount).toBe(1);
 
       const leaseAfterFence = await pool.query<{ readonly active: boolean; readonly revoked: boolean }>(
@@ -1597,6 +1609,1045 @@ describe('Batch 3 M5 Hardening (B3 F-003 Scoped SLO Isolation & B3 F-002 Live De
         [seeded.companyId, claim.result.leaseId],
       );
       expect(leaseAfterFence.rows[0]!).toEqual({ active: false, revoked: true });
+    });
+  });
+
+  it('B3 F-009: enforces preflight authorization, cross-operation idempotent replay, and IDEMPOTENCY_CONFLICT with ZERO external gateway/MCP I/O', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const bus = new CommandBus(pool);
+      const seeded = await bootstrapCompany(pool, {
+        companyName: 'Preflight Zero IO Corp',
+        capMicroUsd: microUsd(20_000_000n),
+        quotaPolicy: DEFAULT_QUOTA,
+        idempotencyKey: 'f009-boot',
+      });
+      const rogueAgent = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'f009-rogue-agent',
+        orgId: seeded.rootOrgId,
+        kind: 'agent',
+        name: 'F009 Rogue Agent',
+        agentLifecycle: 'ACTIVE',
+        permissions: ['capability.publish', 'action.reconcile', 'view.query'],
+      });
+      const readOnlyHuman = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'f009-ro-human',
+        orgId: seeded.rootOrgId,
+        kind: 'human',
+        name: 'F009 ReadOnly Human',
+        permissions: ['view.query'],
+      });
+      const worker = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'f009-worker',
+        orgId: seeded.rootOrgId,
+        kind: 'agent',
+        name: 'F009 Worker',
+        agentLifecycle: 'ACTIVE',
+        permissions: [
+          'task.create',
+          'task.transition',
+          'step.claim',
+          'action.prepare',
+          'action.commit',
+          'view.query',
+        ],
+      });
+      const approver = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'f009-approver',
+        orgId: seeded.rootOrgId,
+        kind: 'human',
+        name: 'F009 Approver',
+        permissions: ['action.approve', 'capability.publish', 'view.query'],
+      });
+      const acct = await registerProviderAccount(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'f009-acct',
+        providerName: 'openai',
+        accountFingerprint: 'fp-f009-1',
+        credentialRef: 'vault://f009/1',
+      });
+      const plan = await registerContinuityPlan(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'f009-plan',
+        providerKey: 'openai-f009',
+        primaryAccountId: acct.result.providerAccountId,
+        fallbackTargets: [
+          {
+            targetKey: 'anthropic-fb',
+            providerKey: 'anthropic',
+            failoverMode: 'REBUILD',
+          },
+        ],
+        max429BackoffMs: 5_000,
+        emergencyReserveSlots: 1,
+        agingThresholdSeconds: 60,
+      });
+
+      // Seed live UNKNOWN dispatch_attempt for MCP_DISCONNECT
+      const task = await createTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'f009-task',
+        orgId: seeded.rootOrgId,
+        title: 'F009 Unknown Attempt Task',
+        steps: [{ stepKey: 's1', title: 'S1', executionTier: 'T1', capabilityRef: 'cap:ext' }],
+      });
+      await transitionTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        taskId: task.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: 'f009-t-ready',
+      });
+      await transitionTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        taskId: task.result.taskId,
+        targetStatus: 'ACTIVE',
+        expectedVersion: 2,
+        idempotencyKey: 'f009-t-act',
+      });
+      const claim = await claimStep(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: worker.result.principalId,
+        stepId: task.result.steps[0]!.stepId,
+        idempotencyKey: 'f009-claim',
+      });
+      const prep = await prepareAction(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: worker.result.principalId,
+        idempotencyKey: 'f009-prep',
+        taskId: task.result.taskId,
+        stepId: task.result.steps[0]!.stepId,
+        runId: claim.result.runId,
+        capabilityRef: 'cap:ext',
+        businessKey: 'bk-f009-unk',
+        params: { x: 1 },
+        requiresApproval: true,
+      });
+      const appr = await approveAction(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: approver.result.principalId,
+        idempotencyKey: 'f009-appr',
+        actionIntentId: prep.result.actionIntentId,
+        expectedParamsHash: prep.result.paramsHash,
+      });
+      const committed = await commitAction(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: worker.result.principalId,
+        idempotencyKey: 'f009-commit',
+        actionIntentId: prep.result.actionIntentId,
+        leaseId: claim.result.leaseId,
+        fencingEpoch: claim.result.fencingEpoch,
+        approvalId: appr.result.approvalId,
+      });
+      await markAttemptHandoff(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: worker.result.principalId,
+        idempotencyKey: 'f009-handoff',
+        dispatchAttemptId: committed.result.dispatchAttemptId,
+        leaseId: claim.result.leaseId,
+        fencingEpoch: claim.result.fencingEpoch,
+      });
+      await recordAttemptOutcome(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: worker.result.principalId,
+        idempotencyKey: 'f009-unk',
+        dispatchAttemptId: committed.result.dispatchAttemptId,
+        outcome: 'UNKNOWN',
+        errorDetail: 'MCP connection dropped',
+      });
+
+      const primaryInner = new MockModelProvider({
+        providerId: 'openai-down',
+        faultMode: 'error',
+        errorMessage: 'Primary outage',
+      });
+      const fallbackInner = new MockModelProvider({
+        providerId: 'anthropic-healthy',
+      });
+      const mcpInner = new ManagedMcpGateway();
+
+      let primaryInvokeCalls = 0;
+      let fallbackInvokeCalls = 0;
+      let mcpListToolsCalls = 0;
+      let mcpCallToolCalls = 0;
+
+      const primarySpy: ModelGatewayPort = {
+        describe(): ModelCapabilities {
+          return primaryInner.describe();
+        },
+        invokeStream(req: ModelInvokeRequest, signal?: AbortSignal): AsyncIterable<ModelStreamEvent> {
+          primaryInvokeCalls += 1;
+          return primaryInner.invokeStream(req, signal);
+        },
+      };
+      const fallbackSpy: ModelGatewayPort = {
+        describe(): ModelCapabilities {
+          return fallbackInner.describe();
+        },
+        invokeStream(req: ModelInvokeRequest, signal?: AbortSignal): AsyncIterable<ModelStreamEvent> {
+          fallbackInvokeCalls += 1;
+          return fallbackInner.invokeStream(req, signal);
+        },
+      };
+      const mcpSpy: McpGatewayPort = {
+        async listTools(): Promise<McpToolDescriptor[]> {
+          mcpListToolsCalls += 1;
+          return await mcpInner.listTools();
+        },
+        async callTool(req: McpToolCallRequest, signal?: AbortSignal): Promise<McpToolCallResult> {
+          mcpCallToolCalls += 1;
+          return await mcpInner.callTool(req, signal);
+        },
+      };
+
+      const runtimeDeps = {
+        primaryModelGateway: primarySpy,
+        fallbackModelGateway: fallbackSpy,
+        mcpGateway: mcpSpy,
+      };
+
+      // 1. Unauthorized callers (agent OR human without PublishCapability/ReconcileFact) -> FORBIDDEN with 0 gateway/MCP calls!
+      for (const [label, unauthorizedId] of [
+        ['agent', rogueAgent.result.principalId],
+        ['readonly-human', readOnlyHuman.result.principalId],
+      ] as const) {
+        await expectOpcErrorCode(
+          executeProviderContinuityDrill(
+            bus,
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: unauthorizedId,
+              idempotencyKey: `f009-unauth-prov-${label}`,
+              planId: plan.result.planId,
+              drillKind: 'PROVIDER_DISCONNECT',
+              failureCause: 'PROVIDER_OUTAGE',
+              requestedFailoverMode: 'REBUILD',
+              accountSwitchAttempted: false,
+              sourceCounters: { stepSeq: 1, attemptSeq: 1, budgetLedgerSeq: 1 },
+              targetCounters: { stepSeq: 2, attemptSeq: 1, budgetLedgerSeq: 1 },
+              sourceLeaseRef: 'lease:u1',
+              targetLeaseRef: 'lease:u2',
+              sourceManifestRef: 'man:u1',
+              targetManifestRef: 'man:u2',
+            },
+            runtimeDeps,
+          ),
+          'FORBIDDEN',
+        );
+        await expectOpcErrorCode(
+          executeProviderContinuityDrill(
+            bus,
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: unauthorizedId,
+              idempotencyKey: `f009-unauth-mcp-${label}`,
+              planId: plan.result.planId,
+              drillKind: 'MCP_DISCONNECT',
+              failureCause: 'TOOL_FAILURE',
+              requestedFailoverMode: 'REBUILD',
+              accountSwitchAttempted: false,
+              previousMcpGeneration: 1,
+              currentMcpGeneration: 2,
+              unknownAttemptId: committed.result.dispatchAttemptId,
+              sourceCounters: { stepSeq: 1, attemptSeq: 1, budgetLedgerSeq: 1 },
+              targetCounters: { stepSeq: 2, attemptSeq: 1, budgetLedgerSeq: 1 },
+              sourceLeaseRef: 'lease:u3',
+              targetLeaseRef: 'lease:u4',
+              sourceManifestRef: 'man:u3',
+              targetManifestRef: 'man:u4',
+            },
+            runtimeDeps,
+          ),
+          'FORBIDDEN',
+        );
+      }
+      expect(primaryInvokeCalls).toBe(0);
+      expect(fallbackInvokeCalls).toBe(0);
+      expect(mcpListToolsCalls).toBe(0);
+      expect(mcpCallToolCalls).toBe(0);
+
+      // 2. Authorized PROVIDER_DISCONNECT executes probe once; replay & conflict make ZERO additional gateway calls!
+      const provInput = {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'f009-auth-prov-1',
+        planId: plan.result.planId,
+        drillKind: 'PROVIDER_DISCONNECT' as const,
+        failureCause: 'PROVIDER_OUTAGE' as const,
+        requestedFailoverMode: 'REBUILD' as const,
+        accountSwitchAttempted: false,
+        sourceCounters: { stepSeq: 1, attemptSeq: 1, budgetLedgerSeq: 1 },
+        targetCounters: { stepSeq: 2, attemptSeq: 1, budgetLedgerSeq: 1 },
+        sourceLeaseRef: 'lease:p1',
+        targetLeaseRef: 'lease:p2',
+        sourceManifestRef: 'man:p1',
+        targetManifestRef: 'man:p2',
+      };
+      const provFirst = await executeProviderContinuityDrill(bus, provInput, runtimeDeps);
+      expect(provFirst.replayed).toBe(false);
+      expect(provFirst.result.blocked).toBe(false);
+      expect(provFirst.result.drill.verdict).toBe('PASS');
+      expect(primaryInvokeCalls).toBe(1);
+      expect(fallbackInvokeCalls).toBe(1);
+
+      const provReplay = await executeProviderContinuityDrill(bus, provInput, runtimeDeps);
+      expect(provReplay.replayed).toBe(true);
+      expect(provReplay.result).toEqual(provFirst.result);
+      expect(primaryInvokeCalls).toBe(1);
+      expect(fallbackInvokeCalls).toBe(1);
+
+      await expectOpcErrorCode(
+        executeProviderContinuityDrill(
+          bus,
+          { ...provInput, targetLeaseRef: 'lease:tampered-prov' },
+          runtimeDeps,
+        ),
+        'IDEMPOTENCY_CONFLICT',
+      );
+      expect(primaryInvokeCalls).toBe(1);
+      expect(fallbackInvokeCalls).toBe(1);
+
+      // 3. Authorized MCP_DISCONNECT executes listTools() once; replay & conflict make ZERO additional MCP calls!
+      const mcpInput = {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'f009-auth-mcp-1',
+        planId: plan.result.planId,
+        drillKind: 'MCP_DISCONNECT' as const,
+        failureCause: 'TOOL_FAILURE' as const,
+        requestedFailoverMode: 'REBUILD' as const,
+        accountSwitchAttempted: false,
+        unknownAttemptId: committed.result.dispatchAttemptId,
+        previousMcpGeneration: 1,
+        currentMcpGeneration: 2,
+        sourceCounters: { stepSeq: 2, attemptSeq: 1, budgetLedgerSeq: 1 },
+        targetCounters: { stepSeq: 3, attemptSeq: 1, budgetLedgerSeq: 1 },
+        sourceLeaseRef: claim.result.leaseId,
+        targetLeaseRef: 'lease:m2',
+        sourceManifestRef: 'man:m1',
+        targetManifestRef: 'man:m2',
+      };
+      const mcpFirst = await executeProviderContinuityDrill(bus, mcpInput, runtimeDeps);
+      expect(mcpFirst.replayed).toBe(false);
+      expect(mcpFirst.result.blocked).toBe(false);
+      expect(mcpFirst.result.drill.verdict).toBe('PASS');
+      expect(mcpListToolsCalls).toBe(1);
+      expect(mcpCallToolCalls).toBe(0);
+
+      const mcpReplay = await executeProviderContinuityDrill(bus, mcpInput, runtimeDeps);
+      expect(mcpReplay.replayed).toBe(true);
+      expect(mcpReplay.result).toEqual(mcpFirst.result);
+      expect(mcpListToolsCalls).toBe(1);
+
+      await expectOpcErrorCode(
+        executeProviderContinuityDrill(
+          bus,
+          { ...mcpInput, currentMcpGeneration: 3 },
+          runtimeDeps,
+        ),
+        'IDEMPOTENCY_CONFLICT',
+      );
+      expect(mcpListToolsCalls).toBe(1);
+
+      // 4. Stop company -> cross-operation ReconcileFact replay & IDEMPOTENCY_CONFLICT still perform ZERO gateway/MCP I/O!
+      await stopCompany(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'f009-stop',
+        reason: 'Verify stopped replay zero-IO',
+      });
+      const provStoppedReplay = await executeProviderContinuityDrill(bus, provInput, runtimeDeps);
+      expect(provStoppedReplay.replayed).toBe(true);
+      expect(mcpListToolsCalls).toBe(1);
+      expect(primaryInvokeCalls).toBe(1);
+      expect(fallbackInvokeCalls).toBe(1);
+
+      const mcpStoppedReplay = await executeProviderContinuityDrill(bus, mcpInput, runtimeDeps);
+      expect(mcpStoppedReplay.replayed).toBe(true);
+      expect(mcpListToolsCalls).toBe(1);
+
+      await expectOpcErrorCode(
+        executeProviderContinuityDrill(
+          bus,
+          { ...provInput, targetManifestRef: 'man:stopped-tamper' },
+          runtimeDeps,
+        ),
+        'IDEMPOTENCY_CONFLICT',
+      );
+      expect(primaryInvokeCalls).toBe(1);
+      expect(fallbackInvokeCalls).toBe(1);
+      expect(mcpListToolsCalls).toBe(1);
+      expect(mcpCallToolCalls).toBe(0);
+    });
+  });
+
+  it('B3 F-002 (Round 3): enforces plan-bound failover (no HTTP modelGateway substitution), checkpoint/lease fencing, MCP new-generation handover & duplicate-retry rejection, and WORKER_DRAIN claim blocking + unblock', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const bus = new CommandBus(pool);
+      const seeded = await bootstrapCompany(pool, {
+        companyName: 'Round3 Continuity Hardening Corp',
+        capMicroUsd: microUsd(30_000_000n),
+        quotaPolicy: DEFAULT_QUOTA,
+        idempotencyKey: 'r3-boot',
+      });
+      const approver = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'r3-approver',
+        orgId: seeded.rootOrgId,
+        kind: 'human',
+        name: 'R3 Approver',
+        permissions: ['action.approve', 'capability.publish', 'view.query'],
+      });
+      const worker = await createPrincipal(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'r3-worker',
+        orgId: seeded.rootOrgId,
+        kind: 'agent',
+        name: 'R3 Worker',
+        agentLifecycle: 'ACTIVE',
+        permissions: [
+          'task.create',
+          'task.transition',
+          'step.claim',
+          'step.result.submit',
+          'action.prepare',
+          'action.commit',
+          'view.query',
+        ],
+      });
+      const acct = await registerProviderAccount(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'r3-acct',
+        providerName: 'openai',
+        accountFingerprint: 'fp-r3-1',
+        credentialRef: 'vault://r3/1',
+      });
+      const plan = await registerContinuityPlan(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'r3-plan',
+        providerKey: 'openai-r3',
+        primaryAccountId: acct.result.providerAccountId,
+        fallbackTargets: [
+          {
+            targetKey: 'anthropic-fb',
+            providerKey: 'anthropic',
+            failoverMode: 'REBUILD',
+          },
+        ],
+        max429BackoffMs: 5_000,
+        emergencyReserveSlots: 1,
+        agingThresholdSeconds: 60,
+      });
+
+      // --- A. PROVIDER_DISCONNECT plan-bound failover & HTTP no-substitution ---
+      // A1. Primary succeeds -> FAIL (provider_primary_did_not_fail), fallback NOT invoked
+      const healthyPrimary = new MockModelProvider({ providerId: 'openai-healthy' });
+      const validFallbackUnused = new MockModelProvider({ providerId: 'anthropic-unused' });
+      const primaryOkFail = await executeProviderContinuityDrill(
+        bus,
+        {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'r3-prov-primary-ok',
+          planId: plan.result.planId,
+          drillKind: 'PROVIDER_DISCONNECT',
+          failureCause: 'PROVIDER_OUTAGE',
+          requestedFailoverMode: 'REBUILD',
+          accountSwitchAttempted: false,
+          sourceCounters: { stepSeq: 1, attemptSeq: 1, budgetLedgerSeq: 1 },
+          targetCounters: { stepSeq: 2, attemptSeq: 1, budgetLedgerSeq: 1 },
+          sourceLeaseRef: 'lease:r3-1',
+          targetLeaseRef: 'lease:r3-2',
+          sourceManifestRef: 'man:r3-1',
+          targetManifestRef: 'man:r3-2',
+        },
+        {
+          primaryModelGateway: healthyPrimary,
+          fallbackModelGateway: validFallbackUnused,
+        },
+      );
+      expect(primaryOkFail.result.blocked).toBe(true);
+      expect(primaryOkFail.result.drill.verdict).toBe('FAIL');
+      expect(primaryOkFail.result.drill.evidence['reasons']).toContain(
+        'provider_primary_did_not_fail',
+      );
+      expect(validFallbackUnused.getCalls()).toHaveLength(0);
+
+      // A2. Fallback matches primary providerId -> FAIL (provider_fallback_not_distinct_from_primary)
+      const sameProviderFail = await executeProviderContinuityDrill(
+        bus,
+        {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'r3-prov-same-provider',
+          planId: plan.result.planId,
+          drillKind: 'PROVIDER_DISCONNECT',
+          failureCause: 'PROVIDER_OUTAGE',
+          requestedFailoverMode: 'REBUILD',
+          accountSwitchAttempted: false,
+          sourceCounters: { stepSeq: 1, attemptSeq: 1, budgetLedgerSeq: 1 },
+          targetCounters: { stepSeq: 2, attemptSeq: 1, budgetLedgerSeq: 1 },
+          sourceLeaseRef: 'lease:r3-1',
+          targetLeaseRef: 'lease:r3-3',
+          sourceManifestRef: 'man:r3-1',
+          targetManifestRef: 'man:r3-3',
+        },
+        {
+          primaryModelGateway: new MockModelProvider({ providerId: 'anthropic', faultMode: 'error' }),
+          fallbackModelGateway: new MockModelProvider({ providerId: 'anthropic' }),
+        },
+      );
+      expect(sameProviderFail.result.blocked).toBe(true);
+      expect(sameProviderFail.result.drill.verdict).toBe('FAIL');
+      expect(sameProviderFail.result.drill.evidence['reasons']).toContain(
+        'provider_fallback_not_distinct_from_primary',
+      );
+
+      // A3. Fallback does not match plan.fallbackTargets -> FAIL (provider_fallback_not_in_plan)
+      const offPlanFail = await executeProviderContinuityDrill(
+        bus,
+        {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'r3-prov-off-plan',
+          planId: plan.result.planId,
+          drillKind: 'PROVIDER_DISCONNECT',
+          failureCause: 'PROVIDER_OUTAGE',
+          requestedFailoverMode: 'REBUILD',
+          accountSwitchAttempted: false,
+          sourceCounters: { stepSeq: 1, attemptSeq: 1, budgetLedgerSeq: 1 },
+          targetCounters: { stepSeq: 2, attemptSeq: 1, budgetLedgerSeq: 1 },
+          sourceLeaseRef: 'lease:r3-1',
+          targetLeaseRef: 'lease:r3-4',
+          sourceManifestRef: 'man:r3-1',
+          targetManifestRef: 'man:r3-4',
+        },
+        {
+          primaryModelGateway: new MockModelProvider({ providerId: 'openai-down', faultMode: 'error' }),
+          fallbackModelGateway: new MockModelProvider({ providerId: 'cohere-unconfigured' }),
+        },
+      );
+      expect(offPlanFail.result.blocked).toBe(true);
+      expect(offPlanFail.result.drill.verdict).toBe('FAIL');
+      expect(offPlanFail.result.drill.evidence['reasons']).toContain(
+        'provider_fallback_not_in_plan',
+      );
+
+      // A4. HTTP route with modelGateway ONLY (no fallbackModelGateway) MUST NOT substitute modelGateway -> FAIL!
+      const singlePrimaryOnly = new MockModelProvider({
+        providerId: 'openai-down',
+        faultMode: 'error',
+      });
+      const httpNoFallbackApp = createOpcServer({
+        pool,
+        bus,
+        modelGateway: singlePrimaryOnly,
+      });
+      try {
+        const httpNoFallbackRes = await httpNoFallbackApp.inject({
+          method: 'POST',
+          url: `/api/continuity/plans/${plan.result.planId}/drills`,
+          headers: { authorization: `Bearer ${seeded.founderToken!}` },
+          payload: {
+            drillKind: 'PROVIDER_DISCONNECT',
+            failureCause: 'PROVIDER_OUTAGE',
+            requestedFailoverMode: 'REBUILD',
+            accountSwitchAttempted: false,
+            sourceCounters: { stepSeq: 1, attemptSeq: 1, budgetLedgerSeq: 1 },
+            targetCounters: { stepSeq: 2, attemptSeq: 1, budgetLedgerSeq: 1 },
+            sourceLeaseRef: 'lease:r3-http-1',
+            targetLeaseRef: 'lease:r3-http-2',
+            sourceManifestRef: 'man:r3-http-1',
+            targetManifestRef: 'man:r3-http-2',
+            idempotencyKey: 'r3-http-no-fallback',
+          },
+        });
+        expect(httpNoFallbackRes.statusCode).toBe(201);
+        const parsedHttp = httpNoFallbackRes.json() as {
+          blocked: boolean;
+          drill: { verdict: string; evidence: { reasons: string[] } };
+        };
+        expect(parsedHttp.blocked).toBe(true);
+        expect(parsedHttp.drill.verdict).toBe('FAIL');
+        expect(parsedHttp.drill.evidence.reasons).toContain(
+          'provider_disconnect_unverified_no_fallback_probe_or_checkpoint',
+        );
+        expect(singlePrimaryOnly.getCalls()).toHaveLength(1);
+      } finally {
+        await httpNoFallbackApp.close();
+      }
+
+      // A5. Failing primary + distinct plan-configured fallbackModelGateway -> PASS!
+      const planMatchedPass = await executeProviderContinuityDrill(
+        bus,
+        {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'r3-prov-live-pass',
+          planId: plan.result.planId,
+          drillKind: 'PROVIDER_DISCONNECT',
+          failureCause: 'PROVIDER_OUTAGE',
+          requestedFailoverMode: 'REBUILD',
+          accountSwitchAttempted: false,
+          sourceCounters: { stepSeq: 1, attemptSeq: 1, budgetLedgerSeq: 1 },
+          targetCounters: { stepSeq: 2, attemptSeq: 1, budgetLedgerSeq: 1 },
+          sourceLeaseRef: 'lease:r3-5',
+          targetLeaseRef: 'lease:r3-6',
+          sourceManifestRef: 'man:r3-5',
+          targetManifestRef: 'man:r3-6',
+        },
+        {
+          primaryModelGateway: new MockModelProvider({ providerId: 'openai-down', faultMode: 'error' }),
+          fallbackModelGateway: new MockModelProvider({ providerId: 'anthropic-live' }),
+        },
+      );
+      expect(planMatchedPass.result.blocked).toBe(false);
+      expect(planMatchedPass.result.drill.verdict).toBe('PASS');
+      expect(planMatchedPass.result.drill.evidence['runtimeProbe']).toMatchObject({
+        liveFailoverVerified: true,
+        matchedFallbackTargetKey: 'anthropic-fb',
+        fallbackMatchesPlan: true,
+        fallbackDistinctFromPrimary: true,
+      });
+
+      // --- B. Checkpoint & Fenced Lease Verification (PROVIDER_DISCONNECT) ---
+      const cpTask = await createTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'r3-cp-task',
+        orgId: seeded.rootOrgId,
+        title: 'Checkpoint Verification Task',
+        steps: [
+          { stepKey: 's1', title: 'CP Step 1', executionTier: 'T1', capabilityRef: 'cap:ext' },
+          { stepKey: 's2', title: 'CP Step 2' },
+        ],
+      });
+      await transitionTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        taskId: cpTask.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: 'r3-cp-ready',
+      });
+      await transitionTask(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        taskId: cpTask.result.taskId,
+        targetStatus: 'ACTIVE',
+        expectedVersion: 2,
+        idempotencyKey: 'r3-cp-act',
+      });
+      const cpStep1Id = cpTask.result.steps[0]!.stepId;
+      const cpStep2Id = cpTask.result.steps[1]!.stepId;
+      const cpClaim = await claimStep(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: worker.result.principalId,
+        stepId: cpStep1Id,
+        idempotencyKey: 'r3-cp-claim',
+      });
+      const cpSaved = await submitStepOutcome(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: worker.result.principalId,
+        idempotencyKey: 'r3-cp-save',
+        kind: 'checkpoint',
+        stepId: cpStep1Id,
+        runId: cpClaim.result.runId,
+        leaseId: cpClaim.result.leaseId,
+        fencingEpoch: cpClaim.result.fencingEpoch,
+        payload: { progress: 50 },
+      });
+      if (cpSaved.result.kind !== 'checkpoint') {
+        throw new Error(`Expected checkpoint outcome, got ${cpSaved.result.kind}`);
+      }
+      const savedCheckpointId = cpSaved.result.checkpointId;
+
+      // B1. Unrelated/mismatched checkpointId -> FAIL (provider_checkpoint_not_found)
+      const mismatchedCpFail = await executeProviderContinuityDrill(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'r3-cp-mismatch',
+        planId: plan.result.planId,
+        drillKind: 'PROVIDER_DISCONNECT',
+        failureCause: 'PROVIDER_OUTAGE',
+        requestedFailoverMode: 'REBUILD',
+        accountSwitchAttempted: false,
+        checkpointId: savedCheckpointId,
+        affectedStepId: cpStep2Id,
+        sourceCounters: { stepSeq: 2, attemptSeq: 1, budgetLedgerSeq: 1 },
+        targetCounters: { stepSeq: 3, attemptSeq: 1, budgetLedgerSeq: 1 },
+        sourceLeaseRef: cpClaim.result.leaseId,
+        targetLeaseRef: 'lease:r3-cp-mismatch',
+        sourceManifestRef: 'man:r3-cp-1',
+        targetManifestRef: 'man:r3-cp-2',
+      });
+      expect(mismatchedCpFail.result.blocked).toBe(true);
+      expect(mismatchedCpFail.result.drill.verdict).toBe('FAIL');
+      expect(mismatchedCpFail.result.drill.evidence['reasons']).toContain(
+        'provider_checkpoint_not_found',
+      );
+
+      // B2. Matching checkpointId whose lease is still active/unfenced -> FAIL (provider_checkpoint_prior_lease_not_fenced)
+      const unfencedCpFail = await executeProviderContinuityDrill(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'r3-cp-unfenced',
+        planId: plan.result.planId,
+        drillKind: 'PROVIDER_DISCONNECT',
+        failureCause: 'PROVIDER_OUTAGE',
+        requestedFailoverMode: 'REBUILD',
+        accountSwitchAttempted: false,
+        checkpointId: savedCheckpointId,
+        affectedStepId: cpStep1Id,
+        affectedRunId: cpClaim.result.runId,
+        sourceCounters: { stepSeq: 2, attemptSeq: 1, budgetLedgerSeq: 1 },
+        targetCounters: { stepSeq: 3, attemptSeq: 1, budgetLedgerSeq: 1 },
+        sourceLeaseRef: cpClaim.result.leaseId,
+        targetLeaseRef: 'lease:r3-cp-unfenced',
+        sourceManifestRef: 'man:r3-cp-1',
+        targetManifestRef: 'man:r3-cp-3',
+      });
+      expect(unfencedCpFail.result.blocked).toBe(true);
+      expect(unfencedCpFail.result.drill.verdict).toBe('FAIL');
+      expect(unfencedCpFail.result.drill.evidence['reasons']).toContain(
+        'provider_checkpoint_prior_lease_not_fenced',
+      );
+
+      // --- C. MCP_DISCONNECT new-generation handover, listTools failure, DB grant & duplicate-retry rejection ---
+      const prep = await prepareAction(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: worker.result.principalId,
+        idempotencyKey: 'r3-mcp-prep',
+        taskId: cpTask.result.taskId,
+        stepId: cpStep1Id,
+        runId: cpClaim.result.runId,
+        capabilityRef: 'cap:ext',
+        businessKey: 'bk-r3-mcp-unk',
+        params: { y: 2 },
+        requiresApproval: true,
+      });
+      const appr = await approveAction(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: approver.result.principalId,
+        idempotencyKey: 'r3-mcp-appr',
+        actionIntentId: prep.result.actionIntentId,
+        expectedParamsHash: prep.result.paramsHash,
+      });
+      const committed = await commitAction(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: worker.result.principalId,
+        idempotencyKey: 'r3-mcp-commit',
+        actionIntentId: prep.result.actionIntentId,
+        leaseId: cpClaim.result.leaseId,
+        fencingEpoch: cpClaim.result.fencingEpoch,
+        approvalId: appr.result.approvalId,
+      });
+      await markAttemptHandoff(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: worker.result.principalId,
+        idempotencyKey: 'r3-mcp-handoff',
+        dispatchAttemptId: committed.result.dispatchAttemptId,
+        leaseId: cpClaim.result.leaseId,
+        fencingEpoch: cpClaim.result.fencingEpoch,
+      });
+      await recordAttemptOutcome(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: worker.result.principalId,
+        idempotencyKey: 'r3-mcp-unk',
+        dispatchAttemptId: committed.result.dispatchAttemptId,
+        outcome: 'UNKNOWN',
+        errorDetail: 'MCP server disconnected mid-dispatch',
+      });
+
+      const healthyMcp = new ManagedMcpGateway();
+      const rejectingMcp: McpGatewayPort = {
+        async listTools() {
+          throw new Error('MCP reconnect failed');
+        },
+        async callTool() {
+          throw new Error('MCP reconnect failed');
+        },
+      };
+
+      // C1. currentMcpGeneration <= previousMcpGeneration -> FAIL
+      const mcpStaleGenFail = await executeProviderContinuityDrill(
+        bus,
+        {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'r3-mcp-stale-gen',
+          planId: plan.result.planId,
+          drillKind: 'MCP_DISCONNECT',
+          failureCause: 'TOOL_FAILURE',
+          requestedFailoverMode: 'REBUILD',
+          accountSwitchAttempted: false,
+          unknownAttemptId: committed.result.dispatchAttemptId,
+          previousMcpGeneration: 4,
+          currentMcpGeneration: 4,
+          sourceCounters: { stepSeq: 3, attemptSeq: 1, budgetLedgerSeq: 1 },
+          targetCounters: { stepSeq: 4, attemptSeq: 1, budgetLedgerSeq: 1 },
+          sourceLeaseRef: cpClaim.result.leaseId,
+          targetLeaseRef: 'lease:r3-mcp-1',
+          sourceManifestRef: 'man:r3-m1',
+          targetManifestRef: 'man:r3-m2',
+        },
+        { mcpGateway: healthyMcp },
+      );
+      expect(mcpStaleGenFail.result.blocked).toBe(true);
+      expect(mcpStaleGenFail.result.drill.verdict).toBe('FAIL');
+      expect(mcpStaleGenFail.result.drill.evidence['reasons']).toContain(
+        'mcp_generation_not_incremented',
+      );
+
+      // C2. listTools() rejects -> FAIL
+      const mcpRejectFail = await executeProviderContinuityDrill(
+        bus,
+        {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'r3-mcp-reject',
+          planId: plan.result.planId,
+          drillKind: 'MCP_DISCONNECT',
+          failureCause: 'TOOL_FAILURE',
+          requestedFailoverMode: 'REBUILD',
+          accountSwitchAttempted: false,
+          unknownAttemptId: committed.result.dispatchAttemptId,
+          previousMcpGeneration: 4,
+          currentMcpGeneration: 5,
+          sourceCounters: { stepSeq: 3, attemptSeq: 1, budgetLedgerSeq: 1 },
+          targetCounters: { stepSeq: 4, attemptSeq: 1, budgetLedgerSeq: 1 },
+          sourceLeaseRef: cpClaim.result.leaseId,
+          targetLeaseRef: 'lease:r3-mcp-2',
+          sourceManifestRef: 'man:r3-m1',
+          targetManifestRef: 'man:r3-m3',
+        },
+        { mcpGateway: rejectingMcp },
+      );
+      expect(mcpRejectFail.result.blocked).toBe(true);
+      expect(mcpRejectFail.result.drill.verdict).toBe('FAIL');
+      expect(mcpRejectFail.result.drill.evidence['reasons']).toContain('mcp_reconnect_probe_failed');
+
+      // C3. Healthy listTools() + generation incremented + DB grant + untouched UNKNOWN attempt -> PASS!
+      const mcpPass = await executeProviderContinuityDrill(
+        bus,
+        {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'r3-mcp-pass',
+          planId: plan.result.planId,
+          drillKind: 'MCP_DISCONNECT',
+          failureCause: 'TOOL_FAILURE',
+          requestedFailoverMode: 'REBUILD',
+          accountSwitchAttempted: false,
+          unknownAttemptId: committed.result.dispatchAttemptId,
+          previousMcpGeneration: 4,
+          currentMcpGeneration: 5,
+          sourceCounters: { stepSeq: 3, attemptSeq: 1, budgetLedgerSeq: 1 },
+          targetCounters: { stepSeq: 4, attemptSeq: 2, budgetLedgerSeq: 1 },
+          sourceLeaseRef: cpClaim.result.leaseId,
+          targetLeaseRef: 'lease:r3-mcp-3',
+          sourceManifestRef: 'man:r3-m1',
+          targetManifestRef: 'man:r3-m4',
+        },
+        { mcpGateway: healthyMcp },
+      );
+      expect(mcpPass.result.blocked).toBe(false);
+      expect(mcpPass.result.drill.verdict).toBe('PASS');
+      expect(mcpPass.result.drill.unknownActionsPreserved).toBe(true);
+      expect(mcpPass.result.drill.duplicateSendsPrevented).toBe(true);
+      expect(mcpPass.result.drill.evidence['runtimeProbe']).toMatchObject({
+        drillKind: 'MCP_DISCONNECT',
+        verified: true,
+        mcpGenerationVerified: true,
+        dbAuthVerified: true,
+        mcpUnknownAttemptVerified: true,
+        preservedUnknownDispatchAttemptIds: [committed.result.dispatchAttemptId],
+      });
+
+      // C4. Duplicate retry dispatch_attempt for the same action_intent_id -> FAIL (mcp_duplicate_retry_detected)!
+      await pool.query(
+        `INSERT INTO opc.dispatch_attempt (
+           company_id, id, action_intent_id, task_id, step_id, run_id, lease_id,
+           producer_principal_id, attempt_no, status, stop_epoch
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 2, 'NOT_SENT', 0)`,
+        [
+          seeded.companyId,
+          randomUUID(),
+          prep.result.actionIntentId,
+          cpTask.result.taskId,
+          cpStep1Id,
+          cpClaim.result.runId,
+          cpClaim.result.leaseId,
+          worker.result.principalId,
+        ],
+      );
+      const mcpDupRetryFail = await executeProviderContinuityDrill(
+        bus,
+        {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'r3-mcp-dup-retry',
+          planId: plan.result.planId,
+          drillKind: 'MCP_DISCONNECT',
+          failureCause: 'TOOL_FAILURE',
+          requestedFailoverMode: 'REBUILD',
+          accountSwitchAttempted: false,
+          unknownAttemptId: committed.result.dispatchAttemptId,
+          previousMcpGeneration: 5,
+          currentMcpGeneration: 6,
+          sourceCounters: { stepSeq: 3, attemptSeq: 1, budgetLedgerSeq: 1 },
+          targetCounters: { stepSeq: 4, attemptSeq: 2, budgetLedgerSeq: 1 },
+          sourceLeaseRef: cpClaim.result.leaseId,
+          targetLeaseRef: 'lease:r3-mcp-4',
+          sourceManifestRef: 'man:r3-m1',
+          targetManifestRef: 'man:r3-m5',
+        },
+        { mcpGateway: healthyMcp },
+      );
+      expect(mcpDupRetryFail.result.blocked).toBe(true);
+      expect(mcpDupRetryFail.result.drill.verdict).toBe('FAIL');
+      expect(mcpDupRetryFail.result.drill.duplicateSendsPrevented).toBe(false);
+      expect(mcpDupRetryFail.result.drill.evidence['reasons']).toContain(
+        'mcp_duplicate_retry_detected',
+      );
+
+      // --- D. WORKER_DRAIN: drainWorker: false fails; drainWorker: true fences lease, blocks claims, rejects claimStep with FORBIDDEN, and checkpoint drill passes! ---
+      const drainFalse = await executeProviderContinuityDrill(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'r3-drain-false',
+        planId: plan.result.planId,
+        drillKind: 'WORKER_DRAIN',
+        failureCause: 'PROVIDER_OUTAGE',
+        requestedFailoverMode: 'REBUILD',
+        accountSwitchAttempted: false,
+        drainedWorkerPrincipalId: worker.result.principalId,
+        drainWorker: false,
+        sourceCounters: { stepSeq: 4, attemptSeq: 2, budgetLedgerSeq: 1 },
+        targetCounters: { stepSeq: 4, attemptSeq: 2, budgetLedgerSeq: 1 },
+        sourceLeaseRef: cpClaim.result.leaseId,
+        targetLeaseRef: 'lease:r3-drain-0',
+        sourceManifestRef: 'man:r3-d0',
+        targetManifestRef: 'man:r3-d1',
+      });
+      expect(drainFalse.result.blocked).toBe(true);
+      expect(drainFalse.result.drill.verdict).toBe('FAIL');
+      expect(drainFalse.result.workerDrain!.cleanDrain).toBe(false);
+      expect(drainFalse.result.workerDrain!.newClaimsBlocked).toBe(false);
+
+      const drainTrue = await executeProviderContinuityDrill(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'r3-drain-true',
+        planId: plan.result.planId,
+        drillKind: 'WORKER_DRAIN',
+        failureCause: 'PROVIDER_OUTAGE',
+        requestedFailoverMode: 'REBUILD',
+        accountSwitchAttempted: false,
+        drainedWorkerPrincipalId: worker.result.principalId,
+        drainWorker: true,
+        sourceCounters: { stepSeq: 4, attemptSeq: 2, budgetLedgerSeq: 1 },
+        targetCounters: { stepSeq: 5, attemptSeq: 2, budgetLedgerSeq: 1 },
+        sourceLeaseRef: cpClaim.result.leaseId,
+        targetLeaseRef: 'lease:r3-drain-1',
+        sourceManifestRef: 'man:r3-d1',
+        targetManifestRef: 'man:r3-d2',
+      });
+      expect(drainTrue.result.blocked).toBe(false);
+      expect(drainTrue.result.drill.verdict).toBe('PASS');
+      expect(drainTrue.result.workerDrain!.cleanDrain).toBe(true);
+      expect(drainTrue.result.workerDrain!.fencedLeaseCount).toBe(1);
+      expect(drainTrue.result.workerDrain!.newClaimsBlocked).toBe(true);
+      expect(drainTrue.result.workerDrain!.blockedWorkerPrincipalIds).toEqual([
+        worker.result.principalId,
+      ]);
+
+      const principalRowAfterDrain = await pool.query<{
+        readonly claims_blocked: boolean;
+        readonly agent_lifecycle: string | null;
+      }>(
+        'SELECT claims_blocked, agent_lifecycle FROM opc.principal WHERE company_id = $1 AND id = $2',
+        [seeded.companyId, worker.result.principalId],
+      );
+      expect(principalRowAfterDrain.rows[0]).toEqual({
+        claims_blocked: true,
+        agent_lifecycle: 'SUSPENDED',
+      });
+
+      // Now that cpClaim's lease is fenced, the checkpoint-based PROVIDER_DISCONNECT drill PASSES!
+      const fencedCpPass = await executeProviderContinuityDrill(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'r3-cp-fenced-pass',
+        planId: plan.result.planId,
+        drillKind: 'PROVIDER_DISCONNECT',
+        failureCause: 'PROVIDER_OUTAGE',
+        requestedFailoverMode: 'REBUILD',
+        accountSwitchAttempted: false,
+        checkpointId: savedCheckpointId,
+        affectedStepId: cpStep1Id,
+        affectedRunId: cpClaim.result.runId,
+        sourceCounters: { stepSeq: 5, attemptSeq: 2, budgetLedgerSeq: 1 },
+        targetCounters: { stepSeq: 6, attemptSeq: 2, budgetLedgerSeq: 1 },
+        sourceLeaseRef: cpClaim.result.leaseId,
+        targetLeaseRef: 'lease:r3-cp-fenced',
+        sourceManifestRef: 'man:r3-cp-1',
+        targetManifestRef: 'man:r3-cp-4',
+      });
+      expect(fencedCpPass.result.blocked).toBe(false);
+      expect(fencedCpPass.result.drill.verdict).toBe('PASS');
+      expect(fencedCpPass.result.drill.evidence['runtimeProbe']).toMatchObject({
+        checkpointEvidenceVerified: true,
+        checkpointLeaseFenced: true,
+        checkpointId: savedCheckpointId,
+        checkpointStepId: cpStep1Id,
+        checkpointRunId: cpClaim.result.runId,
+      });
+
+      // Actual claimStep by drained worker on cpStep2Id is REJECTED with FORBIDDEN!
+      await expectOpcErrorCode(
+        claimStep(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: worker.result.principalId,
+          stepId: cpStep2Id,
+          idempotencyKey: 'r3-claim-while-drained',
+        }),
+        'FORBIDDEN',
+      );
+
+      // unblockDrainedWorkerClaims re-enables claiming cleanly!
+      const unblockRes = await unblockDrainedWorkerClaims(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'r3-unblock-worker',
+        workerPrincipalId: worker.result.principalId,
+      });
+      expect(unblockRes.result.claimsBlocked).toBe(false);
+      expect(unblockRes.result.agentLifecycle).toBe('ACTIVE');
+
+      const claimAfterUnblock = await claimStep(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: worker.result.principalId,
+        stepId: cpStep2Id,
+        idempotencyKey: 'r3-claim-after-unblock',
+      });
+      expect(claimAfterUnblock.result.stepId).toBe(cpStep2Id);
     });
   });
 });

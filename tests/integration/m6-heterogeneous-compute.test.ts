@@ -1,5 +1,7 @@
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
+import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import {
   acquireComputeLease,
@@ -31,6 +33,8 @@ import {
 } from '../../packages/shared/src/index.js';
 
 type TestPool = Parameters<Parameters<typeof withIsolatedTestDb>[1]>[0];
+
+const execFileAsync = promisify(execFile);
 
 const REPO_MIGRATIONS_DIR = resolve(process.cwd(), 'migrations');
 
@@ -1000,7 +1004,7 @@ describe('M6 Task 4: Heterogeneous Compute Pools, Node Fencing, Atomic GPU Lease
       );
       expect(await countDeniedAudits(pool, seeded.companyId)).toBe(deniesStart + 1);
 
-      // Observe healthy LOCAL_ONLY pool
+      // Observe healthy LOCAL_ONLY pool & register bound service node
       await updateComputePoolObservation(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: hostSvc.result.principalId,
@@ -1011,6 +1015,17 @@ describe('M6 Task 4: Heterogeneous Compute Pools, Node Fencing, Atomic GPU Lease
         observedSlots: 4,
         observedTempCelsius: 62,
         capacityEvidenceRef: 'nvidia-smi://airgap/t1',
+      });
+      const rcNode = await registerComputeNode(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: hostSvc.result.principalId,
+        idempotencyKey: 'rc-node-local-only',
+        poolId: localOnlyPool.result.poolId,
+        servicePrincipalId: hostSvc.result.principalId,
+        deploymentVersion: 'v1.0.0',
+        failureDomain: 'rack-rc-1',
+        bootNonce: 'rc-boot-nonce-1',
+        activeSessionRef: 'rc-sess-1',
       });
 
       // Validation: both requiredVramMb=0 and requiredSlots=0 rejected
@@ -1036,6 +1051,7 @@ describe('M6 Task 4: Heterogeneous Compute Pools, Node Fencing, Atomic GPU Lease
         actorPrincipalId: agent.result.principalId,
         idempotencyKey: 'rc-lease-normal-3',
         poolId: localOnlyPool.result.poolId,
+        nodeId: rcNode.result.nodeId,
         holderPrincipalId: agent.result.principalId,
         taskId: tId,
         stepId: sId,
@@ -1056,6 +1072,7 @@ describe('M6 Task 4: Heterogeneous Compute Pools, Node Fencing, Atomic GPU Lease
         actorPrincipalId: agent.result.principalId,
         idempotencyKey: 'rc-lease-normal-3',
         poolId: localOnlyPool.result.poolId,
+        nodeId: rcNode.result.nodeId,
         holderPrincipalId: agent.result.principalId,
         taskId: tId,
         stepId: sId,
@@ -1094,6 +1111,7 @@ describe('M6 Task 4: Heterogeneous Compute Pools, Node Fencing, Atomic GPU Lease
         actorPrincipalId: agent.result.principalId,
         idempotencyKey: 'rc-emergency-lease',
         poolId: localOnlyPool.result.poolId,
+        nodeId: null,
         holderPrincipalId: agent.result.principalId,
         requiredVramMb: 4_096,
         requiredSlots: 1,
@@ -1244,15 +1262,59 @@ describe('M6 Task 4: Heterogeneous Compute Pools, Node Fencing, Atomic GPU Lease
         'CONFLICT_CAS',
       );
 
-      // Record verified termination evidence via Docker runtime inspector, then release UNKNOWN_DISCONNECTED lease
-      const terminationEvidence = await recordComputeTerminationEvidence(bus, terminationVerifier, {
+      // Fence rcNode first, prove empty Docker listing fails closed, then verify exited container with all 4 labels
+      await recordComputeHeartbeat(bus, {
         companyId: seeded.companyId,
-        actorPrincipalId: hostSvc.result.principalId,
-        idempotencyKey: 'rc-record-term-evidence',
-        leaseId: normalLease.result.lease.leaseId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'rc-fence-node',
+        nodeId: rcNode.result.nodeId,
+        bootNonce: 'rc-boot-nonce-1',
+        activeSessionRef: 'rc-sess-fenced',
+        nextStatus: 'FENCED',
       });
-      expect(terminationEvidence.result.verifiedStopped).toBe(true);
-      expect(terminationEvidence.result.verifierSource).toBe('docker_runtime_inspect');
+
+      await expectOpcErrorCode(
+        recordComputeTerminationEvidence(bus, terminationVerifier, {
+          companyId: seeded.companyId,
+          actorPrincipalId: hostSvc.result.principalId,
+          idempotencyKey: 'rc-record-term-empty-denied',
+          leaseId: normalLease.result.lease.leaseId,
+        }),
+        'CONFLICT_CAS',
+      );
+
+      const termContainerName = `opc-m6-hc-term-${randomUUID().slice(0, 8)}`;
+      let terminationEvidence: Awaited<ReturnType<typeof recordComputeTerminationEvidence>>;
+      try {
+        await execFileAsync('docker', [
+          'run',
+          '--name',
+          termContainerName,
+          '--network=none',
+          '--label',
+          `opc.compute_lease_id=${normalLease.result.lease.leaseId}`,
+          '--label',
+          `opc.compute_node_id=${normalLease.result.lease.nodeId!}`,
+          '--label',
+          `opc.boot_nonce=${normalLease.result.lease.boundBootNonce!}`,
+          '--label',
+          `opc.workload_ref=${normalLease.result.lease.workloadRef!}`,
+          'python:3.11-alpine',
+          'true',
+        ]);
+
+        // Record verified termination evidence via Docker runtime inspector, then release UNKNOWN_DISCONNECTED lease
+        terminationEvidence = await recordComputeTerminationEvidence(bus, terminationVerifier, {
+          companyId: seeded.companyId,
+          actorPrincipalId: hostSvc.result.principalId,
+          idempotencyKey: 'rc-record-term-evidence',
+          leaseId: normalLease.result.lease.leaseId,
+        });
+        expect(terminationEvidence.result.verifiedStopped).toBe(true);
+        expect(terminationEvidence.result.verifierSource).toBe('docker_runtime_inspect');
+      } finally {
+        await execFileAsync('docker', ['rm', '-f', termContainerName]).catch(() => undefined);
+      }
 
       // Release UNKNOWN_DISCONNECTED lease with verified termination evidence UUID -> frees 12288 MB & 3 slots,
       // computes exact BigInt amortization + largest-remainder allocation (sum + suspense === total)

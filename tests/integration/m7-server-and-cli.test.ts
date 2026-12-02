@@ -17,12 +17,24 @@ import { DockerSandboxRunner, LocalArtifactStore } from '../../packages/gateway/
 import {
   CommandBus,
   bootstrapCompany,
+  claimStep,
   createPrincipal,
+  createTask,
   openEnvelope,
+  settleUsage,
+  submitStepOutcome,
+  transitionTask,
   withIsolatedTestDb,
 } from '../../packages/kernel/src/index.js';
 import { registerTechDebtItem } from '../../packages/operations/src/index.js';
-import { microUsd, type CompanyId, type PrincipalId } from '../../packages/shared/src/index.js';
+import {
+  microUsd,
+  nonNegativeMicroUsd,
+  type CompanyId,
+  type EnvelopeId,
+  type PrincipalId,
+  type SystemChangeProposalId,
+} from '../../packages/shared/src/index.js';
 
 const REPO_MIGRATIONS_DIR = resolve(process.cwd(), 'migrations');
 const CONSOLE_DIR = resolve(process.cwd(), 'apps/console');
@@ -65,6 +77,112 @@ function listManagedContainersByPrefix(prefix: string): string {
     ['ps', '-a', '--filter', 'label=opc.managed=true', '--filter', `name=${prefix}`, '--format', '{{.Names}}'],
     { encoding: 'utf8' },
   ).trim();
+}
+
+async function seedCohortMeasuredUsage(
+  bus: CommandBus,
+  params: {
+    readonly companyId: CompanyId;
+    readonly actorPrincipalId: PrincipalId;
+    readonly envelopeId: EnvelopeId;
+    readonly scopeRef: string;
+    readonly targetHash: string;
+    readonly canaryProposalId?: SystemChangeProposalId;
+    readonly totalAmountMicroUsd: bigint;
+    readonly runCount: number;
+    readonly keyPrefix: string;
+    readonly modelName: string;
+    readonly workloadUnitKey?: string;
+  },
+): Promise<readonly string[]> {
+  const svcWorker = await createPrincipal(bus, {
+    companyId: params.companyId,
+    actorPrincipalId: params.actorPrincipalId,
+    idempotencyKey: `${params.keyPrefix}-svc-worker`,
+    kind: 'service',
+    name: `Cohort Worker ${params.keyPrefix}`,
+    permissions: ['task.create', 'task.transition', 'step.claim', 'step.result.submit', 'usage.settle'],
+  });
+  const workerId = svcWorker.result.principalId;
+  const task = await createTask(bus, {
+    companyId: params.companyId,
+    actorPrincipalId: params.actorPrincipalId,
+    idempotencyKey: `${params.keyPrefix}-task`,
+    title: `Cohort ${params.keyPrefix}`,
+    businessScope: params.scopeRef,
+    envelopeId: params.envelopeId,
+    ...(params.workloadUnitKey !== undefined
+      ? { metadata: { workloadUnitKey: params.workloadUnitKey } }
+      : {}),
+    steps: Array.from({ length: params.runCount }, (_, i) => ({
+      stepKey: `s-${i}`,
+      title: `Cohort step ${i}`,
+      capabilityRef: params.scopeRef,
+      assignedPrincipalId: workerId,
+    })),
+  });
+  await transitionTask(bus, {
+    companyId: params.companyId,
+    actorPrincipalId: params.actorPrincipalId,
+    idempotencyKey: `${params.keyPrefix}-ready`,
+    taskId: task.result.taskId,
+    targetStatus: 'READY',
+    expectedVersion: 1,
+  });
+
+  const perRun = params.totalAmountMicroUsd / BigInt(params.runCount);
+  const remainder = params.totalAmountMicroUsd % BigInt(params.runCount);
+  const usageIds: string[] = [];
+  for (let i = 0; i < params.runCount; i += 1) {
+    const step = task.result.steps[i]!;
+    const amount = i === 0 ? perRun + remainder : perRun;
+    const claimed = await claimStep(bus, {
+      companyId: params.companyId,
+      actorPrincipalId: workerId,
+      idempotencyKey: `${params.keyPrefix}-claim-${i}`,
+      stepId: step.stepId,
+      executedReleaseHash: params.targetHash,
+      ...(params.canaryProposalId !== undefined
+        ? { canaryProposalId: params.canaryProposalId }
+        : {}),
+    });
+    const settled = await settleUsage(bus, {
+      companyId: params.companyId,
+      actorPrincipalId: params.actorPrincipalId,
+      idempotencyKey: `${params.keyPrefix}-settle-${i}`,
+      envelopeId: params.envelopeId,
+      providerAccount: 'openai:main',
+      billLine: `${params.keyPrefix}-bill-${i}`,
+      amountMicroUsd: nonNegativeMicroUsd(amount),
+      modelName: params.modelName,
+      taskId: task.result.taskId,
+      stepId: step.stepId,
+      runId: claimed.result.runId,
+      principalId: workerId,
+      businessScope: params.scopeRef,
+      executedReleaseHash: params.targetHash,
+      metadata: {
+        runId: claimed.result.runId,
+        ...(params.workloadUnitKey !== undefined
+          ? { workloadUnitKey: params.workloadUnitKey }
+          : {}),
+      },
+    });
+    await submitStepOutcome(bus, {
+      kind: 'submit_result',
+      companyId: params.companyId,
+      actorPrincipalId: workerId,
+      taskId: task.result.taskId,
+      stepId: step.stepId,
+      runId: claimed.result.runId,
+      leaseId: claimed.result.leaseId,
+      fencingEpoch: claimed.result.fencingEpoch,
+      idempotencyKey: `${params.keyPrefix}-submit-${i}`,
+      output: { ok: true },
+    });
+    usageIds.push(settled.result.usageEntryId);
+  }
+  return usageIds;
 }
 
 async function seedTenantSignalAndProposal(
@@ -809,13 +927,31 @@ describe('M7 Task 6: Control Plane M7 Self-R&D API, opc CLI & Founder Console v1
         const attId = svcVerify.json.attestation.attestationId;
 
         // Record authoritative DB-derived cost measurements via POST /api/self-rd/cost-measurements
-        const candUsageIdA = randomUUID();
-        await pool.query(
-          `INSERT INTO opc.usage_entry (
-             company_id, id, envelope_id, provider_account, bill_line, amount, model_name, principal_id
-           ) VALUES ($1, $2, $3, 'openai:main', 'm7-auth-cand-bill', 20000, 'candidate-model', $4)`,
-          [companyA.companyId, candUsageIdA, seededA.envelopeId, companyA.founderPrincipalId],
-        );
+        const baseUsageIdsA = await seedCohortMeasuredUsage(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          envelopeId: seededA.envelopeId as EnvelopeId,
+          scopeRef,
+          targetHash: seededA.baselineHash,
+          totalAmountMicroUsd: 320_000n,
+          runCount: 20,
+          keyPrefix: 'm7-auth-base-cohort',
+          modelName: 'gpt-4o-heavy',
+          workloadUnitKey: 'm7-auth-workload',
+        });
+        const candUsageIdsA = await seedCohortMeasuredUsage(bus, {
+          companyId: companyA.companyId,
+          actorPrincipalId: companyA.founderPrincipalId,
+          envelopeId: seededA.envelopeId as EnvelopeId,
+          scopeRef,
+          targetHash: candHashA,
+          canaryProposalId: seededA.proposalId as SystemChangeProposalId,
+          totalAmountMicroUsd: 20_000n,
+          runCount: 20,
+          keyPrefix: 'm7-auth-cand-cohort',
+          modelName: 'candidate-model',
+          workloadUnitKey: 'm7-auth-workload',
+        });
         const baseMeasA = await httpJson<{ measurementId: string }>(
           `${baseUrl}/api/self-rd/cost-measurements`,
           {
@@ -827,13 +963,13 @@ describe('M7 Task 6: Control Plane M7 Self-R&D API, opc CLI & Founder Console v1
               targetHash: seededA.baselineHash,
               workloadUnitKey: 'm7-auth-workload',
               sampleSize: 20,
-              observationWindowSeconds: 60,
+              observationWindowSeconds: 1,
               sourceKind: 'MEASURED_LEDGER',
               maintenanceMicroUsd: '0',
               humanMinutes: 0,
               humanMinutesCostMicroUsd: '0',
-              usageEntryIds: [seededA.usageEntryId],
-              evidenceRefs: [`usage_entry:${seededA.usageEntryId}`],
+              usageEntryIds: [...baseUsageIdsA],
+              evidenceRefs: baseUsageIdsA.map((id) => `usage_entry:${id}`),
               idempotencyKey: 'm7-auth-cost-base',
             },
           },
@@ -851,13 +987,13 @@ describe('M7 Task 6: Control Plane M7 Self-R&D API, opc CLI & Founder Console v1
               proposalId: seededA.proposalId,
               workloadUnitKey: 'm7-auth-workload',
               sampleSize: 20,
-              observationWindowSeconds: 60,
+              observationWindowSeconds: 1,
               sourceKind: 'MEASURED_LEDGER',
               maintenanceMicroUsd: '20000',
               humanMinutes: 0,
               humanMinutesCostMicroUsd: '0',
-              usageEntryIds: [candUsageIdA],
-              evidenceRefs: [`usage_entry:${candUsageIdA}`],
+              usageEntryIds: [...candUsageIdsA],
+              evidenceRefs: candUsageIdsA.map((id) => `usage_entry:${id}`),
               idempotencyKey: 'm7-auth-cost-cand',
             },
           },
@@ -1190,13 +1326,19 @@ describe('M7 Task 6: Control Plane M7 Self-R&D API, opc CLI & Founder Console v1
 
           // 4b. POST /api/self-rd/cost-measurements (BigInt > 2^53 baseline + DB-derived MEASURED_LEDGER candidate)
           const bigBaselineCost = '900719925474099999';
-          const candUsageIdCp = randomUUID();
-          await pool.query(
-            `INSERT INTO opc.usage_entry (
-               company_id, id, envelope_id, provider_account, bill_line, amount, model_name, principal_id
-             ) VALUES ($1, $2, $3, 'openai:main', 'cp-cand-bill', 10000, 'candidate-model', $4)`,
-            [seeded.companyId, candUsageIdCp, envRes.result.envelopeId, proposer.result.principalId],
-          );
+          const candUsageIdsCp = await seedCohortMeasuredUsage(bus, {
+            companyId: seeded.companyId,
+            actorPrincipalId: seeded.founderPrincipalId,
+            envelopeId: envRes.result.envelopeId,
+            scopeRef,
+            targetHash: candidateHash,
+            canaryProposalId: proposalId as SystemChangeProposalId,
+            totalAmountMicroUsd: 10_000n,
+            runCount: 20,
+            keyPrefix: 'm7-cp-cand-cohort',
+            modelName: 'candidate-model',
+            workloadUnitKey: 'cp-norm-workload',
+          });
           const baseMeasCp = await httpJson<{ measurementId: string }>(
             `${baseUrl}/api/self-rd/cost-measurements`,
             {
@@ -1232,13 +1374,13 @@ describe('M7 Task 6: Control Plane M7 Self-R&D API, opc CLI & Founder Console v1
                 proposalId,
                 workloadUnitKey: 'cp-norm-workload',
                 sampleSize: 20,
-                observationWindowSeconds: 60,
+                observationWindowSeconds: 1,
                 sourceKind: 'MEASURED_LEDGER',
                 maintenanceMicroUsd: '15000',
                 humanMinutes: 0,
                 humanMinutesCostMicroUsd: '0',
-                usageEntryIds: [candUsageIdCp],
-                evidenceRefs: [`usage_entry:${candUsageIdCp}`],
+                usageEntryIds: [...candUsageIdsCp],
+                evidenceRefs: candUsageIdsCp.map((id) => `usage_entry:${id}`),
                 idempotencyKey: 'http-cost-cand-cp',
               },
             },
