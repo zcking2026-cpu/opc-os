@@ -1903,7 +1903,12 @@ export class OpcServerBackgroundRuntime {
         ...(reconcilerPrincipalId !== undefined ? { reconcilerPrincipalId } : {}),
         stepId: toStepId(candidate.step_id),
         providerAccountId,
-        constitutionPolicy: 'All external side-effects require deterministic kernel authorization and approval when required.',
+        constitutionPolicy:
+          'All external side-effects require deterministic kernel authorization and approval when required. ' +
+          'Respond ONLY with a single strict JSON object matching one of three schemas (no extra keys): ' +
+          '(1) {"type":"complete","summary":"<concise summary>","outputText":"<final deliverable text>"} ' +
+          '(2) {"type":"call_tool","toolName":"<tool>","args":{}} ' +
+          '(3) {"type":"prepare_action","capabilityRef":"<cap>","businessKey":"<unique-key>","params":{},"requiresApproval":true}.',
         goalAcceptance: candidate.task_goal || candidate.task_title,
         taskContract: `${candidate.task_title} / ${candidate.step_title}`,
         ...(releaseBinding !== null
