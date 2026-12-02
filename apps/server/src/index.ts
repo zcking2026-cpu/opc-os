@@ -18,6 +18,7 @@ import {
   DEFAULT_DR_MIGRATIONS_DIR,
   FileExternalEpochAnchor,
   createEphemeralPgRestoreTarget,
+  resolveDefaultDrAnchorDir,
 } from '@opc/operations';
 import type { Pool } from 'pg';
 import { createOpcServer, type CreateOpcServerDeps } from './app.js';
@@ -204,9 +205,9 @@ export function createProductionServerDepsFromEnv(
   );
 
   const pool = overrides.pool ?? createPgPool(databaseUrl);
-  const drAnchorDir = env['OPC_DR_ANCHOR_DIR']?.trim() || resolve(baseDir, '.opc-dr-anchors');
+  const drAnchorDir = resolveDefaultDrAnchorDir(env, baseDir);
   const drMigrationsDir = env['OPC_MIGRATIONS_DIR']?.trim() || DEFAULT_DR_MIGRATIONS_DIR;
-  const drEpochAnchor = new FileExternalEpochAnchor(resolve(drAnchorDir));
+  const drEpochAnchor = new FileExternalEpochAnchor(drAnchorDir);
   const bus = overrides.bus ?? new CommandBus(pool, { recoveryAuthority: drEpochAnchor });
   const drDeps = {
     epochAnchor: drEpochAnchor,

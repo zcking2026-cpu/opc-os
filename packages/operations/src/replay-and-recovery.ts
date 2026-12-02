@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, rename, rm, stat } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -228,9 +228,38 @@ export interface ExternalRecoveryAuthorityState {
   readonly pendingPriorOwnerFencingTargetId: string | null;
 }
 
+export interface ExternalAuthorityAdvanceTransition {
+  readonly previousState: ExternalRecoveryAuthorityState;
+  readonly nextState: ExternalRecoveryAuthorityState;
+}
+
+export interface FileExternalEpochAnchorOptions {
+  readonly lockLeaseMs?: number | undefined;
+  readonly lockAcquireTimeoutMs?: number | undefined;
+}
+
+/**
+ * Resolves the canonical shared external recovery-authority directory across
+ * production server, production CLI, and direct DR commands.
+ */
+export function resolveDefaultDrAnchorDir(
+  env: NodeJS.ProcessEnv = process.env,
+  baseDir: string = process.cwd(),
+): string {
+  const configured = env['OPC_DR_ANCHOR_DIR']?.trim();
+  if (configured !== undefined && configured.length > 0) {
+    return resolve(configured);
+  }
+  return resolve(baseDir, '.opc-dr-anchors');
+}
+
 export interface ExternalRecoveryEpochAnchorPort {
   readAnchorEpoch(companyId: CompanyId): Promise<number>;
   advanceAnchorEpoch(companyId: CompanyId, minNextEpoch: number): Promise<number>;
+  advanceAnchorEpochTransition?(
+    companyId: CompanyId,
+    minNextEpoch: number,
+  ): Promise<ExternalAuthorityAdvanceTransition>;
   readAuthorityState(companyId: CompanyId): Promise<ExternalRecoveryAuthorityState>;
   commitHandoverOwner(
     companyId: CompanyId,
@@ -872,20 +901,47 @@ function normalizeFsPathForComparison(rawPath: string): string {
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return isErrnoException(err) && err.code === 'EPERM';
+  }
+}
+
 /**
  * Out-of-band file-backed monotonic recovery_epoch anchor stored strictly outside PostgreSQL.
  * Persists a SHA-256-verified JSON envelope using atomic `write temp -> fsync -> rename`.
  */
 export class FileExternalEpochAnchor implements ExternalRecoveryEpochAnchorPort {
   readonly anchorDir: string;
+  readonly #lockLeaseMs: number;
+  readonly #lockAcquireTimeoutMs: number;
   readonly #companyQueues = new Map<string, Promise<unknown>>();
   readonly #heldCompanyLocks = new AsyncLocalStorage<ReadonlySet<string>>();
 
-  constructor(anchorDir: string) {
+  constructor(anchorDir: string, options?: FileExternalEpochAnchorOptions) {
     if (typeof anchorDir !== 'string' || anchorDir.trim().length === 0 || anchorDir.includes('\0')) {
       throw new OpcError('VALIDATION_ERROR', 'FileExternalEpochAnchor anchorDir must be non-empty');
     }
+    const leaseMs = options?.lockLeaseMs ?? 30_000;
+    const timeoutMs = options?.lockAcquireTimeoutMs ?? 15_000;
+    if (!Number.isSafeInteger(leaseMs) || leaseMs < 50) {
+      throw new OpcError('VALIDATION_ERROR', 'FileExternalEpochAnchor lockLeaseMs must be >= 50');
+    }
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 100) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'FileExternalEpochAnchor lockAcquireTimeoutMs must be >= 100',
+      );
+    }
     this.anchorDir = resolve(anchorDir);
+    this.#lockLeaseMs = leaseMs;
+    this.#lockAcquireTimeoutMs = timeoutMs;
   }
 
   #resolveAnchorFilePath(cid: CompanyId): string {
@@ -1119,12 +1175,90 @@ export class FileExternalEpochAnchor implements ExternalRecoveryEpochAnchorPort 
     return join(this.anchorDir, `.${validCid.toLowerCase()}.lock`);
   }
 
+  #resolveReclaimCoordPath(validCid: CompanyId): string {
+    return join(this.anchorDir, `.${validCid.toLowerCase()}.lock.coord`);
+  }
+
+  async #withReclaimCoordinatorLock<T>(validCid: CompanyId, fn: () => Promise<T>): Promise<T> {
+    await mkdir(this.anchorDir, { recursive: true });
+    const coordPath = this.#resolveReclaimCoordPath(validCid);
+    const deadlineMs = Date.now() + Math.min(5_000, this.#lockAcquireTimeoutMs);
+    const coordToken = randomUUID();
+    const localHost = hostname();
+
+    while (true) {
+      try {
+        const coordHandle = await open(coordPath, 'wx');
+        try {
+          await coordHandle.writeFile(
+            JSON.stringify({ token: coordToken, pid: process.pid, host: localHost }),
+            'utf8',
+          );
+          await coordHandle.sync();
+        } finally {
+          await coordHandle.close();
+        }
+        try {
+          return await fn();
+        } finally {
+          try {
+            const raw = await readFile(coordPath, 'utf8');
+            const parsed = JSON.parse(raw) as { readonly token?: unknown };
+            if (parsed.token === coordToken) {
+              await rm(coordPath, { force: true }).catch(() => undefined);
+            }
+          } catch {
+            // Already absent.
+          }
+        }
+      } catch (error) {
+        if (!isErrnoException(error) || error.code !== 'EEXIST') {
+          throw error;
+        }
+        try {
+          const info = await stat(coordPath);
+          if (Date.now() - info.mtimeMs > 5_000) {
+            const raw = await readFile(coordPath, 'utf8').catch(() => '');
+            let ownerAlive = false;
+            try {
+              const parsed = JSON.parse(raw) as { readonly pid?: unknown; readonly host?: unknown };
+              if (
+                parsed.host === localHost &&
+                typeof parsed.pid === 'number' &&
+                isProcessAlive(parsed.pid)
+              ) {
+                ownerAlive = true;
+              }
+            } catch {
+              ownerAlive = false;
+            }
+            if (!ownerAlive) {
+              await rm(coordPath, { force: true }).catch(() => undefined);
+              continue;
+            }
+          }
+        } catch {
+          continue;
+        }
+        if (Date.now() >= deadlineMs) {
+          throw new OpcError(
+            'RESOURCE_BUSY',
+            `Timed out acquiring lock coordinator for company ${validCid}`,
+            { companyId: validCid, coordPath },
+          );
+        }
+        await new Promise((resolveDelay) => setTimeout(resolveDelay, 5));
+      }
+    }
+  }
+
   async #acquireCrossProcessLock(validCid: CompanyId): Promise<() => Promise<void>> {
     await mkdir(this.anchorDir, { recursive: true });
     const lockPath = this.#resolveLockFilePath(validCid);
-    const deadlineMs = Date.now() + 10_000;
-    const staleLockAgeMs = 30_000;
+    const deadlineMs = Date.now() + this.#lockAcquireTimeoutMs;
     const myToken = randomUUID();
+    const localHost = hostname();
+    const renewIntervalMs = Math.max(15, Math.floor(this.#lockLeaseMs / 3));
 
     while (true) {
       try {
@@ -1134,43 +1268,143 @@ export class FileExternalEpochAnchor implements ExternalRecoveryEpochAnchorPort 
             JSON.stringify({
               token: myToken,
               pid: process.pid,
+              host: localHost,
+              leaseMs: this.#lockLeaseMs,
               acquiredAtIso: new Date().toISOString(),
             }),
             'utf8',
           );
           await handle.sync();
-        } finally {
-          await handle.close();
+        } catch (writeErr) {
+          await handle.close().catch(() => undefined);
+          await rm(lockPath, { force: true }).catch(() => undefined);
+          throw writeErr;
         }
-        return async () => {
-          // Ownership-safe release: verify token matches our acquisition before removing.
-          try {
-            const raw = await readFile(lockPath, 'utf8');
-            const parsed = JSON.parse(raw) as { readonly token?: unknown };
-            if (parsed.token !== myToken) {
-              return;
-            }
-            const releaseTrashPath = `${lockPath}.rel.${myToken}`;
-            await rename(lockPath, releaseTrashPath).catch(() => undefined);
-            await rm(releaseTrashPath, { force: true }).catch(() => undefined);
-          } catch {
-            // Lock already absent or reclaimed.
+
+        // Continuously renew lease mtime while the holder is live so long-running
+        // transactions never lose exclusivity after lockLeaseMs (F-003).
+        let released = false;
+        let renewing = false;
+        const renewTimer = setInterval(() => {
+          if (released || renewing) {
+            return;
           }
+          renewing = true;
+          const now = new Date();
+          void handle
+            .utimes(now, now)
+            .catch(() => undefined)
+            .finally(() => {
+              renewing = false;
+            });
+        }, renewIntervalMs);
+        renewTimer.unref();
+
+        return async () => {
+          if (released) {
+            return;
+          }
+          released = true;
+          clearInterval(renewTimer);
+          await this.#withReclaimCoordinatorLock(validCid, async () => {
+            let waitTries = 0;
+            while (renewing && waitTries < 40) {
+              waitTries += 1;
+              await new Promise((r) => setTimeout(r, 5));
+            }
+            let ownedByMe = false;
+            try {
+              const raw = await readFile(lockPath, 'utf8');
+              const parsed = JSON.parse(raw) as { readonly token?: unknown };
+              ownedByMe = parsed.token === myToken;
+            } catch {
+              ownedByMe = false;
+            }
+            await handle.close().catch(() => undefined);
+            if (ownedByMe) {
+              await rm(lockPath, { force: true }).catch(() => undefined);
+            }
+          });
         };
       } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code !== 'EEXIST') {
+        if (!isErrnoException(error) || error.code !== 'EEXIST') {
           throw error;
         }
         try {
           const info = await stat(lockPath);
-          if (Date.now() - info.mtimeMs > staleLockAgeMs) {
-            // Atomic stale-lock reclamation: rename first so only ONE contender can reclaim
-            // the expired lockfile without ever unlinking a fresh replacement lock.
-            const staleTrashPath = `${lockPath}.stale.${randomUUID()}`;
-            await rename(lockPath, staleTrashPath).catch(() => undefined);
-            await rm(staleTrashPath, { force: true }).catch(() => undefined);
-            continue;
+          if (Date.now() - info.mtimeMs > this.#lockLeaseMs) {
+            const raw = await readFile(lockPath, 'utf8').catch(() => '');
+            let parsed: {
+              readonly token?: unknown;
+              readonly pid?: unknown;
+              readonly host?: unknown;
+            } | null = null;
+            try {
+              parsed = JSON.parse(raw) as {
+                readonly token?: unknown;
+                readonly pid?: unknown;
+                readonly host?: unknown;
+              };
+            } catch {
+              parsed = null;
+            }
+            const observedToken =
+              parsed !== null && typeof parsed.token === 'string' ? parsed.token : null;
+            const holderSameHostAlive =
+              parsed !== null &&
+              parsed.host === localHost &&
+              typeof parsed.pid === 'number' &&
+              isProcessAlive(parsed.pid);
+
+            // Never steal a lock owned by a live holder process (F-003).
+            if (!holderSameHostAlive) {
+              // Serialize stale reclamation through the coordinator lock and re-verify
+              // the exact token + liveness before removal so replacement locks can never
+              // be deleted or renamed (F-008).
+              await this.#withReclaimCoordinatorLock(validCid, async () => {
+                let latestInfo;
+                try {
+                  latestInfo = await stat(lockPath);
+                } catch {
+                  return;
+                }
+                if (Date.now() - latestInfo.mtimeMs <= this.#lockLeaseMs) {
+                  return;
+                }
+                const latestRaw = await readFile(lockPath, 'utf8').catch(() => '');
+                let latestParsed: {
+                  readonly token?: unknown;
+                  readonly pid?: unknown;
+                  readonly host?: unknown;
+                } | null = null;
+                try {
+                  latestParsed = JSON.parse(latestRaw) as {
+                    readonly token?: unknown;
+                    readonly pid?: unknown;
+                    readonly host?: unknown;
+                  };
+                } catch {
+                  latestParsed = null;
+                }
+                const latestToken =
+                  latestParsed !== null && typeof latestParsed.token === 'string'
+                    ? latestParsed.token
+                    : null;
+                if (latestToken !== observedToken) {
+                  return;
+                }
+                if (
+                  latestParsed !== null &&
+                  latestParsed.host === localHost &&
+                  typeof latestParsed.pid === 'number' &&
+                  isProcessAlive(latestParsed.pid)
+                ) {
+                  return;
+                }
+                await rm(lockPath, { force: true }).catch(() => undefined);
+              });
+              continue;
+            }
           }
         } catch {
           continue;
@@ -1220,28 +1454,35 @@ export class FileExternalEpochAnchor implements ExternalRecoveryEpochAnchorPort 
     return await this.#runSerialized(validCid, fn);
   }
 
-  async advanceAnchorEpoch(cid: CompanyId, minNextEpoch: number): Promise<number> {
+  async advanceAnchorEpochTransition(
+    cid: CompanyId,
+    minNextEpoch: number,
+  ): Promise<ExternalAuthorityAdvanceTransition> {
     const validCid = companyId(cid);
     const validMinNext = assertNonNegativeSafeInt(minNextEpoch, 'minNextEpoch');
     return await this.#runSerialized(validCid, async () => {
-      const current = await this.readAuthorityState(validCid);
-      const nextEpoch = Math.max(current.recoveryEpoch, validMinNext);
-      const epochAdvanced = nextEpoch > current.recoveryEpoch;
-      const pendingPriorOwner =
-        epochAdvanced
-          ? (current.activeOwnerTargetId ?? current.pendingPriorOwnerFencingTargetId)
-          : current.pendingPriorOwnerFencingTargetId;
-      await this.#writeAuthorityStateAtomic(validCid, {
+      const previousState = await this.readAuthorityState(validCid);
+      const nextEpoch = Math.max(previousState.recoveryEpoch, validMinNext);
+      const epochAdvanced = nextEpoch > previousState.recoveryEpoch;
+      const pendingPriorOwner = epochAdvanced
+        ? (previousState.activeOwnerTargetId ?? previousState.pendingPriorOwnerFencingTargetId)
+        : previousState.pendingPriorOwnerFencingTargetId;
+      const nextState = await this.#writeAuthorityStateAtomic(validCid, {
         recoveryEpoch: nextEpoch,
         // Advancing to a new epoch immediately revokes any prior target ownership until confirmed handover completes.
-        activeOwnerTargetId: epochAdvanced ? null : current.activeOwnerTargetId,
-        activeOwnerEpoch: epochAdvanced ? null : current.activeOwnerEpoch,
-        handoverCompletedAtIso: epochAdvanced ? null : current.handoverCompletedAtIso,
-        previousActiveOwnerEpoch: epochAdvanced ? null : current.previousActiveOwnerEpoch,
+        activeOwnerTargetId: epochAdvanced ? null : previousState.activeOwnerTargetId,
+        activeOwnerEpoch: epochAdvanced ? null : previousState.activeOwnerEpoch,
+        handoverCompletedAtIso: epochAdvanced ? null : previousState.handoverCompletedAtIso,
+        previousActiveOwnerEpoch: epochAdvanced ? null : previousState.previousActiveOwnerEpoch,
         pendingPriorOwnerFencingTargetId: pendingPriorOwner,
       });
-      return nextEpoch;
+      return { previousState, nextState };
     });
+  }
+
+  async advanceAnchorEpoch(cid: CompanyId, minNextEpoch: number): Promise<number> {
+    const transition = await this.advanceAnchorEpochTransition(cid, minNextEpoch);
+    return transition.nextState.recoveryEpoch;
   }
 
   async commitHandoverOwner(
@@ -5311,28 +5552,83 @@ export async function restoreFromBackupBundle(
     );
   }
 
-  // 2. Validate external anchor monotonicity and advance write-ahead BEFORE touching target DB.
-  const authorityBefore = await input.epochAnchor.readAuthorityState(validCompanyId);
+  // 2. Atomically validate external anchor monotonicity and advance write-ahead inside ONE
+  //    fenced transition so no concurrent restore can install an active owner between read and
+  //    write-ahead advance without being captured as the displaced owner requiring confirmation (F-011).
   const backupRecoveryEpoch = parsedManifest.recoveryEpochAtBackup;
-  const priorRecoveryEpoch = Math.max(backupRecoveryEpoch, authorityBefore.recoveryEpoch);
-  const minRequiredAnchorEpoch = priorRecoveryEpoch;
-  if (externalAnchorEpoch < minRequiredAnchorEpoch) {
-    throw new OpcError(
-      'CONFLICT_CAS',
-      `externalAnchorEpoch (${externalAnchorEpoch}) must be >= ${minRequiredAnchorEpoch} (max of backup and persisted external anchor)`,
-      {
-        externalAnchorEpoch,
-        backupRecoveryEpoch,
-        persistedAnchorEpoch: authorityBefore.recoveryEpoch,
-      },
-    );
-  }
+  const executeFencedAdvance = async (): Promise<{
+    readonly authorityBefore: ExternalRecoveryAuthorityState;
+    readonly authorityAfterAdvance: ExternalRecoveryAuthorityState;
+    readonly priorRecoveryEpoch: number;
+    readonly minRequiredAnchorEpoch: number;
+    readonly finalRecoveryEpoch: number;
+  }> => {
+    const initialBefore = await input.epochAnchor.readAuthorityState(validCompanyId);
+    const initialPriorEpoch = Math.max(backupRecoveryEpoch, initialBefore.recoveryEpoch);
+    if (externalAnchorEpoch < initialPriorEpoch) {
+      throw new OpcError(
+        'CONFLICT_CAS',
+        `externalAnchorEpoch (${externalAnchorEpoch}) must be >= ${initialPriorEpoch} (max of backup and persisted external anchor)`,
+        {
+          externalAnchorEpoch,
+          backupRecoveryEpoch,
+          persistedAnchorEpoch: initialBefore.recoveryEpoch,
+        },
+      );
+    }
 
-  const targetMinEpoch = Math.max(priorRecoveryEpoch, externalAnchorEpoch) + 1;
-  const finalRecoveryEpoch = Math.max(
-    targetMinEpoch,
-    await input.epochAnchor.advanceAnchorEpoch(validCompanyId, targetMinEpoch),
-  );
+    const targetMinEpoch = Math.max(initialPriorEpoch, externalAnchorEpoch) + 1;
+    if (input.epochAnchor.advanceAnchorEpochTransition !== undefined) {
+      const transition = await input.epochAnchor.advanceAnchorEpochTransition(
+        validCompanyId,
+        targetMinEpoch,
+      );
+      const actualPriorEpoch = Math.max(backupRecoveryEpoch, transition.previousState.recoveryEpoch);
+      if (externalAnchorEpoch < actualPriorEpoch) {
+        throw new OpcError(
+          'CONFLICT_CAS',
+          `externalAnchorEpoch (${externalAnchorEpoch}) fell behind authoritative epoch ${actualPriorEpoch} during fenced advance`,
+          {
+            externalAnchorEpoch,
+            backupRecoveryEpoch,
+            persistedAnchorEpoch: transition.previousState.recoveryEpoch,
+          },
+        );
+      }
+      return {
+        authorityBefore: transition.previousState,
+        authorityAfterAdvance: transition.nextState,
+        priorRecoveryEpoch: actualPriorEpoch,
+        minRequiredAnchorEpoch: actualPriorEpoch,
+        finalRecoveryEpoch: transition.nextState.recoveryEpoch,
+      };
+    }
+
+    const advancedEpoch = Math.max(
+      targetMinEpoch,
+      await input.epochAnchor.advanceAnchorEpoch(validCompanyId, targetMinEpoch),
+    );
+    const afterAdvance = await input.epochAnchor.readAuthorityState(validCompanyId);
+    return {
+      authorityBefore: initialBefore,
+      authorityAfterAdvance: afterAdvance,
+      priorRecoveryEpoch: initialPriorEpoch,
+      minRequiredAnchorEpoch: initialPriorEpoch,
+      finalRecoveryEpoch: advancedEpoch,
+    };
+  };
+
+  const fencedAdvance =
+    input.epochAnchor.withCompanyFence !== undefined
+      ? await input.epochAnchor.withCompanyFence(validCompanyId, executeFencedAdvance)
+      : await executeFencedAdvance();
+  const {
+    authorityBefore,
+    authorityAfterAdvance,
+    priorRecoveryEpoch,
+    minRequiredAnchorEpoch,
+    finalRecoveryEpoch,
+  } = fencedAdvance;
   if (input.onPhaseComplete !== undefined) {
     await input.onPhaseComplete('anchor_advanced');
   }
@@ -5766,6 +6062,7 @@ export async function restoreFromBackupBundle(
     const priorOwnerRequiringConfirmation =
       authorityBefore.activeOwnerTargetId ??
       authorityBefore.pendingPriorOwnerFencingTargetId ??
+      authorityAfterAdvance.pendingPriorOwnerFencingTargetId ??
       null;
     const priorActiveOwnerConfirmedFenced =
       priorOwnerRequiringConfirmation === null ||

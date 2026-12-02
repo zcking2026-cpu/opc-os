@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import {
   ASSET_CRITICALITY_LEVELS,
   ASSET_RETIREMENT_DECISIONS,
@@ -169,6 +169,7 @@ import {
   registerTechDebtItem,
   restoreFromBackupBundle,
   restorePriorAssetVersion,
+  resolveDefaultDrAnchorDir,
   runOfflineReplayDebug,
   scanProactiveUtcSlot,
   transitionDegradationTier,
@@ -4673,6 +4674,12 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
             );
           }
           const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+          const drillEpochAnchor =
+            resolvedRecoveryAuthority instanceof FileExternalEpochAnchor
+              ? resolvedRecoveryAuthority
+              : envAnchorDir !== undefined && envAnchorDir.length > 0
+                ? new FileExternalEpochAnchor(resolveDefaultDrAnchorDir())
+                : new FileExternalEpochAnchor(join(store.rootDir, '.opc-dr-anchors'));
           const execResult = await executeDisasterRecoveryDrill(
             bus,
             store,
@@ -4687,7 +4694,7 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
               fenceOldSite,
             },
             {
-              epochAnchor: new FileExternalEpochAnchor(join(store.rootDir, '.dr-anchors')),
+              epochAnchor: drillEpochAnchor,
               createRestoreTarget: async ({ drillId }) =>
                 await createEphemeralPgRestoreTarget({
                   sourcePool: deps.pool,
@@ -4742,7 +4749,43 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
         const reconciliationBundleFile = optionalStringFlag(flags, 'reconciliation-bundle-file');
         const reconciliationBundleSha256 = optionalStringFlag(flags, 'reconciliation-bundle-sha256');
         const priorOwnerFencedRef = optionalStringFlag(flags, 'prior-owner-fenced-ref');
-        const anchorDir = requireStringFlag(flags, 'anchor-dir');
+        const configuredAnchorDir =
+          resolvedRecoveryAuthority instanceof FileExternalEpochAnchor
+            ? resolvedRecoveryAuthority.anchorDir
+            : envAnchorDir !== undefined && envAnchorDir.length > 0
+              ? resolveDefaultDrAnchorDir()
+              : undefined;
+        const explicitAnchorDir = optionalStringFlag(flags, 'anchor-dir');
+        const normalizeDirForCmp = (p: string): string => {
+          const r = resolve(p);
+          return process.platform === 'win32' ? r.toLowerCase() : r;
+        };
+        if (
+          configuredAnchorDir !== undefined &&
+          explicitAnchorDir !== undefined &&
+          normalizeDirForCmp(explicitAnchorDir) !== normalizeDirForCmp(configuredAnchorDir)
+        ) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            `--anchor-dir (${resolve(explicitAnchorDir)}) does not match configured external recovery authority (${configuredAnchorDir})`,
+            {
+              suppliedAnchorDir: resolve(explicitAnchorDir),
+              configuredAnchorDir,
+            },
+          );
+        }
+        const anchorDir = explicitAnchorDir ?? configuredAnchorDir;
+        if (anchorDir === undefined) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            'Missing required --anchor-dir (or OPC_DR_ANCHOR_DIR) for dr restore',
+          );
+        }
+        const restoreEpochAnchor =
+          resolvedRecoveryAuthority instanceof FileExternalEpochAnchor &&
+          normalizeDirForCmp(anchorDir) === normalizeDirForCmp(resolvedRecoveryAuthority.anchorDir)
+            ? resolvedRecoveryAuthority
+            : new FileExternalEpochAnchor(anchorDir);
         const targetDbUrl = requireStringFlag(flags, 'target-db-url');
         const targetArtifactDir = requireStringFlag(flags, 'target-artifact-dir');
         const targetId = optionalStringFlag(flags, 'target-id') ?? `target_${randomUUID().slice(0, 8)}`;
@@ -4800,7 +4843,7 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
               ? { priorActiveOwnerFencedConfirmationRef: priorOwnerFencedRef }
               : {}),
             ...(approvalRef !== undefined ? { approvalRef } : {}),
-            epochAnchor: new FileExternalEpochAnchor(anchorDir),
+            epochAnchor: restoreEpochAnchor,
             restoreTarget: {
               pool: targetPool,
               artifactStore: new LocalArtifactStore(targetArtifactDir),

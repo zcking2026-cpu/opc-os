@@ -1,6 +1,15 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import {
+  copyFile,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  utimes,
+  writeFile,
+} from 'node:fs/promises';
+import { hostname, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { runCli } from '../../apps/cli/src/cli.js';
@@ -53,8 +62,10 @@ import {
   createVerifiedBackupSnapshot,
   executeDisasterRecoveryDrill,
   recordCommercialFact,
+  resolveDefaultDrAnchorDir,
   restoreFromBackupBundle,
   runOfflineReplayDebug,
+  type ExternalRecoveryEpochAnchorPort,
 } from '../../packages/operations/src/index.js';
 import {
   OpcError,
@@ -1480,6 +1491,208 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
         const stateAfterConfirm = await anchor.readAuthorityState(seeded.companyId);
         expect(stateAfterConfirm.activeOwnerTargetId).toBe(siteCConfirmedTarget.targetId);
         expect(stateAfterConfirm.pendingPriorOwnerFencingTargetId).toBeNull();
+      });
+    } finally {
+      for (const cleanup of cleanupFns) {
+        await cleanup().catch(() => undefined);
+      }
+      await rm(tempBase, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }, 60_000);
+
+  it('B2 S2 R3 (F-002, F-003, F-008, F-011): shares default authority across entry points, renews live commit fence past leaseMs, reclaims dead stale locks race-free, and catches concurrent owner displacement during source-less restore', async () => {
+    const tempBase = await mkdtemp(join(tmpdir(), 'opc-b2-s2r3-'));
+    const anchorDir = join(tempBase, 'shared-anchors');
+    const sourceArtDir = join(tempBase, 'source-art');
+    await mkdir(sourceArtDir, { recursive: true });
+    const cleanupFns: Array<() => Promise<void>> = [];
+
+    try {
+      // F-002: Canonical shared default authority path across CLI & server
+      expect(resolveDefaultDrAnchorDir({}, tempBase)).toBe(resolve(tempBase, '.opc-dr-anchors'));
+      expect(resolveDefaultDrAnchorDir({ OPC_DR_ANCHOR_DIR: anchorDir }, tempBase)).toBe(
+        resolve(anchorDir),
+      );
+
+      // F-003: Live lock holder keeps fence exclusive well beyond lockLeaseMs via heartbeat + PID liveness
+      const shortLeaseAnchorA = new FileExternalEpochAnchor(anchorDir, {
+        lockLeaseMs: 120,
+        lockAcquireTimeoutMs: 5_000,
+      });
+      const shortLeaseAnchorB = new FileExternalEpochAnchor(anchorDir, {
+        lockLeaseMs: 120,
+        lockAcquireTimeoutMs: 5_000,
+      });
+      const fakeCid = randomUUID() as CompanyId;
+      const order: string[] = [];
+      let holderEntered!: () => void;
+      const enteredPromise = new Promise<void>((r) => {
+        holderEntered = r;
+      });
+      const longHolder = shortLeaseAnchorA.withCompanyFence(fakeCid, async () => {
+        order.push('holder_start');
+        holderEntered();
+        // Hold > 3x past lockLeaseMs (120ms -> 380ms) while contender tries to advance authority
+        await new Promise((r) => setTimeout(r, 380));
+        order.push('holder_end');
+        return 'ok';
+      });
+      await enteredPromise;
+      await new Promise((r) => setTimeout(r, 40));
+      const contender = shortLeaseAnchorB.advanceAnchorEpoch(fakeCid, 5).then((ep) => {
+        order.push('contender_advanced');
+        return ep;
+      });
+      const [hRes, cEpoch] = await Promise.all([longHolder, contender]);
+      expect(hRes).toBe('ok');
+      expect(cEpoch).toBe(5);
+      expect(order).toEqual(['holder_start', 'holder_end', 'contender_advanced']);
+
+      // F-008: 4 concurrent contenders reclaiming a dead-PID expired lock serialize with maxConcurrentHolders === 1
+      const deadLockCid = randomUUID() as CompanyId;
+      const deadLockPath = join(anchorDir, `.${deadLockCid.toLowerCase()}.lock`);
+      await writeFile(
+        deadLockPath,
+        JSON.stringify({
+          token: 'dead-holder-token',
+          pid: 999_999_999,
+          host: hostname(),
+          leaseMs: 120,
+          acquiredAtIso: new Date(Date.now() - 60_000).toISOString(),
+        }),
+        'utf8',
+      );
+      const past = new Date(Date.now() - 60_000);
+      await utimes(deadLockPath, past, past);
+
+      let activeHolders = 0;
+      let maxConcurrentHolders = 0;
+      await Promise.all(
+        Array.from({ length: 4 }, (_, idx) => {
+          const inst = new FileExternalEpochAnchor(anchorDir, {
+            lockLeaseMs: 120,
+            lockAcquireTimeoutMs: 5_000,
+          });
+          return inst.withCompanyFence(deadLockCid, async () => {
+            activeHolders += 1;
+            maxConcurrentHolders = Math.max(maxConcurrentHolders, activeHolders);
+            await new Promise((r) => setTimeout(r, 25 + idx * 5));
+            activeHolders -= 1;
+          });
+        }),
+      );
+      expect(maxConcurrentHolders).toBe(1);
+
+      // F-002 CLI conflict check + F-011 concurrent owner displacement during source-less restore
+      await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+        const sharedAnchor = new FileExternalEpochAnchor(anchorDir);
+        const bus = new CommandBus(pool, { recoveryAuthority: sharedAnchor });
+        const sourceStore = new LocalArtifactStore(sourceArtDir);
+        const seeded = await bootstrapCompany(pool, {
+          companyName: 'DR R3 Concurrent Owner Corp',
+          capMicroUsd: microUsd(10_000_000n),
+          quotaPolicy: DEFAULT_QUOTA,
+          idempotencyKey: 'b2-s2r3-boot',
+        });
+        const backup = await createVerifiedBackupSnapshot(bus, sourceStore, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'b2-s2r3-bkp',
+        });
+        const builtBundle = createPostBackupReconciliationBundle({
+          companyId: seeded.companyId,
+          backupSnapshotId: backup.result.snapshotId,
+          capturedAtIso: new Date(Date.now() + 5_000).toISOString(),
+          postBackupRevocations: [],
+          reconciledFeedCuts: {},
+        });
+
+        // F-002: CLI `opc dr restore` rejects conflicting --anchor-dir when recoveryAuthority / OPC_DR_ANCHOR_DIR is configured
+        const conflictCli = await runCli(
+          [
+            'dr',
+            'restore',
+            '--backup-artifact-dir',
+            sourceArtDir,
+            '--manifest-ref',
+            backup.result.manifestStorageRef,
+            '--manifest-sha256',
+            backup.result.manifestSha256,
+            '--company-id',
+            seeded.companyId,
+            '--actor-principal-id',
+            seeded.founderPrincipalId,
+            '--external-anchor-epoch',
+            '1',
+            '--reconciliation-inventory-ref',
+            'dr:inv-conflict',
+            '--anchor-dir',
+            join(tempBase, 'rogue-other-anchor'),
+            '--target-db-url',
+            'postgresql://opc:opc_dev_only@127.0.0.1:54329/postgres',
+            '--target-artifact-dir',
+            join(tempBase, 'unused-art'),
+          ],
+          { pool, recoveryAuthority: sharedAnchor },
+        );
+        expect(conflictCli.exitCode).toBe(1);
+        expect(JSON.parse(conflictCli.stderr)).toMatchObject({
+          error: { code: 'VALIDATION_ERROR' },
+        });
+
+        // F-011: Simulate Restore B claiming ownership at epoch 1 RIGHT BEFORE Restore A's write-ahead
+        // advance executes (Restore A passed externalAnchorEpoch: 1 when epoch was initially 0/unowned).
+        // Atomic fenced advanceAnchorEpochTransition MUST detect displaced owner 'concurrent-site-b'
+        // and force Restore A to KEEP_STOPPED when priorActiveOwnerFencedConfirmationRef is absent!
+        let injectedConcurrentOwner = false;
+        const racingAnchor: ExternalRecoveryEpochAnchorPort = {
+          readAnchorEpoch: (cid) => sharedAnchor.readAnchorEpoch(cid),
+          readAuthorityState: (cid) => sharedAnchor.readAuthorityState(cid),
+          advanceAnchorEpoch: (cid, minNext) => sharedAnchor.advanceAnchorEpoch(cid, minNext),
+          advanceAnchorEpochTransition: async (cid, minNext) => {
+            if (!injectedConcurrentOwner) {
+              injectedConcurrentOwner = true;
+              await sharedAnchor.advanceAnchorEpoch(cid, 1);
+              await sharedAnchor.commitHandoverOwner(cid, 1, 'concurrent-site-b');
+            }
+            return await sharedAnchor.advanceAnchorEpochTransition(cid, minNext);
+          },
+          commitHandoverOwner: (cid, ep, tid) => sharedAnchor.commitHandoverOwner(cid, ep, tid),
+          advanceActiveOwnerEpoch: (cid, exp, tid, next) =>
+            sharedAnchor.advanceActiveOwnerEpoch(cid, exp, tid, next),
+        };
+
+        const restoreATarget = await createEphemeralPgRestoreTarget({
+          sourcePool: pool,
+          migrationsDir: REPO_MIGRATIONS_DIR,
+          label: 'b2_s2r3_race_a',
+        });
+        if (restoreATarget.cleanup !== undefined) {
+          cleanupFns.push(restoreATarget.cleanup);
+        }
+        const raceARes = await restoreFromBackupBundle({
+          backupArtifactStore: sourceStore,
+          manifestStorageRef: backup.result.manifestStorageRef,
+          expectedManifestSha256: backup.result.manifestSha256,
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          externalAnchorEpoch: 1,
+          reconciliationInventoryRef: 'dr:inv-race-a',
+          approvalRef: 'appr:race-a',
+          reconciliationBundle: builtBundle.bundle,
+          expectedReconciliationBundleSha256: builtBundle.bundleSha256,
+          epochAnchor: racingAnchor,
+          restoreTarget: restoreATarget,
+          migrationsDir: REPO_MIGRATIONS_DIR,
+        });
+        expect(raceARes.verdict).toBe('KEEP_STOPPED');
+        expect(raceARes.guards.oldSiteFenced).toBe(false);
+        expect(raceARes.objectVerificationErrors).toContain(
+          'prior_active_owner_not_confirmed_fenced:concurrent-site-b',
+        );
+        const finalAuth = await sharedAnchor.readAuthorityState(seeded.companyId);
+        expect(finalAuth.activeOwnerTargetId).toBeNull();
+        expect(finalAuth.pendingPriorOwnerFencingTargetId).toBe('concurrent-site-b');
       });
     } finally {
       for (const cleanup of cleanupFns) {
