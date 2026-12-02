@@ -238,19 +238,27 @@ export interface FileExternalEpochAnchorOptions {
   readonly lockAcquireTimeoutMs?: number | undefined;
 }
 
+const DEFAULT_DEPLOYMENT_ROOT_DIR = resolve(
+  dirname(fileURLToPath(import.meta.url)),
+  '..',
+  '..',
+  '..',
+);
+
 /**
  * Resolves the canonical shared external recovery-authority directory across
- * production server, production CLI, and direct DR commands.
+ * production server, production CLI, and direct DR commands, independent of
+ * per-package `process.cwd()`.
  */
 export function resolveDefaultDrAnchorDir(
   env: NodeJS.ProcessEnv = process.env,
-  baseDir: string = process.cwd(),
+  baseDir?: string,
 ): string {
   const configured = env['OPC_DR_ANCHOR_DIR']?.trim();
   if (configured !== undefined && configured.length > 0) {
     return resolve(configured);
   }
-  return resolve(baseDir, '.opc-dr-anchors');
+  return resolve(baseDir ?? DEFAULT_DEPLOYMENT_ROOT_DIR, '.opc-dr-anchors');
 }
 
 export interface ExternalRecoveryEpochAnchorPort {

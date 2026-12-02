@@ -24,7 +24,7 @@ function isExecutedDirectly(): boolean {
 async function main(): Promise<void> {
   const databaseUrl = process.env['OPC_DATABASE_URL']?.trim() || DEFAULT_DATABASE_URL;
   const defaultToken = process.env['OPC_TOKEN']?.trim();
-  const drAnchorDir = resolveDefaultDrAnchorDir(process.env, process.cwd());
+  const drAnchorDir = resolveDefaultDrAnchorDir(process.env);
   const recoveryAuthority = new FileExternalEpochAnchor(drAnchorDir);
   const pool = createPgPool(databaseUrl);
   const bus = new CommandBus(pool, { recoveryAuthority });

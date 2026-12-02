@@ -146,6 +146,9 @@ importers:
       pg:
         specifier: ^8.15.6
         version: 8.23.1
+      typescript:
+        specifier: ^5.8.3
+        version: 5.9.3
     devDependencies:
       '@types/node':
         specifier: ^22.15.3

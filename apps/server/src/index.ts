@@ -205,7 +205,7 @@ export function createProductionServerDepsFromEnv(
   );
 
   const pool = overrides.pool ?? createPgPool(databaseUrl);
-  const drAnchorDir = resolveDefaultDrAnchorDir(env, baseDir);
+  const drAnchorDir = resolveDefaultDrAnchorDir(env, overrides.cwd);
   const drMigrationsDir = env['OPC_MIGRATIONS_DIR']?.trim() || DEFAULT_DR_MIGRATIONS_DIR;
   const drEpochAnchor = new FileExternalEpochAnchor(drAnchorDir);
   const bus = overrides.bus ?? new CommandBus(pool, { recoveryAuthority: drEpochAnchor });
