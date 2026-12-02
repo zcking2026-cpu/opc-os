@@ -1271,17 +1271,28 @@ export async function createEphemeralPgRestoreTarget(params: {
   await mkdir(artifactRoot, { recursive: true });
   const targetStore = new LocalArtifactStore(artifactRoot);
 
+  const adminUrl = buildTargetDatabaseUrl(params.sourcePool, 'postgres');
+
   const cleanup = async (): Promise<void> => {
     await targetPool.end().catch(() => undefined);
-    await params.sourcePool
-      .query(
-        `SELECT pg_terminate_backend(pid)
-         FROM pg_stat_activity
-         WHERE datname = $1 AND pid <> pg_backend_pid()`,
-        [dbName],
-      )
-      .catch(() => undefined);
-    await params.sourcePool.query(`DROP DATABASE IF EXISTS "${dbName}"`).catch(() => undefined);
+    const adminPool = createPgPool(adminUrl);
+    try {
+      await adminPool
+        .query(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`)
+        .catch(async () => {
+          await adminPool
+            .query(
+              `SELECT pg_terminate_backend(pid)
+               FROM pg_stat_activity
+               WHERE datname = $1 AND pid <> pg_backend_pid()`,
+              [dbName],
+            )
+            .catch(() => undefined);
+          await adminPool.query(`DROP DATABASE IF EXISTS "${dbName}"`).catch(() => undefined);
+        });
+    } finally {
+      await adminPool.end().catch(() => undefined);
+    }
     await rm(artifactRoot, { recursive: true, force: true }).catch(() => undefined);
   };
 
