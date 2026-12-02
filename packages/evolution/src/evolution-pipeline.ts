@@ -3005,8 +3005,8 @@ export async function decideChangeProposal(
                   liveBaselineHash: liveBaseline.baselineHash,
                 });
               }
-              if (currentBaselineHash !== undefined && currentBaselineHash !== row.baseline_hash) {
-                const driftReason = `Supplied currentBaselineHash (${currentBaselineHash}) drifted from CANARY proposal baselineHash (${row.baseline_hash})`;
+              if (currentBaselineHash !== undefined && currentBaselineHash !== liveBaseline.baselineHash) {
+                const driftReason = `Supplied currentBaselineHash (${currentBaselineHash}) drifted from live capability_head content hash (${liveBaseline.baselineHash})`;
                 setDeniedAudit({
                   companyId: tx.companyId,
                   principalId: tx.actor.principalId,
@@ -3016,13 +3016,14 @@ export async function decideChangeProposal(
                   reason: driftReason,
                   metadata: {
                     decision,
-                    expectedBaselineHash: row.baseline_hash,
+                    expectedBaselineHash: liveBaseline.baselineHash,
+                    proposalBaselineHash: row.baseline_hash,
                     currentBaselineHash,
                   },
                 });
                 throw new OpcError('CONFLICT_CAS', driftReason, {
                   proposalId: targetProposalId,
-                  expectedBaselineHash: row.baseline_hash,
+                  expectedBaselineHash: liveBaseline.baselineHash,
                   currentBaselineHash,
                 });
               }

@@ -84,7 +84,14 @@ const OPC_ERROR_HTTP_STATUS: Readonly<Record<OpcErrorCode, number>> = {
  * Builds the OPC OS Phase 1-3 Fastify 5 monolith API + static Founder Console server.
  */
 export function createOpcServer(deps: CreateOpcServerDeps): FastifyInstance {
-  const bus = deps.bus ?? new CommandBus(deps.pool);
+  const bus =
+    deps.bus ??
+    new CommandBus(
+      deps.pool,
+      deps.drDeps?.epochAnchor !== undefined
+        ? { recoveryAuthority: deps.drDeps.epochAnchor }
+        : undefined,
+    );
   const app = Fastify({
     logger: false,
     forceCloseConnections: true,

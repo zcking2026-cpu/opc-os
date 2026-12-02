@@ -1190,6 +1190,296 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
           steps: [{ stepKey: 's1', title: 'S1', executionTier: 'T0' }],
         });
         expect(siteCTask.result.status).toBe('DRAFT');
+
+        // B2 S2 F-002: Protected mutations on a recorded failover site WITHOUT recoveryAuthority MUST fail closed!
+        const unanchoredFailoverBus = new CommandBus(siteCTarget.pool);
+        await expectOpcErrorCode(
+          createTask(unanchoredFailoverBus, {
+            companyId: seeded.companyId,
+            actorPrincipalId: seeded.founderPrincipalId,
+            idempotencyKey: 'b2-site-c-unanchored-blocked',
+            title: 'Unanchored Failover Mutation',
+            steps: [{ stepKey: 's1', title: 'S1', executionTier: 'T0' }],
+          }),
+          'FENCING_EPOCH_STALE',
+        );
+
+        // B2 S2 F-002: Direct-DB CLI mutation on fenced Site A WITH recoveryAuthority / OPC_DR_ANCHOR_DIR MUST fail closed!
+        const prevAnchorEnv = process.env['OPC_DR_ANCHOR_DIR'];
+        process.env['OPC_DR_ANCHOR_DIR'] = standaloneAnchorDir;
+        try {
+          const fencedCliTask = await runCli(
+            [
+              'task',
+              'create',
+              '--token',
+              seeded.founderToken!,
+              '--title',
+              'Fenced CLI Task',
+              '--idempotency-key',
+              'b2-site-a-cli-fenced',
+            ],
+            { pool: standaloneTarget.pool },
+          );
+          expect(fencedCliTask.exitCode).toBe(1);
+          expect(JSON.parse(fencedCliTask.stderr)).toMatchObject({
+            error: { code: 'FENCING_EPOCH_STALE' },
+          });
+        } finally {
+          if (prevAnchorEnv === undefined) {
+            delete process.env['OPC_DR_ANCHOR_DIR'];
+          } else {
+            process.env['OPC_DR_ANCHOR_DIR'] = prevAnchorEnv;
+          }
+        }
+      });
+    } finally {
+      for (const cleanup of cleanupFns) {
+        await cleanup().catch(() => undefined);
+      }
+      await rm(tempBase, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }, 60_000);
+
+  it('B2 S2 R2 (F-001, F-003, F-004, F-005, F-008): enforces REPEATABLE READ backups, in-flight commit fencing, resumable rearm crash recovery, persistent prior-owner confirmation across retries, and ownership-safe lockfile', async () => {
+    const tempBase = await mkdtemp(join(tmpdir(), 'opc-b2-s2r2-'));
+    const sourceArtDir = join(tempBase, 'source-art');
+    const anchorDir = join(tempBase, 'anchor');
+    await mkdir(sourceArtDir, { recursive: true });
+
+    const cleanupFns: Array<() => Promise<void>> = [];
+    try {
+      await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+        const anchor = new FileExternalEpochAnchor(anchorDir);
+        const bus = new CommandBus(pool, { recoveryAuthority: anchor });
+        const sourceStore = new LocalArtifactStore(sourceArtDir);
+
+        const seeded = await bootstrapCompany(pool, {
+          companyName: 'DR S2R2 Edge Hardening Corp',
+          capMicroUsd: microUsd(10_000_000n),
+          quotaPolicy: DEFAULT_QUOTA,
+          idempotencyKey: 'b2-s2r2-boot',
+        });
+
+        // F-001: Verify REPEATABLE READ transaction isolation is honored by CommandBus & createVerifiedBackupSnapshot.
+        const isoCheck = await bus.execute<{ readonly isolation: string }>({
+          command: 'QueryAuthorizedView',
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          isolationLevel: 'REPEATABLE READ',
+          payload: { action: 'check_isolation_level' },
+          handler: async (tx) => {
+            const res = await tx.client.query<{ readonly level: string }>(
+              `SELECT current_setting('transaction_isolation') AS level`,
+            );
+            return { result: { isolation: res.rows[0]!.level } };
+          },
+        });
+        expect(isoCheck.result.isolation).toBe('repeatable read');
+
+        // Take REPEATABLE READ backup snapshot
+        const backup = await createVerifiedBackupSnapshot(bus, sourceStore, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'b2-s2r2-bkp',
+        });
+
+        const builtBundle = createPostBackupReconciliationBundle({
+          companyId: seeded.companyId,
+          backupSnapshotId: backup.result.snapshotId,
+          capturedAtIso: new Date(Date.now() + 5_000).toISOString(),
+          postBackupRevocations: [],
+          reconciledFeedCuts: {},
+        });
+
+        // Restore Site A and rearm it so it becomes active owner at epoch 2.
+        const siteATarget = await createEphemeralPgRestoreTarget({
+          sourcePool: pool,
+          migrationsDir: REPO_MIGRATIONS_DIR,
+          label: 'b2_s2r2_site_a',
+        });
+        if (siteATarget.cleanup !== undefined) {
+          cleanupFns.push(siteATarget.cleanup);
+        }
+        const siteARestore = await restoreFromBackupBundle({
+          backupArtifactStore: sourceStore,
+          manifestStorageRef: backup.result.manifestStorageRef,
+          expectedManifestSha256: backup.result.manifestSha256,
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          externalAnchorEpoch: 1,
+          reconciliationInventoryRef: 'dr:inv-s2r2-a',
+          approvalRef: 'appr:s2r2-a',
+          reconciliationBundle: builtBundle.bundle,
+          expectedReconciliationBundleSha256: builtBundle.bundleSha256,
+          epochAnchor: anchor,
+          restoreTarget: siteATarget,
+          migrationsDir: REPO_MIGRATIONS_DIR,
+        });
+        expect(siteARestore.verdict).toBe('REARM_CANDIDATE');
+
+        // F-004a: Read-only authority (missing advanceActiveOwnerEpoch) MUST be rejected on failover rearm!
+        await expectOpcErrorCode(
+          rearmCompany(
+            new CommandBus(siteATarget.pool),
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: seeded.founderPrincipalId,
+              idempotencyKey: 'b2-s2r2-no-writer',
+              expectedStopEpoch: siteARestore.stopEpochAfterDrill,
+              expectedRecoveryEpoch: siteARestore.newRecoveryEpoch,
+              reconciliationInventoryRef: 'dr:inv-s2r2-a',
+              approvalRef: 'appr:s2r2-no-writer',
+            },
+            {
+              recoveryAuthority: {
+                readAuthorityState: (cid) => anchor.readAuthorityState(cid),
+              },
+            },
+          ),
+          'CONFLICT_CAS',
+        );
+
+        // F-004b: Simulate crash/PG rollback AFTER advanceActiveOwnerEpoch advanced authority E -> E+1:
+        // DB stays stopped at E while external authority already holds (Site A, E+1, previousActiveOwnerEpoch=E).
+        // Retrying rearmCompany MUST resume cleanly and converge both sides to (Site A, E+1)!
+        await anchor.advanceActiveOwnerEpoch(
+          seeded.companyId,
+          siteARestore.newRecoveryEpoch,
+          siteATarget.targetId,
+          siteARestore.newRecoveryEpoch + 1,
+        );
+        const stateAfterSimulatedCrash = await anchor.readAuthorityState(seeded.companyId);
+        expect(stateAfterSimulatedCrash.recoveryEpoch).toBe(siteARestore.newRecoveryEpoch + 1);
+        expect(stateAfterSimulatedCrash.previousActiveOwnerEpoch).toBe(siteARestore.newRecoveryEpoch);
+
+        const siteABus = new CommandBus(siteATarget.pool, { recoveryAuthority: anchor });
+        const resumedRearm = await rearmCompany(siteABus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'b2-s2r2-resumed-rearm',
+          expectedStopEpoch: siteARestore.stopEpochAfterDrill,
+          expectedRecoveryEpoch: siteARestore.newRecoveryEpoch,
+          reconciliationInventoryRef: 'dr:inv-s2r2-a',
+          approvalRef: 'appr:s2r2-resumed',
+        });
+        expect(resumedRearm.result.stopped).toBe(false);
+        expect(resumedRearm.result.recoveryEpoch).toBe(siteARestore.newRecoveryEpoch + 1);
+
+        // F-003: Coordinate protected commit and authority advancement through the same per-company fence:
+        // Start a slow protected mutation on Site A AND concurrently advance authority epoch; the authority
+        // advancement MUST wait until the admitted commit finishes, and the NEXT mutation MUST fail FENCING_EPOCH_STALE!
+        const eventsOrder: string[] = [];
+        let markInHandler!: () => void;
+        const enteredHandler = new Promise<void>((resolveReady) => {
+          markInHandler = resolveReady;
+        });
+        const slowMutationPromise = siteABus.execute<{ readonly ok: boolean }>({
+          command: 'CreateTask',
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'b2-s2r2-inflight-fence',
+          payload: { action: 'slow_protected_test' },
+          handler: async () => {
+            eventsOrder.push('mutation_entered');
+            markInHandler();
+            await new Promise((r) => setTimeout(r, 150));
+            eventsOrder.push('mutation_finishing');
+            return { result: { ok: true } };
+          },
+        });
+        await enteredHandler;
+        const advancePromise = anchor
+          .advanceAnchorEpoch(seeded.companyId, resumedRearm.result.recoveryEpoch + 1)
+          .then((epoch) => {
+            eventsOrder.push('authority_advanced');
+            return epoch;
+          });
+        const [mutRes, advancedEpoch] = await Promise.all([slowMutationPromise, advancePromise]);
+        expect(mutRes.result.ok).toBe(true);
+        expect(advancedEpoch).toBe(resumedRearm.result.recoveryEpoch + 1);
+        expect(eventsOrder).toEqual(['mutation_entered', 'mutation_finishing', 'authority_advanced']);
+
+        // Subsequent protected mutation on Site A is IMMEDIATELY fenced!
+        await expectOpcErrorCode(
+          createTask(siteABus, {
+            companyId: seeded.companyId,
+            actorPrincipalId: seeded.founderPrincipalId,
+            idempotencyKey: 'b2-s2r2-post-advance-blocked',
+            title: 'Blocked after authority advance',
+            steps: [{ stepKey: 's1', title: 'S1', executionTier: 'T0' }],
+          }),
+          'FENCING_EPOCH_STALE',
+        );
+
+        // F-005: Verify pendingPriorOwnerFencingTargetId persists across retries!
+        // advanceAnchorEpoch displaced Site A and recorded pendingPriorOwnerFencingTargetId = siteATarget.targetId.
+        const stateDisplaced = await anchor.readAuthorityState(seeded.companyId);
+        expect(stateDisplaced.activeOwnerTargetId).toBeNull();
+        expect(stateDisplaced.pendingPriorOwnerFencingTargetId).toBe(siteATarget.targetId);
+
+        // Retry restore into fresh Site B WITHOUT priorActiveOwnerFencedConfirmationRef -> MUST STILL BE KEEP_STOPPED!
+        const siteBRetryTarget = await createEphemeralPgRestoreTarget({
+          sourcePool: pool,
+          migrationsDir: REPO_MIGRATIONS_DIR,
+          label: 'b2_s2r2_retry_unconf',
+        });
+        if (siteBRetryTarget.cleanup !== undefined) {
+          cleanupFns.push(siteBRetryTarget.cleanup);
+        }
+        const retryUnconfirmed = await restoreFromBackupBundle({
+          backupArtifactStore: sourceStore,
+          manifestStorageRef: backup.result.manifestStorageRef,
+          expectedManifestSha256: backup.result.manifestSha256,
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          externalAnchorEpoch: advancedEpoch,
+          reconciliationInventoryRef: 'dr:inv-s2r2-retry-unconfirmed',
+          approvalRef: 'appr:s2r2-retry-unconfirmed',
+          reconciliationBundle: builtBundle.bundle,
+          expectedReconciliationBundleSha256: builtBundle.bundleSha256,
+          epochAnchor: anchor,
+          restoreTarget: siteBRetryTarget,
+          migrationsDir: REPO_MIGRATIONS_DIR,
+        });
+        expect(retryUnconfirmed.verdict).toBe('KEEP_STOPPED');
+        expect(retryUnconfirmed.guards.oldSiteFenced).toBe(false);
+        expect(retryUnconfirmed.objectVerificationErrors).toContain(
+          `prior_active_owner_not_confirmed_fenced:${siteATarget.targetId}`,
+        );
+        // Requirement STILL persists after the failed retry!
+        const stateAfterRetry = await anchor.readAuthorityState(seeded.companyId);
+        expect(stateAfterRetry.pendingPriorOwnerFencingTargetId).toBe(siteATarget.targetId);
+
+        // Confirmed handover clears pendingPriorOwnerFencingTargetId and succeeds -> REARM_CANDIDATE!
+        const siteCConfirmedTarget = await createEphemeralPgRestoreTarget({
+          sourcePool: pool,
+          migrationsDir: REPO_MIGRATIONS_DIR,
+          label: 'b2_s2r2_confirmed',
+        });
+        if (siteCConfirmedTarget.cleanup !== undefined) {
+          cleanupFns.push(siteCConfirmedTarget.cleanup);
+        }
+        const confirmedRes = await restoreFromBackupBundle({
+          backupArtifactStore: sourceStore,
+          manifestStorageRef: backup.result.manifestStorageRef,
+          expectedManifestSha256: backup.result.manifestSha256,
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          externalAnchorEpoch: retryUnconfirmed.newRecoveryEpoch,
+          reconciliationInventoryRef: 'dr:inv-s2r2-confirmed',
+          approvalRef: 'appr:s2r2-confirmed',
+          priorActiveOwnerFencedConfirmationRef: 'ops:confirmed-site-a-powered-off',
+          reconciliationBundle: builtBundle.bundle,
+          expectedReconciliationBundleSha256: builtBundle.bundleSha256,
+          epochAnchor: anchor,
+          restoreTarget: siteCConfirmedTarget,
+          migrationsDir: REPO_MIGRATIONS_DIR,
+        });
+        expect(confirmedRes.verdict).toBe('REARM_CANDIDATE');
+        const stateAfterConfirm = await anchor.readAuthorityState(seeded.companyId);
+        expect(stateAfterConfirm.activeOwnerTargetId).toBe(siteCConfirmedTarget.targetId);
+        expect(stateAfterConfirm.pendingPriorOwnerFencingTargetId).toBeNull();
       });
     } finally {
       for (const cleanup of cleanupFns) {
@@ -1227,6 +1517,13 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
       expect(missingFixture.result.diverged).toBe(true);
       expect(missingFixture.result.divergenceIndex).toBe(0);
       expect(missingFixture.result.divergenceReason).toContain('MISSING_FIXTURE');
+      expect(missingFixture.result.traceVerification).toEqual({
+        matched: false,
+        code: 'MISSING_FIXTURE',
+        divergenceIndex: 0,
+        reason: expect.stringContaining('expectedFixtureCalls'),
+        verifiedCount: 0,
+      });
       expect(missingFixture.result.blockingReasons).toContain('MISSING_FIXTURE');
       expect(missingFixture.result.verifiedCount).toBe(0);
 
@@ -1412,7 +1709,42 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
           expect(qaRes.result.verdict).toBe('PASS');
         }
 
-        // Promote P1 -> advances opc.capability_head to P1's active version content_hash (H1 != H0)!
+        // Transition P1 to CANARY first (advancing opc.capability_head live hash from H0 -> H1),
+        // then prove CANARY -> PROMOTE rejects stale historical H0 and accepts live head H1 (B2 F-006)!
+        const p1Canary = await decideChangeProposal(
+          bus,
+          { mcpGateway, sandboxRunner, artifactStore },
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: seeded.founderPrincipalId,
+            idempotencyKey: 'b2-evo-canary-p1',
+            proposalId: p1.result.proposalId,
+            decision: 'CANARY',
+            currentBaselineHash: h0,
+            reason: 'Canary P1 against live H0',
+          },
+        );
+        expect(p1Canary.result.proposal.status).toBe('CANARY');
+        const h1 = p1Canary.result.capabilityPublishResult!.version.contentHash;
+        expect(h1).not.toBe(h0);
+
+        await expectOpcErrorCode(
+          decideChangeProposal(
+            bus,
+            { mcpGateway, sandboxRunner, artifactStore },
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: seeded.founderPrincipalId,
+              idempotencyKey: 'b2-evo-promote-p1-stale-h0',
+              proposalId: p1.result.proposalId,
+              decision: 'PROMOTE',
+              currentBaselineHash: h0,
+              reason: 'Stale historical baseline H0 must be rejected when live head is H1',
+            },
+          ),
+          'CONFLICT_CAS',
+        );
+
         const p1Promoted = await decideChangeProposal(
           bus,
           { mcpGateway, sandboxRunner, artifactStore },
@@ -1422,13 +1754,12 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
             idempotencyKey: 'b2-evo-promote-p1',
             proposalId: p1.result.proposalId,
             decision: 'PROMOTE',
-            currentBaselineHash: h0,
-            reason: 'Promote P1 cleanly',
+            currentBaselineHash: h1,
+            reason: 'Promote P1 cleanly against live canary head H1',
           },
         );
         expect(p1Promoted.result.proposal.status).toBe('ACTIVE');
-        const h1 = p1Promoted.result.capabilityPublishResult!.version.contentHash;
-        expect(h1).not.toBe(h0);
+        expect(p1Promoted.result.capabilityPublishResult!.version.contentHash).toBe(h1);
 
         // Attempt to promote P2 while passing stale currentBaselineHash: H0 MUST FAIL CONFLICT_CAS + DENY audit!
         const deniesBefore = await countDeniedAudits(pool, seeded.companyId, 'change_proposal');

@@ -1390,19 +1390,20 @@ export async function rearmCompany(
       : null;
   const reason = input.reason !== undefined ? assertNonEmptyText(input.reason, 'reason') : null;
 
-  return await bus.execute<RearmCompanyResult>({
-    command: 'RearmCompany',
-    companyId: input.companyId,
-    actorPrincipalId: input.actorPrincipalId,
-    idempotencyKey: input.idempotencyKey,
-    payload: {
-      expectedStopEpoch,
-      ...(expectedRecoveryEpoch !== undefined ? { expectedRecoveryEpoch } : {}),
-      approvalRef,
-      ...(reconciliationInventoryRef !== null ? { reconciliationInventoryRef } : {}),
-      ...(reason !== null ? { reason } : {}),
-    },
-    handler: async (tx) => {
+  const runRearm = async (): Promise<CommandExecutionResult<RearmCompanyResult>> =>
+    await bus.execute<RearmCompanyResult>({
+      command: 'RearmCompany',
+      companyId: input.companyId,
+      actorPrincipalId: input.actorPrincipalId,
+      idempotencyKey: input.idempotencyKey,
+      payload: {
+        expectedStopEpoch,
+        ...(expectedRecoveryEpoch !== undefined ? { expectedRecoveryEpoch } : {}),
+        approvalRef,
+        ...(reconciliationInventoryRef !== null ? { reconciliationInventoryRef } : {}),
+        ...(reason !== null ? { reason } : {}),
+      },
+      handler: async (tx) => {
       if (tx.guard.fencedSourcePermanently) {
         throw new OpcError(
           'FORBIDDEN',
@@ -1540,11 +1541,12 @@ export async function rearmCompany(
         }
       }
 
-      // B2 F-008: Persistent failover targets MUST have completed handover AND hold current single-target
-      // ownership in the external recovery authority across BOTH DR rearm AND subsequent operational rearms.
-      // Likewise, when a recoveryAuthority is wired on an ordinary site (drHandoverTargetId === null),
-      // rearm is blocked if another failover target owns the authority or moved the external epoch ahead.
+      // B2 F-008 / F-004: Persistent failover targets MUST have completed handover AND hold current
+      // single-target ownership in the external recovery authority across BOTH DR rearm AND subsequent
+      // operational rearms. Require an authority writer (`advanceActiveOwnerEpoch`) and allow durable
+      // resumable recovery if a prior rearm advanced the authority from E -> E+1 before PG rolled back.
       const recoveryAuthority = deps?.recoveryAuthority ?? bus.recoveryAuthority;
+      let authorityAlreadyAdvancedForResumableRearm = false;
       if (tx.guard.drHandoverTargetId !== null) {
         if (!tx.guard.drHandoverCompleted) {
           throw new OpcError(
@@ -1568,12 +1570,29 @@ export async function rearmCompany(
             },
           );
         }
+        if (recoveryAuthority.advanceActiveOwnerEpoch === undefined) {
+          throw new OpcError(
+            'CONFLICT_CAS',
+            'Cannot rearm failover target without an external recovery authority writer (advanceActiveOwnerEpoch)',
+            {
+              companyId: tx.companyId,
+              targetId: tx.guard.drHandoverTargetId,
+              recoveryEpoch: tx.guard.recoveryEpoch,
+            },
+          );
+        }
         const authority = await recoveryAuthority.readAuthorityState(tx.companyId);
-        if (
-          authority.activeOwnerTargetId !== tx.guard.drHandoverTargetId ||
-          authority.activeOwnerEpoch !== tx.guard.recoveryEpoch ||
-          authority.recoveryEpoch !== tx.guard.recoveryEpoch
-        ) {
+        const exactOwnerMatch =
+          authority.activeOwnerTargetId === tx.guard.drHandoverTargetId &&
+          authority.activeOwnerEpoch === tx.guard.recoveryEpoch &&
+          authority.recoveryEpoch === tx.guard.recoveryEpoch;
+        const resumableCrashRecoveryMatch =
+          authority.activeOwnerTargetId === tx.guard.drHandoverTargetId &&
+          authority.activeOwnerEpoch === tx.guard.recoveryEpoch + 1 &&
+          authority.recoveryEpoch === tx.guard.recoveryEpoch + 1 &&
+          authority.previousActiveOwnerEpoch === tx.guard.recoveryEpoch;
+
+        if (!exactOwnerMatch && !resumableCrashRecoveryMatch) {
           throw new OpcError(
             'FORBIDDEN',
             'Failover target is not the current external recovery authority owner for this recovery_epoch',
@@ -1584,14 +1603,18 @@ export async function rearmCompany(
               authorityRecoveryEpoch: authority.recoveryEpoch,
               authorityOwnerTargetId: authority.activeOwnerTargetId,
               authorityOwnerEpoch: authority.activeOwnerEpoch,
+              previousActiveOwnerEpoch: authority.previousActiveOwnerEpoch ?? null,
             },
           );
         }
+        authorityAlreadyAdvancedForResumableRearm = resumableCrashRecoveryMatch;
       } else if (recoveryAuthority !== undefined) {
         const authority = await recoveryAuthority.readAuthorityState(tx.companyId);
         if (
           authority.recoveryEpoch > tx.guard.recoveryEpoch ||
-          authority.activeOwnerTargetId !== null
+          authority.activeOwnerTargetId !== null ||
+          (authority.pendingPriorOwnerFencingTargetId !== undefined &&
+            authority.pendingPriorOwnerFencingTargetId !== null)
         ) {
           throw new OpcError(
             'FORBIDDEN',
@@ -1656,9 +1679,9 @@ export async function rearmCompany(
 
       if (
         tx.guard.drHandoverTargetId !== null &&
-        recoveryAuthority?.advanceActiveOwnerEpoch !== undefined
+        !authorityAlreadyAdvancedForResumableRearm
       ) {
-        await recoveryAuthority.advanceActiveOwnerEpoch(
+        await recoveryAuthority!.advanceActiveOwnerEpoch!(
           tx.companyId,
           tx.guard.recoveryEpoch,
           tx.guard.drHandoverTargetId,
@@ -1708,4 +1731,9 @@ export async function rearmCompany(
       };
     },
   });
+
+  if (bus.recoveryAuthority === undefined && deps?.recoveryAuthority?.withCompanyFence !== undefined) {
+    return await deps.recoveryAuthority.withCompanyFence(input.companyId, runRearm);
+  }
+  return await runRearm();
 }

@@ -131,6 +131,7 @@ import {
   setQuotaPolicy,
   stopCompany,
   type ExecutionTier,
+  type ExternalRecoveryAuthorityReader,
   type QuotaOverview,
   type ResolvedBearerIdentity,
 } from '@opc/kernel';
@@ -219,6 +220,7 @@ import type { Pool } from 'pg';
 export interface CliDeps {
   readonly pool: Pool;
   readonly bus?: CommandBus;
+  readonly recoveryAuthority?: ExternalRecoveryAuthorityReader;
   readonly defaultToken?: string;
   readonly serverUrl?: string;
   readonly embeddingProvider?: EmbeddingProviderPort;
@@ -3101,7 +3103,20 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
       };
     }
 
-    const bus = deps.bus ?? new CommandBus(deps.pool);
+    const envAnchorDir = process.env['OPC_DR_ANCHOR_DIR']?.trim();
+    const resolvedRecoveryAuthority =
+      deps.recoveryAuthority ??
+      (envAnchorDir !== undefined && envAnchorDir.length > 0
+        ? new FileExternalEpochAnchor(envAnchorDir)
+        : undefined);
+    const bus =
+      deps.bus ??
+      new CommandBus(
+        deps.pool,
+        resolvedRecoveryAuthority !== undefined
+          ? { recoveryAuthority: resolvedRecoveryAuthority }
+          : undefined,
+      );
     const cmd = argv[0];
 
     if (cmd === 'init') {

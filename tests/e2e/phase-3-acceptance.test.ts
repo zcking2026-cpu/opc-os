@@ -17,6 +17,10 @@ import {
   MockModelProvider,
   NEWS_DEDUPER_BUILDER_SCRIPT,
   SandboxedCodingRuntimeAdapter,
+  type ModelCapabilities,
+  type ModelGatewayPort,
+  type ModelInvokeRequest,
+  type ModelStreamEvent,
 } from '../../packages/gateway/src/index.js';
 import {
   CommandBus,
@@ -1644,7 +1648,6 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
         const armAMcpGateway = new ManagedMcpGateway();
         const armBMcpGateway = new ManagedMcpGateway();
         const frozenMcpGateway = new ManagedMcpGateway();
-        const canonicalPayloadText = canonicalizeJson(HOLDOUT_NEWS_BATCH_V1.expectedCanonicalOutput);
 
         // Runtime context initialized once Scenario 3 server/principals are bootstrapped below.
         let s3HarnessCtx: {
@@ -1666,6 +1669,157 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
           regressedRealTimeouts: 0,
         };
 
+        /**
+         * Input-driven deterministic offline ModelGatewayPort for Scenario 3:
+         * computes deduplication strictly from the sample items received inside `req.messages`
+         * (zero access to `HOLDOUT_NEWS_BATCH_V1.expectedCanonicalOutput`). When `usePriorGatedRule`
+         * is true (ARM_B), near-duplicate wire-prefix/percent normalization activates ONLY if the
+         * retrieved Execution RAG prior actually arrived in `req.messages`.
+         */
+        const createInputDrivenDedupeModelProvider = (cfg: {
+          readonly armCode: string;
+          readonly sampleKey: string;
+          readonly costMicroUsd: bigint;
+          readonly chunkDelayMs: number;
+          readonly usePriorGatedRule?: boolean;
+        }): ModelGatewayPort & { readonly getCalls: () => readonly ModelInvokeRequest[] } => {
+          const recordedCalls: ModelInvokeRequest[] = [];
+          const capabilities: ModelCapabilities = {
+            providerId: 'mock-provider',
+            modelId: 'mock-llm-v1',
+            supportsStreaming: true,
+            supportsToolCalls: true,
+            supportsJsonMode: true,
+            maxContextTokens: 128_000,
+            maxOutputTokens: 16_384,
+          };
+
+          const normalizeTitle = (title: string, applyNearDuplicateRule: boolean): string => {
+            const lower = title.trim().toLowerCase();
+            if (!applyNearDuplicateRule) {
+              return lower.replace(/\s+/g, ' ');
+            }
+            return lower
+              .replace(/^(\[wire\]|update:)\s*/i, '')
+              .replace(/%/g, ' percent')
+              .replace(/[^a-z0-9]+/g, ' ')
+              .replace(/\s+/g, ' ')
+              .trim();
+          };
+
+          return {
+            describe: () => capabilities,
+            getCalls: () => [...recordedCalls],
+            async *invokeStream(
+              req: ModelInvokeRequest,
+              signal?: AbortSignal,
+            ): AsyncIterable<ModelStreamEvent> {
+              if (signal?.aborted) {
+                throw new Error('Model invocation aborted');
+              }
+              recordedCalls.push(req);
+
+              const combinedContent = req.messages.map((m) => m.content).join('\n');
+              const marker = 'SAMPLE_INPUT_JSON:';
+              const markerIdx = combinedContent.indexOf(marker);
+              if (markerIdx < 0) {
+                throw new Error('Model prompt did not include SAMPLE_INPUT_JSON payload');
+              }
+              const lineEndIdx = combinedContent.indexOf('\n', markerIdx);
+              const jsonSlice =
+                lineEndIdx >= 0
+                  ? combinedContent.slice(markerIdx + marker.length, lineEndIdx)
+                  : combinedContent.slice(markerIdx + marker.length);
+              const parsedSample = JSON.parse(jsonSlice) as {
+                readonly datasetId: string;
+                readonly items: ReadonlyArray<{
+                  readonly id: string;
+                  readonly source: string;
+                  readonly publishedAt: string;
+                  readonly title: string;
+                  readonly url: string;
+                  readonly summary: string;
+                  readonly tags: readonly string[];
+                }>;
+              };
+
+              const hasRagPriorInPrompt = combinedContent.includes('Normalize wire prefixes');
+              const applyNearDuplicateRule = cfg.usePriorGatedRule ? hasRagPriorInPrompt : true;
+
+              const seenKeys = new Map<string, string>();
+              const canonicalIds: string[] = [];
+              const removedItemIds: string[] = [];
+              const dedupedItems: Array<{
+                readonly canonicalId: string;
+                readonly title: string;
+                readonly summary: string;
+                readonly source: string;
+                readonly publishedAt: string;
+                readonly tags: readonly string[];
+              }> = [];
+
+              for (const item of parsedSample.items) {
+                const key = normalizeTitle(item.title, applyNearDuplicateRule);
+                if (seenKeys.has(key)) {
+                  removedItemIds.push(item.id);
+                  continue;
+                }
+                seenKeys.set(key, item.id);
+                canonicalIds.push(item.id);
+                dedupedItems.push({
+                  canonicalId: item.id,
+                  title: item.title,
+                  summary: item.summary,
+                  source: item.source,
+                  publishedAt: item.publishedAt,
+                  tags: [...item.tags],
+                });
+              }
+
+              const computedOutputText = canonicalizeJson({
+                datasetId: parsedSample.datasetId,
+                inputCount: parsedSample.items.length,
+                dedupedCount: dedupedItems.length,
+                canonicalIds,
+                removedItemIds,
+                dedupedItems,
+              });
+
+              const delta = JSON.stringify({
+                type: 'complete',
+                outputText: computedOutputText,
+                summary: `Completed ${cfg.armCode} ${cfg.sampleKey} from ${parsedSample.items.length} received items`,
+              });
+
+              if (cfg.chunkDelayMs > 0) {
+                await new Promise<void>((resolveDelay, rejectDelay) => {
+                  const timer = setTimeout(resolveDelay, cfg.chunkDelayMs);
+                  signal?.addEventListener(
+                    'abort',
+                    () => {
+                      clearTimeout(timer);
+                      rejectDelay(new Error('Model invocation aborted'));
+                    },
+                    { once: true },
+                  );
+                });
+              }
+
+              yield { type: 'chunk', delta, index: 0 };
+              yield {
+                type: 'done',
+                fullText: delta,
+                finishReason: 'stop',
+                usage: {
+                  inputTokens: Math.max(16, Math.ceil(combinedContent.length / 4)),
+                  outputTokens: Math.max(8, Math.ceil(delta.length / 4)),
+                  costMicroUsd: nonNegativeMicroUsd(cfg.costMicroUsd),
+                },
+              };
+            },
+          };
+        };
+
         const executeRealHarnessForArm = async (params: {
           readonly armCode: string;
           readonly sampleKey: string;
@@ -1674,6 +1828,7 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
           readonly chunkDelayMs: number;
           readonly armMcpGateway: ManagedMcpGateway;
           readonly scratch?: string;
+          readonly usePriorGatedRule?: boolean;
         }): Promise<{ readonly modelCostMicroUsd: ReturnType<typeof microUsd>; readonly outputBytes: string }> => {
           if (s3HarnessCtx === null) {
             throw new Error('Scenario 3 harness context not initialized');
@@ -1691,7 +1846,7 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
             body: {
               orgId: s3HarnessCtx.engOrgId,
               title: `${params.armCode} ${params.sampleKey}`,
-              goal: 'Deduplicate HOLDOUT_NEWS_BATCH_V1 cleanly',
+              goal: 'Deduplicate received news sample items cleanly',
               idempotencyKey: `p3-s3-task-${params.armCode}-${params.sampleKey}-${randomUUID().slice(0, 8)}`,
               steps: [
                 {
@@ -1721,17 +1876,14 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
           );
           expect(taskReadyRes.status).toBe(200);
 
-          const modelProvider = new MockModelProvider({
-            modelId: 'mock-llm-v1',
-            costMicroUsd: nonNegativeMicroUsd(params.modelCostMicroUsd),
+          const modelProvider = createInputDrivenDedupeModelProvider({
+            armCode: params.armCode,
+            sampleKey: params.sampleKey,
+            costMicroUsd: params.modelCostMicroUsd,
             chunkDelayMs: params.chunkDelayMs,
-            chunks: [
-              JSON.stringify({
-                type: 'complete',
-                outputText: canonicalPayloadText,
-                summary: `Completed ${params.armCode} ${params.sampleKey}`,
-              }),
-            ],
+            ...(params.usePriorGatedRule !== undefined
+              ? { usePriorGatedRule: params.usePriorGatedRule }
+              : {}),
           });
 
           const profileCandidates: readonly ExecutionProfileCandidate[] = [
@@ -1762,8 +1914,8 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
             reconcilerPrincipalId: s3HarnessCtx.reconcilerPrincipalId,
             stepId: createdStepId,
             constitutionPolicy: 'Execute isolated experiment arm cleanly.',
-            goalAcceptance: 'Match canonical HOLDOUT_NEWS_BATCH_V1 SHA-256.',
-            taskContract: `Deduplicate ${HOLDOUT_NEWS_BATCH_V1.datasetId}.`,
+            goalAcceptance: 'Deduplicate received input items deterministically.',
+            taskContract: `Deduplicate received items.\nSAMPLE_INPUT_JSON:${JSON.stringify(params.sampleInput)}`,
             ...(params.scratch !== undefined ? { scratch: params.scratch } : {}),
             profileCandidates,
             allowedDataRegions: ['us-east-1'],
@@ -1853,6 +2005,7 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
                   chunkDelayMs: 1_800,
                   armMcpGateway: armBMcpGateway,
                   scratch: armBPriorScratch,
+                  usePriorGatedRule: true,
                 });
                 armExecutionTelemetry.armBHarnessRuns += 1;
                 return {
@@ -2796,6 +2949,66 @@ describe('Phase 3 End-to-End Acceptance Suite (G18-G20, FT-13..17, FT-19)', () =
           expect(cmpReg.nonInferiorityPassed).toBe(false);
           expect(cmpReg.promoteEligible).toBe(false);
         }
+
+          // Verify the input-driven model fixture truly depends on BOTH the received sample items
+          // AND the retrieved Execution RAG prior (zero answer-key bypass):
+          const verifyModelSensitivity = async (
+            provider: ModelGatewayPort,
+            promptMessages: ModelInvokeRequest['messages'],
+          ): Promise<string> => {
+            let finalJson = '';
+            for await (const ev of provider.invokeStream({
+              requestId: `probe-${randomUUID().slice(0, 8)}`,
+              model: 'mock-llm-v1',
+              messages: promptMessages,
+            })) {
+              if (ev.type === 'done') {
+                finalJson = ev.fullText;
+              }
+            }
+            const parsed = JSON.parse(finalJson) as { outputText: string };
+            return sha256Hex(parsed.outputText);
+          };
+
+          const strippedForProbe = {
+            datasetId: HOLDOUT_NEWS_BATCH_V1.datasetId,
+            items: stripHoldoutLabels(),
+          };
+          const armBWithoutPriorDigest = await verifyModelSensitivity(
+            createInputDrivenDedupeModelProvider({
+              armCode: 'ARM_B',
+              sampleKey: 'probe-no-prior',
+              costMicroUsd: 1_000n,
+              chunkDelayMs: 0,
+              usePriorGatedRule: true,
+            }),
+            [
+              {
+                role: 'user',
+                content: `Deduplicate received items.\nSAMPLE_INPUT_JSON:${JSON.stringify(strippedForProbe)}`,
+              },
+            ],
+          );
+          expect(armBWithoutPriorDigest).not.toBe(EXPECTED_HOLDOUT_SHA256);
+
+          const corruptedSampleDigest = await verifyModelSensitivity(
+            createInputDrivenDedupeModelProvider({
+              armCode: 'ARM_A',
+              sampleKey: 'probe-corrupted-input',
+              costMicroUsd: 1_000n,
+              chunkDelayMs: 0,
+            }),
+            [
+              {
+                role: 'user',
+                content: `Deduplicate received items.\nSAMPLE_INPUT_JSON:${JSON.stringify({
+                  datasetId: HOLDOUT_NEWS_BATCH_V1.datasetId,
+                  items: strippedForProbe.items.slice(0, 3),
+                })}`,
+              },
+            ],
+          );
+          expect(corruptedSampleDigest).not.toBe(EXPECTED_HOLDOUT_SHA256);
 
           expect(await listManagedContainersByPrefix(containerPrefix)).toBe('');
         } finally {
