@@ -23,3 +23,7 @@ Thumbs.db
 
 # SDD scratch artifacts
 .superpowers/
+
+# Local runtime artifacts & managed browser profiles
+.opc-artifacts/
+.opc-browser-profiles/
