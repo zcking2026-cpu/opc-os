@@ -326,6 +326,7 @@ export interface VerifyStepInput {
   readonly verdict: StepVerificationVerdict;
   readonly evidenceRef: string;
   readonly notes?: string;
+  readonly expectedResultId?: string;
   readonly idempotencyKey: string;
 }
 
@@ -2619,6 +2620,10 @@ export async function verifyStep(
   }
   const evidenceRef = assertNonEmptyText(input.evidenceRef, 'evidenceRef');
   const notes = input.notes !== undefined ? assertNonEmptyText(input.notes, 'notes') : null;
+  const expectedResultId =
+    input.expectedResultId !== undefined
+      ? assertUuidString(input.expectedResultId, 'expectedResultId')
+      : undefined;
 
   return await bus.execute<VerifyStepResult>({
     command: 'VerifyStep',
@@ -2630,6 +2635,7 @@ export async function verifyStep(
       verdict: input.verdict,
       evidenceRef,
       notes,
+      ...(expectedResultId !== undefined ? { expectedResultId } : {}),
     },
     resolveAuthContext: async (tx) => {
       const stepRow = (
@@ -2741,10 +2747,27 @@ export async function verifyStep(
         )
       ).rows[0];
       if (pendingResult === undefined) {
+        if (expectedResultId !== undefined) {
+          throw new OpcError('CONFLICT_CAS', 'Displayed step result is no longer pending', {
+            stepId: validStepId,
+            expectedResultId,
+          });
+        }
         throw new OpcError('INVALID_STATE_TRANSITION', 'No pending step_result found for step', {
           stepId: validStepId,
           stepStatus: stepRow.status,
         });
+      }
+      if (expectedResultId !== undefined && pendingResult.id !== expectedResultId) {
+        throw new OpcError(
+          'CONFLICT_CAS',
+          'Displayed step result has been superseded by a newer submission',
+          {
+            stepId: validStepId,
+            expectedResultId,
+            currentPendingResultId: pendingResult.id,
+          },
+        );
       }
 
       if (pendingResult.producer_principal_id === tx.actor.principalId) {

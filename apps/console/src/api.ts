@@ -94,6 +94,7 @@ export interface TaskDto {
   readonly createdByPrincipalId: string;
   readonly title: string;
   readonly goal: string;
+  readonly acceptanceCriteria?: readonly string[];
   readonly status: string;
   readonly priority: number;
   readonly version: number;
@@ -101,6 +102,10 @@ export interface TaskDto {
   readonly updatedAt: string;
   readonly completedAt: string | null;
   readonly steps: readonly TaskStepDto[];
+}
+
+export interface TaskDetailDto extends TaskDto {
+  readonly acceptanceCriteria: readonly string[];
 }
 
 export interface OverviewDto {
@@ -171,6 +176,181 @@ export interface PendingApprovalDto {
   readonly status: 'PENDING';
   readonly expiresAt: string;
   readonly createdAt: string;
+  readonly businessSummary?: string;
+  readonly reviewRef?: string;
+}
+
+export interface SessionIdentityDto {
+  readonly companyId: string;
+  readonly principalId: string;
+  readonly principalName: string;
+  readonly kind: 'human' | 'agent' | 'service';
+  readonly canUseFounderDesk: boolean;
+}
+
+export type StepReviewStatus =
+  | 'NONE'
+  | 'PENDING_REVIEW'
+  | 'APPROVED'
+  | 'NEEDS_REWORK'
+  | 'FAILED';
+
+export interface TaskDeliverableStepUserDto {
+  readonly stepId: string;
+  readonly title: string;
+  readonly status: string;
+  readonly businessStatus: string;
+  readonly reviewStatus: StepReviewStatus;
+  readonly resultId: string | null;
+  readonly canRetry: boolean;
+  readonly retriesExhausted: boolean;
+  readonly summary: string | null;
+  readonly deliverableText: string | null;
+  readonly deliverableTruncated: boolean;
+  readonly deliverableUnavailableReason: string | null;
+  readonly submittedAtIso: string | null;
+}
+
+export interface TaskDeliverablesUserDto {
+  readonly audience: 'user';
+  readonly taskId: string;
+  readonly title: string;
+  readonly goal: string;
+  readonly acceptanceCriteria: readonly string[];
+  readonly status: string;
+  readonly version: number;
+  readonly businessStatus: string;
+  readonly waitingReason: string | null;
+  readonly canCompleteTask: boolean;
+  readonly hasFailedSteps: boolean;
+  readonly steps: readonly TaskDeliverableStepUserDto[];
+}
+
+export interface StepModelUsageDto {
+  readonly modelName: string;
+  readonly inputTokens: string;
+  readonly outputTokens: string;
+  readonly costMicroUsd: string;
+}
+
+export interface TaskDeliverableStepOpsDto extends TaskDeliverableStepUserDto {
+  readonly stepKey: string;
+  readonly executionTier: string;
+  readonly epoch: number;
+  readonly retryCount: number;
+  readonly maxRetries: number;
+  readonly verdict: string | null;
+  readonly artifactId: string | null;
+  readonly contentHash: string | null;
+  readonly storageRef: string | null;
+  readonly byteLength: number | null;
+  readonly usageByModel: readonly StepModelUsageDto[];
+}
+
+export interface TaskDeliverablesOpsDto
+  extends Omit<TaskDeliverablesUserDto, 'audience' | 'steps'> {
+  readonly audience: 'ops';
+  readonly totalCostMicroUsd: string;
+  readonly steps: readonly TaskDeliverableStepOpsDto[];
+}
+
+export type ProposalIntensity = 'light' | 'standard' | 'deep';
+
+export interface FounderProposalStepInput {
+  readonly title: string;
+  readonly intensity?: ProposalIntensity;
+  readonly dependsOnStepIndexes?: readonly number[];
+}
+
+export interface NormalizeFounderProposalInput {
+  readonly title: string;
+  readonly goal: string;
+  readonly acceptanceCriteria: readonly string[];
+  readonly orgName?: string | null;
+  readonly intensity: ProposalIntensity;
+  readonly steps: readonly FounderProposalStepInput[];
+}
+
+export interface NormalizedFounderProposalStepDto {
+  readonly stepKey: string;
+  readonly title: string;
+  readonly intensity: ProposalIntensity;
+  readonly executionTier: 'T1' | 'T2' | 'T3';
+  readonly dependsOnStepIndexes: readonly number[];
+  readonly dependsOnStepKeys: readonly string[];
+}
+
+export interface NormalizedFounderProposalDto {
+  readonly title: string;
+  readonly goal: string;
+  readonly acceptanceCriteria: readonly string[];
+  readonly orgName: string | null;
+  readonly orgId: string | null;
+  readonly intensity: ProposalIntensity;
+  readonly steps: readonly NormalizedFounderProposalStepDto[];
+}
+
+export interface FounderDeskChatMessageDto {
+  readonly role: 'user' | 'assistant';
+  readonly content: string;
+}
+
+export interface FounderDeskReferencedTaskDto {
+  readonly taskId: string;
+  readonly title: string;
+  readonly status: string;
+  readonly businessStatus: string;
+  readonly summary: string | null;
+  readonly reviewStatus: string;
+}
+
+export interface FounderDeskChatResponseDto {
+  readonly requestId: string;
+  readonly mode: 'clarify' | 'proposal' | 'status_answer';
+  readonly reply: string;
+  readonly followUpQuestions: readonly string[];
+  readonly proposal: NormalizedFounderProposalDto | null;
+  readonly referencedTasks: readonly FounderDeskReferencedTaskDto[];
+  readonly degraded: boolean;
+  readonly degradedReason: string | null;
+}
+
+export interface CreateTaskStepPayload {
+  readonly stepKey: string;
+  readonly title?: string;
+  readonly executionTier: 'T0' | 'T1' | 'T2' | 'T3' | 'T4' | 'T5';
+  readonly dependsOnStepKeys?: readonly string[];
+}
+
+export type CreateTaskApiInput =
+  | {
+      readonly title: string;
+      readonly goal: string;
+      readonly stepKey: string;
+      readonly executionTier: 'T0' | 'T1' | 'T2' | 'T3' | 'T4' | 'T5';
+      readonly acceptanceCriteria?: readonly string[];
+      readonly orgId?: string | null;
+      readonly idempotencyKey?: string;
+    }
+  | {
+      readonly title: string;
+      readonly goal: string;
+      readonly acceptanceCriteria?: readonly string[];
+      readonly orgId?: string | null;
+      readonly idempotencyKey?: string;
+      readonly steps: readonly CreateTaskStepPayload[];
+    };
+
+export interface CreateTaskResponseDto {
+  readonly taskId: string;
+  readonly version: number;
+  readonly status: string;
+}
+
+export interface TransitionTaskResponseDto {
+  readonly taskId: string;
+  readonly status: string;
+  readonly version: number;
 }
 
 export interface OutboxEventDto {
@@ -533,6 +713,140 @@ export async function fetchRecentEvents(
   return parseSseFrames(text);
 }
 
+/**
+ * Maps technical API/network errors to calm, redacted Chinese business messages
+ * for User View (never exposing raw error codes, stack traces, or JSON details).
+ */
+export function formatUserFacingError(err: unknown): string {
+  if (err instanceof OpcApiError) {
+    if (err.status === 401 || err.code === 'UNAUTHORIZED') {
+      return '登录凭据已失效或未授权，请重新连接。';
+    }
+    if (err.status === 403 || err.code === 'FORBIDDEN') {
+      return '当前账号暂无执行该操作的权限。';
+    }
+    if (
+      err.status === 404 ||
+      err.code === 'NOT_FOUND' ||
+      err.code === 'NOT_FOUND_OR_FORBIDDEN'
+    ) {
+      return '未找到对应内容，可能已更新或无权查看。';
+    }
+    if (err.code === 'COMPANY_STOPPED') {
+      return '公司当前处于暂停状态，恢复运行后可继续操作。';
+    }
+    if (err.code === 'CONFLICT_CAS') {
+      return '最新状态已发生变化，请刷新后查看最新内容再操作。';
+    }
+    if (err.code === 'IDEMPOTENCY_CONFLICT') {
+      return '该操作已提交或存在状态冲突，请刷新后核对最新进度。';
+    }
+    if (err.status === 400 || err.code === 'VALIDATION_ERROR') {
+      return '填写的内容格式不完整或存在冲突，请检查后重试。';
+    }
+    if (
+      err.status === 429 ||
+      err.code === 'QUOTA_EXCEEDED' ||
+      err.code === 'RESOURCE_BUSY' ||
+      err.code === 'BUDGET_EXCEEDED'
+    ) {
+      return '当前处理资源较繁忙或额度不足，请稍后再试。';
+    }
+    return '服务暂时繁忙或处理未完成，请稍后重试。';
+  }
+  return '网络连接波动或请求未能完成，请稍后重试。';
+}
+
+export async function fetchSessionIdentity(
+  token: string,
+  signal?: AbortSignal,
+): Promise<SessionIdentityDto> {
+  return await requestJson<SessionIdentityDto>('/api/session', token, {
+    method: 'GET',
+    ...(signal !== undefined ? { signal } : {}),
+  });
+}
+
+export async function fetchTaskDetail(
+  token: string,
+  taskId: string,
+  signal?: AbortSignal,
+): Promise<TaskDetailDto> {
+  return await requestJson<TaskDetailDto>(`/api/tasks/${encodeURIComponent(taskId)}`, token, {
+    method: 'GET',
+    ...(signal !== undefined ? { signal } : {}),
+  });
+}
+
+export async function fetchTaskDeliverablesUser(
+  token: string,
+  taskId: string,
+  signal?: AbortSignal,
+): Promise<TaskDeliverablesUserDto> {
+  return await requestJson<TaskDeliverablesUserDto>(
+    `/api/tasks/${encodeURIComponent(taskId)}/deliverables?audience=user`,
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+}
+
+export async function fetchTaskDeliverablesOps(
+  token: string,
+  taskId: string,
+  signal?: AbortSignal,
+): Promise<TaskDeliverablesOpsDto> {
+  return await requestJson<TaskDeliverablesOpsDto>(
+    `/api/tasks/${encodeURIComponent(taskId)}/deliverables?audience=ops`,
+    token,
+    {
+      method: 'GET',
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+}
+
+export async function normalizeFounderProposalApi(
+  token: string,
+  input: NormalizeFounderProposalInput,
+  signal?: AbortSignal,
+): Promise<NormalizedFounderProposalDto> {
+  const data = await requestJson<{ readonly proposal: NormalizedFounderProposalDto }>(
+    '/api/founder-desk/normalize-proposal',
+    token,
+    {
+      method: 'POST',
+      ...(signal !== undefined ? { signal } : {}),
+      body: JSON.stringify(input),
+    },
+  );
+  return data.proposal;
+}
+
+export async function sendFounderDeskChatApi(
+  token: string,
+  input: {
+    readonly requestId: string;
+    readonly messages: readonly FounderDeskChatMessageDto[];
+    readonly preferredIntensity?: ProposalIntensity;
+  },
+  signal?: AbortSignal,
+): Promise<FounderDeskChatResponseDto> {
+  return await requestJson<FounderDeskChatResponseDto>('/api/founder-desk/chat', token, {
+    method: 'POST',
+    ...(signal !== undefined ? { signal } : {}),
+    body: JSON.stringify({
+      requestId: input.requestId,
+      messages: input.messages,
+      ...(input.preferredIntensity !== undefined
+        ? { preferredIntensity: input.preferredIntensity }
+        : {}),
+    }),
+  });
+}
+
 export async function approvePendingAction(
   token: string,
   approvalId: string,
@@ -545,6 +859,29 @@ export async function approvePendingAction(
       expectedParamsHash,
       ...(reason !== undefined && reason.trim().length > 0 ? { reason: reason.trim() } : {}),
       idempotencyKey: newIdempotencyKey(),
+    }),
+  });
+}
+
+export async function approvePendingActionByReviewRef(
+  token: string,
+  approvalId: string,
+  reviewRef: string,
+  options?: {
+    readonly reason?: string;
+    readonly idempotencyKey?: string;
+    readonly signal?: AbortSignal;
+  },
+): Promise<void> {
+  await requestJson(`/api/approvals/${encodeURIComponent(approvalId)}/approve`, token, {
+    method: 'POST',
+    ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+    body: JSON.stringify({
+      reviewRef,
+      ...(options?.reason !== undefined && options.reason.trim().length > 0
+        ? { reason: options.reason.trim() }
+        : {}),
+      idempotencyKey: options?.idempotencyKey ?? newIdempotencyKey(),
     }),
   });
 }
@@ -610,26 +947,39 @@ export async function rearmCompanyApi(
 
 export async function createTaskApi(
   token: string,
-  input: {
-    readonly title: string;
-    readonly goal: string;
-    readonly stepKey: string;
-    readonly executionTier: 'T0' | 'T1' | 'T2' | 'T3' | 'T4' | 'T5';
-  },
-): Promise<void> {
-  await requestJson('/api/tasks', token, {
+  input: CreateTaskApiInput,
+  signal?: AbortSignal,
+): Promise<CreateTaskResponseDto> {
+  const steps: readonly CreateTaskStepPayload[] =
+    'steps' in input
+      ? input.steps
+      : [
+          {
+            stepKey: input.stepKey,
+            title: input.title,
+            executionTier: input.executionTier,
+          },
+        ];
+
+  return await requestJson<CreateTaskResponseDto>('/api/tasks', token, {
     method: 'POST',
+    ...(signal !== undefined ? { signal } : {}),
     body: JSON.stringify({
       title: input.title,
       goal: input.goal,
-      idempotencyKey: newIdempotencyKey(),
-      steps: [
-        {
-          stepKey: input.stepKey,
-          title: input.title,
-          executionTier: input.executionTier,
-        },
-      ],
+      ...(input.acceptanceCriteria !== undefined
+        ? { acceptanceCriteria: input.acceptanceCriteria }
+        : {}),
+      ...(input.orgId !== undefined && input.orgId !== null ? { orgId: input.orgId } : {}),
+      idempotencyKey: input.idempotencyKey ?? newIdempotencyKey(),
+      steps: steps.map((step) => ({
+        stepKey: step.stepKey,
+        ...(step.title !== undefined ? { title: step.title } : {}),
+        executionTier: step.executionTier,
+        ...(step.dependsOnStepKeys !== undefined && step.dependsOnStepKeys.length > 0
+          ? { dependsOnStepKeys: step.dependsOnStepKeys }
+          : {}),
+      })),
     }),
   });
 }
@@ -639,15 +989,28 @@ export async function transitionTaskApi(
   taskId: string,
   targetStatus: string,
   expectedVersion: number,
-): Promise<void> {
-  await requestJson(`/api/tasks/${encodeURIComponent(taskId)}/transition`, token, {
-    method: 'POST',
-    body: JSON.stringify({
-      targetStatus,
-      expectedVersion,
-      idempotencyKey: newIdempotencyKey(),
-    }),
-  });
+  options?: {
+    readonly idempotencyKey?: string;
+    readonly reason?: string;
+    readonly signal?: AbortSignal;
+  },
+): Promise<TransitionTaskResponseDto> {
+  return await requestJson<TransitionTaskResponseDto>(
+    `/api/tasks/${encodeURIComponent(taskId)}/transition`,
+    token,
+    {
+      method: 'POST',
+      ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+      body: JSON.stringify({
+        targetStatus,
+        expectedVersion,
+        ...(options?.reason !== undefined && options.reason.trim().length > 0
+          ? { reason: options.reason.trim() }
+          : {}),
+        idempotencyKey: options?.idempotencyKey ?? newIdempotencyKey(),
+      }),
+    },
+  );
 }
 
 export async function verifyStepApi(
@@ -655,13 +1018,26 @@ export async function verifyStepApi(
   stepId: string,
   verdict: 'PASS' | 'RETRY' | 'FAIL',
   evidenceRef: string,
+  options?: {
+    readonly expectedResultId?: string;
+    readonly idempotencyKey?: string;
+    readonly notes?: string;
+    readonly signal?: AbortSignal;
+  },
 ): Promise<void> {
   await requestJson(`/api/steps/${encodeURIComponent(stepId)}/verify`, token, {
     method: 'POST',
+    ...(options?.signal !== undefined ? { signal: options.signal } : {}),
     body: JSON.stringify({
       verdict,
       evidenceRef,
-      idempotencyKey: newIdempotencyKey(),
+      ...(options?.expectedResultId !== undefined
+        ? { expectedResultId: options.expectedResultId }
+        : {}),
+      ...(options?.notes !== undefined && options.notes.trim().length > 0
+        ? { notes: options.notes.trim() }
+        : {}),
+      idempotencyKey: options?.idempotencyKey ?? newIdempotencyKey(),
     }),
   });
 }

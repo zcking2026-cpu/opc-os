@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto';
 import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { extname, isAbsolute, relative, resolve } from 'node:path';
@@ -69,6 +70,11 @@ import type { Pool } from 'pg';
 import { z } from 'zod';
 import { authenticateBearerRequest } from './auth.js';
 import { registerEvolutionRoutes } from './evolution-routes.js';
+import {
+  buildApprovalBusinessSummary,
+  computeApprovalReviewRef,
+  registerFounderDeskRoutes,
+} from './founder-desk-routes.js';
 import {
   UUID_PARAM_SCHEMA,
   parseWithZod,
@@ -201,6 +207,7 @@ const VERIFY_STEP_BODY_SCHEMA = z.object({
   verdict: z.enum(STEP_VERIFICATION_VERDICTS),
   evidenceRef: z.string().trim().min(1),
   notes: z.string().trim().min(1).optional(),
+  expectedResultId: z.string().uuid().optional(),
   idempotencyKey: z.string().trim().min(1).optional(),
 });
 
@@ -210,15 +217,21 @@ const LIST_APPROVALS_QUERY_SCHEMA = z.object({
   limit: z.coerce.number().int().positive().max(1000).optional(),
 });
 
-const APPROVE_ACTION_BODY_SCHEMA = z.object({
-  actionIntentId: z.string().uuid().optional(),
-  expectedParamsHash: z.string().trim().min(1),
-  remaining: z.number().int().positive().optional(),
-  expiresAtIso: z.string().trim().min(1).optional(),
-  expiresInMs: z.number().int().positive().optional(),
-  reason: z.string().trim().min(1).optional(),
-  idempotencyKey: z.string().trim().min(1).optional(),
-});
+const APPROVE_ACTION_BODY_SCHEMA = z
+  .object({
+    actionIntentId: z.string().uuid().optional(),
+    expectedParamsHash: z.string().trim().min(1).optional(),
+    reviewRef: z.string().trim().min(1).optional(),
+    remaining: z.number().int().positive().optional(),
+    expiresAtIso: z.string().trim().min(1).optional(),
+    expiresInMs: z.number().int().positive().optional(),
+    reason: z.string().trim().min(1).optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .refine((data) => data.expectedParamsHash !== undefined || data.reviewRef !== undefined, {
+    message: 'Either expectedParamsHash or reviewRef is required',
+    path: ['expectedParamsHash'],
+  });
 
 const SET_QUOTA_BODY_SCHEMA = z.object({
   expectedVersion: z.number().int().positive(),
@@ -900,6 +913,7 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
       verdict: body.verdict,
       evidenceRef: body.evidenceRef,
       ...(body.notes !== undefined ? { notes: body.notes } : {}),
+      ...(body.expectedResultId !== undefined ? { expectedResultId: body.expectedResultId } : {}),
       idempotencyKey,
     });
 
@@ -925,8 +939,23 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
       ...(query.limit !== undefined ? { limit: query.limit } : {}),
     });
 
+    const approvals = execResult.result.map((item) => ({
+      ...item,
+      businessSummary: buildApprovalBusinessSummary({
+        capabilityRef: item.capabilityRef,
+        targetRef: item.targetRef,
+        estimatedCostMicroUsd: item.estimatedCostMicroUsd,
+      }),
+      reviewRef: computeApprovalReviewRef({
+        companyId: item.companyId,
+        approvalId: item.approvalId,
+        paramsHash: item.paramsHash,
+        expiresAtIso: item.expiresAt,
+      }),
+    }));
+
     return await reply.code(200).send({
-      approvals: execResult.result,
+      approvals,
     });
   });
 
@@ -936,19 +965,105 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
     const params = parseWithZod(UUID_PARAM_SCHEMA, request.params, 'approval id param');
     const body = parseWithZod(APPROVE_ACTION_BODY_SCHEMA, request.body, 'approve action body');
     const idempotencyKey = resolveIdempotencyKey(body.idempotencyKey, request);
+    const targetApprovalId = approvalId(params.id);
+
+    let resolvedExpectedParamsHash: string;
+    if (body.reviewRef !== undefined) {
+      if (
+        body.remaining !== undefined ||
+        body.expiresAtIso !== undefined ||
+        body.expiresInMs !== undefined
+      ) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          'Cannot override remaining, expiresAtIso, or expiresInMs when approving with reviewRef',
+        );
+      }
+
+      const providedReviewRef = body.reviewRef;
+      const lookupExec = await bus.execute<{ readonly paramsHash: string }>({
+        command: 'QueryAuthorizedView',
+        companyId: auth.companyId,
+        actorPrincipalId: auth.principalId,
+        payload: { view: 'ResolveApprovalReviewRef', approvalId: targetApprovalId },
+        handler: async (tx) => {
+          const row = (
+            await tx.client.query<{
+              readonly id: string;
+              readonly params_hash: string;
+              readonly expires_at: Date | string;
+            }>(
+              `SELECT id, params_hash, expires_at
+               FROM opc.approval
+               WHERE company_id = $1 AND id = $2`,
+              [tx.companyId, targetApprovalId],
+            )
+          ).rows[0];
+
+          if (row === undefined) {
+            throw new OpcError(
+              'CONFLICT_CAS',
+              'Approval reviewRef mismatch or approval not found',
+              { approvalId: targetApprovalId },
+            );
+          }
+
+          const expiresAtIso = parseTimestampColumn(row.expires_at, 'approval.expires_at').iso;
+          const expectedReviewRef = computeApprovalReviewRef({
+            companyId: tx.companyId,
+            approvalId: row.id,
+            paramsHash: row.params_hash,
+            expiresAtIso,
+          });
+
+          const providedBuf = Buffer.from(providedReviewRef, 'utf8');
+          const expectedBuf = Buffer.from(expectedReviewRef, 'utf8');
+          if (
+            providedBuf.byteLength !== expectedBuf.byteLength ||
+            !timingSafeEqual(providedBuf, expectedBuf)
+          ) {
+            throw new OpcError('CONFLICT_CAS', 'Approval reviewRef mismatch', {
+              approvalId: targetApprovalId,
+            });
+          }
+
+          if (body.expectedParamsHash !== undefined && body.expectedParamsHash !== row.params_hash) {
+            throw new OpcError('CONFLICT_CAS', 'Approval expectedParamsHash conflicts with reviewRef', {
+              approvalId: targetApprovalId,
+            });
+          }
+
+          return {
+            result: { paramsHash: row.params_hash },
+            targetType: 'approval',
+            targetId: targetApprovalId,
+            auditSummary: `Verified reviewRef binding for approval ${targetApprovalId}`,
+          };
+        },
+      });
+      resolvedExpectedParamsHash = lookupExec.result.paramsHash;
+    } else {
+      resolvedExpectedParamsHash = body.expectedParamsHash!;
+    }
 
     const execResult = await approveAction(bus, {
       companyId: auth.companyId,
       actorPrincipalId: auth.principalId,
-      approvalId: approvalId(params.id),
-      expectedParamsHash: body.expectedParamsHash,
+      approvalId: targetApprovalId,
+      expectedParamsHash: resolvedExpectedParamsHash,
       idempotencyKey,
       ...(body.actionIntentId !== undefined
         ? { actionIntentId: actionId(body.actionIntentId) }
         : {}),
-      ...(body.remaining !== undefined ? { remaining: body.remaining } : {}),
-      ...(body.expiresAtIso !== undefined ? { expiresAtIso: body.expiresAtIso } : {}),
-      ...(body.expiresInMs !== undefined ? { expiresInMs: body.expiresInMs } : {}),
+      ...(body.reviewRef === undefined && body.remaining !== undefined
+        ? { remaining: body.remaining }
+        : {}),
+      ...(body.reviewRef === undefined && body.expiresAtIso !== undefined
+        ? { expiresAtIso: body.expiresAtIso }
+        : {}),
+      ...(body.reviewRef === undefined && body.expiresInMs !== undefined
+        ? { expiresInMs: body.expiresInMs }
+        : {}),
       ...(body.reason !== undefined ? { reason: body.reason } : {}),
     });
 
@@ -1227,6 +1342,14 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
     timer.unref();
 
     return reply;
+  });
+
+  // Founder Desk, Session Identity, Targeted Task Detail & Audience-Scoped Deliverables endpoints
+  registerFounderDeskRoutes(app, {
+    pool,
+    bus,
+    ...(modelGateway !== undefined ? { modelGateway } : {}),
+    ...(artifactStore !== undefined ? { artifactStore } : {}),
   });
 
   // Phase 2 M2 Organization, LCA Routing, Mailbox, Handoffs & Dynamic HR endpoints

@@ -65,12 +65,14 @@ export type ModelStreamEvent =
   | {
       readonly type: 'usage';
       readonly usage: ModelTokenUsage;
+      readonly usageReported?: boolean;
     }
   | {
       readonly type: 'done';
       readonly finishReason: ModelFinishReason;
       readonly fullText: string;
       readonly usage: ModelTokenUsage;
+      readonly usageReported?: boolean;
     };
 
 /**

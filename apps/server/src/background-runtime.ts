@@ -599,6 +599,7 @@ interface RawReadyStepCandidate {
   readonly task_id: string;
   readonly task_title: string;
   readonly task_goal: string;
+  readonly task_acceptance_criteria: unknown;
   readonly task_business_scope: string | null;
   readonly step_id: string;
   readonly step_key: string;
@@ -608,6 +609,27 @@ interface RawReadyStepCandidate {
   readonly assigned_principal_id: string | null;
   readonly step_envelope_id: string | null;
   readonly task_envelope_id: string | null;
+}
+
+function formatGoalAcceptance(
+  taskGoal: string,
+  taskTitle: string,
+  rawAcceptanceCriteria: unknown,
+): string {
+  const baseGoal = taskGoal || taskTitle;
+  if (!Array.isArray(rawAcceptanceCriteria)) {
+    return baseGoal;
+  }
+  const criteria = rawAcceptanceCriteria
+    .filter((item): item is string => typeof item === 'string')
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+  if (criteria.length === 0) {
+    return baseGoal;
+  }
+  const formattedCriteria = criteria.map((item, idx) => `${idx + 1}. ${item}`).join('\n');
+  const section = `Acceptance Criteria:\n${formattedCriteria}`;
+  return baseGoal.length > 0 ? `${baseGoal}\n\n${section}` : section;
 }
 
 interface RawWebhookSubscriptionRow {
@@ -1120,6 +1142,7 @@ export class OpcServerBackgroundRuntime {
              s.task_id,
              t.title AS task_title,
              t.goal AS task_goal,
+             t.acceptance_criteria AS task_acceptance_criteria,
              t.business_scope AS task_business_scope,
              s.id AS step_id,
              s.step_key,
@@ -1909,7 +1932,11 @@ export class OpcServerBackgroundRuntime {
           '(1) {"type":"complete","summary":"<concise summary>","outputText":"<final deliverable text>"} ' +
           '(2) {"type":"call_tool","toolName":"<tool>","args":{}} ' +
           '(3) {"type":"prepare_action","capabilityRef":"<cap>","businessKey":"<unique-key>","params":{},"requiresApproval":true}.',
-        goalAcceptance: candidate.task_goal || candidate.task_title,
+        goalAcceptance: formatGoalAcceptance(
+          candidate.task_goal,
+          candidate.task_title,
+          candidate.task_acceptance_criteria,
+        ),
         taskContract: `${candidate.task_title} / ${candidate.step_title}`,
         ...(releaseBinding !== null
           ? { scratch: buildControlledReleaseDirective(releaseBinding) }

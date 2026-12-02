@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+} from 'react';
 import {
   OpcApiError,
   acceptFulfillmentApi,
@@ -49,8 +57,11 @@ import {
   fetchRetirementReadiness,
   fetchRevenueSummary,
   fetchServiceContracts,
+  fetchSessionIdentity,
   fetchSupportCases,
+  fetchTaskDeliverablesOps,
   formatMicroUsdString,
+  formatUserFacingError,
   getExperimentApi,
   installOrgBlueprintApi,
   markAttentionItemStateApi,
@@ -197,17 +208,20 @@ import {
   type ScanProactiveUtcSlotResultDto,
   type SelfDiagnosisFindingDto,
   type ServiceContractDto,
+  type SessionIdentityDto,
   type SloSnapshotDto,
   type SpeculativeExecutionRunDto,
   type SupportCaseDto,
   type SystemChangeProposalDto,
   type SystemReleaseDecisionDto,
+  type TaskDeliverablesOpsDto,
   type TechDebtItemDto,
   type TrainingDatasetDto,
 } from './api';
 import { BusinessRevenueTab } from './components/BusinessRevenueTab';
 import { CapabilitiesTab } from './components/CapabilitiesTab';
 import { EvolutionLabTab } from './components/EvolutionLabTab';
+import { FounderWorkspace } from './components/FounderWorkspace';
 import { HrLifecycleTab } from './components/HrLifecycleTab';
 import { MaturityContinuityTab } from './components/MaturityContinuityTab';
 import { MemoryRagTab } from './components/MemoryRagTab';
@@ -219,8 +233,35 @@ import { RoutesHandoffsTab } from './components/RoutesHandoffsTab';
 import { SelfRdTab } from './components/SelfRdTab';
 
 const TOKEN_STORAGE_KEY = 'opc_founder_token';
+const VIEW_MODE_STORAGE_KEY = 'opc_console_view_mode';
 
+type ConsoleViewMode = 'user' | 'ops';
 type ConnectionStatus = 'disconnected' | 'loading' | 'connected' | 'unauthorized' | 'error';
+
+function loadInitialViewMode(): ConsoleViewMode {
+  try {
+    const stored = window.sessionStorage.getItem(VIEW_MODE_STORAGE_KEY);
+    return stored === 'ops' ? 'ops' : 'user';
+  } catch {
+    return 'user';
+  }
+}
+
+function getUserConnectionStatusLabel(status: ConnectionStatus): string {
+  switch (status) {
+    case 'connected':
+      return '已连接';
+    case 'loading':
+      return '连接中';
+    case 'unauthorized':
+      return '凭据失效';
+    case 'error':
+      return '连接异常';
+    case 'disconnected':
+    default:
+      return '未连接';
+  }
+}
 type ConsoleTabId =
   | 'overview'
   | 'org'
@@ -277,12 +318,24 @@ export function App() {
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>(() =>
     window.sessionStorage.getItem(TOKEN_STORAGE_KEY) ? 'loading' : 'disconnected',
   );
+  const [viewMode, setViewMode] = useState<ConsoleViewMode>(loadInitialViewMode);
+  const [sessionIdentity, setSessionIdentity] = useState<SessionIdentityDto | null>(null);
   const [activeTab, setActiveTab] = useState<ConsoleTabId>('overview');
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [overview, setOverview] = useState<OverviewDto | null>(null);
   const [modelCatalog, setModelCatalog] = useState<ModelCatalogDto | null>(null);
   const [approvals, setApprovals] = useState<readonly PendingApprovalDto[]>([]);
   const [events, setEvents] = useState<readonly OutboxEventDto[]>([]);
+
+  // AI Ops View expandable deliverable/cost telemetry state
+  const [expandedOpsTaskId, setExpandedOpsTaskId] = useState<string | null>(null);
+  const [opsDeliverablesByTask, setOpsDeliverablesByTask] = useState<
+    Readonly<Record<string, TaskDeliverablesOpsDto>>
+  >({});
+  const [opsDeliverablesLoadingId, setOpsDeliverablesLoadingId] = useState<string | null>(null);
+  const [opsDeliverablesErrorByTask, setOpsDeliverablesErrorByTask] = useState<
+    Readonly<Record<string, string>>
+  >({});
 
   // Phase 2 M2 state projections
   const [orgTree, setOrgTree] = useState<OrgTreeSnapshotDto | null>(null);
@@ -385,9 +438,14 @@ export function App() {
   const [errorBanner, setErrorBanner] = useState<{
     code: string;
     message: string;
+    userMessage: string;
     details?: unknown;
   } | null>(null);
   const [busyAction, setBusyAction] = useState<boolean>(false);
+
+  // Connection generation guard incremented on every Connect, Disconnect, Token change, and 401 (F-014)
+  const connectionGenRef = useRef<number>(0);
+  const [connectionGen, setConnectionGen] = useState<number>(0);
 
   // Emergency Stop / Rearm modal state
   const [controlModal, setControlModal] = useState<'stop' | 'rearm' | null>(null);
@@ -408,6 +466,7 @@ export function App() {
   const replaySeqRef = useRef<number>(0);
   const gcSeqRef = useRef<number>(0);
   const retirementEvalSeqRef = useRef<number>(0);
+  const opsDeliverablesSeqRef = useRef<number>(0);
   const activeAbortRef = useRef<AbortController | null>(null);
   const retirementAbortRef = useRef<AbortController | null>(null);
   const experimentAbortRef = useRef<AbortController | null>(null);
@@ -416,8 +475,46 @@ export function App() {
   const replayAbortRef = useRef<AbortController | null>(null);
   const gcAbortRef = useRef<AbortController | null>(null);
   const retirementEvalAbortRef = useRef<AbortController | null>(null);
+  const opsDeliverablesAbortRef = useRef<AbortController | null>(null);
   const selectedExperimentIdRef = useRef<string>(selectedExperimentId);
   const activeTokenRef = useRef<string>(activeToken);
+
+  const handleChangeViewMode = useCallback((nextMode: ConsoleViewMode): void => {
+    setViewMode(nextMode);
+    try {
+      window.sessionStorage.setItem(VIEW_MODE_STORAGE_KEY, nextMode);
+    } catch {
+      // ignore storage write errors
+    }
+  }, []);
+
+  const bumpConnectionGen = useCallback((): number => {
+    const next = connectionGenRef.current + 1;
+    connectionGenRef.current = next;
+    setConnectionGen(next);
+    return next;
+  }, []);
+
+  const abortAllControllers = useCallback((): void => {
+    activeAbortRef.current?.abort();
+    activeAbortRef.current = null;
+    retirementAbortRef.current?.abort();
+    retirementAbortRef.current = null;
+    experimentAbortRef.current?.abort();
+    experimentAbortRef.current = null;
+    ragAbortRef.current?.abort();
+    ragAbortRef.current = null;
+    attributionAbortRef.current?.abort();
+    attributionAbortRef.current = null;
+    replayAbortRef.current?.abort();
+    replayAbortRef.current = null;
+    gcAbortRef.current?.abort();
+    gcAbortRef.current = null;
+    retirementEvalAbortRef.current?.abort();
+    retirementEvalAbortRef.current = null;
+    opsDeliverablesAbortRef.current?.abort();
+    opsDeliverablesAbortRef.current = null;
+  }, []);
 
   const setQuotaDirtyFlag = useCallback((dirty: boolean): void => {
     quotaDirtyRef.current = dirty;
@@ -436,6 +533,7 @@ export function App() {
     replaySeqRef.current += 1;
     gcSeqRef.current += 1;
     retirementEvalSeqRef.current += 1;
+    opsDeliverablesSeqRef.current += 1;
     ragAbortRef.current?.abort();
     ragAbortRef.current = null;
     attributionAbortRef.current?.abort();
@@ -446,6 +544,12 @@ export function App() {
     gcAbortRef.current = null;
     retirementEvalAbortRef.current?.abort();
     retirementEvalAbortRef.current = null;
+    opsDeliverablesAbortRef.current?.abort();
+    opsDeliverablesAbortRef.current = null;
+    setExpandedOpsTaskId(null);
+    setOpsDeliverablesByTask({});
+    setOpsDeliverablesLoadingId(null);
+    setOpsDeliverablesErrorByTask({});
     setOrgTree(null);
     setModelCatalog(null);
     setServices([]);
@@ -515,28 +619,70 @@ export function App() {
     setActiveTab('overview');
   }, []);
 
-  const handleApiError = useCallback((err: unknown): void => {
-    if (err instanceof OpcApiError) {
-      setErrorBanner({
-        code: err.code,
-        message: err.message,
-        ...(err.details !== undefined ? { details: err.details } : {}),
-      });
-      if (err.status === 401) {
-        setConnectionStatus('unauthorized');
+  const handleUnauthorizedTransition = useCallback(
+    (expectedGen: number): void => {
+      if (expectedGen !== connectionGenRef.current) {
+        return;
       }
-      return;
-    }
-    const msg = err instanceof Error ? err.message : String(err);
-    setErrorBanner({ code: 'CLIENT_ERROR', message: msg });
-  }, []);
+      bumpConnectionGen();
+      requestSeqRef.current += 1;
+      abortAllControllers();
+      setBusyAction(false);
+      setControlModal(null);
+      setSessionIdentity(null);
+      setOverview(null);
+      setApprovals([]);
+      setEvents([]);
+      clearM2State();
+      setConnectionStatus('unauthorized');
+      setErrorBanner({
+        code: 'UNAUTHORIZED',
+        message: 'Authentication failed or token is no longer valid. Please reconnect.',
+        userMessage: '登录凭据已失效或未授权，请重新连接。',
+      });
+    },
+    [abortAllControllers, bumpConnectionGen, clearM2State],
+  );
+
+  const handleApiError = useCallback(
+    (err: unknown, expectedGen: number): void => {
+      if (expectedGen !== connectionGenRef.current) {
+        return;
+      }
+      if (err instanceof OpcApiError) {
+        if (err.status === 401) {
+          handleUnauthorizedTransition(expectedGen);
+          return;
+        }
+        setErrorBanner({
+          code: err.code,
+          message: err.message,
+          userMessage: formatUserFacingError(err),
+          ...(err.details !== undefined ? { details: err.details } : {}),
+        });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      setErrorBanner({
+        code: 'CLIENT_ERROR',
+        message: msg,
+        userMessage: formatUserFacingError(err),
+      });
+    },
+    [handleUnauthorizedTransition],
+  );
 
   const refreshAll = useCallback(
-    async (tokenToUse: string): Promise<void> => {
+    async (tokenToUse: string, expectedGen?: number): Promise<void> => {
+      const gen = expectedGen ?? connectionGenRef.current;
+      if (gen !== connectionGenRef.current) {
+        return;
+      }
       const reqId = ++requestSeqRef.current;
       activeAbortRef.current?.abort();
       if (tokenToUse.trim().length === 0) {
         activeAbortRef.current = null;
+        setSessionIdentity(null);
         setConnectionStatus('disconnected');
         return;
       }
@@ -546,6 +692,7 @@ export function App() {
       setConnectionStatus((prev) => (prev === 'connected' ? 'connected' : 'loading'));
       try {
         const [
+          sessionRes,
           ov,
           modelsRes,
           pending,
@@ -598,6 +745,7 @@ export function App() {
           canaryTelList,
           rollbackLogList,
         ] = await Promise.all([
+          fetchSessionIdentity(tokenToUse, controller.signal),
           fetchOverview(tokenToUse, controller.signal),
           fetchModelCatalog(tokenToUse, controller.signal).catch(() => null),
           fetchPendingApprovals(tokenToUse, controller.signal),
@@ -651,6 +799,7 @@ export function App() {
           fetchRollbackLogs(tokenToUse, controller.signal),
         ]);
         if (
+          gen !== connectionGenRef.current ||
           reqId !== requestSeqRef.current ||
           controller.signal.aborted ||
           activeTokenRef.current !== tokenToUse
@@ -661,6 +810,7 @@ export function App() {
         const startSeq = latestSeq > 50n ? (latestSeq - 50n).toString() : '0';
         const recent = await fetchRecentEvents(tokenToUse, 50, startSeq, controller.signal);
         if (
+          gen !== connectionGenRef.current ||
           reqId !== requestSeqRef.current ||
           controller.signal.aborted ||
           activeTokenRef.current !== tokenToUse
@@ -697,6 +847,7 @@ export function App() {
             }
           }
           if (
+            gen !== connectionGenRef.current ||
             reqId !== requestSeqRef.current ||
             controller.signal.aborted ||
             activeTokenRef.current !== tokenToUse
@@ -705,6 +856,7 @@ export function App() {
           }
         }
 
+        setSessionIdentity(sessionRes);
         setOverview(ov);
         setModelCatalog(modelsRes);
         setApprovals(pending);
@@ -777,6 +929,7 @@ export function App() {
         setConnectionStatus('connected');
       } catch (err: unknown) {
         if (
+          gen !== connectionGenRef.current ||
           reqId !== requestSeqRef.current ||
           controller.signal.aborted ||
           activeTokenRef.current !== tokenToUse ||
@@ -784,8 +937,11 @@ export function App() {
         ) {
           return;
         }
-        handleApiError(err);
-        if (!(err instanceof OpcApiError && err.status === 401)) {
+        handleApiError(err, gen);
+        if (
+          gen === connectionGenRef.current &&
+          !(err instanceof OpcApiError && err.status === 401)
+        ) {
           setConnectionStatus('error');
         }
       } finally {
@@ -800,7 +956,7 @@ export function App() {
   useEffect(() => {
     activeTokenRef.current = activeToken;
     if (activeToken.trim().length > 0) {
-      void refreshAll(activeToken);
+      void refreshAll(activeToken, connectionGenRef.current);
     }
     return () => {
       requestSeqRef.current += 1;
@@ -809,34 +965,24 @@ export function App() {
       replaySeqRef.current += 1;
       gcSeqRef.current += 1;
       retirementEvalSeqRef.current += 1;
-      activeAbortRef.current?.abort();
-      activeAbortRef.current = null;
-      retirementAbortRef.current?.abort();
-      retirementAbortRef.current = null;
-      experimentAbortRef.current?.abort();
-      experimentAbortRef.current = null;
-      ragAbortRef.current?.abort();
-      ragAbortRef.current = null;
-      attributionAbortRef.current?.abort();
-      attributionAbortRef.current = null;
-      replayAbortRef.current?.abort();
-      replayAbortRef.current = null;
-      gcAbortRef.current?.abort();
-      gcAbortRef.current = null;
-      retirementEvalAbortRef.current?.abort();
-      retirementEvalAbortRef.current = null;
+      opsDeliverablesSeqRef.current += 1;
+      abortAllControllers();
     };
-  }, [activeToken, refreshAll]);
+  }, [activeToken, refreshAll, abortAllControllers]);
 
   useEffect(() => {
-    if (!autoRefresh || activeToken.trim().length === 0) {
+    if (
+      !autoRefresh ||
+      activeToken.trim().length === 0 ||
+      connectionStatus === 'unauthorized'
+    ) {
       return;
     }
     const timer = window.setInterval(() => {
-      void refreshAll(activeToken);
+      void refreshAll(activeToken, connectionGenRef.current);
     }, 5_000);
     return () => window.clearInterval(timer);
-  }, [autoRefresh, activeToken, refreshAll]);
+  }, [autoRefresh, activeToken, connectionStatus, refreshAll]);
 
   const handleConnect = (e: FormEvent): void => {
     e.preventDefault();
@@ -844,26 +990,21 @@ export function App() {
     if (trimmed.length === 0) {
       return;
     }
+    const nextGen = bumpConnectionGen();
+    requestSeqRef.current += 1;
+    ragSeqRef.current += 1;
+    abortAllControllers();
     setErrorBanner(null);
     window.sessionStorage.setItem(TOKEN_STORAGE_KEY, trimmed);
     if (trimmed === activeToken) {
-      void refreshAll(trimmed);
+      void refreshAll(trimmed, nextGen);
       return;
     }
-    requestSeqRef.current += 1;
-    ragSeqRef.current += 1;
-    activeAbortRef.current?.abort();
-    activeAbortRef.current = null;
-    retirementAbortRef.current?.abort();
-    retirementAbortRef.current = null;
-    experimentAbortRef.current?.abort();
-    experimentAbortRef.current = null;
-    ragAbortRef.current?.abort();
-    ragAbortRef.current = null;
     activeTokenRef.current = trimmed;
     setBusyAction(false);
     setControlModal(null);
     setQuotaDirtyFlag(false);
+    setSessionIdentity(null);
     setOverview(null);
     setApprovals([]);
     setEvents([]);
@@ -873,19 +1014,21 @@ export function App() {
   };
 
   const handleDisconnect = (): void => {
+    bumpConnectionGen();
     requestSeqRef.current += 1;
     ragSeqRef.current += 1;
-    activeAbortRef.current?.abort();
-    activeAbortRef.current = null;
-    retirementAbortRef.current?.abort();
-    retirementAbortRef.current = null;
-    experimentAbortRef.current?.abort();
-    experimentAbortRef.current = null;
-    ragAbortRef.current?.abort();
-    ragAbortRef.current = null;
+    abortAllControllers();
     activeTokenRef.current = '';
     setBusyAction(false);
     window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+    if (sessionIdentity !== null) {
+      window.sessionStorage.removeItem(
+        `opc_desk_chat::${sessionIdentity.companyId}::${sessionIdentity.principalId}`,
+      );
+      window.sessionStorage.removeItem(
+        `opc_desk_confirm::${sessionIdentity.companyId}::${sessionIdentity.principalId}`,
+      );
+    }
     setQuotaDirtyFlag(false);
     setMaxAgentsInput('');
     setMaxRequestsInput('');
@@ -894,6 +1037,7 @@ export function App() {
     setControlModal(null);
     setActiveToken('');
     setTokenInput('');
+    setSessionIdentity(null);
     setOverview(null);
     setApprovals([]);
     setEvents([]);
@@ -903,13 +1047,18 @@ export function App() {
   };
 
   const reportValidationError = useCallback((message: string): void => {
-    setErrorBanner({ code: 'VALIDATION_ERROR', message });
+    setErrorBanner({
+      code: 'VALIDATION_ERROR',
+      message,
+      userMessage: '填写的内容格式不完整或存在冲突，请检查后重试。',
+    });
   }, []);
 
   const runMutationWithResult = useCallback(
     async <T,>(
       fn: (token: string) => Promise<T>,
     ): Promise<{ readonly ok: true; readonly value: T } | { readonly ok: false }> => {
+      const gen = connectionGenRef.current;
       const tokenForRequest = activeTokenRef.current;
       if (tokenForRequest.length === 0) {
         return { ok: false };
@@ -918,18 +1067,18 @@ export function App() {
       setErrorBanner(null);
       try {
         const value = await fn(tokenForRequest);
-        if (activeTokenRef.current !== tokenForRequest) {
+        if (gen !== connectionGenRef.current || activeTokenRef.current !== tokenForRequest) {
           return { ok: false };
         }
-        await refreshAll(tokenForRequest);
+        await refreshAll(tokenForRequest, gen);
         return { ok: true, value };
       } catch (err: unknown) {
-        if (activeTokenRef.current === tokenForRequest) {
-          handleApiError(err);
+        if (gen === connectionGenRef.current && activeTokenRef.current === tokenForRequest) {
+          handleApiError(err, gen);
         }
         return { ok: false };
       } finally {
-        if (activeTokenRef.current === tokenForRequest) {
+        if (gen === connectionGenRef.current && activeTokenRef.current === tokenForRequest) {
           setBusyAction(false);
         }
       }
@@ -945,8 +1094,95 @@ export function App() {
     [runMutationWithResult],
   );
 
+  const handleLoadOpsDeliverables = useCallback(
+    async (taskId: string): Promise<void> => {
+      const gen = connectionGenRef.current;
+      const tokenForRequest = activeTokenRef.current;
+      if (tokenForRequest.length === 0) {
+        return;
+      }
+      const seq = ++opsDeliverablesSeqRef.current;
+      opsDeliverablesAbortRef.current?.abort();
+      const controller = new AbortController();
+      opsDeliverablesAbortRef.current = controller;
+      setOpsDeliverablesLoadingId(taskId);
+      setOpsDeliverablesErrorByTask((prev) => {
+        if (!(taskId in prev)) {
+          return prev;
+        }
+        const next = { ...prev };
+        delete next[taskId];
+        return next;
+      });
+      try {
+        const data = await fetchTaskDeliverablesOps(tokenForRequest, taskId, controller.signal);
+        if (
+          gen !== connectionGenRef.current ||
+          seq !== opsDeliverablesSeqRef.current ||
+          controller.signal.aborted ||
+          activeTokenRef.current !== tokenForRequest
+        ) {
+          return;
+        }
+        setOpsDeliverablesByTask((prev) => ({
+          ...prev,
+          [taskId]: data,
+        }));
+      } catch (err: unknown) {
+        if (
+          gen !== connectionGenRef.current ||
+          seq !== opsDeliverablesSeqRef.current ||
+          controller.signal.aborted ||
+          activeTokenRef.current !== tokenForRequest ||
+          isAbortException(err)
+        ) {
+          return;
+        }
+        if (err instanceof OpcApiError && err.status === 401) {
+          handleUnauthorizedTransition(gen);
+          return;
+        }
+        const msg =
+          err instanceof OpcApiError
+            ? `${err.code}: ${err.message}`
+            : err instanceof Error
+              ? err.message
+              : String(err);
+        setOpsDeliverablesErrorByTask((prev) => ({
+          ...prev,
+          [taskId]: msg,
+        }));
+      } finally {
+        if (opsDeliverablesAbortRef.current === controller) {
+          opsDeliverablesAbortRef.current = null;
+        }
+        if (gen === connectionGenRef.current && seq === opsDeliverablesSeqRef.current) {
+          setOpsDeliverablesLoadingId((curr) => (curr === taskId ? null : curr));
+        }
+      }
+    },
+    [handleUnauthorizedTransition],
+  );
+
+  const handleToggleOpsDeliverables = useCallback(
+    (taskId: string): void => {
+      if (expandedOpsTaskId === taskId) {
+        opsDeliverablesSeqRef.current += 1;
+        opsDeliverablesAbortRef.current?.abort();
+        opsDeliverablesAbortRef.current = null;
+        setExpandedOpsTaskId(null);
+        setOpsDeliverablesLoadingId(null);
+        return;
+      }
+      setExpandedOpsTaskId(taskId);
+      void handleLoadOpsDeliverables(taskId);
+    },
+    [expandedOpsTaskId, handleLoadOpsDeliverables],
+  );
+
   const handleInspectRetirement = useCallback(
     async (agentPrincipalId: string, unknownDependencies: number): Promise<void> => {
+      const gen = connectionGenRef.current;
       const tokenForRequest = activeTokenRef.current;
       if (tokenForRequest.length === 0) {
         return;
@@ -963,24 +1199,31 @@ export function App() {
           unknownDependencies,
           controller.signal,
         );
-        if (controller.signal.aborted || activeTokenRef.current !== tokenForRequest) {
+        if (
+          gen !== connectionGenRef.current ||
+          controller.signal.aborted ||
+          activeTokenRef.current !== tokenForRequest
+        ) {
           return;
         }
         setRetirementReadiness(result);
       } catch (err: unknown) {
         if (
+          gen !== connectionGenRef.current ||
           controller.signal.aborted ||
           activeTokenRef.current !== tokenForRequest ||
           isAbortException(err)
         ) {
           return;
         }
-        handleApiError(err);
+        handleApiError(err, gen);
       } finally {
         if (retirementAbortRef.current === controller) {
           retirementAbortRef.current = null;
         }
-        setBusyAction(false);
+        if (gen === connectionGenRef.current) {
+          setBusyAction(false);
+        }
       }
     },
     [handleApiError],
@@ -988,6 +1231,7 @@ export function App() {
 
   const handleInspectExperiment = useCallback(
     async (expId: string, includeReport: boolean): Promise<void> => {
+      const gen = connectionGenRef.current;
       const tokenForRequest = activeTokenRef.current;
       if (tokenForRequest.length === 0 || expId.length === 0) {
         return;
@@ -1000,6 +1244,7 @@ export function App() {
       try {
         const detail = await getExperimentApi(tokenForRequest, expId, controller.signal);
         if (
+          gen !== connectionGenRef.current ||
           controller.signal.aborted ||
           activeTokenRef.current !== tokenForRequest ||
           selectedExperimentIdRef.current !== expId
@@ -1010,6 +1255,7 @@ export function App() {
         if (includeReport) {
           const report = await fetchExperimentReport(tokenForRequest, expId, controller.signal);
           if (
+            gen !== connectionGenRef.current ||
             controller.signal.aborted ||
             activeTokenRef.current !== tokenForRequest ||
             selectedExperimentIdRef.current !== expId
@@ -1022,18 +1268,21 @@ export function App() {
         }
       } catch (err: unknown) {
         if (
+          gen !== connectionGenRef.current ||
           controller.signal.aborted ||
           activeTokenRef.current !== tokenForRequest ||
           isAbortException(err)
         ) {
           return;
         }
-        handleApiError(err);
+        handleApiError(err, gen);
       } finally {
         if (experimentAbortRef.current === controller) {
           experimentAbortRef.current = null;
         }
-        setBusyAction(false);
+        if (gen === connectionGenRef.current) {
+          setBusyAction(false);
+        }
       }
     },
     [handleApiError],
@@ -1046,6 +1295,7 @@ export function App() {
       readonly purpose?: string;
       readonly limit?: number;
     }): Promise<boolean> => {
+      const gen = connectionGenRef.current;
       const tokenForRequest = activeTokenRef.current;
       if (tokenForRequest.length === 0) {
         return false;
@@ -1059,6 +1309,7 @@ export function App() {
       try {
         const res = await queryHybridRagApi(tokenForRequest, input, controller.signal);
         if (
+          gen !== connectionGenRef.current ||
           seq !== ragSeqRef.current ||
           controller.signal.aborted ||
           activeTokenRef.current !== tokenForRequest
@@ -1069,6 +1320,7 @@ export function App() {
         return true;
       } catch (err: unknown) {
         if (
+          gen !== connectionGenRef.current ||
           seq !== ragSeqRef.current ||
           controller.signal.aborted ||
           activeTokenRef.current !== tokenForRequest ||
@@ -1076,13 +1328,13 @@ export function App() {
         ) {
           return false;
         }
-        handleApiError(err);
+        handleApiError(err, gen);
         return false;
       } finally {
         if (ragAbortRef.current === controller) {
           ragAbortRef.current = null;
         }
-        if (seq === ragSeqRef.current) {
+        if (gen === connectionGenRef.current && seq === ragSeqRef.current) {
           setBusyAction(false);
         }
       }
@@ -1102,6 +1354,7 @@ export function App() {
       }[];
       readonly humanMinutes?: number;
     }): Promise<boolean> => {
+      const gen = connectionGenRef.current;
       const tokenForRequest = activeTokenRef.current;
       if (tokenForRequest.length === 0) {
         return false;
@@ -1119,6 +1372,7 @@ export function App() {
           controller.signal,
         );
         if (
+          gen !== connectionGenRef.current ||
           seq !== attributionSeqRef.current ||
           controller.signal.aborted ||
           activeTokenRef.current !== tokenForRequest
@@ -1129,6 +1383,7 @@ export function App() {
         return true;
       } catch (err: unknown) {
         if (
+          gen !== connectionGenRef.current ||
           seq !== attributionSeqRef.current ||
           controller.signal.aborted ||
           activeTokenRef.current !== tokenForRequest ||
@@ -1136,13 +1391,13 @@ export function App() {
         ) {
           return false;
         }
-        handleApiError(err);
+        handleApiError(err, gen);
         return false;
       } finally {
         if (attributionAbortRef.current === controller) {
           attributionAbortRef.current = null;
         }
-        if (seq === attributionSeqRef.current) {
+        if (gen === connectionGenRef.current && seq === attributionSeqRef.current) {
           setBusyAction(false);
         }
       }
@@ -1170,6 +1425,7 @@ export function App() {
         readonly resultHash?: string;
       }[];
     }): Promise<boolean> => {
+      const gen = connectionGenRef.current;
       const tokenForRequest = activeTokenRef.current;
       if (tokenForRequest.length === 0) {
         return false;
@@ -1183,6 +1439,7 @@ export function App() {
       try {
         const res = await runOfflineReplayDebugApi(tokenForRequest, input, controller.signal);
         if (
+          gen !== connectionGenRef.current ||
           seq !== replaySeqRef.current ||
           controller.signal.aborted ||
           activeTokenRef.current !== tokenForRequest
@@ -1193,6 +1450,7 @@ export function App() {
         return true;
       } catch (err: unknown) {
         if (
+          gen !== connectionGenRef.current ||
           seq !== replaySeqRef.current ||
           controller.signal.aborted ||
           activeTokenRef.current !== tokenForRequest ||
@@ -1200,13 +1458,13 @@ export function App() {
         ) {
           return false;
         }
-        handleApiError(err);
+        handleApiError(err, gen);
         return false;
       } finally {
         if (replayAbortRef.current === controller) {
           replayAbortRef.current = null;
         }
-        if (seq === replaySeqRef.current) {
+        if (gen === connectionGenRef.current && seq === replaySeqRef.current) {
           setBusyAction(false);
         }
       }
@@ -1221,6 +1479,7 @@ export function App() {
       readonly heldArtifactIds?: readonly string[];
       readonly limit?: number;
     }): Promise<boolean> => {
+      const gen = connectionGenRef.current;
       const tokenForRequest = activeTokenRef.current;
       if (tokenForRequest.length === 0) {
         return false;
@@ -1234,6 +1493,7 @@ export function App() {
       try {
         const res = await evaluateArtifactGcPlanApi(tokenForRequest, input, controller.signal);
         if (
+          gen !== connectionGenRef.current ||
           seq !== gcSeqRef.current ||
           controller.signal.aborted ||
           activeTokenRef.current !== tokenForRequest
@@ -1244,6 +1504,7 @@ export function App() {
         return true;
       } catch (err: unknown) {
         if (
+          gen !== connectionGenRef.current ||
           seq !== gcSeqRef.current ||
           controller.signal.aborted ||
           activeTokenRef.current !== tokenForRequest ||
@@ -1251,13 +1512,13 @@ export function App() {
         ) {
           return false;
         }
-        handleApiError(err);
+        handleApiError(err, gen);
         return false;
       } finally {
         if (gcAbortRef.current === controller) {
           gcAbortRef.current = null;
         }
-        if (seq === gcSeqRef.current) {
+        if (gen === connectionGenRef.current && seq === gcSeqRef.current) {
           setBusyAction(false);
         }
       }
@@ -1274,6 +1535,7 @@ export function App() {
       readonly criticalOverrideReason?: string | null;
       readonly unknownDependenciesCount?: number;
     }): Promise<boolean> => {
+      const gen = connectionGenRef.current;
       const tokenForRequest = activeTokenRef.current;
       if (tokenForRequest.length === 0) {
         return false;
@@ -1287,6 +1549,7 @@ export function App() {
       try {
         const res = await evaluateAssetRetirementApi(tokenForRequest, input, controller.signal);
         if (
+          gen !== connectionGenRef.current ||
           seq !== retirementEvalSeqRef.current ||
           controller.signal.aborted ||
           activeTokenRef.current !== tokenForRequest
@@ -1297,6 +1560,7 @@ export function App() {
         return true;
       } catch (err: unknown) {
         if (
+          gen !== connectionGenRef.current ||
           seq !== retirementEvalSeqRef.current ||
           controller.signal.aborted ||
           activeTokenRef.current !== tokenForRequest ||
@@ -1304,13 +1568,13 @@ export function App() {
         ) {
           return false;
         }
-        handleApiError(err);
+        handleApiError(err, gen);
         return false;
       } finally {
         if (retirementEvalAbortRef.current === controller) {
           retirementEvalAbortRef.current = null;
         }
-        if (seq === retirementEvalSeqRef.current) {
+        if (gen === connectionGenRef.current && seq === retirementEvalSeqRef.current) {
           setBusyAction(false);
         }
       }
@@ -1367,6 +1631,7 @@ export function App() {
         code: 'VALIDATION_ERROR',
         message:
           'All quota fields (maxAgents, maxRequests, maxQueued, maxWaitMs) must be non-empty safe non-negative integers.',
+        userMessage: '填写的参数格式有误，请检查后重试。',
       });
       return;
     }
@@ -1483,102 +1748,205 @@ export function App() {
           ? 'pill-sky'
           : 'pill-muted';
 
+  const renderModeSwitcher = () => (
+    <div className="mode-switch" role="tablist" aria-label="视图模式切换">
+      <button
+        type="button"
+        role="tab"
+        aria-selected={viewMode === 'user'}
+        className={`mode-switch-btn ${viewMode === 'user' ? 'mode-switch-btn-active' : ''}`}
+        onClick={() => handleChangeViewMode('user')}
+      >
+        用户工作台
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={viewMode === 'ops'}
+        className={`mode-switch-btn ${viewMode === 'ops' ? 'mode-switch-btn-active' : ''}`}
+        onClick={() => handleChangeViewMode('ops')}
+      >
+        AI 运维控制台
+      </button>
+    </div>
+  );
+
+  const isUserConnectedView = overview !== null && viewMode === 'user';
+
   return (
     <div className="app-shell">
-      <header className="panel auth-bar">
-        <div className="brand-group">
-          <div>
-            <div className="brand-title">OPC OS — Founder Console v1.3</div>
-            <div className="brand-sub">
-              Deterministic Kernel, Org LCA, Memory/RAG, Evolution Lab, Business/Revenue,
-              Proactive/Attention, DR, Maturity/Continuity, Resource Optimization &amp; Controlled
-              Self-R&amp;D v1.3
-            </div>
+      {isUserConnectedView ? (
+        <header className="panel user-top-bar">
+          <div className="user-top-brand">
+            <h1 className="user-company-name">{overview.company.name}</h1>
+            <span
+              className={`pill ${overview.guard.stopped ? 'pill-crimson' : 'pill-emerald'}`}
+            >
+              {overview.guard.stopped ? '已暂停' : '运行中'}
+            </span>
+            {sessionIdentity !== null && (
+              <span className="user-principal-label">{sessionIdentity.principalName}</span>
+            )}
           </div>
-          <span className={`pill ${statusPillClass}`}>{connectionStatus}</span>
-        </div>
 
-        <form className="auth-controls" onSubmit={handleConnect}>
-          <input
-            type="password"
-            className="token-input"
-            placeholder="Bearer token (opc_tok_...)"
-            value={tokenInput}
-            onChange={(e) => setTokenInput(e.target.value)}
-            aria-label="Bearer token"
-          />
-          <button type="submit" className="btn btn-primary" disabled={busyAction}>
-            Connect
-          </button>
-          {activeToken.length > 0 && (
-            <>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => void refreshAll(activeToken)}
-                disabled={busyAction}
-              >
-                Refresh
-              </button>
-              <label
-                style={{
-                  fontSize: '12px',
-                  color: 'var(--muted)',
-                  display: 'flex',
-                  gap: '4px',
-                  alignItems: 'center',
-                }}
-              >
-                <input
-                  type="checkbox"
-                  checked={autoRefresh}
-                  onChange={(e) => setAutoRefresh(e.target.checked)}
-                />
-                Live (5s)
-              </label>
-              <button type="button" className="btn" onClick={handleDisconnect}>
-                Disconnect
-              </button>
-            </>
-          )}
-        </form>
-      </header>
+          <div className="user-top-actions">
+            {renderModeSwitcher()}
+            <button
+              type="button"
+              className="btn"
+              onClick={() => void refreshAll(activeToken, connectionGenRef.current)}
+              disabled={busyAction}
+            >
+              刷新
+            </button>
+            <button type="button" className="btn" onClick={handleDisconnect}>
+              断开连接
+            </button>
+          </div>
+        </header>
+      ) : (
+        <header className="panel auth-bar">
+          <div className="brand-group">
+            {overview === null && viewMode === 'user' ? (
+              <>
+                <div>
+                  <div className="brand-title">OPC OS — 创始人工作台</div>
+                  <div className="brand-sub">连接公司工作台，交办业务需求并验收交付成果</div>
+                </div>
+                <span className={`pill ${statusPillClass}`}>
+                  {getUserConnectionStatusLabel(connectionStatus)}
+                </span>
+              </>
+            ) : (
+              <>
+                <div>
+                  <div className="brand-title">OPC OS — Founder Console v1.3</div>
+                  <div className="brand-sub">
+                    Deterministic Kernel, Org LCA, Memory/RAG, Evolution Lab, Business/Revenue,
+                    Proactive/Attention, DR, Maturity/Continuity, Resource Optimization &amp;
+                    Controlled Self-R&amp;D v1.3
+                  </div>
+                </div>
+                <span className={`pill ${statusPillClass}`}>{connectionStatus}</span>
+              </>
+            )}
+          </div>
+
+          <form className="auth-controls" onSubmit={handleConnect}>
+            {overview !== null && renderModeSwitcher()}
+            <input
+              type="password"
+              className="token-input"
+              placeholder={
+                overview === null && viewMode === 'user'
+                  ? '输入访问令牌...'
+                  : 'Bearer token (opc_tok_...)'
+              }
+              value={tokenInput}
+              onChange={(e) => setTokenInput(e.target.value)}
+              aria-label="Bearer token"
+            />
+            <button type="submit" className="btn btn-primary" disabled={busyAction}>
+              {overview === null && viewMode === 'user' ? '连接' : 'Connect'}
+            </button>
+            {activeToken.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => void refreshAll(activeToken, connectionGenRef.current)}
+                  disabled={busyAction}
+                >
+                  {overview === null && viewMode === 'user' ? '重试刷新' : 'Refresh'}
+                </button>
+                {(overview !== null || viewMode === 'ops') && (
+                  <label
+                    style={{
+                      fontSize: '12px',
+                      color: 'var(--muted)',
+                      display: 'flex',
+                      gap: '4px',
+                      alignItems: 'center',
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={autoRefresh}
+                      onChange={(e) => setAutoRefresh(e.target.checked)}
+                    />
+                    Live (5s)
+                  </label>
+                )}
+                <button type="button" className="btn" onClick={handleDisconnect}>
+                  {overview === null && viewMode === 'user' ? '断开连接' : 'Disconnect'}
+                </button>
+              </>
+            )}
+          </form>
+        </header>
+      )}
 
       {errorBanner !== null && (
         <div className="error-banner" role="alert">
-          <div>
-            <span className="error-code">{errorBanner.code}</span>
-            <span>{errorBanner.message}</span>
-            {errorBanner.details !== undefined && (
-              <div className="hash-box" style={{ marginTop: '6px' }}>
-                {JSON.stringify(errorBanner.details)}
-              </div>
-            )}
-          </div>
+          {viewMode === 'user' ? (
+            <div>
+              <span>{errorBanner.userMessage}</span>
+            </div>
+          ) : (
+            <div>
+              <span className="error-code">{errorBanner.code}</span>
+              <span>{errorBanner.message}</span>
+              {errorBanner.details !== undefined && (
+                <div className="hash-box" style={{ marginTop: '6px' }}>
+                  {JSON.stringify(errorBanner.details)}
+                </div>
+              )}
+            </div>
+          )}
           <button
             type="button"
             className="btn btn-sm"
             onClick={() => setErrorBanner(null)}
           >
-            Dismiss
+            {viewMode === 'user' ? '关闭' : 'Dismiss'}
           </button>
         </div>
       )}
 
       {overview === null ? (
         <section className="panel">
-          <p className="empty-state">
-            Enter a valid founder or operator bearer token (stored in sessionStorage) to inspect
-            company state, quota counters, budget ledger, pending approvals, tasks, organization
-            tree, service directory, cross-org LCA routes, mailbox/handoffs, HR manifests, Memory
-            &amp; Hybrid RAG, Capabilities &amp; Skills, Autonomous R&amp;D &amp; A/B/C Lab,
-            Business &amp; Five-State Revenue, Bounded Proactive Missions &amp; Attention Inbox,
-            Offline Replay &amp; recovery_epoch DR Drills, Maturity &amp; Continuity (SLO Windows,
-            Tech Debt Retirement &amp; 5-Tier Degradation), Resource Optimization (Routing
-            Calibration, Heterogeneous Compute &amp; Model Distillation), and Self-R&amp;D &amp;
-            Canary (Self-Diagnosis, Isolated Staging/CI Attestations &amp; XI-15 Rollback Guard).
-          </p>
+          {viewMode === 'user' ? (
+            <p className="empty-state">
+              请输入有效的创始人或管理员访问令牌以进入工作台，通过自然语言交办任务、查看业务进展与验收交付成果。
+            </p>
+          ) : (
+            <p className="empty-state">
+              Enter a valid founder or operator bearer token (stored in sessionStorage) to inspect
+              company state, quota counters, budget ledger, pending approvals, tasks, organization
+              tree, service directory, cross-org LCA routes, mailbox/handoffs, HR manifests, Memory
+              &amp; Hybrid RAG, Capabilities &amp; Skills, Autonomous R&amp;D &amp; A/B/C Lab,
+              Business &amp; Five-State Revenue, Bounded Proactive Missions &amp; Attention Inbox,
+              Offline Replay &amp; recovery_epoch DR Drills, Maturity &amp; Continuity (SLO Windows,
+              Tech Debt Retirement &amp; 5-Tier Degradation), Resource Optimization (Routing
+              Calibration, Heterogeneous Compute &amp; Model Distillation), and Self-R&amp;D &amp;
+              Canary (Self-Diagnosis, Isolated Staging/CI Attestations &amp; XI-15 Rollback Guard).
+            </p>
+          )}
         </section>
+      ) : viewMode === 'user' ? (
+        <FounderWorkspace
+          token={activeToken}
+          connectionGen={connectionGen}
+          connectionGenRef={connectionGenRef}
+          session={sessionIdentity}
+          companyStopped={overview.guard.stopped}
+          tasks={overview.tasks}
+          approvals={approvals}
+          onRefreshOverview={async () => {
+            await refreshAll(activeTokenRef.current, connectionGenRef.current);
+          }}
+          onUnauthorized={handleUnauthorizedTransition}
+        />
       ) : (
         <>
           <section className="panel company-header">
@@ -2093,91 +2461,286 @@ export function App() {
                       </tr>
                     </thead>
                     <tbody>
-                      {overview.tasks.map((task) => (
-                        <tr key={task.taskId}>
-                          <td>
-                            <div>
-                              <strong>{task.title}</strong>
-                            </div>
-                            <div
-                              className="mono"
-                              style={{ fontSize: '11px', color: 'var(--muted)' }}
-                            >
-                              {task.taskId} · v{task.version}
-                            </div>
-                          </td>
-                          <td>
-                            <span className="pill pill-sky">{task.status}</span>
-                          </td>
-                          <td>
-                            <div className="steps-sublist">
-                              {task.steps.map((step) => (
-                                <div key={step.stepId} className="step-row">
-                                  <div>
-                                    <strong className="mono">{step.stepKey}</strong> (
-                                    {step.executionTier}) ·{' '}
-                                    <span className="pill pill-muted">{step.status}</span> · epoch{' '}
-                                    <span className="mono">{step.epoch}</span> · retries{' '}
-                                    <span className="mono">
-                                      {step.retryCount}/{step.maxRetries}
-                                    </span>
-                                  </div>
-                                  {step.status === 'VERIFYING' && (
-                                    <div style={{ display: 'flex', gap: '6px' }}>
+                      {overview.tasks.map((task) => {
+                        const isOpsExpanded = expandedOpsTaskId === task.taskId;
+                        const opsDeliverables = opsDeliverablesByTask[task.taskId];
+                        const opsLoading = opsDeliverablesLoadingId === task.taskId;
+                        const opsError = opsDeliverablesErrorByTask[task.taskId];
+
+                        return (
+                          <Fragment key={task.taskId}>
+                            <tr>
+                              <td>
+                                <div>
+                                  <strong>{task.title}</strong>
+                                </div>
+                                <div
+                                  className="mono"
+                                  style={{ fontSize: '11px', color: 'var(--muted)' }}
+                                >
+                                  {task.taskId} · v{task.version}
+                                </div>
+                              </td>
+                              <td>
+                                <span className="pill pill-sky">{task.status}</span>
+                              </td>
+                              <td>
+                                <div className="steps-sublist">
+                                  {task.steps.map((step) => (
+                                    <div key={step.stepId} className="step-row">
+                                      <div>
+                                        <strong className="mono">{step.stepKey}</strong> (
+                                        {step.executionTier}) ·{' '}
+                                        <span className="pill pill-muted">{step.status}</span> ·
+                                        epoch <span className="mono">{step.epoch}</span> · retries{' '}
+                                        <span className="mono">
+                                          {step.retryCount}/{step.maxRetries}
+                                        </span>
+                                      </div>
+                                      {step.status === 'VERIFYING' && (
+                                        <div style={{ display: 'flex', gap: '6px' }}>
+                                          <button
+                                            type="button"
+                                            className="btn btn-emerald btn-sm"
+                                            disabled={busyAction}
+                                            onClick={() =>
+                                              void handleVerifyStep(step.stepId, 'PASS')
+                                            }
+                                          >
+                                            Verify PASS
+                                          </button>
+                                          <button
+                                            type="button"
+                                            className="btn btn-danger btn-sm"
+                                            disabled={busyAction}
+                                            onClick={() =>
+                                              void handleVerifyStep(step.stepId, 'FAIL')
+                                            }
+                                          >
+                                            Verify FAIL
+                                          </button>
+                                        </div>
+                                      )}
+                                    </div>
+                                  ))}
+                                </div>
+                              </td>
+                              <td>
+                                <div className="ops-task-actions">
+                                  {task.status === 'DRAFT' && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm btn-primary"
+                                      disabled={busyAction}
+                                      onClick={() =>
+                                        void handleTransitionTask(
+                                          task.taskId,
+                                          'READY',
+                                          task.version,
+                                        )
+                                      }
+                                    >
+                                      Mark READY
+                                    </button>
+                                  )}
+                                  {task.status === 'VERIFYING' && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm btn-emerald"
+                                      disabled={busyAction}
+                                      onClick={() =>
+                                        void handleTransitionTask(
+                                          task.taskId,
+                                          'COMPLETED',
+                                          task.version,
+                                        )
+                                      }
+                                    >
+                                      Complete Task
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm"
+                                    onClick={() => handleToggleOpsDeliverables(task.taskId)}
+                                  >
+                                    {isOpsExpanded ? '收起产出 / 耗费' : '查看产出 / 耗费'}
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+
+                            {isOpsExpanded && (
+                              <tr className="ops-deliverables-row">
+                                <td colSpan={4}>
+                                  <div className="ops-deliverables-panel">
+                                    <div className="ops-deliverables-head">
+                                      <div className="meta-row">
+                                        <strong>Ops Deliverable &amp; Cost Telemetry</strong>
+                                        {opsDeliverables !== undefined && (
+                                          <>
+                                            <span>
+                                              Total Cost:{' '}
+                                              <strong className="mono tabular">
+                                                {formatMicroUsdString(
+                                                  opsDeliverables.totalCostMicroUsd,
+                                                )}
+                                              </strong>
+                                            </span>
+                                            <span>
+                                              Status:{' '}
+                                              <span className="mono">
+                                                {opsDeliverables.status} (v
+                                                {opsDeliverables.version})
+                                              </span>
+                                            </span>
+                                          </>
+                                        )}
+                                      </div>
                                       <button
                                         type="button"
-                                        className="btn btn-emerald btn-sm"
-                                        disabled={busyAction}
-                                        onClick={() => void handleVerifyStep(step.stepId, 'PASS')}
+                                        className="btn btn-sm"
+                                        disabled={opsLoading}
+                                        onClick={() => void handleLoadOpsDeliverables(task.taskId)}
                                       >
-                                        Verify PASS
-                                      </button>
-                                      <button
-                                        type="button"
-                                        className="btn btn-danger btn-sm"
-                                        disabled={busyAction}
-                                        onClick={() => void handleVerifyStep(step.stepId, 'FAIL')}
-                                      >
-                                        Verify FAIL
+                                        {opsLoading ? 'Loading...' : 'Refresh Telemetry'}
                                       </button>
                                     </div>
-                                  )}
-                                </div>
-                              ))}
-                            </div>
-                          </td>
-                          <td>
-                            {task.status === 'DRAFT' && (
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-primary"
-                                disabled={busyAction}
-                                onClick={() =>
-                                  void handleTransitionTask(task.taskId, 'READY', task.version)
-                                }
-                              >
-                                Mark READY
-                              </button>
+
+                                    {opsError !== undefined && (
+                                      <div className="banner-warn">{opsError}</div>
+                                    )}
+
+                                    {opsLoading && opsDeliverables === undefined ? (
+                                      <div className="empty-state">
+                                        Loading deliverable &amp; usage telemetry...
+                                      </div>
+                                    ) : opsDeliverables !== undefined ? (
+                                      <div className="ops-deliverables-steps">
+                                        {opsDeliverables.acceptanceCriteria.length > 0 && (
+                                          <div className="ops-ac-box">
+                                            <div className="metric-k">Acceptance Criteria</div>
+                                            <ul className="ops-ac-list">
+                                              {opsDeliverables.acceptanceCriteria.map((ac, i) => (
+                                                <li key={`${task.taskId}-ops-ac-${i}`}>{ac}</li>
+                                              ))}
+                                            </ul>
+                                          </div>
+                                        )}
+
+                                        {opsDeliverables.steps.map((step) => (
+                                          <div
+                                            key={step.stepId}
+                                            className="ops-deliverable-step-card"
+                                          >
+                                            <div className="ops-step-top">
+                                              <div>
+                                                <strong className="mono">{step.stepKey}</strong> (
+                                                {step.executionTier}) ·{' '}
+                                                <strong>{step.title}</strong>
+                                              </div>
+                                              <div className="ops-step-badges">
+                                                <span className="pill pill-muted">
+                                                  {step.status}
+                                                </span>
+                                                <span className="pill pill-sky">
+                                                  verdict: {step.verdict ?? 'NONE'}
+                                                </span>
+                                                <span className="mono ops-meta-mini">
+                                                  epoch {step.epoch} · retries {step.retryCount}/
+                                                  {step.maxRetries}
+                                                </span>
+                                              </div>
+                                            </div>
+
+                                            <div className="ops-telemetry-grid">
+                                              <div>
+                                                <div className="metric-k">Model Usage</div>
+                                                {step.usageByModel.length === 0 ? (
+                                                  <div className="ops-meta-mini">
+                                                    No metered model usage recorded.
+                                                  </div>
+                                                ) : (
+                                                  <div className="ops-usage-list">
+                                                    {step.usageByModel.map((u, idx) => (
+                                                      <div
+                                                        key={`${step.stepId}-u-${idx}`}
+                                                        className="ops-usage-row mono tabular"
+                                                      >
+                                                        <span>{u.modelName}</span>
+                                                        <span>
+                                                          in: {u.inputTokens} / out:{' '}
+                                                          {u.outputTokens}
+                                                        </span>
+                                                        <strong>
+                                                          {formatMicroUsdString(u.costMicroUsd)}
+                                                        </strong>
+                                                      </div>
+                                                    ))}
+                                                  </div>
+                                                )}
+                                              </div>
+
+                                              <div>
+                                                <div className="metric-k">Artifact Provenance</div>
+                                                {step.artifactId !== null ? (
+                                                  <div className="ops-artifact-meta mono">
+                                                    <div>artifactId: {step.artifactId}</div>
+                                                    <div>
+                                                      sha256: {step.contentHash ?? 'n/a'}
+                                                    </div>
+                                                    <div>
+                                                      storageRef: {step.storageRef ?? 'n/a'} (
+                                                      {step.byteLength ?? 0} B)
+                                                    </div>
+                                                  </div>
+                                                ) : (
+                                                  <div className="ops-meta-mini">
+                                                    No artifact attached.
+                                                  </div>
+                                                )}
+                                                {step.deliverableUnavailableReason !== null && (
+                                                  <div className="pill pill-amber">
+                                                    unavailable:{' '}
+                                                    {step.deliverableUnavailableReason}
+                                                  </div>
+                                                )}
+                                              </div>
+                                            </div>
+
+                                            {step.summary !== null &&
+                                              step.summary.trim().length > 0 && (
+                                                <div className="ops-summary-line">
+                                                  <span className="metric-k">Summary: </span>
+                                                  <span>{step.summary}</span>
+                                                </div>
+                                              )}
+
+                                            {step.deliverableText !== null &&
+                                              step.deliverableText.trim().length > 0 && (
+                                                <div>
+                                                  <div className="metric-k">
+                                                    Deliverable Content
+                                                    {step.deliverableTruncated
+                                                      ? ' (truncated)'
+                                                      : ''}
+                                                  </div>
+                                                  <pre className="code-block ops-deliverable-pre">
+                                                    {step.deliverableText}
+                                                  </pre>
+                                                </div>
+                                              )}
+                                          </div>
+                                        ))}
+                                      </div>
+                                    ) : null}
+                                  </div>
+                                </td>
+                              </tr>
                             )}
-                            {task.status === 'VERIFYING' && (
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-emerald"
-                                disabled={busyAction}
-                                onClick={() =>
-                                  void handleTransitionTask(
-                                    task.taskId,
-                                    'COMPLETED',
-                                    task.version,
-                                  )
-                                }
-                              >
-                                Complete Task
-                              </button>
-                            )}
-                          </td>
-                        </tr>
-                      ))}
+                          </Fragment>
+                        );
+                      })}
                     </tbody>
                   </table>
                 )}
@@ -2817,7 +3380,7 @@ export function App() {
         </>
       )}
 
-      {controlModal === 'stop' && (
+      {viewMode === 'ops' && controlModal === 'stop' && (
         <div
           className="modal-backdrop"
           role="dialog"
@@ -2859,7 +3422,7 @@ export function App() {
         </div>
       )}
 
-      {controlModal === 'rearm' && overview !== null && (
+      {viewMode === 'ops' && controlModal === 'rearm' && overview !== null && (
         <div
           className="modal-backdrop"
           role="dialog"

@@ -601,6 +601,7 @@ export class HttpModelGateway implements ModelGatewayPort {
         );
       }
 
+      const usageReported = latestUsage !== undefined;
       const finalUsage: ModelTokenUsage = latestUsage ?? {
         inputTokens: 0,
         outputTokens: 0,
@@ -610,6 +611,7 @@ export class HttpModelGateway implements ModelGatewayPort {
       yield {
         type: 'usage',
         usage: finalUsage,
+        usageReported,
       };
 
       yield {
@@ -617,6 +619,7 @@ export class HttpModelGateway implements ModelGatewayPort {
         finishReason: finishReason ?? 'stop',
         fullText,
         usage: finalUsage,
+        usageReported,
       };
     } finally {
       clearTimeout(timer);
