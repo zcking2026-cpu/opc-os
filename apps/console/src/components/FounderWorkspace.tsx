@@ -30,6 +30,7 @@ import {
   type TaskDeliverablesUserDto,
   type TaskDto,
 } from '../api';
+import { MarkdownView } from './MarkdownView';
 
 export interface FounderWorkspaceProps {
   readonly token: string;
@@ -71,6 +72,13 @@ interface PersistedConfirmationSnapshot {
   readonly updatedAtIso: string;
 }
 
+interface FocusedReviewTarget {
+  readonly taskId: string;
+  readonly taskTitle: string;
+  readonly stepId: string;
+  readonly stepTitle: string;
+}
+
 interface ChatTurnItem {
   readonly id: string;
   readonly role: 'user' | 'assistant';
@@ -82,6 +90,9 @@ interface ChatTurnItem {
   readonly draft?: EditableProposalDraft;
   readonly referencedTasks?: readonly FounderDeskReferencedTaskDto[];
   readonly degraded?: boolean;
+  readonly focusTaskId?: string;
+  readonly focusStepId?: string;
+  readonly focusStepTitle?: string;
 }
 
 type TaskFilterMode = 'all' | 'review' | 'active' | 'completed';
@@ -234,6 +245,19 @@ function loadPersistedChatTurns(session: SessionIdentityDto): readonly ChatTurnI
             }))
         : undefined;
 
+      const focusTaskId =
+        typeof record['focusTaskId'] === 'string' && record['focusTaskId'].trim().length > 0
+          ? record['focusTaskId']
+          : undefined;
+      const focusStepId =
+        typeof record['focusStepId'] === 'string' && record['focusStepId'].trim().length > 0
+          ? record['focusStepId']
+          : undefined;
+      const focusStepTitle =
+        typeof record['focusStepTitle'] === 'string' && record['focusStepTitle'].trim().length > 0
+          ? record['focusStepTitle']
+          : undefined;
+
       items.push({
         id: record['id'],
         role: record['role'],
@@ -252,6 +276,9 @@ function loadPersistedChatTurns(session: SessionIdentityDto): readonly ChatTurnI
           ? { referencedTasks }
           : {}),
         ...(record['degraded'] === true ? { degraded: true } : {}),
+        ...(focusTaskId !== undefined ? { focusTaskId } : {}),
+        ...(focusStepId !== undefined ? { focusStepId } : {}),
+        ...(focusStepTitle !== undefined ? { focusStepTitle } : {}),
       });
     }
     return items;
@@ -529,6 +556,11 @@ export function FounderWorkspace({
     readonly tone: 'info' | 'warn';
     readonly text: string;
   } | null>(null);
+  const [reviewNotesByStepId, setReviewNotesByStepId] = useState<
+    Readonly<Record<string, string>>
+  >({});
+  const [focusedReview, setFocusedReview] = useState<FocusedReviewTarget | null>(null);
+  const [filledFeedbackTurnId, setFilledFeedbackTurnId] = useState<string | null>(null);
 
   const chatTurnsRef = useRef<readonly ChatTurnItem[]>(chatTurns);
   chatTurnsRef.current = chatTurns;
@@ -537,6 +569,14 @@ export function FounderWorkspace({
     confirmSnapshots,
   );
   confirmSnapshotsRef.current = confirmSnapshots;
+
+  const reviewNotesByStepIdRef = useRef<Readonly<Record<string, string>>>(reviewNotesByStepId);
+  reviewNotesByStepIdRef.current = reviewNotesByStepId;
+
+  const focusedReviewRef = useRef<FocusedReviewTarget | null>(focusedReview);
+  focusedReviewRef.current = focusedReview;
+
+  const filledFeedbackTimerRef = useRef<number | null>(null);
 
   const chatAbortRef = useRef<AbortController | null>(null);
   const confirmAbortRef = useRef<AbortController | null>(null);
@@ -575,6 +615,13 @@ export function FounderWorkspace({
     setTaskActionBusyId(null);
     setApprovingId(null);
     setApprovalFeedback(null);
+    setReviewNotesByStepId({});
+    setFocusedReview(null);
+    setFilledFeedbackTurnId(null);
+    if (filledFeedbackTimerRef.current !== null) {
+      window.clearTimeout(filledFeedbackTimerRef.current);
+      filledFeedbackTimerRef.current = null;
+    }
 
     if (session === null) {
       setChatTurns([]);
@@ -591,6 +638,10 @@ export function FounderWorkspace({
 
     return () => {
       abortAllWorkspaceRequests();
+      if (filledFeedbackTimerRef.current !== null) {
+        window.clearTimeout(filledFeedbackTimerRef.current);
+        filledFeedbackTimerRef.current = null;
+      }
     };
   }, [sessionKey, connectionGen, abortAllWorkspaceRequests]);
 
@@ -798,8 +849,51 @@ export function FounderWorkspace({
     setChatError(null);
     setDraftErrorByProposal({});
     setComposerText('');
+    setFocusedReview(null);
     persistChatTurns([], session, gen);
   }, [connectionGenRef, persistChatTurns, session]);
+
+  const handleStartReviewDiscussion = useCallback(
+    (task: TaskDto, step: TaskDeliverableStepUserDto): void => {
+      setFocusedReview({
+        taskId: task.taskId,
+        taskTitle: task.title,
+        stepId: step.stepId,
+        stepTitle: step.title,
+      });
+      window.requestAnimationFrame(() => {
+        composerInputRef.current?.focus();
+      });
+    },
+    [],
+  );
+
+  const handleFillReviewNotesFromTurn = useCallback(
+    (
+      turn: ChatTurnItem,
+      target: { readonly taskId: string; readonly stepId: string },
+    ): void => {
+      const concise = turn.content.trim().slice(0, 2000);
+      if (concise.length === 0) {
+        return;
+      }
+      setReviewNotesByStepId((prev) => ({
+        ...prev,
+        [target.stepId]: concise,
+      }));
+      setTaskFilter('all');
+      setSelectedTaskId(target.taskId);
+      setFilledFeedbackTurnId(turn.id);
+      if (filledFeedbackTimerRef.current !== null) {
+        window.clearTimeout(filledFeedbackTimerRef.current);
+      }
+      filledFeedbackTimerRef.current = window.setTimeout(() => {
+        setFilledFeedbackTurnId((curr) => (curr === turn.id ? null : curr));
+        filledFeedbackTimerRef.current = null;
+      }, 2200);
+    },
+    [],
+  );
 
   const handleSendChat = useCallback(
     async (rawText: string): Promise<void> => {
@@ -851,6 +945,8 @@ export function FounderWorkspace({
       }
       const boundedMessages = boundedMessagesReversed.reverse();
 
+      const activeFocus = focusedReviewRef.current;
+
       try {
         const res = await sendFounderDeskChatApi(
           currentToken,
@@ -858,6 +954,12 @@ export function FounderWorkspace({
             requestId,
             messages: boundedMessages,
             preferredIntensity,
+            ...(activeFocus !== null
+              ? {
+                  focusTaskId: activeFocus.taskId,
+                  focusStepId: activeFocus.stepId,
+                }
+              : {}),
           },
           controller.signal,
         );
@@ -881,6 +983,13 @@ export function FounderWorkspace({
           ...(draft !== undefined ? { draft } : {}),
           ...(res.referencedTasks.length > 0 ? { referencedTasks: [...res.referencedTasks] } : {}),
           ...(res.degraded ? { degraded: true } : {}),
+          ...(activeFocus !== null
+            ? {
+                focusTaskId: activeFocus.taskId,
+                focusStepId: activeFocus.stepId,
+                focusStepTitle: activeFocus.stepTitle,
+              }
+            : {}),
         };
 
         persistChatTurns([...chatTurnsRef.current, assistantTurn], currentSession, gen);
@@ -1464,21 +1573,38 @@ export function FounderWorkspace({
 
       const resultSuffix = step.resultId ?? step.stepId;
       const evidenceRef = `founder-desk:${verdict.toLowerCase()}:${resultSuffix}`;
+      const trimmedNotes = (reviewNotesByStepIdRef.current[step.stepId] ?? '').trim();
 
       try {
         await verifyStepApi(currentToken, step.stepId, verdict, evidenceRef, {
           ...(step.resultId !== null ? { expectedResultId: step.resultId } : {}),
+          ...(trimmedNotes.length > 0 ? { notes: trimmedNotes } : {}),
           idempotencyKey: newIdempotencyKey(),
           signal: controller.signal,
         });
         if (gen !== connectionGenRef.current || controller.signal.aborted) {
           return;
         }
+        setReviewNotesByStepId((prev) => {
+          if (!(step.stepId in prev)) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[step.stepId];
+          return next;
+        });
+        if (focusedReviewRef.current?.stepId === step.stepId) {
+          setFocusedReview(null);
+        }
         const okMessage =
           verdict === 'PASS'
-            ? '已确认该步骤验收通过。'
+            ? trimmedNotes.length > 0
+              ? '已附说明确认该步骤验收通过。'
+              : '已确认该步骤验收通过。'
             : verdict === 'RETRY'
-              ? '已退回该步骤重新处理。'
+              ? trimmedNotes.length > 0
+                ? '已将修改意见发给 AI，正在按你的要求重新调整...'
+                : '已退回该步骤重新处理。'
               : '已将该步骤标记为失败。';
         setTaskNoticeByTask((prev) => ({
           ...prev,
@@ -1674,6 +1800,16 @@ export function FounderWorkspace({
 
   const canUseDesk = session?.canUseFounderDesk ?? false;
 
+  const lastAssistantTurnId = useMemo(() => {
+    for (let i = chatTurns.length - 1; i >= 0; i -= 1) {
+      const turn = chatTurns[i];
+      if (turn !== undefined && turn.role === 'assistant') {
+        return turn.id;
+      }
+    }
+    return null;
+  }, [chatTurns]);
+
   return (
     <div className="founder-workspace">
       {/* Left Pane: 需求对话台 */}
@@ -1739,6 +1875,63 @@ export function FounderWorkspace({
               const draftError =
                 turn.proposalId !== undefined ? draftErrorByProposal[turn.proposalId] : undefined;
 
+              let fillReviewTarget: {
+                readonly taskId: string;
+                readonly stepId: string;
+                readonly stepTitle: string;
+              } | null = null;
+              if (turn.role === 'assistant' && turn.content.trim().length > 0) {
+                if (turn.focusTaskId !== undefined && turn.focusStepId !== undefined) {
+                  const focusedTask = tasksById.get(turn.focusTaskId);
+                  const focusedStep = focusedTask?.steps.find(
+                    (s) => s.stepId === turn.focusStepId,
+                  );
+                  if (
+                    focusedReview?.stepId === turn.focusStepId ||
+                    focusedStep?.status === 'VERIFYING'
+                  ) {
+                    fillReviewTarget = {
+                      taskId: turn.focusTaskId,
+                      stepId: turn.focusStepId,
+                      stepTitle:
+                        turn.focusStepTitle ??
+                        focusedStep?.title ??
+                        focusedReview?.stepTitle ??
+                        '当前步骤',
+                    };
+                  }
+                }
+                if (
+                  fillReviewTarget === null &&
+                  turn.referencedTasks !== undefined &&
+                  turn.referencedTasks.length > 0
+                ) {
+                  for (const refTask of turn.referencedTasks) {
+                    const liveTask = tasksById.get(refTask.taskId);
+                    const pendingStep = liveTask?.steps.find((s) => s.status === 'VERIFYING');
+                    if (pendingStep !== undefined) {
+                      fillReviewTarget = {
+                        taskId: refTask.taskId,
+                        stepId: pendingStep.stepId,
+                        stepTitle: pendingStep.title,
+                      };
+                      break;
+                    }
+                  }
+                }
+                if (
+                  fillReviewTarget === null &&
+                  focusedReview !== null &&
+                  turn.id === lastAssistantTurnId
+                ) {
+                  fillReviewTarget = {
+                    taskId: focusedReview.taskId,
+                    stepId: focusedReview.stepId,
+                    stepTitle: focusedReview.stepTitle,
+                  };
+                }
+              }
+
               return (
                 <div
                   key={turn.id}
@@ -1750,7 +1943,34 @@ export function FounderWorkspace({
                     <span>{turn.role === 'user' ? '我' : '业务助理'}</span>
                     <span>{formatChineseTime(turn.createdAtIso)}</span>
                   </div>
-                  <div className="founder-bubble-text">{turn.content}</div>
+                  {turn.role === 'assistant' ? (
+                    <div className="founder-bubble-md">
+                      <MarkdownView content={turn.content} />
+                    </div>
+                  ) : (
+                    <div className="founder-bubble-text">{turn.content}</div>
+                  )}
+
+                  {fillReviewTarget !== null && (
+                    <div className="founder-bubble-actions">
+                      <button
+                        type="button"
+                        className="btn btn-sm founder-fill-notes-btn"
+                        onClick={() => {
+                          if (fillReviewTarget !== null) {
+                            handleFillReviewNotesFromTurn(turn, fillReviewTarget);
+                          }
+                        }}
+                      >
+                        {filledFeedbackTurnId === turn.id
+                          ? '已填入修改意见'
+                          : '一键填入修改意见'}
+                      </button>
+                      <span className="founder-hint-muted">
+                        填入「{fillReviewTarget.stepTitle}」的验收意见框
+                      </span>
+                    </div>
+                  )}
 
                   {turn.degraded && (
                     <div className="founder-degraded-note">
@@ -2107,6 +2327,21 @@ export function FounderWorkspace({
           </div>
         )}
 
+        {focusedReview !== null && (
+          <div className="founder-focus-banner" role="status">
+            <span className="founder-focus-banner-text">
+              正在讨论调整：《{focusedReview.taskTitle}》· {focusedReview.stepTitle}
+            </span>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setFocusedReview(null)}
+            >
+              退出讨论
+            </button>
+          </div>
+        )}
+
         <form
           className="founder-composer"
           onSubmit={(e) => {
@@ -2119,9 +2354,11 @@ export function FounderWorkspace({
             className="founder-composer-input"
             rows={2}
             placeholder={
-              canUseDesk
-                ? '输入你想交办的业务目标，或询问任意任务进度与待验收成果...（Enter 发送，Shift+Enter 换行）'
-                : '当前账号暂不支持发起对话交办'
+              !canUseDesk
+                ? '当前账号暂不支持发起对话交办'
+                : focusedReview !== null
+                  ? `就「${focusedReview.stepTitle}」说出你希望如何修改或补充，我将帮你梳理具体调整意见...（Enter 发送）`
+                  : '输入你想交办的业务目标，或询问任意任务进度与待验收成果...（Enter 发送，Shift+Enter 换行）'
             }
             value={composerText}
             disabled={!canUseDesk || sendingChat}
@@ -2346,6 +2583,14 @@ export function FounderWorkspace({
                               {deliverables.steps.map((step, index) => {
                                 const stepBadge = getStepBusinessBadge(step);
                                 const isStepBusy = verifyingStepId === step.stepId;
+                                const stepNotes = reviewNotesByStepId[step.stepId] ?? '';
+                                const hasStepNotes = stepNotes.trim().length > 0;
+                                const isFocusedForDiscussion =
+                                  focusedReview?.stepId === step.stepId;
+                                const reviewActionDisabled =
+                                  verifyingStepId !== null ||
+                                  taskActionBusyId !== null ||
+                                  companyStopped;
 
                                 return (
                                   <div key={step.stepId} className="founder-deliverable-card">
@@ -2368,7 +2613,10 @@ export function FounderWorkspace({
                                     {step.summary !== null && step.summary.trim().length > 0 && (
                                       <div className="founder-deliverable-summary">
                                         <div className="founder-detail-label">成果摘要</div>
-                                        <div>{step.summary}</div>
+                                        <MarkdownView
+                                          content={step.summary}
+                                          className="md-view-compact"
+                                        />
                                       </div>
                                     )}
 
@@ -2377,7 +2625,7 @@ export function FounderWorkspace({
                                       <div className="founder-deliverable-reader">
                                         <div className="founder-detail-label">交付正文</div>
                                         <div className="founder-prose-box">
-                                          {step.deliverableText}
+                                          <MarkdownView content={step.deliverableText} />
                                         </div>
                                         {step.deliverableTruncated && (
                                           <div className="founder-hint-muted">
@@ -2397,57 +2645,101 @@ export function FounderWorkspace({
                                       </div>
                                     ) : null}
 
-                                    {/* Per-Step Review Controls (F-008, F-009) */}
+                                    {step.verificationNotes !== undefined &&
+                                      step.verificationNotes !== null &&
+                                      step.verificationNotes.trim().length > 0 && (
+                                        <div className="founder-prior-notes">
+                                          <div className="founder-detail-label">
+                                            你的上次备注 / 修改意见
+                                          </div>
+                                          <div className="founder-prior-notes-text">
+                                            {step.verificationNotes}
+                                          </div>
+                                        </div>
+                                      )}
+
+                                    {/* Per-Step Interactive Review Intervention (F-008, F-009) */}
                                     {step.reviewStatus === 'PENDING_REVIEW' && (
-                                      <div className="founder-step-actions">
-                                        <button
-                                          type="button"
-                                          className="btn btn-emerald btn-sm"
-                                          disabled={
-                                            verifyingStepId !== null ||
-                                            taskActionBusyId !== null ||
-                                            companyStopped
-                                          }
-                                          onClick={() =>
-                                            void handleVerifyStep(task.taskId, step, 'PASS')
-                                          }
-                                        >
-                                          {isStepBusy ? '提交中...' : '确认验收通过'}
-                                        </button>
+                                      <div className="founder-review-intervention">
+                                        <label className="founder-review-field">
+                                          <span className="founder-review-field-label">
+                                            介入调整 / 补充说明
+                                          </span>
+                                          <textarea
+                                            className="founder-review-textarea"
+                                            rows={3}
+                                            value={stepNotes}
+                                            disabled={reviewActionDisabled}
+                                            placeholder="可输入修改意见（如：指定平台与运营主题、去掉占位符、调整语气），或填写你已手动完成的外部操作回执..."
+                                            onChange={(e) => {
+                                              const nextVal = e.target.value;
+                                              setReviewNotesByStepId((prev) => ({
+                                                ...prev,
+                                                [step.stepId]: nextVal,
+                                              }));
+                                            }}
+                                          />
+                                        </label>
 
-                                        {step.canRetry && (
+                                        <div className="founder-step-actions">
                                           <button
                                             type="button"
-                                            className="btn btn-sm"
-                                            disabled={
-                                              verifyingStepId !== null ||
-                                              taskActionBusyId !== null ||
-                                              companyStopped
-                                            }
+                                            className="btn btn-emerald btn-sm"
+                                            disabled={reviewActionDisabled}
                                             onClick={() =>
-                                              void handleVerifyStep(task.taskId, step, 'RETRY')
+                                              void handleVerifyStep(task.taskId, step, 'PASS')
                                             }
                                           >
-                                            退回重做
+                                            {isStepBusy
+                                              ? '提交中...'
+                                              : hasStepNotes
+                                                ? '附说明验收通过'
+                                                : '确认验收通过'}
                                           </button>
-                                        )}
 
-                                        {step.retriesExhausted && (
+                                          {step.canRetry && (
+                                            <button
+                                              type="button"
+                                              className="btn btn-primary btn-sm"
+                                              disabled={reviewActionDisabled}
+                                              onClick={() =>
+                                                void handleVerifyStep(task.taskId, step, 'RETRY')
+                                              }
+                                            >
+                                              按意见调整重做
+                                            </button>
+                                          )}
+
+                                          {step.retriesExhausted && (
+                                            <button
+                                              type="button"
+                                              className="btn btn-danger btn-sm"
+                                              disabled={reviewActionDisabled}
+                                              onClick={() =>
+                                                void handleVerifyStep(task.taskId, step, 'FAIL')
+                                              }
+                                            >
+                                              标记失败
+                                            </button>
+                                          )}
+
                                           <button
                                             type="button"
-                                            className="btn btn-danger btn-sm"
-                                            disabled={
-                                              verifyingStepId !== null ||
-                                              taskActionBusyId !== null ||
-                                              companyStopped
-                                            }
+                                            className={`btn btn-sm ${
+                                              isFocusedForDiscussion
+                                                ? 'founder-discuss-btn-active'
+                                                : ''
+                                            }`}
+                                            disabled={!canUseDesk}
                                             onClick={() =>
-                                              void handleVerifyStep(task.taskId, step, 'FAIL')
+                                              handleStartReviewDiscussion(task, step)
                                             }
                                           >
-                                            标记失败
+                                            {isFocusedForDiscussion
+                                              ? '正在对话讨论中'
+                                              : '在对话中讨论调整'}
                                           </button>
-                                        )}
+                                        </div>
                                       </div>
                                     )}
                                   </div>

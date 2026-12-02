@@ -6,14 +6,15 @@ import type {
   StagingCiVerificationPort,
   StagingPatchSandboxPort,
 } from '@opc/evolution';
-import type {
-  EmbeddingProviderPort,
-  LocalArtifactStore,
-  ManagedMcpGateway,
-  ModelGatewayPort,
-  SandboxRunnerPort,
-  SandboxedCodingRuntimeAdapter,
-  WebhookNotificationAdapter,
+import {
+  ExternalMcpManager,
+  type EmbeddingProviderPort,
+  type LocalArtifactStore,
+  type ManagedMcpGateway,
+  type ModelGatewayPort,
+  type SandboxRunnerPort,
+  type SandboxedCodingRuntimeAdapter,
+  type WebhookNotificationAdapter,
 } from '@opc/gateway';
 import { CommandBus } from '@opc/kernel';
 import type {
@@ -58,6 +59,7 @@ export interface CreateOpcServerDeps {
   readonly modelGateway?: ModelGatewayPort;
   readonly fallbackModelGateway?: ModelGatewayPort;
   readonly mcpGateway?: ManagedMcpGateway;
+  readonly externalMcpManager?: ExternalMcpManager;
   readonly sandboxRunner?: SandboxRunnerPort;
   readonly codingRuntime?: SandboxedCodingRuntimeAdapter;
   readonly artifactStore?: LocalArtifactStore;
@@ -154,6 +156,16 @@ export function createOpcServer(deps: CreateOpcServerDeps): FastifyInstance {
     });
   });
 
+  const externalMcpManager =
+    deps.externalMcpManager ??
+    (deps.mcpGateway !== undefined
+      ? new ExternalMcpManager({ mcpGateway: deps.mcpGateway })
+      : undefined);
+
+  app.addHook('onClose', async () => {
+    await externalMcpManager?.closeAll().catch(() => undefined);
+  });
+
   registerOpcRoutes(app, {
     pool: deps.pool,
     bus,
@@ -167,6 +179,7 @@ export function createOpcServer(deps: CreateOpcServerDeps): FastifyInstance {
       ? { fallbackModelGateway: deps.fallbackModelGateway }
       : {}),
     ...(deps.mcpGateway !== undefined ? { mcpGateway: deps.mcpGateway } : {}),
+    ...(externalMcpManager !== undefined ? { externalMcpManager } : {}),
     ...(deps.sandboxRunner !== undefined ? { sandboxRunner: deps.sandboxRunner } : {}),
     ...(deps.codingRuntime !== undefined ? { codingRuntime: deps.codingRuntime } : {}),
     ...(deps.artifactStore !== undefined ? { artifactStore: deps.artifactStore } : {}),

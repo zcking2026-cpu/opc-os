@@ -7,6 +7,7 @@ import {
 } from '@opc/evolution';
 import {
   DockerSandboxRunner,
+  ExternalMcpManager,
   HttpModelGateway,
   LocalArtifactStore,
   ManagedMcpGateway,
@@ -15,6 +16,7 @@ import {
   buildPricingMapFromCatalog,
   createSandboxScriptTool,
   fetchOpenAiModelsCatalog,
+  parseExternalMcpConfigsJson,
   resolveModelCatalogPreset,
   type ModelCatalogEntry,
   type ModelExecutionTier,
@@ -329,6 +331,12 @@ export function createProductionServerDepsFromEnv(
   if (sandboxRunner !== undefined) {
     mcpGateway.registerTool(createSandboxScriptTool(sandboxRunner));
   }
+  const externalMcpManager = new ExternalMcpManager({
+    mcpGateway,
+    browserProfilesBaseDir: resolve(
+      env['OPC_BROWSER_PROFILE_DIR']?.trim() || resolve(baseDir, '.opc-browser-profiles'),
+    ),
+  });
 
   const modelBaseUrl = env['OPC_MODEL_BASE_URL']?.trim();
   const modelApiKey = env['OPC_MODEL_API_KEY']?.trim();
@@ -428,6 +436,7 @@ export function createProductionServerDepsFromEnv(
     artifactStore,
     drDeps,
     mcpGateway,
+    externalMcpManager,
     ...(modelGateway !== undefined ? { modelGateway } : {}),
     ...(sandboxRunner !== undefined ? { sandboxRunner } : {}),
     ...(codingRuntime !== undefined ? { codingRuntime } : {}),
@@ -477,6 +486,36 @@ export async function startServerFromEnv(): Promise<void> {
     discoveredModels !== undefined ? { discoveredModels } : {},
   );
   const app = createOpcServer(deps);
+
+  const rawMcpServersJson = process.env['OPC_MCP_SERVERS_JSON']?.trim();
+  if (
+    rawMcpServersJson !== undefined &&
+    rawMcpServersJson.length > 0 &&
+    deps.externalMcpManager !== undefined
+  ) {
+    let mcpConfigs: ReturnType<typeof parseExternalMcpConfigsJson> = [];
+    try {
+      mcpConfigs = parseExternalMcpConfigsJson(rawMcpServersJson);
+    } catch (error: unknown) {
+      const detail = error instanceof Error ? error.message : String(error);
+      process.stderr.write(
+        `Warning: Invalid OPC_MCP_SERVERS_JSON (${detail}); skipping startup external MCP connections\n`,
+      );
+    }
+    for (const config of mcpConfigs) {
+      try {
+        const connected = await deps.externalMcpManager.connectServer(config);
+        process.stdout.write(
+          `OPC OS External MCP connected: ${connected.serverId} (${connected.toolCount} tools)\n`,
+        );
+      } catch (error: unknown) {
+        const detail = error instanceof Error ? error.message : String(error);
+        process.stderr.write(
+          `Warning: External MCP server "${config.serverId}" failed to connect on startup (${detail}); continuing without it\n`,
+        );
+      }
+    }
+  }
 
   const shutdown = async (): Promise<void> => {
     await app.close().catch(() => undefined);

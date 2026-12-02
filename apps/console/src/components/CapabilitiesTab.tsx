@@ -1,14 +1,19 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type FormEvent } from 'react';
 import {
   CAPABILITY_KINDS_LIST,
   formatMicroUsdString,
   type CapabilityKindDto,
   type CapabilityListEntryDto,
+  type ConnectExternalMcpServerInput,
+  type ExternalMcpServerDto,
+  type OpenBrowserMcpLoginResponseDto,
 } from '../api';
 import { formatBpsPercent } from '../form-utils';
 
 export interface CapabilitiesTabProps {
   readonly capabilities: readonly CapabilityListEntryDto[];
+  readonly mcpServers: readonly ExternalMcpServerDto[];
+  readonly browserProfilesBaseDir: string;
   readonly busyAction: boolean;
   readonly onValidationError: (message: string) => void;
   readonly onPublishCapability: (
@@ -22,21 +27,119 @@ export interface CapabilitiesTabProps {
     reason: string,
     versionId?: string,
   ) => Promise<boolean>;
+  readonly onConnectMcpServer: (
+    input: ConnectExternalMcpServerInput,
+  ) => Promise<ExternalMcpServerDto | null>;
+  readonly onDisconnectMcpServer: (serverId: string) => Promise<boolean>;
+  readonly onOpenBrowserLogin: (
+    serverId: string,
+    url: string,
+  ) => Promise<OpenBrowserMcpLoginResponseDto | null>;
+}
+
+const DEFAULT_LOGIN_URL = 'https://creator.xiaohongshu.com';
+
+function parseCustomArgs(raw: string): string[] {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return [];
+  }
+  const args: string[] = [];
+  let current = '';
+  let quoteChar: '"' | "'" | null = null;
+
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i]!;
+    if (quoteChar !== null) {
+      if (ch === quoteChar) {
+        quoteChar = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quoteChar = ch;
+      continue;
+    }
+    if (ch === ',' || /\s/.test(ch)) {
+      if (current.length > 0) {
+        args.push(current);
+        current = '';
+      }
+      continue;
+    }
+    current += ch;
+  }
+  if (current.length > 0) {
+    args.push(current);
+  }
+  return args;
+}
+
+function getMcpStatusPillClass(status: ExternalMcpServerDto['status']): string {
+  switch (status) {
+    case 'connected':
+      return 'pill-emerald';
+    case 'connecting':
+      return 'pill-sky';
+    case 'error':
+      return 'pill-crimson';
+    case 'disconnected':
+    default:
+      return 'pill-muted';
+  }
 }
 
 export function CapabilitiesTab(props: CapabilitiesTabProps) {
   const {
     capabilities,
+    mcpServers,
+    browserProfilesBaseDir,
     busyAction,
     onValidationError,
     onPublishCapability,
     onQuarantineCapability,
+    onConnectMcpServer,
+    onDisconnectMcpServer,
+    onOpenBrowserLogin,
   } = props;
 
+  // Managed Browser MCP preset form state
+  const [browserProfileName, setBrowserProfileName] = useState<string>('default');
+  const [browserKind, setBrowserKind] = useState<'chrome' | 'msedge'>('chrome');
+  const [browserServerId, setBrowserServerId] = useState<string>('browser');
+
+  // Custom MCP Server form state
+  const [customTransport, setCustomTransport] = useState<'stdio' | 'http'>('stdio');
+  const [customServerId, setCustomServerId] = useState<string>('');
+  const [customDisplayName, setCustomDisplayName] = useState<string>('');
+  const [customCommand, setCustomCommand] = useState<string>('');
+  const [customArgsRaw, setCustomArgsRaw] = useState<string>('');
+  const [customUrl, setCustomUrl] = useState<string>('');
+
+  // Per-server UI state
+  const [expandedToolsByServer, setExpandedToolsByServer] = useState<
+    Readonly<Record<string, boolean>>
+  >({});
+  const [loginUrlByServer, setLoginUrlByServer] = useState<Readonly<Record<string, string>>>({});
+  const [mcpNotice, setMcpNotice] = useState<{
+    readonly tone: 'info' | 'warn';
+    readonly text: string;
+  } | null>(null);
+
+  // Unified capability registry filters
   const [kindFilter, setKindFilter] = useState<'ALL' | CapabilityKindDto>('ALL');
   const [enabledOnly, setEnabledOnly] = useState<boolean>(false);
   const [selectedVersionByCap, setSelectedVersionByCap] = useState<Record<string, string>>({});
-  const [reasonInput, setReasonInput] = useState<string>('Operator governance action via Console v1.3');
+  const [reasonInput, setReasonInput] = useState<string>(
+    'Operator governance action via Console v1.3',
+  );
+
+  const totalExternalTools = useMemo(
+    () => mcpServers.reduce((acc, s) => acc + s.toolCount, 0),
+    [mcpServers],
+  );
 
   const filteredCapabilities = useMemo(
     () =>
@@ -52,8 +155,514 @@ export function CapabilitiesTab(props: CapabilitiesTabProps) {
     [capabilities, kindFilter, enabledOnly],
   );
 
+  const handleLaunchManagedBrowser = async (e: FormEvent): Promise<void> => {
+    e.preventDefault();
+    const serverId = browserServerId.trim();
+    const profileName = browserProfileName.trim();
+    if (serverId.length === 0) {
+      onValidationError('Server ID is required to launch Managed Browser MCP.');
+      return;
+    }
+    if (profileName.length === 0) {
+      onValidationError('Profile name is required to launch Managed Browser MCP.');
+      return;
+    }
+    setMcpNotice(null);
+    const server = await onConnectMcpServer({
+      preset: 'playwright-browser',
+      serverId,
+      displayName: `Managed Browser (${profileName})`,
+      profileName,
+      browser: browserKind,
+    });
+    if (server !== null) {
+      setMcpNotice({
+        tone: server.status === 'connected' ? 'info' : 'warn',
+        text:
+          server.status === 'connected'
+            ? `已启动托管浏览器 MCP「${server.displayName}」(${server.serverId})，发现 ${server.toolCount} 个工具。`
+            : `托管浏览器 MCP「${server.serverId}」状态：${server.status}${server.lastError ? ` — ${server.lastError}` : ''}`,
+      });
+    }
+  };
+
+  const handleConnectCustomServer = async (e: FormEvent): Promise<void> => {
+    e.preventDefault();
+    const serverId = customServerId.trim();
+    const displayName = customDisplayName.trim();
+    if (serverId.length === 0) {
+      onValidationError('Custom MCP Server ID is required.');
+      return;
+    }
+    setMcpNotice(null);
+
+    if (customTransport === 'stdio') {
+      const command = customCommand.trim();
+      if (command.length === 0) {
+        onValidationError('Stdio MCP command is required.');
+        return;
+      }
+      const parsedArgs = parseCustomArgs(customArgsRaw);
+      const server = await onConnectMcpServer({
+        transport: 'stdio',
+        serverId,
+        ...(displayName.length > 0 ? { displayName } : {}),
+        command,
+        ...(parsedArgs.length > 0 ? { args: parsedArgs } : {}),
+      });
+      if (server !== null) {
+        setCustomServerId('');
+        setCustomDisplayName('');
+        setCustomCommand('');
+        setCustomArgsRaw('');
+        setMcpNotice({
+          tone: server.status === 'connected' ? 'info' : 'warn',
+          text: `已连接 Stdio MCP「${server.displayName}」(${server.serverId})，注册 ${server.toolCount} 个工具。`,
+        });
+      }
+      return;
+    }
+
+    const url = customUrl.trim();
+    if (url.length === 0 || !/^https?:\/\//i.test(url)) {
+      onValidationError('HTTP MCP URL must start with http:// or https://.');
+      return;
+    }
+    const server = await onConnectMcpServer({
+      transport: 'http',
+      serverId,
+      ...(displayName.length > 0 ? { displayName } : {}),
+      url,
+    });
+    if (server !== null) {
+      setCustomServerId('');
+      setCustomDisplayName('');
+      setCustomUrl('');
+      setMcpNotice({
+        tone: server.status === 'connected' ? 'info' : 'warn',
+        text: `已连接 HTTP MCP「${server.displayName}」(${server.serverId})，注册 ${server.toolCount} 个工具。`,
+      });
+    }
+  };
+
+  const handleDisconnectServer = async (serverId: string): Promise<void> => {
+    setMcpNotice(null);
+    const ok = await onDisconnectMcpServer(serverId);
+    if (ok) {
+      setMcpNotice({
+        tone: 'info',
+        text: `已断开 MCP Server「${serverId}」并卸载其外部工具。`,
+      });
+    }
+  };
+
+  const handleOpenLogin = async (serverId: string): Promise<void> => {
+    const rawUrl = (loginUrlByServer[serverId] ?? DEFAULT_LOGIN_URL).trim();
+    if (rawUrl.length === 0 || !/^https?:\/\//i.test(rawUrl)) {
+      onValidationError('请输入以 http:// 或 https:// 开头的平台登录页 URL。');
+      return;
+    }
+    setMcpNotice(null);
+    const res = await onOpenBrowserLogin(serverId, rawUrl);
+    if (res !== null) {
+      setMcpNotice({
+        tone: 'info',
+        text: res.message || `已在托管浏览器 (${res.serverId}) 中打开 ${res.url}，请手动完成登录或扫码。`,
+      });
+    }
+  };
+
   return (
     <div className="stack-col">
+      {/* Top Panel: External MCP Connectors & Managed Browser (AI Ops View Only) */}
+      <section className="panel">
+        <div className="section-header">
+          <div>
+            <h2 className="section-title">External MCP Connectors &amp; Managed Browser</h2>
+            {browserProfilesBaseDir.trim().length > 0 && (
+              <div className="mono mcp-profiles-base">
+                Profiles Base Dir: {browserProfilesBaseDir}
+              </div>
+            )}
+          </div>
+          <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+            <span className="pill pill-sky">{mcpServers.length} servers</span>
+            <span className="pill pill-violet">{totalExternalTools} external tools</span>
+          </div>
+        </div>
+
+        {mcpNotice !== null && (
+          <div
+            className={mcpNotice.tone === 'info' ? 'banner-info' : 'banner-warn'}
+            style={{ marginBottom: '12px' }}
+          >
+            {mcpNotice.text}
+          </div>
+        )}
+
+        <div className="mcp-setup-grid">
+          {/* One-click Managed Browser MCP Card */}
+          <form
+            className="mcp-preset-card"
+            onSubmit={(e) => void handleLaunchManagedBrowser(e)}
+          >
+            <div className="mcp-card-head">
+              <div>
+                <h3 className="mcp-card-title">Playwright Managed Browser MCP</h3>
+                <p className="mcp-card-sub">
+                  一键启动本地可见浏览器（隔离持久化 Profile），支持人工扫码/登录平台后复用会话。
+                </p>
+              </div>
+              <span className="pill pill-emerald">Preset</span>
+            </div>
+
+            <div className="mcp-form-row">
+              <label className="field">
+                <span>Profile Name</span>
+                <input
+                  type="text"
+                  value={browserProfileName}
+                  onChange={(e) => setBrowserProfileName(e.target.value)}
+                  placeholder="default"
+                  disabled={busyAction}
+                />
+              </label>
+              <label className="field">
+                <span>Browser</span>
+                <select
+                  value={browserKind}
+                  onChange={(e) => setBrowserKind(e.target.value as 'chrome' | 'msedge')}
+                  disabled={busyAction}
+                >
+                  <option value="chrome">chrome</option>
+                  <option value="msedge">msedge</option>
+                </select>
+              </label>
+              <label className="field">
+                <span>Server ID</span>
+                <input
+                  type="text"
+                  value={browserServerId}
+                  onChange={(e) => setBrowserServerId(e.target.value)}
+                  placeholder="browser"
+                  disabled={busyAction}
+                />
+              </label>
+            </div>
+
+            <div className="mcp-card-footer">
+              <button
+                type="submit"
+                className="btn btn-emerald"
+                disabled={
+                  busyAction ||
+                  browserProfileName.trim().length === 0 ||
+                  browserServerId.trim().length === 0
+                }
+              >
+                {busyAction ? '启动中...' : '启动托管浏览器 MCP (Playwright)'}
+              </button>
+            </div>
+          </form>
+
+          {/* Connect Custom MCP Server Form */}
+          <form
+            className="mcp-custom-card"
+            onSubmit={(e) => void handleConnectCustomServer(e)}
+          >
+            <div className="mcp-card-head">
+              <div>
+                <h3 className="mcp-card-title">Connect Custom MCP Server</h3>
+                <p className="mcp-card-sub">
+                  支持标准 Stdio 或 Streamable HTTP 协议动态接入任意外部 MCP 工具集。
+                </p>
+              </div>
+              <div className="mcp-transport-toggle" role="tablist" aria-label="MCP Transport">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={customTransport === 'stdio'}
+                  className={`mcp-transport-btn ${
+                    customTransport === 'stdio' ? 'mcp-transport-btn-active' : ''
+                  }`}
+                  onClick={() => setCustomTransport('stdio')}
+                  disabled={busyAction}
+                >
+                  Stdio
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={customTransport === 'http'}
+                  className={`mcp-transport-btn ${
+                    customTransport === 'http' ? 'mcp-transport-btn-active' : ''
+                  }`}
+                  onClick={() => setCustomTransport('http')}
+                  disabled={busyAction}
+                >
+                  HTTP
+                </button>
+              </div>
+            </div>
+
+            <div className="mcp-form-row">
+              <label className="field">
+                <span>Server ID *</span>
+                <input
+                  type="text"
+                  value={customServerId}
+                  onChange={(e) => setCustomServerId(e.target.value)}
+                  placeholder="e.g. filesystem"
+                  disabled={busyAction}
+                />
+              </label>
+              <label className="field field-wide">
+                <span>Display Name</span>
+                <input
+                  type="text"
+                  value={customDisplayName}
+                  onChange={(e) => setCustomDisplayName(e.target.value)}
+                  placeholder="Optional friendly label"
+                  disabled={busyAction}
+                />
+              </label>
+            </div>
+
+            {customTransport === 'stdio' ? (
+              <div className="mcp-form-row">
+                <label className="field">
+                  <span>Command *</span>
+                  <input
+                    type="text"
+                    value={customCommand}
+                    onChange={(e) => setCustomCommand(e.target.value)}
+                    placeholder="npx / node / uvx"
+                    disabled={busyAction}
+                  />
+                </label>
+                <label className="field mcp-field-grow">
+                  <span>Args (space or comma separated)</span>
+                  <input
+                    type="text"
+                    value={customArgsRaw}
+                    onChange={(e) => setCustomArgsRaw(e.target.value)}
+                    placeholder="-y @modelcontextprotocol/server-everything"
+                    disabled={busyAction}
+                  />
+                </label>
+              </div>
+            ) : (
+              <div className="mcp-form-row">
+                <label className="field mcp-field-grow">
+                  <span>Endpoint URL *</span>
+                  <input
+                    type="url"
+                    value={customUrl}
+                    onChange={(e) => setCustomUrl(e.target.value)}
+                    placeholder="https://example.com/mcp"
+                    disabled={busyAction}
+                  />
+                </label>
+              </div>
+            )}
+
+            <div className="mcp-card-footer">
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={
+                  busyAction ||
+                  customServerId.trim().length === 0 ||
+                  (customTransport === 'stdio'
+                    ? customCommand.trim().length === 0
+                    : customUrl.trim().length === 0)
+                }
+              >
+                {busyAction ? '连接中...' : `连接 ${customTransport.toUpperCase()} MCP Server`}
+              </button>
+            </div>
+          </form>
+        </div>
+
+        {/* Connected Servers List */}
+        <div className="mcp-servers-section">
+          <div className="mcp-subhead">
+            <span className="section-title">Connected External MCP Servers</span>
+            <span className="ops-meta-mini">
+              Discovered tools are registered live as <code>mcp.&lt;serverId&gt;.&lt;tool&gt;</code>
+            </span>
+          </div>
+
+          {mcpServers.length === 0 ? (
+            <div className="empty-state">
+              暂无已连接的外部 MCP Server。可使用上方卡片一键启动托管浏览器或接入自定义 MCP。
+            </div>
+          ) : (
+            <div className="mcp-server-list">
+              {mcpServers.map((srv) => {
+                const isToolsExpanded = expandedToolsByServer[srv.serverId] === true;
+                const loginUrl = loginUrlByServer[srv.serverId] ?? DEFAULT_LOGIN_URL;
+
+                return (
+                  <div key={srv.serverId} className="mcp-server-card">
+                    <div className="mcp-server-head">
+                      <div className="mcp-server-ident">
+                        <strong>{srv.displayName}</strong>
+                        <span className="mono ops-meta-mini">({srv.serverId})</span>
+                        <span className="pill pill-muted">{srv.transport}</span>
+                        {srv.preset !== null && (
+                          <span className="pill pill-violet">{srv.preset}</span>
+                        )}
+                        <span className={`pill ${getMcpStatusPillClass(srv.status)}`}>
+                          {srv.status}
+                        </span>
+                        <span className="pill pill-sky">{srv.toolCount} tools</span>
+                      </div>
+
+                      <div className="mcp-server-actions">
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() =>
+                            setExpandedToolsByServer((prev) => ({
+                              ...prev,
+                              [srv.serverId]: !isToolsExpanded,
+                            }))
+                          }
+                        >
+                          {isToolsExpanded
+                            ? '收起工具列表'
+                            : `查看已发现工具 (${srv.tools.length})`}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-danger btn-sm"
+                          disabled={busyAction}
+                          onClick={() => void handleDisconnectServer(srv.serverId)}
+                        >
+                          断开连接
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="mcp-server-meta mono">
+                      {srv.profileDir !== undefined && srv.profileDir.length > 0 && (
+                        <div>profileDir: {srv.profileDir}</div>
+                      )}
+                      {srv.command !== undefined && srv.command.length > 0 && (
+                        <div>
+                          command: {srv.command}
+                          {srv.args !== undefined && srv.args.length > 0
+                            ? ` ${srv.args.join(' ')}`
+                            : ''}
+                        </div>
+                      )}
+                      {srv.url !== undefined && srv.url.length > 0 && <div>url: {srv.url}</div>}
+                      {srv.connectedAtIso !== null && (
+                        <div>connectedAt: {srv.connectedAtIso}</div>
+                      )}
+                    </div>
+
+                    {srv.lastError !== null && srv.lastError.trim().length > 0 && (
+                      <div className="banner-warn mono" style={{ fontSize: '12px' }}>
+                        Last Error: {srv.lastError}
+                      </div>
+                    )}
+
+                    {/* Managed Browser Manual Login Bar */}
+                    {srv.preset === 'playwright-browser' && srv.status === 'connected' && (
+                      <div className="mcp-login-bar">
+                        <div className="mcp-login-title">
+                          打开平台登录页（手动扫码 / 登录）
+                        </div>
+                        <div className="mcp-login-controls">
+                          <input
+                            type="url"
+                            className="mcp-login-url-input"
+                            value={loginUrl}
+                            disabled={busyAction}
+                            placeholder={DEFAULT_LOGIN_URL}
+                            aria-label={`Platform login URL for ${srv.serverId}`}
+                            onChange={(e) => {
+                              const nextUrl = e.target.value;
+                              setLoginUrlByServer((prev) => ({
+                                ...prev,
+                                [srv.serverId]: nextUrl,
+                              }));
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            disabled={busyAction || loginUrl.trim().length === 0}
+                            onClick={() => void handleOpenLogin(srv.serverId)}
+                          >
+                            在浏览器中打开登录页
+                          </button>
+                        </div>
+                        <div className="mcp-login-helper">
+                          登录会话将自动持久化保存在上述本地隔离 Profile 目录中供后续任务复用；所有扫码、短信与图形验证码（CAPTCHA）均须由人工在浏览器窗口内手动完成，系统不会自动绕过人机校验。
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Expandable Discovered Tools Table */}
+                    {isToolsExpanded && (
+                      <div className="mcp-tools-drawer">
+                        {srv.tools.length === 0 ? (
+                          <div className="ops-meta-mini">No tools discovered for this server.</div>
+                        ) : (
+                          <div className="scroll-x">
+                            <table className="mcp-tools-table">
+                              <thead>
+                                <tr>
+                                  <th>Registered Tool Name</th>
+                                  <th>Remote Name</th>
+                                  <th>Risk / Side Effect</th>
+                                  <th>Description</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {srv.tools.map((tool) => (
+                                  <tr key={tool.name}>
+                                    <td className="mono">{tool.name}</td>
+                                    <td className="mono" style={{ color: 'var(--muted)' }}>
+                                      {tool.remoteName}
+                                    </td>
+                                    <td>
+                                      <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                                        <span className="pill pill-muted">{tool.riskTier}</span>
+                                        <span
+                                          className={`pill ${
+                                            tool.sideEffect === 'write'
+                                              ? 'pill-amber'
+                                              : 'pill-sky'
+                                          }`}
+                                        >
+                                          {tool.sideEffect}
+                                        </span>
+                                      </div>
+                                    </td>
+                                    <td style={{ fontSize: '12px', color: '#cbd5e1' }}>
+                                      {tool.description || '—'}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* Existing Unified 8-Kind Capability & Skill Registry */}
       <section className="panel">
         <div className="section-header">
           <h2 className="section-title">Unified 8-Kind Capability &amp; Skill Registry</h2>
@@ -88,7 +697,10 @@ export function CapabilitiesTab(props: CapabilitiesTabProps) {
               />
               Enabled Only
             </label>
-            <label className="field field-wide" style={{ flexDirection: 'row', alignItems: 'center', gap: '6px' }}>
+            <label
+              className="field field-wide"
+              style={{ flexDirection: 'row', alignItems: 'center', gap: '6px' }}
+            >
               <span>Governance Reason</span>
               <input
                 type="text"

@@ -318,6 +318,14 @@ export class HttpModelGateway implements ModelGatewayPort {
     const requestBody: Record<string, unknown> = {
       model,
       messages: req.messages.map((message) => {
+        if (message.role === 'tool') {
+          const toolName =
+            message.name !== undefined && message.name.length > 0 ? message.name : 'tool';
+          return {
+            role: 'user',
+            content: `[Tool Result: ${toolName}]\n${message.content}`,
+          };
+        }
         const serialized: Record<string, unknown> = {
           role: message.role,
           content: message.content,

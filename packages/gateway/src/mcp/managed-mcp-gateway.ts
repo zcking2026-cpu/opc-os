@@ -28,6 +28,7 @@ export interface ManagedMcpToolDefinition<TInput = Readonly<Record<string, unkno
   readonly name: string;
   readonly description: string;
   readonly inputSchema: z.ZodType<TInput>;
+  readonly rawInputSchema?: Readonly<Record<string, unknown>>;
   readonly sideEffect: ManagedMcpSideEffect;
   readonly riskTier?: McpToolRiskTier;
   readonly idempotent?: boolean;
@@ -347,7 +348,7 @@ export class ManagedMcpGateway implements McpGatewayPort {
       description: tool.description,
       riskTier,
       idempotent,
-      inputSchema: zodSchemaToJsonSchema(tool.inputSchema),
+      inputSchema: tool.rawInputSchema ?? zodSchemaToJsonSchema(tool.inputSchema),
       ...(tool.outputSchema !== undefined ? { outputSchema: tool.outputSchema } : {}),
     };
 

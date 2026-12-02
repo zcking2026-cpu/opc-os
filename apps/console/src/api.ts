@@ -209,6 +209,7 @@ export interface TaskDeliverableStepUserDto {
   readonly deliverableTruncated: boolean;
   readonly deliverableUnavailableReason: string | null;
   readonly submittedAtIso: string | null;
+  readonly verificationNotes?: string | null;
 }
 
 export interface TaskDeliverablesUserDto {
@@ -831,6 +832,8 @@ export async function sendFounderDeskChatApi(
     readonly requestId: string;
     readonly messages: readonly FounderDeskChatMessageDto[];
     readonly preferredIntensity?: ProposalIntensity;
+    readonly focusTaskId?: string;
+    readonly focusStepId?: string;
   },
   signal?: AbortSignal,
 ): Promise<FounderDeskChatResponseDto> {
@@ -842,6 +845,12 @@ export async function sendFounderDeskChatApi(
       messages: input.messages,
       ...(input.preferredIntensity !== undefined
         ? { preferredIntensity: input.preferredIntensity }
+        : {}),
+      ...(input.focusTaskId !== undefined && input.focusTaskId.trim().length > 0
+        ? { focusTaskId: input.focusTaskId.trim() }
+        : {}),
+      ...(input.focusStepId !== undefined && input.focusStepId.trim().length > 0
+        ? { focusStepId: input.focusStepId.trim() }
         : {}),
     }),
   });
@@ -5317,6 +5326,134 @@ export async function executeManualSystemRollbackApi(
         ...input,
         idempotencyKey: newIdempotencyKey(),
       }),
+    },
+  );
+}
+
+// --- External MCP Connectors & Managed Browser DTOs & APIs ---
+
+export interface ExternalMcpToolSummaryDto {
+  readonly name: string;
+  readonly remoteName: string;
+  readonly description: string;
+  readonly riskTier: 'T0' | 'T1' | 'T2' | 'T3';
+  readonly sideEffect: 'read' | 'write';
+}
+
+export interface ExternalMcpServerDto {
+  readonly serverId: string;
+  readonly displayName: string;
+  readonly transport: 'stdio' | 'http';
+  readonly preset: 'playwright-browser' | null;
+  readonly status: 'disconnected' | 'connecting' | 'connected' | 'error';
+  readonly command?: string;
+  readonly args?: readonly string[];
+  readonly url?: string;
+  readonly profileDir?: string;
+  readonly toolCount: number;
+  readonly tools: readonly ExternalMcpToolSummaryDto[];
+  readonly lastError: string | null;
+  readonly connectedAtIso: string | null;
+}
+
+export interface ExternalMcpServersResponseDto {
+  readonly servers: readonly ExternalMcpServerDto[];
+  readonly totalExternalTools: number;
+  readonly browserProfilesBaseDir: string;
+}
+
+export type ConnectExternalMcpServerInput =
+  | {
+      readonly preset: 'playwright-browser';
+      readonly serverId?: string;
+      readonly displayName?: string;
+      readonly profileName?: string;
+      readonly browser?: 'chrome' | 'msedge';
+    }
+  | {
+      readonly transport: 'stdio';
+      readonly serverId: string;
+      readonly displayName?: string;
+      readonly command: string;
+      readonly args?: readonly string[];
+    }
+  | {
+      readonly transport: 'http';
+      readonly serverId: string;
+      readonly displayName?: string;
+      readonly url: string;
+      readonly headers?: Readonly<Record<string, string>>;
+    };
+
+export interface DisconnectExternalMcpServerResponseDto {
+  readonly serverId: string;
+  readonly disconnected: boolean;
+  readonly removedToolsCount: number;
+}
+
+export interface OpenBrowserMcpLoginResponseDto {
+  readonly serverId: string;
+  readonly url: string;
+  readonly toolName: string;
+  readonly message: string;
+}
+
+export async function fetchExternalMcpServers(
+  token: string,
+  signal?: AbortSignal,
+): Promise<ExternalMcpServersResponseDto> {
+  return await requestJson<ExternalMcpServersResponseDto>('/api/mcp/servers', token, {
+    method: 'GET',
+    ...(signal !== undefined ? { signal } : {}),
+  });
+}
+
+export async function connectExternalMcpServerApi(
+  token: string,
+  input: ConnectExternalMcpServerInput,
+  signal?: AbortSignal,
+): Promise<ExternalMcpServerDto> {
+  const data = await requestJson<{ readonly server: ExternalMcpServerDto }>(
+    '/api/mcp/servers',
+    token,
+    {
+      method: 'POST',
+      ...(signal !== undefined ? { signal } : {}),
+      body: JSON.stringify(input),
+    },
+  );
+  return data.server;
+}
+
+export async function disconnectExternalMcpServerApi(
+  token: string,
+  serverId: string,
+  signal?: AbortSignal,
+): Promise<DisconnectExternalMcpServerResponseDto> {
+  return await requestJson<DisconnectExternalMcpServerResponseDto>(
+    `/api/mcp/servers/${encodeURIComponent(serverId)}/disconnect`,
+    token,
+    {
+      method: 'POST',
+      ...(signal !== undefined ? { signal } : {}),
+      body: JSON.stringify({}),
+    },
+  );
+}
+
+export async function openBrowserMcpLoginApi(
+  token: string,
+  serverId: string,
+  url: string,
+  signal?: AbortSignal,
+): Promise<OpenBrowserMcpLoginResponseDto> {
+  return await requestJson<OpenBrowserMcpLoginResponseDto>(
+    `/api/mcp/servers/${encodeURIComponent(serverId)}/open-login`,
+    token,
+    {
+      method: 'POST',
+      ...(signal !== undefined ? { signal } : {}),
+      body: JSON.stringify({ url }),
     },
   );
 }

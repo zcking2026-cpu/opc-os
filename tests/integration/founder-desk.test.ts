@@ -6,9 +6,11 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createOpcServer } from '../../apps/server/src/app.js';
 import { OpcServerBackgroundRuntime } from '../../apps/server/src/background-runtime.js';
 import {
+  ExternalMcpManager,
   HttpModelGateway,
   LocalArtifactStore,
   MAGPIE_CODEX_MODELS,
+  ManagedMcpGateway,
   buildPricingMapFromCatalog,
 } from '../../packages/gateway/src/index.js';
 import {
@@ -24,6 +26,7 @@ import {
   stopCompany,
   submitStepOutcome,
   transitionTask,
+  verifyStep,
   withIsolatedTestDb,
 } from '../../packages/kernel/src/index.js';
 import { microUsd, nonNegativeMicroUsd } from '../../packages/shared/src/index.js';
@@ -827,6 +830,333 @@ describe('Founder Desk & User/AI View Separation Integration', () => {
         expect(stoppedRes.statusCode).toBe(200);
         expect(stoppedRes.json()).toMatchObject({ mode: 'status_answer', degraded: true });
         expect(upstreamCallCount).toBe(countBeforeStop);
+      } finally {
+        await app.close();
+      }
+    });
+  }, 60_000);
+
+  it('connects external Stdio MCP browser tools, opens login URL, propagates RETRY feedback + PASS upstream handoff notes, and injects focusStepId draft into chat', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const bus = new CommandBus(pool);
+      const artifactStore = new LocalArtifactStore(join(artifactTempDir, `mcp-int-${randomUUID()}`));
+      const mcpGateway = new ManagedMcpGateway();
+      const externalMcpManager = new ExternalMcpManager({
+        mcpGateway,
+        browserProfilesBaseDir: join(artifactTempDir, 'browser-profiles'),
+      });
+
+      const co = await bootstrapCompany(pool, {
+        companyName: 'MCP Interactive Co',
+        founderName: 'Founder Lin',
+        capMicroUsd: microUsd(200_000_000n),
+        quotaPolicy: { maxAgents: 8, maxRequests: 6, maxQueued: 16, maxWaitMs: 10_000 },
+        idempotencyKey: `boot-mcp:${randomUUID()}`,
+      });
+      const founderToken = co.founderToken!;
+      const workerToken = co.t0WorkerToken!;
+
+      const envRes = await openEnvelope(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `env-mcp:${randomUUID()}`,
+        accountId: co.budgetAccountId,
+        orgId: co.rootOrgId,
+        ownerPrincipalId: co.founderPrincipalId,
+        label: 'MCP Ops Envelope',
+        capMicroUsd: nonNegativeMicroUsd(50_000_000n),
+      });
+      await pool.query(
+        `INSERT INTO opc.provider_account (company_id, id, provider_name, account_fingerprint, credential_ref, status)
+         VALUES ($1, $2, 'magpie', $3, 'env://OPC_MODEL_API_KEY', 'ACTIVE')`,
+        [co.companyId, randomUUID(), `magpie-mcp:${co.companyId}`],
+      );
+
+      const scriptedResponses: Array<{
+        chunks: string[];
+        usage: { prompt_tokens: number; completion_tokens: number };
+      }> = [];
+      const capturedPrompts: string[] = [];
+
+      const modelGateway = new HttpModelGateway({
+        baseUrl: 'http://127.0.0.1:3425/v1',
+        apiKey: 'magpie',
+        providerId: 'magpie',
+        defaultModel: 'codex/gpt-6.2-sol',
+        pricingByModel: buildPricingMapFromCatalog(MAGPIE_CODEX_MODELS),
+        models: MAGPIE_CODEX_MODELS,
+        fetchFn: async (_input, init) => {
+          capturedPrompts.push(String(init?.body ?? ''));
+          const next = scriptedResponses.shift();
+          if (next === undefined) {
+            throw new Error('Unexpected upstream model call');
+          }
+          return makeSseResponse(next.chunks, next.usage);
+        },
+      });
+
+      const app = createOpcServer({
+        pool,
+        bus,
+        modelGateway,
+        mcpGateway,
+        externalMcpManager,
+        artifactStore,
+        backgroundWorkers: { enabled: false },
+      });
+      await app.ready();
+
+      try {
+        // 1. Service principal forbidden from connecting external MCP servers
+        const svcMcpDenied = await app.inject({
+          method: 'POST',
+          url: '/api/mcp/servers',
+          headers: { authorization: `Bearer ${workerToken}` },
+          payload: {
+            transport: 'stdio',
+            serverId: 'stub-browser',
+            command: process.execPath,
+            args: ['-e', 'process.exit(0)'],
+          },
+        });
+        expect(svcMcpDenied.statusCode).toBe(403);
+
+        // 2. Connect a real lightweight Stdio MCP server exposing `browser_navigate`
+        const mockMcpScript = [
+          'const rl = require("node:readline").createInterface({ input: process.stdin });',
+          'rl.on("line", (line) => {',
+          '  if (!line.trim()) return;',
+          '  const msg = JSON.parse(line);',
+          '  if (msg.method === "initialize") {',
+          '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "mock-browser", version: "1.0.0" } } }) + "\\n");',
+          '  } else if (msg.method === "tools/list") {',
+          '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "browser_navigate", description: "Navigate browser to URL", inputSchema: { type: "object", properties: { url: { type: "string" } }, required: ["url"] } }] } }) + "\\n");',
+          '  } else if (msg.method === "tools/call") {',
+          '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "Navigated to " + (msg.params?.arguments?.url || "") }], isError: false } }) + "\\n");',
+          '  }',
+          '});',
+        ].join(' ');
+
+        const connectRes = await app.inject({
+          method: 'POST',
+          url: '/api/mcp/servers',
+          headers: { authorization: `Bearer ${founderToken}` },
+          payload: {
+            transport: 'stdio',
+            serverId: 'browser-mock',
+            displayName: 'Mock Managed Browser',
+            command: process.execPath,
+            args: ['-e', mockMcpScript],
+          },
+        });
+        expect(connectRes.statusCode).toBe(201);
+        expect(connectRes.json()).toMatchObject({
+          server: {
+            serverId: 'browser-mock',
+            status: 'connected',
+            toolCount: 1,
+          },
+        });
+
+        const toolsRes = await app.inject({
+          method: 'GET',
+          url: '/api/mcp/tools',
+          headers: { authorization: `Bearer ${founderToken}` },
+        });
+        expect(toolsRes.statusCode).toBe(200);
+        const toolNames = (toolsRes.json() as { tools: Array<{ name: string }> }).tools.map(
+          (t) => t.name,
+        );
+        expect(toolNames).toContain('mcp.browser-mock.browser_navigate');
+
+        const loginRes = await app.inject({
+          method: 'POST',
+          url: '/api/mcp/servers/browser-mock/open-login',
+          headers: { authorization: `Bearer ${founderToken}` },
+          payload: { url: 'https://creator.xiaohongshu.com/' },
+        });
+        expect(loginRes.statusCode).toBe(200);
+        expect(loginRes.json()).toMatchObject({
+          serverId: 'browser-mock',
+          toolName: 'mcp.browser-mock.browser_navigate',
+        });
+
+        // 3. Create 2-step task -> run step 1 -> focus chat on pending step 1 -> RETRY with feedback notes -> re-run step 1 -> PASS with handoff notes -> run step 2!
+        const twoStep = await createTask(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: co.founderPrincipalId,
+          idempotencyKey: `two-step:${randomUUID()}`,
+          title: '小红书账号启动计划',
+          goal: '完成账号定位并输出首周 3 篇文案',
+          envelopeId: envRes.result.envelopeId,
+          steps: [
+            { stepKey: 'step-1', title: '确定账号定位与主页简介', executionTier: 'T1' },
+            {
+              stepKey: 'step-2',
+              title: '撰写首周 3 篇笔记正文',
+              executionTier: 'T1',
+              dependsOnStepKeys: ['step-1'],
+            },
+          ],
+        });
+        const step1Id = twoStep.result.steps[0]!.stepId;
+        await transitionTask(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: co.founderPrincipalId,
+          idempotencyKey: `two-step-ready:${randomUUID()}`,
+          taskId: twoStep.result.taskId,
+          expectedVersion: twoStep.result.version,
+          targetStatus: 'READY',
+        });
+
+        const bgRuntime = new OpcServerBackgroundRuntime({
+          pool,
+          bus,
+          artifactStore,
+          modelGateway,
+          mcpGateway,
+          options: { enabled: true, autoStart: false },
+        });
+
+        // First run of step-1 (produces draft with placeholders; also verify MCP tool catalog is injected!)
+        scriptedResponses.push({
+          chunks: [
+            JSON.stringify({
+              type: 'complete',
+              summary: '初版主页定位草案',
+              outputText: 'DRAFT_V1_PLACEHOLDER_CONTENT',
+            }),
+          ],
+          usage: { prompt_tokens: 400, completion_tokens: 60 },
+        });
+        expect((await bgRuntime.tick()).executedSteps).toBe(1);
+        expect(capturedPrompts[capturedPrompts.length - 1]).toContain(
+          'mcp.browser-mock.browser_navigate',
+        );
+
+        // Focus chat on pending step-1 draft (verify focused draft excerpt reaches chat prompt!)
+        scriptedResponses.push({
+          chunks: [
+            JSON.stringify({
+              mode: 'status_answer',
+              reply: '已查看初版草案，建议补充独立开发者具体方向后按意见调整重做。',
+            }),
+          ],
+          usage: { prompt_tokens: 500, completion_tokens: 80 },
+        });
+        const focusChatRes = await app.inject({
+          method: 'POST',
+          url: '/api/founder-desk/chat',
+          headers: { authorization: `Bearer ${founderToken}` },
+          payload: {
+            requestId: randomUUID(),
+            focusTaskId: twoStep.result.taskId,
+            focusStepId: step1Id,
+            messages: [{ role: 'user', content: '这份初稿哪里需要改？' }],
+          },
+        });
+        expect(focusChatRes.statusCode).toBe(200);
+        expect(capturedPrompts[capturedPrompts.length - 1]).toContain('DRAFT_V1_PLACEHOLDER_CONTENT');
+
+        // Founder submits RETRY with concrete revision instructions
+        const delivBeforeRetry = await app.inject({
+          method: 'GET',
+          url: `/api/tasks/${twoStep.result.taskId}/deliverables?audience=user`,
+          headers: { authorization: `Bearer ${founderToken}` },
+        });
+        const firstResultId = (
+          delivBeforeRetry.json() as { steps: Array<{ resultId: string }> }
+        ).steps[0]!.resultId;
+
+        await verifyStep(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: co.founderPrincipalId,
+          idempotencyKey: `retry-s1:${randomUUID()}`,
+          stepId: step1Id,
+          verdict: 'RETRY',
+          expectedResultId: firstResultId,
+          evidenceRef: `founder-desk:retry:${firstResultId}`,
+          notes: 'FEEDBACK_REPLACE_WITH_INDIE_DEV_AI_TOOLS',
+        });
+
+        // Re-run step-1 -> worker MUST receive previous draft + Founder feedback notes!
+        scriptedResponses.push({
+          chunks: [
+            JSON.stringify({
+              type: 'complete',
+              summary: '第二版定位：独立开发 AI 工具实战',
+              outputText: 'REVISED_V2_INDIE_DEV_PROFILE',
+            }),
+          ],
+          usage: { prompt_tokens: 500, completion_tokens: 80 },
+        });
+        expect((await bgRuntime.tick()).executedSteps).toBe(1);
+        const retryPrompt = capturedPrompts[capturedPrompts.length - 1] ?? '';
+        expect(retryPrompt).toContain('PREVIOUS_ATTEMPT_AND_FOUNDER_FEEDBACK');
+        expect(retryPrompt).toContain('FEEDBACK_REPLACE_WITH_INDIE_DEV_AI_TOOLS');
+        expect(retryPrompt).toContain('DRAFT_V1_PLACEHOLDER_CONTENT');
+
+        // Founder approves step-1 with manual platform login handoff notes!
+        const delivAfterRetry = await app.inject({
+          method: 'GET',
+          url: `/api/tasks/${twoStep.result.taskId}/deliverables?audience=user`,
+          headers: { authorization: `Bearer ${founderToken}` },
+        });
+        const secondResultId = (
+          delivAfterRetry.json() as { steps: Array<{ resultId: string }> }
+        ).steps[0]!.resultId;
+
+        await verifyStep(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: co.founderPrincipalId,
+          idempotencyKey: `pass-s1:${randomUUID()}`,
+          stepId: step1Id,
+          verdict: 'PASS',
+          expectedResultId: secondResultId,
+          evidenceRef: `founder-desk:pass:${secondResultId}`,
+          notes: 'FOUNDER_MANUAL_LOGIN_DONE_HANDLE_AT_INDIE_AI',
+        });
+
+        // Verify verificationNotes is surfaced on deliverables endpoint
+        const delivAfterPass = await app.inject({
+          method: 'GET',
+          url: `/api/tasks/${twoStep.result.taskId}/deliverables?audience=user`,
+          headers: { authorization: `Bearer ${founderToken}` },
+        });
+        expect(
+          (delivAfterPass.json() as { steps: Array<{ verificationNotes: string | null }> }).steps[0]!
+            .verificationNotes,
+        ).toBe('FOUNDER_MANUAL_LOGIN_DONE_HANDLE_AT_INDIE_AI');
+
+        // Run downstream step-2 -> worker MUST receive upstream deliverable + Founder handoff notes!
+        scriptedResponses.push({
+          chunks: [
+            JSON.stringify({
+              type: 'complete',
+              summary: '首周 3 篇小红书成稿',
+              outputText: '## 首周发布计划\n- 笔记 1：独立开发者的 AI 工作流',
+            }),
+          ],
+          usage: { prompt_tokens: 550, completion_tokens: 90 },
+        });
+        expect((await bgRuntime.tick()).executedSteps).toBe(1);
+        const step2Prompt = capturedPrompts[capturedPrompts.length - 1] ?? '';
+        expect(step2Prompt).toContain('UPSTREAM_COMPLETED_STEPS_AND_FOUNDER_NOTES');
+        expect(step2Prompt).toContain('REVISED_V2_INDIE_DEV_PROFILE');
+        expect(step2Prompt).toContain('FOUNDER_MANUAL_LOGIN_DONE_HANDLE_AT_INDIE_AI');
+
+        // 4. Disconnect MCP server cleanly
+        const discRes = await app.inject({
+          method: 'POST',
+          url: '/api/mcp/servers/browser-mock/disconnect',
+          headers: { authorization: `Bearer ${founderToken}` },
+        });
+        expect(discRes.statusCode).toBe(200);
+        expect(discRes.json()).toMatchObject({
+          serverId: 'browser-mock',
+          disconnected: true,
+          removedToolsCount: 1,
+        });
       } finally {
         await app.close();
       }

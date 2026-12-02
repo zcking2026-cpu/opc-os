@@ -14,6 +14,7 @@ import type {
 import {
   HttpModelGateway,
   type EmbeddingProviderPort,
+  type ExternalMcpManager,
   type LocalArtifactStore,
   type ManagedMcpGateway,
   type ModelGatewayPort,
@@ -82,6 +83,7 @@ import {
   serializeJsonSafe,
 } from './http-utils.js';
 import { registerMaturityRoutes } from './maturity-routes.js';
+import { registerMcpRoutes } from './mcp-routes.js';
 import { registerOperationsRoutes } from './operations-routes.js';
 import { registerOptimizationRoutes } from './optimization-routes.js';
 import { registerOrgRoutes } from './org-routes.js';
@@ -148,6 +150,7 @@ export interface RegisterOpcRoutesOptions {
   readonly modelGateway?: ModelGatewayPort;
   readonly fallbackModelGateway?: ModelGatewayPort;
   readonly mcpGateway?: ManagedMcpGateway;
+  readonly externalMcpManager?: ExternalMcpManager;
   readonly sandboxRunner?: SandboxRunnerPort;
   readonly codingRuntime?: SandboxedCodingRuntimeAdapter;
   readonly artifactStore?: LocalArtifactStore;
@@ -378,6 +381,7 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
     modelGateway,
     fallbackModelGateway,
     mcpGateway,
+    externalMcpManager,
     sandboxRunner,
     codingRuntime,
     artifactStore,
@@ -1350,6 +1354,16 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
     bus,
     ...(modelGateway !== undefined ? { modelGateway } : {}),
     ...(artifactStore !== undefined ? { artifactStore } : {}),
+    ...(mcpGateway !== undefined ? { mcpGateway } : {}),
+    ...(externalMcpManager !== undefined ? { externalMcpManager } : {}),
+  });
+
+  // External MCP server management & live tool inspection endpoints (AI Ops)
+  registerMcpRoutes(app, {
+    pool,
+    bus,
+    ...(mcpGateway !== undefined ? { mcpGateway } : {}),
+    ...(externalMcpManager !== undefined ? { externalMcpManager } : {}),
   });
 
   // Phase 2 M2 Organization, LCA Routing, Mailbox, Handoffs & Dynamic HR endpoints

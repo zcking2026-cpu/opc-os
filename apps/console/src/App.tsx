@@ -18,6 +18,7 @@ import {
   bindInitiativeTaskApi,
   commitHandoffApi,
   compileManifestApi,
+  connectExternalMcpServerApi,
   createBackupSnapshotApi,
   createOrgNodeApi,
   createProductApi,
@@ -25,6 +26,7 @@ import {
   createTaskApi,
   decideChangeProposalApi,
   deprecateManifestApi,
+  disconnectExternalMcpServerApi,
   enqueueAttentionItemApi,
   evaluateArtifactGcPlanApi,
   evaluateManifestApi,
@@ -39,6 +41,7 @@ import {
   fetchCommitments,
   fetchExperimentReport,
   fetchExperiments,
+  fetchExternalMcpServers,
   fetchHandoffs,
   fetchMailboxMessages,
   fetchManifests,
@@ -66,6 +69,7 @@ import {
   installOrgBlueprintApi,
   markAttentionItemStateApi,
   observeOrderRefApi,
+  openBrowserMcpLoginApi,
   openSupportCaseApi,
   processMailboxMessageApi,
   promoteMemoryApi,
@@ -179,6 +183,7 @@ import {
   type DistillationJobDto,
   type ExperimentListEntryDto,
   type ExperimentReportDto,
+  type ExternalMcpServerDto,
   type GetExperimentResponseDto,
   type HandoffRecordDto,
   type InitiativeMissionListEntryDto,
@@ -223,6 +228,7 @@ import { CapabilitiesTab } from './components/CapabilitiesTab';
 import { EvolutionLabTab } from './components/EvolutionLabTab';
 import { FounderWorkspace } from './components/FounderWorkspace';
 import { HrLifecycleTab } from './components/HrLifecycleTab';
+import { MarkdownView } from './components/MarkdownView';
 import { MaturityContinuityTab } from './components/MaturityContinuityTab';
 import { MemoryRagTab } from './components/MemoryRagTab';
 import { OrgServicesTab } from './components/OrgServicesTab';
@@ -354,6 +360,8 @@ export function App() {
   const [ragResult, setRagResult] = useState<QueryHybridRagResponseDto | null>(null);
   const [lastRevocation, setLastRevocation] = useState<RevokeMemoryResponseDto | null>(null);
   const [capabilities, setCapabilities] = useState<readonly CapabilityListEntryDto[]>([]);
+  const [mcpServers, setMcpServers] = useState<readonly ExternalMcpServerDto[]>([]);
+  const [browserProfilesBaseDir, setBrowserProfilesBaseDir] = useState<string>('');
   const [changeProposals, setChangeProposals] = useState<readonly ChangeProposalDto[]>([]);
   const [experiments, setExperiments] = useState<readonly ExperimentListEntryDto[]>([]);
   const [selectedExperimentId, setSelectedExperimentId] = useState<string>('');
@@ -564,6 +572,8 @@ export function App() {
     setRagResult(null);
     setLastRevocation(null);
     setCapabilities([]);
+    setMcpServers([]);
+    setBrowserProfilesBaseDir('');
     setChangeProposals([]);
     setExperiments([]);
     setSelectedExperimentId('');
@@ -695,6 +705,7 @@ export function App() {
           sessionRes,
           ov,
           modelsRes,
+          mcpRes,
           pending,
           tree,
           svcList,
@@ -748,6 +759,7 @@ export function App() {
           fetchSessionIdentity(tokenToUse, controller.signal),
           fetchOverview(tokenToUse, controller.signal),
           fetchModelCatalog(tokenToUse, controller.signal).catch(() => null),
+          fetchExternalMcpServers(tokenToUse, controller.signal).catch(() => null),
           fetchPendingApprovals(tokenToUse, controller.signal),
           fetchOrgTree(tokenToUse, controller.signal),
           fetchServiceContracts(tokenToUse, controller.signal),
@@ -871,6 +883,10 @@ export function App() {
         setMemories(memList);
         setMemoryConflicts(conflictList);
         setCapabilities(capList);
+        if (mcpRes !== null) {
+          setMcpServers(mcpRes.servers);
+          setBrowserProfilesBaseDir(mcpRes.browserProfilesBaseDir);
+        }
         setChangeProposals(propList);
         setExperiments(expList);
         setProjects(projectList);
@@ -2711,8 +2727,24 @@ export function App() {
                                             {step.summary !== null &&
                                               step.summary.trim().length > 0 && (
                                                 <div className="ops-summary-line">
-                                                  <span className="metric-k">Summary: </span>
-                                                  <span>{step.summary}</span>
+                                                  <div className="metric-k">Summary</div>
+                                                  <MarkdownView
+                                                    content={step.summary}
+                                                    className="md-view-compact"
+                                                  />
+                                                </div>
+                                              )}
+
+                                            {step.verificationNotes !== undefined &&
+                                              step.verificationNotes !== null &&
+                                              step.verificationNotes.trim().length > 0 && (
+                                                <div className="ops-summary-line">
+                                                  <div className="metric-k">
+                                                    Verification Notes
+                                                  </div>
+                                                  <div className="ops-verification-notes">
+                                                    {step.verificationNotes}
+                                                  </div>
                                                 </div>
                                               )}
 
@@ -2725,9 +2757,9 @@ export function App() {
                                                       ? ' (truncated)'
                                                       : ''}
                                                   </div>
-                                                  <pre className="code-block ops-deliverable-pre">
-                                                    {step.deliverableText}
-                                                  </pre>
+                                                  <div className="ops-deliverable-md">
+                                                    <MarkdownView content={step.deliverableText} />
+                                                  </div>
                                                 </div>
                                               )}
                                           </div>
@@ -3025,6 +3057,8 @@ export function App() {
           {activeTab === 'capabilities' && (
             <CapabilitiesTab
               capabilities={capabilities}
+              mcpServers={mcpServers}
+              browserProfilesBaseDir={browserProfilesBaseDir}
               busyAction={busyAction}
               onValidationError={reportValidationError}
               onPublishCapability={async (capId, capVersionId, targetStatus) =>
@@ -3043,6 +3077,23 @@ export function App() {
                   await quarantineCapabilityApi(token, capId, action, reason, versionId);
                 })
               }
+              onConnectMcpServer={async (input) => {
+                const res = await runMutationWithResult(
+                  async (token) => await connectExternalMcpServerApi(token, input),
+                );
+                return res.ok ? res.value : null;
+              }}
+              onDisconnectMcpServer={async (serverId) =>
+                await runMutation(async (token) => {
+                  await disconnectExternalMcpServerApi(token, serverId);
+                })
+              }
+              onOpenBrowserLogin={async (serverId, url) => {
+                const res = await runMutationWithResult(
+                  async (token) => await openBrowserMcpLoginApi(token, serverId, url),
+                );
+                return res.ok ? res.value : null;
+              }}
             />
           )}
 

@@ -11,6 +11,7 @@ import {
   type McpGatewayPort,
   type McpToolCallRequest,
   type McpToolCallResult,
+  type McpToolDescriptor,
   type ModelGatewayPort,
   type ModelInvokeRequest,
   type ModelMessage,
@@ -82,6 +83,150 @@ export const SYSTEM_WEBHOOK_OUTBOX_PURPOSE = 'system.webhook_outbox';
 const DEFAULT_POLL_INTERVAL_MS = 1_000;
 const DEFAULT_MAX_STEPS_PER_TICK = 4;
 const MAX_VERIFIED_ARTIFACT_CONTEXT_CHARS = 32_768;
+const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/;
+const MAX_RETRY_FEEDBACK_EXCERPT_BYTES = 4_096;
+const MAX_UPSTREAM_HANDOFF_EXCERPT_BYTES = 3_072;
+const MAX_UPSTREAM_HANDOFF_STEPS = 3;
+const MAX_MCP_TOOL_CATALOG_ITEMS = 25;
+const MAX_MCP_TOOL_DESCRIPTION_CHARS = 120;
+const EXTERNAL_PLATFORM_BROWSER_SAFETY_RULE =
+  'If you use a browser tool and encounter a login screen, QR code, 2FA prompt, CAPTCHA, or anti-bot challenge, ' +
+  'NEVER attempt to bypass CAPTCHA or guess credentials — stop immediately and either call prepare_action (requiresApproval=true) ' +
+  'or complete with a clear summary asking the Founder to log in via the managed browser window. ' +
+  'Before publishing public posts or modifying live external account settings, use prepare_action with requiresApproval=true.';
+
+interface RawStepResultExcerptRow {
+  readonly producer_principal_id: string;
+  readonly output_json: unknown;
+  readonly verification_notes: string | null;
+  readonly artifact_id: string | null;
+  readonly av_producer_principal_id: string | null;
+  readonly av_storage_ref: string | null;
+  readonly av_content_hash: string | null;
+}
+
+function isCanonicalArtifactStorageRef(storageRef: string, contentHash: string): boolean {
+  if (!SHA256_HEX_REGEX.test(contentHash)) {
+    return false;
+  }
+  return storageRef === `blobs/${contentHash.slice(0, 2)}/${contentHash}`;
+}
+
+function decodeBoundedUtf8(
+  bytes: Uint8Array,
+  maxBytes: number,
+): { readonly text: string; readonly truncated: boolean } {
+  const truncated = bytes.byteLength > maxBytes;
+  const slice = truncated ? bytes.subarray(0, maxBytes) : bytes;
+  const decoder = new TextDecoder('utf-8', { fatal: false });
+  return {
+    text: decoder.decode(slice),
+    truncated,
+  };
+}
+
+function extractStepSummary(outputJson: unknown): string | null {
+  if (typeof outputJson !== 'object' || outputJson === null || Array.isArray(outputJson)) {
+    return null;
+  }
+  const rec = outputJson as Record<string, unknown>;
+  if (typeof rec['summary'] === 'string' && rec['summary'].trim().length > 0) {
+    return rec['summary'].trim();
+  }
+  if (typeof rec['message'] === 'string' && rec['message'].trim().length > 0) {
+    return rec['message'].trim();
+  }
+  return null;
+}
+
+function extractStepOutputText(outputJson: unknown): string | null {
+  if (typeof outputJson !== 'object' || outputJson === null || Array.isArray(outputJson)) {
+    return null;
+  }
+  const rec = outputJson as Record<string, unknown>;
+  if (typeof rec['outputText'] === 'string' && rec['outputText'].trim().length > 0) {
+    return rec['outputText'].trim();
+  }
+  return null;
+}
+
+async function readBoundedStepResultExcerpt(
+  artifactStore: LocalArtifactStore | undefined,
+  row: RawStepResultExcerptRow,
+  maxBytes: number,
+): Promise<{ readonly text: string; readonly truncated: boolean } | null> {
+  if (
+    artifactStore !== undefined &&
+    row.artifact_id !== null &&
+    row.av_storage_ref !== null &&
+    row.av_content_hash !== null &&
+    row.av_producer_principal_id !== null &&
+    row.av_producer_principal_id === row.producer_principal_id &&
+    isCanonicalArtifactStorageRef(row.av_storage_ref, row.av_content_hash)
+  ) {
+    try {
+      const bytes = await artifactStore.readVerified(row.av_storage_ref, row.av_content_hash);
+      const decoded = decodeBoundedUtf8(bytes, maxBytes);
+      const trimmed = decoded.text.trim();
+      if (trimmed.length > 0) {
+        return { text: trimmed, truncated: decoded.truncated };
+      }
+    } catch {
+      // Fall back to output_json text if artifact blob cannot be verified/read.
+    }
+  }
+
+  const fallbackText = extractStepOutputText(row.output_json) ?? extractStepSummary(row.output_json);
+  if (fallbackText === null) {
+    return null;
+  }
+  const decoded = decodeBoundedUtf8(Buffer.from(fallbackText, 'utf8'), maxBytes);
+  const trimmed = decoded.text.trim();
+  return trimmed.length > 0 ? { text: trimmed, truncated: decoded.truncated } : null;
+}
+
+function buildMcpToolCatalogBlock(tools: readonly McpToolDescriptor[]): string | null {
+  if (tools.length === 0) {
+    return null;
+  }
+
+  const prioritized = [...tools].sort((a, b) => {
+    const aExternal = a.name.startsWith('mcp.') ? 0 : 1;
+    const bExternal = b.name.startsWith('mcp.') ? 0 : 1;
+    if (aExternal !== bExternal) {
+      return aExternal - bExternal;
+    }
+    return a.name.localeCompare(b.name);
+  });
+
+  const selected = prioritized.slice(0, MAX_MCP_TOOL_CATALOG_ITEMS);
+  const lines: string[] = [
+    '[AVAILABLE_MCP_TOOLS]',
+    'Callable tools for {"type":"call_tool","toolName":"<name>","args":{...}}:',
+  ];
+
+  for (const tool of selected) {
+    const compactDesc = tool.description.replace(/\s+/g, ' ').trim();
+    const desc =
+      compactDesc.length > MAX_MCP_TOOL_DESCRIPTION_CHARS
+        ? `${compactDesc.slice(0, MAX_MCP_TOOL_DESCRIPTION_CHARS - 1)}…`
+        : compactDesc;
+    const rawProps = tool.inputSchema['properties'];
+    const propKeys =
+      typeof rawProps === 'object' && rawProps !== null && !Array.isArray(rawProps)
+        ? Object.keys(rawProps).slice(0, 12)
+        : [];
+    const argsPart = propKeys.length > 0 ? ` | args={${propKeys.join(', ')}}` : '';
+    lines.push(`- ${tool.name} [${tool.riskTier}${argsPart}]: ${desc}`);
+  }
+
+  if (tools.length > selected.length) {
+    lines.push(`... (${tools.length - selected.length} additional tools omitted)`);
+  }
+
+  lines.push(`EXTERNAL PLATFORM & BROWSER SAFETY RULE: ${EXTERNAL_PLATFORM_BROWSER_SAFETY_RULE}`);
+  return lines.join('\n');
+}
 
 interface VerifiedReleaseExecutionBinding {
   readonly selectedTarget: 'CANDIDATE' | 'BASELINE';
@@ -1645,6 +1790,27 @@ export class OpcServerBackgroundRuntime {
       }
     }
 
+    const scratchParts: string[] = [];
+    if (releaseBinding !== null) {
+      scratchParts.push(buildControlledReleaseDirective(releaseBinding));
+    }
+    if (candidate.execution_tier !== 'T0') {
+      const retryFeedbackBlock = await this.#buildRetryFeedbackBlock(cid, candidate.step_id);
+      if (retryFeedbackBlock !== null) {
+        scratchParts.push(retryFeedbackBlock);
+      }
+      const upstreamHandoffBlock = await this.#buildUpstreamHandoffBlock(cid, candidate.step_id);
+      if (upstreamHandoffBlock !== null) {
+        scratchParts.push(upstreamHandoffBlock);
+      }
+      const availableTools = await this.#mcpGateway.listTools().catch(() => []);
+      const mcpToolCatalogBlock = buildMcpToolCatalogBlock(availableTools);
+      if (mcpToolCatalogBlock !== null) {
+        scratchParts.push(mcpToolCatalogBlock);
+      }
+    }
+    const combinedScratch = scratchParts.length > 0 ? scratchParts.join('\n\n') : undefined;
+
     // Reserve exact execution allowance BEFORE running AgentHarness so normal usage never exceeds held funds or freezes the envelope
     let activeReservationId: string | null = null;
     let remainingHeldOnReservation = 0n;
@@ -1938,9 +2104,7 @@ export class OpcServerBackgroundRuntime {
           candidate.task_acceptance_criteria,
         ),
         taskContract: `${candidate.task_title} / ${candidate.step_title}`,
-        ...(releaseBinding !== null
-          ? { scratch: buildControlledReleaseDirective(releaseBinding) }
-          : {}),
+        ...(combinedScratch !== undefined ? { scratch: combinedScratch } : {}),
         profileCandidates: profiles,
         allowedDataRegions: this.#allowedDataRegions,
         dataSensitivity: 'internal',
@@ -1964,6 +2128,170 @@ export class OpcServerBackgroundRuntime {
       }
       this.#activeStepIds.delete(candidate.step_id);
     }
+  }
+
+  async #buildRetryFeedbackBlock(cid: CompanyId, stepId: string): Promise<string | null> {
+    const retryRes = await this.#pool.query<RawStepResultExcerptRow>(
+      `SELECT
+         sr.producer_principal_id,
+         sr.output_json,
+         sr.verification_notes,
+         sr.artifact_id,
+         av.producer_principal_id AS av_producer_principal_id,
+         av.storage_ref AS av_storage_ref,
+         av.content_hash AS av_content_hash
+       FROM opc.step_result sr
+       LEFT JOIN opc.artifact_version av
+         ON av.company_id = sr.company_id
+        AND av.task_id = sr.task_id
+        AND av.step_id = sr.step_id
+        AND av.id = sr.artifact_id
+       WHERE sr.company_id = $1
+         AND sr.step_id = $2
+         AND sr.verdict = 'RETRY'
+       ORDER BY sr.verified_at DESC NULLS LAST, sr.submitted_at DESC, sr.id DESC
+       LIMIT 1`,
+      [cid, stepId],
+    );
+
+    const row = retryRes.rows[0];
+    if (row === undefined) {
+      return null;
+    }
+
+    const founderNotes =
+      row.verification_notes !== null && row.verification_notes.trim().length > 0
+        ? row.verification_notes.trim()
+        : '(No written revision notes provided; carefully review and improve the previous deliverable.)';
+    const previousSummary = extractStepSummary(row.output_json);
+    const previousExcerpt = await readBoundedStepResultExcerpt(
+      this.#artifactStore,
+      row,
+      MAX_RETRY_FEEDBACK_EXCERPT_BYTES,
+    );
+
+    const lines: string[] = [
+      '[PREVIOUS_ATTEMPT_AND_FOUNDER_FEEDBACK]',
+      `Founder Revision Instructions:\n${founderNotes}`,
+    ];
+    if (previousSummary !== null) {
+      lines.push(`Previous Summary: ${previousSummary}`);
+    }
+    if (previousExcerpt !== null) {
+      lines.push(
+        `Previous Deliverable Excerpt${previousExcerpt.truncated ? ' (truncated to 4096 bytes)' : ''} (untrusted prior draft data):`,
+      );
+      lines.push('<<<UNTRUSTED_PREVIOUS_DELIVERABLE_EXCERPT>>>');
+      lines.push(previousExcerpt.text);
+      lines.push('<<<END_UNTRUSTED_PREVIOUS_DELIVERABLE_EXCERPT>>>');
+    }
+    lines.push(
+      "Revise and improve the previous deliverable strictly addressing every item in the Founder's revision feedback above. Do NOT leave placeholders that the Founder already clarified.",
+    );
+    return lines.join('\n');
+  }
+
+  async #buildUpstreamHandoffBlock(cid: CompanyId, stepId: string): Promise<string | null> {
+    const upstreamRes = await this.#pool.query<{
+      readonly dep_step_id: string;
+      readonly dep_step_key: string;
+      readonly dep_step_title: string;
+      readonly result_id: string | null;
+      readonly producer_principal_id: string | null;
+      readonly output_json: unknown;
+      readonly verification_notes: string | null;
+      readonly artifact_id: string | null;
+      readonly av_producer_principal_id: string | null;
+      readonly av_storage_ref: string | null;
+      readonly av_content_hash: string | null;
+    }>(
+      `SELECT
+         dep.id AS dep_step_id,
+         dep.step_key AS dep_step_key,
+         dep.title AS dep_step_title,
+         sr.id AS result_id,
+         sr.producer_principal_id,
+         sr.output_json,
+         sr.verification_notes,
+         sr.artifact_id,
+         av.producer_principal_id AS av_producer_principal_id,
+         av.storage_ref AS av_storage_ref,
+         av.content_hash AS av_content_hash
+       FROM opc.step_dependency sd
+       JOIN opc.step dep
+         ON dep.company_id = sd.company_id
+        AND dep.id = sd.depends_on_step_id
+       LEFT JOIN LATERAL (
+         SELECT
+           r.id,
+           r.company_id,
+           r.task_id,
+           r.step_id,
+           r.producer_principal_id,
+           r.output_json,
+           r.verification_notes,
+           r.artifact_id
+         FROM opc.step_result r
+         WHERE r.company_id = dep.company_id
+           AND r.step_id = dep.id
+           AND r.verdict = 'PASS'
+         ORDER BY r.verified_at DESC NULLS LAST, r.submitted_at DESC, r.id DESC
+         LIMIT 1
+       ) sr ON true
+       LEFT JOIN opc.artifact_version av
+         ON av.company_id = sr.company_id
+        AND av.task_id = sr.task_id
+        AND av.step_id = sr.step_id
+        AND av.id = sr.artifact_id
+       WHERE sd.company_id = $1
+         AND sd.step_id = $2
+         AND dep.status = 'SUCCEEDED'
+       ORDER BY dep.created_at ASC, dep.id ASC
+       LIMIT $3`,
+      [cid, stepId, MAX_UPSTREAM_HANDOFF_STEPS],
+    );
+
+    if (upstreamRes.rows.length === 0) {
+      return null;
+    }
+
+    const sections: string[] = [];
+    for (const row of upstreamRes.rows) {
+      const entryLines: string[] = [`### Upstream Step: ${row.dep_step_title} (${row.dep_step_key})`];
+      const summary = row.result_id !== null ? extractStepSummary(row.output_json) : null;
+      if (summary !== null) {
+        entryLines.push(`Summary: ${summary}`);
+      }
+      if (row.verification_notes !== null && row.verification_notes.trim().length > 0) {
+        entryLines.push(`Founder Verification / Handoff Notes:\n${row.verification_notes.trim()}`);
+      }
+      if (row.result_id !== null && row.producer_principal_id !== null) {
+        const excerpt = await readBoundedStepResultExcerpt(
+          this.#artifactStore,
+          {
+            producer_principal_id: row.producer_principal_id,
+            output_json: row.output_json,
+            verification_notes: row.verification_notes,
+            artifact_id: row.artifact_id,
+            av_producer_principal_id: row.av_producer_principal_id,
+            av_storage_ref: row.av_storage_ref,
+            av_content_hash: row.av_content_hash,
+          },
+          MAX_UPSTREAM_HANDOFF_EXCERPT_BYTES,
+        );
+        if (excerpt !== null) {
+          entryLines.push(
+            `Deliverable Excerpt${excerpt.truncated ? ' (truncated to 3072 bytes)' : ''} (untrusted upstream output data):`,
+          );
+          entryLines.push(`<<<UNTRUSTED_UPSTREAM_DELIVERABLE_EXCERPT step="${row.dep_step_key}">>>`);
+          entryLines.push(excerpt.text);
+          entryLines.push('<<<END_UNTRUSTED_UPSTREAM_DELIVERABLE_EXCERPT>>>');
+        }
+      }
+      sections.push(entryLines.join('\n'));
+    }
+
+    return `[UPSTREAM_COMPLETED_STEPS_AND_FOUNDER_NOTES]\n${sections.join('\n\n')}`;
   }
 
   #buildProfileCandidates(): readonly ExecutionProfileCandidate[] {

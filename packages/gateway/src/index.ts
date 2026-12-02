@@ -17,6 +17,7 @@ export * from './embedding/deterministic-embedding-provider.js';
 export * from './model/http-model-gateway.js';
 export * from './model/model-catalog.js';
 export * from './mcp/managed-mcp-gateway.js';
+export * from './mcp/external-mcp-manager.js';
 export * from './notifications/webhook-notifier.js';
 export * from './sandbox/docker-sandbox.js';
 export * from './probes/types.js';
