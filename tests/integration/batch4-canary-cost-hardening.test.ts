@@ -4000,4 +4000,238 @@ describe('Batch 4 M7 Hardening (B4 F-003, B4 F-006, B4 F-007, B4 F-008, B4 F-010
       await rm(tempStoreDir, { recursive: true, force: true });
     }
   }, 60_000);
+
+  it('B4 F-012: HALTED_MIGRATION after a prior promotion resolves baseline targetHash and artifactRef/artifactSha256 atomically as one binding without cross-release mismatch', async () => {
+    const tempStoreDir = await mkdtemp(join(tmpdir(), 'opc-b4-f012-art-'));
+
+    try {
+      await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+        const bus = new CommandBus(pool);
+        const artifactStore = new LocalArtifactStore(tempStoreDir);
+        const scopeRef = 'packages/runtime/src/context/f012-atomic-binding.ts';
+
+        const company = await bootstrapCompany(pool, {
+          companyName: 'B4 F-012 Atomic Binding Corp',
+          capMicroUsd: microUsd(50_000_000n),
+          quotaPolicy: DEFAULT_QUOTA,
+          idempotencyKey: 'b4-f012-boot',
+        });
+
+        const proposer = await createPrincipal(bus, {
+          companyId: company.companyId,
+          actorPrincipalId: company.founderPrincipalId,
+          idempotencyKey: 'b4-f012-prop',
+          kind: 'agent',
+          name: 'F012 Proposer',
+          permissions: ['org.request.route', 'view.query'],
+        });
+        const implementer = await createPrincipal(bus, {
+          companyId: company.companyId,
+          actorPrincipalId: company.founderPrincipalId,
+          idempotencyKey: 'b4-f012-impl',
+          kind: 'agent',
+          name: 'F012 Implementer',
+          permissions: ['org.request.route', 'view.query'],
+        });
+        const verifier = await createPrincipal(bus, {
+          companyId: company.companyId,
+          actorPrincipalId: company.founderPrincipalId,
+          idempotencyKey: 'b4-f012-ver',
+          kind: 'service',
+          name: 'F012 Verifier',
+          permissions: ['step.verify', 'view.query'],
+        });
+        const approver = await createPrincipal(bus, {
+          companyId: company.companyId,
+          actorPrincipalId: company.founderPrincipalId,
+          idempotencyKey: 'b4-f012-app',
+          kind: 'human',
+          name: 'F012 Approver',
+          permissions: ['capability.publish', 'org.request.route', 'view.query'],
+        });
+
+        const h0Source = DEFAULT_BUILTIN_TS_BASELINE_SOURCE;
+        const h0Hash = sha256Hex(h0Source);
+        const h0Art = await artifactStore.writeContent({
+          companyId: company.companyId,
+          logicalId: 'baselines/f012/rel-h0.ts',
+          bytes: h0Source,
+        });
+
+        await registerSystemScopeBaseline(bus, {
+          companyId: company.companyId,
+          actorPrincipalId: approver.result.principalId,
+          idempotencyKey: 'b4-f012-base-h0',
+          scopeRef,
+          baselineHash: h0Hash,
+          activeReleaseRef: 'rel-h0',
+          artifactRef: h0Art.storageRef,
+          artifactSha256: h0Art.contentHash,
+        });
+
+        // Promote P1 -> active baseline becomes (H1, art_H1, sha_H1) while previous_baseline_hash is H0.
+        const p1 = await seedFindingAndProposalBuildVerify(pool, bus, {
+          companyId: company.companyId,
+          founderPrincipalId: company.founderPrincipalId,
+          proposerPrincipalId: proposer.result.principalId,
+          implementerPrincipalId: implementer.result.principalId,
+          verifierPrincipalId: verifier.result.principalId,
+          artifactStore,
+          scopeRef,
+          baselineHash: h0Hash,
+          baselineSource: h0Source,
+          registerBaseline: false,
+          variantTag: 'f012-p1',
+          keyPrefix: 'b4-f012-p1',
+        });
+
+        const p1Canary = await issueSystemReleaseDecision(
+          bus,
+          {
+            companyId: company.companyId,
+            actorPrincipalId: approver.result.principalId,
+            idempotencyKey: 'b4-f012-p1-canary',
+            proposalId: p1.proposalId,
+            attestationId: p1.attestationId,
+            decision: 'CANARY',
+            expiresAtIso: '2099-01-01T00:00:00.000Z',
+            rolloutPolicy: { initialTrafficBps: 500 },
+            baselineMeasurementId: p1.baselineMeasurementId,
+            candidateMeasurementId: p1.candidateMeasurementId,
+            minRequiredSamples: 10,
+            qualityNonInferior: true,
+            securityGatesPassed: true,
+          },
+          { artifactStore },
+        );
+        await recordCanaryTelemetryAndGuard(bus, {
+          companyId: company.companyId,
+          actorPrincipalId: approver.result.principalId,
+          idempotencyKey: 'b4-f012-p1-healthy-tel',
+          rolloutId: p1Canary.result.rollout!.rolloutId,
+          requestedTrafficBps: 1000,
+          sampleSize: 20,
+          observedPasses: 20,
+          unknownCount: 0,
+          errorBudgetRemainingBps: 950,
+          sloBreached: false,
+          securityAlert: false,
+          qualityRegression: false,
+          incompatibleDataMigration: false,
+          incrementalCostMicroUsd: microUsd(1_000n),
+        });
+        const p1Prom = await issueSystemReleaseDecision(
+          bus,
+          {
+            companyId: company.companyId,
+            actorPrincipalId: approver.result.principalId,
+            idempotencyKey: 'b4-f012-p1-promote',
+            proposalId: p1.proposalId,
+            attestationId: p1.attestationId,
+            decision: 'PROMOTE',
+            expiresAtIso: '2099-01-01T00:00:00.000Z',
+            rolloutPolicy: { initialTrafficBps: 500 },
+            baselineMeasurementId: p1.baselineMeasurementId,
+            candidateMeasurementId: p1.candidateMeasurementId,
+            minRequiredSamples: 10,
+            qualityNonInferior: true,
+            securityGatesPassed: true,
+          },
+          { artifactStore },
+        );
+        expect(p1Prom.result.rollout!.status).toBe('PROMOTED');
+
+        const h1Hash = p1.candidateHash;
+        const h1BaselineRow = await pool.query<{
+          readonly current_baseline_hash: string;
+          readonly previous_baseline_hash: string | null;
+          readonly active_artifact_ref: string | null;
+          readonly active_artifact_sha256: string | null;
+        }>(
+          `SELECT current_baseline_hash, previous_baseline_hash, active_artifact_ref, active_artifact_sha256
+           FROM opc.system_scope_baseline
+           WHERE company_id = $1 AND scope_ref = $2`,
+          [company.companyId, scopeRef],
+        );
+        expect(h1BaselineRow.rows[0]?.current_baseline_hash).toBe(h1Hash);
+        expect(h1BaselineRow.rows[0]?.previous_baseline_hash).toBe(h0Hash);
+        const h1ArtRef = h1BaselineRow.rows[0]!.active_artifact_ref!;
+        const h1ArtSha = h1BaselineRow.rows[0]!.active_artifact_sha256!;
+        expect(h1ArtRef).not.toBe(h0Art.storageRef);
+
+        // Start P2 on top of H1 with incompatible migration -> HALTED_MIGRATION.
+        const p2 = await seedFindingAndProposalBuildVerify(pool, bus, {
+          companyId: company.companyId,
+          founderPrincipalId: company.founderPrincipalId,
+          proposerPrincipalId: proposer.result.principalId,
+          implementerPrincipalId: implementer.result.principalId,
+          verifierPrincipalId: verifier.result.principalId,
+          artifactStore,
+          scopeRef,
+          baselineHash: h1Hash,
+          baselineSource: h0Source,
+          registerBaseline: false,
+          dataMigrationCompatible: false,
+          variantTag: 'f012-p2',
+          keyPrefix: 'b4-f012-p2',
+        });
+
+        const p2Canary = await issueSystemReleaseDecision(
+          bus,
+          {
+            companyId: company.companyId,
+            actorPrincipalId: approver.result.principalId,
+            idempotencyKey: 'b4-f012-p2-canary',
+            proposalId: p2.proposalId,
+            attestationId: p2.attestationId,
+            decision: 'CANARY',
+            expiresAtIso: '2099-01-01T00:00:00.000Z',
+            rolloutPolicy: { initialTrafficBps: 500 },
+            baselineMeasurementId: p2.baselineMeasurementId,
+            candidateMeasurementId: p2.candidateMeasurementId,
+            minRequiredSamples: 10,
+            qualityNonInferior: true,
+            securityGatesPassed: true,
+          },
+          { artifactStore },
+        );
+
+        // Trigger HALTED_MIGRATION on P2 (incompatible data migration).
+        const haltRes = await recordCanaryTelemetryAndGuard(bus, {
+          companyId: company.companyId,
+          actorPrincipalId: approver.result.principalId,
+          idempotencyKey: 'b4-f012-p2-breach',
+          rolloutId: p2Canary.result.rollout!.rolloutId,
+          requestedTrafficBps: 500,
+          sampleSize: 20,
+          observedPasses: 20,
+          unknownCount: 0,
+          errorBudgetRemainingBps: 900,
+          sloBreached: false,
+          securityAlert: false,
+          qualityRegression: false,
+          incompatibleDataMigration: true,
+          incrementalCostMicroUsd: microUsd(1_000n),
+        });
+        expect(haltRes.result.rollout.status).toBe('HALTED_MIGRATION');
+
+        // Resolve runtime route: MUST pair H1 hash with H1 artifact atomically (NEVER H0 hash + H1 artifact!).
+        const route = await resolveCanaryRuntimeTarget(
+          pool,
+          company.companyId,
+          scopeRef,
+          'f012-routing-key-1',
+        );
+        expect(route.selectedTarget).toBe('BASELINE');
+        expect(route.migrationHalted).toBe(true);
+        expect(route.scopeHalted).toBe(false);
+        expect(route.trafficBps).toBe(0);
+        expect(route.targetHash).toBe(h1Hash);
+        expect(route.artifactRef).toBe(h1ArtRef);
+        expect(route.artifactSha256).toBe(h1ArtSha);
+      });
+    } finally {
+      await rm(tempStoreDir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

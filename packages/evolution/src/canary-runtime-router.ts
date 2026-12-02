@@ -51,10 +51,14 @@ interface RawCanaryRouteSnapshotRow {
   readonly candidate_artifact_sha256: string | null;
   readonly current_baseline_hash: string | null;
   readonly previous_baseline_hash: string | null;
+  readonly active_proposal_id: string | null;
   readonly active_artifact_ref: string | null;
   readonly active_artifact_sha256: string | null;
   readonly scope_halted: boolean | null;
   readonly active_proposal_quarantined: boolean | null;
+  readonly eligible_history_hash: string | null;
+  readonly eligible_history_artifact_ref: string | null;
+  readonly eligible_history_artifact_sha256: string | null;
 }
 
 function sha256Hex(value: string): string {
@@ -135,6 +139,7 @@ export async function resolveCanaryRuntimeTarget(
        SELECT
          sb.current_baseline_hash,
          sb.previous_baseline_hash,
+         sb.active_proposal_id,
          sb.active_artifact_ref,
          sb.active_artifact_sha256,
          sb.scope_halted,
@@ -170,19 +175,54 @@ export async function resolveCanaryRuntimeTarget(
        lr.candidate_artifact_sha256,
        sb.current_baseline_hash,
        sb.previous_baseline_hash,
+       sb.active_proposal_id,
        sb.active_artifact_ref,
        sb.active_artifact_sha256,
        sb.scope_halted,
-       sb.active_proposal_quarantined
+       sb.active_proposal_quarantined,
+       eh.baseline_hash AS eligible_history_hash,
+       eh.artifact_ref AS eligible_history_artifact_ref,
+       eh.artifact_sha256 AS eligible_history_artifact_sha256
      FROM scope_baseline sb
      FULL OUTER JOIN latest_rollout lr ON true
+     LEFT JOIN LATERAL (
+       SELECT h.baseline_hash, h.artifact_ref, h.artifact_sha256
+       FROM opc.system_scope_baseline_history h
+       LEFT JOIN opc.system_change_proposal hp
+         ON hp.company_id = h.company_id
+        AND hp.id = h.proposal_id
+       WHERE h.company_id = $1
+         AND h.scope_ref = $2
+         AND (lr.proposal_id IS NULL OR h.proposal_id IS DISTINCT FROM lr.proposal_id)
+         AND (lr.proposal_candidate_hash IS NULL OR h.baseline_hash <> lr.proposal_candidate_hash)
+         AND (hp.status IS NULL OR hp.status <> 'QUARANTINED')
+         AND NOT EXISTS (
+           SELECT 1
+           FROM opc.canary_rollout_state crs_h
+           WHERE crs_h.company_id = h.company_id
+             AND crs_h.proposal_id = h.proposal_id
+             AND crs_h.status = 'QUARANTINED'
+         )
+         AND NOT EXISTS (
+           SELECT 1
+           FROM opc.system_change_proposal qp
+           LEFT JOIN opc.canary_rollout_state qcrs
+             ON qcrs.company_id = qp.company_id
+            AND qcrs.proposal_id = qp.id
+           WHERE qp.company_id = h.company_id
+             AND qp.scope_ref = h.scope_ref
+             AND qp.candidate_hash = h.baseline_hash
+             AND (qp.status = 'QUARANTINED' OR qcrs.status = 'QUARANTINED')
+         )
+       ORDER BY h.sequence_no DESC
+       LIMIT 1
+     ) eh ON true
      LIMIT 1`,
     [validCompanyId, normalizedScopeRef],
   );
 
   const row = res.rows[0];
   const currentBaselineHash = row?.current_baseline_hash ?? null;
-  const previousBaselineHash = row?.previous_baseline_hash ?? null;
   const activeArtifactRef = row?.active_artifact_ref ?? null;
   const activeArtifactSha256 = row?.active_artifact_sha256 ?? null;
   const scopeHalted =
@@ -302,7 +342,48 @@ export async function resolveCanaryRuntimeTarget(
     };
   }
 
+  const activeBaselineMatchesHaltedRollout =
+    row.active_proposal_id !== null &&
+    row.active_proposal_id.toLowerCase() === row.proposal_id!.toLowerCase();
+
+  const resolveAuthoritativeFallbackBinding = (): {
+    readonly targetHash: string | null;
+    readonly artifactRef: string | null;
+    readonly artifactSha256: string | null;
+    readonly unavailable: boolean;
+  } => {
+    // Prefer the locked live baseline binding ONLY when it is NOT the rolled-back/halted proposal itself.
+    if (
+      currentBaselineHash !== null &&
+      !activeBaselineMatchesHaltedRollout &&
+      row.active_proposal_quarantined !== true
+    ) {
+      return {
+        targetHash: currentBaselineHash,
+        artifactRef: activeArtifactRef,
+        artifactSha256: activeArtifactSha256,
+        unavailable: false,
+      };
+    }
+    // Otherwise resolve the newest eligible predecessor hash + artifact atomically as ONE binding from history.
+    if (row.eligible_history_hash !== null) {
+      return {
+        targetHash: row.eligible_history_hash,
+        artifactRef: row.eligible_history_artifact_ref ?? null,
+        artifactSha256: row.eligible_history_artifact_sha256 ?? null,
+        unavailable: false,
+      };
+    }
+    return {
+      targetHash: null,
+      artifactRef: null,
+      artifactSha256: null,
+      unavailable: true,
+    };
+  };
+
   if (rolloutStatus === 'HALTED_MIGRATION') {
+    const binding = resolveAuthoritativeFallbackBinding();
     return {
       companyId: validCompanyId,
       scopeRef: normalizedScopeRef,
@@ -311,18 +392,19 @@ export async function resolveCanaryRuntimeTarget(
       rolloutId: rolloutIdVal,
       rolloutStatus,
       proposalId: proposalIdVal,
-      targetHash: previousBaselineHash ?? row.proposal_baseline_hash ?? currentBaselineHash,
-      artifactRef: activeArtifactRef,
-      artifactSha256: activeArtifactSha256,
+      targetHash: binding.targetHash,
+      artifactRef: binding.artifactRef,
+      artifactSha256: binding.artifactSha256,
       workerEpoch: null,
       trafficBps: 0,
       bucketBps,
       migrationHalted: true,
-      scopeHalted: false,
+      scopeHalted: binding.unavailable,
     };
   }
 
   // AUTO_ROLLED_BACK | QUARANTINED
+  const rollbackBinding = resolveAuthoritativeFallbackBinding();
   return {
     companyId: validCompanyId,
     scopeRef: normalizedScopeRef,
@@ -331,14 +413,14 @@ export async function resolveCanaryRuntimeTarget(
     rolloutId: rolloutIdVal,
     rolloutStatus,
     proposalId: proposalIdVal,
-    targetHash: currentBaselineHash ?? row.proposal_baseline_hash ?? previousBaselineHash ?? null,
-    artifactRef: activeArtifactRef,
-    artifactSha256: activeArtifactSha256,
+    targetHash: rollbackBinding.targetHash,
+    artifactRef: rollbackBinding.artifactRef,
+    artifactSha256: rollbackBinding.artifactSha256,
     workerEpoch: null,
     trafficBps: 0,
     bucketBps,
-    migrationHalted: false,
-    scopeHalted: false,
+    migrationHalted: rollbackBinding.unavailable,
+    scopeHalted: rollbackBinding.unavailable,
   };
 }
 

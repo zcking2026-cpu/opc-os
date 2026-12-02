@@ -1125,6 +1125,12 @@ interface ContinuityPreflightSnapshot {
   readonly targetUnknownAttempts: readonly PreflightUnknownAttemptSnapshot[];
 }
 
+interface PersistedContinuityProbeOutcome {
+  readonly providerProbe: ProviderProbeOutcome | null;
+  readonly mcpProbe: McpProbeOutcome | null;
+  readonly planVersion: number;
+}
+
 type ContinuityPreflightResult =
   | {
       readonly kind: 'REPLAY';
@@ -1135,6 +1141,7 @@ type ContinuityPreflightResult =
       readonly effectiveCommand: 'PublishCapability' | 'ReconcileFact';
       readonly requestHash: string;
       readonly snapshot: ContinuityPreflightSnapshot;
+      readonly cachedProbeOutcome: PersistedContinuityProbeOutcome | null;
     };
 
 function resolveBusPool(bus: CommandBus): Pool {
@@ -1217,6 +1224,45 @@ function isAgentExecutionRevokedInPreflight(actor: TrustedActorSnapshot): boolea
   );
 }
 
+async function markContinuityProbeStarted(
+  pool: Pool,
+  targetCompanyId: CompanyId,
+  idempotencyKey: string,
+): Promise<void> {
+  await withTransaction(pool, async (client) => {
+    await client.query(
+      `UPDATE opc.continuity_probe_claim
+       SET probe_started = true,
+           updated_at = clock_timestamp()
+       WHERE company_id = $1
+         AND idempotency_key = $2
+         AND status = 'IN_FLIGHT'`,
+      [targetCompanyId, idempotencyKey],
+    );
+  });
+}
+
+async function persistContinuityProbeOutcome(
+  pool: Pool,
+  targetCompanyId: CompanyId,
+  idempotencyKey: string,
+  outcome: PersistedContinuityProbeOutcome,
+): Promise<void> {
+  await withTransaction(pool, async (client) => {
+    await client.query(
+      `UPDATE opc.continuity_probe_claim
+       SET status = 'PROBE_EXECUTED',
+           probe_started = true,
+           probe_outcome_json = $3::jsonb,
+           updated_at = clock_timestamp()
+       WHERE company_id = $1
+         AND idempotency_key = $2
+         AND status = 'IN_FLIGHT'`,
+      [targetCompanyId, idempotencyKey, JSON.stringify(outcome)],
+    );
+  });
+}
+
 async function markContinuityProbeClaimFailed(
   pool: Pool,
   targetCompanyId: CompanyId,
@@ -1224,13 +1270,15 @@ async function markContinuityProbeClaimFailed(
 ): Promise<void> {
   try {
     await withTransaction(pool, async (client) => {
+      // Only reopen a claim when proven that no external gateway/MCP probe ever started (B3 F-009).
       await client.query(
         `UPDATE opc.continuity_probe_claim
          SET status = 'FAILED',
              updated_at = clock_timestamp()
          WHERE company_id = $1
            AND idempotency_key = $2
-           AND status = 'IN_FLIGHT'`,
+           AND status = 'IN_FLIGHT'
+           AND probe_started = false`,
         [targetCompanyId, idempotencyKey],
       );
     });
@@ -1252,7 +1300,7 @@ async function markContinuityProbeClaimCompletedOutsideTx(
              updated_at = clock_timestamp()
          WHERE company_id = $1
            AND idempotency_key = $2
-           AND status = 'IN_FLIGHT'`,
+           AND status IN ('IN_FLIGHT', 'PROBE_EXECUTED')`,
         [targetCompanyId, idempotencyKey],
       );
     });
@@ -1540,14 +1588,17 @@ async function preflightContinuityDrill(params: {
         ],
       );
 
+      let cachedProbeOutcome: PersistedContinuityProbeOutcome | null = null;
       if (insertClaimRes.rows.length === 0) {
         const existingClaimRes = await client.query<{
           readonly request_hash: string;
           readonly plan_id: string;
           readonly claimed_by_principal_id: string;
-          readonly status: 'IN_FLIGHT' | 'COMPLETED' | 'FAILED';
+          readonly status: 'IN_FLIGHT' | 'PROBE_EXECUTED' | 'COMPLETED' | 'FAILED';
+          readonly probe_started: boolean;
+          readonly probe_outcome_json: unknown;
         }>(
-          `SELECT request_hash, plan_id, claimed_by_principal_id, status
+          `SELECT request_hash, plan_id, claimed_by_principal_id, status, probe_started, probe_outcome_json
            FROM opc.continuity_probe_claim
            WHERE company_id = $1 AND idempotency_key = $2
            FOR UPDATE`,
@@ -1581,15 +1632,45 @@ async function preflightContinuityDrill(params: {
         if (existingClaim.status === 'IN_FLIGHT') {
           throw new OpcError(
             'RESOURCE_BUSY',
-            'Continuity drill probe already in flight for this idempotencyKey',
+            existingClaim.probe_started
+              ? 'Continuity drill probe already started with uncertain outcome; refusing duplicate external I/O'
+              : 'Continuity drill probe already in flight for this idempotencyKey',
             {
               companyId: params.companyId,
               idempotencyKey: params.idempotencyKey,
+              probeStarted: existingClaim.probe_started,
             },
           );
         }
 
-        if (existingClaim.status === 'FAILED') {
+        if (existingClaim.status === 'PROBE_EXECUTED') {
+          if (
+            isPlainRecord(existingClaim.probe_outcome_json) &&
+            typeof existingClaim.probe_outcome_json['planVersion'] === 'number'
+          ) {
+            cachedProbeOutcome = {
+              providerProbe:
+                (existingClaim.probe_outcome_json['providerProbe'] as ProviderProbeOutcome | null) ??
+                null,
+              mcpProbe:
+                (existingClaim.probe_outcome_json['mcpProbe'] as McpProbeOutcome | null) ?? null,
+              planVersion: existingClaim.probe_outcome_json['planVersion'],
+            };
+          } else {
+            throw new OpcError(
+              'RESOURCE_BUSY',
+              'Continuity drill probe already executed without reusable outcome; refusing duplicate external I/O',
+              { companyId: params.companyId, idempotencyKey: params.idempotencyKey },
+            );
+          }
+        } else if (existingClaim.status === 'FAILED') {
+          if (existingClaim.probe_started) {
+            throw new OpcError(
+              'RESOURCE_BUSY',
+              'Continuity drill probe previously started external I/O; refusing duplicate external probe',
+              { companyId: params.companyId, idempotencyKey: params.idempotencyKey },
+            );
+          }
           const takeoverRes = await client.query<{ readonly company_id: string }>(
             `UPDATE opc.continuity_probe_claim
              SET status = 'IN_FLIGHT',
@@ -1599,6 +1680,7 @@ async function preflightContinuityDrill(params: {
              WHERE company_id = $1
                AND idempotency_key = $2
                AND status = 'FAILED'
+               AND probe_started = false
              RETURNING company_id`,
             [params.companyId, params.idempotencyKey, effectiveRequestHash, params.planId],
           );
@@ -1825,6 +1907,7 @@ async function preflightContinuityDrill(params: {
           targetUnknownAttempt: targetUnknownAttempts[0] ?? null,
           targetUnknownAttempts,
         },
+        cachedProbeOutcome,
       };
     });
   } catch (error) {
@@ -3435,13 +3518,20 @@ export async function executeProviderContinuityDrill(
   }
 
   const preflightSnapshot = preflight.snapshot;
+  const expectedPlanVersionForCommit =
+    preflight.cachedProbeOutcome !== null
+      ? preflight.cachedProbeOutcome.planVersion
+      : preflightSnapshot.planVersion;
 
   try {
     // Execute real external runtime probes OUTSIDE PostgreSQL locks ONLY AFTER preflight authorization & claim.
-    let providerProbe: ProviderProbeOutcome | null = null;
-    let mcpProbe: McpProbeOutcome | null = null;
+    // On retry after a post-probe commit failure, reuse persisted probe_outcome_json with ZERO external I/O (B3 F-009).
+    let providerProbe: ProviderProbeOutcome | null =
+      preflight.cachedProbeOutcome !== null ? preflight.cachedProbeOutcome.providerProbe : null;
+    let mcpProbe: McpProbeOutcome | null =
+      preflight.cachedProbeOutcome !== null ? preflight.cachedProbeOutcome.mcpProbe : null;
 
-    if (failureCause !== 'LEDGER_OR_AUTHZ_FAILURE') {
+    if (preflight.cachedProbeOutcome === null && failureCause !== 'LEDGER_OR_AUTHZ_FAILURE') {
       if (drillKind === 'PROVIDER_DISCONNECT') {
         const probeBaseId = requestedDrillId ?? `probe-${normalizedIdempotencyKey}`;
         const primaryGateway = runtimeDeps?.primaryModelGateway ?? runtimeDeps?.modelGateway;
@@ -3486,6 +3576,7 @@ export async function executeProviderContinuityDrill(
         let fallbackError: string | null = null;
 
         if (primaryGateway !== undefined) {
+          await markContinuityProbeStarted(pool, validCompanyId, normalizedIdempotencyKey);
           const res = await runModelGatewayProbe(
             primaryGateway,
             `${probeBaseId}:primary`,
@@ -3505,6 +3596,9 @@ export async function executeProviderContinuityDrill(
           (!primaryProbeAttempted || primaryProbeFailed);
 
         if (shouldProbeFallback) {
+          if (!primaryProbeAttempted) {
+            await markContinuityProbeStarted(pool, validCompanyId, normalizedIdempotencyKey);
+          }
           const res = await runModelGatewayProbe(
             fallbackGateway,
             `${probeBaseId}:fallback`,
@@ -3547,9 +3641,22 @@ export async function executeProviderContinuityDrill(
           fallbackResponseLength,
           fallbackError,
         };
+        if (primaryProbeAttempted || fallbackProbeAttempted) {
+          await persistContinuityProbeOutcome(pool, validCompanyId, normalizedIdempotencyKey, {
+            providerProbe,
+            mcpProbe: null,
+            planVersion: preflightSnapshot.planVersion,
+          });
+        }
       } else if (drillKind === 'MCP_DISCONNECT') {
         if (runtimeDeps?.mcpGateway !== undefined) {
+          await markContinuityProbeStarted(pool, validCompanyId, normalizedIdempotencyKey);
           mcpProbe = await runMcpGatewayProbe(runtimeDeps.mcpGateway);
+          await persistContinuityProbeOutcome(pool, validCompanyId, normalizedIdempotencyKey, {
+            providerProbe: null,
+            mcpProbe,
+            planVersion: preflightSnapshot.planVersion,
+          });
         } else {
           mcpProbe = {
             mcpProbeAttempted: false,
@@ -3613,13 +3720,13 @@ export async function executeProviderContinuityDrill(
           );
         }
         const planBefore = mapContinuityPlanRow(planRow);
-        if (planBefore.version !== preflightSnapshot.planVersion) {
+        if (planBefore.version !== expectedPlanVersionForCommit) {
           throw new OpcError(
             'CONFLICT_CAS',
-            `Continuity plan version changed while continuity drill probes were in flight (expected ${preflightSnapshot.planVersion}, actual ${planBefore.version})`,
+            `Continuity plan version changed while continuity drill probes were in flight (expected ${expectedPlanVersionForCommit}, actual ${planBefore.version})`,
             {
               planId: validPlanId,
-              expectedVersion: preflightSnapshot.planVersion,
+              expectedVersion: expectedPlanVersionForCommit,
               actualVersion: planBefore.version,
             },
           );

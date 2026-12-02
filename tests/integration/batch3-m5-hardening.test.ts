@@ -2650,4 +2650,163 @@ describe('Batch 3 M5 Hardening (B3 F-003 Scoped SLO Isolation & B3 F-002 Live De
       expect(claimAfterUnblock.result.stepId).toBe(cpStep2Id);
     });
   });
+
+  it('B3 F-009 (post-probe commit durability): persists PROBE_EXECUTED outcome so a failed final commit never re-runs external gateway I/O on retry', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const bus = new CommandBus(pool);
+      const seeded = await bootstrapCompany(pool, {
+        companyName: 'B3 F-009 Post-Probe Durability Corp',
+        capMicroUsd: microUsd(50_000_000n),
+        quotaPolicy: DEFAULT_QUOTA,
+        idempotencyKey: 'b3-f009-dur-boot',
+      });
+
+      const primaryAcc = await registerProviderAccount(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'f009-dur-prim',
+        providerName: 'primary-llm',
+        accountFingerprint: 'fp-dur-prim',
+        credentialRef: 'vault://dur/prim',
+      });
+      const fallbackAcc = await registerProviderAccount(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'f009-dur-fb',
+        providerName: 'fallback-llm',
+        accountFingerprint: 'fp-dur-fb',
+        credentialRef: 'vault://dur/fb',
+      });
+
+      const plan = await registerContinuityPlan(bus, {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'f009-dur-plan',
+        providerKey: 'primary-llm',
+        primaryAccountId: primaryAcc.result.providerAccountId,
+        fallbackTargets: [
+          {
+            targetKey: 'fb-target',
+            providerKey: 'fallback-llm',
+            accountId: fallbackAcc.result.providerAccountId,
+            failoverMode: 'REBUILD',
+          },
+        ],
+        degradationTier: 'FULL',
+        max429BackoffMs: 1000,
+        emergencyReserveSlots: 2,
+        agingThresholdSeconds: 60,
+      });
+
+      let primaryProbeCalls = 0;
+      let fallbackProbeCalls = 0;
+      let mutatePlanDuringFirstProbe = true;
+
+      const failingPrimary: ModelGatewayPort = {
+        describe: () => ({
+          providerId: 'primary-llm',
+          modelId: 'primary-model',
+          supportsStreaming: true,
+          supportsToolCalls: false,
+          supportsJsonMode: false,
+          maxContextTokens: 8192,
+          maxOutputTokens: 1024,
+        }),
+        async *invokeStream() {
+          primaryProbeCalls += 1;
+          if (mutatePlanDuringFirstProbe) {
+            mutatePlanDuringFirstProbe = false;
+            // Bump plan version mid-flight to force CONFLICT_CAS on the final commit AFTER probes run!
+            await pool.query(
+              `UPDATE opc.provider_continuity_plan
+               SET version = version + 1
+               WHERE company_id = $1 AND id = $2`,
+              [seeded.companyId, plan.result.planId],
+            );
+          }
+          throw new Error('simulated primary disconnect');
+        },
+      };
+
+      const healthyFallback = new MockModelProvider({
+        providerId: 'fallback-llm',
+        modelId: 'fallback-model',
+      });
+      const spyFallback: ModelGatewayPort = {
+        describe: () => healthyFallback.describe(),
+        async *invokeStream(req, signal) {
+          fallbackProbeCalls += 1;
+          yield* healthyFallback.invokeStream(req, signal);
+        },
+      };
+
+      const drillInput = {
+        companyId: seeded.companyId,
+        actorPrincipalId: seeded.founderPrincipalId,
+        idempotencyKey: 'f009-dur-drill-1',
+        planId: plan.result.planId,
+        drillKind: 'PROVIDER_DISCONNECT' as const,
+        failureCause: 'PROVIDER_OUTAGE' as const,
+        requestedFailoverMode: 'REBUILD' as const,
+        accountSwitchAttempted: false,
+        sourceCounters: { stepSeq: 1, attemptSeq: 1, budgetLedgerSeq: 1 },
+        targetCounters: { stepSeq: 2, attemptSeq: 1, budgetLedgerSeq: 1 },
+        sourceLeaseRef: 'lease:dur-1',
+        targetLeaseRef: 'lease:dur-2',
+        sourceManifestRef: 'man:dur-1',
+        targetManifestRef: 'man:dur-2',
+      };
+
+      // Attempt 1: probes run once, persist PROBE_EXECUTED, then commit fails with CONFLICT_CAS.
+      await expectOpcErrorCode(
+        executeProviderContinuityDrill(bus, drillInput, {
+          primaryModelGateway: failingPrimary,
+          fallbackModelGateway: spyFallback,
+        }),
+        'CONFLICT_CAS',
+      );
+      expect(primaryProbeCalls).toBe(1);
+      expect(fallbackProbeCalls).toBe(1);
+
+      const claimRow = await pool.query<{
+        readonly status: string;
+        readonly probe_started: boolean;
+        readonly probe_outcome_json: unknown;
+      }>(
+        `SELECT status, probe_started, probe_outcome_json
+         FROM opc.continuity_probe_claim
+         WHERE company_id = $1 AND idempotency_key = $2`,
+        [seeded.companyId, drillInput.idempotencyKey],
+      );
+      expect(claimRow.rows[0]?.status).toBe('PROBE_EXECUTED');
+      expect(claimRow.rows[0]?.probe_started).toBe(true);
+      expect(claimRow.rows[0]?.probe_outcome_json).toBeTruthy();
+
+      // Attempt 2 (retry with same idempotencyKey): MUST NOT invoke external gateways again!
+      await expectOpcErrorCode(
+        executeProviderContinuityDrill(bus, drillInput, {
+          primaryModelGateway: failingPrimary,
+          fallbackModelGateway: spyFallback,
+        }),
+        'CONFLICT_CAS',
+      );
+      expect(primaryProbeCalls).toBe(1);
+      expect(fallbackProbeCalls).toBe(1);
+
+      // Once plan version matches the persisted probe snapshot, retry finalizes cleanly with ZERO extra external I/O!
+      await pool.query(
+        `UPDATE opc.provider_continuity_plan
+         SET version = $3
+         WHERE company_id = $1 AND id = $2`,
+        [seeded.companyId, plan.result.planId, plan.result.version],
+      );
+      const finalized = await executeProviderContinuityDrill(bus, drillInput, {
+        primaryModelGateway: failingPrimary,
+        fallbackModelGateway: spyFallback,
+      });
+      expect(finalized.result.drill.verdict).toBe('PASS');
+      expect(primaryProbeCalls).toBe(1);
+      expect(fallbackProbeCalls).toBe(1);
+    });
+  });
 });

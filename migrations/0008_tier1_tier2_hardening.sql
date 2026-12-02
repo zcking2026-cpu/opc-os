@@ -675,13 +675,44 @@ CREATE TABLE IF NOT EXISTS opc.continuity_probe_claim (
   request_hash text NOT NULL CHECK (request_hash ~ '^[0-9a-f]{64}$'),
   plan_id uuid NOT NULL,
   claimed_by_principal_id uuid NOT NULL,
-  status text NOT NULL DEFAULT 'IN_FLIGHT' CHECK (status IN ('IN_FLIGHT', 'COMPLETED', 'FAILED')),
+  status text NOT NULL DEFAULT 'IN_FLIGHT' CHECK (status IN ('IN_FLIGHT', 'PROBE_EXECUTED', 'COMPLETED', 'FAILED')),
+  probe_started boolean NOT NULL DEFAULT false,
+  probe_outcome_json jsonb NULL,
   claimed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   PRIMARY KEY (company_id, idempotency_key),
   FOREIGN KEY (company_id, plan_id) REFERENCES opc.provider_continuity_plan(company_id, id),
   FOREIGN KEY (company_id, claimed_by_principal_id) REFERENCES opc.principal(company_id, id)
 );
+
+ALTER TABLE opc.continuity_probe_claim
+  ADD COLUMN IF NOT EXISTS probe_started boolean NOT NULL DEFAULT false;
+
+ALTER TABLE opc.continuity_probe_claim
+  ADD COLUMN IF NOT EXISTS probe_outcome_json jsonb NULL;
+
+DO $$
+DECLARE
+  v_conname text;
+BEGIN
+  SELECT c.conname INTO v_conname
+  FROM pg_constraint c
+  JOIN pg_class t ON t.oid = c.conrelid
+  JOIN pg_namespace n ON n.oid = t.relnamespace
+  WHERE n.nspname = 'opc'
+    AND t.relname = 'continuity_probe_claim'
+    AND c.contype = 'c'
+    AND pg_get_constraintdef(c.oid) LIKE '%status%'
+    AND pg_get_constraintdef(c.oid) NOT LIKE '%PROBE_EXECUTED%'
+  LIMIT 1;
+  IF v_conname IS NOT NULL THEN
+    EXECUTE format('ALTER TABLE opc.continuity_probe_claim DROP CONSTRAINT %I', v_conname);
+    ALTER TABLE opc.continuity_probe_claim
+      ADD CONSTRAINT chk_continuity_probe_claim_status
+      CHECK (status IN ('IN_FLIGHT', 'PROBE_EXECUTED', 'COMPLETED', 'FAILED'));
+  END IF;
+END
+$$;
 
 -- 9.3 Trusted execution attribution & frozen baseline cost for routing calibration (B3 F-004)
 ALTER TABLE opc.routing_weight_policy
