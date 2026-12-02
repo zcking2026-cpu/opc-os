@@ -61,7 +61,16 @@ export interface RegisterProviderAccountInput {
   readonly providerName: string;
   readonly accountFingerprint: string;
   readonly credentialRef: string;
+  readonly providerVersionTag?: string;
   readonly status?: ProviderAccountStatus;
+}
+
+export interface UpdateProviderAccountVersionTagInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly idempotencyKey: string;
+  readonly providerAccountId: string;
+  readonly providerVersionTag: string;
 }
 
 export interface ProviderAccountView {
@@ -70,6 +79,7 @@ export interface ProviderAccountView {
   readonly providerName: string;
   readonly accountFingerprint: string;
   readonly credentialRef: string;
+  readonly providerVersionTag: string;
   readonly status: ProviderAccountStatus;
   readonly version: number;
   readonly createdAtIso: string;
@@ -230,6 +240,7 @@ interface RawProviderAccountRow {
   readonly provider_name: string;
   readonly account_fingerprint: string;
   readonly credential_ref: string;
+  readonly provider_version_tag: string;
   readonly status: ProviderAccountStatus;
   readonly version: string | number;
   readonly created_at: Date | string;
@@ -342,6 +353,7 @@ function mapProviderAccountRow(row: RawProviderAccountRow): ProviderAccountView 
     providerName: row.provider_name,
     accountFingerprint: row.account_fingerprint,
     credentialRef: row.credential_ref,
+    providerVersionTag: row.provider_version_tag,
     status: row.status,
     version: parseSafeIntColumn(row.version, 'provider_account.version'),
     createdAtIso: parseTimestampColumn(row.created_at, 'provider_account.created_at').iso,
@@ -471,7 +483,7 @@ async function lockProviderAccountsAndRules(
   readonly rulesByAccount: Map<string, RawProviderLimitRuleRow[]>;
 }> {
   const accountsRes = await client.query<RawProviderAccountRow>(
-    `SELECT company_id, id, provider_name, account_fingerprint, credential_ref, status, version, created_at
+    `SELECT company_id, id, provider_name, account_fingerprint, credential_ref, provider_version_tag, status, version, created_at
      FROM opc.provider_account
      WHERE company_id = $1
      ORDER BY id ASC
@@ -895,9 +907,19 @@ async function loadCompanyContinuityPolicyInTx(
     if (row.degradation_tier === 'CAPACITY_LIMITED' && reserve > maxEmergencyReserve) {
       maxEmergencyReserve = reserve;
     }
+    const existingAccountPlan = byPrimaryAccountId.get(row.primary_account_id);
+    const mergedTier =
+      existingAccountPlan !== undefined &&
+      CONTINUITY_TIER_RANK[existingAccountPlan.tier] > CONTINUITY_TIER_RANK[row.degradation_tier]
+        ? existingAccountPlan.tier
+        : row.degradation_tier;
+    const mergedReserve = Math.max(
+      existingAccountPlan?.emergencyReserveSlots ?? 0,
+      row.degradation_tier === 'CAPACITY_LIMITED' ? reserve : 0,
+    );
     byPrimaryAccountId.set(row.primary_account_id, {
-      tier: row.degradation_tier,
-      emergencyReserveSlots: reserve,
+      tier: mergedTier,
+      emergencyReserveSlots: mergedReserve,
     });
   }
 
@@ -906,6 +928,27 @@ async function loadCompanyContinuityPolicyInTx(
     emergencyReserveSlots: maxEmergencyReserve,
     byPrimaryAccountId,
   };
+}
+
+function resolveContinuityRestriction(
+  continuity: CompanyContinuityPolicy,
+  providerAccountId: string | null,
+): {
+  readonly effectiveTier: ContinuityDegradationTier;
+  readonly reserveSlots: number;
+} {
+  const accountPlan =
+    providerAccountId !== null ? continuity.byPrimaryAccountId.get(providerAccountId) : undefined;
+  const effectiveTier: ContinuityDegradationTier =
+    accountPlan !== undefined &&
+    CONTINUITY_TIER_RANK[accountPlan.tier] > CONTINUITY_TIER_RANK[continuity.strictestTier]
+      ? accountPlan.tier
+      : continuity.strictestTier;
+  const reserveSlots = Math.max(
+    continuity.emergencyReserveSlots,
+    accountPlan?.tier === 'CAPACITY_LIMITED' ? accountPlan.emergencyReserveSlots : 0,
+  );
+  return { effectiveTier, reserveSlots };
 }
 
 /**
@@ -1017,25 +1060,16 @@ export async function grantEligibleQueuedTicketsInTx(
         meta.deploymentRef,
         meta.requestedTokens,
       );
-      const accountPlan =
-        row.provider_account_id !== null
-          ? continuity.byPrimaryAccountId.get(row.provider_account_id)
-          : undefined;
-      const effectiveTier: ContinuityDegradationTier =
-        accountPlan !== undefined &&
-        CONTINUITY_TIER_RANK[accountPlan.tier] > CONTINUITY_TIER_RANK[continuity.strictestTier]
-          ? accountPlan.tier
-          : continuity.strictestTier;
+      const { effectiveTier, reserveSlots } = resolveContinuityRestriction(
+        continuity,
+        row.provider_account_id,
+      );
       let continuityEligible = true;
       if (effectiveTier === 'SAFE_STOP' || effectiveTier === 'READ_ONLY') {
         continuityEligible = false;
       } else if (effectiveTier === 'CORE_ONLY') {
         continuityEligible = row.priority >= 50;
       } else if (effectiveTier === 'CAPACITY_LIMITED') {
-        const reserveSlots = Math.max(
-          continuity.emergencyReserveSlots,
-          accountPlan?.tier === 'CAPACITY_LIMITED' ? accountPlan.emergencyReserveSlots : 0,
-        );
         const nonEmergencyCap = Math.max(0, params.policy.maxRequests - reserveSlots);
         continuityEligible = row.priority >= 80 || occupiedSlots < nonEmergencyCap;
       }
@@ -1173,6 +1207,10 @@ export async function registerProviderAccount(
   const providerName = assertNonEmptyText(input.providerName, 'providerName');
   const accountFingerprint = assertNonEmptyText(input.accountFingerprint, 'accountFingerprint');
   const credentialRef = assertSafeCredentialRef(input.credentialRef);
+  const providerVersionTag =
+    input.providerVersionTag !== undefined
+      ? assertNonEmptyText(input.providerVersionTag, 'providerVersionTag')
+      : 'v1';
   const status: ProviderAccountStatus = input.status ?? 'ACTIVE';
   if (status !== 'ACTIVE' && status !== 'FROZEN' && status !== 'DISABLED') {
     throw new OpcError('VALIDATION_ERROR', `Invalid provider account status: ${String(status)}`);
@@ -1189,6 +1227,7 @@ export async function registerProviderAccount(
       providerName,
       accountFingerprint,
       credentialRef,
+      providerVersionTag,
       status,
     },
     handler: async (tx) => {
@@ -1216,15 +1255,16 @@ export async function registerProviderAccount(
 
       const inserted = await tx.client.query<RawProviderAccountRow>(
         `INSERT INTO opc.provider_account (
-           company_id, id, provider_name, account_fingerprint, credential_ref, status
-         ) VALUES ($1, $2, $3, $4, $5, $6)
-         RETURNING company_id, id, provider_name, account_fingerprint, credential_ref, status, version, created_at`,
+           company_id, id, provider_name, account_fingerprint, credential_ref, provider_version_tag, status
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+         RETURNING company_id, id, provider_name, account_fingerprint, credential_ref, provider_version_tag, status, version, created_at`,
         [
           tx.companyId,
           providerAccountId,
           providerName,
           accountFingerprint,
           credentialRef,
+          providerVersionTag,
           status,
         ],
       );
@@ -1244,6 +1284,7 @@ export async function registerProviderAccount(
               providerAccountId,
               providerName,
               accountFingerprint,
+              providerVersionTag,
               status,
             },
           },
@@ -1251,6 +1292,110 @@ export async function registerProviderAccount(
       };
     },
   });
+}
+
+/**
+ * Updates the authoritative `provider_version_tag` of an existing `opc.provider_account`
+ * (`PublishCapability`, `human | service` ONLY; forbids `agent` principals with `FORBIDDEN` + durable `DENY` audit).
+ */
+export async function updateProviderAccountVersionTag(
+  bus: CommandBus,
+  input: UpdateProviderAccountVersionTagInput,
+): Promise<CommandExecutionResult<ProviderAccountView>> {
+  const validProviderAccountId = assertUuidString(input.providerAccountId, 'providerAccountId');
+  const providerVersionTag = assertNonEmptyText(input.providerVersionTag, 'providerVersionTag');
+
+  const busPayload: Record<string, unknown> = {
+    action: 'update_provider_account_version_tag',
+    providerAccountId: validProviderAccountId,
+    providerVersionTag,
+  };
+
+  try {
+    return await bus.execute<ProviderAccountView>({
+      command: 'PublishCapability',
+      companyId: input.companyId,
+      actorPrincipalId: input.actorPrincipalId,
+      idempotencyKey: input.idempotencyKey,
+      payload: busPayload,
+      resolveAuthContext: async (tx) => ({
+        resource: {
+          companyId: tx.companyId,
+          nestedCompanyIds: await collectNestedCompanyIds(tx.client, [
+            { table: 'opc.provider_account', id: validProviderAccountId },
+          ]),
+        },
+      }),
+      handler: async (tx) => {
+        if (tx.actor.kind === 'agent') {
+          throw new OpcError(
+            'FORBIDDEN',
+            'Only human or service principals may update provider account version tags',
+          );
+        }
+
+        const existingRes = await tx.client.query<RawProviderAccountRow>(
+          `SELECT company_id, id, provider_name, account_fingerprint, credential_ref, provider_version_tag, status, version, created_at
+           FROM opc.provider_account
+           WHERE company_id = $1 AND id = $2
+           FOR UPDATE`,
+          [tx.companyId, validProviderAccountId],
+        );
+        const existing = existingRes.rows[0];
+        if (existing === undefined) {
+          throw new OpcError(
+            'NOT_FOUND_OR_FORBIDDEN',
+            'Provider account not found or access denied',
+          );
+        }
+
+        const previousVersionTag = existing.provider_version_tag;
+        const updatedRes = await tx.client.query<RawProviderAccountRow>(
+          `UPDATE opc.provider_account
+           SET provider_version_tag = $3,
+               version = version + 1
+           WHERE company_id = $1 AND id = $2
+           RETURNING company_id, id, provider_name, account_fingerprint, credential_ref, provider_version_tag, status, version, created_at`,
+          [tx.companyId, validProviderAccountId, providerVersionTag],
+        );
+        const view = mapProviderAccountRow(updatedRes.rows[0]!);
+
+        return {
+          result: view,
+          targetType: 'provider_account',
+          targetId: validProviderAccountId,
+          auditSummary: `Updated provider account ${validProviderAccountId} version tag ${previousVersionTag} -> ${providerVersionTag}`,
+          events: [
+            {
+              eventType: 'provider.account_version_updated',
+              aggregateType: 'provider_account',
+              aggregateId: validProviderAccountId,
+              correlationKey: validProviderAccountId,
+              payload: {
+                providerAccountId: validProviderAccountId,
+                previousVersionTag,
+                providerVersionTag,
+                version: view.version,
+              },
+            },
+          ],
+        };
+      },
+    });
+  } catch (error) {
+    if (error instanceof OpcError && error.code === 'FORBIDDEN') {
+      await bus.recordDeniedAudit({
+        companyId: input.companyId,
+        principalId: input.actorPrincipalId,
+        operation: 'PublishCapability',
+        targetType: 'provider_account',
+        targetId: validProviderAccountId,
+        reason: error.message,
+        metadata: busPayload,
+      });
+    }
+    throw error;
+  }
 }
 
 /**
@@ -1534,6 +1679,25 @@ export async function requestGatewaySlot(
 
       const { row: policyRow, policy } = await lockQuotaPolicyForUpdate(tx.client, tx.companyId);
       const lockedCatalog = await lockProviderAccountsAndRules(tx.client, tx.companyId);
+      const continuity = await loadCompanyContinuityPolicyInTx(tx.client, tx.companyId);
+      const continuityRestriction = resolveContinuityRestriction(continuity, providerAccountId);
+      if (
+        tx.guard.stopped ||
+        continuityRestriction.effectiveTier === 'SAFE_STOP' ||
+        continuityRestriction.effectiveTier === 'READ_ONLY'
+      ) {
+        throw new OpcError(
+          'COMPANY_STOPPED',
+          continuityRestriction.effectiveTier === 'READ_ONLY'
+            ? 'Company continuity plan is in READ_ONLY degradation tier'
+            : 'Company continuity plan is in SAFE_STOP degradation tier',
+          {
+            degradationTier: continuityRestriction.effectiveTier,
+            providerAccountId,
+          },
+        );
+      }
+
       const initialUsageByRuleId = await computeProviderRuleUsage(tx.client, tx.companyId);
       const providerState: LockedProviderState = {
         ...lockedCatalog,
@@ -1595,9 +1759,19 @@ export async function requestGatewaySlot(
       const deadlineParam: unknown =
         requestDeadlineIsoInput !== null ? requestDeadlineIsoInput : effectiveTimeoutMs;
 
+      let continuityAllowsImmediateAdmission = true;
+      if (continuityRestriction.effectiveTier === 'CORE_ONLY') {
+        continuityAllowsImmediateAdmission = priority >= 50;
+      } else if (continuityRestriction.effectiveTier === 'CAPACITY_LIMITED') {
+        const nonEmergencyCap = Math.max(0, policy.maxRequests - continuityRestriction.reserveSlots);
+        continuityAllowsImmediateAdmission =
+          priority >= 80 || promoted.occupiedSlots < nonEmergencyCap;
+      }
+
       const canAdmitImmediately =
         promoted.occupiedSlots < policy.maxRequests &&
         evalAfterPromote.eligible &&
+        continuityAllowsImmediateAdmission &&
         promoted.remainingEligibleQueuedCount === 0;
 
       const nextSeq = parseBigIntColumn(
@@ -1700,13 +1874,16 @@ export async function requestGatewaySlot(
       if (policy.maxQueued <= 0 || currentQueuedCount >= policy.maxQueued || policy.maxWaitMs <= 0) {
         throw new OpcError(
           'RESOURCE_BUSY',
-          'Gateway concurrency slots and queue capacity are exhausted',
+          !continuityAllowsImmediateAdmission
+            ? `Gateway admission restricted by continuity tier ${continuityRestriction.effectiveTier} and queue capacity is unavailable`
+            : 'Gateway concurrency slots and queue capacity are exhausted',
           {
             maxRequests: policy.maxRequests,
             occupiedSlots: promoted.occupiedSlots,
             maxQueued: policy.maxQueued,
             currentQueuedCount,
             providerReason: evalAfterPromote.reason ?? null,
+            degradationTier: continuityRestriction.effectiveTier,
           },
         );
       }
@@ -1923,6 +2100,28 @@ export async function markTicketHandoff(
         });
       }
 
+      const continuity = await loadCompanyContinuityPolicyInTx(tx.client, tx.companyId);
+      const continuityRestriction = resolveContinuityRestriction(
+        continuity,
+        ticketRow.provider_account_id,
+      );
+      if (
+        tx.guard.stopped ||
+        continuityRestriction.effectiveTier === 'SAFE_STOP' ||
+        continuityRestriction.effectiveTier === 'READ_ONLY'
+      ) {
+        throw new OpcError(
+          'COMPANY_STOPPED',
+          continuityRestriction.effectiveTier === 'READ_ONLY'
+            ? 'Company continuity plan is in READ_ONLY degradation tier'
+            : 'Company continuity plan is in SAFE_STOP degradation tier',
+          {
+            ticketId: validTicketId,
+            degradationTier: continuityRestriction.effectiveTier,
+          },
+        );
+      }
+
       if (ticketRow.state !== 'RESERVED') {
         throw new OpcError(
           'INVALID_STATE_TRANSITION',
@@ -1936,6 +2135,18 @@ export async function markTicketHandoff(
           'INVALID_STATE_TRANSITION',
           'Ticket dispatch window or request deadline has expired',
           { ticketId: validTicketId },
+        );
+      }
+
+      if (continuityRestriction.effectiveTier === 'CORE_ONLY' && ticketRow.priority < 50) {
+        throw new OpcError(
+          'RESOURCE_BUSY',
+          'Continuity tier CORE_ONLY blocks handoff of non-core tickets (priority < 50)',
+          {
+            ticketId: validTicketId,
+            priority: ticketRow.priority,
+            degradationTier: continuityRestriction.effectiveTier,
+          },
         );
       }
 

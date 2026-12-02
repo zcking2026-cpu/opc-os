@@ -14,25 +14,32 @@ import {
   WEIGHT_POLICY_MODES,
 } from '@opc/domain';
 import {
+  ROUTING_FEEDBACK_OUTCOMES,
   WEIGHT_POLICY_OPERATIONS,
   acquireComputeLease,
   approveAndRegisterDistilledModel,
   createDistillationJob,
+  createDockerComputeTerminationVerifier,
   evaluateDistillationCheckpoint,
+  executeSpeculativeBranches,
   freezeOrRollbackWeightPolicy,
   listCalibrationSnapshots,
   listCognitiveStrategies,
   listComputeLeases,
   listComputeNodes,
   listComputePools,
+  listComputeTerminationEvidence,
   listDistillationCheckpoints,
   listDistillationJobs,
+  listRoutingFeedbackObservations,
   listSpeculativeRuns,
   listTrainingDatasets,
   listWeightPolicies,
   markComputeLeaseUnknown,
   promoteCognitiveStrategy,
   recordComputeHeartbeat,
+  recordComputeTerminationEvidence,
+  recordRoutingFeedbackObservation,
   recordSpeculativeExecutionRun,
   registerCognitiveStrategy,
   registerComputeNode,
@@ -47,19 +54,27 @@ import {
   updateComputePoolObservation,
   type CognitiveStrategyRagConfig,
   type ComputeLeaseCostConsumerInput,
+  type ComputeWorkerTerminationVerifierPort,
+  type SpeculativeBranchExecutionInput,
+  type SpeculativeExecutionRuntimeDeps,
 } from '@opc/evolution';
+import type { LocalArtifactStore, SandboxRunnerPort } from '@opc/gateway';
 import type { CommandBus } from '@opc/kernel';
 import {
+  OpcError,
   cognitiveStrategyId,
   computeLeaseId,
   computeNodeId,
   computePoolId,
   distillationCheckpointId,
   distillationJobId,
+  envelopeId,
   evaluationId,
   experimentId,
+  leaseId,
   microUsd,
   principalId,
+  runId,
   stepId,
   taskId,
   trainingDatasetId,
@@ -74,6 +89,7 @@ import {
   MICRO_USD_INPUT_SCHEMA,
   SHA256_HEX_SCHEMA,
   SIGNED_BIGINT_INPUT_SCHEMA,
+  normalizeEmptyBody,
   parseBooleanQuery,
   parseWithZod,
   positiveIntQuerySchema,
@@ -85,9 +101,14 @@ import {
 export interface RegisterOptimizationRoutesOptions {
   readonly pool: Pool;
   readonly bus: CommandBus;
+  readonly sandboxRunner?: SandboxRunnerPort | undefined;
+  readonly artifactStore?: LocalArtifactStore | undefined;
+  readonly computeTerminationVerifier?: ComputeWorkerTerminationVerifierPort | undefined;
+  readonly speculativeBranchEvaluator?: SpeculativeExecutionRuntimeDeps['branchOutputEvaluator'] | undefined;
 }
 
 const MAX_SIGNED_INT64 = (1n << 63n) - 1n;
+const MIN_PG_INT32 = -2_147_483_648;
 const MAX_PG_INT32 = 2_147_483_647;
 const FORBIDDEN_MAP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -168,17 +189,43 @@ const LIST_WEIGHT_POLICIES_QUERY_SCHEMA = z
   })
   .strict();
 
+const RECORD_FEEDBACK_OBSERVATION_BODY_SCHEMA = z
+  .object({
+    policyId: z.string().uuid(),
+    profileKey: z.string().trim().min(1),
+    domain: z.string().trim().min(1),
+    providerAccountId: z.string().uuid(),
+    netGainBps: z.number().int().min(MIN_PG_INT32).max(MAX_PG_INT32),
+    stepResultId: z.string().uuid().optional(),
+    experimentOutcomeId: z.string().uuid().optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
+
+const LIST_FEEDBACK_OBSERVATIONS_QUERY_SCHEMA = z
+  .object({
+    policyId: z.string().uuid().optional(),
+    profileKey: z.string().trim().min(1).optional(),
+    domain: z.string().trim().min(1).optional(),
+    providerAccountId: z.string().uuid().optional(),
+    providerVersionTag: z.string().trim().min(1).optional(),
+    outcome: z.enum(ROUTING_FEEDBACK_OUTCOMES).optional(),
+    limit: positiveIntQuerySchema(500).optional(),
+  })
+  .strict();
+
 const RUN_CALIBRATION_BODY_SCHEMA = z
   .object({
     profileKey: z.string().trim().min(1),
     domain: z.string().trim().min(1),
-    providerVersionTag: z.string().trim().min(1),
-    sampleSize: z.number().int().min(0).max(MAX_PG_INT32),
-    observedPasses: z.number().int().min(0).max(MAX_PG_INT32),
-    unknownCount: z.number().int().min(0).max(MAX_PG_INT32),
+    providerAccountId: z.string().uuid(),
     proposedWeightBps: z.number().int().min(0).max(10_000),
-    candidateNetGainBps: z.number().int(),
-    versionDriftDetected: z.boolean(),
+    providerVersionTag: z.string().trim().min(1).optional(),
+    sampleSize: z.number().int().min(0).max(MAX_PG_INT32).optional(),
+    observedPasses: z.number().int().min(0).max(MAX_PG_INT32).optional(),
+    unknownCount: z.number().int().min(0).max(MAX_PG_INT32).optional(),
+    candidateNetGainBps: z.number().int().min(MIN_PG_INT32).max(MAX_PG_INT32).optional(),
+    versionDriftDetected: z.boolean().optional(),
     explorationCostMicroUsd: M6_UNSIGNED_MICRO_USD_SCHEMA.optional(),
     idempotencyKey: z.string().trim().min(1).optional(),
   })
@@ -314,12 +361,61 @@ const SPECULATIVE_BRANCH_SCHEMA = z
 
 const RECORD_SPECULATIVE_RUN_BODY_SCHEMA = z
   .object({
+    speculationBatchKey: z.string().trim().min(1),
     taskId: z.string().uuid(),
     stepId: z.string().uuid(),
     sandboxIsolated: z.boolean(),
     externalSideEffectsBlocked: z.boolean(),
     rootBudgetCapMicroUsd: M6_UNSIGNED_MICRO_USD_SCHEMA,
     branches: z.array(SPECULATIVE_BRANCH_SCHEMA).min(2),
+    winningStepResultId: z.string().uuid().nullable().optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
+
+const SPECULATIVE_INPUT_FILES_SCHEMA = z.record(z.string()).superRefine((obj, ctx) => {
+  for (const key of Object.getOwnPropertyNames(obj)) {
+    if (FORBIDDEN_MAP_KEYS.has(key.toLowerCase()) || key.trim().length === 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Invalid inputFiles key '${key}'`,
+      });
+    }
+  }
+});
+
+const EXECUTE_SPECULATIVE_BRANCH_SCHEMA = z
+  .object({
+    branchRef: z.string().trim().min(1),
+    reservedMicroUsd: M6_UNSIGNED_MICRO_USD_SCHEMA,
+    command: z.array(z.string()).min(1).optional(),
+    scriptSource: z.string().trim().min(1).optional(),
+    image: z.string().trim().min(1).optional(),
+    inputFiles: SPECULATIVE_INPUT_FILES_SCHEMA.optional(),
+    outputFilePath: z.string().trim().min(1),
+    timeoutMs: z.number().int().positive().max(MAX_PG_INT32),
+    memoryMb: z.number().int().min(16).max(16_384).optional(),
+    cpus: z.number().finite().positive().max(64).optional(),
+    qualityScoreBps: z.number().int().min(0).max(10_000).optional(),
+    actualCostMicroUsd: M6_UNSIGNED_MICRO_USD_SCHEMA.optional(),
+    providerAccount: z.string().trim().min(1).optional(),
+  })
+  .strict();
+
+const EXECUTE_SPECULATIVE_BRANCHES_BODY_SCHEMA = z
+  .object({
+    speculationBatchKey: z.string().trim().min(1),
+    taskId: z.string().uuid(),
+    stepId: z.string().uuid(),
+    envelopeId: z.string().uuid(),
+    rootBudgetCapMicroUsd: M6_UNSIGNED_MICRO_USD_SCHEMA,
+    producerPrincipalId: z.string().uuid(),
+    verifierPrincipalId: z.string().uuid(),
+    settlerPrincipalId: z.string().uuid().optional(),
+    runId: z.string().uuid().optional(),
+    leaseId: z.string().uuid().optional(),
+    fencingEpoch: z.number().int().positive().optional(),
+    branches: z.array(EXECUTE_SPECULATIVE_BRANCH_SCHEMA).min(2),
     idempotencyKey: z.string().trim().min(1).optional(),
   })
   .strict();
@@ -467,6 +563,20 @@ const LIST_COMPUTE_LEASES_QUERY_SCHEMA = z
   })
   .strict();
 
+const RECORD_TERMINATION_EVIDENCE_BODY_SCHEMA = z
+  .object({
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
+
+const LIST_TERMINATION_EVIDENCE_QUERY_SCHEMA = z
+  .object({
+    leaseId: z.string().uuid().optional(),
+    nodeId: z.string().uuid().optional(),
+    limit: positiveIntQuerySchema(500).optional(),
+  })
+  .strict();
+
 // --- Vertical Model Distillation Research Schemas ---
 
 const REGISTER_TRAINING_DATASET_BODY_SCHEMA = z
@@ -586,7 +696,9 @@ export function registerOptimizationRoutes(
   app: FastifyInstance,
   options: RegisterOptimizationRoutesOptions,
 ): void {
-  const { pool, bus } = options;
+  const { pool, bus, sandboxRunner, artifactStore, speculativeBranchEvaluator } = options;
+  const computeTerminationVerifier =
+    options.computeTerminationVerifier ?? createDockerComputeTerminationVerifier();
 
   // ============================================================================
   // A. Routing Calibration, Cognitive Strategies & Speculative Execution (/api/optimize/*)
@@ -641,6 +753,60 @@ export function registerOptimizationRoutes(
     return await reply.code(200).send({ policies: serializeJsonSafe(execResult.result) });
   });
 
+  app.post('/api/optimize/feedback-observations', async (request, reply) => {
+    const auth = await authenticateBearerRequest(pool, request);
+    const body = parseWithZod(
+      RECORD_FEEDBACK_OBSERVATION_BODY_SCHEMA,
+      request.body,
+      'routing feedback observation payload',
+    );
+    const idempotencyKey = resolveIdempotencyKey(body.idempotencyKey, request);
+
+    const execResult = await recordRoutingFeedbackObservation(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      idempotencyKey,
+      policyId: weightPolicyId(body.policyId),
+      profileKey: body.profileKey,
+      domain: body.domain,
+      providerAccountId: body.providerAccountId,
+      netGainBps: body.netGainBps,
+      ...(body.stepResultId !== undefined ? { stepResultId: body.stepResultId } : {}),
+      ...(body.experimentOutcomeId !== undefined
+        ? { experimentOutcomeId: body.experimentOutcomeId }
+        : {}),
+    });
+
+    return await sendCommandResult(reply, execResult, 201);
+  });
+
+  app.get('/api/optimize/feedback-observations', async (request, reply) => {
+    const auth = await authenticateBearerRequest(pool, request);
+    const query = parseWithZod(
+      LIST_FEEDBACK_OBSERVATIONS_QUERY_SCHEMA,
+      request.query,
+      'routing feedback observations query',
+    );
+
+    const execResult = await listRoutingFeedbackObservations(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      ...(query.policyId !== undefined ? { policyId: weightPolicyId(query.policyId) } : {}),
+      ...(query.profileKey !== undefined ? { profileKey: query.profileKey } : {}),
+      ...(query.domain !== undefined ? { domain: query.domain } : {}),
+      ...(query.providerAccountId !== undefined
+        ? { providerAccountId: query.providerAccountId }
+        : {}),
+      ...(query.providerVersionTag !== undefined
+        ? { providerVersionTag: query.providerVersionTag }
+        : {}),
+      ...(query.outcome !== undefined ? { outcome: query.outcome } : {}),
+      ...(query.limit !== undefined ? { limit: query.limit } : {}),
+    });
+
+    return await reply.code(200).send({ observations: serializeJsonSafe(execResult.result) });
+  });
+
   app.post('/api/optimize/weight-policies/:policyId/calibrate', async (request, reply) => {
     const auth = await authenticateBearerRequest(pool, request);
     const params = parseWithZod(POLICY_ID_PARAM_SCHEMA, request.params, 'policyId parameter');
@@ -658,13 +824,20 @@ export function registerOptimizationRoutes(
       policyId: weightPolicyId(params.policyId),
       profileKey: body.profileKey,
       domain: body.domain,
-      providerVersionTag: body.providerVersionTag,
-      sampleSize: body.sampleSize,
-      observedPasses: body.observedPasses,
-      unknownCount: body.unknownCount,
+      providerAccountId: body.providerAccountId,
       proposedWeightBps: body.proposedWeightBps,
-      candidateNetGainBps: body.candidateNetGainBps,
-      versionDriftDetected: body.versionDriftDetected,
+      ...(body.providerVersionTag !== undefined
+        ? { providerVersionTag: body.providerVersionTag }
+        : {}),
+      ...(body.sampleSize !== undefined ? { sampleSize: body.sampleSize } : {}),
+      ...(body.observedPasses !== undefined ? { observedPasses: body.observedPasses } : {}),
+      ...(body.unknownCount !== undefined ? { unknownCount: body.unknownCount } : {}),
+      ...(body.candidateNetGainBps !== undefined
+        ? { candidateNetGainBps: body.candidateNetGainBps }
+        : {}),
+      ...(body.versionDriftDetected !== undefined
+        ? { versionDriftDetected: body.versionDriftDetected }
+        : {}),
       ...(body.explorationCostMicroUsd !== undefined
         ? { explorationCostMicroUsd: body.explorationCostMicroUsd }
         : {}),
@@ -839,13 +1012,84 @@ export function registerOptimizationRoutes(
       companyId: auth.companyId,
       actorPrincipalId: auth.principalId,
       idempotencyKey,
+      speculationBatchKey: body.speculationBatchKey,
       taskId: taskId(body.taskId),
       stepId: stepId(body.stepId),
       sandboxIsolated: body.sandboxIsolated,
       externalSideEffectsBlocked: body.externalSideEffectsBlocked,
       rootBudgetCapMicroUsd: body.rootBudgetCapMicroUsd,
       branches: body.branches,
+      ...(body.winningStepResultId !== undefined
+        ? { winningStepResultId: body.winningStepResultId }
+        : {}),
     });
+
+    return await sendCommandResult(reply, execResult, 201);
+  });
+
+  app.post('/api/optimize/speculative-runs/execute', async (request, reply) => {
+    const auth = await authenticateBearerRequest(pool, request);
+    const body = parseWithZod(
+      EXECUTE_SPECULATIVE_BRANCHES_BODY_SCHEMA,
+      request.body,
+      'speculative branch execution payload',
+    );
+    const idempotencyKey = resolveIdempotencyKey(body.idempotencyKey, request);
+
+    if (sandboxRunner === undefined || artifactStore === undefined) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'Speculative execution runtime (sandboxRunner and artifactStore) is not configured',
+      );
+    }
+
+    const branches: readonly SpeculativeBranchExecutionInput[] = body.branches.map((branch) => ({
+      branchRef: branch.branchRef,
+      reservedMicroUsd: branch.reservedMicroUsd,
+      outputFilePath: branch.outputFilePath,
+      timeoutMs: branch.timeoutMs,
+      ...(branch.command !== undefined ? { command: branch.command } : {}),
+      ...(branch.scriptSource !== undefined ? { scriptSource: branch.scriptSource } : {}),
+      ...(branch.image !== undefined ? { image: branch.image } : {}),
+      ...(branch.inputFiles !== undefined ? { inputFiles: branch.inputFiles } : {}),
+      ...(branch.memoryMb !== undefined ? { memoryMb: branch.memoryMb } : {}),
+      ...(branch.cpus !== undefined ? { cpus: branch.cpus } : {}),
+      ...(branch.qualityScoreBps !== undefined ? { qualityScoreBps: branch.qualityScoreBps } : {}),
+      ...(branch.actualCostMicroUsd !== undefined
+        ? { actualCostMicroUsd: branch.actualCostMicroUsd }
+        : {}),
+      ...(branch.providerAccount !== undefined ? { providerAccount: branch.providerAccount } : {}),
+    }));
+
+    const execResult = await executeSpeculativeBranches(
+      bus,
+      {
+        sandboxRunner,
+        artifactStore,
+        ...(speculativeBranchEvaluator !== undefined
+          ? { branchOutputEvaluator: speculativeBranchEvaluator }
+          : {}),
+      },
+      {
+        companyId: auth.companyId,
+        actorPrincipalId: auth.principalId,
+        idempotencyKey,
+        speculationBatchKey: body.speculationBatchKey,
+        taskId: taskId(body.taskId),
+        stepId: stepId(body.stepId),
+        envelopeId: envelopeId(body.envelopeId),
+        rootBudgetCapMicroUsd: body.rootBudgetCapMicroUsd,
+        producerPrincipalId: principalId(body.producerPrincipalId),
+        verifierPrincipalId: principalId(body.verifierPrincipalId),
+        ...(body.settlerPrincipalId !== undefined
+          ? { settlerPrincipalId: principalId(body.settlerPrincipalId) }
+          : {}),
+        ...(body.runId !== undefined ? { runId: runId(body.runId) } : {}),
+        ...(body.leaseId !== undefined ? { leaseId: leaseId(body.leaseId) } : {}),
+        ...(body.fencingEpoch !== undefined ? { fencingEpoch: body.fencingEpoch } : {}),
+        branches,
+      },
+    );
 
     return await sendCommandResult(reply, execResult, 201);
   });
@@ -1131,6 +1375,45 @@ export function registerOptimizationRoutes(
     });
 
     return await reply.code(200).send({ leases: serializeJsonSafe(execResult.result) });
+  });
+
+  app.post('/api/compute/leases/:leaseId/termination-evidence', async (request, reply) => {
+    const auth = await authenticateBearerRequest(pool, request);
+    const params = parseWithZod(LEASE_ID_PARAM_SCHEMA, request.params, 'leaseId parameter');
+    const body = parseWithZod(
+      RECORD_TERMINATION_EVIDENCE_BODY_SCHEMA,
+      normalizeEmptyBody(request.body),
+      'compute termination evidence payload',
+    );
+    const idempotencyKey = resolveIdempotencyKey(body.idempotencyKey, request);
+
+    const execResult = await recordComputeTerminationEvidence(bus, computeTerminationVerifier, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      idempotencyKey,
+      leaseId: computeLeaseId(params.leaseId),
+    });
+
+    return await sendCommandResult(reply, execResult, 201);
+  });
+
+  app.get('/api/compute/termination-evidence', async (request, reply) => {
+    const auth = await authenticateBearerRequest(pool, request);
+    const query = parseWithZod(
+      LIST_TERMINATION_EVIDENCE_QUERY_SCHEMA,
+      request.query,
+      'compute termination evidence query',
+    );
+
+    const execResult = await listComputeTerminationEvidence(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      ...(query.leaseId !== undefined ? { leaseId: computeLeaseId(query.leaseId) } : {}),
+      ...(query.nodeId !== undefined ? { nodeId: computeNodeId(query.nodeId) } : {}),
+      ...(query.limit !== undefined ? { limit: query.limit } : {}),
+    });
+
+    return await reply.code(200).send({ evidence: serializeJsonSafe(execResult.result) });
   });
 
   // ============================================================================

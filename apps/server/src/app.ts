@@ -1,6 +1,8 @@
 import type {
+  ComputeWorkerTerminationVerifierPort,
   ExperimentArmRunnerPort,
   ExperimentOutputEvaluatorPort,
+  SpeculativeExecutionRuntimeDeps,
   StagingCiVerificationPort,
   StagingPatchSandboxPort,
 } from '@opc/evolution';
@@ -14,7 +16,10 @@ import type {
   WebhookNotificationAdapter,
 } from '@opc/gateway';
 import { CommandBus } from '@opc/kernel';
-import type { DisasterRecoveryRuntimeDeps } from '@opc/operations';
+import type {
+  ContinuityDrillRuntimeDeps,
+  DisasterRecoveryRuntimeDeps,
+} from '@opc/operations';
 import { OpcError, type OpcErrorCode } from '@opc/shared';
 import Fastify, { type FastifyInstance } from 'fastify';
 import type { Pool } from 'pg';
@@ -51,12 +56,16 @@ export interface CreateOpcServerDeps {
   readonly consoleDistDir?: string;
   readonly embeddingProvider?: EmbeddingProviderPort;
   readonly modelGateway?: ModelGatewayPort;
+  readonly fallbackModelGateway?: ModelGatewayPort;
   readonly mcpGateway?: ManagedMcpGateway;
   readonly sandboxRunner?: SandboxRunnerPort;
   readonly codingRuntime?: SandboxedCodingRuntimeAdapter;
   readonly artifactStore?: LocalArtifactStore;
   readonly experimentArmRunner?: ExperimentArmRunnerPort;
   readonly experimentOutputEvaluator?: ExperimentOutputEvaluatorPort;
+  readonly computeTerminationVerifier?: ComputeWorkerTerminationVerifierPort;
+  readonly speculativeBranchEvaluator?: SpeculativeExecutionRuntimeDeps['branchOutputEvaluator'];
+  readonly continuityDeps?: ContinuityDrillRuntimeDeps;
   readonly drDeps?: DisasterRecoveryRuntimeDeps;
   readonly stagingPatchRunner?: StagingPatchSandboxPort;
   readonly stagingCiVerifier?: StagingCiVerificationPort;
@@ -150,6 +159,10 @@ export function createOpcServer(deps: CreateOpcServerDeps): FastifyInstance {
     ...(deps.embeddingProvider !== undefined
       ? { embeddingProvider: deps.embeddingProvider }
       : {}),
+    ...(deps.modelGateway !== undefined ? { modelGateway: deps.modelGateway } : {}),
+    ...(deps.fallbackModelGateway !== undefined
+      ? { fallbackModelGateway: deps.fallbackModelGateway }
+      : {}),
     ...(deps.mcpGateway !== undefined ? { mcpGateway: deps.mcpGateway } : {}),
     ...(deps.sandboxRunner !== undefined ? { sandboxRunner: deps.sandboxRunner } : {}),
     ...(deps.codingRuntime !== undefined ? { codingRuntime: deps.codingRuntime } : {}),
@@ -160,6 +173,13 @@ export function createOpcServer(deps: CreateOpcServerDeps): FastifyInstance {
     ...(deps.experimentOutputEvaluator !== undefined
       ? { experimentOutputEvaluator: deps.experimentOutputEvaluator }
       : {}),
+    ...(deps.computeTerminationVerifier !== undefined
+      ? { computeTerminationVerifier: deps.computeTerminationVerifier }
+      : {}),
+    ...(deps.speculativeBranchEvaluator !== undefined
+      ? { speculativeBranchEvaluator: deps.speculativeBranchEvaluator }
+      : {}),
+    ...(deps.continuityDeps !== undefined ? { continuityDeps: deps.continuityDeps } : {}),
     ...(deps.drDeps !== undefined ? { drDeps: deps.drDeps } : {}),
     ...(deps.stagingPatchRunner !== undefined
       ? { stagingPatchRunner: deps.stagingPatchRunner }

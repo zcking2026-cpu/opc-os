@@ -1,5 +1,8 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { lstat } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
   DIAGNOSIS_SEVERITIES,
@@ -8,6 +11,7 @@ import {
   SYSTEM_PROPOSAL_STATUSES,
   assertSystemProposalTransition,
   inspectSystemPatchFirewallAndAst,
+  type AstViolation,
   type DiagnosisSeverity,
   type EvaluationVerdict,
   type RdRuntimeState,
@@ -53,15 +57,21 @@ import {
   type SystemChangeProposalId,
 } from '@opc/shared';
 import type { PoolClient } from 'pg';
+import {
+  analyzeCandidateTreeImportFirewall,
+  type CandidateTreeImportFirewallResult,
+} from './ast-import-analyzer.js';
 import type { SystemChangeProposalRecord, SystemRollbackPlan } from './self-diagnosis.js';
 
 const execFileAsync = promisify(execFile);
 
+const DEFAULT_REPO_ROOT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const DEFAULT_STAGING_SANDBOX_IMAGE = 'python:3.11-alpine';
 const DEFAULT_STAGING_TIMEOUT_MS = 30_000;
 const DEFAULT_CI_TIMEOUT_MS = 20_000;
 const DEFAULT_MAX_LINEAGE_NODES = 4096;
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const IMAGE_REF_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._/:@-]{0,255}$/;
 const PROTOTYPE_KEY_SET: ReadonlySet<string> = new Set([
   '__proto__',
@@ -95,7 +105,96 @@ const BUILD_ATTESTATION_COLUMNS = `
   rd_cost_micro_usd, ci_cost_micro_usd, attestation_digest, recorded_at
 `;
 
-const DEFAULT_STAGING_PATCH_BUILDER_SCRIPT = [
+const COMBINED_REGRESSION_ATTESTATION_COLUMNS = `
+  id, company_id, mutex_group, covered_proposals_json, scope_baselines_json,
+  sandbox_image_digest, network_mode, prod_creds_present, firewall_passed,
+  sample_size, observed_passes, unknown_count, verdict, ci_receipt_digest,
+  verifier_principal_id, attestation_digest, recorded_at
+`;
+
+export const DEFAULT_BUILTIN_PY_BASELINE_SOURCE = [
+  'def normalize_whitespace(text: str) -> str:',
+  '    return str(text or "").strip()',
+  '',
+].join('\n');
+
+export const DEFAULT_BUILTIN_PY_REGRESSION_TESTS_PY = [
+  'import importlib.util',
+  'import os',
+  '',
+  'def _load_candidate():',
+  '    path = os.environ["OPC_CANDIDATE_PATH"]',
+  '    spec = importlib.util.spec_from_file_location("opc_candidate", path)',
+  '    assert spec is not None and spec.loader is not None',
+  '    mod = importlib.util.module_from_spec(spec)',
+  '    spec.loader.exec_module(mod)',
+  '    return mod',
+  '',
+  'def test_trims_leading_and_trailing():',
+  '    mod = _load_candidate()',
+  '    assert mod.normalize_whitespace("  hello  ") == "hello"',
+  '',
+  'def test_collapses_internal_spaces():',
+  '    mod = _load_candidate()',
+  '    assert mod.normalize_whitespace("  hello   world  ") == "hello world"',
+  '',
+  'def test_collapses_tabs_and_newlines():',
+  '    mod = _load_candidate()',
+  '    assert mod.normalize_whitespace("a\\t\\t b\\n\\nc") == "a b c"',
+  '',
+  'def test_handles_empty_and_none():',
+  '    mod = _load_candidate()',
+  '    assert mod.normalize_whitespace("") == ""',
+  '    assert mod.normalize_whitespace(None) == ""',
+  '',
+  'def test_preserves_single_token():',
+  '    mod = _load_candidate()',
+  '    assert mod.normalize_whitespace("opc-os") == "opc-os"',
+  '',
+].join('\n');
+
+export const DEFAULT_BUILTIN_TS_BASELINE_SOURCE = [
+  'export function normalizeWhitespace(text: string): string {',
+  '  return text.trim();',
+  '}',
+  '',
+].join('\n');
+
+export const DEFAULT_BUILTIN_TS_REGRESSION_TESTS_PY = [
+  'import os',
+  'import re',
+  '',
+  'def _read_candidate() -> str:',
+  '    with open(os.environ["OPC_CANDIDATE_PATH"], "r", encoding="utf-8") as f:',
+  '        return f.read()',
+  '',
+  'def test_exports_normalize_whitespace():',
+  '    src = _read_candidate()',
+  '    assert "export function normalizeWhitespace" in src',
+  '',
+  'def test_collapses_internal_whitespace():',
+  '    src = _read_candidate()',
+  '    assert ("\\\\s+" in src or "split(" in src) and "trim(" in src',
+  '',
+  'def test_no_dangerous_eval_or_env():',
+  '    src = _read_candidate()',
+  '    assert not re.search(r"\\beval\\s*\\(", src)',
+  '    assert "process.env" not in src',
+  '',
+  'def test_balanced_braces_and_parens():',
+  '    src = _read_candidate()',
+  '    assert src.count("{") == src.count("}") and src.count("{") >= 1',
+  '    assert src.count("(") == src.count(")") and src.count("(") >= 1',
+  '',
+  'def test_modified_beyond_baseline():',
+  '    src = _read_candidate()',
+  '    baseline = "export function normalizeWhitespace(text: string): string {\\n  return text.trim();\\n}"',
+  '    assert src.strip() != baseline',
+  '',
+].join('\n');
+
+export const DEFAULT_STAGING_PATCH_SCRIPT = [
+  'import difflib',
   'import json',
   'import os',
   'import re',
@@ -127,18 +226,30 @@ const DEFAULT_STAGING_PATCH_BUILDER_SCRIPT = [
   '    target_rel_path = safe_target_rel_path(str(task.get("scopeRef") or ""))',
   '    is_python = target_rel_path.endswith(".py")',
   '',
+  '    baseline_path = "/input/baseline_source.txt"',
+  '    baseline_content = ""',
+  '    has_baseline = os.path.exists(baseline_path)',
+  '    if has_baseline:',
+  '        with open(baseline_path, "r", encoding="utf-8", newline="") as f:',
+  '            baseline_content = f.read()',
+  '',
   '    if is_python:',
-  '        source_lines = [',
-  '            "def normalize_whitespace(text: str) -> str:",',
-  '            "    return \\" \\".join(str(text or \\"\\").split())",',
-  '        ]',
+  '        if not has_baseline or "def normalize_whitespace" in baseline_content or not baseline_content.strip():',
+  '            source_content = (',
+  '                "def normalize_whitespace(text: str) -> str:\\n"',
+  '                "    return \\" \\".join(str(text or \\"\\").split())\\n"',
+  '            )',
+  '        else:',
+  '            source_content = baseline_content.rstrip("\\n") + "\\n\\ndef normalize_whitespace(text: str) -> str:\\n    return \\" \\".join(str(text or \\"\\").split())\\n"',
   '    else:',
-  '        source_lines = [',
-  '            "export function normalizeWhitespace(text: string): string {",',
-  '            "  return text.trim().replace(/\\\\s+/g, \\" \\");",',
-  '            "}",',
-  '        ]',
-  '    source_content = "\\n".join(source_lines) + "\\n"',
+  '        if not has_baseline or "export function normalizeWhitespace" in baseline_content or not baseline_content.strip():',
+  '            source_content = (',
+  '                "export function normalizeWhitespace(text: string): string {\\n"',
+  '                "  return text.trim().replace(/\\\\s+/g, \\" \\");\\n"',
+  '                "}\\n"',
+  '            )',
+  '        else:',
+  '            source_content = baseline_content.rstrip("\\n") + "\\nexport function normalizeWhitespace(text: string): string {\\n  return text.trim().replace(/\\\\s+/g, \\" \\");\\n}\\n"',
   '',
   '    # Self-test inside isolated staging container',
   '    assert "normalize" in source_content',
@@ -158,20 +269,23 @@ const DEFAULT_STAGING_PATCH_BUILDER_SCRIPT = [
   '        ro_input = True',
   '',
   '    prod_creds_present = has_secret_env()',
-  '    diff_lines = [',
-  '        f"diff --git a/{target_rel_path} b/{target_rel_path}",',
-  '        "new file mode 100644",',
-  '        "--- /dev/null",',
-  '        f"+++ b/{target_rel_path}",',
-  '        f"@@ -0,0 +1,{len(source_lines)} @@",',
-  '        *[f"+{line}" for line in source_lines],',
-  '    ]',
-  '    with open("/output/source.txt", "w", encoding="utf-8") as f:',
-  '        f.write(source_content)',
-  '    with open("/output/patch.diff", "w", encoding="utf-8") as f:',
-  '        f.write("\\n".join(diff_lines) + "\\n")',
+  '    base_lines = baseline_content.splitlines(keepends=True) if has_baseline and baseline_content != "" else []',
+  '    cand_lines = source_content.splitlines(keepends=True)',
+  '    if not has_baseline or baseline_content == "":',
+  '        diff_body = list(difflib.unified_diff([], cand_lines, fromfile="/dev/null", tofile=f"b/{target_rel_path}"))',
+  '        diff_text = f"diff --git a/{target_rel_path} b/{target_rel_path}\\nnew file mode 100644\\n" + "".join(diff_body)',
+  '    else:',
+  '        diff_body = list(difflib.unified_diff(base_lines, cand_lines, fromfile=f"a/{target_rel_path}", tofile=f"b/{target_rel_path}"))',
+  '        diff_text = f"diff --git a/{target_rel_path} b/{target_rel_path}\\n" + "".join(diff_body)',
   '',
-  '    passed = egress_blocked and ro_input and (not prod_creds_present)',
+  '    with open("/output/candidate_source.txt", "w", encoding="utf-8", newline="") as f:',
+  '        f.write(source_content)',
+  '    with open("/output/source.txt", "w", encoding="utf-8", newline="") as f:',
+  '        f.write(source_content)',
+  '    with open("/output/patch.diff", "w", encoding="utf-8", newline="") as f:',
+  '        f.write(diff_text)',
+  '',
+  '    passed = egress_blocked and ro_input and (not prod_creds_present) and ("@@" in diff_text)',
   '    test_result = {',
   '        "passed": passed,',
   '        "networkMode": "none" if egress_blocked else "egress_unexpected",',
@@ -199,26 +313,270 @@ const DEFAULT_STAGING_PATCH_BUILDER_SCRIPT = [
   '    raise SystemExit(main())',
 ].join('\n');
 
+const DEFAULT_STAGING_PATCH_BUILDER_SCRIPT = DEFAULT_STAGING_PATCH_SCRIPT;
+
 const DEFAULT_CI_VERIFIER_SCRIPT = [
   'import hashlib',
   'import json',
   'import os',
+  'import re',
   'import socket',
+  'import subprocess',
+  'import sys',
+  'import tempfile',
   '',
   'SECRET_PATTERNS = (',
   '    "DATABASE_URL", "DIRECT_URL", "POSTGRES_", "PGPASSWORD", "OPC_API_TOKEN",',
   '    "OPENAI_", "ANTHROPIC_", "GEMINI_", "AWS_", "SECRET", "TOKEN",',
   '    "PASSWORD", "API_KEY", "PRIVATE_KEY", "CREDENTIAL", "CANARY",',
   ')',
+  'HUNK_RE = re.compile(r"^@@ -(\\d+)(?:,(\\d+))? \\+(\\d+)(?:,(\\d+))? @@")',
   '',
   'def has_secret_env() -> bool:',
   '    return any(any(p in k.upper() for p in SECRET_PATTERNS) for k in os.environ.keys())',
   '',
+  'def norm_rel(p: str) -> str:',
+  '    cleaned = p.strip().strip("\\"").replace("\\\\", "/")',
+  '    for pref in ("a/", "b/", "i/", "w/", "o/", "c/"):',
+  '        if cleaned.startswith(pref):',
+  '            cleaned = cleaned[len(pref):]',
+  '            break',
+  '    while cleaned.startswith("./"):',
+  '        cleaned = cleaned[2:]',
+  '    return cleaned',
+  '',
+  'def strip_header_path(raw_rest: str):',
+  '    t = raw_rest.lstrip()',
+  '    if "\\t" in t:',
+  '        t = t.split("\\t", 1)[0]',
+  '    t = t.rstrip()',
+  '    if t == "/dev/null":',
+  '        return None',
+  '    return norm_rel(t)',
+  '',
+  'def parse_diff_sections(diff_text: str):',
+  '    norm_text = diff_text.replace("\\r\\n", "\\n").replace("\\r", "\\n")',
+  '    lines = norm_text.split("\\n")',
+  '    if norm_text.endswith("\\n") and lines and lines[-1] == "":',
+  '        lines.pop()',
+  '    sections = []',
+  '    cur = None',
+  '    cur_ops = None',
+  '    cur_hdr = None',
+  '    old_rem = 0',
+  '    new_rem = 0',
+  '',
+  '    def finish_hunk():',
+  '        nonlocal cur_ops, cur_hdr',
+  '        if cur_hdr is None or cur_ops is None:',
+  '            return True',
+  '        if old_rem != 0 or new_rem != 0 or cur is None:',
+  '            return False',
+  '        cur["hunks"].append((cur_hdr[0], cur_hdr[1], cur_hdr[2], cur_hdr[3], cur_ops))',
+  '        cur_hdr = None',
+  '        cur_ops = None',
+  '        return True',
+  '',
+  '    for line in lines:',
+  '        if cur_hdr is not None:',
+  '            if line == "\\\\ No newline at end of file":',
+  '                if not cur_ops:',
+  '                    return None',
+  '                cur_ops[-1][2] = True',
+  '                continue',
+  '            if old_rem > 0 or new_rem > 0:',
+  '                if line.startswith("-"):',
+  '                    if old_rem <= 0:',
+  '                        return None',
+  '                    cur_ops.append(["-", line[1:], False])',
+  '                    old_rem -= 1',
+  '                    continue',
+  '                if line.startswith("+"):',
+  '                    if new_rem <= 0:',
+  '                        return None',
+  '                    cur_ops.append(["+", line[1:], False])',
+  '                    new_rem -= 1',
+  '                    continue',
+  '                if line.startswith(" "):',
+  '                    if old_rem <= 0 or new_rem <= 0:',
+  '                        return None',
+  '                    cur_ops.append([" ", line[1:], False])',
+  '                    old_rem -= 1',
+  '                    new_rem -= 1',
+  '                    continue',
+  '                if line == "" and old_rem > 0 and new_rem > 0:',
+  '                    cur_ops.append([" ", "", False])',
+  '                    old_rem -= 1',
+  '                    new_rem -= 1',
+  '                    continue',
+  '                return None',
+  '            if not finish_hunk():',
+  '                return None',
+  '',
+  '        if line.startswith("diff --git "):',
+  '            parts = line[len("diff --git "):].strip().split()',
+  '            gp_old = norm_rel(parts[0]) if len(parts) >= 1 else None',
+  '            gp_new = norm_rel(parts[-1]) if len(parts) >= 2 else gp_old',
+  '            cur = {"old_path": gp_old, "new_path": gp_new, "hunks": []}',
+  '            sections.append(cur)',
+  '            continue',
+  '        if line.startswith("--- "):',
+  '            p = strip_header_path(line[4:])',
+  '            if cur is None or cur["hunks"]:',
+  '                cur = {"old_path": p, "new_path": None, "hunks": []}',
+  '                sections.append(cur)',
+  '            else:',
+  '                cur["old_path"] = p',
+  '            continue',
+  '        if line.startswith("+++ "):',
+  '            p = strip_header_path(line[4:])',
+  '            if cur is None:',
+  '                cur = {"old_path": None, "new_path": p, "hunks": []}',
+  '                sections.append(cur)',
+  '            else:',
+  '                cur["new_path"] = p',
+  '            continue',
+  '        if line.startswith("@@"):',
+  '            m = HUNK_RE.match(line)',
+  '            if not m or cur is None:',
+  '                return None',
+  '            old_s = int(m.group(1))',
+  '            old_c = int(m.group(2)) if m.group(2) is not None else 1',
+  '            new_s = int(m.group(3))',
+  '            new_c = int(m.group(4)) if m.group(4) is not None else 1',
+  '            cur_hdr = (old_s, old_c, new_s, new_c)',
+  '            cur_ops = []',
+  '            old_rem = old_c',
+  '            new_rem = new_c',
+  '            continue',
+  '    if not finish_hunk():',
+  '        return None',
+  '    return sections',
+  '',
+  'def apply_unified_diff(baseline_text: str, diff_text: str, scope_ref: str):',
+  '    sections = parse_diff_sections(diff_text)',
+  '    if not sections:',
+  '        return None',
+  '    norm_scope = norm_rel(scope_ref)',
+  '    target_sec = None',
+  '    for sec in sections:',
+  '        np = sec.get("new_path")',
+  '        op = sec.get("old_path")',
+  '        if np == norm_scope or op == norm_scope:',
+  '            target_sec = sec',
+  '            break',
+  '    if target_sec is None and len(sections) == 1 and ":" in scope_ref:',
+  '        target_sec = sections[0]',
+  '    if target_sec is None or not target_sec["hunks"]:',
+  '        return None',
+  '    if target_sec.get("old_path") is None and baseline_text != "":',
+  '        return None',
+  '',
+  '    norm_base = baseline_text.replace("\\r\\n", "\\n").replace("\\r", "\\n")',
+  '    had_trailing_nl = norm_base.endswith("\\n") if norm_base else False',
+  '    base_lines = norm_base.split("\\n") if norm_base else []',
+  '    if had_trailing_nl and base_lines:',
+  '        base_lines.pop()',
+  '',
+  '    out_lines = []',
+  '    cursor = 0',
+  '    last_touched_eof = False',
+  '    last_no_nl = False',
+  '',
+  '    for old_s, old_c, _new_s, _new_c, ops in target_sec["hunks"]:',
+  '        if old_c == 0:',
+  '            start_idx = 0 if (len(base_lines) == 0 and old_s == 1) else old_s',
+  '        else:',
+  '            start_idx = old_s - 1',
+  '        if start_idx < cursor or start_idx > len(base_lines):',
+  '            return None',
+  '        while cursor < start_idx:',
+  '            out_lines.append(base_lines[cursor])',
+  '            cursor += 1',
+  '        for kind, text, no_nl in ops:',
+  '            if kind == " ":',
+  '                if cursor >= len(base_lines) or base_lines[cursor] != text:',
+  '                    return None',
+  '                out_lines.append(text)',
+  '                cursor += 1',
+  '                last_no_nl = no_nl',
+  '            elif kind == "-":',
+  '                if cursor >= len(base_lines) or base_lines[cursor] != text:',
+  '                    return None',
+  '                cursor += 1',
+  '            else:',
+  '                out_lines.append(text)',
+  '                last_no_nl = no_nl',
+  '        last_touched_eof = cursor == len(base_lines)',
+  '',
+  '    copied_tail = False',
+  '    while cursor < len(base_lines):',
+  '        out_lines.append(base_lines[cursor])',
+  '        cursor += 1',
+  '        copied_tail = True',
+  '',
+  '    if not out_lines:',
+  '        return ""',
+  '    trailing_nl = had_trailing_nl if copied_tail else ((not last_no_nl) if last_touched_eof else True)',
+  '    return "\\n".join(out_lines) + ("\\n" if trailing_nl else "")',
+  '',
+  'DISCOVERY_CODE = """',
+  'import importlib.util, json, sys',
+  'spec = importlib.util.spec_from_file_location("opc_reg_suite", "/input/regression_tests.py")',
+  'mod = importlib.util.module_from_spec(spec)',
+  'spec.loader.exec_module(mod)',
+  'cases = []',
+  'if hasattr(mod, "REGRESSION_TESTS") and isinstance(getattr(mod, "REGRESSION_TESTS"), (list, tuple)):',
+  '    for idx, entry in enumerate(mod.REGRESSION_TESTS):',
+  '        name = entry[0] if (isinstance(entry, tuple) and len(entry) == 2) else getattr(entry, "__name__", f"case_{idx}")',
+  '        cases.append({"kind": "list", "idx": idx, "name": str(name)})',
+  'else:',
+  '    for attr_name, obj in vars(mod).items():',
+  '        if attr_name.startswith("test_") and callable(obj):',
+  '            cases.append({"kind": "func", "name": attr_name})',
+  'print(json.dumps(cases))',
+  '"""',
+  '',
+  'CASE_RUNNER_CODE = """',
+  'import importlib.util, inspect, os, sys',
+  'work_dir, cand_path, kind, selector = sys.argv[1:5]',
+  'sys.path.insert(0, work_dir)',
+  'spec = importlib.util.spec_from_file_location("opc_reg_suite", "/input/regression_tests.py")',
+  'suite = importlib.util.module_from_spec(spec)',
+  'spec.loader.exec_module(suite)',
+  'if kind == "list":',
+  '    entry = suite.REGRESSION_TESTS[int(selector)]',
+  '    fn = entry[1] if (isinstance(entry, tuple) and len(entry) == 2) else entry',
+  'else:',
+  '    fn = getattr(suite, selector)',
+  'sig = inspect.signature(fn)',
+  'if len(sig.parameters) == 0:',
+  '    fn()',
+  'else:',
+  '    if cand_path.endswith(".py"):',
+  '        cspec = importlib.util.spec_from_file_location("opc_candidate", cand_path)',
+  '        cmod = importlib.util.module_from_spec(cspec)',
+  '        cspec.loader.exec_module(cmod)',
+  '        fn(cmod)',
+  '    else:',
+  '        fn(cand_path)',
+  '"""',
+  '',
+  'def safe_entry_name(raw_name: str, scope_ref: str) -> str:',
+  '    cand = os.path.basename((raw_name or "").strip().replace("\\\\", "/"))',
+  '    if not cand or cand in (".", "..") or "/" in cand or "\\\\" in cand:',
+  '        cand = os.path.basename(scope_ref.strip().replace("\\\\", "/"))',
+  '    if not cand or cand in (".", "..") or ":" in cand:',
+  '        cand = "candidate.py" if scope_ref.endswith(".py") else "candidate.txt"',
+  '    return cand',
+  '',
   'def main() -> int:',
   '    with open("/input/ci_spec.json", "r", encoding="utf-8") as f:',
   '        spec = json.load(f)',
-  '    with open("/input/patch.diff", "r", encoding="utf-8") as f:',
+  '    with open("/input/patch.diff", "r", encoding="utf-8", newline="") as f:',
   '        diff_text = f.read()',
+  '    with open("/input/baseline_source.txt", "r", encoding="utf-8", newline="") as f:',
+  '        baseline_text = f.read()',
   '',
   '    egress_blocked = False',
   '    try:',
@@ -227,42 +585,92 @@ const DEFAULT_CI_VERIFIER_SCRIPT = [
   '        egress_blocked = True',
   '',
   '    prod_creds_present = has_secret_env()',
+  '    baseline_sha = hashlib.sha256(baseline_text.encode("utf-8")).hexdigest()',
+  '    baseline_ok = (baseline_sha == spec["baselineHash"])',
   '    diff_sha = hashlib.sha256(diff_text.encode("utf-8")).hexdigest()',
   '    diff_ok = (',
   '        diff_sha == spec["diffDigest"]',
   '        and "@@" in diff_text',
-  '        and any(line.startswith("+") and not line.startswith("+++") for line in diff_text.splitlines())',
+  '        and any((ln.startswith("+") and not ln.startswith("+++")) or (ln.startswith("-") and not ln.startswith("---")) for ln in diff_text.splitlines())',
   '    )',
   '',
-  '    src_path = "/input/source.txt"',
-  '    src_ok = True',
-  '    if os.path.exists(src_path):',
-  '        with open(src_path, "r", encoding="utf-8") as f:',
-  '            src_text = f.read()',
-  '        src_sha = hashlib.sha256(src_text.encode("utf-8")).hexdigest()',
-  '        src_ok = (src_sha == spec["sourceDigest"])',
-  '        if src_ok and str(spec.get("scopeRef", "")).endswith(".py"):',
-  '            try:',
-  '                compile(src_text, str(spec.get("scopeRef", "candidate.py")), "exec")',
-  '            except SyntaxError:',
-  '                src_ok = False',
+  '    patched_source = apply_unified_diff(baseline_text, diff_text, str(spec["scopeRef"])) if (baseline_ok and diff_ok) else None',
+  '    patch_applied = patched_source is not None',
+  '    digest_ok = False',
+  '    if patch_applied:',
+  '        patched_sha = hashlib.sha256(patched_source.encode("utf-8")).hexdigest()',
+  '        digest_ok = (patched_sha == spec["sourceDigest"])',
   '',
-  '    sample_size = int(spec.get("minRequiredSamples", 1))',
-  '    if sample_size < 1:',
-  '        sample_size = 1',
-  '    passed = egress_blocked and (not prod_creds_present) and diff_ok and src_ok',
+  '    min_required = max(1, int(spec.get("minRequiredSamples", 1)))',
+  '    case_timeout_sec = max(0.25, float(spec.get("caseTimeoutMs", 3000)) / 1000.0)',
+  '    sample_size = 0',
+  '    observed_passes = 0',
+  '    unknown_count = 0',
+  '    case_logs = []',
+  '',
+  '    if egress_blocked and (not prod_creds_present) and baseline_ok and diff_ok and patch_applied and digest_ok:',
+  '        entry_name = safe_entry_name(str(spec.get("entryModuleName") or ""), str(spec.get("scopeRef") or ""))',
+  '        with tempfile.TemporaryDirectory() as work_dir:',
+  '            cand_path = os.path.join(work_dir, entry_name)',
+  '            with open(cand_path, "w", encoding="utf-8", newline="") as cf:',
+  '                cf.write(patched_source)',
+  '            child_env = dict(os.environ)',
+  '            child_env["OPC_CANDIDATE_PATH"] = cand_path',
+  '            child_env["OPC_CANDIDATE_MODULE"] = os.path.splitext(entry_name)[0]',
+  '            child_env["OPC_SCOPE_REF"] = str(spec.get("scopeRef") or "")',
+  '            child_env["OPC_BASELINE_PATH"] = "/input/baseline_source.txt"',
+  '            child_env["PYTHONDONTWRITEBYTECODE"] = "1"',
+  '            disc = subprocess.run([sys.executable, "-c", DISCOVERY_CODE], env=child_env, capture_output=True, text=True, timeout=5.0)',
+  '            if disc.returncode != 0:',
+  '                case_logs.append(f"suite_discovery_failed:{disc.stderr.strip()}")',
+  '            else:',
+  '                cases = json.loads(disc.stdout)',
+  '                for case in cases:',
+  '                    sample_size += 1',
+  '                    selector = str(case["idx"]) if case["kind"] == "list" else str(case["name"])',
+  '                    try:',
+  '                        res = subprocess.run([sys.executable, "-c", CASE_RUNNER_CODE, work_dir, cand_path, case["kind"], selector], env=child_env, capture_output=True, text=True, timeout=case_timeout_sec)',
+  '                        if res.returncode == 0:',
+  '                            observed_passes += 1',
+  '                        else:',
+  '                            err_msg = (res.stderr or res.stdout or "").strip().splitlines()',
+  '                            tail = err_msg[-1] if err_msg else f"rc={res.returncode}"',
+  '                            case_logs.append(f"FAIL:{case[\'name\']}:{tail}")',
+  '                    except subprocess.TimeoutExpired:',
+  '                        unknown_count += 1',
+  '                        case_logs.append(f"TIMEOUT:{case[\'name\']}")',
+  '',
+  '    passed = (',
+  '        egress_blocked',
+  '        and (not prod_creds_present)',
+  '        and baseline_ok',
+  '        and diff_ok',
+  '        and patch_applied',
+  '        and digest_ok',
+  '        and sample_size >= min_required',
+  '        and sample_size > 0',
+  '        and observed_passes == sample_size',
+  '        and unknown_count == 0',
+  '    )',
+  '    if passed:',
+  '        verdict = "PASS"',
+  '    elif unknown_count > 0:',
+  '        verdict = "UNKNOWN"',
+  '    else:',
+  '        verdict = "FAIL"',
+  '',
   '    result = {',
-  '        "verdict": "PASS" if passed else "FAIL",',
+  '        "verdict": verdict,',
   '        "sampleSize": sample_size,',
-  '        "observedPasses": sample_size if passed else 0,',
-  '        "unknownCount": 0,',
+  '        "observedPasses": observed_passes,',
+  '        "unknownCount": unknown_count,',
   '        "networkMode": "none" if egress_blocked else "egress_unexpected",',
   '        "prodCredsPresent": prod_creds_present,',
-  '        "logs": f"ci_ok={passed}, egress_blocked={egress_blocked}, diff_ok={diff_ok}, src_ok={src_ok}",',
+  '        "logs": f"verdict={verdict}, egress_blocked={egress_blocked}, baseline_ok={baseline_ok}, diff_ok={diff_ok}, patch_applied={patch_applied}, digest_ok={digest_ok}, sampleSize={sample_size}, observedPasses={observed_passes}, unknownCount={unknown_count}; " + " | ".join(case_logs),',
   '    }',
   '    with open("/output/ci_result.json", "w", encoding="utf-8") as f:',
   '        json.dump(result, f)',
-  '    return 0 if passed else 1',
+  '    return 0 if verdict == "PASS" else 1',
   '',
   'if __name__ == "__main__":',
   '    raise SystemExit(main())',
@@ -271,6 +679,17 @@ const DEFAULT_CI_VERIFIER_SCRIPT = [
 // ============================================================================
 // Public Ports, Inputs & Record Contracts
 // ============================================================================
+
+export interface BaselineAndRegressionSuite {
+  readonly baselineSource: string;
+  readonly regressionTestsPy: string;
+  readonly entryModuleName?: string | undefined;
+}
+
+export type ResolveBaselineAndSuiteFn = (
+  scopeRef: string,
+  baselineHash: string,
+) => Promise<BaselineAndRegressionSuite> | BaselineAndRegressionSuite;
 
 export interface StagingPatchBuildTaskSpec {
   readonly taskId?: string | undefined;
@@ -338,6 +757,10 @@ export type StagingPatchSandboxRunOutcome =
 
 export interface StagingPatchSandboxPort {
   runStagingBuild(req: StagingPatchSandboxRunRequest): Promise<StagingPatchSandboxRunOutcome>;
+  readonly sandboxRunner?: SandboxRunnerPort | undefined;
+  readonly resolveBaselineSource?:
+    | ((scopeRef: string, baselineHash: string) => Promise<string | undefined> | string | undefined)
+    | undefined;
 }
 
 export interface CreateDockerStagingPatchRunnerOptions {
@@ -347,6 +770,9 @@ export interface CreateDockerStagingPatchRunnerOptions {
   readonly defaultImage?: string | undefined;
   readonly sandboxImageDigest?: string | undefined;
   readonly defaultTimeoutMs?: number | undefined;
+  readonly resolveBaselineSource?:
+    | ((scopeRef: string, baselineHash: string) => Promise<string | undefined> | string | undefined)
+    | undefined;
 }
 
 export interface ExecuteStagingPatchBuildDeps {
@@ -354,6 +780,7 @@ export interface ExecuteStagingPatchBuildDeps {
   readonly codingRuntime?: SandboxedCodingRuntimeAdapter | undefined;
   readonly sandboxRunner?: SandboxRunnerPort | undefined;
   readonly artifactStore?: LocalArtifactStore | undefined;
+  readonly repoRootDir?: string | undefined;
 }
 
 export interface ExecuteStagingPatchBuildInput {
@@ -367,8 +794,10 @@ export interface ExecuteStagingPatchBuildInput {
   readonly extraTouchedPaths?: readonly string[] | undefined;
   readonly lineageTargetRefs?: readonly string[] | undefined;
   readonly dependenciesLockDigest?: string | undefined;
-  readonly combinedRegressionPassed?: boolean | undefined;
+  readonly combinedRegressionAttestationId?: string | undefined;
   readonly rdCostMicroUsd?: MicroUsd | undefined;
+  readonly repoRootDir?: string | undefined;
+  readonly baselineFileOverrides?: Readonly<Record<string, string>> | undefined;
 }
 
 export interface StagingBuildReceipt {
@@ -438,6 +867,10 @@ export interface StagingCiVerificationPort {
   verifyCandidateInSandbox(
     req: StagingCiVerificationRequest,
   ): Promise<StagingCiVerificationResult>;
+  readonly sandboxRunner?: SandboxRunnerPort | undefined;
+  readonly resolveBaselineSource?:
+    | ((scopeRef: string, baselineHash: string) => Promise<string | undefined> | string | undefined)
+    | undefined;
 }
 
 export interface CreateDockerStagingCiVerifierOptions {
@@ -446,12 +879,16 @@ export interface CreateDockerStagingCiVerifierOptions {
   readonly defaultImage?: string | undefined;
   readonly sandboxImageDigest?: string | undefined;
   readonly defaultTimeoutMs?: number | undefined;
+  readonly resolveBaselineAndSuite?: ResolveBaselineAndSuiteFn | undefined;
 }
+
+export type StagingCiVerifierOptions = CreateDockerStagingCiVerifierOptions;
 
 export interface VerifyStagingBuildAttestationDeps {
   readonly ciVerifier?: StagingCiVerificationPort | undefined;
   readonly sandboxRunner?: SandboxRunnerPort | undefined;
   readonly artifactStore?: LocalArtifactStore | undefined;
+  readonly repoRootDir?: string | undefined;
 }
 
 export interface VerifyStagingBuildAttestationInput {
@@ -466,10 +903,12 @@ export interface VerifyStagingBuildAttestationInput {
   readonly rdCostMicroUsd: MicroUsd;
   readonly ciCostMicroUsd: MicroUsd;
   readonly ciVerification?: StagingCiVerificationTaskSpec | undefined;
-  readonly combinedRegressionPassed?: boolean | undefined;
+  readonly combinedRegressionAttestationId?: string | undefined;
   readonly minRequiredSamples?: number | undefined;
   readonly extraTouchedPaths?: readonly string[] | undefined;
   readonly lineageTargetRefs?: readonly string[] | undefined;
+  readonly repoRootDir?: string | undefined;
+  readonly baselineFileOverrides?: Readonly<Record<string, string>> | undefined;
 }
 
 export interface BuildAttestationRecord {
@@ -512,6 +951,57 @@ export interface ListBuildAttestationsInput {
   readonly proposalId?: SystemChangeProposalId | undefined;
   readonly verdict?: EvaluationVerdict | undefined;
   readonly limit?: number | undefined;
+}
+
+export interface CombinedRegressionCoveredProposal {
+  readonly proposalId: SystemChangeProposalId;
+  readonly candidateHash: string;
+}
+
+export interface CombinedRegressionAttestationView {
+  readonly attestationId: string;
+  readonly companyId: CompanyId;
+  readonly mutexGroup: string;
+  readonly coveredProposals: readonly CombinedRegressionCoveredProposal[];
+  readonly scopeBaselines: Readonly<Record<string, string>>;
+  readonly sandboxImageDigest: string;
+  readonly networkMode: 'none';
+  readonly prodCredsPresent: false;
+  readonly firewallPassed: true;
+  readonly sampleSize: number;
+  readonly observedPasses: number;
+  readonly unknownCount: 0;
+  readonly verdict: 'PASS';
+  readonly ciReceiptDigest: string;
+  readonly verifierPrincipalId: PrincipalId;
+  readonly attestationDigest: string;
+  readonly recordedAtIso: string;
+}
+
+export interface RunCombinedRegressionAttestationDeps {
+  readonly ciVerifier?: StagingCiVerificationPort | undefined;
+  readonly sandboxRunner?: SandboxRunnerPort | undefined;
+  readonly artifactStore?: LocalArtifactStore | undefined;
+  readonly repoRootDir?: string | undefined;
+}
+
+export interface RunCombinedRegressionAttestationInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly idempotencyKey: string;
+  readonly mutexGroup: string;
+  readonly proposalIds: readonly SystemChangeProposalId[];
+  readonly minRequiredSamples?: number | undefined;
+  readonly proposalDiffs?: Readonly<Record<string, string>> | undefined;
+  readonly artifactStore?: LocalArtifactStore | undefined;
+  readonly repoRootDir?: string | undefined;
+  readonly sandboxRunner?: SandboxRunnerPort | undefined;
+  readonly baselineFileOverrides?: Readonly<Record<string, string>> | undefined;
+}
+
+export interface VerifyCombinedRegressionAttestationResult {
+  readonly valid: boolean;
+  readonly reason?: string | undefined;
 }
 
 // ============================================================================
@@ -576,6 +1066,26 @@ interface RawBuildAttestationRow {
   readonly recorded_at: Date | string;
 }
 
+interface RawCombinedRegressionAttestationRow {
+  readonly id: string;
+  readonly company_id: string;
+  readonly mutex_group: string;
+  readonly covered_proposals_json: unknown;
+  readonly scope_baselines_json: unknown;
+  readonly sandbox_image_digest: string;
+  readonly network_mode: string;
+  readonly prod_creds_present: boolean;
+  readonly firewall_passed: boolean;
+  readonly sample_size: string | number;
+  readonly observed_passes: string | number;
+  readonly unknown_count: string | number;
+  readonly verdict: string;
+  readonly ci_receipt_digest: string;
+  readonly verifier_principal_id: string;
+  readonly attestation_digest: string;
+  readonly recorded_at: Date | string;
+}
+
 // ============================================================================
 // Validation, Normalization, Hashing & Receipt Revival Helpers
 // ============================================================================
@@ -618,6 +1128,156 @@ function assertSha256Hex(value: unknown, field: string): string {
     });
   }
   return value;
+}
+
+function assertUuidField(value: unknown, field: string): string {
+  if (typeof value !== 'string') {
+    throw new OpcError('VALIDATION_ERROR', `${field} must be a UUID string`, { field });
+  }
+  const trimmed = value.trim();
+  if (!UUID_PATTERN.test(trimmed)) {
+    throw new OpcError('VALIDATION_ERROR', `${field} must be a valid UUID`, { field });
+  }
+  return trimmed;
+}
+
+function rejectRemovedInputFields(rawInput: unknown, forbiddenFields: readonly string[]): void {
+  if (typeof rawInput !== 'object' || rawInput === null) {
+    return;
+  }
+  const obj = rawInput as Record<string, unknown>;
+  for (const field of forbiddenFields) {
+    if (Object.hasOwn(obj, field) && obj[field] !== undefined) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `Caller-supplied '${field}' is no longer accepted; pass a verified combinedRegressionAttestationId instead`,
+        { field },
+      );
+    }
+  }
+}
+
+function resolveRepoRootDir(explicitRepoRootDir?: string): string {
+  if (explicitRepoRootDir !== undefined) {
+    return assertNonEmptyText(explicitRepoRootDir, 'repoRootDir');
+  }
+  return DEFAULT_REPO_ROOT_DIR;
+}
+
+function resolveTrustedBuiltinBaseline(
+  scopeRef: string,
+  baselineHash: string,
+): {
+  readonly kind: 'py' | 'ts';
+  readonly baselineSource: string;
+  readonly regressionTestsPy: string;
+  readonly entryModuleName: string;
+} | null {
+  const pyHash = sha256Hex(DEFAULT_BUILTIN_PY_BASELINE_SOURCE);
+  const tsHash = sha256Hex(DEFAULT_BUILTIN_TS_BASELINE_SOURCE);
+  const normalizedScope = scopeRef.trim().toLowerCase();
+  const prefersPython = normalizedScope.endsWith('.py');
+
+  if (prefersPython && baselineHash === pyHash) {
+    return {
+      kind: 'py',
+      baselineSource: DEFAULT_BUILTIN_PY_BASELINE_SOURCE,
+      regressionTestsPy: DEFAULT_BUILTIN_PY_REGRESSION_TESTS_PY,
+      entryModuleName: 'candidate.py',
+    };
+  }
+  if (!prefersPython && baselineHash === tsHash) {
+    return {
+      kind: 'ts',
+      baselineSource: DEFAULT_BUILTIN_TS_BASELINE_SOURCE,
+      regressionTestsPy: DEFAULT_BUILTIN_TS_REGRESSION_TESTS_PY,
+      entryModuleName: 'candidate.ts',
+    };
+  }
+  if (baselineHash === pyHash) {
+    return {
+      kind: 'py',
+      baselineSource: DEFAULT_BUILTIN_PY_BASELINE_SOURCE,
+      regressionTestsPy: DEFAULT_BUILTIN_PY_REGRESSION_TESTS_PY,
+      entryModuleName: 'candidate.py',
+    };
+  }
+  if (baselineHash === tsHash) {
+    return {
+      kind: 'ts',
+      baselineSource: DEFAULT_BUILTIN_TS_BASELINE_SOURCE,
+      regressionTestsPy: DEFAULT_BUILTIN_TS_REGRESSION_TESTS_PY,
+      entryModuleName: 'candidate.ts',
+    };
+  }
+  return null;
+}
+
+function isSafeRepoRelativeFilePath(candidate: string): boolean {
+  const norm = candidate.replaceAll('\\', '/').trim();
+  if (
+    norm.length === 0 ||
+    norm.includes(':') ||
+    norm.startsWith('/') ||
+    norm.split('/').some((seg) => seg === '..')
+  ) {
+    return false;
+  }
+  return true;
+}
+
+async function fileExistsInRepoRoot(repoRootDir: string, relPosixPath: string): Promise<boolean> {
+  if (!isSafeRepoRelativeFilePath(relPosixPath)) {
+    return false;
+  }
+  try {
+    const abs = resolve(repoRootDir, ...relPosixPath.split('/').filter((s) => s.length > 0 && s !== '.'));
+    await lstat(abs);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function resolveEffectiveBaselineOverrides(params: {
+  readonly repoRootDir: string;
+  readonly scopes: readonly { readonly scopeRef: string; readonly baselineHash: string }[];
+  readonly callerOverrides?: Readonly<Record<string, string>> | undefined;
+  readonly portBaselineResolver?:
+    | ((scopeRef: string, baselineHash: string) => Promise<string | undefined> | string | undefined)
+    | undefined;
+}): Promise<Readonly<Record<string, string>> | undefined> {
+  const merged: Record<string, string> = { ...(params.callerOverrides ?? {}) };
+  let added = params.callerOverrides !== undefined && Object.keys(params.callerOverrides).length > 0;
+
+  for (const item of params.scopes) {
+    const normScope = item.scopeRef.replaceAll('\\', '/').replace(/^\.\//, '');
+    if (!isSafeRepoRelativeFilePath(normScope) || Object.hasOwn(merged, normScope)) {
+      continue;
+    }
+    if (await fileExistsInRepoRoot(params.repoRootDir, normScope)) {
+      continue;
+    }
+    let resolvedSource: string | undefined;
+    if (params.portBaselineResolver !== undefined) {
+      const fromPort = await params.portBaselineResolver(item.scopeRef, item.baselineHash);
+      if (typeof fromPort === 'string' && sha256Hex(fromPort) === item.baselineHash) {
+        resolvedSource = fromPort;
+      }
+    }
+    if (resolvedSource === undefined) {
+      const builtin = resolveTrustedBuiltinBaseline(item.scopeRef, item.baselineHash);
+      if (builtin !== null) {
+        resolvedSource = builtin.baselineSource;
+      }
+    }
+    if (resolvedSource !== undefined) {
+      merged[normScope] = resolvedSource;
+      added = true;
+    }
+  }
+
+  return added ? merged : undefined;
 }
 
 function assertStringField(value: unknown, field: string): string {
@@ -906,6 +1566,121 @@ function reviveVerifyAttestationResult(
   };
 }
 
+function parseCoveredProposalsJson(raw: unknown):
+  | {
+      readonly ok: true;
+      readonly items: readonly CombinedRegressionCoveredProposal[];
+      readonly byProposalId: ReadonlyMap<string, string>;
+    }
+  | { readonly ok: false; readonly reason: string } {
+  if (!Array.isArray(raw) || raw.length < 2) {
+    return {
+      ok: false,
+      reason: 'Combined regression attestation covered_proposals_json must contain at least 2 proposals',
+    };
+  }
+  const items: CombinedRegressionCoveredProposal[] = [];
+  const byProposalId = new Map<string, string>();
+  for (const item of raw) {
+    if (!isPlainRecord(item)) {
+      return { ok: false, reason: 'Combined regression attestation contains non-object entry' };
+    }
+    const rawPropId = item['proposalId'];
+    const rawCandHash = item['candidateHash'];
+    if (
+      typeof rawPropId !== 'string' ||
+      !UUID_PATTERN.test(rawPropId) ||
+      typeof rawCandHash !== 'string' ||
+      !SHA256_HEX_PATTERN.test(rawCandHash.toLowerCase())
+    ) {
+      return {
+        ok: false,
+        reason: 'Combined regression attestation contains invalid proposalId or candidateHash',
+      };
+    }
+    const normId = systemChangeProposalId(rawPropId);
+    const keyLower = normId.toLowerCase();
+    const hashLower = rawCandHash.toLowerCase();
+    const prev = byProposalId.get(keyLower);
+    if (prev !== undefined) {
+      return {
+        ok: false,
+        reason: `Combined regression attestation contains duplicate proposalId '${normId}'`,
+      };
+    }
+    byProposalId.set(keyLower, hashLower);
+    items.push({ proposalId: normId, candidateHash: hashLower });
+  }
+  return { ok: true, items, byProposalId };
+}
+
+function parseScopeBaselinesJson(raw: unknown): Readonly<Record<string, string>> {
+  const rec = parseJsonRecord(raw);
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(rec).sort(([a], [b]) => compareCodeUnits(a, b))) {
+    if (typeof v === 'string' && SHA256_HEX_PATTERN.test(v)) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function mapCombinedRegressionAttestationRow(
+  row: RawCombinedRegressionAttestationRow,
+): CombinedRegressionAttestationView {
+  if (row.network_mode !== 'none' || row.prod_creds_present !== false || !row.firewall_passed) {
+    throw new OpcError(
+      'FORBIDDEN',
+      'Combined regression attestation violates sandbox isolation or firewall invariants',
+      { attestationId: row.id },
+    );
+  }
+  const parsedCovered = parseCoveredProposalsJson(row.covered_proposals_json);
+  if (!parsedCovered.ok) {
+    throw new OpcError('VALIDATION_ERROR', parsedCovered.reason, { attestationId: row.id });
+  }
+  const sampleSize = parseSafeIntColumn(row.sample_size, 'combined_regression_attestation.sample_size');
+  const observedPasses = parseSafeIntColumn(
+    row.observed_passes,
+    'combined_regression_attestation.observed_passes',
+  );
+  const unknownCount = parseSafeIntColumn(
+    row.unknown_count,
+    'combined_regression_attestation.unknown_count',
+  );
+  if (
+    row.verdict !== 'PASS' ||
+    sampleSize <= 0 ||
+    observedPasses !== sampleSize ||
+    unknownCount !== 0
+  ) {
+    throw new OpcError(
+      'FORBIDDEN',
+      'Combined regression attestation row failed strict PASS conservation check',
+      { attestationId: row.id },
+    );
+  }
+  return {
+    attestationId: row.id,
+    companyId: companyId(row.company_id),
+    mutexGroup: row.mutex_group,
+    coveredProposals: parsedCovered.items,
+    scopeBaselines: parseScopeBaselinesJson(row.scope_baselines_json),
+    sandboxImageDigest: row.sandbox_image_digest,
+    networkMode: 'none',
+    prodCredsPresent: false,
+    firewallPassed: true,
+    sampleSize,
+    observedPasses,
+    unknownCount: 0,
+    verdict: 'PASS',
+    ciReceiptDigest: row.ci_receipt_digest,
+    verifierPrincipalId: principalId(row.verifier_principal_id),
+    attestationDigest: row.attestation_digest,
+    recordedAtIso: parseTimestampColumn(row.recorded_at, 'combined_regression_attestation.recorded_at').iso,
+  };
+}
+
 function isPgUniqueViolationOnConstraint(error: unknown, constraintName: string): boolean {
   if (typeof error !== 'object' || error === null) {
     return false;
@@ -1171,6 +1946,191 @@ async function computeReverseLineageClosureInTx(
   };
 }
 
+/**
+ * Verifies inside a PostgreSQL transaction that a persisted `opc.combined_regression_attestation`
+ * record exists for `(companyId, mutexGroup, attestationId)`, passed sandbox isolation & firewall checks
+ * with `verdict = 'PASS'` and zero unknowns (`observedPasses === sampleSize > 0`), was verified by a
+ * non-agent principal, and cryptographically covers every `(proposalId, candidateHash)` in `requiredProposals`.
+ */
+export async function verifyCombinedRegressionAttestationInTx(
+  client: PoolClient,
+  targetCompanyId: CompanyId,
+  mutexGroup: string,
+  attestationId: string | undefined,
+  requiredProposals: readonly {
+    readonly proposalId: SystemChangeProposalId | string;
+    readonly candidateHash: string | null | undefined;
+  }[],
+): Promise<VerifyCombinedRegressionAttestationResult> {
+  if (typeof mutexGroup !== 'string' || mutexGroup.trim().length === 0) {
+    return { valid: false, reason: 'mutexGroup must be non-empty for combined regression verification' };
+  }
+  if (attestationId === undefined || attestationId.trim().length === 0) {
+    return {
+      valid: false,
+      reason: `Overlapping active canary rollout in mutexGroup "${mutexGroup}" requires a valid combinedRegressionAttestationId`,
+    };
+  }
+  const trimmedAttId = attestationId.trim();
+  if (!UUID_PATTERN.test(trimmedAttId)) {
+    return { valid: false, reason: 'combinedRegressionAttestationId must be a valid UUID' };
+  }
+
+  const requiredMap = new Map<string, string>();
+  for (const req of requiredProposals) {
+    const rawPropId = typeof req.proposalId === 'string' ? req.proposalId.trim() : '';
+    if (!UUID_PATTERN.test(rawPropId)) {
+      return { valid: false, reason: `Invalid proposalId in requiredProposals: ${String(req.proposalId)}` };
+    }
+    const reqHash = typeof req.candidateHash === 'string' ? req.candidateHash.toLowerCase() : '';
+    if (!SHA256_HEX_PATTERN.test(reqHash)) {
+      return {
+        valid: false,
+        reason: `Proposal ${rawPropId} lacks a valid candidateHash for combined regression verification`,
+      };
+    }
+    const keyLower = rawPropId.toLowerCase();
+    const existingHash = requiredMap.get(keyLower);
+    if (existingHash !== undefined && existingHash !== reqHash) {
+      return {
+        valid: false,
+        reason: `Conflicting candidateHash entries required for proposal ${rawPropId}`,
+      };
+    }
+    requiredMap.set(keyLower, reqHash);
+  }
+  if (requiredMap.size < 2) {
+    return {
+      valid: false,
+      reason: 'Combined regression attestation verification requires at least 2 distinct proposals',
+    };
+  }
+
+  const res = await client.query<
+    RawCombinedRegressionAttestationRow & { readonly verifier_kind: string }
+  >(
+    `SELECT cra.id, cra.company_id, cra.mutex_group, cra.covered_proposals_json, cra.scope_baselines_json,
+            cra.sandbox_image_digest, cra.network_mode, cra.prod_creds_present, cra.firewall_passed,
+            cra.sample_size, cra.observed_passes, cra.unknown_count, cra.verdict, cra.ci_receipt_digest,
+            cra.verifier_principal_id, cra.attestation_digest, cra.recorded_at,
+            p.kind AS verifier_kind
+     FROM opc.combined_regression_attestation cra
+     JOIN opc.principal p
+       ON p.company_id = cra.company_id
+      AND p.id = cra.verifier_principal_id
+     WHERE cra.company_id = $1
+       AND cra.id = $2`,
+    [targetCompanyId, trimmedAttId],
+  );
+  const row = res.rows[0];
+  if (row === undefined) {
+    return {
+      valid: false,
+      reason: `Combined regression attestation ${trimmedAttId} not found in company`,
+    };
+  }
+  if (row.verifier_kind === 'agent') {
+    return {
+      valid: false,
+      reason: `Combined regression attestation ${trimmedAttId} verifier cannot be kind agent`,
+    };
+  }
+  if (row.mutex_group !== mutexGroup) {
+    return {
+      valid: false,
+      reason: `Combined regression attestation ${trimmedAttId} mutex_group "${row.mutex_group}" does not match "${mutexGroup}"`,
+    };
+  }
+  if (row.network_mode !== 'none' || row.prod_creds_present !== false || !row.firewall_passed) {
+    return {
+      valid: false,
+      reason: `Combined regression attestation ${trimmedAttId} violated sandbox isolation or firewall invariants`,
+    };
+  }
+  const sampleSize = parseSafeIntColumn(row.sample_size, 'combined_regression_attestation.sample_size');
+  const observedPasses = parseSafeIntColumn(
+    row.observed_passes,
+    'combined_regression_attestation.observed_passes',
+  );
+  const unknownCount = parseSafeIntColumn(
+    row.unknown_count,
+    'combined_regression_attestation.unknown_count',
+  );
+  if (
+    row.verdict !== 'PASS' ||
+    unknownCount !== 0 ||
+    sampleSize <= 0 ||
+    observedPasses !== sampleSize
+  ) {
+    return {
+      valid: false,
+      reason: `Combined regression attestation ${trimmedAttId} failed strict PASS conservation (verdict=${row.verdict}, sampleSize=${sampleSize}, observedPasses=${observedPasses}, unknownCount=${unknownCount})`,
+    };
+  }
+  if (!SHA256_HEX_PATTERN.test(row.ci_receipt_digest) || !SHA256_HEX_PATTERN.test(row.attestation_digest)) {
+    return {
+      valid: false,
+      reason: `Combined regression attestation ${trimmedAttId} has invalid cryptographic digest(s)`,
+    };
+  }
+
+  const parsedCovered = parseCoveredProposalsJson(row.covered_proposals_json);
+  if (!parsedCovered.ok) {
+    return { valid: false, reason: parsedCovered.reason };
+  }
+
+  const missingOrStale: string[] = [];
+  for (const [reqProposalId, reqCandidateHash] of requiredMap.entries()) {
+    const coveredHash = parsedCovered.byProposalId.get(reqProposalId);
+    if (coveredHash === undefined || coveredHash !== reqCandidateHash) {
+      missingOrStale.push(reqProposalId);
+    }
+  }
+  if (missingOrStale.length > 0) {
+    return {
+      valid: false,
+      reason: `Combined regression attestation ${trimmedAttId} is stale or partial and does not cover required proposals (${missingOrStale.join(', ')})`,
+    };
+  }
+
+  return { valid: true };
+}
+
+function mergeUniqueStrings(
+  ...arrays: (readonly string[] | undefined)[]
+): readonly string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const arr of arrays) {
+    if (arr === undefined) {
+      continue;
+    }
+    for (const item of arr) {
+      if (!seen.has(item)) {
+        seen.add(item);
+        out.push(item);
+      }
+    }
+  }
+  return out;
+}
+
+function mergeAstViolations(
+  a: readonly AstViolation[],
+  b: readonly AstViolation[],
+): readonly AstViolation[] {
+  const merged: AstViolation[] = [];
+  const seen = new Set<string>();
+  for (const item of [...a, ...b]) {
+    const key = `${item.path ?? ''}\0${item.line}\0${item.rule}\0${item.snippet}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(item);
+    }
+  }
+  return merged;
+}
+
 async function evaluateProposalFirewallInTx(
   client: PoolClient,
   row: RawSystemChangeProposalRow,
@@ -1179,27 +2139,59 @@ async function evaluateProposalFirewallInTx(
     readonly selfReportedDomains?: readonly string[] | undefined;
     readonly extraTouchedPaths?: readonly string[] | undefined;
     readonly lineageTargetRefs?: readonly string[] | undefined;
-    readonly combinedRegressionPassed: boolean;
+    readonly targetCandidateHash: string | null;
+    readonly combinedRegressionAttestationId?: string | undefined;
+    readonly precomputedAstResult: CandidateTreeImportFirewallResult;
   },
 ): Promise<{
   readonly firewallDecision: SystemPatchFirewallDecision;
+  readonly astResult: CandidateTreeImportFirewallResult;
   readonly impactedRefs: readonly string[];
   readonly lineageComplete: boolean;
   readonly dependencyClosureHash: string;
   readonly overlappingMutexRolloutCount: number;
+  readonly combinedRegressionVerified: boolean;
+  readonly combinedRegressionReason?: string | undefined;
 }> {
   let overlappingMutexRolloutCount = 0;
+  let combinedRegressionPassed = false;
+  let combinedRegressionReason: string | undefined;
+
   if (row.mutex_group !== null) {
-    const mutexRes = await client.query<{ readonly cnt: string }>(
-      `SELECT COUNT(*)::text AS cnt
-       FROM opc.canary_rollout_state
-       WHERE company_id = $1
-         AND mutex_group = $2
-         AND proposal_id <> $3
-         AND status IN ('CANARY_ACTIVE', 'EXPANDING', 'HALTED_MIGRATION')`,
+    const mutexRes = await client.query<{
+      readonly proposal_id: string;
+      readonly candidate_hash: string | null;
+    }>(
+      `SELECT c.proposal_id, p.candidate_hash
+       FROM opc.canary_rollout_state c
+       JOIN opc.system_change_proposal p
+         ON p.company_id = c.company_id
+        AND p.id = c.proposal_id
+       WHERE c.company_id = $1
+         AND c.mutex_group = $2
+         AND c.proposal_id <> $3
+         AND c.status IN ('CANARY_ACTIVE', 'EXPANDING', 'HALTED_MIGRATION')
+       ORDER BY c.proposal_id ASC`,
       [row.company_id, row.mutex_group, row.id],
     );
-    overlappingMutexRolloutCount = Number.parseInt(mutexRes.rows[0]?.cnt ?? '0', 10);
+    overlappingMutexRolloutCount = mutexRes.rows.length;
+    if (overlappingMutexRolloutCount > 0) {
+      const verifyAtt = await verifyCombinedRegressionAttestationInTx(
+        client,
+        companyId(row.company_id),
+        row.mutex_group,
+        params.combinedRegressionAttestationId,
+        [
+          { proposalId: row.id, candidateHash: params.targetCandidateHash },
+          ...mutexRes.rows.map((r) => ({
+            proposalId: r.proposal_id,
+            candidateHash: r.candidate_hash,
+          })),
+        ],
+      );
+      combinedRegressionPassed = verifyAtt.valid;
+      combinedRegressionReason = verifyAtt.reason;
+    }
   }
 
   const extraTouched = params.extraTouchedPaths ?? [];
@@ -1217,20 +2209,25 @@ async function evaluateProposalFirewallInTx(
     combinedRegressionPassed: false,
   });
 
+  const combinedSeedPaths = mergeUniqueStrings(
+    prelim.touchedPaths,
+    params.precomputedAstResult.touchedPaths,
+  );
+
   const closure = await computeReverseLineageClosureInTx(
     client,
     companyId(row.company_id),
     row.scope_ref,
     callerLineageRefs,
     DEFAULT_MAX_LINEAGE_NODES,
-    prelim.touchedPaths,
+    combinedSeedPaths,
   );
 
   const combinedLineageTargetRefs = [
     ...new Set([row.scope_ref, ...callerLineageRefs, ...closure.impactedRefs]),
   ];
 
-  const firewallDecision = inspectSystemPatchFirewallAndAst({
+  const domainDecision = inspectSystemPatchFirewallAndAst({
     unifiedDiff: params.unifiedDiff,
     ...(params.selfReportedDomains !== undefined
       ? { selfReportedDomains: params.selfReportedDomains }
@@ -1241,15 +2238,56 @@ async function evaluateProposalFirewallInTx(
     touchedSubsystems: coupledSubsystems,
     mutexGroup: row.mutex_group,
     overlappingMutexRolloutCount,
-    combinedRegressionPassed: params.combinedRegressionPassed,
+    combinedRegressionPassed,
   });
+
+  const mergedViolatedDomains = [
+    ...new Set([
+      ...domainDecision.violatedDomains,
+      ...params.precomputedAstResult.violatedDomains,
+    ]),
+  ].sort(compareCodeUnits);
+
+  const mergedAstViolations = mergeAstViolations(
+    domainDecision.astViolations,
+    params.precomputedAstResult.astViolations,
+  );
+
+  const mergedReasons = mergeUniqueStrings(
+    domainDecision.reasons,
+    params.precomputedAstResult.reasons,
+    overlappingMutexRolloutCount > 0 && !combinedRegressionPassed && combinedRegressionReason !== undefined
+      ? [combinedRegressionReason]
+      : undefined,
+  );
+
+  const allowed =
+    domainDecision.allowed &&
+    params.precomputedAstResult.firewallPassed &&
+    (overlappingMutexRolloutCount === 0 || combinedRegressionPassed);
+
+  const firewallDecision: SystemPatchFirewallDecision = {
+    allowed,
+    code: allowed ? 'OK' : 'FORBIDDEN',
+    touchedPaths: mergeUniqueStrings(
+      domainDecision.touchedPaths,
+      params.precomputedAstResult.touchedPaths,
+    ),
+    violatedDomains: mergedViolatedDomains,
+    astViolations: mergedAstViolations,
+    coupledPairsTriggered: domainDecision.coupledPairsTriggered,
+    reasons: mergedReasons,
+  };
 
   return {
     firewallDecision,
+    astResult: params.precomputedAstResult,
     impactedRefs: closure.impactedRefs,
     lineageComplete: closure.lineageComplete,
     dependencyClosureHash: closure.dependencyClosureHash,
     overlappingMutexRolloutCount,
+    combinedRegressionVerified: combinedRegressionPassed,
+    ...(combinedRegressionReason !== undefined ? { combinedRegressionReason } : {}),
   };
 }
 
@@ -1307,10 +2345,14 @@ function buildSafeCiRunId(proposalId: string): string {
 }
 
 const RESERVED_STAGING_INPUT_FILES: ReadonlySet<string> = new Set(['task.json']);
-const RESERVED_CI_INPUT_FILES: ReadonlySet<string> = new Set([
+export const RESERVED_CI_INPUT_FILES: ReadonlySet<string> = new Set([
+  'verify.py',
+  'regression_tests.py',
+  'baseline_source.txt',
   'patch.diff',
   'ci_spec.json',
   'source.txt',
+  'candidate_source.txt',
 ]);
 
 function assertNoReservedSandboxInputFiles(
@@ -1322,8 +2364,18 @@ function assertNoReservedSandboxInputFiles(
     return;
   }
   for (const rawKey of Object.getOwnPropertyNames(inputFiles)) {
-    const normalized = rawKey.replaceAll('\\', '/').replace(/^\.\//, '').toLowerCase();
-    if (reservedLowerKeys.has(normalized) || PROTOTYPE_KEY_SET.has(normalized)) {
+    const normalized = rawKey
+      .replaceAll('\\', '/')
+      .replace(/^(?:\.\/|\/)+/, '')
+      .toLowerCase();
+    const baseSegment = normalized.includes('/') ? normalized.slice(normalized.lastIndexOf('/') + 1) : normalized;
+    if (
+      normalized.split('/').includes('..') ||
+      reservedLowerKeys.has(normalized) ||
+      reservedLowerKeys.has(baseSegment) ||
+      PROTOTYPE_KEY_SET.has(normalized) ||
+      PROTOTYPE_KEY_SET.has(baseSegment)
+    ) {
       throw new OpcError(
         'VALIDATION_ERROR',
         `${label} cannot override reserved sandbox input "${rawKey}"`,
@@ -1377,7 +2429,23 @@ export function createDockerStagingPatchRunner(
           );
         })());
 
+  const resolveStagingBaseline = async (
+    scopeRef: string,
+    baselineHash: string,
+  ): Promise<string | undefined> => {
+    if (options.resolveBaselineSource !== undefined) {
+      const custom = await options.resolveBaselineSource(scopeRef, baselineHash);
+      if (custom !== undefined && sha256Hex(custom) === baselineHash) {
+        return custom;
+      }
+      return undefined;
+    }
+    return resolveTrustedBuiltinBaseline(scopeRef, baselineHash)?.baselineSource;
+  };
+
   return {
+    ...(options.sandboxRunner !== undefined ? { sandboxRunner: options.sandboxRunner } : {}),
+    resolveBaselineSource: resolveStagingBaseline,
     async runStagingBuild(req: StagingPatchSandboxRunRequest): Promise<StagingPatchSandboxRunOutcome> {
       if (req.networkMode !== 'none') {
         throw new OpcError(
@@ -1412,6 +2480,13 @@ export function createDockerStagingPatchRunner(
       const inputFiles: Record<string, string | Uint8Array> = {
         ...(req.task.inputFiles ?? {}),
       };
+      if (inputFiles['baseline_source.txt'] === undefined) {
+        const baselineText = await resolveStagingBaseline(req.scopeRef, req.baselineHash);
+        if (baselineText !== undefined) {
+          inputFiles['baseline_source.txt'] = baselineText;
+        }
+      }
+
       let command: readonly string[];
       if (req.task.command !== undefined) {
         command = req.task.command;
@@ -1449,6 +2524,7 @@ export function createDockerStagingPatchRunner(
 
       const rawOutputs: string[] = [
         'patch.diff',
+        'candidate_source.txt',
         'source.txt',
         'test_result.json',
         'receipt.json',
@@ -1600,6 +2676,7 @@ export function createDockerStagingPatchRunner(
       ]);
       const sourceCandidates = [
         ...(sourceOutputPath !== undefined ? [sourceOutputPath] : []),
+        'candidate_source.txt',
         'source.txt',
         ...(!req.scopeRef.includes(':') ? [req.scopeRef] : []),
         ...Object.keys(buildRes.outputFiles).filter((k) => !metaOutputNames.has(k)),
@@ -1657,7 +2734,23 @@ export function createDockerStagingCiVerifier(
       ? assertPositiveSafeInt(options.defaultTimeoutMs, 'defaultTimeoutMs')
       : DEFAULT_CI_TIMEOUT_MS;
 
+  const resolveBaselineSource = async (
+    scopeRef: string,
+    baselineHash: string,
+  ): Promise<string | undefined> => {
+    if (options.resolveBaselineAndSuite !== undefined) {
+      const resolved = await options.resolveBaselineAndSuite(scopeRef, baselineHash);
+      if (typeof resolved.baselineSource === 'string' && sha256Hex(resolved.baselineSource) === baselineHash) {
+        return resolved.baselineSource;
+      }
+      return undefined;
+    }
+    return resolveTrustedBuiltinBaseline(scopeRef, baselineHash)?.baselineSource;
+  };
+
   return {
+    sandboxRunner: options.sandboxRunner,
+    resolveBaselineSource,
     async verifyCandidateInSandbox(
       req: StagingCiVerificationRequest,
     ): Promise<StagingCiVerificationResult> {
@@ -1667,6 +2760,18 @@ export function createDockerStagingCiVerifier(
         });
       }
       assertNetworkModeNoneOnTask(req.task);
+      if (req.task?.command !== undefined) {
+        throw new OpcError(
+          'FORBIDDEN',
+          'Caller command override is forbidden in clean CI verification',
+        );
+      }
+      assertNoReservedSandboxInputFiles(
+        req.task?.inputFiles,
+        RESERVED_CI_INPUT_FILES,
+        'ciVerification.inputFiles',
+      );
+
       const safeEnv = assertSafeCodingEnv({
         ...assertSafeCodingEnv(req.env),
         ...assertSafeCodingEnv(req.task?.env),
@@ -1674,16 +2779,60 @@ export function createDockerStagingCiVerifier(
 
       const image = req.task?.image?.trim() || defaultImage;
       const timeoutMs = req.task?.timeoutMs ?? defaultTimeoutMs;
-      const minRequiredSamples = req.task?.minRequiredSamples ?? 1;
+      const minRequiredSamples =
+        req.task?.minRequiredSamples !== undefined
+          ? assertPositiveSafeInt(req.task.minRequiredSamples, 'minRequiredSamples')
+          : 1;
 
-      assertNoReservedSandboxInputFiles(
-        req.task?.inputFiles,
-        RESERVED_CI_INPUT_FILES,
-        'ciVerification.inputFiles',
-      );
+      let resolvedSuite: {
+        readonly baselineSource: string;
+        readonly regressionTestsPy: string;
+        readonly entryModuleName?: string | undefined;
+      };
+      if (options.resolveBaselineAndSuite !== undefined) {
+        const custom = await options.resolveBaselineAndSuite(req.scopeRef, req.baselineHash);
+        if (
+          typeof custom !== 'object' ||
+          custom === null ||
+          typeof custom.baselineSource !== 'string' ||
+          typeof custom.regressionTestsPy !== 'string' ||
+          custom.regressionTestsPy.trim().length === 0
+        ) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            'resolveBaselineAndSuite must return baselineSource and non-empty regressionTestsPy',
+            { scopeRef: req.scopeRef },
+          );
+        }
+        if (sha256Hex(custom.baselineSource) !== req.baselineHash) {
+          throw new OpcError(
+            'CONFLICT_CAS',
+            'Verifier baselineSource SHA-256 does not match proposal baselineHash',
+            {
+              scopeRef: req.scopeRef,
+              expectedBaselineHash: req.baselineHash,
+              actualBaselineHash: sha256Hex(custom.baselineSource),
+            },
+          );
+        }
+        resolvedSuite = custom;
+      } else {
+        const builtin = resolveTrustedBuiltinBaseline(req.scopeRef, req.baselineHash);
+        if (builtin === null) {
+          throw new OpcError(
+            'CONFLICT_CAS',
+            'CI verifier cannot verify candidate: baselineHash does not match trusted built-in baseline and resolveBaselineAndSuite is omitted',
+            { scopeRef: req.scopeRef, baselineHash: req.baselineHash },
+          );
+        }
+        resolvedSuite = builtin;
+      }
 
       const inputFiles: Record<string, string | Uint8Array> = {
         ...(req.task?.inputFiles ?? {}),
+        'verify.py': DEFAULT_CI_VERIFIER_SCRIPT,
+        'regression_tests.py': resolvedSuite.regressionTestsPy,
+        'baseline_source.txt': resolvedSuite.baselineSource,
         'patch.diff': req.unifiedDiff,
         'ci_spec.json': JSON.stringify(
           {
@@ -1695,22 +2844,16 @@ export function createDockerStagingCiVerifier(
             sourceDigest: req.sourceDigest,
             dependenciesLockDigest: req.dependenciesLockDigest,
             minRequiredSamples,
+            ...(resolvedSuite.entryModuleName !== undefined
+              ? { entryModuleName: resolvedSuite.entryModuleName }
+              : {}),
           },
           null,
           2,
         ),
-        ...(req.task?.sourceContent !== undefined ? { 'source.txt': req.task.sourceContent } : {}),
       };
 
-      let command: readonly string[];
-      if (req.task?.command !== undefined) {
-        command = req.task.command;
-      } else if (inputFiles['verify.py'] !== undefined) {
-        command = ['python3', '/input/verify.py'];
-      } else {
-        inputFiles['verify.py'] = DEFAULT_CI_VERIFIER_SCRIPT;
-        command = ['python3', '/input/verify.py'];
-      }
+      const command: readonly string[] = ['python3', '/input/verify.py'];
 
       const outputFilePaths = [
         ...new Set(['ci_result.json', ...(req.task?.outputFilePaths ?? [])]),
@@ -1832,7 +2975,7 @@ export function createDockerStagingCiVerifier(
         parsed['unknownCount'],
         'ci_result.unknownCount',
       );
-      const verdict = assertValidEnum<EvaluationVerdict>(
+      const parsedVerdict = assertValidEnum<EvaluationVerdict>(
         parsed['verdict'],
         EVALUATION_VERDICT_SET,
         'ci_result.verdict',
@@ -1845,7 +2988,7 @@ export function createDockerStagingCiVerifier(
         typeof parsed['prodCredsPresent'] === 'boolean' ? parsed['prodCredsPresent'] : false;
       const logs = typeof parsed['logs'] === 'string' ? parsed['logs'] : sandboxRes.stdout;
 
-      if (sandboxRes.exitCode !== 0 && verdict === 'PASS') {
+      if (sandboxRes.exitCode !== 0 && parsedVerdict === 'PASS') {
         return {
           sampleSize,
           observedPasses: 0,
@@ -1858,11 +3001,26 @@ export function createDockerStagingCiVerifier(
         };
       }
 
+      const strictPass =
+        parsedVerdict === 'PASS' &&
+        networkMode === 'none' &&
+        prodCredsPresent === false &&
+        sampleSize >= minRequiredSamples &&
+        sampleSize > 0 &&
+        unknownCount === 0 &&
+        observedPasses === sampleSize;
+
+      const finalVerdict: EvaluationVerdict = strictPass
+        ? 'PASS'
+        : unknownCount > 0 || parsedVerdict === 'UNKNOWN'
+          ? 'UNKNOWN'
+          : 'FAIL';
+
       return {
         sampleSize,
         observedPasses,
         unknownCount,
-        verdict,
+        verdict: finalVerdict,
         networkMode,
         prodCredsPresent,
         sandboxImageDigest: effectiveImageDigest,
@@ -1907,6 +3065,7 @@ export async function executeStagingPatchBuild(
   deps: ExecuteStagingPatchBuildDeps,
   input: ExecuteStagingPatchBuildInput,
 ): Promise<CommandExecutionResult<ExecuteStagingPatchBuildResult>> {
+  rejectRemovedInputFields(input, ['combinedRegressionPassed']);
   const stagingRunner = resolveStagingRunner(deps);
   const targetProposalId = systemChangeProposalId(input.proposalId);
   const clientRequestKey = assertNonEmptyText(input.clientRequestKey, 'clientRequestKey');
@@ -1932,14 +3091,16 @@ export async function executeStagingPatchBuild(
     input.dependenciesLockDigest !== undefined
       ? assertSha256Hex(input.dependenciesLockDigest, 'dependenciesLockDigest')
       : undefined;
-  const combinedRegressionPassed = input.combinedRegressionPassed ?? false;
-  if (typeof combinedRegressionPassed !== 'boolean') {
-    throw new OpcError('VALIDATION_ERROR', 'combinedRegressionPassed must be a boolean');
-  }
+  const combinedRegressionAttestationId =
+    input.combinedRegressionAttestationId !== undefined
+      ? assertUuidField(input.combinedRegressionAttestationId, 'combinedRegressionAttestationId')
+      : undefined;
   const explicitRdCostMicroUsd =
     input.rdCostMicroUsd !== undefined
       ? assertNonNegativeMicroUsdBigInt(input.rdCostMicroUsd, 'rdCostMicroUsd')
       : undefined;
+  const repoRootDir = resolveRepoRootDir(input.repoRootDir ?? deps.repoRootDir);
+  const astSandboxRunner = deps.sandboxRunner ?? stagingRunner.sandboxRunner;
 
   const taskFingerprint = sha256Canonical({
     taskId: stagingTask.taskId ?? null,
@@ -1961,7 +3122,7 @@ export async function executeStagingPatchBuild(
     extraTouchedPaths: extraTouchedPaths ?? null,
     lineageTargetRefs: lineageTargetRefs ?? null,
     dependenciesLockDigest: explicitDepsLockDigest ?? null,
-    combinedRegressionPassed,
+    combinedRegressionAttestationId: combinedRegressionAttestationId ?? null,
     rdCostMicroUsd: explicitRdCostMicroUsd?.toString() ?? null,
     taskFingerprint,
   };
@@ -2499,6 +3660,34 @@ export async function executeStagingPatchBuild(
     return await commitUnknownAndThrow(summary);
   }
 
+  // Run multi-file candidate-tree AST & transitive import graph firewall outside DB lock
+  let precomputedAstResult: CandidateTreeImportFirewallResult | null = null;
+  if (
+    outcome.status === 'completed' &&
+    outcome.networkMode === 'none' &&
+    outcome.prodCredsPresent === false
+  ) {
+    const combinedAstExtraPaths = [
+      ...(extraTouchedPaths ?? []),
+      ...(outcome.touchedPaths ?? []),
+    ];
+    const effectiveBaselineOverrides = await resolveEffectiveBaselineOverrides({
+      repoRootDir,
+      scopes: [{ scopeRef: preparedProposal.scopeRef, baselineHash: preparedProposal.baselineHash }],
+      callerOverrides: input.baselineFileOverrides,
+      portBaselineResolver: stagingRunner.resolveBaselineSource,
+    });
+    precomputedAstResult = await analyzeCandidateTreeImportFirewall({
+      repoRootDir,
+      unifiedDiff: outcome.unifiedDiff,
+      touchedPaths: combinedAstExtraPaths,
+      ...(effectiveBaselineOverrides !== undefined
+        ? { baselineFileOverrides: effectiveBaselineOverrides }
+        : {}),
+      ...(astSandboxRunner !== undefined ? { sandboxRunner: astSandboxRunner } : {}),
+    });
+  }
+
   // Phase C: Atomic evaluation, Evolution Firewall, and persistence
   return await bus.execute<ExecuteStagingPatchBuildResult>({
     command: 'RouteOrgRequest',
@@ -2635,12 +3824,46 @@ export async function executeStagingPatchBuild(
         ...(outcome.touchedPaths ?? []),
       ];
 
+      const diffDigest = sha256Hex(outcome.unifiedDiff);
+      const sourceDigest = sha256Hex(outcome.sourceContent);
+      const dependenciesLockDigest =
+        explicitDepsLockDigest ?? sha256Hex(outcome.dependenciesLockContent ?? '');
+      const trimmedImageDigest = outcome.sandboxImageDigest.trim();
+      const targetCandidateHash =
+        trimmedImageDigest.length > 0
+          ? computeCandidateHash({
+              baselineHash: row.baseline_hash,
+              diffDigest,
+              sourceDigest,
+              dependenciesLockDigest,
+              sandboxImageDigest: trimmedImageDigest,
+            })
+          : null;
+
+      const astResultForFirewall: CandidateTreeImportFirewallResult =
+        precomputedAstResult ?? {
+          firewallPassed: false,
+          allowed: false,
+          code: 'FORBIDDEN',
+          touchedPaths: [],
+          visitedNodes: [],
+          violatedDomains: [],
+          astViolations: [],
+          unresolvedImports: [],
+          protectedDependencies: [],
+          reasons: ['ast_firewall_analysis_missing'],
+          graphOverflowed: false,
+          nodeCount: 0,
+        };
+
       const fwEval = await evaluateProposalFirewallInTx(tx.client, row, {
         unifiedDiff: outcome.unifiedDiff,
         ...(selfReportedDomains !== undefined ? { selfReportedDomains } : {}),
         ...(combinedExtraPaths.length > 0 ? { extraTouchedPaths: combinedExtraPaths } : {}),
         ...(lineageTargetRefs !== undefined ? { lineageTargetRefs } : {}),
-        combinedRegressionPassed,
+        targetCandidateHash,
+        ...(combinedRegressionAttestationId !== undefined ? { combinedRegressionAttestationId } : {}),
+        precomputedAstResult: astResultForFirewall,
       });
 
       if (!fwEval.firewallDecision.allowed) {
@@ -2655,6 +3878,8 @@ export async function executeStagingPatchBuild(
             violatedDomains: fwEval.firewallDecision.violatedDomains,
             astViolations: fwEval.firewallDecision.astViolations,
             coupledPairsTriggered: fwEval.firewallDecision.coupledPairsTriggered,
+            unresolvedImports: fwEval.astResult.unresolvedImports,
+            protectedDependencies: fwEval.astResult.protectedDependencies,
             reasons: fwEval.firewallDecision.reasons,
           },
         });
@@ -2693,10 +3918,6 @@ export async function executeStagingPatchBuild(
         });
       }
 
-      const diffDigest = sha256Hex(outcome.unifiedDiff);
-      const sourceDigest = sha256Hex(outcome.sourceContent);
-      const dependenciesLockDigest =
-        explicitDepsLockDigest ?? sha256Hex(outcome.dependenciesLockContent ?? '');
       const sandboxImageDigest = assertNonEmptyText(
         outcome.sandboxImageDigest,
         'sandboxImageDigest',
@@ -2983,6 +4204,7 @@ export async function verifyStagingBuildAttestation(
   deps: VerifyStagingBuildAttestationDeps,
   input: VerifyStagingBuildAttestationInput,
 ): Promise<CommandExecutionResult<VerifyStagingBuildAttestationResult>> {
+  rejectRemovedInputFields(input, ['combinedRegressionPassed']);
   const ciVerifier = resolveCiVerifier(deps);
   const targetProposalId = systemChangeProposalId(input.proposalId);
   const unifiedDiff = assertStringField(input.unifiedDiff, 'unifiedDiff');
@@ -2998,10 +4220,10 @@ export async function verifyStagingBuildAttestation(
   const rdCostMicroUsd = assertNonNegativeMicroUsdBigInt(input.rdCostMicroUsd, 'rdCostMicroUsd');
   const ciCostMicroUsd = assertNonNegativeMicroUsdBigInt(input.ciCostMicroUsd, 'ciCostMicroUsd');
 
-  const combinedRegressionPassed = input.combinedRegressionPassed ?? false;
-  if (typeof combinedRegressionPassed !== 'boolean') {
-    throw new OpcError('VALIDATION_ERROR', 'combinedRegressionPassed must be a boolean');
-  }
+  const combinedRegressionAttestationId =
+    input.combinedRegressionAttestationId !== undefined
+      ? assertUuidField(input.combinedRegressionAttestationId, 'combinedRegressionAttestationId')
+      : undefined;
   const minRequiredSamples =
     input.minRequiredSamples !== undefined
       ? assertPositiveSafeInt(input.minRequiredSamples, 'minRequiredSamples')
@@ -3014,10 +4236,23 @@ export async function verifyStagingBuildAttestation(
     input.lineageTargetRefs !== undefined
       ? assertStringArrayTrimmedNonEmpty(input.lineageTargetRefs, 'lineageTargetRefs')
       : undefined;
+  const repoRootDir = resolveRepoRootDir(input.repoRootDir ?? deps.repoRootDir);
+  const astSandboxRunner = deps.sandboxRunner ?? ciVerifier.sandboxRunner;
 
   if (input.ciVerification !== undefined) {
     assertNetworkModeNoneOnTask(input.ciVerification);
+    if (input.ciVerification.command !== undefined) {
+      throw new OpcError(
+        'FORBIDDEN',
+        'Caller command override is forbidden in clean CI verification',
+      );
+    }
     assertSafeCodingEnv(input.ciVerification.env);
+    assertNoReservedSandboxInputFiles(
+      input.ciVerification.inputFiles,
+      RESERVED_CI_INPUT_FILES,
+      'ciVerification.inputFiles',
+    );
   }
 
   const computedDiffDigest = sha256Hex(unifiedDiff);
@@ -3030,7 +4265,7 @@ export async function verifyStagingBuildAttestation(
     sandboxImageDigest,
     rdCostMicroUsd: rdCostMicroUsd.toString(),
     ciCostMicroUsd: ciCostMicroUsd.toString(),
-    combinedRegressionPassed,
+    combinedRegressionAttestationId: combinedRegressionAttestationId ?? null,
     minRequiredSamples,
     extraTouchedPaths: extraTouchedPaths ?? null,
     lineageTargetRefs: lineageTargetRefs ?? null,
@@ -3185,6 +4420,23 @@ export async function verifyStagingBuildAttestation(
       : { task: { minRequiredSamples } }),
   });
 
+  // Independently run multi-file candidate-tree AST & transitive import graph firewall outside DB lock
+  const effectiveBaselineOverrides = await resolveEffectiveBaselineOverrides({
+    repoRootDir,
+    scopes: [{ scopeRef: preflightProposal.scopeRef, baselineHash: preflightProposal.baselineHash }],
+    callerOverrides: input.baselineFileOverrides,
+    portBaselineResolver: ciVerifier.resolveBaselineSource,
+  });
+  const precomputedAstResult = await analyzeCandidateTreeImportFirewall({
+    repoRootDir,
+    unifiedDiff,
+    touchedPaths: [...(extraTouchedPaths ?? [])],
+    ...(effectiveBaselineOverrides !== undefined
+      ? { baselineFileOverrides: effectiveBaselineOverrides }
+      : {}),
+    ...(astSandboxRunner !== undefined ? { sandboxRunner: astSandboxRunner } : {}),
+  });
+
   // Single atomic VerifyStep transaction committing immutable BuildAttestation + proposal transition
   const commitRes = await executeWithDeniedAudit(
     async (setDeniedAudit) =>
@@ -3272,7 +4524,11 @@ export async function verifyStagingBuildAttestation(
             unifiedDiff,
             ...(extraTouchedPaths !== undefined ? { extraTouchedPaths } : {}),
             ...(lineageTargetRefs !== undefined ? { lineageTargetRefs } : {}),
-            combinedRegressionPassed,
+            targetCandidateHash: row.candidate_hash,
+            ...(combinedRegressionAttestationId !== undefined
+              ? { combinedRegressionAttestationId }
+              : {}),
+            precomputedAstResult,
           });
 
           const reportedCiCost =
@@ -3332,6 +4588,21 @@ export async function verifyStagingBuildAttestation(
             lineageImpactedRefs: [...fwEval.impactedRefs],
             lineageComplete: fwEval.lineageComplete,
             dependencyClosureHash: fwEval.dependencyClosureHash,
+            astAnalysis: {
+              nodeCount: fwEval.astResult.nodeCount,
+              graphOverflowed: fwEval.astResult.graphOverflowed,
+              visitedNodes: [...fwEval.astResult.visitedNodes],
+              unresolvedImports: fwEval.astResult.unresolvedImports.map((u) => ({
+                fromPath: u.fromPath,
+                specifier: u.specifier,
+                reason: u.reason,
+              })),
+              protectedDependencies: fwEval.astResult.protectedDependencies.map((d) => ({
+                fromPath: d.fromPath,
+                resolvedPath: d.resolvedPath,
+                domains: [...d.domains],
+              })),
+            },
             reasons: [...fwEval.firewallDecision.reasons],
           };
 
@@ -3580,4 +4851,957 @@ export async function listBuildAttestations(
     };
   }
   return execResult;
+}
+
+// ============================================================================
+// 4. Candidate-Bound Combined Regression Attestation (`VerifyStep`)
+// ============================================================================
+
+const COMBINED_REGRESSION_ALLOWED_PROPOSAL_STATUSES: ReadonlySet<SystemProposalStatus> = new Set([
+  'REVIEW',
+  'EXPERIMENT',
+  'CANARY',
+  'ACTIVE',
+]);
+
+interface CombinedProposalBuildMaterial {
+  readonly proposalId: SystemChangeProposalId;
+  readonly scopeRef: string;
+  readonly baselineHash: string;
+  readonly candidateHash: string;
+  readonly diffDigest: string;
+  readonly sourceDigest: string;
+  readonly dependenciesLockDigest: string;
+  readonly sandboxImageDigest: string;
+  readonly unifiedDiff: string;
+  readonly proposerPrincipalId: string;
+  readonly implementerPrincipalId: string;
+}
+
+function isStagingCiVerificationPort(
+  value: StagingCiVerificationPort | RunCombinedRegressionAttestationDeps,
+): value is StagingCiVerificationPort {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'verifyCandidateInSandbox' in value &&
+    typeof (value as { readonly verifyCandidateInSandbox?: unknown }).verifyCandidateInSandbox ===
+      'function'
+  );
+}
+
+function resolveCombinedCiVerifierAndDeps(
+  ciVerifierOrDeps: StagingCiVerificationPort | RunCombinedRegressionAttestationDeps,
+  input: RunCombinedRegressionAttestationInput,
+): {
+  readonly ciVerifier: StagingCiVerificationPort;
+  readonly artifactStore: LocalArtifactStore | undefined;
+  readonly repoRootDir: string;
+  readonly sandboxRunner: SandboxRunnerPort | undefined;
+} {
+  if (isStagingCiVerificationPort(ciVerifierOrDeps)) {
+    return {
+      ciVerifier: ciVerifierOrDeps,
+      artifactStore: input.artifactStore,
+      repoRootDir: resolveRepoRootDir(input.repoRootDir),
+      sandboxRunner: input.sandboxRunner ?? ciVerifierOrDeps.sandboxRunner,
+    };
+  }
+  const artifactStore = input.artifactStore ?? ciVerifierOrDeps.artifactStore;
+  const repoRootDir = resolveRepoRootDir(input.repoRootDir ?? ciVerifierOrDeps.repoRootDir);
+  const ciVerifier =
+    ciVerifierOrDeps.ciVerifier ??
+    (ciVerifierOrDeps.sandboxRunner !== undefined
+      ? createDockerStagingCiVerifier({
+          sandboxRunner: ciVerifierOrDeps.sandboxRunner,
+          ...(artifactStore !== undefined ? { artifactStore } : {}),
+        })
+      : input.sandboxRunner !== undefined
+        ? createDockerStagingCiVerifier({
+            sandboxRunner: input.sandboxRunner,
+            ...(artifactStore !== undefined ? { artifactStore } : {}),
+          })
+        : (() => {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              'runCombinedRegressionAttestation requires ciVerifier or sandboxRunner',
+            );
+          })());
+  return {
+    ciVerifier,
+    artifactStore,
+    repoRootDir,
+    sandboxRunner: input.sandboxRunner ?? ciVerifierOrDeps.sandboxRunner ?? ciVerifier.sandboxRunner,
+  };
+}
+
+async function resolveCombinedProposalsVerifyAuthContext(
+  tx: {
+    readonly client: PoolClient;
+    readonly companyId: CompanyId;
+    readonly actor: { readonly principalId: PrincipalId };
+  },
+  sortedProposalIds: readonly SystemChangeProposalId[],
+  setDeniedAudit: (entry: DeniedAuditEntry) => void,
+): Promise<PartialAuthContextOverrides> {
+  const res = await tx.client.query<{
+    readonly id: string;
+    readonly company_id: string;
+    readonly proposer_principal_id: string;
+    readonly implementer_principal_id: string;
+  }>(
+    `SELECT id, company_id, proposer_principal_id, implementer_principal_id
+     FROM opc.system_change_proposal
+     WHERE id = ANY($1::uuid[])
+     ORDER BY id ASC`,
+    [sortedProposalIds],
+  );
+  if (res.rows.length !== sortedProposalIds.length) {
+    throw new OpcError(
+      'NOT_FOUND_OR_FORBIDDEN',
+      'One or more system change proposals not found or access denied',
+    );
+  }
+  const foreignCompanies = [
+    ...new Set(res.rows.map((r) => r.company_id).filter((cid) => cid !== tx.companyId)),
+  ];
+  if (foreignCompanies.length > 0) {
+    return {
+      resource: {
+        companyId: tx.companyId,
+        nestedCompanyIds: foreignCompanies.map((cid) => companyId(cid)),
+      },
+    };
+  }
+  const actorLower = tx.actor.principalId.toLowerCase();
+  for (const r of res.rows) {
+    if (
+      actorLower === r.implementer_principal_id.toLowerCase() ||
+      actorLower === r.proposer_principal_id.toLowerCase()
+    ) {
+      setDeniedAudit({
+        companyId: tx.companyId,
+        principalId: tx.actor.principalId,
+        operation: 'VerifyStep',
+        targetType: 'combined_regression_attestation',
+        targetId: r.id,
+        reason:
+          'Separation of duties violation: combined regression verifier cannot be proposer or implementer of any covered proposal',
+        metadata: {
+          action: 'run_combined_regression_attestation',
+          proposalId: r.id,
+          proposerPrincipalId: r.proposer_principal_id,
+          implementerPrincipalId: r.implementer_principal_id,
+        },
+      });
+      return {
+        resource: {
+          companyId: tx.companyId,
+          producerPrincipalId: tx.actor.principalId,
+        },
+      };
+    }
+  }
+  return {
+    resource: {
+      companyId: tx.companyId,
+      producerPrincipalId: principalId(res.rows[0]!.implementer_principal_id),
+    },
+  };
+}
+
+async function loadAndVerifyCombinedProposalsInTx(params: {
+  readonly client: PoolClient;
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly actorKind: string;
+  readonly mutexGroup: string;
+  readonly sortedProposalIds: readonly SystemChangeProposalId[];
+  readonly proposalDiffs?: Readonly<Record<string, string>> | undefined;
+  readonly artifactStore?: LocalArtifactStore | undefined;
+  readonly expectedBindings?: Readonly<Record<string, { readonly candidateHash: string; readonly diffDigest: string }>> | undefined;
+  readonly setDeniedAudit: (entry: DeniedAuditEntry) => void;
+}): Promise<readonly CombinedProposalBuildMaterial[]> {
+  if (params.actorKind === 'agent') {
+    const reason = 'combined_regression_attestation verifier cannot be kind agent';
+    params.setDeniedAudit({
+      companyId: params.companyId,
+      principalId: params.actorPrincipalId,
+      operation: 'VerifyStep',
+      targetType: 'combined_regression_attestation',
+      targetId: params.mutexGroup,
+      reason,
+      metadata: {
+        action: 'run_combined_regression_attestation',
+        actorKind: params.actorKind,
+        proposalIds: params.sortedProposalIds,
+      },
+    });
+    throw new OpcError('FORBIDDEN', reason, { mutexGroup: params.mutexGroup });
+  }
+
+  const propRes = await params.client.query<RawSystemChangeProposalRow>(
+    `SELECT ${SYSTEM_CHANGE_PROPOSAL_COLUMNS}
+     FROM opc.system_change_proposal
+     WHERE company_id = $1 AND id = ANY($2::uuid[])
+     ORDER BY id ASC
+     FOR UPDATE`,
+    [params.companyId, params.sortedProposalIds],
+  );
+  if (propRes.rows.length !== params.sortedProposalIds.length) {
+    throw new OpcError(
+      'NOT_FOUND_OR_FORBIDDEN',
+      'One or more system change proposals not found or access denied',
+    );
+  }
+
+  const actorLower = params.actorPrincipalId.toLowerCase();
+  const scopeBaselines = new Map<string, string>();
+  const materials: CombinedProposalBuildMaterial[] = [];
+
+  for (const row of propRes.rows) {
+    if (
+      actorLower === row.proposer_principal_id.toLowerCase() ||
+      actorLower === row.implementer_principal_id.toLowerCase()
+    ) {
+      const reason =
+        'Separation of duties violation: combined regression verifier must be distinct from all proposers and implementers';
+      params.setDeniedAudit({
+        companyId: params.companyId,
+        principalId: params.actorPrincipalId,
+        operation: 'VerifyStep',
+        targetType: 'combined_regression_attestation',
+        targetId: row.id,
+        reason,
+        metadata: {
+          action: 'run_combined_regression_attestation',
+          proposalId: row.id,
+          proposerPrincipalId: row.proposer_principal_id,
+          implementerPrincipalId: row.implementer_principal_id,
+        },
+      });
+      throw new OpcError('SEPARATION_OF_DUTIES_VIOLATION', reason, { proposalId: row.id });
+    }
+
+    if (row.mutex_group !== params.mutexGroup) {
+      throw new OpcError(
+        'CONFLICT_CAS',
+        `Proposal ${row.id} belongs to mutex_group "${String(row.mutex_group)}", expected "${params.mutexGroup}"`,
+        { proposalId: row.id, expectedMutexGroup: params.mutexGroup, actualMutexGroup: row.mutex_group },
+      );
+    }
+
+    if (
+      !COMBINED_REGRESSION_ALLOWED_PROPOSAL_STATUSES.has(row.status) ||
+      row.rd_runtime_state !== 'COMPLETED' ||
+      row.candidate_hash === null ||
+      row.diff_digest === null
+    ) {
+      throw new OpcError(
+        'INVALID_STATE_TRANSITION',
+        `Proposal ${row.id} is not in a verified built state for combined regression (status=${row.status}, rdRuntimeState=${row.rd_runtime_state})`,
+        { proposalId: row.id, status: row.status, rdRuntimeState: row.rd_runtime_state },
+      );
+    }
+
+    const expectedBinding = params.expectedBindings?.[row.id];
+    if (
+      expectedBinding !== undefined &&
+      (row.candidate_hash !== expectedBinding.candidateHash ||
+        row.diff_digest !== expectedBinding.diffDigest)
+    ) {
+      throw new OpcError(
+        'CONFLICT_CAS',
+        `Proposal ${row.id} candidate_hash/diff_digest changed concurrently during combined regression verification`,
+        { proposalId: row.id },
+      );
+    }
+
+    const existingScopeBaseline = scopeBaselines.get(row.scope_ref);
+    if (existingScopeBaseline !== undefined && existingScopeBaseline !== row.baseline_hash) {
+      throw new OpcError(
+        'CONFLICT_CAS',
+        `Covered proposals for scopeRef "${row.scope_ref}" reference conflicting baseline_hash values`,
+        { scopeRef: row.scope_ref },
+      );
+    }
+    scopeBaselines.set(row.scope_ref, row.baseline_hash);
+
+    const receiptRes = await params.client.query<{ readonly build_receipt: unknown }>(
+      `SELECT result_json->'buildReceipt' AS build_receipt
+       FROM opc.command_receipt
+       WHERE company_id = $1
+         AND operation = 'RouteOrgRequest'
+         AND status = 'SUCCEEDED'
+         AND result_json->'proposal'->>'proposalId' = $2
+         AND result_json->'buildReceipt'->>'candidateHash' = $3
+       ORDER BY created_at DESC, id DESC
+       LIMIT 1`,
+      [params.companyId, row.id, row.candidate_hash],
+    );
+    const buildReceiptRec = parseJsonRecord(receiptRes.rows[0]?.build_receipt);
+
+    const attRes = await params.client.query<{
+      readonly source_digest: string;
+      readonly dependencies_lock_digest: string;
+      readonly sandbox_image_digest: string;
+    }>(
+      `SELECT source_digest, dependencies_lock_digest, sandbox_image_digest
+       FROM opc.build_attestation
+       WHERE company_id = $1
+         AND proposal_id = $2
+         AND candidate_hash = $3
+       ORDER BY recorded_at DESC, id DESC
+       LIMIT 1`,
+      [params.companyId, row.id, row.candidate_hash],
+    );
+    const attRow = attRes.rows[0];
+
+    const outboxRes = await params.client.query<{
+      readonly source_digest: string | null;
+      readonly dependencies_lock_digest: string | null;
+      readonly sandbox_image_digest: string | null;
+    }>(
+      `SELECT payload_json->>'sourceDigest' AS source_digest,
+              payload_json->>'dependenciesLockDigest' AS dependencies_lock_digest,
+              payload_json->>'sandboxImageDigest' AS sandbox_image_digest
+       FROM opc.outbox_event
+       WHERE company_id = $1
+         AND aggregate_type = 'system_change_proposal'
+         AND aggregate_id = $2
+         AND event_type = 'STAGING_BUILD_COMPLETED'
+         AND payload_json->>'candidateHash' = $3
+       ORDER BY stream_sequence DESC
+       LIMIT 1`,
+      [params.companyId, row.id, row.candidate_hash],
+    );
+    const outboxRow = outboxRes.rows[0];
+
+    const sourceDigest =
+      (typeof buildReceiptRec['sourceDigest'] === 'string'
+        ? buildReceiptRec['sourceDigest']
+        : undefined) ??
+      attRow?.source_digest ??
+      outboxRow?.source_digest ??
+      undefined;
+    const dependenciesLockDigest =
+      (typeof buildReceiptRec['dependenciesLockDigest'] === 'string'
+        ? buildReceiptRec['dependenciesLockDigest']
+        : undefined) ??
+      attRow?.dependencies_lock_digest ??
+      outboxRow?.dependencies_lock_digest ??
+      undefined;
+    const sandboxImageDigest =
+      (typeof buildReceiptRec['sandboxImageDigest'] === 'string'
+        ? buildReceiptRec['sandboxImageDigest']
+        : undefined) ??
+      attRow?.sandbox_image_digest ??
+      outboxRow?.sandbox_image_digest ??
+      undefined;
+
+    let unifiedDiff =
+      params.proposalDiffs?.[row.id] ??
+      (typeof buildReceiptRec['unifiedDiff'] === 'string'
+        ? buildReceiptRec['unifiedDiff']
+        : undefined);
+
+    if (unifiedDiff === undefined && params.artifactStore !== undefined) {
+      const storageRef =
+        typeof buildReceiptRec['diffStorageRef'] === 'string'
+          ? buildReceiptRec['diffStorageRef']
+          : `blobs/${row.diff_digest.slice(0, 2)}/${row.diff_digest}`;
+      try {
+        const bytes = await params.artifactStore.readVerified(storageRef, row.diff_digest);
+        unifiedDiff = Buffer.from(bytes).toString('utf8');
+      } catch {
+        unifiedDiff = undefined;
+      }
+    }
+
+    if (
+      unifiedDiff === undefined ||
+      unifiedDiff.trim().length === 0 ||
+      sourceDigest === undefined ||
+      !SHA256_HEX_PATTERN.test(sourceDigest) ||
+      dependenciesLockDigest === undefined ||
+      !SHA256_HEX_PATTERN.test(dependenciesLockDigest) ||
+      sandboxImageDigest === undefined ||
+      sandboxImageDigest.trim().length === 0
+    ) {
+      const reason = `Proposal ${row.id} lacks complete verified build artifacts (unifiedDiff/digests) required for combined regression CI`;
+      params.setDeniedAudit({
+        companyId: params.companyId,
+        principalId: params.actorPrincipalId,
+        operation: 'VerifyStep',
+        targetType: 'combined_regression_attestation',
+        targetId: row.id,
+        reason,
+        metadata: { action: 'run_combined_regression_attestation', proposalId: row.id },
+      });
+      throw new OpcError('CONFLICT_CAS', reason, { proposalId: row.id });
+    }
+
+    const actualDiffDigest = sha256Hex(unifiedDiff);
+    const expectedCandidateHash = computeCandidateHash({
+      baselineHash: row.baseline_hash,
+      diffDigest: actualDiffDigest,
+      sourceDigest,
+      dependenciesLockDigest,
+      sandboxImageDigest,
+    });
+    if (actualDiffDigest !== row.diff_digest || expectedCandidateHash !== row.candidate_hash) {
+      const reason = `Proposal ${row.id} unifiedDiff or digests failed cryptographic verification against stored candidate_hash/diff_digest`;
+      params.setDeniedAudit({
+        companyId: params.companyId,
+        principalId: params.actorPrincipalId,
+        operation: 'VerifyStep',
+        targetType: 'combined_regression_attestation',
+        targetId: row.id,
+        reason,
+        metadata: {
+          action: 'run_combined_regression_attestation',
+          proposalId: row.id,
+          expectedDiffDigest: row.diff_digest,
+          actualDiffDigest,
+          expectedCandidateHash: row.candidate_hash,
+          actualCandidateHash: expectedCandidateHash,
+        },
+      });
+      throw new OpcError('CONFLICT_CAS', reason, { proposalId: row.id });
+    }
+
+    materials.push({
+      proposalId: systemChangeProposalId(row.id),
+      scopeRef: row.scope_ref,
+      baselineHash: row.baseline_hash,
+      candidateHash: row.candidate_hash,
+      diffDigest: row.diff_digest,
+      sourceDigest,
+      dependenciesLockDigest,
+      sandboxImageDigest,
+      unifiedDiff,
+      proposerPrincipalId: row.proposer_principal_id,
+      implementerPrincipalId: row.implementer_principal_id,
+    });
+  }
+
+  return materials;
+}
+
+/**
+ * Executes an independent clean-sandbox combined regression verification (`VerifyStep`, strict
+ * `not_producer` SoD, agents physically forbidden) across >= 2 proposals in the same `mutexGroup`,
+ * runs the multi-file candidate-tree AST & transitive import firewall + independent Docker CI verifier
+ * with zero unknown outcomes, and persists an immutable `opc.combined_regression_attestation` row.
+ */
+export async function runCombinedRegressionAttestation(
+  bus: CommandBus,
+  ciVerifierOrDeps: StagingCiVerificationPort | RunCombinedRegressionAttestationDeps,
+  input: RunCombinedRegressionAttestationInput,
+): Promise<CommandExecutionResult<CombinedRegressionAttestationView>> {
+  const { ciVerifier, artifactStore, repoRootDir, sandboxRunner } =
+    resolveCombinedCiVerifierAndDeps(ciVerifierOrDeps, input);
+  const mutexGroup = assertNonEmptyText(input.mutexGroup, 'mutexGroup');
+  if (!Array.isArray(input.proposalIds)) {
+    throw new OpcError('VALIDATION_ERROR', 'proposalIds must be an array');
+  }
+  const uniquePropIds: SystemChangeProposalId[] = [];
+  const seenPropIds = new Set<string>();
+  for (const rawId of input.proposalIds) {
+    const validId = systemChangeProposalId(rawId);
+    const keyLower = validId.toLowerCase();
+    if (seenPropIds.has(keyLower)) {
+      throw new OpcError('VALIDATION_ERROR', `Duplicate proposalId in proposalIds: ${validId}`, {
+        proposalId: validId,
+      });
+    }
+    seenPropIds.add(keyLower);
+    uniquePropIds.push(validId);
+  }
+  if (uniquePropIds.length < 2) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      'runCombinedRegressionAttestation requires at least 2 unique proposalIds',
+      { count: uniquePropIds.length },
+    );
+  }
+  const sortedProposalIds = [...uniquePropIds].sort(compareCodeUnits);
+
+  const minRequiredSamples =
+    input.minRequiredSamples !== undefined
+      ? assertPositiveSafeInt(input.minRequiredSamples, 'minRequiredSamples')
+      : 1;
+
+  if (input.proposalDiffs !== undefined) {
+    if (!isPlainRecord(input.proposalDiffs)) {
+      throw new OpcError('VALIDATION_ERROR', 'proposalDiffs must be a plain object');
+    }
+    for (const [k, v] of Object.entries(input.proposalDiffs)) {
+      if (typeof v !== 'string') {
+        throw new OpcError('VALIDATION_ERROR', `proposalDiffs['${k}'] must be a string`);
+      }
+    }
+  }
+
+  const canonicalCombinedParams = {
+    mutexGroup,
+    proposalIds: sortedProposalIds,
+    minRequiredSamples,
+  };
+
+  // Phase 1 (Preflight): Authorize non-agent verifier + 3-role SoD + recover/verify build materials
+  const preflightRes = await executeWithDeniedAudit(
+    async (setDeniedAudit) =>
+      await bus.execute<readonly CombinedProposalBuildMaterial[]>({
+        command: 'VerifyStep',
+        companyId: input.companyId,
+        actorPrincipalId: input.actorPrincipalId,
+        idempotencyKey: `${input.idempotencyKey}:preflight`,
+        payload: {
+          action: 'run_combined_regression_preflight',
+          ...canonicalCombinedParams,
+        },
+        resolveAuthContext: async (tx) =>
+          await resolveCombinedProposalsVerifyAuthContext(tx, sortedProposalIds, setDeniedAudit),
+        handler: async (tx) => {
+          const materials = await loadAndVerifyCombinedProposalsInTx({
+            client: tx.client,
+            companyId: tx.companyId,
+            actorPrincipalId: tx.actor.principalId,
+            actorKind: tx.actor.kind,
+            mutexGroup,
+            sortedProposalIds,
+            proposalDiffs: input.proposalDiffs,
+            artifactStore,
+            setDeniedAudit,
+          });
+          return {
+            result: materials,
+            receiptResult: serializeForReceipt(materials) as readonly CombinedProposalBuildMaterial[],
+            targetType: 'combined_regression_attestation',
+            targetId: mutexGroup,
+            auditSummary: `Preflight combined regression verification authorized for mutexGroup=${mutexGroup} (${sortedProposalIds.length} proposals)`,
+          };
+        },
+      }),
+    bus,
+  );
+
+  // Handle idempotent replay without re-running external AST/CI sandboxes
+  if (preflightRes.replayed) {
+    let cachedCommit: CombinedRegressionAttestationView | null = null;
+    try {
+      const replayCheckRes = await executeWithDeniedAudit(
+        async (setDeniedAudit) =>
+          await bus.execute<CombinedRegressionAttestationView>({
+            command: 'VerifyStep',
+            companyId: input.companyId,
+            actorPrincipalId: input.actorPrincipalId,
+            idempotencyKey: `${input.idempotencyKey}:verify_replay`,
+            payload: {
+              action: 'run_combined_regression_replay',
+              ...canonicalCombinedParams,
+            },
+            resolveAuthContext: async (tx) =>
+              await resolveCombinedProposalsVerifyAuthContext(tx, sortedProposalIds, setDeniedAudit),
+            handler: async (tx) => {
+              const receiptRes = await tx.client.query<{ readonly result_json: unknown }>(
+                `SELECT result_json
+                 FROM opc.command_receipt
+                 WHERE company_id = $1
+                   AND principal_id = $2
+                   AND operation = 'VerifyStep'
+                   AND status = 'SUCCEEDED'
+                   AND idempotency_key = $3
+                 LIMIT 1`,
+                [tx.companyId, tx.actor.principalId, `${input.idempotencyKey}:verify`],
+              );
+              const found = receiptRes.rows[0];
+              if (found !== undefined) {
+                const view = found.result_json as CombinedRegressionAttestationView;
+                return {
+                  result: view,
+                  receiptResult: serializeForReceipt(view) as CombinedRegressionAttestationView,
+                  targetType: 'combined_regression_attestation',
+                  targetId: view.attestationId,
+                  auditSummary: `Replayed combined regression attestation ${view.attestationId} for mutexGroup=${mutexGroup}`,
+                };
+              }
+
+              await loadAndVerifyCombinedProposalsInTx({
+                client: tx.client,
+                companyId: tx.companyId,
+                actorPrincipalId: tx.actor.principalId,
+                actorKind: tx.actor.kind,
+                mutexGroup,
+                sortedProposalIds,
+                proposalDiffs: input.proposalDiffs,
+                artifactStore,
+                setDeniedAudit,
+              });
+
+              throw new ReplayPendingSettlementError();
+            },
+          }),
+        bus,
+      );
+      cachedCommit = replayCheckRes.result;
+    } catch (error: unknown) {
+      if (!(error instanceof ReplayPendingSettlementError)) {
+        throw error;
+      }
+    }
+
+    if (cachedCommit !== null) {
+      return {
+        commandId: preflightRes.commandId,
+        operation: 'VerifyStep',
+        companyId: preflightRes.companyId,
+        actorPrincipalId: preflightRes.actorPrincipalId,
+        replayed: true,
+        requestHash: preflightRes.requestHash,
+        result: cachedCommit,
+      };
+    }
+  }
+
+  const materials = preflightRes.result;
+
+  // Phase 2 (Outside DB Lock): Run multi-file AST & transitive import firewall on combined patches + each individual patch
+  const effectiveBaselineOverrides = await resolveEffectiveBaselineOverrides({
+    repoRootDir,
+    scopes: materials.map((m) => ({ scopeRef: m.scopeRef, baselineHash: m.baselineHash })),
+    callerOverrides: input.baselineFileOverrides,
+    portBaselineResolver: ciVerifier.resolveBaselineSource,
+  });
+
+  const combinedUnifiedDiff = `${materials.map((m) => m.unifiedDiff.trimEnd()).join('\n')}\n`;
+  const combinedAst = await analyzeCandidateTreeImportFirewall({
+    repoRootDir,
+    unifiedDiff: combinedUnifiedDiff,
+    touchedPaths: [],
+    ...(effectiveBaselineOverrides !== undefined
+      ? { baselineFileOverrides: effectiveBaselineOverrides }
+      : {}),
+    ...(sandboxRunner !== undefined ? { sandboxRunner } : {}),
+  });
+
+  if (!combinedAst.firewallPassed) {
+    const reason = `Combined regression candidate tree failed AST/import firewall: ${combinedAst.reasons.join('; ')}`;
+    await bus.recordDeniedAudit({
+      companyId: input.companyId,
+      principalId: input.actorPrincipalId,
+      operation: 'VerifyStep',
+      targetType: 'combined_regression_attestation',
+      targetId: mutexGroup,
+      reason,
+      metadata: {
+        action: 'run_combined_regression_attestation',
+        proposalIds: sortedProposalIds,
+        violatedDomains: combinedAst.violatedDomains,
+        astViolations: combinedAst.astViolations,
+        unresolvedImports: combinedAst.unresolvedImports,
+        protectedDependencies: combinedAst.protectedDependencies,
+      },
+    });
+    throw new OpcError('FORBIDDEN', reason, {
+      mutexGroup,
+      proposalIds: sortedProposalIds,
+      reasons: combinedAst.reasons,
+    });
+  }
+
+  // Also check each proposal individually via AST firewall + coupled domain rules
+  const touchedSubsystemsCombined: string[] = [];
+  for (const m of materials) {
+    const singleAst = await analyzeCandidateTreeImportFirewall({
+      repoRootDir,
+      unifiedDiff: m.unifiedDiff,
+      touchedPaths: [],
+      ...(effectiveBaselineOverrides !== undefined
+        ? { baselineFileOverrides: effectiveBaselineOverrides }
+        : {}),
+      ...(sandboxRunner !== undefined ? { sandboxRunner } : {}),
+    });
+    const singleDomain = inspectSystemPatchFirewallAndAst({
+      unifiedDiff: m.unifiedDiff,
+      lineageTargetRefs: [m.scopeRef],
+      lineageClosureComplete: true,
+      mutexGroup,
+      overlappingMutexRolloutCount: 0,
+      combinedRegressionPassed: false,
+    });
+    if (!singleAst.firewallPassed || !singleDomain.allowed) {
+      const reasons = mergeUniqueStrings(singleAst.reasons, singleDomain.reasons);
+      const reason = `Proposal ${m.proposalId} failed combined regression firewall: ${reasons.join('; ')}`;
+      await bus.recordDeniedAudit({
+        companyId: input.companyId,
+        principalId: input.actorPrincipalId,
+        operation: 'VerifyStep',
+        targetType: 'combined_regression_attestation',
+        targetId: m.proposalId,
+        reason,
+        metadata: {
+          action: 'run_combined_regression_attestation',
+          proposalId: m.proposalId,
+          violatedDomains: mergeUniqueStrings(singleAst.violatedDomains, singleDomain.violatedDomains),
+          astViolations: mergeAstViolations(singleAst.astViolations, singleDomain.astViolations),
+        },
+      });
+      throw new OpcError('FORBIDDEN', reason, { proposalId: m.proposalId, mutexGroup, reasons });
+    }
+    touchedSubsystemsCombined.push(m.scopeRef);
+  }
+
+  // Run independent clean-sandbox CI verification for every proposal in the combined batch
+  let totalSampleSize = 0;
+  let totalObservedPasses = 0;
+  const imageDigests: string[] = [];
+  const perProposalReceipts: Record<string, unknown>[] = [];
+
+  for (const m of materials) {
+    const ciRes = await ciVerifier.verifyCandidateInSandbox({
+      companyId: input.companyId,
+      proposalId: m.proposalId,
+      scopeRef: m.scopeRef,
+      baselineHash: m.baselineHash,
+      candidateHash: m.candidateHash,
+      unifiedDiff: m.unifiedDiff,
+      diffDigest: m.diffDigest,
+      sourceDigest: m.sourceDigest,
+      dependenciesLockDigest: m.dependenciesLockDigest,
+      sandboxImageDigest: m.sandboxImageDigest,
+      networkMode: 'none',
+      env: {},
+      task: {
+        minRequiredSamples,
+      },
+    });
+
+    if (ciRes.networkMode !== 'none' || ciRes.prodCredsPresent !== false) {
+      const reason = `Combined regression CI violated sandbox isolation invariants for proposal ${m.proposalId}`;
+      await bus.recordDeniedAudit({
+        companyId: input.companyId,
+        principalId: input.actorPrincipalId,
+        operation: 'VerifyStep',
+        targetType: 'combined_regression_attestation',
+        targetId: m.proposalId,
+        reason,
+        metadata: {
+          action: 'run_combined_regression_attestation',
+          networkMode: ciRes.networkMode,
+          prodCredsPresent: ciRes.prodCredsPresent,
+        },
+      });
+      throw new OpcError('FORBIDDEN', reason, { proposalId: m.proposalId, mutexGroup });
+    }
+
+    const sSize = assertNonNegativeSafeInt(ciRes.sampleSize, 'ciResult.sampleSize');
+    const oPasses = assertNonNegativeSafeInt(ciRes.observedPasses, 'ciResult.observedPasses');
+    const uCount = assertNonNegativeSafeInt(ciRes.unknownCount, 'ciResult.unknownCount');
+    if (uCount > sSize || oPasses > sSize - uCount) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `Closed sample conservation violated during combined regression CI for proposal ${m.proposalId}`,
+        { proposalId: m.proposalId, sampleSize: sSize, observedPasses: oPasses, unknownCount: uCount },
+      );
+    }
+
+    if (
+      ciRes.verdict !== 'PASS' ||
+      uCount !== 0 ||
+      sSize < minRequiredSamples ||
+      sSize <= 0 ||
+      oPasses !== sSize
+    ) {
+      throw new OpcError(
+        'CONFLICT_CAS',
+        `Combined regression CI failed for proposal ${m.proposalId}: verdict=${ciRes.verdict}, sampleSize=${sSize}, observedPasses=${oPasses}, unknownCount=${uCount}${ciRes.logs ? ` (${ciRes.logs})` : ''}`,
+        {
+          proposalId: m.proposalId,
+          mutexGroup,
+          verdict: ciRes.verdict,
+          sampleSize: sSize,
+          observedPasses: oPasses,
+          unknownCount: uCount,
+        },
+      );
+    }
+
+    totalSampleSize += sSize;
+    totalObservedPasses += oPasses;
+    imageDigests.push(assertNonEmptyText(ciRes.sandboxImageDigest || m.sandboxImageDigest, 'sandboxImageDigest'));
+    perProposalReceipts.push({
+      proposalId: m.proposalId,
+      candidateHash: m.candidateHash,
+      scopeRef: m.scopeRef,
+      baselineHash: m.baselineHash,
+      sampleSize: sSize,
+      observedPasses: oPasses,
+      unknownCount: uCount,
+      verdict: ciRes.verdict,
+      sandboxImageDigest: imageDigests[imageDigests.length - 1],
+    });
+  }
+
+  const uniqueImageDigests = [...new Set(imageDigests)].sort(compareCodeUnits);
+  const effectiveSandboxImageDigest =
+    uniqueImageDigests.length === 1
+      ? uniqueImageDigests[0]!
+      : `multi:${sha256Canonical(uniqueImageDigests)}`;
+
+  const ciReceiptDigest = sha256Canonical({
+    mutexGroup,
+    firewallPassed: true,
+    astVisitedNodes: combinedAst.visitedNodes,
+    touchedPaths: combinedAst.touchedPaths,
+    perProposalReceipts,
+  });
+
+  const expectedBindings: Record<string, { readonly candidateHash: string; readonly diffDigest: string }> = {};
+  for (const m of materials) {
+    expectedBindings[m.proposalId] = {
+      candidateHash: m.candidateHash,
+      diffDigest: m.diffDigest,
+    };
+  }
+
+  // Phase 3 (Single atomic VerifyStep commit): Re-lock & persist immutable opc.combined_regression_attestation
+  return await executeWithDeniedAudit(
+    async (setDeniedAudit) =>
+      await bus.execute<CombinedRegressionAttestationView>({
+        command: 'VerifyStep',
+        companyId: input.companyId,
+        actorPrincipalId: input.actorPrincipalId,
+        idempotencyKey: `${input.idempotencyKey}:verify`,
+        payload: {
+          action: 'run_combined_regression_commit',
+          ...canonicalCombinedParams,
+          ciReceiptDigest,
+          sampleSize: totalSampleSize,
+          observedPasses: totalObservedPasses,
+        },
+        resolveAuthContext: async (tx) =>
+          await resolveCombinedProposalsVerifyAuthContext(tx, sortedProposalIds, setDeniedAudit),
+        handler: async (tx) => {
+          const lockedMaterials = await loadAndVerifyCombinedProposalsInTx({
+            client: tx.client,
+            companyId: tx.companyId,
+            actorPrincipalId: tx.actor.principalId,
+            actorKind: tx.actor.kind,
+            mutexGroup,
+            sortedProposalIds,
+            proposalDiffs: input.proposalDiffs,
+            artifactStore,
+            expectedBindings,
+            setDeniedAudit,
+          });
+
+          const coveredProposals: CombinedRegressionCoveredProposal[] = lockedMaterials
+            .map((m) => ({
+              proposalId: m.proposalId,
+              candidateHash: m.candidateHash,
+            }))
+            .sort((a, b) => compareCodeUnits(a.proposalId, b.proposalId));
+
+          const scopeBaselines: Record<string, string> = {};
+          for (const m of [...lockedMaterials].sort((a, b) => compareCodeUnits(a.scopeRef, b.scopeRef))) {
+            scopeBaselines[m.scopeRef] = m.baselineHash;
+          }
+
+          const attestationIdValue = randomUUID();
+          const attestationDigest = sha256Canonical({
+            companyId: tx.companyId,
+            mutexGroup,
+            coveredProposals,
+            scopeBaselines,
+            sandboxImageDigest: effectiveSandboxImageDigest,
+            networkMode: 'none',
+            prodCredsPresent: false,
+            firewallPassed: true,
+            sampleSize: totalSampleSize,
+            observedPasses: totalObservedPasses,
+            unknownCount: 0,
+            verdict: 'PASS',
+            ciReceiptDigest,
+            verifierPrincipalId: tx.actor.principalId,
+          });
+
+          const attRes = await tx.client.query<RawCombinedRegressionAttestationRow>(
+            `INSERT INTO opc.combined_regression_attestation (
+               id, company_id, mutex_group, covered_proposals_json, scope_baselines_json,
+               sandbox_image_digest, network_mode, prod_creds_present, firewall_passed,
+               sample_size, observed_passes, unknown_count, verdict, ci_receipt_digest,
+               verifier_principal_id, attestation_digest, recorded_at
+             ) VALUES (
+               $1, $2, $3, $4::jsonb, $5::jsonb,
+               $6, 'none', false, true,
+               $7, $8, 0, 'PASS', $9,
+               $10, $11, $12::timestamptz
+             )
+             RETURNING ${COMBINED_REGRESSION_ATTESTATION_COLUMNS}`,
+            [
+              attestationIdValue,
+              tx.companyId,
+              mutexGroup,
+              canonicalizeJson(coveredProposals),
+              canonicalizeJson(scopeBaselines),
+              effectiveSandboxImageDigest,
+              totalSampleSize,
+              totalObservedPasses,
+              ciReceiptDigest,
+              tx.actor.principalId,
+              attestationDigest,
+              tx.nowIso,
+            ],
+          );
+
+          const attestationView = mapCombinedRegressionAttestationRow(attRes.rows[0]!);
+
+          return {
+            result: attestationView,
+            receiptResult: serializeForReceipt(attestationView) as CombinedRegressionAttestationView,
+            targetType: 'combined_regression_attestation',
+            targetId: attestationView.attestationId,
+            auditSummary: `Recorded combined regression attestation ${attestationView.attestationId} for mutexGroup=${mutexGroup} covering ${coveredProposals.length} proposals`,
+            auditMetadata: {
+              attestationId: attestationView.attestationId,
+              mutexGroup,
+              proposalIds: coveredProposals.map((p) => p.proposalId),
+              sampleSize: attestationView.sampleSize,
+              observedPasses: attestationView.observedPasses,
+              unknownCount: attestationView.unknownCount,
+              ciReceiptDigest,
+            },
+            events: [
+              {
+                eventType: 'COMBINED_REGRESSION_ATTESTATION_RECORDED',
+                aggregateType: 'combined_regression_attestation',
+                aggregateId: attestationView.attestationId,
+                correlationKey: mutexGroup,
+                payload: {
+                  attestationId: attestationView.attestationId,
+                  mutexGroup: attestationView.mutexGroup,
+                  coveredProposals: attestationView.coveredProposals,
+                  scopeBaselines: attestationView.scopeBaselines,
+                  sandboxImageDigest: attestationView.sandboxImageDigest,
+                  networkMode: attestationView.networkMode,
+                  prodCredsPresent: attestationView.prodCredsPresent,
+                  firewallPassed: attestationView.firewallPassed,
+                  sampleSize: attestationView.sampleSize,
+                  observedPasses: attestationView.observedPasses,
+                  unknownCount: attestationView.unknownCount,
+                  verdict: attestationView.verdict,
+                  ciReceiptDigest: attestationView.ciReceiptDigest,
+                  verifierPrincipalId: attestationView.verifierPrincipalId,
+                  attestationDigest: attestationView.attestationDigest,
+                  recordedAtIso: attestationView.recordedAtIso,
+                },
+              },
+            ],
+          };
+        },
+      }),
+    bus,
+  );
 }

@@ -8,7 +8,9 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { runCli } from '../../apps/cli/src/cli.js';
 import { createOpcServer } from '../../apps/server/src/app.js';
 import {
+  DEFAULT_BUILTIN_TS_BASELINE_SOURCE,
   createSystemChangeProposal,
+  registerSystemScopeBaseline,
   runSelfDiagnosisScan,
 } from '../../packages/evolution/src/index.js';
 import { DockerSandboxRunner, LocalArtifactStore } from '../../packages/gateway/src/index.js';
@@ -65,32 +67,6 @@ function listManagedContainersByPrefix(prefix: string): string {
   ).trim();
 }
 
-function makeCleanPythonBuildScript(scopeRef: string, contentLines: readonly string[]): string {
-  return [
-    'import json',
-    'with open("/input/task.json", "r", encoding="utf-8") as f:',
-    '    task = json.load(f)',
-    `lines = ${JSON.stringify(contentLines)}`,
-    'src = "\\n".join(lines) + "\\n"',
-    'diff = "\\n".join([',
-    `    "diff --git a/${scopeRef} b/${scopeRef}",`,
-    '    "new file mode 100644",',
-    '    "--- /dev/null",',
-    `    "+++ b/${scopeRef}",`,
-    '    f"@@ -0,0 +1,{len(lines)} @@",',
-    '    *[f"+{ln}" for ln in lines],',
-    ']) + "\\n"',
-    'with open("/output/source.txt", "w", encoding="utf-8") as f:',
-    '    f.write(src)',
-    'with open("/output/patch.diff", "w", encoding="utf-8") as f:',
-    '    f.write(diff)',
-    'with open("/output/test_result.json", "w", encoding="utf-8") as f:',
-    '    json.dump({"passed": True, "networkMode": "none", "prodCredsPresent": False}, f)',
-    'with open("/output/receipt.json", "w", encoding="utf-8") as f:',
-    '    json.dump({"status": "completed", "clientRequestKey": str(task["clientRequestKey"]), "touchedPaths": ["' + scopeRef + '"]}, f)',
-  ].join('\n');
-}
-
 async function seedTenantSignalAndProposal(
   pool: Parameters<Parameters<typeof withIsolatedTestDb>[1]>[0],
   bus: CommandBus,
@@ -101,7 +77,13 @@ async function seedTenantSignalAndProposal(
     readonly implementerPrincipalId: PrincipalId;
     readonly keyPrefix: string;
   },
-): Promise<{ readonly findingId: string; readonly proposalId: string; readonly baselineHash: string }> {
+): Promise<{
+  readonly findingId: string;
+  readonly proposalId: string;
+  readonly baselineHash: string;
+  readonly envelopeId: string;
+  readonly usageEntryId: string;
+}> {
   const env = await openEnvelope(bus, {
     companyId: params.companyId,
     actorPrincipalId: params.founderPrincipalId,
@@ -115,13 +97,14 @@ async function seedTenantSignalAndProposal(
     label: `${params.keyPrefix}-usage-env`,
     capMicroUsd: microUsd(2_000_000n),
   });
+  const usageEntryId = randomUUID();
   await pool.query(
     `INSERT INTO opc.usage_entry (
        company_id, id, envelope_id, provider_account, bill_line, amount, model_name, principal_id
      ) VALUES ($1, $2, $3, 'openai:main', $4, 320000, 'gpt-4o-heavy', $5)`,
     [
       params.companyId,
-      randomUUID(),
+      usageEntryId,
       env.result.envelopeId,
       `${params.keyPrefix}-bill`,
       params.proposerPrincipalId,
@@ -148,7 +131,17 @@ async function seedTenantSignalAndProposal(
     costAnomalyThresholdMicroUsd: microUsd(100_000n),
   });
   const finding = scanRes.result.findings[0]!;
-  const baselineHash = sha256Hex(`${params.keyPrefix}-baseline`);
+  const baselineHash = sha256Hex(DEFAULT_BUILTIN_TS_BASELINE_SOURCE);
+  const scopeRef = 'packages/runtime/src/context/clean-norm.ts';
+
+  await registerSystemScopeBaseline(bus, {
+    companyId: params.companyId,
+    actorPrincipalId: params.founderPrincipalId,
+    idempotencyKey: `${params.keyPrefix}-baseline-reg`,
+    scopeRef,
+    baselineHash,
+    activeReleaseRef: 'v1.3.0',
+  });
 
   const prop = await createSystemChangeProposal(bus, {
     companyId: params.companyId,
@@ -158,7 +151,7 @@ async function seedTenantSignalAndProposal(
     title: `Optimize ${params.keyPrefix}`,
     baseRelease: 'v1.3.0',
     baselineHash,
-    scopeRef: 'packages/runtime/src/context/clean-norm.ts',
+    scopeRef,
     mutexGroup: `${params.keyPrefix}-mutex`,
     riskLevel: 'MEDIUM',
     evidenceRefs: [...finding.evidenceRefs],
@@ -178,6 +171,8 @@ async function seedTenantSignalAndProposal(
     findingId: finding.findingId,
     proposalId: prop.result.proposalId,
     baselineHash,
+    envelopeId: env.result.envelopeId,
+    usageEntryId,
   };
 }
 
@@ -305,15 +300,20 @@ describe('M7 Task 6: Control Plane M7 Self-R&D API, opc CLI & Founder Console v1
         const bogusUuid = 'not-a-uuid';
         const randUuid = randomUUID();
 
-        // 1. All 14 endpoints return 401 UNAUTHORIZED when unauthenticated
+        // 1. All M7 endpoints (including Batch 4 baselines, combined-regressions, cost-measurements, runtime/route) return 401 UNAUTHORIZED when unauthenticated
         const unauthChecks: Array<{ method: 'GET' | 'POST'; path: string; body?: unknown }> = [
           { method: 'POST', path: '/api/self-rd/diagnose', body: { idempotencyKey: 'u1' } },
           { method: 'GET', path: '/api/self-rd/findings' },
+          { method: 'POST', path: '/api/self-rd/baselines', body: {} },
+          { method: 'GET', path: '/api/self-rd/baselines' },
           { method: 'POST', path: '/api/self-rd/proposals', body: {} },
           { method: 'GET', path: '/api/self-rd/proposals' },
           { method: 'POST', path: `/api/self-rd/proposals/${randUuid}/build`, body: {} },
           { method: 'POST', path: `/api/self-rd/proposals/${randUuid}/verify`, body: {} },
           { method: 'GET', path: '/api/self-rd/attestations' },
+          { method: 'POST', path: '/api/self-rd/combined-regressions', body: {} },
+          { method: 'POST', path: '/api/self-rd/cost-measurements', body: {} },
+          { method: 'GET', path: '/api/self-rd/cost-measurements' },
           { method: 'POST', path: `/api/self-rd/proposals/${randUuid}/decisions`, body: {} },
           { method: 'GET', path: '/api/self-rd/decisions' },
           { method: 'GET', path: '/api/self-rd/rollouts' },
@@ -321,6 +321,7 @@ describe('M7 Task 6: Control Plane M7 Self-R&D API, opc CLI & Founder Console v1
           { method: 'GET', path: '/api/self-rd/telemetry' },
           { method: 'POST', path: `/api/self-rd/rollouts/${randUuid}/rollback`, body: {} },
           { method: 'GET', path: '/api/self-rd/rollbacks' },
+          { method: 'POST', path: '/api/self-rd/runtime/route', body: {} },
         ];
         for (const check of unauthChecks) {
           const res = await httpJson(unconfUrl + check.path, {
@@ -453,6 +454,52 @@ describe('M7 Task 6: Control Plane M7 Self-R&D API, opc CLI & Founder Console v1
               dependenciesLockDigest: 'NOT_HEX',
               stagingTask: { command: ['curl', 'https://evil.test'] },
               idempotencyKey: 'k',
+            },
+          },
+          // Removed legacy fields rejected strictly with 400 VALIDATION_ERROR
+          {
+            method: 'POST',
+            path: `/api/self-rd/proposals/${seededA.proposalId}/verify`,
+            body: {
+              unifiedDiff: 'x',
+              sourceDigest: sha256Hex('a'),
+              dependenciesLockDigest: sha256Hex('b'),
+              sandboxImageDigest: 'img',
+              rdCostMicroUsd: '1',
+              ciCostMicroUsd: '1',
+              ciVerification: { command: ['python3', '-c', 'print(1)'] },
+              idempotencyKey: 'k-ci-cmd',
+            },
+          },
+          {
+            method: 'POST',
+            path: `/api/self-rd/proposals/${seededA.proposalId}/decisions`,
+            body: {
+              attestationId: randUuid,
+              decision: 'CANARY',
+              expiresAtIso: '2099-01-01T00:00:00.000Z',
+              rolloutPolicy: { initialTrafficBps: 500 },
+              fullCostComparison: { baselineFullCostMicroUsd: '100' },
+              qualityNonInferior: true,
+              securityGatesPassed: true,
+              idempotencyKey: 'k-removed-cost',
+            },
+          },
+          {
+            method: 'POST',
+            path: `/api/self-rd/rollouts/${randUuid}/telemetry`,
+            body: {
+              requestedTrafficBps: 500,
+              sampleSize: 10,
+              observedPasses: 10,
+              unknownCount: 0,
+              errorBudgetRemainingBps: 900,
+              sloBreached: false,
+              securityAlert: false,
+              qualityRegression: false,
+              incrementalCostMicroUsd: '100',
+              combinedRegressionPassed: true,
+              idempotencyKey: 'k-removed-comb',
             },
           },
         ];
@@ -636,10 +683,12 @@ describe('M7 Task 6: Control Plane M7 Self-R&D API, opc CLI & Founder Console v1
         );
         expect(crossBuild.status).toBe(404);
 
-        // 5. Real Docker build on Tenant A proposal, then prove Agent RBAC (403) on verify / decisions / telemetry / rollback!
+        // 5. Real Docker build on Tenant A proposal (using built-in DEFAULT_STAGING_PATCH_SCRIPT against registered baseline),
+        // then prove Agent RBAC (403) on verify / decisions / telemetry / rollback!
         const scopeRef = 'packages/runtime/src/context/clean-norm.ts';
         const buildRes = await httpJson<{
           blocked: boolean;
+          proposal: { candidateHash: string };
           buildReceipt: {
             unifiedDiff: string;
             sourceDigest: string;
@@ -654,18 +703,13 @@ describe('M7 Task 6: Control Plane M7 Self-R&D API, opc CLI & Founder Console v1
           body: {
             clientRequestKey: `ck-rbac-${randomUUID()}`,
             rdCostMicroUsd: '15000',
-            stagingTask: {
-              command: ['python3', '/input/build.py'],
-              inputFiles: {
-                'build.py': makeCleanPythonBuildScript(scopeRef, ['export const N = 1;']),
-              },
-            },
             idempotencyKey: 'm7-rbac-build',
           },
         });
         expect(buildRes.status).toBe(200);
         expect(buildRes.json.blocked).toBe(false);
         const rcpt = buildRes.json.buildReceipt;
+        const candHashA = buildRes.json.proposal.candidateHash;
 
         // 5a. Independent over-granted agent blocked on VerifyStep (403 FORBIDDEN); proposer blocked on SoD (403 SEPARATION_OF_DUTIES_VIOLATION)
         const agentVerify = await httpJson(
@@ -680,7 +724,6 @@ describe('M7 Task 6: Control Plane M7 Self-R&D API, opc CLI & Founder Console v1
               sandboxImageDigest: rcpt.sandboxImageDigest,
               rdCostMicroUsd: rcpt.rdCostMicroUsd,
               ciCostMicroUsd: '5000',
-              ciVerification: { sourceContent: rcpt.sourceContent },
               idempotencyKey: 'm7-agent-verify',
             },
           },
@@ -700,7 +743,6 @@ describe('M7 Task 6: Control Plane M7 Self-R&D API, opc CLI & Founder Console v1
               sandboxImageDigest: rcpt.sandboxImageDigest,
               rdCostMicroUsd: rcpt.rdCostMicroUsd,
               ciCostMicroUsd: '5000',
-              ciVerification: { sourceContent: rcpt.sourceContent },
               idempotencyKey: 'm7-proposer-verify-sod',
             },
           },
@@ -712,6 +754,8 @@ describe('M7 Task 6: Control Plane M7 Self-R&D API, opc CLI & Founder Console v1
 
         // 5b. Case-insensitive reserved CI filenames & invalid CI sandbox specs return 400 VALIDATION_ERROR without bricking proposal
         const badVerifyCases: Array<{ readonly label: string; readonly ciVerification: unknown }> = [
+          { label: 'Verify.py', ciVerification: { inputFiles: { 'Verify.py': 'fake' } } },
+          { label: 'Regression_tests.py', ciVerification: { inputFiles: { 'Regression_tests.py': 'fake' } } },
           { label: 'Patch.diff', ciVerification: { inputFiles: { 'Patch.diff': 'fake' } } },
           { label: './Patch.diff', ciVerification: { inputFiles: { './Patch.diff': 'fake' } } },
           { label: 'Ci_spec.json', ciVerification: { inputFiles: { 'Ci_spec.json': '{}' } } },
@@ -743,8 +787,8 @@ describe('M7 Task 6: Control Plane M7 Self-R&D API, opc CLI & Founder Console v1
           );
         }
 
-        // Clean service verify succeeds
-        const svcVerify = await httpJson<{ attestation: { attestationId: string } }>(
+        // Clean service verify succeeds (runs real DEFAULT_CI_VERIFIER_SCRIPT + DEFAULT_BUILTIN_TS_REGRESSION_TESTS_PY)
+        const svcVerify = await httpJson<{ attestation: { attestationId: string; verdict: string } }>(
           `${baseUrl}/api/self-rd/proposals/${seededA.proposalId}/verify`,
           {
             method: 'POST',
@@ -756,13 +800,69 @@ describe('M7 Task 6: Control Plane M7 Self-R&D API, opc CLI & Founder Console v1
               sandboxImageDigest: rcpt.sandboxImageDigest,
               rdCostMicroUsd: rcpt.rdCostMicroUsd,
               ciCostMicroUsd: '5000',
-              ciVerification: { sourceContent: rcpt.sourceContent },
               idempotencyKey: 'm7-svc-verify',
             },
           },
         );
         expect(svcVerify.status).toBe(201);
+        expect(svcVerify.json.attestation.verdict).toBe('PASS');
         const attId = svcVerify.json.attestation.attestationId;
+
+        // Record authoritative DB-derived cost measurements via POST /api/self-rd/cost-measurements
+        const candUsageIdA = randomUUID();
+        await pool.query(
+          `INSERT INTO opc.usage_entry (
+             company_id, id, envelope_id, provider_account, bill_line, amount, model_name, principal_id
+           ) VALUES ($1, $2, $3, 'openai:main', 'm7-auth-cand-bill', 20000, 'candidate-model', $4)`,
+          [companyA.companyId, candUsageIdA, seededA.envelopeId, companyA.founderPrincipalId],
+        );
+        const baseMeasA = await httpJson<{ measurementId: string }>(
+          `${baseUrl}/api/self-rd/cost-measurements`,
+          {
+            method: 'POST',
+            token: founderTokenA,
+            body: {
+              role: 'BASELINE',
+              scopeRef,
+              targetHash: seededA.baselineHash,
+              workloadUnitKey: 'm7-auth-workload',
+              sampleSize: 20,
+              observationWindowSeconds: 60,
+              sourceKind: 'MEASURED_LEDGER',
+              maintenanceMicroUsd: '0',
+              humanMinutes: 0,
+              humanMinutesCostMicroUsd: '0',
+              usageEntryIds: [seededA.usageEntryId],
+              evidenceRefs: [`usage_entry:${seededA.usageEntryId}`],
+              idempotencyKey: 'm7-auth-cost-base',
+            },
+          },
+        );
+        expect(baseMeasA.status).toBe(201);
+        const candMeasA = await httpJson<{ measurementId: string }>(
+          `${baseUrl}/api/self-rd/cost-measurements`,
+          {
+            method: 'POST',
+            token: founderTokenA,
+            body: {
+              role: 'CANDIDATE',
+              scopeRef,
+              targetHash: candHashA,
+              proposalId: seededA.proposalId,
+              workloadUnitKey: 'm7-auth-workload',
+              sampleSize: 20,
+              observationWindowSeconds: 60,
+              sourceKind: 'MEASURED_LEDGER',
+              maintenanceMicroUsd: '20000',
+              humanMinutes: 0,
+              humanMinutesCostMicroUsd: '0',
+              usageEntryIds: [candUsageIdA],
+              evidenceRefs: [`usage_entry:${candUsageIdA}`],
+              idempotencyKey: 'm7-auth-cost-cand',
+            },
+          },
+        );
+        expect(candMeasA.status).toBe(201);
 
         // 5b. Both Agent AND Service blocked on PublishCapability ReleaseDecision (403 FORBIDDEN, human-only!)
         for (const nonHumanToken of [propTokenA, verTokenA]) {
@@ -777,11 +877,8 @@ describe('M7 Task 6: Control Plane M7 Self-R&D API, opc CLI & Founder Console v1
                 currentBaselineHash: seededA.baselineHash,
                 expiresAtIso: '2099-01-01T00:00:00.000Z',
                 rolloutPolicy: { initialTrafficBps: 500 },
-                fullCostComparison: {
-                  baselineFullCostMicroUsd: '200000',
-                  candidateMaintenanceMicroUsd: '20000',
-                  candidateExecutionMicroUsd: '20000',
-                },
+                baselineMeasurementId: baseMeasA.json.measurementId,
+                candidateMeasurementId: candMeasA.json.measurementId,
                 qualityNonInferior: true,
                 securityGatesPassed: true,
                 idempotencyKey: `dec-deny-${randomUUID()}`,
@@ -804,11 +901,8 @@ describe('M7 Task 6: Control Plane M7 Self-R&D API, opc CLI & Founder Console v1
               currentBaselineHash: seededA.baselineHash,
               expiresAtIso: '2099-01-01T00:00:00.000Z',
               rolloutPolicy: { initialTrafficBps: 500 },
-              fullCostComparison: {
-                baselineFullCostMicroUsd: '200000',
-                candidateMaintenanceMicroUsd: '20000',
-                candidateExecutionMicroUsd: '20000',
-              },
+              baselineMeasurementId: baseMeasA.json.measurementId,
+              candidateMeasurementId: candMeasA.json.measurementId,
               qualityNonInferior: true,
               securityGatesPassed: true,
               idempotencyKey: 'm7-human-canary',
@@ -981,9 +1075,33 @@ describe('M7 Task 6: Control Plane M7 Self-R&D API, opc CLI & Founder Console v1
           expect(diagReplay.json.replayed).toBe(true);
 
           const finding = diagRes.json.findings[0]!;
-          const baselineHash = sha256Hex('cp-baseline-v1.3');
+          const baselineHash = sha256Hex(DEFAULT_BUILTIN_TS_BASELINE_SOURCE);
           const scopeRef = 'packages/runtime/src/context/cp-norm.ts';
           const bigCostCap = '900719925474099311'; // > Number.MAX_SAFE_INTEGER!
+
+          // 1b. POST /api/self-rd/baselines + GET /api/self-rd/baselines
+          const baseRegRes = await httpJson<{ scopeRef: string; currentBaselineHash: string }>(
+            `${baseUrl}/api/self-rd/baselines`,
+            {
+              method: 'POST',
+              token: founderToken,
+              body: {
+                scopeRef,
+                baselineHash,
+                activeReleaseRef: 'v1.3.0',
+                idempotencyKey: 'http-baseline-1',
+              },
+            },
+          );
+          expect(baseRegRes.status).toBe(201);
+          expect(baseRegRes.json.currentBaselineHash).toBe(baselineHash);
+
+          const listBaseRes = await httpJson<{ baselines: Array<{ scopeRef: string }> }>(
+            `${baseUrl}/api/self-rd/baselines?scopeRef=${encodeURIComponent(scopeRef)}`,
+            { method: 'GET', token: founderToken },
+          );
+          expect(listBaseRes.status).toBe(200);
+          expect(listBaseRes.json.baselines).toHaveLength(1);
 
           // 2. POST /api/self-rd/proposals with BigInt > 2^53 costCapMicroUsd
           const propRes = await httpJson<{
@@ -1015,11 +1133,12 @@ describe('M7 Task 6: Control Plane M7 Self-R&D API, opc CLI & Founder Console v1
           expect(propRes.json.costCapMicroUsd).toBe(bigCostCap);
           const proposalId = propRes.json.proposalId;
 
-          // 3. POST /api/self-rd/proposals/:id/build (real Docker networkMode=none)
+          // 3. POST /api/self-rd/proposals/:id/build (real Docker networkMode=none with DEFAULT_STAGING_PATCH_SCRIPT)
           const ck = `ck-http-cp-${randomUUID()}`;
           const buildRes = await httpJson<{
             blocked: boolean;
             code: string;
+            proposal: { candidateHash: string };
             buildReceipt: {
               unifiedDiff: string;
               sourceDigest: string;
@@ -1036,14 +1155,6 @@ describe('M7 Task 6: Control Plane M7 Self-R&D API, opc CLI & Founder Console v1
             body: {
               clientRequestKey: ck,
               rdCostMicroUsd: '25000',
-              stagingTask: {
-                command: ['python3', '/input/build.py'],
-                inputFiles: {
-                  'build.py': makeCleanPythonBuildScript(scopeRef, [
-                    'export const norm = (s: string) => s.trim();',
-                  ]),
-                },
-              },
               idempotencyKey: 'http-build-1',
             },
           });
@@ -1052,8 +1163,9 @@ describe('M7 Task 6: Control Plane M7 Self-R&D API, opc CLI & Founder Console v1
           expect(buildRes.json.code).toBe('OK');
           expect(buildRes.json.buildReceipt.networkMode).toBe('none');
           expect(buildRes.json.buildReceipt.prodCredsPresent).toBe(false);
+          const candidateHash = buildRes.json.proposal.candidateHash;
 
-          // 4. POST /api/self-rd/proposals/:id/verify (real Docker networkMode=none)
+          // 4. POST /api/self-rd/proposals/:id/verify (real Docker networkMode=none with DEFAULT_CI_VERIFIER_SCRIPT)
           const rcpt = buildRes.json.buildReceipt;
           const verifyRes = await httpJson<{
             attestation: { attestationId: string; verdict: string; networkMode: string };
@@ -1068,7 +1180,6 @@ describe('M7 Task 6: Control Plane M7 Self-R&D API, opc CLI & Founder Console v1
               sandboxImageDigest: rcpt.sandboxImageDigest,
               rdCostMicroUsd: rcpt.rdCostMicroUsd,
               ciCostMicroUsd: '10000',
-              ciVerification: { sourceContent: rcpt.sourceContent },
               idempotencyKey: 'http-verify-1',
             },
           });
@@ -1077,8 +1188,64 @@ describe('M7 Task 6: Control Plane M7 Self-R&D API, opc CLI & Founder Console v1
           expect(verifyRes.json.attestation.networkMode).toBe('none');
           expect(verifyRes.json.proposal.status).toBe('EXPERIMENT');
 
-          // 5. POST /api/self-rd/proposals/:id/decisions (CANARY) with BigInt > 2^53 baselineFullCostMicroUsd
+          // 4b. POST /api/self-rd/cost-measurements (BigInt > 2^53 baseline + DB-derived MEASURED_LEDGER candidate)
           const bigBaselineCost = '900719925474099999';
+          const candUsageIdCp = randomUUID();
+          await pool.query(
+            `INSERT INTO opc.usage_entry (
+               company_id, id, envelope_id, provider_account, bill_line, amount, model_name, principal_id
+             ) VALUES ($1, $2, $3, 'openai:main', 'cp-cand-bill', 10000, 'candidate-model', $4)`,
+            [seeded.companyId, candUsageIdCp, envRes.result.envelopeId, proposer.result.principalId],
+          );
+          const baseMeasCp = await httpJson<{ measurementId: string }>(
+            `${baseUrl}/api/self-rd/cost-measurements`,
+            {
+              method: 'POST',
+              token: founderToken,
+              body: {
+                role: 'BASELINE',
+                scopeRef,
+                targetHash: baselineHash,
+                workloadUnitKey: 'cp-norm-workload',
+                sampleSize: 20,
+                observationWindowSeconds: 60,
+                sourceKind: 'HUMAN_FROZEN_BASELINE',
+                directExecutionMicroUsd: bigBaselineCost,
+                maintenanceMicroUsd: '0',
+                humanMinutes: 0,
+                humanMinutesCostMicroUsd: '0',
+                evidenceRefs: [`system_scope_baseline:${scopeRef}`],
+                idempotencyKey: 'http-cost-base-cp',
+              },
+            },
+          );
+          expect(baseMeasCp.status).toBe(201);
+          const candMeasCp = await httpJson<{ measurementId: string }>(
+            `${baseUrl}/api/self-rd/cost-measurements`,
+            {
+              method: 'POST',
+              token: founderToken,
+              body: {
+                role: 'CANDIDATE',
+                scopeRef,
+                targetHash: candidateHash,
+                proposalId,
+                workloadUnitKey: 'cp-norm-workload',
+                sampleSize: 20,
+                observationWindowSeconds: 60,
+                sourceKind: 'MEASURED_LEDGER',
+                maintenanceMicroUsd: '15000',
+                humanMinutes: 0,
+                humanMinutesCostMicroUsd: '0',
+                usageEntryIds: [candUsageIdCp],
+                evidenceRefs: [`usage_entry:${candUsageIdCp}`],
+                idempotencyKey: 'http-cost-cand-cp',
+              },
+            },
+          );
+          expect(candMeasCp.status).toBe(201);
+
+          // 5. POST /api/self-rd/proposals/:id/decisions (CANARY) with BigInt > 2^53 baseline measurement
           const decRes = await httpJson<{
             decision: { decisionId: string; netSavingsMicroUsd: string };
             rollout: { rolloutId: string; currentTrafficBps: number; fencedWorkerEpoch: string };
@@ -1092,11 +1259,8 @@ describe('M7 Task 6: Control Plane M7 Self-R&D API, opc CLI & Founder Console v1
               currentBaselineHash: baselineHash,
               expiresAtIso: '2099-01-01T00:00:00.000Z',
               rolloutPolicy: { initialTrafficBps: 500, maxStepBps: 500 },
-              fullCostComparison: {
-                baselineFullCostMicroUsd: bigBaselineCost,
-                candidateMaintenanceMicroUsd: '15000',
-                candidateExecutionMicroUsd: '10000',
-              },
+              baselineMeasurementId: baseMeasCp.json.measurementId,
+              candidateMeasurementId: candMeasCp.json.measurementId,
               qualityNonInferior: true,
               securityGatesPassed: true,
               idempotencyKey: 'http-dec-canary',
@@ -1107,7 +1271,7 @@ describe('M7 Task 6: Control Plane M7 Self-R&D API, opc CLI & Founder Console v1
           expect(decRes.json.netSavingsMicroUsd).toBe('900719925474039999');
           const rolloutId = decRes.json.rollout.rolloutId;
 
-          // 6. POST /api/self-rd/rollouts/:id/telemetry -> EXPAND
+          // 6. POST /api/self-rd/rollouts/:id/telemetry -> EXPAND, plus POST /api/self-rd/runtime/route
           const telRes = await httpJson<{
             observation: { actionTaken: string };
             rollout: { status: string; currentTrafficBps: number };
@@ -1131,6 +1295,21 @@ describe('M7 Task 6: Control Plane M7 Self-R&D API, opc CLI & Founder Console v1
           expect(telRes.json.observation.actionTaken).toBe('EXPAND');
           expect(telRes.json.rollout.status).toBe('EXPANDING');
           expect(telRes.json.rollout.currentTrafficBps).toBe(1_200);
+
+          const routeRes = await httpJson<{
+            rolloutId: string;
+            rolloutStatus: string;
+            trafficBps: number;
+            selectedTarget: string;
+          }>(`${baseUrl}/api/self-rd/runtime/route`, {
+            method: 'POST',
+            token: founderToken,
+            body: { scopeRef, routingKey: 'cp-route-key-1' },
+          });
+          expect(routeRes.status).toBe(200);
+          expect(routeRes.json.rolloutId).toBe(rolloutId);
+          expect(routeRes.json.rolloutStatus).toBe('EXPANDING');
+          expect(routeRes.json.trafficBps).toBe(1_200);
 
           // 7. Execute ALL 9 opc self-rd CLI commands in HTTP mode & Direct-DB mode!
           const cliDiagHttp = await runCli(

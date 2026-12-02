@@ -3,11 +3,13 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   acquireComputeLease,
+  createDockerComputeTerminationVerifier,
   listComputeLeases,
   listComputeNodes,
   listComputePools,
   markComputeLeaseUnknown,
   recordComputeHeartbeat,
+  recordComputeTerminationEvidence,
   registerComputeNode,
   registerComputePool,
   releaseComputeLease,
@@ -1208,14 +1210,58 @@ describe('M6 Task 4: Heterogeneous Compute Pools, Node Fencing, Atomic GPU Lease
         'QUOTA_EXCEEDED',
       );
 
-      // Release UNKNOWN_DISCONNECTED lease with verified releaseEvidenceRef -> frees 12288 MB & 3 slots,
+      // Holder agent is forbidden from releasing UNKNOWN_DISCONNECTED lease or recording termination evidence (`B3 F-006`)
+      const terminationVerifier = createDockerComputeTerminationVerifier();
+      await expectOpcErrorCode(
+        recordComputeTerminationEvidence(bus, terminationVerifier, {
+          companyId: seeded.companyId,
+          actorPrincipalId: agent.result.principalId,
+          idempotencyKey: 'rc-agent-term-denied',
+          leaseId: normalLease.result.lease.leaseId,
+        }),
+        'FORBIDDEN',
+      );
+      await expectOpcErrorCode(
+        releaseComputeLease(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: agent.result.principalId,
+          idempotencyKey: 'rc-agent-release-unknown-denied',
+          leaseId: normalLease.result.lease.leaseId,
+          releaseEvidenceRef: randomUUID(),
+        }),
+        'FORBIDDEN',
+      );
+
+      // Arbitrary string releaseEvidenceRef on UNKNOWN_DISCONNECTED fails closed (CONFLICT_CAS)
+      await expectOpcErrorCode(
+        releaseComputeLease(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: hostSvc.result.principalId,
+          idempotencyKey: 'rc-arbitrary-release-unknown-denied',
+          leaseId: normalLease.result.lease.leaseId,
+          releaseEvidenceRef: 'nvidia-smi://airgap/pid-9182-exited-vram-freed',
+        }),
+        'CONFLICT_CAS',
+      );
+
+      // Record verified termination evidence via Docker runtime inspector, then release UNKNOWN_DISCONNECTED lease
+      const terminationEvidence = await recordComputeTerminationEvidence(bus, terminationVerifier, {
+        companyId: seeded.companyId,
+        actorPrincipalId: hostSvc.result.principalId,
+        idempotencyKey: 'rc-record-term-evidence',
+        leaseId: normalLease.result.lease.leaseId,
+      });
+      expect(terminationEvidence.result.verifiedStopped).toBe(true);
+      expect(terminationEvidence.result.verifierSource).toBe('docker_runtime_inspect');
+
+      // Release UNKNOWN_DISCONNECTED lease with verified termination evidence UUID -> frees 12288 MB & 3 slots,
       // computes exact BigInt amortization + largest-remainder allocation (sum + suspense === total)
       const released = await releaseComputeLease(bus, {
         companyId: seeded.companyId,
         actorPrincipalId: hostSvc.result.principalId,
         idempotencyKey: 'rc-release-unknown',
         leaseId: normalLease.result.lease.leaseId,
-        releaseEvidenceRef: 'nvidia-smi://airgap/pid-9182-exited-vram-freed',
+        releaseEvidenceRef: terminationEvidence.result.evidenceId,
         durationMsOverride: 1_800_000, // 0.5h => hw 1_800_000n + energy 360_000n = 2_160_000n (+ test remainder via odd weights)
         consumers: [
           { consumerId: 'dept-b', weight: 1 },
@@ -1227,7 +1273,7 @@ describe('M6 Task 4: Heterogeneous Compute Pools, Node Fencing, Atomic GPU Lease
       expect(released.result.lease.state).toBe('RELEASED');
       expect(released.result.lease.leaseEpoch).toBe(3n);
       expect(released.result.lease.releaseEvidenceRef).toBe(
-        'nvidia-smi://airgap/pid-9182-exited-vram-freed',
+        terminationEvidence.result.evidenceId,
       );
       expect(released.result.pool.vramReservedMb).toBe(4_096);
       expect(released.result.pool.slotsReserved).toBe(1);
@@ -1263,7 +1309,7 @@ describe('M6 Task 4: Heterogeneous Compute Pools, Node Fencing, Atomic GPU Lease
         actorPrincipalId: hostSvc.result.principalId,
         idempotencyKey: 'rc-release-unknown',
         leaseId: normalLease.result.lease.leaseId,
-        releaseEvidenceRef: 'nvidia-smi://airgap/pid-9182-exited-vram-freed',
+        releaseEvidenceRef: terminationEvidence.result.evidenceId,
         durationMsOverride: 1_800_000,
         consumers: [
           { consumerId: 'dept-b', weight: 1 },

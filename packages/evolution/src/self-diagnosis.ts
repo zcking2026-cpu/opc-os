@@ -52,6 +52,7 @@ const FULL_BPS = 10_000;
 const PG_INT4_MAX = 2_147_483_647;
 const MS_PER_HOUR = 3_600_000;
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const PROTOTYPE_KEY_SET: ReadonlySet<string> = new Set([
   '__proto__',
@@ -184,7 +185,7 @@ export interface CreateSystemChangeProposalInput {
   readonly findingId: DiagnosisFindingId;
   readonly title: string;
   readonly baseRelease: string;
-  readonly baselineHash: string;
+  readonly baselineHash?: string | undefined;
   readonly scopeRef: string;
   readonly mutexGroup?: string | null | undefined;
   readonly coupledSubsystems?: readonly string[] | undefined;
@@ -198,6 +199,36 @@ export interface CreateSystemChangeProposalInput {
   readonly implementerPrincipalId: PrincipalId;
   readonly lineageTargetRefs?: readonly string[] | undefined;
   readonly maxLineageNodes?: number | undefined;
+}
+
+export interface SystemScopeBaselineView {
+  readonly companyId: CompanyId;
+  readonly scopeRef: string;
+  readonly currentBaselineHash: string;
+  readonly activeProposalId: SystemChangeProposalId | null;
+  readonly activeReleaseRef: string;
+  readonly previousBaselineHash: string | null;
+  readonly previousReleaseRef: string | null;
+  readonly registeredByPrincipalId: PrincipalId;
+  readonly version: number;
+  readonly createdAtIso: string;
+  readonly updatedAtIso: string;
+}
+
+export interface RegisterSystemScopeBaselineInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly idempotencyKey: string;
+  readonly scopeRef: string;
+  readonly baselineHash: string;
+  readonly activeReleaseRef: string;
+}
+
+export interface ListSystemScopeBaselinesInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly scopeRef?: string | undefined;
+  readonly limit?: number | undefined;
 }
 
 export interface ListDiagnosisFindingsInput {
@@ -269,6 +300,20 @@ interface RawSystemChangeProposalRow {
   readonly updated_at: Date | string;
 }
 
+interface RawSystemScopeBaselineRow {
+  readonly company_id: string;
+  readonly scope_ref: string;
+  readonly current_baseline_hash: string;
+  readonly active_proposal_id: string | null;
+  readonly active_release_ref: string;
+  readonly previous_baseline_hash: string | null;
+  readonly previous_release_ref: string | null;
+  readonly registered_by_principal_id: string;
+  readonly version: string | number;
+  readonly created_at: Date | string;
+  readonly updated_at: Date | string;
+}
+
 interface ActiveCapabilityMeta {
   readonly id: string;
   readonly slug: string;
@@ -292,6 +337,12 @@ const SYSTEM_CHANGE_PROPOSAL_COLUMNS = `
   lineage_complete, cost_cap_micro_usd, traffic_cap_bps, rollback_plan_json,
   rd_client_request_key, rd_runtime_state, proposer_principal_id,
   implementer_principal_id, status, version, created_at, updated_at
+`;
+
+const SYSTEM_SCOPE_BASELINE_COLUMNS = `
+  company_id, scope_ref, current_baseline_hash, active_proposal_id,
+  active_release_ref, previous_baseline_hash, previous_release_ref,
+  registered_by_principal_id, version, created_at, updated_at
 `;
 
 // ============================================================================
@@ -795,6 +846,23 @@ function mapSystemChangeProposalRow(row: RawSystemChangeProposalRow): SystemChan
   };
 }
 
+function mapSystemScopeBaselineRow(row: RawSystemScopeBaselineRow): SystemScopeBaselineView {
+  return {
+    companyId: companyId(row.company_id),
+    scopeRef: row.scope_ref,
+    currentBaselineHash: row.current_baseline_hash,
+    activeProposalId:
+      row.active_proposal_id !== null ? systemChangeProposalId(row.active_proposal_id) : null,
+    activeReleaseRef: row.active_release_ref,
+    previousBaselineHash: row.previous_baseline_hash,
+    previousReleaseRef: row.previous_release_ref,
+    registeredByPrincipalId: principalId(row.registered_by_principal_id),
+    version: parseSafeIntColumn(row.version, 'system_scope_baseline.version'),
+    createdAtIso: parseTimestampColumn(row.created_at, 'system_scope_baseline.created_at').iso,
+    updatedAtIso: parseTimestampColumn(row.updated_at, 'system_scope_baseline.updated_at').iso,
+  };
+}
+
 // ============================================================================
 // Transaction Helpers (Denied Audit & Tenant Isolation)
 // ============================================================================
@@ -839,6 +907,7 @@ async function collectNestedCompanyContext(
 async function executeWithDeniedAudit<TResult>(
   fn: (setDeniedAudit: (entry: DeniedAuditEntry) => void) => Promise<CommandExecutionResult<TResult>>,
   bus: CommandBus,
+  onCaught?: (error: unknown) => DeniedAuditEntry | null,
 ): Promise<CommandExecutionResult<TResult>> {
   let deniedAuditEntry: DeniedAuditEntry | null = null;
   try {
@@ -846,8 +915,9 @@ async function executeWithDeniedAudit<TResult>(
       deniedAuditEntry = entry;
     });
   } catch (error) {
-    if (deniedAuditEntry !== null) {
-      await bus.recordDeniedAudit(deniedAuditEntry);
+    const finalEntry = deniedAuditEntry ?? onCaught?.(error) ?? null;
+    if (finalEntry !== null) {
+      await bus.recordDeniedAudit(finalEntry);
     }
     throw error;
   }
@@ -1526,11 +1596,233 @@ function normalizePathLikePreservingTraversal(rawPath: string): string {
   return kept.length > 0 ? kept.join('/') : '.';
 }
 
-function canonicalizeRelativeScopeRef(rawScopeRef: string): string {
+/**
+ * Canonicalizes relative filesystem scope references (`./a//b.ts` -> `a/b.ts`)
+ * while leaving scheme-prefixed (`capability:...`) or absolute/traversal refs intact.
+ */
+export function canonicalizeRelativeScopeRef(rawScopeRef: string): string {
   if (!isRelativePathLike(rawScopeRef)) {
     return rawScopeRef;
   }
   return normalizePathLikePreservingTraversal(rawScopeRef);
+}
+
+async function isEvidenceRefLinkedInTx(
+  client: PoolClient,
+  params: {
+    readonly companyId: CompanyId;
+    readonly findingId: DiagnosisFindingId;
+    readonly scopeRef: string;
+    readonly rawScopeRef: string;
+    readonly ref: string;
+    readonly findingEvidenceSet: ReadonlySet<string>;
+  },
+): Promise<boolean> {
+  if (params.findingEvidenceSet.has(params.ref)) {
+    return true;
+  }
+
+  const colonIdx = params.ref.indexOf(':');
+  if (colonIdx <= 0) {
+    return false;
+  }
+  const prefix = params.ref.slice(0, colonIdx).toLowerCase();
+  const suffix = params.ref.slice(colonIdx + 1).trim();
+  if (suffix.length === 0) {
+    return false;
+  }
+
+  const rawAltScope = params.rawScopeRef !== params.scopeRef ? params.rawScopeRef : null;
+  const capSlug = params.scopeRef.startsWith('capability:')
+    ? params.scopeRef.slice('capability:'.length)
+    : null;
+
+  switch (prefix) {
+    case 'self_diagnosis_finding':
+    case 'diagnosis_finding': {
+      return suffix.toLowerCase() === params.findingId.toLowerCase();
+    }
+    case 'system_scope_baseline': {
+      const normalizedSuffix = canonicalizeRelativeScopeRef(suffix);
+      if (normalizedSuffix !== params.scopeRef && suffix !== params.rawScopeRef) {
+        return false;
+      }
+      const res = await client.query<{ readonly exists: number }>(
+        `SELECT 1 AS exists
+         FROM opc.system_scope_baseline
+         WHERE company_id = $1 AND scope_ref = $2
+         LIMIT 1`,
+        [params.companyId, params.scopeRef],
+      );
+      return res.rows.length > 0;
+    }
+    case 'audit_log': {
+      if (!UUID_PATTERN.test(suffix)) {
+        return false;
+      }
+      const res = await client.query<{ readonly exists: number }>(
+        `SELECT 1 AS exists
+         FROM opc.audit_log
+         WHERE company_id = $1
+           AND id = $2
+           AND (
+             target_id = $3
+             OR metadata_json->>'findingId' = $3
+             OR metadata_json->>'scopeRef' = $4
+             OR ($5::text IS NOT NULL AND metadata_json->>'scopeRef' = $5)
+           )
+         LIMIT 1`,
+        [params.companyId, suffix, params.findingId, params.scopeRef, rawAltScope],
+      );
+      return res.rows.length > 0;
+    }
+    case 'outbox_event': {
+      if (!UUID_PATTERN.test(suffix)) {
+        return false;
+      }
+      const res = await client.query<{ readonly exists: number }>(
+        `SELECT 1 AS exists
+         FROM opc.outbox_event
+         WHERE company_id = $1
+           AND id = $2
+           AND (
+             aggregate_id = $3
+             OR correlation_key = $3
+             OR payload_json->>'findingId' = $3
+             OR payload_json->>'scopeRef' = $4
+             OR ($5::text IS NOT NULL AND payload_json->>'scopeRef' = $5)
+           )
+         LIMIT 1`,
+        [params.companyId, suffix, params.findingId, params.scopeRef, rawAltScope],
+      );
+      return res.rows.length > 0;
+    }
+    case 'run': {
+      if (!UUID_PATTERN.test(suffix)) {
+        return false;
+      }
+      const res = await client.query<{ readonly exists: number }>(
+        `SELECT 1 AS exists
+         FROM opc.run r
+         JOIN opc.task t
+           ON t.company_id = r.company_id
+          AND t.id = r.task_id
+         LEFT JOIN opc.step s
+           ON s.company_id = r.company_id
+          AND s.id = r.step_id
+         WHERE r.company_id = $1
+           AND r.id = $2
+           AND (
+             t.business_scope = $3
+             OR s.capability_ref = $3
+             OR ($4::text IS NOT NULL AND (t.business_scope = $4 OR s.capability_ref = $4))
+             OR ($5::text IS NOT NULL AND (t.business_scope = $5 OR s.capability_ref = $5))
+           )
+         LIMIT 1`,
+        [params.companyId, suffix, params.scopeRef, rawAltScope, capSlug],
+      );
+      return res.rows.length > 0;
+    }
+    case 'slo_snapshot': {
+      if (!UUID_PATTERN.test(suffix)) {
+        return false;
+      }
+      const res = await client.query<{ readonly exists: number }>(
+        `SELECT 1 AS exists
+         FROM opc.slo_observation_snapshot s
+         JOIN opc.operation_window w
+           ON w.company_id = s.company_id
+          AND w.id = s.window_id
+         WHERE s.company_id = $1
+           AND s.id = $2
+           AND (
+             w.business_scope = $3
+             OR ($4::text IS NOT NULL AND w.business_scope = $4)
+           )
+         LIMIT 1`,
+        [params.companyId, suffix, params.scopeRef, rawAltScope],
+      );
+      return res.rows.length > 0;
+    }
+    case 'execution_experience': {
+      if (!UUID_PATTERN.test(suffix)) {
+        return false;
+      }
+      const res = await client.query<{
+        readonly scope_ref: string;
+        readonly capability_slug: string | null;
+      }>(
+        `SELECT ee.scope_ref, ci.slug AS capability_slug
+         FROM opc.execution_experience ee
+         LEFT JOIN opc.capability_identity ci
+           ON ci.company_id = ee.company_id
+          AND ci.id = ee.capability_id
+         WHERE ee.company_id = $1 AND ee.id = $2
+         LIMIT 1`,
+        [params.companyId, suffix],
+      );
+      const found = res.rows[0];
+      if (found === undefined) {
+        return false;
+      }
+      const expCanonical = canonicalizeRelativeScopeRef(found.scope_ref);
+      return (
+        found.scope_ref === params.scopeRef ||
+        expCanonical === params.scopeRef ||
+        (rawAltScope !== null && found.scope_ref === rawAltScope) ||
+        (capSlug !== null && found.capability_slug === capSlug)
+      );
+    }
+    case 'tech_debt':
+    case 'tech_debt_item': {
+      if (!UUID_PATTERN.test(suffix)) {
+        return false;
+      }
+      const res = await client.query<{ readonly asset_ref: string }>(
+        `SELECT asset_ref
+         FROM opc.tech_debt_item
+         WHERE company_id = $1 AND id = $2
+         LIMIT 1`,
+        [params.companyId, suffix],
+      );
+      const found = res.rows[0];
+      if (found === undefined) {
+        return false;
+      }
+      return (
+        found.asset_ref === params.scopeRef ||
+        canonicalizeRelativeScopeRef(found.asset_ref) === params.scopeRef ||
+        (rawAltScope !== null && found.asset_ref === rawAltScope)
+      );
+    }
+    case 'asset_lineage_edge': {
+      if (!UUID_PATTERN.test(suffix)) {
+        return false;
+      }
+      const findingTargets = [
+        `diagnosis_finding:${params.findingId}`,
+        `self_diagnosis_finding:${params.findingId}`,
+      ];
+      const res = await client.query<{ readonly exists: number }>(
+        `SELECT 1 AS exists
+         FROM opc.asset_lineage_edge
+         WHERE company_id = $1
+           AND id = $2
+           AND (
+             source_ref = $3
+             OR target_ref = $3
+             OR source_ref = ANY($4::text[])
+             OR target_ref = ANY($4::text[])
+             OR ($5::text IS NOT NULL AND (source_ref = $5 OR target_ref = $5))
+           )
+         LIMIT 1`,
+        [params.companyId, suffix, params.scopeRef, findingTargets, rawAltScope],
+      );
+      return res.rows.length > 0;
+    }
+    default:
+      return false;
+  }
 }
 
 function expandLineageSeedVariants(rawSeed: string): readonly string[] {
@@ -1749,72 +2041,49 @@ export async function runSelfDiagnosisScan(
         costAnomalyThresholdMicroUsd,
       });
 
-      const mergedExtraSignals: SelfDiagnosisSignalInput[] = validatedExtraSignals.map((sig) => {
-        const matchedSlugs = matchReusableCapabilitySlugs(telemetry.activeCapabilities, [
-          sig.signalKey,
-          sig.summary,
-          ...sig.evidenceRefs,
-        ]);
-        const combinedSlugs = [
-          ...new Set([
-            ...(sig.reusableCapabilitySlugs ?? []).map((s) => s.trim()).filter((s) => s.length > 0),
-            ...matchedSlugs,
-          ]),
-        ].sort(compareCodeUnits);
-        return {
-          signalKey: sig.signalKey,
-          source: sig.source,
-          severity: sig.severity,
-          evidenceRefs: [...sig.evidenceRefs],
-          measuredCostMicroUsd: sig.measuredCostMicroUsd,
-          latencyP95Ms: sig.latencyP95Ms,
-          occurrenceCount: sig.occurrenceCount,
-          summary: sig.summary,
-          reusableCapabilitySlugs: combinedSlugs,
-        };
-      });
-
-      // Evaluate caller extraSignals independently first so internal duplicate VALIDATION_ERROR
-      // and speculative rejectedSignals are preserved before reconciling with live PG16 telemetry.
-      const extraEval = evaluateSelfDiagnosisSignals({ signals: mergedExtraSignals });
-      const reconciledMap = new Map<string, SelfDiagnosisSignalInput>();
+      const liveSignalMap = new Map<string, SelfDiagnosisSignalInput>();
 
       for (const liveSig of telemetry.signals) {
         const key = liveSig.signalKey.trim();
-        const existing = reconciledMap.get(key);
-        reconciledMap.set(
+        const existing = liveSignalMap.get(key);
+        liveSignalMap.set(
           key,
           existing === undefined ? liveSig : mergeAuthoritativeDiagnosisSignal(existing, liveSig),
         );
       }
 
+      const extraEval = evaluateSelfDiagnosisSignals({ signals: validatedExtraSignals });
+      const rejectedCallerSignals: RejectedDiagnosisSignal[] = [...extraEval.rejected];
+
       for (const extraAccepted of extraEval.accepted) {
         const key = extraAccepted.signalKey.trim();
-        const incomingSignal: SelfDiagnosisSignalInput = {
-          signalKey: key,
-          source: extraAccepted.source,
-          severity: extraAccepted.severity,
-          evidenceRefs: [...extraAccepted.evidenceRefs],
-          measuredCostMicroUsd: extraAccepted.measuredCostMicroUsd,
-          latencyP95Ms: extraAccepted.latencyP95Ms,
-          occurrenceCount: extraAccepted.occurrenceCount,
-          summary: extraAccepted.summary,
-          reusableCapabilitySlugs: [...extraAccepted.reusableCapabilitySlugs],
-        };
-        const existingLive = reconciledMap.get(key);
-        reconciledMap.set(
-          key,
-          existingLive === undefined
-            ? incomingSignal
-            : mergeAuthoritativeDiagnosisSignal(existingLive, incomingSignal),
-        );
+        const liveSig = liveSignalMap.get(key);
+        const liveEvidenceSet =
+          liveSig !== undefined
+            ? new Set(liveSig.evidenceRefs.map((e) => e.trim()).filter((e) => e.length > 0))
+            : null;
+        const verifiedAgainstLiveDb =
+          liveSig !== undefined &&
+          liveSig.source === extraAccepted.source &&
+          liveEvidenceSet !== null &&
+          extraAccepted.evidenceRefs.length > 0 &&
+          extraAccepted.evidenceRefs.every((ref) => liveEvidenceSet.has(ref.trim()));
+
+        if (!verifiedAgainstLiveDb) {
+          rejectedCallerSignals.push({
+            signalKey: extraAccepted.signalKey,
+            source: extraAccepted.source,
+            severity: extraAccepted.severity,
+            reasons: ['unverified_caller_signal'],
+          });
+        }
       }
 
       const evaluated = evaluateSelfDiagnosisSignals({
-        signals: [...reconciledMap.values()],
+        signals: [...liveSignalMap.values()],
       });
       const combinedRejectedSignals: RejectedDiagnosisSignal[] = [
-        ...extraEval.rejected,
+        ...rejectedCallerSignals,
         ...evaluated.rejected,
       ];
 
@@ -1950,7 +2219,8 @@ export async function createSystemChangeProposal(
   const validFindingId = diagnosisFindingId(input.findingId);
   const title = assertNonEmptyText(input.title, 'title');
   const baseRelease = assertNonEmptyText(input.baseRelease, 'baseRelease');
-  const baselineHash = assertSha256Hex(input.baselineHash, 'baselineHash');
+  const requestedBaselineHash =
+    input.baselineHash !== undefined ? assertSha256Hex(input.baselineHash, 'baselineHash') : undefined;
   const rawScopeRef = assertNonEmptyText(input.scopeRef, 'scopeRef');
   const scopeRef = canonicalizeRelativeScopeRef(rawScopeRef);
   const mutexGroup =
@@ -1996,7 +2266,7 @@ export async function createSystemChangeProposal(
           findingId: validFindingId,
           title,
           baseRelease,
-          baselineHash,
+          baselineHash: requestedBaselineHash ?? null,
           scopeRef,
           mutexGroup,
           coupledSubsystems: normalizedSubsystems,
@@ -2133,6 +2403,27 @@ export async function createSystemChangeProposal(
           if (cleanEvidenceRefs.length === 0 || findingEvidenceRefs.length === 0) {
             denyProposal('System change proposal requires non-empty reproducible evidenceRefs');
           }
+          const findingEvidenceSet = new Set(findingEvidenceRefs);
+          const unverifiedEvidenceRefs: string[] = [];
+          for (const ref of cleanEvidenceRefs) {
+            const ok = await isEvidenceRefLinkedInTx(tx.client, {
+              companyId: tx.companyId,
+              findingId: validFindingId,
+              scopeRef,
+              rawScopeRef,
+              ref,
+              findingEvidenceSet,
+            });
+            if (!ok) {
+              unverifiedEvidenceRefs.push(ref);
+            }
+          }
+          if (unverifiedEvidenceRefs.length > 0) {
+            denyProposal(
+              'Proposal evidenceRefs must be verified by the referenced finding or linked tenant telemetry for this finding/scope',
+              { unverifiedEvidenceRefs },
+            );
+          }
           const mergedEvidenceRefs = [
             ...new Set([...cleanEvidenceRefs, ...findingEvidenceRefs]),
           ];
@@ -2186,6 +2477,53 @@ export async function createSystemChangeProposal(
             });
           }
 
+          // 4b. Trusted Scope Baseline Registry Check (B4 F-003 — never auto-create missing row!)
+          const baselineRes = await tx.client.query<{
+            readonly current_baseline_hash: string;
+          }>(
+            `SELECT current_baseline_hash
+             FROM opc.system_scope_baseline
+             WHERE company_id = $1 AND scope_ref = $2
+             FOR SHARE`,
+            [tx.companyId, scopeRef],
+          );
+          const baselineRow = baselineRes.rows[0];
+          if (baselineRow === undefined) {
+            throw new OpcError(
+              'NOT_FOUND_OR_FORBIDDEN',
+              'System scope baseline must be registered before creating a system change proposal',
+              { scopeRef },
+            );
+          }
+          const authoritativeBaselineHash = baselineRow.current_baseline_hash;
+          if (
+            requestedBaselineHash !== undefined &&
+            requestedBaselineHash !== authoritativeBaselineHash
+          ) {
+            const casReason = `Provided baselineHash (${requestedBaselineHash}) does not match registered scope baseline (${authoritativeBaselineHash}) for scope '${scopeRef}'`;
+            setDeniedAudit({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'RouteOrgRequest',
+              targetType: 'system_change_proposal',
+              targetId: validFindingId,
+              reason: casReason,
+              metadata: {
+                action: 'create_system_change_proposal',
+                findingId: validFindingId,
+                scopeRef,
+                expectedBaselineHash: authoritativeBaselineHash,
+                providedBaselineHash: requestedBaselineHash,
+              },
+            });
+            throw new OpcError('CONFLICT_CAS', casReason, {
+              findingId: validFindingId,
+              scopeRef,
+              expectedBaselineHash: authoritativeBaselineHash,
+              providedBaselineHash: requestedBaselineHash,
+            });
+          }
+
           // 5. Persist DRAFT SystemChangeProposal + DERIVED_FROM lineage edge + outbox event
           const proposalIdValue = systemChangeProposalId(randomUUID());
           const insertRes = await tx.client.query<RawSystemChangeProposalRow>(
@@ -2211,7 +2549,7 @@ export async function createSystemChangeProposal(
               validFindingId,
               title,
               baseRelease,
-              baselineHash,
+              authoritativeBaselineHash,
               scopeRef,
               mutexGroup,
               JSON.stringify(normalizedSubsystems),
@@ -2242,7 +2580,7 @@ export async function createSystemChangeProposal(
               tx.actor.principalId,
               canonicalizeJson({
                 scopeRef,
-                baselineHash,
+                baselineHash: authoritativeBaselineHash,
                 dependencyClosureHash: closure.dependencyClosureHash,
               }),
             ],
@@ -2446,4 +2784,187 @@ export async function listSystemChangeProposals(
     };
   }
   return execResult;
+}
+
+// ============================================================================
+// 4. Trusted Scope Baseline Registry (`PublishCapability` & `QueryAuthorizedView`)
+// ============================================================================
+
+/**
+ * Registers an authoritative scope baseline in `opc.system_scope_baseline` (`PublishCapability`,
+ * strict `human | service` ONLY; `agent` principals are forbidden with durable post-rollback
+ * `DENY` audit). Fails with `CONFLICT_CAS` if `(company_id, scope_ref)` already exists.
+ */
+export async function registerSystemScopeBaseline(
+  bus: CommandBus,
+  input: RegisterSystemScopeBaselineInput,
+): Promise<CommandExecutionResult<SystemScopeBaselineView>> {
+  const rawScopeRef = assertNonEmptyText(input.scopeRef, 'scopeRef');
+  const scopeRef = canonicalizeRelativeScopeRef(rawScopeRef);
+  const baselineHash = assertSha256Hex(input.baselineHash, 'baselineHash');
+  const activeReleaseRef = assertNonEmptyText(input.activeReleaseRef, 'activeReleaseRef');
+
+  return await executeWithDeniedAudit(
+    async (setDeniedAudit) =>
+      await bus.execute<SystemScopeBaselineView>({
+        command: 'PublishCapability',
+        companyId: input.companyId,
+        actorPrincipalId: input.actorPrincipalId,
+        idempotencyKey: input.idempotencyKey,
+        payload: {
+          action: 'register_system_scope_baseline',
+          scopeRef,
+          baselineHash,
+          activeReleaseRef,
+        },
+        handler: async (tx) => {
+          if (tx.actor.kind === 'agent') {
+            const denyReason = `Agent principals cannot register system scope baselines (got actor kind '${tx.actor.kind}')`;
+            setDeniedAudit({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'PublishCapability',
+              targetType: 'system_scope_baseline',
+              targetId: scopeRef,
+              reason: denyReason,
+              metadata: {
+                action: 'register_system_scope_baseline',
+                scopeRef,
+                actorKind: tx.actor.kind,
+              },
+            });
+            throw new OpcError('FORBIDDEN', denyReason, {
+              scopeRef,
+              actorKind: tx.actor.kind,
+            });
+          }
+
+          const existingRes = await tx.client.query<RawSystemScopeBaselineRow>(
+            `SELECT ${SYSTEM_SCOPE_BASELINE_COLUMNS}
+             FROM opc.system_scope_baseline
+             WHERE company_id = $1 AND scope_ref = $2
+             FOR UPDATE`,
+            [tx.companyId, scopeRef],
+          );
+          const existingRow = existingRes.rows[0];
+          if (existingRow !== undefined) {
+            throw new OpcError(
+              'CONFLICT_CAS',
+              `System scope baseline already registered for scope '${scopeRef}'`,
+              {
+                scopeRef,
+                currentBaselineHash: existingRow.current_baseline_hash,
+                version: parseSafeIntColumn(existingRow.version, 'system_scope_baseline.version'),
+              },
+            );
+          }
+
+          const insertRes = await tx.client.query<RawSystemScopeBaselineRow>(
+            `INSERT INTO opc.system_scope_baseline (
+               company_id, scope_ref, current_baseline_hash, active_proposal_id,
+               active_release_ref, previous_baseline_hash, previous_release_ref,
+               registered_by_principal_id, version, created_at, updated_at
+             ) VALUES (
+               $1, $2, $3, NULL,
+               $4, NULL, NULL,
+               $5, 1, $6::timestamptz, $6::timestamptz
+             )
+             RETURNING ${SYSTEM_SCOPE_BASELINE_COLUMNS}`,
+            [tx.companyId, scopeRef, baselineHash, activeReleaseRef, tx.actor.principalId, tx.nowIso],
+          );
+
+          const record = mapSystemScopeBaselineRow(insertRes.rows[0]!);
+          return {
+            result: record,
+            receiptResult: serializeForCommandReceipt(record) as SystemScopeBaselineView,
+            targetType: 'system_scope_baseline',
+            targetId: record.scopeRef,
+            auditSummary: `Registered system scope baseline '${record.scopeRef}' (hash=${record.currentBaselineHash}, release=${record.activeReleaseRef})`,
+            auditMetadata: {
+              scopeRef: record.scopeRef,
+              currentBaselineHash: record.currentBaselineHash,
+              activeReleaseRef: record.activeReleaseRef,
+              version: record.version,
+            },
+            events: [
+              {
+                eventType: 'SYSTEM_SCOPE_BASELINE_REGISTERED',
+                aggregateType: 'system_scope_baseline',
+                aggregateId: record.scopeRef,
+                correlationKey: record.scopeRef,
+                payload: {
+                  scopeRef: record.scopeRef,
+                  currentBaselineHash: record.currentBaselineHash,
+                  activeReleaseRef: record.activeReleaseRef,
+                  registeredByPrincipalId: record.registeredByPrincipalId,
+                  version: record.version,
+                },
+              },
+            ],
+          };
+        },
+      }),
+    bus,
+    (error) => {
+      if (error instanceof OpcError && error.code === 'FORBIDDEN') {
+        return {
+          companyId: input.companyId,
+          principalId: input.actorPrincipalId,
+          operation: 'PublishCapability',
+          targetType: 'system_scope_baseline',
+          targetId: scopeRef,
+          reason: error.message,
+          metadata: {
+            action: 'register_system_scope_baseline',
+            scopeRef,
+          },
+        };
+      }
+      return null;
+    },
+  );
+}
+
+/**
+ * Lists tenant registered `opc.system_scope_baseline` records (`QueryAuthorizedView`, zero receipts).
+ */
+export async function listSystemScopeBaselines(
+  bus: CommandBus,
+  input: ListSystemScopeBaselinesInput,
+): Promise<CommandExecutionResult<readonly SystemScopeBaselineView[]>> {
+  const scopeFilter =
+    input.scopeRef !== undefined
+      ? canonicalizeRelativeScopeRef(assertNonEmptyText(input.scopeRef, 'scopeRef'))
+      : null;
+  const limit = parseLimit(input.limit, 50, 500);
+
+  return await bus.execute<readonly SystemScopeBaselineView[]>({
+    command: 'QueryAuthorizedView',
+    companyId: input.companyId,
+    actorPrincipalId: input.actorPrincipalId,
+    payload: {
+      view: 'ListSystemScopeBaselines',
+      scopeRef: scopeFilter,
+      limit,
+    },
+    handler: async (tx) => {
+      const res = await tx.client.query<RawSystemScopeBaselineRow>(
+        `SELECT ${SYSTEM_SCOPE_BASELINE_COLUMNS}
+         FROM opc.system_scope_baseline
+         WHERE company_id = $1
+           AND ($2::text IS NULL OR scope_ref = $2)
+         ORDER BY scope_ref ASC
+         LIMIT $3`,
+        [tx.companyId, scopeFilter, limit],
+      );
+      const records = res.rows.map(mapSystemScopeBaselineRow);
+      return {
+        result: records,
+        receiptResult: serializeForCommandReceipt(records) as readonly SystemScopeBaselineView[],
+        targetType: 'system_scope_baseline',
+        targetId: scopeFilter ?? tx.companyId,
+        auditSummary: `Listed ${records.length} system scope baseline(s)`,
+      };
+    },
+  });
 }

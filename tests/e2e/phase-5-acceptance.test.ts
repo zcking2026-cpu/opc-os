@@ -19,7 +19,11 @@ import {
   transitionCapabilityVersion,
   verifyMemory,
 } from '../../packages/evolution/src/index.js';
-import { DeterministicEmbeddingProvider } from '../../packages/gateway/src/index.js';
+import {
+  DeterministicEmbeddingProvider,
+  ManagedMcpGateway,
+  MockModelProvider,
+} from '../../packages/gateway/src/index.js';
 import {
   CommandBus,
   approveAction,
@@ -362,7 +366,13 @@ describe('Phase 5 End-to-End Acceptance Suite (OPC OS M5 v1.1 LG-05: LIFE-05-01.
         permissions: ['org.request.route', 'view.query'],
       });
 
-      const app = createOpcServer({ pool, bus });
+      const app = createOpcServer({
+        pool,
+        bus,
+        modelGateway: new MockModelProvider({ providerId: 'openai-primary', faultMode: 'error' }),
+        fallbackModelGateway: new MockModelProvider({ providerId: 'anthropic-fallback' }),
+        mcpGateway: new ManagedMcpGateway(),
+      });
       try {
         const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
         const founderToken = seeded.founderToken!;
@@ -378,7 +388,7 @@ describe('Phase 5 End-to-End Acceptance Suite (OPC OS M5 v1.1 LG-05: LIFE-05-01.
           token: founderToken,
           body: {
             name: 'LG-05 30-Day Core SLO Window',
-            businessScope: 'billing-and-ops',
+            businessScope: '*',
             windowDays: 30,
             baselineRef: 'baseline:lg05-v1',
             metricPolicyVersion: 'slo-v1.1',
@@ -769,7 +779,13 @@ describe('Phase 5 End-to-End Acceptance Suite (OPC OS M5 v1.1 LG-05: LIFE-05-01.
         consumerOrgId: seeded.rootOrgId,
       });
 
-      const app = createOpcServer({ pool, bus });
+      const app = createOpcServer({
+        pool,
+        bus,
+        modelGateway: new MockModelProvider({ providerId: 'openai-primary', faultMode: 'error' }),
+        fallbackModelGateway: new MockModelProvider({ providerId: 'anthropic-fallback' }),
+        mcpGateway: new ManagedMcpGateway(),
+      });
       try {
         const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
         const founderToken = seeded.founderToken!;
@@ -1040,7 +1056,13 @@ describe('Phase 5 End-to-End Acceptance Suite (OPC OS M5 v1.1 LG-05: LIFE-05-01.
         credentialRef: 'vault://lg05/p3',
       });
 
-      const app = createOpcServer({ pool, bus });
+      const app = createOpcServer({
+        pool,
+        bus,
+        modelGateway: new MockModelProvider({ providerId: 'openai-primary', faultMode: 'error' }),
+        fallbackModelGateway: new MockModelProvider({ providerId: 'anthropic-fallback' }),
+        mcpGateway: new ManagedMcpGateway(),
+      });
       try {
         const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
         const founderToken = seeded.founderToken!;
@@ -1390,14 +1412,17 @@ describe('Phase 5 End-to-End Acceptance Suite (OPC OS M5 v1.1 LG-05: LIFE-05-01.
         expect(mcpOk.json.drill.verdict).toBe('PASS');
 
         // 6. QUOTA_EXHAUSTION: emergencyReserve + aging anti-starvation + overLimitFreeze without exceeding max_requests / max_agents
-        await requestGatewaySlot(bus, {
+        // Plan is in CORE_ONLY after PROVIDER_DISCONNECT/MCP_DISCONNECT, so core priority >= 50 is required for admission.
+        const slot1Res = await requestGatewaySlot(bus, {
           companyId: seeded.companyId,
           actorPrincipalId: worker.result.principalId,
           idempotencyKey: 'lg05-p3-slot-1',
           providerAccountId: acct.result.providerAccountId,
           requestKind: 'llm',
           requestKey: 'lg05:occ:1',
+          priority: 60,
         });
+        expect(slot1Res.result.state).toBe('RESERVED');
 
         const quotaAging = await httpJson<{
           blocked: boolean;
@@ -1450,16 +1475,18 @@ describe('Phase 5 End-to-End Acceptance Suite (OPC OS M5 v1.1 LG-05: LIFE-05-01.
         expect(quotaAging.json.fairAging.projectedOccupiedSlots).toBe(4);
         expect(quotaAging.json.fairAging.preservedEmergencyReserve).toBe(1);
 
-        // Saturate max_requests=5 + reduce maxAgents=1 while 2 active agents exist -> overLimitFreeze & QUOTA_EXCEEDED
+        // Saturate max_requests=5 (slots 2 & 3 core >= 50, slots 4 & 5 emergency >= 80) + reduce maxAgents=1 while 2 active agents exist -> overLimitFreeze & QUOTA_EXCEEDED
         for (const idx of [2, 3, 4, 5]) {
-          await requestGatewaySlot(bus, {
+          const slotRes = await requestGatewaySlot(bus, {
             companyId: seeded.companyId,
             actorPrincipalId: worker.result.principalId,
             idempotencyKey: `lg05-p3-slot-${idx}`,
             providerAccountId: acct.result.providerAccountId,
             requestKind: 'llm',
             requestKey: `lg05:occ:${idx}`,
+            priority: idx >= 4 ? 90 : 60,
           });
+          expect(slotRes.result.state).toBe('RESERVED');
         }
         await createPrincipal(bus, {
           companyId: seeded.companyId,

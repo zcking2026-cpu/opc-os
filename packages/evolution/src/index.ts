@@ -17,5 +17,7 @@ export * from './routing-calibration.js';
 export * from './heterogeneous-compute.js';
 export * from './distillation-research.js';
 export * from './self-diagnosis.js';
+export * from './ast-import-analyzer.js';
 export * from './staging-ci-pipeline.js';
 export * from './canary-rollback.js';
+export * from './canary-runtime-router.js';

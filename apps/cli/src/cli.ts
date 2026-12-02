@@ -244,7 +244,7 @@ const HELP_TEXT = [
   '  opc init --name <name> --cap-micro-usd <int> --max-agents <int> --max-requests <int> --max-queued <int> --max-wait-ms <int> [--company-id <uuid>] [--founder-name <name>] [--idempotency-key <key>]',
   '  opc quota show --token <bearer>',
   '  opc quota set --token <bearer> --expected-version <int> --max-agents <int> --max-requests <int> --max-queued <int> --max-wait-ms <int> [--approval-ref <ref>] [--idempotency-key <key>]',
-  '  opc task create --token <bearer> --title <title> [--goal <text>] [--goal-ref <ref>] [--plan-ref <ref>] [--contract-ref <ref>] [--step-key <key>] [--step-title <title>] [--execution-tier <T0..T5>] [--idempotency-key <key>]',
+  '  opc task create --token <bearer> [--server-url <url>] --title <title> [--goal <text>] [--goal-ref <ref>] [--plan-ref <ref>] [--contract-ref <ref>] [--business-scope <scope>] [--step-key <key>] [--step-title <title>] [--execution-tier <T0..T5>] [--idempotency-key <key>] [--json]',
   '  opc stop --token <bearer> [--reason <text>] [--idempotency-key <key>]',
   '  opc rearm --token <bearer> [--server-url <url>] --expected-stop-epoch <int> [--expected-recovery-epoch <int>] --approval-ref <ref> [--reconciliation-inventory-ref <ref>] [--reason <text>] [--idempotency-key <key>]',
   '  opc org install-blueprint --token <bearer> [--idempotency-key <key>]',
@@ -302,7 +302,7 @@ const HELP_TEXT = [
   '  opc compute nodes list --token <bearer> [--server-url <url>] [--pool-id <uuid>] [--status <status>] [--limit <n>] [--json]',
   '  opc compute leases list --token <bearer> [--server-url <url>] [--pool-id <uuid>] [--state <state>] [--holder-id <uuid>] [--limit <n>] [--json]',
   '  opc compute leases mark-unknown <leaseId> --token <bearer> [--server-url <url>] --reason <text> [--idempotency-key <key>] [--json]',
-  '  opc compute leases release <leaseId> --token <bearer> [--server-url <url>] --evidence-ref <ref> [--duration-ms <int>] [--idempotency-key <key>] [--json]',
+  '  opc compute leases release <leaseId> --token <bearer> [--server-url <url>] --evidence-ref <ref|uuid> [--duration-ms <int>] [--idempotency-key <key>] [--json]',
   '  opc distill datasets list --token <bearer> [--server-url <url>] [--split <TRAIN|VALIDATION>] [--status <status>] [--limit <n>] [--json]',
   '  opc distill jobs list --token <bearer> [--server-url <url>] [--dataset-id <uuid>] [--status <status>] [--limit <n>] [--json]',
   '  opc distill checkpoints list --token <bearer> [--server-url <url>] [--job-id <uuid>] [--dataset-id <uuid>] [--status <status>] [--limit <n>] [--json]',
@@ -3226,23 +3226,28 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
           argv.slice(2),
           new Set([
             'token',
+            'server-url',
             'title',
             'goal',
             'goal-ref',
             'plan-ref',
             'contract-ref',
+            'business-scope',
             'step-key',
             'step-title',
             'execution-tier',
             'idempotency-key',
+            'json',
           ]),
+          new Set(['json']),
         );
-        const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
+        const serverUrl = resolveOptionalServerUrl(flags, deps);
         const title = requireStringFlag(flags, 'title');
         const goal = optionalStringFlag(flags, 'goal');
         const goalRef = optionalStringFlag(flags, 'goal-ref');
         const planRef = optionalStringFlag(flags, 'plan-ref');
         const contractRef = optionalStringFlag(flags, 'contract-ref');
+        const businessScope = optionalStringFlag(flags, 'business-scope');
         const stepKey = optionalStringFlag(flags, 'step-key') ?? 'step-1';
         const stepTitle = optionalStringFlag(flags, 'step-title') ?? title;
         const rawTier = optionalStringFlag(flags, 'execution-tier') ?? 'T0';
@@ -3257,13 +3262,36 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
           ...(contractRef !== undefined ? { contractRef } : {}),
         };
         const resolvedGoal = goal ?? goalRef;
+        const idempotencyKey = optionalStringFlag(flags, 'idempotency-key') ?? randomUUID();
 
+        if (serverUrl !== undefined) {
+          const token = resolveRawBearerToken(flags, deps.defaultToken);
+          return okCliResult(
+            await callServerApi(serverUrl, token, 'POST', '/api/tasks', {
+              title,
+              ...(resolvedGoal !== undefined ? { goal: resolvedGoal } : {}),
+              ...(businessScope !== undefined ? { businessScope } : {}),
+              ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
+              steps: [
+                {
+                  stepKey,
+                  title: stepTitle,
+                  executionTier,
+                },
+              ],
+              idempotencyKey,
+            }),
+          );
+        }
+
+        const auth = await resolveCliToken(deps.pool, flags, deps.defaultToken);
         const execResult = await createTask(bus, {
           companyId: auth.companyId,
           actorPrincipalId: auth.principalId,
-          idempotencyKey: optionalStringFlag(flags, 'idempotency-key') ?? randomUUID(),
+          idempotencyKey,
           title,
           ...(resolvedGoal !== undefined ? { goal: resolvedGoal } : {}),
+          ...(businessScope !== undefined ? { businessScope } : {}),
           ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
           steps: [
             {
@@ -3274,12 +3302,7 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
           ],
         });
 
-        return {
-          exitCode: 0,
-          stdout: serializeCliJson(execResult.result),
-          stderr: '',
-          data: execResult.result,
-        };
+        return okCliResult(execResult.result);
       }
 
       throw new OpcError('VALIDATION_ERROR', `Unknown task subcommand: ${String(sub)}`);

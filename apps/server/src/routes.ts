@@ -3,8 +3,10 @@ import { readFile, realpath, stat } from 'node:fs/promises';
 import { extname, isAbsolute, relative, resolve } from 'node:path';
 import { TASK_STATUSES, type TaskStatus } from '@opc/domain';
 import type {
+  ComputeWorkerTerminationVerifierPort,
   ExperimentArmRunnerPort,
   ExperimentOutputEvaluatorPort,
+  SpeculativeExecutionRuntimeDeps,
   StagingCiVerificationPort,
   StagingPatchSandboxPort,
 } from '@opc/evolution';
@@ -12,6 +14,7 @@ import type {
   EmbeddingProviderPort,
   LocalArtifactStore,
   ManagedMcpGateway,
+  ModelGatewayPort,
   SandboxRunnerPort,
   SandboxedCodingRuntimeAdapter,
   WebhookNotificationAdapter,
@@ -41,7 +44,10 @@ import {
   type TaskDetailView,
   type TaskStepView,
 } from '@opc/kernel';
-import type { DisasterRecoveryRuntimeDeps } from '@opc/operations';
+import type {
+  ContinuityDrillRuntimeDeps,
+  DisasterRecoveryRuntimeDeps,
+} from '@opc/operations';
 import {
   OpcError,
   actionId,
@@ -106,12 +112,17 @@ export interface RegisterOpcRoutesOptions {
   readonly notifier?: WebhookNotificationAdapter;
   readonly consoleDistDir?: string;
   readonly embeddingProvider?: EmbeddingProviderPort;
+  readonly modelGateway?: ModelGatewayPort;
+  readonly fallbackModelGateway?: ModelGatewayPort;
   readonly mcpGateway?: ManagedMcpGateway;
   readonly sandboxRunner?: SandboxRunnerPort;
   readonly codingRuntime?: SandboxedCodingRuntimeAdapter;
   readonly artifactStore?: LocalArtifactStore;
   readonly experimentArmRunner?: ExperimentArmRunnerPort;
   readonly experimentOutputEvaluator?: ExperimentOutputEvaluatorPort;
+  readonly computeTerminationVerifier?: ComputeWorkerTerminationVerifierPort;
+  readonly speculativeBranchEvaluator?: SpeculativeExecutionRuntimeDeps['branchOutputEvaluator'];
+  readonly continuityDeps?: ContinuityDrillRuntimeDeps;
   readonly drDeps?: DisasterRecoveryRuntimeDeps;
   readonly stagingPatchRunner?: StagingPatchSandboxPort;
   readonly stagingCiVerifier?: StagingCiVerificationPort;
@@ -130,21 +141,24 @@ const CREATE_TASK_STEP_SCHEMA = z.object({
   dependsOnStepKeys: z.array(z.string().trim().min(1)).optional(),
 });
 
-const CREATE_TASK_BODY_SCHEMA = z.object({
-  taskId: z.string().uuid().optional(),
-  orgId: z.string().uuid().nullable().optional(),
-  title: z.string().trim().min(1),
-  goal: z.string().optional(),
-  goalRef: z.string().trim().min(1).optional(),
-  planRef: z.string().trim().min(1).optional(),
-  contractRef: z.string().trim().min(1).optional(),
-  acceptanceCriteria: z.array(z.unknown()).optional(),
-  envelopeId: z.string().uuid().nullable().optional(),
-  priority: z.number().int().optional(),
-  metadata: z.record(z.unknown()).optional(),
-  steps: z.array(CREATE_TASK_STEP_SCHEMA).min(1),
-  idempotencyKey: z.string().trim().min(1).optional(),
-});
+const CREATE_TASK_BODY_SCHEMA = z
+  .object({
+    taskId: z.string().uuid().optional(),
+    orgId: z.string().uuid().nullable().optional(),
+    businessScope: z.string().trim().min(1).nullable().optional(),
+    title: z.string().trim().min(1),
+    goal: z.string().optional(),
+    goalRef: z.string().trim().min(1).optional(),
+    planRef: z.string().trim().min(1).optional(),
+    contractRef: z.string().trim().min(1).optional(),
+    acceptanceCriteria: z.array(z.unknown()).optional(),
+    envelopeId: z.string().uuid().nullable().optional(),
+    priority: z.number().int().optional(),
+    metadata: z.record(z.unknown()).optional(),
+    steps: z.array(CREATE_TASK_STEP_SCHEMA).min(1),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
 
 const TRANSITION_TASK_BODY_SCHEMA = z.object({
   targetStatus: z.enum(TASK_STATUSES),
@@ -318,12 +332,17 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
     notifier,
     consoleDistDir,
     embeddingProvider,
+    modelGateway,
+    fallbackModelGateway,
     mcpGateway,
     sandboxRunner,
     codingRuntime,
     artifactStore,
     experimentArmRunner,
     experimentOutputEvaluator,
+    computeTerminationVerifier,
+    speculativeBranchEvaluator,
+    continuityDeps,
     drDeps,
     stagingPatchRunner,
     stagingCiVerifier,
@@ -499,6 +518,7 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
             readonly id: string;
             readonly company_id: string;
             readonly org_id: string | null;
+            readonly business_scope: string | null;
             readonly created_by_principal_id: string;
             readonly title: string;
             readonly goal: string;
@@ -514,7 +534,7 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
             readonly completed_at: Date | string | null;
           }>(
             `SELECT
-               id, company_id, org_id, created_by_principal_id, title, goal,
+               id, company_id, org_id, business_scope, created_by_principal_id, title, goal,
                acceptance_criteria, status, envelope_id, priority, plan_version,
                metadata_json, version, created_at, updated_at, completed_at
              FROM opc.task
@@ -596,6 +616,7 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
           taskId: taskId(row.id),
           companyId: companyId(row.company_id),
           orgId: row.org_id !== null ? orgId(row.org_id) : null,
+          businessScope: row.business_scope,
           createdByPrincipalId: principalId(row.created_by_principal_id),
           title: row.title,
           goal: row.goal,
@@ -687,6 +708,7 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
       ...(body.orgId !== undefined
         ? { orgId: body.orgId !== null ? orgId(body.orgId) : null }
         : {}),
+      ...(body.businessScope !== undefined ? { businessScope: body.businessScope } : {}),
       title: body.title,
       ...(resolvedGoal !== undefined ? { goal: resolvedGoal } : {}),
       ...(body.acceptanceCriteria !== undefined
@@ -1117,10 +1139,24 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
   });
 
   // Phase 5 M5 Maturity & SLO Windows, Tech Debt / Controlled Retirement & Provider Continuity endpoints
-  registerMaturityRoutes(app, { pool, bus });
+  registerMaturityRoutes(app, {
+    pool,
+    bus,
+    ...(modelGateway !== undefined ? { modelGateway } : {}),
+    ...(fallbackModelGateway !== undefined ? { fallbackModelGateway } : {}),
+    ...(mcpGateway !== undefined ? { mcpGateway } : {}),
+    ...(continuityDeps !== undefined ? { continuityDeps } : {}),
+  });
 
   // Phase 6 M6 Resource Optimization, Heterogeneous Compute & Distillation Research endpoints
-  registerOptimizationRoutes(app, { pool, bus });
+  registerOptimizationRoutes(app, {
+    pool,
+    bus,
+    ...(sandboxRunner !== undefined ? { sandboxRunner } : {}),
+    ...(artifactStore !== undefined ? { artifactStore } : {}),
+    ...(computeTerminationVerifier !== undefined ? { computeTerminationVerifier } : {}),
+    ...(speculativeBranchEvaluator !== undefined ? { speculativeBranchEvaluator } : {}),
+  });
 
   // Phase 7 M7 Controlled Self-Diagnosis, Isolated Staging/CI & Canary Rollback endpoints
   registerSelfRdRoutes(app, {

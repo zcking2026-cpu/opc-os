@@ -221,14 +221,23 @@ async function seedCompletedStepRuns(
     readonly count: number;
     readonly latenciesMs: readonly number[];
     readonly failedIndices?: ReadonlySet<number>;
+    readonly businessScope?: string | null;
+    readonly orgId?: string | null;
   },
 ): Promise<{ readonly taskId: string; readonly stepIds: readonly string[] }> {
   const targetTaskId = randomUUID();
   await pool.query(
     `INSERT INTO opc.task (
-       company_id, id, created_by_principal_id, owner_principal_id, title, status, created_at, updated_at
-     ) VALUES ($1, $2, $3, $3, 'SLO Sample Batch Task', 'ACTIVE', $4::timestamptz, $4::timestamptz)`,
-    [params.companyId, targetTaskId, params.creatorPrincipalId, params.startedAtIso],
+       company_id, id, org_id, business_scope, created_by_principal_id, owner_principal_id, title, status, created_at, updated_at
+     ) VALUES ($1, $2, $3, $4, $5, $5, 'SLO Sample Batch Task', 'ACTIVE', $6::timestamptz, $6::timestamptz)`,
+    [
+      params.companyId,
+      targetTaskId,
+      params.orgId ?? null,
+      params.businessScope ?? null,
+      params.creatorPrincipalId,
+      params.startedAtIso,
+    ],
   );
 
   const stepIds: string[] = [];
@@ -599,7 +608,7 @@ describe('M5 Task 3: 30/90-Day Rolling SLO Observation Windows, Cognitive Health
         actorPrincipalId: seeded.founderPrincipalId,
         idempotencyKey: 'win-honesty',
         name: '30-Day Honesty Window',
-        businessScope: 'core',
+        businessScope: '*',
         windowDays: 30,
         baselineRef: 'baseline:h1',
         metricPolicyVersion: 'slo-v1.1',
@@ -834,6 +843,7 @@ describe('M5 Task 3: 30/90-Day Rolling SLO Observation Windows, Cognitive Health
         companyId: seeded.companyId,
         actorPrincipalId: seeded.founderPrincipalId,
         idempotencyKey: 'task-live-full',
+        businessScope: 'billing-and-fulfillment',
         title: 'Live Execution Task',
         envelopeId: rootEnv.result.envelopeId,
         steps: [{ stepKey: 's1', title: 'Dispatch external call' }],
@@ -925,6 +935,7 @@ describe('M5 Task 3: 30/90-Day Rolling SLO Observation Windows, Cognitive Health
         startedAtIso: addDaysIso(startedAtIso, 2),
         count: 20,
         latenciesMs: [100, 200, 300, 400, 500],
+        businessScope: 'billing-and-fulfillment',
       });
 
       // Settle cold-start and reuse usage entries with exact BigInt micro-USD
@@ -1304,6 +1315,7 @@ describe('M5 Task 3: 30/90-Day Rolling SLO Observation Windows, Cognitive Health
         startedAtIso,
         count: 10,
         latenciesMs: [50, 100, 150, 200, 250],
+        businessScope: 'enterprise',
       });
       const unknownIntentId = randomUUID();
       const firstRunRes = await pool.query<{ readonly id: string }>(
@@ -1509,6 +1521,7 @@ describe('M5 Task 3: 30/90-Day Rolling SLO Observation Windows, Cognitive Health
         startedAtIso: addDaysIso(startedAtIso, 55),
         count: 45,
         latenciesMs: [50, 100, 150],
+        businessScope: 'enterprise',
       });
 
       const snap90 = await captureSloObservationSnapshot(bus, {
@@ -1697,7 +1710,7 @@ describe('M5 Task 3: 30/90-Day Rolling SLO Observation Windows, Cognitive Health
         actorPrincipalId: seeded.founderPrincipalId,
         idempotencyKey: 'win-hard-draft',
         name: 'Hardening 30d Window',
-        businessScope: 'ops',
+        businessScope: '*',
         windowDays: 30,
         baselineRef: 'b:hard',
         metricPolicyVersion: 'slo-v1.1',

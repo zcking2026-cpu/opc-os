@@ -19,6 +19,11 @@ import {
   type NativeResumeContext,
   type ProviderContinuitySwitchDecision,
 } from '@opc/domain';
+import type {
+  ManagedMcpGateway,
+  McpGatewayPort,
+  ModelGatewayPort,
+} from '@opc/gateway';
 import {
   CommandBus,
   appendAuditLog,
@@ -147,6 +152,12 @@ export interface TransitionDegradationTierResult {
   readonly forcedSafeStop: boolean;
 }
 
+export interface ContinuityDrillRuntimeDeps {
+  readonly primaryModelGateway?: ModelGatewayPort | undefined;
+  readonly fallbackModelGateway?: ModelGatewayPort | undefined;
+  readonly mcpGateway?: ManagedMcpGateway | McpGatewayPort | undefined;
+}
+
 export interface WorkerDrainTelemetry {
   readonly workerPrincipalId: PrincipalId | null;
   readonly drainedLeaseCount: number;
@@ -156,6 +167,7 @@ export interface WorkerDrainTelemetry {
   readonly activeInFlightCount: number;
   readonly cleanDrain: boolean;
   readonly newClaimsBlocked: boolean;
+  readonly fencedLeaseCount: number;
 }
 
 export interface ContinuityDrillRecord {
@@ -201,6 +213,7 @@ export interface ExecuteProviderContinuityDrillInput {
   readonly backoffMs?: number | undefined;
   readonly fairAgingCandidates?: readonly FairAgingCandidate[] | undefined;
   readonly workerPrincipalId?: PrincipalId | undefined;
+  readonly drainWorker?: boolean | undefined;
   readonly applyDegradationTier?: boolean | undefined;
 }
 
@@ -988,6 +1001,195 @@ async function executePublishWithStopFallback<TResult>(params: {
 }
 
 // ============================================================================
+// Unified Atomic SAFE_STOP Guard & Real External Runtime Probes (B3 F-002)
+// ============================================================================
+
+const RUNTIME_PROBE_TIMEOUT_MS = 5_000;
+
+interface SafeStopGuardOutcome {
+  readonly stopEpoch: number;
+  readonly fencedLeaseCount: number;
+}
+
+interface ProviderProbeOutcome {
+  readonly primaryProbeAttempted: boolean;
+  readonly primaryProbeFailed: boolean;
+  readonly primaryProviderId: string | null;
+  readonly primaryError: string | null;
+  readonly fallbackProbeAttempted: boolean;
+  readonly fallbackProbeSucceeded: boolean;
+  readonly fallbackProviderId: string | null;
+  readonly fallbackError: string | null;
+}
+
+interface McpProbeOutcome {
+  readonly mcpProbeAttempted: boolean;
+  readonly mcpProbeSucceeded: boolean;
+  readonly discoveredToolCount: number;
+  readonly discoveredToolNames: readonly string[];
+  readonly error: string | null;
+}
+
+/**
+ * Atomically enforces `SAFE_STOP` on the locked `opc.company_guard` row (`stopped = true`,
+ * bumping `stop_epoch` whenever transitioning from active or fencing active leases) and fences
+ * every active `opc.lease` row for `targetCompanyId` (`active = false, revoked = true`).
+ */
+async function enforceSafeStopGuardInTx(
+  client: PoolClient,
+  targetCompanyId: CompanyId,
+  nowIso: string,
+): Promise<SafeStopGuardOutcome> {
+  const leaseRes = await client.query<{ readonly id: string }>(
+    `UPDATE opc.lease
+     SET active = false,
+         revoked = true,
+         released_at = COALESCE(released_at, $2::timestamptz)
+     WHERE company_id = $1
+       AND active = true
+     RETURNING id`,
+    [targetCompanyId, nowIso],
+  );
+  const fencedLeaseCount = leaseRes.rows.length;
+
+  const guardRes = await client.query<{ readonly stop_epoch: string | number }>(
+    `UPDATE opc.company_guard
+     SET stopped = true,
+         stop_epoch = CASE
+           WHEN stopped = false OR $2::int > 0 THEN stop_epoch + 1
+           ELSE stop_epoch
+         END,
+         updated_at = clock_timestamp()
+     WHERE company_id = $1
+     RETURNING stop_epoch`,
+    [targetCompanyId, fencedLeaseCount],
+  );
+  const guardRow = guardRes.rows[0];
+  if (guardRow === undefined) {
+    throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Company guard not found');
+  }
+
+  return {
+    stopEpoch: parseSafeIntColumn(guardRow.stop_epoch, 'company_guard.stop_epoch'),
+    fencedLeaseCount,
+  };
+}
+
+async function runModelGatewayProbe(
+  gateway: ModelGatewayPort,
+  requestId: string,
+  role: 'primary' | 'fallback',
+  timeoutMs = RUNTIME_PROBE_TIMEOUT_MS,
+): Promise<{
+  readonly ok: boolean;
+  readonly providerId: string | null;
+  readonly error: string | null;
+}> {
+  let providerId: string | null = null;
+  try {
+    const caps = gateway.describe();
+    providerId = typeof caps.providerId === 'string' ? caps.providerId : null;
+  } catch {
+    // Surface invokeStream failure directly below.
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(
+      new Error(`Model gateway ${role} continuity probe timed out after ${timeoutMs}ms`),
+    );
+  }, timeoutMs);
+  timer.unref();
+
+  try {
+    let sawDone = false;
+    const stream = gateway.invokeStream(
+      {
+        requestId,
+        messages: [{ role: 'user', content: 'continuity-drill-health-probe' }],
+        maxOutputTokens: 16,
+        temperature: 0,
+        metadata: { probe: 'continuity_drill', role },
+      },
+      controller.signal,
+    );
+    for await (const event of stream) {
+      if (event.type === 'done') {
+        sawDone = true;
+      }
+    }
+    if (!sawDone) {
+      return {
+        ok: false,
+        providerId,
+        error: `Model gateway ${role} stream ended without terminal done event`,
+      };
+    }
+    return { ok: true, providerId, error: null };
+  } catch (error) {
+    return {
+      ok: false,
+      providerId,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function runMcpGatewayProbe(
+  gateway: McpGatewayPort,
+  timeoutMs = RUNTIME_PROBE_TIMEOUT_MS,
+): Promise<McpProbeOutcome> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const listToolsPromise = Promise.resolve().then(() => gateway.listTools());
+    listToolsPromise.catch(() => {
+      // Prevent unhandled rejection if timeout settles first.
+    });
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(`MCP gateway reconnect probe timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      timer.unref();
+    });
+    const tools = await Promise.race([listToolsPromise, timeoutPromise]);
+    if (!Array.isArray(tools)) {
+      return {
+        mcpProbeAttempted: true,
+        mcpProbeSucceeded: false,
+        discoveredToolCount: 0,
+        discoveredToolNames: [],
+        error: 'MCP gateway listTools() did not return an array',
+      };
+    }
+    const discoveredToolNames = tools
+      .map((tool) => (typeof tool?.name === 'string' ? tool.name : ''))
+      .filter((name) => name.length > 0)
+      .sort();
+    return {
+      mcpProbeAttempted: true,
+      mcpProbeSucceeded: true,
+      discoveredToolCount: tools.length,
+      discoveredToolNames,
+      error: null,
+    };
+  } catch (error) {
+    return {
+      mcpProbeAttempted: true,
+      mcpProbeSucceeded: false,
+      discoveredToolCount: 0,
+      discoveredToolNames: [],
+      error: error instanceof Error ? error.message : String(error),
+    };
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+// ============================================================================
 // 1. Register / Update Provider Continuity Plan (`PublishCapability`)
 // ============================================================================
 
@@ -1143,6 +1345,10 @@ export async function registerContinuityPlan(
               ],
             );
             const record = mapContinuityPlanRow(insertRes.rows[0]!);
+            const safeStopGuard =
+              initialTier === 'SAFE_STOP'
+                ? await enforceSafeStopGuardInTx(tx.client, tx.companyId, tx.nowIso)
+                : null;
 
             return {
               result: record,
@@ -1164,6 +1370,13 @@ export async function registerContinuityPlan(
                     emergencyReserveSlots: record.emergencyReserveSlots,
                     agingThresholdSeconds: record.agingThresholdSeconds,
                     version: record.version,
+                    ...(safeStopGuard !== null
+                      ? {
+                          safeStopEnforced: true,
+                          stopEpoch: safeStopGuard.stopEpoch,
+                          fencedLeaseCount: safeStopGuard.fencedLeaseCount,
+                        }
+                      : {}),
                   },
                 },
               ],
@@ -1227,6 +1440,10 @@ export async function registerContinuityPlan(
             throw new OpcError('CONFLICT_CAS', 'Continuity plan CAS update conflicted');
           }
           const record = mapContinuityPlanRow(updatedRow);
+          const safeStopGuard =
+            nextTier === 'SAFE_STOP'
+              ? await enforceSafeStopGuardInTx(tx.client, tx.companyId, tx.nowIso)
+              : null;
 
           const events: NonNullable<CommandHandlerOutput<ContinuityPlanRecord>['events']>[number][] =
             [
@@ -1244,6 +1461,13 @@ export async function registerContinuityPlan(
                   emergencyReserveSlots: record.emergencyReserveSlots,
                   agingThresholdSeconds: record.agingThresholdSeconds,
                   version: record.version,
+                  ...(safeStopGuard !== null
+                    ? {
+                        safeStopEnforced: true,
+                        stopEpoch: safeStopGuard.stopEpoch,
+                        fencedLeaseCount: safeStopGuard.fencedLeaseCount,
+                      }
+                    : {}),
                 },
               },
             ];
@@ -1282,6 +1506,13 @@ export async function registerContinuityPlan(
                 nextTier,
                 triggerReason: reason,
                 version: record.version,
+                ...(safeStopGuard !== null
+                  ? {
+                      safeStopEnforced: true,
+                      stopEpoch: safeStopGuard.stopEpoch,
+                      fencedLeaseCount: safeStopGuard.fencedLeaseCount,
+                    }
+                  : {}),
               },
             });
           }
@@ -1320,8 +1551,9 @@ export async function registerContinuityPlan(
 /**
  * Transitions an `opc.provider_continuity_plan` along the 5-tier degradation ladder with CAS
  * (`PublishCapability` when active; `ReconcileFact` fallback when stopped — `human | service` ONLY).
- * Enforces mandatory `SAFE_STOP` on `LEDGER_OR_AUTHZ_FAILURE` and blocks spurious non-`SAFE_STOP`
- * self-transitions matching the PG16 `degradation_state_log` check constraint.
+ * Enforces mandatory `SAFE_STOP` on `LEDGER_OR_AUTHZ_FAILURE`, atomically stops the company guard
+ * and fences active leases on `SAFE_STOP`, and blocks spurious non-`SAFE_STOP` self-transitions
+ * matching the PG16 `degradation_state_log` check constraint.
  */
 export async function transitionDegradationTier(
   bus: CommandBus,
@@ -1443,6 +1675,11 @@ export async function transitionDegradationTier(
         throw new OpcError('CONFLICT_CAS', 'Continuity plan CAS update conflicted');
       }
 
+      const safeStopGuard =
+        effectiveNextTier === 'SAFE_STOP'
+          ? await enforceSafeStopGuardInTx(tx.client, tx.companyId, tx.nowIso)
+          : null;
+
       const logInsertRes = await tx.client.query<RawDegradationStateLogRow>(
         `INSERT INTO opc.degradation_state_log (
            company_id, id, plan_id, previous_tier, next_tier, trigger_reason,
@@ -1490,6 +1727,13 @@ export async function transitionDegradationTier(
               failureCause: failureCause ?? null,
               triggerReason,
               version: plan.version,
+              ...(safeStopGuard !== null
+                ? {
+                    safeStopEnforced: true,
+                    stopEpoch: safeStopGuard.stopEpoch,
+                    fencedLeaseCount: safeStopGuard.fencedLeaseCount,
+                  }
+                : {}),
             },
           },
         ],
@@ -1630,12 +1874,55 @@ async function reconcilePrimaryBillingMicroUsdInTx(
   };
 }
 
+async function fenceActiveWorkerLeasesInTx(
+  client: PoolClient,
+  targetCompanyId: CompanyId,
+  workerPrincipalId: PrincipalId | null,
+  nowIso: string,
+): Promise<number> {
+  if (workerPrincipalId !== null) {
+    const workerRes = await client.query<{ readonly id: string }>(
+      `SELECT id
+       FROM opc.principal
+       WHERE company_id = $1 AND id = $2`,
+      [targetCompanyId, workerPrincipalId],
+    );
+    if (workerRes.rows.length === 0) {
+      throw new OpcError(
+        'NOT_FOUND_OR_FORBIDDEN',
+        'Worker principal not found or access denied',
+        { workerPrincipalId },
+      );
+    }
+  }
+
+  const params: unknown[] =
+    workerPrincipalId !== null
+      ? [targetCompanyId, nowIso, workerPrincipalId]
+      : [targetCompanyId, nowIso];
+  const workerFilterSql = workerPrincipalId !== null ? 'AND worker_principal_id = $3' : '';
+
+  const leaseRes = await client.query<{ readonly id: string }>(
+    `UPDATE opc.lease
+     SET active = false,
+         revoked = true,
+         released_at = COALESCE(released_at, $2::timestamptz)
+     WHERE company_id = $1
+       AND active = true
+       ${workerFilterSql}
+     RETURNING id`,
+    params,
+  );
+  return leaseRes.rows.length;
+}
+
 async function inspectWorkerDrainInTx(
   client: PoolClient,
   targetCompanyId: CompanyId,
   workerPrincipalId: PrincipalId | null,
   companyStopped: boolean,
   nowIso: string,
+  fencedLeaseCount = 0,
 ): Promise<WorkerDrainTelemetry> {
   let newClaimsBlocked = companyStopped;
 
@@ -1752,16 +2039,21 @@ async function inspectWorkerDrainInTx(
     activeInFlightCount,
     cleanDrain: activeInFlightCount === 0,
     newClaimsBlocked,
+    fencedLeaseCount,
   };
 }
 
 /**
  * Executes a live PG16 provider, 429 rate-limit, quota exhaustion, MCP disconnect, or worker drain
  * continuity drill (`PublishCapability` when active; `ReconcileFact` fallback when stopped — `human | service` ONLY).
+ * Executes live external gateway probes (`runtimeDeps`) outside PostgreSQL locks, fails closed when
+ * required live probes or PG16 checkpoint/UNKNOWN/drain evidence are missing or fail, and atomically
+ * enforces `opc.company_guard.stopped = true` + active lease fencing whenever escalating to `SAFE_STOP`.
  */
 export async function executeProviderContinuityDrill(
   bus: CommandBus,
   input: ExecuteProviderContinuityDrillInput,
+  runtimeDeps?: ContinuityDrillRuntimeDeps | undefined,
 ): Promise<CommandExecutionResult<ExecuteProviderContinuityDrillResult>> {
   const requestedDrillId = input.drillId !== undefined ? continuityDrillId(input.drillId) : null;
   const validPlanId = continuityPlanId(input.planId);
@@ -1828,6 +2120,11 @@ export async function executeProviderContinuityDrill(
   const targetWorkerPrincipalId =
     input.workerPrincipalId !== undefined ? principalId(input.workerPrincipalId) : null;
 
+  if (input.drainWorker !== undefined && typeof input.drainWorker !== 'boolean') {
+    throw new OpcError('VALIDATION_ERROR', 'drainWorker must be a boolean');
+  }
+  const drainWorker = input.drainWorker === true;
+
   if (
     input.applyDegradationTier !== undefined &&
     typeof input.applyDegradationTier !== 'boolean'
@@ -1858,8 +2155,76 @@ export async function executeProviderContinuityDrill(
     backoffMs: backoffMs ?? null,
     fairAgingCandidates: fairAgingCandidates ?? null,
     workerPrincipalId: targetWorkerPrincipalId,
+    drainWorker,
     applyDegradationTier,
   };
+
+  // Execute real external runtime probes OUTSIDE the PostgreSQL transaction so no DB lock is held
+  // during gateway/network I/O. Probe outcomes are NOT included in busPayload so idempotent replays
+  // remain deterministic across transient external state changes.
+  let providerProbe: ProviderProbeOutcome | null = null;
+  let mcpProbe: McpProbeOutcome | null = null;
+
+  if (failureCause !== 'LEDGER_OR_AUTHZ_FAILURE') {
+    if (drillKind === 'PROVIDER_DISCONNECT') {
+      const probeBaseId = requestedDrillId ?? `probe-${input.idempotencyKey}`;
+      let primaryProbeAttempted = false;
+      let primaryProbeFailed = false;
+      let primaryProviderId: string | null = null;
+      let primaryError: string | null = null;
+      let fallbackProbeAttempted = false;
+      let fallbackProbeSucceeded = false;
+      let fallbackProviderId: string | null = null;
+      let fallbackError: string | null = null;
+
+      if (runtimeDeps?.primaryModelGateway !== undefined) {
+        const res = await runModelGatewayProbe(
+          runtimeDeps.primaryModelGateway,
+          `${probeBaseId}:primary`,
+          'primary',
+        );
+        primaryProbeAttempted = true;
+        primaryProbeFailed = !res.ok;
+        primaryProviderId = res.providerId;
+        primaryError = res.error;
+      }
+
+      if (runtimeDeps?.fallbackModelGateway !== undefined) {
+        const res = await runModelGatewayProbe(
+          runtimeDeps.fallbackModelGateway,
+          `${probeBaseId}:fallback`,
+          'fallback',
+        );
+        fallbackProbeAttempted = true;
+        fallbackProbeSucceeded = res.ok;
+        fallbackProviderId = res.providerId;
+        fallbackError = res.error;
+      }
+
+      providerProbe = {
+        primaryProbeAttempted,
+        primaryProbeFailed,
+        primaryProviderId,
+        primaryError,
+        fallbackProbeAttempted,
+        fallbackProbeSucceeded,
+        fallbackProviderId,
+        fallbackError,
+      };
+    } else if (drillKind === 'MCP_DISCONNECT') {
+      if (runtimeDeps?.mcpGateway !== undefined) {
+        mcpProbe = await runMcpGatewayProbe(runtimeDeps.mcpGateway);
+      } else {
+        mcpProbe = {
+          mcpProbeAttempted: false,
+          mcpProbeSucceeded: false,
+          discoveredToolCount: 0,
+          discoveredToolNames: [],
+          error: 'mcpGateway runtime dependency not provided',
+        };
+      }
+    }
+  }
 
   return await executePublishWithStopFallback<ExecuteProviderContinuityDrillResult>({
     bus,
@@ -1908,14 +2273,16 @@ export async function executeProviderContinuityDrill(
       const planBefore = mapContinuityPlanRow(planRow);
 
       // 2. Query LIVE unresolved UNKNOWN external effects
-      const unknownDispatchRes = await tx.client.query<{ readonly cnt: string }>(
-        `SELECT COUNT(*)::text AS cnt
+      const unknownDispatchRowsRes = await tx.client.query<{ readonly id: string }>(
+        `SELECT id
          FROM opc.dispatch_attempt
          WHERE company_id = $1
-           AND status = 'UNKNOWN'`,
+           AND status = 'UNKNOWN'
+         ORDER BY id ASC`,
         [tx.companyId],
       );
-      const unknownDispatchCount = Number.parseInt(unknownDispatchRes.rows[0]!.cnt, 10);
+      const preservedUnknownDispatchAttemptIds = unknownDispatchRowsRes.rows.map((r) => r.id);
+      const unknownDispatchCount = preservedUnknownDispatchAttemptIds.length;
 
       const unknownTicketRes = await tx.client.query<{ readonly cnt: string }>(
         `SELECT COUNT(*)::text AS cnt
@@ -2048,23 +2415,7 @@ export async function executeProviderContinuityDrill(
         planBefore,
       );
 
-      // 5. Inspect LIVE worker leases/runs for WORKER_DRAIN (or when workerPrincipalId supplied)
-      let workerDrain: WorkerDrainTelemetry | null = null;
-      let workerDrainOk = true;
-      if (drillKind === 'WORKER_DRAIN' || targetWorkerPrincipalId !== null) {
-        workerDrain = await inspectWorkerDrainInTx(
-          tx.client,
-          tx.companyId,
-          targetWorkerPrincipalId,
-          tx.guard.stopped,
-          tx.nowIso,
-        );
-        if (drillKind === 'WORKER_DRAIN' && !workerDrain.cleanDrain) {
-          workerDrainOk = false;
-        }
-      }
-
-      // 6. Evaluate pure domain switch & backoff/quota/drain verdicts
+      // 5. Evaluate pure domain switch & backoff checks before any active lease fencing
       const switchDecision = evaluateProviderContinuitySwitch({
         drillKind,
         failureCause,
@@ -2089,6 +2440,100 @@ export async function executeProviderContinuityDrill(
         backoffMs !== undefined &&
         backoffMs > planBefore.max429BackoffMs;
 
+      // 6. Inspect (and optionally atomically fence when drainWorker=true) LIVE worker leases/runs
+      let workerDrain: WorkerDrainTelemetry | null = null;
+      let workerDrainOk = true;
+      if (drillKind === 'WORKER_DRAIN' || targetWorkerPrincipalId !== null) {
+        let fencedLeaseCount = 0;
+        if (
+          drillKind === 'WORKER_DRAIN' &&
+          drainWorker &&
+          switchDecision.allowed &&
+          !backoffExceeded &&
+          quotaCapsPreserved
+        ) {
+          fencedLeaseCount = await fenceActiveWorkerLeasesInTx(
+            tx.client,
+            tx.companyId,
+            targetWorkerPrincipalId,
+            tx.nowIso,
+          );
+        }
+        workerDrain = await inspectWorkerDrainInTx(
+          tx.client,
+          tx.companyId,
+          targetWorkerPrincipalId,
+          tx.guard.stopped,
+          tx.nowIso,
+          fencedLeaseCount,
+        );
+        if (drillKind === 'WORKER_DRAIN' && !workerDrain.cleanDrain) {
+          workerDrainOk = false;
+        }
+      }
+
+      // 7. Verify real external runtime probes & PG16 checkpoint/UNKNOWN evidence (fail closed)
+      let runtimeProbeOk = true;
+      const runtimeProbeReasons: string[] = [];
+      let runtimeProbeEvidence: Readonly<Record<string, unknown>> | null = null;
+
+      if (failureCause !== 'LEDGER_OR_AUTHZ_FAILURE') {
+        if (drillKind === 'PROVIDER_DISCONNECT' && providerProbe !== null) {
+          const checkpointRes = await tx.client.query<{ readonly cnt: string }>(
+            `SELECT COUNT(*)::text AS cnt
+             FROM opc.checkpoint
+             WHERE company_id = $1`,
+            [tx.companyId],
+          );
+          const checkpointCount = Number.parseInt(checkpointRes.rows[0]?.cnt ?? '0', 10);
+          const checkpointEvidenceVerified = checkpointCount > 0;
+
+          if (providerProbe.fallbackProbeAttempted) {
+            if (!providerProbe.fallbackProbeSucceeded) {
+              runtimeProbeOk = false;
+              runtimeProbeReasons.push('provider_fallback_probe_failed');
+            }
+          } else if (!checkpointEvidenceVerified) {
+            runtimeProbeOk = false;
+            runtimeProbeReasons.push('provider_disconnect_unverified_no_fallback_probe_or_checkpoint');
+          }
+
+          runtimeProbeEvidence = {
+            drillKind: 'PROVIDER_DISCONNECT',
+            verified: runtimeProbeOk,
+            primaryProbeAttempted: providerProbe.primaryProbeAttempted,
+            primaryProbeFailed: providerProbe.primaryProbeFailed,
+            primaryProviderId: providerProbe.primaryProviderId,
+            primaryError: providerProbe.primaryError,
+            fallbackProbeAttempted: providerProbe.fallbackProbeAttempted,
+            fallbackProbeSucceeded: providerProbe.fallbackProbeSucceeded,
+            fallbackProviderId: providerProbe.fallbackProviderId,
+            fallbackError: providerProbe.fallbackError,
+            checkpointCount,
+            checkpointEvidenceVerified,
+          };
+        } else if (drillKind === 'MCP_DISCONNECT' && mcpProbe !== null) {
+          if (!mcpProbe.mcpProbeAttempted) {
+            runtimeProbeOk = false;
+            runtimeProbeReasons.push('mcp_reconnect_probe_missing');
+          } else if (!mcpProbe.mcpProbeSucceeded) {
+            runtimeProbeOk = false;
+            runtimeProbeReasons.push('mcp_reconnect_probe_failed');
+          }
+
+          runtimeProbeEvidence = {
+            drillKind: 'MCP_DISCONNECT',
+            verified: runtimeProbeOk,
+            mcpProbeAttempted: mcpProbe.mcpProbeAttempted,
+            mcpProbeSucceeded: mcpProbe.mcpProbeSucceeded,
+            discoveredToolCount: mcpProbe.discoveredToolCount,
+            discoveredToolNames: mcpProbe.discoveredToolNames,
+            mcpError: mcpProbe.error,
+            preservedUnknownDispatchAttemptIds,
+          };
+        }
+      }
+
       const duplicateSendsPrevented =
         switchDecision.unknownActionsPreserved && !(mcpContext?.replayedIrreversibleAction ?? false);
 
@@ -2105,9 +2550,16 @@ export async function executeProviderContinuityDrill(
       if (!workerDrainOk) {
         combinedReasons.push('worker_drain_incomplete_active_inflight_work');
       }
+      for (const probeReason of runtimeProbeReasons) {
+        combinedReasons.push(probeReason);
+      }
 
       const blocked =
-        !switchDecision.allowed || backoffExceeded || !quotaCapsPreserved || !workerDrainOk;
+        !switchDecision.allowed ||
+        backoffExceeded ||
+        !quotaCapsPreserved ||
+        !workerDrainOk ||
+        !runtimeProbeOk;
       const verdict: ContinuityDrillVerdict = blocked ? 'FAIL' : 'PASS';
       const code: ExecuteProviderContinuityDrillResult['code'] = !switchDecision.allowed
         ? switchDecision.code
@@ -2115,7 +2567,7 @@ export async function executeProviderContinuityDrill(
           ? 'FORBIDDEN'
           : !quotaCapsPreserved
             ? 'QUOTA_EXCEEDED'
-            : !workerDrainOk
+            : !workerDrainOk || !runtimeProbeOk
               ? 'CONFLICT_CAS'
               : 'OK';
 
@@ -2138,6 +2590,12 @@ export async function executeProviderContinuityDrill(
       const nextPlanTier: DegradationTier = shouldEscalateTier
         ? stricterTier(planBefore.degradationTier, effectiveTier)
         : planBefore.degradationTier;
+
+      // 8. Atomically enforce company_guard SAFE_STOP + fence all active leases when entering SAFE_STOP
+      const safeStopGuard =
+        nextPlanTier === 'SAFE_STOP'
+          ? await enforceSafeStopGuardInTx(tx.client, tx.companyId, tx.nowIso)
+          : null;
 
       const evidencePayload: Record<string, unknown> = {
         requestedFailoverMode,
@@ -2162,6 +2620,15 @@ export async function executeProviderContinuityDrill(
         },
         fairAging,
         workerDrain,
+        runtimeProbe: runtimeProbeEvidence,
+        safeStopGuard:
+          safeStopGuard !== null
+            ? {
+                enforced: true,
+                stopEpoch: safeStopGuard.stopEpoch,
+                fencedLeaseCount: safeStopGuard.fencedLeaseCount,
+              }
+            : null,
         billing: {
           billingScope: billing.billingScope,
           accountScopedBillingMicroUsd: billing.accountScopedBillingMicroUsd.toString(),
@@ -2254,6 +2721,13 @@ export async function executeProviderContinuityDrill(
             triggerReason,
             drillId: drill.drillId,
             version: planAfter.version,
+            ...(safeStopGuard !== null
+              ? {
+                  safeStopEnforced: true,
+                  stopEpoch: safeStopGuard.stopEpoch,
+                  fencedLeaseCount: safeStopGuard.fencedLeaseCount,
+                }
+              : {}),
           },
         });
       }
@@ -2304,6 +2778,13 @@ export async function executeProviderContinuityDrill(
           duplicateSendsPrevented: drill.duplicateSendsPrevented,
           quotaCapsPreserved: drill.quotaCapsPreserved,
           reconciledBillingMicroUsd: drill.reconciledBillingMicroUsd.toString(),
+          ...(safeStopGuard !== null
+            ? {
+                safeStopEnforced: true,
+                stopEpoch: safeStopGuard.stopEpoch,
+                fencedLeaseCount: safeStopGuard.fencedLeaseCount,
+              }
+            : {}),
         },
       });
 

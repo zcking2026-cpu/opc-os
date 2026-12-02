@@ -1,5 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import {
+  resolveCanaryRuntimeTarget,
+  type CanaryRuntimeTargetResolution,
+} from '@opc/evolution';
+import {
   LocalArtifactStore,
   ManagedMcpGateway,
   WebhookNotificationAdapter,
@@ -78,6 +82,10 @@ const DEFAULT_MAX_STEPS_PER_TICK = 4;
 export function createKernelRuntimePort(deps: {
   readonly bus: CommandBus;
   readonly defaultReconcilerPrincipalId?: PrincipalId;
+  readonly canaryContext?: {
+    readonly rolloutId: string;
+    readonly workerEpoch: number;
+  };
 }): RuntimeKernelPort {
   return {
     async claimStep(input: KernelClaimStepInput): Promise<KernelClaimStepResult> {
@@ -87,6 +95,12 @@ export function createKernelRuntimePort(deps: {
         stepId: input.stepId,
         idempotencyKey: input.idempotencyKey,
         ...(input.leaseTtlMs !== undefined ? { leaseTtlMs: input.leaseTtlMs } : {}),
+        ...(deps.canaryContext !== undefined
+          ? {
+              canaryRolloutId: deps.canaryContext.rolloutId,
+              canaryWorkerEpoch: deps.canaryContext.workerEpoch,
+            }
+          : {}),
       });
       return execResult.result;
     },
@@ -365,6 +379,11 @@ export interface BackgroundRuntimeOptions {
   readonly allowedDataRegions?: readonly string[];
   readonly profileCandidates?: readonly ExecutionProfileCandidate[];
   readonly webhookSubscriptionPurpose?: string;
+  readonly canaryModelGateway?: ModelGatewayPort;
+  readonly onCanaryRouteResolved?: (
+    resolution: CanaryRuntimeTargetResolution,
+    stepId: string,
+  ) => void;
 }
 
 export interface OpcServerBackgroundRuntimeDeps {
@@ -391,9 +410,11 @@ interface RawReadyStepCandidate {
   readonly task_id: string;
   readonly task_title: string;
   readonly task_goal: string;
+  readonly task_business_scope: string | null;
   readonly step_id: string;
   readonly step_key: string;
   readonly step_title: string;
+  readonly step_capability_ref: string | null;
   readonly execution_tier: string;
   readonly assigned_principal_id: string | null;
   readonly step_envelope_id: string | null;
@@ -456,6 +477,10 @@ export class OpcServerBackgroundRuntime {
   readonly #bus: CommandBus;
   readonly #artifactStore: LocalArtifactStore | undefined;
   readonly #modelGateway: ModelGatewayPort | undefined;
+  readonly #canaryModelGateway: ModelGatewayPort | undefined;
+  readonly #onCanaryRouteResolved:
+    | ((resolution: CanaryRuntimeTargetResolution, stepId: string) => void)
+    | undefined;
   readonly #mcpGateway: McpGatewayPort;
   readonly #notifier: WebhookNotificationAdapter | undefined;
   readonly #pollIntervalMs: number;
@@ -468,6 +493,7 @@ export class OpcServerBackgroundRuntime {
   #inFlightTick: Promise<BackgroundTickSummary> | null = null;
   #stopped = false;
   #hasContinuityPlanTable: boolean | null = null;
+  #hasCanaryRolloutTable: boolean | null = null;
   readonly #activeStepIds = new Set<string>();
 
   constructor(deps: OpcServerBackgroundRuntimeDeps) {
@@ -475,6 +501,8 @@ export class OpcServerBackgroundRuntime {
     this.#bus = deps.bus;
     this.#artifactStore = deps.artifactStore;
     this.#modelGateway = deps.modelGateway;
+    this.#canaryModelGateway = deps.options?.canaryModelGateway;
+    this.#onCanaryRouteResolved = deps.options?.onCanaryRouteResolved;
     this.#mcpGateway = deps.mcpGateway ?? new ManagedMcpGateway();
     this.#notifier = deps.notifier;
     const poll = deps.options?.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
@@ -534,6 +562,17 @@ export class OpcServerBackgroundRuntime {
     );
     this.#hasContinuityPlanTable = res.rows[0]?.exists !== null && res.rows[0]?.exists !== undefined;
     return this.#hasContinuityPlanTable;
+  }
+
+  async #checkCanaryRolloutTable(): Promise<boolean> {
+    if (this.#hasCanaryRolloutTable !== null) {
+      return this.#hasCanaryRolloutTable;
+    }
+    const res = await this.#pool.query<{ readonly exists: string | null }>(
+      `SELECT to_regclass('opc.canary_rollout_state')::text AS exists`,
+    );
+    this.#hasCanaryRolloutTable = res.rows[0]?.exists !== null && res.rows[0]?.exists !== undefined;
+    return this.#hasCanaryRolloutTable;
   }
 
   #computeTierMinBudgets(): Readonly<Record<'T1' | 'T2' | 'T3' | 'T4' | 'T5', bigint | null>> {
@@ -892,9 +931,11 @@ export class OpcServerBackgroundRuntime {
              s.task_id,
              t.title AS task_title,
              t.goal AS task_goal,
+             t.business_scope AS task_business_scope,
              s.id AS step_id,
              s.step_key,
              s.title AS step_title,
+             s.capability_ref AS step_capability_ref,
              s.execution_tier,
              s.assigned_principal_id,
              s.envelope_id AS step_envelope_id,
@@ -1359,8 +1400,58 @@ export class OpcServerBackgroundRuntime {
         }
       };
 
+      // Resolve live M7 canary runtime target (B4 F-007) before selecting gateway and claiming the step
+      const canaryScopeCandidates = [
+        candidate.step_capability_ref?.trim() || null,
+        candidate.task_business_scope?.trim() || null,
+      ].filter(
+        (scope, idx, arr): scope is string =>
+          scope !== null &&
+          scope !== '*' &&
+          !scope.includes('..') &&
+          !scope.startsWith('/') &&
+          !scope.includes(':') &&
+          arr.indexOf(scope) === idx,
+      );
+      let canaryResolution: CanaryRuntimeTargetResolution | null = null;
+      if (canaryScopeCandidates.length > 0 && (await this.#checkCanaryRolloutTable())) {
+        for (const candidateScope of canaryScopeCandidates) {
+          const resolved = await resolveCanaryRuntimeTarget(
+            this.#pool,
+            cid,
+            candidateScope,
+            candidate.step_id,
+          );
+          if (canaryResolution === null) {
+            canaryResolution = resolved;
+          }
+          if (resolved.rolloutId !== null) {
+            canaryResolution = resolved;
+            break;
+          }
+        }
+        if (canaryResolution !== null) {
+          this.#onCanaryRouteResolved?.(canaryResolution, candidate.step_id);
+        }
+      }
+
+      const activeCanaryContext =
+        canaryResolution !== null &&
+        !canaryResolution.migrationHalted &&
+        canaryResolution.selectedTarget === 'CANDIDATE' &&
+        canaryResolution.rolloutId !== null &&
+        canaryResolution.workerEpoch !== null
+          ? {
+              rolloutId: canaryResolution.rolloutId,
+              workerEpoch: canaryResolution.workerEpoch,
+            }
+          : undefined;
+
       // Server-owned trusted metering proxies settle real gateway/tool usage immediately on receipt (never trusting agent step outputs)
-      const baseModelGateway = this.#modelGateway ?? buildUnavailableModelGateway();
+      const baseModelGateway =
+        (activeCanaryContext !== undefined ? this.#canaryModelGateway : undefined) ??
+        this.#modelGateway ??
+        buildUnavailableModelGateway();
       const meteredModelGateway: ModelGatewayPort = {
         describe: () => baseModelGateway.describe(),
         invokeStream: async function* (req, signal) {
@@ -1384,6 +1475,18 @@ export class OpcServerBackgroundRuntime {
                 metadata: {
                   source: 'trusted_model_gateway',
                   requestId: req.requestId,
+                  ...(activeCanaryContext !== undefined
+                    ? {
+                        canaryTarget: 'CANDIDATE',
+                        canaryRolloutId: activeCanaryContext.rolloutId,
+                        canaryWorkerEpoch: activeCanaryContext.workerEpoch,
+                      }
+                    : canaryResolution !== null
+                      ? {
+                          canaryTarget: 'BASELINE',
+                          canaryMigrationHalted: canaryResolution.migrationHalted,
+                        }
+                      : {}),
                 },
               });
             }
@@ -1419,6 +1522,7 @@ export class OpcServerBackgroundRuntime {
         ...(reconcilerPrincipalId !== undefined
           ? { defaultReconcilerPrincipalId: reconcilerPrincipalId }
           : {}),
+        ...(activeCanaryContext !== undefined ? { canaryContext: activeCanaryContext } : {}),
       });
       const harness = new AgentHarness({
         kernel: kernelPort,

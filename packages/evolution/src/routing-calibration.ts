@@ -20,6 +20,7 @@ import {
   type SpeculativeBranchInput,
   type WeightPolicyMode,
 } from '@opc/domain';
+import type { LocalArtifactStore, SandboxRunRequest, SandboxRunResult, SandboxRunnerPort } from '@opc/gateway';
 import {
   CommandBus,
   assertNonEmptyText,
@@ -27,12 +28,21 @@ import {
   assertNonNegativeSafeInt,
   assertPositiveSafeInt,
   assertUuidString,
+  claimStep,
   parseBigIntColumn,
   parseSafeIntColumn,
   parseTimestampColumn,
+  releaseReservation,
+  reserveBudgetInTx,
   serializeJsonObject,
+  settleUsage,
+  submitStepOutcome,
+  verifyStep,
   type CommandExecutionResult,
+  type CommandHandlerOutput,
+  type CommandOutboxEventInput,
   type DeniedAuditEntry,
+  type LockedCommandTx,
   type PartialAuthContextOverrides,
 } from '@opc/kernel';
 import {
@@ -41,10 +51,14 @@ import {
   canonicalizeJson,
   cognitiveStrategyId,
   companyId,
+  computeCommandDigest,
+  envelopeId,
   experimentId,
+  leaseId,
   microUsd,
   nonNegativeMicroUsd,
   principalId,
+  runId,
   speculativeRunId,
   stepId,
   taskId,
@@ -52,9 +66,12 @@ import {
   type CalibrationSnapshotId,
   type CognitiveStrategyId,
   type CompanyId,
+  type EnvelopeId,
   type ExperimentId,
+  type LeaseId,
   type MicroUsd,
   type PrincipalId,
+  type RunId,
   type SpeculativeRunId,
   type StepId,
   type TaskId,
@@ -80,6 +97,29 @@ export const WEIGHT_POLICY_OPERATIONS = Object.freeze([
 ] as const);
 export type WeightPolicyOperation = (typeof WEIGHT_POLICY_OPERATIONS)[number];
 const WEIGHT_POLICY_OPERATION_SET: ReadonlySet<string> = new Set(WEIGHT_POLICY_OPERATIONS);
+
+export const ROUTING_FEEDBACK_OUTCOMES = Object.freeze(['PASS', 'FAIL', 'UNKNOWN'] as const);
+export type RoutingFeedbackOutcome = (typeof ROUTING_FEEDBACK_OUTCOMES)[number];
+const ROUTING_FEEDBACK_OUTCOME_SET: ReadonlySet<string> = new Set(ROUTING_FEEDBACK_OUTCOMES);
+
+const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
+const SANDBOX_RUN_ID_PATTERN = /^[a-zA-Z0-9_-]{1,48}$/;
+const SAFE_SANDBOX_PATH_SEGMENT_PATTERN = /^[a-zA-Z0-9._-]+$/;
+const FORBIDDEN_SANDBOX_PATH_SEGMENTS: ReadonlySet<string> = new Set([
+  '.',
+  '..',
+  '__proto__',
+  'constructor',
+  'prototype',
+]);
+const WINDOWS_RESERVED_DEVICE_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+const PG_INT4_MIN = -2_147_483_648;
+const PG_INT4_MAX = 2_147_483_647;
+const STRATEGY_SELECTION_GRANT_PERMISSIONS: readonly string[] = [
+  'strategy.select',
+  'capability.use',
+  'capability.publish',
+];
 
 export type InitialCognitiveStrategyStatus = 'DRAFT' | 'CANDIDATE';
 const INITIAL_STRATEGY_STATUS_SET: ReadonlySet<string> = new Set(['DRAFT', 'CANDIDATE']);
@@ -164,6 +204,48 @@ export interface RegisterWeightPolicyInput {
   readonly expectedVersion?: number | undefined;
 }
 
+export interface RoutingFeedbackObservationView {
+  readonly observationId: string;
+  readonly companyId: CompanyId;
+  readonly policyId: WeightPolicyId;
+  readonly profileKey: string;
+  readonly domain: string;
+  readonly providerAccountId: string;
+  readonly providerVersionTag: string;
+  readonly stepResultId: string | null;
+  readonly experimentOutcomeId: string | null;
+  readonly outcome: RoutingFeedbackOutcome;
+  readonly netGainBps: number;
+  readonly observedCostMicroUsd: MicroUsd;
+  readonly recordedByPrincipalId: PrincipalId;
+  readonly recordedAtIso: string;
+}
+
+export interface RecordRoutingFeedbackObservationInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly idempotencyKey: string;
+  readonly policyId: WeightPolicyId;
+  readonly profileKey: string;
+  readonly domain: string;
+  readonly providerAccountId: string;
+  readonly netGainBps: number;
+  readonly stepResultId?: string | undefined;
+  readonly experimentOutcomeId?: string | undefined;
+}
+
+export interface ListRoutingFeedbackObservationsInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly policyId?: WeightPolicyId | undefined;
+  readonly profileKey?: string | undefined;
+  readonly domain?: string | undefined;
+  readonly providerAccountId?: string | undefined;
+  readonly providerVersionTag?: string | undefined;
+  readonly outcome?: RoutingFeedbackOutcome | undefined;
+  readonly limit?: number | undefined;
+}
+
 export interface RunRoutingWeightCalibrationInput {
   readonly companyId: CompanyId;
   readonly actorPrincipalId: PrincipalId;
@@ -171,13 +253,17 @@ export interface RunRoutingWeightCalibrationInput {
   readonly policyId: WeightPolicyId;
   readonly profileKey: string;
   readonly domain: string;
-  readonly providerVersionTag: string;
-  readonly sampleSize: number;
-  readonly observedPasses: number;
-  readonly unknownCount: number;
+  readonly providerAccountId: string;
   readonly proposedWeightBps: number;
-  readonly candidateNetGainBps: number;
-  readonly versionDriftDetected: boolean;
+  /** Optional caller assertion strictly verified against authoritative `opc.provider_account.provider_version_tag`. */
+  readonly providerVersionTag?: string | undefined;
+  /** Optional caller assertions strictly verified against authoritative DB `opc.routing_feedback_observation` aggregates. */
+  readonly sampleSize?: number | undefined;
+  readonly observedPasses?: number | undefined;
+  readonly unknownCount?: number | undefined;
+  readonly candidateNetGainBps?: number | undefined;
+  /** Caller flag; automatically forced true when live DB `provider_version_tag` differs from latest snapshot. */
+  readonly versionDriftDetected?: boolean | undefined;
   readonly explorationCostMicroUsd?: MicroUsd | undefined;
 }
 
@@ -332,12 +418,74 @@ export interface ListCognitiveStrategiesInput {
   readonly limit?: number | undefined;
 }
 
+export interface SpeculativeExecutionRuntimeDeps {
+  readonly sandboxRunner: SandboxRunnerPort;
+  readonly artifactStore: LocalArtifactStore;
+  readonly branchOutputEvaluator?:
+    | ((branch: {
+        readonly branchRef: string;
+        readonly outputBytes: Uint8Array;
+        readonly outputSha256: string;
+        readonly exitCode: number | null;
+        readonly timedOut: boolean;
+      }) => Promise<'PASS' | 'FAIL' | 'UNKNOWN'> | 'PASS' | 'FAIL' | 'UNKNOWN')
+    | undefined;
+  readonly measureBranchCostMicroUsd?:
+    | ((branch: {
+        readonly branchRef: string;
+        readonly reservedMicroUsd: MicroUsd;
+        readonly durationMs: number;
+        readonly outputByteLength: number;
+        readonly exitCode: number | null;
+        readonly timedOut: boolean;
+      }) => Promise<MicroUsd> | MicroUsd)
+    | undefined;
+}
+
+export interface SpeculativeBranchExecutionInput {
+  readonly branchRef: string;
+  readonly reservedMicroUsd: MicroUsd;
+  readonly command?: readonly string[] | undefined;
+  readonly scriptSource?: string | undefined;
+  readonly image?: string | undefined;
+  readonly inputFiles?: Readonly<Record<string, string | Uint8Array>> | undefined;
+  readonly outputFilePath: string;
+  readonly timeoutMs: number;
+  readonly memoryMb?: number | undefined;
+  readonly cpus?: number | undefined;
+  readonly qualityScoreBps?: number | undefined;
+  readonly actualCostMicroUsd?: MicroUsd | undefined;
+  readonly providerAccount?: string | undefined;
+}
+
+export interface ExecuteSpeculativeBranchesInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly idempotencyKey: string;
+  readonly speculationBatchKey: string;
+  readonly taskId: TaskId;
+  readonly stepId: StepId;
+  readonly envelopeId: EnvelopeId;
+  readonly rootBudgetCapMicroUsd: MicroUsd;
+  readonly producerPrincipalId: PrincipalId;
+  readonly verifierPrincipalId: PrincipalId;
+  readonly settlerPrincipalId?: PrincipalId | undefined;
+  readonly runId?: RunId | undefined;
+  readonly leaseId?: LeaseId | undefined;
+  readonly fencingEpoch?: number | undefined;
+  readonly branches: readonly SpeculativeBranchExecutionInput[];
+}
+
 export interface SpeculativeBranchRecord {
   readonly branchRef: string;
   readonly costMicroUsd: MicroUsd;
   readonly verifiedPassed: boolean;
   readonly qualityScoreBps: number;
   readonly attemptedExternalSideEffect: boolean;
+  readonly reservationId?: string | undefined;
+  readonly usageEntryId?: string | undefined;
+  readonly artifactRef?: string | undefined;
+  readonly outputSha256?: string | undefined;
 }
 
 export interface SpeculativeExecutionRunRecord {
@@ -356,18 +504,23 @@ export interface SpeculativeExecutionRunRecord {
   readonly branches: readonly SpeculativeBranchRecord[];
   readonly recordedByPrincipalId: PrincipalId;
   readonly recordedAtIso: string;
+  readonly speculationBatchKey?: string | undefined;
+  readonly winningStepResultId?: string | null | undefined;
+  readonly usageEntryIds?: readonly string[] | undefined;
 }
 
 export interface RecordSpeculativeExecutionRunInput {
   readonly companyId: CompanyId;
   readonly actorPrincipalId: PrincipalId;
   readonly idempotencyKey: string;
+  readonly speculationBatchKey: string;
   readonly taskId: TaskId;
   readonly stepId: StepId;
   readonly sandboxIsolated: boolean;
   readonly externalSideEffectsBlocked: boolean;
   readonly rootBudgetCapMicroUsd: MicroUsd;
   readonly branches: readonly SpeculativeBranchInput[];
+  readonly winningStepResultId?: string | null | undefined;
 }
 
 export interface ListSpeculativeRunsInput {
@@ -451,6 +604,42 @@ interface RawCognitiveStrategyRow {
   readonly updated_at: Date | string;
 }
 
+interface RawRoutingFeedbackObservationRow {
+  readonly id: string;
+  readonly company_id: string;
+  readonly policy_id: string;
+  readonly profile_key: string;
+  readonly domain: string;
+  readonly provider_account_id: string;
+  readonly provider_version_tag: string;
+  readonly step_result_id: string | null;
+  readonly experiment_outcome_id: string | null;
+  readonly outcome: RoutingFeedbackOutcome;
+  readonly net_gain_bps: string | number;
+  readonly observed_cost_micro_usd: string | number;
+  readonly recorded_by_principal_id: string;
+  readonly recorded_at: Date | string;
+}
+
+interface RawSpeculativeBranchReceiptRow {
+  readonly id: string;
+  readonly company_id: string;
+  readonly speculation_batch_key: string;
+  readonly task_id: string;
+  readonly step_id: string;
+  readonly branch_ref: string;
+  readonly envelope_id: string;
+  readonly reservation_id: string | null;
+  readonly reserved_micro_usd: string | number;
+  readonly actual_cost_micro_usd: string | number;
+  readonly usage_entry_id: string | null;
+  readonly artifact_ref: string | null;
+  readonly output_sha256: string | null;
+  readonly status: 'RESERVED' | 'EXECUTED' | 'SETTLED' | 'FAILED' | 'RELEASED';
+  readonly recorded_at: Date | string;
+  readonly updated_at: Date | string;
+}
+
 interface RawSpeculativeRunRow {
   readonly id: string;
   readonly company_id: string;
@@ -466,6 +655,18 @@ interface RawSpeculativeRunRow {
   readonly recorded_by_principal_id: string;
   readonly recorded_at: Date | string;
 }
+
+const ROUTING_FEEDBACK_OBSERVATION_COLUMNS = `
+  id, company_id, policy_id, profile_key, domain, provider_account_id, provider_version_tag,
+  step_result_id, experiment_outcome_id, outcome, net_gain_bps, observed_cost_micro_usd,
+  recorded_by_principal_id, recorded_at
+`;
+
+const SPECULATIVE_BRANCH_RECEIPT_COLUMNS = `
+  id, company_id, speculation_batch_key, task_id, step_id, branch_ref, envelope_id,
+  reservation_id, reserved_micro_usd, actual_cost_micro_usd, usage_entry_id,
+  artifact_ref, output_sha256, status, recorded_at, updated_at
+`;
 
 const WEIGHT_POLICY_COLUMNS = `
   id, company_id, scope, mode, frozen, bounds_json, fixed_weights_json, active_weights_json,
@@ -754,6 +955,17 @@ function reviveJointCognitiveStrategyDecision(
   };
 }
 
+function reviveRoutingFeedbackObservationView(
+  view: RoutingFeedbackObservationView,
+): RoutingFeedbackObservationView {
+  return {
+    ...view,
+    observedCostMicroUsd: nonNegativeMicroUsd(
+      reviveBigIntField(view.observedCostMicroUsd, 'observedCostMicroUsd'),
+    ),
+  };
+}
+
 function reviveSpeculativeExecutionRunRecord(
   record: SpeculativeExecutionRunRecord,
 ): SpeculativeExecutionRunRecord {
@@ -776,6 +988,11 @@ function reviveSpeculativeExecutionRunRecord(
 
 type TenantRefTable =
   | 'opc.routing_weight_policy'
+  | 'opc.provider_account'
+  | 'opc.step_result'
+  | 'opc.experiment_outcome'
+  | 'opc.envelope'
+  | 'opc.principal'
   | 'opc.cognitive_strategy_profile'
   | 'opc.experiment'
   | 'opc.task'
@@ -809,6 +1026,77 @@ async function collectNestedCompanyContext(
       nestedCompanyIds,
     },
   };
+}
+
+function hasCrossTenantNestedContext(
+  overrides: PartialAuthContextOverrides,
+  targetCompanyId: CompanyId,
+): boolean {
+  const nested = overrides.resource?.nestedCompanyIds;
+  if (nested === undefined) {
+    return false;
+  }
+  return nested.some((cid) => cid !== targetCompanyId);
+}
+
+function assertNoForbiddenOverrideFields(rawInput: unknown, forbiddenKeys: readonly string[]): void {
+  if (!isPlainRecord(rawInput)) {
+    return;
+  }
+  for (const key of forbiddenKeys) {
+    if (Object.hasOwn(rawInput, key) && rawInput[key] !== undefined) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `Caller-supplied '${key}' is forbidden; field is authoritatively derived from PostgreSQL`,
+        { field: key },
+      );
+    }
+  }
+}
+
+function assertSafeRelativeSandboxPath(rawPath: unknown, fieldName: string): string {
+  if (typeof rawPath !== 'string' || rawPath.trim().length === 0) {
+    throw new OpcError('VALIDATION_ERROR', `${fieldName} must be a non-empty relative path`, {
+      field: fieldName,
+    });
+  }
+  if (rawPath.includes('\0') || rawPath.includes('\\') || rawPath.includes(':')) {
+    throw new OpcError('VALIDATION_ERROR', `Invalid characters in ${fieldName}`, {
+      field: fieldName,
+    });
+  }
+  if (rawPath.startsWith('/')) {
+    throw new OpcError('VALIDATION_ERROR', `${fieldName} must be a relative path`, {
+      field: fieldName,
+    });
+  }
+  const segments = rawPath.split('/');
+  for (const segment of segments) {
+    if (
+      segment.length === 0 ||
+      FORBIDDEN_SANDBOX_PATH_SEGMENTS.has(segment) ||
+      /[. ]$/.test(segment) ||
+      !SAFE_SANDBOX_PATH_SEGMENT_PATTERN.test(segment)
+    ) {
+      throw new OpcError('VALIDATION_ERROR', `Unsafe path segment in ${fieldName}`, {
+        field: fieldName,
+        segment,
+      });
+    }
+    const dotIdx = segment.indexOf('.');
+    const baseName = dotIdx === -1 ? segment : segment.slice(0, dotIdx);
+    if (WINDOWS_RESERVED_DEVICE_NAMES.test(baseName)) {
+      throw new OpcError('VALIDATION_ERROR', `Reserved device name in ${fieldName}`, {
+        field: fieldName,
+        segment,
+      });
+    }
+  }
+  return rawPath;
+}
+
+function sha256BytesHex(data: Uint8Array | string): string {
+  return createHash('sha256').update(data).digest('hex');
 }
 
 async function executeWithDeniedAudit<TResult>(
@@ -1162,8 +1450,43 @@ function mapCognitiveStrategyRow(row: RawCognitiveStrategyRow): CognitiveStrateg
   };
 }
 
+function mapRoutingFeedbackObservationRow(
+  row: RawRoutingFeedbackObservationRow,
+): RoutingFeedbackObservationView {
+  return {
+    observationId: row.id,
+    companyId: companyId(row.company_id),
+    policyId: weightPolicyId(row.policy_id),
+    profileKey: row.profile_key,
+    domain: row.domain,
+    providerAccountId: row.provider_account_id,
+    providerVersionTag: row.provider_version_tag,
+    stepResultId: row.step_result_id,
+    experimentOutcomeId: row.experiment_outcome_id,
+    outcome: assertValidEnum<RoutingFeedbackOutcome>(
+      row.outcome,
+      ROUTING_FEEDBACK_OUTCOME_SET,
+      'routing_feedback_observation.outcome',
+    ),
+    netGainBps: parseSafeIntColumn(row.net_gain_bps, 'routing_feedback_observation.net_gain_bps'),
+    observedCostMicroUsd: nonNegativeMicroUsd(
+      parseBigIntColumn(
+        row.observed_cost_micro_usd,
+        'routing_feedback_observation.observed_cost_micro_usd',
+      ),
+    ),
+    recordedByPrincipalId: principalId(row.recorded_by_principal_id),
+    recordedAtIso: parseTimestampColumn(row.recorded_at, 'routing_feedback_observation.recorded_at')
+      .iso,
+  };
+}
+
 function mapSpeculativeRunRow(row: RawSpeculativeRunRow): SpeculativeExecutionRunRecord {
   const rawBranches = Array.isArray(row.branches_json) ? row.branches_json : [];
+  let speculationBatchKey: string | undefined;
+  let winningStepResultId: string | null | undefined;
+  const usageEntryIds: string[] = [];
+
   const branches: SpeculativeBranchRecord[] = rawBranches.map((entry, idx) => {
     if (!isPlainRecord(entry)) {
       throw new OpcError('VALIDATION_ERROR', `Invalid speculative branch at index ${idx}`);
@@ -1193,12 +1516,53 @@ function mapSpeculativeRunRow(row: RawSpeculativeRunRow): SpeculativeExecutionRu
       entry['attemptedExternalSideEffect'],
       `branches[${idx}].attemptedExternalSideEffect`,
     );
+
+    const reservationIdVal =
+      typeof entry['reservationId'] === 'string' && entry['reservationId'].trim().length > 0
+        ? entry['reservationId']
+        : undefined;
+    const usageEntryIdVal =
+      typeof entry['usageEntryId'] === 'string' && entry['usageEntryId'].trim().length > 0
+        ? entry['usageEntryId']
+        : undefined;
+    const artifactRefVal =
+      typeof entry['artifactRef'] === 'string' && entry['artifactRef'].trim().length > 0
+        ? entry['artifactRef']
+        : undefined;
+    const outputSha256Val =
+      typeof entry['outputSha256'] === 'string' && SHA256_HEX_PATTERN.test(entry['outputSha256'])
+        ? entry['outputSha256']
+        : undefined;
+
+    if (
+      speculationBatchKey === undefined &&
+      typeof entry['speculationBatchKey'] === 'string' &&
+      entry['speculationBatchKey'].trim().length > 0
+    ) {
+      speculationBatchKey = entry['speculationBatchKey'];
+    }
+    if (
+      typeof entry['winningStepResultId'] === 'string' &&
+      entry['winningStepResultId'].trim().length > 0
+    ) {
+      winningStepResultId = entry['winningStepResultId'];
+    } else if (winningStepResultId === undefined && entry['winningStepResultId'] === null) {
+      winningStepResultId = null;
+    }
+    if (usageEntryIdVal !== undefined) {
+      usageEntryIds.push(usageEntryIdVal);
+    }
+
     return {
       branchRef,
       costMicroUsd,
       verifiedPassed,
       qualityScoreBps,
       attemptedExternalSideEffect,
+      ...(reservationIdVal !== undefined ? { reservationId: reservationIdVal } : {}),
+      ...(usageEntryIdVal !== undefined ? { usageEntryId: usageEntryIdVal } : {}),
+      ...(artifactRefVal !== undefined ? { artifactRef: artifactRefVal } : {}),
+      ...(outputSha256Val !== undefined ? { outputSha256: outputSha256Val } : {}),
     };
   });
 
@@ -1232,6 +1596,13 @@ function mapSpeculativeRunRow(row: RawSpeculativeRunRow): SpeculativeExecutionRu
     branches,
     recordedByPrincipalId: principalId(row.recorded_by_principal_id),
     recordedAtIso: parseTimestampColumn(row.recorded_at, 'speculative_execution_run.recorded_at').iso,
+    ...(speculationBatchKey !== undefined ? { speculationBatchKey } : {}),
+    ...(winningStepResultId !== undefined
+      ? { winningStepResultId }
+      : row.winner_branch_ref === null
+        ? { winningStepResultId: null }
+        : {}),
+    ...(usageEntryIds.length > 0 ? { usageEntryIds } : {}),
   };
 }
 
@@ -1476,9 +1847,466 @@ export async function registerWeightPolicy(
 }
 
 /**
+ * Records an authoritative routing feedback observation (`PublishCapability`, `human | service` ONLY)
+ * bound strictly to an existing verified/executed PostgreSQL `opc.step_result` XOR provenanced
+ * `opc.experiment_outcome`, deriving `outcome`, `observedCostMicroUsd`, and `providerVersionTag`
+ * exclusively from authoritative database rows (`B3 F-004`).
+ */
+export async function recordRoutingFeedbackObservation(
+  bus: CommandBus,
+  input: RecordRoutingFeedbackObservationInput,
+): Promise<CommandExecutionResult<RoutingFeedbackObservationView>> {
+  assertNoForbiddenOverrideFields(input, [
+    'providerVersionTag',
+    'outcome',
+    'observedCostMicroUsd',
+  ]);
+  const targetPolicyId = weightPolicyId(input.policyId);
+  const profileKey = assertNonEmptyText(input.profileKey, 'profileKey');
+  const domain = assertNonEmptyText(input.domain, 'domain');
+  const targetProviderAccountId = assertUuidString(input.providerAccountId, 'providerAccountId');
+  const netGainBps = assertBoundedInt(
+    input.netGainBps,
+    'netGainBps',
+    PG_INT4_MIN,
+    PG_INT4_MAX,
+  );
+
+  const hasStepResultId = input.stepResultId !== undefined;
+  const hasExperimentOutcomeId = input.experimentOutcomeId !== undefined;
+  if (hasStepResultId === hasExperimentOutcomeId) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      'Exactly one of stepResultId or experimentOutcomeId must be provided',
+      {
+        hasStepResultId,
+        hasExperimentOutcomeId,
+      },
+    );
+  }
+
+  const targetStepResultId =
+    input.stepResultId !== undefined ? assertUuidString(input.stepResultId, 'stepResultId') : null;
+  const targetExperimentOutcomeId =
+    input.experimentOutcomeId !== undefined
+      ? assertUuidString(input.experimentOutcomeId, 'experimentOutcomeId')
+      : null;
+
+  const execResult = await executeWithDeniedAudit(
+    async (setDeniedAudit) =>
+      await bus.execute<RoutingFeedbackObservationView>({
+        command: 'PublishCapability',
+        companyId: input.companyId,
+        actorPrincipalId: input.actorPrincipalId,
+        idempotencyKey: input.idempotencyKey,
+        payload: {
+          action: 'record_routing_feedback_observation',
+          policyId: targetPolicyId,
+          profileKey,
+          domain,
+          providerAccountId: targetProviderAccountId,
+          netGainBps,
+          stepResultId: targetStepResultId,
+          experimentOutcomeId: targetExperimentOutcomeId,
+        },
+        resolveAuthContext: async (tx) => {
+          const authOverrides = await collectNestedCompanyContext(tx.client, tx.companyId, [
+            { table: 'opc.routing_weight_policy', id: targetPolicyId },
+            { table: 'opc.provider_account', id: targetProviderAccountId },
+            { table: 'opc.step_result', id: targetStepResultId },
+            { table: 'opc.experiment_outcome', id: targetExperimentOutcomeId },
+          ]);
+          if (tx.actor.kind === 'agent' && !hasCrossTenantNestedContext(authOverrides, tx.companyId)) {
+            setDeniedAudit({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'PublishCapability',
+              targetType: 'routing_feedback_observation',
+              targetId: targetPolicyId,
+              reason: 'Agent principals are forbidden from recording routing feedback observations',
+              metadata: {
+                policyId: targetPolicyId,
+                profileKey,
+                domain,
+                providerAccountId: targetProviderAccountId,
+                stepResultId: targetStepResultId,
+                experimentOutcomeId: targetExperimentOutcomeId,
+              },
+            });
+          }
+          return authOverrides;
+        },
+        handler: async (tx) => {
+          const policyRes = await tx.client.query<RawRoutingWeightPolicyRow>(
+            `SELECT ${WEIGHT_POLICY_COLUMNS}
+             FROM opc.routing_weight_policy
+             WHERE company_id = $1 AND id = $2
+             FOR SHARE`,
+            [tx.companyId, targetPolicyId],
+          );
+          const policyRow = policyRes.rows[0];
+          if (policyRow === undefined) {
+            throw new OpcError(
+              'NOT_FOUND_OR_FORBIDDEN',
+              'Routing weight policy not found or access denied',
+            );
+          }
+
+          const policy = mapRoutingWeightPolicyRow(policyRow);
+          if (!Object.hasOwn(policy.fixedWeights, profileKey)) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              `profileKey '${profileKey}' does not exist in policy fixedWeights`,
+              { policyId: targetPolicyId, profileKey },
+            );
+          }
+
+          const providerRes = await tx.client.query<{
+            readonly id: string;
+            readonly status: string;
+            readonly provider_version_tag: string;
+          }>(
+            `SELECT id, status, provider_version_tag
+             FROM opc.provider_account
+             WHERE company_id = $1 AND id = $2`,
+            [tx.companyId, targetProviderAccountId],
+          );
+          const providerRow = providerRes.rows[0];
+          if (providerRow === undefined) {
+            throw new OpcError(
+              'NOT_FOUND_OR_FORBIDDEN',
+              'Provider account not found or access denied',
+            );
+          }
+          const authoritativeProviderVersionTag = assertNonEmptyText(
+            providerRow.provider_version_tag,
+            'provider_account.provider_version_tag',
+          );
+
+          let derivedOutcome: RoutingFeedbackOutcome;
+          let observedCostMicroUsd: MicroUsd;
+
+          if (targetStepResultId !== null) {
+            const srRes = await tx.client.query<{
+              readonly id: string;
+              readonly step_id: string;
+              readonly producer_principal_id: string;
+              readonly verifier_principal_id: string | null;
+              readonly verdict: 'PENDING' | 'PASS' | 'RETRY' | 'FAIL';
+            }>(
+              `SELECT id, step_id, producer_principal_id, verifier_principal_id, verdict
+               FROM opc.step_result
+               WHERE company_id = $1 AND id = $2`,
+              [tx.companyId, targetStepResultId],
+            );
+            const srRow = srRes.rows[0];
+            if (srRow === undefined) {
+              throw new OpcError(
+                'NOT_FOUND_OR_FORBIDDEN',
+                'Step result not found or access denied',
+              );
+            }
+            if (srRow.verdict === 'PASS') {
+              if (
+                srRow.verifier_principal_id === null ||
+                srRow.verifier_principal_id === srRow.producer_principal_id
+              ) {
+                const reason = 'Verified PASS step_result requires a distinct verifier_principal_id';
+                setDeniedAudit({
+                  companyId: tx.companyId,
+                  principalId: tx.actor.principalId,
+                  operation: 'PublishCapability',
+                  targetType: 'routing_feedback_observation',
+                  targetId: targetStepResultId,
+                  reason,
+                  metadata: { stepResultId: targetStepResultId },
+                });
+                throw new OpcError('FORBIDDEN', reason, { stepResultId: targetStepResultId });
+              }
+              derivedOutcome = 'PASS';
+            } else if (srRow.verdict === 'FAIL' || srRow.verdict === 'RETRY') {
+              derivedOutcome = 'FAIL';
+            } else {
+              derivedOutcome = 'UNKNOWN';
+            }
+
+            const usageRes = await tx.client.query<{ readonly total_micro_usd: string }>(
+              `SELECT COALESCE(SUM(amount), 0)::text AS total_micro_usd
+               FROM opc.usage_entry
+               WHERE company_id = $1 AND step_id = $2`,
+              [tx.companyId, srRow.step_id],
+            );
+            const rawStepCost = parseBigIntColumn(
+              usageRes.rows[0]?.total_micro_usd ?? '0',
+              'usage_entry.total_micro_usd',
+            );
+            observedCostMicroUsd = rawStepCost > 0n ? nonNegativeMicroUsd(rawStepCost) : microUsd(0n);
+          } else {
+            const verifiedExpOutcomeId = targetExperimentOutcomeId!;
+            const eoRes = await tx.client.query<{
+              readonly id: string;
+              readonly execution_id: string | null;
+              readonly verdict: 'PASS' | 'FAIL' | 'UNKNOWN';
+              readonly direct_inference_micro_usd: string | number;
+              readonly embedding_micro_usd: string | number;
+              readonly tool_sandbox_micro_usd: string | number;
+              readonly retry_failure_micro_usd: string | number;
+              readonly verification_micro_usd: string | number;
+            }>(
+              `SELECT id, execution_id, verdict,
+                      direct_inference_micro_usd, embedding_micro_usd, tool_sandbox_micro_usd,
+                      retry_failure_micro_usd, verification_micro_usd
+               FROM opc.experiment_outcome
+               WHERE company_id = $1 AND id = $2`,
+              [tx.companyId, verifiedExpOutcomeId],
+            );
+            const eoRow = eoRes.rows[0];
+            if (eoRow === undefined) {
+              throw new OpcError(
+                'NOT_FOUND_OR_FORBIDDEN',
+                'Experiment outcome not found or access denied',
+              );
+            }
+            if (eoRow.execution_id === null) {
+              const reason =
+                'Experiment outcome must have non-null execution_id provenance to record routing feedback';
+              setDeniedAudit({
+                companyId: tx.companyId,
+                principalId: tx.actor.principalId,
+                operation: 'PublishCapability',
+                targetType: 'routing_feedback_observation',
+                targetId: verifiedExpOutcomeId,
+                reason,
+                metadata: { experimentOutcomeId: verifiedExpOutcomeId },
+              });
+              throw new OpcError('FORBIDDEN', reason, {
+                experimentOutcomeId: verifiedExpOutcomeId,
+              });
+            }
+
+            derivedOutcome = assertValidEnum<RoutingFeedbackOutcome>(
+              eoRow.verdict,
+              ROUTING_FEEDBACK_OUTCOME_SET,
+              'experiment_outcome.verdict',
+            );
+            const totalExpCost =
+              parseBigIntColumn(
+                eoRow.direct_inference_micro_usd,
+                'experiment_outcome.direct_inference_micro_usd',
+              ) +
+              parseBigIntColumn(
+                eoRow.embedding_micro_usd,
+                'experiment_outcome.embedding_micro_usd',
+              ) +
+              parseBigIntColumn(
+                eoRow.tool_sandbox_micro_usd,
+                'experiment_outcome.tool_sandbox_micro_usd',
+              ) +
+              parseBigIntColumn(
+                eoRow.retry_failure_micro_usd,
+                'experiment_outcome.retry_failure_micro_usd',
+              ) +
+              parseBigIntColumn(
+                eoRow.verification_micro_usd,
+                'experiment_outcome.verification_micro_usd',
+              );
+            observedCostMicroUsd = nonNegativeMicroUsd(totalExpCost);
+          }
+
+          const observationId = randomUUID();
+          let insertRes;
+          try {
+            insertRes = await tx.client.query<RawRoutingFeedbackObservationRow>(
+              `INSERT INTO opc.routing_feedback_observation (
+                 id, company_id, policy_id, profile_key, domain, provider_account_id, provider_version_tag,
+                 step_result_id, experiment_outcome_id, outcome, net_gain_bps, observed_cost_micro_usd,
+                 recorded_by_principal_id, recorded_at
+               ) VALUES (
+                 $1, $2, $3, $4, $5, $6, $7,
+                 $8, $9, $10, $11, $12,
+                 $13, $14::timestamptz
+               )
+               RETURNING ${ROUTING_FEEDBACK_OBSERVATION_COLUMNS}`,
+              [
+                observationId,
+                tx.companyId,
+                targetPolicyId,
+                profileKey,
+                domain,
+                targetProviderAccountId,
+                authoritativeProviderVersionTag,
+                targetStepResultId,
+                targetExperimentOutcomeId,
+                derivedOutcome,
+                netGainBps,
+                observedCostMicroUsd.toString(),
+                tx.actor.principalId,
+                tx.nowIso,
+              ],
+            );
+          } catch (error: unknown) {
+            if (isPgUniqueViolation(error)) {
+              throw new OpcError(
+                'CONFLICT_CAS',
+                'Duplicate routing feedback observation for this policy and source record',
+                {
+                  policyId: targetPolicyId,
+                  stepResultId: targetStepResultId,
+                  experimentOutcomeId: targetExperimentOutcomeId,
+                },
+              );
+            }
+            throw error;
+          }
+
+          const view = mapRoutingFeedbackObservationRow(insertRes.rows[0]!);
+          return {
+            result: view,
+            receiptResult: serializeForCommandReceipt(view) as RoutingFeedbackObservationView,
+            targetType: 'routing_feedback_observation',
+            targetId: view.observationId,
+            auditSummary: `Recorded authoritative routing feedback ${view.observationId} (${view.outcome}, providerVersion=${view.providerVersionTag}) for policy ${view.policyId}`,
+            auditMetadata: {
+              observationId: view.observationId,
+              policyId: view.policyId,
+              profileKey: view.profileKey,
+              domain: view.domain,
+              providerAccountId: view.providerAccountId,
+              providerVersionTag: view.providerVersionTag,
+              outcome: view.outcome,
+              netGainBps: view.netGainBps,
+              observedCostMicroUsd: view.observedCostMicroUsd.toString(),
+              stepResultId: view.stepResultId,
+              experimentOutcomeId: view.experimentOutcomeId,
+            },
+            events: [
+              {
+                eventType: 'ROUTING_FEEDBACK_OBSERVATION_RECORDED',
+                aggregateType: 'routing_weight_policy',
+                aggregateId: view.policyId,
+                correlationKey: `${view.domain}:${view.profileKey}`,
+                payload: {
+                  observationId: view.observationId,
+                  policyId: view.policyId,
+                  profileKey: view.profileKey,
+                  domain: view.domain,
+                  providerAccountId: view.providerAccountId,
+                  providerVersionTag: view.providerVersionTag,
+                  outcome: view.outcome,
+                  netGainBps: view.netGainBps,
+                  observedCostMicroUsd: view.observedCostMicroUsd.toString(),
+                  stepResultId: view.stepResultId,
+                  experimentOutcomeId: view.experimentOutcomeId,
+                },
+              },
+            ],
+          };
+        },
+      }),
+    bus,
+  );
+
+  if (execResult.replayed) {
+    return {
+      ...execResult,
+      result: reviveRoutingFeedbackObservationView(execResult.result),
+    };
+  }
+  return execResult;
+}
+
+/**
+ * Lists immutable authoritative routing feedback observations (`QueryAuthorizedView`).
+ * Issues zero `command_receipt` writes.
+ */
+export async function listRoutingFeedbackObservations(
+  bus: CommandBus,
+  input: ListRoutingFeedbackObservationsInput,
+): Promise<CommandExecutionResult<readonly RoutingFeedbackObservationView[]>> {
+  const policyFilter = input.policyId !== undefined ? weightPolicyId(input.policyId) : null;
+  const profileKeyFilter = normalizeOptionalNonEmptyText(input.profileKey, 'profileKey');
+  const domainFilter = normalizeOptionalNonEmptyText(input.domain, 'domain');
+  const providerAccountFilter =
+    input.providerAccountId !== undefined
+      ? assertUuidString(input.providerAccountId, 'providerAccountId')
+      : null;
+  const providerVersionTagFilter = normalizeOptionalNonEmptyText(
+    input.providerVersionTag,
+    'providerVersionTag',
+  );
+  const outcomeFilter =
+    input.outcome !== undefined
+      ? assertValidEnum<RoutingFeedbackOutcome>(
+          input.outcome,
+          ROUTING_FEEDBACK_OUTCOME_SET,
+          'outcome',
+        )
+      : null;
+  const limit = parseLimit(input.limit, 100, 500);
+
+  return await bus.execute<readonly RoutingFeedbackObservationView[]>({
+    command: 'QueryAuthorizedView',
+    companyId: input.companyId,
+    actorPrincipalId: input.actorPrincipalId,
+    payload: {
+      view: 'ListRoutingFeedbackObservations',
+      policyId: policyFilter,
+      profileKey: profileKeyFilter,
+      domain: domainFilter,
+      providerAccountId: providerAccountFilter,
+      providerVersionTag: providerVersionTagFilter,
+      outcome: outcomeFilter,
+      limit,
+    },
+    resolveAuthContext: async (tx) =>
+      await collectNestedCompanyContext(tx.client, tx.companyId, [
+        { table: 'opc.routing_weight_policy', id: policyFilter },
+        { table: 'opc.provider_account', id: providerAccountFilter },
+      ]),
+    handler: async (tx) => {
+      const res = await tx.client.query<RawRoutingFeedbackObservationRow>(
+        `SELECT ${ROUTING_FEEDBACK_OBSERVATION_COLUMNS}
+         FROM opc.routing_feedback_observation
+         WHERE company_id = $1
+           AND ($2::uuid IS NULL OR policy_id = $2)
+           AND ($3::text IS NULL OR profile_key = $3)
+           AND ($4::text IS NULL OR domain = $4)
+           AND ($5::uuid IS NULL OR provider_account_id = $5)
+           AND ($6::text IS NULL OR provider_version_tag = $6)
+           AND ($7::text IS NULL OR outcome = $7)
+         ORDER BY recorded_at DESC, id ASC
+         LIMIT $8`,
+        [
+          tx.companyId,
+          policyFilter,
+          profileKeyFilter,
+          domainFilter,
+          providerAccountFilter,
+          providerVersionTagFilter,
+          outcomeFilter,
+          limit,
+        ],
+      );
+      const records = res.rows.map(mapRoutingFeedbackObservationRow);
+      return {
+        result: records,
+        receiptResult: serializeForCommandReceipt(
+          records,
+        ) as readonly RoutingFeedbackObservationView[],
+        targetType: 'routing_feedback_observation',
+        targetId: policyFilter ?? tx.companyId,
+        auditSummary: `Listed ${records.length} routing feedback observation(s)`,
+      };
+    },
+  });
+}
+
+/**
  * Evaluates and records feedback-driven routing weight calibration (`PublishCapability`, `human | service` ONLY).
- * Persists an immutable `opc.calibration_snapshot` and adjusts weights, holds on cold-start/cooldown/hysteresis/cap,
- * or immediately freezes & rolls back to static baseline on version drift or quality non-inferiority breach.
+ * Aggregates sample counts and net gain STRICTLY from DB `opc.routing_feedback_observation` rows,
+ * reads `providerVersionTag` authoritatively from `opc.provider_account`, compares against the latest
+ * prior `opc.calibration_snapshot` to auto-detect real provider version drift (`FREEZE_ROLLBACK`), and
+ * persists an immutable `opc.calibration_snapshot` (`B3 F-004`).
  */
 export async function runRoutingWeightCalibration(
   bus: CommandBus,
@@ -1487,283 +2315,470 @@ export async function runRoutingWeightCalibration(
   const targetPolicyId = weightPolicyId(input.policyId);
   const profileKey = assertNonEmptyText(input.profileKey, 'profileKey');
   const domain = assertNonEmptyText(input.domain, 'domain');
-  const providerVersionTag = assertNonEmptyText(input.providerVersionTag, 'providerVersionTag');
-  const sampleSize = assertNonNegativePgInt32(input.sampleSize, 'sampleSize');
-  const observedPasses = assertNonNegativePgInt32(input.observedPasses, 'observedPasses');
-  const unknownCount = assertNonNegativePgInt32(input.unknownCount, 'unknownCount');
-  if (unknownCount > sampleSize || observedPasses > sampleSize - unknownCount) {
-    throw new OpcError(
-      'VALIDATION_ERROR',
-      'Sample conservation violated: unknownCount <= sampleSize and observedPasses <= sampleSize - unknownCount are required',
-      { sampleSize, observedPasses, unknownCount },
-    );
-  }
+  const targetProviderAccountId = assertUuidString(input.providerAccountId, 'providerAccountId');
   const proposedWeightBps = assertBoundedInt(
     input.proposedWeightBps,
     'proposedWeightBps',
     0,
     FULL_BPS,
   );
-  const candidateNetGainBps = assertSafeInteger(input.candidateNetGainBps, 'candidateNetGainBps');
-  const versionDriftDetected = assertBooleanField(
-    input.versionDriftDetected,
-    'versionDriftDetected',
+
+  const suppliedProviderVersionTag = normalizeOptionalNonEmptyText(
+    input.providerVersionTag,
+    'providerVersionTag',
   );
+  const suppliedSampleSize =
+    input.sampleSize !== undefined
+      ? assertNonNegativePgInt32(input.sampleSize, 'sampleSize')
+      : undefined;
+  const suppliedObservedPasses =
+    input.observedPasses !== undefined
+      ? assertNonNegativePgInt32(input.observedPasses, 'observedPasses')
+      : undefined;
+  const suppliedUnknownCount =
+    input.unknownCount !== undefined
+      ? assertNonNegativePgInt32(input.unknownCount, 'unknownCount')
+      : undefined;
+  if (
+    suppliedSampleSize !== undefined &&
+    suppliedUnknownCount !== undefined &&
+    suppliedObservedPasses !== undefined &&
+    (suppliedUnknownCount > suppliedSampleSize ||
+      suppliedObservedPasses > suppliedSampleSize - suppliedUnknownCount)
+  ) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      'Sample conservation violated: unknownCount <= sampleSize and observedPasses <= sampleSize - unknownCount are required',
+      {
+        sampleSize: suppliedSampleSize,
+        observedPasses: suppliedObservedPasses,
+        unknownCount: suppliedUnknownCount,
+      },
+    );
+  }
+  const suppliedCandidateNetGainBps =
+    input.candidateNetGainBps !== undefined
+      ? assertBoundedInt(input.candidateNetGainBps, 'candidateNetGainBps', PG_INT4_MIN, PG_INT4_MAX)
+      : undefined;
+  const callerVersionDriftDetected =
+    input.versionDriftDetected !== undefined
+      ? assertBooleanField(input.versionDriftDetected, 'versionDriftDetected')
+      : false;
   const explorationCostMicroUsd =
     input.explorationCostMicroUsd !== undefined
       ? assertMicroUsdBigInt(input.explorationCostMicroUsd, 'explorationCostMicroUsd')
       : microUsd(0n);
 
-  const execResult = await bus.execute<RunRoutingWeightCalibrationResult>({
-    command: 'PublishCapability',
-    companyId: input.companyId,
-    actorPrincipalId: input.actorPrincipalId,
-    idempotencyKey: input.idempotencyKey,
-    payload: {
-      action: 'run_routing_weight_calibration',
-      policyId: targetPolicyId,
-      profileKey,
-      domain,
-      providerVersionTag,
-      sampleSize,
-      observedPasses,
-      unknownCount,
-      proposedWeightBps,
-      candidateNetGainBps,
-      versionDriftDetected,
-      explorationCostMicroUsd: explorationCostMicroUsd.toString(),
-    },
-    resolveAuthContext: async (tx) =>
-      await collectNestedCompanyContext(tx.client, tx.companyId, [
-        { table: 'opc.routing_weight_policy', id: targetPolicyId },
-      ]),
-    handler: async (tx) => {
-      const policyRes = await tx.client.query<RawRoutingWeightPolicyRow>(
-        `SELECT ${WEIGHT_POLICY_COLUMNS}
-         FROM opc.routing_weight_policy
-         WHERE company_id = $1 AND id = $2
-         FOR UPDATE`,
-        [tx.companyId, targetPolicyId],
-      );
-      const policyRow = policyRes.rows[0];
-      if (policyRow === undefined) {
-        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Routing weight policy not found or access denied');
-      }
-
-      const policy = mapRoutingWeightPolicyRow(policyRow);
-      if (!Object.hasOwn(policy.fixedWeights, profileKey)) {
-        throw new OpcError(
-          'VALIDATION_ERROR',
-          `profileKey '${profileKey}' does not exist in policy fixedWeights`,
-          { policyId: targetPolicyId, profileKey },
-        );
-      }
-
-      const staticBaselineWeightBps = policy.fixedWeights[profileKey]!;
-      const currentWeightBps = Object.hasOwn(policy.activeWeights, profileKey)
-        ? policy.activeWeights[profileKey]!
-        : staticBaselineWeightBps;
-
-      const elapsedSinceLastCalibrationSec =
-        policyRow.last_calibrated_at === null
-          ? policy.cooldownSeconds
-          : Math.max(
-              0,
-              Math.floor(
-                (tx.nowMs -
-                  parseTimestampColumn(
-                    policyRow.last_calibrated_at,
-                    'routing_weight_policy.last_calibrated_at',
-                  ).ms) /
-                  1000,
-              ),
-            );
-
-      const projectedExplorationSpend = nonNegativeMicroUsd(
-        policy.explorationSpentMicroUsd + explorationCostMicroUsd,
-      );
-
-      const decision = evaluateRoutingWeightCalibration({
-        mode: policy.mode,
-        policyFrozen: policy.frozen,
-        currentWeightBps,
-        staticBaselineWeightBps,
-        minWeightBps: policy.bounds.minWeightBps,
-        maxWeightBps: policy.bounds.maxWeightBps,
-        maxStepDeltaBps: policy.bounds.maxStepDeltaBps,
-        minSampleSize: policy.minSampleSize,
-        sampleSize,
-        observedPasses,
-        unknownCount,
-        qualityFloorBps: policy.qualityFloorBps,
-        candidateNetGainBps,
-        hysteresisMinGainBps: policy.hysteresisMinGainBps,
-        cooldownSeconds: policy.cooldownSeconds,
-        elapsedSinceLastCalibrationSec,
-        versionDriftDetected,
-        explorationSpendMicroUsd: projectedExplorationSpend,
-        explorationCapMicroUsd: policy.explorationCapMicroUsd,
-        proposedWeightBps,
-      });
-
-      const snapshotId = calibrationSnapshotId(randomUUID());
-      const snapshotDigest = computeCanonicalSha256({
-        snapshotId,
-        policyId: targetPolicyId,
-        profileKey,
-        domain,
-        providerVersionTag,
-        sampleSize,
-        observedPasses,
-        unknownCount,
-        qualityLowerBoundBps: decision.qualityLowerBoundBps,
-        action: decision.action,
-        previousWeightBps: currentWeightBps,
-        nextWeightBps: decision.nextWeightBps,
-        deltaBps: decision.appliedDeltaBps,
-        reasons: decision.reasons,
-        projectedExplorationSpendMicroUsd: projectedExplorationSpend.toString(),
-        recordedByPrincipalId: tx.actor.principalId,
-        recordedAtIso: tx.nowIso,
-      });
-
-      const snapRes = await tx.client.query<RawCalibrationSnapshotRow>(
-        `INSERT INTO opc.calibration_snapshot (
-           id, company_id, policy_id, profile_key, domain, provider_version_tag,
-           sample_size, observed_passes, unknown_count, quality_lower_bound_bps,
-           action, previous_weight_bps, next_weight_bps, delta_bps,
-           reasons_json, snapshot_digest, recorded_by_principal_id, recorded_at
-         ) VALUES (
-           $1, $2, $3, $4, $5, $6,
-           $7, $8, $9, $10,
-           $11, $12, $13, $14,
-           $15::jsonb, $16, $17, $18::timestamptz
-         )
-         RETURNING ${CALIBRATION_SNAPSHOT_COLUMNS}`,
-        [
-          snapshotId,
-          tx.companyId,
-          targetPolicyId,
+  const execResult = await executeWithDeniedAudit(
+    async (setDeniedAudit) =>
+      await bus.execute<RunRoutingWeightCalibrationResult>({
+        command: 'PublishCapability',
+        companyId: input.companyId,
+        actorPrincipalId: input.actorPrincipalId,
+        idempotencyKey: input.idempotencyKey,
+        payload: {
+          action: 'run_routing_weight_calibration',
+          policyId: targetPolicyId,
           profileKey,
           domain,
-          providerVersionTag,
-          sampleSize,
-          observedPasses,
-          unknownCount,
-          decision.qualityLowerBoundBps,
-          decision.action,
-          currentWeightBps,
-          decision.nextWeightBps,
-          decision.appliedDeltaBps,
-          JSON.stringify(decision.reasons),
-          snapshotDigest,
-          tx.actor.principalId,
-          tx.nowIso,
-        ],
-      );
-      const snapshot = mapCalibrationSnapshotRow(snapRes.rows[0]!);
-
-      let updatedPolicy = policy;
-      let eventType: string;
-
-      if (decision.action === 'FREEZE_ROLLBACK') {
-        const updateRes = await tx.client.query<RawRoutingWeightPolicyRow>(
-          `UPDATE opc.routing_weight_policy
-           SET frozen = true,
-               active_weights_json = fixed_weights_json,
-               last_calibrated_at = $3::timestamptz,
-               version = version + 1,
-               updated_at = $3::timestamptz
-           WHERE company_id = $1 AND id = $2
-           RETURNING ${WEIGHT_POLICY_COLUMNS}`,
-          [tx.companyId, targetPolicyId, tx.nowIso],
-        );
-        updatedPolicy = mapRoutingWeightPolicyRow(updateRes.rows[0]!);
-        eventType = 'ROUTING_CALIBRATION_FROZEN_ROLLBACK';
-      } else if (decision.action === 'ADJUST') {
-        const nextActive: Record<string, number> = {};
-        for (const [k, v] of Object.entries(policy.activeWeights)) {
-          Object.defineProperty(nextActive, k, {
-            value: v,
-            enumerable: true,
-            writable: true,
-            configurable: true,
-          });
-        }
-        Object.defineProperty(nextActive, profileKey, {
-          value: decision.nextWeightBps,
-          enumerable: true,
-          writable: true,
-          configurable: true,
-        });
-        const nextActiveJson = serializeJsonObject(nextActive, 'activeWeights');
-        const nextSpent =
-          policy.mode === 'AUTO' ? projectedExplorationSpend : policy.explorationSpentMicroUsd;
-
-        const updateRes = await tx.client.query<RawRoutingWeightPolicyRow>(
-          `UPDATE opc.routing_weight_policy
-           SET active_weights_json = $3::jsonb,
-               exploration_spent_micro_usd = $4,
-               last_calibrated_at = $5::timestamptz,
-               version = version + 1,
-               updated_at = $5::timestamptz
-           WHERE company_id = $1 AND id = $2
-           RETURNING ${WEIGHT_POLICY_COLUMNS}`,
-          [tx.companyId, targetPolicyId, nextActiveJson, nextSpent.toString(), tx.nowIso],
-        );
-        updatedPolicy = mapRoutingWeightPolicyRow(updateRes.rows[0]!);
-        eventType = 'ROUTING_CALIBRATION_ADJUSTED';
-      } else {
-        eventType = 'ROUTING_CALIBRATION_HELD';
-      }
-
-      const result: RunRoutingWeightCalibrationResult = {
-        policy: updatedPolicy,
-        snapshot,
-        decision,
-      };
-
-      return {
-        result,
-        receiptResult: serializeForCommandReceipt(result) as RunRoutingWeightCalibrationResult,
-        targetType: 'routing_weight_policy',
-        targetId: targetPolicyId,
-        auditSummary: `Calibration ${decision.action} for policy ${targetPolicyId} profile '${profileKey}' (${currentWeightBps} -> ${decision.nextWeightBps})`,
-        auditMetadata: {
-          snapshotId,
-          profileKey,
-          domain,
-          providerVersionTag,
-          action: decision.action,
-          frozen: updatedPolicy.frozen,
-          qualityLowerBoundBps: decision.qualityLowerBoundBps,
-          reasons: decision.reasons,
+          providerAccountId: targetProviderAccountId,
+          providerVersionTag: suppliedProviderVersionTag,
+          sampleSize: suppliedSampleSize ?? null,
+          observedPasses: suppliedObservedPasses ?? null,
+          unknownCount: suppliedUnknownCount ?? null,
+          proposedWeightBps,
+          candidateNetGainBps: suppliedCandidateNetGainBps ?? null,
+          versionDriftDetected: callerVersionDriftDetected,
+          explorationCostMicroUsd: explorationCostMicroUsd.toString(),
         },
-        events: [
-          {
-            eventType,
-            aggregateType: 'routing_weight_policy',
-            aggregateId: targetPolicyId,
-            correlationKey: `${policy.scope}:${profileKey}`,
-            payload: {
-              policyId: targetPolicyId,
+        resolveAuthContext: async (tx) => {
+          const authOverrides = await collectNestedCompanyContext(tx.client, tx.companyId, [
+            { table: 'opc.routing_weight_policy', id: targetPolicyId },
+            { table: 'opc.provider_account', id: targetProviderAccountId },
+          ]);
+          if (tx.actor.kind === 'agent' && !hasCrossTenantNestedContext(authOverrides, tx.companyId)) {
+            setDeniedAudit({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'PublishCapability',
+              targetType: 'routing_weight_policy',
+              targetId: targetPolicyId,
+              reason: 'Agent principals are forbidden from running routing weight calibration',
+              metadata: {
+                policyId: targetPolicyId,
+                profileKey,
+                domain,
+                providerAccountId: targetProviderAccountId,
+              },
+            });
+          }
+          return authOverrides;
+        },
+        handler: async (tx) => {
+          const policyRes = await tx.client.query<RawRoutingWeightPolicyRow>(
+            `SELECT ${WEIGHT_POLICY_COLUMNS}
+             FROM opc.routing_weight_policy
+             WHERE company_id = $1 AND id = $2
+             FOR UPDATE`,
+            [tx.companyId, targetPolicyId],
+          );
+          const policyRow = policyRes.rows[0];
+          if (policyRow === undefined) {
+            throw new OpcError(
+              'NOT_FOUND_OR_FORBIDDEN',
+              'Routing weight policy not found or access denied',
+            );
+          }
+
+          const policy = mapRoutingWeightPolicyRow(policyRow);
+          if (!Object.hasOwn(policy.fixedWeights, profileKey)) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              `profileKey '${profileKey}' does not exist in policy fixedWeights`,
+              { policyId: targetPolicyId, profileKey },
+            );
+          }
+
+          const providerRes = await tx.client.query<{
+            readonly id: string;
+            readonly provider_version_tag: string;
+          }>(
+            `SELECT id, provider_version_tag
+             FROM opc.provider_account
+             WHERE company_id = $1 AND id = $2`,
+            [tx.companyId, targetProviderAccountId],
+          );
+          const providerRow = providerRes.rows[0];
+          if (providerRow === undefined) {
+            throw new OpcError(
+              'NOT_FOUND_OR_FORBIDDEN',
+              'Provider account not found or access denied',
+            );
+          }
+          const currentAuthoritativeProviderVersionTag = assertNonEmptyText(
+            providerRow.provider_version_tag,
+            'provider_account.provider_version_tag',
+          );
+          if (
+            suppliedProviderVersionTag !== null &&
+            suppliedProviderVersionTag !== currentAuthoritativeProviderVersionTag
+          ) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              `Caller providerVersionTag '${suppliedProviderVersionTag}' disagrees with authoritative provider_account.provider_version_tag '${currentAuthoritativeProviderVersionTag}'`,
+              {
+                suppliedProviderVersionTag,
+                authoritativeProviderVersionTag: currentAuthoritativeProviderVersionTag,
+              },
+            );
+          }
+
+          const priorSnapRes = await tx.client.query<{ readonly provider_version_tag: string }>(
+            `SELECT provider_version_tag
+             FROM opc.calibration_snapshot
+             WHERE company_id = $1
+               AND policy_id = $2
+               AND profile_key = $3
+               AND domain = $4
+             ORDER BY recorded_at DESC, id DESC
+             LIMIT 1`,
+            [tx.companyId, targetPolicyId, profileKey, domain],
+          );
+          const priorSnapRow = priorSnapRes.rows[0];
+          const dbVersionDriftDetected =
+            priorSnapRow !== undefined &&
+            priorSnapRow.provider_version_tag !== currentAuthoritativeProviderVersionTag;
+          const effectiveVersionDriftDetected = callerVersionDriftDetected || dbVersionDriftDetected;
+
+          const aggRes = await tx.client.query<{
+            readonly sample_size: string | number;
+            readonly observed_passes: string | number;
+            readonly unknown_count: string | number;
+            readonly sum_net_gain_bps: string;
+          }>(
+            `SELECT
+               COUNT(*)::int AS sample_size,
+               COUNT(*) FILTER (WHERE outcome = 'PASS')::int AS observed_passes,
+               COUNT(*) FILTER (WHERE outcome = 'UNKNOWN')::int AS unknown_count,
+               COALESCE(SUM(net_gain_bps::bigint), 0)::text AS sum_net_gain_bps
+             FROM opc.routing_feedback_observation
+             WHERE company_id = $1
+               AND policy_id = $2
+               AND profile_key = $3
+               AND domain = $4
+               AND provider_account_id = $5
+               AND provider_version_tag = $6
+               AND ($7::timestamptz IS NULL OR recorded_at > $7::timestamptz)`,
+            [
+              tx.companyId,
+              targetPolicyId,
+              profileKey,
+              domain,
+              targetProviderAccountId,
+              currentAuthoritativeProviderVersionTag,
+              policy.lastCalibratedAtIso,
+            ],
+          );
+          const aggRow = aggRes.rows[0]!;
+          const sampleSize = parseSafeIntColumn(
+            aggRow.sample_size,
+            'routing_feedback_observation.sample_size',
+          );
+          const observedPasses = parseSafeIntColumn(
+            aggRow.observed_passes,
+            'routing_feedback_observation.observed_passes',
+          );
+          const unknownCount = parseSafeIntColumn(
+            aggRow.unknown_count,
+            'routing_feedback_observation.unknown_count',
+          );
+          const sumNetGainBps = parseBigIntColumn(
+            aggRow.sum_net_gain_bps,
+            'routing_feedback_observation.sum_net_gain_bps',
+          );
+          const candidateNetGainBps =
+            sampleSize === 0 ? 0 : Number(sumNetGainBps / BigInt(sampleSize));
+
+          if (
+            (suppliedSampleSize !== undefined && suppliedSampleSize !== sampleSize) ||
+            (suppliedObservedPasses !== undefined && suppliedObservedPasses !== observedPasses) ||
+            (suppliedUnknownCount !== undefined && suppliedUnknownCount !== unknownCount) ||
+            (suppliedCandidateNetGainBps !== undefined &&
+              suppliedCandidateNetGainBps !== candidateNetGainBps)
+          ) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              'Caller-supplied calibration metrics disagree with authoritative PostgreSQL routing_feedback_observation aggregates',
+              {
+                supplied: {
+                  sampleSize: suppliedSampleSize ?? null,
+                  observedPasses: suppliedObservedPasses ?? null,
+                  unknownCount: suppliedUnknownCount ?? null,
+                  candidateNetGainBps: suppliedCandidateNetGainBps ?? null,
+                },
+                authoritative: {
+                  sampleSize,
+                  observedPasses,
+                  unknownCount,
+                  candidateNetGainBps,
+                },
+              },
+            );
+          }
+
+          const staticBaselineWeightBps = policy.fixedWeights[profileKey]!;
+          const currentWeightBps = Object.hasOwn(policy.activeWeights, profileKey)
+            ? policy.activeWeights[profileKey]!
+            : staticBaselineWeightBps;
+
+          const elapsedSinceLastCalibrationSec =
+            policyRow.last_calibrated_at === null
+              ? policy.cooldownSeconds
+              : Math.max(
+                  0,
+                  Math.floor(
+                    (tx.nowMs -
+                      parseTimestampColumn(
+                        policyRow.last_calibrated_at,
+                        'routing_weight_policy.last_calibrated_at',
+                      ).ms) /
+                      1000,
+                  ),
+                );
+
+          const projectedExplorationSpend = nonNegativeMicroUsd(
+            policy.explorationSpentMicroUsd + explorationCostMicroUsd,
+          );
+
+          const decision = evaluateRoutingWeightCalibration({
+            mode: policy.mode,
+            policyFrozen: policy.frozen,
+            currentWeightBps,
+            staticBaselineWeightBps,
+            minWeightBps: policy.bounds.minWeightBps,
+            maxWeightBps: policy.bounds.maxWeightBps,
+            maxStepDeltaBps: policy.bounds.maxStepDeltaBps,
+            minSampleSize: policy.minSampleSize,
+            sampleSize,
+            observedPasses,
+            unknownCount,
+            qualityFloorBps: policy.qualityFloorBps,
+            candidateNetGainBps,
+            hysteresisMinGainBps: policy.hysteresisMinGainBps,
+            cooldownSeconds: policy.cooldownSeconds,
+            elapsedSinceLastCalibrationSec,
+            versionDriftDetected: effectiveVersionDriftDetected,
+            explorationSpendMicroUsd: projectedExplorationSpend,
+            explorationCapMicroUsd: policy.explorationCapMicroUsd,
+            proposedWeightBps,
+          });
+
+          const snapshotId = calibrationSnapshotId(randomUUID());
+          const snapshotDigest = computeCanonicalSha256({
+            snapshotId,
+            policyId: targetPolicyId,
+            profileKey,
+            domain,
+            providerAccountId: targetProviderAccountId,
+            providerVersionTag: currentAuthoritativeProviderVersionTag,
+            sampleSize,
+            observedPasses,
+            unknownCount,
+            qualityLowerBoundBps: decision.qualityLowerBoundBps,
+            action: decision.action,
+            previousWeightBps: currentWeightBps,
+            nextWeightBps: decision.nextWeightBps,
+            deltaBps: decision.appliedDeltaBps,
+            reasons: decision.reasons,
+            projectedExplorationSpendMicroUsd: projectedExplorationSpend.toString(),
+            recordedByPrincipalId: tx.actor.principalId,
+            recordedAtIso: tx.nowIso,
+          });
+
+          const snapRes = await tx.client.query<RawCalibrationSnapshotRow>(
+            `INSERT INTO opc.calibration_snapshot (
+               id, company_id, policy_id, profile_key, domain, provider_version_tag,
+               sample_size, observed_passes, unknown_count, quality_lower_bound_bps,
+               action, previous_weight_bps, next_weight_bps, delta_bps,
+               reasons_json, snapshot_digest, recorded_by_principal_id, recorded_at
+             ) VALUES (
+               $1, $2, $3, $4, $5, $6,
+               $7, $8, $9, $10,
+               $11, $12, $13, $14,
+               $15::jsonb, $16, $17, $18::timestamptz
+             )
+             RETURNING ${CALIBRATION_SNAPSHOT_COLUMNS}`,
+            [
+              snapshotId,
+              tx.companyId,
+              targetPolicyId,
+              profileKey,
+              domain,
+              currentAuthoritativeProviderVersionTag,
+              sampleSize,
+              observedPasses,
+              unknownCount,
+              decision.qualityLowerBoundBps,
+              decision.action,
+              currentWeightBps,
+              decision.nextWeightBps,
+              decision.appliedDeltaBps,
+              JSON.stringify(decision.reasons),
+              snapshotDigest,
+              tx.actor.principalId,
+              tx.nowIso,
+            ],
+          );
+          const snapshot = mapCalibrationSnapshotRow(snapRes.rows[0]!);
+
+          let updatedPolicy = policy;
+          let eventType: string;
+
+          if (decision.action === 'FREEZE_ROLLBACK') {
+            const updateRes = await tx.client.query<RawRoutingWeightPolicyRow>(
+              `UPDATE opc.routing_weight_policy
+               SET frozen = true,
+                   active_weights_json = fixed_weights_json,
+                   last_calibrated_at = $3::timestamptz,
+                   version = version + 1,
+                   updated_at = $3::timestamptz
+               WHERE company_id = $1 AND id = $2
+               RETURNING ${WEIGHT_POLICY_COLUMNS}`,
+              [tx.companyId, targetPolicyId, tx.nowIso],
+            );
+            updatedPolicy = mapRoutingWeightPolicyRow(updateRes.rows[0]!);
+            eventType = 'ROUTING_CALIBRATION_FROZEN_ROLLBACK';
+          } else if (decision.action === 'ADJUST') {
+            const nextActive: Record<string, number> = {};
+            for (const [k, v] of Object.entries(policy.activeWeights)) {
+              Object.defineProperty(nextActive, k, {
+                value: v,
+                enumerable: true,
+                writable: true,
+                configurable: true,
+              });
+            }
+            Object.defineProperty(nextActive, profileKey, {
+              value: decision.nextWeightBps,
+              enumerable: true,
+              writable: true,
+              configurable: true,
+            });
+            const nextActiveJson = serializeJsonObject(nextActive, 'activeWeights');
+            const nextSpent =
+              policy.mode === 'AUTO' ? projectedExplorationSpend : policy.explorationSpentMicroUsd;
+
+            const updateRes = await tx.client.query<RawRoutingWeightPolicyRow>(
+              `UPDATE opc.routing_weight_policy
+               SET active_weights_json = $3::jsonb,
+                   exploration_spent_micro_usd = $4,
+                   last_calibrated_at = $5::timestamptz,
+                   version = version + 1,
+                   updated_at = $5::timestamptz
+               WHERE company_id = $1 AND id = $2
+               RETURNING ${WEIGHT_POLICY_COLUMNS}`,
+              [tx.companyId, targetPolicyId, nextActiveJson, nextSpent.toString(), tx.nowIso],
+            );
+            updatedPolicy = mapRoutingWeightPolicyRow(updateRes.rows[0]!);
+            eventType = 'ROUTING_CALIBRATION_ADJUSTED';
+          } else {
+            eventType = 'ROUTING_CALIBRATION_HELD';
+          }
+
+          const result: RunRoutingWeightCalibrationResult = {
+            policy: updatedPolicy,
+            snapshot,
+            decision,
+          };
+
+          return {
+            result,
+            receiptResult: serializeForCommandReceipt(result) as RunRoutingWeightCalibrationResult,
+            targetType: 'routing_weight_policy',
+            targetId: targetPolicyId,
+            auditSummary: `Calibration ${decision.action} for policy ${targetPolicyId} profile '${profileKey}' (${currentWeightBps} -> ${decision.nextWeightBps})`,
+            auditMetadata: {
               snapshotId,
               profileKey,
               domain,
-              providerVersionTag,
+              providerAccountId: targetProviderAccountId,
+              providerVersionTag: currentAuthoritativeProviderVersionTag,
+              dbVersionDriftDetected,
+              effectiveVersionDriftDetected,
               action: decision.action,
-              previousWeightBps: currentWeightBps,
-              nextWeightBps: decision.nextWeightBps,
-              appliedDeltaBps: decision.appliedDeltaBps,
               frozen: updatedPolicy.frozen,
               qualityLowerBoundBps: decision.qualityLowerBoundBps,
               reasons: decision.reasons,
             },
-          },
-        ],
-      };
-    },
-  });
+            events: [
+              {
+                eventType,
+                aggregateType: 'routing_weight_policy',
+                aggregateId: targetPolicyId,
+                correlationKey: `${policy.scope}:${profileKey}`,
+                payload: {
+                  policyId: targetPolicyId,
+                  snapshotId,
+                  profileKey,
+                  domain,
+                  providerAccountId: targetProviderAccountId,
+                  providerVersionTag: currentAuthoritativeProviderVersionTag,
+                  dbVersionDriftDetected,
+                  action: decision.action,
+                  previousWeightBps: currentWeightBps,
+                  nextWeightBps: decision.nextWeightBps,
+                  appliedDeltaBps: decision.appliedDeltaBps,
+                  frozen: updatedPolicy.frozen,
+                  qualityLowerBoundBps: decision.qualityLowerBoundBps,
+                  reasons: decision.reasons,
+                },
+              },
+            ],
+          };
+        },
+      }),
+    bus,
+  );
 
   if (execResult.replayed) {
     return {
@@ -2649,11 +3664,36 @@ function isComputePoolHealthyForStrategy(row: RawComputePoolHealthRow, nowMs: nu
   return Math.min(slotCapacity, observedSlots) > slotsReserved;
 }
 
+function isGrantScopeAuthorizedForStrategy(
+  scopeRef: string | null,
+  domain: string,
+  strategy: CognitiveStrategyRecord,
+): boolean {
+  if (scopeRef === null) {
+    return true;
+  }
+  const cleanScope = scopeRef.trim();
+  if (cleanScope.length === 0) {
+    return false;
+  }
+  if (cleanScope === '*') {
+    return true;
+  }
+  return (
+    cleanScope === domain ||
+    cleanScope === `domain:${domain}` ||
+    cleanScope === `strategy:${strategy.strategyId}` ||
+    cleanScope === `strategy:${strategy.name}` ||
+    cleanScope === `tier:${strategy.tier}`
+  );
+}
+
 /**
- * Selects the optimal cognitive strategy (`QueryAuthorizedView`) using Stage-1 hard filters
- * (`NO_FEASIBLE_PROFILE` rather than silent quality/residency degradation, `T0` deterministic
- * non-override, and live `opc.compute_pool` availability) followed by Stage-2 Pareto expected
- * full-cost minimization in exact `BigInt` micro-USD.
+ * Selects the optimal cognitive strategy (`QueryAuthorizedView`) using server-side `opc.grant_record`
+ * resource-level authorization (`B3 F-007`), Stage-1 hard filters (`NO_FEASIBLE_PROFILE` rather
+ * than silent quality/residency degradation, `T0` deterministic non-override, and live
+ * `opc.compute_pool` availability) followed by Stage-2 Pareto expected full-cost minimization in
+ * exact `BigInt` micro-USD.
  */
 export async function selectOptimalCognitiveStrategy(
   bus: CommandBus,
@@ -2767,6 +3807,21 @@ export async function selectOptimalCognitiveStrategy(
         }
       }
 
+      const grantRes = await tx.client.query<{
+        readonly permission: string;
+        readonly scope_ref: string | null;
+      }>(
+        `SELECT permission, scope_ref
+         FROM opc.grant_record
+         WHERE company_id = $1
+           AND principal_id = $2
+           AND revoked_at IS NULL
+           AND (expires_at IS NULL OR expires_at > $3::timestamptz)
+           AND permission = ANY($4::text[])`,
+        [tx.companyId, tx.actor.principalId, tx.nowIso, STRATEGY_SELECTION_GRANT_PERMISSIONS],
+      );
+      const activeGrants = grantRes.rows;
+
       const candidates: CognitiveStrategyCandidate[] = stratRes.rows.map((row) => {
         const strategy = mapCognitiveStrategyRow(row);
         const matchingPools = poolsByResidency.get(strategy.dataResidency);
@@ -2776,7 +3831,11 @@ export async function selectOptimalCognitiveStrategy(
           matchingPools.some((poolRow) => isComputePoolHealthyForStrategy(poolRow, tx.nowMs));
 
         const poolAvailable = !unavailableResidencies.has(strategy.dataResidency) && livePoolAvailable;
-        const authorized = authorizedIds === null ? true : authorizedIds.has(strategy.strategyId);
+        const dbAuthorized = activeGrants.some((grant) =>
+          isGrantScopeAuthorizedForStrategy(grant.scope_ref, domain, strategy),
+        );
+        const authorized =
+          dbAuthorized && (authorizedIds === null || authorizedIds.has(strategy.strategyId));
 
         return {
           profileId: strategy.strategyId,
@@ -2896,10 +3955,453 @@ export async function listCognitiveStrategies(
   return execResult;
 }
 
+async function persistVerifiedSpeculativeExecutionRunInTx(
+  tx: LockedCommandTx,
+  params: {
+    readonly speculationBatchKey: string;
+    readonly taskId: TaskId;
+    readonly stepId: StepId;
+    readonly sandboxIsolated: boolean;
+    readonly externalSideEffectsBlocked: boolean;
+    readonly rootBudgetCapMicroUsd: MicroUsd;
+    readonly branches: readonly SpeculativeBranchRecord[];
+    readonly winningStepResultId: string | null | undefined;
+    readonly setDeniedAudit: (entry: DeniedAuditEntry) => void;
+  },
+): Promise<CommandHandlerOutput<SpeculativeExecutionRunRecord>> {
+  const {
+    speculationBatchKey,
+    taskId: validTaskId,
+    stepId: validStepId,
+    sandboxIsolated,
+    externalSideEffectsBlocked,
+    rootBudgetCapMicroUsd,
+    branches: normalizedBranches,
+    winningStepResultId: requestedWinningStepResultId,
+    setDeniedAudit,
+  } = params;
+
+  const denySpeculative = (
+    code: 'FORBIDDEN' | 'BUDGET_EXCEEDED' | 'SEPARATION_OF_DUTIES_VIOLATION',
+    reason: string,
+    metadata: Record<string, unknown>,
+  ): never => {
+    setDeniedAudit({
+      companyId: tx.companyId,
+      principalId: tx.actor.principalId,
+      operation: 'RouteOrgRequest',
+      targetType: 'speculative_execution_run',
+      targetId: validStepId,
+      reason,
+      metadata: {
+        taskId: validTaskId,
+        stepId: validStepId,
+        speculationBatchKey,
+        code,
+        ...metadata,
+      },
+    });
+    throw new OpcError(code, reason, {
+      taskId: validTaskId,
+      stepId: validStepId,
+      speculationBatchKey,
+      ...metadata,
+    });
+  };
+
+  const stepRes = await tx.client.query<{ readonly id: string }>(
+    `SELECT id
+     FROM opc.step
+     WHERE company_id = $1 AND id = $2 AND task_id = $3`,
+    [tx.companyId, validStepId, validTaskId],
+  );
+  if (stepRes.rows[0] === undefined) {
+    throw new OpcError(
+      'NOT_FOUND_OR_FORBIDDEN',
+      'Task step not found or does not belong to company/task',
+    );
+  }
+
+  const decision = evaluateSpeculativeSandboxCommit({
+    sandboxIsolated,
+    externalSideEffectsBlocked,
+    rootBudgetCapMicroUsd,
+    branches: normalizedBranches,
+  });
+
+  if (!decision.allowed) {
+    const denyCode = decision.code === 'BUDGET_EXCEEDED' ? 'BUDGET_EXCEEDED' : 'FORBIDDEN';
+    denySpeculative(denyCode, decision.reasons.join('; '), {
+      reasons: decision.reasons,
+      totalBranchesCostMicroUsd: decision.totalBranchesCostMicroUsd.toString(),
+      rootBudgetCapMicroUsd: rootBudgetCapMicroUsd.toString(),
+    });
+  }
+
+  const dupBatchRunRes = await tx.client.query<{ readonly id: string }>(
+    `SELECT id
+     FROM opc.speculative_execution_run
+     WHERE company_id = $1
+       AND branches_json @> $2::jsonb
+     LIMIT 1`,
+    [tx.companyId, JSON.stringify([{ speculationBatchKey }])],
+  );
+  if (dupBatchRunRes.rows[0] !== undefined) {
+    throw new OpcError(
+      'CONFLICT_CAS',
+      `Speculative execution run already recorded for speculationBatchKey '${speculationBatchKey}'`,
+      { speculationBatchKey, existingRunId: dupBatchRunRes.rows[0].id },
+    );
+  }
+
+  // Enforce settled sandbox receipt & immutable usage_entry provenance for EVERY branch (`B3 F-005`).
+  const receiptRes = await tx.client.query<RawSpeculativeBranchReceiptRow>(
+    `SELECT ${SPECULATIVE_BRANCH_RECEIPT_COLUMNS}
+     FROM opc.speculative_branch_receipt
+     WHERE company_id = $1 AND speculation_batch_key = $2
+     ORDER BY branch_ref ASC
+     FOR UPDATE`,
+    [tx.companyId, speculationBatchKey],
+  );
+  const receiptsByRef = new Map<string, RawSpeculativeBranchReceiptRow>();
+  for (const rRow of receiptRes.rows) {
+    receiptsByRef.set(rRow.branch_ref, rRow);
+  }
+
+  if (receiptRes.rows.length !== normalizedBranches.length) {
+    denySpeculative(
+      'FORBIDDEN',
+      'Speculative execution run requires one settled sandbox branch receipt per branch',
+      {
+        expectedBranches: normalizedBranches.length,
+        foundReceipts: receiptRes.rows.length,
+      },
+    );
+  }
+
+  const usageEntryIds: string[] = [];
+  for (const branch of normalizedBranches) {
+    const rRow = receiptsByRef.get(branch.branchRef);
+    if (
+      rRow === undefined ||
+      rRow.task_id !== validTaskId ||
+      rRow.step_id !== validStepId ||
+      rRow.status !== 'SETTLED' ||
+      rRow.usage_entry_id === null ||
+      rRow.reservation_id === null ||
+      rRow.artifact_ref === null ||
+      rRow.artifact_ref.trim().length === 0 ||
+      rRow.output_sha256 === null ||
+      !SHA256_HEX_PATTERN.test(rRow.output_sha256)
+    ) {
+      denySpeculative(
+        'FORBIDDEN',
+        `Branch '${branch.branchRef}' lacks a settled sandbox receipt with artifact and usage_entry proof`,
+        {
+          branchRef: branch.branchRef,
+          receiptStatus: rRow?.status ?? null,
+          usageEntryId: rRow?.usage_entry_id ?? null,
+          artifactRef: rRow?.artifact_ref ?? null,
+        },
+      );
+    }
+    const verifiedReceipt = rRow!;
+    const receiptActualCost = parseBigIntColumn(
+      verifiedReceipt.actual_cost_micro_usd,
+      'speculative_branch_receipt.actual_cost_micro_usd',
+    );
+    if (receiptActualCost !== branch.costMicroUsd) {
+      denySpeculative(
+        'FORBIDDEN',
+        `Branch '${branch.branchRef}' costMicroUsd (${branch.costMicroUsd.toString()}) disagrees with settled receipt cost (${receiptActualCost.toString()})`,
+        {
+          branchRef: branch.branchRef,
+          suppliedCostMicroUsd: branch.costMicroUsd.toString(),
+          settledCostMicroUsd: receiptActualCost.toString(),
+        },
+      );
+    }
+    usageEntryIds.push(verifiedReceipt.usage_entry_id!);
+  }
+
+  const distinctUsageIds = [...new Set(usageEntryIds)];
+  if (distinctUsageIds.length !== normalizedBranches.length) {
+    denySpeculative(
+      'FORBIDDEN',
+      'Speculative branches must reference distinct settled opc.usage_entry rows',
+      { distinctUsageCount: distinctUsageIds.length, branchCount: normalizedBranches.length },
+    );
+  }
+
+  const usageRes = await tx.client.query<{
+    readonly id: string;
+    readonly envelope_id: string;
+    readonly reservation_id: string | null;
+    readonly amount: string | number;
+    readonly task_id: string | null;
+    readonly step_id: string | null;
+  }>(
+    `SELECT id, envelope_id, reservation_id, amount, task_id, step_id
+     FROM opc.usage_entry
+     WHERE company_id = $1 AND id = ANY($2::uuid[])`,
+    [tx.companyId, distinctUsageIds],
+  );
+  const usageById = new Map(usageRes.rows.map((u) => [u.id, u]));
+
+  for (const branch of normalizedBranches) {
+    const rRow = receiptsByRef.get(branch.branchRef)!;
+    const uRow = usageById.get(rRow.usage_entry_id!);
+    if (uRow === undefined) {
+      denySpeculative(
+        'FORBIDDEN',
+        `Settled usage_entry ${String(rRow.usage_entry_id)} not found for branch '${branch.branchRef}'`,
+        { branchRef: branch.branchRef, usageEntryId: rRow.usage_entry_id },
+      );
+    }
+    const verifiedUsage = uRow!;
+    const usageAmount = parseBigIntColumn(verifiedUsage.amount, 'usage_entry.amount');
+    if (
+      verifiedUsage.envelope_id !== rRow.envelope_id ||
+      verifiedUsage.reservation_id !== rRow.reservation_id ||
+      verifiedUsage.task_id !== validTaskId ||
+      verifiedUsage.step_id !== validStepId ||
+      usageAmount !== branch.costMicroUsd
+    ) {
+      denySpeculative(
+        'FORBIDDEN',
+        `Authoritative usage_entry ${verifiedUsage.id} does not match speculative branch receipt '${branch.branchRef}'`,
+        {
+          branchRef: branch.branchRef,
+          usageEntryId: verifiedUsage.id,
+          usageAmount: usageAmount.toString(),
+          expectedCost: branch.costMicroUsd.toString(),
+        },
+      );
+    }
+  }
+
+  let resolvedWinningStepResultId: string | null = null;
+  if (decision.winnerBranchRef === null) {
+    if (requestedWinningStepResultId !== undefined && requestedWinningStepResultId !== null) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'winningStepResultId cannot be specified when no branch won verification',
+        { winningStepResultId: requestedWinningStepResultId },
+      );
+    }
+  } else {
+    const srQuery =
+      requestedWinningStepResultId !== undefined && requestedWinningStepResultId !== null
+        ? await tx.client.query<{
+            readonly id: string;
+            readonly producer_principal_id: string;
+            readonly verifier_principal_id: string | null;
+            readonly verdict: 'PENDING' | 'PASS' | 'RETRY' | 'FAIL';
+            readonly output_json: unknown;
+            readonly verifier_kind: string | null;
+          }>(
+            `SELECT sr.id, sr.producer_principal_id, sr.verifier_principal_id, sr.verdict,
+                    sr.output_json, p.kind AS verifier_kind
+             FROM opc.step_result sr
+             LEFT JOIN opc.principal p
+               ON p.company_id = sr.company_id
+              AND p.id = sr.verifier_principal_id
+             WHERE sr.company_id = $1
+               AND sr.task_id = $2
+               AND sr.step_id = $3
+               AND sr.id = $4`,
+            [tx.companyId, validTaskId, validStepId, requestedWinningStepResultId],
+          )
+        : await tx.client.query<{
+            readonly id: string;
+            readonly producer_principal_id: string;
+            readonly verifier_principal_id: string | null;
+            readonly verdict: 'PENDING' | 'PASS' | 'RETRY' | 'FAIL';
+            readonly output_json: unknown;
+            readonly verifier_kind: string | null;
+          }>(
+            `SELECT sr.id, sr.producer_principal_id, sr.verifier_principal_id, sr.verdict,
+                    sr.output_json, p.kind AS verifier_kind
+             FROM opc.step_result sr
+             LEFT JOIN opc.principal p
+               ON p.company_id = sr.company_id
+              AND p.id = sr.verifier_principal_id
+             WHERE sr.company_id = $1
+               AND sr.task_id = $2
+               AND sr.step_id = $3
+               AND sr.verdict = 'PASS'
+             ORDER BY sr.verified_at DESC NULLS LAST, sr.submitted_at DESC
+             LIMIT 1`,
+            [tx.companyId, validTaskId, validStepId],
+          );
+
+    const srRow = srQuery.rows[0];
+    if (srRow === undefined || srRow.verdict !== 'PASS') {
+      denySpeculative(
+        'FORBIDDEN',
+        'Winning speculative branch commit requires an independently verified PASS opc.step_result',
+        {
+          winnerBranchRef: decision.winnerBranchRef,
+          requestedWinningStepResultId: requestedWinningStepResultId ?? null,
+          foundVerdict: srRow?.verdict ?? null,
+        },
+      );
+    }
+    const verifiedSr = srRow!;
+    if (
+      verifiedSr.verifier_principal_id === null ||
+      verifiedSr.verifier_principal_id === verifiedSr.producer_principal_id
+    ) {
+      denySpeculative(
+        'SEPARATION_OF_DUTIES_VIOLATION',
+        'Winning speculative step_result cannot be self-verified by producer',
+        {
+          stepResultId: verifiedSr.id,
+          producerPrincipalId: verifiedSr.producer_principal_id,
+          verifierPrincipalId: verifiedSr.verifier_principal_id,
+        },
+      );
+    }
+    if (verifiedSr.verifier_kind === 'agent' || verifiedSr.verifier_kind === null) {
+      denySpeculative(
+        'FORBIDDEN',
+        'Winning speculative step_result must be verified by an authenticated non-agent principal',
+        {
+          stepResultId: verifiedSr.id,
+          verifierPrincipalId: verifiedSr.verifier_principal_id,
+          verifierKind: verifiedSr.verifier_kind,
+        },
+      );
+    }
+
+    if (
+      isPlainRecord(verifiedSr.output_json) &&
+      typeof verifiedSr.output_json['speculationBatchKey'] === 'string' &&
+      verifiedSr.output_json['speculationBatchKey'] !== speculationBatchKey
+    ) {
+      denySpeculative(
+        'FORBIDDEN',
+        'Winning step_result belongs to a different speculationBatchKey',
+        {
+          stepResultId: verifiedSr.id,
+          expectedBatchKey: speculationBatchKey,
+          actualBatchKey: verifiedSr.output_json['speculationBatchKey'],
+        },
+      );
+    }
+
+    const reusedSrRes = await tx.client.query<{ readonly id: string }>(
+      `SELECT id
+       FROM opc.speculative_execution_run
+       WHERE company_id = $1
+         AND branches_json @> $2::jsonb
+       LIMIT 1`,
+      [tx.companyId, JSON.stringify([{ winningStepResultId: verifiedSr.id }])],
+    );
+    if (reusedSrRes.rows[0] !== undefined) {
+      throw new OpcError(
+        'CONFLICT_CAS',
+        `step_result ${verifiedSr.id} was already bound to another speculative_execution_run`,
+        { stepResultId: verifiedSr.id, existingRunId: reusedSrRes.rows[0].id },
+      );
+    }
+
+    resolvedWinningStepResultId = verifiedSr.id;
+  }
+
+  const enrichedPayloadBranches = normalizedBranches.map((b) => {
+    const receipt = receiptsByRef.get(b.branchRef)!;
+    return {
+      branchRef: b.branchRef,
+      costMicroUsd: b.costMicroUsd.toString(),
+      verifiedPassed: b.verifiedPassed,
+      qualityScoreBps: b.qualityScoreBps,
+      attemptedExternalSideEffect: b.attemptedExternalSideEffect,
+      speculationBatchKey,
+      reservationId: receipt.reservation_id!,
+      usageEntryId: receipt.usage_entry_id!,
+      artifactRef: receipt.artifact_ref!,
+      outputSha256: receipt.output_sha256!,
+      winningStepResultId:
+        decision.winnerBranchRef === b.branchRef ? resolvedWinningStepResultId : null,
+    };
+  });
+
+  const newRunId = speculativeRunId(randomUUID());
+  const branchesJson = JSON.stringify(enrichedPayloadBranches);
+  const insertRes = await tx.client.query<RawSpeculativeRunRow>(
+    `INSERT INTO opc.speculative_execution_run (
+       id, company_id, task_id, step_id, sandbox_isolated, external_side_effects_blocked,
+       branch_count, winner_branch_ref, root_budget_cap_micro_usd, total_branches_cost_micro_usd,
+       branches_json, recorded_by_principal_id, recorded_at
+     ) VALUES (
+       $1, $2, $3, $4, true, true,
+       $5, $6, $7, $8,
+       $9::jsonb, $10, $11::timestamptz
+     )
+     RETURNING ${SPECULATIVE_RUN_COLUMNS}`,
+    [
+      newRunId,
+      tx.companyId,
+      validTaskId,
+      validStepId,
+      normalizedBranches.length,
+      decision.winnerBranchRef,
+      rootBudgetCapMicroUsd.toString(),
+      decision.totalBranchesCostMicroUsd.toString(),
+      branchesJson,
+      tx.actor.principalId,
+      tx.nowIso,
+    ],
+  );
+
+  const record = mapSpeculativeRunRow(insertRes.rows[0]!);
+  return {
+    result: record,
+    receiptResult: serializeForCommandReceipt(record) as SpeculativeExecutionRunRecord,
+    targetType: 'speculative_execution_run',
+    targetId: record.speculativeRunId,
+    auditSummary: `Recorded speculative execution run ${record.speculativeRunId} (${record.branchCount} branches, totalCost=${record.totalBranchesCostMicroUsd.toString()}, winner=${record.winnerBranchRef ?? 'NONE'})`,
+    auditMetadata: {
+      taskId: record.taskId,
+      stepId: record.stepId,
+      speculationBatchKey,
+      winningStepResultId: resolvedWinningStepResultId,
+      usageEntryIds,
+      branchCount: record.branchCount,
+      winnerBranchRef: record.winnerBranchRef,
+      discardedBranchRefs: record.discardedBranchRefs,
+      totalBranchesCostMicroUsd: record.totalBranchesCostMicroUsd.toString(),
+    },
+    events: [
+      {
+        eventType: 'SPECULATIVE_EXECUTION_RECORDED',
+        aggregateType: 'speculative_execution_run',
+        aggregateId: record.speculativeRunId,
+        correlationKey: record.taskId,
+        payload: {
+          speculativeRunId: record.speculativeRunId,
+          taskId: record.taskId,
+          stepId: record.stepId,
+          speculationBatchKey,
+          winningStepResultId: resolvedWinningStepResultId,
+          usageEntryIds,
+          branchCount: record.branchCount,
+          winnerBranchRef: record.winnerBranchRef,
+          discardedBranchRefs: record.discardedBranchRefs,
+          totalBranchesCostMicroUsd: record.totalBranchesCostMicroUsd.toString(),
+          rootBudgetCapMicroUsd: record.rootBudgetCapMicroUsd.toString(),
+        },
+      },
+    ],
+  };
+}
+
 /**
- * Records an immutable speculative sandbox execution run (`RouteOrgRequest`, `SCH-009`),
- * blocking non-sandboxed, side-effect-attempting, or over-budget executions with durable `DENY`
- * audits, billing ALL branches in exact `BigInt`, and permitting at most one verified winner.
+ * Records an immutable speculative sandbox execution run (`RouteOrgRequest`, `SCH-009`, `B3 F-005`).
+ * Requires real PostgreSQL `opc.speculative_branch_receipt` (`SETTLED`), matching immutable
+ * `opc.usage_entry` ledger proofs, and an independently verified non-agent `PASS` `opc.step_result`
+ * before recording a winning run (blocking fabricated submissions with `FORBIDDEN` + `DENY` audit).
  */
 export async function recordSpeculativeExecutionRun(
   bus: CommandBus,
@@ -2907,6 +4409,7 @@ export async function recordSpeculativeExecutionRun(
 ): Promise<CommandExecutionResult<SpeculativeExecutionRunRecord>> {
   const validTaskId = taskId(input.taskId);
   const validStepId = stepId(input.stepId);
+  const speculationBatchKey = assertNonEmptyText(input.speculationBatchKey, 'speculationBatchKey');
   const sandboxIsolated = assertBooleanField(input.sandboxIsolated, 'sandboxIsolated');
   const externalSideEffectsBlocked = assertBooleanField(
     input.externalSideEffectsBlocked,
@@ -2916,6 +4419,12 @@ export async function recordSpeculativeExecutionRun(
     input.rootBudgetCapMicroUsd,
     'rootBudgetCapMicroUsd',
   );
+  const requestedWinningStepResultId =
+    input.winningStepResultId !== undefined && input.winningStepResultId !== null
+      ? assertUuidString(input.winningStepResultId, 'winningStepResultId')
+      : input.winningStepResultId === null
+        ? null
+        : undefined;
 
   if (!Array.isArray(input.branches)) {
     throw new OpcError('VALIDATION_ERROR', 'branches must be an array');
@@ -2988,130 +4497,33 @@ export async function recordSpeculativeExecutionRun(
         idempotencyKey: input.idempotencyKey,
         payload: {
           action: 'record_speculative_execution_run',
+          speculationBatchKey,
           taskId: validTaskId,
           stepId: validStepId,
           sandboxIsolated,
           externalSideEffectsBlocked,
           rootBudgetCapMicroUsd: rootBudgetCapMicroUsd.toString(),
+          winningStepResultId: requestedWinningStepResultId ?? null,
           branches: payloadBranches,
         },
         resolveAuthContext: async (tx) =>
           await collectNestedCompanyContext(tx.client, tx.companyId, [
             { table: 'opc.task', id: validTaskId },
             { table: 'opc.step', id: validStepId },
+            { table: 'opc.step_result', id: requestedWinningStepResultId },
           ]),
-        handler: async (tx) => {
-          const stepRes = await tx.client.query<{ readonly id: string }>(
-            `SELECT id
-             FROM opc.step
-             WHERE company_id = $1 AND id = $2 AND task_id = $3`,
-            [tx.companyId, validStepId, validTaskId],
-          );
-          if (stepRes.rows[0] === undefined) {
-            throw new OpcError(
-              'NOT_FOUND_OR_FORBIDDEN',
-              'Task step not found or does not belong to company/task',
-            );
-          }
-
-          const decision = evaluateSpeculativeSandboxCommit({
+        handler: async (tx) =>
+          await persistVerifiedSpeculativeExecutionRunInTx(tx, {
+            speculationBatchKey,
+            taskId: validTaskId,
+            stepId: validStepId,
             sandboxIsolated,
             externalSideEffectsBlocked,
             rootBudgetCapMicroUsd,
             branches: normalizedBranches,
-          });
-
-          if (!decision.allowed) {
-            const denyCode = decision.code === 'BUDGET_EXCEEDED' ? 'BUDGET_EXCEEDED' : 'FORBIDDEN';
-            const denyReason = decision.reasons.join('; ');
-            setDeniedAudit({
-              companyId: tx.companyId,
-              principalId: tx.actor.principalId,
-              operation: 'RouteOrgRequest',
-              targetType: 'speculative_execution_run',
-              targetId: validStepId,
-              reason: denyReason,
-              metadata: {
-                taskId: validTaskId,
-                stepId: validStepId,
-                code: denyCode,
-                reasons: decision.reasons,
-                totalBranchesCostMicroUsd: decision.totalBranchesCostMicroUsd.toString(),
-                rootBudgetCapMicroUsd: rootBudgetCapMicroUsd.toString(),
-              },
-            });
-            throw new OpcError(denyCode, denyReason, {
-              taskId: validTaskId,
-              stepId: validStepId,
-              reasons: decision.reasons,
-              totalBranchesCostMicroUsd: decision.totalBranchesCostMicroUsd.toString(),
-              rootBudgetCapMicroUsd: rootBudgetCapMicroUsd.toString(),
-            });
-          }
-
-          const newRunId = speculativeRunId(randomUUID());
-          const branchesJson = JSON.stringify(payloadBranches);
-          const insertRes = await tx.client.query<RawSpeculativeRunRow>(
-            `INSERT INTO opc.speculative_execution_run (
-               id, company_id, task_id, step_id, sandbox_isolated, external_side_effects_blocked,
-               branch_count, winner_branch_ref, root_budget_cap_micro_usd, total_branches_cost_micro_usd,
-               branches_json, recorded_by_principal_id, recorded_at
-             ) VALUES (
-               $1, $2, $3, $4, true, true,
-               $5, $6, $7, $8,
-               $9::jsonb, $10, $11::timestamptz
-             )
-             RETURNING ${SPECULATIVE_RUN_COLUMNS}`,
-            [
-              newRunId,
-              tx.companyId,
-              validTaskId,
-              validStepId,
-              normalizedBranches.length,
-              decision.winnerBranchRef,
-              rootBudgetCapMicroUsd.toString(),
-              decision.totalBranchesCostMicroUsd.toString(),
-              branchesJson,
-              tx.actor.principalId,
-              tx.nowIso,
-            ],
-          );
-
-          const record = mapSpeculativeRunRow(insertRes.rows[0]!);
-          return {
-            result: record,
-            receiptResult: serializeForCommandReceipt(record) as SpeculativeExecutionRunRecord,
-            targetType: 'speculative_execution_run',
-            targetId: record.speculativeRunId,
-            auditSummary: `Recorded speculative execution run ${record.speculativeRunId} (${record.branchCount} branches, totalCost=${record.totalBranchesCostMicroUsd.toString()}, winner=${record.winnerBranchRef ?? 'NONE'})`,
-            auditMetadata: {
-              taskId: record.taskId,
-              stepId: record.stepId,
-              branchCount: record.branchCount,
-              winnerBranchRef: record.winnerBranchRef,
-              discardedBranchRefs: record.discardedBranchRefs,
-              totalBranchesCostMicroUsd: record.totalBranchesCostMicroUsd.toString(),
-            },
-            events: [
-              {
-                eventType: 'SPECULATIVE_EXECUTION_RECORDED',
-                aggregateType: 'speculative_execution_run',
-                aggregateId: record.speculativeRunId,
-                correlationKey: record.taskId,
-                payload: {
-                  speculativeRunId: record.speculativeRunId,
-                  taskId: record.taskId,
-                  stepId: record.stepId,
-                  branchCount: record.branchCount,
-                  winnerBranchRef: record.winnerBranchRef,
-                  discardedBranchRefs: record.discardedBranchRefs,
-                  totalBranchesCostMicroUsd: record.totalBranchesCostMicroUsd.toString(),
-                  rootBudgetCapMicroUsd: record.rootBudgetCapMicroUsd.toString(),
-                },
-              },
-            ],
-          };
-        },
+            winningStepResultId: requestedWinningStepResultId,
+            setDeniedAudit,
+          }),
       }),
     bus,
   );
@@ -3123,6 +4535,1273 @@ export async function recordSpeculativeExecutionRun(
     };
   }
   return execResult;
+}
+
+/**
+ * Orchestrates the 4-phase reserve-first speculative sandbox execution lifecycle (`B3 F-005`):
+ * - **Phase A**: Atomic pre-execution budget reservation via `@opc/kernel` (`free -> held`) and `'RESERVED'` branch receipts;
+ * - **Phase B**: Isolated `networkMode: 'none'` sandbox execution outside DB lock + immutable `LocalArtifactStore` capture (`'EXECUTED'`);
+ * - **Phase C**: Truthful ledger settlement for EVERY branch (win, lose, fail, OR over-cap) via `settleUsage` (`'SETTLED'`);
+ * - **Phase D**: Budget cap verification, `claimStep` + `submitStepOutcome` (`producerPrincipalId`) + independent non-agent `verifyStep` (`verifierPrincipalId`), and immutable `opc.speculative_execution_run` persistence.
+ */
+export async function executeSpeculativeBranches(
+  bus: CommandBus,
+  runtimeDeps: SpeculativeExecutionRuntimeDeps,
+  input: ExecuteSpeculativeBranchesInput,
+): Promise<CommandExecutionResult<SpeculativeExecutionRunRecord>> {
+  if (
+    typeof runtimeDeps !== 'object' ||
+    runtimeDeps === null ||
+    typeof runtimeDeps.sandboxRunner?.run !== 'function' ||
+    typeof runtimeDeps.artifactStore?.writeContent !== 'function'
+  ) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      'executeSpeculativeBranches requires valid runtimeDeps.sandboxRunner and runtimeDeps.artifactStore',
+    );
+  }
+
+  const validTaskId = taskId(input.taskId);
+  const validStepId = stepId(input.stepId);
+  const validEnvelopeId = envelopeId(input.envelopeId);
+  const validProducerId = principalId(input.producerPrincipalId);
+  const validVerifierId = principalId(input.verifierPrincipalId);
+  const explicitSettlerId =
+    input.settlerPrincipalId !== undefined ? principalId(input.settlerPrincipalId) : undefined;
+  const speculationBatchKey = assertNonEmptyText(input.speculationBatchKey, 'speculationBatchKey');
+  const normalizedIdempotencyKey = assertNonEmptyText(input.idempotencyKey, 'idempotencyKey');
+  const rootBudgetCapMicroUsd = assertMicroUsdBigInt(
+    input.rootBudgetCapMicroUsd,
+    'rootBudgetCapMicroUsd',
+  );
+
+  const hasRunId = input.runId !== undefined;
+  const hasLeaseId = input.leaseId !== undefined;
+  const hasFencingEpoch = input.fencingEpoch !== undefined;
+  if (hasRunId !== hasLeaseId || hasLeaseId !== hasFencingEpoch) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      'runId, leaseId, and fencingEpoch must either all be provided or all be omitted',
+    );
+  }
+  const suppliedRunId = input.runId !== undefined ? runId(input.runId) : undefined;
+  const suppliedLeaseId = input.leaseId !== undefined ? leaseId(input.leaseId) : undefined;
+  const suppliedFencingEpoch =
+    input.fencingEpoch !== undefined
+      ? assertPositiveSafeInt(input.fencingEpoch, 'fencingEpoch')
+      : undefined;
+
+  if (!Array.isArray(input.branches)) {
+    throw new OpcError('VALIDATION_ERROR', 'branches must be an array');
+  }
+  if (input.branches.length < 2) {
+    throw new OpcError('VALIDATION_ERROR', 'Speculative execution requires at least 2 branches', {
+      branchCount: input.branches.length,
+    });
+  }
+
+  interface NormalizedExecBranch {
+    readonly branchRef: string;
+    readonly reservedMicroUsd: MicroUsd;
+    readonly command: readonly string[];
+    readonly inputFiles: Readonly<Record<string, string | Uint8Array>>;
+    readonly inputFilesDigest: string;
+    readonly outputFilePath: string;
+    readonly timeoutMs: number;
+    readonly image: string | undefined;
+    readonly memoryMb: number | undefined;
+    readonly cpus: number | undefined;
+    readonly qualityScoreBps: number | undefined;
+    readonly actualCostMicroUsd: MicroUsd | undefined;
+    readonly providerAccount: string;
+  }
+
+  const seenRefs = new Set<string>();
+  let totalReservedMicroUsd = 0n;
+  const normalizedBranches: NormalizedExecBranch[] = input.branches.map((raw, idx) => {
+    if (!isPlainRecord(raw)) {
+      throw new OpcError('VALIDATION_ERROR', `branches[${idx}] must be a plain object`);
+    }
+    const branchRef = assertNonEmptyText(raw['branchRef'] as string, `branches[${idx}].branchRef`);
+    if (seenRefs.has(branchRef)) {
+      throw new OpcError('VALIDATION_ERROR', `Duplicate branchRef in branches: ${branchRef}`, {
+        branchRef,
+      });
+    }
+    seenRefs.add(branchRef);
+
+    const reservedMicroUsd = assertMicroUsdBigInt(
+      raw['reservedMicroUsd'],
+      `branches[${idx}].reservedMicroUsd`,
+    );
+    totalReservedMicroUsd += reservedMicroUsd;
+
+    const hasCommand = raw['command'] !== undefined;
+    const hasScriptSource = raw['scriptSource'] !== undefined;
+    if (hasCommand === hasScriptSource) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `branches[${idx}] must provide exactly one of command or scriptSource`,
+        { branchRef, hasCommand, hasScriptSource },
+      );
+    }
+
+    const normalizedInputFiles: Record<string, string | Uint8Array> = {};
+    if (raw['inputFiles'] !== undefined) {
+      if (!isPlainRecord(raw['inputFiles'])) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          `branches[${idx}].inputFiles must be a plain object`,
+        );
+      }
+      for (const [fileKey, fileContent] of Object.entries(raw['inputFiles'])) {
+        if (PROTOTYPE_KEY_SET.has(fileKey.toLowerCase())) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            `Forbidden key '${fileKey}' in branches[${idx}].inputFiles`,
+          );
+        }
+        const safeKey = assertSafeRelativeSandboxPath(
+          fileKey,
+          `branches[${idx}].inputFiles['${fileKey}']`,
+        );
+        if (typeof fileContent !== 'string' && !(fileContent instanceof Uint8Array)) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            `branches[${idx}].inputFiles['${safeKey}'] must be a string or Uint8Array`,
+          );
+        }
+        Object.defineProperty(normalizedInputFiles, safeKey, {
+          value: fileContent,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+    }
+
+    let command: readonly string[];
+    if (hasScriptSource) {
+      const scriptSource = assertNonEmptyText(
+        raw['scriptSource'] as string,
+        `branches[${idx}].scriptSource`,
+      );
+      if (Object.hasOwn(normalizedInputFiles, 'branch.py')) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          `branches[${idx}].inputFiles cannot define 'branch.py' when scriptSource is set`,
+        );
+      }
+      Object.defineProperty(normalizedInputFiles, 'branch.py', {
+        value: scriptSource,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+      command = ['python3', '/input/branch.py'];
+    } else {
+      const rawCommand = raw['command'];
+      if (!Array.isArray(rawCommand) || rawCommand.length === 0) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          `branches[${idx}].command must be a non-empty string array`,
+        );
+      }
+      command = rawCommand.map((arg, argIdx) => {
+        if (
+          typeof arg !== 'string' ||
+          arg.includes('\0') ||
+          (argIdx === 0 && arg.trim().length === 0)
+        ) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            `branches[${idx}].command[${argIdx}] is invalid`,
+          );
+        }
+        return arg;
+      });
+    }
+
+    const outputFilePath = assertSafeRelativeSandboxPath(
+      raw['outputFilePath'],
+      `branches[${idx}].outputFilePath`,
+    );
+    const timeoutMs = assertPgPositiveInt32(
+      assertSafeInteger(raw['timeoutMs'], `branches[${idx}].timeoutMs`),
+      `branches[${idx}].timeoutMs`,
+    );
+    const image =
+      raw['image'] !== undefined
+        ? assertNonEmptyText(raw['image'] as string, `branches[${idx}].image`)
+        : undefined;
+    const memoryMb =
+      raw['memoryMb'] !== undefined
+        ? assertBoundedInt(raw['memoryMb'], `branches[${idx}].memoryMb`, 16, 16_384)
+        : undefined;
+    let cpus: number | undefined;
+    if (raw['cpus'] !== undefined) {
+      if (typeof raw['cpus'] !== 'number' || !Number.isFinite(raw['cpus']) || raw['cpus'] <= 0 || raw['cpus'] > 64) {
+        throw new OpcError('VALIDATION_ERROR', `branches[${idx}].cpus must be in (0, 64]`);
+      }
+      cpus = raw['cpus'];
+    }
+    const qualityScoreBps =
+      raw['qualityScoreBps'] !== undefined
+        ? assertBoundedInt(raw['qualityScoreBps'], `branches[${idx}].qualityScoreBps`, 0, FULL_BPS)
+        : undefined;
+    const actualCostMicroUsd =
+      raw['actualCostMicroUsd'] !== undefined
+        ? assertMicroUsdBigInt(raw['actualCostMicroUsd'], `branches[${idx}].actualCostMicroUsd`)
+        : undefined;
+    const providerAccount =
+      raw['providerAccount'] !== undefined
+        ? assertNonEmptyText(raw['providerAccount'] as string, `branches[${idx}].providerAccount`)
+        : 'speculative-sandbox';
+
+    const inputFilesDigest = computeCanonicalSha256(
+      Object.keys(normalizedInputFiles)
+        .sort()
+        .map((key) => [key, sha256BytesHex(normalizedInputFiles[key]!)]),
+    );
+
+    return {
+      branchRef,
+      reservedMicroUsd,
+      command,
+      inputFiles: normalizedInputFiles,
+      inputFilesDigest,
+      outputFilePath,
+      timeoutMs,
+      image,
+      memoryMb,
+      cpus,
+      qualityScoreBps,
+      actualCostMicroUsd,
+      providerAccount,
+    };
+  });
+
+  const executeInputPayload = {
+    action: 'execute_speculative_branches',
+    speculationBatchKey,
+    taskId: validTaskId,
+    stepId: validStepId,
+    envelopeId: validEnvelopeId,
+    rootBudgetCapMicroUsd: rootBudgetCapMicroUsd.toString(),
+    producerPrincipalId: validProducerId,
+    verifierPrincipalId: validVerifierId,
+    settlerPrincipalId: explicitSettlerId ?? null,
+    runId: suppliedRunId ?? null,
+    leaseId: suppliedLeaseId ?? null,
+    fencingEpoch: suppliedFencingEpoch ?? null,
+    branches: normalizedBranches.map((b) => ({
+      branchRef: b.branchRef,
+      reservedMicroUsd: b.reservedMicroUsd.toString(),
+      command: [...b.command],
+      inputFilesDigest: b.inputFilesDigest,
+      outputFilePath: b.outputFilePath,
+      timeoutMs: b.timeoutMs,
+      image: b.image ?? null,
+      memoryMb: b.memoryMb ?? null,
+      cpus: b.cpus ?? null,
+      qualityScoreBps: b.qualityScoreBps ?? null,
+      actualCostMicroUsd: b.actualCostMicroUsd?.toString() ?? null,
+      providerAccount: b.providerAccount,
+    })),
+  };
+
+  const expectedFinalRequestHash = computeCommandDigest({
+    operation: 'RouteOrgRequest',
+    companyId: input.companyId,
+    principalId: input.actorPrincipalId,
+    payload: executeInputPayload,
+  });
+
+  interface ReservedBranchMeta {
+    readonly branchRef: string;
+    readonly receiptId: string;
+    readonly reservationId: string;
+    readonly reservedMicroUsd: MicroUsd;
+  }
+
+  type PhaseAResult =
+    | { readonly status: 'ALREADY_FINALIZED' }
+    | {
+        readonly status: 'RESERVED';
+        readonly settlerPrincipalId: PrincipalId;
+        readonly reservedBranches: readonly ReservedBranchMeta[];
+      };
+
+  // ============================================================================
+  // Phase A: Pre-Execution Preflight + Atomic Budget Reservation (free -> held)
+  // ============================================================================
+  const phaseARes = await executeWithDeniedAudit(
+    async (setDeniedAudit) =>
+      await bus.execute<PhaseAResult>({
+        command: 'RouteOrgRequest',
+        companyId: input.companyId,
+        actorPrincipalId: input.actorPrincipalId,
+        idempotencyKey: `spec_reserve:${normalizedIdempotencyKey}`,
+        payload: {
+          ...executeInputPayload,
+          action: 'reserve_speculative_branches',
+          expectedFinalRequestHash,
+        },
+        resolveAuthContext: async (tx) =>
+          await collectNestedCompanyContext(tx.client, tx.companyId, [
+            { table: 'opc.task', id: validTaskId },
+            { table: 'opc.step', id: validStepId },
+            { table: 'opc.envelope', id: validEnvelopeId },
+            { table: 'opc.principal', id: validProducerId },
+            { table: 'opc.principal', id: validVerifierId },
+            { table: 'opc.principal', id: explicitSettlerId },
+          ]),
+        handler: async (tx) => {
+          const existingFinalRes = await tx.client.query<{
+            readonly id: string;
+            readonly request_hash: string;
+            readonly status: string;
+          }>(
+            `SELECT id, request_hash, status
+             FROM opc.command_receipt
+             WHERE company_id = $1
+               AND principal_id = $2
+               AND operation = 'RouteOrgRequest'
+               AND idempotency_key = $3`,
+            [tx.companyId, tx.actor.principalId, normalizedIdempotencyKey],
+          );
+          const existingFinal = existingFinalRes.rows[0];
+          if (existingFinal !== undefined) {
+            if (existingFinal.request_hash !== expectedFinalRequestHash) {
+              throw new OpcError(
+                'IDEMPOTENCY_CONFLICT',
+                `Idempotency key "${normalizedIdempotencyKey}" already used for RouteOrgRequest with a different payload`,
+                { idempotencyKey: normalizedIdempotencyKey },
+              );
+            }
+            if (existingFinal.status === 'SUCCEEDED') {
+              return {
+                result: { status: 'ALREADY_FINALIZED' },
+                targetType: 'speculative_execution_run',
+                targetId: validStepId,
+                auditSummary: `Idempotent check hit finalized speculative execution '${speculationBatchKey}'`,
+              };
+            }
+          }
+
+          const denyPhaseA = (
+            code: 'FORBIDDEN' | 'BUDGET_EXCEEDED' | 'SEPARATION_OF_DUTIES_VIOLATION',
+            reason: string,
+            metadata: Record<string, unknown>,
+          ): never => {
+            setDeniedAudit({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'RouteOrgRequest',
+              targetType: 'speculative_execution_run',
+              targetId: validStepId,
+              reason,
+              metadata: {
+                taskId: validTaskId,
+                stepId: validStepId,
+                speculationBatchKey,
+                code,
+                ...metadata,
+              },
+            });
+            throw new OpcError(code, reason, {
+              taskId: validTaskId,
+              stepId: validStepId,
+              speculationBatchKey,
+              ...metadata,
+            });
+          };
+
+          if (validVerifierId === validProducerId) {
+            denyPhaseA(
+              'SEPARATION_OF_DUTIES_VIOLATION',
+              'Verifier principal must be distinct from producer principal',
+              { producerPrincipalId: validProducerId, verifierPrincipalId: validVerifierId },
+            );
+          }
+
+          const taskStepRes = await tx.client.query<{
+            readonly task_status: string;
+            readonly step_status: string;
+          }>(
+            `SELECT t.status AS task_status, s.status AS step_status
+             FROM opc.step s
+             JOIN opc.task t
+               ON t.company_id = s.company_id
+              AND t.id = s.task_id
+             WHERE s.company_id = $1
+               AND s.id = $2
+               AND s.task_id = $3`,
+            [tx.companyId, validStepId, validTaskId],
+          );
+          const taskStepRow = taskStepRes.rows[0];
+          if (taskStepRow === undefined) {
+            throw new OpcError(
+              'NOT_FOUND_OR_FORBIDDEN',
+              'Task step not found or access denied',
+            );
+          }
+
+          const principalIdsToLoad = [...new Set([
+            validProducerId,
+            validVerifierId,
+            ...(explicitSettlerId !== undefined ? [explicitSettlerId] : []),
+            tx.actor.principalId,
+          ])];
+          const principalRes = await tx.client.query<{
+            readonly id: string;
+            readonly kind: 'human' | 'agent' | 'service';
+            readonly agent_lifecycle: string | null;
+            readonly active: boolean;
+          }>(
+            `SELECT id, kind, agent_lifecycle, active
+             FROM opc.principal
+             WHERE company_id = $1 AND id = ANY($2::uuid[])`,
+            [tx.companyId, principalIdsToLoad],
+          );
+          const principalsById = new Map(principalRes.rows.map((p) => [p.id, p]));
+
+          const grantRes = await tx.client.query<{
+            readonly principal_id: string;
+            readonly permission: string;
+          }>(
+            `SELECT principal_id, permission
+             FROM opc.grant_record
+             WHERE company_id = $1
+               AND principal_id = ANY($2::uuid[])
+               AND revoked_at IS NULL
+               AND (expires_at IS NULL OR expires_at > $3::timestamptz)`,
+            [tx.companyId, principalIdsToLoad, tx.nowIso],
+          );
+          const permsByPrincipal = new Map<string, Set<string>>();
+          for (const g of grantRes.rows) {
+            const set = permsByPrincipal.get(g.principal_id) ?? new Set<string>();
+            set.add(g.permission);
+            permsByPrincipal.set(g.principal_id, set);
+          }
+
+          const producer = principalsById.get(validProducerId);
+          if (
+            producer === undefined ||
+            !producer.active ||
+            (producer.kind !== 'agent' && producer.kind !== 'service') ||
+            (producer.kind === 'agent' && producer.agent_lifecycle !== 'ACTIVE')
+          ) {
+            denyPhaseA(
+              'FORBIDDEN',
+              'producerPrincipalId must be an active agent or service principal',
+              { producerPrincipalId: validProducerId, kind: producer?.kind ?? null },
+            );
+          }
+          const producerPerms = permsByPrincipal.get(validProducerId) ?? new Set<string>();
+          if (
+            !producerPerms.has('step.result.submit') ||
+            (suppliedRunId === undefined && !producerPerms.has('step.claim'))
+          ) {
+            denyPhaseA(
+              'FORBIDDEN',
+              'producerPrincipalId lacks required step.claim / step.result.submit grants',
+              { producerPrincipalId: validProducerId },
+            );
+          }
+
+          const verifier = principalsById.get(validVerifierId);
+          if (verifier === undefined || !verifier.active || verifier.kind === 'agent') {
+            denyPhaseA(
+              'FORBIDDEN',
+              'verifierPrincipalId must be an active non-agent (human or service) principal',
+              { verifierPrincipalId: validVerifierId, kind: verifier?.kind ?? null },
+            );
+          }
+          const verifierPerms = permsByPrincipal.get(validVerifierId) ?? new Set<string>();
+          if (!verifierPerms.has('step.verify')) {
+            denyPhaseA('FORBIDDEN', 'verifierPrincipalId lacks step.verify permission', {
+              verifierPrincipalId: validVerifierId,
+            });
+          }
+
+          let resolvedSettlerId: PrincipalId | null = null;
+          if (explicitSettlerId !== undefined) {
+            const settler = principalsById.get(explicitSettlerId);
+            const settlerPerms = permsByPrincipal.get(explicitSettlerId) ?? new Set<string>();
+            if (
+              settler === undefined ||
+              !settler.active ||
+              settler.kind === 'agent' ||
+              !settlerPerms.has('usage.settle')
+            ) {
+              denyPhaseA(
+                'FORBIDDEN',
+                'settlerPrincipalId must be an active non-agent principal holding usage.settle permission',
+                { settlerPrincipalId: explicitSettlerId, kind: settler?.kind ?? null },
+              );
+            }
+            resolvedSettlerId = explicitSettlerId;
+          } else {
+            const candidateIds: PrincipalId[] = [tx.actor.principalId, validVerifierId];
+            for (const cid of candidateIds) {
+              const cand = principalsById.get(cid);
+              const candPerms = permsByPrincipal.get(cid) ?? new Set<string>();
+              if (
+                cand !== undefined &&
+                cand.active &&
+                cand.kind !== 'agent' &&
+                candPerms.has('usage.settle')
+              ) {
+                resolvedSettlerId = cid;
+                break;
+              }
+            }
+            if (resolvedSettlerId === null) {
+              denyPhaseA(
+                'FORBIDDEN',
+                'No active non-agent principal holding usage.settle permission was supplied or available to settle speculative branch usage',
+                {
+                  actorPrincipalId: tx.actor.principalId,
+                  verifierPrincipalId: validVerifierId,
+                },
+              );
+            }
+          }
+
+          // Validate task/step claimability or supplied lease before burning budget or containers.
+          if (suppliedRunId !== undefined) {
+            const leaseRes = await tx.client.query<{
+              readonly worker_principal_id: string;
+              readonly epoch: string | number;
+              readonly stop_epoch: string | number;
+              readonly recovery_epoch: string | number;
+              readonly active: boolean;
+              readonly revoked: boolean;
+              readonly unexpired: boolean;
+              readonly step_status: string;
+            }>(
+              `SELECT l.worker_principal_id, l.epoch, l.stop_epoch, l.recovery_epoch,
+                      l.active, l.revoked, (l.expires_at > clock_timestamp()) AS unexpired,
+                      s.status AS step_status
+               FROM opc.lease l
+               JOIN opc.step s
+                 ON s.company_id = l.company_id
+                AND s.id = l.step_id
+               WHERE l.company_id = $1
+                 AND l.task_id = $2
+                 AND l.step_id = $3
+                 AND l.run_id = $4
+                 AND l.id = $5`,
+              [tx.companyId, validTaskId, validStepId, suppliedRunId, suppliedLeaseId!],
+            );
+            const leaseRow = leaseRes.rows[0];
+            if (leaseRow === undefined) {
+              throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Supplied lease not found for step/run');
+            }
+            const leaseEpoch = parseSafeIntColumn(leaseRow.epoch, 'lease.epoch');
+            const leaseStopEpoch = parseSafeIntColumn(leaseRow.stop_epoch, 'lease.stop_epoch');
+            const leaseRecoveryEpoch = parseSafeIntColumn(
+              leaseRow.recovery_epoch,
+              'lease.recovery_epoch',
+            );
+            if (
+              leaseRow.worker_principal_id !== validProducerId ||
+              !leaseRow.active ||
+              leaseRow.revoked ||
+              !leaseRow.unexpired ||
+              leaseEpoch !== suppliedFencingEpoch ||
+              leaseStopEpoch !== tx.guard.stopEpoch ||
+              leaseRecoveryEpoch !== tx.guard.recoveryEpoch ||
+              leaseRow.step_status !== 'RUNNING'
+            ) {
+              throw new OpcError(
+                'FENCING_EPOCH_STALE',
+                'Supplied step lease is not active, expired, revoked, owned by another principal, or fenced',
+                { stepId: validStepId, runId: suppliedRunId, leaseId: suppliedLeaseId },
+              );
+            }
+          } else {
+            if (taskStepRow.task_status !== 'READY' && taskStepRow.task_status !== 'ACTIVE') {
+              throw new OpcError(
+                'INVALID_STATE_TRANSITION',
+                `Cannot execute speculative branches when task is in status ${taskStepRow.task_status}`,
+                { taskId: validTaskId, taskStatus: taskStepRow.task_status },
+              );
+            }
+            if (
+              taskStepRow.step_status !== 'READY' &&
+              taskStepRow.step_status !== 'RETRY_READY' &&
+              taskStepRow.step_status !== 'READY_TO_RESUME'
+            ) {
+              throw new OpcError(
+                'INVALID_STATE_TRANSITION',
+                `Cannot claim step for speculative execution when step is in status ${taskStepRow.step_status}`,
+                { stepId: validStepId, stepStatus: taskStepRow.step_status },
+              );
+            }
+            const unmetDepRes = await tx.client.query<{ readonly id: string }>(
+              `SELECT d.id
+               FROM opc.step_dependency d
+               JOIN opc.step s
+                 ON s.company_id = d.company_id
+                AND s.id = d.depends_on_step_id
+               WHERE d.company_id = $1
+                 AND d.step_id = $2
+                 AND s.status <> 'SUCCEEDED'
+               LIMIT 1`,
+              [tx.companyId, validStepId],
+            );
+            if (unmetDepRes.rows[0] !== undefined) {
+              throw new OpcError(
+                'INVALID_STATE_TRANSITION',
+                'Upstream step dependencies have not all succeeded',
+                { stepId: validStepId },
+              );
+            }
+            const busyLeaseRes = await tx.client.query<{
+              readonly id: string;
+              readonly stop_epoch: string | number;
+              readonly recovery_epoch: string | number;
+              readonly is_expired: boolean;
+            }>(
+              `SELECT id, stop_epoch, recovery_epoch, (expires_at <= clock_timestamp()) AS is_expired
+               FROM opc.lease
+               WHERE company_id = $1 AND step_id = $2 AND active = true AND revoked = false
+               LIMIT 1`,
+              [tx.companyId, validStepId],
+            );
+            const busyLease = busyLeaseRes.rows[0];
+            if (
+              busyLease !== undefined &&
+              !busyLease.is_expired &&
+              parseSafeIntColumn(busyLease.stop_epoch, 'lease.stop_epoch') === tx.guard.stopEpoch &&
+              parseSafeIntColumn(busyLease.recovery_epoch, 'lease.recovery_epoch') ===
+                tx.guard.recoveryEpoch
+            ) {
+              throw new OpcError(
+                'RESOURCE_BUSY',
+                'Step already has an active unexpired lease',
+                { stepId: validStepId, leaseId: busyLease.id },
+              );
+            }
+          }
+
+          if (totalReservedMicroUsd > rootBudgetCapMicroUsd) {
+            denyPhaseA(
+              'BUDGET_EXCEEDED',
+              `Sum of speculative branch reservations (${totalReservedMicroUsd.toString()}) exceeds rootBudgetCapMicroUsd (${rootBudgetCapMicroUsd.toString()})`,
+              {
+                totalReservedMicroUsd: totalReservedMicroUsd.toString(),
+                rootBudgetCapMicroUsd: rootBudgetCapMicroUsd.toString(),
+              },
+            );
+          }
+
+          const existingBatchReceiptRes = await tx.client.query<{ readonly id: string }>(
+            `SELECT id
+             FROM opc.speculative_branch_receipt
+             WHERE company_id = $1 AND speculation_batch_key = $2
+             LIMIT 1`,
+            [tx.companyId, speculationBatchKey],
+          );
+          if (existingBatchReceiptRes.rows[0] !== undefined) {
+            throw new OpcError(
+              'CONFLICT_CAS',
+              `Speculative batch key '${speculationBatchKey}' already has recorded branch receipts`,
+              { speculationBatchKey },
+            );
+          }
+
+          // Reserve budget per branch under envelope lock (`free -> held`) & persist 'RESERVED' receipts.
+          const reservedBranches: ReservedBranchMeta[] = [];
+          const outboxEvents: CommandOutboxEventInput[] = [];
+          for (const branch of normalizedBranches) {
+            const reserveTxOut = await reserveBudgetInTx(tx.client, {
+              companyId: tx.companyId,
+              envelopeId: validEnvelopeId,
+              amountMicroUsd: branch.reservedMicroUsd,
+              principalId: validProducerId,
+              taskId: validTaskId,
+              stepId: validStepId,
+            });
+            outboxEvents.push(...reserveTxOut.events);
+
+            const receiptId = randomUUID();
+            await tx.client.query(
+              `INSERT INTO opc.speculative_branch_receipt (
+                 id, company_id, speculation_batch_key, task_id, step_id, branch_ref, envelope_id,
+                 reservation_id, reserved_micro_usd, actual_cost_micro_usd, usage_entry_id,
+                 artifact_ref, output_sha256, status, recorded_at, updated_at
+               ) VALUES (
+                 $1, $2, $3, $4, $5, $6, $7,
+                 $8, $9, 0, NULL,
+                 NULL, NULL, 'RESERVED', $10::timestamptz, $10::timestamptz
+               )`,
+              [
+                receiptId,
+                tx.companyId,
+                speculationBatchKey,
+                validTaskId,
+                validStepId,
+                branch.branchRef,
+                validEnvelopeId,
+                reserveTxOut.result.reservationId,
+                branch.reservedMicroUsd.toString(),
+                tx.nowIso,
+              ],
+            );
+
+            reservedBranches.push({
+              branchRef: branch.branchRef,
+              receiptId,
+              reservationId: reserveTxOut.result.reservationId,
+              reservedMicroUsd: branch.reservedMicroUsd,
+            });
+          }
+
+          const phaseAResult: PhaseAResult = {
+            status: 'RESERVED',
+            settlerPrincipalId: resolvedSettlerId!,
+            reservedBranches,
+          };
+          return {
+            result: phaseAResult,
+            receiptResult: serializeForCommandReceipt(phaseAResult) as PhaseAResult,
+            targetType: 'speculative_branch_receipt',
+            targetId: validStepId,
+            auditSummary: `Reserved ${reservedBranches.length} speculative branch budget slice(s) (totalReserved=${totalReservedMicroUsd.toString()}) for batch '${speculationBatchKey}'`,
+            auditMetadata: {
+              speculationBatchKey,
+              taskId: validTaskId,
+              stepId: validStepId,
+              envelopeId: validEnvelopeId,
+              totalReservedMicroUsd: totalReservedMicroUsd.toString(),
+              rootBudgetCapMicroUsd: rootBudgetCapMicroUsd.toString(),
+              reservations: reservedBranches.map((r) => ({
+                branchRef: r.branchRef,
+                reservationId: r.reservationId,
+                reservedMicroUsd: r.reservedMicroUsd.toString(),
+              })),
+            },
+            events: outboxEvents,
+          };
+        },
+      }),
+    bus,
+  );
+
+  if (phaseARes.result.status === 'ALREADY_FINALIZED') {
+    const replayedFinal = await bus.execute<SpeculativeExecutionRunRecord>({
+      command: 'RouteOrgRequest',
+      companyId: input.companyId,
+      actorPrincipalId: input.actorPrincipalId,
+      idempotencyKey: normalizedIdempotencyKey,
+      payload: executeInputPayload,
+      resolveAuthContext: async (tx) =>
+        await collectNestedCompanyContext(tx.client, tx.companyId, [
+          { table: 'opc.task', id: validTaskId },
+          { table: 'opc.step', id: validStepId },
+        ]),
+      handler: async () => {
+        throw new OpcError(
+          'CONFLICT_CAS',
+          'Speculative execution receipt missing during replay',
+          { speculationBatchKey, idempotencyKey: normalizedIdempotencyKey },
+        );
+      },
+    });
+    return {
+      ...replayedFinal,
+      result: reviveSpeculativeExecutionRunRecord(replayedFinal.result),
+    };
+  }
+
+  if (phaseARes.replayed) {
+    const replayOrFail = await bus.execute<SpeculativeExecutionRunRecord>({
+      command: 'RouteOrgRequest',
+      companyId: input.companyId,
+      actorPrincipalId: input.actorPrincipalId,
+      idempotencyKey: normalizedIdempotencyKey,
+      payload: executeInputPayload,
+      resolveAuthContext: async (tx) =>
+        await collectNestedCompanyContext(tx.client, tx.companyId, [
+          { table: 'opc.task', id: validTaskId },
+          { table: 'opc.step', id: validStepId },
+        ]),
+      handler: async () => {
+        throw new OpcError(
+          'CONFLICT_CAS',
+          'Speculative execution for this idempotencyKey was already started and did not finalize a committed run',
+          { speculationBatchKey, idempotencyKey: normalizedIdempotencyKey },
+        );
+      },
+    });
+    return {
+      ...replayOrFail,
+      result: reviveSpeculativeExecutionRunRecord(replayOrFail.result),
+    };
+  }
+
+  const settlerPrincipalId = phaseARes.result.settlerPrincipalId;
+  const reservedMetaByRef = new Map<string, ReservedBranchMeta>(
+    phaseARes.result.reservedBranches.map((m) => [m.branchRef, m]),
+  );
+
+  interface ExecutedBranchInfo {
+    readonly branch: NormalizedExecBranch;
+    readonly meta: ReservedBranchMeta;
+    readonly sandboxRes: SandboxRunResult;
+    readonly artifactRef: string;
+    readonly outputSha256: string;
+    readonly actualCostMicroUsd: MicroUsd;
+    readonly evalVerdict: 'PASS' | 'FAIL' | 'UNKNOWN';
+    readonly verifiedPassed: boolean;
+    readonly qualityScoreBps: number;
+  }
+
+  // ============================================================================
+  // Phase B: Isolated networkMode='none' Docker Execution (Outside DB Lock)
+  // ============================================================================
+  const sandboxPromises = normalizedBranches.map(async (branch, idx) => {
+    const candidateRunId = `spec_${speculationBatchKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 20)}_${idx}_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const safeRunId = SANDBOX_RUN_ID_PATTERN.test(candidateRunId)
+      ? candidateRunId
+      : `spec_${randomUUID().replace(/-/g, '').slice(0, 28)}_${idx}`;
+
+    const sandboxReq: SandboxRunRequest = {
+      runId: safeRunId,
+      command: branch.command,
+      inputFiles: branch.inputFiles,
+      outputFilePaths: [branch.outputFilePath],
+      env: {},
+      networkMode: 'none',
+      timeoutMs: branch.timeoutMs,
+      ...(branch.image !== undefined ? { image: branch.image } : {}),
+      ...(branch.memoryMb !== undefined ? { memoryMb: branch.memoryMb } : {}),
+      ...(branch.cpus !== undefined ? { cpus: branch.cpus } : {}),
+    };
+    return await runtimeDeps.sandboxRunner.run(sandboxReq);
+  });
+
+  const settledSandboxOutcomes = await Promise.allSettled(sandboxPromises);
+  const executedBranches: ExecutedBranchInfo[] = [];
+  const unexecutedMetas: ReservedBranchMeta[] = [];
+  let firstPhaseBError: unknown = null;
+
+  const safeBatchSegment = speculationBatchKey.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 48);
+  for (let idx = 0; idx < normalizedBranches.length; idx += 1) {
+    const branch = normalizedBranches[idx]!;
+    const meta = reservedMetaByRef.get(branch.branchRef)!;
+    const outcome = settledSandboxOutcomes[idx]!;
+
+    if (outcome.status === 'rejected') {
+      if (firstPhaseBError === null) {
+        firstPhaseBError = outcome.reason;
+      }
+      unexecutedMetas.push(meta);
+      continue;
+    }
+
+    const sandboxRes = outcome.value;
+    try {
+      const rawFileOutput = sandboxRes.outputs[branch.outputFilePath];
+      const hasNonEmptyOutputFile =
+        typeof rawFileOutput === 'string' && rawFileOutput.length > 0;
+      const outputBytes = Buffer.from(rawFileOutput ?? '', 'utf8');
+
+      const safeBranchSegment = branch.branchRef.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 48);
+      const storedArtifact = await runtimeDeps.artifactStore.writeContent({
+        companyId: input.companyId,
+        logicalId: `speculative/b_${safeBatchSegment}/r_${safeBranchSegment}_${idx}`,
+        bytes: outputBytes,
+      });
+
+      const actualCostMicroUsd =
+        runtimeDeps.measureBranchCostMicroUsd !== undefined
+          ? assertMicroUsdBigInt(
+              await runtimeDeps.measureBranchCostMicroUsd({
+                branchRef: branch.branchRef,
+                reservedMicroUsd: meta.reservedMicroUsd,
+                durationMs: sandboxRes.durationMs,
+                outputByteLength: storedArtifact.byteLength,
+                exitCode: sandboxRes.exitCode,
+                timedOut: sandboxRes.timedOut,
+              }),
+              'measureBranchCostMicroUsd',
+            )
+          : branch.actualCostMicroUsd !== undefined
+            ? branch.actualCostMicroUsd
+            : microUsd(BigInt(Math.max(1, Math.trunc(sandboxRes.durationMs))));
+
+      const evalVerdict =
+        runtimeDeps.branchOutputEvaluator !== undefined
+          ? assertValidEnum<'PASS' | 'FAIL' | 'UNKNOWN'>(
+              await runtimeDeps.branchOutputEvaluator({
+                branchRef: branch.branchRef,
+                outputBytes,
+                outputSha256: storedArtifact.contentHash,
+                exitCode: sandboxRes.exitCode,
+                timedOut: sandboxRes.timedOut,
+              }),
+              ROUTING_FEEDBACK_OUTCOME_SET,
+              'branchOutputEvaluator',
+            )
+          : sandboxRes.timedOut
+            ? 'UNKNOWN'
+            : sandboxRes.exitCode === 0 && hasNonEmptyOutputFile
+              ? 'PASS'
+              : 'FAIL';
+
+      const verifiedPassed = evalVerdict === 'PASS';
+      const qualityScoreBps = branch.qualityScoreBps ?? (verifiedPassed ? FULL_BPS : 0);
+
+      executedBranches.push({
+        branch,
+        meta,
+        sandboxRes,
+        artifactRef: storedArtifact.storageRef,
+        outputSha256: storedArtifact.contentHash,
+        actualCostMicroUsd,
+        evalVerdict,
+        verifiedPassed,
+        qualityScoreBps,
+      });
+    } catch (artifactOrEvalError: unknown) {
+      if (firstPhaseBError === null) {
+        firstPhaseBError = artifactOrEvalError;
+      }
+      unexecutedMetas.push(meta);
+    }
+  }
+
+  // Record 'EXECUTED' receipts for all completed sandbox branches cleanly (best effort before Phase C).
+  if (executedBranches.length > 0 && firstPhaseBError === null) {
+    await bus.execute({
+      command: 'RouteOrgRequest',
+      companyId: input.companyId,
+      actorPrincipalId: input.actorPrincipalId,
+      idempotencyKey: `spec_executed:${normalizedIdempotencyKey}`,
+      payload: {
+        action: 'mark_speculative_branches_executed',
+        speculationBatchKey,
+        branches: executedBranches.map((e) => ({
+          branchRef: e.branch.branchRef,
+          artifactRef: e.artifactRef,
+          outputSha256: e.outputSha256,
+          actualCostMicroUsd: e.actualCostMicroUsd.toString(),
+        })),
+      },
+      resolveAuthContext: async (tx) =>
+        await collectNestedCompanyContext(tx.client, tx.companyId, [
+          { table: 'opc.task', id: validTaskId },
+          { table: 'opc.step', id: validStepId },
+        ]),
+      handler: async (tx) => {
+        for (const e of executedBranches) {
+          await tx.client.query(
+            `UPDATE opc.speculative_branch_receipt
+             SET status = 'EXECUTED',
+                 artifact_ref = $4,
+                 output_sha256 = $5,
+                 actual_cost_micro_usd = $6,
+                 updated_at = $7::timestamptz
+             WHERE company_id = $1
+               AND speculation_batch_key = $2
+               AND branch_ref = $3`,
+            [
+              tx.companyId,
+              speculationBatchKey,
+              e.branch.branchRef,
+              e.artifactRef,
+              e.outputSha256,
+              e.actualCostMicroUsd.toString(),
+              tx.nowIso,
+            ],
+          );
+        }
+        return {
+          result: executedBranches.length,
+          targetType: 'speculative_branch_receipt',
+          targetId: validStepId,
+          auditSummary: `Marked ${executedBranches.length} speculative branch receipt(s) EXECUTED for batch '${speculationBatchKey}'`,
+        };
+      },
+    });
+  }
+
+  // ============================================================================
+  // Phase C: Truthful Ledger Settlement ALWAYS via SettleUsage
+  // ============================================================================
+  interface SettledBranchInfo extends ExecutedBranchInfo {
+    readonly usageEntryId: string;
+  }
+  const settledBranches: SettledBranchInfo[] = [];
+
+  for (let idx = 0; idx < executedBranches.length; idx += 1) {
+    const execBranch = executedBranches[idx]!;
+    const settleRes = await settleUsage(bus, {
+      companyId: input.companyId,
+      actorPrincipalId: settlerPrincipalId,
+      idempotencyKey: `spec_settle:${normalizedIdempotencyKey}:${idx}`,
+      envelopeId: validEnvelopeId,
+      reservationId: execBranch.meta.reservationId,
+      providerAccount: execBranch.branch.providerAccount,
+      billLine: `speculative:${speculationBatchKey}:${execBranch.branch.branchRef}`,
+      amountMicroUsd: execBranch.actualCostMicroUsd,
+      taskId: validTaskId,
+      stepId: validStepId,
+      principalId: validProducerId,
+      metadata: {
+        speculationBatchKey,
+        branchRef: execBranch.branch.branchRef,
+        evalVerdict: execBranch.evalVerdict,
+        verifiedPassed: execBranch.verifiedPassed,
+        artifactRef: execBranch.artifactRef,
+        outputSha256: execBranch.outputSha256,
+        exitCode: execBranch.sandboxRes.exitCode,
+        timedOut: execBranch.sandboxRes.timedOut,
+      },
+    });
+
+    settledBranches.push({
+      ...execBranch,
+      usageEntryId: settleRes.result.usageEntryId,
+    });
+  }
+
+  // Compensate any reservations whose sandbox never ran due to an infrastructure error.
+  for (let idx = 0; idx < unexecutedMetas.length; idx += 1) {
+    const unexecuted = unexecutedMetas[idx]!;
+    await releaseReservation(bus, {
+      companyId: input.companyId,
+      actorPrincipalId: input.actorPrincipalId,
+      idempotencyKey: `spec_release:${normalizedIdempotencyKey}:${unexecuted.branchRef}`,
+      reservationId: unexecuted.reservationId,
+    });
+  }
+
+  if (settledBranches.length > 0 || unexecutedMetas.length > 0) {
+    await bus.execute({
+      command: 'RouteOrgRequest',
+      companyId: input.companyId,
+      actorPrincipalId: input.actorPrincipalId,
+      idempotencyKey: `spec_settled:${normalizedIdempotencyKey}`,
+      payload: {
+        action: 'mark_speculative_branches_settled',
+        speculationBatchKey,
+        settled: settledBranches.map((s) => ({
+          branchRef: s.branch.branchRef,
+          usageEntryId: s.usageEntryId,
+        })),
+        released: unexecutedMetas.map((u) => u.branchRef),
+      },
+      resolveAuthContext: async (tx) =>
+        await collectNestedCompanyContext(tx.client, tx.companyId, [
+          { table: 'opc.task', id: validTaskId },
+          { table: 'opc.step', id: validStepId },
+        ]),
+      handler: async (tx) => {
+        for (const s of settledBranches) {
+          await tx.client.query(
+            `UPDATE opc.speculative_branch_receipt
+             SET status = 'SETTLED',
+                 usage_entry_id = $4,
+                 artifact_ref = $5,
+                 output_sha256 = $6,
+                 actual_cost_micro_usd = $7,
+                 updated_at = $8::timestamptz
+             WHERE company_id = $1
+               AND speculation_batch_key = $2
+               AND branch_ref = $3`,
+            [
+              tx.companyId,
+              speculationBatchKey,
+              s.branch.branchRef,
+              s.usageEntryId,
+              s.artifactRef,
+              s.outputSha256,
+              s.actualCostMicroUsd.toString(),
+              tx.nowIso,
+            ],
+          );
+        }
+        for (const u of unexecutedMetas) {
+          await tx.client.query(
+            `UPDATE opc.speculative_branch_receipt
+             SET status = 'RELEASED',
+                 updated_at = $4::timestamptz
+             WHERE company_id = $1
+               AND speculation_batch_key = $2
+               AND branch_ref = $3`,
+            [tx.companyId, speculationBatchKey, u.branchRef, tx.nowIso],
+          );
+        }
+        return {
+          result: settledBranches.length,
+          targetType: 'speculative_branch_receipt',
+          targetId: validStepId,
+          auditSummary: `Updated speculative branch receipts for batch '${speculationBatchKey}' (settled=${settledBranches.length}, released=${unexecutedMetas.length})`,
+        };
+      },
+    });
+  }
+
+  if (firstPhaseBError !== null) {
+    throw firstPhaseBError;
+  }
+
+  // ============================================================================
+  // Phase D: Cap Verification, Authenticated Independent VerifyStep & Commit
+  // ============================================================================
+  const branchRecords: SpeculativeBranchRecord[] = settledBranches.map((s) => ({
+    branchRef: s.branch.branchRef,
+    costMicroUsd: s.actualCostMicroUsd,
+    verifiedPassed: s.verifiedPassed,
+    qualityScoreBps: s.qualityScoreBps,
+    attemptedExternalSideEffect: false,
+    reservationId: s.meta.reservationId,
+    usageEntryId: s.usageEntryId,
+    artifactRef: s.artifactRef,
+    outputSha256: s.outputSha256,
+  }));
+
+  const decision = evaluateSpeculativeSandboxCommit({
+    sandboxIsolated: true,
+    externalSideEffectsBlocked: true,
+    rootBudgetCapMicroUsd,
+    branches: branchRecords,
+  });
+
+  if (!decision.allowed) {
+    const denyCode = decision.code === 'BUDGET_EXCEEDED' ? 'BUDGET_EXCEEDED' : 'FORBIDDEN';
+    const denyReason =
+      denyCode === 'BUDGET_EXCEEDED'
+        ? 'Speculative branches total settled cost exceeded rootBudgetCapMicroUsd; winner commit aborted after settling all incurred branch costs'
+        : decision.reasons.join('; ');
+    await bus.recordDeniedAudit({
+      companyId: input.companyId,
+      principalId: input.actorPrincipalId,
+      operation: 'RouteOrgRequest',
+      targetType: 'speculative_execution_run',
+      targetId: validStepId,
+      reason: denyReason,
+      metadata: {
+        taskId: validTaskId,
+        stepId: validStepId,
+        speculationBatchKey,
+        code: denyCode,
+        reasons: decision.reasons,
+        rootBudgetCapMicroUsd: rootBudgetCapMicroUsd.toString(),
+        totalBranchesCostMicroUsd: decision.totalBranchesCostMicroUsd.toString(),
+        usageEntryIds: settledBranches.map((s) => s.usageEntryId),
+      },
+    });
+    throw new OpcError(denyCode, denyReason, {
+      taskId: validTaskId,
+      stepId: validStepId,
+      speculationBatchKey,
+      rootBudgetCapMicroUsd: rootBudgetCapMicroUsd.toString(),
+      totalBranchesCostMicroUsd: decision.totalBranchesCostMicroUsd.toString(),
+      usageEntryIds: settledBranches.map((s) => s.usageEntryId),
+    });
+  }
+
+  let winningStepResultId: string | null = null;
+  if (decision.winnerBranchRef !== null) {
+    const winnerInfo = settledBranches.find(
+      (s) => s.branch.branchRef === decision.winnerBranchRef,
+    )!;
+
+    let effectiveRunId: RunId;
+    let effectiveLeaseId: LeaseId;
+    let effectiveFencingEpoch: number;
+    if (suppliedRunId !== undefined && suppliedLeaseId !== undefined && suppliedFencingEpoch !== undefined) {
+      effectiveRunId = suppliedRunId;
+      effectiveLeaseId = suppliedLeaseId;
+      effectiveFencingEpoch = suppliedFencingEpoch;
+    } else {
+      const claimRes = await claimStep(bus, {
+        companyId: input.companyId,
+        actorPrincipalId: validProducerId,
+        stepId: validStepId,
+        idempotencyKey: `spec_claim:${normalizedIdempotencyKey}`,
+      });
+      effectiveRunId = claimRes.result.runId;
+      effectiveLeaseId = claimRes.result.leaseId;
+      effectiveFencingEpoch = claimRes.result.fencingEpoch;
+    }
+
+    await submitStepOutcome(bus, {
+      kind: 'submit_result',
+      companyId: input.companyId,
+      actorPrincipalId: validProducerId,
+      taskId: validTaskId,
+      stepId: validStepId,
+      runId: effectiveRunId,
+      leaseId: effectiveLeaseId,
+      fencingEpoch: effectiveFencingEpoch,
+      idempotencyKey: `spec_submit:${normalizedIdempotencyKey}:${winnerInfo.branch.branchRef}`,
+      output: {
+        speculationBatchKey,
+        winnerBranchRef: winnerInfo.branch.branchRef,
+        artifactRef: winnerInfo.artifactRef,
+        outputSha256: winnerInfo.outputSha256,
+        usageEntryId: winnerInfo.usageEntryId,
+        costMicroUsd: winnerInfo.actualCostMicroUsd.toString(),
+        qualityScoreBps: winnerInfo.qualityScoreBps,
+      },
+    });
+
+    const verifyRes = await verifyStep(bus, {
+      companyId: input.companyId,
+      actorPrincipalId: validVerifierId,
+      stepId: validStepId,
+      verdict: 'PASS',
+      evidenceRef: `speculative:${speculationBatchKey}:branch:${winnerInfo.branch.branchRef}:sha256:${winnerInfo.outputSha256}`,
+      notes: `Verified winning speculative branch '${winnerInfo.branch.branchRef}' (artifact=${winnerInfo.artifactRef})`,
+      idempotencyKey: `spec_verify:${normalizedIdempotencyKey}:${winnerInfo.branch.branchRef}`,
+    });
+    winningStepResultId = verifyRes.result.stepResultId;
+  }
+
+  const finalExecResult = await executeWithDeniedAudit(
+    async (setDeniedAudit) =>
+      await bus.execute<SpeculativeExecutionRunRecord>({
+        command: 'RouteOrgRequest',
+        companyId: input.companyId,
+        actorPrincipalId: input.actorPrincipalId,
+        idempotencyKey: normalizedIdempotencyKey,
+        payload: executeInputPayload,
+        resolveAuthContext: async (tx) =>
+          await collectNestedCompanyContext(tx.client, tx.companyId, [
+            { table: 'opc.task', id: validTaskId },
+            { table: 'opc.step', id: validStepId },
+            { table: 'opc.step_result', id: winningStepResultId },
+          ]),
+        handler: async (tx) =>
+          await persistVerifiedSpeculativeExecutionRunInTx(tx, {
+            speculationBatchKey,
+            taskId: validTaskId,
+            stepId: validStepId,
+            sandboxIsolated: true,
+            externalSideEffectsBlocked: true,
+            rootBudgetCapMicroUsd,
+            branches: branchRecords,
+            winningStepResultId,
+            setDeniedAudit,
+          }),
+      }),
+    bus,
+  );
+
+  if (finalExecResult.replayed) {
+    return {
+      ...finalExecResult,
+      result: reviveSpeculativeExecutionRunRecord(finalExecResult.result),
+    };
+  }
+  return finalExecResult;
 }
 
 /**

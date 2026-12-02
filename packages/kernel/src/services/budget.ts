@@ -209,6 +209,7 @@ export interface SettleUsageInput {
   readonly taskId?: TaskId | null;
   readonly stepId?: StepId | null;
   readonly principalId?: PrincipalId | null;
+  readonly businessScope?: string | null;
   readonly metadata?: Record<string, unknown>;
 }
 
@@ -225,6 +226,7 @@ export interface SettleUsageResult {
   readonly inputTokens: string | null;
   readonly outputTokens: string | null;
   readonly modelName: string | null;
+  readonly businessScope: string | null;
   readonly envelope: EnvelopeView;
   readonly accountFrozen: boolean;
 }
@@ -1571,6 +1573,10 @@ export async function settleUsage(
     input.principalId !== undefined && input.principalId !== null
       ? principalId(input.principalId)
       : null;
+  const requestedBusinessScope =
+    input.businessScope !== undefined && input.businessScope !== null
+      ? assertNonEmptyText(input.businessScope, 'businessScope')
+      : null;
   const metadataObj = input.metadata ?? {};
   const metadataJson = serializeJsonObject(metadataObj, 'metadata');
 
@@ -1595,6 +1601,7 @@ export async function settleUsage(
       taskId: targetTaskId,
       stepId: targetStepId,
       principalId: targetPrincipalId,
+      businessScope: requestedBusinessScope,
       metadata: metadataObj,
     },
     resolveAuthContext: async (tx) => {
@@ -1619,6 +1626,47 @@ export async function settleUsage(
         { table: 'opc.step', id: targetStepId, label: 'Step' },
         { table: 'opc.principal', id: targetPrincipalId, label: 'Principal' },
       ]);
+
+      let effectiveBusinessScope: string | null = requestedBusinessScope;
+      if (targetTaskId !== null) {
+        const taskScopeRes = await tx.client.query<{
+          readonly business_scope: string | null;
+          readonly org_name: string | null;
+        }>(
+          `SELECT t.business_scope, o.name AS org_name
+           FROM opc.task t
+           LEFT JOIN opc.organization o
+             ON o.company_id = t.company_id
+            AND o.id = t.org_id
+           WHERE t.company_id = $1 AND t.id = $2`,
+          [tx.companyId, targetTaskId],
+        );
+        const taskScopeRow = taskScopeRes.rows[0];
+        if (taskScopeRow === undefined) {
+          throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Task not found or access denied');
+        }
+        if (
+          requestedBusinessScope !== null &&
+          taskScopeRow.business_scope !== null &&
+          requestedBusinessScope !== taskScopeRow.business_scope
+        ) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            'SettleUsage businessScope conflicts with task.business_scope',
+            {
+              taskId: targetTaskId,
+              requestedBusinessScope,
+              taskBusinessScope: taskScopeRow.business_scope,
+            },
+          );
+        }
+        const normalizedOrgName =
+          taskScopeRow.org_name !== null && taskScopeRow.org_name.trim().length > 0
+            ? taskScopeRow.org_name.trim()
+            : null;
+        effectiveBusinessScope =
+          requestedBusinessScope ?? taskScopeRow.business_scope ?? normalizedOrgName ?? null;
+      }
 
       const envLookup = await tx.client.query<{ readonly account_id: string }>(
         'SELECT account_id FROM opc.envelope WHERE company_id = $1 AND id = $2',
@@ -1937,8 +1985,8 @@ export async function settleUsage(
         `INSERT INTO opc.usage_entry (
            company_id, id, envelope_id, reservation_id, provider_account, bill_line,
            amount, correction_of, input_tokens, output_tokens, model_name,
-           task_id, step_id, principal_id, metadata_json
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb)`,
+           task_id, step_id, principal_id, business_scope, metadata_json
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::jsonb)`,
         [
           tx.companyId,
           usageEntryId,
@@ -1954,6 +2002,7 @@ export async function settleUsage(
           targetTaskId,
           targetStepId,
           targetPrincipalId,
+          effectiveBusinessScope,
           metadataJson,
         ],
       );
@@ -1994,6 +2043,7 @@ export async function settleUsage(
             billLine,
             amountMicroUsd: rawAmount.toString(),
             correctionOf,
+            businessScope: effectiveBusinessScope,
             envelopeActualMicroUsd: envView.actualMicroUsd,
             envelopeFreeMicroUsd: envView.freeMicroUsd,
             envelopeNetOverspendMicroUsd: envView.netOverspendMicroUsd,
@@ -2030,6 +2080,7 @@ export async function settleUsage(
         inputTokens: inputTokens !== null ? inputTokens.toString() : null,
         outputTokens: outputTokens !== null ? outputTokens.toString() : null,
         modelName,
+        businessScope: effectiveBusinessScope,
         envelope: envView,
         accountFrozen,
       };

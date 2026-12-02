@@ -342,6 +342,7 @@ export class CommandBus {
 
           // 2b. Check persisted continuity degradation tier atomically under company_guard lock.
           let effectiveCompanyStopped = guard.stopped;
+          let blockedByReadOnly = false;
           if (!effectiveCompanyStopped) {
             const regRes = await client.query<{ readonly exists: string | null }>(
               `SELECT to_regclass('opc.provider_continuity_plan')::text AS exists`,
@@ -362,14 +363,24 @@ export class CommandBus {
                   : undefined;
               const isReleaseReservationCleanup =
                 req.command === 'RouteOrgRequest' && payloadAction === 'release_reservation';
-              const isContinuityControlAction =
-                req.command === 'PublishCapability' &&
-                (payloadAction === 'transition_degradation_tier' ||
-                  payloadAction === 'execute_provider_continuity_drill');
 
-              if (hasSafeStop || hasReadOnly) {
-                if (!isReleaseReservationCleanup && !isContinuityControlAction) {
+              if (hasSafeStop) {
+                // SAFE_STOP mirrors guard.stopped = true under COMMAND_POLICY_REGISTRY
+                // (allowing QueryAuthorizedView, StopCompany, RearmCompany, ReconcileFact, SettleUsage,
+                // plus release_reservation cleanup; PublishCapability is NOT permitted under SAFE_STOP).
+                if (!isReleaseReservationCleanup) {
                   effectiveCompanyStopped = true;
+                }
+              } else if (hasReadOnly) {
+                // READ_ONLY permits allowWhenCompanyStopped commands, release_reservation cleanup,
+                // and human/service transition_degradation_tier recovery out of READ_ONLY.
+                const isReadOnlyAllowedRecovery =
+                  actor.kind !== 'agent' &&
+                  (req.command === 'RouteOrgRequest' || req.command === 'PublishCapability') &&
+                  payloadAction === 'transition_degradation_tier';
+                if (!isReleaseReservationCleanup && !isReadOnlyAllowedRecovery) {
+                  effectiveCompanyStopped = true;
+                  blockedByReadOnly = true;
                 }
               }
             }
@@ -387,6 +398,12 @@ export class CommandBus {
 
           const decision = evaluateCommandAuthorization(authContext);
           if (!decision.allowed) {
+            if (decision.code === 'COMPANY_STOPPED' && blockedByReadOnly) {
+              throw new OpcError(
+                'COMPANY_STOPPED',
+                'Company continuity plan is in READ_ONLY degradation tier',
+              );
+            }
             throw new OpcError(decision.code, decision.reason);
           }
 
