@@ -637,8 +637,190 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
           'FORBIDDEN',
         );
 
-        // 5c. B2 F-002 Standalone source-less recovery via BOTH service AND `opc dr restore` CLI!
-        //     Copy the backup artifact directory so we can delete sourceArtDir later and still test CLI/service independently.
+        // 6. Verify independent artifact store has the restored blob EVEN AFTER deleting source artifact dir!
+        await rm(sourceArtDir, { recursive: true, force: true });
+        const restoredArtBytes = await persistentTarget.artifactStore.readVerified(
+          storedArt.storageRef,
+          storedArt.contentHash,
+        );
+        expect(Buffer.from(restoredArtBytes).toString('utf8')).toBe(artBytes);
+
+        // 7. Verify post-backup memory revocation replayed onto independent restored target DB -> 0 RAG hits!
+        const targetBus = new CommandBus(persistentTarget.pool);
+        const ragOnTarget = await queryHybridRag(targetBus, embedder, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          queryText: 'topsecret999 dr post backup revocation verification payload',
+        });
+        expect(ragOnTarget.result.hits).toHaveLength(0);
+
+        // 8. Old source site is PERMANENTLY FENCED and can NEVER be rearmed (prevents split-brain)!
+        await expectOpcErrorCode(
+          rearmCompany(
+            bus,
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: seeded.founderPrincipalId,
+              idempotencyKey: 'b2-old-source-rearm-blocked',
+              expectedStopEpoch: failoverDrill.result.stopEpochAfterDrill,
+              expectedRecoveryEpoch: failoverDrill.result.newRecoveryEpoch,
+              reconciliationInventoryRef: 'dr:inv-real-failover-2026',
+              approvalRef: 'appr:split-brain-attempt',
+            },
+            { recoveryAuthority: epochAnchor },
+          ),
+          'FORBIDDEN',
+        );
+
+        // 9. Restored target site enforces B2 F-001 DR rearm proof & external authority ownership!
+        //    Missing recoveryAuthority on a persistent failover target MUST fail closed!
+        await expectOpcErrorCode(
+          rearmCompany(targetBus, {
+            companyId: seeded.companyId,
+            actorPrincipalId: seeded.founderPrincipalId,
+            idempotencyKey: 'b2-target-rearm-missing-authority',
+            expectedStopEpoch: failoverDrill.result.stopEpochAfterDrill,
+            expectedRecoveryEpoch: failoverDrill.result.newRecoveryEpoch,
+            reconciliationInventoryRef: 'dr:inv-real-failover-2026',
+            approvalRef: 'appr:missing-authority',
+          }),
+          'CONFLICT_CAS',
+        );
+        await expectOpcErrorCode(
+          rearmCompany(
+            targetBus,
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: seeded.founderPrincipalId,
+              idempotencyKey: 'b2-target-rearm-missing-inv',
+              expectedStopEpoch: failoverDrill.result.stopEpochAfterDrill,
+              expectedRecoveryEpoch: failoverDrill.result.newRecoveryEpoch,
+              approvalRef: 'appr:missing-inv',
+            },
+            { recoveryAuthority: epochAnchor },
+          ),
+          'CONFLICT_CAS',
+        );
+        await expectOpcErrorCode(
+          rearmCompany(
+            targetBus,
+            {
+              companyId: seeded.companyId,
+              actorPrincipalId: seeded.founderPrincipalId,
+              idempotencyKey: 'b2-target-rearm-fake-inv',
+              expectedStopEpoch: failoverDrill.result.stopEpochAfterDrill,
+              expectedRecoveryEpoch: failoverDrill.result.newRecoveryEpoch,
+              reconciliationInventoryRef: 'dr:inv-forged',
+              approvalRef: 'appr:fake-inv',
+            },
+            { recoveryAuthority: epochAnchor },
+          ),
+          'CONFLICT_CAS',
+        );
+
+        const targetRearmed = await rearmCompany(
+          targetBus,
+          {
+            companyId: seeded.companyId,
+            actorPrincipalId: seeded.founderPrincipalId,
+            idempotencyKey: 'b2-target-rearm-ok',
+            expectedStopEpoch: failoverDrill.result.stopEpochAfterDrill,
+            expectedRecoveryEpoch: failoverDrill.result.newRecoveryEpoch,
+            reconciliationInventoryRef: 'dr:inv-real-failover-2026',
+            approvalRef: 'appr:target-rearm',
+          },
+          { recoveryAuthority: epochAnchor },
+        );
+        expect(targetRearmed.result.stopped).toBe(false);
+        expect(targetRearmed.result.recoveryEpoch).toBe(failoverDrill.result.newRecoveryEpoch + 1);
+
+        // Post-DR ordinary operational stop -> rearm succeeds WITHOUT needing a new DR drill (while preserving external authority check)!
+        const targetBusWithAuthority = new CommandBus(persistentTarget.pool, {
+          recoveryAuthority: epochAnchor,
+        });
+        const postDrStop = await stopCompany(targetBusWithAuthority, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'b2-post-dr-ord-stop',
+          reason: 'Ordinary maintenance after DR',
+        });
+        const postDrRearm = await rearmCompany(targetBusWithAuthority, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'b2-post-dr-ord-rearm',
+          expectedStopEpoch: postDrStop.result.stopEpoch,
+          approvalRef: 'appr:post-dr-ord',
+        });
+        expect(postDrRearm.result.stopped).toBe(false);
+      });
+    } finally {
+      for (const cleanup of cleanupFns) {
+        await cleanup().catch(() => undefined);
+      }
+      await rm(tempBase, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }, 60_000);
+
+  it('B2 F-002 CLI & F-008: enforces source-less opc dr restore reconciliation bundle gate, cross-process epoch lockfile, and continuous external authority split-brain fencing', async () => {
+    const tempBase = await mkdtemp(join(tmpdir(), 'opc-b2-cli-fencing-'));
+    const sourceArtDir = join(tempBase, 'source-artifacts');
+    await mkdir(sourceArtDir, { recursive: true });
+
+    const cleanupFns: Array<() => Promise<void>> = [];
+    try {
+      await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+        const bus = new CommandBus(pool);
+        const sourceStore = new LocalArtifactStore(sourceArtDir);
+        const embedder = new DeterministicEmbeddingProvider();
+
+        const seeded = await bootstrapCompany(pool, {
+          companyName: 'DR CLI & Authority Fencing Corp',
+          capMicroUsd: microUsd(20_000_000n),
+          quotaPolicy: DEFAULT_QUOTA,
+          idempotencyKey: 'b2-cli-boot',
+        });
+        const reviewer = await createPrincipal(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'b2-cli-reviewer',
+          kind: 'human',
+          name: 'Memory Reviewer',
+          permissions: ['step.verify', 'view.query'],
+        });
+
+        const memProposed = await proposeMemory(bus, embedder, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'b2-cli-mem-propose',
+          scopeRef: 'company:shared',
+          purpose: 'dr-runbook',
+          rightsRef: 'internal',
+          kind: 'semantic',
+          epistemicType: 'Fact',
+          title: 'Sensitive Post-Backup Revoked Memory',
+          contentText: 'topsecret999 dr post backup revocation verification payload',
+          sourceRef: 'doc:post-backup-revoked-secret',
+        });
+        await verifyMemory(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: reviewer.result.principalId,
+          idempotencyKey: 'b2-cli-mem-verify',
+          memoryId: memProposed.result.memory.memoryId,
+          verdict: 'PASS',
+        });
+        await promoteMemory(bus, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'b2-cli-mem-promote',
+          memoryId: memProposed.result.memory.memoryId,
+        });
+
+        const backup = await createVerifiedBackupSnapshot(bus, sourceStore, {
+          companyId: seeded.companyId,
+          actorPrincipalId: seeded.founderPrincipalId,
+          idempotencyKey: 'b2-cli-backup-1',
+        });
+
         const backupCopyDir = join(tempBase, 'backup-copy-artifacts');
         await mkdir(backupCopyDir, { recursive: true });
         const copyDirRecursive = async (src: string, dst: string): Promise<void> => {
@@ -1008,122 +1190,6 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
           steps: [{ stepKey: 's1', title: 'S1', executionTier: 'T0' }],
         });
         expect(siteCTask.result.status).toBe('DRAFT');
-
-        // 6. Verify independent artifact store has the restored blob EVEN AFTER deleting source artifact dir!
-        await rm(sourceArtDir, { recursive: true, force: true });
-        const restoredArtBytes = await persistentTarget.artifactStore.readVerified(
-          storedArt.storageRef,
-          storedArt.contentHash,
-        );
-        expect(Buffer.from(restoredArtBytes).toString('utf8')).toBe(artBytes);
-
-        // 7. Verify post-backup memory revocation replayed onto independent restored target DB -> 0 RAG hits!
-        const targetBus = new CommandBus(persistentTarget.pool);
-        const ragOnTarget = await queryHybridRag(targetBus, embedder, {
-          companyId: seeded.companyId,
-          actorPrincipalId: seeded.founderPrincipalId,
-          queryText: 'topsecret999 dr post backup revocation verification payload',
-        });
-        expect(ragOnTarget.result.hits).toHaveLength(0);
-
-        // 8. Old source site is PERMANENTLY FENCED and can NEVER be rearmed (prevents split-brain)!
-        await expectOpcErrorCode(
-          rearmCompany(
-            bus,
-            {
-              companyId: seeded.companyId,
-              actorPrincipalId: seeded.founderPrincipalId,
-              idempotencyKey: 'b2-old-source-rearm-blocked',
-              expectedStopEpoch: failoverDrill.result.stopEpochAfterDrill,
-              expectedRecoveryEpoch: failoverDrill.result.newRecoveryEpoch,
-              reconciliationInventoryRef: 'dr:inv-real-failover-2026',
-              approvalRef: 'appr:split-brain-attempt',
-            },
-            { recoveryAuthority: epochAnchor },
-          ),
-          'FORBIDDEN',
-        );
-
-        // 9. Restored target site enforces B2 F-001 DR rearm proof & external authority ownership!
-        //    Missing recoveryAuthority on a persistent failover target MUST fail closed!
-        await expectOpcErrorCode(
-          rearmCompany(targetBus, {
-            companyId: seeded.companyId,
-            actorPrincipalId: seeded.founderPrincipalId,
-            idempotencyKey: 'b2-target-rearm-missing-authority',
-            expectedStopEpoch: failoverDrill.result.stopEpochAfterDrill,
-            expectedRecoveryEpoch: failoverDrill.result.newRecoveryEpoch,
-            reconciliationInventoryRef: 'dr:inv-real-failover-2026',
-            approvalRef: 'appr:missing-authority',
-          }),
-          'CONFLICT_CAS',
-        );
-        await expectOpcErrorCode(
-          rearmCompany(
-            targetBus,
-            {
-              companyId: seeded.companyId,
-              actorPrincipalId: seeded.founderPrincipalId,
-              idempotencyKey: 'b2-target-rearm-missing-inv',
-              expectedStopEpoch: failoverDrill.result.stopEpochAfterDrill,
-              expectedRecoveryEpoch: failoverDrill.result.newRecoveryEpoch,
-              approvalRef: 'appr:missing-inv',
-            },
-            { recoveryAuthority: epochAnchor },
-          ),
-          'CONFLICT_CAS',
-        );
-        await expectOpcErrorCode(
-          rearmCompany(
-            targetBus,
-            {
-              companyId: seeded.companyId,
-              actorPrincipalId: seeded.founderPrincipalId,
-              idempotencyKey: 'b2-target-rearm-fake-inv',
-              expectedStopEpoch: failoverDrill.result.stopEpochAfterDrill,
-              expectedRecoveryEpoch: failoverDrill.result.newRecoveryEpoch,
-              reconciliationInventoryRef: 'dr:inv-forged',
-              approvalRef: 'appr:fake-inv',
-            },
-            { recoveryAuthority: epochAnchor },
-          ),
-          'CONFLICT_CAS',
-        );
-
-        const targetRearmed = await rearmCompany(
-          targetBus,
-          {
-            companyId: seeded.companyId,
-            actorPrincipalId: seeded.founderPrincipalId,
-            idempotencyKey: 'b2-target-rearm-ok',
-            expectedStopEpoch: failoverDrill.result.stopEpochAfterDrill,
-            expectedRecoveryEpoch: failoverDrill.result.newRecoveryEpoch,
-            reconciliationInventoryRef: 'dr:inv-real-failover-2026',
-            approvalRef: 'appr:target-rearm',
-          },
-          { recoveryAuthority: epochAnchor },
-        );
-        expect(targetRearmed.result.stopped).toBe(false);
-        expect(targetRearmed.result.recoveryEpoch).toBe(failoverDrill.result.newRecoveryEpoch + 1);
-
-        // Post-DR ordinary operational stop -> rearm succeeds WITHOUT needing a new DR drill (while preserving external authority check)!
-        const targetBusWithAuthority = new CommandBus(persistentTarget.pool, {
-          recoveryAuthority: epochAnchor,
-        });
-        const postDrStop = await stopCompany(targetBusWithAuthority, {
-          companyId: seeded.companyId,
-          actorPrincipalId: seeded.founderPrincipalId,
-          idempotencyKey: 'b2-post-dr-ord-stop',
-          reason: 'Ordinary maintenance after DR',
-        });
-        const postDrRearm = await rearmCompany(targetBusWithAuthority, {
-          companyId: seeded.companyId,
-          actorPrincipalId: seeded.founderPrincipalId,
-          idempotencyKey: 'b2-post-dr-ord-rearm',
-          expectedStopEpoch: postDrStop.result.stopEpoch,
-          approvalRef: 'appr:post-dr-ord',
-        });
-        expect(postDrRearm.result.stopped).toBe(false);
       });
     } finally {
       for (const cleanup of cleanupFns) {
