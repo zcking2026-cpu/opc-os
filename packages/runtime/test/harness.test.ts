@@ -2883,4 +2883,114 @@ describe('AgentHarness', () => {
     expect(multiRes.status).toBe('SUBMITTED_FOR_VERIFICATION');
     expect(invokedModels).toEqual(['verified-json-model']);
   });
+
+  it('renews step lease with periodic heartbeats during a long model stream so submitStepResult never fails with FENCING_EPOCH_STALE', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'opc-runtime-keepalive-'));
+    tempDirs.push(dir);
+
+    const { kernel: baseKernel, state } = createInMemoryKernel({ executionTier: 'T2' });
+    let leaseExpiresAtMs = 0;
+
+    const expiringKernel: RuntimeKernelPort = {
+      ...baseKernel,
+      async claimStep(input: KernelClaimStepInput): Promise<KernelClaimStepResult> {
+        const res = await baseKernel.claimStep(input);
+        const ttlMs = input.leaseTtlMs ?? 30_000;
+        leaseExpiresAtMs = Date.now() + ttlMs;
+        return {
+          ...res,
+          expiresAt: new Date(leaseExpiresAtMs).toISOString(),
+        };
+      },
+      async heartbeat(input: KernelHeartbeatInput): Promise<KernelHeartbeatResult> {
+        if (Date.now() >= leaseExpiresAtMs) {
+          throw new OpcError(
+            'FENCING_EPOCH_STALE',
+            'Lease already expired before heartbeat arrived',
+          );
+        }
+        const res = await baseKernel.heartbeat(input);
+        const ttlMs = input.leaseTtlMs ?? 30_000;
+        leaseExpiresAtMs = Date.now() + ttlMs;
+        return {
+          ...res,
+          expiresAt: new Date(leaseExpiresAtMs).toISOString(),
+        };
+      },
+      async submitStepResult(
+        input: KernelSubmitStepResultInput,
+      ): Promise<KernelSubmitStepResultOutput> {
+        if (Date.now() >= leaseExpiresAtMs) {
+          throw new OpcError(
+            'FENCING_EPOCH_STALE',
+            'Command SubmitStepOutcome requires an active, matching worker lease with current fencing epoch',
+          );
+        }
+        return await baseKernel.submitStepResult(input);
+      },
+    };
+
+    const slowGateway: ModelGatewayPort = {
+      describe: () => ({
+        providerId: 'mock-provider',
+        modelId: 'mock-model-v1',
+        supportsStreaming: true,
+        supportsToolCalls: true,
+        supportsJsonMode: true,
+        maxContextTokens: 8_192,
+        maxOutputTokens: 1_024,
+      }),
+      async *invokeStream() {
+        // Stream lasts longer than the entire 3s lease TTL; keepalive must fire every 1s.
+        await new Promise((resolve) => setTimeout(resolve, 3_400));
+        const payload = JSON.stringify({
+          type: 'complete',
+          outputText: 'Long streaming response finished cleanly under lease keepalive.',
+          summary: 'Completed after >TTL stream duration.',
+        });
+        yield { type: 'chunk', delta: payload, index: 0 };
+        yield {
+          type: 'done',
+          finishReason: 'stop',
+          fullText: payload,
+          usage: {
+            inputTokens: 400,
+            outputTokens: 200,
+            costMicroUsd: nonNegativeMicroUsd(120n),
+          },
+        };
+      },
+    };
+
+    const result = await new AgentHarness({
+      kernel: expiringKernel,
+      modelGateway: slowGateway,
+      mcpGateway: new MockMcpServer(),
+      artifactStore: new LocalArtifactStore(dir),
+    }).executeStep({
+      companyId: state.companyId,
+      actorPrincipalId: principalId(randomUUID()),
+      stepId: state.stepId,
+      leaseTtlMs: 3_000,
+      constitutionPolicy: 'Follow policy.',
+      goalAcceptance: 'Complete long-running stream without lease expiry.',
+      taskContract: 'Long stream test.',
+      profileCandidates: DEFAULT_PROFILES,
+      allowedDataRegions: ['us-east-1'],
+      dataSensitivity: 'internal',
+      minQualityScore: 80,
+      remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+    });
+
+    expect(result.status).toBe('SUBMITTED_FOR_VERIFICATION');
+    expect(state.heartbeats.length).toBeGreaterThanOrEqual(2);
+    expect(state.heartbeats.every((hb) => hb.leaseTtlMs === 3_000)).toBe(true);
+    const uniqueKeys = new Set(state.heartbeats.map((hb) => hb.idempotencyKey));
+    expect(uniqueKeys.size).toBe(state.heartbeats.length);
+
+    // Ensure keepalive timer is fully stopped after executeStep returns.
+    const heartbeatsAfterFinish = state.heartbeats.length;
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    expect(state.heartbeats.length).toBe(heartbeatsAfterFinish);
+  }, 15_000);
 });

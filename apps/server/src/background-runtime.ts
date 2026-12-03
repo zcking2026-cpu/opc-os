@@ -3234,18 +3234,40 @@ export class OpcServerBackgroundRuntime {
           return false;
         }
         reserverPrincipalId = toPrincipalId(reserverRes.rows[0].id);
+        // Reserve realistic multi-turn execution headroom (bounded by available free balance)
+        // so normal multi-turn / long-output steps stay within held funds instead of overflowing
+        // a tiny single-call hold and falsely freezing a funded envelope; unused funds are
+        // released deterministically in finally.
+        const STEP_RESERVE_MULTIPLIER = 15n;
+        const STEP_RESERVE_FLOOR_MICRO_USD = 300_000n;
+        const STEP_RESERVE_CAP_MICRO_USD = 2_000_000n;
+        const scaledHeadroomMicroUsd = stepMinBudgetMicroUsd * STEP_RESERVE_MULTIPLIER;
+        const desiredReserveMicroUsd =
+          scaledHeadroomMicroUsd > STEP_RESERVE_CAP_MICRO_USD
+            ? STEP_RESERVE_CAP_MICRO_USD
+            : scaledHeadroomMicroUsd > STEP_RESERVE_FLOOR_MICRO_USD
+              ? scaledHeadroomMicroUsd
+              : STEP_RESERVE_FLOOR_MICRO_USD;
+        const stepReserveAmountMicroUsd =
+          stepMinBudgetMicroUsd <= 0n
+            ? stepMinBudgetMicroUsd
+            : availableFreeMicroUsd >= desiredReserveMicroUsd
+              ? desiredReserveMicroUsd
+              : availableFreeMicroUsd >= stepMinBudgetMicroUsd
+                ? availableFreeMicroUsd
+                : stepMinBudgetMicroUsd;
         const reserveRes = await reserveBudget(this.#bus, {
           companyId: cid,
           actorPrincipalId: reserverPrincipalId,
           idempotencyKey: `bg-reserve:${candidate.step_id}:${randomUUID()}`,
           envelopeId: toEnvelopeId(targetEnvelopeId),
-          amountMicroUsd: nonNegativeMicroUsd(stepMinBudgetMicroUsd),
+          amountMicroUsd: nonNegativeMicroUsd(stepReserveAmountMicroUsd),
           principalId: workerPrincipalId,
           taskId: toTaskId(candidate.task_id),
           stepId: toStepId(candidate.step_id),
         });
         activeReservationId = reserveRes.result.reservationId;
-        remainingHeldOnReservation = stepMinBudgetMicroUsd;
+        remainingHeldOnReservation = stepReserveAmountMicroUsd;
       }
 
       // Cap AgentHarness remaining budget strictly at (reserved allowance + alreadySettled) so execution never exceeds held capacity
@@ -3538,6 +3560,7 @@ export class OpcServerBackgroundRuntime {
           actorPrincipalId: workerPrincipalId,
           ...(reconcilerPrincipalId !== undefined ? { reconcilerPrincipalId } : {}),
           stepId: toStepId(candidate.step_id),
+          leaseTtlMs: candidate.execution_tier === 'T0' ? 30_000 : 90_000,
           expectedPlanVersion,
           expectedStepVersion,
           ...(taskThreadId !== null ? { threadId: taskThreadId } : {}),

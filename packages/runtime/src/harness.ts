@@ -1133,6 +1133,7 @@ export class AgentHarness {
     const logicalId = input.artifactLogicalId ?? `step-${claim.stepId}-output`;
     let totalToolCost = BigInt(checkpointState.totalToolCostMicroUsd);
     const totalModelCost = BigInt(checkpointState.totalModelCostMicroUsd);
+    let t0HeartbeatSeq = checkpointState.heartbeatSeq;
 
     let artifactInfo = checkpointState.submittedArtifact;
     let toolOutputRecord: Record<string, unknown> = isRecord(
@@ -1142,14 +1143,25 @@ export class AgentHarness {
       : {};
 
     if (artifactInfo === null) {
-      const toolResult = await this.#mcpGateway.callTool(
+      const toolResult = await this.#withLeaseKeepalive(
         {
-          callId: `t0:${claim.stepId}:${claim.runId}:${claim.fencingEpoch}`,
-          toolName,
-          arguments: toolArgs,
-          idempotencyKey: `mcp:${claim.stepId}:${claim.runId}:${claim.fencingEpoch}`,
+          input,
+          claim,
+          nextHeartbeatSeq: () => {
+            t0HeartbeatSeq += 1;
+            return t0HeartbeatSeq;
+          },
         },
-        input.signal,
+        () =>
+          this.#mcpGateway.callTool(
+            {
+              callId: `t0:${claim.stepId}:${claim.runId}:${claim.fencingEpoch}`,
+              toolName,
+              arguments: toolArgs,
+              idempotencyKey: `mcp:${claim.stepId}:${claim.runId}:${claim.fencingEpoch}`,
+            },
+            input.signal,
+          ),
       );
 
       if (toolResult.isError) {
@@ -1266,6 +1278,86 @@ export class AgentHarness {
     return saved.checkpointId;
   }
 
+  async #withLeaseKeepalive<T>(
+    params: {
+      readonly input: HarnessExecuteStepInput;
+      readonly claim: KernelClaimStepResult;
+      readonly nextHeartbeatSeq: () => number;
+    },
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const effectiveLeaseTtlMs = params.input.leaseTtlMs ?? 30_000;
+    // Preserve short-TTL crash-expiry semantics (e.g. leaseTtlMs < 3_000 in tests).
+    if (effectiveLeaseTtlMs < 3_000) {
+      return await fn();
+    }
+
+    const intervalMs = Math.max(1_000, Math.floor(effectiveLeaseTtlMs / 3));
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let inFlight: Promise<void> | null = null;
+
+    const scheduleNext = (): void => {
+      if (stopped || params.input.signal?.aborted) {
+        return;
+      }
+      timer = setTimeout(() => {
+        timer = null;
+        if (stopped || params.input.signal?.aborted) {
+          return;
+        }
+        const seq = params.nextHeartbeatSeq();
+        const hbPromise = this.#kernel
+          .heartbeat({
+            companyId: params.input.companyId,
+            actorPrincipalId: params.input.actorPrincipalId,
+            taskId: params.claim.taskId,
+            stepId: params.claim.stepId,
+            runId: params.claim.runId,
+            leaseId: params.claim.leaseId,
+            fencingEpoch: params.claim.fencingEpoch,
+            idempotencyKey: `hb:${params.claim.stepId}:${params.claim.runId}:${params.claim.fencingEpoch}:${seq}`,
+            ...(params.input.leaseTtlMs !== undefined
+              ? { leaseTtlMs: params.input.leaseTtlMs }
+              : {}),
+          })
+          .then(() => undefined)
+          .catch((err: unknown) => {
+            if (
+              err instanceof OpcError &&
+              (err.code === 'FENCING_EPOCH_STALE' ||
+                err.code === 'COMPANY_STOPPED' ||
+                err.code === 'INVALID_STATE_TRANSITION')
+            ) {
+              stopped = true;
+            }
+          })
+          .finally(() => {
+            if (inFlight === hbPromise) {
+              inFlight = null;
+            }
+            scheduleNext();
+          });
+        inFlight = hbPromise;
+      }, intervalMs);
+      timer.unref?.();
+    };
+
+    scheduleNext();
+    try {
+      return await fn();
+    } finally {
+      stopped = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (inFlight !== null) {
+        await inFlight;
+      }
+    }
+  }
+
   async #assertWithinLoopBudget(ctx: MutableLoopContext): Promise<void> {
     const budget = ctx.input.remainingBudgetMicroUsd;
     const spent = ctx.totalModelCost + ctx.totalToolCost;
@@ -1366,31 +1458,43 @@ export class AgentHarness {
         : {};
 
     try {
-      for await (const event of this.#modelGateway.invokeStream(
+      await this.#withLeaseKeepalive(
         {
-          requestId,
-          model: ctx.modelId,
-          messages,
-          maxOutputTokens: ctx.outputReserveTokens,
-          responseFormat: { type: ctx.supportsJsonMode ? 'json_object' : 'text' },
-          metadata: {
-            companyId: ctx.input.companyId,
-            taskId: ctx.claim.taskId,
-            stepId: ctx.claim.stepId,
-            runId: ctx.claim.runId,
+          input: ctx.input,
+          claim: ctx.claim,
+          nextHeartbeatSeq: () => {
+            ctx.heartbeatSeq += 1;
+            return ctx.heartbeatSeq;
           },
         },
-        ctx.input.signal,
-      )) {
-        if (event.type === 'chunk') {
-          collectedText += event.delta;
-        } else if (event.type === 'usage') {
-          latestUsage = event.usage;
-        } else if (event.type === 'done') {
-          collectedText = event.fullText;
-          latestUsage = event.usage;
-        }
-      }
+        async () => {
+          for await (const event of this.#modelGateway.invokeStream(
+            {
+              requestId,
+              model: ctx.modelId,
+              messages,
+              maxOutputTokens: ctx.outputReserveTokens,
+              responseFormat: { type: ctx.supportsJsonMode ? 'json_object' : 'text' },
+              metadata: {
+                companyId: ctx.input.companyId,
+                taskId: ctx.claim.taskId,
+                stepId: ctx.claim.stepId,
+                runId: ctx.claim.runId,
+              },
+            },
+            ctx.input.signal,
+          )) {
+            if (event.type === 'chunk') {
+              collectedText += event.delta;
+            } else if (event.type === 'usage') {
+              latestUsage = event.usage;
+            } else if (event.type === 'done') {
+              collectedText = event.fullText;
+              latestUsage = event.usage;
+            }
+          }
+        },
+      );
     } catch (err: unknown) {
       if (isAbortError(err) || ctx.input.signal?.aborted) {
         await this.#kernel
@@ -1529,14 +1633,25 @@ export class AgentHarness {
     const callId = `tool:${ctx.claim.stepId}:${ctx.claim.runId}:${ctx.claim.fencingEpoch}:${ctx.iteration}`;
     let toolResult: McpToolCallResult;
     try {
-      toolResult = await this.#mcpGateway.callTool(
+      toolResult = await this.#withLeaseKeepalive(
         {
-          callId,
-          toolName: decision.toolName,
-          arguments: toolArgs,
-          idempotencyKey: callId,
+          input: ctx.input,
+          claim: ctx.claim,
+          nextHeartbeatSeq: () => {
+            ctx.heartbeatSeq += 1;
+            return ctx.heartbeatSeq;
+          },
         },
-        ctx.input.signal,
+        () =>
+          this.#mcpGateway.callTool(
+            {
+              callId,
+              toolName: decision.toolName,
+              arguments: toolArgs,
+              idempotencyKey: callId,
+            },
+            ctx.input.signal,
+          ),
       );
     } catch (err: unknown) {
       if (isAbortError(err) || ctx.input.signal?.aborted) {
@@ -1889,19 +2004,30 @@ export class AgentHarness {
 
     let receipt: ExternalActionDispatchReceipt;
     try {
-      receipt = await actionAdapter.dispatch(
+      receipt = await this.#withLeaseKeepalive(
         {
-          companyId: ctx.input.companyId,
-          taskId: ctx.claim.taskId,
-          stepId: ctx.claim.stepId,
-          runId: ctx.claim.runId,
-          actionIntentId: recorded.actionIntentId,
-          dispatchAttemptId,
-          capabilityRef: liveIntent.capabilityRef,
-          businessKey: liveIntent.businessKey,
-          params: liveIntent.params,
+          input: ctx.input,
+          claim: ctx.claim,
+          nextHeartbeatSeq: () => {
+            ctx.heartbeatSeq += 1;
+            return ctx.heartbeatSeq;
+          },
         },
-        ctx.input.signal,
+        () =>
+          actionAdapter.dispatch(
+            {
+              companyId: ctx.input.companyId,
+              taskId: ctx.claim.taskId,
+              stepId: ctx.claim.stepId,
+              runId: ctx.claim.runId,
+              actionIntentId: recorded.actionIntentId,
+              dispatchAttemptId,
+              capabilityRef: liveIntent.capabilityRef,
+              businessKey: liveIntent.businessKey,
+              params: liveIntent.params,
+            },
+            ctx.input.signal,
+          ),
       );
     } catch (dispatchErr: unknown) {
       const rawMessage =

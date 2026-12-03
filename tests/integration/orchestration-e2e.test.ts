@@ -7188,4 +7188,261 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
       expect(descDiag['executedModelId']).toBe('verified-describe-model');
     });
   }, 120_000);
+
+  it('reserves multi-turn budget headroom so steps exceeding single-call estimate do not freeze funded envelopes while real overspend still freezes', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const bus = new CommandBus(pool);
+      const artifactStore = new LocalArtifactStore(
+        join(tempRoot, `budget-headroom-${randomUUID()}`),
+      );
+      const mcpGateway = new ManagedMcpGateway();
+
+      const co = await bootstrapCompany(pool, {
+        companyName: 'Budget Headroom Co',
+        founderName: 'Founder Lin',
+        capMicroUsd: microUsd(50_000_000n),
+        quotaPolicy: { maxAgents: 8, maxRequests: 10, maxQueued: 20, maxWaitMs: 10_000 },
+        idempotencyKey: `boot-headroom:${randomUUID()}`,
+      });
+      await createPrincipal(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `headroom-worker:${randomUUID()}`,
+        kind: 'service',
+        name: 'Headroom Worker',
+        permissions: [
+          'org.request.route',
+          'usage.settle',
+          'action.reconcile',
+          'step.claim',
+          'step.result.submit',
+          'view.query',
+        ],
+      });
+      const fundedEnv = await openEnvelope(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `headroom-funded-env:${randomUUID()}`,
+        accountId: co.budgetAccountId,
+        label: 'Funded $1 Envelope',
+        capMicroUsd: microUsd(1_000_000n),
+      });
+      await pool.query(
+        `INSERT INTO opc.provider_account (company_id, id, provider_name, account_fingerprint, credential_ref, status)
+         VALUES ($1, $2, 'headroom-gw', $3, 'env://OPC_MODEL_API_KEY', 'ACTIVE')`,
+        [co.companyId, randomUUID(), `headroom-gw:${co.companyId}`],
+      );
+
+      let turn = 0;
+      const multiTurnGateway: ModelGatewayPort = {
+        describe: () => ({
+          providerId: 'headroom-gw',
+          modelId: 'headroom-t2',
+          supportsStreaming: true,
+          supportsJsonMode: true,
+          supportsToolCalls: true,
+          maxContextTokens: 32_000,
+          maxOutputTokens: 2_048,
+        }),
+        async *invokeStream(): AsyncIterable<ModelStreamEvent> {
+          turn += 1;
+          if (turn === 1) {
+            const callJson = JSON.stringify({
+              type: 'call_tool',
+              toolName: 'text.dedupe_lines',
+              args: { text: 'line1\nline2\nline1' },
+            });
+            yield { type: 'chunk', delta: callJson, index: 0 };
+            yield {
+              type: 'done',
+              finishReason: 'stop',
+              fullText: callJson,
+              usage: {
+                inputTokens: 1_200,
+                outputTokens: 600,
+                costMicroUsd: nonNegativeMicroUsd(12_000n),
+              },
+              usageReported: true,
+            };
+            return;
+          }
+          const doneJson = JSON.stringify({
+            type: 'complete',
+            summary: 'Multi-turn step finished without freezing envelope.',
+            outputText: 'Final deliverable after tool call and second model iteration.',
+          });
+          yield { type: 'chunk', delta: doneJson, index: 0 };
+          yield {
+            type: 'done',
+            finishReason: 'stop',
+            fullText: doneJson,
+            usage: {
+              inputTokens: 1_500,
+              outputTokens: 900,
+              costMicroUsd: nonNegativeMicroUsd(13_000n),
+            },
+            usageReported: true,
+          };
+        },
+      };
+
+      const headroomProfiles: ExecutionProfileCandidate[] = [
+        {
+          profileId: 'headroom-t2-profile',
+          supportedTiers: ['T1', 'T2', 'T3', 'T4', 'T5'],
+          modelId: 'headroom-t2',
+          providerId: 'headroom-gw',
+          dataRegions: ['us-east-1', 'local'],
+          capabilities: ['streaming', 'json_mode', 'tool_calls'],
+          maxSensitivity: 'confidential',
+          qualityScore: 92,
+          expectedLatencyMs: 250,
+          // Single-call estimate is $0.001, while actual 2-turn spend is $0.025 (25x).
+          expectedModelCostMicroUsd: microUsd(1_000n),
+        },
+      ];
+
+      const rt = new OpcServerBackgroundRuntime({
+        pool,
+        bus,
+        artifactStore,
+        modelGateway: multiTurnGateway,
+        mcpGateway,
+        options: { enabled: true, autoStart: false, profileCandidates: headroomProfiles },
+      });
+
+      const task = await createTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `headroom-task:${randomUUID()}`,
+        title: 'Multi-Turn Budget Headroom Task',
+        envelopeId: fundedEnv.result.envelopeId,
+        steps: [{ stepKey: 's1', title: 'Multi-turn research step', executionTier: 'T2' }],
+      });
+      await transitionTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        taskId: task.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: `headroom-task-ready:${randomUUID()}`,
+      });
+
+      const tickRes = await rt.tick();
+      expect(tickRes.errors).toEqual([]);
+      expect(tickRes.executedSteps).toBe(1);
+      expect(turn).toBe(2);
+
+      const stepRow = (
+        await pool.query<{ status: string }>(
+          'SELECT status FROM opc.step WHERE company_id = $1 AND id = $2',
+          [co.companyId, task.result.steps[0]!.stepId],
+        )
+      ).rows[0]!;
+      expect(stepRow.status).toBe('VERIFYING');
+
+      const envRow = (
+        await pool.query<{
+          frozen: boolean;
+          held: string;
+          actual: string;
+          free: string;
+          net_overspend: string;
+        }>(
+          `SELECT frozen, held, actual, free, net_overspend
+           FROM opc.envelope
+           WHERE company_id = $1 AND id = $2`,
+          [co.companyId, fundedEnv.result.envelopeId],
+        )
+      ).rows[0]!;
+      expect(envRow.frozen).toBe(false);
+      expect(envRow.held).toBe('0');
+      expect(envRow.actual).toBe('25000');
+      expect(envRow.free).toBe('975000');
+      expect(envRow.net_overspend).toBe('0');
+
+      const frozenEvents = await pool.query<{ c: string }>(
+        `SELECT COUNT(*) AS c
+         FROM opc.outbox_event
+         WHERE company_id = $1
+           AND event_type = 'budget.envelope_frozen'
+           AND aggregate_id = $2`,
+        [co.companyId, fundedEnv.result.envelopeId],
+      );
+      expect(Number(frozenEvents.rows[0]!.c)).toBe(0);
+
+      // Verify real overspend on a tiny $0.005 envelope STILL freezes and records net_overspend.
+      const tinyEnv = await openEnvelope(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `headroom-tiny-env:${randomUUID()}`,
+        accountId: co.budgetAccountId,
+        label: 'Tiny $0.005 Envelope',
+        capMicroUsd: microUsd(5_000n),
+      });
+      const overspendGateway: ModelGatewayPort = {
+        describe: multiTurnGateway.describe,
+        async *invokeStream(): AsyncIterable<ModelStreamEvent> {
+          const doneJson = JSON.stringify({
+            type: 'complete',
+            summary: 'Overspent tiny envelope.',
+            outputText: 'Overspend deliverable.',
+          });
+          yield { type: 'chunk', delta: doneJson, index: 0 };
+          yield {
+            type: 'done',
+            finishReason: 'stop',
+            fullText: doneJson,
+            usage: {
+              inputTokens: 1_000,
+              outputTokens: 500,
+              costMicroUsd: nonNegativeMicroUsd(8_000n),
+            },
+            usageReported: true,
+          };
+        },
+      };
+      const rtOverspend = new OpcServerBackgroundRuntime({
+        pool,
+        bus,
+        artifactStore,
+        modelGateway: overspendGateway,
+        mcpGateway,
+        options: { enabled: true, autoStart: false, profileCandidates: headroomProfiles },
+      });
+      const tinyTask = await createTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `headroom-tiny-task:${randomUUID()}`,
+        title: 'Tiny Envelope True Overspend Task',
+        envelopeId: tinyEnv.result.envelopeId,
+        steps: [{ stepKey: 's1', title: 'Overspending step', executionTier: 'T2' }],
+      });
+      await transitionTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        taskId: tinyTask.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: `headroom-tiny-ready:${randomUUID()}`,
+      });
+
+      const tinyTick = await rtOverspend.tick();
+      expect(tinyTick.errors).toEqual([]);
+      expect(tinyTick.executedSteps).toBe(1);
+
+      const tinyEnvRow = (
+        await pool.query<{ frozen: boolean; actual: string; free: string; net_overspend: string }>(
+          `SELECT frozen, actual, free, net_overspend
+           FROM opc.envelope
+           WHERE company_id = $1 AND id = $2`,
+          [co.companyId, tinyEnv.result.envelopeId],
+        )
+      ).rows[0]!;
+      expect(tinyEnvRow.frozen).toBe(true);
+      expect(tinyEnvRow.actual).toBe('5000');
+      expect(tinyEnvRow.free).toBe('0');
+      expect(tinyEnvRow.net_overspend).toBe('3000');
+    });
+  }, 60_000);
 });
