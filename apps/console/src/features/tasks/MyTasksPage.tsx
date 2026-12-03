@@ -191,6 +191,19 @@ export function MyTasksPage({ filter: propFilter }: MyTasksPageProps) {
   const archiveAbortRef = useRef<AbortController | null>(null);
   const archiveReqSeqRef = useRef<number>(0);
 
+  const evictArchiveResults = useCallback(() => {
+    archiveAbortRef.current?.abort();
+    archiveAbortRef.current = null;
+    archiveReqSeqRef.current += 1;
+    setArchiveItems([]);
+    setArchiveTotal(0);
+    setArchiveOffset(0);
+    setArchiveHasMore(false);
+    setArchiveLoading(false);
+    setArchiveLoadingMore(false);
+    setArchiveSearched(false);
+  }, []);
+
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
@@ -206,21 +219,21 @@ export function MyTasksPage({ filter: propFilter }: MyTasksPageProps) {
   useEffect(() => {
     manualHydrationAbortRef.current?.abort();
     manualHydrationAbortRef.current = null;
-    archiveAbortRef.current?.abort();
-    archiveAbortRef.current = null;
-    archiveReqSeqRef.current += 1;
+    evictArchiveResults();
     setArchiveQueryInput('');
     setActiveArchiveQuery('');
-    setArchiveItems([]);
-    setArchiveTotal(0);
-    setArchiveOffset(0);
-    setArchiveHasMore(false);
-    setArchiveLoading(false);
-    setArchiveLoadingMore(false);
     setArchiveError(null);
     setArchiveForbidden(false);
-    setArchiveSearched(false);
-  }, [sessionGen]);
+  }, [evictArchiveResults, sessionGen]);
+
+  useEffect(() => {
+    if (!coreForbidden) {
+      return;
+    }
+    evictArchiveResults();
+    setArchiveError(null);
+    setArchiveForbidden(true);
+  }, [coreForbidden, evictArchiveResults]);
 
   const activeFilter: MyTaskFilterBucket =
     route.space === 'workspace' && route.page === 'tasks'
@@ -430,7 +443,7 @@ export function MyTasksPage({ filter: propFilter }: MyTasksPageProps) {
   const runArchiveSearch = useCallback(
     async (query: string, offset: number, append: boolean): Promise<void> => {
       const reqGen = getLiveSessionGen();
-      if (token.trim().length === 0) {
+      if (coreForbidden || token.trim().length === 0) {
         return;
       }
       const trimmedQuery = query.trim();
@@ -499,6 +512,7 @@ export function MyTasksPage({ filter: propFilter }: MyTasksPageProps) {
           err instanceof OpcApiError &&
           (err.status === 403 || err.code === 'FORBIDDEN')
         ) {
+          evictArchiveResults();
           setArchiveForbidden(true);
           setArchiveError(
             '当前账号无权执行跨全量任务会话检索（HTTP 403，需人工负责人会话权限），您的登录会话保持有效。',
@@ -520,7 +534,7 @@ export function MyTasksPage({ filter: propFilter }: MyTasksPageProps) {
         }
       }
     },
-    [getLiveSessionGen, handleUnauthorized, token],
+    [coreForbidden, evictArchiveResults, getLiveSessionGen, handleUnauthorized, token],
   );
 
   const handleArchiveSubmit = useCallback(
@@ -532,21 +546,12 @@ export function MyTasksPage({ filter: propFilter }: MyTasksPageProps) {
   );
 
   const handleArchiveClear = useCallback(() => {
-    archiveAbortRef.current?.abort();
-    archiveAbortRef.current = null;
-    archiveReqSeqRef.current += 1;
+    evictArchiveResults();
     setArchiveQueryInput('');
     setActiveArchiveQuery('');
-    setArchiveItems([]);
-    setArchiveTotal(0);
-    setArchiveOffset(0);
-    setArchiveHasMore(false);
-    setArchiveLoading(false);
-    setArchiveLoadingMore(false);
     setArchiveError(null);
     setArchiveForbidden(false);
-    setArchiveSearched(false);
-  }, []);
+  }, [evictArchiveResults]);
 
   const hasActiveFilters = searchQuery.trim().length > 0 || activeFilter !== 'all';
 
@@ -623,7 +628,7 @@ export function MyTasksPage({ filter: propFilter }: MyTasksPageProps) {
           title="未检索到匹配的任务会话"
           description="请尝试更换关键词，或清空关键词后点击「搜索全量任务」浏览全量记录。"
         />
-      ) : archiveItems.length > 0 ? (
+      ) : !archiveForbidden && !coreForbidden && archiveItems.length > 0 ? (
         <>
           <ul
             className="td-superseded-list"
@@ -762,15 +767,12 @@ export function MyTasksPage({ filter: propFilter }: MyTasksPageProps) {
 
       {/* Top-level permission / core fetch states */}
       {coreForbidden ? (
-        <>
-          <ErrorState
-            title="暂无任务列表查看权限"
-            message={coreError ?? '当前账号缺少查看工作区任务概览的权限，请联系管理员确认授权。'}
-            onRetry={() => void refreshCore(getLiveSessionGen())}
-            retryLabel="重新检查权限"
-          />
-          {archiveSearchSection}
-        </>
+        <ErrorState
+          title="暂无任务列表查看权限"
+          message={coreError ?? '当前账号缺少查看工作区任务概览的权限，请联系管理员确认授权。'}
+          onRetry={() => void refreshCore(getLiveSessionGen())}
+          retryLabel="重新检查权限"
+        />
       ) : overview === null && coreError !== null ? (
         <ErrorState
           title="任务列表加载失败"

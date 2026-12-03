@@ -112,7 +112,7 @@ export interface WorkspaceDataContextValue {
 
   readonly refreshCore: (expectedSessionGen?: number) => Promise<void>;
   readonly markGuardStale: (expectedSessionGen?: number) => void;
-  readonly applyGuardUpdate: (update: GuardUpdateInput, expectedSessionGen?: number) => void;
+  readonly applyGuardUpdate: (update: GuardUpdateInput, expectedSessionGen?: number) => boolean;
 
   readonly userDeliverablesByTask: Readonly<Record<string, TaskDeliverablesUserDto>>;
   readonly opsDeliverablesByTask: Readonly<Record<string, TaskDeliverablesOpsDto>>;
@@ -1047,10 +1047,10 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
   );
 
   const applyGuardUpdate = useCallback(
-    (update: GuardUpdateInput, expectedSessionGen?: number): void => {
+    (update: GuardUpdateInput, expectedSessionGen?: number): boolean => {
       const liveSessionGen = getLiveSessionGen();
       if (expectedSessionGen !== undefined && expectedSessionGen !== liveSessionGen) {
-        return;
+        return false;
       }
       const {
         token: reqToken,
@@ -1064,7 +1064,7 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
         reqToken.length === 0 ||
         reqSessionGen !== liveSessionGen
       ) {
-        return;
+        return false;
       }
 
       const hasFiniteEpochs =
@@ -1082,7 +1082,7 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
         )
       ) {
         void refreshCore(reqSessionGen);
-        return;
+        return false;
       }
 
       if (hasFiniteEpochs) {
@@ -1123,6 +1123,8 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
         overviewRef.current = patched;
         return patched;
       });
+
+      return true;
     },
     [getLiveSessionGen, refreshCore],
   );

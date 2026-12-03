@@ -393,7 +393,7 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
         return;
       }
       setStopDialogOpen(false);
-      applyGuardUpdate(
+      const applied = applyGuardUpdate(
         {
           stopped: res.stopped,
           stopEpoch: res.stopEpoch,
@@ -401,11 +401,18 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
         },
         reqGen,
       );
-      setFeedback({
-        tone: 'warning',
-        text: `StopCompany 已执行（stopEpoch=${res.stopEpoch}, recoveryEpoch=${res.recoveryEpoch}）：已原子置位 stopped=${String(res.stopped)}，正在同步服务端最新守卫状态。`,
-      });
-      void refreshCore(reqGen);
+      if (applied) {
+        setFeedback({
+          tone: 'warning',
+          text: `StopCompany 已执行（stopEpoch=${res.stopEpoch}, recoveryEpoch=${res.recoveryEpoch}）：已原子置位 stopped=${String(res.stopped)}，正在同步服务端最新守卫状态。`,
+        });
+        await refreshCore(reqGen);
+      } else {
+        setFeedback({
+          tone: 'info',
+          text: '检测到更新的守卫纪元，正在同步最新公司状态…',
+        });
+      }
     } catch (err: unknown) {
       if (getLiveSessionGen() !== reqGen) {
         return;
@@ -479,7 +486,7 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
         return;
       }
       closeRearmDialog();
-      applyGuardUpdate(
+      const applied = applyGuardUpdate(
         {
           stopped: res.stopped,
           stopEpoch: res.stopEpoch,
@@ -487,11 +494,18 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
         },
         reqGen,
       );
-      setFeedback({
-        tone: 'success',
-        text: `RearmCompany 已通过 CAS 核验（expected stopEpoch=${expectedStopEpoch}, recoveryEpoch=${expectedRecoveryEpoch} → 新纪元 stopEpoch=${res.stopEpoch}, recoveryEpoch=${res.recoveryEpoch}），公司已恢复运行。`,
-      });
-      void refreshCore(reqGen);
+      if (applied) {
+        setFeedback({
+          tone: 'success',
+          text: `RearmCompany 已通过 CAS 核验（expected stopEpoch=${expectedStopEpoch}, recoveryEpoch=${expectedRecoveryEpoch} → 新纪元 stopEpoch=${res.stopEpoch}, recoveryEpoch=${res.recoveryEpoch}），公司已恢复运行。`,
+        });
+        await refreshCore(reqGen);
+      } else {
+        setFeedback({
+          tone: 'info',
+          text: '检测到更新的守卫纪元，正在同步最新公司状态…',
+        });
+      }
     } catch (err: unknown) {
       if (getLiveSessionGen() !== reqGen) {
         return;

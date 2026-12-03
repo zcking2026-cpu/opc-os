@@ -591,7 +591,7 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
     refreshing,
   ]);
 
-  // ── Scoped Fetch 1: Recent Authorized Events (activeSubTab === 'overview') ──
+  // ── Scoped Fetch 1: Recent Authorized Events (category mount) ──
   const overviewEventSeq = overview?.guard.eventSeq;
 
   const fetchEventsScoped = useCallback(async (): Promise<void> => {
@@ -666,12 +666,7 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
   const overviewReadyForEvents = overview !== null || coreError !== null || coreForbidden;
 
   useEffect(() => {
-    if (
-      activeSubTab !== 'overview' ||
-      token.length === 0 ||
-      session === null ||
-      !overviewReadyForEvents
-    ) {
+    if (token.length === 0 || session === null || !overviewReadyForEvents) {
       return;
     }
     void fetchEventsScoped();
@@ -680,7 +675,6 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
       eventsAbortRef.current = null;
     };
   }, [
-    activeSubTab,
     fetchEventsScoped,
     overviewReadyForEvents,
     refreshTrigger,

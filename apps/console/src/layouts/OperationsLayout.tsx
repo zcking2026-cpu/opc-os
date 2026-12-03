@@ -266,7 +266,7 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
     readonly message: string;
   } | null>(null);
   const [guardBannerNotice, setGuardBannerNotice] = useState<{
-    readonly tone: 'warning' | 'danger';
+    readonly tone: 'info' | 'warning' | 'danger';
     readonly title: string;
     readonly message: string;
   } | null>(null);
@@ -411,8 +411,7 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
       }
       setControlModal(null);
       setGuardModalError(null);
-      setGuardBannerNotice(null);
-      applyGuardUpdate(
+      const applied = applyGuardUpdate(
         {
           stopped: res.stopped,
           stopEpoch: res.stopEpoch,
@@ -420,8 +419,20 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
         },
         reqGen,
       );
-      void refreshCore(reqGen);
-      triggerOpsRefresh();
+      if (applied) {
+        setGuardBannerNotice(null);
+        await refreshCore(reqGen);
+        if (getLiveSessionGen() === reqGen) {
+          triggerOpsRefresh();
+        }
+      } else {
+        setGuardBannerNotice({
+          tone: 'info',
+          title: 'GUARD STATE SYNCING',
+          message: '检测到更新的守卫纪元，正在同步最新公司状态…',
+        });
+        triggerOpsRefresh();
+      }
     } catch (err: unknown) {
       if (getLiveSessionGen() !== reqGen) {
         return;
@@ -505,8 +516,7 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
         return;
       }
       closeRearmModal();
-      setGuardBannerNotice(null);
-      applyGuardUpdate(
+      const applied = applyGuardUpdate(
         {
           stopped: res.stopped,
           stopEpoch: res.stopEpoch,
@@ -514,8 +524,20 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
         },
         reqGen,
       );
-      void refreshCore(reqGen);
-      triggerOpsRefresh();
+      if (applied) {
+        setGuardBannerNotice(null);
+        await refreshCore(reqGen);
+        if (getLiveSessionGen() === reqGen) {
+          triggerOpsRefresh();
+        }
+      } else {
+        setGuardBannerNotice({
+          tone: 'info',
+          title: 'GUARD STATE SYNCING',
+          message: '检测到更新的守卫纪元，正在同步最新公司状态…',
+        });
+        triggerOpsRefresh();
+      }
     } catch (err: unknown) {
       if (getLiveSessionGen() !== reqGen) {
         return;
@@ -906,9 +928,13 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
             {guardBannerNotice !== null ? (
               <div
                 className={`ops-banner ${
-                  guardBannerNotice.tone === 'danger' ? 'ops-banner--stopped' : 'ops-banner--error'
+                  guardBannerNotice.tone === 'danger'
+                    ? 'ops-banner--stopped'
+                    : guardBannerNotice.tone === 'info'
+                      ? 'ops-banner--syncing'
+                      : 'ops-banner--error'
                 }`}
-                role="alert"
+                role={guardBannerNotice.tone === 'info' ? 'status' : 'alert'}
               >
                 <div className="ops-banner-content">
                   <span className="ops-banner-title">{guardBannerNotice.title}</span>

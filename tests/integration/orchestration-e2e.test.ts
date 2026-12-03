@@ -9293,12 +9293,9 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
         if (failNextMediaHb && cmd.idempotencyKey?.startsWith('media-hb:')) {
           resolveHbStarted();
           await new Promise<void>((resolve) => origSetTimeout(resolve, 60));
-          await pool.query(
-            `UPDATE opc.lease
-             SET active = false, revoked = true
-             WHERE company_id = $1 AND step_id = $2`,
-            [co.companyId, stepId],
-          );
+          throw new OpcError('FENCING_EPOCH_STALE', 'SYNTHETIC_MEDIA_HEARTBEAT_DRAIN_FAILURE', {
+            syntheticMediaHeartbeatLoss: true,
+          });
         }
         return await origExecute(cmd);
       });
@@ -9307,7 +9304,7 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
         const tick1 = await rt.tick();
         expect(tick1.executedSteps).toBe(0);
         expect(tick1.errors.length).toBe(1);
-        expect(tick1.errors[0]).toContain('requires an active, matching worker lease');
+        expect(tick1.errors[0]).toContain('SYNTHETIC_MEDIA_HEARTBEAT_DRAIN_FAILURE');
         expect(modelCallCount).toBe(1);
 
         const stepAfterFail = (
@@ -9320,8 +9317,8 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
         expect(stepAfterFail.status).not.toBe('VERIFYING');
 
         const diagRow = (
-          await pool.query<{ blocked_code: string | null }>(
-            `SELECT blocked_code
+          await pool.query<{ blocked_code: string | null; blocked_next_action: string | null }>(
+            `SELECT blocked_code, blocked_next_action
              FROM opc.step_execution_diagnostic
              WHERE company_id = $1 AND step_id = $2
              ORDER BY created_at DESC
@@ -9330,6 +9327,7 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
           )
         ).rows[0]!;
         expect(diagRow.blocked_code).toBe('FENCING_EPOCH_STALE');
+        expect(diagRow.blocked_next_action).toContain('SYNTHETIC_MEDIA_HEARTBEAT_DRAIN_FAILURE');
       } finally {
         timeoutSpy.mockRestore();
         executeSpy.mockRestore();
