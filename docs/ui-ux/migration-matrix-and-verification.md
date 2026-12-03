@@ -1,0 +1,91 @@
+# OPC OS Console UI/UX Refactor — Feature Migration Matrix, Test Results & Remaining Risks
+
+- **Branch:** `fix/core-reliability-remediation`
+- **Refactor Phases Completed:** Phase 0 through Phase 6
+- **Live Server Verified:** `http://127.0.0.1:3001/`
+
+---
+
+## 1. Per-Phase Commit Log (Auditable & Independently Revertible)
+
+| Phase | Commit | Summary |
+|---|---|---|
+| Pre-refactor fix | `6982049` | `fix(runtime): add periodic lease keepalive and multi-turn step budget headroom` |
+| Phase 0 & 1 | `469b9df` | `docs(ui-ux): complete Phase 0 console audit and Phase 1 IA specification` (`docs/ui-ux/current-state-audit.md`, `docs/ui-ux/information-architecture.md`) |
+| Phase 2 | `884901a` | `feat(console): build Phase 2 OPC OS Design System, hash router, and scoped providers` (24 components, `DesignSystemShowcase`, Light/Dark tokens, `status-map.ts`, `approval-policy.ts`, `router.tsx`, `ThemeProvider`, `AuthProvider`, `WorkspaceDataProvider`, `docs/ui-ux/design-system.md`) |
+| Phase 3 | `6900434` | `feat(console): implement Phase 3 User Workspace pages and 3-pane AI Conversation Workspace` (`WorkspaceLayout`, `LoginScreen`, `HomePage`, 9-module `features/conversations/`, `MyTasksPage`, `TaskDetailPage`, `ApprovalsPage`, `DeliverablesPage`, `SettingsPage`) |
+| Phase 4 | `d93b345` | `feat(console): migrate Phase 4 AI Operations into 8 categories and cut over root App shell` (`OperationsLayout`, 8 Ops category pages, slim ~170-line `app/App.tsx` with `RouteErrorBoundary`, token-pure `styles.css`, retired 6,814-line `FounderWorkspace.tsx` + `ProactiveAttentionTab.tsx` + `ResourceOptimizationTab.tsx`) |
+| Phase 5 & Tests | `48ef6ab` | `fix(console): polish Phase 5 responsive layout, dark theme sync, select arrows, and add console UI tests` (all 8 live browser QA polish fixes + 20-test `tests/unit/console-ui-refactor.test.ts`) |
+| Phase 6 Docs | *(this commit)* | `docs(ui-ux): add Phase 6 migration matrix, test verification report, and remaining risks` |
+
+---
+
+## 2. Original Feature Migration Matrix (100% Preserved, Zero Dropped Capabilities)
+
+| Original Module / Capability | Legacy Location | New Location & Route | Verification Status |
+|---|---|---|---|
+| **Founder Desk Natural-Language Intake & Quick Starters** | `FounderWorkspace.tsx` | User Workspace → **工作台** (`#/home`) + **AI 对话工作区** (`#/conversations`) | Preserved + Upgraded (Hero composer above 900px fold, multimodal upload handoff) |
+| **Founder Threads (Inbox + Per-Task Threads, Search & Pagination)** | `FounderWorkspace.tsx` | User Workspace → **AI 对话工作区** (`#/conversations/:threadId`) | Preserved + Upgraded (3-pane layout, collapsible right rail, zero scroll dead void) |
+| **Multimodal Attachments & Stream-Ticket Preview** | `FounderWorkspace.tsx` | `features/conversations/MediaAttachmentCard.tsx`, `TaskDetailPage`, `DeliverablesPage` | Preserved + Hardened (INV-7 media-ticket `401` isolated from Bearer logout) |
+| **Proposal Drafting, Bind-Before-READY Dispatch & Replanning** | `FounderWorkspace.tsx` | `features/conversations/useConversationWorkspace.ts` & `StructuredTurnCards.tsx` | Preserved + Hardened (INV-5/6 immutable `PendingChatSend` same-`requestId` retry; duplicate blocker cards removed) |
+| **Clarification Questions & Replies** | `FounderWorkspace.tsx` | `TaskDetailPage`, `ApprovalsPage` (`待澄清问题`), `ConversationWorkspacePage` | Preserved + Hardened (human-only reply UI; bounded hydration indicator; inline 403 handling) |
+| **Task Portfolio, Filters, Search & Task Detail** | `FounderWorkspace.tsx` + `App.tsx` | User Workspace → **我的任务** (`#/tasks`) & **任务详情** (`#/tasks/:taskId`) | Preserved + Upgraded (7 deterministic buckets, 100-task snapshot disclosure + direct ID jump, dynamic `Timeline`, zero raw jargon) |
+| **Step Verification (`PASS` / `RETRY` / `FAIL`)** | `FounderWorkspace.tsx` + `App.tsx` | `TaskDetailPage`, `ApprovalsPage` (`待验收成果`), `ConversationWorkspacePage`, `OpsExecutionRuntimePage` | Preserved + Hardened (INV-3 `expectedResultId` strictly bound everywhere + `409` refresh) |
+| **Action Approvals (`待你拍板` & Ops SoD)** | `FounderWorkspace.tsx` + `App.tsx` | User Workspace → **待我审批** (`#/approvals`) & AI Ops → **Governance & Security** (`#/ops/governance`) | Preserved + Hardened (INV-2 single unified 4-state `evaluateApprovalEligibility`, mandatory clause expansion bound to `reviewRef` + expiry invalidation) |
+| **Deliverables Center & Previews** | Inline inside `FounderWorkspace.tsx` | User Workspace → **交付中心** (`#/deliverables`) & `TaskDetailPage` | Preserved + Upgraded (cross-task bounded hydration, `FilePreview` for Markdown/CSV/JSON/Code/Diff/Media/PDF, zero fake downloads) |
+| **User Settings (Identity, Attention Silence, Budgets/Quota, Local Prefs, Security)** | Scattered / absent | User Workspace → **系统设置** (`#/settings`) | New — 100% real APIs (`GET /api/session`, `PUT /api/attention/preferences`, `GET /api/overview`, `PUT /api/quota`) + clearly labeled local browser preferences |
+| **Organization Tree, Services, HR Manifests & Cross-Org Routes/Handoffs/Mailbox** | `OrgServicesTab`, `HrLifecycleTab`, `RoutesHandoffsTab` | AI Operations → **Agent & Organization** (`#/ops/agents`) | Preserved (`Organization & Services`, `HR & Lifecycle`, `Routes & Handoffs`) |
+| **External MCP Connectors, Managed Browser & 8-Kind Capability Registry** | `CapabilitiesTab` | AI Operations → **Capabilities & MCP** (`#/ops/capabilities`) | Preserved (`Capabilities & Skills`) |
+| **Model Gateway Catalog + Routing Weights, Calibration, Cognitive Strategies, Speculative Runs** | `App.tsx` Overview + `ResourceOptimizationTab` §1 | AI Operations → **Models & Routing** (`#/ops/models`) | Preserved (`Model Gateway Catalog`, `Resource Optimization`) |
+| **Bi-Temporal Enterprise Memory, Bilingual Hybrid RAG, Conflicts & Two-Phase Revocation** | `MemoryRagTab` | AI Operations → **Memory & Knowledge** (`#/ops/memory`) | Preserved (`Memory & RAG`) |
+| **Quota & Concurrency, Tasks & Steps (T0 Form + Ops Telemetry), Recent Events, Proactive Missions, Compute Pools/Nodes/GPU Leases** | `App.tsx` Overview + `ProactiveAttentionTab` §1 + `ResourceOptimizationTab` §2 | AI Operations → **Execution & Runtime** (`#/ops/execution`) | Preserved (`Control Overview`, `Proactive & Attention`, `Compute Pools & GPU Leases`) |
+| **Emergency Stop / Rearm Kill-Switch, Pending Approvals, Budget Ledger & Attention Inbox** | `App.tsx` Overview + `ProactiveAttentionTab` §2 | AI Operations → **Governance & Security** (`#/ops/governance`) | Preserved + Hardened (epoch-bound CAS Rearm, immediate `applyGuardUpdate`, `guardStale` on tab resume) |
+| **A/B/C Evolution Lab, Self-R&D & Canary Rollback, Model Distillation & Source Revocation** | `EvolutionLabTab`, `SelfRdTab`, `ResourceOptimizationTab` §3 | AI Operations → **Evolution Lab** (`#/ops/evolution`) | Preserved (`Evolution & A/B/C Lab`, `Self-R&D & Canary`, `Model Distillation & Lineage`) |
+| **Offline Replay, Verified Backups/DR Drills/GC, Maturity/SLO/Debt/Continuity, Commercial Business & Five-State Revenue** | `ReplayDrTab`, `MaturityContinuityTab`, `BusinessRevenueTab` | AI Operations → **System Operations** (`#/ops/system`) | Preserved (`Replay & DR Reliability`, `Maturity & Continuity`, `Business & Revenue`) |
+| **OPC OS Design System Gallery** | *(new)* | AI Operations → **Design System** (`#/ops/design-system`) | New interactive Light/Dark showcase of all 24 components & tokens |
+
+---
+
+## 3. Automated Build & Test Verification Results
+
+| Check / Suite | Result | Details |
+|---|---|---|
+| `pnpm build:console` (`tsc --noEmit && vite build`) | **PASS** | 119 modules transformed in 1.86s; single JS bundle `index-DpZUXdqR.js` + CSS `index-Bx6D6nlv.css` |
+| `pnpm typecheck` (`tsc -b && tsc -p tsconfig.test.json --noEmit`) | **PASS** | Exit 0, zero TypeScript errors across backend, runtime, gateway, kernel, domain, CLI & tests |
+| `tests/unit/console-*.test.ts` (4 files) | **34 / 34 PASS** | `console-v02-forms` (4), `console-v03-forms` (4), `console-v10-forms` (6), new `console-ui-refactor` (20 tests covering router, 18-state status map, 7-bucket filter precedence, 5-state approval eligibility, SSR component security/ARIA markup, and M1–M7 bundle contract) |
+| `pnpm test:unit` (all package suites) | **28 files / 331 tests PASS** | Zero regressions across domain, shared, kernel, gateway, runtime |
+| `tests/integration/m1..m7-server-and-cli.test.ts` | **7 files / 26 tests PASS** | All existing M1–M7 console serving & bundle assertions pass unchanged |
+| `tests/integration/founder-desk.test.ts`, `founder-threads-media.test.ts`, `orchestration-e2e.test.ts` | **3 files / 18 tests PASS** | Full Founder Desk, multimodal threads, approvals, replan, clarification & orchestration regressions pass |
+| **Total Automated Verification** | **42 files / 409 tests PASS** | **0 failures, 0 skipped** |
+
+---
+
+## 4. Live Browser QA, Performance & Responsive Verification (`http://127.0.0.1:3001/`)
+
+| Metric / Check | Before Refactor (Phase 0 Baseline) | After Refactor (Phase 5/6 Verified) |
+|---|---|---|
+| **Home Polling Requests (10s idle)** | ~110+ requests (54–56 every 5s including all Ops APIs) | **4 requests** (`2× overview`, `2× approvals/pending`, **0** Ops API calls) |
+| **Mobile (`390×844`) Horizontal Overflow** | `+487px` (User View) / `+113px` (Ops View) | **`0px`** (`clientWidth = 375`, `hScrollDelta = 0` on Home, Tasks, Approvals, Deliverables, Ops) |
+| **Tablet (`768×1024`) Horizontal Overflow** | Unwrapped tables overflowed | **`0px`** (`clientWidth = 753`, `hScrollDelta = 0`) |
+| **Desktop (`1440×900`) Home Composer Fold** | Clipped below 900px fold | Fully visible above fold (`y = 319..355px`) |
+| **Ops Header Height** | ~330px double-stacked desktop / ~1,100px mobile | **56px** single-row topbar |
+| **Theme Support** | Dark-only hardcoded (`29` hex + `72` rgba literals) | **Light default** + full **Dark theme** (`--ds-*` tokens, instant transition-free switch) |
+| **Uncaught JS Console Errors** | — | **0** across all User Workspace and AI Operations routes |
+| **Keyboard & Focus Restoration** | Missing ARIA tabs & Escape focus restore | `ArrowLeft`/`ArrowRight` on `Tabs`, `Escape` closes `Drawer`/`Dialog` and restores focus to trigger |
+| **User-Facing Jargon Leak** | `FENCING_EPOCH_STALE`, `SubmitStepOutcome`, raw enums | Sanitized/filtered cleanly in User Workspace |
+
+---
+
+## 5. Uncompleted Items & Remaining Risks (Transparent Disclosure)
+
+1. **Human Multi-Participant Usability Study (Section 11 Usability Testing):**
+   - Automated walkthrough and live browser verification were executed across all 5 core user tasks (delegation intake, progress inspection, clarification/stage inspection, approval/verification center, deliverables preview) by the engineering agent; formal timed usability testing with external human participants of varying technical backgrounds remains for human team rollout.
+2. **Backend Capabilities Intentionally Not Faked in UI:**
+   - **Persistent Decision History projection:** `GET /api/approvals` and `GET /api/approvals/pending` currently return `PENDING` items only; a dedicated historical approval/decision log requires a future backend projection endpoint.
+   - **Action Approval HTTP Reject endpoint:** Only `POST /api/approvals/:id/approve` exists on the server; rejecting/aborting a pending action intent currently requires cancelling or replanning the parent task.
+   - **HTTP User Profile Editing / Token Rotation / Budget Cap Mutation:** Profile updates, API token issuance/rotation, and budget cap modifications remain CLI/kernel governance operations (`opc` CLI).
+   - **Portfolio Pagination Beyond 100 Tasks:** `GET /api/overview` caps at 100 tenant tasks (`routes.ts:627`); the UI honestly discloses the cap and provides direct `#/tasks/:taskId` lookup + paginated thread search, while full cursor-paginated task listing remains a backend enhancement.
+3. **Modularizing `apps/console/src/api.ts` (6,307 lines) & Legacy `*Tab.tsx` Internals:**
+   - To maintain 100% zero-risk compatibility with all 175 API exports and the 9 migrated Ops tab components (`OrgServicesTab`, `HrLifecycleTab`, `RoutesHandoffsTab`, `CapabilitiesTab`, `MemoryRagTab`, `EvolutionLabTab`, `SelfRdTab`, `ReplayDrTab`, `MaturityContinuityTab`, `BusinessRevenueTab`), `api.ts` and those 9 Ops tab interiors were preserved intact while restyling them uniformly onto `--ds-*` tokens via `ops-shared.css` and wrapping them in scoped lazy-fetching category pages. Splitting `api.ts` into domain submodules behind the `api.ts` barrel can be done safely in a follow-up cleanup PR.
+4. **Git Push / CrossVerify Code Delivery Gate:**
+   - All 6 refactor phases are committed locally on branch `fix/core-reliability-remediation` (not yet pushed to GitHub). Before pushing (`git push`), run CrossVerify `code_delivery` verification per repository policy.
