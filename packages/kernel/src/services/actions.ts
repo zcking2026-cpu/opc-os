@@ -3,6 +3,7 @@ import {
   assertActionTransition,
   assertDispatchAttemptTransition,
   evaluateCommandAuthorization,
+  hasActiveGrant,
   type ActionIntentStatus,
   type DispatchAttemptStatus,
   type StepStatus,
@@ -251,6 +252,14 @@ export interface RecordAttemptOutcomeResult {
   readonly reservationId: string | null;
   readonly reservationStatus: ReservationStatus | null;
   readonly outcomeAt: string;
+}
+
+export interface RecordHandedOffAttemptUnknownInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly idempotencyKey: string;
+  readonly dispatchAttemptId: string;
+  readonly errorDetail?: string;
 }
 
 export interface ReconcileFactInput {
@@ -2610,6 +2619,59 @@ export async function markAttemptHandoff(
 }
 
 /**
+ * Reads the locked `opc.reservation` row for an action intent and, when `moveHeldToRisk`
+ * is true and held balance is positive, moves held funds into `AT_RISK` (`held -> risk`).
+ */
+async function syncAttemptReservationOnOutcomeInTx(
+  client: PoolClient,
+  params: {
+    readonly companyId: CompanyId;
+    readonly reservationId: string | null;
+    readonly moveHeldToRisk: boolean;
+  },
+): Promise<{
+  readonly reservationStatus: ReservationStatus | null;
+  readonly events: readonly CommandOutboxEventInput[];
+}> {
+  if (params.reservationId === null) {
+    return { reservationStatus: null, events: [] };
+  }
+
+  const resRow = (
+    await client.query<{
+      readonly status: ReservationStatus;
+      readonly held: string | number;
+    }>(
+      `SELECT status, held
+       FROM opc.reservation
+       WHERE company_id = $1 AND id = $2
+       FOR UPDATE`,
+      [params.companyId, params.reservationId],
+    )
+  ).rows[0];
+  if (resRow === undefined) {
+    return { reservationStatus: null, events: [] };
+  }
+
+  if (
+    params.moveHeldToRisk &&
+    resRow.status === 'HELD' &&
+    parseBigIntColumn(resRow.held, 'reservation.held') > 0n
+  ) {
+    const moved = await moveReservationToRiskInTx(client, {
+      companyId: params.companyId,
+      reservationId: params.reservationId,
+    });
+    return {
+      reservationStatus: moved.result.status,
+      events: moved.events,
+    };
+  }
+
+  return { reservationStatus: resRow.status, events: [] };
+}
+
+/**
  * Records observed outcome of a `dispatch_attempt` (`EFFECT_CONFIRMED | UNKNOWN | NOT_SENT`) under `CommitAction`.
  * - `UNKNOWN`: moves `HANDOFF_MARKED -> UNKNOWN`, `action_intent -> UNKNOWN`, and moves attached `HELD` budget `held -> risk`.
  * - `EFFECT_CONFIRMED`: moves `HANDOFF_MARKED | ACKNOWLEDGED -> EFFECT_CONFIRMED`, `action_intent -> SUCCEEDED`, records immutable `external_effect` when `receiptKey` provided.
@@ -2836,37 +2898,13 @@ export async function recordAttemptOutcome(
         [tx.companyId, intentRow.id, nextIntentStatus],
       );
 
-      let reservationStatus: ReservationStatus | null = null;
-      if (intentRow.reservation_id !== null) {
-        const resRow = (
-          await tx.client.query<{
-            readonly status: ReservationStatus;
-            readonly held: string | number;
-          }>(
-            `SELECT status, held
-             FROM opc.reservation
-             WHERE company_id = $1 AND id = $2
-             FOR UPDATE`,
-            [tx.companyId, intentRow.reservation_id],
-          )
-        ).rows[0];
-
-        if (resRow !== undefined) {
-          reservationStatus = resRow.status;
-          if (
-            input.outcome === 'UNKNOWN' &&
-            resRow.status === 'HELD' &&
-            parseBigIntColumn(resRow.held, 'reservation.held') > 0n
-          ) {
-            const moved = await moveReservationToRiskInTx(tx.client, {
-              companyId: tx.companyId,
-              reservationId: intentRow.reservation_id,
-            });
-            reservationStatus = moved.result.status;
-            events.push(...moved.events);
-          }
-        }
-      }
+      const syncedReservation = await syncAttemptReservationOnOutcomeInTx(tx.client, {
+        companyId: tx.companyId,
+        reservationId: intentRow.reservation_id,
+        moveHeldToRisk: input.outcome === 'UNKNOWN',
+      });
+      const reservationStatus = syncedReservation.reservationStatus;
+      events.push(...syncedReservation.events);
 
       events.push({
         eventType: 'action.outcome_recorded',
@@ -2902,6 +2940,278 @@ export async function recordAttemptOutcome(
         targetType: 'dispatch_attempt',
         targetId: validAttemptId,
         auditSummary: `Recorded attempt ${validAttemptId} outcome ${nextAttemptStatus}`,
+        events,
+      };
+    },
+  });
+}
+
+/**
+ * Scoped ambiguity classification for an already `HANDOFF_MARKED` dispatch attempt whose worker lease
+ * may have expired during an in-flight outbound call (B1 F-009).
+ * Runs under `PrepareAction` (`requiresActiveLease: false`) with explicit `action.commit` grant +
+ * producer/active-step-lease provenance verification; strictly transitions ONLY `HANDOFF_MARKED -> UNKNOWN`
+ * (or returns idempotently if already `UNKNOWN`), moving held budget into `risk` for independent `ReconcileFact`.
+ */
+export async function recordHandedOffAttemptUnknown(
+  bus: CommandBus,
+  input: RecordHandedOffAttemptUnknownInput,
+): Promise<CommandExecutionResult<RecordAttemptOutcomeResult>> {
+  const validAttemptId = assertUuidString(input.dispatchAttemptId, 'dispatchAttemptId');
+  const errorDetail =
+    input.errorDetail !== undefined ? assertNonEmptyText(input.errorDetail, 'errorDetail') : null;
+
+  return await bus.execute<RecordAttemptOutcomeResult>({
+    command: 'PrepareAction',
+    companyId: input.companyId,
+    actorPrincipalId: input.actorPrincipalId,
+    idempotencyKey: input.idempotencyKey,
+    payload: {
+      action: 'record_handed_off_attempt_unknown',
+      dispatchAttemptId: validAttemptId,
+      errorDetail,
+    },
+    resolveAuthContext: async (tx) => {
+      const nestedCompanyIds = await collectNestedCompanyIds(tx.client, [
+        { table: 'opc.dispatch_attempt', id: validAttemptId },
+      ]);
+      return {
+        resource: {
+          companyId: tx.companyId,
+          nestedCompanyIds,
+        },
+      };
+    },
+    handler: async (tx) => {
+      if (!hasActiveGrant(tx.actor.grants, 'action.commit', tx.nowMs)) {
+        throw new OpcError(
+          'FORBIDDEN',
+          'Actor lacks active action.commit grant to classify handed-off attempt as UNKNOWN',
+          { principalId: tx.actor.principalId },
+        );
+      }
+
+      const preLookup = (
+        await tx.client.query<{
+          readonly action_intent_id: string;
+          readonly task_id: string;
+          readonly step_id: string;
+          readonly run_id: string;
+          readonly lease_id: string;
+          readonly producer_principal_id: string;
+          readonly reservation_id: string | null;
+        }>(
+          `SELECT
+             da.action_intent_id,
+             da.task_id,
+             da.step_id,
+             da.run_id,
+             da.lease_id,
+             da.producer_principal_id,
+             ai.reservation_id
+           FROM opc.dispatch_attempt da
+           JOIN opc.action_intent ai
+             ON ai.company_id = da.company_id
+            AND ai.id = da.action_intent_id
+           WHERE da.company_id = $1 AND da.id = $2`,
+          [tx.companyId, validAttemptId],
+        )
+      ).rows[0];
+      if (preLookup === undefined) {
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Dispatch attempt not found or access denied');
+      }
+
+      if (preLookup.producer_principal_id !== tx.actor.principalId) {
+        const activeStepLeaseRes = await tx.client.query<{ readonly id: string }>(
+          `SELECT id
+           FROM opc.lease
+           WHERE company_id = $1
+             AND step_id = $2
+             AND worker_principal_id = $3
+             AND active = true
+           LIMIT 1`,
+          [tx.companyId, preLookup.step_id, tx.actor.principalId],
+        );
+        if (activeStepLeaseRes.rows.length === 0) {
+          throw new OpcError(
+            'FORBIDDEN',
+            'Actor is neither attempt producer nor active lease holder on this step',
+            {
+              dispatchAttemptId: validAttemptId,
+              stepId: preLookup.step_id,
+              principalId: tx.actor.principalId,
+            },
+          );
+        }
+      }
+
+      // Canonical lock order: envelope (if reservation exists) -> task -> step -> run -> lease -> action_intent -> dispatch_attempt -> reservation.
+      await lockEnvelopeBeforeTaskIfNeeded(tx.client, tx.companyId, preLookup.reservation_id);
+
+      const taskRow = (
+        await tx.client.query<{ readonly id: string }>(
+          `SELECT id FROM opc.task WHERE company_id = $1 AND id = $2 FOR UPDATE`,
+          [tx.companyId, preLookup.task_id],
+        )
+      ).rows[0];
+      const stepRow = (
+        await tx.client.query<{ readonly id: string }>(
+          `SELECT id FROM opc.step WHERE company_id = $1 AND id = $2 FOR UPDATE`,
+          [tx.companyId, preLookup.step_id],
+        )
+      ).rows[0];
+      const runRow = (
+        await tx.client.query<{ readonly id: string }>(
+          `SELECT id FROM opc.run WHERE company_id = $1 AND id = $2 FOR UPDATE`,
+          [tx.companyId, preLookup.run_id],
+        )
+      ).rows[0];
+      const leaseRow = (
+        await tx.client.query<{ readonly id: string }>(
+          `SELECT id FROM opc.lease WHERE company_id = $1 AND id = $2 FOR UPDATE`,
+          [tx.companyId, preLookup.lease_id],
+        )
+      ).rows[0];
+      const intentRow = (
+        await tx.client.query<RawActionIntentRow>(
+          `SELECT ${ACTION_INTENT_COLUMNS}
+           FROM opc.action_intent
+           WHERE company_id = $1 AND id = $2
+           FOR UPDATE`,
+          [tx.companyId, preLookup.action_intent_id],
+        )
+      ).rows[0];
+      const attemptRow = (
+        await tx.client.query<RawDispatchAttemptRow>(
+          `SELECT ${DISPATCH_ATTEMPT_COLUMNS}
+           FROM opc.dispatch_attempt
+           WHERE company_id = $1 AND id = $2
+           FOR UPDATE`,
+          [tx.companyId, validAttemptId],
+        )
+      ).rows[0];
+
+      if (
+        taskRow === undefined ||
+        stepRow === undefined ||
+        runRow === undefined ||
+        leaseRow === undefined ||
+        intentRow === undefined ||
+        attemptRow === undefined
+      ) {
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Dispatch attempt or target entities not found');
+      }
+      if (intentRow.reservation_id !== preLookup.reservation_id) {
+        throw new OpcError('CONFLICT_CAS', 'Action intent reservation changed concurrently');
+      }
+
+      if (attemptRow.status === 'UNKNOWN') {
+        const syncedReservation = await syncAttemptReservationOnOutcomeInTx(tx.client, {
+          companyId: tx.companyId,
+          reservationId: intentRow.reservation_id,
+          moveHeldToRisk: false,
+        });
+        const existingOutcomeAt =
+          attemptRow.outcome_at !== null
+            ? parseTimestampColumn(attemptRow.outcome_at, 'dispatch_attempt.outcome_at').iso
+            : parseTimestampColumn(attemptRow.updated_at, 'dispatch_attempt.updated_at').iso;
+
+        return {
+          result: {
+            dispatchAttemptId: validAttemptId,
+            actionIntentId: actionId(intentRow.id),
+            companyId: tx.companyId,
+            attemptStatus: attemptRow.status,
+            intentStatus: intentRow.status,
+            externalEffectId: null,
+            reservationId: intentRow.reservation_id,
+            reservationStatus: syncedReservation.reservationStatus,
+            outcomeAt: existingOutcomeAt,
+          },
+          targetType: 'dispatch_attempt',
+          targetId: validAttemptId,
+          auditSummary: `Idempotent UNKNOWN state for dispatch attempt ${validAttemptId}`,
+          events: [],
+        };
+      }
+
+      if (attemptRow.status !== 'HANDOFF_MARKED') {
+        throw new OpcError(
+          'INVALID_STATE_TRANSITION',
+          `recordHandedOffAttemptUnknown requires HANDOFF_MARKED status (current=${attemptRow.status})`,
+          { dispatchAttemptId: validAttemptId, status: attemptRow.status },
+        );
+      }
+
+      assertDispatchAttemptTransition('HANDOFF_MARKED', 'UNKNOWN');
+      assertActionTransition(intentRow.status, 'UNKNOWN');
+
+      const updatedAttemptRes = await tx.client.query<{ readonly outcome_at: Date | string }>(
+        `UPDATE opc.dispatch_attempt
+         SET status = 'UNKNOWN',
+             outcome_at = clock_timestamp(),
+             error_detail = COALESCE($3, error_detail),
+             version = version + 1,
+             updated_at = clock_timestamp()
+         WHERE company_id = $1 AND id = $2
+         RETURNING outcome_at`,
+        [tx.companyId, validAttemptId, errorDetail],
+      );
+      const outcomeAt = parseTimestampColumn(
+        updatedAttemptRes.rows[0]!.outcome_at,
+        'dispatch_attempt.outcome_at',
+      ).iso;
+
+      await tx.client.query(
+        `UPDATE opc.action_intent
+         SET status = 'UNKNOWN',
+             version = version + 1,
+             updated_at = clock_timestamp()
+         WHERE company_id = $1 AND id = $2`,
+        [tx.companyId, intentRow.id],
+      );
+
+      const syncedReservation = await syncAttemptReservationOnOutcomeInTx(tx.client, {
+        companyId: tx.companyId,
+        reservationId: intentRow.reservation_id,
+        moveHeldToRisk: true,
+      });
+      const reservationStatus = syncedReservation.reservationStatus;
+      const events: CommandOutboxEventInput[] = [
+        ...syncedReservation.events,
+        {
+          eventType: 'action.outcome_unknown',
+          aggregateType: 'action_intent',
+          aggregateId: intentRow.id,
+          correlationKey: intentRow.id,
+          payload: {
+            dispatchAttemptId: validAttemptId,
+            actionIntentId: intentRow.id,
+            attemptStatus: 'UNKNOWN',
+            intentStatus: 'UNKNOWN',
+            externalEffectId: null,
+            reservationId: intentRow.reservation_id,
+            reservationStatus,
+            outcomeAt,
+          },
+        },
+      ];
+
+      return {
+        result: {
+          dispatchAttemptId: validAttemptId,
+          actionIntentId: actionId(intentRow.id),
+          companyId: tx.companyId,
+          attemptStatus: 'UNKNOWN',
+          intentStatus: 'UNKNOWN',
+          externalEffectId: null,
+          reservationId: intentRow.reservation_id,
+          reservationStatus,
+          outcomeAt,
+        },
+        targetType: 'dispatch_attempt',
+        targetId: validAttemptId,
+        auditSummary: `Classified handed-off attempt ${validAttemptId} as UNKNOWN after lease loss`,
         events,
       };
     },

@@ -1238,7 +1238,7 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
         runId: item.runId,
         capabilityRef: item.capabilityRef,
         targetRef: sanitizeApprovalDestinationForPublicView(item.targetRef, item.businessKey),
-        businessKey: item.businessKey,
+        businessKey: sanitizeApprovalDestinationForPublicView(item.businessKey),
         paramsHash: item.paramsHash,
         remaining: item.remaining,
         estimatedCostMicroUsd: item.estimatedCostMicroUsd,

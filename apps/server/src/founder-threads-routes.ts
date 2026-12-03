@@ -58,10 +58,10 @@ import type { Pool, PoolClient } from 'pg';
 import { z } from 'zod';
 import { authenticateBearerRequest } from './auth.js';
 import {
-  FOUNDER_DESK_COORDINATOR_SERVICE_NAME,
   buildLiveT0ToolValidatorRegistry,
   buildValidatedT0StepInput,
   checkPrincipalFounderDeskGrants,
+  deriveDefaultCoordinatorPrincipalId,
   describeDeterministicCapabilityLabel,
   extractEffectiveToolArgsFromStepInput,
   getBaselineT0ToolDescriptor,
@@ -4682,9 +4682,12 @@ export function registerFounderThreadsRoutes(
             { revisionId: body.revisionId, taskId: targetTaskId },
           );
         }
+        const expectedCoordinatorId =
+          coordinatorPrincipalId ?? deriveDefaultCoordinatorPrincipalId(tx.companyId);
         if (
           revRow.author_principal_id === null ||
           revRow.author_principal_id !== rawProposerId ||
+          revRow.author_principal_id !== expectedCoordinatorId ||
           revRow.author_principal_id === auth.principalId
         ) {
           throw new OpcError(
@@ -4705,14 +4708,8 @@ export function registerFounderThreadsRoutes(
                AND id = $2
                AND active = true
                AND kind = 'service'
-               AND ($3::uuid IS NULL OR id = $3::uuid)
-               AND ($3::uuid IS NOT NULL OR name = $4)`,
-            [
-              tx.companyId,
-              revRow.author_principal_id,
-              coordinatorPrincipalId ?? null,
-              FOUNDER_DESK_COORDINATOR_SERVICE_NAME,
-            ],
+             LIMIT 1`,
+            [tx.companyId, expectedCoordinatorId],
           )
         ).rows[0];
         if (verifiedProposer === undefined) {

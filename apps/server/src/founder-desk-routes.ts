@@ -2577,10 +2577,14 @@ export function buildApprovalBusinessPreview(input: {
       !recipientConflict && !hasInvalidRecipient && distinctRecipients.length === 1
         ? distinctRecipients[0]!
         : '';
+    const sanitizedRecipient =
+      selectedRecipient.length > 0
+        ? sanitizeApprovalDestinationForPublicView(selectedRecipient)
+        : '';
     const recipient =
-      selectedRecipient.length > 240
-        ? `${selectedRecipient.slice(0, 237)}...`
-        : selectedRecipient;
+      sanitizedRecipient.length > 240
+        ? `${sanitizedRecipient.slice(0, 237)}...`
+        : sanitizedRecipient;
 
     const amountKeys = ['amountMicroUsd', 'amount', 'price', 'total'] as const;
     const parsedAmounts: Array<{
@@ -3076,6 +3080,23 @@ function summarizeExternalCapabilitiesForDesk(
 export const FOUNDER_DESK_COORDINATOR_SERVICE_NAME = 'Founder Desk Coordinator';
 
 /**
+ * Derives the deterministic tenant-scoped service principal ID bound to a
+ * company's default Founder Desk coordinator, preventing same-name spoofing.
+ */
+export function deriveDefaultCoordinatorPrincipalId(targetCompanyId: CompanyId): PrincipalId {
+  const hex = createHash('sha256')
+    .update(`opc:system:founder-desk-coordinator:${targetCompanyId}`, 'utf8')
+    .digest('hex');
+  const versionNibble = '5';
+  const variantNibble = ((parseInt(hex.slice(16, 18), 16) & 0x3f) | 0x80)
+    .toString(16)
+    .padStart(2, '0');
+  return principalId(
+    `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${versionNibble}${hex.slice(13, 16)}-${variantNibble}${hex.slice(18, 20)}-${hex.slice(20, 32)}`,
+  );
+}
+
+/**
  * Resolves (or atomically provisions when unconfigured) the dedicated active service
  * principal used to author and propose Founder Desk plan revisions.
  */
@@ -3100,38 +3121,46 @@ export async function resolveAuthenticatedCoordinatorPrincipalInTx(
     return res.rows[0] !== undefined ? principalId(res.rows[0].id) : null;
   }
 
+  const boundCoordinatorId = deriveDefaultCoordinatorPrincipalId(targetCompanyId);
+  if (boundCoordinatorId === humanCallerId) {
+    return null;
+  }
+
   await client.query(
     `SELECT pg_advisory_xact_lock(hashtext($1::text || ':founder_desk_coordinator'))`,
     [targetCompanyId],
   );
-  const existingRes = await client.query<{ readonly id: string }>(
-    `SELECT id
+  const existingRes = await client.query<{
+    readonly id: string;
+    readonly active: boolean;
+    readonly kind: string;
+  }>(
+    `SELECT id, active, kind
      FROM opc.principal
      WHERE company_id = $1
-       AND active = true
-       AND kind = 'service'
-       AND name = $2
-       AND id <> $3
-     ORDER BY created_at ASC, id ASC
+       AND id = $2
      LIMIT 1`,
-    [targetCompanyId, FOUNDER_DESK_COORDINATOR_SERVICE_NAME, humanCallerId],
+    [targetCompanyId, boundCoordinatorId],
   );
-  if (existingRes.rows[0] !== undefined) {
-    return principalId(existingRes.rows[0].id);
+  const existingRow = existingRes.rows[0];
+  if (existingRow !== undefined) {
+    if (!existingRow.active || existingRow.kind !== 'service' || existingRow.id === humanCallerId) {
+      return null;
+    }
+    return principalId(existingRow.id);
   }
 
-  const newCoordinatorId = principalId(randomUUID());
   await client.query(
     `INSERT INTO opc.principal (company_id, id, kind, name, active)
      VALUES ($1, $2, 'service', $3, true)`,
-    [targetCompanyId, newCoordinatorId, FOUNDER_DESK_COORDINATOR_SERVICE_NAME],
+    [targetCompanyId, boundCoordinatorId, FOUNDER_DESK_COORDINATOR_SERVICE_NAME],
   );
   await client.query(
     `INSERT INTO opc.grant_record (company_id, id, principal_id, issuer_id, permission, purpose)
-     VALUES ($1, $2, $3, $4, 'view.query', 'founder_desk.coordinator')`,
-    [targetCompanyId, randomUUID(), newCoordinatorId, humanCallerId],
+     VALUES ($1, $2, $3, $4, 'view.query', 'system:founder_desk_coordinator_binding')`,
+    [targetCompanyId, randomUUID(), boundCoordinatorId, humanCallerId],
   );
-  return newCoordinatorId;
+  return boundCoordinatorId;
 }
 
 export interface LiveToolCatalogEntry {
@@ -8698,11 +8727,26 @@ async function filterAndProjectDiagnosticSourcesInTx(
           }
 
           const rawAddSteps = rawRev.addSteps ?? [];
-          const addedKeysSet = new Set<string>();
+          const allAcceptedNewStepKeys = new Set<string>();
+          for (const stepItem of rawAddSteps) {
+            if (
+              typeof stepItem.stepKey === 'string' &&
+              stepItem.stepKey.trim().length > 0 &&
+              !activeStepByKey.has(stepItem.stepKey.trim())
+            ) {
+              allAcceptedNewStepKeys.add(stepItem.stepKey.trim());
+            }
+          }
           const liveToolMap = new Map(projection.liveCatalog.tools.map((t) => [t.name, t]));
           const blockedCapSet = new Set(projection.liveCatalog.blockedCapabilities);
           const serviceContractSet = new Set(projection.liveCatalog.serviceContractCaps);
           const sanitizedAddSteps: PlanRevisionStepView[] = rawAddSteps.map((s, idx) => {
+            const selfNewKey =
+              typeof s.stepKey === 'string' &&
+              s.stepKey.trim().length > 0 &&
+              !activeStepByKey.has(s.stepKey.trim())
+                ? s.stepKey.trim()
+                : null;
             const stepIntensity = s.intensity ?? 'standard';
             const dims = normalizeStringList(s.dimensions);
             const reqCaps = normalizeStringList(s.requiredCapabilities);
@@ -8771,17 +8815,39 @@ async function filterAndProjectDiagnosticSourcesInTx(
 
             const hasExplicitDepIdxs = Array.isArray(s.dependsOnStepIndexes);
             const hasExplicitDepKeys = Array.isArray(s.dependsOnStepKeys);
-            const validDepIdxs = (s.dependsOnStepIndexes ?? []).filter(
-              (depIdx) => Number.isInteger(depIdx) && depIdx >= 0 && depIdx < rawAddSteps.length && depIdx !== idx,
-            );
-            const validDepKeys = (s.dependsOnStepKeys ?? []).filter(
-              (depKey) =>
-                (reuseSet.has(depKey) ||
-                  (activeStepByKey.has(depKey) &&
-                    !cancelSet.has(depKey) &&
-                    !supersedeSet.has(depKey)) ||
-                  addedKeysSet.has(depKey)),
-            );
+            const validDepIdxs: number[] = [];
+            for (const depIdx of s.dependsOnStepIndexes ?? []) {
+              if (
+                !Number.isInteger(depIdx) ||
+                depIdx < 0 ||
+                depIdx >= rawAddSteps.length ||
+                depIdx === idx
+              ) {
+                throw new OpcError(
+                  'VALIDATION_ERROR',
+                  `Plan revision step "${s.title}" references invalid dependsOnStepIndexes entry ${String(depIdx)}`,
+                  { stepIndex: idx, depIdx },
+                );
+              }
+              validDepIdxs.push(depIdx);
+            }
+            const validDepKeys: string[] = [];
+            for (const depKey of s.dependsOnStepKeys ?? []) {
+              const isValidDepKey =
+                reuseSet.has(depKey) ||
+                (activeStepByKey.has(depKey) &&
+                  !cancelSet.has(depKey) &&
+                  !supersedeSet.has(depKey)) ||
+                (allAcceptedNewStepKeys.has(depKey) && depKey !== selfNewKey);
+              if (!isValidDepKey) {
+                throw new OpcError(
+                  'VALIDATION_ERROR',
+                  `Plan revision step "${s.title}" references invalid or cancelled dependency stepKey "${depKey}"`,
+                  { stepIndex: idx, depKey },
+                );
+              }
+              validDepKeys.push(depKey);
+            }
             if (
               !hasExplicitDepIdxs &&
               !hasExplicitDepKeys &&
@@ -8802,9 +8868,6 @@ async function filterAndProjectDiagnosticSourcesInTx(
             }
             const inferredDepKeysAdded =
               !hasExplicitDepIdxs && !hasExplicitDepKeys && validDepKeys.length > 0;
-            if (s.stepKey !== undefined && !activeStepByKey.has(s.stepKey)) {
-              addedKeysSet.add(s.stepKey);
-            }
 
             const capLabel = capRef !== null ? describeDeterministicCapabilityLabel(capRef) : null;
             const roleRef =
@@ -8841,9 +8904,7 @@ async function filterAndProjectDiagnosticSourcesInTx(
               intensity: stepIntensity,
               executionMode: execMode,
               ...(s.stepKind !== undefined ? { stepKind: s.stepKind } : {}),
-              ...(s.stepKey !== undefined && !activeStepByKey.has(s.stepKey)
-                ? { stepKey: s.stepKey }
-                : {}),
+              ...(selfNewKey !== null ? { stepKey: selfNewKey } : {}),
               ...(capRef !== null ? { capabilityRef: capRef } : {}),
               ...(capLabel !== null ? { capabilityLabel: capLabel } : {}),
               ...(roleRef !== null ? { requiredRoleRef: roleRef } : {}),

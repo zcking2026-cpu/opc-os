@@ -34,6 +34,9 @@ import {
 export type WaitKind = 'EVENT' | 'TIMER';
 export type WaitRegistrationState = 'PENDING' | 'CONSUMED' | 'EXPIRED' | 'CANCELLED';
 
+const UUID_STRING_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export interface RegisterWaitTxInput {
   readonly companyId: CompanyId;
   readonly taskId: TaskId;
@@ -424,7 +427,83 @@ export async function registerWaitInsideTx(
 
   if (input.waitKind === 'EVENT') {
     const matched = await findMatchingOutboxEventForWait(client, input.companyId, waitId);
+    let immediateMatchedEventId: string | null = null;
+    let shouldWakeImmediately = false;
+
     if (matched !== null) {
+      immediateMatchedEventId = matched.id;
+      shouldWakeImmediately = true;
+    } else if (
+      input.matchEventType === 'action.approved' &&
+      input.matchCorrelationKey !== null &&
+      UUID_STRING_PATTERN.test(input.matchCorrelationKey)
+    ) {
+      // Resolve approvals already revoked/cancelled or authorized between prepareAction and registerWait (B1 F-006).
+      const intentRow = (
+        await client.query<{ readonly status: string }>(
+          `SELECT status
+           FROM opc.action_intent
+           WHERE company_id = $1 AND id = $2`,
+          [input.companyId, input.matchCorrelationKey],
+        )
+      ).rows[0];
+      const latestApproval = (
+        await client.query<{ readonly status: string }>(
+          `SELECT status
+           FROM opc.approval
+           WHERE company_id = $1 AND action_intent_id = $2
+           ORDER BY created_at DESC, id DESC
+           LIMIT 1`,
+          [input.companyId, input.matchCorrelationKey],
+        )
+      ).rows[0];
+      const revokedOutboxEvent =
+        (
+          await client.query<RawMatchedOutboxRow>(
+            `SELECT id, stream_sequence
+             FROM opc.outbox_event
+             WHERE company_id = $1
+               AND event_type IN ('action.approval_revoked', 'action.cancelled')
+               AND correlation_key = $2
+               AND stream_sequence > $3
+             ORDER BY stream_sequence ASC
+             LIMIT 1`,
+            [input.companyId, input.matchCorrelationKey, input.anchorSequence.toString()],
+          )
+        ).rows[0] ?? null;
+
+      if (
+        intentRow?.status === 'CANCELLED' ||
+        intentRow?.status === 'FAILED' ||
+        latestApproval?.status === 'REVOKED' ||
+        latestApproval?.status === 'EXPIRED' ||
+        revokedOutboxEvent !== null
+      ) {
+        immediateMatchedEventId = revokedOutboxEvent?.id ?? null;
+        shouldWakeImmediately = true;
+      } else if (
+        intentRow?.status === 'AUTHORIZED' &&
+        latestApproval?.status === 'ACTIVE'
+      ) {
+        const approvedOutboxEvent =
+          (
+            await client.query<RawMatchedOutboxRow>(
+              `SELECT id, stream_sequence
+               FROM opc.outbox_event
+               WHERE company_id = $1
+                 AND event_type = 'action.approved'
+                 AND correlation_key = $2
+               ORDER BY stream_sequence DESC
+               LIMIT 1`,
+              [input.companyId, input.matchCorrelationKey],
+            )
+          ).rows[0] ?? null;
+        immediateMatchedEventId = approvedOutboxEvent?.id ?? null;
+        shouldWakeImmediately = true;
+      }
+    }
+
+    if (shouldWakeImmediately) {
       const woken = await consumeWaitAndWakeStep(client, {
         companyId: input.companyId,
         waitId,
@@ -432,7 +511,7 @@ export async function registerWaitInsideTx(
         runId: input.runId,
         currentStepStatus: 'WAITING',
         currentRunStatus: 'WAITING',
-        matchedEventId: matched.id,
+        matchedEventId: immediateMatchedEventId,
       });
       if (woken) {
         events.push({
@@ -446,7 +525,7 @@ export async function registerWaitInsideTx(
             stepId: input.stepId,
             runId: input.runId,
             waitKind: 'EVENT',
-            matchedEventId: matched.id,
+            matchedEventId: immediateMatchedEventId,
             wokenImmediately: true,
           },
         });
@@ -461,7 +540,7 @@ export async function registerWaitInsideTx(
           waitState: 'CONSUMED',
           stepStatus: 'READY_TO_RESUME',
           runStatus: 'CHECKPOINTED',
-          matchedEventId: matched.id,
+          matchedEventId: immediateMatchedEventId,
           wokenImmediately: true,
           events,
         };

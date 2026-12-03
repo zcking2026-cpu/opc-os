@@ -44,6 +44,7 @@ import {
   promoteQueuedTickets,
   readEvents,
   recordAttemptOutcome,
+  recordHandedOffAttemptUnknown,
   registerArtifact,
   releaseOrObserveTicket,
   releaseReservation,
@@ -80,6 +81,7 @@ import {
   type KernelPrepareActionResult,
   type KernelRecordAttemptOutcomeInput,
   type KernelRecordAttemptOutcomeResult,
+  type KernelRecordHandedOffAttemptUnknownInput,
   type KernelRegisterArtifactInput,
   type KernelRegisterArtifactResult,
   type KernelRegisterWaitInput,
@@ -1414,6 +1416,7 @@ export function createKernelRuntimePort(deps: {
           dispatchAttemptId: a.dispatchAttemptId,
           status: a.status,
           leaseId: a.leaseId,
+          approvalId: a.approvalId,
         })),
       };
     },
@@ -1470,6 +1473,24 @@ export function createKernelRuntimePort(deps: {
         ...(input.providerAccount !== undefined ? { providerAccount: input.providerAccount } : {}),
         ...(input.receiptKey !== undefined ? { receiptKey: input.receiptKey } : {}),
         ...(input.evidence !== undefined ? { evidence: input.evidence } : {}),
+        ...(input.errorDetail !== undefined ? { errorDetail: input.errorDetail } : {}),
+      });
+      return {
+        dispatchAttemptId: res.result.dispatchAttemptId,
+        attemptStatus: res.result.attemptStatus,
+        intentStatus: res.result.intentStatus,
+        replayed: res.replayed,
+      };
+    },
+
+    async recordHandedOffAttemptUnknown(
+      input: KernelRecordHandedOffAttemptUnknownInput,
+    ): Promise<KernelRecordAttemptOutcomeResult> {
+      const res = await recordHandedOffAttemptUnknown(deps.bus, {
+        companyId: input.companyId,
+        actorPrincipalId: input.actorPrincipalId,
+        idempotencyKey: input.idempotencyKey,
+        dispatchAttemptId: input.dispatchAttemptId,
         ...(input.errorDetail !== undefined ? { errorDetail: input.errorDetail } : {}),
       });
       return {
@@ -1939,8 +1960,6 @@ export class OpcServerBackgroundRuntime {
         liveModelCapsById.set(caps.modelId, caps);
       }
     }
-    const hasExplicitModelCatalog =
-      modelGateway instanceof HttpModelGateway || modelGateway.listModels !== undefined;
 
     const filteredProfiles: ExecutionProfileCandidate[] = [];
     for (const p of profiles) {
@@ -1950,9 +1969,6 @@ export class OpcServerBackgroundRuntime {
       }
       const liveCaps = liveModelCapsById.get(p.modelId);
       if (liveCaps === undefined) {
-        if (!hasExplicitModelCatalog) {
-          filteredProfiles.push(p);
-        }
         continue;
       }
       filteredProfiles.push({

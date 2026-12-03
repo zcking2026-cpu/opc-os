@@ -11,9 +11,13 @@ import {
   ManagedMcpGateway,
   MockMcpServer,
   MockModelProvider,
+  type ModelCapabilities,
+  type ModelGatewayPort,
 } from '@opc/gateway';
 import {
   OpcError,
+  actionId,
+  approvalId,
   canonicalizeJson,
   companyId,
   leaseId,
@@ -24,6 +28,8 @@ import {
   stepId,
   taskId,
   ticketId,
+  type ActionId,
+  type ApprovalId,
   type CompanyId,
   type LeaseId,
   type PrincipalId,
@@ -34,15 +40,26 @@ import {
 } from '@opc/shared';
 import {
   AgentHarness,
+  LoopDetector,
   type ExecutionProfileCandidate,
+  type ExternalActionAdapterPort,
+  type KernelActionIntentView,
   type KernelClaimStepInput,
   type KernelClaimStepResult,
+  type KernelCommitActionInput,
+  type KernelCommitActionResult,
+  type KernelGetActionIntentInput,
   type KernelHeartbeatInput,
   type KernelHeartbeatResult,
   type KernelLoadCheckpointInput,
+  type KernelMarkAttemptHandoffInput,
+  type KernelMarkAttemptHandoffResult,
   type KernelMarkTicketHandoffInput,
   type KernelPrepareActionInput,
   type KernelPrepareActionResult,
+  type KernelRecordAttemptOutcomeInput,
+  type KernelRecordAttemptOutcomeResult,
+  type KernelRecordHandedOffAttemptUnknownInput,
   type KernelRegisterArtifactInput,
   type KernelRegisterArtifactResult,
   type KernelRegisterWaitInput,
@@ -1739,6 +1756,7 @@ describe('AgentHarness', () => {
     ];
 
     const modelGateway = new MockModelProvider({
+      modelId: 'mock-zero-cost-model',
       scriptedResponses: [
         {
           chunks: [
@@ -1841,5 +1859,1028 @@ describe('AgentHarness', () => {
     expect(result.totalModelCostMicroUsd).toBe(42n);
     expect(state.checkpoints.length).toBeGreaterThanOrEqual(1);
     expect(state.submittedResults).toHaveLength(0);
+  });
+
+  it('rejects existing AUTHORIZED attempts lacking approvalId or with REVOKED/EXPIRED/PENDING approvals across all handoff paths (F-008)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'opc-runtime-f008-'));
+    tempDirs.push(dir);
+
+    const buildSeededKernel = (opts: {
+      readonly buildIntentView: (
+        aid: ActionId,
+        currentLeaseId: LeaseId,
+      ) => KernelActionIntentView;
+      readonly commitResult?: (
+        aid: ActionId,
+        currentLeaseId: LeaseId,
+      ) => KernelCommitActionResult;
+      readonly commitThrowsInvalidTransition?: boolean;
+    }) => {
+      const base = createInMemoryKernel({ executionTier: 'T2' });
+      const aid = actionId(randomUUID());
+      const apid = approvalId(randomUUID());
+      const priorLeaseId = leaseId(randomUUID());
+      const dispatchedCalls: string[] = [];
+
+      base.state.checkpoints.push({
+        checkpointId: randomUUID(),
+        taskId: base.state.taskId,
+        stepId: base.state.stepId,
+        runId: runId(randomUUID()),
+        leaseId: priorLeaseId,
+        seqNo: '1',
+        payload: {
+          schemaVersion: 1,
+          iteration: 1,
+          workingState: { stepInput: base.state.stepInput },
+          evidenceRefs: [],
+          episodicHistory: [],
+          completedActionKeys: {
+            'webhook.dispatch:bk-f008': {
+              actionIntentId: aid,
+              approvalId: null,
+              status: 'DISPATCH_INTENT',
+              requiresApproval: false,
+            },
+          },
+          loopDetectorState: new LoopDetector().exportState(),
+          totalModelCostMicroUsd: '0',
+          totalToolCostMicroUsd: '0',
+          modelCalls: 1,
+          pendingQuotaTicketId: null,
+          submittedArtifact: null,
+          checkpointSeq: 1,
+          slotSeq: 1,
+          heartbeatSeq: 0,
+        },
+        artifactId: null,
+        createdAt: new Date().toISOString(),
+      });
+
+      const kernel: RuntimeKernelPort = {
+        ...base.kernel,
+        async getActionIntent(_input: KernelGetActionIntentInput) {
+          return opts.buildIntentView(aid, base.state.currentLeaseId!);
+        },
+        async commitAction(input: KernelCommitActionInput) {
+          if (opts.commitThrowsInvalidTransition) {
+            throw new OpcError('INVALID_STATE_TRANSITION', 'Existing authorized attempt exists');
+          }
+          if (opts.commitResult !== undefined) {
+            return opts.commitResult(aid, input.leaseId);
+          }
+          return {
+            actionIntentId: aid,
+            dispatchAttemptId: randomUUID(),
+            approvalStatus: null,
+            intentStatus: 'DISPATCH_INTENT',
+            replayed: false,
+          };
+        },
+        async markAttemptHandoff(input: KernelMarkAttemptHandoffInput) {
+          throw new Error(`markAttemptHandoff must not be reached: ${input.dispatchAttemptId}`);
+        },
+        async recordAttemptOutcome(input: KernelRecordAttemptOutcomeInput) {
+          return {
+            dispatchAttemptId: input.dispatchAttemptId,
+            attemptStatus: input.outcome,
+            intentStatus: 'SUCCEEDED',
+            replayed: false,
+          };
+        },
+      };
+
+      const actionAdapter: ExternalActionAdapterPort = {
+        async dispatch(req) {
+          dispatchedCalls.push(req.dispatchAttemptId);
+          return { providerAccount: 'mock', receiptKey: `rcpt:${req.dispatchAttemptId}` };
+        },
+      };
+
+      return { kernel, state: base.state, aid, apid, actionAdapter, dispatchedCalls };
+    };
+
+    const runStep = async (
+      kernel: RuntimeKernelPort,
+      state: InMemoryKernelState,
+      actionAdapter: ExternalActionAdapterPort,
+      unattendedCapabilities: readonly string[] = [],
+    ) => {
+      const harness = new AgentHarness({
+        kernel,
+        modelGateway: new MockModelProvider({
+          scriptedResponses: [
+            {
+              chunks: [
+                JSON.stringify({ type: 'complete', outputText: 'done', summary: 'Done.' }),
+              ],
+            },
+          ],
+        }),
+        mcpGateway: new MockMcpServer(),
+        artifactStore: new LocalArtifactStore(dir),
+        actionAdapter,
+        unattendedActionCapabilities: unattendedCapabilities,
+      });
+      return await harness.executeStep({
+        companyId: state.companyId,
+        actorPrincipalId: principalId(randomUUID()),
+        stepId: state.stepId,
+        constitutionPolicy: 'Follow policy.',
+        goalAcceptance: 'Goal.',
+        taskContract: 'Contract.',
+        profileCandidates: DEFAULT_PROFILES,
+        allowedDataRegions: ['us-east-1'],
+        dataSensitivity: 'internal',
+        minQualityScore: 80,
+        remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+      });
+    };
+
+    // 1. Top-level existingAuthorized with approvalId: null after policy tightened -> FORBIDDEN
+    const case1 = buildSeededKernel({
+      buildIntentView: (aid, currentLeaseId) => ({
+        actionIntentId: aid,
+        capabilityRef: 'webhook.dispatch',
+        businessKey: 'bk-f008',
+        params: {},
+        status: 'DISPATCH_INTENT',
+        requiresApproval: false,
+        latestApprovalId: null,
+        latestApprovalStatus: null,
+        attempts: [{ dispatchAttemptId: 'att-no-approval', status: 'AUTHORIZED', leaseId: currentLeaseId, approvalId: null }],
+      }),
+    });
+    await expect(runStep(case1.kernel, case1.state, case1.actionAdapter)).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+    expect(case1.dispatchedCalls).toHaveLength(0);
+
+    // 2. Top-level existingAuthorized with REVOKED / EXPIRED / PENDING approval -> FORBIDDEN
+    for (const badStatus of ['REVOKED', 'EXPIRED', 'PENDING'] as const) {
+      const badApprCase = buildSeededKernel({
+        buildIntentView: (aid, currentLeaseId) => ({
+          actionIntentId: aid,
+          capabilityRef: 'webhook.dispatch',
+          businessKey: 'bk-f008',
+          params: {},
+          status: 'DISPATCH_INTENT',
+          requiresApproval: true,
+          latestApprovalId: approvalId(randomUUID()),
+          latestApprovalStatus: badStatus,
+          attempts: [
+            {
+              dispatchAttemptId: `att-${badStatus}`,
+              status: 'AUTHORIZED',
+              leaseId: currentLeaseId,
+              approvalId: approvalId(randomUUID()),
+            },
+          ],
+        }),
+      });
+      await expect(
+        runStep(badApprCase.kernel, badApprCase.state, badApprCase.actionAdapter),
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      expect(badApprCase.dispatchedCalls).toHaveLength(0);
+    }
+
+    // 3. commitAction INVALID_STATE_TRANSITION recheck with approvalId: null -> FORBIDDEN
+    let recheckReads = 0;
+    const case3 = buildSeededKernel({
+      commitThrowsInvalidTransition: true,
+      buildIntentView: (aid, currentLeaseId) => {
+        recheckReads += 1;
+        if (recheckReads === 1) {
+          return {
+            actionIntentId: aid,
+            capabilityRef: 'webhook.dispatch',
+            businessKey: 'bk-f008',
+            params: {},
+            status: 'AUTHORIZED',
+            requiresApproval: true,
+            latestApprovalId: approvalId(randomUUID()),
+            latestApprovalStatus: 'ACTIVE',
+            attempts: [],
+          };
+        }
+        return {
+          actionIntentId: aid,
+          capabilityRef: 'webhook.dispatch',
+          businessKey: 'bk-f008',
+          params: {},
+          status: 'DISPATCH_INTENT',
+          requiresApproval: true,
+          latestApprovalId: null,
+          latestApprovalStatus: 'ACTIVE',
+          attempts: [{ dispatchAttemptId: 'att-recheck', status: 'AUTHORIZED', leaseId: currentLeaseId }],
+        };
+      },
+    });
+    await expect(runStep(case3.kernel, case3.state, case3.actionAdapter)).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+    expect(case3.dispatchedCalls).toHaveLength(0);
+
+    // 4. commitRes.replayed AUTHORIZED recheck with REVOKED approval -> FORBIDDEN
+    let replayReads = 0;
+    const replayedAttemptId = randomUUID();
+    const replayedApprId = approvalId(randomUUID());
+    const case4 = buildSeededKernel({
+      commitResult: (aid) => ({
+        actionIntentId: aid,
+        dispatchAttemptId: replayedAttemptId,
+        approvalStatus: 'ACTIVE',
+        intentStatus: 'DISPATCH_INTENT',
+        replayed: true,
+      }),
+      buildIntentView: (aid, currentLeaseId) => {
+        replayReads += 1;
+        return {
+          actionIntentId: aid,
+          capabilityRef: 'webhook.dispatch',
+          businessKey: 'bk-f008',
+          params: {},
+          status: 'DISPATCH_INTENT',
+          requiresApproval: true,
+          latestApprovalId: replayedApprId,
+          latestApprovalStatus: replayReads === 1 ? 'ACTIVE' : 'REVOKED',
+          attempts:
+            replayReads === 1
+              ? []
+              : [
+                  {
+                    dispatchAttemptId: replayedAttemptId,
+                    status: 'AUTHORIZED',
+                    leaseId: currentLeaseId,
+                    approvalId: replayedApprId,
+                  },
+                ],
+        };
+      },
+    });
+    await expect(runStep(case4.kernel, case4.state, case4.actionAdapter)).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+    expect(case4.dispatchedCalls).toHaveLength(0);
+
+    // 5. Positive control: existing AUTHORIZED attempt with EXHAUSTED approval + valid approvalId IS allowed to hand off
+    const exhaustedApprId = approvalId(randomUUID());
+    const exhaustedAttemptId = randomUUID();
+    const base5 = createInMemoryKernel({ executionTier: 'T2' });
+    const aid5 = actionId(randomUUID());
+    const dispatched5: string[] = [];
+    base5.state.checkpoints.push({
+      checkpointId: randomUUID(),
+      taskId: base5.state.taskId,
+      stepId: base5.state.stepId,
+      runId: runId(randomUUID()),
+      leaseId: leaseId(randomUUID()),
+      seqNo: '1',
+      payload: {
+        schemaVersion: 1,
+        iteration: 1,
+        workingState: { stepInput: base5.state.stepInput },
+        evidenceRefs: [],
+        episodicHistory: [],
+        completedActionKeys: {
+          'webhook.dispatch:bk-f008-ok': {
+            actionIntentId: aid5,
+            approvalId: exhaustedApprId,
+            status: 'DISPATCH_INTENT',
+            requiresApproval: true,
+          },
+        },
+        loopDetectorState: new LoopDetector().exportState(),
+        totalModelCostMicroUsd: '0',
+        totalToolCostMicroUsd: '0',
+        modelCalls: 1,
+        pendingQuotaTicketId: null,
+        submittedArtifact: null,
+        checkpointSeq: 1,
+        slotSeq: 1,
+        heartbeatSeq: 0,
+      },
+      artifactId: null,
+      createdAt: new Date().toISOString(),
+    });
+    const kernel5: RuntimeKernelPort = {
+      ...base5.kernel,
+      async getActionIntent() {
+        return {
+          actionIntentId: aid5,
+          capabilityRef: 'webhook.dispatch',
+          businessKey: 'bk-f008-ok',
+          params: {},
+          status: 'DISPATCH_INTENT',
+          requiresApproval: true,
+          latestApprovalId: exhaustedApprId,
+          latestApprovalStatus: 'EXHAUSTED',
+          attempts: [
+            {
+              dispatchAttemptId: exhaustedAttemptId,
+              status: 'AUTHORIZED',
+              leaseId: base5.state.currentLeaseId!,
+              approvalId: exhaustedApprId,
+            },
+          ],
+        };
+      },
+      async commitAction() {
+        throw new Error('commitAction should not be called when existingAuthorized exists');
+      },
+      async markAttemptHandoff(input: KernelMarkAttemptHandoffInput) {
+        return {
+          dispatchAttemptId: input.dispatchAttemptId,
+          attemptStatus: 'HANDOFF_MARKED',
+          intentStatus: 'DISPATCHED',
+          replayed: false,
+        };
+      },
+      async recordAttemptOutcome(input: KernelRecordAttemptOutcomeInput) {
+        return {
+          dispatchAttemptId: input.dispatchAttemptId,
+          attemptStatus: 'EFFECT_CONFIRMED',
+          intentStatus: 'SUCCEEDED',
+          replayed: false,
+        };
+      },
+    };
+    const res5 = await runStep(kernel5, base5.state, {
+      async dispatch(req) {
+        dispatched5.push(req.dispatchAttemptId);
+        return { providerAccount: 'mock', receiptKey: `rcpt:${req.dispatchAttemptId}` };
+      },
+    });
+    expect(res5.status).toBe('SUBMITTED_FOR_VERIFICATION');
+    expect(dispatched5).toEqual([exhaustedAttemptId]);
+  });
+
+  it('persists durable UNKNOWN via recordHandedOffAttemptUnknown on lease loss during dispatch and on HANDOFF_MARKED restart recovery (F-009)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'opc-runtime-f009-'));
+    tempDirs.push(dir);
+
+    // Part A: lease expires during slow outbound dispatch -> recordAttemptOutcome throws FENCING_EPOCH_STALE -> fallback recordHandedOffAttemptUnknown
+    const baseA = createInMemoryKernel({ executionTier: 'T2' });
+    const aidA = actionId(randomUUID());
+    const attemptIdA = randomUUID();
+    const unknownFallbackCallsA: KernelRecordHandedOffAttemptUnknownInput[] = [];
+
+    baseA.state.checkpoints.push({
+      checkpointId: randomUUID(),
+      taskId: baseA.state.taskId,
+      stepId: baseA.state.stepId,
+      runId: runId(randomUUID()),
+      leaseId: leaseId(randomUUID()),
+      seqNo: '1',
+      payload: {
+        schemaVersion: 1,
+        iteration: 1,
+        workingState: { stepInput: baseA.state.stepInput },
+        evidenceRefs: [],
+        episodicHistory: [],
+        completedActionKeys: {
+          'webhook.dispatch:bk-f009-a': {
+            actionIntentId: aidA,
+            approvalId: null,
+            status: 'PREPARED',
+            requiresApproval: false,
+          },
+        },
+        loopDetectorState: new LoopDetector().exportState(),
+        totalModelCostMicroUsd: '0',
+        totalToolCostMicroUsd: '0',
+        modelCalls: 1,
+        pendingQuotaTicketId: null,
+        submittedArtifact: null,
+        checkpointSeq: 1,
+        slotSeq: 1,
+        heartbeatSeq: 0,
+      },
+      artifactId: null,
+      createdAt: new Date().toISOString(),
+    });
+
+    let leaseExpired = false;
+    const kernelA: RuntimeKernelPort = {
+      ...baseA.kernel,
+      async saveCheckpoint(input: KernelSaveCheckpointInput) {
+        if (leaseExpired) {
+          throw new OpcError('FENCING_EPOCH_STALE', 'Lease expired');
+        }
+        return await baseA.kernel.saveCheckpoint(input);
+      },
+      async getActionIntent() {
+        return {
+          actionIntentId: aidA,
+          capabilityRef: 'webhook.dispatch',
+          businessKey: 'bk-f009-a',
+          params: { msg: 'hello' },
+          status: 'PREPARED',
+          requiresApproval: false,
+          latestApprovalId: null,
+          latestApprovalStatus: null,
+          attempts: [],
+        };
+      },
+      async commitAction(): Promise<KernelCommitActionResult> {
+        return {
+          actionIntentId: aidA,
+          dispatchAttemptId: attemptIdA,
+          approvalStatus: null,
+          intentStatus: 'DISPATCH_INTENT',
+          replayed: false,
+        };
+      },
+      async markAttemptHandoff(input: KernelMarkAttemptHandoffInput): Promise<KernelMarkAttemptHandoffResult> {
+        return {
+          dispatchAttemptId: input.dispatchAttemptId,
+          attemptStatus: 'HANDOFF_MARKED',
+          intentStatus: 'DISPATCHED',
+          replayed: false,
+        };
+      },
+      async recordAttemptOutcome(): Promise<KernelRecordAttemptOutcomeResult> {
+        throw new OpcError('FENCING_EPOCH_STALE', 'Lease expired while waiting on external provider');
+      },
+      async recordHandedOffAttemptUnknown(
+        input: KernelRecordHandedOffAttemptUnknownInput,
+      ): Promise<KernelRecordAttemptOutcomeResult> {
+        unknownFallbackCallsA.push(input);
+        return {
+          dispatchAttemptId: input.dispatchAttemptId,
+          attemptStatus: 'UNKNOWN',
+          intentStatus: 'UNKNOWN',
+          replayed: false,
+        };
+      },
+    };
+
+    const failingAdapter: ExternalActionAdapterPort = {
+      async dispatch() {
+        leaseExpired = true;
+        throw new Error('Provider gateway socket reset');
+      },
+    };
+
+    await expect(
+      new AgentHarness({
+        kernel: kernelA,
+        modelGateway: new MockModelProvider(),
+        mcpGateway: new MockMcpServer(),
+        artifactStore: new LocalArtifactStore(dir),
+        actionAdapter: failingAdapter,
+        unattendedActionCapabilities: ['webhook.dispatch'],
+      }).executeStep({
+        companyId: baseA.state.companyId,
+        actorPrincipalId: principalId(randomUUID()),
+        stepId: baseA.state.stepId,
+        constitutionPolicy: 'Policy.',
+        goalAcceptance: 'Goal.',
+        taskContract: 'Contract.',
+        profileCandidates: DEFAULT_PROFILES,
+        allowedDataRegions: ['us-east-1'],
+        dataSensitivity: 'internal',
+        minQualityScore: 80,
+        remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+      }),
+    ).rejects.toThrow('Provider gateway socket reset');
+
+    expect(unknownFallbackCallsA).toHaveLength(1);
+    expect(unknownFallbackCallsA[0]).toMatchObject({
+      dispatchAttemptId: attemptIdA,
+      idempotencyKey: `action-unknown-post-lease:${aidA}:${attemptIdA}`,
+      errorDetail: 'Provider gateway socket reset',
+    });
+
+    // Part B: restart recovery sees unconfirmed HANDOFF_MARKED attempt -> persists UNKNOWN before throwing CONFLICT_CAS
+    const baseB = createInMemoryKernel({ executionTier: 'T2' });
+    const aidB = actionId(randomUUID());
+    const attemptIdB = randomUUID();
+    const unknownRestartCallsB: KernelRecordHandedOffAttemptUnknownInput[] = [];
+
+    baseB.state.checkpoints.push({
+      checkpointId: randomUUID(),
+      taskId: baseB.state.taskId,
+      stepId: baseB.state.stepId,
+      runId: runId(randomUUID()),
+      leaseId: leaseId(randomUUID()),
+      seqNo: '1',
+      payload: {
+        schemaVersion: 1,
+        iteration: 1,
+        workingState: { stepInput: baseB.state.stepInput },
+        evidenceRefs: [],
+        episodicHistory: [],
+        completedActionKeys: {
+          'webhook.dispatch:bk-f009-b': {
+            actionIntentId: aidB,
+            approvalId: null,
+            status: 'DISPATCHED',
+            requiresApproval: false,
+          },
+        },
+        loopDetectorState: new LoopDetector().exportState(),
+        totalModelCostMicroUsd: '0',
+        totalToolCostMicroUsd: '0',
+        modelCalls: 1,
+        pendingQuotaTicketId: null,
+        submittedArtifact: null,
+        checkpointSeq: 1,
+        slotSeq: 1,
+        heartbeatSeq: 0,
+      },
+      artifactId: null,
+      createdAt: new Date().toISOString(),
+    });
+
+    const kernelB: RuntimeKernelPort = {
+      ...baseB.kernel,
+      async getActionIntent() {
+        return {
+          actionIntentId: aidB,
+          capabilityRef: 'webhook.dispatch',
+          businessKey: 'bk-f009-b',
+          params: {},
+          status: 'DISPATCHED',
+          requiresApproval: false,
+          latestApprovalId: null,
+          latestApprovalStatus: null,
+          attempts: [{ dispatchAttemptId: attemptIdB, status: 'HANDOFF_MARKED' }],
+        };
+      },
+      async recordHandedOffAttemptUnknown(
+        input: KernelRecordHandedOffAttemptUnknownInput,
+      ): Promise<KernelRecordAttemptOutcomeResult> {
+        unknownRestartCallsB.push(input);
+        return {
+          dispatchAttemptId: input.dispatchAttemptId,
+          attemptStatus: 'UNKNOWN',
+          intentStatus: 'UNKNOWN',
+          replayed: false,
+        };
+      },
+    };
+
+    await expect(
+      new AgentHarness({
+        kernel: kernelB,
+        modelGateway: new MockModelProvider(),
+        mcpGateway: new MockMcpServer(),
+        artifactStore: new LocalArtifactStore(dir),
+        unattendedActionCapabilities: ['webhook.dispatch'],
+      }).executeStep({
+        companyId: baseB.state.companyId,
+        actorPrincipalId: principalId(randomUUID()),
+        stepId: baseB.state.stepId,
+        constitutionPolicy: 'Policy.',
+        goalAcceptance: 'Goal.',
+        taskContract: 'Contract.',
+        profileCandidates: DEFAULT_PROFILES,
+        allowedDataRegions: ['us-east-1'],
+        dataSensitivity: 'internal',
+        minQualityScore: 80,
+        remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+      }),
+    ).rejects.toMatchObject({ code: 'CONFLICT_CAS' });
+
+    expect(unknownRestartCallsB).toHaveLength(1);
+    expect(unknownRestartCallsB[0]).toMatchObject({
+      dispatchAttemptId: attemptIdB,
+      idempotencyKey: `action-unknown-restart:${aidB}:${attemptIdB}`,
+    });
+    const savedActions = baseB.state.checkpoints.at(-1)?.payload['completedActionKeys'] as Record<
+      string,
+      { status: string }
+    >;
+    expect(savedActions['webhook.dispatch:bk-f009-b']?.status).toBe('UNKNOWN');
+  });
+
+  it('re-establishes WAITING_APPROVAL on recovered PENDING intents even without actionAdapter and guards complete against unresolved actions (F-011)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'opc-runtime-f011-'));
+    tempDirs.push(dir);
+
+    // Part A: crash after prepareAction + checkpoint, before registerWait -> recovery re-establishes WAITING_APPROVAL without calling ModelGateway
+    const baseA = createInMemoryKernel({ executionTier: 'T2' });
+    const aidA = actionId(randomUUID());
+    const apidA = approvalId(randomUUID());
+
+    baseA.state.checkpoints.push({
+      checkpointId: randomUUID(),
+      taskId: baseA.state.taskId,
+      stepId: baseA.state.stepId,
+      runId: runId(randomUUID()),
+      leaseId: leaseId(randomUUID()),
+      seqNo: '1',
+      payload: {
+        schemaVersion: 1,
+        iteration: 1,
+        workingState: { stepInput: baseA.state.stepInput },
+        evidenceRefs: [],
+        episodicHistory: [],
+        completedActionKeys: {
+          'email.send:bk-f011-pending': {
+            actionIntentId: aidA,
+            approvalId: apidA,
+            status: 'PREPARED',
+            requiresApproval: true,
+          },
+        },
+        loopDetectorState: new LoopDetector().exportState(),
+        totalModelCostMicroUsd: '0',
+        totalToolCostMicroUsd: '0',
+        modelCalls: 1,
+        pendingQuotaTicketId: null,
+        submittedArtifact: null,
+        checkpointSeq: 1,
+        slotSeq: 1,
+        heartbeatSeq: 0,
+      },
+      artifactId: null,
+      createdAt: new Date().toISOString(),
+    });
+
+    const kernelA: RuntimeKernelPort = {
+      ...baseA.kernel,
+      async getActionIntent() {
+        return {
+          actionIntentId: aidA,
+          capabilityRef: 'email.send',
+          businessKey: 'bk-f011-pending',
+          params: {},
+          status: 'PREPARED',
+          requiresApproval: true,
+          latestApprovalId: apidA,
+          latestApprovalStatus: 'PENDING',
+          attempts: [],
+        };
+      },
+    };
+    const modelGatewayA = new MockModelProvider({
+      scriptedResponses: [
+        { chunks: [JSON.stringify({ type: 'complete', outputText: 'premature', summary: 'No' })] },
+      ],
+    });
+
+    const resA = await new AgentHarness({
+      kernel: kernelA,
+      modelGateway: modelGatewayA,
+      mcpGateway: new MockMcpServer(),
+      artifactStore: new LocalArtifactStore(dir),
+      // Deliberately omit actionAdapter and blockUnconfiguredOutboundDispatch to test recovery without adapter
+    }).executeStep({
+      companyId: baseA.state.companyId,
+      actorPrincipalId: principalId(randomUUID()),
+      stepId: baseA.state.stepId,
+      constitutionPolicy: 'Policy.',
+      goalAcceptance: 'Goal.',
+      taskContract: 'Contract.',
+      profileCandidates: DEFAULT_PROFILES,
+      allowedDataRegions: ['us-east-1'],
+      dataSensitivity: 'internal',
+      minQualityScore: 80,
+      remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+    });
+
+    expect(resA.status).toBe('WAITING_APPROVAL');
+    if (resA.status === 'WAITING_APPROVAL') {
+      expect(resA.actionIntentId).toBe(aidA);
+      expect(resA.approvalId).toBe(apidA);
+    }
+    expect(modelGatewayA.getCalls()).toHaveLength(0);
+    expect(baseA.state.waitRegistrations).toHaveLength(1);
+    expect(baseA.state.waitRegistrations[0]?.matchEventType).toBe('action.approved');
+    expect(baseA.state.waitRegistrations[0]?.matchCorrelationKey).toBe(aidA);
+    expect(baseA.state.submittedResults).toHaveLength(0);
+
+    // Part B: in #handleCompleteDecision, if getActionIntent shows an unresolved action (e.g. AUTHORIZED without adapter), refuse completion with CONFLICT_CAS
+    const baseB = createInMemoryKernel({ executionTier: 'T2' });
+    const aidB = actionId(randomUUID());
+    const apidB = approvalId(randomUUID());
+    baseB.state.checkpoints.push({
+      checkpointId: randomUUID(),
+      taskId: baseB.state.taskId,
+      stepId: baseB.state.stepId,
+      runId: runId(randomUUID()),
+      leaseId: leaseId(randomUUID()),
+      seqNo: '1',
+      payload: {
+        schemaVersion: 1,
+        iteration: 1,
+        workingState: { stepInput: baseB.state.stepInput },
+        evidenceRefs: [],
+        episodicHistory: [],
+        completedActionKeys: {
+          'email.send:bk-f011-complete-guard': {
+            actionIntentId: aidB,
+            approvalId: apidB,
+            status: 'AUTHORIZED',
+            requiresApproval: true,
+          },
+        },
+        loopDetectorState: new LoopDetector().exportState(),
+        totalModelCostMicroUsd: '0',
+        totalToolCostMicroUsd: '0',
+        modelCalls: 1,
+        pendingQuotaTicketId: null,
+        submittedArtifact: null,
+        checkpointSeq: 1,
+        slotSeq: 1,
+        heartbeatSeq: 0,
+      },
+      artifactId: null,
+      createdAt: new Date().toISOString(),
+    });
+    const kernelB: RuntimeKernelPort = {
+      ...baseB.kernel,
+      async getActionIntent() {
+        return {
+          actionIntentId: aidB,
+          capabilityRef: 'email.send',
+          businessKey: 'bk-f011-complete-guard',
+          params: {},
+          status: 'AUTHORIZED',
+          requiresApproval: true,
+          latestApprovalId: apidB,
+          latestApprovalStatus: 'ACTIVE',
+          attempts: [],
+        };
+      },
+    };
+    await expect(
+      new AgentHarness({
+        kernel: kernelB,
+        modelGateway: new MockModelProvider({
+          scriptedResponses: [
+            { chunks: [JSON.stringify({ type: 'complete', outputText: 'premature', summary: 'No' })] },
+          ],
+        }),
+        mcpGateway: new MockMcpServer(),
+        artifactStore: new LocalArtifactStore(dir),
+      }).executeStep({
+        companyId: baseB.state.companyId,
+        actorPrincipalId: principalId(randomUUID()),
+        stepId: baseB.state.stepId,
+        constitutionPolicy: 'Policy.',
+        goalAcceptance: 'Goal.',
+        taskContract: 'Contract.',
+        profileCandidates: DEFAULT_PROFILES,
+        allowedDataRegions: ['us-east-1'],
+        dataSensitivity: 'internal',
+        minQualityScore: 80,
+        remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+      }),
+    ).rejects.toMatchObject({ code: 'CONFLICT_CAS' });
+    expect(baseB.state.submittedResults).toHaveLength(0);
+
+    // Part C: effectiveRequiresApproval && apprStatus === null && PREPARED with wokenImmediately: true -> still returns WAITING_APPROVAL without model call
+    const baseC = createInMemoryKernel({ executionTier: 'T2' });
+    const aidC = actionId(randomUUID());
+    baseC.state.checkpoints.push({
+      checkpointId: randomUUID(),
+      taskId: baseC.state.taskId,
+      stepId: baseC.state.stepId,
+      runId: runId(randomUUID()),
+      leaseId: leaseId(randomUUID()),
+      seqNo: '1',
+      payload: {
+        schemaVersion: 1,
+        iteration: 1,
+        workingState: { stepInput: baseC.state.stepInput },
+        evidenceRefs: [],
+        episodicHistory: [],
+        completedActionKeys: {
+          'email.send:bk-f011-null-prepared': {
+            actionIntentId: aidC,
+            approvalId: null,
+            status: 'PREPARED',
+            requiresApproval: true,
+          },
+        },
+        loopDetectorState: new LoopDetector().exportState(),
+        totalModelCostMicroUsd: '0',
+        totalToolCostMicroUsd: '0',
+        modelCalls: 1,
+        pendingQuotaTicketId: null,
+        submittedArtifact: null,
+        checkpointSeq: 1,
+        slotSeq: 1,
+        heartbeatSeq: 0,
+      },
+      artifactId: null,
+      createdAt: new Date().toISOString(),
+    });
+    const kernelC: RuntimeKernelPort = {
+      ...baseC.kernel,
+      async registerWait(input: KernelRegisterWaitInput): Promise<KernelRegisterWaitResult> {
+        const res = await baseC.kernel.registerWait(input);
+        return {
+          ...res,
+          waitState: 'CONSUMED',
+          stepStatus: 'READY_TO_RESUME',
+          runStatus: 'CHECKPOINTED',
+          wokenImmediately: true,
+          matchedEventId: randomUUID(),
+        };
+      },
+      async getActionIntent() {
+        return {
+          actionIntentId: aidC,
+          capabilityRef: 'email.send',
+          businessKey: 'bk-f011-null-prepared',
+          params: {},
+          status: 'PREPARED',
+          requiresApproval: true,
+          latestApprovalId: null,
+          latestApprovalStatus: null,
+          attempts: [],
+        };
+      },
+    };
+    const modelGatewayC = new MockModelProvider({
+      scriptedResponses: [
+        { chunks: [JSON.stringify({ type: 'complete', outputText: 'should not run', summary: 'No' })] },
+      ],
+    });
+    const resC = await new AgentHarness({
+      kernel: kernelC,
+      modelGateway: modelGatewayC,
+      mcpGateway: new MockMcpServer(),
+      artifactStore: new LocalArtifactStore(dir),
+      blockUnconfiguredOutboundDispatch: true,
+    }).executeStep({
+      companyId: baseC.state.companyId,
+      actorPrincipalId: principalId(randomUUID()),
+      stepId: baseC.state.stepId,
+      constitutionPolicy: 'Policy.',
+      goalAcceptance: 'Goal.',
+      taskContract: 'Contract.',
+      profileCandidates: DEFAULT_PROFILES,
+      allowedDataRegions: ['us-east-1'],
+      dataSensitivity: 'internal',
+      minQualityScore: 80,
+      remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+    });
+    expect(resC.status).toBe('WAITING_APPROVAL');
+    expect(modelGatewayC.getCalls()).toHaveLength(0);
+    expect(baseC.state.submittedResults).toHaveLength(0);
+  });
+
+  it('requires exact live modelId descriptor match and intersects json_mode/tool_calls capabilities (Batch 2 F-004)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'opc-runtime-b2-f004-'));
+    tempDirs.push(dir);
+
+    const { kernel, state } = createInMemoryKernel({ executionTier: 'T2' });
+
+    // 1. Describe-only gateway with mismatched modelId MUST exclude unverified candidate -> NO_FEASIBLE_PROFILE
+    const mismatchedDescribeGateway = new MockModelProvider({
+      modelId: 'actual-gateway-model',
+      scriptedResponses: [
+        { chunks: [JSON.stringify({ type: 'complete', outputText: 'nope', summary: 'Nope' })] },
+      ],
+    });
+    const unverifiedProfiles: readonly ExecutionProfileCandidate[] = [
+      {
+        profileId: 'unverified-candidate',
+        supportedTiers: ['T2'],
+        modelId: 'claimed-but-missing-model',
+        providerId: 'mock-provider',
+        dataRegions: ['us-east-1'],
+        capabilities: ['streaming', 'json_mode'],
+        maxSensitivity: 'internal',
+        qualityScore: 95,
+        expectedLatencyMs: 50,
+        expectedModelCostMicroUsd: nonNegativeMicroUsd(10n),
+      },
+    ];
+
+    await expect(
+      new AgentHarness({
+        kernel,
+        modelGateway: mismatchedDescribeGateway,
+        mcpGateway: new MockMcpServer(),
+        artifactStore: new LocalArtifactStore(dir),
+      }).executeStep({
+        companyId: state.companyId,
+        actorPrincipalId: principalId(randomUUID()),
+        stepId: state.stepId,
+        constitutionPolicy: 'Policy.',
+        goalAcceptance: 'Goal.',
+        taskContract: 'Contract.',
+        profileCandidates: unverifiedProfiles,
+        allowedDataRegions: ['us-east-1'],
+        dataSensitivity: 'internal',
+        minQualityScore: 80,
+        remainingBudgetMicroUsd: nonNegativeMicroUsd(1_000n),
+      }),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR', message: 'NO_FEASIBLE_PROFILE' });
+    expect(mismatchedDescribeGateway.getCalls()).toHaveLength(0);
+
+    // 2. listModels() gateway intersects json_mode/tool_calls per exact modelId and selects verified fallback
+    const liveCaps: readonly ModelCapabilities[] = [
+      {
+        providerId: 'mock',
+        modelId: 'cheap-no-json',
+        supportsStreaming: true,
+        supportsToolCalls: false,
+        supportsJsonMode: false,
+        maxContextTokens: 64_000,
+        maxOutputTokens: 4_096,
+      },
+      {
+        providerId: 'mock',
+        modelId: 'verified-json-model',
+        supportsStreaming: true,
+        supportsToolCalls: true,
+        supportsJsonMode: true,
+        maxContextTokens: 128_000,
+        maxOutputTokens: 8_192,
+      },
+    ];
+    const invokedModels: Array<string | undefined> = [];
+    const multiModelGateway: ModelGatewayPort = {
+      describe: () => liveCaps[0]!,
+      listModels: () => liveCaps,
+      async *invokeStream(req) {
+        invokedModels.push(req.model);
+        const text = JSON.stringify({
+          type: 'complete',
+          outputText: 'verified-model-output',
+          summary: 'Verified.',
+        });
+        yield { type: 'chunk', delta: text, index: 0 };
+        yield {
+          type: 'done',
+          finishReason: 'stop',
+          fullText: text,
+          usage: {
+            inputTokens: 10,
+            outputTokens: 5,
+            costMicroUsd: nonNegativeMicroUsd(50n),
+          },
+        };
+      },
+    };
+
+    const multiCandidates: readonly ExecutionProfileCandidate[] = [
+      {
+        profileId: 'cheap-claiming-json',
+        supportedTiers: ['T2'],
+        modelId: 'cheap-no-json',
+        providerId: 'mock',
+        dataRegions: ['us-east-1'],
+        capabilities: ['streaming', 'json_mode', 'tool_calls'],
+        maxSensitivity: 'internal',
+        qualityScore: 95,
+        expectedLatencyMs: 50,
+        expectedModelCostMicroUsd: nonNegativeMicroUsd(1n),
+      },
+      {
+        profileId: 'unlisted-model',
+        supportedTiers: ['T2'],
+        modelId: 'ghost-model',
+        providerId: 'mock',
+        dataRegions: ['us-east-1'],
+        capabilities: ['streaming', 'json_mode', 'tool_calls'],
+        maxSensitivity: 'internal',
+        qualityScore: 99,
+        expectedLatencyMs: 10,
+        expectedModelCostMicroUsd: nonNegativeMicroUsd(0n),
+      },
+      {
+        profileId: 'verified-json-profile',
+        supportedTiers: ['T2'],
+        modelId: 'verified-json-model',
+        providerId: 'mock',
+        dataRegions: ['us-east-1'],
+        capabilities: ['streaming', 'json_mode', 'tool_calls'],
+        maxSensitivity: 'internal',
+        qualityScore: 90,
+        expectedLatencyMs: 100,
+        expectedModelCostMicroUsd: nonNegativeMicroUsd(50n),
+      },
+    ];
+
+    const multiRes = await new AgentHarness({
+      kernel,
+      modelGateway: multiModelGateway,
+      mcpGateway: new MockMcpServer(),
+      artifactStore: new LocalArtifactStore(dir),
+    }).executeStep({
+      companyId: state.companyId,
+      actorPrincipalId: principalId(randomUUID()),
+      stepId: state.stepId,
+      constitutionPolicy: 'Policy.',
+      goalAcceptance: 'Goal.',
+      taskContract: 'Contract.',
+      profileCandidates: multiCandidates,
+      allowedDataRegions: ['us-east-1'],
+      requiredCapabilities: ['streaming', 'json_mode', 'tool_calls'],
+      dataSensitivity: 'internal',
+      minQualityScore: 80,
+      remainingBudgetMicroUsd: nonNegativeMicroUsd(1_000n),
+    });
+
+    expect(multiRes.status).toBe('SUBMITTED_FOR_VERIFICATION');
+    expect(invokedModels).toEqual(['verified-json-model']);
   });
 });

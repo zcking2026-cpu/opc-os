@@ -376,6 +376,7 @@ export interface KernelActionIntentView {
     readonly dispatchAttemptId: string;
     readonly status: string;
     readonly leaseId?: LeaseId | null;
+    readonly approvalId?: ApprovalId | null;
   }[];
 }
 
@@ -434,6 +435,14 @@ export interface KernelRecordAttemptOutcomeResult {
   readonly replayed: boolean;
 }
 
+export interface KernelRecordHandedOffAttemptUnknownInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly idempotencyKey: string;
+  readonly dispatchAttemptId: string;
+  readonly errorDetail?: string;
+}
+
 /**
  * Narrow hexagonal port decoupling `@opc/runtime` from `@opc/kernel` and PostgreSQL.
  */
@@ -459,6 +468,9 @@ export interface RuntimeKernelPort {
   ) => Promise<KernelMarkAttemptHandoffResult>;
   recordAttemptOutcome?: (
     input: KernelRecordAttemptOutcomeInput,
+  ) => Promise<KernelRecordAttemptOutcomeResult>;
+  recordHandedOffAttemptUnknown?: (
+    input: KernelRecordHandedOffAttemptUnknownInput,
   ) => Promise<KernelRecordAttemptOutcomeResult>;
   registerArtifact(input: KernelRegisterArtifactInput): Promise<KernelRegisterArtifactResult>;
   heartbeat(input: KernelHeartbeatInput): Promise<KernelHeartbeatResult>;
@@ -961,48 +973,57 @@ export class AgentHarness {
     return this.#unattendedActionCapabilities.has(capabilityRef.trim());
   }
 
-  #resolveLiveModelCapabilities(selectedModelId: string): ModelCapabilities | null {
-    const listed = this.#modelGateway.listModels?.();
-    if (listed !== undefined && listed.length > 0) {
-      const match = listed.find((m) => m.modelId === selectedModelId);
-      if (match !== undefined) {
-        return match;
+  #buildLiveModelCapabilitiesMap(): ReadonlyMap<string, ModelCapabilities> {
+    const descriptors = this.#modelGateway.listModels?.() ?? [this.#modelGateway.describe()];
+    const byId = new Map<string, ModelCapabilities>();
+    for (const descriptor of descriptors) {
+      if (!byId.has(descriptor.modelId)) {
+        byId.set(descriptor.modelId, descriptor);
       }
-      const described = this.#modelGateway.describe();
-      return described.modelId === selectedModelId ? described : null;
     }
-    return this.#modelGateway.describe();
+    return byId;
+  }
+
+  #resolveLiveModelCapabilities(selectedModelId: string): ModelCapabilities {
+    const liveModelCapsById = this.#buildLiveModelCapabilitiesMap();
+    const liveCaps = liveModelCapsById.get(selectedModelId);
+    if (liveCaps === undefined) {
+      throw new OpcError('VALIDATION_ERROR', 'NO_FEASIBLE_PROFILE', {
+        modelId: selectedModelId,
+        reason: 'Selected profile modelId has no matching live model descriptor',
+      });
+    }
+    return liveCaps;
   }
 
   #alignCandidatesWithLiveModels(
     candidates: readonly ExecutionProfileCandidate[],
   ): readonly ExecutionProfileCandidate[] {
-    return candidates.map((candidate) => {
+    const liveModelCapsById = this.#buildLiveModelCapabilitiesMap();
+    const aligned: ExecutionProfileCandidate[] = [];
+    for (const candidate of candidates) {
       if (candidate.modelId === null) {
-        return candidate;
+        aligned.push(candidate);
+        continue;
       }
-      const liveDesc = this.#resolveLiveModelCapabilities(candidate.modelId);
-      if (liveDesc === null) {
-        return {
-          ...candidate,
-          capabilities: candidate.capabilities.filter(
-            (cap) => cap !== 'json_mode' && cap !== 'tool_calls',
-          ),
-        };
+      const liveCaps = liveModelCapsById.get(candidate.modelId);
+      if (liveCaps === undefined) {
+        continue;
       }
-      return {
+      aligned.push({
         ...candidate,
         capabilities: candidate.capabilities.filter((cap) => {
           if (cap === 'json_mode') {
-            return liveDesc.supportsJsonMode;
+            return liveCaps.supportsJsonMode === true;
           }
           if (cap === 'tool_calls') {
-            return liveDesc.supportsToolCalls;
+            return liveCaps.supportsToolCalls === true;
           }
           return true;
         }),
-      };
-    });
+      });
+    }
+    return aligned;
   }
 
   async executeStep(input: HarnessExecuteStepInput): Promise<HarnessExecutionResult> {
@@ -1608,52 +1629,208 @@ export class AgentHarness {
       return true;
     }
 
+    const handedOffAttempt = liveIntent.attempts.find((a) => a.status === 'HANDOFF_MARKED');
     if (
-      liveIntent.attempts.some(
-        (a) =>
-          a.status === 'HANDOFF_MARKED' ||
-          a.status === 'ACKNOWLEDGED' ||
-          a.status === 'UNKNOWN',
-      ) ||
+      handedOffAttempt !== undefined ||
+      liveIntent.attempts.some((a) => a.status === 'ACKNOWLEDGED' || a.status === 'UNKNOWN') ||
       liveIntent.status === 'DISPATCHED' ||
       liveIntent.status === 'UNKNOWN' ||
       liveIntent.status === 'MANUAL_REVIEW'
     ) {
+      let resolvedAmbiguousStatus: ActionIntentStatus = liveIntent.status;
+      if (
+        handedOffAttempt !== undefined &&
+        this.#kernel.recordHandedOffAttemptUnknown !== undefined
+      ) {
+        await this.#kernel.recordHandedOffAttemptUnknown({
+          companyId: ctx.input.companyId,
+          actorPrincipalId: ctx.input.actorPrincipalId,
+          idempotencyKey: `action-unknown-restart:${recorded.actionIntentId}:${handedOffAttempt.dispatchAttemptId}`,
+          dispatchAttemptId: handedOffAttempt.dispatchAttemptId,
+          errorDetail:
+            'Worker restarted with unconfirmed HANDOFF_MARKED attempt; classified UNKNOWN for independent reconciliation',
+        });
+        resolvedAmbiguousStatus = 'UNKNOWN';
+      }
       ctx.completedActionKeys[actionLookupKey] = {
         ...recorded,
-        status: liveIntent.status,
+        status: resolvedAmbiguousStatus,
       };
       await this.#persistLoopCheckpoint(ctx);
       throw new OpcError(
         'CONFLICT_CAS',
-        `Action "${actionLookupKey}" is in ambiguous/unreconciled status ${liveIntent.status}; reconciliation is required before step completion`,
-        { actionIntentId: recorded.actionIntentId, status: liveIntent.status },
+        `Action "${actionLookupKey}" is in ambiguous/unreconciled status ${resolvedAmbiguousStatus}; reconciliation is required before step completion`,
+        { actionIntentId: recorded.actionIntentId, status: resolvedAmbiguousStatus },
       );
     }
 
     const effectiveRequiresApproval =
       liveIntent.requiresApproval || !this.#isUnattendedActionAllowed(liveIntent.capabilityRef);
     const apprStatus = liveIntent.latestApprovalStatus;
+    const hasAuthorizedAttempt = liveIntent.attempts.some((a) => a.status === 'AUTHORIZED');
 
     if (
       liveIntent.status === 'CANCELLED' ||
       liveIntent.status === 'FAILED' ||
-      (effectiveRequiresApproval &&
+      (!hasAuthorizedAttempt &&
+        effectiveRequiresApproval &&
         apprStatus !== null &&
         (REJECTED_OR_TERMINATED_APPROVAL_STATUSES.has(apprStatus) ||
           (apprStatus !== 'PENDING' && apprStatus !== 'ACTIVE' && apprStatus !== 'EXHAUSTED')))
     ) {
+      const nextStatus: ActionIntentStatus =
+        liveIntent.status === 'FAILED' ? 'FAILED' : 'CANCELLED';
       await this.#recordActionDenialNote(
         ctx,
         actionLookupKey,
         recorded,
-        liveIntent.status,
+        nextStatus,
         apprStatus ?? liveIntent.status,
       );
       return true;
     }
 
     return false;
+  }
+
+  async #assertAttemptSatisfiesApprovalPolicy(
+    ctx: MutableLoopContext,
+    actionLookupKey: string,
+    recorded: RecordedCheckpointAction,
+    intent: KernelActionIntentView,
+    attempt: KernelActionIntentView['attempts'][number],
+  ): Promise<void> {
+    const effectiveRequiresApproval =
+      intent.requiresApproval || !this.#isUnattendedActionAllowed(intent.capabilityRef);
+    if (!effectiveRequiresApproval) {
+      return;
+    }
+
+    if (attempt.approvalId === null || attempt.approvalId === undefined) {
+      ctx.completedActionKeys[actionLookupKey] = {
+        ...recorded,
+        status: intent.status,
+      };
+      await this.#persistLoopCheckpoint(ctx);
+      throw new OpcError(
+        'FORBIDDEN',
+        `Authorized attempt ${attempt.dispatchAttemptId} lacks required human approval binding under current policy`,
+        {
+          actionIntentId: recorded.actionIntentId,
+          dispatchAttemptId: attempt.dispatchAttemptId,
+        },
+      );
+    }
+
+    const apprStatus = intent.latestApprovalStatus;
+    if (apprStatus === 'REVOKED' || apprStatus === 'EXPIRED' || apprStatus === 'PENDING') {
+      ctx.completedActionKeys[actionLookupKey] = {
+        ...recorded,
+        status: intent.status,
+      };
+      await this.#persistLoopCheckpoint(ctx);
+      throw new OpcError(
+        'FORBIDDEN',
+        `Authorized attempt ${attempt.dispatchAttemptId} cannot be dispatched because approval status is ${apprStatus}`,
+        {
+          actionIntentId: recorded.actionIntentId,
+          dispatchAttemptId: attempt.dispatchAttemptId,
+          approvalStatus: apprStatus,
+        },
+      );
+    }
+  }
+
+  async #reestablishApprovalWait(
+    ctx: MutableLoopContext,
+    actionLookupKey: string,
+    recorded: RecordedCheckpointAction,
+    liveIntent: KernelActionIntentView,
+    effectiveRequiresApproval: boolean,
+  ): Promise<HarnessExecutionResult> {
+    const resolvedApprovalId = recorded.approvalId ?? liveIntent.latestApprovalId;
+    ctx.completedActionKeys[actionLookupKey] = {
+      ...recorded,
+      approvalId: resolvedApprovalId,
+      status: liveIntent.status,
+      requiresApproval: effectiveRequiresApproval,
+    };
+    const checkpointId = await this.#persistLoopCheckpoint(ctx);
+    const waitRes = await this.#kernel.registerWait({
+      companyId: ctx.input.companyId,
+      actorPrincipalId: ctx.input.actorPrincipalId,
+      taskId: ctx.claim.taskId,
+      stepId: ctx.claim.stepId,
+      runId: ctx.claim.runId,
+      leaseId: ctx.claim.leaseId,
+      fencingEpoch: ctx.claim.fencingEpoch,
+      idempotencyKey: `wait:${ctx.claim.stepId}:${ctx.claim.runId}:${ctx.claim.fencingEpoch}:approval:${recorded.actionIntentId}`,
+      anchorId: ctx.claim.anchorId,
+      anchorSequence: ctx.claim.anchorSequence,
+      waitKind: 'EVENT',
+      matchEventType: 'action.approved',
+      matchCorrelationKey: recorded.actionIntentId,
+    });
+    return {
+      status: 'WAITING_APPROVAL',
+      taskId: ctx.claim.taskId,
+      stepId: ctx.claim.stepId,
+      runId: ctx.claim.runId,
+      leaseId: ctx.claim.leaseId,
+      actionIntentId: recorded.actionIntentId,
+      approvalId: resolvedApprovalId,
+      waitId: waitRes.waitId,
+      checkpointId,
+      totalModelCostMicroUsd: microUsd(ctx.totalModelCost),
+      totalToolCostMicroUsd: microUsd(ctx.totalToolCost),
+      modelCalls: ctx.modelCalls,
+    };
+  }
+
+  async #dispatchAuthorizedAttempt(
+    ctx: MutableLoopContext,
+    actionLookupKey: string,
+    recorded: RecordedCheckpointAction,
+    intent: KernelActionIntentView,
+    attempt: KernelActionIntentView['attempts'][number],
+    actionAdapter: ExternalActionAdapterPort,
+    getActionIntent: NonNullable<RuntimeKernelPort['getActionIntent']>,
+    markAttemptHandoff: NonNullable<RuntimeKernelPort['markAttemptHandoff']>,
+    recordAttemptOutcome: NonNullable<RuntimeKernelPort['recordAttemptOutcome']>,
+  ): Promise<void> {
+    await this.#assertAttemptSatisfiesApprovalPolicy(
+      ctx,
+      actionLookupKey,
+      recorded,
+      intent,
+      attempt,
+    );
+    if (attempt.leaseId !== ctx.claim.leaseId) {
+      ctx.completedActionKeys[actionLookupKey] = {
+        ...recorded,
+        status: intent.status,
+      };
+      await this.#persistLoopCheckpoint(ctx);
+      throw new OpcError(
+        'CONFLICT_CAS',
+        `Pre-handoff authorized action attempt ${attempt.dispatchAttemptId} from a prior lease requires reconciliation before step completion`,
+        {
+          actionIntentId: recorded.actionIntentId,
+          dispatchAttemptId: attempt.dispatchAttemptId,
+        },
+      );
+    }
+    await this.#handoffDispatchAndRecordOutcome(
+      ctx,
+      actionLookupKey,
+      recorded,
+      intent,
+      attempt.dispatchAttemptId,
+      actionAdapter,
+      getActionIntent,
+      markAttemptHandoff,
+      recordAttemptOutcome,
+    );
   }
 
   async #handoffDispatchAndRecordOutcome(
@@ -1733,16 +1910,32 @@ export class AgentHarness {
       const errorDetail = (
         trimmedMessage.length > 0 ? trimmedMessage : 'External action dispatch failed'
       ).slice(0, 500);
-      await recordAttemptOutcome({
-        companyId: ctx.input.companyId,
-        actorPrincipalId: ctx.input.actorPrincipalId,
-        idempotencyKey: outcomeKey,
-        dispatchAttemptId,
-        outcome: 'UNKNOWN',
-        leaseId: ctx.claim.leaseId,
-        fencingEpoch: ctx.claim.fencingEpoch,
-        errorDetail,
-      }).catch(() => undefined);
+      try {
+        await recordAttemptOutcome({
+          companyId: ctx.input.companyId,
+          actorPrincipalId: ctx.input.actorPrincipalId,
+          idempotencyKey: outcomeKey,
+          dispatchAttemptId,
+          outcome: 'UNKNOWN',
+          leaseId: ctx.claim.leaseId,
+          fencingEpoch: ctx.claim.fencingEpoch,
+          errorDetail,
+        });
+      } catch (outcomeErr: unknown) {
+        if (
+          outcomeErr instanceof OpcError &&
+          outcomeErr.code === 'FENCING_EPOCH_STALE' &&
+          this.#kernel.recordHandedOffAttemptUnknown !== undefined
+        ) {
+          await this.#kernel.recordHandedOffAttemptUnknown({
+            companyId: ctx.input.companyId,
+            actorPrincipalId: ctx.input.actorPrincipalId,
+            idempotencyKey: `action-unknown-post-lease:${recorded.actionIntentId}:${dispatchAttemptId}`,
+            dispatchAttemptId,
+            errorDetail,
+          });
+        }
+      }
       ctx.completedActionKeys[actionLookupKey] = {
         ...recorded,
         status: 'UNKNOWN',
@@ -1776,65 +1969,43 @@ export class AgentHarness {
     await this.#persistLoopCheckpoint(ctx);
   }
 
-  async #reconcileAndDispatchPreparedActions(ctx: MutableLoopContext): Promise<void> {
+  async #reconcileAndDispatchPreparedActions(
+    ctx: MutableLoopContext,
+  ): Promise<HarnessExecutionResult | null> {
     const actionAdapter = this.#actionAdapter;
     const getActionIntent = this.#kernel.getActionIntent;
     const commitAction = this.#kernel.commitAction;
     const markAttemptHandoff = this.#kernel.markAttemptHandoff;
     const recordAttemptOutcome = this.#kernel.recordAttemptOutcome;
-    if (
-      actionAdapter === undefined ||
-      getActionIntent === undefined ||
-      commitAction === undefined ||
-      markAttemptHandoff === undefined ||
-      recordAttemptOutcome === undefined
-    ) {
-      if (!this.#blockUnconfiguredOutboundDispatch) {
-        return;
-      }
-      for (const [actionLookupKey, recorded] of Object.entries(ctx.completedActionKeys)) {
-        if (ctx.input.signal?.aborted) {
-          break;
-        }
-        if (
-          recorded.status === 'SUCCEEDED' ||
-          recorded.status === 'CANCELLED' ||
-          recorded.status === 'FAILED'
-        ) {
-          continue;
-        }
-        if (getActionIntent !== undefined) {
-          const liveIntent = await getActionIntent({
-            companyId: ctx.input.companyId,
-            actorPrincipalId: ctx.input.actorPrincipalId,
-            actionIntentId: recorded.actionIntentId,
-          });
-          if (
-            await this.#handlePreDispatchIntentTerminalOrAmbiguous(
-              ctx,
-              actionLookupKey,
-              recorded,
-              liveIntent,
-            )
-          ) {
-            continue;
-          }
-        }
-        throw new OpcError(
-          'VALIDATION_ERROR',
-          'External action adapter is not configured; cannot dispatch approved outbound action',
-          { actionIntentId: recorded.actionIntentId },
-        );
-      }
-      return;
+    const canDispatch =
+      actionAdapter !== undefined &&
+      getActionIntent !== undefined &&
+      commitAction !== undefined &&
+      markAttemptHandoff !== undefined &&
+      recordAttemptOutcome !== undefined;
+
+    if (!canDispatch && !this.#blockUnconfiguredOutboundDispatch && getActionIntent === undefined) {
+      return null;
     }
 
     for (const [actionLookupKey, recorded] of Object.entries(ctx.completedActionKeys)) {
       if (ctx.input.signal?.aborted) {
         break;
       }
-      if (recorded.status === 'SUCCEEDED') {
+      if (
+        recorded.status === 'SUCCEEDED' ||
+        recorded.status === 'CANCELLED' ||
+        recorded.status === 'FAILED'
+      ) {
         continue;
+      }
+
+      if (getActionIntent === undefined) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          'External action adapter is not configured; cannot dispatch approved outbound action',
+          { actionIntentId: recorded.actionIntentId },
+        );
       }
 
       const liveIntent = await getActionIntent({
@@ -1854,29 +2025,48 @@ export class AgentHarness {
         continue;
       }
 
-      const existingAuthorized = liveIntent.attempts.find((a) => a.status === 'AUTHORIZED');
-      if (existingAuthorized !== undefined) {
-        if (existingAuthorized.leaseId !== ctx.claim.leaseId) {
-          ctx.completedActionKeys[actionLookupKey] = {
-            ...recorded,
-            status: liveIntent.status,
-          };
-          await this.#persistLoopCheckpoint(ctx);
-          throw new OpcError(
-            'CONFLICT_CAS',
-            `Pre-handoff authorized action attempt ${existingAuthorized.dispatchAttemptId} from a prior lease requires reconciliation before step completion`,
-            {
-              actionIntentId: recorded.actionIntentId,
-              dispatchAttemptId: existingAuthorized.dispatchAttemptId,
-            },
+      const effectiveRequiresApproval =
+        liveIntent.requiresApproval || !this.#isUnattendedActionAllowed(liveIntent.capabilityRef);
+      const apprStatus = liveIntent.latestApprovalStatus;
+
+      if (!canDispatch) {
+        if (
+          effectiveRequiresApproval &&
+          (apprStatus === 'PENDING' ||
+            (apprStatus === null && liveIntent.status === 'PREPARED'))
+        ) {
+          return await this.#reestablishApprovalWait(
+            ctx,
+            actionLookupKey,
+            recorded,
+            liveIntent,
+            effectiveRequiresApproval,
           );
         }
-        await this.#handoffDispatchAndRecordOutcome(
+        if (this.#blockUnconfiguredOutboundDispatch) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            'External action adapter is not configured; cannot dispatch approved outbound action',
+            { actionIntentId: recorded.actionIntentId },
+          );
+        }
+        ctx.completedActionKeys[actionLookupKey] = {
+          ...recorded,
+          approvalId: recorded.approvalId ?? liveIntent.latestApprovalId,
+          status: liveIntent.status,
+          requiresApproval: effectiveRequiresApproval,
+        };
+        continue;
+      }
+
+      const existingAuthorized = liveIntent.attempts.find((a) => a.status === 'AUTHORIZED');
+      if (existingAuthorized !== undefined) {
+        await this.#dispatchAuthorizedAttempt(
           ctx,
           actionLookupKey,
           recorded,
           liveIntent,
-          existingAuthorized.dispatchAttemptId,
+          existingAuthorized,
           actionAdapter,
           getActionIntent,
           markAttemptHandoff,
@@ -1885,13 +2075,18 @@ export class AgentHarness {
         continue;
       }
 
-      const effectiveRequiresApproval =
-        liveIntent.requiresApproval || !this.#isUnattendedActionAllowed(liveIntent.capabilityRef);
-      const apprStatus = liveIntent.latestApprovalStatus;
-
       if (effectiveRequiresApproval) {
-        if (apprStatus === 'PENDING') {
-          continue;
+        if (
+          apprStatus === 'PENDING' ||
+          (apprStatus === null && liveIntent.status === 'PREPARED')
+        ) {
+          return await this.#reestablishApprovalWait(
+            ctx,
+            actionLookupKey,
+            recorded,
+            liveIntent,
+            effectiveRequiresApproval,
+          );
         }
         if (apprStatus !== 'ACTIVE') {
           ctx.completedActionKeys[actionLookupKey] = {
@@ -1954,27 +2149,12 @@ export class AgentHarness {
           }
           const recheckAuthorized = recheck.attempts.find((a) => a.status === 'AUTHORIZED');
           if (recheckAuthorized !== undefined) {
-            if (recheckAuthorized.leaseId !== ctx.claim.leaseId) {
-              ctx.completedActionKeys[actionLookupKey] = {
-                ...recorded,
-                status: recheck.status,
-              };
-              await this.#persistLoopCheckpoint(ctx);
-              throw new OpcError(
-                'CONFLICT_CAS',
-                `Pre-handoff authorized action attempt ${recheckAuthorized.dispatchAttemptId} from a prior lease requires reconciliation before step completion`,
-                {
-                  actionIntentId: recorded.actionIntentId,
-                  dispatchAttemptId: recheckAuthorized.dispatchAttemptId,
-                },
-              );
-            }
-            await this.#handoffDispatchAndRecordOutcome(
+            await this.#dispatchAuthorizedAttempt(
               ctx,
               actionLookupKey,
               recorded,
               recheck,
-              recheckAuthorized.dispatchAttemptId,
+              recheckAuthorized,
               actionAdapter,
               getActionIntent,
               markAttemptHandoff,
@@ -2021,20 +2201,31 @@ export class AgentHarness {
           },
         );
       }
-      if (commitRes.replayed && postAttempt?.leaseId !== ctx.claim.leaseId) {
-        ctx.completedActionKeys[actionLookupKey] = {
-          ...recorded,
-          status: postCommitIntent.status,
-        };
-        await this.#persistLoopCheckpoint(ctx);
-        throw new OpcError(
-          'CONFLICT_CAS',
-          `Pre-handoff authorized action attempt ${commitRes.dispatchAttemptId} from a prior lease requires reconciliation before step completion`,
-          {
-            actionIntentId: recorded.actionIntentId,
-            dispatchAttemptId: commitRes.dispatchAttemptId,
-          },
-        );
+      if (commitRes.replayed) {
+        if (postAttempt !== undefined) {
+          await this.#assertAttemptSatisfiesApprovalPolicy(
+            ctx,
+            actionLookupKey,
+            recorded,
+            postCommitIntent,
+            postAttempt,
+          );
+        }
+        if (postAttempt?.leaseId !== ctx.claim.leaseId) {
+          ctx.completedActionKeys[actionLookupKey] = {
+            ...recorded,
+            status: postCommitIntent.status,
+          };
+          await this.#persistLoopCheckpoint(ctx);
+          throw new OpcError(
+            'CONFLICT_CAS',
+            `Pre-handoff authorized action attempt ${commitRes.dispatchAttemptId} from a prior lease requires reconciliation before step completion`,
+            {
+              actionIntentId: recorded.actionIntentId,
+              dispatchAttemptId: commitRes.dispatchAttemptId,
+            },
+          );
+        }
       }
 
       await this.#handoffDispatchAndRecordOutcome(
@@ -2049,6 +2240,8 @@ export class AgentHarness {
         recordAttemptOutcome,
       );
     }
+
+    return null;
   }
 
   async #buildAbortedResult(ctx: MutableLoopContext): Promise<HarnessExecutionResult> {
@@ -2116,7 +2309,10 @@ export class AgentHarness {
       });
       ctx.iteration += 1;
       await this.#persistLoopCheckpoint(ctx);
-      await this.#reconcileAndDispatchPreparedActions(ctx);
+      const pendingActionResult = await this.#reconcileAndDispatchPreparedActions(ctx);
+      if (pendingActionResult !== null) {
+        return pendingActionResult;
+      }
       if (ctx.input.signal?.aborted) {
         return await this.#buildAbortedResult(ctx);
       }
@@ -2178,7 +2374,10 @@ export class AgentHarness {
 
     const checkpointId = await this.#persistLoopCheckpoint(ctx);
     if (!effectiveRequiresApproval) {
-      await this.#reconcileAndDispatchPreparedActions(ctx);
+      const pendingActionResult = await this.#reconcileAndDispatchPreparedActions(ctx);
+      if (pendingActionResult !== null) {
+        return pendingActionResult;
+      }
       if (ctx.input.signal?.aborted) {
         return await this.#buildAbortedResult(ctx);
       }
@@ -2315,6 +2514,37 @@ export class AgentHarness {
     ctx: MutableLoopContext,
     decision: Extract<ModelDecision, { readonly type: 'complete' }>,
   ): Promise<HarnessExecutionResult> {
+    if (
+      Object.keys(ctx.completedActionKeys).length > 0 &&
+      (this.#actionAdapter !== undefined ||
+        this.#blockUnconfiguredOutboundDispatch ||
+        this.#kernel.getActionIntent !== undefined)
+    ) {
+      const pendingResult = await this.#reconcileAndDispatchPreparedActions(ctx);
+      if (pendingResult !== null) {
+        return pendingResult;
+      }
+      if (ctx.input.signal?.aborted) {
+        return await this.#buildAbortedResult(ctx);
+      }
+      for (const [key, rec] of Object.entries(ctx.completedActionKeys)) {
+        if (
+          rec.status !== 'SUCCEEDED' &&
+          rec.status !== 'CANCELLED' &&
+          rec.status !== 'FAILED'
+        ) {
+          throw new OpcError(
+            'CONFLICT_CAS',
+            `Cannot complete step while prepared action "${key}" remains unresolved (status=${rec.status})`,
+            {
+              actionIntentId: rec.actionIntentId,
+              status: rec.status,
+            },
+          );
+        }
+      }
+    }
+
     const logicalId = ctx.input.artifactLogicalId ?? `step-${ctx.claim.stepId}-output`;
     let artifactInfo = ctx.submittedArtifact;
     if (artifactInfo === null) {
@@ -2394,13 +2624,12 @@ export class AgentHarness {
     const maxIterations = input.maxIterations ?? DEFAULT_MAX_ITERATIONS;
     const maxRepairRetries = input.maxRepairRetries ?? DEFAULT_MAX_REPAIR_RETRIES;
     const selectedModelCaps = this.#resolveLiveModelCapabilities(modelId);
-    const fallbackModelCaps = selectedModelCaps ?? this.#modelGateway.describe();
-    const maxContextTokens = input.maxContextTokens ?? fallbackModelCaps.maxContextTokens;
+    const maxContextTokens = input.maxContextTokens ?? selectedModelCaps.maxContextTokens;
     const outputReserveTokens = Math.min(
       input.outputReserveTokens ?? DEFAULT_OUTPUT_RESERVE_TOKENS,
-      fallbackModelCaps.maxOutputTokens,
+      selectedModelCaps.maxOutputTokens,
     );
-    const supportsJsonMode = selectedModelCaps !== null ? selectedModelCaps.supportsJsonMode : false;
+    const supportsJsonMode = selectedModelCaps.supportsJsonMode;
 
     const ctx: MutableLoopContext = {
       input,
@@ -2424,7 +2653,10 @@ export class AgentHarness {
       heartbeatSeq: initialState.heartbeatSeq,
     };
 
-    await this.#reconcileAndDispatchPreparedActions(ctx);
+    const pendingActionResult = await this.#reconcileAndDispatchPreparedActions(ctx);
+    if (pendingActionResult !== null) {
+      return pendingActionResult;
+    }
     if (input.signal?.aborted) {
       return await this.#buildAbortedResult(ctx);
     }

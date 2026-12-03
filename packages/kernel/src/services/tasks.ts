@@ -4728,8 +4728,17 @@ export async function answerClarificationRequest(
 
       // Canonical lock order: task -> step -> clarification_request -> conversation_thread -> media_attachment.
       const taskRow = (
-        await tx.client.query<{ readonly status: TaskStatus }>(
-          'SELECT status FROM opc.task WHERE company_id = $1 AND id = $2 FOR UPDATE',
+        await tx.client.query<{
+          readonly status: TaskStatus;
+          readonly created_by_principal_id: string;
+          readonly owner_principal_id: string | null;
+          readonly org_id: string | null;
+          readonly metadata_json: unknown;
+        }>(
+          `SELECT status, created_by_principal_id, owner_principal_id, org_id, metadata_json
+           FROM opc.task
+           WHERE company_id = $1 AND id = $2
+           FOR UPDATE`,
           [tx.companyId, targetTaskId],
         )
       ).rows[0];
@@ -4788,6 +4797,73 @@ export async function answerClarificationRequest(
           'INVALID_STATE_TRANSITION',
           `Clarification request is in status ${clarRow.status} and cannot be answered`,
           { clarificationId: validClarificationId, status: clarRow.status },
+        );
+      }
+
+      // Enforce task-level accountable owner, active org owner, or explicit task delegation (B2 F-001).
+      const isTaskCreatorOrOwner =
+        taskRow.created_by_principal_id === tx.actor.principalId ||
+        taskRow.owner_principal_id === tx.actor.principalId;
+
+      let isOrgOwner = false;
+      if (!isTaskCreatorOrOwner && taskRow.org_id !== null) {
+        const orgRow = (
+          await tx.client.query<{ readonly owner_principal_id: string | null }>(
+            `SELECT owner_principal_id
+             FROM opc.organization
+             WHERE company_id = $1 AND id = $2 AND status = 'ACTIVE'
+             LIMIT 1`,
+            [tx.companyId, taskRow.org_id],
+          )
+        ).rows[0];
+        isOrgOwner = orgRow?.owner_principal_id === tx.actor.principalId;
+      }
+
+      let hasExplicitTaskDelegation = false;
+      if (!isTaskCreatorOrOwner && !isOrgOwner) {
+        const metadataRecord =
+          typeof taskRow.metadata_json === 'object' &&
+          taskRow.metadata_json !== null &&
+          !Array.isArray(taskRow.metadata_json)
+            ? (taskRow.metadata_json as Record<string, unknown>)
+            : null;
+        const delegatedPrincipals = metadataRecord?.['delegatedAnswerPrincipalIds'];
+        if (
+          Array.isArray(delegatedPrincipals) &&
+          delegatedPrincipals.some(
+            (entry) =>
+              typeof entry === 'string' &&
+              entry.trim().toLowerCase() === tx.actor.principalId.toLowerCase(),
+          )
+        ) {
+          hasExplicitTaskDelegation = true;
+        } else {
+          const taskGrantRes = await tx.client.query<{ readonly id: string }>(
+            `SELECT id
+             FROM opc.grant_record
+             WHERE company_id = $1
+               AND principal_id = $2
+               AND revoked_at IS NULL
+               AND (expires_at IS NULL OR expires_at > clock_timestamp())
+               AND permission IN ('task.transition', 'view.query', 'clarification.answer', 'task.clarification.answer')
+               AND scope_ref IN ($3, $4)
+             LIMIT 1`,
+            [
+              tx.companyId,
+              tx.actor.principalId,
+              `task:${clarRow.task_id}`,
+              `clarification:${clarRow.id}`,
+            ],
+          );
+          hasExplicitTaskDelegation = taskGrantRes.rows.length > 0;
+        }
+      }
+
+      if (!isTaskCreatorOrOwner && !isOrgOwner && !hasExplicitTaskDelegation) {
+        throw new OpcError(
+          'NOT_FOUND_OR_FORBIDDEN',
+          'Actor is not authorized to answer clarifications for this task',
+          { taskId: clarRow.task_id, clarificationId: clarRow.id },
         );
       }
 
