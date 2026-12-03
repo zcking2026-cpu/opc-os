@@ -64,6 +64,7 @@ import {
   type ExecutionProfileSelection,
   type ExternalActionAdapterPort,
   type HarnessExecutionResult,
+  type HarnessMcpGatewayPort,
   type KernelActionIntentView,
   type KernelClaimStepInput,
   type KernelClaimStepResult,
@@ -122,6 +123,9 @@ import { z } from 'zod';
 export const SYSTEM_WEBHOOK_OUTBOX_PURPOSE = 'system.webhook_outbox';
 const DEFAULT_POLL_INTERVAL_MS = 1_000;
 const DEFAULT_MAX_STEPS_PER_TICK = 4;
+const STEP_RESERVE_MULTIPLIER = 15n;
+const STEP_RESERVE_FLOOR_MICRO_USD = 300_000n;
+const STEP_RESERVE_CAP_MICRO_USD = 2_000_000n;
 const MAX_VERIFIED_ARTIFACT_CONTEXT_CHARS = 32_768;
 const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/;
 const MAX_RETRY_FEEDBACK_EXCERPT_BYTES = 4_096;
@@ -993,15 +997,31 @@ function createArtifactBoundModelGateway(
   };
 }
 
+function formatMicroUsdDigits(amount: bigint): string {
+  return amount.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
 function createArtifactBoundMcpGateway(
-  delegate: McpGatewayPort,
+  delegate: HarnessMcpGatewayPort,
   artifactStore: LocalArtifactStore,
   binding: VerifiedReleaseExecutionBinding,
-): McpGatewayPort {
+): HarnessMcpGatewayPort {
   const bindingMetadata = buildBindingGatewayMetadata(binding);
 
   return {
     listTools: () => delegate.listTools(),
+    ...(typeof delegate.isDeterministicReadOnlyTool === 'function'
+      ? {
+          isDeterministicReadOnlyTool: (toolName: string): boolean =>
+            delegate.isDeterministicReadOnlyTool!(toolName),
+        }
+      : {}),
+    ...(typeof delegate.managesOwnLeaseKeepalive === 'function'
+      ? {
+          managesOwnLeaseKeepalive: (toolName: string): boolean =>
+            delegate.managesOwnLeaseKeepalive!(toolName),
+        }
+      : {}),
     callTool: async (
       req: McpToolCallRequest,
       signal?: AbortSignal,
@@ -2859,11 +2879,11 @@ export class OpcServerBackgroundRuntime {
     const recordedMaterialSources: StepSourceEntry[] = [];
     let selectedWorkerPrincipalId: PrincipalId | null = null;
 
-    const baseMcpGateway =
+    const baseMcpGateway: HarnessMcpGatewayPort =
       releaseBinding !== null
         ? createArtifactBoundMcpGateway(this.#mcpGateway, this.#artifactStore, releaseBinding)
         : this.#mcpGateway;
-    const stepMcpGateway: McpGatewayPort =
+    const stepMcpGateway: HarnessMcpGatewayPort =
       this.#artifactStore !== undefined && hasMediaTable
         ? this.#createStepScopedMcpGateway({
             delegate: baseMcpGateway,
@@ -3075,11 +3095,6 @@ export class OpcServerBackgroundRuntime {
 
     const alreadySettledMicroUsd = await this.#getAlreadySettledStepCost(cid, candidate.step_id);
 
-    // Clear stale blocked reason once preflight checks pass
-    if (hasOrchColumns && candidate.blocked_reason !== null) {
-      await this.#clearStepBlockedReason(cid, candidate.task_id, candidate.step_id);
-    }
-
     const stepSources: StepSourceEntry[] = [];
     const strategyMeta: Record<string, unknown> = {
       executionTier: candidate.execution_tier,
@@ -3202,23 +3217,7 @@ export class OpcServerBackgroundRuntime {
         settlerPrincipalId !== undefined &&
         stepMinBudgetMicroUsd !== null
       ) {
-        const reserverRes = await this.#pool.query<{ readonly id: string }>(
-          `SELECT p.id
-           FROM opc.principal p
-           JOIN opc.grant_record g
-             ON g.company_id = p.company_id
-            AND g.principal_id = p.id
-            AND g.revoked_at IS NULL
-            AND (g.expires_at IS NULL OR g.expires_at > clock_timestamp())
-           WHERE p.company_id = $1
-             AND p.active = true
-             AND (p.kind <> 'agent' OR p.agent_lifecycle = 'ACTIVE')
-             AND g.permission = 'org.request.route'
-           ORDER BY CASE WHEN p.id = $2 THEN 0 WHEN p.id = $3 THEN 1 ELSE 2 END, p.created_at ASC
-           LIMIT 1`,
-          [cid, settlerPrincipalId, workerPrincipalId],
-        );
-        if (reserverRes.rows[0] === undefined) {
+        if (stepMinBudgetMicroUsd > STEP_RESERVE_CAP_MICRO_USD) {
           await this.#recordBlockedDiagnostic(hasDiagnosticTable, hasOrchColumns, {
             companyId: cid,
             taskId: candidate.task_id,
@@ -3228,46 +3227,92 @@ export class OpcServerBackgroundRuntime {
             executorRoleRef: selectedWorker.role_ref,
             executorManifestVersionId: selectedWorker.manifest_version_id,
             selectionReason: executorSelection.selectionReason,
-            blockedCode: 'ORCHESTRATION_PERMISSION_MISSING',
-            blockedNextAction: '缺少具备 org.request.route 权限的服务或员工主体以预留预算，请检查权限配置。',
+            blockedCode: 'STEP_RESERVE_CAP_EXCEEDED',
+            blockedNextAction: `当前步骤所需最低模型配置预估费用（${formatMicroUsdDigits(stepMinBudgetMicroUsd)} micro-USD）超过单步预算预留上限（${formatMicroUsdDigits(STEP_RESERVE_CAP_MICRO_USD)} micro-USD），请配置更低成本的可用模型或调整步骤能力要求。`,
           });
           return false;
         }
-        reserverPrincipalId = toPrincipalId(reserverRes.rows[0].id);
-        // Reserve realistic multi-turn execution headroom (bounded by available free balance)
-        // so normal multi-turn / long-output steps stay within held funds instead of overflowing
-        // a tiny single-call hold and falsely freezing a funded envelope; unused funds are
-        // released deterministically in finally.
-        const STEP_RESERVE_MULTIPLIER = 15n;
-        const STEP_RESERVE_FLOOR_MICRO_USD = 300_000n;
-        const STEP_RESERVE_CAP_MICRO_USD = 2_000_000n;
-        const scaledHeadroomMicroUsd = stepMinBudgetMicroUsd * STEP_RESERVE_MULTIPLIER;
-        const desiredReserveMicroUsd =
-          scaledHeadroomMicroUsd > STEP_RESERVE_CAP_MICRO_USD
-            ? STEP_RESERVE_CAP_MICRO_USD
-            : scaledHeadroomMicroUsd > STEP_RESERVE_FLOOR_MICRO_USD
-              ? scaledHeadroomMicroUsd
-              : STEP_RESERVE_FLOOR_MICRO_USD;
-        const stepReserveAmountMicroUsd =
-          stepMinBudgetMicroUsd <= 0n
-            ? stepMinBudgetMicroUsd
-            : availableFreeMicroUsd >= desiredReserveMicroUsd
-              ? desiredReserveMicroUsd
-              : availableFreeMicroUsd >= stepMinBudgetMicroUsd
-                ? availableFreeMicroUsd
-                : stepMinBudgetMicroUsd;
-        const reserveRes = await reserveBudget(this.#bus, {
-          companyId: cid,
-          actorPrincipalId: reserverPrincipalId,
-          idempotencyKey: `bg-reserve:${candidate.step_id}:${randomUUID()}`,
-          envelopeId: toEnvelopeId(targetEnvelopeId),
-          amountMicroUsd: nonNegativeMicroUsd(stepReserveAmountMicroUsd),
-          principalId: workerPrincipalId,
-          taskId: toTaskId(candidate.task_id),
-          stepId: toStepId(candidate.step_id),
-        });
-        activeReservationId = reserveRes.result.reservationId;
-        remainingHeldOnReservation = stepReserveAmountMicroUsd;
+        if (availableFreeMicroUsd < stepMinBudgetMicroUsd) {
+          await this.#recordBlockedDiagnostic(hasDiagnosticTable, hasOrchColumns, {
+            companyId: cid,
+            taskId: candidate.task_id,
+            stepId: candidate.step_id,
+            planVersion: candidate.step_plan_version,
+            executorPrincipalId: selectedWorker.principal_id,
+            executorRoleRef: selectedWorker.role_ref,
+            executorManifestVersionId: selectedWorker.manifest_version_id,
+            selectionReason: executorSelection.selectionReason,
+            blockedCode: 'BUDGET_INSUFFICIENT',
+            blockedNextAction: `当前预算包可用余额（${formatMicroUsdDigits(availableFreeMicroUsd)} micro-USD）低于本步骤所需最低模型配置预估费用（${formatMicroUsdDigits(stepMinBudgetMicroUsd)} micro-USD），请充值、解冻或分配新的预算包后继续。`,
+          });
+          return false;
+        }
+        if (stepMinBudgetMicroUsd > 0n) {
+          const reserverRes = await this.#pool.query<{ readonly id: string }>(
+            `SELECT p.id
+             FROM opc.principal p
+             JOIN opc.grant_record g
+               ON g.company_id = p.company_id
+              AND g.principal_id = p.id
+              AND g.revoked_at IS NULL
+              AND (g.expires_at IS NULL OR g.expires_at > clock_timestamp())
+             WHERE p.company_id = $1
+               AND p.active = true
+               AND (p.kind <> 'agent' OR p.agent_lifecycle = 'ACTIVE')
+               AND g.permission = 'org.request.route'
+             ORDER BY CASE WHEN p.id = $2 THEN 0 WHEN p.id = $3 THEN 1 ELSE 2 END, p.created_at ASC
+             LIMIT 1`,
+            [cid, settlerPrincipalId, workerPrincipalId],
+          );
+          if (reserverRes.rows[0] === undefined) {
+            await this.#recordBlockedDiagnostic(hasDiagnosticTable, hasOrchColumns, {
+              companyId: cid,
+              taskId: candidate.task_id,
+              stepId: candidate.step_id,
+              planVersion: candidate.step_plan_version,
+              executorPrincipalId: selectedWorker.principal_id,
+              executorRoleRef: selectedWorker.role_ref,
+              executorManifestVersionId: selectedWorker.manifest_version_id,
+              selectionReason: executorSelection.selectionReason,
+              blockedCode: 'ORCHESTRATION_PERMISSION_MISSING',
+              blockedNextAction: '缺少具备 org.request.route 权限的服务或员工主体以预留预算，请检查权限配置。',
+            });
+            return false;
+          }
+          reserverPrincipalId = toPrincipalId(reserverRes.rows[0].id);
+          // Reserve realistic multi-turn execution headroom (bounded by available free balance)
+          // so normal multi-turn / long-output steps stay within held funds instead of overflowing
+          // a tiny single-call hold and falsely freezing a funded envelope; unused funds are
+          // released deterministically in finally.
+          const scaledHeadroomMicroUsd = stepMinBudgetMicroUsd * STEP_RESERVE_MULTIPLIER;
+          const desiredReserveMicroUsd =
+            scaledHeadroomMicroUsd > STEP_RESERVE_CAP_MICRO_USD
+              ? STEP_RESERVE_CAP_MICRO_USD
+              : scaledHeadroomMicroUsd > STEP_RESERVE_FLOOR_MICRO_USD
+                ? scaledHeadroomMicroUsd
+                : STEP_RESERVE_FLOOR_MICRO_USD;
+          const stepReserveAmountMicroUsd =
+            availableFreeMicroUsd < desiredReserveMicroUsd
+              ? availableFreeMicroUsd
+              : desiredReserveMicroUsd;
+          const reserveRes = await reserveBudget(this.#bus, {
+            companyId: cid,
+            actorPrincipalId: reserverPrincipalId,
+            idempotencyKey: `bg-reserve:${candidate.step_id}:${randomUUID()}`,
+            envelopeId: toEnvelopeId(targetEnvelopeId),
+            amountMicroUsd: nonNegativeMicroUsd(stepReserveAmountMicroUsd),
+            principalId: workerPrincipalId,
+            taskId: toTaskId(candidate.task_id),
+            stepId: toStepId(candidate.step_id),
+          });
+          activeReservationId = reserveRes.result.reservationId;
+          remainingHeldOnReservation = stepReserveAmountMicroUsd;
+        }
+      }
+
+      // Clear stale blocked reason once all preflight & budget checks pass
+      if (hasOrchColumns && candidate.blocked_reason !== null) {
+        await this.#clearStepBlockedReason(cid, candidate.task_id, candidate.step_id);
       }
 
       // Cap AgentHarness remaining budget strictly at (reserved allowance + alreadySettled) so execution never exceeds held capacity
@@ -3503,20 +3548,24 @@ export class OpcServerBackgroundRuntime {
         },
       };
 
-      const stepGatewayReadCheck = stepMcpGateway as McpGatewayPort & {
-        readonly isDeterministicReadOnlyTool?: (name: string) => boolean;
-      };
-      const meteredMcpGateway: McpGatewayPort & {
+      const meteredMcpGateway: HarnessMcpGatewayPort & {
         isDeterministicReadOnlyTool(name: string): boolean;
+        managesOwnLeaseKeepalive(toolName: string): boolean;
       } = {
         listTools: () => stepMcpGateway.listTools(),
         isDeterministicReadOnlyTool: (toolName: string): boolean => {
-          if (typeof stepGatewayReadCheck.isDeterministicReadOnlyTool === 'function') {
-            return stepGatewayReadCheck.isDeterministicReadOnlyTool(toolName);
+          if (typeof stepMcpGateway.isDeterministicReadOnlyTool === 'function') {
+            return stepMcpGateway.isDeterministicReadOnlyTool(toolName);
           }
           return availableTools.some(
             (tool) => tool.name === toolName && tool.riskTier === 'T0' && tool.idempotent === true,
           );
+        },
+        managesOwnLeaseKeepalive: (toolName: string): boolean => {
+          if (typeof stepMcpGateway.managesOwnLeaseKeepalive === 'function') {
+            return stepMcpGateway.managesOwnLeaseKeepalive(toolName);
+          }
+          return false;
         },
         callTool: async (req, signal) => {
           const toolRes = await stepMcpGateway.callTool(req, signal);
@@ -4272,7 +4321,7 @@ export class OpcServerBackgroundRuntime {
   }
 
   #createStepScopedMcpGateway(deps: {
-    readonly delegate: McpGatewayPort;
+    readonly delegate: HarnessMcpGatewayPort;
     readonly companyId: CompanyId;
     readonly taskId: TaskId;
     readonly stepId: StepId;
@@ -4291,11 +4340,10 @@ export class OpcServerBackgroundRuntime {
     } | null;
     readonly verifyCanaryBinding: () => Promise<void>;
     readonly recordMaterialSource: (entry: StepSourceEntry) => void;
-  }): McpGatewayPort & { isDeterministicReadOnlyTool(name: string): boolean } {
-    const delegateReadCheck = deps.delegate as McpGatewayPort & {
-      readonly isDeterministicReadOnlyTool?: (name: string) => boolean;
-    };
-
+  }): HarnessMcpGatewayPort & {
+    isDeterministicReadOnlyTool(name: string): boolean;
+    managesOwnLeaseKeepalive(toolName: string): boolean;
+  } {
     return {
       listTools: async (): Promise<McpToolDescriptor[]> => {
         const baseTools = await deps.delegate.listTools();
@@ -4318,11 +4366,13 @@ export class OpcServerBackgroundRuntime {
         if (toolName === MEDIA_PROCESS_FILES_TOOL_NAME) {
           return false;
         }
-        if (typeof delegateReadCheck.isDeterministicReadOnlyTool === 'function') {
-          return delegateReadCheck.isDeterministicReadOnlyTool(toolName);
+        if (typeof deps.delegate.isDeterministicReadOnlyTool === 'function') {
+          return deps.delegate.isDeterministicReadOnlyTool(toolName);
         }
         return false;
       },
+      managesOwnLeaseKeepalive: (toolName: string): boolean =>
+        toolName === MEDIA_PROCESS_FILES_TOOL_NAME && deps.sandboxRunner !== undefined,
       callTool: async (
         req: McpToolCallRequest,
         signal?: AbortSignal,
@@ -4576,7 +4626,6 @@ export class OpcServerBackgroundRuntime {
         }
 
         const workerPrincipalId = deps.getWorkerPrincipalId();
-        await deps.verifyCanaryBinding();
         if (signal?.aborted) {
           throw createMediaAbortError(signal);
         }
@@ -4725,7 +4774,7 @@ export class OpcServerBackgroundRuntime {
           }
         };
 
-        const hbIntervalMs = Math.max(3_000, Math.floor(claimed.leaseTtlMs / 3));
+        const hbIntervalMs = Math.max(1_000, Math.floor(claimed.leaseTtlMs / 3));
         const scheduleNextHeartbeat = (): void => {
           if (hbState.stopped || toolAbortController.signal.aborted || hbState.leaseLostError !== null) {
             return;
@@ -4760,6 +4809,9 @@ export class OpcServerBackgroundRuntime {
             await renewLeaseOnce();
           }
           scheduleNextHeartbeat();
+          throwIfInterrupted();
+
+          await deps.verifyCanaryBinding();
           throwIfInterrupted();
 
           const inputHostFiles: Record<string, string> = {};

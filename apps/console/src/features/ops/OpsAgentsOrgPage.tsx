@@ -117,7 +117,7 @@ function normalizeAgentsSubTab(raw: string | undefined): AgentsOrgSubTab {
 
 export function OpsAgentsOrgPage() {
   const { token, authStatus, sessionGen, handleUnauthorized } = useAuth();
-  const { overview, guardState, guardStale, refreshCore } = useWorkspaceData();
+  const { overview, guardState, guardStale, markGuardStale } = useWorkspaceData();
   const { route, navigate } = useRouter();
   const { opsRefreshSeq } = useOpsRefresh();
 
@@ -368,7 +368,7 @@ export function OpsAgentsOrgPage() {
           return false;
         }
         if (isConflictOrStoppedError(err)) {
-          void refreshCore();
+          markGuardStale();
           void loadCategoryData();
         }
         setActionError(formatApiErrorNotice(actionLabel, err));
@@ -379,7 +379,7 @@ export function OpsAgentsOrgPage() {
         }
       }
     },
-    [guardState, handleUnauthorized, loadCategoryData, mutationsBlocked, refreshCore],
+    [guardState, handleUnauthorized, loadCategoryData, markGuardStale, mutationsBlocked],
   );
 
   const handleInspectRetirement = useCallback(

@@ -324,6 +324,11 @@ export function ConversationWorkspacePage() {
           preferredIntensity={ws.preferredIntensity}
           onIntensityChange={ws.setPreferredIntensity}
           pendingUploads={ws.pendingUploads}
+          hasPreservedHomeHandoff={ws.hasPreservedHomeHandoff}
+          preservedHandoffAttachments={ws.preservedHandoffAttachments}
+          onRemovePreservedHandoffAttachment={ws.removePreservedHandoffAttachment}
+          onDiscardPreservedHandoff={ws.discardPreservedHomeHandoff}
+          onRetryPreservedHandoff={ws.retryPreservedHomeHandoff}
           isDragOver={ws.isDragOver}
           focusedReview={ws.focusedReview}
           onClearFocusedReview={() => ws.setFocusedReview(null)}

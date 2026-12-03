@@ -130,7 +130,7 @@ function mapStrategyStatusTone(status: CognitiveStrategyStatusDto): SemanticTone
 
 export function OpsModelsRoutingPage() {
   const { token, authStatus, sessionGen, handleUnauthorized } = useAuth();
-  const { guardState, guardStale, refreshCore } = useWorkspaceData();
+  const { guardState, guardStale, markGuardStale } = useWorkspaceData();
   const { route, navigate } = useRouter();
   const { opsRefreshSeq } = useOpsRefresh();
 
@@ -349,7 +349,7 @@ export function OpsModelsRoutingPage() {
           return;
         }
         if (isConflictOrStoppedError(err)) {
-          void refreshCore();
+          markGuardStale();
           void loadCategoryData();
         }
         setActionError(formatApiErrorNotice(`Weight Policy (${operation})`, err));
@@ -359,7 +359,7 @@ export function OpsModelsRoutingPage() {
         }
       }
     },
-    [guardState, handleUnauthorized, loadCategoryData, mutationsBlocked, policyReason, refreshCore],
+    [guardState, handleUnauthorized, loadCategoryData, markGuardStale, mutationsBlocked, policyReason],
   );
 
   const modelColumns = useMemo<readonly DataTableColumn<ConfiguredModelCatalogItemDto>[]>(

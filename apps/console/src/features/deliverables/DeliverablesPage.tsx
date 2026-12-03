@@ -150,7 +150,7 @@ export function DeliverablesPage(): React.JSX.Element {
     userDeliverablesByTask,
     taskErrorsByTask,
     loadUserDeliverables,
-    hydrateTasksDeliverables,
+    hydrateUserDeliverables,
     hydrationProgress,
   } = useWorkspaceData();
   const { route, navigate, replace } = useRouter();
@@ -171,11 +171,13 @@ export function DeliverablesPage(): React.JSX.Element {
   const sessionGenRef = useRef<number>(sessionGen);
   sessionGenRef.current = sessionGen;
   const downloadAbortRef = useRef<AbortController | null>(null);
+  const forcedEntryDoneRef = useRef<Set<string>>(new Set());
 
   // Reset transient page state on session switch
   useEffect(() => {
     downloadAbortRef.current?.abort();
     downloadAbortRef.current = null;
+    forcedEntryDoneRef.current.clear();
     setPreviewEntryId(null);
     setDownloadingId(null);
     setActionNotice(null);
@@ -237,25 +239,33 @@ export function DeliverablesPage(): React.JSX.Element {
       .join('|');
   }, [hydrationTargetIds, selectedTaskFilter, taskById]);
 
-  // Hydrate bounded candidates via WorkspaceDataProvider (max 4 concurrent requests)
+  // Hydrate bounded candidates via WorkspaceDataProvider (max 4 concurrent requests).
+  // Force-revalidate ONCE per mount + sessionGen on route entry once candidate IDs are available;
+  // subsequent routine overview polls run non-forced so unchanged tasks are skipped.
   useEffect(() => {
     if (overview === null && routeTaskId === undefined) {
       return;
     }
-    if (selectedTaskFilter !== 'all') {
-      void hydrateTasksDeliverables([selectedTaskFilter]);
+    const candidateTaskIds =
+      selectedTaskFilter !== 'all' ? [selectedTaskFilter] : hydrationTargetIds;
+    if (candidateTaskIds.length === 0) {
       return;
     }
-    if (hydrationTargetIds.length > 0) {
-      void hydrateTasksDeliverables(hydrationTargetIds);
+    const entryScopeKey = `${sessionGen}::${selectedTaskFilter}`;
+    if (!forcedEntryDoneRef.current.has(entryScopeKey)) {
+      forcedEntryDoneRef.current.add(entryScopeKey);
+      hydrateUserDeliverables(candidateTaskIds, { force: true });
+      return;
     }
+    hydrateUserDeliverables(candidateTaskIds);
   }, [
-    hydrateTasksDeliverables,
+    hydrateUserDeliverables,
     hydrationSignature,
     hydrationTargetIds,
     overview,
     routeTaskId,
     selectedTaskFilter,
+    sessionGen,
   ]);
 
   // Extract ONLY real deliverable entries from hydrated task deliverables
@@ -464,11 +474,11 @@ export function DeliverablesPage(): React.JSX.Element {
       if (selectedTaskFilter !== 'all') {
         void loadUserDeliverables(selectedTaskFilter, { force: true }).catch(() => undefined);
       } else if (hydrationTargetIds.length > 0) {
-        void hydrateTasksDeliverables(hydrationTargetIds, { force: true });
+        hydrateUserDeliverables(hydrationTargetIds, { force: true });
       }
     });
   }, [
-    hydrateTasksDeliverables,
+    hydrateUserDeliverables,
     hydrationTargetIds,
     loadUserDeliverables,
     refreshCore,

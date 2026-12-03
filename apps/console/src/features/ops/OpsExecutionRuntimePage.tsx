@@ -61,6 +61,13 @@ interface BannerFeedback {
   readonly text: string;
 }
 
+interface ScopedEndpointError {
+  readonly forbidden: boolean;
+  readonly message: string;
+}
+
+type VerifyVerdict = 'PASS' | 'RETRY' | 'FAIL';
+
 const OPS_T0_TOOL_DEFAULT_ARGS: Readonly<Record<OpsT0ToolName, string>> = {
   'text.dedupe_lines': JSON.stringify({ text: 'line1\nline1\nline2' }, null, 2),
   'text.analyze_sources': JSON.stringify(
@@ -236,11 +243,31 @@ function isForbiddenApiError(err: unknown): boolean {
   );
 }
 
+function isConflictOrStoppedError(err: unknown): boolean {
+  return (
+    err instanceof OpcApiError &&
+    (err.status === 409 || err.code === 'CONFLICT_CAS' || err.code === 'COMPANY_STOPPED')
+  );
+}
+
 function formatOpsError(err: unknown): string {
   if (err instanceof OpcApiError) {
     return `[${err.code} / HTTP ${err.status}] ${err.message}`;
   }
   return err instanceof Error ? err.message : String(err);
+}
+
+function toScopedEndpointError(err: unknown, label: string): ScopedEndpointError {
+  if (isForbiddenApiError(err)) {
+    return {
+      forbidden: true,
+      message: `当前凭据无权查看 ${label}（HTTP 403），会话状态未受影响。`,
+    };
+  }
+  return {
+    forbidden: false,
+    message: formatOpsError(err),
+  };
 }
 
 function poolStatusTone(status: ComputePoolStatusDto): 'success' | 'warning' | 'danger' {
@@ -298,6 +325,7 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
     coreForbidden,
     refreshing,
     refreshCore,
+    markGuardStale,
     opsDeliverablesByTask,
     taskErrorsByTask,
     loadOpsDeliverables,
@@ -358,13 +386,16 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
   const [createTaskError, setCreateTaskError] = useState<string | null>(null);
 
   const [expandedOpsTaskId, setExpandedOpsTaskId] = useState<string | null>(null);
-  const [loadingOpsTasks, setLoadingOpsTasks] = useState<Readonly<Record<string, boolean>>>({});
+  const [loadingDeliverablesByTask, setLoadingDeliverablesByTask] = useState<
+    Readonly<Record<string, boolean>>
+  >({});
+  const opsInFlightCountRef = useRef<Record<string, number>>({});
+  const lastExpandedTaskSigRef = useRef<string | null>(null);
   const [localOpsErrors, setLocalOpsErrors] = useState<Readonly<Record<string, string>>>({});
-  const [verifyingStepId, setVerifyingStepId] = useState<string | null>(null);
+  const [verifyingKey, setVerifyingKey] = useState<string | null>(null);
   const [stepStaleAlertById, setStepStaleAlertById] = useState<Readonly<Record<string, string>>>(
     {},
   );
-  const autoLoadedVerifyingRef = useRef<Map<string, string>>(new Map());
 
   // Recent Authorized Events (cursor + limit=50)
   const [events, setEvents] = useState<readonly OutboxEventDto[]>([]);
@@ -405,8 +436,9 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
   const [computeNodes, setComputeNodes] = useState<readonly ComputeNodeDto[]>([]);
   const [computeLeases, setComputeLeases] = useState<readonly ComputeLeaseDto[]>([]);
   const [computeLoading, setComputeLoading] = useState<boolean>(false);
-  const [computeError, setComputeError] = useState<string | null>(null);
-  const [computeForbidden, setComputeForbidden] = useState<boolean>(false);
+  const [poolsError, setPoolsError] = useState<ScopedEndpointError | null>(null);
+  const [nodesError, setNodesError] = useState<ScopedEndpointError | null>(null);
+  const [leasesError, setLeasesError] = useState<ScopedEndpointError | null>(null);
   const computeAbortRef = useRef<AbortController | null>(null);
 
   const [leaseUnknownReason, setLeaseUnknownReason] = useState<string>(
@@ -430,16 +462,17 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
     mutationAbortRef.current?.abort();
     mutationAbortRef.current = null;
     lastObservedSeqRef.current = 0n;
-    autoLoadedVerifyingRef.current.clear();
+    opsInFlightCountRef.current = {};
+    lastExpandedTaskSigRef.current = null;
 
     setBusyAction(false);
     setFeedback(null);
     setQuotaDirty(false);
     setCreateTaskError(null);
     setExpandedOpsTaskId(null);
-    setLoadingOpsTasks({});
+    setLoadingDeliverablesByTask({});
     setLocalOpsErrors({});
-    setVerifyingStepId(null);
+    setVerifyingKey(null);
     setStepStaleAlertById({});
 
     setEvents([]);
@@ -454,8 +487,9 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
     setComputePools([]);
     setComputeNodes([]);
     setComputeLeases([]);
-    setComputeError(null);
-    setComputeForbidden(false);
+    setPoolsError(null);
+    setNodesError(null);
+    setLeasesError(null);
   }, [sessionGen]);
 
   useEffect(() => {
@@ -576,11 +610,15 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
     token,
   ]);
 
-  // ── On-demand Ops Deliverables loader (with INV-3 auto-load for VERIFYING steps) ──
+  // ── On-demand Ops Deliverables loader (single task on expand/button/expanded revalidation) ──
   const fetchTaskOpsDeliverables = useCallback(
     async (taskId: string, force = false): Promise<void> => {
       const reqGen = sessionGenRef.current;
-      setLoadingOpsTasks((prev) => ({ ...prev, [taskId]: true }));
+      const nextCount = (opsInFlightCountRef.current[taskId] ?? 0) + 1;
+      opsInFlightCountRef.current[taskId] = nextCount;
+      setLoadingDeliverablesByTask((prev) =>
+        prev[taskId] === true ? prev : { ...prev, [taskId]: true },
+      );
       setLocalOpsErrors((prev) => {
         if (!(taskId in prev)) return prev;
         const next = { ...prev };
@@ -600,48 +638,57 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
         setLocalOpsErrors((prev) => ({ ...prev, [taskId]: formatOpsError(err) }));
       } finally {
         if (sessionGenRef.current === reqGen) {
-          setLoadingOpsTasks((prev) => {
-            if (!prev[taskId]) return prev;
-            const next = { ...prev };
-            delete next[taskId];
-            return next;
-          });
+          const remaining = Math.max(0, (opsInFlightCountRef.current[taskId] ?? 1) - 1);
+          if (remaining === 0) {
+            delete opsInFlightCountRef.current[taskId];
+            setLoadingDeliverablesByTask((prev) => {
+              if (!prev[taskId]) return prev;
+              const next = { ...prev };
+              delete next[taskId];
+              return next;
+            });
+          } else {
+            opsInFlightCountRef.current[taskId] = remaining;
+          }
         }
       }
     },
     [handleUnauthorized, loadOpsDeliverables],
   );
 
-  // Auto-load Ops deliverables once per verifying task signature so Verify buttons can bind expectedResultId (INV-3)
-  const verifyingTasksSignature = useMemo(() => {
-    if (overview === null) {
-      return [] as readonly { readonly taskId: string; readonly sig: string }[];
+  // Revalidate ONLY the currently expanded task if its overview fingerprint changes (never all VERIFYING tasks)
+  const expandedTaskSig = useMemo<string | null>(() => {
+    if (expandedOpsTaskId === null || overview === null) {
+      return null;
     }
-    return overview.tasks
-      .filter((t) => t.steps.some((s) => s.status === 'VERIFYING'))
-      .map((t) => ({
-        taskId: t.taskId,
-        sig: `${t.version}:${t.steps.map((s) => `${s.stepId}:${s.status}:${s.version}`).join(',')}`,
-      }));
-  }, [overview]);
-
-  const verifyingTasksKey = useMemo(
-    () => verifyingTasksSignature.map((item) => `${item.taskId}@${item.sig}`).join('|'),
-    [verifyingTasksSignature],
-  );
+    const expandedTask = overview.tasks.find((t) => t.taskId === expandedOpsTaskId);
+    if (expandedTask === undefined) {
+      return null;
+    }
+    const stepSig = expandedTask.steps
+      .map((s) => `${s.stepId}:${s.status}:${s.version}:${s.blockedReason ?? ''}`)
+      .join(',');
+    return `${expandedTask.taskId}:${expandedTask.status}:${expandedTask.version}:${expandedTask.updatedAt}:${stepSig}`;
+  }, [expandedOpsTaskId, overview]);
 
   useEffect(() => {
-    if (activeSubTab !== 'overview' || token.length === 0 || verifyingTasksSignature.length === 0) {
+    if (
+      activeSubTab !== 'overview' ||
+      expandedOpsTaskId === null ||
+      expandedTaskSig === null ||
+      token.length === 0
+    ) {
+      if (activeSubTab !== 'overview' || expandedOpsTaskId === null) {
+        lastExpandedTaskSigRef.current = null;
+      }
       return;
     }
-    for (const item of verifyingTasksSignature) {
-      if (autoLoadedVerifyingRef.current.get(item.taskId) === item.sig) {
-        continue;
-      }
-      autoLoadedVerifyingRef.current.set(item.taskId, item.sig);
-      void fetchTaskOpsDeliverables(item.taskId, false);
+    if (lastExpandedTaskSigRef.current === expandedTaskSig) {
+      return;
     }
-  }, [activeSubTab, fetchTaskOpsDeliverables, sessionGen, token, verifyingTasksKey]);
+    lastExpandedTaskSigRef.current = expandedTaskSig;
+    void fetchTaskOpsDeliverables(expandedOpsTaskId, false);
+  }, [activeSubTab, expandedOpsTaskId, expandedTaskSig, fetchTaskOpsDeliverables, sessionGen, token]);
 
   // ── Scoped Fetch 2: Proactive Missions (activeSubTab === 'proactive') ──
   const fetchProactiveScoped = useCallback(async (): Promise<void> => {
@@ -714,8 +761,9 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
     computeAbortRef.current = controller;
 
     setComputeLoading(true);
-    setComputeError(null);
-    setComputeForbidden(false);
+    setPoolsError(null);
+    setNodesError(null);
+    setLeasesError(null);
 
     try {
       const [poolsRes, nodesRes, leasesRes] = await Promise.allSettled([
@@ -735,23 +783,28 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
         return;
       }
 
-      if (poolsRes.status === 'fulfilled') setComputePools(poolsRes.value);
-      else setComputePools([]);
+      if (poolsRes.status === 'fulfilled') {
+        setComputePools(poolsRes.value);
+        setPoolsError(null);
+      } else if (!isAbortError(poolsRes.reason)) {
+        setComputePools([]);
+        setPoolsError(toScopedEndpointError(poolsRes.reason, 'Compute Pools'));
+      }
 
-      if (nodesRes.status === 'fulfilled') setComputeNodes(nodesRes.value);
-      else setComputeNodes([]);
+      if (nodesRes.status === 'fulfilled') {
+        setComputeNodes(nodesRes.value);
+        setNodesError(null);
+      } else if (!isAbortError(nodesRes.reason)) {
+        setComputeNodes([]);
+        setNodesError(toScopedEndpointError(nodesRes.reason, 'Worker Compute Nodes'));
+      }
 
-      if (leasesRes.status === 'fulfilled') setComputeLeases(leasesRes.value);
-      else setComputeLeases([]);
-
-      if (rejected.length > 0) {
-        const firstErr = rejected[0]?.reason;
-        if (rejected.some((r) => isForbiddenApiError(r.reason))) {
-          setComputeForbidden(true);
-          setComputeError('当前凭据缺少查看算力池或 GPU 租约的权限（HTTP 403），会话状态未受影响。');
-        } else if (!isAbortError(firstErr)) {
-          setComputeError(formatOpsError(firstErr));
-        }
+      if (leasesRes.status === 'fulfilled') {
+        setComputeLeases(leasesRes.value);
+        setLeasesError(null);
+      } else if (!isAbortError(leasesRes.reason)) {
+        setComputeLeases([]);
+        setLeasesError(toScopedEndpointError(leasesRes.reason, 'GPU / Compute Leases'));
       }
     } finally {
       if (computeAbortRef.current === controller) {
@@ -811,11 +864,8 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
           handleUnauthorized();
           return false;
         }
-        if (
-          err instanceof OpcApiError &&
-          (err.code === 'COMPANY_STOPPED' || err.status === 409 || err.code === 'CONFLICT_CAS')
-        ) {
-          void refreshCore();
+        if (isConflictOrStoppedError(err)) {
+          markGuardStale();
         }
         setFeedback({ tone: 'danger', text: formatOpsError(err) });
         return false;
@@ -828,7 +878,7 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
         }
       }
     },
-    [busyAction, handleUnauthorized, refreshCore],
+    [busyAction, handleUnauthorized, markGuardStale],
   );
 
   // ── Overview Handlers ──
@@ -976,29 +1026,42 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
 
   const handleToggleOpsDeliverables = (taskId: string): void => {
     if (expandedOpsTaskId === taskId) {
+      lastExpandedTaskSigRef.current = null;
       setExpandedOpsTaskId(null);
       return;
     }
+    lastExpandedTaskSigRef.current = null;
     setExpandedOpsTaskId(taskId);
-    void fetchTaskOpsDeliverables(taskId, false);
   };
 
-  // INV-3: Step Verification strictly bound to expectedResultId from loadOpsDeliverables(taskId)
+  // INV-3: Step Verification strictly bound to displayed expectedResultId from loadOpsDeliverables(taskId)
   const handleVerifyStep = async (
     taskId: string,
     stepId: string,
-    verdict: 'PASS' | 'FAIL',
+    verdict: VerifyVerdict,
+    displayedResultId: string,
   ): Promise<void> => {
-    if (isGuardBlocked || busyAction || verifyingStepId !== null) {
+    if (
+      isGuardBlocked ||
+      busyAction ||
+      verifyingKey !== null ||
+      loadingDeliverablesByTask[taskId] === true
+    ) {
       return;
     }
     const opsDto = opsDeliverablesByTask[taskId];
     const opsStep = opsDto?.steps.find((s) => s.stepId === stepId);
-    const expectedResultId = opsStep?.resultId?.trim() ?? '';
-    if (expectedResultId.length === 0) {
+    const loadedResultId = opsStep?.resultId?.trim() ?? '';
+    const expectedResultId = displayedResultId.trim();
+    if (
+      opsDto === undefined ||
+      loadedResultId.length === 0 ||
+      expectedResultId.length === 0 ||
+      loadedResultId !== expectedResultId
+    ) {
       setFeedback({
         tone: 'warning',
-        text: '缺少已加载的步骤结果凭据（resultId），请先加载 Ops 交付物遥测后再提交验收结论。',
+        text: '验收结果凭据（resultId）尚未加载或已更新，请先加载/刷新最新验收结果后再提交结论。',
       });
       void fetchTaskOpsDeliverables(taskId, true);
       return;
@@ -1014,8 +1077,9 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
     const controller = new AbortController();
     mutationAbortRef.current = controller;
 
+    const actionKey = `${stepId}:${verdict}`;
     setBusyAction(true);
-    setVerifyingStepId(stepId);
+    setVerifyingKey(actionKey);
     setFeedback(null);
 
     try {
@@ -1041,7 +1105,10 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
       });
       setFeedback({
         tone: 'success',
-        text: `Step ${stepId.slice(0, 8)} verified (${verdict}) against resultId ${expectedResultId.slice(0, 8)}.`,
+        text:
+          verdict === 'RETRY'
+            ? `Step ${stepId.slice(0, 8)} returned for retry (RETRY) against resultId ${expectedResultId.slice(0, 8)}.`
+            : `Step ${stepId.slice(0, 8)} verified (${verdict}) against resultId ${expectedResultId.slice(0, 8)}.`,
       });
       invalidateTaskCache(taskId);
       await Promise.all([
@@ -1057,22 +1124,33 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
         handleUnauthorized();
         return;
       }
-      // INV-3: On 409 CONFLICT_CAS, refresh deliverables, clear pending verdict, require fresh confirmation
-      if (err instanceof OpcApiError && (err.status === 409 || err.code === 'CONFLICT_CAS')) {
+      if (err instanceof OpcApiError && err.code === 'COMPANY_STOPPED') {
+        markGuardStale();
+        invalidateTaskCache(taskId);
         setStepStaleAlertById((prev) => ({
           ...prev,
-          [stepId]: `409 CONFLICT_CAS：结果凭据 ${expectedResultId.slice(0, 8)} 已过期。已自动刷新最新 Ops 交付物，请核对新 resultId 后再提交验收。`,
+          [stepId]: '公司已处于紧急暂停状态（COMPANY_STOPPED），已触发守卫状态同步，请待恢复后再试。',
         }));
         setFeedback({
           tone: 'warning',
-          text: '步骤产出版本已更新（409 CONFLICT_CAS），已刷新最新交付物，请重新核对后再点击 Verify。',
+          text: '公司已进入紧急暂停状态（COMPANY_STOPPED），已同步最新守卫状态。',
         });
-        invalidateTaskCache(taskId);
-        await Promise.all([fetchTaskOpsDeliverables(taskId, true), refreshCore()]);
         return;
       }
-      if (err instanceof OpcApiError && err.code === 'COMPANY_STOPPED') {
-        void refreshCore();
+      // INV-3: On 409 CONFLICT_CAS, invalidate task cache & guard stale, refresh deliverables, require fresh confirmation
+      if (err instanceof OpcApiError && (err.status === 409 || err.code === 'CONFLICT_CAS')) {
+        invalidateTaskCache(taskId);
+        markGuardStale();
+        setStepStaleAlertById((prev) => ({
+          ...prev,
+          [stepId]: `409 CONFLICT_CAS：结果凭据 ${expectedResultId.slice(0, 8)} 已过期。已清除缓存并刷新最新 Ops 交付物，请重新核对新 resultId 后再提交验收。`,
+        }));
+        setFeedback({
+          tone: 'warning',
+          text: '步骤产出或守卫纪元已更新（409 CONFLICT_CAS），已刷新最新交付物与守卫状态，请重新核对后再点击 Verify。',
+        });
+        await fetchTaskOpsDeliverables(taskId, true);
+        return;
       }
       setFeedback({ tone: 'danger', text: formatOpsError(err) });
     } finally {
@@ -1081,7 +1159,7 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
       }
       if (sessionGenRef.current === reqGen) {
         setBusyAction(false);
-        setVerifyingStepId((curr) => (curr === stepId ? null : curr));
+        setVerifyingKey((curr) => (curr === actionKey ? null : curr));
       }
     }
   };
@@ -1643,7 +1721,10 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
                         {overview.tasks.map((task) => {
                           const isOpsExpanded = expandedOpsTaskId === task.taskId;
                           const opsDeliverables = opsDeliverablesByTask[task.taskId];
-                          const opsLoading = loadingOpsTasks[task.taskId] === true;
+                          const hasLoadedDeliverable = opsDeliverables !== undefined;
+                          const isLoadingDeliverable = loadingDeliverablesByTask[task.taskId] === true;
+                          const isGuardActive = !isGuardBlocked;
+                          const hasVerifyingStep = task.steps.some((s) => s.status === 'VERIFYING');
                           const opsErrorMsg =
                             localOpsErrors[task.taskId] ?? taskErrorsByTask[task.taskId]?.message;
 
@@ -1670,14 +1751,19 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
                                         (ds) => ds.stepId === step.stepId,
                                       );
                                       const boundResultId = opsStep?.resultId?.trim() ?? '';
-                                      const hasBoundResultId = boundResultId.length > 0;
+                                      const hasBoundResultId =
+                                        hasLoadedDeliverable && boundResultId.length > 0;
                                       const staleAlert = stepStaleAlertById[step.stepId];
+                                      const passBusy = verifyingKey === `${step.stepId}:PASS`;
+                                      const retryBusy = verifyingKey === `${step.stepId}:RETRY`;
+                                      const failBusy = verifyingKey === `${step.stepId}:FAIL`;
                                       const verifyDisabled =
+                                        !hasLoadedDeliverable ||
+                                        !hasBoundResultId ||
+                                        isLoadingDeliverable ||
+                                        verifyingKey !== null ||
                                         busyAction ||
-                                        isGuardBlocked ||
-                                        opsLoading ||
-                                        verifyingStepId === step.stepId ||
-                                        !hasBoundResultId;
+                                        !isGuardActive;
 
                                       return (
                                         <div key={step.stepId} className="ops-step-item">
@@ -1697,54 +1783,84 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
 
                                           {step.status === 'VERIFYING' && (
                                             <div className="ops-step-verify-group">
-                                              {hasBoundResultId ? (
+                                              {isLoadingDeliverable ? (
+                                                <Badge tone="warning" size="sm">
+                                                  加载验收结果中…
+                                                </Badge>
+                                              ) : hasBoundResultId ? (
                                                 <Badge tone="info" size="sm">
                                                   resultId: {boundResultId.slice(0, 8)}
                                                 </Badge>
-                                              ) : opsLoading ? (
-                                                <Badge tone="warning" size="sm">
-                                                  加载 resultId…
-                                                </Badge>
                                               ) : (
-                                                <Button
-                                                  variant="ghost"
-                                                  size="sm"
-                                                  onClick={() =>
-                                                    void fetchTaskOpsDeliverables(task.taskId, true)
-                                                  }
-                                                >
-                                                  加载 resultId
-                                                </Button>
+                                                <>
+                                                  {hasLoadedDeliverable && (
+                                                    <Badge tone="warning" size="sm">
+                                                      暂无 resultId
+                                                    </Badge>
+                                                  )}
+                                                  <Button
+                                                    variant="ghost"
+                                                    size="sm"
+                                                    onClick={() =>
+                                                      void fetchTaskOpsDeliverables(
+                                                        task.taskId,
+                                                        true,
+                                                      )
+                                                    }
+                                                  >
+                                                    {hasLoadedDeliverable
+                                                      ? '刷新验收结果'
+                                                      : '加载验收结果'}
+                                                  </Button>
+                                                </>
                                               )}
                                               <Button
                                                 variant="success"
                                                 size="sm"
-                                                loading={verifyingStepId === step.stepId}
+                                                loading={passBusy}
                                                 disabled={verifyDisabled}
                                                 onClick={() =>
                                                   void handleVerifyStep(
                                                     task.taskId,
                                                     step.stepId,
                                                     'PASS',
+                                                    boundResultId,
                                                   )
                                                 }
                                               >
-                                                Verify PASS
+                                                {passBusy ? '提交中…' : 'Verify PASS'}
+                                              </Button>
+                                              <Button
+                                                variant="secondary"
+                                                size="sm"
+                                                loading={retryBusy}
+                                                disabled={verifyDisabled}
+                                                onClick={() =>
+                                                  void handleVerifyStep(
+                                                    task.taskId,
+                                                    step.stepId,
+                                                    'RETRY',
+                                                    boundResultId,
+                                                  )
+                                                }
+                                              >
+                                                {retryBusy ? '提交中…' : '退回重试 (RETRY)'}
                                               </Button>
                                               <Button
                                                 variant="danger"
                                                 size="sm"
-                                                loading={verifyingStepId === step.stepId}
+                                                loading={failBusy}
                                                 disabled={verifyDisabled}
                                                 onClick={() =>
                                                   void handleVerifyStep(
                                                     task.taskId,
                                                     step.stepId,
                                                     'FAIL',
+                                                    boundResultId,
                                                   )
                                                 }
                                               >
-                                                Verify FAIL
+                                                {failBusy ? '提交中…' : 'Verify FAIL'}
                                               </Button>
                                             </div>
                                           )}
@@ -1793,6 +1909,20 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
                                         Complete Task
                                       </Button>
                                     )}
+                                    {!isOpsExpanded &&
+                                      hasVerifyingStep &&
+                                      !hasLoadedDeliverable && (
+                                        <Button
+                                          variant="primary"
+                                          size="sm"
+                                          loading={isLoadingDeliverable}
+                                          onClick={() =>
+                                            void fetchTaskOpsDeliverables(task.taskId, true)
+                                          }
+                                        >
+                                          加载验收结果
+                                        </Button>
+                                      )}
                                     <Button
                                       variant="secondary"
                                       size="sm"
@@ -1834,7 +1964,7 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
                                         <Button
                                           variant="secondary"
                                           size="sm"
-                                          loading={opsLoading}
+                                          loading={isLoadingDeliverable}
                                           onClick={() =>
                                             void fetchTaskOpsDeliverables(task.taskId, true)
                                           }
@@ -1854,7 +1984,7 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
                                         />
                                       )}
 
-                                      {opsLoading && opsDeliverables === undefined ? (
+                                      {isLoadingDeliverable && opsDeliverables === undefined ? (
                                         <LoadingState
                                           compact
                                           label="Loading deliverable & usage telemetry..."
@@ -2492,254 +2622,271 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
             </div>
           </div>
 
-          {computeError !== null && (
+          <h3 className="ops-subsection-title">Compute Pools ({computePools.length})</h3>
+          {poolsError !== null ? (
             <ErrorState
               compact
-              title={computeForbidden ? '无权访问算力资源（403）' : '算力资源加载失败'}
-              message={computeError}
+              title={
+                poolsError.forbidden ? '无权访问 Compute Pools（403）' : 'Compute Pools 加载失败'
+              }
+              message={poolsError.message}
               onRetry={() => void fetchComputeScoped()}
             />
+          ) : computeLoading && computePools.length === 0 ? (
+            <LoadingState compact label="正在加载算力池…" />
+          ) : computePools.length === 0 ? (
+            <EmptyState compact title="暂无算力池" description="No compute pools registered yet." />
+          ) : (
+            <div className="ops-table-wrap scroll-x">
+              <table className="ops-table">
+                <thead>
+                  <tr>
+                    <th>Pool Key / Placement</th>
+                    <th>Region / Residency</th>
+                    <th>Status</th>
+                    <th>VRAM (Obs / Cap · Reserved)</th>
+                    <th>Slots (Obs / Cap · Resv · Emerg)</th>
+                    <th>Temp (Obs / Max)</th>
+                    <th>Hourly Rate (HW + Energy)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {computePools.map((pool) => (
+                    <tr key={pool.poolId}>
+                      <td>
+                        <strong className="ops-mono">{pool.poolKey}</strong>
+                        <div className="ops-mono ops-muted">
+                          {pool.placement} · v{pool.version}
+                        </div>
+                      </td>
+                      <td className="ops-mono">
+                        <div>{pool.region}</div>
+                        <div className="ops-muted">{pool.dataResidencyPolicy}</div>
+                      </td>
+                      <td>
+                        <Badge tone={poolStatusTone(pool.status)} size="sm">
+                          {pool.status}
+                        </Badge>
+                      </td>
+                      <td className="ops-mono ops-tabular">
+                        {pool.observedVramMb ?? '—'} / {pool.vramCapacityMb} MB
+                        <div className="ops-muted">reserved: {pool.vramReservedMb} MB</div>
+                      </td>
+                      <td className="ops-mono ops-tabular">
+                        {pool.observedSlots ?? '—'} / {pool.slotCapacity}
+                        <div className="ops-muted">
+                          reserved: {pool.slotsReserved} · reserve: {pool.emergencyReserveSlots}
+                        </div>
+                      </td>
+                      <td className="ops-mono ops-tabular">
+                        {pool.observedTempCelsius ?? '—'} / {pool.maxTempCelsius} °C
+                      </td>
+                      <td className="ops-mono ops-tabular">
+                        <div>
+                          hw: {formatMicroUsdString(pool.hwAmortizationMicroUsdPerHour)}/hr
+                        </div>
+                        <div className="ops-muted">
+                          energy: {formatMicroUsdString(pool.energyMicroUsdPerHour)}/hr
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           )}
 
-          {computeLoading &&
-          computePools.length === 0 &&
-          computeNodes.length === 0 &&
-          computeLeases.length === 0 &&
-          computeError === null ? (
-            <LoadingState compact label="正在加载算力池、节点与 GPU 租约…" />
+          <h3 className="ops-subsection-title">Worker Compute Nodes ({computeNodes.length})</h3>
+          {nodesError !== null ? (
+            <ErrorState
+              compact
+              title={
+                nodesError.forbidden
+                  ? '无权访问 Worker Compute Nodes（403）'
+                  : 'Worker Compute Nodes 加载失败'
+              }
+              message={nodesError.message}
+              onRetry={() => void fetchComputeScoped()}
+            />
+          ) : computeLoading && computeNodes.length === 0 ? (
+            <LoadingState compact label="正在加载算力工作节点…" />
+          ) : computeNodes.length === 0 ? (
+            <EmptyState
+              compact
+              title="暂无算力工作节点"
+              description="No worker compute nodes registered yet."
+            />
           ) : (
-            !computeForbidden && (
-              <>
-                <h3 className="ops-subsection-title">Compute Pools ({computePools.length})</h3>
-                {computePools.length === 0 ? (
-                  <EmptyState compact title="暂无算力池" description="No compute pools registered yet." />
-                ) : (
-                  <div className="ops-table-wrap scroll-x">
-                    <table className="ops-table">
-                      <thead>
-                        <tr>
-                          <th>Pool Key / Placement</th>
-                          <th>Region / Residency</th>
-                          <th>Status</th>
-                          <th>VRAM (Obs / Cap · Reserved)</th>
-                          <th>Slots (Obs / Cap · Resv · Emerg)</th>
-                          <th>Temp (Obs / Max)</th>
-                          <th>Hourly Rate (HW + Energy)</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {computePools.map((pool) => (
-                          <tr key={pool.poolId}>
-                            <td>
-                              <strong className="ops-mono">{pool.poolKey}</strong>
-                              <div className="ops-mono ops-muted">
-                                {pool.placement} · v{pool.version}
-                              </div>
-                            </td>
-                            <td className="ops-mono">
-                              <div>{pool.region}</div>
-                              <div className="ops-muted">{pool.dataResidencyPolicy}</div>
-                            </td>
-                            <td>
-                              <Badge tone={poolStatusTone(pool.status)} size="sm">
-                                {pool.status}
-                              </Badge>
-                            </td>
-                            <td className="ops-mono ops-tabular">
-                              {pool.observedVramMb ?? '—'} / {pool.vramCapacityMb} MB
-                              <div className="ops-muted">reserved: {pool.vramReservedMb} MB</div>
-                            </td>
-                            <td className="ops-mono ops-tabular">
-                              {pool.observedSlots ?? '—'} / {pool.slotCapacity}
-                              <div className="ops-muted">
-                                reserved: {pool.slotsReserved} · reserve:{' '}
-                                {pool.emergencyReserveSlots}
-                              </div>
-                            </td>
-                            <td className="ops-mono ops-tabular">
-                              {pool.observedTempCelsius ?? '—'} / {pool.maxTempCelsius} °C
-                            </td>
-                            <td className="ops-mono ops-tabular">
-                              <div>
-                                hw: {formatMicroUsdString(pool.hwAmortizationMicroUsdPerHour)}/hr
-                              </div>
-                              <div className="ops-muted">
-                                energy: {formatMicroUsdString(pool.energyMicroUsdPerHour)}/hr
-                              </div>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
+            <div className="ops-table-wrap scroll-x">
+              <table className="ops-table">
+                <thead>
+                  <tr>
+                    <th>Node ID / Pool</th>
+                    <th>Status</th>
+                    <th>Failure Domain / Boot Nonce</th>
+                    <th>Deployment / Session</th>
+                    <th>Last Heartbeat</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {computeNodes.map((n) => (
+                    <tr key={n.nodeId}>
+                      <td className="ops-mono">
+                        <div>{n.nodeId}</div>
+                        <div className="ops-muted">
+                          pool: {poolKeyById.get(n.poolId) ?? n.poolId}
+                        </div>
+                      </td>
+                      <td>
+                        <Badge tone={nodeStatusTone(n.status)} size="sm">
+                          {n.status}
+                        </Badge>
+                      </td>
+                      <td className="ops-mono">
+                        <div>{n.failureDomain}</div>
+                        <div className="ops-muted">nonce: {n.bootNonce}</div>
+                      </td>
+                      <td className="ops-mono">
+                        <div>{n.deploymentVersion}</div>
+                        <div className="ops-muted">{n.activeSessionRef}</div>
+                      </td>
+                      <td className="ops-mono">{n.lastHeartbeatAtIso}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
 
-                <h3 className="ops-subsection-title">
-                  Worker Compute Nodes ({computeNodes.length})
-                </h3>
-                {computeNodes.length === 0 ? (
-                  <EmptyState
-                    compact
-                    title="暂无算力工作节点"
-                    description="No worker compute nodes registered yet."
+          <h3 className="ops-subsection-title">
+            GPU / Compute Leases ({computeLeases.length})
+          </h3>
+
+          {leasesError !== null ? (
+            <ErrorState
+              compact
+              title={
+                leasesError.forbidden
+                  ? '无权访问 GPU / Compute Leases（403）'
+                  : 'GPU / Compute Leases 加载失败'
+              }
+              message={leasesError.message}
+              onRetry={() => void fetchComputeScoped()}
+            />
+          ) : computeLoading && computeLeases.length === 0 ? (
+            <LoadingState compact label="正在加载算力租约…" />
+          ) : (
+            <>
+              <div className="ops-form-row ops-form-row--borderless">
+                <label className="ops-field ops-field--wide">
+                  <span>Mark-Unknown Reason</span>
+                  <input
+                    type="text"
+                    value={leaseUnknownReason}
+                    onChange={(e) => setLeaseUnknownReason(e.target.value)}
+                    placeholder="Disconnect reason"
                   />
-                ) : (
-                  <div className="ops-table-wrap scroll-x">
-                    <table className="ops-table">
-                      <thead>
-                        <tr>
-                          <th>Node ID / Pool</th>
-                          <th>Status</th>
-                          <th>Failure Domain / Boot Nonce</th>
-                          <th>Deployment / Session</th>
-                          <th>Last Heartbeat</th>
+                </label>
+                <label className="ops-field ops-field--wide">
+                  <span>Release Evidence Ref (Required for release)</span>
+                  <input
+                    type="text"
+                    value={leaseReleaseEvidenceRef}
+                    onChange={(e) => setLeaseReleaseEvidenceRef(e.target.value)}
+                    placeholder="nvidia-smi://..."
+                  />
+                </label>
+                <label className="ops-field">
+                  <span>Duration Override (ms)</span>
+                  <input
+                    type="text"
+                    value={leaseDurationOverride}
+                    onChange={(e) => setLeaseDurationOverride(e.target.value)}
+                    placeholder="optional"
+                  />
+                </label>
+              </div>
+
+              {computeLeases.length === 0 ? (
+                <EmptyState
+                  compact
+                  title="暂无算力租约记录"
+                  description="No compute leases recorded yet."
+                />
+              ) : (
+                <div className="ops-table-wrap scroll-x">
+                  <table className="ops-table">
+                    <thead>
+                      <tr>
+                        <th>Lease ID / Pool</th>
+                        <th>State</th>
+                        <th>Reserved (VRAM / Slots)</th>
+                        <th>Epoch / Fallback</th>
+                        <th>Amortized Cost / Evidence</th>
+                        <th>Controls</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {computeLeases.map((l) => (
+                        <tr key={l.leaseId}>
+                          <td className="ops-mono">
+                            <div>{l.leaseId}</div>
+                            <div className="ops-muted">
+                              pool: {poolKeyById.get(l.poolId) ?? l.poolId}
+                            </div>
+                          </td>
+                          <td>
+                            <Badge tone={leaseStateTone(l.state)} size="sm">
+                              {l.state}
+                            </Badge>
+                          </td>
+                          <td className="ops-mono ops-tabular">
+                            {l.vramReservedMb} MB · {l.slotsReserved} slots
+                          </td>
+                          <td className="ops-mono">
+                            <div>epoch {l.leaseEpoch}</div>
+                            <div className="ops-muted">
+                              fallback={String(l.fallbackUsed)}
+                              {l.fallbackTargetRef !== null ? ` (${l.fallbackTargetRef})` : ''}
+                            </div>
+                          </td>
+                          <td className="ops-mono ops-tabular">
+                            <div>{formatMicroUsdString(l.amortizedCostMicroUsd)}</div>
+                            <div className="ops-muted">
+                              {l.releaseEvidenceRef ?? 'active/unreleased'}
+                            </div>
+                          </td>
+                          <td>
+                            <div className="ops-task-actions">
+                              {l.state === 'ACTIVE' && (
+                                <Button
+                                  variant="secondary"
+                                  size="sm"
+                                  disabled={busyAction || isGuardUncertain}
+                                  onClick={() => void handleMarkLeaseUnknown(l.leaseId)}
+                                >
+                                  Mark Unknown
+                                </Button>
+                              )}
+                              {(l.state === 'ACTIVE' || l.state === 'UNKNOWN_DISCONNECTED') && (
+                                <Button
+                                  variant="success"
+                                  size="sm"
+                                  disabled={busyAction || isGuardUncertain}
+                                  onClick={() => void handleReleaseLease(l.leaseId)}
+                                >
+                                  Release
+                                </Button>
+                              )}
+                            </div>
+                          </td>
                         </tr>
-                      </thead>
-                      <tbody>
-                        {computeNodes.map((n) => (
-                          <tr key={n.nodeId}>
-                            <td className="ops-mono">
-                              <div>{n.nodeId}</div>
-                              <div className="ops-muted">
-                                pool: {poolKeyById.get(n.poolId) ?? n.poolId}
-                              </div>
-                            </td>
-                            <td>
-                              <Badge tone={nodeStatusTone(n.status)} size="sm">
-                                {n.status}
-                              </Badge>
-                            </td>
-                            <td className="ops-mono">
-                              <div>{n.failureDomain}</div>
-                              <div className="ops-muted">nonce: {n.bootNonce}</div>
-                            </td>
-                            <td className="ops-mono">
-                              <div>{n.deploymentVersion}</div>
-                              <div className="ops-muted">{n.activeSessionRef}</div>
-                            </td>
-                            <td className="ops-mono">{n.lastHeartbeatAtIso}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-
-                <h3 className="ops-subsection-title">
-                  GPU / Compute Leases ({computeLeases.length})
-                </h3>
-
-                <div className="ops-form-row ops-form-row--borderless">
-                  <label className="ops-field ops-field--wide">
-                    <span>Mark-Unknown Reason</span>
-                    <input
-                      type="text"
-                      value={leaseUnknownReason}
-                      onChange={(e) => setLeaseUnknownReason(e.target.value)}
-                      placeholder="Disconnect reason"
-                    />
-                  </label>
-                  <label className="ops-field ops-field--wide">
-                    <span>Release Evidence Ref (Required for release)</span>
-                    <input
-                      type="text"
-                      value={leaseReleaseEvidenceRef}
-                      onChange={(e) => setLeaseReleaseEvidenceRef(e.target.value)}
-                      placeholder="nvidia-smi://..."
-                    />
-                  </label>
-                  <label className="ops-field">
-                    <span>Duration Override (ms)</span>
-                    <input
-                      type="text"
-                      value={leaseDurationOverride}
-                      onChange={(e) => setLeaseDurationOverride(e.target.value)}
-                      placeholder="optional"
-                    />
-                  </label>
+                      ))}
+                    </tbody>
+                  </table>
                 </div>
-
-                {computeLeases.length === 0 ? (
-                  <EmptyState
-                    compact
-                    title="暂无算力租约记录"
-                    description="No compute leases recorded yet."
-                  />
-                ) : (
-                  <div className="ops-table-wrap scroll-x">
-                    <table className="ops-table">
-                      <thead>
-                        <tr>
-                          <th>Lease ID / Pool</th>
-                          <th>State</th>
-                          <th>Reserved (VRAM / Slots)</th>
-                          <th>Epoch / Fallback</th>
-                          <th>Amortized Cost / Evidence</th>
-                          <th>Controls</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {computeLeases.map((l) => (
-                          <tr key={l.leaseId}>
-                            <td className="ops-mono">
-                              <div>{l.leaseId}</div>
-                              <div className="ops-muted">
-                                pool: {poolKeyById.get(l.poolId) ?? l.poolId}
-                              </div>
-                            </td>
-                            <td>
-                              <Badge tone={leaseStateTone(l.state)} size="sm">
-                                {l.state}
-                              </Badge>
-                            </td>
-                            <td className="ops-mono ops-tabular">
-                              {l.vramReservedMb} MB · {l.slotsReserved} slots
-                            </td>
-                            <td className="ops-mono">
-                              <div>epoch {l.leaseEpoch}</div>
-                              <div className="ops-muted">
-                                fallback={String(l.fallbackUsed)}
-                                {l.fallbackTargetRef !== null ? ` (${l.fallbackTargetRef})` : ''}
-                              </div>
-                            </td>
-                            <td className="ops-mono ops-tabular">
-                              <div>{formatMicroUsdString(l.amortizedCostMicroUsd)}</div>
-                              <div className="ops-muted">
-                                {l.releaseEvidenceRef ?? 'active/unreleased'}
-                              </div>
-                            </td>
-                            <td>
-                              <div className="ops-task-actions">
-                                {l.state === 'ACTIVE' && (
-                                  <Button
-                                    variant="secondary"
-                                    size="sm"
-                                    disabled={busyAction || isGuardUncertain}
-                                    onClick={() => void handleMarkLeaseUnknown(l.leaseId)}
-                                  >
-                                    Mark Unknown
-                                  </Button>
-                                )}
-                                {(l.state === 'ACTIVE' || l.state === 'UNKNOWN_DISCONNECTED') && (
-                                  <Button
-                                    variant="success"
-                                    size="sm"
-                                    disabled={busyAction || isGuardUncertain}
-                                    onClick={() => void handleReleaseLease(l.leaseId)}
-                                  >
-                                    Release
-                                  </Button>
-                                )}
-                              </div>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </>
-            )
+              )}
+            </>
           )}
         </section>
       )}

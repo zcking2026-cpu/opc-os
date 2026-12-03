@@ -69,7 +69,7 @@ function formatApiErrorNotice(label: string, err: unknown): InlineErrorNotice {
 
 export function OpsCapabilitiesMcpPage() {
   const { token, authStatus, sessionGen, handleUnauthorized } = useAuth();
-  const { guardState, guardStale, refreshCore } = useWorkspaceData();
+  const { guardState, guardStale, markGuardStale } = useWorkspaceData();
   const { opsRefreshSeq } = useOpsRefresh();
 
   const [capabilities, setCapabilities] = useState<readonly CapabilityListEntryDto[]>([]);
@@ -235,7 +235,7 @@ export function OpsCapabilitiesMcpPage() {
           return { ok: false };
         }
         if (isConflictOrStoppedError(err)) {
-          void refreshCore();
+          markGuardStale();
           void loadCategoryData();
         }
         setActionError(formatApiErrorNotice(actionLabel, err));
@@ -246,7 +246,7 @@ export function OpsCapabilitiesMcpPage() {
         }
       }
     },
-    [guardState, handleUnauthorized, loadCategoryData, mutationsBlocked, refreshCore],
+    [guardState, handleUnauthorized, loadCategoryData, markGuardStale, mutationsBlocked],
   );
 
   const handleConnectMcpServer = useCallback(

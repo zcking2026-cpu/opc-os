@@ -50,28 +50,30 @@
 
 | Check / Suite | Result | Details |
 |---|---|---|
-| `pnpm build:console` (`tsc --noEmit && vite build`) | **PASS** | 119 modules transformed in 1.86s; single JS bundle `index-DpZUXdqR.js` + CSS `index-Bx6D6nlv.css` |
+| `pnpm build:console` (`tsc --noEmit && vite build`) | **PASS** | 121 modules transformed in 1.52s; single JS bundle `index-CIGT6wLz.js` + CSS `index-Bx6D6nlv.css` |
 | `pnpm typecheck` (`tsc -b && tsc -p tsconfig.test.json --noEmit`) | **PASS** | Exit 0, zero TypeScript errors across backend, runtime, gateway, kernel, domain, CLI & tests |
-| `tests/unit/console-*.test.ts` (4 files) | **34 / 34 PASS** | `console-v02-forms` (4), `console-v03-forms` (4), `console-v10-forms` (6), new `console-ui-refactor` (20 tests covering router, 18-state status map, 7-bucket filter precedence, 5-state approval eligibility, SSR component security/ARIA markup, and M1–M7 bundle contract) |
-| `pnpm test:unit` (all package suites) | **28 files / 331 tests PASS** | Zero regressions across domain, shared, kernel, gateway, runtime |
+| `tests/unit/console-*.test.ts` (4 files) | **34 / 34 PASS** | `console-v02-forms` (4), `console-v03-forms` (4), `console-v10-forms` (6), `console-ui-refactor` (20 tests covering router, 18-state status map, 7-bucket filter precedence, 5-state approval eligibility, SSR component security/ARIA markup, and strict non-skipping M1–M7 bundle contract) |
+| `pnpm test:unit` (all package suites) | **28 files / 333 tests PASS** | Zero regressions across domain, shared, kernel, gateway, runtime (incl. deferred-heartbeat drain & `managesOwnLeaseKeepalive` deduplication) |
 | `tests/integration/m1..m7-server-and-cli.test.ts` | **7 files / 26 tests PASS** | All existing M1–M7 console serving & bundle assertions pass unchanged |
-| `tests/integration/founder-desk.test.ts`, `founder-threads-media.test.ts`, `orchestration-e2e.test.ts` | **3 files / 18 tests PASS** | Full Founder Desk, multimodal threads, approvals, replan, clarification & orchestration regressions pass |
-| **Total Automated Verification** | **42 files / 409 tests PASS** | **0 failures, 0 skipped** |
+| `tests/integration/founder-desk.test.ts`, `founder-threads-media.test.ts`, `orchestration-e2e.test.ts` | **3 files / 20 tests PASS** | Full Founder Desk, multimodal threads, approvals, replan, clarification, step budget cap (`STEP_RESERVE_CAP_EXCEEDED`), capability-specific budget block (`BUDGET_INSUFFICIENT`), & orchestration regressions pass |
+| **Total Automated Verification** | **42 files / 413 tests PASS** | **0 failures, 0 skipped** |
 
 ---
 
 ## 4. Live Browser QA, Performance & Responsive Verification (`http://127.0.0.1:3001/`)
 
-| Metric / Check | Before Refactor (Phase 0 Baseline) | After Refactor (Phase 5/6 Verified) |
+| Metric / Check | Before Refactor (Phase 0 Baseline) | After Refactor & CrossVerify Remediation (Verified on `index-CIGT6wLz.js`) |
 |---|---|---|
 | **Home Polling Requests (10s idle)** | ~110+ requests (54–56 every 5s including all Ops APIs) | **4 requests** (`2× overview`, `2× approvals/pending`, **0** Ops API calls) |
-| **Mobile (`390×844`) Horizontal Overflow** | `+487px` (User View) / `+113px` (Ops View) | **`0px`** (`clientWidth = 375`, `hScrollDelta = 0` on Home, Tasks, Approvals, Deliverables, Ops) |
-| **Tablet (`768×1024`) Horizontal Overflow** | Unwrapped tables overflowed | **`0px`** (`clientWidth = 753`, `hScrollDelta = 0`) |
-| **Desktop (`1440×900`) Home Composer Fold** | Clipped below 900px fold | Fully visible above fold (`y = 319..355px`) |
+| **Ops Execution Mount Fan-out** | Auto-fetched deliverables for all verifying tasks | **`0` `/deliverables?audience=ops` requests on mount** (only `GET /api/events/stream?once=1&limit=50`; deliverables loaded strictly on demand via `加载验收结果`) |
+| **Task Revision Feedback (`提出修改意见`)** | Previously routed into inbox with auto-send | Opens the task's own thread (`#/conversations/:threadId`) and prefills composer (`postMessageCount = 0`) |
+| **Mobile (`390×844`) Horizontal Overflow** | `+487px` (User View) / `+113px` (Ops View) | **`0px`** (`htmlWidth = 375`, `horizontalScrollDetected = false` on Home, Tasks, Approvals) |
+| **Tablet (`768×1024`) Horizontal Overflow** | Unwrapped tables overflowed | **`0px`** (`htmlWidth = 753`, `horizontalScrollDetected = false` on Home, Tasks) |
+| **Desktop (`1440×900`) Layout** | Clipped below 900px fold | **`0px`** overflow across Home, Tasks, Approvals, Deliverables, Conversations, Ops Execution (`htmlWidth = 1425`) |
 | **Ops Header Height** | ~330px double-stacked desktop / ~1,100px mobile | **56px** single-row topbar |
-| **Theme Support** | Dark-only hardcoded (`29` hex + `72` rgba literals) | **Light default** + full **Dark theme** (`--ds-*` tokens, instant transition-free switch) |
+| **Theme Support** | Dark-only hardcoded (`29` hex + `72` rgba literals) | **Light default** + full **Dark theme** (`data-theme="light" <-> "dark"`, 0 errors) |
 | **Uncaught JS Console Errors** | — | **0** across all User Workspace and AI Operations routes |
-| **Keyboard & Focus Restoration** | Missing ARIA tabs & Escape focus restore | `ArrowLeft`/`ArrowRight` on `Tabs`, `Escape` closes `Drawer`/`Dialog` and restores focus to trigger |
+| **Keyboard & Focus Restoration** | Missing ARIA tabs & Escape focus restore | `ArrowRight` advances tabs (`#/tasks`, `#/approvals`), `Escape` closes Preview Drawer (`#/deliverables`) and restores focus to `预览成果` trigger |
 | **User-Facing Jargon Leak** | `FENCING_EPOCH_STALE`, `SubmitStepOutcome`, raw enums | Sanitized/filtered cleanly in User Workspace |
 
 ---

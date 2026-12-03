@@ -132,11 +132,12 @@ export function ApprovalsPage(): React.JSX.Element {
     coreForbidden,
     refreshing,
     refreshCore,
+    markGuardStale,
     userDeliverablesByTask,
     taskErrorsByTask,
     loadUserDeliverables,
     invalidateTaskCache,
-    hydrateTasksDeliverables,
+    hydrateUserDeliverables,
     hydrationProgress,
   } = useWorkspaceData();
   const { route, navigate } = useRouter();
@@ -185,11 +186,13 @@ export function ApprovalsPage(): React.JSX.Element {
   const sessionGenRef = useRef<number>(sessionGen);
   sessionGenRef.current = sessionGen;
   const mutationAbortRef = useRef<AbortController | null>(null);
+  const forcedEntryDoneRef = useRef<Set<string>>(new Set());
 
   // Reset all transient local state on session switch or sign-out
   useEffect(() => {
     mutationAbortRef.current?.abort();
     mutationAbortRef.current = null;
+    forcedEntryDoneRef.current.clear();
     setFeedback(null);
     setApprovingId(null);
     setVerifyNotesByStepId({});
@@ -279,8 +282,13 @@ export function ApprovalsPage(): React.JSX.Element {
     if (overview === null || orderedHydrationIds.length === 0) {
       return;
     }
-    void hydrateTasksDeliverables(orderedHydrationIds);
-  }, [hydrateTasksDeliverables, hydrationSignature, orderedHydrationIds, overview]);
+    const entryKey = `${sessionGen}`;
+    const force = !forcedEntryDoneRef.current.has(entryKey);
+    if (force) {
+      forcedEntryDoneRef.current.add(entryKey);
+    }
+    void hydrateUserDeliverables(orderedHydrationIds, force ? { force: true } : undefined);
+  }, [hydrateUserDeliverables, hydrationSignature, orderedHydrationIds, overview, sessionGen]);
 
   // Tab 2 items: hydrated verifying steps + loading/error tracking
   const verifyingQueue = useMemo(() => {
@@ -400,10 +408,10 @@ export function ApprovalsPage(): React.JSX.Element {
     setFeedback(null);
     void refreshCore().then(() => {
       if (orderedHydrationIds.length > 0) {
-        void hydrateTasksDeliverables(orderedHydrationIds, { force: true });
+        void hydrateUserDeliverables(orderedHydrationIds, { force: true });
       }
     });
-  }, [hydrateTasksDeliverables, orderedHydrationIds, refreshCore]);
+  }, [hydrateUserDeliverables, orderedHydrationIds, refreshCore]);
 
   // ── Tab 1 Mutation: External Action Approval (INV-2) ──
   const handleApproveAction = useCallback(
@@ -454,7 +462,7 @@ export function ApprovalsPage(): React.JSX.Element {
           err instanceof OpcApiError &&
           (err.code === 'COMPANY_STOPPED' || err.status === 409 || err.code === 'CONFLICT_CAS')
         ) {
-          void refreshCore();
+          markGuardStale();
         }
         let errMessage = formatUserFacingError(err);
         if (err instanceof OpcApiError && err.code === 'SEPARATION_OF_DUTIES_VIOLATION') {
@@ -480,7 +488,7 @@ export function ApprovalsPage(): React.JSX.Element {
         }
       }
     },
-    [approvingId, handleUnauthorized, isGuardBlocked, refreshCore, session, token],
+    [approvingId, handleUnauthorized, isGuardBlocked, markGuardStale, refreshCore, session, token],
   );
 
   // ── Tab 2 Mutation: Step Verification bound to expectedResultId (INV-3) ──
@@ -566,9 +574,10 @@ export function ApprovalsPage(): React.JSX.Element {
           return;
         }
 
-        // INV-3: On 409 CONFLICT_CAS, invalidate task cache, reload fresh deliverables,
-        // clear pending verdict state, and require fresh human review against updated resultId.
+        // INV-3: On 409 CONFLICT_CAS, mark guard stale synchronously, invalidate task cache,
+        // reload fresh deliverables, clear pending verdict state, and require fresh human review.
         if (err instanceof OpcApiError && (err.status === 409 || err.code === 'CONFLICT_CAS')) {
+          markGuardStale();
           setPendingVerdict(null);
           setRejectConfirm(null);
           setStaleAlertByStepId((prev) => ({
@@ -584,15 +593,12 @@ export function ApprovalsPage(): React.JSX.Element {
             text: `「${step.title}」的交付成果已更新，已为您刷新最新版本，请重新核对后再验收。`,
           });
           invalidateTaskCache(taskId);
-          await Promise.all([
-            loadUserDeliverables(taskId, { force: true }).catch(() => null),
-            refreshCore(),
-          ]);
+          await loadUserDeliverables(taskId, { force: true }).catch(() => null);
           return;
         }
 
         if (err instanceof OpcApiError && err.code === 'COMPANY_STOPPED') {
-          void refreshCore();
+          markGuardStale();
         }
 
         setVerifyErrorByStepId((prev) => ({
@@ -613,6 +619,7 @@ export function ApprovalsPage(): React.JSX.Element {
       invalidateTaskCache,
       isGuardBlocked,
       loadUserDeliverables,
+      markGuardStale,
       pendingVerdict,
       refreshCore,
       token,
@@ -716,7 +723,11 @@ export function ApprovalsPage(): React.JSX.Element {
           err instanceof OpcApiError &&
           (err.code === 'COMPANY_STOPPED' || err.status === 409 || err.code === 'CONFLICT_CAS')
         ) {
-          void refreshCore();
+          markGuardStale();
+          if (err.status === 409 || err.code === 'CONFLICT_CAS') {
+            invalidateTaskCache(clar.taskId);
+            void loadUserDeliverables(clar.taskId, { force: true }).catch(() => null);
+          }
         }
         let message = formatUserFacingError(err);
         if (
@@ -749,6 +760,7 @@ export function ApprovalsPage(): React.JSX.Element {
       invalidateTaskCache,
       isGuardBlocked,
       loadUserDeliverables,
+      markGuardStale,
       refreshCore,
       session?.kind,
       token,

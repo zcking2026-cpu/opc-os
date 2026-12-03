@@ -73,6 +73,20 @@ function isAbortError(err: unknown): boolean {
   return typeof err === 'object' && err !== null && 'name' in err && err.name === 'AbortError';
 }
 
+function isConflictOrStoppedError(err: unknown): boolean {
+  return (
+    err instanceof OpcApiError &&
+    (err.status === 409 || err.code === 'CONFLICT_CAS' || err.code === 'COMPANY_STOPPED')
+  );
+}
+
+function isNotFoundApiError(err: unknown): boolean {
+  return (
+    err instanceof OpcApiError &&
+    (err.status === 404 || err.code === 'NOT_FOUND' || err.code === 'NOT_FOUND_OR_FORBIDDEN')
+  );
+}
+
 function isForbiddenApiError(err: unknown): boolean {
   return (
     err instanceof OpcApiError &&
@@ -149,7 +163,7 @@ function resolveEvolutionSubTab(raw: string | undefined): EvolutionSubTab {
 
 export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps) {
   const { token, session, sessionGen, handleUnauthorized } = useAuth();
-  const { guardState, guardStale, refreshCore } = useWorkspaceData();
+  const { guardState, guardStale, refreshCore, markGuardStale } = useWorkspaceData();
   const { route, navigate } = useRouter();
 
   const activeSubTab: EvolutionSubTab =
@@ -187,15 +201,21 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
   // ── Sub-tab 1: Evolution & A/B/C Lab ──
   const [changeProposals, setChangeProposals] = useState<readonly ChangeProposalDto[]>([]);
   const [experiments, setExperiments] = useState<readonly ExperimentListEntryDto[]>([]);
+  const experimentsRef = useRef<readonly ExperimentListEntryDto[]>([]);
   const [selectedExperimentId, setSelectedExperimentId] = useState<string>('');
   const selectedExperimentIdRef = useRef<string>('');
   const [experimentDetail, setExperimentDetail] = useState<GetExperimentResponseDto | null>(null);
   const [experimentReport, setExperimentReport] = useState<ExperimentReportDto | null>(null);
-  const [expLoading, setExpLoading] = useState<boolean>(false);
+  const [expListLoading, setExpListLoading] = useState<boolean>(false);
+  const [expInspectLoading, setExpInspectLoading] = useState<boolean>(false);
   const [expError, setExpError] = useState<string | null>(null);
   const [expForbidden, setExpForbidden] = useState<boolean>(false);
+  const [expInspectError, setExpInspectError] = useState<string | null>(null);
+  const [expInspectForbidden, setExpInspectForbidden] = useState<boolean>(false);
   const expListAbortRef = useRef<AbortController | null>(null);
+  const expListSeqRef = useRef<number>(0);
   const expInspectAbortRef = useRef<AbortController | null>(null);
+  const expInspectSeqRef = useRef<number>(0);
 
   // ── Sub-tab 2: Self-R&D & Canary ──
   const [diagnosisFindings, setDiagnosisFindings] = useState<readonly SelfDiagnosisFindingDto[]>(
@@ -238,8 +258,10 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
   useEffect(() => {
     expListAbortRef.current?.abort();
     expListAbortRef.current = null;
+    expListSeqRef.current += 1;
     expInspectAbortRef.current?.abort();
     expInspectAbortRef.current = null;
+    expInspectSeqRef.current += 1;
     selfRdAbortRef.current?.abort();
     selfRdAbortRef.current = null;
     distillAbortRef.current?.abort();
@@ -249,13 +271,18 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
     setFeedback(null);
 
     setChangeProposals([]);
+    experimentsRef.current = [];
     setExperiments([]);
     selectedExperimentIdRef.current = '';
     setSelectedExperimentId('');
     setExperimentDetail(null);
     setExperimentReport(null);
+    setExpListLoading(false);
+    setExpInspectLoading(false);
     setExpError(null);
     setExpForbidden(false);
+    setExpInspectError(null);
+    setExpInspectForbidden(false);
 
     setDiagnosisFindings([]);
     setLastDiagnosisScan(null);
@@ -285,7 +312,121 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
     };
   }, []);
 
-  // ── Scoped Fetch 1: Experiments & Change Proposals ──
+  // ── Unified Selection-Scoped Experiment Inspector ──
+  const clearExperimentInspection = useCallback((): void => {
+    expInspectAbortRef.current?.abort();
+    expInspectAbortRef.current = null;
+    expInspectSeqRef.current += 1;
+    setExperimentDetail(null);
+    setExperimentReport(null);
+    setExpInspectError(null);
+    setExpInspectForbidden(false);
+    setExpInspectLoading(false);
+  }, []);
+
+  const inspectExperiment = useCallback(
+    async (
+      experimentId: string,
+      opts?: {
+        readonly forceReport?: boolean;
+        readonly experimentsSnapshot?: readonly ExperimentListEntryDto[];
+      },
+    ): Promise<void> => {
+      const targetId = experimentId.trim();
+      expInspectAbortRef.current?.abort();
+      expInspectAbortRef.current = null;
+      const reqSeq = ++expInspectSeqRef.current;
+
+      // Immediately clear prior detail/report/errors BEFORE issuing the new request
+      setExperimentDetail(null);
+      setExperimentReport(null);
+      setExpInspectError(null);
+      setExpInspectForbidden(false);
+
+      const reqToken = tokenRef.current;
+      const reqGen = sessionGenRef.current;
+      if (targetId.length === 0 || reqToken.length === 0) {
+        setExpInspectLoading(false);
+        return;
+      }
+
+      const controller = new AbortController();
+      expInspectAbortRef.current = controller;
+      setExpInspectLoading(true);
+
+      const snapshotList = opts?.experimentsSnapshot ?? experimentsRef.current;
+      const targetExp = snapshotList.find((e) => e.experimentId === targetId);
+      const shouldFetchReport =
+        opts?.forceReport === true ||
+        (targetExp !== undefined && targetExp.status !== 'DRAFT' && targetExp.assignmentCount > 0);
+
+      try {
+        const detail = await getExperimentApi(reqToken, targetId, controller.signal);
+        if (
+          controller.signal.aborted ||
+          sessionGenRef.current !== reqGen ||
+          selectedExperimentIdRef.current !== targetId ||
+          expInspectSeqRef.current !== reqSeq
+        ) {
+          return;
+        }
+        setExperimentDetail(detail);
+
+        if (!shouldFetchReport) {
+          setExperimentReport(null);
+          return;
+        }
+
+        const report = await fetchExperimentReport(reqToken, targetId, controller.signal);
+        if (
+          controller.signal.aborted ||
+          sessionGenRef.current !== reqGen ||
+          selectedExperimentIdRef.current !== targetId ||
+          expInspectSeqRef.current !== reqSeq
+        ) {
+          return;
+        }
+        setExperimentReport(report);
+      } catch (err: unknown) {
+        if (controller.signal.aborted || isAbortError(err) || sessionGenRef.current !== reqGen) {
+          return;
+        }
+        if (isUnauthorizedApiError(err)) {
+          handleUnauthorized();
+          return;
+        }
+        if (
+          selectedExperimentIdRef.current !== targetId ||
+          expInspectSeqRef.current !== reqSeq
+        ) {
+          return;
+        }
+        // Clear both detail and report so a prior experiment's report can never linger on denial/error
+        setExperimentDetail(null);
+        setExperimentReport(null);
+        if (isForbiddenApiError(err)) {
+          setExpInspectForbidden(true);
+          setExpInspectError('当前凭据无权读取所选实验详情或报告（HTTP 403），会话状态未受影响。');
+        } else if (isNotFoundApiError(err)) {
+          setExpInspectForbidden(false);
+          setExpInspectError('所选实验不存在或已不可访问（HTTP 404），已清除旧实验视图。');
+        } else {
+          setExpInspectForbidden(false);
+          setExpInspectError(formatOpsError(err));
+        }
+      } finally {
+        if (expInspectAbortRef.current === controller) {
+          expInspectAbortRef.current = null;
+        }
+        if (sessionGenRef.current === reqGen && expInspectSeqRef.current === reqSeq) {
+          setExpInspectLoading(false);
+        }
+      }
+    },
+    [handleUnauthorized],
+  );
+
+  // ── Scoped Fetch 1: Experiments & Change Proposals (List only; inspection delegated to inspectExperiment) ──
   const fetchExperimentsScoped = useCallback(async (): Promise<void> => {
     const reqToken = tokenRef.current;
     const reqGen = sessionGenRef.current;
@@ -296,8 +437,9 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
     expListAbortRef.current?.abort();
     const controller = new AbortController();
     expListAbortRef.current = controller;
+    const listSeq = ++expListSeqRef.current;
 
-    setExpLoading(true);
+    setExpListLoading(true);
     setExpError(null);
     setExpForbidden(false);
 
@@ -306,7 +448,11 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
         fetchChangeProposals(reqToken, controller.signal),
         fetchExperiments(reqToken, controller.signal),
       ]);
-      if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
+      if (
+        controller.signal.aborted ||
+        sessionGenRef.current !== reqGen ||
+        expListSeqRef.current !== listSeq
+      ) {
         return;
       }
 
@@ -321,6 +467,7 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
       const nextProposals = propRes.status === 'fulfilled' ? propRes.value : [];
       const nextExperiments = expRes.status === 'fulfilled' ? expRes.value : [];
       setChangeProposals(nextProposals);
+      experimentsRef.current = nextExperiments;
       setExperiments(nextExperiments);
 
       if (rejected.length > 0) {
@@ -334,148 +481,53 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
       }
 
       const currentSelected = selectedExperimentIdRef.current;
-      const targetExp =
-        (currentSelected.length > 0
-          ? nextExperiments.find((e) => e.experimentId === currentSelected)
-          : undefined) ?? nextExperiments[0];
+      const selectedStillExists =
+        currentSelected.length > 0 &&
+        nextExperiments.some((e) => e.experimentId === currentSelected);
 
-      if (targetExp === undefined) {
+      if (currentSelected.length > 0 && !selectedStillExists) {
         selectedExperimentIdRef.current = '';
         setSelectedExperimentId('');
-        setExperimentDetail(null);
-        setExperimentReport(null);
+        clearExperimentInspection();
         return;
       }
 
-      selectedExperimentIdRef.current = targetExp.experimentId;
-      setSelectedExperimentId(targetExp.experimentId);
+      const nextSelectedId = selectedStillExists
+        ? currentSelected
+        : (nextExperiments[0]?.experimentId ?? '');
 
-      try {
-        const detail = await getExperimentApi(reqToken, targetExp.experimentId, controller.signal);
-        if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
-          return;
-        }
-        setExperimentDetail(detail);
-
-        if (targetExp.status !== 'DRAFT' && targetExp.assignmentCount > 0) {
-          try {
-            const report = await fetchExperimentReport(
-              reqToken,
-              targetExp.experimentId,
-              controller.signal,
-            );
-            if (!controller.signal.aborted && sessionGenRef.current === reqGen) {
-              setExperimentReport(report);
-            }
-          } catch (reportErr: unknown) {
-            if (isAbortError(reportErr)) {
-              return;
-            }
-            if (isUnauthorizedApiError(reportErr)) {
-              handleUnauthorized();
-              return;
-            }
-            if (sessionGenRef.current === reqGen) {
-              setExperimentReport(null);
-            }
-          }
-        } else {
-          setExperimentReport(null);
-        }
-      } catch (detailErr: unknown) {
-        if (controller.signal.aborted || isAbortError(detailErr) || sessionGenRef.current !== reqGen) {
-          return;
-        }
-        if (isUnauthorizedApiError(detailErr)) {
-          handleUnauthorized();
-          return;
-        }
-        setExperimentDetail(null);
-        setExperimentReport(null);
-        if (isForbiddenApiError(detailErr)) {
-          setExpForbidden(true);
-          setExpError('当前凭据无权读取实验详情（HTTP 403）。');
-        } else {
-          setExpError(formatOpsError(detailErr));
-        }
+      if (nextSelectedId.length === 0) {
+        selectedExperimentIdRef.current = '';
+        setSelectedExperimentId('');
+        clearExperimentInspection();
+        return;
       }
+
+      selectedExperimentIdRef.current = nextSelectedId;
+      setSelectedExperimentId(nextSelectedId);
+      void inspectExperiment(nextSelectedId, { experimentsSnapshot: nextExperiments });
     } finally {
       if (expListAbortRef.current === controller) {
         expListAbortRef.current = null;
       }
-      if (sessionGenRef.current === reqGen) {
-        setExpLoading(false);
+      if (sessionGenRef.current === reqGen && expListSeqRef.current === listSeq) {
+        setExpListLoading(false);
       }
     }
-  }, [handleUnauthorized, session]);
-
-  const handleInspectExperiment = useCallback(
-    async (expId: string, includeReport: boolean): Promise<void> => {
-      const reqToken = tokenRef.current;
-      const reqGen = sessionGenRef.current;
-      if (reqToken.length === 0 || expId.length === 0) {
-        return;
-      }
-      expInspectAbortRef.current?.abort();
-      const controller = new AbortController();
-      expInspectAbortRef.current = controller;
-
-      setExpLoading(true);
-      setFeedback(null);
-      try {
-        const detail = await getExperimentApi(reqToken, expId, controller.signal);
-        if (
-          controller.signal.aborted ||
-          sessionGenRef.current !== reqGen ||
-          selectedExperimentIdRef.current !== expId
-        ) {
-          return;
-        }
-        setExperimentDetail(detail);
-        if (includeReport) {
-          const report = await fetchExperimentReport(reqToken, expId, controller.signal);
-          if (
-            controller.signal.aborted ||
-            sessionGenRef.current !== reqGen ||
-            selectedExperimentIdRef.current !== expId
-          ) {
-            return;
-          }
-          setExperimentReport(report);
-        } else {
-          setExperimentReport(null);
-        }
-      } catch (err: unknown) {
-        if (controller.signal.aborted || isAbortError(err) || sessionGenRef.current !== reqGen) {
-          return;
-        }
-        if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
-          return;
-        }
-        setFeedback({ tone: 'danger', text: formatOpsError(err) });
-      } finally {
-        if (expInspectAbortRef.current === controller) {
-          expInspectAbortRef.current = null;
-        }
-        if (sessionGenRef.current === reqGen) {
-          setExpLoading(false);
-        }
-      }
-    },
-    [handleUnauthorized],
-  );
+  }, [clearExperimentInspection, handleUnauthorized, inspectExperiment, session]);
 
   const handleSelectExperiment = useCallback(
     (expId: string): void => {
       selectedExperimentIdRef.current = expId;
       setSelectedExperimentId(expId);
-      const found = experiments.find((e) => e.experimentId === expId);
-      const canFetchReport =
-        found !== undefined && found.status !== 'DRAFT' && found.assignmentCount > 0;
-      void handleInspectExperiment(expId, canFetchReport);
+      setFeedback(null);
+      if (expId.trim().length === 0) {
+        clearExperimentInspection();
+        return;
+      }
+      void inspectExperiment(expId);
     },
-    [experiments, handleInspectExperiment],
+    [clearExperimentInspection, inspectExperiment],
   );
 
   useEffect(() => {
@@ -486,6 +538,10 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
     return () => {
       expListAbortRef.current?.abort();
       expListAbortRef.current = null;
+      expListSeqRef.current += 1;
+      expInspectAbortRef.current?.abort();
+      expInspectAbortRef.current = null;
+      expInspectSeqRef.current += 1;
     };
   }, [activeSubTab, fetchExperimentsScoped, refreshTrigger, session, sessionGen, token]);
 
@@ -680,11 +736,8 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
           handleUnauthorized();
           return false;
         }
-        if (
-          err instanceof OpcApiError &&
-          (err.code === 'COMPANY_STOPPED' || err.status === 409 || err.code === 'CONFLICT_CAS')
-        ) {
-          void refreshCore();
+        if (isConflictOrStoppedError(err)) {
+          markGuardStale();
         }
         setFeedback({ tone: 'danger', text: formatOpsError(err) });
         return false;
@@ -694,7 +747,7 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
         }
       }
     },
-    [busyAction, guardBannerText, handleUnauthorized, isGuardBlocked, isGuardUncertain, refreshCore],
+    [busyAction, guardBannerText, handleUnauthorized, isGuardBlocked, isGuardUncertain, markGuardStale],
   );
 
   // ── Distillation Revocation Form ──
@@ -815,8 +868,10 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
             <Button
               variant="secondary"
               size="sm"
-              loading={expLoading}
-              onClick={() => void handleInspectExperiment(selectedExperimentId, true)}
+              loading={expInspectLoading}
+              onClick={() =>
+                void inspectExperiment(selectedExperimentId, { forceReport: true })
+              }
             >
               刷新实验报告
             </Button>
@@ -824,7 +879,7 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
           <Button
             variant="secondary"
             size="sm"
-            loading={expLoading || selfRdLoading || distillLoading}
+            loading={expListLoading || expInspectLoading || selfRdLoading || distillLoading}
             onClick={handleManualRefresh}
           >
             刷新当前视图
@@ -886,7 +941,22 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
             />
           )}
 
-          {expLoading && changeProposals.length === 0 && experiments.length === 0 && expError === null ? (
+          {expInspectError !== null && (
+            <ErrorState
+              compact
+              title={
+                expInspectForbidden ? '无权访问所选实验详情/报告（403）' : '实验详情/报告加载失败'
+              }
+              message={expInspectError}
+              onRetry={() => {
+                if (selectedExperimentId.length > 0) {
+                  void inspectExperiment(selectedExperimentId, { forceReport: true });
+                }
+              }}
+            />
+          )}
+
+          {expListLoading && changeProposals.length === 0 && experiments.length === 0 && expError === null ? (
             <LoadingState compact label="正在加载变更提案与 A/B/C 实验…" />
           ) : (
             !expForbidden && (
@@ -900,7 +970,11 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
                 onValidationError={(msg) => setFeedback({ tone: 'warning', text: msg })}
                 onSelectExperiment={handleSelectExperiment}
                 onRefreshExperimentReport={async (expId) => {
-                  await handleInspectExperiment(expId, true);
+                  if (selectedExperimentIdRef.current !== expId) {
+                    selectedExperimentIdRef.current = expId;
+                    setSelectedExperimentId(expId);
+                  }
+                  await inspectExperiment(expId, { forceReport: true });
                 }}
                 onProposeChange={async (input) =>
                   await runScopedMutation(async (reqToken) => {

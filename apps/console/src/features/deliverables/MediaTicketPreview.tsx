@@ -20,6 +20,7 @@ export interface MediaTicketPreviewProps {
   readonly attachment: MediaAttachmentPublicDto;
   readonly kind?: DeliverableFileKind | undefined;
   readonly title?: string | undefined;
+  readonly eager?: boolean | undefined;
   readonly className?: string | undefined;
 }
 
@@ -62,6 +63,7 @@ export function MediaTicketPreview({
   attachment,
   kind,
   title,
+  eager = false,
   className,
 }: MediaTicketPreviewProps): React.JSX.Element {
   const { token, sessionGen, handleUnauthorized } = useAuth();
@@ -69,7 +71,11 @@ export function MediaTicketPreview({
   const [fetchedText, setFetchedText] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+  const [isInViewport, setIsInViewport] = useState<boolean>(
+    () => eager === true || typeof IntersectionObserver === 'undefined',
+  );
 
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const sessionGenRef = useRef<number>(sessionGen);
   sessionGenRef.current = sessionGen;
   const ticketRef = useRef<MediaStreamTicketDto | null>(null);
@@ -168,6 +174,42 @@ export function MediaTicketPreview({
   );
 
   useEffect(() => {
+    if (eager === true) {
+      setIsInViewport(true);
+    }
+  }, [eager]);
+
+  useEffect(() => {
+    if (isInViewport) {
+      return undefined;
+    }
+    if (typeof IntersectionObserver === 'undefined') {
+      setIsInViewport(true);
+      return undefined;
+    }
+    const target = containerRef.current;
+    if (target === null) {
+      return undefined;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            setIsInViewport(true);
+            observer.disconnect();
+            return;
+          }
+        }
+      },
+      { rootMargin: '200px' },
+    );
+    observer.observe(target);
+    return () => {
+      observer.disconnect();
+    };
+  }, [isInViewport]);
+
+  useEffect(() => {
     abortRef.current?.abort();
     abortRef.current = null;
     ticketRef.current = null;
@@ -176,17 +218,25 @@ export function MediaTicketPreview({
     setFetchedText(null);
     setError(null);
 
+    if (!isInViewport) {
+      setLoading(false);
+      return undefined;
+    }
+
     void requestTicketAndOptionalText(true);
 
     return () => {
       abortRef.current?.abort();
       abortRef.current = null;
     };
-  }, [attachment.attachmentId, sessionGen, requestTicketAndOptionalText]);
+  }, [attachment.attachmentId, isInViewport, requestTicketAndOptionalText, sessionGen]);
 
   // Capture-phase error handler isolates media-content 401 / playback errors to 1 local ticket renewal
   const handleMediaErrorCapture = useCallback(
     (event: React.SyntheticEvent<HTMLDivElement>): void => {
+      if (!isInViewport) {
+        return;
+      }
       const target = event.target;
       const isMediaEl =
         target instanceof HTMLImageElement ||
@@ -206,7 +256,7 @@ export function MediaTicketPreview({
 
       setError('媒体在线预览加载失败（流式凭据可能已过期或浏览器不支持该编码），可重试或直接下载查看。');
     },
-    [requestTicketAndOptionalText],
+    [isInViewport, requestTicketAndOptionalText],
   );
 
   const handleRetry = useCallback((): void => {
@@ -214,6 +264,7 @@ export function MediaTicketPreview({
     ticketRef.current = null;
     setTicket(null);
     setFetchedText(null);
+    setIsInViewport(true);
     void requestTicketAndOptionalText(true);
   }, [requestTicketAndOptionalText]);
 
@@ -262,7 +313,7 @@ export function MediaTicketPreview({
       : resolvedKind;
 
   return (
-    <div onErrorCapture={handleMediaErrorCapture}>
+    <div ref={containerRef} onErrorCapture={handleMediaErrorCapture}>
       <FilePreview
         kind={effectivePreviewKind}
         title={resolvedTitle}

@@ -65,6 +65,7 @@ export interface WorkspaceDataContextValue {
   readonly overviewRefreshSeq: number;
 
   readonly refreshCore: () => Promise<void>;
+  readonly markGuardStale: () => void;
   readonly applyGuardUpdate: (update: GuardUpdateInput) => void;
 
   readonly userDeliverablesByTask: Readonly<Record<string, TaskDeliverablesUserDto>>;
@@ -89,6 +90,10 @@ export interface WorkspaceDataContextValue {
   readonly hydrateTasksDeliverables: (
     taskIds: readonly string[],
     opts?: { readonly force?: boolean },
+  ) => Promise<void>;
+  readonly hydrateUserDeliverables: (
+    taskIds: readonly string[],
+    options?: { readonly force?: boolean },
   ) => Promise<void>;
   readonly hydrationProgress: HydrationProgress;
   readonly clarificationCountByTask: Readonly<Record<string, number>>;
@@ -189,13 +194,12 @@ function isForbiddenApiError(err: unknown): boolean {
   return err instanceof OpcApiError && (err.status === 403 || err.code === 'FORBIDDEN');
 }
 
-function isTaskRevokedOrHiddenError(err: unknown): boolean {
+function isOpaqueTaskNotFoundError(err: unknown): boolean {
   return (
     err instanceof OpcApiError &&
-    (err.status === 403 ||
-      err.status === 404 ||
-      err.code === 'FORBIDDEN' ||
-      err.code === 'NOT_FOUND_OR_FORBIDDEN' ||
+    !isForbiddenApiError(err) &&
+    (err.status === 404 ||
+      (err.code === 'NOT_FOUND_OR_FORBIDDEN' && err.status === 404) ||
       err.code === 'NOT_FOUND')
   );
 }
@@ -206,7 +210,7 @@ function toTaskResourceError(err: unknown): TaskResourceError {
       status: err.status,
       code: err.code,
       message: err.message,
-      forbiddenOrNotFound: isTaskRevokedOrHiddenError(err),
+      forbiddenOrNotFound: isForbiddenApiError(err) || isOpaqueTaskNotFoundError(err),
     };
   }
   return {
@@ -373,6 +377,9 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
   const overviewRefreshSeqRef = useRef<number>(overviewRefreshSeq);
   overviewRefreshSeqRef.current = overviewRefreshSeq;
 
+  const guardStaleRef = useRef<boolean>(guardStale);
+  guardStaleRef.current = guardStale;
+
   // Monotonic guards & AbortControllers
   const coreReqSeqRef = useRef<number>(0);
   const coreAbortRef = useRef<AbortController | null>(null);
@@ -401,7 +408,9 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
   // Bounded cross-task hydration semaphore & batch state (max 4 concurrent requests)
   const activeHydrationSlotsRef = useRef<number>(0);
   const hydrationWaitQueueRef = useRef<SemaphoreWaiter[]>([]);
-  const hydrationPendingSetRef = useRef<Set<string>>(new Set());
+  const hydrationQueuedForceRef = useRef<Map<string, boolean>>(new Map());
+  const hydrationQueuedPromisesRef = useRef<Map<string, Promise<void>>>(new Map());
+  const hydrationExecutingCountRef = useRef<Map<string, number>>(new Map());
   const hydrationCountsRef = useRef<{ checked: number; total: number; pending: number }>({
     checked: 0,
     total: 0,
@@ -478,7 +487,9 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
       inFlightOpsRef.current.clear();
       inFlightDetailRef.current.clear();
 
-      hydrationPendingSetRef.current.clear();
+      hydrationQueuedForceRef.current.clear();
+      hydrationQueuedPromisesRef.current.clear();
+      hydrationExecutingCountRef.current.clear();
       hydrationCountsRef.current = { checked: 0, total: 0, pending: 0 };
 
       setUserDeliverablesByTask({});
@@ -501,6 +512,7 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
 
     overviewRef.current = null;
     overviewRefreshSeqRef.current = 0;
+    guardStaleRef.current = false;
 
     setOverview(null);
     setApprovals([]);
@@ -514,6 +526,34 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
     setRefreshing(false);
     setOverviewRefreshSeq(0);
   }, [wipeResourceCaches]);
+
+  const sweepSharedViewQueryDenial = useCallback(
+    (err: unknown): void => {
+      // Cancel any in-flight core poll so stale overview/approvals responses cannot re-commit later.
+      coreReqSeqRef.current += 1;
+      if (coreAbortRef.current !== null) {
+        coreAbortRef.current.abort();
+        coreAbortRef.current = null;
+      }
+
+      wipeResourceCaches('view.query 403 denial sweep');
+
+      overviewRef.current = null;
+      guardStaleRef.current = false;
+
+      // Preserve the active Bearer session while wiping all protected view projections.
+      setOverview(null);
+      setApprovals([]);
+      setGuardState('error');
+      setGuardStale(false);
+      setStopEpoch(null);
+      setRecoveryEpoch(null);
+      setCoreForbidden(true);
+      setCoreError(formatCoreErrorMessage(err));
+      setRefreshing(false);
+    },
+    [wipeResourceCaches],
+  );
 
   // Atomically wipe entire cache & core state whenever sessionGen changes or session disconnects.
   const lastWipedGenRef = useRef<number>(sessionGen);
@@ -661,28 +701,24 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
         return;
       }
 
+      // Check shared view.query 403 denial on either core request BEFORE committing overview
+      const forbiddenErr =
+        overviewResult.status === 'rejected' && isForbiddenApiError(overviewResult.reason)
+          ? overviewResult.reason
+          : approvalsResult.status === 'rejected' && isForbiddenApiError(approvalsResult.reason)
+            ? approvalsResult.reason
+            : null;
+      if (forbiddenErr !== null) {
+        sweepSharedViewQueryDenial(forbiddenErr);
+        return;
+      }
+
       if (overviewResult.status === 'rejected') {
         const err = overviewResult.reason;
-        if (isForbiddenApiError(err)) {
-          // Shared view.query 403 denial sweep: evict ALL overview, deliverables & task detail caches
-          // without signing out the user (preserve valid session!).
-          wipeResourceCaches('view.query 403 denial sweep');
-          overviewRef.current = null;
-          setOverview(null);
-          setApprovals([]);
-          setGuardState('error');
-          setGuardStale(false);
-          setStopEpoch(null);
-          setRecoveryEpoch(null);
-          setCoreForbidden(true);
-          setCoreError(formatCoreErrorMessage(err));
-          return;
-        }
-
         // Transient error: enter guardState='error' to disable mutating controls while preserving
-        // last authorized read-only overview if already loaded.
+        // last authorized read-only overview if already loaded. Do NOT clear guardStale here:
+        // guardStale clears ONLY when a fresh fetchOverview succeeds and commits.
         setGuardState('error');
-        setGuardStale(false);
         setCoreForbidden(false);
         setCoreError(formatCoreErrorMessage(err));
         return;
@@ -693,6 +729,7 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
       const nextRefreshSeq = overviewRefreshSeqRef.current + 1;
       overviewRef.current = nextOverview;
       overviewRefreshSeqRef.current = nextRefreshSeq;
+      guardStaleRef.current = false;
 
       setOverview(nextOverview);
       setGuardState(nextOverview.guard.stopped ? 'stopped' : 'active');
@@ -707,11 +744,7 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
         setApprovals(approvalsResult.value);
         setCoreError(null);
       } else {
-        const approvalsErr = approvalsResult.reason;
-        if (isForbiddenApiError(approvalsErr)) {
-          setApprovals([]);
-        }
-        setCoreError(formatCoreErrorMessage(approvalsErr));
+        setCoreError(formatCoreErrorMessage(approvalsResult.reason));
       }
     } finally {
       if (
@@ -721,7 +754,21 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
         setRefreshing(false);
       }
     }
-  }, [handleUnauthorized, wipeResourceCaches]);
+  }, [handleUnauthorized, sweepSharedViewQueryDenial]);
+
+  const markGuardStale = useCallback((): void => {
+    const {
+      token: reqToken,
+      session: reqSession,
+      authStatus: reqStatus,
+    } = authRef.current;
+    if (reqStatus !== 'authenticated' || reqSession === null || reqToken.length === 0) {
+      return;
+    }
+    guardStaleRef.current = true;
+    setGuardStale(true);
+    void refreshCore();
+  }, [refreshCore]);
 
   const applyGuardUpdate = useCallback((update: GuardUpdateInput) => {
     // Cancel any pre-mutation core poll so a stale response can never revert the reconciled guard state.
@@ -731,6 +778,7 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
       coreAbortRef.current = null;
     }
 
+    guardStaleRef.current = false;
     setGuardState(update.stopped ? 'stopped' : 'active');
     setGuardStale(false);
     setStopEpoch(update.stopEpoch);
@@ -777,21 +825,15 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
     const handleVisibilityChange = () => {
       const visible = document.visibilityState !== 'hidden';
       setIsDocumentVisible(visible);
-      if (
-        visible &&
-        authRef.current.authStatus === 'authenticated' &&
-        authRef.current.session !== null &&
-        authRef.current.token.length > 0
-      ) {
-        setGuardStale(true);
-        void refreshCore();
+      if (visible) {
+        markGuardStale();
       }
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [refreshCore]);
+  }, [markGuardStale]);
 
   // Steady-state polling: ONLY overview + approvals/pending (5s active / 10s idle), paused when hidden.
   const pollIntervalMs = hasActiveRunningTasks(overview)
@@ -849,7 +891,11 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
       const currentFingerprint = getCurrentTaskFingerprint(trimmedId);
       const currentOverviewSeq = overviewRefreshSeqRef.current;
 
-      if (opts?.force !== true) {
+      if (opts?.force === true) {
+        // Fence any earlier in-flight request for this cacheKey so stale responses cannot overwrite forced refreshes.
+        keyGenMapRef.current.set(cacheKey, (keyGenMapRef.current.get(cacheKey) ?? 0) + 1);
+        deleteInFlightByPrefix(inFlightMap, `${cacheKey}::`);
+      } else {
         const cached = cacheMap.get(cacheKey);
         if (cached !== undefined) {
           const isFresh =
@@ -920,9 +966,20 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
             return null;
           }
 
-          if (isTaskRevokedOrHiddenError(err)) {
-            // Task-scoped 403/404 immediately evicts BOTH user & ops deliverables AND taskDetail
-            // and increments keyGen for all three so stale in-flight fetches can never repopulate.
+          if (isForbiddenApiError(err)) {
+            // Shared view.query 403 denial sweeps ALL overview, approvals, deliverables & task detail caches
+            // while preserving the active Bearer session.
+            sweepSharedViewQueryDenial(err);
+            throw err;
+          }
+
+          if ((keyGenMapRef.current.get(cacheKey) ?? 0) !== reqKeyGen) {
+            return null;
+          }
+
+          if (isOpaqueTaskNotFoundError(err)) {
+            // Opaque task 404 immediately evicts ONLY this task across user, ops & detail
+            // and bumps keyGen for all three so stale in-flight fetches can never repopulate.
             evictTaskAcrossAllAudiences(
               trimmedId,
               reqSessionGen,
@@ -933,9 +990,7 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
             throw err;
           }
 
-          if ((keyGenMapRef.current.get(cacheKey) ?? 0) === reqKeyGen) {
-            setTaskErrorsByTask((prev) => ({ ...prev, [trimmedId]: toTaskResourceError(err) }));
-          }
+          setTaskErrorsByTask((prev) => ({ ...prev, [trimmedId]: toTaskResourceError(err) }));
           throw err;
         } finally {
           cleanup();
@@ -944,16 +999,23 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
 
       if (!hasExternalSignal && opts?.force !== true) {
         inFlightMap.set(flightKey, execute);
-        execute.finally(() => {
+        const cleanupInFlight = (): void => {
           if (inFlightMap.get(flightKey) === execute) {
             inFlightMap.delete(flightKey);
           }
-        });
+        };
+        void execute.then(cleanupInFlight, cleanupInFlight);
       }
 
       return await execute;
     },
-    [evictTaskAcrossAllAudiences, getCurrentTaskFingerprint, handleUnauthorized],
+    [
+      deleteInFlightByPrefix,
+      evictTaskAcrossAllAudiences,
+      getCurrentTaskFingerprint,
+      handleUnauthorized,
+      sweepSharedViewQueryDenial,
+    ],
   );
 
   const loadUserDeliverables = useCallback(
@@ -1043,11 +1105,13 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
         return;
       }
 
+      const force = opts?.force === true;
       const reqCacheEpoch = cacheEpochRef.current;
       const reqSignal = resourceAbortRef.current.signal;
       const currentOverviewSeq = overviewRefreshSeqRef.current;
 
       const toFetch: string[] = [];
+      const awaitedExisting: Promise<void>[] = [];
       let alreadyFreshCount = 0;
 
       for (const id of uniqueIds) {
@@ -1061,7 +1125,7 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
         const cached = userCacheRef.current.get(cacheKey);
         const currentFingerprint = getCurrentTaskFingerprint(id);
         const isFresh =
-          opts?.force !== true &&
+          !force &&
           cached !== undefined &&
           (currentFingerprint.length > 0
             ? cached.fingerprint === currentFingerprint
@@ -1069,12 +1133,33 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
 
         if (isFresh) {
           alreadyFreshCount += 1;
-        } else if (!hydrationPendingSetRef.current.has(id)) {
-          toFetch.push(id);
+          continue;
         }
+
+        if (hydrationQueuedForceRef.current.has(id)) {
+          if (force) {
+            hydrationQueuedForceRef.current.set(id, true);
+          }
+          const existingPromise = hydrationQueuedPromisesRef.current.get(id);
+          if (existingPromise !== undefined) {
+            awaitedExisting.push(existingPromise);
+          }
+          continue;
+        }
+
+        if (!force && (hydrationExecutingCountRef.current.get(id) ?? 0) > 0) {
+          continue;
+        }
+
+        hydrationQueuedForceRef.current.set(id, force);
+        toFetch.push(id);
       }
 
       if (toFetch.length === 0) {
+        if (awaitedExisting.length > 0) {
+          await Promise.all(awaitedExisting);
+          return;
+        }
         if (hydrationCountsRef.current.pending === 0) {
           setHydrationProgress({
             checked: alreadyFreshCount,
@@ -1099,22 +1184,21 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
         };
       }
 
-      for (const id of toFetch) {
-        hydrationPendingSetRef.current.add(id);
-      }
-
       setHydrationProgress({
         checked: hydrationCountsRef.current.checked,
         total: hydrationCountsRef.current.total,
         running: true,
       });
 
-      await Promise.all(
-        toFetch.map(async (id) => {
+      const workerPromises = toFetch.map((id) => {
+        let taskPromise: Promise<void> | undefined;
+        taskPromise = (async (): Promise<void> => {
           let acquired = false;
+          let startedExecuting = false;
           try {
             await acquireHydrationSlot(reqSignal);
             acquired = true;
+            const queuedForce = hydrationQueuedForceRef.current.get(id) ?? force;
             if (
               reqSignal.aborted ||
               authRef.current.sessionGen !== reqSessionGen ||
@@ -1122,13 +1206,23 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
             ) {
               return;
             }
-            await loadUserDeliverables(
+            hydrationQueuedForceRef.current.delete(id);
+            if (
+              taskPromise !== undefined &&
+              hydrationQueuedPromisesRef.current.get(id) === taskPromise
+            ) {
+              hydrationQueuedPromisesRef.current.delete(id);
+            }
+            hydrationExecutingCountRef.current.set(
               id,
-              opts?.force === true ? { force: true } : undefined,
+              (hydrationExecutingCountRef.current.get(id) ?? 0) + 1,
             );
+            startedExecuting = true;
+
+            await loadUserDeliverables(id, queuedForce ? { force: true } : undefined);
           } catch {
-            // Scoped per-task errors (including 403/404 evictions) are already handled inside loadUserDeliverables;
-            // keep remaining tasks in the hydration queue progressing.
+            // Scoped per-task errors (including 403 sweeps & 404 evictions) are already handled inside
+            // loadUserDeliverables; keep remaining tasks in the hydration queue progressing.
           } finally {
             if (acquired) {
               releaseHydrationSlot();
@@ -1137,7 +1231,22 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
               authRef.current.sessionGen === reqSessionGen &&
               cacheEpochRef.current === reqCacheEpoch
             ) {
-              hydrationPendingSetRef.current.delete(id);
+              if (!startedExecuting) {
+                hydrationQueuedForceRef.current.delete(id);
+                if (
+                  taskPromise !== undefined &&
+                  hydrationQueuedPromisesRef.current.get(id) === taskPromise
+                ) {
+                  hydrationQueuedPromisesRef.current.delete(id);
+                }
+              } else {
+                const nextCount = (hydrationExecutingCountRef.current.get(id) ?? 1) - 1;
+                if (nextCount <= 0) {
+                  hydrationExecutingCountRef.current.delete(id);
+                } else {
+                  hydrationExecutingCountRef.current.set(id, nextCount);
+                }
+              }
               const nextChecked = hydrationCountsRef.current.checked + 1;
               const nextPending = Math.max(0, hydrationCountsRef.current.pending - 1);
               hydrationCountsRef.current = {
@@ -1152,8 +1261,12 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
               });
             }
           }
-        }),
-      );
+        })();
+        hydrationQueuedPromisesRef.current.set(id, taskPromise);
+        return taskPromise;
+      });
+
+      await Promise.all([...workerPromises, ...awaitedExisting]);
     },
     [
       acquireHydrationSlot,
@@ -1187,6 +1300,7 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
       refreshing: isAuthenticated ? refreshing : false,
       overviewRefreshSeq: isAuthenticated ? overviewRefreshSeq : 0,
       refreshCore,
+      markGuardStale,
       applyGuardUpdate,
       userDeliverablesByTask: isAuthenticated ? userDeliverablesByTask : EMPTY_USER_DELIVERABLES,
       opsDeliverablesByTask: isAuthenticated ? opsDeliverablesByTask : EMPTY_OPS_DELIVERABLES,
@@ -1197,6 +1311,7 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
       loadTaskDetailById,
       invalidateTaskCache,
       hydrateTasksDeliverables,
+      hydrateUserDeliverables: hydrateTasksDeliverables,
       hydrationProgress: isAuthenticated ? hydrationProgress : EMPTY_HYDRATION_PROGRESS,
       clarificationCountByTask: isAuthenticated
         ? clarificationCountByTask
@@ -1216,6 +1331,7 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
       refreshing,
       overviewRefreshSeq,
       refreshCore,
+      markGuardStale,
       applyGuardUpdate,
       userDeliverablesByTask,
       opsDeliverablesByTask,

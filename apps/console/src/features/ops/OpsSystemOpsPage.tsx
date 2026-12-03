@@ -99,8 +99,103 @@ interface BannerFeedback {
   readonly text: string;
 }
 
+type MaturityEndpointKey =
+  | 'windows'
+  | 'snapshots'
+  | 'retrospectives'
+  | 'techDebt'
+  | 'assetInventory'
+  | 'assetRetirements'
+  | 'continuityPlans'
+  | 'continuityDrills'
+  | 'degradationState';
+
+type MaturitySectionKey = 'slo' | 'assets' | 'continuity';
+
+interface MaturityEndpointError {
+  readonly key: MaturityEndpointKey;
+  readonly section: MaturitySectionKey;
+  readonly sectionTitle: string;
+  readonly label: string;
+  readonly forbidden: boolean;
+  readonly message: string;
+}
+
+const MATURITY_SECTIONS: readonly {
+  readonly section: MaturitySectionKey;
+  readonly title: string;
+}[] = [
+  { section: 'slo', title: '1. SLO Windows, Cognitive Health & Retrospectives' },
+  { section: 'assets', title: '2. Asset Inventory Health, Tech Debt & Controlled Retirement' },
+  { section: 'continuity', title: '3. Provider Continuity & 5-Tier Degradation Ladder' },
+];
+
+const MATURITY_ENDPOINT_META: Readonly<
+  Record<
+    MaturityEndpointKey,
+    {
+      readonly section: MaturitySectionKey;
+      readonly sectionTitle: string;
+      readonly label: string;
+    }
+  >
+> = {
+  windows: {
+    section: 'slo',
+    sectionTitle: '1. SLO Windows, Cognitive Health & Retrospectives',
+    label: 'Operation Windows',
+  },
+  snapshots: {
+    section: 'slo',
+    sectionTitle: '1. SLO Windows, Cognitive Health & Retrospectives',
+    label: 'SLO Snapshots',
+  },
+  retrospectives: {
+    section: 'slo',
+    sectionTitle: '1. SLO Windows, Cognitive Health & Retrospectives',
+    label: 'Operational Retrospectives',
+  },
+  techDebt: {
+    section: 'assets',
+    sectionTitle: '2. Asset Inventory Health, Tech Debt & Controlled Retirement',
+    label: 'Tech Debt Ledger',
+  },
+  assetInventory: {
+    section: 'assets',
+    sectionTitle: '2. Asset Inventory Health, Tech Debt & Controlled Retirement',
+    label: 'Asset Inventory Health',
+  },
+  assetRetirements: {
+    section: 'assets',
+    sectionTitle: '2. Asset Inventory Health, Tech Debt & Controlled Retirement',
+    label: 'Asset Retirements',
+  },
+  continuityPlans: {
+    section: 'continuity',
+    sectionTitle: '3. Provider Continuity & 5-Tier Degradation Ladder',
+    label: 'Continuity Plans',
+  },
+  continuityDrills: {
+    section: 'continuity',
+    sectionTitle: '3. Provider Continuity & 5-Tier Degradation Ladder',
+    label: 'Continuity Drills',
+  },
+  degradationState: {
+    section: 'continuity',
+    sectionTitle: '3. Provider Continuity & 5-Tier Degradation Ladder',
+    label: 'Degradation State',
+  },
+};
+
 function isAbortError(err: unknown): boolean {
   return typeof err === 'object' && err !== null && 'name' in err && err.name === 'AbortError';
+}
+
+function isConflictOrStoppedError(err: unknown): boolean {
+  return (
+    err instanceof OpcApiError &&
+    (err.status === 409 || err.code === 'CONFLICT_CAS' || err.code === 'COMPANY_STOPPED')
+  );
 }
 
 function isForbiddenApiError(err: unknown): boolean {
@@ -129,7 +224,7 @@ function resolveSystemSubTab(raw: string | undefined): SystemSubTab {
 
 export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
   const { token, session, sessionGen, handleUnauthorized } = useAuth();
-  const { guardState, guardStale, refreshCore } = useWorkspaceData();
+  const { guardState, guardStale, refreshCore, markGuardStale } = useWorkspaceData();
   const { route, navigate } = useRouter();
 
   const activeSubTab: SystemSubTab =
@@ -191,8 +286,10 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
   const [continuityDrills, setContinuityDrills] = useState<readonly ContinuityDrillRecordDto[]>([]);
   const [degradationState, setDegradationState] = useState<CurrentDegradationStateDto | null>(null);
   const [maturityLoading, setMaturityLoading] = useState<boolean>(false);
-  const [maturityError, setMaturityError] = useState<string | null>(null);
-  const [maturityForbidden, setMaturityForbidden] = useState<boolean>(false);
+  const [maturityLoadedOnce, setMaturityLoadedOnce] = useState<boolean>(false);
+  const [maturityEndpointErrors, setMaturityEndpointErrors] = useState<
+    Partial<Record<MaturityEndpointKey, MaturityEndpointError>>
+  >({});
   const maturityAbortRef = useRef<AbortController | null>(null);
   const retirementEvalAbortRef = useRef<AbortController | null>(null);
 
@@ -249,8 +346,8 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
     setContinuityPlans([]);
     setContinuityDrills([]);
     setDegradationState(null);
-    setMaturityError(null);
-    setMaturityForbidden(false);
+    setMaturityLoadedOnce(false);
+    setMaturityEndpointErrors({});
 
     setProjects([]);
     setProducts([]);
@@ -341,7 +438,7 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
     };
   }, [activeSubTab, fetchReliabilityScoped, refreshTrigger, session, sessionGen, token]);
 
-  // ── Scoped Fetch 2: Maturity & Continuity ──
+  // ── Scoped Fetch 2: Maturity & Continuity (per-endpoint / per-section 403 & error isolation) ──
   const fetchMaturityScoped = useCallback(async (): Promise<void> => {
     const reqToken = tokenRef.current;
     const reqGen = sessionGenRef.current;
@@ -354,8 +451,7 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
     maturityAbortRef.current = controller;
 
     setMaturityLoading(true);
-    setMaturityError(null);
-    setMaturityForbidden(false);
+    setMaturityEndpointErrors({});
 
     try {
       const results = await Promise.allSettled([
@@ -391,25 +487,81 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
         return;
       }
 
-      setOperationWindows(winRes.status === 'fulfilled' ? winRes.value : []);
-      setSloSnapshots(snapRes.status === 'fulfilled' ? snapRes.value : []);
-      setRetrospectives(retroRes.status === 'fulfilled' ? retroRes.value : []);
-      setTechDebtItems(debtRes.status === 'fulfilled' ? debtRes.value : []);
-      setAssetInventoryHealth(invRes.status === 'fulfilled' ? invRes.value : null);
-      setAssetRetirements(retRes.status === 'fulfilled' ? retRes.value : []);
-      setContinuityPlans(planRes.status === 'fulfilled' ? planRes.value : []);
-      setContinuityDrills(drillRes.status === 'fulfilled' ? drillRes.value : []);
-      setDegradationState(degRes.status === 'fulfilled' ? degRes.value : null);
-
-      if (rejected.length > 0) {
-        const firstErr = rejected[0]?.reason;
-        if (rejected.some((r) => isForbiddenApiError(r.reason))) {
-          setMaturityForbidden(true);
-          setMaturityError('当前凭据无权查看运维成熟度与连续性数据（HTTP 403），会话状态未受影响。');
-        } else if (!isAbortError(firstErr)) {
-          setMaturityError(formatOpsError(firstErr));
+      const nextErrors: Partial<Record<MaturityEndpointKey, MaturityEndpointError>> = {};
+      const recordEndpointFailure = (key: MaturityEndpointKey, reason: unknown): void => {
+        if (isAbortError(reason)) {
+          return;
         }
+        const meta = MATURITY_ENDPOINT_META[key];
+        const forbidden = isForbiddenApiError(reason);
+        nextErrors[key] = {
+          key,
+          section: meta.section,
+          sectionTitle: meta.sectionTitle,
+          label: meta.label,
+          forbidden,
+          message: forbidden
+            ? `当前凭据无权查看 ${meta.label}（HTTP 403），其他已授权区块不受影响。`
+            : formatOpsError(reason),
+        };
+      };
+
+      if (winRes.status === 'fulfilled') setOperationWindows(winRes.value);
+      else {
+        setOperationWindows([]);
+        recordEndpointFailure('windows', winRes.reason);
       }
+
+      if (snapRes.status === 'fulfilled') setSloSnapshots(snapRes.value);
+      else {
+        setSloSnapshots([]);
+        recordEndpointFailure('snapshots', snapRes.reason);
+      }
+
+      if (retroRes.status === 'fulfilled') setRetrospectives(retroRes.value);
+      else {
+        setRetrospectives([]);
+        recordEndpointFailure('retrospectives', retroRes.reason);
+      }
+
+      if (debtRes.status === 'fulfilled') setTechDebtItems(debtRes.value);
+      else {
+        setTechDebtItems([]);
+        recordEndpointFailure('techDebt', debtRes.reason);
+      }
+
+      if (invRes.status === 'fulfilled') setAssetInventoryHealth(invRes.value);
+      else {
+        setAssetInventoryHealth(null);
+        recordEndpointFailure('assetInventory', invRes.reason);
+      }
+
+      if (retRes.status === 'fulfilled') setAssetRetirements(retRes.value);
+      else {
+        setAssetRetirements([]);
+        recordEndpointFailure('assetRetirements', retRes.reason);
+      }
+
+      if (planRes.status === 'fulfilled') setContinuityPlans(planRes.value);
+      else {
+        setContinuityPlans([]);
+        recordEndpointFailure('continuityPlans', planRes.reason);
+      }
+
+      if (drillRes.status === 'fulfilled') setContinuityDrills(drillRes.value);
+      else {
+        setContinuityDrills([]);
+        recordEndpointFailure('continuityDrills', drillRes.reason);
+      }
+
+      if (degRes.status === 'fulfilled') setDegradationState(degRes.value);
+      else {
+        setDegradationState(null);
+        recordEndpointFailure('degradationState', degRes.reason);
+      }
+
+      setMaturityEndpointErrors(nextErrors);
+      setMaturityLoadedOnce(true);
     } finally {
       if (maturityAbortRef.current === controller) {
         maturityAbortRef.current = null;
@@ -548,11 +700,8 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
           handleUnauthorized();
           return { ok: false };
         }
-        if (
-          err instanceof OpcApiError &&
-          (err.code === 'COMPANY_STOPPED' || err.status === 409 || err.code === 'CONFLICT_CAS')
-        ) {
-          void refreshCore();
+        if (isConflictOrStoppedError(err)) {
+          markGuardStale();
         }
         setFeedback({ tone: 'danger', text: formatOpsError(err) });
         return { ok: false };
@@ -562,7 +711,7 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
         }
       }
     },
-    [busyAction, guardBannerText, handleUnauthorized, isGuardBlocked, isGuardUncertain, refreshCore],
+    [busyAction, guardBannerText, handleUnauthorized, isGuardBlocked, isGuardUncertain, markGuardStale],
   );
 
   const runScopedMutation = useCallback(
@@ -630,6 +779,9 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
           handleUnauthorized();
           return false;
         }
+        if (isConflictOrStoppedError(err)) {
+          markGuardStale();
+        }
         setFeedback({ tone: 'danger', text: formatOpsError(err) });
         return false;
       } finally {
@@ -641,7 +793,7 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
         }
       }
     },
-    [busyAction, handleUnauthorized],
+    [busyAction, handleUnauthorized, markGuardStale],
   );
 
   const handleEvaluateGcPlan = useCallback(
@@ -677,6 +829,9 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
           handleUnauthorized();
           return false;
         }
+        if (isConflictOrStoppedError(err)) {
+          markGuardStale();
+        }
         setFeedback({ tone: 'danger', text: formatOpsError(err) });
         return false;
       } finally {
@@ -688,7 +843,7 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
         }
       }
     },
-    [busyAction, handleUnauthorized],
+    [busyAction, handleUnauthorized, markGuardStale],
   );
 
   const handleEvaluateRetirement = useCallback(
@@ -726,6 +881,9 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
           handleUnauthorized();
           return false;
         }
+        if (isConflictOrStoppedError(err)) {
+          markGuardStale();
+        }
         setFeedback({ tone: 'danger', text: formatOpsError(err) });
         return false;
       } finally {
@@ -737,7 +895,7 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
         }
       }
     },
-    [busyAction, handleUnauthorized],
+    [busyAction, handleUnauthorized, markGuardStale],
   );
 
   const handleEvaluateAttribution = useCallback(
@@ -778,6 +936,9 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
           handleUnauthorized();
           return false;
         }
+        if (isConflictOrStoppedError(err)) {
+          markGuardStale();
+        }
         setFeedback({ tone: 'danger', text: formatOpsError(err) });
         return false;
       } finally {
@@ -789,7 +950,7 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
         }
       }
     },
-    [busyAction, handleUnauthorized],
+    [busyAction, handleUnauthorized, markGuardStale],
   );
 
   const tabItems: readonly TabItem[] = [
@@ -961,26 +1122,47 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
       {/* ==================================================================== */}
       {/* Sub-tab 2: Maturity & Continuity                                     */}
       {/* ==================================================================== */}
-      {activeSubTab === 'maturity' && (
-        <>
-          {maturityError !== null && (
-            <ErrorState
-              compact
-              title={maturityForbidden ? '无权访问成熟度与连续性模块（403）' : '成熟度数据加载失败'}
-              message={maturityError}
-              onRetry={() => void fetchMaturityScoped()}
-            />
-          )}
+      {activeSubTab === 'maturity' && (() => {
+        const allEndpointErrors = Object.values(maturityEndpointErrors).filter(
+          (e): e is MaturityEndpointError => e !== undefined,
+        );
+        const allMaturityForbidden =
+          allEndpointErrors.length === Object.keys(MATURITY_ENDPOINT_META).length &&
+          allEndpointErrors.every((e) => e.forbidden);
 
-          {maturityLoading &&
-          operationWindows.length === 0 &&
-          techDebtItems.length === 0 &&
-          continuityPlans.length === 0 &&
-          maturityError === null ? (
-            <LoadingState compact label="正在加载运营窗口、SLO 快照、技术债与连续性预案…" />
-          ) : (
-            !maturityForbidden && (
-              <MaturityContinuityTab
+        return (
+          <>
+            {MATURITY_SECTIONS.map(({ section, title }) => {
+              const sectionErrors = allEndpointErrors.filter((e) => e.section === section);
+              if (sectionErrors.length === 0) {
+                return null;
+              }
+              const allSectionForbidden = sectionErrors.every((e) => e.forbidden);
+              return (
+                <ErrorState
+                  key={section}
+                  compact
+                  title={
+                    allSectionForbidden
+                      ? `${title} — 部分或全部接口无权访问（403）`
+                      : `${title} — 数据加载失败`
+                  }
+                  message={sectionErrors.map((e) => `${e.label}: ${e.message}`).join('；')}
+                  onRetry={() => void fetchMaturityScoped()}
+                />
+              );
+            })}
+
+            {maturityLoading &&
+            !maturityLoadedOnce &&
+            operationWindows.length === 0 &&
+            techDebtItems.length === 0 &&
+            continuityPlans.length === 0 &&
+            allEndpointErrors.length === 0 ? (
+              <LoadingState compact label="正在加载运营窗口、SLO 快照、技术债与连续性预案…" />
+            ) : (
+              !allMaturityForbidden && (
+                <MaturityContinuityTab
                 windows={operationWindows}
                 snapshots={sloSnapshots}
                 retrospectives={retrospectives}
@@ -1101,10 +1283,11 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
                   )
                 }
               />
-            )
-          )}
-        </>
-      )}
+              )
+            )}
+          </>
+        );
+      })()}
 
       {/* ==================================================================== */}
       {/* Sub-tab 3: Business & Revenue                                        */}

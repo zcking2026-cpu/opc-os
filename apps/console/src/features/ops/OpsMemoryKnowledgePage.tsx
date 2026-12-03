@@ -72,7 +72,7 @@ function formatApiErrorNotice(label: string, err: unknown): InlineErrorNotice {
 
 export function OpsMemoryKnowledgePage() {
   const { token, authStatus, sessionGen, handleUnauthorized } = useAuth();
-  const { guardState, guardStale, refreshCore } = useWorkspaceData();
+  const { guardState, guardStale, markGuardStale } = useWorkspaceData();
   const { opsRefreshSeq } = useOpsRefresh();
 
   const [orgTree, setOrgTree] = useState<OrgTreeSnapshotDto | null>(null);
@@ -255,7 +255,7 @@ export function OpsMemoryKnowledgePage() {
           return false;
         }
         if (isConflictOrStoppedError(err)) {
-          void refreshCore();
+          markGuardStale();
           void loadCategoryData();
         }
         setActionError(formatApiErrorNotice(actionLabel, err));
@@ -266,7 +266,7 @@ export function OpsMemoryKnowledgePage() {
         }
       }
     },
-    [guardState, handleUnauthorized, loadCategoryData, mutationsBlocked, refreshCore],
+    [guardState, handleUnauthorized, loadCategoryData, markGuardStale, mutationsBlocked],
   );
 
   const handleRunHybridRag = useCallback(

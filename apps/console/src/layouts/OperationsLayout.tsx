@@ -198,6 +198,11 @@ function isConflictOrStoppedError(err: unknown): boolean {
   );
 }
 
+interface CapturedRearmEpochs {
+  readonly stopEpoch: number;
+  readonly recoveryEpoch: number;
+}
+
 function formatKillSwitchError(err: unknown): { readonly title: string; readonly message: string } {
   if (err instanceof OpcApiError) {
     if (err.status === 409 || err.code === 'CONFLICT_CAS') {
@@ -238,6 +243,7 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
     lastRefreshedAt,
     refreshing,
     refreshCore,
+    markGuardStale,
     applyGuardUpdate,
   } = useWorkspaceData();
   const { route, navigate } = useRouter();
@@ -248,6 +254,7 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
 
   // Stop & Rearm modal state
   const [controlModal, setControlModal] = useState<'stop' | 'rearm' | null>(null);
+  const [capturedRearmEpochs, setCapturedRearmEpochs] = useState<CapturedRearmEpochs | null>(null);
   const [stopReason, setStopReason] = useState<string>(
     'Emergency stop initiated via Founder Console v1.3',
   );
@@ -258,6 +265,11 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
     readonly title: string;
     readonly message: string;
   } | null>(null);
+  const [guardBannerNotice, setGuardBannerNotice] = useState<{
+    readonly tone: 'warning' | 'danger';
+    readonly title: string;
+    readonly message: string;
+  } | null>(null);
 
   const sessionGenRef = useRef<number>(sessionGen);
   sessionGenRef.current = sessionGen;
@@ -265,11 +277,39 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
   // Reset modal state on session change / logout
   useEffect(() => {
     setControlModal(null);
+    setCapturedRearmEpochs(null);
     setGuardModalError(null);
+    setGuardBannerNotice(null);
     setGuardActionBusy(false);
     setRearmApprovalRef('');
     setRearmInventoryRef('');
   }, [sessionGen]);
+
+  // Invalidate open Rearm confirmation immediately if live guard state or epochs change
+  useEffect(() => {
+    if (controlModal !== 'rearm') {
+      return;
+    }
+    if (
+      guardState !== 'stopped' ||
+      capturedRearmEpochs === null ||
+      stopEpoch === null ||
+      recoveryEpoch === null ||
+      stopEpoch !== capturedRearmEpochs.stopEpoch ||
+      recoveryEpoch !== capturedRearmEpochs.recoveryEpoch
+    ) {
+      setControlModal(null);
+      setCapturedRearmEpochs(null);
+      setRearmApprovalRef('');
+      setRearmInventoryRef('');
+      setGuardModalError(null);
+      setGuardBannerNotice({
+        tone: 'warning',
+        title: 'REARM INVALIDATED',
+        message: '公司安全纪元已变更（或已恢复运行），原恢复确认已失效，请重新核对后再次打开恢复确认。',
+      });
+    }
+  }, [controlModal, guardState, stopEpoch, recoveryEpoch, capturedRearmEpochs]);
 
   const triggerOpsRefresh = useCallback(() => {
     setOpsRefreshSeq((prev) => prev + 1);
@@ -307,11 +347,36 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
 
   const openStopModal = () => {
     setGuardModalError(null);
+    setGuardBannerNotice(null);
     setControlModal('stop');
   };
 
-  const openRearmModal = () => {
+  const closeRearmModal = () => {
+    setControlModal(null);
+    setCapturedRearmEpochs(null);
+    setRearmApprovalRef('');
+    setRearmInventoryRef('');
     setGuardModalError(null);
+  };
+
+  const openRearmModal = () => {
+    if (
+      guardState !== 'stopped' ||
+      guardStale ||
+      stopEpoch === null ||
+      recoveryEpoch === null
+    ) {
+      setGuardBannerNotice({
+        tone: 'warning',
+        title: 'GUARD NOT READY',
+        message:
+          'Company must be STOPPED with fresh stopEpoch and recoveryEpoch before opening Rearm confirmation.',
+      });
+      return;
+    }
+    setCapturedRearmEpochs({ stopEpoch, recoveryEpoch });
+    setGuardModalError(null);
+    setGuardBannerNotice(null);
     setControlModal('rearm');
   };
 
@@ -337,24 +402,23 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
     }
 
     const reqGen = sessionGenRef.current;
-    const prevStopEpoch = stopEpoch ?? overview?.guard.stopEpoch ?? 0;
-    const prevRecoveryEpoch = recoveryEpoch ?? overview?.guard.recoveryEpoch ?? 0;
 
     setGuardActionBusy(true);
     setGuardModalError(null);
 
     try {
-      await stopCompanyApi(token, trimmedReason);
+      const res = await stopCompanyApi(token, trimmedReason);
       if (sessionGenRef.current !== reqGen) {
         return;
       }
-      applyGuardUpdate({
-        stopped: true,
-        stopEpoch: prevStopEpoch + 1,
-        recoveryEpoch: prevRecoveryEpoch,
-      });
       setControlModal(null);
       setGuardModalError(null);
+      setGuardBannerNotice(null);
+      applyGuardUpdate({
+        stopped: res.stopped,
+        stopEpoch: res.stopEpoch,
+        recoveryEpoch: res.recoveryEpoch,
+      });
       void refreshCore();
       triggerOpsRefresh();
     } catch (err: unknown) {
@@ -366,7 +430,16 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
         return;
       }
       if (isConflictOrStoppedError(err)) {
-        void refreshCore();
+        markGuardStale();
+        setControlModal(null);
+        setGuardModalError(null);
+        const formatted = formatKillSwitchError(err);
+        setGuardBannerNotice({
+          tone: 'warning',
+          title: formatted.title,
+          message: formatted.message,
+        });
+        return;
       }
       setGuardModalError(formatKillSwitchError(err));
     } finally {
@@ -378,7 +451,23 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
 
   const handleRearmConfirm = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (guardState !== 'stopped' || !epochsLoaded || guardStale) {
+    if (
+      capturedRearmEpochs === null ||
+      guardState !== 'stopped' ||
+      stopEpoch === null ||
+      recoveryEpoch === null ||
+      stopEpoch !== capturedRearmEpochs.stopEpoch ||
+      recoveryEpoch !== capturedRearmEpochs.recoveryEpoch
+    ) {
+      closeRearmModal();
+      setGuardBannerNotice({
+        tone: 'warning',
+        title: 'REARM INVALIDATED',
+        message: '公司安全纪元已变更（或已恢复运行），原恢复确认已失效，请重新核对后再次打开恢复确认。',
+      });
+      return;
+    }
+    if (guardStale) {
       setGuardModalError({
         title: 'Guard Epochs Not Ready',
         message:
@@ -399,30 +488,28 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
     }
 
     const reqGen = sessionGenRef.current;
-    const expectedStopEpoch = stopEpoch;
-    const expectedRecoveryEpoch = recoveryEpoch;
+    const expectedStopEpoch = capturedRearmEpochs.stopEpoch;
+    const expectedRecoveryEpoch = capturedRearmEpochs.recoveryEpoch;
     const trimmedInventory = rearmInventoryRef.trim();
 
     setGuardActionBusy(true);
     setGuardModalError(null);
 
     try {
-      await rearmCompanyApi(token, expectedStopEpoch, trimmedApproval, {
+      const res = await rearmCompanyApi(token, expectedStopEpoch, trimmedApproval, {
         expectedRecoveryEpoch,
         ...(trimmedInventory.length > 0 ? { reconciliationInventoryRef: trimmedInventory } : {}),
       });
       if (sessionGenRef.current !== reqGen) {
         return;
       }
+      closeRearmModal();
+      setGuardBannerNotice(null);
       applyGuardUpdate({
-        stopped: false,
-        stopEpoch: expectedStopEpoch,
-        recoveryEpoch: expectedRecoveryEpoch + 1,
+        stopped: res.stopped,
+        stopEpoch: res.stopEpoch,
+        recoveryEpoch: res.recoveryEpoch,
       });
-      setControlModal(null);
-      setRearmApprovalRef('');
-      setRearmInventoryRef('');
-      setGuardModalError(null);
       void refreshCore();
       triggerOpsRefresh();
     } catch (err: unknown) {
@@ -434,7 +521,15 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
         return;
       }
       if (isConflictOrStoppedError(err)) {
-        void refreshCore();
+        markGuardStale();
+        closeRearmModal();
+        const codeTag = err instanceof OpcApiError ? `${err.code} / HTTP ${err.status}` : '409';
+        setGuardBannerNotice({
+          tone: 'warning',
+          title: 'REARM CONFIRMATION EXPIRED',
+          message: `恢复确认已失效（${codeTag}）：公司安全纪元已变更或状态冲突，正在重新同步最新纪元，请重新核对后再次打开恢复确认。`,
+        });
+        return;
       }
       setGuardModalError(formatKillSwitchError(err));
     } finally {
@@ -803,6 +898,29 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
                 ) : null}
               </div>
             ) : null}
+
+            {guardBannerNotice !== null ? (
+              <div
+                className={`ops-banner ${
+                  guardBannerNotice.tone === 'danger' ? 'ops-banner--stopped' : 'ops-banner--error'
+                }`}
+                role="alert"
+              >
+                <div className="ops-banner-content">
+                  <span className="ops-banner-title">{guardBannerNotice.title}</span>
+                  <span>{guardBannerNotice.message}</span>
+                </div>
+                <div className="ops-banner-actions">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setGuardBannerNotice(null)}
+                  >
+                    Dismiss
+                  </Button>
+                </div>
+              </div>
+            ) : null}
           </div>
 
           <main className="ops-content">{children}</main>
@@ -883,8 +1001,7 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
           open={controlModal === 'rearm'}
           onClose={() => {
             if (!guardActionBusy) {
-              setControlModal(null);
-              setGuardModalError(null);
+              closeRearmModal();
             }
           }}
           title="Rearm Stopped Company"
@@ -896,10 +1013,7 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
                 variant="secondary"
                 size="sm"
                 disabled={guardActionBusy}
-                onClick={() => {
-                  setControlModal(null);
-                  setGuardModalError(null);
-                }}
+                onClick={closeRearmModal}
               >
                 Cancel
               </Button>
@@ -912,6 +1026,9 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
                 disabled={
                   guardState !== 'stopped' ||
                   !epochsLoaded ||
+                  capturedRearmEpochs === null ||
+                  stopEpoch !== capturedRearmEpochs.stopEpoch ||
+                  recoveryEpoch !== capturedRearmEpochs.recoveryEpoch ||
                   guardStale ||
                   rearmApprovalRef.trim().length === 0
                 }
@@ -927,9 +1044,10 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
             onSubmit={(event) => void handleRearmConfirm(event)}
           >
             <p className="ops-modal-notice ops-modal-notice--success">
-              CAS check against <code>expectedStopEpoch = {stopEpoch ?? '—'}</code> and{' '}
-              <code>expectedRecoveryEpoch = {recoveryEpoch ?? '—'}</code>. Old fenced leases are
-              never revived.
+              CAS check against captured{' '}
+              <code>expectedStopEpoch = {capturedRearmEpochs?.stopEpoch ?? '—'}</code> and{' '}
+              <code>expectedRecoveryEpoch = {capturedRearmEpochs?.recoveryEpoch ?? '—'}</code>. Old
+              fenced leases are never revived.
             </p>
 
             {guardModalError !== null ? (

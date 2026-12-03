@@ -11,6 +11,9 @@ import {
   ManagedMcpGateway,
   MockMcpServer,
   MockModelProvider,
+  type McpToolCallRequest,
+  type McpToolCallResult,
+  type McpToolDescriptor,
   type ModelCapabilities,
   type ModelGatewayPort,
 } from '@opc/gateway';
@@ -43,6 +46,7 @@ import {
   LoopDetector,
   type ExecutionProfileCandidate,
   type ExternalActionAdapterPort,
+  type HarnessMcpGatewayPort,
   type KernelActionIntentView,
   type KernelClaimStepInput,
   type KernelClaimStepResult,
@@ -2992,5 +2996,329 @@ describe('AgentHarness', () => {
     const heartbeatsAfterFinish = state.heartbeats.length;
     await new Promise((resolve) => setTimeout(resolve, 1_200));
     expect(state.heartbeats.length).toBe(heartbeatsAfterFinish);
+  }, 15_000);
+
+  it('drains in-flight lease keepalive heartbeat before issuing the next fenced kernel mutation (submitStepResult)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'opc-runtime-keepalive-drain-'));
+    tempDirs.push(dir);
+
+    const { kernel: baseKernel, state } = createInMemoryKernel({ executionTier: 'T2' });
+    const timeline: string[] = [];
+
+    let resolveHeartbeatStarted!: () => void;
+    const heartbeatStarted = new Promise<void>((resolve) => {
+      resolveHeartbeatStarted = resolve;
+    });
+    let resolveDeferredHeartbeat!: () => void;
+    const deferredHeartbeat = new Promise<void>((resolve) => {
+      resolveDeferredHeartbeat = resolve;
+    });
+    let resolveStreamCompleted!: () => void;
+    const streamCompleted = new Promise<void>((resolve) => {
+      resolveStreamCompleted = resolve;
+    });
+
+    const deferredKernel: RuntimeKernelPort = {
+      ...baseKernel,
+      async heartbeat(input: KernelHeartbeatInput): Promise<KernelHeartbeatResult> {
+        timeline.push('heartbeat:start');
+        resolveHeartbeatStarted();
+        await deferredHeartbeat;
+        timeline.push('heartbeat:resolved');
+        return await baseKernel.heartbeat(input);
+      },
+      async releaseOrObserveTicket(input) {
+        timeline.push('releaseOrObserveTicket:start');
+        return await baseKernel.releaseOrObserveTicket(input);
+      },
+      async registerArtifact(input) {
+        timeline.push('registerArtifact:start');
+        return await baseKernel.registerArtifact(input);
+      },
+      async saveCheckpoint(input) {
+        timeline.push('saveCheckpoint:start');
+        return await baseKernel.saveCheckpoint(input);
+      },
+      async submitStepResult(
+        input: KernelSubmitStepResultInput,
+      ): Promise<KernelSubmitStepResultOutput> {
+        timeline.push('submitStepResult:start');
+        return await baseKernel.submitStepResult(input);
+      },
+    };
+
+    const gateway: ModelGatewayPort = {
+      describe: () => ({
+        providerId: 'mock-provider',
+        modelId: 'mock-model-v1',
+        supportsStreaming: true,
+        supportsToolCalls: true,
+        supportsJsonMode: true,
+        maxContextTokens: 8_192,
+        maxOutputTokens: 1_024,
+      }),
+      async *invokeStream() {
+        await heartbeatStarted;
+        const payload = JSON.stringify({
+          type: 'complete',
+          outputText: 'Stream finished while keepalive heartbeat was still pending.',
+          summary: 'Deferred heartbeat drain test.',
+        });
+        yield { type: 'chunk', delta: payload, index: 0 };
+        yield {
+          type: 'done',
+          finishReason: 'stop',
+          fullText: payload,
+          usage: {
+            inputTokens: 200,
+            outputTokens: 100,
+            costMicroUsd: nonNegativeMicroUsd(80n),
+          },
+        };
+        timeline.push('stream:end');
+        resolveStreamCompleted();
+      },
+    };
+
+    const executePromise = new AgentHarness({
+      kernel: deferredKernel,
+      modelGateway: gateway,
+      mcpGateway: new MockMcpServer(),
+      artifactStore: new LocalArtifactStore(dir),
+    }).executeStep({
+      companyId: state.companyId,
+      actorPrincipalId: principalId(randomUUID()),
+      stepId: state.stepId,
+      leaseTtlMs: 3_000,
+      constitutionPolicy: 'Follow policy.',
+      goalAcceptance: 'Drain in-flight heartbeat before fenced kernel mutation.',
+      taskContract: 'Deferred heartbeat drain contract.',
+      profileCandidates: DEFAULT_PROFILES,
+      allowedDataRegions: ['us-east-1'],
+      dataSensitivity: 'internal',
+      minQualityScore: 80,
+      remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+    });
+
+    await heartbeatStarted;
+    await streamCompleted;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    // While the in-flight heartbeat is still pending, no subsequent fenced kernel mutation may start.
+    expect(state.submittedResults.length).toBe(0);
+    expect(state.checkpoints.length).toBe(0);
+    expect(state.registeredArtifacts.length).toBe(0);
+    expect(state.ticketReleases.length).toBe(0);
+    expect(timeline).toEqual(['heartbeat:start', 'stream:end']);
+
+    resolveDeferredHeartbeat();
+    const result = await executePromise;
+
+    expect(result.status).toBe('SUBMITTED_FOR_VERIFICATION');
+    expect(state.submittedResults.length).toBe(1);
+    expect(state.heartbeats.length).toBe(1);
+    const hbResolvedIdx = timeline.indexOf('heartbeat:resolved');
+    const submitIdx = timeline.indexOf('submitStepResult:start');
+    expect(hbResolvedIdx).toBeGreaterThan(-1);
+    expect(submitIdx).toBeGreaterThan(hbResolvedIdx);
+  }, 15_000);
+
+  it('skips duplicate #withLeaseKeepalive heartbeats when mcpGateway.managesOwnLeaseKeepalive returns true, while keeping heartbeats active for false or undefined', async () => {
+    const runModelToolCase = async (
+      mode: 'true' | 'false' | 'undefined',
+    ): Promise<number> => {
+      const dir = await mkdtemp(join(tmpdir(), `opc-runtime-self-hb-${mode}-`));
+      tempDirs.push(dir);
+      const { kernel, state } = createInMemoryKernel({ executionTier: 'T2' });
+
+      let modelTurn = 0;
+      const modelGateway: ModelGatewayPort = {
+        describe: () => ({
+          providerId: 'mock-provider',
+          modelId: 'mock-model-v1',
+          supportsStreaming: true,
+          supportsToolCalls: true,
+          supportsJsonMode: true,
+          maxContextTokens: 8_192,
+          maxOutputTokens: 1_024,
+        }),
+        async *invokeStream() {
+          modelTurn += 1;
+          const payload =
+            modelTurn === 1
+              ? JSON.stringify({
+                  type: 'call_tool',
+                  toolName: 'slow.mcp.tool',
+                  args: { input: 'hello' },
+                })
+              : JSON.stringify({
+                  type: 'complete',
+                  outputText: 'Completed after slow tool call.',
+                  summary: 'Slow tool test done.',
+                });
+          yield { type: 'chunk', delta: payload, index: 0 };
+          yield {
+            type: 'done',
+            finishReason: 'stop',
+            fullText: payload,
+            usage: {
+              inputTokens: 100,
+              outputTokens: 50,
+              costMicroUsd: nonNegativeMicroUsd(40n),
+            },
+          };
+        },
+      };
+
+      let heartbeatsBeforeTool = 0;
+      let heartbeatsAtToolEnd = 0;
+      const toolDescriptor: McpToolDescriptor = {
+        name: 'slow.mcp.tool',
+        description: 'Slow MCP test tool',
+        riskTier: 'T0',
+        idempotent: true,
+        inputSchema: { type: 'object' },
+      };
+
+      const baseGateway: HarnessMcpGatewayPort = {
+        listTools: async () => [toolDescriptor],
+        callTool: async (req: McpToolCallRequest): Promise<McpToolCallResult> => {
+          heartbeatsBeforeTool = state.heartbeats.length;
+          await new Promise((resolve) => setTimeout(resolve, 1_300));
+          heartbeatsAtToolEnd = state.heartbeats.length;
+          return {
+            callId: req.callId,
+            toolName: req.toolName,
+            isError: false,
+            output: { ok: true },
+            durationMs: 1_300,
+            costMicroUsd: nonNegativeMicroUsd(0n),
+          };
+        },
+      };
+
+      const mcpGateway: HarnessMcpGatewayPort =
+        mode === 'undefined'
+          ? baseGateway
+          : {
+              ...baseGateway,
+              managesOwnLeaseKeepalive: (toolName: string) =>
+                mode === 'true' && toolName === 'slow.mcp.tool',
+            };
+
+      const res = await new AgentHarness({
+        kernel,
+        modelGateway,
+        mcpGateway,
+        artifactStore: new LocalArtifactStore(dir),
+      }).executeStep({
+        companyId: state.companyId,
+        actorPrincipalId: principalId(randomUUID()),
+        stepId: state.stepId,
+        leaseTtlMs: 3_000,
+        constitutionPolicy: 'Follow policy.',
+        goalAcceptance: 'Complete step cleanly.',
+        taskContract: 'Keepalive deduplication test.',
+        profileCandidates: DEFAULT_PROFILES,
+        allowedDataRegions: ['us-east-1'],
+        dataSensitivity: 'internal',
+        minQualityScore: 80,
+        remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+      });
+
+      expect(res.status).toBe('SUBMITTED_FOR_VERIFICATION');
+      return heartbeatsAtToolEnd - heartbeatsBeforeTool;
+    };
+
+    const runT0ToolCase = async (selfManaged: boolean): Promise<number> => {
+      const dir = await mkdtemp(join(tmpdir(), `opc-runtime-t0-hb-${String(selfManaged)}-`));
+      tempDirs.push(dir);
+      const { kernel, state } = createInMemoryKernel({
+        executionTier: 'T0',
+        capabilityRef: 'slow.t0.tool',
+        stepInput: { value: 1 },
+      });
+
+      let heartbeatsBeforeTool = 0;
+      let heartbeatsAtToolEnd = 0;
+      const mcpGateway: HarnessMcpGatewayPort = {
+        listTools: async () => [
+          {
+            name: 'slow.t0.tool',
+            description: 'Slow T0 test tool',
+            riskTier: 'T0',
+            idempotent: true,
+            inputSchema: { type: 'object' },
+          },
+        ],
+        isDeterministicReadOnlyTool: (name: string) => name === 'slow.t0.tool',
+        managesOwnLeaseKeepalive: (name: string) => selfManaged && name === 'slow.t0.tool',
+        callTool: async (req: McpToolCallRequest): Promise<McpToolCallResult> => {
+          heartbeatsBeforeTool = state.heartbeats.length;
+          await new Promise((resolve) => setTimeout(resolve, 1_300));
+          heartbeatsAtToolEnd = state.heartbeats.length;
+          return {
+            callId: req.callId,
+            toolName: req.toolName,
+            isError: false,
+            output: { ok: true },
+            durationMs: 1_300,
+            costMicroUsd: nonNegativeMicroUsd(0n),
+          };
+        },
+      };
+
+      const t0Profiles: ExecutionProfileCandidate[] = [
+        {
+          profileId: 't0-local',
+          supportedTiers: ['T0'],
+          modelId: null,
+          providerId: null,
+          dataRegions: ['us-east-1'],
+          capabilities: ['slow.t0.tool'],
+          maxSensitivity: 'restricted',
+          qualityScore: 100,
+          expectedLatencyMs: 10,
+          expectedModelCostMicroUsd: microUsd(0n),
+        },
+      ];
+
+      const res = await new AgentHarness({
+        kernel,
+        modelGateway: new MockModelProvider(),
+        mcpGateway,
+        artifactStore: new LocalArtifactStore(dir),
+      }).executeStep({
+        companyId: state.companyId,
+        actorPrincipalId: principalId(randomUUID()),
+        stepId: state.stepId,
+        leaseTtlMs: 3_000,
+        constitutionPolicy: 'Follow policy.',
+        goalAcceptance: 'Complete T0 step cleanly.',
+        taskContract: 'T0 keepalive deduplication test.',
+        profileCandidates: t0Profiles,
+        allowedDataRegions: ['us-east-1'],
+        dataSensitivity: 'internal',
+        minQualityScore: 80,
+        remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+      });
+
+      expect(res.status).toBe('SUBMITTED_FOR_VERIFICATION');
+      return heartbeatsAtToolEnd - heartbeatsBeforeTool;
+    };
+
+    const [trueCount, falseCount, undefinedCount, t0TrueCount, t0FalseCount] = await Promise.all([
+      runModelToolCase('true'),
+      runModelToolCase('false'),
+      runModelToolCase('undefined'),
+      runT0ToolCase(true),
+      runT0ToolCase(false),
+    ]);
+
+    expect(trueCount).toBe(0);
+    expect(falseCount).toBeGreaterThanOrEqual(1);
+    expect(undefinedCount).toBeGreaterThanOrEqual(1);
+    expect(t0TrueCount).toBe(0);
+    expect(t0FalseCount).toBeGreaterThanOrEqual(1);
   }, 15_000);
 });

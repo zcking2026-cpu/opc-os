@@ -134,7 +134,16 @@ export function ApprovalCard({
   // Composite key binds expanded & confirm states strictly to reviewKey, state, paramsHash, reviewRef, and expiresAt.
   // Any refresh mutation or expiry invalidates prior expansion automatically.
   const effectiveReviewKey = `${evaluation.reviewKey}|${evaluation.state}|${approval.paramsHash}|${reviewRef ?? ''}|${approval.expiresAt}`;
-  const isExpanded = !isExpired && expandedReviewKey === effectiveReviewKey;
+  const hasPreviewDetails = preview !== null;
+
+  // Reset expansion and confirmation whenever the binding key changes or review eligibility flips,
+  // so losing and regaining eligibility for the same approval always requires fresh expansion and confirmation.
+  useEffect(() => {
+    setExpandedReviewKey(null);
+    setConfirmOpenKey(null);
+  }, [effectiveReviewKey, canReviewAndApprove]);
+
+  const isExpanded = hasPreviewDetails && !isExpired && expandedReviewKey === effectiveReviewKey;
   const isConfirmOpen = canReviewAndApprove && isExpanded && confirmOpenKey === effectiveReviewKey;
 
   const title =
@@ -155,7 +164,6 @@ export function ApprovalCard({
       ? taskTitle.trim()
       : approval.taskId;
   const missingTerms = preview?.missingTerms ?? [];
-  const hasPreviewDetails = preview !== null;
 
   let blockBannerText: string | null = null;
   let blockBannerTone: 'danger' | 'warning' = 'warning';
@@ -198,7 +206,7 @@ export function ApprovalCard({
     .join(' ');
 
   const handleToggleDetails = (): void => {
-    if (isExpired) {
+    if (!hasPreviewDetails || isExpired) {
       return;
     }
     setExpandedReviewKey((prev) => (prev === effectiveReviewKey ? null : effectiveReviewKey));

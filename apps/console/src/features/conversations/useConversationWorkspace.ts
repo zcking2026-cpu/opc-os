@@ -82,6 +82,150 @@ import {
 } from './conversation-types';
 
 const RESOURCE_BUSY_MESSAGE = '原请求仍在服务端处理中，请稍候刷新或重试';
+const SWITCH_THREAD_ABORT_MESSAGE =
+  '切换会话时消息仍在发送，请点击「检查并重试」先核对服务端是否已落库，再决定是否重放原请求。';
+
+export interface PreservedHomeHandoffAttachment {
+  readonly attachmentId: string;
+  readonly filename: string;
+  readonly mediaKind: MediaAttachmentPublicDto['mediaKind'] | null;
+  readonly byteLength: number | null;
+}
+
+interface PreservedHomeHandoff {
+  readonly storageKey: string;
+  readonly handoffId: string | null;
+  readonly companyId: string;
+  readonly principalId: string;
+  readonly threadId: string | null;
+  readonly draftGoal: string;
+  readonly intensity: ProposalIntensity | null;
+  readonly attachmentIds: readonly string[];
+}
+
+interface TrackedPendingChatSend extends PendingChatSend {
+  readonly companyId: string;
+  readonly principalId: string;
+  readonly status: 'in_flight' | 'unresolved';
+  readonly message: string;
+  readonly focusTaskId?: string;
+  readonly clarificationId?: string;
+  readonly intensity: ProposalIntensity;
+}
+
+function buildHomeDraftStorageKey(session: SessionIdentityDto): string {
+  return `${ACTIVE_THREAD_STORAGE_PREFIX}home_draft::${session.companyId}::${session.principalId}`;
+}
+
+function readHomeDraftPayload(session: SessionIdentityDto): PreservedHomeHandoff | null {
+  if (typeof window === 'undefined') {
+    return null;
+  }
+  const storageKey = buildHomeDraftStorageKey(session);
+  try {
+    const raw = window.sessionStorage.getItem(storageKey);
+    if (raw === null) {
+      return null;
+    }
+    const parsed = JSON.parse(raw) as {
+      readonly handoffId?: unknown;
+      readonly companyId?: unknown;
+      readonly principalId?: unknown;
+      readonly threadId?: unknown;
+      readonly draftGoal?: unknown;
+      readonly intensity?: unknown;
+      readonly attachmentIds?: unknown;
+    };
+    if (
+      typeof parsed !== 'object' ||
+      parsed === null ||
+      parsed.companyId !== session.companyId ||
+      parsed.principalId !== session.principalId ||
+      typeof parsed.draftGoal !== 'string'
+    ) {
+      return null;
+    }
+    const attachmentIds: string[] = [];
+    const seen = new Set<string>();
+    if (Array.isArray(parsed.attachmentIds)) {
+      for (const rawId of parsed.attachmentIds) {
+        if (typeof rawId === 'string') {
+          const trimmedId = rawId.trim();
+          if (trimmedId.length > 0 && !seen.has(trimmedId)) {
+            seen.add(trimmedId);
+            attachmentIds.push(trimmedId);
+          }
+        }
+      }
+    }
+    const trimmedDraftGoal = parsed.draftGoal.trim();
+    if (trimmedDraftGoal.length === 0 && attachmentIds.length === 0) {
+      return null;
+    }
+    const intensity: ProposalIntensity | null =
+      parsed.intensity === 'light' ||
+      parsed.intensity === 'standard' ||
+      parsed.intensity === 'deep'
+        ? parsed.intensity
+        : null;
+    const threadId =
+      typeof parsed.threadId === 'string' && parsed.threadId.trim().length > 0
+        ? parsed.threadId.trim()
+        : null;
+    const handoffId =
+      typeof parsed.handoffId === 'string' && parsed.handoffId.trim().length > 0
+        ? parsed.handoffId.trim()
+        : null;
+    return {
+      storageKey,
+      handoffId,
+      companyId: session.companyId,
+      principalId: session.principalId,
+      threadId,
+      draftGoal: trimmedDraftGoal,
+      intensity,
+      attachmentIds,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function removeHomeDraftStorageKey(storageKey: string): void {
+  if (typeof window === 'undefined') {
+    return;
+  }
+  try {
+    window.sessionStorage.removeItem(storageKey);
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+function persistUpdatedHomeDraftAttachments(
+  handoff: PreservedHomeHandoff,
+  nextAttachmentIds: readonly string[],
+): void {
+  if (typeof window === 'undefined') {
+    return;
+  }
+  try {
+    const raw = window.sessionStorage.getItem(handoff.storageKey);
+    if (raw === null) {
+      return;
+    }
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    window.sessionStorage.setItem(
+      handoff.storageKey,
+      JSON.stringify({
+        ...parsed,
+        attachmentIds: [...nextAttachmentIds],
+      }),
+    );
+  } catch {
+    // Ignore storage quota/access errors
+  }
+}
 
 function isResourceBusyError(err: unknown): boolean {
   return err instanceof OpcApiError && (err.status === 429 || err.code === 'RESOURCE_BUSY');
@@ -202,6 +346,7 @@ export interface SendChatOptions {
   readonly targetThreadOverride?: FounderThreadSummaryDto;
   readonly attachmentIdsOverride?: readonly string[];
   readonly intensityOverride?: 'light' | 'standard' | 'deep';
+  readonly homeDraftStorageKeyToConsume?: string;
 }
 
 export interface ConversationWorkspaceController {
@@ -237,6 +382,8 @@ export interface ConversationWorkspaceController {
   readonly retryingPendingId: string | null;
   readonly chatError: string | null;
   readonly activePendingSends: readonly PendingChatSend[];
+  readonly activePendingChatSend: PendingChatSend | null;
+  readonly pendingSendsByThread: Readonly<Record<string, readonly PendingChatSend[]>>;
   readonly lastAssistantTurnId: string | null;
   readonly isCompletedTaskThread: boolean;
 
@@ -246,6 +393,8 @@ export interface ConversationWorkspaceController {
   readonly preferredIntensity: ProposalIntensity;
   readonly setPreferredIntensity: (next: ProposalIntensity) => void;
   readonly pendingUploads: readonly PendingUploadItem[];
+  readonly hasPreservedHomeHandoff: boolean;
+  readonly preservedHandoffAttachments: readonly PreservedHomeHandoffAttachment[];
   readonly isDragOver: boolean;
   readonly focusedReview: FocusedReviewTarget | null;
   readonly setFocusedReview: (next: FocusedReviewTarget | null) => void;
@@ -297,8 +446,12 @@ export interface ConversationWorkspaceController {
 
   readonly sendChat: (rawText: string, options?: SendChatOptions) => Promise<void>;
   readonly retryPendingChatSend: (pending: PendingChatSend) => Promise<void>;
+  readonly reconcileAndRetryPendingSend: (pending: PendingChatSend) => Promise<void>;
   readonly discardPendingChatSend: (threadId: string, requestId: string) => void;
   readonly dismissChatError: () => void;
+  readonly removePreservedHandoffAttachment: (attachmentId: string) => void;
+  readonly discardPreservedHomeHandoff: () => void;
+  readonly retryPreservedHomeHandoff: () => void;
 
   readonly enqueueFilesForUpload: (files: readonly File[]) => void;
   readonly handleFileInputChange: (e: ChangeEvent<HTMLInputElement>) => void;
@@ -371,6 +524,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     guardState,
     guardStale,
     refreshCore,
+    markGuardStale,
     userDeliverablesByTask,
     taskDetailsByTask,
     taskErrorsByTask,
@@ -439,12 +593,15 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
   const [preferredIntensity, setPreferredIntensity] = useState<ProposalIntensity>(defaultIntensity);
   const intensityTouchedRef = useRef<boolean>(false);
   const [pendingUploads, setPendingUploads] = useState<readonly PendingUploadItem[]>([]);
+  const [preservedHomeHandoff, setPreservedHomeHandoff] = useState<PreservedHomeHandoff | null>(
+    null,
+  );
   const [isDragOver, setIsDragOver] = useState<boolean>(false);
   const [sendingChat, setSendingChat] = useState<boolean>(false);
   const [retryingPendingId, setRetryingPendingId] = useState<string | null>(null);
   const [chatError, setChatError] = useState<string | null>(null);
-  const [pendingChatSendsByThread, setPendingChatSendsByThread] = useState<
-    Readonly<Record<string, readonly PendingChatSend[]>>
+  const [pendingSendsByThread, setPendingSendsByThread] = useState<
+    Readonly<Record<string, readonly TrackedPendingChatSend[]>>
   >({});
 
   // Proposal, replan, review, approval, control & clarification state
@@ -505,6 +662,18 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
   // Latest-value refs for stable callbacks & race guards
   const sessionGenRef = useRef<number>(sessionGen);
   sessionGenRef.current = sessionGen;
+
+  const isGuardActiveRef = useRef<boolean>(isGuardActive);
+  isGuardActiveRef.current = isGuardActive;
+
+  const composerTextRef = useRef<string>(composerText);
+  composerTextRef.current = composerText;
+
+  const pendingSendsByThreadRef = useRef<
+    Readonly<Record<string, readonly TrackedPendingChatSend[]>>
+  >({});
+  const preservedHomeHandoffRef = useRef<PreservedHomeHandoff | null>(null);
+  preservedHomeHandoffRef.current = preservedHomeHandoff;
 
   const inboxThreadRef = useRef<FounderThreadSummaryDto | null>(inboxThread);
   inboxThreadRef.current = inboxThread;
@@ -633,38 +802,85 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     [],
   );
 
-  const upsertPendingChatSend = useCallback((entry: PendingChatSend): void => {
-    setPendingChatSendsByThread((prev) => {
-      const existingList = prev[entry.threadId] ?? [];
-      const exists = existingList.some((item) => item.requestId === entry.requestId);
-      const nextList = exists
-        ? existingList.map((item) => (item.requestId === entry.requestId ? entry : item))
-        : [...existingList, entry];
-      return {
-        ...prev,
-        [entry.threadId]: nextList,
-      };
-    });
-  }, []);
+  const commitPendingSendsByThread = useCallback(
+    (
+      updater: (
+        prev: Readonly<Record<string, readonly TrackedPendingChatSend[]>>,
+      ) => Readonly<Record<string, readonly TrackedPendingChatSend[]>>,
+    ): void => {
+      const next = updater(pendingSendsByThreadRef.current);
+      pendingSendsByThreadRef.current = next;
+      setPendingSendsByThread(next);
+    },
+    [],
+  );
 
-  const removePendingChatSend = useCallback((threadId: string, requestId: string): void => {
-    setPendingChatSendsByThread((prev) => {
-      const existingList = prev[threadId];
-      if (existingList === undefined) {
-        return prev;
-      }
-      const nextList = existingList.filter((item) => item.requestId !== requestId);
-      if (nextList.length === 0) {
-        const next = { ...prev };
-        delete next[threadId];
-        return next;
-      }
-      return {
-        ...prev,
-        [threadId]: nextList,
-      };
-    });
-  }, []);
+  const upsertPendingChatSend = useCallback(
+    (entry: TrackedPendingChatSend): void => {
+      commitPendingSendsByThread((prev) => {
+        const existingList = prev[entry.threadId] ?? [];
+        const exists = existingList.some((item) => item.requestId === entry.requestId);
+        const nextList = exists
+          ? existingList.map((item) => (item.requestId === entry.requestId ? entry : item))
+          : [...existingList, entry];
+        return {
+          ...prev,
+          [entry.threadId]: nextList,
+        };
+      });
+    },
+    [commitPendingSendsByThread],
+  );
+
+  const removePendingChatSend = useCallback(
+    (threadId: string, requestId: string): void => {
+      commitPendingSendsByThread((prev) => {
+        const existingList = prev[threadId];
+        if (existingList === undefined) {
+          return prev;
+        }
+        const nextList = existingList.filter((item) => item.requestId !== requestId);
+        if (nextList.length === 0) {
+          const next = { ...prev };
+          delete next[threadId];
+          return next;
+        }
+        return {
+          ...prev,
+          [threadId]: nextList,
+        };
+      });
+    },
+    [commitPendingSendsByThread],
+  );
+
+  const abortActiveChatForThreadSwitch = useCallback((): void => {
+    const reqGen = sessionGenRef.current;
+    if (chatAbortRef.current !== null) {
+      commitPendingSendsByThread((prev) => {
+        let changed = false;
+        const next: Record<string, readonly TrackedPendingChatSend[]> = {};
+        for (const [tid, list] of Object.entries(prev)) {
+          const updated = list.map((item) => {
+            if (item.sessionGen === reqGen && item.status === 'in_flight') {
+              changed = true;
+              return {
+                ...item,
+                status: 'unresolved' as const,
+                errorMessage: SWITCH_THREAD_ABORT_MESSAGE,
+                serverProcessing: false,
+              };
+            }
+            return item;
+          });
+          next[tid] = updated;
+        }
+        return changed ? next : prev;
+      });
+      chatAbortRef.current.abort();
+      chatAbortRef.current = null;
+    }
+  }, [commitPendingSendsByThread]);
 
   const applySyncedThreadPayload = useCallback(
     (res: ThreadMessagesResponseDto, targetSession: SessionIdentityDto | null): void => {
@@ -706,7 +922,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       }
       if (completedAssistantRequestIds.size > 0) {
         const syncedThreadId = res.thread.threadId;
-        setPendingChatSendsByThread((prev) => {
+        commitPendingSendsByThread((prev) => {
           const existingList = prev[syncedThreadId];
           if (existingList === undefined) {
             return prev;
@@ -728,7 +944,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
 
       saveActiveThreadPointer(res.thread.threadId, targetSession);
     },
-    [saveActiveThreadPointer],
+    [commitPendingSendsByThread, saveActiveThreadPointer],
   );
 
   const loadThreadList = useCallback(
@@ -840,8 +1056,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       threadLoadAbortRef.current = controller;
 
       if (isDifferentThread) {
-        chatAbortRef.current?.abort();
-        chatAbortRef.current = null;
+        abortActiveChatForThreadSwitch();
         setSendingChat(false);
         setRetryingPendingId(null);
         setChatError(null);
@@ -909,6 +1124,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       }
     },
     [
+      abortActiveChatForThreadSwitch,
       applySyncedThreadPayload,
       canUseDesk,
       clearAllPendingUploads,
@@ -966,8 +1182,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       const controller = new AbortController();
       threadLoadAbortRef.current = controller;
 
-      chatAbortRef.current?.abort();
-      chatAbortRef.current = null;
+      abortActiveChatForThreadSwitch();
       setSendingChat(false);
       setRetryingPendingId(null);
       setChatError(null);
@@ -1028,6 +1243,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       }
     },
     [
+      abortActiveChatForThreadSwitch,
       canUseDesk,
       clearAllPendingUploads,
       handleUnauthorized,
@@ -1172,6 +1388,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     dragDepthRef.current = 0;
     hydratedSessionGenRef.current = -1;
     lastHandledRouteKeyRef.current = '';
+    consumedDraftGoalRef.current.clear();
 
     setInboxThread(null);
     inboxThreadRef.current = null;
@@ -1197,11 +1414,14 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     setLoadingMoreThreads(false);
     setThreadListError(null);
     setComposerText('');
+    setPreservedHomeHandoff(null);
+    preservedHomeHandoffRef.current = null;
     setIsDragOver(false);
     setSendingChat(false);
     setRetryingPendingId(null);
     setChatError(null);
-    setPendingChatSendsByThread({});
+    pendingSendsByThreadRef.current = {};
+    setPendingSendsByThread({});
     setConfirmingProposalId(null);
     setDraftErrorByProposal({});
     setReplanningTurnId(null);
@@ -1427,13 +1647,31 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         .map((item) => item.attachment)
         .filter((att): att is MediaAttachmentPublicDto => att !== null);
 
+      const currentHandoff = preservedHomeHandoffRef.current;
+      const preCheckHandoffApplies =
+        currentHandoff !== null &&
+        options?.attachmentIdsOverride === undefined &&
+        (options?.targetThreadOverride !== undefined
+          ? options.targetThreadOverride.kind === 'inbox' &&
+            (currentHandoff.threadId === null ||
+              currentHandoff.threadId === options.targetThreadOverride.threadId)
+          : activeThreadRef.current === null ||
+            (activeThreadRef.current.kind === 'inbox' &&
+              (currentHandoff.threadId === null ||
+                currentHandoff.threadId === activeThreadRef.current.threadId)));
+      const preCheckAttachmentCount =
+        options?.attachmentIdsOverride !== undefined
+          ? options.attachmentIdsOverride.length
+          : readyAttachments.length + (preCheckHandoffApplies ? currentHandoff.attachmentIds.length : 0);
+
       if (
         !canUseDesk ||
         !isGuardActive ||
+        session === null ||
         sendingChat ||
         retryingPendingId !== null ||
         hasUploading ||
-        (trimmed.length === 0 && readyAttachments.length === 0)
+        (trimmed.length === 0 && preCheckAttachmentCount === 0)
       ) {
         return;
       }
@@ -1449,12 +1687,19 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         try {
           targetThread = await ensureActiveThreadForAction();
         } catch (err: unknown) {
-          if (reqGen !== sessionGenRef.current || isAbortError(err)) {
+          if (reqGen !== sessionGenRef.current) {
+            return;
+          }
+          if (isAbortError(err)) {
+            setSendingChat(false);
             return;
           }
           if (isUnauthorizedApiError(err)) {
             handleUnauthorized();
             return;
+          }
+          if (isCompanyStoppedError(err) || isConflictCasError(err)) {
+            markGuardStale();
           }
           setSendingChat(false);
           setChatError(formatUserFacingError(err));
@@ -1468,6 +1713,56 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       }
 
       const targetThreadId = targetThread.threadId;
+      const handoffAppliesToTarget =
+        currentHandoff !== null &&
+        targetThread.kind === 'inbox' &&
+        (currentHandoff.threadId === null || currentHandoff.threadId === targetThreadId);
+
+      const attachmentIds: string[] = [];
+      const seenAttachmentIds = new Set<string>();
+      const pushAttachmentId = (id: string): void => {
+        const trimmedId = id.trim();
+        if (trimmedId.length > 0 && !seenAttachmentIds.has(trimmedId)) {
+          seenAttachmentIds.add(trimmedId);
+          attachmentIds.push(trimmedId);
+        }
+      };
+
+      if (options?.attachmentIdsOverride !== undefined && options.attachmentIdsOverride.length > 0) {
+        for (const id of options.attachmentIdsOverride) {
+          pushAttachmentId(id);
+        }
+      } else {
+        if (handoffAppliesToTarget && currentHandoff !== null) {
+          for (const id of currentHandoff.attachmentIds) {
+            pushAttachmentId(id);
+          }
+        }
+        for (const att of readyAttachments) {
+          pushAttachmentId(att.attachmentId);
+        }
+      }
+
+      if (trimmed.length === 0 && attachmentIds.length === 0) {
+        setSendingChat(false);
+        return;
+      }
+
+      const attachmentDtoById = new Map<string, MediaAttachmentPublicDto>();
+      for (const att of threadAttachmentsRef.current) {
+        attachmentDtoById.set(att.attachmentId, att);
+      }
+      for (const att of readyAttachments) {
+        attachmentDtoById.set(att.attachmentId, att);
+      }
+      const optimisticAttachments: MediaAttachmentPublicDto[] = [];
+      for (const id of attachmentIds) {
+        const found = attachmentDtoById.get(id);
+        if (found !== undefined) {
+          optimisticAttachments.push(found);
+        }
+      }
+
       const requestId = newIdempotencyKey();
       const optimisticUserTurnId = newIdempotencyKey();
       const createdAtIso = new Date().toISOString();
@@ -1478,30 +1773,11 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         content: effectiveContent,
         createdAtIso,
         requestId,
-        attachments: readyAttachments,
+        attachments: optimisticAttachments,
         optimisticPending: true,
       };
 
       const updatedTurns = [...chatTurnsRef.current, userTurn];
-      chatTurnsRef.current = updatedTurns;
-      setChatTurns(updatedTurns);
-      setComposerText('');
-
-      // Clear ready upload chips and revoke local preview URLs
-      if (readyUploadItems.length > 0) {
-        const sentLocalIds = new Set(readyUploadItems.map((item) => item.localId));
-        for (const item of readyUploadItems) {
-          if (item.previewUrl !== null) {
-            URL.revokeObjectURL(item.previewUrl);
-          }
-        }
-        setPendingUploads((prev) => {
-          const next = prev.filter((item) => !sentLocalIds.has(item.localId));
-          pendingUploadsRef.current = next;
-          return next;
-        });
-      }
-
       const boundedMessages = buildBoundedMessages(updatedTurns);
       const activeFocus = focusedReviewRef.current;
       const resolvedFocusTaskId =
@@ -1520,10 +1796,6 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         options.answerClarificationId.trim().length > 0
           ? options.answerClarificationId.trim()
           : undefined;
-      const attachmentIds =
-        options?.attachmentIdsOverride !== undefined && options.attachmentIdsOverride.length > 0
-          ? [...options.attachmentIdsOverride]
-          : readyAttachments.map((att) => att.attachmentId);
       const effectiveIntensity = options?.intensityOverride ?? preferredIntensity;
 
       // Freeze exact outgoing payload & transaction identity (INV-5 / INV-6)
@@ -1539,6 +1811,62 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           ? { answerClarificationId: trimmedClarificationId }
           : {}),
       });
+
+      const pendingRecord: TrackedPendingChatSend = {
+        sessionGen: reqGen,
+        companyId: session.companyId,
+        principalId: session.principalId,
+        threadId: targetThreadId,
+        requestId,
+        optimisticTurnId: optimisticUserTurnId,
+        body: frozenBody,
+        draftText: effectiveContent,
+        message: effectiveContent,
+        attachmentIds: Object.freeze([...attachmentIds]),
+        ...(resolvedFocusTaskId !== undefined ? { focusTaskId: resolvedFocusTaskId } : {}),
+        ...(trimmedClarificationId !== undefined
+          ? { clarificationId: trimmedClarificationId }
+          : {}),
+        intensity: effectiveIntensity,
+        status: 'in_flight',
+        createdAtIso,
+        errorMessage: '',
+        serverProcessing: false,
+      };
+
+      // CRITICAL ordering: record PendingChatSend BEFORE clearing composer/chips/home_draft & BEFORE POST
+      upsertPendingChatSend(pendingRecord);
+
+      if (options?.homeDraftStorageKeyToConsume !== undefined) {
+        removeHomeDraftStorageKey(options.homeDraftStorageKeyToConsume);
+        if (preservedHomeHandoffRef.current?.storageKey === options.homeDraftStorageKeyToConsume) {
+          preservedHomeHandoffRef.current = null;
+          setPreservedHomeHandoff(null);
+        }
+      } else if (handoffAppliesToTarget && currentHandoff !== null) {
+        removeHomeDraftStorageKey(currentHandoff.storageKey);
+        preservedHomeHandoffRef.current = null;
+        setPreservedHomeHandoff(null);
+      }
+
+      chatTurnsRef.current = updatedTurns;
+      setChatTurns(updatedTurns);
+      setComposerText('');
+
+      // Clear ready upload chips and revoke local preview URLs
+      if (readyUploadItems.length > 0) {
+        const sentLocalIds = new Set(readyUploadItems.map((item) => item.localId));
+        for (const item of readyUploadItems) {
+          if (item.previewUrl !== null) {
+            URL.revokeObjectURL(item.previewUrl);
+          }
+        }
+        setPendingUploads((prev) => {
+          const next = prev.filter((item) => !sentLocalIds.has(item.localId));
+          pendingUploadsRef.current = next;
+          return next;
+        });
+      }
 
       chatAbortRef.current?.abort();
       const controller = new AbortController();
@@ -1564,29 +1892,36 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
               : {}),
           },
         });
+        if (reqGen !== sessionGenRef.current || controller.signal.aborted) {
+          return;
+        }
+        removePendingChatSend(targetThreadId, requestId);
       } catch (err: unknown) {
-        if (reqGen !== sessionGenRef.current || controller.signal.aborted || isAbortError(err)) {
+        if (reqGen !== sessionGenRef.current) {
+          return;
+        }
+        if (controller.signal.aborted || isAbortError(err)) {
+          upsertPendingChatSend({
+            ...pendingRecord,
+            status: 'unresolved',
+            errorMessage: SWITCH_THREAD_ABORT_MESSAGE,
+            serverProcessing: false,
+          });
           return;
         }
         if (isUnauthorizedApiError(err)) {
           handleUnauthorized();
           return;
         }
-        if (isCompanyStoppedError(err)) {
-          void refreshCore();
+        if (isCompanyStoppedError(err) || isConflictCasError(err)) {
+          markGuardStale();
         }
 
         const busy = isResourceBusyError(err);
         const errorMessage = busy ? RESOURCE_BUSY_MESSAGE : formatUserFacingError(err);
         upsertPendingChatSend({
-          sessionGen: reqGen,
-          threadId: targetThreadId,
-          requestId,
-          optimisticTurnId: optimisticUserTurnId,
-          body: frozenBody,
-          draftText: effectiveContent,
-          attachmentIds: Object.freeze([...attachmentIds]),
-          createdAtIso,
+          ...pendingRecord,
+          status: 'unresolved',
           errorMessage,
           serverProcessing: busy,
         });
@@ -1605,10 +1940,12 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       ensureActiveThreadForAction,
       handleUnauthorized,
       isGuardActive,
+      markGuardStale,
       preferredIntensity,
-      refreshCore,
+      removePendingChatSend,
       retryingPendingId,
       sendingChat,
+      session,
       token,
       upsertPendingChatSend,
     ],
@@ -1630,6 +1967,24 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       ) {
         return;
       }
+
+      const trackedPending: TrackedPendingChatSend =
+        pendingSendsByThreadRef.current[pending.threadId]?.find(
+          (item) => item.requestId === pending.requestId,
+        ) ?? {
+          ...pending,
+          companyId: session.companyId,
+          principalId: session.principalId,
+          status: 'unresolved',
+          message: pending.draftText,
+          intensity: pending.body.preferredIntensity ?? preferredIntensity,
+          ...(pending.body.focusTaskId !== undefined
+            ? { focusTaskId: pending.body.focusTaskId }
+            : {}),
+          ...(pending.body.answerClarificationId !== undefined
+            ? { clarificationId: pending.body.answerClarificationId }
+            : {}),
+        };
 
       chatAbortRef.current?.abort();
       const controller = new AbortController();
@@ -1720,19 +2075,29 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         }
         void loadThreadList(threadSearchQueryRef.current, 0, false);
       } catch (err: unknown) {
-        if (reqGen !== sessionGenRef.current || controller.signal.aborted || isAbortError(err)) {
+        if (reqGen !== sessionGenRef.current) {
+          return;
+        }
+        if (controller.signal.aborted || isAbortError(err)) {
+          upsertPendingChatSend({
+            ...trackedPending,
+            status: 'unresolved',
+            errorMessage: SWITCH_THREAD_ABORT_MESSAGE,
+            serverProcessing: false,
+          });
           return;
         }
         if (isUnauthorizedApiError(err)) {
           handleUnauthorized();
           return;
         }
-        if (isCompanyStoppedError(err)) {
-          void refreshCore();
+        if (isCompanyStoppedError(err) || isConflictCasError(err)) {
+          markGuardStale();
         }
         const busy = isResourceBusyError(err);
         upsertPendingChatSend({
-          ...pending,
+          ...trackedPending,
+          status: 'unresolved',
           errorMessage: busy ? RESOURCE_BUSY_MESSAGE : formatUserFacingError(err),
           serverProcessing: busy,
         });
@@ -1754,6 +2119,8 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       isGuardActive,
       loadThreadList,
       loadUserDeliverables,
+      markGuardStale,
+      preferredIntensity,
       refreshCore,
       removePendingChatSend,
       retryingPendingId,
@@ -1766,36 +2133,46 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
 
   const discardPendingChatSend = useCallback(
     (threadId: string, requestId: string): void => {
-      let targetOptimisticId: string | null = null;
-      setPendingChatSendsByThread((prev) => {
-        const list = prev[threadId];
-        if (list === undefined) {
-          return prev;
-        }
-        const found = list.find((item) => item.requestId === requestId);
-        if (found !== undefined) {
-          targetOptimisticId = found.optimisticTurnId;
-        }
-        const nextList = list.filter((item) => item.requestId !== requestId);
-        if (nextList.length === 0) {
-          const next = { ...prev };
-          delete next[threadId];
-          return next;
-        }
-        return {
-          ...prev,
-          [threadId]: nextList,
-        };
-      });
+      const existingList = pendingSendsByThreadRef.current[threadId];
+      const found = existingList?.find((item) => item.requestId === requestId);
+      const targetOptimisticId = found?.optimisticTurnId ?? null;
+
+      removePendingChatSend(threadId, requestId);
 
       if (targetOptimisticId !== null && activeThreadRef.current?.threadId === threadId) {
-        const dropId = targetOptimisticId;
         const filtered = chatTurnsRef.current.filter(
-          (turn) => !(turn.id === dropId && turn.optimisticPending === true),
+          (turn) => !(turn.id === targetOptimisticId && turn.optimisticPending === true),
         );
         if (filtered.length !== chatTurnsRef.current.length) {
           chatTurnsRef.current = filtered;
           setChatTurns(filtered);
+        }
+      }
+    },
+    [removePendingChatSend],
+  );
+
+  const restorePreservedHomeDraftIfPresent = useCallback(
+    (targetSession: SessionIdentityDto, openedThread: FounderThreadSummaryDto | null): void => {
+      if (preservedHomeHandoffRef.current !== null) {
+        return;
+      }
+      const saved = readHomeDraftPayload(targetSession);
+      if (saved === null) {
+        return;
+      }
+      preservedHomeHandoffRef.current = saved;
+      setPreservedHomeHandoff(saved);
+      if (
+        openedThread !== null &&
+        openedThread.kind === 'inbox' &&
+        (saved.threadId === null || saved.threadId === openedThread.threadId)
+      ) {
+        if (composerTextRef.current.trim().length === 0) {
+          setComposerText(saved.draftGoal);
+        }
+        if (saved.intensity !== null) {
+          setPreferredIntensity(saved.intensity);
         }
       }
     },
@@ -1813,30 +2190,151 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     }
 
     const reqGen = sessionGenRef.current;
-
-    // 1. Ensure thread list is hydrated once per sessionGen
     const needsInitialHydration = hydratedSessionGenRef.current !== reqGen;
-    if (needsInitialHydration) {
+    const hasRouteTaskId = routeTaskId !== undefined && routeTaskId.trim().length > 0;
+    const hasRouteDraftGoal = routeDraftGoal !== undefined && routeDraftGoal.trim().length > 0;
+
+    // 1. If `taskId` is present (e.g. Task Detail's "提出修改意见"), NEVER auto-send & NEVER consume home_draft
+    if (hasRouteTaskId) {
+      const targetTaskId = routeTaskId.trim();
+      const routeKey = `${reqGen}|${routeThreadId ?? ''}|${targetTaskId}|${hasRouteDraftGoal ? routeDraftGoal.trim() : ''}`;
+      if (!needsInitialHydration && lastHandledRouteKeyRef.current === routeKey) {
+        return;
+      }
       hydratedSessionGenRef.current = reqGen;
+      lastHandledRouteKeyRef.current = `${reqGen}|${routeThreadId ?? ''}|${targetTaskId}|`;
+
+      if (hasRouteDraftGoal) {
+        setComposerText(routeDraftGoal);
+      }
+
+      const openRequestedTask = async (): Promise<void> => {
+        if (needsInitialHydration) {
+          await loadThreadList('', 0, false);
+          if (reqGen !== sessionGenRef.current) {
+            return;
+          }
+        }
+        const opened = await openTaskThread(targetTaskId, null, { syncUrl: 'none' });
+        if (reqGen !== sessionGenRef.current) {
+          return;
+        }
+        if (opened !== null) {
+          lastHandledRouteKeyRef.current = `${reqGen}|${opened.threadId}||`;
+          replace({
+            space: 'workspace',
+            page: 'conversations',
+            threadId: opened.threadId,
+          });
+        } else if (hasRouteDraftGoal) {
+          lastHandledRouteKeyRef.current = `${reqGen}|${routeThreadId ?? ''}|${targetTaskId}|`;
+          replace({
+            space: 'workspace',
+            page: 'conversations',
+            taskId: targetTaskId,
+            ...(routeThreadId !== undefined ? { threadId: routeThreadId } : {}),
+          });
+        }
+      };
+      void openRequestedTask();
+      return;
     }
 
-    // 2. If `draftGoal` arrived from HomePage Hero Composer, wait until guardState resolves
-    if (routeDraftGoal !== undefined && routeDraftGoal.trim().length > 0) {
-      if (guardState === 'loading') {
-        if (needsInitialHydration) {
-          void loadThreadList('', 0, false);
+    // 2. If `draftGoal` arrived without `taskId`, auto-send ONLY when a matching one-time home_draft exists
+    if (hasRouteDraftGoal) {
+      const trimmedRouteGoal = routeDraftGoal.trim();
+      const candidateHandoff = readHomeDraftPayload(session);
+      const matchingHomeDraft =
+        candidateHandoff !== null && candidateHandoff.draftGoal === trimmedRouteGoal
+          ? candidateHandoff
+          : null;
+
+      if (matchingHomeDraft !== null) {
+        const handoffConsumeKey = `${reqGen}::handoff::${matchingHomeDraft.handoffId ?? matchingHomeDraft.draftGoal}`;
+        if (consumedDraftGoalRef.current.has(handoffConsumeKey)) {
+          return;
         }
+
+        // Wait cleanly while guard is loading or stale without removing home_draft or marking consumed
+        if (guardState === 'loading' || guardStale) {
+          if (needsInitialHydration) {
+            hydratedSessionGenRef.current = reqGen;
+            void loadThreadList('', 0, false);
+          }
+          return;
+        }
+
+        const shouldLoadList =
+          needsInitialHydration ||
+          (taskThreadsRef.current.length === 0 && inboxThreadRef.current === null);
+        hydratedSessionGenRef.current = reqGen;
+        consumedDraftGoalRef.current.add(handoffConsumeKey);
+        lastHandledRouteKeyRef.current = `${reqGen}|draft|${handoffConsumeKey}`;
+
+        const handleMatchedHomeHandoff = async (): Promise<void> => {
+          if (shouldLoadList) {
+            await loadThreadList('', 0, false);
+            if (reqGen !== sessionGenRef.current) {
+              return;
+            }
+          }
+          const openedInbox = await openInboxThread({ syncUrl: 'none' });
+          if (reqGen !== sessionGenRef.current) {
+            return;
+          }
+          lastHandledRouteKeyRef.current = `${reqGen}|${openedInbox?.threadId ?? ''}||`;
+          replace({
+            space: 'workspace',
+            page: 'conversations',
+            ...(openedInbox !== null ? { threadId: openedInbox.threadId } : {}),
+          });
+
+          if (matchingHomeDraft.intensity !== null) {
+            setPreferredIntensity(matchingHomeDraft.intensity);
+          }
+
+          if (openedInbox !== null && isGuardActiveRef.current) {
+            await sendChatRef.current(matchingHomeDraft.draftGoal, {
+              targetThreadOverride: openedInbox,
+              ...(matchingHomeDraft.attachmentIds.length > 0
+                ? { attachmentIdsOverride: matchingHomeDraft.attachmentIds }
+                : {}),
+              ...(matchingHomeDraft.intensity !== null
+                ? { intensityOverride: matchingHomeDraft.intensity }
+                : {}),
+              homeDraftStorageKeyToConsume: matchingHomeDraft.storageKey,
+            });
+            // If sendChat returned before capturing home_draft (e.g. guard flipped stale mid-await), preserve handoff
+            if (reqGen === sessionGenRef.current) {
+              const remaining = readHomeDraftPayload(session);
+              if (remaining !== null && remaining.handoffId === matchingHomeDraft.handoffId) {
+                setComposerText(matchingHomeDraft.draftGoal);
+                preservedHomeHandoffRef.current = matchingHomeDraft;
+                setPreservedHomeHandoff(matchingHomeDraft);
+              }
+            }
+          } else {
+            // Preserve full handoff (goal, attachments, intensity) and keep home_draft until sent or discarded
+            setComposerText(matchingHomeDraft.draftGoal);
+            preservedHomeHandoffRef.current = matchingHomeDraft;
+            setPreservedHomeHandoff(matchingHomeDraft);
+          }
+        };
+
+        void handleMatchedHomeHandoff();
         return;
       }
 
-      const goalKey = `${reqGen}::${routeDraftGoal}`;
-      if (consumedDraftGoalRef.current.has(goalKey)) {
+      // No matching one-time Home handoff -> NEVER auto-send; open inbox, prefill, strip URL param
+      const prefillKey = `${reqGen}::prefill::${trimmedRouteGoal}`;
+      if (consumedDraftGoalRef.current.has(prefillKey)) {
         return;
       }
-      consumedDraftGoalRef.current.add(goalKey);
-      lastHandledRouteKeyRef.current = `${reqGen}|draft|${routeDraftGoal}`;
+      consumedDraftGoalRef.current.add(prefillKey);
+      hydratedSessionGenRef.current = reqGen;
+      setComposerText(routeDraftGoal);
 
-      const handleIncomingDraftGoal = async (): Promise<void> => {
+      const handleExternalDraftPrefill = async (): Promise<void> => {
         if (needsInitialHydration) {
           await loadThreadList('', 0, false);
           if (reqGen !== sessionGenRef.current) {
@@ -1847,69 +2345,20 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         if (reqGen !== sessionGenRef.current) {
           return;
         }
-        if (openedInbox !== null) {
-          lastHandledRouteKeyRef.current = `${reqGen}|${openedInbox.threadId}||`;
-        }
+        lastHandledRouteKeyRef.current = `${reqGen}|${openedInbox?.threadId ?? ''}||`;
         replace({
           space: 'workspace',
           page: 'conversations',
           ...(openedInbox !== null ? { threadId: openedInbox.threadId } : {}),
         });
-
-        let finalGoalText = routeDraftGoal;
-        let handoffAttachmentIds: readonly string[] | undefined;
-        let handoffIntensity: 'light' | 'standard' | 'deep' | undefined;
-        if (typeof window !== 'undefined' && session !== null) {
-          const homeDraftKey = `${ACTIVE_THREAD_STORAGE_PREFIX}home_draft::${session.companyId}::${session.principalId}`;
-          try {
-            const rawDraft = window.sessionStorage.getItem(homeDraftKey);
-            if (rawDraft !== null) {
-              window.sessionStorage.removeItem(homeDraftKey);
-              const parsed = JSON.parse(rawDraft) as {
-                readonly draftGoal?: unknown;
-                readonly attachmentIds?: unknown;
-                readonly intensity?: unknown;
-              };
-              if (typeof parsed.draftGoal === 'string' && parsed.draftGoal.trim().length > 0) {
-                finalGoalText = parsed.draftGoal.trim();
-              }
-              if (Array.isArray(parsed.attachmentIds)) {
-                const validIds = parsed.attachmentIds.filter(
-                  (id): id is string => typeof id === 'string' && id.trim().length > 0,
-                );
-                if (validIds.length > 0) {
-                  handoffAttachmentIds = validIds;
-                }
-              }
-              if (
-                parsed.intensity === 'light' ||
-                parsed.intensity === 'standard' ||
-                parsed.intensity === 'deep'
-              ) {
-                handoffIntensity = parsed.intensity;
-                setPreferredIntensity(parsed.intensity);
-              }
-            }
-          } catch {
-            // Ignore malformed sessionStorage draft
-          }
-        }
-
-        if (openedInbox !== null && isGuardActive) {
-          await sendChatRef.current(finalGoalText, {
-            targetThreadOverride: openedInbox,
-            ...(handoffAttachmentIds !== undefined
-              ? { attachmentIdsOverride: handoffAttachmentIds }
-              : {}),
-            ...(handoffIntensity !== undefined ? { intensityOverride: handoffIntensity } : {}),
-          });
-        } else {
-          setComposerText(finalGoalText);
-        }
       };
 
-      void handleIncomingDraftGoal();
+      void handleExternalDraftPrefill();
       return;
+    }
+
+    if (needsInitialHydration) {
+      hydratedSessionGenRef.current = reqGen;
     }
 
     const routeKey = `${reqGen}|${routeThreadId ?? ''}|${routeTaskId ?? ''}|`;
@@ -1918,22 +2367,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     }
     lastHandledRouteKeyRef.current = routeKey;
 
-    // 3. Explicit taskId query param
-    if (routeTaskId !== undefined && routeTaskId.trim().length > 0) {
-      const openRequestedTask = async (): Promise<void> => {
-        if (needsInitialHydration) {
-          await loadThreadList('', 0, false);
-          if (reqGen !== sessionGenRef.current) {
-            return;
-          }
-        }
-        await openTaskThread(routeTaskId, null, { syncUrl: 'replace' });
-      };
-      void openRequestedTask();
-      return;
-    }
-
-    // 4. Explicit threadId param
+    // 3. Explicit threadId param
     if (routeThreadId !== undefined && routeThreadId.trim().length > 0) {
       const openRequestedThread = async (): Promise<void> => {
         if (needsInitialHydration) {
@@ -1942,15 +2376,20 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
             return;
           }
         }
-        if (activeThreadRef.current?.threadId !== routeThreadId) {
-          await openThreadById(routeThreadId, { syncUrl: 'none' });
+        let targetThread = activeThreadRef.current;
+        if (targetThread?.threadId !== routeThreadId) {
+          targetThread = await openThreadById(routeThreadId, { syncUrl: 'none' });
+          if (reqGen !== sessionGenRef.current) {
+            return;
+          }
         }
+        restorePreservedHomeDraftIfPresent(session, targetThread);
       };
       void openRequestedThread();
       return;
     }
 
-    // 5. Bare #/conversations: hydrate list, restore saved pointer or fall back to inbox
+    // 4. Bare #/conversations: hydrate list, restore saved pointer or fall back to inbox
     if (needsInitialHydration || activeThreadRef.current === null) {
       const hydrateDefault = async (): Promise<void> => {
         const listed = await loadThreadList('', 0, false);
@@ -1974,15 +2413,23 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
             return;
           }
           if (loadedSaved !== null) {
+            restorePreservedHomeDraftIfPresent(session, loadedSaved);
             return;
           }
         }
-        await openThreadById(listed.inboxThread.threadId, { syncUrl: 'replace' });
+        const openedInbox = await openThreadById(listed.inboxThread.threadId, {
+          syncUrl: 'replace',
+        });
+        if (reqGen !== sessionGenRef.current) {
+          return;
+        }
+        restorePreservedHomeDraftIfPresent(session, openedInbox);
       };
       void hydrateDefault();
     }
   }, [
     canUseDesk,
+    guardStale,
     guardState,
     isGuardActive,
     loadThreadList,
@@ -1990,6 +2437,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     openTaskThread,
     openThreadById,
     replace,
+    restorePreservedHomeDraftIfPresent,
     routeDraftGoal,
     routeTaskId,
     routeThreadId,
@@ -2146,8 +2594,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     }
 
     const reqGen = sessionGenRef.current;
-    chatAbortRef.current?.abort();
-    chatAbortRef.current = null;
+    abortActiveChatForThreadSwitch();
     threadLoadAbortRef.current?.abort();
     const controller = new AbortController();
     threadLoadAbortRef.current = controller;
@@ -2198,8 +2645,8 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         handleUnauthorized();
         return;
       }
-      if (isCompanyStoppedError(err)) {
-        void refreshCore();
+      if (isCompanyStoppedError(err) || isConflictCasError(err)) {
+        markGuardStale();
       }
       setChatError(formatUserFacingError(err));
     } finally {
@@ -2211,14 +2658,15 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       }
     }
   }, [
+    abortActiveChatForThreadSwitch,
     archivingInbox,
     canUseDesk,
     clearAllPendingUploads,
     handleUnauthorized,
     isGuardActive,
     loadThreadList,
+    markGuardStale,
     navigate,
-    refreshCore,
     retryingPendingId,
     saveActiveThreadPointer,
     sendingChat,
@@ -2248,6 +2696,9 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         if (isUnauthorizedApiError(err)) {
           handleUnauthorized();
           return;
+        }
+        if (isCompanyStoppedError(err) || isConflictCasError(err)) {
+          markGuardStale();
         }
         setPendingUploads((prev) =>
           prev.map((item) =>
@@ -2318,6 +2769,9 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           handleUnauthorized();
           return;
         }
+        if (isCompanyStoppedError(err) || isConflictCasError(err)) {
+          markGuardStale();
+        }
         setPendingUploads((prev) =>
           prev.map((item) =>
             item.localId === localId
@@ -2331,7 +2785,14 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         }
       }
     },
-    [canUseDesk, ensureActiveThreadForAction, handleUnauthorized, isGuardActive, token],
+    [
+      canUseDesk,
+      ensureActiveThreadForAction,
+      handleUnauthorized,
+      isGuardActive,
+      markGuardStale,
+      token,
+    ],
   );
 
   const enqueueFilesForUpload = useCallback(
@@ -2398,6 +2859,9 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
 
   const handleRetryPendingUpload = useCallback(
     (localId: string): void => {
+      if (!canUseDesk || !isGuardActive) {
+        return;
+      }
       const target = pendingUploadsRef.current.find((item) => item.localId === localId);
       if (target === undefined || target.status === 'uploading') {
         return;
@@ -2411,7 +2875,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       );
       void startSingleFileUpload(localId, target.file);
     },
-    [startSingleFileUpload],
+    [canUseDesk, isGuardActive, startSingleFileUpload],
   );
 
   const handleComposerDragEnter = useCallback((e: DragEvent<HTMLElement>): void => {
@@ -2567,6 +3031,9 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
             handleUnauthorized();
             return;
           }
+          if (isCompanyStoppedError(err) || isConflictCasError(err)) {
+            markGuardStale();
+          }
           setDraftErrorByProposal((prev) => ({
             ...prev,
             [proposalId]: { message: formatUserFacingError(err), retryable: true },
@@ -2647,7 +3114,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           return;
         }
         if (isCompanyStoppedError(err) || isConflictCasError(err)) {
-          void refreshCore();
+          markGuardStale();
         }
         setDraftErrorByProposal((prev) => ({
           ...prev,
@@ -2672,6 +3139,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       handleUnauthorized,
       isGuardActive,
       loadThreadList,
+      markGuardStale,
       openThreadById,
       refreshCore,
       token,
@@ -2917,19 +3385,17 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           return;
         }
         if (isCompanyStoppedError(err)) {
-          void refreshCore();
+          markGuardStale();
         }
         if (isConflictCasError(err)) {
+          markGuardStale();
           setStaleReplanByTurnId((prev) => ({ ...prev, [turn.id]: true }));
           setReplanErrorByTurnId((prev) => ({
             ...prev,
             [turn.id]: '当前任务计划刚刚已更新，该建议已过期，请重新生成最新调整预览。',
           }));
           invalidateTaskCache(targetTaskId);
-          await Promise.allSettled([
-            loadUserDeliverables(targetTaskId, { force: true }),
-            refreshCore(),
-          ]);
+          void loadUserDeliverables(targetTaskId, { force: true });
           return;
         }
         setReplanErrorByTurnId((prev) => ({
@@ -2953,6 +3419,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       isGuardActive,
       loadThreadList,
       loadUserDeliverables,
+      markGuardStale,
       openThreadById,
       refreshCore,
       replanningTurnId,
@@ -3087,9 +3554,10 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           return;
         }
         if (isCompanyStoppedError(err)) {
-          void refreshCore();
+          markGuardStale();
         }
         if (isConflictCasError(err)) {
+          markGuardStale();
           setTaskNoticeByTask((prev) => ({
             ...prev,
             [taskId]: {
@@ -3098,10 +3566,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
             },
           }));
           invalidateTaskCache(taskId);
-          await Promise.allSettled([
-            loadUserDeliverables(taskId, { force: true }),
-            refreshCore(),
-          ]);
+          void loadUserDeliverables(taskId, { force: true });
           return;
         }
         setTaskNoticeByTask((prev) => ({
@@ -3122,6 +3587,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       invalidateTaskCache,
       isGuardActive,
       loadUserDeliverables,
+      markGuardStale,
       refreshCore,
       token,
       verifyingStepId,
@@ -3190,6 +3656,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           return;
         }
         if (isCompanyStoppedError(err) || isConflictCasError(err)) {
+          markGuardStale();
           setTaskNoticeByTask((prev) => ({
             ...prev,
             [taskId]: {
@@ -3200,10 +3667,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
             },
           }));
           invalidateTaskCache(taskId);
-          await Promise.allSettled([
-            loadUserDeliverables(taskId, { force: true }),
-            refreshCore(),
-          ]);
+          void loadUserDeliverables(taskId, { force: true });
           return;
         }
         setTaskNoticeByTask((prev) => ({
@@ -3225,6 +3689,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       isGuardActive,
       loadThreadList,
       loadUserDeliverables,
+      markGuardStale,
       refreshCore,
       taskActionBusyId,
       token,
@@ -3278,13 +3743,13 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           return;
         }
         if (isCompanyStoppedError(err) || isConflictCasError(err)) {
+          markGuardStale();
           setApprovalFeedback({
             tone: 'warn',
             text: isConflictCasError(err)
               ? '该审批条款刚刚发生变更或已过期，已刷新最新审批信息，请重新核对。'
               : formatUserFacingError(err),
           });
-          await refreshCore();
           return;
         }
         setApprovalFeedback({ tone: 'warn', text: formatUserFacingError(err) });
@@ -3303,6 +3768,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       invalidateTaskCache,
       isGuardActive,
       loadUserDeliverables,
+      markGuardStale,
       refreshCore,
       session,
       token,
@@ -3419,6 +3885,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           return;
         }
         if (isCompanyStoppedError(err) || isConflictCasError(err)) {
+          markGuardStale();
           setTaskNoticeByTask((prev) => ({
             ...prev,
             [taskId]: {
@@ -3429,10 +3896,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
             },
           }));
           invalidateTaskCache(taskId);
-          await Promise.allSettled([
-            loadUserDeliverables(taskId, { force: true }),
-            refreshCore(),
-          ]);
+          void loadUserDeliverables(taskId, { force: true });
           return;
         }
         setTaskNoticeByTask((prev) => ({
@@ -3454,6 +3918,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       isGuardActive,
       loadThreadList,
       loadUserDeliverables,
+      markGuardStale,
       refreshCore,
       resolveTaskVersionForControl,
       taskActionBusyId,
@@ -3545,6 +4010,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           return;
         }
         if (isCompanyStoppedError(err) || isConflictCasError(err)) {
+          markGuardStale();
           setTaskNoticeByTask((prev) => ({
             ...prev,
             [taskId]: {
@@ -3555,10 +4021,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
             },
           }));
           invalidateTaskCache(taskId);
-          await Promise.allSettled([
-            loadUserDeliverables(taskId, { force: true }),
-            refreshCore(),
-          ]);
+          void loadUserDeliverables(taskId, { force: true });
           return;
         }
         setTaskNoticeByTask((prev) => ({
@@ -3580,6 +4043,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       isGuardActive,
       loadThreadList,
       loadUserDeliverables,
+      markGuardStale,
       refreshCore,
       resolveTaskVersionForControl,
       taskActionBusyId,
@@ -3712,8 +4176,12 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           handleUnauthorized();
           return;
         }
-        if (isCompanyStoppedError(err)) {
-          void refreshCore();
+        if (isCompanyStoppedError(err) || isConflictCasError(err)) {
+          markGuardStale();
+        }
+        if (isConflictCasError(err)) {
+          invalidateTaskCache(clarification.taskId);
+          void loadUserDeliverables(clarification.taskId, { force: true });
         }
         const message = isPermissionDeniedError(err)
           ? '当前账号无权提交该任务的澄清答复（需要任务创建者、负责人或被授权人工成员权限）。'
@@ -3740,6 +4208,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       isGuardActive,
       loadThreadList,
       loadUserDeliverables,
+      markGuardStale,
       openThreadById,
       refreshCore,
       session,
@@ -3848,6 +4317,82 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     [userDeliverablesByTask],
   );
 
+  const hasPreservedHomeHandoff = useMemo<boolean>(() => {
+    if (preservedHomeHandoff === null) {
+      return false;
+    }
+    if (activeThread === null) {
+      return true;
+    }
+    if (activeThread.kind !== 'inbox') {
+      return false;
+    }
+    return (
+      preservedHomeHandoff.threadId === null ||
+      preservedHomeHandoff.threadId === activeThread.threadId
+    );
+  }, [activeThread, preservedHomeHandoff]);
+
+  const preservedHandoffAttachments = useMemo<readonly PreservedHomeHandoffAttachment[]>(() => {
+    if (!hasPreservedHomeHandoff || preservedHomeHandoff === null) {
+      return [];
+    }
+    const dtoMap = new Map<string, MediaAttachmentPublicDto>();
+    for (const att of threadAttachments) {
+      dtoMap.set(att.attachmentId, att);
+    }
+    return preservedHomeHandoff.attachmentIds.map((attachmentId) => {
+      const matched = dtoMap.get(attachmentId);
+      return {
+        attachmentId,
+        filename: matched?.filename ?? `工作台附件 (${attachmentId.slice(0, 8)})`,
+        mediaKind: matched?.mediaKind ?? null,
+        byteLength: matched?.byteLength ?? null,
+      };
+    });
+  }, [hasPreservedHomeHandoff, preservedHomeHandoff, threadAttachments]);
+
+  const removePreservedHandoffAttachment = useCallback((attachmentId: string): void => {
+    const curr = preservedHomeHandoffRef.current;
+    if (curr === null) {
+      return;
+    }
+    const nextIds = curr.attachmentIds.filter((id) => id !== attachmentId);
+    if (nextIds.length === 0 && composerTextRef.current.trim().length === 0) {
+      removeHomeDraftStorageKey(curr.storageKey);
+      preservedHomeHandoffRef.current = null;
+      setPreservedHomeHandoff(null);
+      return;
+    }
+    const updated: PreservedHomeHandoff = {
+      ...curr,
+      attachmentIds: nextIds,
+    };
+    persistUpdatedHomeDraftAttachments(curr, nextIds);
+    preservedHomeHandoffRef.current = updated;
+    setPreservedHomeHandoff(updated);
+  }, []);
+
+  const discardPreservedHomeHandoff = useCallback((): void => {
+    const curr = preservedHomeHandoffRef.current;
+    if (curr !== null) {
+      removeHomeDraftStorageKey(curr.storageKey);
+      preservedHomeHandoffRef.current = null;
+      setPreservedHomeHandoff(null);
+    }
+    setComposerText('');
+  }, []);
+
+  const retryPreservedHomeHandoff = useCallback((): void => {
+    const handoff = preservedHomeHandoffRef.current;
+    if (handoff === null) {
+      return;
+    }
+    void sendChatRef.current(composerTextRef.current, {
+      ...(handoff.intensity !== null ? { intensityOverride: handoff.intensity } : {}),
+    });
+  }, []);
+
   const hasUploadingAttachments = pendingUploads.some((item) => item.status === 'uploading');
   const readyUploadCount = pendingUploads.filter(
     (item) => item.status === 'ready' && item.attachment !== null,
@@ -3858,14 +4403,20 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     !sendingChat &&
     retryingPendingId === null &&
     !hasUploadingAttachments &&
-    (composerText.trim().length > 0 || readyUploadCount > 0);
+    (composerText.trim().length > 0 ||
+      readyUploadCount > 0 ||
+      preservedHandoffAttachments.length > 0);
 
   const activePendingSends = useMemo<readonly PendingChatSend[]>(() => {
     if (activeThread === null) {
       return [];
     }
-    return pendingChatSendsByThread[activeThread.threadId] ?? [];
-  }, [activeThread, pendingChatSendsByThread]);
+    return (pendingSendsByThread[activeThread.threadId] ?? []).filter(
+      (item) => item.status === 'unresolved',
+    );
+  }, [activeThread, pendingSendsByThread]);
+
+  const activePendingChatSend = activePendingSends[0] ?? null;
 
   const lastAssistantTurnId = useMemo<string | null>(() => {
     for (let i = chatTurns.length - 1; i >= 0; i -= 1) {
@@ -3916,6 +4467,8 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     retryingPendingId,
     chatError,
     activePendingSends,
+    activePendingChatSend,
+    pendingSendsByThread,
     lastAssistantTurnId,
     isCompletedTaskThread,
 
@@ -3924,6 +4477,8 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     preferredIntensity,
     setPreferredIntensity: handleSetPreferredIntensity,
     pendingUploads,
+    hasPreservedHomeHandoff,
+    preservedHandoffAttachments,
     isDragOver,
     focusedReview,
     setFocusedReview,
@@ -3972,8 +4527,12 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
 
     sendChat,
     retryPendingChatSend,
+    reconcileAndRetryPendingSend: retryPendingChatSend,
     discardPendingChatSend,
     dismissChatError,
+    removePreservedHandoffAttachment,
+    discardPreservedHomeHandoff,
+    retryPreservedHomeHandoff,
 
     enqueueFilesForUpload,
     handleFileInputChange,

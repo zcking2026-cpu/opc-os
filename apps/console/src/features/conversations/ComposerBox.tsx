@@ -16,6 +16,7 @@ import {
   type FocusedReviewTarget,
   type PendingUploadItem,
 } from './conversation-types';
+import type { PreservedHomeHandoffAttachment } from './useConversationWorkspace';
 
 export interface ComposerBoxProps {
   readonly composerText: string;
@@ -23,6 +24,11 @@ export interface ComposerBoxProps {
   readonly preferredIntensity: ProposalIntensity;
   readonly onIntensityChange: (next: ProposalIntensity) => void;
   readonly pendingUploads: readonly PendingUploadItem[];
+  readonly hasPreservedHomeHandoff?: boolean | undefined;
+  readonly preservedHandoffAttachments?: readonly PreservedHomeHandoffAttachment[] | undefined;
+  readonly onRemovePreservedHandoffAttachment?: ((attachmentId: string) => void) | undefined;
+  readonly onDiscardPreservedHandoff?: (() => void) | undefined;
+  readonly onRetryPreservedHandoff?: (() => void) | undefined;
   readonly isDragOver: boolean;
   readonly focusedReview: FocusedReviewTarget | null;
   readonly onClearFocusedReview: () => void;
@@ -51,6 +57,11 @@ export function ComposerBox({
   preferredIntensity,
   onIntensityChange,
   pendingUploads,
+  hasPreservedHomeHandoff = false,
+  preservedHandoffAttachments = [],
+  onRemovePreservedHandoffAttachment,
+  onDiscardPreservedHandoff,
+  onRetryPreservedHandoff,
   isDragOver,
   focusedReview,
   onClearFocusedReview,
@@ -113,6 +124,7 @@ export function ComposerBox({
         className="conv-sr-only"
         tabIndex={-1}
         aria-hidden="true"
+        disabled={isDisabled || sendingChat}
         onChange={onFileInputChange}
       />
 
@@ -159,9 +171,92 @@ export function ComposerBox({
         </div>
       )}
 
-      {/* Pending / uploading / failed upload chips */}
-      {pendingUploads.length > 0 && (
+      {/* Preserved Home Composer handoff banner & attachment chips */}
+      {hasPreservedHomeHandoff && (
+        <div className="conv-focus-chip" role="status">
+          <Badge tone="info" size="sm" dot>
+            工作台待发草稿
+          </Badge>
+          <span className="conv-focus-chip-text">
+            {preservedHandoffAttachments.length > 0
+              ? `已保留 ${preservedHandoffAttachments.length} 个已上传附件，可直接重试发送或放弃`
+              : '已保留从工作台首页带入的待发送内容'}
+          </span>
+          {canSendMessage && onRetryPreservedHandoff !== undefined && (
+            <Button
+              variant="secondary"
+              size="sm"
+              loading={sendingChat}
+              onClick={onRetryPreservedHandoff}
+            >
+              重试发送
+            </Button>
+          )}
+          {onDiscardPreservedHandoff !== undefined && (
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={sendingChat}
+              onClick={onDiscardPreservedHandoff}
+            >
+              放弃草稿
+            </Button>
+          )}
+        </div>
+      )}
+
+      {/* Pending / uploading / failed / preserved-handoff upload chips */}
+      {(pendingUploads.length > 0 || preservedHandoffAttachments.length > 0) && (
         <div className="conv-upload-chips" role="list" aria-label="待发送附件">
+          {preservedHandoffAttachments.map((att) => (
+            <div
+              key={`handoff-${att.attachmentId}`}
+              role="listitem"
+              className="conv-upload-chip conv-upload-chip--ready"
+            >
+              <span className="conv-upload-file-icon" aria-hidden="true">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+                  <path
+                    d="M4 2.5h5.5L13 6v7.5H4V2.5z"
+                    stroke="currentColor"
+                    strokeWidth="1.4"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </span>
+
+              <div className="conv-upload-chip-info">
+                <span className="conv-upload-chip-name" title={att.filename}>
+                  {att.filename}
+                </span>
+                <span className="conv-upload-chip-meta">
+                  {att.byteLength !== null
+                    ? `${formatFileSize(att.byteLength)} · 来自工作台草稿`
+                    : '已上传 · 来自工作台草稿'}
+                </span>
+              </div>
+
+              {onRemovePreservedHandoffAttachment !== undefined && (
+                <IconButton
+                  label={`移除附件 ${att.filename}`}
+                  size="sm"
+                  variant="ghost"
+                  disabled={sendingChat}
+                  onClick={() => onRemovePreservedHandoffAttachment(att.attachmentId)}
+                  icon={
+                    <svg width="12" height="12" viewBox="0 0 16 16" fill="none">
+                      <path
+                        d="M4 4l8 8M12 4l-8 8"
+                        stroke="currentColor"
+                        strokeWidth="1.6"
+                        strokeLinecap="round"
+                      />
+                    </svg>
+                  }
+                />
+              )}
+            </div>
+          ))}
           {pendingUploads.map((item) => (
             <div
               key={item.localId}
@@ -204,6 +299,7 @@ export function ComposerBox({
                 <Button
                   variant="ghost"
                   size="sm"
+                  disabled={isDisabled || sendingChat}
                   onClick={() => onRetryUpload(item.localId)}
                 >
                   重试

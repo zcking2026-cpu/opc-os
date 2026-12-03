@@ -12,6 +12,8 @@ import {
   createOrOpenFounderThreadApi,
   formatUserFacingError,
   listFounderThreadsApi,
+  newIdempotencyKey,
+  OpcApiError,
   uploadFounderAttachmentApi,
   type MediaAttachmentPublicDto,
   type ProposalIntensity,
@@ -67,6 +69,9 @@ interface HomePendingUpload {
 }
 
 export interface HomeComposerDraftPayload {
+  readonly handoffId: string;
+  readonly companyId: string;
+  readonly principalId: string;
   readonly threadId: string | null;
   readonly draftGoal: string;
   readonly intensity: ProposalIntensity;
@@ -204,6 +209,13 @@ function isAbortError(err: unknown): boolean {
   return typeof err === 'object' && err !== null && 'name' in err && err.name === 'AbortError';
 }
 
+function isStoppedOrConflictError(err: unknown): boolean {
+  return (
+    err instanceof OpcApiError &&
+    (err.code === 'COMPANY_STOPPED' || err.status === 409 || err.code === 'CONFLICT_CAS')
+  );
+}
+
 export function HomePage() {
   const { token, session, sessionGen, handleUnauthorized } = useAuth();
   const { defaultIntensity, setDefaultIntensity } = useWorkspacePrefs();
@@ -213,9 +225,11 @@ export function HomePage() {
     guardState,
     guardStale,
     overviewRefreshSeq,
+    refreshCore,
+    markGuardStale,
     userDeliverablesByTask,
     clarificationCountByTask,
-    hydrateTasksDeliverables,
+    hydrateUserDeliverables,
     hydrationProgress,
   } = useWorkspaceData();
   const { navigate } = useRouter();
@@ -252,6 +266,9 @@ export function HomePage() {
     setRecentThreadId(null);
     setPendingUploads([]);
     setComposerError(null);
+    setGoalText('');
+    setSubmitting(false);
+    setIsDragOver(false);
 
     const controllers = uploadControllersRef.current;
     const urls = previewUrlsRef.current;
@@ -341,24 +358,36 @@ export function HomePage() {
     if (ids.length === 0) {
       return;
     }
-    void hydrateTasksDeliverables(ids);
-  }, [hydrationCandidateKey, overviewRefreshSeq, hydrateTasksDeliverables]);
+    void hydrateUserDeliverables(ids);
+  }, [hydrationCandidateKey, overviewRefreshSeq, hydrateUserDeliverables]);
 
   const ensureInboxThreadId = useCallback(async (): Promise<string | null> => {
+    if (
+      token.length === 0 ||
+      session === null ||
+      !session.canUseFounderDesk ||
+      guardState !== 'active' ||
+      guardStale
+    ) {
+      return null;
+    }
     if (inboxThreadId !== null) {
       return inboxThreadId;
-    }
-    if (token.length === 0 || session === null || !session.canUseFounderDesk) {
-      return null;
     }
     const thread = await createOrOpenFounderThreadApi(token, { kind: 'inbox' });
     setInboxThreadId(thread.threadId);
     return thread.threadId;
-  }, [inboxThreadId, session, token]);
+  }, [guardStale, guardState, inboxThreadId, session, token]);
 
   const startSingleFileUpload = useCallback(
     async (localId: string, file: File): Promise<void> => {
-      if (token.length === 0 || session === null || !session.canUseFounderDesk) {
+      if (
+        token.length === 0 ||
+        session === null ||
+        !session.canUseFounderDesk ||
+        guardState !== 'active' ||
+        guardStale
+      ) {
         return;
       }
       const reqGen = sessionGenRef.current;
@@ -407,6 +436,9 @@ export function HomePage() {
           handleUnauthorized();
           return;
         }
+        if (isStoppedOrConflictError(err)) {
+          markGuardStale();
+        }
         const message = formatUserFacingError(err);
         setPendingUploads((prev) =>
           prev.map((item) =>
@@ -421,12 +453,17 @@ export function HomePage() {
         }
       }
     },
-    [ensureInboxThreadId, handleUnauthorized, session, token],
+    [ensureInboxThreadId, guardStale, guardState, handleUnauthorized, markGuardStale, session, token],
   );
 
   const enqueueFiles = useCallback(
     (files: FileList | readonly File[]) => {
-      if (session === null || !session.canUseFounderDesk || guardState === 'stopped') {
+      if (
+        session === null ||
+        !session.canUseFounderDesk ||
+        guardState !== 'active' ||
+        guardStale
+      ) {
         return;
       }
       const list = Array.from(files);
@@ -460,10 +497,19 @@ export function HomePage() {
         void startSingleFileUpload(item.localId, item.file);
       }
     },
-    [guardState, session, startSingleFileUpload],
+    [guardStale, guardState, session, startSingleFileUpload],
   );
 
   const handleFileInputChange = (event: ChangeEvent<HTMLInputElement>) => {
+    if (
+      session === null ||
+      !session.canUseFounderDesk ||
+      guardState !== 'active' ||
+      guardStale
+    ) {
+      event.target.value = '';
+      return;
+    }
     if (event.target.files !== null && event.target.files.length > 0) {
       enqueueFiles(event.target.files);
     }
@@ -487,6 +533,15 @@ export function HomePage() {
   };
 
   const handleRetryUpload = (item: HomePendingUpload) => {
+    if (
+      session === null ||
+      !session.canUseFounderDesk ||
+      guardState !== 'active' ||
+      guardStale ||
+      submitting
+    ) {
+      return;
+    }
     setPendingUploads((prev) =>
       prev.map((entry) =>
         entry.localId === item.localId
@@ -501,7 +556,7 @@ export function HomePage() {
     event.preventDefault();
     event.stopPropagation();
     dragCounterRef.current += 1;
-    if (session?.canUseFounderDesk && guardState !== 'stopped') {
+    if (session?.canUseFounderDesk && guardState === 'active' && !guardStale) {
       setIsDragOver(true);
     }
   };
@@ -525,12 +580,20 @@ export function HomePage() {
     event.stopPropagation();
     dragCounterRef.current = 0;
     setIsDragOver(false);
+    if (
+      session === null ||
+      !session.canUseFounderDesk ||
+      guardState !== 'active' ||
+      guardStale
+    ) {
+      return;
+    }
     if (event.dataTransfer.files.length > 0) {
       enqueueFiles(event.dataTransfer.files);
     }
   };
 
-  const canCompose = Boolean(session?.canUseFounderDesk) && guardState !== 'stopped';
+  const canCompose = Boolean(session?.canUseFounderDesk) && guardState === 'active' && !guardStale;
   const hasUploadingFiles = pendingUploads.some((item) => item.status === 'uploading');
   const readyAttachmentIds = useMemo(
     () =>
@@ -549,9 +612,15 @@ export function HomePage() {
     (goalText.trim().length > 0 || readyAttachmentIds.length > 0);
 
   const handleSubmitComposer = useCallback(async (): Promise<void> => {
-    if (!canSubmitComposer || session === null) {
+    if (
+      !canSubmitComposer ||
+      session === null ||
+      guardState !== 'active' ||
+      guardStale
+    ) {
       return;
     }
+    const reqGen = sessionGenRef.current;
     setSubmitting(true);
     setComposerError(null);
     try {
@@ -565,8 +634,16 @@ export function HomePage() {
         try {
           targetThreadId = await ensureInboxThreadId();
         } catch (err: unknown) {
+          if (sessionGenRef.current !== reqGen) {
+            return;
+          }
           if (isUnauthorizedApiError(err)) {
             handleUnauthorized();
+            return;
+          }
+          if (isStoppedOrConflictError(err)) {
+            markGuardStale();
+            setComposerError(formatUserFacingError(err));
             return;
           }
           // Non-fatal: still allow navigation into #/conversations with draftGoal
@@ -574,7 +651,14 @@ export function HomePage() {
         }
       }
 
+      if (sessionGenRef.current !== reqGen) {
+        return;
+      }
+
       const payload: HomeComposerDraftPayload = {
+        handoffId: newIdempotencyKey(),
+        companyId: session.companyId,
+        principalId: session.principalId,
         threadId: targetThreadId,
         draftGoal: trimmedGoal,
         intensity,
@@ -589,29 +673,33 @@ export function HomePage() {
             JSON.stringify(payload),
           );
         } catch {
-          // Ignore sessionStorage quota issues
+          if (readyAttachmentIds.length > 0) {
+            setComposerError('无法保存待交办附件草稿，请重试或前往 AI 对话直接发送。');
+            return;
+          }
         }
       }
-
-      const urlSafeDraftGoal =
-        trimmedGoal.length > 2000 ? trimmedGoal.slice(0, 2000) : trimmedGoal;
 
       navigate({
         space: 'workspace',
         page: 'conversations',
-        ...(targetThreadId !== null ? { threadId: targetThreadId } : {}),
-        draftGoal: urlSafeDraftGoal,
+        draftGoal: trimmedGoal,
       });
     } finally {
-      setSubmitting(false);
+      if (sessionGenRef.current === reqGen) {
+        setSubmitting(false);
+      }
     }
   }, [
     canSubmitComposer,
     ensureInboxThreadId,
     goalText,
+    guardStale,
+    guardState,
     handleUnauthorized,
     inboxThreadId,
     intensity,
+    markGuardStale,
     navigate,
     readyAttachmentIds,
     session,
@@ -958,6 +1046,21 @@ export function HomePage() {
           <div className="home-composer-notice" role="status">
             工作空间当前处于紧急暂停状态，恢复运行后即可向 AI 团队提交新任务。
           </div>
+        ) : guardState === 'loading' || guardStale ? (
+          <div className="home-composer-notice" role="status">
+            正在同步工作区安全状态…
+          </div>
+        ) : guardState === 'error' ? (
+          <div className="home-composer-notice" role="status">
+            安全状态同步失败，请刷新后重试{' '}
+            <button
+              type="button"
+              className="home-upload-chip-btn"
+              onClick={() => void refreshCore()}
+            >
+              立即重试
+            </button>
+          </div>
         ) : null}
 
         {composerError !== null ? (
@@ -1036,6 +1139,7 @@ export function HomePage() {
                     <button
                       type="button"
                       className="home-upload-chip-btn"
+                      disabled={!canCompose || submitting}
                       onClick={() => handleRetryUpload(item)}
                     >
                       重试

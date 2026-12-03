@@ -55,8 +55,20 @@ interface BannerFeedback {
   readonly text: string;
 }
 
+interface CapturedRearmEpochs {
+  readonly stopEpoch: number;
+  readonly recoveryEpoch: number;
+}
+
 function isAbortError(err: unknown): boolean {
   return typeof err === 'object' && err !== null && 'name' in err && err.name === 'AbortError';
+}
+
+function isConflictOrStoppedError(err: unknown): boolean {
+  return (
+    err instanceof OpcApiError &&
+    (err.status === 409 || err.code === 'CONFLICT_CAS' || err.code === 'COMPANY_STOPPED')
+  );
 }
 
 function isForbiddenApiError(err: unknown): boolean {
@@ -96,6 +108,7 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
     coreForbidden,
     refreshing,
     refreshCore,
+    markGuardStale,
     applyGuardUpdate,
   } = useWorkspaceData();
   const { route, navigate } = useRouter();
@@ -140,6 +153,7 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
   const [stopDialogOpen, setStopDialogOpen] = useState<boolean>(false);
   const [stopReason, setStopReason] = useState<string>('Founder emergency stop from Console v1.3');
   const [rearmDialogOpen, setRearmDialogOpen] = useState<boolean>(false);
+  const [capturedRearmEpochs, setCapturedRearmEpochs] = useState<CapturedRearmEpochs | null>(null);
   const [rearmApprovalRef, setRearmApprovalRef] = useState<string>('');
   const [rearmInventoryRef, setRearmInventoryRef] = useState<string>('');
 
@@ -179,6 +193,7 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
     setFeedback(null);
     setStopDialogOpen(false);
     setRearmDialogOpen(false);
+    setCapturedRearmEpochs(null);
     setRearmApprovalRef('');
     setRearmInventoryRef('');
 
@@ -275,7 +290,56 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
     };
   }, [activeSubTab, fetchAttentionScoped, refreshTrigger, session, sessionGen, token]);
 
+  // Invalidate open Rearm confirmation immediately if live guard state or epochs change
+  useEffect(() => {
+    if (!rearmDialogOpen) {
+      return;
+    }
+    if (
+      guardState !== 'stopped' ||
+      capturedRearmEpochs === null ||
+      stopEpoch === null ||
+      recoveryEpoch === null ||
+      stopEpoch !== capturedRearmEpochs.stopEpoch ||
+      recoveryEpoch !== capturedRearmEpochs.recoveryEpoch
+    ) {
+      setRearmDialogOpen(false);
+      setCapturedRearmEpochs(null);
+      setRearmApprovalRef('');
+      setRearmInventoryRef('');
+      setFeedback({
+        tone: 'warning',
+        text: '公司安全纪元已变更（或已恢复运行），原恢复确认已失效，请重新核对后再次打开恢复确认。',
+      });
+    }
+  }, [rearmDialogOpen, guardState, stopEpoch, recoveryEpoch, capturedRearmEpochs]);
+
   // ── Kill-Switch Mutations (Stop & Rearm with applyGuardUpdate + refreshCore) ──
+  const closeRearmDialog = useCallback(() => {
+    setRearmDialogOpen(false);
+    setCapturedRearmEpochs(null);
+    setRearmApprovalRef('');
+    setRearmInventoryRef('');
+  }, []);
+
+  const openRearmDialog = useCallback(() => {
+    if (
+      guardState !== 'stopped' ||
+      guardStale ||
+      stopEpoch === null ||
+      recoveryEpoch === null
+    ) {
+      setFeedback({
+        tone: 'warning',
+        text: '公司必须处于 STOPPED 状态且已同步最新 stopEpoch / recoveryEpoch 后才能打开恢复确认。',
+      });
+      return;
+    }
+    setCapturedRearmEpochs({ stopEpoch, recoveryEpoch });
+    setFeedback(null);
+    setRearmDialogOpen(true);
+  }, [guardStale, guardState, recoveryEpoch, stopEpoch]);
+
   const handleStopConfirm = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
     if (!canStopCompany || busyAction || tokenRef.current.length === 0) {
@@ -289,27 +353,25 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
 
     const reqToken = tokenRef.current;
     const reqGen = sessionGenRef.current;
-    const prevStopEpoch = stopEpoch ?? overview?.guard.stopEpoch ?? 0;
-    const prevRecoveryEpoch = recoveryEpoch ?? overview?.guard.recoveryEpoch ?? 0;
 
     setBusyAction(true);
     setFeedback(null);
     try {
-      await stopCompanyApi(reqToken, trimmedReason);
+      const res = await stopCompanyApi(reqToken, trimmedReason);
       if (sessionGenRef.current !== reqGen) {
         return;
       }
       setStopDialogOpen(false);
       applyGuardUpdate({
-        stopped: true,
-        stopEpoch: prevStopEpoch + 1,
-        recoveryEpoch: prevRecoveryEpoch,
+        stopped: res.stopped,
+        stopEpoch: res.stopEpoch,
+        recoveryEpoch: res.recoveryEpoch,
       });
       setFeedback({
         tone: 'warning',
-        text: 'StopCompany 已执行：已原子置位 stopped=true 并递增 stop_epoch，正在同步服务端最新守卫状态。',
+        text: `StopCompany 已执行（stopEpoch=${res.stopEpoch}, recoveryEpoch=${res.recoveryEpoch}）：已原子置位 stopped=${String(res.stopped)}，正在同步服务端最新守卫状态。`,
       });
-      await refreshCore();
+      void refreshCore();
     } catch (err: unknown) {
       if (sessionGenRef.current !== reqGen) {
         return;
@@ -318,12 +380,9 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
         handleUnauthorized();
         return;
       }
-      if (
-        err instanceof OpcApiError &&
-        (err.status === 409 || err.code === 'CONFLICT_CAS' || err.code === 'COMPANY_STOPPED')
-      ) {
+      if (isConflictOrStoppedError(err)) {
+        markGuardStale();
         setStopDialogOpen(false);
-        void refreshCore();
       }
       setFeedback({ tone: 'danger', text: `StopCompany 失败：${formatOpsError(err)}` });
     } finally {
@@ -335,13 +394,29 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
 
   const handleRearmConfirm = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
+    if (busyAction || tokenRef.current.length === 0) {
+      return;
+    }
     if (
-      !canRearmCompany ||
-      busyAction ||
-      tokenRef.current.length === 0 ||
+      capturedRearmEpochs === null ||
+      guardState !== 'stopped' ||
       stopEpoch === null ||
-      recoveryEpoch === null
+      recoveryEpoch === null ||
+      stopEpoch !== capturedRearmEpochs.stopEpoch ||
+      recoveryEpoch !== capturedRearmEpochs.recoveryEpoch
     ) {
+      closeRearmDialog();
+      setFeedback({
+        tone: 'warning',
+        text: '公司安全纪元已变更（或已恢复运行），原恢复确认已失效，请重新核对后再次打开恢复确认。',
+      });
+      return;
+    }
+    if (guardStale) {
+      setFeedback({
+        tone: 'warning',
+        text: '守卫状态正在重新校验，请待同步完成后再执行恢复确认。',
+      });
       return;
     }
     const trimmedApproval = rearmApprovalRef.trim();
@@ -355,33 +430,31 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
 
     const reqToken = tokenRef.current;
     const reqGen = sessionGenRef.current;
-    const expectedStopEpoch = stopEpoch;
-    const expectedRecoveryEpoch = recoveryEpoch;
+    const expectedStopEpoch = capturedRearmEpochs.stopEpoch;
+    const expectedRecoveryEpoch = capturedRearmEpochs.recoveryEpoch;
     const trimmedInventory = rearmInventoryRef.trim();
 
     setBusyAction(true);
     setFeedback(null);
     try {
-      await rearmCompanyApi(reqToken, expectedStopEpoch, trimmedApproval, {
+      const res = await rearmCompanyApi(reqToken, expectedStopEpoch, trimmedApproval, {
         expectedRecoveryEpoch,
         ...(trimmedInventory.length > 0 ? { reconciliationInventoryRef: trimmedInventory } : {}),
       });
       if (sessionGenRef.current !== reqGen) {
         return;
       }
-      setRearmDialogOpen(false);
-      setRearmApprovalRef('');
-      setRearmInventoryRef('');
+      closeRearmDialog();
       applyGuardUpdate({
-        stopped: false,
-        stopEpoch: expectedStopEpoch,
-        recoveryEpoch: expectedRecoveryEpoch + 1,
+        stopped: res.stopped,
+        stopEpoch: res.stopEpoch,
+        recoveryEpoch: res.recoveryEpoch,
       });
       setFeedback({
         tone: 'success',
-        text: `RearmCompany 已通过 CAS 核验（stopEpoch=${expectedStopEpoch}, recoveryEpoch=${expectedRecoveryEpoch}），公司已恢复运行。`,
+        text: `RearmCompany 已通过 CAS 核验（expected stopEpoch=${expectedStopEpoch}, recoveryEpoch=${expectedRecoveryEpoch} → 新纪元 stopEpoch=${res.stopEpoch}, recoveryEpoch=${res.recoveryEpoch}），公司已恢复运行。`,
       });
-      await refreshCore();
+      void refreshCore();
     } catch (err: unknown) {
       if (sessionGenRef.current !== reqGen) {
         return;
@@ -390,12 +463,14 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
         handleUnauthorized();
         return;
       }
-      if (
-        err instanceof OpcApiError &&
-        (err.status === 409 || err.code === 'CONFLICT_CAS' || err.code === 'COMPANY_STOPPED')
-      ) {
-        setRearmDialogOpen(false);
-        void refreshCore();
+      if (isConflictOrStoppedError(err)) {
+        markGuardStale();
+        closeRearmDialog();
+        setFeedback({
+          tone: 'warning',
+          text: `恢复确认已失效（${formatOpsError(err)}）：守卫纪元已变更或状态冲突，正在重新同步最新纪元，请重新核对后再次打开恢复确认。`,
+        });
+        return;
       }
       setFeedback({ tone: 'danger', text: `RearmCompany 失败：${formatOpsError(err)}` });
     } finally {
@@ -456,11 +531,8 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
           handleUnauthorized();
           return;
         }
-        if (
-          err instanceof OpcApiError &&
-          (err.code === 'COMPANY_STOPPED' || err.status === 409 || err.code === 'CONFLICT_CAS')
-        ) {
-          void refreshCore();
+        if (isConflictOrStoppedError(err)) {
+          markGuardStale();
         }
         setFeedback({ tone: 'danger', text: `审批提交失败：${formatOpsError(err)}` });
       } finally {
@@ -472,7 +544,15 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
         }
       }
     },
-    [approvingId, busyAction, handleUnauthorized, isGuardBlocked, refreshCore, session],
+    [
+      approvingId,
+      busyAction,
+      handleUnauthorized,
+      isGuardBlocked,
+      markGuardStale,
+      refreshCore,
+      session,
+    ],
   );
 
   // ── Attention Inbox Mutations ──
@@ -501,11 +581,8 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
           handleUnauthorized();
           return false;
         }
-        if (
-          err instanceof OpcApiError &&
-          (err.code === 'COMPANY_STOPPED' || err.status === 409 || err.code === 'CONFLICT_CAS')
-        ) {
-          void refreshCore();
+        if (isConflictOrStoppedError(err)) {
+          markGuardStale();
         }
         setFeedback({ tone: 'danger', text: formatOpsError(err) });
         return false;
@@ -515,7 +592,7 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
         }
       }
     },
-    [busyAction, fetchAttentionScoped, handleUnauthorized, isGuardBlocked, refreshCore],
+    [busyAction, fetchAttentionScoped, handleUnauthorized, isGuardBlocked, markGuardStale],
   );
 
   const handleSilenceSubmit = async (e: FormEvent): Promise<void> => {
@@ -768,7 +845,7 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
                   variant="success"
                   size="sm"
                   disabled={!canRearmCompany || busyAction}
-                  onClick={() => setRearmDialogOpen(true)}
+                  onClick={openRearmDialog}
                 >
                   Rearm Company
                 </Button>
@@ -1461,7 +1538,7 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
       <Dialog
         open={rearmDialogOpen}
         onClose={() => {
-          if (!busyAction) setRearmDialogOpen(false);
+          if (!busyAction) closeRearmDialog();
         }}
         title="Rearm Stopped Company"
         description="基于最新 stopEpoch 与 recoveryEpoch 执行 CAS 恢复运行。"
@@ -1469,9 +1546,10 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
       >
         <form className="ops-dialog-form" onSubmit={(e) => void handleRearmConfirm(e)}>
           <p className="ops-dialog-note">
-            CAS check against <code>expectedStopEpoch = {stopEpoch ?? '—'}</code> and{' '}
-            <code>expectedRecoveryEpoch = {recoveryEpoch ?? '—'}</code>. Old fenced leases are never
-            revived.
+            CAS check against captured{' '}
+            <code>expectedStopEpoch = {capturedRearmEpochs?.stopEpoch ?? '—'}</code> and{' '}
+            <code>expectedRecoveryEpoch = {capturedRearmEpochs?.recoveryEpoch ?? '—'}</code>. Old
+            fenced leases are never revived.
           </p>
           <label className="ops-field ops-field--full">
             <span>Approval Reference (Required)</span>
@@ -1498,7 +1576,7 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
               variant="secondary"
               size="sm"
               disabled={busyAction}
-              onClick={() => setRearmDialogOpen(false)}
+              onClick={closeRearmDialog}
             >
               Cancel
             </Button>
@@ -1507,7 +1585,13 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
               variant="success"
               size="sm"
               loading={busyAction}
-              disabled={!canRearmCompany || rearmApprovalRef.trim().length === 0}
+              disabled={
+                !canRearmCompany ||
+                capturedRearmEpochs === null ||
+                stopEpoch !== capturedRearmEpochs.stopEpoch ||
+                recoveryEpoch !== capturedRearmEpochs.recoveryEpoch ||
+                rearmApprovalRef.trim().length === 0
+              }
             >
               Execute RearmCompany
             </Button>

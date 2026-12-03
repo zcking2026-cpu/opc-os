@@ -7445,4 +7445,407 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
       expect(tinyEnvRow.net_overspend).toBe('3000');
     });
   }, 60_000);
+
+  it('blocks steps whose cheapest eligible profile exceeds STEP_RESERVE_CAP_MICRO_USD (2_000_000) before claiming or reserving budget (F-001)', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const bus = new CommandBus(pool);
+      const artifactStore = new LocalArtifactStore(join(tempRoot, `f001-cap-${randomUUID()}`));
+      const mcpGateway = new ManagedMcpGateway();
+
+      const co = await bootstrapCompany(pool, {
+        companyName: 'Cap Guard Co',
+        founderName: 'Founder Lin',
+        capMicroUsd: microUsd(50_000_000n),
+        quotaPolicy: { maxAgents: 8, maxRequests: 10, maxQueued: 20, maxWaitMs: 10_000 },
+        idempotencyKey: `boot-f001:${randomUUID()}`,
+      });
+      await createPrincipal(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `f001-worker:${randomUUID()}`,
+        kind: 'service',
+        name: 'F001 Worker',
+        permissions: [
+          'org.request.route',
+          'usage.settle',
+          'action.reconcile',
+          'step.claim',
+          'step.result.submit',
+          'view.query',
+        ],
+      });
+      const fundedEnv = await openEnvelope(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `f001-env:${randomUUID()}`,
+        accountId: co.budgetAccountId,
+        label: 'Funded $5 Envelope',
+        capMicroUsd: microUsd(5_000_000n),
+      });
+      await pool.query(
+        `INSERT INTO opc.provider_account (company_id, id, provider_name, account_fingerprint, credential_ref, status)
+         VALUES ($1, $2, 'f001-gw', $3, 'env://OPC_MODEL_API_KEY', 'ACTIVE')`,
+        [co.companyId, randomUUID(), `f001-gw:${co.companyId}`],
+      );
+
+      let modelCallCount = 0;
+      const modelGateway: ModelGatewayPort = {
+        describe: () => ({
+          providerId: 'f001-gw',
+          modelId: 'expensive-t2-model',
+          supportsStreaming: true,
+          supportsJsonMode: true,
+          supportsToolCalls: true,
+          maxContextTokens: 32_000,
+          maxOutputTokens: 2_048,
+        }),
+        async *invokeStream(): AsyncIterable<ModelStreamEvent> {
+          modelCallCount += 1;
+          yield {
+            type: 'done',
+            finishReason: 'stop',
+            fullText: JSON.stringify({
+              type: 'complete',
+              summary: 'unexpected',
+              outputText: 'unexpected',
+            }),
+            usage: {
+              inputTokens: 100,
+              outputTokens: 50,
+              costMicroUsd: nonNegativeMicroUsd(100n),
+            },
+            usageReported: true,
+          };
+        },
+      };
+
+      const expensiveProfiles: ExecutionProfileCandidate[] = [
+        {
+          profileId: 'expensive-t2-profile',
+          supportedTiers: ['T1', 'T2', 'T3', 'T4', 'T5'],
+          modelId: 'expensive-t2-model',
+          providerId: 'f001-gw',
+          dataRegions: ['us-east-1', 'local'],
+          capabilities: ['streaming', 'json_mode', 'tool_calls'],
+          maxSensitivity: 'confidential',
+          qualityScore: 95,
+          expectedLatencyMs: 300,
+          expectedModelCostMicroUsd: microUsd(2_500_000n),
+        },
+      ];
+
+      const rt = new OpcServerBackgroundRuntime({
+        pool,
+        bus,
+        artifactStore,
+        modelGateway,
+        mcpGateway,
+        options: { enabled: true, autoStart: false, profileCandidates: expensiveProfiles },
+      });
+
+      const task = await createTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `f001-task:${randomUUID()}`,
+        title: 'Expensive Profile Cap Task',
+        envelopeId: fundedEnv.result.envelopeId,
+        steps: [{ stepKey: 's1', title: 'Step above 2M cap', executionTier: 'T2' }],
+      });
+      await transitionTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        taskId: task.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: `f001-ready:${randomUUID()}`,
+      });
+
+      const tickRes = await rt.tick();
+      expect(tickRes.errors).toEqual([]);
+      expect(tickRes.executedSteps).toBe(0);
+      expect(modelCallCount).toBe(0);
+
+      const stepId = task.result.steps[0]!.stepId;
+      const stepRow = (
+        await pool.query<{ status: string; blocked_reason: string | null }>(
+          'SELECT status, blocked_reason FROM opc.step WHERE company_id = $1 AND id = $2',
+          [co.companyId, stepId],
+        )
+      ).rows[0]!;
+      expect(stepRow.status).toBe('READY');
+      expect(stepRow.blocked_reason).not.toBeNull();
+
+      const leaseCount = (
+        await pool.query<{ c: string }>(
+          'SELECT COUNT(*) AS c FROM opc.lease WHERE company_id = $1 AND step_id = $2',
+          [co.companyId, stepId],
+        )
+      ).rows[0]!;
+      expect(Number(leaseCount.c)).toBe(0);
+
+      const reservationCount = (
+        await pool.query<{ c: string }>(
+          'SELECT COUNT(*) AS c FROM opc.reservation WHERE company_id = $1 AND step_id = $2',
+          [co.companyId, stepId],
+        )
+      ).rows[0]!;
+      expect(Number(reservationCount.c)).toBe(0);
+
+      const envRow = (
+        await pool.query<{
+          frozen: boolean;
+          held: string;
+          actual: string;
+          free: string;
+          net_overspend: string;
+        }>(
+          `SELECT frozen, held, actual, free, net_overspend
+           FROM opc.envelope
+           WHERE company_id = $1 AND id = $2`,
+          [co.companyId, fundedEnv.result.envelopeId],
+        )
+      ).rows[0]!;
+      expect(envRow).toEqual({
+        frozen: false,
+        held: '0',
+        actual: '0',
+        free: '5000000',
+        net_overspend: '0',
+      });
+
+      const diagRow = (
+        await pool.query<{ blocked_code: string | null; blocked_next_action: string | null }>(
+          `SELECT blocked_code, blocked_next_action
+           FROM opc.step_execution_diagnostic
+           WHERE company_id = $1 AND step_id = $2
+           ORDER BY created_at DESC
+           LIMIT 1`,
+          [co.companyId, stepId],
+        )
+      ).rows[0]!;
+      expect(diagRow.blocked_code).toBe('STEP_RESERVE_CAP_EXCEEDED');
+      expect(diagRow.blocked_next_action).toMatch(/2,?000,?000/);
+      expect(diagRow.blocked_next_action).toMatch(/2,?500,?000/);
+    });
+  }, 60_000);
+
+  it('blocks tool-requiring steps with BUDGET_INSUFFICIENT before reserving when tierMin <= free < capability-specific stepMin (F-002)', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const bus = new CommandBus(pool);
+      const artifactStore = new LocalArtifactStore(join(tempRoot, `f002-cap-${randomUUID()}`));
+      const mcpGateway = new ManagedMcpGateway();
+
+      const co = await bootstrapCompany(pool, {
+        companyName: 'Tool Min Guard Co',
+        founderName: 'Founder Lin',
+        capMicroUsd: microUsd(50_000_000n),
+        quotaPolicy: { maxAgents: 8, maxRequests: 10, maxQueued: 20, maxWaitMs: 10_000 },
+        idempotencyKey: `boot-f002:${randomUUID()}`,
+      });
+      await createPrincipal(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `f002-worker:${randomUUID()}`,
+        kind: 'service',
+        name: 'F002 Worker',
+        permissions: [
+          'org.request.route',
+          'usage.settle',
+          'action.reconcile',
+          'step.claim',
+          'step.result.submit',
+          'view.query',
+        ],
+      });
+      const partialEnv = await openEnvelope(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `f002-env:${randomUUID()}`,
+        accountId: co.budgetAccountId,
+        label: 'Partial 10k Envelope',
+        capMicroUsd: microUsd(10_000n),
+      });
+      await pool.query(
+        `INSERT INTO opc.provider_account (company_id, id, provider_name, account_fingerprint, credential_ref, status)
+         VALUES ($1, $2, 'f002-gw', $3, 'env://OPC_MODEL_API_KEY', 'ACTIVE')`,
+        [co.companyId, randomUUID(), `f002-gw:${co.companyId}`],
+      );
+
+      let modelCallCount = 0;
+      const modelGateway: ModelGatewayPort = {
+        describe: () => ({
+          providerId: 'f002-gw',
+          modelId: 'cheap-text-model',
+          supportsStreaming: true,
+          supportsJsonMode: true,
+          supportsToolCalls: false,
+          maxContextTokens: 32_000,
+          maxOutputTokens: 2_048,
+        }),
+        listModels: () => [
+          {
+            providerId: 'f002-gw',
+            modelId: 'cheap-text-model',
+            supportsStreaming: true,
+            supportsJsonMode: true,
+            supportsToolCalls: false,
+            maxContextTokens: 32_000,
+            maxOutputTokens: 2_048,
+          },
+          {
+            providerId: 'f002-gw',
+            modelId: 'tool-capable-model',
+            supportsStreaming: true,
+            supportsJsonMode: true,
+            supportsToolCalls: true,
+            maxContextTokens: 32_000,
+            maxOutputTokens: 2_048,
+          },
+        ],
+        async *invokeStream(): AsyncIterable<ModelStreamEvent> {
+          modelCallCount += 1;
+          yield {
+            type: 'done',
+            finishReason: 'stop',
+            fullText: JSON.stringify({
+              type: 'complete',
+              summary: 'unexpected',
+              outputText: 'unexpected',
+            }),
+            usage: {
+              inputTokens: 100,
+              outputTokens: 50,
+              costMicroUsd: nonNegativeMicroUsd(100n),
+            },
+            usageReported: true,
+          };
+        },
+      };
+
+      const mixedProfiles: ExecutionProfileCandidate[] = [
+        {
+          profileId: 'cheap-non-tool-profile',
+          supportedTiers: ['T1', 'T2', 'T3', 'T4', 'T5'],
+          modelId: 'cheap-text-model',
+          providerId: 'f002-gw',
+          dataRegions: ['us-east-1', 'local'],
+          capabilities: ['streaming', 'json_mode'],
+          maxSensitivity: 'confidential',
+          qualityScore: 90,
+          expectedLatencyMs: 200,
+          expectedModelCostMicroUsd: microUsd(1_000n),
+        },
+        {
+          profileId: 'tool-capable-profile',
+          supportedTiers: ['T1', 'T2', 'T3', 'T4', 'T5'],
+          modelId: 'tool-capable-model',
+          providerId: 'f002-gw',
+          dataRegions: ['us-east-1', 'local'],
+          capabilities: ['streaming', 'json_mode', 'tool_calls'],
+          maxSensitivity: 'confidential',
+          qualityScore: 95,
+          expectedLatencyMs: 300,
+          expectedModelCostMicroUsd: microUsd(15_000n),
+        },
+      ];
+
+      const rt = new OpcServerBackgroundRuntime({
+        pool,
+        bus,
+        artifactStore,
+        modelGateway,
+        mcpGateway,
+        options: { enabled: true, autoStart: false, profileCandidates: mixedProfiles },
+      });
+
+      const task = await createTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `f002-task:${randomUUID()}`,
+        title: 'Tool Capability Minimum Exceeds Free Balance Task',
+        envelopeId: partialEnv.result.envelopeId,
+        steps: [
+          {
+            stepKey: 's1',
+            title: 'Tool-requiring T2 step',
+            executionTier: 'T2',
+            capabilityRef: 'text.dedupe_lines',
+          },
+        ],
+      });
+      await transitionTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        taskId: task.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: `f002-ready:${randomUUID()}`,
+      });
+
+      const tickRes = await rt.tick();
+      expect(tickRes.errors).toEqual([]);
+      expect(tickRes.executedSteps).toBe(0);
+      expect(modelCallCount).toBe(0);
+
+      const stepId = task.result.steps[0]!.stepId;
+      const stepRow = (
+        await pool.query<{ status: string; blocked_reason: string | null }>(
+          'SELECT status, blocked_reason FROM opc.step WHERE company_id = $1 AND id = $2',
+          [co.companyId, stepId],
+        )
+      ).rows[0]!;
+      expect(stepRow.status).toBe('READY');
+      expect(stepRow.blocked_reason).toContain('BUDGET_INSUFFICIENT');
+
+      const leaseCount = (
+        await pool.query<{ c: string }>(
+          'SELECT COUNT(*) AS c FROM opc.lease WHERE company_id = $1 AND step_id = $2',
+          [co.companyId, stepId],
+        )
+      ).rows[0]!;
+      expect(Number(leaseCount.c)).toBe(0);
+
+      const reservationCount = (
+        await pool.query<{ c: string }>(
+          'SELECT COUNT(*) AS c FROM opc.reservation WHERE company_id = $1 AND step_id = $2',
+          [co.companyId, stepId],
+        )
+      ).rows[0]!;
+      expect(Number(reservationCount.c)).toBe(0);
+
+      const envRow = (
+        await pool.query<{
+          frozen: boolean;
+          held: string;
+          actual: string;
+          free: string;
+          net_overspend: string;
+        }>(
+          `SELECT frozen, held, actual, free, net_overspend
+           FROM opc.envelope
+           WHERE company_id = $1 AND id = $2`,
+          [co.companyId, partialEnv.result.envelopeId],
+        )
+      ).rows[0]!;
+      expect(envRow).toEqual({
+        frozen: false,
+        held: '0',
+        actual: '0',
+        free: '10000',
+        net_overspend: '0',
+      });
+
+      const diagRow = (
+        await pool.query<{ blocked_code: string | null; blocked_next_action: string | null }>(
+          `SELECT blocked_code, blocked_next_action
+           FROM opc.step_execution_diagnostic
+           WHERE company_id = $1 AND step_id = $2
+           ORDER BY created_at DESC
+           LIMIT 1`,
+          [co.companyId, stepId],
+        )
+      ).rows[0]!;
+      expect(diagRow.blocked_code).toBe('BUDGET_INSUFFICIENT');
+    });
+  }, 60_000);
 });

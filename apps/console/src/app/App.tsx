@@ -1,121 +1,14 @@
-import { Component, useEffect, useRef, type ErrorInfo, type ReactNode } from 'react';
+import { useEffect, useRef } from 'react';
 import { AuthProvider, useAuth } from './providers/AuthProvider';
 import { ThemeProvider, useWorkspacePrefs } from './providers/ThemeProvider';
 import { WorkspaceDataProvider } from './providers/WorkspaceDataProvider';
 import { RouterProvider, useRouter } from './router';
-import { DesignSystemShowcase, ErrorState, LoadingState } from '../design-system/components';
-import { OperationsLayout, useOpsRefresh } from '../layouts/OperationsLayout';
+import { LoadingState } from '../design-system/components';
+import { OperationsLayout } from '../layouts/OperationsLayout';
 import { WorkspaceLayout } from '../layouts/WorkspaceLayout';
 import { LoginScreen } from '../features/auth/LoginScreen';
-import { HomePage } from '../features/home/HomePage';
-import { ConversationWorkspacePage } from '../features/conversations';
-import { MyTasksPage } from '../features/tasks/MyTasksPage';
-import { TaskDetailPage } from '../features/tasks/TaskDetailPage';
-import { ApprovalsPage } from '../features/approvals/ApprovalsPage';
-import { DeliverablesPage } from '../features/deliverables/DeliverablesPage';
-import { SettingsPage } from '../features/settings/SettingsPage';
-import { OpsAgentsOrgPage } from '../features/ops/OpsAgentsOrgPage';
-import { OpsCapabilitiesMcpPage } from '../features/ops/OpsCapabilitiesMcpPage';
-import { OpsModelsRoutingPage } from '../features/ops/OpsModelsRoutingPage';
-import { OpsMemoryKnowledgePage } from '../features/ops/OpsMemoryKnowledgePage';
-import { OpsExecutionRuntimePage } from '../features/ops/OpsExecutionRuntimePage';
-import { OpsGovernanceSecurityPage } from '../features/ops/OpsGovernanceSecurityPage';
-import { OpsEvolutionLabPage } from '../features/ops/OpsEvolutionLabPage';
-import { OpsSystemOpsPage } from '../features/ops/OpsSystemOpsPage';
-
-interface BoundaryProps {
-  readonly resetKey: string;
-  readonly children: ReactNode;
-}
-
-interface BoundaryState {
-  readonly error: Error | null;
-}
-
-class RouteErrorBoundary extends Component<BoundaryProps, BoundaryState> {
-  override state: BoundaryState = { error: null };
-
-  static getDerivedStateFromError(error: Error): BoundaryState {
-    return { error };
-  }
-
-  override componentDidUpdate(prevProps: BoundaryProps): void {
-    if (prevProps.resetKey !== this.props.resetKey && this.state.error !== null) {
-      this.setState({ error: null });
-    }
-  }
-
-  override componentDidCatch(_error: Error, _info: ErrorInfo): void {
-    // Error state is surfaced cleanly to the user via fallback UI.
-  }
-
-  override render(): ReactNode {
-    if (this.state.error !== null) {
-      return (
-        <div style={{ padding: '24px' }}>
-          <ErrorState
-            title="页面渲染遇到意外错误"
-            message={this.state.error.message || '未知前端异常，请尝试重新加载本页面。'}
-            onRetry={() => this.setState({ error: null })}
-            retryLabel="重新渲染页面"
-          />
-        </div>
-      );
-    }
-    return this.props.children;
-  }
-}
-
-function OpsRouteContent() {
-  const { route } = useRouter();
-  const { opsRefreshSeq } = useOpsRefresh();
-  if (route.space !== 'ops') {
-    return null;
-  }
-  switch (route.category) {
-    case 'agents':
-      return <OpsAgentsOrgPage />;
-    case 'capabilities':
-      return <OpsCapabilitiesMcpPage />;
-    case 'models':
-      return <OpsModelsRoutingPage />;
-    case 'memory':
-      return <OpsMemoryKnowledgePage />;
-    case 'execution':
-      return <OpsExecutionRuntimePage refreshTrigger={opsRefreshSeq} />;
-    case 'governance':
-      return <OpsGovernanceSecurityPage refreshTrigger={opsRefreshSeq} />;
-    case 'evolution':
-      return <OpsEvolutionLabPage refreshTrigger={opsRefreshSeq} />;
-    case 'system':
-      return <OpsSystemOpsPage refreshTrigger={opsRefreshSeq} />;
-    case 'design-system':
-      return <DesignSystemShowcase />;
-  }
-}
-
-function WorkspaceRouteContent() {
-  const { route } = useRouter();
-  if (route.space !== 'workspace') {
-    return null;
-  }
-  switch (route.page) {
-    case 'home':
-      return <HomePage />;
-    case 'conversations':
-      return <ConversationWorkspacePage />;
-    case 'tasks':
-      return <MyTasksPage />;
-    case 'task-detail':
-      return <TaskDetailPage taskId={route.taskId} />;
-    case 'approvals':
-      return <ApprovalsPage />;
-    case 'deliverables':
-      return <DeliverablesPage />;
-    case 'settings':
-      return <SettingsPage />;
-  }
-}
+import { RouteErrorBoundary } from './RouteErrorBoundary';
+import { OpsRouteContent, WorkspaceRouteContent } from './AppRoutes';
 
 function AuthenticatedApp() {
   const { authStatus, session, sessionGen } = useAuth();

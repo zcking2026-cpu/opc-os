@@ -1755,8 +1755,33 @@ export async function updateQuotaPolicy(
   });
 }
 
-export async function stopCompanyApi(token: string, reason?: string): Promise<void> {
-  await requestJson('/api/company/stop', token, {
+export interface StopCompanyResponseDto {
+  readonly companyId: string;
+  readonly stopped: boolean;
+  readonly stopEpoch: number;
+  readonly recoveryEpoch: number;
+  readonly reason?: string | null | undefined;
+  readonly commandId?: string | undefined;
+  readonly replayed?: boolean | undefined;
+}
+
+export interface RearmCompanyResponseDto {
+  readonly companyId: string;
+  readonly stopped: boolean;
+  readonly stopEpoch: number;
+  readonly recoveryEpoch: number;
+  readonly approvalRef?: string | undefined;
+  readonly reconciliationInventoryRef?: string | null | undefined;
+  readonly reason?: string | null | undefined;
+  readonly commandId?: string | undefined;
+  readonly replayed?: boolean | undefined;
+}
+
+export async function stopCompanyApi(
+  token: string,
+  reason?: string,
+): Promise<StopCompanyResponseDto> {
+  return await requestJson<StopCompanyResponseDto>('/api/company/stop', token, {
     method: 'POST',
     body: JSON.stringify({
       ...(reason !== undefined && reason.trim().length > 0 ? { reason: reason.trim() } : {}),
@@ -1774,8 +1799,8 @@ export async function rearmCompanyApi(
     readonly reconciliationInventoryRef?: string;
     readonly reason?: string;
   },
-): Promise<void> {
-  await requestJson('/api/company/rearm', token, {
+): Promise<RearmCompanyResponseDto> {
+  return await requestJson<RearmCompanyResponseDto>('/api/company/rearm', token, {
     method: 'POST',
     body: JSON.stringify({
       expectedStopEpoch,

@@ -11,6 +11,7 @@ export type ApprovalStatus = 'PENDING' | 'ACTIVE' | 'EXHAUSTED' | 'REVOKED' | 'E
 import type {
   LocalArtifactStore,
   McpGatewayPort,
+  McpToolCallRequest,
   McpToolCallResult,
   ModelCapabilities,
   ModelGatewayPort,
@@ -565,12 +566,20 @@ export interface HarnessCheckpointState {
 }
 
 /**
+ * Optional runtime extensions supported by MCP gateways injected into `AgentHarness`.
+ */
+export interface HarnessMcpGatewayPort extends McpGatewayPort {
+  readonly isDeterministicReadOnlyTool?: ((name: string) => boolean) | undefined;
+  readonly managesOwnLeaseKeepalive?: ((toolName: string) => boolean) | undefined;
+}
+
+/**
  * Dependencies injected into `AgentHarness`.
  */
 export interface AgentHarnessOptions {
   readonly kernel: RuntimeKernelPort;
   readonly modelGateway: ModelGatewayPort;
-  readonly mcpGateway: McpGatewayPort;
+  readonly mcpGateway: HarnessMcpGatewayPort;
   readonly artifactStore: LocalArtifactStore;
   readonly actionAdapter?: ExternalActionAdapterPort;
   readonly unattendedActionCapabilities?: ReadonlySet<string> | readonly string[];
@@ -951,7 +960,7 @@ function normalizeUnattendedActionCapabilities(
 export class AgentHarness {
   readonly #kernel: RuntimeKernelPort;
   readonly #modelGateway: ModelGatewayPort;
-  readonly #mcpGateway: McpGatewayPort;
+  readonly #mcpGateway: HarnessMcpGatewayPort;
   readonly #artifactStore: LocalArtifactStore;
   readonly #actionAdapter: ExternalActionAdapterPort | undefined;
   readonly #unattendedActionCapabilities: ReadonlySet<string>;
@@ -1116,12 +1125,9 @@ export class AgentHarness {
         },
       );
     }
-    const gatewayWithCheck = this.#mcpGateway as McpGatewayPort & {
-      readonly isDeterministicReadOnlyTool?: (name: string) => boolean;
-    };
     if (
-      typeof gatewayWithCheck.isDeterministicReadOnlyTool === 'function' &&
-      !gatewayWithCheck.isDeterministicReadOnlyTool(toolName)
+      typeof this.#mcpGateway.isDeterministicReadOnlyTool === 'function' &&
+      !this.#mcpGateway.isDeterministicReadOnlyTool(toolName)
     ) {
       throw new OpcError(
         'FORBIDDEN',
@@ -1143,7 +1149,7 @@ export class AgentHarness {
       : {};
 
     if (artifactInfo === null) {
-      const toolResult = await this.#withLeaseKeepalive(
+      const toolResult = await this.#callMcpToolWithKeepalive(
         {
           input,
           claim,
@@ -1152,16 +1158,12 @@ export class AgentHarness {
             return t0HeartbeatSeq;
           },
         },
-        () =>
-          this.#mcpGateway.callTool(
-            {
-              callId: `t0:${claim.stepId}:${claim.runId}:${claim.fencingEpoch}`,
-              toolName,
-              arguments: toolArgs,
-              idempotencyKey: `mcp:${claim.stepId}:${claim.runId}:${claim.fencingEpoch}`,
-            },
-            input.signal,
-          ),
+        {
+          callId: `t0:${claim.stepId}:${claim.runId}:${claim.fencingEpoch}`,
+          toolName,
+          arguments: toolArgs,
+          idempotencyKey: `mcp:${claim.stepId}:${claim.runId}:${claim.fencingEpoch}`,
+        },
       );
 
       if (toolResult.isError) {
@@ -1356,6 +1358,22 @@ export class AgentHarness {
         await inFlight;
       }
     }
+  }
+
+  async #callMcpToolWithKeepalive(
+    params: {
+      readonly input: HarnessExecuteStepInput;
+      readonly claim: KernelClaimStepResult;
+      readonly nextHeartbeatSeq: () => number;
+    },
+    req: McpToolCallRequest,
+  ): Promise<McpToolCallResult> {
+    if (this.#mcpGateway.managesOwnLeaseKeepalive?.(req.toolName) === true) {
+      return await this.#mcpGateway.callTool(req, params.input.signal);
+    }
+    return await this.#withLeaseKeepalive(params, () =>
+      this.#mcpGateway.callTool(req, params.input.signal),
+    );
   }
 
   async #assertWithinLoopBudget(ctx: MutableLoopContext): Promise<void> {
@@ -1633,7 +1651,7 @@ export class AgentHarness {
     const callId = `tool:${ctx.claim.stepId}:${ctx.claim.runId}:${ctx.claim.fencingEpoch}:${ctx.iteration}`;
     let toolResult: McpToolCallResult;
     try {
-      toolResult = await this.#withLeaseKeepalive(
+      toolResult = await this.#callMcpToolWithKeepalive(
         {
           input: ctx.input,
           claim: ctx.claim,
@@ -1642,16 +1660,12 @@ export class AgentHarness {
             return ctx.heartbeatSeq;
           },
         },
-        () =>
-          this.#mcpGateway.callTool(
-            {
-              callId,
-              toolName: decision.toolName,
-              arguments: toolArgs,
-              idempotencyKey: callId,
-            },
-            ctx.input.signal,
-          ),
+        {
+          callId,
+          toolName: decision.toolName,
+          arguments: toolArgs,
+          idempotencyKey: callId,
+        },
       );
     } catch (err: unknown) {
       if (isAbortError(err) || ctx.input.signal?.aborted) {

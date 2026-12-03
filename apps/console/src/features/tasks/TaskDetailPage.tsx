@@ -61,6 +61,7 @@ import {
   isTerminalStatus,
   sanitizeBlockedReasonForUser,
 } from '../../design-system/status/status-map';
+import { MediaTicketPreview } from '../deliverables/MediaTicketPreview';
 import './tasks.css';
 
 export interface TaskDetailPageProps {
@@ -723,6 +724,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
     coreForbidden,
     overviewRefreshSeq,
     refreshCore,
+    markGuardStale,
     userDeliverablesByTask,
     taskDetailsByTask,
     taskErrorsByTask,
@@ -756,6 +758,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
   const task = detailTask ?? overviewTask;
 
   const [initialFetching, setInitialFetching] = useState<boolean>(false);
+  const [revalidatingDeliverables, setRevalidatingDeliverables] = useState<boolean>(false);
   const [manualRefreshing, setManualRefreshing] = useState<boolean>(false);
   const [copiedId, setCopiedId] = useState<boolean>(false);
 
@@ -784,9 +787,6 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
 
   // Deliverable Preview Drawer state
   const [previewItem, setPreviewItem] = useState<DeliverableSummaryItem | null>(null);
-  const [drawerMediaTicket, setDrawerMediaTicket] = useState<MediaStreamTicketDto | null>(null);
-  const [drawerMediaLoading, setDrawerMediaLoading] = useState<boolean>(false);
-  const [drawerMediaError, setDrawerMediaError] = useState<string | null>(null);
   const [downloadingMediaId, setDownloadingMediaId] = useState<string | null>(null);
 
   const sessionGenRef = useRef<number>(sessionGen);
@@ -796,16 +796,20 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
   const forbiddenRef = useRef<boolean>(resourceError?.forbiddenOrNotFound === true);
   forbiddenRef.current = resourceError?.forbiddenOrNotFound === true;
   const lastFetchedTargetRef = useRef<string>('');
+  const lastForcedEntryKeyRef = useRef<string>('');
+  const deliverableFetchSeqRef = useRef<number>(0);
   const mutationAbortRef = useRef<AbortController | null>(null);
-  const drawerTicketAbortRef = useRef<AbortController | null>(null);
 
   // Reset transient page state when switching taskId or session
   useEffect(() => {
     mutationAbortRef.current?.abort();
     mutationAbortRef.current = null;
-    drawerTicketAbortRef.current?.abort();
-    drawerTicketAbortRef.current = null;
+    deliverableFetchSeqRef.current += 1;
+    if (resolvedTaskId.length === 0) {
+      lastForcedEntryKeyRef.current = '';
+    }
 
+    setRevalidatingDeliverables(false);
     setTaskNotice(null);
     setCancelDialogOpen(false);
     setCancelReason('');
@@ -818,16 +822,12 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
     setClarUploadsById({});
     setAnsweringClarId(null);
     setPreviewItem(null);
-    setDrawerMediaTicket(null);
-    setDrawerMediaError(null);
-    setDrawerMediaLoading(false);
     setCopiedId(false);
   }, [resolvedTaskId, sessionGen]);
 
   useEffect(() => {
     return () => {
       mutationAbortRef.current?.abort();
-      drawerTicketAbortRef.current?.abort();
     };
   }, []);
 
@@ -841,25 +841,50 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
     }
 
     const targetKey = `${sessionGen}::${resolvedTaskId}`;
+    const isForcedEntry = lastForcedEntryKeyRef.current !== targetKey;
     const isSameTarget = lastFetchedTargetRef.current === targetKey;
     // Avoid spamming background 403/404 polling ticks for an already-denied/missing off-overview task
-    if (isSameTarget && forbiddenRef.current) {
+    if (!isForcedEntry && isSameTarget && forbiddenRef.current) {
       return;
     }
     lastFetchedTargetRef.current = targetKey;
 
     const controller = new AbortController();
     const reqGen = sessionGenRef.current;
+    const reqTaskId = resolvedTaskId;
+    const fetchSeq = ++deliverableFetchSeqRef.current;
     setInitialFetching(true);
+    setRevalidatingDeliverables(true);
 
     void Promise.allSettled([
-      loadTaskDetailById(resolvedTaskId, { signal: controller.signal }),
-      loadUserDeliverables(resolvedTaskId, { signal: controller.signal }),
-    ]).finally(() => {
-      if (!controller.signal.aborted && sessionGenRef.current === reqGen) {
-        setInitialFetching(false);
-      }
-    });
+      loadTaskDetailById(reqTaskId, {
+        signal: controller.signal,
+        ...(isForcedEntry ? { force: true } : {}),
+      }),
+      loadUserDeliverables(reqTaskId, {
+        signal: controller.signal,
+        ...(isForcedEntry ? { force: true } : {}),
+      }),
+    ])
+      .then(() => {
+        if (
+          !controller.signal.aborted &&
+          sessionGenRef.current === reqGen &&
+          activeTaskIdRef.current === reqTaskId
+        ) {
+          lastForcedEntryKeyRef.current = targetKey;
+        }
+      })
+      .finally(() => {
+        if (
+          deliverableFetchSeqRef.current === fetchSeq &&
+          sessionGenRef.current === reqGen &&
+          activeTaskIdRef.current === reqTaskId
+        ) {
+          setInitialFetching(false);
+          setRevalidatingDeliverables(false);
+        }
+      });
 
     return () => {
       controller.abort();
@@ -874,16 +899,55 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
     loadUserDeliverables,
   ]);
 
+  const reloadTaskDetailsAndDeliverables = useCallback(async (): Promise<void> => {
+    if (resolvedTaskId.length === 0) {
+      return;
+    }
+    const reqGen = sessionGenRef.current;
+    const reqTaskId = resolvedTaskId;
+    const fetchSeq = ++deliverableFetchSeqRef.current;
+    setRevalidatingDeliverables(true);
+    try {
+      invalidateTaskCache(reqTaskId);
+      await Promise.allSettled([
+        loadTaskDetailById(reqTaskId, { force: true }),
+        loadUserDeliverables(reqTaskId, { force: true }),
+      ]);
+    } finally {
+      if (
+        deliverableFetchSeqRef.current === fetchSeq &&
+        sessionGenRef.current === reqGen &&
+        activeTaskIdRef.current === reqTaskId
+      ) {
+        setRevalidatingDeliverables(false);
+      }
+    }
+  }, [invalidateTaskCache, loadTaskDetailById, loadUserDeliverables, resolvedTaskId]);
+
   const forceReloadTask = useCallback(async (): Promise<void> => {
     if (resolvedTaskId.length === 0) {
       return;
     }
-    invalidateTaskCache(resolvedTaskId);
-    await Promise.allSettled([
-      loadTaskDetailById(resolvedTaskId, { force: true }),
-      loadUserDeliverables(resolvedTaskId, { force: true }),
-      refreshCore(),
-    ]);
+    const reqGen = sessionGenRef.current;
+    const reqTaskId = resolvedTaskId;
+    const fetchSeq = ++deliverableFetchSeqRef.current;
+    setRevalidatingDeliverables(true);
+    try {
+      invalidateTaskCache(reqTaskId);
+      await Promise.allSettled([
+        loadTaskDetailById(reqTaskId, { force: true }),
+        loadUserDeliverables(reqTaskId, { force: true }),
+        refreshCore(),
+      ]);
+    } finally {
+      if (
+        deliverableFetchSeqRef.current === fetchSeq &&
+        sessionGenRef.current === reqGen &&
+        activeTaskIdRef.current === reqTaskId
+      ) {
+        setRevalidatingDeliverables(false);
+      }
+    }
   }, [invalidateTaskCache, loadTaskDetailById, loadUserDeliverables, refreshCore, resolvedTaskId]);
 
   const handleManualRefresh = useCallback(async (): Promise<void> => {
@@ -897,70 +961,6 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
       setManualRefreshing(false);
     }
   }, [forceReloadTask, manualRefreshing, resolvedTaskId]);
-
-  // Fetch stream ticket whenever Drawer opens a media deliverable
-  const fetchDrawerMediaTicket = useCallback(
-    async (attachmentId: string): Promise<MediaStreamTicketDto | null> => {
-      const reqGen = sessionGenRef.current;
-      if (token.trim().length === 0) {
-        return null;
-      }
-      drawerTicketAbortRef.current?.abort();
-      const controller = new AbortController();
-      drawerTicketAbortRef.current = controller;
-
-      setDrawerMediaLoading(true);
-      setDrawerMediaError(null);
-
-      try {
-        const issued = await issueMediaStreamTicketApi(token, attachmentId, controller.signal);
-        if (sessionGenRef.current !== reqGen || controller.signal.aborted) {
-          return null;
-        }
-        if (!isSafeMediaUrl(issued.url) || !isSafeMediaUrl(issued.downloadUrl)) {
-          setDrawerMediaError('媒体安全预览地址校验失败，请重试。');
-          return null;
-        }
-        setDrawerMediaTicket(issued);
-        return issued;
-      } catch (err: unknown) {
-        if (sessionGenRef.current !== reqGen || controller.signal.aborted || isAbortError(err)) {
-          return null;
-        }
-        if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
-          return null;
-        }
-        setDrawerMediaError(formatUserFacingError(err));
-        return null;
-      } finally {
-        if (drawerTicketAbortRef.current === controller) {
-          drawerTicketAbortRef.current = null;
-        }
-        if (sessionGenRef.current === reqGen) {
-          setDrawerMediaLoading(false);
-        }
-      }
-    },
-    [handleUnauthorized, token],
-  );
-
-  useEffect(() => {
-    const attachment = previewItem?.attachment ?? null;
-    if (attachment === null) {
-      drawerTicketAbortRef.current?.abort();
-      drawerTicketAbortRef.current = null;
-      setDrawerMediaTicket(null);
-      setDrawerMediaError(null);
-      setDrawerMediaLoading(false);
-      return;
-    }
-    void fetchDrawerMediaTicket(attachment.attachmentId);
-    return () => {
-      drawerTicketAbortRef.current?.abort();
-      drawerTicketAbortRef.current = null;
-    };
-  }, [previewItem, fetchDrawerMediaTicket]);
 
   // Derived task display data
   const taskPendingApprovals = useMemo(
@@ -1228,19 +1228,20 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
           return;
         }
         if (isCompanyStoppedError(err)) {
+          markGuardStale();
           setTaskNotice({
             tone: 'warning',
             text: '工作空间已触发紧急暂停，已刷新最新状态。',
           });
-          await refreshCore();
           return;
         }
         if (isConflictCasError(err)) {
+          markGuardStale();
           setTaskNotice({
             tone: 'warning',
             text: '任务状态已更新，已自动刷新最新进度，请确认后再操作。',
           });
-          await forceReloadTask();
+          await reloadTaskDetailsAndDeliverables();
           return;
         }
         setTaskNotice({
@@ -1260,8 +1261,9 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
       effectiveVersion,
       forceReloadTask,
       handleUnauthorized,
+      markGuardStale,
       mutationsDisabledByGuard,
-      refreshCore,
+      reloadTaskDetailsAndDeliverables,
       resolvedTaskId,
       taskActionBusy,
       token,
@@ -1331,19 +1333,20 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
           return;
         }
         if (isCompanyStoppedError(err)) {
+          markGuardStale();
           setTaskNotice({
             tone: 'warning',
             text: '工作空间已触发紧急暂停，已刷新最新状态。',
           });
-          await refreshCore();
           return;
         }
         if (isConflictCasError(err)) {
+          markGuardStale();
           setTaskNotice({
             tone: 'warning',
             text: '任务版本已发生变化，已自动刷新最新状态，请核对后再试。',
           });
-          await forceReloadTask();
+          await reloadTaskDetailsAndDeliverables();
           return;
         }
         setTaskNotice({
@@ -1363,8 +1366,9 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
       effectiveVersion,
       forceReloadTask,
       handleUnauthorized,
+      markGuardStale,
       mutationsDisabledByGuard,
-      refreshCore,
+      reloadTaskDetailsAndDeliverables,
       resolvedTaskId,
       taskActionBusy,
       token,
@@ -1423,19 +1427,20 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
       }
       setCancelDialogOpen(false);
       if (isCompanyStoppedError(err)) {
+        markGuardStale();
         setTaskNotice({
           tone: 'warning',
           text: '工作空间已触发紧急暂停，已刷新最新状态。',
         });
-        await refreshCore();
         return;
       }
       if (isConflictCasError(err)) {
+        markGuardStale();
         setTaskNotice({
           tone: 'warning',
           text: '任务状态已发生变化，已自动刷新最新进度，请确认后再决定是否取消。',
         });
-        await forceReloadTask();
+        await reloadTaskDetailsAndDeliverables();
         return;
       }
       setTaskNotice({
@@ -1455,8 +1460,9 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
     effectiveVersion,
     forceReloadTask,
     handleUnauthorized,
+    markGuardStale,
     mutationsDisabledByGuard,
-    refreshCore,
+    reloadTaskDetailsAndDeliverables,
     resolvedTaskId,
     taskActionBusy,
     token,
@@ -1466,6 +1472,9 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
 
   const handleVerifyStep = useCallback(
     async (step: TaskDeliverableStepUserDto, verdict: 'PASS' | 'RETRY' | 'FAIL'): Promise<void> => {
+      if (revalidatingDeliverables || initialFetching) {
+        return;
+      }
       if (
         mutationsDisabledByGuard ||
         verifyingStepId !== null ||
@@ -1534,6 +1543,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
           return;
         }
         if (isCompanyStoppedError(err)) {
+          markGuardStale();
           setVerifyNoticeByStep((prev) => ({
             ...prev,
             [step.stepId]: {
@@ -1541,12 +1551,12 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
               text: '工作空间已触发紧急暂停，已刷新最新状态。',
             },
           }));
-          await refreshCore();
           return;
         }
         // INV-3: On 409 CONFLICT_CAS, refresh deliverables, clear pending verdict state,
         // and display stale-result notice requiring fresh human confirmation.
         if (isConflictCasError(err)) {
+          markGuardStale();
           setVerifyNotesByStep((prev) => {
             if (!(step.stepId in prev)) {
               return prev;
@@ -1562,7 +1572,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
               text: '该步骤的交付成果已更新（版本冲突），已为你自动刷新最新内容。请重新审阅最新成果后再确认验收决定。',
             },
           }));
-          await forceReloadTask();
+          await reloadTaskDetailsAndDeliverables();
           return;
         }
         setVerifyNoticeByStep((prev) => ({
@@ -1584,8 +1594,11 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
     [
       forceReloadTask,
       handleUnauthorized,
+      initialFetching,
+      markGuardStale,
       mutationsDisabledByGuard,
-      refreshCore,
+      reloadTaskDetailsAndDeliverables,
+      revalidatingDeliverables,
       taskActionBusy,
       token,
       verifyNotesByStep,
@@ -1659,6 +1672,9 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
             handleUnauthorized();
             return;
           }
+          if (isCompanyStoppedError(err) || isConflictCasError(err)) {
+            markGuardStale();
+          }
           setClarUploadsById((prev) => ({
             ...prev,
             [clarId]: (prev[clarId] ?? []).map((item) =>
@@ -1674,7 +1690,14 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
         }
       }
     },
-    [handleUnauthorized, mutationsDisabledByGuard, resolvedTaskId, session?.kind, token],
+    [
+      handleUnauthorized,
+      markGuardStale,
+      mutationsDisabledByGuard,
+      resolvedTaskId,
+      session?.kind,
+      token,
+    ],
   );
 
   const handleRemoveClarUpload = useCallback((clarId: string, localId: string) => {
@@ -1774,19 +1797,20 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
           return;
         }
         if (isCompanyStoppedError(err)) {
+          markGuardStale();
           setClarErrorById((prev) => ({
             ...prev,
             [clarId]: '工作空间已触发紧急暂停，已刷新最新状态。',
           }));
-          await refreshCore();
           return;
         }
         if (isConflictCasError(err)) {
+          markGuardStale();
           setClarErrorById((prev) => ({
             ...prev,
             [clarId]: '该澄清问题状态已更新，已为你刷新最新进展。',
           }));
-          await forceReloadTask();
+          await reloadTaskDetailsAndDeliverables();
           return;
         }
         // Server 403 / 404 handled strictly inline without signing out (INV-1)
@@ -1809,8 +1833,9 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
       clarUploadsById,
       forceReloadTask,
       handleUnauthorized,
+      markGuardStale,
       mutationsDisabledByGuard,
-      refreshCore,
+      reloadTaskDetailsAndDeliverables,
       session?.kind,
       token,
     ],
@@ -1964,6 +1989,8 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
         const hasResultId = step.resultId !== null && step.resultId.trim().length > 0;
         const verifyButtonsDisabled =
           !hasResultId ||
+          revalidatingDeliverables ||
+          initialFetching ||
           mutationsDisabledByGuard ||
           verifyingStepId !== null ||
           taskActionBusy;
@@ -2245,6 +2272,12 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
                     </p>
                   )}
 
+                  {(revalidatingDeliverables || initialFetching) && (
+                    <p className="td-muted-note" role="status">
+                      正在校验最新成果与验收凭据，完成后即可提交验收决定…
+                    </p>
+                  )}
+
                   <Textarea
                     label="验收说明或修改意见（选填）"
                     rows={3}
@@ -2349,9 +2382,11 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
     handleOpenMediaPreviewByAttachment,
     handleUnauthorized,
     handleVerifyStep,
+    initialFetching,
     mutationsDisabledByGuard,
     navigate,
     resolvedTaskId,
+    revalidatingDeliverables,
     sessionGen,
     task?.steps,
     taskActionBusy,
@@ -3358,46 +3393,25 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
         {...(previewItem !== null ? { subtitle: `所属阶段：${previewItem.stepTitle}` } : {})}
         width="lg"
       >
-        {previewItem !== null && (
-          <FilePreview
-            kind={previewItem.kind}
-            title={previewItem.title}
-            textContent={previewItem.textContent}
-            mediaUrl={previewItem.attachment !== null ? (drawerMediaTicket?.url ?? null) : null}
-            mimeType={previewItem.attachment?.mimeType ?? null}
-            fileSizeBytes={previewItem.attachment?.byteLength ?? null}
-            loading={previewItem.attachment !== null && drawerMediaLoading}
-            error={previewItem.attachment !== null ? drawerMediaError : null}
-            {...(previewItem.attachment !== null
-              ? {
-                  onRetry: () => {
-                    if (previewItem.attachment !== null) {
-                      void fetchDrawerMediaTicket(previewItem.attachment.attachmentId);
-                    }
-                  },
-                }
-              : {})}
-            {...(previewItem.attachment !== null ||
-            (previewItem.textContent !== null && previewItem.textContent.trim().length > 0)
-              ? {
-                  onDownload: () => {
-                    if (
-                      previewItem.attachment !== null &&
-                      isTicketFresh(drawerMediaTicket) &&
-                      isSafeMediaUrl(drawerMediaTicket.downloadUrl)
-                    ) {
-                      triggerUrlDownload(
-                        drawerMediaTicket.downloadUrl,
-                        previewItem.attachment.filename,
-                      );
-                      return;
-                    }
-                    handleDownloadDeliverable(previewItem);
-                  },
-                }
-              : {})}
-          />
-        )}
+        {previewItem !== null &&
+          (previewItem.attachment !== null ? (
+            <MediaTicketPreview
+              attachment={previewItem.attachment}
+              kind={previewItem.kind}
+              title={previewItem.title}
+            />
+          ) : (
+            <FilePreview
+              kind={previewItem.kind}
+              title={previewItem.title}
+              textContent={previewItem.textContent}
+              {...(previewItem.textContent !== null && previewItem.textContent.trim().length > 0
+                ? {
+                    onDownload: () => handleDownloadDeliverable(previewItem),
+                  }
+                : {})}
+            />
+          ))}
       </Drawer>
     </div>
   );
