@@ -1,9 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import type { TaskDeliverablesUserDto, TaskDto } from '../../api';
+import {
+  formatUserFacingError,
+  listFounderThreadsApi,
+  OpcApiError,
+  type FounderTaskThreadItemDto,
+  type TaskDeliverablesUserDto,
+  type TaskDto,
+} from '../../api';
+import { isUnauthorizedApiError, useAuth } from '../../app/providers/AuthProvider';
 import { useWorkspaceData } from '../../app/providers/WorkspaceDataProvider';
 import { MY_TASK_FILTER_BUCKETS, useRouter } from '../../app/router';
 import type { SemanticTone } from '../../design-system/colors';
 import {
+  Badge,
   Button,
   EmptyState,
   ErrorState,
@@ -19,7 +28,9 @@ import {
   MY_TASK_FILTER_LABELS,
   buildTaskFingerprint,
   classifyTaskBucket,
+  formatRelativeTime,
   isTerminalStatus,
+  mapRawStatus,
   type MyTaskFilterBucket,
 } from '../../design-system/status/status-map';
 import './tasks.css';
@@ -29,6 +40,8 @@ export interface MyTasksPageProps {
 }
 
 type TaskSortKey = 'updated_desc' | 'created_desc' | 'priority_desc' | 'status';
+
+const ARCHIVE_SEARCH_PAGE_SIZE = 20;
 
 const SORT_OPTIONS: readonly SelectOption[] = [
   { value: 'updated_desc', label: '最近更新' },
@@ -130,8 +143,16 @@ function pickDeliverableSummary(deliverables: TaskDeliverablesUserDto | undefine
   return null;
 }
 
+function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === 'AbortError') ||
+    (err instanceof Error && err.name === 'AbortError')
+  );
+}
+
 export function MyTasksPage({ filter: propFilter }: MyTasksPageProps) {
   const { route, navigate } = useRouter();
+  const { token, sessionGen, handleUnauthorized, getLiveSessionGen } = useAuth();
   const {
     overview,
     approvals,
@@ -151,6 +172,55 @@ export function MyTasksPage({ filter: propFilter }: MyTasksPageProps) {
   const [jumpTaskId, setJumpTaskId] = useState<string>('');
   const [jumpError, setJumpError] = useState<string | null>(null);
   const jumpPanelRef = useRef<HTMLDivElement | null>(null);
+
+  // Full-archive paginated thread search state (Audit 2 F-001)
+  const [archiveQueryInput, setArchiveQueryInput] = useState<string>('');
+  const [activeArchiveQuery, setActiveArchiveQuery] = useState<string>('');
+  const [archiveItems, setArchiveItems] = useState<readonly FounderTaskThreadItemDto[]>([]);
+  const [archiveTotal, setArchiveTotal] = useState<number>(0);
+  const [archiveOffset, setArchiveOffset] = useState<number>(0);
+  const [archiveHasMore, setArchiveHasMore] = useState<boolean>(false);
+  const [archiveLoading, setArchiveLoading] = useState<boolean>(false);
+  const [archiveLoadingMore, setArchiveLoadingMore] = useState<boolean>(false);
+  const [archiveError, setArchiveError] = useState<string | null>(null);
+  const [archiveForbidden, setArchiveForbidden] = useState<boolean>(false);
+  const [archiveSearched, setArchiveSearched] = useState<boolean>(false);
+
+  const isMountedRef = useRef<boolean>(true);
+  const manualHydrationAbortRef = useRef<AbortController | null>(null);
+  const archiveAbortRef = useRef<AbortController | null>(null);
+  const archiveReqSeqRef = useRef<number>(0);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      manualHydrationAbortRef.current?.abort();
+      manualHydrationAbortRef.current = null;
+      archiveAbortRef.current?.abort();
+      archiveAbortRef.current = null;
+      archiveReqSeqRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    manualHydrationAbortRef.current?.abort();
+    manualHydrationAbortRef.current = null;
+    archiveAbortRef.current?.abort();
+    archiveAbortRef.current = null;
+    archiveReqSeqRef.current += 1;
+    setArchiveQueryInput('');
+    setActiveArchiveQuery('');
+    setArchiveItems([]);
+    setArchiveTotal(0);
+    setArchiveOffset(0);
+    setArchiveHasMore(false);
+    setArchiveLoading(false);
+    setArchiveLoadingMore(false);
+    setArchiveError(null);
+    setArchiveForbidden(false);
+    setArchiveSearched(false);
+  }, [sessionGen]);
 
   const activeFilter: MyTaskFilterBucket =
     route.space === 'workspace' && route.page === 'tasks'
@@ -184,8 +254,12 @@ export function MyTasksPage({ filter: propFilter }: MyTasksPageProps) {
     if (ids.length === 0) {
       return;
     }
-    void hydrateTasksDeliverables(ids);
-  }, [hydrationCandidates.signature, hydrateTasksDeliverables]);
+    const controller = new AbortController();
+    void hydrateTasksDeliverables(ids, { signal: controller.signal });
+    return () => {
+      controller.abort();
+    };
+  }, [hydrationCandidates.signature, hydrateTasksDeliverables, sessionGen]);
 
   // Deterministic 7-bucket classification & live counts
   const classifiedTasks = useMemo(() => {
@@ -333,7 +407,333 @@ export function MyTasksPage({ filter: propFilter }: MyTasksPageProps) {
     }
   }, [activeFilter, navigate]);
 
+  const handleRefreshAll = useCallback((): void => {
+    const reqGen = getLiveSessionGen();
+    manualHydrationAbortRef.current?.abort();
+    const controller = new AbortController();
+    manualHydrationAbortRef.current = controller;
+    void refreshCore(reqGen).then(() => {
+      if (
+        !isMountedRef.current ||
+        controller.signal.aborted ||
+        getLiveSessionGen() !== reqGen
+      ) {
+        return;
+      }
+      const ids = hydrationCandidateIdsRef.current;
+      if (ids.length > 0) {
+        void hydrateTasksDeliverables(ids, { force: true, signal: controller.signal });
+      }
+    });
+  }, [getLiveSessionGen, hydrateTasksDeliverables, refreshCore]);
+
+  const runArchiveSearch = useCallback(
+    async (query: string, offset: number, append: boolean): Promise<void> => {
+      const reqGen = getLiveSessionGen();
+      if (token.trim().length === 0) {
+        return;
+      }
+      const trimmedQuery = query.trim();
+      const seq = ++archiveReqSeqRef.current;
+      archiveAbortRef.current?.abort();
+      const controller = new AbortController();
+      archiveAbortRef.current = controller;
+
+      if (append) {
+        setArchiveLoadingMore(true);
+      } else {
+        setArchiveLoading(true);
+        setActiveArchiveQuery(trimmedQuery);
+      }
+      setArchiveError(null);
+      setArchiveForbidden(false);
+
+      try {
+        const res = await listFounderThreadsApi(token, {
+          ...(trimmedQuery.length > 0 ? { q: trimmedQuery } : {}),
+          limit: ARCHIVE_SEARCH_PAGE_SIZE,
+          offset,
+          signal: controller.signal,
+        });
+        if (
+          !isMountedRef.current ||
+          controller.signal.aborted ||
+          getLiveSessionGen() !== reqGen ||
+          seq !== archiveReqSeqRef.current
+        ) {
+          return;
+        }
+        setArchiveSearched(true);
+        setArchiveTotal(res.totalTasks);
+        setArchiveOffset(offset);
+        setArchiveHasMore(res.hasMore);
+        setArchiveItems((prev) => {
+          if (!append) {
+            return res.taskThreads;
+          }
+          const seen = new Set(prev.map((item) => item.taskId));
+          const merged = [...prev];
+          for (const item of res.taskThreads) {
+            if (!seen.has(item.taskId)) {
+              seen.add(item.taskId);
+              merged.push(item);
+            }
+          }
+          return merged;
+        });
+      } catch (err: unknown) {
+        if (
+          !isMountedRef.current ||
+          controller.signal.aborted ||
+          isAbortError(err) ||
+          getLiveSessionGen() !== reqGen ||
+          seq !== archiveReqSeqRef.current
+        ) {
+          return;
+        }
+        if (isUnauthorizedApiError(err)) {
+          handleUnauthorized(undefined, reqGen);
+          return;
+        }
+        if (
+          err instanceof OpcApiError &&
+          (err.status === 403 || err.code === 'FORBIDDEN')
+        ) {
+          setArchiveForbidden(true);
+          setArchiveError(
+            '当前账号无权执行跨全量任务会话检索（HTTP 403，需人工负责人会话权限），您的登录会话保持有效。',
+          );
+          return;
+        }
+        setArchiveError(formatUserFacingError(err));
+      } finally {
+        if (archiveAbortRef.current === controller) {
+          archiveAbortRef.current = null;
+        }
+        if (
+          isMountedRef.current &&
+          getLiveSessionGen() === reqGen &&
+          seq === archiveReqSeqRef.current
+        ) {
+          setArchiveLoading(false);
+          setArchiveLoadingMore(false);
+        }
+      }
+    },
+    [getLiveSessionGen, handleUnauthorized, token],
+  );
+
+  const handleArchiveSubmit = useCallback(
+    (event: FormEvent<HTMLFormElement>) => {
+      event.preventDefault();
+      void runArchiveSearch(archiveQueryInput, 0, false);
+    },
+    [archiveQueryInput, runArchiveSearch],
+  );
+
+  const handleArchiveClear = useCallback(() => {
+    archiveAbortRef.current?.abort();
+    archiveAbortRef.current = null;
+    archiveReqSeqRef.current += 1;
+    setArchiveQueryInput('');
+    setActiveArchiveQuery('');
+    setArchiveItems([]);
+    setArchiveTotal(0);
+    setArchiveOffset(0);
+    setArchiveHasMore(false);
+    setArchiveLoading(false);
+    setArchiveLoadingMore(false);
+    setArchiveError(null);
+    setArchiveForbidden(false);
+    setArchiveSearched(false);
+  }, []);
+
   const hasActiveFilters = searchQuery.trim().length > 0 || activeFilter !== 'all';
+
+  const archiveSearchSection = (
+    <section className="tasks-controls-card" aria-label="跨全量任务会话分页检索">
+      <div className="td-section-header">
+        <div>
+          <h2 className="td-section-title">跨全量任务会话分页检索</h2>
+          <p className="tasks-jump-hint">
+            支持按标题或目标关键词检索超出前 100 项快照范围的全部历史任务并分页加载（每页 20 项）。
+          </p>
+        </div>
+        {archiveSearched && !archiveLoading && (
+          <span className="td-section-meta">
+            共匹配 {archiveTotal} 项 · 已加载 {archiveItems.length} 项
+          </span>
+        )}
+      </div>
+
+      <form className="tasks-jump-form" onSubmit={handleArchiveSubmit} noValidate>
+        <div className="tasks-jump-input">
+          <Input
+            label="全量任务关键词"
+            type="search"
+            value={archiveQueryInput}
+            onChange={(event) => setArchiveQueryInput(event.target.value)}
+            placeholder="输入任务标题或目标关键词，留空可分页浏览全量任务…"
+            aria-label="跨全量任务会话分页检索关键词"
+          />
+        </div>
+        <Button
+          type="submit"
+          variant="primary"
+          size="md"
+          loading={archiveLoading}
+          disabled={archiveLoading || archiveLoadingMore}
+        >
+          搜索全量任务
+        </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          size="md"
+          disabled={
+            archiveLoading ||
+            archiveLoadingMore ||
+            (archiveQueryInput.length === 0 &&
+              !archiveSearched &&
+              archiveError === null &&
+              archiveItems.length === 0)
+          }
+          onClick={handleArchiveClear}
+        >
+          清空
+        </Button>
+      </form>
+
+      {archiveError !== null && (
+        <ErrorState
+          compact
+          title={archiveForbidden ? '全量检索权限受限' : '全量任务检索失败'}
+          message={archiveError}
+          {...(!archiveForbidden
+            ? { onRetry: () => void runArchiveSearch(activeArchiveQuery, 0, false) }
+            : {})}
+        />
+      )}
+
+      {archiveLoading && archiveItems.length === 0 ? (
+        <LoadingState compact label="正在全量检索任务会话…" />
+      ) : archiveSearched && archiveItems.length === 0 && archiveError === null ? (
+        <EmptyState
+          compact
+          title="未检索到匹配的任务会话"
+          description="请尝试更换关键词，或清空关键词后点击「搜索全量任务」浏览全量记录。"
+        />
+      ) : archiveItems.length > 0 ? (
+        <>
+          <ul
+            className="td-superseded-list"
+            style={{ marginTop: 0, paddingTop: 0, borderTop: 'none' }}
+            aria-label="跨全量任务会话检索结果"
+          >
+            {archiveItems.map((item) => {
+              const hasTaskId =
+                (item.taskId as string | null) !== null && item.taskId.trim().length > 0;
+              const statusDisplay = mapRawStatus(item.status);
+              const trimmedBusiness = item.businessStatus.trim();
+              const statusLabel =
+                trimmedBusiness.length > 0 && /[\u4e00-\u9fa5]/.test(trimmedBusiness)
+                  ? trimmedBusiness
+                  : statusDisplay.userLabel;
+
+              return (
+                <li key={item.taskId} className="td-superseded-item">
+                  <button
+                    type="button"
+                    disabled={!hasTaskId}
+                    onClick={() => {
+                      if (hasTaskId) {
+                        navigate({ space: 'workspace', page: 'task-detail', taskId: item.taskId });
+                      }
+                    }}
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 'var(--ds-space-2)',
+                      flex: '1 1 240px',
+                      minWidth: 0,
+                      padding: 0,
+                      border: 'none',
+                      background: 'transparent',
+                      color: 'inherit',
+                      font: 'inherit',
+                      textAlign: 'left',
+                      cursor: hasTaskId ? 'pointer' : 'default',
+                    }}
+                  >
+                    <span className="td-superseded-title" style={{ color: 'var(--ds-text-primary)', fontWeight: 500 }}>
+                      {item.title}
+                    </span>
+                    <span className="td-superseded-meta">
+                      {item.status.trim().length > 0 && (
+                        <Badge tone={statusDisplay.tone} size="sm" dot>
+                          {statusLabel}
+                        </Badge>
+                      )}
+                      <span>更新于 {formatRelativeTime(item.updatedAtIso)}</span>
+                    </span>
+                  </button>
+
+                  <div className="td-actions-group">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={
+                        (item.threadId === null || item.threadId.trim().length === 0) && !hasTaskId
+                      }
+                      onClick={() => {
+                        if (item.threadId !== null && item.threadId.trim().length > 0) {
+                          navigate({
+                            space: 'workspace',
+                            page: 'conversations',
+                            threadId: item.threadId,
+                          });
+                        } else if (hasTaskId) {
+                          navigate({
+                            space: 'workspace',
+                            page: 'conversations',
+                            taskId: item.taskId,
+                          });
+                        }
+                      }}
+                    >
+                      进入对话
+                    </Button>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+
+          {archiveHasMore && (
+            <div style={{ display: 'flex', justifyContent: 'center' }}>
+              <Button
+                variant="secondary"
+                size="sm"
+                loading={archiveLoadingMore}
+                disabled={archiveLoading || archiveLoadingMore}
+                onClick={() =>
+                  void runArchiveSearch(
+                    activeArchiveQuery,
+                    archiveOffset + ARCHIVE_SEARCH_PAGE_SIZE,
+                    true,
+                  )
+                }
+              >
+                加载更多
+              </Button>
+            </div>
+          )}
+        </>
+      ) : null}
+    </section>
+  );
 
   return (
     <div className="tasks-page">
@@ -350,7 +750,7 @@ export function MyTasksPage({ filter: propFilter }: MyTasksPageProps) {
             variant="secondary"
             size="md"
             loading={refreshing}
-            onClick={() => void refreshCore()}
+            onClick={handleRefreshAll}
           >
             刷新
           </Button>
@@ -362,17 +762,20 @@ export function MyTasksPage({ filter: propFilter }: MyTasksPageProps) {
 
       {/* Top-level permission / core fetch states */}
       {coreForbidden ? (
-        <ErrorState
-          title="暂无任务列表查看权限"
-          message={coreError ?? '当前账号缺少查看工作区任务概览的权限，请联系管理员确认授权。'}
-          onRetry={() => void refreshCore()}
-          retryLabel="重新检查权限"
-        />
+        <>
+          <ErrorState
+            title="暂无任务列表查看权限"
+            message={coreError ?? '当前账号缺少查看工作区任务概览的权限，请联系管理员确认授权。'}
+            onRetry={() => void refreshCore(getLiveSessionGen())}
+            retryLabel="重新检查权限"
+          />
+          {archiveSearchSection}
+        </>
       ) : overview === null && coreError !== null ? (
         <ErrorState
           title="任务列表加载失败"
           message={coreError}
-          onRetry={() => void refreshCore()}
+          onRetry={() => void refreshCore(getLiveSessionGen())}
         />
       ) : overview === null ? (
         <LoadingState label="正在加载我的任务列表…" rows={4} />
@@ -383,7 +786,7 @@ export function MyTasksPage({ filter: propFilter }: MyTasksPageProps) {
               compact
               title="状态同步提醒"
               message={coreError}
-              onRetry={() => void refreshCore()}
+              onRetry={() => void refreshCore(getLiveSessionGen())}
             />
           )}
 
@@ -394,7 +797,7 @@ export function MyTasksPage({ filter: propFilter }: MyTasksPageProps) {
                   当前展示按优先级与创建时间排序的前 100 项任务
                 </span>
                 <span>
-                  如需查看超出当前快照范围的历史或低优先级任务，可通过「按任务 ID 直达」直接打开对应任务详情。
+                  如需查看超出当前快照范围的历史或低优先级任务，可通过「按任务 ID 直达」或下方「跨全量任务会话分页检索」查找并打开对应任务详情。
                 </span>
               </div>
               <div className="tasks-notice-actions">
@@ -526,6 +929,8 @@ export function MyTasksPage({ filter: propFilter }: MyTasksPageProps) {
               </div>
             )}
           </section>
+
+          {archiveSearchSection}
 
           <div className="tasks-result-meta">
             <span>

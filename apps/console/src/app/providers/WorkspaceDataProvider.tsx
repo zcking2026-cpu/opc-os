@@ -33,6 +33,18 @@ export interface GuardUpdateInput {
   readonly recoveryEpoch: number;
 }
 
+interface GuardEpochPair {
+  readonly stopEpoch: number;
+  readonly recoveryEpoch: number;
+}
+
+function isEpochOlder(incoming: GuardEpochPair, latest: GuardEpochPair): boolean {
+  return (
+    incoming.recoveryEpoch < latest.recoveryEpoch ||
+    (incoming.recoveryEpoch === latest.recoveryEpoch && incoming.stopEpoch < latest.stopEpoch)
+  );
+}
+
 export interface LoadTaskResourceOptions {
   readonly force?: boolean;
   readonly signal?: AbortSignal;
@@ -98,9 +110,9 @@ export interface WorkspaceDataContextValue {
   readonly refreshing: boolean;
   readonly overviewRefreshSeq: number;
 
-  readonly refreshCore: () => Promise<void>;
-  readonly markGuardStale: () => void;
-  readonly applyGuardUpdate: (update: GuardUpdateInput) => void;
+  readonly refreshCore: (expectedSessionGen?: number) => Promise<void>;
+  readonly markGuardStale: (expectedSessionGen?: number) => void;
+  readonly applyGuardUpdate: (update: GuardUpdateInput, expectedSessionGen?: number) => void;
 
   readonly userDeliverablesByTask: Readonly<Record<string, TaskDeliverablesUserDto>>;
   readonly opsDeliverablesByTask: Readonly<Record<string, TaskDeliverablesOpsDto>>;
@@ -124,11 +136,11 @@ export interface WorkspaceDataContextValue {
 
   readonly hydrateTasksDeliverables: (
     taskIds: readonly string[],
-    opts?: { readonly force?: boolean },
+    opts?: { readonly force?: boolean; readonly signal?: AbortSignal | undefined },
   ) => Promise<void>;
   readonly hydrateUserDeliverables: (
     taskIds: readonly string[],
-    options?: { readonly force?: boolean },
+    options?: { readonly force?: boolean; readonly signal?: AbortSignal | undefined },
   ) => Promise<void>;
   readonly hydrationProgress: HydrationProgress;
   readonly clarificationCountByTask: Readonly<Record<string, number>>;
@@ -149,11 +161,27 @@ interface CachedResourceEntry<T> {
   readonly overviewRefreshSeq: number;
 }
 
-interface SemaphoreWaiter {
-  readonly resolve: () => void;
-  readonly reject: (reason?: unknown) => void;
-  readonly signal: AbortSignal;
-  readonly onAbort: () => void;
+interface DiscoveryTaskEntry {
+  readonly taskId: string;
+  readonly reqSessionGen: number;
+  readonly reqCacheEpoch: number;
+  readonly reqKeyGen: number;
+  force: boolean;
+  state: 'queued' | 'running' | 'done';
+  readonly callers: Set<AbortSignal | null>;
+  readonly signalListeners: Map<AbortSignal, () => void>;
+  readonly controller: AbortController;
+  queuedRevalDone: (() => void) | null;
+  readonly resolvePromise: () => void;
+  readonly promise: Promise<void>;
+}
+
+function cleanupDiscoveryEntryListeners(entry: DiscoveryTaskEntry): void {
+  for (const [signal, onAbort] of entry.signalListeners.entries()) {
+    signal.removeEventListener('abort', onAbort);
+  }
+  entry.signalListeners.clear();
+  entry.callers.clear();
 }
 
 const ACTIVE_POLL_INTERVAL_MS = 5_000;
@@ -371,7 +399,8 @@ export interface WorkspaceDataProviderProps {
 }
 
 export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) {
-  const { token, session, authStatus, sessionGen, handleUnauthorized } = useAuth();
+  const { token, session, authStatus, sessionGen, getLiveSessionGen, handleUnauthorized } =
+    useAuth();
 
   // Core state
   const [overview, setOverview] = useState<OverviewDto | null>(null);
@@ -435,6 +464,8 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
   // Monotonic guards & AbortControllers
   const coreReqSeqRef = useRef<number>(0);
   const coreAbortRef = useRef<AbortController | null>(null);
+  const latestGuardEpochRef = useRef<GuardEpochPair | null>(null);
+  const latestGuardStoppedRef = useRef<boolean | null>(null);
   const cacheEpochRef = useRef<number>(0);
   const resourceAbortRef = useRef<AbortController>(new AbortController());
 
@@ -459,11 +490,8 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
 
   // Bounded cross-task hydration semaphore & batch state (max 4 concurrent requests)
   const activeHydrationSlotsRef = useRef<number>(0);
-  const hydrationWaitQueueRef = useRef<SemaphoreWaiter[]>([]);
-  const hydrationQueuedForceRef = useRef<Map<string, boolean>>(new Map());
-  const hydrationQueuedPromisesRef = useRef<Map<string, Promise<void>>>(new Map());
-  const hydrationQueuedDoneRef = useRef<Map<string, () => void>>(new Map());
-  const hydrationExecutingCountRef = useRef<Map<string, number>>(new Map());
+  const discoveryEntriesRef = useRef<Map<string, DiscoveryTaskEntry>>(new Map());
+  const discoveryWaitQueueRef = useRef<DiscoveryTaskEntry[]>([]);
   const deliverableRevalCountRef = useRef<Map<string, number>>(new Map());
   const hydrationCountsRef = useRef<{ checked: number; total: number; pending: number }>({
     checked: 0,
@@ -487,6 +515,7 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
         }
         finished = true;
         if (
+          getLiveSessionGen() !== reqSessionGen ||
           authRef.current.sessionGen !== reqSessionGen ||
           cacheEpochRef.current !== reqCacheEpoch
         ) {
@@ -501,7 +530,7 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
         }
       };
     },
-    [],
+    [getLiveSessionGen],
   );
 
   const upsertPendingChatSend = useCallback((entry: SessionPendingChatSend): void => {
@@ -596,58 +625,25 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
     [],
   );
 
-  const drainHydrationWaitQueue = useCallback((reason: string) => {
-    const waiters = hydrationWaitQueueRef.current;
-    hydrationWaitQueueRef.current = [];
-    for (const waiter of waiters) {
-      waiter.signal.removeEventListener('abort', waiter.onAbort);
-      waiter.reject(new DOMException(reason, 'AbortError'));
-    }
-  }, []);
+  const abortAllDiscoveryEntries = useCallback((reason: string) => {
+    const entries = Array.from(discoveryEntriesRef.current.values());
+    const queuedEntries = discoveryWaitQueueRef.current;
+    discoveryEntriesRef.current.clear();
+    discoveryWaitQueueRef.current = [];
 
-  const acquireHydrationSlot = useCallback(async (signal: AbortSignal): Promise<void> => {
-    if (signal.aborted) {
-      throw new DOMException('Hydration aborted', 'AbortError');
-    }
-    if (activeHydrationSlotsRef.current < MAX_HYDRATION_CONCURRENCY) {
-      activeHydrationSlotsRef.current += 1;
-      return;
-    }
-    await new Promise<void>((resolve, reject) => {
-      const waiter: SemaphoreWaiter = {
-        resolve,
-        reject,
-        signal,
-        onAbort: () => {
-          const idx = hydrationWaitQueueRef.current.indexOf(waiter);
-          if (idx >= 0) {
-            hydrationWaitQueueRef.current.splice(idx, 1);
-          }
-          reject(new DOMException('Hydration aborted', 'AbortError'));
-        },
-      };
-      signal.addEventListener('abort', waiter.onAbort, { once: true });
-      hydrationWaitQueueRef.current.push(waiter);
-    });
-  }, []);
-
-  const releaseHydrationSlot = useCallback(() => {
-    activeHydrationSlotsRef.current = Math.max(0, activeHydrationSlotsRef.current - 1);
-    while (
-      activeHydrationSlotsRef.current < MAX_HYDRATION_CONCURRENCY &&
-      hydrationWaitQueueRef.current.length > 0
-    ) {
-      const next = hydrationWaitQueueRef.current.shift();
-      if (next === undefined) {
-        break;
-      }
-      next.signal.removeEventListener('abort', next.onAbort);
-      if (next.signal.aborted) {
-        next.reject(new DOMException('Hydration aborted', 'AbortError'));
+    const seen = new Set<DiscoveryTaskEntry>();
+    for (const entry of [...entries, ...queuedEntries]) {
+      if (seen.has(entry)) {
         continue;
       }
-      activeHydrationSlotsRef.current += 1;
-      next.resolve();
+      seen.add(entry);
+      cleanupDiscoveryEntryListeners(entry);
+      if (entry.state !== 'done') {
+        entry.state = 'done';
+        entry.controller.abort(new DOMException(reason, 'AbortError'));
+      }
+      entry.queuedRevalDone = null;
+      entry.resolvePromise();
     }
   }, []);
 
@@ -656,7 +652,7 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
       cacheEpochRef.current += 1;
       resourceAbortRef.current.abort();
       resourceAbortRef.current = new AbortController();
-      drainHydrationWaitQueue(reason);
+      abortAllDiscoveryEntries(reason);
 
       userCacheRef.current.clear();
       opsCacheRef.current.clear();
@@ -666,10 +662,6 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
       inFlightOpsRef.current.clear();
       inFlightDetailRef.current.clear();
 
-      hydrationQueuedForceRef.current.clear();
-      hydrationQueuedPromisesRef.current.clear();
-      hydrationQueuedDoneRef.current.clear();
-      hydrationExecutingCountRef.current.clear();
       deliverableRevalCountRef.current.clear();
       hydrationCountsRef.current = { checked: 0, total: 0, pending: 0 };
 
@@ -680,7 +672,7 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
       setRevalidatingDeliverablesByTask(EMPTY_REVALIDATING_DELIVERABLES);
       setHydrationProgress(EMPTY_HYDRATION_PROGRESS);
     },
-    [drainHydrationWaitQueue],
+    [abortAllDiscoveryEntries],
   );
 
   const wipeAllSessionState = useCallback(() => {
@@ -689,6 +681,9 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
       coreAbortRef.current.abort();
       coreAbortRef.current = null;
     }
+
+    latestGuardEpochRef.current = null;
+    latestGuardStoppedRef.current = null;
 
     wipeResourceCaches('Session invalidated');
 
@@ -777,9 +772,9 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
         coreAbortRef.current = null;
       }
       resourceAbortRef.current.abort();
-      drainHydrationWaitQueue('WorkspaceDataProvider unmounted');
+      abortAllDiscoveryEntries('WorkspaceDataProvider unmounted');
     };
-  }, [drainHydrationWaitQueue]);
+  }, [abortAllDiscoveryEntries]);
 
   const getCurrentTaskFingerprint = useCallback((taskId: string): string => {
     const currentOverview = overviewRef.current;
@@ -854,164 +849,290 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
     [evictTaskAcrossAllAudiences],
   );
 
-  const refreshCore = useCallback(async (): Promise<void> => {
-    const {
-      token: reqToken,
-      session: reqSession,
-      authStatus: reqStatus,
-      sessionGen: reqSessionGen,
-    } = authRef.current;
+  const refreshCore = useCallback(
+    async (expectedSessionGen?: number): Promise<void> => {
+      const liveSessionGen = getLiveSessionGen();
+      if (expectedSessionGen !== undefined && expectedSessionGen !== liveSessionGen) {
+        return;
+      }
 
-    if (reqStatus !== 'authenticated' || reqSession === null || reqToken.length === 0) {
-      return;
-    }
-
-    if (coreAbortRef.current !== null) {
-      coreAbortRef.current.abort();
-    }
-    const controller = new AbortController();
-    coreAbortRef.current = controller;
-
-    const reqSeq = coreReqSeqRef.current + 1;
-    coreReqSeqRef.current = reqSeq;
-
-    setRefreshing(true);
-
-    try {
-      const [overviewResult, approvalsResult] = await Promise.allSettled([
-        fetchOverview(reqToken, controller.signal),
-        fetchPendingApprovals(reqToken, controller.signal),
-      ]);
+      const {
+        token: reqToken,
+        session: reqSession,
+        authStatus: reqStatus,
+        sessionGen: reqSessionGen,
+      } = authRef.current;
 
       if (
-        controller.signal.aborted ||
-        authRef.current.sessionGen !== reqSessionGen ||
-        coreReqSeqRef.current !== reqSeq
+        reqStatus !== 'authenticated' ||
+        reqSession === null ||
+        reqToken.length === 0 ||
+        reqSessionGen !== liveSessionGen
       ) {
         return;
       }
 
-      if (coreAbortRef.current === controller) {
+      if (coreAbortRef.current !== null) {
+        coreAbortRef.current.abort();
+      }
+      const controller = new AbortController();
+      coreAbortRef.current = controller;
+
+      const reqSeq = coreReqSeqRef.current + 1;
+      coreReqSeqRef.current = reqSeq;
+
+      setRefreshing(true);
+
+      let unauthorizedHandled = false;
+      const interceptImmediate401 = <T,>(promise: Promise<T>): Promise<T> =>
+        promise.catch((err: unknown) => {
+          if (
+            !unauthorizedHandled &&
+            !controller.signal.aborted &&
+            isUnauthorizedApiError(err) &&
+            getLiveSessionGen() === reqSessionGen &&
+            coreReqSeqRef.current === reqSeq
+          ) {
+            unauthorizedHandled = true;
+            controller.abort();
+            handleUnauthorized(undefined, reqSessionGen);
+          }
+          throw err;
+        });
+
+      try {
+        const [overviewResult, approvalsResult] = await Promise.allSettled([
+          interceptImmediate401(fetchOverview(reqToken, controller.signal)),
+          interceptImmediate401(fetchPendingApprovals(reqToken, controller.signal)),
+        ]);
+
+        if (unauthorizedHandled) {
+          if (coreAbortRef.current === controller) {
+            coreAbortRef.current = null;
+          }
+          return;
+        }
+
+        if (
+          controller.signal.aborted ||
+          getLiveSessionGen() !== reqSessionGen ||
+          authRef.current.sessionGen !== reqSessionGen ||
+          coreReqSeqRef.current !== reqSeq
+        ) {
+          return;
+        }
+
+        if (coreAbortRef.current === controller) {
+          coreAbortRef.current = null;
+        }
+
+        // Check Bearer 401 on either core request first
+        if (
+          (overviewResult.status === 'rejected' && isUnauthorizedApiError(overviewResult.reason)) ||
+          (approvalsResult.status === 'rejected' && isUnauthorizedApiError(approvalsResult.reason))
+        ) {
+          handleUnauthorized(undefined, reqSessionGen);
+          return;
+        }
+
+        // Check shared view.query 403 denial on either core request BEFORE committing overview
+        const forbiddenErr =
+          overviewResult.status === 'rejected' && isForbiddenApiError(overviewResult.reason)
+            ? overviewResult.reason
+            : approvalsResult.status === 'rejected' && isForbiddenApiError(approvalsResult.reason)
+              ? approvalsResult.reason
+              : null;
+        if (forbiddenErr !== null) {
+          sweepSharedViewQueryDenial(forbiddenErr);
+          return;
+        }
+
+        if (overviewResult.status === 'rejected') {
+          const err = overviewResult.reason;
+          // Transient error: enter guardState='error' to disable mutating controls while preserving
+          // last authorized read-only overview if already loaded. Do NOT clear guardStale here:
+          // guardStale clears ONLY when a fresh fetchOverview succeeds and commits.
+          setGuardState('error');
+          setCoreForbidden(false);
+          setCoreError(formatCoreErrorMessage(err));
+          return;
+        }
+
+        // Overview succeeded
+        const nextOverview = overviewResult.value;
+        const incomingEpoch: GuardEpochPair = {
+          stopEpoch: nextOverview.guard.stopEpoch,
+          recoveryEpoch: nextOverview.guard.recoveryEpoch,
+        };
+        const isStaleGuardEpoch =
+          latestGuardEpochRef.current !== null &&
+          isEpochOlder(incomingEpoch, latestGuardEpochRef.current);
+
+        const nextRefreshSeq = overviewRefreshSeqRef.current + 1;
+        const committedOverview: OverviewDto =
+          isStaleGuardEpoch && latestGuardEpochRef.current !== null
+            ? {
+                ...nextOverview,
+                guard: {
+                  ...nextOverview.guard,
+                  stopped: latestGuardStoppedRef.current ?? nextOverview.guard.stopped,
+                  stopEpoch: latestGuardEpochRef.current.stopEpoch,
+                  recoveryEpoch: latestGuardEpochRef.current.recoveryEpoch,
+                },
+              }
+            : nextOverview;
+
+        if (!isStaleGuardEpoch) {
+          latestGuardEpochRef.current = incomingEpoch;
+          latestGuardStoppedRef.current = nextOverview.guard.stopped;
+          guardStaleRef.current = false;
+          setGuardState(nextOverview.guard.stopped ? 'stopped' : 'active');
+          setGuardStale(false);
+          setStopEpoch(nextOverview.guard.stopEpoch);
+          setRecoveryEpoch(nextOverview.guard.recoveryEpoch);
+        }
+
+        overviewRef.current = committedOverview;
+        overviewRefreshSeqRef.current = nextRefreshSeq;
+
+        setOverview(committedOverview);
+        setCoreForbidden(false);
+        setOverviewRefreshSeq(nextRefreshSeq);
+        setLastRefreshedAt(new Date().toISOString());
+
+        if (approvalsResult.status === 'fulfilled') {
+          setApprovals(approvalsResult.value);
+          setCoreError(null);
+        } else {
+          setCoreError(formatCoreErrorMessage(approvalsResult.reason));
+        }
+      } finally {
+        if (
+          getLiveSessionGen() === reqSessionGen &&
+          authRef.current.sessionGen === reqSessionGen &&
+          coreReqSeqRef.current === reqSeq
+        ) {
+          setRefreshing(false);
+        }
+      }
+    },
+    [getLiveSessionGen, handleUnauthorized, sweepSharedViewQueryDenial],
+  );
+
+  const markGuardStale = useCallback(
+    (expectedSessionGen?: number): void => {
+      const liveSessionGen = getLiveSessionGen();
+      if (expectedSessionGen !== undefined && expectedSessionGen !== liveSessionGen) {
+        return;
+      }
+      const {
+        token: reqToken,
+        session: reqSession,
+        authStatus: reqStatus,
+        sessionGen: reqSessionGen,
+      } = authRef.current;
+      if (
+        reqStatus !== 'authenticated' ||
+        reqSession === null ||
+        reqToken.length === 0 ||
+        reqSessionGen !== liveSessionGen
+      ) {
+        return;
+      }
+      guardStaleRef.current = true;
+      setGuardStale(true);
+      void refreshCore(reqSessionGen);
+    },
+    [getLiveSessionGen, refreshCore],
+  );
+
+  const applyGuardUpdate = useCallback(
+    (update: GuardUpdateInput, expectedSessionGen?: number): void => {
+      const liveSessionGen = getLiveSessionGen();
+      if (expectedSessionGen !== undefined && expectedSessionGen !== liveSessionGen) {
+        return;
+      }
+      const {
+        token: reqToken,
+        session: reqSession,
+        authStatus: reqStatus,
+        sessionGen: reqSessionGen,
+      } = authRef.current;
+      if (
+        reqStatus !== 'authenticated' ||
+        reqSession === null ||
+        reqToken.length === 0 ||
+        reqSessionGen !== liveSessionGen
+      ) {
+        return;
+      }
+
+      const hasFiniteEpochs =
+        typeof update.stopEpoch === 'number' &&
+        Number.isFinite(update.stopEpoch) &&
+        typeof update.recoveryEpoch === 'number' &&
+        Number.isFinite(update.recoveryEpoch);
+
+      if (
+        latestGuardEpochRef.current !== null &&
+        hasFiniteEpochs &&
+        isEpochOlder(
+          { stopEpoch: update.stopEpoch, recoveryEpoch: update.recoveryEpoch },
+          latestGuardEpochRef.current,
+        )
+      ) {
+        void refreshCore(reqSessionGen);
+        return;
+      }
+
+      if (hasFiniteEpochs) {
+        latestGuardEpochRef.current = {
+          stopEpoch: update.stopEpoch,
+          recoveryEpoch: update.recoveryEpoch,
+        };
+        latestGuardStoppedRef.current = update.stopped;
+      }
+
+      // Cancel any pre-mutation core poll so a stale response can never revert the reconciled guard state.
+      coreReqSeqRef.current += 1;
+      if (coreAbortRef.current !== null) {
+        coreAbortRef.current.abort();
         coreAbortRef.current = null;
       }
 
-      // Check Bearer 401 on either core request first
-      if (
-        (overviewResult.status === 'rejected' && isUnauthorizedApiError(overviewResult.reason)) ||
-        (approvalsResult.status === 'rejected' && isUnauthorizedApiError(approvalsResult.reason))
-      ) {
-        handleUnauthorized();
-        return;
-      }
-
-      // Check shared view.query 403 denial on either core request BEFORE committing overview
-      const forbiddenErr =
-        overviewResult.status === 'rejected' && isForbiddenApiError(overviewResult.reason)
-          ? overviewResult.reason
-          : approvalsResult.status === 'rejected' && isForbiddenApiError(approvalsResult.reason)
-            ? approvalsResult.reason
-            : null;
-      if (forbiddenErr !== null) {
-        sweepSharedViewQueryDenial(forbiddenErr);
-        return;
-      }
-
-      if (overviewResult.status === 'rejected') {
-        const err = overviewResult.reason;
-        // Transient error: enter guardState='error' to disable mutating controls while preserving
-        // last authorized read-only overview if already loaded. Do NOT clear guardStale here:
-        // guardStale clears ONLY when a fresh fetchOverview succeeds and commits.
-        setGuardState('error');
-        setCoreForbidden(false);
-        setCoreError(formatCoreErrorMessage(err));
-        return;
-      }
-
-      // Overview succeeded
-      const nextOverview = overviewResult.value;
-      const nextRefreshSeq = overviewRefreshSeqRef.current + 1;
-      overviewRef.current = nextOverview;
-      overviewRefreshSeqRef.current = nextRefreshSeq;
       guardStaleRef.current = false;
-
-      setOverview(nextOverview);
-      setGuardState(nextOverview.guard.stopped ? 'stopped' : 'active');
+      setGuardState(update.stopped ? 'stopped' : 'active');
       setGuardStale(false);
-      setStopEpoch(nextOverview.guard.stopEpoch);
-      setRecoveryEpoch(nextOverview.guard.recoveryEpoch);
-      setCoreForbidden(false);
-      setOverviewRefreshSeq(nextRefreshSeq);
-      setLastRefreshedAt(new Date().toISOString());
+      setStopEpoch(update.stopEpoch);
+      setRecoveryEpoch(update.recoveryEpoch);
+      setRefreshing(false);
 
-      if (approvalsResult.status === 'fulfilled') {
-        setApprovals(approvalsResult.value);
-        setCoreError(null);
-      } else {
-        setCoreError(formatCoreErrorMessage(approvalsResult.reason));
-      }
-    } finally {
-      if (
-        authRef.current.sessionGen === reqSessionGen &&
-        coreReqSeqRef.current === reqSeq
-      ) {
-        setRefreshing(false);
-      }
-    }
-  }, [handleUnauthorized, sweepSharedViewQueryDenial]);
-
-  const markGuardStale = useCallback((): void => {
-    const {
-      token: reqToken,
-      session: reqSession,
-      authStatus: reqStatus,
-    } = authRef.current;
-    if (reqStatus !== 'authenticated' || reqSession === null || reqToken.length === 0) {
-      return;
-    }
-    guardStaleRef.current = true;
-    setGuardStale(true);
-    void refreshCore();
-  }, [refreshCore]);
-
-  const applyGuardUpdate = useCallback((update: GuardUpdateInput) => {
-    // Cancel any pre-mutation core poll so a stale response can never revert the reconciled guard state.
-    coreReqSeqRef.current += 1;
-    if (coreAbortRef.current !== null) {
-      coreAbortRef.current.abort();
-      coreAbortRef.current = null;
-    }
-
-    guardStaleRef.current = false;
-    setGuardState(update.stopped ? 'stopped' : 'active');
-    setGuardStale(false);
-    setStopEpoch(update.stopEpoch);
-    setRecoveryEpoch(update.recoveryEpoch);
-    setRefreshing(false);
-
-    setOverview((prev) => {
-      if (prev === null) {
-        return prev;
-      }
-      const patched: OverviewDto = {
-        ...prev,
-        guard: {
-          ...prev.guard,
-          stopped: update.stopped,
-          stopEpoch: update.stopEpoch,
-          recoveryEpoch: update.recoveryEpoch,
-        },
-      };
-      overviewRef.current = patched;
-      return patched;
-    });
-  }, []);
+      setOverview((prev) => {
+        if (prev === null) {
+          return prev;
+        }
+        const patched: OverviewDto = {
+          ...prev,
+          guard: {
+            ...prev.guard,
+            stopped: update.stopped,
+            stopEpoch: update.stopEpoch,
+            recoveryEpoch: update.recoveryEpoch,
+          },
+        };
+        overviewRef.current = patched;
+        return patched;
+      });
+    },
+    [getLiveSessionGen, refreshCore],
+  );
 
   // Initial fetch once authenticated (exactly 2 requests: overview + approvals/pending).
   useEffect(() => {
     if (authStatus !== 'authenticated' || session === null || token.length === 0) {
       return;
     }
-    void refreshCore();
+    void refreshCore(sessionGen);
     return () => {
       if (coreAbortRef.current !== null) {
         coreAbortRef.current.abort();
@@ -1029,7 +1150,7 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
       const visible = document.visibilityState !== 'hidden';
       setIsDocumentVisible(visible);
       if (visible) {
-        markGuardStale();
+        markGuardStale(authRef.current.sessionGen);
       }
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
@@ -1054,12 +1175,21 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
       return;
     }
     const timerId = window.setTimeout(() => {
-      void refreshCore();
+      void refreshCore(sessionGen);
     }, pollIntervalMs);
     return () => {
       window.clearTimeout(timerId);
     };
-  }, [authStatus, session, token, isDocumentVisible, refreshing, pollIntervalMs, refreshCore]);
+  }, [
+    authStatus,
+    session,
+    token,
+    sessionGen,
+    isDocumentVisible,
+    refreshing,
+    pollIntervalMs,
+    refreshCore,
+  ]);
 
   const loadScopedTaskResource = useCallback(
     async <T,>(
@@ -1072,6 +1202,7 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
       opts?: LoadTaskResourceOptions,
     ): Promise<T | null> => {
       const trimmedId = taskId.trim();
+      const liveSessionGen = getLiveSessionGen();
       const {
         token: reqToken,
         session: reqSession,
@@ -1081,9 +1212,11 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
 
       if (
         trimmedId.length === 0 ||
+        opts?.signal?.aborted === true ||
         reqStatus !== 'authenticated' ||
         reqSession === null ||
-        reqToken.length === 0
+        reqToken.length === 0 ||
+        reqSessionGen !== liveSessionGen
       ) {
         return null;
       }
@@ -1142,6 +1275,7 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
           // Strict dual-generation commit check (sessionGen + cacheEpoch + per-key keyGen)
           if (
             effectiveSignal.aborted ||
+            getLiveSessionGen() !== reqSessionGen ||
             authRef.current.sessionGen !== reqSessionGen ||
             cacheEpochRef.current !== reqCacheEpoch ||
             (keyGenMapRef.current.get(cacheKey) ?? 0) !== reqKeyGen
@@ -1162,6 +1296,7 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
         } catch (err: unknown) {
           if (
             effectiveSignal.aborted ||
+            getLiveSessionGen() !== reqSessionGen ||
             authRef.current.sessionGen !== reqSessionGen ||
             cacheEpochRef.current !== reqCacheEpoch
           ) {
@@ -1169,7 +1304,7 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
           }
 
           if (isUnauthorizedApiError(err)) {
-            handleUnauthorized();
+            handleUnauthorized(undefined, reqSessionGen);
             return null;
           }
 
@@ -1222,6 +1357,7 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
       deleteInFlightByPrefix,
       evictTaskAcrossAllAudiences,
       getCurrentTaskFingerprint,
+      getLiveSessionGen,
       handleUnauthorized,
       sweepSharedViewQueryDenial,
     ],
@@ -1284,11 +1420,184 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
     [loadScopedTaskResource],
   );
 
+  const cancelQueuedDiscoveryEntry = useCallback(
+    (entry: DiscoveryTaskEntry): void => {
+      if (entry.state !== 'queued') {
+        return;
+      }
+      entry.state = 'done';
+      if (discoveryEntriesRef.current.get(entry.taskId) === entry) {
+        discoveryEntriesRef.current.delete(entry.taskId);
+      }
+      const idx = discoveryWaitQueueRef.current.indexOf(entry);
+      if (idx >= 0) {
+        discoveryWaitQueueRef.current.splice(idx, 1);
+      }
+      cleanupDiscoveryEntryListeners(entry);
+      entry.queuedRevalDone?.();
+      entry.queuedRevalDone = null;
+
+      if (
+        getLiveSessionGen() === entry.reqSessionGen &&
+        authRef.current.sessionGen === entry.reqSessionGen &&
+        cacheEpochRef.current === entry.reqCacheEpoch
+      ) {
+        const nextTotal = Math.max(
+          hydrationCountsRef.current.checked,
+          hydrationCountsRef.current.total - 1,
+        );
+        const nextPending = Math.max(0, hydrationCountsRef.current.pending - 1);
+        hydrationCountsRef.current = {
+          checked: hydrationCountsRef.current.checked,
+          total: nextTotal,
+          pending: nextPending,
+        };
+        setHydrationProgress({
+          checked: hydrationCountsRef.current.checked,
+          total: nextTotal,
+          running: nextPending > 0,
+        });
+      }
+
+      entry.resolvePromise();
+    },
+    [getLiveSessionGen],
+  );
+
+  const pumpDiscoveryQueue = useCallback(() => {
+    const startEntry = (entry: DiscoveryTaskEntry): void => {
+      activeHydrationSlotsRef.current += 1;
+      entry.state = 'running';
+
+      const activeResourceSignal = resourceAbortRef.current.signal;
+      const onResourceAbort = (): void => {
+        entry.controller.abort(activeResourceSignal.reason);
+      };
+      if (activeResourceSignal.aborted) {
+        entry.controller.abort(activeResourceSignal.reason);
+      } else {
+        activeResourceSignal.addEventListener('abort', onResourceAbort, { once: true });
+      }
+
+      void (async (): Promise<void> => {
+        try {
+          if (
+            entry.controller.signal.aborted ||
+            activeResourceSignal.aborted ||
+            getLiveSessionGen() !== entry.reqSessionGen ||
+            authRef.current.sessionGen !== entry.reqSessionGen ||
+            cacheEpochRef.current !== entry.reqCacheEpoch
+          ) {
+            return;
+          }
+
+          await loadUserDeliverables(entry.taskId, {
+            force: entry.force,
+            signal: entry.controller.signal,
+          });
+        } catch {
+          // Scoped per-task errors (including 403 sweeps & 404 evictions) are already handled inside
+          // loadUserDeliverables; keep remaining tasks in the hydration queue progressing.
+        } finally {
+          activeResourceSignal.removeEventListener('abort', onResourceAbort);
+          entry.state = 'done';
+          if (discoveryEntriesRef.current.get(entry.taskId) === entry) {
+            discoveryEntriesRef.current.delete(entry.taskId);
+          }
+          cleanupDiscoveryEntryListeners(entry);
+          entry.queuedRevalDone?.();
+          entry.queuedRevalDone = null;
+
+          if (
+            getLiveSessionGen() === entry.reqSessionGen &&
+            authRef.current.sessionGen === entry.reqSessionGen &&
+            cacheEpochRef.current === entry.reqCacheEpoch
+          ) {
+            const nextChecked = hydrationCountsRef.current.checked + 1;
+            const nextPending = Math.max(0, hydrationCountsRef.current.pending - 1);
+            hydrationCountsRef.current = {
+              checked: nextChecked,
+              total: hydrationCountsRef.current.total,
+              pending: nextPending,
+            };
+            setHydrationProgress({
+              checked: nextChecked,
+              total: hydrationCountsRef.current.total,
+              running: nextPending > 0,
+            });
+          }
+
+          activeHydrationSlotsRef.current = Math.max(0, activeHydrationSlotsRef.current - 1);
+          entry.resolvePromise();
+          pumpDiscoveryQueue();
+        }
+      })();
+    };
+
+    while (
+      activeHydrationSlotsRef.current < MAX_HYDRATION_CONCURRENCY &&
+      discoveryWaitQueueRef.current.length > 0
+    ) {
+      const next = discoveryWaitQueueRef.current.shift();
+      if (next === undefined) {
+        break;
+      }
+      if (
+        next.state !== 'queued' ||
+        next.callers.size === 0 ||
+        next.controller.signal.aborted ||
+        resourceAbortRef.current.signal.aborted ||
+        getLiveSessionGen() !== next.reqSessionGen ||
+        authRef.current.sessionGen !== next.reqSessionGen ||
+        cacheEpochRef.current !== next.reqCacheEpoch
+      ) {
+        cancelQueuedDiscoveryEntry(next);
+        continue;
+      }
+      startEntry(next);
+    }
+  }, [cancelQueuedDiscoveryEntry, getLiveSessionGen, loadUserDeliverables]);
+
+  const attachCallerToDiscoveryEntry = useCallback(
+    (entry: DiscoveryTaskEntry, callerSignal: AbortSignal | null): void => {
+      if (entry.callers.has(callerSignal)) {
+        return;
+      }
+      entry.callers.add(callerSignal);
+      if (callerSignal === null) {
+        return;
+      }
+      const onAbort = (): void => {
+        entry.signalListeners.delete(callerSignal);
+        entry.callers.delete(callerSignal);
+        if (entry.callers.size > 0) {
+          return;
+        }
+        if (entry.state === 'queued') {
+          cancelQueuedDiscoveryEntry(entry);
+        } else if (entry.state === 'running') {
+          if (discoveryEntriesRef.current.get(entry.taskId) === entry) {
+            discoveryEntriesRef.current.delete(entry.taskId);
+          }
+          entry.controller.abort(callerSignal.reason);
+        }
+      };
+      entry.signalListeners.set(callerSignal, onAbort);
+      callerSignal.addEventListener('abort', onAbort, { once: true });
+    },
+    [cancelQueuedDiscoveryEntry],
+  );
+
   const hydrateTasksDeliverables = useCallback(
     async (
       taskIds: readonly string[],
-      opts?: { readonly force?: boolean },
+      opts?: { readonly force?: boolean; readonly signal?: AbortSignal | undefined },
     ): Promise<void> => {
+      if (opts?.signal?.aborted === true) {
+        return;
+      }
+
+      const liveSessionGen = getLiveSessionGen();
       const {
         token: reqToken,
         session: reqSession,
@@ -1296,7 +1605,12 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
         sessionGen: reqSessionGen,
       } = authRef.current;
 
-      if (reqStatus !== 'authenticated' || reqSession === null || reqToken.length === 0) {
+      if (
+        reqStatus !== 'authenticated' ||
+        reqSession === null ||
+        reqToken.length === 0 ||
+        reqSessionGen !== liveSessionGen
+      ) {
         return;
       }
 
@@ -1315,11 +1629,11 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
       }
 
       const force = opts?.force === true;
+      const callerSignal: AbortSignal | null = opts?.signal ?? null;
       const reqCacheEpoch = cacheEpochRef.current;
-      const reqSignal = resourceAbortRef.current.signal;
       const currentOverviewSeq = overviewRefreshSeqRef.current;
 
-      const toFetch: string[] = [];
+      const toFetch: { readonly id: string; readonly keyGen: number }[] = [];
       const awaitedExisting: Promise<void>[] = [];
       let alreadyFreshCount = 0;
 
@@ -1331,6 +1645,7 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
           'user',
           id,
         );
+        const currentKeyGen = keyGenMapRef.current.get(cacheKey) ?? 0;
         const cached = userCacheRef.current.get(cacheKey);
         const currentFingerprint = getCurrentTaskFingerprint(id);
         const isFresh =
@@ -1345,34 +1660,32 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
           continue;
         }
 
-        if (hydrationQueuedForceRef.current.has(id)) {
-          if (force && hydrationQueuedForceRef.current.get(id) !== true) {
-            hydrationQueuedForceRef.current.set(id, true);
-            if (!hydrationQueuedDoneRef.current.has(id)) {
-              hydrationQueuedDoneRef.current.set(
-                id,
-                beginTaskDeliverableReval(id, reqSessionGen),
-              );
+        const existingEntry = discoveryEntriesRef.current.get(id);
+        if (
+          existingEntry !== undefined &&
+          existingEntry.state !== 'done' &&
+          !existingEntry.controller.signal.aborted &&
+          existingEntry.reqSessionGen === reqSessionGen &&
+          existingEntry.reqCacheEpoch === reqCacheEpoch &&
+          existingEntry.reqKeyGen === currentKeyGen
+        ) {
+          attachCallerToDiscoveryEntry(existingEntry, callerSignal);
+          if (force && !existingEntry.force) {
+            existingEntry.force = true;
+            if (existingEntry.queuedRevalDone === null) {
+              existingEntry.queuedRevalDone = beginTaskDeliverableReval(id, reqSessionGen);
             }
           }
-          const existingPromise = hydrationQueuedPromisesRef.current.get(id);
-          if (existingPromise !== undefined) {
-            awaitedExisting.push(existingPromise);
-          }
+          awaitedExisting.push(existingEntry.promise);
           continue;
         }
 
-        if (!force && (hydrationExecutingCountRef.current.get(id) ?? 0) > 0) {
-          continue;
-        }
-
-        hydrationQueuedForceRef.current.set(id, force);
-        toFetch.push(id);
+        toFetch.push({ id, keyGen: currentKeyGen });
       }
 
       if (toFetch.length === 0) {
         if (awaitedExisting.length > 0) {
-          await Promise.all(awaitedExisting);
+          await awaitWithSignal(Promise.all(awaitedExisting), opts?.signal);
           return;
         }
         if (hydrationCountsRef.current.pending === 0) {
@@ -1405,103 +1718,42 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
         running: true,
       });
 
-      const workerPromises = toFetch.map((id) => {
-        const queuedRevalDone = force ? beginTaskDeliverableReval(id, reqSessionGen) : null;
-        let upgradedRevalDone: (() => void) | undefined;
-        let taskPromise: Promise<void> | undefined;
-        taskPromise = (async (): Promise<void> => {
-          let acquired = false;
-          let startedExecuting = false;
-          try {
-            await acquireHydrationSlot(reqSignal);
-            acquired = true;
-            const queuedForce = hydrationQueuedForceRef.current.get(id) ?? force;
-            if (
-              reqSignal.aborted ||
-              authRef.current.sessionGen !== reqSessionGen ||
-              cacheEpochRef.current !== reqCacheEpoch
-            ) {
-              return;
-            }
-            hydrationQueuedForceRef.current.delete(id);
-            upgradedRevalDone = hydrationQueuedDoneRef.current.get(id);
-            if (upgradedRevalDone !== undefined) {
-              hydrationQueuedDoneRef.current.delete(id);
-            }
-            if (
-              taskPromise !== undefined &&
-              hydrationQueuedPromisesRef.current.get(id) === taskPromise
-            ) {
-              hydrationQueuedPromisesRef.current.delete(id);
-            }
-            hydrationExecutingCountRef.current.set(
-              id,
-              (hydrationExecutingCountRef.current.get(id) ?? 0) + 1,
-            );
-            startedExecuting = true;
+      const newPromises: Promise<void>[] = [];
+      for (const { id, keyGen } of toFetch) {
+        let resolvePromise: () => void = () => undefined;
+        const promise = new Promise<void>((resolve) => {
+          resolvePromise = resolve;
+        });
+        const entry: DiscoveryTaskEntry = {
+          taskId: id,
+          reqSessionGen,
+          reqCacheEpoch,
+          reqKeyGen: keyGen,
+          force,
+          state: 'queued',
+          callers: new Set<AbortSignal | null>(),
+          signalListeners: new Map<AbortSignal, () => void>(),
+          controller: new AbortController(),
+          queuedRevalDone: force ? beginTaskDeliverableReval(id, reqSessionGen) : null,
+          resolvePromise,
+          promise,
+        };
+        attachCallerToDiscoveryEntry(entry, callerSignal);
+        discoveryEntriesRef.current.set(id, entry);
+        discoveryWaitQueueRef.current.push(entry);
+        newPromises.push(promise);
+      }
 
-            await loadUserDeliverables(id, queuedForce ? { force: true } : undefined);
-          } catch {
-            // Scoped per-task errors (including 403 sweeps & 404 evictions) are already handled inside
-            // loadUserDeliverables; keep remaining tasks in the hydration queue progressing.
-          } finally {
-            if (acquired) {
-              releaseHydrationSlot();
-            }
-            if (
-              authRef.current.sessionGen === reqSessionGen &&
-              cacheEpochRef.current === reqCacheEpoch
-            ) {
-              if (!startedExecuting) {
-                hydrationQueuedForceRef.current.delete(id);
-                const pendingUpgradedDone = hydrationQueuedDoneRef.current.get(id);
-                if (pendingUpgradedDone !== undefined) {
-                  hydrationQueuedDoneRef.current.delete(id);
-                  pendingUpgradedDone();
-                }
-                if (
-                  taskPromise !== undefined &&
-                  hydrationQueuedPromisesRef.current.get(id) === taskPromise
-                ) {
-                  hydrationQueuedPromisesRef.current.delete(id);
-                }
-              } else {
-                const nextCount = (hydrationExecutingCountRef.current.get(id) ?? 1) - 1;
-                if (nextCount <= 0) {
-                  hydrationExecutingCountRef.current.delete(id);
-                } else {
-                  hydrationExecutingCountRef.current.set(id, nextCount);
-                }
-              }
-              const nextChecked = hydrationCountsRef.current.checked + 1;
-              const nextPending = Math.max(0, hydrationCountsRef.current.pending - 1);
-              hydrationCountsRef.current = {
-                checked: nextChecked,
-                total: hydrationCountsRef.current.total,
-                pending: nextPending,
-              };
-              setHydrationProgress({
-                checked: nextChecked,
-                total: hydrationCountsRef.current.total,
-                running: nextPending > 0,
-              });
-            }
-            upgradedRevalDone?.();
-            queuedRevalDone?.();
-          }
-        })();
-        hydrationQueuedPromisesRef.current.set(id, taskPromise);
-        return taskPromise;
-      });
+      pumpDiscoveryQueue();
 
-      await Promise.all([...workerPromises, ...awaitedExisting]);
+      await awaitWithSignal(Promise.all([...newPromises, ...awaitedExisting]), opts?.signal);
     },
     [
-      acquireHydrationSlot,
+      attachCallerToDiscoveryEntry,
       beginTaskDeliverableReval,
       getCurrentTaskFingerprint,
-      loadUserDeliverables,
-      releaseHydrationSlot,
+      getLiveSessionGen,
+      pumpDiscoveryQueue,
     ],
   );
 

@@ -3321,4 +3321,222 @@ describe('AgentHarness', () => {
     expect(t0TrueCount).toBe(0);
     expect(t0FalseCount).toBeGreaterThanOrEqual(1);
   }, 15_000);
+
+  it('uses profileSelectionBudgetMicroUsd for profile selection while retaining remainingBudgetMicroUsd for cumulative loop accounting (F-001)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'opc-runtime-f001-profile-budget-'));
+    tempDirs.push(dir);
+
+    // Case 1: Resumed step with 150_000n prior checkpoint spend, 2_000_000n fresh hold, 2_150_000n cumulative remainingBudget.
+    // Expensive profile (2_100_000n) fits cumulative 2_150_000n but exceeds fresh 2_000_000n -> must pick cheap 150_000n fallback.
+    const { kernel: k1, state: s1 } = createInMemoryKernel({ executionTier: 'T2' });
+    s1.checkpoints.push({
+      checkpointId: randomUUID(),
+      taskId: s1.taskId,
+      stepId: s1.stepId,
+      runId: runId(randomUUID()),
+      leaseId: leaseId(randomUUID()),
+      seqNo: '1',
+      createdAt: new Date().toISOString(),
+      artifactId: null,
+      payload: {
+        schemaVersion: 1,
+        iteration: 1,
+        workingState: {},
+        evidenceRefs: [],
+        episodicHistory: [],
+        completedActionKeys: {},
+        loopDetectorState: new LoopDetector().exportState(),
+        totalModelCostMicroUsd: '150000',
+        totalToolCostMicroUsd: '0',
+        modelCalls: 1,
+        pendingQuotaTicketId: null,
+        submittedArtifact: null,
+        checkpointSeq: 1,
+        slotSeq: 1,
+        heartbeatSeq: 0,
+      },
+    });
+
+    const invokedModels: Array<string | undefined> = [];
+    const dualModelGateway: ModelGatewayPort = {
+      describe: () => ({
+        providerId: 'mock',
+        modelId: 'cheap-fallback-model',
+        supportsStreaming: true,
+        supportsJsonMode: true,
+        supportsToolCalls: true,
+        maxContextTokens: 64_000,
+        maxOutputTokens: 4_096,
+      }),
+      listModels: () => [
+        {
+          providerId: 'mock',
+          modelId: 'cheap-fallback-model',
+          supportsStreaming: true,
+          supportsJsonMode: true,
+          supportsToolCalls: true,
+          maxContextTokens: 64_000,
+          maxOutputTokens: 4_096,
+        },
+        {
+          providerId: 'mock',
+          modelId: 'expensive-2100k-model',
+          supportsStreaming: true,
+          supportsJsonMode: true,
+          supportsToolCalls: true,
+          maxContextTokens: 64_000,
+          maxOutputTokens: 4_096,
+        },
+      ],
+      async *invokeStream(req) {
+        invokedModels.push(req.model);
+        const text = JSON.stringify({
+          type: 'complete',
+          outputText: 'completed-within-fresh-hold',
+          summary: 'Completed.',
+        });
+        yield { type: 'chunk', delta: text, index: 0 };
+        yield {
+          type: 'done',
+          finishReason: 'stop',
+          fullText: text,
+          usage: {
+            inputTokens: 100,
+            outputTokens: 50,
+            costMicroUsd: nonNegativeMicroUsd(100_000n),
+          },
+        };
+      },
+    };
+
+    const dualCandidates: readonly ExecutionProfileCandidate[] = [
+      {
+        profileId: 'expensive-2100k-profile',
+        supportedTiers: ['T2'],
+        modelId: 'expensive-2100k-model',
+        providerId: 'mock',
+        dataRegions: ['us-east-1'],
+        capabilities: ['streaming', 'json_mode', 'tool_calls'],
+        maxSensitivity: 'internal',
+        qualityScore: 99,
+        expectedLatencyMs: 100,
+        expectedModelCostMicroUsd: microUsd(2_100_000n),
+      },
+      {
+        profileId: 'cheap-fallback-profile',
+        supportedTiers: ['T2'],
+        modelId: 'cheap-fallback-model',
+        providerId: 'mock',
+        dataRegions: ['us-east-1'],
+        capabilities: ['streaming', 'json_mode', 'tool_calls'],
+        maxSensitivity: 'internal',
+        qualityScore: 85,
+        expectedLatencyMs: 150,
+        expectedModelCostMicroUsd: microUsd(150_000n),
+      },
+    ];
+
+    const res1 = await new AgentHarness({
+      kernel: k1,
+      modelGateway: dualModelGateway,
+      mcpGateway: new MockMcpServer(),
+      artifactStore: new LocalArtifactStore(dir),
+    }).executeStep({
+      companyId: s1.companyId,
+      actorPrincipalId: principalId(randomUUID()),
+      stepId: s1.stepId,
+      constitutionPolicy: 'Policy.',
+      goalAcceptance: 'Goal.',
+      taskContract: 'Contract.',
+      profileCandidates: dualCandidates,
+      allowedDataRegions: ['us-east-1'],
+      requiredCapabilities: ['json_mode'],
+      dataSensitivity: 'internal',
+      minQualityScore: 70,
+      remainingBudgetMicroUsd: nonNegativeMicroUsd(2_150_000n),
+      profileSelectionBudgetMicroUsd: nonNegativeMicroUsd(2_000_000n),
+    });
+
+    expect(res1.status).toBe('SUBMITTED_FOR_VERIFICATION');
+    expect(invokedModels).toEqual(['cheap-fallback-model']);
+    expect(res1.totalModelCostMicroUsd).toBe(microUsd(250_000n));
+
+    // Case 2: If only the 2_100_000n profile is passed, profileSelectionBudgetMicroUsd (2_000_000n) rejects with NO_FEASIBLE_PROFILE.
+    const { kernel: k2, state: s2 } = createInMemoryKernel({ executionTier: 'T2' });
+    await expect(
+      new AgentHarness({
+        kernel: k2,
+        modelGateway: dualModelGateway,
+        mcpGateway: new MockMcpServer(),
+        artifactStore: new LocalArtifactStore(dir),
+      }).executeStep({
+        companyId: s2.companyId,
+        actorPrincipalId: principalId(randomUUID()),
+        stepId: s2.stepId,
+        constitutionPolicy: 'Policy.',
+        goalAcceptance: 'Goal.',
+        taskContract: 'Contract.',
+        profileCandidates: [dualCandidates[0]!],
+        allowedDataRegions: ['us-east-1'],
+        requiredCapabilities: ['json_mode'],
+        dataSensitivity: 'internal',
+        minQualityScore: 70,
+        remainingBudgetMicroUsd: nonNegativeMicroUsd(2_150_000n),
+        profileSelectionBudgetMicroUsd: nonNegativeMicroUsd(2_000_000n),
+      }),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR', message: 'NO_FEASIBLE_PROFILE' });
+
+    // Case 3: Prior checkpoint spend (1_900_000n) > profileSelectionBudgetMicroUsd (500_000n) still executes
+    // because cumulative accounting uses remainingBudgetMicroUsd (2_400_000n).
+    const { kernel: k3, state: s3 } = createInMemoryKernel({ executionTier: 'T2' });
+    s3.checkpoints.push({
+      checkpointId: randomUUID(),
+      taskId: s3.taskId,
+      stepId: s3.stepId,
+      runId: runId(randomUUID()),
+      leaseId: leaseId(randomUUID()),
+      seqNo: '1',
+      createdAt: new Date().toISOString(),
+      artifactId: null,
+      payload: {
+        schemaVersion: 1,
+        iteration: 1,
+        workingState: {},
+        evidenceRefs: [],
+        episodicHistory: [],
+        completedActionKeys: {},
+        loopDetectorState: new LoopDetector().exportState(),
+        totalModelCostMicroUsd: '1900000',
+        totalToolCostMicroUsd: '0',
+        modelCalls: 1,
+        pendingQuotaTicketId: null,
+        submittedArtifact: null,
+        checkpointSeq: 1,
+        slotSeq: 1,
+        heartbeatSeq: 0,
+      },
+    });
+    const res3 = await new AgentHarness({
+      kernel: k3,
+      modelGateway: dualModelGateway,
+      mcpGateway: new MockMcpServer(),
+      artifactStore: new LocalArtifactStore(dir),
+    }).executeStep({
+      companyId: s3.companyId,
+      actorPrincipalId: principalId(randomUUID()),
+      stepId: s3.stepId,
+      constitutionPolicy: 'Policy.',
+      goalAcceptance: 'Goal.',
+      taskContract: 'Contract.',
+      profileCandidates: [dualCandidates[1]!],
+      allowedDataRegions: ['us-east-1'],
+      requiredCapabilities: ['json_mode'],
+      dataSensitivity: 'internal',
+      minQualityScore: 70,
+      remainingBudgetMicroUsd: nonNegativeMicroUsd(2_400_000n),
+      profileSelectionBudgetMicroUsd: nonNegativeMicroUsd(500_000n),
+    });
+    expect(res3.status).toBe('SUBMITTED_FOR_VERIFICATION');
+    expect(res3.totalModelCostMicroUsd).toBe(microUsd(2_000_000n));
+  });
 });

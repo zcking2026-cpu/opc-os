@@ -116,7 +116,7 @@ function normalizeAgentsSubTab(raw: string | undefined): AgentsOrgSubTab {
 }
 
 export function OpsAgentsOrgPage() {
-  const { token, authStatus, sessionGen, handleUnauthorized } = useAuth();
+  const { token, authStatus, sessionGen, handleUnauthorized, getLiveSessionGen } = useAuth();
   const { overview, guardState, guardStale, markGuardStale } = useWorkspaceData();
   const { route, navigate } = useRouter();
   const { opsRefreshSeq } = useOpsRefresh();
@@ -143,8 +143,6 @@ export function OpsAgentsOrgPage() {
   const [actionError, setActionError] = useState<InlineErrorNotice | null>(null);
   const [busyAction, setBusyAction] = useState<boolean>(false);
 
-  const sessionGenRef = useRef<number>(sessionGen);
-  sessionGenRef.current = sessionGen;
   const tokenRef = useRef<string>(token);
   tokenRef.current = token;
 
@@ -152,11 +150,8 @@ export function OpsAgentsOrgPage() {
   const loadAbortRef = useRef<AbortController | null>(null);
   const retirementAbortRef = useRef<AbortController | null>(null);
 
-  const mutationsBlocked =
-    guardState === 'loading' ||
-    guardState === 'error' ||
-    guardState === 'stopped' ||
-    guardStale;
+  const isGuardActive = guardState === 'active' && !guardStale;
+  const mutationsBlocked = !isGuardActive;
 
   // Wipe local category state on session switch or disconnect
   useEffect(() => {
@@ -183,7 +178,7 @@ export function OpsAgentsOrgPage() {
 
   const loadCategoryData = useCallback(async (): Promise<void> => {
     const reqToken = tokenRef.current;
-    const reqGen = sessionGenRef.current;
+    const reqGen = getLiveSessionGen();
     if (authStatus !== 'authenticated' || reqToken.length === 0) {
       setLoading(false);
       return;
@@ -217,7 +212,7 @@ export function OpsAgentsOrgPage() {
 
       if (
         controller.signal.aborted ||
-        sessionGenRef.current !== reqGen ||
+        getLiveSessionGen() !== reqGen ||
         loadSeqRef.current !== reqSeq
       ) {
         return;
@@ -234,7 +229,7 @@ export function OpsAgentsOrgPage() {
       ];
       for (const item of settledAll) {
         if (item.status === 'rejected' && isUnauthorizedApiError(item.reason)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return;
         }
       }
@@ -310,11 +305,11 @@ export function OpsAgentsOrgPage() {
       if (loadAbortRef.current === controller) {
         loadAbortRef.current = null;
       }
-      if (sessionGenRef.current === reqGen && loadSeqRef.current === reqSeq) {
+      if (getLiveSessionGen() === reqGen && loadSeqRef.current === reqSeq) {
         setLoading(false);
       }
     }
-  }, [authStatus, handleUnauthorized]);
+  }, [authStatus, getLiveSessionGen, handleUnauthorized]);
 
   useEffect(() => {
     void loadCategoryData();
@@ -344,7 +339,7 @@ export function OpsAgentsOrgPage() {
       }
 
       const reqToken = tokenRef.current;
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       if (reqToken.length === 0) {
         return false;
       }
@@ -354,38 +349,45 @@ export function OpsAgentsOrgPage() {
 
       try {
         await fn(reqToken);
-        if (sessionGenRef.current !== reqGen) {
+        if (getLiveSessionGen() !== reqGen) {
           return false;
         }
         await loadCategoryData();
         return true;
       } catch (err: unknown) {
-        if (sessionGenRef.current !== reqGen || isAbortException(err)) {
+        if (getLiveSessionGen() !== reqGen || isAbortException(err)) {
           return false;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return false;
         }
         if (isConflictOrStoppedError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
           void loadCategoryData();
         }
         setActionError(formatApiErrorNotice(actionLabel, err));
         return false;
       } finally {
-        if (sessionGenRef.current === reqGen) {
+        if (getLiveSessionGen() === reqGen) {
           setBusyAction(false);
         }
       }
     },
-    [guardState, handleUnauthorized, loadCategoryData, markGuardStale, mutationsBlocked],
+    [
+      getLiveSessionGen,
+      guardState,
+      handleUnauthorized,
+      loadCategoryData,
+      markGuardStale,
+      mutationsBlocked,
+    ],
   );
 
   const handleInspectRetirement = useCallback(
     async (agentPrincipalId: string, unknownDependencies: number): Promise<void> => {
       const reqToken = tokenRef.current;
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       if (reqToken.length === 0) {
         return;
       }
@@ -404,20 +406,20 @@ export function OpsAgentsOrgPage() {
           unknownDependencies,
           controller.signal,
         );
-        if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
+        if (controller.signal.aborted || getLiveSessionGen() !== reqGen) {
           return;
         }
         setRetirementReadiness(res);
       } catch (err: unknown) {
         if (
           controller.signal.aborted ||
-          sessionGenRef.current !== reqGen ||
+          getLiveSessionGen() !== reqGen ||
           isAbortException(err)
         ) {
           return;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return;
         }
         if (isForbiddenApiError(err)) {
@@ -428,12 +430,12 @@ export function OpsAgentsOrgPage() {
         if (retirementAbortRef.current === controller) {
           retirementAbortRef.current = null;
         }
-        if (sessionGenRef.current === reqGen) {
+        if (getLiveSessionGen() === reqGen) {
           setBusyAction(false);
         }
       }
     },
-    [handleUnauthorized],
+    [getLiveSessionGen, handleUnauthorized],
   );
 
   const knownAgentIds = useMemo(() => {
@@ -557,7 +559,8 @@ export function OpsAgentsOrgPage() {
             <OrgServicesTab
               orgTree={orgTree}
               services={services}
-              busyAction={busyAction || mutationsBlocked}
+              busyAction={busyAction}
+              guardBlocked={!isGuardActive}
               onValidationError={reportValidationError}
               onInstallBlueprint={async () =>
                 await runMutation('Install Org Blueprint', async (reqToken) => {
@@ -590,6 +593,7 @@ export function OpsAgentsOrgPage() {
               knownAgentIds={knownAgentIds}
               retirementReadiness={retirementReadiness}
               busyAction={busyAction}
+              guardBlocked={!isGuardActive}
               onValidationError={reportValidationError}
               onProposeBlueprint={async (input) =>
                 await runMutation('Propose Blueprint', async (reqToken) => {
@@ -654,7 +658,7 @@ export function OpsAgentsOrgPage() {
                 unknownDependencies,
               ) =>
                 await runMutation('Transition Agent Lifecycle', async (reqToken) => {
-                  const reqGen = sessionGenRef.current;
+                  const reqGen = getLiveSessionGen();
                   await transitionAgentLifecycleApi(
                     reqToken,
                     agentPrincipalId,
@@ -662,7 +666,7 @@ export function OpsAgentsOrgPage() {
                     unknownDependencies,
                     'Lifecycle action via Founder Console v1.3',
                   );
-                  if (sessionGenRef.current === reqGen) {
+                  if (getLiveSessionGen() === reqGen) {
                     retirementAbortRef.current?.abort();
                     const controller = new AbortController();
                     retirementAbortRef.current = controller;
@@ -673,7 +677,7 @@ export function OpsAgentsOrgPage() {
                         unknownDependencies,
                         controller.signal,
                       );
-                      if (!controller.signal.aborted && sessionGenRef.current === reqGen) {
+                      if (!controller.signal.aborted && getLiveSessionGen() === reqGen) {
                         setRetirementReadiness(updated);
                       }
                     } catch (err: unknown) {
@@ -699,7 +703,8 @@ export function OpsAgentsOrgPage() {
               routes={orgRoutes}
               handoffs={handoffs}
               mailbox={mailbox}
-              busyAction={busyAction || mutationsBlocked}
+              busyAction={busyAction}
+              guardBlocked={!isGuardActive}
               onRouteRequest={async (input) =>
                 await runMutation('Route Org Request', async (reqToken) => {
                   await routeOrgRequestApi(reqToken, input);

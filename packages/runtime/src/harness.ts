@@ -611,6 +611,7 @@ export interface HarnessExecuteStepInput {
   readonly minQualityScore: number;
   readonly maxLatencyMs?: number;
   readonly remainingBudgetMicroUsd: MicroUsd;
+  readonly profileSelectionBudgetMicroUsd?: MicroUsd | undefined;
   readonly maxContextTokens?: number;
   readonly outputReserveTokens?: number;
   readonly maxIterations?: number;
@@ -1082,7 +1083,8 @@ export class AgentHarness {
       dataSensitivity: input.dataSensitivity,
       minQualityScore: input.minQualityScore,
       ...(input.maxLatencyMs !== undefined ? { maxLatencyMs: input.maxLatencyMs } : {}),
-      remainingBudgetMicroUsd: input.remainingBudgetMicroUsd,
+      remainingBudgetMicroUsd:
+        input.profileSelectionBudgetMicroUsd ?? input.remainingBudgetMicroUsd,
     });
 
     if (claim.executionTier === 'T0') {

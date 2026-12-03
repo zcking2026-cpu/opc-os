@@ -19,6 +19,7 @@ export interface MemoryRagTabProps {
   readonly ragResult: QueryHybridRagResponseDto | null;
   readonly lastRevocation: RevokeMemoryResponseDto | null;
   readonly busyAction: boolean;
+  readonly guardBlocked?: boolean | undefined;
   readonly onValidationError: (message: string) => void;
   readonly onProposeMemory: (input: {
     readonly orgId?: string | null;
@@ -62,6 +63,7 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
     ragResult,
     lastRevocation,
     busyAction,
+    guardBlocked = false,
     onValidationError,
     onProposeMemory,
     onVerifyMemory,
@@ -70,6 +72,8 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
     onRunHybridRag,
     onRevokeMemoryOrSource,
   } = props;
+
+  const ordinaryMutationDisabled = Boolean(busyAction) || Boolean(guardBlocked);
 
   // Propose Memory form state (never cleared on error!)
   const [scopeRef, setScopeRef] = useState<string>('company:shared');
@@ -98,6 +102,9 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
 
   const handleProposeSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
+    if (ordinaryMutationDisabled) {
+      return;
+    }
     if (
       scopeRef.trim().length === 0 ||
       purpose.trim().length === 0 ||
@@ -152,6 +159,9 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
 
   const handleRevokeSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
+    if (ordinaryMutationDisabled) {
+      return;
+    }
     if (revokeTarget.trim().length === 0 || revokeReason.trim().length === 0) {
       onValidationError('Revocation target and reason are required.');
       return;
@@ -281,7 +291,7 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
               placeholder="Verified fact content..."
             />
           </label>
-          <button type="submit" className="btn btn-primary" disabled={busyAction}>
+          <button type="submit" className="btn btn-primary" disabled={ordinaryMutationDisabled}>
             Propose Memory
           </button>
         </form>
@@ -440,7 +450,7 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
                 placeholder="retracted upstream source"
               />
             </label>
-            <button type="submit" className="btn btn-danger" disabled={busyAction}>
+            <button type="submit" className="btn btn-danger" disabled={ordinaryMutationDisabled}>
               Revoke &amp; Invalidate
             </button>
           </form>
@@ -490,7 +500,7 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
                       <button
                         type="button"
                         className="btn btn-sm btn-emerald"
-                        disabled={busyAction}
+                        disabled={ordinaryMutationDisabled}
                         onClick={() =>
                           void onResolveConflict(conflict.conflictId, conflict.memoryIdA)
                         }
@@ -500,7 +510,7 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
                       <button
                         type="button"
                         className="btn btn-sm btn-emerald"
-                        disabled={busyAction}
+                        disabled={ordinaryMutationDisabled}
                         onClick={() =>
                           void onResolveConflict(conflict.conflictId, conflict.memoryIdB)
                         }
@@ -584,7 +594,7 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
                             <button
                               type="button"
                               className="btn btn-sm btn-primary"
-                              disabled={busyAction}
+                              disabled={ordinaryMutationDisabled}
                               onClick={() => void onVerifyMemory(memory.memoryId, 'PASS')}
                             >
                               Verify PASS
@@ -594,7 +604,7 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
                             <button
                               type="button"
                               className="btn btn-sm btn-emerald"
-                              disabled={busyAction}
+                              disabled={ordinaryMutationDisabled}
                               onClick={() => void onPromoteMemory(memory.memoryId)}
                             >
                               Promote
@@ -605,7 +615,7 @@ export function MemoryRagTab(props: MemoryRagTabProps) {
                               <button
                                 type="button"
                                 className="btn btn-sm btn-danger"
-                                disabled={busyAction}
+                                disabled={ordinaryMutationDisabled}
                                 onClick={() =>
                                   void onRevokeMemoryOrSource({
                                     memoryId: memory.memoryId,

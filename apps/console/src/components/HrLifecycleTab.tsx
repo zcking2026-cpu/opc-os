@@ -16,6 +16,7 @@ export interface HrLifecycleTabProps {
   readonly knownAgentIds: readonly string[];
   readonly retirementReadiness: AgentRetirementReadinessDto | null;
   readonly busyAction: boolean;
+  readonly guardBlocked?: boolean | undefined;
   readonly onValidationError: (message: string) => void;
   readonly onProposeBlueprint: (input: {
     readonly blueprintKey: string;
@@ -94,6 +95,7 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
     knownAgentIds,
     retirementReadiness,
     busyAction,
+    guardBlocked = false,
     onValidationError,
     onProposeBlueprint,
     onReviewBlueprint,
@@ -107,6 +109,8 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
     onInspectRetirement,
     onTransitionAgentLifecycle,
   } = props;
+
+  const ordinaryMutationDisabled = Boolean(busyAction) || Boolean(guardBlocked);
 
   const activeOrgs = useMemo(
     () => (orgTree?.nodes ?? []).filter((n) => n.status === 'ACTIVE'),
@@ -146,7 +150,7 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
 
   const handleProposeSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
-    if (resolvedBpOrgId.length === 0 || bpKey.trim().length === 0) {
+    if (ordinaryMutationDisabled || resolvedBpOrgId.length === 0 || bpKey.trim().length === 0) {
       return;
     }
     const parsedCap = parseOptionalMicroUsdInput(bpTrialCap);
@@ -196,7 +200,7 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
   const handleAgentLifecycleClick = async (
     targetLifecycle: 'ACTIVE' | 'SUSPENDED' | 'QUARANTINED' | 'RETIRED',
   ): Promise<void> => {
-    if (agentIdInput.trim().length === 0) {
+    if (ordinaryMutationDisabled || agentIdInput.trim().length === 0) {
       return;
     }
     const unknownDeps = resolveValidatedUnknownDeps();
@@ -281,7 +285,9 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
           <button
             type="submit"
             className="btn btn-primary"
-            disabled={busyAction || resolvedBpOrgId.length === 0 || bpKey.trim().length === 0}
+            disabled={
+              ordinaryMutationDisabled || resolvedBpOrgId.length === 0 || bpKey.trim().length === 0
+            }
           >
             Propose Blueprint
           </button>
@@ -340,7 +346,7 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
                             <button
                               type="button"
                               className="btn btn-sm btn-emerald"
-                              disabled={busyAction}
+                              disabled={ordinaryMutationDisabled}
                               onClick={() =>
                                 void onReviewBlueprint(bp.blueprintId, 'APPROVE', bp.stateVersion)
                               }
@@ -350,7 +356,7 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
                             <button
                               type="button"
                               className="btn btn-sm btn-danger"
-                              disabled={busyAction}
+                              disabled={ordinaryMutationDisabled}
                               onClick={() =>
                                 void onReviewBlueprint(bp.blueprintId, 'REJECT', bp.stateVersion)
                               }
@@ -363,7 +369,7 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
                           <button
                             type="button"
                             className="btn btn-sm btn-primary"
-                            disabled={busyAction}
+                            disabled={ordinaryMutationDisabled}
                             onClick={() => void onCompileManifest(bp.blueprintId)}
                           >
                             Compile Manifest
@@ -472,7 +478,9 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
                             <button
                               type="button"
                               className="btn btn-sm btn-primary"
-                              disabled={busyAction || evalRubricRef.trim().length === 0}
+                              disabled={
+                                ordinaryMutationDisabled || evalRubricRef.trim().length === 0
+                              }
                               onClick={() =>
                                 void onEvaluateManifest(
                                   m.manifestId,
@@ -487,7 +495,9 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
                             <button
                               type="button"
                               className="btn btn-sm btn-danger"
-                              disabled={busyAction || evalRubricRef.trim().length === 0}
+                              disabled={
+                                ordinaryMutationDisabled || evalRubricRef.trim().length === 0
+                              }
                               onClick={() =>
                                 void onEvaluateManifest(
                                   m.manifestId,
@@ -518,7 +528,7 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
                             <button
                               type="button"
                               className="btn btn-sm"
-                              disabled={busyAction || trialName.trim().length === 0}
+                              disabled={ordinaryMutationDisabled || trialName.trim().length === 0}
                               onClick={() => void onStartTrial(m.manifestId, trialName.trim())}
                             >
                               Start Trial
@@ -526,7 +536,7 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
                             <button
                               type="button"
                               className="btn btn-sm btn-emerald"
-                              disabled={busyAction}
+                              disabled={ordinaryMutationDisabled}
                               onClick={() => void onActivateManifest(m.manifestId, m.stateVersion)}
                             >
                               Activate
@@ -537,7 +547,7 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
                           <button
                             type="button"
                             className="btn btn-sm"
-                            disabled={busyAction}
+                            disabled={ordinaryMutationDisabled}
                             onClick={() => void onDeprecateManifest(m.manifestId, m.stateVersion)}
                           >
                             Deprecate
@@ -547,7 +557,7 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
                           <button
                             type="button"
                             className="btn btn-sm"
-                            disabled={busyAction}
+                            disabled={ordinaryMutationDisabled}
                             onClick={() => void onRetireManifest(m.manifestId, m.stateVersion)}
                           >
                             Retire
@@ -559,7 +569,7 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
                             <button
                               type="button"
                               className="btn btn-sm btn-danger"
-                              disabled={busyAction}
+                              disabled={ordinaryMutationDisabled}
                               onClick={() => void onRevokeManifest(m.manifestId, m.stateVersion)}
                             >
                               Revoke
@@ -623,7 +633,7 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
           <button
             type="button"
             className="btn"
-            disabled={busyAction || agentIdInput.trim().length === 0}
+            disabled={ordinaryMutationDisabled || agentIdInput.trim().length === 0}
             onClick={() => void handleAgentLifecycleClick('SUSPENDED')}
           >
             Suspend Agent
@@ -631,7 +641,7 @@ export function HrLifecycleTab(props: HrLifecycleTabProps) {
           <button
             type="button"
             className="btn btn-danger"
-            disabled={busyAction || agentIdInput.trim().length === 0}
+            disabled={ordinaryMutationDisabled || agentIdInput.trim().length === 0}
             onClick={() => void handleAgentLifecycleClick('RETIRED')}
           >
             Retire Agent

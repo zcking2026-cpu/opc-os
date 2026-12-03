@@ -46,6 +46,8 @@ export interface BusinessRevenueTabProps {
   readonly commercialFacts: readonly CommercialFactListEntryDto[];
   readonly attributionResult: PerformanceAttributionViewDto | null;
   readonly busyAction: boolean;
+  readonly guardBlocked?: boolean | undefined;
+  readonly guardUncertain?: boolean | undefined;
   readonly onValidationError: (message: string) => void;
   readonly onCreateProject: (input: {
     readonly name: string;
@@ -183,6 +185,8 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
     commercialFacts,
     attributionResult,
     busyAction,
+    guardBlocked = false,
+    guardUncertain = false,
     onValidationError,
     onCreateProject,
     onTransitionProject,
@@ -202,6 +206,9 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
     onReconcileFact,
     onEvaluateAttribution,
   } = props;
+
+  const ordinaryMutationDisabled = Boolean(busyAction) || Boolean(guardBlocked);
+  const reconciliationDisabled = Boolean(busyAction) || Boolean(guardUncertain);
 
   // Revenue Fact / Estimate form
   const [factProvider, setFactProvider] = useState<string>('stripe');
@@ -279,6 +286,9 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
 
   const handleFactSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
+    if (ordinaryMutationDisabled) {
+      return;
+    }
     if (
       factProvider.trim().length === 0 ||
       factAccount.trim().length === 0 ||
@@ -418,6 +428,9 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
 
   const handleProjectSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
+    if (ordinaryMutationDisabled) {
+      return;
+    }
     if (
       projName.trim().length === 0 ||
       projGoalRef.trim().length === 0 ||
@@ -438,6 +451,9 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
 
   const handleProductSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
+    if (ordinaryMutationDisabled) {
+      return;
+    }
     if (prodName.trim().length === 0 || prodMaintRef.trim().length === 0) {
       onValidationError('Product name and maintenanceRef are required.');
       return;
@@ -453,6 +469,9 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
 
   const handleRegisterCustomerSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
+    if (ordinaryMutationDisabled) {
+      return;
+    }
     if (
       custProvider.trim().length === 0 ||
       custAccount.trim().length === 0 ||
@@ -484,6 +503,9 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
 
   const handleObserveOrderSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
+    if (ordinaryMutationDisabled) {
+      return;
+    }
     const parsedCust = parseOptionalUuidInput(ordCustomerId, 'Order customerId');
     if (!parsedCust.ok || parsedCust.value === undefined) {
       onValidationError(parsedCust.ok ? 'Order customerId UUID is required.' : parsedCust.message);
@@ -524,6 +546,9 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
 
   const handleOpenSupportCaseSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
+    if (ordinaryMutationDisabled) {
+      return;
+    }
     const parsedCust = parseOptionalUuidInput(caseCustomerId, 'Support customerId');
     if (!parsedCust.ok || parsedCust.value === undefined) {
       onValidationError(parsedCust.ok ? 'Support customerId UUID is required.' : parsedCust.message);
@@ -552,6 +577,9 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
 
   const handleCommitmentSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
+    if (ordinaryMutationDisabled) {
+      return;
+    }
     const parsedCust = parseOptionalUuidInput(commCustId, 'customerId');
     if (!parsedCust.ok || parsedCust.value === undefined) {
       onValidationError(parsedCust.ok ? 'customerId UUID is required.' : parsedCust.message);
@@ -882,7 +910,7 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
               </label>
             </>
           )}
-          <button type="submit" className="btn btn-primary" disabled={busyAction}>
+          <button type="submit" className="btn btn-primary" disabled={ordinaryMutationDisabled}>
             {factKind === 'ESTIMATED' ? 'Propose Estimate' : 'Record Commercial Fact'}
           </button>
         </form>
@@ -956,7 +984,7 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
                           <button
                             type="button"
                             className="btn btn-sm btn-emerald"
-                            disabled={busyAction}
+                            disabled={reconciliationDisabled}
                             onClick={() =>
                               void onReconcileFact(
                                 fact.factId,
@@ -1125,7 +1153,7 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
                 onChange={(e) => setProjAcceptRef(e.target.value)}
               />
             </label>
-            <button type="submit" className="btn btn-primary" disabled={busyAction}>
+            <button type="submit" className="btn btn-primary" disabled={ordinaryMutationDisabled}>
               Create Project
             </button>
           </form>
@@ -1177,7 +1205,7 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
                             <button
                               type="button"
                               className="btn btn-sm"
-                              disabled={busyAction}
+                              disabled={ordinaryMutationDisabled}
                               onClick={() =>
                                 void onTransitionProject(p.projectId, target, p.version)
                               }
@@ -1222,7 +1250,7 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
                 onChange={(e) => setProdMaintRef(e.target.value)}
               />
             </label>
-            <button type="submit" className="btn btn-primary" disabled={busyAction}>
+            <button type="submit" className="btn btn-primary" disabled={ordinaryMutationDisabled}>
               Create Product
             </button>
           </form>
@@ -1282,7 +1310,7 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
                             <button
                               type="button"
                               className="btn btn-sm"
-                              disabled={busyAction}
+                              disabled={ordinaryMutationDisabled}
                               onClick={() => {
                                 const cleanRelRef = relRef.trim();
                                 if (cleanRelRef.length === 0) {
@@ -1316,7 +1344,7 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
                             <button
                               type="button"
                               className="btn btn-sm btn-primary"
-                              disabled={busyAction}
+                              disabled={ordinaryMutationDisabled}
                               onClick={() =>
                                 void onTransitionProduct(prod.productId, target, prod.version)
                               }
@@ -1391,7 +1419,7 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
                 onChange={(e) => setCustRightsRef(e.target.value)}
               />
             </label>
-            <button type="submit" className="btn btn-primary" disabled={busyAction}>
+            <button type="submit" className="btn btn-primary" disabled={ordinaryMutationDisabled}>
               Register Customer
             </button>
           </form>
@@ -1461,7 +1489,7 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
                 onChange={(e) => setOrdExponent(e.target.value)}
               />
             </label>
-            <button type="submit" className="btn btn-primary" disabled={busyAction}>
+            <button type="submit" className="btn btn-primary" disabled={ordinaryMutationDisabled}>
               Observe Order
             </button>
           </form>
@@ -1549,7 +1577,7 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
               onChange={(e) => setCommAuthRef(e.target.value)}
             />
           </label>
-          <button type="submit" className="btn btn-primary" disabled={busyAction}>
+          <button type="submit" className="btn btn-primary" disabled={ordinaryMutationDisabled}>
             Authorize Commitment
           </button>
         </form>
@@ -1601,7 +1629,7 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
                                   <button
                                     type="button"
                                     className="btn btn-sm btn-emerald"
-                                    disabled={busyAction}
+                                    disabled={ordinaryMutationDisabled}
                                     onClick={() =>
                                       void onAcceptFulfillment(f.fulfillmentId, {
                                         commitmentId: c.commitmentId,
@@ -1642,7 +1670,7 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
                             <button
                               type="button"
                               className="btn btn-sm"
-                              disabled={busyAction}
+                              disabled={ordinaryMutationDisabled}
                               onClick={() => {
                                 const cleanPart = fulPart.trim();
                                 const cleanEv = fulEv.trim();
@@ -1685,7 +1713,7 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
                             <button
                               type="button"
                               className="btn btn-sm"
-                              disabled={busyAction}
+                              disabled={ordinaryMutationDisabled}
                               onClick={() => {
                                 if (targetState === 'TRANSFERRED') {
                                   const succRaw = commSuccessorById[c.commitmentId] ?? '';
@@ -1797,7 +1825,7 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
               onChange={(e) => setCaseSummary(e.target.value)}
             />
           </label>
-          <button type="submit" className="btn btn-primary" disabled={busyAction}>
+          <button type="submit" className="btn btn-primary" disabled={ordinaryMutationDisabled}>
             Open Support Case
           </button>
         </form>
@@ -1847,7 +1875,7 @@ export function BusinessRevenueTab(props: BusinessRevenueTabProps) {
                           <button
                             type="button"
                             className="btn btn-sm"
-                            disabled={busyAction}
+                            disabled={ordinaryMutationDisabled}
                             onClick={() =>
                               void onTransitionSupportCase(sc.caseId, target, sc.version)
                             }

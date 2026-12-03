@@ -223,7 +223,7 @@ function resolveSystemSubTab(raw: string | undefined): SystemSubTab {
 }
 
 export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
-  const { token, session, sessionGen, handleUnauthorized } = useAuth();
+  const { token, session, sessionGen, handleUnauthorized, getLiveSessionGen } = useAuth();
   const { guardState, guardStale, refreshCore, markGuardStale } = useWorkspaceData();
   const { route, navigate } = useRouter();
 
@@ -232,12 +232,11 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
       ? resolveSystemSubTab(route.subTab)
       : 'reliability';
 
-  const sessionGenRef = useRef<number>(sessionGen);
-  sessionGenRef.current = sessionGen;
   const tokenRef = useRef<string>(token);
   tokenRef.current = token;
 
-  const isGuardBlocked = guardState !== 'active' || guardStale;
+  const isGuardActive = guardState === 'active' && !guardStale;
+  const isGuardBlocked = !isGuardActive;
   const isGuardUncertain = guardState === 'loading' || guardState === 'error' || guardStale;
 
   const guardBannerText = useMemo<string | null>(() => {
@@ -375,7 +374,7 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
   // ── Scoped Fetch 1: Replay & DR Reliability ──
   const fetchReliabilityScoped = useCallback(async (): Promise<void> => {
     const reqToken = tokenRef.current;
-    const reqGen = sessionGenRef.current;
+    const reqGen = getLiveSessionGen();
     if (reqToken.length === 0 || session === null) {
       return;
     }
@@ -393,7 +392,7 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
         fetchBackupSnapshots(reqToken, controller.signal),
         fetchRecoveryDrills(reqToken, controller.signal),
       ]);
-      if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
+      if (controller.signal.aborted || getLiveSessionGen() !== reqGen) {
         return;
       }
 
@@ -401,7 +400,7 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
         (r): r is PromiseRejectedResult => r.status === 'rejected',
       );
       if (rejected.some((r) => isUnauthorizedApiError(r.reason))) {
-        handleUnauthorized();
+        handleUnauthorized(undefined, reqGen);
         return;
       }
 
@@ -421,11 +420,11 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
       if (drAbortRef.current === controller) {
         drAbortRef.current = null;
       }
-      if (sessionGenRef.current === reqGen) {
+      if (getLiveSessionGen() === reqGen) {
         setDrLoading(false);
       }
     }
-  }, [handleUnauthorized, session]);
+  }, [getLiveSessionGen, handleUnauthorized, session]);
 
   useEffect(() => {
     if (activeSubTab !== 'reliability' || token.length === 0 || session === null) {
@@ -441,7 +440,7 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
   // ── Scoped Fetch 2: Maturity & Continuity (per-endpoint / per-section 403 & error isolation) ──
   const fetchMaturityScoped = useCallback(async (): Promise<void> => {
     const reqToken = tokenRef.current;
-    const reqGen = sessionGenRef.current;
+    const reqGen = getLiveSessionGen();
     if (reqToken.length === 0 || session === null) {
       return;
     }
@@ -465,7 +464,7 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
         fetchContinuityDrills(reqToken, controller.signal),
         fetchDegradationState(reqToken, controller.signal),
       ]);
-      if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
+      if (controller.signal.aborted || getLiveSessionGen() !== reqGen) {
         return;
       }
 
@@ -483,7 +482,7 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
 
       const rejected = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
       if (rejected.some((r) => isUnauthorizedApiError(r.reason))) {
-        handleUnauthorized();
+        handleUnauthorized(undefined, reqGen);
         return;
       }
 
@@ -566,11 +565,11 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
       if (maturityAbortRef.current === controller) {
         maturityAbortRef.current = null;
       }
-      if (sessionGenRef.current === reqGen) {
+      if (getLiveSessionGen() === reqGen) {
         setMaturityLoading(false);
       }
     }
-  }, [handleUnauthorized, session]);
+  }, [getLiveSessionGen, handleUnauthorized, session]);
 
   useEffect(() => {
     if (activeSubTab !== 'maturity' || token.length === 0 || session === null) {
@@ -586,7 +585,7 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
   // ── Scoped Fetch 3: Business & Revenue ──
   const fetchBusinessScoped = useCallback(async (): Promise<void> => {
     const reqToken = tokenRef.current;
-    const reqGen = sessionGenRef.current;
+    const reqGen = getLiveSessionGen();
     if (reqToken.length === 0 || session === null) {
       return;
     }
@@ -608,7 +607,7 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
         fetchRevenueSummary(reqToken, controller.signal),
         fetchCommercialFacts(reqToken, controller.signal),
       ]);
-      if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
+      if (controller.signal.aborted || getLiveSessionGen() !== reqGen) {
         return;
       }
 
@@ -616,7 +615,7 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
 
       const rejected = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
       if (rejected.some((r) => isUnauthorizedApiError(r.reason))) {
-        handleUnauthorized();
+        handleUnauthorized(undefined, reqGen);
         return;
       }
 
@@ -640,11 +639,11 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
       if (businessAbortRef.current === controller) {
         businessAbortRef.current = null;
       }
-      if (sessionGenRef.current === reqGen) {
+      if (getLiveSessionGen() === reqGen) {
         setBusinessLoading(false);
       }
     }
-  }, [handleUnauthorized, session]);
+  }, [getLiveSessionGen, handleUnauthorized, session]);
 
   useEffect(() => {
     if (activeSubTab !== 'business' || token.length === 0 || session === null) {
@@ -666,7 +665,7 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
       successMessage?: string,
     ): Promise<{ readonly ok: true; readonly value: T } | { readonly ok: false }> => {
       const reqToken = tokenRef.current;
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       if (reqToken.length === 0 || busyAction) {
         return { ok: false };
       }
@@ -682,7 +681,7 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
       setFeedback(null);
       try {
         const value = await fn(reqToken);
-        if (sessionGenRef.current !== reqGen) {
+        if (getLiveSessionGen() !== reqGen) {
           return { ok: false };
         }
         if (successMessage !== undefined) {
@@ -693,25 +692,33 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
         }
         return { ok: true, value };
       } catch (err: unknown) {
-        if (isAbortError(err) || sessionGenRef.current !== reqGen) {
+        if (isAbortError(err) || getLiveSessionGen() !== reqGen) {
           return { ok: false };
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return { ok: false };
         }
         if (isConflictOrStoppedError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
         }
         setFeedback({ tone: 'danger', text: formatOpsError(err) });
         return { ok: false };
       } finally {
-        if (sessionGenRef.current === reqGen) {
+        if (getLiveSessionGen() === reqGen) {
           setBusyAction(false);
         }
       }
     },
-    [busyAction, guardBannerText, handleUnauthorized, isGuardBlocked, isGuardUncertain, markGuardStale],
+    [
+      busyAction,
+      getLiveSessionGen,
+      guardBannerText,
+      handleUnauthorized,
+      isGuardBlocked,
+      isGuardUncertain,
+      markGuardStale,
+    ],
   );
 
   const runScopedMutation = useCallback(
@@ -754,7 +761,7 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
       }[];
     }): Promise<boolean> => {
       const reqToken = tokenRef.current;
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       if (reqToken.length === 0 || busyAction) {
         return false;
       }
@@ -766,21 +773,21 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
       setFeedback(null);
       try {
         const res = await runOfflineReplayDebugApi(reqToken, input, controller.signal);
-        if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
+        if (controller.signal.aborted || getLiveSessionGen() !== reqGen) {
           return false;
         }
         setReplayResult(res);
         return true;
       } catch (err: unknown) {
-        if (controller.signal.aborted || isAbortError(err) || sessionGenRef.current !== reqGen) {
+        if (controller.signal.aborted || isAbortError(err) || getLiveSessionGen() !== reqGen) {
           return false;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return false;
         }
         if (isConflictOrStoppedError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
         }
         setFeedback({ tone: 'danger', text: formatOpsError(err) });
         return false;
@@ -788,12 +795,12 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
         if (replayAbortRef.current === controller) {
           replayAbortRef.current = null;
         }
-        if (sessionGenRef.current === reqGen) {
+        if (getLiveSessionGen() === reqGen) {
           setBusyAction(false);
         }
       }
     },
-    [busyAction, handleUnauthorized, markGuardStale],
+    [busyAction, getLiveSessionGen, handleUnauthorized, markGuardStale],
   );
 
   const handleEvaluateGcPlan = useCallback(
@@ -804,7 +811,7 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
       readonly limit?: number;
     }): Promise<boolean> => {
       const reqToken = tokenRef.current;
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       if (reqToken.length === 0 || busyAction) {
         return false;
       }
@@ -816,21 +823,21 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
       setFeedback(null);
       try {
         const res = await evaluateArtifactGcPlanApi(reqToken, input, controller.signal);
-        if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
+        if (controller.signal.aborted || getLiveSessionGen() !== reqGen) {
           return false;
         }
         setGcPlanResult(res);
         return true;
       } catch (err: unknown) {
-        if (controller.signal.aborted || isAbortError(err) || sessionGenRef.current !== reqGen) {
+        if (controller.signal.aborted || isAbortError(err) || getLiveSessionGen() !== reqGen) {
           return false;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return false;
         }
         if (isConflictOrStoppedError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
         }
         setFeedback({ tone: 'danger', text: formatOpsError(err) });
         return false;
@@ -838,12 +845,12 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
         if (gcAbortRef.current === controller) {
           gcAbortRef.current = null;
         }
-        if (sessionGenRef.current === reqGen) {
+        if (getLiveSessionGen() === reqGen) {
           setBusyAction(false);
         }
       }
     },
-    [busyAction, handleUnauthorized, markGuardStale],
+    [busyAction, getLiveSessionGen, handleUnauthorized, markGuardStale],
   );
 
   const handleEvaluateRetirement = useCallback(
@@ -856,7 +863,7 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
       readonly unknownDependenciesCount?: number;
     }): Promise<boolean> => {
       const reqToken = tokenRef.current;
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       if (reqToken.length === 0 || busyAction) {
         return false;
       }
@@ -868,21 +875,21 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
       setFeedback(null);
       try {
         const res = await evaluateAssetRetirementApi(reqToken, input, controller.signal);
-        if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
+        if (controller.signal.aborted || getLiveSessionGen() !== reqGen) {
           return false;
         }
         setRetirementEvaluation(res);
         return true;
       } catch (err: unknown) {
-        if (controller.signal.aborted || isAbortError(err) || sessionGenRef.current !== reqGen) {
+        if (controller.signal.aborted || isAbortError(err) || getLiveSessionGen() !== reqGen) {
           return false;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return false;
         }
         if (isConflictOrStoppedError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
         }
         setFeedback({ tone: 'danger', text: formatOpsError(err) });
         return false;
@@ -890,12 +897,12 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
         if (retirementEvalAbortRef.current === controller) {
           retirementEvalAbortRef.current = null;
         }
-        if (sessionGenRef.current === reqGen) {
+        if (getLiveSessionGen() === reqGen) {
           setBusyAction(false);
         }
       }
     },
-    [busyAction, handleUnauthorized, markGuardStale],
+    [busyAction, getLiveSessionGen, handleUnauthorized, markGuardStale],
   );
 
   const handleEvaluateAttribution = useCallback(
@@ -911,7 +918,7 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
       readonly humanMinutes?: number;
     }): Promise<boolean> => {
       const reqToken = tokenRef.current;
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       if (reqToken.length === 0 || busyAction) {
         return false;
       }
@@ -923,21 +930,21 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
       setFeedback(null);
       try {
         const res = await evaluatePerformanceAttributionApi(reqToken, input, controller.signal);
-        if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
+        if (controller.signal.aborted || getLiveSessionGen() !== reqGen) {
           return false;
         }
         setAttributionResult(res);
         return true;
       } catch (err: unknown) {
-        if (controller.signal.aborted || isAbortError(err) || sessionGenRef.current !== reqGen) {
+        if (controller.signal.aborted || isAbortError(err) || getLiveSessionGen() !== reqGen) {
           return false;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return false;
         }
         if (isConflictOrStoppedError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
         }
         setFeedback({ tone: 'danger', text: formatOpsError(err) });
         return false;
@@ -945,12 +952,12 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
         if (attributionAbortRef.current === controller) {
           attributionAbortRef.current = null;
         }
-        if (sessionGenRef.current === reqGen) {
+        if (getLiveSessionGen() === reqGen) {
           setBusyAction(false);
         }
       }
     },
-    [busyAction, handleUnauthorized, markGuardStale],
+    [busyAction, getLiveSessionGen, handleUnauthorized, markGuardStale],
   );
 
   const tabItems: readonly TabItem[] = [
@@ -1042,7 +1049,7 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
             </span>
             <span>{guardBannerText}</span>
           </div>
-          <Button variant="secondary" size="sm" onClick={() => void refreshCore()}>
+          <Button variant="secondary" size="sm" onClick={() => void refreshCore(getLiveSessionGen())}>
             同步守卫状态
           </Button>
         </div>
@@ -1089,7 +1096,9 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
                 backups={backupSnapshots}
                 drills={recoveryDrills}
                 gcPlanResult={gcPlanResult}
-                busyAction={busyAction || isGuardUncertain}
+                busyAction={busyAction}
+                guardBlocked={!isGuardActive}
+                guardUncertain={isGuardUncertain}
                 onValidationError={(msg) => setFeedback({ tone: 'warning', text: msg })}
                 onRunReplay={handleRunReplay}
                 onCreateBackup={async (logicalIdPrefix) =>
@@ -1173,7 +1182,8 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
                 continuityPlans={continuityPlans}
                 continuityDrills={continuityDrills}
                 degradationState={degradationState}
-                busyAction={busyAction || isGuardBlocked}
+                busyAction={busyAction}
+                guardBlocked={!isGuardActive}
                 onValidationError={(msg) => setFeedback({ tone: 'warning', text: msg })}
                 onRegisterWindow={async (input) =>
                   await runScopedMutation(
@@ -1320,7 +1330,9 @@ export function OpsSystemOpsPage({ refreshTrigger }: OpsSystemOpsPageProps) {
                 revenueSummary={revenueSummary}
                 commercialFacts={commercialFacts}
                 attributionResult={attributionResult}
-                busyAction={busyAction || isGuardUncertain}
+                busyAction={busyAction}
+                guardBlocked={!isGuardActive}
+                guardUncertain={isGuardUncertain}
                 onValidationError={(msg) => setFeedback({ tone: 'warning', text: msg })}
                 onCreateProject={async (input) =>
                   await runScopedMutation(

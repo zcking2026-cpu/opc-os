@@ -381,7 +381,7 @@ export interface ConversationWorkspaceController {
   readonly guardStale: boolean;
   readonly isGuardActive: boolean;
   readonly guardBlockedReason: string | null;
-  readonly refreshCore: () => Promise<void>;
+  readonly refreshCore: (expectedSessionGen?: number) => Promise<void>;
 
   // Threads & sidebar
   readonly inboxThread: FounderThreadSummaryDto | null;
@@ -544,7 +544,8 @@ export interface ConversationWorkspaceController {
 }
 
 export function useConversationWorkspace(): ConversationWorkspaceController {
-  const { token, session, authStatus, sessionGen, handleUnauthorized } = useAuth();
+  const { token, session, authStatus, sessionGen, handleUnauthorized, getLiveSessionGen } =
+    useAuth();
   const {
     overview,
     approvals,
@@ -691,9 +692,6 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
   }, []);
 
   // Latest-value refs for stable callbacks & race guards
-  const sessionGenRef = useRef<number>(sessionGen);
-  sessionGenRef.current = sessionGen;
-
   const isGuardActiveRef = useRef<boolean>(isGuardActive);
   isGuardActiveRef.current = isGuardActive;
 
@@ -904,13 +902,13 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
   );
 
   const abortActiveChatForThreadSwitch = useCallback((): void => {
-    const reqGen = sessionGenRef.current;
+    const reqGen = getLiveSessionGen();
     if (chatAbortRef.current !== null) {
       markInFlightChatSendsUnresolved(reqGen, SWITCH_THREAD_ABORT_MESSAGE);
       chatAbortRef.current.abort();
       chatAbortRef.current = null;
     }
-  }, [markInFlightChatSendsUnresolved]);
+  }, [getLiveSessionGen, markInFlightChatSendsUnresolved]);
 
   const applySyncedThreadPayload = useCallback(
     (res: ThreadMessagesResponseDto, targetSession: SessionIdentityDto | null): void => {
@@ -977,7 +975,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       readonly inboxThread: FounderThreadSummaryDto;
       readonly taskThreads: readonly FounderTaskThreadItemDto[];
     } | null> => {
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       if (!canUseDesk || token.trim().length === 0) {
         return null;
       }
@@ -1002,7 +1000,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         });
         if (
           !isMountedRef.current ||
-          reqGen !== sessionGenRef.current ||
+          reqGen !== getLiveSessionGen() ||
           seq !== threadListReqSeqRef.current ||
           controller.signal.aborted
         ) {
@@ -1032,7 +1030,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       } catch (err: unknown) {
         if (
           !isMountedRef.current ||
-          reqGen !== sessionGenRef.current ||
+          reqGen !== getLiveSessionGen() ||
           seq !== threadListReqSeqRef.current ||
           controller.signal.aborted ||
           isAbortError(err)
@@ -1040,7 +1038,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           return null;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return null;
         }
         setThreadListError(formatUserFacingError(err));
@@ -1051,7 +1049,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         }
         if (
           isMountedRef.current &&
-          reqGen === sessionGenRef.current &&
+          reqGen === getLiveSessionGen() &&
           seq === threadListReqSeqRef.current
         ) {
           setLoadingThreadList(false);
@@ -1059,7 +1057,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         }
       }
     },
-    [canUseDesk, handleUnauthorized, token],
+    [canUseDesk, getLiveSessionGen, handleUnauthorized, token],
   );
 
   const openThreadById = useCallback(
@@ -1071,7 +1069,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         readonly syncUrl?: 'push' | 'replace' | 'none';
       },
     ): Promise<FounderThreadSummaryDto | null> => {
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       if (!canUseDesk || session === null || token.trim().length === 0) {
         return null;
       }
@@ -1102,7 +1100,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         const res = await fetchThreadMessagesApi(token, threadId, controller.signal);
         if (
           !isMountedRef.current ||
-          reqGen !== sessionGenRef.current ||
+          reqGen !== getLiveSessionGen() ||
           seq !== threadLoadReqSeqRef.current ||
           controller.signal.aborted
         ) {
@@ -1127,7 +1125,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       } catch (err: unknown) {
         if (
           !isMountedRef.current ||
-          reqGen !== sessionGenRef.current ||
+          reqGen !== getLiveSessionGen() ||
           seq !== threadLoadReqSeqRef.current ||
           controller.signal.aborted ||
           isAbortError(err)
@@ -1135,7 +1133,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           return null;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return null;
         }
         setThreadLoadFailure({
@@ -1149,7 +1147,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         }
         if (
           isMountedRef.current &&
-          reqGen === sessionGenRef.current &&
+          reqGen === getLiveSessionGen() &&
           seq === threadLoadReqSeqRef.current
         ) {
           setLoadingThread(false);
@@ -1161,6 +1159,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       applySyncedThreadPayload,
       canUseDesk,
       clearAllPendingUploads,
+      getLiveSessionGen,
       handleUnauthorized,
       navigate,
       replace,
@@ -1178,7 +1177,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         readonly syncUrl?: 'push' | 'replace' | 'none';
       },
     ): Promise<FounderThreadSummaryDto | null> => {
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       if (!canUseDesk || session === null || token.trim().length === 0) {
         return null;
       }
@@ -1231,7 +1230,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         );
         if (
           !isMountedRef.current ||
-          reqGen !== sessionGenRef.current ||
+          reqGen !== getLiveSessionGen() ||
           seq !== threadLoadReqSeqRef.current ||
           controller.signal.aborted
         ) {
@@ -1253,7 +1252,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       } catch (err: unknown) {
         if (
           !isMountedRef.current ||
-          reqGen !== sessionGenRef.current ||
+          reqGen !== getLiveSessionGen() ||
           seq !== threadLoadReqSeqRef.current ||
           controller.signal.aborted ||
           isAbortError(err)
@@ -1261,7 +1260,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           return null;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return null;
         }
         // Preserve the exact failed taskId so retryThreadLoad() retries THIS task!
@@ -1281,6 +1280,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       abortActiveChatForThreadSwitch,
       canUseDesk,
       clearAllPendingUploads,
+      getLiveSessionGen,
       handleUnauthorized,
       loadThreadList,
       openThreadById,
@@ -1311,7 +1311,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         });
       }
 
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       if (!canUseDesk || session === null || token.trim().length === 0) {
         return null;
       }
@@ -1332,7 +1332,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         );
         if (
           !isMountedRef.current ||
-          reqGen !== sessionGenRef.current ||
+          reqGen !== getLiveSessionGen() ||
           seq !== threadLoadReqSeqRef.current ||
           controller.signal.aborted
         ) {
@@ -1346,7 +1346,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       } catch (err: unknown) {
         if (
           !isMountedRef.current ||
-          reqGen !== sessionGenRef.current ||
+          reqGen !== getLiveSessionGen() ||
           seq !== threadLoadReqSeqRef.current ||
           controller.signal.aborted ||
           isAbortError(err)
@@ -1354,7 +1354,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           return null;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return null;
         }
         setThreadLoadFailure({
@@ -1365,7 +1365,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         return null;
       }
     },
-    [canUseDesk, handleUnauthorized, openThreadById, replace, session, token],
+    [canUseDesk, getLiveSessionGen, handleUnauthorized, openThreadById, replace, session, token],
   );
 
   const retryPendingTaskRevisionDraft = useCallback(async (): Promise<void> => {
@@ -1373,7 +1373,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     if (currentDraft === null || currentDraft.loading) {
       return;
     }
-    const reqGen = sessionGenRef.current;
+    const reqGen = getLiveSessionGen();
     const opSeq = ++revisionOpSeqRef.current;
     const loadingDraft: PendingTaskRevisionDraft = {
       ...currentDraft,
@@ -1389,7 +1389,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     });
     if (
       !isMountedRef.current ||
-      reqGen !== sessionGenRef.current ||
+      reqGen !== getLiveSessionGen() ||
       opSeq !== revisionOpSeqRef.current
     ) {
       return;
@@ -1427,7 +1427,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       pendingTaskRevisionDraftRef.current = failedDraft;
       setPendingTaskRevisionDraft(failedDraft);
     }
-  }, [openTaskThread, replace]);
+  }, [getLiveSessionGen, openTaskThread, replace]);
 
   const discardPendingTaskRevisionDraft = useCallback((): void => {
     revisionOpSeqRef.current += 1;
@@ -1488,7 +1488,11 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     if (!canUseDesk || session === null || token.trim().length === 0) {
       return null;
     }
+    const reqGen = getLiveSessionGen();
     const created = await createOrOpenFounderThreadApi(token, { kind: 'inbox' });
+    if (!isMountedRef.current || getLiveSessionGen() !== reqGen) {
+      return null;
+    }
     inboxThreadRef.current = created;
     syncDraftOnThreadTransition(activeThreadRef.current, created);
     activeThreadRef.current = created;
@@ -1496,7 +1500,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     setActiveThread(created);
     saveActiveThreadPointer(created.threadId, session);
     return created;
-  }, [canUseDesk, saveActiveThreadPointer, session, syncDraftOnThreadTransition, token]);
+  }, [canUseDesk, getLiveSessionGen, saveActiveThreadPointer, session, syncDraftOnThreadTransition, token]);
 
   // Track component mount lifetime so unmounted async continuations cannot mutate state or navigate
   useEffect(() => {
@@ -1648,7 +1652,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       if (publicProposal !== null && res.proposalId === undefined) {
         try {
           const synced = await fetchThreadMessagesApi(token, effectiveThreadId, controller.signal);
-          if (reqGen !== sessionGenRef.current || controller.signal.aborted) {
+          if (reqGen !== getLiveSessionGen() || controller.signal.aborted) {
             return;
           }
           const matchedMsg =
@@ -1684,7 +1688,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         }
       }
 
-      if (reqGen !== sessionGenRef.current || controller.signal.aborted) {
+      if (reqGen !== getLiveSessionGen() || controller.signal.aborted) {
         return;
       }
 
@@ -1769,12 +1773,19 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           invalidateTaskCache(refreshTaskId);
           void loadUserDeliverables(refreshTaskId, { force: true }).catch(() => undefined);
         }
-        void refreshCore();
+        void refreshCore(reqGen);
       }
 
       void loadThreadList(threadSearchQueryRef.current, 0, false);
     },
-    [invalidateTaskCache, loadThreadList, loadUserDeliverables, refreshCore, token],
+    [
+      getLiveSessionGen,
+      invalidateTaskCache,
+      loadThreadList,
+      loadUserDeliverables,
+      refreshCore,
+      token,
+    ],
   );
 
   const sendChat = useCallback(
@@ -1817,7 +1828,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         return;
       }
 
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       const effectiveContent = trimmed.length > 0 ? trimmed : '已上传附件，请查看并协助处理。';
 
       setChatError(null);
@@ -1828,7 +1839,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         try {
           targetThread = await ensureActiveThreadForAction();
         } catch (err: unknown) {
-          if (reqGen !== sessionGenRef.current) {
+          if (reqGen !== getLiveSessionGen()) {
             return;
           }
           if (isAbortError(err)) {
@@ -1836,11 +1847,11 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
             return;
           }
           if (isUnauthorizedApiError(err)) {
-            handleUnauthorized();
+            handleUnauthorized(undefined, reqGen);
             return;
           }
           if (isCompanyStoppedError(err) || isConflictCasError(err)) {
-            markGuardStale();
+            markGuardStale(reqGen);
           }
           setSendingChat(false);
           setChatError(formatUserFacingError(err));
@@ -1848,7 +1859,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         }
       }
 
-      if (targetThread === null || reqGen !== sessionGenRef.current) {
+      if (targetThread === null || reqGen !== getLiveSessionGen()) {
         setSendingChat(false);
         return;
       }
@@ -2022,7 +2033,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
 
       try {
         const res = await sendFounderDeskChatExact(token, frozenBody, controller.signal);
-        if (reqGen !== sessionGenRef.current || controller.signal.aborted) {
+        if (reqGen !== getLiveSessionGen() || controller.signal.aborted) {
           return;
         }
         await applyChatResponseToThread({
@@ -2040,12 +2051,12 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
               : {}),
           },
         });
-        if (reqGen !== sessionGenRef.current || controller.signal.aborted) {
+        if (reqGen !== getLiveSessionGen() || controller.signal.aborted) {
           return;
         }
         removePendingChatSend(targetThreadId, requestId);
       } catch (err: unknown) {
-        if (reqGen !== sessionGenRef.current) {
+        if (reqGen !== getLiveSessionGen()) {
           return;
         }
         if (controller.signal.aborted || isAbortError(err)) {
@@ -2058,11 +2069,11 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           return;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return;
         }
         if (isCompanyStoppedError(err) || isConflictCasError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
         }
 
         const busy = isResourceBusyError(err);
@@ -2077,7 +2088,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         if (chatAbortRef.current === controller) {
           chatAbortRef.current = null;
         }
-        if (reqGen === sessionGenRef.current) {
+        if (reqGen === getLiveSessionGen()) {
           setSendingChat(false);
         }
       }
@@ -2086,6 +2097,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       applyChatResponseToThread,
       canUseDesk,
       ensureActiveThreadForAction,
+      getLiveSessionGen,
       handleUnauthorized,
       isGuardActive,
       markGuardStale,
@@ -2103,7 +2115,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
   // INV-5 / INV-6: Reconcile thread messages first, then replay exact frozen payload with SAME requestId
   const retryPendingChatSend = useCallback(
     async (pending: PendingChatSend): Promise<void> => {
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       if (
         pending.sessionGen !== reqGen ||
         !canUseDesk ||
@@ -2144,7 +2156,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       try {
         // Step 1: Fetch server thread history first to detect an already-COMPLETED assistant row
         const synced = await fetchThreadMessagesApi(token, pending.threadId, controller.signal);
-        if (reqGen !== sessionGenRef.current || controller.signal.aborted) {
+        if (reqGen !== getLiveSessionGen() || controller.signal.aborted) {
           return;
         }
 
@@ -2171,7 +2183,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
 
         // Step 2: Replay exact frozen body with the EXACT SAME requestId (handles none / CLAIMED / HANDED_OFF / INTERRUPTED)
         const res = await sendFounderDeskChatExact(token, trackedPending.body, controller.signal);
-        if (reqGen !== sessionGenRef.current || controller.signal.aborted) {
+        if (reqGen !== getLiveSessionGen() || controller.signal.aborted) {
           return;
         }
 
@@ -2182,7 +2194,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
             res.threadId ?? pending.threadId,
             controller.signal,
           );
-          if (reqGen !== sessionGenRef.current || controller.signal.aborted) {
+          if (reqGen !== getLiveSessionGen() || controller.signal.aborted) {
             return;
           }
           if (activeThreadRef.current?.threadId === (res.threadId ?? pending.threadId)) {
@@ -2219,11 +2231,11 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
             invalidateTaskCache(refreshTaskId);
             void loadUserDeliverables(refreshTaskId, { force: true }).catch(() => undefined);
           }
-          void refreshCore();
+          void refreshCore(reqGen);
         }
         void loadThreadList(threadSearchQueryRef.current, 0, false);
       } catch (err: unknown) {
-        if (reqGen !== sessionGenRef.current) {
+        if (reqGen !== getLiveSessionGen()) {
           return;
         }
         if (controller.signal.aborted || isAbortError(err)) {
@@ -2236,11 +2248,11 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           return;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return;
         }
         if (isCompanyStoppedError(err) || isConflictCasError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
         }
         const busy = isResourceBusyError(err);
         upsertPendingChatSend({
@@ -2253,7 +2265,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         if (chatAbortRef.current === controller) {
           chatAbortRef.current = null;
         }
-        if (reqGen === sessionGenRef.current) {
+        if (reqGen === getLiveSessionGen()) {
           setRetryingPendingId((curr) => (curr === pending.requestId ? null : curr));
         }
       }
@@ -2262,6 +2274,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       applyChatResponseToThread,
       applySyncedThreadPayload,
       canUseDesk,
+      getLiveSessionGen,
       handleUnauthorized,
       invalidateTaskCache,
       isGuardActive,
@@ -2347,9 +2360,9 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     }
 
     let effectCanceled = false;
-    const reqGen = sessionGenRef.current;
+    const reqGen = getLiveSessionGen();
     const isCanceled = (): boolean =>
-      effectCanceled || !isMountedRef.current || reqGen !== sessionGenRef.current;
+      effectCanceled || !isMountedRef.current || reqGen !== getLiveSessionGen();
     const cleanup = (): void => {
       effectCanceled = true;
       revisionOpSeqRef.current += 1;
@@ -2679,6 +2692,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     }
   }, [
     canUseDesk,
+    getLiveSessionGen,
     guardStale,
     guardState,
     isGuardActive,
@@ -2725,7 +2739,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           return;
         }
         finished = true;
-        if (reqGen !== sessionGenRef.current) {
+        if (reqGen !== getLiveSessionGen()) {
           return;
         }
         const currCount = activeDeliverablesLoadCountByTaskRef.current.get(taskId) ?? 0;
@@ -2746,7 +2760,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         }
       };
     },
-    [],
+    [getLiveSessionGen],
   );
 
   useEffect(() => {
@@ -2756,7 +2770,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       return;
     }
 
-    const reqGen = sessionGenRef.current;
+    const reqGen = getLiveSessionGen();
     const targetTaskId = activeTaskId;
     const finishLoad = beginActiveDeliverablesLoad(targetTaskId, reqGen);
 
@@ -2780,6 +2794,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     activeTaskFingerprint,
     activeTaskId,
     beginActiveDeliverablesLoad,
+    getLiveSessionGen,
     isAuthenticated,
     loadTaskDetailById,
     loadUserDeliverables,
@@ -2808,11 +2823,11 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
   }, [activeTaskId, approvals]);
 
   const refreshActiveTaskContext = useCallback(async (): Promise<void> => {
+    const reqGen = getLiveSessionGen();
     if (activeTaskId === null) {
-      await refreshCore();
+      await refreshCore(reqGen);
       return;
     }
-    const reqGen = sessionGenRef.current;
     const targetTaskId = activeTaskId;
     invalidateTaskCache(targetTaskId);
     const finishLoad = beginActiveDeliverablesLoad(targetTaskId, reqGen);
@@ -2822,7 +2837,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         ...(tasksByIdRef.current.get(targetTaskId) === undefined
           ? [loadTaskDetailById(targetTaskId, { force: true })]
           : []),
-        refreshCore(),
+        refreshCore(reqGen),
       ]);
     } finally {
       finishLoad();
@@ -2830,6 +2845,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
   }, [
     activeTaskId,
     beginActiveDeliverablesLoad,
+    getLiveSessionGen,
     invalidateTaskCache,
     loadTaskDetailById,
     loadUserDeliverables,
@@ -2894,7 +2910,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       return;
     }
 
-    const reqGen = sessionGenRef.current;
+    const reqGen = getLiveSessionGen();
     abortActiveChatForThreadSwitch();
     threadLoadAbortRef.current?.abort();
     const controller = new AbortController();
@@ -2915,7 +2931,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         { kind: 'inbox', archivePrevious: true },
         controller.signal,
       );
-      if (reqGen !== sessionGenRef.current || controller.signal.aborted) {
+      if (reqGen !== getLiveSessionGen() || controller.signal.aborted) {
         return;
       }
       const leavingThread = activeThreadRef.current;
@@ -2951,22 +2967,22 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       });
       void loadThreadList(threadSearchQueryRef.current, 0, false);
     } catch (err: unknown) {
-      if (reqGen !== sessionGenRef.current || controller.signal.aborted || isAbortError(err)) {
+      if (reqGen !== getLiveSessionGen() || controller.signal.aborted || isAbortError(err)) {
         return;
       }
       if (isUnauthorizedApiError(err)) {
-        handleUnauthorized();
+        handleUnauthorized(undefined, reqGen);
         return;
       }
       if (isCompanyStoppedError(err) || isConflictCasError(err)) {
-        markGuardStale();
+        markGuardStale(reqGen);
       }
       setChatError(formatUserFacingError(err));
     } finally {
       if (threadLoadAbortRef.current === controller) {
         threadLoadAbortRef.current = null;
       }
-      if (reqGen === sessionGenRef.current) {
+      if (reqGen === getLiveSessionGen()) {
         setArchivingInbox(false);
       }
     }
@@ -2975,6 +2991,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     archivingInbox,
     canUseDesk,
     clearAllPendingUploads,
+    getLiveSessionGen,
     handleUnauthorized,
     isGuardActive,
     loadThreadList,
@@ -2990,7 +3007,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
   // Multimodal file upload domain
   const startSingleFileUpload = useCallback(
     async (localId: string, file: File): Promise<void> => {
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       if (!canUseDesk || !isGuardActive || token.trim().length === 0) {
         return;
       }
@@ -3003,15 +3020,15 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         targetThread = await ensureActiveThreadForAction();
       } catch (err: unknown) {
         uploadAbortMapRef.current.delete(localId);
-        if (reqGen !== sessionGenRef.current || controller.signal.aborted || isAbortError(err)) {
+        if (reqGen !== getLiveSessionGen() || controller.signal.aborted || isAbortError(err)) {
           return;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return;
         }
         if (isCompanyStoppedError(err) || isConflictCasError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
         }
         setPendingUploads((prev) =>
           prev.map((item) =>
@@ -3023,7 +3040,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         return;
       }
 
-      if (reqGen !== sessionGenRef.current || controller.signal.aborted) {
+      if (reqGen !== getLiveSessionGen() || controller.signal.aborted) {
         uploadAbortMapRef.current.delete(localId);
         return;
       }
@@ -3042,7 +3059,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           ...(targetThread !== null ? { threadId: targetThread.threadId } : {}),
           ...(targetTaskId !== undefined ? { taskId: targetTaskId } : {}),
           onProgress: (pct) => {
-            if (reqGen !== sessionGenRef.current || controller.signal.aborted) {
+            if (reqGen !== getLiveSessionGen() || controller.signal.aborted) {
               return;
             }
             setPendingUploads((prev) =>
@@ -3052,7 +3069,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           signal: controller.signal,
         });
 
-        if (reqGen !== sessionGenRef.current || controller.signal.aborted) {
+        if (reqGen !== getLiveSessionGen() || controller.signal.aborted) {
           return;
         }
 
@@ -3075,15 +3092,15 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           return next;
         });
       } catch (err: unknown) {
-        if (reqGen !== sessionGenRef.current || controller.signal.aborted || isAbortError(err)) {
+        if (reqGen !== getLiveSessionGen() || controller.signal.aborted || isAbortError(err)) {
           return;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return;
         }
         if (isCompanyStoppedError(err) || isConflictCasError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
         }
         setPendingUploads((prev) =>
           prev.map((item) =>
@@ -3101,6 +3118,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     [
       canUseDesk,
       ensureActiveThreadForAction,
+      getLiveSessionGen,
       handleUnauthorized,
       isGuardActive,
       markGuardStale,
@@ -3330,22 +3348,22 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       if (!canUseDesk || !isGuardActive || confirmingProposalId !== null) {
         return;
       }
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
 
       let targetThread: FounderThreadSummaryDto | null = activeThreadRef.current;
       if (targetThread === null) {
         try {
           targetThread = await ensureActiveThreadForAction();
         } catch (err: unknown) {
-          if (reqGen !== sessionGenRef.current || isAbortError(err)) {
+          if (reqGen !== getLiveSessionGen() || isAbortError(err)) {
             return;
           }
           if (isUnauthorizedApiError(err)) {
-            handleUnauthorized();
+            handleUnauthorized(undefined, reqGen);
             return;
           }
           if (isCompanyStoppedError(err) || isConflictCasError(err)) {
-            markGuardStale();
+            markGuardStale(reqGen);
           }
           setDraftErrorByProposal((prev) => ({
             ...prev,
@@ -3355,7 +3373,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         }
       }
 
-      if (targetThread === null || reqGen !== sessionGenRef.current) {
+      if (targetThread === null || reqGen !== getLiveSessionGen()) {
         return;
       }
 
@@ -3385,7 +3403,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           },
           controller.signal,
         );
-        if (reqGen !== sessionGenRef.current || controller.signal.aborted) {
+        if (reqGen !== getLiveSessionGen() || controller.signal.aborted) {
           return;
         }
 
@@ -3415,19 +3433,19 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           });
         }
 
-        void refreshCore();
+        void refreshCore(reqGen);
         void loadThreadList(threadSearchQueryRef.current, 0, false);
         void openThreadById(res.taskThreadId, { syncUrl: 'push' });
       } catch (err: unknown) {
-        if (reqGen !== sessionGenRef.current || controller.signal.aborted || isAbortError(err)) {
+        if (reqGen !== getLiveSessionGen() || controller.signal.aborted || isAbortError(err)) {
           return;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return;
         }
         if (isCompanyStoppedError(err) || isConflictCasError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
         }
         setDraftErrorByProposal((prev) => ({
           ...prev,
@@ -3440,7 +3458,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         if (dispatchAbortRef.current === controller) {
           dispatchAbortRef.current = null;
         }
-        if (reqGen === sessionGenRef.current) {
+        if (reqGen === getLiveSessionGen()) {
           setConfirmingProposalId((curr) => (curr === proposalId ? null : curr));
         }
       }
@@ -3449,6 +3467,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       canUseDesk,
       confirmingProposalId,
       ensureActiveThreadForAction,
+      getLiveSessionGen,
       handleUnauthorized,
       isGuardActive,
       loadThreadList,
@@ -3589,7 +3608,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         return;
       }
 
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       replanAbortRef.current?.abort();
       const controller = new AbortController();
       replanAbortRef.current = controller;
@@ -3642,7 +3661,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           controller.signal,
         );
 
-        if (reqGen !== sessionGenRef.current || controller.signal.aborted) {
+        if (reqGen !== getLiveSessionGen() || controller.signal.aborted) {
           return;
         }
 
@@ -3676,8 +3695,11 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         invalidateTaskCache(targetTaskId);
         await Promise.allSettled([
           loadUserDeliverables(targetTaskId, { force: true }),
-          refreshCore(),
+          refreshCore(reqGen),
         ]);
+        if (reqGen !== getLiveSessionGen() || controller.signal.aborted) {
+          return;
+        }
         void loadThreadList(threadSearchQueryRef.current, 0, false);
         if (
           activeThreadRef.current?.kind === 'task' &&
@@ -3690,18 +3712,18 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           });
         }
       } catch (err: unknown) {
-        if (reqGen !== sessionGenRef.current || controller.signal.aborted || isAbortError(err)) {
+        if (reqGen !== getLiveSessionGen() || controller.signal.aborted || isAbortError(err)) {
           return;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return;
         }
         if (isCompanyStoppedError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
         }
         if (isConflictCasError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
           setStaleReplanByTurnId((prev) => ({ ...prev, [turn.id]: true }));
           setReplanErrorByTurnId((prev) => ({
             ...prev,
@@ -3719,7 +3741,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         if (replanAbortRef.current === controller) {
           replanAbortRef.current = null;
         }
-        if (reqGen === sessionGenRef.current) {
+        if (reqGen === getLiveSessionGen()) {
           setReplanningTurnId((curr) => (curr === turn.id ? null : curr));
         }
       }
@@ -3727,6 +3749,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     [
       activeTaskId,
       canUseDesk,
+      getLiveSessionGen,
       handleUnauthorized,
       invalidateTaskCache,
       isGuardActive,
@@ -3813,7 +3836,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         return;
       }
 
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       verifyAbortRef.current?.abort();
       const controller = new AbortController();
       verifyAbortRef.current = controller;
@@ -3829,7 +3852,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           idempotencyKey: newIdempotencyKey(),
           signal: controller.signal,
         });
-        if (reqGen !== sessionGenRef.current || controller.signal.aborted) {
+        if (reqGen !== getLiveSessionGen() || controller.signal.aborted) {
           return;
         }
 
@@ -3864,21 +3887,21 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         invalidateTaskCache(taskId);
         await Promise.allSettled([
           loadUserDeliverables(taskId, { force: true }),
-          refreshCore(),
+          refreshCore(reqGen),
         ]);
       } catch (err: unknown) {
-        if (reqGen !== sessionGenRef.current || controller.signal.aborted || isAbortError(err)) {
+        if (reqGen !== getLiveSessionGen() || controller.signal.aborted || isAbortError(err)) {
           return;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return;
         }
         if (isCompanyStoppedError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
         }
         if (isConflictCasError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
           setTaskNoticeByTask((prev) => ({
             ...prev,
             [taskId]: {
@@ -3898,12 +3921,13 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         if (verifyAbortRef.current === controller) {
           verifyAbortRef.current = null;
         }
-        if (reqGen === sessionGenRef.current) {
+        if (reqGen === getLiveSessionGen()) {
           setVerifyingStepId((curr) => (curr === step.stepId ? null : curr));
         }
       }
     },
     [
+      getLiveSessionGen,
       handleUnauthorized,
       invalidateTaskCache,
       isGuardActive,
@@ -3926,7 +3950,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         return;
       }
 
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       transitionAbortRef.current?.abort();
       const controller = new AbortController();
       transitionAbortRef.current = controller;
@@ -3945,7 +3969,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           idempotencyKey: newIdempotencyKey(),
           signal: controller.signal,
         });
-        if (reqGen !== sessionGenRef.current || controller.signal.aborted) {
+        if (reqGen !== getLiveSessionGen() || controller.signal.aborted) {
           return;
         }
         const okMessage =
@@ -3965,19 +3989,22 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         invalidateTaskCache(taskId);
         await Promise.allSettled([
           loadUserDeliverables(taskId, { force: true }),
-          refreshCore(),
+          refreshCore(reqGen),
         ]);
+        if (reqGen !== getLiveSessionGen() || controller.signal.aborted) {
+          return;
+        }
         void loadThreadList(threadSearchQueryRef.current, 0, false);
       } catch (err: unknown) {
-        if (reqGen !== sessionGenRef.current || controller.signal.aborted || isAbortError(err)) {
+        if (reqGen !== getLiveSessionGen() || controller.signal.aborted || isAbortError(err)) {
           return;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return;
         }
         if (isCompanyStoppedError(err) || isConflictCasError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
           setTaskNoticeByTask((prev) => ({
             ...prev,
             [taskId]: {
@@ -3999,12 +4026,13 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         if (transitionAbortRef.current === controller) {
           transitionAbortRef.current = null;
         }
-        if (reqGen === sessionGenRef.current) {
+        if (reqGen === getLiveSessionGen()) {
           setTaskActionBusyId((curr) => (curr === taskId ? null : curr));
         }
       }
     },
     [
+      getLiveSessionGen,
       handleUnauthorized,
       invalidateTaskCache,
       isGuardActive,
@@ -4033,7 +4061,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         return;
       }
 
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       approveAbortRef.current?.abort();
       const controller = new AbortController();
       approveAbortRef.current = controller;
@@ -4046,25 +4074,25 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           idempotencyKey: newIdempotencyKey(),
           signal: controller.signal,
         });
-        if (reqGen !== sessionGenRef.current || controller.signal.aborted) {
+        if (reqGen !== getLiveSessionGen() || controller.signal.aborted) {
           return;
         }
         setApprovalFeedback({ tone: 'info', text: '已批准执行该项受控外部操作。' });
         invalidateTaskCache(approval.taskId);
         await Promise.allSettled([
           loadUserDeliverables(approval.taskId, { force: true }),
-          refreshCore(),
+          refreshCore(reqGen),
         ]);
       } catch (err: unknown) {
-        if (reqGen !== sessionGenRef.current || controller.signal.aborted || isAbortError(err)) {
+        if (reqGen !== getLiveSessionGen() || controller.signal.aborted || isAbortError(err)) {
           return;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return;
         }
         if (isCompanyStoppedError(err) || isConflictCasError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
           setApprovalFeedback({
             tone: 'warn',
             text: isConflictCasError(err)
@@ -4078,13 +4106,14 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         if (approveAbortRef.current === controller) {
           approveAbortRef.current = null;
         }
-        if (reqGen === sessionGenRef.current) {
+        if (reqGen === getLiveSessionGen()) {
           setApprovingId((curr) => (curr === approval.approvalId ? null : curr));
         }
       }
     },
     [
       approvingId,
+      getLiveSessionGen,
       handleUnauthorized,
       invalidateTaskCache,
       isGuardActive,
@@ -4130,7 +4159,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         return;
       }
 
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       controlAbortRef.current?.abort();
       const controller = new AbortController();
       controlAbortRef.current = controller;
@@ -4142,7 +4171,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           expectedVersionOverride,
           controller.signal,
         );
-        if (reqGen !== sessionGenRef.current || controller.signal.aborted) {
+        if (reqGen !== getLiveSessionGen() || controller.signal.aborted) {
           return;
         }
         if (expectedVersion === null) {
@@ -4176,7 +4205,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           );
         }
 
-        if (reqGen !== sessionGenRef.current || controller.signal.aborted) {
+        if (reqGen !== getLiveSessionGen() || controller.signal.aborted) {
           return;
         }
 
@@ -4194,19 +4223,22 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         invalidateTaskCache(taskId);
         await Promise.allSettled([
           loadUserDeliverables(taskId, { force: true }),
-          refreshCore(),
+          refreshCore(reqGen),
         ]);
+        if (reqGen !== getLiveSessionGen() || controller.signal.aborted) {
+          return;
+        }
         void loadThreadList(threadSearchQueryRef.current, 0, false);
       } catch (err: unknown) {
-        if (reqGen !== sessionGenRef.current || controller.signal.aborted || isAbortError(err)) {
+        if (reqGen !== getLiveSessionGen() || controller.signal.aborted || isAbortError(err)) {
           return;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return;
         }
         if (isCompanyStoppedError(err) || isConflictCasError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
           setTaskNoticeByTask((prev) => ({
             ...prev,
             [taskId]: {
@@ -4228,12 +4260,13 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         if (controlAbortRef.current === controller) {
           controlAbortRef.current = null;
         }
-        if (reqGen === sessionGenRef.current) {
+        if (reqGen === getLiveSessionGen()) {
           setTaskActionBusyId((curr) => (curr === taskId ? null : curr));
         }
       }
     },
     [
+      getLiveSessionGen,
       handleUnauthorized,
       invalidateTaskCache,
       isGuardActive,
@@ -4257,7 +4290,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         return;
       }
 
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       controlAbortRef.current?.abort();
       const controller = new AbortController();
       controlAbortRef.current = controller;
@@ -4274,7 +4307,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           expectedVersionOverride,
           controller.signal,
         );
-        if (reqGen !== sessionGenRef.current || controller.signal.aborted) {
+        if (reqGen !== getLiveSessionGen() || controller.signal.aborted) {
           return;
         }
         if (expectedVersion === null) {
@@ -4296,7 +4329,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           controller.signal,
         );
 
-        if (reqGen !== sessionGenRef.current || controller.signal.aborted) {
+        if (reqGen !== getLiveSessionGen() || controller.signal.aborted) {
           return;
         }
 
@@ -4319,19 +4352,22 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         invalidateTaskCache(taskId);
         await Promise.allSettled([
           loadUserDeliverables(taskId, { force: true }),
-          refreshCore(),
+          refreshCore(reqGen),
         ]);
+        if (reqGen !== getLiveSessionGen() || controller.signal.aborted) {
+          return;
+        }
         void loadThreadList(threadSearchQueryRef.current, 0, false);
       } catch (err: unknown) {
-        if (reqGen !== sessionGenRef.current || controller.signal.aborted || isAbortError(err)) {
+        if (reqGen !== getLiveSessionGen() || controller.signal.aborted || isAbortError(err)) {
           return;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return;
         }
         if (isCompanyStoppedError(err) || isConflictCasError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
           setTaskNoticeByTask((prev) => ({
             ...prev,
             [taskId]: {
@@ -4353,12 +4389,13 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         if (controlAbortRef.current === controller) {
           controlAbortRef.current = null;
         }
-        if (reqGen === sessionGenRef.current) {
+        if (reqGen === getLiveSessionGen()) {
           setTaskActionBusyId((curr) => (curr === taskId ? null : curr));
         }
       }
     },
     [
+      getLiveSessionGen,
       handleUnauthorized,
       invalidateTaskCache,
       isGuardActive,
@@ -4407,7 +4444,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         return;
       }
 
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       const effectiveAnswer =
         rawAnswer.length > 0 ? rawAnswer : '已上传所需补充材料，请结合附件继续执行。';
 
@@ -4437,7 +4474,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           controller.signal,
         );
 
-        if (reqGen !== sessionGenRef.current || controller.signal.aborted) {
+        if (reqGen !== getLiveSessionGen() || controller.signal.aborted) {
           return;
         }
 
@@ -4475,8 +4512,11 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         invalidateTaskCache(clarification.taskId);
         await Promise.allSettled([
           loadUserDeliverables(clarification.taskId, { force: true }),
-          refreshCore(),
+          refreshCore(reqGen),
         ]);
+        if (reqGen !== getLiveSessionGen() || controller.signal.aborted) {
+          return;
+        }
         void loadThreadList(threadSearchQueryRef.current, 0, false);
 
         if (
@@ -4490,15 +4530,15 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           });
         }
       } catch (err: unknown) {
-        if (reqGen !== sessionGenRef.current || controller.signal.aborted || isAbortError(err)) {
+        if (reqGen !== getLiveSessionGen() || controller.signal.aborted || isAbortError(err)) {
           return;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return;
         }
         if (isCompanyStoppedError(err) || isConflictCasError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
         }
         if (isConflictCasError(err)) {
           invalidateTaskCache(clarification.taskId);
@@ -4515,7 +4555,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         if (clarifyAbortRef.current === controller) {
           clarifyAbortRef.current = null;
         }
-        if (reqGen === sessionGenRef.current) {
+        if (reqGen === getLiveSessionGen()) {
           setAnsweringClarificationId((curr) =>
             curr === clarification.clarificationId ? null : curr,
           );
@@ -4524,6 +4564,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     },
     [
       answeringClarificationId,
+      getLiveSessionGen,
       handleUnauthorized,
       invalidateTaskCache,
       isGuardActive,
@@ -4797,6 +4838,12 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
   const activeCancelReceipt =
     activeTaskId !== null ? (cancelReceiptByTask[activeTaskId] ?? null) : null;
 
+  const refreshCoreWithGen = useCallback(
+    (expectedSessionGen?: number): Promise<void> =>
+      refreshCore(expectedSessionGen ?? getLiveSessionGen()),
+    [getLiveSessionGen, refreshCore],
+  );
+
   return {
     session,
     canUseDesk,
@@ -4804,7 +4851,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     guardStale,
     isGuardActive,
     guardBlockedReason,
-    refreshCore,
+    refreshCore: refreshCoreWithGen,
 
     inboxThread,
     activeThread,

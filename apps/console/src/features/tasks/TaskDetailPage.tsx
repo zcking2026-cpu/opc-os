@@ -61,6 +61,7 @@ import {
   isTerminalStatus,
   sanitizeBlockedReasonForUser,
 } from '../../design-system/status/status-map';
+import { inferMediaDeliverableKind } from '../deliverables/deliverable-helpers';
 import { MediaTicketPreview } from '../deliverables/MediaTicketPreview';
 import './tasks.css';
 
@@ -226,21 +227,7 @@ function downloadTextAsMarkdownFile(
 }
 
 function mapMediaToPreviewKind(attachment: MediaAttachmentPublicDto): DeliverableFileKind {
-  const mime = attachment.mimeType.toLowerCase();
-  const name = attachment.filename.toLowerCase();
-  if (mime === 'application/pdf' || name.endsWith('.pdf')) {
-    return 'pdf';
-  }
-  switch (attachment.mediaKind) {
-    case 'image':
-      return 'image';
-    case 'video':
-      return 'video';
-    case 'audio':
-      return 'audio';
-    default:
-      return 'file';
-  }
+  return inferMediaDeliverableKind(attachment).kind;
 }
 
 function getMediaKindLabel(kind: MediaAttachmentPublicDto['mediaKind']): string {
@@ -446,7 +433,8 @@ interface TaskMediaCardProps {
   readonly attachment: MediaAttachmentPublicDto;
   readonly token: string;
   readonly sessionGen: number;
-  readonly onBearerUnauthorized: () => void;
+  readonly getLiveSessionGen: () => number;
+  readonly onBearerUnauthorized: (expectedSessionGen?: number) => void;
   readonly onOpenDrawerPreview?: ((attachment: MediaAttachmentPublicDto) => void) | undefined;
 }
 
@@ -454,6 +442,7 @@ function TaskMediaCard({
   attachment,
   token,
   sessionGen,
+  getLiveSessionGen,
   onBearerUnauthorized,
   onOpenDrawerPreview,
 }: TaskMediaCardProps) {
@@ -461,8 +450,6 @@ function TaskMediaCard({
   const abortRef = useRef<AbortController | null>(null);
   const ticketRef = useRef<MediaStreamTicketDto | null>(null);
   const retriedOnceRef = useRef<boolean>(false);
-  const sessionGenRef = useRef<number>(sessionGen);
-  sessionGenRef.current = sessionGen;
 
   const [visible, setVisible] = useState<boolean>(
     () => typeof IntersectionObserver === 'undefined',
@@ -479,7 +466,7 @@ function TaskMediaCard({
     attachment.mediaKind === 'audio';
 
   const requestTicket = useCallback(async (): Promise<MediaStreamTicketDto | null> => {
-    const reqGen = sessionGenRef.current;
+    const reqGen = getLiveSessionGen();
     if (token.trim().length === 0) {
       return null;
     }
@@ -497,7 +484,7 @@ function TaskMediaCard({
         attachment.attachmentId,
         controller.signal,
       );
-      if (sessionGenRef.current !== reqGen || controller.signal.aborted) {
+      if (getLiveSessionGen() !== reqGen || controller.signal.aborted) {
         return null;
       }
       if (!isSafeMediaUrl(issued.url) || !isSafeMediaUrl(issued.downloadUrl)) {
@@ -508,12 +495,12 @@ function TaskMediaCard({
       setTicket(issued);
       return issued;
     } catch (err: unknown) {
-      if (sessionGenRef.current !== reqGen || controller.signal.aborted || isAbortError(err)) {
+      if (getLiveSessionGen() !== reqGen || controller.signal.aborted || isAbortError(err)) {
         return null;
       }
       // Bearer 401 on POST /api/media/:id/stream-ticket follows standard Bearer auth rule
       if (isUnauthorizedApiError(err)) {
-        onBearerUnauthorized();
+        onBearerUnauthorized(reqGen);
         return null;
       }
       setTicketError('媒体预览凭据获取失败，可点击重试。');
@@ -522,11 +509,11 @@ function TaskMediaCard({
       if (abortRef.current === controller) {
         abortRef.current = null;
       }
-      if (sessionGenRef.current === reqGen) {
+      if (getLiveSessionGen() === reqGen) {
         setLoadingTicket(false);
       }
     }
-  }, [attachment.attachmentId, onBearerUnauthorized, token]);
+  }, [attachment.attachmentId, getLiveSessionGen, onBearerUnauthorized, token]);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -715,7 +702,7 @@ function TaskMediaCard({
 
 export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
   const { route, navigate } = useRouter();
-  const { token, session, sessionGen, handleUnauthorized } = useAuth();
+  const { token, session, sessionGen, handleUnauthorized, getLiveSessionGen } = useAuth();
   const {
     overview,
     approvals,
@@ -790,8 +777,6 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
   const [previewItem, setPreviewItem] = useState<DeliverableSummaryItem | null>(null);
   const [downloadingMediaId, setDownloadingMediaId] = useState<string | null>(null);
 
-  const sessionGenRef = useRef<number>(sessionGen);
-  sessionGenRef.current = sessionGen;
   const activeTaskIdRef = useRef<string>(resolvedTaskId);
   activeTaskIdRef.current = resolvedTaskId;
   const forbiddenRef = useRef<boolean>(resourceError?.forbiddenOrNotFound === true);
@@ -883,7 +868,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
     lastFetchedTargetRef.current = targetKey;
 
     const controller = new AbortController();
-    const reqGen = sessionGenRef.current;
+    const reqGen = getLiveSessionGen();
     const reqTaskId = resolvedTaskId;
     const end = beginTaskReload(targetKey);
     let finalized = false;
@@ -909,7 +894,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
         ]);
         if (
           !controller.signal.aborted &&
-          sessionGenRef.current === reqGen &&
+          getLiveSessionGen() === reqGen &&
           activeTaskIdRef.current === reqTaskId
         ) {
           lastForcedEntryKeyRef.current = targetKey;
@@ -931,6 +916,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
     overviewTaskFingerprint,
     offOverviewSeqTrigger,
     beginTaskReload,
+    getLiveSessionGen,
     loadTaskDetailById,
     loadUserDeliverables,
   ]);
@@ -939,7 +925,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
     if (resolvedTaskId.length === 0) {
       return;
     }
-    const reqGen = sessionGenRef.current;
+    const reqGen = getLiveSessionGen();
     const reqTaskId = resolvedTaskId;
     const targetKey = `${reqGen}::${reqTaskId}`;
     const end = beginTaskReload(targetKey);
@@ -949,7 +935,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
         loadTaskDetailById(reqTaskId, { force: true }),
         loadUserDeliverables(reqTaskId, { force: true }),
       ]);
-      if (sessionGenRef.current === reqGen && activeTaskIdRef.current === reqTaskId) {
+      if (getLiveSessionGen() === reqGen && activeTaskIdRef.current === reqTaskId) {
         setHasLoadedOnceForKey(targetKey);
       }
     } finally {
@@ -957,41 +943,46 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
     }
   }, [
     beginTaskReload,
+    getLiveSessionGen,
     invalidateTaskCache,
     loadTaskDetailById,
     loadUserDeliverables,
     resolvedTaskId,
   ]);
 
-  const forceReloadTask = useCallback(async (): Promise<void> => {
-    if (resolvedTaskId.length === 0) {
-      return;
-    }
-    const reqGen = sessionGenRef.current;
-    const reqTaskId = resolvedTaskId;
-    const targetKey = `${reqGen}::${reqTaskId}`;
-    const end = beginTaskReload(targetKey);
-    try {
-      invalidateTaskCache(reqTaskId);
-      await Promise.allSettled([
-        loadTaskDetailById(reqTaskId, { force: true }),
-        loadUserDeliverables(reqTaskId, { force: true }),
-        refreshCore(),
-      ]);
-      if (sessionGenRef.current === reqGen && activeTaskIdRef.current === reqTaskId) {
-        setHasLoadedOnceForKey(targetKey);
+  const forceReloadTask = useCallback(
+    async (expectedSessionGen?: number): Promise<void> => {
+      if (resolvedTaskId.length === 0) {
+        return;
       }
-    } finally {
-      end();
-    }
-  }, [
-    beginTaskReload,
-    invalidateTaskCache,
-    loadTaskDetailById,
-    loadUserDeliverables,
-    refreshCore,
-    resolvedTaskId,
-  ]);
+      const reqGen = expectedSessionGen ?? getLiveSessionGen();
+      const reqTaskId = resolvedTaskId;
+      const targetKey = `${reqGen}::${reqTaskId}`;
+      const end = beginTaskReload(targetKey);
+      try {
+        invalidateTaskCache(reqTaskId);
+        await Promise.allSettled([
+          loadTaskDetailById(reqTaskId, { force: true }),
+          loadUserDeliverables(reqTaskId, { force: true }),
+          refreshCore(reqGen),
+        ]);
+        if (getLiveSessionGen() === reqGen && activeTaskIdRef.current === reqTaskId) {
+          setHasLoadedOnceForKey(targetKey);
+        }
+      } finally {
+        end();
+      }
+    },
+    [
+      beginTaskReload,
+      getLiveSessionGen,
+      invalidateTaskCache,
+      loadTaskDetailById,
+      loadUserDeliverables,
+      refreshCore,
+      resolvedTaskId,
+    ],
+  );
 
   const handleManualRefresh = useCallback(async (): Promise<void> => {
     if (manualRefreshing || isRevalidating || resolvedTaskId.length === 0) {
@@ -1234,7 +1225,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
       ) {
         return;
       }
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       mutationAbortRef.current?.abort();
       const controller = new AbortController();
       mutationAbortRef.current = controller;
@@ -1251,7 +1242,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
           idempotencyKey: newIdempotencyKey(),
           signal: controller.signal,
         });
-        if (sessionGenRef.current !== reqGen || controller.signal.aborted) {
+        if (getLiveSessionGen() !== reqGen || controller.signal.aborted) {
           return;
         }
         setTaskNotice({
@@ -1261,17 +1252,17 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
               ? '任务已派发启动，AI 团队即将认领并推进执行。'
               : '任务已确认结案，所有交付成果均已保留归档。',
         });
-        await forceReloadTask();
+        await forceReloadTask(reqGen);
       } catch (err: unknown) {
-        if (sessionGenRef.current !== reqGen || controller.signal.aborted || isAbortError(err)) {
+        if (getLiveSessionGen() !== reqGen || controller.signal.aborted || isAbortError(err)) {
           return;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return;
         }
         if (isCompanyStoppedError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
           setTaskNotice({
             tone: 'warning',
             text: '工作空间已触发紧急暂停，已刷新最新状态。',
@@ -1279,7 +1270,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
           return;
         }
         if (isConflictCasError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
           setTaskNotice({
             tone: 'warning',
             text: '任务状态已更新，已自动刷新最新进度，请确认后再操作。',
@@ -1295,7 +1286,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
         if (mutationAbortRef.current === controller) {
           mutationAbortRef.current = null;
         }
-        if (sessionGenRef.current === reqGen) {
+        if (getLiveSessionGen() === reqGen) {
           setTaskActionBusy(false);
         }
       }
@@ -1303,6 +1294,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
     [
       effectiveVersion,
       forceReloadTask,
+      getLiveSessionGen,
       handleUnauthorized,
       markGuardStale,
       mutationsDisabledByGuard,
@@ -1325,7 +1317,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
       ) {
         return;
       }
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       mutationAbortRef.current?.abort();
       const controller = new AbortController();
       mutationAbortRef.current = controller;
@@ -1356,7 +1348,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
             controller.signal,
           );
         }
-        if (sessionGenRef.current !== reqGen || controller.signal.aborted) {
+        if (getLiveSessionGen() !== reqGen || controller.signal.aborted) {
           return;
         }
         setTaskNotice({
@@ -1366,17 +1358,17 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
               ? '任务已暂停执行，你可随时点击「恢复执行」继续推进。'
               : '任务已恢复执行，AI 将继续按当前计划推进。',
         });
-        await forceReloadTask();
+        await forceReloadTask(reqGen);
       } catch (err: unknown) {
-        if (sessionGenRef.current !== reqGen || controller.signal.aborted || isAbortError(err)) {
+        if (getLiveSessionGen() !== reqGen || controller.signal.aborted || isAbortError(err)) {
           return;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return;
         }
         if (isCompanyStoppedError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
           setTaskNotice({
             tone: 'warning',
             text: '工作空间已触发紧急暂停，已刷新最新状态。',
@@ -1384,7 +1376,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
           return;
         }
         if (isConflictCasError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
           setTaskNotice({
             tone: 'warning',
             text: '任务版本已发生变化，已自动刷新最新状态，请核对后再试。',
@@ -1400,7 +1392,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
         if (mutationAbortRef.current === controller) {
           mutationAbortRef.current = null;
         }
-        if (sessionGenRef.current === reqGen) {
+        if (getLiveSessionGen() === reqGen) {
           setTaskActionBusy(false);
         }
       }
@@ -1408,6 +1400,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
     [
       effectiveVersion,
       forceReloadTask,
+      getLiveSessionGen,
       handleUnauthorized,
       markGuardStale,
       mutationsDisabledByGuard,
@@ -1428,7 +1421,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
     ) {
       return;
     }
-    const reqGen = sessionGenRef.current;
+    const reqGen = getLiveSessionGen();
     mutationAbortRef.current?.abort();
     const controller = new AbortController();
     mutationAbortRef.current = controller;
@@ -1449,7 +1442,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
         },
         controller.signal,
       );
-      if (sessionGenRef.current !== reqGen || controller.signal.aborted) {
+      if (getLiveSessionGen() !== reqGen || controller.signal.aborted) {
         return;
       }
       setCancelDialogOpen(false);
@@ -1459,18 +1452,18 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
         tone: 'info',
         text: '任务已取消，下方已如实展示中止步骤、保留步骤及外部操作回执。',
       });
-      await forceReloadTask();
+      await forceReloadTask(reqGen);
     } catch (err: unknown) {
-      if (sessionGenRef.current !== reqGen || controller.signal.aborted || isAbortError(err)) {
+      if (getLiveSessionGen() !== reqGen || controller.signal.aborted || isAbortError(err)) {
         return;
       }
       if (isUnauthorizedApiError(err)) {
-        handleUnauthorized();
+        handleUnauthorized(undefined, reqGen);
         return;
       }
       setCancelDialogOpen(false);
       if (isCompanyStoppedError(err)) {
-        markGuardStale();
+        markGuardStale(reqGen);
         setTaskNotice({
           tone: 'warning',
           text: '工作空间已触发紧急暂停，已刷新最新状态。',
@@ -1478,7 +1471,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
         return;
       }
       if (isConflictCasError(err)) {
-        markGuardStale();
+        markGuardStale(reqGen);
         setTaskNotice({
           tone: 'warning',
           text: '任务状态已发生变化，已自动刷新最新进度，请确认后再决定是否取消。',
@@ -1494,7 +1487,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
       if (mutationAbortRef.current === controller) {
         mutationAbortRef.current = null;
       }
-      if (sessionGenRef.current === reqGen) {
+      if (getLiveSessionGen() === reqGen) {
         setTaskActionBusy(false);
       }
     }
@@ -1502,6 +1495,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
     cancelReason,
     effectiveVersion,
     forceReloadTask,
+    getLiveSessionGen,
     handleUnauthorized,
     markGuardStale,
     mutationsDisabledByGuard,
@@ -1530,7 +1524,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
       }
 
       const expectedResultId = step.resultId.trim();
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       mutationAbortRef.current?.abort();
       const controller = new AbortController();
       mutationAbortRef.current = controller;
@@ -1555,7 +1549,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
           idempotencyKey: newIdempotencyKey(),
           signal: controller.signal,
         });
-        if (sessionGenRef.current !== reqGen || controller.signal.aborted) {
+        if (getLiveSessionGen() !== reqGen || controller.signal.aborted) {
           return;
         }
         setVerifyNotesByStep((prev) => {
@@ -1576,17 +1570,17 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
           ...prev,
           [step.stepId]: { tone: 'success', text: okText },
         }));
-        await forceReloadTask();
+        await forceReloadTask(reqGen);
       } catch (err: unknown) {
-        if (sessionGenRef.current !== reqGen || controller.signal.aborted || isAbortError(err)) {
+        if (getLiveSessionGen() !== reqGen || controller.signal.aborted || isAbortError(err)) {
           return;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return;
         }
         if (isCompanyStoppedError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
           setVerifyNoticeByStep((prev) => ({
             ...prev,
             [step.stepId]: {
@@ -1599,7 +1593,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
         // INV-3: On 409 CONFLICT_CAS, refresh deliverables, clear pending verdict state,
         // and display stale-result notice requiring fresh human confirmation.
         if (isConflictCasError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
           setVerifyNotesByStep((prev) => {
             if (!(step.stepId in prev)) {
               return prev;
@@ -1629,13 +1623,14 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
         if (mutationAbortRef.current === controller) {
           mutationAbortRef.current = null;
         }
-        if (sessionGenRef.current === reqGen) {
+        if (getLiveSessionGen() === reqGen) {
           setVerifyingStepId((curr) => (curr === step.stepId ? null : curr));
         }
       }
     },
     [
       forceReloadTask,
+      getLiveSessionGen,
       handleUnauthorized,
       isRevalidating,
       markGuardStale,
@@ -1662,7 +1657,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
       ) {
         return;
       }
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       const uploadTaskId = resolvedTaskId;
 
       for (const file of files) {
@@ -1684,7 +1679,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
           const uploaded = await uploadFounderAttachmentApi(token, file, {
             taskId: uploadTaskId,
             onProgress: (pct) => {
-              if (sessionGenRef.current !== reqGen || activeTaskIdRef.current !== uploadTaskId) {
+              if (getLiveSessionGen() !== reqGen || activeTaskIdRef.current !== uploadTaskId) {
                 return;
               }
               setClarUploadsById((prev) => ({
@@ -1695,7 +1690,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
               }));
             },
           });
-          if (sessionGenRef.current !== reqGen || activeTaskIdRef.current !== uploadTaskId) {
+          if (getLiveSessionGen() !== reqGen || activeTaskIdRef.current !== uploadTaskId) {
             return;
           }
           setClarUploadsById((prev) => ({
@@ -1707,15 +1702,15 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
             ),
           }));
         } catch (err: unknown) {
-          if (sessionGenRef.current !== reqGen || activeTaskIdRef.current !== uploadTaskId) {
+          if (getLiveSessionGen() !== reqGen || activeTaskIdRef.current !== uploadTaskId) {
             return;
           }
           if (isUnauthorizedApiError(err)) {
-            handleUnauthorized();
+            handleUnauthorized(undefined, reqGen);
             return;
           }
           if (isCompanyStoppedError(err) || isConflictCasError(err)) {
-            markGuardStale();
+            markGuardStale(reqGen);
           }
           setClarUploadsById((prev) => ({
             ...prev,
@@ -1733,6 +1728,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
       }
     },
     [
+      getLiveSessionGen,
       handleUnauthorized,
       markGuardStale,
       mutationsDisabledByGuard,
@@ -1786,7 +1782,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
       const effectiveAnswer =
         rawText.length > 0 ? rawText : '已上传所需补充材料，请结合附件继续推进执行。';
 
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       mutationAbortRef.current?.abort();
       const controller = new AbortController();
       mutationAbortRef.current = controller;
@@ -1812,7 +1808,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
           },
           controller.signal,
         );
-        if (sessionGenRef.current !== reqGen || controller.signal.aborted) {
+        if (getLiveSessionGen() !== reqGen || controller.signal.aborted) {
           return;
         }
         setClarDraftById((prev) => {
@@ -1829,17 +1825,17 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
           tone: 'success',
           text: `已提交对「${clarification.stepTitle}」的澄清回复，AI 将恢复继续执行。`,
         });
-        await forceReloadTask();
+        await forceReloadTask(reqGen);
       } catch (err: unknown) {
-        if (sessionGenRef.current !== reqGen || controller.signal.aborted || isAbortError(err)) {
+        if (getLiveSessionGen() !== reqGen || controller.signal.aborted || isAbortError(err)) {
           return;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return;
         }
         if (isCompanyStoppedError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
           setClarErrorById((prev) => ({
             ...prev,
             [clarId]: '工作空间已触发紧急暂停，已刷新最新状态。',
@@ -1847,7 +1843,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
           return;
         }
         if (isConflictCasError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
           setClarErrorById((prev) => ({
             ...prev,
             [clarId]: '该澄清问题状态已更新，已为你刷新最新进展。',
@@ -1864,7 +1860,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
         if (mutationAbortRef.current === controller) {
           mutationAbortRef.current = null;
         }
-        if (sessionGenRef.current === reqGen) {
+        if (getLiveSessionGen() === reqGen) {
           setAnsweringClarId((curr) => (curr === clarId ? null : curr));
         }
       }
@@ -1874,6 +1870,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
       clarDraftById,
       clarUploadsById,
       forceReloadTask,
+      getLiveSessionGen,
       handleUnauthorized,
       markGuardStale,
       mutationsDisabledByGuard,
@@ -1890,22 +1887,22 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
       if (downloadingMediaId !== null || token.trim().length === 0) {
         return;
       }
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       setDownloadingMediaId(attachment.attachmentId);
       try {
         const ticket = await issueMediaStreamTicketApi(token, attachment.attachmentId);
-        if (sessionGenRef.current !== reqGen) {
+        if (getLiveSessionGen() !== reqGen) {
           return;
         }
         if (isSafeMediaUrl(ticket.downloadUrl)) {
           triggerUrlDownload(ticket.downloadUrl, attachment.filename);
         }
       } catch (err: unknown) {
-        if (sessionGenRef.current !== reqGen) {
+        if (getLiveSessionGen() !== reqGen) {
           return;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return;
         }
         setTaskNotice({
@@ -1913,12 +1910,12 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
           text: formatUserFacingError(err),
         });
       } finally {
-        if (sessionGenRef.current === reqGen) {
+        if (getLiveSessionGen() === reqGen) {
           setDownloadingMediaId((curr) => (curr === attachment.attachmentId ? null : curr));
         }
       }
     },
-    [downloadingMediaId, handleUnauthorized, token],
+    [downloadingMediaId, getLiveSessionGen, handleUnauthorized, token],
   );
 
   const handleDownloadDeliverable = useCallback(
@@ -1932,6 +1929,13 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
       }
     },
     [handleDownloadMediaAttachment],
+  );
+
+  const handleMediaBearerUnauthorized = useCallback(
+    (expectedSessionGen?: number): void => {
+      handleUnauthorized(undefined, expectedSessionGen);
+    },
+    [handleUnauthorized],
   );
 
   const handleOpenMediaPreviewByAttachment = useCallback(
@@ -2194,7 +2198,8 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
                         attachment={att}
                         token={token}
                         sessionGen={sessionGen}
-                        onBearerUnauthorized={handleUnauthorized}
+                        getLiveSessionGen={getLiveSessionGen}
+                        onBearerUnauthorized={handleMediaBearerUnauthorized}
                         onOpenDrawerPreview={(media) =>
                           handleOpenMediaPreviewByAttachment(media, step.stepId, step.title)
                         }
@@ -2420,8 +2425,9 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
   }, [
     deliverableSummaries,
     deliverables?.steps,
+    getLiveSessionGen,
+    handleMediaBearerUnauthorized,
     handleOpenMediaPreviewByAttachment,
-    handleUnauthorized,
     handleVerifyStep,
     isRevalidating,
     mutationsDisabledByGuard,
@@ -3193,7 +3199,8 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
                     attachment={att}
                     token={token}
                     sessionGen={sessionGen}
-                    onBearerUnauthorized={handleUnauthorized}
+                    getLiveSessionGen={getLiveSessionGen}
+                    onBearerUnauthorized={handleMediaBearerUnauthorized}
                     onOpenDrawerPreview={(media) =>
                       handleOpenMediaPreviewByAttachment(media, '', '任务输入素材')
                     }

@@ -39,7 +39,6 @@ import {
   buildTaskFingerprint,
   formatFriendlyUsd,
   formatRelativeTime,
-  isTerminalStatus,
 } from '../../design-system/status/status-map';
 import {
   buildCompactTextExcerpt,
@@ -96,12 +95,9 @@ function isVerifyingTaskCandidate(task: TaskDto): boolean {
   );
 }
 
-function isClarificationTaskCandidate(task: TaskDto): boolean {
-  const upper = task.status.toUpperCase();
-  if (isTerminalStatus(upper)) {
-    return false;
-  }
-  return upper === 'ACTIVE' || upper === 'WAITING' || upper === 'RUNNING';
+const TERMINAL_TASK_STATUSES = new Set(['COMPLETED', 'FAILED', 'CANCELLED']);
+function isNonTerminalClarificationCandidate(task: TaskDto): boolean {
+  return !TERMINAL_TASK_STATUSES.has(task.status.toUpperCase());
 }
 
 function isStepAwaitingVerification(step: TaskDeliverableStepUserDto): boolean {
@@ -122,7 +118,7 @@ function mapAcceptanceCheckBadge(
 }
 
 export function ApprovalsPage(): React.JSX.Element {
-  const { token, session, sessionGen, handleUnauthorized } = useAuth();
+  const { token, session, sessionGen, handleUnauthorized, getLiveSessionGen } = useAuth();
   const {
     overview,
     approvals,
@@ -184,15 +180,17 @@ export function ApprovalsPage(): React.JSX.Element {
   const [answeringId, setAnsweringId] = useState<string | null>(null);
   const [clarErrorById, setClarErrorById] = useState<Readonly<Record<string, string>>>({});
 
-  const sessionGenRef = useRef<number>(sessionGen);
-  sessionGenRef.current = sessionGen;
+  const isMountedRef = useRef<boolean>(true);
   const mutationAbortRef = useRef<AbortController | null>(null);
+  const manualHydrationAbortRef = useRef<AbortController | null>(null);
   const lastForcedSessionRef = useRef<number | null>(null);
 
   // Reset all transient local state on session switch or sign-out
   useEffect(() => {
     mutationAbortRef.current?.abort();
     mutationAbortRef.current = null;
+    manualHydrationAbortRef.current?.abort();
+    manualHydrationAbortRef.current = null;
     lastForcedSessionRef.current = null;
     setFeedback(null);
     setApprovingId(null);
@@ -208,9 +206,13 @@ export function ApprovalsPage(): React.JSX.Element {
   }, [sessionGen]);
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       mutationAbortRef.current?.abort();
       mutationAbortRef.current = null;
+      manualHydrationAbortRef.current?.abort();
+      manualHydrationAbortRef.current = null;
     };
   }, []);
 
@@ -247,7 +249,7 @@ export function ApprovalsPage(): React.JSX.Element {
   );
 
   const clarificationCandidateTasks = useMemo(
-    () => overviewTasks.filter(isClarificationTaskCandidate),
+    () => overviewTasks.filter(isNonTerminalClarificationCandidate),
     [overviewTasks],
   );
 
@@ -271,6 +273,9 @@ export function ApprovalsPage(): React.JSX.Element {
     return ids;
   }, [activeTab, clarificationCandidateTasks, verifyingCandidateTasks]);
 
+  const orderedHydrationIdsRef = useRef<readonly string[]>(orderedHydrationIds);
+  orderedHydrationIdsRef.current = orderedHydrationIds;
+
   const hydrationSignature = useMemo(
     () =>
       orderedHydrationIds
@@ -279,18 +284,26 @@ export function ApprovalsPage(): React.JSX.Element {
     [orderedHydrationIds, taskById],
   );
 
+  const hasOverview = overview !== null;
+
   useEffect(() => {
-    if (overview === null || orderedHydrationIds.length === 0) {
+    const ids = orderedHydrationIdsRef.current;
+    if (!hasOverview || ids.length === 0) {
       return;
     }
+    const controller = new AbortController();
     const force = lastForcedSessionRef.current !== sessionGen;
     if (force) {
       lastForcedSessionRef.current = sessionGen;
     }
-    void hydrateUserDeliverables(orderedHydrationIds, force ? { force: true } : undefined).catch(
-      () => undefined,
+    void hydrateUserDeliverables(
+      ids,
+      force ? { force: true, signal: controller.signal } : { signal: controller.signal },
     );
-  }, [hydrateUserDeliverables, hydrationSignature, orderedHydrationIds, overview, sessionGen]);
+    return () => {
+      controller.abort();
+    };
+  }, [hasOverview, hydrateUserDeliverables, hydrationSignature, sessionGen]);
 
   // Tab 2 items: hydrated verifying steps + loading/error tracking
   const verifyingQueue = useMemo(() => {
@@ -334,28 +347,60 @@ export function ApprovalsPage(): React.JSX.Element {
     };
   }, [taskErrorsByTask, userDeliverablesByTask, verifyingCandidateTasks]);
 
-  // Tab 3 items: open clarifications across all hydrated tasks in overview
+  // Tab 3 items: open clarifications & completion indicators strictly against ALL non-terminal candidates
   const clarificationQueue = useMemo(() => {
     const items: ClarificationQueueItem[] = [];
     let erroredCandidateCount = 0;
+    let checkedCandidateCount = 0;
+    let pendingCandidateCount = 0;
+    let revalidatingCandidateCount = 0;
 
-    for (const task of overviewTasks) {
+    for (const task of clarificationCandidateTasks) {
       const dto = userDeliverablesByTask[task.taskId];
+      const err = taskErrorsByTask[task.taskId];
+      const isReval = Boolean(revalidatingDeliverablesByTask[task.taskId]);
+      if (isReval) {
+        revalidatingCandidateCount += 1;
+      }
       if (dto !== undefined && dto.openClarifications !== undefined) {
         for (const clar of dto.openClarifications) {
           items.push({ task, clarification: clar });
         }
       }
-    }
-
-    for (const task of clarificationCandidateTasks) {
-      if (userDeliverablesByTask[task.taskId] === undefined && taskErrorsByTask[task.taskId] !== undefined) {
+      if (err !== undefined) {
         erroredCandidateCount += 1;
+      }
+      if (dto === undefined && err === undefined) {
+        pendingCandidateCount += 1;
+      } else if (!isReval) {
+        checkedCandidateCount += 1;
       }
     }
 
-    return { items, erroredCandidateCount };
-  }, [clarificationCandidateTasks, overviewTasks, taskErrorsByTask, userDeliverablesByTask]);
+    const totalCandidateCount = clarificationCandidateTasks.length;
+    const running =
+      hasOverview &&
+      totalCandidateCount > 0 &&
+      (revalidatingCandidateCount > 0 ||
+        (hydrationProgress.running && checkedCandidateCount < totalCandidateCount) ||
+        pendingCandidateCount > 0);
+
+    return {
+      items,
+      erroredCandidateCount,
+      checkedCandidateCount,
+      pendingCandidateCount,
+      totalCandidateCount,
+      running,
+    };
+  }, [
+    clarificationCandidateTasks,
+    hasOverview,
+    hydrationProgress.running,
+    revalidatingDeliverablesByTask,
+    taskErrorsByTask,
+    userDeliverablesByTask,
+  ]);
 
   // Active preview drawer item for Tab 2
   const activePreviewStep = useMemo<VerifyingStepItem | null>(() => {
@@ -407,13 +452,25 @@ export function ApprovalsPage(): React.JSX.Element {
   );
 
   const handleRefreshAll = useCallback((): void => {
+    const reqGen = getLiveSessionGen();
+    manualHydrationAbortRef.current?.abort();
+    const controller = new AbortController();
+    manualHydrationAbortRef.current = controller;
     setFeedback(null);
-    void refreshCore().then(() => {
-      if (orderedHydrationIds.length > 0) {
-        void hydrateUserDeliverables(orderedHydrationIds, { force: true }).catch(() => undefined);
+    void refreshCore(reqGen).then(() => {
+      if (
+        !isMountedRef.current ||
+        controller.signal.aborted ||
+        getLiveSessionGen() !== reqGen
+      ) {
+        return;
+      }
+      const ids = orderedHydrationIdsRef.current;
+      if (ids.length > 0) {
+        void hydrateUserDeliverables(ids, { force: true, signal: controller.signal });
       }
     });
-  }, [hydrateUserDeliverables, orderedHydrationIds, refreshCore]);
+  }, [getLiveSessionGen, hydrateUserDeliverables, refreshCore]);
 
   // ── Tab 1 Mutation: External Action Approval (INV-2) ──
   const handleApproveAction = useCallback(
@@ -431,7 +488,7 @@ export function ApprovalsPage(): React.JSX.Element {
         return;
       }
 
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       mutationAbortRef.current?.abort();
       const controller = new AbortController();
       mutationAbortRef.current = controller;
@@ -444,27 +501,27 @@ export function ApprovalsPage(): React.JSX.Element {
           idempotencyKey: newIdempotencyKey(),
           signal: controller.signal,
         });
-        if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
+        if (controller.signal.aborted || getLiveSessionGen() !== reqGen) {
           return;
         }
         setFeedback({
           tone: 'success',
           text: `已授权执行「${getApprovalBusinessTitle(approval)}」，服务端正在推进对应操作。`,
         });
-        await refreshCore();
+        await refreshCore(reqGen);
       } catch (err: unknown) {
-        if (controller.signal.aborted || sessionGenRef.current !== reqGen || isAbortError(err)) {
+        if (controller.signal.aborted || getLiveSessionGen() !== reqGen || isAbortError(err)) {
           return;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return;
         }
         if (
           err instanceof OpcApiError &&
           (err.code === 'COMPANY_STOPPED' || err.status === 409 || err.code === 'CONFLICT_CAS')
         ) {
-          markGuardStale();
+          markGuardStale(reqGen);
         }
         let errMessage = formatUserFacingError(err);
         if (err instanceof OpcApiError && err.code === 'SEPARATION_OF_DUTIES_VIOLATION') {
@@ -485,12 +542,21 @@ export function ApprovalsPage(): React.JSX.Element {
         if (mutationAbortRef.current === controller) {
           mutationAbortRef.current = null;
         }
-        if (sessionGenRef.current === reqGen) {
+        if (getLiveSessionGen() === reqGen) {
           setApprovingId((curr) => (curr === approval.approvalId ? null : curr));
         }
       }
     },
-    [approvingId, handleUnauthorized, isGuardBlocked, markGuardStale, refreshCore, session, token],
+    [
+      approvingId,
+      getLiveSessionGen,
+      handleUnauthorized,
+      isGuardBlocked,
+      markGuardStale,
+      refreshCore,
+      session,
+      token,
+    ],
   );
 
   // ── Tab 2 Mutation: Step Verification bound to expectedResultId (INV-3) ──
@@ -515,7 +581,7 @@ export function ApprovalsPage(): React.JSX.Element {
         return;
       }
 
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       mutationAbortRef.current?.abort();
       const controller = new AbortController();
       mutationAbortRef.current = controller;
@@ -540,7 +606,7 @@ export function ApprovalsPage(): React.JSX.Element {
           idempotencyKey: newIdempotencyKey(),
           signal: controller.signal,
         });
-        if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
+        if (controller.signal.aborted || getLiveSessionGen() !== reqGen) {
           return;
         }
 
@@ -568,21 +634,21 @@ export function ApprovalsPage(): React.JSX.Element {
         invalidateTaskCache(taskId);
         await Promise.all([
           loadUserDeliverables(taskId, { force: true }).catch(() => null),
-          refreshCore(),
+          refreshCore(reqGen),
         ]);
       } catch (err: unknown) {
-        if (controller.signal.aborted || sessionGenRef.current !== reqGen || isAbortError(err)) {
+        if (controller.signal.aborted || getLiveSessionGen() !== reqGen || isAbortError(err)) {
           return;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return;
         }
 
         // INV-3: On 409 CONFLICT_CAS, mark guard stale synchronously, invalidate task cache,
         // reload fresh deliverables, clear pending verdict state, and require fresh human review.
         if (err instanceof OpcApiError && (err.status === 409 || err.code === 'CONFLICT_CAS')) {
-          markGuardStale();
+          markGuardStale(reqGen);
           setPendingVerdict(null);
           setRejectConfirm(null);
           setStaleAlertByStepId((prev) => ({
@@ -603,7 +669,7 @@ export function ApprovalsPage(): React.JSX.Element {
         }
 
         if (err instanceof OpcApiError && err.code === 'COMPANY_STOPPED') {
-          markGuardStale();
+          markGuardStale(reqGen);
         }
 
         setVerifyErrorByStepId((prev) => ({
@@ -614,12 +680,13 @@ export function ApprovalsPage(): React.JSX.Element {
         if (mutationAbortRef.current === controller) {
           mutationAbortRef.current = null;
         }
-        if (sessionGenRef.current === reqGen) {
+        if (getLiveSessionGen() === reqGen) {
           setPendingVerdict((curr) => (curr?.stepId === step.stepId ? null : curr));
         }
       }
     },
     [
+      getLiveSessionGen,
       handleUnauthorized,
       invalidateTaskCache,
       isGuardBlocked,
@@ -672,7 +739,7 @@ export function ApprovalsPage(): React.JSX.Element {
         return;
       }
 
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       mutationAbortRef.current?.abort();
       const controller = new AbortController();
       mutationAbortRef.current = controller;
@@ -696,7 +763,7 @@ export function ApprovalsPage(): React.JSX.Element {
           },
           controller.signal,
         );
-        if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
+        if (controller.signal.aborted || getLiveSessionGen() !== reqGen) {
           return;
         }
 
@@ -714,22 +781,22 @@ export function ApprovalsPage(): React.JSX.Element {
         invalidateTaskCache(clar.taskId);
         await Promise.all([
           loadUserDeliverables(clar.taskId, { force: true }).catch(() => null),
-          refreshCore(),
+          refreshCore(reqGen),
         ]);
       } catch (err: unknown) {
-        if (controller.signal.aborted || sessionGenRef.current !== reqGen || isAbortError(err)) {
+        if (controller.signal.aborted || getLiveSessionGen() !== reqGen || isAbortError(err)) {
           return;
         }
         // Only Bearer 401 signs out; 403/404 renders inline error preserving session (INV-1)!
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return;
         }
         if (
           err instanceof OpcApiError &&
           (err.code === 'COMPANY_STOPPED' || err.status === 409 || err.code === 'CONFLICT_CAS')
         ) {
-          markGuardStale();
+          markGuardStale(reqGen);
           if (err.status === 409 || err.code === 'CONFLICT_CAS') {
             invalidateTaskCache(clar.taskId);
             void loadUserDeliverables(clar.taskId, { force: true }).catch(() => null);
@@ -754,7 +821,7 @@ export function ApprovalsPage(): React.JSX.Element {
         if (mutationAbortRef.current === controller) {
           mutationAbortRef.current = null;
         }
-        if (sessionGenRef.current === reqGen) {
+        if (getLiveSessionGen() === reqGen) {
           setAnsweringId((curr) => (curr === clar.clarificationId ? null : curr));
         }
       }
@@ -762,6 +829,7 @@ export function ApprovalsPage(): React.JSX.Element {
     [
       answeringId,
       clarDraftById,
+      getLiveSessionGen,
       handleUnauthorized,
       invalidateTaskCache,
       isGuardBlocked,
@@ -800,7 +868,7 @@ export function ApprovalsPage(): React.JSX.Element {
         id: 'clarifications',
         label: '待澄清问题',
         count:
-          hydrationProgress.running && clarificationQueue.items.length === 0
+          clarificationQueue.running && clarificationQueue.items.length === 0
             ? '…'
             : clarificationQueue.items.length,
         badgeTone: clarificationQueue.items.length > 0 ? 'info' : 'neutral',
@@ -809,7 +877,7 @@ export function ApprovalsPage(): React.JSX.Element {
     [
       approvals.length,
       clarificationQueue.items.length,
-      hydrationProgress.running,
+      clarificationQueue.running,
       verifyingQueue.badgeCount,
     ],
   );
@@ -820,6 +888,17 @@ export function ApprovalsPage(): React.JSX.Element {
   const syncPercent =
     hydrationProgress.total > 0
       ? Math.min(100, Math.round((hydrationProgress.checked / hydrationProgress.total) * 100))
+      : 0;
+
+  const clarificationSyncPercent =
+    clarificationQueue.totalCandidateCount > 0
+      ? Math.min(
+          100,
+          Math.round(
+            (clarificationQueue.checkedCandidateCount / clarificationQueue.totalCandidateCount) *
+              100,
+          ),
+        )
       : 0;
 
   // Text preview metadata for active verification drawer
@@ -858,7 +937,7 @@ export function ApprovalsPage(): React.JSX.Element {
           <Button
             variant="secondary"
             size="sm"
-            loading={refreshing || hydrationProgress.running}
+            loading={refreshing || hydrationProgress.running || clarificationQueue.running}
             onClick={handleRefreshAll}
           >
             刷新待办队列
@@ -888,7 +967,12 @@ export function ApprovalsPage(): React.JSX.Element {
                 前往治理与安全查看恢复
               </Button>
             ) : (
-              <Button variant="secondary" size="sm" loading={refreshing} onClick={() => void refreshCore()}>
+              <Button
+                variant="secondary"
+                size="sm"
+                loading={refreshing}
+                onClick={() => void refreshCore(getLiveSessionGen())}
+              >
                 立即同步状态
               </Button>
             )}
@@ -901,7 +985,7 @@ export function ApprovalsPage(): React.JSX.Element {
         <ErrorState
           title="无权加载工作区待办概览"
           message={coreError ?? '当前账号缺少查看概览权限（view.query），请联系管理员核实权限。'}
-          onRetry={() => void refreshCore()}
+          onRetry={() => void refreshCore(getLiveSessionGen())}
         />
       )}
 
@@ -910,7 +994,7 @@ export function ApprovalsPage(): React.JSX.Element {
           compact
           title="同步待办状态遇到问题"
           message={coreError}
-          onRetry={() => void refreshCore()}
+          onRetry={() => void refreshCore(getLiveSessionGen())}
         />
       )}
 
@@ -1295,24 +1379,25 @@ export function ApprovalsPage(): React.JSX.Element {
       {/* ── TAB 3: 待澄清问题 (clarifications) ── */}
       {activeTab === 'clarifications' && (
         <section className="appr-panel" role="tabpanel" aria-label="待澄清问题">
-          {/* Honest bounded hydration progress banner */}
-          {hydrationProgress.running && (
+          {/* Honest bounded hydration progress banner scoped strictly to all non-terminal candidates */}
+          {clarificationQueue.running && (
             <div className="appr-sync-strip" role="status" aria-live="polite">
               <div className="appr-sync-top">
                 <span className="appr-sync-label">
                   <span className="ds-spinner ds-spinner--sm" aria-hidden="true" />
-                  正在同步各任务待澄清项 ({hydrationProgress.checked}/{hydrationProgress.total})...
+                  正在同步各任务待澄清项 ({clarificationQueue.checkedCandidateCount}/
+                  {clarificationQueue.totalCandidateCount})...
                 </span>
-                <span>{syncPercent}%</span>
+                <span>{clarificationSyncPercent}%</span>
               </div>
-              <Progress value={syncPercent} tone="info" size="sm" />
+              <Progress value={clarificationSyncPercent} tone="info" size="sm" />
             </div>
           )}
 
           {clarificationQueue.erroredCandidateCount > 0 && (
             <div className="appr-banner appr-banner--warning" role="status">
               <span>
-                有 {clarificationQueue.erroredCandidateCount} 个进行中任务的澄清状态暂时未能同步（可能无权限或网络波动）。
+                有 {clarificationQueue.erroredCandidateCount} 个非终态任务的澄清状态暂时未能同步（可能无权限或网络波动）。
               </span>
               <Button variant="secondary" size="sm" onClick={handleRefreshAll}>
                 重试同步
@@ -1322,11 +1407,13 @@ export function ApprovalsPage(): React.JSX.Element {
 
           {overview === null && !coreForbidden ? (
             <LoadingState label="正在检查各任务待澄清问题…" rows={3} />
-          ) : clarificationQueue.items.length === 0 && !hydrationProgress.running ? (
+          ) : clarificationQueue.items.length === 0 && !clarificationQueue.running ? (
             <EmptyState
               title="当前没有需要您补充澄清的问题"
               description="当 AI 团队在执行任务过程中遇到业务决策分歧或缺少必要背景资料时，会主动发起澄清提问并展示在这里。"
             />
+          ) : clarificationQueue.items.length === 0 ? (
+            <LoadingState label="正在检查各非终态任务的待澄清问题…" rows={3} />
           ) : (
             <div className="appr-list">
               {clarificationQueue.items.map(({ task, clarification }) => {

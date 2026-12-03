@@ -22,6 +22,8 @@ export interface ReplayDrTabProps {
   readonly drills: readonly RecoveryDrillDto[];
   readonly gcPlanResult: ArtifactGcPlanResultDto | null;
   readonly busyAction: boolean;
+  readonly guardBlocked?: boolean | undefined;
+  readonly guardUncertain?: boolean | undefined;
   readonly onValidationError: (message: string) => void;
   readonly onRunReplay: (input: {
     readonly mode: 'INSPECT' | 'OFFLINE_REPLAY';
@@ -57,12 +59,17 @@ export function ReplayDrTab(props: ReplayDrTabProps) {
     drills,
     gcPlanResult,
     busyAction,
+    guardBlocked: _guardBlocked = false,
+    guardUncertain = false,
     onValidationError,
     onRunReplay,
     onCreateBackup,
     onExecuteDrill,
     onEvaluateGcPlan,
   } = props;
+
+  // Replay / GC are read-only; Backup & DR Drill remain available while company is STOPPED.
+  const drControlDisabled = Boolean(busyAction) || Boolean(guardUncertain);
 
   // Replay Debugger form
   const [replayMode, setReplayMode] = useState<'INSPECT' | 'OFFLINE_REPLAY'>('OFFLINE_REPLAY');
@@ -377,7 +384,7 @@ export function ReplayDrTab(props: ReplayDrTabProps) {
                 onChange={(e) => setBackupPrefix(e.target.value)}
               />
             </label>
-            <button type="submit" className="btn btn-primary" disabled={busyAction}>
+            <button type="submit" className="btn btn-primary" disabled={drControlDisabled}>
               Create Verified Backup
             </button>
           </form>
@@ -438,7 +445,7 @@ export function ReplayDrTab(props: ReplayDrTabProps) {
               />
               Fence Old Site
             </label>
-            <button type="submit" className="btn btn-danger" disabled={busyAction}>
+            <button type="submit" className="btn btn-danger" disabled={drControlDisabled}>
               Execute DR Drill
             </button>
           </form>

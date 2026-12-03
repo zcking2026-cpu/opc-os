@@ -22,6 +22,7 @@ import {
   type ModelGatewayPort,
   type ModelInvokeRequest,
   type ModelStreamEvent,
+  type SandboxRunnerPort,
 } from '../../packages/gateway/src/index.js';
 import {
   promoteMemory,
@@ -8500,5 +8501,868 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
     } finally {
       vi.restoreAllMocks();
     }
+  }, 60_000);
+
+  it('bounds resumed-step cognitive and static profile selection to freshReservationMicroUsd rather than cumulative settled+reserved budget (Audit 1 F-001)', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const bus = new CommandBus(pool);
+      const artifactStore = new LocalArtifactStore(
+        join(tempRoot, `audit1-f001-resume-${randomUUID()}`),
+      );
+      const mcpGateway = new ManagedMcpGateway();
+
+      const co = await bootstrapCompany(pool, {
+        companyName: 'Audit1 F001 Resume Budget Co',
+        founderName: 'Founder Lin',
+        capMicroUsd: microUsd(50_000_000n),
+        quotaPolicy: { maxAgents: 8, maxRequests: 10, maxQueued: 20, maxWaitMs: 10_000 },
+        idempotencyKey: `boot-a1-f001:${randomUUID()}`,
+      });
+      await createPrincipal(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `a1-f001-worker:${randomUUID()}`,
+        kind: 'service',
+        name: 'Audit1 F001 Worker',
+        permissions: [
+          'org.request.route',
+          'usage.settle',
+          'action.reconcile',
+          'step.claim',
+          'step.result.submit',
+          'view.query',
+          'strategy.select',
+        ],
+      });
+      // Cap at 5_150_000 so after Attempt 1 settles 150_000, free balance before Attempt 2 is 5_000_000.
+      const env = await openEnvelope(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `a1-f001-env:${randomUUID()}`,
+        accountId: co.budgetAccountId,
+        label: 'Resume $5 Free Envelope',
+        capMicroUsd: microUsd(5_150_000n),
+      });
+      await pool.query(
+        `INSERT INTO opc.provider_account (company_id, id, provider_name, account_fingerprint, credential_ref, status)
+         VALUES ($1, $2, 'a1-f001-gw', $3, 'env://OPC_MODEL_API_KEY', 'ACTIVE')`,
+        [co.companyId, randomUUID(), `a1-f001-gw:${co.companyId}`],
+      );
+
+      let callTurn = 0;
+      const attempt1Models: string[] = [];
+      const attempt2Models: string[] = [];
+      const modelGateway: ModelGatewayPort = {
+        describe: () => ({
+          providerId: 'a1-f001-gw',
+          modelId: 'cheap-fallback-model',
+          supportsStreaming: true,
+          supportsJsonMode: true,
+          supportsToolCalls: true,
+          maxContextTokens: 64_000,
+          maxOutputTokens: 4_096,
+        }),
+        listModels: () => [
+          {
+            providerId: 'a1-f001-gw',
+            modelId: 'cheap-fallback-model',
+            supportsStreaming: true,
+            supportsJsonMode: true,
+            supportsToolCalls: true,
+            maxContextTokens: 64_000,
+            maxOutputTokens: 4_096,
+          },
+          {
+            providerId: 'a1-f001-gw',
+            modelId: 'expensive-cognitive-model',
+            supportsStreaming: true,
+            supportsJsonMode: true,
+            supportsToolCalls: true,
+            maxContextTokens: 64_000,
+            maxOutputTokens: 4_096,
+          },
+        ],
+        async *invokeStream(req: ModelInvokeRequest): AsyncIterable<ModelStreamEvent> {
+          callTurn += 1;
+          if (callTurn === 1) {
+            attempt1Models.push(req.model ?? '(unset)');
+            const askJson = JSON.stringify({
+              type: 'ask_user',
+              question: 'Confirm target format?',
+              rationale: 'Need clarification before final synthesis.',
+              options: ['Brief'],
+              resumeHint: 'Resume after answer.',
+            });
+            yield { type: 'chunk', delta: askJson, index: 0 };
+            yield {
+              type: 'done',
+              finishReason: 'stop',
+              fullText: askJson,
+              usage: {
+                inputTokens: 1_000,
+                outputTokens: 500,
+                costMicroUsd: nonNegativeMicroUsd(150_000n),
+              },
+              usageReported: true,
+            };
+            return;
+          }
+          attempt2Models.push(req.model ?? '(unset)');
+          const doneJson = JSON.stringify({
+            type: 'complete',
+            summary: 'Completed on cheaper fallback within fresh reservation hold.',
+            outputText: 'Resumed deliverable output.',
+          });
+          yield { type: 'chunk', delta: doneJson, index: 0 };
+          yield {
+            type: 'done',
+            finishReason: 'stop',
+            fullText: doneJson,
+            usage: {
+              inputTokens: 800,
+              outputTokens: 400,
+              costMicroUsd: nonNegativeMicroUsd(100_000n),
+            },
+            usageReported: true,
+          };
+        },
+      };
+
+      const profiles: ExecutionProfileCandidate[] = [
+        {
+          profileId: 'cheap-fallback-profile',
+          supportedTiers: ['T1', 'T2', 'T3', 'T4', 'T5'],
+          modelId: 'cheap-fallback-model',
+          providerId: 'a1-f001-gw',
+          dataRegions: ['us-east-1', 'local'],
+          capabilities: ['streaming', 'json_mode', 'tool_calls'],
+          maxSensitivity: 'confidential',
+          qualityScore: 85,
+          expectedLatencyMs: 250,
+          // 150_000 * 15 = 2_250_000 -> fresh hold caps at STEP_RESERVE_CAP_MICRO_USD (2_000_000).
+          // With 150_000 already settled, cumulative remainingBudgetMicroUsd is 2_150_000 > 2_100_000!
+          expectedModelCostMicroUsd: microUsd(150_000n),
+        },
+        {
+          profileId: 'expensive-cognitive-profile',
+          supportedTiers: ['T1', 'T2', 'T3', 'T4', 'T5'],
+          modelId: 'expensive-cognitive-model',
+          providerId: 'a1-f001-gw',
+          dataRegions: ['us-east-1', 'local'],
+          capabilities: ['streaming', 'json_mode', 'tool_calls'],
+          maxSensitivity: 'confidential',
+          qualityScore: 98,
+          expectedLatencyMs: 150,
+          expectedModelCostMicroUsd: microUsd(2_100_000n),
+        },
+      ];
+
+      const rt = new OpcServerBackgroundRuntime({
+        pool,
+        bus,
+        artifactStore,
+        modelGateway,
+        mcpGateway,
+        options: { enabled: true, autoStart: false, profileCandidates: profiles },
+      });
+
+      const task = await createTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        businessScope: 'cog-resume-budget',
+        idempotencyKey: `a1-f001-task:${randomUUID()}`,
+        title: 'Resumed Step Cognitive Budget Bound Task',
+        envelopeId: env.result.envelopeId,
+        steps: [{ stepKey: 's1', title: 'Resumable T2 step', executionTier: 'T2' }],
+      });
+      await transitionTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        taskId: task.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: `a1-f001-ready:${randomUUID()}`,
+      });
+      const stepId = task.result.steps[0]!.stepId;
+
+      // Attempt 1 settles 150_000 and parks on clarification wait (leaving 5_000_000 free)
+      const tick1 = await rt.tick();
+      expect(tick1.errors).toEqual([]);
+      expect(tick1.executedSteps).toBe(1);
+      expect(attempt1Models).toEqual(['cheap-fallback-model']);
+
+      const clarRow = (
+        await pool.query<{ id: string }>(
+          `SELECT id FROM opc.clarification_request WHERE company_id = $1 AND step_id = $2 LIMIT 1`,
+          [co.companyId, stepId],
+        )
+      ).rows[0]!;
+      await answerClarificationRequest(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `a1-f001-clar-ans:${randomUUID()}`,
+        clarificationId: clarRow.id,
+        answerText: 'Brief summary format',
+      });
+      await wakeDueWaits(pool, co.companyId);
+
+      const stepBeforeResume = (
+        await pool.query<{ status: string }>(
+          'SELECT status FROM opc.step WHERE company_id = $1 AND id = $2',
+          [co.companyId, stepId],
+        )
+      ).rows[0]!;
+      expect(stepBeforeResume.status).toBe('READY_TO_RESUME');
+
+      // Activate cognitive strategy preferring expensive-cognitive-model (2_100_000 > fresh hold 2_000_000)
+      const shaHex = (tag: string): string => createHash('sha256').update(tag).digest('hex');
+      const expId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.experiment (
+           company_id, id, name, status, protocol_hash, dataset_ref, holdout_hash, rubric_hash, created_by_principal_id
+         ) VALUES ($1, $2, 'Audit1 F001 Holdout', 'COMPLETED', $3, 'ds://holdout', $4, $5, $6)`,
+        [
+          co.companyId,
+          expId,
+          shaHex('a1-f001-proto'),
+          shaHex('a1-f001-holdout'),
+          shaHex('a1-f001-rubric'),
+          co.founderPrincipalId,
+        ],
+      );
+      await pool.query(
+        `INSERT INTO opc.cognitive_strategy_profile (
+           id, company_id, name, domain, tier, model_ref, deterministic_program_ref,
+           rag_config_json, capabilities_json, cost_profile_json,
+           verification_tier, reasoning_effort, data_residency,
+           quality_lower_bound_bps, fit_score_bps, status, experiment_id, approved_by_principal_id
+         ) VALUES (
+           $1, $2, 'strat-expensive-2100k', 'cog-resume-budget', 'T2', 'expensive-cognitive-model', NULL,
+           $3::jsonb, $4::jsonb, $5::jsonb,
+           'deterministic', 'none', 'us-east-1',
+           9500, 9200, 'ACTIVE', $6, $7
+         )`,
+        [
+          randomUUID(),
+          co.companyId,
+          JSON.stringify({ topK: 4 }),
+          JSON.stringify({
+            allowedResidencies: ['us-east-1', 'local'],
+            supportedModalities: ['text'],
+            supportsStructuredOutput: true,
+            supportsTools: true,
+            supportsReasoningEffort: false,
+            versionPinned: true,
+          }),
+          JSON.stringify({
+            inferenceCostMicroUsd: '2100000',
+            retrievalCostMicroUsd: '0',
+            toolCostMicroUsd: '0',
+            verificationCostMicroUsd: '0',
+            reworkProbUpperBps: 0,
+            reworkCostMicroUsd: '0',
+            delayLossMicroUsd: '0',
+            scarceQuotaOpportunityCostMicroUsd: '0',
+            tailLatencyMs: 150,
+          }),
+          expId,
+          co.founderPrincipalId,
+        ],
+      );
+
+      // Tick 2: Resumed step MUST select cheap-fallback-model (NEVER expensive-cognitive-model) and NOT freeze envelope
+      const tick2 = await rt.tick();
+      expect(tick2.errors).toEqual([]);
+      expect(tick2.executedSteps).toBe(1);
+      expect(attempt2Models).toEqual(['cheap-fallback-model']);
+      expect(attempt2Models).not.toContain('expensive-cognitive-model');
+
+      const stepAfterResume = (
+        await pool.query<{ status: string }>(
+          'SELECT status FROM opc.step WHERE company_id = $1 AND id = $2',
+          [co.companyId, stepId],
+        )
+      ).rows[0]!;
+      expect(stepAfterResume.status).toBe('VERIFYING');
+
+      const diagAfterResume = (
+        await pool.query<{ strategy_json: Record<string, unknown> }>(
+          `SELECT strategy_json
+           FROM opc.step_execution_diagnostic
+           WHERE company_id = $1 AND step_id = $2
+           ORDER BY created_at DESC
+           LIMIT 1`,
+          [co.companyId, stepId],
+        )
+      ).rows[0]!.strategy_json;
+      expect(diagAfterResume['cognitiveApplied']).toBe(false);
+      expect(diagAfterResume['executedModelId']).toBe('cheap-fallback-model');
+
+      const envAfterResume = (
+        await pool.query<{
+          frozen: boolean;
+          held: string;
+          actual: string;
+          free: string;
+          net_overspend: string;
+        }>(
+          `SELECT frozen, held, actual, free, net_overspend
+           FROM opc.envelope
+           WHERE company_id = $1 AND id = $2`,
+          [co.companyId, env.result.envelopeId],
+        )
+      ).rows[0]!;
+      expect(envAfterResume).toEqual({
+        frozen: false,
+        held: '0',
+        actual: '250000',
+        free: '4900000',
+        net_overspend: '0',
+      });
+    });
+  }, 60_000);
+
+  it('rejects tool-requiring non-T0 steps with NO_FEASIBLE_PROFILE before reserving or claiming when live catalog only has json_mode-only models (Audit 1 F-002)', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const bus = new CommandBus(pool);
+      const artifactStore = new LocalArtifactStore(
+        join(tempRoot, `audit1-f002-no-tools-${randomUUID()}`),
+      );
+      const mcpGateway = new ManagedMcpGateway();
+
+      const co = await bootstrapCompany(pool, {
+        companyName: 'Audit1 F002 No Tools Co',
+        founderName: 'Founder Lin',
+        capMicroUsd: microUsd(50_000_000n),
+        quotaPolicy: { maxAgents: 8, maxRequests: 10, maxQueued: 20, maxWaitMs: 10_000 },
+        idempotencyKey: `boot-a1-f002:${randomUUID()}`,
+      });
+      await createPrincipal(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `a1-f002-worker:${randomUUID()}`,
+        kind: 'service',
+        name: 'Audit1 F002 Worker',
+        permissions: [
+          'org.request.route',
+          'usage.settle',
+          'action.reconcile',
+          'step.claim',
+          'step.result.submit',
+          'view.query',
+        ],
+      });
+      const fundedEnv = await openEnvelope(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `a1-f002-env:${randomUUID()}`,
+        accountId: co.budgetAccountId,
+        label: 'Funded $5 Envelope',
+        capMicroUsd: microUsd(5_000_000n),
+      });
+      await pool.query(
+        `INSERT INTO opc.provider_account (company_id, id, provider_name, account_fingerprint, credential_ref, status)
+         VALUES ($1, $2, 'a1-f002-gw', $3, 'env://OPC_MODEL_API_KEY', 'ACTIVE')`,
+        [co.companyId, randomUUID(), `a1-f002-gw:${co.companyId}`],
+      );
+
+      let modelCallCount = 0;
+      const jsonOnlyGateway: ModelGatewayPort = {
+        describe: () => ({
+          providerId: 'a1-f002-gw',
+          modelId: 'json-only-model',
+          supportsStreaming: true,
+          supportsJsonMode: true,
+          supportsToolCalls: false,
+          maxContextTokens: 32_000,
+          maxOutputTokens: 2_048,
+        }),
+        listModels: () => [
+          {
+            providerId: 'a1-f002-gw',
+            modelId: 'json-only-model',
+            supportsStreaming: true,
+            supportsJsonMode: true,
+            supportsToolCalls: false,
+            maxContextTokens: 32_000,
+            maxOutputTokens: 2_048,
+          },
+        ],
+        async *invokeStream(): AsyncIterable<ModelStreamEvent> {
+          modelCallCount += 1;
+          yield {
+            type: 'done',
+            finishReason: 'stop',
+            fullText: JSON.stringify({
+              type: 'complete',
+              summary: 'unexpected',
+              outputText: 'unexpected',
+            }),
+            usage: {
+              inputTokens: 100,
+              outputTokens: 50,
+              costMicroUsd: nonNegativeMicroUsd(100n),
+            },
+            usageReported: true,
+          };
+        },
+      };
+
+      const rt = new OpcServerBackgroundRuntime({
+        pool,
+        bus,
+        artifactStore,
+        modelGateway: jsonOnlyGateway,
+        mcpGateway,
+        options: { enabled: true, autoStart: false },
+      });
+
+      const task = await createTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `a1-f002-task:${randomUUID()}`,
+        title: 'Tool-Requiring Step Without Tool-Capable Model',
+        envelopeId: fundedEnv.result.envelopeId,
+        steps: [
+          {
+            stepKey: 's1',
+            title: 'Non-T0 step requiring registered MCP tool',
+            executionTier: 'T2',
+            capabilityRef: 'text.dedupe_lines',
+          },
+        ],
+      });
+      await transitionTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        taskId: task.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: `a1-f002-ready:${randomUUID()}`,
+      });
+      const stepId = task.result.steps[0]!.stepId;
+
+      const tickRes = await rt.tick();
+      expect(tickRes.errors).toEqual([]);
+      expect(tickRes.executedSteps).toBe(0);
+      expect(modelCallCount).toBe(0);
+
+      const stepRow = (
+        await pool.query<{ status: string; retry_count: number; blocked_reason: string | null }>(
+          'SELECT status, retry_count, blocked_reason FROM opc.step WHERE company_id = $1 AND id = $2',
+          [co.companyId, stepId],
+        )
+      ).rows[0]!;
+      expect(stepRow.status).toBe('READY');
+      expect(stepRow.retry_count).toBe(0);
+      expect(stepRow.blocked_reason).toContain('NO_FEASIBLE_PROFILE');
+
+      const leaseCount = (
+        await pool.query<{ c: string }>(
+          'SELECT COUNT(*) AS c FROM opc.lease WHERE company_id = $1 AND step_id = $2',
+          [co.companyId, stepId],
+        )
+      ).rows[0]!;
+      expect(Number(leaseCount.c)).toBe(0);
+
+      const reservationCount = (
+        await pool.query<{ c: string }>(
+          'SELECT COUNT(*) AS c FROM opc.reservation WHERE company_id = $1 AND step_id = $2',
+          [co.companyId, stepId],
+        )
+      ).rows[0]!;
+      expect(Number(reservationCount.c)).toBe(0);
+
+      const envRow = (
+        await pool.query<{
+          frozen: boolean;
+          held: string;
+          actual: string;
+          free: string;
+          net_overspend: string;
+        }>(
+          `SELECT frozen, held, actual, free, net_overspend
+           FROM opc.envelope
+           WHERE company_id = $1 AND id = $2`,
+          [co.companyId, fundedEnv.result.envelopeId],
+        )
+      ).rows[0]!;
+      expect(envRow).toEqual({
+        frozen: false,
+        held: '0',
+        actual: '0',
+        free: '5000000',
+        net_overspend: '0',
+      });
+
+      const diagRow = (
+        await pool.query<{ blocked_code: string | null; blocked_next_action: string | null }>(
+          `SELECT blocked_code, blocked_next_action
+           FROM opc.step_execution_diagnostic
+           WHERE company_id = $1 AND step_id = $2
+           ORDER BY created_at DESC
+           LIMIT 1`,
+          [co.companyId, stepId],
+        )
+      ).rows[0]!;
+      expect(diagRow.blocked_code).toBe('NO_FEASIBLE_PROFILE');
+      expect(diagRow.blocked_next_action).toContain('tool_calls');
+    });
+  }, 60_000);
+
+  it('excludes same-tick preflight-deferred steps on subsequent pages after in-tick cursor wrap (Audit 1 F-003)', async () => {
+    try {
+      await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+        const bus = new CommandBus(pool);
+        const artifactStore = new LocalArtifactStore(
+          join(tempRoot, `audit1-f003-defer-wrap-${randomUUID()}`),
+        );
+        const mcpGateway = new ManagedMcpGateway();
+        const listToolsSpy = vi.spyOn(mcpGateway, 'listTools');
+
+        const co = await bootstrapCompany(pool, {
+          companyName: 'Audit1 F003 Same-Tick Defer Wrap Co',
+          founderName: 'Founder Lin',
+          capMicroUsd: microUsd(50_000_000n),
+          quotaPolicy: { maxAgents: 8, maxRequests: 10, maxQueued: 20, maxWaitMs: 10_000 },
+          idempotencyKey: `boot-a1-f003:${randomUUID()}`,
+        });
+        await createPrincipal(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: co.founderPrincipalId,
+          idempotencyKey: `a1-f003-worker:${randomUUID()}`,
+          kind: 'service',
+          name: 'Audit1 F003 Worker',
+          permissions: [
+            'org.request.route',
+            'usage.settle',
+            'action.reconcile',
+            'step.claim',
+            'step.result.submit',
+            'view.query',
+          ],
+        });
+        const fundedEnv = await openEnvelope(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: co.founderPrincipalId,
+          idempotencyKey: `a1-f003-env:${randomUUID()}`,
+          accountId: co.budgetAccountId,
+          label: 'Funded $5 Envelope',
+          capMicroUsd: microUsd(5_000_000n),
+        });
+        await pool.query(
+          `INSERT INTO opc.provider_account (company_id, id, provider_name, account_fingerprint, credential_ref, status)
+           VALUES ($1, $2, 'a1-f003-gw', $3, 'env://OPC_MODEL_API_KEY', 'ACTIVE')`,
+          [co.companyId, randomUUID(), `a1-f003-gw:${co.companyId}`],
+        );
+
+        const modelGateway: ModelGatewayPort = {
+          describe: () => ({
+            providerId: 'a1-f003-gw',
+            modelId: 'expensive-t2-model',
+            supportsStreaming: true,
+            supportsJsonMode: true,
+            supportsToolCalls: true,
+            maxContextTokens: 32_000,
+            maxOutputTokens: 2_048,
+          }),
+          async *invokeStream(): AsyncIterable<ModelStreamEvent> {
+            yield {
+              type: 'done',
+              finishReason: 'stop',
+              fullText: JSON.stringify({
+                type: 'complete',
+                summary: 'unexpected',
+                outputText: 'unexpected',
+              }),
+              usage: {
+                inputTokens: 100,
+                outputTokens: 50,
+                costMicroUsd: nonNegativeMicroUsd(100n),
+              },
+              usageReported: true,
+            };
+          },
+        };
+
+        const profiles: ExecutionProfileCandidate[] = [
+          {
+            profileId: 'expensive-t2-profile',
+            supportedTiers: ['T1', 'T2', 'T3', 'T4', 'T5'],
+            modelId: 'expensive-t2-model',
+            providerId: 'a1-f003-gw',
+            dataRegions: ['us-east-1', 'local'],
+            capabilities: ['streaming', 'json_mode', 'tool_calls'],
+            maxSensitivity: 'confidential',
+            qualityScore: 95,
+            expectedLatencyMs: 300,
+            expectedModelCostMicroUsd: microUsd(2_500_000n),
+          },
+        ];
+
+        // maxStepsPerTick = 1 -> scanLimit = 16; 20 steps forces page 1 (16), page 2 (4 < 16 -> wrap cursor to null), page 3.
+        const rt = new OpcServerBackgroundRuntime({
+          pool,
+          bus,
+          artifactStore,
+          modelGateway,
+          mcpGateway,
+          options: { enabled: true, autoStart: false, maxStepsPerTick: 1, profileCandidates: profiles },
+        });
+
+        const blockedSteps = Array.from({ length: 20 }, (_, i) => ({
+          stepKey: `cap_${i}`,
+          title: `Cap-blocked T2 step ${i}`,
+          executionTier: 'T2' as const,
+        }));
+        const task = await createTask(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: co.founderPrincipalId,
+          idempotencyKey: `a1-f003-task:${randomUUID()}`,
+          title: 'Twenty Cap-Blocked Steps Wrap Test',
+          priority: 100,
+          envelopeId: fundedEnv.result.envelopeId,
+          steps: blockedSteps,
+        });
+        await transitionTask(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: co.founderPrincipalId,
+          taskId: task.result.taskId,
+          targetStatus: 'READY',
+          expectedVersion: 1,
+          idempotencyKey: `a1-f003-ready:${randomUUID()}`,
+        });
+
+        const tickRes = await rt.tick();
+        expect(tickRes.errors).toEqual([]);
+        expect(tickRes.executedSteps).toBe(0);
+        // Each of the 20 steps must be evaluated exactly ONCE (page 3 after wrap must exclude all 20 deferred steps)
+        expect(listToolsSpy).toHaveBeenCalledTimes(20);
+      });
+    } finally {
+      vi.restoreAllMocks();
+    }
+  }, 60_000);
+
+  it('drains in-flight media.process_files heartbeat renewal and propagates lease loss instead of returning tool success (Audit 1 F-004)', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const bus = new CommandBus(pool);
+      const artifactStore = new LocalArtifactStore(
+        join(tempRoot, `audit1-f004-media-hb-${randomUUID()}`),
+      );
+      const mcpGateway = new ManagedMcpGateway();
+
+      const co = await bootstrapCompany(pool, {
+        companyName: 'Audit1 F004 Media Heartbeat Co',
+        founderName: 'Founder Lin',
+        capMicroUsd: microUsd(50_000_000n),
+        quotaPolicy: { maxAgents: 8, maxRequests: 10, maxQueued: 20, maxWaitMs: 10_000 },
+        idempotencyKey: `boot-a1-f004:${randomUUID()}`,
+      });
+      await createPrincipal(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `a1-f004-worker:${randomUUID()}`,
+        kind: 'service',
+        name: 'Audit1 F004 Worker',
+        permissions: [
+          'org.request.route',
+          'usage.settle',
+          'action.reconcile',
+          'step.claim',
+          'step.result.submit',
+          'view.query',
+        ],
+      });
+      const env = await openEnvelope(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `a1-f004-env:${randomUUID()}`,
+        accountId: co.budgetAccountId,
+        label: 'Media Heartbeat $5 Envelope',
+        capMicroUsd: microUsd(5_000_000n),
+      });
+      await pool.query(
+        `INSERT INTO opc.provider_account (company_id, id, provider_name, account_fingerprint, credential_ref, status)
+         VALUES ($1, $2, 'a1-f004-gw', $3, 'env://OPC_MODEL_API_KEY', 'ACTIVE')`,
+        [co.companyId, randomUUID(), `a1-f004-gw:${co.companyId}`],
+      );
+
+      let modelCallCount = 0;
+      const modelGateway: ModelGatewayPort = {
+        describe: () => ({
+          providerId: 'a1-f004-gw',
+          modelId: 'media-test-model',
+          supportsStreaming: true,
+          supportsJsonMode: true,
+          supportsToolCalls: true,
+          maxContextTokens: 32_000,
+          maxOutputTokens: 2_048,
+        }),
+        async *invokeStream(req: ModelInvokeRequest): AsyncIterable<ModelStreamEvent> {
+          modelCallCount += 1;
+          const sawToolResult = req.messages.some((m) => m.role === 'tool');
+          const payload = sawToolResult
+            ? JSON.stringify({
+                type: 'complete',
+                summary: 'Media processing completed.',
+                outputText: 'Media done.',
+              })
+            : JSON.stringify({
+                type: 'call_tool',
+                toolName: 'media.process_files',
+                args: { command: ['echo', 'ok'], outputFiles: [] },
+              });
+          yield { type: 'chunk', delta: payload, index: 0 };
+          yield {
+            type: 'done',
+            finishReason: 'stop',
+            fullText: payload,
+            usage: {
+              inputTokens: 100,
+              outputTokens: 50,
+              costMicroUsd: nonNegativeMicroUsd(100n),
+            },
+            usageReported: true,
+          };
+        },
+      };
+
+      let resolveHbStarted!: () => void;
+      const hbStartedPromise = new Promise<void>((resolve) => {
+        resolveHbStarted = resolve;
+      });
+      let failNextMediaHb = true;
+
+      const sandboxRunner: SandboxRunnerPort = {
+        async run(req) {
+          if (failNextMediaHb) {
+            await hbStartedPromise;
+          }
+          return {
+            runId: req.runId,
+            exitCode: 0,
+            stdout: 'ok',
+            stderr: '',
+            timedOut: false,
+            durationMs: 5,
+            outputs: {},
+          };
+        },
+      };
+
+      const rt = new OpcServerBackgroundRuntime({
+        pool,
+        bus,
+        artifactStore,
+        modelGateway,
+        mcpGateway,
+        sandboxRunner,
+        options: { enabled: true, autoStart: false },
+      });
+
+      const task = await createTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `a1-f004-task:${randomUUID()}`,
+        title: 'Media Heartbeat Failure Drain Task',
+        envelopeId: env.result.envelopeId,
+        steps: [{ stepKey: 's1', title: 'Run media tool with failing heartbeat', executionTier: 'T2' }],
+      });
+      await transitionTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        taskId: task.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: `a1-f004-ready:${randomUUID()}`,
+      });
+      const stepId = task.result.steps[0]!.stepId;
+
+      const origSetTimeout = globalThis.setTimeout;
+      const origExecute = bus.execute.bind(bus);
+      const timeoutSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+        fn: (...args: unknown[]) => void,
+        delay?: number,
+        ...args: unknown[]
+      ) => {
+        const adjustedDelay = failNextMediaHb && delay === 30_000 ? 10 : delay;
+        return origSetTimeout(fn, adjustedDelay, ...args);
+      }) as typeof setTimeout);
+      const executeSpy = vi.spyOn(bus, 'execute').mockImplementation(async (cmd) => {
+        if (failNextMediaHb && cmd.idempotencyKey?.startsWith('media-hb:')) {
+          resolveHbStarted();
+          await new Promise<void>((resolve) => origSetTimeout(resolve, 60));
+          await pool.query(
+            `UPDATE opc.lease
+             SET active = false, revoked = true
+             WHERE company_id = $1 AND step_id = $2`,
+            [co.companyId, stepId],
+          );
+        }
+        return await origExecute(cmd);
+      });
+
+      try {
+        const tick1 = await rt.tick();
+        expect(tick1.executedSteps).toBe(0);
+        expect(tick1.errors.length).toBe(1);
+        expect(tick1.errors[0]).toContain('requires an active, matching worker lease');
+        expect(modelCallCount).toBe(1);
+
+        const stepAfterFail = (
+          await pool.query<{ status: string }>(
+            'SELECT status FROM opc.step WHERE company_id = $1 AND id = $2',
+            [co.companyId, stepId],
+          )
+        ).rows[0]!;
+        expect(stepAfterFail.status).not.toBe('SUCCEEDED');
+        expect(stepAfterFail.status).not.toBe('VERIFYING');
+
+        const diagRow = (
+          await pool.query<{ blocked_code: string | null }>(
+            `SELECT blocked_code
+             FROM opc.step_execution_diagnostic
+             WHERE company_id = $1 AND step_id = $2
+             ORDER BY created_at DESC
+             LIMIT 1`,
+            [co.companyId, stepId],
+          )
+        ).rows[0]!;
+        expect(diagRow.blocked_code).toBe('FENCING_EPOCH_STALE');
+      } finally {
+        timeoutSpy.mockRestore();
+        executeSpy.mockRestore();
+      }
+
+      // Pause the failed first task so follow-up ticks isolate new media.process_files steps,
+      // and run 3 subsequent media.process_files steps (> MAX_CONCURRENT_MEDIA_RUNS = 2) to prove #activeMediaRuns released.
+      await pool.query(
+        'UPDATE opc.task SET paused = true WHERE company_id = $1 AND id = $2',
+        [co.companyId, task.result.taskId],
+      );
+      failNextMediaHb = false;
+      for (let i = 0; i < 3; i += 1) {
+        const followTask = await createTask(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: co.founderPrincipalId,
+          idempotencyKey: `a1-f004-followup-${i}:${randomUUID()}`,
+          title: `Follow-up Media Step ${i}`,
+          envelopeId: env.result.envelopeId,
+          steps: [{ stepKey: 's1', title: `Media followup ${i}`, executionTier: 'T2' }],
+        });
+        await transitionTask(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: co.founderPrincipalId,
+          taskId: followTask.result.taskId,
+          targetStatus: 'READY',
+          expectedVersion: 1,
+          idempotencyKey: `a1-f004-followup-ready-${i}:${randomUUID()}`,
+        });
+        const followTick = await rt.tick();
+        expect(followTick.errors).toEqual([]);
+        expect(followTick.executedSteps).toBe(1);
+      }
+    });
   }, 60_000);
 });

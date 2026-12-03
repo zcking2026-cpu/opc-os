@@ -47,6 +47,7 @@ export interface MaturityContinuityTabProps {
   readonly continuityDrills: readonly ContinuityDrillRecordDto[];
   readonly degradationState: CurrentDegradationStateDto | null;
   readonly busyAction: boolean;
+  readonly guardBlocked?: boolean | undefined;
   readonly onValidationError: (message: string) => void;
   readonly onRegisterWindow: (input: {
     readonly name: string;
@@ -259,6 +260,7 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
     continuityDrills,
     degradationState,
     busyAction,
+    guardBlocked = false,
     onValidationError,
     onRegisterWindow,
     onTransitionWindow,
@@ -272,6 +274,8 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
     onTransitionDegradation,
     onExecuteContinuityDrill,
   } = props;
+
+  const ordinaryMutationDisabled = Boolean(busyAction) || Boolean(guardBlocked);
 
   // --- Section 1: SLO Window, Snapshot & Retrospective forms ---
   const [winName, setWinName] = useState<string>('30-Day Production Baseline');
@@ -375,6 +379,9 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
 
   const handleRegisterWindowSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
+    if (ordinaryMutationDisabled) {
+      return;
+    }
     const parsedDays = parsePositiveSafeIntInput(winDays, 'windowDays');
     if (!parsedDays.ok) {
       onValidationError(parsedDays.message);
@@ -444,6 +451,9 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
 
   const handleCaptureSnapshotSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
+    if (ordinaryMutationDisabled) {
+      return;
+    }
     if (resolvedSnapWindowId.length === 0) {
       onValidationError('Register or select an Operation Window first.');
       return;
@@ -471,6 +481,9 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
 
   const handleRecordRetroSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
+    if (ordinaryMutationDisabled) {
+      return;
+    }
     if (resolvedRetroWindowId.length === 0 || resolvedRetroSnapshotId.length === 0) {
       onValidationError('Select both an Operation Window and an SLO Snapshot first.');
       return;
@@ -487,6 +500,9 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
 
   const handleRegisterTechDebtSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
+    if (ordinaryMutationDisabled) {
+      return;
+    }
     const parsedOwner = parseOptionalUuidInput(debtOwnerId, 'ownerPrincipalId');
     if (!parsedOwner.ok || parsedOwner.value === undefined) {
       onValidationError(parsedOwner.ok ? 'ownerPrincipalId UUID is required.' : parsedOwner.message);
@@ -553,6 +569,9 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
 
   const handleExecuteRetirementSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
+    if (ordinaryMutationDisabled) {
+      return;
+    }
     const valid = validateRetirementInputs();
     if (valid === null) {
       return;
@@ -576,6 +595,9 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
 
   const handleRegisterPlanSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
+    if (ordinaryMutationDisabled) {
+      return;
+    }
     const parsedAcct = parseOptionalUuidInput(planPrimaryAccountId, 'primaryAccountId');
     if (!parsedAcct.ok || parsedAcct.value === undefined) {
       onValidationError(parsedAcct.ok ? 'primaryAccountId UUID is required.' : parsedAcct.message);
@@ -610,6 +632,9 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
 
   const handleTransitionDegSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
+    if (ordinaryMutationDisabled) {
+      return;
+    }
     if (selectedDegPlan === undefined) {
       onValidationError('Select a Continuity Plan first.');
       return;
@@ -624,6 +649,9 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
 
   const handleExecuteDrillSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
+    if (ordinaryMutationDisabled) {
+      return;
+    }
     if (resolvedDrillPlanId.length === 0) {
       onValidationError('Select a Continuity Plan first.');
       return;
@@ -701,7 +729,7 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
                           <button
                             type="button"
                             className="btn btn-sm btn-emerald"
-                            disabled={busyAction}
+                            disabled={ordinaryMutationDisabled}
                             onClick={() =>
                               void onTransitionWindow(w.windowId, w.version, 'ACTIVE')
                             }
@@ -714,7 +742,7 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
                             <button
                               type="button"
                               className="btn btn-sm btn-primary"
-                              disabled={busyAction}
+                              disabled={ordinaryMutationDisabled}
                               onClick={() =>
                                 void onTransitionWindow(w.windowId, w.version, 'CLOSED')
                               }
@@ -724,7 +752,7 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
                             <button
                               type="button"
                               className="btn btn-sm btn-danger"
-                              disabled={busyAction}
+                              disabled={ordinaryMutationDisabled}
                               onClick={() =>
                                 void onTransitionWindow(w.windowId, w.version, 'ABORTED')
                               }
@@ -855,7 +883,7 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
             />
             Start ACTIVE
           </label>
-          <button type="submit" className="btn btn-primary" disabled={busyAction}>
+          <button type="submit" className="btn btn-primary" disabled={ordinaryMutationDisabled}>
             Register Window
           </button>
         </form>
@@ -903,7 +931,7 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
           <button
             type="submit"
             className="btn btn-emerald"
-            disabled={busyAction || resolvedSnapWindowId.length === 0}
+            disabled={ordinaryMutationDisabled || resolvedSnapWindowId.length === 0}
           >
             Capture SLO Snapshot
           </button>
@@ -1053,7 +1081,7 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
           <button
             type="submit"
             className="btn btn-primary"
-            disabled={busyAction || resolvedRetroSnapshotId.length === 0}
+            disabled={ordinaryMutationDisabled || resolvedRetroSnapshotId.length === 0}
           >
             Record Retrospective
           </button>
@@ -1240,7 +1268,7 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
               required
             />
           </label>
-          <button type="submit" className="btn btn-primary" disabled={busyAction}>
+          <button type="submit" className="btn btn-primary" disabled={ordinaryMutationDisabled}>
             Register Tech Debt
           </button>
         </form>
@@ -1307,7 +1335,7 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
                           <button
                             type="button"
                             className="btn btn-sm"
-                            disabled={busyAction}
+                            disabled={ordinaryMutationDisabled}
                             onClick={() =>
                               void onTransitionTechDebt(item.techDebtId, item.version, chosenNext)
                             }
@@ -1403,7 +1431,7 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
           >
             Evaluate Readiness (7-Blocker)
           </button>
-          <button type="submit" className="btn btn-danger" disabled={busyAction}>
+          <button type="submit" className="btn btn-danger" disabled={ordinaryMutationDisabled}>
             Execute Controlled Retirement
           </button>
         </form>
@@ -1562,7 +1590,7 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
               required
             />
           </label>
-          <button type="submit" className="btn btn-primary" disabled={busyAction}>
+          <button type="submit" className="btn btn-primary" disabled={ordinaryMutationDisabled}>
             Register Continuity Plan
           </button>
         </form>
@@ -1620,7 +1648,7 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
           <button
             type="submit"
             className="btn btn-danger"
-            disabled={busyAction || selectedDegPlan === undefined}
+            disabled={ordinaryMutationDisabled || selectedDegPlan === undefined}
           >
             Transition Degradation Tier
           </button>
@@ -1712,7 +1740,7 @@ export function MaturityContinuityTab(props: MaturityContinuityTabProps) {
           <button
             type="submit"
             className="btn btn-emerald"
-            disabled={busyAction || resolvedDrillPlanId.length === 0}
+            disabled={ordinaryMutationDisabled || resolvedDrillPlanId.length === 0}
           >
             Execute Continuity Drill
           </button>

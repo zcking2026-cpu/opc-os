@@ -162,7 +162,7 @@ function resolveEvolutionSubTab(raw: string | undefined): EvolutionSubTab {
 }
 
 export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps) {
-  const { token, session, sessionGen, handleUnauthorized } = useAuth();
+  const { token, session, sessionGen, handleUnauthorized, getLiveSessionGen } = useAuth();
   const { guardState, guardStale, refreshCore, markGuardStale } = useWorkspaceData();
   const { route, navigate } = useRouter();
 
@@ -171,12 +171,11 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
       ? resolveEvolutionSubTab(route.subTab)
       : 'experiments';
 
-  const sessionGenRef = useRef<number>(sessionGen);
-  sessionGenRef.current = sessionGen;
   const tokenRef = useRef<string>(token);
   tokenRef.current = token;
 
-  const isGuardBlocked = guardState !== 'active' || guardStale;
+  const isGuardActive = guardState === 'active' && !guardStale;
+  const isGuardBlocked = !isGuardActive;
   const isGuardUncertain = guardState === 'loading' || guardState === 'error' || guardStale;
 
   const guardBannerText = useMemo<string | null>(() => {
@@ -344,7 +343,7 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
       setExpInspectForbidden(false);
 
       const reqToken = tokenRef.current;
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       if (targetId.length === 0 || reqToken.length === 0) {
         setExpInspectLoading(false);
         return;
@@ -364,7 +363,7 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
         const detail = await getExperimentApi(reqToken, targetId, controller.signal);
         if (
           controller.signal.aborted ||
-          sessionGenRef.current !== reqGen ||
+          getLiveSessionGen() !== reqGen ||
           selectedExperimentIdRef.current !== targetId ||
           expInspectSeqRef.current !== reqSeq
         ) {
@@ -380,7 +379,7 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
         const report = await fetchExperimentReport(reqToken, targetId, controller.signal);
         if (
           controller.signal.aborted ||
-          sessionGenRef.current !== reqGen ||
+          getLiveSessionGen() !== reqGen ||
           selectedExperimentIdRef.current !== targetId ||
           expInspectSeqRef.current !== reqSeq
         ) {
@@ -388,11 +387,11 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
         }
         setExperimentReport(report);
       } catch (err: unknown) {
-        if (controller.signal.aborted || isAbortError(err) || sessionGenRef.current !== reqGen) {
+        if (controller.signal.aborted || isAbortError(err) || getLiveSessionGen() !== reqGen) {
           return;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return;
         }
         if (
@@ -418,18 +417,18 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
         if (expInspectAbortRef.current === controller) {
           expInspectAbortRef.current = null;
         }
-        if (sessionGenRef.current === reqGen && expInspectSeqRef.current === reqSeq) {
+        if (getLiveSessionGen() === reqGen && expInspectSeqRef.current === reqSeq) {
           setExpInspectLoading(false);
         }
       }
     },
-    [handleUnauthorized],
+    [getLiveSessionGen, handleUnauthorized],
   );
 
   // ── Scoped Fetch 1: Experiments & Change Proposals (List only; inspection delegated to inspectExperiment) ──
   const fetchExperimentsScoped = useCallback(async (): Promise<void> => {
     const reqToken = tokenRef.current;
-    const reqGen = sessionGenRef.current;
+    const reqGen = getLiveSessionGen();
     if (reqToken.length === 0 || session === null) {
       return;
     }
@@ -450,7 +449,7 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
       ]);
       if (
         controller.signal.aborted ||
-        sessionGenRef.current !== reqGen ||
+        getLiveSessionGen() !== reqGen ||
         expListSeqRef.current !== listSeq
       ) {
         return;
@@ -460,7 +459,7 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
         (r): r is PromiseRejectedResult => r.status === 'rejected',
       );
       if (rejected.some((r) => isUnauthorizedApiError(r.reason))) {
-        handleUnauthorized();
+        handleUnauthorized(undefined, reqGen);
         return;
       }
 
@@ -510,11 +509,11 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
       if (expListAbortRef.current === controller) {
         expListAbortRef.current = null;
       }
-      if (sessionGenRef.current === reqGen && expListSeqRef.current === listSeq) {
+      if (getLiveSessionGen() === reqGen && expListSeqRef.current === listSeq) {
         setExpListLoading(false);
       }
     }
-  }, [clearExperimentInspection, handleUnauthorized, inspectExperiment, session]);
+  }, [clearExperimentInspection, getLiveSessionGen, handleUnauthorized, inspectExperiment, session]);
 
   const handleSelectExperiment = useCallback(
     (expId: string): void => {
@@ -548,7 +547,7 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
   // ── Scoped Fetch 2: Self-R&D & Canary ──
   const fetchSelfRdScoped = useCallback(async (): Promise<void> => {
     const reqToken = tokenRef.current;
-    const reqGen = sessionGenRef.current;
+    const reqGen = getLiveSessionGen();
     if (reqToken.length === 0 || session === null) {
       return;
     }
@@ -571,7 +570,7 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
         fetchCanaryTelemetry(reqToken, controller.signal),
         fetchRollbackLogs(reqToken, controller.signal),
       ]);
-      if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
+      if (controller.signal.aborted || getLiveSessionGen() !== reqGen) {
         return;
       }
 
@@ -587,7 +586,7 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
 
       const rejected = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
       if (rejected.some((r) => isUnauthorizedApiError(r.reason))) {
-        handleUnauthorized();
+        handleUnauthorized(undefined, reqGen);
         return;
       }
 
@@ -612,11 +611,11 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
       if (selfRdAbortRef.current === controller) {
         selfRdAbortRef.current = null;
       }
-      if (sessionGenRef.current === reqGen) {
+      if (getLiveSessionGen() === reqGen) {
         setSelfRdLoading(false);
       }
     }
-  }, [handleUnauthorized, session]);
+  }, [getLiveSessionGen, handleUnauthorized, session]);
 
   useEffect(() => {
     if (activeSubTab !== 'self-rd' || token.length === 0 || session === null) {
@@ -632,7 +631,7 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
   // ── Scoped Fetch 3: Distillation Datasets, Jobs & Checkpoints ──
   const fetchDistillationScoped = useCallback(async (): Promise<void> => {
     const reqToken = tokenRef.current;
-    const reqGen = sessionGenRef.current;
+    const reqGen = getLiveSessionGen();
     if (reqToken.length === 0 || session === null) {
       return;
     }
@@ -651,7 +650,7 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
         fetchDistillationJobs(reqToken, controller.signal),
         fetchDistillationCheckpoints(reqToken, controller.signal),
       ]);
-      if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
+      if (controller.signal.aborted || getLiveSessionGen() !== reqGen) {
         return;
       }
 
@@ -659,7 +658,7 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
         (r): r is PromiseRejectedResult => r.status === 'rejected',
       );
       if (rejected.some((r) => isUnauthorizedApiError(r.reason))) {
-        handleUnauthorized();
+        handleUnauthorized(undefined, reqGen);
         return;
       }
 
@@ -680,11 +679,11 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
       if (distillAbortRef.current === controller) {
         distillAbortRef.current = null;
       }
-      if (sessionGenRef.current === reqGen) {
+      if (getLiveSessionGen() === reqGen) {
         setDistillLoading(false);
       }
     }
-  }, [handleUnauthorized, session]);
+  }, [getLiveSessionGen, handleUnauthorized, session]);
 
   useEffect(() => {
     if (activeSubTab !== 'distillation' || token.length === 0 || session === null) {
@@ -700,12 +699,12 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
   // ── Shared Mutation Runner ──
   const runScopedMutation = useCallback(
     async (
-      fn: (reqToken: string) => Promise<string | null>,
+      fn: (reqToken: string, reqGen: number) => Promise<string | null>,
       refreshFn: () => Promise<void>,
       allowWhileStopped = false,
     ): Promise<boolean> => {
       const reqToken = tokenRef.current;
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       if (reqToken.length === 0 || busyAction) {
         return false;
       }
@@ -719,8 +718,8 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
       setBusyAction(true);
       setFeedback(null);
       try {
-        const msg = await fn(reqToken);
-        if (sessionGenRef.current !== reqGen) {
+        const msg = await fn(reqToken, reqGen);
+        if (getLiveSessionGen() !== reqGen) {
           return false;
         }
         if (msg !== null) {
@@ -729,25 +728,33 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
         await refreshFn();
         return true;
       } catch (err: unknown) {
-        if (sessionGenRef.current !== reqGen) {
+        if (getLiveSessionGen() !== reqGen) {
           return false;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return false;
         }
         if (isConflictOrStoppedError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
         }
         setFeedback({ tone: 'danger', text: formatOpsError(err) });
         return false;
       } finally {
-        if (sessionGenRef.current === reqGen) {
+        if (getLiveSessionGen() === reqGen) {
           setBusyAction(false);
         }
       }
     },
-    [busyAction, guardBannerText, handleUnauthorized, isGuardBlocked, isGuardUncertain, markGuardStale],
+    [
+      busyAction,
+      getLiveSessionGen,
+      guardBannerText,
+      handleUnauthorized,
+      isGuardBlocked,
+      isGuardUncertain,
+      markGuardStale,
+    ],
   );
 
   // ── Distillation Revocation Form ──
@@ -793,13 +800,15 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
       }
       maxLineageNodes = parsed.value;
     }
-    const ok = await runScopedMutation(async (reqToken) => {
+    const ok = await runScopedMutation(async (reqToken, reqGen) => {
       const res = await revokeTrainingSourceApi(reqToken, {
         revokedSourceRef: trimmedSource,
         reason: trimmedReason,
         ...(maxLineageNodes !== undefined ? { maxLineageNodes } : {}),
       });
-      setLastDistillRevocation(res);
+      if (getLiveSessionGen() === reqGen) {
+        setLastDistillRevocation(res);
+      }
       return `Training source ${trimmedSource} revoked and quarantine cascade executed.`;
     }, fetchDistillationScoped);
     if (ok) {
@@ -903,7 +912,7 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
             </span>
             <span>{guardBannerText}</span>
           </div>
-          <Button variant="secondary" size="sm" onClick={() => void refreshCore()}>
+          <Button variant="secondary" size="sm" onClick={() => void refreshCore(getLiveSessionGen())}>
             同步守卫状态
           </Button>
         </div>
@@ -966,7 +975,8 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
                 selectedExperimentId={selectedExperimentId}
                 experimentDetail={experimentDetail}
                 experimentReport={experimentReport}
-                busyAction={busyAction || isGuardBlocked}
+                busyAction={busyAction}
+                guardBlocked={!isGuardActive}
                 onValidationError={(msg) => setFeedback({ tone: 'warning', text: msg })}
                 onSelectExperiment={handleSelectExperiment}
                 onRefreshExperimentReport={async (expId) => {
@@ -1025,13 +1035,17 @@ export function OpsEvolutionLabPage({ refreshTrigger }: OpsEvolutionLabPageProps
                 rollouts={canaryRollouts}
                 telemetry={canaryTelemetry}
                 rollbackLogs={rollbackLogs}
-                busyAction={busyAction || isGuardUncertain}
+                busyAction={busyAction}
+                guardBlocked={!isGuardActive}
+                guardUncertain={isGuardUncertain}
                 onValidationError={(msg) => setFeedback({ tone: 'warning', text: msg })}
                 onRunSelfDiagnosisScan={async (input) =>
                   await runScopedMutation(
-                    async (reqToken) => {
+                    async (reqToken, reqGen) => {
                       const res = await runSelfDiagnosisScanApi(reqToken, input);
-                      setLastDiagnosisScan(res);
+                      if (getLiveSessionGen() === reqGen) {
+                        setLastDiagnosisScan(res);
+                      }
                       return `Self-diagnosis scan completed (${res.findings.length} findings).`;
                     },
                     fetchSelfRdScoped,

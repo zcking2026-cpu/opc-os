@@ -71,6 +71,14 @@ function isConflictOrStoppedError(err: unknown): boolean {
   );
 }
 
+function isConflictCasError(err: unknown): boolean {
+  return (
+    err instanceof OpcApiError &&
+    err.code !== 'COMPANY_STOPPED' &&
+    (err.status === 409 || err.code === 'CONFLICT_CAS')
+  );
+}
+
 function isForbiddenApiError(err: unknown): boolean {
   return (
     err instanceof OpcApiError &&
@@ -96,7 +104,7 @@ function resolveGovernanceSubTab(raw: string | undefined): GovernanceSubTab {
 }
 
 export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecurityPageProps) {
-  const { token, session, sessionGen, handleUnauthorized } = useAuth();
+  const { token, session, sessionGen, handleUnauthorized, getLiveSessionGen } = useAuth();
   const {
     overview,
     approvals,
@@ -118,13 +126,12 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
       ? resolveGovernanceSubTab(route.subTab)
       : 'approvals';
 
-  const sessionGenRef = useRef<number>(sessionGen);
-  sessionGenRef.current = sessionGen;
   const tokenRef = useRef<string>(token);
   tokenRef.current = token;
 
   // Guard lifecycle (INV-4)
-  const isGuardBlocked = guardState !== 'active' || guardStale;
+  const isGuardActive = guardState === 'active' && !guardStale;
+  const isGuardBlocked = !isGuardActive;
   const guardBlockedReason = useMemo<string | null>(() => {
     if (guardState === 'stopped') {
       return '公司已处于紧急暂停状态（STOPPED），已禁止所有外部操作批准与常规治理修改；请先完成对账并在上方执行 Rearm Company 恢复运行。';
@@ -168,7 +175,13 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
   const [silenceP2, setSilenceP2] = useState<boolean>(false);
   const [silenceP3, setSilenceP3] = useState<boolean>(false);
   const [digestWindowInput, setDigestWindowInput] = useState<string>('900');
+  const [silenceBaseVersion, setSilenceBaseVersion] = useState<number | null>(null);
   const [silenceDirty, setSilenceDirty] = useState<boolean>(false);
+  const [silenceConflict, setSilenceConflict] = useState<boolean>(false);
+  const silenceDirtyRef = useRef<boolean>(silenceDirty);
+  silenceDirtyRef.current = silenceDirty;
+  const silenceConflictRef = useRef<boolean>(silenceConflict);
+  silenceConflictRef.current = silenceConflict;
 
   const [attnRecipient, setAttnRecipient] = useState<string>('');
   const [attnCategory, setAttnCategory] = useState<string>('approvals');
@@ -188,6 +201,9 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
     mutationAbortRef.current?.abort();
     mutationAbortRef.current = null;
 
+    silenceDirtyRef.current = false;
+    silenceConflictRef.current = false;
+
     setBusyAction(false);
     setApprovingId(null);
     setFeedback(null);
@@ -200,7 +216,13 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
     setInbox(null);
     setInboxError(null);
     setInboxForbidden(false);
+    setSilenceP1(false);
+    setSilenceP2(false);
+    setSilenceP3(false);
+    setDigestWindowInput('900');
+    setSilenceBaseVersion(null);
     setSilenceDirty(false);
+    setSilenceConflict(false);
     setAttnRecipient('');
   }, [sessionGen]);
 
@@ -211,18 +233,6 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
     };
   }, []);
 
-  // Sync silence policy inputs when inbox loads and form is not dirty
-  useEffect(() => {
-    if (inbox === null || silenceDirty) {
-      return;
-    }
-    const silenced = new Set<string>(inbox.preference.silencedPriorities);
-    setSilenceP1(silenced.has('P1'));
-    setSilenceP2(silenced.has('P2'));
-    setSilenceP3(silenced.has('P3'));
-    setDigestWindowInput(String(inbox.preference.digestBatchWindowSeconds));
-  }, [inbox, silenceDirty]);
-
   // Task title lookup for ApprovalCard context
   const taskTitleById = useMemo(() => {
     const map = new Map<string, string>();
@@ -232,55 +242,76 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
     return map;
   }, [overview?.tasks]);
 
-  // ── Scoped Lazy Fetch: Attention Inbox (activeSubTab === 'attention') ──
-  const fetchAttentionScoped = useCallback(async (): Promise<void> => {
-    const reqToken = tokenRef.current;
-    const reqGen = sessionGenRef.current;
-    if (reqToken.length === 0 || session === null) {
-      return;
-    }
+  // ── Scoped Mount Fetch: Attention Inbox & Silence Policy (loaded on category mount) ──
+  const fetchAttentionScoped = useCallback(
+    async (opts?: { readonly reloadSilencePolicy?: boolean }): Promise<boolean> => {
+      const reqToken = tokenRef.current;
+      const reqGen = getLiveSessionGen();
+      if (reqToken.length === 0 || session === null) {
+        return false;
+      }
 
-    attentionAbortRef.current?.abort();
-    const controller = new AbortController();
-    attentionAbortRef.current = controller;
+      attentionAbortRef.current?.abort();
+      const controller = new AbortController();
+      attentionAbortRef.current = controller;
 
-    setInboxLoading(true);
-    setInboxError(null);
-    setInboxForbidden(false);
+      setInboxLoading(true);
+      setInboxError(null);
+      setInboxForbidden(false);
 
-    try {
-      const nextInbox = await fetchAttentionInbox(reqToken, false, controller.signal);
-      if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
-        return;
+      try {
+        const nextInbox = await fetchAttentionInbox(reqToken, false, controller.signal);
+        if (controller.signal.aborted || getLiveSessionGen() !== reqGen) {
+          return false;
+        }
+        setInbox(nextInbox);
+        if (
+          opts?.reloadSilencePolicy === true ||
+          (!silenceDirtyRef.current && !silenceConflictRef.current)
+        ) {
+          const silenced = new Set<string>(nextInbox.preference.silencedPriorities);
+          setSilenceP1(silenced.has('P1'));
+          setSilenceP2(silenced.has('P2'));
+          setSilenceP3(silenced.has('P3'));
+          setDigestWindowInput(String(nextInbox.preference.digestBatchWindowSeconds));
+          setSilenceBaseVersion(nextInbox.preference.version);
+          silenceDirtyRef.current = false;
+          silenceConflictRef.current = false;
+          setSilenceDirty(false);
+          setSilenceConflict(false);
+        }
+        return true;
+      } catch (err: unknown) {
+        if (controller.signal.aborted || isAbortError(err) || getLiveSessionGen() !== reqGen) {
+          return false;
+        }
+        if (isUnauthorizedApiError(err)) {
+          handleUnauthorized(undefined, reqGen);
+          return false;
+        }
+        if (isForbiddenApiError(err)) {
+          setInbox(null);
+          setSilenceBaseVersion(null);
+          setInboxForbidden(true);
+          setInboxError('当前凭据无权读取注意力收件箱与静默策略（HTTP 403），会话状态未受影响。');
+          return false;
+        }
+        setInboxError(formatOpsError(err));
+        return false;
+      } finally {
+        if (attentionAbortRef.current === controller) {
+          attentionAbortRef.current = null;
+        }
+        if (getLiveSessionGen() === reqGen) {
+          setInboxLoading(false);
+        }
       }
-      setInbox(nextInbox);
-    } catch (err: unknown) {
-      if (controller.signal.aborted || isAbortError(err) || sessionGenRef.current !== reqGen) {
-        return;
-      }
-      if (isUnauthorizedApiError(err)) {
-        handleUnauthorized();
-        return;
-      }
-      if (isForbiddenApiError(err)) {
-        setInbox(null);
-        setInboxForbidden(true);
-        setInboxError('当前凭据无权读取注意力收件箱与静默策略（HTTP 403），会话状态未受影响。');
-        return;
-      }
-      setInboxError(formatOpsError(err));
-    } finally {
-      if (attentionAbortRef.current === controller) {
-        attentionAbortRef.current = null;
-      }
-      if (sessionGenRef.current === reqGen) {
-        setInboxLoading(false);
-      }
-    }
-  }, [handleUnauthorized, session]);
+    },
+    [getLiveSessionGen, handleUnauthorized, session],
+  );
 
   useEffect(() => {
-    if (activeSubTab !== 'attention' || token.length === 0 || session === null) {
+    if (token.length === 0 || session === null) {
       return;
     }
     void fetchAttentionScoped();
@@ -288,7 +319,7 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
       attentionAbortRef.current?.abort();
       attentionAbortRef.current = null;
     };
-  }, [activeSubTab, fetchAttentionScoped, refreshTrigger, session, sessionGen, token]);
+  }, [fetchAttentionScoped, refreshTrigger, session, sessionGen, token]);
 
   // Invalidate open Rearm confirmation immediately if live guard state or epochs change
   useEffect(() => {
@@ -352,41 +383,44 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
     }
 
     const reqToken = tokenRef.current;
-    const reqGen = sessionGenRef.current;
+    const reqGen = getLiveSessionGen();
 
     setBusyAction(true);
     setFeedback(null);
     try {
       const res = await stopCompanyApi(reqToken, trimmedReason);
-      if (sessionGenRef.current !== reqGen) {
+      if (getLiveSessionGen() !== reqGen) {
         return;
       }
       setStopDialogOpen(false);
-      applyGuardUpdate({
-        stopped: res.stopped,
-        stopEpoch: res.stopEpoch,
-        recoveryEpoch: res.recoveryEpoch,
-      });
+      applyGuardUpdate(
+        {
+          stopped: res.stopped,
+          stopEpoch: res.stopEpoch,
+          recoveryEpoch: res.recoveryEpoch,
+        },
+        reqGen,
+      );
       setFeedback({
         tone: 'warning',
         text: `StopCompany 已执行（stopEpoch=${res.stopEpoch}, recoveryEpoch=${res.recoveryEpoch}）：已原子置位 stopped=${String(res.stopped)}，正在同步服务端最新守卫状态。`,
       });
-      void refreshCore();
+      void refreshCore(reqGen);
     } catch (err: unknown) {
-      if (sessionGenRef.current !== reqGen) {
+      if (getLiveSessionGen() !== reqGen) {
         return;
       }
       if (isUnauthorizedApiError(err)) {
-        handleUnauthorized();
+        handleUnauthorized(undefined, reqGen);
         return;
       }
       if (isConflictOrStoppedError(err)) {
-        markGuardStale();
+        markGuardStale(reqGen);
         setStopDialogOpen(false);
       }
       setFeedback({ tone: 'danger', text: `StopCompany 失败：${formatOpsError(err)}` });
     } finally {
-      if (sessionGenRef.current === reqGen) {
+      if (getLiveSessionGen() === reqGen) {
         setBusyAction(false);
       }
     }
@@ -429,7 +463,7 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
     }
 
     const reqToken = tokenRef.current;
-    const reqGen = sessionGenRef.current;
+    const reqGen = getLiveSessionGen();
     const expectedStopEpoch = capturedRearmEpochs.stopEpoch;
     const expectedRecoveryEpoch = capturedRearmEpochs.recoveryEpoch;
     const trimmedInventory = rearmInventoryRef.trim();
@@ -441,30 +475,33 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
         expectedRecoveryEpoch,
         ...(trimmedInventory.length > 0 ? { reconciliationInventoryRef: trimmedInventory } : {}),
       });
-      if (sessionGenRef.current !== reqGen) {
+      if (getLiveSessionGen() !== reqGen) {
         return;
       }
       closeRearmDialog();
-      applyGuardUpdate({
-        stopped: res.stopped,
-        stopEpoch: res.stopEpoch,
-        recoveryEpoch: res.recoveryEpoch,
-      });
+      applyGuardUpdate(
+        {
+          stopped: res.stopped,
+          stopEpoch: res.stopEpoch,
+          recoveryEpoch: res.recoveryEpoch,
+        },
+        reqGen,
+      );
       setFeedback({
         tone: 'success',
         text: `RearmCompany 已通过 CAS 核验（expected stopEpoch=${expectedStopEpoch}, recoveryEpoch=${expectedRecoveryEpoch} → 新纪元 stopEpoch=${res.stopEpoch}, recoveryEpoch=${res.recoveryEpoch}），公司已恢复运行。`,
       });
-      void refreshCore();
+      void refreshCore(reqGen);
     } catch (err: unknown) {
-      if (sessionGenRef.current !== reqGen) {
+      if (getLiveSessionGen() !== reqGen) {
         return;
       }
       if (isUnauthorizedApiError(err)) {
-        handleUnauthorized();
+        handleUnauthorized(undefined, reqGen);
         return;
       }
       if (isConflictOrStoppedError(err)) {
-        markGuardStale();
+        markGuardStale(reqGen);
         closeRearmDialog();
         setFeedback({
           tone: 'warning',
@@ -474,7 +511,7 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
       }
       setFeedback({ tone: 'danger', text: `RearmCompany 失败：${formatOpsError(err)}` });
     } finally {
-      if (sessionGenRef.current === reqGen) {
+      if (getLiveSessionGen() === reqGen) {
         setBusyAction(false);
       }
     }
@@ -501,7 +538,7 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
       }
 
       const reqToken = tokenRef.current;
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       mutationAbortRef.current?.abort();
       const controller = new AbortController();
       mutationAbortRef.current = controller;
@@ -515,31 +552,31 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
           idempotencyKey: newIdempotencyKey(),
           signal: controller.signal,
         });
-        if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
+        if (controller.signal.aborted || getLiveSessionGen() !== reqGen) {
           return;
         }
         setFeedback({
           tone: 'success',
           text: `已授权执行「${getApprovalBusinessTitle(approval)}」（approvalId=${approval.approvalId.slice(0, 8)}）。`,
         });
-        await refreshCore();
+        await refreshCore(reqGen);
       } catch (err: unknown) {
-        if (controller.signal.aborted || isAbortError(err) || sessionGenRef.current !== reqGen) {
+        if (controller.signal.aborted || isAbortError(err) || getLiveSessionGen() !== reqGen) {
           return;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return;
         }
         if (isConflictOrStoppedError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
         }
         setFeedback({ tone: 'danger', text: `审批提交失败：${formatOpsError(err)}` });
       } finally {
         if (mutationAbortRef.current === controller) {
           mutationAbortRef.current = null;
         }
-        if (sessionGenRef.current === reqGen) {
+        if (getLiveSessionGen() === reqGen) {
           setApprovingId((curr) => (curr === approval.approvalId ? null : curr));
         }
       }
@@ -547,6 +584,7 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
     [
       approvingId,
       busyAction,
+      getLiveSessionGen,
       handleUnauthorized,
       isGuardBlocked,
       markGuardStale,
@@ -557,47 +595,73 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
 
   // ── Attention Inbox Mutations ──
   const runAttentionMutation = useCallback(
-    async (fn: (reqToken: string) => Promise<string>): Promise<boolean> => {
+    async (
+      fn: (reqToken: string, reqGen: number) => Promise<string>,
+      opts?: {
+        readonly reloadSilencePolicy?: boolean;
+        readonly onConflictCas?: (reqGen: number) => void;
+      },
+    ): Promise<boolean> => {
       const reqToken = tokenRef.current;
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       if (reqToken.length === 0 || busyAction || isGuardBlocked) {
         return false;
       }
       setBusyAction(true);
       setFeedback(null);
       try {
-        const message = await fn(reqToken);
-        if (sessionGenRef.current !== reqGen) {
+        const message = await fn(reqToken, reqGen);
+        if (getLiveSessionGen() !== reqGen) {
           return false;
         }
         setFeedback({ tone: 'success', text: message });
-        await fetchAttentionScoped();
+        await fetchAttentionScoped(
+          opts?.reloadSilencePolicy === true ? { reloadSilencePolicy: true } : undefined,
+        );
         return true;
       } catch (err: unknown) {
-        if (sessionGenRef.current !== reqGen) {
+        if (getLiveSessionGen() !== reqGen) {
           return false;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return false;
         }
         if (isConflictOrStoppedError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
+          if (isConflictCasError(err)) {
+            opts?.onConflictCas?.(reqGen);
+          }
         }
         setFeedback({ tone: 'danger', text: formatOpsError(err) });
         return false;
       } finally {
-        if (sessionGenRef.current === reqGen) {
+        if (getLiveSessionGen() === reqGen) {
           setBusyAction(false);
         }
       }
     },
-    [busyAction, fetchAttentionScoped, handleUnauthorized, isGuardBlocked, markGuardStale],
+    [
+      busyAction,
+      fetchAttentionScoped,
+      getLiveSessionGen,
+      handleUnauthorized,
+      isGuardBlocked,
+      markGuardStale,
+    ],
   );
 
-  const handleSilenceSubmit = async (e: FormEvent): Promise<void> => {
+  const handleReloadSilencePolicy = useCallback((): void => {
+    setFeedback(null);
+    void fetchAttentionScoped({ reloadSilencePolicy: true });
+  }, [fetchAttentionScoped]);
+
+  const isSilenceSaveDisabled =
+    !isGuardActive || inbox === null || silenceBaseVersion === null || silenceConflict || busyAction;
+
+  const handleSaveSilencePolicy = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
-    if (isGuardBlocked) {
+    if (isSilenceSaveDisabled || silenceBaseVersion === null) {
       return;
     }
     const chosen: SilenceablePriorityDto[] = [];
@@ -618,15 +682,35 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
       setFeedback({ tone: 'warning', text: parsedDigest.message });
       return;
     }
-    const ok = await runAttentionMutation(async (reqToken) => {
-      await updateAttentionSilencePolicyApi(reqToken, {
-        silencedPriorities: validated.value,
-        digestBatchWindowSeconds: parsedDigest.value,
-        ...(inbox !== null ? { expectedVersion: inbox.preference.version } : {}),
-      });
-      return 'Attention silence policy updated (P0 remains strictly immune).';
-    });
+    const expectedVersion = silenceBaseVersion;
+    const ok = await runAttentionMutation(
+      async (reqToken, reqGen) => {
+        await updateAttentionSilencePolicyApi(reqToken, {
+          silencedPriorities: validated.value,
+          digestBatchWindowSeconds: parsedDigest.value,
+          expectedVersion,
+        });
+        if (getLiveSessionGen() === reqGen) {
+          silenceDirtyRef.current = false;
+          silenceConflictRef.current = false;
+          setSilenceBaseVersion(null);
+          setSilenceDirty(false);
+          setSilenceConflict(false);
+        }
+        return `Attention silence policy updated from CAS v${expectedVersion} (P0 remains strictly immune).`;
+      },
+      {
+        reloadSilencePolicy: true,
+        onConflictCas: (reqGen) => {
+          if (getLiveSessionGen() === reqGen) {
+            silenceConflictRef.current = true;
+            setSilenceConflict(true);
+          }
+        },
+      },
+    );
     if (ok) {
+      silenceDirtyRef.current = false;
       setSilenceDirty(false);
     }
   };
@@ -722,11 +806,8 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
 
   const handleManualRefresh = (): void => {
     setFeedback(null);
-    if (activeSubTab === 'attention') {
-      void Promise.all([refreshCore(), fetchAttentionScoped()]);
-    } else {
-      void refreshCore();
-    }
+    const reqGen = getLiveSessionGen();
+    void Promise.all([refreshCore(reqGen), fetchAttentionScoped()]);
   };
 
   const stopProjectionState = inbox?.stopProjectionState ?? 'UNKNOWN_OR_PENDING';
@@ -870,7 +951,11 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
                       '在获取服务端最新 stopEpoch 与 recoveryEpoch 之前，已禁用常规变更与 Rearm 操作。'}
                   </span>
                 </div>
-                <Button variant="secondary" size="sm" onClick={() => void refreshCore()}>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => void refreshCore(getLiveSessionGen())}
+                >
                   重新同步
                 </Button>
               </div>
@@ -926,7 +1011,7 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
                 compact
                 title="无权读取审批或概览（403）"
                 message={coreError ?? '当前账号缺少必要查询权限，会话保持有效。'}
-                onRetry={() => void refreshCore()}
+                onRetry={() => void refreshCore(getLiveSessionGen())}
               />
             )}
 
@@ -979,7 +1064,7 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
               compact
               title="无权查看预算账本（403）"
               message={coreError ?? '当前凭据缺少 view.query 权限。'}
-              onRetry={() => void refreshCore()}
+              onRetry={() => void refreshCore(getLiveSessionGen())}
             />
           ) : overview === null ? (
             <LoadingState compact label="正在加载预算账户与预算包…" />
@@ -1197,20 +1282,57 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
               <div className="ops-two-col">
                 <form
                   className="ops-budget-card"
-                  onSubmit={(e) => void handleSilenceSubmit(e)}
+                  onSubmit={(e) => void handleSaveSilencePolicy(e)}
                 >
                   <div className="ops-deliverables-header">
                     <strong>Silence Policy (PUT /api/attention/preferences)</strong>
-                    <Badge tone="danger" size="sm">
-                      P0 LOCKED (IMMUNE)
-                    </Badge>
+                    <div className="ops-header-meta">
+                      {silenceDirty && (
+                        <Badge tone="warning" size="sm">
+                          Unsaved edits
+                        </Badge>
+                      )}
+                      <Badge tone="neutral" size="sm">
+                        CAS v{silenceBaseVersion ?? '—'}
+                      </Badge>
+                      <Badge tone="danger" size="sm">
+                        P0 LOCKED (IMMUNE)
+                      </Badge>
+                    </div>
                   </div>
+                  {silenceConflict && (
+                    <div className="ops-banner ops-banner--warning" role="alert">
+                      <div className="ops-banner-body">
+                        <span className="ops-banner-title">
+                          通知静默策略版本冲突（409 CONFLICT_CAS）
+                        </span>
+                        <span>
+                          通知策略已被其他会话更新（当前表单基线 v{silenceBaseVersion ?? '—'} 已过期
+                          {inbox !== null
+                            ? `；当前列表已加载为 v${inbox.preference.version}`
+                            : ''}
+                          ）。请先重新加载通知策略后再重新编辑并保存。
+                        </span>
+                      </div>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        loading={inboxLoading}
+                        disabled={inboxLoading}
+                        onClick={handleReloadSilencePolicy}
+                      >
+                        重新加载通知策略
+                      </Button>
+                    </div>
+                  )}
                   <div className="ops-form-row ops-form-row--borderless">
                     <label className="ops-checkbox-label">
                       <input
                         type="checkbox"
                         checked={silenceP1}
+                        disabled={!isGuardActive || silenceConflict || busyAction}
                         onChange={(e) => {
+                          silenceDirtyRef.current = true;
                           setSilenceDirty(true);
                           setSilenceP1(e.target.checked);
                         }}
@@ -1221,7 +1343,9 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
                       <input
                         type="checkbox"
                         checked={silenceP2}
+                        disabled={!isGuardActive || silenceConflict || busyAction}
                         onChange={(e) => {
+                          silenceDirtyRef.current = true;
                           setSilenceDirty(true);
                           setSilenceP2(e.target.checked);
                         }}
@@ -1232,7 +1356,9 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
                       <input
                         type="checkbox"
                         checked={silenceP3}
+                        disabled={!isGuardActive || silenceConflict || busyAction}
                         onChange={(e) => {
+                          silenceDirtyRef.current = true;
                           setSilenceDirty(true);
                           setSilenceP3(e.target.checked);
                         }}
@@ -1245,7 +1371,9 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
                         type="number"
                         min={0}
                         value={digestWindowInput}
+                        disabled={!isGuardActive || silenceConflict || busyAction}
                         onChange={(e) => {
+                          silenceDirtyRef.current = true;
                           setSilenceDirty(true);
                           setDigestWindowInput(e.target.value);
                         }}
@@ -1255,7 +1383,7 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
                       type="submit"
                       variant="primary"
                       size="sm"
-                      disabled={busyAction || isGuardBlocked}
+                      disabled={isSilenceSaveDisabled}
                     >
                       Update Silence Policy
                     </Button>

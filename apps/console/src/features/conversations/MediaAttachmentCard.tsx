@@ -48,14 +48,12 @@ export function MediaAttachmentCard({
   variant,
   className,
 }: MediaAttachmentCardProps) {
-  const { token, sessionGen, handleUnauthorized } = useAuth();
+  const { token, sessionGen, handleUnauthorized, getLiveSessionGen } = useAuth();
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const ticketAbortRef = useRef<AbortController | null>(null);
   const ticketRef = useRef<MediaStreamTicketDto | null>(null);
   const retriedMediaRef = useRef<boolean>(false);
-  const sessionGenRef = useRef<number>(sessionGen);
-  sessionGenRef.current = sessionGen;
 
   const [visible, setVisible] = useState<boolean>(
     () => typeof IntersectionObserver === 'undefined',
@@ -72,7 +70,7 @@ export function MediaAttachmentCard({
     attachment.mediaKind === 'audio';
 
   const requestTicket = useCallback(async (): Promise<MediaStreamTicketDto | null> => {
-    const reqGen = sessionGenRef.current;
+    const reqGen = getLiveSessionGen();
     if (token.trim().length === 0) {
       return null;
     }
@@ -90,7 +88,7 @@ export function MediaAttachmentCard({
         attachment.attachmentId,
         controller.signal,
       );
-      if (reqGen !== sessionGenRef.current || controller.signal.aborted) {
+      if (reqGen !== getLiveSessionGen() || controller.signal.aborted) {
         return null;
       }
       if (!isSafeMediaUrl(issued.url) || !isSafeMediaUrl(issued.downloadUrl)) {
@@ -101,12 +99,12 @@ export function MediaAttachmentCard({
       setTicket(issued);
       return issued;
     } catch (err: unknown) {
-      if (reqGen !== sessionGenRef.current || controller.signal.aborted || isAbortError(err)) {
+      if (reqGen !== getLiveSessionGen() || controller.signal.aborted || isAbortError(err)) {
         return null;
       }
       // Bearer API 401 on stream-ticket issuance invalidates session
       if (isUnauthorizedApiError(err)) {
-        handleUnauthorized();
+        handleUnauthorized(undefined, reqGen);
         return null;
       }
       setTicketError('媒体预览暂不可用，可点击重试或直接下载。');
@@ -115,11 +113,11 @@ export function MediaAttachmentCard({
       if (ticketAbortRef.current === controller) {
         ticketAbortRef.current = null;
       }
-      if (reqGen === sessionGenRef.current) {
+      if (reqGen === getLiveSessionGen()) {
         setLoadingTicket(false);
       }
     }
-  }, [attachment.attachmentId, handleUnauthorized, token]);
+  }, [attachment.attachmentId, getLiveSessionGen, handleUnauthorized, token]);
 
   useEffect(() => {
     const el = containerRef.current;

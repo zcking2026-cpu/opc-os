@@ -250,6 +250,18 @@ function isConflictOrStoppedError(err: unknown): boolean {
   );
 }
 
+function isCompanyStoppedError(err: unknown): boolean {
+  return err instanceof OpcApiError && err.code === 'COMPANY_STOPPED';
+}
+
+function isConflictCasError(err: unknown): boolean {
+  return (
+    err instanceof OpcApiError &&
+    !isCompanyStoppedError(err) &&
+    (err.status === 409 || err.code === 'CONFLICT_CAS')
+  );
+}
+
 function formatOpsError(err: unknown): string {
   if (err instanceof OpcApiError) {
     return `[${err.code} / HTTP ${err.status}] ${err.message}`;
@@ -316,7 +328,7 @@ function resolveExecutionSubTab(raw: string | undefined): ExecutionSubTab {
 }
 
 export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimePageProps) {
-  const { token, session, sessionGen, handleUnauthorized } = useAuth();
+  const { token, session, sessionGen, handleUnauthorized, getLiveSessionGen } = useAuth();
   const {
     overview,
     guardState,
@@ -324,6 +336,7 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
     coreError,
     coreForbidden,
     refreshing,
+    overviewRefreshSeq,
     refreshCore,
     markGuardStale,
     opsDeliverablesByTask,
@@ -338,13 +351,12 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
       ? resolveExecutionSubTab(route.subTab)
       : 'overview';
 
-  const sessionGenRef = useRef<number>(sessionGen);
-  sessionGenRef.current = sessionGen;
   const tokenRef = useRef<string>(token);
   tokenRef.current = token;
 
   // Guard lifecycle (INV-4)
-  const isGuardBlocked = guardState !== 'active' || guardStale;
+  const isGuardActive = guardState === 'active' && !guardStale;
+  const isGuardBlocked = !isGuardActive;
   const isGuardUncertain = guardState === 'loading' || guardState === 'error' || guardStale;
 
   const guardBannerText = useMemo<string | null>(() => {
@@ -372,7 +384,12 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
   const [maxRequestsInput, setMaxRequestsInput] = useState<string>('');
   const [maxQueuedInput, setMaxQueuedInput] = useState<string>('');
   const [maxWaitMsInput, setMaxWaitMsInput] = useState<string>('');
+  const [quotaBaseVersion, setQuotaBaseVersion] = useState<number | null>(null);
   const [quotaDirty, setQuotaDirty] = useState<boolean>(false);
+  const [quotaConflict, setQuotaConflict] = useState<boolean>(false);
+  const [quotaReloadRequested, setQuotaReloadRequested] = useState<boolean>(false);
+  const [quotaReloadInFlight, setQuotaReloadInFlight] = useState<boolean>(false);
+  const quotaReloadStartSeqRef = useRef<number>(overviewRefreshSeq);
 
   const [taskTitleInput, setTaskTitleInput] = useState<string>('');
   const [taskGoalInput, setTaskGoalInput] = useState<string>('');
@@ -408,6 +425,7 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
   // ── Sub-tab 2: Proactive & Attention (Section 1: Proactive Missions) ──
   const [missions, setMissions] = useState<readonly InitiativeMissionListEntryDto[]>([]);
   const [missionsLoading, setMissionsLoading] = useState<boolean>(false);
+  const [missionsLoaded, setMissionsLoaded] = useState<boolean>(false);
   const [missionsError, setMissionsError] = useState<string | null>(null);
   const [missionsForbidden, setMissionsForbidden] = useState<boolean>(false);
   const [lastScanResult, setLastScanResult] = useState<ScanProactiveUtcSlotResultDto | null>(null);
@@ -436,6 +454,7 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
   const [computeNodes, setComputeNodes] = useState<readonly ComputeNodeDto[]>([]);
   const [computeLeases, setComputeLeases] = useState<readonly ComputeLeaseDto[]>([]);
   const [computeLoading, setComputeLoading] = useState<boolean>(false);
+  const [computeLoaded, setComputeLoaded] = useState<boolean>(false);
   const [poolsError, setPoolsError] = useState<ScopedEndpointError | null>(null);
   const [nodesError, setNodesError] = useState<ScopedEndpointError | null>(null);
   const [leasesError, setLeasesError] = useState<ScopedEndpointError | null>(null);
@@ -467,7 +486,15 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
 
     setBusyAction(false);
     setFeedback(null);
+    setQuotaBaseVersion(null);
     setQuotaDirty(false);
+    setQuotaConflict(false);
+    setQuotaReloadRequested(false);
+    setQuotaReloadInFlight(false);
+    setMaxAgentsInput('');
+    setMaxRequestsInput('');
+    setMaxQueuedInput('');
+    setMaxWaitMsInput('');
     setCreateTaskError(null);
     setExpandedOpsTaskId(null);
     setLoadingDeliverablesByTask({});
@@ -480,6 +507,7 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
     setEventsForbidden(false);
 
     setMissions([]);
+    setMissionsLoaded(false);
     setMissionsError(null);
     setMissionsForbidden(false);
     setLastScanResult(null);
@@ -487,6 +515,7 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
     setComputePools([]);
     setComputeNodes([]);
     setComputeLeases([]);
+    setComputeLoaded(false);
     setPoolsError(null);
     setNodesError(null);
     setLeasesError(null);
@@ -501,23 +530,73 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
     };
   }, []);
 
-  // Sync quota inputs from overview.quota when not dirty
+  // Sync quota inputs & captured CAS base version atomically from overview.quota while not dirty/conflicted
   useEffect(() => {
-    if (overview === null || quotaDirty) {
+    if (overview === null || quotaDirty || quotaConflict) {
       return;
     }
     setMaxAgentsInput(String(overview.quota.maxAgents));
     setMaxRequestsInput(String(overview.quota.maxRequests));
     setMaxQueuedInput(String(overview.quota.maxQueued));
     setMaxWaitMsInput(String(overview.quota.maxWaitMs));
-  }, [overview, quotaDirty]);
+    setQuotaBaseVersion(overview.quota.version);
+  }, [overview, quotaConflict, quotaDirty]);
+
+  const handleReloadLatestQuota = useCallback(async (): Promise<void> => {
+    const reqGen = getLiveSessionGen();
+    quotaReloadStartSeqRef.current = overviewRefreshSeq;
+    setQuotaReloadInFlight(true);
+    setQuotaReloadRequested(true);
+    try {
+      await refreshCore(reqGen);
+    } finally {
+      if (getLiveSessionGen() === reqGen) {
+        setQuotaReloadInFlight(false);
+      }
+    }
+  }, [getLiveSessionGen, overviewRefreshSeq, refreshCore]);
+
+  useEffect(() => {
+    if (!quotaReloadRequested || quotaReloadInFlight || refreshing) {
+      return;
+    }
+    setQuotaReloadRequested(false);
+    if (
+      overview !== null &&
+      guardState !== 'error' &&
+      overviewRefreshSeq > quotaReloadStartSeqRef.current
+    ) {
+      setMaxAgentsInput(String(overview.quota.maxAgents));
+      setMaxRequestsInput(String(overview.quota.maxRequests));
+      setMaxQueuedInput(String(overview.quota.maxQueued));
+      setMaxWaitMsInput(String(overview.quota.maxWaitMs));
+      setQuotaBaseVersion(overview.quota.version);
+      setQuotaConflict(false);
+      setQuotaDirty(false);
+      setFeedback(null);
+    } else if (quotaConflict) {
+      setFeedback({
+        tone: 'danger',
+        text: '重新加载最新配额失败，请检查网络连接后重试。',
+      });
+    }
+  }, [
+    coreError,
+    guardState,
+    overview,
+    overviewRefreshSeq,
+    quotaConflict,
+    quotaReloadInFlight,
+    quotaReloadRequested,
+    refreshing,
+  ]);
 
   // ── Scoped Fetch 1: Recent Authorized Events (activeSubTab === 'overview') ──
   const overviewEventSeq = overview?.guard.eventSeq;
 
   const fetchEventsScoped = useCallback(async (): Promise<void> => {
     const reqToken = tokenRef.current;
-    const reqGen = sessionGenRef.current;
+    const reqGen = getLiveSessionGen();
     if (reqToken.length === 0 || session === null) {
       return;
     }
@@ -545,7 +624,7 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
 
     try {
       const recent = await fetchRecentEvents(reqToken, 50, afterSeq, controller.signal);
-      if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
+      if (controller.signal.aborted || getLiveSessionGen() !== reqGen) {
         return;
       }
       for (const ev of recent) {
@@ -560,11 +639,11 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
       }
       setEvents([...recent].reverse());
     } catch (err: unknown) {
-      if (controller.signal.aborted || isAbortError(err) || sessionGenRef.current !== reqGen) {
+      if (controller.signal.aborted || isAbortError(err) || getLiveSessionGen() !== reqGen) {
         return;
       }
       if (isUnauthorizedApiError(err)) {
-        handleUnauthorized();
+        handleUnauthorized(undefined, reqGen);
         return;
       }
       if (isForbiddenApiError(err)) {
@@ -578,11 +657,11 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
       if (eventsAbortRef.current === controller) {
         eventsAbortRef.current = null;
       }
-      if (sessionGenRef.current === reqGen) {
+      if (getLiveSessionGen() === reqGen) {
         setEventsLoading(false);
       }
     }
-  }, [handleUnauthorized, overviewEventSeq, session]);
+  }, [getLiveSessionGen, handleUnauthorized, overviewEventSeq, session]);
 
   const overviewReadyForEvents = overview !== null || coreError !== null || coreForbidden;
 
@@ -613,7 +692,7 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
   // ── On-demand Ops Deliverables loader (single task on expand/button/expanded revalidation) ──
   const fetchTaskOpsDeliverables = useCallback(
     async (taskId: string, force = false): Promise<void> => {
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       const nextCount = (opsInFlightCountRef.current[taskId] ?? 0) + 1;
       opsInFlightCountRef.current[taskId] = nextCount;
       setLoadingDeliverablesByTask((prev) =>
@@ -628,16 +707,16 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
       try {
         await loadOpsDeliverables(taskId, force ? { force: true } : undefined);
       } catch (err: unknown) {
-        if (isAbortError(err) || sessionGenRef.current !== reqGen) {
+        if (isAbortError(err) || getLiveSessionGen() !== reqGen) {
           return;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return;
         }
         setLocalOpsErrors((prev) => ({ ...prev, [taskId]: formatOpsError(err) }));
       } finally {
-        if (sessionGenRef.current === reqGen) {
+        if (getLiveSessionGen() === reqGen) {
           const remaining = Math.max(0, (opsInFlightCountRef.current[taskId] ?? 1) - 1);
           if (remaining === 0) {
             delete opsInFlightCountRef.current[taskId];
@@ -653,7 +732,7 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
         }
       }
     },
-    [handleUnauthorized, loadOpsDeliverables],
+    [getLiveSessionGen, handleUnauthorized, loadOpsDeliverables],
   );
 
   // Revalidate ONLY the currently expanded task if its overview fingerprint changes (never all VERIFYING tasks)
@@ -690,10 +769,10 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
     void fetchTaskOpsDeliverables(expandedOpsTaskId, false);
   }, [activeSubTab, expandedOpsTaskId, expandedTaskSig, fetchTaskOpsDeliverables, sessionGen, token]);
 
-  // ── Scoped Fetch 2: Proactive Missions (activeSubTab === 'proactive') ──
+  // ── Scoped Fetch 2: Proactive Missions (category mount) ──
   const fetchProactiveScoped = useCallback(async (): Promise<void> => {
     const reqToken = tokenRef.current;
-    const reqGen = sessionGenRef.current;
+    const reqGen = getLiveSessionGen();
     if (reqToken.length === 0 || session === null) {
       return;
     }
@@ -708,16 +787,17 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
 
     try {
       const list = await fetchProactiveMissions(reqToken, controller.signal);
-      if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
+      if (controller.signal.aborted || getLiveSessionGen() !== reqGen) {
         return;
       }
       setMissions(list);
+      setMissionsLoaded(true);
     } catch (err: unknown) {
-      if (controller.signal.aborted || isAbortError(err) || sessionGenRef.current !== reqGen) {
+      if (controller.signal.aborted || isAbortError(err) || getLiveSessionGen() !== reqGen) {
         return;
       }
       if (isUnauthorizedApiError(err)) {
-        handleUnauthorized();
+        handleUnauthorized(undefined, reqGen);
         return;
       }
       if (isForbiddenApiError(err)) {
@@ -731,14 +811,14 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
       if (proactiveAbortRef.current === controller) {
         proactiveAbortRef.current = null;
       }
-      if (sessionGenRef.current === reqGen) {
+      if (getLiveSessionGen() === reqGen) {
         setMissionsLoading(false);
       }
     }
-  }, [handleUnauthorized, session]);
+  }, [getLiveSessionGen, handleUnauthorized, session]);
 
   useEffect(() => {
-    if (activeSubTab !== 'proactive' || token.length === 0 || session === null) {
+    if (token.length === 0 || session === null) {
       return;
     }
     void fetchProactiveScoped();
@@ -746,12 +826,12 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
       proactiveAbortRef.current?.abort();
       proactiveAbortRef.current = null;
     };
-  }, [activeSubTab, fetchProactiveScoped, refreshTrigger, session, sessionGen, token]);
+  }, [fetchProactiveScoped, refreshTrigger, session, sessionGen, token]);
 
-  // ── Scoped Fetch 3: Compute Pools, Nodes & Leases (activeSubTab === 'compute') ──
+  // ── Scoped Fetch 3: Compute Pools, Nodes & Leases (category mount) ──
   const fetchComputeScoped = useCallback(async (): Promise<void> => {
     const reqToken = tokenRef.current;
-    const reqGen = sessionGenRef.current;
+    const reqGen = getLiveSessionGen();
     if (reqToken.length === 0 || session === null) {
       return;
     }
@@ -771,7 +851,7 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
         fetchComputeNodes(reqToken, controller.signal),
         fetchComputeLeases(reqToken, controller.signal),
       ]);
-      if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
+      if (controller.signal.aborted || getLiveSessionGen() !== reqGen) {
         return;
       }
 
@@ -779,7 +859,7 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
         (r): r is PromiseRejectedResult => r.status === 'rejected',
       );
       if (rejected.some((r) => isUnauthorizedApiError(r.reason))) {
-        handleUnauthorized();
+        handleUnauthorized(undefined, reqGen);
         return;
       }
 
@@ -802,6 +882,7 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
       if (leasesRes.status === 'fulfilled') {
         setComputeLeases(leasesRes.value);
         setLeasesError(null);
+        setComputeLoaded(true);
       } else if (!isAbortError(leasesRes.reason)) {
         setComputeLeases([]);
         setLeasesError(toScopedEndpointError(leasesRes.reason, 'GPU / Compute Leases'));
@@ -810,14 +891,14 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
       if (computeAbortRef.current === controller) {
         computeAbortRef.current = null;
       }
-      if (sessionGenRef.current === reqGen) {
+      if (getLiveSessionGen() === reqGen) {
         setComputeLoading(false);
       }
     }
-  }, [handleUnauthorized, session]);
+  }, [getLiveSessionGen, handleUnauthorized, session]);
 
   useEffect(() => {
-    if (activeSubTab !== 'compute' || token.length === 0 || session === null) {
+    if (token.length === 0 || session === null) {
       return;
     }
     void fetchComputeScoped();
@@ -825,16 +906,17 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
       computeAbortRef.current?.abort();
       computeAbortRef.current = null;
     };
-  }, [activeSubTab, fetchComputeScoped, refreshTrigger, session, sessionGen, token]);
+  }, [fetchComputeScoped, refreshTrigger, session, sessionGen, token]);
 
   // ── Unified Mutation Runner ──
   const runOpsMutation = useCallback(
     async (
-      fn: (reqToken: string, signal: AbortSignal) => Promise<string | null>,
-      onSuccessRefresh?: () => Promise<void>,
+      fn: (reqToken: string, signal: AbortSignal, reqGen: number) => Promise<string | null>,
+      onSuccessRefresh?: (reqGen: number) => Promise<void>,
+      onError?: (err: unknown, reqGen: number) => void,
     ): Promise<boolean> => {
       const reqToken = tokenRef.current;
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       if (reqToken.length === 0 || busyAction) {
         return false;
       }
@@ -845,46 +927,54 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
       setBusyAction(true);
       setFeedback(null);
       try {
-        const successMsg = await fn(reqToken, controller.signal);
-        if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
+        const successMsg = await fn(reqToken, controller.signal, reqGen);
+        if (controller.signal.aborted || getLiveSessionGen() !== reqGen) {
           return false;
         }
         if (successMsg !== null) {
           setFeedback({ tone: 'success', text: successMsg });
         }
         if (onSuccessRefresh !== undefined) {
-          await onSuccessRefresh();
+          await onSuccessRefresh(reqGen);
         }
         return true;
       } catch (err: unknown) {
-        if (controller.signal.aborted || isAbortError(err) || sessionGenRef.current !== reqGen) {
+        if (controller.signal.aborted || isAbortError(err) || getLiveSessionGen() !== reqGen) {
           return false;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return false;
         }
         if (isConflictOrStoppedError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
         }
+        onError?.(err, reqGen);
         setFeedback({ tone: 'danger', text: formatOpsError(err) });
         return false;
       } finally {
         if (mutationAbortRef.current === controller) {
           mutationAbortRef.current = null;
         }
-        if (sessionGenRef.current === reqGen) {
+        if (getLiveSessionGen() === reqGen) {
           setBusyAction(false);
         }
       }
     },
-    [busyAction, handleUnauthorized, markGuardStale],
+    [busyAction, getLiveSessionGen, handleUnauthorized, markGuardStale],
   );
 
   // ── Overview Handlers ──
-  const handleQuotaSubmit = async (e: FormEvent): Promise<void> => {
+  const isQuotaSaveDisabled =
+    !isGuardActive ||
+    overview === null ||
+    quotaBaseVersion === null ||
+    quotaConflict ||
+    busyAction;
+
+  const handleUpdateQuota = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
-    if (overview === null || isGuardBlocked) {
+    if (isQuotaSaveDisabled || overview === null || quotaBaseVersion === null) {
       return;
     }
     const maxAgents = parseQuotaInput(maxAgentsInput);
@@ -898,9 +988,9 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
       });
       return;
     }
-    const expectedVersion = overview.quota.version;
+    const expectedVersion = quotaBaseVersion;
     await runOpsMutation(
-      async (reqToken) => {
+      async (reqToken, _signal, reqGen) => {
         await updateQuotaPolicy(reqToken, {
           expectedVersion,
           maxAgents,
@@ -908,12 +998,24 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
           maxQueued,
           maxWaitMs,
         });
-        setQuotaDirty(false);
+        if (getLiveSessionGen() !== reqGen) {
+          return null;
+        }
+        setQuotaBaseVersion(null);
         return `Quota policy updated from CAS v${expectedVersion}.`;
       },
-      async () => {
-        await refreshCore();
-        await fetchEventsScoped();
+      async (reqGen) => {
+        await refreshCore(reqGen);
+        if (getLiveSessionGen() === reqGen) {
+          setQuotaDirty(false);
+          setQuotaConflict(false);
+          await fetchEventsScoped();
+        }
+      },
+      (err, reqGen) => {
+        if (getLiveSessionGen() === reqGen && isConflictCasError(err)) {
+          setQuotaConflict(true);
+        }
       },
     );
   };
@@ -967,7 +1069,7 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
     }
 
     await runOpsMutation(
-      async (reqToken, signal) => {
+      async (reqToken, signal, reqGen) => {
         try {
           await createTaskApi(
             reqToken,
@@ -982,23 +1084,30 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
             signal,
           );
         } catch (err: unknown) {
-          if (err instanceof OpcApiError) {
-            const detailText =
-              err.details !== undefined ? ` — ${JSON.stringify(err.details)}` : '';
-            setCreateTaskError(`[${err.code} / HTTP ${err.status}] ${err.message}${detailText}`);
-          } else if (!isAbortError(err)) {
-            setCreateTaskError(err instanceof Error ? err.message : String(err));
+          if (getLiveSessionGen() === reqGen) {
+            if (err instanceof OpcApiError) {
+              const detailText =
+                err.details !== undefined ? ` — ${JSON.stringify(err.details)}` : '';
+              setCreateTaskError(`[${err.code} / HTTP ${err.status}] ${err.message}${detailText}`);
+            } else if (!isAbortError(err)) {
+              setCreateTaskError(err instanceof Error ? err.message : String(err));
+            }
           }
           throw err;
+        }
+        if (getLiveSessionGen() !== reqGen) {
+          return null;
         }
         setCreateTaskError(null);
         setTaskTitleInput('');
         setTaskGoalInput('');
         return 'Task created successfully.';
       },
-      async () => {
-        await refreshCore();
-        await fetchEventsScoped();
+      async (reqGen) => {
+        await refreshCore(reqGen);
+        if (getLiveSessionGen() === reqGen) {
+          await fetchEventsScoped();
+        }
       },
     );
   };
@@ -1016,10 +1125,15 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
         await transitionTaskApi(reqToken, taskId, targetStatus, expectedVersion, { signal });
         return `Task transitioned to ${targetStatus}.`;
       },
-      async () => {
+      async (reqGen) => {
+        if (getLiveSessionGen() !== reqGen) {
+          return;
+        }
         invalidateTaskCache(taskId);
-        await refreshCore();
-        await fetchEventsScoped();
+        await refreshCore(reqGen);
+        if (getLiveSessionGen() === reqGen) {
+          await fetchEventsScoped();
+        }
       },
     );
   };
@@ -1068,7 +1182,7 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
     }
 
     const reqToken = tokenRef.current;
-    const reqGen = sessionGenRef.current;
+    const reqGen = getLiveSessionGen();
     if (reqToken.length === 0) {
       return;
     }
@@ -1094,7 +1208,7 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
           signal: controller.signal,
         },
       );
-      if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
+      if (controller.signal.aborted || getLiveSessionGen() !== reqGen) {
         return;
       }
       setStepStaleAlertById((prev) => {
@@ -1113,19 +1227,19 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
       invalidateTaskCache(taskId);
       await Promise.all([
         fetchTaskOpsDeliverables(taskId, true),
-        refreshCore(),
+        refreshCore(reqGen),
         fetchEventsScoped(),
       ]);
     } catch (err: unknown) {
-      if (controller.signal.aborted || isAbortError(err) || sessionGenRef.current !== reqGen) {
+      if (controller.signal.aborted || isAbortError(err) || getLiveSessionGen() !== reqGen) {
         return;
       }
       if (isUnauthorizedApiError(err)) {
-        handleUnauthorized();
+        handleUnauthorized(undefined, reqGen);
         return;
       }
       if (err instanceof OpcApiError && err.code === 'COMPANY_STOPPED') {
-        markGuardStale();
+        markGuardStale(reqGen);
         invalidateTaskCache(taskId);
         setStepStaleAlertById((prev) => ({
           ...prev,
@@ -1140,7 +1254,7 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
       // INV-3: On 409 CONFLICT_CAS, invalidate task cache & guard stale, refresh deliverables, require fresh confirmation
       if (err instanceof OpcApiError && (err.status === 409 || err.code === 'CONFLICT_CAS')) {
         invalidateTaskCache(taskId);
-        markGuardStale();
+        markGuardStale(reqGen);
         setStepStaleAlertById((prev) => ({
           ...prev,
           [stepId]: `409 CONFLICT_CAS：结果凭据 ${expectedResultId.slice(0, 8)} 已过期。已清除缓存并刷新最新 Ops 交付物，请重新核对新 resultId 后再提交验收。`,
@@ -1157,7 +1271,7 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
       if (mutationAbortRef.current === controller) {
         mutationAbortRef.current = null;
       }
-      if (sessionGenRef.current === reqGen) {
+      if (getLiveSessionGen() === reqGen) {
         setBusyAction(false);
         setVerifyingKey((curr) => (curr === actionKey ? null : curr));
       }
@@ -1341,12 +1455,14 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
     {
       id: 'proactive',
       label: 'Proactive & Attention',
-      ...(activeSubTab === 'proactive' || missions.length > 0 ? { count: missions.length } : {}),
+      ...(missionsLoaded || activeSubTab === 'proactive' || missions.length > 0
+        ? { count: missions.length }
+        : {}),
     },
     {
       id: 'compute',
       label: 'Compute Pools & GPU Leases',
-      ...(activeSubTab === 'compute' || computeLeases.length > 0
+      ...(computeLoaded || activeSubTab === 'compute' || computeLeases.length > 0
         ? { count: computeLeases.length }
         : {}),
     },
@@ -1359,8 +1475,14 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
 
   const handleManualRefresh = (): void => {
     setFeedback(null);
+    const reqGen = getLiveSessionGen();
     if (activeSubTab === 'overview') {
-      void refreshCore().then(() => fetchEventsScoped());
+      void refreshCore(reqGen).then(() => {
+        if (getLiveSessionGen() === reqGen) {
+          return fetchEventsScoped();
+        }
+        return undefined;
+      });
     } else if (activeSubTab === 'proactive') {
       void fetchProactiveScoped();
     } else {
@@ -1410,7 +1532,7 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
             </span>
             <span>{guardBannerText}</span>
           </div>
-          <Button variant="secondary" size="sm" onClick={() => void refreshCore()}>
+          <Button variant="secondary" size="sm" onClick={() => void refreshCore(getLiveSessionGen())}>
             同步守卫状态
           </Button>
         </div>
@@ -1443,7 +1565,7 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
             <ErrorState
               title="无权查看工作区核心概览（HTTP 403）"
               message={coreError ?? '当前凭据缺少 view.query 权限，已清除受保护视图缓存。'}
-              onRetry={() => void refreshCore()}
+              onRetry={() => void refreshCore(getLiveSessionGen())}
             />
           )}
 
@@ -1523,13 +1645,37 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
                   </div>
                 </div>
 
-                <form className="ops-form-row" onSubmit={(e) => void handleQuotaSubmit(e)}>
+                {quotaConflict && (
+                  <div className="ops-banner ops-banner--warning" role="alert">
+                    <div className="ops-banner-body">
+                      <span className="ops-banner-title">
+                        并发配额版本冲突（409 CONFLICT_CAS）
+                      </span>
+                      <span>
+                        并发配额已被其他会话更新（当前表单基线 v{quotaBaseVersion ?? '—'} 已过期；服务端最新为 v
+                        {overview.quota.version}）。请先重新加载最新配额后再编辑并保存。
+                      </span>
+                    </div>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      loading={quotaReloadInFlight || refreshing}
+                      disabled={quotaReloadInFlight || refreshing}
+                      onClick={() => void handleReloadLatestQuota()}
+                    >
+                      重新加载最新配额
+                    </Button>
+                  </div>
+                )}
+
+                <form className="ops-form-row" onSubmit={(e) => void handleUpdateQuota(e)}>
                   <label className="ops-field">
                     <span>maxAgents</span>
                     <input
                       type="number"
                       min={0}
                       value={maxAgentsInput}
+                      disabled={!isGuardActive || quotaConflict || busyAction}
                       onChange={(e) => {
                         setMaxAgentsInput(e.target.value);
                         setQuotaDirty(true);
@@ -1542,6 +1688,7 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
                       type="number"
                       min={0}
                       value={maxRequestsInput}
+                      disabled={!isGuardActive || quotaConflict || busyAction}
                       onChange={(e) => {
                         setMaxRequestsInput(e.target.value);
                         setQuotaDirty(true);
@@ -1554,6 +1701,7 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
                       type="number"
                       min={0}
                       value={maxQueuedInput}
+                      disabled={!isGuardActive || quotaConflict || busyAction}
                       onChange={(e) => {
                         setMaxQueuedInput(e.target.value);
                         setQuotaDirty(true);
@@ -1566,6 +1714,7 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
                       type="number"
                       min={0}
                       value={maxWaitMsInput}
+                      disabled={!isGuardActive || quotaConflict || busyAction}
                       onChange={(e) => {
                         setMaxWaitMsInput(e.target.value);
                         setQuotaDirty(true);
@@ -1576,9 +1725,9 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
                     type="submit"
                     variant="primary"
                     size="sm"
-                    disabled={busyAction || isGuardBlocked}
+                    disabled={isQuotaSaveDisabled}
                   >
-                    Update Quota (CAS v{overview.quota.version})
+                    Update Quota (CAS v{quotaBaseVersion ?? overview.quota.version})
                   </Button>
                 </form>
               </section>
@@ -1723,7 +1872,6 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
                           const opsDeliverables = opsDeliverablesByTask[task.taskId];
                           const hasLoadedDeliverable = opsDeliverables !== undefined;
                           const isLoadingDeliverable = loadingDeliverablesByTask[task.taskId] === true;
-                          const isGuardActive = !isGuardBlocked;
                           const hasVerifyingStep = task.steps.some((s) => s.status === 'VERIFYING');
                           const opsErrorMsg =
                             localOpsErrors[task.taskId] ?? taskErrorsByTask[task.taskId]?.message;
@@ -2459,7 +2607,7 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
                                   validNow = parsed.value;
                                 }
                                 void runOpsMutation(
-                                  async (reqToken) => {
+                                  async (reqToken, _signal, reqGen) => {
                                     const res = await scanProactiveUtcSlotApi(
                                       reqToken,
                                       m.head.missionId,
@@ -2467,7 +2615,9 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
                                         ...(validNow !== undefined ? { nowIso: validNow } : {}),
                                       },
                                     );
-                                    setLastScanResult(res);
+                                    if (getLiveSessionGen() === reqGen) {
+                                      setLastScanResult(res);
+                                    }
                                     return `UTC slot scanned: ${res.outcome}`;
                                   },
                                   fetchProactiveScoped,
@@ -2574,9 +2724,11 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
                                               );
                                               return `Occurrence ${occ.occurrenceKey} bound to task.`;
                                             },
-                                            async () => {
+                                            async (reqGen) => {
                                               await fetchProactiveScoped();
-                                              await refreshCore();
+                                              if (getLiveSessionGen() === reqGen) {
+                                                await refreshCore(reqGen);
+                                              }
                                             },
                                           );
                                         }}

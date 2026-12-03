@@ -33,6 +33,8 @@ export interface SelfRdTabProps {
   readonly telemetry: readonly CanaryTelemetryObservationDto[];
   readonly rollbackLogs: readonly RollbackExecutionLogDto[];
   readonly busyAction: boolean;
+  readonly guardBlocked?: boolean | undefined;
+  readonly guardUncertain?: boolean | undefined;
   readonly onValidationError: (message: string) => void;
   readonly onRunSelfDiagnosisScan: (input: {
     readonly lookbackHours?: number;
@@ -173,10 +175,15 @@ export function SelfRdTab(props: SelfRdTabProps) {
     telemetry,
     rollbackLogs,
     busyAction,
+    guardBlocked = false,
+    guardUncertain = false,
     onValidationError,
     onRunSelfDiagnosisScan,
     onExecuteManualRollback,
   } = props;
+
+  const ordinaryMutationDisabled = Boolean(busyAction) || Boolean(guardBlocked);
+  const emergencyRollbackDisabled = Boolean(busyAction) || Boolean(guardUncertain);
 
   // --- Section 1: Self-Diagnosis Scanner Controls ---
   const [lookbackHoursInput, setLookbackHoursInput] = useState<string>('24');
@@ -195,6 +202,9 @@ export function SelfRdTab(props: SelfRdTabProps) {
 
   const handleRunDiagnosis = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
+    if (ordinaryMutationDisabled) {
+      return;
+    }
 
     let lookbackHours: number | undefined;
     if (lookbackHoursInput.trim().length > 0) {
@@ -380,7 +390,7 @@ export function SelfRdTab(props: SelfRdTabProps) {
               placeholder="100000"
             />
           </label>
-          <button type="submit" className="btn btn-primary" disabled={busyAction}>
+          <button type="submit" className="btn btn-primary" disabled={ordinaryMutationDisabled}>
             Run Self-Diagnosis Scan
           </button>
         </form>
@@ -755,7 +765,7 @@ export function SelfRdTab(props: SelfRdTabProps) {
                             <button
                               type="button"
                               className="btn btn-sm btn-danger"
-                              disabled={busyAction}
+                              disabled={emergencyRollbackDisabled}
                               onClick={() => void handleManualRollbackClick(r.rolloutId)}
                             >
                               Manual Rollback

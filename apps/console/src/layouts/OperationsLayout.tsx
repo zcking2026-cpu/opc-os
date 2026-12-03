@@ -4,7 +4,6 @@ import {
   useContext,
   useEffect,
   useMemo,
-  useRef,
   useState,
   type FormEvent,
   type MouseEvent,
@@ -229,7 +228,8 @@ function formatKillSwitchError(err: unknown): { readonly title: string; readonly
 }
 
 export function OperationsLayout({ children, className }: OperationsLayoutProps) {
-  const { token, session, sessionGen, disconnect, handleUnauthorized } = useAuth();
+  const { token, session, sessionGen, disconnect, handleUnauthorized, getLiveSessionGen } =
+    useAuth();
   const { theme, toggleTheme } = useTheme();
   const {
     overview,
@@ -270,9 +270,6 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
     readonly title: string;
     readonly message: string;
   } | null>(null);
-
-  const sessionGenRef = useRef<number>(sessionGen);
-  sessionGenRef.current = sessionGen;
 
   // Reset modal state on session change / logout
   useEffect(() => {
@@ -324,9 +321,10 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
   );
 
   const handleGlobalRefresh = useCallback(() => {
-    void refreshCore();
+    const reqGen = getLiveSessionGen();
+    void refreshCore(reqGen);
     triggerOpsRefresh();
-  }, [refreshCore, triggerOpsRefresh]);
+  }, [getLiveSessionGen, refreshCore, triggerOpsRefresh]);
 
   const activeCategory: OpsCategory | null = route.space === 'ops' ? route.category : null;
   const guardPill = resolveGuardPill(guardState, guardStale);
@@ -401,36 +399,39 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
       return;
     }
 
-    const reqGen = sessionGenRef.current;
+    const reqGen = getLiveSessionGen();
 
     setGuardActionBusy(true);
     setGuardModalError(null);
 
     try {
       const res = await stopCompanyApi(token, trimmedReason);
-      if (sessionGenRef.current !== reqGen) {
+      if (getLiveSessionGen() !== reqGen) {
         return;
       }
       setControlModal(null);
       setGuardModalError(null);
       setGuardBannerNotice(null);
-      applyGuardUpdate({
-        stopped: res.stopped,
-        stopEpoch: res.stopEpoch,
-        recoveryEpoch: res.recoveryEpoch,
-      });
-      void refreshCore();
+      applyGuardUpdate(
+        {
+          stopped: res.stopped,
+          stopEpoch: res.stopEpoch,
+          recoveryEpoch: res.recoveryEpoch,
+        },
+        reqGen,
+      );
+      void refreshCore(reqGen);
       triggerOpsRefresh();
     } catch (err: unknown) {
-      if (sessionGenRef.current !== reqGen) {
+      if (getLiveSessionGen() !== reqGen) {
         return;
       }
       if (isUnauthorizedApiError(err)) {
-        handleUnauthorized();
+        handleUnauthorized(undefined, reqGen);
         return;
       }
       if (isConflictOrStoppedError(err)) {
-        markGuardStale();
+        markGuardStale(reqGen);
         setControlModal(null);
         setGuardModalError(null);
         const formatted = formatKillSwitchError(err);
@@ -443,7 +444,7 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
       }
       setGuardModalError(formatKillSwitchError(err));
     } finally {
-      if (sessionGenRef.current === reqGen) {
+      if (getLiveSessionGen() === reqGen) {
         setGuardActionBusy(false);
       }
     }
@@ -487,7 +488,7 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
       return;
     }
 
-    const reqGen = sessionGenRef.current;
+    const reqGen = getLiveSessionGen();
     const expectedStopEpoch = capturedRearmEpochs.stopEpoch;
     const expectedRecoveryEpoch = capturedRearmEpochs.recoveryEpoch;
     const trimmedInventory = rearmInventoryRef.trim();
@@ -500,28 +501,31 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
         expectedRecoveryEpoch,
         ...(trimmedInventory.length > 0 ? { reconciliationInventoryRef: trimmedInventory } : {}),
       });
-      if (sessionGenRef.current !== reqGen) {
+      if (getLiveSessionGen() !== reqGen) {
         return;
       }
       closeRearmModal();
       setGuardBannerNotice(null);
-      applyGuardUpdate({
-        stopped: res.stopped,
-        stopEpoch: res.stopEpoch,
-        recoveryEpoch: res.recoveryEpoch,
-      });
-      void refreshCore();
+      applyGuardUpdate(
+        {
+          stopped: res.stopped,
+          stopEpoch: res.stopEpoch,
+          recoveryEpoch: res.recoveryEpoch,
+        },
+        reqGen,
+      );
+      void refreshCore(reqGen);
       triggerOpsRefresh();
     } catch (err: unknown) {
-      if (sessionGenRef.current !== reqGen) {
+      if (getLiveSessionGen() !== reqGen) {
         return;
       }
       if (isUnauthorizedApiError(err)) {
-        handleUnauthorized();
+        handleUnauthorized(undefined, reqGen);
         return;
       }
       if (isConflictOrStoppedError(err)) {
-        markGuardStale();
+        markGuardStale(reqGen);
         closeRearmModal();
         const codeTag = err instanceof OpcApiError ? `${err.code} / HTTP ${err.status}` : '409';
         setGuardBannerNotice({
@@ -533,7 +537,7 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
       }
       setGuardModalError(formatKillSwitchError(err));
     } finally {
-      if (sessionGenRef.current === reqGen) {
+      if (getLiveSessionGen() === reqGen) {
         setGuardActionBusy(false);
       }
     }

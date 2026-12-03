@@ -48,6 +48,7 @@ import {
   getApprovalBusinessTitle,
 } from '../../design-system/status/approval-policy';
 import {
+  buildTaskFingerprint,
   classifyTaskBucket,
   formatRelativeTime,
   getTaskStatusDisplay,
@@ -217,14 +218,13 @@ function isStoppedOrConflictError(err: unknown): boolean {
 }
 
 export function HomePage() {
-  const { token, session, sessionGen, handleUnauthorized } = useAuth();
+  const { token, session, sessionGen, handleUnauthorized, getLiveSessionGen } = useAuth();
   const { defaultIntensity, setDefaultIntensity } = useWorkspacePrefs();
   const {
     overview,
     approvals,
     guardState,
     guardStale,
-    overviewRefreshSeq,
     refreshCore,
     markGuardStale,
     userDeliverablesByTask,
@@ -245,13 +245,22 @@ export function HomePage() {
   const [inboxThreadId, setInboxThreadId] = useState<string | null>(null);
   const [recentThreadId, setRecentThreadId] = useState<string | null>(null);
 
+  const isMountedRef = useRef<boolean>(true);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragCounterRef = useRef<number>(0);
   const uploadControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const manualHydrationAbortRef = useRef<AbortController | null>(null);
   const previewUrlsRef = useRef<Set<string>>(new Set());
-  const sessionGenRef = useRef<number>(sessionGen);
-  sessionGenRef.current = sessionGen;
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      manualHydrationAbortRef.current?.abort();
+      manualHydrationAbortRef.current = null;
+    };
+  }, []);
 
   // Sync default intensity from local preferences until the user explicitly overrides it here
   useEffect(() => {
@@ -262,6 +271,8 @@ export function HomePage() {
 
   // Cleanup all in-flight uploads and object URLs on unmount or sessionGen change
   useEffect(() => {
+    manualHydrationAbortRef.current?.abort();
+    manualHydrationAbortRef.current = null;
     setInboxThreadId(null);
     setRecentThreadId(null);
     setPendingUploads([]);
@@ -290,12 +301,12 @@ export function HomePage() {
       return;
     }
     const controller = new AbortController();
-    const reqGen = sessionGen;
+    const reqGen = getLiveSessionGen();
 
     void (async () => {
       try {
         const res = await listFounderThreadsApi(token, { limit: 10, signal: controller.signal });
-        if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
+        if (controller.signal.aborted || getLiveSessionGen() !== reqGen) {
           return;
         }
         setInboxThreadId(res.inboxThread.threadId);
@@ -313,11 +324,11 @@ export function HomePage() {
         }
         setRecentThreadId(latestId);
       } catch (err: unknown) {
-        if (controller.signal.aborted || isAbortError(err) || sessionGenRef.current !== reqGen) {
+        if (controller.signal.aborted || isAbortError(err) || getLiveSessionGen() !== reqGen) {
           return;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
         }
       }
     })();
@@ -325,7 +336,7 @@ export function HomePage() {
     return () => {
       controller.abort();
     };
-  }, [handleUnauthorized, session, sessionGen, token]);
+  }, [getLiveSessionGen, handleUnauthorized, session, sessionGen, token]);
 
   // Select prioritized tasks to hydrate for open clarifications & recent deliverables
   const hydrationCandidateIds = useMemo<readonly string[]>(() => {
@@ -348,36 +359,75 @@ export function HomePage() {
     return [...active.slice(0, 8), ...completed.slice(0, 6)].slice(0, MAX_HYDRATED_TASKS_ON_HOME);
   }, [overview]);
 
-  const hydrationCandidateKey = hydrationCandidateIds.join('|');
+  const hydrationCandidateIdsRef = useRef<readonly string[]>(hydrationCandidateIds);
+  hydrationCandidateIdsRef.current = hydrationCandidateIds;
+
+  const hydrationSignature = useMemo(() => {
+    if (overview === null || hydrationCandidateIds.length === 0) {
+      return '';
+    }
+    const taskMap = new Map(overview.tasks.map((task) => [task.taskId, task]));
+    return hydrationCandidateIds
+      .map((id) => `${id}:${buildTaskFingerprint(taskMap.get(id))}`)
+      .join('|');
+  }, [hydrationCandidateIds, overview]);
 
   useEffect(() => {
-    if (hydrationCandidateKey.length === 0) {
+    const ids = hydrationCandidateIdsRef.current;
+    if (hydrationSignature.length === 0 || ids.length === 0) {
       return;
     }
-    const ids = hydrationCandidateKey.split('|').filter((id) => id.length > 0);
-    if (ids.length === 0) {
-      return;
-    }
-    void hydrateUserDeliverables(ids);
-  }, [hydrationCandidateKey, overviewRefreshSeq, hydrateUserDeliverables]);
+    const controller = new AbortController();
+    void hydrateUserDeliverables(ids, { signal: controller.signal });
+    return () => {
+      controller.abort();
+    };
+  }, [hydrationSignature, hydrateUserDeliverables, sessionGen]);
 
-  const ensureInboxThreadId = useCallback(async (): Promise<string | null> => {
-    if (
-      token.length === 0 ||
-      session === null ||
-      !session.canUseFounderDesk ||
-      guardState !== 'active' ||
-      guardStale
-    ) {
-      return null;
-    }
-    if (inboxThreadId !== null) {
-      return inboxThreadId;
-    }
-    const thread = await createOrOpenFounderThreadApi(token, { kind: 'inbox' });
-    setInboxThreadId(thread.threadId);
-    return thread.threadId;
-  }, [guardStale, guardState, inboxThreadId, session, token]);
+  const handleRetryWorkspace = useCallback((): void => {
+    const reqGen = getLiveSessionGen();
+    manualHydrationAbortRef.current?.abort();
+    const controller = new AbortController();
+    manualHydrationAbortRef.current = controller;
+    void refreshCore(reqGen).then(() => {
+      if (
+        !isMountedRef.current ||
+        controller.signal.aborted ||
+        getLiveSessionGen() !== reqGen
+      ) {
+        return;
+      }
+      const ids = hydrationCandidateIdsRef.current;
+      if (ids.length > 0) {
+        void hydrateUserDeliverables(ids, { force: true, signal: controller.signal });
+      }
+    });
+  }, [getLiveSessionGen, hydrateUserDeliverables, refreshCore]);
+
+  const ensureInboxThreadId = useCallback(
+    async (expectedSessionGen: number, signal?: AbortSignal): Promise<string | null> => {
+      if (
+        token.length === 0 ||
+        session === null ||
+        !session.canUseFounderDesk ||
+        guardState !== 'active' ||
+        guardStale ||
+        getLiveSessionGen() !== expectedSessionGen
+      ) {
+        return null;
+      }
+      if (inboxThreadId !== null) {
+        return inboxThreadId;
+      }
+      const thread = await createOrOpenFounderThreadApi(token, { kind: 'inbox' }, signal);
+      if (signal?.aborted || getLiveSessionGen() !== expectedSessionGen) {
+        return null;
+      }
+      setInboxThreadId(thread.threadId);
+      return thread.threadId;
+    },
+    [getLiveSessionGen, guardStale, guardState, inboxThreadId, session, token],
+  );
 
   const startSingleFileUpload = useCallback(
     async (localId: string, file: File): Promise<void> => {
@@ -390,19 +440,19 @@ export function HomePage() {
       ) {
         return;
       }
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       const controller = new AbortController();
       uploadControllersRef.current.set(localId, controller);
 
       try {
-        const targetThreadId = await ensureInboxThreadId();
-        if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
+        const targetThreadId = await ensureInboxThreadId(reqGen, controller.signal);
+        if (controller.signal.aborted || getLiveSessionGen() !== reqGen) {
           return;
         }
         const uploaded = await uploadFounderAttachmentApi(token, file, {
           ...(targetThreadId !== null ? { threadId: targetThreadId } : {}),
           onProgress: (pct) => {
-            if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
+            if (controller.signal.aborted || getLiveSessionGen() !== reqGen) {
               return;
             }
             setPendingUploads((prev) =>
@@ -412,7 +462,7 @@ export function HomePage() {
           signal: controller.signal,
         });
 
-        if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
+        if (controller.signal.aborted || getLiveSessionGen() !== reqGen) {
           return;
         }
         setPendingUploads((prev) =>
@@ -429,15 +479,15 @@ export function HomePage() {
           ),
         );
       } catch (err: unknown) {
-        if (controller.signal.aborted || isAbortError(err) || sessionGenRef.current !== reqGen) {
+        if (controller.signal.aborted || isAbortError(err) || getLiveSessionGen() !== reqGen) {
           return;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return;
         }
         if (isStoppedOrConflictError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
         }
         const message = formatUserFacingError(err);
         setPendingUploads((prev) =>
@@ -453,7 +503,16 @@ export function HomePage() {
         }
       }
     },
-    [ensureInboxThreadId, guardStale, guardState, handleUnauthorized, markGuardStale, session, token],
+    [
+      ensureInboxThreadId,
+      getLiveSessionGen,
+      guardStale,
+      guardState,
+      handleUnauthorized,
+      markGuardStale,
+      session,
+      token,
+    ],
   );
 
   const enqueueFiles = useCallback(
@@ -620,7 +679,7 @@ export function HomePage() {
     ) {
       return;
     }
-    const reqGen = sessionGenRef.current;
+    const reqGen = getLiveSessionGen();
     setSubmitting(true);
     setComposerError(null);
     try {
@@ -632,17 +691,17 @@ export function HomePage() {
       let targetThreadId = inboxThreadId;
       if (targetThreadId === null) {
         try {
-          targetThreadId = await ensureInboxThreadId();
+          targetThreadId = await ensureInboxThreadId(reqGen);
         } catch (err: unknown) {
-          if (sessionGenRef.current !== reqGen) {
+          if (getLiveSessionGen() !== reqGen) {
             return;
           }
           if (isUnauthorizedApiError(err)) {
-            handleUnauthorized();
+            handleUnauthorized(undefined, reqGen);
             return;
           }
           if (isStoppedOrConflictError(err)) {
-            markGuardStale();
+            markGuardStale(reqGen);
             setComposerError(formatUserFacingError(err));
             return;
           }
@@ -651,7 +710,7 @@ export function HomePage() {
         }
       }
 
-      if (sessionGenRef.current !== reqGen) {
+      if (!isMountedRef.current || getLiveSessionGen() !== reqGen) {
         return;
       }
 
@@ -686,13 +745,14 @@ export function HomePage() {
         draftGoal: trimmedGoal,
       });
     } finally {
-      if (sessionGenRef.current === reqGen) {
+      if (getLiveSessionGen() === reqGen) {
         setSubmitting(false);
       }
     }
   }, [
     canSubmitComposer,
     ensureInboxThreadId,
+    getLiveSessionGen,
     goalText,
     guardStale,
     guardState,
@@ -1056,7 +1116,7 @@ export function HomePage() {
             <button
               type="button"
               className="home-upload-chip-btn"
-              onClick={() => void refreshCore()}
+              onClick={handleRetryWorkspace}
             >
               立即重试
             </button>

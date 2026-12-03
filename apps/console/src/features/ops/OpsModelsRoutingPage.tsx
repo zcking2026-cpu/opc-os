@@ -129,7 +129,7 @@ function mapStrategyStatusTone(status: CognitiveStrategyStatusDto): SemanticTone
 }
 
 export function OpsModelsRoutingPage() {
-  const { token, authStatus, sessionGen, handleUnauthorized } = useAuth();
+  const { token, authStatus, sessionGen, handleUnauthorized, getLiveSessionGen } = useAuth();
   const { guardState, guardStale, markGuardStale } = useWorkspaceData();
   const { route, navigate } = useRouter();
   const { opsRefreshSeq } = useOpsRefresh();
@@ -158,19 +158,14 @@ export function OpsModelsRoutingPage() {
   const [actionError, setActionError] = useState<InlineErrorNotice | null>(null);
   const [busyPolicyId, setBusyPolicyId] = useState<string | null>(null);
 
-  const sessionGenRef = useRef<number>(sessionGen);
-  sessionGenRef.current = sessionGen;
   const tokenRef = useRef<string>(token);
   tokenRef.current = token;
 
   const loadSeqRef = useRef<number>(0);
   const loadAbortRef = useRef<AbortController | null>(null);
 
-  const mutationsBlocked =
-    guardState === 'loading' ||
-    guardState === 'error' ||
-    guardState === 'stopped' ||
-    guardStale;
+  const isGuardActive = guardState === 'active' && !guardStale;
+  const mutationsBlocked = !isGuardActive;
 
   useEffect(() => {
     loadAbortRef.current?.abort();
@@ -191,7 +186,7 @@ export function OpsModelsRoutingPage() {
 
   const loadCategoryData = useCallback(async (): Promise<void> => {
     const reqToken = tokenRef.current;
-    const reqGen = sessionGenRef.current;
+    const reqGen = getLiveSessionGen();
     if (authStatus !== 'authenticated' || reqToken.length === 0) {
       setLoading(false);
       return;
@@ -216,7 +211,7 @@ export function OpsModelsRoutingPage() {
 
       if (
         controller.signal.aborted ||
-        sessionGenRef.current !== reqGen ||
+        getLiveSessionGen() !== reqGen ||
         loadSeqRef.current !== reqSeq
       ) {
         return;
@@ -225,7 +220,7 @@ export function OpsModelsRoutingPage() {
       const settledAll = [catalogRes, policiesRes, snapshotsRes, strategiesRes, speculativeRes];
       for (const item of settledAll) {
         if (item.status === 'rejected' && isUnauthorizedApiError(item.reason)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return;
         }
       }
@@ -283,11 +278,11 @@ export function OpsModelsRoutingPage() {
       if (loadAbortRef.current === controller) {
         loadAbortRef.current = null;
       }
-      if (sessionGenRef.current === reqGen && loadSeqRef.current === reqSeq) {
+      if (getLiveSessionGen() === reqGen && loadSeqRef.current === reqSeq) {
         setLoading(false);
       }
     }
-  }, [authStatus, handleUnauthorized]);
+  }, [authStatus, getLiveSessionGen, handleUnauthorized]);
 
   useEffect(() => {
     void loadCategoryData();
@@ -322,7 +317,7 @@ export function OpsModelsRoutingPage() {
         return;
       }
       const reqToken = tokenRef.current;
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       if (reqToken.length === 0) {
         return;
       }
@@ -336,30 +331,38 @@ export function OpsModelsRoutingPage() {
           operation,
           reason: trimmedReason,
         });
-        if (sessionGenRef.current !== reqGen) {
+        if (getLiveSessionGen() !== reqGen) {
           return;
         }
         await loadCategoryData();
       } catch (err: unknown) {
-        if (sessionGenRef.current !== reqGen || isAbortException(err)) {
+        if (getLiveSessionGen() !== reqGen || isAbortException(err)) {
           return;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return;
         }
         if (isConflictOrStoppedError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
           void loadCategoryData();
         }
         setActionError(formatApiErrorNotice(`Weight Policy (${operation})`, err));
       } finally {
-        if (sessionGenRef.current === reqGen) {
+        if (getLiveSessionGen() === reqGen) {
           setBusyPolicyId(null);
         }
       }
     },
-    [guardState, handleUnauthorized, loadCategoryData, markGuardStale, mutationsBlocked, policyReason],
+    [
+      getLiveSessionGen,
+      guardState,
+      handleUnauthorized,
+      loadCategoryData,
+      markGuardStale,
+      mutationsBlocked,
+      policyReason,
+    ],
   );
 
   const modelColumns = useMemo<readonly DataTableColumn<ConfiguredModelCatalogItemDto>[]>(

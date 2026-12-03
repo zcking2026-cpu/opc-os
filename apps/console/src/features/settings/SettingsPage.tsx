@@ -117,7 +117,8 @@ const THEME_OPTIONS: readonly { readonly value: ThemeMode; readonly label: strin
 ];
 
 export function SettingsPage() {
-  const { token, session, sessionGen, disconnect, handleUnauthorized } = useAuth();
+  const { token, session, sessionGen, disconnect, handleUnauthorized, getLiveSessionGen } =
+    useAuth();
   const { theme, setTheme } = useTheme();
   const { defaultLanding, defaultIntensity, setDefaultLanding, setDefaultIntensity } =
     useWorkspacePrefs();
@@ -135,8 +136,13 @@ export function SettingsPage() {
 
   const isGuardActive = guardState === 'active' && !guardStale;
 
-  const sessionGenRef = useRef<number>(sessionGen);
-  sessionGenRef.current = sessionGen;
+  const isMountedRef = useRef<boolean>(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   // ── Section 2: Attention / Notification Silence Preferences ──
   const [attentionInbox, setAttentionInbox] = useState<AttentionInboxDto | null>(null);
@@ -166,7 +172,7 @@ export function SettingsPage() {
       }
       const controller = new AbortController();
       attentionAbortRef.current = controller;
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
 
       setAttentionLoading(true);
       setAttentionLoadError(null);
@@ -174,7 +180,7 @@ export function SettingsPage() {
 
       try {
         const inbox = await fetchAttentionInbox(token, false, controller.signal);
-        if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
+        if (controller.signal.aborted || getLiveSessionGen() !== reqGen || !isMountedRef.current) {
           return;
         }
         setAttentionInbox(inbox);
@@ -189,11 +195,14 @@ export function SettingsPage() {
           setAttentionSaveError(null);
         }
       } catch (err: unknown) {
-        if (controller.signal.aborted || isAbortError(err) || sessionGenRef.current !== reqGen) {
+        if (controller.signal.aborted || isAbortError(err) || getLiveSessionGen() !== reqGen) {
           return;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
+          return;
+        }
+        if (!isMountedRef.current) {
           return;
         }
         if (isForbiddenError(err)) {
@@ -206,7 +215,7 @@ export function SettingsPage() {
         }
         setAttentionLoadError(formatUserFacingError(err));
       } finally {
-        if (sessionGenRef.current === reqGen) {
+        if (isMountedRef.current && getLiveSessionGen() === reqGen) {
           setAttentionLoading(false);
         }
         if (attentionAbortRef.current === controller) {
@@ -214,7 +223,7 @@ export function SettingsPage() {
         }
       }
     },
-    [handleUnauthorized, session, token],
+    [getLiveSessionGen, handleUnauthorized, session, token],
   );
 
   useEffect(() => {
@@ -264,7 +273,7 @@ export function SettingsPage() {
       return;
     }
 
-    const reqGen = sessionGenRef.current;
+    const reqGen = getLiveSessionGen();
     setAttentionSaving(true);
     try {
       await updateAttentionSilencePolicyApi(token, {
@@ -274,18 +283,40 @@ export function SettingsPage() {
           ? { expectedVersion: attentionInbox.preference.version }
           : {}),
       });
-      if (sessionGenRef.current !== reqGen) {
+      if (getLiveSessionGen() !== reqGen || !isMountedRef.current) {
         return;
       }
       setAttentionDirty(false);
       setAttentionSuccess('通知与静默偏好已保存并生效。');
       await loadAttentionPreferences(true);
     } catch (err: unknown) {
-      if (sessionGenRef.current !== reqGen) {
+      if (getLiveSessionGen() !== reqGen) {
         return;
       }
       if (isUnauthorizedApiError(err)) {
-        handleUnauthorized();
+        handleUnauthorized(undefined, reqGen);
+        return;
+      }
+      if (isCompanyStoppedError(err)) {
+        markGuardStale(reqGen);
+        if (isMountedRef.current) {
+          setAttentionSaveError(
+            '工作空间已处于紧急暂停状态，通知偏好修改被拒绝，正在同步最新状态。',
+          );
+        }
+        return;
+      }
+      if (isConflictError(err)) {
+        markGuardStale(reqGen);
+        if (isMountedRef.current) {
+          setAttentionConflict(true);
+          setAttentionSaveError(
+            '通知偏好已被其他会话更新（版本冲突 409），请重新加载最新配置后再保存。',
+          );
+        }
+        return;
+      }
+      if (!isMountedRef.current) {
         return;
       }
       if (isForbiddenError(err)) {
@@ -294,24 +325,9 @@ export function SettingsPage() {
         );
         return;
       }
-      if (isCompanyStoppedError(err)) {
-        markGuardStale();
-        setAttentionSaveError(
-          '工作空间已处于紧急暂停状态，通知偏好修改被拒绝，正在同步最新状态。',
-        );
-        return;
-      }
-      if (isConflictError(err)) {
-        markGuardStale();
-        setAttentionConflict(true);
-        setAttentionSaveError(
-          '通知偏好已被其他会话更新（版本冲突 409），请重新加载最新配置后再保存。',
-        );
-        return;
-      }
       setAttentionSaveError(formatUserFacingError(err));
     } finally {
-      if (sessionGenRef.current === reqGen) {
+      if (isMountedRef.current && getLiveSessionGen() === reqGen) {
         setAttentionSaving(false);
       }
     }
@@ -368,18 +384,18 @@ export function SettingsPage() {
   }, [overview, quotaDirty]);
 
   const handleRefreshQuota = useCallback(async (): Promise<void> => {
-    const reqGen = sessionGenRef.current;
+    const reqGen = getLiveSessionGen();
     quotaRefreshStartSeqRef.current = overviewRefreshSeq;
     setQuotaRefreshInFlight(true);
     setQuotaRefreshRequested(true);
     try {
-      await refreshCore();
+      await refreshCore(reqGen);
     } finally {
-      if (sessionGenRef.current === reqGen) {
+      if (isMountedRef.current && getLiveSessionGen() === reqGen) {
         setQuotaRefreshInFlight(false);
       }
     }
-  }, [overviewRefreshSeq, refreshCore]);
+  }, [getLiveSessionGen, overviewRefreshSeq, refreshCore]);
 
   useEffect(() => {
     if (!quotaRefreshRequested || quotaRefreshInFlight || refreshing) {
@@ -466,7 +482,7 @@ export function SettingsPage() {
       return;
     }
 
-    const reqGen = sessionGenRef.current;
+    const reqGen = getLiveSessionGen();
     const expectedVersion = quotaBaseVersion;
     setQuotaSaving(true);
 
@@ -478,18 +494,42 @@ export function SettingsPage() {
         maxQueued,
         maxWaitMs,
       });
-      if (sessionGenRef.current !== reqGen) {
+      if (getLiveSessionGen() !== reqGen) {
         return;
       }
-      setQuotaDirty(false);
-      setQuotaSuccess('并发配额策略已更新。');
-      await refreshCore();
+      if (isMountedRef.current) {
+        setQuotaDirty(false);
+        setQuotaSuccess('并发配额策略已更新。');
+      }
+      await refreshCore(reqGen);
     } catch (err: unknown) {
-      if (sessionGenRef.current !== reqGen) {
+      if (getLiveSessionGen() !== reqGen) {
         return;
       }
       if (isUnauthorizedApiError(err)) {
-        handleUnauthorized();
+        handleUnauthorized(undefined, reqGen);
+        return;
+      }
+      if (isCompanyStoppedError(err)) {
+        markGuardStale(reqGen);
+        if (isMountedRef.current) {
+          setQuotaError(
+            '工作空间已处于紧急暂停状态，并发配额修改被拒绝，正在同步最新状态。',
+          );
+        }
+        return;
+      }
+      if (isConflictError(err)) {
+        markGuardStale(reqGen);
+        if (isMountedRef.current) {
+          setQuotaConflict(true);
+          setQuotaError(
+            '并发配额已被其他会话修改（版本冲突 409），请刷新同步最新配额版本后再提交。',
+          );
+        }
+        return;
+      }
+      if (!isMountedRef.current) {
         return;
       }
       if (isForbiddenError(err)) {
@@ -498,24 +538,9 @@ export function SettingsPage() {
         );
         return;
       }
-      if (isCompanyStoppedError(err)) {
-        markGuardStale();
-        setQuotaError(
-          '工作空间已处于紧急暂停状态，并发配额修改被拒绝，正在同步最新状态。',
-        );
-        return;
-      }
-      if (isConflictError(err)) {
-        markGuardStale();
-        setQuotaConflict(true);
-        setQuotaError(
-          '并发配额已被其他会话修改（版本冲突 409），请刷新同步最新配额版本后再提交。',
-        );
-        return;
-      }
       setQuotaError(formatUserFacingError(err));
     } finally {
-      if (sessionGenRef.current === reqGen) {
+      if (isMountedRef.current && getLiveSessionGen() === reqGen) {
         setQuotaSaving(false);
       }
     }

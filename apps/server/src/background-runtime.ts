@@ -2419,7 +2419,6 @@ export class OpcServerBackgroundRuntime {
             this.#preflightDeferredUntilMs.delete(deferredStepId);
           }
         }
-        const deferredStepIds = Array.from(this.#preflightDeferredUntilMs.keys());
         const handledStepIds = new Set<string>();
         let cursor: {
           readonly priority: number;
@@ -2436,6 +2435,7 @@ export class OpcServerBackgroundRuntime {
           page < MAX_CANDIDATE_SCAN_PAGES
         ) {
           page += 1;
+          const deferredStepIds = Array.from(this.#preflightDeferredUntilMs.keys());
           const currentCursor: {
             readonly priority: number;
             readonly createdAtRaw: string;
@@ -2643,6 +2643,9 @@ export class OpcServerBackgroundRuntime {
           for (const candidate of stepsRes.rows) {
             if (this.#stopped || executedSteps >= this.#maxStepsPerTick) {
               break;
+            }
+            if (handledStepIds.has(candidate.step_id)) {
+              continue;
             }
             if (candidate.execution_tier !== 'T0' && this.#modelGateway === undefined) {
               continue;
@@ -3306,14 +3309,30 @@ export class OpcServerBackgroundRuntime {
           ? ['json_mode', 'tool_calls']
           : ['json_mode'];
 
-    const stepMinBudgetMicroUsd =
-      candidate.execution_tier === 'T0'
-        ? 0n
-        : (this.#minBudgetForTier(
-            candidate.execution_tier,
-            requiredProfileCapabilities,
-            rawModelDelegate,
-          ) ?? tierMinBudgetMicroUsd);
+    let stepMinBudgetMicroUsd = 0n;
+    if (candidate.execution_tier !== 'T0') {
+      const capabilityMinBudgetMicroUsd = this.#minBudgetForTier(
+        candidate.execution_tier,
+        requiredProfileCapabilities,
+        rawModelDelegate,
+      );
+      if (capabilityMinBudgetMicroUsd === null) {
+        await this.#recordBlockedDiagnostic(hasDiagnosticTable, hasOrchColumns, {
+          companyId: cid,
+          taskId: candidate.task_id,
+          stepId: candidate.step_id,
+          planVersion: candidate.step_plan_version,
+          executorPrincipalId: selectedWorker.principal_id,
+          executorRoleRef: selectedWorker.role_ref,
+          executorManifestVersionId: selectedWorker.manifest_version_id,
+          selectionReason: executorSelection.selectionReason,
+          blockedCode: 'NO_FEASIBLE_PROFILE',
+          blockedNextAction: `当前模型目录中没有满足执行层级 ${candidate.execution_tier} 及所需能力（${requiredProfileCapabilities.join(', ')}）的可用模型配置，请配置具备相应能力的模型或调整步骤配置。`,
+        });
+        return 'preflight_rejected';
+      }
+      stepMinBudgetMicroUsd = capabilityMinBudgetMicroUsd;
+    }
 
     // Reserve exact execution allowance BEFORE running AgentHarness so normal usage never exceeds held funds or freezes the envelope
     let activeReservationId: string | null = null;
@@ -3325,8 +3344,7 @@ export class OpcServerBackgroundRuntime {
       if (
         candidate.execution_tier !== 'T0' &&
         targetEnvelopeId !== null &&
-        settlerPrincipalId !== undefined &&
-        stepMinBudgetMicroUsd !== null
+        settlerPrincipalId !== undefined
       ) {
         if (stepMinBudgetMicroUsd > STEP_RESERVE_CAP_MICRO_USD) {
           await this.#recordBlockedDiagnostic(hasDiagnosticTable, hasOrchColumns, {
@@ -3426,7 +3444,9 @@ export class OpcServerBackgroundRuntime {
         await this.#clearStepBlockedReason(cid, candidate.task_id, candidate.step_id);
       }
 
-      // Cap AgentHarness remaining budget strictly at (reserved allowance + alreadySettled) so execution never exceeds held capacity
+      // Cap AgentHarness remaining budget strictly at (reserved allowance + alreadySettled) so execution never exceeds held capacity,
+      // while keeping profile selection affordability bounded strictly by freshReservationMicroUsd.
+      const freshReservationMicroUsd: MicroUsd = nonNegativeMicroUsd(remainingHeldOnReservation);
       const remainingBudgetMicroUsd: MicroUsd = nonNegativeMicroUsd(
         remainingHeldOnReservation + alreadySettledMicroUsd,
       );
@@ -3461,7 +3481,7 @@ export class OpcServerBackgroundRuntime {
           candidate,
           selectedWorker,
           availableTools,
-          remainingBudgetMicroUsd,
+          remainingBudgetMicroUsd: freshReservationMicroUsd,
           profiles: validatedProfiles,
           requiredStepTier,
           requiredProfileCapabilities,
@@ -3476,6 +3496,37 @@ export class OpcServerBackgroundRuntime {
         stepSources.push(...intel.memorySources);
         Object.assign(strategyMeta, intel.strategyMeta);
         effectiveProfiles = intel.effectiveProfiles;
+
+        try {
+          selectStaticExecutionProfile({
+            requiredTier: requiredStepTier,
+            candidates: effectiveProfiles,
+            allowedDataRegions: this.#allowedDataRegions,
+            ...(requiredProfileCapabilities.length > 0
+              ? { requiredCapabilities: requiredProfileCapabilities }
+              : {}),
+            dataSensitivity: 'internal',
+            minQualityScore: 70,
+            remainingBudgetMicroUsd: freshReservationMicroUsd,
+          });
+        } catch {
+          await this.#recordBlockedDiagnostic(hasDiagnosticTable, hasOrchColumns, {
+            companyId: cid,
+            taskId: candidate.task_id,
+            stepId: candidate.step_id,
+            planVersion: candidate.step_plan_version,
+            executorPrincipalId: selectedWorker.principal_id,
+            executorRoleRef: selectedWorker.role_ref,
+            executorManifestVersionId: selectedWorker.manifest_version_id,
+            selectionReason: executorSelection.selectionReason,
+            blockedCode: 'NO_FEASIBLE_PROFILE',
+            blockedNextAction:
+              '当前预算预留额度或模型能力/区域/质量策略下没有可用的执行模型配置，请检查模型目录、预算余额或策略配置。',
+            strategy: strategyMeta,
+            sources: this.#dedupeStepSources([...stepSources, ...recordedMaterialSources]),
+          });
+          return 'preflight_rejected';
+        }
       } else {
         strategyMeta['enterpriseMemory'] = { status: 'NOT_APPLICABLE_T0' };
         strategyMeta['executionRag'] = { status: 'NOT_APPLICABLE_T0' };
@@ -3750,6 +3801,9 @@ export class OpcServerBackgroundRuntime {
           dataSensitivity: 'internal',
           minQualityScore: 70,
           remainingBudgetMicroUsd,
+          ...(candidate.execution_tier !== 'T0'
+            ? { profileSelectionBudgetMicroUsd: freshReservationMicroUsd }
+            : {}),
         });
       } catch (execErr: unknown) {
         if (execErr instanceof OpcError && execErr.code === 'CONFLICT_CAS') {
@@ -5310,6 +5364,16 @@ export class OpcServerBackgroundRuntime {
               throw err;
             });
 
+          throwIfInterrupted();
+
+          hbState.stopped = true;
+          if (hbState.timer !== null) {
+            clearTimeout(hbState.timer);
+            hbState.timer = null;
+          }
+          if (hbState.inFlight !== null) {
+            await hbState.inFlight.catch(() => undefined);
+          }
           throwIfInterrupted();
 
           return {

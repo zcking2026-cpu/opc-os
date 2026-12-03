@@ -27,13 +27,14 @@ export interface AuthContextValue {
   readonly authStatus: AuthStatus;
   readonly authError: string | null;
   readonly sessionGen: number;
+  readonly getLiveSessionGen: () => number;
   readonly connect: (token: string) => Promise<boolean>;
   readonly disconnect: () => void;
   /**
    * ONLY call on HTTP 401 / UNAUTHORIZED returned by authenticated Bearer API calls.
    * NEVER invoke for isolated media-ticket content 401 errors (INV-7).
    */
-  readonly handleUnauthorized: (message?: string) => void;
+  readonly handleUnauthorized: (message?: string, expectedSessionGen?: number) => void;
   readonly retryConnect: () => Promise<boolean>;
 }
 
@@ -259,8 +260,14 @@ export function AuthProvider({ children }: AuthProviderProps) {
     setAuthError(null);
   }, [abortPendingAuth]);
 
+  const getLiveSessionGen = useCallback((): number => sessionGenRef.current, []);
+
   const handleUnauthorized = useCallback(
-    (message?: string) => {
+    (message?: string, expectedSessionGen?: number) => {
+      if (expectedSessionGen !== undefined && expectedSessionGen !== sessionGenRef.current) {
+        return;
+      }
+
       manualActionRef.current = true;
       abortPendingAuth();
       clearSessionSecrets();
@@ -297,6 +304,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
       authStatus,
       authError,
       sessionGen,
+      getLiveSessionGen,
       connect,
       disconnect,
       handleUnauthorized,
@@ -308,6 +316,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
       authStatus,
       authError,
       sessionGen,
+      getLiveSessionGen,
       connect,
       disconnect,
       handleUnauthorized,

@@ -140,7 +140,7 @@ function mapAcceptanceCheckBadge(
 }
 
 export function DeliverablesPage(): React.JSX.Element {
-  const { token, sessionGen, handleUnauthorized } = useAuth();
+  const { token, sessionGen, handleUnauthorized, getLiveSessionGen } = useAuth();
   const {
     overview,
     coreError,
@@ -168,15 +168,17 @@ export function DeliverablesPage(): React.JSX.Element {
     readonly text: string;
   } | null>(null);
 
-  const sessionGenRef = useRef<number>(sessionGen);
-  sessionGenRef.current = sessionGen;
+  const isMountedRef = useRef<boolean>(true);
   const downloadAbortRef = useRef<AbortController | null>(null);
+  const manualHydrationAbortRef = useRef<AbortController | null>(null);
   const lastForcedScopeRef = useRef<string | null>(null);
 
   // Reset transient page state on session switch
   useEffect(() => {
     downloadAbortRef.current?.abort();
     downloadAbortRef.current = null;
+    manualHydrationAbortRef.current?.abort();
+    manualHydrationAbortRef.current = null;
     lastForcedScopeRef.current = null;
     setPreviewEntryId(null);
     setDownloadingId(null);
@@ -184,9 +186,13 @@ export function DeliverablesPage(): React.JSX.Element {
   }, [sessionGen]);
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       downloadAbortRef.current?.abort();
       downloadAbortRef.current = null;
+      manualHydrationAbortRef.current?.abort();
+      manualHydrationAbortRef.current = null;
     };
   }, []);
 
@@ -229,6 +235,10 @@ export function DeliverablesPage(): React.JSX.Element {
     return ids;
   }, [prioritizedCandidateTasks, routeTaskId]);
 
+  const hydrationTargetIdsRef = useRef<readonly string[]>(hydrationTargetIds);
+  hydrationTargetIdsRef.current = hydrationTargetIds;
+  const hasOverview = overview !== null;
+
   const hydrationSignature = useMemo(() => {
     if (selectedTaskFilter !== 'all') {
       const fp = buildTaskFingerprint(taskById.get(selectedTaskFilter));
@@ -243,38 +253,54 @@ export function DeliverablesPage(): React.JSX.Element {
   // Force-revalidate on EVERY scope transition (`${sessionGen}::${selectedTaskFilter}`),
   // while subsequent routine overview polls in the same scope run non-forced.
   useEffect(() => {
-    if (overview === null && routeTaskId === undefined) {
+    if (!hasOverview && routeTaskId === undefined) {
       return;
     }
+    const controller = new AbortController();
     const candidateTaskIds =
-      selectedTaskFilter !== 'all' ? [selectedTaskFilter] : hydrationTargetIds;
+      selectedTaskFilter !== 'all' ? [selectedTaskFilter] : hydrationTargetIdsRef.current;
     const scopeKey = `${sessionGen}::${selectedTaskFilter}`;
     const isScopeTransition = lastForcedScopeRef.current !== scopeKey;
 
     if (candidateTaskIds.length === 0) {
       if (isScopeTransition && selectedTaskFilter !== 'all') {
         lastForcedScopeRef.current = scopeKey;
-        void loadUserDeliverables(selectedTaskFilter, { force: true }).catch(() => undefined);
+        void loadUserDeliverables(selectedTaskFilter, {
+          force: true,
+          signal: controller.signal,
+        }).catch(() => undefined);
       }
-      return;
+      return () => {
+        controller.abort();
+      };
     }
 
     if (isScopeTransition) {
       lastForcedScopeRef.current = scopeKey;
-      void hydrateUserDeliverables(candidateTaskIds, { force: true }).catch(() => undefined);
+      void hydrateUserDeliverables(candidateTaskIds, {
+        force: true,
+        signal: controller.signal,
+      });
       if (selectedTaskFilter !== 'all' && !candidateTaskIds.includes(selectedTaskFilter)) {
-        void loadUserDeliverables(selectedTaskFilter, { force: true }).catch(() => undefined);
+        void loadUserDeliverables(selectedTaskFilter, {
+          force: true,
+          signal: controller.signal,
+        }).catch(() => undefined);
       }
-      return;
+      return () => {
+        controller.abort();
+      };
     }
 
-    void hydrateUserDeliverables(candidateTaskIds).catch(() => undefined);
+    void hydrateUserDeliverables(candidateTaskIds, { signal: controller.signal });
+    return () => {
+      controller.abort();
+    };
   }, [
+    hasOverview,
     hydrateUserDeliverables,
     hydrationSignature,
-    hydrationTargetIds,
     loadUserDeliverables,
-    overview,
     routeTaskId,
     selectedTaskFilter,
     sessionGen,
@@ -481,17 +507,34 @@ export function DeliverablesPage(): React.JSX.Element {
   );
 
   const handleRefreshAll = useCallback((): void => {
+    const reqGen = getLiveSessionGen();
+    manualHydrationAbortRef.current?.abort();
+    const controller = new AbortController();
+    manualHydrationAbortRef.current = controller;
     setActionNotice(null);
-    void refreshCore().then(() => {
+    void refreshCore(reqGen).then(() => {
+      if (
+        !isMountedRef.current ||
+        controller.signal.aborted ||
+        getLiveSessionGen() !== reqGen
+      ) {
+        return;
+      }
       if (selectedTaskFilter !== 'all') {
-        void loadUserDeliverables(selectedTaskFilter, { force: true }).catch(() => undefined);
-      } else if (hydrationTargetIds.length > 0) {
-        void hydrateUserDeliverables(hydrationTargetIds, { force: true }).catch(() => undefined);
+        void loadUserDeliverables(selectedTaskFilter, {
+          force: true,
+          signal: controller.signal,
+        }).catch(() => undefined);
+      } else {
+        const ids = hydrationTargetIdsRef.current;
+        if (ids.length > 0) {
+          void hydrateUserDeliverables(ids, { force: true, signal: controller.signal });
+        }
       }
     });
   }, [
+    getLiveSessionGen,
     hydrateUserDeliverables,
-    hydrationTargetIds,
     loadUserDeliverables,
     refreshCore,
     selectedTaskFilter,
@@ -520,7 +563,7 @@ export function DeliverablesPage(): React.JSX.Element {
         return;
       }
 
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       downloadAbortRef.current?.abort();
       const controller = new AbortController();
       downloadAbortRef.current = controller;
@@ -532,7 +575,7 @@ export function DeliverablesPage(): React.JSX.Element {
           attachment.attachmentId,
           controller.signal,
         );
-        if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
+        if (controller.signal.aborted || getLiveSessionGen() !== reqGen) {
           return;
         }
         if (!isSafeSameOriginMediaUrl(ticket.downloadUrl)) {
@@ -544,11 +587,11 @@ export function DeliverablesPage(): React.JSX.Element {
         }
         triggerAuthenticatedMediaDownload(ticket.downloadUrl, attachment.filename);
       } catch (err: unknown) {
-        if (controller.signal.aborted || sessionGenRef.current !== reqGen || isAbortError(err)) {
+        if (controller.signal.aborted || getLiveSessionGen() !== reqGen || isAbortError(err)) {
           return;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return;
         }
         setActionNotice({
@@ -559,12 +602,12 @@ export function DeliverablesPage(): React.JSX.Element {
         if (downloadAbortRef.current === controller) {
           downloadAbortRef.current = null;
         }
-        if (sessionGenRef.current === reqGen) {
+        if (getLiveSessionGen() === reqGen) {
           setDownloadingId((curr) => (curr === entry.id ? null : curr));
         }
       }
     },
-    [downloadingId, handleUnauthorized, token],
+    [downloadingId, getLiveSessionGen, handleUnauthorized, token],
   );
 
   const openTaskDetail = useCallback(
@@ -654,7 +697,7 @@ export function DeliverablesPage(): React.JSX.Element {
         <ErrorState
           title="无权查看工作区任务概览"
           message={coreError ?? '当前账号缺少查看概览的权限（view.query），您仍可通过上方「按任务 ID 查看」访问有权查看的单个任务。'}
-          onRetry={() => void refreshCore()}
+          onRetry={() => void refreshCore(getLiveSessionGen())}
         />
       )}
 
@@ -663,7 +706,7 @@ export function DeliverablesPage(): React.JSX.Element {
           compact
           title="同步工作区概览遇到问题"
           message={coreError}
-          onRetry={() => void refreshCore()}
+          onRetry={() => void refreshCore(getLiveSessionGen())}
         />
       )}
 
@@ -749,7 +792,13 @@ export function DeliverablesPage(): React.JSX.Element {
           message={selectedTaskError.message}
           onRetry={() => {
             if (selectedTaskFilter !== 'all') {
-              void loadUserDeliverables(selectedTaskFilter, { force: true }).catch(() => undefined);
+              manualHydrationAbortRef.current?.abort();
+              const controller = new AbortController();
+              manualHydrationAbortRef.current = controller;
+              void loadUserDeliverables(selectedTaskFilter, {
+                force: true,
+                signal: controller.signal,
+              }).catch(() => undefined);
             }
           }}
         />

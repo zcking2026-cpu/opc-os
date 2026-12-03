@@ -16,7 +16,9 @@
 | Phase 3 | `6900434` | `feat(console): implement Phase 3 User Workspace pages and 3-pane AI Conversation Workspace` (`WorkspaceLayout`, `LoginScreen`, `HomePage`, 9-module `features/conversations/`, `MyTasksPage`, `TaskDetailPage`, `ApprovalsPage`, `DeliverablesPage`, `SettingsPage`) |
 | Phase 4 | `d93b345` | `feat(console): migrate Phase 4 AI Operations into 8 categories and cut over root App shell` (`OperationsLayout`, 8 Ops category pages, slim ~170-line `app/App.tsx` with `RouteErrorBoundary`, token-pure `styles.css`, retired 6,814-line `FounderWorkspace.tsx` + `ProactiveAttentionTab.tsx` + `ResourceOptimizationTab.tsx`) |
 | Phase 5 & Tests | `48ef6ab` | `fix(console): polish Phase 5 responsive layout, dark theme sync, select arrows, and add console UI tests` (all 8 live browser QA polish fixes + 20-test `tests/unit/console-ui-refactor.test.ts`) |
-| Phase 6 Docs | *(this commit)* | `docs(ui-ux): add Phase 6 migration matrix, test verification report, and remaining risks` |
+| Phase 6 Docs | `4fece06` | `docs(ui-ux): add Phase 6 migration matrix, test verification report, and remaining risks` |
+| CrossVerify S1 R1–R3 | `5e37183`, `3a9b85a`, `64677b1` | Session 1 CrossVerify fixes: candidate scan pagination + cross-tick resume cursor (`#candidateScanResumeCursor`), provider-lifted `pendingChatSendsByThread` & `revalidatingDeliverablesByTask`, `SettingsPage` CAS/guard conflict handling, `scripts/verify-console.mjs` (`pnpm verify:console`), viewport-gated `<MediaTicketPreview>`, and Conversations route cancel & verdict gating |
+| CrossVerify S2 Remediation | *(current HEAD commit)* | Session 2 CrossVerify fixes across Runtime (`profileSelectionBudgetMicroUsd` fresh-reservation bound, strict capability `NO_FEASIBLE_PROFILE` preflight, in-tick cursor-wrap deferral dedup, `media.process_files` heartbeat drain), Console Providers (`getLiveSessionGen` + `expectedSessionGen` guards everywhere, immediate `refreshCore` 401 abort, monotonic guard epoch ordering, route-scoped discovery `AbortSignal`), User Workspace (`MyTasksPage` paginated archive thread search, `ApprovalsPage` non-terminal clarification hydration, `TaskDetailPage` `inferMediaDeliverableKind` inline markdown preview), and AI Operations (`OpsExecutionRuntimePage` quota CAS + proactive/compute category mount, `OpsGovernanceSecurityPage` silence CAS + attention inbox mount, `guardBlocked` across all 10 migrated Ops tabs) |
 
 ---
 
@@ -50,19 +52,21 @@
 
 | Check / Suite | Result | Details |
 |---|---|---|
-| `pnpm verify:console` (`pnpm build:console` + console unit tests w/ `OPC_REQUIRE_CONSOLE_BUNDLE=1`) | **PASS** | 121 modules transformed in 1.40s; single JS bundle `index-D4cqC7cl.js` + CSS `index-Bx6D6nlv.css`; 4 console test files / 34 tests PASS (fails if `dist/index.html` absent while keeping clean-checkout `pnpm test` safe) |
+| `pnpm verify:console` (`pnpm build:console` + console unit tests w/ `OPC_REQUIRE_CONSOLE_BUNDLE=1`) | **PASS** | 121 modules transformed in 1.79s; single JS bundle `dist/assets/index-DCUAFW4u.js` + CSS `dist/assets/index-Bx6D6nlv.css`; 4 console test files / 34 tests PASS (fails if `dist/index.html` absent while keeping clean-checkout `pnpm test` safe) |
 | `pnpm typecheck` (`tsc -b && tsc -p tsconfig.test.json --noEmit`) | **PASS** | Exit 0, zero TypeScript errors across backend, runtime, gateway, kernel, domain, CLI & tests |
 | `tests/unit/console-*.test.ts` (4 files) | **34 / 34 PASS** | `console-v02-forms` (4), `console-v03-forms` (4), `console-v10-forms` (6), `console-ui-refactor` (20 tests covering router, 18-state status map, 7-bucket filter precedence, 5-state approval eligibility, SSR component security/ARIA markup, and M1–M7 bundle contract) |
-| `pnpm test:unit` (all package suites) | **28 files / 333 tests PASS** | Zero regressions across domain, shared, kernel, gateway, runtime (incl. deferred-heartbeat drain & `managesOwnLeaseKeepalive` deduplication) |
-| `tests/integration/m1..m7-server-and-cli.test.ts` | **7 files / 26 tests PASS** | All existing M1–M7 console serving & bundle assertions pass unchanged |
-| `tests/integration/founder-desk.test.ts`, `founder-threads-media.test.ts`, `orchestration-e2e.test.ts` | **3 files / 22 tests PASS** | Full Founder Desk, multimodal threads, approvals, replan, clarification, step budget cap (`STEP_RESERVE_CAP_EXCEEDED`), capability-specific budget block (`BUDGET_INSUFFICIENT`), 16-step single-page & 256-step full-scan cross-tick cursor persistence (`F-005`), & orchestration regressions pass |
-| **Total Automated Verification** | **42 files / 415 tests PASS** | **0 failures, 0 skipped** |
+| `pnpm test:unit` (all package suites) | **28 files / 334 tests PASS** | Zero regressions across domain, shared, kernel, gateway, runtime (incl. `packages/runtime/test/harness.test.ts` 27/27 covering deferred-heartbeat drain, `managesOwnLeaseKeepalive` deduplication, and `profileSelectionBudgetMicroUsd` fresh-reservation selection bound) |
+| `tests/integration/m1..m7-server-and-cli.test.ts` + `m1-actions-and-stop.test.ts` + `m1-budget-and-quota.test.ts` | **9 files / 35 tests PASS** | All existing M1–M7 server/CLI/console serving, actions/stop, and budget/quota assertions pass unchanged |
+| `tests/integration/founder-desk.test.ts`, `founder-threads-media.test.ts`, `orchestration-e2e.test.ts`, `tests/e2e/phase-1-acceptance.test.ts` | **4 files / 32 tests PASS** | Full Founder Desk, multimodal threads (incl. Docker FFmpeg sandbox), approvals, replan, clarification, step budget cap, capability-specific budget/profile blocks (`BUDGET_INSUFFICIENT`, `NO_FEASIBLE_PROFILE`), `freshReservationMicroUsd` resumed-step bounding, in-tick cursor-wrap deferral dedup, `media.process_files` heartbeat drain, 16-step & 256-step cross-tick cursor persistence, & Phase 1 acceptance pass |
+| **Total Automated Verification** | **45 files / 435 tests PASS** | **0 failures, 0 skipped** |
 
 ---
 
-## 4. Live Browser QA, Performance & Responsive Verification (`http://127.0.0.1:3001/`)
+## 4. Live Browser QA, Section 7 Recovery Matrix & Responsive Verification
 
-| Metric / Check | Before Refactor (Phase 0 Baseline) | After Refactor & CrossVerify Remediation (Verified on `index-D4cqC7cl.js`) |
+### 4.1 Live Workspace QA (`http://127.0.0.1:3001/`)
+
+| Metric / Check | Before Refactor (Phase 0 Baseline) | After Refactor & CrossVerify Remediation |
 |---|---|---|
 | **Routing, Deep-Link Reload & History** | Single monolith with tabs only | `#/home -> #/tasks -> #/tasks/:id`, Browser Back (`#/tasks`) / Forward (`#/tasks/:id`), and direct reload on `#/tasks/:id` render cleanly with 0 error banners |
 | **Home Polling Requests (10s idle)** | ~110+ requests (54–56 every 5s including all Ops APIs) | **4 requests** (`2× overview`, `2× approvals/pending`, **0** Ops API calls) |
@@ -77,6 +81,20 @@
 | **Uncaught JS Console Errors** | — | **0** across all User Workspace and AI Operations routes |
 | **Keyboard & Focus Restoration** | Missing ARIA tabs & Escape focus restore | `ArrowRight` advances tabs (`#/tasks`, `#/approvals`), `Escape` closes Preview Drawer (`#/deliverables`) and restores focus to `预览成果` trigger |
 | **User-Facing Jargon Leak** | `FENCING_EPOCH_STALE`, `SubmitStepOutcome`, raw enums | Sanitized/filtered cleanly in User Workspace |
+
+### 4.2 Section 7 Controlled-API Browser Recovery Matrix (Verified on Rebuilt Bundle `index-DCUAFW4u.js`)
+
+Executed against the rebuilt production bundle `apps/console/dist/assets/index-DCUAFW4u.js` via a disposable local controlled-API harness (`http://127.0.0.1:3099/`, zero mutation to `opc_dev`, **7/7 scenarios PASS**, **0 uncaught JS console errors**):
+
+| # | Section 7 Recovery Scenario | Result | Verified Server & DOM Observations (`index-DCUAFW4u.js`) |
+|---|---|---|---|
+| **S1** | Out-of-snapshot (`> 100` task) paginated archive lookup + direct `#/tasks/:id` hard reload | **PASS** | `MyTasksPage` `"跨全量任务会话分页检索"` issued `GET /api/founder-desk/threads?limit=20&offset=0` (`20/25`) -> `"加载更多"` issued `offset=20` (`25/25`, `"第二页历史归档任务 #21"`) -> opened `#/tasks/task-out-of-snapshot` (absent from `/api/overview`) -> hard reload (`page.reload()`) called `GET /api/tasks/task-out-of-snapshot` + `/deliverables?audience=user` and stayed authenticated |
+| **S2** | Expired media content ticket `401` local 1× renewal WITHOUT Bearer logout (image + inline markdown) | **PASS** | Both `q4-trend-chart.png` (`<img>` capture retry: `401 -> 200`, `mediaImageTicketCount=3`) and `summary-note.md` (`fetch()` text retry: `401 -> 200`, `mediaTextTicketCount=2`, rendered inline markdown) renewed locally via `POST /api/media/:id/stream-ticket` without invalidating the Bearer session |
+| **S3** | `409 CONFLICT_CAS` step verification conflict recovery | **PASS** | 1st click `"验收通过"` sent `expectedResultId="res-cas-v1"` -> `409 CONFLICT_CAS` -> showed conflict alert, cleared verdict, auto-reloaded fresh `res-cas-v2` (`"第二版修订稿"`), required renewed review -> 2nd click sent `expectedResultId="res-cas-v2"` -> `200` (`"已验收通过"`) |
+| **S4** | Failed chat send (`503`) + reconciliation + exact same-`requestId` replay | **PASS** | 1st `POST /api/founder-desk/chat` (`requestId=e319e8bc-1baf-45ce-a692-6fb53beccdcb`) returned `503` -> preserved frozen `PendingChatSend` with `"重试本次发送"` -> click ran `GET /api/founder-desk/threads/thread-inbox-1/messages` reconciliation first, then replayed `POST /api/founder-desk/chat` with identical `requestId` -> `200` |
+| **S5** | Live `404` task revocation eviction + late-`200` suppression preserving Bearer session | **PASS** | `#/tasks/task-revoked` initially rendered `"旧版敏感成果内容"` -> `"刷新进度"` returned immediate `404` on `/deliverables` plus 200ms-delayed late `200` on `/tasks/task-revoked` -> DOM evicted `"旧版敏感成果内容"` (`sensitiveCountAfter=0`), suppressed late `200`, displayed inline `"无法访问该任务"`, and kept Bearer session authenticated |
+| **S6** | AI Operations `#/ops/execution` & `#/ops/governance` category-mount request sets | **PASS** | `#/ops/execution` mount issued `GET /api/events/stream?once=1&afterSeq=0&limit=50`, `/api/proactive/missions`, `/api/compute/pools`, `/api/compute/nodes`, `/api/compute/leases` with **`0`** `/deliverables?audience=ops` auto-fetches; `#/ops/governance` mount issued `GET /api/attention/inbox` |
+| **S7** | Core Bearer `401` immediate session invalidation while sibling `/api/overview` stalls 8s | **PASS** | Signed in with stall-test token -> `/api/approvals/pending` returned `401` while `/api/overview` stalled 8s -> `refreshCore` aborted sibling `/api/overview` (`net::ERR_ABORTED`, `core401OverviewAborted=true`) and returned to LoginScreen in **14ms** after the `401` |
 
 ---
 

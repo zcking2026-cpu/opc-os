@@ -68,7 +68,7 @@ function formatApiErrorNotice(label: string, err: unknown): InlineErrorNotice {
 }
 
 export function OpsCapabilitiesMcpPage() {
-  const { token, authStatus, sessionGen, handleUnauthorized } = useAuth();
+  const { token, authStatus, sessionGen, handleUnauthorized, getLiveSessionGen } = useAuth();
   const { guardState, guardStale, markGuardStale } = useWorkspaceData();
   const { opsRefreshSeq } = useOpsRefresh();
 
@@ -82,19 +82,14 @@ export function OpsCapabilitiesMcpPage() {
   const [actionError, setActionError] = useState<InlineErrorNotice | null>(null);
   const [busyAction, setBusyAction] = useState<boolean>(false);
 
-  const sessionGenRef = useRef<number>(sessionGen);
-  sessionGenRef.current = sessionGen;
   const tokenRef = useRef<string>(token);
   tokenRef.current = token;
 
   const loadSeqRef = useRef<number>(0);
   const loadAbortRef = useRef<AbortController | null>(null);
 
-  const mutationsBlocked =
-    guardState === 'loading' ||
-    guardState === 'error' ||
-    guardState === 'stopped' ||
-    guardStale;
+  const isGuardActive = guardState === 'active' && !guardStale;
+  const mutationsBlocked = !isGuardActive;
 
   useEffect(() => {
     loadAbortRef.current?.abort();
@@ -113,7 +108,7 @@ export function OpsCapabilitiesMcpPage() {
 
   const loadCategoryData = useCallback(async (): Promise<void> => {
     const reqToken = tokenRef.current;
-    const reqGen = sessionGenRef.current;
+    const reqGen = getLiveSessionGen();
     if (authStatus !== 'authenticated' || reqToken.length === 0) {
       setLoading(false);
       return;
@@ -134,7 +129,7 @@ export function OpsCapabilitiesMcpPage() {
 
       if (
         controller.signal.aborted ||
-        sessionGenRef.current !== reqGen ||
+        getLiveSessionGen() !== reqGen ||
         loadSeqRef.current !== reqSeq
       ) {
         return;
@@ -144,7 +139,7 @@ export function OpsCapabilitiesMcpPage() {
         (capsRes.status === 'rejected' && isUnauthorizedApiError(capsRes.reason)) ||
         (mcpRes.status === 'rejected' && isUnauthorizedApiError(mcpRes.reason))
       ) {
-        handleUnauthorized();
+        handleUnauthorized(undefined, reqGen);
         return;
       }
 
@@ -176,11 +171,11 @@ export function OpsCapabilitiesMcpPage() {
       if (loadAbortRef.current === controller) {
         loadAbortRef.current = null;
       }
-      if (sessionGenRef.current === reqGen && loadSeqRef.current === reqSeq) {
+      if (getLiveSessionGen() === reqGen && loadSeqRef.current === reqSeq) {
         setLoading(false);
       }
     }
-  }, [authStatus, handleUnauthorized]);
+  }, [authStatus, getLiveSessionGen, handleUnauthorized]);
 
   useEffect(() => {
     void loadCategoryData();
@@ -211,7 +206,7 @@ export function OpsCapabilitiesMcpPage() {
       }
 
       const reqToken = tokenRef.current;
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       if (reqToken.length === 0) {
         return { ok: false };
       }
@@ -221,32 +216,39 @@ export function OpsCapabilitiesMcpPage() {
 
       try {
         const value = await fn(reqToken);
-        if (sessionGenRef.current !== reqGen) {
+        if (getLiveSessionGen() !== reqGen) {
           return { ok: false };
         }
         await loadCategoryData();
         return { ok: true, value };
       } catch (err: unknown) {
-        if (sessionGenRef.current !== reqGen || isAbortException(err)) {
+        if (getLiveSessionGen() !== reqGen || isAbortException(err)) {
           return { ok: false };
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return { ok: false };
         }
         if (isConflictOrStoppedError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
           void loadCategoryData();
         }
         setActionError(formatApiErrorNotice(actionLabel, err));
         return { ok: false };
       } finally {
-        if (sessionGenRef.current === reqGen) {
+        if (getLiveSessionGen() === reqGen) {
           setBusyAction(false);
         }
       }
     },
-    [guardState, handleUnauthorized, loadCategoryData, markGuardStale, mutationsBlocked],
+    [
+      getLiveSessionGen,
+      guardState,
+      handleUnauthorized,
+      loadCategoryData,
+      markGuardStale,
+      mutationsBlocked,
+    ],
   );
 
   const handleConnectMcpServer = useCallback(
@@ -334,6 +336,7 @@ export function OpsCapabilitiesMcpPage() {
             mcpServers={mcpServers}
             browserProfilesBaseDir={browserProfilesBaseDir}
             busyAction={busyAction}
+            guardBlocked={!isGuardActive}
             onValidationError={reportValidationError}
             onPublishCapability={async (capId, capVersionId, targetStatus) => {
               const res = await runMutation('Publish Capability', async (reqToken) => {

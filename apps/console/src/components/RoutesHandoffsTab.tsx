@@ -17,6 +17,7 @@ export interface RoutesHandoffsTabProps {
   readonly handoffs: readonly HandoffRecordDto[];
   readonly mailbox: readonly MailboxMessageDto[];
   readonly busyAction: boolean;
+  readonly guardBlocked?: boolean | undefined;
   readonly onRouteRequest: (input: {
     readonly taskId: string;
     readonly sourceOrgId: string;
@@ -47,6 +48,7 @@ export function RoutesHandoffsTab(props: RoutesHandoffsTabProps) {
     handoffs,
     mailbox,
     busyAction,
+    guardBlocked = false,
     onRouteRequest,
     onRecomputeRoute,
     onAckMailbox,
@@ -55,6 +57,8 @@ export function RoutesHandoffsTab(props: RoutesHandoffsTabProps) {
     onCommitHandoff,
     onRejectHandoff,
   } = props;
+
+  const ordinaryMutationDisabled = Boolean(busyAction) || Boolean(guardBlocked);
 
   const nodes = orgTree?.nodes ?? [];
   const activeNodes = useMemo(() => nodes.filter((n) => n.status === 'ACTIVE'), [nodes]);
@@ -115,6 +119,7 @@ export function RoutesHandoffsTab(props: RoutesHandoffsTabProps) {
   const handleRouteSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
     if (
+      ordinaryMutationDisabled ||
       resolvedTaskId.length === 0 ||
       resolvedSourceOrgId.length === 0 ||
       capabilityRef.trim().length === 0 ||
@@ -221,7 +226,7 @@ export function RoutesHandoffsTab(props: RoutesHandoffsTabProps) {
             type="submit"
             className="btn btn-primary"
             disabled={
-              busyAction ||
+              ordinaryMutationDisabled ||
               resolvedTaskId.length === 0 ||
               resolvedSourceOrgId.length === 0 ||
               capabilityRef.trim().length === 0 ||
@@ -310,7 +315,7 @@ export function RoutesHandoffsTab(props: RoutesHandoffsTabProps) {
                         <button
                           type="button"
                           className="btn btn-sm"
-                          disabled={busyAction}
+                          disabled={ordinaryMutationDisabled}
                           onClick={() => void onRecomputeRoute(route.orgRouteId)}
                         >
                           Recompute
@@ -387,7 +392,7 @@ export function RoutesHandoffsTab(props: RoutesHandoffsTabProps) {
                             <button
                               type="button"
                               className="btn btn-sm btn-primary"
-                              disabled={busyAction || acceptVal.trim().length === 0}
+                              disabled={ordinaryMutationDisabled || acceptVal.trim().length === 0}
                               onClick={() =>
                                 void onAcceptHandoff(hoff.handoffId, acceptVal.trim())
                               }
@@ -400,7 +405,7 @@ export function RoutesHandoffsTab(props: RoutesHandoffsTabProps) {
                           <button
                             type="button"
                             className="btn btn-sm btn-emerald"
-                            disabled={busyAction}
+                            disabled={ordinaryMutationDisabled}
                             onClick={() => void onCommitHandoff(hoff.handoffId)}
                           >
                             Commit Handoff
@@ -409,7 +414,7 @@ export function RoutesHandoffsTab(props: RoutesHandoffsTabProps) {
                         <button
                           type="button"
                           className="btn btn-sm btn-danger"
-                          disabled={busyAction}
+                          disabled={ordinaryMutationDisabled}
                           onClick={() =>
                             void onRejectHandoff(hoff.handoffId, 'Rejected via Founder Console v1.3')
                           }
@@ -476,7 +481,7 @@ export function RoutesHandoffsTab(props: RoutesHandoffsTabProps) {
                           <button
                             type="button"
                             className="btn btn-sm"
-                            disabled={busyAction}
+                            disabled={ordinaryMutationDisabled}
                             onClick={() => void onAckMailbox(msg.receiptId, msg.version)}
                           >
                             Ack
@@ -496,7 +501,7 @@ export function RoutesHandoffsTab(props: RoutesHandoffsTabProps) {
                         <button
                           type="button"
                           className="btn btn-sm btn-emerald"
-                          disabled={busyAction || resRefVal.trim().length === 0}
+                          disabled={ordinaryMutationDisabled || resRefVal.trim().length === 0}
                           onClick={() =>
                             void onProcessMailbox(
                               msg.receiptId,

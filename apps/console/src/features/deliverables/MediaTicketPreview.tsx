@@ -66,7 +66,7 @@ export function MediaTicketPreview({
   eager = false,
   className,
 }: MediaTicketPreviewProps): React.JSX.Element {
-  const { token, sessionGen, handleUnauthorized } = useAuth();
+  const { token, sessionGen, handleUnauthorized, getLiveSessionGen } = useAuth();
   const [ticket, setTicket] = useState<MediaStreamTicketDto | null>(null);
   const [fetchedText, setFetchedText] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
@@ -76,8 +76,6 @@ export function MediaTicketPreview({
   );
 
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const sessionGenRef = useRef<number>(sessionGen);
-  sessionGenRef.current = sessionGen;
   const ticketRef = useRef<MediaStreamTicketDto | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const retriedOnceRef = useRef<boolean>(false);
@@ -93,7 +91,7 @@ export function MediaTicketPreview({
 
   const requestTicketAndOptionalText = useCallback(
     async (allowContentRetry = true): Promise<MediaStreamTicketDto | null> => {
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       if (token.trim().length === 0) {
         setError('当前未连接有效会话，无法获取媒体预览凭据。');
         return null;
@@ -112,7 +110,7 @@ export function MediaTicketPreview({
           attachment.attachmentId,
           controller.signal,
         );
-        if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
+        if (controller.signal.aborted || getLiveSessionGen() !== reqGen) {
           return null;
         }
         if (!isSafeSameOriginMediaUrl(issued.url) || !isSafeSameOriginMediaUrl(issued.downloadUrl)) {
@@ -124,7 +122,7 @@ export function MediaTicketPreview({
 
         if (shouldFetchInlineText) {
           const contentRes = await fetch(issued.url, { signal: controller.signal });
-          if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
+          if (controller.signal.aborted || getLiveSessionGen() !== reqGen) {
             return null;
           }
           // Media content ticket 401 is isolated to ONE local renewal — NEVER Bearer logout!
@@ -143,7 +141,7 @@ export function MediaTicketPreview({
             return issued;
           }
           const bodyText = await contentRes.text();
-          if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
+          if (controller.signal.aborted || getLiveSessionGen() !== reqGen) {
             return null;
           }
           setFetchedText(bodyText);
@@ -151,12 +149,12 @@ export function MediaTicketPreview({
 
         return issued;
       } catch (err: unknown) {
-        if (controller.signal.aborted || sessionGenRef.current !== reqGen || isAbortError(err)) {
+        if (controller.signal.aborted || getLiveSessionGen() !== reqGen || isAbortError(err)) {
           return null;
         }
         // Bearer 401 on the ticket-issuing API itself follows authenticated Bearer 401 session hygiene
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return null;
         }
         setError(formatUserFacingError(err));
@@ -165,12 +163,12 @@ export function MediaTicketPreview({
         if (abortRef.current === controller) {
           abortRef.current = null;
         }
-        if (sessionGenRef.current === reqGen) {
+        if (getLiveSessionGen() === reqGen) {
           setLoading(false);
         }
       }
     },
-    [attachment.attachmentId, handleUnauthorized, shouldFetchInlineText, token],
+    [attachment.attachmentId, getLiveSessionGen, handleUnauthorized, shouldFetchInlineText, token],
   );
 
   useEffect(() => {

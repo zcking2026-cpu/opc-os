@@ -15,6 +15,7 @@ export interface CapabilitiesTabProps {
   readonly mcpServers: readonly ExternalMcpServerDto[];
   readonly browserProfilesBaseDir: string;
   readonly busyAction: boolean;
+  readonly guardBlocked?: boolean | undefined;
   readonly onValidationError: (message: string) => void;
   readonly onPublishCapability: (
     capabilityId: string,
@@ -97,6 +98,7 @@ export function CapabilitiesTab(props: CapabilitiesTabProps) {
     mcpServers,
     browserProfilesBaseDir,
     busyAction,
+    guardBlocked = false,
     onValidationError,
     onPublishCapability,
     onQuarantineCapability,
@@ -104,6 +106,8 @@ export function CapabilitiesTab(props: CapabilitiesTabProps) {
     onDisconnectMcpServer,
     onOpenBrowserLogin,
   } = props;
+
+  const ordinaryMutationDisabled = Boolean(busyAction) || Boolean(guardBlocked);
 
   // Managed Browser MCP preset form state
   const [browserProfileName, setBrowserProfileName] = useState<string>('default');
@@ -157,6 +161,9 @@ export function CapabilitiesTab(props: CapabilitiesTabProps) {
 
   const handleLaunchManagedBrowser = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
+    if (ordinaryMutationDisabled) {
+      return;
+    }
     const serverId = browserServerId.trim();
     const profileName = browserProfileName.trim();
     if (serverId.length === 0) {
@@ -188,6 +195,9 @@ export function CapabilitiesTab(props: CapabilitiesTabProps) {
 
   const handleConnectCustomServer = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
+    if (ordinaryMutationDisabled) {
+      return;
+    }
     const serverId = customServerId.trim();
     const displayName = customDisplayName.trim();
     if (serverId.length === 0) {
@@ -355,7 +365,7 @@ export function CapabilitiesTab(props: CapabilitiesTabProps) {
                 type="submit"
                 className="btn btn-emerald"
                 disabled={
-                  busyAction ||
+                  ordinaryMutationDisabled ||
                   browserProfileName.trim().length === 0 ||
                   browserServerId.trim().length === 0
                 }
@@ -471,7 +481,7 @@ export function CapabilitiesTab(props: CapabilitiesTabProps) {
                 type="submit"
                 className="btn btn-primary"
                 disabled={
-                  busyAction ||
+                  ordinaryMutationDisabled ||
                   customServerId.trim().length === 0 ||
                   (customTransport === 'stdio'
                     ? customCommand.trim().length === 0
@@ -537,7 +547,7 @@ export function CapabilitiesTab(props: CapabilitiesTabProps) {
                         <button
                           type="button"
                           className="btn btn-danger btn-sm"
-                          disabled={busyAction}
+                          disabled={ordinaryMutationDisabled}
                           onClick={() => void handleDisconnectServer(srv.serverId)}
                         >
                           断开连接
@@ -594,7 +604,7 @@ export function CapabilitiesTab(props: CapabilitiesTabProps) {
                           <button
                             type="button"
                             className="btn btn-primary btn-sm"
-                            disabled={busyAction || loginUrl.trim().length === 0}
+                            disabled={ordinaryMutationDisabled || loginUrl.trim().length === 0}
                             onClick={() => void handleOpenLogin(srv.serverId)}
                           >
                             在浏览器中打开登录页
@@ -836,7 +846,7 @@ export function CapabilitiesTab(props: CapabilitiesTabProps) {
                               <button
                                 type="button"
                                 className="btn btn-sm btn-primary"
-                                disabled={busyAction}
+                                disabled={ordinaryMutationDisabled}
                                 onClick={() =>
                                   void onPublishCapability(
                                     capId,
@@ -850,7 +860,7 @@ export function CapabilitiesTab(props: CapabilitiesTabProps) {
                               <button
                                 type="button"
                                 className="btn btn-sm btn-emerald"
-                                disabled={busyAction}
+                                disabled={ordinaryMutationDisabled}
                                 onClick={() =>
                                   void onPublishCapability(
                                     capId,
@@ -866,7 +876,7 @@ export function CapabilitiesTab(props: CapabilitiesTabProps) {
                           <button
                             type="button"
                             className="btn btn-sm btn-danger"
-                            disabled={busyAction}
+                            disabled={ordinaryMutationDisabled}
                             onClick={() => {
                               if (reasonInput.trim().length === 0) {
                                 onValidationError('Governance reason is required for quarantine.');
@@ -884,7 +894,7 @@ export function CapabilitiesTab(props: CapabilitiesTabProps) {
                           <button
                             type="button"
                             className="btn btn-sm btn-danger"
-                            disabled={busyAction}
+                            disabled={ordinaryMutationDisabled}
                             onClick={() => {
                               if (reasonInput.trim().length === 0) {
                                 onValidationError('Governance reason is required for revoke.');

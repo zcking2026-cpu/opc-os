@@ -71,7 +71,7 @@ function formatApiErrorNotice(label: string, err: unknown): InlineErrorNotice {
 }
 
 export function OpsMemoryKnowledgePage() {
-  const { token, authStatus, sessionGen, handleUnauthorized } = useAuth();
+  const { token, authStatus, sessionGen, handleUnauthorized, getLiveSessionGen } = useAuth();
   const { guardState, guardStale, markGuardStale } = useWorkspaceData();
   const { opsRefreshSeq } = useOpsRefresh();
 
@@ -87,8 +87,6 @@ export function OpsMemoryKnowledgePage() {
   const [actionError, setActionError] = useState<InlineErrorNotice | null>(null);
   const [busyAction, setBusyAction] = useState<boolean>(false);
 
-  const sessionGenRef = useRef<number>(sessionGen);
-  sessionGenRef.current = sessionGen;
   const tokenRef = useRef<string>(token);
   tokenRef.current = token;
 
@@ -97,11 +95,8 @@ export function OpsMemoryKnowledgePage() {
   const ragSeqRef = useRef<number>(0);
   const ragAbortRef = useRef<AbortController | null>(null);
 
-  const mutationsBlocked =
-    guardState === 'loading' ||
-    guardState === 'error' ||
-    guardState === 'stopped' ||
-    guardStale;
+  const isGuardActive = guardState === 'active' && !guardStale;
+  const mutationsBlocked = !isGuardActive;
 
   useEffect(() => {
     loadAbortRef.current?.abort();
@@ -125,7 +120,7 @@ export function OpsMemoryKnowledgePage() {
 
   const loadCategoryData = useCallback(async (): Promise<void> => {
     const reqToken = tokenRef.current;
-    const reqGen = sessionGenRef.current;
+    const reqGen = getLiveSessionGen();
     if (authStatus !== 'authenticated' || reqToken.length === 0) {
       setLoading(false);
       return;
@@ -147,7 +142,7 @@ export function OpsMemoryKnowledgePage() {
 
       if (
         controller.signal.aborted ||
-        sessionGenRef.current !== reqGen ||
+        getLiveSessionGen() !== reqGen ||
         loadSeqRef.current !== reqSeq
       ) {
         return;
@@ -158,7 +153,7 @@ export function OpsMemoryKnowledgePage() {
         (memoriesRes.status === 'rejected' && isUnauthorizedApiError(memoriesRes.reason)) ||
         (conflictsRes.status === 'rejected' && isUnauthorizedApiError(conflictsRes.reason))
       ) {
-        handleUnauthorized();
+        handleUnauthorized(undefined, reqGen);
         return;
       }
 
@@ -197,11 +192,11 @@ export function OpsMemoryKnowledgePage() {
       if (loadAbortRef.current === controller) {
         loadAbortRef.current = null;
       }
-      if (sessionGenRef.current === reqGen && loadSeqRef.current === reqSeq) {
+      if (getLiveSessionGen() === reqGen && loadSeqRef.current === reqSeq) {
         setLoading(false);
       }
     }
-  }, [authStatus, handleUnauthorized]);
+  }, [authStatus, getLiveSessionGen, handleUnauthorized]);
 
   useEffect(() => {
     void loadCategoryData();
@@ -231,7 +226,7 @@ export function OpsMemoryKnowledgePage() {
       }
 
       const reqToken = tokenRef.current;
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       if (reqToken.length === 0) {
         return false;
       }
@@ -241,32 +236,39 @@ export function OpsMemoryKnowledgePage() {
 
       try {
         await fn(reqToken);
-        if (sessionGenRef.current !== reqGen) {
+        if (getLiveSessionGen() !== reqGen) {
           return false;
         }
         await loadCategoryData();
         return true;
       } catch (err: unknown) {
-        if (sessionGenRef.current !== reqGen || isAbortException(err)) {
+        if (getLiveSessionGen() !== reqGen || isAbortException(err)) {
           return false;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return false;
         }
         if (isConflictOrStoppedError(err)) {
-          markGuardStale();
+          markGuardStale(reqGen);
           void loadCategoryData();
         }
         setActionError(formatApiErrorNotice(actionLabel, err));
         return false;
       } finally {
-        if (sessionGenRef.current === reqGen) {
+        if (getLiveSessionGen() === reqGen) {
           setBusyAction(false);
         }
       }
     },
-    [guardState, handleUnauthorized, loadCategoryData, markGuardStale, mutationsBlocked],
+    [
+      getLiveSessionGen,
+      guardState,
+      handleUnauthorized,
+      loadCategoryData,
+      markGuardStale,
+      mutationsBlocked,
+    ],
   );
 
   const handleRunHybridRag = useCallback(
@@ -277,7 +279,7 @@ export function OpsMemoryKnowledgePage() {
       readonly limit?: number;
     }): Promise<boolean> => {
       const reqToken = tokenRef.current;
-      const reqGen = sessionGenRef.current;
+      const reqGen = getLiveSessionGen();
       if (reqToken.length === 0) {
         return false;
       }
@@ -294,7 +296,7 @@ export function OpsMemoryKnowledgePage() {
         const res = await queryHybridRagApi(reqToken, input, controller.signal);
         if (
           controller.signal.aborted ||
-          sessionGenRef.current !== reqGen ||
+          getLiveSessionGen() !== reqGen ||
           ragSeqRef.current !== reqSeq
         ) {
           return false;
@@ -304,14 +306,14 @@ export function OpsMemoryKnowledgePage() {
       } catch (err: unknown) {
         if (
           controller.signal.aborted ||
-          sessionGenRef.current !== reqGen ||
+          getLiveSessionGen() !== reqGen ||
           ragSeqRef.current !== reqSeq ||
           isAbortException(err)
         ) {
           return false;
         }
         if (isUnauthorizedApiError(err)) {
-          handleUnauthorized();
+          handleUnauthorized(undefined, reqGen);
           return false;
         }
         if (isForbiddenApiError(err)) {
@@ -323,12 +325,12 @@ export function OpsMemoryKnowledgePage() {
         if (ragAbortRef.current === controller) {
           ragAbortRef.current = null;
         }
-        if (sessionGenRef.current === reqGen && ragSeqRef.current === reqSeq) {
+        if (getLiveSessionGen() === reqGen && ragSeqRef.current === reqSeq) {
           setBusyAction(false);
         }
       }
     },
-    [handleUnauthorized],
+    [getLiveSessionGen, handleUnauthorized],
   );
 
   const openConflictCount = conflicts.filter((c) => c.status === 'OPEN').length;
@@ -405,6 +407,7 @@ export function OpsMemoryKnowledgePage() {
             ragResult={ragResult}
             lastRevocation={lastRevocation}
             busyAction={busyAction}
+            guardBlocked={!isGuardActive}
             onValidationError={reportValidationError}
             onProposeMemory={async (input) =>
               await runMutation('Propose Memory', async (reqToken) => {
@@ -440,9 +443,9 @@ export function OpsMemoryKnowledgePage() {
             onRunHybridRag={handleRunHybridRag}
             onRevokeMemoryOrSource={async (input) =>
               await runMutation('Revoke Memory / Source', async (reqToken) => {
-                const reqGen = sessionGenRef.current;
+                const reqGen = getLiveSessionGen();
                 const res = await revokeMemoryOrSourceApi(reqToken, input);
-                if (sessionGenRef.current === reqGen) {
+                if (getLiveSessionGen() === reqGen) {
                   setLastRevocation(res);
                   setRagResult(null);
                 }

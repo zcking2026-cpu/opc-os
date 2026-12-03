@@ -23,6 +23,7 @@ export interface EvolutionLabTabProps {
   readonly experimentDetail: GetExperimentResponseDto | null;
   readonly experimentReport: ExperimentReportDto | null;
   readonly busyAction: boolean;
+  readonly guardBlocked?: boolean | undefined;
   readonly onValidationError: (message: string) => void;
   readonly onSelectExperiment: (experimentId: string) => void;
   readonly onRefreshExperimentReport: (experimentId: string) => Promise<void>;
@@ -59,12 +60,15 @@ export function EvolutionLabTab(props: EvolutionLabTabProps) {
     experimentDetail,
     experimentReport,
     busyAction,
+    guardBlocked = false,
     onValidationError,
     onSelectExperiment,
     onRefreshExperimentReport,
     onProposeChange,
     onDecideProposal,
   } = props;
+
+  const ordinaryMutationDisabled = Boolean(busyAction) || Boolean(guardBlocked);
 
   // Propose Change form state (preserved on firewall denial / validation error)
   const [title, setTitle] = useState<string>('');
@@ -90,6 +94,9 @@ export function EvolutionLabTab(props: EvolutionLabTabProps) {
 
   const handleProposeSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
+    if (ordinaryMutationDisabled) {
+      return;
+    }
     if (title.trim().length === 0 || slug.trim().length === 0) {
       onValidationError('Proposal title and targetCapabilitySlug are required.');
       return;
@@ -239,7 +246,7 @@ export function EvolutionLabTab(props: EvolutionLabTabProps) {
               placeholder="--- a/tools/... +++ b/tools/..."
             />
           </label>
-          <button type="submit" className="btn btn-primary" disabled={busyAction}>
+          <button type="submit" className="btn btn-primary" disabled={ordinaryMutationDisabled}>
             Propose Change
           </button>
         </form>
@@ -356,7 +363,7 @@ export function EvolutionLabTab(props: EvolutionLabTabProps) {
                                 ? 'btn-danger'
                                 : 'btn-emerald'
                             }`}
-                            disabled={busyAction}
+                            disabled={ordinaryMutationDisabled}
                             onClick={() => void handleDecideClick(prop)}
                           >
                             Apply {decisionVal}
