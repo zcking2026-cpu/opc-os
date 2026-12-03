@@ -80,17 +80,6 @@ export function Select({
             </option>
           ))}
         </select>
-        <span className="ds-select-chevron" aria-hidden="true">
-          <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
-            <path
-              d="M4 6l4 4 4-4"
-              stroke="currentColor"
-              strokeWidth="1.6"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          </svg>
-        </span>
       </div>
       {hasError ? (
         <p id={errorId} className="ds-field-error" role="alert">

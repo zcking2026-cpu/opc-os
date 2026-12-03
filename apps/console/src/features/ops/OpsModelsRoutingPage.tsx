@@ -810,7 +810,7 @@ export function OpsModelsRoutingPage() {
       <div className="ops-page-header">
         <div className="ops-page-heading">
           <div className="ops-page-title-row">
-            <h2 className="ops-page-title">Models &amp; Routing</h2>
+            <h1 className="ops-page-title">Models &amp; Routing</h1>
             {modelCatalog?.configured ? (
               <Badge tone="success" size="sm">
                 {modelCatalog.providerId ?? 'gateway'} · {modelCatalog.models.length} models

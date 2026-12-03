@@ -146,6 +146,13 @@
   --sans: var(--ds-font-sans);
 }
 
+.ds-theme-switching,
+.ds-theme-switching *,
+.ds-theme-switching *::before,
+.ds-theme-switching *::after {
+  transition: none !important;
+}
+
 [data-theme='dark'] {
   color-scheme: dark;
 

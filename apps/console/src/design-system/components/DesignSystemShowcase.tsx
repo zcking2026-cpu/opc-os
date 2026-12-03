@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { PendingApprovalDto, SessionIdentityDto, TaskDto } from '../../api';
+import { useTheme } from '../../app/providers/ThemeProvider';
 import { TONE_TOKEN_MAP, type SemanticTone } from '../colors';
 import { DS_TYPOGRAPHY } from '../typography';
 import { AgentAvatar } from './AgentAvatar';
@@ -333,12 +334,8 @@ const DEMO_APPROVAL_INCOMPLETE: PendingApprovalDto = {
 };
 
 export function DesignSystemShowcase() {
-  const [darkTheme, setDarkTheme] = useState<boolean>(() => {
-    if (typeof document === 'undefined') {
-      return false;
-    }
-    return document.documentElement.dataset['theme'] === 'dark';
-  });
+  const { theme, toggleTheme } = useTheme();
+  const darkTheme = theme === 'dark';
   const [activeTab, setActiveTab] = useState<string>('overview');
   const [inputValue, setInputValue] = useState<string>('Q4 增长复盘');
   const [selectValue, setSelectValue] = useState<string>('standard');
@@ -353,15 +350,7 @@ export function DesignSystemShowcase() {
   const [lastActionNote, setLastActionNote] = useState<string>('');
 
   const handleToggleTheme = (): void => {
-    const nextDark = !darkTheme;
-    setDarkTheme(nextDark);
-    if (typeof document !== 'undefined') {
-      if (nextDark) {
-        document.documentElement.dataset['theme'] = 'dark';
-      } else {
-        delete document.documentElement.dataset['theme'];
-      }
-    }
+    toggleTheme();
   };
 
   const activeApproval =

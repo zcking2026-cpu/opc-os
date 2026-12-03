@@ -1122,6 +1122,13 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
     return items;
   }, [deliverables]);
 
+  const isInternalRuntimeDiagnosticSource = (src: DeliverableSourceDto): boolean => {
+    const combined = `${src.title} ${src.excerptSummary ?? ''} ${src.sourceRef ?? ''}`;
+    return /\[FAILURE_WARNING\]|FENCING_EPOCH_STALE|SubmitStepOutcome|worker lease with current fencing epoch/i.test(
+      combined,
+    );
+  };
+
   const aggregatedSources = useMemo<readonly AggregatedSourceItem[]>(() => {
     if (deliverables === null) {
       return [];
@@ -1129,6 +1136,9 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
     const map = new Map<string, { source: DeliverableSourceDto; stepTitles: string[] }>();
     for (const step of deliverables.steps) {
       for (const src of step.sources ?? []) {
+        if (isInternalRuntimeDiagnosticSource(src)) {
+          continue;
+        }
         const key = `${src.kind}::${src.id}::${src.title.trim()}`;
         const existing = map.get(key);
         if (existing !== undefined) {
@@ -1924,7 +1934,9 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
 
         const executorRole = step.diagnostics?.executorRole?.trim() || null;
         const capabilityLabel = formatCapabilityDisplay(taskStep?.capabilityRef);
-        const stepSources = step.sources ?? [];
+        const stepSources = (step.sources ?? []).filter(
+          (src) => !isInternalRuntimeDiagnosticSource(src),
+        );
         const inputAttachmentSources = stepSources.filter((s) => s.kind === 'attachment');
         const stepChecks = step.acceptanceChecks ?? [];
         const stepLimitations = sanitizeLimitationsForUser(step.limitations);

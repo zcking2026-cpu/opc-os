@@ -13,7 +13,9 @@ import './conversations.css';
 export function ConversationWorkspacePage() {
   const ws = useConversationWorkspace();
 
-  const [railExpanded, setRailExpanded] = useState<boolean>(true);
+  const [railExpanded, setRailExpanded] = useState<boolean>(() =>
+    typeof window === 'undefined' ? true : window.innerWidth >= 1400,
+  );
   const [mobileThreadsOpen, setMobileThreadsOpen] = useState<boolean>(false);
   const [mobileRailOpen, setMobileRailOpen] = useState<boolean>(false);
 

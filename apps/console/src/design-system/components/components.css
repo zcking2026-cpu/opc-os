@@ -571,12 +571,11 @@
 
 .ds-select {
   box-sizing: border-box;
-  appearance: none;
   width: 100%;
   max-width: 100%;
   min-width: 0;
   min-height: 36px;
-  padding: 0 var(--ds-space-8) 0 var(--ds-space-3);
+  padding: 0 var(--ds-space-3);
   border-radius: var(--ds-radius-md);
   border: 1px solid var(--ds-border-strong);
   background: var(--ds-surface);
@@ -936,8 +935,13 @@
   max-width: 100%;
   overflow-x: auto;
   overflow-y: hidden;
-  scrollbar-width: thin;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
   font-family: var(--ds-font-sans);
+}
+
+.ds-tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .ds-tabs--underline {

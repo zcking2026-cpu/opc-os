@@ -167,11 +167,11 @@ function inferMediaFileKind(media: MediaAttachmentPublicDto): DeliverableFileKin
 
 function inferStepTextKind(step: TaskDeliverableStepUserDto): DeliverableFileKind {
   const text = step.deliverableText ?? '';
-  if (/^\s*\|.+\|\s*\n\s*\|[\s:-]+\|/m.test(text)) {
-    return 'table';
-  }
   if (/^#{1,3}\s+/m.test(text) || /```/.test(text)) {
     return 'markdown';
+  }
+  if (/^\s*\|.+\|\s*\n\s*\|[\s:-]+\|/m.test(text)) {
+    return 'table';
   }
   return 'text';
 }

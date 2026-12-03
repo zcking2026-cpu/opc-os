@@ -141,10 +141,18 @@ export function ApprovalsPage(): React.JSX.Element {
   } = useWorkspaceData();
   const { route, navigate } = useRouter();
 
+  const explicitTab: ApprovalsTab | undefined =
+    route.space === 'workspace' && route.page === 'approvals' ? route.tab : undefined;
+  const overviewTasksForDefault = overview?.tasks ?? [];
+  const hasVerifyingDefault = overviewTasksForDefault.some(isVerifyingTaskCandidate);
   const activeTab: ApprovalsTab =
-    route.space === 'workspace' && route.page === 'approvals' && route.tab !== undefined
-      ? route.tab
-      : 'actions';
+    explicitTab !== undefined
+      ? explicitTab
+      : approvals.length > 0
+        ? 'actions'
+        : hasVerifyingDefault
+          ? 'verifications'
+          : 'actions';
 
   const [feedback, setFeedback] = useState<FeedbackBanner | null>(null);
 
@@ -1468,7 +1476,7 @@ export function ApprovalsPage(): React.JSX.Element {
       {/* Explanatory Audit Trail Footer (NO fake Decision History tab) */}
       <footer className="appr-footer-note">
         <p className="appr-footer-text">
-          已处理的审批会即时从待办队列移除；如需追溯近期系统授权事件，可前往 AI 运维空间的「执行与运行态 · 近期授权事件」查看（完整持久化审批历史待后端投影接口开放）。
+          已处理的审批会即时从待办队列移除；如需追溯近期系统授权事件，可前往 AI 运维空间的「执行与运行态 · 近期授权事件」查看（历史审批归档查询将在后续版本支持）。
         </p>
         <Button
           variant="secondary"

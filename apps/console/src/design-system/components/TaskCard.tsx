@@ -140,8 +140,10 @@ export function TaskCard({
 
       {!compact && hasDeliverableSummary && (
         <div className="ds-task-card-deliverable">
-          <span className="ds-task-card-deliverable-label">最新成果：</span>
-          <span>{deliverableSummary.trim()}</span>
+          <span className="ds-task-card-deliverable-text">
+            <span className="ds-task-card-deliverable-label">最新成果：</span>
+            {deliverableSummary.trim()}
+          </span>
         </div>
       )}
 

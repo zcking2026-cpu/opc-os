@@ -1553,7 +1553,7 @@ export function OpsExecutionRuntimePage({ refreshTrigger }: OpsExecutionRuntimeP
                         setTaskTierInput(e.target.value as TaskTier);
                       }}
                     >
-                      <option value="T0">T0 (Deterministic Tool)</option>
+                      <option value="T0">T0 (Tool)</option>
                       <option value="T1">T1</option>
                       <option value="T2">T2</option>
                       <option value="T3">T3</option>

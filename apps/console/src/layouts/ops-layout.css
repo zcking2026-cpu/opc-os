@@ -114,9 +114,9 @@
 }
 
 .ops-mode-banner-text {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  word-break: break-word;
+  line-height: 1.35;
 }
 
 .ops-sidebar-nav {
@@ -657,10 +657,12 @@
 
 @media (max-width: 420px) {
   .ops-topbar-company-name {
-    max-width: 78px;
+    max-width: none;
+    flex: 1 1 auto;
+    font-size: var(--ds-text-sm);
   }
 
   .ops-guard-pill {
-    padding: 2px var(--ds-space-2);
+    display: none;
   }
 }

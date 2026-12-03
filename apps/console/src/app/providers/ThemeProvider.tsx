@@ -73,7 +73,18 @@ function applyThemeToDocument(theme: ThemeMode): void {
   if (typeof document === 'undefined') {
     return;
   }
-  document.documentElement.dataset.theme = theme;
+  const root = document.documentElement;
+  root.classList.add('ds-theme-switching');
+  root.dataset.theme = theme;
+  if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        root.classList.remove('ds-theme-switching');
+      });
+    });
+  } else {
+    root.classList.remove('ds-theme-switching');
+  }
 }
 
 function parseStoredPrefs(raw: string | null): WorkspacePrefs {
