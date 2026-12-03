@@ -2131,6 +2131,7 @@ describe('Phase 1 End-to-End Acceptance Suite', () => {
         modelGateway,
         mcpGateway,
         artifactStore,
+        unattendedActionCapabilities: ['webhook.send_once'],
       });
 
       // 5. Worker 1 claims step (fencingEpoch 1), prepares+confirms action, saves PG checkpoints, then crashes mid-stream
@@ -2212,6 +2213,7 @@ describe('Phase 1 End-to-End Acceptance Suite', () => {
         modelGateway: modelGateway2,
         mcpGateway,
         artifactStore: artifactStore2,
+        unattendedActionCapabilities: ['webhook.send_once'],
       });
 
       const resumed = await harness2.executeStep({

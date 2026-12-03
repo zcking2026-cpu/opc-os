@@ -22,6 +22,7 @@ import {
   type McpToolCallRequest,
   type McpToolCallResult,
   type McpToolDescriptor,
+  type ModelCapabilities,
   type ModelGatewayPort,
   type ModelInvokeRequest,
   type ModelMessage,
@@ -950,6 +951,7 @@ function createArtifactBoundModelGateway(
 
   return {
     describe: () => delegate.describe(),
+    ...(delegate.listModels !== undefined ? { listModels: () => delegate.listModels!() } : {}),
     async *invokeStream(
       req: ModelInvokeRequest,
       signal?: AbortSignal,
@@ -1411,6 +1413,7 @@ export function createKernelRuntimePort(deps: {
         attempts: r.attempts.map((a) => ({
           dispatchAttemptId: a.dispatchAttemptId,
           status: a.status,
+          leaseId: a.leaseId,
         })),
       };
     },
@@ -1467,6 +1470,7 @@ export function createKernelRuntimePort(deps: {
         ...(input.providerAccount !== undefined ? { providerAccount: input.providerAccount } : {}),
         ...(input.receiptKey !== undefined ? { receiptKey: input.receiptKey } : {}),
         ...(input.evidence !== undefined ? { evidence: input.evidence } : {}),
+        ...(input.errorDetail !== undefined ? { errorDetail: input.errorDetail } : {}),
       });
       return {
         dispatchAttemptId: res.result.dispatchAttemptId,
@@ -1908,8 +1912,73 @@ export class OpcServerBackgroundRuntime {
     return this.#hasOrch0010Columns;
   }
 
-  #computeTierMinBudgets(): Readonly<Record<'T1' | 'T2' | 'T3' | 'T4' | 'T5', bigint | null>> {
-    const profiles = this.#buildProfileCandidates();
+  #alignProfilesWithLiveGateway(
+    profiles: readonly ExecutionProfileCandidate[],
+    modelGateway: ModelGatewayPort | undefined,
+  ): readonly ExecutionProfileCandidate[] {
+    if (modelGateway === undefined) {
+      return profiles;
+    }
+    const liveModelCapsById = new Map<string, ModelCapabilities>();
+    if (modelGateway instanceof HttpModelGateway) {
+      for (const entry of modelGateway.getCatalog()) {
+        liveModelCapsById.set(entry.modelId, {
+          providerId: entry.providerId,
+          modelId: entry.modelId,
+          supportsStreaming: entry.supportsStreaming,
+          supportsToolCalls: entry.supportsToolCalls,
+          supportsJsonMode: entry.supportsJsonMode,
+          maxContextTokens: entry.maxContextTokens,
+          maxOutputTokens: entry.maxOutputTokens,
+        });
+      }
+    }
+    const listedCaps = modelGateway.listModels?.() ?? [modelGateway.describe()];
+    for (const caps of listedCaps) {
+      if (!liveModelCapsById.has(caps.modelId)) {
+        liveModelCapsById.set(caps.modelId, caps);
+      }
+    }
+    const hasExplicitModelCatalog =
+      modelGateway instanceof HttpModelGateway || modelGateway.listModels !== undefined;
+
+    const filteredProfiles: ExecutionProfileCandidate[] = [];
+    for (const p of profiles) {
+      if (p.modelId === null) {
+        filteredProfiles.push(p);
+        continue;
+      }
+      const liveCaps = liveModelCapsById.get(p.modelId);
+      if (liveCaps === undefined) {
+        if (!hasExplicitModelCatalog) {
+          filteredProfiles.push(p);
+        }
+        continue;
+      }
+      filteredProfiles.push({
+        ...p,
+        capabilities: p.capabilities.filter((cap) => {
+          if (cap === 'json_mode') {
+            return liveCaps.supportsJsonMode === true;
+          }
+          if (cap === 'tool_calls') {
+            return liveCaps.supportsToolCalls === true;
+          }
+          return true;
+        }),
+      });
+    }
+    return filteredProfiles;
+  }
+
+  #computeTierMinBudgets(
+    requiredCapabilities: readonly string[] = ['json_mode'],
+    modelGateway: ModelGatewayPort | undefined = this.#modelGateway,
+  ): Readonly<Record<'T1' | 'T2' | 'T3' | 'T4' | 'T5', bigint | null>> {
+    const profiles = this.#alignProfilesWithLiveGateway(
+      this.#buildProfileCandidates([], modelGateway),
+      modelGateway,
+    );
     const allowedRegionSet = new Set(this.#allowedDataRegions);
     const tiers = ['T1', 'T2', 'T3', 'T4', 'T5'] as const;
     const result: Record<'T1' | 'T2' | 'T3' | 'T4' | 'T5', bigint | null> = {
@@ -1922,12 +1991,14 @@ export class OpcServerBackgroundRuntime {
     for (const tier of tiers) {
       let minCost: bigint | null = null;
       for (const p of profiles) {
+        const capSet = new Set(p.capabilities);
         if (
           p.modelId !== null &&
           p.supportedTiers.includes(tier) &&
           p.qualityScore >= 70 &&
           p.maxSensitivity !== 'public' &&
-          p.dataRegions.some((r) => allowedRegionSet.has(r))
+          p.dataRegions.some((r) => allowedRegionSet.has(r)) &&
+          requiredCapabilities.every((cap) => capSet.has(cap))
         ) {
           const c =
             BigInt(p.expectedModelCostMicroUsd) + BigInt(p.expectedToolCostMicroUsd ?? 0n);
@@ -1942,8 +2013,12 @@ export class OpcServerBackgroundRuntime {
     return result;
   }
 
-  #minBudgetForTier(tier: string): bigint | null {
-    const map = this.#computeTierMinBudgets();
+  #minBudgetForTier(
+    tier: string,
+    requiredCapabilities: readonly string[] = ['json_mode'],
+    modelGateway: ModelGatewayPort | undefined = this.#modelGateway,
+  ): bigint | null {
+    const map = this.#computeTierMinBudgets(requiredCapabilities, modelGateway);
     if (tier === 'T1' || tier === 'T2' || tier === 'T3' || tier === 'T4' || tier === 'T5') {
       return map[tier];
     }
@@ -2868,11 +2943,17 @@ export class OpcServerBackgroundRuntime {
     const extraT0Capabilities = availableTools
       .filter((t) => t.riskTier === 'T0' && t.idempotent)
       .map((t) => t.name);
-    const profiles = this.#buildProfileCandidates(extraT0Capabilities);
+    const rawModelDelegate =
+      releaseBinding?.selectedTarget === 'CANDIDATE'
+        ? (this.#canaryModelGateway ?? this.#modelGateway)
+        : this.#modelGateway;
+    const profiles = this.#buildProfileCandidates(extraT0Capabilities, rawModelDelegate);
 
     // Resolve authoritative budget envelope (step -> task -> company root envelope)
     const tierMinBudgetMicroUsd =
-      candidate.execution_tier === 'T0' ? 0n : this.#minBudgetForTier(candidate.execution_tier);
+      candidate.execution_tier === 'T0'
+        ? 0n
+        : this.#minBudgetForTier(candidate.execution_tier, ['json_mode'], rawModelDelegate);
     if (candidate.execution_tier !== 'T0' && tierMinBudgetMicroUsd === null) {
       await this.#recordBlockedDiagnostic(hasDiagnosticTable, hasOrchColumns, {
         companyId: cid,
@@ -3048,6 +3129,50 @@ export class OpcServerBackgroundRuntime {
       }
     }
 
+    const requiredStepTier: ExecutionTier =
+      candidate.execution_tier === 'T0' ||
+      candidate.execution_tier === 'T1' ||
+      candidate.execution_tier === 'T2' ||
+      candidate.execution_tier === 'T3' ||
+      candidate.execution_tier === 'T4' ||
+      candidate.execution_tier === 'T5'
+        ? candidate.execution_tier
+        : 'T1';
+    const inputToolName =
+      isPlainRecord(candidate.input_json) && typeof candidate.input_json['toolName'] === 'string'
+        ? candidate.input_json['toolName'].trim()
+        : '';
+    const resolvedT0ToolName =
+      candidate.execution_tier === 'T0'
+        ? candidate.step_capability_ref?.trim() ||
+          (inputToolName.length > 0 ? inputToolName : null)
+        : null;
+    const stepRequiredCapabilities = extractStringArray(candidate.required_capabilities_json);
+    const availableToolNames = new Set(availableTools.map((t) => t.name));
+    const trimmedStepCap = candidate.step_capability_ref?.trim() ?? '';
+    const requiresToolsForStep =
+      candidate.execution_tier !== 'T0' &&
+      (hasTaskInputAttachments ||
+        (trimmedStepCap.length > 0 && availableToolNames.has(trimmedStepCap)) ||
+        stepRequiredCapabilities.some((cap) => availableToolNames.has(cap)));
+    const requiredProfileCapabilities: readonly string[] =
+      candidate.execution_tier === 'T0'
+        ? resolvedT0ToolName !== null
+          ? [resolvedT0ToolName]
+          : []
+        : requiresToolsForStep
+          ? ['json_mode', 'tool_calls']
+          : ['json_mode'];
+
+    const stepMinBudgetMicroUsd =
+      candidate.execution_tier === 'T0'
+        ? 0n
+        : (this.#minBudgetForTier(
+            candidate.execution_tier,
+            requiredProfileCapabilities,
+            rawModelDelegate,
+          ) ?? tierMinBudgetMicroUsd);
+
     // Reserve exact execution allowance BEFORE running AgentHarness so normal usage never exceeds held funds or freezes the envelope
     let activeReservationId: string | null = null;
     let remainingHeldOnReservation = 0n;
@@ -3059,7 +3184,7 @@ export class OpcServerBackgroundRuntime {
         candidate.execution_tier !== 'T0' &&
         targetEnvelopeId !== null &&
         settlerPrincipalId !== undefined &&
-        tierMinBudgetMicroUsd !== null
+        stepMinBudgetMicroUsd !== null
       ) {
         const reserverRes = await this.#pool.query<{ readonly id: string }>(
           `SELECT p.id
@@ -3098,13 +3223,13 @@ export class OpcServerBackgroundRuntime {
           actorPrincipalId: reserverPrincipalId,
           idempotencyKey: `bg-reserve:${candidate.step_id}:${randomUUID()}`,
           envelopeId: toEnvelopeId(targetEnvelopeId),
-          amountMicroUsd: nonNegativeMicroUsd(tierMinBudgetMicroUsd),
+          amountMicroUsd: nonNegativeMicroUsd(stepMinBudgetMicroUsd),
           principalId: workerPrincipalId,
           taskId: toTaskId(candidate.task_id),
           stepId: toStepId(candidate.step_id),
         });
         activeReservationId = reserveRes.result.reservationId;
-        remainingHeldOnReservation = tierMinBudgetMicroUsd;
+        remainingHeldOnReservation = stepMinBudgetMicroUsd;
       }
 
       // Cap AgentHarness remaining budget strictly at (reserved allowance + alreadySettled) so execution never exceeds held capacity
@@ -3112,42 +3237,28 @@ export class OpcServerBackgroundRuntime {
         remainingHeldOnReservation + alreadySettledMicroUsd,
       );
 
-      const requiredStepTier: ExecutionTier =
-        candidate.execution_tier === 'T0' ||
-        candidate.execution_tier === 'T1' ||
-        candidate.execution_tier === 'T2' ||
-        candidate.execution_tier === 'T3' ||
-        candidate.execution_tier === 'T4' ||
-        candidate.execution_tier === 'T5'
-          ? candidate.execution_tier
-          : 'T1';
-      const inputToolName =
-        isPlainRecord(candidate.input_json) && typeof candidate.input_json['toolName'] === 'string'
-          ? candidate.input_json['toolName'].trim()
-          : '';
-      const resolvedT0ToolName =
-        candidate.execution_tier === 'T0'
-          ? candidate.step_capability_ref?.trim() ||
-            (inputToolName.length > 0 ? inputToolName : null)
-          : null;
-      const stepRequiredCapabilities = extractStringArray(candidate.required_capabilities_json);
-      const availableToolNames = new Set(availableTools.map((t) => t.name));
-      const trimmedStepCap = candidate.step_capability_ref?.trim() ?? '';
-      const requiresToolsForStep =
-        candidate.execution_tier !== 'T0' &&
-        (hasTaskInputAttachments ||
-          (trimmedStepCap.length > 0 && availableToolNames.has(trimmedStepCap)) ||
-          stepRequiredCapabilities.some((cap) => availableToolNames.has(cap)));
-      const requiredProfileCapabilities: readonly string[] =
-        candidate.execution_tier === 'T0'
-          ? resolvedT0ToolName !== null
-            ? [resolvedT0ToolName]
-            : []
-          : requiresToolsForStep
-            ? ['json_mode', 'tool_calls']
-            : ['json_mode'];
+      if (
+        releaseBinding?.selectedTarget === 'CANDIDATE' &&
+        rawModelDelegate === undefined &&
+        candidate.execution_tier !== 'T0'
+      ) {
+        throw new OpcError(
+          'FORBIDDEN',
+          'Cannot execute CANDIDATE billable step without an active model gateway',
+          {
+            stepId: candidate.step_id,
+            scopeRef: releaseBinding.scopeRef,
+            rolloutId: releaseBinding.rolloutId,
+          },
+        );
+      }
 
-      let effectiveProfiles: readonly ExecutionProfileCandidate[] = profiles;
+      const validatedProfiles: readonly ExecutionProfileCandidate[] =
+        candidate.execution_tier !== 'T0'
+          ? this.#alignProfilesWithLiveGateway(profiles, rawModelDelegate)
+          : profiles;
+
+      let effectiveProfiles: readonly ExecutionProfileCandidate[] = validatedProfiles;
 
       // Decision 2: Authorized Enterprise Memory, Execution RAG & Cognitive Strategy
       if (candidate.execution_tier !== 'T0') {
@@ -3157,7 +3268,7 @@ export class OpcServerBackgroundRuntime {
           selectedWorker,
           availableTools,
           remainingBudgetMicroUsd,
-          profiles,
+          profiles: validatedProfiles,
           requiredStepTier,
           requiredProfileCapabilities,
           requiresToolsForStep,
@@ -3279,25 +3390,6 @@ export class OpcServerBackgroundRuntime {
       };
 
       // Server-owned trusted metering proxies settle real gateway/tool usage immediately on receipt (never trusting agent step outputs)
-      const rawModelDelegate =
-        releaseBinding?.selectedTarget === 'CANDIDATE'
-          ? (this.#canaryModelGateway ?? this.#modelGateway)
-          : this.#modelGateway;
-      if (
-        releaseBinding?.selectedTarget === 'CANDIDATE' &&
-        rawModelDelegate === undefined &&
-        candidate.execution_tier !== 'T0'
-      ) {
-        throw new OpcError(
-          'FORBIDDEN',
-          'Cannot execute CANDIDATE billable step without an active model gateway',
-          {
-            stepId: candidate.step_id,
-            scopeRef: releaseBinding.scopeRef,
-            rolloutId: releaseBinding.rolloutId,
-          },
-        );
-      }
       const baseModelGateway =
         rawModelDelegate !== undefined
           ? releaseBinding !== null
@@ -3338,6 +3430,7 @@ export class OpcServerBackgroundRuntime {
       let actualExecutedModelId: string | null = null;
       const meteredModelGateway: ModelGatewayPort = {
         describe: () => baseModelGateway.describe(),
+        listModels: () => baseModelGateway.listModels?.() ?? [baseModelGateway.describe()],
         invokeStream: async function* (req, signal) {
           if (typeof req.model === 'string' && req.model.trim().length > 0) {
             actualExecutedModelId = req.model.trim();
@@ -3413,6 +3506,7 @@ export class OpcServerBackgroundRuntime {
         mcpGateway: meteredMcpGateway,
         artifactStore: this.#artifactStore,
         ...(this.#actionAdapter !== undefined ? { actionAdapter: this.#actionAdapter } : {}),
+        blockUnconfiguredOutboundDispatch: this.#actionAdapter === undefined,
       });
 
       const expectedPlanVersion = parseSafeIntColumn(
@@ -6825,6 +6919,7 @@ export class OpcServerBackgroundRuntime {
 
   #buildProfileCandidates(
     extraT0Capabilities: readonly string[] = [],
+    modelGatewayOverride: ModelGatewayPort | undefined = this.#modelGateway,
   ): readonly ExecutionProfileCandidate[] {
     if (this.#customProfiles !== undefined && this.#customProfiles.length > 0) {
       return this.#customProfiles;
@@ -6855,9 +6950,9 @@ export class OpcServerBackgroundRuntime {
       },
     ];
 
-    if (this.#modelGateway !== undefined) {
-      if (this.#modelGateway instanceof HttpModelGateway) {
-        for (const entry of this.#modelGateway.getCatalog()) {
+    if (modelGatewayOverride !== undefined) {
+      if (modelGatewayOverride instanceof HttpModelGateway) {
+        for (const entry of modelGatewayOverride.getCatalog()) {
           const capList: string[] = [];
           if (entry.supportsStreaming) {
             capList.push('streaming');
@@ -6882,7 +6977,7 @@ export class OpcServerBackgroundRuntime {
           });
         }
       } else {
-        const listedCaps = this.#modelGateway.listModels?.() ?? [this.#modelGateway.describe()];
+        const listedCaps = modelGatewayOverride.listModels?.() ?? [modelGatewayOverride.describe()];
         for (const caps of listedCaps) {
           const capList: string[] = [];
           if (caps.supportsStreaming) {

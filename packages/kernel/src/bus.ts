@@ -3,6 +3,7 @@ import {
   COMMAND_POLICY_REGISTRY,
   evaluateCommandAuthorization,
   type AgentLifecycle,
+  type CommandPolicySpec,
   type CoreCommandName,
   type TrustedActorContext,
   type TrustedAuthContext,
@@ -225,6 +226,14 @@ function serializeResultJson(value: unknown): string {
   }
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
 function isAgentExecutionRevoked(actor: TrustedActorSnapshot): boolean {
   return (
     actor.kind === 'agent' &&
@@ -276,6 +285,113 @@ export class CommandBus {
 
   get recoveryAuthority(): ExternalRecoveryAuthorityReader | undefined {
     return this.#recoveryAuthority;
+  }
+
+  /**
+   * External recovery authority split-brain fencing (B2 F-008 / F-002 / F-003):
+   * fails closed for protected mutating commands if a failover site lacks its external authority
+   * or holds a stale recovery_epoch / ownership claim.
+   */
+  async #assertExternalRecoveryAuthorityInTx(
+    validCompanyId: CompanyId,
+    guard: CompanyGuardRow,
+    spec: CommandPolicySpec | undefined,
+  ): Promise<void> {
+    if (spec === undefined || !spec.mutating || spec.allowWhenCompanyStopped) {
+      return;
+    }
+    if (this.#recoveryAuthority === undefined) {
+      if (guard.drHandoverTargetId !== null) {
+        throw new OpcError(
+          'FENCING_EPOCH_STALE',
+          `External recovery authority is required for protected mutations on failover site '${guard.drHandoverTargetId}'`,
+          {
+            companyId: validCompanyId,
+            localTargetId: guard.drHandoverTargetId,
+            localRecoveryEpoch: guard.recoveryEpoch,
+          },
+        );
+      }
+      return;
+    }
+
+    const authority = await this.#recoveryAuthority.readAuthorityState(validCompanyId);
+    if (authority.recoveryEpoch > guard.recoveryEpoch) {
+      throw new OpcError(
+        'FENCING_EPOCH_STALE',
+        `Site recovery_epoch (${guard.recoveryEpoch}) has been superseded by external recovery authority epoch (${authority.recoveryEpoch})`,
+        {
+          companyId: validCompanyId,
+          localRecoveryEpoch: guard.recoveryEpoch,
+          authorityRecoveryEpoch: authority.recoveryEpoch,
+          authorityOwnerTargetId: authority.activeOwnerTargetId,
+        },
+      );
+    }
+    if (
+      authority.activeOwnerTargetId !== null &&
+      authority.activeOwnerTargetId !== guard.drHandoverTargetId
+    ) {
+      throw new OpcError(
+        'FENCING_EPOCH_STALE',
+        `External recovery authority active ownership belongs to target '${authority.activeOwnerTargetId}', fencing this site`,
+        {
+          companyId: validCompanyId,
+          localTargetId: guard.drHandoverTargetId,
+          authorityOwnerTargetId: authority.activeOwnerTargetId,
+          authorityOwnerEpoch: authority.activeOwnerEpoch,
+        },
+      );
+    }
+    if (
+      guard.drHandoverTargetId !== null &&
+      (authority.activeOwnerTargetId !== guard.drHandoverTargetId ||
+        authority.activeOwnerEpoch !== guard.recoveryEpoch ||
+        authority.pendingPriorOwnerFencingTargetId === guard.drHandoverTargetId)
+    ) {
+      throw new OpcError(
+        'FENCING_EPOCH_STALE',
+        `Site target '${guard.drHandoverTargetId}' does not hold active external recovery authority ownership at recovery_epoch ${guard.recoveryEpoch}`,
+        {
+          companyId: validCompanyId,
+          localTargetId: guard.drHandoverTargetId,
+          localRecoveryEpoch: guard.recoveryEpoch,
+          authorityOwnerTargetId: authority.activeOwnerTargetId,
+          authorityOwnerEpoch: authority.activeOwnerEpoch,
+        },
+      );
+    }
+  }
+
+  async #lookupCommandReceipt(
+    client: PoolClient,
+    validCompanyId: CompanyId,
+    validActorId: PrincipalId,
+    command: CoreCommandName,
+    normalizedIdempotencyKey: string,
+    requestHash: string,
+  ): Promise<RawReceiptRow | undefined> {
+    const receiptRes = await client.query<RawReceiptRow>(
+      `SELECT id, request_hash, status, result_json, error_code
+       FROM opc.command_receipt
+       WHERE company_id = $1
+         AND principal_id = $2
+         AND operation = $3
+         AND idempotency_key = $4`,
+      [validCompanyId, validActorId, command, normalizedIdempotencyKey],
+    );
+    const existing = receiptRes.rows[0];
+    if (existing !== undefined && existing.request_hash !== requestHash) {
+      throw new OpcError(
+        'IDEMPOTENCY_CONFLICT',
+        `Idempotency key "${normalizedIdempotencyKey}" already used for ${command} with a different payload`,
+        {
+          operation: command,
+          idempotencyKey: normalizedIdempotencyKey,
+        },
+      );
+    }
+    return existing;
   }
 
   async execute<TResult>(
@@ -396,6 +512,13 @@ export class CommandBus {
             ...(authOverrides?.lease !== undefined ? { lease: authOverrides.lease } : {}),
           };
 
+          const shouldTrackReceipt =
+            spec !== undefined && (spec.mutating || normalizedIdempotencyKey !== undefined);
+          const isClarificationSubmission =
+            req.command === 'SubmitStepOutcome' &&
+            isPlainRecord(req.payload) &&
+            req.payload['kind'] === 'request_clarification';
+
           const decision = evaluateCommandAuthorization(authContext);
           if (!decision.allowed) {
             if (decision.code === 'COMPANY_STOPPED' && blockedByReadOnly) {
@@ -404,103 +527,78 @@ export class CommandBus {
                 'Company continuity plan is in READ_ONLY degradation tier',
               );
             }
+
+            // Scoped receipt-only replay for request_clarification after parking released the lease (Batch 1 F-005).
+            const existingLease = authContext.lease;
+            const expectedEpoch = authContext.resource.currentFencingEpoch;
+            if (
+              decision.code === 'FENCING_EPOCH_STALE' &&
+              isClarificationSubmission &&
+              shouldTrackReceipt &&
+              normalizedIdempotencyKey !== undefined &&
+              existingLease !== undefined &&
+              existingLease.active === false &&
+              existingLease.revoked !== true &&
+              existingLease.workerPrincipalId === validActorId &&
+              existingLease.companyId === validCompanyId &&
+              expectedEpoch !== undefined &&
+              Number.isInteger(expectedEpoch) &&
+              expectedEpoch > 0 &&
+              existingLease.fencingEpoch === expectedEpoch
+            ) {
+              const nonLeaseDecision = evaluateCommandAuthorization({
+                ...authContext,
+                lease: {
+                  active: true,
+                  workerPrincipalId: existingLease.workerPrincipalId,
+                  fencingEpoch: existingLease.fencingEpoch,
+                  companyId: existingLease.companyId,
+                  ...(existingLease.revoked !== undefined
+                    ? { revoked: existingLease.revoked }
+                    : {}),
+                },
+              });
+              if (nonLeaseDecision.allowed) {
+                await this.#assertExternalRecoveryAuthorityInTx(validCompanyId, guard, spec);
+                const existing = await this.#lookupCommandReceipt(
+                  client,
+                  validCompanyId,
+                  validActorId,
+                  req.command,
+                  normalizedIdempotencyKey,
+                  requestHash,
+                );
+                if (existing !== undefined && existing.status === 'SUCCEEDED') {
+                  return {
+                    commandId: existing.id,
+                    operation: req.command,
+                    companyId: validCompanyId,
+                    actorPrincipalId: validActorId,
+                    replayed: true,
+                    requestHash,
+                    result: existing.result_json as TResult,
+                  };
+                }
+              }
+            }
+
             throw new OpcError(decision.code, decision.reason);
           }
 
-          // 3b. External recovery authority split-brain fencing (B2 F-008 / F-002 / F-003):
-          // For protected mutating commands (disallowed when stopped), fail closed if a recorded
-          // failover site lacks its external authority, and verify recovery_epoch + ownership
-          // while holding the per-company authority fence across the PostgreSQL COMMIT.
-          if (spec !== undefined && spec.mutating && !spec.allowWhenCompanyStopped) {
-            if (this.#recoveryAuthority === undefined) {
-              if (guard.drHandoverTargetId !== null) {
-                throw new OpcError(
-                  'FENCING_EPOCH_STALE',
-                  `External recovery authority is required for protected mutations on failover site '${guard.drHandoverTargetId}'`,
-                  {
-                    companyId: validCompanyId,
-                    localTargetId: guard.drHandoverTargetId,
-                    localRecoveryEpoch: guard.recoveryEpoch,
-                  },
-                );
-              }
-            } else {
-              const authority = await this.#recoveryAuthority.readAuthorityState(validCompanyId);
-              if (authority.recoveryEpoch > guard.recoveryEpoch) {
-                throw new OpcError(
-                  'FENCING_EPOCH_STALE',
-                  `Site recovery_epoch (${guard.recoveryEpoch}) has been superseded by external recovery authority epoch (${authority.recoveryEpoch})`,
-                  {
-                    companyId: validCompanyId,
-                    localRecoveryEpoch: guard.recoveryEpoch,
-                    authorityRecoveryEpoch: authority.recoveryEpoch,
-                    authorityOwnerTargetId: authority.activeOwnerTargetId,
-                  },
-                );
-              }
-              if (
-                authority.activeOwnerTargetId !== null &&
-                authority.activeOwnerTargetId !== guard.drHandoverTargetId
-              ) {
-                throw new OpcError(
-                  'FENCING_EPOCH_STALE',
-                  `External recovery authority active ownership belongs to target '${authority.activeOwnerTargetId}', fencing this site`,
-                  {
-                    companyId: validCompanyId,
-                    localTargetId: guard.drHandoverTargetId,
-                    authorityOwnerTargetId: authority.activeOwnerTargetId,
-                    authorityOwnerEpoch: authority.activeOwnerEpoch,
-                  },
-                );
-              }
-              if (
-                guard.drHandoverTargetId !== null &&
-                (authority.activeOwnerTargetId !== guard.drHandoverTargetId ||
-                  authority.activeOwnerEpoch !== guard.recoveryEpoch ||
-                  authority.pendingPriorOwnerFencingTargetId === guard.drHandoverTargetId)
-              ) {
-                throw new OpcError(
-                  'FENCING_EPOCH_STALE',
-                  `Site target '${guard.drHandoverTargetId}' does not hold active external recovery authority ownership at recovery_epoch ${guard.recoveryEpoch}`,
-                  {
-                    companyId: validCompanyId,
-                    localTargetId: guard.drHandoverTargetId,
-                    localRecoveryEpoch: guard.recoveryEpoch,
-                    authorityOwnerTargetId: authority.activeOwnerTargetId,
-                    authorityOwnerEpoch: authority.activeOwnerEpoch,
-                  },
-                );
-              }
-            }
-          }
+          // 3b. External recovery authority split-brain fencing (B2 F-008 / F-002 / F-003).
+          await this.#assertExternalRecoveryAuthorityInTx(validCompanyId, guard, spec);
 
       // 4. Idempotency receipt check for mutating commands (and any command specifying idempotencyKey).
-      const shouldTrackReceipt =
-        spec !== undefined && (spec.mutating || normalizedIdempotencyKey !== undefined);
-
       if (shouldTrackReceipt && normalizedIdempotencyKey !== undefined) {
-        const receiptRes = await client.query<RawReceiptRow>(
-          `SELECT id, request_hash, status, result_json, error_code
-           FROM opc.command_receipt
-           WHERE company_id = $1
-             AND principal_id = $2
-             AND operation = $3
-             AND idempotency_key = $4`,
-          [validCompanyId, validActorId, req.command, normalizedIdempotencyKey],
+        const existing = await this.#lookupCommandReceipt(
+          client,
+          validCompanyId,
+          validActorId,
+          req.command,
+          normalizedIdempotencyKey,
+          requestHash,
         );
-
-        const existing = receiptRes.rows[0];
         if (existing !== undefined) {
-          if (existing.request_hash !== requestHash) {
-            throw new OpcError(
-              'IDEMPOTENCY_CONFLICT',
-              `Idempotency key "${normalizedIdempotencyKey}" already used for ${req.command} with a different payload`,
-              {
-                operation: req.command,
-                idempotencyKey: normalizedIdempotencyKey,
-              },
-            );
-          }
           if (existing.status === 'FAILED') {
             throw new OpcError(
               (existing.error_code as OpcErrorCode | null) ?? 'VALIDATION_ERROR',

@@ -89,6 +89,7 @@ export interface RegisterFounderDeskRoutesOptions {
   readonly mcpGateway?: ManagedMcpGateway;
   readonly externalMcpManager?: ExternalMcpManager;
   readonly hasMediaSandbox?: boolean;
+  readonly coordinatorPrincipalId?: PrincipalId;
 }
 
 export type ProposalIntensity = 'light' | 'standard' | 'deep';
@@ -839,6 +840,7 @@ export interface NormalizeProposalOptions {
   readonly liveToolNames?: ReadonlySet<string>;
   readonly liveTools?: readonly LiveToolCatalogEntry[];
   readonly activeRoleRefs?: ReadonlySet<string>;
+  readonly hrAgents?: readonly LiveHrAgentCatalogEntry[];
   readonly serviceContractCaps?: ReadonlySet<string>;
   readonly blockedCapabilities?: ReadonlySet<string>;
   readonly textAttachmentIds?: readonly string[];
@@ -1477,6 +1479,22 @@ export function validateT0ToolArguments(
       }
     }
   } else if (toolName === 'materials.list_and_read') {
+    if (
+      !allowAttachmentBackedT0 &&
+      Object.hasOwn(toolArgs, 'attachmentIds') &&
+      toolArgs['attachmentIds'] !== undefined
+    ) {
+      return {
+        valid: false,
+        reason:
+          'Raw task creation does not bind attachments; upload materials in Founder Workspace to pass attachmentIds to materials.list_and_read',
+        missingFields: [],
+        invalidFields: ['attachmentIds'],
+        issues: [
+          'raw task creation does not bind attachments; upload materials in Founder Workspace to pass attachmentIds to materials.list_and_read',
+        ],
+      };
+    }
     checkStrictToolKeys(toolArgs, new Set(['attachmentIds', 'maxCharsPerFile']), invalidFields, issues);
     const rawAttachmentIds = toolArgs['attachmentIds'];
     if (rawAttachmentIds !== undefined) {
@@ -1925,16 +1943,27 @@ export function normalizeTaskProposal(
       }
     }
 
-    if (
-      requiredRoleRef !== null &&
-      options?.activeRoleRefs !== undefined &&
-      !options.activeRoleRefs.has(requiredRoleRef)
-    ) {
-      pushBlocker({
-        capability: requiredRoleRef,
-        reason: `指定的专业角色「${requiredRoleRef}」当前没有在职激活的数字员工（HR Manifest）。`,
-        alternative: '请在组织与人事管理中聘用并激活对应角色员工，或取消指定角色限制。',
-      });
+    if (requiredRoleRef !== null) {
+      const hasEligibleRoleAgent =
+        options?.hrAgents !== undefined
+          ? options.hrAgents.some((agent) =>
+              isHrAgentEligibleForStep(agent, {
+                executionTier,
+                requiredRoleRef,
+                requiredCapabilities,
+                capabilityRef: resolvedCapabilityRef,
+              }),
+            )
+          : options?.activeRoleRefs !== undefined
+            ? options.activeRoleRefs.has(requiredRoleRef)
+            : true;
+      if (!hasEligibleRoleAgent) {
+        pushBlocker({
+          capability: requiredRoleRef,
+          reason: `指定的专业角色「${requiredRoleRef}」当前没有具备所需授权与能力清单的在职激活数字员工（HR Manifest）。`,
+          alternative: '请在组织与人事管理中聘用并激活具备对应权限与能力的角色员工，或取消指定角色限制。',
+        });
+      }
     }
 
     if (executionTier !== 'T0' && dimensions.length > 0) {
@@ -2031,6 +2060,42 @@ function formatMicroUsdAsUsd(rawMicroUsd: string): string | null {
   return `$0.${frac6.length < 2 ? frac6.padEnd(2, '0') : frac6}`;
 }
 
+const INLINE_SECRET_PATTERN =
+  /(\bBearer\s+\S+|\b(?:sk-[a-zA-Z0-9_-]{8,}|opc_tok_[a-f0-9]{16,})\b|(?:^|[?&\s;,/])(?:access_?token|auth_?token|token|api[-_]?key|apikey|password|passwd|secret|credential|cookie|private[-_]?key)\s*=\s*[^\s&;#]+|[^@\s/:]+:[^@\s]+@)/i;
+
+function redactInlineSecretsFromString(raw: string): string {
+  let out = raw.trim();
+  out = out.replace(/https?:\/\/[^\s"'<>]+/gi, (matchedUrl) => {
+    try {
+      const parsed = new URL(matchedUrl);
+      const hasSecretParts =
+        parsed.username.length > 0 ||
+        parsed.password.length > 0 ||
+        parsed.search.length > 0 ||
+        parsed.hash.length > 0 ||
+        INLINE_SECRET_PATTERN.test(matchedUrl) ||
+        /[0-9a-f]{32,}/i.test(parsed.pathname);
+      if (hasSecretParts) {
+        return parsed.hostname.length > 0
+          ? `${parsed.protocol}//${parsed.host}`
+          : '[redacted-url]';
+      }
+      const pathname = parsed.pathname === '/' && !matchedUrl.endsWith('/') ? '' : parsed.pathname;
+      return `${parsed.protocol}//${parsed.host}${pathname}`;
+    } catch {
+      return '[redacted-url]';
+    }
+  });
+  out = out.replace(/\bBearer\s+\S+/gi, 'Bearer [REDACTED]');
+  out = out.replace(/\b(sk-[a-zA-Z0-9_-]{8,}|opc_tok_[a-f0-9]{16,})\b/gi, '[REDACTED]');
+  out = out.replace(
+    /((?:^|[?&\s;,/])(?:access_?token|auth_?token|token|api[-_]?key|apikey|password|passwd|secret|credential|cookie|private[-_]?key)\s*=\s*)([^\s&;,"']+)/gi,
+    '$1[REDACTED]',
+  );
+  out = out.replace(/[^@\s/:]+:[^@\s]+@/g, '[REDACTED]@');
+  return out;
+}
+
 export function sanitizeTargetRefForBusinessSummary(rawTargetRef: string): string | null {
   const trimmed = rawTargetRef.trim();
   if (trimmed.length === 0) {
@@ -2050,6 +2115,9 @@ export function sanitizeTargetRefForBusinessSummary(rawTargetRef: string): strin
   // Redact obvious tokens/secrets/long hashes
   if (
     /\b(sk-[a-zA-Z0-9_-]{8,}|opc_tok_[a-f0-9]{16,}|Bearer\s+\S+)\b/i.test(trimmed) ||
+    /(?:^|[?&\s;,/])(?:access_?token|auth_?token|token|api[-_]?key|apikey|password|passwd|secret|credential|cookie|private[-_]?key)\s*=/i.test(
+      trimmed,
+    ) ||
     /[0-9a-f]{32,}/i.test(trimmed)
   ) {
     return null;
@@ -2057,7 +2125,7 @@ export function sanitizeTargetRefForBusinessSummary(rawTargetRef: string): strin
   // Strip query strings / fragments / credentials patterns
   const stripped = trimmed
     .replace(/[?#].*$/, '')
-    .replace(/[^@\s]+:[^@\s]+@/g, '')
+    .replace(/[^@\s/:]+:[^@\s]+@/g, '')
     .replace(/\s+/g, ' ')
     .trim();
   if (stripped.length === 0) {
@@ -2066,22 +2134,201 @@ export function sanitizeTargetRefForBusinessSummary(rawTargetRef: string): strin
   return stripped.length > 64 ? `${stripped.slice(0, 61)}...` : stripped;
 }
 
-function describeCapabilityInChinese(capabilityRef: string): string {
-  const lower = capabilityRef.toLowerCase();
-  if (lower.includes('mail') || lower.includes('email')) {
-    return '发送外部邮件';
+export function sanitizeApprovalDestinationForPublicView(
+  raw: string | null | undefined,
+  fallback?: string,
+): string {
+  const sanitizeCandidate = (
+    candidate: string | null | undefined,
+  ): { readonly value: string | null; readonly rejectedSecret: boolean } => {
+    if (typeof candidate !== 'string') {
+      return { value: null, rejectedSecret: false };
+    }
+    const trimmed = candidate.trim();
+    if (trimmed.length === 0) {
+      return { value: null, rejectedSecret: false };
+    }
+    const looksSecretBearing =
+      INLINE_SECRET_PATTERN.test(trimmed) || /[0-9a-f]{32,}/i.test(trimmed);
+
+    if (/^https?:\/\//i.test(trimmed)) {
+      try {
+        const parsed = new URL(trimmed);
+        const hasCredentialOrQueryOrSecret =
+          parsed.username.length > 0 ||
+          parsed.password.length > 0 ||
+          parsed.search.length > 0 ||
+          parsed.hash.length > 0 ||
+          looksSecretBearing;
+        if (!hasCredentialOrQueryOrSecret && parsed.hostname.length > 0) {
+          const pathname = parsed.pathname === '/' && !trimmed.endsWith('/') ? '' : parsed.pathname;
+          return {
+            value: `${parsed.protocol}//${parsed.host}${pathname}`.slice(0, 240),
+            rejectedSecret: false,
+          };
+        }
+        const hostOnly = sanitizeTargetRefForBusinessSummary(trimmed);
+        if (hostOnly !== null && !INLINE_SECRET_PATTERN.test(hostOnly)) {
+          return { value: hostOnly, rejectedSecret: false };
+        }
+        return { value: null, rejectedSecret: true };
+      } catch {
+        return { value: null, rejectedSecret: true };
+      }
+    }
+
+    const summaryClean = sanitizeTargetRefForBusinessSummary(trimmed);
+    if (summaryClean === null) {
+      return { value: null, rejectedSecret: looksSecretBearing };
+    }
+    if (INLINE_SECRET_PATTERN.test(summaryClean)) {
+      return { value: null, rejectedSecret: true };
+    }
+    return { value: summaryClean, rejectedSecret: false };
+  };
+
+  const primary = sanitizeCandidate(raw);
+  if (primary.value !== null) {
+    return primary.value;
   }
+  if (primary.rejectedSecret) {
+    return '[redacted-destination]';
+  }
+  const fb = sanitizeCandidate(fallback);
+  if (fb.value !== null) {
+    return fb.value;
+  }
+  if (fb.rejectedSecret) {
+    return '[redacted-destination]';
+  }
+  return '';
+}
+
+const PAYMENT_CAPABILITY_NAMESPACES = new Set([
+  'payment',
+  'payments',
+  'billing',
+  'payout',
+  'transfer',
+  'invoice',
+  'charge',
+  'refund',
+  'treasury',
+  'finance',
+]);
+const EMAIL_CAPABILITY_NAMESPACES = new Set(['email', 'mail', 'smtp', 'gmail', 'outlook']);
+const FILE_CAPABILITY_NAMESPACES = new Set(['file', 'files', 'fs', 'patch', 'diff', 'repo', 'git']);
+const PUBLISH_CAPABILITY_NAMESPACES = new Set([
+  'publish',
+  'post',
+  'social',
+  'deploy',
+  'release',
+  'blog',
+  'tweet',
+  'xiaohongshu',
+]);
+const GENERIC_TRANSPORT_CAPABILITY_NAMESPACES = new Set(['webhook', 'http', 'api']);
+
+export function classifyApprovalCapabilityKind(
+  capabilityRef: string,
+  params?: Record<string, unknown>,
+): 'payment' | 'file_diff' | 'email' | 'publish' | 'generic' {
+  const lower = capabilityRef.trim().toLowerCase();
+  const prefix = lower.split(/[.:/]/)[0] ?? '';
+
+  if (PAYMENT_CAPABILITY_NAMESPACES.has(prefix)) {
+    return 'payment';
+  }
+  if (EMAIL_CAPABILITY_NAMESPACES.has(prefix)) {
+    return 'email';
+  }
+  if (FILE_CAPABILITY_NAMESPACES.has(prefix)) {
+    return 'file_diff';
+  }
+  if (PUBLISH_CAPABILITY_NAMESPACES.has(prefix)) {
+    return 'publish';
+  }
+  if (GENERIC_TRANSPORT_CAPABILITY_NAMESPACES.has(prefix)) {
+    return 'generic';
+  }
+
   if (
     lower.includes('pay') ||
     lower.includes('transfer') ||
     lower.includes('billing') ||
     lower.includes('invoice') ||
-    lower.includes('charge')
+    lower.includes('charge') ||
+    lower.includes('payout') ||
+    lower.includes('refund')
   ) {
+    return 'payment';
+  }
+  if (
+    lower.includes('file') ||
+    lower.includes('patch') ||
+    lower.includes('diff') ||
+    lower.includes('write') ||
+    lower.includes('edit')
+  ) {
+    return 'file_diff';
+  }
+  if (lower.includes('mail') || lower.includes('email') || lower.includes('smtp')) {
+    return 'email';
+  }
+  if (
+    lower.includes('publish') ||
+    lower.includes('post') ||
+    lower.includes('deploy') ||
+    lower.includes('release') ||
+    lower.includes('social') ||
+    lower.includes('tweet') ||
+    lower.includes('blog') ||
+    lower.includes('xiaohongshu')
+  ) {
+    return 'publish';
+  }
+
+  if (params !== undefined) {
+    if (
+      typeof params['diff'] === 'string' ||
+      typeof params['patch'] === 'string' ||
+      ((typeof params['targetPath'] === 'string' ||
+        typeof params['filePath'] === 'string' ||
+        typeof params['path'] === 'string') &&
+        typeof params['content'] === 'string')
+    ) {
+      return 'file_diff';
+    }
+    if (
+      typeof params['subject'] === 'string' &&
+      (typeof params['recipient'] === 'string' || typeof params['to'] === 'string')
+    ) {
+      return 'email';
+    }
+  }
+
+  return 'generic';
+}
+
+function describeCapabilityInChinese(capabilityRef: string): string {
+  const kind = classifyApprovalCapabilityKind(capabilityRef);
+  if (kind === 'payment') {
     return '执行外部资金或账单操作';
   }
-  if (lower.includes('deploy') || lower.includes('release') || lower.includes('publish')) {
+  if (kind === 'email') {
+    return '发送外部邮件';
+  }
+  if (kind === 'file_diff') {
+    return '修改外部或工作区文件';
+  }
+  if (kind === 'publish') {
     return '执行外部发布或上线操作';
+  }
+  const lower = capabilityRef.trim().toLowerCase();
+  const prefix = lower.split(/[.:/]/)[0] ?? '';
+  if (GENERIC_TRANSPORT_CAPABILITY_NAMESPACES.has(prefix)) {
+    return '调用外部服务接口';
   }
   if (lower.includes('delete') || lower.includes('remove') || lower.includes('purge')) {
     return '执行高风险删除操作';
@@ -2119,7 +2366,31 @@ export function buildApprovalBusinessSummary(input: {
 }
 
 const SECRET_PREVIEW_KEY_REGEX =
-  /(token|secret|password|passwd|api[-_]?key|credential|auth|cookie|private[-_]?key)/i;
+  /(token|secret|password|passwd|api[-_]?key|apikey|credential|auth|cookie|private[-_]?key)/i;
+
+function redactSensitivePreviewValue(value: unknown, depth = 0): unknown {
+  if (depth > 6) {
+    return '[...]';
+  }
+  if (typeof value === 'string') {
+    return redactInlineSecretsFromString(value);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redactSensitivePreviewValue(item, depth + 1));
+  }
+  if (isRecord(value)) {
+    const redacted: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      if (SECRET_PREVIEW_KEY_REGEX.test(key)) {
+        redacted[key] = '[REDACTED]';
+      } else {
+        redacted[key] = redactSensitivePreviewValue(entry, depth + 1);
+      }
+    }
+    return redacted;
+  }
+  return value;
+}
 
 function pickPreviewString(
   params: Record<string, unknown>,
@@ -2129,7 +2400,7 @@ function pickPreviewString(
   for (const key of keys) {
     const val = params[key];
     if (typeof val === 'string' && val.trim().length > 0) {
-      const cleaned = val.trim();
+      const cleaned = redactInlineSecretsFromString(val);
       return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 3)}...` : cleaned;
     }
   }
@@ -2137,19 +2408,22 @@ function pickPreviewString(
 }
 
 function formatPreviewScalar(val: unknown): string {
-  if (typeof val === 'string') {
-    const clean = val.trim();
+  const safeVal = redactSensitivePreviewValue(val);
+  if (typeof safeVal === 'string') {
+    const clean = safeVal.trim();
     return clean.length > 200 ? `${clean.slice(0, 197)}...` : clean;
   }
-  if (typeof val === 'number' || typeof val === 'boolean') {
-    return String(val);
+  if (typeof safeVal === 'number' || typeof safeVal === 'boolean') {
+    return String(safeVal);
   }
-  if (Array.isArray(val)) {
-    const text = val.map((item) => (typeof item === 'string' ? item : JSON.stringify(item))).join('、');
+  if (Array.isArray(safeVal)) {
+    const text = safeVal
+      .map((item) => (typeof item === 'string' ? item : JSON.stringify(item)))
+      .join('、');
     return text.length > 200 ? `${text.slice(0, 197)}...` : text;
   }
-  if (isRecord(val)) {
-    const text = JSON.stringify(val);
+  if (isRecord(safeVal)) {
+    const text = JSON.stringify(safeVal);
     return text.length > 200 ? `${text.slice(0, 197)}...` : text;
   }
   return '';
@@ -2269,7 +2543,6 @@ export function buildApprovalBusinessPreview(input: {
   readonly reviewRef: string;
   readonly estimatedCostMicroUsd: string;
 }): ApprovalBusinessPreview {
-  const lower = input.capabilityRef.toLowerCase();
   const params = input.params;
   const summary = buildApprovalBusinessSummary({
     capabilityRef: input.capabilityRef,
@@ -2277,55 +2550,11 @@ export function buildApprovalBusinessPreview(input: {
     estimatedCostMicroUsd: input.estimatedCostMicroUsd,
   });
 
-  const isDeclaredPayment =
-    lower.includes('pay') ||
-    lower.includes('transfer') ||
-    lower.includes('billing') ||
-    lower.includes('invoice') ||
-    lower.includes('charge') ||
-    lower.includes('payout') ||
-    lower.includes('refund');
-  const isDeclaredFileDiff =
-    lower.includes('file') ||
-    lower.includes('patch') ||
-    lower.includes('diff') ||
-    lower.includes('write') ||
-    lower.includes('edit');
-  const isDeclaredEmail =
-    lower.includes('mail') ||
-    lower.includes('email') ||
-    lower.includes('smtp');
-  const isDeclaredPublish =
-    lower.includes('publish') ||
-    lower.includes('post') ||
-    lower.includes('deploy') ||
-    lower.includes('release') ||
-    lower.includes('social') ||
-    lower.includes('tweet') ||
-    lower.includes('blog') ||
-    lower.includes('xiaohongshu');
-  const hasDeclaredKind =
-    isDeclaredPayment || isDeclaredFileDiff || isDeclaredEmail || isDeclaredPublish;
-
-  const isPayment = isDeclaredPayment;
-  const isFileDiff =
-    !isPayment &&
-    (isDeclaredFileDiff ||
-      (!hasDeclaredKind &&
-        (typeof params['diff'] === 'string' ||
-          typeof params['patch'] === 'string' ||
-          ((typeof params['targetPath'] === 'string' ||
-            typeof params['filePath'] === 'string' ||
-            typeof params['path'] === 'string') &&
-            typeof params['content'] === 'string'))));
-  const isEmail =
-    !isPayment &&
-    !isFileDiff &&
-    (isDeclaredEmail ||
-      (!hasDeclaredKind &&
-        typeof params['subject'] === 'string' &&
-        (typeof params['recipient'] === 'string' || typeof params['to'] === 'string')));
-  const isPublish = !isPayment && !isFileDiff && !isEmail && isDeclaredPublish;
+  const classifiedKind = classifyApprovalCapabilityKind(input.capabilityRef, params);
+  const isPayment = classifiedKind === 'payment';
+  const isFileDiff = classifiedKind === 'file_diff';
+  const isEmail = classifiedKind === 'email';
+  const isPublish = classifiedKind === 'publish';
 
   if (isPayment) {
     const recipientKeys = ['recipient', 'payee', 'to', 'merchant', 'account', 'vendor'] as const;
@@ -2337,18 +2566,21 @@ export function buildApprovalBusinessPreview(input: {
       }
       const val = params[key];
       if (typeof val === 'string' && val.trim().length > 0) {
-        const cleaned = val.trim();
-        recipientValues.push(cleaned.length > 240 ? `${cleaned.slice(0, 237)}...` : cleaned);
+        recipientValues.push(val.trim());
       } else {
         hasInvalidRecipient = true;
       }
     }
     const distinctRecipients = [...new Set(recipientValues)];
     const recipientConflict = distinctRecipients.length > 1;
-    const recipient =
+    const selectedRecipient =
       !recipientConflict && !hasInvalidRecipient && distinctRecipients.length === 1
         ? distinctRecipients[0]!
         : '';
+    const recipient =
+      selectedRecipient.length > 240
+        ? `${selectedRecipient.slice(0, 237)}...`
+        : selectedRecipient;
 
     const amountKeys = ['amountMicroUsd', 'amount', 'price', 'total'] as const;
     const parsedAmounts: Array<{
@@ -2477,10 +2709,11 @@ export function buildApprovalBusinessPreview(input: {
   }
 
   if (isFileDiff) {
-    const targetPath =
-      pickPreviewString(params, ['targetPath', 'filePath', 'path', 'file'], 300) ||
-      sanitizeTargetRefForBusinessSummary(input.targetRef) ||
-      input.businessKey;
+    const rawTargetPath = pickPreviewString(params, ['targetPath', 'filePath', 'path', 'file'], 300);
+    const targetPath = sanitizeApprovalDestinationForPublicView(
+      rawTargetPath.length > 0 ? rawTargetPath : input.targetRef,
+      input.businessKey,
+    );
     const diffPreview =
       pickPreviewString(params, ['diff', 'patch', 'content', 'newContent', 'text'], 2_000) ||
       '（无文本变更预览）';
@@ -2499,10 +2732,11 @@ export function buildApprovalBusinessPreview(input: {
   }
 
   if (isEmail) {
-    const recipient =
-      pickPreviewString(params, ['recipient', 'to', 'email', 'recipients'], 240) ||
-      sanitizeTargetRefForBusinessSummary(input.targetRef) ||
-      input.businessKey;
+    const rawRecipient = pickPreviewString(params, ['recipient', 'to', 'email', 'recipients'], 240);
+    const recipient = sanitizeApprovalDestinationForPublicView(
+      rawRecipient.length > 0 ? rawRecipient : input.targetRef,
+      input.businessKey,
+    );
     const subject = pickPreviewString(params, ['subject', 'title'], 300) || '（无邮件主题）';
     const bodyPreview =
       pickPreviewString(params, ['body', 'text', 'content', 'message', 'html'], 2_000) ||
@@ -2523,10 +2757,15 @@ export function buildApprovalBusinessPreview(input: {
   }
 
   if (isPublish) {
-    const channel =
-      pickPreviewString(params, ['channel', 'platform', 'site', 'target', 'targetRef'], 200) ||
-      sanitizeTargetRefForBusinessSummary(input.targetRef) ||
-      input.businessKey;
+    const rawChannel = pickPreviewString(
+      params,
+      ['channel', 'platform', 'site', 'target', 'targetRef'],
+      200,
+    );
+    const channel = sanitizeApprovalDestinationForPublicView(
+      rawChannel.length > 0 ? rawChannel : input.targetRef,
+      input.businessKey,
+    );
     const pubTitle =
       pickPreviewString(params, ['title', 'headline', 'name', 'subject'], 300) ||
       describeCapabilityInChinese(input.capabilityRef);
@@ -2549,7 +2788,7 @@ export function buildApprovalBusinessPreview(input: {
   }
 
   const fields: ApprovalBusinessPreviewField[] = [];
-  const cleanTarget = sanitizeTargetRefForBusinessSummary(input.targetRef) ?? input.businessKey;
+  const cleanTarget = sanitizeApprovalDestinationForPublicView(input.targetRef, input.businessKey);
   if (cleanTarget.length > 0) {
     fields.push({ label: '作用对象', value: cleanTarget });
   }
@@ -2834,6 +3073,67 @@ function summarizeExternalCapabilitiesForDesk(
   return '已连接外部业务自动化工具（涉及账号登录、平台后台配置或线上发布时，请明确标注需负责人配合或拍板确认的环节）';
 }
 
+export const FOUNDER_DESK_COORDINATOR_SERVICE_NAME = 'Founder Desk Coordinator';
+
+/**
+ * Resolves (or atomically provisions when unconfigured) the dedicated active service
+ * principal used to author and propose Founder Desk plan revisions.
+ */
+export async function resolveAuthenticatedCoordinatorPrincipalInTx(
+  client: PoolClient,
+  targetCompanyId: CompanyId,
+  humanCallerId: PrincipalId,
+  configuredCoordinatorId?: PrincipalId,
+): Promise<PrincipalId | null> {
+  if (configuredCoordinatorId !== undefined) {
+    const res = await client.query<{ readonly id: string }>(
+      `SELECT id
+       FROM opc.principal
+       WHERE company_id = $1
+         AND id = $2
+         AND active = true
+         AND kind = 'service'
+         AND id <> $3
+       LIMIT 1`,
+      [targetCompanyId, configuredCoordinatorId, humanCallerId],
+    );
+    return res.rows[0] !== undefined ? principalId(res.rows[0].id) : null;
+  }
+
+  await client.query(
+    `SELECT pg_advisory_xact_lock(hashtext($1::text || ':founder_desk_coordinator'))`,
+    [targetCompanyId],
+  );
+  const existingRes = await client.query<{ readonly id: string }>(
+    `SELECT id
+     FROM opc.principal
+     WHERE company_id = $1
+       AND active = true
+       AND kind = 'service'
+       AND name = $2
+       AND id <> $3
+     ORDER BY created_at ASC, id ASC
+     LIMIT 1`,
+    [targetCompanyId, FOUNDER_DESK_COORDINATOR_SERVICE_NAME, humanCallerId],
+  );
+  if (existingRes.rows[0] !== undefined) {
+    return principalId(existingRes.rows[0].id);
+  }
+
+  const newCoordinatorId = principalId(randomUUID());
+  await client.query(
+    `INSERT INTO opc.principal (company_id, id, kind, name, active)
+     VALUES ($1, $2, 'service', $3, true)`,
+    [targetCompanyId, newCoordinatorId, FOUNDER_DESK_COORDINATOR_SERVICE_NAME],
+  );
+  await client.query(
+    `INSERT INTO opc.grant_record (company_id, id, principal_id, issuer_id, permission, purpose)
+     VALUES ($1, $2, $3, $4, 'view.query', 'founder_desk.coordinator')`,
+    [targetCompanyId, randomUUID(), newCoordinatorId, humanCallerId],
+  );
+  return newCoordinatorId;
+}
+
 export interface LiveToolCatalogEntry {
   readonly name: string;
   readonly riskTier: string;
@@ -2849,6 +3149,8 @@ export interface LiveHrAgentCatalogEntry {
   readonly missionRef: string;
   readonly orgId: string | null;
   readonly allowedOperations: readonly string[];
+  readonly permissions: readonly string[];
+  readonly pinnedDependencyRefs: readonly string[];
 }
 
 export interface LiveCapabilityCatalog {
@@ -2858,6 +3160,89 @@ export interface LiveCapabilityCatalog {
   readonly activeRoleRefs: ReadonlySet<string>;
   readonly serviceContractCaps: readonly string[];
   readonly blockedCapabilities: readonly string[];
+}
+
+function isCanaryScopePathCapabilityForCatalog(capabilityRef: string): boolean {
+  const trimmed = capabilityRef.trim();
+  return (
+    trimmed.startsWith('packages/') ||
+    trimmed.startsWith('apps/') ||
+    trimmed.endsWith('.ts') ||
+    trimmed.endsWith('.tsx') ||
+    trimmed.endsWith('.js')
+  );
+}
+
+/**
+ * Matches runtime `#selectQualifiedExecutor` (`evaluateWorkerFit`) for manifest-bound HR agents:
+ * checks tier kernel grants (`step.claim`, `step.result.submit`, `view.query`, and non-T0
+ * `org.request.route`), `requiredRoleRef`, and required capabilities against `allowedOperations`,
+ * exact grants, and `pinnedDependencyRefs`.
+ */
+export function isHrAgentEligibleForStep(
+  agent: LiveHrAgentCatalogEntry,
+  step: {
+    readonly executionTier: ExecutionTier;
+    readonly requiredRoleRef?: string | null;
+    readonly requiredCapabilities?: readonly string[];
+    readonly capabilityRef?: string | null;
+  },
+): boolean {
+  const grantedPerms = new Set(agent.permissions);
+  const requiredKernelPerms =
+    step.executionTier === 'T0'
+      ? (['step.claim', 'step.result.submit', 'view.query'] as const)
+      : (['step.claim', 'step.result.submit', 'view.query', 'org.request.route'] as const);
+  if (requiredKernelPerms.some((perm) => !grantedPerms.has(perm))) {
+    return false;
+  }
+
+  const requiredRoleRef =
+    typeof step.requiredRoleRef === 'string' && step.requiredRoleRef.trim().length > 0
+      ? step.requiredRoleRef.trim()
+      : null;
+  if (requiredRoleRef !== null && agent.roleRef.trim() !== requiredRoleRef) {
+    return false;
+  }
+
+  const reqCaps: string[] = [];
+  for (const cap of step.requiredCapabilities ?? []) {
+    const trimmed = cap.trim();
+    if (trimmed.length > 0 && !reqCaps.includes(trimmed)) {
+      reqCaps.push(trimmed);
+    }
+  }
+  const effectiveCap =
+    typeof step.capabilityRef === 'string' && step.capabilityRef.trim().length > 0
+      ? step.capabilityRef.trim()
+      : null;
+  if (
+    effectiveCap !== null &&
+    !isCanaryScopePathCapabilityForCatalog(effectiveCap) &&
+    !reqCaps.includes(effectiveCap)
+  ) {
+    reqCaps.push(effectiveCap);
+  }
+
+  if (reqCaps.length > 0) {
+    const pinnedDeps = new Set(agent.pinnedDependencyRefs);
+    for (const cap of reqCaps) {
+      const permitted =
+        grantedPerms.has(cap) ||
+        pinnedDeps.has(cap) ||
+        agent.allowedOperations.some(
+          (op) =>
+            op === '*' ||
+            op === cap ||
+            (op.endsWith('.*') && cap.startsWith(op.slice(0, -1))),
+        );
+      if (!permitted) {
+        return false;
+      }
+    }
+  }
+
+  return true;
 }
 
 export async function listRawGatewayTools(
@@ -2962,6 +3347,8 @@ export async function loadLiveCapabilityCatalogInTx(
     readonly role_ref: string;
     readonly mission_ref: string;
     readonly allowed_operations_json: unknown;
+    readonly pinned_dependencies_json: unknown;
+    readonly permissions: readonly string[] | null;
   }>(
     `SELECT
        p.id AS principal_id,
@@ -2969,11 +3356,21 @@ export async function loadLiveCapabilityCatalogInTx(
        p.org_id,
        abv.role_ref,
        abv.mission_ref,
-       amv.allowed_operations_json
+       amv.allowed_operations_json,
+       amv.pinned_dependencies_json,
+       COALESCE(
+         ARRAY_AGG(DISTINCT g.permission) FILTER (WHERE g.permission IS NOT NULL),
+         ARRAY[]::text[]
+       ) AS permissions
      FROM opc.agent_instance_binding aib
      JOIN opc.principal p
        ON p.company_id = aib.company_id
       AND p.id = aib.principal_id
+     LEFT JOIN opc.grant_record g
+       ON g.company_id = p.company_id
+      AND g.principal_id = p.id
+      AND g.revoked_at IS NULL
+      AND (g.expires_at IS NULL OR g.expires_at > clock_timestamp())
      JOIN opc.agent_manifest_version amv
        ON amv.company_id = aib.company_id
       AND amv.id = aib.manifest_version_id
@@ -2983,10 +3380,19 @@ export async function loadLiveCapabilityCatalogInTx(
      WHERE aib.company_id = $1
        AND aib.revoked_at IS NULL
        AND p.active = true
-       AND p.claims_blocked = false
+       AND COALESCE(p.claims_blocked, false) = false
        AND p.kind = 'agent'
        AND p.agent_lifecycle = 'ACTIVE'
        AND amv.state IN ('ACTIVE', 'TRIAL')
+     GROUP BY
+       p.id,
+       p.name,
+       p.org_id,
+       p.created_at,
+       abv.role_ref,
+       abv.mission_ref,
+       amv.allowed_operations_json,
+       amv.pinned_dependencies_json
      ORDER BY p.created_at ASC, p.id ASC`,
     [targetCompanyId],
   );
@@ -2996,15 +3402,34 @@ export async function loadLiveCapabilityCatalogInTx(
           (item): item is string => typeof item === 'string' && item.trim().length > 0,
         )
       : [];
-    hrAgents.push({
+    const pinnedDependencyRefs: string[] = [];
+    if (Array.isArray(row.pinned_dependencies_json)) {
+      for (const item of row.pinned_dependencies_json) {
+        if (typeof item === 'string' && item.trim().length > 0) {
+          pinnedDependencyRefs.push(item.trim());
+        } else if (isRecord(item) && typeof item['id'] === 'string' && item['id'].trim().length > 0) {
+          pinnedDependencyRefs.push(item['id'].trim());
+        }
+      }
+    }
+    const permissions = Array.isArray(row.permissions)
+      ? row.permissions.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+      : [];
+    const entry: LiveHrAgentCatalogEntry = {
       principalId: row.principal_id,
       name: row.name,
       roleRef: row.role_ref,
       missionRef: row.mission_ref,
       orgId: row.org_id,
       allowedOperations,
-    });
-    if (row.role_ref.trim().length > 0) {
+      permissions,
+      pinnedDependencyRefs,
+    };
+    hrAgents.push(entry);
+    if (
+      row.role_ref.trim().length > 0 &&
+      isHrAgentEligibleForStep(entry, { executionTier: 'T1' })
+    ) {
       activeRoleRefs.add(row.role_ref.trim());
     }
   }
@@ -3121,7 +3546,6 @@ interface FounderDeskContextProjection {
   readonly ticketActorPrincipalId: PrincipalId | null;
   readonly reconcilerPrincipalId: PrincipalId | null;
   readonly settlerPrincipalId: PrincipalId | null;
-  readonly replanProposerPrincipalId: PrincipalId | null;
 }
 
 function buildFounderDeskSystemPrompt(params: {
@@ -3196,10 +3620,13 @@ function buildFounderDeskSystemPrompt(params: {
 
   lines.push('');
   lines.push('[ACTIVE_HR_AGENTS]');
-  if (projection.liveCatalog.hrAgents.length === 0) {
+  const eligiblePromptHrAgents = projection.liveCatalog.hrAgents.filter((agent) =>
+    projection.liveCatalog.activeRoleRefs.has(agent.roleRef.trim()),
+  );
+  if (eligiblePromptHrAgents.length === 0) {
     lines.push('- 当前未配置已编译启用的人事专岗角色（steps[].requiredRoleRef 请保持 null）。');
   } else {
-    for (const agent of projection.liveCatalog.hrAgents) {
+    for (const agent of eligiblePromptHrAgents) {
       const opsSummary =
         agent.allowedOperations.length > 0
           ? ` | 允许操作：${agent.allowedOperations.slice(0, 6).join(', ')}`
@@ -3521,6 +3948,7 @@ export function registerFounderDeskRoutes(
     mcpGateway,
     externalMcpManager,
     hasMediaSandbox,
+    coordinatorPrincipalId,
   } = options;
   const inFlightTurns = new Set<string>();
 
@@ -5254,6 +5682,7 @@ async function filterAndProjectDiagnosticSourcesInTx(
           serviceContractCaps: new Set(liveCatalog.serviceContractCaps),
           blockedCapabilities: new Set(liveCatalog.blockedCapabilities),
           activeRoleRefs: liveCatalog.activeRoleRefs,
+          hrAgents: liveCatalog.hrAgents,
         });
         return {
           result: { proposal },
@@ -5539,6 +5968,7 @@ async function filterAndProjectDiagnosticSourcesInTx(
                   serviceContractCaps: new Set(liveCatalog.serviceContractCaps),
                   blockedCapabilities: new Set(liveCatalog.blockedCapabilities),
                   activeRoleRefs: liveCatalog.activeRoleRefs,
+                  hrAgents: liveCatalog.hrAgents,
                   textAttachmentIds: textAtts,
                 },
               );
@@ -6095,6 +6525,7 @@ async function filterAndProjectDiagnosticSourcesInTx(
     const persistThreadCompletion = async (
       res: FounderDeskChatResponse,
       focusedStepTitleValue: string | null,
+      authorPrincipalIdForAssistant: PrincipalId | null = null,
     ): Promise<FounderDeskChatResponse> => {
       const publicPlanRevision =
         res.planRevision !== undefined && res.planRevision !== null
@@ -6199,13 +6630,17 @@ async function filterAndProjectDiagnosticSourcesInTx(
           metaJson['clarificationAnsweredId'] = res.clarificationAnsweredId;
         }
 
+        const persistedAuthorId =
+          res.mode === 'plan_revision' && authorPrincipalIdForAssistant !== null
+            ? authorPrincipalIdForAssistant
+            : null;
         await client.query(
           `INSERT INTO opc.conversation_message (
              company_id, id, thread_id, seq_no, role, author_principal_id, content,
              mode, request_id, request_digest, turn_state, meta_json
            ) VALUES (
-             $1, $2, $3, $4, 'assistant', NULL, $5,
-             $6, $7, NULL, 'COMPLETED', $8::jsonb
+             $1, $2, $3, $4, 'assistant', $5, $6,
+             $7, $8, NULL, 'COMPLETED', $9::jsonb
            )
            ON CONFLICT (company_id, thread_id, request_id, role) WHERE request_id IS NOT NULL
            DO NOTHING`,
@@ -6214,6 +6649,7 @@ async function filterAndProjectDiagnosticSourcesInTx(
             msgId,
             authorizedThread.id,
             assistantSeq,
+            persistedAuthorId,
             res.reply,
             res.mode,
             body.requestId,
@@ -7263,20 +7699,6 @@ async function filterAndProjectDiagnosticSourcesInTx(
           const settlerPrincipalId =
             settlerRes.rows[0] !== undefined ? principalId(settlerRes.rows[0].id) : null;
 
-          const replanProposerRes = await tx.client.query<{ readonly id: string }>(
-            `SELECT id
-             FROM opc.principal
-             WHERE company_id = $1
-               AND active = true
-               AND kind = 'service'
-               AND id <> $2
-             ORDER BY CASE WHEN name LIKE 'T0%' THEN 0 ELSE 1 END, created_at ASC, id ASC
-             LIMIT 1`,
-            [tx.companyId, auth.principalId],
-          );
-          const replanProposerPrincipalId =
-            replanProposerRes.rows[0] !== undefined ? principalId(replanProposerRes.rows[0].id) : null;
-
           return {
             result: {
               companyName,
@@ -7302,7 +7724,6 @@ async function filterAndProjectDiagnosticSourcesInTx(
               ticketActorPrincipalId,
               reconcilerPrincipalId,
               settlerPrincipalId,
-              replanProposerPrincipalId,
             },
             targetType: 'company',
             targetId: tx.companyId,
@@ -8120,6 +8541,7 @@ async function filterAndProjectDiagnosticSourcesInTx(
       let resolvedReply = parsedOutput.reply;
       let normalizedProposal: NormalizedProposal | null = null;
       let resolvedPlanRevision: PlanRevisionProposalView | null = null;
+      let resolvedCoordinatorPrincipalId: PrincipalId | null = null;
       let resolvedTaskControl: TaskControlSuggestionView | null = null;
       let resolvedApprovalGuidance: ApprovalGuidanceItemView[] = [];
       let resolvedClarificationId: string | undefined;
@@ -8140,6 +8562,7 @@ async function filterAndProjectDiagnosticSourcesInTx(
             serviceContractCaps: new Set(projection.liveCatalog.serviceContractCaps),
             blockedCapabilities: new Set(projection.liveCatalog.blockedCapabilities),
             activeRoleRefs: projection.liveCatalog.activeRoleRefs,
+            hrAgents: projection.liveCatalog.hrAgents,
             textAttachmentIds: projection.textAttachmentIds,
           },
         );
@@ -8210,6 +8633,24 @@ async function filterAndProjectDiagnosticSourcesInTx(
         ) {
           resolvedMode = 'status_answer';
         } else {
+          resolvedCoordinatorPrincipalId = await withTransaction(
+            pool,
+            async (client) =>
+              await resolveAuthenticatedCoordinatorPrincipalInTx(
+                client,
+                auth.companyId,
+                auth.principalId,
+                coordinatorPrincipalId,
+              ),
+          );
+          if (resolvedCoordinatorPrincipalId === null) {
+            throw new OpcError(
+              'SEPARATION_OF_DUTIES_VIOLATION',
+              'Authenticated Founder Desk coordinator service principal is missing, inactive, or conflicts with caller',
+              coordinatorPrincipalId !== undefined ? { coordinatorPrincipalId } : undefined,
+            );
+          }
+
           const activeStepByKey = new Map(focusedTask.steps.map((s) => [s.stepKey, s]));
           const terminalStepStatuses = new Set<StepStatus>([
             'SUCCEEDED',
@@ -8328,6 +8769,8 @@ async function filterAndProjectDiagnosticSourcesInTx(
               }
             }
 
+            const hasExplicitDepIdxs = Array.isArray(s.dependsOnStepIndexes);
+            const hasExplicitDepKeys = Array.isArray(s.dependsOnStepKeys);
             const validDepIdxs = (s.dependsOnStepIndexes ?? []).filter(
               (depIdx) => Number.isInteger(depIdx) && depIdx >= 0 && depIdx < rawAddSteps.length && depIdx !== idx,
             );
@@ -8340,10 +8783,10 @@ async function filterAndProjectDiagnosticSourcesInTx(
                   addedKeysSet.has(depKey)),
             );
             if (
+              !hasExplicitDepIdxs &&
+              !hasExplicitDepKeys &&
               rawAddSteps.length === 1 &&
               !wantsT0 &&
-              validDepKeys.length === 0 &&
-              validDepIdxs.length === 0 &&
               reuseSet.size > 0
             ) {
               for (const reusedKey of reuseSet) {
@@ -8357,6 +8800,8 @@ async function filterAndProjectDiagnosticSourcesInTx(
                 }
               }
             }
+            const inferredDepKeysAdded =
+              !hasExplicitDepIdxs && !hasExplicitDepKeys && validDepKeys.length > 0;
             if (s.stepKey !== undefined && !activeStepByKey.has(s.stepKey)) {
               addedKeysSet.add(s.stepKey);
             }
@@ -8366,11 +8811,28 @@ async function filterAndProjectDiagnosticSourcesInTx(
               typeof s.requiredRoleRef === 'string' && s.requiredRoleRef.trim().length > 0
                 ? s.requiredRoleRef.trim()
                 : null;
-            if (roleRef !== null && !projection.liveCatalog.activeRoleRefs.has(roleRef)) {
+            const stepExecutionTier: ExecutionTier = wantsT0
+              ? 'T0'
+              : stepIntensity === 'light'
+                ? 'T1'
+                : stepIntensity === 'deep'
+                  ? 'T3'
+                  : 'T2';
+            if (
+              roleRef !== null &&
+              !projection.liveCatalog.hrAgents.some((agent) =>
+                isHrAgentEligibleForStep(agent, {
+                  executionTier: stepExecutionTier,
+                  requiredRoleRef: roleRef,
+                  requiredCapabilities: reqCaps,
+                  capabilityRef: capRef,
+                }),
+              )
+            ) {
               appendBlocker({
                 capability: roleRef,
-                reason: `变更步骤指定的专业角色「${roleRef}」当前没有在职激活的数字员工。`,
-                alternative: '请先聘用并激活对应角色员工，或更换已激活角色。',
+                reason: `变更步骤指定的专业角色「${roleRef}」当前没有具备所需授权与能力清单的在职激活数字员工。`,
+                alternative: '请先聘用并激活具备对应权限与能力的角色员工，或更换已激活角色。',
               });
             }
 
@@ -8388,8 +8850,10 @@ async function filterAndProjectDiagnosticSourcesInTx(
               ...(reqCaps.length > 0 ? { requiredCapabilities: reqCaps } : {}),
               ...(dims.length > 0 ? { dimensions: dims } : {}),
               ...(ac.length > 0 ? { acceptanceCriteria: ac } : {}),
-              ...(validDepIdxs.length > 0 ? { dependsOnStepIndexes: validDepIdxs } : {}),
-              ...(validDepKeys.length > 0 ? { dependsOnStepKeys: validDepKeys } : {}),
+              ...(hasExplicitDepIdxs ? { dependsOnStepIndexes: validDepIdxs } : {}),
+              ...(hasExplicitDepKeys || inferredDepKeysAdded
+                ? { dependsOnStepKeys: validDepKeys }
+                : {}),
             };
           });
 
@@ -8403,9 +8867,7 @@ async function filterAndProjectDiagnosticSourcesInTx(
             targetTaskId: focusedTask.taskId,
             baseTaskVersion: focusedTask.version,
             basePlanVersion: focusedTask.planVersion,
-            ...(projection.replanProposerPrincipalId !== null
-              ? { proposerPrincipalId: projection.replanProposerPrincipalId }
-              : {}),
+            proposerPrincipalId: resolvedCoordinatorPrincipalId,
             summary: rawRev.summary.trim(),
             impactSummary: rawRev.impactSummary.trim(),
             ...(rawRev.newGoal !== undefined ? { newGoal: rawRev.newGoal } : {}),
@@ -8480,7 +8942,11 @@ async function filterAndProjectDiagnosticSourcesInTx(
           : {}),
       };
 
-      const finalResponse = await persistThreadCompletion(baseResponse, focusedStepTitle);
+      const finalResponse = await persistThreadCompletion(
+        baseResponse,
+        focusedStepTitle,
+        resolvedCoordinatorPrincipalId,
+      );
       return await reply.code(200).send(finalResponse);
     } finally {
       if (ownsInFlightKey && inFlightKey !== null) {

@@ -736,6 +736,7 @@ describe('AgentHarness', () => {
       modelGateway: worker1Model,
       mcpGateway,
       artifactStore,
+      unattendedActionCapabilities: ['webhook.dispatch'],
     });
 
     await expect(
@@ -779,6 +780,7 @@ describe('AgentHarness', () => {
       modelGateway: worker2Model,
       mcpGateway,
       artifactStore,
+      unattendedActionCapabilities: ['webhook.dispatch'],
     });
 
     const resumed = await harness2.executeStep({
@@ -1574,6 +1576,7 @@ describe('AgentHarness', () => {
         }),
         mcpGateway: new MockMcpServer(),
         artifactStore: new LocalArtifactStore(dir),
+        unattendedActionCapabilities: ['webhook.dispatch'],
       }).executeStep({
         companyId: state.companyId,
         actorPrincipalId: actorId,

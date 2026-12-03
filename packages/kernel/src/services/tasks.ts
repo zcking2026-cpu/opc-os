@@ -5,6 +5,7 @@ import {
   assertStepTransition,
   assertTaskTransition,
   evaluateCommandAuthorization,
+  hasActiveGrant,
   type RunStatus,
   type StepStatus,
   type TaskStatus,
@@ -924,10 +925,10 @@ export const CORE_T0_TOOL_VALIDATORS: ReadonlyMap<string, T0ToolArgValidator> = 
         toolName: context.toolName,
         field: `${context.fieldPrefix}.input`,
       });
-      if (typeof args['text'] !== 'string' || args['text'].length === 0) {
+      if (typeof args['text'] !== 'string') {
         throw new OpcError(
           'VALIDATION_ERROR',
-          `T0 step "${context.stepKey}" (${context.toolName}) requires a non-empty string "text" argument`,
+          `T0 step "${context.stepKey}" (${context.toolName}) requires a string "text" argument`,
           {
             stepKey: context.stepKey,
             toolName: context.toolName,
@@ -1021,7 +1022,7 @@ export const CORE_T0_TOOL_VALIDATORS: ReadonlyMap<string, T0ToolArgValidator> = 
               },
             );
           }
-          if (typeof entry['text'] !== 'string' || entry['text'].trim().length === 0) {
+          if (typeof entry['text'] !== 'string' || entry['text'].length === 0) {
             throw new OpcError(
               'VALIDATION_ERROR',
               `T0 step "${context.stepKey}" (text.analyze_sources) sources[${i}].text must be a non-empty string`,
@@ -1098,6 +1099,21 @@ export const CORE_T0_TOOL_VALIDATORS: ReadonlyMap<string, T0ToolArgValidator> = 
   [
     'materials.list_and_read',
     (args, context) => {
+      if (
+        !context.allowAttachmentBackedT0 &&
+        Object.hasOwn(args, 'attachmentIds') &&
+        args['attachmentIds'] !== undefined
+      ) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          'Raw task creation does not bind attachments; upload materials in Founder Workspace to pass attachmentIds to materials.list_and_read',
+          {
+            stepKey: context.stepKey,
+            toolName: context.toolName,
+            field: `${context.fieldPrefix}.input.attachmentIds`,
+          },
+        );
+      }
       assertStrictObjectKeys(args, MATERIALS_LIST_AND_READ_ARG_KEYS, {
         stepKey: context.stepKey,
         toolName: context.toolName,
@@ -4676,11 +4692,21 @@ export async function answerClarificationRequest(
       };
     },
     handler: async (tx) => {
-      if (tx.actor.kind !== 'human') {
+      if (tx.actor.kind !== 'human' || !tx.actor.active) {
         throw new OpcError(
           'FORBIDDEN',
-          'Only human principals can answer clarification requests',
-          { principalId: tx.actor.principalId, kind: tx.actor.kind },
+          'Only active human principals can answer clarification requests',
+          { principalId: tx.actor.principalId, kind: tx.actor.kind, active: tx.actor.active },
+        );
+      }
+      const hasAnswerGrant =
+        hasActiveGrant(tx.actor.grants, 'task.transition', tx.nowMs) ||
+        hasActiveGrant(tx.actor.grants, 'view.query', tx.nowMs);
+      if (!hasAnswerGrant) {
+        throw new OpcError(
+          'FORBIDDEN',
+          'Actor lacks active task.transition or view.query grant to answer clarification requests',
+          { principalId: tx.actor.principalId },
         );
       }
 
@@ -4700,7 +4726,7 @@ export async function answerClarificationRequest(
       const targetTaskId = taskId(preLookup.task_id);
       const targetStepId = stepId(preLookup.step_id);
 
-      // Canonical lock order: task -> step -> clarification_request -> media_attachment.
+      // Canonical lock order: task -> step -> clarification_request -> conversation_thread -> media_attachment.
       const taskRow = (
         await tx.client.query<{ readonly status: TaskStatus }>(
           'SELECT status FROM opc.task WHERE company_id = $1 AND id = $2 FOR UPDATE',
@@ -4731,7 +4757,13 @@ export async function answerClarificationRequest(
         )
       ).rows[0];
 
-      if (taskRow === undefined || stepRow === undefined || clarRow === undefined) {
+      if (
+        taskRow === undefined ||
+        stepRow === undefined ||
+        clarRow === undefined ||
+        clarRow.task_id !== targetTaskId ||
+        clarRow.step_id !== targetStepId
+      ) {
         throw new OpcError(
           'NOT_FOUND_OR_FORBIDDEN',
           'Clarification request or target task/step not found',
@@ -4759,15 +4791,70 @@ export async function answerClarificationRequest(
         );
       }
 
+      interface ClarificationThreadAuthRow {
+        readonly id: string;
+        readonly kind: 'inbox' | 'task';
+        readonly task_id: string | null;
+        readonly created_by_principal_id: string;
+      }
+
+      const authorizedThreadsById = new Map<string, ClarificationThreadAuthRow>();
+      if (clarRow.thread_id !== null) {
+        const clarThreadRow = (
+          await tx.client.query<ClarificationThreadAuthRow>(
+            `SELECT id, kind, task_id, created_by_principal_id
+             FROM opc.conversation_thread
+             WHERE company_id = $1 AND id = $2
+             FOR UPDATE`,
+            [tx.companyId, clarRow.thread_id],
+          )
+        ).rows[0];
+        if (clarThreadRow === undefined) {
+          throw new OpcError(
+            'NOT_FOUND_OR_FORBIDDEN',
+            'Clarification thread not found or access denied',
+            { threadId: clarRow.thread_id, taskId: targetTaskId },
+          );
+        }
+        if (
+          clarThreadRow.kind === 'inbox' &&
+          clarThreadRow.created_by_principal_id !== tx.actor.principalId
+        ) {
+          throw new OpcError(
+            'NOT_FOUND_OR_FORBIDDEN',
+            'Clarification thread not found or access denied',
+            { threadId: clarRow.thread_id, taskId: targetTaskId },
+          );
+        }
+        if (clarThreadRow.kind === 'task' && clarThreadRow.task_id !== clarRow.task_id) {
+          throw new OpcError(
+            'NOT_FOUND_OR_FORBIDDEN',
+            'Clarification thread not found or access denied',
+            { threadId: clarRow.thread_id, taskId: targetTaskId },
+          );
+        }
+        if (clarThreadRow.kind !== 'inbox' && clarThreadRow.kind !== 'task') {
+          throw new OpcError(
+            'NOT_FOUND_OR_FORBIDDEN',
+            'Clarification thread not found or access denied',
+            { threadId: clarRow.thread_id, taskId: targetTaskId },
+          );
+        }
+        authorizedThreadsById.set(clarThreadRow.id, clarThreadRow);
+      }
+
+      const unboundAttachmentIdsToBind: string[] = [];
       if (answerAttachmentIds.length > 0) {
         const sortedAttachmentIds = [...answerAttachmentIds].sort();
         const attRows = (
           await tx.client.query<{
             readonly id: string;
             readonly task_id: string | null;
+            readonly thread_id: string | null;
             readonly uploaded_by_principal_id: string;
+            readonly direction: string;
           }>(
-            `SELECT id, task_id, uploaded_by_principal_id
+            `SELECT id, task_id, thread_id, uploaded_by_principal_id, direction
              FROM opc.media_attachment
              WHERE company_id = $1 AND id = ANY($2::uuid[])
              ORDER BY id ASC
@@ -4776,32 +4863,108 @@ export async function answerClarificationRequest(
           )
         ).rows;
         const attById = new Map(attRows.map((row) => [row.id, row]));
-        const unboundAttachmentIdsToBind: string[] = [];
+
+        const extraThreadIds = [
+          ...new Set(
+            attRows
+              .map((r) => r.thread_id)
+              .filter((tid): tid is string => tid !== null && !authorizedThreadsById.has(tid)),
+          ),
+        ].sort();
+        if (extraThreadIds.length > 0) {
+          const extraThreadRows = (
+            await tx.client.query<ClarificationThreadAuthRow>(
+              `SELECT id, kind, task_id, created_by_principal_id
+               FROM opc.conversation_thread
+               WHERE company_id = $1 AND id = ANY($2::uuid[])
+               ORDER BY id ASC
+               FOR SHARE`,
+              [tx.companyId, extraThreadIds],
+            )
+          ).rows;
+          for (const tr of extraThreadRows) {
+            authorizedThreadsById.set(tr.id, tr);
+          }
+        }
+
         for (const attId of sortedAttachmentIds) {
           const att = attById.get(attId);
-          const authorized =
-            att !== undefined &&
-            (att.task_id === clarRow.task_id ||
-              (att.task_id === null && att.uploaded_by_principal_id === tx.actor.principalId));
-          if (!authorized) {
+          if (att === undefined || att.direction !== 'input') {
             throw new OpcError(
               'NOT_FOUND_OR_FORBIDDEN',
               'Attachment not found or not authorized for this principal/task',
               { attachmentId: attId, taskId: targetTaskId },
             );
           }
-          if (att.task_id === null) {
+
+          const attThread =
+            att.thread_id !== null ? authorizedThreadsById.get(att.thread_id) : undefined;
+          if (att.thread_id !== null && attThread === undefined) {
+            throw new OpcError(
+              'NOT_FOUND_OR_FORBIDDEN',
+              'Attachment thread not found or access denied',
+              { attachmentId: attId, threadId: att.thread_id, taskId: targetTaskId },
+            );
+          }
+
+          if (att.task_id !== null) {
+            if (att.task_id !== clarRow.task_id) {
+              throw new OpcError(
+                'NOT_FOUND_OR_FORBIDDEN',
+                'Attachment not found or not authorized for this principal/task',
+                { attachmentId: attId, taskId: targetTaskId },
+              );
+            }
+            if (att.thread_id !== null && att.thread_id !== clarRow.thread_id) {
+              if (
+                attThread === undefined ||
+                attThread.kind !== 'task' ||
+                attThread.task_id !== clarRow.task_id
+              ) {
+                throw new OpcError(
+                  'NOT_FOUND_OR_FORBIDDEN',
+                  'Attachment thread not authorized for this clarification task',
+                  { attachmentId: attId, threadId: att.thread_id, taskId: targetTaskId },
+                );
+              }
+            }
+          } else {
+            if (att.uploaded_by_principal_id !== tx.actor.principalId) {
+              throw new OpcError(
+                'NOT_FOUND_OR_FORBIDDEN',
+                'Attachment not found or not authorized for this principal/task',
+                { attachmentId: attId, taskId: targetTaskId },
+              );
+            }
+            if (att.thread_id !== null && att.thread_id !== clarRow.thread_id) {
+              const allowedInboxThread =
+                attThread !== undefined &&
+                attThread.kind === 'inbox' &&
+                attThread.created_by_principal_id === tx.actor.principalId;
+              const allowedTaskThread =
+                attThread !== undefined &&
+                attThread.kind === 'task' &&
+                attThread.task_id === clarRow.task_id;
+              if (!allowedInboxThread && !allowedTaskThread) {
+                throw new OpcError(
+                  'NOT_FOUND_OR_FORBIDDEN',
+                  'Attachment thread not authorized for this principal/task',
+                  { attachmentId: attId, threadId: att.thread_id, taskId: targetTaskId },
+                );
+              }
+            }
             unboundAttachmentIdsToBind.push(att.id);
           }
         }
-        if (unboundAttachmentIdsToBind.length > 0) {
-          await tx.client.query(
-            `UPDATE opc.media_attachment
-             SET task_id = $3
-             WHERE company_id = $1 AND id = ANY($2::uuid[]) AND task_id IS NULL`,
-            [tx.companyId, unboundAttachmentIdsToBind, clarRow.task_id],
-          );
-        }
+      }
+
+      if (unboundAttachmentIdsToBind.length > 0) {
+        await tx.client.query(
+          `UPDATE opc.media_attachment
+           SET task_id = $3
+           WHERE company_id = $1 AND id = ANY($2::uuid[]) AND task_id IS NULL`,
+          [tx.companyId, unboundAttachmentIdsToBind, clarRow.task_id],
+        );
       }
 
       const updRes = await tx.client.query<{ readonly answered_at: Date | string }>(
@@ -5699,6 +5862,130 @@ export async function replanTask(
         reason: `Task replanned to plan_version ${newPlanVersion}: ${changeSummary}`,
       });
       events.push(...revocation.events);
+
+      // 5b. Wake retained active steps whose PENDING approval was revoked by this replan (Batch 1 F-006).
+      // Approvals that were already ACTIVE already emitted action.approved and wake via wakeDueWaits.
+      const revokedPendingIntentIds = [
+        ...new Set(
+          revocation.events
+            .filter(
+              (ev) =>
+                ev.eventType === 'action.approval_revoked' &&
+                ev.payload?.['previousStatus'] === 'PENDING' &&
+                typeof ev.payload['actionIntentId'] === 'string',
+            )
+            .map((ev) => ev.payload!['actionIntentId'] as string),
+        ),
+      ];
+      const retainedStepIds = existingStepRows
+        .filter((s) => s.in_active_plan && !cancelledOrSupersededKeys.has(s.step_key))
+        .map((s) => stepId(s.id));
+
+      if (revokedPendingIntentIds.length > 0 && retainedStepIds.length > 0) {
+        const pendingApprovalWaits = (
+          await tx.client.query<{
+            readonly id: string;
+            readonly step_id: string;
+            readonly run_id: string;
+          }>(
+            `SELECT id, step_id, run_id
+             FROM opc.wait_registration
+             WHERE company_id = $1
+               AND step_id = ANY($2::uuid[])
+               AND state = 'PENDING'
+               AND wait_kind = 'EVENT'
+               AND match_event_type = 'action.approved'
+               AND match_correlation_key = ANY($3::text[])
+             ORDER BY created_at ASC, id ASC
+             FOR UPDATE`,
+            [tx.companyId, retainedStepIds, revokedPendingIntentIds],
+          )
+        ).rows;
+
+        for (const wait of pendingApprovalWaits) {
+          const waitStepId = stepId(wait.step_id);
+          const waitRunId = runId(wait.run_id);
+
+          const currentStepRow = (
+            await tx.client.query<{ readonly status: StepStatus; readonly in_active_plan: boolean }>(
+              `SELECT status, in_active_plan
+               FROM opc.step
+               WHERE company_id = $1 AND id = $2
+               FOR UPDATE`,
+              [tx.companyId, waitStepId],
+            )
+          ).rows[0];
+          const currentRunRow = (
+            await tx.client.query<{ readonly status: RunStatus }>(
+              `SELECT status
+               FROM opc.run
+               WHERE company_id = $1 AND id = $2
+               FOR UPDATE`,
+              [tx.companyId, waitRunId],
+            )
+          ).rows[0];
+
+          const casRes = await tx.client.query<{ readonly id: string }>(
+            `UPDATE opc.wait_registration
+             SET state = 'CONSUMED',
+                 version = version + 1,
+                 resolved_at = clock_timestamp()
+             WHERE company_id = $1
+               AND id = $2
+               AND state = 'PENDING'
+             RETURNING id`,
+            [tx.companyId, wait.id],
+          );
+          if (casRes.rows[0] === undefined) {
+            continue;
+          }
+
+          if (
+            currentStepRow !== undefined &&
+            currentStepRow.in_active_plan &&
+            currentStepRow.status === 'WAITING'
+          ) {
+            assertStepTransition('WAITING', 'READY_TO_RESUME');
+            await tx.client.query(
+              `UPDATE opc.step
+               SET status = 'READY_TO_RESUME',
+                   version = version + 1,
+                   updated_at = clock_timestamp()
+               WHERE company_id = $1 AND id = $2`,
+              [tx.companyId, waitStepId],
+            );
+          }
+
+          if (currentRunRow !== undefined && currentRunRow.status === 'WAITING') {
+            assertRunTransition('WAITING', 'CHECKPOINTED');
+            await tx.client.query(
+              `UPDATE opc.run
+               SET status = 'CHECKPOINTED',
+                   version = version + 1,
+                   updated_at = clock_timestamp()
+               WHERE company_id = $1 AND id = $2`,
+              [tx.companyId, waitRunId],
+            );
+          }
+
+          events.push({
+            eventType: 'step.woken',
+            aggregateType: 'step',
+            aggregateId: waitStepId,
+            correlationKey: waitStepId,
+            payload: {
+              waitId: wait.id,
+              taskId: validTaskId,
+              stepId: waitStepId,
+              runId: waitRunId,
+              waitKind: 'EVENT',
+              matchedEventId: null,
+              wokenImmediately: false,
+              reason: 'approval_revoked_by_replan',
+            },
+          });
+        }
+      }
 
       // 6. Re-read task steps & dependencies, compute task status transition, update task + plan_version.
       const finalStepRows = (

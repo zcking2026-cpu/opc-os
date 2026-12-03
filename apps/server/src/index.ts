@@ -25,7 +25,8 @@ import {
   type ModelPricing,
 } from '@opc/gateway';
 import { CommandBus, createPgPool } from '@opc/kernel';
-import { nonNegativeMicroUsd } from '@opc/shared';
+import type { ExternalActionAdapterPort } from '@opc/runtime';
+import { nonNegativeMicroUsd, principalId as toPrincipalId, type PrincipalId } from '@opc/shared';
 import {
   DEFAULT_DR_MIGRATIONS_DIR,
   FileExternalEpochAnchor,
@@ -101,6 +102,8 @@ export interface ProductionServerEnvOverrides {
   readonly autoStartWorkers?: boolean;
   readonly discoveredModels?: readonly ModelCatalogEntry[];
   readonly embeddingProvider?: EmbeddingProviderPort;
+  readonly actionAdapter?: ExternalActionAdapterPort;
+  readonly coordinatorPrincipalId?: PrincipalId;
 }
 
 const ALLOWED_MODEL_TIERS: ReadonlySet<string> = new Set(['T1', 'T2', 'T3', 'T4', 'T5']);
@@ -433,6 +436,13 @@ export function createProductionServerDepsFromEnv(
       : undefined;
 
   const pool = overrides.pool ?? createPgPool(databaseUrl);
+  const rawCoordinatorPrincipalId = env['OPC_COORDINATOR_PRINCIPAL_ID']?.trim();
+  const coordinatorPrincipalId =
+    overrides.coordinatorPrincipalId !== undefined
+      ? toPrincipalId(overrides.coordinatorPrincipalId)
+      : rawCoordinatorPrincipalId !== undefined && rawCoordinatorPrincipalId.length > 0
+        ? toPrincipalId(rawCoordinatorPrincipalId)
+        : undefined;
   const drAnchorDir = resolveDefaultDrAnchorDir(env, overrides.cwd);
   const drMigrationsDir = env['OPC_MIGRATIONS_DIR']?.trim() || DEFAULT_DR_MIGRATIONS_DIR;
   const drEpochAnchor = new FileExternalEpochAnchor(drAnchorDir);
@@ -463,6 +473,7 @@ export function createProductionServerDepsFromEnv(
     ...(codingRuntime !== undefined ? { codingRuntime } : {}),
     ...(stagingPatchRunner !== undefined ? { stagingPatchRunner } : {}),
     ...(stagingCiVerifier !== undefined ? { stagingCiVerifier } : {}),
+    ...(coordinatorPrincipalId !== undefined ? { coordinatorPrincipalId } : {}),
     backgroundWorkers: {
       enabled: backgroundEnabled,
       autoStart: overrides.autoStartWorkers ?? true,
@@ -471,6 +482,7 @@ export function createProductionServerDepsFromEnv(
       ...(maxCompanyMediaBytes !== undefined && maxCompanyMediaBytes > 0n
         ? { maxCompanyMediaBytes }
         : {}),
+      ...(overrides.actionAdapter !== undefined ? { actionAdapter: overrides.actionAdapter } : {}),
     },
   };
 }

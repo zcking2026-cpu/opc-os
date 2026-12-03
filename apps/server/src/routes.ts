@@ -82,6 +82,7 @@ import {
   getBaselineT0ToolDescriptor,
   listRawGatewayTools,
   registerFounderDeskRoutes,
+  sanitizeApprovalDestinationForPublicView,
   validateT0ToolArguments,
   type LiveToolCatalogEntry,
 } from './founder-desk-routes.js';
@@ -175,6 +176,7 @@ export interface RegisterOpcRoutesOptions {
   readonly drDeps?: DisasterRecoveryRuntimeDeps;
   readonly stagingPatchRunner?: StagingPatchSandboxPort;
   readonly stagingCiVerifier?: StagingCiVerificationPort;
+  readonly coordinatorPrincipalId?: PrincipalId;
 }
 
 const CREATE_TASK_STEP_SCHEMA = z.object({
@@ -411,6 +413,7 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
     drDeps,
     stagingPatchRunner,
     stagingCiVerifier,
+    coordinatorPrincipalId,
   } = options;
   const activeStreamClosers = new Set<() => void>();
 
@@ -947,13 +950,16 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
         }
         const toolArgs = extractEffectiveToolArgsFromStepInput(step.input);
         if (
-          resolvedToolName === 'text.analyze_sources' &&
+          (resolvedToolName === 'text.analyze_sources' ||
+            resolvedToolName === 'materials.list_and_read') &&
           Object.hasOwn(toolArgs, 'attachmentIds') &&
           toolArgs['attachmentIds'] !== undefined
         ) {
           throw new OpcError(
             'VALIDATION_ERROR',
-            'Raw task creation (POST /api/tasks) does not bind attachments; provide inline "sources" for text.analyze_sources',
+            resolvedToolName === 'materials.list_and_read'
+              ? 'Raw task creation does not bind attachments; upload materials in Founder Workspace to pass attachmentIds to materials.list_and_read'
+              : 'Raw task creation (POST /api/tasks) does not bind attachments; provide inline "sources" for text.analyze_sources',
             {
               stepKey: step.stepKey,
               toolName: resolvedToolName,
@@ -1231,7 +1237,7 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
         stepId: item.stepId,
         runId: item.runId,
         capabilityRef: item.capabilityRef,
-        targetRef: item.targetRef,
+        targetRef: sanitizeApprovalDestinationForPublicView(item.targetRef, item.businessKey),
         businessKey: item.businessKey,
         paramsHash: item.paramsHash,
         remaining: item.remaining,
@@ -1663,6 +1669,7 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
     ...(mcpGateway !== undefined ? { mcpGateway } : {}),
     ...(externalMcpManager !== undefined ? { externalMcpManager } : {}),
     ...(sandboxRunner !== undefined ? { hasMediaSandbox: true } : {}),
+    ...(coordinatorPrincipalId !== undefined ? { coordinatorPrincipalId } : {}),
   });
 
   // Phase A persistent threads, streaming media upload/Range playback, and proposal dispatch
@@ -1674,6 +1681,7 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
     ...(mcpGateway !== undefined ? { mcpGateway } : {}),
     ...(externalMcpManager !== undefined ? { externalMcpManager } : {}),
     ...(sandboxRunner !== undefined ? { hasMediaSandbox: true } : {}),
+    ...(coordinatorPrincipalId !== undefined ? { coordinatorPrincipalId } : {}),
   });
 
   // External MCP server management & live tool inspection endpoints (AI Ops)

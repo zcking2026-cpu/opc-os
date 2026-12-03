@@ -74,6 +74,7 @@ export interface CreateOpcServerDeps {
   readonly drDeps?: DisasterRecoveryRuntimeDeps;
   readonly stagingPatchRunner?: StagingPatchSandboxPort;
   readonly stagingCiVerifier?: StagingCiVerificationPort;
+  readonly coordinatorPrincipalId?: PrincipalId;
   readonly backgroundWorkers?: BackgroundRuntimeOptions;
 }
 
@@ -211,6 +212,9 @@ export function createOpcServer(deps: CreateOpcServerDeps): FastifyInstance {
       : {}),
     ...(deps.stagingCiVerifier !== undefined
       ? { stagingCiVerifier: deps.stagingCiVerifier }
+      : {}),
+    ...(deps.coordinatorPrincipalId !== undefined
+      ? { coordinatorPrincipalId: deps.coordinatorPrincipalId }
       : {}),
   });
 

@@ -1004,6 +1004,15 @@ describe('Batch 1 Hardening (M0-M2 CrossVerify Remediation)', () => {
       const prodDeps = createProductionServerDepsFromEnv(baseEnv, {
         pool,
         autoStartWorkers: false,
+        actionAdapter: {
+          async dispatch(req) {
+            return {
+              providerAccount: 's2-hardening-adapter',
+              receiptKey: `s2-rcpt:${req.dispatchAttemptId}`,
+              evidence: { ok: true, businessKey: req.businessKey },
+            };
+          },
+        },
       });
       const app = createOpcServer(prodDeps);
       cleanupCallbacks.push(() => app.close());
@@ -1309,6 +1318,15 @@ describe('Batch 1 Hardening (M0-M2 CrossVerify Remediation)', () => {
       const prodDeps = createProductionServerDepsFromEnv(baseEnv, {
         pool,
         autoStartWorkers: false,
+        actionAdapter: {
+          async dispatch(req) {
+            return {
+              providerAccount: 's2-hardening-adapter',
+              receiptKey: `s2-rcpt:${req.dispatchAttemptId}`,
+              evidence: { ok: true, businessKey: req.businessKey },
+            };
+          },
+        },
       });
       const app = createOpcServer(prodDeps);
       cleanupCallbacks.push(() => app.close());
@@ -1356,6 +1374,7 @@ describe('Batch 1 Hardening (M0-M2 CrossVerify Remediation)', () => {
           'view.query',
           'org.request.route',
           'action.prepare',
+          'action.commit',
           'capability.publish',
         ],
         issueApiToken: true,

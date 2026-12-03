@@ -5618,6 +5618,13 @@ export function FounderWorkspace({
                             )}
 
                           {rev.newAcceptanceCriteria !== undefined &&
+                            rev.newAcceptanceCriteria.length === 0 && (
+                              <div className="fw-revision-warn" role="alert">
+                                验收标准变更：将清空当前任务既有验收标准
+                              </div>
+                            )}
+
+                          {rev.newAcceptanceCriteria !== undefined &&
                             rev.newAcceptanceCriteria.length > 0 && (
                               <div className="fw-revision-meta-block">
                                 <div className="founder-detail-label">更新后验收标准</div>

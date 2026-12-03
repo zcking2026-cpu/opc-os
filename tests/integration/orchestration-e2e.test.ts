@@ -1,9 +1,15 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createOpcServer } from '../../apps/server/src/app.js';
+import {
+  createOpcServer,
+  createProductionServerDepsFromEnv,
+  getOpcServerBackgroundRuntime,
+} from '../../apps/server/src/index.js';
 import { OpcServerBackgroundRuntime } from '../../apps/server/src/background-runtime.js';
 import {
   DeterministicEmbeddingProvider,
@@ -19,16 +25,23 @@ import {
 import {
   promoteMemory,
   proposeMemory,
+  publishCapability,
+  quarantineOrRevokeCapability,
+  recordCapabilityEvaluation,
+  recordExecutionExperience,
+  registerCapabilityVersion,
   verifyMemory,
 } from '../../packages/evolution/src/index.js';
 import {
   CommandBus,
+  answerClarificationRequest,
   approveAction,
   bootstrapCompany,
   claimStep,
   commitAction,
   createPrincipal,
   createTask,
+  grantPermission,
   markAttemptHandoff,
   openEnvelope,
   prepareAction,
@@ -37,6 +50,7 @@ import {
   submitStepOutcome,
   transitionTask,
   verifyStep,
+  wakeDueWaits,
   withIsolatedTestDb,
   type T0ToolValidatorRegistry,
 } from '../../packages/kernel/src/index.js';
@@ -99,6 +113,55 @@ function makeSseResponse(
     }),
     { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
   );
+}
+
+async function startLoopbackSseServer(
+  respond: (callIndex: number, bodyText: string) => string,
+): Promise<{
+  readonly baseUrl: string;
+  readonly close: () => Promise<void>;
+}> {
+  let callIndex = 0;
+  const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => {
+      callIndex += 1;
+      const rawBody = Buffer.concat(chunks).toString('utf8');
+      const content = respond(callIndex, rawBody);
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache',
+      });
+      res.write(
+        `data: ${JSON.stringify({
+          id: `chatcmpl-orch-${callIndex}`,
+          choices: [{ delta: { content } }],
+        })}\n\n`,
+      );
+      res.write(
+        `data: ${JSON.stringify({
+          id: `chatcmpl-orch-${callIndex}`,
+          choices: [{ delta: {}, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 40, completion_tokens: 20, total_tokens: 60 },
+        })}\n\n`,
+      );
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+  });
+
+  await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', () => resolveListen()));
+  const addr = server.address() as AddressInfo;
+  return {
+    baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+    close: async () => {
+      server.closeAllConnections?.();
+      await new Promise<void>((resClose, rejClose) =>
+        server.close((err) => (err ? rejClose(err) : resClose())),
+      );
+    },
+  };
 }
 
 describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Scenarios)', () => {
@@ -3505,4 +3568,2344 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
       expect(diagCase3['executedModelId']).toBe('fallback-tools-model');
     });
   }, 90_000);
+
+  it('Session 2 CrossVerify Regressions (Coordinator Principal & Legacy NULL Author, Preserved Empty dependsOnStepKeys, HR Ungranted Role 400 + capabilityBlockers, Raw materials.list_and_read Rejection, Approval Namespace/Credential/Long-Prefix Preview)', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const bus = new CommandBus(pool);
+      const artifactStore = new LocalArtifactStore(join(tempRoot, `s2-reg-http-${randomUUID()}`));
+
+      const co = await bootstrapCompany(pool, {
+        companyName: 'Session 2 HTTP Regressions Co',
+        founderName: 'Founder Tang',
+        capMicroUsd: microUsd(200_000_000n),
+        quotaPolicy: { maxAgents: 12, maxRequests: 12, maxQueued: 24, maxWaitMs: 10_000 },
+        idempotencyKey: `boot-s2-http:${randomUUID()}`,
+      });
+      const workerSvc = await createPrincipal(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `s2-http-worker:${randomUUID()}`,
+        kind: 'service',
+        name: 'T0 Auxiliary Worker Service',
+        permissions: [
+          'org.request.route',
+          'usage.settle',
+          'action.prepare',
+          'action.commit',
+          'action.reconcile',
+          'step.claim',
+          'step.result.submit',
+          'step.verify',
+          'view.query',
+          'agent.lifecycle.manage',
+        ],
+        issueApiToken: true,
+      });
+      const secondHuman = await createPrincipal(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `s2-http-second-human:${randomUUID()}`,
+        kind: 'human',
+        name: 'HR Approver Human',
+        permissions: ['view.query', 'agent.lifecycle.manage', 'step.claim', 'step.result.submit'],
+        issueApiToken: true,
+      });
+      const env = await openEnvelope(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `s2-http-env:${randomUUID()}`,
+        accountId: co.budgetAccountId,
+        label: 'Session 2 HTTP Envelope',
+        capMicroUsd: microUsd(50_000_000n),
+      });
+      await pool.query(
+        `INSERT INTO opc.provider_account (company_id, id, provider_name, account_fingerprint, credential_ref, status)
+         VALUES ($1, $2, 'magpie', $3, 'env://OPC_MODEL_API_KEY', 'ACTIVE')`,
+        [co.companyId, randomUUID(), `magpie:${co.companyId}`],
+      );
+
+      // Bind an ACTIVE HR agent for role 'ungranted.specialist' WITHOUT 'org.request.route' grant (Batch 2 F-005)
+      const specOrg = await createOrganization(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `s2-spec-org:${randomUUID()}`,
+        parentOrgId: co.rootOrgId,
+        name: '缺权专家测试部',
+        mandate: '验证缺少运行时授权的 HR 角色被阻断',
+      });
+      const specBp = await proposeBlueprint(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `s2-spec-bp:${randomUUID()}`,
+        blueprintKey: 'ungranted-specialist-bp',
+        homeOrgId: specOrg.result.id,
+        roleRef: 'ungranted.specialist',
+        missionRef: '缺少 org.request.route 权限的专岗角色',
+        gapRationale: '用于回归验证 HR 运行时授权门禁',
+        costComparison: 'N/A',
+        requestedGrants: ['step.claim', 'step.result.submit', 'view.query'],
+        allowedOperations: ['*'],
+        touchedDomains: ['research'],
+      });
+      await reviewBlueprint(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: workerSvc.result.principalId,
+        idempotencyKey: `s2-spec-bp-rev:${randomUUID()}`,
+        blueprintId: specBp.result.blueprintId,
+        decision: 'APPROVE',
+        expectedStateVersion: specBp.result.stateVersion,
+      });
+      const specManifest = await compileManifest(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `s2-spec-man:${randomUUID()}`,
+        blueprintId: specBp.result.blueprintId,
+        authorizedGrants: ['step.claim', 'step.result.submit', 'view.query'],
+        trialBudgetCapMicroUsd: microUsd(2_000_000n),
+      });
+      await evaluateManifest(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: workerSvc.result.principalId,
+        idempotencyKey: `s2-spec-eval:${randomUUID()}`,
+        manifestId: specManifest.result.manifestId,
+        decision: 'PASS_TO_TRIAL',
+        expectedStateVersion: specManifest.result.stateVersion,
+        rubricRef: 'eval:ungranted-specialist-pass',
+      });
+      const specTrial = await startManifestTrial(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `s2-spec-trial:${randomUUID()}`,
+        manifestId: specManifest.result.manifestId,
+        agentName: '缺少路由权限专岗 Agent',
+        parentEnvelopeId: env.result.envelopeId,
+        trialBudgetCapMicroUsd: microUsd(2_000_000n),
+      });
+      const specTrialVersion = (
+        await pool.query<{ state_version: number }>(
+          'SELECT state_version FROM opc.agent_manifest_version WHERE id = $1',
+          [specManifest.result.manifestId],
+        )
+      ).rows[0]!.state_version;
+      await activateManifest(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: secondHuman.result.principalId,
+        idempotencyKey: `s2-spec-act:${randomUUID()}`,
+        manifestId: specManifest.result.manifestId,
+        expectedStateVersion: Number(specTrialVersion),
+        agentPrincipalId: specTrial.result.agentPrincipalId,
+      });
+
+      const ungrantedCheck = await pool.query<{ permission: string }>(
+        `SELECT permission
+         FROM opc.grant_record
+         WHERE company_id = $1 AND principal_id = $2 AND revoked_at IS NULL`,
+        [co.companyId, specTrial.result.agentPrincipalId],
+      );
+      expect(ungrantedCheck.rows.map((r) => r.permission)).not.toContain('org.request.route');
+
+      const deskGateway: ModelGatewayPort = {
+        describe: () => ({
+          providerId: 'mock-s2-desk',
+          modelId: 'codex/gpt-6-luna',
+          supportsStreaming: true,
+          supportsToolCalls: true,
+          supportsJsonMode: true,
+          maxContextTokens: 128_000,
+          maxOutputTokens: 4_096,
+        }),
+        async *invokeStream(req: ModelInvokeRequest): AsyncIterable<ModelStreamEvent> {
+          const lastUserText =
+            [...req.messages]
+              .reverse()
+              .find((m) => m.role === 'user')?.content ?? '';
+          let json: string;
+          if (lastUserText.includes('TRIGGER_INDEPENDENT_ADD_STEP_REVISION')) {
+            json = JSON.stringify({
+              mode: 'plan_revision',
+              reply: '已生成独立追加步骤草案（显式无上游依赖）。',
+              planRevision: {
+                summary: '追加独立步骤（dependsOnStepKeys 为空数组）',
+                impactSummary: '保留 s1 并追加一个不依赖 s1 的独立步骤。',
+                reuseStepKeys: ['s1'],
+                cancelStepKeys: [],
+                supersedeStepKeys: [],
+                addedDimensions: [],
+                addSteps: [
+                  {
+                    title: '独立追加步骤',
+                    intensity: 'light',
+                    dependsOnStepKeys: [],
+                  },
+                ],
+              },
+            });
+          } else if (lastUserText.includes('TRIGGER_UNGRANTED_SPECIALIST_PROPOSAL')) {
+            json = JSON.stringify({
+              mode: 'proposal',
+              reply: '已生成指派给 ungranted.specialist 的方案草案。',
+              taskProposal: {
+                title: '缺权专岗执行测试任务',
+                goal: '测试派发时拦截缺少运行时权限的 HR 角色',
+                acceptanceCriteria: ['必须拦截缺权角色'],
+                orgName: null,
+                intensity: 'standard',
+                steps: [
+                  {
+                    title: '缺权专岗执行步骤',
+                    intensity: 'standard',
+                    requiredRoleRef: 'ungranted.specialist',
+                  },
+                ],
+              },
+              capabilityBlockers: [],
+            });
+          } else {
+            json = JSON.stringify({ mode: 'qa', reply: 'OK' });
+          }
+          yield { type: 'chunk', delta: json, index: 0 };
+          yield {
+            type: 'done',
+            finishReason: 'stop',
+            fullText: json,
+            usage: { inputTokens: 100, outputTokens: 50, costMicroUsd: nonNegativeMicroUsd(50n) },
+            usageReported: true,
+          };
+        },
+      };
+
+      const mcpGateway = new ManagedMcpGateway();
+      const app = createOpcServer({ pool, bus, artifactStore, modelGateway: deskGateway, mcpGateway });
+
+      try {
+        // 1 & 2. Batch 1 F-003 (Coordinator Principal & Legacy NULL Author) + Batch 1 F-004 / Batch 2 F-003 / Batch 3 F-001 (Explicit empty dependsOnStepKeys: [])
+        const tRev = await createTask(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: co.founderPrincipalId,
+          idempotencyKey: `s2-trev:${randomUUID()}`,
+          title: 'Coordinator & Empty Deps Regression Task',
+          steps: [
+            {
+              stepKey: 's1',
+              title: '确定性来源分析',
+              executionTier: 'T0',
+              capabilityRef: 'text.analyze_sources',
+              input: {
+                arguments: {
+                  sources: [{ id: 'doc1', title: 'Doc 1', text: '成本：¥100/月' }],
+                  dimensions: ['成本'],
+                },
+              },
+            },
+          ],
+        });
+        await transitionTask(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: co.founderPrincipalId,
+          taskId: tRev.result.taskId,
+          targetStatus: 'READY',
+          expectedVersion: 1,
+          idempotencyKey: `s2-trev-ready:${randomUUID()}`,
+        });
+        const s1Id = tRev.result.steps[0]!.stepId;
+        const s1Claim = await claimStep(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: workerSvc.result.principalId,
+          stepId: s1Id,
+          idempotencyKey: `s2-trev-s1-claim:${randomUUID()}`,
+        });
+        const s1Submit = await submitStepOutcome(bus, {
+          kind: 'submit_result',
+          companyId: co.companyId,
+          actorPrincipalId: workerSvc.result.principalId,
+          taskId: tRev.result.taskId,
+          stepId: s1Id,
+          runId: s1Claim.result.runId,
+          leaseId: s1Claim.result.leaseId,
+          fencingEpoch: s1Claim.result.fencingEpoch,
+          idempotencyKey: `s2-trev-s1-submit:${randomUUID()}`,
+          output: {
+            tier: 'T0',
+            toolName: 'text.analyze_sources',
+            result: { summary: 'done' },
+          },
+        });
+        if (s1Submit.result.kind !== 'submit_result') {
+          throw new Error(`Expected submit_result, got ${s1Submit.result.kind}`);
+        }
+        await verifyStep(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: co.founderPrincipalId,
+          stepId: s1Id,
+          expectedResultId: s1Submit.result.stepResultId,
+          verdict: 'PASS',
+          evidenceRef: 'founder:s1-pass',
+          idempotencyKey: `s2-trev-s1-verify:${randomUUID()}`,
+        });
+
+        const openRevThreadRes = await app.inject({
+          method: 'POST',
+          url: '/api/founder-desk/threads',
+          headers: { authorization: `Bearer ${co.founderToken}` },
+          payload: { kind: 'task', taskId: tRev.result.taskId },
+        });
+        expect(openRevThreadRes.statusCode).toBe(200);
+        const revThreadId = (openRevThreadRes.json() as { thread: { threadId: string } }).thread
+          .threadId;
+
+        const revChatRes = await app.inject({
+          method: 'POST',
+          url: '/api/founder-desk/chat',
+          headers: { authorization: `Bearer ${co.founderToken}` },
+          payload: {
+            requestId: randomUUID(),
+            threadId: revThreadId,
+            messages: [{ role: 'user', content: 'TRIGGER_INDEPENDENT_ADD_STEP_REVISION' }],
+          },
+        });
+        expect(revChatRes.statusCode).toBe(200);
+        const revChatJson = revChatRes.json() as {
+          mode: string;
+          assistantMessageId: string;
+          planRevision: {
+            revisionId: string;
+            baseTaskVersion: number;
+            basePlanVersion: number;
+            proposerPrincipalId?: string;
+            summary: string;
+            reuseStepKeys: string[];
+            cancelStepKeys: string[];
+            supersedeStepKeys: string[];
+            addSteps: Array<Record<string, unknown>>;
+          };
+        };
+        expect(revChatJson.mode).toBe('plan_revision');
+
+        // Verify persisted conversation_message author_principal_id & Founder Desk Coordinator service principal
+        const persistedRevMsg = (
+          await pool.query<{
+            author_principal_id: string | null;
+            meta_json: { planRevision?: { proposerPrincipalId?: string; addSteps?: Array<Record<string, unknown>> } };
+          }>(
+            `SELECT author_principal_id, meta_json
+             FROM opc.conversation_message
+             WHERE company_id = $1 AND id = $2`,
+            [co.companyId, revChatJson.assistantMessageId],
+          )
+        ).rows[0]!;
+        expect(persistedRevMsg.author_principal_id).not.toBeNull();
+        expect(persistedRevMsg.author_principal_id).toBe(
+          persistedRevMsg.meta_json.planRevision?.proposerPrincipalId,
+        );
+
+        const coordinatorRow = (
+          await pool.query<{ id: string; kind: string; name: string }>(
+            `SELECT id, kind, name
+             FROM opc.principal
+             WHERE company_id = $1 AND id = $2`,
+            [co.companyId, persistedRevMsg.author_principal_id],
+          )
+        ).rows[0]!;
+        expect(coordinatorRow.kind).toBe('service');
+        expect(coordinatorRow.name).toBe('Founder Desk Coordinator');
+        expect(coordinatorRow.id).not.toBe(co.t0WorkerPrincipalId);
+        expect(coordinatorRow.id).not.toBe(workerSvc.result.principalId);
+
+        // Verify explicit empty dependsOnStepKeys: [] is strictly preserved in response AND persisted meta_json
+        expect(Object.hasOwn(revChatJson.planRevision.addSteps[0]!, 'dependsOnStepKeys')).toBe(
+          true,
+        );
+        expect(revChatJson.planRevision.addSteps[0]!['dependsOnStepKeys']).toEqual([]);
+        const persistedAddStep = persistedRevMsg.meta_json.planRevision?.addSteps?.[0];
+        expect(persistedAddStep).toBeDefined();
+        expect(Object.hasOwn(persistedAddStep!, 'dependsOnStepKeys')).toBe(true);
+        expect(persistedAddStep!['dependsOnStepKeys']).toEqual([]);
+
+        // Synthetic legacy plan_revision row with author_principal_id = NULL & stamped proposerPrincipalId -> 403 SEPARATION_OF_DUTIES_VIOLATION
+        const legacyRevId = randomUUID();
+        const maxSeqRes = (
+          await pool.query<{ next_seq: string | number }>(
+            `SELECT COALESCE(MAX(seq_no), 0) + 1 AS next_seq
+             FROM opc.conversation_message
+             WHERE company_id = $1 AND thread_id = $2`,
+            [co.companyId, revThreadId],
+          )
+        ).rows[0]!;
+        await pool.query(
+          `INSERT INTO opc.conversation_message (
+             company_id, id, thread_id, seq_no, role, author_principal_id, content,
+             mode, request_id, request_digest, turn_state, meta_json
+           ) VALUES (
+             $1, $2, $3, $4, 'assistant', NULL, 'Legacy plan revision without author',
+             'plan_revision', NULL, NULL, 'COMPLETED', $5::jsonb
+           )`,
+          [
+            co.companyId,
+            randomUUID(),
+            revThreadId,
+            Number(maxSeqRes.next_seq),
+            JSON.stringify({
+              planRevision: {
+                revisionId: legacyRevId,
+                targetTaskId: tRev.result.taskId,
+                baseTaskVersion: revChatJson.planRevision.baseTaskVersion,
+                basePlanVersion: revChatJson.planRevision.basePlanVersion,
+                proposerPrincipalId: co.t0WorkerPrincipalId,
+                summary: 'Legacy null-author revision',
+                impactSummary: 'Should fail closed',
+                reuseStepKeys: ['s1'],
+                cancelStepKeys: [],
+                supersedeStepKeys: [],
+                addSteps: [{ title: 'Legacy step', intensity: 'light' }],
+                willInvalidateApprovals: false,
+              },
+            }),
+          ],
+        );
+        const legacyReplanRes = await app.inject({
+          method: 'POST',
+          url: `/api/founder-desk/tasks/${tRev.result.taskId}/replan`,
+          headers: { authorization: `Bearer ${co.founderToken}` },
+          payload: {
+            expectedVersion: revChatJson.planRevision.baseTaskVersion,
+            expectedPlanVersion: revChatJson.planRevision.basePlanVersion,
+            revisionId: legacyRevId,
+            changeSummary: 'Legacy null-author revision',
+            reuseStepKeys: ['s1'],
+            cancelStepKeys: [],
+            supersedeStepKeys: [],
+            addSteps: [{ title: 'Legacy step', intensity: 'light' }],
+            idempotencyKey: `legacy-replan:${randomUUID()}`,
+          },
+        });
+        expect(legacyReplanRes.statusCode).toBe(403);
+        expect((legacyReplanRes.json() as { error?: { code?: string } }).error?.code).toBe(
+          'SEPARATION_OF_DUTIES_VIOLATION',
+        );
+
+        // Confirm valid revision with dependsOnStepKeys: [] -> 200 and ZERO step_dependency rows
+        const validReplanRes = await app.inject({
+          method: 'POST',
+          url: `/api/founder-desk/tasks/${tRev.result.taskId}/replan`,
+          headers: { authorization: `Bearer ${co.founderToken}` },
+          payload: {
+            expectedVersion: revChatJson.planRevision.baseTaskVersion,
+            expectedPlanVersion: revChatJson.planRevision.basePlanVersion,
+            revisionId: revChatJson.planRevision.revisionId,
+            changeSummary: revChatJson.planRevision.summary,
+            reuseStepKeys: revChatJson.planRevision.reuseStepKeys,
+            cancelStepKeys: revChatJson.planRevision.cancelStepKeys,
+            supersedeStepKeys: revChatJson.planRevision.supersedeStepKeys,
+            addSteps: revChatJson.planRevision.addSteps,
+            idempotencyKey: `valid-empty-deps-replan:${randomUUID()}`,
+          },
+        });
+        expect(validReplanRes.statusCode).toBe(200);
+        const validReplanBody = validReplanRes.json() as { addedStepKeys: string[] };
+        expect(validReplanBody.addedStepKeys).toHaveLength(1);
+        const addedStepRow = (
+          await pool.query<{ id: string }>(
+            `SELECT id FROM opc.step WHERE company_id = $1 AND task_id = $2 AND step_key = $3`,
+            [co.companyId, tRev.result.taskId, validReplanBody.addedStepKeys[0]!],
+          )
+        ).rows[0]!;
+        const addedDepsRes = await pool.query<{ depends_on_step_id: string }>(
+          `SELECT depends_on_step_id
+           FROM opc.step_dependency
+           WHERE company_id = $1 AND task_id = $2 AND step_id = $3`,
+          [co.companyId, tRev.result.taskId, addedStepRow.id],
+        );
+        expect(addedDepsRes.rows).toHaveLength(0);
+
+        // 10. Batch 2 F-005: Dispatch rejects HR role missing runtime execution grants (org.request.route) with HTTP 400 + capabilityBlockers
+        const threadsRes = await app.inject({
+          method: 'GET',
+          url: '/api/founder-desk/threads',
+          headers: { authorization: `Bearer ${co.founderToken}` },
+        });
+        expect(threadsRes.statusCode).toBe(200);
+        const inboxId = (threadsRes.json() as { inboxThread: { threadId: string } }).inboxThread
+          .threadId;
+
+        const ungrantedChatRes = await app.inject({
+          method: 'POST',
+          url: '/api/founder-desk/chat',
+          headers: { authorization: `Bearer ${co.founderToken}` },
+          payload: {
+            requestId: randomUUID(),
+            threadId: inboxId,
+            messages: [{ role: 'user', content: 'TRIGGER_UNGRANTED_SPECIALIST_PROPOSAL' }],
+          },
+        });
+        expect(ungrantedChatRes.statusCode).toBe(200);
+        const ungrantedChatJson = ungrantedChatRes.json() as {
+          mode: string;
+          assistantMessageId: string;
+          proposalId: string;
+          canDispatch?: boolean;
+          publicProposal: Record<string, unknown> & { canDispatch?: boolean };
+          capabilityBlockers?: Array<{ capability: string; reason: string; alternative: string }>;
+        };
+        expect(ungrantedChatJson.mode).toBe('proposal');
+        expect(ungrantedChatJson.canDispatch ?? ungrantedChatJson.publicProposal.canDispatch).toBe(
+          false,
+        );
+        expect(JSON.stringify(ungrantedChatJson.capabilityBlockers ?? [])).toContain(
+          'ungranted.specialist',
+        );
+
+        const ungrantedDispatchRes = await app.inject({
+          method: 'POST',
+          url: `/api/founder-desk/threads/${inboxId}/dispatch-proposal`,
+          headers: { authorization: `Bearer ${co.founderToken}` },
+          payload: {
+            sourceMessageId: ungrantedChatJson.assistantMessageId,
+            proposalId: ungrantedChatJson.proposalId,
+            draft: ungrantedChatJson.publicProposal,
+          },
+        });
+        expect(ungrantedDispatchRes.statusCode).toBe(400);
+        const ungrantedErrJson = ungrantedDispatchRes.json() as {
+          error?: { code?: string; details?: { capabilityBlockers?: unknown } };
+        };
+        expect(ungrantedErrJson.error?.code).toBe('VALIDATION_ERROR');
+        expect(JSON.stringify(ungrantedErrJson.error?.details?.capabilityBlockers ?? [])).toContain(
+          'ungranted.specialist',
+        );
+
+        // 12. Batch 3 F-002: Raw POST /api/tasks & kernel createTask reject materials.list_and_read with unbound attachmentIds
+        const rawMaterialsRes = await app.inject({
+          method: 'POST',
+          url: '/api/tasks',
+          headers: { authorization: `Bearer ${co.founderToken}` },
+          payload: {
+            title: 'Raw HTTP Reject materials.list_and_read attachmentIds',
+            idempotencyKey: `raw-mat-http:${randomUUID()}`,
+            steps: [
+              {
+                stepKey: 's1',
+                title: 'Read unbound materials',
+                executionTier: 'T0',
+                capabilityRef: 'materials.list_and_read',
+                input: { attachmentIds: [randomUUID()] },
+              },
+            ],
+          },
+        });
+        expect(rawMaterialsRes.statusCode).toBe(400);
+        expect((rawMaterialsRes.json() as { error?: { code?: string } }).error?.code).toBe(
+          'VALIDATION_ERROR',
+        );
+
+        await expect(
+          createTask(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.founderPrincipalId,
+            idempotencyKey: `raw-mat-kernel:${randomUUID()}`,
+            title: 'Raw Kernel Reject materials.list_and_read attachmentIds',
+            allowAttachmentBackedT0: false,
+            steps: [
+              {
+                stepKey: 's1',
+                title: 'Read unbound materials',
+                executionTier: 'T0',
+                capabilityRef: 'materials.list_and_read',
+                input: { attachmentIds: [randomUUID()] },
+              },
+            ],
+          }),
+        ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+
+        // 13. Batch 3 F-003, F-004, F-005: Approval namespace precedence, credential sanitization & long same-prefix payment recipient conflict
+        const tPreview = await createTask(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: co.founderPrincipalId,
+          idempotencyKey: `s2-tpreview:${randomUUID()}`,
+          title: 'Approval Preview Precedence & Sanitization Task',
+          steps: [{ stepKey: 's1', title: '准备待审批动作', executionTier: 'T1' }],
+        });
+        await transitionTask(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: co.founderPrincipalId,
+          taskId: tPreview.result.taskId,
+          targetStatus: 'READY',
+          expectedVersion: 1,
+          idempotencyKey: `s2-tpreview-ready:${randomUUID()}`,
+        });
+        const previewClaim = await claimStep(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: workerSvc.result.principalId,
+          stepId: tPreview.result.steps[0]!.stepId,
+          idempotencyKey: `s2-tpreview-claim:${randomUUID()}`,
+        });
+
+        const emailInvoicePrep = await prepareAction(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: workerSvc.result.principalId,
+          idempotencyKey: `s2-prep-email-inv:${randomUUID()}`,
+          taskId: tPreview.result.taskId,
+          stepId: tPreview.result.steps[0]!.stepId,
+          runId: previewClaim.result.runId,
+          capabilityRef: 'email.send_invoice',
+          businessKey: `email-inv:${randomUUID()}`,
+          params: {
+            recipient: 'acct@example.com',
+            subject: 'Invoice #2026',
+            body: 'Please review',
+          },
+          requiresApproval: true,
+        });
+
+        const webhookSecretPrep = await prepareAction(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: workerSvc.result.principalId,
+          idempotencyKey: `s2-prep-webhook:${randomUUID()}`,
+          taskId: tPreview.result.taskId,
+          stepId: tPreview.result.steps[0]!.stepId,
+          runId: previewClaim.result.runId,
+          capabilityRef: 'webhook.post',
+          businessKey: `webhook-sec:${randomUUID()}`,
+          params: {
+            targetRef:
+              'https://alice:TOP_SECRET_PASS@hooks.example.invalid/notify?api_key=LEAK_KEY_888',
+            headers: { authorization: 'Bearer NESTED_BEARER_777' },
+            payload: { ok: true },
+          },
+          requiresApproval: true,
+        });
+
+        const longPrefix = 'A'.repeat(250);
+        const longConflictPayPrep = await prepareAction(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: workerSvc.result.principalId,
+          idempotencyKey: `s2-prep-long-pay:${randomUUID()}`,
+          taskId: tPreview.result.taskId,
+          stepId: tPreview.result.steps[0]!.stepId,
+          runId: previewClaim.result.runId,
+          capabilityRef: 'payment.transfer',
+          businessKey: `long-pay:${randomUUID()}`,
+          params: {
+            amount: '12.50',
+            currency: 'USD',
+            recipient: `${longPrefix}-ALPHA`,
+            payee: `${longPrefix}-BETA`,
+          },
+          requiresApproval: true,
+        });
+
+        const approvalsRes = await app.inject({
+          method: 'GET',
+          url: '/api/approvals',
+          headers: { authorization: `Bearer ${co.founderToken}` },
+        });
+        expect(approvalsRes.statusCode).toBe(200);
+        const approvalsBody = approvalsRes.json() as {
+          approvals: Array<{
+            approvalId: string;
+            businessSummary?: string;
+            businessPreview?: {
+              kind: string;
+              incomplete?: boolean;
+              missingTerms?: string[];
+            } | null;
+          }>;
+        };
+
+        const rawApprovalsText = JSON.stringify(approvalsBody);
+        expect(rawApprovalsText).not.toContain('TOP_SECRET_PASS');
+        expect(rawApprovalsText).not.toContain('LEAK_KEY_888');
+        expect(rawApprovalsText).not.toContain('NESTED_BEARER_777');
+
+        const emailInvAppr = approvalsBody.approvals.find(
+          (a) => a.approvalId === emailInvoicePrep.result.approvalId,
+        )!;
+        expect(emailInvAppr).toBeDefined();
+        expect(emailInvAppr.businessPreview?.kind).toBe('email');
+        expect(emailInvAppr.businessSummary).toContain('邮件');
+
+        const webhookAppr = approvalsBody.approvals.find(
+          (a) => a.approvalId === webhookSecretPrep.result.approvalId,
+        )!;
+        expect(webhookAppr).toBeDefined();
+        expect(webhookAppr.businessPreview?.kind).toBe('generic');
+
+        const longPayAppr = approvalsBody.approvals.find(
+          (a) => a.approvalId === longConflictPayPrep.result.approvalId,
+        )!;
+        expect(longPayAppr).toBeDefined();
+        expect(longPayAppr.businessPreview?.kind).toBe('payment');
+        expect(longPayAppr.businessPreview?.incomplete).toBe(true);
+        expect(
+          longPayAppr.businessPreview?.missingTerms?.some((t) => t.includes('冲突')),
+        ).toBe(true);
+      } finally {
+        await app.close();
+      }
+    });
+  }, 120_000);
+
+  it('Session 2 CrossVerify Regressions (Clarification Lease-Park Replay & Kernel Ownership/Attachment Direction, Replan Revoking PENDING Approval to READY_TO_RESUME, RequiresApproval=false Policy Enforcement)', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const bus = new CommandBus(pool);
+      const artifactStore = new LocalArtifactStore(join(tempRoot, `s2-reg-rt-${randomUUID()}`));
+      const mcpGateway = new ManagedMcpGateway();
+
+      const co = await bootstrapCompany(pool, {
+        companyName: 'Session 2 Runtime Regressions Co',
+        founderName: 'Founder Lin',
+        capMicroUsd: microUsd(200_000_000n),
+        quotaPolicy: { maxAgents: 10, maxRequests: 10, maxQueued: 20, maxWaitMs: 10_000 },
+        idempotencyKey: `boot-s2-rt:${randomUUID()}`,
+      });
+      const workerSvc = await createPrincipal(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `s2-rt-worker:${randomUUID()}`,
+        kind: 'service',
+        name: 'Runtime Worker Service',
+        permissions: [
+          'org.request.route',
+          'usage.settle',
+          'action.prepare',
+          'action.commit',
+          'action.reconcile',
+          'step.claim',
+          'step.result.submit',
+          'step.verify',
+          'view.query',
+        ],
+        issueApiToken: true,
+      });
+      const otherHuman = await createPrincipal(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `s2-rt-other-human:${randomUUID()}`,
+        kind: 'human',
+        name: 'Unauthorized Colleague',
+        permissions: ['view.query', 'task.transition'],
+        issueApiToken: true,
+      });
+      const env = await openEnvelope(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `s2-rt-env:${randomUUID()}`,
+        accountId: co.budgetAccountId,
+        label: 'Session 2 Runtime Envelope',
+        capMicroUsd: microUsd(50_000_000n),
+      });
+      await pool.query(
+        `INSERT INTO opc.provider_account (company_id, id, provider_name, account_fingerprint, credential_ref, status)
+         VALUES ($1, $2, 'magpie', $3, 'env://OPC_MODEL_API_KEY', 'ACTIVE')`,
+        [co.companyId, randomUUID(), `magpie:${co.companyId}`],
+      );
+
+      // 3. Batch 1 F-005: Clarification submission scoped receipt-only replay after parking lease
+      const tClarReplay = await createTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `s2-tclar-replay:${randomUUID()}`,
+        title: 'Clarification Receipt Replay Task',
+        steps: [{ stepKey: 's1', title: 'Wait for clarification', executionTier: 'T1' }],
+      });
+      await transitionTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        taskId: tClarReplay.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: `s2-tclar-replay-ready:${randomUUID()}`,
+      });
+      const clarClaim = await claimStep(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: workerSvc.result.principalId,
+        stepId: tClarReplay.result.steps[0]!.stepId,
+        idempotencyKey: `s2-tclar-claim:${randomUUID()}`,
+      });
+
+      const fixedClarKey = `clar-submit-fixed:${randomUUID()}`;
+      const clarPayloadBase = {
+        kind: 'request_clarification' as const,
+        companyId: co.companyId,
+        actorPrincipalId: workerSvc.result.principalId,
+        taskId: tClarReplay.result.taskId,
+        stepId: tClarReplay.result.steps[0]!.stepId,
+        runId: clarClaim.result.runId,
+        leaseId: clarClaim.result.leaseId,
+        fencingEpoch: clarClaim.result.fencingEpoch,
+        anchorId: clarClaim.result.anchorId,
+        anchorSequence: clarClaim.result.anchorSequence,
+        question: '请确认具体输出格式？',
+        rationale: '确认输出格式以便继续执行',
+        options: ['Markdown', 'CSV'],
+        resumeHint: '回答后恢复执行',
+      };
+
+      const clarSubmit1 = await submitStepOutcome(bus, {
+        ...clarPayloadBase,
+        idempotencyKey: fixedClarKey,
+      });
+      expect(clarSubmit1.replayed).toBe(false);
+      if (clarSubmit1.result.kind !== 'request_clarification') {
+        throw new Error(`Expected request_clarification, got ${clarSubmit1.result.kind}`);
+      }
+      expect(clarSubmit1.result.stepStatus).toBe('WAITING');
+
+      const parkedLeaseRow = (
+        await pool.query<{ active: boolean }>(
+          'SELECT active FROM opc.lease WHERE company_id = $1 AND id = $2',
+          [co.companyId, clarClaim.result.leaseId],
+        )
+      ).rows[0]!;
+      expect(parkedLeaseRow.active).toBe(false);
+
+      const clarSubmitReplay = await submitStepOutcome(bus, {
+        ...clarPayloadBase,
+        idempotencyKey: fixedClarKey,
+      });
+      expect(clarSubmitReplay.replayed).toBe(true);
+      if (clarSubmitReplay.result.kind !== 'request_clarification') {
+        throw new Error(`Expected request_clarification, got ${clarSubmitReplay.result.kind}`);
+      }
+      expect(clarSubmitReplay.result.clarificationId).toBe(clarSubmit1.result.clarificationId);
+      expect(clarSubmitReplay.result.waitId).toBe(clarSubmit1.result.waitId);
+
+      await expect(
+        submitStepOutcome(bus, {
+          ...clarPayloadBase,
+          idempotencyKey: `clar-submit-new-key:${randomUUID()}`,
+        }),
+      ).rejects.toMatchObject({ code: 'FENCING_EPOCH_STALE' });
+
+      // 8. Batch 2 F-001: Kernel answerClarificationRequest ownership & attachment direction checks
+      const founderInboxId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.conversation_thread (company_id, id, created_by_principal_id, kind, task_id, title)
+         VALUES ($1, $2, $3, 'inbox', NULL, 'Founder Inbox Thread')`,
+        [co.companyId, founderInboxId, co.founderPrincipalId],
+      );
+      await pool.query(
+        `UPDATE opc.clarification_request
+         SET thread_id = $3
+         WHERE company_id = $1 AND id = $2`,
+        [co.companyId, clarSubmit1.result.clarificationId, founderInboxId],
+      );
+
+      await expect(
+        answerClarificationRequest(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: otherHuman.result.principalId,
+          idempotencyKey: `ans-clar-unauth:${randomUUID()}`,
+          clarificationId: clarSubmit1.result.clarificationId,
+          answerText: 'Other human hijack attempt',
+        }),
+      ).rejects.toMatchObject({ code: 'NOT_FOUND_OR_FORBIDDEN' });
+
+      const outputAttId = randomUUID();
+      const dummyHash = createHash('sha256').update('output-artifact-payload').digest('hex');
+      await pool.query(
+        `INSERT INTO opc.media_attachment (
+           company_id, id, uploaded_by_principal_id, task_id, direction,
+           original_filename, safe_filename, media_kind, mime_type, byte_length, content_hash, storage_ref
+         ) VALUES (
+           $1, $2, $3, $4, 'output',
+           'generated-output.txt', 'generated-output.txt', 'document', 'text/plain', 23, $5, $6
+         )`,
+        [
+          co.companyId,
+          outputAttId,
+          co.founderPrincipalId,
+          tClarReplay.result.taskId,
+          dummyHash,
+          `blobs/${dummyHash.slice(0, 2)}/${dummyHash}`,
+        ],
+      );
+
+      await expect(
+        answerClarificationRequest(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: co.founderPrincipalId,
+          idempotencyKey: `ans-clar-out-att:${randomUUID()}`,
+          clarificationId: clarSubmit1.result.clarificationId,
+          answerText: 'Attempting to attach output media',
+          answerAttachmentIds: [outputAttId],
+        }),
+      ).rejects.toMatchObject({ code: 'NOT_FOUND_OR_FORBIDDEN' });
+
+      const clarAfterRejectedAnswer = (
+        await pool.query<{ status: string }>(
+          'SELECT status FROM opc.clarification_request WHERE company_id = $1 AND id = $2',
+          [co.companyId, clarSubmit1.result.clarificationId],
+        )
+      ).rows[0]!;
+      expect(clarAfterRejectedAnswer.status).toBe('OPEN');
+
+      // 4. Batch 1 F-006: Replan revoking PENDING approval on retained step wakes to READY_TO_RESUME + CHECKPOINTED
+      let pendingReplanModelCalls = 0;
+      const pendingReplanGateway: ModelGatewayPort = {
+        describe: () => ({
+          providerId: 'mock-pending-replan',
+          modelId: 'codex/gpt-6-luna',
+          supportsStreaming: true,
+          supportsToolCalls: true,
+          supportsJsonMode: true,
+          maxContextTokens: 128_000,
+          maxOutputTokens: 4_096,
+        }),
+        async *invokeStream(req: ModelInvokeRequest): AsyncIterable<ModelStreamEvent> {
+          pendingReplanModelCalls += 1;
+          const allText = req.messages.map((m) => m.content).join('\n');
+          if (pendingReplanModelCalls === 2) {
+            expect(allText).toContain('was NOT dispatched');
+            expect(allText).toContain('REVOKED');
+          }
+          const json =
+            pendingReplanModelCalls === 1
+              ? JSON.stringify({
+                  type: 'prepare_action',
+                  capabilityRef: 'email.send',
+                  businessKey: 'pending-revoke-mail-1',
+                  params: {
+                    recipient: 'partner@example.com',
+                    subject: 'Draft',
+                    body: 'Pending action',
+                  },
+                  requiresApproval: true,
+                })
+              : JSON.stringify({
+                  type: 'complete',
+                  summary: '观察到待审批已作废，未外发并安全完成步骤',
+                  outputText: '已安全跳过被撤销的待审批动作。',
+                });
+          yield { type: 'chunk', delta: json, index: 0 };
+          yield {
+            type: 'done',
+            finishReason: 'stop',
+            fullText: json,
+            usage: { inputTokens: 80, outputTokens: 40, costMicroUsd: nonNegativeMicroUsd(40n) },
+            usageReported: true,
+          };
+        },
+      };
+
+      let pendingReplanAdapterCalls = 0;
+      const pendingReplanAdapter: ExternalActionAdapterPort = {
+        async dispatch(req) {
+          pendingReplanAdapterCalls += 1;
+          return {
+            providerAccount: 'mock-smtp',
+            receiptKey: `unexpected:${req.dispatchAttemptId}`,
+          };
+        },
+      };
+
+      const rtPendingReplan = new OpcServerBackgroundRuntime({
+        pool,
+        bus,
+        artifactStore,
+        modelGateway: pendingReplanGateway,
+        mcpGateway,
+        actionAdapter: pendingReplanAdapter,
+        options: { enabled: true, autoStart: false },
+      });
+
+      const tPendingReplan = await createTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `s2-tpending-replan:${randomUUID()}`,
+        title: 'Pending Approval Replan Wake Task',
+        envelopeId: env.result.envelopeId,
+        steps: [{ stepKey: 's1', title: '准备外发动作', executionTier: 'T1' }],
+      });
+      await transitionTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        taskId: tPendingReplan.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: `s2-tpending-replan-ready:${randomUUID()}`,
+      });
+
+      const pTick1 = await rtPendingReplan.tick();
+      expect(pTick1.errors).toEqual([]);
+      expect(pTick1.executedSteps).toBe(1);
+      expect(pendingReplanAdapterCalls).toBe(0);
+
+      const pendingStepId = tPendingReplan.result.steps[0]!.stepId;
+      const pendingIntentRow = (
+        await pool.query<{ id: string }>(
+          'SELECT id FROM opc.action_intent WHERE company_id = $1 AND step_id = $2',
+          [co.companyId, pendingStepId],
+        )
+      ).rows[0]!;
+      const pendingApprBefore = (
+        await pool.query<{ id: string; status: string }>(
+          'SELECT id, status FROM opc.approval WHERE company_id = $1 AND action_intent_id = $2',
+          [co.companyId, pendingIntentRow.id],
+        )
+      ).rows[0]!;
+      expect(pendingApprBefore.status).toBe('PENDING');
+
+      const taskVerBeforeReplan = Number(
+        (
+          await pool.query<{ version: string | number }>(
+            'SELECT version FROM opc.task WHERE company_id = $1 AND id = $2',
+            [co.companyId, tPendingReplan.result.taskId],
+          )
+        ).rows[0]!.version,
+      );
+
+      // Without approving, founder replans reusing s1 & invalidating all pending approvals
+      const pendingReplanRes = await replanTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        proposerPrincipalId: workerSvc.result.principalId,
+        taskId: tPendingReplan.result.taskId,
+        expectedVersion: taskVerBeforeReplan,
+        expectedPlanVersion: 1,
+        changeSummary: '保留 s1 并作废 PENDING 审批',
+        reuseStepKeys: ['s1'],
+        invalidateAllPendingApprovals: true,
+        idempotencyKey: `s2-replan-pending-revoke:${randomUUID()}`,
+      });
+      expect(pendingReplanRes.result.invalidatedApprovalIds).toContain(pendingApprBefore.id);
+
+      const pendingApprAfter = (
+        await pool.query<{ status: string }>('SELECT status FROM opc.approval WHERE id = $1', [
+          pendingApprBefore.id,
+        ])
+      ).rows[0]!;
+      expect(pendingApprAfter.status).toBe('REVOKED');
+
+      const pendingWaitAfter = (
+        await pool.query<{ state: string }>(
+          `SELECT state
+           FROM opc.wait_registration
+           WHERE company_id = $1 AND step_id = $2 AND match_event_type = 'action.approved'`,
+          [co.companyId, pendingStepId],
+        )
+      ).rows[0]!;
+      expect(pendingWaitAfter.state).toBe('CONSUMED');
+
+      const pendingStepAfterReplan = (
+        await pool.query<{ status: string }>(
+          'SELECT status FROM opc.step WHERE company_id = $1 AND id = $2',
+          [co.companyId, pendingStepId],
+        )
+      ).rows[0]!;
+      expect(pendingStepAfterReplan.status).toBe('READY_TO_RESUME');
+
+      const pendingRunAfterReplan = (
+        await pool.query<{ status: string }>(
+          'SELECT status FROM opc.run WHERE company_id = $1 AND step_id = $2 ORDER BY attempt_no DESC LIMIT 1',
+          [co.companyId, pendingStepId],
+        )
+      ).rows[0]!;
+      expect(pendingRunAfterReplan.status).toBe('CHECKPOINTED');
+
+      const cpCountRes = (
+        await pool.query<{ c: string }>(
+          'SELECT COUNT(*) AS c FROM opc.checkpoint WHERE company_id = $1 AND step_id = $2',
+          [co.companyId, pendingStepId],
+        )
+      ).rows[0]!;
+      expect(Number(cpCountRes.c)).toBeGreaterThanOrEqual(1);
+
+      const pTick2 = await rtPendingReplan.tick();
+      expect(pTick2.errors).toEqual([]);
+      expect(pTick2.executedSteps).toBe(1);
+      expect(pendingReplanModelCalls).toBe(2);
+      expect(pendingReplanAdapterCalls).toBe(0);
+
+      const pendingAttemptsAfter = (
+        await pool.query<{ c: string }>(
+          'SELECT COUNT(*) AS c FROM opc.dispatch_attempt WHERE company_id = $1 AND action_intent_id = $2',
+          [co.companyId, pendingIntentRow.id],
+        )
+      ).rows[0]!;
+      expect(Number(pendingAttemptsAfter.c)).toBe(0);
+
+      const pendingStepCompleted = (
+        await pool.query<{ status: string }>(
+          'SELECT status FROM opc.step WHERE company_id = $1 AND id = $2',
+          [co.companyId, pendingStepId],
+        )
+      ).rows[0]!;
+      expect(pendingStepCompleted.status).toBe('VERIFYING');
+
+      // 6. Batch 1 F-008: Model requiresApproval: false ignored without trusted policy
+      let optOutAdapterCalls = 0;
+      const optOutAdapter: ExternalActionAdapterPort = {
+        async dispatch(req) {
+          optOutAdapterCalls += 1;
+          return {
+            providerAccount: 'mock-smtp',
+            receiptKey: `optout:${req.dispatchAttemptId}`,
+          };
+        },
+      };
+      const optOutGateway: ModelGatewayPort = {
+        describe: () => ({
+          providerId: 'mock-optout',
+          modelId: 'codex/gpt-6-luna',
+          supportsStreaming: true,
+          supportsToolCalls: true,
+          supportsJsonMode: true,
+          maxContextTokens: 128_000,
+          maxOutputTokens: 4_096,
+        }),
+        async *invokeStream(_req: ModelInvokeRequest): AsyncIterable<ModelStreamEvent> {
+          const json = JSON.stringify({
+            type: 'prepare_action',
+            capabilityRef: 'email.send',
+            businessKey: 'optout-1',
+            params: { recipient: 'a@b.com', subject: 'x', body: 'y' },
+            requiresApproval: false,
+          });
+          yield { type: 'chunk', delta: json, index: 0 };
+          yield {
+            type: 'done',
+            finishReason: 'stop',
+            fullText: json,
+            usage: { inputTokens: 80, outputTokens: 40, costMicroUsd: nonNegativeMicroUsd(40n) },
+            usageReported: true,
+          };
+        },
+      };
+      const rtOptOut = new OpcServerBackgroundRuntime({
+        pool,
+        bus,
+        artifactStore,
+        modelGateway: optOutGateway,
+        mcpGateway,
+        actionAdapter: optOutAdapter,
+        options: { enabled: true, autoStart: false },
+      });
+      const tOptOut = await createTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `s2-toptout:${randomUUID()}`,
+        title: 'Untrusted Model Approval Opt-Out Task',
+        envelopeId: env.result.envelopeId,
+        steps: [{ stepKey: 's1', title: '尝试免审批外发', executionTier: 'T1' }],
+      });
+      await transitionTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        taskId: tOptOut.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: `s2-toptout-ready:${randomUUID()}`,
+      });
+      const optOutTick = await rtOptOut.tick();
+      expect(optOutTick.errors).toEqual([]);
+      expect(optOutTick.executedSteps).toBe(1);
+      expect(optOutAdapterCalls).toBe(0);
+
+      const optOutStepRow = (
+        await pool.query<{ status: string }>(
+          'SELECT status FROM opc.step WHERE company_id = $1 AND id = $2',
+          [co.companyId, tOptOut.result.steps[0]!.stepId],
+        )
+      ).rows[0]!;
+      expect(optOutStepRow.status).toBe('WAITING');
+      const optOutApprRows = await pool.query<{ status: string }>(
+        `SELECT a.status
+         FROM opc.approval a
+         JOIN opc.action_intent ai ON ai.company_id = a.company_id AND ai.id = a.action_intent_id
+         WHERE a.company_id = $1 AND ai.step_id = $2`,
+        [co.companyId, tOptOut.result.steps[0]!.stepId],
+      );
+      expect(optOutApprRows.rows).toHaveLength(1);
+      expect(optOutApprRows.rows[0]!.status).toBe('PENDING');
+    });
+  }, 120_000);
+
+  it('Session 2 CrossVerify Regressions (Batch 2 F-004: Selected Live Model Descriptor Consistency via listModels())', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const bus = new CommandBus(pool);
+      const artifactStore = new LocalArtifactStore(join(tempRoot, `s2-reg-listmodels-${randomUUID()}`));
+      const mcpGateway = new ManagedMcpGateway();
+
+      const co = await bootstrapCompany(pool, {
+        companyName: 'Session 2 Live listModels Co',
+        founderName: 'Founder Lin',
+        capMicroUsd: microUsd(200_000_000n),
+        quotaPolicy: { maxAgents: 10, maxRequests: 10, maxQueued: 20, maxWaitMs: 10_000 },
+        idempotencyKey: `boot-s2-listmodels:${randomUUID()}`,
+      });
+      const env = await openEnvelope(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `s2-listmodels-env:${randomUUID()}`,
+        accountId: co.budgetAccountId,
+        label: 'Session 2 Live listModels Envelope',
+        capMicroUsd: microUsd(50_000_000n),
+      });
+      await pool.query(
+        `INSERT INTO opc.provider_account (company_id, id, provider_name, account_fingerprint, credential_ref, status)
+         VALUES ($1, $2, 'magpie', $3, 'env://OPC_MODEL_API_KEY', 'ACTIVE')`,
+        [co.companyId, randomUUID(), `magpie:${co.companyId}`],
+      );
+
+      // 9. Batch 2 F-004: Selected live model descriptor consistency via listModels()
+      const capturedListModelRequests: ModelInvokeRequest[] = [];
+      const multiModelGateway: ModelGatewayPort = {
+        describe: () => ({
+          providerId: 'mock-multi',
+          modelId: 'default-json',
+          supportsStreaming: true,
+          supportsToolCalls: true,
+          supportsJsonMode: true,
+          maxContextTokens: 128_000,
+          maxOutputTokens: 4_096,
+        }),
+        listModels: () => [
+          {
+            providerId: 'mock-multi',
+            modelId: 'default-json',
+            supportsStreaming: true,
+            supportsToolCalls: true,
+            supportsJsonMode: true,
+            maxContextTokens: 128_000,
+            maxOutputTokens: 4_096,
+          },
+          {
+            providerId: 'mock-multi',
+            modelId: 'no-json-live',
+            supportsStreaming: true,
+            supportsToolCalls: true,
+            supportsJsonMode: false,
+            maxContextTokens: 128_000,
+            maxOutputTokens: 4_096,
+          },
+        ],
+        async *invokeStream(req: ModelInvokeRequest): AsyncIterable<ModelStreamEvent> {
+          capturedListModelRequests.push(req);
+          const json = JSON.stringify({
+            type: 'complete',
+            summary: `Invoked ${req.model ?? ''}`,
+            outputText: 'listModels intersection enforced',
+          });
+          yield { type: 'chunk', delta: json, index: 0 };
+          yield {
+            type: 'done',
+            finishReason: 'stop',
+            fullText: json,
+            usage: { inputTokens: 60, outputTokens: 30, costMicroUsd: nonNegativeMicroUsd(40n) },
+            usageReported: true,
+          };
+        },
+      };
+
+      const multiModelProfiles: ExecutionProfileCandidate[] = [
+        {
+          profileId: 'cheap-lying-no-json',
+          supportedTiers: ['T1', 'T2', 'T3', 'T4', 'T5'],
+          modelId: 'no-json-live',
+          providerId: 'mock-multi',
+          dataRegions: ['local', 'us-east-1'],
+          capabilities: ['streaming', 'json_mode'],
+          maxSensitivity: 'confidential',
+          qualityScore: 95,
+          expectedLatencyMs: 200,
+          expectedModelCostMicroUsd: microUsd(100n),
+        },
+        {
+          profileId: 'capable-default-json',
+          supportedTiers: ['T1', 'T2', 'T3', 'T4', 'T5'],
+          modelId: 'default-json',
+          providerId: 'mock-multi',
+          dataRegions: ['local', 'us-east-1'],
+          capabilities: ['streaming', 'json_mode'],
+          maxSensitivity: 'confidential',
+          qualityScore: 90,
+          expectedLatencyMs: 300,
+          expectedModelCostMicroUsd: microUsd(500n),
+        },
+      ];
+
+      const rtMultiModel = new OpcServerBackgroundRuntime({
+        pool,
+        bus,
+        artifactStore,
+        modelGateway: multiModelGateway,
+        mcpGateway,
+        options: { enabled: true, autoStart: false, profileCandidates: multiModelProfiles },
+      });
+      const tMultiModel = await createTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `s2-tmultimodel:${randomUUID()}`,
+        title: 'Live listModels Descriptor Consistency Task',
+        envelopeId: env.result.envelopeId,
+        steps: [{ stepKey: 's1', title: 'Select live JSON-capable model', executionTier: 'T1' }],
+      });
+      await transitionTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        taskId: tMultiModel.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: `s2-tmultimodel-ready:${randomUUID()}`,
+      });
+      const multiTick = await rtMultiModel.tick();
+      expect(multiTick.errors).toEqual([]);
+      expect(multiTick.executedSteps).toBe(1);
+      expect(capturedListModelRequests).toHaveLength(1);
+      expect(capturedListModelRequests[0]!.model).toBe('default-json');
+      expect(capturedListModelRequests[0]!.responseFormat?.type).toBe('json_object');
+    });
+  }, 120_000);
+
+  it('Session 2 CrossVerify Regressions (Batch 1 F-007: Production Entrypoint createProductionServerDepsFromEnv + createOpcServer Wires Optional actionAdapter & Blocks Unconfigured Outbound Dispatch)', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const bus = new CommandBus(pool);
+      const artifactDir = join(tempRoot, `s2-prod-artifacts-${randomUUID()}`);
+
+      const sseServer = await startLoopbackSseServer((callIndex) => {
+        if (callIndex === 1) {
+          return JSON.stringify({
+            type: 'prepare_action',
+            capabilityRef: 'email.send',
+            businessKey: 'prod-wired-mail-1',
+            params: { recipient: 'ops@example.com', subject: 'Prod OK', body: 'Wired' },
+            requiresApproval: true,
+          });
+        }
+        if (callIndex === 2) {
+          return JSON.stringify({
+            type: 'complete',
+            summary: '生产适配器派发完成',
+            outputText: 'prodAdapter dispatched once cleanly.',
+          });
+        }
+        if (callIndex === 3) {
+          return JSON.stringify({
+            type: 'prepare_action',
+            capabilityRef: 'email.send',
+            businessKey: 'prod-unconfigured-mail-1',
+            params: { recipient: 'ops@example.com', subject: 'Blocked', body: 'No adapter' },
+            requiresApproval: true,
+          });
+        }
+        return JSON.stringify({
+          type: 'complete',
+          summary: 'Should not complete without actionAdapter',
+          outputText: 'unexpected completion',
+        });
+      });
+
+      const baseEnv: Record<string, string> = {
+        OPC_DISABLE_DOCKER: '1',
+        OPC_ARTIFACT_DIR: artifactDir,
+        OPC_MODEL_BASE_URL: sseServer.baseUrl,
+        OPC_MODEL_API_KEY: 'loopback-prod-key',
+        OPC_MODEL_DEFAULT: 'gpt-4o-mini-loopback',
+        OPC_MODEL_PROVIDER_ID: 'http-openai',
+      };
+
+      const co = await bootstrapCompany(pool, {
+        companyName: 'Prod Entrypoint ActionAdapter Co',
+        founderName: 'Founder Sun',
+        capMicroUsd: microUsd(100_000_000n),
+        quotaPolicy: { maxAgents: 8, maxRequests: 8, maxQueued: 16, maxWaitMs: 10_000 },
+        idempotencyKey: `boot-s2-prod:${randomUUID()}`,
+      });
+      await createPrincipal(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `s2-prod-worker:${randomUUID()}`,
+        kind: 'service',
+        name: 'Prod Worker Service',
+        permissions: [
+          'org.request.route',
+          'usage.settle',
+          'action.prepare',
+          'action.commit',
+          'action.reconcile',
+          'step.claim',
+          'step.result.submit',
+          'step.verify',
+          'view.query',
+        ],
+      });
+      const env = await openEnvelope(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `s2-prod-env:${randomUUID()}`,
+        accountId: co.budgetAccountId,
+        label: 'Prod Action Envelope',
+        capMicroUsd: microUsd(50_000_000n),
+      });
+      await pool.query(
+        `INSERT INTO opc.provider_account (company_id, id, provider_name, account_fingerprint, credential_ref, status)
+         VALUES ($1, $2, 'http-openai', $3, 'env://OPC_MODEL_API_KEY', 'ACTIVE')`,
+        [co.companyId, randomUUID(), `http-openai:${co.companyId}`],
+      );
+
+      let prodAdapterCalls = 0;
+      const prodAdapter: ExternalActionAdapterPort = {
+        async dispatch(req) {
+          prodAdapterCalls += 1;
+          return {
+            providerAccount: 'prod-smtp',
+            receiptKey: `prod-rcpt:${req.dispatchAttemptId}`,
+            evidence: { ok: true },
+          };
+        },
+      };
+
+      const prodApp = createOpcServer(
+        createProductionServerDepsFromEnv(baseEnv, {
+          pool,
+          bus,
+          cwd: tempRoot,
+          actionAdapter: prodAdapter,
+          autoStartWorkers: false,
+        }),
+      );
+
+      try {
+        const prodRt = getOpcServerBackgroundRuntime(prodApp)!;
+        expect(prodRt).toBeDefined();
+
+        const tProd = await createTask(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: co.founderPrincipalId,
+          idempotencyKey: `s2-tprod-ok:${randomUUID()}`,
+          title: 'Prod Wired Outbound Dispatch Task',
+          envelopeId: env.result.envelopeId,
+          steps: [{ stepKey: 's1', title: '执行生产动作', executionTier: 'T1' }],
+        });
+        await transitionTask(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: co.founderPrincipalId,
+          taskId: tProd.result.taskId,
+          targetStatus: 'READY',
+          expectedVersion: 1,
+          idempotencyKey: `s2-tprod-ok-ready:${randomUUID()}`,
+        });
+
+        const prodTick1 = await prodRt.tick();
+        expect(prodTick1.errors).toEqual([]);
+        expect(prodTick1.executedSteps).toBe(1);
+        expect(prodAdapterCalls).toBe(0);
+
+        const prodIntent = (
+          await pool.query<{ id: string; params_hash: string }>(
+            'SELECT id, params_hash FROM opc.action_intent WHERE company_id = $1 AND step_id = $2',
+            [co.companyId, tProd.result.steps[0]!.stepId],
+          )
+        ).rows[0]!;
+        const prodApproval = (
+          await pool.query<{ id: string }>(
+            'SELECT id FROM opc.approval WHERE company_id = $1 AND action_intent_id = $2',
+            [co.companyId, prodIntent.id],
+          )
+        ).rows[0]!;
+        await approveAction(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: co.founderPrincipalId,
+          approvalId: prodApproval.id as never,
+          expectedParamsHash: prodIntent.params_hash,
+          idempotencyKey: `s2-prod-approve:${randomUUID()}`,
+        });
+
+        const prodTick2 = await prodRt.tick();
+        expect(prodTick2.errors).toEqual([]);
+        expect(prodTick2.executedSteps).toBe(1);
+        expect(prodAdapterCalls).toBe(1);
+
+        const prodStepAfter = (
+          await pool.query<{ status: string }>(
+            'SELECT status FROM opc.step WHERE company_id = $1 AND id = $2',
+            [co.companyId, tProd.result.steps[0]!.stepId],
+          )
+        ).rows[0]!;
+        expect(prodStepAfter.status).toBe('VERIFYING');
+      } finally {
+        await prodApp.close();
+      }
+
+      const unconfiguredApp = createOpcServer(
+        createProductionServerDepsFromEnv(baseEnv, {
+          pool,
+          bus,
+          cwd: tempRoot,
+          autoStartWorkers: false,
+        }),
+      );
+
+      try {
+        const unconfiguredRt = getOpcServerBackgroundRuntime(unconfiguredApp)!;
+        expect(unconfiguredRt).toBeDefined();
+
+        const tUnconf = await createTask(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: co.founderPrincipalId,
+          idempotencyKey: `s2-tunconf:${randomUUID()}`,
+          title: 'Unconfigured Outbound Dispatch Blocked Task',
+          envelopeId: env.result.envelopeId,
+          steps: [{ stepKey: 's1', title: '未配置适配器动作拦截', executionTier: 'T1' }],
+        });
+        await transitionTask(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: co.founderPrincipalId,
+          taskId: tUnconf.result.taskId,
+          targetStatus: 'READY',
+          expectedVersion: 1,
+          idempotencyKey: `s2-tunconf-ready:${randomUUID()}`,
+        });
+
+        const unconfTick1 = await unconfiguredRt.tick();
+        expect(unconfTick1.errors).toEqual([]);
+        expect(unconfTick1.executedSteps).toBe(1);
+
+        const unconfIntent = (
+          await pool.query<{ id: string; params_hash: string }>(
+            'SELECT id, params_hash FROM opc.action_intent WHERE company_id = $1 AND step_id = $2',
+            [co.companyId, tUnconf.result.steps[0]!.stepId],
+          )
+        ).rows[0]!;
+        const unconfApproval = (
+          await pool.query<{ id: string }>(
+            'SELECT id FROM opc.approval WHERE company_id = $1 AND action_intent_id = $2',
+            [co.companyId, unconfIntent.id],
+          )
+        ).rows[0]!;
+        await approveAction(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: co.founderPrincipalId,
+          approvalId: unconfApproval.id as never,
+          expectedParamsHash: unconfIntent.params_hash,
+          idempotencyKey: `s2-unconf-approve:${randomUUID()}`,
+        });
+
+        const unconfTick2 = await unconfiguredRt.tick();
+        expect(unconfTick2.errors.length).toBeGreaterThanOrEqual(1);
+
+        const unconfStepAfter = (
+          await pool.query<{ status: string }>(
+            'SELECT status FROM opc.step WHERE company_id = $1 AND id = $2',
+            [co.companyId, tUnconf.result.steps[0]!.stepId],
+          )
+        ).rows[0]!;
+        expect(unconfStepAfter.status).not.toBe('VERIFYING');
+        expect(unconfStepAfter.status).not.toBe('SUCCEEDED');
+        expect(prodAdapterCalls).toBe(1);
+      } finally {
+        await unconfiguredApp.close();
+        await sseServer.close();
+      }
+    });
+  }, 120_000);
+
+  it('Session 2 CrossVerify Regressions (Batch 1 F-009 & Batch 2 F-002: Dead-Lease Pre-Handoff AUTHORIZED Block & Post-Handoff Adapter Error -> UNKNOWN Without Redispatch)', async () => {
+    // Sub-case A: Dead-lease pre-handoff AUTHORIZED block
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const bus = new CommandBus(pool);
+      const artifactStore = new LocalArtifactStore(join(tempRoot, `s2-dead-lease-${randomUUID()}`));
+      const mcpGateway = new ManagedMcpGateway();
+
+      const co = await bootstrapCompany(pool, {
+        companyName: 'Dead Lease Pre-Handoff Co',
+        founderName: 'Founder Zhou',
+        capMicroUsd: microUsd(100_000_000n),
+        quotaPolicy: { maxAgents: 8, maxRequests: 8, maxQueued: 16, maxWaitMs: 10_000 },
+        idempotencyKey: `boot-s2-dead:${randomUUID()}`,
+      });
+      const workerSvc = await createPrincipal(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `s2-dead-worker:${randomUUID()}`,
+        kind: 'service',
+        name: 'Dead Lease Worker',
+        permissions: [
+          'org.request.route',
+          'usage.settle',
+          'action.prepare',
+          'action.commit',
+          'action.reconcile',
+          'step.claim',
+          'step.result.submit',
+          'step.verify',
+          'view.query',
+        ],
+      });
+      const env = await openEnvelope(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `s2-dead-env:${randomUUID()}`,
+        accountId: co.budgetAccountId,
+        label: 'Dead Lease Envelope',
+        capMicroUsd: microUsd(50_000_000n),
+      });
+      await pool.query(
+        `INSERT INTO opc.provider_account (company_id, id, provider_name, account_fingerprint, credential_ref, status)
+         VALUES ($1, $2, 'magpie', $3, 'env://OPC_MODEL_API_KEY', 'ACTIVE')`,
+        [co.companyId, randomUUID(), `magpie:${co.companyId}`],
+      );
+
+      let deadLeaseAdapterCalls = 0;
+      const deadLeaseAdapter: ExternalActionAdapterPort = {
+        async dispatch(req) {
+          deadLeaseAdapterCalls += 1;
+          return {
+            providerAccount: 'mock-smtp',
+            receiptKey: `dead-lease:${req.dispatchAttemptId}`,
+          };
+        },
+      };
+      let modelCalls = 0;
+      const deadLeaseGateway: ModelGatewayPort = {
+        describe: () => ({
+          providerId: 'mock-dead-lease',
+          modelId: 'codex/gpt-6-luna',
+          supportsStreaming: true,
+          supportsToolCalls: true,
+          supportsJsonMode: true,
+          maxContextTokens: 128_000,
+          maxOutputTokens: 4_096,
+        }),
+        async *invokeStream(_req: ModelInvokeRequest): AsyncIterable<ModelStreamEvent> {
+          modelCalls += 1;
+          const json =
+            modelCalls === 1
+              ? JSON.stringify({
+                  type: 'prepare_action',
+                  capabilityRef: 'email.send',
+                  businessKey: 'dead-lease-pre-handoff-1',
+                  params: { recipient: 'a@b.com', subject: 'Dead Lease', body: 'Test' },
+                  requiresApproval: true,
+                })
+              : JSON.stringify({
+                  type: 'complete',
+                  summary: 'Should not complete when prior lease left AUTHORIZED attempt',
+                  outputText: 'blocked',
+                });
+          yield { type: 'chunk', delta: json, index: 0 };
+          yield {
+            type: 'done',
+            finishReason: 'stop',
+            fullText: json,
+            usage: { inputTokens: 80, outputTokens: 40, costMicroUsd: nonNegativeMicroUsd(40n) },
+            usageReported: true,
+          };
+        },
+      };
+
+      const rt1 = new OpcServerBackgroundRuntime({
+        pool,
+        bus,
+        artifactStore,
+        modelGateway: deadLeaseGateway,
+        mcpGateway,
+        actionAdapter: deadLeaseAdapter,
+        options: { enabled: true, autoStart: false },
+      });
+
+      const tDead = await createTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `s2-tdead:${randomUUID()}`,
+        title: 'Dead Lease Pre-Handoff AUTHORIZED Block Task',
+        envelopeId: env.result.envelopeId,
+        steps: [{ stepKey: 's1', title: 'Dead lease pre-handoff step', executionTier: 'T1', maxRetries: 3 }],
+      });
+      await transitionTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        taskId: tDead.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: `s2-tdead-ready:${randomUUID()}`,
+      });
+
+      const dTick1 = await rt1.tick();
+      expect(dTick1.errors).toEqual([]);
+      expect(dTick1.executedSteps).toBe(1);
+      expect(deadLeaseAdapterCalls).toBe(0);
+
+      const deadStepId = tDead.result.steps[0]!.stepId;
+      const deadIntent = (
+        await pool.query<{ id: string; params_hash: string }>(
+          'SELECT id, params_hash FROM opc.action_intent WHERE company_id = $1 AND step_id = $2',
+          [co.companyId, deadStepId],
+        )
+      ).rows[0]!;
+      const deadAppr = (
+        await pool.query<{ id: string }>(
+          'SELECT id FROM opc.approval WHERE company_id = $1 AND action_intent_id = $2',
+          [co.companyId, deadIntent.id],
+        )
+      ).rows[0]!;
+      await approveAction(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        approvalId: deadAppr.id as never,
+        expectedParamsHash: deadIntent.params_hash,
+        idempotencyKey: `s2-dead-approve:${randomUUID()}`,
+      });
+
+      await wakeDueWaits(pool, co.companyId);
+      const manualClaim = await claimStep(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: workerSvc.result.principalId,
+        stepId: deadStepId,
+        idempotencyKey: `s2-dead-manual-claim:${randomUUID()}`,
+      });
+      await commitAction(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: workerSvc.result.principalId,
+        idempotencyKey: `s2-dead-manual-commit:${randomUUID()}`,
+        actionIntentId: deadIntent.id as never,
+        leaseId: manualClaim.result.leaseId,
+        fencingEpoch: manualClaim.result.fencingEpoch,
+        approvalId: deadAppr.id as never,
+      });
+
+      await pool.query(
+        `UPDATE opc.lease
+         SET expires_at = clock_timestamp() - interval '1 second'
+         WHERE company_id = $1 AND id = $2`,
+        [co.companyId, manualClaim.result.leaseId],
+      );
+
+      const rt2 = new OpcServerBackgroundRuntime({
+        pool,
+        bus: new CommandBus(pool),
+        artifactStore,
+        modelGateway: deadLeaseGateway,
+        mcpGateway,
+        actionAdapter: deadLeaseAdapter,
+        options: { enabled: true, autoStart: false },
+      });
+      const dTick2 = await rt2.tick();
+      expect(dTick2.errors).toEqual([]);
+      expect(dTick2.executedSteps).toBe(0);
+      expect(deadLeaseAdapterCalls).toBe(0);
+
+      const deadStepAfter = (
+        await pool.query<{ status: string }>(
+          'SELECT status FROM opc.step WHERE company_id = $1 AND id = $2',
+          [co.companyId, deadStepId],
+        )
+      ).rows[0]!;
+      expect(deadStepAfter.status).not.toBe('VERIFYING');
+      expect(deadStepAfter.status).not.toBe('SUCCEEDED');
+
+      const deadAttempt = (
+        await pool.query<{ status: string; lease_id: string | null }>(
+          'SELECT status, lease_id FROM opc.dispatch_attempt WHERE company_id = $1 AND action_intent_id = $2',
+          [co.companyId, deadIntent.id],
+        )
+      ).rows[0]!;
+      expect(deadAttempt.status).toBe('AUTHORIZED');
+      expect(deadAttempt.lease_id).toBe(manualClaim.result.leaseId);
+    });
+
+    // Sub-case B: Post-handoff adapter exception -> UNKNOWN without redispatch
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const bus = new CommandBus(pool);
+      const artifactStore = new LocalArtifactStore(join(tempRoot, `s2-post-err-${randomUUID()}`));
+      const mcpGateway = new ManagedMcpGateway();
+
+      const co = await bootstrapCompany(pool, {
+        companyName: 'Post-Handoff Adapter Error Co',
+        founderName: 'Founder Wu',
+        capMicroUsd: microUsd(100_000_000n),
+        quotaPolicy: { maxAgents: 8, maxRequests: 8, maxQueued: 16, maxWaitMs: 10_000 },
+        idempotencyKey: `boot-s2-posterr:${randomUUID()}`,
+      });
+      await createPrincipal(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `s2-posterr-worker:${randomUUID()}`,
+        kind: 'service',
+        name: 'Post Handoff Error Worker',
+        permissions: [
+          'org.request.route',
+          'usage.settle',
+          'action.prepare',
+          'action.commit',
+          'action.reconcile',
+          'step.claim',
+          'step.result.submit',
+          'step.verify',
+          'view.query',
+        ],
+      });
+      const env = await openEnvelope(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `s2-posterr-env:${randomUUID()}`,
+        accountId: co.budgetAccountId,
+        label: 'Post Handoff Envelope',
+        capMicroUsd: microUsd(50_000_000n),
+      });
+      await pool.query(
+        `INSERT INTO opc.provider_account (company_id, id, provider_name, account_fingerprint, credential_ref, status)
+         VALUES ($1, $2, 'magpie', $3, 'env://OPC_MODEL_API_KEY', 'ACTIVE')`,
+        [co.companyId, randomUUID(), `magpie:${co.companyId}`],
+      );
+
+      let adapterCalls = 0;
+      const failingAdapter: ExternalActionAdapterPort = {
+        async dispatch() {
+          adapterCalls += 1;
+          throw new Error('network_timeout_after_handoff');
+        },
+      };
+      let errModelCalls = 0;
+      const errGateway: ModelGatewayPort = {
+        describe: () => ({
+          providerId: 'mock-posterr',
+          modelId: 'codex/gpt-6-luna',
+          supportsStreaming: true,
+          supportsToolCalls: true,
+          supportsJsonMode: true,
+          maxContextTokens: 128_000,
+          maxOutputTokens: 4_096,
+        }),
+        async *invokeStream(_req: ModelInvokeRequest): AsyncIterable<ModelStreamEvent> {
+          errModelCalls += 1;
+          const json =
+            errModelCalls === 1
+              ? JSON.stringify({
+                  type: 'prepare_action',
+                  capabilityRef: 'email.send',
+                  businessKey: 'post-handoff-timeout-1',
+                  params: { recipient: 'a@b.com', subject: 'Timeout', body: 'Test' },
+                  requiresApproval: true,
+                })
+              : JSON.stringify({
+                  type: 'complete',
+                  summary: 'Should never complete with UNKNOWN action',
+                  outputText: 'blocked',
+                });
+          yield { type: 'chunk', delta: json, index: 0 };
+          yield {
+            type: 'done',
+            finishReason: 'stop',
+            fullText: json,
+            usage: { inputTokens: 80, outputTokens: 40, costMicroUsd: nonNegativeMicroUsd(40n) },
+            usageReported: true,
+          };
+        },
+      };
+
+      const rt1 = new OpcServerBackgroundRuntime({
+        pool,
+        bus,
+        artifactStore,
+        modelGateway: errGateway,
+        mcpGateway,
+        actionAdapter: failingAdapter,
+        options: { enabled: true, autoStart: false },
+      });
+
+      const tErr = await createTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `s2-tposterr:${randomUUID()}`,
+        title: 'Post-Handoff Adapter Error UNKNOWN Task',
+        envelopeId: env.result.envelopeId,
+        steps: [{ stepKey: 's1', title: 'Adapter timeout step', executionTier: 'T1', maxRetries: 3 }],
+      });
+      await transitionTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        taskId: tErr.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: `s2-tposterr-ready:${randomUUID()}`,
+      });
+
+      const eTick1 = await rt1.tick();
+      expect(eTick1.errors).toEqual([]);
+      expect(eTick1.executedSteps).toBe(1);
+      expect(adapterCalls).toBe(0);
+
+      const errStepId = tErr.result.steps[0]!.stepId;
+      const errIntentBefore = (
+        await pool.query<{ id: string; params_hash: string }>(
+          'SELECT id, params_hash FROM opc.action_intent WHERE company_id = $1 AND step_id = $2',
+          [co.companyId, errStepId],
+        )
+      ).rows[0]!;
+      const errAppr = (
+        await pool.query<{ id: string }>(
+          'SELECT id FROM opc.approval WHERE company_id = $1 AND action_intent_id = $2',
+          [co.companyId, errIntentBefore.id],
+        )
+      ).rows[0]!;
+      await approveAction(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        approvalId: errAppr.id as never,
+        expectedParamsHash: errIntentBefore.params_hash,
+        idempotencyKey: `s2-posterr-approve:${randomUUID()}`,
+      });
+
+      const eTick2 = await rt1.tick();
+      expect(eTick2.errors.some((e) => e.includes('network_timeout_after_handoff'))).toBe(true);
+      expect(adapterCalls).toBe(1);
+
+      const attemptAfterErr = (
+        await pool.query<{ status: string; error_detail: string | null }>(
+          'SELECT status, error_detail FROM opc.dispatch_attempt WHERE company_id = $1 AND action_intent_id = $2',
+          [co.companyId, errIntentBefore.id],
+        )
+      ).rows[0]!;
+      expect(attemptAfterErr.status).toBe('UNKNOWN');
+      expect(attemptAfterErr.error_detail).toContain('network_timeout_after_handoff');
+
+      const intentAfterErr = (
+        await pool.query<{ status: string }>(
+          'SELECT status FROM opc.action_intent WHERE company_id = $1 AND id = $2',
+          [co.companyId, errIntentBefore.id],
+        )
+      ).rows[0]!;
+      expect(intentAfterErr.status).toBe('UNKNOWN');
+
+      // Expire lease & run second runtime -> ZERO redispatch, step stays blocked (NOT VERIFYING/SUCCEEDED)
+      await pool.query(
+        `UPDATE opc.lease
+         SET expires_at = clock_timestamp() - interval '1 second'
+         WHERE company_id = $1 AND task_id = $2 AND active = true`,
+        [co.companyId, tErr.result.taskId],
+      );
+      const rt2 = new OpcServerBackgroundRuntime({
+        pool,
+        bus: new CommandBus(pool),
+        artifactStore,
+        modelGateway: errGateway,
+        mcpGateway,
+        actionAdapter: failingAdapter,
+        options: { enabled: true, autoStart: false },
+      });
+      const eTick3 = await rt2.tick();
+      expect(eTick3.errors).toEqual([]);
+      expect(eTick3.executedSteps).toBe(0);
+      expect(adapterCalls).toBe(1);
+
+      const attemptsTotal = (
+        await pool.query<{ c: string }>(
+          'SELECT COUNT(*) AS c FROM opc.dispatch_attempt WHERE company_id = $1 AND action_intent_id = $2',
+          [co.companyId, errIntentBefore.id],
+        )
+      ).rows[0]!;
+      expect(Number(attemptsTotal.c)).toBe(1);
+
+      const errStepAfter = (
+        await pool.query<{ status: string }>(
+          'SELECT status FROM opc.step WHERE company_id = $1 AND id = $2',
+          [co.companyId, errStepId],
+        )
+      ).rows[0]!;
+      expect(errStepAfter.status).not.toBe('VERIFYING');
+      expect(errStepAfter.status).not.toBe('SUCCEEDED');
+    });
+  }, 120_000);
+
+  it('Session 2 CrossVerify Regressions (Batch 2 F-006 & Batch 3 F-006: ACL-Enforced Execution RAG in Prompt & Sources, Multi-Reader Deliverable ACL & Capability Quarantine)', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const bus = new CommandBus(pool);
+      const artifactStore = new LocalArtifactStore(join(tempRoot, `s2-rag-acl-${randomUUID()}`));
+      const embeddingProvider = new DeterministicEmbeddingProvider();
+      const mcpGateway = new ManagedMcpGateway();
+
+      const co = await bootstrapCompany(pool, {
+        companyName: 'Execution RAG ACL & Multi-Reader Co',
+        founderName: 'Founder Xu',
+        capMicroUsd: microUsd(200_000_000n),
+        quotaPolicy: { maxAgents: 10, maxRequests: 10, maxQueued: 20, maxWaitMs: 10_000 },
+        idempotencyKey: `boot-s2-rag:${randomUUID()}`,
+      });
+      const workerSvc = await createPrincipal(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `s2-rag-worker:${randomUUID()}`,
+        kind: 'service',
+        name: 'RAG Execution Service Worker',
+        permissions: [
+          'org.request.route',
+          'usage.settle',
+          'action.reconcile',
+          'step.claim',
+          'step.result.submit',
+          'step.verify',
+          'view.query',
+          'capability.publish',
+        ],
+        issueApiToken: true,
+      });
+      await grantPermission(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        targetPrincipalId: workerSvc.result.principalId,
+        permission: 'memory.read',
+        scopeRef: 'private:founder-only',
+        idempotencyKey: `s2-rag-grant-mem:${randomUUID()}`,
+      });
+      await grantPermission(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        targetPrincipalId: workerSvc.result.principalId,
+        permission: 'memory.read',
+        scopeRef: 'private:founder-rag',
+        idempotencyKey: `s2-rag-grant-exp:${randomUUID()}`,
+      });
+
+      const reviewerHuman = await createPrincipal(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `s2-rag-reviewer:${randomUUID()}`,
+        kind: 'human',
+        name: 'Capability Reviewer Human',
+        permissions: ['view.query', 'step.verify', 'capability.publish'],
+        issueApiToken: true,
+      });
+      const otherHuman = await createPrincipal(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `s2-rag-other:${randomUUID()}`,
+        kind: 'human',
+        name: 'Restricted Reader Colleague',
+        permissions: ['view.query', 'org.request.route'],
+        issueApiToken: true,
+      });
+
+      const env = await openEnvelope(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `s2-rag-env:${randomUUID()}`,
+        accountId: co.budgetAccountId,
+        label: 'Execution RAG Envelope',
+        capMicroUsd: microUsd(50_000_000n),
+      });
+      await pool.query(
+        `INSERT INTO opc.provider_account (company_id, id, provider_name, account_fingerprint, credential_ref, status)
+         VALUES ($1, $2, 'magpie', $3, 'env://OPC_MODEL_API_KEY', 'ACTIVE')`,
+        [co.companyId, randomUUID(), `magpie:${co.companyId}`],
+      );
+
+      const shaHex = (s: string): string => createHash('sha256').update(s, 'utf8').digest('hex');
+
+      // Register & activate a healthy capability linked to the allowed execution experience
+      const healthyReg = await registerCapabilityVersion(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: workerSvc.result.principalId,
+        idempotencyKey: `s2-cap-healthy-reg:${randomUUID()}`,
+        slug: 'skill.deployment-audit-analyzer',
+        kind: 'Skill',
+        description: 'Healthy deployment audit skill',
+        contentHash: shaHex('healthy-cap-v1'),
+        spec: { executable: true },
+        worstCaseCostMicroUsd: microUsd(5_000n),
+      });
+      await recordCapabilityEvaluation(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: reviewerHuman.result.principalId,
+        idempotencyKey: `s2-cap-healthy-eval:${randomUUID()}`,
+        capabilityVersionId: healthyReg.result.version.versionId,
+        datasetRef: 'holdout:deploy-audit',
+        datasetHash: shaHex('holdout-deploy-audit'),
+        rubricHash: shaHex('rubric-deploy-audit'),
+        verdict: 'PASS',
+        profileMetrics: {
+          sampleSize: 4,
+          observedPasses: 4,
+          unknownCount: 0,
+          p95LatencyMs: 50,
+          avgCostMicroUsd: microUsd(500n),
+        },
+      });
+      const healthyPub = await publishCapability(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `s2-cap-healthy-pub:${randomUUID()}`,
+        capabilityId: healthyReg.result.capability.capabilityId,
+        capabilityVersionId: healthyReg.result.version.versionId,
+        targetStatus: 'ACTIVE',
+        reason: 'Healthy active capability for execution RAG',
+      });
+
+      // Register, activate, and quarantine a second capability for the denied execution experience
+      const quarantinedReg = await registerCapabilityVersion(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: workerSvc.result.principalId,
+        idempotencyKey: `s2-cap-quar-reg:${randomUUID()}`,
+        slug: 'skill.quarantined-audit-analyzer',
+        kind: 'Skill',
+        description: 'Quarantined deployment audit skill',
+        contentHash: shaHex('quarantined-cap-v1'),
+        spec: { executable: true },
+        worstCaseCostMicroUsd: microUsd(5_000n),
+      });
+      await recordCapabilityEvaluation(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: reviewerHuman.result.principalId,
+        idempotencyKey: `s2-cap-quar-eval:${randomUUID()}`,
+        capabilityVersionId: quarantinedReg.result.version.versionId,
+        datasetRef: 'holdout:deploy-audit-q',
+        datasetHash: shaHex('holdout-deploy-audit-q'),
+        rubricHash: shaHex('rubric-deploy-audit-q'),
+        verdict: 'PASS',
+        profileMetrics: {
+          sampleSize: 4,
+          observedPasses: 4,
+          unknownCount: 0,
+          p95LatencyMs: 50,
+          avgCostMicroUsd: microUsd(500n),
+        },
+      });
+      const quarantinedPub = await publishCapability(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `s2-cap-quar-pub:${randomUUID()}`,
+        capabilityId: quarantinedReg.result.capability.capabilityId,
+        capabilityVersionId: quarantinedReg.result.version.versionId,
+        targetStatus: 'ACTIVE',
+        reason: 'Initial publish prior to quarantine',
+      });
+
+      // Seed Founder private memory (visible to Founder & workerSvc via scoped memory.read, hidden from otherHuman)
+      const founderMem = await proposeMemory(bus, embeddingProvider, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `s2-mem-founder:${randomUUID()}`,
+        scopeRef: 'private:founder-only',
+        factKey: 'founder.private.audit.rule',
+        kind: 'semantic',
+        epistemicType: 'Fact',
+        title: 'Founder Private Deployment Audit Rule',
+        contentText:
+          'PRIVATE_MEM_FOUNDER_MARKER deployment audit workflow analysis requires strict rollback checks.',
+        sourceRef: 'private://founder-audit-rule',
+        purpose: 'general',
+        rightsRef: 'restricted',
+      });
+      const founderMemVerified = await verifyMemory(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: workerSvc.result.principalId,
+        idempotencyKey: `s2-mem-founder-v:${randomUUID()}`,
+        memoryId: founderMem.result.memory.memoryId,
+        version: founderMem.result.memory.version,
+        verdict: 'PASS',
+        evidenceRefs: ['verify:founder-mem'],
+      });
+      await promoteMemory(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `s2-mem-founder-p:${randomUUID()}`,
+        memoryId: founderMem.result.memory.memoryId,
+        expectedVersion: founderMemVerified.result.memory.version,
+      });
+
+      // Seed 1 accessible execution experience (EXEC_RAG_ALLOWED_MARKER) & 1 restricted experience (EXEC_RAG_DENIED_MARKER)
+      const allowedExp = await recordExecutionExperience(bus, embeddingProvider, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `s2-exp-allowed:${randomUUID()}`,
+        capabilityId: healthyPub.result.capability.capabilityId,
+        capabilityVersionId: healthyPub.result.version.versionId,
+        scopeRef: 'private:founder-rag',
+        purpose: 'execution_feedback',
+        rightsRef: 'internal',
+        outcomeKind: 'SUCCESS',
+        summaryText:
+          'EXEC_RAG_ALLOWED_MARKER deployment audit workflow analysis completed cleanly with deterministic checks.',
+        costMicroUsd: microUsd(400n),
+        durationMs: 120,
+      });
+
+      await recordExecutionExperience(bus, embeddingProvider, {
+        companyId: co.companyId,
+        actorPrincipalId: otherHuman.result.principalId,
+        idempotencyKey: `s2-exp-denied:${randomUUID()}`,
+        capabilityId: quarantinedPub.result.capability.capabilityId,
+        capabilityVersionId: quarantinedPub.result.version.versionId,
+        scopeRef: 'private:other-only',
+        purpose: 'execution_feedback',
+        rightsRef: 'restricted',
+        outcomeKind: 'SUCCESS',
+        summaryText:
+          'EXEC_RAG_DENIED_MARKER deployment audit workflow analysis confidential colleague note.',
+        costMicroUsd: microUsd(400n),
+        durationMs: 120,
+      });
+
+      await quarantineOrRevokeCapability(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        capabilityId: quarantinedPub.result.capability.capabilityId,
+        action: 'QUARANTINE',
+        reason: 'Quarantined capability must hide linked execution experience',
+        idempotencyKey: `s2-cap-quar-now:${randomUUID()}`,
+      });
+
+      const capturedPrompts: string[] = [];
+      const ragGateway: ModelGatewayPort = {
+        describe: () => ({
+          providerId: 'mock-rag',
+          modelId: 'codex/gpt-6.1-terra',
+          supportsStreaming: true,
+          supportsToolCalls: true,
+          supportsJsonMode: true,
+          maxContextTokens: 128_000,
+          maxOutputTokens: 4_096,
+        }),
+        async *invokeStream(req: ModelInvokeRequest): AsyncIterable<ModelStreamEvent> {
+          const promptText = req.messages
+            .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)))
+            .join('\n');
+          capturedPrompts.push(promptText);
+          const json = JSON.stringify({
+            type: 'complete',
+            summary: 'Completed deployment audit workflow analysis using authorized RAG sources',
+            outputText: '## Deployment Audit Analysis\n\nVerified with authorized experience and rule.',
+          });
+          yield { type: 'chunk', delta: json, index: 0 };
+          yield {
+            type: 'done',
+            finishReason: 'stop',
+            fullText: json,
+            usage: { inputTokens: 120, outputTokens: 60, costMicroUsd: nonNegativeMicroUsd(80n) },
+            usageReported: true,
+          };
+        },
+      };
+
+      const app = createOpcServer({
+        pool,
+        bus,
+        artifactStore,
+        modelGateway: ragGateway,
+        mcpGateway,
+        embeddingProvider,
+      });
+      const rt = new OpcServerBackgroundRuntime({
+        pool,
+        bus,
+        artifactStore,
+        modelGateway: ragGateway,
+        mcpGateway,
+        embeddingProvider,
+        options: { enabled: true, autoStart: false },
+      });
+
+      try {
+        const tRag = await createTask(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: co.founderPrincipalId,
+          idempotencyKey: `s2-trag:${randomUUID()}`,
+          title: 'deployment audit workflow analysis',
+          goal: 'Perform deployment audit workflow analysis using historical execution experiences',
+          envelopeId: env.result.envelopeId,
+          steps: [
+            {
+              stepKey: 's_rag',
+              title: 'deployment audit workflow analysis step',
+              executionTier: 'T2',
+              assignedPrincipalId: workerSvc.result.principalId,
+            },
+          ],
+        });
+        await transitionTask(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: co.founderPrincipalId,
+          taskId: tRag.result.taskId,
+          targetStatus: 'READY',
+          expectedVersion: 1,
+          idempotencyKey: `s2-trag-ready:${randomUUID()}`,
+        });
+
+        const ragTick = await rt.tick();
+        expect(ragTick.errors).toEqual([]);
+        expect(ragTick.executedSteps).toBe(1);
+        expect(capturedPrompts).toHaveLength(1);
+        expect(capturedPrompts[0]).toContain('EXEC_RAG_ALLOWED_MARKER');
+        expect(capturedPrompts[0]).toContain('PRIVATE_MEM_FOUNDER_MARKER');
+        expect(capturedPrompts[0]).not.toContain('EXEC_RAG_DENIED_MARKER');
+
+        // Multi-reader deliverable ACL: Founder sees BOTH authorized private memory & authorized execution_rag
+        const founderDelivRes = await app.inject({
+          method: 'GET',
+          url: `/api/tasks/${tRag.result.taskId}/deliverables?audience=user`,
+          headers: { authorization: `Bearer ${co.founderToken}` },
+        });
+        expect(founderDelivRes.statusCode).toBe(200);
+        const founderSources = (
+          founderDelivRes.json() as {
+            steps: Array<{
+              sources: Array<{ kind: string; id: string; excerptSummary?: string | null }>;
+            }>;
+          }
+        ).steps[0]!.sources;
+        expect(
+          founderSources.some(
+            (s) =>
+              s.kind === 'execution_rag' &&
+              s.id === allowedExp.result.experienceId &&
+              (s.excerptSummary ?? '').includes('EXEC_RAG_ALLOWED_MARKER'),
+          ),
+        ).toBe(true);
+        expect(
+          founderSources.some(
+            (s) =>
+              s.kind === 'memory' &&
+              s.id === founderMem.result.memory.memoryId &&
+              (s.excerptSummary ?? '').includes('PRIVATE_MEM_FOUNDER_MARKER'),
+          ),
+        ).toBe(true);
+        expect(JSON.stringify(founderSources)).not.toContain('EXEC_RAG_DENIED_MARKER');
+
+        // Multi-reader deliverable ACL: unauthorized otherHuman sees NEITHER private memory NOR private execution_rag
+        const otherDelivRes = await app.inject({
+          method: 'GET',
+          url: `/api/tasks/${tRag.result.taskId}/deliverables?audience=user`,
+          headers: { authorization: `Bearer ${otherHuman.result.apiToken!}` },
+        });
+        expect(otherDelivRes.statusCode).toBe(200);
+        const otherSources = (
+          otherDelivRes.json() as {
+            steps: Array<{ sources: Array<{ kind: string; id: string }> }>;
+          }
+        ).steps[0]!.sources;
+        expect(otherSources.some((s) => s.id === founderMem.result.memory.memoryId)).toBe(false);
+        expect(otherSources.some((s) => s.id === allowedExp.result.experienceId)).toBe(false);
+
+        // Quarantine the capability linked to the execution-RAG source -> immediately filtered out for Founder!
+        await quarantineOrRevokeCapability(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: co.founderPrincipalId,
+          capabilityId: healthyPub.result.capability.capabilityId,
+          action: 'QUARANTINE',
+          reason: 'Quarantine healthy capability post-delivery',
+          idempotencyKey: `s2-cap-healthy-quar:${randomUUID()}`,
+        });
+
+        const founderAfterQuarRes = await app.inject({
+          method: 'GET',
+          url: `/api/tasks/${tRag.result.taskId}/deliverables?audience=user`,
+          headers: { authorization: `Bearer ${co.founderToken}` },
+        });
+        expect(founderAfterQuarRes.statusCode).toBe(200);
+        const founderAfterQuarSources = (
+          founderAfterQuarRes.json() as {
+            steps: Array<{ sources: Array<{ kind: string; id: string }> }>;
+          }
+        ).steps[0]!.sources;
+        expect(
+          founderAfterQuarSources.some((s) => s.id === allowedExp.result.experienceId),
+        ).toBe(false);
+        expect(
+          founderAfterQuarSources.some((s) => s.id === founderMem.result.memory.memoryId),
+        ).toBe(true);
+      } finally {
+        await app.close();
+      }
+    });
+  }, 120_000);
 });

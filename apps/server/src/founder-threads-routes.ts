@@ -58,6 +58,7 @@ import type { Pool, PoolClient } from 'pg';
 import { z } from 'zod';
 import { authenticateBearerRequest } from './auth.js';
 import {
+  FOUNDER_DESK_COORDINATOR_SERVICE_NAME,
   buildLiveT0ToolValidatorRegistry,
   buildValidatedT0StepInput,
   checkPrincipalFounderDeskGrants,
@@ -65,6 +66,7 @@ import {
   extractEffectiveToolArgsFromStepInput,
   getBaselineT0ToolDescriptor,
   isCanonicalArtifactStorageRef,
+  isHrAgentEligibleForStep,
   isTextMaterialAttachment,
   listRawGatewayTools,
   loadActiveOrgsInTx,
@@ -77,6 +79,7 @@ import {
   type CapabilityBlockerView,
   type ConversationMessageMode,
   type FounderDeskReferencedTaskView,
+  type LiveHrAgentCatalogEntry,
   type LiveToolCatalogEntry,
   type NormalizedProposal,
   type PlanRevisionProposalView,
@@ -94,6 +97,7 @@ export interface RegisterFounderThreadsRoutesOptions {
   readonly mcpGateway?: ManagedMcpGateway | undefined;
   readonly externalMcpManager?: ExternalMcpManager | undefined;
   readonly hasMediaSandbox?: boolean | undefined;
+  readonly coordinatorPrincipalId?: PrincipalId | undefined;
 }
 
 export type MediaKind = 'image' | 'video' | 'audio' | 'document' | 'other';
@@ -1757,7 +1761,7 @@ export function registerFounderThreadsRoutes(
   app: FastifyInstance,
   deps: RegisterFounderThreadsRoutesOptions,
 ): void {
-  const { pool, bus, artifactStore, mcpGateway, hasMediaSandbox } = deps;
+  const { pool, bus, artifactStore, mcpGateway, hasMediaSandbox, coordinatorPrincipalId } = deps;
 
   const appendTaskThreadSystemNote = async (params: {
     readonly companyId: CompanyId;
@@ -3361,6 +3365,7 @@ export function registerFounderThreadsRoutes(
           serviceContractCaps: new Set(liveCatalog.serviceContractCaps),
           blockedCapabilities: new Set(liveCatalog.blockedCapabilities),
           activeRoleRefs: liveCatalog.activeRoleRefs,
+          hrAgents: liveCatalog.hrAgents,
           textAttachmentIds: clonedTextAttachmentIds,
         },
       );
@@ -4253,6 +4258,7 @@ export function registerFounderThreadsRoutes(
           readonly serviceContractCaps: ReadonlySet<string>;
           readonly blockedCapabilities: ReadonlySet<string>;
           readonly activeRoleRefs: ReadonlySet<string>;
+          readonly hrAgents: readonly LiveHrAgentCatalogEntry[];
         };
 
     const gatewayTools = await listRawGatewayTools(mcpGateway);
@@ -4346,8 +4352,11 @@ export function registerFounderThreadsRoutes(
         // verify targetTaskId, baseTaskVersion, basePlanVersion, full operation equivalence,
         // and non-null distinct proposerPrincipalId directly from persisted meta_json->'planRevision'.
         const revRow = (
-          await tx.client.query<{ readonly plan_revision: unknown }>(
-            `SELECT cm.meta_json->'planRevision' AS plan_revision
+          await tx.client.query<{
+            readonly author_principal_id: string | null;
+            readonly plan_revision: unknown;
+          }>(
+            `SELECT cm.author_principal_id, cm.meta_json->'planRevision' AS plan_revision
              FROM opc.conversation_message cm
              JOIN opc.conversation_thread ct
                ON ct.company_id = cm.company_id
@@ -4673,34 +4682,50 @@ export function registerFounderThreadsRoutes(
             { revisionId: body.revisionId, taskId: targetTaskId },
           );
         }
-        if (rawProposerId === auth.principalId) {
+        if (
+          revRow.author_principal_id === null ||
+          revRow.author_principal_id !== rawProposerId ||
+          revRow.author_principal_id === auth.principalId
+        ) {
           throw new OpcError(
             'SEPARATION_OF_DUTIES_VIOLATION',
-            'Replan proposer principal must be distinct from the approving human principal',
-            { proposerPrincipalId: rawProposerId },
+            'Plan revision must be authored and proposed by a distinct authenticated coordinator service principal',
+            {
+              revisionId: body.revisionId,
+              authorPrincipalId: revRow.author_principal_id,
+              proposerPrincipalId: rawProposerId,
+            },
           );
         }
-        if (receiptRow === undefined) {
-          const verifiedProposer = (
-            await tx.client.query<{ readonly id: string }>(
-              `SELECT id
-               FROM opc.principal
-               WHERE company_id = $1
-                 AND id = $2
-                 AND active = true
-                 AND (kind = 'service' OR (kind = 'agent' AND agent_lifecycle = 'ACTIVE'))`,
-              [tx.companyId, rawProposerId],
-            )
-          ).rows[0];
-          if (verifiedProposer === undefined) {
-            throw new OpcError(
-              'SEPARATION_OF_DUTIES_VIOLATION',
-              'Authenticated revision proposer principal is no longer active',
-              { revisionId: body.revisionId },
-            );
-          }
+        const verifiedProposer = (
+          await tx.client.query<{ readonly id: string }>(
+            `SELECT id
+             FROM opc.principal
+             WHERE company_id = $1
+               AND id = $2
+               AND active = true
+               AND kind = 'service'
+               AND ($3::uuid IS NULL OR id = $3::uuid)
+               AND ($3::uuid IS NOT NULL OR name = $4)`,
+            [
+              tx.companyId,
+              revRow.author_principal_id,
+              coordinatorPrincipalId ?? null,
+              FOUNDER_DESK_COORDINATOR_SERVICE_NAME,
+            ],
+          )
+        ).rows[0];
+        if (verifiedProposer === undefined) {
+          throw new OpcError(
+            'SEPARATION_OF_DUTIES_VIOLATION',
+            'Plan revision author principal is not an active authenticated Founder Desk coordinator service principal',
+            {
+              revisionId: body.revisionId,
+              authorPrincipalId: revRow.author_principal_id,
+            },
+          );
         }
-        const revisionProposerId = principalId(rawProposerId);
+        const revisionProposerId = principalId(revRow.author_principal_id);
 
         const parseCanonicalAddStep = (persisted: Record<string, unknown>): ReplanAddStepInput => {
           const title = typeof persisted['title'] === 'string' ? persisted['title'].trim() : '';
@@ -5128,6 +5153,7 @@ export function registerFounderThreadsRoutes(
             serviceContractCaps: new Set(liveCatalog.serviceContractCaps),
             blockedCapabilities: new Set(liveCatalog.blockedCapabilities),
             activeRoleRefs: liveCatalog.activeRoleRefs,
+            hrAgents: liveCatalog.hrAgents,
           },
           targetType: 'task',
           targetId: targetTaskId,
@@ -5394,11 +5420,31 @@ export function registerFounderThreadsRoutes(
           typeof raw.requiredRoleRef === 'string' && raw.requiredRoleRef.trim().length > 0
             ? raw.requiredRoleRef.trim()
             : null;
-        if (roleRef !== null && !ctx.activeRoleRefs.has(roleRef)) {
+        if (
+          roleRef !== null &&
+          !ctx.hrAgents.some((agent) =>
+            isHrAgentEligibleForStep(agent, {
+              executionTier,
+              requiredRoleRef: roleRef,
+              requiredCapabilities: reqCaps,
+              capabilityRef,
+            }),
+          )
+        ) {
           throw new OpcError(
             'VALIDATION_ERROR',
-            `Requested requiredRoleRef "${roleRef}" has no active HR agent instance`,
-            { stepKey, requiredRoleRef: roleRef },
+            `Requested requiredRoleRef "${roleRef}" has no active eligible HR agent with required grants and capabilities`,
+            {
+              stepKey,
+              requiredRoleRef: roleRef,
+              capabilityBlockers: [
+                {
+                  capability: roleRef,
+                  reason: `变更步骤指定的专业角色「${roleRef}」当前没有具备所需授权与能力清单的在职激活数字员工。`,
+                  alternative: '请先聘用并激活具备对应权限与能力的角色员工，或更换已激活角色。',
+                },
+              ],
+            },
           );
         }
 
