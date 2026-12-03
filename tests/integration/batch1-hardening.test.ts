@@ -284,7 +284,14 @@ describe('Batch 1 Hardening (M0-M2 CrossVerify Remediation)', () => {
         idempotencyKey: 't-bind-1',
         orgId: mediaOrg.id,
         title: 'Cross-org dedupe',
-        steps: [{ stepKey: 's1', executionTier: 'T0' }],
+        steps: [
+          {
+            stepKey: 's1',
+            executionTier: 'T0',
+            capabilityRef: 'text.dedupe_lines',
+            input: { text: 'sample\nsample' },
+          },
+        ],
       });
       await transitionTask(bus, {
         companyId: seeded.companyId,

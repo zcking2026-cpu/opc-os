@@ -26,6 +26,7 @@ import {
   CommandBus,
   STEP_VERIFICATION_VERDICTS,
   approveAction,
+  cancelTaskSafe,
   configureEventSubscription,
   createTask,
   getQuotaOverviewInTx,
@@ -75,7 +76,12 @@ import {
   buildApprovalBusinessPreview,
   buildApprovalBusinessSummary,
   computeApprovalReviewRef,
+  extractEffectiveToolArgsFromStepInput,
+  getBaselineT0ToolDescriptor,
+  listRawGatewayTools,
   registerFounderDeskRoutes,
+  validateT0ToolArguments,
+  type LiveToolCatalogEntry,
 } from './founder-desk-routes.js';
 import { registerFounderThreadsRoutes } from './founder-threads-routes.js';
 import {
@@ -892,6 +898,70 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
       }
     }
 
+    const resolveStepEffectiveTier = (step: (typeof body.steps)[number]): string =>
+      step.executionTier ?? 'T1';
+
+    const hasT0Step = body.steps.some((step) => resolveStepEffectiveTier(step) === 'T0');
+    let extraAllowedT0Tools: string[] | undefined;
+    if (hasT0Step) {
+      const gatewayTools = await listRawGatewayTools(mcpGateway);
+      const toolMap = new Map<string, LiveToolCatalogEntry>(
+        gatewayTools.map((tool) => [tool.name, tool]),
+      );
+      extraAllowedT0Tools = gatewayTools
+        .filter((tool) => tool.riskTier === 'T0' && tool.idempotent !== false)
+        .map((tool) => tool.name);
+
+      for (const step of body.steps) {
+        if (resolveStepEffectiveTier(step) !== 'T0') {
+          continue;
+        }
+        const capRef = typeof step.capabilityRef === 'string' ? step.capabilityRef.trim() : '';
+        const inputToolName =
+          step.input !== undefined && typeof step.input['toolName'] === 'string'
+            ? step.input['toolName'].trim()
+            : '';
+        const resolvedToolName = capRef || inputToolName;
+        if (resolvedToolName.length === 0) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            `T0 step "${step.stepKey}" requires capabilityRef or input.toolName`,
+            { stepKey: step.stepKey },
+          );
+        }
+        const descriptor =
+          toolMap.get(resolvedToolName) ??
+          (resolvedToolName === 'materials.list_and_read'
+            ? getBaselineT0ToolDescriptor(resolvedToolName)
+            : undefined);
+        if (
+          descriptor === undefined ||
+          descriptor.riskTier !== 'T0' ||
+          descriptor.idempotent === false
+        ) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            `T0 step "${step.stepKey}" references unavailable or non-T0 tool "${resolvedToolName}"`,
+            { stepKey: step.stepKey, toolName: resolvedToolName },
+          );
+        }
+        const toolArgs = extractEffectiveToolArgsFromStepInput(step.input);
+        const schemaCheck = validateT0ToolArguments(resolvedToolName, toolArgs, descriptor);
+        if (!schemaCheck.valid) {
+          throw new OpcError('VALIDATION_ERROR', schemaCheck.reason, {
+            stepKey: step.stepKey,
+            toolName: resolvedToolName,
+            ...(schemaCheck.missingFields.length > 0
+              ? { missingFields: schemaCheck.missingFields }
+              : {}),
+            ...(schemaCheck.invalidFields.length > 0
+              ? { invalidFields: schemaCheck.invalidFields }
+              : {}),
+          });
+        }
+      }
+    }
+
     const metadata: Record<string, unknown> = {
       ...(body.metadata ?? {}),
       ...(body.goalRef !== undefined ? { goalRef: body.goalRef } : {}),
@@ -919,7 +989,10 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
         : {}),
       ...(body.priority !== undefined ? { priority: body.priority } : {}),
       ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
-      ...(body.requireStrictT0 === true ? { requireValidT0Binding: true } : {}),
+      requireValidT0Binding: true,
+      ...(extraAllowedT0Tools !== undefined && extraAllowedT0Tools.length > 0
+        ? { extraAllowedT0Tools }
+        : {}),
       steps: body.steps.map((s) => ({
         stepKey: s.stepKey,
         ...(s.stepId !== undefined ? { stepId: stepId(s.stepId) } : {}),
@@ -1021,6 +1094,29 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
       }
     }
 
+    if (body.targetStatus === 'CANCELLED' || body.targetStatus === 'CANCELLING') {
+      if (auth.kind !== 'human') {
+        throw new OpcError(
+          'FORBIDDEN',
+          'Task cancellation via transition API is restricted to human principals',
+        );
+      }
+      const cancelExec = await cancelTaskSafe(bus, {
+        companyId: auth.companyId,
+        actorPrincipalId: auth.principalId,
+        idempotencyKey,
+        taskId: taskId(params.id),
+        expectedVersion: body.expectedVersion,
+        reason: body.reason ?? 'Task cancelled via transition API',
+      });
+      return await reply.code(200).send({
+        ...cancelExec.result,
+        completedAt: null,
+        commandId: cancelExec.commandId,
+        replayed: cancelExec.replayed,
+      });
+    }
+
     const execResult = await transitionTask(bus, {
       companyId: auth.companyId,
       actorPrincipalId: auth.principalId,
@@ -1110,7 +1206,22 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
         hasApproveGrant && item.requesterPrincipalId !== auth.principalId;
 
       return {
-        ...item,
+        approvalId: item.approvalId,
+        companyId: item.companyId,
+        actionIntentId: item.actionIntentId,
+        taskId: item.taskId,
+        stepId: item.stepId,
+        runId: item.runId,
+        capabilityRef: item.capabilityRef,
+        targetRef: item.targetRef,
+        businessKey: item.businessKey,
+        paramsHash: item.paramsHash,
+        remaining: item.remaining,
+        estimatedCostMicroUsd: item.estimatedCostMicroUsd,
+        requesterPrincipalId: item.requesterPrincipalId,
+        status: item.status,
+        expiresAt: item.expiresAt,
+        createdAt: item.createdAt,
         businessSummary: buildApprovalBusinessSummary({
           capabilityRef: item.capabilityRef,
           targetRef: item.targetRef,

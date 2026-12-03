@@ -6,6 +6,7 @@ import {
   type ActionIntentStatus,
   type DispatchAttemptStatus,
   type StepStatus,
+  type TaskStatus,
 } from '@opc/domain';
 import {
   OpcError,
@@ -742,6 +743,9 @@ async function lockAndVerifyLeaseInOrder(
   tx: LockedCommandTx,
   targetLeaseId: LeaseId,
   expectedFencingEpoch: number | undefined,
+  options?: {
+    readonly rejectTaskCancellation?: boolean;
+  },
 ): Promise<{
   readonly taskId: TaskId;
   readonly stepId: StepId;
@@ -749,6 +753,7 @@ async function lockAndVerifyLeaseInOrder(
   readonly epoch: number;
   readonly stopEpoch: number;
   readonly recoveryEpoch: number;
+  readonly taskStatus: TaskStatus;
   readonly stepStatus: StepStatus;
   readonly inActivePlan: boolean;
 }> {
@@ -772,10 +777,12 @@ async function lockAndVerifyLeaseInOrder(
   const targetRunId = runId(lookupRow.run_id);
 
   // Canonical lock order: task -> step -> run -> lease.
-  const taskExists = await tx.client.query<{ readonly id: string }>(
-    `SELECT id FROM opc.task WHERE company_id = $1 AND id = $2 FOR UPDATE`,
-    [tx.companyId, targetTaskId],
-  );
+  const taskRow = (
+    await tx.client.query<{ readonly id: string; readonly status: TaskStatus }>(
+      `SELECT id, status FROM opc.task WHERE company_id = $1 AND id = $2 FOR UPDATE`,
+      [tx.companyId, targetTaskId],
+    )
+  ).rows[0];
   const stepRow = (
     await tx.client.query<{
       readonly epoch: string | number;
@@ -816,7 +823,7 @@ async function lockAndVerifyLeaseInOrder(
   ).rows[0];
 
   if (
-    taskExists.rows[0] === undefined ||
+    taskRow === undefined ||
     stepRow === undefined ||
     runExists.rows[0] === undefined ||
     leaseRow === undefined
@@ -833,14 +840,33 @@ async function lockAndVerifyLeaseInOrder(
   );
 
   if (
-    !leaseRow.active ||
-    leaseRow.revoked ||
-    leaseRow.is_expired ||
     leaseRow.worker_principal_id !== tx.actor.principalId ||
-    leaseEpoch !== stepEpoch ||
-    (expectedFencingEpoch !== undefined && leaseEpoch !== expectedFencingEpoch) ||
     leaseStopEpoch !== tx.guard.stopEpoch ||
     leaseRecoveryEpoch !== tx.guard.recoveryEpoch
+  ) {
+    throw new OpcError('FENCING_EPOCH_STALE', 'Lease or fencing epoch is stale');
+  }
+
+  if (
+    options?.rejectTaskCancellation === true &&
+    (taskRow.status === 'CANCELLING' || taskRow.status === 'CANCELLED')
+  ) {
+    throw new OpcError(
+      'INVALID_STATE_TRANSITION',
+      'Cannot dispatch/commit external effect for a cancelling or cancelled task',
+      {
+        taskId: targetTaskId,
+        taskStatus: taskRow.status,
+      },
+    );
+  }
+
+  if (
+    leaseEpoch !== stepEpoch ||
+    (expectedFencingEpoch !== undefined && leaseEpoch !== expectedFencingEpoch) ||
+    !leaseRow.active ||
+    leaseRow.revoked ||
+    leaseRow.is_expired
   ) {
     throw new OpcError('FENCING_EPOCH_STALE', 'Lease or fencing epoch is stale');
   }
@@ -852,9 +878,48 @@ async function lockAndVerifyLeaseInOrder(
     epoch: leaseEpoch,
     stopEpoch: leaseStopEpoch,
     recoveryEpoch: leaseRecoveryEpoch,
+    taskStatus: taskRow.status,
     stepStatus: stepRow.status,
     inActivePlan: stepRow.in_active_plan,
   };
+}
+
+function assertLeaseStepActiveForDispatch(
+  leaseInfo: {
+    readonly stepId: StepId;
+    readonly taskStatus: TaskStatus;
+    readonly stepStatus: StepStatus;
+    readonly inActivePlan: boolean;
+  },
+  contextDetails: Record<string, unknown>,
+  verb: string,
+): void {
+  if (leaseInfo.taskStatus === 'CANCELLING' || leaseInfo.taskStatus === 'CANCELLED') {
+    throw new OpcError(
+      'INVALID_STATE_TRANSITION',
+      'Cannot dispatch/commit external effect for a cancelling or cancelled task',
+      {
+        ...contextDetails,
+        taskStatus: leaseInfo.taskStatus,
+      },
+    );
+  }
+  if (
+    !leaseInfo.inActivePlan ||
+    leaseInfo.stepStatus === 'CANCELLED' ||
+    leaseInfo.stepStatus === 'CANCELLING'
+  ) {
+    throw new OpcError(
+      'INVALID_STATE_TRANSITION',
+      `Cannot ${verb} for inactive or cancelled step (status=${leaseInfo.stepStatus}, inActivePlan=${String(leaseInfo.inActivePlan)})`,
+      {
+        ...contextDetails,
+        stepId: leaseInfo.stepId,
+        stepStatus: leaseInfo.stepStatus,
+        inActivePlan: leaseInfo.inActivePlan,
+      },
+    );
+  }
 }
 
 async function assertRunsCanaryWorkerEpochActiveInTx(
@@ -2020,23 +2085,14 @@ export async function commitAction(
       ]),
     handler: async (tx) => {
       // Canonical lock order: task -> step -> run -> lease -> agent_request_ticket -> approval -> action_intent -> dispatch_attempt -> reservation.
-      const leaseInfo = await lockAndVerifyLeaseInOrder(tx, validLeaseId, fencingEpoch);
-      if (
-        !leaseInfo.inActivePlan ||
-        leaseInfo.stepStatus === 'CANCELLED' ||
-        leaseInfo.stepStatus === 'CANCELLING'
-      ) {
-        throw new OpcError(
-          'INVALID_STATE_TRANSITION',
-          `Cannot commit action for inactive or cancelled step (status=${leaseInfo.stepStatus}, inActivePlan=${String(leaseInfo.inActivePlan)})`,
-          {
-            actionIntentId: validActionId,
-            stepId: leaseInfo.stepId,
-            stepStatus: leaseInfo.stepStatus,
-            inActivePlan: leaseInfo.inActivePlan,
-          },
-        );
-      }
+      const leaseInfo = await lockAndVerifyLeaseInOrder(tx, validLeaseId, fencingEpoch, {
+        rejectTaskCancellation: true,
+      });
+      assertLeaseStepActiveForDispatch(
+        leaseInfo,
+        { actionIntentId: validActionId },
+        'commit action',
+      );
 
       if (requestedTicketId !== null) {
         const tRow = (
@@ -2413,23 +2469,14 @@ export async function markAttemptHandoff(
         throw new OpcError('FENCING_EPOCH_STALE', 'Dispatch attempt belongs to a different lease');
       }
 
-      const leaseInfo = await lockAndVerifyLeaseInOrder(tx, validLeaseId, fencingEpoch);
-      if (
-        !leaseInfo.inActivePlan ||
-        leaseInfo.stepStatus === 'CANCELLED' ||
-        leaseInfo.stepStatus === 'CANCELLING'
-      ) {
-        throw new OpcError(
-          'INVALID_STATE_TRANSITION',
-          `Cannot mark dispatch handoff for inactive or cancelled step (status=${leaseInfo.stepStatus}, inActivePlan=${String(leaseInfo.inActivePlan)})`,
-          {
-            dispatchAttemptId: validAttemptId,
-            stepId: leaseInfo.stepId,
-            stepStatus: leaseInfo.stepStatus,
-            inActivePlan: leaseInfo.inActivePlan,
-          },
-        );
-      }
+      const leaseInfo = await lockAndVerifyLeaseInOrder(tx, validLeaseId, fencingEpoch, {
+        rejectTaskCancellation: true,
+      });
+      assertLeaseStepActiveForDispatch(
+        leaseInfo,
+        { dispatchAttemptId: validAttemptId },
+        'mark dispatch handoff',
+      );
 
       const intentRow = (
         await tx.client.query<RawActionIntentRow>(

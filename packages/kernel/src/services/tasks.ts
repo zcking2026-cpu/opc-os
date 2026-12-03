@@ -37,6 +37,7 @@ import {
   type CommandExecutionResult,
   type CommandOutboxEventInput,
   type DeniedAuditEntry,
+  type LockedCommandTx,
 } from '../bus.js';
 import {
   assertNonEmptyText,
@@ -72,6 +73,17 @@ const DEFAULT_LEASE_TTL_MS = 30_000;
 const PG_INT4_MIN = -2_147_483_648;
 const PG_INT4_MAX = 2_147_483_647;
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
+const UUID_STRING_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const STEP_PLAN_VERSION_METADATA_KEY = '_opcStepPlanVersion';
+const BUILTIN_DETERMINISTIC_T0_TOOLS: ReadonlySet<string> = new Set([
+  'text.dedupe_lines',
+  'text.word_count',
+  'math.sum',
+  'json.pretty',
+  'text.analyze_sources',
+  'materials.list_and_read',
+]);
 
 function assertSha256Hex(rawHash: string, field: string): string {
   if (typeof rawHash !== 'string' || !SHA256_HEX_PATTERN.test(rawHash)) {
@@ -115,7 +127,8 @@ export interface CreateTaskInput {
   readonly priority?: number;
   readonly metadata?: Record<string, unknown>;
   readonly steps: readonly CreateTaskStepInput[];
-  readonly requireValidT0Binding?: boolean;
+  readonly requireValidT0Binding?: boolean | undefined;
+  readonly extraAllowedT0Tools?: ReadonlySet<string> | readonly string[] | undefined;
 }
 
 export interface CreatedStepSummary {
@@ -199,6 +212,8 @@ export interface ClaimStepInput {
   readonly executedReleaseHash?: string | null | undefined;
   readonly executedArtifactRef?: string | null | undefined;
   readonly canaryProposalId?: string | null | undefined;
+  readonly expectedPlanVersion?: number | undefined;
+  readonly expectedStepVersion?: number | undefined;
 }
 
 export interface ClaimStepResult {
@@ -278,7 +293,7 @@ export interface ClarificationOutcomeInput extends StepOutcomeBaseInput {
   readonly options?: readonly string[];
   readonly requiredMaterials?: readonly string[];
   readonly resumeHint?: string;
-  readonly correlationKey: string;
+  readonly correlationKey?: string | undefined;
   readonly deadlineMs?: number;
   readonly checkpointPayload?: Record<string, unknown>;
   readonly checkpointArtifactId?: string | null;
@@ -724,28 +739,261 @@ function validateStepInputArguments(inputObj: Record<string, unknown>, field: st
   }
 }
 
-function assertValidT0StepBinding(
+function toAllowedT0ToolSet(
+  extraAllowedT0Tools?: ReadonlySet<string> | readonly string[] | undefined,
+): ReadonlySet<string> | undefined {
+  if (extraAllowedT0Tools === undefined) {
+    return undefined;
+  }
+  return extraAllowedT0Tools instanceof Set
+    ? extraAllowedT0Tools
+    : new Set(extraAllowedT0Tools);
+}
+
+function assertValidUuidArrayField(raw: unknown, field: string): void {
+  if (!Array.isArray(raw)) {
+    throw new OpcError('VALIDATION_ERROR', `${field} must be an array of UUID strings`, {
+      field,
+    });
+  }
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    if (typeof item !== 'string' || !UUID_STRING_PATTERN.test(item.trim())) {
+      throw new OpcError('VALIDATION_ERROR', `${field}[${i}] must be a valid UUID string`, {
+        field,
+        index: i,
+      });
+    }
+  }
+}
+
+/**
+ * Resolves effective deterministic T0 tool name and argument object matching `AgentHarness.resolveT0ToolRequest`
+ * and validates them strictly against the built-in deterministic T0 schema registry.
+ */
+function resolveEffectiveT0Binding(
   stepKey: string,
   capabilityRef: string | null,
   inputObj: Record<string, unknown>,
   fieldPrefix: string,
-): void {
+): {
+  readonly toolName: string;
+  readonly args: Record<string, unknown>;
+} {
   validateStepInputArguments(inputObj, `${fieldPrefix}.input`);
+  const capToolName = capabilityRef !== null ? capabilityRef.trim() : '';
   const rawToolName = inputObj['toolName'];
-  const hasToolName = typeof rawToolName === 'string' && rawToolName.trim().length > 0;
-  if (capabilityRef === null && !hasToolName) {
+  let inputToolName = '';
+  if (rawToolName !== undefined) {
+    if (typeof rawToolName !== 'string' || rawToolName.trim().length === 0) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `${fieldPrefix}.input.toolName must be a non-empty string when provided`,
+        { stepKey },
+      );
+    }
+    inputToolName = rawToolName.trim();
+  }
+  if (capToolName.length > 0 && inputToolName.length > 0 && capToolName !== inputToolName) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      `T0 step "${stepKey}" has conflicting capabilityRef ("${capToolName}") and input.toolName ("${inputToolName}")`,
+      { stepKey, capabilityRef: capToolName, inputToolName },
+    );
+  }
+  const toolName = capToolName.length > 0 ? capToolName : inputToolName;
+  if (toolName.length === 0) {
     throw new OpcError(
       'VALIDATION_ERROR',
       `T0 step "${stepKey}" requires capabilityRef or input.toolName`,
       { stepKey },
     );
   }
+
+  if ('arguments' in inputObj && inputObj['arguments'] !== undefined) {
+    return {
+      toolName,
+      args: inputObj['arguments'] as Record<string, unknown>,
+    };
+  }
+  const { toolName: _ignoredToolName, ...restArgs } = inputObj;
+  return {
+    toolName,
+    args: restArgs,
+  };
+}
+
+function assertValidT0StepBinding(
+  stepKey: string,
+  capabilityRef: string | null,
+  inputObj: Record<string, unknown>,
+  fieldPrefix: string,
+  extraAllowedT0Tools?: ReadonlySet<string> | readonly string[] | undefined,
+): void {
+  const { toolName, args } = resolveEffectiveT0Binding(
+    stepKey,
+    capabilityRef,
+    inputObj,
+    fieldPrefix,
+  );
+  const extraSet = toAllowedT0ToolSet(extraAllowedT0Tools);
+
+  switch (toolName) {
+    case 'text.dedupe_lines':
+    case 'text.word_count': {
+      if (typeof args['text'] !== 'string' || args['text'].length === 0) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          `T0 step "${stepKey}" (${toolName}) requires a non-empty string "text" argument`,
+          { stepKey, toolName, field: `${fieldPrefix}.input` },
+        );
+      }
+      return;
+    }
+    case 'math.sum': {
+      const numbers = args['numbers'];
+      if (
+        !Array.isArray(numbers) ||
+        numbers.length === 0 ||
+        !numbers.every((n) => typeof n === 'number' && Number.isFinite(n))
+      ) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          `T0 step "${stepKey}" (math.sum) requires a non-empty numeric array "numbers" argument`,
+          { stepKey, toolName, field: `${fieldPrefix}.input` },
+        );
+      }
+      return;
+    }
+    case 'json.pretty': {
+      if (!Object.hasOwn(args, 'value') || args['value'] === undefined) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          `T0 step "${stepKey}" (json.pretty) requires a defined "value" argument`,
+          { stepKey, toolName, field: `${fieldPrefix}.input` },
+        );
+      }
+      return;
+    }
+    case 'text.analyze_sources': {
+      const rawSources = args['sources'];
+      const rawAttachmentIds = args['attachmentIds'];
+      const rawDimensions = args['dimensions'];
+
+      if (rawSources !== undefined) {
+        if (!Array.isArray(rawSources) || rawSources.length === 0) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            `T0 step "${stepKey}" (text.analyze_sources) "sources" must be a non-empty array when provided`,
+            { stepKey, toolName, field: `${fieldPrefix}.input` },
+          );
+        }
+        for (let i = 0; i < rawSources.length; i += 1) {
+          const entry = rawSources[i];
+          if (!isPlainRecord(entry)) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              `T0 step "${stepKey}" (text.analyze_sources) sources[${i}] must be a plain object`,
+              { stepKey, toolName, index: i },
+            );
+          }
+          if (typeof entry['text'] !== 'string' || entry['text'].trim().length === 0) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              `T0 step "${stepKey}" (text.analyze_sources) sources[${i}].text must be a non-empty string`,
+              { stepKey, toolName, index: i },
+            );
+          }
+          if (
+            entry['title'] !== undefined &&
+            (typeof entry['title'] !== 'string' || entry['title'].trim().length === 0)
+          ) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              `T0 step "${stepKey}" (text.analyze_sources) sources[${i}].title must be a non-empty string when provided`,
+              { stepKey, toolName, index: i },
+            );
+          }
+          if (
+            entry['id'] !== undefined &&
+            (typeof entry['id'] !== 'string' || entry['id'].trim().length === 0)
+          ) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              `T0 step "${stepKey}" (text.analyze_sources) sources[${i}].id must be a non-empty string when provided`,
+              { stepKey, toolName, index: i },
+            );
+          }
+        }
+      }
+
+      if (rawAttachmentIds !== undefined) {
+        assertValidUuidArrayField(rawAttachmentIds, `${fieldPrefix}.input.attachmentIds`);
+      }
+
+      const hasSources = Array.isArray(rawSources) && rawSources.length > 0;
+      const hasAttachmentIds =
+        Array.isArray(rawAttachmentIds) && rawAttachmentIds.length > 0;
+      if (!hasSources && !hasAttachmentIds) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          `T0 step "${stepKey}" (text.analyze_sources) requires a non-empty "sources" or "attachmentIds" array`,
+          { stepKey, toolName, field: `${fieldPrefix}.input` },
+        );
+      }
+
+      if (rawDimensions !== undefined) {
+        if (!Array.isArray(rawDimensions) || rawDimensions.length === 0) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            `T0 step "${stepKey}" (text.analyze_sources) "dimensions" must be a non-empty array of strings when provided`,
+            { stepKey, toolName, field: `${fieldPrefix}.input.dimensions` },
+          );
+        }
+        normalizeStringArrayField(rawDimensions, `${fieldPrefix}.input.dimensions`);
+      }
+      return;
+    }
+    case 'materials.list_and_read': {
+      if (args['attachmentIds'] !== undefined) {
+        assertValidUuidArrayField(
+          args['attachmentIds'],
+          `${fieldPrefix}.input.attachmentIds`,
+        );
+      }
+      if (args['maxCharsPerFile'] !== undefined) {
+        if (
+          typeof args['maxCharsPerFile'] !== 'number' ||
+          !Number.isInteger(args['maxCharsPerFile']) ||
+          args['maxCharsPerFile'] <= 0
+        ) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            `T0 step "${stepKey}" (materials.list_and_read) maxCharsPerFile must be a positive integer`,
+            { stepKey, toolName, field: `${fieldPrefix}.input.maxCharsPerFile` },
+          );
+        }
+      }
+      return;
+    }
+    default: {
+      if (extraSet !== undefined && extraSet.has(toolName)) {
+        return;
+      }
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `T0 step "${stepKey}" references unregistered or non-deterministic tool "${toolName}"`,
+        { stepKey, toolName, field: `${fieldPrefix}.capabilityRef` },
+      );
+    }
+  }
 }
 
 function normalizeStepDefs(
   rawSteps: readonly CreateTaskStepInput[],
   options?: {
-    readonly requireValidT0Binding?: boolean;
+    readonly requireValidT0Binding?: boolean | undefined;
+    readonly extraAllowedT0Tools?: ReadonlySet<string> | readonly string[] | undefined;
     readonly allowEmpty?: boolean;
     readonly fieldPrefix?: string;
   },
@@ -761,6 +1009,7 @@ function normalizeStepDefs(
   }
 
   const fieldPrefix = options?.fieldPrefix ?? 'steps';
+  const requireValidT0Binding = options?.requireValidT0Binding ?? true;
   const seenKeys = new Set<string>();
   const seenIds = new Set<StepId>();
   const normalized: NormalizedStepDef[] = [];
@@ -785,7 +1034,13 @@ function normalizeStepDefs(
     }
 
     const title = raw.title !== undefined ? raw.title.trim() : '';
-    const tier = raw.executionTier ?? 'T0';
+    const capabilityRef =
+      raw.capabilityRef !== undefined && raw.capabilityRef !== null
+        ? assertNonEmptyText(raw.capabilityRef, `${fieldPrefix}[${i}].capabilityRef`)
+        : null;
+
+    const inputObj = raw.input ?? {};
+    const tier = raw.executionTier ?? 'T1';
     if (!EXECUTION_TIERS.includes(tier)) {
       throw new OpcError('VALIDATION_ERROR', `Invalid executionTier "${String(tier)}"`, {
         stepKey,
@@ -793,16 +1048,16 @@ function normalizeStepDefs(
       });
     }
 
-    const capabilityRef =
-      raw.capabilityRef !== undefined && raw.capabilityRef !== null
-        ? assertNonEmptyText(raw.capabilityRef, `${fieldPrefix}[${i}].capabilityRef`)
-        : null;
-
-    const inputObj = raw.input ?? {};
     const inputJson = serializeJsonObject(inputObj, `${fieldPrefix}[${i}].input`);
     validateStepInputArguments(inputObj, `${fieldPrefix}[${i}].input`);
-    if (options?.requireValidT0Binding === true && tier === 'T0') {
-      assertValidT0StepBinding(stepKey, capabilityRef, inputObj, `${fieldPrefix}[${i}]`);
+    if (requireValidT0Binding && tier === 'T0') {
+      assertValidT0StepBinding(
+        stepKey,
+        capabilityRef,
+        inputObj,
+        `${fieldPrefix}[${i}]`,
+        options?.extraAllowedT0Tools,
+      );
     }
 
     const maxRetries =
@@ -918,7 +1173,10 @@ function assertAcyclicStepGraph(depMap: ReadonlyMap<string, readonly string[]>):
 
 function validateNormalizedSteps(
   rawSteps: readonly CreateTaskStepInput[],
-  options?: { readonly requireValidT0Binding?: boolean },
+  options?: {
+    readonly requireValidT0Binding?: boolean | undefined;
+    readonly extraAllowedT0Tools?: ReadonlySet<string> | readonly string[] | undefined;
+  },
 ): readonly NormalizedStepDef[] {
   const normalized = normalizeStepDefs(rawSteps, options);
   const depMap = new Map<string, readonly string[]>();
@@ -927,6 +1185,29 @@ function validateNormalizedSteps(
   }
   assertAcyclicStepGraph(depMap);
   return normalized;
+}
+
+async function hasStepPlanVersionColumn(client: PoolClient): Promise<boolean> {
+  const res = await client.query<{ readonly exists: boolean }>(
+    `SELECT EXISTS (
+       SELECT 1
+       FROM information_schema.columns
+       WHERE table_schema = 'opc'
+         AND table_name = 'step'
+         AND column_name = 'plan_version'
+     ) AS exists`,
+  );
+  return res.rows[0]?.exists === true;
+}
+
+function stripInternalCheckpointMetadata(
+  payload: Record<string, unknown>,
+): Record<string, unknown> {
+  if (!(STEP_PLAN_VERSION_METADATA_KEY in payload)) {
+    return payload;
+  }
+  const { [STEP_PLAN_VERSION_METADATA_KEY]: _ignored, ...rest } = payload;
+  return rest;
 }
 
 async function resolveReferencedCompanyIds(
@@ -992,10 +1273,16 @@ async function insertStepCheckpoint(
     readonly runId: RunId;
     readonly leaseId: LeaseId;
     readonly payload: Record<string, unknown>;
+    readonly stepPlanVersion?: number;
     readonly artifactId: string | null;
   },
 ): Promise<StepCheckpointView> {
-  const payloadJson = serializeJsonObject(params.payload, 'checkpoint.payload');
+  const sanitizedPayload = stripInternalCheckpointMetadata(params.payload);
+  const persistedPayload =
+    params.stepPlanVersion !== undefined
+      ? { ...sanitizedPayload, [STEP_PLAN_VERSION_METADATA_KEY]: params.stepPlanVersion }
+      : sanitizedPayload;
+  const payloadJson = serializeJsonObject(persistedPayload, 'checkpoint.payload');
   const maxRes = await client.query<{ readonly max_seq: string | number }>(
     `SELECT COALESCE(MAX(seq_no), 0) AS max_seq
      FROM opc.checkpoint
@@ -1043,7 +1330,7 @@ async function insertStepCheckpoint(
     runId: params.runId,
     leaseId: params.leaseId,
     seqNo: nextSeqNo.toString(),
-    payload: params.payload,
+    payload: sanitizedPayload,
     artifactId: params.artifactId,
     createdAt,
   };
@@ -1054,13 +1341,34 @@ async function fetchLatestStepCheckpoint(
   targetCompanyId: CompanyId,
   targetStepId: StepId,
 ): Promise<StepCheckpointView | null> {
+  const stepHasPlanVersion = await hasStepPlanVersionColumn(client);
   const res = await client.query<RawCheckpointRow>(
-    `SELECT
-       id, task_id, step_id, run_id, lease_id, seq_no, payload_json, artifact_id, created_at
-     FROM opc.checkpoint
-     WHERE company_id = $1 AND step_id = $2
-     ORDER BY created_at DESC, seq_no DESC
-     LIMIT 1`,
+    stepHasPlanVersion
+      ? `SELECT
+           c.id, c.task_id, c.step_id, c.run_id, c.lease_id, c.seq_no, c.payload_json, c.artifact_id, c.created_at
+         FROM opc.checkpoint c
+         JOIN opc.step s
+           ON s.company_id = c.company_id
+          AND s.id = c.step_id
+         WHERE c.company_id = $1
+           AND c.step_id = $2
+           AND (
+             CASE
+               WHEN (c.payload_json->>'${STEP_PLAN_VERSION_METADATA_KEY}') ~ '^[0-9]+$'
+                 THEN (c.payload_json->>'${STEP_PLAN_VERSION_METADATA_KEY}')::integer
+               WHEN c.payload_json ? '${STEP_PLAN_VERSION_METADATA_KEY}'
+                 THEN -1
+               ELSE 1
+             END
+           ) = s.plan_version
+         ORDER BY c.created_at DESC, c.seq_no DESC
+         LIMIT 1`
+      : `SELECT
+           id, task_id, step_id, run_id, lease_id, seq_no, payload_json, artifact_id, created_at
+         FROM opc.checkpoint
+         WHERE company_id = $1 AND step_id = $2
+         ORDER BY created_at DESC, seq_no DESC
+         LIMIT 1`,
     [targetCompanyId, targetStepId],
   );
   const row = res.rows[0];
@@ -1074,7 +1382,7 @@ async function fetchLatestStepCheckpoint(
     runId: runId(row.run_id),
     leaseId: leaseId(row.lease_id),
     seqNo: parseBigIntColumn(row.seq_no, 'checkpoint.seq_no').toString(),
-    payload: row.payload_json,
+    payload: stripInternalCheckpointMetadata(row.payload_json),
     artifactId: row.artifact_id,
     createdAt: parseTimestampColumn(row.created_at, 'checkpoint.created_at').iso,
   };
@@ -1113,9 +1421,11 @@ export async function createTask(
     input.priority !== undefined ? assertSignedInt32(input.priority, 'priority') : 0;
   const metadataObj = input.metadata ?? {};
   const metadataJson = serializeJsonObject(metadataObj, 'metadata');
+  const requireValidT0Binding = input.requireValidT0Binding ?? true;
   const steps = validateNormalizedSteps(input.steps, {
-    ...(input.requireValidT0Binding !== undefined
-      ? { requireValidT0Binding: input.requireValidT0Binding }
+    requireValidT0Binding,
+    ...(input.extraAllowedT0Tools !== undefined
+      ? { extraAllowedT0Tools: input.extraAllowedT0Tools }
       : {}),
   });
 
@@ -1434,7 +1744,15 @@ export async function transitionTask(
         });
       }
 
-      assertTaskTransition(currentTask.status, input.targetStatus);
+      if (
+        input.targetStatus === 'CANCELLED' &&
+        (currentTask.status === 'ACTIVE' || currentTask.status === 'VERIFYING')
+      ) {
+        assertTaskTransition(currentTask.status, 'CANCELLING');
+        assertTaskTransition('CANCELLING', 'CANCELLED');
+      } else {
+        assertTaskTransition(currentTask.status, input.targetStatus);
+      }
 
       if (input.targetStatus === 'COMPLETED') {
         const stepsRes = await tx.client.query<{
@@ -1480,18 +1798,32 @@ export async function transitionTask(
         }
       }
 
+      const isCancellationTransition =
+        input.targetStatus === 'CANCELLING' || input.targetStatus === 'CANCELLED';
+      const cancellation =
+        input.targetStatus === 'CANCELLING' || input.targetStatus === 'CANCELLED'
+          ? await fenceAndCancelTaskInTx(tx, {
+              taskId: validTaskId,
+              targetStatus: input.targetStatus,
+              reason: reason ?? `Task transitioned to ${input.targetStatus}`,
+            })
+          : null;
+
       const updatedRes = await tx.client.query<{
         readonly version: string | number;
         readonly completed_at: Date | string | null;
       }>(
         `UPDATE opc.task
          SET status = $3,
+             paused = CASE WHEN $5 THEN false ELSE paused END,
+             paused_reason = CASE WHEN $5 THEN NULL ELSE paused_reason END,
+             paused_at = CASE WHEN $5 THEN NULL ELSE paused_at END,
              version = version + 1,
              updated_at = clock_timestamp(),
              completed_at = CASE WHEN $3 = 'COMPLETED' THEN clock_timestamp() ELSE completed_at END
          WHERE company_id = $1 AND id = $2 AND version = $4
          RETURNING version, completed_at`,
-        [tx.companyId, validTaskId, input.targetStatus, expectedVersion],
+        [tx.companyId, validTaskId, input.targetStatus, expectedVersion, isCancellationTransition],
       );
       const updated = updatedRes.rows[0];
       if (updated === undefined) {
@@ -1517,6 +1849,7 @@ export async function transitionTask(
         targetId: validTaskId,
         auditSummary: `Transitioned task ${currentTask.status} -> ${input.targetStatus}`,
         events: [
+          ...(cancellation?.revocation.events ?? []),
           {
             eventType: 'task.transitioned',
             aggregateType: 'task',
@@ -1585,6 +1918,14 @@ export async function claimStep(
     input.canaryProposalId !== undefined && input.canaryProposalId !== null
       ? assertUuidString(input.canaryProposalId, 'canaryProposalId')
       : null;
+  const expectedPlanVersion =
+    input.expectedPlanVersion !== undefined
+      ? assertPositiveSafeInt(input.expectedPlanVersion, 'expectedPlanVersion')
+      : undefined;
+  const expectedStepVersion =
+    input.expectedStepVersion !== undefined
+      ? assertPositiveSafeInt(input.expectedStepVersion, 'expectedStepVersion')
+      : undefined;
 
   let deniedAuditEntry: DeniedAuditEntry | null = null;
   try {
@@ -1600,6 +1941,8 @@ export async function claimStep(
         ...(executedReleaseHash !== null ? { executedReleaseHash } : {}),
         ...(executedArtifactRef !== null ? { executedArtifactRef } : {}),
         ...(canaryProposalId !== null ? { canaryProposalId } : {}),
+        ...(expectedPlanVersion !== undefined ? { expectedPlanVersion } : {}),
+        ...(expectedStepVersion !== undefined ? { expectedStepVersion } : {}),
       },
       resolveAuthContext: async (tx) => {
         const stepRow = (
@@ -1693,10 +2036,11 @@ export async function claimStep(
         readonly id: string;
         readonly status: TaskStatus;
         readonly version: string | number;
+        readonly plan_version: number;
         readonly paused: boolean;
         readonly paused_reason: string | null;
       }>(
-        `SELECT id, status, version, paused, paused_reason
+        `SELECT id, status, version, plan_version, paused, paused_reason
          FROM opc.task
          WHERE company_id = $1 AND id = $2
          FOR UPDATE`,
@@ -1731,6 +2075,31 @@ export async function claimStep(
       const stepRow = stepRes.rows[0];
       if (stepRow === undefined) {
         throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Step not found or access denied');
+      }
+      if (expectedPlanVersion !== undefined && taskRow.plan_version !== expectedPlanVersion) {
+        throw new OpcError(
+          'CONFLICT_CAS',
+          'Task plan version changed since executor selection',
+          {
+            taskId: targetTaskId,
+            stepId: validStepId,
+            expectedPlanVersion,
+            actualPlanVersion: taskRow.plan_version,
+          },
+        );
+      }
+      const initialStepVersion = parseSafeIntColumn(stepRow.version, 'step.version');
+      if (expectedStepVersion !== undefined && initialStepVersion !== expectedStepVersion) {
+        throw new OpcError(
+          'CONFLICT_CAS',
+          'Step version changed since executor selection',
+          {
+            taskId: targetTaskId,
+            stepId: validStepId,
+            expectedStepVersion,
+            actualStepVersion: initialStepVersion,
+          },
+        );
       }
       if (!stepRow.in_active_plan) {
         throw new OpcError(
@@ -2340,7 +2709,7 @@ export async function submitStepOutcome(
         anchorSequence: input.anchorSequence,
         waitKind: 'EVENT',
         matchEventType: 'clarification.answered',
-        matchCorrelationKey: input.correlationKey,
+        matchCorrelationKey: null,
         ...(input.deadlineMs !== undefined ? { deadlineMs: input.deadlineMs } : {}),
       });
       const question = assertNonEmptyText(input.question, 'question');
@@ -2378,7 +2747,7 @@ export async function submitStepOutcome(
         options,
         requiredMaterials,
         resumeHint,
-        correlationKey: spec.matchCorrelationKey,
+        correlationKey: null,
         deadlineMs: spec.deadlineMs,
         checkpointPayload: input.checkpointPayload ?? null,
         checkpointArtifactId,
@@ -2515,13 +2884,17 @@ export async function submitStepOutcome(
           [tx.companyId, targetTaskId],
         )
       ).rows[0];
+      const stepHasPlanVersion = await hasStepPlanVersionColumn(tx.client);
       const stepRow = (
         await tx.client.query<{
           readonly status: StepStatus;
           readonly epoch: string | number;
           readonly in_active_plan: boolean;
+          readonly plan_version?: number;
         }>(
-          `SELECT status, epoch, in_active_plan FROM opc.step WHERE company_id = $1 AND id = $2 FOR UPDATE`,
+          stepHasPlanVersion
+            ? `SELECT status, epoch, in_active_plan, plan_version FROM opc.step WHERE company_id = $1 AND id = $2 FOR UPDATE`
+            : `SELECT status, epoch, in_active_plan FROM opc.step WHERE company_id = $1 AND id = $2 FOR UPDATE`,
           [tx.companyId, validStepId],
         )
       ).rows[0];
@@ -2624,6 +2997,8 @@ export async function submitStepOutcome(
         );
       }
 
+      const currentStepPlanVersion = stepRow.plan_version ?? 1;
+
       switch (input.kind) {
         case 'heartbeat': {
           const ttlMs =
@@ -2682,6 +3057,7 @@ export async function submitStepOutcome(
             runId: validRunId,
             leaseId: validLeaseId,
             payload: input.payload,
+            stepPlanVersion: currentStepPlanVersion,
             artifactId: validArtifactId,
           });
 
@@ -2732,6 +3108,7 @@ export async function submitStepOutcome(
               runId: validRunId,
               leaseId: validLeaseId,
               payload: input.checkpointPayload,
+              stepPlanVersion: currentStepPlanVersion,
               artifactId: validCpArtifact,
             });
             checkpointId = cp.checkpointId;
@@ -2939,7 +3316,7 @@ export async function submitStepOutcome(
             anchorSequence: input.anchorSequence,
             waitKind: 'EVENT',
             matchEventType: 'clarification.answered',
-            matchCorrelationKey: input.correlationKey,
+            matchCorrelationKey: null,
             ...(input.deadlineMs !== undefined ? { deadlineMs: input.deadlineMs } : {}),
           });
           const question = assertNonEmptyText(input.question, 'question');
@@ -2958,13 +3335,17 @@ export async function submitStepOutcome(
 
           if (validThreadId !== null) {
             const threadCheck = await tx.client.query<{ readonly id: string }>(
-              `SELECT id FROM opc.conversation_thread WHERE company_id = $1 AND id = $2 FOR SHARE`,
-              [tx.companyId, validThreadId],
+              `SELECT id
+               FROM opc.conversation_thread
+               WHERE company_id = $1 AND id = $2 AND task_id = $3
+               FOR SHARE`,
+              [tx.companyId, validThreadId, targetTaskId],
             );
             if (threadCheck.rows[0] === undefined) {
               throw new OpcError(
                 'NOT_FOUND_OR_FORBIDDEN',
-                'Conversation thread not found or access denied',
+                'Clarification thread does not belong to this task',
+                { threadId: validThreadId, taskId: targetTaskId },
               );
             }
           }
@@ -2999,6 +3380,7 @@ export async function submitStepOutcome(
               runId: validRunId,
               leaseId: validLeaseId,
               payload: input.checkpointPayload,
+              stepPlanVersion: currentStepPlanVersion,
               artifactId: validCpArtifact,
             });
             checkpointId = cp.checkpointId;
@@ -3014,6 +3396,7 @@ export async function submitStepOutcome(
           }
 
           const clarificationId = randomUUID();
+          const derivedCorrelationKey = `clarification:${clarificationId}`;
           await tx.client.query(
             `INSERT INTO opc.clarification_request (
                company_id, id, thread_id, task_id, step_id, run_id, plan_version,
@@ -3033,7 +3416,7 @@ export async function submitStepOutcome(
               JSON.stringify(options),
               JSON.stringify(requiredMaterials),
               resumeHint,
-              spec.matchCorrelationKey!,
+              derivedCorrelationKey,
               tx.idempotencyKey!,
             ],
           );
@@ -3048,7 +3431,7 @@ export async function submitStepOutcome(
             anchorSequence: spec.anchorSequence,
             waitKind: 'EVENT',
             matchEventType: 'clarification.answered',
-            matchCorrelationKey: spec.matchCorrelationKey,
+            matchCorrelationKey: derivedCorrelationKey,
             deadlineMs: spec.deadlineMs,
             deadlineAtIso: null,
             currentStepStatus: stepRow.status,
@@ -3059,7 +3442,7 @@ export async function submitStepOutcome(
             eventType: 'clarification.requested',
             aggregateType: 'clarification_request',
             aggregateId: clarificationId,
-            correlationKey: spec.matchCorrelationKey!,
+            correlationKey: derivedCorrelationKey,
             payload: {
               clarificationId,
               threadId: validThreadId,
@@ -3068,7 +3451,7 @@ export async function submitStepOutcome(
               runId: validRunId,
               planVersion: taskRow.plan_version,
               waitId: reg.waitId,
-              correlationKey: spec.matchCorrelationKey!,
+              correlationKey: derivedCorrelationKey,
               question,
               rationale,
               options,
@@ -3091,7 +3474,7 @@ export async function submitStepOutcome(
               waitState: reg.waitState,
               stepStatus: reg.stepStatus,
               runStatus: reg.runStatus,
-              correlationKey: spec.matchCorrelationKey!,
+              correlationKey: derivedCorrelationKey,
               checkpointId,
             },
             targetType: 'clarification_request',
@@ -3755,6 +4138,7 @@ export interface ReplanTaskInput {
   readonly addSteps?: readonly CreateTaskStepInput[];
   readonly invalidateApprovalsForStepKeys?: readonly string[];
   readonly invalidateAllPendingApprovals?: boolean;
+  readonly extraAllowedT0Tools?: ReadonlySet<string> | readonly string[] | undefined;
 }
 
 export interface ReplanTaskResult {
@@ -3922,12 +4306,114 @@ async function cancelStepAndRunsInTx(
     [params.companyId, params.stepId],
   );
 
-  await client.query(
-    `UPDATE opc.clarification_request
-     SET status = 'CANCELLED'
-     WHERE company_id = $1 AND step_id = $2 AND status = 'OPEN'`,
-    [params.companyId, params.stepId],
+  if (await hasClarificationTableInTx(client)) {
+    await client.query(
+      `UPDATE opc.clarification_request
+       SET status = 'CANCELLED'
+       WHERE company_id = $1 AND step_id = $2 AND status = 'OPEN'`,
+      [params.companyId, params.stepId],
+    );
+  }
+}
+
+async function hasClarificationTableInTx(client: PoolClient): Promise<boolean> {
+  const res = await client.query<{ readonly exists: string | null }>(
+    `SELECT to_regclass('opc.clarification_request')::text AS exists`,
   );
+  return res.rows[0]?.exists !== null && res.rows[0]?.exists !== undefined;
+}
+
+/**
+ * Shared cancellation fencing sweep for both `cancelTaskSafe` and `transitionTask`:
+ * locks task steps in canonical order, cancels non-terminal steps/runs on `CANCELLED` (preserving `SUCCEEDED`),
+ * revokes active leases, cancels pending waits and open clarifications, and revokes pending/active approvals.
+ */
+async function fenceAndCancelTaskInTx(
+  tx: LockedCommandTx,
+  params: {
+    readonly taskId: TaskId;
+    readonly targetStatus: 'CANCELLING' | 'CANCELLED';
+    readonly reason: string;
+  },
+): Promise<{
+  readonly cancelledStepKeys: readonly string[];
+  readonly alreadyCompletedStepKeys: readonly string[];
+  readonly revocation: Awaited<ReturnType<typeof revokeStepApprovalsInTx>>;
+}> {
+  const stepRows = (
+    await tx.client.query<{
+      readonly id: string;
+      readonly step_key: string;
+      readonly status: StepStatus;
+    }>(
+      `SELECT id, step_key, status
+       FROM opc.step
+       WHERE company_id = $1 AND task_id = $2
+       ORDER BY created_at ASC, id ASC
+       FOR UPDATE`,
+      [tx.companyId, params.taskId],
+    )
+  ).rows;
+
+  const cancelledStepKeys: string[] = [];
+  const alreadyCompletedStepKeys: string[] = [];
+  if (params.targetStatus === 'CANCELLED') {
+    for (const s of stepRows) {
+      if (s.status === 'SUCCEEDED') {
+        alreadyCompletedStepKeys.push(s.step_key);
+        continue;
+      }
+      if (TERMINAL_STEP_STATUSES.has(s.status)) {
+        continue;
+      }
+      await cancelStepAndRunsInTx(tx.client, {
+        companyId: tx.companyId,
+        stepId: stepId(s.id),
+        currentStepStatus: s.status,
+        markInactive: false,
+      });
+      cancelledStepKeys.push(s.step_key);
+    }
+  }
+
+  await tx.client.query(
+    `UPDATE opc.lease
+     SET active = false,
+         revoked = true,
+         released_at = clock_timestamp()
+     WHERE company_id = $1 AND task_id = $2 AND active = true`,
+    [tx.companyId, params.taskId],
+  );
+
+  await tx.client.query(
+    `UPDATE opc.wait_registration
+     SET state = 'CANCELLED',
+         version = version + 1,
+         resolved_at = clock_timestamp()
+     WHERE company_id = $1 AND task_id = $2 AND state = 'PENDING'`,
+    [tx.companyId, params.taskId],
+  );
+
+  if (await hasClarificationTableInTx(tx.client)) {
+    await tx.client.query(
+      `UPDATE opc.clarification_request
+       SET status = 'CANCELLED'
+       WHERE company_id = $1 AND task_id = $2 AND status = 'OPEN'`,
+      [tx.companyId, params.taskId],
+    );
+  }
+
+  const revocation = await revokeStepApprovalsInTx(tx, {
+    stepIds: stepRows.map((s) => stepId(s.id)),
+    revokerPrincipalId: tx.actor.principalId,
+    reason: params.reason,
+  });
+
+  return {
+    cancelledStepKeys,
+    alreadyCompletedStepKeys,
+    revocation,
+  };
 }
 
 /**
@@ -4090,47 +4576,48 @@ export async function answerClarificationRequest(
       }
 
       if (answerAttachmentIds.length > 0) {
+        const sortedAttachmentIds = [...answerAttachmentIds].sort();
         const attRows = (
           await tx.client.query<{
             readonly id: string;
             readonly task_id: string | null;
-            readonly thread_id: string | null;
             readonly uploaded_by_principal_id: string;
           }>(
-            `SELECT id, task_id, thread_id, uploaded_by_principal_id
+            `SELECT id, task_id, uploaded_by_principal_id
              FROM opc.media_attachment
              WHERE company_id = $1 AND id = ANY($2::uuid[])
              ORDER BY id ASC
              FOR UPDATE`,
-            [tx.companyId, answerAttachmentIds],
+            [tx.companyId, sortedAttachmentIds],
           )
         ).rows;
-        if (attRows.length !== answerAttachmentIds.length) {
-          throw new OpcError(
-            'NOT_FOUND_OR_FORBIDDEN',
-            'Media attachment not found or access denied',
-          );
-        }
-        for (const att of attRows) {
-          const boundToSameTask = att.task_id === targetTaskId;
-          const unboundAndBelongsToContext =
-            att.task_id === null &&
-            ((clarRow.thread_id !== null && att.thread_id === clarRow.thread_id) ||
-              att.uploaded_by_principal_id === tx.actor.principalId);
-          if (!boundToSameTask && !unboundAndBelongsToContext) {
+        const attById = new Map(attRows.map((row) => [row.id, row]));
+        const unboundAttachmentIdsToBind: string[] = [];
+        for (const attId of sortedAttachmentIds) {
+          const att = attById.get(attId);
+          const authorized =
+            att !== undefined &&
+            (att.task_id === clarRow.task_id ||
+              (att.task_id === null && att.uploaded_by_principal_id === tx.actor.principalId));
+          if (!authorized) {
             throw new OpcError(
-              'VALIDATION_ERROR',
-              `Media attachment ${att.id} does not belong to this clarification task, thread, or actor`,
-              { attachmentId: att.id, taskId: targetTaskId },
+              'NOT_FOUND_OR_FORBIDDEN',
+              'Attachment not found or not authorized for this principal/task',
+              { attachmentId: attId, taskId: targetTaskId },
             );
           }
+          if (att.task_id === null) {
+            unboundAttachmentIdsToBind.push(att.id);
+          }
         }
-        await tx.client.query(
-          `UPDATE opc.media_attachment
-           SET task_id = COALESCE(task_id, $3)
-           WHERE company_id = $1 AND id = ANY($2::uuid[])`,
-          [tx.companyId, answerAttachmentIds, targetTaskId],
-        );
+        if (unboundAttachmentIdsToBind.length > 0) {
+          await tx.client.query(
+            `UPDATE opc.media_attachment
+             SET task_id = $3
+             WHERE company_id = $1 AND id = ANY($2::uuid[]) AND task_id IS NULL`,
+            [tx.companyId, unboundAttachmentIdsToBind, clarRow.task_id],
+          );
+        }
       }
 
       const updRes = await tx.client.query<{ readonly answered_at: Date | string }>(
@@ -4383,6 +4870,9 @@ export async function replanTask(
 
   const addSteps = normalizeStepDefs(input.addSteps ?? [], {
     requireValidT0Binding: true,
+    ...(input.extraAllowedT0Tools !== undefined
+      ? { extraAllowedT0Tools: input.extraAllowedT0Tools }
+      : {}),
     allowEmpty: true,
     fieldPrefix: 'addSteps',
   });
@@ -4506,6 +4996,17 @@ export async function replanTask(
         });
       }
 
+      if (proposerPrincipalId === null || proposerPrincipalId === tx.actor.principalId) {
+        throw new OpcError(
+          'SEPARATION_OF_DUTIES_VIOLATION',
+          'Task replanning requires an active proposerPrincipalId distinct from actorPrincipalId',
+          {
+            actorPrincipalId: tx.actor.principalId,
+            proposerPrincipalId,
+          },
+        );
+      }
+
       const taskRow = (
         await tx.client.query<{
           readonly id: string;
@@ -4608,6 +5109,42 @@ export async function replanTask(
         )
       ).rows;
 
+      const proposerRow = (
+        await tx.client.query<{
+          readonly id: string;
+          readonly kind: string;
+          readonly active: boolean;
+          readonly agent_lifecycle: string | null;
+        }>(
+          `SELECT id, kind, active, agent_lifecycle
+           FROM opc.principal
+           WHERE company_id = $1 AND id = $2
+           FOR SHARE`,
+          [tx.companyId, proposerPrincipalId],
+        )
+      ).rows[0];
+      if (proposerRow === undefined) {
+        throw new OpcError(
+          'NOT_FOUND_OR_FORBIDDEN',
+          'Replan proposerPrincipalId not found for company',
+          { proposerPrincipalId },
+        );
+      }
+      if (
+        proposerRow.active !== true ||
+        (proposerRow.kind === 'agent' && proposerRow.agent_lifecycle !== 'ACTIVE')
+      ) {
+        throw new OpcError(
+          'INVALID_STATE_TRANSITION',
+          'Replan proposerPrincipalId is inactive',
+          {
+            proposerPrincipalId,
+            active: proposerRow.active,
+            agentLifecycle: proposerRow.agent_lifecycle,
+          },
+        );
+      }
+
       const stepByKey = new Map<string, LockedStepRow>();
       const stepById = new Map<string, LockedStepRow>();
       for (const s of existingStepRows) {
@@ -4695,6 +5232,7 @@ export async function replanTask(
             effectiveCapabilityRef,
             effectiveInput,
             `updateSteps[${u.stepKey}]`,
+            input.extraAllowedT0Tools,
           );
         }
         stepsToUpdate.push({
@@ -4779,7 +5317,11 @@ export async function replanTask(
       }
       assertAcyclicStepGraph(finalActiveDepMap);
 
-      const newPlanVersion = taskRow.plan_version + 1;
+      const maxPlanVersionNum = existingPlanRows.reduce(
+        (max, r) => Math.max(max, r.version_num),
+        0,
+      );
+      const newPlanVersion = Math.max(taskRow.plan_version + 1, maxPlanVersionNum + 1);
       const events: CommandOutboxEventInput[] = [];
 
       // 1. Cancel removed non-terminal steps & deactivate leases/runs/waits/clarifications.
@@ -5100,11 +5642,6 @@ export async function replanTask(
         });
       }
 
-      const maxPlanVersionNum = existingPlanRows.reduce(
-        (max, r) => Math.max(max, r.version_num),
-        0,
-      );
-      const planVersionRecordNum = Math.max(newPlanVersion, maxPlanVersionNum + 1);
       const planVersionRecordId = randomUUID();
       const activePlanStepsSnapshot = activeSteps.map((s) => ({
         stepId: s.id,
@@ -5115,50 +5652,30 @@ export async function replanTask(
         status: s.status,
       }));
 
-      const canActivateWithSoD =
-        proposerPrincipalId !== null && proposerPrincipalId !== tx.actor.principalId;
-      if (canActivateWithSoD) {
-        await tx.client.query(
-          `UPDATE opc.plan_version
-           SET status = 'SUPERSEDED',
-               version = version + 1,
-               updated_at = clock_timestamp()
-           WHERE company_id = $1 AND task_id = $2 AND status = 'ACTIVE'`,
-          [tx.companyId, validTaskId],
-        );
-        await tx.client.query(
-          `INSERT INTO opc.plan_version (
-             company_id, id, task_id, version_num, steps_json, status,
-             proposer_principal_id, validator_principal_id, validation_notes
-           ) VALUES ($1, $2, $3, $4, $5::jsonb, 'ACTIVE', $6, $7, $8)`,
-          [
-            tx.companyId,
-            planVersionRecordId,
-            validTaskId,
-            planVersionRecordNum,
-            JSON.stringify(activePlanStepsSnapshot),
-            proposerPrincipalId,
-            tx.actor.principalId,
-            changeSummary,
-          ],
-        );
-      } else {
-        await tx.client.query(
-          `INSERT INTO opc.plan_version (
-             company_id, id, task_id, version_num, steps_json, status,
-             proposer_principal_id, validator_principal_id, validation_notes
-           ) VALUES ($1, $2, $3, $4, $5::jsonb, 'DRAFT', $6, NULL, $7)`,
-          [
-            tx.companyId,
-            planVersionRecordId,
-            validTaskId,
-            planVersionRecordNum,
-            JSON.stringify(activePlanStepsSnapshot),
-            tx.actor.principalId,
-            changeSummary,
-          ],
-        );
-      }
+      await tx.client.query(
+        `UPDATE opc.plan_version
+         SET status = 'SUPERSEDED',
+             version = version + 1,
+             updated_at = clock_timestamp()
+         WHERE company_id = $1 AND task_id = $2 AND status = 'ACTIVE'`,
+        [tx.companyId, validTaskId],
+      );
+      await tx.client.query(
+        `INSERT INTO opc.plan_version (
+           company_id, id, task_id, version_num, steps_json, status,
+           proposer_principal_id, validator_principal_id, validation_notes
+         ) VALUES ($1, $2, $3, $4, $5::jsonb, 'ACTIVE', $6, $7, $8)`,
+        [
+          tx.companyId,
+          planVersionRecordId,
+          validTaskId,
+          newPlanVersion,
+          JSON.stringify(activePlanStepsSnapshot),
+          proposerPrincipalId,
+          tx.actor.principalId,
+          changeSummary,
+        ],
+      );
 
       const updatedKeySet = new Set(stepsToUpdate.map((e) => e.update.stepKey));
       const addedKeySet = new Set(addSteps.map((s) => s.stepKey));
@@ -5590,61 +6107,12 @@ export async function cancelTaskSafe(
         assertTaskTransition(taskRow.status, 'CANCELLED');
       }
 
-      const stepRows = (
-        await tx.client.query<{
-          readonly id: string;
-          readonly step_key: string;
-          readonly status: StepStatus;
-        }>(
-          `SELECT id, step_key, status
-           FROM opc.step
-           WHERE company_id = $1 AND task_id = $2
-           ORDER BY created_at ASC, id ASC
-           FOR UPDATE`,
-          [tx.companyId, validTaskId],
-        )
-      ).rows;
-
-      const cancelledStepKeys: string[] = [];
-      const alreadyCompletedStepKeys: string[] = [];
-      for (const s of stepRows) {
-        if (s.status === 'SUCCEEDED') {
-          alreadyCompletedStepKeys.push(s.step_key);
-          continue;
-        }
-        if (TERMINAL_STEP_STATUSES.has(s.status)) {
-          continue;
-        }
-        await cancelStepAndRunsInTx(tx.client, {
-          companyId: tx.companyId,
-          stepId: stepId(s.id),
-          currentStepStatus: s.status,
-          markInactive: false,
+      const { cancelledStepKeys, alreadyCompletedStepKeys, revocation } =
+        await fenceAndCancelTaskInTx(tx, {
+          taskId: validTaskId,
+          targetStatus: 'CANCELLED',
+          reason: `Task cancelled safely: ${reason}`,
         });
-        cancelledStepKeys.push(s.step_key);
-      }
-
-      // Defensive sweep across all task waits/clarifications.
-      await tx.client.query(
-        `UPDATE opc.wait_registration
-         SET state = 'CANCELLED',
-             version = version + 1,
-             resolved_at = clock_timestamp()
-         WHERE company_id = $1 AND task_id = $2 AND state = 'PENDING'`,
-        [tx.companyId, validTaskId],
-      );
-      await tx.client.query(
-        `UPDATE opc.clarification_request
-         SET status = 'CANCELLED'
-         WHERE company_id = $1 AND task_id = $2 AND status = 'OPEN'`,
-        [tx.companyId, validTaskId],
-      );
-
-      const revocation = await revokeStepApprovalsInTx(tx, {
-        stepIds: stepRows.map((s) => stepId(s.id)),
-        revokerPrincipalId: tx.actor.principalId,
-        reason: `Task cancelled safely: ${reason}`,
-      });
 
       const taskUpdateRes = await tx.client.query<{ readonly version: string | number }>(
         `UPDATE opc.task

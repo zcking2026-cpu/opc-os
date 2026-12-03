@@ -1097,7 +1097,15 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
           idempotencyKey: 'b2-site-a-active-task',
           title: 'Active Site A Task',
           goal: 'Verify Site A writes succeed while owning external authority',
-          steps: [{ stepKey: 's1', title: 'S1', executionTier: 'T0' }],
+          steps: [
+  {
+    stepKey: 's1',
+    title: 'S1',
+    executionTier: 'T0',
+    capabilityRef: 'text.dedupe_lines',
+    input: { text: 'sample\nsample' },
+  },
+],
         });
         expect(siteATask.result.status).toBe('DRAFT');
 
@@ -1145,7 +1153,15 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
             idempotencyKey: 'b2-site-a-split-brain-blocked',
             title: 'Split-Brain Task Attempt',
             goal: 'Must fail FENCING_EPOCH_STALE after external authority moved',
-            steps: [{ stepKey: 's1', title: 'S1', executionTier: 'T0' }],
+            steps: [
+  {
+    stepKey: 's1',
+    title: 'S1',
+    executionTier: 'T0',
+    capabilityRef: 'text.dedupe_lines',
+    input: { text: 'sample\nsample' },
+  },
+],
           }),
           'FENCING_EPOCH_STALE',
         );
@@ -1198,7 +1214,15 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
           idempotencyKey: 'b2-site-c-active-task',
           title: 'Active Site C Task',
           goal: 'Verify new authoritative owner runs cleanly',
-          steps: [{ stepKey: 's1', title: 'S1', executionTier: 'T0' }],
+          steps: [
+  {
+    stepKey: 's1',
+    title: 'S1',
+    executionTier: 'T0',
+    capabilityRef: 'text.dedupe_lines',
+    input: { text: 'sample\nsample' },
+  },
+],
         });
         expect(siteCTask.result.status).toBe('DRAFT');
 
@@ -1210,7 +1234,15 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
             actorPrincipalId: seeded.founderPrincipalId,
             idempotencyKey: 'b2-site-c-unanchored-blocked',
             title: 'Unanchored Failover Mutation',
-            steps: [{ stepKey: 's1', title: 'S1', executionTier: 'T0' }],
+            steps: [
+  {
+    stepKey: 's1',
+    title: 'S1',
+    executionTier: 'T0',
+    capabilityRef: 'text.dedupe_lines',
+    input: { text: 'sample\nsample' },
+  },
+],
           }),
           'FENCING_EPOCH_STALE',
         );
@@ -1418,7 +1450,15 @@ describe('Batch 2 Hardening (M3-M4 CrossVerify Remediation: 0008, B2 F-001, F-00
             actorPrincipalId: seeded.founderPrincipalId,
             idempotencyKey: 'b2-s2r2-post-advance-blocked',
             title: 'Blocked after authority advance',
-            steps: [{ stepKey: 's1', title: 'S1', executionTier: 'T0' }],
+            steps: [
+  {
+    stepKey: 's1',
+    title: 'S1',
+    executionTier: 'T0',
+    capabilityRef: 'text.dedupe_lines',
+    input: { text: 'sample\nsample' },
+  },
+],
           }),
           'FENCING_EPOCH_STALE',
         );

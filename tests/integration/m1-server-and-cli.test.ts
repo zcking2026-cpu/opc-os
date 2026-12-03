@@ -649,7 +649,13 @@ describe('M1 Task 8: Runnable Monolith Server, opc CLI & Founder Console v0.1', 
             idempotencyKey: 'http-task-1',
             steps: [
               { stepKey: 's1', title: 'External Call', executionTier: 'T1' },
-              { stepKey: 's2', title: 'Agent Work', executionTier: 'T0' },
+              {
+                stepKey: 's2',
+                title: 'Agent Work',
+                executionTier: 'T0',
+                capabilityRef: 'text.dedupe_lines',
+                input: { text: 'sample\nsample' },
+              },
             ],
           },
         });

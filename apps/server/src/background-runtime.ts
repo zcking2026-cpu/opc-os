@@ -35,6 +35,7 @@ import {
   claimStep,
   getLatestStepCheckpoint,
   markTicketHandoff,
+  parseSafeIntColumn,
   prepareAction,
   promoteQueuedTickets,
   readEvents,
@@ -48,11 +49,13 @@ import {
   verifyStep,
   wakeDueWaits,
   withTransaction,
+  type ExecutionTier,
 } from '@opc/kernel';
 import {
   AgentHarness,
   selectStaticExecutionProfile,
   type ExecutionProfileCandidate,
+  type ExecutionProfileSelection,
   type HarnessExecutionResult,
   type KernelClaimStepInput,
   type KernelClaimStepResult,
@@ -1037,6 +1040,12 @@ export function createKernelRuntimePort(deps: {
         stepId: input.stepId,
         idempotencyKey: input.idempotencyKey,
         ...(input.leaseTtlMs !== undefined ? { leaseTtlMs: input.leaseTtlMs } : {}),
+        ...(input.expectedPlanVersion !== undefined
+          ? { expectedPlanVersion: input.expectedPlanVersion }
+          : {}),
+        ...(input.expectedStepVersion !== undefined
+          ? { expectedStepVersion: input.expectedStepVersion }
+          : {}),
         ...(hasCanaryFencing
           ? {
               canaryRolloutId: ctx.rolloutId!,
@@ -1425,6 +1434,7 @@ interface RawReadyStepCandidate {
   readonly step_key: string;
   readonly step_title: string;
   readonly step_capability_ref: string | null;
+  readonly step_version: number | string;
   readonly execution_tier: string;
   readonly assigned_principal_id: string | null;
   readonly step_envelope_id: string | null;
@@ -2191,6 +2201,7 @@ export class OpcServerBackgroundRuntime {
              s.step_key,
              s.title AS step_title,
              s.capability_ref AS step_capability_ref,
+             s.version AS step_version,
              s.execution_tier,
              s.assigned_principal_id,
              s.envelope_id AS step_envelope_id,
@@ -2998,6 +3009,17 @@ export class OpcServerBackgroundRuntime {
         remainingHeldOnReservation + alreadySettledMicroUsd,
       );
 
+      const requiredStepTier: ExecutionTier =
+        candidate.execution_tier === 'T0' ||
+        candidate.execution_tier === 'T1' ||
+        candidate.execution_tier === 'T2' ||
+        candidate.execution_tier === 'T3' ||
+        candidate.execution_tier === 'T4' ||
+        candidate.execution_tier === 'T5'
+          ? candidate.execution_tier
+          : 'T1';
+      let effectiveProfiles: readonly ExecutionProfileCandidate[] = profiles;
+
       // Decision 2: Authorized Enterprise Memory, Execution RAG & Cognitive Strategy
       if (candidate.execution_tier !== 'T0') {
         const intel = await this.#buildAuthorizedMemoryAndRagContext({
@@ -3006,6 +3028,8 @@ export class OpcServerBackgroundRuntime {
           selectedWorker,
           availableTools,
           remainingBudgetMicroUsd,
+          profiles,
+          requiredStepTier,
         });
         if (intel.memoryBlock !== null) {
           scratchParts.push(intel.memoryBlock);
@@ -3015,45 +3039,41 @@ export class OpcServerBackgroundRuntime {
         }
         stepSources.push(...intel.memorySources);
         Object.assign(strategyMeta, intel.strategyMeta);
+        effectiveProfiles = intel.effectiveProfiles;
       } else {
         strategyMeta['enterpriseMemory'] = { status: 'NOT_APPLICABLE_T0' };
         strategyMeta['executionRag'] = { status: 'NOT_APPLICABLE_T0' };
-        strategyMeta['cognitiveStrategy'] = { status: 'DETERMINISTIC_T0_NO_MODEL' };
-        strategyMeta['ragStatus'] = 'NOT_APPLICABLE_T0';
-      }
-
-      // Record static profile selection metadata transparently
-      try {
-        const requiredTier =
-          candidate.execution_tier === 'T0' ||
-          candidate.execution_tier === 'T1' ||
-          candidate.execution_tier === 'T2' ||
-          candidate.execution_tier === 'T3' ||
-          candidate.execution_tier === 'T4' ||
-          candidate.execution_tier === 'T5'
-            ? candidate.execution_tier
-            : 'T1';
-        const previewSelection = selectStaticExecutionProfile({
-          requiredTier,
-          candidates: profiles,
-          allowedDataRegions: this.#allowedDataRegions,
-          dataSensitivity: 'internal',
-          minQualityScore: 70,
-          remainingBudgetMicroUsd,
-        });
-        strategyMeta['staticProfileRouter'] = {
-          profileId: previewSelection.profile.profileId,
-          tier: previewSelection.tier,
-          modelId: previewSelection.profile.modelId,
-          providerId: previewSelection.profile.providerId ?? null,
-          selectedDataRegion: previewSelection.selectedDataRegion,
-          expectedTotalCostMicroUsd: previewSelection.expectedTotalCostMicroUsd.toString(),
+        strategyMeta['cognitiveStrategy'] = {
+          status: 'DETERMINISTIC_T0_NO_MODEL',
+          cognitiveApplied: false,
+          fallbackReason: 'deterministic_t0_no_model',
         };
-        if (typeof strategyMeta['strategySummary'] !== 'string') {
+        strategyMeta['cognitiveApplied'] = false;
+        strategyMeta['fallbackReason'] = 'deterministic_t0_no_model';
+        strategyMeta['ragStatus'] = 'NOT_APPLICABLE_T0';
+        try {
+          const previewSelection = selectStaticExecutionProfile({
+            requiredTier: requiredStepTier,
+            candidates: profiles,
+            allowedDataRegions: this.#allowedDataRegions,
+            dataSensitivity: 'internal',
+            minQualityScore: 70,
+            remainingBudgetMicroUsd,
+          });
+          strategyMeta['executedProfileId'] = previewSelection.profile.profileId;
+          strategyMeta['executedModelId'] = previewSelection.profile.modelId;
+          strategyMeta['staticProfileRouter'] = {
+            profileId: previewSelection.profile.profileId,
+            tier: previewSelection.tier,
+            modelId: previewSelection.profile.modelId,
+            providerId: previewSelection.profile.providerId ?? null,
+            selectedDataRegion: previewSelection.selectedDataRegion,
+            expectedTotalCostMicroUsd: previewSelection.expectedTotalCostMicroUsd.toString(),
+          };
           strategyMeta['strategySummary'] = `static:${previewSelection.profile.profileId} (${previewSelection.tier})`;
+        } catch {
+          // AgentHarness will still enforce strict profile selection and surface exact NO_FEASIBLE_PROFILE error if inapplicable.
         }
-      } catch {
-        // AgentHarness will still enforce strict profile selection and surface exact NO_FEASIBLE_PROFILE error if inapplicable.
       }
 
       const combinedScratch = scratchParts.length > 0 ? scratchParts.join('\n\n') : undefined;
@@ -3256,6 +3276,12 @@ export class OpcServerBackgroundRuntime {
         artifactStore: this.#artifactStore,
       });
 
+      const expectedPlanVersion = parseSafeIntColumn(
+        candidate.task_plan_version,
+        'task.plan_version',
+      );
+      const expectedStepVersion = parseSafeIntColumn(candidate.step_version, 'step.version');
+
       let harnessResult: HarnessExecutionResult;
       try {
         harnessResult = await harness.executeStep({
@@ -3263,6 +3289,8 @@ export class OpcServerBackgroundRuntime {
           actorPrincipalId: workerPrincipalId,
           ...(reconcilerPrincipalId !== undefined ? { reconcilerPrincipalId } : {}),
           stepId: toStepId(candidate.step_id),
+          expectedPlanVersion,
+          expectedStepVersion,
           ...(taskThreadId !== null ? { threadId: taskThreadId } : {}),
           providerAccountId,
           constitutionPolicy:
@@ -3282,13 +3310,16 @@ export class OpcServerBackgroundRuntime {
           ),
           taskContract: `${candidate.task_title} / ${candidate.step_title}`,
           ...(combinedScratch !== undefined ? { scratch: combinedScratch } : {}),
-          profileCandidates: profiles,
+          profileCandidates: effectiveProfiles,
           allowedDataRegions: this.#allowedDataRegions,
           dataSensitivity: 'internal',
           minQualityScore: 70,
           remainingBudgetMicroUsd,
         });
       } catch (execErr: unknown) {
+        if (execErr instanceof OpcError && execErr.code === 'CONFLICT_CAS') {
+          return false;
+        }
         const errMessage = execErr instanceof Error ? execErr.message : String(execErr);
         const errCode = execErr instanceof OpcError ? execErr.code : 'EXECUTION_FAILED';
         await this.#recordExecutionExperienceBestEffort({
@@ -3353,6 +3384,8 @@ export class OpcServerBackgroundRuntime {
               : null;
           if (cogStatus === 'NOT_CONFIGURED_STATIC_PROFILE_ROUTER') {
             limitations.push('未配置租户级认知策略档案，已回退使用静态模型路由。');
+          } else if (strategyMeta['cognitiveApplied'] === false) {
+            limitations.push('认知策略优选结果不满足当前可用模型或预算约束，已回退使用静态模型路由。');
           }
           if (mergedSources.length === 0) {
             limitations.push('本次交付未关联输入附件、企业授权记忆或上游步骤输出。');
@@ -4859,17 +4892,19 @@ export class OpcServerBackgroundRuntime {
     availableTools: readonly McpToolDescriptor[],
   ): Promise<ExecutorSelectionOutcome> {
     const isT0 = candidate.execution_tier === 'T0';
+    const inputToolName =
+      isPlainRecord(candidate.input_json) && typeof candidate.input_json['toolName'] === 'string'
+        ? candidate.input_json['toolName'].trim()
+        : '';
+    const effectiveT0ToolName = isT0 ? candidate.step_capability_ref?.trim() || inputToolName : '';
 
     if (isT0) {
-      const inputToolName =
-        isPlainRecord(candidate.input_json) && typeof candidate.input_json['toolName'] === 'string'
-          ? candidate.input_json['toolName'].trim()
-          : '';
-      const t0ToolName = candidate.step_capability_ref?.trim() || inputToolName;
       const liveTool =
-        t0ToolName.length > 0 ? availableTools.find((t) => t.name === t0ToolName) : undefined;
+        effectiveT0ToolName.length > 0
+          ? availableTools.find((t) => t.name === effectiveT0ToolName)
+          : undefined;
       if (
-        t0ToolName.length === 0 ||
+        effectiveT0ToolName.length === 0 ||
         liveTool === undefined ||
         liveTool.riskTier !== 'T0' ||
         liveTool.idempotent !== true
@@ -4878,22 +4913,26 @@ export class OpcServerBackgroundRuntime {
           qualified: false,
           blockedCode: 'MISSING_CAPABILITY',
           blockedNextAction:
-            t0ToolName.length > 0
-              ? `T0 确定性工具「${t0ToolName}」未注册或不符合只读幂等（T0 + idempotent）要求，请检查工具目录或调整步骤配置。`
+            effectiveT0ToolName.length > 0
+              ? `T0 确定性工具「${effectiveT0ToolName}」未注册或不符合只读幂等（T0 + idempotent）要求，请检查工具目录或调整步骤配置。`
               : 'T0 确定性步骤未指定有效的 capabilityRef 或 input.toolName，请补充只读工具名称。',
-          selectionReason: `T0 capability "${t0ToolName || '(empty)'}" missing or not deterministic read-only`,
+          selectionReason: `T0 capability "${effectiveT0ToolName || '(empty)'}" missing or not deterministic read-only`,
         };
       }
     }
 
     const reqCaps = extractStringArray(candidate.required_capabilities_json);
-    const stepCap = candidate.step_capability_ref?.trim() || null;
+    const effectiveCap = isT0
+      ? effectiveT0ToolName.length > 0
+        ? effectiveT0ToolName
+        : null
+      : candidate.step_capability_ref?.trim() || null;
     if (
-      stepCap !== null &&
-      !isCanaryScopePathCapability(stepCap) &&
-      !reqCaps.includes(stepCap)
+      effectiveCap !== null &&
+      !isCanaryScopePathCapability(effectiveCap) &&
+      !reqCaps.includes(effectiveCap)
     ) {
-      reqCaps.push(stepCap);
+      reqCaps.push(effectiveCap);
     }
     const requiredRoleRef =
       candidate.required_role_ref !== null && candidate.required_role_ref.trim().length > 0
@@ -5255,11 +5294,14 @@ export class OpcServerBackgroundRuntime {
     readonly selectedWorker: EligibleWorkerCandidate;
     readonly availableTools: readonly McpToolDescriptor[];
     readonly remainingBudgetMicroUsd: MicroUsd;
+    readonly profiles: readonly ExecutionProfileCandidate[];
+    readonly requiredStepTier: ExecutionTier;
   }): Promise<{
     readonly memoryBlock: string | null;
     readonly experiencesBlock: string | null;
     readonly memorySources: readonly StepSourceEntry[];
     readonly strategyMeta: Record<string, unknown>;
+    readonly effectiveProfiles: readonly ExecutionProfileCandidate[];
   }> {
     const queryText =
       [opts.candidate.task_title, opts.candidate.task_goal, opts.candidate.step_title]
@@ -5486,11 +5528,40 @@ export class OpcServerBackgroundRuntime {
     }
 
     // 3. Cognitive Strategy Selection (only when tenant configured ACTIVE strategy profiles)
+    const trySelectStatic = (
+      cands: readonly ExecutionProfileCandidate[],
+    ): ExecutionProfileSelection | null => {
+      if (cands.length === 0) {
+        return null;
+      }
+      try {
+        return selectStaticExecutionProfile({
+          requiredTier: opts.requiredStepTier,
+          candidates: cands,
+          allowedDataRegions: this.#allowedDataRegions,
+          dataSensitivity: 'internal',
+          minQualityScore: 70,
+          remainingBudgetMicroUsd: opts.remainingBudgetMicroUsd,
+        });
+      } catch {
+        return null;
+      }
+    };
+
+    let effectiveProfiles: readonly ExecutionProfileCandidate[] = opts.profiles;
+    let cognitiveApplied = false;
+    let fallbackReason: string | null = null;
+    let selectedCognitiveProfileId: string | null = null;
+    let executedSelection: ExecutionProfileSelection | null = null;
+
     const hasCognitiveTable = await this.#checkCognitiveStrategyTable();
     if (!hasCognitiveTable) {
+      fallbackReason = 'table_unavailable';
       strategyMeta['cognitiveStrategy'] = {
         status: 'NOT_CONFIGURED_STATIC_PROFILE_ROUTER',
-        reason: 'table_unavailable',
+        reason: fallbackReason,
+        cognitiveApplied: false,
+        fallbackReason,
       };
     } else {
       const domainRes = await this.#pool.query<{ readonly domain: string }>(
@@ -5503,9 +5574,12 @@ export class OpcServerBackgroundRuntime {
         [opts.companyId],
       );
       if (domainRes.rows.length === 0) {
+        fallbackReason = 'no_active_tenant_strategy_profiles';
         strategyMeta['cognitiveStrategy'] = {
           status: 'NOT_CONFIGURED_STATIC_PROFILE_ROUTER',
-          reason: 'no_active_tenant_strategy_profiles',
+          reason: fallbackReason,
+          cognitiveApplied: false,
+          fallbackReason,
         };
       } else {
         const requestedScope = opts.candidate.task_business_scope?.trim() ?? '';
@@ -5542,9 +5616,12 @@ export class OpcServerBackgroundRuntime {
         }
 
         if (strategyActorId === null) {
+          fallbackReason = 'missing_strategy_select_grant';
           strategyMeta['cognitiveStrategy'] = {
             status: 'NOT_CONFIGURED_STATIC_PROFILE_ROUTER',
-            reason: 'missing_strategy_select_grant',
+            reason: fallbackReason,
+            cognitiveApplied: false,
+            fallbackReason,
           };
         } else {
           try {
@@ -5569,6 +5646,58 @@ export class OpcServerBackgroundRuntime {
               includeCandidates: false,
             });
             const dec = decisionRes.result;
+            if (dec.selected === null) {
+              fallbackReason = 'cognitive_no_feasible_profile';
+            } else {
+              selectedCognitiveProfileId = dec.selected.profileId;
+              let modelRef: string | null = null;
+              const stratRowRes = await this.#pool
+                .query<{ readonly model_ref: string | null }>(
+                  `SELECT model_ref
+                   FROM opc.cognitive_strategy_profile
+                   WHERE company_id = $1 AND id = $2
+                   LIMIT 1`,
+                  [opts.companyId, dec.selected.profileId],
+                )
+                .catch(() => null);
+              if (
+                stratRowRes !== null &&
+                stratRowRes.rows[0]?.model_ref !== null &&
+                stratRowRes.rows[0]?.model_ref !== undefined &&
+                stratRowRes.rows[0].model_ref.trim().length > 0
+              ) {
+                modelRef = stratRowRes.rows[0].model_ref.trim();
+              }
+
+              const idMatches = opts.profiles.filter(
+                (p) => p.profileId === dec.selected!.profileId,
+              );
+              const modelRefMatches =
+                modelRef !== null
+                  ? opts.profiles.filter(
+                      (p) =>
+                        p.modelId === modelRef && p.supportedTiers.includes(dec.selected!.tier),
+                    )
+                  : [];
+              const tierMatches = opts.profiles.filter((p) =>
+                p.supportedTiers.includes(dec.selected!.tier),
+              );
+
+              const matchedSelection =
+                trySelectStatic(idMatches) ??
+                trySelectStatic(modelRefMatches) ??
+                trySelectStatic(tierMatches);
+
+              if (matchedSelection !== null) {
+                cognitiveApplied = true;
+                executedSelection = matchedSelection;
+                effectiveProfiles = [matchedSelection.profile];
+              } else {
+                cognitiveApplied = false;
+                fallbackReason = 'cognitive_profile_incompatible_with_live_constraints';
+              }
+            }
+
             strategyMeta['cognitiveStrategy'] = {
               status: dec.status,
               domain: targetDomain,
@@ -5583,18 +5712,53 @@ export class OpcServerBackgroundRuntime {
                     }
                   : null,
               rejectionCount: dec.rejections.length,
+              cognitiveApplied,
+              ...(fallbackReason !== null ? { fallbackReason } : {}),
             };
-            if (dec.selected !== null) {
-              strategyMeta['strategySummary'] = `cognitive:${dec.selected.profileId} (${dec.selected.tier})`;
-            }
           } catch (err: unknown) {
+            fallbackReason = err instanceof OpcError ? err.code : 'STRATEGY_SELECT_FAILED';
             strategyMeta['cognitiveStrategy'] = {
               status: 'NOT_CONFIGURED_STATIC_PROFILE_ROUTER',
-              reason: err instanceof OpcError ? err.code : 'STRATEGY_SELECT_FAILED',
+              reason: fallbackReason,
+              cognitiveApplied: false,
+              fallbackReason,
             };
           }
         }
       }
+    }
+
+    if (!cognitiveApplied) {
+      effectiveProfiles = opts.profiles;
+      executedSelection = trySelectStatic(opts.profiles);
+    }
+
+    strategyMeta['cognitiveApplied'] = cognitiveApplied;
+    if (!cognitiveApplied && fallbackReason !== null) {
+      strategyMeta['fallbackReason'] = fallbackReason;
+    }
+    if (executedSelection !== null) {
+      strategyMeta['executedProfileId'] = executedSelection.profile.profileId;
+      strategyMeta['executedModelId'] = executedSelection.profile.modelId;
+      strategyMeta['staticProfileRouter'] = {
+        profileId: executedSelection.profile.profileId,
+        tier: executedSelection.tier,
+        modelId: executedSelection.profile.modelId,
+        providerId: executedSelection.profile.providerId ?? null,
+        selectedDataRegion: executedSelection.selectedDataRegion,
+        expectedTotalCostMicroUsd: executedSelection.expectedTotalCostMicroUsd.toString(),
+      };
+      if (isPlainRecord(strategyMeta['cognitiveStrategy'])) {
+        strategyMeta['cognitiveStrategy'] = {
+          ...strategyMeta['cognitiveStrategy'],
+          executedProfileId: executedSelection.profile.profileId,
+          executedModelId: executedSelection.profile.modelId,
+        };
+      }
+      strategyMeta['strategySummary'] =
+        cognitiveApplied && selectedCognitiveProfileId !== null
+          ? `cognitive:${selectedCognitiveProfileId} -> ${executedSelection.profile.profileId} (${executedSelection.tier})`
+          : `static:${executedSelection.profile.profileId} (${executedSelection.tier})`;
     }
 
     return {
@@ -5602,6 +5766,7 @@ export class OpcServerBackgroundRuntime {
       experiencesBlock,
       memorySources,
       strategyMeta,
+      effectiveProfiles,
     };
   }
 
@@ -5826,6 +5991,13 @@ export class OpcServerBackgroundRuntime {
           },
     );
 
+    const effectiveT0ToolName = isT0
+      ? candidate.step_capability_ref?.trim() ||
+        (isPlainRecord(candidate.input_json) && typeof candidate.input_json['toolName'] === 'string'
+          ? candidate.input_json['toolName'].trim()
+          : '')
+      : '';
+
     // 2. Deterministic T0 tool output check
     if (isT0) {
       let validToolJson = false;
@@ -5833,7 +6005,7 @@ export class OpcServerBackgroundRuntime {
       try {
         const parsed: unknown = JSON.parse(trimmed);
         if (isPlainRecord(parsed) && parsed['isError'] !== true) {
-          if (candidate.step_capability_ref === TEXT_ANALYZE_SOURCES_TOOL_NAME) {
+          if (effectiveT0ToolName === TEXT_ANALYZE_SOURCES_TOOL_NAME) {
             const hasFields =
               typeof parsed['sourceCount'] === 'number' &&
               typeof parsed['dimensionCount'] === 'number' &&
@@ -5869,7 +6041,7 @@ export class OpcServerBackgroundRuntime {
 
     // 3. Citations presence when requested or analyzing sources
     const requiresCitations =
-      candidate.step_capability_ref === TEXT_ANALYZE_SOURCES_TOOL_NAME ||
+      effectiveT0ToolName === TEXT_ANALYZE_SOURCES_TOOL_NAME ||
       /(?:引用|来源|出处|行号|cite|citation|source|reference|#l\d+)/i.test(combinedCriteriaText);
     if (requiresCitations) {
       const hasInlineTag =

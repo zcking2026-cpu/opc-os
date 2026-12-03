@@ -140,6 +140,8 @@ export interface NormalizedProposal {
   readonly orgId: string | null;
   readonly intensity: ProposalIntensity;
   readonly steps: readonly NormalizedProposalStep[];
+  readonly capabilityBlockers?: readonly CapabilityBlockerView[];
+  readonly canDispatch?: boolean;
 }
 
 export interface ExtractedRequirementsView {
@@ -175,6 +177,11 @@ export interface PlanRevisionStepView {
 }
 
 export interface PlanRevisionProposalView {
+  readonly revisionId: string;
+  readonly targetTaskId: string;
+  readonly baseTaskVersion: number;
+  readonly basePlanVersion: number;
+  readonly proposerPrincipalId?: string;
   readonly summary: string;
   readonly impactSummary: string;
   readonly newGoal?: string | null;
@@ -212,6 +219,8 @@ export interface ApprovalBusinessPreview {
   readonly fields: readonly ApprovalBusinessPreviewField[];
   readonly paramsHash: string;
   readonly reviewRef: string;
+  readonly incomplete?: boolean;
+  readonly missingTerms?: readonly string[];
 }
 
 export interface OpenClarificationPublicView {
@@ -393,6 +402,7 @@ export interface FounderDeskChatResponse {
   readonly userAttachments?: readonly MediaAttachmentPublicView[];
   readonly publicProposal?: PublicProposalView | null;
   readonly proposalId?: string;
+  readonly canDispatch?: boolean;
   readonly extractedRequirements?: ExtractedRequirementsView | null;
   readonly capabilityBlockers?: readonly CapabilityBlockerView[];
   readonly planRevision?: PlanRevisionProposalView | null;
@@ -427,23 +437,87 @@ const BUILTIN_DETERMINISTIC_T0_TOOLS: ReadonlySet<string> = new Set([
   'text.dedupe_lines',
   'materials.list_and_read',
 ]);
-const DEFAULT_BASELINE_MCP_TOOLS: readonly {
-  readonly name: string;
-  readonly description: string;
-  readonly riskTier: string;
-}[] = [
+const MATERIALS_LIST_AND_READ_SCHEMA: Readonly<Record<string, unknown>> = {
+  type: 'object',
+  properties: {
+    attachmentIds: {
+      type: 'array',
+      items: { type: 'string', format: 'uuid' },
+      maxItems: 32,
+    },
+    maxCharsPerFile: {
+      type: 'integer',
+      minimum: 200,
+      maximum: 65_536,
+    },
+  },
+  additionalProperties: false,
+};
+const TEXT_ANALYZE_SOURCES_SCHEMA: Readonly<Record<string, unknown>> = {
+  type: 'object',
+  properties: {
+    sources: {
+      type: 'array',
+      minItems: 1,
+      maxItems: 20,
+      items: {
+        type: 'object',
+        properties: {
+          id: { type: 'string', minLength: 1 },
+          title: { type: 'string', minLength: 1 },
+          text: { type: 'string', minLength: 1 },
+        },
+        required: ['id', 'title', 'text'],
+        additionalProperties: false,
+      },
+    },
+    dimensions: {
+      type: 'array',
+      minItems: 1,
+      maxItems: 12,
+      items: { type: 'string', minLength: 1 },
+    },
+    maxExcerptChars: {
+      type: 'integer',
+      minimum: 40,
+      maximum: 600,
+    },
+  },
+  required: ['sources', 'dimensions'],
+  additionalProperties: false,
+};
+const TEXT_DEDUPE_LINES_SCHEMA: Readonly<Record<string, unknown>> = {
+  type: 'object',
+  properties: {
+    text: { type: 'string' },
+  },
+  required: ['text'],
+  additionalProperties: false,
+};
+const DEFAULT_BASELINE_MCP_TOOLS: readonly LiveToolCatalogEntry[] = [
   {
     name: 'text.analyze_sources',
     description:
       'Deterministically extracts structured metrics and line-numbered evidence citations from uploaded text materials across requested dimensions.',
     riskTier: 'T0',
+    idempotent: true,
+    inputSchema: TEXT_ANALYZE_SOURCES_SCHEMA,
   },
   {
     name: 'text.dedupe_lines',
     description: 'Deterministically deduplicates lines while preserving first-seen order.',
     riskTier: 'T0',
+    idempotent: true,
+    inputSchema: TEXT_DEDUPE_LINES_SCHEMA,
   },
 ];
+const MATERIALS_LIST_AND_READ_BASELINE_ENTRY: LiveToolCatalogEntry = {
+  name: 'materials.list_and_read',
+  riskTier: 'T0',
+  idempotent: true,
+  inputSchema: MATERIALS_LIST_AND_READ_SCHEMA,
+  description: 'Read authorized text/document attachments uploaded to the task.',
+};
 const FALLBACK_CHAT_PRICING: ModelPricing = {
   inputMicroUsdPerMillion: 2_000_000n,
   outputMicroUsdPerMillion: 10_000_000n,
@@ -762,7 +836,10 @@ export interface RawProposalInput {
 
 export interface NormalizeProposalOptions {
   readonly liveToolNames?: ReadonlySet<string>;
+  readonly liveTools?: readonly LiveToolCatalogEntry[];
   readonly activeRoleRefs?: ReadonlySet<string>;
+  readonly serviceContractCaps?: ReadonlySet<string>;
+  readonly blockedCapabilities?: ReadonlySet<string>;
   readonly textAttachmentIds?: readonly string[];
 }
 
@@ -1019,17 +1096,315 @@ function hasDependencyCycle(graph: readonly (readonly number[])[]): boolean {
   return false;
 }
 
-function isDeterministicToolAvailable(
+export function getBaselineT0ToolDescriptor(toolName: string): LiveToolCatalogEntry | undefined {
+  if (toolName === 'materials.list_and_read') {
+    return MATERIALS_LIST_AND_READ_BASELINE_ENTRY;
+  }
+  return DEFAULT_BASELINE_MCP_TOOLS.find((t) => t.name === toolName);
+}
+
+export function extractEffectiveToolArgsFromStepInput(
+  stepInput: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+  if (stepInput === undefined) {
+    return {};
+  }
+  if ('arguments' in stepInput && stepInput['arguments'] !== undefined) {
+    if (!isRecord(stepInput['arguments'])) {
+      throw new OpcError('VALIDATION_ERROR', 'input.arguments must be a plain object');
+    }
+    return stepInput['arguments'];
+  }
+  const { toolName: _ignoredToolName, ...restArgs } = stepInput;
+  return restArgs;
+}
+
+function validateAgainstJsonSchema(
+  value: unknown,
+  schema: Record<string, unknown>,
+  path: string,
+  missingFields: string[],
+  invalidFields: string[],
+  issues: string[],
+): void {
+  const fieldLabel = path.length > 0 ? path : 'arguments';
+  if (Object.hasOwn(schema, 'const') && value !== schema['const']) {
+    invalidFields.push(fieldLabel);
+    issues.push(`field "${fieldLabel}" must equal ${JSON.stringify(schema['const'])}`);
+    return;
+  }
+  if (Array.isArray(schema['enum']) && !schema['enum'].includes(value)) {
+    invalidFields.push(fieldLabel);
+    issues.push(`field "${fieldLabel}" must be one of ${JSON.stringify(schema['enum'])}`);
+    return;
+  }
+
+  const schemaType = schema['type'];
+  if (schemaType === 'object') {
+    if (!isRecord(value)) {
+      invalidFields.push(fieldLabel);
+      issues.push(`field "${fieldLabel}" must be a plain object`);
+      return;
+    }
+    const required = Array.isArray(schema['required'])
+      ? schema['required'].filter((r): r is string => typeof r === 'string')
+      : [];
+    for (const reqKey of required) {
+      if (!Object.hasOwn(value, reqKey) || value[reqKey] === undefined) {
+        const subPath = path.length > 0 ? `${path}.${reqKey}` : reqKey;
+        missingFields.push(subPath);
+        issues.push(`missing required field "${subPath}"`);
+      }
+    }
+    const properties = isRecord(schema['properties']) ? schema['properties'] : {};
+    const addlProps = schema['additionalProperties'];
+    for (const [propKey, propVal] of Object.entries(value)) {
+      if (propVal === undefined) {
+        continue;
+      }
+      const subPath = path.length > 0 ? `${path}.${propKey}` : propKey;
+      if (Object.hasOwn(properties, propKey) && isRecord(properties[propKey])) {
+        validateAgainstJsonSchema(
+          propVal,
+          properties[propKey],
+          subPath,
+          missingFields,
+          invalidFields,
+          issues,
+        );
+      } else if (addlProps === false) {
+        invalidFields.push(subPath);
+        issues.push(`unexpected field "${subPath}"`);
+      } else if (isRecord(addlProps)) {
+        validateAgainstJsonSchema(propVal, addlProps, subPath, missingFields, invalidFields, issues);
+      }
+    }
+    return;
+  }
+
+  if (schemaType === 'array') {
+    if (!Array.isArray(value)) {
+      invalidFields.push(fieldLabel);
+      issues.push(`field "${fieldLabel}" must be an array`);
+      return;
+    }
+    if (typeof schema['minItems'] === 'number' && value.length < schema['minItems']) {
+      invalidFields.push(fieldLabel);
+      issues.push(`field "${fieldLabel}" must have at least ${schema['minItems']} item(s)`);
+    }
+    if (typeof schema['maxItems'] === 'number' && value.length > schema['maxItems']) {
+      invalidFields.push(fieldLabel);
+      issues.push(`field "${fieldLabel}" must have at most ${schema['maxItems']} item(s)`);
+    }
+    if (isRecord(schema['items'])) {
+      for (let idx = 0; idx < value.length; idx += 1) {
+        validateAgainstJsonSchema(
+          value[idx],
+          schema['items'],
+          `${fieldLabel}[${idx}]`,
+          missingFields,
+          invalidFields,
+          issues,
+        );
+      }
+    }
+    return;
+  }
+
+  if (schemaType === 'string') {
+    if (typeof value !== 'string') {
+      invalidFields.push(fieldLabel);
+      issues.push(`field "${fieldLabel}" must be a string`);
+      return;
+    }
+    if (typeof schema['minLength'] === 'number' && value.trim().length < schema['minLength']) {
+      invalidFields.push(fieldLabel);
+      issues.push(`field "${fieldLabel}" must be a non-empty string`);
+    }
+    if (typeof schema['maxLength'] === 'number' && value.length > schema['maxLength']) {
+      invalidFields.push(fieldLabel);
+      issues.push(`field "${fieldLabel}" exceeds max length ${schema['maxLength']}`);
+    }
+    if (schema['format'] === 'uuid' && !UUID_HEX_REGEX.test(value)) {
+      invalidFields.push(fieldLabel);
+      issues.push(`field "${fieldLabel}" must be a valid UUID`);
+    }
+    return;
+  }
+
+  if (schemaType === 'integer') {
+    if (typeof value !== 'number' || !Number.isInteger(value)) {
+      invalidFields.push(fieldLabel);
+      issues.push(`field "${fieldLabel}" must be an integer`);
+      return;
+    }
+    if (typeof schema['minimum'] === 'number' && value < schema['minimum']) {
+      invalidFields.push(fieldLabel);
+      issues.push(`field "${fieldLabel}" must be >= ${schema['minimum']}`);
+    }
+    if (typeof schema['maximum'] === 'number' && value > schema['maximum']) {
+      invalidFields.push(fieldLabel);
+      issues.push(`field "${fieldLabel}" must be <= ${schema['maximum']}`);
+    }
+    return;
+  }
+
+  if (schemaType === 'number') {
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      invalidFields.push(fieldLabel);
+      issues.push(`field "${fieldLabel}" must be a finite number`);
+      return;
+    }
+    if (typeof schema['minimum'] === 'number' && value < schema['minimum']) {
+      invalidFields.push(fieldLabel);
+      issues.push(`field "${fieldLabel}" must be >= ${schema['minimum']}`);
+    }
+    if (typeof schema['maximum'] === 'number' && value > schema['maximum']) {
+      invalidFields.push(fieldLabel);
+      issues.push(`field "${fieldLabel}" must be <= ${schema['maximum']}`);
+    }
+    return;
+  }
+
+  if (schemaType === 'boolean' && typeof value !== 'boolean') {
+    invalidFields.push(fieldLabel);
+    issues.push(`field "${fieldLabel}" must be a boolean`);
+  }
+}
+
+export interface T0ToolArgsValidationResult {
+  readonly valid: boolean;
+  readonly reason: string;
+  readonly missingFields: readonly string[];
+  readonly invalidFields: readonly string[];
+  readonly issues: readonly string[];
+}
+
+export function validateT0ToolArguments(
   toolName: string,
-  liveToolNames: ReadonlySet<string> | undefined,
-): boolean {
-  if (!BUILTIN_DETERMINISTIC_T0_TOOLS.has(toolName)) {
-    return false;
+  toolArgs: Record<string, unknown>,
+  descriptor: LiveToolCatalogEntry,
+): T0ToolArgsValidationResult {
+  if (descriptor.riskTier !== 'T0' || descriptor.idempotent === false) {
+    return {
+      valid: false,
+      reason: `Tool "${toolName}" is not eligible for deterministic T0 execution (riskTier=${descriptor.riskTier}, idempotent=${String(descriptor.idempotent)})`,
+      missingFields: [],
+      invalidFields: ['capabilityRef'],
+      issues: [`tool "${toolName}" is not deterministic T0`],
+    };
   }
-  if (liveToolNames === undefined) {
-    return true;
+
+  const missingFields: string[] = [];
+  const invalidFields: string[] = [];
+  const issues: string[] = [];
+
+  if (toolName === 'text.analyze_sources') {
+    const allowedKeys = new Set(['sources', 'attachmentIds', 'dimensions', 'maxExcerptChars']);
+    for (const k of Object.keys(toolArgs)) {
+      if (!allowedKeys.has(k) && toolArgs[k] !== undefined) {
+        invalidFields.push(k);
+        issues.push(`unexpected field "${k}"`);
+      }
+    }
+
+    const rawDims = toolArgs['dimensions'];
+    if (rawDims === undefined) {
+      missingFields.push('dimensions');
+      issues.push('missing required field "dimensions"');
+    } else if (
+      !Array.isArray(rawDims) ||
+      rawDims.length < 1 ||
+      rawDims.length > 12 ||
+      !rawDims.every((d) => typeof d === 'string' && d.trim().length > 0)
+    ) {
+      invalidFields.push('dimensions');
+      issues.push('field "dimensions" must be an array of 1..12 non-empty strings');
+    }
+
+    if (toolArgs['maxExcerptChars'] !== undefined) {
+      const m = toolArgs['maxExcerptChars'];
+      if (typeof m !== 'number' || !Number.isInteger(m) || m < 40 || m > 600) {
+        invalidFields.push('maxExcerptChars');
+        issues.push('field "maxExcerptChars" must be an integer between 40 and 600');
+      }
+    }
+
+    const rawSources = toolArgs['sources'];
+    const rawAttachmentIds = toolArgs['attachmentIds'];
+    let hasValidSources = false;
+    let hasValidAttachments = false;
+
+    if (rawSources !== undefined) {
+      if (!Array.isArray(rawSources) || rawSources.length < 1 || rawSources.length > 20) {
+        invalidFields.push('sources');
+        issues.push('field "sources" must be an array of 1..20 source entries');
+      } else {
+        for (let idx = 0; idx < rawSources.length; idx += 1) {
+          validateAgainstJsonSchema(
+            rawSources[idx],
+            {
+              type: 'object',
+              properties: {
+                id: { type: 'string', minLength: 1 },
+                title: { type: 'string', minLength: 1 },
+                text: { type: 'string', minLength: 1 },
+              },
+              required: ['id', 'title', 'text'],
+              additionalProperties: false,
+            },
+            `sources[${idx}]`,
+            missingFields,
+            invalidFields,
+            issues,
+          );
+        }
+        hasValidSources = issues.length === 0 || (!missingFields.some((f) => f.startsWith('sources')) && !invalidFields.some((f) => f.startsWith('sources')));
+      }
+    }
+
+    if (rawAttachmentIds !== undefined) {
+      if (
+        !Array.isArray(rawAttachmentIds) ||
+        rawAttachmentIds.length < 1 ||
+        rawAttachmentIds.length > 32 ||
+        !rawAttachmentIds.every((id) => typeof id === 'string' && UUID_HEX_REGEX.test(id))
+      ) {
+        invalidFields.push('attachmentIds');
+        issues.push('field "attachmentIds" must be an array of 1..32 UUIDs');
+      } else {
+        hasValidAttachments = true;
+      }
+    }
+
+    if (rawSources === undefined && rawAttachmentIds === undefined) {
+      missingFields.push('sources');
+      issues.push('missing required field "sources" (or non-empty "attachmentIds")');
+    } else if (!hasValidSources && !hasValidAttachments && !invalidFields.includes('sources') && !invalidFields.includes('attachmentIds')) {
+      missingFields.push('sources');
+      issues.push('at least one entry in "sources" or "attachmentIds" is required');
+    }
+  } else if (isRecord(descriptor.inputSchema)) {
+    validateAgainstJsonSchema(
+      toolArgs,
+      descriptor.inputSchema,
+      '',
+      missingFields,
+      invalidFields,
+      issues,
+    );
   }
-  return toolName === 'materials.list_and_read' || liveToolNames.has(toolName);
+
+  if (issues.length > 0) {
+    return {
+      valid: false,
+      reason: `Invalid arguments for deterministic T0 tool "${toolName}": ${issues.join('; ')}`,
+      missingFields: [...new Set(missingFields)],
+      invalidFields: [...new Set(invalidFields)],
+      issues,
+    };
+  }
+  return { valid: true, reason: '', missingFields: [], invalidFields: [], issues: [] };
 }
 
 export function buildValidatedT0StepInput(params: {
@@ -1038,7 +1413,17 @@ export function buildValidatedT0StepInput(params: {
   readonly attachmentIds: readonly string[];
   readonly dimensions: readonly string[];
   readonly fallbackDimensions: readonly string[];
+  readonly toolDescriptor?: LiveToolCatalogEntry | undefined;
 }): Record<string, unknown> | null {
+  if (
+    params.rawInput !== undefined &&
+    'arguments' in params.rawInput &&
+    params.rawInput['arguments'] !== undefined &&
+    !isRecord(params.rawInput['arguments'])
+  ) {
+    return null;
+  }
+
   const existingArgs =
     params.rawInput !== undefined && isRecord(params.rawInput['arguments'])
       ? params.rawInput['arguments']
@@ -1060,33 +1445,54 @@ export function buildValidatedT0StepInput(params: {
             : ['核心内容', '关键差异', '适用场景与风险'];
 
     const rawAttIds = Array.isArray(existingArgs['attachmentIds'])
-      ? existingArgs['attachmentIds'].filter((item): item is string => typeof item === 'string')
+      ? existingArgs['attachmentIds'].filter(
+          (item): item is string => typeof item === 'string' && UUID_HEX_REGEX.test(item),
+        )
       : [];
     const resolvedAttIds =
       params.attachmentIds.length > 0 ? [...params.attachmentIds] : rawAttIds;
+    const rawSources = Array.isArray(existingArgs['sources']) ? existingArgs['sources'] : [];
+    const hasInlineSources = rawSources.length > 0;
+
+    if (resolvedAttIds.length === 0 && !hasInlineSources) {
+      return null;
+    }
+
+    const builtArgs: Record<string, unknown> = {
+      ...existingArgs,
+      ...(resolvedAttIds.length > 0 ? { attachmentIds: resolvedAttIds } : {}),
+      dimensions: resolvedDims,
+    };
+    const descriptor = params.toolDescriptor ?? getBaselineT0ToolDescriptor(params.toolName);
+    if (descriptor !== undefined && !validateT0ToolArguments(params.toolName, builtArgs, descriptor).valid) {
+      return null;
+    }
 
     return {
       ...(params.rawInput ?? {}),
-      arguments: {
-        ...existingArgs,
-        attachmentIds: resolvedAttIds,
-        dimensions: resolvedDims,
-      },
+      arguments: builtArgs,
     };
   }
 
   if (params.toolName === 'materials.list_and_read') {
     const rawAttIds = Array.isArray(existingArgs['attachmentIds'])
-      ? existingArgs['attachmentIds'].filter((item): item is string => typeof item === 'string')
+      ? existingArgs['attachmentIds'].filter(
+          (item): item is string => typeof item === 'string' && UUID_HEX_REGEX.test(item),
+        )
       : [];
     const resolvedAttIds =
       params.attachmentIds.length > 0 ? [...params.attachmentIds] : rawAttIds;
+    const builtArgs: Record<string, unknown> = {
+      ...existingArgs,
+      ...(resolvedAttIds.length > 0 ? { attachmentIds: resolvedAttIds } : {}),
+    };
+    const descriptor = params.toolDescriptor ?? getBaselineT0ToolDescriptor(params.toolName);
+    if (descriptor !== undefined && !validateT0ToolArguments(params.toolName, builtArgs, descriptor).valid) {
+      return null;
+    }
     return {
       ...(params.rawInput ?? {}),
-      arguments: {
-        ...existingArgs,
-        ...(resolvedAttIds.length > 0 ? { attachmentIds: resolvedAttIds } : {}),
-      },
+      arguments: builtArgs,
     };
   }
 
@@ -1100,12 +1506,35 @@ export function buildValidatedT0StepInput(params: {
     if (argText === null) {
       return null;
     }
+    const builtArgs: Record<string, unknown> = {
+      ...existingArgs,
+      text: argText,
+    };
+    const descriptor = params.toolDescriptor ?? getBaselineT0ToolDescriptor(params.toolName);
+    if (descriptor !== undefined && !validateT0ToolArguments(params.toolName, builtArgs, descriptor).valid) {
+      return null;
+    }
     return {
       ...(params.rawInput ?? {}),
-      arguments: {
-        ...existingArgs,
-        text: argText,
-      },
+      arguments: builtArgs,
+    };
+  }
+
+  const descriptor = params.toolDescriptor;
+  if (descriptor !== undefined && descriptor.riskTier === 'T0' && descriptor.idempotent !== false) {
+    let candidateArgs: Record<string, unknown>;
+    try {
+      candidateArgs = extractEffectiveToolArgsFromStepInput(params.rawInput);
+    } catch {
+      return null;
+    }
+    const check = validateT0ToolArguments(params.toolName, candidateArgs, descriptor);
+    if (!check.valid) {
+      return null;
+    }
+    return {
+      ...(params.rawInput ?? {}),
+      arguments: candidateArgs,
     };
   }
 
@@ -1116,6 +1545,7 @@ export function buildValidatedT0StepInput(params: {
  * Deterministically validates and normalizes a Founder Desk task proposal:
  * assigns `step-1..step-N`, validates strictly in-bounds acyclic dependencies,
  * maps validated deterministic tools -> `T0` (with schema-checked arguments) or intensity -> `T1|T2|T3`,
+ * emits explicit server-generated `capabilityBlockers` (never silently downgrading unavailable capabilities/roles),
  * and resolves `orgName` against authorized active orgs.
  */
 export function normalizeTaskProposal(
@@ -1154,10 +1584,57 @@ export function normalizeTaskProposal(
     }
   }
 
+  const liveToolByName = new Map<string, LiveToolCatalogEntry>();
+  if (options?.liveTools !== undefined) {
+    for (const tool of options.liveTools) {
+      liveToolByName.set(tool.name, tool);
+    }
+  } else if (options?.liveToolNames !== undefined) {
+    for (const toolName of options.liveToolNames) {
+      const baseline = getBaselineT0ToolDescriptor(toolName);
+      liveToolByName.set(
+        toolName,
+        baseline ?? {
+          name: toolName,
+          riskTier: BUILTIN_DETERMINISTIC_T0_TOOLS.has(toolName) ? 'T0' : 'T1',
+          idempotent: BUILTIN_DETERMINISTIC_T0_TOOLS.has(toolName),
+          description: toolName,
+        },
+      );
+    }
+  }
+  const hasLiveCatalogFilter =
+    options?.liveTools !== undefined || options?.liveToolNames !== undefined;
+  const blockedCaps = options?.blockedCapabilities;
+  const serviceCaps = options?.serviceContractCaps;
+
+  const isCapabilityAvailable = (cap: string): boolean => {
+    if (blockedCaps?.has(cap) === true) {
+      return false;
+    }
+    if (!hasLiveCatalogFilter) {
+      return true;
+    }
+    return (
+      liveToolByName.has(cap) ||
+      serviceCaps?.has(cap) === true ||
+      cap === 'materials.list_and_read'
+    );
+  };
+
   const stepCount = input.steps.length;
   const depGraph: number[][] = [];
   const normalizedSteps: NormalizedProposalStep[] = [];
   const textAttachmentIds = [...(options?.textAttachmentIds ?? [])];
+  const capabilityBlockers: CapabilityBlockerView[] = [];
+  const seenBlockerKeys = new Set<string>();
+  const pushBlocker = (blocker: CapabilityBlockerView): void => {
+    const key = `${blocker.capability}:${blocker.reason}`;
+    if (!seenBlockerKeys.has(key)) {
+      seenBlockerKeys.add(key);
+      capabilityBlockers.push(blocker);
+    }
+  };
 
   for (let i = 0; i < stepCount; i++) {
     const rawStep = input.steps[i]!;
@@ -1202,10 +1679,17 @@ export function normalizeTaskProposal(
         ? rawStep.capabilityRef.trim()
         : labelMappedCap;
 
+    const liveDescriptorForRaw =
+      rawCapabilityRef !== null ? liveToolByName.get(rawCapabilityRef) : undefined;
     const wantsDeterministicT0 =
       rawStep.executionMode === 'deterministic_tool' ||
       rawStep.stepKind === 'analysis_t0' ||
-      (rawCapabilityRef !== null && BUILTIN_DETERMINISTIC_T0_TOOLS.has(rawCapabilityRef));
+      (rawCapabilityRef !== null &&
+        (BUILTIN_DETERMINISTIC_T0_TOOLS.has(rawCapabilityRef) ||
+          (rawStep.executionMode !== 'agent' &&
+            liveDescriptorForRaw !== undefined &&
+            liveDescriptorForRaw.riskTier === 'T0' &&
+            liveDescriptorForRaw.idempotent !== false)));
 
     let executionTier: ProposalExecutionTier = mapIntensityToTier(stepIntensity);
     let resolvedCapabilityRef: string | null = null;
@@ -1217,40 +1701,91 @@ export function normalizeTaskProposal(
 
     if (wantsDeterministicT0) {
       const candidateTool = rawCapabilityRef ?? 'text.analyze_sources';
-      if (isDeterministicToolAvailable(candidateTool, options?.liveToolNames)) {
+      const candidateDescriptor = hasLiveCatalogFilter
+        ? liveToolByName.get(candidateTool) ??
+          (candidateTool === 'materials.list_and_read' && !blockedCaps?.has(candidateTool)
+            ? MATERIALS_LIST_AND_READ_BASELINE_ENTRY
+            : undefined)
+        : getBaselineT0ToolDescriptor(candidateTool);
+      const isToolLiveT0 =
+        blockedCaps?.has(candidateTool) !== true &&
+        candidateDescriptor !== undefined &&
+        candidateDescriptor.riskTier === 'T0' &&
+        candidateDescriptor.idempotent !== false;
+
+      executionTier = 'T0';
+      resolvedCapabilityRef = candidateTool;
+      capabilityLabel =
+        capabilityLabel ?? describeDeterministicCapabilityLabel(candidateTool) ?? candidateTool;
+
+      if (!isToolLiveT0) {
+        pushBlocker({
+          capability: candidateTool,
+          reason: `确定性工具「${candidateTool}」未在当前可用能力目录中注册或不符合只读幂等（T0）要求。`,
+          alternative:
+            '请先接入并启用该 MCP 工具，或改为上传相关文本材料由人工/分析步骤处理。',
+        });
+      } else {
         const builtInput = buildValidatedT0StepInput({
           toolName: candidateTool,
           rawInput: rawStep.input,
           attachmentIds: textAttachmentIds,
           dimensions,
           fallbackDimensions: acceptanceCriteria,
+          toolDescriptor: candidateDescriptor,
         });
         if (builtInput !== null) {
-          executionTier = 'T0';
-          resolvedCapabilityRef = candidateTool;
           resolvedInput = builtInput;
-          capabilityLabel = capabilityLabel ?? describeDeterministicCapabilityLabel(candidateTool);
         } else {
-          // Missing required deterministic tool payload (e.g., text.dedupe_lines without text): downgrade cleanly to T1
-          executionTier = 'T1';
-          resolvedCapabilityRef = null;
-          resolvedInput = undefined;
+          pushBlocker({
+            capability: candidateTool,
+            reason:
+              candidateTool === 'text.analyze_sources'
+                ? '工具「text.analyze_sources」缺少有效的文本输入材料或对比维度参数。'
+                : candidateTool === 'text.dedupe_lines'
+                  ? '工具「text.dedupe_lines」缺少必需的待处理文本参数（text）。'
+                  : `工具「${candidateTool}」缺少必需参数或参数格式不符合工具 Schema 要求。`,
+            alternative:
+              candidateTool === 'text.analyze_sources'
+                ? '请先在对话中上传 .txt/.md/.csv/.json 文本材料，再重新生成或确认方案。'
+                : '请补充完整工具输入参数，或调整任务步骤设计。',
+          });
         }
-      } else {
-        // Requested T0 tool unavailable in live catalog: downgrade cleanly to T1
-        executionTier = 'T1';
-        resolvedCapabilityRef = null;
-        resolvedInput = undefined;
       }
     } else if (rawCapabilityRef !== null) {
-      if (
-        options?.liveToolNames === undefined ||
-        options.liveToolNames.has(rawCapabilityRef) ||
-        rawCapabilityRef === 'materials.list_and_read'
-      ) {
-        resolvedCapabilityRef = rawCapabilityRef;
-        capabilityLabel = capabilityLabel ?? describeDeterministicCapabilityLabel(rawCapabilityRef);
+      resolvedCapabilityRef = rawCapabilityRef;
+      capabilityLabel =
+        capabilityLabel ?? describeDeterministicCapabilityLabel(rawCapabilityRef) ?? rawCapabilityRef;
+      if (!isCapabilityAvailable(rawCapabilityRef)) {
+        pushBlocker({
+          capability: rawCapabilityRef,
+          reason: `步骤所需工具或能力「${rawCapabilityRef}」当前未接入、已停用或被隔离。`,
+          alternative:
+            '请先在能力与 MCP 设置中连接并启用对应服务，或请负责人导出材料后上传处理。',
+        });
       }
+    }
+
+    for (const reqCap of requiredCapabilities) {
+      if (!isCapabilityAvailable(reqCap)) {
+        pushBlocker({
+          capability: reqCap,
+          reason: `步骤依赖的前置能力「${reqCap}」当前不可用或已停用。`,
+          alternative: '请先激活该能力或去除不必要的前置能力约束。',
+        });
+      }
+    }
+
+    if (
+      requiredRoleRef !== null &&
+      options?.activeRoleRefs !== undefined &&
+      !options.activeRoleRefs.has(requiredRoleRef)
+    ) {
+      pushBlocker({
+        capability: requiredRoleRef,
+        reason: `指定的专业角色「${requiredRoleRef}」当前没有在职激活的数字员工（HR Manifest）。`,
+        alternative: '请在组织与人事管理中聘用并激活对应角色员工，或取消指定角色限制。',
+      });
     }
 
     if (executionTier !== 'T0' && dimensions.length > 0) {
@@ -1289,6 +1824,8 @@ export function normalizeTaskProposal(
     orgId: resolvedOrgId,
     intensity: input.intensity,
     steps: normalizedSteps,
+    ...(capabilityBlockers.length > 0 ? { capabilityBlockers } : {}),
+    canDispatch: capabilityBlockers.length === 0,
   };
 }
 
@@ -1566,29 +2103,75 @@ export function buildApprovalBusinessPreview(input: {
     lower.includes('refund');
 
   if (isPayment) {
-    const recipient =
-      pickPreviewString(params, ['recipient', 'payee', 'to', 'account', 'vendor'], 240) ||
-      sanitizeTargetRefForBusinessSummary(input.targetRef) ||
-      input.businessKey;
+    const recipient = pickPreviewString(
+      params,
+      ['recipient', 'payee', 'to', 'merchant', 'account', 'vendor'],
+      240,
+    );
     const rawAmount = params['amount'] ?? params['price'] ?? params['total'];
-    const amount =
-      typeof rawAmount === 'number' || typeof rawAmount === 'string'
-        ? String(rawAmount)
-        : formatMicroUsdAsUsd(input.estimatedCostMicroUsd) ?? '$0.00';
-    const currency = pickPreviewString(params, ['currency'], 16) || 'USD';
+    let amount: string | null = null;
+    if (typeof rawAmount === 'number') {
+      if (Number.isFinite(rawAmount) && rawAmount >= 0) {
+        amount = String(rawAmount);
+      }
+    } else if (typeof rawAmount === 'string') {
+      const trimmedAmount = rawAmount.trim();
+      if (trimmedAmount.length > 0) {
+        amount = trimmedAmount;
+      }
+    } else if (params['amountMicroUsd'] !== undefined && params['amountMicroUsd'] !== null) {
+      const rawMicro = params['amountMicroUsd'];
+      const microStr =
+        typeof rawMicro === 'number' && Number.isSafeInteger(rawMicro) && rawMicro >= 0
+          ? String(rawMicro)
+          : typeof rawMicro === 'string' && /^\d+$/.test(rawMicro.trim())
+            ? rawMicro.trim()
+            : '';
+      if (microStr.length > 0) {
+        const val = BigInt(microStr);
+        amount = val === 0n ? '$0.00' : formatMicroUsdAsUsd(microStr);
+      }
+    }
+    const currency = pickPreviewString(params, ['currency'], 16);
     const memo = pickPreviewString(params, ['memo', 'reason', 'description', 'note'], 400);
+
+    const missingTerms: string[] = [];
+    if (recipient.length === 0) {
+      missingTerms.push('收款方');
+    }
+    if (amount === null) {
+      missingTerms.push('金额');
+    }
+    if (currency.length === 0) {
+      missingTerms.push('币种');
+    }
+    const incomplete = missingTerms.length > 0;
+    const amountCurrencyDisplay =
+      amount !== null && currency.length > 0
+        ? `${amount} ${currency}`
+        : amount !== null
+          ? `${amount}（未提供币种）`
+          : currency.length > 0
+            ? `（未提供金额） ${currency}`
+            : '（未提供金额与币种）';
+
     return {
       kind: 'payment',
-      title: `资金支付：${amount} ${currency}`,
-      summary,
+      title: incomplete
+        ? `资金支付（关键条款缺失：${missingTerms.join('、')}）`
+        : `资金支付：${amount} ${currency}`,
+      summary: incomplete
+        ? `${summary}；警告：该支付请求缺少必要条款（${missingTerms.join('、')}），请勿直接批准，需先补充核验。`
+        : summary,
       fields: [
-        { label: '收款方', value: recipient },
-        { label: '金额与币种', value: `${amount} ${currency}` },
+        { label: '收款方', value: recipient.length > 0 ? recipient : '（未提供收款方）' },
+        { label: '金额与币种', value: amountCurrencyDisplay },
         ...(memo.length > 0 ? [{ label: '付款备注', value: memo }] : []),
         { label: '核验摘要', value: input.reviewRef.slice(0, 16) },
       ],
       paramsHash: input.paramsHash,
       reviewRef: input.reviewRef,
+      ...(incomplete ? { incomplete: true, missingTerms } : {}),
     };
   }
 
@@ -1917,6 +2500,8 @@ function summarizeExternalCapabilitiesForDesk(
 export interface LiveToolCatalogEntry {
   readonly name: string;
   readonly riskTier: string;
+  readonly idempotent?: boolean;
+  readonly inputSchema?: Readonly<Record<string, unknown>>;
   readonly description: string;
 }
 
@@ -1946,17 +2531,13 @@ export async function listRawGatewayTools(
   }
   try {
     const listed = await mcpGateway.listTools();
-    const mapped: LiveToolCatalogEntry[] = listed.map((tool) => ({
+    return listed.map((tool) => ({
       name: tool.name,
       riskTier: tool.riskTier,
+      idempotent: tool.idempotent,
+      inputSchema: tool.inputSchema,
       description: tool.description,
     }));
-    for (const baseline of DEFAULT_BASELINE_MCP_TOOLS) {
-      if (!mapped.some((item) => item.name === baseline.name)) {
-        mapped.push(baseline);
-      }
-    }
-    return mapped;
   } catch {
     return DEFAULT_BASELINE_MCP_TOOLS;
   }
@@ -2019,16 +2600,13 @@ export async function loadLiveCapabilityCatalogInTx(
     }
   }
   if (!blockedCapabilities.has('materials.list_and_read')) {
-    toolsByName.set('materials.list_and_read', {
-      name: 'materials.list_and_read',
-      riskTier: 'T0',
-      description: 'Read authorized text/document attachments uploaded to the task.',
-    });
+    toolsByName.set('materials.list_and_read', MATERIALS_LIST_AND_READ_BASELINE_ENTRY);
   }
   if (params.hasMediaSandbox === true && !blockedCapabilities.has('media.process_files')) {
     toolsByName.set('media.process_files', {
       name: 'media.process_files',
       riskTier: 'T2',
+      idempotent: false,
       description: 'Run isolated media processing (audio/video/image/document) in sandbox.',
     });
   }
@@ -2118,6 +2696,7 @@ export async function loadLiveCapabilityCatalogInTx(
 
 interface ProjectedDeskTask {
   readonly taskId: string;
+  readonly version: number;
   readonly title: string;
   readonly goal: string;
   readonly acceptanceCriteria: readonly string[];
@@ -2205,6 +2784,7 @@ interface FounderDeskContextProjection {
   readonly ticketActorPrincipalId: PrincipalId | null;
   readonly reconcilerPrincipalId: PrincipalId | null;
   readonly settlerPrincipalId: PrincipalId | null;
+  readonly replanProposerPrincipalId: PrincipalId | null;
 }
 
 function buildFounderDeskSystemPrompt(params: {
@@ -2861,7 +3441,8 @@ function buildTaskStatusNarrative(params: {
 /**
  * Projects raw diagnostic `sources_json` entries while strictly enforcing F-009
  * caller ACLs (`opc.memory_identity` + `opc.memory_revocation` + `opc.grant_record`
- * for `memory`, and tenant/task isolation for `attachment`).
+ * for `memory`, `opc.execution_experience` + `opc.capability_head` + `opc.capability_version`
+ * + `opc.grant_record` for `execution_rag`, and tenant/task isolation for `attachment`).
  */
 async function filterAndProjectDiagnosticSourcesInTx(
   client: PoolClient,
@@ -2873,6 +3454,7 @@ async function filterAndProjectDiagnosticSourcesInTx(
   },
 ): Promise<Map<string, DeliverableSourcePublicView[]>> {
   const memoryCandidateIds = new Set<string>();
+  const experienceCandidateIds = new Set<string>();
   const attachmentCandidateIds = new Set<string>();
 
   for (const entries of params.rawSourcesByStepId.values()) {
@@ -2884,24 +3466,30 @@ async function filterAndProjectDiagnosticSourcesInTx(
       if (!UUID_HEX_REGEX.test(rawId)) {
         continue;
       }
+      const normalizedId = rawId.toLowerCase();
       if (entry['kind'] === 'memory') {
-        memoryCandidateIds.add(rawId);
+        memoryCandidateIds.add(normalizedId);
+      } else if (entry['kind'] === 'execution_rag') {
+        experienceCandidateIds.add(normalizedId);
       } else if (entry['kind'] === 'attachment') {
-        attachmentCandidateIds.add(rawId);
+        attachmentCandidateIds.add(normalizedId);
       }
     }
   }
 
-  const authorizedMemoryIds = new Set<string>();
-  if (memoryCandidateIds.size > 0) {
+  let actorOrgId: string | null = null;
+  if (memoryCandidateIds.size > 0 || experienceCandidateIds.size > 0) {
     const actorOrgRes = await client.query<{ readonly org_id: string | null }>(
       `SELECT org_id FROM opc.principal WHERE company_id = $1 AND id = $2`,
       [params.companyId, params.actorPrincipalId],
     );
-    const actorOrgId = actorOrgRes.rows[0]?.org_id ?? null;
+    actorOrgId = actorOrgRes.rows[0]?.org_id ?? null;
+  }
 
+  const authorizedMemoryIds = new Set<string>();
+  if (memoryCandidateIds.size > 0) {
     const memAclRes = await client.query<{ readonly id: string }>(
-      `SELECT mi.id
+      `SELECT mi.id::text AS id
        FROM opc.memory_identity mi
        WHERE mi.company_id = $1
          AND mi.id = ANY($2::uuid[])
@@ -2957,14 +3545,82 @@ async function filterAndProjectDiagnosticSourcesInTx(
       [params.companyId, [...memoryCandidateIds], params.actorPrincipalId, actorOrgId],
     );
     for (const row of memAclRes.rows) {
-      authorizedMemoryIds.add(row.id);
+      authorizedMemoryIds.add(row.id.toLowerCase());
+    }
+  }
+
+  const authorizedExperienceIds = new Set<string>();
+  if (experienceCandidateIds.size > 0) {
+    const expAclRes = await client.query<{ readonly id: string }>(
+      `SELECT ee.id::text AS id
+       FROM opc.execution_experience ee
+       LEFT JOIN opc.capability_head ch
+         ON ch.company_id = ee.company_id
+        AND ch.capability_id = ee.capability_id
+       LEFT JOIN opc.capability_version av
+         ON av.company_id = ch.company_id
+        AND av.id = ch.active_version_id
+       LEFT JOIN opc.capability_version pv
+         ON pv.company_id = ee.company_id
+        AND pv.capability_id = ee.capability_id
+        AND pv.id = ee.capability_version_id
+       WHERE ee.company_id = $1
+         AND ee.id = ANY($2::uuid[])
+         AND (
+           ee.created_by_principal_id = $3
+           OR ee.scope_ref = 'company:shared'
+           OR (
+             $4::uuid IS NOT NULL
+             AND ee.org_id IS NOT NULL
+             AND ee.org_id = $4::uuid
+             AND ee.scope_ref LIKE 'org:%'
+           )
+           OR EXISTS (
+             SELECT 1
+             FROM opc.grant_record gr
+             WHERE gr.company_id = $1
+               AND gr.principal_id = $3
+               AND gr.revoked_at IS NULL
+               AND (gr.expires_at IS NULL OR gr.expires_at > clock_timestamp())
+               AND gr.permission IN ('memory.read_all', 'audit.read_all')
+           )
+           OR EXISTS (
+             SELECT 1
+             FROM opc.grant_record gr
+             WHERE gr.company_id = $1
+               AND gr.principal_id = $3
+               AND gr.revoked_at IS NULL
+               AND (gr.expires_at IS NULL OR gr.expires_at > clock_timestamp())
+               AND gr.permission = 'memory.read'
+               AND (gr.scope_ref IS NULL OR gr.scope_ref = ee.scope_ref)
+               AND (gr.purpose IS NULL OR gr.purpose = ee.purpose)
+           )
+         )
+         AND (
+           ee.capability_id IS NULL
+           OR (
+             ch.capability_id IS NOT NULL
+             AND ch.enabled = true
+             AND ch.quarantined = false
+             AND av.id IS NOT NULL
+             AND av.status IN ('ACTIVE', 'CANARY')
+             AND (
+               ee.capability_version_id IS NULL
+               OR (pv.id IS NOT NULL AND pv.status IN ('ACTIVE', 'CANARY'))
+             )
+           )
+         )`,
+      [params.companyId, [...experienceCandidateIds], params.actorPrincipalId, actorOrgId],
+    );
+    for (const row of expAclRes.rows) {
+      authorizedExperienceIds.add(row.id.toLowerCase());
     }
   }
 
   const authorizedAttachmentIds = new Set<string>();
   if (attachmentCandidateIds.size > 0) {
     const attAclRes = await client.query<{ readonly id: string }>(
-      `SELECT id
+      `SELECT id::text AS id
        FROM opc.media_attachment
        WHERE company_id = $1
          AND id = ANY($2::uuid[])
@@ -2972,7 +3628,7 @@ async function filterAndProjectDiagnosticSourcesInTx(
       [params.companyId, [...attachmentCandidateIds], params.taskId, params.actorPrincipalId],
     );
     for (const row of attAclRes.rows) {
-      authorizedAttachmentIds.add(row.id);
+      authorizedAttachmentIds.add(row.id.toLowerCase());
     }
   }
 
@@ -2990,10 +3646,14 @@ async function filterAndProjectDiagnosticSourcesInTx(
       if (rawId.length === 0) {
         continue;
       }
-      if (rawKind === 'memory' && !authorizedMemoryIds.has(rawId)) {
+      const normalizedId = rawId.toLowerCase();
+      if (rawKind === 'memory' && !authorizedMemoryIds.has(normalizedId)) {
         continue;
       }
-      if (rawKind === 'attachment' && !authorizedAttachmentIds.has(rawId)) {
+      if (rawKind === 'execution_rag' && !authorizedExperienceIds.has(normalizedId)) {
+        continue;
+      }
+      if (rawKind === 'attachment' && !authorizedAttachmentIds.has(normalizedId)) {
         continue;
       }
       const rawTitle =
@@ -4253,7 +4913,9 @@ async function filterAndProjectDiagnosticSourcesInTx(
         });
 
         const proposal = normalizeTaskProposal(body, activeOrgs, {
-          liveToolNames: liveCatalog.liveToolNames,
+          liveTools: liveCatalog.tools,
+          serviceContractCaps: new Set(liveCatalog.serviceContractCaps),
+          blockedCapabilities: new Set(liveCatalog.blockedCapabilities),
           activeRoleRefs: liveCatalog.activeRoleRefs,
         });
         return {
@@ -4536,7 +5198,9 @@ async function filterAndProjectDiagnosticSourcesInTx(
                 { ...publicProposal, steps: mergedSteps },
                 activeOrgs,
                 {
-                  liveToolNames: liveCatalog.liveToolNames,
+                  liveTools: liveCatalog.tools,
+                  serviceContractCaps: new Set(liveCatalog.serviceContractCaps),
+                  blockedCapabilities: new Set(liveCatalog.blockedCapabilities),
                   activeRoleRefs: liveCatalog.activeRoleRefs,
                   textAttachmentIds: textAtts,
                 },
@@ -4546,12 +5210,27 @@ async function filterAndProjectDiagnosticSourcesInTx(
             const replayExtracted = isRecord(meta['extractedRequirements'])
               ? (meta['extractedRequirements'] as unknown as ExtractedRequirementsView)
               : undefined;
-            const replayBlockers = Array.isArray(meta['capabilityBlockers'])
+            const storedReplayBlockers = Array.isArray(meta['capabilityBlockers'])
               ? (meta['capabilityBlockers'] as unknown as readonly CapabilityBlockerView[])
               : undefined;
-            const replayPlanRevision =
+            const replayBlockers =
+              storedReplayBlockers !== undefined && storedReplayBlockers.length > 0
+                ? storedReplayBlockers
+                : proposal?.capabilityBlockers;
+            const rawReplayPlanRevision =
               existingAssistant.mode === 'plan_revision' && isRecord(meta['planRevision'])
-                ? (meta['planRevision'] as unknown as PlanRevisionProposalView)
+                ? (meta['planRevision'] as Record<string, unknown>)
+                : undefined;
+            const replayPlanRevision =
+              rawReplayPlanRevision !== undefined
+                ? (({ proposerPrincipalId: _omitted, ...rest }) =>
+                    rest as unknown as PlanRevisionProposalView)(rawReplayPlanRevision)
+                : undefined;
+            const replayCanDispatch =
+              publicProposal !== null
+                ? publicProposal.canDispatch ??
+                  proposal?.canDispatch ??
+                  (replayBlockers !== undefined && replayBlockers.length > 0 ? false : true)
                 : undefined;
             const replayTaskControl =
               existingAssistant.mode === 'task_control' && isRecord(meta['taskControlSuggestion'])
@@ -4587,6 +5266,7 @@ async function filterAndProjectDiagnosticSourcesInTx(
                 assistantMessageId: existingAssistant.id,
                 userAttachments: boundPublicAttachments,
                 publicProposal,
+                ...(replayCanDispatch !== undefined ? { canDispatch: replayCanDispatch } : {}),
                 ...(proposalId !== undefined ? { proposalId } : {}),
                 ...(replayExtracted !== undefined
                   ? { extractedRequirements: replayExtracted }
@@ -5068,22 +5748,55 @@ async function filterAndProjectDiagnosticSourcesInTx(
 
     let markedHandedOff = false;
 
+    const stripInternalPlanRevisionFields = (
+      rev: PlanRevisionProposalView,
+    ): PlanRevisionProposalView => {
+      const { proposerPrincipalId: _omitted, ...publicRev } = rev;
+      return publicRev;
+    };
+
     const persistThreadCompletion = async (
       res: FounderDeskChatResponse,
       focusedStepTitleValue: string | null,
     ): Promise<FounderDeskChatResponse> => {
+      const publicPlanRevision =
+        res.planRevision !== undefined && res.planRevision !== null
+          ? stripInternalPlanRevisionFields(res.planRevision)
+          : res.planRevision;
+      const resolvedProposal: NormalizedProposal | null =
+        res.proposal !== null
+          ? {
+              ...res.proposal,
+              ...(res.capabilityBlockers !== undefined && res.capabilityBlockers.length > 0
+                ? {
+                    capabilityBlockers: res.capabilityBlockers,
+                    canDispatch: false,
+                  }
+                : {}),
+            }
+          : null;
+      const publicProposal =
+        resolvedProposal !== null ? toPublicProposalView(resolvedProposal) : null;
+      const resolvedCanDispatch =
+        res.canDispatch ??
+        publicProposal?.canDispatch ??
+        (res.capabilityBlockers !== undefined && res.capabilityBlockers.length > 0
+          ? false
+          : undefined);
+
       if (claimedUserTurn === null || authorizedThread === null) {
-        const publicProposal = res.proposal !== null ? toPublicProposalView(res.proposal) : null;
         return {
           ...res,
+          proposal: resolvedProposal,
+          ...(publicPlanRevision !== undefined ? { planRevision: publicPlanRevision } : {}),
           ...(latestUserAttachmentsPublic.length > 0
             ? { userAttachments: latestUserAttachmentsPublic }
             : {}),
           ...(publicProposal !== null ? { publicProposal } : {}),
+          ...(resolvedCanDispatch !== undefined ? { canDispatch: resolvedCanDispatch } : {}),
         };
       }
 
-      const publicProposal = res.proposal !== null ? toPublicProposalView(res.proposal) : null;
       const proposalId = publicProposal !== null ? randomUUID() : undefined;
 
       const assistantMessageId = await withTransaction(pool, async (client) => {
@@ -5114,8 +5827,8 @@ async function filterAndProjectDiagnosticSourcesInTx(
         if (proposalId !== undefined && publicProposal !== null) {
           metaJson['proposalId'] = proposalId;
           metaJson['publicProposal'] = publicProposal;
-          if (res.proposal !== null) {
-            metaJson['serverProposalSteps'] = res.proposal.steps;
+          if (resolvedProposal !== null) {
+            metaJson['serverProposalSteps'] = resolvedProposal.steps;
           }
         }
         if (effectiveFocusTaskId !== undefined) {
@@ -5190,11 +5903,14 @@ async function filterAndProjectDiagnosticSourcesInTx(
 
       return {
         ...res,
+        proposal: resolvedProposal,
+        ...(publicPlanRevision !== undefined ? { planRevision: publicPlanRevision } : {}),
         threadId: authorizedThread.id,
         userMessageId: claimedUserTurn.id,
         assistantMessageId,
         userAttachments: latestUserAttachmentsPublic,
         publicProposal,
+        ...(resolvedCanDispatch !== undefined ? { canDispatch: resolvedCanDispatch } : {}),
         ...(proposalId !== undefined ? { proposalId } : {}),
       };
     };
@@ -5334,6 +6050,7 @@ async function filterAndProjectDiagnosticSourcesInTx(
           const taskRows = (
             await tx.client.query<{
               readonly id: string;
+              readonly version: number | string;
               readonly title: string;
               readonly goal: string;
               readonly acceptance_criteria: unknown;
@@ -5345,13 +6062,13 @@ async function filterAndProjectDiagnosticSourcesInTx(
               readonly created_by_principal_id: string;
             }>(
               schemaFlags.hasTaskPauseCols
-                ? `SELECT id, title, goal, acceptance_criteria, status, plan_version,
+                ? `SELECT id, version, title, goal, acceptance_criteria, status, plan_version,
                           paused, paused_reason, blocked_reason, created_by_principal_id
                    FROM opc.task
                    WHERE company_id = $1
                    ORDER BY updated_at DESC, created_at DESC, id ASC
                    LIMIT 30`
-                : `SELECT id, title, goal, acceptance_criteria, status, plan_version,
+                : `SELECT id, version, title, goal, acceptance_criteria, status, plan_version,
                           false AS paused, NULL::text AS paused_reason, NULL::text AS blocked_reason,
                           created_by_principal_id
                    FROM opc.task
@@ -5369,6 +6086,7 @@ async function filterAndProjectDiagnosticSourcesInTx(
           ) {
             const extraTaskRes = await tx.client.query<{
               readonly id: string;
+              readonly version: number | string;
               readonly title: string;
               readonly goal: string;
               readonly acceptance_criteria: unknown;
@@ -5380,11 +6098,11 @@ async function filterAndProjectDiagnosticSourcesInTx(
               readonly created_by_principal_id: string;
             }>(
               schemaFlags.hasTaskPauseCols
-                ? `SELECT id, title, goal, acceptance_criteria, status, plan_version,
+                ? `SELECT id, version, title, goal, acceptance_criteria, status, plan_version,
                           paused, paused_reason, blocked_reason, created_by_principal_id
                    FROM opc.task
                    WHERE company_id = $1 AND id = $2`
-                : `SELECT id, title, goal, acceptance_criteria, status, plan_version,
+                : `SELECT id, version, title, goal, acceptance_criteria, status, plan_version,
                           false AS paused, NULL::text AS paused_reason, NULL::text AS blocked_reason,
                           created_by_principal_id
                    FROM opc.task
@@ -5663,6 +6381,7 @@ async function filterAndProjectDiagnosticSourcesInTx(
 
             return {
               taskId: taskRow.id,
+              version: parseSafeIntColumn(taskRow.version, 'task.version'),
               title: taskRow.title,
               goal: taskRow.goal,
               acceptanceCriteria: normalizeAcceptanceCriteria(taskRow.acceptance_criteria),
@@ -6207,6 +6926,20 @@ async function filterAndProjectDiagnosticSourcesInTx(
           const settlerPrincipalId =
             settlerRes.rows[0] !== undefined ? principalId(settlerRes.rows[0].id) : null;
 
+          const replanProposerRes = await tx.client.query<{ readonly id: string }>(
+            `SELECT id
+             FROM opc.principal
+             WHERE company_id = $1
+               AND active = true
+               AND kind = 'service'
+               AND id <> $2
+             ORDER BY CASE WHEN name LIKE 'T0%' THEN 0 ELSE 1 END, created_at ASC, id ASC
+             LIMIT 1`,
+            [tx.companyId, auth.principalId],
+          );
+          const replanProposerPrincipalId =
+            replanProposerRes.rows[0] !== undefined ? principalId(replanProposerRes.rows[0].id) : null;
+
           return {
             result: {
               companyName,
@@ -6232,6 +6965,7 @@ async function filterAndProjectDiagnosticSourcesInTx(
               ticketActorPrincipalId,
               reconcilerPrincipalId,
               settlerPrincipalId,
+              replanProposerPrincipalId,
             },
             targetType: 'company',
             targetId: tx.companyId,
@@ -7022,13 +7756,28 @@ async function filterAndProjectDiagnosticSourcesInTx(
             }
           : null;
 
-      const capabilityBlockers: CapabilityBlockerView[] = (
-        parsedOutput.capabilityBlockers ?? []
-      ).map((b) => ({
-        capability: b.capability.trim(),
-        reason: b.reason.trim(),
-        alternative: b.alternative.trim(),
-      }));
+      const capabilityBlockers: CapabilityBlockerView[] = [];
+      const seenBlockerKeys = new Set<string>();
+      const appendBlocker = (blocker: CapabilityBlockerView): void => {
+        const cleanCap = blocker.capability.trim();
+        const cleanReason = blocker.reason.trim();
+        const cleanAlt = blocker.alternative.trim();
+        if (cleanCap.length === 0) {
+          return;
+        }
+        const dedupKey = `${cleanCap}:${cleanReason}`;
+        if (!seenBlockerKeys.has(dedupKey)) {
+          seenBlockerKeys.add(dedupKey);
+          capabilityBlockers.push({
+            capability: cleanCap,
+            reason: cleanReason,
+            alternative: cleanAlt,
+          });
+        }
+      };
+      for (const b of parsedOutput.capabilityBlockers ?? []) {
+        appendBlocker(b);
+      }
 
       let resolvedMode: ConversationMessageMode = parsedOutput.mode;
       let resolvedReply = parsedOutput.reply;
@@ -7050,11 +7799,23 @@ async function filterAndProjectDiagnosticSourcesInTx(
           parsedOutput.taskProposal,
           projection.activeOrgs,
           {
-            liveToolNames: projection.liveCatalog.liveToolNames,
+            liveTools: projection.liveCatalog.tools,
+            serviceContractCaps: new Set(projection.liveCatalog.serviceContractCaps),
+            blockedCapabilities: new Set(projection.liveCatalog.blockedCapabilities),
             activeRoleRefs: projection.liveCatalog.activeRoleRefs,
             textAttachmentIds: projection.textAttachmentIds,
           },
         );
+        for (const serverBlocker of normalizedProposal.capabilityBlockers ?? []) {
+          appendBlocker(serverBlocker);
+        }
+        if (capabilityBlockers.length > 0) {
+          normalizedProposal = {
+            ...normalizedProposal,
+            capabilityBlockers: [...capabilityBlockers],
+            canDispatch: false,
+          };
+        }
       } else if (resolvedMode === 'clarification_answered') {
         const targetClar =
           (parsedOutput.clarificationId !== undefined && parsedOutput.clarificationId !== null
@@ -7160,30 +7921,74 @@ async function filterAndProjectDiagnosticSourcesInTx(
 
           const rawAddSteps = rawRev.addSteps ?? [];
           const addedKeysSet = new Set<string>();
+          const liveToolMap = new Map(projection.liveCatalog.tools.map((t) => [t.name, t]));
+          const blockedCapSet = new Set(projection.liveCatalog.blockedCapabilities);
+          const serviceContractSet = new Set(projection.liveCatalog.serviceContractCaps);
           const sanitizedAddSteps: PlanRevisionStepView[] = rawAddSteps.map((s, idx) => {
             const stepIntensity = s.intensity ?? 'standard';
             const dims = normalizeStringList(s.dimensions);
             const reqCaps = normalizeStringList(s.requiredCapabilities);
             const ac = normalizeStringList(s.acceptanceCriteria);
+            const trimmedCap =
+              typeof s.capabilityRef === 'string' && s.capabilityRef.trim().length > 0
+                ? s.capabilityRef.trim()
+                : null;
+            const liveDesc = trimmedCap !== null ? liveToolMap.get(trimmedCap) : undefined;
             const wantsT0 =
               s.executionMode === 'deterministic_tool' ||
               s.stepKind === 'analysis_t0' ||
-              (typeof s.capabilityRef === 'string' &&
-                BUILTIN_DETERMINISTIC_T0_TOOLS.has(s.capabilityRef));
-            let capRef: string | null = null;
-            let execMode: 'deterministic_tool' | 'agent' = 'agent';
+              (trimmedCap !== null &&
+                (BUILTIN_DETERMINISTIC_T0_TOOLS.has(trimmedCap) ||
+                  (s.executionMode !== 'agent' &&
+                    liveDesc !== undefined &&
+                    liveDesc.riskTier === 'T0' &&
+                    liveDesc.idempotent !== false)));
+            let capRef: string | null = trimmedCap;
+            let execMode: 'deterministic_tool' | 'agent' = wantsT0 ? 'deterministic_tool' : 'agent';
             if (wantsT0) {
-              const candidateTool = s.capabilityRef ?? 'text.analyze_sources';
-              if (isDeterministicToolAvailable(candidateTool, projection.liveCatalog.liveToolNames)) {
-                capRef = candidateTool;
-                execMode = 'deterministic_tool';
+              const candidateTool = trimmedCap ?? 'text.analyze_sources';
+              capRef = candidateTool;
+              const desc = liveToolMap.get(candidateTool);
+              const isToolLiveT0 =
+                !blockedCapSet.has(candidateTool) &&
+                desc !== undefined &&
+                desc.riskTier === 'T0' &&
+                desc.idempotent !== false;
+              if (!isToolLiveT0) {
+                appendBlocker({
+                  capability: candidateTool,
+                  reason: `变更方案请求的确定性工具「${candidateTool}」未在当前可用能力目录中启用或不符合只读幂等（T0）要求。`,
+                  alternative: '请先接入并启用对应工具，或调整方案改为人工/其他已就绪方式执行。',
+                });
               }
-            } else if (
-              typeof s.capabilityRef === 'string' &&
-              s.capabilityRef.trim().length > 0 &&
-              projection.liveCatalog.liveToolNames.has(s.capabilityRef.trim())
-            ) {
-              capRef = s.capabilityRef.trim();
+            } else if (trimmedCap !== null) {
+              const isCapAvailable =
+                !blockedCapSet.has(trimmedCap) &&
+                (liveToolMap.has(trimmedCap) ||
+                  serviceContractSet.has(trimmedCap) ||
+                  trimmedCap === 'materials.list_and_read');
+              if (!isCapAvailable) {
+                appendBlocker({
+                  capability: trimmedCap,
+                  reason: `变更方案所需工具或能力「${trimmedCap}」当前不可用或已停用。`,
+                  alternative: '请先激活对应能力或调整任务变更方案。',
+                });
+              }
+            }
+
+            for (const reqCap of reqCaps) {
+              const isReqAvail =
+                !blockedCapSet.has(reqCap) &&
+                (liveToolMap.has(reqCap) ||
+                  serviceContractSet.has(reqCap) ||
+                  reqCap === 'materials.list_and_read');
+              if (!isReqAvail) {
+                appendBlocker({
+                  capability: reqCap,
+                  reason: `变更步骤依赖的前置能力「${reqCap}」当前不可用或已停用。`,
+                  alternative: '请先激活该能力或修改变更方案。',
+                });
+              }
             }
 
             const validDepIdxs = (s.dependsOnStepIndexes ?? []).filter(
@@ -7221,11 +8026,16 @@ async function filterAndProjectDiagnosticSourcesInTx(
 
             const capLabel = capRef !== null ? describeDeterministicCapabilityLabel(capRef) : null;
             const roleRef =
-              typeof s.requiredRoleRef === 'string' &&
-              s.requiredRoleRef.trim().length > 0 &&
-              projection.liveCatalog.activeRoleRefs.has(s.requiredRoleRef.trim())
+              typeof s.requiredRoleRef === 'string' && s.requiredRoleRef.trim().length > 0
                 ? s.requiredRoleRef.trim()
                 : null;
+            if (roleRef !== null && !projection.liveCatalog.activeRoleRefs.has(roleRef)) {
+              appendBlocker({
+                capability: roleRef,
+                reason: `变更步骤指定的专业角色「${roleRef}」当前没有在职激活的数字员工。`,
+                alternative: '请先聘用并激活对应角色员工，或更换已激活角色。',
+              });
+            }
 
             return {
               title: s.title.trim(),
@@ -7252,6 +8062,13 @@ async function filterAndProjectDiagnosticSourcesInTx(
           });
 
           resolvedPlanRevision = {
+            revisionId: randomUUID(),
+            targetTaskId: focusedTask.taskId,
+            baseTaskVersion: focusedTask.version,
+            basePlanVersion: focusedTask.planVersion,
+            ...(projection.replanProposerPrincipalId !== null
+              ? { proposerPrincipalId: projection.replanProposerPrincipalId }
+              : {}),
             summary: rawRev.summary.trim(),
             impactSummary: rawRev.impactSummary.trim(),
             ...(rawRev.newGoal !== undefined ? { newGoal: rawRev.newGoal } : {}),
@@ -7305,6 +8122,12 @@ async function filterAndProjectDiagnosticSourcesInTx(
         referencedTasks,
         degraded: false,
         degradedReason: null,
+        ...(normalizedProposal !== null
+          ? {
+              canDispatch:
+                normalizedProposal.canDispatch !== false && capabilityBlockers.length === 0,
+            }
+          : {}),
         ...(extractedRequirements !== null ? { extractedRequirements } : {}),
         ...(capabilityBlockers.length > 0 ? { capabilityBlockers } : {}),
         ...(resolvedPlanRevision !== null ? { planRevision: resolvedPlanRevision } : {}),

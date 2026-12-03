@@ -324,6 +324,91 @@ const OPS_T0_TOOL_DEFAULT_ARGS: Readonly<Record<OpsT0ToolName, string>> = {
   ),
 };
 
+function validateOpsT0ToolArgs(
+  capabilityRef: string,
+  args: Record<string, unknown>,
+): string | null {
+  switch (capabilityRef) {
+    case 'text.analyze_sources': {
+      const rawSources = args['sources'];
+      const rawAttachmentIds = args['attachmentIds'];
+      const hasSources = Array.isArray(rawSources) && rawSources.length > 0;
+      const hasAttachmentIds = Array.isArray(rawAttachmentIds) && rawAttachmentIds.length > 0;
+      if (!hasSources && !hasAttachmentIds) {
+        return 'text.analyze_sources requires a non-empty "sources" array or "attachmentIds" array.';
+      }
+      if (rawSources !== undefined) {
+        if (!Array.isArray(rawSources) || rawSources.length === 0) {
+          return 'text.analyze_sources "sources" must be a non-empty array of { id, title, text } objects.';
+        }
+        for (let i = 0; i < rawSources.length; i += 1) {
+          const item = rawSources[i];
+          if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+            return `text.analyze_sources "sources[${i}]" must be an object with non-empty id, title, and text.`;
+          }
+          const rec = item as Record<string, unknown>;
+          if (
+            typeof rec['id'] !== 'string' ||
+            rec['id'].trim().length === 0 ||
+            typeof rec['title'] !== 'string' ||
+            rec['title'].trim().length === 0 ||
+            typeof rec['text'] !== 'string' ||
+            rec['text'].trim().length === 0
+          ) {
+            return `text.analyze_sources "sources[${i}]" requires non-empty string fields: id, title, and text.`;
+          }
+        }
+      }
+      if (rawAttachmentIds !== undefined) {
+        if (
+          !Array.isArray(rawAttachmentIds) ||
+          rawAttachmentIds.length === 0 ||
+          !rawAttachmentIds.every((id) => typeof id === 'string' && id.trim().length > 0)
+        ) {
+          return 'text.analyze_sources "attachmentIds" must be a non-empty array of non-empty strings.';
+        }
+      }
+      if (args['dimensions'] !== undefined || (hasSources && !hasAttachmentIds)) {
+        const rawDims = args['dimensions'];
+        if (
+          !Array.isArray(rawDims) ||
+          rawDims.length === 0 ||
+          !rawDims.every((d) => typeof d === 'string' && d.trim().length > 0)
+        ) {
+          return 'text.analyze_sources requires a non-empty string array "dimensions".';
+        }
+      }
+      return null;
+    }
+    case 'text.dedupe_lines':
+    case 'text.word_count': {
+      if (typeof args['text'] !== 'string' || args['text'].trim().length === 0) {
+        return `${capabilityRef} requires a non-empty string "text" argument.`;
+      }
+      return null;
+    }
+    case 'math.sum': {
+      const rawNumbers = args['numbers'];
+      if (
+        !Array.isArray(rawNumbers) ||
+        rawNumbers.length === 0 ||
+        !rawNumbers.every((n) => typeof n === 'number' && Number.isFinite(n))
+      ) {
+        return 'math.sum requires a non-empty numeric array "numbers".';
+      }
+      return null;
+    }
+    case 'json.pretty': {
+      if (!('value' in args) || args['value'] === undefined) {
+        return 'json.pretty requires a "value" argument.';
+      }
+      return null;
+    }
+    default:
+      return null;
+  }
+}
+
 function isAbortException(err: unknown): boolean {
   return typeof err === 'object' && err !== null && 'name' in err && err.name === 'AbortError';
 }
@@ -354,6 +439,7 @@ export function App() {
   const [activeTab, setActiveTab] = useState<ConsoleTabId>('overview');
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [overview, setOverview] = useState<OverviewDto | null>(null);
+  const [overviewRefreshSeq, setOverviewRefreshSeq] = useState<number>(0);
   const [modelCatalog, setModelCatalog] = useState<ModelCatalogDto | null>(null);
   const [approvals, setApprovals] = useState<readonly PendingApprovalDto[]>([]);
   const [events, setEvents] = useState<readonly OutboxEventDto[]>([]);
@@ -564,6 +650,7 @@ export function App() {
   const [taskT0ArgsJsonInput, setTaskT0ArgsJsonInput] = useState<string>(
     OPS_T0_TOOL_DEFAULT_ARGS['text.dedupe_lines'],
   );
+  const [createTaskError, setCreateTaskError] = useState<string | null>(null);
 
   const clearM2State = useCallback((): void => {
     ragSeqRef.current += 1;
@@ -656,6 +743,7 @@ export function App() {
     setRearmApprovalRef('');
     setRearmInventoryRef('');
     setStopReason('operator_emergency_stop');
+    setCreateTaskError(null);
     setActiveTab('overview');
   }, []);
 
@@ -900,6 +988,7 @@ export function App() {
 
         setSessionIdentity(sessionRes);
         setOverview(ov);
+        setOverviewRefreshSeq((prev) => prev + 1);
         setModelCatalog(modelsRes);
         setApprovals(pending);
         setEvents([...recent].reverse());
@@ -1747,6 +1836,7 @@ export function App() {
 
   const handleCreateTask = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
+    setCreateTaskError(null);
     if (taskTitleInput.trim().length === 0) {
       return;
     }
@@ -1761,37 +1851,65 @@ export function App() {
     if (taskTierInput === 'T0') {
       const capabilityRef = taskT0CapabilityInput.trim();
       if (capabilityRef.length === 0) {
-        reportValidationError('T0 steps require a deterministic tool (capabilityRef).');
+        const msg = 'T0 steps require a deterministic tool (capabilityRef).';
+        setCreateTaskError(msg);
+        reportValidationError(msg);
         return;
       }
       let parsedArgs: unknown;
       try {
         parsedArgs = JSON.parse(taskT0ArgsJsonInput);
       } catch {
-        reportValidationError('T0 Tool Arguments JSON is invalid. Please provide a valid JSON object.');
+        const msg = 'T0 Tool Arguments JSON is invalid. Please provide a valid JSON object.';
+        setCreateTaskError(msg);
+        reportValidationError(msg);
         return;
       }
       if (typeof parsedArgs !== 'object' || parsedArgs === null || Array.isArray(parsedArgs)) {
-        reportValidationError('T0 Tool Arguments JSON must be a JSON object.');
+        const msg = 'T0 Tool Arguments JSON must be a JSON object.';
+        setCreateTaskError(msg);
+        reportValidationError(msg);
+        return;
+      }
+      const typedArgs = parsedArgs as Record<string, unknown>;
+      const schemaError = validateOpsT0ToolArgs(capabilityRef, typedArgs);
+      if (schemaError !== null) {
+        setCreateTaskError(schemaError);
+        reportValidationError(schemaError);
         return;
       }
       t0Binding = {
         capabilityRef,
         input: {
-          arguments: parsedArgs as Record<string, unknown>,
+          arguments: typedArgs,
         },
       };
     }
 
     await runMutation(async (tokenForRequest) => {
-      await createTaskApi(tokenForRequest, {
-        title: taskTitleInput.trim(),
-        goal: taskGoalInput.trim(),
-        stepKey: taskStepKeyInput.trim() || 'step-1',
-        executionTier: taskTierInput,
-        ...(t0Binding !== undefined ? t0Binding : {}),
-      });
+      try {
+        await createTaskApi(tokenForRequest, {
+          title: taskTitleInput.trim(),
+          goal: taskGoalInput.trim(),
+          stepKey: taskStepKeyInput.trim() || 'step-1',
+          executionTier: taskTierInput,
+          ...(taskTierInput === 'T0' ? { requireStrictT0: true } : {}),
+          ...(t0Binding !== undefined ? t0Binding : {}),
+        });
+      } catch (err: unknown) {
+        if (activeTokenRef.current === tokenForRequest) {
+          if (err instanceof OpcApiError) {
+            const detailText =
+              err.details !== undefined ? ` — ${JSON.stringify(err.details)}` : '';
+            setCreateTaskError(`[${err.code} / HTTP ${err.status}] ${err.message}${detailText}`);
+          } else {
+            setCreateTaskError(err instanceof Error ? err.message : String(err));
+          }
+        }
+        throw err;
+      }
       if (activeTokenRef.current === tokenForRequest) {
+        setCreateTaskError(null);
         setTaskTitleInput('');
         setTaskGoalInput('');
       }
@@ -2022,6 +2140,8 @@ export function App() {
           companyStopped={overview.guard.stopped}
           tasks={overview.tasks}
           approvals={approvals}
+          overviewEventSeq={overview.guard.eventSeq}
+          overviewRefreshSeq={overviewRefreshSeq}
           onRefreshOverview={async () => {
             await refreshAll(activeTokenRef.current, connectionGenRef.current);
           }}
@@ -2505,11 +2625,12 @@ export function App() {
                     <span>Tier</span>
                     <select
                       value={taskTierInput}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        setCreateTaskError(null);
                         setTaskTierInput(
                           e.target.value as 'T0' | 'T1' | 'T2' | 'T3' | 'T4' | 'T5',
-                        )
-                      }
+                        );
+                      }}
                     >
                       <option value="T0">T0 (Deterministic Tool)</option>
                       <option value="T1">T1</option>
@@ -2539,6 +2660,7 @@ export function App() {
                           value={taskT0CapabilityInput}
                           onChange={(e) => {
                             const nextTool = e.target.value as OpsT0ToolName;
+                            setCreateTaskError(null);
                             setTaskT0CapabilityInput(nextTool);
                             setTaskT0ArgsJsonInput(OPS_T0_TOOL_DEFAULT_ARGS[nextTool]);
                           }}
@@ -2553,10 +2675,26 @@ export function App() {
                           className="ops-t0-args-textarea mono"
                           rows={4}
                           value={taskT0ArgsJsonInput}
-                          onChange={(e) => setTaskT0ArgsJsonInput(e.target.value)}
+                          onChange={(e) => {
+                            setCreateTaskError(null);
+                            setTaskT0ArgsJsonInput(e.target.value);
+                          }}
                           placeholder='{"text":"line1\nline1\nline2"}'
                         />
                       </label>
+                    </div>
+                  )}
+
+                  {createTaskError !== null && (
+                    <div className="ops-create-task-error" role="alert">
+                      <span className="ops-create-task-error-text">{createTaskError}</span>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => setCreateTaskError(null)}
+                      >
+                        Dismiss
+                      </button>
                     </div>
                   )}
                 </form>

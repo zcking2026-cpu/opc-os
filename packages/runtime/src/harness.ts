@@ -70,6 +70,8 @@ export interface KernelClaimStepInput {
   readonly stepId: StepId;
   readonly idempotencyKey: string;
   readonly leaseTtlMs?: number;
+  readonly expectedPlanVersion?: number | undefined;
+  readonly expectedStepVersion?: number | undefined;
 }
 
 export interface KernelClaimStepResult {
@@ -311,7 +313,7 @@ export interface KernelSubmitClarificationInput {
   readonly options?: readonly string[];
   readonly requiredMaterials?: readonly string[];
   readonly resumeHint?: string;
-  readonly correlationKey: string;
+  readonly correlationKey?: string | undefined;
   readonly deadlineMs?: number;
   readonly checkpointPayload?: Record<string, unknown>;
   readonly checkpointArtifactId?: string | null;
@@ -458,6 +460,8 @@ export interface HarnessExecuteStepInput {
   readonly threadId?: string | null;
   readonly claimIdempotencyKey?: string;
   readonly leaseTtlMs?: number;
+  readonly expectedPlanVersion?: number | undefined;
+  readonly expectedStepVersion?: number | undefined;
   readonly providerAccountId?: string | null;
   readonly constitutionPolicy: string;
   readonly goalAcceptance: string;
@@ -817,6 +821,12 @@ export class AgentHarness {
       stepId: input.stepId,
       idempotencyKey: claimIdempotencyKey,
       ...(input.leaseTtlMs !== undefined ? { leaseTtlMs: input.leaseTtlMs } : {}),
+      ...(input.expectedPlanVersion !== undefined
+        ? { expectedPlanVersion: input.expectedPlanVersion }
+        : {}),
+      ...(input.expectedStepVersion !== undefined
+        ? { expectedStepVersion: input.expectedStepVersion }
+        : {}),
     });
 
     const loadedCheckpoint =
@@ -1515,20 +1525,20 @@ export class AgentHarness {
     }
 
     const clarificationIter = ctx.iteration;
-    const correlationKey = `clarify:${ctx.claim.stepId}:${ctx.claim.runId}:${ctx.claim.fencingEpoch}:${clarificationIter}`;
+    const clarificationRef = `clarify:${ctx.claim.stepId}:${ctx.claim.runId}:${ctx.claim.fencingEpoch}:${clarificationIter}`;
     ctx.episodicHistory.push({
       role: 'assistant',
       content: canonicalizeJson(decision),
     });
     ctx.episodicHistory.push({
       role: 'user',
-      content: `Waiting for user clarification (${correlationKey}): ${decision.question}`,
+      content: `Waiting for user clarification (${clarificationRef}): ${decision.question}`,
     });
-    ctx.evidenceRefs.push(`clarification:${correlationKey}`);
+    ctx.evidenceRefs.push(`clarification:${clarificationRef}`);
     ctx.workingState = {
       ...ctx.workingState,
       pendingClarification: {
-        correlationKey,
+        requestRef: clarificationRef,
         question: decision.question,
         rationale: decision.rationale,
         options,
@@ -1548,7 +1558,7 @@ export class AgentHarness {
       runId: ctx.claim.runId,
       leaseId: ctx.claim.leaseId,
       fencingEpoch: ctx.claim.fencingEpoch,
-      idempotencyKey: `clarify:${ctx.claim.stepId}:${ctx.claim.runId}:${ctx.claim.fencingEpoch}:${clarificationIter}`,
+      idempotencyKey: clarificationRef,
       anchorId: ctx.claim.anchorId,
       anchorSequence: ctx.claim.anchorSequence,
       ...(ctx.input.threadId !== undefined ? { threadId: ctx.input.threadId } : {}),
@@ -1559,7 +1569,6 @@ export class AgentHarness {
         ? { requiredMaterials: decision.requiredMaterials }
         : {}),
       ...(decision.resumeHint !== undefined ? { resumeHint: decision.resumeHint } : {}),
-      correlationKey,
       checkpointPayload,
     });
 

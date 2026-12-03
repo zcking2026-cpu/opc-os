@@ -1131,7 +1131,15 @@ describe('M1 Task 5: External Action Linearization & Local Content-Addressed Art
           actorPrincipalId: seeded.founderPrincipalId,
           idempotencyKey: 'task-art',
           title: 'Artifact Task',
-          steps: [{ stepKey: 'gen', title: 'Generate report', executionTier: 'T0' }],
+          steps: [
+            {
+              stepKey: 'gen',
+              title: 'Generate report',
+              executionTier: 'T0',
+              capabilityRef: 'text.dedupe_lines',
+              input: { text: 'sample\nsample' },
+            },
+          ],
         });
         const step = taskRes.result.steps[0]!;
         await transitionTask(bus, {
@@ -1345,7 +1353,15 @@ describe('M1 Task 5: External Action Linearization & Local Content-Addressed Art
         actorPrincipalId: companyA.founderPrincipalId,
         idempotencyKey: 'task-miss-a',
         title: 'Task A',
-        steps: [{ stepKey: 's1', title: 'Step 1', executionTier: 'T0' }],
+        steps: [
+          {
+            stepKey: 's1',
+            title: 'Step 1',
+            executionTier: 'T0',
+            capabilityRef: 'text.dedupe_lines',
+            input: { text: 'sample\nsample' },
+          },
+        ],
       });
       await transitionTask(bus, {
         companyId: companyA.companyId,
@@ -1367,7 +1383,15 @@ describe('M1 Task 5: External Action Linearization & Local Content-Addressed Art
         actorPrincipalId: companyB.founderPrincipalId,
         idempotencyKey: 'task-miss-b',
         title: 'Task B',
-        steps: [{ stepKey: 's1', title: 'Step 1', executionTier: 'T0' }],
+        steps: [
+          {
+            stepKey: 's1',
+            title: 'Step 1',
+            executionTier: 'T0',
+            capabilityRef: 'text.dedupe_lines',
+            input: { text: 'sample\nsample' },
+          },
+        ],
       });
       await transitionTask(bus, {
         companyId: companyB.companyId,

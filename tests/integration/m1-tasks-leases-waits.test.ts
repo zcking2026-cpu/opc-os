@@ -97,7 +97,13 @@ describe('M1 Task 3: Task/Run/Step State Engine, Lease Fencing & Race-Safe Waits
         goal: 'Process and summarize',
         acceptanceCriteria: ['Both steps succeed'],
         steps: [
-          { stepKey: 'fetch', title: 'Fetch data', executionTier: 'T0', capabilityRef: 'text.dedupe_lines' },
+          {
+            stepKey: 'fetch',
+            title: 'Fetch data',
+            executionTier: 'T0',
+            capabilityRef: 'text.dedupe_lines',
+            input: { text: 'sample\nsample' },
+          },
           {
             stepKey: 'summarize',
             title: 'Summarize data',
@@ -1155,7 +1161,14 @@ describe('M1 Task 3: Task/Run/Step State Engine, Lease Fencing & Race-Safe Waits
         actorPrincipalId: companyA.founderPrincipalId,
         idempotencyKey: 'art-task',
         title: 'Artifact Task',
-        steps: [{ stepKey: 'produce', executionTier: 'T0' }],
+        steps: [
+          {
+            stepKey: 'produce',
+            executionTier: 'T0',
+            capabilityRef: 'text.dedupe_lines',
+            input: { text: 'sample\nsample' },
+          },
+        ],
       });
       await transitionTask(bus, {
         companyId: companyA.companyId,
@@ -1354,7 +1367,15 @@ describe('M1 Task 3: Task/Run/Step State Engine, Lease Fencing & Race-Safe Waits
         actorPrincipalId: seeded.founderPrincipalId,
         idempotencyKey: 'auth-order-task',
         title: 'Auth Order Task',
-        steps: [{ stepKey: 's1', title: 'Step 1', executionTier: 'T0' }],
+        steps: [
+          {
+            stepKey: 's1',
+            title: 'Step 1',
+            executionTier: 'T0',
+            capabilityRef: 'text.dedupe_lines',
+            input: { text: 'sample\nsample' },
+          },
+        ],
       });
       const targetStep = created.result.steps[0]!;
 

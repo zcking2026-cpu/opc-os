@@ -176,6 +176,8 @@ export interface ApprovalBusinessPreviewDto {
   readonly title: string;
   readonly summary: string;
   readonly fields: readonly ApprovalBusinessPreviewFieldDto[];
+  readonly incomplete?: boolean;
+  readonly missingTerms?: readonly string[];
 }
 
 export interface PendingApprovalDto {
@@ -395,6 +397,8 @@ export interface NormalizedFounderProposalDto {
   readonly orgId: string | null;
   readonly intensity: ProposalIntensity;
   readonly steps: readonly NormalizedFounderProposalStepDto[];
+  readonly canDispatch?: boolean;
+  readonly capabilityBlockers?: readonly CapabilityBlockerDto[];
 }
 
 export interface FounderDeskChatMessageDto {
@@ -424,6 +428,8 @@ export interface PublicProposalDto {
   readonly orgName: string | null;
   readonly intensity: ProposalIntensity;
   readonly steps: readonly PublicProposalStepDto[];
+  readonly canDispatch?: boolean;
+  readonly capabilityBlockers?: readonly CapabilityBlockerDto[];
 }
 
 export interface PublicDispatchSnapshotDto {
@@ -489,6 +495,10 @@ export interface PlanRevisionAddStepDto {
 }
 
 export interface PlanRevisionProposalDto {
+  readonly revisionId?: string;
+  readonly targetTaskId?: string;
+  readonly baseTaskVersion?: number;
+  readonly basePlanVersion?: number;
   readonly summary: string;
   readonly impactSummary: string;
   readonly newGoal?: string | null;
@@ -504,7 +514,8 @@ export interface PlanRevisionProposalDto {
 export interface CapabilityBlockerDto {
   readonly capability: string;
   readonly reason: string;
-  readonly alternative: string;
+  readonly alternative?: string;
+  readonly alternatives?: readonly string[];
 }
 
 export interface TaskControlSuggestionDto {
@@ -529,6 +540,7 @@ export interface FounderThreadMessageDto {
   readonly focusStepId?: string;
   readonly focusStepTitle?: string;
   readonly planRevision?: PlanRevisionProposalDto | null;
+  readonly canDispatch?: boolean;
   readonly capabilityBlockers?: readonly CapabilityBlockerDto[];
   readonly taskControlSuggestion?: TaskControlSuggestionDto | null;
   readonly clarificationAnsweredId?: string | null;
@@ -591,12 +603,14 @@ export interface FounderDeskChatResponseDto {
   readonly publicProposal?: PublicProposalDto | null;
   readonly proposalId?: string;
   readonly planRevision?: PlanRevisionProposalDto | null;
+  readonly canDispatch?: boolean;
   readonly capabilityBlockers?: readonly CapabilityBlockerDto[];
   readonly taskControlSuggestion?: TaskControlSuggestionDto | null;
   readonly clarificationAnsweredId?: string | null;
 }
 
 export interface ReplanTaskInDeskInput {
+  readonly revisionId?: string;
   readonly expectedVersion: number;
   readonly expectedPlanVersion: number;
   readonly changeSummary: string;
@@ -707,6 +721,7 @@ export type CreateTaskApiInput =
       readonly input?: Record<string, unknown>;
       readonly acceptanceCriteria?: readonly string[];
       readonly orgId?: string | null;
+      readonly requireStrictT0?: boolean;
       readonly idempotencyKey?: string;
     }
   | {
@@ -714,6 +729,7 @@ export type CreateTaskApiInput =
       readonly goal: string;
       readonly acceptanceCriteria?: readonly string[];
       readonly orgId?: string | null;
+      readonly requireStrictT0?: boolean;
       readonly idempotencyKey?: string;
       readonly steps: readonly CreateTaskStepPayload[];
     };
@@ -1565,6 +1581,9 @@ export async function replanTaskInDeskApi(
       method: 'POST',
       ...(signal !== undefined ? { signal } : {}),
       body: JSON.stringify({
+        ...(body.revisionId !== undefined && body.revisionId.trim().length > 0
+          ? { revisionId: body.revisionId.trim() }
+          : {}),
         expectedVersion: body.expectedVersion,
         expectedPlanVersion: body.expectedPlanVersion,
         changeSummary: body.changeSummary,
@@ -1804,6 +1823,7 @@ export async function createTaskApi(
         ? { acceptanceCriteria: input.acceptanceCriteria }
         : {}),
       ...(input.orgId !== undefined && input.orgId !== null ? { orgId: input.orgId } : {}),
+      ...(input.requireStrictT0 === true ? { requireStrictT0: true } : {}),
       idempotencyKey: input.idempotencyKey ?? newIdempotencyKey(),
       steps: steps.map((step) => ({
         stepKey: step.stepKey,

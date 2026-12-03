@@ -68,6 +68,8 @@ export interface FounderWorkspaceProps {
   readonly companyStopped: boolean;
   readonly tasks: readonly TaskDto[];
   readonly approvals: readonly PendingApprovalDto[];
+  readonly overviewEventSeq?: string;
+  readonly overviewRefreshSeq?: number;
   readonly onRefreshOverview: () => Promise<void>;
   readonly onUnauthorized: (gen: number) => void;
 }
@@ -110,6 +112,7 @@ interface ChatTurnItem {
   readonly focusStepId?: string;
   readonly focusStepTitle?: string;
   readonly planRevision?: PlanRevisionProposalDto | null;
+  readonly canDispatch?: boolean;
   readonly capabilityBlockers?: readonly CapabilityBlockerDto[];
   readonly taskControlSuggestion?: TaskControlSuggestionDto | null;
   readonly clarificationAnsweredId?: string | null;
@@ -264,8 +267,107 @@ function toPublicProposal(proposal: {
   };
 }
 
+function getCapabilityBlockerAlternatives(blocker: CapabilityBlockerDto): readonly string[] {
+  const result: string[] = [];
+  const seen = new Set<string>();
+  const push = (val: string | undefined): void => {
+    if (val === undefined) {
+      return;
+    }
+    const trimmed = val.trim();
+    if (trimmed.length > 0 && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      result.push(trimmed);
+    }
+  };
+  if (Array.isArray(blocker.alternatives)) {
+    for (const alt of blocker.alternatives) {
+      if (typeof alt === 'string') {
+        push(alt);
+      }
+    }
+  }
+  push(blocker.alternative);
+  return result;
+}
+
+function mergeCapabilityBlockers(
+  ...lists: readonly (readonly CapabilityBlockerDto[] | undefined)[]
+): readonly CapabilityBlockerDto[] {
+  const merged: CapabilityBlockerDto[] = [];
+  const seen = new Set<string>();
+  for (const list of lists) {
+    if (!Array.isArray(list)) {
+      continue;
+    }
+    for (const item of list) {
+      const key = `${item.capability}::${item.reason}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        merged.push(item);
+      }
+    }
+  }
+  return merged;
+}
+
+function isProposalTurnBlocked(
+  turn: Pick<ChatTurnItem, 'canDispatch' | 'capabilityBlockers'>,
+): boolean {
+  return (
+    turn.canDispatch === false ||
+    (turn.capabilityBlockers !== undefined && turn.capabilityBlockers.length > 0)
+  );
+}
+
+function hasValidRevisionBaseVersions(
+  rev: PlanRevisionProposalDto,
+): rev is PlanRevisionProposalDto & {
+  readonly baseTaskVersion: number;
+  readonly basePlanVersion: number;
+} {
+  return (
+    typeof rev.baseTaskVersion === 'number' &&
+    Number.isInteger(rev.baseTaskVersion) &&
+    rev.baseTaskVersion > 0 &&
+    typeof rev.basePlanVersion === 'number' &&
+    Number.isInteger(rev.basePlanVersion) &&
+    rev.basePlanVersion > 0
+  );
+}
+
+function resolveRevisionTargetTaskId(
+  rev: PlanRevisionProposalDto,
+  turnFocusTaskId: string | undefined,
+  activeThreadTaskId: string | null,
+  selectedTaskId: string | null,
+): string | null {
+  if (rev.targetTaskId !== undefined && rev.targetTaskId.trim().length > 0) {
+    return rev.targetTaskId.trim();
+  }
+  if (turnFocusTaskId !== undefined && turnFocusTaskId.trim().length > 0) {
+    return turnFocusTaskId.trim();
+  }
+  if (activeThreadTaskId !== null && activeThreadTaskId.trim().length > 0) {
+    return activeThreadTaskId.trim();
+  }
+  if (selectedTaskId !== null && selectedTaskId.trim().length > 0) {
+    return selectedTaskId.trim();
+  }
+  return null;
+}
+
 function mapThreadMessageToTurn(msg: FounderThreadMessageDto): ChatTurnItem {
   const draft = msg.proposal !== undefined ? buildDraftFromProposal(msg.proposal) : undefined;
+  const mergedBlockers = mergeCapabilityBlockers(
+    msg.capabilityBlockers,
+    msg.proposal?.capabilityBlockers,
+  );
+  const resolvedCanDispatch =
+    msg.proposal?.canDispatch === false || msg.canDispatch === false
+      ? false
+      : (msg.proposal?.canDispatch ?? msg.canDispatch);
+
   return {
     id: msg.messageId,
     role: msg.role,
@@ -288,9 +390,8 @@ function mapThreadMessageToTurn(msg: FounderThreadMessageDto): ChatTurnItem {
     ...(msg.planRevision !== undefined && msg.planRevision !== null
       ? { planRevision: msg.planRevision }
       : {}),
-    ...(msg.capabilityBlockers !== undefined && msg.capabilityBlockers.length > 0
-      ? { capabilityBlockers: [...msg.capabilityBlockers] }
-      : {}),
+    ...(resolvedCanDispatch !== undefined ? { canDispatch: resolvedCanDispatch } : {}),
+    ...(mergedBlockers.length > 0 ? { capabilityBlockers: mergedBlockers } : {}),
     ...(msg.taskControlSuggestion !== undefined && msg.taskControlSuggestion !== null
       ? { taskControlSuggestion: msg.taskControlSuggestion }
       : {}),
@@ -958,6 +1059,8 @@ export function FounderWorkspace({
   companyStopped,
   tasks,
   approvals,
+  overviewEventSeq,
+  overviewRefreshSeq,
   onRefreshOverview,
   onUnauthorized,
 }: FounderWorkspaceProps) {
@@ -1056,6 +1159,9 @@ export function FounderWorkspace({
   const [replanErrorByTurnId, setReplanErrorByTurnId] = useState<Readonly<Record<string, string>>>(
     {},
   );
+  const [staleReplanByTurnId, setStaleReplanByTurnId] = useState<Readonly<Record<string, boolean>>>(
+    {},
+  );
 
   // Refs for fresh state inside async handlers
   const inboxThreadRef = useRef<FounderThreadSummaryDto | null>(inboxThread);
@@ -1118,6 +1224,7 @@ export function FounderWorkspace({
   const deliverablesAbortRef = useRef<AbortController | null>(null);
   const deliverablesReqSeqRef = useRef<number>(0);
   const activeThreadDeliverablesAbortRef = useRef<AbortController | null>(null);
+  const activeThreadDeliverablesReqSeqRef = useRef<number>(0);
   const actionAbortRef = useRef<AbortController | null>(null);
   const replanAbortRef = useRef<AbortController | null>(null);
   const clarificationAbortRef = useRef<AbortController | null>(null);
@@ -1521,6 +1628,7 @@ export function FounderWorkspace({
     threadListReqSeqRef.current += 1;
     threadLoadReqSeqRef.current += 1;
     deliverablesReqSeqRef.current += 1;
+    activeThreadDeliverablesReqSeqRef.current += 1;
     dragDepthRef.current = 0;
 
     setInboxThread(null);
@@ -1576,6 +1684,7 @@ export function FounderWorkspace({
     setReplanningTurnId(null);
     setAppliedReplanByTurnId({});
     setReplanErrorByTurnId({});
+    setStaleReplanByTurnId({});
 
     if (filledFeedbackTimerRef.current !== null) {
       window.clearTimeout(filledFeedbackTimerRef.current);
@@ -1717,6 +1826,14 @@ export function FounderWorkspace({
           ...prev,
           [taskId]: data,
         }));
+        if (
+          activeThreadRef.current?.kind === 'task' &&
+          activeThreadRef.current.taskId === taskId
+        ) {
+          activeThreadTaskStatusRef.current = data.status;
+          setActiveThreadTaskStatus(data.status);
+          setActiveThreadTaskBusinessStatus(data.businessStatus);
+        }
       } catch (err: unknown) {
         if (
           gen !== connectionGenRef.current ||
@@ -1799,50 +1916,89 @@ export function FounderWorkspace({
   const selectedTask = selectedTaskId !== null ? tasksById.get(selectedTaskId) : undefined;
   const selectedTaskFingerprint = buildTaskFingerprint(selectedTask);
 
-  // Automatically fetch/refresh deliverables whenever the selected task changes or updates via polling.
+  // Automatically fetch/refresh deliverables whenever the selected (expanded) task changes,
+  // updates in overview, or on every live refresh cycle — even if the task is outside overview.tasks.
   useEffect(() => {
     if (selectedTaskId === null) {
+      deliverablesReqSeqRef.current += 1;
+      deliverablesAbortRef.current?.abort();
+      deliverablesAbortRef.current = null;
       return;
     }
-    const hasCached = deliverablesByTask[selectedTaskId] !== undefined;
+    const hasCached = deliverablesByTaskRef.current[selectedTaskId] !== undefined;
     void loadTaskDeliverables(selectedTaskId, hasCached);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedTaskId, selectedTaskFingerprint]);
+    return () => {
+      deliverablesAbortRef.current?.abort();
+    };
+  }, [
+    loadTaskDeliverables,
+    overviewEventSeq,
+    overviewRefreshSeq,
+    selectedTaskFingerprint,
+    selectedTaskId,
+    tasks,
+  ]);
+
+  const activeThreadTaskId =
+    activeThread?.kind === 'task' && activeThread.taskId !== null ? activeThread.taskId : null;
 
   const activeLiveTask = useMemo(() => {
-    if (activeThread?.kind !== 'task' || activeThread.taskId === null) {
+    if (activeThreadTaskId === null) {
       return undefined;
     }
-    return tasksById.get(activeThread.taskId);
-  }, [activeThread, tasksById]);
+    return tasksById.get(activeThreadTaskId);
+  }, [activeThreadTaskId, tasksById]);
 
   const activeLiveTaskFingerprint = buildTaskFingerprint(activeLiveTask);
 
-  // Keep deliverables hydrated for the active task thread even when its right-pane card is collapsed,
-  // so open clarifications and planVersion remain visible in the chat workspace.
+  // Keep deliverables hydrated for the active task thread even when its right-pane card is collapsed
+  // or when the task falls outside overview.tasks, refreshing on every live refresh cycle.
   useEffect(() => {
-    const threadTaskId =
-      activeThread?.kind === 'task' && activeThread.taskId !== null ? activeThread.taskId : null;
-    if (threadTaskId === null || threadTaskId === selectedTaskId || token.trim().length === 0) {
+    if (
+      activeThreadTaskId === null ||
+      activeThreadTaskId === selectedTaskId ||
+      token.trim().length === 0
+    ) {
+      activeThreadDeliverablesReqSeqRef.current += 1;
+      activeThreadDeliverablesAbortRef.current?.abort();
+      activeThreadDeliverablesAbortRef.current = null;
       return;
     }
     const gen = connectionGenRef.current;
+    const seq = ++activeThreadDeliverablesReqSeqRef.current;
     activeThreadDeliverablesAbortRef.current?.abort();
     const controller = new AbortController();
     activeThreadDeliverablesAbortRef.current = controller;
 
-    void fetchTaskDeliverablesUser(token, threadTaskId, controller.signal)
+    void fetchTaskDeliverablesUser(token, activeThreadTaskId, controller.signal)
       .then((data) => {
-        if (gen !== connectionGenRef.current || controller.signal.aborted) {
+        if (
+          gen !== connectionGenRef.current ||
+          seq !== activeThreadDeliverablesReqSeqRef.current ||
+          controller.signal.aborted
+        ) {
           return;
         }
         setDeliverablesByTask((prev) => ({
           ...prev,
-          [threadTaskId]: data,
+          [activeThreadTaskId]: data,
         }));
+        if (
+          activeThreadRef.current?.kind === 'task' &&
+          activeThreadRef.current.taskId === activeThreadTaskId
+        ) {
+          activeThreadTaskStatusRef.current = data.status;
+          setActiveThreadTaskStatus(data.status);
+          setActiveThreadTaskBusinessStatus(data.businessStatus);
+        }
       })
       .catch((err: unknown) => {
-        if (gen !== connectionGenRef.current || controller.signal.aborted || isAbortException(err)) {
+        if (
+          gen !== connectionGenRef.current ||
+          seq !== activeThreadDeliverablesReqSeqRef.current ||
+          controller.signal.aborted ||
+          isAbortException(err)
+        ) {
           return;
         }
         if (err instanceof OpcApiError && err.status === 401) {
@@ -1860,11 +2016,13 @@ export function FounderWorkspace({
     };
   }, [
     activeLiveTaskFingerprint,
-    activeThread?.kind,
-    activeThread?.taskId,
+    activeThreadTaskId,
     connectionGenRef,
     onUnauthorized,
+    overviewEventSeq,
+    overviewRefreshSeq,
     selectedTaskId,
+    tasks,
     token,
   ]);
 
@@ -2371,7 +2529,7 @@ export function FounderWorkspace({
   );
 
   const handleSendChat = useCallback(
-    async (rawText: string): Promise<void> => {
+    async (rawText: string, focusTaskIdOverride?: string): Promise<void> => {
       const trimmed = rawText.trim();
       const hasUploading = pendingUploadsRef.current.some((item) => item.status === 'uploading');
       const readyUploadItems = pendingUploadsRef.current.filter(
@@ -2476,8 +2634,12 @@ export function FounderWorkspace({
 
       const activeFocus = focusedReviewRef.current;
       const fallbackTaskFocus =
-        activeFocus === null && targetThread?.kind === 'task' && targetThread.taskId !== null
-          ? targetThread.taskId
+        activeFocus === null
+          ? focusTaskIdOverride !== undefined && focusTaskIdOverride.trim().length > 0
+            ? focusTaskIdOverride.trim()
+            : targetThread?.kind === 'task' && targetThread.taskId !== null
+              ? targetThread.taskId
+              : undefined
           : undefined;
       const attachmentIds = readyAttachments.map((att) => att.attachmentId);
 
@@ -2515,6 +2677,17 @@ export function FounderWorkspace({
         let resolvedProposalId =
           res.proposalId ?? (publicProposal !== null ? newIdempotencyKey() : undefined);
         let resolvedDispatch: PublicDispatchSnapshotDto | undefined;
+        let resolvedCanDispatch: boolean | undefined =
+          res.canDispatch === false ||
+          res.publicProposal?.canDispatch === false ||
+          res.proposal?.canDispatch === false
+            ? false
+            : (res.publicProposal?.canDispatch ?? res.proposal?.canDispatch ?? res.canDispatch);
+        let resolvedCapabilityBlockers = mergeCapabilityBlockers(
+          res.capabilityBlockers,
+          res.publicProposal?.capabilityBlockers,
+          res.proposal?.capabilityBlockers,
+        );
 
         // If the server persisted a proposal message without returning proposalId in the chat payload,
         // sync the authoritative messageId/proposalId from the thread messages endpoint before exposing the card.
@@ -2545,6 +2718,20 @@ export function FounderWorkspace({
               if (matchedMsg.dispatch !== undefined) {
                 resolvedDispatch = matchedMsg.dispatch;
               }
+              if (
+                matchedMsg.canDispatch === false ||
+                matchedMsg.proposal?.canDispatch === false
+              ) {
+                resolvedCanDispatch = false;
+              } else if (resolvedCanDispatch === undefined) {
+                resolvedCanDispatch =
+                  matchedMsg.proposal?.canDispatch ?? matchedMsg.canDispatch;
+              }
+              resolvedCapabilityBlockers = mergeCapabilityBlockers(
+                resolvedCapabilityBlockers,
+                matchedMsg.capabilityBlockers,
+                matchedMsg.proposal?.capabilityBlockers,
+              );
             }
             threadAttachmentsRef.current = synced.threadAttachments;
             setThreadAttachments(synced.threadAttachments);
@@ -2582,8 +2769,9 @@ export function FounderWorkspace({
           ...(res.planRevision !== undefined && res.planRevision !== null
             ? { planRevision: res.planRevision }
             : {}),
-          ...(res.capabilityBlockers !== undefined && res.capabilityBlockers.length > 0
-            ? { capabilityBlockers: [...res.capabilityBlockers] }
+          ...(resolvedCanDispatch !== undefined ? { canDispatch: resolvedCanDispatch } : {}),
+          ...(resolvedCapabilityBlockers.length > 0
+            ? { capabilityBlockers: resolvedCapabilityBlockers }
             : {}),
           ...(res.taskControlSuggestion !== undefined && res.taskControlSuggestion !== null
             ? { taskControlSuggestion: res.taskControlSuggestion }
@@ -2854,6 +3042,17 @@ export function FounderWorkspace({
       }
 
       const proposalId = turn.proposalId;
+      if (isProposalTurnBlocked(turn)) {
+        setDraftErrorByProposal((prev) => ({
+          ...prev,
+          [proposalId]: {
+            message:
+              '当前方案存在不可用能力或角色缺口，禁止直接派发，请先按替代建议生成可执行方案后再确认。',
+            retryable: false,
+          },
+        }));
+        return;
+      }
       const draft = turn.draft;
       const trimmedTitle = draft.title.trim();
       const trimmedGoal = draft.goal.trim();
@@ -2913,6 +3112,19 @@ export function FounderWorkspace({
 
   const handleRetryServerDispatch = useCallback(
     async (turn: ChatTurnItem): Promise<void> => {
+      if (isProposalTurnBlocked(turn)) {
+        if (turn.proposalId !== undefined) {
+          setDraftErrorByProposal((prev) => ({
+            ...prev,
+            [turn.proposalId!]: {
+              message:
+                '当前方案存在不可用能力或角色缺口，禁止直接派发，请先按替代建议生成可执行方案后再确认。',
+              retryable: false,
+            },
+          }));
+        }
+        return;
+      }
       if (turn.dispatch === undefined) {
         await handleConfirmProposal(turn);
         return;
@@ -3120,6 +3332,16 @@ export function FounderWorkspace({
   const handleApproveDecision = useCallback(
     async (item: PendingApprovalDto): Promise<void> => {
       if (approvingId !== null) {
+        return;
+      }
+      if (item.businessPreview?.incomplete === true) {
+        const missingList = item.businessPreview.missingTerms ?? [];
+        const missingSuffix =
+          missingList.length > 0 ? `（缺失条款：${missingList.join('、')}）` : '';
+        setApprovalFeedback({
+          tone: 'warn',
+          text: `该审批缺少可核验的关键条款${missingSuffix}，禁止从此卡片一键批准，请先核实或退回重提。`,
+        });
         return;
       }
       if (item.reviewRef === undefined || item.reviewRef.trim().length === 0) {
@@ -3579,6 +3801,50 @@ export function FounderWorkspace({
     ],
   );
 
+  const handleRequestFreshRevisionPreview = useCallback(
+    (turn: ChatTurnItem, targetTaskId: string | null): void => {
+      const rev = turn.planRevision;
+      if (rev === undefined || rev === null) {
+        return;
+      }
+      const summaryExcerpt = rev.summary.trim();
+      const prompt =
+        summaryExcerpt.length > 0
+          ? `当前计划已更新，请基于最新计划版本重新生成「${summaryExcerpt}」的方案变更预览。`
+          : '当前计划已更新，请基于最新计划版本重新生成最新的方案变更预览。';
+      if (targetTaskId !== null) {
+        setSelectedTaskId(targetTaskId);
+      }
+      const hasUploading = pendingUploadsRef.current.some((item) => item.status === 'uploading');
+      if (session !== null && session.canUseFounderDesk && !sendingChat && !hasUploading) {
+        void handleSendChat(prompt, targetTaskId ?? undefined);
+        return;
+      }
+      setComposerText(prompt);
+      composerInputRef.current?.focus();
+    },
+    [handleSendChat, sendingChat, session],
+  );
+
+  const handleRequestAlternativeProposal = useCallback(
+    (turn: ChatTurnItem): void => {
+      const blockers = turn.capabilityBlockers ?? [];
+      const altSnippets = blockers.flatMap((b) => getCapabilityBlockerAlternatives(b)).slice(0, 3);
+      const prompt =
+        altSnippets.length > 0
+          ? `请避开当前不可用的能力，结合替代建议（${altSnippets.join('；')}）重新生成一份可直接派发执行的可行方案。`
+          : '请避开当前不可用的工具或角色能力，重新生成一份当前可直接派发执行的可行替代方案。';
+      const hasUploading = pendingUploadsRef.current.some((item) => item.status === 'uploading');
+      if (session !== null && session.canUseFounderDesk && !sendingChat && !hasUploading) {
+        void handleSendChat(prompt, turn.focusTaskId);
+        return;
+      }
+      setComposerText(prompt);
+      composerInputRef.current?.focus();
+    },
+    [handleSendChat, sendingChat, session],
+  );
+
   const handleApplyPlanRevision = useCallback(
     async (turn: ChatTurnItem): Promise<void> => {
       const revision = turn.planRevision;
@@ -3594,15 +3860,44 @@ export function FounderWorkspace({
         return;
       }
 
-      const targetTaskId =
-        turn.focusTaskId ??
-        (activeThreadRef.current?.kind === 'task' ? activeThreadRef.current.taskId : null) ??
-        selectedTaskId;
+      const targetTaskId = resolveRevisionTargetTaskId(
+        revision,
+        turn.focusTaskId,
+        activeThreadRef.current?.kind === 'task' ? activeThreadRef.current.taskId : null,
+        selectedTaskId,
+      );
 
-      if (targetTaskId === null || targetTaskId.trim().length === 0) {
+      if (targetTaskId === null) {
         setReplanErrorByTurnId((prev) => ({
           ...prev,
           [turn.id]: '未定位到需要调整的任务，请先点击右侧对应任务或进入该任务会话。',
+        }));
+        return;
+      }
+
+      if (!hasValidRevisionBaseVersions(revision)) {
+        setStaleReplanByTurnId((prev) => ({
+          ...prev,
+          [turn.id]: true,
+        }));
+        setReplanErrorByTurnId((prev) => ({
+          ...prev,
+          [turn.id]: '该方案变更建议基于旧版本生成，当前计划已更新，请重新生成最新变更预览',
+        }));
+        return;
+      }
+
+      const loadedDeliverable = deliverablesByTaskRef.current[targetTaskId];
+      const loadedTask = tasksById.get(targetTaskId);
+      const currentPlanVersion = loadedDeliverable?.planVersion ?? loadedTask?.planVersion;
+      if (currentPlanVersion !== undefined && currentPlanVersion !== revision.basePlanVersion) {
+        setStaleReplanByTurnId((prev) => ({
+          ...prev,
+          [turn.id]: true,
+        }));
+        setReplanErrorByTurnId((prev) => ({
+          ...prev,
+          [turn.id]: '该方案变更建议基于旧版本生成，当前计划已更新，请重新生成最新变更预览',
         }));
         return;
       }
@@ -3624,51 +3919,23 @@ export function FounderWorkspace({
         return next;
       });
 
-      try {
-        let expectedVersion: number;
-        let expectedPlanVersion: number;
-        try {
-          const freshDeliverable = await fetchTaskDeliverablesUser(
-            currentToken,
-            targetTaskId,
-            controller.signal,
-          );
-          if (gen !== connectionGenRef.current || controller.signal.aborted) {
-            return;
-          }
-          setDeliverablesByTask((prev) => ({
-            ...prev,
-            [targetTaskId]: freshDeliverable,
-          }));
-          expectedVersion = freshDeliverable.version;
-          expectedPlanVersion = freshDeliverable.planVersion ?? 1;
-        } catch (fetchErr: unknown) {
-          if (isAbortException(fetchErr) || controller.signal.aborted) {
-            return;
-          }
-          if (fetchErr instanceof OpcApiError && fetchErr.status === 401) {
-            onUnauthorized(gen);
-            return;
-          }
-          const fallbackTask = tasksById.get(targetTaskId);
-          const fallbackDeliverable = deliverablesByTaskRef.current[targetTaskId];
-          if (fallbackDeliverable !== undefined) {
-            expectedVersion = fallbackDeliverable.version;
-            expectedPlanVersion = fallbackDeliverable.planVersion ?? 1;
-          } else if (fallbackTask !== undefined) {
-            expectedVersion = fallbackTask.version;
-            expectedPlanVersion = fallbackTask.planVersion ?? 1;
-          } else {
-            throw fetchErr;
-          }
-        }
+      const trimmedRevisionId =
+        revision.revisionId !== undefined && revision.revisionId.trim().length > 0
+          ? revision.revisionId.trim()
+          : undefined;
+      const deterministicIdempotencyKey =
+        trimmedRevisionId !== undefined
+          ? `replan-rev:${trimmedRevisionId}`
+          : `replan-turn:${turn.id}:v${revision.baseTaskVersion}:p${revision.basePlanVersion}`;
 
+      try {
         const res = await replanTaskInDeskApi(
           currentToken,
           targetTaskId,
           {
-            expectedVersion,
-            expectedPlanVersion,
+            ...(trimmedRevisionId !== undefined ? { revisionId: trimmedRevisionId } : {}),
+            expectedVersion: revision.baseTaskVersion,
+            expectedPlanVersion: revision.basePlanVersion,
             changeSummary: revision.summary,
             ...(revision.newGoal !== undefined && revision.newGoal !== null
               ? { newGoal: revision.newGoal }
@@ -3686,7 +3953,7 @@ export function FounderWorkspace({
             ...(revision.willInvalidateApprovals !== undefined
               ? { invalidateAllPendingApprovals: revision.willInvalidateApprovals }
               : {}),
-            idempotencyKey: newIdempotencyKey(),
+            idempotencyKey: deterministicIdempotencyKey,
           },
           controller.signal,
         );
@@ -3703,6 +3970,14 @@ export function FounderWorkspace({
             invalidatedApprovalsCount: invalidatedCount,
           },
         }));
+        setStaleReplanByTurnId((prev) => {
+          if (!(turn.id in prev)) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[turn.id];
+          return next;
+        });
         setTaskFilter('all');
         setSelectedTaskId(targetTaskId);
         setTaskNoticeByTask((prev) => ({
@@ -3735,10 +4010,14 @@ export function FounderWorkspace({
           onUnauthorized(gen);
           return;
         }
-        if (err instanceof OpcApiError && err.status === 409 && err.code === 'CONFLICT_CAS') {
+        if (err instanceof OpcApiError && (err.status === 409 || err.code === 'CONFLICT_CAS')) {
+          setStaleReplanByTurnId((prev) => ({
+            ...prev,
+            [turn.id]: true,
+          }));
           setReplanErrorByTurnId((prev) => ({
             ...prev,
-            [turn.id]: '任务状态刚刚更新，已为你刷新最新版本，可再次点击确认更新计划。',
+            [turn.id]: '该方案变更建议基于旧版本生成，当前计划已更新，请重新生成最新变更预览',
           }));
           await Promise.all([loadTaskDeliverables(targetTaskId, true), onRefreshOverview()]);
           return;
@@ -5135,19 +5414,24 @@ export function FounderWorkspace({
                         <span className="pill pill-crimson fw-mini-badge">能力缺口与替代建议</span>
                       </div>
                       <div className="fw-blocker-list">
-                        {turn.capabilityBlockers.map((blocker, bIdx) => (
-                          <div key={`${turn.id}-blk-${bIdx}`} className="fw-blocker-item">
-                            <div className="fw-blocker-cap">{blocker.capability}</div>
-                            <div className="fw-blocker-row">
-                              <span className="founder-detail-label">受阻原因：</span>
-                              <span>{blocker.reason}</span>
+                        {turn.capabilityBlockers.map((blocker, bIdx) => {
+                          const altList = getCapabilityBlockerAlternatives(blocker);
+                          return (
+                            <div key={`${turn.id}-blk-${bIdx}`} className="fw-blocker-item">
+                              <div className="fw-blocker-cap">{blocker.capability}</div>
+                              <div className="fw-blocker-row">
+                                <span className="founder-detail-label">受阻原因：</span>
+                                <span>{blocker.reason}</span>
+                              </div>
+                              {altList.length > 0 && (
+                                <div className="fw-blocker-row">
+                                  <span className="founder-detail-label">替代建议：</span>
+                                  <span>{altList.join('；')}</span>
+                                </div>
+                              )}
                             </div>
-                            <div className="fw-blocker-row">
-                              <span className="founder-detail-label">替代建议：</span>
-                              <span>{blocker.alternative}</span>
-                            </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     </div>
                   )}
@@ -5246,10 +5530,27 @@ export function FounderWorkspace({
                       const applied = appliedReplanByTurnId[turn.id];
                       const replanError = replanErrorByTurnId[turn.id];
                       const isApplying = replanningTurnId === turn.id;
-                      const revTaskId =
-                        turn.focusTaskId ??
-                        (activeThread?.kind === 'task' ? activeThread.taskId : null) ??
-                        selectedTaskId;
+                      const revTaskId = resolveRevisionTargetTaskId(
+                        rev,
+                        turn.focusTaskId,
+                        activeThread?.kind === 'task' ? activeThread.taskId : null,
+                        selectedTaskId,
+                      );
+                      const hasValidBaseVersions = hasValidRevisionBaseVersions(rev);
+                      const loadedDeliverable =
+                        revTaskId !== null ? deliverablesByTask[revTaskId] : undefined;
+                      const loadedTask = revTaskId !== null ? tasksById.get(revTaskId) : undefined;
+                      const currentPlanVersion =
+                        loadedDeliverable?.planVersion ?? loadedTask?.planVersion;
+                      const hasPlanVersionMismatch =
+                        hasValidBaseVersions &&
+                        currentPlanVersion !== undefined &&
+                        rev.basePlanVersion !== currentPlanVersion;
+                      const isStaleRevision =
+                        applied === undefined &&
+                        (!hasValidBaseVersions ||
+                          hasPlanVersionMismatch ||
+                          staleReplanByTurnId[turn.id] === true);
                       const removedKeys = [
                         ...rev.cancelStepKeys,
                         ...(rev.supersedeStepKeys ?? []),
@@ -5257,13 +5558,20 @@ export function FounderWorkspace({
 
                       return (
                         <div
-                          className="fw-revision-card"
+                          className={`fw-revision-card ${
+                            isStaleRevision ? 'fw-revision-card-stale' : ''
+                          }`}
                           role="region"
                           aria-label="方案变更确认"
                         >
                           <div className="founder-proposal-header">
                             <div className="fw-proposal-header-left">
                               <span className="founder-proposal-badge">方案变更确认</span>
+                              {hasValidBaseVersions && (
+                                <span className="pill pill-muted fw-mini-badge">
+                                  基于方案 v{rev.basePlanVersion}
+                                </span>
+                              )}
                               {rev.addedDimensions !== undefined &&
                                 rev.addedDimensions.length > 0 &&
                                 rev.addedDimensions.map((dim, dIdx) => (
@@ -5279,6 +5587,8 @@ export function FounderWorkspace({
                               <span className="pill pill-emerald">
                                 已升级至方案 v{applied.planVersion}
                               </span>
+                            ) : isStaleRevision ? (
+                              <span className="pill pill-crimson">版本已过期</span>
                             ) : (
                               <span className="pill pill-amber">待确认变更</span>
                             )}
@@ -5380,7 +5690,37 @@ export function FounderWorkspace({
                             )}
                           </div>
 
-                          {replanError !== undefined && (
+                          {isStaleRevision && (
+                            <div className="fw-revision-stale-box" role="alert">
+                              <div className="fw-revision-stale-copy">
+                                <span>
+                                  该方案变更建议基于旧版本生成，当前计划已更新，请重新生成最新变更预览
+                                </span>
+                                {hasPlanVersionMismatch ? (
+                                  <span className="fw-revision-stale-meta">
+                                    （建议基线：方案 v{rev.basePlanVersion} · 当前：方案 v
+                                    {currentPlanVersion}）
+                                  </span>
+                                ) : !hasValidBaseVersions ? (
+                                  <span className="fw-revision-stale-meta">
+                                    （历史建议卡片缺少基线版本绑定）
+                                  </span>
+                                ) : null}
+                              </div>
+                              <div className="fw-revision-stale-actions">
+                                <button
+                                  type="button"
+                                  className="btn btn-primary btn-sm"
+                                  disabled={!canUseDesk || sendingChat}
+                                  onClick={() => handleRequestFreshRevisionPreview(turn, revTaskId)}
+                                >
+                                  重新生成最新变更预览
+                                </button>
+                              </div>
+                            </div>
+                          )}
+
+                          {replanError !== undefined && !isStaleRevision && (
                             <div className="banner-warn">{replanError}</div>
                           )}
 
@@ -5400,7 +5740,8 @@ export function FounderWorkspace({
                                   replanningTurnId !== null ||
                                   companyStopped ||
                                   !canUseDesk ||
-                                  revTaskId === null
+                                  revTaskId === null ||
+                                  isStaleRevision
                                 }
                                 onClick={() => void handleApplyPlanRevision(turn)}
                               >
@@ -5459,313 +5800,422 @@ export function FounderWorkspace({
                     </div>
                   )}
 
-                  {turn.proposalId !== undefined && (turn.draft !== undefined || dispatch !== undefined) && (
-                    <div className="founder-proposal-card">
-                      <div className="founder-proposal-header">
-                        <div className="fw-proposal-header-left">
-                          <span className="founder-proposal-badge">需求确认卡</span>
-                          {dispatch === undefined && proposalCandidateAttachmentIds.length > 0 && (
-                            <span className="pill pill-sky fw-proposal-attach-pill">
-                              将自动附带 {proposalCandidateAttachmentIds.length} 个已上传素材
-                            </span>
-                          )}
-                          {dispatch !== undefined && dispatch.attachmentIds.length > 0 && (
-                            <span className="pill pill-muted fw-proposal-attach-pill">
-                              已附带 {dispatch.attachmentIds.length} 个素材
-                            </span>
-                          )}
-                        </div>
+                  {turn.proposalId !== undefined &&
+                    (turn.draft !== undefined || dispatch !== undefined) && (() => {
+                      const proposalBlockers = turn.capabilityBlockers ?? [];
+                      const isProposalBlocked = isProposalTurnBlocked(turn);
+                      const isNotYetDispatched = dispatch === undefined || dispatch.phase !== 'DISPATCHED';
 
-                        {dispatch !== undefined && dispatch.phase === 'DISPATCHED' && (
-                          <span
-                            className={`pill ${
-                              liveLinkedTask !== undefined
-                                ? getTaskBusinessBadge(liveLinkedTask).pillClass
-                                : getDispatchedCardBadge(dispatch.taskStatus).pillClass
-                            }`}
-                          >
-                            {liveLinkedTask !== undefined
-                              ? liveLinkedTask.status === 'READY'
-                                ? '已派发，等待 AI 接单'
-                                : getTaskBusinessBadge(liveLinkedTask).label
-                              : getDispatchedCardBadge(dispatch.taskStatus).label}
-                          </span>
-                        )}
-                        {dispatch !== undefined &&
-                          dispatch.phase !== 'DISPATCHED' &&
-                          (confirmingProposalId === turn.proposalId ? (
-                            <span className="pill pill-sky">正在交办...</span>
-                          ) : (
-                            <span className="pill pill-amber">派发待继续</span>
-                          ))}
-                      </div>
-
-                      {dispatch !== undefined ? (
-                        <div className="founder-proposal-locked">
-                          <div className="founder-locked-row">
-                            <span className="founder-locked-label">任务名称</span>
-                            <strong>{dispatch.publicProposal.title}</strong>
-                          </div>
-                          <div className="founder-locked-row">
-                            <span className="founder-locked-label">核心目标</span>
-                            <div>{dispatch.publicProposal.goal}</div>
-                          </div>
-                          <div className="founder-locked-row">
-                            <span className="founder-locked-label">执行强度</span>
-                            <span>{INTENSITY_LABELS[dispatch.publicProposal.intensity]}</span>
-                          </div>
-                          {dispatch.publicProposal.acceptanceCriteria.length > 0 && (
-                            <div className="founder-locked-row">
-                              <span className="founder-locked-label">验收标准</span>
-                              <ul className="founder-criteria-list">
-                                {dispatch.publicProposal.acceptanceCriteria.map((item, idx) => (
-                                  <li key={`${dispatch.proposalId}-ac-${idx}`}>{item}</li>
-                                ))}
-                              </ul>
-                            </div>
-                          )}
-                          <div className="founder-locked-row">
-                            <span className="founder-locked-label">执行步骤</span>
-                            <ol className="founder-step-preview-list">
-                              {dispatch.publicProposal.steps.map((step, idx) => (
-                                <li key={`${dispatch.proposalId}-step-${idx}`}>{step.title}</li>
-                              ))}
-                            </ol>
-                          </div>
-
-                          {dispatch.phase !== 'DISPATCHED' && (
-                            <div className="banner-warn">
-                              {draftError?.message ??
-                                dispatch.lastPublicError ??
-                                '上次派发尚未完成，可点击下方按钮安全重试，不会重复创建任务。'}
-                            </div>
-                          )}
-
-                          <div className="founder-proposal-actions">
-                            {dispatch.phase === 'DISPATCHED' && dispatch.taskId !== null && (
-                              <button
-                                type="button"
-                                className="btn btn-primary btn-sm"
-                                onClick={() => {
-                                  if (dispatch.taskId !== null) {
-                                    handleOpenTaskAndThread(
-                                      dispatch.taskId,
-                                      dispatch.taskThreadId,
-                                    );
-                                  }
-                                }}
-                              >
-                                查看任务并进入会话
-                              </button>
-                            )}
-                            {dispatch.phase !== 'DISPATCHED' && (
-                              <button
-                                type="button"
-                                className="btn btn-primary"
-                                disabled={
-                                  confirmingProposalId !== null || companyStopped || !canUseDesk
-                                }
-                                onClick={() => void handleRetryServerDispatch(turn)}
-                              >
-                                {confirmingProposalId === turn.proposalId
-                                  ? '正在重试派发...'
-                                  : '重试派发'}
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      ) : turn.draft !== undefined ? (
-                        <div className="founder-proposal-editor">
-                          <label className="founder-form-field">
-                            <span>任务名称</span>
-                            <input
-                              type="text"
-                              value={turn.draft.title}
-                              disabled={confirmingProposalId !== null || !canUseDesk}
-                              onChange={(e) =>
-                                updateProposalDraft(turn.id, (curr) => ({
-                                  ...curr,
-                                  title: e.target.value,
-                                }))
-                              }
-                            />
-                          </label>
-
-                          <label className="founder-form-field">
-                            <span>核心目标</span>
-                            <textarea
-                              rows={2}
-                              value={turn.draft.goal}
-                              disabled={confirmingProposalId !== null || !canUseDesk}
-                              onChange={(e) =>
-                                updateProposalDraft(turn.id, (curr) => ({
-                                  ...curr,
-                                  goal: e.target.value,
-                                }))
-                              }
-                            />
-                          </label>
-
-                          <label className="founder-form-field">
-                            <span>验收标准（每行一条）</span>
-                            <textarea
-                              rows={3}
-                              value={turn.draft.acceptanceCriteriaText}
-                              disabled={confirmingProposalId !== null || !canUseDesk}
-                              onChange={(e) =>
-                                updateProposalDraft(turn.id, (curr) => ({
-                                  ...curr,
-                                  acceptanceCriteriaText: e.target.value,
-                                }))
-                              }
-                            />
-                          </label>
-
-                          <label className="founder-form-field founder-form-field-compact">
-                            <span>执行强度</span>
-                            <select
-                              value={turn.draft.intensity}
-                              disabled={confirmingProposalId !== null || !canUseDesk}
-                              onChange={(e) => {
-                                const nextIntensity = e.target.value as ProposalIntensity;
-                                updateProposalDraft(turn.id, (curr) => ({
-                                  ...curr,
-                                  intensity: nextIntensity,
-                                  steps: curr.steps.map((step) =>
-                                    step.intensity === undefined ||
-                                    step.intensity === curr.intensity
-                                      ? { ...step, intensity: nextIntensity }
-                                      : step,
-                                  ),
-                                }));
-                              }}
-                            >
-                              <option value="light">轻量快速</option>
-                              <option value="standard">标准均衡</option>
-                              <option value="deep">深度分析</option>
-                            </select>
-                          </label>
-
-                          <div className="founder-form-field">
-                            <div className="founder-steps-header">
-                              <span>执行步骤</span>
-                              {turn.draft.steps.length < 5 && (
-                                <button
-                                  type="button"
-                                  className="btn btn-sm"
-                                  disabled={confirmingProposalId !== null || !canUseDesk}
-                                  onClick={() =>
-                                    updateProposalDraft(turn.id, (curr) => ({
-                                      ...curr,
-                                      steps: [
-                                        ...curr.steps,
-                                        {
-                                          title: '',
-                                          intensity: curr.intensity,
-                                          dependsOnStepIndexes:
-                                            curr.steps.length > 0 ? [curr.steps.length - 1] : [],
-                                        },
-                                      ],
-                                    }))
-                                  }
-                                >
-                                  + 添加步骤
-                                </button>
+                      return (
+                        <div
+                          className={`founder-proposal-card ${
+                            isProposalBlocked && isNotYetDispatched
+                              ? 'fw-proposal-card-blocked'
+                              : ''
+                          }`}
+                        >
+                          <div className="founder-proposal-header">
+                            <div className="fw-proposal-header-left">
+                              <span className="founder-proposal-badge">需求确认卡</span>
+                              {dispatch === undefined && proposalCandidateAttachmentIds.length > 0 && (
+                                <span className="pill pill-sky fw-proposal-attach-pill">
+                                  将自动附带 {proposalCandidateAttachmentIds.length} 个已上传素材
+                                </span>
+                              )}
+                              {dispatch !== undefined && dispatch.attachmentIds.length > 0 && (
+                                <span className="pill pill-muted fw-proposal-attach-pill">
+                                  已附带 {dispatch.attachmentIds.length} 个素材
+                                </span>
                               )}
                             </div>
 
-                            <div className="founder-step-inputs">
-                              {turn.draft.steps.map((step, stepIndex) => (
-                                <div
-                                  key={`${turn.id}-edit-step-${stepIndex}`}
-                                  className="founder-step-input-row"
-                                >
-                                  <span className="founder-step-num">{stepIndex + 1}</span>
-                                  <input
-                                    type="text"
-                                    placeholder={`步骤 ${stepIndex + 1} 内容`}
-                                    value={step.title}
-                                    disabled={confirmingProposalId !== null || !canUseDesk}
-                                    onChange={(e) =>
-                                      updateProposalDraft(turn.id, (curr) => ({
-                                        ...curr,
-                                        steps: curr.steps.map((s, i) =>
-                                          i === stepIndex ? { ...s, title: e.target.value } : s,
-                                        ),
-                                      }))
+                            {dispatch !== undefined && dispatch.phase === 'DISPATCHED' && (
+                              <span
+                                className={`pill ${
+                                  liveLinkedTask !== undefined
+                                    ? getTaskBusinessBadge(liveLinkedTask).pillClass
+                                    : getDispatchedCardBadge(dispatch.taskStatus).pillClass
+                                }`}
+                              >
+                                {liveLinkedTask !== undefined
+                                  ? liveLinkedTask.status === 'READY'
+                                    ? '已派发，等待 AI 接单'
+                                    : getTaskBusinessBadge(liveLinkedTask).label
+                                  : getDispatchedCardBadge(dispatch.taskStatus).label}
+                              </span>
+                            )}
+                            {dispatch === undefined && isProposalBlocked && (
+                              <span className="pill pill-crimson">能力受阻 · 暂不可派发</span>
+                            )}
+                            {dispatch !== undefined &&
+                              dispatch.phase !== 'DISPATCHED' &&
+                              (isProposalBlocked ? (
+                                <span className="pill pill-crimson">能力受阻 · 暂不可派发</span>
+                              ) : confirmingProposalId === turn.proposalId ? (
+                                <span className="pill pill-sky">正在交办...</span>
+                              ) : (
+                                <span className="pill pill-amber">派发待继续</span>
+                              ))}
+                          </div>
+
+                          {dispatch !== undefined ? (
+                            <div className="founder-proposal-locked">
+                              <div className="founder-locked-row">
+                                <span className="founder-locked-label">任务名称</span>
+                                <strong>{dispatch.publicProposal.title}</strong>
+                              </div>
+                              <div className="founder-locked-row">
+                                <span className="founder-locked-label">核心目标</span>
+                                <div>{dispatch.publicProposal.goal}</div>
+                              </div>
+                              <div className="founder-locked-row">
+                                <span className="founder-locked-label">执行强度</span>
+                                <span>{INTENSITY_LABELS[dispatch.publicProposal.intensity]}</span>
+                              </div>
+                              {dispatch.publicProposal.acceptanceCriteria.length > 0 && (
+                                <div className="founder-locked-row">
+                                  <span className="founder-locked-label">验收标准</span>
+                                  <ul className="founder-criteria-list">
+                                    {dispatch.publicProposal.acceptanceCriteria.map((item, idx) => (
+                                      <li key={`${dispatch.proposalId}-ac-${idx}`}>{item}</li>
+                                    ))}
+                                  </ul>
+                                </div>
+                              )}
+                              <div className="founder-locked-row">
+                                <span className="founder-locked-label">执行步骤</span>
+                                <ol className="founder-step-preview-list">
+                                  {dispatch.publicProposal.steps.map((step, idx) => (
+                                    <li key={`${dispatch.proposalId}-step-${idx}`}>{step.title}</li>
+                                  ))}
+                                </ol>
+                              </div>
+
+                              {isProposalBlocked && dispatch.phase !== 'DISPATCHED' && (
+                                <div className="fw-proposal-blocker-notice" role="alert">
+                                  <div className="fw-proposal-blocker-head">
+                                    <span className="pill pill-crimson fw-mini-badge">
+                                      禁止直接派发
+                                    </span>
+                                    <span>
+                                      该方案依赖的工具、角色或能力当前不可用，请按替代建议生成可执行方案后再确认派发。
+                                    </span>
+                                  </div>
+                                  {proposalBlockers.length > 0 && (
+                                    <ul className="fw-proposal-blocker-list">
+                                      {proposalBlockers.map((blk, bIdx) => {
+                                        const altList = getCapabilityBlockerAlternatives(blk);
+                                        return (
+                                          <li key={`${turn.id}-prop-blk-locked-${bIdx}`}>
+                                            <strong>{blk.capability}</strong>：{blk.reason}
+                                            {altList.length > 0
+                                              ? `（替代建议：${altList.join('；')}）`
+                                              : ''}
+                                          </li>
+                                        );
+                                      })}
+                                    </ul>
+                                  )}
+                                  <div className="fw-proposal-blocker-actions">
+                                    <button
+                                      type="button"
+                                      className="btn btn-primary btn-sm"
+                                      disabled={!canUseDesk || sendingChat}
+                                      onClick={() => handleRequestAlternativeProposal(turn)}
+                                    >
+                                      按替代建议生成可执行方案
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+
+                              {dispatch.phase !== 'DISPATCHED' && !isProposalBlocked && (
+                                <div className="banner-warn">
+                                  {draftError?.message ??
+                                    dispatch.lastPublicError ??
+                                    '上次派发尚未完成，可点击下方按钮安全重试，不会重复创建任务。'}
+                                </div>
+                              )}
+
+                              <div className="founder-proposal-actions">
+                                {dispatch.phase === 'DISPATCHED' && dispatch.taskId !== null && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-primary btn-sm"
+                                    onClick={() => {
+                                      if (dispatch.taskId !== null) {
+                                        handleOpenTaskAndThread(
+                                          dispatch.taskId,
+                                          dispatch.taskThreadId,
+                                        );
+                                      }
+                                    }}
+                                  >
+                                    查看任务并进入会话
+                                  </button>
+                                )}
+                                {dispatch.phase !== 'DISPATCHED' && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-primary"
+                                    disabled={
+                                      confirmingProposalId !== null ||
+                                      companyStopped ||
+                                      !canUseDesk ||
+                                      isProposalBlocked
                                     }
-                                  />
-                                  {turn.draft !== undefined && turn.draft.steps.length > 1 && (
+                                    onClick={() => void handleRetryServerDispatch(turn)}
+                                  >
+                                    {confirmingProposalId === turn.proposalId
+                                      ? '正在重试派发...'
+                                      : '重试派发'}
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          ) : turn.draft !== undefined ? (
+                            <div className="founder-proposal-editor">
+                              <label className="founder-form-field">
+                                <span>任务名称</span>
+                                <input
+                                  type="text"
+                                  value={turn.draft.title}
+                                  disabled={confirmingProposalId !== null || !canUseDesk}
+                                  onChange={(e) =>
+                                    updateProposalDraft(turn.id, (curr) => ({
+                                      ...curr,
+                                      title: e.target.value,
+                                    }))
+                                  }
+                                />
+                              </label>
+
+                              <label className="founder-form-field">
+                                <span>核心目标</span>
+                                <textarea
+                                  rows={2}
+                                  value={turn.draft.goal}
+                                  disabled={confirmingProposalId !== null || !canUseDesk}
+                                  onChange={(e) =>
+                                    updateProposalDraft(turn.id, (curr) => ({
+                                      ...curr,
+                                      goal: e.target.value,
+                                    }))
+                                  }
+                                />
+                              </label>
+
+                              <label className="founder-form-field">
+                                <span>验收标准（每行一条）</span>
+                                <textarea
+                                  rows={3}
+                                  value={turn.draft.acceptanceCriteriaText}
+                                  disabled={confirmingProposalId !== null || !canUseDesk}
+                                  onChange={(e) =>
+                                    updateProposalDraft(turn.id, (curr) => ({
+                                      ...curr,
+                                      acceptanceCriteriaText: e.target.value,
+                                    }))
+                                  }
+                                />
+                              </label>
+
+                              <label className="founder-form-field founder-form-field-compact">
+                                <span>执行强度</span>
+                                <select
+                                  value={turn.draft.intensity}
+                                  disabled={confirmingProposalId !== null || !canUseDesk}
+                                  onChange={(e) => {
+                                    const nextIntensity = e.target.value as ProposalIntensity;
+                                    updateProposalDraft(turn.id, (curr) => ({
+                                      ...curr,
+                                      intensity: nextIntensity,
+                                      steps: curr.steps.map((step) =>
+                                        step.intensity === undefined ||
+                                        step.intensity === curr.intensity
+                                          ? { ...step, intensity: nextIntensity }
+                                          : step,
+                                      ),
+                                    }));
+                                  }}
+                                >
+                                  <option value="light">轻量快速</option>
+                                  <option value="standard">标准均衡</option>
+                                  <option value="deep">深度分析</option>
+                                </select>
+                              </label>
+
+                              <div className="founder-form-field">
+                                <div className="founder-steps-header">
+                                  <span>执行步骤</span>
+                                  {turn.draft.steps.length < 5 && (
                                     <button
                                       type="button"
                                       className="btn btn-sm"
                                       disabled={confirmingProposalId !== null || !canUseDesk}
                                       onClick={() =>
-                                        updateProposalDraft(turn.id, (curr) => {
-                                          const remaining = curr.steps
-                                            .filter((_, i) => i !== stepIndex)
-                                            .map((s) => ({
-                                              ...s,
-                                              dependsOnStepIndexes: s.dependsOnStepIndexes
-                                                .filter((dep) => dep !== stepIndex)
-                                                .map((dep) => (dep > stepIndex ? dep - 1 : dep)),
-                                            }));
-                                          return {
-                                            ...curr,
-                                            steps: remaining,
-                                          };
-                                        })
+                                        updateProposalDraft(turn.id, (curr) => ({
+                                          ...curr,
+                                          steps: [
+                                            ...curr.steps,
+                                            {
+                                              title: '',
+                                              intensity: curr.intensity,
+                                              dependsOnStepIndexes:
+                                                curr.steps.length > 0 ? [curr.steps.length - 1] : [],
+                                            },
+                                          ],
+                                        }))
                                       }
                                     >
-                                      删除
+                                      + 添加步骤
                                     </button>
                                   )}
                                 </div>
-                              ))}
-                            </div>
-                          </div>
 
-                          {draftError !== undefined && (
-                            <div className="banner-warn fw-proposal-error-banner">
-                              <span>{draftError.message}</span>
-                              {draftError.retryable && (
+                                <div className="founder-step-inputs">
+                                  {turn.draft.steps.map((step, stepIndex) => (
+                                    <div
+                                      key={`${turn.id}-edit-step-${stepIndex}`}
+                                      className="founder-step-input-row"
+                                    >
+                                      <span className="founder-step-num">{stepIndex + 1}</span>
+                                      <input
+                                        type="text"
+                                        placeholder={`步骤 ${stepIndex + 1} 内容`}
+                                        value={step.title}
+                                        disabled={confirmingProposalId !== null || !canUseDesk}
+                                        onChange={(e) =>
+                                          updateProposalDraft(turn.id, (curr) => ({
+                                            ...curr,
+                                            steps: curr.steps.map((s, i) =>
+                                              i === stepIndex ? { ...s, title: e.target.value } : s,
+                                            ),
+                                          }))
+                                        }
+                                      />
+                                      {turn.draft !== undefined && turn.draft.steps.length > 1 && (
+                                        <button
+                                          type="button"
+                                          className="btn btn-sm"
+                                          disabled={confirmingProposalId !== null || !canUseDesk}
+                                          onClick={() =>
+                                            updateProposalDraft(turn.id, (curr) => {
+                                              const remaining = curr.steps
+                                                .filter((_, i) => i !== stepIndex)
+                                                .map((s) => ({
+                                                  ...s,
+                                                  dependsOnStepIndexes: s.dependsOnStepIndexes
+                                                    .filter((dep) => dep !== stepIndex)
+                                                    .map((dep) =>
+                                                      dep > stepIndex ? dep - 1 : dep,
+                                                    ),
+                                                }));
+                                              return {
+                                                ...curr,
+                                                steps: remaining,
+                                              };
+                                            })
+                                          }
+                                        >
+                                          删除
+                                        </button>
+                                      )}
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+
+                              {isProposalBlocked && (
+                                <div className="fw-proposal-blocker-notice" role="alert">
+                                  <div className="fw-proposal-blocker-head">
+                                    <span className="pill pill-crimson fw-mini-badge">
+                                      禁止直接派发
+                                    </span>
+                                    <span>
+                                      当前方案存在服务端拦截的能力/工具/角色缺口，在生成可执行替代方案前无法派发执行。
+                                    </span>
+                                  </div>
+                                  {proposalBlockers.length > 0 && (
+                                    <ul className="fw-proposal-blocker-list">
+                                      {proposalBlockers.map((blk, bIdx) => {
+                                        const altList = getCapabilityBlockerAlternatives(blk);
+                                        return (
+                                          <li key={`${turn.id}-prop-blk-${bIdx}`}>
+                                            <strong>{blk.capability}</strong>：{blk.reason}
+                                            {altList.length > 0
+                                              ? `（替代建议：${altList.join('；')}）`
+                                              : ''}
+                                          </li>
+                                        );
+                                      })}
+                                    </ul>
+                                  )}
+                                  <div className="fw-proposal-blocker-actions">
+                                    <button
+                                      type="button"
+                                      className="btn btn-primary btn-sm"
+                                      disabled={!canUseDesk || sendingChat}
+                                      onClick={() => handleRequestAlternativeProposal(turn)}
+                                    >
+                                      按替代建议生成可执行方案
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+
+                              {draftError !== undefined && (
+                                <div className="banner-warn fw-proposal-error-banner">
+                                  <span>{draftError.message}</span>
+                                  {draftError.retryable && !isProposalBlocked && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-primary btn-sm"
+                                      disabled={
+                                        confirmingProposalId !== null ||
+                                        companyStopped ||
+                                        !canUseDesk
+                                      }
+                                      onClick={() => void handleConfirmProposal(turn)}
+                                    >
+                                      重试派发
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+
+                              <div className="founder-proposal-actions">
                                 <button
                                   type="button"
-                                  className="btn btn-primary btn-sm"
+                                  className="btn btn-emerald"
                                   disabled={
-                                    confirmingProposalId !== null || companyStopped || !canUseDesk
+                                    confirmingProposalId !== null ||
+                                    companyStopped ||
+                                    !canUseDesk ||
+                                    isProposalBlocked
                                   }
                                   onClick={() => void handleConfirmProposal(turn)}
                                 >
-                                  重试派发
+                                  {confirmingProposalId === turn.proposalId
+                                    ? '正在绑定并派发...'
+                                    : '确认并派发执行'}
                                 </button>
-                              )}
+                                {isProposalBlocked && (
+                                  <span className="founder-hint-muted">
+                                    请先生成可执行替代方案再派发
+                                  </span>
+                                )}
+                                {!isProposalBlocked && companyStopped && (
+                                  <span className="founder-hint-muted">
+                                    公司暂停期间暂不可交办新任务
+                                  </span>
+                                )}
+                              </div>
                             </div>
-                          )}
-
-                          <div className="founder-proposal-actions">
-                            <button
-                              type="button"
-                              className="btn btn-emerald"
-                              disabled={
-                                confirmingProposalId !== null || companyStopped || !canUseDesk
-                              }
-                              onClick={() => void handleConfirmProposal(turn)}
-                            >
-                              {confirmingProposalId === turn.proposalId
-                                ? '正在绑定并派发...'
-                                : '确认并派发执行'}
-                            </button>
-                            {companyStopped && (
-                              <span className="founder-hint-muted">
-                                公司暂停期间暂不可交办新任务
-                              </span>
-                            )}
-                          </div>
+                          ) : null}
                         </div>
-                      ) : null}
-                    </div>
-                  )}
+                      );
+                    })()}
                 </div>
               );
             })
@@ -6065,9 +6515,16 @@ export function FounderWorkspace({
                 const preview = item.businessPreview ?? null;
                 const previewKindBadge =
                   preview !== null ? formatApprovalPreviewKind(preview.kind) : null;
+                const isIncompletePreview = preview?.incomplete === true;
+                const missingTerms = preview?.missingTerms ?? [];
 
                 return (
-                  <div key={item.approvalId} className="founder-approval-item">
+                  <div
+                    key={item.approvalId}
+                    className={`founder-approval-item ${
+                      isIncompletePreview ? 'fw-approval-item-incomplete' : ''
+                    }`}
+                  >
                     <div className="founder-approval-copy">
                       {preview !== null ? (
                         <div className="fw-approval-preview">
@@ -6075,6 +6532,11 @@ export function FounderWorkspace({
                             {previewKindBadge !== null && (
                               <span className={`pill fw-mini-badge ${previewKindBadge.pillClass}`}>
                                 {previewKindBadge.label}
+                              </span>
+                            )}
+                            {isIncompletePreview && (
+                              <span className="pill pill-crimson fw-mini-badge">
+                                关键条款缺失
                               </span>
                             )}
                             <strong className="founder-approval-summary">{preview.title}</strong>
@@ -6101,6 +6563,21 @@ export function FounderWorkspace({
                               ))}
                             </div>
                           )}
+                          {isIncompletePreview && (
+                            <div className="fw-approval-incomplete-warn" role="alert">
+                              <div className="fw-approval-incomplete-text">
+                                {preview.kind === 'payment'
+                                  ? '该付款审批缺少可核验的关键条款（金额/币种/收款方），禁止从此卡片一键批准，请先核实或退回重提。'
+                                  : '该审批缺少可核验的关键条款，禁止从此卡片一键批准，请先核实或退回重提。'}
+                              </div>
+                              {missingTerms.length > 0 && (
+                                <div className="fw-approval-missing-terms">
+                                  <span className="fw-approval-field-label">缺失条款：</span>
+                                  <span>{missingTerms.join('、')}</span>
+                                </div>
+                              )}
+                            </div>
+                          )}
                         </div>
                       ) : (
                         <div className="founder-approval-summary">
@@ -6117,7 +6594,12 @@ export function FounderWorkspace({
                     <button
                       type="button"
                       className="btn btn-emerald btn-sm"
-                      disabled={approvingId !== null || companyStopped}
+                      disabled={approvingId !== null || companyStopped || isIncompletePreview}
+                      title={
+                        isIncompletePreview
+                          ? '该审批缺少可核验的关键条款，禁止从此卡片一键批准'
+                          : undefined
+                      }
                       onClick={() => void handleApproveDecision(item)}
                     >
                       {approvingId === item.approvalId ? '提交中...' : '同意执行'}

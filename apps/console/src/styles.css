@@ -3506,6 +3506,135 @@ th {
   line-height: 1.45;
 }
 
+.ops-create-task-error {
+  flex-basis: 100%;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  background: var(--crimson-bg);
+  border: 1px solid rgba(239, 68, 68, 0.5);
+  border-radius: 7px;
+  color: #fecaca;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.ops-create-task-error-text {
+  word-break: break-word;
+  flex: 1;
+}
+
+/* --- CrossVerify Guard Boxes: Stale Revision, Incomplete Approval, Capability Blocker --- */
+
+.fw-revision-card-stale {
+  border-color: rgba(245, 158, 11, 0.55);
+}
+
+.fw-revision-stale-box {
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.5);
+  border-radius: 7px;
+  padding: 9px 11px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.fw-revision-stale-copy {
+  flex: 1;
+  min-width: 200px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: #fde68a;
+  font-weight: 600;
+}
+
+.fw-revision-stale-meta {
+  font-weight: 400;
+  color: #fcd34d;
+}
+
+.fw-revision-stale-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.fw-approval-item-incomplete {
+  border-color: rgba(239, 68, 68, 0.48);
+}
+
+.fw-approval-incomplete-warn {
+  margin-top: 4px;
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.48);
+  border-radius: 7px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.fw-approval-incomplete-text {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.45;
+  color: #fecaca;
+}
+
+.fw-approval-missing-terms {
+  font-size: 12px;
+  line-height: 1.45;
+  color: #fde68a;
+}
+
+.fw-proposal-card-blocked {
+  border-color: rgba(239, 68, 68, 0.5);
+}
+
+.fw-proposal-blocker-notice {
+  background: rgba(239, 68, 68, 0.1);
+  border: 1px solid rgba(239, 68, 68, 0.46);
+  border-radius: 8px;
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.fw-proposal-blocker-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  font-weight: 600;
+  color: #fecaca;
+}
+
+.fw-proposal-blocker-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #e2e8f0;
+}
+
+.fw-proposal-blocker-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
 @media (max-width: 640px) {
   .fw-narrative-grid {
     grid-template-columns: 1fr;

@@ -3250,7 +3250,7 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
         const businessScope = optionalStringFlag(flags, 'business-scope');
         const stepKey = optionalStringFlag(flags, 'step-key') ?? 'step-1';
         const stepTitle = optionalStringFlag(flags, 'step-title') ?? title;
-        const rawTier = optionalStringFlag(flags, 'execution-tier') ?? 'T0';
+        const rawTier = optionalStringFlag(flags, 'execution-tier') ?? 'T1';
         if (!EXECUTION_TIERS.includes(rawTier as ExecutionTier)) {
           throw new OpcError('VALIDATION_ERROR', `Invalid --execution-tier: ${rawTier}`);
         }

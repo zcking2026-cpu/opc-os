@@ -33,6 +33,7 @@ import {
   withTransaction,
   type CreateTaskStepInput,
   type ExecutionTier,
+  type ReplanTaskResult,
 } from '@opc/kernel';
 import {
   OpcError,
@@ -44,6 +45,7 @@ import {
   stepId,
   taskId,
   type CompanyId,
+  type OpcErrorCode,
   type PrincipalId,
   type RunId,
   type StepId,
@@ -57,6 +59,8 @@ import {
   buildValidatedT0StepInput,
   checkPrincipalFounderDeskGrants,
   describeDeterministicCapabilityLabel,
+  extractEffectiveToolArgsFromStepInput,
+  getBaselineT0ToolDescriptor,
   isCanonicalArtifactStorageRef,
   isTextMaterialAttachment,
   listRawGatewayTools,
@@ -66,9 +70,11 @@ import {
   normalizeTaskProposal,
   resolveDeterministicCapabilityFromLabel,
   sanitizeTargetRefForBusinessSummary,
+  validateT0ToolArguments,
   type CapabilityBlockerView,
   type ConversationMessageMode,
   type FounderDeskReferencedTaskView,
+  type LiveToolCatalogEntry,
   type NormalizedProposal,
   type PlanRevisionProposalView,
   type ProposalIntensity,
@@ -124,6 +130,8 @@ export interface PublicProposalView {
   readonly orgName: string | null;
   readonly intensity: ProposalIntensity;
   readonly steps: readonly PublicProposalStepView[];
+  readonly canDispatch?: boolean;
+  readonly capabilityBlockers?: readonly CapabilityBlockerView[];
 }
 
 export interface PublicDispatchSnapshotView {
@@ -191,6 +199,7 @@ export interface FounderThreadMessageView {
   readonly proposalId?: string;
   readonly proposal?: PublicProposalView;
   readonly publicProposal?: PublicProposalView;
+  readonly canDispatch?: boolean;
   readonly dispatchRef?: string;
   readonly dispatch?: PublicDispatchSnapshotView;
   readonly referencedTasks: readonly FounderDeskReferencedTaskView[];
@@ -358,6 +367,14 @@ const DISPATCH_PROPOSAL_STEP_SCHEMA = z
   })
   .strict();
 
+const CAPABILITY_BLOCKER_SCHEMA = z
+  .object({
+    capability: z.string().trim().min(1).max(200),
+    reason: z.string().trim().max(1_000),
+    alternative: z.string().trim().max(1_000),
+  })
+  .strict();
+
 const DISPATCH_PROPOSAL_DRAFT_SCHEMA = z
   .object({
     title: z.string().trim().min(1).max(300),
@@ -366,6 +383,8 @@ const DISPATCH_PROPOSAL_DRAFT_SCHEMA = z
     orgName: z.string().max(200).nullable().optional(),
     intensity: PROPOSAL_INTENSITY_SCHEMA,
     steps: z.array(DISPATCH_PROPOSAL_STEP_SCHEMA).min(1).max(5),
+    canDispatch: z.boolean().optional(),
+    capabilityBlockers: z.array(CAPABILITY_BLOCKER_SCHEMA).max(20).optional(),
   })
   .strict();
 
@@ -402,6 +421,7 @@ const REPLAN_TASK_BODY_SCHEMA = z
   .object({
     expectedVersion: z.number().int().positive(),
     expectedPlanVersion: z.number().int().positive(),
+    revisionId: z.string().uuid().optional(),
     changeSummary: z.string().trim().min(1).max(2_000),
     newGoal: z.string().trim().min(1).max(4_000).nullable().optional(),
     newAcceptanceCriteria: z.array(z.string().trim().min(1).max(500)).max(12).optional(),
@@ -596,6 +616,20 @@ export function sanitizePublicErrorMessage(err: unknown): string {
 export function toPublicProposalView(
   proposal: NormalizedProposal | PublicProposalView,
 ): PublicProposalView {
+  const blockers: CapabilityBlockerView[] =
+    'capabilityBlockers' in proposal && Array.isArray(proposal.capabilityBlockers)
+      ? proposal.capabilityBlockers
+          .filter(
+            (b): b is CapabilityBlockerView =>
+              isRecord(b) && typeof b.capability === 'string' && b.capability.trim().length > 0,
+          )
+          .map((b) => ({
+            capability: b.capability.trim(),
+            reason: typeof b.reason === 'string' ? b.reason.trim() : '',
+            alternative: typeof b.alternative === 'string' ? b.alternative.trim() : '',
+          }))
+      : [];
+  const isBlocked = proposal.canDispatch === false || blockers.length > 0;
   return {
     title: proposal.title,
     goal: proposal.goal,
@@ -628,6 +662,12 @@ export function toPublicProposalView(
         ...(dims.length > 0 ? { dimensions: dims } : {}),
       };
     }),
+    ...(isBlocked
+      ? { canDispatch: false }
+      : proposal.canDispatch === true
+        ? { canDispatch: true }
+        : {}),
+    ...(blockers.length > 0 ? { capabilityBlockers: blockers } : {}),
   };
 }
 
@@ -700,6 +740,30 @@ export function parsePublicProposalFromUnknown(raw: unknown): PublicProposalView
     return null;
   }
 
+  const capabilityBlockers: CapabilityBlockerView[] = [];
+  if (Array.isArray(raw['capabilityBlockers'])) {
+    for (const item of raw['capabilityBlockers']) {
+      if (!isRecord(item)) {
+        continue;
+      }
+      const cap = typeof item['capability'] === 'string' ? item['capability'].trim() : '';
+      if (cap.length === 0) {
+        continue;
+      }
+      capabilityBlockers.push({
+        capability: cap,
+        reason: typeof item['reason'] === 'string' ? item['reason'].trim() : '',
+        alternative: typeof item['alternative'] === 'string' ? item['alternative'].trim() : '',
+      });
+    }
+  }
+  const canDispatch =
+    raw['canDispatch'] === false || capabilityBlockers.length > 0
+      ? false
+      : raw['canDispatch'] === true
+        ? true
+        : undefined;
+
   return {
     title,
     goal,
@@ -709,6 +773,8 @@ export function parsePublicProposalFromUnknown(raw: unknown): PublicProposalView
       : null,
     intensity,
     steps,
+    ...(canDispatch !== undefined ? { canDispatch } : {}),
+    ...(capabilityBlockers.length > 0 ? { capabilityBlockers } : {}),
   };
 }
 
@@ -911,11 +977,20 @@ function buildFounderThreadMessageView(params: {
 
   const planRevision =
     row.mode === 'plan_revision' && isRecord(meta['planRevision'])
-      ? (meta['planRevision'] as unknown as PlanRevisionProposalView)
+      ? (({ proposerPrincipalId: _omitted, ...rest }) =>
+          rest as unknown as PlanRevisionProposalView)(meta['planRevision'])
       : null;
   const capabilityBlockers = Array.isArray(meta['capabilityBlockers'])
     ? (meta['capabilityBlockers'] as unknown as readonly CapabilityBlockerView[])
     : [];
+  const effectivePublicProposal: PublicProposalView | null =
+    publicProposal !== null && capabilityBlockers.length > 0 && publicProposal.canDispatch !== false
+      ? { ...publicProposal, canDispatch: false, capabilityBlockers }
+      : publicProposal;
+  const msgCanDispatch =
+    effectivePublicProposal !== null
+      ? effectivePublicProposal.canDispatch ?? (capabilityBlockers.length > 0 ? false : undefined)
+      : undefined;
   const taskControlSuggestion =
     row.mode === 'task_control' && isRecord(meta['taskControlSuggestion'])
       ? (meta['taskControlSuggestion'] as unknown as TaskControlSuggestionView)
@@ -945,7 +1020,10 @@ function buildFounderThreadMessageView(params: {
     turnState: row.turn_state,
     followUpQuestions,
     ...(proposalId !== null ? { proposalId } : {}),
-    ...(publicProposal !== null ? { proposal: publicProposal, publicProposal } : {}),
+    ...(effectivePublicProposal !== null
+      ? { proposal: effectivePublicProposal, publicProposal: effectivePublicProposal }
+      : {}),
+    ...(msgCanDispatch !== undefined ? { canDispatch: msgCanDispatch } : {}),
     ...(dispatchRef !== null ? { dispatchRef } : {}),
     ...(dispatch !== null ? { dispatch } : {}),
     referencedTasks: parseReferencedTasksFromMeta(meta['referencedTasks']),
@@ -3026,10 +3104,14 @@ export function registerFounderThreadsRoutes(
           readonly mode: string | null;
           readonly proposal_id_meta: string | null;
           readonly server_proposal_steps: unknown;
+          readonly stored_capability_blockers: unknown;
+          readonly stored_public_proposal: unknown;
         }>(
           `SELECT id, seq_no, role, mode,
                   meta_json->>'proposalId' AS proposal_id_meta,
-                  meta_json->'serverProposalSteps' AS server_proposal_steps
+                  meta_json->'serverProposalSteps' AS server_proposal_steps,
+                  meta_json->'capabilityBlockers' AS stored_capability_blockers,
+                  meta_json->'publicProposal' AS stored_public_proposal
            FROM opc.conversation_message
            WHERE company_id = $1 AND thread_id = $2 AND id = $3`,
           [auth.companyId, sourceThread.id, body.sourceMessageId],
@@ -3272,11 +3354,106 @@ export function registerFounderThreadsRoutes(
         { ...body.draft, steps: mergedDraftSteps },
         activeOrgs,
         {
-          liveToolNames: liveCatalog.liveToolNames,
+          liveTools: liveCatalog.tools,
+          serviceContractCaps: new Set(liveCatalog.serviceContractCaps),
+          blockedCapabilities: new Set(liveCatalog.blockedCapabilities),
           activeRoleRefs: liveCatalog.activeRoleRefs,
           textAttachmentIds: clonedTextAttachmentIds,
         },
       );
+
+      // Re-validate against live catalog, HR roles, deterministic T0 schemas, and persisted blockers (B2 F-005).
+      const liveToolMap = new Map(liveCatalog.tools.map((tool) => [tool.name, tool]));
+      const blockedCapSet = new Set(liveCatalog.blockedCapabilities);
+      const dispatchBlockers: CapabilityBlockerView[] = [];
+      const seenDispatchBlocker = new Set<string>();
+      const appendDispatchBlocker = (b: CapabilityBlockerView): void => {
+        const cap = b.capability.trim();
+        if (cap.length === 0) return;
+        const key = `${cap}:${b.reason.trim()}`;
+        if (!seenDispatchBlocker.has(key)) {
+          seenDispatchBlocker.add(key);
+          dispatchBlockers.push({
+            capability: cap,
+            reason: b.reason.trim(),
+            alternative: b.alternative.trim(),
+          });
+        }
+      };
+      for (const b of normalizedProposal.capabilityBlockers ?? []) {
+        appendDispatchBlocker(b);
+      }
+      if (Array.isArray(srcMsgRow.stored_capability_blockers)) {
+        for (const item of srcMsgRow.stored_capability_blockers) {
+          if (isRecord(item) && typeof item['capability'] === 'string') {
+            appendDispatchBlocker({
+              capability: item['capability'],
+              reason: typeof item['reason'] === 'string' ? item['reason'] : '',
+              alternative: typeof item['alternative'] === 'string' ? item['alternative'] : '',
+            });
+          }
+        }
+      }
+      for (const item of body.draft.capabilityBlockers ?? []) {
+        appendDispatchBlocker(item);
+      }
+      for (const step of normalizedProposal.steps) {
+        if (step.executionTier === 'T0') {
+          const toolName = step.capabilityRef?.trim() ?? '';
+          const descriptor =
+            toolName.length > 0
+              ? liveToolMap.get(toolName) ??
+                (!blockedCapSet.has(toolName) ? getBaselineT0ToolDescriptor(toolName) : undefined)
+              : undefined;
+          if (
+            toolName.length === 0 ||
+            blockedCapSet.has(toolName) ||
+            descriptor === undefined ||
+            descriptor.riskTier !== 'T0' ||
+            descriptor.idempotent === false
+          ) {
+            appendDispatchBlocker({
+              capability: toolName || step.stepKey,
+              reason: `确定性工具「${toolName || step.stepKey}」未在实时工具目录中启用或不符合 T0 要求。`,
+              alternative: '请先在网关/能力管理中接入并启用该工具。',
+            });
+          } else {
+            let toolArgs: Record<string, unknown>;
+            try {
+              toolArgs = extractEffectiveToolArgsFromStepInput(step.input);
+            } catch {
+              toolArgs = {};
+            }
+            const schemaCheck = validateT0ToolArguments(toolName, toolArgs, descriptor);
+            if (!schemaCheck.valid) {
+              appendDispatchBlocker({
+                capability: toolName,
+                reason: schemaCheck.reason,
+                alternative: '请补充完整合法的工具输入材料与参数后再派发。',
+              });
+            }
+          }
+        }
+      }
+      const storedPubBlocked =
+        isRecord(srcMsgRow.stored_public_proposal) &&
+        srcMsgRow.stored_public_proposal['canDispatch'] === false;
+      const isProposalBlocked =
+        dispatchBlockers.length > 0 ||
+        normalizedProposal.canDispatch === false ||
+        body.draft.canDispatch === false ||
+        storedPubBlocked;
+      if (isProposalBlocked && existingRow?.phase !== 'DISPATCHED') {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          'Proposal cannot be dispatched because required capabilities, roles, or tool inputs are unavailable or incomplete',
+          {
+            proposalId: body.proposalId,
+            capabilityBlockers: dispatchBlockers,
+          },
+        );
+      }
+
       const publicProposal = toPublicProposalView(normalizedProposal);
 
       if (existingRow !== undefined) {
@@ -3311,9 +3488,17 @@ export function registerFounderThreadsRoutes(
           [auth.companyId, body.sourceMessageId, existingRow.id],
         );
 
+        const extraAllowedT0Tools = liveCatalog.tools
+          .filter(
+            (t) =>
+              t.riskTier === 'T0' && t.idempotent !== false && !blockedCapSet.has(t.name),
+          )
+          .map((t) => t.name);
+
         return {
           row: existingRow,
           normalizedProposal,
+          extraAllowedT0Tools,
           parentTaskId,
           inheritedDeliverables,
           sourceMessageSeqNo: parseSafeIntColumn(srcMsgRow.seq_no, 'conversation_message.seq_no'),
@@ -3359,9 +3544,17 @@ export function registerFounderThreadsRoutes(
         [auth.companyId, body.sourceMessageId, dispatchId],
       );
 
+      const extraAllowedT0Tools = liveCatalog.tools
+        .filter(
+          (t) =>
+            t.riskTier === 'T0' && t.idempotent !== false && !blockedCapSet.has(t.name),
+        )
+        .map((t) => t.name);
+
       return {
         row: insertedRes.rows[0]!,
         normalizedProposal,
+        extraAllowedT0Tools,
         parentTaskId,
         inheritedDeliverables,
         sourceMessageSeqNo: parseSafeIntColumn(srcMsgRow.seq_no, 'conversation_message.seq_no'),
@@ -3406,6 +3599,10 @@ export function registerFounderThreadsRoutes(
             title: normalizedProposal.title,
             goal: normalizedProposal.goal,
             acceptanceCriteria: normalizedProposal.acceptanceCriteria,
+            requireValidT0Binding: true,
+            ...(prepared.extraAllowedT0Tools.length > 0
+              ? { extraAllowedT0Tools: prepared.extraAllowedT0Tools }
+              : {}),
             metadata: {
               founderProposalDispatchId: dispatchRow.id,
               sourceThreadId: sourceThread.id,
@@ -3949,24 +4146,55 @@ export function registerFounderThreadsRoutes(
     const body = parseWithZod(REPLAN_TASK_BODY_SCHEMA, request.body, 'replan task body');
     const idempotencyKey = resolveIdempotencyKey(body.idempotencyKey, request);
     const targetTaskId = taskId(params.id);
+    const replanRequestDigest = createHash('sha256')
+      .update(
+        canonicalizeJson({
+          taskId: targetTaskId,
+          expectedVersion: body.expectedVersion,
+          expectedPlanVersion: body.expectedPlanVersion,
+          revisionId: body.revisionId ?? null,
+          changeSummary: body.changeSummary,
+          newGoal: body.newGoal ?? null,
+          newAcceptanceCriteria: body.newAcceptanceCriteria ?? null,
+          reuseStepKeys: body.reuseStepKeys ?? null,
+          cancelStepKeys: body.cancelStepKeys ?? null,
+          supersedeStepKeys: body.supersedeStepKeys ?? null,
+          addSteps: body.addSteps ?? null,
+          invalidateAllPendingApprovals: body.invalidateAllPendingApprovals ?? null,
+        }),
+        'utf8',
+      )
+      .digest('hex');
+
+    type ReplanPrepOutput =
+      | {
+          readonly kind: 'replay';
+          readonly replanResult: ReplanTaskResult;
+        }
+      | {
+          readonly kind: 'execute';
+          readonly proposerPrincipalId: PrincipalId;
+          readonly taskAcceptanceCriteria: readonly string[];
+          readonly existingSteps: readonly {
+            readonly id: string;
+            readonly stepKey: string;
+            readonly status: string;
+            readonly planVersion: number;
+            readonly inActivePlan: boolean;
+            readonly capabilityRef: string | null;
+          }[];
+          readonly existingDepKeysByStepKey: ReadonlyMap<string, readonly string[]>;
+          readonly textAttachmentIds: readonly string[];
+          readonly liveTools: readonly LiveToolCatalogEntry[];
+          readonly liveToolNames: ReadonlySet<string>;
+          readonly serviceContractCaps: ReadonlySet<string>;
+          readonly blockedCapabilities: ReadonlySet<string>;
+          readonly activeRoleRefs: ReadonlySet<string>;
+        };
+
     const gatewayTools = await listRawGatewayTools(mcpGateway);
 
-    const prep = await bus.execute<{
-      readonly proposerPrincipalId: PrincipalId | null;
-      readonly taskAcceptanceCriteria: readonly string[];
-      readonly existingSteps: readonly {
-        readonly id: string;
-        readonly stepKey: string;
-        readonly status: string;
-        readonly inActivePlan: boolean;
-        readonly capabilityRef: string | null;
-      }[];
-      readonly existingDepKeysByStepKey: ReadonlyMap<string, readonly string[]>;
-      readonly textAttachmentIds: readonly string[];
-      readonly liveToolNames: ReadonlySet<string>;
-      readonly serviceContractCaps: ReadonlySet<string>;
-      readonly blockedCapabilities: ReadonlySet<string>;
-    }>({
+    const prep = await bus.execute<ReplanPrepOutput>({
       command: 'QueryAuthorizedView',
       companyId: auth.companyId,
       actorPrincipalId: auth.principalId,
@@ -4017,15 +4245,212 @@ export function registerFounderThreadsRoutes(
           throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Task not found or access denied');
         }
 
+        // Check persisted RouteOrgRequest receipt BEFORE reading mutable step keys/task version
+        // so idempotent HTTP retries replay cleanly with HTTP 200 without spurious CAS/digest drift.
+        const receiptRow = (
+          await tx.client.query<{
+            readonly id: string;
+            readonly status: string;
+            readonly result_json: unknown;
+            readonly error_code: string | null;
+          }>(
+            `SELECT id, status, result_json, error_code
+             FROM opc.command_receipt
+             WHERE company_id = $1
+               AND principal_id = $2
+               AND operation = 'RouteOrgRequest'
+               AND idempotency_key = $3`,
+            [tx.companyId, auth.principalId, idempotencyKey],
+          )
+        ).rows[0];
+        if (receiptRow !== undefined) {
+          if (receiptRow.status === 'FAILED') {
+            throw new OpcError(
+              (receiptRow.error_code as OpcErrorCode | null) ?? 'VALIDATION_ERROR',
+              `Command RouteOrgRequest previously failed for idempotency key "${idempotencyKey}"`,
+              { taskId: targetTaskId, idempotencyKey },
+            );
+          }
+          const rawResult = isRecord(receiptRow.result_json) ? receiptRow.result_json : null;
+          const rTaskId =
+            rawResult !== null && typeof rawResult['taskId'] === 'string'
+              ? rawResult['taskId']
+              : null;
+          const rPrevPlanVer =
+            rawResult !== null && typeof rawResult['previousPlanVersion'] === 'number'
+              ? rawResult['previousPlanVersion']
+              : null;
+          const rPlanVer =
+            rawResult !== null && typeof rawResult['planVersion'] === 'number'
+              ? rawResult['planVersion']
+              : null;
+          const rChangeSummary =
+            rawResult !== null && typeof rawResult['changeSummary'] === 'string'
+              ? rawResult['changeSummary']
+              : null;
+          if (
+            rawResult === null ||
+            rTaskId !== targetTaskId ||
+            rPrevPlanVer !== body.expectedPlanVersion ||
+            rPlanVer === null ||
+            rChangeSummary !== body.changeSummary
+          ) {
+            throw new OpcError(
+              'IDEMPOTENCY_CONFLICT',
+              `Idempotency key "${idempotencyKey}" already used with different replan parameters`,
+              { taskId: targetTaskId, idempotencyKey },
+            );
+          }
+
+          const noteRequestId = deterministicUuidFromSeed(
+            `replan-note:${rTaskId}:${rPlanVer}:${idempotencyKey}`,
+          );
+          const noteMetaRow = (
+            await tx.client.query<{ readonly replan_digest: string | null }>(
+              `SELECT meta_json->>'replanRequestDigest' AS replan_digest
+               FROM opc.conversation_message
+               WHERE company_id = $1 AND request_id = $2 AND role = 'assistant'
+               LIMIT 1`,
+              [tx.companyId, noteRequestId],
+            )
+          ).rows[0];
+          if (
+            noteMetaRow?.replan_digest !== null &&
+            noteMetaRow?.replan_digest !== undefined &&
+            noteMetaRow.replan_digest !== replanRequestDigest
+          ) {
+            throw new OpcError(
+              'IDEMPOTENCY_CONFLICT',
+              `Idempotency key "${idempotencyKey}" already used with different replan parameters`,
+              { taskId: targetTaskId, idempotencyKey },
+            );
+          }
+
+          return {
+            result: {
+              kind: 'replay',
+              replanResult: rawResult as unknown as ReplanTaskResult,
+            },
+            targetType: 'task',
+            targetId: targetTaskId,
+            auditSummary: `Replayed Founder Desk replan for task ${targetTaskId}`,
+          };
+        }
+
+        // Authenticate proposerPrincipalId from persisted revision provenance (if revisionId supplied)
+        // or active distinct service principal; NEVER fall back to null/self-proposer.
+        let authenticatedProposerId: PrincipalId | null = null;
+        if (body.revisionId !== undefined) {
+          const revRow = (
+            await tx.client.query<{
+              readonly proposer_principal_id: string | null;
+              readonly rev_target_task_id: string | null;
+            }>(
+              `SELECT cm.meta_json->'planRevision'->>'proposerPrincipalId' AS proposer_principal_id,
+                      cm.meta_json->'planRevision'->>'targetTaskId' AS rev_target_task_id
+               FROM opc.conversation_message cm
+               JOIN opc.conversation_thread ct
+                 ON ct.company_id = cm.company_id
+                AND ct.id = cm.thread_id
+               WHERE cm.company_id = $1
+                 AND cm.role = 'assistant'
+                 AND cm.mode = 'plan_revision'
+                 AND cm.meta_json->'planRevision'->>'revisionId' = $2
+                 AND (
+                   (ct.kind = 'task' AND ct.task_id = $3)
+                   OR (
+                     ct.kind = 'inbox'
+                     AND ct.created_by_principal_id = $4
+                     AND cm.meta_json->'planRevision'->>'targetTaskId' = $3::text
+                   )
+                 )
+               ORDER BY cm.created_at DESC
+               LIMIT 1`,
+              [tx.companyId, body.revisionId, targetTaskId, auth.principalId],
+            )
+          ).rows[0];
+          if (revRow === undefined) {
+            throw new OpcError(
+              'NOT_FOUND_OR_FORBIDDEN',
+              'Referenced plan revision was not found for this task',
+              { revisionId: body.revisionId, taskId: targetTaskId },
+            );
+          }
+          if (
+            revRow.rev_target_task_id !== null &&
+            revRow.rev_target_task_id !== targetTaskId
+          ) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              'Plan revision targetTaskId does not match target task',
+              { revisionId: body.revisionId, taskId: targetTaskId },
+            );
+          }
+          if (
+            revRow.proposer_principal_id !== null &&
+            UUID_REGEX.test(revRow.proposer_principal_id)
+          ) {
+            if (revRow.proposer_principal_id === auth.principalId) {
+              throw new OpcError(
+                'SEPARATION_OF_DUTIES_VIOLATION',
+                'Replan proposer principal must be distinct from the approving human principal',
+                { proposerPrincipalId: revRow.proposer_principal_id },
+              );
+            }
+            const verifiedProposer = (
+              await tx.client.query<{ readonly id: string }>(
+                `SELECT id
+                 FROM opc.principal
+                 WHERE company_id = $1
+                   AND id = $2
+                   AND active = true
+                   AND (kind = 'service' OR (kind = 'agent' AND agent_lifecycle = 'ACTIVE'))`,
+                [tx.companyId, revRow.proposer_principal_id],
+              )
+            ).rows[0];
+            if (verifiedProposer === undefined) {
+              throw new OpcError(
+                'VALIDATION_ERROR',
+                'Authenticated revision proposer principal is no longer active',
+                { revisionId: body.revisionId },
+              );
+            }
+            authenticatedProposerId = principalId(verifiedProposer.id);
+          }
+        }
+
+        if (authenticatedProposerId === null) {
+          const svcRes = await tx.client.query<{ readonly id: string }>(
+            `SELECT id
+             FROM opc.principal
+             WHERE company_id = $1
+               AND active = true
+               AND kind = 'service'
+               AND id <> $2
+             ORDER BY CASE WHEN name LIKE 'T0%' THEN 0 ELSE 1 END, created_at ASC, id ASC
+             LIMIT 1`,
+            [tx.companyId, auth.principalId],
+          );
+          if (svcRes.rows[0] === undefined) {
+            throw new OpcError(
+              'SEPARATION_OF_DUTIES_VIOLATION',
+              'Task replanning requires an active distinct service proposer principal',
+              { taskId: targetTaskId },
+            );
+          }
+          authenticatedProposerId = principalId(svcRes.rows[0].id);
+        }
+
         const stepRows = (
           await tx.client.query<{
             readonly id: string;
             readonly step_key: string;
             readonly status: string;
+            readonly plan_version: number | string;
             readonly in_active_plan: boolean;
             readonly capability_ref: string | null;
           }>(
-            `SELECT id, step_key, status, in_active_plan, capability_ref
+            `SELECT id, step_key, status, plan_version, in_active_plan, capability_ref
              FROM opc.step
              WHERE company_id = $1 AND task_id = $2
              ORDER BY created_at ASC, id ASC`,
@@ -4093,18 +4518,6 @@ export function registerFounderThreadsRoutes(
           ...(hasMediaSandbox !== undefined ? { hasMediaSandbox } : {}),
         });
 
-        const svcRes = await tx.client.query<{ readonly id: string }>(
-          `SELECT id
-           FROM opc.principal
-           WHERE company_id = $1
-             AND active = true
-             AND kind = 'service'
-             AND id <> $2
-           ORDER BY created_at ASC, id ASC
-           LIMIT 1`,
-          [tx.companyId, auth.principalId],
-        );
-
         const taskAC = Array.isArray(taskRow.acceptance_criteria)
           ? taskRow.acceptance_criteria.filter(
               (c): c is string => typeof c === 'string' && c.trim().length > 0,
@@ -4113,21 +4526,24 @@ export function registerFounderThreadsRoutes(
 
         return {
           result: {
-            proposerPrincipalId:
-              svcRes.rows[0] !== undefined ? principalId(svcRes.rows[0].id) : null,
+            kind: 'execute',
+            proposerPrincipalId: authenticatedProposerId,
             taskAcceptanceCriteria: taskAC,
             existingSteps: stepRows.map((s) => ({
               id: s.id,
               stepKey: s.step_key,
               status: s.status,
+              planVersion: parseSafeIntColumn(s.plan_version, 'step.plan_version'),
               inActivePlan: s.in_active_plan,
               capabilityRef: s.capability_ref,
             })),
             existingDepKeysByStepKey: depMap,
             textAttachmentIds,
+            liveTools: liveCatalog.tools,
             liveToolNames: liveCatalog.liveToolNames,
             serviceContractCaps: new Set(liveCatalog.serviceContractCaps),
             blockedCapabilities: new Set(liveCatalog.blockedCapabilities),
+            activeRoleRefs: liveCatalog.activeRoleRefs,
           },
           targetType: 'task',
           targetId: targetTaskId,
@@ -4135,6 +4551,42 @@ export function registerFounderThreadsRoutes(
         };
       },
     });
+
+    if (prep.result.kind === 'replay') {
+      const r = prep.result.replanResult;
+      const invCount = r.invalidatedApprovalIds.length;
+      const noteText =
+        invCount > 0
+          ? `方案已确认升级至 v${r.planVersion}（${body.changeSummary}），复用 ${r.reusedStepKeys.length} 个既有步骤、新增 ${r.addedStepKeys.length} 个步骤，并自动作废 ${invCount} 项旧待审批操作。`
+          : `方案已确认升级至 v${r.planVersion}（${body.changeSummary}），复用 ${r.reusedStepKeys.length} 个既有步骤、新增 ${r.addedStepKeys.length} 个步骤，系统将继续调度执行。`;
+
+      await appendTaskThreadSystemNote({
+        companyId: auth.companyId,
+        actorPrincipalId: auth.principalId,
+        taskId: r.taskId,
+        content: noteText,
+        mode: 'plan_revision',
+        requestIdSeed: `replan-note:${r.taskId}:${r.planVersion}:${idempotencyKey}`,
+        meta: {
+          replanRequestDigest,
+          ...(body.revisionId !== undefined ? { revisionId: body.revisionId } : {}),
+        },
+      });
+
+      return await reply.code(200).send({
+        taskId: r.taskId,
+        version: r.version,
+        planVersion: r.planVersion,
+        status: r.status,
+        reusedStepKeys: r.reusedStepKeys,
+        cancelledStepKeys: r.cancelledStepKeys,
+        supersededStepKeys: r.supersededStepKeys,
+        addedStepKeys: r.addedStepKeys,
+        invalidatedApprovalIds: r.invalidatedApprovalIds,
+        unresolvedExternalAttempts: r.unresolvedExternalAttempts,
+        summary: body.changeSummary,
+      });
+    }
 
     const ctx = prep.result;
     const stepByKey = new Map(ctx.existingSteps.map((s) => [s.stepKey, s]));
@@ -4169,25 +4621,36 @@ export function registerFounderThreadsRoutes(
       (k) => !cancelSet.has(k) && !supersedeSet.has(k),
     );
 
-    const usedStepKeys = new Set(ctx.existingSteps.map((s) => s.stepKey));
-    let nextStepCounter = ctx.existingSteps.length + 1;
+    // Derive deterministic stepKeys anchored on expectedPlanVersion (never mutable total step count).
+    const usedStepKeys = new Set(
+      ctx.existingSteps
+        .filter((s) => s.planVersion <= body.expectedPlanVersion)
+        .map((s) => s.stepKey),
+    );
+    const nextPlanVersion = body.expectedPlanVersion + 1;
     const rawAddSteps = body.addSteps ?? [];
-    const assignedAddKeys: string[] = rawAddSteps.map((s) => {
-      if (typeof s.stepKey === 'string' && s.stepKey.trim().length > 0 && !usedStepKeys.has(s.stepKey.trim())) {
+    const assignedAddKeys: string[] = rawAddSteps.map((s, idx) => {
+      if (
+        typeof s.stepKey === 'string' &&
+        s.stepKey.trim().length > 0 &&
+        !usedStepKeys.has(s.stepKey.trim())
+      ) {
         const chosen = s.stepKey.trim();
         usedStepKeys.add(chosen);
         return chosen;
       }
-      while (usedStepKeys.has(`step-${nextStepCounter}`)) {
-        nextStepCounter += 1;
+      let candidate = `v${nextPlanVersion}-step-${idx + 1}`;
+      let suffix = 2;
+      while (usedStepKeys.has(candidate)) {
+        candidate = `v${nextPlanVersion}-step-${idx + 1}-${suffix}`;
+        suffix += 1;
       }
-      const generated = `step-${nextStepCounter}`;
-      usedStepKeys.add(generated);
-      nextStepCounter += 1;
-      return generated;
+      usedStepKeys.add(candidate);
+      return candidate;
     });
 
     const effectiveTaskAC = body.newAcceptanceCriteria ?? ctx.taskAcceptanceCriteria;
+    const liveToolMap = new Map(ctx.liveTools.map((t) => [t.name, t]));
 
     const compiledAddSteps: CreateTaskStepInput[] = rawAddSteps.map((raw, idx) => {
       const stepKey = assignedAddKeys[idx]!;
@@ -4218,13 +4681,19 @@ export function registerFounderThreadsRoutes(
         }
       }
 
+      const rawToolDesc = rawCap !== null ? liveToolMap.get(rawCap) : undefined;
       const wantsT0 =
         raw.executionTier === 'T0' ||
         raw.executionMode === 'deterministic_tool' ||
         raw.stepKind === 'analysis_t0' ||
         rawCap === 'text.analyze_sources' ||
         rawCap === 'text.dedupe_lines' ||
-        rawCap === 'materials.list_and_read';
+        rawCap === 'materials.list_and_read' ||
+        (raw.executionTier === undefined &&
+          raw.executionMode !== 'agent' &&
+          rawToolDesc !== undefined &&
+          rawToolDesc.riskTier === 'T0' &&
+          rawToolDesc.idempotent !== false);
 
       let executionTier: ExecutionTier;
       let capabilityRef: string | null = null;
@@ -4232,32 +4701,36 @@ export function registerFounderThreadsRoutes(
 
       if (wantsT0) {
         const candidateTool = rawCap ?? 'text.analyze_sources';
-        const isAvailable =
+        const candidateDescriptor =
+          liveToolMap.get(candidateTool) ??
+          (!ctx.blockedCapabilities.has(candidateTool)
+            ? getBaselineT0ToolDescriptor(candidateTool)
+            : undefined);
+        const isAvailableT0 =
           !ctx.blockedCapabilities.has(candidateTool) &&
-          (ctx.liveToolNames.has(candidateTool) || candidateTool === 'materials.list_and_read');
-        const builtInput = isAvailable
+          candidateDescriptor !== undefined &&
+          candidateDescriptor.riskTier === 'T0' &&
+          candidateDescriptor.idempotent !== false;
+        const builtInput = isAvailableT0
           ? buildValidatedT0StepInput({
               toolName: candidateTool,
               rawInput: raw.input,
               attachmentIds: ctx.textAttachmentIds,
               dimensions: dims,
               fallbackDimensions: effectiveTaskAC,
+              toolDescriptor: candidateDescriptor,
             })
           : null;
-        if (builtInput !== null) {
-          executionTier = 'T0';
-          capabilityRef = candidateTool;
-          stepInput = builtInput;
-        } else if (raw.executionTier === 'T0') {
+        if (builtInput === null) {
           throw new OpcError(
             'VALIDATION_ERROR',
             `Deterministic T0 tool "${candidateTool}" is unavailable or missing valid arguments`,
             { stepKey, toolName: candidateTool },
           );
-        } else {
-          executionTier = 'T1';
-          capabilityRef = null;
         }
+        executionTier = 'T0';
+        capabilityRef = candidateTool;
+        stepInput = builtInput;
       } else {
         if (rawCap !== null) {
           if (
@@ -4350,8 +4823,20 @@ export function registerFounderThreadsRoutes(
         typeof raw.requiredRoleRef === 'string' && raw.requiredRoleRef.trim().length > 0
           ? raw.requiredRoleRef.trim()
           : null;
+      if (roleRef !== null && !ctx.activeRoleRefs.has(roleRef)) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          `Requested requiredRoleRef "${roleRef}" has no active HR agent instance`,
+          { stepKey, requiredRoleRef: roleRef },
+        );
+      }
 
       return {
+        stepId: stepId(
+          deterministicUuidFromSeed(
+            `replan-step:${targetTaskId}:${idempotencyKey}:${idx}:${stepKey}`,
+          ),
+        ),
         stepKey,
         title: raw.title.trim(),
         executionTier,
@@ -4363,6 +4848,15 @@ export function registerFounderThreadsRoutes(
         ...(resolvedDeps.length > 0 ? { dependsOnStepKeys: resolvedDeps } : {}),
       };
     });
+
+    const extraAllowedT0Tools = ctx.liveTools
+      .filter(
+        (t) =>
+          t.riskTier === 'T0' &&
+          t.idempotent !== false &&
+          !ctx.blockedCapabilities.has(t.name),
+      )
+      .map((t) => t.name);
 
     const replanExec = await replanTask(bus, {
       companyId: auth.companyId,
@@ -4384,6 +4878,7 @@ export function registerFounderThreadsRoutes(
       ...(body.invalidateAllPendingApprovals !== undefined
         ? { invalidateAllPendingApprovals: body.invalidateAllPendingApprovals }
         : {}),
+      ...(extraAllowedT0Tools.length > 0 ? { extraAllowedT0Tools } : {}),
     });
 
     const r = replanExec.result;
@@ -4400,6 +4895,10 @@ export function registerFounderThreadsRoutes(
       content: noteText,
       mode: 'plan_revision',
       requestIdSeed: `replan-note:${r.taskId}:${r.planVersion}:${idempotencyKey}`,
+      meta: {
+        replanRequestDigest,
+        ...(body.revisionId !== undefined ? { revisionId: body.revisionId } : {}),
+      },
     });
 
     return await reply.code(200).send({
