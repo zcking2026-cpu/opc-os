@@ -50,23 +50,25 @@
 
 | Check / Suite | Result | Details |
 |---|---|---|
-| `pnpm verify:console` (`pnpm build:console` + console unit tests w/ `OPC_REQUIRE_CONSOLE_BUNDLE=1`) | **PASS** | 121 modules transformed in 2.16s; single JS bundle `index-BPT3IIdc.js` + CSS `index-Bx6D6nlv.css`; 4 console test files / 34 tests PASS (fails if `dist/index.html` absent while keeping clean-checkout `pnpm test` safe) |
+| `pnpm verify:console` (`pnpm build:console` + console unit tests w/ `OPC_REQUIRE_CONSOLE_BUNDLE=1`) | **PASS** | 121 modules transformed in 1.40s; single JS bundle `index-D4cqC7cl.js` + CSS `index-Bx6D6nlv.css`; 4 console test files / 34 tests PASS (fails if `dist/index.html` absent while keeping clean-checkout `pnpm test` safe) |
 | `pnpm typecheck` (`tsc -b && tsc -p tsconfig.test.json --noEmit`) | **PASS** | Exit 0, zero TypeScript errors across backend, runtime, gateway, kernel, domain, CLI & tests |
 | `tests/unit/console-*.test.ts` (4 files) | **34 / 34 PASS** | `console-v02-forms` (4), `console-v03-forms` (4), `console-v10-forms` (6), `console-ui-refactor` (20 tests covering router, 18-state status map, 7-bucket filter precedence, 5-state approval eligibility, SSR component security/ARIA markup, and M1–M7 bundle contract) |
 | `pnpm test:unit` (all package suites) | **28 files / 333 tests PASS** | Zero regressions across domain, shared, kernel, gateway, runtime (incl. deferred-heartbeat drain & `managesOwnLeaseKeepalive` deduplication) |
 | `tests/integration/m1..m7-server-and-cli.test.ts` | **7 files / 26 tests PASS** | All existing M1–M7 console serving & bundle assertions pass unchanged |
-| `tests/integration/founder-desk.test.ts`, `founder-threads-media.test.ts`, `orchestration-e2e.test.ts` | **3 files / 21 tests PASS** | Full Founder Desk, multimodal threads, approvals, replan, clarification, step budget cap (`STEP_RESERVE_CAP_EXCEEDED`), capability-specific budget block (`BUDGET_INSUFFICIENT`), full-page cap-blocked candidate scan pagination (`F-005`), & orchestration regressions pass |
-| **Total Automated Verification** | **42 files / 414 tests PASS** | **0 failures, 0 skipped** |
+| `tests/integration/founder-desk.test.ts`, `founder-threads-media.test.ts`, `orchestration-e2e.test.ts` | **3 files / 22 tests PASS** | Full Founder Desk, multimodal threads, approvals, replan, clarification, step budget cap (`STEP_RESERVE_CAP_EXCEEDED`), capability-specific budget block (`BUDGET_INSUFFICIENT`), 16-step single-page & 256-step full-scan cross-tick cursor persistence (`F-005`), & orchestration regressions pass |
+| **Total Automated Verification** | **42 files / 415 tests PASS** | **0 failures, 0 skipped** |
 
 ---
 
 ## 4. Live Browser QA, Performance & Responsive Verification (`http://127.0.0.1:3001/`)
 
-| Metric / Check | Before Refactor (Phase 0 Baseline) | After Refactor & CrossVerify Remediation (Verified on `index-CIGT6wLz.js`) |
+| Metric / Check | Before Refactor (Phase 0 Baseline) | After Refactor & CrossVerify Remediation (Verified on `index-D4cqC7cl.js`) |
 |---|---|---|
+| **Routing, Deep-Link Reload & History** | Single monolith with tabs only | `#/home -> #/tasks -> #/tasks/:id`, Browser Back (`#/tasks`) / Forward (`#/tasks/:id`), and direct reload on `#/tasks/:id` render cleanly with 0 error banners |
 | **Home Polling Requests (10s idle)** | ~110+ requests (54–56 every 5s including all Ops APIs) | **4 requests** (`2× overview`, `2× approvals/pending`, **0** Ops API calls) |
-| **Ops Execution Mount Fan-out** | Auto-fetched deliverables for all verifying tasks | **`0` `/deliverables?audience=ops` requests on mount** (only `GET /api/events/stream?once=1&limit=50`; deliverables loaded strictly on demand via `加载验收结果`) |
-| **Task Revision Feedback (`提出修改意见`)** | Previously routed into inbox with auto-send | Opens the task's own thread (`#/conversations/:threadId`) and prefills composer (`postMessageCount = 0`) |
+| **Ops Execution Mount Fan-out** | Auto-fetched deliverables for all verifying tasks | **`0` `/deliverables?audience=ops` requests on mount**; 56px single-row header, `"AI Operations · Founder Console v1.3"` sidebar, 10 on-demand `"加载验收结果"` buttons; `#/ops/models` loads `magpie` 10 models cleanly |
+| **Task Revision Feedback (`提出修改意见`)** | Previously routed into inbox with auto-send | Opens the task's own thread (`#/conversations/:threadId`) and prefills composer (`messageCount` unchanged / 0 auto-send) |
+| **Deliverables Filter Switch & Settings** | No Deliverables Center / mixed Ops settings | `#/deliverables` filter switch (`10/10 -> 4/10 -> 10/10`) + Preview Drawer `Escape` focus restoration to `预览成果`; `#/settings` notification (`v0`) & quota (`v1`) forms render cleanly with 0 alerts |
 | **Mobile (`390×844`) Horizontal Overflow** | `+487px` (User View) / `+113px` (Ops View) | **`0px`** (`htmlWidth = 375`, `horizontalScrollDetected = false` on Home, Tasks, Approvals) |
 | **Tablet (`768×1024`) Horizontal Overflow** | Unwrapped tables overflowed | **`0px`** (`htmlWidth = 753`, `horizontalScrollDetected = false` on Home, Tasks) |
 | **Desktop (`1440×900`) Layout** | Clipped below 900px fold | **`0px`** overflow across Home, Tasks, Approvals, Deliverables, Conversations, Ops Execution (`htmlWidth = 1425`) |

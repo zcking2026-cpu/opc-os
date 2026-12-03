@@ -1806,6 +1806,11 @@ export class OpcServerBackgroundRuntime {
   #activeMediaRuns = 0;
   readonly #activeStepIds = new Set<string>();
   readonly #preflightDeferredUntilMs = new Map<string, number>();
+  #candidateScanResumeCursor: {
+    readonly priority: number;
+    readonly createdAtRaw: string;
+    readonly stepId: string;
+  } | null = null;
 
   constructor(deps: OpcServerBackgroundRuntimeDeps) {
     this.#pool = deps.pool;
@@ -2420,7 +2425,9 @@ export class OpcServerBackgroundRuntime {
           readonly priority: number;
           readonly createdAtRaw: string;
           readonly stepId: string;
-        } | null = null;
+        } | null = this.#candidateScanResumeCursor;
+        let wrapped = false;
+        let reachedEnd = false;
         let page = 0;
 
         while (
@@ -2660,7 +2667,17 @@ export class OpcServerBackgroundRuntime {
             }
           }
 
+          if (this.#stopped || executedSteps >= this.#maxStepsPerTick) {
+            break;
+          }
+
           if (stepsRes.rows.length < scanLimit) {
+            if (cursor !== null && !wrapped) {
+              cursor = null;
+              wrapped = true;
+              continue;
+            }
+            reachedEnd = true;
             break;
           }
           const lastRow: RawReadyStepCandidate = stepsRes.rows[stepsRes.rows.length - 1]!;
@@ -2669,6 +2686,18 @@ export class OpcServerBackgroundRuntime {
             createdAtRaw: lastRow.step_created_at_raw,
             stepId: lastRow.step_id,
           };
+        }
+
+        if (
+          !this.#stopped &&
+          executedSteps < this.#maxStepsPerTick &&
+          !reachedEnd &&
+          page >= MAX_CANDIDATE_SCAN_PAGES &&
+          cursor !== null
+        ) {
+          this.#candidateScanResumeCursor = cursor;
+        } else {
+          this.#candidateScanResumeCursor = null;
         }
 
         if (hasDiagnosticTable && !this.#stopped) {

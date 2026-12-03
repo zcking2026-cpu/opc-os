@@ -555,6 +555,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     userDeliverablesByTask,
     taskDetailsByTask,
     taskErrorsByTask,
+    revalidatingDeliverablesByTask,
     loadUserDeliverables,
     loadTaskDetailById,
     invalidateTaskCache,
@@ -751,8 +752,21 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
   const userDeliverablesByTaskRef = useRef(userDeliverablesByTask);
   userDeliverablesByTaskRef.current = userDeliverablesByTask;
 
+  const revalidatingDeliverablesByTaskRef = useRef<Readonly<Record<string, boolean>>>(
+    revalidatingDeliverablesByTask,
+  );
+  revalidatingDeliverablesByTaskRef.current = revalidatingDeliverablesByTask;
+
+  const activeTaskIdRef = useRef<string | null>(null);
+  const loadingActiveDeliverablesRef = useRef<boolean>(false);
+
   const tasksByIdRef = useRef(tasksById);
   tasksByIdRef.current = tasksById;
+
+  // Mount lifetime & operation sequence guards
+  const isMountedRef = useRef<boolean>(true);
+  const revisionOpSeqRef = useRef<number>(0);
+  const activeDeliverablesLoadCountByTaskRef = useRef<Map<string, number>>(new Map());
 
   // Timers & drag counter
   const filledFeedbackTimerRef = useRef<number | null>(null);
@@ -987,6 +1001,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           signal: controller.signal,
         });
         if (
+          !isMountedRef.current ||
           reqGen !== sessionGenRef.current ||
           seq !== threadListReqSeqRef.current ||
           controller.signal.aborted
@@ -1016,6 +1031,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         return { inboxThread: res.inboxThread, taskThreads: res.taskThreads };
       } catch (err: unknown) {
         if (
+          !isMountedRef.current ||
           reqGen !== sessionGenRef.current ||
           seq !== threadListReqSeqRef.current ||
           controller.signal.aborted ||
@@ -1033,7 +1049,11 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         if (threadListAbortRef.current === controller) {
           threadListAbortRef.current = null;
         }
-        if (reqGen === sessionGenRef.current && seq === threadListReqSeqRef.current) {
+        if (
+          isMountedRef.current &&
+          reqGen === sessionGenRef.current &&
+          seq === threadListReqSeqRef.current
+        ) {
           setLoadingThreadList(false);
           setLoadingMoreThreads(false);
         }
@@ -1081,6 +1101,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       try {
         const res = await fetchThreadMessagesApi(token, threadId, controller.signal);
         if (
+          !isMountedRef.current ||
           reqGen !== sessionGenRef.current ||
           seq !== threadLoadReqSeqRef.current ||
           controller.signal.aborted
@@ -1105,6 +1126,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         return res.thread;
       } catch (err: unknown) {
         if (
+          !isMountedRef.current ||
           reqGen !== sessionGenRef.current ||
           seq !== threadLoadReqSeqRef.current ||
           controller.signal.aborted ||
@@ -1125,7 +1147,11 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         if (threadLoadAbortRef.current === controller) {
           threadLoadAbortRef.current = null;
         }
-        if (reqGen === sessionGenRef.current && seq === threadLoadReqSeqRef.current) {
+        if (
+          isMountedRef.current &&
+          reqGen === sessionGenRef.current &&
+          seq === threadLoadReqSeqRef.current
+        ) {
           setLoadingThread(false);
         }
       }
@@ -1204,6 +1230,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           controller.signal,
         );
         if (
+          !isMountedRef.current ||
           reqGen !== sessionGenRef.current ||
           seq !== threadLoadReqSeqRef.current ||
           controller.signal.aborted
@@ -1225,6 +1252,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         });
       } catch (err: unknown) {
         if (
+          !isMountedRef.current ||
           reqGen !== sessionGenRef.current ||
           seq !== threadLoadReqSeqRef.current ||
           controller.signal.aborted ||
@@ -1303,6 +1331,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           controller.signal,
         );
         if (
+          !isMountedRef.current ||
           reqGen !== sessionGenRef.current ||
           seq !== threadLoadReqSeqRef.current ||
           controller.signal.aborted
@@ -1316,6 +1345,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         });
       } catch (err: unknown) {
         if (
+          !isMountedRef.current ||
           reqGen !== sessionGenRef.current ||
           seq !== threadLoadReqSeqRef.current ||
           controller.signal.aborted ||
@@ -1344,6 +1374,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       return;
     }
     const reqGen = sessionGenRef.current;
+    const opSeq = ++revisionOpSeqRef.current;
     const loadingDraft: PendingTaskRevisionDraft = {
       ...currentDraft,
       loading: true,
@@ -1356,7 +1387,11 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       forceReload: true,
       syncUrl: 'none',
     });
-    if (reqGen !== sessionGenRef.current) {
+    if (
+      !isMountedRef.current ||
+      reqGen !== sessionGenRef.current ||
+      opSeq !== revisionOpSeqRef.current
+    ) {
       return;
     }
     const latestDraft = pendingTaskRevisionDraftRef.current;
@@ -1395,6 +1430,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
   }, [openTaskThread, replace]);
 
   const discardPendingTaskRevisionDraft = useCallback((): void => {
+    revisionOpSeqRef.current += 1;
     pendingTaskRevisionDraftRef.current = null;
     setPendingTaskRevisionDraft(null);
   }, []);
@@ -1462,12 +1498,22 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     return created;
   }, [canUseDesk, saveActiveThreadPointer, session, syncDraftOnThreadTransition, token]);
 
+  // Track component mount lifetime so unmounted async continuations cannot mutate state or navigate
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
   // Reset all conversation workspace state atomically whenever sessionGen changes
   useEffect(() => {
     abortAllDomainRequests();
     clearAllPendingUploads();
     threadListReqSeqRef.current += 1;
     threadLoadReqSeqRef.current += 1;
+    revisionOpSeqRef.current += 1;
+    activeDeliverablesLoadCountByTaskRef.current.clear();
     dragDepthRef.current = 0;
     hydratedSessionGenRef.current = -1;
     lastHandledRouteKeyRef.current = '';
@@ -1478,6 +1524,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     inboxThreadRef.current = null;
     setActiveThread(null);
     activeThreadRef.current = null;
+    activeTaskIdRef.current = null;
     setActiveThreadTaskStatus(null);
     activeThreadTaskStatusRef.current = null;
     setActiveThreadTaskBusinessStatus(null);
@@ -1513,6 +1560,8 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     setAppliedReplanByTurnId({});
     setReplanErrorByTurnId({});
     setStaleReplanByTurnId({});
+    loadingActiveDeliverablesRef.current = false;
+    setLoadingActiveDeliverables(false);
     setTaskNoticeByTask({});
     setCancelReceiptByTask({});
     setVerifyingStepId(null);
@@ -1537,6 +1586,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     }
 
     return () => {
+      revisionOpSeqRef.current += 1;
       markInFlightChatSendsUnresolved(sessionGen, SWITCH_THREAD_ABORT_MESSAGE);
       abortAllDomainRequests();
       clearAllPendingUploads();
@@ -2296,7 +2346,15 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       return;
     }
 
+    let effectCanceled = false;
     const reqGen = sessionGenRef.current;
+    const isCanceled = (): boolean =>
+      effectCanceled || !isMountedRef.current || reqGen !== sessionGenRef.current;
+    const cleanup = (): void => {
+      effectCanceled = true;
+      revisionOpSeqRef.current += 1;
+    };
+
     const needsInitialHydration = hydratedSessionGenRef.current !== reqGen;
     const hasRouteTaskId = routeTaskId !== undefined && routeTaskId.trim().length > 0;
     const hasRouteDraftGoal = routeDraftGoal !== undefined && routeDraftGoal.trim().length > 0;
@@ -2309,11 +2367,11 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       if (!needsInitialHydration && lastHandledRouteKeyRef.current === routeKey) {
         return;
       }
-      hydratedSessionGenRef.current = reqGen;
-      lastHandledRouteKeyRef.current = routeKey;
 
+      const opSeq = ++revisionOpSeqRef.current;
+      let loadingRevision: PendingTaskRevisionDraft | null = null;
       if (hasRouteDraftGoal) {
-        const loadingRevision: PendingTaskRevisionDraft = {
+        loadingRevision = {
           taskId: targetTaskId,
           draftGoal: routeDraftGoal,
           loading: true,
@@ -2326,14 +2384,16 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       const openRequestedTask = async (): Promise<void> => {
         if (needsInitialHydration) {
           await loadThreadList('', 0, false);
-          if (reqGen !== sessionGenRef.current) {
+          if (isCanceled() || opSeq !== revisionOpSeqRef.current) {
             return;
           }
+          hydratedSessionGenRef.current = reqGen;
         }
         const opened = await openTaskThread(targetTaskId, null, { syncUrl: 'none' });
-        if (reqGen !== sessionGenRef.current) {
+        if (isCanceled() || opSeq !== revisionOpSeqRef.current) {
           return;
         }
+        hydratedSessionGenRef.current = reqGen;
         if (opened !== null) {
           if (hasRouteDraftGoal) {
             draftTextByThreadRef.current.set(opened.threadId, routeDraftGoal);
@@ -2366,10 +2426,22 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
             taskId: targetTaskId,
             ...(routeThreadId !== undefined ? { threadId: routeThreadId } : {}),
           });
+        } else {
+          lastHandledRouteKeyRef.current = routeKey;
         }
       };
       void openRequestedTask();
-      return;
+      return () => {
+        cleanup();
+        if (
+          loadingRevision !== null &&
+          isMountedRef.current &&
+          pendingTaskRevisionDraftRef.current === loadingRevision
+        ) {
+          pendingTaskRevisionDraftRef.current = null;
+          setPendingTaskRevisionDraft(null);
+        }
+      };
     }
 
     // 2. If `draftGoal` arrived without `taskId`, auto-send ONLY when a matching one-time home_draft exists
@@ -2399,21 +2471,21 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         const shouldLoadList =
           needsInitialHydration ||
           (taskThreadsRef.current.length === 0 && inboxThreadRef.current === null);
-        hydratedSessionGenRef.current = reqGen;
-        consumedDraftGoalRef.current.add(handoffConsumeKey);
-        lastHandledRouteKeyRef.current = `${reqGen}|draft|${handoffConsumeKey}`;
 
         const handleMatchedHomeHandoff = async (): Promise<void> => {
           if (shouldLoadList) {
             await loadThreadList('', 0, false);
-            if (reqGen !== sessionGenRef.current) {
+            if (isCanceled()) {
               return;
             }
+            hydratedSessionGenRef.current = reqGen;
           }
           const openedInbox = await openInboxThread({ syncUrl: 'none' });
-          if (reqGen !== sessionGenRef.current) {
+          if (isCanceled() || consumedDraftGoalRef.current.has(handoffConsumeKey)) {
             return;
           }
+          hydratedSessionGenRef.current = reqGen;
+          consumedDraftGoalRef.current.add(handoffConsumeKey);
           lastHandledRouteKeyRef.current = `${reqGen}|${openedInbox?.threadId ?? ''}||`;
           replace({
             space: 'workspace',
@@ -2451,12 +2523,13 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
                 : {}),
               homeDraftStorageKeyToConsume: matchingHomeDraft.storageKey,
             });
+            if (isCanceled()) {
+              return;
+            }
             // If sendChat returned before capturing home_draft (e.g. guard flipped stale mid-await), preserve handoff
-            if (reqGen === sessionGenRef.current) {
-              const remaining = readHomeDraftPayload(session);
-              if (remaining !== null && remaining.handoffId === matchingHomeDraft.handoffId) {
-                preserveBlockedHomeDraft();
-              }
+            const remaining = readHomeDraftPayload(session);
+            if (remaining !== null && remaining.handoffId === matchingHomeDraft.handoffId) {
+              preserveBlockedHomeDraft();
             }
           } else {
             // Preserve full handoff (goal, attachments, intensity) and keep home_draft until sent or discarded
@@ -2465,7 +2538,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         };
 
         void handleMatchedHomeHandoff();
-        return;
+        return cleanup;
       }
 
       // No matching one-time Home handoff -> NEVER auto-send; open inbox, prefill ONLY inbox draft, strip URL param
@@ -2473,20 +2546,21 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       if (consumedDraftGoalRef.current.has(prefillKey)) {
         return;
       }
-      consumedDraftGoalRef.current.add(prefillKey);
-      hydratedSessionGenRef.current = reqGen;
 
       const handleExternalDraftPrefill = async (): Promise<void> => {
         if (needsInitialHydration) {
           await loadThreadList('', 0, false);
-          if (reqGen !== sessionGenRef.current) {
+          if (isCanceled()) {
             return;
           }
+          hydratedSessionGenRef.current = reqGen;
         }
         const openedInbox = await openInboxThread({ syncUrl: 'none' });
-        if (reqGen !== sessionGenRef.current) {
+        if (isCanceled() || consumedDraftGoalRef.current.has(prefillKey)) {
           return;
         }
+        hydratedSessionGenRef.current = reqGen;
+        consumedDraftGoalRef.current.add(prefillKey);
         const inboxDraftKey = openedInbox?.threadId ?? INBOX_DRAFT_FALLBACK_KEY;
         draftTextByThreadRef.current.set(inboxDraftKey, routeDraftGoal);
         const isViewingInbox =
@@ -2506,46 +2580,50 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       };
 
       void handleExternalDraftPrefill();
-      return;
-    }
-
-    if (needsInitialHydration) {
-      hydratedSessionGenRef.current = reqGen;
+      return cleanup;
     }
 
     const routeKey = `${reqGen}|${routeThreadId ?? ''}|${routeTaskId ?? ''}|`;
     if (!needsInitialHydration && lastHandledRouteKeyRef.current === routeKey) {
       return;
     }
-    lastHandledRouteKeyRef.current = routeKey;
 
     // 3. Explicit threadId param
     if (routeThreadId !== undefined && routeThreadId.trim().length > 0) {
+      const targetThreadId = routeThreadId.trim();
       const openRequestedThread = async (): Promise<void> => {
         if (needsInitialHydration) {
           await loadThreadList('', 0, false);
-          if (reqGen !== sessionGenRef.current) {
+          if (isCanceled()) {
             return;
           }
+          hydratedSessionGenRef.current = reqGen;
         }
         let targetThread = activeThreadRef.current;
-        if (targetThread?.threadId !== routeThreadId) {
-          targetThread = await openThreadById(routeThreadId, { syncUrl: 'none' });
-          if (reqGen !== sessionGenRef.current) {
+        if (targetThread?.threadId !== targetThreadId) {
+          targetThread = await openThreadById(targetThreadId, { syncUrl: 'none' });
+          if (isCanceled()) {
             return;
           }
         }
+        hydratedSessionGenRef.current = reqGen;
+        lastHandledRouteKeyRef.current = routeKey;
         restorePreservedHomeDraftIfPresent(session, targetThread);
       };
       void openRequestedThread();
-      return;
+      return cleanup;
     }
 
     // 4. Bare #/conversations: hydrate list, restore saved pointer or fall back to inbox
     if (needsInitialHydration || activeThreadRef.current === null) {
       const hydrateDefault = async (): Promise<void> => {
         const listed = await loadThreadList('', 0, false);
-        if (listed === null || reqGen !== sessionGenRef.current) {
+        if (isCanceled()) {
+          return;
+        }
+        if (listed === null) {
+          hydratedSessionGenRef.current = reqGen;
+          lastHandledRouteKeyRef.current = routeKey;
           return;
         }
         let savedThreadId: string | null = null;
@@ -2560,24 +2638,44 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           }
         }
         if (savedThreadId !== null && savedThreadId !== listed.inboxThread.threadId) {
-          const loadedSaved = await openThreadById(savedThreadId, { syncUrl: 'replace' });
-          if (reqGen !== sessionGenRef.current) {
+          const loadedSaved = await openThreadById(savedThreadId, { syncUrl: 'none' });
+          if (isCanceled()) {
             return;
           }
           if (loadedSaved !== null) {
+            hydratedSessionGenRef.current = reqGen;
+            lastHandledRouteKeyRef.current = `${reqGen}|${loadedSaved.threadId}||`;
+            replace({
+              space: 'workspace',
+              page: 'conversations',
+              threadId: loadedSaved.threadId,
+            });
             restorePreservedHomeDraftIfPresent(session, loadedSaved);
             return;
           }
         }
         const openedInbox = await openThreadById(listed.inboxThread.threadId, {
-          syncUrl: 'replace',
+          syncUrl: 'none',
         });
-        if (reqGen !== sessionGenRef.current) {
+        if (isCanceled()) {
           return;
         }
-        restorePreservedHomeDraftIfPresent(session, openedInbox);
+        if (openedInbox !== null) {
+          hydratedSessionGenRef.current = reqGen;
+          lastHandledRouteKeyRef.current = `${reqGen}|${openedInbox.threadId}||`;
+          replace({
+            space: 'workspace',
+            page: 'conversations',
+            threadId: openedInbox.threadId,
+          });
+          restorePreservedHomeDraftIfPresent(session, openedInbox);
+        } else {
+          hydratedSessionGenRef.current = reqGen;
+          lastHandledRouteKeyRef.current = routeKey;
+        }
       };
       void hydrateDefault();
+      return cleanup;
     }
   }, [
     canUseDesk,
@@ -2601,45 +2699,87 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
   // Active task identification & scoped deliverables / task detail hydration (NO 5s refetch storm)
   const activeTaskId =
     activeThread?.kind === 'task' && activeThread.taskId !== null ? activeThread.taskId : null;
+  activeTaskIdRef.current = activeTaskId;
+  const effectiveLoadingActiveDeliverables =
+    loadingActiveDeliverables ||
+    (activeTaskId !== null && Boolean(revalidatingDeliverablesByTask[activeTaskId]));
+  loadingActiveDeliverablesRef.current = effectiveLoadingActiveDeliverables;
+
   const overviewActiveTask = activeTaskId !== null ? (tasksById.get(activeTaskId) ?? null) : null;
   const detailActiveTask = activeTaskId !== null ? (taskDetailsByTask[activeTaskId] ?? null) : null;
   const activeTask = overviewActiveTask ?? detailActiveTask;
   const activeTaskFingerprint = buildTaskFingerprint(overviewActiveTask ?? undefined);
 
+  const beginActiveDeliverablesLoad = useCallback(
+    (taskId: string, reqGen: number): (() => void) => {
+      const nextCount = (activeDeliverablesLoadCountByTaskRef.current.get(taskId) ?? 0) + 1;
+      activeDeliverablesLoadCountByTaskRef.current.set(taskId, nextCount);
+      if (activeTaskIdRef.current === taskId) {
+        loadingActiveDeliverablesRef.current = true;
+        setLoadingActiveDeliverables(true);
+      }
+
+      let finished = false;
+      return () => {
+        if (finished) {
+          return;
+        }
+        finished = true;
+        if (reqGen !== sessionGenRef.current) {
+          return;
+        }
+        const currCount = activeDeliverablesLoadCountByTaskRef.current.get(taskId) ?? 0;
+        if (currCount <= 1) {
+          activeDeliverablesLoadCountByTaskRef.current.delete(taskId);
+        } else {
+          activeDeliverablesLoadCountByTaskRef.current.set(taskId, currCount - 1);
+        }
+        if (!isMountedRef.current) {
+          return;
+        }
+        if (activeTaskIdRef.current === taskId) {
+          const nextLocalLoading =
+            (activeDeliverablesLoadCountByTaskRef.current.get(taskId) ?? 0) > 0;
+          loadingActiveDeliverablesRef.current =
+            nextLocalLoading || Boolean(revalidatingDeliverablesByTaskRef.current[taskId]);
+          setLoadingActiveDeliverables(nextLocalLoading);
+        }
+      };
+    },
+    [],
+  );
+
   useEffect(() => {
     if (!isAuthenticated || activeTaskId === null) {
+      loadingActiveDeliverablesRef.current = false;
       setLoadingActiveDeliverables(false);
       return;
     }
 
-    let cancelled = false;
     const reqGen = sessionGenRef.current;
-    const hasCached = userDeliverablesByTaskRef.current[activeTaskId] !== undefined;
-    if (!hasCached) {
-      setLoadingActiveDeliverables(true);
-    }
+    const targetTaskId = activeTaskId;
+    const finishLoad = beginActiveDeliverablesLoad(targetTaskId, reqGen);
 
     const fetchContext = async (): Promise<void> => {
       try {
-        const jobs: Promise<unknown>[] = [loadUserDeliverables(activeTaskId)];
-        if (tasksByIdRef.current.get(activeTaskId) === undefined) {
-          jobs.push(loadTaskDetailById(activeTaskId));
+        const jobs: Promise<unknown>[] = [loadUserDeliverables(targetTaskId)];
+        if (tasksByIdRef.current.get(targetTaskId) === undefined) {
+          jobs.push(loadTaskDetailById(targetTaskId));
         }
         await Promise.allSettled(jobs);
       } finally {
-        if (!cancelled && reqGen === sessionGenRef.current) {
-          setLoadingActiveDeliverables(false);
-        }
+        finishLoad();
       }
     };
 
     void fetchContext();
     return () => {
-      cancelled = true;
+      finishLoad();
     };
   }, [
     activeTaskFingerprint,
     activeTaskId,
+    beginActiveDeliverablesLoad,
     isAuthenticated,
     loadTaskDetailById,
     loadUserDeliverables,
@@ -2672,20 +2812,29 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       await refreshCore();
       return;
     }
-    invalidateTaskCache(activeTaskId);
-    setLoadingActiveDeliverables(true);
+    const reqGen = sessionGenRef.current;
+    const targetTaskId = activeTaskId;
+    invalidateTaskCache(targetTaskId);
+    const finishLoad = beginActiveDeliverablesLoad(targetTaskId, reqGen);
     try {
       await Promise.allSettled([
-        loadUserDeliverables(activeTaskId, { force: true }),
-        ...(tasksByIdRef.current.get(activeTaskId) === undefined
-          ? [loadTaskDetailById(activeTaskId, { force: true })]
+        loadUserDeliverables(targetTaskId, { force: true }),
+        ...(tasksByIdRef.current.get(targetTaskId) === undefined
+          ? [loadTaskDetailById(targetTaskId, { force: true })]
           : []),
         refreshCore(),
       ]);
     } finally {
-      setLoadingActiveDeliverables(false);
+      finishLoad();
     }
-  }, [activeTaskId, invalidateTaskCache, loadTaskDetailById, loadUserDeliverables, refreshCore]);
+  }, [
+    activeTaskId,
+    beginActiveDeliverablesLoad,
+    invalidateTaskCache,
+    loadTaskDetailById,
+    loadUserDeliverables,
+    refreshCore,
+  ]);
 
   // Thread sidebar actions
   const handleThreadSearchChange = useCallback(
@@ -3641,7 +3790,15 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       step: TaskDeliverableStepUserDto,
       verdict: 'PASS' | 'RETRY' | 'FAIL',
     ): Promise<void> => {
-      if (!isGuardActive || verifyingStepId !== null || token.trim().length === 0) {
+      const isTaskRevalidating =
+        Boolean(revalidatingDeliverablesByTaskRef.current[taskId]) ||
+        (activeTaskIdRef.current === taskId && loadingActiveDeliverablesRef.current);
+      if (
+        !isGuardActive ||
+        verifyingStepId !== null ||
+        isTaskRevalidating ||
+        token.trim().length === 0
+      ) {
         return;
       }
       const expectedResultId = step.resultId?.trim() ?? '';
@@ -4696,7 +4853,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     activeTaskId,
     activeTask,
     activeDeliverables,
-    loadingActiveDeliverables,
+    loadingActiveDeliverables: effectiveLoadingActiveDeliverables,
     activeDeliverablesError,
     activeTaskApprovals,
     allPendingApprovals: approvals,

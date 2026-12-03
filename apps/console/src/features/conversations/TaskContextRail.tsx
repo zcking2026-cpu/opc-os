@@ -787,11 +787,15 @@ export function TaskContextRail({
                           onChange={(e) => onSetReviewNote(step.stepId, e.target.value)}
                         />
 
-                        {!hasResultId && (
+                        {!hasResultId ? (
                           <p className="conv-inline-hint">
                             正在同步该步骤的成果版本号，同步完成后可提交验收结论。
                           </p>
-                        )}
+                        ) : loadingActiveDeliverables ? (
+                          <p className="conv-inline-hint">
+                            正在刷新该步骤的最新交付成果，刷新完成后可提交验收结论。
+                          </p>
+                        ) : null}
 
                         <div className="conv-verify-actions">
                           <Button

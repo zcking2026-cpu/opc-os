@@ -8212,4 +8212,293 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
       expect(markerDiagAfterTtl.blocked_code).toBe('STEP_RESERVE_CAP_EXCEEDED');
     });
   }, 60_000);
+
+  it('persists candidate scan resume cursor across ticks when a cap-blocked backlog fills MAX_CANDIDATE_SCAN_PAGES * scanLimit even after deferrals expire (F-005)', async () => {
+    try {
+      await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+        const bus = new CommandBus(pool);
+        const artifactStore = new LocalArtifactStore(
+          join(tempRoot, `f005-cross-tick-${randomUUID()}`),
+        );
+        const mcpGateway = new ManagedMcpGateway();
+
+        // Company A: holds 256 priority-100 T2 steps whose sole eligible profile exceeds STEP_RESERVE_CAP_MICRO_USD
+        const coBlocked = await bootstrapCompany(pool, {
+          companyName: 'Cap Full-Scan Blocker Co',
+          founderName: 'Founder Lin',
+          capMicroUsd: microUsd(50_000_000n),
+          quotaPolicy: { maxAgents: 8, maxRequests: 10, maxQueued: 20, maxWaitMs: 10_000 },
+          idempotencyKey: `boot-f005-cursor-a:${randomUUID()}`,
+        });
+        await createPrincipal(bus, {
+          companyId: coBlocked.companyId,
+          actorPrincipalId: coBlocked.founderPrincipalId,
+          idempotencyKey: `f005-cursor-a-worker:${randomUUID()}`,
+          kind: 'service',
+          name: 'F005 Cursor Blocker Worker',
+          permissions: [
+            'org.request.route',
+            'usage.settle',
+            'action.reconcile',
+            'step.claim',
+            'step.result.submit',
+            'view.query',
+          ],
+        });
+        const fundedEnv = await openEnvelope(bus, {
+          companyId: coBlocked.companyId,
+          actorPrincipalId: coBlocked.founderPrincipalId,
+          idempotencyKey: `f005-cursor-a-env:${randomUUID()}`,
+          accountId: coBlocked.budgetAccountId,
+          label: 'Funded $5 Envelope',
+          capMicroUsd: microUsd(5_000_000n),
+        });
+        await pool.query(
+          `INSERT INTO opc.provider_account (company_id, id, provider_name, account_fingerprint, credential_ref, status)
+           VALUES ($1, $2, 'f005-cursor-gw', $3, 'env://OPC_MODEL_API_KEY', 'ACTIVE')`,
+          [coBlocked.companyId, randomUUID(), `f005-cursor-gw:${coBlocked.companyId}`],
+        );
+
+        // Company B: holds runnable T0 steps (low-priority behind backlog, plus high-priority after wrap)
+        const coRunnable = await bootstrapCompany(pool, {
+          companyName: 'Runnable Behind Full-Scan Co',
+          founderName: 'Founder Chen',
+          capMicroUsd: microUsd(10_000_000n),
+          quotaPolicy: { maxAgents: 8, maxRequests: 10, maxQueued: 20, maxWaitMs: 10_000 },
+          idempotencyKey: `boot-f005-cursor-b:${randomUUID()}`,
+        });
+        const workerB = await createPrincipal(bus, {
+          companyId: coRunnable.companyId,
+          actorPrincipalId: coRunnable.founderPrincipalId,
+          idempotencyKey: `f005-cursor-b-worker:${randomUUID()}`,
+          kind: 'service',
+          name: 'F005 Cursor Runnable Worker',
+          permissions: [
+            'org.request.route',
+            'usage.settle',
+            'action.reconcile',
+            'step.claim',
+            'step.result.submit',
+            'view.query',
+          ],
+        });
+
+        let modelCallCount = 0;
+        const modelGateway: ModelGatewayPort = {
+          describe: () => ({
+            providerId: 'f005-cursor-gw',
+            modelId: 'expensive-t2-model',
+            supportsStreaming: true,
+            supportsJsonMode: true,
+            supportsToolCalls: true,
+            maxContextTokens: 32_000,
+            maxOutputTokens: 2_048,
+          }),
+          async *invokeStream(): AsyncIterable<ModelStreamEvent> {
+            modelCallCount += 1;
+            yield {
+              type: 'done',
+              finishReason: 'stop',
+              fullText: JSON.stringify({
+                type: 'complete',
+                summary: 'unexpected',
+                outputText: 'unexpected',
+              }),
+              usage: {
+                inputTokens: 100,
+                outputTokens: 50,
+                costMicroUsd: nonNegativeMicroUsd(100n),
+              },
+              usageReported: true,
+            };
+          },
+        };
+
+        const profiles: ExecutionProfileCandidate[] = [
+          {
+            profileId: 't0-local',
+            supportedTiers: ['T0'],
+            modelId: null,
+            providerId: null,
+            dataRegions: ['us-east-1', 'local'],
+            capabilities: ['text.dedupe_lines'],
+            maxSensitivity: 'restricted',
+            qualityScore: 100,
+            expectedLatencyMs: 10,
+            expectedModelCostMicroUsd: microUsd(0n),
+          },
+          {
+            profileId: 'expensive-t2-profile',
+            supportedTiers: ['T1', 'T2', 'T3', 'T4', 'T5'],
+            modelId: 'expensive-t2-model',
+            providerId: 'f005-cursor-gw',
+            dataRegions: ['us-east-1', 'local'],
+            capabilities: ['streaming', 'json_mode', 'tool_calls'],
+            maxSensitivity: 'confidential',
+            qualityScore: 95,
+            expectedLatencyMs: 300,
+            expectedModelCostMicroUsd: microUsd(2_500_000n),
+          },
+        ];
+
+        // Production scanLimit = Math.max(maxStepsPerTick * 4, 16) = 16 when maxStepsPerTick = 1;
+        // MAX_CANDIDATE_SCAN_PAGES (16) * scanLimit (16) = 256 rows per tick.
+        const rt = new OpcServerBackgroundRuntime({
+          pool,
+          bus,
+          artifactStore,
+          modelGateway,
+          mcpGateway,
+          options: {
+            enabled: true,
+            autoStart: false,
+            maxStepsPerTick: 1,
+            profileCandidates: profiles,
+          },
+        });
+
+        // Seed 256 priority-100 cap-blocked T2 steps in a single task so seeding completes rapidly
+        const blockedSteps = Array.from({ length: 256 }, (_, i) => ({
+          stepKey: `cap_${i}`,
+          title: `Cap-blocked T2 step ${i}`,
+          executionTier: 'T2' as const,
+        }));
+        const capBacklogTask = await createTask(bus, {
+          companyId: coBlocked.companyId,
+          actorPrincipalId: coBlocked.founderPrincipalId,
+          idempotencyKey: `f005-cursor-cap-task:${randomUUID()}`,
+          title: 'Cap-Blocked 256-Step Backlog',
+          priority: 100,
+          envelopeId: fundedEnv.result.envelopeId,
+          steps: blockedSteps,
+        });
+        await transitionTask(bus, {
+          companyId: coBlocked.companyId,
+          actorPrincipalId: coBlocked.founderPrincipalId,
+          taskId: capBacklogTask.result.taskId,
+          targetStatus: 'READY',
+          expectedVersion: 1,
+          idempotencyKey: `f005-cursor-cap-ready:${randomUUID()}`,
+        });
+
+        const createRunnableT0Task = async (tag: string, priority: number, text: string) => {
+          const t = await createTask(bus, {
+            companyId: coRunnable.companyId,
+            actorPrincipalId: coRunnable.founderPrincipalId,
+            idempotencyKey: `f005-cursor-runnable-task-${tag}:${randomUUID()}`,
+            title: `Runnable T0 (${tag})`,
+            priority,
+            steps: [
+              {
+                stepKey: 's1',
+                title: `Dedupe lines (${tag})`,
+                executionTier: 'T0',
+                capabilityRef: 'text.dedupe_lines',
+                input: { text },
+                assignedPrincipalId: workerB.result.principalId,
+              },
+            ],
+          });
+          await transitionTask(bus, {
+            companyId: coRunnable.companyId,
+            actorPrincipalId: coRunnable.founderPrincipalId,
+            taskId: t.result.taskId,
+            targetStatus: 'READY',
+            expectedVersion: 1,
+            idempotencyKey: `f005-cursor-runnable-ready-${tag}:${randomUUID()}`,
+          });
+          return { taskId: t.result.taskId, stepId: t.result.steps[0]!.stepId };
+        };
+
+        const runnableLow = await createRunnableT0Task('low-behind-256', 10, 'a\nb\na\n');
+
+        let fakeNowMs = Date.now();
+        vi.spyOn(Date, 'now').mockImplementation(() => fakeNowMs);
+
+        // Tick 1: all 16 pages (256 rows) are consumed by Company A's cap-blocked backlog
+        const tick1 = await rt.tick();
+        expect(tick1.errors).toEqual([]);
+        expect(tick1.executedSteps).toBe(0);
+        expect(modelCallCount).toBe(0);
+
+        const lowAfterTick1 = (
+          await pool.query<{ status: string }>(
+            'SELECT status FROM opc.step WHERE company_id = $1 AND id = $2',
+            [coRunnable.companyId, runnableLow.stepId],
+          )
+        ).rows[0]!;
+        expect(lowAfterTick1.status).toBe('READY');
+
+        // Advance past PREFLIGHT_DEFER_MS (15_000ms) so ALL 256 deferrals expire before Tick 2
+        fakeNowMs += 20_000;
+
+        // Tick 2: must resume from persisted #candidateScanResumeCursor past all 256 cap-blocked rows
+        const tick2 = await rt.tick();
+        expect(tick2.errors).toEqual([]);
+        expect(tick2.executedSteps).toBe(1);
+        expect(modelCallCount).toBe(0);
+
+        const lowStepAfterTick2 = (
+          await pool.query<{ status: string }>(
+            'SELECT status FROM opc.step WHERE company_id = $1 AND id = $2',
+            [coRunnable.companyId, runnableLow.stepId],
+          )
+        ).rows[0]!;
+        expect(lowStepAfterTick2.status).toBe('SUCCEEDED');
+        const lowTaskAfterTick2 = (
+          await pool.query<{ status: string }>(
+            'SELECT status FROM opc.task WHERE company_id = $1 AND id = $2',
+            [coRunnable.companyId, runnableLow.taskId],
+          )
+        ).rows[0]!;
+        expect(lowTaskAfterTick2.status).toBe('VERIFYING');
+
+        // Tick 3: cursor wrapped/reset cleanly to the start, so a new priority-200 step runs immediately
+        const runnableHigh = await createRunnableT0Task('high-after-wrap', 200, 'x\ny\nx\n');
+        const tick3 = await rt.tick();
+        expect(tick3.errors).toEqual([]);
+        expect(tick3.executedSteps).toBe(1);
+        expect(modelCallCount).toBe(0);
+
+        const highStepAfterTick3 = (
+          await pool.query<{ status: string }>(
+            'SELECT status FROM opc.step WHERE company_id = $1 AND id = $2',
+            [coRunnable.companyId, runnableHigh.stepId],
+          )
+        ).rows[0]!;
+        expect(highStepAfterTick3.status).toBe('SUCCEEDED');
+        const highTaskAfterTick3 = (
+          await pool.query<{ status: string }>(
+            'SELECT status FROM opc.task WHERE company_id = $1 AND id = $2',
+            [coRunnable.companyId, runnableHigh.taskId],
+          )
+        ).rows[0]!;
+        expect(highTaskAfterTick3.status).toBe('VERIFYING');
+
+        // Tick 4: only the 256 cap-blocked rows remain READY, filling all 16 pages again
+        const tick4 = await rt.tick();
+        expect(tick4.errors).toEqual([]);
+        expect(tick4.executedSteps).toBe(0);
+        expect(modelCallCount).toBe(0);
+
+        // Advance past PREFLIGHT_DEFER_MS again so Tick 5 has empty tail after cursor and must wrap in-tick
+        fakeNowMs += 20_000;
+        const runnableWrapHigh = await createRunnableT0Task('wrap-from-tail', 200, 'm\nn\nm\n');
+        const tick5 = await rt.tick();
+        expect(tick5.errors).toEqual([]);
+        expect(tick5.executedSteps).toBe(1);
+        expect(modelCallCount).toBe(0);
+
+        const wrapStepAfterTick5 = (
+          await pool.query<{ status: string }>(
+            'SELECT status FROM opc.step WHERE company_id = $1 AND id = $2',
+            [coRunnable.companyId, runnableWrapHigh.stepId],
+          )
+        ).rows[0]!;
+        expect(wrapStepAfterTick5.status).toBe('SUCCEEDED');
+      });
+    } finally {
+      vi.restoreAllMocks();
+    }
+  }, 60_000);
 });

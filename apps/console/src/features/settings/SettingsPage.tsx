@@ -333,6 +333,7 @@ export function SettingsPage() {
   const [maxRequestsInput, setMaxRequestsInput] = useState<string>('');
   const [maxQueuedInput, setMaxQueuedInput] = useState<string>('');
   const [maxWaitMsInput, setMaxWaitMsInput] = useState<string>('');
+  const [quotaBaseVersion, setQuotaBaseVersion] = useState<number | null>(null);
   const [quotaDirty, setQuotaDirty] = useState<boolean>(false);
   const [quotaSaving, setQuotaSaving] = useState<boolean>(false);
   const [quotaError, setQuotaError] = useState<string | null>(null);
@@ -342,7 +343,19 @@ export function SettingsPage() {
   const [quotaRefreshInFlight, setQuotaRefreshInFlight] = useState<boolean>(false);
   const quotaRefreshStartSeqRef = useRef<number>(overviewRefreshSeq);
 
-  // Sync quota form fields from overview.quota while untouched
+  // Reset quota feedback and captured base version on session change
+  // (Declared before the untouched-sync effect so initial mount with loaded overview still populates quotaBaseVersion.)
+  useEffect(() => {
+    setQuotaBaseVersion(null);
+    setQuotaDirty(false);
+    setQuotaError(null);
+    setQuotaConflict(false);
+    setQuotaSuccess(null);
+    setQuotaRefreshRequested(false);
+    setQuotaRefreshInFlight(false);
+  }, [sessionGen]);
+
+  // Sync quota form fields and base version atomically from overview.quota while untouched
   useEffect(() => {
     if (overview === null || quotaDirty) {
       return;
@@ -351,17 +364,8 @@ export function SettingsPage() {
     setMaxRequestsInput(String(overview.quota.maxRequests));
     setMaxQueuedInput(String(overview.quota.maxQueued));
     setMaxWaitMsInput(String(overview.quota.maxWaitMs));
+    setQuotaBaseVersion(overview.quota.version);
   }, [overview, quotaDirty]);
-
-  // Reset quota feedback on session change
-  useEffect(() => {
-    setQuotaDirty(false);
-    setQuotaError(null);
-    setQuotaConflict(false);
-    setQuotaSuccess(null);
-    setQuotaRefreshRequested(false);
-    setQuotaRefreshInFlight(false);
-  }, [sessionGen]);
 
   const handleRefreshQuota = useCallback(async (): Promise<void> => {
     const reqGen = sessionGenRef.current;
@@ -387,7 +391,12 @@ export function SettingsPage() {
       guardState !== 'error' &&
       (overviewRefreshSeq > quotaRefreshStartSeqRef.current || coreError === null)
     ) {
-      if (quotaConflict) {
+      if (quotaConflict || !quotaDirty) {
+        setMaxAgentsInput(String(overview.quota.maxAgents));
+        setMaxRequestsInput(String(overview.quota.maxRequests));
+        setMaxQueuedInput(String(overview.quota.maxQueued));
+        setMaxWaitMsInput(String(overview.quota.maxWaitMs));
+        setQuotaBaseVersion(overview.quota.version);
         setQuotaDirty(false);
       }
       setQuotaConflict(false);
@@ -402,6 +411,7 @@ export function SettingsPage() {
     overview,
     overviewRefreshSeq,
     quotaConflict,
+    quotaDirty,
     quotaRefreshInFlight,
     quotaRefreshRequested,
     refreshing,
@@ -419,11 +429,21 @@ export function SettingsPage() {
             : null;
 
   const isQuotaFormDisabled =
-    guardState !== 'active' || guardStale || overview === null || quotaSaving || quotaConflict;
+    guardState !== 'active' ||
+    guardStale ||
+    overview === null ||
+    quotaBaseVersion === null ||
+    quotaSaving ||
+    quotaConflict;
 
   const handleSaveQuota = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
     event.preventDefault();
-    if (isQuotaFormDisabled || overview === null || token.length === 0) {
+    if (
+      isQuotaFormDisabled ||
+      overview === null ||
+      quotaBaseVersion === null ||
+      token.length === 0
+    ) {
       return;
     }
 
@@ -447,7 +467,7 @@ export function SettingsPage() {
     }
 
     const reqGen = sessionGenRef.current;
-    const expectedVersion = overview.quota.version;
+    const expectedVersion = quotaBaseVersion;
     setQuotaSaving(true);
 
     try {
@@ -1154,6 +1174,7 @@ export function SettingsPage() {
                       setMaxRequestsInput(String(overview.quota.maxRequests));
                       setMaxQueuedInput(String(overview.quota.maxQueued));
                       setMaxWaitMsInput(String(overview.quota.maxWaitMs));
+                      setQuotaBaseVersion(overview.quota.version);
                     }}
                   >
                     重置改动
