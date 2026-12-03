@@ -1,0 +1,1519 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import {
+  approvePendingActionByReviewRef,
+  ATTENTION_PRIORITIES_LIST,
+  enqueueAttentionItemApi,
+  fetchAttentionInbox,
+  formatMicroUsdString,
+  markAttentionItemStateApi,
+  newIdempotencyKey,
+  OpcApiError,
+  rearmCompanyApi,
+  stopCompanyApi,
+  updateAttentionSilencePolicyApi,
+  type AttentionInboxDto,
+  type AttentionPriorityDto,
+  type PendingApprovalDto,
+} from '../../api';
+import { isUnauthorizedApiError, useAuth } from '../../app/providers/AuthProvider';
+import { useWorkspaceData } from '../../app/providers/WorkspaceDataProvider';
+import { useRouter } from '../../app/router';
+import {
+  ApprovalCard,
+  Badge,
+  Button,
+  Dialog,
+  EmptyState,
+  ErrorState,
+  LoadingState,
+  StatusIndicator,
+  Tabs,
+  type TabItem,
+} from '../../design-system/components';
+import {
+  evaluateApprovalEligibility,
+  getApprovalBusinessTitle,
+} from '../../design-system/status/approval-policy';
+import {
+  parseOptionalNonNegSafeIntInput,
+  parseOptionalUuidInput,
+  parseSha256HexInput,
+  parseSilencePrioritiesInput,
+  parseStrictIsoWithTzInput,
+  type SilenceablePriorityDto,
+} from '../../form-utils';
+import './ops-pages.css';
+
+export interface OpsGovernanceSecurityPageProps {
+  readonly refreshTrigger?: number | undefined;
+}
+
+type GovernanceSubTab = 'approvals' | 'budgets' | 'attention';
+
+interface BannerFeedback {
+  readonly tone: 'success' | 'warning' | 'danger' | 'info';
+  readonly text: string;
+}
+
+function isAbortError(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && 'name' in err && err.name === 'AbortError';
+}
+
+function isForbiddenApiError(err: unknown): boolean {
+  return (
+    err instanceof OpcApiError &&
+    (err.status === 403 ||
+      err.code === 'FORBIDDEN' ||
+      err.code === 'SEPARATION_OF_DUTIES_VIOLATION' ||
+      err.code === 'NOT_FOUND_OR_FORBIDDEN')
+  );
+}
+
+function formatOpsError(err: unknown): string {
+  if (err instanceof OpcApiError) {
+    return `[${err.code} / HTTP ${err.status}] ${err.message}`;
+  }
+  return err instanceof Error ? err.message : String(err);
+}
+
+function resolveGovernanceSubTab(raw: string | undefined): GovernanceSubTab {
+  if (raw === 'budgets' || raw === 'attention' || raw === 'approvals') {
+    return raw;
+  }
+  return 'approvals';
+}
+
+export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecurityPageProps) {
+  const { token, session, sessionGen, handleUnauthorized } = useAuth();
+  const {
+    overview,
+    approvals,
+    guardState,
+    guardStale,
+    stopEpoch,
+    recoveryEpoch,
+    coreError,
+    coreForbidden,
+    refreshing,
+    refreshCore,
+    applyGuardUpdate,
+  } = useWorkspaceData();
+  const { route, navigate } = useRouter();
+
+  const activeSubTab: GovernanceSubTab =
+    route.space === 'ops' && route.category === 'governance'
+      ? resolveGovernanceSubTab(route.subTab)
+      : 'approvals';
+
+  const sessionGenRef = useRef<number>(sessionGen);
+  sessionGenRef.current = sessionGen;
+  const tokenRef = useRef<string>(token);
+  tokenRef.current = token;
+
+  // Guard lifecycle (INV-4)
+  const isGuardBlocked = guardState !== 'active' || guardStale;
+  const guardBlockedReason = useMemo<string | null>(() => {
+    if (guardState === 'stopped') {
+      return '公司已处于紧急暂停状态（STOPPED），已禁止所有外部操作批准与常规治理修改；请先完成对账并在上方执行 Rearm Company 恢复运行。';
+    }
+    if (guardState === 'loading') {
+      return '正在同步公司守卫状态与纪元，完成前暂停审批与变更操作。';
+    }
+    if (guardState === 'error') {
+      return '守卫状态同步失败，请先点击刷新确认最新纪元后再执行操作。';
+    }
+    if (guardStale) {
+      return '守卫状态已过期，正在重新核验最新纪元，请稍候完成后再操作。';
+    }
+    return null;
+  }, [guardState, guardStale]);
+
+  const canStopCompany = guardState === 'active' && !guardStale;
+  const canRearmCompany =
+    guardState === 'stopped' && !guardStale && stopEpoch !== null && recoveryEpoch !== null;
+
+  // Action feedback & modals
+  const [busyAction, setBusyAction] = useState<boolean>(false);
+  const [approvingId, setApprovingId] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<BannerFeedback | null>(null);
+
+  const [stopDialogOpen, setStopDialogOpen] = useState<boolean>(false);
+  const [stopReason, setStopReason] = useState<string>('Founder emergency stop from Console v1.3');
+  const [rearmDialogOpen, setRearmDialogOpen] = useState<boolean>(false);
+  const [rearmApprovalRef, setRearmApprovalRef] = useState<string>('');
+  const [rearmInventoryRef, setRearmInventoryRef] = useState<string>('');
+
+  // ── Sub-tab 3: Attention Inbox & Silence Policy ──
+  const [inbox, setInbox] = useState<AttentionInboxDto | null>(null);
+  const [inboxLoading, setInboxLoading] = useState<boolean>(false);
+  const [inboxError, setInboxError] = useState<string | null>(null);
+  const [inboxForbidden, setInboxForbidden] = useState<boolean>(false);
+  const attentionAbortRef = useRef<AbortController | null>(null);
+
+  const [silenceP1, setSilenceP1] = useState<boolean>(false);
+  const [silenceP2, setSilenceP2] = useState<boolean>(false);
+  const [silenceP3, setSilenceP3] = useState<boolean>(false);
+  const [digestWindowInput, setDigestWindowInput] = useState<string>('900');
+  const [silenceDirty, setSilenceDirty] = useState<boolean>(false);
+
+  const [attnRecipient, setAttnRecipient] = useState<string>('');
+  const [attnCategory, setAttnCategory] = useState<string>('approvals');
+  const [attnPriority, setAttnPriority] = useState<AttentionPriorityDto>('P1');
+  const [attnDedupKey, setAttnDedupKey] = useState<string>('');
+  const [attnTitle, setAttnTitle] = useState<string>('');
+  const [attnDecisionRef, setAttnDecisionRef] = useState<string>('');
+  const [attnParamsHash, setAttnParamsHash] = useState<string>('');
+  const [attnDeadlineIso, setAttnDeadlineIso] = useState<string>('');
+
+  const mutationAbortRef = useRef<AbortController | null>(null);
+
+  // Reset all scoped state on session switch / disconnect
+  useEffect(() => {
+    attentionAbortRef.current?.abort();
+    attentionAbortRef.current = null;
+    mutationAbortRef.current?.abort();
+    mutationAbortRef.current = null;
+
+    setBusyAction(false);
+    setApprovingId(null);
+    setFeedback(null);
+    setStopDialogOpen(false);
+    setRearmDialogOpen(false);
+    setRearmApprovalRef('');
+    setRearmInventoryRef('');
+
+    setInbox(null);
+    setInboxError(null);
+    setInboxForbidden(false);
+    setSilenceDirty(false);
+    setAttnRecipient('');
+  }, [sessionGen]);
+
+  useEffect(() => {
+    return () => {
+      attentionAbortRef.current?.abort();
+      mutationAbortRef.current?.abort();
+    };
+  }, []);
+
+  // Sync silence policy inputs when inbox loads and form is not dirty
+  useEffect(() => {
+    if (inbox === null || silenceDirty) {
+      return;
+    }
+    const silenced = new Set<string>(inbox.preference.silencedPriorities);
+    setSilenceP1(silenced.has('P1'));
+    setSilenceP2(silenced.has('P2'));
+    setSilenceP3(silenced.has('P3'));
+    setDigestWindowInput(String(inbox.preference.digestBatchWindowSeconds));
+  }, [inbox, silenceDirty]);
+
+  // Task title lookup for ApprovalCard context
+  const taskTitleById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const task of overview?.tasks ?? []) {
+      map.set(task.taskId, task.title);
+    }
+    return map;
+  }, [overview?.tasks]);
+
+  // ── Scoped Lazy Fetch: Attention Inbox (activeSubTab === 'attention') ──
+  const fetchAttentionScoped = useCallback(async (): Promise<void> => {
+    const reqToken = tokenRef.current;
+    const reqGen = sessionGenRef.current;
+    if (reqToken.length === 0 || session === null) {
+      return;
+    }
+
+    attentionAbortRef.current?.abort();
+    const controller = new AbortController();
+    attentionAbortRef.current = controller;
+
+    setInboxLoading(true);
+    setInboxError(null);
+    setInboxForbidden(false);
+
+    try {
+      const nextInbox = await fetchAttentionInbox(reqToken, false, controller.signal);
+      if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
+        return;
+      }
+      setInbox(nextInbox);
+    } catch (err: unknown) {
+      if (controller.signal.aborted || isAbortError(err) || sessionGenRef.current !== reqGen) {
+        return;
+      }
+      if (isUnauthorizedApiError(err)) {
+        handleUnauthorized();
+        return;
+      }
+      if (isForbiddenApiError(err)) {
+        setInbox(null);
+        setInboxForbidden(true);
+        setInboxError('当前凭据无权读取注意力收件箱与静默策略（HTTP 403），会话状态未受影响。');
+        return;
+      }
+      setInboxError(formatOpsError(err));
+    } finally {
+      if (attentionAbortRef.current === controller) {
+        attentionAbortRef.current = null;
+      }
+      if (sessionGenRef.current === reqGen) {
+        setInboxLoading(false);
+      }
+    }
+  }, [handleUnauthorized, session]);
+
+  useEffect(() => {
+    if (activeSubTab !== 'attention' || token.length === 0 || session === null) {
+      return;
+    }
+    void fetchAttentionScoped();
+    return () => {
+      attentionAbortRef.current?.abort();
+      attentionAbortRef.current = null;
+    };
+  }, [activeSubTab, fetchAttentionScoped, refreshTrigger, session, sessionGen, token]);
+
+  // ── Kill-Switch Mutations (Stop & Rearm with applyGuardUpdate + refreshCore) ──
+  const handleStopConfirm = async (e: FormEvent): Promise<void> => {
+    e.preventDefault();
+    if (!canStopCompany || busyAction || tokenRef.current.length === 0) {
+      return;
+    }
+    const trimmedReason = stopReason.trim();
+    if (trimmedReason.length === 0) {
+      setFeedback({ tone: 'warning', text: '请填写紧急暂停原因（Stop Reason）。' });
+      return;
+    }
+
+    const reqToken = tokenRef.current;
+    const reqGen = sessionGenRef.current;
+    const prevStopEpoch = stopEpoch ?? overview?.guard.stopEpoch ?? 0;
+    const prevRecoveryEpoch = recoveryEpoch ?? overview?.guard.recoveryEpoch ?? 0;
+
+    setBusyAction(true);
+    setFeedback(null);
+    try {
+      await stopCompanyApi(reqToken, trimmedReason);
+      if (sessionGenRef.current !== reqGen) {
+        return;
+      }
+      setStopDialogOpen(false);
+      applyGuardUpdate({
+        stopped: true,
+        stopEpoch: prevStopEpoch + 1,
+        recoveryEpoch: prevRecoveryEpoch,
+      });
+      setFeedback({
+        tone: 'warning',
+        text: 'StopCompany 已执行：已原子置位 stopped=true 并递增 stop_epoch，正在同步服务端最新守卫状态。',
+      });
+      await refreshCore();
+    } catch (err: unknown) {
+      if (sessionGenRef.current !== reqGen) {
+        return;
+      }
+      if (isUnauthorizedApiError(err)) {
+        handleUnauthorized();
+        return;
+      }
+      if (
+        err instanceof OpcApiError &&
+        (err.status === 409 || err.code === 'CONFLICT_CAS' || err.code === 'COMPANY_STOPPED')
+      ) {
+        setStopDialogOpen(false);
+        void refreshCore();
+      }
+      setFeedback({ tone: 'danger', text: `StopCompany 失败：${formatOpsError(err)}` });
+    } finally {
+      if (sessionGenRef.current === reqGen) {
+        setBusyAction(false);
+      }
+    }
+  };
+
+  const handleRearmConfirm = async (e: FormEvent): Promise<void> => {
+    e.preventDefault();
+    if (
+      !canRearmCompany ||
+      busyAction ||
+      tokenRef.current.length === 0 ||
+      stopEpoch === null ||
+      recoveryEpoch === null
+    ) {
+      return;
+    }
+    const trimmedApproval = rearmApprovalRef.trim();
+    if (trimmedApproval.length === 0) {
+      setFeedback({
+        tone: 'warning',
+        text: 'Approval reference is required to rearm the company.',
+      });
+      return;
+    }
+
+    const reqToken = tokenRef.current;
+    const reqGen = sessionGenRef.current;
+    const expectedStopEpoch = stopEpoch;
+    const expectedRecoveryEpoch = recoveryEpoch;
+    const trimmedInventory = rearmInventoryRef.trim();
+
+    setBusyAction(true);
+    setFeedback(null);
+    try {
+      await rearmCompanyApi(reqToken, expectedStopEpoch, trimmedApproval, {
+        expectedRecoveryEpoch,
+        ...(trimmedInventory.length > 0 ? { reconciliationInventoryRef: trimmedInventory } : {}),
+      });
+      if (sessionGenRef.current !== reqGen) {
+        return;
+      }
+      setRearmDialogOpen(false);
+      setRearmApprovalRef('');
+      setRearmInventoryRef('');
+      applyGuardUpdate({
+        stopped: false,
+        stopEpoch: expectedStopEpoch,
+        recoveryEpoch: expectedRecoveryEpoch + 1,
+      });
+      setFeedback({
+        tone: 'success',
+        text: `RearmCompany 已通过 CAS 核验（stopEpoch=${expectedStopEpoch}, recoveryEpoch=${expectedRecoveryEpoch}），公司已恢复运行。`,
+      });
+      await refreshCore();
+    } catch (err: unknown) {
+      if (sessionGenRef.current !== reqGen) {
+        return;
+      }
+      if (isUnauthorizedApiError(err)) {
+        handleUnauthorized();
+        return;
+      }
+      if (
+        err instanceof OpcApiError &&
+        (err.status === 409 || err.code === 'CONFLICT_CAS' || err.code === 'COMPANY_STOPPED')
+      ) {
+        setRearmDialogOpen(false);
+        void refreshCore();
+      }
+      setFeedback({ tone: 'danger', text: `RearmCompany 失败：${formatOpsError(err)}` });
+    } finally {
+      if (sessionGenRef.current === reqGen) {
+        setBusyAction(false);
+      }
+    }
+  };
+
+  // ── Pending Action Approval Mutation (INV-2: reviewRef-bound via ApprovalCard) ──
+  const handleApproveAction = useCallback(
+    async (approval: PendingApprovalDto, reviewRef: string): Promise<void> => {
+      if (approvingId !== null || busyAction || isGuardBlocked || tokenRef.current.length === 0) {
+        return;
+      }
+      const evaluation = evaluateApprovalEligibility(approval, session);
+      const trimmedRef = reviewRef.trim();
+      if (
+        !evaluation.canApproveInConsole ||
+        evaluation.state !== 'reviewable' ||
+        trimmedRef.length === 0
+      ) {
+        setFeedback({
+          tone: 'warning',
+          text: evaluation.reasonText ?? '当前审批条目不满足控制台批准条件，请刷新后核对。',
+        });
+        return;
+      }
+
+      const reqToken = tokenRef.current;
+      const reqGen = sessionGenRef.current;
+      mutationAbortRef.current?.abort();
+      const controller = new AbortController();
+      mutationAbortRef.current = controller;
+
+      setApprovingId(approval.approvalId);
+      setFeedback(null);
+
+      try {
+        await approvePendingActionByReviewRef(reqToken, approval.approvalId, trimmedRef, {
+          reason: 'Approved via Founder Console v1.3',
+          idempotencyKey: newIdempotencyKey(),
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
+          return;
+        }
+        setFeedback({
+          tone: 'success',
+          text: `已授权执行「${getApprovalBusinessTitle(approval)}」（approvalId=${approval.approvalId.slice(0, 8)}）。`,
+        });
+        await refreshCore();
+      } catch (err: unknown) {
+        if (controller.signal.aborted || isAbortError(err) || sessionGenRef.current !== reqGen) {
+          return;
+        }
+        if (isUnauthorizedApiError(err)) {
+          handleUnauthorized();
+          return;
+        }
+        if (
+          err instanceof OpcApiError &&
+          (err.code === 'COMPANY_STOPPED' || err.status === 409 || err.code === 'CONFLICT_CAS')
+        ) {
+          void refreshCore();
+        }
+        setFeedback({ tone: 'danger', text: `审批提交失败：${formatOpsError(err)}` });
+      } finally {
+        if (mutationAbortRef.current === controller) {
+          mutationAbortRef.current = null;
+        }
+        if (sessionGenRef.current === reqGen) {
+          setApprovingId((curr) => (curr === approval.approvalId ? null : curr));
+        }
+      }
+    },
+    [approvingId, busyAction, handleUnauthorized, isGuardBlocked, refreshCore, session],
+  );
+
+  // ── Attention Inbox Mutations ──
+  const runAttentionMutation = useCallback(
+    async (fn: (reqToken: string) => Promise<string>): Promise<boolean> => {
+      const reqToken = tokenRef.current;
+      const reqGen = sessionGenRef.current;
+      if (reqToken.length === 0 || busyAction || isGuardBlocked) {
+        return false;
+      }
+      setBusyAction(true);
+      setFeedback(null);
+      try {
+        const message = await fn(reqToken);
+        if (sessionGenRef.current !== reqGen) {
+          return false;
+        }
+        setFeedback({ tone: 'success', text: message });
+        await fetchAttentionScoped();
+        return true;
+      } catch (err: unknown) {
+        if (sessionGenRef.current !== reqGen) {
+          return false;
+        }
+        if (isUnauthorizedApiError(err)) {
+          handleUnauthorized();
+          return false;
+        }
+        if (
+          err instanceof OpcApiError &&
+          (err.code === 'COMPANY_STOPPED' || err.status === 409 || err.code === 'CONFLICT_CAS')
+        ) {
+          void refreshCore();
+        }
+        setFeedback({ tone: 'danger', text: formatOpsError(err) });
+        return false;
+      } finally {
+        if (sessionGenRef.current === reqGen) {
+          setBusyAction(false);
+        }
+      }
+    },
+    [busyAction, fetchAttentionScoped, handleUnauthorized, isGuardBlocked, refreshCore],
+  );
+
+  const handleSilenceSubmit = async (e: FormEvent): Promise<void> => {
+    e.preventDefault();
+    if (isGuardBlocked) {
+      return;
+    }
+    const chosen: SilenceablePriorityDto[] = [];
+    if (silenceP1) chosen.push('P1');
+    if (silenceP2) chosen.push('P2');
+    if (silenceP3) chosen.push('P3');
+
+    const validated = parseSilencePrioritiesInput(chosen);
+    if (!validated.ok) {
+      setFeedback({ tone: 'warning', text: validated.message });
+      return;
+    }
+    const parsedDigest = parseOptionalNonNegSafeIntInput(
+      digestWindowInput,
+      'digestBatchWindowSeconds',
+    );
+    if (!parsedDigest.ok) {
+      setFeedback({ tone: 'warning', text: parsedDigest.message });
+      return;
+    }
+    const ok = await runAttentionMutation(async (reqToken) => {
+      await updateAttentionSilencePolicyApi(reqToken, {
+        silencedPriorities: validated.value,
+        digestBatchWindowSeconds: parsedDigest.value,
+        ...(inbox !== null ? { expectedVersion: inbox.preference.version } : {}),
+      });
+      return 'Attention silence policy updated (P0 remains strictly immune).';
+    });
+    if (ok) {
+      setSilenceDirty(false);
+    }
+  };
+
+  const defaultRecipientPrincipalId = inbox?.recipientPrincipalId ?? session?.principalId ?? '';
+
+  const handleEnqueueSubmit = async (e: FormEvent): Promise<void> => {
+    e.preventDefault();
+    if (isGuardBlocked) {
+      return;
+    }
+    const targetRecipient = attnRecipient.trim() || defaultRecipientPrincipalId;
+    const parsedRecip = parseOptionalUuidInput(targetRecipient, 'recipientPrincipalId');
+    if (!parsedRecip.ok || parsedRecip.value === undefined) {
+      setFeedback({
+        tone: 'warning',
+        text: parsedRecip.ok ? 'recipientPrincipalId is required.' : parsedRecip.message,
+      });
+      return;
+    }
+    if (
+      attnCategory.trim().length === 0 ||
+      attnDedupKey.trim().length === 0 ||
+      attnTitle.trim().length === 0
+    ) {
+      setFeedback({ tone: 'warning', text: 'category, dedupKey, and title are required.' });
+      return;
+    }
+    let verifiedHash: string | undefined;
+    if (attnParamsHash.trim().length > 0) {
+      const parsedHash = parseSha256HexInput(attnParamsHash, 'paramsHash');
+      if (!parsedHash.ok) {
+        setFeedback({ tone: 'warning', text: parsedHash.message });
+        return;
+      }
+      verifiedHash = parsedHash.value;
+    }
+    let verifiedDeadline: string | undefined;
+    if (attnDeadlineIso.trim().length > 0) {
+      const parsedDl = parseStrictIsoWithTzInput(attnDeadlineIso, 'deadlineIso');
+      if (!parsedDl.ok) {
+        setFeedback({ tone: 'warning', text: parsedDl.message });
+        return;
+      }
+      verifiedDeadline = parsedDl.value;
+    }
+
+    const recipientPrincipalId = parsedRecip.value;
+    const ok = await runAttentionMutation(async (reqToken) => {
+      await enqueueAttentionItemApi(reqToken, {
+        recipientPrincipalId,
+        category: attnCategory.trim(),
+        priority: attnPriority,
+        ...(attnDecisionRef.trim().length > 0 ? { decisionRef: attnDecisionRef.trim() } : {}),
+        ...(verifiedHash !== undefined ? { paramsHash: verifiedHash } : {}),
+        dedupKey: attnDedupKey.trim(),
+        title: attnTitle.trim(),
+        ...(verifiedDeadline !== undefined ? { deadlineIso: verifiedDeadline } : {}),
+      });
+      return 'Attention item enqueued.';
+    });
+    if (ok) {
+      setAttnDedupKey('');
+      setAttnTitle('');
+    }
+  };
+
+  const tabItems: readonly TabItem[] = [
+    {
+      id: 'approvals',
+      label: 'Action Approvals & Guard',
+      count: approvals.length,
+      badgeTone: approvals.length > 0 ? 'warning' : 'neutral',
+    },
+    {
+      id: 'budgets',
+      label: 'Budget Ledger',
+      ...(overview !== null
+        ? { count: overview.budgets.accounts.length + overview.budgets.envelopes.length }
+        : {}),
+    },
+    {
+      id: 'attention',
+      label: 'Attention Inbox & Silence Policy',
+      ...(inbox !== null ? { count: inbox.items.length } : {}),
+    },
+  ];
+
+  const handleSubTabChange = (nextId: string): void => {
+    setFeedback(null);
+    navigate({ space: 'ops', category: 'governance', subTab: resolveGovernanceSubTab(nextId) });
+  };
+
+  const handleManualRefresh = (): void => {
+    setFeedback(null);
+    if (activeSubTab === 'attention') {
+      void Promise.all([refreshCore(), fetchAttentionScoped()]);
+    } else {
+      void refreshCore();
+    }
+  };
+
+  const stopProjectionState = inbox?.stopProjectionState ?? 'UNKNOWN_OR_PENDING';
+  const stopProjectionTone: 'success' | 'warning' | 'info' =
+    stopProjectionState === 'STOPPED_VERIFIED'
+      ? 'success'
+      : stopProjectionState === 'FENCED_RECONCILING'
+        ? 'warning'
+        : 'info';
+
+  const guardIndicatorTone =
+    guardState === 'active'
+      ? guardStale
+        ? 'warning'
+        : 'success'
+      : guardState === 'stopped' || guardState === 'error'
+        ? 'danger'
+        : 'info';
+
+  const guardIndicatorLabel =
+    guardState === 'active'
+      ? guardStale
+        ? 'ACTIVE (核验中)'
+        : 'ACTIVE'
+      : guardState === 'stopped'
+        ? 'STOPPED (已急停)'
+        : guardState === 'error'
+          ? 'SYNC ERROR'
+          : 'LOADING';
+
+  return (
+    <div className="ops-page">
+      <header className="ops-page-header">
+        <div className="ops-page-heading">
+          <div className="ops-page-title-row">
+            <h1 className="ops-page-title">Governance &amp; Security</h1>
+            <Badge tone="info" size="sm">
+              Category 6
+            </Badge>
+          </div>
+          <p className="ops-page-subtitle">
+            紧急急停 / 纪元恢复开关（Stop / Rearm）、职责分离外部动作审批（SoD &amp; reviewRef 强绑定）、微美元预算守恒账本与注意力静默策略。
+          </p>
+        </div>
+        <div className="ops-page-actions">
+          <Button
+            variant="secondary"
+            size="sm"
+            loading={refreshing || inboxLoading}
+            onClick={handleManualRefresh}
+          >
+            刷新治理状态
+          </Button>
+        </div>
+      </header>
+
+      {feedback !== null && (
+        <div className={`ops-banner ops-banner--${feedback.tone}`} role="status">
+          <div className="ops-banner-body">{feedback.text}</div>
+          <Button variant="ghost" size="sm" onClick={() => setFeedback(null)}>
+            关闭
+          </Button>
+        </div>
+      )}
+
+      <div className="ops-subtab-bar">
+        <Tabs
+          items={tabItems}
+          activeId={activeSubTab}
+          onChange={handleSubTabChange}
+          ariaLabel="Governance & Security 子模块"
+        />
+      </div>
+
+      {/* ==================================================================== */}
+      {/* Sub-tab 1: Action Approvals & Guard                                  */}
+      {/* ==================================================================== */}
+      {activeSubTab === 'approvals' && (
+        <>
+          {/* Kill-Switch Summary Card */}
+          <section
+            className={`ops-kill-switch-card${
+              guardState === 'stopped' ? ' ops-kill-switch-card--stopped' : ''
+            }`}
+          >
+            <div className="ops-kill-switch-top">
+              <div className="ops-page-heading">
+                <div className="ops-page-title-row">
+                  <h2 className="ops-section-title">Emergency Stop / Rearm Kill-Switch</h2>
+                  <StatusIndicator
+                    tone={guardIndicatorTone}
+                    label={guardIndicatorLabel}
+                    pulse={guardState === 'active' && !guardStale}
+                  />
+                  {guardStale && (
+                    <Badge tone="warning" size="sm">
+                      guardStale
+                    </Badge>
+                  )}
+                </div>
+                <p className="ops-page-subtitle">
+                  StopCompany 原子置位 stopped=true 并围栏化所有执行租约；RearmCompany 必须通过 stopEpoch 与 recoveryEpoch 双重 CAS 核验后方可恢复。
+                </p>
+              </div>
+
+              <div className="ops-kill-switch-actions">
+                <Button
+                  variant="danger"
+                  size="sm"
+                  disabled={!canStopCompany || busyAction}
+                  onClick={() => setStopDialogOpen(true)}
+                >
+                  Emergency Stop
+                </Button>
+                <Button
+                  variant="success"
+                  size="sm"
+                  disabled={!canRearmCompany || busyAction}
+                  onClick={() => setRearmDialogOpen(true)}
+                >
+                  Rearm Company
+                </Button>
+              </div>
+            </div>
+
+            {(guardState === 'loading' || guardState === 'error' || guardStale) && (
+              <div
+                className={`ops-banner ${
+                  guardState === 'error' ? 'ops-banner--danger' : 'ops-banner--warning'
+                }`}
+                role="alert"
+              >
+                <div className="ops-banner-body">
+                  <span className="ops-banner-title">
+                    {guardState === 'error'
+                      ? '守卫纪元同步失败'
+                      : '正在同步最新守卫纪元（Stop / Rearm 已保护性锁定）'}
+                  </span>
+                  <span>
+                    {coreError ??
+                      '在获取服务端最新 stopEpoch 与 recoveryEpoch 之前，已禁用常规变更与 Rearm 操作。'}
+                  </span>
+                </div>
+                <Button variant="secondary" size="sm" onClick={() => void refreshCore()}>
+                  重新同步
+                </Button>
+              </div>
+            )}
+
+            <div className="ops-kpi-grid">
+              <div className="ops-kpi-card">
+                <div className="ops-kpi-label">
+                  <span>guardState</span>
+                </div>
+                <div className="ops-kpi-value">{guardState}</div>
+                <div className="ops-kpi-sub">
+                  {overview?.company.name ?? '未加载公司信息'}
+                </div>
+              </div>
+              <div className="ops-kpi-card">
+                <div className="ops-kpi-label">
+                  <span>stopEpoch</span>
+                </div>
+                <div className="ops-kpi-value">{stopEpoch ?? '—'}</div>
+                <div className="ops-kpi-sub">Fencing epoch for active leases</div>
+              </div>
+              <div className="ops-kpi-card">
+                <div className="ops-kpi-label">
+                  <span>recoveryEpoch</span>
+                </div>
+                <div className="ops-kpi-value">{recoveryEpoch ?? '—'}</div>
+                <div className="ops-kpi-sub">CAS counter for RearmCompany</div>
+              </div>
+              <div className="ops-kpi-card">
+                <div className="ops-kpi-label">
+                  <span>eventSeq</span>
+                </div>
+                <div className="ops-kpi-value">{overview?.guard.eventSeq ?? '—'}</div>
+                <div className="ops-kpi-sub">
+                  {overview?.guard.updatedAtIso ?? 'awaiting overview'}
+                </div>
+              </div>
+            </div>
+          </section>
+
+          {/* Pending Action Approvals (INV-2 shared ApprovalCard with technical details) */}
+          <section className="ops-section">
+            <div className="ops-section-header">
+              <h2 className="ops-section-title">Pending Action Approvals (SoD Enforced)</h2>
+              <Badge tone={approvals.length > 0 ? 'warning' : 'neutral'} size="sm">
+                {approvals.length} pending
+              </Badge>
+            </div>
+
+            {coreForbidden && (
+              <ErrorState
+                compact
+                title="无权读取审批或概览（403）"
+                message={coreError ?? '当前账号缺少必要查询权限，会话保持有效。'}
+                onRetry={() => void refreshCore()}
+              />
+            )}
+
+            {!coreForbidden && approvals.length === 0 ? (
+              <EmptyState
+                compact
+                title="暂无待审批外部动作"
+                description="No pending approvals. 当 AI 发起需要人工确认的高影响外部操作时将在此展示。"
+              />
+            ) : (
+              <div className="ops-approvals-stack">
+                {approvals.map((item) => (
+                  <ApprovalCard
+                    key={item.approvalId}
+                    approval={item}
+                    session={session}
+                    taskTitle={taskTitleById.get(item.taskId)}
+                    companyStopped={guardState === 'stopped'}
+                    guardBlockedReason={guardBlockedReason}
+                    approving={approvingId === item.approvalId}
+                    onApprove={(approval, reviewRef) => void handleApproveAction(approval, reviewRef)}
+                    onOpenTask={(taskId) =>
+                      navigate({ space: 'workspace', page: 'task-detail', taskId })
+                    }
+                    showTechnicalDetails
+                  />
+                ))}
+              </div>
+            )}
+          </section>
+        </>
+      )}
+
+      {/* ==================================================================== */}
+      {/* Sub-tab 2: Budget Ledger (Exact Micro-USD)                           */}
+      {/* ==================================================================== */}
+      {activeSubTab === 'budgets' && (
+        <section className="ops-section">
+          <div className="ops-section-header">
+            <h2 className="ops-section-title">Budget Ledger (Exact Micro-USD)</h2>
+            {overview !== null && (
+              <Badge tone="neutral" size="sm">
+                {overview.budgets.accounts.length} acct · {overview.budgets.envelopes.length} env
+              </Badge>
+            )}
+          </div>
+
+          {coreForbidden ? (
+            <ErrorState
+              compact
+              title="无权查看预算账本（403）"
+              message={coreError ?? '当前凭据缺少 view.query 权限。'}
+              onRetry={() => void refreshCore()}
+            />
+          ) : overview === null ? (
+            <LoadingState compact label="正在加载预算账户与预算包…" />
+          ) : overview.budgets.accounts.length === 0 && overview.budgets.envelopes.length === 0 ? (
+            <EmptyState
+              compact
+              title="暂无预算账本数据"
+              description="当前工作空间尚未配置预算账户或预算包。"
+            />
+          ) : (
+            <div className="ops-budget-list">
+              <h3 className="ops-subsection-title">
+                Budget Accounts ({overview.budgets.accounts.length})
+              </h3>
+              {overview.budgets.accounts.map((acct) => (
+                <div key={acct.accountId} className="ops-budget-card">
+                  <div className="ops-deliverables-header">
+                    <div className="ops-header-meta">
+                      <strong>{acct.name}</strong>
+                      <span className="ops-mono ops-muted">
+                        {acct.accountId.slice(0, 8)} · {acct.currency} · v{acct.version}
+                      </span>
+                    </div>
+                    <div className="ops-header-meta">
+                      {acct.frozen && (
+                        <Badge tone="danger" size="sm">
+                          FROZEN
+                        </Badge>
+                      )}
+                    </div>
+                  </div>
+                  <div className="ops-budget-metrics">
+                    <div className="ops-metric-cell">
+                      <span className="ops-metric-k">Total Cap</span>
+                      <span className="ops-metric-v">
+                        {formatMicroUsdString(acct.totalCapMicroUsd)}
+                      </span>
+                    </div>
+                    <div className="ops-metric-cell">
+                      <span className="ops-metric-k">Allocated</span>
+                      <span className="ops-metric-v">
+                        {formatMicroUsdString(acct.allocatedMicroUsd)}
+                      </span>
+                    </div>
+                    <div className="ops-metric-cell">
+                      <span className="ops-metric-k">Available</span>
+                      <span className="ops-metric-v">
+                        {formatMicroUsdString(acct.availableMicroUsd)}
+                      </span>
+                    </div>
+                    <div className="ops-metric-cell">
+                      <span className="ops-metric-k">Net Overspend</span>
+                      <span className="ops-metric-v">
+                        {formatMicroUsdString(acct.totalNetOverspendMicroUsd)}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              ))}
+
+              <h3 className="ops-subsection-title">
+                Budget Envelopes ({overview.budgets.envelopes.length})
+              </h3>
+              {overview.budgets.envelopes.map((env) => (
+                <div key={env.envelopeId} className="ops-budget-card">
+                  <div className="ops-deliverables-header">
+                    <div className="ops-header-meta">
+                      <strong>{env.label ?? 'Envelope'}</strong>
+                      <span className="ops-mono ops-muted">
+                        {env.envelopeId.slice(0, 8)} · v{env.version}
+                      </span>
+                      {env.ownerPrincipalId !== null && (
+                        <span className="ops-mono ops-muted">
+                          owner: {env.ownerPrincipalId.slice(0, 8)}
+                        </span>
+                      )}
+                    </div>
+                    <div className="ops-header-meta">
+                      {env.frozen && (
+                        <Badge tone="danger" size="sm">
+                          FROZEN
+                        </Badge>
+                      )}
+                      {env.closed && (
+                        <Badge tone="neutral" size="sm">
+                          CLOSED
+                        </Badge>
+                      )}
+                    </div>
+                  </div>
+                  <div className="ops-budget-metrics">
+                    <div className="ops-metric-cell">
+                      <span className="ops-metric-k">Cap</span>
+                      <span className="ops-metric-v">{formatMicroUsdString(env.capMicroUsd)}</span>
+                    </div>
+                    <div className="ops-metric-cell">
+                      <span className="ops-metric-k">Free</span>
+                      <span className="ops-metric-v">{formatMicroUsdString(env.freeMicroUsd)}</span>
+                    </div>
+                    <div className="ops-metric-cell">
+                      <span className="ops-metric-k">Delegated</span>
+                      <span className="ops-metric-v">
+                        {formatMicroUsdString(env.delegatedMicroUsd)}
+                      </span>
+                    </div>
+                    <div className="ops-metric-cell">
+                      <span className="ops-metric-k">Held</span>
+                      <span className="ops-metric-v">{formatMicroUsdString(env.heldMicroUsd)}</span>
+                    </div>
+                    <div className="ops-metric-cell">
+                      <span className="ops-metric-k">Risk</span>
+                      <span className="ops-metric-v">{formatMicroUsdString(env.riskMicroUsd)}</span>
+                    </div>
+                    <div className="ops-metric-cell">
+                      <span className="ops-metric-k">Actual</span>
+                      <span className="ops-metric-v">
+                        {formatMicroUsdString(env.actualMicroUsd)}
+                      </span>
+                    </div>
+                    <div className="ops-metric-cell">
+                      <span className="ops-metric-k">Net Overspend</span>
+                      <span className="ops-metric-v">
+                        {formatMicroUsdString(env.netOverspendMicroUsd)}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* ==================================================================== */}
+      {/* Sub-tab 3: Attention Inbox & Silence Policy                          */}
+      {/* ==================================================================== */}
+      {activeSubTab === 'attention' && (
+        <section className="ops-section">
+          <div className="ops-section-header">
+            <h2 className="ops-section-title">
+              Founder Attention Inbox (Display-Only Grouping · sent != read != acknowledged !=
+              approved)
+            </h2>
+            <div className="ops-header-meta">
+              <Badge tone={stopProjectionTone} size="sm">
+                stopProjection: {stopProjectionState}
+              </Badge>
+              {inbox !== null && (
+                <Badge tone="neutral" size="sm">
+                  {inbox.silencedCount} silenced
+                </Badge>
+              )}
+            </div>
+          </div>
+
+          <div className="ops-banner ops-banner--warning">
+            <div className="ops-banner-body">
+              <span>
+                Critical Alert Immunity: <strong>P0</strong> alerts can NEVER be silenced. Marking
+                an item <code>READ</code>, <code>ACKNOWLEDGED</code>, or <code>DISMISSED</code>{' '}
+                updates attention state only and <strong>NEVER approves</strong> any underlying
+                action or commitment.
+              </span>
+            </div>
+          </div>
+
+          {inboxError !== null && (
+            <ErrorState
+              compact
+              title={inboxForbidden ? '无权访问注意力收件箱（403）' : '注意力收件箱加载失败'}
+              message={inboxError}
+              onRetry={() => void fetchAttentionScoped()}
+            />
+          )}
+
+          {!inboxForbidden && (
+            <>
+              {inbox !== null && (
+                <div className="ops-kpi-grid">
+                  <div className="ops-kpi-card">
+                    <div className="ops-kpi-label">
+                      <span>Active Leases</span>
+                    </div>
+                    <div className="ops-kpi-value">{inbox.stopProjection.activeLeaseCount}</div>
+                    <div className="ops-kpi-sub">Stop projection active step leases</div>
+                  </div>
+                  <div className="ops-kpi-card">
+                    <div className="ops-kpi-label">
+                      <span>In-Flight Actions</span>
+                    </div>
+                    <div className="ops-kpi-value">{inbox.stopProjection.inFlightActionCount}</div>
+                    <div className="ops-kpi-sub">Currently executing external intents</div>
+                  </div>
+                  <div className="ops-kpi-card">
+                    <div className="ops-kpi-label">
+                      <span>UNKNOWN Actions</span>
+                    </div>
+                    <div className="ops-kpi-value">{inbox.stopProjection.unknownActionCount}</div>
+                    <div className="ops-kpi-sub">Pending reconciliation before rearm</div>
+                  </div>
+                  <div className="ops-kpi-card">
+                    <div className="ops-kpi-label">
+                      <span>Current Silenced</span>
+                    </div>
+                    <div className="ops-kpi-value">
+                      {inbox.preference.silencedPriorities.length > 0
+                        ? inbox.preference.silencedPriorities.join(', ')
+                        : 'none'}
+                    </div>
+                    <div className="ops-kpi-sub">Preference v{inbox.preference.version}</div>
+                  </div>
+                </div>
+              )}
+
+              <div className="ops-two-col">
+                <form
+                  className="ops-budget-card"
+                  onSubmit={(e) => void handleSilenceSubmit(e)}
+                >
+                  <div className="ops-deliverables-header">
+                    <strong>Silence Policy (PUT /api/attention/preferences)</strong>
+                    <Badge tone="danger" size="sm">
+                      P0 LOCKED (IMMUNE)
+                    </Badge>
+                  </div>
+                  <div className="ops-form-row ops-form-row--borderless">
+                    <label className="ops-checkbox-label">
+                      <input
+                        type="checkbox"
+                        checked={silenceP1}
+                        onChange={(e) => {
+                          setSilenceDirty(true);
+                          setSilenceP1(e.target.checked);
+                        }}
+                      />
+                      Silence P1
+                    </label>
+                    <label className="ops-checkbox-label">
+                      <input
+                        type="checkbox"
+                        checked={silenceP2}
+                        onChange={(e) => {
+                          setSilenceDirty(true);
+                          setSilenceP2(e.target.checked);
+                        }}
+                      />
+                      Silence P2
+                    </label>
+                    <label className="ops-checkbox-label">
+                      <input
+                        type="checkbox"
+                        checked={silenceP3}
+                        onChange={(e) => {
+                          setSilenceDirty(true);
+                          setSilenceP3(e.target.checked);
+                        }}
+                      />
+                      Silence P3
+                    </label>
+                    <label className="ops-field">
+                      <span>Digest Window (s)</span>
+                      <input
+                        type="number"
+                        min={0}
+                        value={digestWindowInput}
+                        onChange={(e) => {
+                          setSilenceDirty(true);
+                          setDigestWindowInput(e.target.value);
+                        }}
+                      />
+                    </label>
+                    <Button
+                      type="submit"
+                      variant="primary"
+                      size="sm"
+                      disabled={busyAction || isGuardBlocked}
+                    >
+                      Update Silence Policy
+                    </Button>
+                  </div>
+                </form>
+
+                <form
+                  className="ops-budget-card"
+                  onSubmit={(e) => void handleEnqueueSubmit(e)}
+                >
+                  <div className="ops-deliverables-header">
+                    <strong>Enqueue Attention Item (POST /api/attention/items)</strong>
+                  </div>
+                  <div className="ops-form-row ops-form-row--borderless">
+                    <label className="ops-field ops-field--wide">
+                      <span>Recipient UUID</span>
+                      <input
+                        type="text"
+                        className="ops-mono-input"
+                        value={attnRecipient}
+                        onChange={(e) => setAttnRecipient(e.target.value)}
+                        placeholder={defaultRecipientPrincipalId}
+                      />
+                    </label>
+                    <label className="ops-field">
+                      <span>Category</span>
+                      <input
+                        type="text"
+                        value={attnCategory}
+                        onChange={(e) => setAttnCategory(e.target.value)}
+                      />
+                    </label>
+                    <label className="ops-field">
+                      <span>Priority</span>
+                      <select
+                        value={attnPriority}
+                        onChange={(e) => setAttnPriority(e.target.value as AttentionPriorityDto)}
+                      >
+                        {ATTENTION_PRIORITIES_LIST.map((p) => (
+                          <option key={p} value={p}>
+                            {p}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="ops-field">
+                      <span>Dedup Key</span>
+                      <input
+                        type="text"
+                        placeholder="appr:001"
+                        value={attnDedupKey}
+                        onChange={(e) => setAttnDedupKey(e.target.value)}
+                      />
+                    </label>
+                    <label className="ops-field ops-field--wide">
+                      <span>Title</span>
+                      <input
+                        type="text"
+                        placeholder="Approve Payout..."
+                        value={attnTitle}
+                        onChange={(e) => setAttnTitle(e.target.value)}
+                      />
+                    </label>
+                    <label className="ops-field">
+                      <span>Decision Ref (Opt)</span>
+                      <input
+                        type="text"
+                        value={attnDecisionRef}
+                        onChange={(e) => setAttnDecisionRef(e.target.value)}
+                      />
+                    </label>
+                    <label className="ops-field">
+                      <span>Params Hash (Opt)</span>
+                      <input
+                        type="text"
+                        className="ops-mono-input"
+                        value={attnParamsHash}
+                        onChange={(e) => setAttnParamsHash(e.target.value)}
+                      />
+                    </label>
+                    <label className="ops-field">
+                      <span>Deadline ISO (Opt)</span>
+                      <input
+                        type="text"
+                        className="ops-mono-input"
+                        value={attnDeadlineIso}
+                        onChange={(e) => setAttnDeadlineIso(e.target.value)}
+                      />
+                    </label>
+                    <Button
+                      type="submit"
+                      variant="primary"
+                      size="sm"
+                      disabled={busyAction || isGuardBlocked}
+                    >
+                      Enqueue Item
+                    </Button>
+                  </div>
+                </form>
+              </div>
+
+              {inboxLoading && inbox === null ? (
+                <LoadingState compact label="正在加载注意力收件箱…" />
+              ) : inbox === null || inbox.displayGroups.length === 0 ? (
+                <EmptyState
+                  compact
+                  title="暂无活跃注意力条目"
+                  description="No active attention items in inbox."
+                />
+              ) : (
+                <div className="ops-budget-list">
+                  {inbox.displayGroups.map((group) => (
+                    <div
+                      key={`${group.recipientPrincipalId}:${group.category}`}
+                      className="ops-budget-card"
+                    >
+                      <div className="ops-deliverables-header">
+                        <div className="ops-header-meta">
+                          <strong className="ops-mono">{group.category}</strong>
+                          <Badge tone={group.hasCriticalP0 ? 'danger' : 'warning'} size="sm">
+                            {group.highestPriority}
+                          </Badge>
+                          <Badge tone="neutral" size="sm">
+                            {group.itemCount} items · {group.distinctApprovalCount} distinct
+                            approvals
+                          </Badge>
+                        </div>
+                      </div>
+
+                      <div className="ops-steps-list">
+                        {group.items.map((gItem) => {
+                          const fullItem = inbox.items.find((i) => i.itemId === gItem.id);
+                          const ver = fullItem?.version ?? 1;
+                          return (
+                            <div key={gItem.id} className="ops-step-item">
+                              <div>
+                                <div className="ops-header-meta">
+                                  <Badge
+                                    tone={gItem.priority === 'P0' ? 'danger' : 'info'}
+                                    size="sm"
+                                  >
+                                    {gItem.priority}
+                                  </Badge>
+                                  <strong>{gItem.title}</strong>
+                                  <Badge tone="neutral" size="sm">
+                                    {gItem.status}
+                                  </Badge>
+                                </div>
+                                <div className="ops-mono ops-muted">
+                                  id: {gItem.id.slice(0, 8)} · ref: {gItem.decisionRef ?? '—'} ·
+                                  hash: {gItem.paramsHash.slice(0, 12)}… · dl:{' '}
+                                  {gItem.deadlineIso ?? '—'}
+                                </div>
+                              </div>
+
+                              <div className="ops-task-actions">
+                                {gItem.status === 'OPEN' && (
+                                  <Button
+                                    variant="secondary"
+                                    size="sm"
+                                    disabled={busyAction || isGuardBlocked}
+                                    onClick={() =>
+                                      void runAttentionMutation(async (reqToken) => {
+                                        await markAttentionItemStateApi(
+                                          reqToken,
+                                          gItem.id,
+                                          'READ',
+                                          ver,
+                                        );
+                                        return `Attention item ${gItem.id.slice(0, 8)} marked READ.`;
+                                      })
+                                    }
+                                  >
+                                    Mark READ
+                                  </Button>
+                                )}
+                                {(gItem.status === 'OPEN' || gItem.status === 'READ') && (
+                                  <Button
+                                    variant="primary"
+                                    size="sm"
+                                    disabled={busyAction || isGuardBlocked}
+                                    onClick={() =>
+                                      void runAttentionMutation(async (reqToken) => {
+                                        await markAttentionItemStateApi(
+                                          reqToken,
+                                          gItem.id,
+                                          'ACKNOWLEDGED',
+                                          ver,
+                                        );
+                                        return `Attention item ${gItem.id.slice(0, 8)} acknowledged (no underlying action approved).`;
+                                      })
+                                    }
+                                  >
+                                    Acknowledge (No Auto-Approve)
+                                  </Button>
+                                )}
+                                {gItem.status !== 'DISMISSED' && (
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    disabled={busyAction || isGuardBlocked}
+                                    onClick={() =>
+                                      void runAttentionMutation(async (reqToken) => {
+                                        await markAttentionItemStateApi(
+                                          reqToken,
+                                          gItem.id,
+                                          'DISMISSED',
+                                          ver,
+                                        );
+                                        return `Attention item ${gItem.id.slice(0, 8)} dismissed.`;
+                                      })
+                                    }
+                                  >
+                                    Dismiss
+                                  </Button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </>
+          )}
+        </section>
+      )}
+
+      {/* Emergency Stop Dialog */}
+      <Dialog
+        open={stopDialogOpen}
+        onClose={() => {
+          if (!busyAction) setStopDialogOpen(false);
+        }}
+        title="Confirm Emergency Company Stop"
+        description="原子触发公司急停，递增 stop_epoch 并拦截所有常规变更请求。"
+        size="sm"
+      >
+        <form className="ops-dialog-form" onSubmit={(e) => void handleStopConfirm(e)}>
+          <p className="ops-dialog-note">
+            This atomically sets <code>stopped = true</code>, increments <code>stop_epoch</code>,
+            fences active execution leases, and blocks all normal mutations with{' '}
+            <code>409 COMPANY_STOPPED</code>.
+          </p>
+          <label className="ops-field ops-field--full">
+            <span>Stop Reason</span>
+            <input
+              type="text"
+              data-autofocus
+              value={stopReason}
+              onChange={(e) => setStopReason(e.target.value)}
+              required
+            />
+          </label>
+          <div className="ops-kill-switch-actions">
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={busyAction}
+              onClick={() => setStopDialogOpen(false)}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              variant="danger"
+              size="sm"
+              loading={busyAction}
+              disabled={!canStopCompany || stopReason.trim().length === 0}
+            >
+              Execute StopCompany
+            </Button>
+          </div>
+        </form>
+      </Dialog>
+
+      {/* Rearm Company Dialog */}
+      <Dialog
+        open={rearmDialogOpen}
+        onClose={() => {
+          if (!busyAction) setRearmDialogOpen(false);
+        }}
+        title="Rearm Stopped Company"
+        description="基于最新 stopEpoch 与 recoveryEpoch 执行 CAS 恢复运行。"
+        size="sm"
+      >
+        <form className="ops-dialog-form" onSubmit={(e) => void handleRearmConfirm(e)}>
+          <p className="ops-dialog-note">
+            CAS check against <code>expectedStopEpoch = {stopEpoch ?? '—'}</code> and{' '}
+            <code>expectedRecoveryEpoch = {recoveryEpoch ?? '—'}</code>. Old fenced leases are never
+            revived.
+          </p>
+          <label className="ops-field ops-field--full">
+            <span>Approval Reference (Required)</span>
+            <input
+              type="text"
+              data-autofocus
+              placeholder="e.g. founder-incident-review-001"
+              value={rearmApprovalRef}
+              onChange={(e) => setRearmApprovalRef(e.target.value)}
+              required
+            />
+          </label>
+          <label className="ops-field ops-field--full">
+            <span>Reconciliation Inventory Ref (Optional)</span>
+            <input
+              type="text"
+              placeholder="e.g. dr:inv-2026-12-01"
+              value={rearmInventoryRef}
+              onChange={(e) => setRearmInventoryRef(e.target.value)}
+            />
+          </label>
+          <div className="ops-kill-switch-actions">
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={busyAction}
+              onClick={() => setRearmDialogOpen(false)}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              variant="success"
+              size="sm"
+              loading={busyAction}
+              disabled={!canRearmCompany || rearmApprovalRef.trim().length === 0}
+            >
+              Execute RearmCompany
+            </Button>
+          </div>
+        </form>
+      </Dialog>
+    </div>
+  );
+}

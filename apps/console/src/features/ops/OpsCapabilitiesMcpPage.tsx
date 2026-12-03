@@ -1,0 +1,369 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  connectExternalMcpServerApi,
+  disconnectExternalMcpServerApi,
+  fetchCapabilities,
+  fetchExternalMcpServers,
+  OpcApiError,
+  openBrowserMcpLoginApi,
+  publishCapabilityApi,
+  quarantineCapabilityApi,
+  type CapabilityListEntryDto,
+  type ConnectExternalMcpServerInput,
+  type ExternalMcpServerDto,
+  type OpenBrowserMcpLoginResponseDto,
+} from '../../api';
+import { isUnauthorizedApiError, useAuth } from '../../app/providers/AuthProvider';
+import { useWorkspaceData } from '../../app/providers/WorkspaceDataProvider';
+import { CapabilitiesTab } from '../../components/CapabilitiesTab';
+import { Badge, Button, ErrorState, LoadingState } from '../../design-system/components';
+import { useOpsRefresh } from '../../layouts/OperationsLayout';
+import './ops-shared.css';
+
+interface InlineErrorNotice {
+  readonly title: string;
+  readonly message: string;
+  readonly isForbidden?: boolean;
+}
+
+function isAbortException(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && 'name' in err && err.name === 'AbortError';
+}
+
+function isForbiddenApiError(err: unknown): boolean {
+  return (
+    err instanceof OpcApiError &&
+    (err.status === 403 ||
+      err.code === 'FORBIDDEN' ||
+      err.code === 'SEPARATION_OF_DUTIES_VIOLATION' ||
+      err.code === 'NOT_FOUND_OR_FORBIDDEN')
+  );
+}
+
+function isConflictOrStoppedError(err: unknown): boolean {
+  return (
+    err instanceof OpcApiError &&
+    (err.status === 409 || err.code === 'CONFLICT_CAS' || err.code === 'COMPANY_STOPPED')
+  );
+}
+
+function formatApiErrorNotice(label: string, err: unknown): InlineErrorNotice {
+  if (err instanceof OpcApiError) {
+    if (isForbiddenApiError(err)) {
+      return {
+        title: `${label}: Access Denied (${err.code})`,
+        message: err.message,
+        isForbidden: true,
+      };
+    }
+    return {
+      title: `${label}: ${err.code} (HTTP ${err.status})`,
+      message: err.message,
+    };
+  }
+  return {
+    title: `${label}: Request Failed`,
+    message: err instanceof Error ? err.message : 'Unable to complete request. Please retry.',
+  };
+}
+
+export function OpsCapabilitiesMcpPage() {
+  const { token, authStatus, sessionGen, handleUnauthorized } = useAuth();
+  const { guardState, guardStale, refreshCore } = useWorkspaceData();
+  const { opsRefreshSeq } = useOpsRefresh();
+
+  const [capabilities, setCapabilities] = useState<readonly CapabilityListEntryDto[]>([]);
+  const [mcpServers, setMcpServers] = useState<readonly ExternalMcpServerDto[]>([]);
+  const [browserProfilesBaseDir, setBrowserProfilesBaseDir] = useState<string>('');
+
+  const [loading, setLoading] = useState<boolean>(true);
+  const [hasLoadedOnce, setHasLoadedOnce] = useState<boolean>(false);
+  const [loadErrors, setLoadErrors] = useState<readonly InlineErrorNotice[]>([]);
+  const [actionError, setActionError] = useState<InlineErrorNotice | null>(null);
+  const [busyAction, setBusyAction] = useState<boolean>(false);
+
+  const sessionGenRef = useRef<number>(sessionGen);
+  sessionGenRef.current = sessionGen;
+  const tokenRef = useRef<string>(token);
+  tokenRef.current = token;
+
+  const loadSeqRef = useRef<number>(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
+
+  const mutationsBlocked =
+    guardState === 'loading' ||
+    guardState === 'error' ||
+    guardState === 'stopped' ||
+    guardStale;
+
+  useEffect(() => {
+    loadAbortRef.current?.abort();
+    loadAbortRef.current = null;
+    loadSeqRef.current += 1;
+
+    setCapabilities([]);
+    setMcpServers([]);
+    setBrowserProfilesBaseDir('');
+    setLoadErrors([]);
+    setActionError(null);
+    setBusyAction(false);
+    setHasLoadedOnce(false);
+    setLoading(true);
+  }, [sessionGen]);
+
+  const loadCategoryData = useCallback(async (): Promise<void> => {
+    const reqToken = tokenRef.current;
+    const reqGen = sessionGenRef.current;
+    if (authStatus !== 'authenticated' || reqToken.length === 0) {
+      setLoading(false);
+      return;
+    }
+
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
+    const reqSeq = ++loadSeqRef.current;
+
+    setLoading(true);
+
+    try {
+      const [capsRes, mcpRes] = await Promise.allSettled([
+        fetchCapabilities(reqToken, controller.signal),
+        fetchExternalMcpServers(reqToken, controller.signal),
+      ]);
+
+      if (
+        controller.signal.aborted ||
+        sessionGenRef.current !== reqGen ||
+        loadSeqRef.current !== reqSeq
+      ) {
+        return;
+      }
+
+      if (
+        (capsRes.status === 'rejected' && isUnauthorizedApiError(capsRes.reason)) ||
+        (mcpRes.status === 'rejected' && isUnauthorizedApiError(mcpRes.reason))
+      ) {
+        handleUnauthorized();
+        return;
+      }
+
+      const nextErrors: InlineErrorNotice[] = [];
+
+      if (capsRes.status === 'fulfilled') {
+        setCapabilities(capsRes.value);
+      } else if (!isAbortException(capsRes.reason)) {
+        if (isForbiddenApiError(capsRes.reason)) {
+          setCapabilities([]);
+        }
+        nextErrors.push(formatApiErrorNotice('Capabilities Registry', capsRes.reason));
+      }
+
+      if (mcpRes.status === 'fulfilled') {
+        setMcpServers(mcpRes.value.servers);
+        setBrowserProfilesBaseDir(mcpRes.value.browserProfilesBaseDir);
+      } else if (!isAbortException(mcpRes.reason)) {
+        if (isForbiddenApiError(mcpRes.reason)) {
+          setMcpServers([]);
+          setBrowserProfilesBaseDir('');
+        }
+        nextErrors.push(formatApiErrorNotice('External MCP Servers', mcpRes.reason));
+      }
+
+      setLoadErrors(nextErrors);
+      setHasLoadedOnce(true);
+    } finally {
+      if (loadAbortRef.current === controller) {
+        loadAbortRef.current = null;
+      }
+      if (sessionGenRef.current === reqGen && loadSeqRef.current === reqSeq) {
+        setLoading(false);
+      }
+    }
+  }, [authStatus, handleUnauthorized]);
+
+  useEffect(() => {
+    void loadCategoryData();
+    return () => {
+      loadAbortRef.current?.abort();
+      loadAbortRef.current = null;
+    };
+  }, [loadCategoryData, sessionGen, opsRefreshSeq]);
+
+  const reportValidationError = useCallback((message: string) => {
+    setActionError({ title: 'Validation Error', message });
+  }, []);
+
+  const runMutation = useCallback(
+    async <T,>(
+      actionLabel: string,
+      fn: (reqToken: string) => Promise<T>,
+    ): Promise<{ readonly ok: true; readonly value: T } | { readonly ok: false }> => {
+      if (mutationsBlocked) {
+        setActionError({
+          title: 'Mutation Blocked by Guard State',
+          message:
+            guardState === 'stopped'
+              ? 'Company is currently STOPPED. Rearm the company before publishing, quarantining, or connecting MCP servers.'
+              : 'Guard state is currently syncing or unavailable. Wait for sync to complete before mutating.',
+        });
+        return { ok: false };
+      }
+
+      const reqToken = tokenRef.current;
+      const reqGen = sessionGenRef.current;
+      if (reqToken.length === 0) {
+        return { ok: false };
+      }
+
+      setBusyAction(true);
+      setActionError(null);
+
+      try {
+        const value = await fn(reqToken);
+        if (sessionGenRef.current !== reqGen) {
+          return { ok: false };
+        }
+        await loadCategoryData();
+        return { ok: true, value };
+      } catch (err: unknown) {
+        if (sessionGenRef.current !== reqGen || isAbortException(err)) {
+          return { ok: false };
+        }
+        if (isUnauthorizedApiError(err)) {
+          handleUnauthorized();
+          return { ok: false };
+        }
+        if (isConflictOrStoppedError(err)) {
+          void refreshCore();
+          void loadCategoryData();
+        }
+        setActionError(formatApiErrorNotice(actionLabel, err));
+        return { ok: false };
+      } finally {
+        if (sessionGenRef.current === reqGen) {
+          setBusyAction(false);
+        }
+      }
+    },
+    [guardState, handleUnauthorized, loadCategoryData, mutationsBlocked, refreshCore],
+  );
+
+  const handleConnectMcpServer = useCallback(
+    async (input: ConnectExternalMcpServerInput): Promise<ExternalMcpServerDto | null> => {
+      const res = await runMutation('Connect MCP Server', async (reqToken) =>
+        await connectExternalMcpServerApi(reqToken, input),
+      );
+      return res.ok ? res.value : null;
+    },
+    [runMutation],
+  );
+
+  const handleOpenBrowserLogin = useCallback(
+    async (serverId: string, url: string): Promise<OpenBrowserMcpLoginResponseDto | null> => {
+      const res = await runMutation('Open Browser Login', async (reqToken) =>
+        await openBrowserMcpLoginApi(reqToken, serverId, url),
+      );
+      return res.ok ? res.value : null;
+    },
+    [runMutation],
+  );
+
+  return (
+    <div className="ops-page">
+      <div className="ops-page-header">
+        <div className="ops-page-heading">
+          <div className="ops-page-title-row">
+            <h2 className="ops-page-title">Capabilities &amp; Skills</h2>
+            <Badge tone="info" size="sm">
+              {capabilities.length} Capabilities · {mcpServers.length} MCP Servers
+            </Badge>
+          </div>
+          <p className="ops-page-subtitle">
+            Manage External MCP Connectors, Managed Browser profiles, and the 8-Kind Capability
+            Registry with CANARY / ACTIVE publishing and quarantine controls.
+          </p>
+        </div>
+        <div className="ops-page-actions">
+          <Button
+            variant="secondary"
+            size="sm"
+            loading={loading}
+            onClick={() => void loadCategoryData()}
+          >
+            Reload Category
+          </Button>
+        </div>
+      </div>
+
+      <div className="ops-page-banners">
+        {mutationsBlocked ? (
+          <div className="ops-guard-notice" role="status">
+            {guardState === 'stopped'
+              ? 'Company is STOPPED: capability publishing, quarantine, and MCP connector mutations are blocked until Rearm.'
+              : 'Company guard state is syncing or unavailable: mutating actions are temporarily blocked.'}
+          </div>
+        ) : null}
+
+        {actionError !== null ? (
+          <ErrorState
+            compact
+            title={actionError.title}
+            message={actionError.message}
+            onDismiss={() => setActionError(null)}
+          />
+        ) : null}
+
+        {loadErrors.map((err, idx) => (
+          <ErrorState
+            key={`${err.title}-${idx}`}
+            compact
+            title={err.title}
+            message={err.message}
+            {...(err.isForbidden !== true ? { onRetry: () => void loadCategoryData() } : {})}
+          />
+        ))}
+      </div>
+
+      {loading && !hasLoadedOnce ? (
+        <LoadingState label="Loading capabilities registry and MCP server connectors..." rows={4} />
+      ) : (
+        <div className="ops-section-stack">
+          <CapabilitiesTab
+            capabilities={capabilities}
+            mcpServers={mcpServers}
+            browserProfilesBaseDir={browserProfilesBaseDir}
+            busyAction={busyAction}
+            onValidationError={reportValidationError}
+            onPublishCapability={async (capId, capVersionId, targetStatus) => {
+              const res = await runMutation('Publish Capability', async (reqToken) => {
+                await publishCapabilityApi(
+                  reqToken,
+                  capId,
+                  capVersionId,
+                  targetStatus,
+                  `Published ${targetStatus} via Founder Console v1.3`,
+                );
+              });
+              return res.ok;
+            }}
+            onQuarantineCapability={async (capId, action, reason, versionId) => {
+              const res = await runMutation('Quarantine Capability', async (reqToken) => {
+                await quarantineCapabilityApi(reqToken, capId, action, reason, versionId);
+              });
+              return res.ok;
+            }}
+            onConnectMcpServer={handleConnectMcpServer}
+            onDisconnectMcpServer={async (serverId) => {
+              const res = await runMutation('Disconnect MCP Server', async (reqToken) => {
+                await disconnectExternalMcpServerApi(reqToken, serverId);
+              });
+              return res.ok;
+            }}
+            onOpenBrowserLogin={handleOpenBrowserLogin}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
