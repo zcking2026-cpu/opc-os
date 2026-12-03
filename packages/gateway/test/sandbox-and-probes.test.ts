@@ -36,6 +36,7 @@ vi.mock('node:child_process', async () => {
 import {
   DockerSandboxRunner,
   formatPhase0ProbeReportMarkdown,
+  runCodingCliProbe,
   runModelProbe,
   type Phase0ProbeReport,
 } from '../src/index.js';
@@ -289,31 +290,36 @@ describe('DockerSandboxRunner container removal ordering & timeout output isolat
 });
 
 describe('runModelProbe offline safety & live stream validation', () => {
-  const originalAllow = process.env.OPC_PROBE_ALLOW_LIVE_MODEL;
-  const originalOpcKey = process.env.OPC_OPENAI_API_KEY;
-  const originalOpenAiKey = process.env.OPENAI_API_KEY;
+  const trackedEnvKeys = [
+    'OPC_PROBE_ALLOW_LIVE_MODEL',
+    'OPC_MODEL_BASE_URL',
+    'OPC_OPENAI_BASE_URL',
+    'OPC_MODEL_DEFAULT',
+    'OPC_OPENAI_MODEL',
+    'OPC_MODEL_API_KEY',
+    'OPC_OPENAI_API_KEY',
+    'OPENAI_API_KEY',
+  ] as const;
+  const originalEnv = Object.fromEntries(trackedEnvKeys.map((key) => [key, process.env[key]])) as Record<
+    (typeof trackedEnvKeys)[number],
+    string | undefined
+  >;
 
   afterEach(() => {
-    if (originalAllow === undefined) {
-      delete process.env.OPC_PROBE_ALLOW_LIVE_MODEL;
-    } else {
-      process.env.OPC_PROBE_ALLOW_LIVE_MODEL = originalAllow;
-    }
-    if (originalOpcKey === undefined) {
-      delete process.env.OPC_OPENAI_API_KEY;
-    } else {
-      process.env.OPC_OPENAI_API_KEY = originalOpcKey;
-    }
-    if (originalOpenAiKey === undefined) {
-      delete process.env.OPENAI_API_KEY;
-    } else {
-      process.env.OPENAI_API_KEY = originalOpenAiKey;
+    for (const key of trackedEnvKeys) {
+      const value = originalEnv[key];
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
     }
     vi.restoreAllMocks();
   });
 
   it('returns SKIPPED_NO_LIVE_AUTH with zero fetch calls when OPC_PROBE_ALLOW_LIVE_MODEL is not 1', async () => {
     process.env.OPC_PROBE_ALLOW_LIVE_MODEL = '0';
+    process.env.OPC_MODEL_API_KEY = 'sk-model-canary-never-sent';
     process.env.OPC_OPENAI_API_KEY = 'sk-canary-never-sent';
     const fetchSpy = vi.spyOn(globalThis, 'fetch');
 
@@ -341,6 +347,7 @@ describe('runModelProbe offline safety & live stream validation', () => {
 
   it('returns SKIPPED_NO_LIVE_AUTH when OPC_PROBE_ALLOW_LIVE_MODEL=1 but credentials are empty', async () => {
     process.env.OPC_PROBE_ALLOW_LIVE_MODEL = '1';
+    delete process.env.OPC_MODEL_API_KEY;
     delete process.env.OPC_OPENAI_API_KEY;
     delete process.env.OPENAI_API_KEY;
     const fetchSpy = vi.spyOn(globalThis, 'fetch');
@@ -350,7 +357,68 @@ describe('runModelProbe offline safety & live stream validation', () => {
     expect(result.status).toBe('SKIPPED_NO_LIVE_AUTH');
     expect(result.allowLiveFlagSet).toBe(true);
     expect(result.credentialsPresent).toBe(false);
+    expect(result.reason).toContain('OPC_MODEL_API_KEY / OPC_OPENAI_API_KEY / OPENAI_API_KEY');
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('prefers OPC_MODEL_BASE_URL, OPC_MODEL_DEFAULT, and OPC_MODEL_API_KEY over OPC_OPENAI_* when opted in', async () => {
+    process.env.OPC_PROBE_ALLOW_LIVE_MODEL = '1';
+    process.env.OPC_MODEL_BASE_URL = 'https://model.example.test/v1/';
+    process.env.OPC_OPENAI_BASE_URL = 'https://openai-fallback.example.test/v1';
+    process.env.OPC_MODEL_DEFAULT = 'preferred-model';
+    process.env.OPC_OPENAI_MODEL = 'fallback-model';
+    process.env.OPC_MODEL_API_KEY = 'sk-preferred-model-key';
+    process.env.OPC_OPENAI_API_KEY = 'sk-fallback-openai-key';
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        'data: {"choices":[{"delta":{"content":"OK"}}]}\n\ndata: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":1}}\n\ndata: [DONE]\n',
+        { status: 200 },
+      ),
+    );
+
+    const result = await runModelProbe();
+
+    expect(result.status).toBe('PASSED');
+    expect(result.baseUrl).toBe('https://model.example.test/v1');
+    expect(result.model).toBe('preferred-model');
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchSpy.mock.calls[0]!;
+    expect(url).toBe('https://model.example.test/v1/chat/completions');
+    expect((init?.headers as Record<string, string>)['authorization']).toBe(
+      'Bearer sk-preferred-model-key',
+    );
+    expect(JSON.parse(init?.body as string)).toMatchObject({ model: 'preferred-model' });
+  });
+
+  it('falls back to OPC_OPENAI_BASE_URL, OPC_OPENAI_MODEL, and OPC_OPENAI_API_KEY when OPC_MODEL_* are unset', async () => {
+    process.env.OPC_PROBE_ALLOW_LIVE_MODEL = '1';
+    delete process.env.OPC_MODEL_BASE_URL;
+    delete process.env.OPC_MODEL_DEFAULT;
+    delete process.env.OPC_MODEL_API_KEY;
+    process.env.OPC_OPENAI_BASE_URL = 'https://openai-fallback.example.test/v1';
+    process.env.OPC_OPENAI_MODEL = 'fallback-model';
+    process.env.OPC_OPENAI_API_KEY = 'sk-fallback-openai-key';
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        'data: {"choices":[{"delta":{"content":"OK"}}]}\n\ndata: {"choices":[],"usage":{"prompt_tokens":6,"completion_tokens":1}}\n\ndata: [DONE]\n',
+        { status: 200 },
+      ),
+    );
+
+    const result = await runModelProbe();
+
+    expect(result.status).toBe('PASSED');
+    expect(result.baseUrl).toBe('https://openai-fallback.example.test/v1');
+    expect(result.model).toBe('fallback-model');
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchSpy.mock.calls[0]!;
+    expect(url).toBe('https://openai-fallback.example.test/v1/chat/completions');
+    expect((init?.headers as Record<string, string>)['authorization']).toBe(
+      'Bearer sk-fallback-openai-key',
+    );
+    expect(JSON.parse(init?.body as string)).toMatchObject({ model: 'fallback-model' });
   });
 
   it('returns FAILED when HTTP 200 SSE stream contains an error payload', async () => {
@@ -543,5 +611,163 @@ describe('formatPhase0ProbeReportMarkdown', () => {
     expect(md).toContain('`SKIPPED_NO_LIVE_AUTH`');
     expect(md).toContain('`codex` | `not_installed`');
     expect(md).toContain('`benign-exec`');
+  });
+});
+
+describe('runCodingCliProbe Docker Codex fallback & Q-04 lifecycle invariants', () => {
+  const originalDockerImage = process.env.OPC_CODEX_SANDBOX_IMAGE;
+  const originalDisableDocker = process.env.OPC_DISABLE_DOCKER;
+
+  beforeEach(() => {
+    childProcessMocks.execFileCustom.mockReset();
+    delete process.env.OPC_CODEX_SANDBOX_IMAGE;
+    delete process.env.OPC_DISABLE_DOCKER;
+  });
+
+  afterEach(() => {
+    if (originalDockerImage === undefined) {
+      delete process.env.OPC_CODEX_SANDBOX_IMAGE;
+    } else {
+      process.env.OPC_CODEX_SANDBOX_IMAGE = originalDockerImage;
+    }
+    if (originalDisableDocker === undefined) {
+      delete process.env.OPC_DISABLE_DOCKER;
+    } else {
+      process.env.OPC_DISABLE_DOCKER = originalDisableDocker;
+    }
+    vi.restoreAllMocks();
+  });
+
+  it('detects Docker Codex image fallback when host codex is absent and keeps unprobed lifecycle ops unknown', async () => {
+    const dockerCalls: Array<{ args: readonly string[]; timeout?: number }> = [];
+
+    childProcessMocks.execFileCustom.mockImplementation(
+      async (bin: string, args: readonly string[], options?: { timeout?: number }) => {
+        if (bin === 'git' && args[0] === '--version') {
+          return { stdout: 'git version 2.50.0\n', stderr: '' };
+        }
+        if (bin === 'git' && args.includes('worktree')) {
+          return { stdout: 'worktree d:/Project/OPC\nHEAD abcdef\n', stderr: '' };
+        }
+        if (bin === 'where.exe' || bin === 'which') {
+          throw Object.assign(new Error('not found'), { stderr: 'INFO: Could not find files.' });
+        }
+        if (bin === 'docker') {
+          dockerCalls.push({
+            args,
+            ...(options?.timeout !== undefined ? { timeout: options.timeout } : {}),
+          });
+          if (args[0] === 'image' && args[1] === 'inspect') {
+            return { stdout: '[{"Id":"sha256:codex"}]', stderr: '' };
+          }
+          if (args[0] === 'run') {
+            return { stdout: 'codex-cli 0.172.0\n', stderr: '' };
+          }
+        }
+        throw new Error(`Unexpected command: ${bin} ${args.join(' ')}`);
+      },
+    );
+
+    const result = await runCodingCliProbe('d:/Project/OPC');
+    const codex = result.runtimes.find((entry) => entry.cli === 'codex');
+    const claude = result.runtimes.find((entry) => entry.cli === 'claude');
+
+    expect(result.status).toBe('PASSED');
+    expect(result.gitWorktreeSupported).toBe('supported');
+    expect(codex).toEqual({
+      cli: 'codex',
+      availability: 'supported',
+      version: 'codex-cli 0.172.0',
+      executablePath: 'docker:opc-local/codex:0.172.0-linux-x64',
+      detail: 'codex-cli 0.172.0 (docker image opc-local/codex:0.172.0-linux-x64; host PATH not_installed)',
+      capabilities: {
+        runtimeId: 'codex',
+        runtimeVersion: 'codex-cli 0.172.0',
+        lifecycle: {
+          start: 'unknown',
+          status: 'unknown',
+          events: 'unknown',
+          checkpoint: 'unknown',
+          resume: 'unknown',
+          cancel: 'unknown',
+          artifacts: 'unknown',
+          usage: 'unknown',
+          health: 'supported',
+          cleanup: 'unknown',
+        },
+      },
+    });
+    expect(claude?.availability).toBe('not_installed');
+    expect(dockerCalls).toEqual([
+      {
+        args: ['image', 'inspect', 'opc-local/codex:0.172.0-linux-x64'],
+        timeout: 5_000,
+      },
+      {
+        args: [
+          'run',
+          '--rm',
+          '--network=none',
+          '--read-only',
+          '--entrypoint',
+          'codex',
+          'opc-local/codex:0.172.0-linux-x64',
+          '--version',
+        ],
+        timeout: 8_000,
+      },
+    ]);
+  });
+
+  it('reports not_installed when both host binary and Docker image are absent', async () => {
+    childProcessMocks.execFileCustom.mockImplementation(async (bin: string, args: readonly string[]) => {
+      if (bin === 'git' && args[0] === '--version') {
+        return { stdout: 'git version 2.50.0\n', stderr: '' };
+      }
+      if (bin === 'git' && args.includes('worktree')) {
+        return { stdout: 'worktree d:/Project/OPC\n', stderr: '' };
+      }
+      if (bin === 'where.exe' || bin === 'which') {
+        throw Object.assign(new Error('not found'), { stderr: 'not found' });
+      }
+      if (bin === 'docker' && args[0] === 'image' && args[1] === 'inspect') {
+        throw Object.assign(new Error('No such image'), { stderr: 'Error: No such image' });
+      }
+      throw new Error(`Unexpected command: ${bin} ${args.join(' ')}`);
+    });
+
+    const result = await runCodingCliProbe('d:/Project/OPC');
+    const codex = result.runtimes.find((entry) => entry.cli === 'codex');
+
+    expect(codex?.availability).toBe('not_installed');
+    expect(codex?.executablePath).toBeUndefined();
+    expect(codex?.detail).toBe('codex binary not found on PATH');
+  });
+
+  it('skips Docker fallback when OPC_DISABLE_DOCKER is 1', async () => {
+    process.env.OPC_DISABLE_DOCKER = '1';
+    const dockerSpy = vi.fn();
+
+    childProcessMocks.execFileCustom.mockImplementation(async (bin: string, args: readonly string[]) => {
+      if (bin === 'git' && args[0] === '--version') {
+        return { stdout: 'git version 2.50.0\n', stderr: '' };
+      }
+      if (bin === 'git' && args.includes('worktree')) {
+        return { stdout: 'worktree d:/Project/OPC\n', stderr: '' };
+      }
+      if (bin === 'where.exe' || bin === 'which') {
+        throw Object.assign(new Error('not found'), { stderr: 'not found' });
+      }
+      if (bin === 'docker') {
+        dockerSpy(args);
+      }
+      throw new Error(`Unexpected command: ${bin} ${args.join(' ')}`);
+    });
+
+    const result = await runCodingCliProbe('d:/Project/OPC');
+    const codex = result.runtimes.find((entry) => entry.cli === 'codex');
+
+    expect(dockerSpy).not.toHaveBeenCalled();
+    expect(codex?.availability).toBe('not_installed');
   });
 });

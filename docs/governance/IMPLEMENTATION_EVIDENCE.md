@@ -102,6 +102,22 @@
 
 ---
 
+### `EV-06` · Batch 1 安全最小实施切片实测（M0 探针修复 + Runtime L5/L6 分层与 Manifest 执行期工具强约束）
+- **Tier：** `UNIT_MOCK` + `LOCAL_PG16_DOCKER` + `LIVE_PROVIDER_PROBE`
+- **Commit / Branch：** `feat/v4-realignment-stage0-m0`（基于 Stage 0 基线 `0b1313d` 的 Batch 1 增量修复）
+- **实测结果（全部 `exit 0`）**：
+  1. **`pnpm probe:phase0`（`OPC_PROBE_ALLOW_LIVE_MODEL=1` + Magpie `codex/gpt-6.2-sol`）**：
+     - `sandboxStatus: PASSED`（6/6 隔离项通过，`sandboxOrphans: 0`，`python:3.11-alpine`）
+     - `codingCliStatus: PASSED`（`git worktree: supported`；`codex` 通过本地离线 Docker 镜像 `opc-local/codex:0.172.0-linux-x64` `--entrypoint codex --version` 实测 `codex-cli 0.172.0`，同时严格按 Q-04 保留 `start/status/events/checkpoint/resume/cancel/artifacts/usage/cleanup = unknown`、仅 `health = supported`）
+     - `modelStatus: PASSED`（`codex/gpt-6.2-sol` @ `http://127.0.0.1:3425/v1`，`inputTokens=5427`, `outputTokens=5`, `Response Preview: OK`）；已刷新写入 [phase-0-probe-report.md](../evidence/phase-0-probe-report.md)。
+  2. **`pnpm typecheck`**：`tsc -b && tsc -p tsconfig.test.json --noEmit`（Exit 0）。
+  3. **`pnpm test:unit`**：**28 文件 / 340 测试 PASS**（含 `packages/gateway/test/sandbox-and-probes.test.ts` **20/20 PASS**、`packages/runtime/test/harness.test.ts` **28/28 PASS**，新增 L5/L6 抗裁剪且不污染 schema v1 checkpoint 单测）。
+  4. **`tests/integration/orchestration-e2e.test.ts`**：**26/26 PASS**（新增 5 项真实 PG16 回归：(a) HR Manifest 执行期隐藏未授权工具并硬拒绝越权 `call_tool -> FORBIDDEN`；(b) 续接任务仅在服务端 `opc.proposal_dispatch` + `opc.conversation_thread` + 同公司 `COMPLETED` 父任务真实绑定成立时，统一解析已验证的父任务 ID 用于 `[L6 EVIDENCE_REFS]` 独立 `PASS` 交付物回查与父任务附件访问，完全忽略篡改摘要并拒绝直接伪造 `createTask` 元数据或读取未绑定父任务附件；(c) 仅凭 `grant_record` 放行的工具在每次 `callTool` 前即时重查数据库，拦截任务中途过期/撤销的授权并保证执行 0 次；(d) 紧急 `revokeManifest` 中途生效时实时拦截静态允许工具 `text.dedupe_lines` 并保证执行 0 次；(e) 选人预检复用同一 Manifest 判定谓词支持 T0 `materials.list_and_read`、兼容无 `isDeterministicReadOnlyTool` 的描述式网关及无 media 表模式，且附件与 PDF Prompt 指引严格按允许工具集过滤）。
+  5. **`founder-threads-media.test.ts` + `phase-1-acceptance.test.ts` + `phase-2-acceptance.test.ts`**：**3 文件 / 8/8 PASS**（以上 4 套集成/E2E 合计 **4 文件 / 34/34 PASS**）。
+- **Known Limitations：** 本批次仅关闭 M0 探针环境变量/Codex 镜像检测、`ContextAssembler` L5/L6 分层、`inheritedDeliverables` 断链与 Manifest 运行期工具守卫；非特权 PG RLS 角色迁移、生产 `actionAdapter`、真实 Codex 运行态生命周期接入与 `@opc/org`/`@opc/operations` 调度闭环仍按阶段排期推进。
+
+---
+
 ## 3. 待建强制证据清单（Mandatory Pending Ledgers per `IMPLEMENTATION_EVIDENCE_TEMPLATE.md`）
 
 1. **v4.0 44 入口 `API-01..04` 逐入口服务端权限核验表**：当前状态 **`not_executed`**。进入 M1 验收前必须按 `IMPLEMENTATION_EVIDENCE_TEMPLATE.md` 逐行记录 44 项 `operationId` 的认证来源、当前 grant 来源/版本、租户与全部嵌套对象归属、SoD、事务函数与非特权 DB 角色/RLS、CAS/读快照、错误遮蔽、响应字段过滤、正负例与双连接时序测试名称、日志哈希及独立审阅人签字。

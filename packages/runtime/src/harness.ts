@@ -603,6 +603,8 @@ export interface HarnessExecuteStepInput {
   readonly constitutionPolicy: string;
   readonly goalAcceptance: string;
   readonly taskContract: string;
+  readonly contextWorkingState?: Readonly<Record<string, unknown>>;
+  readonly contextEvidenceRefs?: readonly string[];
   readonly scratch?: string;
   readonly profileCandidates: readonly ExecutionProfileCandidate[];
   readonly allowedDataRegions: readonly string[];
@@ -2836,14 +2838,23 @@ export class AgentHarness {
         });
       }
 
+      const effectiveWorkingState: Record<string, unknown> =
+        input.contextWorkingState !== undefined
+          ? { ...input.contextWorkingState, ...ctx.workingState }
+          : ctx.workingState;
+      const effectiveEvidenceRefs: readonly string[] =
+        input.contextEvidenceRefs !== undefined
+          ? Array.from(new Set([...input.contextEvidenceRefs, ...ctx.evidenceRefs]))
+          : ctx.evidenceRefs;
+
       const contextSnapshot = assembleEightLayerContext({
         maxContextTokens,
         constitutionPolicy: input.constitutionPolicy,
         goalAcceptance: input.goalAcceptance,
         taskContract: input.taskContract,
         outputReserveTokens,
-        workingState: ctx.workingState,
-        evidenceRefs: ctx.evidenceRefs,
+        workingState: effectiveWorkingState,
+        evidenceRefs: effectiveEvidenceRefs,
         episodicHistory: ctx.episodicHistory,
         ...(input.scratch !== undefined ? { scratch: input.scratch } : {}),
       });

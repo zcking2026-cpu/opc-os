@@ -19,6 +19,7 @@ import {
   MAGPIE_CODEX_MODELS,
   ManagedMcpGateway,
   buildPricingMapFromCatalog,
+  type McpGatewayPort,
   type ModelGatewayPort,
   type ModelInvokeRequest,
   type ModelStreamEvent,
@@ -49,6 +50,7 @@ import {
   prepareAction,
   reconcileFact,
   recordHandedOffAttemptUnknown,
+  registerArtifact,
   replanTask,
   runMigrations,
   submitStepOutcome,
@@ -65,6 +67,7 @@ import {
   evaluateManifest,
   proposeBlueprint,
   reviewBlueprint,
+  revokeManifest,
   startManifestTrial,
 } from '../../packages/org/src/index.js';
 import {
@@ -9361,6 +9364,2048 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
         expect(followTick.errors).toEqual([]);
         expect(followTick.executedSteps).toBe(1);
       }
+    });
+  }, 60_000);
+
+  it('HR manifest runtime tool enforcement: hides unauthorized tools from prompt catalog and deterministically blocks unauthorized call_tool with FORBIDDEN without executing the tool', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const bus = new CommandBus(pool);
+      const artifactStore = new LocalArtifactStore(join(tempRoot, `manifest-enforce-${randomUUID()}`));
+
+      const co = await bootstrapCompany(pool, {
+        companyName: 'Manifest Tool Enforcement Co',
+        founderName: 'Founder Guard',
+        capMicroUsd: microUsd(50_000_000n),
+        quotaPolicy: { maxAgents: 6, maxRequests: 8, maxQueued: 16, maxWaitMs: 10_000 },
+        idempotencyKey: `boot-manifest-enf:${randomUUID()}`,
+      });
+
+      const workerSvc = await createPrincipal(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `svc-manifest-enf:${randomUUID()}`,
+        kind: 'service',
+        name: 'Governance Service',
+        permissions: [
+          'org.request.route',
+          'usage.settle',
+          'action.reconcile',
+          'step.claim',
+          'step.result.submit',
+          'step.verify',
+          'view.query',
+          'agent.lifecycle.manage',
+        ],
+      });
+      const secondHuman = await createPrincipal(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `human-manifest-enf:${randomUUID()}`,
+        kind: 'human',
+        name: 'Approver Human',
+        permissions: [
+          'view.query',
+          'org.request.route',
+          'agent.lifecycle.manage',
+          'step.claim',
+          'step.result.submit',
+        ],
+      });
+
+      const opsOrg = await createOrganization(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `org-manifest-enf:${randomUUID()}`,
+        parentOrgId: co.rootOrgId,
+        name: '文本清洗部',
+        mandate: '只负责行去重处理，禁止调用未授权统计工具',
+      });
+
+      const bp = await proposeBlueprint(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `bp-manifest-enf:${randomUUID()}`,
+        blueprintKey: 'dedupe-only-agent-bp',
+        homeOrgId: opsOrg.result.id,
+        roleRef: 'ops.dedupe_only',
+        missionRef: '仅允许执行 text.dedupe_lines',
+        gapRationale: '严格最小权限执行体',
+        costComparison: '低成本自动化清洗',
+        requestedGrants: ['step.claim', 'step.result.submit', 'view.query', 'org.request.route'],
+        allowedOperations: ['text.dedupe_lines'],
+        touchedDomains: ['text_ops'],
+      });
+      await reviewBlueprint(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: workerSvc.result.principalId,
+        idempotencyKey: `bp-rev-manifest-enf:${randomUUID()}`,
+        blueprintId: bp.result.blueprintId,
+        decision: 'APPROVE',
+        expectedStateVersion: bp.result.stateVersion,
+      });
+      const manifest = await compileManifest(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `man-manifest-enf:${randomUUID()}`,
+        blueprintId: bp.result.blueprintId,
+        authorizedGrants: ['step.claim', 'step.result.submit', 'view.query', 'org.request.route'],
+        trialBudgetCapMicroUsd: microUsd(5_000_000n),
+      });
+      await evaluateManifest(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: workerSvc.result.principalId,
+        idempotencyKey: `man-eval-manifest-enf:${randomUUID()}`,
+        manifestId: manifest.result.manifestId,
+        decision: 'PASS_TO_TRIAL',
+        expectedStateVersion: manifest.result.stateVersion,
+        rubricRef: 'eval:dedupe-only-pass',
+      });
+      const env = await openEnvelope(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `env-manifest-enf:${randomUUID()}`,
+        accountId: co.budgetAccountId,
+        label: 'Manifest Enforcement Operating Envelope',
+        capMicroUsd: microUsd(10_000_000n),
+      });
+      const trial = await startManifestTrial(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `man-trial-manifest-enf:${randomUUID()}`,
+        manifestId: manifest.result.manifestId,
+        agentName: '受限去重专员 Agent',
+        parentEnvelopeId: env.result.envelopeId,
+        trialBudgetCapMicroUsd: microUsd(3_000_000n),
+      });
+      const trialStateVersion = (
+        await pool.query<{ state_version: number }>(
+          'SELECT state_version FROM opc.agent_manifest_version WHERE id = $1',
+          [manifest.result.manifestId],
+        )
+      ).rows[0]!.state_version;
+      const activated = await activateManifest(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: secondHuman.result.principalId,
+        idempotencyKey: `man-act-manifest-enf:${randomUUID()}`,
+        manifestId: manifest.result.manifestId,
+        expectedStateVersion: Number(trialStateVersion),
+        agentPrincipalId: trial.result.agentPrincipalId,
+      });
+      const hrAgentPrincipalId =
+        activated.result.activatedAgentPrincipalIds[0] ?? trial.result.agentPrincipalId;
+
+      await pool.query(
+        `INSERT INTO opc.provider_account (company_id, id, provider_name, account_fingerprint, credential_ref, status)
+         VALUES ($1, $2, 'manifest-enf-gw', $3, 'env://OPC_MODEL_API_KEY', 'ACTIVE')`,
+        [co.companyId, randomUUID(), `manifest-enf-gw:${co.companyId}`],
+      );
+
+      const baseMcpGateway = new ManagedMcpGateway();
+      let wordCountExecuted = 0;
+      const mcpGateway: McpGatewayPort = {
+        listTools: async () => [
+          ...(await baseMcpGateway.listTools()),
+          {
+            name: 'text.word_count',
+            description: 'Counts words in plain text.',
+            inputSchema: {
+              type: 'object',
+              required: ['text'],
+              properties: { text: { type: 'string' } },
+              additionalProperties: false,
+            },
+            riskTier: 'T0',
+            idempotent: true,
+          },
+        ],
+        callTool: async (req, signal) => {
+          if (req.toolName === 'text.word_count') {
+            wordCountExecuted += 1;
+            const raw = typeof req.arguments['text'] === 'string' ? req.arguments['text'] : '';
+            return {
+              callId: req.callId,
+              toolName: req.toolName,
+              isError: false,
+              output: { words: raw.trim().length > 0 ? raw.trim().split(/\s+/).length : 0 },
+              durationMs: 1,
+              costMicroUsd: nonNegativeMicroUsd(0n),
+            };
+          }
+          return await baseMcpGateway.callTool(req, signal);
+        },
+      };
+
+      const capturedContractMessages: string[] = [];
+      let turn = 0;
+      const modelGateway: ModelGatewayPort = {
+        describe: () => ({
+          providerId: 'manifest-enf-gw',
+          modelId: 'manifest-enf-model',
+          supportsStreaming: true,
+          supportsJsonMode: true,
+          supportsToolCalls: true,
+          maxContextTokens: 32_000,
+          maxOutputTokens: 2_048,
+        }),
+        async *invokeStream(req: ModelInvokeRequest): AsyncIterable<ModelStreamEvent> {
+          turn += 1;
+          capturedContractMessages.push(req.messages[1]?.content ?? '');
+          const payload =
+            turn === 1
+              ? JSON.stringify({
+                  type: 'call_tool',
+                  toolName: 'text.dedupe_lines',
+                  args: { text: 'alpha\nbeta\nalpha\n' },
+                })
+              : JSON.stringify({
+                  type: 'call_tool',
+                  toolName: 'text.word_count',
+                  args: { text: 'one two three' },
+                });
+          yield { type: 'chunk', delta: payload, index: 0 };
+          yield {
+            type: 'done',
+            finishReason: 'stop',
+            fullText: payload,
+            usage: {
+              inputTokens: 120,
+              outputTokens: 40,
+              costMicroUsd: nonNegativeMicroUsd(100n),
+            },
+            usageReported: true,
+          };
+        },
+      };
+
+      const rt = new OpcServerBackgroundRuntime({
+        pool,
+        bus,
+        artifactStore,
+        modelGateway,
+        mcpGateway,
+        options: { enabled: true, autoStart: false },
+      });
+
+      const task = await createTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `task-manifest-enf:${randomUUID()}`,
+        title: 'Manifest Runtime Tool Boundary Test',
+        goal: 'Test deterministic manifest tool filtering and runtime FORBIDDEN enforcement',
+        envelopeId: env.result.envelopeId,
+        steps: [
+          {
+            stepKey: 's1',
+            title: 'Run authorized dedupe then attempt unauthorized word_count',
+            executionTier: 'T2',
+            assignedPrincipalId: hrAgentPrincipalId,
+            fallbackPolicy: 'BLOCK',
+          },
+        ],
+      });
+      await transitionTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        taskId: task.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: `ready-manifest-enf:${randomUUID()}`,
+      });
+      const stepId = task.result.steps[0]!.stepId;
+
+      const tick = await rt.tick();
+
+      // Turn 1 (text.dedupe_lines) succeeded; Turn 2 (text.word_count) was deterministically blocked with FORBIDDEN
+      expect(turn).toBe(2);
+      expect(wordCountExecuted).toBe(0);
+      expect(tick.executedSteps).toBe(0);
+      expect(tick.errors).toHaveLength(1);
+      expect(tick.errors[0]).toContain(
+        'Tool "text.word_count" is not permitted by assigned agent manifest',
+      );
+
+      // Prompt catalog MUST show authorized text.dedupe_lines and hide unauthorized text.word_count
+      const turn1Prompt = capturedContractMessages[0] ?? '';
+      expect(turn1Prompt).toContain('[L5 WORKING_STATE]');
+      expect(turn1Prompt).toContain('[AVAILABLE_MCP_TOOLS]');
+      expect(turn1Prompt).toContain('text.dedupe_lines');
+      expect(turn1Prompt).not.toContain('text.word_count');
+      expect(turn1Prompt).not.toContain('[L8 SCRATCH]');
+
+      // PG16 step diagnostic and step blocked_reason MUST record deterministic FORBIDDEN block
+      const stepRow = (
+        await pool.query<{ status: string; blocked_reason: string | null }>(
+          'SELECT status, blocked_reason FROM opc.step WHERE company_id = $1 AND id = $2',
+          [co.companyId, stepId],
+        )
+      ).rows[0]!;
+      expect(stepRow.status).not.toBe('SUCCEEDED');
+      expect(stepRow.status).not.toBe('VERIFYING');
+      expect(stepRow.blocked_reason).toContain('FORBIDDEN');
+      expect(stepRow.blocked_reason).toContain('text.word_count');
+
+      const diagRow = (
+        await pool.query<{ blocked_code: string | null; blocked_next_action: string | null }>(
+          `SELECT blocked_code, blocked_next_action
+           FROM opc.step_execution_diagnostic
+           WHERE company_id = $1 AND step_id = $2
+           ORDER BY created_at DESC
+           LIMIT 1`,
+          [co.companyId, stepId],
+        )
+      ).rows[0]!;
+      expect(diagRow.blocked_code).toBe('FORBIDDEN');
+      expect(diagRow.blocked_next_action).toContain('text.word_count');
+    });
+  }, 60_000);
+
+  it('Follow-up inheritedDeliverables, parent media & L5/L6 placement: DB-verifies completed parent dispatch for deliverables and materials (ignoring tampered metadata) and blocks unbound spoofed parent metadata (F-001, F-005)', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const bus = new CommandBus(pool);
+      const artifactStore = new LocalArtifactStore(join(tempRoot, `inherited-l5l6-${randomUUID()}`));
+
+      const co = await bootstrapCompany(pool, {
+        companyName: 'Inherited Context Layering Co',
+        founderName: 'Founder Layer',
+        capMicroUsd: microUsd(50_000_000n),
+        quotaPolicy: { maxAgents: 6, maxRequests: 8, maxQueued: 16, maxWaitMs: 10_000 },
+        idempotencyKey: `boot-inherited-l5l6:${randomUUID()}`,
+      });
+
+      const workerSvc = await createPrincipal(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `svc-inherited-l5l6:${randomUUID()}`,
+        kind: 'service',
+        name: 'Governance Service',
+        permissions: [
+          'org.request.route',
+          'usage.settle',
+          'action.reconcile',
+          'step.claim',
+          'step.result.submit',
+          'step.verify',
+          'view.query',
+          'agent.lifecycle.manage',
+        ],
+      });
+      const secondHuman = await createPrincipal(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `human-inherited-l5l6:${randomUUID()}`,
+        kind: 'human',
+        name: 'Approver Human',
+        permissions: [
+          'view.query',
+          'org.request.route',
+          'agent.lifecycle.manage',
+          'step.claim',
+          'step.result.submit',
+        ],
+      });
+
+      const strategyOrg = await createOrganization(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `org-inherited-l5l6:${randomUUID()}`,
+        parentOrgId: co.rootOrgId,
+        name: '战略复盘部',
+        mandate: '承接父任务产物并产出续做分析',
+      });
+
+      const bp = await proposeBlueprint(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `bp-inherited-l5l6:${randomUUID()}`,
+        blueprintKey: 'followup-analyst-bp',
+        homeOrgId: strategyOrg.result.id,
+        roleRef: 'analyst.followup',
+        missionRef: '基于父任务已验收交付物开展续做分析',
+        gapRationale: '需要承接跨任务交付物上下文',
+        costComparison: '避免重复调研',
+        requestedGrants: ['step.claim', 'step.result.submit', 'view.query', 'org.request.route'],
+        allowedOperations: ['text.dedupe_lines'],
+        touchedDomains: ['strategy'],
+      });
+      await reviewBlueprint(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: workerSvc.result.principalId,
+        idempotencyKey: `bp-rev-inherited-l5l6:${randomUUID()}`,
+        blueprintId: bp.result.blueprintId,
+        decision: 'APPROVE',
+        expectedStateVersion: bp.result.stateVersion,
+      });
+      const manifest = await compileManifest(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `man-inherited-l5l6:${randomUUID()}`,
+        blueprintId: bp.result.blueprintId,
+        authorizedGrants: ['step.claim', 'step.result.submit', 'view.query', 'org.request.route'],
+        trialBudgetCapMicroUsd: microUsd(5_000_000n),
+      });
+      await evaluateManifest(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: workerSvc.result.principalId,
+        idempotencyKey: `man-eval-inherited-l5l6:${randomUUID()}`,
+        manifestId: manifest.result.manifestId,
+        decision: 'PASS_TO_TRIAL',
+        expectedStateVersion: manifest.result.stateVersion,
+        rubricRef: 'eval:followup-analyst-pass',
+      });
+      const env = await openEnvelope(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `env-inherited-l5l6:${randomUUID()}`,
+        accountId: co.budgetAccountId,
+        label: 'Followup Context Envelope',
+        capMicroUsd: microUsd(10_000_000n),
+      });
+      const trial = await startManifestTrial(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `man-trial-inherited-l5l6:${randomUUID()}`,
+        manifestId: manifest.result.manifestId,
+        agentName: '续做分析师 Agent',
+        parentEnvelopeId: env.result.envelopeId,
+        trialBudgetCapMicroUsd: microUsd(3_000_000n),
+      });
+      const trialStateVersion = (
+        await pool.query<{ state_version: number }>(
+          'SELECT state_version FROM opc.agent_manifest_version WHERE id = $1',
+          [manifest.result.manifestId],
+        )
+      ).rows[0]!.state_version;
+      const activated = await activateManifest(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: secondHuman.result.principalId,
+        idempotencyKey: `man-act-inherited-l5l6:${randomUUID()}`,
+        manifestId: manifest.result.manifestId,
+        expectedStateVersion: Number(trialStateVersion),
+        agentPrincipalId: trial.result.agentPrincipalId,
+      });
+      const hrAgentPrincipalId =
+        activated.result.activatedAgentPrincipalIds[0] ?? trial.result.agentPrincipalId;
+
+      await pool.query(
+        `INSERT INTO opc.provider_account (company_id, id, provider_name, account_fingerprint, credential_ref, status)
+         VALUES ($1, $2, 'inherited-l5l6-gw', $3, 'env://OPC_MODEL_API_KEY', 'ACTIVE')`,
+        [co.companyId, randomUUID(), `inherited-l5l6-gw:${co.companyId}`],
+      );
+
+      const capturedRequests: Array<readonly { role: string; content: string }[]> = [];
+      let scriptedPayloadQueue: string[] = [];
+      const modelGateway: ModelGatewayPort = {
+        describe: () => ({
+          providerId: 'inherited-l5l6-gw',
+          modelId: 'inherited-l5l6-model',
+          supportsStreaming: true,
+          supportsJsonMode: true,
+          supportsToolCalls: true,
+          maxContextTokens: 32_000,
+          maxOutputTokens: 2_048,
+        }),
+        async *invokeStream(req: ModelInvokeRequest): AsyncIterable<ModelStreamEvent> {
+          capturedRequests.push(req.messages.map((m) => ({ role: m.role, content: m.content })));
+          const payload =
+            scriptedPayloadQueue.shift() ??
+            JSON.stringify({
+              type: 'complete',
+              summary: 'Synthesized follow-up report from inherited parent deliverable.',
+              outputText:
+                'Based on [来源: parent_step:parent-scan], SaaS CAC dropped 22% YoY; recommending Phase 2 expansion.',
+            });
+          yield { type: 'chunk', delta: payload, index: 0 };
+          yield {
+            type: 'done',
+            finishReason: 'stop',
+            fullText: payload,
+            usage: {
+              inputTokens: 160,
+              outputTokens: 60,
+              costMicroUsd: nonNegativeMicroUsd(100n),
+            },
+            usageReported: true,
+          };
+        },
+      };
+
+      const rt = new OpcServerBackgroundRuntime({
+        pool,
+        bus,
+        artifactStore,
+        modelGateway,
+        mcpGateway: new ManagedMcpGateway(),
+        options: { enabled: true, autoStart: false },
+      });
+
+      // 1. Complete a REAL same-company parent task with an independently verified PASS deliverable & artifact
+      const parentTask = await createTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `parent-task-l5l6:${randomUUID()}`,
+        title: 'Phase 1 Market Scan',
+        goal: 'Produce verified SaaS CAC baseline',
+        envelopeId: env.result.envelopeId,
+        steps: [
+          {
+            stepKey: 'parent_scan',
+            title: 'Parent Market Scan',
+            executionTier: 'T1',
+          },
+        ],
+      });
+      await transitionTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        taskId: parentTask.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: `parent-ready-l5l6:${randomUUID()}`,
+      });
+      const parentTaskId = parentTask.result.taskId;
+      const parentStepId = parentTask.result.steps[0]!.stepId;
+      const parentClaim = await claimStep(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: workerSvc.result.principalId,
+        stepId: parentStepId,
+        idempotencyKey: `parent-claim-l5l6:${randomUUID()}`,
+      });
+      const parentBlob = await artifactStore.writeContent({
+        companyId: co.companyId,
+        logicalId: 'parent-market-scan',
+        bytes: Buffer.from('Verified Phase 1 report: SaaS CAC dropped 22% YoY.', 'utf8'),
+      });
+      const parentArtReg = await registerArtifact(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: workerSvc.result.principalId,
+        idempotencyKey: `parent-art-l5l6:${randomUUID()}`,
+        taskId: parentTaskId,
+        stepId: parentStepId,
+        runId: parentClaim.result.runId,
+        leaseId: parentClaim.result.leaseId,
+        fencingEpoch: parentClaim.result.fencingEpoch,
+        logicalId: 'parent-market-scan',
+        contentHash: parentBlob.contentHash,
+        storageRef: parentBlob.storageRef,
+        byteLength: parentBlob.byteLength,
+        mediaType: 'text/plain',
+      });
+      const parentArtifactId = parentArtReg.result.artifactId;
+      const parentSubmit = await submitStepOutcome(bus, {
+        kind: 'submit_result',
+        companyId: co.companyId,
+        actorPrincipalId: workerSvc.result.principalId,
+        taskId: parentTaskId,
+        stepId: parentStepId,
+        runId: parentClaim.result.runId,
+        leaseId: parentClaim.result.leaseId,
+        fencingEpoch: parentClaim.result.fencingEpoch,
+        artifactId: parentArtifactId,
+        idempotencyKey: `parent-submit-l5l6:${randomUUID()}`,
+        output: {
+          summary: 'PARENT_DELIVERABLE_SUMMARY_TOKEN_991: SaaS CAC dropped 22% YoY.',
+        },
+      });
+      if (parentSubmit.result.kind !== 'submit_result') {
+        throw new Error(`Expected submit_result, got ${parentSubmit.result.kind}`);
+      }
+      await verifyStep(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        stepId: parentStepId,
+        expectedResultId: parentSubmit.result.stepResultId,
+        verdict: 'PASS',
+        evidenceRef: 'founder:verified-parent-scan',
+        idempotencyKey: `parent-verify-l5l6:${randomUUID()}`,
+      });
+      const parentTaskVersion = Number(
+        (
+          await pool.query<{ version: string | number }>(
+            'SELECT version FROM opc.task WHERE company_id = $1 AND id = $2',
+            [co.companyId, parentTaskId],
+          )
+        ).rows[0]!.version,
+      );
+      await transitionTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        taskId: parentTaskId,
+        targetStatus: 'COMPLETED',
+        expectedVersion: parentTaskVersion,
+        idempotencyKey: `parent-complete-l5l6:${randomUUID()}`,
+      });
+
+      // Attach a real input document to the completed parent task to test bound vs. unbound parent media access (F-005)
+      const parentAttachmentStored = await artifactStore.writeContent({
+        companyId: co.companyId,
+        logicalId: `parent-secret-brief-${randomUUID()}`,
+        bytes: Buffer.from('PARENT_ATTACHMENT_CONFIDENTIAL_TOKEN_882: Q4 unit economics.', 'utf8'),
+      });
+      const parentAttachmentId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.media_attachment (
+           company_id, id, uploaded_by_principal_id, task_id, direction,
+           original_filename, safe_filename, media_kind, mime_type,
+           byte_length, content_hash, storage_ref, meta_json
+         ) VALUES (
+           $1, $2, $3, $4, 'input',
+           'parent-secret-brief.txt', 'parent-secret-brief.txt', 'document', 'text/plain',
+           $5, $6, $7, '{}'::jsonb
+         )`,
+        [
+          co.companyId,
+          parentAttachmentId,
+          co.founderPrincipalId,
+          parentTaskId,
+          parentAttachmentStored.byteLength,
+          parentAttachmentStored.contentHash,
+          parentAttachmentStored.storageRef,
+        ],
+      );
+
+      // 2. Positive case: server-recorded opc.conversation_thread + opc.proposal_dispatch binding
+      //    with intentionally tampered summary/stepTitle/artifactId in metadata to prove DB authority
+      const parentThreadId = randomUUID();
+      const proposalMsgId = randomUUID();
+      const dispatchId = randomUUID();
+      const tamperedArtifactId = randomUUID();
+
+      await pool.query(
+        `INSERT INTO opc.conversation_thread (
+           company_id, id, created_by_principal_id, kind, task_id, title, archived
+         ) VALUES ($1, $2, $3, 'task', $4, 'Phase 1 Market Scan Thread', false)`,
+        [co.companyId, parentThreadId, co.founderPrincipalId, parentTaskId],
+      );
+      await pool.query(
+        `INSERT INTO opc.conversation_message (
+           company_id, id, thread_id, seq_no, role, author_principal_id, content, mode, turn_state, meta_json
+         ) VALUES ($1, $2, $3, 1, 'assistant', $4, 'Follow-up proposal', 'proposal', 'COMPLETED', '{}'::jsonb)`,
+        [co.companyId, proposalMsgId, parentThreadId, co.founderPrincipalId],
+      );
+
+      const followUpTask = await createTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `task-inherited-l5l6:${randomUUID()}`,
+        title: 'Phase 2 Follow-up Strategy',
+        goal: 'Build Phase 2 plan incorporating verified deliverables from the completed parent task',
+        envelopeId: env.result.envelopeId,
+        metadata: {
+          founderProposalDispatchId: dispatchId,
+          sourceThreadId: parentThreadId,
+          parentTaskId,
+          inheritedDeliverables: [
+            {
+              stepId: parentStepId,
+              stepTitle: 'TAMPERED_STEP_TITLE_MUST_NOT_APPEAR',
+              artifactId: tamperedArtifactId,
+              summary: 'TAMPERED_SUMMARY_MUST_NOT_APPEAR',
+            },
+          ],
+        },
+        steps: [
+          {
+            stepKey: 's1',
+            title: 'Draft Phase 2 Follow-up Plan',
+            executionTier: 'T2',
+            assignedPrincipalId: hrAgentPrincipalId,
+            fallbackPolicy: 'BLOCK',
+          },
+        ],
+      });
+      await pool.query(
+        `INSERT INTO opc.proposal_dispatch (
+           company_id, id, thread_id, source_message_id, proposal_id, actor_principal_id,
+           phase, create_idempotency_key, ready_idempotency_key, normalized_payload_json,
+           public_proposal_json, frozen_attachment_ids, task_id
+         ) VALUES (
+           $1, $2, $3, $4, 'prop-phase2', $5,
+           'DISPATCHED', $6, $7, '{}'::jsonb,
+           '{}'::jsonb, '{}'::uuid[], $8
+         )`,
+        [
+          co.companyId,
+          dispatchId,
+          parentThreadId,
+          proposalMsgId,
+          co.founderPrincipalId,
+          `disp-create:${randomUUID()}`,
+          `disp-ready:${randomUUID()}`,
+          followUpTask.result.taskId,
+        ],
+      );
+      await transitionTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        taskId: followUpTask.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: `ready-inherited-l5l6:${randomUUID()}`,
+      });
+      const stepId = followUpTask.result.steps[0]!.stepId;
+
+      // Positive case exercises both prompt injection and reading the bound parent's attachment via materials.list_and_read
+      scriptedPayloadQueue = [
+        JSON.stringify({
+          type: 'call_tool',
+          toolName: 'materials.list_and_read',
+          args: { attachmentIds: [parentAttachmentId] },
+        }),
+        JSON.stringify({
+          type: 'complete',
+          summary: 'Synthesized follow-up report from inherited parent deliverable and brief.',
+          outputText:
+            'Based on [来源: parent_step:parent-scan], SaaS CAC dropped 22% YoY; recommending Phase 2 expansion.',
+        }),
+      ];
+
+      const tick = await rt.tick();
+      expect(tick.errors).toEqual([]);
+      expect(tick.executedSteps).toBe(1);
+
+      expect(capturedRequests.length).toBe(2);
+      const positiveContractMessage = capturedRequests[0]?.[1]?.content ?? '';
+      const positiveTurn2History = capturedRequests[1]!
+        .slice(2)
+        .map((m) => m.content)
+        .join('\n');
+
+      // Must NOT place critical execution context in droppable [L8 SCRATCH]
+      expect(positiveContractMessage).not.toContain('[L8 SCRATCH]');
+
+      const l5Start = positiveContractMessage.indexOf('[L5 WORKING_STATE]');
+      const l6Start = positiveContractMessage.indexOf('[L6 EVIDENCE_REFS]');
+      expect(l5Start).toBeGreaterThan(-1);
+      expect(l6Start).toBeGreaterThan(l5Start);
+
+      const l5Section = positiveContractMessage.slice(l5Start, l6Start);
+      const l6Section = positiveContractMessage.slice(l6Start);
+
+      // L5 WORKING_STATE must contain executor role boundaries, authorized parent attachment inventory, and MCP tool catalog
+      expect(l5Section).toContain('[EXECUTOR_ROLE_AND_BOUNDARIES]');
+      expect(l5Section).toContain('analyst.followup');
+      expect(l5Section).toContain('[TASK_MEDIA_ATTACHMENTS]');
+      expect(l5Section).toContain('parent-secret-brief.txt');
+      expect(l5Section).toContain(parentAttachmentId);
+      expect(l5Section).toContain('[AVAILABLE_MCP_TOOLS]');
+      expect(l5Section).toContain('text.dedupe_lines');
+      expect(positiveTurn2History).toContain('PARENT_ATTACHMENT_CONFIDENTIAL_TOKEN_882');
+
+      // L6 EVIDENCE_REFS must contain DB-verified [INHERITED_PARENT_TASK_DELIVERABLES] and NEVER tampered metadata values
+      expect(l6Section).toContain('[INHERITED_PARENT_TASK_DELIVERABLES]');
+      expect(l6Section).toContain(parentTaskId);
+      expect(l6Section).toContain(parentStepId);
+      expect(l6Section).toContain('Parent Market Scan');
+      expect(l6Section).toContain(parentArtifactId);
+      expect(l6Section).toContain('PARENT_DELIVERABLE_SUMMARY_TOKEN_991');
+      expect(positiveContractMessage).not.toContain('TAMPERED_STEP_TITLE_MUST_NOT_APPEAR');
+      expect(positiveContractMessage).not.toContain('TAMPERED_SUMMARY_MUST_NOT_APPEAR');
+      expect(positiveContractMessage).not.toContain(tamperedArtifactId);
+
+      // Provenance recorded in step_execution_diagnostic.sources_json with DB-authoritative fields
+      const diagRow = (
+        await pool.query<{ sources_json: unknown }>(
+          `SELECT sources_json
+           FROM opc.step_execution_diagnostic
+           WHERE company_id = $1 AND step_id = $2
+           ORDER BY created_at DESC
+           LIMIT 1`,
+          [co.companyId, stepId],
+        )
+      ).rows[0]!;
+      const sources = Array.isArray(diagRow.sources_json)
+        ? (diagRow.sources_json as Array<Record<string, unknown>>)
+        : [];
+      expect(sources).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            kind: 'upstream_step',
+            id: parentStepId,
+            title: 'Parent Market Scan',
+            sourceRef: `parent_step:${parentStepId}`,
+            artifactId: parentArtifactId,
+            excerptSummary: expect.stringContaining('PARENT_DELIVERABLE_SUMMARY_TOKEN_991'),
+          }),
+        ]),
+      );
+
+      // 3. Negative (Spoofing) case A (F-001 + F-005): direct createTask with spoofed metadata.parentTaskId
+      //    and NO server-recorded completed follow-up dispatch MUST hide parent deliverables AND parent media
+      //    from prompts and return zero parent files on materials.list_and_read({})!
+      const spoofedTask = await createTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `task-spoofed-inherited:${randomUUID()}`,
+        title: 'Spoofed Direct Task',
+        goal: 'Attempt to smuggle spoofed inheritedDeliverables and parentTaskId without server dispatch binding',
+        envelopeId: env.result.envelopeId,
+        metadata: {
+          founderProposalDispatchId: randomUUID(),
+          parentTaskId,
+          inheritedDeliverables: [
+            {
+              stepId: parentStepId,
+              stepTitle: 'SPOOFED_DIRECT_STEP_TITLE',
+              artifactId: parentArtifactId,
+              summary: 'SPOOFED_DIRECT_SUMMARY_TOKEN_777',
+            },
+          ],
+        },
+        steps: [
+          {
+            stepKey: 's1',
+            title: 'Run spoofed metadata step',
+            executionTier: 'T2',
+            assignedPrincipalId: hrAgentPrincipalId,
+            fallbackPolicy: 'BLOCK',
+          },
+        ],
+      });
+      await transitionTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        taskId: spoofedTask.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: `ready-spoofed-inherited:${randomUUID()}`,
+      });
+      const spoofedStepId = spoofedTask.result.steps[0]!.stepId;
+
+      const spoofStartIndex = capturedRequests.length;
+      scriptedPayloadQueue = [
+        JSON.stringify({
+          type: 'call_tool',
+          toolName: 'materials.list_and_read',
+          args: {},
+        }),
+        JSON.stringify({
+          type: 'complete',
+          summary: 'Completed spoofed task after listing materials.',
+          outputText: 'No parent materials or deliverables were exposed.',
+        }),
+      ];
+
+      const spoofTick = await rt.tick();
+      expect(spoofTick.errors).toEqual([]);
+      expect(spoofTick.executedSteps).toBe(1);
+
+      const spoofedContractMessage = capturedRequests[spoofStartIndex]?.[1]?.content ?? '';
+      const spoofedAllMessages = capturedRequests
+        .slice(spoofStartIndex)
+        .flat()
+        .map((m) => m.content)
+        .join('\n');
+      expect(spoofedContractMessage).not.toContain('[INHERITED_PARENT_TASK_DELIVERABLES]');
+      expect(spoofedContractMessage).not.toContain('[TASK_MEDIA_ATTACHMENTS]');
+      expect(spoofedContractMessage).not.toContain('SPOOFED_DIRECT_STEP_TITLE');
+      expect(spoofedContractMessage).not.toContain('SPOOFED_DIRECT_SUMMARY_TOKEN_777');
+      expect(spoofedContractMessage).not.toContain('PARENT_DELIVERABLE_SUMMARY_TOKEN_991');
+      expect(spoofedAllMessages).not.toContain('parent-secret-brief.txt');
+      expect(spoofedAllMessages).not.toContain(parentAttachmentId);
+      expect(spoofedAllMessages).not.toContain('PARENT_ATTACHMENT_CONFIDENTIAL_TOKEN_882');
+
+      const spoofDiagRow = (
+        await pool.query<{ sources_json: unknown }>(
+          `SELECT sources_json
+           FROM opc.step_execution_diagnostic
+           WHERE company_id = $1 AND step_id = $2
+           ORDER BY created_at DESC
+           LIMIT 1`,
+          [co.companyId, spoofedStepId],
+        )
+      ).rows[0]!;
+      const spoofSources = Array.isArray(spoofDiagRow.sources_json)
+        ? (spoofDiagRow.sources_json as Array<Record<string, unknown>>)
+        : [];
+      expect(spoofSources.some((s) => s['kind'] === 'upstream_step')).toBe(false);
+
+      // 4. Negative (Spoofing) case B (F-005): direct createTask with unbound parentTaskId explicitly requesting
+      //    the parent's attachmentId via materials.list_and_read MUST fail closed with NOT_FOUND_OR_FORBIDDEN!
+      const spoofedDirectReadTask = await createTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `task-spoofed-media-read:${randomUUID()}`,
+        title: 'Spoofed Direct Parent Media Read',
+        goal: 'Attempt direct attachmentId read from an unbound parentTaskId',
+        envelopeId: env.result.envelopeId,
+        metadata: {
+          parentTaskId,
+        },
+        steps: [
+          {
+            stepKey: 's1',
+            title: 'Attempt unauthorized parent attachment read',
+            executionTier: 'T2',
+            assignedPrincipalId: hrAgentPrincipalId,
+            fallbackPolicy: 'BLOCK',
+          },
+        ],
+      });
+      await transitionTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        taskId: spoofedDirectReadTask.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: `ready-spoofed-media-read:${randomUUID()}`,
+      });
+      const spoofedDirectReadStepId = spoofedDirectReadTask.result.steps[0]!.stepId;
+
+      const directReadStartIndex = capturedRequests.length;
+      scriptedPayloadQueue = [
+        JSON.stringify({
+          type: 'call_tool',
+          toolName: 'materials.list_and_read',
+          args: { attachmentIds: [parentAttachmentId] },
+        }),
+      ];
+
+      const directReadTick = await rt.tick();
+      expect(directReadTick.executedSteps).toBe(0);
+      expect(directReadTick.errors).toHaveLength(1);
+      expect(directReadTick.errors[0]).toContain(
+        'Requested material attachment not found or not authorized for this step',
+      );
+
+      const directReadAllMessages = capturedRequests
+        .slice(directReadStartIndex)
+        .flat()
+        .map((m) => m.content)
+        .join('\n');
+      expect(directReadAllMessages).not.toContain('[TASK_MEDIA_ATTACHMENTS]');
+      expect(directReadAllMessages).not.toContain('parent-secret-brief.txt');
+      expect(directReadAllMessages).not.toContain('PARENT_ATTACHMENT_CONFIDENTIAL_TOKEN_882');
+
+      const directReadStepRow = (
+        await pool.query<{ status: string; blocked_reason: string | null }>(
+          'SELECT status, blocked_reason FROM opc.step WHERE company_id = $1 AND id = $2',
+          [co.companyId, spoofedDirectReadStepId],
+        )
+      ).rows[0]!;
+      expect(directReadStepRow.status).not.toBe('SUCCEEDED');
+      expect(directReadStepRow.status).not.toBe('VERIFYING');
+      expect(directReadStepRow.blocked_reason).toContain('NOT_FOUND_OR_FORBIDDEN');
+    });
+  }, 60_000);
+
+  it('HR manifest grant-only tool live DB re-check: blocks mid-attempt expired permission_grant with FORBIDDEN and executes zero times (F-002)', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const bus = new CommandBus(pool);
+      const artifactStore = new LocalArtifactStore(join(tempRoot, `grant-expiry-${randomUUID()}`));
+
+      const co = await bootstrapCompany(pool, {
+        companyName: 'Grant Expiry Mid-Attempt Co',
+        founderName: 'Founder Revoke',
+        capMicroUsd: microUsd(50_000_000n),
+        quotaPolicy: { maxAgents: 6, maxRequests: 8, maxQueued: 16, maxWaitMs: 10_000 },
+        idempotencyKey: `boot-grant-exp:${randomUUID()}`,
+      });
+
+      const workerSvc = await createPrincipal(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `svc-grant-exp:${randomUUID()}`,
+        kind: 'service',
+        name: 'Governance Service',
+        permissions: [
+          'org.request.route',
+          'usage.settle',
+          'action.reconcile',
+          'step.claim',
+          'step.result.submit',
+          'step.verify',
+          'view.query',
+          'agent.lifecycle.manage',
+        ],
+      });
+      const secondHuman = await createPrincipal(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `human-grant-exp:${randomUUID()}`,
+        kind: 'human',
+        name: 'Approver Human',
+        permissions: [
+          'view.query',
+          'org.request.route',
+          'agent.lifecycle.manage',
+          'step.claim',
+          'step.result.submit',
+        ],
+      });
+
+      const opsOrg = await createOrganization(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `org-grant-exp:${randomUUID()}`,
+        parentOrgId: co.rootOrgId,
+        name: '动态授权测试部',
+        mandate: '验证运行中权限过期实时拦截',
+      });
+
+      const bp = await proposeBlueprint(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `bp-grant-exp:${randomUUID()}`,
+        blueprintKey: 'grant-recheck-agent-bp',
+        homeOrgId: opsOrg.result.id,
+        roleRef: 'ops.grant_recheck',
+        missionRef: '清单仅静态允许 text.dedupe_lines',
+        gapRationale: '验证临时 grant 过期即时失效',
+        costComparison: '实时安全校验',
+        requestedGrants: ['step.claim', 'step.result.submit', 'view.query', 'org.request.route'],
+        allowedOperations: ['text.dedupe_lines'],
+        touchedDomains: ['text_ops'],
+      });
+      await reviewBlueprint(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: workerSvc.result.principalId,
+        idempotencyKey: `bp-rev-grant-exp:${randomUUID()}`,
+        blueprintId: bp.result.blueprintId,
+        decision: 'APPROVE',
+        expectedStateVersion: bp.result.stateVersion,
+      });
+      const manifest = await compileManifest(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `man-grant-exp:${randomUUID()}`,
+        blueprintId: bp.result.blueprintId,
+        authorizedGrants: ['step.claim', 'step.result.submit', 'view.query', 'org.request.route'],
+        trialBudgetCapMicroUsd: microUsd(5_000_000n),
+      });
+      await evaluateManifest(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: workerSvc.result.principalId,
+        idempotencyKey: `man-eval-grant-exp:${randomUUID()}`,
+        manifestId: manifest.result.manifestId,
+        decision: 'PASS_TO_TRIAL',
+        expectedStateVersion: manifest.result.stateVersion,
+        rubricRef: 'eval:grant-recheck-pass',
+      });
+      const env = await openEnvelope(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `env-grant-exp:${randomUUID()}`,
+        accountId: co.budgetAccountId,
+        label: 'Grant Expiry Operating Envelope',
+        capMicroUsd: microUsd(10_000_000n),
+      });
+      const trial = await startManifestTrial(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `man-trial-grant-exp:${randomUUID()}`,
+        manifestId: manifest.result.manifestId,
+        agentName: '临时授权测试专员 Agent',
+        parentEnvelopeId: env.result.envelopeId,
+        trialBudgetCapMicroUsd: microUsd(3_000_000n),
+      });
+      const trialStateVersion = (
+        await pool.query<{ state_version: number }>(
+          'SELECT state_version FROM opc.agent_manifest_version WHERE id = $1',
+          [manifest.result.manifestId],
+        )
+      ).rows[0]!.state_version;
+      const activated = await activateManifest(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: secondHuman.result.principalId,
+        idempotencyKey: `man-act-grant-exp:${randomUUID()}`,
+        manifestId: manifest.result.manifestId,
+        expectedStateVersion: Number(trialStateVersion),
+        agentPrincipalId: trial.result.agentPrincipalId,
+      });
+      const hrAgentPrincipalId =
+        activated.result.activatedAgentPrincipalIds[0] ?? trial.result.agentPrincipalId;
+
+      // Grant live permission_grant for text.word_count (NOT in manifest allowedOperations)
+      await grantPermission(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        targetPrincipalId: hrAgentPrincipalId,
+        permission: 'text.word_count',
+        idempotencyKey: `grant-wc-live:${randomUUID()}`,
+      });
+
+      await pool.query(
+        `INSERT INTO opc.provider_account (company_id, id, provider_name, account_fingerprint, credential_ref, status)
+         VALUES ($1, $2, 'grant-exp-gw', $3, 'env://OPC_MODEL_API_KEY', 'ACTIVE')`,
+        [co.companyId, randomUUID(), `grant-exp-gw:${co.companyId}`],
+      );
+
+      const baseMcpGateway = new ManagedMcpGateway();
+      let wordCountExecuted = 0;
+      const mcpGateway: McpGatewayPort = {
+        listTools: async () => [
+          ...(await baseMcpGateway.listTools()),
+          {
+            name: 'text.word_count',
+            description: 'Counts words in plain text.',
+            inputSchema: {
+              type: 'object',
+              required: ['text'],
+              properties: { text: { type: 'string' } },
+              additionalProperties: false,
+            },
+            riskTier: 'T0',
+            idempotent: true,
+          },
+        ],
+        callTool: async (req, signal) => {
+          if (req.toolName === 'text.dedupe_lines') {
+            const res = await baseMcpGateway.callTool(req, signal);
+            // Mid-attempt: expire the worker's grant_record for text.word_count BEFORE turn 2 runs
+            await pool.query(
+              `UPDATE opc.grant_record
+               SET expires_at = clock_timestamp() - interval '1 second'
+               WHERE company_id = $1
+                 AND principal_id = $2
+                 AND permission = 'text.word_count'`,
+              [co.companyId, hrAgentPrincipalId],
+            );
+            return res;
+          }
+          if (req.toolName === 'text.word_count') {
+            wordCountExecuted += 1;
+            const raw = typeof req.arguments['text'] === 'string' ? req.arguments['text'] : '';
+            return {
+              callId: req.callId,
+              toolName: req.toolName,
+              isError: false,
+              output: { words: raw.trim().length > 0 ? raw.trim().split(/\s+/).length : 0 },
+              durationMs: 1,
+              costMicroUsd: nonNegativeMicroUsd(0n),
+            };
+          }
+          return await baseMcpGateway.callTool(req, signal);
+        },
+      };
+
+      const capturedContractMessages: string[] = [];
+      let turn = 0;
+      const modelGateway: ModelGatewayPort = {
+        describe: () => ({
+          providerId: 'grant-exp-gw',
+          modelId: 'grant-exp-model',
+          supportsStreaming: true,
+          supportsJsonMode: true,
+          supportsToolCalls: true,
+          maxContextTokens: 32_000,
+          maxOutputTokens: 2_048,
+        }),
+        async *invokeStream(req: ModelInvokeRequest): AsyncIterable<ModelStreamEvent> {
+          turn += 1;
+          capturedContractMessages.push(req.messages[1]?.content ?? '');
+          const payload =
+            turn === 1
+              ? JSON.stringify({
+                  type: 'call_tool',
+                  toolName: 'text.dedupe_lines',
+                  args: { text: 'a\nb\na\n' },
+                })
+              : JSON.stringify({
+                  type: 'call_tool',
+                  toolName: 'text.word_count',
+                  args: { text: 'one two three' },
+                });
+          yield { type: 'chunk', delta: payload, index: 0 };
+          yield {
+            type: 'done',
+            finishReason: 'stop',
+            fullText: payload,
+            usage: {
+              inputTokens: 120,
+              outputTokens: 40,
+              costMicroUsd: nonNegativeMicroUsd(100n),
+            },
+            usageReported: true,
+          };
+        },
+      };
+
+      const rt = new OpcServerBackgroundRuntime({
+        pool,
+        bus,
+        artifactStore,
+        modelGateway,
+        mcpGateway,
+        options: { enabled: true, autoStart: false },
+      });
+
+      const task = await createTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `task-grant-exp:${randomUUID()}`,
+        title: 'Mid-Attempt Grant Expiry Task',
+        goal: 'Verify grant-only tool call is blocked with FORBIDDEN after grant expires mid-attempt',
+        envelopeId: env.result.envelopeId,
+        steps: [
+          {
+            stepKey: 's1',
+            title: 'Run dedupe then call word_count after grant expires',
+            executionTier: 'T2',
+            assignedPrincipalId: hrAgentPrincipalId,
+            fallbackPolicy: 'BLOCK',
+          },
+        ],
+      });
+      await transitionTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        taskId: task.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: `ready-grant-exp:${randomUUID()}`,
+      });
+      const stepId = task.result.steps[0]!.stepId;
+
+      const tick = await rt.tick();
+
+      // Turn 1 saw text.word_count in catalog while grant was live; turn 2 failed live DB check with FORBIDDEN
+      expect(capturedContractMessages[0] ?? '').toContain('text.word_count');
+      expect(turn).toBe(2);
+      expect(wordCountExecuted).toBe(0);
+      expect(tick.executedSteps).toBe(0);
+      expect(tick.errors).toHaveLength(1);
+      expect(tick.errors[0]).toContain(
+        `Permission grant for tool "text.word_count" is expired or revoked for worker "${hrAgentPrincipalId}"`,
+      );
+
+      const stepRow = (
+        await pool.query<{ status: string; blocked_reason: string | null }>(
+          'SELECT status, blocked_reason FROM opc.step WHERE company_id = $1 AND id = $2',
+          [co.companyId, stepId],
+        )
+      ).rows[0]!;
+      expect(stepRow.status).not.toBe('SUCCEEDED');
+      expect(stepRow.status).not.toBe('VERIFYING');
+      expect(stepRow.blocked_reason).toContain('FORBIDDEN');
+      expect(stepRow.blocked_reason).toContain('text.word_count');
+
+      const diagRow = (
+        await pool.query<{ blocked_code: string | null; blocked_next_action: string | null }>(
+          `SELECT blocked_code, blocked_next_action
+           FROM opc.step_execution_diagnostic
+           WHERE company_id = $1 AND step_id = $2
+           ORDER BY created_at DESC
+           LIMIT 1`,
+          [co.companyId, stepId],
+        )
+      ).rows[0]!;
+      expect(diagRow.blocked_code).toBe('FORBIDDEN');
+      expect(diagRow.blocked_next_action).toContain('expired or revoked');
+    });
+  }, 60_000);
+
+  it('Shared manifest predicate & filtered attachment guidance: T0 materials.list_and_read selects manifest worker without explicit allowedOperations listing (F-003) and attachment prompt omits excluded tools (F-004)', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const bus = new CommandBus(pool);
+      const artifactStore = new LocalArtifactStore(join(tempRoot, `manifest-f003-f004-${randomUUID()}`));
+
+      const co = await bootstrapCompany(pool, {
+        companyName: 'Manifest Parity & Attachment Guidance Co',
+        founderName: 'Founder Parity',
+        capMicroUsd: microUsd(50_000_000n),
+        quotaPolicy: { maxAgents: 6, maxRequests: 8, maxQueued: 16, maxWaitMs: 10_000 },
+        idempotencyKey: `boot-f003-f004:${randomUUID()}`,
+      });
+
+      const workerSvc = await createPrincipal(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `svc-f003-f004:${randomUUID()}`,
+        kind: 'service',
+        name: 'Governance Service',
+        permissions: [
+          'org.request.route',
+          'usage.settle',
+          'action.reconcile',
+          'step.claim',
+          'step.result.submit',
+          'step.verify',
+          'view.query',
+          'agent.lifecycle.manage',
+        ],
+      });
+      const secondHuman = await createPrincipal(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `human-f003-f004:${randomUUID()}`,
+        kind: 'human',
+        name: 'Approver Human',
+        permissions: [
+          'view.query',
+          'org.request.route',
+          'agent.lifecycle.manage',
+          'step.claim',
+          'step.result.submit',
+        ],
+      });
+
+      const opsOrg = await createOrganization(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `org-f003-f004:${randomUUID()}`,
+        parentOrgId: co.rootOrgId,
+        name: '受限文档处理部',
+        mandate: '测试 T0 materials.list_and_read 选择一致性与附件工具提示过滤',
+      });
+
+      // Manifest explicitly allows ONLY text.dedupe_lines (omits materials.list_and_read, text.analyze_sources, media.process_files)
+      const bp = await proposeBlueprint(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `bp-f003-f004:${randomUUID()}`,
+        blueprintKey: 'minimal-dedupe-manifest-bp',
+        homeOrgId: opsOrg.result.id,
+        roleRef: 'ops.minimal_dedupe',
+        missionRef: '仅执行行去重操作的最小权限文本专员',
+        gapRationale: '验证 F-003 与 F-004 行为一致性',
+        costComparison: '最小权限执行体',
+        requestedGrants: ['step.claim', 'step.result.submit', 'view.query', 'org.request.route'],
+        allowedOperations: ['text.dedupe_lines'],
+        touchedDomains: ['docs'],
+      });
+      await reviewBlueprint(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: workerSvc.result.principalId,
+        idempotencyKey: `bp-rev-f003-f004:${randomUUID()}`,
+        blueprintId: bp.result.blueprintId,
+        decision: 'APPROVE',
+        expectedStateVersion: bp.result.stateVersion,
+      });
+      const manifest = await compileManifest(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `man-f003-f004:${randomUUID()}`,
+        blueprintId: bp.result.blueprintId,
+        authorizedGrants: ['step.claim', 'step.result.submit', 'view.query', 'org.request.route'],
+        trialBudgetCapMicroUsd: microUsd(5_000_000n),
+      });
+      await evaluateManifest(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: workerSvc.result.principalId,
+        idempotencyKey: `man-eval-f003-f004:${randomUUID()}`,
+        manifestId: manifest.result.manifestId,
+        decision: 'PASS_TO_TRIAL',
+        expectedStateVersion: manifest.result.stateVersion,
+        rubricRef: 'eval:minimal-dedupe-pass',
+      });
+      const env = await openEnvelope(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `env-f003-f004:${randomUUID()}`,
+        accountId: co.budgetAccountId,
+        label: 'F003/F004 Operating Envelope',
+        capMicroUsd: microUsd(10_000_000n),
+      });
+      const trial = await startManifestTrial(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `man-trial-f003-f004:${randomUUID()}`,
+        manifestId: manifest.result.manifestId,
+        agentName: '最小权限文本专员 Agent',
+        parentEnvelopeId: env.result.envelopeId,
+        trialBudgetCapMicroUsd: microUsd(3_000_000n),
+      });
+      const trialStateVersion = (
+        await pool.query<{ state_version: number }>(
+          'SELECT state_version FROM opc.agent_manifest_version WHERE id = $1',
+          [manifest.result.manifestId],
+        )
+      ).rows[0]!.state_version;
+      const activated = await activateManifest(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: secondHuman.result.principalId,
+        idempotencyKey: `man-act-f003-f004:${randomUUID()}`,
+        manifestId: manifest.result.manifestId,
+        expectedStateVersion: Number(trialStateVersion),
+        agentPrincipalId: trial.result.agentPrincipalId,
+      });
+      const hrAgentPrincipalId =
+        activated.result.activatedAgentPrincipalIds[0] ?? trial.result.agentPrincipalId;
+
+      await pool.query(
+        `INSERT INTO opc.provider_account (company_id, id, provider_name, account_fingerprint, credential_ref, status)
+         VALUES ($1, $2, 'f003-f004-gw', $3, 'env://OPC_MODEL_API_KEY', 'ACTIVE')`,
+        [co.companyId, randomUUID(), `f003-f004-gw:${co.companyId}`],
+      );
+
+      const capturedRequests: Array<readonly { role: string; content: string }[]> = [];
+      let scriptedPayloadQueue: string[] = [];
+      const modelGateway: ModelGatewayPort = {
+        describe: () => ({
+          providerId: 'f003-f004-gw',
+          modelId: 'f003-f004-model',
+          supportsStreaming: true,
+          supportsJsonMode: true,
+          supportsToolCalls: true,
+          maxContextTokens: 32_000,
+          maxOutputTokens: 2_048,
+        }),
+        async *invokeStream(req: ModelInvokeRequest): AsyncIterable<ModelStreamEvent> {
+          capturedRequests.push(req.messages.map((m) => ({ role: m.role, content: m.content })));
+          const payload =
+            scriptedPayloadQueue.shift() ??
+            JSON.stringify({
+              type: 'complete',
+              summary: 'Processed attachment context.',
+              outputText: 'Completed with authorized tools only.',
+            });
+          yield { type: 'chunk', delta: payload, index: 0 };
+          yield {
+            type: 'done',
+            finishReason: 'stop',
+            fullText: payload,
+            usage: {
+              inputTokens: 120,
+              outputTokens: 40,
+              costMicroUsd: nonNegativeMicroUsd(100n),
+            },
+            usageReported: true,
+          };
+        },
+      };
+
+      const sandboxRunner: SandboxRunnerPort = {
+        async run(req) {
+          return {
+            runId: req.runId,
+            exitCode: 0,
+            stdout: 'ok',
+            stderr: '',
+            timedOut: false,
+            durationMs: 2,
+            outputs: {},
+          };
+        },
+      };
+
+      const rt = new OpcServerBackgroundRuntime({
+        pool,
+        bus,
+        artifactStore,
+        modelGateway,
+        mcpGateway: new ManagedMcpGateway(),
+        sandboxRunner,
+        options: { enabled: true, autoStart: false },
+      });
+
+      const attachDocumentFile = async (
+        targetTaskId: string,
+        filename: string,
+        bytes: Buffer,
+        mimeType = 'text/plain',
+      ): Promise<string> => {
+        const stored = await artifactStore.writeContent({
+          companyId: co.companyId,
+          logicalId: `att-${randomUUID()}`,
+          bytes,
+        });
+        const attId = randomUUID();
+        await pool.query(
+          `INSERT INTO opc.media_attachment (
+             company_id, id, uploaded_by_principal_id, task_id, direction,
+             original_filename, safe_filename, media_kind, mime_type,
+             byte_length, content_hash, storage_ref, meta_json
+           ) VALUES (
+             $1, $2, $3, $4, 'input',
+             $5, $5, 'document', $6,
+             $7, $8, $9, '{}'::jsonb
+           )`,
+          [
+            co.companyId,
+            attId,
+            co.founderPrincipalId,
+            targetTaskId,
+            filename,
+            mimeType,
+            stored.byteLength,
+            stored.contentHash,
+            stored.storageRef,
+          ],
+        );
+        return attId;
+      };
+      const attachTextFile = async (
+        targetTaskId: string,
+        filename: string,
+        content: string,
+      ): Promise<string> =>
+        await attachDocumentFile(targetTaskId, filename, Buffer.from(content, 'utf8'), 'text/plain');
+
+      // --- F-003: T0 materials.list_and_read step selects manifest worker even though allowedOperations omits materials.list_and_read ---
+      const t0Task = await createTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `task-f003-t0:${randomUUID()}`,
+        title: 'T0 Materials Read by Manifest Worker',
+        goal: 'Read attached text file via built-in T0 materials.list_and_read',
+        envelopeId: env.result.envelopeId,
+        steps: [
+          {
+            stepKey: 'read_materials',
+            title: 'Read task materials',
+            executionTier: 'T0',
+            capabilityRef: 'materials.list_and_read',
+            input: { arguments: {} },
+            assignedPrincipalId: hrAgentPrincipalId,
+            fallbackPolicy: 'BLOCK',
+          },
+        ],
+      });
+      await attachTextFile(t0Task.result.taskId, 'notes.txt', 'Line one\nLine two\n');
+      await transitionTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        taskId: t0Task.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: `ready-f003-t0:${randomUUID()}`,
+      });
+      const t0StepId = t0Task.result.steps[0]!.stepId;
+
+      const tickT0 = await rt.tick();
+      expect(tickT0.errors).toEqual([]);
+      expect(tickT0.executedSteps).toBe(1);
+
+      const t0StepRow = (
+        await pool.query<{ status: string }>(
+          'SELECT status FROM opc.step WHERE company_id = $1 AND id = $2',
+          [co.companyId, t0StepId],
+        )
+      ).rows[0]!;
+      expect(t0StepRow.status).toBe('SUCCEEDED');
+
+      const t0DiagRow = (
+        await pool.query<{ executor_principal_id: string | null; blocked_code: string | null }>(
+          `SELECT executor_principal_id, blocked_code
+           FROM opc.step_execution_diagnostic
+           WHERE company_id = $1 AND step_id = $2
+           ORDER BY created_at DESC
+           LIMIT 1`,
+          [co.companyId, t0StepId],
+        )
+      ).rows[0]!;
+      expect(t0DiagRow.executor_principal_id).toBe(hrAgentPrincipalId);
+      expect(t0DiagRow.blocked_code).toBeNull();
+
+      // --- F-004: Attachment prompt & binary PDF materials.list_and_read guidance omit excluded media.process_files for manifest worker ---
+      const restrictedAttTask = await createTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `task-f004-restricted:${randomUUID()}`,
+        title: 'Restricted Manifest Attachment Guidance Task',
+        goal: 'Ensure attachment prompt and PDF read output omit tools excluded from worker manifest',
+        envelopeId: env.result.envelopeId,
+        steps: [
+          {
+            stepKey: 's1',
+            title: 'Inspect attachment with restricted manifest worker',
+            executionTier: 'T2',
+            assignedPrincipalId: hrAgentPrincipalId,
+            fallbackPolicy: 'BLOCK',
+          },
+        ],
+      });
+      await attachTextFile(restrictedAttTask.result.taskId, 'brief.txt', 'Quarterly brief content.');
+      await attachDocumentFile(
+        restrictedAttTask.result.taskId,
+        'quarterly-report.pdf',
+        Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n', 'ascii'),
+        'application/pdf',
+      );
+      await transitionTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        taskId: restrictedAttTask.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: `ready-f004-restricted:${randomUUID()}`,
+      });
+
+      const restrictedStartIdx = capturedRequests.length;
+      scriptedPayloadQueue = [
+        JSON.stringify({
+          type: 'call_tool',
+          toolName: 'materials.list_and_read',
+          args: {},
+        }),
+        JSON.stringify({
+          type: 'complete',
+          summary: 'Processed attachment context.',
+          outputText: 'Completed with authorized tools only.',
+        }),
+      ];
+
+      const tickRestricted = await rt.tick();
+      expect(tickRestricted.errors).toEqual([]);
+      expect(tickRestricted.executedSteps).toBe(1);
+      expect(capturedRequests.length - restrictedStartIdx).toBe(2);
+
+      const restrictedPrompt = capturedRequests[restrictedStartIdx]?.[1]?.content ?? '';
+      expect(restrictedPrompt).toContain('[TASK_MEDIA_ATTACHMENTS]');
+      expect(restrictedPrompt).toContain('brief.txt');
+      expect(restrictedPrompt).toContain('quarterly-report.pdf');
+      expect(restrictedPrompt).toContain('materials.list_and_read');
+      expect(restrictedPrompt).not.toContain('text.analyze_sources');
+      expect(restrictedPrompt).not.toContain('media.process_files');
+      expect(restrictedPrompt).not.toContain('ffmpeg');
+      expect(restrictedPrompt).not.toContain('ffprobe');
+
+      const restrictedTurn2History = capturedRequests[restrictedStartIdx + 1]!
+        .slice(2)
+        .map((m) => m.content)
+        .join('\n');
+      expect(restrictedTurn2History).toContain('quarterly-report.pdf');
+      expect(restrictedTurn2History).toContain('upload TXT/MD/CSV/JSON plain text instead.');
+      expect(restrictedTurn2History).not.toContain('media.process_files');
+
+      // Control check: non-manifest service worker (has full toolset including sandboxRunner) DOES receive full attachment & PDF guidance
+      const unrestrictedAttTask = await createTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `task-f004-unrestricted:${randomUUID()}`,
+        title: 'Unrestricted Worker Attachment Guidance Task',
+        goal: 'Ensure unrestricted worker keeps full attachment and PDF tool guidance',
+        envelopeId: env.result.envelopeId,
+        steps: [
+          {
+            stepKey: 's1',
+            title: 'Inspect attachment with unrestricted service worker',
+            executionTier: 'T2',
+            assignedPrincipalId: workerSvc.result.principalId,
+            fallbackPolicy: 'BLOCK',
+          },
+        ],
+      });
+      await attachTextFile(unrestrictedAttTask.result.taskId, 'full-brief.txt', 'Full brief content.');
+      await attachDocumentFile(
+        unrestrictedAttTask.result.taskId,
+        'full-report.pdf',
+        Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n', 'ascii'),
+        'application/pdf',
+      );
+      await transitionTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        taskId: unrestrictedAttTask.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: `ready-f004-unrestricted:${randomUUID()}`,
+      });
+
+      const unrestrictedStartIdx = capturedRequests.length;
+      scriptedPayloadQueue = [
+        JSON.stringify({
+          type: 'call_tool',
+          toolName: 'materials.list_and_read',
+          args: {},
+        }),
+        JSON.stringify({
+          type: 'complete',
+          summary: 'Processed unrestricted attachment context.',
+          outputText: 'Completed with full toolset.',
+        }),
+      ];
+
+      const tickUnrestricted = await rt.tick();
+      expect(tickUnrestricted.errors).toEqual([]);
+      expect(tickUnrestricted.executedSteps).toBe(1);
+      expect(capturedRequests.length - unrestrictedStartIdx).toBe(2);
+
+      const unrestrictedPrompt = capturedRequests[unrestrictedStartIdx]?.[1]?.content ?? '';
+      expect(unrestrictedPrompt).toContain('[TASK_MEDIA_ATTACHMENTS]');
+      expect(unrestrictedPrompt).toContain('full-brief.txt');
+      expect(unrestrictedPrompt).toContain('full-report.pdf');
+      expect(unrestrictedPrompt).toContain('materials.list_and_read');
+      expect(unrestrictedPrompt).toContain('text.analyze_sources');
+      expect(unrestrictedPrompt).toContain('media.process_files');
+
+      const unrestrictedTurn2History = capturedRequests[unrestrictedStartIdx + 1]!
+        .slice(2)
+        .map((m) => m.content)
+        .join('\n');
+      expect(unrestrictedTurn2History).toContain('full-report.pdf');
+      expect(unrestrictedTurn2History).toContain('extract text via media.process_files');
+
+      // --- F-002 (descriptor-only gateway): allowed T0 tool succeeds on manifest worker BOTH with and without opc.media_attachment ---
+      const baseManagedGateway = new ManagedMcpGateway();
+      const descriptorOnlyMcpGateway: McpGatewayPort = {
+        listTools: async () => await baseManagedGateway.listTools(),
+        callTool: async (req, signal) => await baseManagedGateway.callTool(req, signal),
+      };
+
+      const rtDescriptorWithMedia = new OpcServerBackgroundRuntime({
+        pool,
+        bus,
+        artifactStore,
+        modelGateway,
+        mcpGateway: descriptorOnlyMcpGateway,
+        options: { enabled: true, autoStart: false },
+      });
+      const t0DescriptorTask1 = await createTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `task-f002-desc-media:${randomUUID()}`,
+        title: 'Descriptor-Only Gateway T0 With Media Table',
+        goal: 'Execute allowed T0 text.dedupe_lines through descriptor-only MCP gateway',
+        envelopeId: env.result.envelopeId,
+        steps: [
+          {
+            stepKey: 'dedupe_with_media',
+            title: 'Dedupe lines via descriptor-only gateway',
+            executionTier: 'T0',
+            capabilityRef: 'text.dedupe_lines',
+            input: { arguments: { text: 'x\ny\nx\n' } },
+            assignedPrincipalId: hrAgentPrincipalId,
+            fallbackPolicy: 'BLOCK',
+          },
+        ],
+      });
+      await transitionTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        taskId: t0DescriptorTask1.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: `ready-f002-desc-media:${randomUUID()}`,
+      });
+      const tickDescMedia = await rtDescriptorWithMedia.tick();
+      expect(tickDescMedia.errors).toEqual([]);
+      expect(tickDescMedia.executedSteps).toBe(1);
+      const descMediaStepStatus = (
+        await pool.query<{ status: string }>(
+          'SELECT status FROM opc.step WHERE company_id = $1 AND id = $2',
+          [co.companyId, t0DescriptorTask1.result.steps[0]!.stepId],
+        )
+      ).rows[0]!.status;
+      expect(descMediaStepStatus).toBe('SUCCEEDED');
+
+      // Legacy schema path (no opc.media_attachment table): non-media-table manifest wrapper must still allow T0 descriptor-only tools
+      await pool.query('DROP TABLE opc.media_attachment');
+      const rtDescriptorLegacy = new OpcServerBackgroundRuntime({
+        pool,
+        bus,
+        artifactStore,
+        modelGateway,
+        mcpGateway: descriptorOnlyMcpGateway,
+        options: { enabled: true, autoStart: false },
+      });
+      const t0DescriptorTask2 = await createTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `task-f002-desc-legacy:${randomUUID()}`,
+        title: 'Descriptor-Only Gateway T0 Legacy Schema',
+        goal: 'Execute allowed T0 text.dedupe_lines through non-media-table manifest wrapper',
+        envelopeId: env.result.envelopeId,
+        steps: [
+          {
+            stepKey: 'dedupe_legacy',
+            title: 'Dedupe lines on legacy schema',
+            executionTier: 'T0',
+            capabilityRef: 'text.dedupe_lines',
+            input: { arguments: { text: 'a\nb\na\n' } },
+            assignedPrincipalId: hrAgentPrincipalId,
+            fallbackPolicy: 'BLOCK',
+          },
+        ],
+      });
+      await transitionTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        taskId: t0DescriptorTask2.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: `ready-f002-desc-legacy:${randomUUID()}`,
+      });
+      const tickDescLegacy = await rtDescriptorLegacy.tick();
+      expect(tickDescLegacy.errors).toEqual([]);
+      expect(tickDescLegacy.executedSteps).toBe(1);
+      const descLegacyStepStatus = (
+        await pool.query<{ status: string }>(
+          'SELECT status FROM opc.step WHERE company_id = $1 AND id = $2',
+          [co.companyId, t0DescriptorTask2.result.steps[0]!.stepId],
+        )
+      ).rows[0]!.status;
+      expect(descLegacyStepStatus).toBe('SUCCEEDED');
+    });
+  }, 60_000);
+
+  it('HR manifest live DB re-check on static tools: emergency revokeManifest mid-attempt blocks statically allowed text.dedupe_lines with FORBIDDEN and executes zero times (F-001)', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const bus = new CommandBus(pool);
+      const artifactStore = new LocalArtifactStore(join(tempRoot, `manifest-revoke-${randomUUID()}`));
+
+      const co = await bootstrapCompany(pool, {
+        companyName: 'Manifest Revocation Mid-Attempt Co',
+        founderName: 'Founder Emergency',
+        capMicroUsd: microUsd(50_000_000n),
+        quotaPolicy: { maxAgents: 6, maxRequests: 8, maxQueued: 16, maxWaitMs: 10_000 },
+        idempotencyKey: `boot-man-rev:${randomUUID()}`,
+      });
+
+      const workerSvc = await createPrincipal(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `svc-man-rev:${randomUUID()}`,
+        kind: 'service',
+        name: 'Governance Service',
+        permissions: [
+          'org.request.route',
+          'usage.settle',
+          'action.reconcile',
+          'step.claim',
+          'step.result.submit',
+          'step.verify',
+          'view.query',
+          'agent.lifecycle.manage',
+        ],
+      });
+      const secondHuman = await createPrincipal(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `human-man-rev:${randomUUID()}`,
+        kind: 'human',
+        name: 'Approver Human',
+        permissions: [
+          'view.query',
+          'org.request.route',
+          'agent.lifecycle.manage',
+          'step.claim',
+          'step.result.submit',
+        ],
+      });
+
+      const opsOrg = await createOrganization(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `org-man-rev:${randomUUID()}`,
+        parentOrgId: co.rootOrgId,
+        name: '紧急吊销测试部',
+        mandate: '验证清单运行中紧急吊销实时阻断静态允许工具',
+      });
+
+      const bp = await proposeBlueprint(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `bp-man-rev:${randomUUID()}`,
+        blueprintKey: 'static-tool-revoke-bp',
+        homeOrgId: opsOrg.result.id,
+        roleRef: 'ops.static_revoke',
+        missionRef: '静态允许 text.dedupe_lines 的测试专员',
+        gapRationale: '验证清单吊销后静态工具被实时拦截',
+        costComparison: '紧急吊销零漏放',
+        requestedGrants: ['step.claim', 'step.result.submit', 'view.query', 'org.request.route'],
+        allowedOperations: ['text.dedupe_lines'],
+        touchedDomains: ['text_ops'],
+      });
+      await reviewBlueprint(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: workerSvc.result.principalId,
+        idempotencyKey: `bp-rev-man-rev:${randomUUID()}`,
+        blueprintId: bp.result.blueprintId,
+        decision: 'APPROVE',
+        expectedStateVersion: bp.result.stateVersion,
+      });
+      const manifest = await compileManifest(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `man-man-rev:${randomUUID()}`,
+        blueprintId: bp.result.blueprintId,
+        authorizedGrants: ['step.claim', 'step.result.submit', 'view.query', 'org.request.route'],
+        trialBudgetCapMicroUsd: microUsd(5_000_000n),
+      });
+      await evaluateManifest(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: workerSvc.result.principalId,
+        idempotencyKey: `man-eval-man-rev:${randomUUID()}`,
+        manifestId: manifest.result.manifestId,
+        decision: 'PASS_TO_TRIAL',
+        expectedStateVersion: manifest.result.stateVersion,
+        rubricRef: 'eval:static-revoke-pass',
+      });
+      const env = await openEnvelope(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `env-man-rev:${randomUUID()}`,
+        accountId: co.budgetAccountId,
+        label: 'Manifest Revoke Operating Envelope',
+        capMicroUsd: microUsd(10_000_000n),
+      });
+      const trial = await startManifestTrial(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `man-trial-man-rev:${randomUUID()}`,
+        manifestId: manifest.result.manifestId,
+        agentName: '紧急吊销测试专员 Agent',
+        parentEnvelopeId: env.result.envelopeId,
+        trialBudgetCapMicroUsd: microUsd(3_000_000n),
+      });
+      const trialStateVersion = (
+        await pool.query<{ state_version: number }>(
+          'SELECT state_version FROM opc.agent_manifest_version WHERE id = $1',
+          [manifest.result.manifestId],
+        )
+      ).rows[0]!.state_version;
+      const activated = await activateManifest(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: secondHuman.result.principalId,
+        idempotencyKey: `man-act-man-rev:${randomUUID()}`,
+        manifestId: manifest.result.manifestId,
+        expectedStateVersion: Number(trialStateVersion),
+        agentPrincipalId: trial.result.agentPrincipalId,
+      });
+      const hrAgentPrincipalId =
+        activated.result.activatedAgentPrincipalIds[0] ?? trial.result.agentPrincipalId;
+
+      await pool.query(
+        `INSERT INTO opc.provider_account (company_id, id, provider_name, account_fingerprint, credential_ref, status)
+         VALUES ($1, $2, 'man-rev-gw', $3, 'env://OPC_MODEL_API_KEY', 'ACTIVE')`,
+        [co.companyId, randomUUID(), `man-rev-gw:${co.companyId}`],
+      );
+
+      const baseMcpGateway = new ManagedMcpGateway();
+      let dedupeExecuted = 0;
+      const mcpGateway: McpGatewayPort = {
+        listTools: async () => await baseMcpGateway.listTools(),
+        callTool: async (req, signal) => {
+          if (req.toolName === 'text.dedupe_lines') {
+            dedupeExecuted += 1;
+          }
+          return await baseMcpGateway.callTool(req, signal);
+        },
+      };
+
+      let turn = 0;
+      const modelGateway: ModelGatewayPort = {
+        describe: () => ({
+          providerId: 'man-rev-gw',
+          modelId: 'man-rev-model',
+          supportsStreaming: true,
+          supportsJsonMode: true,
+          supportsToolCalls: true,
+          maxContextTokens: 32_000,
+          maxOutputTokens: 2_048,
+        }),
+        async *invokeStream(): AsyncIterable<ModelStreamEvent> {
+          turn += 1;
+          let payload: string;
+          if (turn === 1) {
+            // Turn 1 invokes statically allowed materials.list_and_read while manifest & lease are live
+            payload = JSON.stringify({
+              type: 'call_tool',
+              toolName: 'materials.list_and_read',
+              args: {},
+            });
+          } else {
+            // Mid-attempt during Turn 2 streaming (after gateway slot handoff, before callTool begins):
+            // emergency revokeManifest quarantines worker, revokes binding/manifest, and fences lease/run
+            const activeManifestVersion = (
+              await pool.query<{ state_version: number }>(
+                'SELECT state_version FROM opc.agent_manifest_version WHERE company_id = $1 AND id = $2',
+                [co.companyId, manifest.result.manifestId],
+              )
+            ).rows[0]!.state_version;
+            const revoked = await revokeManifest(bus, {
+              companyId: co.companyId,
+              actorPrincipalId: co.founderPrincipalId,
+              idempotencyKey: `man-revoke-mid:${randomUUID()}`,
+              manifestId: manifest.result.manifestId,
+              expectedStateVersion: Number(activeManifestVersion),
+              reason: 'Emergency revocation mid-attempt (F-001)',
+            });
+            expect(revoked.result.manifest.state).toBe('REVOKED');
+            expect(revoked.result.revokedLeaseIds.length).toBeGreaterThanOrEqual(1);
+
+            // Turn 2 now attempts to invoke statically permitted text.dedupe_lines
+            payload = JSON.stringify({
+              type: 'call_tool',
+              toolName: 'text.dedupe_lines',
+              args: { text: 'alpha\nbeta\nalpha\n' },
+            });
+          }
+          yield { type: 'chunk', delta: payload, index: 0 };
+          yield {
+            type: 'done',
+            finishReason: 'stop',
+            fullText: payload,
+            usage: {
+              inputTokens: 120,
+              outputTokens: 40,
+              costMicroUsd: nonNegativeMicroUsd(100n),
+            },
+            usageReported: true,
+          };
+        },
+      };
+
+      const rt = new OpcServerBackgroundRuntime({
+        pool,
+        bus,
+        artifactStore,
+        modelGateway,
+        mcpGateway,
+        options: { enabled: true, autoStart: false },
+      });
+
+      const task = await createTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `task-man-rev:${randomUUID()}`,
+        title: 'Mid-Attempt Manifest Revocation Task',
+        goal: 'Verify statically allowed text.dedupe_lines is blocked with FORBIDDEN after emergency revokeManifest mid-attempt',
+        envelopeId: env.result.envelopeId,
+        steps: [
+          {
+            stepKey: 's1',
+            title: 'Read materials then invoke statically allowed dedupe after manifest revocation',
+            executionTier: 'T2',
+            assignedPrincipalId: hrAgentPrincipalId,
+            fallbackPolicy: 'BLOCK',
+          },
+        ],
+      });
+      await transitionTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        taskId: task.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: `ready-man-rev:${randomUUID()}`,
+      });
+      const stepId = task.result.steps[0]!.stepId;
+
+      const tick = await rt.tick();
+
+      // Turn 1 materials.list_and_read succeeded; Turn 2 statically allowed text.dedupe_lines was blocked BEFORE execution
+      expect(turn).toBe(2);
+      expect(dedupeExecuted).toBe(0);
+      expect(tick.executedSteps).toBe(0);
+      expect(tick.errors).toHaveLength(1);
+      expect(tick.errors[0]).toContain(
+        `Assigned agent manifest "${manifest.result.manifestKey}" or active execution lease is no longer valid for worker "${hrAgentPrincipalId}"`,
+      );
+
+      const stepRow = (
+        await pool.query<{ status: string; blocked_reason: string | null }>(
+          'SELECT status, blocked_reason FROM opc.step WHERE company_id = $1 AND id = $2',
+          [co.companyId, stepId],
+        )
+      ).rows[0]!;
+      expect(stepRow.status).not.toBe('SUCCEEDED');
+      expect(stepRow.status).not.toBe('VERIFYING');
+      expect(stepRow.blocked_reason).toContain('FORBIDDEN');
+
+      const diagRow = (
+        await pool.query<{ blocked_code: string | null; blocked_next_action: string | null }>(
+          `SELECT blocked_code, blocked_next_action
+           FROM opc.step_execution_diagnostic
+           WHERE company_id = $1 AND step_id = $2
+           ORDER BY created_at DESC
+           LIMIT 1`,
+          [co.companyId, stepId],
+        )
+      ).rows[0]!;
+      expect(diagRow.blocked_code).toBe('FORBIDDEN');
+      expect(diagRow.blocked_next_action).toContain('no longer valid');
     });
   }, 60_000);
 });

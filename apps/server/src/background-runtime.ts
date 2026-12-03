@@ -133,6 +133,10 @@ const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/;
 const MAX_RETRY_FEEDBACK_EXCERPT_BYTES = 4_096;
 const MAX_UPSTREAM_HANDOFF_EXCERPT_BYTES = 3_072;
 const MAX_UPSTREAM_HANDOFF_STEPS = 3;
+const MAX_INHERITED_DELIVERABLES = 8;
+const MAX_INHERITED_DELIVERABLE_TITLE_CHARS = 160;
+const MAX_INHERITED_DELIVERABLE_SUMMARY_CHARS = 600;
+const MAX_INHERITED_DELIVERABLES_CHARS = 4_096;
 const MAX_MCP_TOOL_CATALOG_ITEMS = 25;
 const MAX_MCP_TOOL_DESCRIPTION_CHARS = 120;
 const DEFAULT_MEDIA_SANDBOX_IMAGE = 'opc-media-sandbox:local';
@@ -285,16 +289,229 @@ function extractStringArray(value: unknown): string[] {
   return out;
 }
 
-function extractParentTaskId(metadataJson: unknown): string | null {
+function extractUuidMetadataField(metadataJson: unknown, field: string): string | null {
   if (!isPlainRecord(metadataJson)) {
     return null;
   }
-  const raw = metadataJson['parentTaskId'];
+  const raw = metadataJson[field];
   if (typeof raw !== 'string') {
     return null;
   }
   const trimmed = raw.trim();
   return UUID_STRING_REGEX.test(trimmed) ? trimmed : null;
+}
+
+function extractParentTaskId(metadataJson: unknown): string | null {
+  return extractUuidMetadataField(metadataJson, 'parentTaskId');
+}
+
+function extractFounderProposalDispatchId(metadataJson: unknown): string | null {
+  return extractUuidMetadataField(metadataJson, 'founderProposalDispatchId');
+}
+
+function extractRequestedInheritedStepIds(
+  metadataJson: unknown,
+): { readonly present: boolean; readonly stepIds: readonly string[] } {
+  if (!isPlainRecord(metadataJson) || metadataJson['inheritedDeliverables'] === undefined) {
+    return { present: false, stepIds: [] };
+  }
+  const rawList = metadataJson['inheritedDeliverables'];
+  if (!Array.isArray(rawList)) {
+    return { present: true, stepIds: [] };
+  }
+  const seen = new Set<string>();
+  const stepIds: string[] = [];
+  for (const item of rawList) {
+    if (!isPlainRecord(item)) {
+      continue;
+    }
+    const rawStepId = typeof item['stepId'] === 'string' ? item['stepId'].trim() : '';
+    if (rawStepId.length === 0 || !UUID_STRING_REGEX.test(rawStepId) || seen.has(rawStepId)) {
+      continue;
+    }
+    seen.add(rawStepId);
+    stepIds.push(rawStepId);
+  }
+  return { present: true, stepIds };
+}
+
+function extractPinnedDependencyIds(raw: unknown): Set<string> {
+  const out = new Set<string>();
+  if (!Array.isArray(raw)) {
+    return out;
+  }
+  for (const item of raw) {
+    if (typeof item === 'string' && item.trim().length > 0) {
+      out.add(item.trim());
+    } else if (
+      isPlainRecord(item) &&
+      typeof item['id'] === 'string' &&
+      item['id'].trim().length > 0
+    ) {
+      out.add(item['id'].trim());
+    }
+  }
+  return out;
+}
+
+interface WorkerManifestToolGuard {
+  readonly principalId: PrincipalId;
+  readonly manifestVersionId: string;
+  readonly manifestKey: string;
+  readonly allowedOperations: readonly string[];
+  readonly pinnedDependencies: ReadonlySet<string>;
+  readonly grantedPermissions: ReadonlySet<string>;
+}
+
+function buildWorkerManifestToolGuard(
+  worker: EligibleWorkerCandidate,
+): WorkerManifestToolGuard | null {
+  if (worker.manifest_version_id === null) {
+    return null;
+  }
+  return {
+    principalId: toPrincipalId(worker.principal_id),
+    manifestVersionId: worker.manifest_version_id,
+    manifestKey: worker.manifest_key ?? worker.manifest_version_id,
+    allowedOperations: extractStringArray(worker.allowed_operations_json),
+    pinnedDependencies: extractPinnedDependencyIds(worker.pinned_dependencies_json),
+    grantedPermissions: new Set(worker.permissions),
+  };
+}
+
+function isToolPermittedByManifestStaticRules(
+  toolName: string,
+  manifestGuard: WorkerManifestToolGuard,
+): boolean {
+  if (toolName === MATERIALS_LIST_AND_READ_TOOL_NAME) {
+    return true;
+  }
+  if (manifestGuard.pinnedDependencies.has(toolName)) {
+    return true;
+  }
+  return manifestGuard.allowedOperations.some(
+    (op) =>
+      op === '*' ||
+      op === toolName ||
+      (op.endsWith('.*') && toolName.startsWith(op.slice(0, -1))),
+  );
+}
+
+function isToolPermittedByWorkerManifest(
+  toolName: string,
+  manifestGuard: WorkerManifestToolGuard | null,
+): boolean {
+  if (manifestGuard === null) {
+    return true;
+  }
+  return (
+    isToolPermittedByManifestStaticRules(toolName, manifestGuard) ||
+    manifestGuard.grantedPermissions.has(toolName)
+  );
+}
+
+function appendStepScopedTools(
+  baseTools: readonly McpToolDescriptor[],
+  includeStepTools: boolean,
+  hasSandboxRunner: boolean,
+): McpToolDescriptor[] {
+  if (!includeStepTools) {
+    return [...baseTools];
+  }
+  const extraTools: McpToolDescriptor[] = [];
+  if (!baseTools.some((tool) => tool.name === MATERIALS_LIST_AND_READ_TOOL_NAME)) {
+    extraTools.push(MATERIALS_LIST_AND_READ_TOOL_DESCRIPTOR);
+  }
+  if (
+    hasSandboxRunner &&
+    !baseTools.some((tool) => tool.name === MEDIA_PROCESS_FILES_TOOL_NAME)
+  ) {
+    extraTools.push(MEDIA_PROCESS_FILES_TOOL_DESCRIPTOR);
+  }
+  return extraTools.length > 0 ? [...baseTools, ...extraTools] : [...baseTools];
+}
+
+interface VerifiedInheritedDeliverableEntry {
+  readonly stepId: string;
+  readonly stepTitle: string;
+  readonly artifactId: string | null;
+  readonly summary: string | null;
+}
+
+function formatVerifiedInheritedDeliverablesBlockWithSources(
+  parentTaskId: string,
+  verifiedEntries: readonly VerifiedInheritedDeliverableEntry[],
+): {
+  readonly block: string | null;
+  readonly sources: readonly StepSourceEntry[];
+} {
+  if (verifiedEntries.length === 0) {
+    return { block: null, sources: [] };
+  }
+
+  const lines: string[] = [
+    '[INHERITED_PARENT_TASK_DELIVERABLES]',
+    `Verified deliverables inherited from completed parent task (${parentTaskId}) (cite as [来源: parent_step:<stepId>]):`,
+  ];
+  const sources: StepSourceEntry[] = [];
+  let totalChars = lines.join('\n').length;
+  let includedCount = 0;
+
+  for (const entry of verifiedEntries.slice(0, MAX_INHERITED_DELIVERABLES)) {
+    const cleanTitle = entry.stepTitle.replace(/[\r\n\t\x00-\x1f]+/g, ' ').trim();
+    const safeTitle =
+      cleanTitle.length > MAX_INHERITED_DELIVERABLE_TITLE_CHARS
+        ? `${cleanTitle.slice(0, MAX_INHERITED_DELIVERABLE_TITLE_CHARS - 1)}…`
+        : cleanTitle;
+    const cleanSummary =
+      entry.summary !== null ? entry.summary.replace(/\s+/g, ' ').trim() : null;
+    const boundedSummary =
+      cleanSummary !== null && cleanSummary.length > MAX_INHERITED_DELIVERABLE_SUMMARY_CHARS
+        ? `${cleanSummary.slice(0, MAX_INHERITED_DELIVERABLE_SUMMARY_CHARS - 1)}…`
+        : cleanSummary;
+
+    const metaLine = `- stepId=${entry.stepId} | stepTitle=${safeTitle}${
+      entry.artifactId !== null ? ` | artifactId=${entry.artifactId}` : ''
+    }`;
+    const entryBlock =
+      boundedSummary !== null ? `${metaLine}\n  summary: ${boundedSummary}` : metaLine;
+
+    if (
+      totalChars + entryBlock.length + 1 > MAX_INHERITED_DELIVERABLES_CHARS &&
+      includedCount > 0
+    ) {
+      break;
+    }
+
+    const finalEntryBlock =
+      totalChars + entryBlock.length + 1 > MAX_INHERITED_DELIVERABLES_CHARS
+        ? `${entryBlock.slice(0, Math.max(64, MAX_INHERITED_DELIVERABLES_CHARS - totalChars - 2))}…`
+        : entryBlock;
+
+    lines.push(finalEntryBlock);
+    totalChars += finalEntryBlock.length + 1;
+    includedCount += 1;
+
+    sources.push({
+      kind: 'upstream_step',
+      id: entry.stepId,
+      title: safeTitle,
+      sourceRef: `parent_step:${entry.stepId}`,
+      artifactId: entry.artifactId,
+      ...(boundedSummary !== null ? { excerptSummary: boundedSummary.slice(0, 200) } : {}),
+    });
+  }
+
+  if (verifiedEntries.length > includedCount) {
+    lines.push(
+      `... (${verifiedEntries.length - includedCount} additional inherited parent deliverables omitted)`,
+    );
+  }
+
+  return {
+    block: lines.join('\n'),
+    sources,
+  };
 }
 
 function isTextOrDocumentAttachment(mediaKind: string, mimeType: string): boolean {
@@ -1799,6 +2016,7 @@ export class OpcServerBackgroundRuntime {
   #hasContinuityPlanTable: boolean | null = null;
   #hasCanaryRolloutTable: boolean | null = null;
   #hasMediaAttachmentTable: boolean | null = null;
+  #hasProposalDispatchTables: boolean | null = null;
   #hasStepExecutionDiagnosticTable: boolean | null = null;
   #hasClarificationRequestTable: boolean | null = null;
   #hasCognitiveStrategyTable: boolean | null = null;
@@ -1910,6 +2128,26 @@ export class OpcServerBackgroundRuntime {
     this.#hasMediaAttachmentTable =
       res.rows[0]?.exists !== null && res.rows[0]?.exists !== undefined;
     return this.#hasMediaAttachmentTable;
+  }
+
+  async #checkProposalDispatchTables(): Promise<boolean> {
+    if (this.#hasProposalDispatchTables !== null) {
+      return this.#hasProposalDispatchTables;
+    }
+    const res = await this.#pool.query<{
+      readonly dispatch_tbl: string | null;
+      readonly thread_tbl: string | null;
+    }>(
+      `SELECT
+         to_regclass('opc.proposal_dispatch')::text AS dispatch_tbl,
+         to_regclass('opc.conversation_thread')::text AS thread_tbl`,
+    );
+    this.#hasProposalDispatchTables =
+      res.rows[0]?.dispatch_tbl !== null &&
+      res.rows[0]?.dispatch_tbl !== undefined &&
+      res.rows[0]?.thread_tbl !== null &&
+      res.rows[0]?.thread_tbl !== undefined;
+    return this.#hasProposalDispatchTables;
   }
 
   async #checkStepExecutionDiagnosticTable(): Promise<boolean> {
@@ -2738,7 +2976,11 @@ export class OpcServerBackgroundRuntime {
     const hasDiagnosticTable = await this.#checkStepExecutionDiagnosticTable();
     const hasClarificationTable = await this.#checkClarificationRequestTable();
     const hasOrchColumns = await this.#checkOrch0010Columns();
-    const parentTaskId = extractParentTaskId(candidate.task_metadata_json);
+    const parentTaskId = await this.#resolveAuthorizedParentTaskId(
+      cid,
+      candidate.task_id,
+      candidate.task_metadata_json,
+    );
 
     // Pre-resolve canary scope target before reserving budget or claiming step
     const canaryScopeCandidates = [
@@ -2991,12 +3233,50 @@ export class OpcServerBackgroundRuntime {
     };
 
     const recordedMaterialSources: StepSourceEntry[] = [];
-    let selectedWorkerPrincipalId: PrincipalId | null = null;
 
     const baseMcpGateway: HarnessMcpGatewayPort =
       releaseBinding !== null
         ? createArtifactBoundMcpGateway(this.#mcpGateway, this.#artifactStore, releaseBinding)
         : this.#mcpGateway;
+
+    const rawBaseTools = await baseMcpGateway.listTools().catch(() => []);
+    const unfilteredAvailableTools = appendStepScopedTools(
+      rawBaseTools,
+      this.#artifactStore !== undefined && hasMediaTable,
+      this.#sandboxRunner !== undefined,
+    );
+
+    // Decision 1: Qualified Executor Selection & HR Role/Capability Matching
+    const executorSelection = await this.#selectQualifiedExecutor(
+      cid,
+      candidate,
+      unfilteredAvailableTools,
+    );
+    if (!executorSelection.qualified) {
+      await this.#recordBlockedDiagnostic(hasDiagnosticTable, hasOrchColumns, {
+        companyId: cid,
+        taskId: candidate.task_id,
+        stepId: candidate.step_id,
+        planVersion: candidate.step_plan_version,
+        selectionReason: executorSelection.selectionReason,
+        blockedCode: executorSelection.blockedCode,
+        blockedNextAction: executorSelection.blockedNextAction,
+      });
+      return 'preflight_rejected';
+    }
+
+    const selectedWorker = executorSelection.worker;
+    const workerPrincipalId = toPrincipalId(selectedWorker.principal_id);
+    const manifestToolGuard = buildWorkerManifestToolGuard(selectedWorker);
+
+    const availableTools =
+      manifestToolGuard !== null
+        ? unfilteredAvailableTools.filter((tool) =>
+            isToolPermittedByWorkerManifest(tool.name, manifestToolGuard),
+          )
+        : unfilteredAvailableTools;
+    const availableToolNames = new Set(availableTools.map((t) => t.name));
+
     const stepMcpGateway: HarnessMcpGatewayPort =
       this.#artifactStore !== undefined && hasMediaTable
         ? this.#createStepScopedMcpGateway({
@@ -3006,15 +3286,9 @@ export class OpcServerBackgroundRuntime {
             stepId: toStepId(candidate.step_id),
             parentTaskId,
             hasClarificationTable,
-            getWorkerPrincipalId: () => {
-              if (selectedWorkerPrincipalId === null) {
-                throw new OpcError(
-                  'INVALID_STATE_TRANSITION',
-                  'Worker principal is not bound before tool invocation',
-                );
-              }
-              return selectedWorkerPrincipalId;
-            },
+            getWorkerPrincipalId: () => workerPrincipalId,
+            manifestToolGuard,
+            availableTools,
             ...(this.#sandboxRunner !== undefined ? { sandboxRunner: this.#sandboxRunner } : {}),
             artifactStore: this.#artifactStore,
             kernelPort,
@@ -3036,28 +3310,38 @@ export class OpcServerBackgroundRuntime {
               recordedMaterialSources.push(entry);
             },
           })
-        : baseMcpGateway;
-
-    const availableTools = await stepMcpGateway.listTools().catch(() => []);
-
-    // Decision 1: Qualified Executor Selection & HR Role/Capability Matching
-    const executorSelection = await this.#selectQualifiedExecutor(cid, candidate, availableTools);
-    if (!executorSelection.qualified) {
-      await this.#recordBlockedDiagnostic(hasDiagnosticTable, hasOrchColumns, {
-        companyId: cid,
-        taskId: candidate.task_id,
-        stepId: candidate.step_id,
-        planVersion: candidate.step_plan_version,
-        selectionReason: executorSelection.selectionReason,
-        blockedCode: executorSelection.blockedCode,
-        blockedNextAction: executorSelection.blockedNextAction,
-      });
-      return 'preflight_rejected';
-    }
-
-    const selectedWorker = executorSelection.worker;
-    const workerPrincipalId = toPrincipalId(selectedWorker.principal_id);
-    selectedWorkerPrincipalId = workerPrincipalId;
+        : manifestToolGuard !== null
+          ? {
+              listTools: async () => {
+                const tools = await baseMcpGateway.listTools();
+                return tools.filter((tool) =>
+                  isToolPermittedByWorkerManifest(tool.name, manifestToolGuard),
+                );
+              },
+              ...(typeof baseMcpGateway.isDeterministicReadOnlyTool === 'function'
+                ? {
+                    isDeterministicReadOnlyTool: (toolName: string) =>
+                      isToolPermittedByWorkerManifest(toolName, manifestToolGuard) &&
+                      baseMcpGateway.isDeterministicReadOnlyTool!(toolName),
+                  }
+                : {}),
+              ...(typeof baseMcpGateway.managesOwnLeaseKeepalive === 'function'
+                ? {
+                    managesOwnLeaseKeepalive: (toolName: string) =>
+                      baseMcpGateway.managesOwnLeaseKeepalive!(toolName),
+                  }
+                : {}),
+              callTool: async (req, signal) => {
+                await this.#assertWorkerManifestToolCallAuthorized(
+                  cid,
+                  req.toolName,
+                  manifestToolGuard,
+                  claimedContext,
+                );
+                return await baseMcpGateway.callTool(req, signal);
+              },
+            }
+          : baseMcpGateway;
 
     // Resolve usage settler principal (human | service with usage.settle)
     const settlerRes = await this.#pool.query<{ readonly id: string }>(
@@ -3221,19 +3505,21 @@ export class OpcServerBackgroundRuntime {
       },
     };
 
-    const scratchParts: string[] = [];
+    const contextWorkingState: Record<string, unknown> = {};
+    const contextEvidenceRefs: string[] = [];
     if (releaseBinding !== null) {
-      scratchParts.push(buildControlledReleaseDirective(releaseBinding));
+      contextWorkingState['controlledReleaseDirective'] =
+        buildControlledReleaseDirective(releaseBinding);
     }
     if (executorSelection.roleContextBlock !== null) {
-      scratchParts.push(executorSelection.roleContextBlock);
+      contextWorkingState['executorRoleAndBoundaries'] = executorSelection.roleContextBlock;
     }
 
     let hasTaskInputAttachments = false;
     if (candidate.execution_tier !== 'T0') {
       const retryFeedbackBlock = await this.#buildRetryFeedbackBlock(cid, candidate.step_id);
       if (retryFeedbackBlock !== null) {
-        scratchParts.push(retryFeedbackBlock);
+        contextWorkingState['retryFeedback'] = retryFeedbackBlock;
       }
 
       const upstreamHandoff = await this.#buildUpstreamHandoffBlockWithSources(
@@ -3242,14 +3528,24 @@ export class OpcServerBackgroundRuntime {
         hasOrchColumns,
       );
       if (upstreamHandoff.block !== null) {
-        scratchParts.push(upstreamHandoff.block);
+        contextEvidenceRefs.push(upstreamHandoff.block);
       }
       stepSources.push(...upstreamHandoff.sources);
+
+      const inheritedDeliverables = await this.#buildAuthorizedInheritedDeliverablesBlockWithSources(
+        cid,
+        parentTaskId,
+        candidate.task_metadata_json,
+      );
+      if (inheritedDeliverables.block !== null) {
+        contextEvidenceRefs.push(inheritedDeliverables.block);
+      }
+      stepSources.push(...inheritedDeliverables.sources);
 
       if (hasClarificationTable) {
         const clarifResult = await this.#buildClarificationAnswersBlock(cid, candidate.step_id);
         if (clarifResult.block !== null) {
-          scratchParts.push(clarifResult.block);
+          contextWorkingState['clarificationAnswers'] = clarifResult.block;
         }
         stepSources.push(...clarifResult.sources);
       }
@@ -3261,16 +3557,17 @@ export class OpcServerBackgroundRuntime {
           candidate.step_id,
           parentTaskId,
           hasClarificationTable,
+          availableToolNames,
         );
         if (taskMediaBlock !== null) {
           hasTaskInputAttachments = true;
-          scratchParts.push(taskMediaBlock);
+          contextWorkingState['taskInputAttachments'] = taskMediaBlock;
         }
       }
 
       const mcpToolCatalogBlock = buildMcpToolCatalogBlock(availableTools);
       if (mcpToolCatalogBlock !== null) {
-        scratchParts.push(mcpToolCatalogBlock);
+        contextWorkingState['mcpToolCatalog'] = mcpToolCatalogBlock;
       }
     }
 
@@ -3293,7 +3590,6 @@ export class OpcServerBackgroundRuntime {
           (inputToolName.length > 0 ? inputToolName : null)
         : null;
     const stepRequiredCapabilities = extractStringArray(candidate.required_capabilities_json);
-    const availableToolNames = new Set(availableTools.map((t) => t.name));
     const trimmedStepCap = candidate.step_capability_ref?.trim() ?? '';
     const requiresToolsForStep =
       candidate.execution_tier !== 'T0' &&
@@ -3488,10 +3784,10 @@ export class OpcServerBackgroundRuntime {
           requiresToolsForStep,
         });
         if (intel.memoryBlock !== null) {
-          scratchParts.push(intel.memoryBlock);
+          contextEvidenceRefs.push(intel.memoryBlock);
         }
         if (intel.experiencesBlock !== null) {
-          scratchParts.push(intel.experiencesBlock);
+          contextEvidenceRefs.push(intel.experiencesBlock);
         }
         stepSources.push(...intel.memorySources);
         Object.assign(strategyMeta, intel.strategyMeta);
@@ -3566,7 +3862,7 @@ export class OpcServerBackgroundRuntime {
         }
       }
 
-      const combinedScratch = scratchParts.length > 0 ? scratchParts.join('\n\n') : undefined;
+      const hasContextWorkingState = Object.keys(contextWorkingState).length > 0;
 
       const settleBusinessScope =
         candidate.task_business_scope?.trim() ||
@@ -3792,7 +4088,8 @@ export class OpcServerBackgroundRuntime {
             candidate.acceptance_criteria_json,
           ),
           taskContract: `${candidate.task_title} / ${candidate.step_title}`,
-          ...(combinedScratch !== undefined ? { scratch: combinedScratch } : {}),
+          ...(hasContextWorkingState ? { contextWorkingState } : {}),
+          ...(contextEvidenceRefs.length > 0 ? { contextEvidenceRefs } : {}),
           profileCandidates: effectiveProfiles,
           allowedDataRegions: this.#allowedDataRegions,
           ...(requiredProfileCapabilities.length > 0
@@ -4244,6 +4541,247 @@ export class OpcServerBackgroundRuntime {
     };
   }
 
+  async #resolveAuthorizedParentTaskId(
+    companyId: CompanyId,
+    taskId: string,
+    metadataJson: unknown,
+  ): Promise<string | null> {
+    const founderProposalDispatchId = extractFounderProposalDispatchId(metadataJson);
+    const candidateParentTaskId = extractParentTaskId(metadataJson);
+    if (
+      founderProposalDispatchId === null ||
+      candidateParentTaskId === null ||
+      candidateParentTaskId === taskId
+    ) {
+      return null;
+    }
+
+    if (!(await this.#checkProposalDispatchTables())) {
+      return null;
+    }
+
+    const bindingRes = await this.#pool.query<{ readonly parent_task_id: string }>(
+      `SELECT pt.id AS parent_task_id
+       FROM opc.proposal_dispatch d
+       JOIN opc.conversation_thread th
+         ON th.company_id = d.company_id
+        AND th.id = d.thread_id
+        AND th.kind = 'task'
+        AND th.task_id = $4
+       JOIN opc.task pt
+         ON pt.company_id = d.company_id
+        AND pt.id = th.task_id
+        AND pt.status = 'COMPLETED'
+       WHERE d.company_id = $1
+         AND d.id = $2
+         AND d.task_id = $3
+         AND d.phase IN ('CREATED', 'BOUND', 'DISPATCHED')
+         AND pt.id <> $3
+       LIMIT 1`,
+      [companyId, founderProposalDispatchId, taskId, candidateParentTaskId],
+    );
+
+    return bindingRes.rows[0]?.parent_task_id ?? null;
+  }
+
+  async #buildAuthorizedInheritedDeliverablesBlockWithSources(
+    companyId: CompanyId,
+    authorizedParentTaskId: string | null,
+    metadataJson: unknown,
+  ): Promise<{ readonly block: string | null; readonly sources: readonly StepSourceEntry[] }> {
+    if (authorizedParentTaskId === null) {
+      return { block: null, sources: [] };
+    }
+
+    const requested = extractRequestedInheritedStepIds(metadataJson);
+    if (requested.present && requested.stepIds.length === 0) {
+      return { block: null, sources: [] };
+    }
+
+    const requestedStepIdsFilter: readonly string[] | null = requested.present
+      ? requested.stepIds
+      : null;
+
+    const delivRes = await this.#pool.query<{
+      readonly step_id: string;
+      readonly step_title: string;
+      readonly artifact_id: string | null;
+      readonly output_json: unknown;
+    }>(
+      `SELECT
+         latest.step_id,
+         latest.step_title,
+         latest.artifact_id,
+         latest.output_json
+       FROM (
+         SELECT DISTINCT ON (sr.step_id)
+           sr.step_id,
+           s.title AS step_title,
+           s.created_at AS step_created_at,
+           sr.artifact_id,
+           sr.output_json
+         FROM opc.step_result sr
+         JOIN opc.step s
+           ON s.company_id = sr.company_id
+          AND s.id = sr.step_id
+          AND s.task_id = sr.task_id
+         WHERE sr.company_id = $1
+           AND sr.task_id = $2
+           AND s.task_id = $2
+           AND sr.verdict = 'PASS'
+           AND sr.verifier_principal_id IS NOT NULL
+           AND sr.verifier_principal_id <> sr.producer_principal_id
+           AND ($3::uuid[] IS NULL OR s.id = ANY($3::uuid[]))
+         ORDER BY sr.step_id, sr.verified_at DESC NULLS LAST, sr.submitted_at DESC, sr.id DESC
+       ) latest
+       ORDER BY latest.step_created_at ASC, latest.step_id ASC`,
+      [companyId, authorizedParentTaskId, requestedStepIdsFilter],
+    );
+
+    if (delivRes.rows.length === 0) {
+      return { block: null, sources: [] };
+    }
+
+    const verifiedEntries: VerifiedInheritedDeliverableEntry[] = delivRes.rows.map((row) => ({
+      stepId: row.step_id,
+      stepTitle: row.step_title.trim().length > 0 ? row.step_title.trim() : row.step_id,
+      artifactId: row.artifact_id,
+      summary: extractStepSummary(row.output_json),
+    }));
+
+    return formatVerifiedInheritedDeliverablesBlockWithSources(
+      authorizedParentTaskId,
+      verifiedEntries,
+    );
+  }
+
+  async #assertWorkerManifestToolCallAuthorized(
+    companyId: CompanyId,
+    toolName: string,
+    manifestGuard: WorkerManifestToolGuard | null,
+    claimed: {
+      readonly runId: RunId;
+      readonly leaseId: LeaseId;
+      readonly fencingEpoch: number;
+    } | null,
+  ): Promise<void> {
+    if (manifestGuard === null) {
+      return;
+    }
+    if (!isToolPermittedByWorkerManifest(toolName, manifestGuard)) {
+      throw new OpcError(
+        'FORBIDDEN',
+        `Tool "${toolName}" is not permitted by assigned agent manifest "${manifestGuard.manifestKey}"`,
+        {
+          toolName,
+          manifestKey: manifestGuard.manifestKey,
+        },
+      );
+    }
+
+    const requiresLiveGrant = !isToolPermittedByManifestStaticRules(toolName, manifestGuard);
+    const params: unknown[] = [
+      companyId,
+      manifestGuard.principalId,
+      manifestGuard.manifestVersionId,
+    ];
+
+    let leaseJoinClause = '';
+    if (claimed !== null) {
+      const leaseIdParam = params.push(claimed.leaseId);
+      const runIdParam = params.push(claimed.runId);
+      const epochParam = params.push(claimed.fencingEpoch);
+      leaseJoinClause = `
+         JOIN opc.lease l
+           ON l.company_id = p.company_id
+          AND l.id = $${leaseIdParam}
+          AND l.run_id = $${runIdParam}
+          AND l.worker_principal_id = p.id
+          AND l.epoch = $${epochParam}::bigint
+          AND l.active = true
+          AND l.revoked = false
+          AND l.released_at IS NULL
+          AND l.expires_at > clock_timestamp()
+         JOIN opc.company_guard cg
+           ON cg.company_id = l.company_id
+          AND cg.stopped = false
+          AND l.stop_epoch = cg.stop_epoch
+          AND l.recovery_epoch = cg.recovery_epoch
+         JOIN opc.run r
+           ON r.company_id = l.company_id
+          AND r.id = l.run_id
+          AND r.status = 'RUNNING'`;
+    }
+
+    let grantSelectExpr = 'true AS has_live_grant';
+    if (requiresLiveGrant) {
+      const toolParam = params.push(toolName);
+      grantSelectExpr = `EXISTS (
+           SELECT 1
+           FROM opc.grant_record g
+           WHERE g.company_id = p.company_id
+             AND g.principal_id = p.id
+             AND g.permission = $${toolParam}
+             AND g.revoked_at IS NULL
+             AND (g.expires_at IS NULL OR g.expires_at > clock_timestamp())
+         ) AS has_live_grant`;
+    }
+
+    const liveAuthRes = await this.#pool.query<{ readonly has_live_grant: boolean }>(
+      `SELECT ${grantSelectExpr}
+       FROM opc.principal p
+       JOIN opc.agent_instance_binding aib
+         ON aib.company_id = p.company_id
+        AND aib.principal_id = p.id
+        AND aib.manifest_version_id = $3
+        AND aib.revoked_at IS NULL
+       JOIN opc.agent_manifest_version amv
+         ON amv.company_id = aib.company_id
+        AND amv.id = aib.manifest_version_id
+        AND amv.state IN ('ACTIVE', 'TRIAL')${leaseJoinClause}
+       WHERE p.company_id = $1
+         AND p.id = $2
+         AND p.active = true
+         AND (p.kind <> 'agent' OR p.agent_lifecycle = 'ACTIVE')
+       LIMIT 1`,
+      params,
+    );
+
+    const liveAuthRow = liveAuthRes.rows[0];
+    if (liveAuthRow === undefined) {
+      throw new OpcError(
+        'FORBIDDEN',
+        `Assigned agent manifest "${manifestGuard.manifestKey}" or active execution lease is no longer valid for worker "${manifestGuard.principalId}"`,
+        {
+          toolName,
+          principalId: manifestGuard.principalId,
+          manifestVersionId: manifestGuard.manifestVersionId,
+          manifestKey: manifestGuard.manifestKey,
+          ...(claimed !== null
+            ? {
+                runId: claimed.runId,
+                leaseId: claimed.leaseId,
+                fencingEpoch: claimed.fencingEpoch,
+              }
+            : {}),
+        },
+      );
+    }
+
+    if (requiresLiveGrant && !liveAuthRow.has_live_grant) {
+      throw new OpcError(
+        'FORBIDDEN',
+        `Permission grant for tool "${toolName}" is expired or revoked for worker "${manifestGuard.principalId}"`,
+        {
+          toolName,
+          principalId: manifestGuard.principalId,
+          manifestVersionId: manifestGuard.manifestVersionId,
+          manifestKey: manifestGuard.manifestKey,
+        },
+      );
+    }
+  }
+
   async #loadAuthorizedMaterials(opts: {
     readonly companyId: CompanyId;
     readonly taskId: string;
@@ -4449,6 +4987,7 @@ export class OpcServerBackgroundRuntime {
     targetStepId: string,
     parentTaskId: string | null,
     hasClarificationTable: boolean,
+    allowedToolNames: ReadonlySet<string>,
   ): Promise<string | null> {
     const rows = await this.#loadAuthorizedMaterials({
       companyId: cid,
@@ -4464,9 +5003,31 @@ export class OpcServerBackgroundRuntime {
       return null;
     }
 
+    const canReadMaterials = allowedToolNames.has(MATERIALS_LIST_AND_READ_TOOL_NAME);
+    const canAnalyzeSources = allowedToolNames.has(TEXT_ANALYZE_SOURCES_TOOL_NAME);
+    const canProcessMedia = allowedToolNames.has(MEDIA_PROCESS_FILES_TOOL_NAME);
+
+    const guidanceClauses: string[] = [];
+    if (canReadMaterials && canAnalyzeSources) {
+      guidanceClauses.push(
+        'read text/document files via materials.list_and_read or text.analyze_sources with attachmentIds',
+      );
+    } else if (canReadMaterials) {
+      guidanceClauses.push('read text/document files via materials.list_and_read with attachmentIds');
+    } else if (canAnalyzeSources) {
+      guidanceClauses.push('analyze text/document files via text.analyze_sources with attachmentIds');
+    }
+    if (canProcessMedia) {
+      guidanceClauses.push(
+        'process binary media via media.process_files with inputAttachmentIds mounted read-only at /input/<safeFilename>',
+      );
+    }
+
     const lines: string[] = [
       '[TASK_MEDIA_ATTACHMENTS]',
-      'Authorized task attachments (read text/document files via materials.list_and_read or text.analyze_sources with attachmentIds; process binary media via media.process_files with inputAttachmentIds mounted read-only at /input/<safeFilename>):',
+      guidanceClauses.length > 0
+        ? `Authorized task attachments (${guidanceClauses.join('; ')}):`
+        : 'Authorized task attachments:',
     ];
     for (const row of rows) {
       const displayOriginal = row.original_filename
@@ -4477,11 +5038,19 @@ export class OpcServerBackgroundRuntime {
         `- attachmentId=${row.id} | safeFilename=${row.safe_filename} | originalName=${displayOriginal} | kind=${row.media_kind} | mime=${row.mime_type} | bytes=${String(row.byte_length)} | direction=${row.direction}`,
       );
     }
-    lines.push(
-      'How to read text/documents: {"type":"call_tool","toolName":"materials.list_and_read","args":{"attachmentIds":["<attachmentId>"]}}.',
-      'How to call media.process_files: {"type":"call_tool","toolName":"media.process_files","args":{"inputAttachmentIds":["<attachmentId>"],"command":["ffmpeg","-y","-i","/input/<safeFilename>","/output/<outName>"],"outputFiles":[{"path":"<outName>","mimeType":"video/mp4","filename":"<display.mp4>","summary":"..."}]}}.',
-      'You may also inspect media with ["ffprobe","-v","error","-show_format","-show_streams","/input/<safeFilename>"] or run ["python3","-c","..."] (with outputFiles optional). Write outputs under /output/<outName>. Never assume or reference host file paths.',
-    );
+    if (canReadMaterials) {
+      lines.push(
+        'How to read text/documents: {"type":"call_tool","toolName":"materials.list_and_read","args":{"attachmentIds":["<attachmentId>"]}}.',
+      );
+    }
+    if (canProcessMedia) {
+      lines.push(
+        'How to call media.process_files: {"type":"call_tool","toolName":"media.process_files","args":{"inputAttachmentIds":["<attachmentId>"],"command":["ffmpeg","-y","-i","/input/<safeFilename>","/output/<outName>"],"outputFiles":[{"path":"<outName>","mimeType":"video/mp4","filename":"<display.mp4>","summary":"..."}]}}.',
+        'You may also inspect media with ["ffprobe","-v","error","-show_format","-show_streams","/input/<safeFilename>"] or run ["python3","-c","..."] (with outputFiles optional). Write outputs under /output/<outName>. Never assume or reference host file paths.',
+      );
+    } else {
+      lines.push('Never assume or reference host file paths.');
+    }
     return lines.join('\n');
   }
 
@@ -4493,6 +5062,8 @@ export class OpcServerBackgroundRuntime {
     readonly parentTaskId: string | null;
     readonly hasClarificationTable: boolean;
     readonly getWorkerPrincipalId: () => PrincipalId;
+    readonly manifestToolGuard: WorkerManifestToolGuard | null;
+    readonly availableTools: readonly McpToolDescriptor[];
     readonly sandboxRunner?: SandboxRunnerPort;
     readonly artifactStore: LocalArtifactStore;
     readonly kernelPort: RuntimeKernelPort;
@@ -4509,22 +5080,31 @@ export class OpcServerBackgroundRuntime {
     isDeterministicReadOnlyTool(name: string): boolean;
     managesOwnLeaseKeepalive(toolName: string): boolean;
   } {
+    let cachedPermittedTools: readonly McpToolDescriptor[] = deps.availableTools;
     return {
       listTools: async (): Promise<McpToolDescriptor[]> => {
         const baseTools = await deps.delegate.listTools();
-        const extraTools: McpToolDescriptor[] = [];
-        if (!baseTools.some((tool) => tool.name === MATERIALS_LIST_AND_READ_TOOL_NAME)) {
-          extraTools.push(MATERIALS_LIST_AND_READ_TOOL_DESCRIPTOR);
-        }
-        if (
-          deps.sandboxRunner !== undefined &&
-          !baseTools.some((tool) => tool.name === MEDIA_PROCESS_FILES_TOOL_NAME)
-        ) {
-          extraTools.push(MEDIA_PROCESS_FILES_TOOL_DESCRIPTOR);
-        }
-        return extraTools.length > 0 ? [...baseTools, ...extraTools] : baseTools;
+        const combinedTools = appendStepScopedTools(
+          baseTools,
+          true,
+          deps.sandboxRunner !== undefined,
+        );
+        const permitted =
+          deps.manifestToolGuard !== null
+            ? combinedTools.filter((tool) =>
+                isToolPermittedByWorkerManifest(tool.name, deps.manifestToolGuard),
+              )
+            : combinedTools;
+        cachedPermittedTools = permitted;
+        return permitted;
       },
       isDeterministicReadOnlyTool: (toolName: string): boolean => {
+        if (
+          deps.manifestToolGuard !== null &&
+          !isToolPermittedByWorkerManifest(toolName, deps.manifestToolGuard)
+        ) {
+          return false;
+        }
         if (toolName === MATERIALS_LIST_AND_READ_TOOL_NAME) {
           return true;
         }
@@ -4534,7 +5114,9 @@ export class OpcServerBackgroundRuntime {
         if (typeof deps.delegate.isDeterministicReadOnlyTool === 'function') {
           return deps.delegate.isDeterministicReadOnlyTool(toolName);
         }
-        return false;
+        return cachedPermittedTools.some(
+          (tool) => tool.name === toolName && tool.riskTier === 'T0' && tool.idempotent === true,
+        );
       },
       managesOwnLeaseKeepalive: (toolName: string): boolean =>
         toolName === MEDIA_PROCESS_FILES_TOOL_NAME && deps.sandboxRunner !== undefined,
@@ -4542,6 +5124,13 @@ export class OpcServerBackgroundRuntime {
         req: McpToolCallRequest,
         signal?: AbortSignal,
       ): Promise<McpToolCallResult> => {
+        await this.#assertWorkerManifestToolCallAuthorized(
+          deps.companyId,
+          req.toolName,
+          deps.manifestToolGuard,
+          deps.getClaimedContext(),
+        );
+
         if (req.toolName === MATERIALS_LIST_AND_READ_TOOL_NAME) {
           const startedAt = Date.now();
           await deps.verifyCanaryBinding();
@@ -4599,6 +5188,10 @@ export class OpcServerBackgroundRuntime {
             readonly text: string;
           }> = [];
 
+          const canProcessMedia =
+            deps.sandboxRunner !== undefined &&
+            isToolPermittedByWorkerManifest(MEDIA_PROCESS_FILES_TOOL_NAME, deps.manifestToolGuard);
+
           for (const row of authorizedRows) {
             if (!isTextOrDocumentAttachment(row.media_kind, row.mime_type)) {
               continue;
@@ -4620,8 +5213,9 @@ export class OpcServerBackgroundRuntime {
             let formattedText: string;
             let lineCount: number;
             if (isPdfBinary) {
-              formattedText =
-                '[Binary PDF document; UTF-8 plain text not directly available — upload TXT/MD/CSV/JSON or extract text via media.process_files.]';
+              formattedText = canProcessMedia
+                ? '[Binary PDF document; UTF-8 plain text not directly available — upload TXT/MD/CSV/JSON or extract text via media.process_files.]'
+                : '[Binary PDF document; UTF-8 plain text not directly available — upload TXT/MD/CSV/JSON plain text instead.]';
               lineCount = 1;
             } else {
               const decoded = decodeBoundedUtf8(verifiedBytes, MAX_ANALYZE_SOURCE_BYTES_PER_FILE);
@@ -5553,20 +6147,6 @@ export class OpcServerBackgroundRuntime {
     }
 
     const toolByName = new Map(availableTools.map((tool) => [tool.name, tool]));
-    const extractPinnedDependencyIds = (raw: unknown): Set<string> => {
-      const out = new Set<string>();
-      if (!Array.isArray(raw)) {
-        return out;
-      }
-      for (const item of raw) {
-        if (typeof item === 'string' && item.trim().length > 0) {
-          out.add(item.trim());
-        } else if (isPlainRecord(item) && typeof item['id'] === 'string' && item['id'].trim().length > 0) {
-          out.add(item['id'].trim());
-        }
-      }
-      return out;
-    };
 
     const evaluateWorkerFit = (
       worker: EligibleWorkerCandidate,
@@ -5593,20 +6173,13 @@ export class OpcServerBackgroundRuntime {
       }
 
       if (reqCaps.length > 0) {
-        if (worker.manifest_version_id !== null) {
-          const allowedOps = extractStringArray(worker.allowed_operations_json);
-          const pinnedDeps = extractPinnedDependencyIds(worker.pinned_dependencies_json);
+        const workerManifestGuard = buildWorkerManifestToolGuard(worker);
+        if (workerManifestGuard !== null) {
           for (const cap of reqCaps) {
-            const permitted =
-              grantedPerms.has(cap) ||
-              pinnedDeps.has(cap) ||
-              allowedOps.some(
-                (op) => op === '*' || op === cap || (op.endsWith('.*') && cap.startsWith(op.slice(0, -1))),
-              );
-            if (!permitted) {
+            if (!isToolPermittedByWorkerManifest(cap, workerManifestGuard)) {
               return {
                 matches: false,
-                mismatchReason: `HR manifest "${worker.manifest_key ?? worker.manifest_version_id}" does not permit capability "${cap}"`,
+                mismatchReason: `HR manifest "${workerManifestGuard.manifestKey}" does not permit capability "${cap}"`,
               };
             }
           }

@@ -3539,4 +3539,185 @@ describe('AgentHarness', () => {
     expect(res3.status).toBe('SUBMITTED_FOR_VERIFICATION');
     expect(res3.totalModelCostMicroUsd).toBe(microUsd(2_000_000n));
   });
+
+  it('keeps dynamic contextWorkingState (L5) and contextEvidenceRefs (L6) under tight token pressure without persisting them into checkpoints', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'opc-harness-l5l6-'));
+    tempDirs.push(dir);
+    const { kernel, state } = createInMemoryKernel({ executionTier: 'T2' });
+
+    const preSeededCheckpointPayload = {
+      schemaVersion: 1 as const,
+      iteration: 0,
+      workingState: {
+        stepInput: { prompt: 'process task' },
+        sharedKey: 'checkpoint-wins',
+      },
+      evidenceRefs: ['checkpoint:ev:1'],
+      episodicHistory: [
+        {
+          role: 'user' as const,
+          content: `OLDEST_HISTORY_TURN_TO_DROP ${'x'.repeat(600)}`,
+        },
+        {
+          role: 'assistant' as const,
+          content: 'RECENT_HISTORY_TURN_KEEP',
+        },
+      ],
+      completedActionKeys: {},
+      loopDetectorState: new LoopDetector().exportState(),
+      totalModelCostMicroUsd: '0',
+      totalToolCostMicroUsd: '0',
+      modelCalls: 0,
+      pendingQuotaTicketId: null,
+      submittedArtifact: null,
+      checkpointSeq: 1,
+      slotSeq: 0,
+      heartbeatSeq: 0,
+    };
+
+    state.checkpoints.push({
+      checkpointId: randomUUID(),
+      taskId: state.taskId,
+      stepId: state.stepId,
+      runId: runId(randomUUID()),
+      leaseId: leaseId(randomUUID()),
+      seqNo: '1',
+      createdAt: new Date().toISOString(),
+      artifactId: null,
+      payload: structuredClone(preSeededCheckpointPayload),
+    });
+
+    const capturedBatches: Array<readonly { role: string; content: string }[]> = [];
+    let callCount = 0;
+
+    const modelGateway: ModelGatewayPort = {
+      describe: (): ModelCapabilities => ({
+        providerId: 'mock-provider',
+        modelId: 'mock-model-v1',
+        supportsStreaming: true,
+        supportsToolCalls: true,
+        supportsJsonMode: true,
+        maxContextTokens: 4_096,
+        maxOutputTokens: 512,
+      }),
+      async *invokeStream(req) {
+        callCount += 1;
+        capturedBatches.push(req.messages.map((m) => ({ role: m.role, content: m.content })));
+        const text =
+          callCount === 1
+            ? JSON.stringify({
+                type: 'call_tool',
+                toolName: 'text.dedupe_lines',
+                args: { text: 'alpha\nbeta\nalpha\n' },
+              })
+            : JSON.stringify({
+                type: 'complete',
+                summary: 'Done after L5/L6 verification.',
+                outputText: 'Final verified deliverable.',
+              });
+        yield { type: 'chunk', delta: text, index: 0 };
+        yield {
+          type: 'done',
+          finishReason: 'stop',
+          fullText: text,
+          usage: {
+            inputTokens: 80,
+            outputTokens: 20,
+            costMicroUsd: nonNegativeMicroUsd(10n),
+          },
+          usageReported: true,
+        };
+      },
+    };
+
+    const dynamicWorkingState = {
+      sharedKey: 'dynamic-should-be-overridden',
+      executorRoleAndBoundaries: '[EXECUTOR_ROLE_AND_BOUNDARIES]\nroleRef=analyst.strict',
+      mcpToolCatalog: '[AVAILABLE_MCP_TOOLS]\n- text.dedupe_lines [T0]',
+    };
+    const dynamicEvidenceRefs = [
+      '[INHERITED_PARENT_TASK_DELIVERABLES]\n- stepId=parent-step-1 | summary=PARENT_FACT_ALPHA',
+      'checkpoint:ev:1',
+    ];
+
+    const harness = new AgentHarness({
+      kernel,
+      modelGateway,
+      mcpGateway: new MockMcpServer(),
+      artifactStore: new LocalArtifactStore(dir),
+    });
+
+    const res = await harness.executeStep({
+      companyId: state.companyId,
+      actorPrincipalId: principalId(randomUUID()),
+      stepId: state.stepId,
+      constitutionPolicy: 'Policy.',
+      goalAcceptance: 'Goal.',
+      taskContract: 'Contract.',
+      contextWorkingState: dynamicWorkingState,
+      contextEvidenceRefs: dynamicEvidenceRefs,
+      scratch: `EPHEMERAL_SCRATCH_TO_DROP ${'y'.repeat(600)}`,
+      profileCandidates: DEFAULT_PROFILES,
+      allowedDataRegions: ['us-east-1'],
+      requiredCapabilities: ['json_mode'],
+      dataSensitivity: 'internal',
+      minQualityScore: 70,
+      remainingBudgetMicroUsd: nonNegativeMicroUsd(100_000n),
+      maxContextTokens: 320,
+      outputReserveTokens: 100,
+    });
+
+    expect(res.status).toBe('SUBMITTED_FOR_VERIFICATION');
+    expect(capturedBatches.length).toBe(2);
+
+    const firstTurnMessages = capturedBatches[0]!;
+    const contractMessage = firstTurnMessages[1]!.content;
+    const historyMessages = firstTurnMessages.slice(2);
+
+    // Tight budget must drop L8 scratch and trim oldest L7 episodic history
+    expect(contractMessage).not.toContain('[L8 SCRATCH]');
+    expect(contractMessage).not.toContain('EPHEMERAL_SCRATCH_TO_DROP');
+    expect(historyMessages.map((m) => m.content).join('\n')).not.toContain(
+      'OLDEST_HISTORY_TURN_TO_DROP',
+    );
+    expect(historyMessages.map((m) => m.content).join('\n')).toContain('RECENT_HISTORY_TURN_KEEP');
+
+    // L5 workingState and L6 evidenceRefs MUST survive intact
+    const l5Start = contractMessage.indexOf('[L5 WORKING_STATE]');
+    const l6Start = contractMessage.indexOf('[L6 EVIDENCE_REFS]');
+    expect(l5Start).toBeGreaterThan(-1);
+    expect(l6Start).toBeGreaterThan(l5Start);
+
+    const l5Section = contractMessage.slice(l5Start, l6Start);
+    const l6Section = contractMessage.slice(l6Start);
+
+    expect(l5Section).toContain('[EXECUTOR_ROLE_AND_BOUNDARIES]');
+    expect(l5Section).toContain('[AVAILABLE_MCP_TOOLS]');
+    expect(l5Section).toContain('"sharedKey":"checkpoint-wins"');
+    expect(l5Section).not.toContain('dynamic-should-be-overridden');
+
+    expect(l6Section).toContain('[INHERITED_PARENT_TASK_DELIVERABLES]');
+    expect(l6Section).toContain('PARENT_FACT_ALPHA');
+    // Deduplicated across dynamic contextEvidenceRefs and checkpoint evidenceRefs
+    expect(l6Section.indexOf('checkpoint:ev:1')).toBeGreaterThan(-1);
+    expect(l6Section.indexOf('checkpoint:ev:1')).toBe(l6Section.lastIndexOf('checkpoint:ev:1'));
+
+    // Persisted checkpoints MUST remain schema v1 and NEVER copy dynamic L5/L6 inputs into stored payloads
+    const savedCheckpoints = state.checkpoints.slice(1);
+    expect(savedCheckpoints.length).toBeGreaterThanOrEqual(1);
+    for (const cp of savedCheckpoints) {
+      expect(cp.payload['schemaVersion']).toBe(1);
+      const storedWs = cp.payload['workingState'] as Record<string, unknown>;
+      expect(storedWs['sharedKey']).toBe('checkpoint-wins');
+      expect(storedWs).not.toHaveProperty('executorRoleAndBoundaries');
+      expect(storedWs).not.toHaveProperty('mcpToolCatalog');
+
+      const storedEv = cp.payload['evidenceRefs'] as readonly string[];
+      expect(storedEv).toContain('checkpoint:ev:1');
+      expect(storedEv.some((entry) => entry.includes('INHERITED_PARENT_TASK_DELIVERABLES'))).toBe(
+        false,
+      );
+      expect(storedEv.some((entry) => entry.includes('PARENT_FACT_ALPHA'))).toBe(false);
+    }
+  });
 });

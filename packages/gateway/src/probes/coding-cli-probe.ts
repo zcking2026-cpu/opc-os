@@ -4,6 +4,7 @@ import type { CapabilitySupport, CodingRuntimeCapabilities } from '../ports/codi
 import type { CodingCliProbeEntry, CodingCliProbeResult } from './types.js';
 
 const execFileAsync = promisify(execFile);
+const DEFAULT_CODEX_SANDBOX_IMAGE = 'opc-local/codex:0.172.0-linux-x64';
 
 interface CommandRunOutput {
   readonly ok: boolean;
@@ -86,12 +87,64 @@ function buildUninstalledCapabilities(runtimeId: string): CodingRuntimeCapabilit
   };
 }
 
+async function probeDockerCodexFallback(): Promise<CodingCliProbeEntry | undefined> {
+  if (process.env.OPC_DISABLE_DOCKER === '1') {
+    return undefined;
+  }
+
+  const image = (process.env.OPC_CODEX_SANDBOX_IMAGE ?? '').trim() || DEFAULT_CODEX_SANDBOX_IMAGE;
+  const inspectResult = await runCliCommand('docker', ['image', 'inspect', image]);
+  if (!inspectResult.ok) {
+    return undefined;
+  }
+
+  const versionResult = await runCliCommand(
+    'docker',
+    ['run', '--rm', '--network=none', '--read-only', '--entrypoint', 'codex', image, '--version'],
+    8_000,
+  );
+  if (!versionResult.ok) {
+    return undefined;
+  }
+
+  const version = versionResult.stdout || versionResult.stderr || 'unknown';
+  return {
+    cli: 'codex',
+    availability: 'supported',
+    version,
+    executablePath: `docker:${image}`,
+    detail: `${version} (docker image ${image}; host PATH not_installed)`,
+    capabilities: {
+      runtimeId: 'codex',
+      runtimeVersion: version,
+      lifecycle: {
+        start: 'unknown',
+        status: 'unknown',
+        events: 'unknown',
+        checkpoint: 'unknown',
+        resume: 'unknown',
+        cancel: 'unknown',
+        artifacts: 'unknown',
+        usage: 'unknown',
+        health: 'supported',
+        cleanup: 'unknown',
+      },
+    },
+  };
+}
+
 async function probeSingleCodingCli(
   cli: 'codex' | 'claude',
   gitWorktreeSupport: CapabilitySupport,
 ): Promise<CodingCliProbeEntry> {
   const executablePath = await locateExecutable(cli);
   if (!executablePath) {
+    if (cli === 'codex') {
+      const dockerFallback = await probeDockerCodexFallback();
+      if (dockerFallback) {
+        return dockerFallback;
+      }
+    }
     return {
       cli,
       availability: 'not_installed',

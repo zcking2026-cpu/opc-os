@@ -121,6 +121,16 @@ function parseSseStreamBody(textBody: string): ParsedSseResult {
   };
 }
 
+function firstNonEmptyEnv(...names: readonly string[]): string {
+  for (const name of names) {
+    const value = process.env[name]?.trim();
+    if (value && value.length > 0) {
+      return value;
+    }
+  }
+  return '';
+}
+
 /**
  * Probes live LLM streaming & usage reporting ONLY when explicitly opted in via
  * `OPC_PROBE_ALLOW_LIVE_MODEL=1` and valid API credentials; otherwise returns
@@ -131,10 +141,10 @@ export async function runModelProbe(options?: {
 }): Promise<ModelProbeResult> {
   const startedAt = Date.now();
   const baseUrl = (
-    (process.env.OPC_OPENAI_BASE_URL ?? '').trim() || 'https://api.openai.com/v1'
+    firstNonEmptyEnv('OPC_MODEL_BASE_URL', 'OPC_OPENAI_BASE_URL') || 'https://api.openai.com/v1'
   ).replace(/\/+$/, '');
-  const model = (process.env.OPC_OPENAI_MODEL ?? '').trim() || 'gpt-4o-mini';
-  const apiKey = (process.env.OPC_OPENAI_API_KEY ?? process.env.OPENAI_API_KEY ?? '').trim();
+  const model = firstNonEmptyEnv('OPC_MODEL_DEFAULT', 'OPC_OPENAI_MODEL') || 'gpt-4o-mini';
+  const apiKey = firstNonEmptyEnv('OPC_MODEL_API_KEY', 'OPC_OPENAI_API_KEY', 'OPENAI_API_KEY');
 
   const envOptIn = process.env.OPC_PROBE_ALLOW_LIVE_MODEL === '1';
   const explicitlyDisabled = options?.allowLivePaidModel === false;
@@ -148,7 +158,8 @@ export async function runModelProbe(options?: {
     } else if (!envOptIn) {
       reason = 'Skipped: OPC_PROBE_ALLOW_LIVE_MODEL is not set to "1" (zero paid API calls).';
     } else {
-      reason = 'Skipped: no API credentials configured in OPC_OPENAI_API_KEY / OPENAI_API_KEY.';
+      reason =
+        'Skipped: no API credentials configured in OPC_MODEL_API_KEY / OPC_OPENAI_API_KEY / OPENAI_API_KEY.';
     }
 
     return {
