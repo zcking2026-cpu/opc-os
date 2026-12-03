@@ -5919,10 +5919,22 @@ export class OpcServerBackgroundRuntime {
       const lowerDeliverable = deliverableText.toLowerCase();
       const missing: string[] = [];
       for (const dim of dimensions) {
-        const lowerDim = dim.toLowerCase();
-        if (!lowerDeliverable.includes(lowerDim)) {
-          missing.push(dim);
+        const lowerDim = dim.toLowerCase().trim();
+        if (lowerDeliverable.includes(lowerDim)) {
+          continue;
         }
+        const stripped = lowerDim.replace(/[（(][^）)]*[）)]/g, '').trim();
+        if (stripped.length >= 2 && lowerDeliverable.includes(stripped)) {
+          continue;
+        }
+        const subTerms = stripped
+          .split(/[与和、及\/,&+]+/)
+          .map((part) => part.trim())
+          .filter((part) => part.length >= 2);
+        if (subTerms.length >= 2 && subTerms.every((term) => lowerDeliverable.includes(term))) {
+          continue;
+        }
+        missing.push(dim);
       }
       checks.push(
         missing.length === 0

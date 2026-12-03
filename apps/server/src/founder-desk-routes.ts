@@ -4090,6 +4090,26 @@ async function filterAndProjectDiagnosticSourcesInTx(
           deliverableTruncated = decoded.truncated;
         }
 
+        if (
+          audience === 'user' &&
+          s.executionTier === 'T0' &&
+          deliverableText !== null &&
+          deliverableText.trimStart().startsWith('{')
+        ) {
+          try {
+            const parsedT0: unknown = JSON.parse(deliverableText);
+            if (
+              isRecord(parsedT0) &&
+              typeof parsedT0['markdownSummary'] === 'string' &&
+              parsedT0['markdownSummary'].trim().length > 0
+            ) {
+              deliverableText = parsedT0['markdownSummary'].trim();
+            }
+          } catch {
+            // Keep raw decoded deliverableText if T0 artifact is non-JSON or truncated
+          }
+        }
+
         const reviewStatus = computeStepReviewStatus(s.status, s.verdict);
         const canRetry = s.retryCount < s.maxRetries;
         const retriesExhausted = s.retryCount >= s.maxRetries;

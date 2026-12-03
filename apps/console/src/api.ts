@@ -85,6 +85,9 @@ export interface TaskStepDto {
   readonly assignedPrincipalId: string | null;
   readonly envelopeId: string | null;
   readonly version: number;
+  readonly planVersion?: number;
+  readonly inActivePlan?: boolean;
+  readonly blockedReason?: string | null;
 }
 
 export interface TaskDto {

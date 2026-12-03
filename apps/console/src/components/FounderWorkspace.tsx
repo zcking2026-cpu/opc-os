@@ -6249,7 +6249,8 @@ export function FounderWorkspace({
                 const isThreadSynced =
                   activeThread?.kind === 'task' && activeThread.taskId === task.taskId;
                 const badge = getTaskBusinessBadge(task);
-                const completedSteps = task.steps.filter((s) => s.status === 'SUCCEEDED').length;
+                const activePlanSteps = task.steps.filter((s) => s.inActivePlan !== false);
+                const completedSteps = activePlanSteps.filter((s) => s.status === 'SUCCEEDED').length;
                 const deliverables = deliverablesByTask[task.taskId];
                 const isLoadingDeliverables =
                   loadingDeliverableTaskId === task.taskId && deliverables === undefined;
@@ -6297,7 +6298,7 @@ export function FounderWorkspace({
                       </div>
                       <div className="founder-task-meta">
                         <span>
-                          进度：{completedSteps}/{task.steps.length} 步完成
+                          进度：{completedSteps}/{activePlanSteps.length} 步完成
                           {isThreadSynced ? ' · 当前会话中' : ''}
                         </span>
                         <span>更新于 {formatChineseTime(task.updatedAt)}</span>
