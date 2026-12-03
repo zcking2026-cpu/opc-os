@@ -1,0 +1,1645 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type * as React from 'react';
+import {
+  answerClarificationApi,
+  approvePendingActionByReviewRef,
+  formatUserFacingError,
+  newIdempotencyKey,
+  OpcApiError,
+  verifyStepApi,
+  type OpenClarificationDto,
+  type PendingApprovalDto,
+  type TaskDeliverableStepUserDto,
+  type TaskDto,
+} from '../../api';
+import { isUnauthorizedApiError, useAuth } from '../../app/providers/AuthProvider';
+import { useWorkspaceData } from '../../app/providers/WorkspaceDataProvider';
+import { useRouter, type ApprovalsTab } from '../../app/router';
+import { MarkdownView } from '../../components/MarkdownView';
+import {
+  ApprovalCard,
+  Badge,
+  Button,
+  ConfirmDialog,
+  Drawer,
+  EmptyState,
+  ErrorState,
+  FilePreview,
+  LoadingState,
+  Progress,
+  Tabs,
+  Textarea,
+  type TabItem,
+} from '../../design-system/components';
+import {
+  evaluateApprovalEligibility,
+  getApprovalBusinessTitle,
+} from '../../design-system/status/approval-policy';
+import {
+  buildTaskFingerprint,
+  formatFriendlyUsd,
+  formatRelativeTime,
+  isTerminalStatus,
+} from '../../design-system/status/status-map';
+import {
+  buildCompactTextExcerpt,
+  formatDateTimeFull,
+  getSafeExternalHttpUrl,
+  inferTextDeliverableKind,
+  isAbortError,
+  mapSourceKindLabel,
+  triggerTextBlobDownload,
+} from '../deliverables/deliverable-helpers';
+import { MediaTicketPreview } from '../deliverables/MediaTicketPreview';
+import './approvals.css';
+
+interface VerifyingStepItem {
+  readonly task: TaskDto;
+  readonly step: TaskDeliverableStepUserDto;
+  readonly planVersion: number | null;
+}
+
+interface ClarificationQueueItem {
+  readonly task: TaskDto;
+  readonly clarification: OpenClarificationDto;
+}
+
+interface StaleVerificationAlert {
+  readonly previousResultId: string | null;
+  readonly message: string;
+}
+
+interface RejectConfirmTarget {
+  readonly taskId: string;
+  readonly stepId: string;
+  readonly stepTitle: string;
+  readonly taskTitle: string;
+  readonly resultId: string;
+}
+
+interface PreviewStepTarget {
+  readonly taskId: string;
+  readonly stepId: string;
+}
+
+interface FeedbackBanner {
+  readonly tone: 'success' | 'warning' | 'danger' | 'info';
+  readonly text: string;
+}
+
+function isVerifyingTaskCandidate(task: TaskDto): boolean {
+  if (task.status.toUpperCase() === 'VERIFYING') {
+    return true;
+  }
+  return task.steps.some(
+    (step) => step.inActivePlan !== false && step.status.toUpperCase() === 'VERIFYING',
+  );
+}
+
+function isClarificationTaskCandidate(task: TaskDto): boolean {
+  const upper = task.status.toUpperCase();
+  if (isTerminalStatus(upper)) {
+    return false;
+  }
+  return upper === 'ACTIVE' || upper === 'WAITING' || upper === 'RUNNING';
+}
+
+function isStepAwaitingVerification(step: TaskDeliverableStepUserDto): boolean {
+  return step.status.toUpperCase() === 'VERIFYING' || step.reviewStatus === 'PENDING_REVIEW';
+}
+
+function mapAcceptanceCheckBadge(
+  status: 'AUTO_PASSED' | 'NEEDS_USER_REVIEW' | 'FAILED',
+): { readonly label: string; readonly tone: 'success' | 'warning' | 'danger' } {
+  switch (status) {
+    case 'AUTO_PASSED':
+      return { label: '自动核验通过', tone: 'success' };
+    case 'NEEDS_USER_REVIEW':
+      return { label: '需人工复核', tone: 'warning' };
+    case 'FAILED':
+      return { label: '未通过', tone: 'danger' };
+  }
+}
+
+export function ApprovalsPage(): React.JSX.Element {
+  const { token, session, sessionGen, handleUnauthorized } = useAuth();
+  const {
+    overview,
+    approvals,
+    guardState,
+    guardStale,
+    coreError,
+    coreForbidden,
+    refreshing,
+    refreshCore,
+    userDeliverablesByTask,
+    taskErrorsByTask,
+    loadUserDeliverables,
+    invalidateTaskCache,
+    hydrateTasksDeliverables,
+    hydrationProgress,
+  } = useWorkspaceData();
+  const { route, navigate } = useRouter();
+
+  const activeTab: ApprovalsTab =
+    route.space === 'workspace' && route.page === 'approvals' && route.tab !== undefined
+      ? route.tab
+      : 'actions';
+
+  const [feedback, setFeedback] = useState<FeedbackBanner | null>(null);
+
+  // Tab 1: External action approval state
+  const [approvingId, setApprovingId] = useState<string | null>(null);
+
+  // Tab 2: Verification state
+  const [verifyNotesByStepId, setVerifyNotesByStepId] = useState<Readonly<Record<string, string>>>(
+    {},
+  );
+  const [pendingVerdict, setPendingVerdict] = useState<{
+    readonly stepId: string;
+    readonly verdict: 'PASS' | 'RETRY' | 'FAIL';
+    readonly resultId: string;
+  } | null>(null);
+  const [verifyErrorByStepId, setVerifyErrorByStepId] = useState<Readonly<Record<string, string>>>(
+    {},
+  );
+  const [staleAlertByStepId, setStaleAlertByStepId] = useState<
+    Readonly<Record<string, StaleVerificationAlert>>
+  >({});
+  const [rejectConfirm, setRejectConfirm] = useState<RejectConfirmTarget | null>(null);
+  const [previewTarget, setPreviewTarget] = useState<PreviewStepTarget | null>(null);
+
+  // Tab 3: Clarification state
+  const [clarDraftById, setClarDraftById] = useState<Readonly<Record<string, string>>>({});
+  const [answeringId, setAnsweringId] = useState<string | null>(null);
+  const [clarErrorById, setClarErrorById] = useState<Readonly<Record<string, string>>>({});
+
+  const sessionGenRef = useRef<number>(sessionGen);
+  sessionGenRef.current = sessionGen;
+  const mutationAbortRef = useRef<AbortController | null>(null);
+
+  // Reset all transient local state on session switch or sign-out
+  useEffect(() => {
+    mutationAbortRef.current?.abort();
+    mutationAbortRef.current = null;
+    setFeedback(null);
+    setApprovingId(null);
+    setVerifyNotesByStepId({});
+    setPendingVerdict(null);
+    setVerifyErrorByStepId({});
+    setStaleAlertByStepId({});
+    setRejectConfirm(null);
+    setPreviewTarget(null);
+    setClarDraftById({});
+    setAnsweringId(null);
+    setClarErrorById({});
+  }, [sessionGen]);
+
+  useEffect(() => {
+    return () => {
+      mutationAbortRef.current?.abort();
+      mutationAbortRef.current = null;
+    };
+  }, []);
+
+  // Guard lifecycle calculation (INV-4)
+  const isGuardBlocked = guardState !== 'active' || guardStale;
+  const guardBlockedReason = useMemo<string | null>(() => {
+    if (guardState === 'stopped') {
+      return '当前工作空间已触发紧急暂停，已禁止所有外部动作授权、成果验收与澄清回复操作，恢复运行后方可继续。';
+    }
+    if (guardState === 'loading') {
+      return '正在同步工作空间运行态安全状态，同步完成前暂禁止执行审批与变更操作。';
+    }
+    if (guardState === 'error') {
+      return '工作空间运行态同步失败，请先刷新确认系统状态正常后再执行审批或验收。';
+    }
+    if (guardStale) {
+      return '工作空间状态可能已过期，正在重新核验最新运行态，请稍候完成后再操作。';
+    }
+    return null;
+  }, [guardState, guardStale]);
+
+  const overviewTasks = overview?.tasks ?? [];
+  const taskById = useMemo(() => {
+    const map = new Map<string, TaskDto>();
+    for (const task of overviewTasks) {
+      map.set(task.taskId, task);
+    }
+    return map;
+  }, [overviewTasks]);
+
+  const verifyingCandidateTasks = useMemo(
+    () => overviewTasks.filter(isVerifyingTaskCandidate),
+    [overviewTasks],
+  );
+
+  const clarificationCandidateTasks = useMemo(
+    () => overviewTasks.filter(isClarificationTaskCandidate),
+    [overviewTasks],
+  );
+
+  // Ordered candidate IDs for bounded hydration (max 4 concurrent in WorkspaceDataProvider)
+  const orderedHydrationIds = useMemo(() => {
+    const ids: string[] = [];
+    const seen = new Set<string>();
+    const pushTask = (task: TaskDto) => {
+      if (!seen.has(task.taskId)) {
+        seen.add(task.taskId);
+        ids.push(task.taskId);
+      }
+    };
+    if (activeTab === 'clarifications') {
+      for (const task of clarificationCandidateTasks) pushTask(task);
+      for (const task of verifyingCandidateTasks) pushTask(task);
+    } else {
+      for (const task of verifyingCandidateTasks) pushTask(task);
+      for (const task of clarificationCandidateTasks) pushTask(task);
+    }
+    return ids;
+  }, [activeTab, clarificationCandidateTasks, verifyingCandidateTasks]);
+
+  const hydrationSignature = useMemo(
+    () =>
+      orderedHydrationIds
+        .map((id) => `${id}:${buildTaskFingerprint(taskById.get(id))}`)
+        .join('|'),
+    [orderedHydrationIds, taskById],
+  );
+
+  useEffect(() => {
+    if (overview === null || orderedHydrationIds.length === 0) {
+      return;
+    }
+    void hydrateTasksDeliverables(orderedHydrationIds);
+  }, [hydrateTasksDeliverables, hydrationSignature, orderedHydrationIds, overview]);
+
+  // Tab 2 items: hydrated verifying steps + loading/error tracking
+  const verifyingQueue = useMemo(() => {
+    const items: VerifyingStepItem[] = [];
+    const loadingTasks: TaskDto[] = [];
+    const erroredTasks: { readonly task: TaskDto; readonly message: string }[] = [];
+    let unhydratedEstimatedCount = 0;
+
+    for (const task of verifyingCandidateTasks) {
+      const dto = userDeliverablesByTask[task.taskId];
+      if (dto === undefined) {
+        const err = taskErrorsByTask[task.taskId];
+        if (err !== undefined) {
+          erroredTasks.push({ task, message: err.message });
+        } else {
+          loadingTasks.push(task);
+        }
+        const activeVerifying = task.steps.filter(
+          (s) => s.inActivePlan !== false && s.status.toUpperCase() === 'VERIFYING',
+        ).length;
+        unhydratedEstimatedCount += activeVerifying > 0 ? activeVerifying : 1;
+        continue;
+      }
+
+      for (const step of dto.steps) {
+        if (isStepAwaitingVerification(step)) {
+          items.push({
+            task,
+            step,
+            planVersion: step.planVersion ?? dto.planVersion ?? task.planVersion ?? null,
+          });
+        }
+      }
+    }
+
+    return {
+      items,
+      loadingTasks,
+      erroredTasks,
+      badgeCount: items.length + unhydratedEstimatedCount,
+    };
+  }, [taskErrorsByTask, userDeliverablesByTask, verifyingCandidateTasks]);
+
+  // Tab 3 items: open clarifications across all hydrated tasks in overview
+  const clarificationQueue = useMemo(() => {
+    const items: ClarificationQueueItem[] = [];
+    let erroredCandidateCount = 0;
+
+    for (const task of overviewTasks) {
+      const dto = userDeliverablesByTask[task.taskId];
+      if (dto !== undefined && dto.openClarifications !== undefined) {
+        for (const clar of dto.openClarifications) {
+          items.push({ task, clarification: clar });
+        }
+      }
+    }
+
+    for (const task of clarificationCandidateTasks) {
+      if (userDeliverablesByTask[task.taskId] === undefined && taskErrorsByTask[task.taskId] !== undefined) {
+        erroredCandidateCount += 1;
+      }
+    }
+
+    return { items, erroredCandidateCount };
+  }, [clarificationCandidateTasks, overviewTasks, taskErrorsByTask, userDeliverablesByTask]);
+
+  // Active preview drawer item for Tab 2
+  const activePreviewStep = useMemo<VerifyingStepItem | null>(() => {
+    if (previewTarget === null) {
+      return null;
+    }
+    const found = verifyingQueue.items.find(
+      (item) =>
+        item.task.taskId === previewTarget.taskId && item.step.stepId === previewTarget.stepId,
+    );
+    if (found !== undefined) {
+      return found;
+    }
+    // Fallback to raw hydrated deliverables in case step transitioned while drawer is open
+    const task = taskById.get(previewTarget.taskId);
+    const dto = userDeliverablesByTask[previewTarget.taskId];
+    const step = dto?.steps.find((s) => s.stepId === previewTarget.stepId);
+    if (task !== undefined && step !== undefined) {
+      return {
+        task,
+        step,
+        planVersion: step.planVersion ?? dto?.planVersion ?? task.planVersion ?? null,
+      };
+    }
+    return null;
+  }, [previewTarget, taskById, userDeliverablesByTask, verifyingQueue.items]);
+
+  // Auto-invalidate reject confirm dialog if step's resultId changed or disappeared
+  useEffect(() => {
+    if (rejectConfirm === null) {
+      return;
+    }
+    const match = verifyingQueue.items.find(
+      (item) =>
+        item.task.taskId === rejectConfirm.taskId && item.step.stepId === rejectConfirm.stepId,
+    );
+    if (match === undefined || match.step.resultId !== rejectConfirm.resultId) {
+      setRejectConfirm(null);
+    }
+  }, [rejectConfirm, verifyingQueue.items]);
+
+  const handleTabChange = useCallback(
+    (nextId: string): void => {
+      if (nextId === 'actions' || nextId === 'verifications' || nextId === 'clarifications') {
+        navigate({ space: 'workspace', page: 'approvals', tab: nextId });
+      }
+    },
+    [navigate],
+  );
+
+  const handleRefreshAll = useCallback((): void => {
+    setFeedback(null);
+    void refreshCore().then(() => {
+      if (orderedHydrationIds.length > 0) {
+        void hydrateTasksDeliverables(orderedHydrationIds, { force: true });
+      }
+    });
+  }, [hydrateTasksDeliverables, orderedHydrationIds, refreshCore]);
+
+  // ── Tab 1 Mutation: External Action Approval (INV-2) ──
+  const handleApproveAction = useCallback(
+    async (approval: PendingApprovalDto, reviewRef: string): Promise<void> => {
+      if (approvingId !== null || isGuardBlocked) {
+        return;
+      }
+      const evaluation = evaluateApprovalEligibility(approval, session);
+      const trimmedRef = reviewRef.trim();
+      if (!evaluation.canApproveInConsole || evaluation.state !== 'reviewable' || trimmedRef.length === 0) {
+        setFeedback({
+          tone: 'warning',
+          text: evaluation.reasonText ?? '当前审批条目不满足控制台批准条件，请刷新后重新核对。',
+        });
+        return;
+      }
+
+      const reqGen = sessionGenRef.current;
+      mutationAbortRef.current?.abort();
+      const controller = new AbortController();
+      mutationAbortRef.current = controller;
+
+      setApprovingId(approval.approvalId);
+      setFeedback(null);
+
+      try {
+        await approvePendingActionByReviewRef(token, approval.approvalId, trimmedRef, {
+          idempotencyKey: newIdempotencyKey(),
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
+          return;
+        }
+        setFeedback({
+          tone: 'success',
+          text: `已授权执行「${getApprovalBusinessTitle(approval)}」，服务端正在推进对应操作。`,
+        });
+        await refreshCore();
+      } catch (err: unknown) {
+        if (controller.signal.aborted || sessionGenRef.current !== reqGen || isAbortError(err)) {
+          return;
+        }
+        if (isUnauthorizedApiError(err)) {
+          handleUnauthorized();
+          return;
+        }
+        if (
+          err instanceof OpcApiError &&
+          (err.code === 'COMPANY_STOPPED' || err.status === 409 || err.code === 'CONFLICT_CAS')
+        ) {
+          void refreshCore();
+        }
+        let errMessage = formatUserFacingError(err);
+        if (err instanceof OpcApiError && err.code === 'SEPARATION_OF_DUTIES_VIOLATION') {
+          errMessage =
+            '触发职责分离限制：操作发起人不可自行批准该外部动作，请由其他具备审批权限的负责人审核。';
+        } else if (
+          err instanceof OpcApiError &&
+          (err.status === 409 || err.code === 'CONFLICT_CAS')
+        ) {
+          errMessage =
+            '审批核验凭据或业务条款已发生变化，已为您同步最新列表，请重新展开核对条款后再批准。';
+        }
+        setFeedback({
+          tone: 'danger',
+          text: `审批提交失败：${errMessage}`,
+        });
+      } finally {
+        if (mutationAbortRef.current === controller) {
+          mutationAbortRef.current = null;
+        }
+        if (sessionGenRef.current === reqGen) {
+          setApprovingId((curr) => (curr === approval.approvalId ? null : curr));
+        }
+      }
+    },
+    [approvingId, handleUnauthorized, isGuardBlocked, refreshCore, session, token],
+  );
+
+  // ── Tab 2 Mutation: Step Verification bound to expectedResultId (INV-3) ──
+  const executeVerifyStep = useCallback(
+    async (
+      taskId: string,
+      step: TaskDeliverableStepUserDto,
+      verdict: 'PASS' | 'RETRY' | 'FAIL',
+    ): Promise<void> => {
+      if (pendingVerdict !== null || isGuardBlocked) {
+        return;
+      }
+      const expectedResultId = step.resultId?.trim() ?? '';
+      if (expectedResultId.length === 0) {
+        setVerifyErrorByStepId((prev) => ({
+          ...prev,
+          [step.stepId]: '缺少交付结果凭据（resultId），无法提交验收，请先刷新获取最新成果。',
+        }));
+        return;
+      }
+
+      const reqGen = sessionGenRef.current;
+      mutationAbortRef.current?.abort();
+      const controller = new AbortController();
+      mutationAbortRef.current = controller;
+
+      setPendingVerdict({ stepId: step.stepId, verdict, resultId: expectedResultId });
+      setRejectConfirm(null);
+      setFeedback(null);
+      setVerifyErrorByStepId((prev) => {
+        if (!(step.stepId in prev)) return prev;
+        const next = { ...prev };
+        delete next[step.stepId];
+        return next;
+      });
+
+      const trimmedNotes = (verifyNotesByStepId[step.stepId] ?? '').trim();
+      const evidenceRef = `approvals-center:${verdict.toLowerCase()}:${expectedResultId}`;
+
+      try {
+        await verifyStepApi(token, step.stepId, verdict, evidenceRef, {
+          expectedResultId,
+          ...(trimmedNotes.length > 0 ? { notes: trimmedNotes } : {}),
+          idempotencyKey: newIdempotencyKey(),
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
+          return;
+        }
+
+        setVerifyNotesByStepId((prev) => {
+          if (!(step.stepId in prev)) return prev;
+          const next = { ...prev };
+          delete next[step.stepId];
+          return next;
+        });
+        setStaleAlertByStepId((prev) => {
+          if (!(step.stepId in prev)) return prev;
+          const next = { ...prev };
+          delete next[step.stepId];
+          return next;
+        });
+
+        const okText =
+          verdict === 'PASS'
+            ? `已确认「${step.title}」验收通过。`
+            : verdict === 'RETRY'
+              ? `已将修改意见退回给 AI 团队，正在重新执行「${step.title}」。`
+              : `已驳回「${step.title}」并标记为未通过。`;
+        setFeedback({ tone: 'success', text: okText });
+
+        invalidateTaskCache(taskId);
+        await Promise.all([
+          loadUserDeliverables(taskId, { force: true }).catch(() => null),
+          refreshCore(),
+        ]);
+      } catch (err: unknown) {
+        if (controller.signal.aborted || sessionGenRef.current !== reqGen || isAbortError(err)) {
+          return;
+        }
+        if (isUnauthorizedApiError(err)) {
+          handleUnauthorized();
+          return;
+        }
+
+        // INV-3: On 409 CONFLICT_CAS, invalidate task cache, reload fresh deliverables,
+        // clear pending verdict state, and require fresh human review against updated resultId.
+        if (err instanceof OpcApiError && (err.status === 409 || err.code === 'CONFLICT_CAS')) {
+          setPendingVerdict(null);
+          setRejectConfirm(null);
+          setStaleAlertByStepId((prev) => ({
+            ...prev,
+            [step.stepId]: {
+              previousResultId: expectedResultId,
+              message:
+                '该步骤已产出更新版本的交付成果（409 版本冲突）。系统已自动刷新最新内容并清空待提交结论，请重新查看最新成果后再提交验收。',
+            },
+          }));
+          setFeedback({
+            tone: 'warning',
+            text: `「${step.title}」的交付成果已更新，已为您刷新最新版本，请重新核对后再验收。`,
+          });
+          invalidateTaskCache(taskId);
+          await Promise.all([
+            loadUserDeliverables(taskId, { force: true }).catch(() => null),
+            refreshCore(),
+          ]);
+          return;
+        }
+
+        if (err instanceof OpcApiError && err.code === 'COMPANY_STOPPED') {
+          void refreshCore();
+        }
+
+        setVerifyErrorByStepId((prev) => ({
+          ...prev,
+          [step.stepId]: formatUserFacingError(err),
+        }));
+      } finally {
+        if (mutationAbortRef.current === controller) {
+          mutationAbortRef.current = null;
+        }
+        if (sessionGenRef.current === reqGen) {
+          setPendingVerdict((curr) => (curr?.stepId === step.stepId ? null : curr));
+        }
+      }
+    },
+    [
+      handleUnauthorized,
+      invalidateTaskCache,
+      isGuardBlocked,
+      loadUserDeliverables,
+      pendingVerdict,
+      refreshCore,
+      token,
+      verifyNotesByStepId,
+    ],
+  );
+
+  const acknowledgeStaleAlert = useCallback((stepId: string): void => {
+    setStaleAlertByStepId((prev) => {
+      if (!(stepId in prev)) return prev;
+      const next = { ...prev };
+      delete next[stepId];
+      return next;
+    });
+  }, []);
+
+  // ── Tab 3 Mutation: Answer Clarification (INV-1) ──
+  const handleSelectClarOption = useCallback(
+    (clar: OpenClarificationDto, option: string): void => {
+      if (session?.kind !== 'human') {
+        return;
+      }
+      setClarDraftById((prev) => {
+        const current = (prev[clar.clarificationId] ?? '').trim();
+        if (current.length === 0 || clar.options.includes(current)) {
+          return { ...prev, [clar.clarificationId]: option };
+        }
+        if (current.includes(option)) {
+          return prev;
+        }
+        return { ...prev, [clar.clarificationId]: `${current}\n${option}` };
+      });
+    },
+    [session?.kind],
+  );
+
+  const handleSubmitClarification = useCallback(
+    async (clar: OpenClarificationDto): Promise<void> => {
+      if (session?.kind !== 'human' || answeringId !== null || isGuardBlocked) {
+        return;
+      }
+      const trimmedAnswer = (clarDraftById[clar.clarificationId] ?? '').trim();
+      if (trimmedAnswer.length === 0) {
+        return;
+      }
+
+      const reqGen = sessionGenRef.current;
+      mutationAbortRef.current?.abort();
+      const controller = new AbortController();
+      mutationAbortRef.current = controller;
+
+      setAnsweringId(clar.clarificationId);
+      setFeedback(null);
+      setClarErrorById((prev) => {
+        if (!(clar.clarificationId in prev)) return prev;
+        const next = { ...prev };
+        delete next[clar.clarificationId];
+        return next;
+      });
+
+      try {
+        await answerClarificationApi(
+          token,
+          clar.clarificationId,
+          {
+            answerText: trimmedAnswer,
+            idempotencyKey: newIdempotencyKey(),
+          },
+          controller.signal,
+        );
+        if (controller.signal.aborted || sessionGenRef.current !== reqGen) {
+          return;
+        }
+
+        setClarDraftById((prev) => {
+          if (!(clar.clarificationId in prev)) return prev;
+          const next = { ...prev };
+          delete next[clar.clarificationId];
+          return next;
+        });
+        setFeedback({
+          tone: 'success',
+          text: `已提交对「${clar.stepTitle}」的澄清回答，AI 团队将据此继续推进任务。`,
+        });
+
+        invalidateTaskCache(clar.taskId);
+        await Promise.all([
+          loadUserDeliverables(clar.taskId, { force: true }).catch(() => null),
+          refreshCore(),
+        ]);
+      } catch (err: unknown) {
+        if (controller.signal.aborted || sessionGenRef.current !== reqGen || isAbortError(err)) {
+          return;
+        }
+        // Only Bearer 401 signs out; 403/404 renders inline error preserving session (INV-1)!
+        if (isUnauthorizedApiError(err)) {
+          handleUnauthorized();
+          return;
+        }
+        if (
+          err instanceof OpcApiError &&
+          (err.code === 'COMPANY_STOPPED' || err.status === 409 || err.code === 'CONFLICT_CAS')
+        ) {
+          void refreshCore();
+        }
+        let message = formatUserFacingError(err);
+        if (
+          err instanceof OpcApiError &&
+          (err.status === 403 ||
+            err.code === 'FORBIDDEN' ||
+            err.status === 404 ||
+            err.code === 'NOT_FOUND_OR_FORBIDDEN')
+        ) {
+          message =
+            '当前账号无权回复该任务的澄清问题（仅任务发起人、负责人、组织负责人或受托人可提交回答），您的登录会话保持有效。';
+        }
+        setClarErrorById((prev) => ({
+          ...prev,
+          [clar.clarificationId]: message,
+        }));
+      } finally {
+        if (mutationAbortRef.current === controller) {
+          mutationAbortRef.current = null;
+        }
+        if (sessionGenRef.current === reqGen) {
+          setAnsweringId((curr) => (curr === clar.clarificationId ? null : curr));
+        }
+      }
+    },
+    [
+      answeringId,
+      clarDraftById,
+      handleUnauthorized,
+      invalidateTaskCache,
+      isGuardBlocked,
+      loadUserDeliverables,
+      refreshCore,
+      session?.kind,
+      token,
+    ],
+  );
+
+  const openTaskDetail = useCallback(
+    (taskId: string): void => {
+      setPreviewTarget(null);
+      navigate({ space: 'workspace', page: 'task-detail', taskId });
+    },
+    [navigate],
+  );
+
+  // Strictly 3 server-authoritative pending tabs (NO fake Decision History tab)
+  const tabItems = useMemo<readonly TabItem[]>(
+    () => [
+      {
+        id: 'actions',
+        label: '外部动作授权',
+        count: approvals.length,
+        badgeTone: approvals.length > 0 ? 'danger' : 'neutral',
+      },
+      {
+        id: 'verifications',
+        label: '待验收成果',
+        count: verifyingQueue.badgeCount,
+        badgeTone: verifyingQueue.badgeCount > 0 ? 'warning' : 'neutral',
+      },
+      {
+        id: 'clarifications',
+        label: '待澄清问题',
+        count:
+          hydrationProgress.running && clarificationQueue.items.length === 0
+            ? '…'
+            : clarificationQueue.items.length,
+        badgeTone: clarificationQueue.items.length > 0 ? 'info' : 'neutral',
+      },
+    ],
+    [
+      approvals.length,
+      clarificationQueue.items.length,
+      hydrationProgress.running,
+      verifyingQueue.badgeCount,
+    ],
+  );
+
+  const totalPendingCount =
+    approvals.length + verifyingQueue.badgeCount + clarificationQueue.items.length;
+
+  const syncPercent =
+    hydrationProgress.total > 0
+      ? Math.min(100, Math.round((hydrationProgress.checked / hydrationProgress.total) * 100))
+      : 0;
+
+  // Text preview metadata for active verification drawer
+  const activePreviewTextInfo = useMemo(() => {
+    if (activePreviewStep === null) {
+      return null;
+    }
+    const raw =
+      (activePreviewStep.step.deliverableText ?? '').trim().length > 0
+        ? activePreviewStep.step.deliverableText!
+        : (activePreviewStep.step.summary ?? '').trim().length > 0
+          ? activePreviewStep.step.summary!
+          : null;
+    if (raw === null) {
+      return null;
+    }
+    return inferTextDeliverableKind(raw, activePreviewStep.step.title);
+  }, [activePreviewStep]);
+
+  return (
+    <div className="appr-page">
+      <header className="appr-header">
+        <div className="appr-header-text">
+          <div className="appr-title-row">
+            <h1 className="appr-title">待我审批</h1>
+            <Badge tone={totalPendingCount > 0 ? 'warning' : 'success'} size="sm" dot>
+              {totalPendingCount > 0 ? `共 ${totalPendingCount} 项待处理` : '当前队列已清空'}
+            </Badge>
+          </div>
+          <p className="appr-subtitle">
+            统一处理外部高风险动作授权、阶段交付成果验收与 AI 团队待澄清问题，所有状态实时与服务端保持一致。
+          </p>
+        </div>
+
+        <div className="appr-header-actions">
+          <Button
+            variant="secondary"
+            size="sm"
+            loading={refreshing || hydrationProgress.running}
+            onClick={handleRefreshAll}
+          >
+            刷新待办队列
+          </Button>
+        </div>
+      </header>
+
+      {/* Kill-Switch / Guard State Banner (INV-4) */}
+      {isGuardBlocked && guardBlockedReason !== null && (
+        <div
+          className={`appr-banner appr-banner--${guardState === 'stopped' ? 'danger' : 'warning'}`}
+          role="alert"
+        >
+          <div className="appr-banner-body">
+            <span className="appr-banner-title">
+              {guardState === 'stopped' ? '工作空间已触发紧急暂停' : '正在核验工作空间运行状态'}
+            </span>
+            <span>{guardBlockedReason}</span>
+          </div>
+          <div className="appr-banner-actions">
+            {guardState === 'stopped' ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => navigate({ space: 'ops', category: 'governance' })}
+              >
+                前往治理与安全查看恢复
+              </Button>
+            ) : (
+              <Button variant="secondary" size="sm" loading={refreshing} onClick={() => void refreshCore()}>
+                立即同步状态
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Core auth/fetch errors (never signs out on 403) */}
+      {coreForbidden && (
+        <ErrorState
+          title="无权加载工作区待办概览"
+          message={coreError ?? '当前账号缺少查看概览权限（view.query），请联系管理员核实权限。'}
+          onRetry={() => void refreshCore()}
+        />
+      )}
+
+      {!coreForbidden && coreError !== null && (
+        <ErrorState
+          compact
+          title="同步待办状态遇到问题"
+          message={coreError}
+          onRetry={() => void refreshCore()}
+        />
+      )}
+
+      {/* Action feedback banner */}
+      {feedback !== null && (
+        <div
+          className={`appr-banner appr-banner--${feedback.tone}`}
+          role={feedback.tone === 'danger' || feedback.tone === 'warning' ? 'alert' : 'status'}
+          aria-live="polite"
+        >
+          <span>{feedback.text}</span>
+          <Button variant="ghost" size="sm" onClick={() => setFeedback(null)}>
+            关闭
+          </Button>
+        </div>
+      )}
+
+      {/* 3 Strictly Server-Authoritative Pending Tabs */}
+      <div className="appr-tabs-bar">
+        <Tabs
+          ariaLabel="待我审批队列分类"
+          variant="underline"
+          items={tabItems}
+          activeId={activeTab}
+          onChange={handleTabChange}
+        />
+      </div>
+
+      {/* ── TAB 1: 外部动作授权 (actions) ── */}
+      {activeTab === 'actions' && (
+        <section className="appr-panel" role="tabpanel" aria-label="外部动作授权">
+          {overview === null && approvals.length === 0 && !coreForbidden ? (
+            <LoadingState label="正在拉取待授权外部动作…" rows={3} />
+          ) : approvals.length === 0 ? (
+            <EmptyState
+              title="暂无待授权的外部动作"
+              description="当 AI 团队准备执行付款、发送外部邮件、内容发布或不可逆变更时，系统会在此拦截并等待您核对业务条款后授权。"
+            />
+          ) : (
+            <div className="appr-list">
+              {approvals.map((approval) => (
+                <ApprovalCard
+                  key={approval.approvalId}
+                  approval={approval}
+                  session={session}
+                  taskTitle={taskById.get(approval.taskId)?.title ?? null}
+                  companyStopped={guardState === 'stopped'}
+                  guardBlockedReason={guardBlockedReason}
+                  approving={approvingId === approval.approvalId}
+                  onApprove={(item, reviewRef) => void handleApproveAction(item, reviewRef)}
+                  onOpenTask={openTaskDetail}
+                  showTechnicalDetails={false}
+                />
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* ── TAB 2: 待验收成果 (verifications) ── */}
+      {activeTab === 'verifications' && (
+        <section className="appr-panel" role="tabpanel" aria-label="待验收成果">
+          {hydrationProgress.running && verifyingQueue.loadingTasks.length > 0 && (
+            <div className="appr-sync-strip" role="status" aria-live="polite">
+              <div className="appr-sync-top">
+                <span className="appr-sync-label">
+                  <span className="ds-spinner ds-spinner--sm" aria-hidden="true" />
+                  正在拉取待验收任务的最新交付详情（{hydrationProgress.checked}/{hydrationProgress.total}）…
+                </span>
+                <span>{syncPercent}%</span>
+              </div>
+              <Progress value={syncPercent} tone="warning" size="sm" />
+            </div>
+          )}
+
+          {verifyingQueue.erroredTasks.map(({ task, message }) => (
+            <ErrorState
+              key={`verify-err-${task.taskId}`}
+              compact
+              title={`无法加载任务「${task.title}」的待验收成果`}
+              message={message}
+              onRetry={() => {
+                void loadUserDeliverables(task.taskId, { force: true }).catch(() => undefined);
+              }}
+            />
+          ))}
+
+          {verifyingQueue.loadingTasks.map((task) => (
+            <LoadingState
+              key={`verify-loading-${task.taskId}`}
+              compact
+              label={`正在加载「${task.title}」的待验收成果与结果凭据…`}
+            />
+          ))}
+
+          {overview === null && !coreForbidden ? (
+            <LoadingState label="正在加载待验收成果…" rows={3} />
+          ) : verifyingQueue.items.length === 0 &&
+            verifyingQueue.loadingTasks.length === 0 &&
+            verifyingQueue.erroredTasks.length === 0 ? (
+            <EmptyState
+              title="当前没有等待验收的阶段成果"
+              description="当 AI 团队完成需要人工验收的阶段交付时，成果摘要与完整预览会第一时间出现在这里。"
+              action={
+                <Button
+                  variant="secondary"
+                  onClick={() => navigate({ space: 'workspace', page: 'deliverables' })}
+                >
+                  前往交付中心浏览历史成果
+                </Button>
+              }
+            />
+          ) : (
+            <div className="appr-list">
+              {verifyingQueue.items.map(({ task, step, planVersion }) => {
+                const hasResultId =
+                  typeof step.resultId === 'string' && step.resultId.trim().length > 0;
+                const staleAlert = staleAlertByStepId[step.stepId];
+                const stepError = verifyErrorByStepId[step.stepId];
+                const isSubmittingThisStep = pendingVerdict?.stepId === step.stepId;
+                const isAnotherSubmitting =
+                  pendingVerdict !== null && pendingVerdict.stepId !== step.stepId;
+                const notesValue = verifyNotesByStepId[step.stepId] ?? '';
+                const hasRetryAvailable = step.canRetry && !step.retriesExhausted;
+                const verdictButtonsDisabled =
+                  !hasResultId ||
+                  isGuardBlocked ||
+                  isSubmittingThisStep ||
+                  isAnotherSubmitting ||
+                  staleAlert !== undefined;
+
+                const summaryMarkdown =
+                  typeof step.summary === 'string' && step.summary.trim().length > 0
+                    ? step.summary.trim()
+                    : typeof step.deliverableText === 'string' &&
+                        step.deliverableText.trim().length > 0
+                      ? buildCompactTextExcerpt(step.deliverableText, 420)
+                      : null;
+
+                const mediaCount = step.mediaDeliverables?.length ?? 0;
+                const sourceCount = step.sources?.length ?? 0;
+
+                return (
+                  <article
+                    key={`${task.taskId}::${step.stepId}`}
+                    className={`appr-card appr-card--warning${staleAlert !== undefined ? ' appr-card--stale' : ''}`}
+                    data-verify-step-id={step.stepId}
+                  >
+                    <header className="appr-card-header">
+                      <div className="appr-card-heading">
+                        <div className="appr-card-badges">
+                          <Badge tone="warning" size="sm" dot>
+                            等待验收
+                          </Badge>
+                          {planVersion !== null && (
+                            <Badge tone="neutral" size="sm">
+                              方案 v{planVersion}
+                            </Badge>
+                          )}
+                          {mediaCount > 0 && (
+                            <Badge tone="info" size="sm">
+                              含 {mediaCount} 个媒体附件
+                            </Badge>
+                          )}
+                          {sourceCount > 0 && (
+                            <Badge tone="neutral" size="sm">
+                              引用 {sourceCount} 个来源
+                            </Badge>
+                          )}
+                        </div>
+                        <h3 className="appr-card-title">{step.title}</h3>
+                        <div className="appr-card-origin">
+                          <span>所属任务：</span>
+                          <button
+                            type="button"
+                            className="appr-task-link"
+                            onClick={() => openTaskDetail(task.taskId)}
+                          >
+                            {task.title}
+                          </button>
+                          {step.submittedAtIso !== null && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>提交于 {formatRelativeTime(step.submittedAtIso)}</span>
+                            </>
+                          )}
+                          {step.actualCostUsdFormatted !== undefined &&
+                            step.actualCostUsdFormatted !== null && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span>本步成本 {formatFriendlyUsd(step.actualCostUsdFormatted)}</span>
+                              </>
+                            )}
+                        </div>
+                      </div>
+
+                      <div className="appr-card-header-right">
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => {
+                            if (staleAlert !== undefined) {
+                              acknowledgeStaleAlert(step.stepId);
+                            }
+                            setPreviewTarget({ taskId: task.taskId, stepId: step.stepId });
+                          }}
+                        >
+                          {staleAlert !== undefined ? '预览最新成果' : '预览完整成果'}
+                        </Button>
+                      </div>
+                    </header>
+
+                    {/* Stale Result Alert (409 CONFLICT_CAS) */}
+                    {staleAlert !== undefined && (
+                      <div className="appr-banner appr-banner--warning" role="alert">
+                        <div className="appr-banner-body">
+                          <span className="appr-banner-title">交付成果已更新，需重新复核</span>
+                          <span>{staleAlert.message}</span>
+                        </div>
+                        <div className="appr-banner-actions">
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => {
+                              acknowledgeStaleAlert(step.stepId);
+                              setPreviewTarget({ taskId: task.taskId, stepId: step.stepId });
+                            }}
+                          >
+                            预览最新成果
+                          </Button>
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            onClick={() => acknowledgeStaleAlert(step.stepId)}
+                          >
+                            已核对最新内容
+                          </Button>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Scoped Verification Error */}
+                    {stepError !== undefined && (
+                      <ErrorState
+                        compact
+                        title="提交验收未成功"
+                        message={stepError}
+                        onDismiss={() =>
+                          setVerifyErrorByStepId((prev) => {
+                            const next = { ...prev };
+                            delete next[step.stepId];
+                            return next;
+                          })
+                        }
+                      />
+                    )}
+
+                    {/* Step Summary (MarkdownView) */}
+                    {summaryMarkdown !== null ? (
+                      <div className="appr-summary-box">
+                        <MarkdownView content={summaryMarkdown} />
+                      </div>
+                    ) : (
+                      <div className="appr-readonly-note">
+                        {step.deliverableUnavailableReason ??
+                          '该阶段未提供文本摘要，请点击上方「预览完整成果」查看附件与详细信息。'}
+                      </div>
+                    )}
+
+                    {/* Acceptance Checks if available */}
+                    {step.acceptanceChecks !== undefined && step.acceptanceChecks.length > 0 && (
+                      <div className="appr-checks-grid">
+                        {step.acceptanceChecks.map((check, idx) => {
+                          const badge = mapAcceptanceCheckBadge(check.status);
+                          return (
+                            <div key={`${step.stepId}-chk-${idx}`} className="appr-check-chip">
+                              <div className="appr-check-top">
+                                <span className="appr-check-title">{check.criterion}</span>
+                                <Badge tone={badge.tone} size="sm">
+                                  {badge.label}
+                                </Badge>
+                              </div>
+                              {check.detail.trim().length > 0 && (
+                                <span className="appr-check-detail">{check.detail}</span>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {/* Notes Textarea */}
+                    <Textarea
+                      label="验收说明 / 修改意见（选填）"
+                      placeholder="例如：核心结论清晰，可以进入下一步；或列出希望 AI 补充/修正的具体要点…"
+                      rows={2}
+                      value={notesValue}
+                      disabled={isSubmittingThisStep || isGuardBlocked}
+                      onChange={(event) => {
+                        const val = event.target.value;
+                        setVerifyNotesByStepId((prev) => ({ ...prev, [step.stepId]: val }));
+                      }}
+                    />
+
+                    {/* Verdict Actions strictly bound to expectedResultId */}
+                    <footer className="appr-verdict-footer">
+                      <span
+                        className={`appr-verdict-hint${
+                          !hasResultId || staleAlert !== undefined ? ' appr-verdict-hint--warn' : ''
+                        }`}
+                      >
+                        {!hasResultId
+                          ? '正在等待服务端生成结果凭据（resultId），暂不可提交验收。'
+                          : staleAlert !== undefined
+                            ? '检测到版本更新，请先预览或确认最新成果后再提交决定。'
+                            : !hasRetryAvailable
+                              ? '该步骤自动重试额度已用尽，可选择验收通过或驳回。'
+                              : '所有验收决定均严格绑定当前结果版本，防止误批过期内容。'}
+                      </span>
+
+                      <div className="appr-verdict-actions">
+                        <Button
+                          variant="success"
+                          size="sm"
+                          loading={isSubmittingThisStep && pendingVerdict?.verdict === 'PASS'}
+                          disabled={verdictButtonsDisabled}
+                          onClick={() => void executeVerifyStep(task.taskId, step, 'PASS')}
+                        >
+                          验收通过
+                        </Button>
+
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          loading={isSubmittingThisStep && pendingVerdict?.verdict === 'RETRY'}
+                          disabled={verdictButtonsDisabled || !hasRetryAvailable}
+                          onClick={() => void executeVerifyStep(task.taskId, step, 'RETRY')}
+                        >
+                          要求修改重试
+                        </Button>
+
+                        <Button
+                          variant="danger"
+                          size="sm"
+                          loading={isSubmittingThisStep && pendingVerdict?.verdict === 'FAIL'}
+                          disabled={verdictButtonsDisabled}
+                          onClick={() => {
+                            if (step.resultId !== null && step.resultId.trim().length > 0) {
+                              setRejectConfirm({
+                                taskId: task.taskId,
+                                stepId: step.stepId,
+                                stepTitle: step.title,
+                                taskTitle: task.title,
+                                resultId: step.resultId,
+                              });
+                            }
+                          }}
+                        >
+                          驳回
+                        </Button>
+                      </div>
+                    </footer>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* ── TAB 3: 待澄清问题 (clarifications) ── */}
+      {activeTab === 'clarifications' && (
+        <section className="appr-panel" role="tabpanel" aria-label="待澄清问题">
+          {/* Honest bounded hydration progress banner */}
+          {hydrationProgress.running && (
+            <div className="appr-sync-strip" role="status" aria-live="polite">
+              <div className="appr-sync-top">
+                <span className="appr-sync-label">
+                  <span className="ds-spinner ds-spinner--sm" aria-hidden="true" />
+                  正在同步各任务待澄清项 ({hydrationProgress.checked}/{hydrationProgress.total})...
+                </span>
+                <span>{syncPercent}%</span>
+              </div>
+              <Progress value={syncPercent} tone="info" size="sm" />
+            </div>
+          )}
+
+          {clarificationQueue.erroredCandidateCount > 0 && (
+            <div className="appr-banner appr-banner--warning" role="status">
+              <span>
+                有 {clarificationQueue.erroredCandidateCount} 个进行中任务的澄清状态暂时未能同步（可能无权限或网络波动）。
+              </span>
+              <Button variant="secondary" size="sm" onClick={handleRefreshAll}>
+                重试同步
+              </Button>
+            </div>
+          )}
+
+          {overview === null && !coreForbidden ? (
+            <LoadingState label="正在检查各任务待澄清问题…" rows={3} />
+          ) : clarificationQueue.items.length === 0 && !hydrationProgress.running ? (
+            <EmptyState
+              title="当前没有需要您补充澄清的问题"
+              description="当 AI 团队在执行任务过程中遇到业务决策分歧或缺少必要背景资料时，会主动发起澄清提问并展示在这里。"
+            />
+          ) : (
+            <div className="appr-list">
+              {clarificationQueue.items.map(({ task, clarification }) => {
+                const isHumanSession = session?.kind === 'human';
+                const draftText = clarDraftById[clarification.clarificationId] ?? '';
+                const isBusy = answeringId === clarification.clarificationId;
+                const clarError = clarErrorById[clarification.clarificationId];
+
+                return (
+                  <article
+                    key={clarification.clarificationId}
+                    className="appr-card appr-card--info"
+                    data-clarification-id={clarification.clarificationId}
+                  >
+                    <header className="appr-card-header">
+                      <div className="appr-card-heading">
+                        <div className="appr-card-badges">
+                          <Badge tone="info" size="sm" dot>
+                            待补充澄清
+                          </Badge>
+                          <Badge tone="neutral" size="sm">
+                            方案 v{clarification.planVersion}
+                          </Badge>
+                        </div>
+                        <h3 className="appr-card-title">{clarification.stepTitle}</h3>
+                        <div className="appr-card-origin">
+                          <span>所属任务：</span>
+                          <button
+                            type="button"
+                            className="appr-task-link"
+                            onClick={() => openTaskDetail(task.taskId)}
+                          >
+                            {task.title}
+                          </button>
+                          <span aria-hidden="true">·</span>
+                          <span>提出于 {formatRelativeTime(clarification.createdAtIso)}</span>
+                        </div>
+                      </div>
+
+                      <div className="appr-card-header-right">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => openTaskDetail(task.taskId)}
+                        >
+                          查看任务详情
+                        </Button>
+                      </div>
+                    </header>
+
+                    <div className="appr-question-box">
+                      <p className="appr-question-text">{clarification.question}</p>
+                      {clarification.rationale.trim().length > 0 && (
+                        <p className="appr-rationale-text">
+                          <strong>原因说明：</strong>
+                          {clarification.rationale}
+                        </p>
+                      )}
+                      {clarification.resumeHint.trim().length > 0 && (
+                        <p className="appr-rationale-text">
+                          <strong>回复后将继续：</strong>
+                          {clarification.resumeHint}
+                        </p>
+                      )}
+                      {clarification.requiredMaterials.length > 0 && (
+                        <div className="appr-materials-row">
+                          <span>建议补充材料：</span>
+                          {clarification.requiredMaterials.map((mat, idx) => (
+                            <Badge key={`${clarification.clarificationId}-mat-${idx}`} tone="neutral" size="sm">
+                              {mat}
+                            </Badge>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Quick Option Chips */}
+                    {clarification.options.length > 0 && (
+                      <div className="appr-options-group">
+                        <span className="appr-options-label">
+                          {isHumanSession ? '快捷选项（点击可填入回复框）：' : '可选建议方向：'}
+                        </span>
+                        <div className="appr-options-chips">
+                          {clarification.options.map((opt, idx) => {
+                            const isSelected = draftText.trim() === opt.trim();
+                            return isHumanSession ? (
+                              <button
+                                key={`${clarification.clarificationId}-opt-${idx}`}
+                                type="button"
+                                className={`appr-option-chip${
+                                  isSelected ? ' appr-option-chip--selected' : ''
+                                }`}
+                                disabled={isBusy || isGuardBlocked}
+                                onClick={() => handleSelectClarOption(clarification, opt)}
+                              >
+                                {opt}
+                              </button>
+                            ) : (
+                              <span
+                                key={`${clarification.clarificationId}-opt-${idx}`}
+                                className="appr-option-chip appr-option-chip--readonly"
+                              >
+                                {opt}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Scoped inline error (403/404 preserves session!) */}
+                    {clarError !== undefined && (
+                      <ErrorState
+                        compact
+                        title="无法提交澄清回答"
+                        message={clarError}
+                        onDismiss={() =>
+                          setClarErrorById((prev) => {
+                            const next = { ...prev };
+                            delete next[clarification.clarificationId];
+                            return next;
+                          })
+                        }
+                      />
+                    )}
+
+                    {/* Human reply form vs non-human read-only view (INV-1) */}
+                    {isHumanSession ? (
+                      <div className="appr-reply-form">
+                        <Textarea
+                          label="您的回复"
+                          placeholder="请输入明确的业务要求或补充信息，提交后 AI 团队将自动恢复推进…"
+                          rows={3}
+                          value={draftText}
+                          disabled={isBusy || isGuardBlocked}
+                          onChange={(event) => {
+                            const val = event.target.value;
+                            setClarDraftById((prev) => ({
+                              ...prev,
+                              [clarification.clarificationId]: val,
+                            }));
+                          }}
+                        />
+                        <div className="appr-reply-actions">
+                          <span className="appr-verdict-hint">
+                            提交权限由服务端按任务归属与委派规则实时校验。
+                          </span>
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            loading={isBusy}
+                            disabled={
+                              draftText.trim().length === 0 ||
+                              isGuardBlocked ||
+                              answeringId !== null
+                            }
+                            onClick={() => void handleSubmitClarification(clarification)}
+                          >
+                            提交回答
+                          </Button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="appr-readonly-note" role="note">
+                        当前登录身份为非人工凭证，仅支持只读查看待澄清问题；如需提交回复并继续任务，请由具备权限的人工账号登录操作。
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Explanatory Audit Trail Footer (NO fake Decision History tab) */}
+      <footer className="appr-footer-note">
+        <p className="appr-footer-text">
+          已处理的审批会即时从待办队列移除；如需追溯近期系统授权事件，可前往 AI 运维空间的「执行与运行态 · 近期授权事件」查看（完整持久化审批历史待后端投影接口开放）。
+        </p>
+        <Button
+          variant="secondary"
+          size="sm"
+          onClick={() => navigate({ space: 'ops', category: 'execution' })}
+        >
+          查看近期授权事件
+        </Button>
+      </footer>
+
+      {/* Reject Confirmation Dialog bound strictly to step.resultId */}
+      <ConfirmDialog
+        open={rejectConfirm !== null}
+        onClose={() => setRejectConfirm(null)}
+        onConfirm={() => {
+          if (rejectConfirm === null) {
+            return;
+          }
+          const match = verifyingQueue.items.find(
+            (item) =>
+              item.task.taskId === rejectConfirm.taskId &&
+              item.step.stepId === rejectConfirm.stepId,
+          );
+          if (match !== undefined && match.step.resultId === rejectConfirm.resultId) {
+            void executeVerifyStep(match.task.taskId, match.step, 'FAIL');
+          } else {
+            setRejectConfirm(null);
+          }
+        }}
+        title="确认驳回该阶段成果？"
+        description={
+          rejectConfirm !== null
+            ? `确认将「${rejectConfirm.taskTitle} / ${rejectConfirm.stepTitle}」标记为验收未通过（驳回）吗？提交后该步骤将进入失败状态。`
+            : ''
+        }
+        confirmLabel="确认驳回"
+        cancelLabel="再检查一下"
+        tone="danger"
+        busy={pendingVerdict !== null}
+      />
+
+      {/* Full Deliverable Preview Drawer for Verifying Steps */}
+      <Drawer
+        open={activePreviewStep !== null}
+        onClose={() => setPreviewTarget(null)}
+        title={activePreviewStep?.step.title ?? '待验收成果预览'}
+        subtitle={
+          activePreviewStep !== null
+            ? `${activePreviewStep.task.title}${
+                activePreviewStep.planVersion !== null ? ` · 方案 v${activePreviewStep.planVersion}` : ''
+              }`
+            : undefined
+        }
+        side="right"
+        width="lg"
+        footer={
+          activePreviewStep !== null ? (
+            <div className="appr-drawer-footer">
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => openTaskDetail(activePreviewStep.task.taskId)}
+              >
+                前往所属任务
+              </Button>
+              <Button variant="secondary" size="sm" onClick={() => setPreviewTarget(null)}>
+                关闭预览
+              </Button>
+            </div>
+          ) : null
+        }
+      >
+        {activePreviewStep !== null && (
+          <div className="appr-drawer-stack">
+            {activePreviewTextInfo !== null ? (
+              <FilePreview
+                kind={activePreviewTextInfo.kind}
+                title={activePreviewStep.step.title}
+                textContent={activePreviewTextInfo.previewText}
+                language={activePreviewTextInfo.language}
+                onDownload={() =>
+                  triggerTextBlobDownload(
+                    activePreviewStep.step.title,
+                    activePreviewTextInfo.previewText,
+                    activePreviewTextInfo.kind,
+                    activePreviewTextInfo.language,
+                  )
+                }
+              />
+            ) : (
+              <div className="appr-readonly-note">
+                {activePreviewStep.step.deliverableUnavailableReason ??
+                  '该步骤未产出正文文本交付。'}
+              </div>
+            )}
+
+            {activePreviewStep.step.deliverableTruncated && (
+              <div className="appr-banner appr-banner--info" role="status">
+                <span>正文预览已按长度窗口截断展示，可点击上方下载或前往任务详情查看完整记录。</span>
+              </div>
+            )}
+
+            {activePreviewStep.step.mediaDeliverables !== undefined &&
+              activePreviewStep.step.mediaDeliverables.length > 0 && (
+                <div className="appr-drawer-stack">
+                  {activePreviewStep.step.mediaDeliverables.map((att) => (
+                    <MediaTicketPreview key={att.attachmentId} attachment={att} />
+                  ))}
+                </div>
+              )}
+
+            {activePreviewStep.step.limitations !== undefined &&
+              activePreviewStep.step.limitations.length > 0 && (
+                <section className="appr-drawer-section">
+                  <h4 className="appr-drawer-section-title">已知局限与注意事项</h4>
+                  <ul className="appr-drawer-sources">
+                    {activePreviewStep.step.limitations.map((lim, idx) => (
+                      <li key={`prev-lim-${idx}`} className="appr-drawer-source-item">
+                        {lim}
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
+
+            {activePreviewStep.step.sources !== undefined &&
+              activePreviewStep.step.sources.length > 0 && (
+                <section className="appr-drawer-section">
+                  <h4 className="appr-drawer-section-title">
+                    引用来源（{activePreviewStep.step.sources.length}）
+                  </h4>
+                  <ul className="appr-drawer-sources">
+                    {activePreviewStep.step.sources.map((src, idx) => {
+                      const safeHref = getSafeExternalHttpUrl(src.sourceRef);
+                      return (
+                        <li key={`${src.id}-${idx}`} className="appr-drawer-source-item">
+                          <div className="appr-drawer-source-title">
+                            <Badge tone="info" size="sm">
+                              {mapSourceKindLabel(src.kind)}
+                            </Badge>
+                            <span>{src.title}</span>
+                            {src.timestampIso !== undefined && src.timestampIso !== null && (
+                              <span>· {formatDateTimeFull(src.timestampIso)}</span>
+                            )}
+                          </div>
+                          {src.excerptSummary !== undefined &&
+                            src.excerptSummary !== null &&
+                            src.excerptSummary.trim().length > 0 && (
+                              <span>{src.excerptSummary.trim()}</span>
+                            )}
+                          {safeHref !== null && (
+                            <a
+                              href={safeHref}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="appr-drawer-source-link"
+                            >
+                              {safeHref}
+                            </a>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </section>
+              )}
+          </div>
+        )}
+      </Drawer>
+    </div>
+  );
+}
+
+export default ApprovalsPage;
