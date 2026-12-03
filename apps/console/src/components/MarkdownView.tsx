@@ -1,4 +1,4 @@
-import { Fragment, type CSSProperties, type ReactNode } from 'react';
+import { Fragment, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 
 export interface MarkdownViewProps {
   readonly content: string;
@@ -600,6 +600,40 @@ function renderInline(
       }
     }
 
+    // 2.5. Images: ![alt](url) — NEVER auto-load external images as <img>; render safe clickable link only
+    if (ch === '!' && text[i + 1] === '[' && !insideLink) {
+      const closeBracket = findMatchingBracket(text, i + 1);
+      if (closeBracket !== -1 && text[closeBracket + 1] === '(') {
+        const closeParen = findMatchingParen(text, closeBracket + 1);
+        if (closeParen !== -1) {
+          const alt = text.slice(i + 2, closeBracket).trim();
+          const rawUrl = text.slice(closeBracket + 2, closeParen);
+          const safeHref = getSafeHttpHref(rawUrl);
+          if (safeHref !== null) {
+            flushPlain();
+            const imgLinkKey = `${keyPrefix}-imglink-${nodeCounter++}`;
+            nodes.push(
+              <a
+                key={imgLinkKey}
+                className="md-link md-image-link"
+                href={safeHref}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                {alt.length > 0 ? `[图片链接] ${alt}` : `[图片链接] ${safeHref}`}
+              </a>,
+            );
+            i = closeParen + 1;
+            continue;
+          }
+          // Unsafe URL scheme (e.g. javascript:, data:, file:): render strictly as plain text
+          plainBuffer += text.slice(i, closeParen + 1);
+          i = closeParen + 1;
+          continue;
+        }
+      }
+    }
+
     // 3. Links: [label](url) — strictly allow only http:// or https://
     if (ch === '[' && !insideLink) {
       const closeBracket = findMatchingBracket(text, i);
@@ -770,6 +804,66 @@ function renderListBlock(block: ListBlockNode, keyPrefix: string): ReactNode {
   );
 }
 
+function MarkdownCodeBlock({
+  language,
+  code,
+}: {
+  readonly language: string;
+  readonly code: string;
+}) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopy = (): void => {
+    const writeText = typeof navigator !== 'undefined' ? navigator.clipboard?.writeText : undefined;
+    if (typeof writeText !== 'function') {
+      return;
+    }
+    void navigator.clipboard
+      .writeText(code)
+      .then(() => {
+        setCopied(true);
+        if (timerRef.current !== null) {
+          window.clearTimeout(timerRef.current);
+        }
+        timerRef.current = window.setTimeout(() => {
+          setCopied(false);
+          timerRef.current = null;
+        }, 1800);
+      })
+      .catch(() => {
+        // Clipboard permission denied or unavailable; fail silently without disrupting reading
+      });
+  };
+
+  return (
+    <div className="md-code-wrap">
+      <div className="md-code-header">
+        <span className="md-code-lang">{language.length > 0 ? language : 'text'}</span>
+        <button
+          type="button"
+          className={`md-code-copy-btn${copied ? ' is-copied' : ''}`}
+          onClick={handleCopy}
+          aria-label={copied ? '已复制代码' : '复制代码'}
+        >
+          {copied ? '已复制' : '复制'}
+        </button>
+      </div>
+      <pre className="md-code-block">
+        <code>{code}</code>
+      </pre>
+    </div>
+  );
+}
+
 function renderBlock(block: MarkdownBlock, keyPrefix: string): ReactNode {
   switch (block.kind) {
     case 'heading': {
@@ -810,14 +904,7 @@ function renderBlock(block: MarkdownBlock, keyPrefix: string): ReactNode {
       );
 
     case 'code':
-      return (
-        <div key={keyPrefix} className="md-code-wrap">
-          {block.language.length > 0 && <div className="md-code-lang">{block.language}</div>}
-          <pre className="md-code-block">
-            <code>{block.code}</code>
-          </pre>
-        </div>
-      );
+      return <MarkdownCodeBlock key={keyPrefix} language={block.language} code={block.code} />;
 
     case 'hr':
       return <hr key={keyPrefix} className="md-hr" />;
