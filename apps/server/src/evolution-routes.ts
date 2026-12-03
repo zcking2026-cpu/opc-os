@@ -33,6 +33,7 @@ import {
   quarantineOrRevokeCapability,
   queryBiTemporalMemory,
   queryHybridRag,
+  reconcileCapabilityHeadToGateway,
   recordCapabilityEvaluation,
   recordExecutionExperience,
   recordExperimentOutcome,
@@ -44,6 +45,7 @@ import {
   revokeMemoryOrSource,
   runSandboxedRdTask,
   transitionCapabilityVersion,
+  unbindCompanyCapabilityTools,
   verifyChangeCandidate,
   verifyMemory,
   type CapabilityScopeCeiling,
@@ -813,9 +815,12 @@ export function registerEvolutionRoutes(
       ...(mcpGateway !== undefined
         ? {
             onDisabled: (disabledToolNames: readonly string[]) => {
-              for (const toolName of disabledToolNames) {
-                mcpGateway.unregisterTool(toolName);
-              }
+              unbindCompanyCapabilityTools(
+                mcpGateway,
+                auth.companyId,
+                undefined,
+                disabledToolNames,
+              );
             },
           }
         : {}),
@@ -1005,6 +1010,32 @@ export function registerEvolutionRoutes(
       ...(body.reason !== undefined ? { reason: body.reason } : {}),
     });
 
+    if (!execResult.replayed && mcpGateway !== undefined) {
+      const { capability, version, head } = execResult.result;
+      if (artifactStore !== undefined && sandboxRunner !== undefined) {
+        try {
+          await reconcileCapabilityHeadToGateway({
+            pool,
+            companyId: auth.companyId,
+            capabilityId: capability.capabilityId,
+            mcpGateway,
+            artifactStore,
+            sandboxRunner,
+          });
+        } catch (err: unknown) {
+          request.log.warn({ err }, 'Post-transition tool capability sync to MCP gateway failed');
+        }
+      } else if (
+        !head.enabled ||
+        head.quarantined ||
+        (head.activeVersionId === version.versionId &&
+          version.status !== 'ACTIVE' &&
+          version.status !== 'CANARY')
+      ) {
+        unbindCompanyCapabilityTools(mcpGateway, auth.companyId, capability.capabilityId);
+      }
+    }
+
     return await sendCommandResult(reply, execResult, 200);
   });
 
@@ -1034,6 +1065,26 @@ export function registerEvolutionRoutes(
       ...(body.reason !== undefined ? { reason: body.reason } : {}),
     });
 
+    if (!execResult.replayed && mcpGateway !== undefined) {
+      const { capability, head } = execResult.result;
+      if (artifactStore !== undefined && sandboxRunner !== undefined) {
+        try {
+          await reconcileCapabilityHeadToGateway({
+            pool,
+            companyId: auth.companyId,
+            capabilityId: capability.capabilityId,
+            mcpGateway,
+            artifactStore,
+            sandboxRunner,
+          });
+        } catch (err: unknown) {
+          request.log.warn({ err }, 'Post-publish tool capability sync to MCP gateway failed');
+        }
+      } else if (!head.enabled || head.quarantined) {
+        unbindCompanyCapabilityTools(mcpGateway, auth.companyId, capability.capabilityId);
+      }
+    }
+
     return await sendCommandResult(reply, execResult, 200);
   });
 
@@ -1057,10 +1108,12 @@ export function registerEvolutionRoutes(
       reason: body.reason,
       ...(mcpGateway !== undefined
         ? {
-            onDisabled: (_slug: string, disabledToolNames: readonly string[]) => {
-              for (const name of disabledToolNames) {
-                mcpGateway.unregisterTool(name);
-              }
+            onDisabled: () => {
+              unbindCompanyCapabilityTools(
+                mcpGateway,
+                auth.companyId,
+                capabilityId(params.capabilityId),
+              );
             },
           }
         : {}),
@@ -1265,6 +1318,7 @@ export function registerEvolutionRoutes(
     const execResult = await decideChangeProposal(
       bus,
       {
+        pool,
         ...(mcpGateway !== undefined ? { mcpGateway } : {}),
         ...(sandboxRunner !== undefined ? { sandboxRunner } : {}),
         ...(artifactStore !== undefined ? { artifactStore } : {}),

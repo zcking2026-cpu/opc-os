@@ -5,6 +5,7 @@ import { posix } from 'node:path';
 import {
   queryBiTemporalMemory,
   queryHybridRag,
+  reconcileCompanyPromotedToolsFromDb,
   recordExecutionExperience,
   resolveCanaryRuntimeTarget,
   retrieveExecutionExperiences,
@@ -3234,10 +3235,38 @@ export class OpcServerBackgroundRuntime {
 
     const recordedMaterialSources: StepSourceEntry[] = [];
 
+    if (
+      this.#mcpGateway instanceof ManagedMcpGateway &&
+      this.#artifactStore !== undefined &&
+      this.#sandboxRunner !== undefined
+    ) {
+      try {
+        await reconcileCompanyPromotedToolsFromDb({
+          pool: this.#pool,
+          companyId: cid,
+          mcpGateway: this.#mcpGateway,
+          artifactStore: this.#artifactStore,
+          sandboxRunner: this.#sandboxRunner,
+        });
+      } catch (error: unknown) {
+        const pgCode =
+          typeof error === 'object' && error !== null && 'code' in error
+            ? (error as { code?: unknown }).code
+            : undefined;
+        if (pgCode !== '42P01' && pgCode !== '3F000') {
+          throw error;
+        }
+      }
+    }
+
+    const tenantMcpGateway: HarnessMcpGatewayPort =
+      this.#mcpGateway instanceof ManagedMcpGateway
+        ? this.#mcpGateway.forCompany(cid)
+        : this.#mcpGateway;
     const baseMcpGateway: HarnessMcpGatewayPort =
       releaseBinding !== null
-        ? createArtifactBoundMcpGateway(this.#mcpGateway, this.#artifactStore, releaseBinding)
-        : this.#mcpGateway;
+        ? createArtifactBoundMcpGateway(tenantMcpGateway, this.#artifactStore, releaseBinding)
+        : tenantMcpGateway;
 
     const rawBaseTools = await baseMcpGateway.listTools().catch(() => []);
     const unfilteredAvailableTools = appendStepScopedTools(

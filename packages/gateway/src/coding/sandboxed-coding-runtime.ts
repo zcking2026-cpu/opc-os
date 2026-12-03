@@ -904,6 +904,11 @@ export interface PromotedSandboxedMcpToolOptions {
   readonly artifactStore: LocalArtifactStore;
   readonly sandboxRunner: SandboxRunnerPort;
   readonly timeoutMs?: number;
+  readonly bindingToken?: string;
+  readonly beforeSandboxRun?: (context: {
+    readonly callId: string;
+    readonly signal: AbortSignal;
+  }) => Promise<void>;
 }
 
 /**
@@ -934,11 +939,16 @@ export function createPromotedSandboxedMcpTool(
     idempotent: true,
     defaultCostMicroUsd: nonNegativeMicroUsd(0n),
     timeoutMs,
+    ...(options.bindingToken !== undefined ? { bindingToken: options.bindingToken } : {}),
     execute: async (args, context) => {
       const scriptBytes = await options.artifactStore.readVerified(
         options.scriptStorageRef,
         options.scriptContentHash,
       );
+
+      if (options.beforeSandboxRun !== undefined) {
+        await options.beforeSandboxRun({ callId: context.callId, signal: context.signal });
+      }
 
       const inputPayload: unknown =
         args.items !== undefined

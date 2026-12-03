@@ -1,13 +1,16 @@
+import { reconcileCompanyPromotedToolsFromDb } from '@opc/evolution';
 import {
   buildPlaywrightBrowserMcpConfig,
   type ExternalMcpManager,
   type ExternalMcpServerConfig,
   type ExternalMcpServerView,
+  type LocalArtifactStore,
   type ManagedMcpGateway,
   type McpToolDescriptor,
+  type SandboxRunnerPort,
 } from '@opc/gateway';
 import type { CommandBus, ResolvedBearerIdentity } from '@opc/kernel';
-import { OpcError } from '@opc/shared';
+import { OpcError, type CompanyId } from '@opc/shared';
 import type { FastifyInstance } from 'fastify';
 import type { Pool } from 'pg';
 import { z } from 'zod';
@@ -19,6 +22,9 @@ export interface RegisterMcpRoutesOptions {
   readonly bus: CommandBus;
   readonly mcpGateway?: ManagedMcpGateway;
   readonly externalMcpManager?: ExternalMcpManager;
+  readonly artifactStore?: LocalArtifactStore;
+  readonly sandboxRunner?: SandboxRunnerPort;
+  readonly trustedRawStdioCompanyId?: CompanyId;
 }
 
 export interface McpServersResponse {
@@ -199,7 +205,15 @@ async function authorizeMcpAdminHuman(
  * Registers AI Ops External MCP server management & live tool inspection routes.
  */
 export function registerMcpRoutes(app: FastifyInstance, options: RegisterMcpRoutesOptions): void {
-  const { pool, bus, mcpGateway, externalMcpManager } = options;
+  const {
+    pool,
+    bus,
+    mcpGateway,
+    externalMcpManager,
+    artifactStore,
+    sandboxRunner,
+    trustedRawStdioCompanyId,
+  } = options;
 
   // GET /api/mcp/servers — Live external MCP server connections (authorized view)
   app.get('/api/mcp/servers', async (request, reply) => {
@@ -218,7 +232,7 @@ export function registerMcpRoutes(app: FastifyInstance, options: RegisterMcpRout
       }),
     });
 
-    const servers = externalMcpManager?.listServers() ?? [];
+    const servers = externalMcpManager?.listServers(auth.companyId) ?? [];
     const totalExternalTools = servers.reduce((sum, item) => sum + item.toolCount, 0);
     const browserProfilesBaseDir = externalMcpManager?.getBrowserProfilesBaseDir() ?? '';
 
@@ -247,7 +261,27 @@ export function registerMcpRoutes(app: FastifyInstance, options: RegisterMcpRout
       }),
     });
 
-    const tools = mcpGateway !== undefined ? await mcpGateway.listTools() : [];
+    if (mcpGateway !== undefined && artifactStore !== undefined && sandboxRunner !== undefined) {
+      try {
+        await reconcileCompanyPromotedToolsFromDb({
+          pool,
+          companyId: auth.companyId,
+          mcpGateway,
+          artifactStore,
+          sandboxRunner,
+        });
+      } catch (error: unknown) {
+        const pgCode =
+          typeof error === 'object' && error !== null && 'code' in error
+            ? (error as { code?: unknown }).code
+            : undefined;
+        if (pgCode !== '42P01' && pgCode !== '3F000') {
+          throw error;
+        }
+      }
+    }
+
+    const tools = mcpGateway !== undefined ? await mcpGateway.listToolsForCompany(auth.companyId) : [];
     const response: McpToolsResponse = { tools };
     return await reply.code(200).send(response);
   });
@@ -263,6 +297,17 @@ export function registerMcpRoutes(app: FastifyInstance, options: RegisterMcpRout
       'external MCP server connection body',
     );
 
+    if (
+      'transport' in body &&
+      body.transport === 'stdio' &&
+      !(trustedRawStdioCompanyId !== undefined && auth.companyId === trustedRawStdioCompanyId)
+    ) {
+      throw new OpcError(
+        'FORBIDDEN',
+        'Raw stdio external MCP servers are disabled for this company (host-trusted single-tenant boundary required)',
+      );
+    }
+
     if (externalMcpManager === undefined) {
       throw new OpcError(
         'VALIDATION_ERROR',
@@ -274,6 +319,7 @@ export function registerMcpRoutes(app: FastifyInstance, options: RegisterMcpRout
     if ('preset' in body) {
       config = buildPlaywrightBrowserMcpConfig({
         baseProfilesDir: externalMcpManager.getBrowserProfilesBaseDir(),
+        companyId: auth.companyId,
         ...(body.serverId !== undefined ? { serverId: body.serverId } : {}),
         ...(body.displayName !== undefined ? { displayName: body.displayName } : {}),
         ...(body.profileName !== undefined ? { profileName: body.profileName } : {}),
@@ -299,7 +345,7 @@ export function registerMcpRoutes(app: FastifyInstance, options: RegisterMcpRout
     }
 
     // Strictly outside any database transaction: spawn/connect external MCP server & register tools.
-    const server = await externalMcpManager.connectServer(config);
+    const server = await externalMcpManager.connectServer(config, auth.companyId);
     const response: ConnectMcpServerResponse = { server };
     return await reply.code(201).send(response);
   });
@@ -317,7 +363,10 @@ export function registerMcpRoutes(app: FastifyInstance, options: RegisterMcpRout
       );
     }
 
-    const { removedToolsCount } = await externalMcpManager.disconnectServer(params.id);
+    const { removedToolsCount } = await externalMcpManager.disconnectServer(
+      params.id,
+      auth.companyId,
+    );
     const response: DisconnectMcpServerResponse = {
       serverId: params.id,
       disconnected: true,
@@ -345,7 +394,11 @@ export function registerMcpRoutes(app: FastifyInstance, options: RegisterMcpRout
       );
     }
 
-    const result = await externalMcpManager.openBrowserLoginUrl(params.id, body.url);
+    const result = await externalMcpManager.openBrowserLoginUrl(
+      params.id,
+      body.url,
+      auth.companyId,
+    );
     const response: OpenMcpBrowserLoginResponse = {
       serverId: result.serverId,
       url: result.url,

@@ -1,10 +1,11 @@
-import type {
-  ComputeWorkerTerminationVerifierPort,
-  ExperimentArmRunnerPort,
-  ExperimentOutputEvaluatorPort,
-  SpeculativeExecutionRuntimeDeps,
-  StagingCiVerificationPort,
-  StagingPatchSandboxPort,
+import {
+  hydratePromotedToolsFromDb,
+  type ComputeWorkerTerminationVerifierPort,
+  type ExperimentArmRunnerPort,
+  type ExperimentOutputEvaluatorPort,
+  type SpeculativeExecutionRuntimeDeps,
+  type StagingCiVerificationPort,
+  type StagingPatchSandboxPort,
 } from '@opc/evolution';
 import {
   ExternalMcpManager,
@@ -21,7 +22,7 @@ import type {
   ContinuityDrillRuntimeDeps,
   DisasterRecoveryRuntimeDeps,
 } from '@opc/operations';
-import { OpcError, type OpcErrorCode, type PrincipalId } from '@opc/shared';
+import { OpcError, type CompanyId, type OpcErrorCode, type PrincipalId } from '@opc/shared';
 import Fastify, { type FastifyInstance } from 'fastify';
 import type { Pool } from 'pg';
 import {
@@ -60,6 +61,7 @@ export interface CreateOpcServerDeps {
   readonly fallbackModelGateway?: ModelGatewayPort;
   readonly mcpGateway?: ManagedMcpGateway;
   readonly externalMcpManager?: ExternalMcpManager;
+  readonly trustedRawStdioCompanyId?: CompanyId;
   readonly sandboxRunner?: SandboxRunnerPort;
   readonly codingRuntime?: SandboxedCodingRuntimeAdapter;
   readonly artifactStore?: LocalArtifactStore;
@@ -167,6 +169,35 @@ export function createOpcServer(deps: CreateOpcServerDeps): FastifyInstance {
     await externalMcpManager?.closeAll().catch(() => undefined);
   });
 
+  if (
+    deps.mcpGateway !== undefined &&
+    deps.artifactStore !== undefined &&
+    deps.sandboxRunner !== undefined
+  ) {
+    const mcpGateway = deps.mcpGateway;
+    const artifactStore = deps.artifactStore;
+    const sandboxRunner = deps.sandboxRunner;
+    app.addHook('onReady', async () => {
+      try {
+        await hydratePromotedToolsFromDb({
+          pool: deps.pool,
+          mcpGateway,
+          artifactStore,
+          sandboxRunner,
+        });
+      } catch (error: unknown) {
+        const pgCode =
+          typeof error === 'object' && error !== null && 'code' in error
+            ? (error as { code?: unknown }).code
+            : undefined;
+        if (pgCode === '42P01' || pgCode === '3F000') {
+          return;
+        }
+        throw error;
+      }
+    });
+  }
+
   registerOpcRoutes(app, {
     pool: deps.pool,
     bus,
@@ -181,6 +212,9 @@ export function createOpcServer(deps: CreateOpcServerDeps): FastifyInstance {
       : {}),
     ...(deps.mcpGateway !== undefined ? { mcpGateway: deps.mcpGateway } : {}),
     ...(externalMcpManager !== undefined ? { externalMcpManager } : {}),
+    ...(deps.trustedRawStdioCompanyId !== undefined
+      ? { trustedRawStdioCompanyId: deps.trustedRawStdioCompanyId }
+      : {}),
     ...(deps.sandboxRunner !== undefined ? { sandboxRunner: deps.sandboxRunner } : {}),
     ...(deps.codingRuntime !== undefined ? { codingRuntime: deps.codingRuntime } : {}),
     ...(deps.artifactStore !== undefined ? { artifactStore: deps.artifactStore } : {}),

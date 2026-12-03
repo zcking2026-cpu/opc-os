@@ -1148,7 +1148,7 @@ export async function collectAgentRetirementBlockersInTx(
 ): Promise<RetirementReadinessResult> {
   const validCompanyId = companyId(targetCompanyId);
   const validAgentId = principalId(targetAgentPrincipalId);
-  const unknownDependencies = assertNonNegativeSafeInt(
+  const callerUnknownDependencies = assertNonNegativeSafeInt(
     unknownDependenciesCount,
     'unknownDependencies',
   );
@@ -1275,6 +1275,31 @@ export async function collectAgentRetirementBlockersInTx(
            AND sc.status <> 'RETIRED'
        ) AS cnt`,
     [validCompanyId, validAgentId],
+  );
+
+  let dbLineageUnknownDependencies = 0;
+  const lineageTableRes = await client.query<{ readonly exists: string | null }>(
+    `SELECT to_regclass('opc.asset_lineage_edge')::text AS exists`,
+  );
+  if (lineageTableRes.rows[0]?.exists !== null && lineageTableRes.rows[0]?.exists !== undefined) {
+    const normalizedAgentId = validAgentId.toLowerCase();
+    const lineageDepsRes = await client.query<{ readonly cnt: string | number }>(
+      `SELECT COUNT(DISTINCT id)::bigint AS cnt
+       FROM opc.asset_lineage_edge
+       WHERE company_id = $1
+         AND relation IN ('USES', 'DERIVED_FROM')
+         AND lower(target_ref) IN ($2, $3)`,
+      [validCompanyId, `principal:${normalizedAgentId}`, `agent:${normalizedAgentId}`],
+    );
+    dbLineageUnknownDependencies = parseSafeIntColumn(
+      lineageDepsRes.rows[0]?.cnt ?? 0,
+      'retirement.unknownDependencies.lineage',
+    );
+  }
+
+  const unknownDependencies = assertNonNegativeSafeInt(
+    callerUnknownDependencies + dbLineageUnknownDependencies,
+    'unknownDependencies',
   );
 
   const counts: RetirementBlockerCounts = {

@@ -106,6 +106,7 @@ export interface LockedCommandTx {
   readonly nowIso: string;
   readonly idempotencyKey?: string;
   readonly requestHash: string;
+  readonly recordPostRollbackDeniedAudit?: (entry: DeniedAuditEntry) => void;
 }
 
 export type CommandHandler<TResult> = (
@@ -237,7 +238,8 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 function isAgentExecutionRevoked(actor: TrustedActorSnapshot): boolean {
   return (
     actor.kind === 'agent' &&
-    (actor.agentLifecycle === 'SUSPENDED' ||
+    (actor.agentLifecycle === 'CREATED' ||
+      actor.agentLifecycle === 'SUSPENDED' ||
       actor.agentLifecycle === 'QUARANTINED' ||
       actor.agentLifecycle === 'RETIRED')
   );
@@ -419,271 +421,305 @@ export class CommandBus {
       payload: req.payload,
     });
 
-    const executeInTx = async (): Promise<CommandExecutionResult<TResult>> =>
-      await withTransaction(
-        this.pool,
-        async (client) => {
-          // 1. Lock company_guard and read authoritative PostgreSQL clock_timestamp().
-          const guard = await lockCompanyGuard(client, validCompanyId);
+    const executeInTx = async (): Promise<CommandExecutionResult<TResult>> => {
+      const pendingDeniedAudit: { entry: DeniedAuditEntry | null } = { entry: null };
+      try {
+        return await withTransaction(
+          this.pool,
+          async (client) => {
+            // 1. Lock company_guard and read authoritative PostgreSQL clock_timestamp().
+            const guard = await lockCompanyGuard(client, validCompanyId);
 
-          // 2. Load trusted principal & active grants from DB.
-          const actor = await loadTrustedActor(client, validCompanyId, validActorId);
+            // 2. Load trusted principal & active grants from DB.
+            const actor = await loadTrustedActor(client, validCompanyId, validActorId);
 
-          const tx: LockedCommandTx = {
-            client,
-            companyId: validCompanyId,
-            command: req.command,
-            actor,
-            guard,
-            nowMs: guard.nowMs,
-            nowIso: guard.nowIso,
-            requestHash,
-            ...(normalizedIdempotencyKey !== undefined
-              ? { idempotencyKey: normalizedIdempotencyKey }
-              : {}),
-          };
+            const tx: LockedCommandTx = {
+              client,
+              companyId: validCompanyId,
+              command: req.command,
+              actor,
+              guard,
+              nowMs: guard.nowMs,
+              nowIso: guard.nowIso,
+              requestHash,
+              ...(normalizedIdempotencyKey !== undefined
+                ? { idempotencyKey: normalizedIdempotencyKey }
+                : {}),
+              recordPostRollbackDeniedAudit: (entry) => {
+                pendingDeniedAudit.entry = entry;
+              },
+            };
 
-          // 3. Resolve resource/lease anchors inside lock & evaluate @opc/domain authorization.
-          const authOverrides =
-            spec !== undefined && actor.active && req.resolveAuthContext !== undefined
-              ? await req.resolveAuthContext(tx)
-              : undefined;
+            // 3. Resolve resource/lease anchors inside lock & evaluate @opc/domain authorization.
+            const authOverrides =
+              spec !== undefined && actor.active && req.resolveAuthContext !== undefined
+                ? await req.resolveAuthContext(tx)
+                : undefined;
 
-          const resource: TrustedResourceContext = {
-            companyId: validCompanyId,
-            ...authOverrides?.resource,
-          };
-          const executionRevoked =
-            authOverrides?.executionRevoked ?? isAgentExecutionRevoked(actor);
+            const resource: TrustedResourceContext = {
+              companyId: validCompanyId,
+              ...authOverrides?.resource,
+            };
+            const executionRevoked =
+              authOverrides?.executionRevoked ?? isAgentExecutionRevoked(actor);
 
-          // 2b. Check persisted continuity degradation tier atomically under company_guard lock.
-          let effectiveCompanyStopped = guard.stopped;
-          let blockedByReadOnly = false;
-          if (!effectiveCompanyStopped) {
-            const regRes = await client.query<{ readonly exists: string | null }>(
-              `SELECT to_regclass('opc.provider_continuity_plan')::text AS exists`,
-            );
-            if (regRes.rows[0]?.exists !== null && regRes.rows[0]?.exists !== undefined) {
-              const tierRes = await client.query<{ readonly degradation_tier: string }>(
-                `SELECT degradation_tier
-                 FROM opc.provider_continuity_plan
-                 WHERE company_id = $1
-                   AND degradation_tier IN ('SAFE_STOP', 'READ_ONLY')`,
-                [validCompanyId],
+            // 2b. Check persisted continuity degradation tier atomically under company_guard lock.
+            let effectiveCompanyStopped = guard.stopped;
+            let blockedByReadOnly = false;
+            if (!effectiveCompanyStopped) {
+              const regRes = await client.query<{ readonly exists: string | null }>(
+                `SELECT to_regclass('opc.provider_continuity_plan')::text AS exists`,
               );
-              const hasSafeStop = tierRes.rows.some((r) => r.degradation_tier === 'SAFE_STOP');
-              const hasReadOnly = tierRes.rows.some((r) => r.degradation_tier === 'READ_ONLY');
-              const payloadAction =
-                typeof req.payload === 'object' && req.payload !== null
-                  ? (req.payload as Record<string, unknown>)['action']
-                  : undefined;
-              const isReleaseReservationCleanup =
-                req.command === 'RouteOrgRequest' && payloadAction === 'release_reservation';
+              if (regRes.rows[0]?.exists !== null && regRes.rows[0]?.exists !== undefined) {
+                const tierRes = await client.query<{ readonly degradation_tier: string }>(
+                  `SELECT degradation_tier
+                   FROM opc.provider_continuity_plan
+                   WHERE company_id = $1
+                     AND degradation_tier IN ('SAFE_STOP', 'READ_ONLY')`,
+                  [validCompanyId],
+                );
+                const hasSafeStop = tierRes.rows.some((r) => r.degradation_tier === 'SAFE_STOP');
+                const hasReadOnly = tierRes.rows.some((r) => r.degradation_tier === 'READ_ONLY');
+                const payloadAction =
+                  typeof req.payload === 'object' && req.payload !== null
+                    ? (req.payload as Record<string, unknown>)['action']
+                    : undefined;
+                const isReleaseReservationCleanup =
+                  req.command === 'RouteOrgRequest' && payloadAction === 'release_reservation';
 
-              if (hasSafeStop) {
-                // SAFE_STOP mirrors guard.stopped = true under COMMAND_POLICY_REGISTRY
-                // (allowing QueryAuthorizedView, StopCompany, RearmCompany, ReconcileFact, SettleUsage,
-                // plus release_reservation cleanup; PublishCapability is NOT permitted under SAFE_STOP).
-                if (!isReleaseReservationCleanup) {
-                  effectiveCompanyStopped = true;
-                }
-              } else if (hasReadOnly) {
-                // READ_ONLY permits allowWhenCompanyStopped commands, release_reservation cleanup,
-                // and human/service transition_degradation_tier recovery out of READ_ONLY.
-                const isReadOnlyAllowedRecovery =
-                  actor.kind !== 'agent' &&
-                  (req.command === 'RouteOrgRequest' || req.command === 'PublishCapability') &&
-                  payloadAction === 'transition_degradation_tier';
-                if (!isReleaseReservationCleanup && !isReadOnlyAllowedRecovery) {
-                  effectiveCompanyStopped = true;
-                  blockedByReadOnly = true;
+                if (hasSafeStop) {
+                  // SAFE_STOP mirrors guard.stopped = true under COMMAND_POLICY_REGISTRY
+                  // (allowing QueryAuthorizedView, StopCompany, RearmCompany, ReconcileFact, SettleUsage,
+                  // plus release_reservation cleanup; PublishCapability is NOT permitted under SAFE_STOP).
+                  if (!isReleaseReservationCleanup) {
+                    effectiveCompanyStopped = true;
+                  }
+                } else if (hasReadOnly) {
+                  // READ_ONLY permits allowWhenCompanyStopped commands, release_reservation cleanup,
+                  // and human/service transition_degradation_tier recovery out of READ_ONLY.
+                  const isReadOnlyAllowedRecovery =
+                    actor.kind !== 'agent' &&
+                    (req.command === 'RouteOrgRequest' || req.command === 'PublishCapability') &&
+                    payloadAction === 'transition_degradation_tier';
+                  if (!isReleaseReservationCleanup && !isReadOnlyAllowedRecovery) {
+                    effectiveCompanyStopped = true;
+                    blockedByReadOnly = true;
+                  }
                 }
               }
             }
-          }
 
-          const authContext: TrustedAuthContext = {
-            command: req.command,
-            nowMs: guard.nowMs,
-            companyStopped: effectiveCompanyStopped,
-            actor,
-            resource,
-            ...(executionRevoked ? { executionRevoked: true } : {}),
-            ...(authOverrides?.lease !== undefined ? { lease: authOverrides.lease } : {}),
-          };
+            const authContext: TrustedAuthContext = {
+              command: req.command,
+              nowMs: guard.nowMs,
+              companyStopped: effectiveCompanyStopped,
+              actor,
+              resource,
+              ...(executionRevoked ? { executionRevoked: true } : {}),
+              ...(authOverrides?.lease !== undefined ? { lease: authOverrides.lease } : {}),
+            };
 
-          const shouldTrackReceipt =
-            spec !== undefined && (spec.mutating || normalizedIdempotencyKey !== undefined);
-          const isClarificationSubmission =
-            req.command === 'SubmitStepOutcome' &&
-            isPlainRecord(req.payload) &&
-            req.payload['kind'] === 'request_clarification';
+            const shouldTrackReceipt =
+              spec !== undefined && (spec.mutating || normalizedIdempotencyKey !== undefined);
+            const isClarificationSubmission =
+              req.command === 'SubmitStepOutcome' &&
+              isPlainRecord(req.payload) &&
+              req.payload['kind'] === 'request_clarification';
 
-          const decision = evaluateCommandAuthorization(authContext);
-          if (!decision.allowed) {
-            if (decision.code === 'COMPANY_STOPPED' && blockedByReadOnly) {
-              throw new OpcError(
-                'COMPANY_STOPPED',
-                'Company continuity plan is in READ_ONLY degradation tier',
-              );
+            const decision = evaluateCommandAuthorization(authContext);
+            if (!decision.allowed) {
+              if (decision.code === 'COMPANY_STOPPED' && blockedByReadOnly) {
+                throw new OpcError(
+                  'COMPANY_STOPPED',
+                  'Company continuity plan is in READ_ONLY degradation tier',
+                );
+              }
+
+              // Scoped receipt-only replay for request_clarification after parking released the lease (Batch 1 F-005).
+              const existingLease = authContext.lease;
+              const expectedEpoch = authContext.resource.currentFencingEpoch;
+              if (
+                decision.code === 'FENCING_EPOCH_STALE' &&
+                isClarificationSubmission &&
+                shouldTrackReceipt &&
+                normalizedIdempotencyKey !== undefined &&
+                existingLease !== undefined &&
+                existingLease.active === false &&
+                existingLease.revoked !== true &&
+                existingLease.workerPrincipalId === validActorId &&
+                existingLease.companyId === validCompanyId &&
+                expectedEpoch !== undefined &&
+                Number.isInteger(expectedEpoch) &&
+                expectedEpoch > 0 &&
+                existingLease.fencingEpoch === expectedEpoch
+              ) {
+                const nonLeaseDecision = evaluateCommandAuthorization({
+                  ...authContext,
+                  lease: {
+                    active: true,
+                    workerPrincipalId: existingLease.workerPrincipalId,
+                    fencingEpoch: existingLease.fencingEpoch,
+                    companyId: existingLease.companyId,
+                    ...(existingLease.revoked !== undefined
+                      ? { revoked: existingLease.revoked }
+                      : {}),
+                  },
+                });
+                if (nonLeaseDecision.allowed) {
+                  await this.#assertExternalRecoveryAuthorityInTx(validCompanyId, guard, spec);
+                  const existing = await this.#lookupCommandReceipt(
+                    client,
+                    validCompanyId,
+                    validActorId,
+                    req.command,
+                    normalizedIdempotencyKey,
+                    requestHash,
+                  );
+                  if (existing !== undefined && existing.status === 'SUCCEEDED') {
+                    return {
+                      commandId: existing.id,
+                      operation: req.command,
+                      companyId: validCompanyId,
+                      actorPrincipalId: validActorId,
+                      replayed: true,
+                      requestHash,
+                      result: existing.result_json as TResult,
+                    };
+                  }
+                }
+              }
+
+              if (
+                decision.code === 'FORBIDDEN' &&
+                executionRevoked &&
+                spec !== undefined &&
+                !spec.allowAfterExecutionRevoked &&
+                decision.reason ===
+                  `Command ${spec.name} is not permitted after execution capability revocation`
+              ) {
+                pendingDeniedAudit.entry = {
+                  companyId: validCompanyId,
+                  principalId: validActorId,
+                  operation: req.command,
+                  targetType: 'principal',
+                  targetId: validActorId,
+                  reason: decision.reason,
+                  metadata: {
+                    executionRevoked: true,
+                    agentLifecycle: actor.agentLifecycle,
+                  },
+                };
+              }
+
+              throw new OpcError(decision.code, decision.reason);
             }
 
-            // Scoped receipt-only replay for request_clarification after parking released the lease (Batch 1 F-005).
-            const existingLease = authContext.lease;
-            const expectedEpoch = authContext.resource.currentFencingEpoch;
-            if (
-              decision.code === 'FENCING_EPOCH_STALE' &&
-              isClarificationSubmission &&
-              shouldTrackReceipt &&
-              normalizedIdempotencyKey !== undefined &&
-              existingLease !== undefined &&
-              existingLease.active === false &&
-              existingLease.revoked !== true &&
-              existingLease.workerPrincipalId === validActorId &&
-              existingLease.companyId === validCompanyId &&
-              expectedEpoch !== undefined &&
-              Number.isInteger(expectedEpoch) &&
-              expectedEpoch > 0 &&
-              existingLease.fencingEpoch === expectedEpoch
-            ) {
-              const nonLeaseDecision = evaluateCommandAuthorization({
-                ...authContext,
-                lease: {
-                  active: true,
-                  workerPrincipalId: existingLease.workerPrincipalId,
-                  fencingEpoch: existingLease.fencingEpoch,
-                  companyId: existingLease.companyId,
-                  ...(existingLease.revoked !== undefined
-                    ? { revoked: existingLease.revoked }
-                    : {}),
-                },
-              });
-              if (nonLeaseDecision.allowed) {
-                await this.#assertExternalRecoveryAuthorityInTx(validCompanyId, guard, spec);
-                const existing = await this.#lookupCommandReceipt(
-                  client,
+            // 3b. External recovery authority split-brain fencing (B2 F-008 / F-002 / F-003).
+            await this.#assertExternalRecoveryAuthorityInTx(validCompanyId, guard, spec);
+
+            // 4. Idempotency receipt check for mutating commands (and any command specifying idempotencyKey).
+            if (shouldTrackReceipt && normalizedIdempotencyKey !== undefined) {
+              const existing = await this.#lookupCommandReceipt(
+                client,
+                validCompanyId,
+                validActorId,
+                req.command,
+                normalizedIdempotencyKey,
+                requestHash,
+              );
+              if (existing !== undefined) {
+                if (existing.status === 'FAILED') {
+                  throw new OpcError(
+                    (existing.error_code as OpcErrorCode | null) ?? 'VALIDATION_ERROR',
+                    `Command ${req.command} previously failed for idempotency key "${normalizedIdempotencyKey}"`,
+                  );
+                }
+
+                return {
+                  commandId: existing.id,
+                  operation: req.command,
+                  companyId: validCompanyId,
+                  actorPrincipalId: validActorId,
+                  replayed: true,
+                  requestHash,
+                  result: existing.result_json as TResult,
+                };
+              }
+            }
+
+            // 5. Execute command handler, persist receipt, emit monotonic outbox events, and record audit log.
+            const output = await req.handler(tx);
+            const serializedReceiptResult = serializeResultJson(output.receiptResult ?? output.result);
+
+            let receiptId: string | null = null;
+            if (shouldTrackReceipt && normalizedIdempotencyKey !== undefined) {
+              receiptId = randomUUID();
+              await client.query(
+                `INSERT INTO opc.command_receipt (
+                   company_id,
+                   id,
+                   principal_id,
+                   operation,
+                   idempotency_key,
+                   request_hash,
+                   status,
+                   result_json
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)`,
+                [
                   validCompanyId,
+                  receiptId,
                   validActorId,
                   req.command,
                   normalizedIdempotencyKey,
                   requestHash,
-                );
-                if (existing !== undefined && existing.status === 'SUCCEEDED') {
-                  return {
-                    commandId: existing.id,
-                    operation: req.command,
-                    companyId: validCompanyId,
-                    actorPrincipalId: validActorId,
-                    replayed: true,
-                    requestHash,
-                    result: existing.result_json as TResult,
-                  };
-                }
+                  output.receiptStatus ?? 'SUCCEEDED',
+                  serializedReceiptResult,
+                ],
+              );
+            }
+
+            if (output.events !== undefined) {
+              for (const event of output.events) {
+                await appendOutboxEvent(client, {
+                  ...event,
+                  companyId: validCompanyId,
+                  causationCommandId: receiptId,
+                  actorPrincipalId: validActorId,
+                });
               }
             }
 
-            throw new OpcError(decision.code, decision.reason);
-          }
+            await appendAuditLog(client, {
+              companyId: validCompanyId,
+              principalId: validActorId,
+              operation: req.command,
+              targetType: output.targetType ?? 'company',
+              targetId: output.targetId ?? validCompanyId,
+              commandReceiptId: receiptId,
+              decision: 'ALLOW',
+              reason: output.auditSummary ?? null,
+              metadata: output.auditMetadata ?? {},
+            });
 
-          // 3b. External recovery authority split-brain fencing (B2 F-008 / F-002 / F-003).
-          await this.#assertExternalRecoveryAuthorityInTx(validCompanyId, guard, spec);
-
-      // 4. Idempotency receipt check for mutating commands (and any command specifying idempotencyKey).
-      if (shouldTrackReceipt && normalizedIdempotencyKey !== undefined) {
-        const existing = await this.#lookupCommandReceipt(
-          client,
-          validCompanyId,
-          validActorId,
-          req.command,
-          normalizedIdempotencyKey,
-          requestHash,
+            return {
+              commandId: receiptId,
+              operation: req.command,
+              companyId: validCompanyId,
+              actorPrincipalId: validActorId,
+              replayed: false,
+              requestHash,
+              result: output.result,
+            };
+          },
+          req.isolationLevel !== undefined ? { isolationLevel: req.isolationLevel } : undefined,
         );
-        if (existing !== undefined) {
-          if (existing.status === 'FAILED') {
-            throw new OpcError(
-              (existing.error_code as OpcErrorCode | null) ?? 'VALIDATION_ERROR',
-              `Command ${req.command} previously failed for idempotency key "${normalizedIdempotencyKey}"`,
-            );
-          }
-
-          return {
-            commandId: existing.id,
-            operation: req.command,
-            companyId: validCompanyId,
-            actorPrincipalId: validActorId,
-            replayed: true,
-            requestHash,
-            result: existing.result_json as TResult,
-          };
+      } catch (error) {
+        if (pendingDeniedAudit.entry !== null) {
+          await this.recordDeniedAudit(pendingDeniedAudit.entry);
         }
+        throw error;
       }
-
-      // 5. Execute command handler, persist receipt, emit monotonic outbox events, and record audit log.
-      const output = await req.handler(tx);
-      const serializedReceiptResult = serializeResultJson(output.receiptResult ?? output.result);
-
-      let receiptId: string | null = null;
-      if (shouldTrackReceipt && normalizedIdempotencyKey !== undefined) {
-        receiptId = randomUUID();
-        await client.query(
-          `INSERT INTO opc.command_receipt (
-             company_id,
-             id,
-             principal_id,
-             operation,
-             idempotency_key,
-             request_hash,
-             status,
-             result_json
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)`,
-          [
-            validCompanyId,
-            receiptId,
-            validActorId,
-            req.command,
-            normalizedIdempotencyKey,
-            requestHash,
-            output.receiptStatus ?? 'SUCCEEDED',
-            serializedReceiptResult,
-          ],
-        );
-      }
-
-      if (output.events !== undefined) {
-        for (const event of output.events) {
-          await appendOutboxEvent(client, {
-            ...event,
-            companyId: validCompanyId,
-            causationCommandId: receiptId,
-            actorPrincipalId: validActorId,
-          });
-        }
-      }
-
-      await appendAuditLog(client, {
-        companyId: validCompanyId,
-        principalId: validActorId,
-        operation: req.command,
-        targetType: output.targetType ?? 'company',
-        targetId: output.targetId ?? validCompanyId,
-        commandReceiptId: receiptId,
-        decision: 'ALLOW',
-        reason: output.auditSummary ?? null,
-        metadata: output.auditMetadata ?? {},
-      });
-
-      return {
-        commandId: receiptId,
-        operation: req.command,
-        companyId: validCompanyId,
-        actorPrincipalId: validActorId,
-        replayed: false,
-        requestHash,
-        result: output.result,
-      };
-        },
-        req.isolationLevel !== undefined ? { isolationLevel: req.isolationLevel } : undefined,
-      );
+    };
 
     if (
       spec !== undefined &&

@@ -4,6 +4,7 @@ import {
   createDockerStagingCiVerifier,
   createDockerStagingPatchRunner,
   createRepoBaselineAndSuiteResolver,
+  hydratePromotedToolsFromDb,
 } from '@opc/evolution';
 import {
   DeterministicEmbeddingProvider,
@@ -26,7 +27,12 @@ import {
 } from '@opc/gateway';
 import { CommandBus, createPgPool } from '@opc/kernel';
 import type { ExternalActionAdapterPort } from '@opc/runtime';
-import { nonNegativeMicroUsd, principalId as toPrincipalId, type PrincipalId } from '@opc/shared';
+import {
+  companyId as toCompanyId,
+  nonNegativeMicroUsd,
+  principalId as toPrincipalId,
+  type PrincipalId,
+} from '@opc/shared';
 import {
   DEFAULT_DR_MIGRATIONS_DIR,
   FileExternalEpochAnchor,
@@ -46,6 +52,7 @@ const DEFAULT_MODEL_ID = 'gpt-4o-mini';
 const DEFAULT_INPUT_PRICE_MICRO_USD_PER_M = 1_500_000n;
 const DEFAULT_OUTPUT_PRICE_MICRO_USD_PER_M = 6_000_000n;
 const DEFAULT_BACKGROUND_POLL_MS = 1_000;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function parsePort(raw: string | undefined): number {
   if (raw === undefined || raw.trim().length === 0) {
@@ -458,6 +465,15 @@ export function createProductionServerDepsFromEnv(
     migrationsDir: drMigrationsDir,
   };
 
+  const allowRawStdioFlag = env['OPC_ALLOW_TENANT_RAW_STDIO_MCP']?.trim() === '1';
+  const rawTrustedStdioCompanyId = env['OPC_RAW_STDIO_TRUSTED_COMPANY_ID']?.trim();
+  const trustedRawStdioCompanyId =
+    allowRawStdioFlag &&
+    rawTrustedStdioCompanyId !== undefined &&
+    UUID_PATTERN.test(rawTrustedStdioCompanyId)
+      ? toCompanyId(rawTrustedStdioCompanyId.toLowerCase())
+      : undefined;
+
   return {
     pool,
     bus,
@@ -467,6 +483,7 @@ export function createProductionServerDepsFromEnv(
     drDeps,
     mcpGateway,
     externalMcpManager,
+    ...(trustedRawStdioCompanyId !== undefined ? { trustedRawStdioCompanyId } : {}),
     ...(embeddingProvider !== undefined ? { embeddingProvider } : {}),
     ...(modelGateway !== undefined ? { modelGateway } : {}),
     ...(sandboxRunner !== undefined ? { sandboxRunner } : {}),
@@ -485,6 +502,134 @@ export function createProductionServerDepsFromEnv(
       ...(overrides.actionAdapter !== undefined ? { actionAdapter: overrides.actionAdapter } : {}),
     },
   };
+}
+
+export interface ConnectStartupExternalMcpResult {
+  readonly connected: readonly {
+    readonly serverId: string;
+    readonly companyId: string;
+    readonly toolCount: number;
+  }[];
+  readonly skipped: readonly {
+    readonly serverId: string;
+    readonly reason: string;
+  }[];
+}
+
+/**
+ * Parses and connects startup external MCP servers from `OPC_MCP_SERVERS_JSON` strictly scoped to
+ * verified `opc.company` tenants (F-001 fail-closed: entries missing a valid existing `companyId`
+ * are logged and skipped, never connected into global `#tools`).
+ */
+export async function connectStartupExternalMcpServersFromJson(params: {
+  readonly pool: Pool;
+  readonly externalMcpManager: ExternalMcpManager;
+  readonly rawMcpServersJson: string | undefined;
+  readonly writeStdout?: (chunk: string) => void;
+  readonly writeStderr?: (chunk: string) => void;
+}): Promise<ConnectStartupExternalMcpResult> {
+  const writeStdout =
+    params.writeStdout ??
+    ((chunk: string) => {
+      process.stdout.write(chunk);
+    });
+  const writeStderr =
+    params.writeStderr ??
+    ((chunk: string) => {
+      process.stderr.write(chunk);
+    });
+
+  const trimmed = params.rawMcpServersJson?.trim();
+  if (trimmed === undefined || trimmed.length === 0) {
+    return { connected: [], skipped: [] };
+  }
+
+  let mcpConfigs: ReturnType<typeof parseExternalMcpConfigsJson> = [];
+  try {
+    mcpConfigs = parseExternalMcpConfigsJson(trimmed);
+  } catch (error: unknown) {
+    const detail = error instanceof Error ? error.message : String(error);
+    writeStderr(
+      `Warning: Invalid OPC_MCP_SERVERS_JSON (${detail}); skipping startup external MCP connections\n`,
+    );
+    return { connected: [], skipped: [] };
+  }
+
+  const connected: Array<{
+    readonly serverId: string;
+    readonly companyId: string;
+    readonly toolCount: number;
+  }> = [];
+  const skipped: Array<{ readonly serverId: string; readonly reason: string }> = [];
+
+  for (const config of mcpConfigs) {
+    const rawCompanyId = config.companyId?.trim();
+    if (
+      rawCompanyId === undefined ||
+      rawCompanyId.length === 0 ||
+      !UUID_PATTERN.test(rawCompanyId)
+    ) {
+      const reason =
+        rawCompanyId === undefined || rawCompanyId.length === 0
+          ? 'missing required companyId'
+          : `malformed companyId "${rawCompanyId}" (expected UUID)`;
+      writeStderr(
+        `Warning: Skipping startup external MCP server "${config.serverId}" (${reason}); unscoped startup external MCP servers are not permitted\n`,
+      );
+      skipped.push({ serverId: config.serverId, reason });
+      continue;
+    }
+
+    let canonicalCompanyId: string | undefined;
+    try {
+      const companyRes = await params.pool.query<{ readonly id: string }>(
+        'SELECT id FROM opc.company WHERE id = $1',
+        [rawCompanyId],
+      );
+      canonicalCompanyId = companyRes.rows[0]?.id;
+    } catch (error: unknown) {
+      const detail = error instanceof Error ? error.message : String(error);
+      const reason = `company lookup failed (${detail})`;
+      writeStderr(
+        `Warning: Skipping startup external MCP server "${config.serverId}" (${reason})\n`,
+      );
+      skipped.push({ serverId: config.serverId, reason });
+      continue;
+    }
+
+    if (canonicalCompanyId === undefined) {
+      const reason = `companyId "${rawCompanyId}" not found in opc.company`;
+      writeStderr(
+        `Warning: Skipping startup external MCP server "${config.serverId}" (${reason})\n`,
+      );
+      skipped.push({ serverId: config.serverId, reason });
+      continue;
+    }
+
+    try {
+      const connectedServer = await params.externalMcpManager.connectServer(
+        { ...config, companyId: canonicalCompanyId },
+        canonicalCompanyId,
+      );
+      connected.push({
+        serverId: connectedServer.serverId,
+        companyId: canonicalCompanyId,
+        toolCount: connectedServer.toolCount,
+      });
+      writeStdout(
+        `OPC OS External MCP connected: ${connectedServer.serverId} (company=${canonicalCompanyId}, ${connectedServer.toolCount} tools)\n`,
+      );
+    } catch (error: unknown) {
+      const detail = error instanceof Error ? error.message : String(error);
+      const reason = `connection failed (${detail})`;
+      writeStderr(
+        `Warning: External MCP server "${config.serverId}" failed to connect on startup (${detail}); continuing without it\n`,
+      );
+      skipped.push({ serverId: config.serverId, reason });
+    }
+  }
+
+  return { connected, skipped };
 }
 
 export async function startServerFromEnv(): Promise<void> {
@@ -524,34 +669,42 @@ export async function startServerFromEnv(): Promise<void> {
   );
   const app = createOpcServer(deps);
 
+  if (
+    deps.mcpGateway !== undefined &&
+    deps.artifactStore !== undefined &&
+    deps.sandboxRunner !== undefined
+  ) {
+    try {
+      const hydrated = await hydratePromotedToolsFromDb({
+        pool: deps.pool,
+        mcpGateway: deps.mcpGateway,
+        artifactStore: deps.artifactStore,
+        sandboxRunner: deps.sandboxRunner,
+      });
+      if (hydrated.hydratedCount > 0 || hydrated.skippedCount > 0) {
+        process.stdout.write(
+          `OPC OS Promoted MCP tools hydrated: ${hydrated.hydratedCount} (skipped=${hydrated.skippedCount})\n`,
+        );
+      }
+    } catch (error: unknown) {
+      const detail = error instanceof Error ? error.message : String(error);
+      process.stderr.write(
+        `Warning: Failed to hydrate promoted MCP tools on startup (${detail}); continuing\n`,
+      );
+    }
+  }
+
   const rawMcpServersJson = process.env['OPC_MCP_SERVERS_JSON']?.trim();
   if (
     rawMcpServersJson !== undefined &&
     rawMcpServersJson.length > 0 &&
     deps.externalMcpManager !== undefined
   ) {
-    let mcpConfigs: ReturnType<typeof parseExternalMcpConfigsJson> = [];
-    try {
-      mcpConfigs = parseExternalMcpConfigsJson(rawMcpServersJson);
-    } catch (error: unknown) {
-      const detail = error instanceof Error ? error.message : String(error);
-      process.stderr.write(
-        `Warning: Invalid OPC_MCP_SERVERS_JSON (${detail}); skipping startup external MCP connections\n`,
-      );
-    }
-    for (const config of mcpConfigs) {
-      try {
-        const connected = await deps.externalMcpManager.connectServer(config);
-        process.stdout.write(
-          `OPC OS External MCP connected: ${connected.serverId} (${connected.toolCount} tools)\n`,
-        );
-      } catch (error: unknown) {
-        const detail = error instanceof Error ? error.message : String(error);
-        process.stderr.write(
-          `Warning: External MCP server "${config.serverId}" failed to connect on startup (${detail}); continuing without it\n`,
-        );
-      }
-    }
+    await connectStartupExternalMcpServersFromJson({
+      pool: deps.pool,
+      externalMcpManager: deps.externalMcpManager,
+      rawMcpServersJson,
+    });
   }
 
   const shutdown = async (): Promise<void> => {

@@ -35,6 +35,8 @@ export interface ManagedMcpToolDefinition<TInput = Readonly<Record<string, unkno
   readonly outputSchema?: Readonly<Record<string, unknown>>;
   readonly defaultCostMicroUsd?: MicroUsd;
   readonly timeoutMs?: number;
+  readonly tenantVisible?: boolean;
+  readonly bindingToken?: string;
   readonly execute: (
     args: TInput,
     context: ManagedMcpToolContext,
@@ -65,6 +67,8 @@ interface InternalRegisteredTool {
   readonly sideEffect: ManagedMcpSideEffect;
   readonly defaultCostMicroUsd: MicroUsd;
   readonly timeoutMs: number | undefined;
+  readonly tenantVisible: boolean;
+  readonly bindingToken: string | undefined;
   readonly execute: (
     args: unknown,
     context: ManagedMcpToolContext,
@@ -382,7 +386,7 @@ const SANDBOX_SCRIPT_INPUT_SCHEMA = z
     inputFiles: z.record(z.string()).optional(),
     outputFilePaths: z.array(z.string().min(1)).optional(),
     env: z.record(z.string()).optional(),
-    networkMode: z.enum(['none', 'restricted']).optional(),
+    networkMode: z.literal('none').optional(),
     timeoutMs: z.number().int().positive().optional(),
   })
   .strict();
@@ -442,6 +446,7 @@ export function createSandboxScriptTool(
  */
 export class ManagedMcpGateway implements McpGatewayPort {
   readonly #tools = new Map<string, InternalRegisteredTool>();
+  readonly #companyTools = new Map<string, Map<string, InternalRegisteredTool>>();
   readonly #defaultTimeoutMs: number | undefined;
 
   constructor(options: ManagedMcpGatewayOptions = {}) {
@@ -570,6 +575,256 @@ export class ManagedMcpGateway implements McpGatewayPort {
     return typeof toolName === 'string' && this.#tools.delete(toolName);
   }
 
+  #assertCompanyId(companyId: string): string {
+    if (typeof companyId !== 'string') {
+      throw new OpcError('VALIDATION_ERROR', 'MCP companyId must be a non-empty string');
+    }
+    const normalized = companyId.trim();
+    if (normalized.length === 0) {
+      throw new OpcError('VALIDATION_ERROR', 'MCP companyId must be a non-empty string');
+    }
+    return normalized;
+  }
+
+  /**
+   * Registers a typed tool scoped exclusively to a single company tenant.
+   */
+  registerCompanyTool<TInput>(companyId: string, tool: ManagedMcpToolDefinition<TInput>): this {
+    const normalizedCompanyId = this.#assertCompanyId(companyId);
+    if (tool.name.trim().length === 0 || tool.name !== tool.name.trim()) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'MCP tool name must be non-empty without leading or trailing whitespace',
+      );
+    }
+
+    const existing = this.#companyTools.get(normalizedCompanyId);
+    if (existing?.has(tool.name)) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `MCP tool "${tool.name}" is already registered for company "${normalizedCompanyId}"`,
+        {
+          companyId: normalizedCompanyId,
+          toolName: tool.name,
+        },
+      );
+    }
+
+    const entry = this.#buildRegisteredTool(tool);
+    let scoped = existing;
+    if (scoped === undefined) {
+      scoped = new Map<string, InternalRegisteredTool>();
+      this.#companyTools.set(normalizedCompanyId, scoped);
+    }
+    scoped.set(tool.name, entry);
+    return this;
+  }
+
+  /**
+   * Validates and atomically registers or replaces a tool scoped exclusively to a single company tenant.
+   */
+  replaceCompanyTool<TInput>(companyId: string, tool: ManagedMcpToolDefinition<TInput>): this {
+    const normalizedCompanyId = this.#assertCompanyId(companyId);
+    const entry = this.#buildRegisteredTool(tool);
+    let scoped = this.#companyTools.get(normalizedCompanyId);
+    if (scoped === undefined) {
+      scoped = new Map<string, InternalRegisteredTool>();
+      this.#companyTools.set(normalizedCompanyId, scoped);
+    }
+    scoped.set(tool.name, entry);
+    return this;
+  }
+
+  #getTenantVisibleGlobalTool(toolName: string): InternalRegisteredTool | undefined {
+    const entry = this.#tools.get(toolName);
+    return entry !== undefined && entry.tenantVisible ? entry : undefined;
+  }
+
+  /**
+   * Returns whether a tool is dispatchable for the given company (company-scoped OR tenant-visible global built-in).
+   */
+  hasCompanyTool(companyId: string, toolName: string): boolean {
+    const normalizedCompanyId = this.#assertCompanyId(companyId);
+    if (typeof toolName !== 'string') {
+      return false;
+    }
+    return (
+      (this.#companyTools.get(normalizedCompanyId)?.has(toolName) ?? false) ||
+      this.#getTenantVisibleGlobalTool(toolName) !== undefined
+    );
+  }
+
+  /**
+   * Returns whether a tool is registered specifically in the given company's tenant scope.
+   */
+  hasScopedCompanyTool(companyId: string, toolName: string): boolean {
+    const normalizedCompanyId = this.#assertCompanyId(companyId);
+    if (typeof toolName !== 'string') {
+      return false;
+    }
+    return this.#companyTools.get(normalizedCompanyId)?.has(toolName) ?? false;
+  }
+
+  /**
+   * Returns the current `bindingToken` for a company-scoped tool, or `undefined` if not registered or unbound.
+   */
+  getCompanyToolBindingToken(companyId: string, toolName: string): string | undefined {
+    const normalizedCompanyId = this.#assertCompanyId(companyId);
+    if (typeof toolName !== 'string') {
+      return undefined;
+    }
+    return this.#companyTools.get(normalizedCompanyId)?.get(toolName)?.bindingToken;
+  }
+
+  /**
+   * Unregisters a tool ONLY from the given company's tenant scope (never affecting other companies or global tools).
+   */
+  unregisterCompanyTool(companyId: string, toolName: string): boolean {
+    const normalizedCompanyId = this.#assertCompanyId(companyId);
+    if (typeof toolName !== 'string') {
+      return false;
+    }
+    const scoped = this.#companyTools.get(normalizedCompanyId);
+    if (scoped === undefined) {
+      return false;
+    }
+    const deleted = scoped.delete(toolName);
+    if (scoped.size === 0) {
+      this.#companyTools.delete(normalizedCompanyId);
+    }
+    return deleted;
+  }
+
+  /**
+   * Unregisters a tool from the given company's tenant scope ONLY if its current `bindingToken`
+   * exactly matches `bindingToken` (preventing stale cleanup from deleting a newer registration).
+   */
+  unregisterCompanyToolIfTokenMatches(
+    companyId: string,
+    toolName: string,
+    bindingToken: string,
+  ): boolean {
+    const normalizedCompanyId = this.#assertCompanyId(companyId);
+    if (
+      typeof toolName !== 'string' ||
+      typeof bindingToken !== 'string' ||
+      bindingToken.length === 0
+    ) {
+      return false;
+    }
+    const scoped = this.#companyTools.get(normalizedCompanyId);
+    if (scoped === undefined) {
+      return false;
+    }
+    const existing = scoped.get(toolName);
+    if (existing === undefined || existing.bindingToken !== bindingToken) {
+      return false;
+    }
+    const deleted = scoped.delete(toolName);
+    if (scoped.size === 0) {
+      this.#companyTools.delete(normalizedCompanyId);
+    }
+    return deleted;
+  }
+
+  /**
+   * Returns whether a tool visible to the given company is a deterministic read-only T0 capability
+   * (checking company-scoped override first, then tenant-visible global built-in scope).
+   */
+  isDeterministicReadOnlyToolForCompany(companyId: string, toolName: string): boolean {
+    const normalizedCompanyId = this.#assertCompanyId(companyId);
+    if (typeof toolName !== 'string') {
+      return false;
+    }
+    const tool =
+      this.#companyTools.get(normalizedCompanyId)?.get(toolName) ??
+      this.#getTenantVisibleGlobalTool(toolName);
+    return (
+      tool !== undefined &&
+      tool.sideEffect === 'read' &&
+      tool.descriptor.idempotent === true &&
+      tool.descriptor.riskTier === 'T0'
+    );
+  }
+
+  /**
+   * Lists tenant-visible global built-in tools merged with the given company's scoped tools
+   * (company overrides same-name global tools; global tools with `tenantVisible: false` are excluded).
+   */
+  async listToolsForCompany(companyId: string): Promise<McpToolDescriptor[]> {
+    const normalizedCompanyId = this.#assertCompanyId(companyId);
+    const baseTools = (await this.listTools()).filter(
+      (descriptor) => this.#tools.get(descriptor.name)?.tenantVisible !== false,
+    );
+    const scoped = this.#companyTools.get(normalizedCompanyId);
+    if (scoped === undefined || scoped.size === 0) {
+      return baseTools;
+    }
+
+    const merged = new Map<string, McpToolDescriptor>();
+    for (const descriptor of baseTools) {
+      merged.set(descriptor.name, descriptor);
+    }
+    for (const [name, entry] of scoped.entries()) {
+      merged.set(name, entry.descriptor);
+    }
+    return Array.from(merged.values());
+  }
+
+  /**
+   * Invokes a tool within a company's tenant scope (resolving company-scoped tool first, then tenant-visible global built-in).
+   */
+  async callToolForCompany(
+    companyId: string,
+    req: McpToolCallRequest,
+    signal?: AbortSignal,
+  ): Promise<McpToolCallResult> {
+    const normalizedCompanyId = this.#assertCompanyId(companyId);
+    throwIfAborted(signal);
+
+    const tool =
+      this.#companyTools.get(normalizedCompanyId)?.get(req.toolName) ??
+      this.#getTenantVisibleGlobalTool(req.toolName);
+    if (tool === undefined) {
+      throw new OpcError('NOT_FOUND_OR_FORBIDDEN', `Unknown MCP tool: "${req.toolName}"`, {
+        callId: req.callId,
+        toolName: req.toolName,
+        companyId: normalizedCompanyId,
+      });
+    }
+
+    return this.#executeResolvedTool(tool, req, signal);
+  }
+
+  /**
+   * Returns a tenant-scoped `McpGatewayPort` adapter bound to a single company.
+   */
+  forCompany(companyId: string): McpGatewayPort & {
+    isDeterministicReadOnlyTool(toolName: string): boolean;
+    replaceTool<TInput>(tool: ManagedMcpToolDefinition<TInput>): void;
+    unregisterTool(toolName: string): boolean;
+    unregisterToolIfTokenMatches(toolName: string, bindingToken: string): boolean;
+    getToolBindingToken(toolName: string): string | undefined;
+    hasTool(toolName: string): boolean;
+  } {
+    const normalizedCompanyId = this.#assertCompanyId(companyId);
+    return {
+      listTools: () => this.listToolsForCompany(normalizedCompanyId),
+      callTool: (req, signal) => this.callToolForCompany(normalizedCompanyId, req, signal),
+      isDeterministicReadOnlyTool: (toolName) =>
+        this.isDeterministicReadOnlyToolForCompany(normalizedCompanyId, toolName),
+      replaceTool: <TInput>(tool: ManagedMcpToolDefinition<TInput>): void => {
+        this.replaceCompanyTool(normalizedCompanyId, tool);
+      },
+      unregisterTool: (toolName) => this.unregisterCompanyTool(normalizedCompanyId, toolName),
+      unregisterToolIfTokenMatches: (toolName, bindingToken) =>
+        this.unregisterCompanyToolIfTokenMatches(normalizedCompanyId, toolName, bindingToken),
+      getToolBindingToken: (toolName) =>
+        this.getCompanyToolBindingToken(normalizedCompanyId, toolName),
+      hasTool: (toolName) => this.hasCompanyTool(normalizedCompanyId, toolName),
+    };
+  }
+
   #buildRegisteredTool<TInput>(tool: ManagedMcpToolDefinition<TInput>): InternalRegisteredTool {
     if (tool.name.trim().length === 0 || tool.name !== tool.name.trim()) {
       throw new OpcError(
@@ -607,6 +862,8 @@ export class ManagedMcpGateway implements McpGatewayPort {
       sideEffect: tool.sideEffect,
       defaultCostMicroUsd,
       timeoutMs: tool.timeoutMs,
+      tenantVisible: tool.tenantVisible !== false,
+      bindingToken: tool.bindingToken,
       execute: (args, context) => tool.execute(args as TInput, context),
     };
   }
@@ -626,6 +883,14 @@ export class ManagedMcpGateway implements McpGatewayPort {
       });
     }
 
+    return this.#executeResolvedTool(tool, req, signal);
+  }
+
+  async #executeResolvedTool(
+    tool: InternalRegisteredTool,
+    req: McpToolCallRequest,
+    signal?: AbortSignal,
+  ): Promise<McpToolCallResult> {
     const parsed = tool.inputSchema.safeParse(req.arguments);
     if (!parsed.success) {
       throw new OpcError(

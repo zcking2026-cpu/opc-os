@@ -901,6 +901,7 @@ describe('Founder Desk & User/AI View Separation Integration', () => {
         modelGateway,
         mcpGateway,
         externalMcpManager,
+        trustedRawStdioCompanyId: co.companyId,
         artifactStore,
         backgroundWorkers: { enabled: false },
       });

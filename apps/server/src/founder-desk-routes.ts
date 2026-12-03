@@ -6,6 +6,7 @@ import {
   type StepStatus,
   type TaskStatus,
 } from '@opc/domain';
+import { reconcileCompanyPromotedToolsFromDb } from '@opc/evolution';
 import {
   HttpModelGateway,
   calculateModelCostMicroUsd,
@@ -19,6 +20,7 @@ import {
   type ModelMessage,
   type ModelPricing,
   type ModelTokenUsage,
+  type SandboxRunnerPort,
 } from '@opc/gateway';
 import {
   CommandBus,
@@ -88,6 +90,7 @@ export interface RegisterFounderDeskRoutesOptions {
   readonly artifactStore?: LocalArtifactStore;
   readonly mcpGateway?: ManagedMcpGateway;
   readonly externalMcpManager?: ExternalMcpManager;
+  readonly sandboxRunner?: SandboxRunnerPort;
   readonly hasMediaSandbox?: boolean;
   readonly coordinatorPrincipalId?: PrincipalId;
 }
@@ -3048,9 +3051,10 @@ interface ResolvedFocusedDeliverableContext {
 
 function summarizeExternalCapabilitiesForDesk(
   externalMcpManager: ExternalMcpManager | undefined,
+  companyId?: CompanyId,
 ): string {
   const connectedServers: readonly ExternalMcpServerView[] = (
-    externalMcpManager?.listServers() ?? []
+    externalMcpManager?.listServers(companyId) ?? []
   ).filter((server) => server.status === 'connected');
 
   if (connectedServers.length === 0) {
@@ -3274,14 +3278,48 @@ export function isHrAgentEligibleForStep(
   return true;
 }
 
+export interface ListRawGatewayToolsReconcileDeps {
+  readonly pool: Pool;
+  readonly artifactStore?: LocalArtifactStore | undefined;
+  readonly sandboxRunner?: SandboxRunnerPort | undefined;
+}
+
 export async function listRawGatewayTools(
   mcpGateway: ManagedMcpGateway | undefined,
+  companyId?: CompanyId,
+  reconcileDeps?: ListRawGatewayToolsReconcileDeps,
 ): Promise<readonly LiveToolCatalogEntry[]> {
   if (mcpGateway === undefined) {
     return DEFAULT_BASELINE_MCP_TOOLS;
   }
   try {
-    const listed = await mcpGateway.listTools();
+    if (
+      companyId !== undefined &&
+      reconcileDeps?.artifactStore !== undefined &&
+      reconcileDeps?.sandboxRunner !== undefined
+    ) {
+      try {
+        await reconcileCompanyPromotedToolsFromDb({
+          pool: reconcileDeps.pool,
+          companyId,
+          mcpGateway,
+          artifactStore: reconcileDeps.artifactStore,
+          sandboxRunner: reconcileDeps.sandboxRunner,
+        });
+      } catch (error: unknown) {
+        const pgCode =
+          typeof error === 'object' && error !== null && 'code' in error
+            ? (error as { code?: unknown }).code
+            : undefined;
+        if (pgCode !== '42P01' && pgCode !== '3F000') {
+          throw error;
+        }
+      }
+    }
+    const listed =
+      companyId !== undefined
+        ? await mcpGateway.listToolsForCompany(companyId)
+        : await mcpGateway.listTools();
     return listed.map((tool) => ({
       name: tool.name,
       riskTier: tool.riskTier,
@@ -3334,7 +3372,7 @@ export async function loadLiveCapabilityCatalogInTx(
     for (const row of capRows) {
       if (row.quarantined || !row.enabled) {
         blockedCapabilities.add(row.slug);
-      } else if (row.kind === 'Tool' || row.kind === 'Skill') {
+      } else if (row.kind === 'Tool') {
         activeRegisteredTools.push({
           name: row.slug,
           riskTier: 'T1',
@@ -3976,6 +4014,7 @@ export function registerFounderDeskRoutes(
     artifactStore,
     mcpGateway,
     externalMcpManager,
+    sandboxRunner,
     hasMediaSandbox,
     coordinatorPrincipalId,
   } = options;
@@ -5680,7 +5719,11 @@ async function filterAndProjectDiagnosticSourcesInTx(
       request.body,
       'founder desk normalize proposal body',
     );
-    const gatewayTools = await listRawGatewayTools(mcpGateway);
+    const gatewayTools = await listRawGatewayTools(mcpGateway, auth.companyId, {
+      pool,
+      artifactStore,
+      sandboxRunner,
+    });
 
     const execResult = await bus.execute<{ readonly proposal: NormalizedProposal }>({
       command: 'QueryAuthorizedView',
@@ -5756,7 +5799,11 @@ async function filterAndProjectDiagnosticSourcesInTx(
       readonly turnState: ConversationTurnState;
     }
 
-    const gatewayTools = await listRawGatewayTools(mcpGateway);
+    const gatewayTools = await listRawGatewayTools(mcpGateway, auth.companyId, {
+      pool,
+      artifactStore,
+      sandboxRunner,
+    });
     const requestedAttachmentIds = [...new Set(body.attachmentIds ?? [])];
     const sortedAttachmentIds = [...requestedAttachmentIds].sort();
     const latestInputMessage = body.messages[body.messages.length - 1]!;
@@ -7877,7 +7924,10 @@ async function filterAndProjectDiagnosticSourcesInTx(
         return await sendDegraded('admission_actors_missing');
       }
 
-      const externalCapabilitiesSummary = summarizeExternalCapabilitiesForDesk(externalMcpManager);
+      const externalCapabilitiesSummary = summarizeExternalCapabilitiesForDesk(
+        externalMcpManager,
+        auth.companyId,
+      );
       const systemPrompt = buildFounderDeskSystemPrompt({
         projection,
         verifiedExcerpts,

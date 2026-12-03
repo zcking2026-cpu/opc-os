@@ -18,6 +18,7 @@ import type {
   LocalArtifactStore,
   ManagedMcpGateway,
   ModelGatewayPort,
+  SandboxRunnerPort,
 } from '@opc/gateway';
 import {
   CommandBus,
@@ -96,6 +97,7 @@ export interface RegisterFounderThreadsRoutesOptions {
   readonly modelGateway?: ModelGatewayPort | undefined;
   readonly mcpGateway?: ManagedMcpGateway | undefined;
   readonly externalMcpManager?: ExternalMcpManager | undefined;
+  readonly sandboxRunner?: SandboxRunnerPort | undefined;
   readonly hasMediaSandbox?: boolean | undefined;
   readonly coordinatorPrincipalId?: PrincipalId | undefined;
 }
@@ -1761,7 +1763,15 @@ export function registerFounderThreadsRoutes(
   app: FastifyInstance,
   deps: RegisterFounderThreadsRoutesOptions,
 ): void {
-  const { pool, bus, artifactStore, mcpGateway, hasMediaSandbox, coordinatorPrincipalId } = deps;
+  const {
+    pool,
+    bus,
+    artifactStore,
+    mcpGateway,
+    sandboxRunner,
+    hasMediaSandbox,
+    coordinatorPrincipalId,
+  } = deps;
 
   const appendTaskThreadSystemNote = async (params: {
     readonly companyId: CompanyId;
@@ -3093,7 +3103,11 @@ export function registerFounderThreadsRoutes(
       requireHuman: true,
     });
 
-    const gatewayTools = await listRawGatewayTools(mcpGateway);
+    const gatewayTools = await listRawGatewayTools(mcpGateway, auth.companyId, {
+      pool,
+      artifactStore,
+      sandboxRunner,
+    });
     const normalizedAttachmentIds = [...new Set(body.attachmentIds ?? [])];
 
     // Step 0: Validate source message, attachments, normalize draft, and idempotently create/load opc.proposal_dispatch
@@ -4261,7 +4275,11 @@ export function registerFounderThreadsRoutes(
           readonly hrAgents: readonly LiveHrAgentCatalogEntry[];
         };
 
-    const gatewayTools = await listRawGatewayTools(mcpGateway);
+    const gatewayTools = await listRawGatewayTools(mcpGateway, auth.companyId, {
+      pool,
+      artifactStore,
+      sandboxRunner,
+    });
 
     const prep = await bus.execute<ReplanPrepOutput>({
       command: 'QueryAuthorizedView',

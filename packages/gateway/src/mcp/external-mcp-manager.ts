@@ -1,13 +1,18 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
-import { basename, isAbsolute, relative, resolve } from 'node:path';
+import { basename, isAbsolute, relative, resolve, sep } from 'node:path';
 import { createInterface, type Interface as ReadlineInterface } from 'node:readline';
 import { OpcError, type OpcErrorCode } from '@opc/shared';
 import { z } from 'zod';
 import type { FetchLike } from '../model/http-model-gateway.js';
 import type { McpToolRiskTier } from '../ports/mcp-port.js';
 import { createAbortError, throwIfAborted } from '../testing/abort.js';
-import { ManagedMcpGateway, type ManagedMcpSideEffect } from './managed-mcp-gateway.js';
+import {
+  ManagedMcpGateway,
+  type ManagedMcpSideEffect,
+  type ManagedMcpToolDefinition,
+} from './managed-mcp-gateway.js';
 
 const MCP_PROTOCOL_VERSION = '2024-11-05';
 const MCP_CLIENT_INFO = {
@@ -28,6 +33,8 @@ const KILL_GRACE_MS = 1_000;
 
 const SERVER_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
 const PROFILE_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,48}$/i;
+const COMPANY_ID_SEGMENT_PATTERN = /^[a-z0-9][a-z0-9_-]{0,127}$/i;
+const WINDOWS_RESERVED_DEVICE_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 
 const PLAYWRIGHT_SAFETY_NOTE =
   ' (Safety: never bypass CAPTCHA or anti-bot checks; pause and request human login or verification when prompted.)';
@@ -37,12 +44,39 @@ const MUTATION_TOOL_PATTERN =
 const READ_ONLY_TOOL_PATTERN =
   /\b(snapshot|screenshot|get|list|read|query|search|tabs|console|network|navigate|go back|wait)\b/;
 
+const STDIO_INHERITED_ENV_ALLOWLIST = new Set<string>([
+  'PATH',
+  'PATHEXT',
+  'SYSTEMROOT',
+  'COMSPEC',
+  'WINDIR',
+  'TEMP',
+  'TMP',
+  'TMPDIR',
+  'HOME',
+  'USERPROFILE',
+  'HOMEDRIVE',
+  'HOMEPATH',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'LANG',
+  'LC_ALL',
+  'NODE_ENV',
+  'NO_COLOR',
+  'TERM',
+  'PLAYWRIGHT_BROWSERS_PATH',
+  'XDG_CONFIG_HOME',
+  'XDG_CACHE_HOME',
+  'XDG_RUNTIME_DIR',
+]);
+
 export type ExternalMcpPreset = 'playwright-browser';
 
 export type ExternalMcpServerStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
 
 export interface StdioExternalMcpServerConfig {
   readonly serverId: string;
+  readonly companyId?: string;
   readonly displayName?: string;
   readonly transport: 'stdio';
   readonly command: string;
@@ -55,6 +89,7 @@ export interface StdioExternalMcpServerConfig {
 
 export interface HttpExternalMcpServerConfig {
   readonly serverId: string;
+  readonly companyId?: string;
   readonly displayName?: string;
   readonly transport: 'http';
   readonly url: string;
@@ -93,6 +128,7 @@ export interface ExternalMcpServerView {
 
 export interface PlaywrightBrowserMcpConfigOptions {
   readonly baseProfilesDir: string;
+  readonly companyId?: string;
   readonly serverId?: string;
   readonly displayName?: string;
   readonly profileName?: string;
@@ -164,7 +200,11 @@ function validateServerId(serverId: string): string {
 }
 
 function validateProfileName(profileName: string): string {
-  if (typeof profileName !== 'string' || !PROFILE_NAME_PATTERN.test(profileName)) {
+  if (
+    typeof profileName !== 'string' ||
+    !PROFILE_NAME_PATTERN.test(profileName) ||
+    WINDOWS_RESERVED_DEVICE_NAMES.test(profileName)
+  ) {
     throw new OpcError(
       'VALIDATION_ERROR',
       `Invalid browser profileName "${String(profileName)}": must match ${PROFILE_NAME_PATTERN.source}`,
@@ -172,6 +212,40 @@ function validateProfileName(profileName: string): string {
     );
   }
   return profileName;
+}
+
+function normalizeOptionalCompanyId(companyId?: string): string | null {
+  if (companyId === undefined) {
+    return null;
+  }
+  if (typeof companyId !== 'string') {
+    throw new OpcError('VALIDATION_ERROR', 'External MCP companyId must be a non-empty string');
+  }
+  const normalized = companyId.trim();
+  if (normalized.length === 0) {
+    throw new OpcError('VALIDATION_ERROR', 'External MCP companyId must be a non-empty string');
+  }
+  return normalized;
+}
+
+function validateCompanyIdSegment(companyId: string): string {
+  const normalized = normalizeOptionalCompanyId(companyId);
+  if (
+    normalized === null ||
+    !COMPANY_ID_SEGMENT_PATTERN.test(normalized) ||
+    WINDOWS_RESERVED_DEVICE_NAMES.test(normalized)
+  ) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      `Invalid browser MCP companyId "${String(companyId)}": must match ${COMPANY_ID_SEGMENT_PATTERN.source}`,
+      { companyId },
+    );
+  }
+  return normalized;
+}
+
+function buildServerKey(serverId: string, companyId: string | null): string {
+  return companyId !== null ? `${companyId}::${serverId}` : serverId;
 }
 
 function validateHttpUrl(rawUrl: string, label: string): string {
@@ -514,6 +588,8 @@ export function buildPlaywrightBrowserMcpConfig(
 
   const serverId = validateServerId(options.serverId ?? 'browser');
   const profileName = validateProfileName(options.profileName ?? 'default');
+  const safeCompanyId =
+    options.companyId !== undefined ? validateCompanyIdSegment(options.companyId) : undefined;
   const browser = options.browser ?? 'chrome';
   if (browser !== 'chrome' && browser !== 'msedge') {
     throw new OpcError(
@@ -524,13 +600,25 @@ export function buildPlaywrightBrowserMcpConfig(
   }
 
   const resolvedBase = resolve(options.baseProfilesDir);
-  const profileDir = resolve(resolvedBase, profileName);
+  const profileDir =
+    safeCompanyId !== undefined
+      ? resolve(resolvedBase, safeCompanyId, profileName)
+      : resolve(resolvedBase, profileName);
   const rel = relative(resolvedBase, profileDir);
-  if (rel.startsWith('..') || isAbsolute(rel)) {
+  if (
+    rel === '' ||
+    rel === '..' ||
+    rel.startsWith(`..${sep}`) ||
+    rel.startsWith('../') ||
+    isAbsolute(rel)
+  ) {
     throw new OpcError(
       'VALIDATION_ERROR',
       `Resolved browser profileDir escapes baseProfilesDir`,
-      { profileName },
+      {
+        profileName,
+        ...(safeCompanyId !== undefined ? { companyId: safeCompanyId } : {}),
+      },
     );
   }
 
@@ -539,6 +627,7 @@ export function buildPlaywrightBrowserMcpConfig(
 
   return {
     serverId,
+    ...(safeCompanyId !== undefined ? { companyId: safeCompanyId } : {}),
     displayName,
     transport: 'stdio',
     command,
@@ -553,6 +642,49 @@ export function buildPlaywrightBrowserMcpConfig(
     preset: 'playwright-browser',
     profileDir,
   };
+}
+
+function buildSanitizedStdioEnv(
+  explicitEnv?: Readonly<Record<string, string>>,
+): Record<string, string> {
+  const sanitized: Record<string, string> = {};
+  const isWin32 = process.platform === 'win32';
+
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined) {
+      continue;
+    }
+    const allowed = isWin32
+      ? STDIO_INHERITED_ENV_ALLOWLIST.has(key.toUpperCase())
+      : STDIO_INHERITED_ENV_ALLOWLIST.has(key);
+    if (allowed) {
+      sanitized[key] = value;
+    }
+  }
+
+  if (explicitEnv !== undefined) {
+    for (const [key, value] of Object.entries(explicitEnv)) {
+      if (
+        typeof value !== 'string' ||
+        key === '__proto__' ||
+        key === 'constructor' ||
+        key === 'prototype'
+      ) {
+        continue;
+      }
+      if (isWin32) {
+        const upperKey = key.toUpperCase();
+        for (const existingKey of Object.keys(sanitized)) {
+          if (existingKey !== key && existingKey.toUpperCase() === upperKey) {
+            delete sanitized[existingKey];
+          }
+        }
+      }
+      sanitized[key] = value;
+    }
+  }
+
+  return sanitized;
 }
 
 interface PendingJsonRpcRequest {
@@ -595,14 +727,14 @@ export class StdioMcpTransport implements ExternalMcpTransport {
       DEFAULT_CALL_TIMEOUT_MS;
     this.#useCmdWrapper = requiresWindowsCmdWrapper(command);
 
-    const env = options.env !== undefined ? { ...process.env, ...options.env } : process.env;
+    const env = buildSanitizedStdioEnv(options.env);
 
     this.#exitPromise = new Promise<void>((resolveExit) => {
       this.#resolveExit = resolveExit;
     });
 
     if (this.#useCmdWrapper) {
-      const comSpec = process.env['ComSpec'] ?? 'cmd.exe';
+      const comSpec = process.env['ComSpec'] ?? process.env['COMSPEC'] ?? 'cmd.exe';
       const cmdLine = buildWindowsCmdLine(command, args);
       this.#child = spawn(comSpec, ['/d', '/s', '/c', cmdLine], {
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -1324,7 +1456,9 @@ export class HttpMcpTransport implements ExternalMcpTransport {
 }
 
 interface ManagedServerEntry {
+  readonly companyId: string | null;
   readonly serverId: string;
+  readonly bindingToken: string;
   readonly displayName: string;
   readonly transportKind: 'stdio' | 'http';
   readonly preset: 'playwright-browser' | null;
@@ -1365,12 +1499,37 @@ export class ExternalMcpManager {
     return this.#browserProfilesBaseDir;
   }
 
-  listServers(): readonly ExternalMcpServerView[] {
-    return Array.from(this.#servers.values(), (entry) => this.#toServerView(entry));
+  listServers(companyId?: string): readonly ExternalMcpServerView[] {
+    const normalizedCompanyId = normalizeOptionalCompanyId(companyId);
+    const views: ExternalMcpServerView[] = [];
+    for (const entry of this.#servers.values()) {
+      if (entry.companyId === normalizedCompanyId) {
+        views.push(this.#toServerView(entry));
+      }
+    }
+    return views;
   }
 
-  async connectServer(config: ExternalMcpServerConfig): Promise<ExternalMcpServerView> {
+  async connectServer(
+    config: ExternalMcpServerConfig,
+    companyId?: string,
+  ): Promise<ExternalMcpServerView> {
     const serverId = validateServerId(config.serverId);
+    const explicitCompanyId = normalizeOptionalCompanyId(companyId);
+    const configCompanyId = normalizeOptionalCompanyId(config.companyId);
+    if (
+      explicitCompanyId !== null &&
+      configCompanyId !== null &&
+      explicitCompanyId !== configCompanyId
+    ) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `External MCP server "${serverId}" companyId mismatch between config and caller scope`,
+        { serverId },
+      );
+    }
+    const normalizedCompanyId = explicitCompanyId ?? configCompanyId;
+    const serverKey = buildServerKey(serverId, normalizedCompanyId);
     const configuredTimeoutMs = validateTimeoutMs(config.timeoutMs, 'External MCP timeoutMs');
     const preset: ExternalMcpPreset | null = config.preset ?? null;
 
@@ -1403,14 +1562,16 @@ export class ExternalMcpManager {
       throw new OpcError('VALIDATION_ERROR', 'Unsupported External MCP transport');
     }
 
-    // Cleanly disconnect any existing connection for the same serverId before reconnecting.
-    if (this.#servers.has(serverId)) {
-      await this.disconnectServer(serverId);
+    // Cleanly disconnect any existing connection for the same (companyId, serverId) before reconnecting.
+    if (this.#servers.has(serverKey)) {
+      await this.#disconnectServerByKey(serverKey);
     }
 
     const displayName = config.displayName?.trim() || serverId;
     const entry: ManagedServerEntry = {
+      companyId: normalizedCompanyId,
       serverId,
+      bindingToken: `ext-mcp:${randomUUID()}`,
       displayName,
       transportKind: config.transport,
       preset,
@@ -1427,7 +1588,7 @@ export class ExternalMcpManager {
       disconnecting: false,
     };
 
-    this.#servers.set(serverId, entry);
+    this.#servers.set(serverKey, entry);
 
     const connectTimeoutMs =
       configuredTimeoutMs ??
@@ -1452,11 +1613,19 @@ export class ExternalMcpManager {
           ...(config.env !== undefined ? { env: config.env } : {}),
           timeoutMs: callTimeoutMs,
           onUnexpectedExit: (reason, exitCode) => {
-            if (entry.disconnecting || this.#servers.get(serverId) !== entry) {
+            if (entry.disconnecting || this.#servers.get(serverKey) !== entry) {
               return;
             }
             for (const toolName of entry.registeredToolNames) {
-              this.#mcpGateway.unregisterTool(toolName);
+              if (entry.companyId !== null) {
+                this.#mcpGateway.unregisterCompanyToolIfTokenMatches(
+                  entry.companyId,
+                  toolName,
+                  entry.bindingToken,
+                );
+              } else {
+                this.#mcpGateway.unregisterTool(toolName);
+              }
             }
             entry.registeredToolNames = [];
             entry.tools = [];
@@ -1478,6 +1647,14 @@ export class ExternalMcpManager {
 
       await transport.initialize({ timeoutMs: connectTimeoutMs });
       const remoteTools = await transport.listTools({ timeoutMs: connectTimeoutMs });
+
+      if (entry.disconnecting || this.#servers.get(serverKey) !== entry) {
+        throw new OpcError(
+          'UNKNOWN_EXTERNAL_EFFECT',
+          `External MCP server "${serverId}" was disconnected while connecting`,
+          { serverId },
+        );
+      }
 
       const activeTransport = transport;
       const toolSummaries: ExternalMcpToolSummary[] = [];
@@ -1506,7 +1683,7 @@ export class ExternalMcpManager {
             ? remoteTool.inputSchema
             : { type: 'object', properties: {}, additionalProperties: true };
 
-        this.#mcpGateway.replaceTool({
+        const toolDef: ManagedMcpToolDefinition<Record<string, unknown>> = {
           name: namespacedName,
           description,
           inputSchema: RAW_TOOL_ARGS_SCHEMA,
@@ -1522,7 +1699,31 @@ export class ExternalMcpManager {
             });
             return normalizeRemoteToolCallOutput(rawCallResult);
           },
-        });
+        };
+
+        if (normalizedCompanyId !== null) {
+          if (
+            this.#mcpGateway.hasScopedCompanyTool(normalizedCompanyId, namespacedName) &&
+            this.#mcpGateway.getCompanyToolBindingToken(normalizedCompanyId, namespacedName) !==
+              entry.bindingToken
+          ) {
+            throw new OpcError(
+              'CONFLICT_CAS',
+              `External MCP tool "${namespacedName}" conflicts with an existing binding owned by another capability or server`,
+              {
+                companyId: normalizedCompanyId,
+                serverId,
+                toolName: namespacedName,
+              },
+            );
+          }
+          this.#mcpGateway.replaceCompanyTool(normalizedCompanyId, {
+            ...toolDef,
+            bindingToken: entry.bindingToken,
+          });
+        } else {
+          this.#mcpGateway.replaceTool({ ...toolDef, tenantVisible: false });
+        }
 
         entry.registeredToolNames.push(namespacedName);
         toolSummaries.push({
@@ -1543,7 +1744,15 @@ export class ExternalMcpManager {
     } catch (err: unknown) {
       entry.disconnecting = true;
       for (const toolName of entry.registeredToolNames) {
-        this.#mcpGateway.unregisterTool(toolName);
+        if (normalizedCompanyId !== null) {
+          this.#mcpGateway.unregisterCompanyToolIfTokenMatches(
+            normalizedCompanyId,
+            toolName,
+            entry.bindingToken,
+          );
+        } else {
+          this.#mcpGateway.unregisterTool(toolName);
+        }
       }
       entry.registeredToolNames = [];
       entry.tools = [];
@@ -1561,40 +1770,30 @@ export class ExternalMcpManager {
     }
   }
 
-  async disconnectServer(serverId: string): Promise<{ readonly removedToolsCount: number }> {
-    const entry = this.#servers.get(serverId);
+  async disconnectServer(
+    serverId: string,
+    companyId?: string,
+  ): Promise<{ readonly removedToolsCount: number }> {
+    const normalizedCompanyId = normalizeOptionalCompanyId(companyId);
+    if (typeof serverId !== 'string') {
+      return { removedToolsCount: 0 };
+    }
+    const entry = this.#getOwnedEntry(serverId, normalizedCompanyId);
     if (entry === undefined) {
       return { removedToolsCount: 0 };
     }
 
-    entry.disconnecting = true;
-    this.#servers.delete(serverId);
-
-    let removedToolsCount = 0;
-    for (const toolName of entry.registeredToolNames) {
-      if (this.#mcpGateway.unregisterTool(toolName)) {
-        removedToolsCount += 1;
-      }
-    }
-    entry.registeredToolNames = [];
-    entry.tools = [];
-
-    const transport = entry.transport;
-    entry.transport = undefined;
-    entry.status = 'disconnected';
-    if (transport !== undefined) {
-      await transport.close().catch(() => {});
-    }
-
-    return { removedToolsCount };
+    return this.#disconnectServerByKey(buildServerKey(entry.serverId, entry.companyId));
   }
 
   async openBrowserLoginUrl(
     serverId: string,
     url: string,
+    companyId?: string,
   ): Promise<{ readonly serverId: string; readonly url: string; readonly toolName: string }> {
+    const normalizedCompanyId = normalizeOptionalCompanyId(companyId);
     const validatedUrl = validateHttpUrl(url, 'Browser login url');
-    const entry = this.#servers.get(serverId);
+    const entry = this.#getOwnedEntry(serverId, normalizedCompanyId);
     if (entry === undefined || entry.status !== 'connected') {
       throw new OpcError(
         'NOT_FOUND_OR_FORBIDDEN',
@@ -1619,11 +1818,15 @@ export class ExternalMcpManager {
       );
     }
 
-    const result = await this.#mcpGateway.callTool({
+    const callRequest = {
       callId: `mcp-login-${serverId}-${Date.now()}`,
       toolName: navTool.name,
       arguments: { url: validatedUrl },
-    });
+    };
+    const result =
+      normalizedCompanyId !== null
+        ? await this.#mcpGateway.callToolForCompany(normalizedCompanyId, callRequest)
+        : await this.#mcpGateway.callTool(callRequest);
 
     if (result.isError || result.output['isError'] === true) {
       const errorDetail =
@@ -1646,9 +1849,67 @@ export class ExternalMcpManager {
     };
   }
 
+  async disconnectAll(): Promise<void> {
+    const serverKeys = Array.from(this.#servers.keys());
+    await Promise.allSettled(serverKeys.map((key) => this.#disconnectServerByKey(key)));
+  }
+
   async closeAll(): Promise<void> {
-    const serverIds = Array.from(this.#servers.keys());
-    await Promise.allSettled(serverIds.map((id) => this.disconnectServer(id)));
+    await this.disconnectAll();
+  }
+
+  #getOwnedEntry(
+    serverId: string,
+    normalizedCompanyId: string | null,
+  ): ManagedServerEntry | undefined {
+    const serverKey = buildServerKey(serverId, normalizedCompanyId);
+    const entry = this.#servers.get(serverKey);
+    if (
+      entry === undefined ||
+      entry.companyId !== normalizedCompanyId ||
+      entry.serverId !== serverId
+    ) {
+      return undefined;
+    }
+    return entry;
+  }
+
+  async #disconnectServerByKey(
+    serverKey: string,
+  ): Promise<{ readonly removedToolsCount: number }> {
+    const entry = this.#servers.get(serverKey);
+    if (entry === undefined) {
+      return { removedToolsCount: 0 };
+    }
+
+    entry.disconnecting = true;
+    this.#servers.delete(serverKey);
+
+    let removedToolsCount = 0;
+    for (const toolName of entry.registeredToolNames) {
+      const removed =
+        entry.companyId !== null
+          ? this.#mcpGateway.unregisterCompanyToolIfTokenMatches(
+              entry.companyId,
+              toolName,
+              entry.bindingToken,
+            )
+          : this.#mcpGateway.unregisterTool(toolName);
+      if (removed) {
+        removedToolsCount += 1;
+      }
+    }
+    entry.registeredToolNames = [];
+    entry.tools = [];
+
+    const transport = entry.transport;
+    entry.transport = undefined;
+    entry.status = 'disconnected';
+    if (transport !== undefined) {
+      await transport.close().catch(() => {});
+    }
+
+    return { removedToolsCount };
   }
 
   #toServerView(entry: ManagedServerEntry): ExternalMcpServerView {
@@ -1673,6 +1934,7 @@ export class ExternalMcpManager {
 const STDIO_CONFIG_SCHEMA = z
   .object({
     serverId: z.string().regex(SERVER_ID_PATTERN, 'Invalid serverId'),
+    companyId: z.string().trim().min(1).optional(),
     displayName: z.string().min(1).optional(),
     transport: z.literal('stdio'),
     command: z.string().trim().min(1),
@@ -1687,6 +1949,7 @@ const STDIO_CONFIG_SCHEMA = z
 const HTTP_CONFIG_SCHEMA = z
   .object({
     serverId: z.string().regex(SERVER_ID_PATTERN, 'Invalid serverId'),
+    companyId: z.string().trim().min(1).optional(),
     displayName: z.string().min(1).optional(),
     transport: z.literal('http'),
     url: z.string().trim().min(1),
@@ -1735,7 +1998,7 @@ export function parseExternalMcpConfigsJson(raw: string): readonly ExternalMcpSe
   }
 
   const configs: ExternalMcpServerConfig[] = [];
-  const seenIds = new Set<string>();
+  const seenKeys = new Set<string>();
 
   for (let i = 0; i < rawList.length; i += 1) {
     const validated = EXTERNAL_MCP_CONFIG_SCHEMA.safeParse(rawList[i]);
@@ -1748,14 +2011,18 @@ export function parseExternalMcpConfigsJson(raw: string): readonly ExternalMcpSe
     }
 
     const item = validated.data;
-    if (seenIds.has(item.serverId)) {
+    const serverKey = buildServerKey(item.serverId, item.companyId ?? null);
+    if (seenKeys.has(serverKey)) {
       throw new OpcError(
         'VALIDATION_ERROR',
         `Duplicate External MCP serverId "${item.serverId}" in config JSON`,
-        { serverId: item.serverId },
+        {
+          serverId: item.serverId,
+          ...(item.companyId !== undefined ? { companyId: item.companyId } : {}),
+        },
       );
     }
-    seenIds.add(item.serverId);
+    seenKeys.add(serverKey);
 
     if (item.transport === 'stdio') {
       validateSpawnCommand(item.command, `configs[${i}].command`);
@@ -1764,6 +2031,7 @@ export function parseExternalMcpConfigsJson(raw: string): readonly ExternalMcpSe
       }
       configs.push({
         serverId: item.serverId,
+        ...(item.companyId !== undefined ? { companyId: item.companyId } : {}),
         transport: 'stdio',
         command: item.command,
         ...(item.displayName !== undefined ? { displayName: item.displayName } : {}),
@@ -1777,6 +2045,7 @@ export function parseExternalMcpConfigsJson(raw: string): readonly ExternalMcpSe
       const normalizedUrl = validateHttpUrl(item.url, `configs[${i}].url`);
       configs.push({
         serverId: item.serverId,
+        ...(item.companyId !== undefined ? { companyId: item.companyId } : {}),
         transport: 'http',
         url: normalizedUrl,
         ...(item.displayName !== undefined ? { displayName: item.displayName } : {}),

@@ -2743,7 +2743,8 @@ export async function recordAttemptOutcome(
         }
         const executionRevoked =
           tx.actor.kind === 'agent' &&
-          (tx.actor.agentLifecycle === 'SUSPENDED' ||
+          (tx.actor.agentLifecycle === 'CREATED' ||
+            tx.actor.agentLifecycle === 'SUSPENDED' ||
             tx.actor.agentLifecycle === 'QUARANTINED' ||
             tx.actor.agentLifecycle === 'RETIRED');
         const preAuth = evaluateCommandAuthorization({
@@ -2765,6 +2766,26 @@ export async function recordAttemptOutcome(
           },
         });
         if (!preAuth.allowed) {
+          if (
+            preAuth.code === 'FORBIDDEN' &&
+            executionRevoked &&
+            preAuth.reason ===
+              'Command CommitAction is not permitted after execution capability revocation'
+          ) {
+            tx.recordPostRollbackDeniedAudit?.({
+              companyId: tx.companyId,
+              principalId: tx.actor.principalId,
+              operation: 'CommitAction',
+              targetType: 'principal',
+              targetId: tx.actor.principalId,
+              reason: preAuth.reason,
+              metadata: {
+                executionRevoked: true,
+                agentLifecycle: tx.actor.agentLifecycle,
+                dispatchAttemptId: validAttemptId,
+              },
+            });
+          }
           throw new OpcError(preAuth.code, preAuth.reason);
         }
         throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Dispatch attempt not found or access denied');

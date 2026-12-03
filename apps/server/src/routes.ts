@@ -2,7 +2,12 @@ import { timingSafeEqual } from 'node:crypto';
 import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { extname, isAbsolute, relative, resolve } from 'node:path';
-import { TASK_STATUSES, hasActiveGrant, type TaskStatus } from '@opc/domain';
+import {
+  TASK_STATUSES,
+  hasActiveGrant,
+  type ActionIntentStatus,
+  type TaskStatus,
+} from '@opc/domain';
 import type {
   ComputeWorkerTerminationVerifierPort,
   ExperimentArmRunnerPort,
@@ -36,6 +41,7 @@ import {
   parseTimestampColumn,
   rearmCompany,
   readEvents,
+  reconcileFact,
   setQuotaPolicy,
   stopCompany,
   transitionTask,
@@ -59,12 +65,17 @@ import {
   approvalId,
   companyId,
   envelopeId,
+  leaseId,
   orgId,
   principalId,
+  runId,
   stepId,
   taskId,
+  type ActionId,
   type CompanyId,
+  type LeaseId,
   type PrincipalId,
+  type RunId,
   type StepId,
   type TaskId,
 } from '@opc/shared';
@@ -90,6 +101,7 @@ import { registerFounderThreadsRoutes } from './founder-threads-routes.js';
 import {
   UUID_PARAM_SCHEMA,
   parseWithZod,
+  positiveIntQuerySchema,
   resolveIdempotencyKey,
   serializeJsonSafe,
 } from './http-utils.js';
@@ -162,6 +174,7 @@ export interface RegisterOpcRoutesOptions {
   readonly fallbackModelGateway?: ModelGatewayPort;
   readonly mcpGateway?: ManagedMcpGateway;
   readonly externalMcpManager?: ExternalMcpManager;
+  readonly trustedRawStdioCompanyId?: CompanyId;
   readonly sandboxRunner?: SandboxRunnerPort;
   readonly codingRuntime?: SandboxedCodingRuntimeAdapter;
   readonly artifactStore?: LocalArtifactStore;
@@ -252,6 +265,74 @@ const APPROVE_ACTION_BODY_SCHEMA = z
     message: 'Either expectedParamsHash or reviewRef is required',
     path: ['expectedParamsHash'],
   });
+
+export type ReconcilableAttemptStatus = 'UNKNOWN' | 'HANDOFF_MARKED' | 'ACKNOWLEDGED';
+
+export interface ReconcilableActionAttemptView {
+  readonly dispatchAttemptId: string;
+  readonly actionIntentId: ActionId;
+  readonly taskId: TaskId;
+  readonly stepId: StepId;
+  readonly runId: RunId;
+  readonly leaseId: LeaseId;
+  readonly producerPrincipalId: PrincipalId;
+  readonly requesterPrincipalId: PrincipalId;
+  readonly capabilityRef: string;
+  readonly businessKey: string;
+  readonly targetRef: string;
+  readonly attemptStatus: ReconcilableAttemptStatus;
+  readonly intentStatus: ActionIntentStatus;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+const RECONCILABLE_ATTEMPT_STATUSES = [
+  'UNKNOWN',
+  'HANDOFF_MARKED',
+  'ACKNOWLEDGED',
+] as const;
+
+const LIST_RECONCILABLE_ACTIONS_QUERY_SCHEMA = z
+  .object({
+    status: z.enum(RECONCILABLE_ATTEMPT_STATUSES).optional(),
+    limit: positiveIntQuerySchema(200).optional(),
+  })
+  .strict();
+
+const DISPATCH_ATTEMPT_ID_PARAM_SCHEMA = z
+  .object({
+    dispatchAttemptId: z.string().uuid(),
+  })
+  .strict();
+
+const RECONCILE_FACT_BODY_SCHEMA = z
+  .object({
+    resolvedAttemptStatus: z.enum(['EFFECT_CONFIRMED', 'NO_EFFECT']),
+    resolvedIntentStatus: z
+      .enum(['SUCCEEDED', 'FAILED', 'RETRY_READY', 'MANUAL_REVIEW'])
+      .optional(),
+    evidenceRef: z.string().trim().min(1),
+    notes: z.string().trim().min(1).optional(),
+    providerAccount: z.string().trim().min(1).optional(),
+    receiptKey: z.string().trim().min(1).optional(),
+    evidence: z.record(z.unknown()).optional(),
+    releaseReservationOnNoEffect: z.boolean().optional(),
+    idempotencyKey: z.string().trim().min(1).optional(),
+  })
+  .strict();
+
+function extractActionTargetRef(params: unknown, businessKey: string): string {
+  if (typeof params === 'object' && params !== null && !Array.isArray(params)) {
+    const rec = params as Record<string, unknown>;
+    for (const key of ['targetRef', 'target', 'url', 'endpoint', 'recipient']) {
+      const val = rec[key];
+      if (typeof val === 'string' && val.trim().length > 0) {
+        return val.trim();
+      }
+    }
+  }
+  return businessKey;
+}
 
 const SET_QUOTA_BODY_SCHEMA = z.object({
   expectedVersion: z.number().int().positive(),
@@ -399,6 +480,7 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
     fallbackModelGateway,
     mcpGateway,
     externalMcpManager,
+    trustedRawStdioCompanyId,
     sandboxRunner,
     codingRuntime,
     artifactStore,
@@ -909,7 +991,11 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
     const hasT0Step = body.steps.some((step) => resolveStepEffectiveTier(step) === 'T0');
     let extraT0ToolValidators: ReadonlyMap<string, T0ToolArgValidator> | undefined;
     if (hasT0Step) {
-      const gatewayTools = await listRawGatewayTools(mcpGateway);
+      const gatewayTools = await listRawGatewayTools(mcpGateway, auth.companyId, {
+        pool,
+        artifactStore,
+        sandboxRunner,
+      });
       const toolMap = new Map<string, LiveToolCatalogEntry>(
         gatewayTools.map((tool) => [tool.name, tool]),
       );
@@ -1390,6 +1476,177 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
     });
   });
 
+  // GET /api/actions/reconcilable — Operator view of UNKNOWN / HANDOFF_MARKED / ACKNOWLEDGED attempts
+  app.get('/api/actions/reconcilable', async (request, reply) => {
+    const auth = await authenticateBearerRequest(pool, request);
+    const query = parseWithZod(
+      LIST_RECONCILABLE_ACTIONS_QUERY_SCHEMA,
+      request.query,
+      'reconcilable actions query',
+    );
+    const limit = query.limit ?? 50;
+
+    const execResult = await bus.execute<readonly ReconcilableActionAttemptView[]>({
+      command: 'QueryAuthorizedView',
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      payload: {
+        view: 'ListReconcilableActionAttempts',
+        status: query.status ?? null,
+        limit,
+      },
+      handler: async (tx) => {
+        const rows = (
+          await tx.client.query<{
+            readonly dispatch_attempt_id: string;
+            readonly action_intent_id: string;
+            readonly task_id: string;
+            readonly step_id: string;
+            readonly run_id: string;
+            readonly lease_id: string;
+            readonly producer_principal_id: string;
+            readonly requester_principal_id: string;
+            readonly capability_ref: string;
+            readonly business_key: string;
+            readonly params_json: unknown;
+            readonly attempt_status: ReconcilableAttemptStatus;
+            readonly intent_status: ActionIntentStatus;
+            readonly created_at: Date | string;
+            readonly updated_at: Date | string;
+          }>(
+            query.status !== undefined
+              ? `SELECT
+                   da.id AS dispatch_attempt_id,
+                   da.action_intent_id,
+                   da.task_id,
+                   da.step_id,
+                   da.run_id,
+                   da.lease_id,
+                   da.producer_principal_id,
+                   ai.requester_principal_id,
+                   ai.capability_ref,
+                   ai.business_key,
+                   ai.params_json,
+                   da.status AS attempt_status,
+                   ai.status AS intent_status,
+                   da.created_at,
+                   da.updated_at
+                 FROM opc.dispatch_attempt da
+                 JOIN opc.action_intent ai
+                   ON ai.company_id = da.company_id
+                  AND ai.id = da.action_intent_id
+                 WHERE da.company_id = $1
+                   AND da.status = $2
+                 ORDER BY da.created_at DESC, da.id DESC
+                 LIMIT $3`
+              : `SELECT
+                   da.id AS dispatch_attempt_id,
+                   da.action_intent_id,
+                   da.task_id,
+                   da.step_id,
+                   da.run_id,
+                   da.lease_id,
+                   da.producer_principal_id,
+                   ai.requester_principal_id,
+                   ai.capability_ref,
+                   ai.business_key,
+                   ai.params_json,
+                   da.status AS attempt_status,
+                   ai.status AS intent_status,
+                   da.created_at,
+                   da.updated_at
+                 FROM opc.dispatch_attempt da
+                 JOIN opc.action_intent ai
+                   ON ai.company_id = da.company_id
+                  AND ai.id = da.action_intent_id
+                 WHERE da.company_id = $1
+                   AND da.status IN ('UNKNOWN', 'HANDOFF_MARKED', 'ACKNOWLEDGED')
+                 ORDER BY da.created_at DESC, da.id DESC
+                 LIMIT $2`,
+            query.status !== undefined ? [tx.companyId, query.status, limit] : [tx.companyId, limit],
+          )
+        ).rows;
+
+        const attempts: ReconcilableActionAttemptView[] = rows.map((row) => ({
+          dispatchAttemptId: row.dispatch_attempt_id,
+          actionIntentId: actionId(row.action_intent_id),
+          taskId: taskId(row.task_id),
+          stepId: stepId(row.step_id),
+          runId: runId(row.run_id),
+          leaseId: leaseId(row.lease_id),
+          producerPrincipalId: principalId(row.producer_principal_id),
+          requesterPrincipalId: principalId(row.requester_principal_id),
+          capabilityRef: row.capability_ref,
+          businessKey: row.business_key,
+          targetRef: extractActionTargetRef(row.params_json, row.business_key),
+          attemptStatus: row.attempt_status,
+          intentStatus: row.intent_status,
+          createdAt: parseTimestampColumn(row.created_at, 'dispatch_attempt.created_at').iso,
+          updatedAt: parseTimestampColumn(row.updated_at, 'dispatch_attempt.updated_at').iso,
+        }));
+
+        return {
+          result: attempts,
+          targetType: 'company',
+          targetId: tx.companyId,
+          auditSummary: `Listed ${attempts.length} reconcilable action dispatch attempt(s)`,
+        };
+      },
+    });
+
+    return await reply.code(200).send({
+      attempts: execResult.result,
+    });
+  });
+
+  // POST /api/actions/attempts/:dispatchAttemptId/reconcile (+ alias /api/actions/:dispatchAttemptId/reconcile)
+  const handleReconcileActionAttempt = async (
+    request: FastifyRequest,
+    reply: FastifyReply,
+  ): Promise<FastifyReply> => {
+    const auth = await authenticateBearerRequest(pool, request);
+    const params = parseWithZod(
+      DISPATCH_ATTEMPT_ID_PARAM_SCHEMA,
+      request.params,
+      'dispatchAttemptId param',
+    );
+    const body = parseWithZod(
+      RECONCILE_FACT_BODY_SCHEMA,
+      request.body,
+      'reconcile action attempt body',
+    );
+    const idempotencyKey = resolveIdempotencyKey(body.idempotencyKey, request);
+
+    const execResult = await reconcileFact(bus, {
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      dispatchAttemptId: params.dispatchAttemptId,
+      resolvedAttemptStatus: body.resolvedAttemptStatus,
+      ...(body.resolvedIntentStatus !== undefined
+        ? { resolvedIntentStatus: body.resolvedIntentStatus }
+        : {}),
+      evidenceRef: body.evidenceRef,
+      ...(body.notes !== undefined ? { notes: body.notes } : {}),
+      ...(body.providerAccount !== undefined ? { providerAccount: body.providerAccount } : {}),
+      ...(body.receiptKey !== undefined ? { receiptKey: body.receiptKey } : {}),
+      ...(body.evidence !== undefined ? { evidence: body.evidence } : {}),
+      ...(body.releaseReservationOnNoEffect !== undefined
+        ? { releaseReservationOnNoEffect: body.releaseReservationOnNoEffect }
+        : {}),
+      idempotencyKey,
+    });
+
+    return await reply.code(200).send(
+      serializeJsonSafe({
+        ...execResult.result,
+        commandId: execResult.commandId,
+        replayed: execResult.replayed,
+      }),
+    );
+  };
+  app.post('/api/actions/attempts/:dispatchAttemptId/reconcile', handleReconcileActionAttempt);
+  app.post('/api/actions/:dispatchAttemptId/reconcile', handleReconcileActionAttempt);
+
   // PUT /api/quota
   app.put('/api/quota', async (request, reply) => {
     const auth = await authenticateBearerRequest(pool, request);
@@ -1668,6 +1925,7 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
     ...(artifactStore !== undefined ? { artifactStore } : {}),
     ...(mcpGateway !== undefined ? { mcpGateway } : {}),
     ...(externalMcpManager !== undefined ? { externalMcpManager } : {}),
+    ...(sandboxRunner !== undefined ? { sandboxRunner } : {}),
     ...(sandboxRunner !== undefined ? { hasMediaSandbox: true } : {}),
     ...(coordinatorPrincipalId !== undefined ? { coordinatorPrincipalId } : {}),
   });
@@ -1680,6 +1938,7 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
     ...(modelGateway !== undefined ? { modelGateway } : {}),
     ...(mcpGateway !== undefined ? { mcpGateway } : {}),
     ...(externalMcpManager !== undefined ? { externalMcpManager } : {}),
+    ...(sandboxRunner !== undefined ? { sandboxRunner } : {}),
     ...(sandboxRunner !== undefined ? { hasMediaSandbox: true } : {}),
     ...(coordinatorPrincipalId !== undefined ? { coordinatorPrincipalId } : {}),
   });
@@ -1690,6 +1949,9 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
     bus,
     ...(mcpGateway !== undefined ? { mcpGateway } : {}),
     ...(externalMcpManager !== undefined ? { externalMcpManager } : {}),
+    ...(artifactStore !== undefined ? { artifactStore } : {}),
+    ...(sandboxRunner !== undefined ? { sandboxRunner } : {}),
+    ...(trustedRawStdioCompanyId !== undefined ? { trustedRawStdioCompanyId } : {}),
   });
 
   // Phase 2 M2 Organization, LCA Routing, Mailbox, Handoffs & Dynamic HR endpoints
