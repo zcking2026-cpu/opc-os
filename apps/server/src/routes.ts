@@ -946,7 +946,24 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
           );
         }
         const toolArgs = extractEffectiveToolArgsFromStepInput(step.input);
-        const schemaCheck = validateT0ToolArguments(resolvedToolName, toolArgs, descriptor);
+        if (
+          resolvedToolName === 'text.analyze_sources' &&
+          Object.hasOwn(toolArgs, 'attachmentIds') &&
+          toolArgs['attachmentIds'] !== undefined
+        ) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            'Raw task creation (POST /api/tasks) does not bind attachments; provide inline "sources" for text.analyze_sources',
+            {
+              stepKey: step.stepKey,
+              toolName: resolvedToolName,
+              invalidFields: ['attachmentIds'],
+            },
+          );
+        }
+        const schemaCheck = validateT0ToolArguments(resolvedToolName, toolArgs, descriptor, {
+          allowAttachmentBackedT0: false,
+        });
         if (!schemaCheck.valid) {
           throw new OpcError('VALIDATION_ERROR', schemaCheck.reason, {
             stepKey: step.stepKey,
@@ -990,6 +1007,7 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
       ...(body.priority !== undefined ? { priority: body.priority } : {}),
       ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
       requireValidT0Binding: true,
+      allowAttachmentBackedT0: false,
       ...(extraAllowedT0Tools !== undefined && extraAllowedT0Tools.length > 0
         ? { extraAllowedT0Tools }
         : {}),

@@ -76,13 +76,27 @@ const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
 const UUID_STRING_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const STEP_PLAN_VERSION_METADATA_KEY = '_opcStepPlanVersion';
-const BUILTIN_DETERMINISTIC_T0_TOOLS: ReadonlySet<string> = new Set([
-  'text.dedupe_lines',
-  'text.word_count',
-  'math.sum',
-  'json.pretty',
-  'text.analyze_sources',
-  'materials.list_and_read',
+const ANALYZE_SOURCES_MAX_SOURCES = 20;
+const ANALYZE_SOURCES_MAX_ATTACHMENT_IDS = 20;
+const ANALYZE_SOURCES_MAX_DIMENSIONS = 12;
+const ANALYZE_SOURCES_MIN_EXCERPT_CHARS = 40;
+const ANALYZE_SOURCES_MAX_EXCERPT_CHARS = 600;
+const MATERIALS_MAX_ATTACHMENT_IDS = 32;
+const MATERIALS_MIN_CHARS_PER_FILE = 200;
+const MATERIALS_MAX_CHARS_PER_FILE = 65_536;
+const TEXT_SINGLE_ARG_KEYS: ReadonlySet<string> = new Set(['text']);
+const MATH_SUM_ARG_KEYS: ReadonlySet<string> = new Set(['numbers']);
+const JSON_PRETTY_ARG_KEYS: ReadonlySet<string> = new Set(['value']);
+const ANALYZE_SOURCES_ARG_KEYS: ReadonlySet<string> = new Set([
+  'sources',
+  'attachmentIds',
+  'dimensions',
+  'maxExcerptChars',
+]);
+const ANALYZE_SOURCE_ENTRY_KEYS: ReadonlySet<string> = new Set(['id', 'title', 'text']);
+const MATERIALS_LIST_AND_READ_ARG_KEYS: ReadonlySet<string> = new Set([
+  'attachmentIds',
+  'maxCharsPerFile',
 ]);
 
 function assertSha256Hex(rawHash: string, field: string): string {
@@ -128,6 +142,7 @@ export interface CreateTaskInput {
   readonly metadata?: Record<string, unknown>;
   readonly steps: readonly CreateTaskStepInput[];
   readonly requireValidT0Binding?: boolean | undefined;
+  readonly allowAttachmentBackedT0?: boolean | undefined;
   readonly extraAllowedT0Tools?: ReadonlySet<string> | readonly string[] | undefined;
 }
 
@@ -683,7 +698,11 @@ function assertSignedInt32(value: number, field: string): number {
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 function normalizeStringArrayField(raw: unknown, field: string): readonly string[] {
@@ -750,15 +769,59 @@ function toAllowedT0ToolSet(
     : new Set(extraAllowedT0Tools);
 }
 
-function assertValidUuidArrayField(raw: unknown, field: string): void {
+function assertStrictObjectKeys(
+  obj: Record<string, unknown>,
+  allowedKeys: ReadonlySet<string>,
+  context: {
+    readonly stepKey: string;
+    readonly toolName: string;
+    readonly field: string;
+    readonly objectLabel?: string;
+  },
+): void {
+  for (const key of Object.keys(obj)) {
+    if (!allowedKeys.has(key)) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `T0 step "${context.stepKey}" (${context.toolName}) ${context.objectLabel ?? 'arguments'} contains unexpected field "${key}"`,
+        {
+          stepKey: context.stepKey,
+          toolName: context.toolName,
+          field: `${context.field}.${key}`,
+          unexpectedKey: key,
+        },
+      );
+    }
+  }
+}
+
+function assertValidUuidArrayField(
+  raw: unknown,
+  field: string,
+  bounds?: { readonly minItems?: number; readonly maxItems?: number },
+): void {
   if (!Array.isArray(raw)) {
     throw new OpcError('VALIDATION_ERROR', `${field} must be an array of UUID strings`, {
       field,
     });
   }
+  if (bounds?.minItems !== undefined && raw.length < bounds.minItems) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      `${field} must contain at least ${bounds.minItems} UUID item(s)`,
+      { field, minItems: bounds.minItems, actualLength: raw.length },
+    );
+  }
+  if (bounds?.maxItems !== undefined && raw.length > bounds.maxItems) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      `${field} must contain at most ${bounds.maxItems} UUID item(s)`,
+      { field, maxItems: bounds.maxItems, actualLength: raw.length },
+    );
+  }
   for (let i = 0; i < raw.length; i += 1) {
     const item = raw[i];
-    if (typeof item !== 'string' || !UUID_STRING_PATTERN.test(item.trim())) {
+    if (typeof item !== 'string' || !Object.hasOwn(raw, i) || !UUID_STRING_PATTERN.test(item)) {
       throw new OpcError('VALIDATION_ERROR', `${field}[${i}] must be a valid UUID string`, {
         field,
         index: i,
@@ -780,6 +843,11 @@ function resolveEffectiveT0Binding(
   readonly toolName: string;
   readonly args: Record<string, unknown>;
 } {
+  if (!isPlainRecord(inputObj)) {
+    throw new OpcError('VALIDATION_ERROR', `${fieldPrefix}.input must be a plain object`, {
+      stepKey,
+    });
+  }
   validateStepInputArguments(inputObj, `${fieldPrefix}.input`);
   const capToolName = capabilityRef !== null ? capabilityRef.trim() : '';
   const rawToolName = inputObj['toolName'];
@@ -829,6 +897,7 @@ function assertValidT0StepBinding(
   inputObj: Record<string, unknown>,
   fieldPrefix: string,
   extraAllowedT0Tools?: ReadonlySet<string> | readonly string[] | undefined,
+  allowAttachmentBackedT0 = true,
 ): void {
   const { toolName, args } = resolveEffectiveT0Binding(
     stepKey,
@@ -841,6 +910,11 @@ function assertValidT0StepBinding(
   switch (toolName) {
     case 'text.dedupe_lines':
     case 'text.word_count': {
+      assertStrictObjectKeys(args, TEXT_SINGLE_ARG_KEYS, {
+        stepKey,
+        toolName,
+        field: `${fieldPrefix}.input`,
+      });
       if (typeof args['text'] !== 'string' || args['text'].length === 0) {
         throw new OpcError(
           'VALIDATION_ERROR',
@@ -851,21 +925,40 @@ function assertValidT0StepBinding(
       return;
     }
     case 'math.sum': {
+      assertStrictObjectKeys(args, MATH_SUM_ARG_KEYS, {
+        stepKey,
+        toolName,
+        field: `${fieldPrefix}.input`,
+      });
       const numbers = args['numbers'];
-      if (
-        !Array.isArray(numbers) ||
-        numbers.length === 0 ||
-        !numbers.every((n) => typeof n === 'number' && Number.isFinite(n))
-      ) {
+      if (!Array.isArray(numbers) || numbers.length === 0) {
         throw new OpcError(
           'VALIDATION_ERROR',
           `T0 step "${stepKey}" (math.sum) requires a non-empty numeric array "numbers" argument`,
           { stepKey, toolName, field: `${fieldPrefix}.input` },
         );
       }
+      for (let i = 0; i < numbers.length; i += 1) {
+        if (
+          !Object.hasOwn(numbers, i) ||
+          typeof numbers[i] !== 'number' ||
+          !Number.isFinite(numbers[i])
+        ) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            `T0 step "${stepKey}" (math.sum) numbers[${i}] must be a finite number`,
+            { stepKey, toolName, field: `${fieldPrefix}.input.numbers[${i}]`, index: i },
+          );
+        }
+      }
       return;
     }
     case 'json.pretty': {
+      assertStrictObjectKeys(args, JSON_PRETTY_ARG_KEYS, {
+        stepKey,
+        toolName,
+        field: `${fieldPrefix}.input`,
+      });
       if (!Object.hasOwn(args, 'value') || args['value'] === undefined) {
         throw new OpcError(
           'VALIDATION_ERROR',
@@ -873,62 +966,88 @@ function assertValidT0StepBinding(
           { stepKey, toolName, field: `${fieldPrefix}.input` },
         );
       }
+      canonicalizeJson(args['value']);
       return;
     }
     case 'text.analyze_sources': {
+      if (
+        !allowAttachmentBackedT0 &&
+        Object.hasOwn(args, 'attachmentIds') &&
+        args['attachmentIds'] !== undefined
+      ) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          'Raw task creation does not bind attachments; provide inline sources for text.analyze_sources or upload materials in Founder Workspace',
+          { stepKey, toolName, field: `${fieldPrefix}.input.attachmentIds` },
+        );
+      }
+      assertStrictObjectKeys(args, ANALYZE_SOURCES_ARG_KEYS, {
+        stepKey,
+        toolName,
+        field: `${fieldPrefix}.input`,
+      });
+
       const rawSources = args['sources'];
       const rawAttachmentIds = args['attachmentIds'];
       const rawDimensions = args['dimensions'];
+      const rawMaxExcerptChars = args['maxExcerptChars'];
 
       if (rawSources !== undefined) {
-        if (!Array.isArray(rawSources) || rawSources.length === 0) {
+        if (
+          !Array.isArray(rawSources) ||
+          rawSources.length < 1 ||
+          rawSources.length > ANALYZE_SOURCES_MAX_SOURCES
+        ) {
           throw new OpcError(
             'VALIDATION_ERROR',
-            `T0 step "${stepKey}" (text.analyze_sources) "sources" must be a non-empty array when provided`,
-            { stepKey, toolName, field: `${fieldPrefix}.input` },
+            `T0 step "${stepKey}" (text.analyze_sources) "sources" must be an array of 1..${ANALYZE_SOURCES_MAX_SOURCES} source entries`,
+            { stepKey, toolName, field: `${fieldPrefix}.input.sources` },
           );
         }
         for (let i = 0; i < rawSources.length; i += 1) {
           const entry = rawSources[i];
-          if (!isPlainRecord(entry)) {
+          if (!Object.hasOwn(rawSources, i) || !isPlainRecord(entry)) {
             throw new OpcError(
               'VALIDATION_ERROR',
               `T0 step "${stepKey}" (text.analyze_sources) sources[${i}] must be a plain object`,
               { stepKey, toolName, index: i },
             );
           }
+          assertStrictObjectKeys(entry, ANALYZE_SOURCE_ENTRY_KEYS, {
+            stepKey,
+            toolName,
+            field: `${fieldPrefix}.input.sources[${i}]`,
+            objectLabel: `sources[${i}]`,
+          });
+          if (typeof entry['id'] !== 'string' || entry['id'].trim().length === 0) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              `T0 step "${stepKey}" (text.analyze_sources) sources[${i}].id must be a non-empty string`,
+              { stepKey, toolName, index: i, field: `${fieldPrefix}.input.sources[${i}].id` },
+            );
+          }
+          if (typeof entry['title'] !== 'string' || entry['title'].trim().length === 0) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              `T0 step "${stepKey}" (text.analyze_sources) sources[${i}].title must be a non-empty string`,
+              { stepKey, toolName, index: i, field: `${fieldPrefix}.input.sources[${i}].title` },
+            );
+          }
           if (typeof entry['text'] !== 'string' || entry['text'].trim().length === 0) {
             throw new OpcError(
               'VALIDATION_ERROR',
               `T0 step "${stepKey}" (text.analyze_sources) sources[${i}].text must be a non-empty string`,
-              { stepKey, toolName, index: i },
-            );
-          }
-          if (
-            entry['title'] !== undefined &&
-            (typeof entry['title'] !== 'string' || entry['title'].trim().length === 0)
-          ) {
-            throw new OpcError(
-              'VALIDATION_ERROR',
-              `T0 step "${stepKey}" (text.analyze_sources) sources[${i}].title must be a non-empty string when provided`,
-              { stepKey, toolName, index: i },
-            );
-          }
-          if (
-            entry['id'] !== undefined &&
-            (typeof entry['id'] !== 'string' || entry['id'].trim().length === 0)
-          ) {
-            throw new OpcError(
-              'VALIDATION_ERROR',
-              `T0 step "${stepKey}" (text.analyze_sources) sources[${i}].id must be a non-empty string when provided`,
-              { stepKey, toolName, index: i },
+              { stepKey, toolName, index: i, field: `${fieldPrefix}.input.sources[${i}].text` },
             );
           }
         }
       }
 
       if (rawAttachmentIds !== undefined) {
-        assertValidUuidArrayField(rawAttachmentIds, `${fieldPrefix}.input.attachmentIds`);
+        assertValidUuidArrayField(rawAttachmentIds, `${fieldPrefix}.input.attachmentIds`, {
+          minItems: 1,
+          maxItems: ANALYZE_SOURCES_MAX_ATTACHMENT_IDS,
+        });
       }
 
       const hasSources = Array.isArray(rawSources) && rawSources.length > 0;
@@ -942,34 +1061,57 @@ function assertValidT0StepBinding(
         );
       }
 
-      if (rawDimensions !== undefined) {
-        if (!Array.isArray(rawDimensions) || rawDimensions.length === 0) {
+      if (
+        !Array.isArray(rawDimensions) ||
+        rawDimensions.length < 1 ||
+        rawDimensions.length > ANALYZE_SOURCES_MAX_DIMENSIONS
+      ) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          `T0 step "${stepKey}" (text.analyze_sources) requires a "dimensions" array of 1..${ANALYZE_SOURCES_MAX_DIMENSIONS} non-empty strings`,
+          { stepKey, toolName, field: `${fieldPrefix}.input.dimensions` },
+        );
+      }
+      normalizeStringArrayField(rawDimensions, `${fieldPrefix}.input.dimensions`);
+
+      if (rawMaxExcerptChars !== undefined) {
+        if (
+          typeof rawMaxExcerptChars !== 'number' ||
+          !Number.isInteger(rawMaxExcerptChars) ||
+          rawMaxExcerptChars < ANALYZE_SOURCES_MIN_EXCERPT_CHARS ||
+          rawMaxExcerptChars > ANALYZE_SOURCES_MAX_EXCERPT_CHARS
+        ) {
           throw new OpcError(
             'VALIDATION_ERROR',
-            `T0 step "${stepKey}" (text.analyze_sources) "dimensions" must be a non-empty array of strings when provided`,
-            { stepKey, toolName, field: `${fieldPrefix}.input.dimensions` },
+            `T0 step "${stepKey}" (text.analyze_sources) maxExcerptChars must be an integer between ${ANALYZE_SOURCES_MIN_EXCERPT_CHARS} and ${ANALYZE_SOURCES_MAX_EXCERPT_CHARS}`,
+            { stepKey, toolName, field: `${fieldPrefix}.input.maxExcerptChars` },
           );
         }
-        normalizeStringArrayField(rawDimensions, `${fieldPrefix}.input.dimensions`);
       }
       return;
     }
     case 'materials.list_and_read': {
+      assertStrictObjectKeys(args, MATERIALS_LIST_AND_READ_ARG_KEYS, {
+        stepKey,
+        toolName,
+        field: `${fieldPrefix}.input`,
+      });
       if (args['attachmentIds'] !== undefined) {
-        assertValidUuidArrayField(
-          args['attachmentIds'],
-          `${fieldPrefix}.input.attachmentIds`,
-        );
+        assertValidUuidArrayField(args['attachmentIds'], `${fieldPrefix}.input.attachmentIds`, {
+          maxItems: MATERIALS_MAX_ATTACHMENT_IDS,
+        });
       }
       if (args['maxCharsPerFile'] !== undefined) {
+        const maxCharsPerFile = args['maxCharsPerFile'];
         if (
-          typeof args['maxCharsPerFile'] !== 'number' ||
-          !Number.isInteger(args['maxCharsPerFile']) ||
-          args['maxCharsPerFile'] <= 0
+          typeof maxCharsPerFile !== 'number' ||
+          !Number.isInteger(maxCharsPerFile) ||
+          maxCharsPerFile < MATERIALS_MIN_CHARS_PER_FILE ||
+          maxCharsPerFile > MATERIALS_MAX_CHARS_PER_FILE
         ) {
           throw new OpcError(
             'VALIDATION_ERROR',
-            `T0 step "${stepKey}" (materials.list_and_read) maxCharsPerFile must be a positive integer`,
+            `T0 step "${stepKey}" (materials.list_and_read) maxCharsPerFile must be an integer between ${MATERIALS_MIN_CHARS_PER_FILE} and ${MATERIALS_MAX_CHARS_PER_FILE}`,
             { stepKey, toolName, field: `${fieldPrefix}.input.maxCharsPerFile` },
           );
         }
@@ -993,6 +1135,7 @@ function normalizeStepDefs(
   rawSteps: readonly CreateTaskStepInput[],
   options?: {
     readonly requireValidT0Binding?: boolean | undefined;
+    readonly allowAttachmentBackedT0?: boolean | undefined;
     readonly extraAllowedT0Tools?: ReadonlySet<string> | readonly string[] | undefined;
     readonly allowEmpty?: boolean;
     readonly fieldPrefix?: string;
@@ -1057,6 +1200,7 @@ function normalizeStepDefs(
         inputObj,
         `${fieldPrefix}[${i}]`,
         options?.extraAllowedT0Tools,
+        options?.allowAttachmentBackedT0 ?? true,
       );
     }
 
@@ -1175,6 +1319,7 @@ function validateNormalizedSteps(
   rawSteps: readonly CreateTaskStepInput[],
   options?: {
     readonly requireValidT0Binding?: boolean | undefined;
+    readonly allowAttachmentBackedT0?: boolean | undefined;
     readonly extraAllowedT0Tools?: ReadonlySet<string> | readonly string[] | undefined;
   },
 ): readonly NormalizedStepDef[] {
@@ -1422,8 +1567,10 @@ export async function createTask(
   const metadataObj = input.metadata ?? {};
   const metadataJson = serializeJsonObject(metadataObj, 'metadata');
   const requireValidT0Binding = input.requireValidT0Binding ?? true;
+  const allowAttachmentBackedT0 = input.allowAttachmentBackedT0 ?? true;
   const steps = validateNormalizedSteps(input.steps, {
     requireValidT0Binding,
+    allowAttachmentBackedT0,
     ...(input.extraAllowedT0Tools !== undefined
       ? { extraAllowedT0Tools: input.extraAllowedT0Tools }
       : {}),
@@ -4139,6 +4286,7 @@ export interface ReplanTaskInput {
   readonly invalidateApprovalsForStepKeys?: readonly string[];
   readonly invalidateAllPendingApprovals?: boolean;
   readonly extraAllowedT0Tools?: ReadonlySet<string> | readonly string[] | undefined;
+  readonly replanRequestDigest?: string | undefined;
 }
 
 export interface ReplanTaskResult {
@@ -4739,6 +4887,11 @@ export async function replanTask(
   const newAcceptanceCriteriaJson =
     input.acceptanceCriteria !== undefined ? canonicalizeJson(input.acceptanceCriteria) : undefined;
   const changeSummary = assertNonEmptyText(input.changeSummary, 'changeSummary');
+  if (input.replanRequestDigest !== undefined && typeof input.replanRequestDigest !== 'string') {
+    throw new OpcError('VALIDATION_ERROR', 'replanRequestDigest must be a string', {
+      field: 'replanRequestDigest',
+    });
+  }
 
   const reuseStepKeys = normalizeUniqueStepKeyList(input.reuseStepKeys, 'reuseStepKeys');
   const cancelStepKeys = normalizeUniqueStepKeyList(input.cancelStepKeys, 'cancelStepKeys');
@@ -4932,6 +5085,9 @@ export async function replanTask(
       })),
       invalidateApprovalsForStepKeys,
       invalidateAllPendingApprovals,
+      ...(input.replanRequestDigest !== undefined
+        ? { replanRequestDigest: input.replanRequestDigest }
+        : {}),
     },
     resolveAuthContext: async (tx) => {
       const row = (

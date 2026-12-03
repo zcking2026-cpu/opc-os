@@ -29,6 +29,7 @@ import {
   commitAction,
   createPrincipal,
   createTask,
+  getActionIntent,
   markAttemptHandoff,
   openEnvelope,
   prepareAction,
@@ -1251,7 +1252,7 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
     });
   }, 90_000);
 
-  it('Hardening Coverage (B1/B2/B3/F-009): status_answer zero tasks; server capabilityBlockers & 400 dispatch; ACTIVE approval durable dispatch + restart replay + replan revocation; safe CANCELLED transition fences leases/handoff; GET /api/approvals projection & incomplete payment; idempotent replan retry; default strict T0; clarification attachment auth', async () => {
+  it('Hardening Coverage (B1/B2/B3/F-009): status_answer zero tasks; server capabilityBlockers & 400 dispatch; real durable outbound dispatch + restart replay + replan revocation; safe CANCELLED transition fences leases/handoff; GET /api/approvals projection, sub-cent precision & conflicting payment terms; receipt-backed idempotent replan retry & tampered revisionId rejection; exact gateway-parity T0; clarification attachment auth', async () => {
     await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
       const bus = new CommandBus(pool);
       const artifactStore = new LocalArtifactStore(join(tempRoot, `hardening-${randomUUID()}`));
@@ -1368,6 +1369,20 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
                   ],
                 },
                 capabilityBlockers: [],
+              });
+            } else if (lastUserText.includes('TRIGGER_PLAN_REVISION_FOR_TAMPER_CHECK')) {
+              json = JSON.stringify({
+                mode: 'plan_revision',
+                reply: '已为当前任务生成变更方案草案，请确认后应用。',
+                planRevision: {
+                  summary: '原始核准变更：追加合规核查步骤',
+                  impactSummary: '保留已完成基础步骤，追加合规核查步骤。',
+                  reuseStepKeys: ['s1'],
+                  cancelStepKeys: [],
+                  supersedeStepKeys: [],
+                  addedDimensions: [],
+                  addSteps: [{ title: '合规核查步骤', intensity: 'light' }],
+                },
               });
             } else {
               json = JSON.stringify({
@@ -1502,7 +1517,7 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
         );
         expect(tasksAfterBlocked).toBe(tasksBeforeStatus);
 
-        // (g) Default strict T0 validation WITHOUT requireStrictT0: true
+        // (g) Exact gateway-parity default strict T0 validation WITHOUT requireStrictT0: true
         const bareT0Res = await app.inject({
           method: 'POST',
           url: '/api/tasks',
@@ -1535,12 +1550,96 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
         });
         expect(emptyArgsT0Res.statusCode).toBe(400);
 
-        // (e) GET /api/approvals omits raw params for ALL callers & incomplete payment preview has incomplete === true
+        const rawAttachmentAnalyzeT0Res = await app.inject({
+          method: 'POST',
+          url: '/api/tasks',
+          headers: { authorization: `Bearer ${co.founderToken}` },
+          payload: {
+            title: 'Raw POST /api/tasks Rejects text.analyze_sources attachmentIds',
+            idempotencyKey: `default-strict-raw-att:${randomUUID()}`,
+            steps: [
+              {
+                stepKey: 's1',
+                title: 'Analyze Unbound Attachments',
+                executionTier: 'T0',
+                capabilityRef: 'text.analyze_sources',
+                input: {
+                  arguments: {
+                    attachmentIds: [randomUUID()],
+                    dimensions: ['成本'],
+                  },
+                },
+              },
+            ],
+          },
+        });
+        expect(rawAttachmentAnalyzeT0Res.statusCode).toBe(400);
+        expect(
+          (rawAttachmentAnalyzeT0Res.json() as { error?: { code?: string } }).error?.code,
+        ).toBe('VALIDATION_ERROR');
+
+        const emptySourcesAnalyzeT0Res = await app.inject({
+          method: 'POST',
+          url: '/api/tasks',
+          headers: { authorization: `Bearer ${co.founderToken}` },
+          payload: {
+            title: 'Reject text.analyze_sources Empty sources Array',
+            idempotencyKey: `default-strict-empty-sources:${randomUUID()}`,
+            steps: [
+              {
+                stepKey: 's1',
+                title: 'Empty Sources Array',
+                executionTier: 'T0',
+                capabilityRef: 'text.analyze_sources',
+                input: {
+                  arguments: {
+                    sources: [],
+                    dimensions: ['成本'],
+                  },
+                },
+              },
+            ],
+          },
+        });
+        expect(emptySourcesAnalyzeT0Res.statusCode).toBe(400);
+        expect(
+          (emptySourcesAnalyzeT0Res.json() as { error?: { code?: string } }).error?.code,
+        ).toBe('VALIDATION_ERROR');
+
+        const emptyMathSumT0Res = await app.inject({
+          method: 'POST',
+          url: '/api/tasks',
+          headers: { authorization: `Bearer ${co.founderToken}` },
+          payload: {
+            title: 'Reject math.sum Empty numbers Array',
+            idempotencyKey: `default-strict-empty-math:${randomUUID()}`,
+            steps: [
+              {
+                stepKey: 's1',
+                title: 'Empty Math Sum',
+                executionTier: 'T0',
+                capabilityRef: 'math.sum',
+                input: {
+                  arguments: {
+                    numbers: [],
+                  },
+                },
+              },
+            ],
+          },
+        });
+        expect(emptyMathSumT0Res.statusCode).toBe(400);
+        expect((emptyMathSumT0Res.json() as { error?: { code?: string } }).error?.code).toBe(
+          'VALIDATION_ERROR',
+        );
+
+        // (e) GET /api/approvals omits raw params for ALL callers; incomplete payment preview,
+        // exact sub-cent amountMicroUsd precision (1.234567, NOT rounded to 1.23), and conflicting-terms guard
         const tPay = await createTask(bus, {
           companyId: co.companyId,
           actorPrincipalId: co.founderPrincipalId,
           idempotencyKey: `t-pay:${randomUUID()}`,
-          title: 'Incomplete Payment Approval Task',
+          title: 'Payment Approval Preview Hardening Task',
           steps: [{ stepKey: 'pay_step', title: '准备付款动作', executionTier: 'T1' }],
         });
         await transitionTask(bus, {
@@ -1572,6 +1671,40 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
           },
           requiresApproval: true,
         });
+        const subCentPayPrep = await prepareAction(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: workerSvc.result.principalId,
+          idempotencyKey: `prep-pay-subcent:${randomUUID()}`,
+          taskId: tPay.result.taskId,
+          stepId: tPay.result.steps[0]!.stepId,
+          runId: payClaim.result.runId,
+          capabilityRef: 'payment.transfer',
+          businessKey: `pay-subcent:${randomUUID()}`,
+          params: {
+            recipient: 'Cloud Vendor',
+            amountMicroUsd: '1234567',
+            currency: 'USD',
+          },
+          requiresApproval: true,
+        });
+        const conflictPayPrep = await prepareAction(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: workerSvc.result.principalId,
+          idempotencyKey: `prep-pay-conflict:${randomUUID()}`,
+          taskId: tPay.result.taskId,
+          stepId: tPay.result.steps[0]!.stepId,
+          runId: payClaim.result.runId,
+          capabilityRef: 'payment.transfer',
+          businessKey: `pay-conflict:${randomUUID()}`,
+          params: {
+            recipient: 'Vendor A',
+            payee: 'Vendor B',
+            amount: 100,
+            total: 200,
+            currency: 'USD',
+          },
+          requiresApproval: true,
+        });
 
         const founderPayApprs = (
           await app.inject({
@@ -1583,7 +1716,13 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
           approvals: Array<
             Record<string, unknown> & {
               approvalId: string;
-              businessPreview?: { kind: string; incomplete?: boolean } | null;
+              businessPreview?: {
+                kind: string;
+                title?: string;
+                fields?: Array<{ label: string; value: string }>;
+                incomplete?: boolean;
+                missingTerms?: string[];
+              } | null;
             }
           >;
         };
@@ -1596,6 +1735,31 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
         expect(JSON.stringify(founderPayMatch)).not.toContain('sk-secret-must-never-leak');
         expect(founderPayMatch.businessPreview?.kind).toBe('payment');
         expect(founderPayMatch.businessPreview?.incomplete).toBe(true);
+
+        const subCentPayMatch = founderPayApprs.approvals.find(
+          (a) => a.approvalId === subCentPayPrep.result.approvalId,
+        )!;
+        expect(subCentPayMatch).toBeDefined();
+        expect('params' in subCentPayMatch).toBe(false);
+        expect(subCentPayMatch.businessPreview?.kind).toBe('payment');
+        expect(subCentPayMatch.businessPreview?.incomplete).not.toBe(true);
+        const subCentAmountField = subCentPayMatch.businessPreview?.fields?.find(
+          (f) => f.label === '金额与币种',
+        );
+        expect(subCentAmountField?.value).toContain('1.234567');
+        expect(subCentPayMatch.businessPreview?.title).toContain('1.234567');
+        expect(subCentAmountField?.value).not.toMatch(/\$?1\.23(?!4567)/);
+        expect(subCentAmountField?.value).not.toMatch(/\$?1\.24(?:\b|\s|$)/);
+
+        const conflictPayMatch = founderPayApprs.approvals.find(
+          (a) => a.approvalId === conflictPayPrep.result.approvalId,
+        )!;
+        expect(conflictPayMatch).toBeDefined();
+        expect('params' in conflictPayMatch).toBe(false);
+        expect(conflictPayMatch.businessPreview?.kind).toBe('payment');
+        expect(conflictPayMatch.businessPreview?.incomplete).toBe(true);
+        expect(Array.isArray(conflictPayMatch.businessPreview?.missingTerms)).toBe(true);
+        expect(conflictPayMatch.businessPreview!.missingTerms!.length).toBeGreaterThan(0);
 
         const workerPayApprs = (
           await app.inject({
@@ -1616,8 +1780,125 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
         expect(workerPayMatch['params']).toBeUndefined();
         expect(workerPayMatch.businessPreview ?? null).toBeNull();
 
-        // (c) Already-authorized (ACTIVE) approval proceeds ONCE through durable dispatch without re-prompting,
-        // replay after restart causes ZERO second external effect, AND ACTIVE approval invalidated by replanTask is REVOKED
+        // (c) Real durable outbound dispatch + restart replay through production-faithful helper,
+        // AND ACTIVE approval invalidated by replanTask is REVOKED with ZERO outbound adapter calls
+        interface ObservableOutboundRequest {
+          readonly dispatchAttemptId: string;
+          readonly actionIntentId: string;
+          readonly businessKey: string;
+          readonly params: Record<string, unknown>;
+        }
+        interface ObservableOutboundAdapter {
+          send(req: ObservableOutboundRequest): Promise<{
+            readonly providerAccount: string;
+            readonly receiptKey: string;
+            readonly evidence: Record<string, unknown>;
+          }>;
+        }
+
+        const executeDurableApprovedDispatch = async (
+          targetBus: CommandBus,
+          dispatchInput: {
+            readonly actionIntentId: typeof payPrep.result.actionIntentId;
+            readonly approvalId: NonNullable<typeof payPrep.result.approvalId>;
+            readonly leaseId: typeof payClaim.result.leaseId;
+            readonly fencingEpoch: number;
+            readonly businessKey: string;
+            readonly actionParams: Record<string, unknown>;
+            readonly commitIdempotencyKey: string;
+            readonly handoffIdempotencyKey: string;
+            readonly outcomeIdempotencyKey: string;
+          },
+          adapter: ObservableOutboundAdapter,
+        ): Promise<{
+          readonly commitReplayed: boolean;
+          readonly approvalStatus: string | null;
+          readonly dispatchAttemptId: string;
+          readonly intentStatus: string;
+          readonly dispatchedOutbound: boolean;
+        }> => {
+          const commitRes = await commitAction(targetBus, {
+            companyId: co.companyId,
+            actorPrincipalId: workerSvc.result.principalId,
+            idempotencyKey: dispatchInput.commitIdempotencyKey,
+            actionIntentId: dispatchInput.actionIntentId,
+            leaseId: dispatchInput.leaseId,
+            fencingEpoch: dispatchInput.fencingEpoch,
+            approvalId: dispatchInput.approvalId,
+          });
+          const liveIntent = await getActionIntent(targetBus, {
+            companyId: co.companyId,
+            actorPrincipalId: workerSvc.result.principalId,
+            actionIntentId: dispatchInput.actionIntentId,
+          });
+          const liveAttempt = liveIntent.result.attempts.find(
+            (attempt) => attempt.dispatchAttemptId === commitRes.result.dispatchAttemptId,
+          );
+          if (
+            commitRes.replayed ||
+            liveIntent.result.status === 'SUCCEEDED' ||
+            liveAttempt?.status === 'EFFECT_CONFIRMED' ||
+            liveAttempt?.status === 'HANDOFF_MARKED'
+          ) {
+            return {
+              commitReplayed: commitRes.replayed,
+              approvalStatus: commitRes.result.approvalStatus,
+              dispatchAttemptId: commitRes.result.dispatchAttemptId,
+              intentStatus: liveIntent.result.status,
+              dispatchedOutbound: false,
+            };
+          }
+
+          const handoffRes = await markAttemptHandoff(targetBus, {
+            companyId: co.companyId,
+            actorPrincipalId: workerSvc.result.principalId,
+            idempotencyKey: dispatchInput.handoffIdempotencyKey,
+            dispatchAttemptId: commitRes.result.dispatchAttemptId,
+            leaseId: dispatchInput.leaseId,
+            fencingEpoch: dispatchInput.fencingEpoch,
+          });
+          if (handoffRes.replayed) {
+            return {
+              commitReplayed: commitRes.replayed,
+              approvalStatus: commitRes.result.approvalStatus,
+              dispatchAttemptId: commitRes.result.dispatchAttemptId,
+              intentStatus: handoffRes.result.intentStatus,
+              dispatchedOutbound: false,
+            };
+          }
+          expect(handoffRes.result.attemptStatus).toBe('HANDOFF_MARKED');
+
+          const receipt = await adapter.send({
+            dispatchAttemptId: commitRes.result.dispatchAttemptId,
+            actionIntentId: dispatchInput.actionIntentId,
+            businessKey: dispatchInput.businessKey,
+            params: dispatchInput.actionParams,
+          });
+
+          const outcomeRes = await recordAttemptOutcome(targetBus, {
+            companyId: co.companyId,
+            actorPrincipalId: workerSvc.result.principalId,
+            idempotencyKey: dispatchInput.outcomeIdempotencyKey,
+            dispatchAttemptId: commitRes.result.dispatchAttemptId,
+            outcome: 'EFFECT_CONFIRMED',
+            leaseId: dispatchInput.leaseId,
+            fencingEpoch: dispatchInput.fencingEpoch,
+            providerAccount: receipt.providerAccount,
+            receiptKey: receipt.receiptKey,
+            evidence: receipt.evidence,
+          });
+          expect(outcomeRes.result.attemptStatus).toBe('EFFECT_CONFIRMED');
+          expect(outcomeRes.result.intentStatus).toBe('SUCCEEDED');
+
+          return {
+            commitReplayed: commitRes.replayed,
+            approvalStatus: commitRes.result.approvalStatus,
+            dispatchAttemptId: commitRes.result.dispatchAttemptId,
+            intentStatus: outcomeRes.result.intentStatus,
+            dispatchedOutbound: true,
+          };
+        };
+
         const tDurable = await createTask(bus, {
           companyId: co.companyId,
           actorPrincipalId: co.founderPrincipalId,
@@ -1639,6 +1920,12 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
           stepId: tDurable.result.steps[0]!.stepId,
           idempotencyKey: `t-durable-claim:${randomUUID()}`,
         });
+        const durableBusinessKey = `durable-mail:${randomUUID()}`;
+        const durableActionParams = {
+          recipient: 'ops@example.com',
+          subject: 'Launch',
+          body: 'Deploy confirmed.',
+        };
         const durablePrep = await prepareAction(bus, {
           companyId: co.companyId,
           actorPrincipalId: workerSvc.result.principalId,
@@ -1647,8 +1934,8 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
           stepId: tDurable.result.steps[0]!.stepId,
           runId: durableClaim.result.runId,
           capabilityRef: 'email.send',
-          businessKey: `durable-mail:${randomUUID()}`,
-          params: { recipient: 'ops@example.com', subject: 'Launch', body: 'Deploy confirmed.' },
+          businessKey: durableBusinessKey,
+          params: durableActionParams,
           requiresApproval: true,
         });
         const durableAppr = await approveAction(bus, {
@@ -1660,104 +1947,128 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
         });
         expect(durableAppr.result.status).toBe('ACTIVE');
 
-        const commitKey = `durable-commit:${randomUUID()}`;
-        const committed = await commitAction(bus, {
-          companyId: co.companyId,
-          actorPrincipalId: workerSvc.result.principalId,
-          idempotencyKey: commitKey,
-          actionIntentId: durablePrep.result.actionIntentId,
-          leaseId: durableClaim.result.leaseId,
-          fencingEpoch: durableClaim.result.fencingEpoch,
-          approvalId: durablePrep.result.approvalId!,
-        });
-        expect(committed.result.approvalStatus).toBe('EXHAUSTED');
+        const approvalCountBeforeDispatch = Number(
+          (
+            await pool.query<{ c: string }>(
+              'SELECT COUNT(*) AS c FROM opc.approval WHERE company_id = $1 AND action_intent_id = $2',
+              [co.companyId, durablePrep.result.actionIntentId],
+            )
+          ).rows[0]!.c,
+        );
+        expect(approvalCountBeforeDispatch).toBe(1);
 
-        const handoffKey = `durable-handoff:${randomUUID()}`;
-        const handedOff = await markAttemptHandoff(bus, {
-          companyId: co.companyId,
-          actorPrincipalId: workerSvc.result.principalId,
-          idempotencyKey: handoffKey,
-          dispatchAttemptId: committed.result.dispatchAttemptId,
-          leaseId: durableClaim.result.leaseId,
-          fencingEpoch: durableClaim.result.fencingEpoch,
-        });
-        expect(handedOff.result.attemptStatus).toBe('HANDOFF_MARKED');
-
-        let externalEffectCount = 0;
-        const dispatchExternalOnce = async (attemptId: string): Promise<void> => {
-          externalEffectCount += 1;
-          await recordAttemptOutcome(bus, {
-            companyId: co.companyId,
-            actorPrincipalId: workerSvc.result.principalId,
-            idempotencyKey: `durable-outcome:${attemptId}`,
-            dispatchAttemptId: attemptId,
-            outcome: 'EFFECT_CONFIRMED',
-            leaseId: durableClaim.result.leaseId,
-            fencingEpoch: durableClaim.result.fencingEpoch,
-            providerAccount: 'mock-smtp',
-            receiptKey: `smtp-receipt:${attemptId}`,
-            evidence: { delivered: true },
-          });
+        let outboundInvocations = 0;
+        const invokedKeys: string[] = [];
+        const primaryOutboundAdapter: ObservableOutboundAdapter = {
+          async send(req) {
+            outboundInvocations += 1;
+            invokedKeys.push(req.businessKey);
+            return {
+              providerAccount: 'mock-smtp',
+              receiptKey: `smtp-receipt:${req.dispatchAttemptId}`,
+              evidence: { delivered: true, businessKey: req.businessKey },
+            };
+          },
         };
-        await dispatchExternalOnce(committed.result.dispatchAttemptId);
-        expect(externalEffectCount).toBe(1);
 
-        // Simulate restart with fresh CommandBus: replaying idempotent calls does not trigger a 2nd effect,
-        // and fresh commit/handoff attempts are blocked!
-        const restartedBus = new CommandBus(pool);
-        const replayedCommit = await commitAction(restartedBus, {
-          companyId: co.companyId,
-          actorPrincipalId: workerSvc.result.principalId,
-          idempotencyKey: commitKey,
-          actionIntentId: durablePrep.result.actionIntentId,
-          leaseId: durableClaim.result.leaseId,
-          fencingEpoch: durableClaim.result.fencingEpoch,
-          approvalId: durablePrep.result.approvalId!,
-        });
-        expect(replayedCommit.replayed).toBe(true);
-        expect(replayedCommit.result.dispatchAttemptId).toBe(committed.result.dispatchAttemptId);
-
-        const replayedHandoff = await markAttemptHandoff(restartedBus, {
-          companyId: co.companyId,
-          actorPrincipalId: workerSvc.result.principalId,
-          idempotencyKey: handoffKey,
-          dispatchAttemptId: committed.result.dispatchAttemptId,
-          leaseId: durableClaim.result.leaseId,
-          fencingEpoch: durableClaim.result.fencingEpoch,
-        });
-        expect(replayedHandoff.replayed).toBe(true);
-
-        await expect(
-          commitAction(restartedBus, {
-            companyId: co.companyId,
-            actorPrincipalId: workerSvc.result.principalId,
-            idempotencyKey: `durable-commit-retry-new:${randomUUID()}`,
+        const commitKey = `durable-commit:${randomUUID()}`;
+        const handoffKey = `durable-handoff:${randomUUID()}`;
+        const outcomeKey = `durable-outcome:${randomUUID()}`;
+        const firstDispatch = await executeDurableApprovedDispatch(
+          bus,
+          {
             actionIntentId: durablePrep.result.actionIntentId,
+            approvalId: durablePrep.result.approvalId!,
             leaseId: durableClaim.result.leaseId,
             fencingEpoch: durableClaim.result.fencingEpoch,
+            businessKey: durableBusinessKey,
+            actionParams: durableActionParams,
+            commitIdempotencyKey: commitKey,
+            handoffIdempotencyKey: handoffKey,
+            outcomeIdempotencyKey: outcomeKey,
+          },
+          primaryOutboundAdapter,
+        );
+        expect(firstDispatch.commitReplayed).toBe(false);
+        expect(firstDispatch.approvalStatus).toBe('EXHAUSTED');
+        expect(firstDispatch.dispatchedOutbound).toBe(true);
+        expect(firstDispatch.intentStatus).toBe('SUCCEEDED');
+        expect(outboundInvocations).toBe(1);
+        expect(invokedKeys).toEqual([durableBusinessKey]);
+
+        // Simulate process restart with fresh CommandBus and re-run the EXACT same dispatch helper
+        // using the original idempotency keys: MUST observe replayed === true and ZERO second outbound call!
+        const restartedBus = new CommandBus(pool);
+        const replayedDispatch = await executeDurableApprovedDispatch(
+          restartedBus,
+          {
+            actionIntentId: durablePrep.result.actionIntentId,
             approvalId: durablePrep.result.approvalId!,
-          }),
+            leaseId: durableClaim.result.leaseId,
+            fencingEpoch: durableClaim.result.fencingEpoch,
+            businessKey: durableBusinessKey,
+            actionParams: durableActionParams,
+            commitIdempotencyKey: commitKey,
+            handoffIdempotencyKey: handoffKey,
+            outcomeIdempotencyKey: outcomeKey,
+          },
+          primaryOutboundAdapter,
+        );
+        expect(replayedDispatch.commitReplayed).toBe(true);
+        expect(replayedDispatch.dispatchedOutbound).toBe(false);
+        expect(replayedDispatch.dispatchAttemptId).toBe(firstDispatch.dispatchAttemptId);
+        expect(replayedDispatch.intentStatus).toBe('SUCCEEDED');
+        expect(outboundInvocations).toBe(1);
+        expect(invokedKeys).toEqual([durableBusinessKey]);
+
+        // Fresh commit/handoff attempts after restart are rejected by the kernel and trigger ZERO outbound calls
+        await expect(
+          executeDurableApprovedDispatch(
+            restartedBus,
+            {
+              actionIntentId: durablePrep.result.actionIntentId,
+              approvalId: durablePrep.result.approvalId!,
+              leaseId: durableClaim.result.leaseId,
+              fencingEpoch: durableClaim.result.fencingEpoch,
+              businessKey: durableBusinessKey,
+              actionParams: durableActionParams,
+              commitIdempotencyKey: `durable-commit-retry-new:${randomUUID()}`,
+              handoffIdempotencyKey: `durable-handoff-retry-new:${randomUUID()}`,
+              outcomeIdempotencyKey: `durable-outcome-retry-new:${randomUUID()}`,
+            },
+            primaryOutboundAdapter,
+          ),
         ).rejects.toMatchObject({ code: 'INVALID_STATE_TRANSITION' });
 
         await expect(
           markAttemptHandoff(restartedBus, {
             companyId: co.companyId,
             actorPrincipalId: workerSvc.result.principalId,
-            idempotencyKey: `durable-handoff-retry-new:${randomUUID()}`,
-            dispatchAttemptId: committed.result.dispatchAttemptId,
+            idempotencyKey: `durable-handoff-retry-direct:${randomUUID()}`,
+            dispatchAttemptId: firstDispatch.dispatchAttemptId,
             leaseId: durableClaim.result.leaseId,
             fencingEpoch: durableClaim.result.fencingEpoch,
           }),
         ).rejects.toMatchObject({ code: 'INVALID_STATE_TRANSITION' });
 
-        expect(externalEffectCount).toBe(1);
+        expect(outboundInvocations).toBe(1);
+        const approvalCountAfterReplay = Number(
+          (
+            await pool.query<{ c: string }>(
+              'SELECT COUNT(*) AS c FROM opc.approval WHERE company_id = $1 AND action_intent_id = $2',
+              [co.companyId, durablePrep.result.actionIntentId],
+            )
+          ).rows[0]!.c,
+        );
+        expect(approvalCountAfterReplay).toBe(approvalCountBeforeDispatch);
         const effectRows = await pool.query<{ id: string }>(
           `SELECT id FROM opc.external_effect WHERE company_id = $1 AND action_intent_id = $2`,
           [co.companyId, durablePrep.result.actionIntentId],
         );
         expect(effectRows.rows).toHaveLength(1);
 
-        // Second part of (c): ACTIVE approval invalidated by replanTask becomes REVOKED and cannot commit
+        // Second part of (c): ACTIVE approval invalidated by replanTask becomes REVOKED,
+        // running the same dispatch helper rejects & causes ZERO outbound calls and ZERO dispatch attempts
         const tRevokeActive = await createTask(bus, {
           companyId: co.companyId,
           actorPrincipalId: co.founderPrincipalId,
@@ -1779,6 +2090,12 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
           stepId: tRevokeActive.result.steps[0]!.stepId,
           idempotencyKey: `t-revoke-active-claim:${randomUUID()}`,
         });
+        const revokeBusinessKey = `revoke-active:${randomUUID()}`;
+        const revokeActionParams = {
+          recipient: 'all@example.com',
+          subject: 'Old Notice',
+          body: 'Deprecated',
+        };
         const revokePrep = await prepareAction(bus, {
           companyId: co.companyId,
           actorPrincipalId: workerSvc.result.principalId,
@@ -1787,8 +2104,8 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
           stepId: tRevokeActive.result.steps[0]!.stepId,
           runId: revokeClaim.result.runId,
           capabilityRef: 'email.send',
-          businessKey: `revoke-active:${randomUUID()}`,
-          params: { recipient: 'all@example.com', subject: 'Old Notice', body: 'Deprecated' },
+          businessKey: revokeBusinessKey,
+          params: revokeActionParams,
           requiresApproval: true,
         });
         const revokeAppr = await approveAction(bus, {
@@ -1829,17 +2146,37 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
         ).rows[0]!;
         expect(revokedActiveRow.status).toBe('REVOKED');
 
+        let revokedOutboundCalls = 0;
+        const revokedInvokedKeys: string[] = [];
+        const revokedOutboundAdapter: ObservableOutboundAdapter = {
+          async send(req) {
+            revokedOutboundCalls += 1;
+            revokedInvokedKeys.push(req.businessKey);
+            return {
+              providerAccount: 'mock-smtp',
+              receiptKey: `smtp-receipt:${req.dispatchAttemptId}`,
+              evidence: { delivered: true },
+            };
+          },
+        };
+
         let commitRevokedErr: unknown = null;
         try {
-          await commitAction(bus, {
-            companyId: co.companyId,
-            actorPrincipalId: workerSvc.result.principalId,
-            idempotencyKey: `commit-revoked-active:${randomUUID()}`,
-            actionIntentId: revokePrep.result.actionIntentId,
-            leaseId: revokeClaim.result.leaseId,
-            fencingEpoch: revokeClaim.result.fencingEpoch,
-            approvalId: revokePrep.result.approvalId!,
-          });
+          await executeDurableApprovedDispatch(
+            bus,
+            {
+              actionIntentId: revokePrep.result.actionIntentId,
+              approvalId: revokePrep.result.approvalId!,
+              leaseId: revokeClaim.result.leaseId,
+              fencingEpoch: revokeClaim.result.fencingEpoch,
+              businessKey: revokeBusinessKey,
+              actionParams: revokeActionParams,
+              commitIdempotencyKey: `commit-revoked-active:${randomUUID()}`,
+              handoffIdempotencyKey: `handoff-revoked-active:${randomUUID()}`,
+              outcomeIdempotencyKey: `outcome-revoked-active:${randomUUID()}`,
+            },
+            revokedOutboundAdapter,
+          );
         } catch (err) {
           commitRevokedErr = err;
         }
@@ -1847,13 +2184,16 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
         expect(['FENCING_EPOCH_STALE', 'INVALID_STATE_TRANSITION']).toContain(
           (commitRevokedErr as { code?: string }).code,
         );
+        expect(revokedOutboundCalls).toBe(0);
+        expect(revokedInvokedKeys).toEqual([]);
         const revokedAttempts = await pool.query<{ c: string }>(
           'SELECT COUNT(*) AS c FROM opc.dispatch_attempt WHERE company_id = $1 AND action_intent_id = $2',
           [co.companyId, revokePrep.result.actionIntentId],
         );
         expect(Number(revokedAttempts.rows[0]!.c)).toBe(0);
 
-        // (f) Idempotent HTTP replan retry returns HTTP 200 with replayed planVersion: 2 receipt
+        // (f) Receipt-backed HTTP replan idempotency (even with post-commit chat note deleted),
+        // conflicting retry rejection (409 IDEMPOTENCY_CONFLICT), AND tampered revisionId rejection (409 CONFLICT_CAS)
         const tHttpReplan = await createTask(bus, {
           companyId: co.companyId,
           actorPrincipalId: co.founderPrincipalId,
@@ -1892,6 +2232,20 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
           status: 'READY',
         });
 
+        // Delete the post-commit system note row BEFORE retry to prove replay relies on atomic opc.command_receipt digest
+        const deletedReplanNotes = await pool.query(
+          `DELETE FROM opc.conversation_message cm
+           USING opc.conversation_thread ct
+           WHERE cm.company_id = $1
+             AND ct.company_id = cm.company_id
+             AND ct.id = cm.thread_id
+             AND ct.task_id = $2
+             AND cm.role = 'assistant'
+             AND cm.mode = 'plan_revision'`,
+          [co.companyId, tHttpReplan.result.taskId],
+        );
+        expect(deletedReplanNotes.rowCount).toBeGreaterThanOrEqual(1);
+
         const retryReplan = await app.inject({
           method: 'POST',
           url: `/api/founder-desk/tasks/${tHttpReplan.result.taskId}/replan`,
@@ -1905,11 +2259,112 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
           status: 'READY',
           addedStepKeys: firstReplanBody.addedStepKeys,
         });
+
+        // Delete post-commit note again and retry with same idempotencyKey + DIFFERENT changeSummary -> 409 IDEMPOTENCY_CONFLICT
+        await pool.query(
+          `DELETE FROM opc.conversation_message cm
+           USING opc.conversation_thread ct
+           WHERE cm.company_id = $1
+             AND ct.company_id = cm.company_id
+             AND ct.id = cm.thread_id
+             AND ct.task_id = $2
+             AND cm.role = 'assistant'
+             AND cm.mode = 'plan_revision'`,
+          [co.companyId, tHttpReplan.result.taskId],
+        );
+        const conflictReplan = await app.inject({
+          method: 'POST',
+          url: `/api/founder-desk/tasks/${tHttpReplan.result.taskId}/replan`,
+          headers: { authorization: `Bearer ${co.founderToken}` },
+          payload: {
+            ...replanPayload,
+            changeSummary: '被修改的不同变更摘要',
+          },
+        });
+        expect(conflictReplan.statusCode).toBe(409);
+        expect((conflictReplan.json() as { error?: { code?: string } }).error?.code).toBe(
+          'IDEMPOTENCY_CONFLICT',
+        );
+
+        // Tampered revisionId check: persist a real plan_revision chat message, then alter payload fields -> 409 CONFLICT_CAS
+        const httpReplanThreadId = (
+          await pool.query<{ id: string }>(
+            `SELECT id FROM opc.conversation_thread
+             WHERE company_id = $1 AND kind = 'task' AND task_id = $2
+             LIMIT 1`,
+            [co.companyId, tHttpReplan.result.taskId],
+          )
+        ).rows[0]!.id;
+        const tamperRevChat = await app.inject({
+          method: 'POST',
+          url: '/api/founder-desk/chat',
+          headers: { authorization: `Bearer ${co.founderToken}` },
+          payload: {
+            requestId: randomUUID(),
+            threadId: httpReplanThreadId,
+            messages: [{ role: 'user', content: 'TRIGGER_PLAN_REVISION_FOR_TAMPER_CHECK' }],
+          },
+        });
+        expect(tamperRevChat.statusCode).toBe(200);
+        const tamperRevJson = tamperRevChat.json() as {
+          mode: string;
+          planRevision?: {
+            revisionId: string;
+            baseTaskVersion: number;
+            basePlanVersion: number;
+            summary: string;
+            reuseStepKeys: string[];
+            addSteps: Array<Record<string, unknown>>;
+          };
+        };
+        expect(tamperRevJson.mode).toBe('plan_revision');
+        const persistedRev = tamperRevJson.planRevision!;
+        expect(typeof persistedRev.revisionId).toBe('string');
+
+        const tamperedSummaryReplan = await app.inject({
+          method: 'POST',
+          url: `/api/founder-desk/tasks/${tHttpReplan.result.taskId}/replan`,
+          headers: { authorization: `Bearer ${co.founderToken}` },
+          payload: {
+            expectedVersion: persistedRev.baseTaskVersion,
+            expectedPlanVersion: persistedRev.basePlanVersion,
+            revisionId: persistedRev.revisionId,
+            changeSummary: '篡改后的变更摘要',
+            reuseStepKeys: persistedRev.reuseStepKeys,
+            addSteps: [{ title: '篡改后的非法步骤', intensity: 'deep' }],
+            idempotencyKey: `tampered-rev-summary:${randomUUID()}`,
+          },
+        });
+        expect(tamperedSummaryReplan.statusCode).toBe(409);
+        expect((tamperedSummaryReplan.json() as { error?: { code?: string } }).error?.code).toBe(
+          'CONFLICT_CAS',
+        );
+
+        const tamperedVersionReplan = await app.inject({
+          method: 'POST',
+          url: `/api/founder-desk/tasks/${tHttpReplan.result.taskId}/replan`,
+          headers: { authorization: `Bearer ${co.founderToken}` },
+          payload: {
+            expectedVersion: persistedRev.baseTaskVersion,
+            expectedPlanVersion: persistedRev.basePlanVersion + 1,
+            revisionId: persistedRev.revisionId,
+            changeSummary: persistedRev.summary,
+            reuseStepKeys: persistedRev.reuseStepKeys,
+            addSteps: persistedRev.addSteps,
+            idempotencyKey: `tampered-rev-planver:${randomUUID()}`,
+          },
+        });
+        expect(tamperedVersionReplan.statusCode).toBe(409);
+        expect((tamperedVersionReplan.json() as { error?: { code?: string } }).error?.code).toBe(
+          'CONFLICT_CAS',
+        );
+
         const pvHttpRows = await pool.query<{ version_num: number; status: string }>(
           'SELECT version_num, status FROM opc.plan_version WHERE company_id = $1 AND task_id = $2 ORDER BY version_num ASC',
           [co.companyId, tHttpReplan.result.taskId],
         );
         expect(pvHttpRows.rows.some((r) => r.version_num === 2 && r.status === 'ACTIVE')).toBe(true);
+        expect(pvHttpRows.rows.every((r) => r.version_num <= 2)).toBe(true);
 
         // (d) Safe cancellation via POST /api/tasks/:id/transition (targetStatus: 'CANCELLED')
         // fences active leases & revokes pending approvals AND blocks markAttemptHandoff/commitAction

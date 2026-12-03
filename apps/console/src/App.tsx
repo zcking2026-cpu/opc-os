@@ -324,70 +324,107 @@ const OPS_T0_TOOL_DEFAULT_ARGS: Readonly<Record<OpsT0ToolName, string>> = {
   ),
 };
 
+const OPS_ANALYZE_SOURCES_MAX_SOURCES = 20;
+const OPS_ANALYZE_SOURCES_MAX_DIMENSIONS = 12;
+const OPS_ANALYZE_SOURCES_MIN_EXCERPT_CHARS = 40;
+const OPS_ANALYZE_SOURCES_MAX_EXCERPT_CHARS = 600;
+const OPS_ANALYZE_SOURCES_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+  'sources',
+  'dimensions',
+  'maxExcerptChars',
+]);
+const OPS_ANALYZE_SOURCE_ENTRY_KEYS: ReadonlySet<string> = new Set(['id', 'title', 'text']);
+
 function validateOpsT0ToolArgs(
   capabilityRef: string,
   args: Record<string, unknown>,
 ): string | null {
   switch (capabilityRef) {
     case 'text.analyze_sources': {
+      if (
+        Object.prototype.hasOwnProperty.call(args, 'attachmentIds') &&
+        args['attachmentIds'] !== undefined
+      ) {
+        return '运维快捷创建不会绑定已上传附件，text.analyze_sources 不支持在此填写 "attachmentIds"；请直接提供内联 "sources" 数组，或前往「用户工作台」上传材料后再派发。';
+      }
+      for (const key of Object.keys(args)) {
+        if (!OPS_ANALYZE_SOURCES_ALLOWED_KEYS.has(key) && args[key] !== undefined) {
+          return `text.analyze_sources 包含不支持的参数字段 "${key}"（仅允许 sources、dimensions、maxExcerptChars）。`;
+        }
+      }
+
       const rawSources = args['sources'];
-      const rawAttachmentIds = args['attachmentIds'];
-      const hasSources = Array.isArray(rawSources) && rawSources.length > 0;
-      const hasAttachmentIds = Array.isArray(rawAttachmentIds) && rawAttachmentIds.length > 0;
-      if (!hasSources && !hasAttachmentIds) {
-        return 'text.analyze_sources requires a non-empty "sources" array or "attachmentIds" array.';
+      if (
+        !Array.isArray(rawSources) ||
+        rawSources.length < 1 ||
+        rawSources.length > OPS_ANALYZE_SOURCES_MAX_SOURCES
+      ) {
+        return `text.analyze_sources 在运维快捷创建中必须提供内联非空 "sources" 数组（1–${OPS_ANALYZE_SOURCES_MAX_SOURCES} 条，每条包含非空 id、title 和 text）。`;
       }
-      if (rawSources !== undefined) {
-        if (!Array.isArray(rawSources) || rawSources.length === 0) {
-          return 'text.analyze_sources "sources" must be a non-empty array of { id, title, text } objects.';
+      for (let i = 0; i < rawSources.length; i += 1) {
+        const item = rawSources[i];
+        if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+          return `text.analyze_sources "sources[${i}]" 必须是包含非空 id、title 和 text 的对象。`;
         }
-        for (let i = 0; i < rawSources.length; i += 1) {
-          const item = rawSources[i];
-          if (typeof item !== 'object' || item === null || Array.isArray(item)) {
-            return `text.analyze_sources "sources[${i}]" must be an object with non-empty id, title, and text.`;
-          }
-          const rec = item as Record<string, unknown>;
-          if (
-            typeof rec['id'] !== 'string' ||
-            rec['id'].trim().length === 0 ||
-            typeof rec['title'] !== 'string' ||
-            rec['title'].trim().length === 0 ||
-            typeof rec['text'] !== 'string' ||
-            rec['text'].trim().length === 0
-          ) {
-            return `text.analyze_sources "sources[${i}]" requires non-empty string fields: id, title, and text.`;
+        const rec = item as Record<string, unknown>;
+        for (const key of Object.keys(rec)) {
+          if (!OPS_ANALYZE_SOURCE_ENTRY_KEYS.has(key) && rec[key] !== undefined) {
+            return `text.analyze_sources "sources[${i}]" 包含不支持的字段 "${key}"（仅允许 id、title、text）。`;
           }
         }
-      }
-      if (rawAttachmentIds !== undefined) {
         if (
-          !Array.isArray(rawAttachmentIds) ||
-          rawAttachmentIds.length === 0 ||
-          !rawAttachmentIds.every((id) => typeof id === 'string' && id.trim().length > 0)
+          typeof rec['id'] !== 'string' ||
+          rec['id'].trim().length === 0 ||
+          typeof rec['title'] !== 'string' ||
+          rec['title'].trim().length === 0 ||
+          typeof rec['text'] !== 'string' ||
+          rec['text'].trim().length === 0
         ) {
-          return 'text.analyze_sources "attachmentIds" must be a non-empty array of non-empty strings.';
+          return `text.analyze_sources "sources[${i}]" 需要非空字符串字段：id、title 和 text。`;
         }
       }
-      if (args['dimensions'] !== undefined || (hasSources && !hasAttachmentIds)) {
-        const rawDims = args['dimensions'];
+
+      const rawDims = args['dimensions'];
+      if (
+        !Array.isArray(rawDims) ||
+        rawDims.length < 1 ||
+        rawDims.length > OPS_ANALYZE_SOURCES_MAX_DIMENSIONS ||
+        !rawDims.every((d) => typeof d === 'string' && d.trim().length > 0)
+      ) {
+        return `text.analyze_sources 需要非空字符串数组 "dimensions"（1–${OPS_ANALYZE_SOURCES_MAX_DIMENSIONS} 项，每项均不可为空）。`;
+      }
+
+      if (args['maxExcerptChars'] !== undefined) {
+        const maxExcerptChars = args['maxExcerptChars'];
         if (
-          !Array.isArray(rawDims) ||
-          rawDims.length === 0 ||
-          !rawDims.every((d) => typeof d === 'string' && d.trim().length > 0)
+          typeof maxExcerptChars !== 'number' ||
+          !Number.isInteger(maxExcerptChars) ||
+          maxExcerptChars < OPS_ANALYZE_SOURCES_MIN_EXCERPT_CHARS ||
+          maxExcerptChars > OPS_ANALYZE_SOURCES_MAX_EXCERPT_CHARS
         ) {
-          return 'text.analyze_sources requires a non-empty string array "dimensions".';
+          return `text.analyze_sources "maxExcerptChars" 必须为 ${OPS_ANALYZE_SOURCES_MIN_EXCERPT_CHARS}–${OPS_ANALYZE_SOURCES_MAX_EXCERPT_CHARS} 之间的整数。`;
         }
       }
       return null;
     }
     case 'text.dedupe_lines':
     case 'text.word_count': {
+      for (const key of Object.keys(args)) {
+        if (key !== 'text' && args[key] !== undefined) {
+          return `${capabilityRef} 包含不支持的参数字段 "${key}"（仅允许 text）。`;
+        }
+      }
       if (typeof args['text'] !== 'string' || args['text'].trim().length === 0) {
         return `${capabilityRef} requires a non-empty string "text" argument.`;
       }
       return null;
     }
     case 'math.sum': {
+      for (const key of Object.keys(args)) {
+        if (key !== 'numbers' && args[key] !== undefined) {
+          return `math.sum 包含不支持的参数字段 "${key}"（仅允许 numbers）。`;
+        }
+      }
       const rawNumbers = args['numbers'];
       if (
         !Array.isArray(rawNumbers) ||
@@ -399,7 +436,12 @@ function validateOpsT0ToolArgs(
       return null;
     }
     case 'json.pretty': {
-      if (!('value' in args) || args['value'] === undefined) {
+      for (const key of Object.keys(args)) {
+        if (key !== 'value' && args[key] !== undefined) {
+          return `json.pretty 包含不支持的参数字段 "${key}"（仅允许 value）。`;
+        }
+      }
+      if (!Object.prototype.hasOwnProperty.call(args, 'value') || args['value'] === undefined) {
         return 'json.pretty requires a "value" argument.';
       }
       return null;

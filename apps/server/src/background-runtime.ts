@@ -3201,9 +3201,13 @@ export class OpcServerBackgroundRuntime {
               }
             : {};
 
+      let actualExecutedModelId: string | null = null;
       const meteredModelGateway: ModelGatewayPort = {
         describe: () => baseModelGateway.describe(),
         invokeStream: async function* (req, signal) {
+          if (typeof req.model === 'string' && req.model.trim().length > 0) {
+            actualExecutedModelId = req.model.trim();
+          }
           let settledForRequest = false;
           for await (const event of baseModelGateway.invokeStream(req, signal)) {
             const eventUsage =
@@ -3320,6 +3324,15 @@ export class OpcServerBackgroundRuntime {
         if (execErr instanceof OpcError && execErr.code === 'CONFLICT_CAS') {
           return false;
         }
+        if (actualExecutedModelId !== null) {
+          strategyMeta['executedModelId'] = actualExecutedModelId;
+          if (isPlainRecord(strategyMeta['cognitiveStrategy'])) {
+            strategyMeta['cognitiveStrategy'] = {
+              ...strategyMeta['cognitiveStrategy'],
+              executedModelId: actualExecutedModelId,
+            };
+          }
+        }
         const errMessage = execErr instanceof Error ? execErr.message : String(execErr);
         const errCode = execErr instanceof OpcError ? execErr.code : 'EXECUTION_FAILED';
         await this.#recordExecutionExperienceBestEffort({
@@ -3349,6 +3362,16 @@ export class OpcServerBackgroundRuntime {
           limitations: [`执行异常中断：${errMessage.slice(0, 240)}`],
         }).catch(() => undefined);
         throw execErr;
+      }
+
+      if (actualExecutedModelId !== null) {
+        strategyMeta['executedModelId'] = actualExecutedModelId;
+        if (isPlainRecord(strategyMeta['cognitiveStrategy'])) {
+          strategyMeta['cognitiveStrategy'] = {
+            ...strategyMeta['cognitiveStrategy'],
+            executedModelId: actualExecutedModelId,
+          };
+        }
       }
 
       const mergedSources = this.#dedupeStepSources([...stepSources, ...recordedMaterialSources]);
@@ -5670,7 +5693,10 @@ export class OpcServerBackgroundRuntime {
               }
 
               const idMatches = opts.profiles.filter(
-                (p) => p.profileId === dec.selected!.profileId,
+                (p) =>
+                  p.profileId === dec.selected!.profileId &&
+                  p.supportedTiers.includes(dec.selected!.tier) &&
+                  (modelRef === null || p.modelId === null || p.modelId === modelRef),
               );
               const modelRefMatches =
                 modelRef !== null
@@ -5679,14 +5705,11 @@ export class OpcServerBackgroundRuntime {
                         p.modelId === modelRef && p.supportedTiers.includes(dec.selected!.tier),
                     )
                   : [];
-              const tierMatches = opts.profiles.filter((p) =>
-                p.supportedTiers.includes(dec.selected!.tier),
-              );
 
+              const hasExactCatalogCandidate =
+                idMatches.length > 0 || modelRefMatches.length > 0;
               const matchedSelection =
-                trySelectStatic(idMatches) ??
-                trySelectStatic(modelRefMatches) ??
-                trySelectStatic(tierMatches);
+                trySelectStatic(idMatches) ?? trySelectStatic(modelRefMatches);
 
               if (matchedSelection !== null) {
                 cognitiveApplied = true;
@@ -5694,7 +5717,9 @@ export class OpcServerBackgroundRuntime {
                 effectiveProfiles = [matchedSelection.profile];
               } else {
                 cognitiveApplied = false;
-                fallbackReason = 'cognitive_profile_incompatible_with_live_constraints';
+                fallbackReason = hasExactCatalogCandidate
+                  ? 'cognitive_profile_incompatible_with_live_constraints'
+                  : 'cognitive_model_not_in_live_catalog_tier_fallback';
               }
             }
 

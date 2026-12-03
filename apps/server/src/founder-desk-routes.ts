@@ -1198,6 +1198,11 @@ function validateAgainstJsonSchema(
     }
     if (isRecord(schema['items'])) {
       for (let idx = 0; idx < value.length; idx += 1) {
+        if (!Object.hasOwn(value, idx)) {
+          invalidFields.push(`${fieldLabel}[${idx}]`);
+          issues.push(`field "${fieldLabel}[${idx}]" must not be sparse`);
+          continue;
+        }
         validateAgainstJsonSchema(
           value[idx],
           schema['items'],
@@ -1280,10 +1285,29 @@ export interface T0ToolArgsValidationResult {
   readonly issues: readonly string[];
 }
 
+export interface ValidateT0ToolArgsOptions {
+  readonly allowAttachmentBackedT0?: boolean;
+}
+
+function checkStrictToolKeys(
+  toolArgs: Record<string, unknown>,
+  allowedKeys: ReadonlySet<string>,
+  invalidFields: string[],
+  issues: string[],
+): void {
+  for (const k of Object.keys(toolArgs)) {
+    if (!allowedKeys.has(k)) {
+      invalidFields.push(k);
+      issues.push(`unexpected field "${k}"`);
+    }
+  }
+}
+
 export function validateT0ToolArguments(
   toolName: string,
   toolArgs: Record<string, unknown>,
   descriptor: LiveToolCatalogEntry,
+  options?: ValidateT0ToolArgsOptions,
 ): T0ToolArgsValidationResult {
   if (descriptor.riskTier !== 'T0' || descriptor.idempotent === false) {
     return {
@@ -1295,17 +1319,24 @@ export function validateT0ToolArguments(
     };
   }
 
+  const allowAttachmentBackedT0 = options?.allowAttachmentBackedT0 ?? true;
   const missingFields: string[] = [];
   const invalidFields: string[] = [];
   const issues: string[] = [];
 
   if (toolName === 'text.analyze_sources') {
     const allowedKeys = new Set(['sources', 'attachmentIds', 'dimensions', 'maxExcerptChars']);
-    for (const k of Object.keys(toolArgs)) {
-      if (!allowedKeys.has(k) && toolArgs[k] !== undefined) {
-        invalidFields.push(k);
-        issues.push(`unexpected field "${k}"`);
-      }
+    checkStrictToolKeys(toolArgs, allowedKeys, invalidFields, issues);
+
+    if (
+      !allowAttachmentBackedT0 &&
+      Object.hasOwn(toolArgs, 'attachmentIds') &&
+      toolArgs['attachmentIds'] !== undefined
+    ) {
+      invalidFields.push('attachmentIds');
+      issues.push(
+        'raw task creation does not bind attachments; provide inline "sources" instead of "attachmentIds"',
+      );
     }
 
     const rawDims = toolArgs['dimensions'];
@@ -1316,7 +1347,7 @@ export function validateT0ToolArguments(
       !Array.isArray(rawDims) ||
       rawDims.length < 1 ||
       rawDims.length > 12 ||
-      !rawDims.every((d) => typeof d === 'string' && d.trim().length > 0)
+      rawDims.some((d, idx) => !Object.hasOwn(rawDims, idx) || typeof d !== 'string' || d.trim().length === 0)
     ) {
       invalidFields.push('dimensions');
       issues.push('field "dimensions" must be an array of 1..12 non-empty strings');
@@ -1341,6 +1372,11 @@ export function validateT0ToolArguments(
         issues.push('field "sources" must be an array of 1..20 source entries');
       } else {
         for (let idx = 0; idx < rawSources.length; idx += 1) {
+          if (!Object.hasOwn(rawSources, idx)) {
+            invalidFields.push(`sources[${idx}]`);
+            issues.push(`field "sources[${idx}]" must not be sparse`);
+            continue;
+          }
           validateAgainstJsonSchema(
             rawSources[idx],
             {
@@ -1359,19 +1395,24 @@ export function validateT0ToolArguments(
             issues,
           );
         }
-        hasValidSources = issues.length === 0 || (!missingFields.some((f) => f.startsWith('sources')) && !invalidFields.some((f) => f.startsWith('sources')));
+        hasValidSources =
+          issues.length === 0 ||
+          (!missingFields.some((f) => f.startsWith('sources')) &&
+            !invalidFields.some((f) => f.startsWith('sources')));
       }
     }
 
-    if (rawAttachmentIds !== undefined) {
+    if (rawAttachmentIds !== undefined && allowAttachmentBackedT0) {
       if (
         !Array.isArray(rawAttachmentIds) ||
         rawAttachmentIds.length < 1 ||
-        rawAttachmentIds.length > 32 ||
-        !rawAttachmentIds.every((id) => typeof id === 'string' && UUID_HEX_REGEX.test(id))
+        rawAttachmentIds.length > 20 ||
+        rawAttachmentIds.some(
+          (id, idx) => !Object.hasOwn(rawAttachmentIds, idx) || typeof id !== 'string' || !UUID_HEX_REGEX.test(id),
+        )
       ) {
         invalidFields.push('attachmentIds');
-        issues.push('field "attachmentIds" must be an array of 1..32 UUIDs');
+        issues.push('field "attachmentIds" must be an array of 1..20 UUIDs');
       } else {
         hasValidAttachments = true;
       }
@@ -1380,9 +1421,81 @@ export function validateT0ToolArguments(
     if (rawSources === undefined && rawAttachmentIds === undefined) {
       missingFields.push('sources');
       issues.push('missing required field "sources" (or non-empty "attachmentIds")');
-    } else if (!hasValidSources && !hasValidAttachments && !invalidFields.includes('sources') && !invalidFields.includes('attachmentIds')) {
+    } else if (
+      !hasValidSources &&
+      !hasValidAttachments &&
+      !invalidFields.includes('sources') &&
+      !invalidFields.includes('attachmentIds')
+    ) {
       missingFields.push('sources');
       issues.push('at least one entry in "sources" or "attachmentIds" is required');
+    }
+  } else if (toolName === 'text.dedupe_lines' || toolName === 'text.word_count') {
+    checkStrictToolKeys(toolArgs, new Set(['text']), invalidFields, issues);
+    if (!Object.hasOwn(toolArgs, 'text') || toolArgs['text'] === undefined) {
+      missingFields.push('text');
+      issues.push('missing required field "text"');
+    } else if (typeof toolArgs['text'] !== 'string' || toolArgs['text'].length === 0) {
+      invalidFields.push('text');
+      issues.push('field "text" must be a non-empty string');
+    }
+  } else if (toolName === 'math.sum') {
+    checkStrictToolKeys(toolArgs, new Set(['numbers']), invalidFields, issues);
+    if (!Object.hasOwn(toolArgs, 'numbers') || toolArgs['numbers'] === undefined) {
+      missingFields.push('numbers');
+      issues.push('missing required field "numbers"');
+    } else {
+      const numbers = toolArgs['numbers'];
+      if (!Array.isArray(numbers) || numbers.length === 0) {
+        invalidFields.push('numbers');
+        issues.push('field "numbers" must be a non-empty array of finite numbers');
+      } else {
+        for (let idx = 0; idx < numbers.length; idx += 1) {
+          if (
+            !Object.hasOwn(numbers, idx) ||
+            typeof numbers[idx] !== 'number' ||
+            !Number.isFinite(numbers[idx])
+          ) {
+            invalidFields.push(`numbers[${idx}]`);
+            issues.push(`field "numbers[${idx}]" must be a finite number`);
+          }
+        }
+      }
+    }
+  } else if (toolName === 'json.pretty') {
+    checkStrictToolKeys(toolArgs, new Set(['value']), invalidFields, issues);
+    if (!Object.hasOwn(toolArgs, 'value') || toolArgs['value'] === undefined) {
+      missingFields.push('value');
+      issues.push('missing required field "value"');
+    } else {
+      try {
+        canonicalizeJson(toolArgs['value']);
+      } catch {
+        invalidFields.push('value');
+        issues.push('field "value" must be valid JSON');
+      }
+    }
+  } else if (toolName === 'materials.list_and_read') {
+    checkStrictToolKeys(toolArgs, new Set(['attachmentIds', 'maxCharsPerFile']), invalidFields, issues);
+    const rawAttachmentIds = toolArgs['attachmentIds'];
+    if (rawAttachmentIds !== undefined) {
+      if (
+        !Array.isArray(rawAttachmentIds) ||
+        rawAttachmentIds.length > 32 ||
+        rawAttachmentIds.some(
+          (id, idx) => !Object.hasOwn(rawAttachmentIds, idx) || typeof id !== 'string' || !UUID_HEX_REGEX.test(id),
+        )
+      ) {
+        invalidFields.push('attachmentIds');
+        issues.push('field "attachmentIds" must be an array of at most 32 UUIDs');
+      }
+    }
+    if (toolArgs['maxCharsPerFile'] !== undefined) {
+      const m = toolArgs['maxCharsPerFile'];
+      if (typeof m !== 'number' || !Number.isInteger(m) || m < 200 || m > 65_536) {
+        invalidFields.push('maxCharsPerFile');
+        issues.push('field "maxCharsPerFile" must be an integer between 200 and 65536');
+      }
     }
   } else if (isRecord(descriptor.inputSchema)) {
     validateAgainstJsonSchema(
@@ -2006,6 +2119,107 @@ function formatPreviewScalar(val: unknown): string {
   return '';
 }
 
+function normalizeDecimalCanonical(rawDecimal: string): string | null {
+  const trimmed = rawDecimal.trim();
+  const match = /^(\d+)(?:\.(\d+))?$/.exec(trimmed);
+  if (match === null) {
+    return null;
+  }
+  const intPart = (match[1] ?? '0').replace(/^0+(?=\d)/, '');
+  const fracPart = (match[2] ?? '').replace(/0+$/, '');
+  return fracPart.length > 0 ? `${intPart}.${fracPart}` : intPart;
+}
+
+function numberToPlainNonNegativeDecimal(num: number): string | null {
+  if (!Number.isFinite(num) || num < 0) {
+    return null;
+  }
+  const raw = Object.is(num, -0) ? '0' : String(num);
+  if (!/[eE]/.test(raw)) {
+    return raw;
+  }
+  const sciMatch = /^(\d+)(?:\.(\d+))?[eE]([+-]?\d+)$/.exec(raw);
+  if (sciMatch === null) {
+    return null;
+  }
+  const intPart = sciMatch[1] ?? '0';
+  const fracPart = sciMatch[2] ?? '';
+  const exp = Number.parseInt(sciMatch[3]!, 10);
+  if (!Number.isSafeInteger(exp)) {
+    return null;
+  }
+  const digits = `${intPart}${fracPart}`;
+  const decimalPos = intPart.length + exp;
+  if (decimalPos <= 0) {
+    return `0.${'0'.repeat(-decimalPos)}${digits}`;
+  }
+  if (decimalPos >= digits.length) {
+    return `${digits}${'0'.repeat(decimalPos - digits.length)}`;
+  }
+  return `${digits.slice(0, decimalPos)}.${digits.slice(decimalPos)}`;
+}
+
+function formatExactMicroUsdDecimal(rawMicro: unknown): {
+  readonly display: string;
+  readonly canonical: string;
+} | null {
+  let microStr = '';
+  if (typeof rawMicro === 'bigint') {
+    if (rawMicro < 0n) {
+      return null;
+    }
+    microStr = rawMicro.toString();
+  } else if (typeof rawMicro === 'number') {
+    if (!Number.isSafeInteger(rawMicro) || rawMicro < 0) {
+      return null;
+    }
+    microStr = String(rawMicro);
+  } else if (typeof rawMicro === 'string') {
+    const trimmed = rawMicro.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      return null;
+    }
+    microStr = trimmed;
+  } else {
+    return null;
+  }
+
+  const val = BigInt(microStr);
+  const dollars = val / 1_000_000n;
+  const remainder = val % 1_000_000n;
+  const fracRaw = remainder.toString().padStart(6, '0').replace(/0+$/, '');
+  const fracDisplay = fracRaw.length < 2 ? fracRaw.padEnd(2, '0') : fracRaw;
+  const display = `${dollars.toString()}.${fracDisplay}`;
+  const canonical = fracRaw.length > 0 ? `${dollars.toString()}.${fracRaw}` : dollars.toString();
+  return { display, canonical };
+}
+
+function parseExactPaymentAmountField(raw: unknown): {
+  readonly display: string;
+  readonly canonical: string;
+} | null {
+  if (typeof raw === 'number') {
+    const plain = numberToPlainNonNegativeDecimal(raw);
+    if (plain === null) {
+      return null;
+    }
+    const canonical = normalizeDecimalCanonical(plain);
+    if (canonical === null) {
+      return null;
+    }
+    return { display: plain, canonical };
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    const canonical = normalizeDecimalCanonical(trimmed);
+    if (canonical === null) {
+      return null;
+    }
+    return { display: trimmed, canonical };
+  }
+  return null;
+}
+
 /**
  * Formats the exact hashed `params_json` into a structured, secret-redacted business preview
  * bound to `(paramsHash, reviewRef)` for eligible human approvers (`F-013`).
@@ -2103,68 +2317,144 @@ export function buildApprovalBusinessPreview(input: {
     lower.includes('refund');
 
   if (isPayment) {
-    const recipient = pickPreviewString(
-      params,
-      ['recipient', 'payee', 'to', 'merchant', 'account', 'vendor'],
-      240,
-    );
-    const rawAmount = params['amount'] ?? params['price'] ?? params['total'];
-    let amount: string | null = null;
-    if (typeof rawAmount === 'number') {
-      if (Number.isFinite(rawAmount) && rawAmount >= 0) {
-        amount = String(rawAmount);
+    const recipientKeys = ['recipient', 'payee', 'to', 'merchant', 'account', 'vendor'] as const;
+    const recipientValues: string[] = [];
+    let hasInvalidRecipient = false;
+    for (const key of recipientKeys) {
+      if (!Object.hasOwn(params, key) || params[key] === undefined || params[key] === null) {
+        continue;
       }
-    } else if (typeof rawAmount === 'string') {
-      const trimmedAmount = rawAmount.trim();
-      if (trimmedAmount.length > 0) {
-        amount = trimmedAmount;
-      }
-    } else if (params['amountMicroUsd'] !== undefined && params['amountMicroUsd'] !== null) {
-      const rawMicro = params['amountMicroUsd'];
-      const microStr =
-        typeof rawMicro === 'number' && Number.isSafeInteger(rawMicro) && rawMicro >= 0
-          ? String(rawMicro)
-          : typeof rawMicro === 'string' && /^\d+$/.test(rawMicro.trim())
-            ? rawMicro.trim()
-            : '';
-      if (microStr.length > 0) {
-        const val = BigInt(microStr);
-        amount = val === 0n ? '$0.00' : formatMicroUsdAsUsd(microStr);
+      const val = params[key];
+      if (typeof val === 'string' && val.trim().length > 0) {
+        const cleaned = val.trim();
+        recipientValues.push(cleaned.length > 240 ? `${cleaned.slice(0, 237)}...` : cleaned);
+      } else {
+        hasInvalidRecipient = true;
       }
     }
-    const currency = pickPreviewString(params, ['currency'], 16);
+    const distinctRecipients = [...new Set(recipientValues)];
+    const recipientConflict = distinctRecipients.length > 1;
+    const recipient =
+      !recipientConflict && !hasInvalidRecipient && distinctRecipients.length === 1
+        ? distinctRecipients[0]!
+        : '';
+
+    const amountKeys = ['amountMicroUsd', 'amount', 'price', 'total'] as const;
+    const parsedAmounts: Array<{
+      readonly key: string;
+      readonly display: string;
+      readonly canonical: string;
+    }> = [];
+    let hasInvalidAmount = false;
+    let hasValidMicroUsd = false;
+    let hasAnyMicroUsdField = false;
+
+    for (const key of amountKeys) {
+      if (!Object.hasOwn(params, key) || params[key] === undefined || params[key] === null) {
+        continue;
+      }
+      if (key === 'amountMicroUsd') {
+        hasAnyMicroUsdField = true;
+        const parsed = formatExactMicroUsdDecimal(params[key]);
+        if (parsed !== null) {
+          hasValidMicroUsd = true;
+          parsedAmounts.push({ key, ...parsed });
+        } else {
+          hasInvalidAmount = true;
+        }
+      } else {
+        const parsed = parseExactPaymentAmountField(params[key]);
+        if (parsed !== null) {
+          parsedAmounts.push({ key, ...parsed });
+        } else {
+          hasInvalidAmount = true;
+        }
+      }
+    }
+    const distinctCanonAmounts = [...new Set(parsedAmounts.map((a) => a.canonical))];
+    const amountConflict = distinctCanonAmounts.length > 1;
+    const microEntry = parsedAmounts.find((a) => a.key === 'amountMicroUsd');
+    const amount =
+      !amountConflict && !hasInvalidAmount && parsedAmounts.length > 0
+        ? (microEntry ?? parsedAmounts[0]!).display
+        : null;
+
+    let explicitCurrency = '';
+    let hasInvalidCurrency = false;
+    if (
+      Object.hasOwn(params, 'currency') &&
+      params['currency'] !== undefined &&
+      params['currency'] !== null
+    ) {
+      const rawCurrency = params['currency'];
+      if (typeof rawCurrency === 'string' && rawCurrency.trim().length > 0) {
+        const cleanedCur = rawCurrency.trim().toUpperCase();
+        explicitCurrency = cleanedCur.length > 16 ? cleanedCur.slice(0, 16) : cleanedCur;
+      } else {
+        hasInvalidCurrency = true;
+      }
+    }
+    const currencyConflict =
+      hasAnyMicroUsdField && explicitCurrency.length > 0 && explicitCurrency !== 'USD';
+    const currency =
+      currencyConflict || hasInvalidCurrency
+        ? ''
+        : explicitCurrency.length > 0
+          ? explicitCurrency
+          : hasValidMicroUsd
+            ? 'USD'
+            : '';
+
     const memo = pickPreviewString(params, ['memo', 'reason', 'description', 'note'], 400);
 
     const missingTerms: string[] = [];
-    if (recipient.length === 0) {
+    if (recipientConflict) {
+      missingTerms.push('收款方存在冲突字段');
+    } else if (recipient.length === 0) {
       missingTerms.push('收款方');
     }
-    if (amount === null) {
+    if (amountConflict) {
+      missingTerms.push('金额存在冲突字段，无法确认唯一金额');
+    } else if (amount === null) {
       missingTerms.push('金额');
     }
-    if (currency.length === 0) {
+    if (currencyConflict) {
+      missingTerms.push('币种存在冲突字段（amountMicroUsd 与 currency 不一致）');
+    } else if (currency.length === 0) {
       missingTerms.push('币种');
     }
+
     const incomplete = missingTerms.length > 0;
+    const amountDisplayPart = amountConflict
+      ? '（金额存在冲突）'
+      : amount !== null
+        ? amount
+        : '（未提供金额）';
+    const currencyDisplayPart = currencyConflict
+      ? '（币种存在冲突）'
+      : currency.length > 0
+        ? currency
+        : '（未提供币种）';
     const amountCurrencyDisplay =
       amount !== null && currency.length > 0
         ? `${amount} ${currency}`
-        : amount !== null
-          ? `${amount}（未提供币种）`
-          : currency.length > 0
-            ? `（未提供金额） ${currency}`
-            : '（未提供金额与币种）';
+        : `${amountDisplayPart} ${currencyDisplayPart}`.trim();
+    const recipientDisplay = recipientConflict
+      ? '（收款方存在冲突）'
+      : recipient.length > 0
+        ? recipient
+        : '（未提供收款方）';
 
     return {
       kind: 'payment',
       title: incomplete
-        ? `资金支付（关键条款缺失：${missingTerms.join('、')}）`
+        ? `资金支付（关键条款缺失或冲突：${missingTerms.join('、')}）`
         : `资金支付：${amount} ${currency}`,
       summary: incomplete
-        ? `${summary}；警告：该支付请求缺少必要条款（${missingTerms.join('、')}），请勿直接批准，需先补充核验。`
+        ? `${summary}；警告：该支付请求缺少必要条款或存在字段冲突（${missingTerms.join('、')}），请勿直接批准，需先补充核验。`
         : summary,
       fields: [
-        { label: '收款方', value: recipient.length > 0 ? recipient : '（未提供收款方）' },
+        { label: '收款方', value: recipientDisplay },
         { label: '金额与币种', value: amountCurrencyDisplay },
         ...(memo.length > 0 ? [{ label: '付款备注', value: memo }] : []),
         { label: '核验摘要', value: input.reviewRef.slice(0, 16) },
