@@ -46,8 +46,16 @@ function isForbiddenError(err: unknown): boolean {
   return err instanceof OpcApiError && (err.status === 403 || err.code === 'FORBIDDEN');
 }
 
+function isCompanyStoppedError(err: unknown): boolean {
+  return err instanceof OpcApiError && err.code === 'COMPANY_STOPPED';
+}
+
 function isConflictError(err: unknown): boolean {
-  return err instanceof OpcApiError && (err.status === 409 || err.code === 'CONFLICT_CAS');
+  return (
+    err instanceof OpcApiError &&
+    !isCompanyStoppedError(err) &&
+    (err.status === 409 || err.code === 'CONFLICT_CAS')
+  );
 }
 
 function parseStrictNonNegInt(raw: string): number | null {
@@ -113,8 +121,19 @@ export function SettingsPage() {
   const { theme, setTheme } = useTheme();
   const { defaultLanding, defaultIntensity, setDefaultLanding, setDefaultIntensity } =
     useWorkspacePrefs();
-  const { overview, guardState, guardStale, refreshCore } = useWorkspaceData();
+  const {
+    overview,
+    guardState,
+    guardStale,
+    coreError,
+    refreshing,
+    overviewRefreshSeq,
+    refreshCore,
+    markGuardStale,
+  } = useWorkspaceData();
   const { navigate } = useRouter();
+
+  const isGuardActive = guardState === 'active' && !guardStale;
 
   const sessionGenRef = useRef<number>(sessionGen);
   sessionGenRef.current = sessionGen;
@@ -152,10 +171,6 @@ export function SettingsPage() {
       setAttentionLoading(true);
       setAttentionLoadError(null);
       setAttentionForbidden(false);
-      if (resetDirty) {
-        setAttentionConflict(false);
-        setAttentionSaveError(null);
-      }
 
       try {
         const inbox = await fetchAttentionInbox(token, false, controller.signal);
@@ -169,6 +184,10 @@ export function SettingsPage() {
         setSilenceP3(silenced.has('P3'));
         setDigestWindowInput(String(inbox.preference.digestBatchWindowSeconds));
         setAttentionDirty(false);
+        if (resetDirty) {
+          setAttentionConflict(false);
+          setAttentionSaveError(null);
+        }
       } catch (err: unknown) {
         if (controller.signal.aborted || isAbortError(err) || sessionGenRef.current !== reqGen) {
           return;
@@ -217,7 +236,7 @@ export function SettingsPage() {
     event: FormEvent<HTMLFormElement>,
   ): Promise<void> => {
     event.preventDefault();
-    if (token.length === 0 || attentionSaving || guardState === 'stopped' || guardStale) {
+    if (token.length === 0 || attentionSaving || !isGuardActive || attentionConflict) {
       return;
     }
 
@@ -275,7 +294,15 @@ export function SettingsPage() {
         );
         return;
       }
+      if (isCompanyStoppedError(err)) {
+        markGuardStale();
+        setAttentionSaveError(
+          '工作空间已处于紧急暂停状态，通知偏好修改被拒绝，正在同步最新状态。',
+        );
+        return;
+      }
       if (isConflictError(err)) {
+        markGuardStale();
         setAttentionConflict(true);
         setAttentionSaveError(
           '通知偏好已被其他会话更新（版本冲突 409），请重新加载最新配置后再保存。',
@@ -290,6 +317,17 @@ export function SettingsPage() {
     }
   };
 
+  const attentionWriteBlockedReason: string | null =
+    guardState === 'stopped'
+      ? '工作空间当前处于紧急暂停状态，通知偏好修改已临时禁用。'
+      : guardStale
+        ? '正在同步最新工作区守卫状态，请稍候再修改通知偏好。'
+        : guardState === 'loading'
+          ? '正在加载工作区运行状态，请稍候再修改通知偏好…'
+          : guardState === 'error'
+            ? '当前无法确认工作区最新状态，请先刷新工作区后再修改通知偏好。'
+            : null;
+
   // ── Section 3: Concurrency Quota Form ──
   const [maxAgentsInput, setMaxAgentsInput] = useState<string>('');
   const [maxRequestsInput, setMaxRequestsInput] = useState<string>('');
@@ -300,6 +338,9 @@ export function SettingsPage() {
   const [quotaError, setQuotaError] = useState<string | null>(null);
   const [quotaConflict, setQuotaConflict] = useState<boolean>(false);
   const [quotaSuccess, setQuotaSuccess] = useState<string | null>(null);
+  const [quotaRefreshRequested, setQuotaRefreshRequested] = useState<boolean>(false);
+  const [quotaRefreshInFlight, setQuotaRefreshInFlight] = useState<boolean>(false);
+  const quotaRefreshStartSeqRef = useRef<number>(overviewRefreshSeq);
 
   // Sync quota form fields from overview.quota while untouched
   useEffect(() => {
@@ -318,7 +359,53 @@ export function SettingsPage() {
     setQuotaError(null);
     setQuotaConflict(false);
     setQuotaSuccess(null);
+    setQuotaRefreshRequested(false);
+    setQuotaRefreshInFlight(false);
   }, [sessionGen]);
+
+  const handleRefreshQuota = useCallback(async (): Promise<void> => {
+    const reqGen = sessionGenRef.current;
+    quotaRefreshStartSeqRef.current = overviewRefreshSeq;
+    setQuotaRefreshInFlight(true);
+    setQuotaRefreshRequested(true);
+    try {
+      await refreshCore();
+    } finally {
+      if (sessionGenRef.current === reqGen) {
+        setQuotaRefreshInFlight(false);
+      }
+    }
+  }, [overviewRefreshSeq, refreshCore]);
+
+  useEffect(() => {
+    if (!quotaRefreshRequested || quotaRefreshInFlight || refreshing) {
+      return;
+    }
+    setQuotaRefreshRequested(false);
+    if (
+      overview !== null &&
+      guardState !== 'error' &&
+      (overviewRefreshSeq > quotaRefreshStartSeqRef.current || coreError === null)
+    ) {
+      if (quotaConflict) {
+        setQuotaDirty(false);
+      }
+      setQuotaConflict(false);
+      setQuotaError(null);
+      setQuotaSuccess(null);
+    } else if (quotaConflict) {
+      setQuotaError('刷新最新并发配额失败，请检查网络连接后重试。');
+    }
+  }, [
+    coreError,
+    guardState,
+    overview,
+    overviewRefreshSeq,
+    quotaConflict,
+    quotaRefreshInFlight,
+    quotaRefreshRequested,
+    refreshing,
+  ]);
 
   const quotaWriteBlockedReason: string | null =
     guardState === 'stopped'
@@ -332,7 +419,7 @@ export function SettingsPage() {
             : null;
 
   const isQuotaFormDisabled =
-    guardState !== 'active' || guardStale || overview === null || quotaSaving;
+    guardState !== 'active' || guardStale || overview === null || quotaSaving || quotaConflict;
 
   const handleSaveQuota = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
     event.preventDefault();
@@ -391,7 +478,15 @@ export function SettingsPage() {
         );
         return;
       }
+      if (isCompanyStoppedError(err)) {
+        markGuardStale();
+        setQuotaError(
+          '工作空间已处于紧急暂停状态，并发配额修改被拒绝，正在同步最新状态。',
+        );
+        return;
+      }
       if (isConflictError(err)) {
+        markGuardStale();
         setQuotaConflict(true);
         setQuotaError(
           '并发配额已被其他会话修改（版本冲突 409），请刷新同步最新配额版本后再提交。',
@@ -541,6 +636,30 @@ export function SettingsPage() {
             className="settings-form"
             onSubmit={(event) => void handleSaveAttentionPreferences(event)}
           >
+            {attentionWriteBlockedReason !== null ? (
+              <p className="settings-note settings-note--warning" role="status">
+                {attentionWriteBlockedReason}
+              </p>
+            ) : null}
+
+            {attentionLoadError !== null && attentionInbox !== null ? (
+              <ErrorState
+                compact
+                title="刷新通知偏好失败"
+                message={attentionLoadError}
+                onRetry={() => {
+                  void loadAttentionPreferences(true);
+                }}
+                retryLabel="重试加载"
+              />
+            ) : null}
+
+            {attentionConflict && attentionSaveError === null ? (
+              <p className="settings-note settings-note--warning" role="status">
+                通知偏好版本已过期，请先点击「刷新配置」重新加载最新配置后再保存。
+              </p>
+            ) : null}
+
             {attentionSaveError !== null ? (
               <ErrorState
                 compact
@@ -610,7 +729,7 @@ export function SettingsPage() {
                     type="checkbox"
                     className="settings-checkbox"
                     checked={silenceP1}
-                    disabled={attentionSaving || guardState === 'stopped'}
+                    disabled={!isGuardActive || attentionSaving || attentionConflict}
                     onChange={(event) => {
                       setSilenceP1(event.target.checked);
                       setAttentionDirty(true);
@@ -639,7 +758,7 @@ export function SettingsPage() {
                     type="checkbox"
                     className="settings-checkbox"
                     checked={silenceP2}
-                    disabled={attentionSaving || guardState === 'stopped'}
+                    disabled={!isGuardActive || attentionSaving || attentionConflict}
                     onChange={(event) => {
                       setSilenceP2(event.target.checked);
                       setAttentionDirty(true);
@@ -668,7 +787,7 @@ export function SettingsPage() {
                     type="checkbox"
                     className="settings-checkbox"
                     checked={silenceP3}
-                    disabled={attentionSaving || guardState === 'stopped'}
+                    disabled={!isGuardActive || attentionSaving || attentionConflict}
                     onChange={(event) => {
                       setSilenceP3(event.target.checked);
                       setAttentionDirty(true);
@@ -687,7 +806,7 @@ export function SettingsPage() {
                 min={0}
                 step={60}
                 value={digestWindowInput}
-                disabled={attentionSaving || guardState === 'stopped'}
+                disabled={!isGuardActive || attentionSaving || attentionConflict}
                 hint="同类别非紧急通知将按该时间窗口合并汇总，0 表示不合并。"
                 onChange={(event) => {
                   setDigestWindowInput(event.target.value);
@@ -705,7 +824,7 @@ export function SettingsPage() {
               </span>
 
               <div className="settings-form-actions-right">
-                {attentionDirty ? (
+                {attentionDirty && !attentionConflict ? (
                   <Button
                     variant="ghost"
                     size="sm"
@@ -720,7 +839,7 @@ export function SettingsPage() {
                   variant="primary"
                   size="sm"
                   loading={attentionSaving}
-                  disabled={guardState === 'stopped' || guardStale || attentionSaving}
+                  disabled={!isGuardActive || attentionSaving || attentionConflict}
                 >
                   保存通知偏好
                 </Button>
@@ -748,6 +867,16 @@ export function SettingsPage() {
               查看当前工作空间的资金预算账户、预算信封（只读），并调整 AI 团队并发执行配额。
             </p>
           </div>
+
+          <Button
+            variant="ghost"
+            size="sm"
+            loading={quotaRefreshInFlight || refreshing}
+            disabled={quotaSaving}
+            onClick={() => void handleRefreshQuota()}
+          >
+            刷新配额
+          </Button>
         </div>
 
         {/* 3a. Budget Accounts & Envelopes (Read-only) */}
@@ -923,15 +1052,18 @@ export function SettingsPage() {
               {...(quotaConflict
                 ? {
                     onRetry: () => {
-                      setQuotaDirty(false);
-                      setQuotaConflict(false);
-                      setQuotaError(null);
-                      void refreshCore();
+                      void handleRefreshQuota();
                     },
                     retryLabel: '刷新最新配额',
                   }
                 : { onDismiss: () => setQuotaError(null) })}
             />
+          ) : null}
+
+          {quotaConflict && quotaError === null ? (
+            <p className="settings-note settings-note--warning" role="status">
+              并发配额版本已过期，请先点击「刷新配额」同步最新版本后再提交。
+            </p>
           ) : null}
 
           {quotaSuccess !== null ? (
@@ -1009,7 +1141,7 @@ export function SettingsPage() {
               </span>
 
               <div className="settings-form-actions-right">
-                {quotaDirty && overview !== null ? (
+                {quotaDirty && !quotaConflict && overview !== null ? (
                   <Button
                     variant="ghost"
                     size="sm"

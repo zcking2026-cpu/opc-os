@@ -728,6 +728,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
     userDeliverablesByTask,
     taskDetailsByTask,
     taskErrorsByTask,
+    revalidatingDeliverablesByTask,
     loadUserDeliverables,
     loadTaskDetailById,
     invalidateTaskCache,
@@ -757,8 +758,8 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
   // Prefer direct-fetched TaskDetailDto, falling back to overview TaskDto
   const task = detailTask ?? overviewTask;
 
-  const [initialFetching, setInitialFetching] = useState<boolean>(false);
-  const [revalidatingDeliverables, setRevalidatingDeliverables] = useState<boolean>(false);
+  const [revalidatingTask, setRevalidatingTask] = useState<boolean>(false);
+  const [hasLoadedOnceForKey, setHasLoadedOnceForKey] = useState<string | null>(null);
   const [manualRefreshing, setManualRefreshing] = useState<boolean>(false);
   const [copiedId, setCopiedId] = useState<boolean>(false);
 
@@ -797,19 +798,51 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
   forbiddenRef.current = resourceError?.forbiddenOrNotFound === true;
   const lastFetchedTargetRef = useRef<string>('');
   const lastForcedEntryKeyRef = useRef<string>('');
-  const deliverableFetchSeqRef = useRef<number>(0);
+  const activeTaskLoadCountRef = useRef<{ key: string; count: number }>({ key: '', count: 0 });
   const mutationAbortRef = useRef<AbortController | null>(null);
+
+  const currentTargetKey = resolvedTaskId.length > 0 ? `${sessionGen}::${resolvedTaskId}` : '';
+  const isRevalidating =
+    revalidatingTask || Boolean(revalidatingDeliverablesByTask[resolvedTaskId]);
+  const hasLoadedOnce =
+    currentTargetKey.length > 0 && hasLoadedOnceForKey === currentTargetKey;
+
+  const beginTaskReload = useCallback((targetKey: string): (() => void) => {
+    if (activeTaskLoadCountRef.current.key !== targetKey) {
+      activeTaskLoadCountRef.current = { key: targetKey, count: 0 };
+    }
+    activeTaskLoadCountRef.current = {
+      key: targetKey,
+      count: activeTaskLoadCountRef.current.count + 1,
+    };
+    setRevalidatingTask(true);
+
+    let ended = false;
+    return () => {
+      if (ended) {
+        return;
+      }
+      ended = true;
+      if (activeTaskLoadCountRef.current.key === targetKey) {
+        const nextCount = Math.max(0, activeTaskLoadCountRef.current.count - 1);
+        activeTaskLoadCountRef.current = { key: targetKey, count: nextCount };
+        setRevalidatingTask(nextCount > 0);
+      }
+    };
+  }, []);
 
   // Reset transient page state when switching taskId or session
   useEffect(() => {
     mutationAbortRef.current?.abort();
     mutationAbortRef.current = null;
-    deliverableFetchSeqRef.current += 1;
+    const nextTargetKey = resolvedTaskId.length > 0 ? `${sessionGen}::${resolvedTaskId}` : '';
+    activeTaskLoadCountRef.current = { key: nextTargetKey, count: 0 };
     if (resolvedTaskId.length === 0) {
       lastForcedEntryKeyRef.current = '';
     }
 
-    setRevalidatingDeliverables(false);
+    setRevalidatingTask(false);
+    setHasLoadedOnceForKey((curr) => (curr === nextTargetKey ? curr : null));
     setTaskNotice(null);
     setCancelDialogOpen(false);
     setCancelReason('');
@@ -852,42 +885,44 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
     const controller = new AbortController();
     const reqGen = sessionGenRef.current;
     const reqTaskId = resolvedTaskId;
-    const fetchSeq = ++deliverableFetchSeqRef.current;
-    setInitialFetching(true);
-    setRevalidatingDeliverables(true);
+    const end = beginTaskReload(targetKey);
+    let finalized = false;
+    const finalize = (): void => {
+      if (finalized) {
+        return;
+      }
+      finalized = true;
+      end();
+    };
 
-    void Promise.allSettled([
-      loadTaskDetailById(reqTaskId, {
-        signal: controller.signal,
-        ...(isForcedEntry ? { force: true } : {}),
-      }),
-      loadUserDeliverables(reqTaskId, {
-        signal: controller.signal,
-        ...(isForcedEntry ? { force: true } : {}),
-      }),
-    ])
-      .then(() => {
+    void (async () => {
+      try {
+        await Promise.allSettled([
+          loadTaskDetailById(reqTaskId, {
+            signal: controller.signal,
+            ...(isForcedEntry ? { force: true } : {}),
+          }),
+          loadUserDeliverables(reqTaskId, {
+            signal: controller.signal,
+            ...(isForcedEntry ? { force: true } : {}),
+          }),
+        ]);
         if (
           !controller.signal.aborted &&
           sessionGenRef.current === reqGen &&
           activeTaskIdRef.current === reqTaskId
         ) {
           lastForcedEntryKeyRef.current = targetKey;
+          setHasLoadedOnceForKey(targetKey);
         }
-      })
-      .finally(() => {
-        if (
-          deliverableFetchSeqRef.current === fetchSeq &&
-          sessionGenRef.current === reqGen &&
-          activeTaskIdRef.current === reqTaskId
-        ) {
-          setInitialFetching(false);
-          setRevalidatingDeliverables(false);
-        }
-      });
+      } finally {
+        finalize();
+      }
+    })();
 
     return () => {
       controller.abort();
+      finalize();
     };
   }, [
     resolvedTaskId,
@@ -895,6 +930,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
     sessionGen,
     overviewTaskFingerprint,
     offOverviewSeqTrigger,
+    beginTaskReload,
     loadTaskDetailById,
     loadUserDeliverables,
   ]);
@@ -905,24 +941,27 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
     }
     const reqGen = sessionGenRef.current;
     const reqTaskId = resolvedTaskId;
-    const fetchSeq = ++deliverableFetchSeqRef.current;
-    setRevalidatingDeliverables(true);
+    const targetKey = `${reqGen}::${reqTaskId}`;
+    const end = beginTaskReload(targetKey);
     try {
       invalidateTaskCache(reqTaskId);
       await Promise.allSettled([
         loadTaskDetailById(reqTaskId, { force: true }),
         loadUserDeliverables(reqTaskId, { force: true }),
       ]);
-    } finally {
-      if (
-        deliverableFetchSeqRef.current === fetchSeq &&
-        sessionGenRef.current === reqGen &&
-        activeTaskIdRef.current === reqTaskId
-      ) {
-        setRevalidatingDeliverables(false);
+      if (sessionGenRef.current === reqGen && activeTaskIdRef.current === reqTaskId) {
+        setHasLoadedOnceForKey(targetKey);
       }
+    } finally {
+      end();
     }
-  }, [invalidateTaskCache, loadTaskDetailById, loadUserDeliverables, resolvedTaskId]);
+  }, [
+    beginTaskReload,
+    invalidateTaskCache,
+    loadTaskDetailById,
+    loadUserDeliverables,
+    resolvedTaskId,
+  ]);
 
   const forceReloadTask = useCallback(async (): Promise<void> => {
     if (resolvedTaskId.length === 0) {
@@ -930,8 +969,8 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
     }
     const reqGen = sessionGenRef.current;
     const reqTaskId = resolvedTaskId;
-    const fetchSeq = ++deliverableFetchSeqRef.current;
-    setRevalidatingDeliverables(true);
+    const targetKey = `${reqGen}::${reqTaskId}`;
+    const end = beginTaskReload(targetKey);
     try {
       invalidateTaskCache(reqTaskId);
       await Promise.allSettled([
@@ -939,19 +978,23 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
         loadUserDeliverables(reqTaskId, { force: true }),
         refreshCore(),
       ]);
-    } finally {
-      if (
-        deliverableFetchSeqRef.current === fetchSeq &&
-        sessionGenRef.current === reqGen &&
-        activeTaskIdRef.current === reqTaskId
-      ) {
-        setRevalidatingDeliverables(false);
+      if (sessionGenRef.current === reqGen && activeTaskIdRef.current === reqTaskId) {
+        setHasLoadedOnceForKey(targetKey);
       }
+    } finally {
+      end();
     }
-  }, [invalidateTaskCache, loadTaskDetailById, loadUserDeliverables, refreshCore, resolvedTaskId]);
+  }, [
+    beginTaskReload,
+    invalidateTaskCache,
+    loadTaskDetailById,
+    loadUserDeliverables,
+    refreshCore,
+    resolvedTaskId,
+  ]);
 
   const handleManualRefresh = useCallback(async (): Promise<void> => {
-    if (manualRefreshing || resolvedTaskId.length === 0) {
+    if (manualRefreshing || isRevalidating || resolvedTaskId.length === 0) {
       return;
     }
     setManualRefreshing(true);
@@ -960,7 +1003,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
     } finally {
       setManualRefreshing(false);
     }
-  }, [forceReloadTask, manualRefreshing, resolvedTaskId]);
+  }, [forceReloadTask, isRevalidating, manualRefreshing, resolvedTaskId]);
 
   // Derived task display data
   const taskPendingApprovals = useMemo(
@@ -1472,7 +1515,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
 
   const handleVerifyStep = useCallback(
     async (step: TaskDeliverableStepUserDto, verdict: 'PASS' | 'RETRY' | 'FAIL'): Promise<void> => {
-      if (revalidatingDeliverables || initialFetching) {
+      if (isRevalidating) {
         return;
       }
       if (
@@ -1594,11 +1637,10 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
     [
       forceReloadTask,
       handleUnauthorized,
-      initialFetching,
+      isRevalidating,
       markGuardStale,
       mutationsDisabledByGuard,
       reloadTaskDetailsAndDeliverables,
-      revalidatingDeliverables,
       taskActionBusy,
       token,
       verifyNotesByStep,
@@ -1989,8 +2031,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
         const hasResultId = step.resultId !== null && step.resultId.trim().length > 0;
         const verifyButtonsDisabled =
           !hasResultId ||
-          revalidatingDeliverables ||
-          initialFetching ||
+          isRevalidating ||
           mutationsDisabledByGuard ||
           verifyingStepId !== null ||
           taskActionBusy;
@@ -2272,7 +2313,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
                     </p>
                   )}
 
-                  {(revalidatingDeliverables || initialFetching) && (
+                  {isRevalidating && (
                     <p className="td-muted-note" role="status">
                       正在校验最新成果与验收凭据，完成后即可提交验收决定…
                     </p>
@@ -2382,11 +2423,10 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
     handleOpenMediaPreviewByAttachment,
     handleUnauthorized,
     handleVerifyStep,
-    initialFetching,
+    isRevalidating,
     mutationsDisabledByGuard,
     navigate,
     resolvedTaskId,
-    revalidatingDeliverables,
     sessionGen,
     task?.steps,
     taskActionBusy,
@@ -2446,7 +2486,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
   }
 
   if (task === null && deliverables === null) {
-    if (coreForbidden || resourceError !== null) {
+    if ((coreForbidden || resourceError !== null) && (!isRevalidating || hasLoadedOnce)) {
       return (
         <div className="task-detail-page">
           <div className="td-topbar">
@@ -2511,7 +2551,8 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
           <Button
             variant="secondary"
             size="sm"
-            loading={manualRefreshing || initialFetching}
+            loading={manualRefreshing || isRevalidating}
+            disabled={manualRefreshing || isRevalidating}
             onClick={() => void handleManualRefresh()}
           >
             刷新进度

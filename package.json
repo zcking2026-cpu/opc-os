@@ -14,6 +14,7 @@
     "test:integration": "vitest run tests/integration --passWithNoTests",
     "probe:phase0": "tsx packages/gateway/src/probes/run-probes.ts",
     "build:console": "pnpm --filter @opc/console build",
+    "verify:console": "node scripts/verify-console.mjs",
     "dev:server": "tsx apps/server/src/index.ts",
     "opc": "tsx apps/cli/src/index.ts"
   },

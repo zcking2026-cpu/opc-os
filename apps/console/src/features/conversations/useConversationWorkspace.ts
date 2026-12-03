@@ -50,7 +50,12 @@ import {
   useAuth,
 } from '../../app/providers/AuthProvider';
 import { useWorkspacePrefs } from '../../app/providers/ThemeProvider';
-import { useWorkspaceData, type GuardState } from '../../app/providers/WorkspaceDataProvider';
+import {
+  useWorkspaceData,
+  type FrozenFounderDeskChatBodyDto,
+  type GuardState,
+  type SessionPendingChatSend,
+} from '../../app/providers/WorkspaceDataProvider';
 import { useRouter } from '../../app/router';
 import { evaluateApprovalEligibility } from '../../design-system/status/approval-policy';
 import { buildTaskFingerprint } from '../../design-system/status/status-map';
@@ -84,6 +89,16 @@ import {
 const RESOURCE_BUSY_MESSAGE = '原请求仍在服务端处理中，请稍候刷新或重试';
 const SWITCH_THREAD_ABORT_MESSAGE =
   '切换会话时消息仍在发送，请点击「检查并重试」先核对服务端是否已落库，再决定是否重放原请求。';
+const INBOX_DRAFT_FALLBACK_KEY = '__inbox__';
+const TASK_REVISION_OPEN_FAILED_MESSAGE =
+  '目标任务会话暂时无法打开，修改意见已保留，不会误发到其他会话。';
+
+export interface PendingTaskRevisionDraft {
+  readonly taskId: string;
+  readonly draftGoal: string;
+  readonly loading: boolean;
+  readonly errorMessage: string | null;
+}
 
 export interface PreservedHomeHandoffAttachment {
   readonly attachmentId: string;
@@ -103,14 +118,23 @@ interface PreservedHomeHandoff {
   readonly attachmentIds: readonly string[];
 }
 
-interface TrackedPendingChatSend extends PendingChatSend {
-  readonly companyId: string;
-  readonly principalId: string;
-  readonly status: 'in_flight' | 'unresolved';
-  readonly message: string;
-  readonly focusTaskId?: string;
-  readonly clarificationId?: string;
-  readonly intensity: ProposalIntensity;
+function toFrozenChatBody(
+  body: Readonly<FrozenFounderDeskChatBodyDto>,
+): Readonly<FrozenFounderDeskChatBody> {
+  return Object.freeze({
+    requestId: body.requestId,
+    messages: body.messages,
+    ...(body.preferredIntensity !== undefined
+      ? { preferredIntensity: body.preferredIntensity }
+      : {}),
+    ...(body.threadId !== undefined ? { threadId: body.threadId } : {}),
+    ...(body.attachmentIds !== undefined ? { attachmentIds: body.attachmentIds } : {}),
+    ...(body.focusTaskId !== undefined ? { focusTaskId: body.focusTaskId } : {}),
+    ...(body.focusStepId !== undefined ? { focusStepId: body.focusStepId } : {}),
+    ...(body.answerClarificationId !== undefined
+      ? { answerClarificationId: body.answerClarificationId }
+      : {}),
+  });
 }
 
 function buildHomeDraftStorageKey(session: SessionIdentityDto): string {
@@ -257,11 +281,11 @@ function isPermissionDeniedError(err: unknown): boolean {
  */
 async function sendFounderDeskChatExact(
   token: string,
-  body: Readonly<FrozenFounderDeskChatBody>,
+  body: Readonly<FrozenFounderDeskChatBodyDto>,
   signal?: AbortSignal,
 ): Promise<FounderDeskChatResponseDto> {
   if (body.answerClarificationId === undefined || body.answerClarificationId.trim().length === 0) {
-    return await sendFounderDeskChatApi(token, body, signal);
+    return await sendFounderDeskChatApi(token, toFrozenChatBody(body), signal);
   }
 
   const res = await fetch('/api/founder-desk/chat', {
@@ -395,6 +419,7 @@ export interface ConversationWorkspaceController {
   readonly pendingUploads: readonly PendingUploadItem[];
   readonly hasPreservedHomeHandoff: boolean;
   readonly preservedHandoffAttachments: readonly PreservedHomeHandoffAttachment[];
+  readonly pendingTaskRevisionDraft: PendingTaskRevisionDraft | null;
   readonly isDragOver: boolean;
   readonly focusedReview: FocusedReviewTarget | null;
   readonly setFocusedReview: (next: FocusedReviewTarget | null) => void;
@@ -452,6 +477,8 @@ export interface ConversationWorkspaceController {
   readonly removePreservedHandoffAttachment: (attachmentId: string) => void;
   readonly discardPreservedHomeHandoff: () => void;
   readonly retryPreservedHomeHandoff: () => void;
+  readonly retryPendingTaskRevisionDraft: () => Promise<void>;
+  readonly discardPendingTaskRevisionDraft: () => void;
 
   readonly enqueueFilesForUpload: (files: readonly File[]) => void;
   readonly handleFileInputChange: (e: ChangeEvent<HTMLInputElement>) => void;
@@ -531,6 +558,10 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     loadUserDeliverables,
     loadTaskDetailById,
     invalidateTaskCache,
+    pendingChatSendsByThread,
+    upsertPendingChatSend,
+    removePendingChatSend,
+    markInFlightChatSendsUnresolved,
   } = useWorkspaceData();
   const { route, navigate, replace } = useRouter();
   const { defaultIntensity } = useWorkspacePrefs();
@@ -596,13 +627,12 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
   const [preservedHomeHandoff, setPreservedHomeHandoff] = useState<PreservedHomeHandoff | null>(
     null,
   );
+  const [pendingTaskRevisionDraft, setPendingTaskRevisionDraft] =
+    useState<PendingTaskRevisionDraft | null>(null);
   const [isDragOver, setIsDragOver] = useState<boolean>(false);
   const [sendingChat, setSendingChat] = useState<boolean>(false);
   const [retryingPendingId, setRetryingPendingId] = useState<string | null>(null);
   const [chatError, setChatError] = useState<string | null>(null);
-  const [pendingSendsByThread, setPendingSendsByThread] = useState<
-    Readonly<Record<string, readonly TrackedPendingChatSend[]>>
-  >({});
 
   // Proposal, replan, review, approval, control & clarification state
   const [confirmingProposalId, setConfirmingProposalId] = useState<string | null>(null);
@@ -668,12 +698,16 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
 
   const composerTextRef = useRef<string>(composerText);
   composerTextRef.current = composerText;
+  const draftTextByThreadRef = useRef<Map<string, string>>(new Map());
 
   const pendingSendsByThreadRef = useRef<
-    Readonly<Record<string, readonly TrackedPendingChatSend[]>>
-  >({});
+    Readonly<Record<string, readonly SessionPendingChatSend[]>>
+  >(pendingChatSendsByThread);
+  pendingSendsByThreadRef.current = pendingChatSendsByThread;
   const preservedHomeHandoffRef = useRef<PreservedHomeHandoff | null>(null);
   preservedHomeHandoffRef.current = preservedHomeHandoff;
+  const pendingTaskRevisionDraftRef = useRef<PendingTaskRevisionDraft | null>(null);
+  pendingTaskRevisionDraftRef.current = pendingTaskRevisionDraft;
 
   const inboxThreadRef = useRef<FounderThreadSummaryDto | null>(inboxThread);
   inboxThreadRef.current = inboxThread;
@@ -802,89 +836,72 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     [],
   );
 
-  const commitPendingSendsByThread = useCallback(
+  const setComposerTextForActiveThread = useCallback((next: string): void => {
+    composerTextRef.current = next;
+    setComposerText(next);
+    const activeKey = activeThreadRef.current?.threadId ?? INBOX_DRAFT_FALLBACK_KEY;
+    draftTextByThreadRef.current.set(activeKey, next);
+  }, []);
+
+  const syncDraftOnThreadTransition = useCallback(
     (
-      updater: (
-        prev: Readonly<Record<string, readonly TrackedPendingChatSend[]>>,
-      ) => Readonly<Record<string, readonly TrackedPendingChatSend[]>>,
+      leavingThread: FounderThreadSummaryDto | null,
+      enteringThread: FounderThreadSummaryDto,
     ): void => {
-      const next = updater(pendingSendsByThreadRef.current);
-      pendingSendsByThreadRef.current = next;
-      setPendingSendsByThread(next);
+      const isSameThread = leavingThread?.threadId === enteringThread.threadId;
+      if (leavingThread !== null && !isSameThread) {
+        draftTextByThreadRef.current.set(leavingThread.threadId, composerTextRef.current);
+      } else if (leavingThread === null && composerTextRef.current.length > 0) {
+        if (!draftTextByThreadRef.current.has(INBOX_DRAFT_FALLBACK_KEY)) {
+          draftTextByThreadRef.current.set(INBOX_DRAFT_FALLBACK_KEY, composerTextRef.current);
+        }
+      }
+
+      if (isSameThread) {
+        return;
+      }
+
+      if (
+        enteringThread.kind === 'inbox' &&
+        !draftTextByThreadRef.current.has(enteringThread.threadId) &&
+        draftTextByThreadRef.current.has(INBOX_DRAFT_FALLBACK_KEY)
+      ) {
+        const fallbackDraft = draftTextByThreadRef.current.get(INBOX_DRAFT_FALLBACK_KEY);
+        draftTextByThreadRef.current.delete(INBOX_DRAFT_FALLBACK_KEY);
+        if (fallbackDraft !== undefined) {
+          draftTextByThreadRef.current.set(enteringThread.threadId, fallbackDraft);
+        }
+      }
+
+      const handoff = preservedHomeHandoffRef.current;
+      const handoffMatchesEnteringInbox =
+        handoff !== null &&
+        enteringThread.kind === 'inbox' &&
+        (handoff.threadId === null || handoff.threadId === enteringThread.threadId);
+
+      const restored =
+        draftTextByThreadRef.current.get(enteringThread.threadId) ??
+        (handoffMatchesEnteringInbox ? handoff.draftGoal : '');
+
+      composerTextRef.current = restored;
+      setComposerText(restored);
     },
     [],
-  );
-
-  const upsertPendingChatSend = useCallback(
-    (entry: TrackedPendingChatSend): void => {
-      commitPendingSendsByThread((prev) => {
-        const existingList = prev[entry.threadId] ?? [];
-        const exists = existingList.some((item) => item.requestId === entry.requestId);
-        const nextList = exists
-          ? existingList.map((item) => (item.requestId === entry.requestId ? entry : item))
-          : [...existingList, entry];
-        return {
-          ...prev,
-          [entry.threadId]: nextList,
-        };
-      });
-    },
-    [commitPendingSendsByThread],
-  );
-
-  const removePendingChatSend = useCallback(
-    (threadId: string, requestId: string): void => {
-      commitPendingSendsByThread((prev) => {
-        const existingList = prev[threadId];
-        if (existingList === undefined) {
-          return prev;
-        }
-        const nextList = existingList.filter((item) => item.requestId !== requestId);
-        if (nextList.length === 0) {
-          const next = { ...prev };
-          delete next[threadId];
-          return next;
-        }
-        return {
-          ...prev,
-          [threadId]: nextList,
-        };
-      });
-    },
-    [commitPendingSendsByThread],
   );
 
   const abortActiveChatForThreadSwitch = useCallback((): void => {
     const reqGen = sessionGenRef.current;
     if (chatAbortRef.current !== null) {
-      commitPendingSendsByThread((prev) => {
-        let changed = false;
-        const next: Record<string, readonly TrackedPendingChatSend[]> = {};
-        for (const [tid, list] of Object.entries(prev)) {
-          const updated = list.map((item) => {
-            if (item.sessionGen === reqGen && item.status === 'in_flight') {
-              changed = true;
-              return {
-                ...item,
-                status: 'unresolved' as const,
-                errorMessage: SWITCH_THREAD_ABORT_MESSAGE,
-                serverProcessing: false,
-              };
-            }
-            return item;
-          });
-          next[tid] = updated;
-        }
-        return changed ? next : prev;
-      });
+      markInFlightChatSendsUnresolved(reqGen, SWITCH_THREAD_ABORT_MESSAGE);
       chatAbortRef.current.abort();
       chatAbortRef.current = null;
     }
-  }, [commitPendingSendsByThread]);
+  }, [markInFlightChatSendsUnresolved]);
 
   const applySyncedThreadPayload = useCallback(
     (res: ThreadMessagesResponseDto, targetSession: SessionIdentityDto | null): void => {
       const turns = res.messages.map(mapThreadMessageToTurn);
+      syncDraftOnThreadTransition(activeThreadRef.current, res.thread);
       activeThreadRef.current = res.thread;
       activeThreadTaskStatusRef.current = res.taskStatus;
       chatTurnsRef.current = turns;
@@ -922,29 +939,19 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       }
       if (completedAssistantRequestIds.size > 0) {
         const syncedThreadId = res.thread.threadId;
-        commitPendingSendsByThread((prev) => {
-          const existingList = prev[syncedThreadId];
-          if (existingList === undefined) {
-            return prev;
+        const existingList = pendingSendsByThreadRef.current[syncedThreadId];
+        if (existingList !== undefined) {
+          for (const item of existingList) {
+            if (completedAssistantRequestIds.has(item.requestId)) {
+              removePendingChatSend(syncedThreadId, item.requestId);
+            }
           }
-          const remaining = existingList.filter(
-            (item) => !completedAssistantRequestIds.has(item.requestId),
-          );
-          if (remaining.length === existingList.length) {
-            return prev;
-          }
-          if (remaining.length === 0) {
-            const next = { ...prev };
-            delete next[syncedThreadId];
-            return next;
-          }
-          return { ...prev, [syncedThreadId]: remaining };
-        });
+        }
       }
 
       saveActiveThreadPointer(res.thread.threadId, targetSession);
     },
-    [commitPendingSendsByThread, saveActiveThreadPointer],
+    [removePendingChatSend, saveActiveThreadPointer, syncDraftOnThreadTransition],
   );
 
   const loadThreadList = useCallback(
@@ -1331,6 +1338,67 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     [canUseDesk, handleUnauthorized, openThreadById, replace, session, token],
   );
 
+  const retryPendingTaskRevisionDraft = useCallback(async (): Promise<void> => {
+    const currentDraft = pendingTaskRevisionDraftRef.current;
+    if (currentDraft === null || currentDraft.loading) {
+      return;
+    }
+    const reqGen = sessionGenRef.current;
+    const loadingDraft: PendingTaskRevisionDraft = {
+      ...currentDraft,
+      loading: true,
+      errorMessage: null,
+    };
+    pendingTaskRevisionDraftRef.current = loadingDraft;
+    setPendingTaskRevisionDraft(loadingDraft);
+
+    const opened = await openTaskThread(currentDraft.taskId, null, {
+      forceReload: true,
+      syncUrl: 'none',
+    });
+    if (reqGen !== sessionGenRef.current) {
+      return;
+    }
+    const latestDraft = pendingTaskRevisionDraftRef.current;
+    if (
+      latestDraft === null ||
+      latestDraft.taskId !== currentDraft.taskId ||
+      latestDraft.draftGoal !== currentDraft.draftGoal
+    ) {
+      return;
+    }
+
+    if (opened !== null) {
+      draftTextByThreadRef.current.set(opened.threadId, currentDraft.draftGoal);
+      if (activeThreadRef.current?.threadId === opened.threadId) {
+        composerTextRef.current = currentDraft.draftGoal;
+        setComposerText(currentDraft.draftGoal);
+      }
+      pendingTaskRevisionDraftRef.current = null;
+      setPendingTaskRevisionDraft(null);
+      lastHandledRouteKeyRef.current = `${reqGen}|${opened.threadId}||`;
+      replace({
+        space: 'workspace',
+        page: 'conversations',
+        threadId: opened.threadId,
+      });
+    } else {
+      const failedDraft: PendingTaskRevisionDraft = {
+        taskId: currentDraft.taskId,
+        draftGoal: currentDraft.draftGoal,
+        loading: false,
+        errorMessage: TASK_REVISION_OPEN_FAILED_MESSAGE,
+      };
+      pendingTaskRevisionDraftRef.current = failedDraft;
+      setPendingTaskRevisionDraft(failedDraft);
+    }
+  }, [openTaskThread, replace]);
+
+  const discardPendingTaskRevisionDraft = useCallback((): void => {
+    pendingTaskRevisionDraftRef.current = null;
+    setPendingTaskRevisionDraft(null);
+  }, []);
+
   const retryThreadLoad = useCallback(async (): Promise<void> => {
     const failure = threadLoadFailure;
     if (failure === null) {
@@ -1344,10 +1412,17 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
 
     switch (failure.target.kind) {
       case 'task':
-        await openTaskThread(failure.target.taskId, failure.target.knownThreadId, {
-          forceReload: true,
-          syncUrl: 'replace',
-        });
+        if (
+          pendingTaskRevisionDraftRef.current !== null &&
+          pendingTaskRevisionDraftRef.current.taskId === failure.target.taskId
+        ) {
+          await retryPendingTaskRevisionDraft();
+        } else {
+          await openTaskThread(failure.target.taskId, failure.target.knownThreadId, {
+            forceReload: true,
+            syncUrl: 'replace',
+          });
+        }
         break;
       case 'thread':
         await openThreadById(failure.target.threadId);
@@ -1356,13 +1431,20 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         await openInboxThread({ syncUrl: 'replace' });
         break;
     }
-  }, [openInboxThread, openTaskThread, openThreadById, threadLoadFailure]);
+  }, [
+    openInboxThread,
+    openTaskThread,
+    openThreadById,
+    retryPendingTaskRevisionDraft,
+    threadLoadFailure,
+  ]);
 
   const ensureActiveThreadForAction = useCallback(async (): Promise<FounderThreadSummaryDto | null> => {
     if (activeThreadRef.current !== null) {
       return activeThreadRef.current;
     }
     if (inboxThreadRef.current !== null) {
+      syncDraftOnThreadTransition(activeThreadRef.current, inboxThreadRef.current);
       activeThreadRef.current = inboxThreadRef.current;
       setActiveThread(inboxThreadRef.current);
       return inboxThreadRef.current;
@@ -1372,12 +1454,13 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     }
     const created = await createOrOpenFounderThreadApi(token, { kind: 'inbox' });
     inboxThreadRef.current = created;
+    syncDraftOnThreadTransition(activeThreadRef.current, created);
     activeThreadRef.current = created;
     setInboxThread(created);
     setActiveThread(created);
     saveActiveThreadPointer(created.threadId, session);
     return created;
-  }, [canUseDesk, saveActiveThreadPointer, session, token]);
+  }, [canUseDesk, saveActiveThreadPointer, session, syncDraftOnThreadTransition, token]);
 
   // Reset all conversation workspace state atomically whenever sessionGen changes
   useEffect(() => {
@@ -1389,6 +1472,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     hydratedSessionGenRef.current = -1;
     lastHandledRouteKeyRef.current = '';
     consumedDraftGoalRef.current.clear();
+    draftTextByThreadRef.current.clear();
 
     setInboxThread(null);
     inboxThreadRef.current = null;
@@ -1413,15 +1497,16 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     setLoadingThreadList(false);
     setLoadingMoreThreads(false);
     setThreadListError(null);
+    composerTextRef.current = '';
     setComposerText('');
     setPreservedHomeHandoff(null);
     preservedHomeHandoffRef.current = null;
+    setPendingTaskRevisionDraft(null);
+    pendingTaskRevisionDraftRef.current = null;
     setIsDragOver(false);
     setSendingChat(false);
     setRetryingPendingId(null);
     setChatError(null);
-    pendingSendsByThreadRef.current = {};
-    setPendingSendsByThread({});
     setConfirmingProposalId(null);
     setDraftErrorByProposal({});
     setReplanningTurnId(null);
@@ -1452,6 +1537,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     }
 
     return () => {
+      markInFlightChatSendsUnresolved(sessionGen, SWITCH_THREAD_ABORT_MESSAGE);
       abortAllDomainRequests();
       clearAllPendingUploads();
       if (filledFeedbackTimerRef.current !== null) {
@@ -1463,7 +1549,12 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         searchDebounceTimerRef.current = null;
       }
     };
-  }, [abortAllDomainRequests, clearAllPendingUploads, sessionGen]);
+  }, [
+    abortAllDomainRequests,
+    clearAllPendingUploads,
+    markInFlightChatSendsUnresolved,
+    sessionGen,
+  ]);
 
   // Apply chat response & reconcile message/proposal IDs cleanly
   const applyChatResponseToThread = useCallback(
@@ -1626,7 +1717,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           activeThreadRef.current?.kind === 'task' ? activeThreadRef.current.taskId : null;
         if (refreshTaskId !== null) {
           invalidateTaskCache(refreshTaskId);
-          void loadUserDeliverables(refreshTaskId, { force: true });
+          void loadUserDeliverables(refreshTaskId, { force: true }).catch(() => undefined);
         }
         void refreshCore();
       }
@@ -1799,7 +1890,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       const effectiveIntensity = options?.intensityOverride ?? preferredIntensity;
 
       // Freeze exact outgoing payload & transaction identity (INV-5 / INV-6)
-      const frozenBody: Readonly<FrozenFounderDeskChatBody> = Object.freeze({
+      const frozenBody: Readonly<FrozenFounderDeskChatBodyDto> = Object.freeze({
         requestId,
         messages: Object.freeze(boundedMessages.map((m) => Object.freeze({ ...m }))),
         preferredIntensity: effectiveIntensity,
@@ -1812,7 +1903,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           : {}),
       });
 
-      const pendingRecord: TrackedPendingChatSend = {
+      const pendingRecord: SessionPendingChatSend = {
         sessionGen: reqGen,
         companyId: session.companyId,
         principalId: session.principalId,
@@ -1851,7 +1942,14 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
 
       chatTurnsRef.current = updatedTurns;
       setChatTurns(updatedTurns);
-      setComposerText('');
+      draftTextByThreadRef.current.delete(targetThreadId);
+      if (targetThread.kind === 'inbox') {
+        draftTextByThreadRef.current.delete(INBOX_DRAFT_FALLBACK_KEY);
+      }
+      if (activeThreadRef.current === null || activeThreadRef.current.threadId === targetThreadId) {
+        composerTextRef.current = '';
+        setComposerText('');
+      }
 
       // Clear ready upload chips and revoke local preview URLs
       if (readyUploadItems.length > 0) {
@@ -1968,7 +2066,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         return;
       }
 
-      const trackedPending: TrackedPendingChatSend =
+      const trackedPending: SessionPendingChatSend =
         pendingSendsByThreadRef.current[pending.threadId]?.find(
           (item) => item.requestId === pending.requestId,
         ) ?? {
@@ -2022,7 +2120,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         }
 
         // Step 2: Replay exact frozen body with the EXACT SAME requestId (handles none / CLAIMED / HANDED_OFF / INTERRUPTED)
-        const res = await sendFounderDeskChatExact(token, pending.body, controller.signal);
+        const res = await sendFounderDeskChatExact(token, trackedPending.body, controller.signal);
         if (reqGen !== sessionGenRef.current || controller.signal.aborted) {
           return;
         }
@@ -2069,7 +2167,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
             activeThreadRef.current?.kind === 'task' ? activeThreadRef.current.taskId : null;
           if (refreshTaskId !== null) {
             invalidateTaskCache(refreshTaskId);
-            void loadUserDeliverables(refreshTaskId, { force: true });
+            void loadUserDeliverables(refreshTaskId, { force: true }).catch(() => undefined);
           }
           void refreshCore();
         }
@@ -2168,8 +2266,17 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         openedThread.kind === 'inbox' &&
         (saved.threadId === null || saved.threadId === openedThread.threadId)
       ) {
-        if (composerTextRef.current.trim().length === 0) {
-          setComposerText(saved.draftGoal);
+        if (!draftTextByThreadRef.current.has(openedThread.threadId)) {
+          draftTextByThreadRef.current.set(openedThread.threadId, saved.draftGoal);
+        }
+        if (
+          activeThreadRef.current?.threadId === openedThread.threadId &&
+          composerTextRef.current.trim().length === 0
+        ) {
+          const nextDraft =
+            draftTextByThreadRef.current.get(openedThread.threadId) ?? saved.draftGoal;
+          composerTextRef.current = nextDraft;
+          setComposerText(nextDraft);
         }
         if (saved.intensity !== null) {
           setPreferredIntensity(saved.intensity);
@@ -2194,7 +2301,8 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     const hasRouteTaskId = routeTaskId !== undefined && routeTaskId.trim().length > 0;
     const hasRouteDraftGoal = routeDraftGoal !== undefined && routeDraftGoal.trim().length > 0;
 
-    // 1. If `taskId` is present (e.g. Task Detail's "提出修改意见"), NEVER auto-send & NEVER consume home_draft
+    // 1. If `taskId` is present (e.g. Task Detail's "提出修改意见"), NEVER auto-send,
+    // NEVER consume home_draft, and NEVER write `routeDraftGoal` to `composerText` before `openTaskThread` succeeds!
     if (hasRouteTaskId) {
       const targetTaskId = routeTaskId.trim();
       const routeKey = `${reqGen}|${routeThreadId ?? ''}|${targetTaskId}|${hasRouteDraftGoal ? routeDraftGoal.trim() : ''}`;
@@ -2202,10 +2310,17 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         return;
       }
       hydratedSessionGenRef.current = reqGen;
-      lastHandledRouteKeyRef.current = `${reqGen}|${routeThreadId ?? ''}|${targetTaskId}|`;
+      lastHandledRouteKeyRef.current = routeKey;
 
       if (hasRouteDraftGoal) {
-        setComposerText(routeDraftGoal);
+        const loadingRevision: PendingTaskRevisionDraft = {
+          taskId: targetTaskId,
+          draftGoal: routeDraftGoal,
+          loading: true,
+          errorMessage: null,
+        };
+        pendingTaskRevisionDraftRef.current = loadingRevision;
+        setPendingTaskRevisionDraft(loadingRevision);
       }
 
       const openRequestedTask = async (): Promise<void> => {
@@ -2220,6 +2335,15 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
           return;
         }
         if (opened !== null) {
+          if (hasRouteDraftGoal) {
+            draftTextByThreadRef.current.set(opened.threadId, routeDraftGoal);
+            if (activeThreadRef.current?.threadId === opened.threadId) {
+              composerTextRef.current = routeDraftGoal;
+              setComposerText(routeDraftGoal);
+            }
+            pendingTaskRevisionDraftRef.current = null;
+            setPendingTaskRevisionDraft(null);
+          }
           lastHandledRouteKeyRef.current = `${reqGen}|${opened.threadId}||`;
           replace({
             space: 'workspace',
@@ -2227,6 +2351,14 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
             threadId: opened.threadId,
           });
         } else if (hasRouteDraftGoal) {
+          const failedRevision: PendingTaskRevisionDraft = {
+            taskId: targetTaskId,
+            draftGoal: routeDraftGoal,
+            loading: false,
+            errorMessage: TASK_REVISION_OPEN_FAILED_MESSAGE,
+          };
+          pendingTaskRevisionDraftRef.current = failedRevision;
+          setPendingTaskRevisionDraft(failedRevision);
           lastHandledRouteKeyRef.current = `${reqGen}|${routeThreadId ?? ''}|${targetTaskId}|`;
           replace({
             space: 'workspace',
@@ -2293,6 +2425,21 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
             setPreferredIntensity(matchingHomeDraft.intensity);
           }
 
+          const preserveBlockedHomeDraft = (): void => {
+            const inboxDraftKey = openedInbox?.threadId ?? INBOX_DRAFT_FALLBACK_KEY;
+            draftTextByThreadRef.current.set(inboxDraftKey, matchingHomeDraft.draftGoal);
+            const isViewingTargetInbox =
+              openedInbox !== null
+                ? activeThreadRef.current?.threadId === openedInbox.threadId
+                : activeThreadRef.current === null || activeThreadRef.current.kind === 'inbox';
+            if (isViewingTargetInbox) {
+              composerTextRef.current = matchingHomeDraft.draftGoal;
+              setComposerText(matchingHomeDraft.draftGoal);
+            }
+            preservedHomeHandoffRef.current = matchingHomeDraft;
+            setPreservedHomeHandoff(matchingHomeDraft);
+          };
+
           if (openedInbox !== null && isGuardActiveRef.current) {
             await sendChatRef.current(matchingHomeDraft.draftGoal, {
               targetThreadOverride: openedInbox,
@@ -2308,16 +2455,12 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
             if (reqGen === sessionGenRef.current) {
               const remaining = readHomeDraftPayload(session);
               if (remaining !== null && remaining.handoffId === matchingHomeDraft.handoffId) {
-                setComposerText(matchingHomeDraft.draftGoal);
-                preservedHomeHandoffRef.current = matchingHomeDraft;
-                setPreservedHomeHandoff(matchingHomeDraft);
+                preserveBlockedHomeDraft();
               }
             }
           } else {
             // Preserve full handoff (goal, attachments, intensity) and keep home_draft until sent or discarded
-            setComposerText(matchingHomeDraft.draftGoal);
-            preservedHomeHandoffRef.current = matchingHomeDraft;
-            setPreservedHomeHandoff(matchingHomeDraft);
+            preserveBlockedHomeDraft();
           }
         };
 
@@ -2325,14 +2468,13 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         return;
       }
 
-      // No matching one-time Home handoff -> NEVER auto-send; open inbox, prefill, strip URL param
+      // No matching one-time Home handoff -> NEVER auto-send; open inbox, prefill ONLY inbox draft, strip URL param
       const prefillKey = `${reqGen}::prefill::${trimmedRouteGoal}`;
       if (consumedDraftGoalRef.current.has(prefillKey)) {
         return;
       }
       consumedDraftGoalRef.current.add(prefillKey);
       hydratedSessionGenRef.current = reqGen;
-      setComposerText(routeDraftGoal);
 
       const handleExternalDraftPrefill = async (): Promise<void> => {
         if (needsInitialHydration) {
@@ -2344,6 +2486,16 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         const openedInbox = await openInboxThread({ syncUrl: 'none' });
         if (reqGen !== sessionGenRef.current) {
           return;
+        }
+        const inboxDraftKey = openedInbox?.threadId ?? INBOX_DRAFT_FALLBACK_KEY;
+        draftTextByThreadRef.current.set(inboxDraftKey, routeDraftGoal);
+        const isViewingInbox =
+          openedInbox !== null
+            ? activeThreadRef.current?.threadId === openedInbox.threadId
+            : activeThreadRef.current === null || activeThreadRef.current.kind === 'inbox';
+        if (isViewingInbox) {
+          composerTextRef.current = routeDraftGoal;
+          setComposerText(routeDraftGoal);
         }
         lastHandledRouteKeyRef.current = `${reqGen}|${openedInbox?.threadId ?? ''}||`;
         replace({
@@ -2605,7 +2757,6 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     setChatError(null);
     setThreadLoadFailure(null);
     setDraftErrorByProposal({});
-    setComposerText('');
     setFocusedReview(null);
     setArchivingInbox(true);
 
@@ -2618,6 +2769,19 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       if (reqGen !== sessionGenRef.current || controller.signal.aborted) {
         return;
       }
+      const leavingThread = activeThreadRef.current;
+      if (leavingThread !== null) {
+        if (leavingThread.kind === 'task') {
+          draftTextByThreadRef.current.set(leavingThread.threadId, composerTextRef.current);
+        } else {
+          draftTextByThreadRef.current.delete(leavingThread.threadId);
+        }
+      }
+      draftTextByThreadRef.current.delete(INBOX_DRAFT_FALLBACK_KEY);
+      draftTextByThreadRef.current.delete(created.threadId);
+      composerTextRef.current = '';
+      setComposerText('');
+
       inboxThreadRef.current = created;
       activeThreadRef.current = created;
       activeThreadTaskStatusRef.current = null;
@@ -3395,7 +3559,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
             [turn.id]: '当前任务计划刚刚已更新，该建议已过期，请重新生成最新调整预览。',
           }));
           invalidateTaskCache(targetTaskId);
-          void loadUserDeliverables(targetTaskId, { force: true });
+          void loadUserDeliverables(targetTaskId, { force: true }).catch(() => undefined);
           return;
         }
         setReplanErrorByTurnId((prev) => ({
@@ -3445,9 +3609,9 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         });
         return;
       }
-      setComposerText(prompt);
+      setComposerTextForActiveThread(prompt);
     },
-    [canUseDesk, isGuardActive, sendChat, sendingChat],
+    [canUseDesk, isGuardActive, sendChat, sendingChat, setComposerTextForActiveThread],
   );
 
   const requestAlternativeProposal = useCallback(
@@ -3465,9 +3629,9 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         });
         return;
       }
-      setComposerText(prompt);
+      setComposerTextForActiveThread(prompt);
     },
-    [canUseDesk, isGuardActive, sendChat, sendingChat],
+    [canUseDesk, isGuardActive, sendChat, sendingChat, setComposerTextForActiveThread],
   );
 
   // Step verification domain (INV-3: strictly binds expectedResultId, reloads on 409 CONFLICT_CAS)
@@ -3566,7 +3730,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
             },
           }));
           invalidateTaskCache(taskId);
-          void loadUserDeliverables(taskId, { force: true });
+          void loadUserDeliverables(taskId, { force: true }).catch(() => undefined);
           return;
         }
         setTaskNoticeByTask((prev) => ({
@@ -3667,7 +3831,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
             },
           }));
           invalidateTaskCache(taskId);
-          void loadUserDeliverables(taskId, { force: true });
+          void loadUserDeliverables(taskId, { force: true }).catch(() => undefined);
           return;
         }
         setTaskNoticeByTask((prev) => ({
@@ -3896,7 +4060,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
             },
           }));
           invalidateTaskCache(taskId);
-          void loadUserDeliverables(taskId, { force: true });
+          void loadUserDeliverables(taskId, { force: true }).catch(() => undefined);
           return;
         }
         setTaskNoticeByTask((prev) => ({
@@ -4021,7 +4185,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
             },
           }));
           invalidateTaskCache(taskId);
-          void loadUserDeliverables(taskId, { force: true });
+          void loadUserDeliverables(taskId, { force: true }).catch(() => undefined);
           return;
         }
         setTaskNoticeByTask((prev) => ({
@@ -4181,7 +4345,7 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
         }
         if (isConflictCasError(err)) {
           invalidateTaskCache(clarification.taskId);
-          void loadUserDeliverables(clarification.taskId, { force: true });
+          void loadUserDeliverables(clarification.taskId, { force: true }).catch(() => undefined);
         }
         const message = isPermissionDeniedError(err)
           ? '当前账号无权提交该任务的澄清答复（需要任务创建者、负责人或被授权人工成员权限）。'
@@ -4377,11 +4541,21 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     const curr = preservedHomeHandoffRef.current;
     if (curr !== null) {
       removeHomeDraftStorageKey(curr.storageKey);
+      if (curr.threadId !== null) {
+        draftTextByThreadRef.current.delete(curr.threadId);
+      }
       preservedHomeHandoffRef.current = null;
       setPreservedHomeHandoff(null);
     }
-    setComposerText('');
-  }, []);
+    draftTextByThreadRef.current.delete(INBOX_DRAFT_FALLBACK_KEY);
+    const inboxId = inboxThreadRef.current?.threadId;
+    if (inboxId !== undefined) {
+      draftTextByThreadRef.current.delete(inboxId);
+    }
+    if (activeThreadRef.current === null || activeThreadRef.current.kind === 'inbox') {
+      setComposerTextForActiveThread('');
+    }
+  }, [setComposerTextForActiveThread]);
 
   const retryPreservedHomeHandoff = useCallback((): void => {
     const handoff = preservedHomeHandoffRef.current;
@@ -4407,14 +4581,43 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
       readyUploadCount > 0 ||
       preservedHandoffAttachments.length > 0);
 
+  const pendingSendsByThread = useMemo<Readonly<Record<string, readonly PendingChatSend[]>>>(() => {
+    const mapped: Record<string, readonly PendingChatSend[]> = {};
+    for (const [threadId, entries] of Object.entries(pendingChatSendsByThread)) {
+      if (entries.length === 0) {
+        continue;
+      }
+      mapped[threadId] = entries.map((entry) => ({
+        sessionGen: entry.sessionGen,
+        threadId: entry.threadId,
+        requestId: entry.requestId,
+        optimisticTurnId: entry.optimisticTurnId,
+        body: toFrozenChatBody(entry.body),
+        draftText: entry.draftText,
+        attachmentIds: entry.attachmentIds,
+        createdAtIso: entry.createdAtIso,
+        errorMessage: entry.errorMessage,
+        serverProcessing: entry.serverProcessing,
+      }));
+    }
+    return mapped;
+  }, [pendingChatSendsByThread]);
+
   const activePendingSends = useMemo<readonly PendingChatSend[]>(() => {
     if (activeThread === null) {
       return [];
     }
-    return (pendingSendsByThread[activeThread.threadId] ?? []).filter(
-      (item) => item.status === 'unresolved',
+    const rawEntries = pendingChatSendsByThread[activeThread.threadId] ?? [];
+    const unresolvedIds = new Set(
+      rawEntries.filter((item) => item.status === 'unresolved').map((item) => item.requestId),
     );
-  }, [activeThread, pendingSendsByThread]);
+    if (unresolvedIds.size === 0) {
+      return [];
+    }
+    return (pendingSendsByThread[activeThread.threadId] ?? []).filter((item) =>
+      unresolvedIds.has(item.requestId),
+    );
+  }, [activeThread, pendingChatSendsByThread, pendingSendsByThread]);
 
   const activePendingChatSend = activePendingSends[0] ?? null;
 
@@ -4473,12 +4676,13 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     isCompletedTaskThread,
 
     composerText,
-    setComposerText,
+    setComposerText: setComposerTextForActiveThread,
     preferredIntensity,
     setPreferredIntensity: handleSetPreferredIntensity,
     pendingUploads,
     hasPreservedHomeHandoff,
     preservedHandoffAttachments,
+    pendingTaskRevisionDraft,
     isDragOver,
     focusedReview,
     setFocusedReview,
@@ -4533,6 +4737,8 @@ export function useConversationWorkspace(): ConversationWorkspaceController {
     removePreservedHandoffAttachment,
     discardPreservedHomeHandoff,
     retryPreservedHomeHandoff,
+    retryPendingTaskRevisionDraft,
+    discardPendingTaskRevisionDraft,
 
     enqueueFilesForUpload,
     handleFileInputChange,

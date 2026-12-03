@@ -50,13 +50,13 @@
 
 | Check / Suite | Result | Details |
 |---|---|---|
-| `pnpm build:console` (`tsc --noEmit && vite build`) | **PASS** | 121 modules transformed in 1.52s; single JS bundle `index-CIGT6wLz.js` + CSS `index-Bx6D6nlv.css` |
+| `pnpm verify:console` (`pnpm build:console` + console unit tests w/ `OPC_REQUIRE_CONSOLE_BUNDLE=1`) | **PASS** | 121 modules transformed in 2.16s; single JS bundle `index-BPT3IIdc.js` + CSS `index-Bx6D6nlv.css`; 4 console test files / 34 tests PASS (fails if `dist/index.html` absent while keeping clean-checkout `pnpm test` safe) |
 | `pnpm typecheck` (`tsc -b && tsc -p tsconfig.test.json --noEmit`) | **PASS** | Exit 0, zero TypeScript errors across backend, runtime, gateway, kernel, domain, CLI & tests |
-| `tests/unit/console-*.test.ts` (4 files) | **34 / 34 PASS** | `console-v02-forms` (4), `console-v03-forms` (4), `console-v10-forms` (6), `console-ui-refactor` (20 tests covering router, 18-state status map, 7-bucket filter precedence, 5-state approval eligibility, SSR component security/ARIA markup, and strict non-skipping M1–M7 bundle contract) |
+| `tests/unit/console-*.test.ts` (4 files) | **34 / 34 PASS** | `console-v02-forms` (4), `console-v03-forms` (4), `console-v10-forms` (6), `console-ui-refactor` (20 tests covering router, 18-state status map, 7-bucket filter precedence, 5-state approval eligibility, SSR component security/ARIA markup, and M1–M7 bundle contract) |
 | `pnpm test:unit` (all package suites) | **28 files / 333 tests PASS** | Zero regressions across domain, shared, kernel, gateway, runtime (incl. deferred-heartbeat drain & `managesOwnLeaseKeepalive` deduplication) |
 | `tests/integration/m1..m7-server-and-cli.test.ts` | **7 files / 26 tests PASS** | All existing M1–M7 console serving & bundle assertions pass unchanged |
-| `tests/integration/founder-desk.test.ts`, `founder-threads-media.test.ts`, `orchestration-e2e.test.ts` | **3 files / 20 tests PASS** | Full Founder Desk, multimodal threads, approvals, replan, clarification, step budget cap (`STEP_RESERVE_CAP_EXCEEDED`), capability-specific budget block (`BUDGET_INSUFFICIENT`), & orchestration regressions pass |
-| **Total Automated Verification** | **42 files / 413 tests PASS** | **0 failures, 0 skipped** |
+| `tests/integration/founder-desk.test.ts`, `founder-threads-media.test.ts`, `orchestration-e2e.test.ts` | **3 files / 21 tests PASS** | Full Founder Desk, multimodal threads, approvals, replan, clarification, step budget cap (`STEP_RESERVE_CAP_EXCEEDED`), capability-specific budget block (`BUDGET_INSUFFICIENT`), full-page cap-blocked candidate scan pagination (`F-005`), & orchestration regressions pass |
+| **Total Automated Verification** | **42 files / 414 tests PASS** | **0 failures, 0 skipped** |
 
 ---
 

@@ -4,7 +4,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   createOpcServer,
   createProductionServerDepsFromEnv,
@@ -7846,6 +7846,370 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
         )
       ).rows[0]!;
       expect(diagRow.blocked_code).toBe('BUDGET_INSUFFICIENT');
+    });
+  }, 60_000);
+
+  it('paginates past a full page of cap-blocked steps and defers rejected candidates briefly without starving lower-priority runnable work (F-005)', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const bus = new CommandBus(pool);
+      const artifactStore = new LocalArtifactStore(join(tempRoot, `f005-starve-${randomUUID()}`));
+      const mcpGateway = new ManagedMcpGateway();
+
+      // Company A: holds 16 priority-100 T2 steps whose sole eligible profile exceeds STEP_RESERVE_CAP_MICRO_USD
+      const coBlocked = await bootstrapCompany(pool, {
+        companyName: 'Cap Page1 Blocker Co',
+        founderName: 'Founder Lin',
+        capMicroUsd: microUsd(50_000_000n),
+        quotaPolicy: { maxAgents: 8, maxRequests: 10, maxQueued: 20, maxWaitMs: 10_000 },
+        idempotencyKey: `boot-f005-a:${randomUUID()}`,
+      });
+      await createPrincipal(bus, {
+        companyId: coBlocked.companyId,
+        actorPrincipalId: coBlocked.founderPrincipalId,
+        idempotencyKey: `f005-a-worker:${randomUUID()}`,
+        kind: 'service',
+        name: 'F005 Blocker Worker',
+        permissions: [
+          'org.request.route',
+          'usage.settle',
+          'action.reconcile',
+          'step.claim',
+          'step.result.submit',
+          'view.query',
+        ],
+      });
+      const fundedEnv = await openEnvelope(bus, {
+        companyId: coBlocked.companyId,
+        actorPrincipalId: coBlocked.founderPrincipalId,
+        idempotencyKey: `f005-a-env:${randomUUID()}`,
+        accountId: coBlocked.budgetAccountId,
+        label: 'Funded $5 Envelope',
+        capMicroUsd: microUsd(5_000_000n),
+      });
+      await pool.query(
+        `INSERT INTO opc.provider_account (company_id, id, provider_name, account_fingerprint, credential_ref, status)
+         VALUES ($1, $2, 'f005-gw', $3, 'env://OPC_MODEL_API_KEY', 'ACTIVE')`,
+        [coBlocked.companyId, randomUUID(), `f005-gw:${coBlocked.companyId}`],
+      );
+
+      // Company B: holds lower-priority runnable T0 steps behind Company A's 16 cap-blocked steps
+      const coRunnable = await bootstrapCompany(pool, {
+        companyName: 'Runnable Behind Page1 Co',
+        founderName: 'Founder Chen',
+        capMicroUsd: microUsd(10_000_000n),
+        quotaPolicy: { maxAgents: 8, maxRequests: 10, maxQueued: 20, maxWaitMs: 10_000 },
+        idempotencyKey: `boot-f005-b:${randomUUID()}`,
+      });
+      const workerB = await createPrincipal(bus, {
+        companyId: coRunnable.companyId,
+        actorPrincipalId: coRunnable.founderPrincipalId,
+        idempotencyKey: `f005-b-worker:${randomUUID()}`,
+        kind: 'service',
+        name: 'F005 Runnable Worker',
+        permissions: [
+          'org.request.route',
+          'usage.settle',
+          'action.reconcile',
+          'step.claim',
+          'step.result.submit',
+          'view.query',
+        ],
+      });
+
+      let modelCallCount = 0;
+      const modelGateway: ModelGatewayPort = {
+        describe: () => ({
+          providerId: 'f005-gw',
+          modelId: 'expensive-t2-model',
+          supportsStreaming: true,
+          supportsJsonMode: true,
+          supportsToolCalls: true,
+          maxContextTokens: 32_000,
+          maxOutputTokens: 2_048,
+        }),
+        async *invokeStream(): AsyncIterable<ModelStreamEvent> {
+          modelCallCount += 1;
+          yield {
+            type: 'done',
+            finishReason: 'stop',
+            fullText: JSON.stringify({
+              type: 'complete',
+              summary: 'unexpected',
+              outputText: 'unexpected',
+            }),
+            usage: {
+              inputTokens: 100,
+              outputTokens: 50,
+              costMicroUsd: nonNegativeMicroUsd(100n),
+            },
+            usageReported: true,
+          };
+        },
+      };
+
+      const expensiveProfiles: ExecutionProfileCandidate[] = [
+        {
+          profileId: 't0-local',
+          supportedTiers: ['T0'],
+          modelId: null,
+          providerId: null,
+          dataRegions: ['us-east-1', 'local'],
+          capabilities: ['text.dedupe_lines'],
+          maxSensitivity: 'restricted',
+          qualityScore: 100,
+          expectedLatencyMs: 10,
+          expectedModelCostMicroUsd: microUsd(0n),
+        },
+        {
+          profileId: 'expensive-t2-profile',
+          supportedTiers: ['T1', 'T2', 'T3', 'T4', 'T5'],
+          modelId: 'expensive-t2-model',
+          providerId: 'f005-gw',
+          dataRegions: ['us-east-1', 'local'],
+          capabilities: ['streaming', 'json_mode', 'tool_calls'],
+          maxSensitivity: 'confidential',
+          qualityScore: 95,
+          expectedLatencyMs: 300,
+          expectedModelCostMicroUsd: microUsd(2_500_000n),
+        },
+      ];
+
+      // Default maxStepsPerTick = 4 -> scanLimit = max(4 * 4, 16) = 16
+      const rt = new OpcServerBackgroundRuntime({
+        pool,
+        bus,
+        artifactStore,
+        modelGateway,
+        mcpGateway,
+        options: { enabled: true, autoStart: false, profileCandidates: expensiveProfiles },
+      });
+
+      const capBlockedStepIds: string[] = [];
+      for (let i = 0; i < 16; i += 1) {
+        const capTask = await createTask(bus, {
+          companyId: coBlocked.companyId,
+          actorPrincipalId: coBlocked.founderPrincipalId,
+          idempotencyKey: `f005-cap-task-${i}:${randomUUID()}`,
+          title: `Cap-Blocked High Priority Task ${i}`,
+          priority: 100,
+          envelopeId: fundedEnv.result.envelopeId,
+          steps: [
+            {
+              stepKey: 's1',
+              title: `Expensive T2 step ${i}`,
+              executionTier: 'T2',
+            },
+          ],
+        });
+        await transitionTask(bus, {
+          companyId: coBlocked.companyId,
+          actorPrincipalId: coBlocked.founderPrincipalId,
+          taskId: capTask.result.taskId,
+          targetStatus: 'READY',
+          expectedVersion: 1,
+          idempotencyKey: `f005-cap-ready-${i}:${randomUUID()}`,
+        });
+        capBlockedStepIds.push(capTask.result.steps[0]!.stepId);
+      }
+
+      const createRunnableT0Task = async (tag: string, text: string) => {
+        const t = await createTask(bus, {
+          companyId: coRunnable.companyId,
+          actorPrincipalId: coRunnable.founderPrincipalId,
+          idempotencyKey: `f005-runnable-task-${tag}:${randomUUID()}`,
+          title: `Low-Priority Runnable T0 (${tag})`,
+          priority: 10,
+          steps: [
+            {
+              stepKey: 's1',
+              title: `Dedupe lines (${tag})`,
+              executionTier: 'T0',
+              capabilityRef: 'text.dedupe_lines',
+              input: { text },
+              assignedPrincipalId: workerB.result.principalId,
+            },
+          ],
+        });
+        await transitionTask(bus, {
+          companyId: coRunnable.companyId,
+          actorPrincipalId: coRunnable.founderPrincipalId,
+          taskId: t.result.taskId,
+          targetStatus: 'READY',
+          expectedVersion: 1,
+          idempotencyKey: `f005-runnable-ready-${tag}:${randomUUID()}`,
+        });
+        return { taskId: t.result.taskId, stepId: t.result.steps[0]!.stepId };
+      };
+
+      const runnable1 = await createRunnableT0Task('tick1', 'alpha\nbeta\nalpha\n');
+
+      // Tick 1: must paginate past all 16 cap-blocked priority-100 steps and execute runnable1
+      const tick1BaseMs = Date.now();
+      const tick1 = await rt.tick();
+      expect(tick1.errors).toEqual([]);
+      expect(tick1.executedSteps).toBe(1);
+      expect(modelCallCount).toBe(0);
+
+      const r1StepRow = (
+        await pool.query<{ status: string }>(
+          'SELECT status FROM opc.step WHERE company_id = $1 AND id = $2',
+          [coRunnable.companyId, runnable1.stepId],
+        )
+      ).rows[0]!;
+      expect(r1StepRow.status).toBe('SUCCEEDED');
+      const r1TaskRow = (
+        await pool.query<{ status: string }>(
+          'SELECT status FROM opc.task WHERE company_id = $1 AND id = $2',
+          [coRunnable.companyId, runnable1.taskId],
+        )
+      ).rows[0]!;
+      expect(r1TaskRow.status).toBe('VERIFYING');
+
+      const capStepsRes = await pool.query<{
+        id: string;
+        status: string;
+        blocked_reason: string | null;
+      }>(
+        `SELECT id, status, blocked_reason
+         FROM opc.step
+         WHERE company_id = $1 AND id = ANY($2::uuid[])`,
+        [coBlocked.companyId, capBlockedStepIds],
+      );
+      expect(capStepsRes.rows).toHaveLength(16);
+      for (const row of capStepsRes.rows) {
+        expect(row.status).toBe('READY');
+        expect(row.blocked_reason).toContain('STEP_RESERVE_CAP_EXCEEDED');
+      }
+
+      const capLeaseCount = (
+        await pool.query<{ c: string }>(
+          `SELECT COUNT(*) AS c FROM opc.lease WHERE company_id = $1 AND step_id = ANY($2::uuid[])`,
+          [coBlocked.companyId, capBlockedStepIds],
+        )
+      ).rows[0]!;
+      expect(Number(capLeaseCount.c)).toBe(0);
+
+      const capResvCount = (
+        await pool.query<{ c: string }>(
+          `SELECT COUNT(*) AS c FROM opc.reservation WHERE company_id = $1 AND step_id = ANY($2::uuid[])`,
+          [coBlocked.companyId, capBlockedStepIds],
+        )
+      ).rows[0]!;
+      expect(Number(capResvCount.c)).toBe(0);
+
+      const capDiagRows = await pool.query<{ step_id: string; blocked_code: string | null }>(
+        `SELECT DISTINCT ON (step_id) step_id, blocked_code
+         FROM opc.step_execution_diagnostic
+         WHERE company_id = $1 AND step_id = ANY($2::uuid[])
+         ORDER BY step_id, created_at DESC`,
+        [coBlocked.companyId, capBlockedStepIds],
+      );
+      expect(capDiagRows.rows).toHaveLength(16);
+      for (const diag of capDiagRows.rows) {
+        expect(diag.blocked_code).toBe('STEP_RESERVE_CAP_EXCEEDED');
+      }
+
+      const envAfterTick1 = (
+        await pool.query<{
+          frozen: boolean;
+          held: string;
+          actual: string;
+          free: string;
+          net_overspend: string;
+        }>(
+          `SELECT frozen, held, actual, free, net_overspend
+           FROM opc.envelope
+           WHERE company_id = $1 AND id = $2`,
+          [coBlocked.companyId, fundedEnv.result.envelopeId],
+        )
+      ).rows[0]!;
+      expect(envAfterTick1).toEqual({
+        frozen: false,
+        held: '0',
+        actual: '0',
+        free: '5000000',
+        net_overspend: '0',
+      });
+
+      // Clear marker on the first blocked step to observe deferral vs post-TTL reconsideration
+      const markerStepId = capBlockedStepIds[0]!;
+      await pool.query(
+        'UPDATE opc.step SET blocked_reason = NULL WHERE company_id = $1 AND id = $2',
+        [coBlocked.companyId, markerStepId],
+      );
+      await pool.query(
+        'DELETE FROM opc.step_execution_diagnostic WHERE company_id = $1 AND step_id = $2',
+        [coBlocked.companyId, markerStepId],
+      );
+
+      // Tick 2 (within 15s deferral TTL): deferred blocked steps are skipped and runnable2 runs immediately
+      const runnable2 = await createRunnableT0Task('tick2', 'one\ntwo\none\n');
+      const tick2 = await rt.tick();
+      expect(tick2.errors).toEqual([]);
+      expect(tick2.executedSteps).toBe(1);
+      expect(modelCallCount).toBe(0);
+
+      const r2StepRow = (
+        await pool.query<{ status: string }>(
+          'SELECT status FROM opc.step WHERE company_id = $1 AND id = $2',
+          [coRunnable.companyId, runnable2.stepId],
+        )
+      ).rows[0]!;
+      expect(r2StepRow.status).toBe('SUCCEEDED');
+
+      const markerDuringDefer = (
+        await pool.query<{ blocked_reason: string | null }>(
+          'SELECT blocked_reason FROM opc.step WHERE company_id = $1 AND id = $2',
+          [coBlocked.companyId, markerStepId],
+        )
+      ).rows[0]!;
+      expect(markerDuringDefer.blocked_reason).toBeNull();
+      const markerDiagCountDuringDefer = (
+        await pool.query<{ c: string }>(
+          'SELECT COUNT(*) AS c FROM opc.step_execution_diagnostic WHERE company_id = $1 AND step_id = $2',
+          [coBlocked.companyId, markerStepId],
+        )
+      ).rows[0]!;
+      expect(Number(markerDiagCountDuringDefer.c)).toBe(0);
+
+      // Tick 3 (after 15s deferral TTL expires): blocked steps are reconsidered AND runnable3 behind them still runs
+      const runnable3 = await createRunnableT0Task('tick3', 'p\nq\np\n');
+      const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => tick1BaseMs + 16_000);
+      try {
+        const tick3 = await rt.tick();
+        expect(tick3.errors).toEqual([]);
+        expect(tick3.executedSteps).toBe(1);
+        expect(modelCallCount).toBe(0);
+      } finally {
+        nowSpy.mockRestore();
+      }
+
+      const r3StepRow = (
+        await pool.query<{ status: string }>(
+          'SELECT status FROM opc.step WHERE company_id = $1 AND id = $2',
+          [coRunnable.companyId, runnable3.stepId],
+        )
+      ).rows[0]!;
+      expect(r3StepRow.status).toBe('SUCCEEDED');
+
+      const markerAfterTtl = (
+        await pool.query<{ blocked_reason: string | null }>(
+          'SELECT blocked_reason FROM opc.step WHERE company_id = $1 AND id = $2',
+          [coBlocked.companyId, markerStepId],
+        )
+      ).rows[0]!;
+      expect(markerAfterTtl.blocked_reason).toContain('STEP_RESERVE_CAP_EXCEEDED');
+      const markerDiagAfterTtl = (
+        await pool.query<{ blocked_code: string | null }>(
+          `SELECT blocked_code
+           FROM opc.step_execution_diagnostic
+           WHERE company_id = $1 AND step_id = $2
+           ORDER BY created_at DESC
+           LIMIT 1`,
+          [coBlocked.companyId, markerStepId],
+        )
+      ).rows[0]!;
+      expect(markerDiagAfterTtl.blocked_code).toBe('STEP_RESERVE_CAP_EXCEEDED');
     });
   }, 60_000);
 });

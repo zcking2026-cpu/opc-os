@@ -318,6 +318,69 @@ export function ConversationWorkspacePage() {
           onFocusClarification={handleFocusClarification}
         />
 
+        {ws.pendingTaskRevisionDraft !== null && (
+          <div
+            className="conv-pending-recovery-stack"
+            role={ws.pendingTaskRevisionDraft.errorMessage !== null ? 'alert' : 'status'}
+            aria-label="待恢复的任务修改意见草稿"
+          >
+            <div
+              className={`conv-pending-recovery-bar${
+                ws.pendingTaskRevisionDraft.loading ? ' conv-pending-recovery-bar--busy' : ''
+              }`}
+            >
+              <div className="conv-pending-recovery-info">
+                <div className="conv-pending-recovery-head">
+                  <Badge
+                    tone={ws.pendingTaskRevisionDraft.loading ? 'info' : 'warning'}
+                    size="sm"
+                    dot
+                  >
+                    {ws.pendingTaskRevisionDraft.loading
+                      ? '正在打开目标任务会话'
+                      : '待填入的任务修改意见'}
+                  </Badge>
+                  <Badge tone="neutral" size="sm">
+                    任务 {ws.pendingTaskRevisionDraft.taskId}
+                  </Badge>
+                </div>
+                <p
+                  className="conv-pending-recovery-excerpt"
+                  title={ws.pendingTaskRevisionDraft.draftGoal}
+                >
+                  “{ws.pendingTaskRevisionDraft.draftGoal.slice(0, 120)}
+                  {ws.pendingTaskRevisionDraft.draftGoal.length > 120 ? '…' : ''}”
+                </p>
+                {ws.pendingTaskRevisionDraft.errorMessage !== null && (
+                  <p className="conv-pending-recovery-error">
+                    {ws.pendingTaskRevisionDraft.errorMessage}
+                  </p>
+                )}
+              </div>
+
+              <div className="conv-pending-recovery-actions">
+                <Button
+                  variant="primary"
+                  size="sm"
+                  loading={ws.pendingTaskRevisionDraft.loading}
+                  disabled={!ws.canUseDesk}
+                  onClick={() => void ws.retryPendingTaskRevisionDraft()}
+                >
+                  重试打开任务会话
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={ws.pendingTaskRevisionDraft.loading}
+                  onClick={ws.discardPendingTaskRevisionDraft}
+                >
+                  放弃草稿
+                </Button>
+              </div>
+            </div>
+          </div>
+        )}
+
         <ComposerBox
           composerText={ws.composerText}
           onComposerTextChange={ws.setComposerText}

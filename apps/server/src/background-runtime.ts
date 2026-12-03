@@ -123,6 +123,8 @@ import { z } from 'zod';
 export const SYSTEM_WEBHOOK_OUTBOX_PURPOSE = 'system.webhook_outbox';
 const DEFAULT_POLL_INTERVAL_MS = 1_000;
 const DEFAULT_MAX_STEPS_PER_TICK = 4;
+const PREFLIGHT_DEFER_MS = 15_000;
+const MAX_CANDIDATE_SCAN_PAGES = 16;
 const STEP_RESERVE_MULTIPLIER = 15n;
 const STEP_RESERVE_FLOOR_MICRO_USD = 300_000n;
 const STEP_RESERVE_CAP_MICRO_USD = 2_000_000n;
@@ -1566,6 +1568,8 @@ export interface BackgroundTickSummary {
 interface RawReadyStepCandidate {
   readonly company_id: string;
   readonly task_id: string;
+  readonly task_priority: number | string;
+  readonly step_created_at_raw: string;
   readonly task_org_id: string | null;
   readonly created_by_principal_id: string;
   readonly task_title: string;
@@ -1591,6 +1595,8 @@ interface RawReadyStepCandidate {
   readonly input_json: unknown;
   readonly blocked_reason: string | null;
 }
+
+type ReadyStepDispatchOutcome = 'executed' | 'preflight_rejected' | 'conflict_cas';
 
 interface EligibleWorkerCandidate {
   readonly principal_id: string;
@@ -1799,6 +1805,7 @@ export class OpcServerBackgroundRuntime {
   #hasOrch0010Columns: boolean | null = null;
   #activeMediaRuns = 0;
   readonly #activeStepIds = new Set<string>();
+  readonly #preflightDeferredUntilMs = new Map<string, number>();
 
   constructor(deps: OpcServerBackgroundRuntimeDeps) {
     this.#pool = deps.pool;
@@ -2401,167 +2408,46 @@ export class OpcServerBackgroundRuntime {
           : '';
         const depActiveFilter = hasOrchColumns ? `AND dep.in_active_plan = true` : '';
 
-        const stepsRes = await this.#pool.query<RawReadyStepCandidate>(
-          `SELECT
-             s.company_id,
-             s.task_id,
-             t.title AS task_title,
-             t.goal AS task_goal,
-             t.acceptance_criteria AS task_acceptance_criteria,
-             t.business_scope AS task_business_scope,
-             s.id AS step_id,
-             s.step_key,
-             s.title AS step_title,
-             s.capability_ref AS step_capability_ref,
-             s.version AS step_version,
-             s.execution_tier,
-             s.assigned_principal_id,
-             s.envelope_id AS step_envelope_id,
-             t.envelope_id AS task_envelope_id,
-             ${orchSelectFields}
-           FROM opc.step s
-           JOIN opc.task t ON t.company_id = s.company_id AND t.id = s.task_id
-           JOIN opc.company_guard cg ON cg.company_id = s.company_id
-           WHERE (
-               s.status IN ('READY', 'READY_TO_RESUME', 'RETRY_READY')
-               OR (
-                 s.status IN ('LEASED', 'RUNNING')
-                 AND NOT EXISTS (
-                   SELECT 1
-                   FROM opc.lease l_live
-                   WHERE l_live.company_id = s.company_id
-                     AND l_live.step_id = s.id
-                     AND l_live.active = true
-                     AND l_live.revoked = false
-                     AND l_live.expires_at > clock_timestamp()
-                     AND l_live.stop_epoch = cg.stop_epoch
-                     AND l_live.recovery_epoch = cg.recovery_epoch
-                 )
-                 AND (
-                   s.retry_count < s.max_retries
-                   OR EXISTS (
-                     SELECT 1
-                     FROM opc.lease l_fenced
-                     WHERE l_fenced.company_id = s.company_id
-                       AND l_fenced.step_id = s.id
-                       AND l_fenced.active = true
-                       AND (
-                         l_fenced.stop_epoch <> cg.stop_epoch
-                         OR l_fenced.recovery_epoch <> cg.recovery_epoch
-                       )
-                   )
-                 )
-               )
-             )
-             AND t.status IN ('READY', 'ACTIVE')
-             ${orchTaskStepFilter}
-             AND cg.stopped = false
-             ${continuityStepClause}
-             AND NOT EXISTS (
-               SELECT 1
-               FROM opc.lease l
-               WHERE l.company_id = s.company_id
-                 AND l.step_id = s.id
-                 AND l.active = true
-                 AND l.revoked = false
-                 AND l.expires_at > clock_timestamp()
-                 AND l.stop_epoch = cg.stop_epoch
-                 AND l.recovery_epoch = cg.recovery_epoch
-             )
-             AND NOT EXISTS (
-               SELECT 1
-               FROM opc.step_dependency sd
-               JOIN opc.step dep
-                 ON dep.company_id = sd.company_id
-                AND dep.id = sd.depends_on_step_id
-               WHERE sd.company_id = s.company_id
-                 AND sd.step_id = s.id
-                 ${depActiveFilter}
-                 AND dep.status <> 'SUCCEEDED'
-             )
-             AND (
-               s.execution_tier = 'T0'
-               OR (
-                 $2::boolean = true
-                 AND ${tierThresholdExpr} IS NOT NULL
-                 AND EXISTS (
-                   SELECT 1
-                   FROM opc.principal p_settle
-                   JOIN opc.grant_record g_settle
-                     ON g_settle.company_id = p_settle.company_id
-                    AND g_settle.principal_id = p_settle.id
-                    AND g_settle.revoked_at IS NULL
-                    AND (g_settle.expires_at IS NULL OR g_settle.expires_at > clock_timestamp())
-                   WHERE p_settle.company_id = s.company_id
-                     AND p_settle.active = true
-                     AND p_settle.kind IN ('human', 'service')
-                     AND g_settle.permission = 'usage.settle'
-                 )
-                 AND EXISTS (
-                   SELECT 1
-                   FROM opc.principal p_res
-                   JOIN opc.grant_record g_res
-                     ON g_res.company_id = p_res.company_id
-                    AND g_res.principal_id = p_res.id
-                    AND g_res.revoked_at IS NULL
-                    AND (g_res.expires_at IS NULL OR g_res.expires_at > clock_timestamp())
-                   WHERE p_res.company_id = s.company_id
-                     AND p_res.active = true
-                     AND (p_res.kind <> 'agent' OR p_res.agent_lifecycle = 'ACTIVE')
-                     AND g_res.permission = 'org.request.route'
-                 )
-                 AND (
-                   (
-                     COALESCE(s.envelope_id, t.envelope_id) IS NOT NULL
-                     AND EXISTS (
-                       SELECT 1
-                       FROM opc.envelope e_bound
-                       JOIN opc.budget_account ba_bound
-                         ON ba_bound.company_id = e_bound.company_id
-                        AND ba_bound.id = e_bound.account_id
-                       WHERE e_bound.company_id = s.company_id
-                         AND e_bound.id = COALESCE(s.envelope_id, t.envelope_id)
-                         AND ba_bound.frozen = false
-                         AND e_bound.frozen = false
-                         AND e_bound.closed = false
-                         AND e_bound.free >= ${tierThresholdExpr}
-                     )
-                   )
+        const nowMs = Date.now();
+        for (const [deferredStepId, untilMs] of this.#preflightDeferredUntilMs) {
+          if (untilMs <= nowMs) {
+            this.#preflightDeferredUntilMs.delete(deferredStepId);
+          }
+        }
+        const deferredStepIds = Array.from(this.#preflightDeferredUntilMs.keys());
+        const handledStepIds = new Set<string>();
+        let cursor: {
+          readonly priority: number;
+          readonly createdAtRaw: string;
+          readonly stepId: string;
+        } | null = null;
+        let page = 0;
+
+        while (
+          !this.#stopped &&
+          executedSteps < this.#maxStepsPerTick &&
+          page < MAX_CANDIDATE_SCAN_PAGES
+        ) {
+          page += 1;
+          const currentCursor: {
+            readonly priority: number;
+            readonly createdAtRaw: string;
+            readonly stepId: string;
+          } | null = cursor;
+          const keysetClause: string =
+            currentCursor !== null
+              ? `AND (
+                   t.priority < $9::integer
                    OR (
-                     COALESCE(s.envelope_id, t.envelope_id) IS NULL
-                     AND EXISTS (
-                       SELECT 1
-                       FROM opc.envelope e_fallback
-                       JOIN opc.budget_account ba_fallback
-                         ON ba_fallback.company_id = e_fallback.company_id
-                        AND ba_fallback.id = e_fallback.account_id
-                       WHERE e_fallback.company_id = s.company_id
-                         AND ba_fallback.frozen = false
-                         AND e_fallback.frozen = false
-                         AND e_fallback.closed = false
-                         AND e_fallback.free >= ${tierThresholdExpr}
+                     t.priority = $9::integer
+                     AND (
+                       s.created_at > $10::timestamptz
+                       OR (s.created_at = $10::timestamptz AND s.id > $11::uuid)
                      )
                    )
-                 )
-               )
-             )
-             AND EXISTS (
-               SELECT 1
-               FROM opc.principal p_work
-               JOIN opc.grant_record g_work
-                 ON g_work.company_id = p_work.company_id
-                AND g_work.principal_id = p_work.id
-                AND g_work.revoked_at IS NULL
-                AND (g_work.expires_at IS NULL OR g_work.expires_at > clock_timestamp())
-               WHERE p_work.company_id = s.company_id
-                 AND p_work.active = true
-                 AND p_work.kind IN ('agent', 'service')
-                 AND (p_work.kind <> 'agent' OR p_work.agent_lifecycle = 'ACTIVE')
-                 AND g_work.permission = 'step.claim'
-             )
-           ORDER BY t.priority DESC, s.created_at ASC
-           LIMIT $1`,
-          [
+                 )`
+              : '';
+          const queryParams: unknown[] = [
             scanLimit,
             this.#modelGateway !== undefined,
             tierMinBudgets.T1 !== null ? tierMinBudgets.T1.toString() : null,
@@ -2569,26 +2455,220 @@ export class OpcServerBackgroundRuntime {
             tierMinBudgets.T3 !== null ? tierMinBudgets.T3.toString() : null,
             tierMinBudgets.T4 !== null ? tierMinBudgets.T4.toString() : null,
             tierMinBudgets.T5 !== null ? tierMinBudgets.T5.toString() : null,
-          ],
-        );
+            deferredStepIds,
+          ];
+          if (currentCursor !== null) {
+            queryParams.push(
+              currentCursor.priority,
+              currentCursor.createdAtRaw,
+              currentCursor.stepId,
+            );
+          }
 
-        const handledStepIds = new Set<string>();
-        for (const candidate of stepsRes.rows) {
-          if (this.#stopped || executedSteps >= this.#maxStepsPerTick) {
+          const stepsRes: { readonly rows: readonly RawReadyStepCandidate[] } =
+            await this.#pool.query<RawReadyStepCandidate>(
+            `SELECT
+               s.company_id,
+               s.task_id,
+               t.priority AS task_priority,
+               to_char(s.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS step_created_at_raw,
+               t.title AS task_title,
+               t.goal AS task_goal,
+               t.acceptance_criteria AS task_acceptance_criteria,
+               t.business_scope AS task_business_scope,
+               s.id AS step_id,
+               s.step_key,
+               s.title AS step_title,
+               s.capability_ref AS step_capability_ref,
+               s.version AS step_version,
+               s.execution_tier,
+               s.assigned_principal_id,
+               s.envelope_id AS step_envelope_id,
+               t.envelope_id AS task_envelope_id,
+               ${orchSelectFields}
+             FROM opc.step s
+             JOIN opc.task t ON t.company_id = s.company_id AND t.id = s.task_id
+             JOIN opc.company_guard cg ON cg.company_id = s.company_id
+             WHERE (
+                 s.status IN ('READY', 'READY_TO_RESUME', 'RETRY_READY')
+                 OR (
+                   s.status IN ('LEASED', 'RUNNING')
+                   AND NOT EXISTS (
+                     SELECT 1
+                     FROM opc.lease l_live
+                     WHERE l_live.company_id = s.company_id
+                       AND l_live.step_id = s.id
+                       AND l_live.active = true
+                       AND l_live.revoked = false
+                       AND l_live.expires_at > clock_timestamp()
+                       AND l_live.stop_epoch = cg.stop_epoch
+                       AND l_live.recovery_epoch = cg.recovery_epoch
+                   )
+                   AND (
+                     s.retry_count < s.max_retries
+                     OR EXISTS (
+                       SELECT 1
+                       FROM opc.lease l_fenced
+                       WHERE l_fenced.company_id = s.company_id
+                         AND l_fenced.step_id = s.id
+                         AND l_fenced.active = true
+                         AND (
+                           l_fenced.stop_epoch <> cg.stop_epoch
+                           OR l_fenced.recovery_epoch <> cg.recovery_epoch
+                         )
+                     )
+                   )
+                 )
+               )
+               AND t.status IN ('READY', 'ACTIVE')
+               ${orchTaskStepFilter}
+               AND cg.stopped = false
+               ${continuityStepClause}
+               AND NOT (s.id = ANY($8::uuid[]))
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM opc.lease l
+                 WHERE l.company_id = s.company_id
+                   AND l.step_id = s.id
+                   AND l.active = true
+                   AND l.revoked = false
+                   AND l.expires_at > clock_timestamp()
+                   AND l.stop_epoch = cg.stop_epoch
+                   AND l.recovery_epoch = cg.recovery_epoch
+               )
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM opc.step_dependency sd
+                 JOIN opc.step dep
+                   ON dep.company_id = sd.company_id
+                  AND dep.id = sd.depends_on_step_id
+                 WHERE sd.company_id = s.company_id
+                   AND sd.step_id = s.id
+                   ${depActiveFilter}
+                   AND dep.status <> 'SUCCEEDED'
+               )
+               AND (
+                 s.execution_tier = 'T0'
+                 OR (
+                   $2::boolean = true
+                   AND ${tierThresholdExpr} IS NOT NULL
+                   AND EXISTS (
+                     SELECT 1
+                     FROM opc.principal p_settle
+                     JOIN opc.grant_record g_settle
+                       ON g_settle.company_id = p_settle.company_id
+                      AND g_settle.principal_id = p_settle.id
+                      AND g_settle.revoked_at IS NULL
+                      AND (g_settle.expires_at IS NULL OR g_settle.expires_at > clock_timestamp())
+                     WHERE p_settle.company_id = s.company_id
+                       AND p_settle.active = true
+                       AND p_settle.kind IN ('human', 'service')
+                       AND g_settle.permission = 'usage.settle'
+                   )
+                   AND EXISTS (
+                     SELECT 1
+                     FROM opc.principal p_res
+                     JOIN opc.grant_record g_res
+                       ON g_res.company_id = p_res.company_id
+                      AND g_res.principal_id = p_res.id
+                      AND g_res.revoked_at IS NULL
+                      AND (g_res.expires_at IS NULL OR g_res.expires_at > clock_timestamp())
+                     WHERE p_res.company_id = s.company_id
+                       AND p_res.active = true
+                       AND (p_res.kind <> 'agent' OR p_res.agent_lifecycle = 'ACTIVE')
+                       AND g_res.permission = 'org.request.route'
+                   )
+                   AND (
+                     (
+                       COALESCE(s.envelope_id, t.envelope_id) IS NOT NULL
+                       AND EXISTS (
+                         SELECT 1
+                         FROM opc.envelope e_bound
+                         JOIN opc.budget_account ba_bound
+                           ON ba_bound.company_id = e_bound.company_id
+                          AND ba_bound.id = e_bound.account_id
+                         WHERE e_bound.company_id = s.company_id
+                           AND e_bound.id = COALESCE(s.envelope_id, t.envelope_id)
+                           AND ba_bound.frozen = false
+                           AND e_bound.frozen = false
+                           AND e_bound.closed = false
+                           AND e_bound.free >= ${tierThresholdExpr}
+                       )
+                     )
+                     OR (
+                       COALESCE(s.envelope_id, t.envelope_id) IS NULL
+                       AND EXISTS (
+                         SELECT 1
+                         FROM opc.envelope e_fallback
+                         JOIN opc.budget_account ba_fallback
+                           ON ba_fallback.company_id = e_fallback.company_id
+                          AND ba_fallback.id = e_fallback.account_id
+                         WHERE e_fallback.company_id = s.company_id
+                           AND ba_fallback.frozen = false
+                           AND e_fallback.frozen = false
+                           AND e_fallback.closed = false
+                           AND e_fallback.free >= ${tierThresholdExpr}
+                       )
+                     )
+                   )
+                 )
+               )
+               AND EXISTS (
+                 SELECT 1
+                 FROM opc.principal p_work
+                 JOIN opc.grant_record g_work
+                   ON g_work.company_id = p_work.company_id
+                  AND g_work.principal_id = p_work.id
+                  AND g_work.revoked_at IS NULL
+                  AND (g_work.expires_at IS NULL OR g_work.expires_at > clock_timestamp())
+                 WHERE p_work.company_id = s.company_id
+                   AND p_work.active = true
+                   AND p_work.kind IN ('agent', 'service')
+                   AND (p_work.kind <> 'agent' OR p_work.agent_lifecycle = 'ACTIVE')
+                   AND g_work.permission = 'step.claim'
+               )
+               ${keysetClause}
+             ORDER BY t.priority DESC, s.created_at ASC, s.id ASC
+             LIMIT $1`,
+            queryParams,
+          );
+
+          for (const candidate of stepsRes.rows) {
+            if (this.#stopped || executedSteps >= this.#maxStepsPerTick) {
+              break;
+            }
+            if (candidate.execution_tier !== 'T0' && this.#modelGateway === undefined) {
+              continue;
+            }
+            handledStepIds.add(candidate.step_id);
+            try {
+              const outcome = await this.#executeReadyStepCandidate(candidate);
+              if (outcome === 'executed') {
+                this.#preflightDeferredUntilMs.delete(candidate.step_id);
+                executedSteps += 1;
+              } else if (
+                outcome === 'preflight_rejected' &&
+                !this.#activeStepIds.has(candidate.step_id)
+              ) {
+                this.#preflightDeferredUntilMs.set(
+                  candidate.step_id,
+                  Date.now() + PREFLIGHT_DEFER_MS,
+                );
+              }
+            } catch (err: unknown) {
+              errors.push(`executeStep(${candidate.step_id}): ${err instanceof Error ? err.message : String(err)}`);
+            }
+          }
+
+          if (stepsRes.rows.length < scanLimit) {
             break;
           }
-          if (candidate.execution_tier !== 'T0' && this.#modelGateway === undefined) {
-            continue;
-          }
-          handledStepIds.add(candidate.step_id);
-          try {
-            const didExecute = await this.#executeReadyStepCandidate(candidate);
-            if (didExecute) {
-              executedSteps += 1;
-            }
-          } catch (err: unknown) {
-            errors.push(`executeStep(${candidate.step_id}): ${err instanceof Error ? err.message : String(err)}`);
-          }
+          const lastRow: RawReadyStepCandidate = stepsRes.rows[stepsRes.rows.length - 1]!;
+          cursor = {
+            priority: parseSafeIntColumn(lastRow.task_priority, 'task.priority'),
+            createdAtRaw: lastRow.step_created_at_raw,
+            stepId: lastRow.step_id,
+          };
         }
 
         if (hasDiagnosticTable && !this.#stopped) {
@@ -2615,9 +2695,11 @@ export class OpcServerBackgroundRuntime {
     };
   }
 
-  async #executeReadyStepCandidate(candidate: RawReadyStepCandidate): Promise<boolean> {
+  async #executeReadyStepCandidate(
+    candidate: RawReadyStepCandidate,
+  ): Promise<ReadyStepDispatchOutcome> {
     if (this.#artifactStore === undefined) {
-      return false;
+      return 'preflight_rejected';
     }
     const cid = toCompanyId(candidate.company_id);
     const hasMediaTable = await this.#checkMediaAttachmentTable();
@@ -2686,7 +2768,7 @@ export class OpcServerBackgroundRuntime {
           blockedNextAction: '当前能力作用域已被金丝雀回滚保护暂停，请先在自研演进面板检查并恢复基线作用域。',
         },
       );
-      return false;
+      return 'preflight_rejected';
     }
 
     let releaseBinding: VerifiedReleaseExecutionBinding | null = null;
@@ -2938,7 +3020,7 @@ export class OpcServerBackgroundRuntime {
         blockedCode: executorSelection.blockedCode,
         blockedNextAction: executorSelection.blockedNextAction,
       });
-      return false;
+      return 'preflight_rejected';
     }
 
     const selectedWorker = executorSelection.worker;
@@ -3003,7 +3085,7 @@ export class OpcServerBackgroundRuntime {
         blockedCode: 'NO_FEASIBLE_PROFILE',
         blockedNextAction: '当前没有支持该执行层级或质量/区域要求的可用模型配置，请检查模型目录或策略配置。',
       });
-      return false;
+      return 'preflight_rejected';
     }
 
     let targetEnvelopeId = candidate.step_envelope_id ?? candidate.task_envelope_id;
@@ -3069,7 +3151,7 @@ export class OpcServerBackgroundRuntime {
           blockedCode: 'ORCHESTRATION_PERMISSION_MISSING',
           blockedNextAction: '缺少具备预算结算（usage.settle）权限的服务或人工主体，请检查授权配置。',
         });
-        return false;
+        return 'preflight_rejected';
       }
       if (
         targetEnvelopeId === null ||
@@ -3089,7 +3171,7 @@ export class OpcServerBackgroundRuntime {
           blockedCode: 'BUDGET_INSUFFICIENT',
           blockedNextAction: '当前预算包可用余额不足、已冻结或已关闭，请充值、解冻或分配新的预算包后继续。',
         });
-        return false;
+        return 'preflight_rejected';
       }
     }
 
@@ -3230,7 +3312,7 @@ export class OpcServerBackgroundRuntime {
             blockedCode: 'STEP_RESERVE_CAP_EXCEEDED',
             blockedNextAction: `当前步骤所需最低模型配置预估费用（${formatMicroUsdDigits(stepMinBudgetMicroUsd)} micro-USD）超过单步预算预留上限（${formatMicroUsdDigits(STEP_RESERVE_CAP_MICRO_USD)} micro-USD），请配置更低成本的可用模型或调整步骤能力要求。`,
           });
-          return false;
+          return 'preflight_rejected';
         }
         if (availableFreeMicroUsd < stepMinBudgetMicroUsd) {
           await this.#recordBlockedDiagnostic(hasDiagnosticTable, hasOrchColumns, {
@@ -3245,7 +3327,7 @@ export class OpcServerBackgroundRuntime {
             blockedCode: 'BUDGET_INSUFFICIENT',
             blockedNextAction: `当前预算包可用余额（${formatMicroUsdDigits(availableFreeMicroUsd)} micro-USD）低于本步骤所需最低模型配置预估费用（${formatMicroUsdDigits(stepMinBudgetMicroUsd)} micro-USD），请充值、解冻或分配新的预算包后继续。`,
           });
-          return false;
+          return 'preflight_rejected';
         }
         if (stepMinBudgetMicroUsd > 0n) {
           const reserverRes = await this.#pool.query<{ readonly id: string }>(
@@ -3277,7 +3359,7 @@ export class OpcServerBackgroundRuntime {
               blockedCode: 'ORCHESTRATION_PERMISSION_MISSING',
               blockedNextAction: '缺少具备 org.request.route 权限的服务或员工主体以预留预算，请检查权限配置。',
             });
-            return false;
+            return 'preflight_rejected';
           }
           reserverPrincipalId = toPrincipalId(reserverRes.rows[0].id);
           // Reserve realistic multi-turn execution headroom (bounded by available free balance)
@@ -3642,7 +3724,7 @@ export class OpcServerBackgroundRuntime {
         });
       } catch (execErr: unknown) {
         if (execErr instanceof OpcError && execErr.code === 'CONFLICT_CAS') {
-          return false;
+          return 'conflict_cas';
         }
         if (actualExecutedModelId !== null) {
           strategyMeta['executedModelId'] = actualExecutedModelId;
@@ -3873,7 +3955,7 @@ export class OpcServerBackgroundRuntime {
         }
       }
 
-      return true;
+      return 'executed';
     } finally {
       if (
         activeReservationId !== null &&
@@ -6582,6 +6664,10 @@ export class OpcServerBackgroundRuntime {
             LIMIT 1)`
         : 'NULL::text';
 
+      const skipStepIds = Array.from(
+        new Set<string>([...handledStepIds, ...this.#preflightDeferredUntilMs.keys()]),
+      );
+
       const res = await this.#pool.query<{
         readonly company_id: string;
         readonly task_id: string;
@@ -6657,6 +6743,7 @@ export class OpcServerBackgroundRuntime {
            AND t.status IN ('READY', 'ACTIVE')
            AND cg.stopped = false
            ${activePlanFilter}
+           AND NOT (s.id = ANY($1::uuid[]))
            AND NOT EXISTS (
              SELECT 1
              FROM opc.lease l
@@ -6679,15 +6766,16 @@ export class OpcServerBackgroundRuntime {
                ${depActiveFilter}
                AND dep.status <> 'SUCCEEDED'
            )
-         ORDER BY t.priority DESC, s.created_at ASC
+         ORDER BY t.priority DESC, s.created_at ASC, s.id ASC
          LIMIT 64`,
+        [skipStepIds],
       );
 
       for (const row of res.rows) {
         if (this.#stopped) {
           break;
         }
-        if (handledStepIds.has(row.step_id)) {
+        if (handledStepIds.has(row.step_id) || this.#preflightDeferredUntilMs.has(row.step_id)) {
           continue;
         }
 

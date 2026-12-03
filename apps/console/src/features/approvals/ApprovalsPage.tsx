@@ -135,6 +135,7 @@ export function ApprovalsPage(): React.JSX.Element {
     markGuardStale,
     userDeliverablesByTask,
     taskErrorsByTask,
+    revalidatingDeliverablesByTask,
     loadUserDeliverables,
     invalidateTaskCache,
     hydrateUserDeliverables,
@@ -186,13 +187,13 @@ export function ApprovalsPage(): React.JSX.Element {
   const sessionGenRef = useRef<number>(sessionGen);
   sessionGenRef.current = sessionGen;
   const mutationAbortRef = useRef<AbortController | null>(null);
-  const forcedEntryDoneRef = useRef<Set<string>>(new Set());
+  const lastForcedSessionRef = useRef<number | null>(null);
 
   // Reset all transient local state on session switch or sign-out
   useEffect(() => {
     mutationAbortRef.current?.abort();
     mutationAbortRef.current = null;
-    forcedEntryDoneRef.current.clear();
+    lastForcedSessionRef.current = null;
     setFeedback(null);
     setApprovingId(null);
     setVerifyNotesByStepId({});
@@ -282,12 +283,13 @@ export function ApprovalsPage(): React.JSX.Element {
     if (overview === null || orderedHydrationIds.length === 0) {
       return;
     }
-    const entryKey = `${sessionGen}`;
-    const force = !forcedEntryDoneRef.current.has(entryKey);
+    const force = lastForcedSessionRef.current !== sessionGen;
     if (force) {
-      forcedEntryDoneRef.current.add(entryKey);
+      lastForcedSessionRef.current = sessionGen;
     }
-    void hydrateUserDeliverables(orderedHydrationIds, force ? { force: true } : undefined);
+    void hydrateUserDeliverables(orderedHydrationIds, force ? { force: true } : undefined).catch(
+      () => undefined,
+    );
   }, [hydrateUserDeliverables, hydrationSignature, orderedHydrationIds, overview, sessionGen]);
 
   // Tab 2 items: hydrated verifying steps + loading/error tracking
@@ -408,7 +410,7 @@ export function ApprovalsPage(): React.JSX.Element {
     setFeedback(null);
     void refreshCore().then(() => {
       if (orderedHydrationIds.length > 0) {
-        void hydrateUserDeliverables(orderedHydrationIds, { force: true });
+        void hydrateUserDeliverables(orderedHydrationIds, { force: true }).catch(() => undefined);
       }
     });
   }, [hydrateUserDeliverables, orderedHydrationIds, refreshCore]);
@@ -498,6 +500,9 @@ export function ApprovalsPage(): React.JSX.Element {
       step: TaskDeliverableStepUserDto,
       verdict: 'PASS' | 'RETRY' | 'FAIL',
     ): Promise<void> => {
+      if (Boolean(revalidatingDeliverablesByTask[taskId])) {
+        return;
+      }
       if (pendingVerdict !== null || isGuardBlocked) {
         return;
       }
@@ -622,6 +627,7 @@ export function ApprovalsPage(): React.JSX.Element {
       markGuardStale,
       pendingVerdict,
       refreshCore,
+      revalidatingDeliverablesByTask,
       token,
       verifyNotesByStepId,
     ],
@@ -1022,6 +1028,7 @@ export function ApprovalsPage(): React.JSX.Element {
               {verifyingQueue.items.map(({ task, step, planVersion }) => {
                 const hasResultId =
                   typeof step.resultId === 'string' && step.resultId.trim().length > 0;
+                const isTaskRevalidating = Boolean(revalidatingDeliverablesByTask[task.taskId]);
                 const staleAlert = staleAlertByStepId[step.stepId];
                 const stepError = verifyErrorByStepId[step.stepId];
                 const isSubmittingThisStep = pendingVerdict?.stepId === step.stepId;
@@ -1031,6 +1038,7 @@ export function ApprovalsPage(): React.JSX.Element {
                 const hasRetryAvailable = step.canRetry && !step.retriesExhausted;
                 const verdictButtonsDisabled =
                   !hasResultId ||
+                  isTaskRevalidating ||
                   isGuardBlocked ||
                   isSubmittingThisStep ||
                   isAnotherSubmitting ||
@@ -1059,6 +1067,11 @@ export function ApprovalsPage(): React.JSX.Element {
                           <Badge tone="warning" size="sm" dot>
                             等待验收
                           </Badge>
+                          {isTaskRevalidating && (
+                            <Badge tone="info" size="sm" dot>
+                              正在刷新验收结果…
+                            </Badge>
+                          )}
                           {planVersion !== null && (
                             <Badge tone="neutral" size="sm">
                               方案 v{planVersion}
@@ -1213,16 +1226,20 @@ export function ApprovalsPage(): React.JSX.Element {
                     <footer className="appr-verdict-footer">
                       <span
                         className={`appr-verdict-hint${
-                          !hasResultId || staleAlert !== undefined ? ' appr-verdict-hint--warn' : ''
+                          isTaskRevalidating || !hasResultId || staleAlert !== undefined
+                            ? ' appr-verdict-hint--warn'
+                            : ''
                         }`}
                       >
-                        {!hasResultId
-                          ? '正在等待服务端生成结果凭据（resultId），暂不可提交验收。'
-                          : staleAlert !== undefined
-                            ? '检测到版本更新，请先预览或确认最新成果后再提交决定。'
-                            : !hasRetryAvailable
-                              ? '该步骤自动重试额度已用尽，可选择验收通过或驳回。'
-                              : '所有验收决定均严格绑定当前结果版本，防止误批过期内容。'}
+                        {isTaskRevalidating
+                          ? '正在刷新验收结果…待核验完成后即可提交决定。'
+                          : !hasResultId
+                            ? '正在等待服务端生成结果凭据（resultId），暂不可提交验收。'
+                            : staleAlert !== undefined
+                              ? '检测到版本更新，请先预览或确认最新成果后再提交决定。'
+                              : !hasRetryAvailable
+                                ? '该步骤自动重试额度已用尽，可选择验收通过或驳回。'
+                                : '所有验收决定均严格绑定当前结果版本，防止误批过期内容。'}
                       </span>
 
                       <div className="appr-verdict-actions">

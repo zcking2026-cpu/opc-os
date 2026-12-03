@@ -171,13 +171,13 @@ export function DeliverablesPage(): React.JSX.Element {
   const sessionGenRef = useRef<number>(sessionGen);
   sessionGenRef.current = sessionGen;
   const downloadAbortRef = useRef<AbortController | null>(null);
-  const forcedEntryDoneRef = useRef<Set<string>>(new Set());
+  const lastForcedScopeRef = useRef<string | null>(null);
 
   // Reset transient page state on session switch
   useEffect(() => {
     downloadAbortRef.current?.abort();
     downloadAbortRef.current = null;
-    forcedEntryDoneRef.current.clear();
+    lastForcedScopeRef.current = null;
     setPreviewEntryId(null);
     setDownloadingId(null);
     setActionNotice(null);
@@ -240,28 +240,40 @@ export function DeliverablesPage(): React.JSX.Element {
   }, [hydrationTargetIds, selectedTaskFilter, taskById]);
 
   // Hydrate bounded candidates via WorkspaceDataProvider (max 4 concurrent requests).
-  // Force-revalidate ONCE per mount + sessionGen on route entry once candidate IDs are available;
-  // subsequent routine overview polls run non-forced so unchanged tasks are skipped.
+  // Force-revalidate on EVERY scope transition (`${sessionGen}::${selectedTaskFilter}`),
+  // while subsequent routine overview polls in the same scope run non-forced.
   useEffect(() => {
     if (overview === null && routeTaskId === undefined) {
       return;
     }
     const candidateTaskIds =
       selectedTaskFilter !== 'all' ? [selectedTaskFilter] : hydrationTargetIds;
+    const scopeKey = `${sessionGen}::${selectedTaskFilter}`;
+    const isScopeTransition = lastForcedScopeRef.current !== scopeKey;
+
     if (candidateTaskIds.length === 0) {
+      if (isScopeTransition && selectedTaskFilter !== 'all') {
+        lastForcedScopeRef.current = scopeKey;
+        void loadUserDeliverables(selectedTaskFilter, { force: true }).catch(() => undefined);
+      }
       return;
     }
-    const entryScopeKey = `${sessionGen}::${selectedTaskFilter}`;
-    if (!forcedEntryDoneRef.current.has(entryScopeKey)) {
-      forcedEntryDoneRef.current.add(entryScopeKey);
-      hydrateUserDeliverables(candidateTaskIds, { force: true });
+
+    if (isScopeTransition) {
+      lastForcedScopeRef.current = scopeKey;
+      void hydrateUserDeliverables(candidateTaskIds, { force: true }).catch(() => undefined);
+      if (selectedTaskFilter !== 'all' && !candidateTaskIds.includes(selectedTaskFilter)) {
+        void loadUserDeliverables(selectedTaskFilter, { force: true }).catch(() => undefined);
+      }
       return;
     }
-    hydrateUserDeliverables(candidateTaskIds);
+
+    void hydrateUserDeliverables(candidateTaskIds).catch(() => undefined);
   }, [
     hydrateUserDeliverables,
     hydrationSignature,
     hydrationTargetIds,
+    loadUserDeliverables,
     overview,
     routeTaskId,
     selectedTaskFilter,
@@ -474,7 +486,7 @@ export function DeliverablesPage(): React.JSX.Element {
       if (selectedTaskFilter !== 'all') {
         void loadUserDeliverables(selectedTaskFilter, { force: true }).catch(() => undefined);
       } else if (hydrationTargetIds.length > 0) {
-        hydrateUserDeliverables(hydrationTargetIds, { force: true });
+        void hydrateUserDeliverables(hydrationTargetIds, { force: true }).catch(() => undefined);
       }
     });
   }, [

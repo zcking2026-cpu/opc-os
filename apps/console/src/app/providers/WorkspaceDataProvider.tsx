@@ -51,6 +51,40 @@ export interface TaskResourceError {
   readonly forbiddenOrNotFound: boolean;
 }
 
+export interface FrozenFounderDeskChatBodyDto {
+  readonly requestId: string;
+  readonly messages: readonly {
+    readonly role: 'user' | 'assistant';
+    readonly content: string;
+  }[];
+  readonly preferredIntensity?: 'light' | 'standard' | 'deep' | undefined;
+  readonly threadId?: string | undefined;
+  readonly attachmentIds?: readonly string[] | undefined;
+  readonly focusTaskId?: string | undefined;
+  readonly focusStepId?: string | undefined;
+  readonly answerClarificationId?: string | undefined;
+}
+
+export interface SessionPendingChatSend {
+  readonly sessionGen: number;
+  readonly companyId: string;
+  readonly principalId: string;
+  readonly threadId: string;
+  readonly requestId: string;
+  readonly optimisticTurnId: string;
+  readonly body: Readonly<FrozenFounderDeskChatBodyDto>;
+  readonly draftText: string;
+  readonly message: string;
+  readonly attachmentIds: readonly string[];
+  readonly focusTaskId?: string | undefined;
+  readonly clarificationId?: string | undefined;
+  readonly intensity: 'light' | 'standard' | 'deep';
+  readonly status: 'in_flight' | 'unresolved';
+  readonly createdAtIso: string;
+  readonly errorMessage: string;
+  readonly serverProcessing: boolean;
+}
+
 export interface WorkspaceDataContextValue {
   readonly overview: OverviewDto | null;
   readonly approvals: readonly PendingApprovalDto[];
@@ -72,6 +106,7 @@ export interface WorkspaceDataContextValue {
   readonly opsDeliverablesByTask: Readonly<Record<string, TaskDeliverablesOpsDto>>;
   readonly taskDetailsByTask: Readonly<Record<string, TaskDetailDto>>;
   readonly taskErrorsByTask: Readonly<Record<string, TaskResourceError>>;
+  readonly revalidatingDeliverablesByTask: Readonly<Record<string, boolean>>;
 
   readonly loadUserDeliverables: (
     taskId: string,
@@ -97,6 +132,11 @@ export interface WorkspaceDataContextValue {
   ) => Promise<void>;
   readonly hydrationProgress: HydrationProgress;
   readonly clarificationCountByTask: Readonly<Record<string, number>>;
+
+  readonly pendingChatSendsByThread: Readonly<Record<string, readonly SessionPendingChatSend[]>>;
+  readonly upsertPendingChatSend: (entry: SessionPendingChatSend) => void;
+  readonly removePendingChatSend: (threadId: string, requestId: string) => void;
+  readonly markInFlightChatSendsUnresolved: (sessionGen: number, errorMessage: string) => void;
 }
 
 type CacheAudience = 'user' | 'ops' | 'detail';
@@ -131,6 +171,8 @@ const EMPTY_OPS_DELIVERABLES: Readonly<Record<string, TaskDeliverablesOpsDto>> =
 const EMPTY_TASK_DETAILS: Readonly<Record<string, TaskDetailDto>> = {};
 const EMPTY_TASK_ERRORS: Readonly<Record<string, TaskResourceError>> = {};
 const EMPTY_CLARIFICATION_COUNTS: Readonly<Record<string, number>> = {};
+const EMPTY_REVALIDATING_DELIVERABLES: Readonly<Record<string, boolean>> = {};
+const EMPTY_PENDING_CHAT_SENDS: Readonly<Record<string, readonly SessionPendingChatSend[]>> = {};
 
 function buildCacheKey(
   sessionGen: number,
@@ -358,6 +400,12 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
   const [taskErrorsByTask, setTaskErrorsByTask] = useState<
     Readonly<Record<string, TaskResourceError>>
   >({});
+  const [revalidatingDeliverablesByTask, setRevalidatingDeliverablesByTask] = useState<
+    Readonly<Record<string, boolean>>
+  >(EMPTY_REVALIDATING_DELIVERABLES);
+  const [pendingChatSendsByThread, setPendingChatSendsByThread] = useState<
+    Readonly<Record<string, readonly SessionPendingChatSend[]>>
+  >(EMPTY_PENDING_CHAT_SENDS);
   const [hydrationProgress, setHydrationProgress] = useState<HydrationProgress>(
     EMPTY_HYDRATION_PROGRESS,
   );
@@ -379,6 +427,10 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
 
   const guardStaleRef = useRef<boolean>(guardStale);
   guardStaleRef.current = guardStale;
+
+  const pendingChatSendsByThreadRef = useRef<
+    Readonly<Record<string, readonly SessionPendingChatSend[]>>
+  >(EMPTY_PENDING_CHAT_SENDS);
 
   // Monotonic guards & AbortControllers
   const coreReqSeqRef = useRef<number>(0);
@@ -410,12 +462,139 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
   const hydrationWaitQueueRef = useRef<SemaphoreWaiter[]>([]);
   const hydrationQueuedForceRef = useRef<Map<string, boolean>>(new Map());
   const hydrationQueuedPromisesRef = useRef<Map<string, Promise<void>>>(new Map());
+  const hydrationQueuedDoneRef = useRef<Map<string, () => void>>(new Map());
   const hydrationExecutingCountRef = useRef<Map<string, number>>(new Map());
+  const deliverableRevalCountRef = useRef<Map<string, number>>(new Map());
   const hydrationCountsRef = useRef<{ checked: number; total: number; pending: number }>({
     checked: 0,
     total: 0,
     pending: 0,
   });
+
+  const beginTaskDeliverableReval = useCallback(
+    (taskId: string, reqSessionGen: number): (() => void) => {
+      const reqCacheEpoch = cacheEpochRef.current;
+      const nextCount = (deliverableRevalCountRef.current.get(taskId) ?? 0) + 1;
+      deliverableRevalCountRef.current.set(taskId, nextCount);
+      setRevalidatingDeliverablesByTask((prev) =>
+        prev[taskId] === true ? prev : { ...prev, [taskId]: true },
+      );
+
+      let finished = false;
+      return () => {
+        if (finished) {
+          return;
+        }
+        finished = true;
+        if (
+          authRef.current.sessionGen !== reqSessionGen ||
+          cacheEpochRef.current !== reqCacheEpoch
+        ) {
+          return;
+        }
+        const currentCount = deliverableRevalCountRef.current.get(taskId) ?? 0;
+        if (currentCount <= 1) {
+          deliverableRevalCountRef.current.delete(taskId);
+          setRevalidatingDeliverablesByTask((prev) => omitRecordKey(prev, taskId));
+        } else {
+          deliverableRevalCountRef.current.set(taskId, currentCount - 1);
+        }
+      };
+    },
+    [],
+  );
+
+  const upsertPendingChatSend = useCallback((entry: SessionPendingChatSend): void => {
+    const {
+      token: reqToken,
+      session: reqSession,
+      authStatus: reqStatus,
+      sessionGen: reqSessionGen,
+    } = authRef.current;
+    if (
+      reqStatus !== 'authenticated' ||
+      reqSession === null ||
+      reqToken.length === 0 ||
+      entry.sessionGen !== reqSessionGen
+    ) {
+      return;
+    }
+
+    const prev = pendingChatSendsByThreadRef.current;
+    const existingList = (prev[entry.threadId] ?? []).filter(
+      (item) => item.sessionGen === reqSessionGen,
+    );
+    const matchIndex = existingList.findIndex((item) => item.requestId === entry.requestId);
+    const nextList =
+      matchIndex >= 0
+        ? existingList.map((item, idx) => (idx === matchIndex ? entry : item))
+        : [...existingList, entry];
+
+    const next: Record<string, readonly SessionPendingChatSend[]> = {
+      ...prev,
+      [entry.threadId]: nextList,
+    };
+    pendingChatSendsByThreadRef.current = next;
+    setPendingChatSendsByThread(next);
+  }, []);
+
+  const removePendingChatSend = useCallback((threadId: string, requestId: string): void => {
+    const prev = pendingChatSendsByThreadRef.current;
+    const existingList = prev[threadId];
+    if (existingList === undefined) {
+      return;
+    }
+    const nextList = existingList.filter((item) => item.requestId !== requestId);
+    if (nextList.length === existingList.length) {
+      return;
+    }
+    const next: Record<string, readonly SessionPendingChatSend[]> = {};
+    for (const [key, list] of Object.entries(prev)) {
+      if (key === threadId) {
+        if (nextList.length > 0) {
+          next[key] = nextList;
+        }
+      } else {
+        next[key] = list;
+      }
+    }
+    pendingChatSendsByThreadRef.current = next;
+    setPendingChatSendsByThread(next);
+  }, []);
+
+  const markInFlightChatSendsUnresolved = useCallback(
+    (reqSessionGen: number, errorMessage: string): void => {
+      if (authRef.current.sessionGen !== reqSessionGen) {
+        return;
+      }
+      const prev = pendingChatSendsByThreadRef.current;
+      let changed = false;
+      const next: Record<string, readonly SessionPendingChatSend[]> = {};
+
+      for (const [threadId, list] of Object.entries(prev)) {
+        const nextList = list.map((item) => {
+          if (item.status !== 'in_flight') {
+            return item;
+          }
+          changed = true;
+          return {
+            ...item,
+            status: 'unresolved' as const,
+            errorMessage: item.errorMessage.length > 0 ? item.errorMessage : errorMessage,
+            serverProcessing: false,
+          };
+        });
+        next[threadId] = nextList;
+      }
+
+      if (!changed) {
+        return;
+      }
+      pendingChatSendsByThreadRef.current = next;
+      setPendingChatSendsByThread(next);
+    },
+    [],
+  );
 
   const drainHydrationWaitQueue = useCallback((reason: string) => {
     const waiters = hydrationWaitQueueRef.current;
@@ -489,13 +668,16 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
 
       hydrationQueuedForceRef.current.clear();
       hydrationQueuedPromisesRef.current.clear();
+      hydrationQueuedDoneRef.current.clear();
       hydrationExecutingCountRef.current.clear();
+      deliverableRevalCountRef.current.clear();
       hydrationCountsRef.current = { checked: 0, total: 0, pending: 0 };
 
       setUserDeliverablesByTask({});
       setOpsDeliverablesByTask({});
       setTaskDetailsByTask({});
       setTaskErrorsByTask({});
+      setRevalidatingDeliverablesByTask(EMPTY_REVALIDATING_DELIVERABLES);
       setHydrationProgress(EMPTY_HYDRATION_PROGRESS);
     },
     [drainHydrationWaitQueue],
@@ -513,6 +695,27 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
     overviewRef.current = null;
     overviewRefreshSeqRef.current = 0;
     guardStaleRef.current = false;
+
+    const {
+      authStatus: curStatus,
+      session: curSession,
+      token: curToken,
+      sessionGen: curGen,
+    } = authRef.current;
+    if (curStatus !== 'authenticated' || curSession === null || curToken.length === 0) {
+      pendingChatSendsByThreadRef.current = EMPTY_PENDING_CHAT_SENDS;
+      setPendingChatSendsByThread(EMPTY_PENDING_CHAT_SENDS);
+    } else {
+      const nextPending: Record<string, readonly SessionPendingChatSend[]> = {};
+      for (const [threadId, list] of Object.entries(pendingChatSendsByThreadRef.current)) {
+        const filtered = list.filter((item) => item.sessionGen === curGen);
+        if (filtered.length > 0) {
+          nextPending[threadId] = filtered;
+        }
+      }
+      pendingChatSendsByThreadRef.current = nextPending;
+      setPendingChatSendsByThread(nextPending);
+    }
 
     setOverview(null);
     setApprovals([]);
@@ -929,6 +1132,10 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
       const effectiveSignal = controller !== null ? controller.signal : resourceAbortRef.current.signal;
 
       const execute = (async (): Promise<T | null> => {
+        const endDeliverableReval =
+          audience === 'user' || audience === 'ops'
+            ? beginTaskDeliverableReval(trimmedId, reqSessionGen)
+            : null;
         try {
           const data = await fetcher(reqToken, trimmedId, effectiveSignal);
 
@@ -993,6 +1200,7 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
           setTaskErrorsByTask((prev) => ({ ...prev, [trimmedId]: toTaskResourceError(err) }));
           throw err;
         } finally {
+          endDeliverableReval?.();
           cleanup();
         }
       })();
@@ -1010,6 +1218,7 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
       return await execute;
     },
     [
+      beginTaskDeliverableReval,
       deleteInFlightByPrefix,
       evictTaskAcrossAllAudiences,
       getCurrentTaskFingerprint,
@@ -1137,8 +1346,14 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
         }
 
         if (hydrationQueuedForceRef.current.has(id)) {
-          if (force) {
+          if (force && hydrationQueuedForceRef.current.get(id) !== true) {
             hydrationQueuedForceRef.current.set(id, true);
+            if (!hydrationQueuedDoneRef.current.has(id)) {
+              hydrationQueuedDoneRef.current.set(
+                id,
+                beginTaskDeliverableReval(id, reqSessionGen),
+              );
+            }
           }
           const existingPromise = hydrationQueuedPromisesRef.current.get(id);
           if (existingPromise !== undefined) {
@@ -1191,6 +1406,8 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
       });
 
       const workerPromises = toFetch.map((id) => {
+        const queuedRevalDone = force ? beginTaskDeliverableReval(id, reqSessionGen) : null;
+        let upgradedRevalDone: (() => void) | undefined;
         let taskPromise: Promise<void> | undefined;
         taskPromise = (async (): Promise<void> => {
           let acquired = false;
@@ -1207,6 +1424,10 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
               return;
             }
             hydrationQueuedForceRef.current.delete(id);
+            upgradedRevalDone = hydrationQueuedDoneRef.current.get(id);
+            if (upgradedRevalDone !== undefined) {
+              hydrationQueuedDoneRef.current.delete(id);
+            }
             if (
               taskPromise !== undefined &&
               hydrationQueuedPromisesRef.current.get(id) === taskPromise
@@ -1233,6 +1454,11 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
             ) {
               if (!startedExecuting) {
                 hydrationQueuedForceRef.current.delete(id);
+                const pendingUpgradedDone = hydrationQueuedDoneRef.current.get(id);
+                if (pendingUpgradedDone !== undefined) {
+                  hydrationQueuedDoneRef.current.delete(id);
+                  pendingUpgradedDone();
+                }
                 if (
                   taskPromise !== undefined &&
                   hydrationQueuedPromisesRef.current.get(id) === taskPromise
@@ -1260,6 +1486,8 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
                 running: nextPending > 0,
               });
             }
+            upgradedRevalDone?.();
+            queuedRevalDone?.();
           }
         })();
         hydrationQueuedPromisesRef.current.set(id, taskPromise);
@@ -1270,6 +1498,7 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
     },
     [
       acquireHydrationSlot,
+      beginTaskDeliverableReval,
       getCurrentTaskFingerprint,
       loadUserDeliverables,
       releaseHydrationSlot,
@@ -1306,6 +1535,9 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
       opsDeliverablesByTask: isAuthenticated ? opsDeliverablesByTask : EMPTY_OPS_DELIVERABLES,
       taskDetailsByTask: isAuthenticated ? taskDetailsByTask : EMPTY_TASK_DETAILS,
       taskErrorsByTask: isAuthenticated ? taskErrorsByTask : EMPTY_TASK_ERRORS,
+      revalidatingDeliverablesByTask: isAuthenticated
+        ? revalidatingDeliverablesByTask
+        : EMPTY_REVALIDATING_DELIVERABLES,
       loadUserDeliverables,
       loadOpsDeliverables,
       loadTaskDetailById,
@@ -1316,6 +1548,12 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
       clarificationCountByTask: isAuthenticated
         ? clarificationCountByTask
         : EMPTY_CLARIFICATION_COUNTS,
+      pendingChatSendsByThread: isAuthenticated
+        ? pendingChatSendsByThread
+        : EMPTY_PENDING_CHAT_SENDS,
+      upsertPendingChatSend,
+      removePendingChatSend,
+      markInFlightChatSendsUnresolved,
     }),
     [
       isAuthenticated,
@@ -1337,6 +1575,7 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
       opsDeliverablesByTask,
       taskDetailsByTask,
       taskErrorsByTask,
+      revalidatingDeliverablesByTask,
       loadUserDeliverables,
       loadOpsDeliverables,
       loadTaskDetailById,
@@ -1344,6 +1583,10 @@ export function WorkspaceDataProvider({ children }: WorkspaceDataProviderProps) 
       hydrateTasksDeliverables,
       hydrationProgress,
       clarificationCountByTask,
+      pendingChatSendsByThread,
+      upsertPendingChatSend,
+      removePendingChatSend,
+      markInFlightChatSendsUnresolved,
     ],
   );
 
