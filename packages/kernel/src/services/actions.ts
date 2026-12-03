@@ -362,6 +362,8 @@ export interface ActionIntentDetailView {
   readonly reservationId: string | null;
   readonly estimatedCostMicroUsd: string;
   readonly requiresApproval: boolean;
+  readonly latestApprovalId?: ApprovalId | null;
+  readonly latestApprovalStatus?: ApprovalStatus | null;
   readonly version: number;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -1588,6 +1590,19 @@ export async function getActionIntent(
         [tx.companyId, validActionId],
       );
 
+      const latestApprovalRes = await tx.client.query<{
+        readonly id: string;
+        readonly status: ApprovalStatus;
+      }>(
+        `SELECT id, status
+         FROM opc.approval
+         WHERE company_id = $1 AND action_intent_id = $2
+         ORDER BY created_at DESC, id DESC
+         LIMIT 1`,
+        [tx.companyId, validActionId],
+      );
+      const latestApproval = latestApprovalRes.rows[0] ?? null;
+
       return {
         result: {
           actionIntentId: actionId(intentRow.id),
@@ -1608,6 +1623,8 @@ export async function getActionIntent(
             'action_intent.estimated_cost',
           ).toString(),
           requiresApproval: intentRow.requires_approval,
+          latestApprovalId: latestApproval !== null ? approvalId(latestApproval.id) : null,
+          latestApprovalStatus: latestApproval !== null ? latestApproval.status : null,
           version: parseSafeIntColumn(intentRow.version, 'action_intent.version'),
           createdAt: parseTimestampColumn(intentRow.created_at, 'action_intent.created_at').iso,
           updatedAt: parseTimestampColumn(intentRow.updated_at, 'action_intent.updated_at').iso,

@@ -33,12 +33,16 @@ import {
   CommandBus,
   ackEvents,
   claimStep,
+  commitAction,
+  getActionIntent,
   getLatestStepCheckpoint,
+  markAttemptHandoff,
   markTicketHandoff,
   parseSafeIntColumn,
   prepareAction,
   promoteQueuedTickets,
   readEvents,
+  recordAttemptOutcome,
   registerArtifact,
   releaseOrObserveTicket,
   releaseReservation,
@@ -56,16 +60,25 @@ import {
   selectStaticExecutionProfile,
   type ExecutionProfileCandidate,
   type ExecutionProfileSelection,
+  type ExternalActionAdapterPort,
   type HarnessExecutionResult,
+  type KernelActionIntentView,
   type KernelClaimStepInput,
   type KernelClaimStepResult,
+  type KernelCommitActionInput,
+  type KernelCommitActionResult,
+  type KernelGetActionIntentInput,
   type KernelHeartbeatInput,
   type KernelHeartbeatResult,
   type KernelLoadCheckpointInput,
+  type KernelMarkAttemptHandoffInput,
+  type KernelMarkAttemptHandoffResult,
   type KernelMarkTicketHandoffInput,
   type KernelMarkTicketHandoffResult,
   type KernelPrepareActionInput,
   type KernelPrepareActionResult,
+  type KernelRecordAttemptOutcomeInput,
+  type KernelRecordAttemptOutcomeResult,
   type KernelRegisterArtifactInput,
   type KernelRegisterArtifactResult,
   type KernelRegisterWaitInput,
@@ -1378,6 +1391,90 @@ export function createKernelRuntimePort(deps: {
         checkpointId: execResult.result.checkpointId,
       };
     },
+
+    async getActionIntent(input: KernelGetActionIntentInput): Promise<KernelActionIntentView> {
+      const execResult = await getActionIntent(deps.bus, {
+        companyId: input.companyId,
+        actorPrincipalId: input.actorPrincipalId,
+        actionIntentId: input.actionIntentId,
+      });
+      const r = execResult.result;
+      return {
+        actionIntentId: r.actionIntentId,
+        capabilityRef: r.capabilityRef,
+        businessKey: r.businessKey,
+        params: r.params,
+        status: r.status,
+        requiresApproval: r.requiresApproval,
+        latestApprovalId: r.latestApprovalId ?? null,
+        latestApprovalStatus: r.latestApprovalStatus ?? null,
+        attempts: r.attempts.map((a) => ({
+          dispatchAttemptId: a.dispatchAttemptId,
+          status: a.status,
+        })),
+      };
+    },
+
+    async commitAction(input: KernelCommitActionInput): Promise<KernelCommitActionResult> {
+      const res = await commitAction(deps.bus, {
+        companyId: input.companyId,
+        actorPrincipalId: input.actorPrincipalId,
+        idempotencyKey: input.idempotencyKey,
+        actionIntentId: input.actionIntentId,
+        leaseId: input.leaseId,
+        fencingEpoch: input.fencingEpoch,
+        ...(input.approvalId !== undefined ? { approvalId: input.approvalId } : {}),
+      });
+      return {
+        actionIntentId: res.result.actionIntentId,
+        dispatchAttemptId: res.result.dispatchAttemptId,
+        approvalStatus: res.result.approvalStatus,
+        intentStatus: res.result.intentStatus,
+        replayed: res.replayed,
+      };
+    },
+
+    async markAttemptHandoff(
+      input: KernelMarkAttemptHandoffInput,
+    ): Promise<KernelMarkAttemptHandoffResult> {
+      const res = await markAttemptHandoff(deps.bus, {
+        companyId: input.companyId,
+        actorPrincipalId: input.actorPrincipalId,
+        idempotencyKey: input.idempotencyKey,
+        dispatchAttemptId: input.dispatchAttemptId,
+        leaseId: input.leaseId,
+        fencingEpoch: input.fencingEpoch,
+      });
+      return {
+        dispatchAttemptId: res.result.dispatchAttemptId,
+        attemptStatus: res.result.attemptStatus,
+        intentStatus: res.result.intentStatus,
+        replayed: res.replayed,
+      };
+    },
+
+    async recordAttemptOutcome(
+      input: KernelRecordAttemptOutcomeInput,
+    ): Promise<KernelRecordAttemptOutcomeResult> {
+      const res = await recordAttemptOutcome(deps.bus, {
+        companyId: input.companyId,
+        actorPrincipalId: input.actorPrincipalId,
+        idempotencyKey: input.idempotencyKey,
+        dispatchAttemptId: input.dispatchAttemptId,
+        outcome: input.outcome,
+        ...(input.leaseId !== undefined ? { leaseId: input.leaseId } : {}),
+        ...(input.fencingEpoch !== undefined ? { fencingEpoch: input.fencingEpoch } : {}),
+        ...(input.providerAccount !== undefined ? { providerAccount: input.providerAccount } : {}),
+        ...(input.receiptKey !== undefined ? { receiptKey: input.receiptKey } : {}),
+        ...(input.evidence !== undefined ? { evidence: input.evidence } : {}),
+      });
+      return {
+        dispatchAttemptId: res.result.dispatchAttemptId,
+        attemptStatus: res.result.attemptStatus,
+        intentStatus: res.result.intentStatus,
+        replayed: res.replayed,
+      };
+    },
   };
 }
 
@@ -1392,6 +1489,7 @@ export interface BackgroundRuntimeOptions {
   readonly mediaSandboxImage?: string;
   readonly maxCompanyMediaBytes?: number | bigint;
   readonly canaryModelGateway?: ModelGatewayPort;
+  readonly actionAdapter?: ExternalActionAdapterPort;
   readonly onCanaryRouteResolved?: (
     resolution: CanaryRuntimeTargetResolution,
     stepId: string,
@@ -1407,6 +1505,7 @@ export interface OpcServerBackgroundRuntimeDeps {
   readonly mcpGateway?: McpGatewayPort;
   readonly notifier?: WebhookNotificationAdapter;
   readonly sandboxRunner?: SandboxRunnerPort;
+  readonly actionAdapter?: ExternalActionAdapterPort;
   readonly options?: BackgroundRuntimeOptions;
 }
 
@@ -1634,6 +1733,7 @@ export class OpcServerBackgroundRuntime {
   readonly #mcpGateway: McpGatewayPort;
   readonly #notifier: WebhookNotificationAdapter | undefined;
   readonly #sandboxRunner: SandboxRunnerPort | undefined;
+  readonly #actionAdapter: ExternalActionAdapterPort | undefined;
   readonly #mediaSandboxImage: string;
   readonly #maxCompanyMediaBytes: bigint;
   readonly #pollIntervalMs: number;
@@ -1666,6 +1766,7 @@ export class OpcServerBackgroundRuntime {
     this.#mcpGateway = deps.mcpGateway ?? new ManagedMcpGateway();
     this.#notifier = deps.notifier;
     this.#sandboxRunner = deps.sandboxRunner;
+    this.#actionAdapter = deps.actionAdapter ?? deps.options?.actionAdapter;
     const rawMediaImage = deps.options?.mediaSandboxImage?.trim();
     this.#mediaSandboxImage =
       rawMediaImage !== undefined && rawMediaImage.length > 0
@@ -2902,6 +3003,7 @@ export class OpcServerBackgroundRuntime {
       scratchParts.push(executorSelection.roleContextBlock);
     }
 
+    let hasTaskInputAttachments = false;
     if (candidate.execution_tier !== 'T0') {
       const retryFeedbackBlock = await this.#buildRetryFeedbackBlock(cid, candidate.step_id);
       if (retryFeedbackBlock !== null) {
@@ -2935,6 +3037,7 @@ export class OpcServerBackgroundRuntime {
           hasClarificationTable,
         );
         if (taskMediaBlock !== null) {
+          hasTaskInputAttachments = true;
           scratchParts.push(taskMediaBlock);
         }
       }
@@ -3018,6 +3121,32 @@ export class OpcServerBackgroundRuntime {
         candidate.execution_tier === 'T5'
           ? candidate.execution_tier
           : 'T1';
+      const inputToolName =
+        isPlainRecord(candidate.input_json) && typeof candidate.input_json['toolName'] === 'string'
+          ? candidate.input_json['toolName'].trim()
+          : '';
+      const resolvedT0ToolName =
+        candidate.execution_tier === 'T0'
+          ? candidate.step_capability_ref?.trim() ||
+            (inputToolName.length > 0 ? inputToolName : null)
+          : null;
+      const stepRequiredCapabilities = extractStringArray(candidate.required_capabilities_json);
+      const availableToolNames = new Set(availableTools.map((t) => t.name));
+      const trimmedStepCap = candidate.step_capability_ref?.trim() ?? '';
+      const requiresToolsForStep =
+        candidate.execution_tier !== 'T0' &&
+        (hasTaskInputAttachments ||
+          (trimmedStepCap.length > 0 && availableToolNames.has(trimmedStepCap)) ||
+          stepRequiredCapabilities.some((cap) => availableToolNames.has(cap)));
+      const requiredProfileCapabilities: readonly string[] =
+        candidate.execution_tier === 'T0'
+          ? resolvedT0ToolName !== null
+            ? [resolvedT0ToolName]
+            : []
+          : requiresToolsForStep
+            ? ['json_mode', 'tool_calls']
+            : ['json_mode'];
+
       let effectiveProfiles: readonly ExecutionProfileCandidate[] = profiles;
 
       // Decision 2: Authorized Enterprise Memory, Execution RAG & Cognitive Strategy
@@ -3030,6 +3159,8 @@ export class OpcServerBackgroundRuntime {
           remainingBudgetMicroUsd,
           profiles,
           requiredStepTier,
+          requiredProfileCapabilities,
+          requiresToolsForStep,
         });
         if (intel.memoryBlock !== null) {
           scratchParts.push(intel.memoryBlock);
@@ -3056,6 +3187,9 @@ export class OpcServerBackgroundRuntime {
             requiredTier: requiredStepTier,
             candidates: profiles,
             allowedDataRegions: this.#allowedDataRegions,
+            ...(requiredProfileCapabilities.length > 0
+              ? { requiredCapabilities: requiredProfileCapabilities }
+              : {}),
             dataSensitivity: 'internal',
             minQualityScore: 70,
             remainingBudgetMicroUsd,
@@ -3278,6 +3412,7 @@ export class OpcServerBackgroundRuntime {
         modelGateway: meteredModelGateway,
         mcpGateway: meteredMcpGateway,
         artifactStore: this.#artifactStore,
+        ...(this.#actionAdapter !== undefined ? { actionAdapter: this.#actionAdapter } : {}),
       });
 
       const expectedPlanVersion = parseSafeIntColumn(
@@ -3316,6 +3451,9 @@ export class OpcServerBackgroundRuntime {
           ...(combinedScratch !== undefined ? { scratch: combinedScratch } : {}),
           profileCandidates: effectiveProfiles,
           allowedDataRegions: this.#allowedDataRegions,
+          ...(requiredProfileCapabilities.length > 0
+            ? { requiredCapabilities: requiredProfileCapabilities }
+            : {}),
           dataSensitivity: 'internal',
           minQualityScore: 70,
           remainingBudgetMicroUsd,
@@ -5319,6 +5457,8 @@ export class OpcServerBackgroundRuntime {
     readonly remainingBudgetMicroUsd: MicroUsd;
     readonly profiles: readonly ExecutionProfileCandidate[];
     readonly requiredStepTier: ExecutionTier;
+    readonly requiredProfileCapabilities: readonly string[];
+    readonly requiresToolsForStep: boolean;
   }): Promise<{
     readonly memoryBlock: string | null;
     readonly experiencesBlock: string | null;
@@ -5562,6 +5702,9 @@ export class OpcServerBackgroundRuntime {
           requiredTier: opts.requiredStepTier,
           candidates: cands,
           allowedDataRegions: this.#allowedDataRegions,
+          ...(opts.requiredProfileCapabilities.length > 0
+            ? { requiredCapabilities: opts.requiredProfileCapabilities }
+            : {}),
           dataSensitivity: 'internal',
           minQualityScore: 70,
           remainingBudgetMicroUsd: opts.remainingBudgetMicroUsd,
@@ -5656,7 +5799,7 @@ export class OpcServerBackgroundRuntime {
                 requiredResidency: this.#allowedDataRegions[0] ?? 'local',
                 requiredModalities: ['text'],
                 requiresStructuredOutput: true,
-                requiresTools: opts.availableTools.length > 0,
+                requiresTools: opts.requiresToolsForStep,
                 requiresReasoningEffort:
                   opts.candidate.execution_tier === 'T3' ||
                   opts.candidate.execution_tier === 'T4' ||
@@ -5696,7 +5839,7 @@ export class OpcServerBackgroundRuntime {
                 (p) =>
                   p.profileId === dec.selected!.profileId &&
                   p.supportedTiers.includes(dec.selected!.tier) &&
-                  (modelRef === null || p.modelId === null || p.modelId === modelRef),
+                  (modelRef === null || p.modelId === modelRef),
               );
               const modelRefMatches =
                 modelRef !== null

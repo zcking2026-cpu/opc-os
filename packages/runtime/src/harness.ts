@@ -6,6 +6,8 @@ import type {
   StepStatus,
   TaskStatus,
 } from '@opc/domain';
+
+export type ApprovalStatus = 'PENDING' | 'ACTIVE' | 'EXHAUSTED' | 'REVOKED' | 'EXPIRED';
 import type {
   LocalArtifactStore,
   McpGatewayPort,
@@ -329,6 +331,106 @@ export interface KernelSubmitClarificationResult {
   readonly checkpointId: string | null;
 }
 
+export interface ExternalActionDispatchRequest {
+  readonly companyId: CompanyId;
+  readonly taskId: TaskId;
+  readonly stepId: StepId;
+  readonly runId: RunId;
+  readonly actionIntentId: ActionId;
+  readonly dispatchAttemptId: string;
+  readonly capabilityRef: string;
+  readonly businessKey: string;
+  readonly params: Readonly<Record<string, unknown>>;
+}
+
+export interface ExternalActionDispatchReceipt {
+  readonly providerAccount: string;
+  readonly receiptKey: string;
+  readonly evidence?: Record<string, unknown>;
+}
+
+export interface ExternalActionAdapterPort {
+  dispatch(
+    request: ExternalActionDispatchRequest,
+    signal?: AbortSignal,
+  ): Promise<ExternalActionDispatchReceipt>;
+}
+
+export interface KernelGetActionIntentInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly actionIntentId: ActionId;
+}
+
+export interface KernelActionIntentView {
+  readonly actionIntentId: ActionId;
+  readonly capabilityRef: string;
+  readonly businessKey: string;
+  readonly params: Readonly<Record<string, unknown>>;
+  readonly status: ActionIntentStatus;
+  readonly requiresApproval: boolean;
+  readonly latestApprovalId: ApprovalId | null;
+  readonly latestApprovalStatus: ApprovalStatus | null;
+  readonly attempts: readonly {
+    readonly dispatchAttemptId: string;
+    readonly status: string;
+  }[];
+}
+
+export interface KernelCommitActionInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly idempotencyKey: string;
+  readonly actionIntentId: ActionId;
+  readonly leaseId: LeaseId;
+  readonly fencingEpoch: number;
+  readonly approvalId?: ApprovalId | null;
+}
+
+export interface KernelCommitActionResult {
+  readonly actionIntentId: ActionId;
+  readonly dispatchAttemptId: string;
+  readonly approvalStatus: ApprovalStatus | null;
+  readonly intentStatus: ActionIntentStatus;
+  readonly replayed: boolean;
+}
+
+export interface KernelMarkAttemptHandoffInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly idempotencyKey: string;
+  readonly dispatchAttemptId: string;
+  readonly leaseId: LeaseId;
+  readonly fencingEpoch: number;
+}
+
+export interface KernelMarkAttemptHandoffResult {
+  readonly dispatchAttemptId: string;
+  readonly attemptStatus: string;
+  readonly intentStatus: ActionIntentStatus;
+  readonly replayed: boolean;
+}
+
+export interface KernelRecordAttemptOutcomeInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly idempotencyKey: string;
+  readonly dispatchAttemptId: string;
+  readonly outcome: 'EFFECT_CONFIRMED' | 'UNKNOWN' | 'NOT_SENT';
+  readonly leaseId: LeaseId;
+  readonly fencingEpoch: number;
+  readonly providerAccount?: string;
+  readonly receiptKey?: string;
+  readonly evidence?: Record<string, unknown>;
+}
+
+export interface KernelRecordAttemptOutcomeResult {
+  readonly dispatchAttemptId: string;
+  readonly attemptStatus: string;
+  readonly intentStatus: ActionIntentStatus;
+  readonly replayed: boolean;
+}
+
 /**
  * Narrow hexagonal port decoupling `@opc/runtime` from `@opc/kernel` and PostgreSQL.
  */
@@ -347,6 +449,14 @@ export interface RuntimeKernelPort {
     input: KernelReleaseOrObserveTicketInput,
   ): Promise<KernelReleaseOrObserveTicketResult>;
   prepareAction(input: KernelPrepareActionInput): Promise<KernelPrepareActionResult>;
+  getActionIntent?: (input: KernelGetActionIntentInput) => Promise<KernelActionIntentView>;
+  commitAction?: (input: KernelCommitActionInput) => Promise<KernelCommitActionResult>;
+  markAttemptHandoff?: (
+    input: KernelMarkAttemptHandoffInput,
+  ) => Promise<KernelMarkAttemptHandoffResult>;
+  recordAttemptOutcome?: (
+    input: KernelRecordAttemptOutcomeInput,
+  ) => Promise<KernelRecordAttemptOutcomeResult>;
   registerArtifact(input: KernelRegisterArtifactInput): Promise<KernelRegisterArtifactResult>;
   heartbeat(input: KernelHeartbeatInput): Promise<KernelHeartbeatResult>;
 }
@@ -447,6 +557,7 @@ export interface AgentHarnessOptions {
   readonly modelGateway: ModelGatewayPort;
   readonly mcpGateway: McpGatewayPort;
   readonly artifactStore: LocalArtifactStore;
+  readonly actionAdapter?: ExternalActionAdapterPort;
 }
 
 /**
@@ -613,6 +724,11 @@ type QuotaInvokeOutcome =
 const DEFAULT_MAX_ITERATIONS = 8;
 const DEFAULT_MAX_REPAIR_RETRIES = 2;
 const DEFAULT_OUTPUT_RESERVE_TOKENS = 1024;
+const REJECTED_OR_TERMINATED_APPROVAL_STATUSES: ReadonlySet<string> = new Set([
+  'REVOKED',
+  'REJECTED',
+  'EXPIRED',
+]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -804,12 +920,14 @@ export class AgentHarness {
   readonly #modelGateway: ModelGatewayPort;
   readonly #mcpGateway: McpGatewayPort;
   readonly #artifactStore: LocalArtifactStore;
+  readonly #actionAdapter: ExternalActionAdapterPort | undefined;
 
   constructor(deps: AgentHarnessOptions) {
     this.#kernel = deps.kernel;
     this.#modelGateway = deps.modelGateway;
     this.#mcpGateway = deps.mcpGateway;
     this.#artifactStore = deps.artifactStore;
+    this.#actionAdapter = deps.actionAdapter;
   }
 
   async executeStep(input: HarnessExecuteStepInput): Promise<HarnessExecutionResult> {
@@ -1366,6 +1484,264 @@ export class AgentHarness {
     return null;
   }
 
+  async #reconcileAndDispatchPreparedActions(ctx: MutableLoopContext): Promise<void> {
+    const actionAdapter = this.#actionAdapter;
+    const getActionIntent = this.#kernel.getActionIntent;
+    const commitAction = this.#kernel.commitAction;
+    const markAttemptHandoff = this.#kernel.markAttemptHandoff;
+    const recordAttemptOutcome = this.#kernel.recordAttemptOutcome;
+    if (
+      actionAdapter === undefined ||
+      getActionIntent === undefined ||
+      commitAction === undefined ||
+      markAttemptHandoff === undefined ||
+      recordAttemptOutcome === undefined
+    ) {
+      return;
+    }
+
+    for (const [actionLookupKey, recorded] of Object.entries(ctx.completedActionKeys)) {
+      if (ctx.input.signal?.aborted) {
+        break;
+      }
+      if (recorded.status === 'SUCCEEDED') {
+        continue;
+      }
+
+      const liveIntent = await getActionIntent({
+        companyId: ctx.input.companyId,
+        actorPrincipalId: ctx.input.actorPrincipalId,
+        actionIntentId: recorded.actionIntentId,
+      });
+
+      if (
+        liveIntent.status === 'SUCCEEDED' ||
+        liveIntent.attempts.some((a) => a.status === 'EFFECT_CONFIRMED')
+      ) {
+        ctx.completedActionKeys[actionLookupKey] = {
+          ...recorded,
+          status: 'SUCCEEDED',
+        };
+        await this.#persistLoopCheckpoint(ctx);
+        continue;
+      }
+
+      if (
+        liveIntent.attempts.some(
+          (a) =>
+            a.status === 'HANDOFF_MARKED' ||
+            a.status === 'ACKNOWLEDGED' ||
+            a.status === 'UNKNOWN',
+        ) ||
+        liveIntent.status === 'DISPATCHED' ||
+        liveIntent.status === 'UNKNOWN' ||
+        liveIntent.status === 'MANUAL_REVIEW'
+      ) {
+        ctx.completedActionKeys[actionLookupKey] = {
+          ...recorded,
+          status: liveIntent.status,
+        };
+        await this.#persistLoopCheckpoint(ctx);
+        continue;
+      }
+
+      const apprStatus = liveIntent.latestApprovalStatus;
+      if (liveIntent.requiresApproval && apprStatus === 'PENDING') {
+        continue;
+      }
+
+      if (
+        liveIntent.status === 'CANCELLED' ||
+        liveIntent.status === 'FAILED' ||
+        (liveIntent.requiresApproval &&
+          apprStatus !== null &&
+          apprStatus !== 'ACTIVE' &&
+          apprStatus !== 'EXHAUSTED')
+      ) {
+        const denialNote = `Action "${actionLookupKey}" was NOT dispatched because approval/intent status is ${apprStatus ?? liveIntent.status} (actionIntentId=${recorded.actionIntentId}).`;
+        const alreadyNoted = ctx.episodicHistory.some(
+          (entry) => entry.role === 'user' && entry.content === denialNote,
+        );
+        if (recorded.status !== liveIntent.status || !alreadyNoted) {
+          ctx.completedActionKeys[actionLookupKey] = {
+            ...recorded,
+            status: liveIntent.status,
+          };
+          if (!alreadyNoted) {
+            ctx.episodicHistory.push({
+              role: 'user',
+              content: denialNote,
+            });
+          }
+          await this.#persistLoopCheckpoint(ctx);
+        }
+        continue;
+      }
+
+      if (
+        !liveIntent.requiresApproval ||
+        apprStatus === 'ACTIVE' ||
+        liveIntent.status === 'AUTHORIZED'
+      ) {
+        const commitKey = `action-commit:${recorded.actionIntentId}`;
+        const handoffKey = `action-handoff:${recorded.actionIntentId}`;
+        const outcomeKey = `action-outcome:${recorded.actionIntentId}`;
+        const effectiveApprovalId = recorded.approvalId ?? liveIntent.latestApprovalId;
+
+        let commitRes: KernelCommitActionResult;
+        try {
+          commitRes = await commitAction({
+            companyId: ctx.input.companyId,
+            actorPrincipalId: ctx.input.actorPrincipalId,
+            idempotencyKey: commitKey,
+            actionIntentId: recorded.actionIntentId,
+            leaseId: ctx.claim.leaseId,
+            fencingEpoch: ctx.claim.fencingEpoch,
+            approvalId: effectiveApprovalId,
+          });
+        } catch (err: unknown) {
+          if (err instanceof OpcError && err.code === 'INVALID_STATE_TRANSITION') {
+            const recheck = await getActionIntent({
+              companyId: ctx.input.companyId,
+              actorPrincipalId: ctx.input.actorPrincipalId,
+              actionIntentId: recorded.actionIntentId,
+            });
+            const recheckAppr = recheck.latestApprovalStatus;
+            const hasConfirmedOrHandedOff = recheck.attempts.some(
+              (a) => a.status === 'HANDOFF_MARKED' || a.status === 'EFFECT_CONFIRMED',
+            );
+            const isRejectedOrCancelled =
+              recheck.status === 'CANCELLED' ||
+              (recheckAppr !== null && REJECTED_OR_TERMINATED_APPROVAL_STATUSES.has(recheckAppr));
+            if (recheck.status === 'SUCCEEDED' || hasConfirmedOrHandedOff || isRejectedOrCancelled) {
+              const nextStatus = recheck.attempts.some((a) => a.status === 'EFFECT_CONFIRMED')
+                ? 'SUCCEEDED'
+                : recheck.status;
+              ctx.completedActionKeys[actionLookupKey] = {
+                ...recorded,
+                status: nextStatus,
+              };
+              if (
+                isRejectedOrCancelled &&
+                !hasConfirmedOrHandedOff &&
+                recheck.status !== 'SUCCEEDED'
+              ) {
+                const denialNote = `Action "${actionLookupKey}" was NOT dispatched because approval/intent status is ${recheckAppr ?? recheck.status} (actionIntentId=${recorded.actionIntentId}).`;
+                if (
+                  !ctx.episodicHistory.some((e) => e.role === 'user' && e.content === denialNote)
+                ) {
+                  ctx.episodicHistory.push({
+                    role: 'user',
+                    content: denialNote,
+                  });
+                }
+              }
+              await this.#persistLoopCheckpoint(ctx);
+              continue;
+            }
+          }
+          throw err;
+        }
+
+        const postCommitIntent = await getActionIntent({
+          companyId: ctx.input.companyId,
+          actorPrincipalId: ctx.input.actorPrincipalId,
+          actionIntentId: recorded.actionIntentId,
+        });
+        const postAttempt = postCommitIntent.attempts.find(
+          (a) => a.dispatchAttemptId === commitRes.dispatchAttemptId,
+        );
+        if (
+          commitRes.replayed ||
+          postCommitIntent.status === 'SUCCEEDED' ||
+          postAttempt?.status === 'EFFECT_CONFIRMED' ||
+          postAttempt?.status === 'HANDOFF_MARKED' ||
+          postCommitIntent.attempts.some(
+            (a) => a.status === 'EFFECT_CONFIRMED' || a.status === 'HANDOFF_MARKED',
+          )
+        ) {
+          ctx.completedActionKeys[actionLookupKey] = {
+            ...recorded,
+            status: postCommitIntent.status,
+          };
+          await this.#persistLoopCheckpoint(ctx);
+          continue;
+        }
+
+        const handoffRes = await markAttemptHandoff({
+          companyId: ctx.input.companyId,
+          actorPrincipalId: ctx.input.actorPrincipalId,
+          idempotencyKey: handoffKey,
+          dispatchAttemptId: commitRes.dispatchAttemptId,
+          leaseId: ctx.claim.leaseId,
+          fencingEpoch: ctx.claim.fencingEpoch,
+        });
+        if (handoffRes.replayed) {
+          ctx.completedActionKeys[actionLookupKey] = {
+            ...recorded,
+            status: handoffRes.intentStatus,
+          };
+          await this.#persistLoopCheckpoint(ctx);
+          continue;
+        }
+
+        const receipt = await actionAdapter.dispatch(
+          {
+            companyId: ctx.input.companyId,
+            taskId: ctx.claim.taskId,
+            stepId: ctx.claim.stepId,
+            runId: ctx.claim.runId,
+            actionIntentId: recorded.actionIntentId,
+            dispatchAttemptId: commitRes.dispatchAttemptId,
+            capabilityRef: liveIntent.capabilityRef,
+            businessKey: liveIntent.businessKey,
+            params: liveIntent.params,
+          },
+          ctx.input.signal,
+        );
+
+        const outcomeRes = await recordAttemptOutcome({
+          companyId: ctx.input.companyId,
+          actorPrincipalId: ctx.input.actorPrincipalId,
+          idempotencyKey: outcomeKey,
+          dispatchAttemptId: commitRes.dispatchAttemptId,
+          outcome: 'EFFECT_CONFIRMED',
+          leaseId: ctx.claim.leaseId,
+          fencingEpoch: ctx.claim.fencingEpoch,
+          providerAccount: receipt.providerAccount,
+          receiptKey: receipt.receiptKey,
+          ...(receipt.evidence !== undefined ? { evidence: receipt.evidence } : {}),
+        });
+
+        ctx.completedActionKeys[actionLookupKey] = {
+          ...recorded,
+          status: outcomeRes.intentStatus,
+        };
+        ctx.evidenceRefs.push(`effect:${recorded.actionIntentId}:${receipt.receiptKey}`);
+        ctx.episodicHistory.push({
+          role: 'user',
+          content: `Action "${actionLookupKey}" approved and dispatched (actionIntentId=${recorded.actionIntentId}, dispatchAttemptId=${commitRes.dispatchAttemptId}, receiptKey=${receipt.receiptKey}).`,
+        });
+        await this.#persistLoopCheckpoint(ctx);
+      }
+    }
+  }
+
+  async #buildAbortedResult(ctx: MutableLoopContext): Promise<HarnessExecutionResult> {
+    const checkpointId = await this.#persistLoopCheckpoint(ctx);
+    return {
+      status: 'ABORTED',
+      taskId: ctx.claim.taskId,
+      stepId: ctx.claim.stepId,
+      runId: ctx.claim.runId,
+      leaseId: ctx.claim.leaseId,
+      checkpointId,
+      totalModelCostMicroUsd: microUsd(ctx.totalModelCost),
+      totalToolCostMicroUsd: microUsd(ctx.totalToolCost),
+      modelCalls: ctx.modelCalls,
+    };
+  }
+
   async #handlePrepareActionDecision(
     ctx: MutableLoopContext,
     decision: Extract<ModelDecision, { readonly type: 'prepare_action' }>,
@@ -1415,6 +1791,10 @@ export class AgentHarness {
       });
       ctx.iteration += 1;
       await this.#persistLoopCheckpoint(ctx);
+      await this.#reconcileAndDispatchPreparedActions(ctx);
+      if (ctx.input.signal?.aborted) {
+        return await this.#buildAbortedResult(ctx);
+      }
       return null;
     }
 
@@ -1459,6 +1839,10 @@ export class AgentHarness {
 
     const checkpointId = await this.#persistLoopCheckpoint(ctx);
     if (!prepared.requiresApproval) {
+      await this.#reconcileAndDispatchPreparedActions(ctx);
+      if (ctx.input.signal?.aborted) {
+        return await this.#buildAbortedResult(ctx);
+      }
       return null;
     }
 
@@ -1698,6 +2082,11 @@ export class AgentHarness {
       slotSeq: initialState.slotSeq,
       heartbeatSeq: initialState.heartbeatSeq,
     };
+
+    await this.#reconcileAndDispatchPreparedActions(ctx);
+    if (input.signal?.aborted) {
+      return await this.#buildAbortedResult(ctx);
+    }
 
     const startIteration = ctx.iteration;
 

@@ -39,6 +39,7 @@ import {
   type ExecutionTier,
   type RequestTicketView,
   type ReserveBudgetResult,
+  type T0ToolArgValidator,
   type TaskDetailView,
   type TaskStepView,
 } from '@opc/kernel';
@@ -1520,6 +1521,41 @@ export function validateT0ToolArguments(
   return { valid: true, reason: '', missingFields: [], invalidFields: [], issues: [] };
 }
 
+/**
+ * Builds a live T0 argument validator registry (`toolName -> validator`) for `createTask` / `replanTask`
+ * from active, idempotent T0 catalog entries while enforcing `allowAttachmentBackedT0` per binding.
+ */
+export function buildLiveT0ToolValidatorRegistry(
+  tools: readonly LiveToolCatalogEntry[],
+  blockedCapabilities?: ReadonlySet<string>,
+): ReadonlyMap<string, T0ToolArgValidator> {
+  const registry = new Map<string, T0ToolArgValidator>();
+  for (const tool of tools) {
+    if (
+      tool.riskTier !== 'T0' ||
+      tool.idempotent === false ||
+      blockedCapabilities?.has(tool.name) === true
+    ) {
+      continue;
+    }
+    registry.set(tool.name, (args, ctx) => {
+      const check = validateT0ToolArguments(tool.name, args, tool, {
+        allowAttachmentBackedT0: ctx.allowAttachmentBackedT0,
+      });
+      if (!check.valid) {
+        throw new OpcError('VALIDATION_ERROR', check.reason, {
+          stepKey: ctx.stepKey,
+          toolName: ctx.toolName,
+          field: `${ctx.fieldPrefix}.input`,
+          ...(check.missingFields.length > 0 ? { missingFields: check.missingFields } : {}),
+          ...(check.invalidFields.length > 0 ? { invalidFields: check.invalidFields } : {}),
+        });
+      }
+    });
+  }
+  return registry;
+}
+
 export function buildValidatedT0StepInput(params: {
   readonly toolName: string;
   readonly rawInput?: Record<string, unknown> | undefined;
@@ -2241,73 +2277,7 @@ export function buildApprovalBusinessPreview(input: {
     estimatedCostMicroUsd: input.estimatedCostMicroUsd,
   });
 
-  const isFileDiff =
-    lower.includes('file') ||
-    lower.includes('patch') ||
-    lower.includes('diff') ||
-    lower.includes('write') ||
-    lower.includes('edit') ||
-    typeof params['diff'] === 'string' ||
-    typeof params['patch'] === 'string' ||
-    ((typeof params['targetPath'] === 'string' ||
-      typeof params['filePath'] === 'string' ||
-      typeof params['path'] === 'string') &&
-      typeof params['content'] === 'string');
-
-  if (isFileDiff) {
-    const targetPath =
-      pickPreviewString(params, ['targetPath', 'filePath', 'path', 'file'], 300) ||
-      sanitizeTargetRefForBusinessSummary(input.targetRef) ||
-      input.businessKey;
-    const diffPreview =
-      pickPreviewString(params, ['diff', 'patch', 'content', 'newContent', 'text'], 2_000) ||
-      '（无文本变更预览）';
-    return {
-      kind: 'file_diff',
-      title: `修改文件：${targetPath}`,
-      summary,
-      fields: [
-        { label: '目标路径', value: targetPath },
-        { label: '变更内容预览', value: diffPreview, multiline: true },
-        { label: '核验摘要', value: input.reviewRef.slice(0, 16) },
-      ],
-      paramsHash: input.paramsHash,
-      reviewRef: input.reviewRef,
-    };
-  }
-
-  const isEmail =
-    lower.includes('mail') ||
-    lower.includes('email') ||
-    lower.includes('smtp') ||
-    (typeof params['subject'] === 'string' &&
-      (typeof params['recipient'] === 'string' || typeof params['to'] === 'string'));
-
-  if (isEmail) {
-    const recipient =
-      pickPreviewString(params, ['recipient', 'to', 'email', 'recipients'], 240) ||
-      sanitizeTargetRefForBusinessSummary(input.targetRef) ||
-      input.businessKey;
-    const subject = pickPreviewString(params, ['subject', 'title'], 300) || '（无邮件主题）';
-    const bodyPreview =
-      pickPreviewString(params, ['body', 'text', 'content', 'message', 'html'], 2_000) ||
-      '（无正文预览）';
-    return {
-      kind: 'email',
-      title: `发送邮件：${subject}`,
-      summary,
-      fields: [
-        { label: '收件人', value: recipient },
-        { label: '邮件主题', value: subject },
-        { label: '正文预览', value: bodyPreview, multiline: true },
-        { label: '核验摘要', value: input.reviewRef.slice(0, 16) },
-      ],
-      paramsHash: input.paramsHash,
-      reviewRef: input.reviewRef,
-    };
-  }
-
-  const isPayment =
+  const isDeclaredPayment =
     lower.includes('pay') ||
     lower.includes('transfer') ||
     lower.includes('billing') ||
@@ -2315,6 +2285,47 @@ export function buildApprovalBusinessPreview(input: {
     lower.includes('charge') ||
     lower.includes('payout') ||
     lower.includes('refund');
+  const isDeclaredFileDiff =
+    lower.includes('file') ||
+    lower.includes('patch') ||
+    lower.includes('diff') ||
+    lower.includes('write') ||
+    lower.includes('edit');
+  const isDeclaredEmail =
+    lower.includes('mail') ||
+    lower.includes('email') ||
+    lower.includes('smtp');
+  const isDeclaredPublish =
+    lower.includes('publish') ||
+    lower.includes('post') ||
+    lower.includes('deploy') ||
+    lower.includes('release') ||
+    lower.includes('social') ||
+    lower.includes('tweet') ||
+    lower.includes('blog') ||
+    lower.includes('xiaohongshu');
+  const hasDeclaredKind =
+    isDeclaredPayment || isDeclaredFileDiff || isDeclaredEmail || isDeclaredPublish;
+
+  const isPayment = isDeclaredPayment;
+  const isFileDiff =
+    !isPayment &&
+    (isDeclaredFileDiff ||
+      (!hasDeclaredKind &&
+        (typeof params['diff'] === 'string' ||
+          typeof params['patch'] === 'string' ||
+          ((typeof params['targetPath'] === 'string' ||
+            typeof params['filePath'] === 'string' ||
+            typeof params['path'] === 'string') &&
+            typeof params['content'] === 'string'))));
+  const isEmail =
+    !isPayment &&
+    !isFileDiff &&
+    (isDeclaredEmail ||
+      (!hasDeclaredKind &&
+        typeof params['subject'] === 'string' &&
+        (typeof params['recipient'] === 'string' || typeof params['to'] === 'string')));
+  const isPublish = !isPayment && !isFileDiff && !isEmail && isDeclaredPublish;
 
   if (isPayment) {
     const recipientKeys = ['recipient', 'payee', 'to', 'merchant', 'account', 'vendor'] as const;
@@ -2465,15 +2476,51 @@ export function buildApprovalBusinessPreview(input: {
     };
   }
 
-  const isPublish =
-    lower.includes('publish') ||
-    lower.includes('post') ||
-    lower.includes('deploy') ||
-    lower.includes('release') ||
-    lower.includes('social') ||
-    lower.includes('tweet') ||
-    lower.includes('blog') ||
-    lower.includes('xiaohongshu');
+  if (isFileDiff) {
+    const targetPath =
+      pickPreviewString(params, ['targetPath', 'filePath', 'path', 'file'], 300) ||
+      sanitizeTargetRefForBusinessSummary(input.targetRef) ||
+      input.businessKey;
+    const diffPreview =
+      pickPreviewString(params, ['diff', 'patch', 'content', 'newContent', 'text'], 2_000) ||
+      '（无文本变更预览）';
+    return {
+      kind: 'file_diff',
+      title: `修改文件：${targetPath}`,
+      summary,
+      fields: [
+        { label: '目标路径', value: targetPath },
+        { label: '变更内容预览', value: diffPreview, multiline: true },
+        { label: '核验摘要', value: input.reviewRef.slice(0, 16) },
+      ],
+      paramsHash: input.paramsHash,
+      reviewRef: input.reviewRef,
+    };
+  }
+
+  if (isEmail) {
+    const recipient =
+      pickPreviewString(params, ['recipient', 'to', 'email', 'recipients'], 240) ||
+      sanitizeTargetRefForBusinessSummary(input.targetRef) ||
+      input.businessKey;
+    const subject = pickPreviewString(params, ['subject', 'title'], 300) || '（无邮件主题）';
+    const bodyPreview =
+      pickPreviewString(params, ['body', 'text', 'content', 'message', 'html'], 2_000) ||
+      '（无正文预览）';
+    return {
+      kind: 'email',
+      title: `发送邮件：${subject}`,
+      summary,
+      fields: [
+        { label: '收件人', value: recipient },
+        { label: '邮件主题', value: subject },
+        { label: '正文预览', value: bodyPreview, multiline: true },
+        { label: '核验摘要', value: input.reviewRef.slice(0, 16) },
+      ],
+      paramsHash: input.paramsHash,
+      reviewRef: input.reviewRef,
+    };
+  }
 
   if (isPublish) {
     const channel =

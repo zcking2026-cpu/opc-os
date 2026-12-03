@@ -45,6 +45,7 @@ import {
   type ExecutionTier,
   type OutboxEventRecord,
   type QuotaOverview,
+  type T0ToolArgValidator,
   type TaskDetailView,
   type TaskStepView,
 } from '@opc/kernel';
@@ -75,6 +76,7 @@ import { registerEvolutionRoutes } from './evolution-routes.js';
 import {
   buildApprovalBusinessPreview,
   buildApprovalBusinessSummary,
+  buildLiveT0ToolValidatorRegistry,
   computeApprovalReviewRef,
   extractEffectiveToolArgsFromStepInput,
   getBaselineT0ToolDescriptor,
@@ -902,15 +904,13 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
       step.executionTier ?? 'T1';
 
     const hasT0Step = body.steps.some((step) => resolveStepEffectiveTier(step) === 'T0');
-    let extraAllowedT0Tools: string[] | undefined;
+    let extraT0ToolValidators: ReadonlyMap<string, T0ToolArgValidator> | undefined;
     if (hasT0Step) {
       const gatewayTools = await listRawGatewayTools(mcpGateway);
       const toolMap = new Map<string, LiveToolCatalogEntry>(
         gatewayTools.map((tool) => [tool.name, tool]),
       );
-      extraAllowedT0Tools = gatewayTools
-        .filter((tool) => tool.riskTier === 'T0' && tool.idempotent !== false)
-        .map((tool) => tool.name);
+      extraT0ToolValidators = buildLiveT0ToolValidatorRegistry(gatewayTools);
 
       for (const step of body.steps) {
         if (resolveStepEffectiveTier(step) !== 'T0') {
@@ -1008,8 +1008,8 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
       ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
       requireValidT0Binding: true,
       allowAttachmentBackedT0: false,
-      ...(extraAllowedT0Tools !== undefined && extraAllowedT0Tools.length > 0
-        ? { extraAllowedT0Tools }
+      ...(extraT0ToolValidators !== undefined && extraT0ToolValidators.size > 0
+        ? { extraT0ToolValidators }
         : {}),
       steps: body.steps.map((s) => ({
         stepKey: s.stepKey,

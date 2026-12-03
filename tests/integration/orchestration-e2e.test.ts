@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -29,16 +29,16 @@ import {
   commitAction,
   createPrincipal,
   createTask,
-  getActionIntent,
   markAttemptHandoff,
   openEnvelope,
   prepareAction,
-  recordAttemptOutcome,
   replanTask,
   runMigrations,
+  submitStepOutcome,
   transitionTask,
   verifyStep,
   withIsolatedTestDb,
+  type T0ToolValidatorRegistry,
 } from '../../packages/kernel/src/index.js';
 import {
   activateManifest,
@@ -49,7 +49,11 @@ import {
   reviewBlueprint,
   startManifestTrial,
 } from '../../packages/org/src/index.js';
-import { microUsd, nonNegativeMicroUsd } from '../../packages/shared/src/index.js';
+import type {
+  ExecutionProfileCandidate,
+  ExternalActionAdapterPort,
+} from '../../packages/runtime/src/index.js';
+import { OpcError, microUsd, nonNegativeMicroUsd } from '../../packages/shared/src/index.js';
 
 const REPO_MIGRATIONS_DIR = resolve(process.cwd(), 'migrations');
 
@@ -700,23 +704,47 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
           },
         });
         expect(revChat.statusCode).toBe(200);
-        const revJson = revChat.json() as { mode: string; planRevision: Record<string, unknown> };
+        const revJson = revChat.json() as {
+          mode: string;
+          planRevision: {
+            revisionId: string;
+            baseTaskVersion: number;
+            basePlanVersion: number;
+            summary: string;
+            newGoal?: string | null;
+            newAcceptanceCriteria?: string[];
+            reuseStepKeys: string[];
+            cancelStepKeys: string[];
+            supersedeStepKeys: string[];
+            willInvalidateApprovals?: boolean;
+            addSteps: Array<Record<string, unknown>>;
+          };
+        };
         expect(revJson.mode).toBe('plan_revision');
+        const flagshipRev = revJson.planRevision;
+        expect(typeof flagshipRev.revisionId).toBe('string');
 
-        // Apply plan revision -> plan_version=2, reuses step_1, cancels step_2, adds step_3!
+        // Apply plan revision -> plan_version=2, reuses step-1, cancels step-2, adds step-3!
         const replanRes = await app.inject({
           method: 'POST',
           url: `/api/founder-desk/tasks/${disp.taskId}/replan`,
           headers: { authorization: `Bearer ${co.founderToken}` },
           payload: {
-            expectedVersion: d1.version,
-            expectedPlanVersion: d1.planVersion,
-            changeSummary: String(revJson.planRevision['summary']),
-            newGoal: String(revJson.planRevision['newGoal']),
-            newAcceptanceCriteria: revJson.planRevision['newAcceptanceCriteria'],
-            reuseStepKeys: [step1Key],
-            cancelStepKeys: [step2Key],
-            addSteps: revJson.planRevision['addSteps'],
+            expectedVersion: flagshipRev.baseTaskVersion,
+            expectedPlanVersion: flagshipRev.basePlanVersion,
+            revisionId: flagshipRev.revisionId,
+            changeSummary: flagshipRev.summary,
+            ...(flagshipRev.newGoal !== undefined ? { newGoal: flagshipRev.newGoal } : {}),
+            ...(flagshipRev.newAcceptanceCriteria !== undefined
+              ? { newAcceptanceCriteria: flagshipRev.newAcceptanceCriteria }
+              : {}),
+            reuseStepKeys: flagshipRev.reuseStepKeys,
+            cancelStepKeys: flagshipRev.cancelStepKeys,
+            supersedeStepKeys: flagshipRev.supersedeStepKeys,
+            addSteps: flagshipRev.addSteps,
+            ...(flagshipRev.willInvalidateApprovals
+              ? { invalidateAllPendingApprovals: true }
+              : {}),
             idempotencyKey: `replan-v2:${randomUUID()}`,
           },
         });
@@ -844,11 +872,29 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
         }),
         async *invokeStream(req: ModelInvokeRequest): AsyncIterable<ModelStreamEvent> {
           const allText = req.messages.map((m) => m.content).join('\n');
+          const lastUserText =
+            [...req.messages]
+              .reverse()
+              .find((m) => m.role === 'user')?.content ?? '';
           if (allText.includes('授权公司业务快照')) {
-            const deskJson = JSON.stringify({
-              mode: 'approval_guidance',
-              reply: '当前有待审批的外部邮件操作，请前往右侧「待你拍板」核对具体收件人与正文内容后单独点击确认，对话中的“可以”不会自动放行审批。',
-            });
+            const deskJson = lastUserText.includes('REVISE_SEND_MAIL_PLAN')
+              ? JSON.stringify({
+                  mode: 'plan_revision',
+                  reply: '已生成取消旧邮件并作废待审批项的修订方案，请确认后应用。',
+                  planRevision: {
+                    summary: '修改邮件收件人与内容，作废旧审批',
+                    impactSummary: '取消旧的发送邮件步骤并作废待审批操作，新增修订版邮件步骤。',
+                    reuseStepKeys: [],
+                    cancelStepKeys: ['send_mail'],
+                    supersedeStepKeys: [],
+                    addedDimensions: [],
+                    addSteps: [{ title: '发送修订版方案邮件', intensity: 'light' }],
+                  },
+                })
+              : JSON.stringify({
+                  mode: 'approval_guidance',
+                  reply: '当前有待审批的外部邮件操作，请前往右侧「待你拍板」核对具体收件人与正文内容后单独点击确认，对话中的“可以”不会自动放行审批。',
+                });
             yield { type: 'chunk', delta: deskJson, index: 0 };
             yield {
               type: 'done',
@@ -1064,16 +1110,63 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
         expect(stillPendingAppr.status).toBe('PENDING');
 
         // Mid-flight replan cancels send_mail & adds revised step -> PENDING approval is REVOKED & cannot be approved!
+        const openApprThreadRes = await app2.inject({
+          method: 'POST',
+          url: '/api/founder-desk/threads',
+          headers: { authorization: `Bearer ${co.founderToken}` },
+          payload: {
+            kind: 'task',
+            taskId: tAppr.result.taskId,
+          },
+        });
+        expect(openApprThreadRes.statusCode).toBe(200);
+        const tApprThreadId = (openApprThreadRes.json() as { thread: { threadId: string } }).thread
+          .threadId;
+
+        const apprRevChat = await app2.inject({
+          method: 'POST',
+          url: '/api/founder-desk/chat',
+          headers: { authorization: `Bearer ${co.founderToken}` },
+          payload: {
+            requestId: randomUUID(),
+            threadId: tApprThreadId,
+            messages: [{ role: 'user', content: 'REVISE_SEND_MAIL_PLAN' }],
+          },
+        });
+        expect(apprRevChat.statusCode).toBe(200);
+        const apprRevJson = apprRevChat.json() as {
+          mode: string;
+          planRevision?: {
+            revisionId: string;
+            baseTaskVersion: number;
+            basePlanVersion: number;
+            summary: string;
+            reuseStepKeys: string[];
+            cancelStepKeys: string[];
+            supersedeStepKeys: string[];
+            willInvalidateApprovals?: boolean;
+            addSteps: Array<Record<string, unknown>>;
+          };
+        };
+        expect(apprRevJson.mode).toBe('plan_revision');
+        const tApprRev = apprRevJson.planRevision!;
+        expect(typeof tApprRev.revisionId).toBe('string');
+        expect(tApprRev.willInvalidateApprovals).toBe(true);
+
         const replanAppr = await app2.inject({
           method: 'POST',
           url: `/api/founder-desk/tasks/${tAppr.result.taskId}/replan`,
           headers: { authorization: `Bearer ${co.founderToken}` },
           payload: {
-            expectedVersion: 2,
-            expectedPlanVersion: 1,
-            changeSummary: '修改邮件收件人与内容，作废旧审批',
-            cancelStepKeys: ['send_mail'],
-            addSteps: [{ title: '发送修订版方案邮件', intensity: 'light' }],
+            expectedVersion: tApprRev.baseTaskVersion,
+            expectedPlanVersion: tApprRev.basePlanVersion,
+            revisionId: tApprRev.revisionId,
+            changeSummary: tApprRev.summary,
+            reuseStepKeys: tApprRev.reuseStepKeys,
+            cancelStepKeys: tApprRev.cancelStepKeys,
+            supersedeStepKeys: tApprRev.supersedeStepKeys,
+            addSteps: tApprRev.addSteps,
+            ...(tApprRev.willInvalidateApprovals ? { invalidateAllPendingApprovals: true } : {}),
             idempotencyKey: `replan-appr:${randomUUID()}`,
           },
         });
@@ -1370,6 +1463,20 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
                 },
                 capabilityBlockers: [],
               });
+            } else if (lastUserText.includes('TRIGGER_HTTP_REPLAN_REVISION')) {
+              json = JSON.stringify({
+                mode: 'plan_revision',
+                reply: '已生成保留基础步骤并追加汇总步骤的变更方案草案，请确认后应用。',
+                planRevision: {
+                  summary: '追加汇总步骤',
+                  impactSummary: '复用已完成基础步骤，取消待替换步骤并追加汇总步骤。',
+                  reuseStepKeys: ['s1'],
+                  cancelStepKeys: ['s2'],
+                  supersedeStepKeys: [],
+                  addedDimensions: [],
+                  addSteps: [{ title: '新增汇总步骤', intensity: 'light' }],
+                },
+              });
             } else if (lastUserText.includes('TRIGGER_PLAN_REVISION_FOR_TAMPER_CHECK')) {
               json = JSON.stringify({
                 mode: 'plan_revision',
@@ -1654,6 +1761,7 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
           companyId: co.companyId,
           actorPrincipalId: workerSvc.result.principalId,
           stepId: tPay.result.steps[0]!.stepId,
+          leaseTtlMs: 300_000,
           idempotencyKey: `t-pay-claim:${randomUUID()}`,
         });
         const payPrep = await prepareAction(bus, {
@@ -1702,6 +1810,40 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
             amount: 100,
             total: 200,
             currency: 'USD',
+          },
+          requiresApproval: true,
+        });
+        const emailShapeCurrencyConflictPayPrep = await prepareAction(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: workerSvc.result.principalId,
+          idempotencyKey: `prep-pay-email-shape-eur:${randomUUID()}`,
+          taskId: tPay.result.taskId,
+          stepId: tPay.result.steps[0]!.stepId,
+          runId: payClaim.result.runId,
+          capabilityRef: 'payment.transfer',
+          businessKey: `pay-email-shape-eur:${randomUUID()}`,
+          params: {
+            recipient: 'vendor@example.com',
+            subject: 'Invoice #999',
+            body: 'Wire transfer',
+            amountMicroUsd: '1000000',
+            currency: 'EUR',
+          },
+          requiresApproval: true,
+        });
+        const emailShapeMissingAmountPayPrep = await prepareAction(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: workerSvc.result.principalId,
+          idempotencyKey: `prep-pay-email-shape-missing:${randomUUID()}`,
+          taskId: tPay.result.taskId,
+          stepId: tPay.result.steps[0]!.stepId,
+          runId: payClaim.result.runId,
+          capabilityRef: 'payment.transfer',
+          businessKey: `pay-email-shape-missing:${randomUUID()}`,
+          params: {
+            recipient: 'vendor@example.com',
+            subject: 'Invoice #1000',
+            body: 'Missing amount',
           },
           requiresApproval: true,
         });
@@ -1761,6 +1903,21 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
         expect(Array.isArray(conflictPayMatch.businessPreview?.missingTerms)).toBe(true);
         expect(conflictPayMatch.businessPreview!.missingTerms!.length).toBeGreaterThan(0);
 
+        for (const extraPayPrep of [
+          emailShapeCurrencyConflictPayPrep,
+          emailShapeMissingAmountPayPrep,
+        ]) {
+          const extraPayMatch = founderPayApprs.approvals.find(
+            (a) => a.approvalId === extraPayPrep.result.approvalId,
+          )!;
+          expect(extraPayMatch).toBeDefined();
+          expect('params' in extraPayMatch).toBe(false);
+          expect(extraPayMatch.businessPreview?.kind).toBe('payment');
+          expect(extraPayMatch.businessPreview?.incomplete).toBe(true);
+          expect(Array.isArray(extraPayMatch.businessPreview?.missingTerms)).toBe(true);
+          expect(extraPayMatch.businessPreview!.missingTerms!.length).toBeGreaterThan(0);
+        }
+
         const workerPayApprs = (
           await app.inject({
             method: 'GET',
@@ -1780,189 +1937,38 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
         expect(workerPayMatch['params']).toBeUndefined();
         expect(workerPayMatch.businessPreview ?? null).toBeNull();
 
-        // (c) Real durable outbound dispatch + restart replay through production-faithful helper,
-        // AND ACTIVE approval invalidated by replanTask is REVOKED with ZERO outbound adapter calls
-        interface ObservableOutboundRequest {
-          readonly dispatchAttemptId: string;
-          readonly actionIntentId: string;
-          readonly businessKey: string;
-          readonly params: Record<string, unknown>;
-        }
-        interface ObservableOutboundAdapter {
-          send(req: ObservableOutboundRequest): Promise<{
-            readonly providerAccount: string;
-            readonly receiptKey: string;
-            readonly evidence: Record<string, unknown>;
-          }>;
-        }
-
-        const executeDurableApprovedDispatch = async (
-          targetBus: CommandBus,
-          dispatchInput: {
-            readonly actionIntentId: typeof payPrep.result.actionIntentId;
-            readonly approvalId: NonNullable<typeof payPrep.result.approvalId>;
-            readonly leaseId: typeof payClaim.result.leaseId;
-            readonly fencingEpoch: number;
-            readonly businessKey: string;
-            readonly actionParams: Record<string, unknown>;
-            readonly commitIdempotencyKey: string;
-            readonly handoffIdempotencyKey: string;
-            readonly outcomeIdempotencyKey: string;
-          },
-          adapter: ObservableOutboundAdapter,
-        ): Promise<{
-          readonly commitReplayed: boolean;
-          readonly approvalStatus: string | null;
-          readonly dispatchAttemptId: string;
-          readonly intentStatus: string;
-          readonly dispatchedOutbound: boolean;
-        }> => {
-          const commitRes = await commitAction(targetBus, {
-            companyId: co.companyId,
-            actorPrincipalId: workerSvc.result.principalId,
-            idempotencyKey: dispatchInput.commitIdempotencyKey,
-            actionIntentId: dispatchInput.actionIntentId,
-            leaseId: dispatchInput.leaseId,
-            fencingEpoch: dispatchInput.fencingEpoch,
-            approvalId: dispatchInput.approvalId,
-          });
-          const liveIntent = await getActionIntent(targetBus, {
-            companyId: co.companyId,
-            actorPrincipalId: workerSvc.result.principalId,
-            actionIntentId: dispatchInput.actionIntentId,
-          });
-          const liveAttempt = liveIntent.result.attempts.find(
-            (attempt) => attempt.dispatchAttemptId === commitRes.result.dispatchAttemptId,
-          );
-          if (
-            commitRes.replayed ||
-            liveIntent.result.status === 'SUCCEEDED' ||
-            liveAttempt?.status === 'EFFECT_CONFIRMED' ||
-            liveAttempt?.status === 'HANDOFF_MARKED'
-          ) {
-            return {
-              commitReplayed: commitRes.replayed,
-              approvalStatus: commitRes.result.approvalStatus,
-              dispatchAttemptId: commitRes.result.dispatchAttemptId,
-              intentStatus: liveIntent.result.status,
-              dispatchedOutbound: false,
-            };
-          }
-
-          const handoffRes = await markAttemptHandoff(targetBus, {
-            companyId: co.companyId,
-            actorPrincipalId: workerSvc.result.principalId,
-            idempotencyKey: dispatchInput.handoffIdempotencyKey,
-            dispatchAttemptId: commitRes.result.dispatchAttemptId,
-            leaseId: dispatchInput.leaseId,
-            fencingEpoch: dispatchInput.fencingEpoch,
-          });
-          if (handoffRes.replayed) {
-            return {
-              commitReplayed: commitRes.replayed,
-              approvalStatus: commitRes.result.approvalStatus,
-              dispatchAttemptId: commitRes.result.dispatchAttemptId,
-              intentStatus: handoffRes.result.intentStatus,
-              dispatchedOutbound: false,
-            };
-          }
-          expect(handoffRes.result.attemptStatus).toBe('HANDOFF_MARKED');
-
-          const receipt = await adapter.send({
-            dispatchAttemptId: commitRes.result.dispatchAttemptId,
-            actionIntentId: dispatchInput.actionIntentId,
-            businessKey: dispatchInput.businessKey,
-            params: dispatchInput.actionParams,
-          });
-
-          const outcomeRes = await recordAttemptOutcome(targetBus, {
-            companyId: co.companyId,
-            actorPrincipalId: workerSvc.result.principalId,
-            idempotencyKey: dispatchInput.outcomeIdempotencyKey,
-            dispatchAttemptId: commitRes.result.dispatchAttemptId,
-            outcome: 'EFFECT_CONFIRMED',
-            leaseId: dispatchInput.leaseId,
-            fencingEpoch: dispatchInput.fencingEpoch,
-            providerAccount: receipt.providerAccount,
-            receiptKey: receipt.receiptKey,
-            evidence: receipt.evidence,
-          });
-          expect(outcomeRes.result.attemptStatus).toBe('EFFECT_CONFIRMED');
-          expect(outcomeRes.result.intentStatus).toBe('SUCCEEDED');
-
-          return {
-            commitReplayed: commitRes.replayed,
-            approvalStatus: commitRes.result.approvalStatus,
-            dispatchAttemptId: commitRes.result.dispatchAttemptId,
-            intentStatus: outcomeRes.result.intentStatus,
-            dispatchedOutbound: true,
-          };
-        };
-
-        const tDurable = await createTask(bus, {
+        // (c) Real production OpcServerBackgroundRuntime + AgentHarness durable action dispatch:
+        // approval-wait -> approve -> dispatch -> mid-step crash -> runtime restart -> ZERO duplicate outbound & ZERO renewed approval;
+        // AND ACTIVE approval invalidated by replanTask is REVOKED with ZERO outbound calls & ZERO dispatch attempts
+        const tProdApproval = await createTask(bus, {
           companyId: co.companyId,
           actorPrincipalId: co.founderPrincipalId,
-          idempotencyKey: `t-durable:${randomUUID()}`,
-          title: 'Durable Approval Dispatch Task',
-          steps: [{ stepKey: 'dispatch_step', title: '执行已授权外部动作', executionTier: 'T1' }],
+          idempotencyKey: `t-prod-approval:${randomUUID()}`,
+          title: 'Production Runtime Approval Dispatch Task',
+          envelopeId: env.result.envelopeId,
+          steps: [
+            {
+              stepKey: 'dispatch_step',
+              title: '执行已授权外部动作',
+              executionTier: 'T1',
+              maxRetries: 3,
+            },
+          ],
         });
         await transitionTask(bus, {
           companyId: co.companyId,
           actorPrincipalId: co.founderPrincipalId,
-          taskId: tDurable.result.taskId,
+          taskId: tProdApproval.result.taskId,
           targetStatus: 'READY',
           expectedVersion: 1,
-          idempotencyKey: `t-durable-ready:${randomUUID()}`,
+          idempotencyKey: `t-prod-approval-ready:${randomUUID()}`,
         });
-        const durableClaim = await claimStep(bus, {
-          companyId: co.companyId,
-          actorPrincipalId: workerSvc.result.principalId,
-          stepId: tDurable.result.steps[0]!.stepId,
-          idempotencyKey: `t-durable-claim:${randomUUID()}`,
-        });
-        const durableBusinessKey = `durable-mail:${randomUUID()}`;
-        const durableActionParams = {
-          recipient: 'ops@example.com',
-          subject: 'Launch',
-          body: 'Deploy confirmed.',
-        };
-        const durablePrep = await prepareAction(bus, {
-          companyId: co.companyId,
-          actorPrincipalId: workerSvc.result.principalId,
-          idempotencyKey: `durable-prep:${randomUUID()}`,
-          taskId: tDurable.result.taskId,
-          stepId: tDurable.result.steps[0]!.stepId,
-          runId: durableClaim.result.runId,
-          capabilityRef: 'email.send',
-          businessKey: durableBusinessKey,
-          params: durableActionParams,
-          requiresApproval: true,
-        });
-        const durableAppr = await approveAction(bus, {
-          companyId: co.companyId,
-          actorPrincipalId: co.founderPrincipalId,
-          approvalId: durablePrep.result.approvalId!,
-          expectedParamsHash: durablePrep.result.paramsHash,
-          idempotencyKey: `durable-approve:${randomUUID()}`,
-        });
-        expect(durableAppr.result.status).toBe('ACTIVE');
 
-        const approvalCountBeforeDispatch = Number(
-          (
-            await pool.query<{ c: string }>(
-              'SELECT COUNT(*) AS c FROM opc.approval WHERE company_id = $1 AND action_intent_id = $2',
-              [co.companyId, durablePrep.result.actionIntentId],
-            )
-          ).rows[0]!.c,
-        );
-        expect(approvalCountBeforeDispatch).toBe(1);
-
-        let outboundInvocations = 0;
-        const invokedKeys: string[] = [];
-        const primaryOutboundAdapter: ObservableOutboundAdapter = {
-          async send(req) {
-            outboundInvocations += 1;
-            invokedKeys.push(req.businessKey);
+        const prodBusinessKey = `prod-mail:${randomUUID()}`;
+        const dispatchedKeys: string[] = [];
+        const observableAdapter: ExternalActionAdapterPort = {
+          async dispatch(req) {
+            dispatchedKeys.push(req.businessKey);
             return {
               providerAccount: 'mock-smtp',
               receiptKey: `smtp-receipt:${req.dispatchAttemptId}`,
@@ -1971,187 +1977,199 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
           },
         };
 
-        const commitKey = `durable-commit:${randomUUID()}`;
-        const handoffKey = `durable-handoff:${randomUUID()}`;
-        const outcomeKey = `durable-outcome:${randomUUID()}`;
-        const firstDispatch = await executeDurableApprovedDispatch(
-          bus,
-          {
-            actionIntentId: durablePrep.result.actionIntentId,
-            approvalId: durablePrep.result.approvalId!,
-            leaseId: durableClaim.result.leaseId,
-            fencingEpoch: durableClaim.result.fencingEpoch,
-            businessKey: durableBusinessKey,
-            actionParams: durableActionParams,
-            commitIdempotencyKey: commitKey,
-            handoffIdempotencyKey: handoffKey,
-            outcomeIdempotencyKey: outcomeKey,
-          },
-          primaryOutboundAdapter,
-        );
-        expect(firstDispatch.commitReplayed).toBe(false);
-        expect(firstDispatch.approvalStatus).toBe('EXHAUSTED');
-        expect(firstDispatch.dispatchedOutbound).toBe(true);
-        expect(firstDispatch.intentStatus).toBe('SUCCEEDED');
-        expect(outboundInvocations).toBe(1);
-        expect(invokedKeys).toEqual([durableBusinessKey]);
-
-        // Simulate process restart with fresh CommandBus and re-run the EXACT same dispatch helper
-        // using the original idempotency keys: MUST observe replayed === true and ZERO second outbound call!
-        const restartedBus = new CommandBus(pool);
-        const replayedDispatch = await executeDurableApprovedDispatch(
-          restartedBus,
-          {
-            actionIntentId: durablePrep.result.actionIntentId,
-            approvalId: durablePrep.result.approvalId!,
-            leaseId: durableClaim.result.leaseId,
-            fencingEpoch: durableClaim.result.fencingEpoch,
-            businessKey: durableBusinessKey,
-            actionParams: durableActionParams,
-            commitIdempotencyKey: commitKey,
-            handoffIdempotencyKey: handoffKey,
-            outcomeIdempotencyKey: outcomeKey,
-          },
-          primaryOutboundAdapter,
-        );
-        expect(replayedDispatch.commitReplayed).toBe(true);
-        expect(replayedDispatch.dispatchedOutbound).toBe(false);
-        expect(replayedDispatch.dispatchAttemptId).toBe(firstDispatch.dispatchAttemptId);
-        expect(replayedDispatch.intentStatus).toBe('SUCCEEDED');
-        expect(outboundInvocations).toBe(1);
-        expect(invokedKeys).toEqual([durableBusinessKey]);
-
-        // Fresh commit/handoff attempts after restart are rejected by the kernel and trigger ZERO outbound calls
-        await expect(
-          executeDurableApprovedDispatch(
-            restartedBus,
-            {
-              actionIntentId: durablePrep.result.actionIntentId,
-              approvalId: durablePrep.result.approvalId!,
-              leaseId: durableClaim.result.leaseId,
-              fencingEpoch: durableClaim.result.fencingEpoch,
-              businessKey: durableBusinessKey,
-              actionParams: durableActionParams,
-              commitIdempotencyKey: `durable-commit-retry-new:${randomUUID()}`,
-              handoffIdempotencyKey: `durable-handoff-retry-new:${randomUUID()}`,
-              outcomeIdempotencyKey: `durable-outcome-retry-new:${randomUUID()}`,
-            },
-            primaryOutboundAdapter,
-          ),
-        ).rejects.toMatchObject({ code: 'INVALID_STATE_TRANSITION' });
-
-        await expect(
-          markAttemptHandoff(restartedBus, {
-            companyId: co.companyId,
-            actorPrincipalId: workerSvc.result.principalId,
-            idempotencyKey: `durable-handoff-retry-direct:${randomUUID()}`,
-            dispatchAttemptId: firstDispatch.dispatchAttemptId,
-            leaseId: durableClaim.result.leaseId,
-            fencingEpoch: durableClaim.result.fencingEpoch,
+        let prodModelCalls = 0;
+        const prodGateway: ModelGatewayPort = {
+          describe: () => ({
+            providerId: 'mock-prod-dispatch',
+            modelId: 'codex/gpt-6-luna',
+            supportsStreaming: true,
+            supportsToolCalls: true,
+            supportsJsonMode: true,
+            maxContextTokens: 128_000,
+            maxOutputTokens: 4_096,
           }),
-        ).rejects.toMatchObject({ code: 'INVALID_STATE_TRANSITION' });
+          async *invokeStream(_req: ModelInvokeRequest): AsyncIterable<ModelStreamEvent> {
+            prodModelCalls += 1;
+            if (prodModelCalls === 2) {
+              throw new Error('simulated_crash_after_dispatch');
+            }
+            const json =
+              prodModelCalls === 1
+                ? JSON.stringify({
+                    type: 'prepare_action',
+                    capabilityRef: 'email.send',
+                    businessKey: prodBusinessKey,
+                    params: {
+                      recipient: 'ops@example.com',
+                      subject: 'Launch',
+                      body: 'Deploy confirmed.',
+                    },
+                    requiresApproval: true,
+                  })
+                : JSON.stringify({
+                    type: 'complete',
+                    summary: '邮件已发送',
+                    outputText: '已确认发送上线通知',
+                  });
+            yield { type: 'chunk', delta: json, index: 0 };
+            yield {
+              type: 'done',
+              finishReason: 'stop',
+              fullText: json,
+              usage: { inputTokens: 120, outputTokens: 60, costMicroUsd: nonNegativeMicroUsd(80n) },
+              usageReported: true,
+            };
+          },
+        };
 
-        expect(outboundInvocations).toBe(1);
-        const approvalCountAfterReplay = Number(
-          (
-            await pool.query<{ c: string }>(
-              'SELECT COUNT(*) AS c FROM opc.approval WHERE company_id = $1 AND action_intent_id = $2',
-              [co.companyId, durablePrep.result.actionIntentId],
-            )
-          ).rows[0]!.c,
-        );
-        expect(approvalCountAfterReplay).toBe(approvalCountBeforeDispatch);
-        const effectRows = await pool.query<{ id: string }>(
-          `SELECT id FROM opc.external_effect WHERE company_id = $1 AND action_intent_id = $2`,
-          [co.companyId, durablePrep.result.actionIntentId],
-        );
-        expect(effectRows.rows).toHaveLength(1);
+        const rtProd1 = new OpcServerBackgroundRuntime({
+          pool,
+          bus,
+          artifactStore,
+          modelGateway: prodGateway,
+          mcpGateway,
+          actionAdapter: observableAdapter,
+          options: { enabled: true, autoStart: false },
+        });
 
-        // Second part of (c): ACTIVE approval invalidated by replanTask becomes REVOKED,
-        // running the same dispatch helper rejects & causes ZERO outbound calls and ZERO dispatch attempts
-        const tRevokeActive = await createTask(bus, {
+        // Tick 1: model requests prepare_action(requiresApproval: true) -> step parks in WAITING, ZERO outbound dispatch
+        const prodTick1 = await rtProd1.tick();
+        expect(prodTick1.errors).toEqual([]);
+        expect(prodTick1.executedSteps).toBe(1);
+        expect(dispatchedKeys).toEqual([]);
+
+        const prodStepId = tProdApproval.result.steps[0]!.stepId;
+        const prodStepRow1 = (
+          await pool.query<{ status: string }>(
+            'SELECT status FROM opc.step WHERE company_id = $1 AND id = $2',
+            [co.companyId, prodStepId],
+          )
+        ).rows[0]!;
+        expect(prodStepRow1.status).toBe('WAITING');
+
+        const prodWaitRows1 = await pool.query<{ state: string; match_event_type: string | null }>(
+          `SELECT state, match_event_type
+           FROM opc.wait_registration
+           WHERE company_id = $1 AND step_id = $2`,
+          [co.companyId, prodStepId],
+        );
+        expect(prodWaitRows1.rows).toHaveLength(1);
+        expect(prodWaitRows1.rows[0]!.state).toBe('PENDING');
+        expect(prodWaitRows1.rows[0]!.match_event_type).toBe('action.approved');
+
+        const prodIntentRow = (
+          await pool.query<{ id: string; params_hash: string }>(
+            `SELECT id, params_hash
+             FROM opc.action_intent
+             WHERE company_id = $1 AND step_id = $2`,
+            [co.companyId, prodStepId],
+          )
+        ).rows[0]!;
+        const prodApprRows1 = await pool.query<{ id: string; status: string }>(
+          `SELECT id, status
+           FROM opc.approval
+           WHERE company_id = $1 AND action_intent_id = $2`,
+          [co.companyId, prodIntentRow.id],
+        );
+        expect(prodApprRows1.rows).toHaveLength(1);
+        expect(prodApprRows1.rows[0]!.status).toBe('PENDING');
+
+        // Founder approves -> ACTIVE
+        const prodApprRes = await approveAction(bus, {
           companyId: co.companyId,
           actorPrincipalId: co.founderPrincipalId,
-          idempotencyKey: `t-revoke-active:${randomUUID()}`,
-          title: 'Replan Revokes ACTIVE Approval',
+          approvalId: prodApprRows1.rows[0]!.id as never,
+          expectedParamsHash: prodIntentRow.params_hash,
+          idempotencyKey: `prod-approve:${randomUUID()}`,
+        });
+        expect(prodApprRes.result.status).toBe('ACTIVE');
+
+        // Tick 2: wait wakes -> runtime commits/handoffs/dispatches outbound action -> simulated crash BEFORE submitStepResult
+        const prodTick2 = await rtProd1.tick();
+        expect(prodTick2.wokenWaits).toBeGreaterThanOrEqual(1);
+        expect(prodTick2.errors.some((e) => e.includes('simulated_crash_after_dispatch'))).toBe(
+          true,
+        );
+        expect(dispatchedKeys).toEqual([prodBusinessKey]);
+
+        const prodEffectsAfterCrash = await pool.query<{ id: string }>(
+          `SELECT id FROM opc.external_effect WHERE company_id = $1 AND action_intent_id = $2`,
+          [co.companyId, prodIntentRow.id],
+        );
+        expect(prodEffectsAfterCrash.rows).toHaveLength(1);
+
+        const prodApprRowsAfterCrash = await pool.query<{ id: string; status: string }>(
+          `SELECT id, status
+           FROM opc.approval
+           WHERE company_id = $1 AND action_intent_id = $2`,
+          [co.companyId, prodIntentRow.id],
+        );
+        expect(prodApprRowsAfterCrash.rows).toHaveLength(1);
+        expect(prodApprRowsAfterCrash.rows[0]!.status).toBe('EXHAUSTED');
+
+        // Simulate lease expiry & fresh runtime restart -> reclaims lease, completes step with ZERO duplicate outbound call!
+        await pool.query(
+          `UPDATE opc.lease
+           SET expires_at = clock_timestamp() - interval '1 second'
+           WHERE company_id = $1 AND task_id = $2 AND active = true`,
+          [co.companyId, tProdApproval.result.taskId],
+        );
+        const rtProd2 = new OpcServerBackgroundRuntime({
+          pool,
+          bus: new CommandBus(pool),
+          artifactStore,
+          modelGateway: prodGateway,
+          mcpGateway,
+          actionAdapter: observableAdapter,
+          options: { enabled: true, autoStart: false },
+        });
+        const prodTick3 = await rtProd2.tick();
+        expect(prodTick3.errors).toEqual([]);
+        expect(prodTick3.executedSteps).toBe(1);
+
+        const prodStepAfterRestart = (
+          await pool.query<{ status: string }>(
+            'SELECT status FROM opc.step WHERE company_id = $1 AND id = $2',
+            [co.companyId, prodStepId],
+          )
+        ).rows[0]!;
+        expect(prodStepAfterRestart.status).toBe('VERIFYING');
+        expect(dispatchedKeys).toEqual([prodBusinessKey]);
+
+        const prodApprRowsAfterRestart = await pool.query<{ id: string }>(
+          'SELECT id FROM opc.approval WHERE company_id = $1 AND action_intent_id = $2',
+          [co.companyId, prodIntentRow.id],
+        );
+        expect(prodApprRowsAfterRestart.rows).toHaveLength(1);
+        const prodEffectsAfterRestart = await pool.query<{ id: string }>(
+          'SELECT id FROM opc.external_effect WHERE company_id = $1 AND action_intent_id = $2',
+          [co.companyId, prodIntentRow.id],
+        );
+        expect(prodEffectsAfterRestart.rows).toHaveLength(1);
+
+        // Sub-scenario 2: Production revocation after ACTIVE approval -> ZERO outbound calls & ZERO dispatch attempts
+        const tProdRevoke = await createTask(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: co.founderPrincipalId,
+          idempotencyKey: `t-prod-revoke:${randomUUID()}`,
+          title: 'Production Runtime Revocation Task',
+          envelopeId: env.result.envelopeId,
           steps: [{ stepKey: 's1', title: '发送公告邮件', executionTier: 'T1' }],
         });
         await transitionTask(bus, {
           companyId: co.companyId,
           actorPrincipalId: co.founderPrincipalId,
-          taskId: tRevokeActive.result.taskId,
+          taskId: tProdRevoke.result.taskId,
           targetStatus: 'READY',
           expectedVersion: 1,
-          idempotencyKey: `t-revoke-active-ready:${randomUUID()}`,
+          idempotencyKey: `t-prod-revoke-ready:${randomUUID()}`,
         });
-        const revokeClaim = await claimStep(bus, {
-          companyId: co.companyId,
-          actorPrincipalId: workerSvc.result.principalId,
-          stepId: tRevokeActive.result.steps[0]!.stepId,
-          idempotencyKey: `t-revoke-active-claim:${randomUUID()}`,
-        });
+
         const revokeBusinessKey = `revoke-active:${randomUUID()}`;
-        const revokeActionParams = {
-          recipient: 'all@example.com',
-          subject: 'Old Notice',
-          body: 'Deprecated',
-        };
-        const revokePrep = await prepareAction(bus, {
-          companyId: co.companyId,
-          actorPrincipalId: workerSvc.result.principalId,
-          idempotencyKey: `t-revoke-active-prep:${randomUUID()}`,
-          taskId: tRevokeActive.result.taskId,
-          stepId: tRevokeActive.result.steps[0]!.stepId,
-          runId: revokeClaim.result.runId,
-          capabilityRef: 'email.send',
-          businessKey: revokeBusinessKey,
-          params: revokeActionParams,
-          requiresApproval: true,
-        });
-        const revokeAppr = await approveAction(bus, {
-          companyId: co.companyId,
-          actorPrincipalId: co.founderPrincipalId,
-          approvalId: revokePrep.result.approvalId!,
-          expectedParamsHash: revokePrep.result.paramsHash,
-          idempotencyKey: `t-revoke-active-approve:${randomUUID()}`,
-        });
-        expect(revokeAppr.result.status).toBe('ACTIVE');
-
-        const tRevokeActiveVer = Number(
-          (
-            await pool.query<{ version: string | number }>(
-              'SELECT version FROM opc.task WHERE company_id = $1 AND id = $2',
-              [co.companyId, tRevokeActive.result.taskId],
-            )
-          ).rows[0]!.version,
-        );
-        const replanRevokeRes = await replanTask(bus, {
-          companyId: co.companyId,
-          actorPrincipalId: co.founderPrincipalId,
-          proposerPrincipalId: workerSvc.result.principalId,
-          taskId: tRevokeActive.result.taskId,
-          expectedVersion: tRevokeActiveVer,
-          expectedPlanVersion: 1,
-          changeSummary: '取消旧邮件步骤并作废已授权审批',
-          cancelStepKeys: ['s1'],
-          addSteps: [{ stepKey: 's2', title: '新版邮件步骤', executionTier: 'T1' }],
-          idempotencyKey: `replan-revoke-active:${randomUUID()}`,
-        });
-        expect(replanRevokeRes.result.invalidatedApprovalIds).toContain(revokePrep.result.approvalId);
-
-        const revokedActiveRow = (
-          await pool.query<{ status: string }>('SELECT status FROM opc.approval WHERE id = $1', [
-            revokePrep.result.approvalId,
-          ])
-        ).rows[0]!;
-        expect(revokedActiveRow.status).toBe('REVOKED');
-
-        let revokedOutboundCalls = 0;
-        const revokedInvokedKeys: string[] = [];
-        const revokedOutboundAdapter: ObservableOutboundAdapter = {
-          async send(req) {
-            revokedOutboundCalls += 1;
-            revokedInvokedKeys.push(req.businessKey);
+        const revokeDispatchedKeys: string[] = [];
+        const revokeAdapter: ExternalActionAdapterPort = {
+          async dispatch(req) {
+            revokeDispatchedKeys.push(req.businessKey);
             return {
               providerAccount: 'mock-smtp',
               receiptKey: `smtp-receipt:${req.dispatchAttemptId}`,
@@ -2160,46 +2178,189 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
           },
         };
 
-        let commitRevokedErr: unknown = null;
-        try {
-          await executeDurableApprovedDispatch(
-            bus,
-            {
-              actionIntentId: revokePrep.result.actionIntentId,
-              approvalId: revokePrep.result.approvalId!,
-              leaseId: revokeClaim.result.leaseId,
-              fencingEpoch: revokeClaim.result.fencingEpoch,
-              businessKey: revokeBusinessKey,
-              actionParams: revokeActionParams,
-              commitIdempotencyKey: `commit-revoked-active:${randomUUID()}`,
-              handoffIdempotencyKey: `handoff-revoked-active:${randomUUID()}`,
-              outcomeIdempotencyKey: `outcome-revoked-active:${randomUUID()}`,
-            },
-            revokedOutboundAdapter,
-          );
-        } catch (err) {
-          commitRevokedErr = err;
-        }
-        expect(commitRevokedErr).toBeTruthy();
-        expect(['FENCING_EPOCH_STALE', 'INVALID_STATE_TRANSITION']).toContain(
-          (commitRevokedErr as { code?: string }).code,
+        let revokeModelCalls = 0;
+        const revokeGateway: ModelGatewayPort = {
+          describe: () => ({
+            providerId: 'mock-prod-revoke',
+            modelId: 'codex/gpt-6-luna',
+            supportsStreaming: true,
+            supportsToolCalls: true,
+            supportsJsonMode: true,
+            maxContextTokens: 128_000,
+            maxOutputTokens: 4_096,
+          }),
+          async *invokeStream(req: ModelInvokeRequest): AsyncIterable<ModelStreamEvent> {
+            revokeModelCalls += 1;
+            const allText = req.messages.map((m) => m.content).join('\n');
+            if (revokeModelCalls === 2) {
+              expect(allText).toContain('was NOT dispatched');
+              expect(allText).toMatch(/REVOKED|CANCELLED/);
+            }
+            const json =
+              revokeModelCalls === 1
+                ? JSON.stringify({
+                    type: 'prepare_action',
+                    capabilityRef: 'email.send',
+                    businessKey: revokeBusinessKey,
+                    params: {
+                      recipient: 'all@example.com',
+                      subject: 'Old Notice',
+                      body: 'Deprecated',
+                    },
+                    requiresApproval: true,
+                  })
+                : JSON.stringify({
+                    type: 'complete',
+                    summary: '检测到审批已作废，未执行外部发送',
+                    outputText: '已终止旧邮件发送动作，未产生任何外部请求。',
+                  });
+            yield { type: 'chunk', delta: json, index: 0 };
+            yield {
+              type: 'done',
+              finishReason: 'stop',
+              fullText: json,
+              usage: { inputTokens: 120, outputTokens: 60, costMicroUsd: nonNegativeMicroUsd(80n) },
+              usageReported: true,
+            };
+          },
+        };
+
+        const rtRevoke1 = new OpcServerBackgroundRuntime({
+          pool,
+          bus,
+          artifactStore,
+          modelGateway: revokeGateway,
+          mcpGateway,
+          actionAdapter: revokeAdapter,
+          options: { enabled: true, autoStart: false },
+        });
+        const rTick1 = await rtRevoke1.tick();
+        expect(rTick1.errors).toEqual([]);
+        expect(rTick1.executedSteps).toBe(1);
+        expect(revokeDispatchedKeys).toEqual([]);
+
+        const revokeStepId = tProdRevoke.result.steps[0]!.stepId;
+        const revokeStepRow1 = (
+          await pool.query<{ status: string }>(
+            'SELECT status FROM opc.step WHERE company_id = $1 AND id = $2',
+            [co.companyId, revokeStepId],
+          )
+        ).rows[0]!;
+        expect(revokeStepRow1.status).toBe('WAITING');
+
+        const revokeIntentRow = (
+          await pool.query<{ id: string; params_hash: string }>(
+            'SELECT id, params_hash FROM opc.action_intent WHERE company_id = $1 AND step_id = $2',
+            [co.companyId, revokeStepId],
+          )
+        ).rows[0]!;
+        const revokeApprRow = (
+          await pool.query<{ id: string; status: string }>(
+            'SELECT id, status FROM opc.approval WHERE company_id = $1 AND action_intent_id = $2',
+            [co.companyId, revokeIntentRow.id],
+          )
+        ).rows[0]!;
+        expect(revokeApprRow.status).toBe('PENDING');
+
+        // Approve -> ACTIVE (action.approved emitted in outbox)
+        const revokeApprRes = await approveAction(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: co.founderPrincipalId,
+          approvalId: revokeApprRow.id as never,
+          expectedParamsHash: revokeIntentRow.params_hash,
+          idempotencyKey: `prod-revoke-approve:${randomUUID()}`,
+        });
+        expect(revokeApprRes.result.status).toBe('ACTIVE');
+
+        // BEFORE tick runs, replanTask with reuseStepKeys: ['s1'] & invalidateAllPendingApprovals: true revokes ACTIVE approval!
+        const tProdRevokeVer = Number(
+          (
+            await pool.query<{ version: string | number }>(
+              'SELECT version FROM opc.task WHERE company_id = $1 AND id = $2',
+              [co.companyId, tProdRevoke.result.taskId],
+            )
+          ).rows[0]!.version,
         );
-        expect(revokedOutboundCalls).toBe(0);
-        expect(revokedInvokedKeys).toEqual([]);
+        const replanRevokeRes = await replanTask(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: co.founderPrincipalId,
+          proposerPrincipalId: workerSvc.result.principalId,
+          taskId: tProdRevoke.result.taskId,
+          expectedVersion: tProdRevokeVer,
+          expectedPlanVersion: 1,
+          changeSummary: '保留步骤框架但作废已授权审批',
+          reuseStepKeys: ['s1'],
+          invalidateAllPendingApprovals: true,
+          idempotencyKey: `replan-revoke-active:${randomUUID()}`,
+        });
+        expect(replanRevokeRes.result.invalidatedApprovalIds).toContain(revokeApprRow.id);
+
+        const revokedActiveRow = (
+          await pool.query<{ status: string }>('SELECT status FROM opc.approval WHERE id = $1', [
+            revokeApprRow.id,
+          ])
+        ).rows[0]!;
+        expect(revokedActiveRow.status).toBe('REVOKED');
+
+        // Now run fresh runtime tick: wait wakes s1 via action.approved, harness sees REVOKED/CANCELLED, skips dispatch!
+        const rtRevoke2 = new OpcServerBackgroundRuntime({
+          pool,
+          bus: new CommandBus(pool),
+          artifactStore,
+          modelGateway: revokeGateway,
+          mcpGateway,
+          actionAdapter: revokeAdapter,
+          options: { enabled: true, autoStart: false },
+        });
+        const rTick2 = await rtRevoke2.tick();
+        expect(rTick2.errors).toEqual([]);
+        expect(rTick2.wokenWaits).toBeGreaterThanOrEqual(1);
+        expect(rTick2.executedSteps).toBe(1);
+        expect(revokeModelCalls).toBe(2);
+        expect(revokeDispatchedKeys).toEqual([]);
+
+        const revokeStepAfter = (
+          await pool.query<{ status: string }>(
+            'SELECT status FROM opc.step WHERE company_id = $1 AND id = $2',
+            [co.companyId, revokeStepId],
+          )
+        ).rows[0]!;
+        expect(revokeStepAfter.status).toBe('VERIFYING');
+
         const revokedAttempts = await pool.query<{ c: string }>(
           'SELECT COUNT(*) AS c FROM opc.dispatch_attempt WHERE company_id = $1 AND action_intent_id = $2',
-          [co.companyId, revokePrep.result.actionIntentId],
+          [co.companyId, revokeIntentRow.id],
         );
         expect(Number(revokedAttempts.rows[0]!.c)).toBe(0);
+        const revokedEffects = await pool.query<{ c: string }>(
+          'SELECT COUNT(*) AS c FROM opc.external_effect WHERE company_id = $1 AND action_intent_id = $2',
+          [co.companyId, revokeIntentRow.id],
+        );
+        expect(Number(revokedEffects.rows[0]!.c)).toBe(0);
 
-        // (f) Receipt-backed HTTP replan idempotency (even with post-commit chat note deleted),
-        // conflicting retry rejection (409 IDEMPOTENCY_CONFLICT), AND tampered revisionId rejection (409 CONFLICT_CAS)
+        // (f) Mandatory revisionId fail-closed guard, strict presence checks (newAcceptanceCriteria / dependsOnStepKeys),
+        // criteria preservation + inferred step_dependency, receipt-backed HTTP replan idempotency, and tampered revisionId rejection
         const tHttpReplan = await createTask(bus, {
           companyId: co.companyId,
           actorPrincipalId: co.founderPrincipalId,
           idempotencyKey: `t-http-replan:${randomUUID()}`,
           title: 'HTTP Replan Idempotency Task',
-          steps: [{ stepKey: 's1', title: '初版步骤', executionTier: 'T1' }],
+          acceptanceCriteria: ['必须保留既有验收标准A', '必须保留既有验收标准B'],
+          steps: [
+            {
+              stepKey: 's1',
+              title: '初版基础去重步骤',
+              executionTier: 'T0',
+              capabilityRef: 'text.dedupe_lines',
+              input: { arguments: { text: 'alpha\nalpha\nbeta' } },
+            },
+            {
+              stepKey: 's2',
+              title: '待替换初版分析步骤',
+              executionTier: 'T1',
+              dependsOnStepKeys: ['s1'],
+            },
+          ],
         });
         await transitionTask(bus, {
           companyId: co.companyId,
@@ -2210,13 +2371,175 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
           idempotencyKey: `t-http-replan-ready:${randomUUID()}`,
         });
 
+        // Complete & verify s1 -> s1 becomes SUCCEEDED, task is ACTIVE (version = 3)
+        const httpS1Id = tHttpReplan.result.steps.find((s) => s.stepKey === 's1')!.stepId;
+        const httpS1Claim = await claimStep(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: workerSvc.result.principalId,
+          stepId: httpS1Id,
+          idempotencyKey: `t-http-replan-s1-claim:${randomUUID()}`,
+        });
+        const httpS1Submit = await submitStepOutcome(bus, {
+          kind: 'submit_result',
+          companyId: co.companyId,
+          actorPrincipalId: workerSvc.result.principalId,
+          taskId: tHttpReplan.result.taskId,
+          stepId: httpS1Id,
+          runId: httpS1Claim.result.runId,
+          leaseId: httpS1Claim.result.leaseId,
+          fencingEpoch: httpS1Claim.result.fencingEpoch,
+          idempotencyKey: `t-http-replan-s1-submit:${randomUUID()}`,
+          output: {
+            tier: 'T0',
+            toolName: 'text.dedupe_lines',
+            result: { lines: ['alpha', 'beta'] },
+          },
+        });
+        if (httpS1Submit.result.kind !== 'submit_result') {
+          throw new Error(`Expected submit_result outcome, got ${httpS1Submit.result.kind}`);
+        }
+        await verifyStep(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: co.founderPrincipalId,
+          stepId: httpS1Id,
+          expectedResultId: httpS1Submit.result.stepResultId,
+          verdict: 'PASS',
+          evidenceRef: 'founder:s1-pass',
+          idempotencyKey: `t-http-replan-s1-verify:${randomUUID()}`,
+        });
+
+        // Calling /replan WITHOUT revisionId MUST fail closed with 403/409 SEPARATION_OF_DUTIES_VIOLATION
+        const missingRevReplan = await app.inject({
+          method: 'POST',
+          url: `/api/founder-desk/tasks/${tHttpReplan.result.taskId}/replan`,
+          headers: { authorization: `Bearer ${co.founderToken}` },
+          payload: {
+            expectedVersion: 3,
+            expectedPlanVersion: 1,
+            changeSummary: '未经协调者提案的直接变更',
+            reuseStepKeys: ['s1'],
+            cancelStepKeys: ['s2'],
+            addSteps: [{ title: '新增汇总步骤', intensity: 'light' }],
+            idempotencyKey: `missing-rev:${randomUUID()}`,
+          },
+        });
+        expect([403, 409]).toContain(missingRevReplan.statusCode);
+        expect((missingRevReplan.json() as { error?: { code?: string } }).error?.code).toBe(
+          'SEPARATION_OF_DUTIES_VIOLATION',
+        );
+
+        // Open task thread & obtain a real persisted revisionId via POST /api/founder-desk/chat
+        const openHttpReplanThreadRes = await app.inject({
+          method: 'POST',
+          url: '/api/founder-desk/threads',
+          headers: { authorization: `Bearer ${co.founderToken}` },
+          payload: {
+            kind: 'task',
+            taskId: tHttpReplan.result.taskId,
+          },
+        });
+        expect(openHttpReplanThreadRes.statusCode).toBe(200);
+        const httpReplanThreadId = (
+          openHttpReplanThreadRes.json() as { thread: { threadId: string } }
+        ).thread.threadId;
+
+        const httpRevChat = await app.inject({
+          method: 'POST',
+          url: '/api/founder-desk/chat',
+          headers: { authorization: `Bearer ${co.founderToken}` },
+          payload: {
+            requestId: randomUUID(),
+            threadId: httpReplanThreadId,
+            messages: [{ role: 'user', content: 'TRIGGER_HTTP_REPLAN_REVISION' }],
+          },
+        });
+        expect(httpRevChat.statusCode).toBe(200);
+        const httpRevJson = httpRevChat.json() as {
+          mode: string;
+          planRevision?: {
+            revisionId: string;
+            baseTaskVersion: number;
+            basePlanVersion: number;
+            summary: string;
+            newAcceptanceCriteria?: unknown;
+            reuseStepKeys: string[];
+            cancelStepKeys: string[];
+            supersedeStepKeys: string[];
+            willInvalidateApprovals?: boolean;
+            addSteps: Array<Record<string, unknown>>;
+          };
+        };
+        expect(httpRevJson.mode).toBe('plan_revision');
+        const persistedHttpRev = httpRevJson.planRevision!;
+        expect(typeof persistedHttpRev.revisionId).toBe('string');
+        expect(persistedHttpRev.newAcceptanceCriteria).toBeUndefined();
+        expect(persistedHttpRev.addSteps[0]?.['dependsOnStepKeys']).toBeUndefined();
+        expect(persistedHttpRev.addSteps[0]?.['dependsOnStepIndexes']).toBeUndefined();
+
+        // Tampered newAcceptanceCriteria: [] when stored revision omitted it -> 409 CONFLICT_CAS
+        const tamperedEmptyAcReplan = await app.inject({
+          method: 'POST',
+          url: `/api/founder-desk/tasks/${tHttpReplan.result.taskId}/replan`,
+          headers: { authorization: `Bearer ${co.founderToken}` },
+          payload: {
+            expectedVersion: persistedHttpRev.baseTaskVersion,
+            expectedPlanVersion: persistedHttpRev.basePlanVersion,
+            revisionId: persistedHttpRev.revisionId,
+            changeSummary: persistedHttpRev.summary,
+            newAcceptanceCriteria: [],
+            reuseStepKeys: persistedHttpRev.reuseStepKeys,
+            cancelStepKeys: persistedHttpRev.cancelStepKeys,
+            supersedeStepKeys: persistedHttpRev.supersedeStepKeys,
+            addSteps: persistedHttpRev.addSteps,
+            idempotencyKey: `tampered-empty-ac:${randomUUID()}`,
+          },
+        });
+        expect(tamperedEmptyAcReplan.statusCode).toBe(409);
+        expect((tamperedEmptyAcReplan.json() as { error?: { code?: string } }).error?.code).toBe(
+          'CONFLICT_CAS',
+        );
+
+        // Tampered dependsOnStepKeys: [] on addSteps[0] when stored revision omitted it -> 409 CONFLICT_CAS
+        const tamperedEmptyDepsReplan = await app.inject({
+          method: 'POST',
+          url: `/api/founder-desk/tasks/${tHttpReplan.result.taskId}/replan`,
+          headers: { authorization: `Bearer ${co.founderToken}` },
+          payload: {
+            expectedVersion: persistedHttpRev.baseTaskVersion,
+            expectedPlanVersion: persistedHttpRev.basePlanVersion,
+            revisionId: persistedHttpRev.revisionId,
+            changeSummary: persistedHttpRev.summary,
+            reuseStepKeys: persistedHttpRev.reuseStepKeys,
+            cancelStepKeys: persistedHttpRev.cancelStepKeys,
+            supersedeStepKeys: persistedHttpRev.supersedeStepKeys,
+            addSteps: [
+              {
+                ...persistedHttpRev.addSteps[0]!,
+                dependsOnStepKeys: [],
+              },
+            ],
+            idempotencyKey: `tampered-empty-deps:${randomUUID()}`,
+          },
+        });
+        expect(tamperedEmptyDepsReplan.statusCode).toBe(409);
+        expect((tamperedEmptyDepsReplan.json() as { error?: { code?: string } }).error?.code).toBe(
+          'CONFLICT_CAS',
+        );
+
+        // Exact matching revisionId payload with fixedReplanIdemKey -> 200, preserves existing criteria & infers dependency on s1
         const fixedReplanIdemKey = `http-replan-idem:${randomUUID()}`;
         const replanPayload = {
-          expectedVersion: 2,
-          expectedPlanVersion: 1,
-          changeSummary: '追加汇总步骤',
-          reuseStepKeys: ['s1'],
-          addSteps: [{ title: '新增汇总步骤', intensity: 'light' }],
+          expectedVersion: persistedHttpRev.baseTaskVersion,
+          expectedPlanVersion: persistedHttpRev.basePlanVersion,
+          revisionId: persistedHttpRev.revisionId,
+          changeSummary: persistedHttpRev.summary,
+          reuseStepKeys: persistedHttpRev.reuseStepKeys,
+          cancelStepKeys: persistedHttpRev.cancelStepKeys,
+          supersedeStepKeys: persistedHttpRev.supersedeStepKeys,
+          addSteps: persistedHttpRev.addSteps,
+          ...(persistedHttpRev.willInvalidateApprovals
+            ? { invalidateAllPendingApprovals: true }
+            : {}),
           idempotencyKey: fixedReplanIdemKey,
         };
         const firstReplan = await app.inject({
@@ -2226,13 +2549,44 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
           payload: replanPayload,
         });
         expect(firstReplan.statusCode).toBe(200);
-        const firstReplanBody = firstReplan.json() as { planVersion: number; status: string; addedStepKeys: string[] };
+        const firstReplanBody = firstReplan.json() as {
+          planVersion: number;
+          status: string;
+          addedStepKeys: string[];
+        };
         expect(firstReplanBody).toMatchObject({
           planVersion: 2,
-          status: 'READY',
+          status: 'ACTIVE',
         });
+        expect(firstReplanBody.addedStepKeys).toHaveLength(1);
 
-        // Delete the post-commit system note row BEFORE retry to prove replay relies on atomic opc.command_receipt digest
+        // Assert existing acceptanceCriteria survived apply verbatim
+        const taskAfterReplanRow = (
+          await pool.query<{ acceptance_criteria: unknown }>(
+            'SELECT acceptance_criteria FROM opc.task WHERE company_id = $1 AND id = $2',
+            [co.companyId, tHttpReplan.result.taskId],
+          )
+        ).rows[0]!;
+        expect(taskAfterReplanRow.acceptance_criteria).toEqual([
+          '必须保留既有验收标准A',
+          '必须保留既有验收标准B',
+        ]);
+
+        // Assert inferred dependency links the newly added step to reused SUCCEEDED upstream step s1
+        const addedStepRow = (
+          await pool.query<{ id: string }>(
+            'SELECT id FROM opc.step WHERE company_id = $1 AND task_id = $2 AND step_key = $3',
+            [co.companyId, tHttpReplan.result.taskId, firstReplanBody.addedStepKeys[0]!],
+          )
+        ).rows[0]!;
+        const inferredDepRows = await pool.query<{ depends_on_step_id: string }>(
+          'SELECT depends_on_step_id FROM opc.step_dependency WHERE company_id = $1 AND task_id = $2 AND step_id = $3',
+          [co.companyId, tHttpReplan.result.taskId, addedStepRow.id],
+        );
+        expect(inferredDepRows.rows.map((r) => r.depends_on_step_id)).toContain(httpS1Id);
+
+        // Delete ONLY the post-commit system note row BEFORE retry to prove replay relies on atomic opc.command_receipt digest
+        // (preserving the persisted planRevision proposal message!)
         const deletedReplanNotes = await pool.query(
           `DELETE FROM opc.conversation_message cm
            USING opc.conversation_thread ct
@@ -2241,7 +2595,8 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
              AND ct.id = cm.thread_id
              AND ct.task_id = $2
              AND cm.role = 'assistant'
-             AND cm.mode = 'plan_revision'`,
+             AND cm.mode = 'plan_revision'
+             AND cm.meta_json ? 'replanRequestDigest'`,
           [co.companyId, tHttpReplan.result.taskId],
         );
         expect(deletedReplanNotes.rowCount).toBeGreaterThanOrEqual(1);
@@ -2253,14 +2608,18 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
           payload: replanPayload,
         });
         expect(retryReplan.statusCode).toBe(200);
-        const retryReplanBody = retryReplan.json() as { planVersion: number; status: string; addedStepKeys: string[] };
+        const retryReplanBody = retryReplan.json() as {
+          planVersion: number;
+          status: string;
+          addedStepKeys: string[];
+        };
         expect(retryReplanBody).toMatchObject({
           planVersion: 2,
-          status: 'READY',
+          status: 'ACTIVE',
           addedStepKeys: firstReplanBody.addedStepKeys,
         });
 
-        // Delete post-commit note again and retry with same idempotencyKey + DIFFERENT changeSummary -> 409 IDEMPOTENCY_CONFLICT
+        // Delete post-commit note again and retry with same revisionId + idempotencyKey + DIFFERENT changeSummary -> 409 CONFLICT_CAS (provenance check runs before receipt replay)
         await pool.query(
           `DELETE FROM opc.conversation_message cm
            USING opc.conversation_thread ct
@@ -2269,7 +2628,8 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
              AND ct.id = cm.thread_id
              AND ct.task_id = $2
              AND cm.role = 'assistant'
-             AND cm.mode = 'plan_revision'`,
+             AND cm.mode = 'plan_revision'
+             AND cm.meta_json ? 'replanRequestDigest'`,
           [co.companyId, tHttpReplan.result.taskId],
         );
         const conflictReplan = await app.inject({
@@ -2283,18 +2643,10 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
         });
         expect(conflictReplan.statusCode).toBe(409);
         expect((conflictReplan.json() as { error?: { code?: string } }).error?.code).toBe(
-          'IDEMPOTENCY_CONFLICT',
+          'CONFLICT_CAS',
         );
 
-        // Tampered revisionId check: persist a real plan_revision chat message, then alter payload fields -> 409 CONFLICT_CAS
-        const httpReplanThreadId = (
-          await pool.query<{ id: string }>(
-            `SELECT id FROM opc.conversation_thread
-             WHERE company_id = $1 AND kind = 'task' AND task_id = $2
-             LIMIT 1`,
-            [co.companyId, tHttpReplan.result.taskId],
-          )
-        ).rows[0]!.id;
+        // Tampered revisionId check: persist a new plan_revision chat message, then verify idempotencyKey conflict (409 IDEMPOTENCY_CONFLICT) & altered payload fields (409 CONFLICT_CAS)
         const tamperRevChat = await app.inject({
           method: 'POST',
           url: '/api/founder-desk/chat',
@@ -2320,6 +2672,25 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
         expect(tamperRevJson.mode).toBe('plan_revision');
         const persistedRev = tamperRevJson.planRevision!;
         expect(typeof persistedRev.revisionId).toBe('string');
+
+        const reusedIdemDifferentRev = await app.inject({
+          method: 'POST',
+          url: `/api/founder-desk/tasks/${tHttpReplan.result.taskId}/replan`,
+          headers: { authorization: `Bearer ${co.founderToken}` },
+          payload: {
+            expectedVersion: persistedRev.baseTaskVersion,
+            expectedPlanVersion: persistedRev.basePlanVersion,
+            revisionId: persistedRev.revisionId,
+            changeSummary: persistedRev.summary,
+            reuseStepKeys: persistedRev.reuseStepKeys,
+            addSteps: persistedRev.addSteps,
+            idempotencyKey: fixedReplanIdemKey,
+          },
+        });
+        expect(reusedIdemDifferentRev.statusCode).toBe(409);
+        expect((reusedIdemDifferentRev.json() as { error?: { code?: string } }).error?.code).toBe(
+          'IDEMPOTENCY_CONFLICT',
+        );
 
         const tamperedSummaryReplan = await app.inject({
           method: 'POST',
@@ -2576,6 +2947,562 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
       } finally {
         await app.close();
       }
+    });
+  }, 90_000);
+
+  it('Batch 1 F-001: Kernel unified T0 tool registry rejects unregistered math.sum and enforces extraT0ToolValidators across createTask & replanTask', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const bus = new CommandBus(pool);
+      const co = await bootstrapCompany(pool, {
+        companyName: 'Unified T0 Registry Co',
+        founderName: 'Founder Lin',
+        capMicroUsd: microUsd(50_000_000n),
+        quotaPolicy: { maxAgents: 4, maxRequests: 4, maxQueued: 8, maxWaitMs: 10_000 },
+        idempotencyKey: `boot-f001:${randomUUID()}`,
+      });
+      const proposerSvc = await createPrincipal(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `f001-proposer:${randomUUID()}`,
+        kind: 'service',
+        name: 'F001 Replan Proposer',
+        permissions: ['org.request.route'],
+      });
+
+      // 1. Direct kernel createTask with removed legacy tool math.sum (NO extraT0ToolValidators) -> VALIDATION_ERROR
+      await expect(
+        createTask(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: co.founderPrincipalId,
+          idempotencyKey: `f001-create-math:${randomUUID()}`,
+          title: 'Unregistered math.sum createTask',
+          steps: [
+            {
+              stepKey: 's_math',
+              title: 'Compute sum',
+              executionTier: 'T0',
+              capabilityRef: 'math.sum',
+              input: { numbers: [1, 2, 3] },
+            },
+          ],
+        }),
+      ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+
+      // 2. Direct kernel replanTask adding math.sum (NO extraT0ToolValidators) -> VALIDATION_ERROR
+      const baseTask = await createTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `f001-base-task:${randomUUID()}`,
+        title: 'Base T0 Task for Replan',
+        steps: [
+          {
+            stepKey: 's1',
+            title: 'Dedupe lines',
+            executionTier: 'T0',
+            capabilityRef: 'text.dedupe_lines',
+            input: { text: 'line1\nline1\nline2' },
+          },
+        ],
+      });
+
+      await expect(
+        replanTask(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: co.founderPrincipalId,
+          proposerPrincipalId: proposerSvc.result.principalId,
+          taskId: baseTask.result.taskId,
+          expectedVersion: baseTask.result.version,
+          expectedPlanVersion: baseTask.result.planVersion,
+          changeSummary: 'Try adding unregistered math.sum step',
+          reuseStepKeys: ['s1'],
+          addSteps: [
+            {
+              stepKey: 's_math_replan',
+              title: 'Replan sum',
+              executionTier: 'T0',
+              capabilityRef: 'math.sum',
+              input: { numbers: [1, 2, 3] },
+            },
+          ],
+          idempotencyKey: `f001-replan-math:${randomUUID()}`,
+        }),
+      ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+
+      // 3. Custom T0 tool with extraT0ToolValidators: invalid args rejected, valid args succeed across createTask & replanTask
+      const customValidators: T0ToolValidatorRegistry = new Map([
+        [
+          'custom.echo',
+          (args, context) => {
+            if (typeof args['message'] !== 'string' || args['message'].trim().length === 0) {
+              throw new OpcError(
+                'VALIDATION_ERROR',
+                `T0 step "${context.stepKey}" (${context.toolName}) requires non-empty string "message"`,
+              );
+            }
+          },
+        ],
+      ]);
+
+      await expect(
+        createTask(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: co.founderPrincipalId,
+          idempotencyKey: `f001-create-custom-bad:${randomUUID()}`,
+          title: 'Custom Echo Invalid Args',
+          extraT0ToolValidators: customValidators,
+          steps: [
+            {
+              stepKey: 's_echo_bad',
+              title: 'Echo bad',
+              executionTier: 'T0',
+              capabilityRef: 'custom.echo',
+              input: { wrong: 1 },
+            },
+          ],
+        }),
+      ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+
+      const customCreateOk = await createTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `f001-create-custom-ok:${randomUUID()}`,
+        title: 'Custom Echo Valid Args',
+        extraT0ToolValidators: customValidators,
+        steps: [
+          {
+            stepKey: 's_echo_ok',
+            title: 'Echo ok',
+            executionTier: 'T0',
+            capabilityRef: 'custom.echo',
+            input: { message: 'hello' },
+          },
+        ],
+      });
+      expect(customCreateOk.result.steps[0]!.capabilityRef).toBe('custom.echo');
+
+      await expect(
+        replanTask(bus, {
+          companyId: co.companyId,
+          actorPrincipalId: co.founderPrincipalId,
+          proposerPrincipalId: proposerSvc.result.principalId,
+          taskId: baseTask.result.taskId,
+          expectedVersion: baseTask.result.version,
+          expectedPlanVersion: baseTask.result.planVersion,
+          changeSummary: 'Invalid custom.echo args on replan',
+          reuseStepKeys: ['s1'],
+          extraT0ToolValidators: customValidators,
+          addSteps: [
+            {
+              stepKey: 's_echo_replan_bad',
+              title: 'Echo replan bad',
+              executionTier: 'T0',
+              capabilityRef: 'custom.echo',
+              input: { wrong: 1 },
+            },
+          ],
+          idempotencyKey: `f001-replan-custom-bad:${randomUUID()}`,
+        }),
+      ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+
+      const customReplanOk = await replanTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        proposerPrincipalId: proposerSvc.result.principalId,
+        taskId: baseTask.result.taskId,
+        expectedVersion: baseTask.result.version,
+        expectedPlanVersion: baseTask.result.planVersion,
+        changeSummary: 'Valid custom.echo args on replan',
+        reuseStepKeys: ['s1'],
+        extraT0ToolValidators: customValidators,
+        addSteps: [
+          {
+            stepKey: 's_echo_replan_ok',
+            title: 'Echo replan ok',
+            executionTier: 'T0',
+            capabilityRef: 'custom.echo',
+            input: { message: 'hello' },
+          },
+        ],
+        idempotencyKey: `f001-replan-custom-ok:${randomUUID()}`,
+      });
+      expect(customReplanOk.result.planVersion).toBe(2);
+      expect(customReplanOk.result.addedStepKeys).toEqual(['s_echo_replan_ok']);
+    });
+  }, 60_000);
+
+  it('Batch 2 F-008: Cognitive strategy exact model match enforces live requiredProfileCapabilities (json_mode & tool_calls) through OpcServerBackgroundRuntime.tick()', async () => {
+    await withIsolatedTestDb(REPO_MIGRATIONS_DIR, async (pool) => {
+      const bus = new CommandBus(pool);
+      const artifactStore = new LocalArtifactStore(join(tempRoot, `f008-${randomUUID()}`));
+
+      const co = await bootstrapCompany(pool, {
+        companyName: 'Cognitive Capability Match Co',
+        founderName: 'Founder Gao',
+        capMicroUsd: microUsd(200_000_000n),
+        quotaPolicy: { maxAgents: 8, maxRequests: 10, maxQueued: 20, maxWaitMs: 10_000 },
+        idempotencyKey: `boot-f008:${randomUUID()}`,
+      });
+      await createPrincipal(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `f008-worker:${randomUUID()}`,
+        kind: 'service',
+        name: 'Cognitive Strategy Worker',
+        permissions: [
+          'org.request.route',
+          'usage.settle',
+          'action.reconcile',
+          'step.claim',
+          'step.result.submit',
+          'view.query',
+          'strategy.select',
+        ],
+        issueApiToken: true,
+      });
+      const env = await openEnvelope(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `f008-env:${randomUUID()}`,
+        accountId: co.budgetAccountId,
+        label: 'F008 Operating Envelope',
+        capMicroUsd: microUsd(50_000_000n),
+      });
+      await pool.query(
+        `INSERT INTO opc.provider_account (company_id, id, provider_name, account_fingerprint, credential_ref, status)
+         VALUES ($1, $2, 'magpie', $3, 'env://OPC_MODEL_API_KEY', 'ACTIVE')`,
+        [co.companyId, randomUUID(), `magpie:${co.companyId}`],
+      );
+
+      const shaHex = (tag: string): string => createHash('sha256').update(tag).digest('hex');
+      const expId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.experiment (
+           company_id, id, name, status, protocol_hash, dataset_ref, holdout_hash, rubric_hash, created_by_principal_id
+         ) VALUES ($1, $2, 'F008 Strategy Holdout', 'COMPLETED', $3, 'ds://holdout', $4, $5, $6)`,
+        [
+          co.companyId,
+          expId,
+          shaHex('f008-proto'),
+          shaHex('f008-holdout'),
+          shaHex('f008-rubric'),
+          co.founderPrincipalId,
+        ],
+      );
+
+      const insertActiveStrategy = async (domain: string): Promise<void> => {
+        await pool.query(
+          `INSERT INTO opc.cognitive_strategy_profile (
+             id, company_id, name, domain, tier, model_ref, deterministic_program_ref,
+             rag_config_json, capabilities_json, cost_profile_json,
+             verification_tier, reasoning_effort, data_residency,
+             quality_lower_bound_bps, fit_score_bps, status, experiment_id, approved_by_principal_id
+           ) VALUES (
+             $1, $2, $3, $4, 'T1', 'cog-preferred-model', NULL,
+             $5::jsonb, $6::jsonb, $7::jsonb,
+             'deterministic', 'none', 'us-east-1',
+             9200, 8800, 'ACTIVE', $8, $9
+           )`,
+          [
+            randomUUID(),
+            co.companyId,
+            `strat-${domain}`,
+            domain,
+            JSON.stringify({ topK: 4 }),
+            JSON.stringify({
+              allowedResidencies: ['us-east-1', 'local'],
+              supportedModalities: ['text'],
+              supportsStructuredOutput: true,
+              supportsTools: true,
+              supportsReasoningEffort: false,
+              versionPinned: true,
+            }),
+            JSON.stringify({
+              inferenceCostMicroUsd: '500',
+              retrievalCostMicroUsd: '0',
+              toolCostMicroUsd: '0',
+              verificationCostMicroUsd: '0',
+              reworkProbUpperBps: 0,
+              reworkCostMicroUsd: '0',
+              delayLossMicroUsd: '0',
+              scarceQuotaOpportunityCostMicroUsd: '0',
+              tailLatencyMs: 500,
+            }),
+            expId,
+            co.founderPrincipalId,
+          ],
+        );
+      };
+
+      const mcpGateway = new ManagedMcpGateway();
+      const makeObservableGateway = (
+        models: ReadonlyArray<{
+          readonly modelId: string;
+          readonly supportsJsonMode: boolean;
+          readonly supportsToolCalls: boolean;
+        }>,
+        invokedModels: string[],
+      ): ModelGatewayPort => ({
+        describe: () => ({
+          providerId: 'mock-cog',
+          modelId: models[0]!.modelId,
+          supportsStreaming: true,
+          supportsToolCalls: true,
+          supportsJsonMode: true,
+          maxContextTokens: 128_000,
+          maxOutputTokens: 4_096,
+        }),
+        listModels: () =>
+          models.map((m) => ({
+            providerId: 'mock-cog',
+            modelId: m.modelId,
+            supportsStreaming: true,
+            supportsToolCalls: m.supportsToolCalls,
+            supportsJsonMode: m.supportsJsonMode,
+            maxContextTokens: 128_000,
+            maxOutputTokens: 4_096,
+          })),
+        async *invokeStream(req: ModelInvokeRequest): AsyncIterable<ModelStreamEvent> {
+          invokedModels.push(req.model ?? '(unset)');
+          const json = JSON.stringify({
+            type: 'complete',
+            summary: `Executed on ${req.model ?? 'default'}`,
+            outputText: `Completed using ${req.model ?? 'default'}`,
+          });
+          yield { type: 'chunk', delta: json, index: 0 };
+          yield {
+            type: 'done',
+            finishReason: 'stop',
+            fullText: json,
+            usage: { inputTokens: 80, outputTokens: 40, costMicroUsd: nonNegativeMicroUsd(100n) },
+            usageReported: true,
+          };
+        },
+      });
+
+      const readDiagStrategy = async (stepId: string): Promise<Record<string, unknown>> =>
+        (
+          await pool.query<{ strategy_json: Record<string, unknown> }>(
+            `SELECT strategy_json
+             FROM opc.step_execution_diagnostic
+             WHERE company_id = $1 AND step_id = $2
+             ORDER BY created_at DESC
+             LIMIT 1`,
+            [co.companyId, stepId],
+          )
+        ).rows[0]!.strategy_json;
+
+      // Case 1: Compatible exact match -> cognitive strategy overrides static winner ('cheap-static-model') with 'cog-preferred-model'
+      await insertActiveStrategy('cog-cap-ok');
+      const invokedCase1: string[] = [];
+      const profilesCase1: ExecutionProfileCandidate[] = [
+        {
+          profileId: 'a-cheap-static',
+          supportedTiers: ['T1', 'T2', 'T3', 'T4', 'T5'],
+          modelId: 'cheap-static-model',
+          providerId: 'mock-cog',
+          dataRegions: ['us-east-1', 'local'],
+          capabilities: ['streaming', 'json_mode', 'tool_calls'],
+          maxSensitivity: 'confidential',
+          qualityScore: 98,
+          expectedLatencyMs: 200,
+          expectedModelCostMicroUsd: microUsd(1_000n),
+        },
+        {
+          profileId: 'b-cog-preferred',
+          supportedTiers: ['T1', 'T2', 'T3', 'T4', 'T5'],
+          modelId: 'cog-preferred-model',
+          providerId: 'mock-cog',
+          dataRegions: ['us-east-1', 'local'],
+          capabilities: ['streaming', 'json_mode', 'tool_calls'],
+          maxSensitivity: 'confidential',
+          qualityScore: 80,
+          expectedLatencyMs: 500,
+          expectedModelCostMicroUsd: microUsd(1_000n),
+        },
+      ];
+      const rtCase1 = new OpcServerBackgroundRuntime({
+        pool,
+        bus,
+        artifactStore,
+        modelGateway: makeObservableGateway(
+          [
+            { modelId: 'cheap-static-model', supportsJsonMode: true, supportsToolCalls: true },
+            { modelId: 'cog-preferred-model', supportsJsonMode: true, supportsToolCalls: true },
+          ],
+          invokedCase1,
+        ),
+        mcpGateway,
+        options: { enabled: true, autoStart: false, profileCandidates: profilesCase1 },
+      });
+      const tCase1 = await createTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        businessScope: 'cog-cap-ok',
+        idempotencyKey: `f008-t1:${randomUUID()}`,
+        title: 'Cognitive Compatible Exact Match',
+        envelopeId: env.result.envelopeId,
+        steps: [{ stepKey: 's1', title: 'Run compatible strategy', executionTier: 'T1' }],
+      });
+      await transitionTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        taskId: tCase1.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: `f008-t1-ready:${randomUUID()}`,
+      });
+      const tickCase1 = await rtCase1.tick();
+      expect(tickCase1.errors).toEqual([]);
+      expect(tickCase1.executedSteps).toBe(1);
+      expect(invokedCase1).toEqual(['cog-preferred-model']);
+      const diagCase1 = await readDiagStrategy(tCase1.result.steps[0]!.stepId);
+      expect(diagCase1['cognitiveApplied']).toBe(true);
+      expect(diagCase1['executedModelId']).toBe('cog-preferred-model');
+
+      // Case 2: Incompatible exact match (missing json_mode) -> falls back to 'fallback-capable-model'
+      await insertActiveStrategy('cog-cap-no-json');
+      const invokedCase2: string[] = [];
+      const profilesCase2: ExecutionProfileCandidate[] = [
+        {
+          profileId: 'a-cog-no-json',
+          supportedTiers: ['T1', 'T2', 'T3', 'T4', 'T5'],
+          modelId: 'cog-preferred-model',
+          providerId: 'mock-cog',
+          dataRegions: ['us-east-1', 'local'],
+          capabilities: ['streaming'],
+          maxSensitivity: 'confidential',
+          qualityScore: 99,
+          expectedLatencyMs: 200,
+          expectedModelCostMicroUsd: microUsd(1_000n),
+        },
+        {
+          profileId: 'b-fallback-capable',
+          supportedTiers: ['T1', 'T2', 'T3', 'T4', 'T5'],
+          modelId: 'fallback-capable-model',
+          providerId: 'mock-cog',
+          dataRegions: ['us-east-1', 'local'],
+          capabilities: ['streaming', 'json_mode', 'tool_calls'],
+          maxSensitivity: 'confidential',
+          qualityScore: 90,
+          expectedLatencyMs: 400,
+          expectedModelCostMicroUsd: microUsd(1_000n),
+        },
+      ];
+      const rtCase2 = new OpcServerBackgroundRuntime({
+        pool,
+        bus,
+        artifactStore,
+        modelGateway: makeObservableGateway(
+          [
+            { modelId: 'cog-preferred-model', supportsJsonMode: false, supportsToolCalls: false },
+            { modelId: 'fallback-capable-model', supportsJsonMode: true, supportsToolCalls: true },
+          ],
+          invokedCase2,
+        ),
+        mcpGateway,
+        options: { enabled: true, autoStart: false, profileCandidates: profilesCase2 },
+      });
+      const tCase2 = await createTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        businessScope: 'cog-cap-no-json',
+        idempotencyKey: `f008-t2:${randomUUID()}`,
+        title: 'Cognitive Missing json_mode Match',
+        envelopeId: env.result.envelopeId,
+        steps: [{ stepKey: 's1', title: 'Run no-json fallback', executionTier: 'T1' }],
+      });
+      await transitionTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        taskId: tCase2.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: `f008-t2-ready:${randomUUID()}`,
+      });
+      const tickCase2 = await rtCase2.tick();
+      expect(tickCase2.errors).toEqual([]);
+      expect(tickCase2.executedSteps).toBe(1);
+      expect(invokedCase2).toEqual(['fallback-capable-model']);
+      const diagCase2 = await readDiagStrategy(tCase2.result.steps[0]!.stepId);
+      expect(diagCase2['cognitiveApplied']).toBe(false);
+      expect(diagCase2['fallbackReason']).toBe('cognitive_profile_incompatible_with_live_constraints');
+      expect(diagCase2['executedModelId']).toBe('fallback-capable-model');
+
+      // Case 3: Incompatible exact match (missing tool_calls when step requires live MCP tools) -> falls back to 'fallback-tools-model'
+      await insertActiveStrategy('cog-cap-no-tools');
+      const invokedCase3: string[] = [];
+      const profilesCase3: ExecutionProfileCandidate[] = [
+        {
+          profileId: 'a-cog-no-tools',
+          supportedTiers: ['T1', 'T2', 'T3', 'T4', 'T5'],
+          modelId: 'cog-preferred-model',
+          providerId: 'mock-cog',
+          dataRegions: ['us-east-1', 'local'],
+          capabilities: ['streaming', 'json_mode'],
+          maxSensitivity: 'confidential',
+          qualityScore: 99,
+          expectedLatencyMs: 200,
+          expectedModelCostMicroUsd: microUsd(1_000n),
+        },
+        {
+          profileId: 'b-fallback-tools',
+          supportedTiers: ['T1', 'T2', 'T3', 'T4', 'T5'],
+          modelId: 'fallback-tools-model',
+          providerId: 'mock-cog',
+          dataRegions: ['us-east-1', 'local'],
+          capabilities: ['streaming', 'json_mode', 'tool_calls'],
+          maxSensitivity: 'confidential',
+          qualityScore: 90,
+          expectedLatencyMs: 400,
+          expectedModelCostMicroUsd: microUsd(1_000n),
+        },
+      ];
+      const rtCase3 = new OpcServerBackgroundRuntime({
+        pool,
+        bus,
+        artifactStore,
+        modelGateway: makeObservableGateway(
+          [
+            { modelId: 'cog-preferred-model', supportsJsonMode: true, supportsToolCalls: false },
+            { modelId: 'fallback-tools-model', supportsJsonMode: true, supportsToolCalls: true },
+          ],
+          invokedCase3,
+        ),
+        mcpGateway,
+        options: { enabled: true, autoStart: false, profileCandidates: profilesCase3 },
+      });
+      const tCase3 = await createTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        businessScope: 'cog-cap-no-tools',
+        idempotencyKey: `f008-t3:${randomUUID()}`,
+        title: 'Cognitive Missing tool_calls Match',
+        envelopeId: env.result.envelopeId,
+        steps: [
+          {
+            stepKey: 's1',
+            title: 'Run tool-requiring step',
+            executionTier: 'T1',
+            requiredCapabilities: ['materials.list_and_read'],
+          },
+        ],
+      });
+      await transitionTask(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        taskId: tCase3.result.taskId,
+        targetStatus: 'READY',
+        expectedVersion: 1,
+        idempotencyKey: `f008-t3-ready:${randomUUID()}`,
+      });
+      const tickCase3 = await rtCase3.tick();
+      expect(tickCase3.errors).toEqual([]);
+      expect(tickCase3.executedSteps).toBe(1);
+      expect(invokedCase3).toEqual(['fallback-tools-model']);
+      const diagCase3 = await readDiagStrategy(tCase3.result.steps[0]!.stepId);
+      expect(diagCase3['cognitiveApplied']).toBe(false);
+      expect(diagCase3['fallbackReason']).toBe('cognitive_profile_incompatible_with_live_constraints');
+      expect(diagCase3['executedModelId']).toBe('fallback-tools-model');
     });
   }, 90_000);
 });

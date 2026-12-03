@@ -34,6 +34,7 @@ import {
   type CreateTaskStepInput,
   type ExecutionTier,
   type ReplanTaskResult,
+  type T0ToolArgValidator,
   type TaskStepView,
 } from '@opc/kernel';
 import {
@@ -57,6 +58,7 @@ import type { Pool, PoolClient } from 'pg';
 import { z } from 'zod';
 import { authenticateBearerRequest } from './auth.js';
 import {
+  buildLiveT0ToolValidatorRegistry,
   buildValidatedT0StepInput,
   checkPrincipalFounderDeskGrants,
   describeDeterministicCapabilityLabel,
@@ -3489,17 +3491,15 @@ export function registerFounderThreadsRoutes(
           [auth.companyId, body.sourceMessageId, existingRow.id],
         );
 
-        const extraAllowedT0Tools = liveCatalog.tools
-          .filter(
-            (t) =>
-              t.riskTier === 'T0' && t.idempotent !== false && !blockedCapSet.has(t.name),
-          )
-          .map((t) => t.name);
+        const extraT0ToolValidators = buildLiveT0ToolValidatorRegistry(
+          liveCatalog.tools,
+          blockedCapSet,
+        );
 
         return {
           row: existingRow,
           normalizedProposal,
-          extraAllowedT0Tools,
+          extraT0ToolValidators,
           parentTaskId,
           inheritedDeliverables,
           sourceMessageSeqNo: parseSafeIntColumn(srcMsgRow.seq_no, 'conversation_message.seq_no'),
@@ -3545,17 +3545,15 @@ export function registerFounderThreadsRoutes(
         [auth.companyId, body.sourceMessageId, dispatchId],
       );
 
-      const extraAllowedT0Tools = liveCatalog.tools
-        .filter(
-          (t) =>
-            t.riskTier === 'T0' && t.idempotent !== false && !blockedCapSet.has(t.name),
-        )
-        .map((t) => t.name);
+      const extraT0ToolValidators = buildLiveT0ToolValidatorRegistry(
+        liveCatalog.tools,
+        blockedCapSet,
+      );
 
       return {
         row: insertedRes.rows[0]!,
         normalizedProposal,
-        extraAllowedT0Tools,
+        extraT0ToolValidators,
         parentTaskId,
         inheritedDeliverables,
         sourceMessageSeqNo: parseSafeIntColumn(srcMsgRow.seq_no, 'conversation_message.seq_no'),
@@ -3601,8 +3599,8 @@ export function registerFounderThreadsRoutes(
             goal: normalizedProposal.goal,
             acceptanceCriteria: normalizedProposal.acceptanceCriteria,
             requireValidT0Binding: true,
-            ...(prepared.extraAllowedT0Tools.length > 0
-              ? { extraAllowedT0Tools: prepared.extraAllowedT0Tools }
+            ...(prepared.extraT0ToolValidators.size > 0
+              ? { extraT0ToolValidators: prepared.extraT0ToolValidators }
               : {}),
             metadata: {
               founderProposalDispatchId: dispatchRow.id,
@@ -4177,12 +4175,17 @@ export function registerFounderThreadsRoutes(
           revisionId: body.revisionId ?? null,
           changeSummary: body.changeSummary,
           newGoal: body.newGoal ?? null,
+          hasNewAcceptanceCriteria: body.newAcceptanceCriteria !== undefined,
           newAcceptanceCriteria: body.newAcceptanceCriteria ?? null,
           reuseStepKeys: normalizeStepKeysForDigest(body.reuseStepKeys),
           cancelStepKeys: normalizeStepKeysForDigest(body.cancelStepKeys),
           supersedeStepKeys: normalizeStepKeysForDigest(body.supersedeStepKeys),
           updateSteps: [],
-          addSteps: stripUndefinedForCanonical(body.addSteps ?? []),
+          addSteps: (body.addSteps ?? []).map((step) => ({
+            ...(stripUndefinedForCanonical(step) as Record<string, unknown>),
+            hasDependsOnStepKeys: step.dependsOnStepKeys !== undefined,
+            hasDependsOnStepIndexes: step.dependsOnStepIndexes !== undefined,
+          })),
           invalidateAllPendingApprovals: body.invalidateAllPendingApprovals === true,
         }),
         'utf8',
@@ -4202,20 +4205,38 @@ export function registerFounderThreadsRoutes(
         : [];
     const intArraysEqual = (a: readonly number[], b: readonly number[]): boolean =>
       a.length === b.length && a.every((v, idx) => v === b[idx]);
+    const hasOwnArray = (obj: Record<string, unknown>, key: string): boolean =>
+      Object.hasOwn(obj, key) && Array.isArray(obj[key]);
+
+    type ReplanAddStepInput = z.infer<typeof REPLAN_ADD_STEP_SCHEMA>;
+    interface CanonicalPlanRevision {
+      readonly expectedVersion: number;
+      readonly expectedPlanVersion: number;
+      readonly changeSummary: string;
+      readonly newGoal: string | null;
+      readonly newAcceptanceCriteria: readonly string[] | undefined;
+      readonly reuseStepKeys: readonly string[];
+      readonly cancelStepKeys: readonly string[];
+      readonly supersedeStepKeys: readonly string[];
+      readonly invalidateAllPendingApprovals: boolean;
+      readonly addSteps: readonly ReplanAddStepInput[];
+    }
 
     type ReplanPrepOutput =
       | {
           readonly kind: 'replay_via_bus';
           readonly proposerPrincipalId: PrincipalId;
+          readonly canonicalRevision: CanonicalPlanRevision;
           readonly finalReuseKeys: readonly string[];
           readonly finalCancelKeys: readonly string[];
           readonly finalSupersedeKeys: readonly string[];
           readonly compiledAddSteps: readonly CreateTaskStepInput[];
-          readonly extraAllowedT0Tools: readonly string[];
+          readonly extraT0ToolValidators: ReadonlyMap<string, T0ToolArgValidator>;
         }
       | {
           readonly kind: 'execute';
           readonly proposerPrincipalId: PrincipalId;
+          readonly canonicalRevision: CanonicalPlanRevision;
           readonly taskAcceptanceCriteria: readonly string[];
           readonly existingSteps: readonly {
             readonly id: string;
@@ -4287,6 +4308,14 @@ export function registerFounderThreadsRoutes(
           throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Task not found or access denied');
         }
 
+        if (body.revisionId === undefined) {
+          throw new OpcError(
+            'SEPARATION_OF_DUTIES_VIOLATION',
+            'Task replanning requires a persisted coordinator plan revisionId with an authenticated distinct proposer',
+            { taskId: targetTaskId },
+          );
+        }
+
         // Check persisted RouteOrgRequest receipt upfront so replay reconstructs deterministic
         // CommandBus inputs and verifies request_hash atomically inside CommandBus.execute.
         const receiptRow = (
@@ -4313,334 +4342,467 @@ export function registerFounderThreadsRoutes(
           );
         }
 
-        // Exact revision provenance enforcement when revisionId is supplied:
+        // Exact revision provenance enforcement (mandatory revisionId):
         // verify targetTaskId, baseTaskVersion, basePlanVersion, full operation equivalence,
         // and non-null distinct proposerPrincipalId directly from persisted meta_json->'planRevision'.
-        let revisionProposerId: PrincipalId | null = null;
-        if (body.revisionId !== undefined) {
-          const revRow = (
-            await tx.client.query<{ readonly plan_revision: unknown }>(
-              `SELECT cm.meta_json->'planRevision' AS plan_revision
-               FROM opc.conversation_message cm
-               JOIN opc.conversation_thread ct
-                 ON ct.company_id = cm.company_id
-                AND ct.id = cm.thread_id
-               WHERE cm.company_id = $1
-                 AND cm.role = 'assistant'
-                 AND cm.mode = 'plan_revision'
-                 AND cm.meta_json->'planRevision'->>'revisionId' = $2
-                 AND (
-                   (ct.kind = 'task' AND ct.task_id = $3)
-                   OR (
-                     ct.kind = 'inbox'
-                     AND ct.created_by_principal_id = $4
-                     AND cm.meta_json->'planRevision'->>'targetTaskId' = $3::text
-                   )
+        const revRow = (
+          await tx.client.query<{ readonly plan_revision: unknown }>(
+            `SELECT cm.meta_json->'planRevision' AS plan_revision
+             FROM opc.conversation_message cm
+             JOIN opc.conversation_thread ct
+               ON ct.company_id = cm.company_id
+              AND ct.id = cm.thread_id
+             WHERE cm.company_id = $1
+               AND cm.role = 'assistant'
+               AND cm.mode = 'plan_revision'
+               AND cm.meta_json->'planRevision'->>'revisionId' = $2
+               AND (
+                 (ct.kind = 'task' AND ct.task_id = $3)
+                 OR (
+                   ct.kind = 'inbox'
+                   AND ct.created_by_principal_id = $4
+                   AND cm.meta_json->'planRevision'->>'targetTaskId' = $3::text
                  )
-               ORDER BY cm.created_at DESC
-               LIMIT 1`,
-              [tx.companyId, body.revisionId, targetTaskId, auth.principalId],
-            )
-          ).rows[0];
-          if (revRow === undefined || !isRecord(revRow.plan_revision)) {
-            throw new OpcError(
-              'NOT_FOUND_OR_FORBIDDEN',
-              'Referenced plan revision was not found for this task',
-              { revisionId: body.revisionId, taskId: targetTaskId },
-            );
-          }
+               )
+             ORDER BY cm.created_at DESC
+             LIMIT 1`,
+            [tx.companyId, body.revisionId, targetTaskId, auth.principalId],
+          )
+        ).rows[0];
+        if (revRow === undefined || !isRecord(revRow.plan_revision)) {
+          throw new OpcError(
+            'NOT_FOUND_OR_FORBIDDEN',
+            'Referenced plan revision was not found for this task',
+            { revisionId: body.revisionId, taskId: targetTaskId },
+          );
+        }
 
-          const storedRev = revRow.plan_revision;
+        const storedRev = revRow.plan_revision;
+        if (
+          storedRev['revisionId'] !== body.revisionId ||
+          storedRev['targetTaskId'] !== targetTaskId
+        ) {
+          throw new OpcError(
+            'NOT_FOUND_OR_FORBIDDEN',
+            'Referenced plan revision does not belong to target task',
+            { revisionId: body.revisionId, taskId: targetTaskId },
+          );
+        }
+
+        const storedBaseTaskVer =
+          typeof storedRev['baseTaskVersion'] === 'number' &&
+          Number.isSafeInteger(storedRev['baseTaskVersion']) &&
+          storedRev['baseTaskVersion'] > 0
+            ? storedRev['baseTaskVersion']
+            : null;
+        const storedBasePlanVer =
+          typeof storedRev['basePlanVersion'] === 'number' &&
+          Number.isSafeInteger(storedRev['basePlanVersion']) &&
+          storedRev['basePlanVersion'] > 0
+            ? storedRev['basePlanVersion']
+            : null;
+        if (
+          storedBaseTaskVer === null ||
+          storedBasePlanVer === null ||
+          body.expectedVersion !== storedBaseTaskVer ||
+          body.expectedPlanVersion !== storedBasePlanVer
+        ) {
+          throw new OpcError(
+            'CONFLICT_CAS',
+            'Submitted expectedVersion or expectedPlanVersion does not match persisted plan revision',
+            {
+              revisionId: body.revisionId,
+              expectedVersion: body.expectedVersion,
+              baseTaskVersion: storedBaseTaskVer,
+              expectedPlanVersion: body.expectedPlanVersion,
+              basePlanVersion: storedBasePlanVer,
+            },
+          );
+        }
+
+        const storedSummary =
+          typeof storedRev['summary'] === 'string' ? storedRev['summary'].trim() : '';
+        const storedNewGoal =
+          typeof storedRev['newGoal'] === 'string' && storedRev['newGoal'].trim().length > 0
+            ? storedRev['newGoal'].trim()
+            : null;
+        const submittedNewGoal =
+          typeof body.newGoal === 'string' && body.newGoal.trim().length > 0
+            ? body.newGoal.trim()
+            : null;
+
+        const storedNewAcRaw = storedRev['newAcceptanceCriteria'];
+        const storedNewAcInvalid =
+          Object.hasOwn(storedRev, 'newAcceptanceCriteria') &&
+          storedNewAcRaw !== undefined &&
+          storedNewAcRaw !== null &&
+          !Array.isArray(storedNewAcRaw);
+        const storedHasNewAcceptanceCriteria = hasOwnArray(storedRev, 'newAcceptanceCriteria');
+        const submittedHasNewAcceptanceCriteria = body.newAcceptanceCriteria !== undefined;
+
+        const storedAddStepsRaw = Array.isArray(storedRev['addSteps'])
+          ? storedRev['addSteps']
+          : [];
+        const submittedAddSteps = body.addSteps ?? [];
+
+        const resolveStepEffectiveTierForProvenance = (
+          step: Record<string, unknown>,
+        ): ExecutionTier => {
+          const explicitTier = step['executionTier'];
           if (
-            storedRev['revisionId'] !== body.revisionId ||
-            storedRev['targetTaskId'] !== targetTaskId
+            explicitTier === 'T0' ||
+            explicitTier === 'T1' ||
+            explicitTier === 'T2' ||
+            explicitTier === 'T3'
           ) {
-            throw new OpcError(
-              'NOT_FOUND_OR_FORBIDDEN',
-              'Referenced plan revision does not belong to target task',
-              { revisionId: body.revisionId, taskId: targetTaskId },
-            );
+            return explicitTier;
           }
-
-          const storedBaseTaskVer =
-            typeof storedRev['baseTaskVersion'] === 'number' &&
-            Number.isSafeInteger(storedRev['baseTaskVersion']) &&
-            storedRev['baseTaskVersion'] > 0
-              ? storedRev['baseTaskVersion']
-              : null;
-          const storedBasePlanVer =
-            typeof storedRev['basePlanVersion'] === 'number' &&
-            Number.isSafeInteger(storedRev['basePlanVersion']) &&
-            storedRev['basePlanVersion'] > 0
-              ? storedRev['basePlanVersion']
-              : null;
+          const labelMapped = resolveDeterministicCapabilityFromLabel(
+            typeof step['capabilityLabel'] === 'string' ? step['capabilityLabel'] : null,
+          );
+          const rawCap =
+            typeof step['capabilityRef'] === 'string' && step['capabilityRef'].trim().length > 0
+              ? step['capabilityRef'].trim()
+              : labelMapped;
+          const execMode = step['executionMode'];
+          const stepKind = step['stepKind'];
           if (
-            storedBaseTaskVer === null ||
-            storedBasePlanVer === null ||
-            body.expectedVersion !== storedBaseTaskVer ||
-            body.expectedPlanVersion !== storedBasePlanVer
+            execMode === 'deterministic_tool' ||
+            stepKind === 'analysis_t0' ||
+            (execMode !== 'agent' &&
+              (rawCap === 'text.analyze_sources' ||
+                rawCap === 'text.dedupe_lines' ||
+                rawCap === 'materials.list_and_read'))
           ) {
-            throw new OpcError(
-              'CONFLICT_CAS',
-              'Submitted expectedVersion or expectedPlanVersion does not match persisted plan revision',
-              {
-                revisionId: body.revisionId,
-                expectedVersion: body.expectedVersion,
-                baseTaskVersion: storedBaseTaskVer,
-                expectedPlanVersion: body.expectedPlanVersion,
-                basePlanVersion: storedBasePlanVer,
-              },
-            );
+            return 'T0';
           }
+          const intensity = step['intensity'];
+          return intensity === 'light' ? 'T1' : intensity === 'deep' ? 'T3' : 'T2';
+        };
 
-          const storedSummary =
-            typeof storedRev['summary'] === 'string' ? storedRev['summary'].trim() : '';
-          const storedNewGoal =
-            typeof storedRev['newGoal'] === 'string' && storedRev['newGoal'].trim().length > 0
-              ? storedRev['newGoal'].trim()
-              : null;
-          const submittedNewGoal =
-            typeof body.newGoal === 'string' && body.newGoal.trim().length > 0
-              ? body.newGoal.trim()
-              : null;
-
-          const storedAddStepsRaw = Array.isArray(storedRev['addSteps'])
-            ? storedRev['addSteps']
-            : [];
-          const submittedAddSteps = body.addSteps ?? [];
-
-          const resolveStepEffectiveTierForProvenance = (
-            step: Record<string, unknown>,
-          ): ExecutionTier => {
-            const explicitTier = step['executionTier'];
-            if (
-              explicitTier === 'T0' ||
-              explicitTier === 'T1' ||
-              explicitTier === 'T2' ||
-              explicitTier === 'T3'
-            ) {
-              return explicitTier;
-            }
-            const labelMapped = resolveDeterministicCapabilityFromLabel(
-              typeof step['capabilityLabel'] === 'string' ? step['capabilityLabel'] : null,
-            );
-            const rawCap =
-              typeof step['capabilityRef'] === 'string' && step['capabilityRef'].trim().length > 0
-                ? step['capabilityRef'].trim()
-                : labelMapped;
-            const execMode = step['executionMode'];
-            const stepKind = step['stepKind'];
-            if (
-              execMode === 'deterministic_tool' ||
-              stepKind === 'analysis_t0' ||
-              (execMode !== 'agent' &&
-                (rawCap === 'text.analyze_sources' ||
-                  rawCap === 'text.dedupe_lines' ||
-                  rawCap === 'materials.list_and_read'))
-            ) {
-              return 'T0';
-            }
-            const intensity = step['intensity'];
-            return intensity === 'light' ? 'T1' : intensity === 'deep' ? 'T3' : 'T2';
-          };
-
-          const addStepsMatch = (): boolean => {
-            if (!Array.isArray(storedRev['addSteps'])) {
+        const addStepsMatch = (): boolean => {
+          if (!Array.isArray(storedRev['addSteps'])) {
+            return false;
+          }
+          if (submittedAddSteps.length !== storedAddStepsRaw.length) {
+            return false;
+          }
+          for (let i = 0; i < submittedAddSteps.length; i += 1) {
+            const sub = submittedAddSteps[i]!;
+            const persisted = storedAddStepsRaw[i];
+            if (!isRecord(persisted)) {
               return false;
             }
-            if (submittedAddSteps.length !== storedAddStepsRaw.length) {
+            const subTitle = sub.title.trim();
+            const persistedTitle =
+              typeof persisted['title'] === 'string' ? persisted['title'].trim() : '';
+            if (subTitle !== persistedTitle) {
               return false;
             }
-            for (let i = 0; i < submittedAddSteps.length; i += 1) {
-              const sub = submittedAddSteps[i]!;
-              const persisted = storedAddStepsRaw[i];
-              if (!isRecord(persisted)) {
-                return false;
-              }
-              const subTitle = sub.title.trim();
-              const persistedTitle =
-                typeof persisted['title'] === 'string' ? persisted['title'].trim() : '';
-              if (subTitle !== persistedTitle) {
-                return false;
-              }
-              const subIntensity = sub.intensity ?? 'standard';
-              const persistedIntensity =
-                typeof persisted['intensity'] === 'string' ? persisted['intensity'] : 'standard';
-              if (subIntensity !== persistedIntensity) {
-                return false;
-              }
-              const subStepKey =
-                typeof sub.stepKey === 'string' && sub.stepKey.trim().length > 0
-                  ? sub.stepKey.trim()
-                  : null;
-              const persistedStepKey =
-                typeof persisted['stepKey'] === 'string' && persisted['stepKey'].trim().length > 0
-                  ? persisted['stepKey'].trim()
-                  : null;
-              if (subStepKey !== persistedStepKey) {
-                return false;
-              }
-              if (
-                sub.executionMode !== undefined &&
-                typeof persisted['executionMode'] === 'string' &&
-                sub.executionMode !== persisted['executionMode']
-              ) {
-                return false;
-              }
-              const subKind = sub.stepKind ?? null;
-              const persistedKind =
-                typeof persisted['stepKind'] === 'string' ? persisted['stepKind'] : null;
-              if (subKind !== persistedKind) {
-                return false;
-              }
-              if (
-                resolveStepEffectiveTierForProvenance(sub as unknown as Record<string, unknown>) !==
-                resolveStepEffectiveTierForProvenance(persisted)
-              ) {
-                return false;
-              }
-              const subCap =
-                typeof sub.capabilityRef === 'string' && sub.capabilityRef.trim().length > 0
-                  ? sub.capabilityRef.trim()
-                  : null;
-              const persistedCap =
-                typeof persisted['capabilityRef'] === 'string' &&
-                persisted['capabilityRef'].trim().length > 0
-                  ? persisted['capabilityRef'].trim()
-                  : null;
-              if (subCap !== persistedCap) {
-                return false;
-              }
-              const subCapLabel =
-                typeof sub.capabilityLabel === 'string' && sub.capabilityLabel.trim().length > 0
-                  ? sub.capabilityLabel.trim()
-                  : null;
-              const persistedCapLabel =
-                typeof persisted['capabilityLabel'] === 'string' &&
-                persisted['capabilityLabel'].trim().length > 0
-                  ? persisted['capabilityLabel'].trim()
-                  : null;
-              if (subCapLabel !== persistedCapLabel) {
-                return false;
-              }
-              const subRole =
-                typeof sub.requiredRoleRef === 'string' && sub.requiredRoleRef.trim().length > 0
-                  ? sub.requiredRoleRef.trim()
-                  : null;
-              const persistedRole =
-                typeof persisted['requiredRoleRef'] === 'string' &&
-                persisted['requiredRoleRef'].trim().length > 0
-                  ? persisted['requiredRoleRef'].trim()
-                  : null;
-              if (subRole !== persistedRole) {
-                return false;
-              }
-              if (
-                !stringArraysEqual(
-                  normalizeRevisionStringList(sub.requiredCapabilities),
-                  normalizeRevisionStringList(persisted['requiredCapabilities']),
-                ) ||
-                !stringArraysEqual(
-                  normalizeRevisionStringList(sub.dimensions),
-                  normalizeRevisionStringList(persisted['dimensions']),
-                ) ||
-                !stringArraysEqual(
-                  normalizeRevisionStringList(sub.acceptanceCriteria),
-                  normalizeRevisionStringList(persisted['acceptanceCriteria']),
-                ) ||
+            const subIntensity = sub.intensity ?? 'standard';
+            const persistedIntensity =
+              typeof persisted['intensity'] === 'string' ? persisted['intensity'] : 'standard';
+            if (subIntensity !== persistedIntensity) {
+              return false;
+            }
+            const subStepKey =
+              typeof sub.stepKey === 'string' && sub.stepKey.trim().length > 0
+                ? sub.stepKey.trim()
+                : null;
+            const persistedStepKey =
+              typeof persisted['stepKey'] === 'string' && persisted['stepKey'].trim().length > 0
+                ? persisted['stepKey'].trim()
+                : null;
+            if (subStepKey !== persistedStepKey) {
+              return false;
+            }
+            if (
+              sub.executionMode !== undefined &&
+              typeof persisted['executionMode'] === 'string' &&
+              sub.executionMode !== persisted['executionMode']
+            ) {
+              return false;
+            }
+            const subKind = sub.stepKind ?? null;
+            const persistedKind =
+              typeof persisted['stepKind'] === 'string' ? persisted['stepKind'] : null;
+            if (subKind !== persistedKind) {
+              return false;
+            }
+            if (
+              resolveStepEffectiveTierForProvenance(sub as unknown as Record<string, unknown>) !==
+              resolveStepEffectiveTierForProvenance(persisted)
+            ) {
+              return false;
+            }
+            const subCap =
+              typeof sub.capabilityRef === 'string' && sub.capabilityRef.trim().length > 0
+                ? sub.capabilityRef.trim()
+                : null;
+            const persistedCap =
+              typeof persisted['capabilityRef'] === 'string' &&
+              persisted['capabilityRef'].trim().length > 0
+                ? persisted['capabilityRef'].trim()
+                : null;
+            if (subCap !== persistedCap) {
+              return false;
+            }
+            const subCapLabel =
+              typeof sub.capabilityLabel === 'string' && sub.capabilityLabel.trim().length > 0
+                ? sub.capabilityLabel.trim()
+                : null;
+            const persistedCapLabel =
+              typeof persisted['capabilityLabel'] === 'string' &&
+              persisted['capabilityLabel'].trim().length > 0
+                ? persisted['capabilityLabel'].trim()
+                : null;
+            if (subCapLabel !== persistedCapLabel) {
+              return false;
+            }
+            const subRole =
+              typeof sub.requiredRoleRef === 'string' && sub.requiredRoleRef.trim().length > 0
+                ? sub.requiredRoleRef.trim()
+                : null;
+            const persistedRole =
+              typeof persisted['requiredRoleRef'] === 'string' &&
+              persisted['requiredRoleRef'].trim().length > 0
+                ? persisted['requiredRoleRef'].trim()
+                : null;
+            if (subRole !== persistedRole) {
+              return false;
+            }
+            const storedDepKeysInvalid =
+              Object.hasOwn(persisted, 'dependsOnStepKeys') &&
+              persisted['dependsOnStepKeys'] !== undefined &&
+              persisted['dependsOnStepKeys'] !== null &&
+              !Array.isArray(persisted['dependsOnStepKeys']);
+            const storedDepIdxsInvalid =
+              Object.hasOwn(persisted, 'dependsOnStepIndexes') &&
+              persisted['dependsOnStepIndexes'] !== undefined &&
+              persisted['dependsOnStepIndexes'] !== null &&
+              !Array.isArray(persisted['dependsOnStepIndexes']);
+            if (storedDepKeysInvalid || storedDepIdxsInvalid) {
+              return false;
+            }
+            const storedHasDepKeys = hasOwnArray(persisted, 'dependsOnStepKeys');
+            const subHasDepKeys = sub.dependsOnStepKeys !== undefined;
+            const storedHasDepIdxs = hasOwnArray(persisted, 'dependsOnStepIndexes');
+            const subHasDepIdxs = sub.dependsOnStepIndexes !== undefined;
+            if (storedHasDepKeys !== subHasDepKeys || storedHasDepIdxs !== subHasDepIdxs) {
+              return false;
+            }
+            if (
+              !stringArraysEqual(
+                normalizeRevisionStringList(sub.requiredCapabilities),
+                normalizeRevisionStringList(persisted['requiredCapabilities']),
+              ) ||
+              !stringArraysEqual(
+                normalizeRevisionStringList(sub.dimensions),
+                normalizeRevisionStringList(persisted['dimensions']),
+              ) ||
+              !stringArraysEqual(
+                normalizeRevisionStringList(sub.acceptanceCriteria),
+                normalizeRevisionStringList(persisted['acceptanceCriteria']),
+              ) ||
+              (storedHasDepIdxs &&
                 !intArraysEqual(
                   normalizeRevisionIntList(sub.dependsOnStepIndexes),
                   normalizeRevisionIntList(persisted['dependsOnStepIndexes']),
-                ) ||
+                )) ||
+              (storedHasDepKeys &&
                 !stringArraysEqual(
                   normalizeRevisionStringList(sub.dependsOnStepKeys),
                   normalizeRevisionStringList(persisted['dependsOnStepKeys']),
-                )
+                ))
+            ) {
+              return false;
+            }
+            if (persisted['input'] !== undefined) {
+              if (
+                canonicalizeJson(stripUndefinedForCanonical(sub.input ?? null)) !==
+                canonicalizeJson(stripUndefinedForCanonical(persisted['input']))
               ) {
                 return false;
               }
-              if (persisted['input'] !== undefined) {
-                if (
-                  canonicalizeJson(stripUndefinedForCanonical(sub.input ?? null)) !==
-                  canonicalizeJson(stripUndefinedForCanonical(persisted['input']))
-                ) {
-                  return false;
-                }
-              } else if (sub.input !== undefined) {
-                return false;
-              }
+            } else if (sub.input !== undefined) {
+              return false;
             }
-            return true;
-          };
+          }
+          return true;
+        };
 
-          const operationsMatch =
-            body.changeSummary.trim() === storedSummary &&
-            submittedNewGoal === storedNewGoal &&
+        const operationsMatch =
+          !storedNewAcInvalid &&
+          body.changeSummary.trim() === storedSummary &&
+          submittedNewGoal === storedNewGoal &&
+          storedHasNewAcceptanceCriteria === submittedHasNewAcceptanceCriteria &&
+          (!storedHasNewAcceptanceCriteria ||
             stringArraysEqual(
               normalizeRevisionStringList(body.newAcceptanceCriteria),
-              normalizeRevisionStringList(storedRev['newAcceptanceCriteria']),
-            ) &&
-            stringArraysEqual(
-              normalizeRevisionStringList(body.reuseStepKeys),
-              normalizeRevisionStringList(storedRev['reuseStepKeys']),
-            ) &&
-            stringArraysEqual(
-              normalizeRevisionStringList(body.cancelStepKeys),
-              normalizeRevisionStringList(storedRev['cancelStepKeys']),
-            ) &&
-            stringArraysEqual(
-              normalizeRevisionStringList(body.supersedeStepKeys),
-              normalizeRevisionStringList(storedRev['supersedeStepKeys']),
-            ) &&
-            (body.invalidateAllPendingApprovals === true) ===
-              (storedRev['willInvalidateApprovals'] === true) &&
-            addStepsMatch();
+              normalizeRevisionStringList(storedNewAcRaw),
+            )) &&
+          stringArraysEqual(
+            normalizeRevisionStringList(body.reuseStepKeys),
+            normalizeRevisionStringList(storedRev['reuseStepKeys']),
+          ) &&
+          stringArraysEqual(
+            normalizeRevisionStringList(body.cancelStepKeys),
+            normalizeRevisionStringList(storedRev['cancelStepKeys']),
+          ) &&
+          stringArraysEqual(
+            normalizeRevisionStringList(body.supersedeStepKeys),
+            normalizeRevisionStringList(storedRev['supersedeStepKeys']),
+          ) &&
+          (body.invalidateAllPendingApprovals === true) ===
+            (storedRev['willInvalidateApprovals'] === true) &&
+          addStepsMatch();
 
-          if (!operationsMatch) {
-            throw new OpcError(
-              'CONFLICT_CAS',
-              'Submitted replan payload does not match persisted plan revision',
-              { revisionId: body.revisionId, taskId: targetTaskId },
-            );
-          }
-
-          const rawProposerId = storedRev['proposerPrincipalId'];
-          if (typeof rawProposerId !== 'string' || !UUID_REGEX.test(rawProposerId)) {
-            throw new OpcError(
-              'SEPARATION_OF_DUTIES_VIOLATION',
-              'Persisted plan revision is missing an authenticated proposerPrincipalId',
-              { revisionId: body.revisionId, taskId: targetTaskId },
-            );
-          }
-          if (rawProposerId === auth.principalId) {
-            throw new OpcError(
-              'SEPARATION_OF_DUTIES_VIOLATION',
-              'Replan proposer principal must be distinct from the approving human principal',
-              { proposerPrincipalId: rawProposerId },
-            );
-          }
-          if (receiptRow === undefined) {
-            const verifiedProposer = (
-              await tx.client.query<{ readonly id: string }>(
-                `SELECT id
-                 FROM opc.principal
-                 WHERE company_id = $1
-                   AND id = $2
-                   AND active = true
-                   AND (kind = 'service' OR (kind = 'agent' AND agent_lifecycle = 'ACTIVE'))`,
-                [tx.companyId, rawProposerId],
-              )
-            ).rows[0];
-            if (verifiedProposer === undefined) {
-              throw new OpcError(
-                'SEPARATION_OF_DUTIES_VIOLATION',
-                'Authenticated revision proposer principal is no longer active',
-                { revisionId: body.revisionId },
-              );
-            }
-          }
-          revisionProposerId = principalId(rawProposerId);
+        if (!operationsMatch) {
+          throw new OpcError(
+            'CONFLICT_CAS',
+            'Submitted replan payload does not match persisted plan revision',
+            { revisionId: body.revisionId, taskId: targetTaskId },
+          );
         }
+
+        const rawProposerId = storedRev['proposerPrincipalId'];
+        if (typeof rawProposerId !== 'string' || !UUID_REGEX.test(rawProposerId)) {
+          throw new OpcError(
+            'SEPARATION_OF_DUTIES_VIOLATION',
+            'Persisted plan revision is missing an authenticated proposerPrincipalId',
+            { revisionId: body.revisionId, taskId: targetTaskId },
+          );
+        }
+        if (rawProposerId === auth.principalId) {
+          throw new OpcError(
+            'SEPARATION_OF_DUTIES_VIOLATION',
+            'Replan proposer principal must be distinct from the approving human principal',
+            { proposerPrincipalId: rawProposerId },
+          );
+        }
+        if (receiptRow === undefined) {
+          const verifiedProposer = (
+            await tx.client.query<{ readonly id: string }>(
+              `SELECT id
+               FROM opc.principal
+               WHERE company_id = $1
+                 AND id = $2
+                 AND active = true
+                 AND (kind = 'service' OR (kind = 'agent' AND agent_lifecycle = 'ACTIVE'))`,
+              [tx.companyId, rawProposerId],
+            )
+          ).rows[0];
+          if (verifiedProposer === undefined) {
+            throw new OpcError(
+              'SEPARATION_OF_DUTIES_VIOLATION',
+              'Authenticated revision proposer principal is no longer active',
+              { revisionId: body.revisionId },
+            );
+          }
+        }
+        const revisionProposerId = principalId(rawProposerId);
+
+        const parseCanonicalAddStep = (persisted: Record<string, unknown>): ReplanAddStepInput => {
+          const title = typeof persisted['title'] === 'string' ? persisted['title'].trim() : '';
+          const intensity =
+            persisted['intensity'] === 'light' ||
+            persisted['intensity'] === 'standard' ||
+            persisted['intensity'] === 'deep'
+              ? persisted['intensity']
+              : undefined;
+          const stepKey =
+            typeof persisted['stepKey'] === 'string' && persisted['stepKey'].trim().length > 0
+              ? persisted['stepKey'].trim()
+              : undefined;
+          const executionTier =
+            persisted['executionTier'] === 'T0' ||
+            persisted['executionTier'] === 'T1' ||
+            persisted['executionTier'] === 'T2' ||
+            persisted['executionTier'] === 'T3'
+              ? persisted['executionTier']
+              : undefined;
+          const executionMode =
+            persisted['executionMode'] === 'deterministic_tool' ||
+            persisted['executionMode'] === 'agent'
+              ? persisted['executionMode']
+              : undefined;
+          const stepKind =
+            persisted['stepKind'] === 'analysis_t0' || persisted['stepKind'] === 'llm'
+              ? persisted['stepKind']
+              : undefined;
+          const capabilityRef =
+            persisted['capabilityRef'] === null
+              ? null
+              : typeof persisted['capabilityRef'] === 'string' &&
+                  persisted['capabilityRef'].trim().length > 0
+                ? persisted['capabilityRef'].trim()
+                : undefined;
+          const capabilityLabel =
+            persisted['capabilityLabel'] === null
+              ? null
+              : typeof persisted['capabilityLabel'] === 'string' &&
+                  persisted['capabilityLabel'].trim().length > 0
+                ? persisted['capabilityLabel'].trim()
+                : undefined;
+          const requiredRoleRef =
+            persisted['requiredRoleRef'] === null
+              ? null
+              : typeof persisted['requiredRoleRef'] === 'string' &&
+                  persisted['requiredRoleRef'].trim().length > 0
+                ? persisted['requiredRoleRef'].trim()
+                : undefined;
+          const requiredCapabilities = hasOwnArray(persisted, 'requiredCapabilities')
+            ? normalizeRevisionStringList(persisted['requiredCapabilities'])
+            : undefined;
+          const dimensions = hasOwnArray(persisted, 'dimensions')
+            ? normalizeRevisionStringList(persisted['dimensions'])
+            : undefined;
+          const acceptanceCriteria = hasOwnArray(persisted, 'acceptanceCriteria')
+            ? normalizeRevisionStringList(persisted['acceptanceCriteria'])
+            : undefined;
+          const dependsOnStepIndexes = hasOwnArray(persisted, 'dependsOnStepIndexes')
+            ? normalizeRevisionIntList(persisted['dependsOnStepIndexes'])
+            : undefined;
+          const dependsOnStepKeys = hasOwnArray(persisted, 'dependsOnStepKeys')
+            ? normalizeRevisionStringList(persisted['dependsOnStepKeys'])
+            : undefined;
+          const input = isRecord(persisted['input']) ? persisted['input'] : undefined;
+
+          return {
+            title,
+            ...(intensity !== undefined ? { intensity } : {}),
+            ...(stepKey !== undefined ? { stepKey } : {}),
+            ...(executionTier !== undefined ? { executionTier } : {}),
+            ...(executionMode !== undefined ? { executionMode } : {}),
+            ...(stepKind !== undefined ? { stepKind } : {}),
+            ...(capabilityRef !== undefined ? { capabilityRef } : {}),
+            ...(capabilityLabel !== undefined ? { capabilityLabel } : {}),
+            ...(requiredRoleRef !== undefined ? { requiredRoleRef } : {}),
+            ...(requiredCapabilities !== undefined ? { requiredCapabilities } : {}),
+            ...(dimensions !== undefined ? { dimensions } : {}),
+            ...(acceptanceCriteria !== undefined ? { acceptanceCriteria } : {}),
+            ...(dependsOnStepIndexes !== undefined ? { dependsOnStepIndexes } : {}),
+            ...(dependsOnStepKeys !== undefined ? { dependsOnStepKeys } : {}),
+            ...(input !== undefined ? { input } : {}),
+          };
+        };
+
+        const canonicalRevision: CanonicalPlanRevision = {
+          expectedVersion: storedBaseTaskVer,
+          expectedPlanVersion: storedBasePlanVer,
+          changeSummary: storedSummary,
+          newGoal: storedNewGoal,
+          newAcceptanceCriteria: storedHasNewAcceptanceCriteria
+            ? normalizeRevisionStringList(storedNewAcRaw)
+            : undefined,
+          reuseStepKeys: normalizeRevisionStringList(storedRev['reuseStepKeys']),
+          cancelStepKeys: normalizeRevisionStringList(storedRev['cancelStepKeys']),
+          supersedeStepKeys: normalizeRevisionStringList(storedRev['supersedeStepKeys']),
+          invalidateAllPendingApprovals: storedRev['willInvalidateApprovals'] === true,
+          addSteps: storedAddStepsRaw.map((step) =>
+            parseCanonicalAddStep(step as Record<string, unknown>),
+          ),
+        };
 
         if (receiptRow !== undefined) {
           const rawResult = isRecord(receiptRow.result_json) ? receiptRow.result_json : null;
@@ -4675,16 +4837,16 @@ export function registerFounderThreadsRoutes(
               ? (rawResult['steps'] as readonly TaskStepView[])
               : null;
 
-          const submittedAddSteps = body.addSteps ?? [];
+          const canonicalAddSteps = canonicalRevision.addSteps;
           if (
             rawResult === null ||
             rTaskId !== targetTaskId ||
-            rPrevPlanVer !== body.expectedPlanVersion ||
+            rPrevPlanVer !== canonicalRevision.expectedPlanVersion ||
             rPlanVer === null ||
             rPlanVerRecordId === null ||
             !UUID_REGEX.test(rPlanVerRecordId) ||
-            rChangeSummary !== body.changeSummary ||
-            rAddedKeys.length !== submittedAddSteps.length ||
+            rChangeSummary !== canonicalRevision.changeSummary ||
+            rAddedKeys.length !== canonicalAddSteps.length ||
             rSteps === null
           ) {
             throw new OpcError(
@@ -4698,7 +4860,10 @@ export function registerFounderThreadsRoutes(
           const rSupersededSet = new Set(rSupersededKeys);
           const cancelSet = new Set<string>();
           const supersedeSet = new Set<string>();
-          for (const k of [...(body.cancelStepKeys ?? []), ...(body.supersedeStepKeys ?? [])]) {
+          for (const k of [
+            ...canonicalRevision.cancelStepKeys,
+            ...canonicalRevision.supersedeStepKeys,
+          ]) {
             if (rCancelledSet.has(k)) {
               cancelSet.add(k);
             } else if (rSupersededSet.has(k)) {
@@ -4724,7 +4889,7 @@ export function registerFounderThreadsRoutes(
 
           const finalCancelKeys = [...cancelSet];
           const finalSupersedeKeys = [...supersedeSet];
-          const finalReuseKeys = [...new Set(body.reuseStepKeys ?? [])].filter(
+          const finalReuseKeys = [...new Set(canonicalRevision.reuseStepKeys)].filter(
             (k) => !cancelSet.has(k) && !supersedeSet.has(k),
           );
 
@@ -4741,7 +4906,7 @@ export function registerFounderThreadsRoutes(
           if (
             committedProposerRaw === null ||
             !UUID_REGEX.test(committedProposerRaw) ||
-            (revisionProposerId !== null && committedProposerRaw !== revisionProposerId)
+            committedProposerRaw !== revisionProposerId
           ) {
             throw new OpcError(
               'IDEMPOTENCY_CONFLICT',
@@ -4761,7 +4926,7 @@ export function registerFounderThreadsRoutes(
                 { taskId: targetTaskId, idempotencyKey },
               );
             }
-            const rawSub = submittedAddSteps[idx]!;
+            const rawSub = canonicalAddSteps[idx]!;
             let resolvedDeps: string[];
             if (
               rawSub.dependsOnStepKeys !== undefined ||
@@ -4840,54 +5005,23 @@ export function registerFounderThreadsRoutes(
             };
           });
 
-          const extraAllowedT0Tools = [
-            ...new Set([
-              ...gatewayTools
-                .filter((t) => t.riskTier === 'T0' && t.idempotent !== false)
-                .map((t) => t.name),
-              ...compiledAddSteps
-                .filter((s) => s.executionTier === 'T0' && typeof s.capabilityRef === 'string')
-                .map((s) => s.capabilityRef!),
-            ]),
-          ];
+          const extraT0ToolValidators = buildLiveT0ToolValidatorRegistry(gatewayTools);
 
           return {
             result: {
               kind: 'replay_via_bus',
               proposerPrincipalId: principalId(committedProposerRaw),
+              canonicalRevision,
               finalReuseKeys,
               finalCancelKeys,
               finalSupersedeKeys,
               compiledAddSteps,
-              extraAllowedT0Tools,
+              extraT0ToolValidators,
             },
             targetType: 'task',
             targetId: targetTaskId,
             auditSummary: `Prepared atomic receipt replay for Founder Desk replan of task ${targetTaskId}`,
           };
-        }
-
-        let authenticatedProposerId = revisionProposerId;
-        if (authenticatedProposerId === null) {
-          const svcRes = await tx.client.query<{ readonly id: string }>(
-            `SELECT id
-             FROM opc.principal
-             WHERE company_id = $1
-               AND active = true
-               AND kind = 'service'
-               AND id <> $2
-             ORDER BY CASE WHEN name LIKE 'T0%' THEN 0 ELSE 1 END, created_at ASC, id ASC
-             LIMIT 1`,
-            [tx.companyId, auth.principalId],
-          );
-          if (svcRes.rows[0] === undefined) {
-            throw new OpcError(
-              'SEPARATION_OF_DUTIES_VIOLATION',
-              'Task replanning requires an active distinct service proposer principal',
-              { taskId: targetTaskId },
-            );
-          }
-          authenticatedProposerId = principalId(svcRes.rows[0].id);
         }
 
         const stepRows = (
@@ -4976,7 +5110,8 @@ export function registerFounderThreadsRoutes(
         return {
           result: {
             kind: 'execute',
-            proposerPrincipalId: authenticatedProposerId,
+            proposerPrincipalId: revisionProposerId,
+            canonicalRevision,
             taskAcceptanceCriteria: taskAC,
             existingSteps: stepRows.map((s) => ({
               id: s.id,
@@ -5001,12 +5136,13 @@ export function registerFounderThreadsRoutes(
       },
     });
 
+    const canonicalRevision = prep.result.canonicalRevision;
     let proposerPrincipalId: PrincipalId;
     let finalReuseKeys: string[];
     let finalCancelKeys: string[];
     let finalSupersedeKeys: string[];
     let compiledAddSteps: CreateTaskStepInput[];
-    let extraAllowedT0Tools: string[];
+    let extraT0ToolValidators: ReadonlyMap<string, T0ToolArgValidator>;
 
     if (prep.result.kind === 'replay_via_bus') {
       proposerPrincipalId = prep.result.proposerPrincipalId;
@@ -5014,7 +5150,7 @@ export function registerFounderThreadsRoutes(
       finalCancelKeys = [...prep.result.finalCancelKeys];
       finalSupersedeKeys = [...prep.result.finalSupersedeKeys];
       compiledAddSteps = [...prep.result.compiledAddSteps];
-      extraAllowedT0Tools = [...prep.result.extraAllowedT0Tools];
+      extraT0ToolValidators = prep.result.extraT0ToolValidators;
     } else {
       const ctx = prep.result;
       proposerPrincipalId = ctx.proposerPrincipalId;
@@ -5024,7 +5160,7 @@ export function registerFounderThreadsRoutes(
       // Partition cancel vs supersede cleanly for valid active steps; pass unknown/inactive through for kernel validation
       const cancelSet = new Set<string>();
       const supersedeSet = new Set<string>();
-      for (const k of body.cancelStepKeys ?? []) {
+      for (const k of canonicalRevision.cancelStepKeys) {
         const existing = stepByKey.get(k);
         if (existing === undefined || !existing.inActivePlan) {
           cancelSet.add(k);
@@ -5034,7 +5170,7 @@ export function registerFounderThreadsRoutes(
           cancelSet.add(k);
         }
       }
-      for (const k of body.supersedeStepKeys ?? []) {
+      for (const k of canonicalRevision.supersedeStepKeys) {
         const existing = stepByKey.get(k);
         if (existing === undefined || !existing.inActivePlan) {
           supersedeSet.add(k);
@@ -5046,18 +5182,18 @@ export function registerFounderThreadsRoutes(
       }
       finalCancelKeys = [...cancelSet];
       finalSupersedeKeys = [...supersedeSet];
-      finalReuseKeys = [...new Set(body.reuseStepKeys ?? [])].filter(
+      finalReuseKeys = [...new Set(canonicalRevision.reuseStepKeys)].filter(
         (k) => !cancelSet.has(k) && !supersedeSet.has(k),
       );
 
       // Derive deterministic stepKeys anchored on expectedPlanVersion (never mutable total step count).
       const usedStepKeys = new Set(
         ctx.existingSteps
-          .filter((s) => s.planVersion <= body.expectedPlanVersion)
+          .filter((s) => s.planVersion <= canonicalRevision.expectedPlanVersion)
           .map((s) => s.stepKey),
       );
-      const nextPlanVersion = body.expectedPlanVersion + 1;
-      const rawAddSteps = body.addSteps ?? [];
+      const nextPlanVersion = canonicalRevision.expectedPlanVersion + 1;
+      const rawAddSteps = canonicalRevision.addSteps;
       const assignedAddKeys: string[] = rawAddSteps.map((s, idx) => {
         if (
           typeof s.stepKey === 'string' &&
@@ -5078,7 +5214,8 @@ export function registerFounderThreadsRoutes(
         return candidate;
       });
 
-      const effectiveTaskAC = body.newAcceptanceCriteria ?? ctx.taskAcceptanceCriteria;
+      const effectiveTaskAC =
+        canonicalRevision.newAcceptanceCriteria ?? ctx.taskAcceptanceCriteria;
       const liveToolMap = new Map(ctx.liveTools.map((t) => [t.name, t]));
 
       compiledAddSteps = rawAddSteps.map((raw, idx) => {
@@ -5283,14 +5420,10 @@ export function registerFounderThreadsRoutes(
         };
       });
 
-      extraAllowedT0Tools = ctx.liveTools
-        .filter(
-          (t) =>
-            t.riskTier === 'T0' &&
-            t.idempotent !== false &&
-            !ctx.blockedCapabilities.has(t.name),
-        )
-        .map((t) => t.name);
+      extraT0ToolValidators = buildLiveT0ToolValidatorRegistry(
+        ctx.liveTools,
+        ctx.blockedCapabilities,
+      );
     }
 
     const replanExec = await replanTask(bus, {
@@ -5298,31 +5431,29 @@ export function registerFounderThreadsRoutes(
       actorPrincipalId: auth.principalId,
       idempotencyKey,
       taskId: targetTaskId,
-      expectedVersion: body.expectedVersion,
-      expectedPlanVersion: body.expectedPlanVersion,
+      expectedVersion: canonicalRevision.expectedVersion,
+      expectedPlanVersion: canonicalRevision.expectedPlanVersion,
       proposerPrincipalId,
       replanRequestDigest,
-      ...(body.newGoal !== undefined && body.newGoal !== null ? { goal: body.newGoal } : {}),
-      ...(body.newAcceptanceCriteria !== undefined
-        ? { acceptanceCriteria: body.newAcceptanceCriteria }
+      ...(canonicalRevision.newGoal !== null ? { goal: canonicalRevision.newGoal } : {}),
+      ...(canonicalRevision.newAcceptanceCriteria !== undefined
+        ? { acceptanceCriteria: canonicalRevision.newAcceptanceCriteria }
         : {}),
-      changeSummary: body.changeSummary,
+      changeSummary: canonicalRevision.changeSummary,
       ...(finalReuseKeys.length > 0 ? { reuseStepKeys: finalReuseKeys } : {}),
       ...(finalCancelKeys.length > 0 ? { cancelStepKeys: finalCancelKeys } : {}),
       ...(finalSupersedeKeys.length > 0 ? { supersedeStepKeys: finalSupersedeKeys } : {}),
       ...(compiledAddSteps.length > 0 ? { addSteps: compiledAddSteps } : {}),
-      ...(body.invalidateAllPendingApprovals !== undefined
-        ? { invalidateAllPendingApprovals: body.invalidateAllPendingApprovals }
-        : {}),
-      ...(extraAllowedT0Tools.length > 0 ? { extraAllowedT0Tools } : {}),
+      invalidateAllPendingApprovals: canonicalRevision.invalidateAllPendingApprovals,
+      ...(extraT0ToolValidators.size > 0 ? { extraT0ToolValidators } : {}),
     });
 
     const r = replanExec.result;
     const invCount = r.invalidatedApprovalIds.length;
     const noteText =
       invCount > 0
-        ? `方案已确认升级至 v${r.planVersion}（${body.changeSummary}），复用 ${r.reusedStepKeys.length} 个既有步骤、新增 ${r.addedStepKeys.length} 个步骤，并自动作废 ${invCount} 项旧待审批操作。`
-        : `方案已确认升级至 v${r.planVersion}（${body.changeSummary}），复用 ${r.reusedStepKeys.length} 个既有步骤、新增 ${r.addedStepKeys.length} 个步骤，系统将继续调度执行。`;
+        ? `方案已确认升级至 v${r.planVersion}（${canonicalRevision.changeSummary}），复用 ${r.reusedStepKeys.length} 个既有步骤、新增 ${r.addedStepKeys.length} 个步骤，并自动作废 ${invCount} 项旧待审批操作。`
+        : `方案已确认升级至 v${r.planVersion}（${canonicalRevision.changeSummary}），复用 ${r.reusedStepKeys.length} 个既有步骤、新增 ${r.addedStepKeys.length} 个步骤，系统将继续调度执行。`;
 
     await appendTaskThreadSystemNote({
       companyId: auth.companyId,
@@ -5348,7 +5479,7 @@ export function registerFounderThreadsRoutes(
       addedStepKeys: r.addedStepKeys,
       invalidatedApprovalIds: r.invalidatedApprovalIds,
       unresolvedExternalAttempts: r.unresolvedExternalAttempts,
-      summary: body.changeSummary,
+      summary: canonicalRevision.changeSummary,
     });
   });
 

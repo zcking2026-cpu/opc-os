@@ -85,8 +85,6 @@ const MATERIALS_MAX_ATTACHMENT_IDS = 32;
 const MATERIALS_MIN_CHARS_PER_FILE = 200;
 const MATERIALS_MAX_CHARS_PER_FILE = 65_536;
 const TEXT_SINGLE_ARG_KEYS: ReadonlySet<string> = new Set(['text']);
-const MATH_SUM_ARG_KEYS: ReadonlySet<string> = new Set(['numbers']);
-const JSON_PRETTY_ARG_KEYS: ReadonlySet<string> = new Set(['value']);
 const ANALYZE_SOURCES_ARG_KEYS: ReadonlySet<string> = new Set([
   'sources',
   'attachmentIds',
@@ -98,6 +96,22 @@ const MATERIALS_LIST_AND_READ_ARG_KEYS: ReadonlySet<string> = new Set([
   'attachmentIds',
   'maxCharsPerFile',
 ]);
+
+export interface T0ToolValidationContext {
+  readonly stepKey: string;
+  readonly toolName: string;
+  readonly fieldPrefix: string;
+  readonly allowAttachmentBackedT0: boolean;
+}
+
+export type T0ToolArgValidator = (
+  args: Readonly<Record<string, unknown>>,
+  context: T0ToolValidationContext,
+) => void;
+
+export type T0ToolValidatorRegistry =
+  | ReadonlyMap<string, T0ToolArgValidator>
+  | Readonly<Record<string, T0ToolArgValidator>>;
 
 function assertSha256Hex(rawHash: string, field: string): string {
   if (typeof rawHash !== 'string' || !SHA256_HEX_PATTERN.test(rawHash)) {
@@ -143,7 +157,7 @@ export interface CreateTaskInput {
   readonly steps: readonly CreateTaskStepInput[];
   readonly requireValidT0Binding?: boolean | undefined;
   readonly allowAttachmentBackedT0?: boolean | undefined;
-  readonly extraAllowedT0Tools?: ReadonlySet<string> | readonly string[] | undefined;
+  readonly extraT0ToolValidators?: T0ToolValidatorRegistry | undefined;
 }
 
 export interface CreatedStepSummary {
@@ -758,19 +772,26 @@ function validateStepInputArguments(inputObj: Record<string, unknown>, field: st
   }
 }
 
-function toAllowedT0ToolSet(
-  extraAllowedT0Tools?: ReadonlySet<string> | readonly string[] | undefined,
-): ReadonlySet<string> | undefined {
-  if (extraAllowedT0Tools === undefined) {
+function resolveExtraT0ToolValidator(
+  registry: T0ToolValidatorRegistry | undefined,
+  toolName: string,
+): T0ToolArgValidator | undefined {
+  if (registry === undefined || registry === null) {
     return undefined;
   }
-  return extraAllowedT0Tools instanceof Set
-    ? extraAllowedT0Tools
-    : new Set(extraAllowedT0Tools);
+  if (registry instanceof Map) {
+    const candidate: unknown = registry.get(toolName);
+    return typeof candidate === 'function' ? (candidate as T0ToolArgValidator) : undefined;
+  }
+  if (isPlainRecord(registry) && Object.hasOwn(registry, toolName)) {
+    const candidate: unknown = (registry as Readonly<Record<string, unknown>>)[toolName];
+    return typeof candidate === 'function' ? (candidate as T0ToolArgValidator) : undefined;
+  }
+  return undefined;
 }
 
 function assertStrictObjectKeys(
-  obj: Record<string, unknown>,
+  obj: Readonly<Record<string, unknown>>,
   allowedKeys: ReadonlySet<string>,
   context: {
     readonly stepKey: string;
@@ -891,100 +912,53 @@ function resolveEffectiveT0Binding(
   };
 }
 
-function assertValidT0StepBinding(
-  stepKey: string,
-  capabilityRef: string | null,
-  inputObj: Record<string, unknown>,
-  fieldPrefix: string,
-  extraAllowedT0Tools?: ReadonlySet<string> | readonly string[] | undefined,
-  allowAttachmentBackedT0 = true,
-): void {
-  const { toolName, args } = resolveEffectiveT0Binding(
-    stepKey,
-    capabilityRef,
-    inputObj,
-    fieldPrefix,
-  );
-  const extraSet = toAllowedT0ToolSet(extraAllowedT0Tools);
-
-  switch (toolName) {
-    case 'text.dedupe_lines':
-    case 'text.word_count': {
+export const CORE_T0_TOOL_VALIDATORS: ReadonlyMap<string, T0ToolArgValidator> = new Map<
+  string,
+  T0ToolArgValidator
+>([
+  [
+    'text.dedupe_lines',
+    (args, context) => {
       assertStrictObjectKeys(args, TEXT_SINGLE_ARG_KEYS, {
-        stepKey,
-        toolName,
-        field: `${fieldPrefix}.input`,
+        stepKey: context.stepKey,
+        toolName: context.toolName,
+        field: `${context.fieldPrefix}.input`,
       });
       if (typeof args['text'] !== 'string' || args['text'].length === 0) {
         throw new OpcError(
           'VALIDATION_ERROR',
-          `T0 step "${stepKey}" (${toolName}) requires a non-empty string "text" argument`,
-          { stepKey, toolName, field: `${fieldPrefix}.input` },
+          `T0 step "${context.stepKey}" (${context.toolName}) requires a non-empty string "text" argument`,
+          {
+            stepKey: context.stepKey,
+            toolName: context.toolName,
+            field: `${context.fieldPrefix}.input`,
+          },
         );
       }
-      return;
-    }
-    case 'math.sum': {
-      assertStrictObjectKeys(args, MATH_SUM_ARG_KEYS, {
-        stepKey,
-        toolName,
-        field: `${fieldPrefix}.input`,
-      });
-      const numbers = args['numbers'];
-      if (!Array.isArray(numbers) || numbers.length === 0) {
-        throw new OpcError(
-          'VALIDATION_ERROR',
-          `T0 step "${stepKey}" (math.sum) requires a non-empty numeric array "numbers" argument`,
-          { stepKey, toolName, field: `${fieldPrefix}.input` },
-        );
-      }
-      for (let i = 0; i < numbers.length; i += 1) {
-        if (
-          !Object.hasOwn(numbers, i) ||
-          typeof numbers[i] !== 'number' ||
-          !Number.isFinite(numbers[i])
-        ) {
-          throw new OpcError(
-            'VALIDATION_ERROR',
-            `T0 step "${stepKey}" (math.sum) numbers[${i}] must be a finite number`,
-            { stepKey, toolName, field: `${fieldPrefix}.input.numbers[${i}]`, index: i },
-          );
-        }
-      }
-      return;
-    }
-    case 'json.pretty': {
-      assertStrictObjectKeys(args, JSON_PRETTY_ARG_KEYS, {
-        stepKey,
-        toolName,
-        field: `${fieldPrefix}.input`,
-      });
-      if (!Object.hasOwn(args, 'value') || args['value'] === undefined) {
-        throw new OpcError(
-          'VALIDATION_ERROR',
-          `T0 step "${stepKey}" (json.pretty) requires a defined "value" argument`,
-          { stepKey, toolName, field: `${fieldPrefix}.input` },
-        );
-      }
-      canonicalizeJson(args['value']);
-      return;
-    }
-    case 'text.analyze_sources': {
+    },
+  ],
+  [
+    'text.analyze_sources',
+    (args, context) => {
       if (
-        !allowAttachmentBackedT0 &&
+        !context.allowAttachmentBackedT0 &&
         Object.hasOwn(args, 'attachmentIds') &&
         args['attachmentIds'] !== undefined
       ) {
         throw new OpcError(
           'VALIDATION_ERROR',
           'Raw task creation does not bind attachments; provide inline sources for text.analyze_sources or upload materials in Founder Workspace',
-          { stepKey, toolName, field: `${fieldPrefix}.input.attachmentIds` },
+          {
+            stepKey: context.stepKey,
+            toolName: context.toolName,
+            field: `${context.fieldPrefix}.input.attachmentIds`,
+          },
         );
       }
       assertStrictObjectKeys(args, ANALYZE_SOURCES_ARG_KEYS, {
-        stepKey,
-        toolName,
-        field: `${fieldPrefix}.input`,
+        stepKey: context.stepKey,
+        toolName: context.toolName,
+        field: `${context.fieldPrefix}.input`,
       });
 
       const rawSources = args['sources'];
@@ -1000,8 +974,12 @@ function assertValidT0StepBinding(
         ) {
           throw new OpcError(
             'VALIDATION_ERROR',
-            `T0 step "${stepKey}" (text.analyze_sources) "sources" must be an array of 1..${ANALYZE_SOURCES_MAX_SOURCES} source entries`,
-            { stepKey, toolName, field: `${fieldPrefix}.input.sources` },
+            `T0 step "${context.stepKey}" (text.analyze_sources) "sources" must be an array of 1..${ANALYZE_SOURCES_MAX_SOURCES} source entries`,
+            {
+              stepKey: context.stepKey,
+              toolName: context.toolName,
+              field: `${context.fieldPrefix}.input.sources`,
+            },
           );
         }
         for (let i = 0; i < rawSources.length; i += 1) {
@@ -1009,42 +987,57 @@ function assertValidT0StepBinding(
           if (!Object.hasOwn(rawSources, i) || !isPlainRecord(entry)) {
             throw new OpcError(
               'VALIDATION_ERROR',
-              `T0 step "${stepKey}" (text.analyze_sources) sources[${i}] must be a plain object`,
-              { stepKey, toolName, index: i },
+              `T0 step "${context.stepKey}" (text.analyze_sources) sources[${i}] must be a plain object`,
+              { stepKey: context.stepKey, toolName: context.toolName, index: i },
             );
           }
           assertStrictObjectKeys(entry, ANALYZE_SOURCE_ENTRY_KEYS, {
-            stepKey,
-            toolName,
-            field: `${fieldPrefix}.input.sources[${i}]`,
+            stepKey: context.stepKey,
+            toolName: context.toolName,
+            field: `${context.fieldPrefix}.input.sources[${i}]`,
             objectLabel: `sources[${i}]`,
           });
           if (typeof entry['id'] !== 'string' || entry['id'].trim().length === 0) {
             throw new OpcError(
               'VALIDATION_ERROR',
-              `T0 step "${stepKey}" (text.analyze_sources) sources[${i}].id must be a non-empty string`,
-              { stepKey, toolName, index: i, field: `${fieldPrefix}.input.sources[${i}].id` },
+              `T0 step "${context.stepKey}" (text.analyze_sources) sources[${i}].id must be a non-empty string`,
+              {
+                stepKey: context.stepKey,
+                toolName: context.toolName,
+                index: i,
+                field: `${context.fieldPrefix}.input.sources[${i}].id`,
+              },
             );
           }
           if (typeof entry['title'] !== 'string' || entry['title'].trim().length === 0) {
             throw new OpcError(
               'VALIDATION_ERROR',
-              `T0 step "${stepKey}" (text.analyze_sources) sources[${i}].title must be a non-empty string`,
-              { stepKey, toolName, index: i, field: `${fieldPrefix}.input.sources[${i}].title` },
+              `T0 step "${context.stepKey}" (text.analyze_sources) sources[${i}].title must be a non-empty string`,
+              {
+                stepKey: context.stepKey,
+                toolName: context.toolName,
+                index: i,
+                field: `${context.fieldPrefix}.input.sources[${i}].title`,
+              },
             );
           }
           if (typeof entry['text'] !== 'string' || entry['text'].trim().length === 0) {
             throw new OpcError(
               'VALIDATION_ERROR',
-              `T0 step "${stepKey}" (text.analyze_sources) sources[${i}].text must be a non-empty string`,
-              { stepKey, toolName, index: i, field: `${fieldPrefix}.input.sources[${i}].text` },
+              `T0 step "${context.stepKey}" (text.analyze_sources) sources[${i}].text must be a non-empty string`,
+              {
+                stepKey: context.stepKey,
+                toolName: context.toolName,
+                index: i,
+                field: `${context.fieldPrefix}.input.sources[${i}].text`,
+              },
             );
           }
         }
       }
 
       if (rawAttachmentIds !== undefined) {
-        assertValidUuidArrayField(rawAttachmentIds, `${fieldPrefix}.input.attachmentIds`, {
+        assertValidUuidArrayField(rawAttachmentIds, `${context.fieldPrefix}.input.attachmentIds`, {
           minItems: 1,
           maxItems: ANALYZE_SOURCES_MAX_ATTACHMENT_IDS,
         });
@@ -1056,8 +1049,12 @@ function assertValidT0StepBinding(
       if (!hasSources && !hasAttachmentIds) {
         throw new OpcError(
           'VALIDATION_ERROR',
-          `T0 step "${stepKey}" (text.analyze_sources) requires a non-empty "sources" or "attachmentIds" array`,
-          { stepKey, toolName, field: `${fieldPrefix}.input` },
+          `T0 step "${context.stepKey}" (text.analyze_sources) requires a non-empty "sources" or "attachmentIds" array`,
+          {
+            stepKey: context.stepKey,
+            toolName: context.toolName,
+            field: `${context.fieldPrefix}.input`,
+          },
         );
       }
 
@@ -1068,11 +1065,15 @@ function assertValidT0StepBinding(
       ) {
         throw new OpcError(
           'VALIDATION_ERROR',
-          `T0 step "${stepKey}" (text.analyze_sources) requires a "dimensions" array of 1..${ANALYZE_SOURCES_MAX_DIMENSIONS} non-empty strings`,
-          { stepKey, toolName, field: `${fieldPrefix}.input.dimensions` },
+          `T0 step "${context.stepKey}" (text.analyze_sources) requires a "dimensions" array of 1..${ANALYZE_SOURCES_MAX_DIMENSIONS} non-empty strings`,
+          {
+            stepKey: context.stepKey,
+            toolName: context.toolName,
+            field: `${context.fieldPrefix}.input.dimensions`,
+          },
         );
       }
-      normalizeStringArrayField(rawDimensions, `${fieldPrefix}.input.dimensions`);
+      normalizeStringArrayField(rawDimensions, `${context.fieldPrefix}.input.dimensions`);
 
       if (rawMaxExcerptChars !== undefined) {
         if (
@@ -1083,23 +1084,33 @@ function assertValidT0StepBinding(
         ) {
           throw new OpcError(
             'VALIDATION_ERROR',
-            `T0 step "${stepKey}" (text.analyze_sources) maxExcerptChars must be an integer between ${ANALYZE_SOURCES_MIN_EXCERPT_CHARS} and ${ANALYZE_SOURCES_MAX_EXCERPT_CHARS}`,
-            { stepKey, toolName, field: `${fieldPrefix}.input.maxExcerptChars` },
+            `T0 step "${context.stepKey}" (text.analyze_sources) maxExcerptChars must be an integer between ${ANALYZE_SOURCES_MIN_EXCERPT_CHARS} and ${ANALYZE_SOURCES_MAX_EXCERPT_CHARS}`,
+            {
+              stepKey: context.stepKey,
+              toolName: context.toolName,
+              field: `${context.fieldPrefix}.input.maxExcerptChars`,
+            },
           );
         }
       }
-      return;
-    }
-    case 'materials.list_and_read': {
+    },
+  ],
+  [
+    'materials.list_and_read',
+    (args, context) => {
       assertStrictObjectKeys(args, MATERIALS_LIST_AND_READ_ARG_KEYS, {
-        stepKey,
-        toolName,
-        field: `${fieldPrefix}.input`,
+        stepKey: context.stepKey,
+        toolName: context.toolName,
+        field: `${context.fieldPrefix}.input`,
       });
       if (args['attachmentIds'] !== undefined) {
-        assertValidUuidArrayField(args['attachmentIds'], `${fieldPrefix}.input.attachmentIds`, {
-          maxItems: MATERIALS_MAX_ATTACHMENT_IDS,
-        });
+        assertValidUuidArrayField(
+          args['attachmentIds'],
+          `${context.fieldPrefix}.input.attachmentIds`,
+          {
+            maxItems: MATERIALS_MAX_ATTACHMENT_IDS,
+          },
+        );
       }
       if (args['maxCharsPerFile'] !== undefined) {
         const maxCharsPerFile = args['maxCharsPerFile'];
@@ -1111,24 +1122,49 @@ function assertValidT0StepBinding(
         ) {
           throw new OpcError(
             'VALIDATION_ERROR',
-            `T0 step "${stepKey}" (materials.list_and_read) maxCharsPerFile must be an integer between ${MATERIALS_MIN_CHARS_PER_FILE} and ${MATERIALS_MAX_CHARS_PER_FILE}`,
-            { stepKey, toolName, field: `${fieldPrefix}.input.maxCharsPerFile` },
+            `T0 step "${context.stepKey}" (materials.list_and_read) maxCharsPerFile must be an integer between ${MATERIALS_MIN_CHARS_PER_FILE} and ${MATERIALS_MAX_CHARS_PER_FILE}`,
+            {
+              stepKey: context.stepKey,
+              toolName: context.toolName,
+              field: `${context.fieldPrefix}.input.maxCharsPerFile`,
+            },
           );
         }
       }
-      return;
-    }
-    default: {
-      if (extraSet !== undefined && extraSet.has(toolName)) {
-        return;
-      }
-      throw new OpcError(
-        'VALIDATION_ERROR',
-        `T0 step "${stepKey}" references unregistered or non-deterministic tool "${toolName}"`,
-        { stepKey, toolName, field: `${fieldPrefix}.capabilityRef` },
-      );
-    }
+    },
+  ],
+]);
+
+function assertValidT0StepBinding(
+  stepKey: string,
+  capabilityRef: string | null,
+  inputObj: Record<string, unknown>,
+  fieldPrefix: string,
+  extraT0ToolValidators?: T0ToolValidatorRegistry | undefined,
+  allowAttachmentBackedT0 = true,
+): void {
+  const { toolName, args } = resolveEffectiveT0Binding(
+    stepKey,
+    capabilityRef,
+    inputObj,
+    fieldPrefix,
+  );
+  const validator =
+    CORE_T0_TOOL_VALIDATORS.get(toolName) ??
+    resolveExtraT0ToolValidator(extraT0ToolValidators, toolName);
+  if (validator === undefined) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      `T0 step "${stepKey}" references unregistered or non-deterministic tool "${toolName}"`,
+      { stepKey, toolName, field: `${fieldPrefix}.capabilityRef` },
+    );
   }
+  validator(args, {
+    stepKey,
+    toolName,
+    fieldPrefix,
+    allowAttachmentBackedT0,
+  });
 }
 
 function normalizeStepDefs(
@@ -1136,7 +1172,7 @@ function normalizeStepDefs(
   options?: {
     readonly requireValidT0Binding?: boolean | undefined;
     readonly allowAttachmentBackedT0?: boolean | undefined;
-    readonly extraAllowedT0Tools?: ReadonlySet<string> | readonly string[] | undefined;
+    readonly extraT0ToolValidators?: T0ToolValidatorRegistry | undefined;
     readonly allowEmpty?: boolean;
     readonly fieldPrefix?: string;
   },
@@ -1199,7 +1235,7 @@ function normalizeStepDefs(
         capabilityRef,
         inputObj,
         `${fieldPrefix}[${i}]`,
-        options?.extraAllowedT0Tools,
+        options?.extraT0ToolValidators,
         options?.allowAttachmentBackedT0 ?? true,
       );
     }
@@ -1320,7 +1356,7 @@ function validateNormalizedSteps(
   options?: {
     readonly requireValidT0Binding?: boolean | undefined;
     readonly allowAttachmentBackedT0?: boolean | undefined;
-    readonly extraAllowedT0Tools?: ReadonlySet<string> | readonly string[] | undefined;
+    readonly extraT0ToolValidators?: T0ToolValidatorRegistry | undefined;
   },
 ): readonly NormalizedStepDef[] {
   const normalized = normalizeStepDefs(rawSteps, options);
@@ -1571,8 +1607,8 @@ export async function createTask(
   const steps = validateNormalizedSteps(input.steps, {
     requireValidT0Binding,
     allowAttachmentBackedT0,
-    ...(input.extraAllowedT0Tools !== undefined
-      ? { extraAllowedT0Tools: input.extraAllowedT0Tools }
+    ...(input.extraT0ToolValidators !== undefined
+      ? { extraT0ToolValidators: input.extraT0ToolValidators }
       : {}),
   });
 
@@ -4285,7 +4321,7 @@ export interface ReplanTaskInput {
   readonly addSteps?: readonly CreateTaskStepInput[];
   readonly invalidateApprovalsForStepKeys?: readonly string[];
   readonly invalidateAllPendingApprovals?: boolean;
-  readonly extraAllowedT0Tools?: ReadonlySet<string> | readonly string[] | undefined;
+  readonly extraT0ToolValidators?: T0ToolValidatorRegistry | undefined;
   readonly replanRequestDigest?: string | undefined;
 }
 
@@ -5023,8 +5059,8 @@ export async function replanTask(
 
   const addSteps = normalizeStepDefs(input.addSteps ?? [], {
     requireValidT0Binding: true,
-    ...(input.extraAllowedT0Tools !== undefined
-      ? { extraAllowedT0Tools: input.extraAllowedT0Tools }
+    ...(input.extraT0ToolValidators !== undefined
+      ? { extraT0ToolValidators: input.extraT0ToolValidators }
       : {}),
     allowEmpty: true,
     fieldPrefix: 'addSteps',
@@ -5388,7 +5424,7 @@ export async function replanTask(
             effectiveCapabilityRef,
             effectiveInput,
             `updateSteps[${u.stepKey}]`,
-            input.extraAllowedT0Tools,
+            input.extraT0ToolValidators,
           );
         }
         stepsToUpdate.push({

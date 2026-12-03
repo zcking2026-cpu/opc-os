@@ -3940,8 +3940,7 @@ export function FounderWorkspace({
             ...(revision.newGoal !== undefined && revision.newGoal !== null
               ? { newGoal: revision.newGoal }
               : {}),
-            ...(revision.newAcceptanceCriteria !== undefined &&
-            revision.newAcceptanceCriteria.length > 0
+            ...(revision.newAcceptanceCriteria !== undefined
               ? { newAcceptanceCriteria: revision.newAcceptanceCriteria }
               : {}),
             reuseStepKeys: revision.reuseStepKeys,
