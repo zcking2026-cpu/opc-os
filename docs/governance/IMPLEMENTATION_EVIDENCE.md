@@ -1,13 +1,13 @@
-# OPC OS 实施与探针证据台账（Implementation Evidence Ledger — Stage 0）
+# OPC OS 实施与探针证据台账（Implementation Evidence Ledger — Stage 0 + Batches 1–4）
 
 > **权威性与证据分级声明（Honesty & Non-Authority Rule，遵循 `engineering/IMPLEMENTATION_EVIDENCE_TEMPLATE.md`）**
-> 1. **`OPC-OS-v4.0.0-draft` 为 `draft/candidate` 基线**：本台账仅客观记录已执行的检查、探针与测试证据，**不**替代权威规范、已批准 ADR 或运行态 PostgreSQL 数据库权威，更**不**构成生产验收签批。
+> 1. **`OPC-OS-v4.0.0-draft` 为 `draft/candidate` 基线**：本台账仅客观记录已执行的检查、探针、独立交叉审查（CrossVerify）与测试证据，**不**替代权威规范、已批准 ADR 或运行态 PostgreSQL 数据库权威，更**不**构成生产验收签批。
 > 2. **严格禁止越级推定（Non-Equivalence Rules）**：
 >    - `V0/V1_DESIGN_ONLY` 绝对**不能**替代 `V2–V5` 真实数据库、HTTP/MCP、沙盒、供应商、并发、安全或业务验证；
 >    - `OFFLINE_REPLAY` 不等于 `V2–V5` 在线验证；
 >    - `LOCAL_PG16_DOCKER`（本地 PG16/Docker 替身）不证明真实外部供应商计费、强隔离或商业经营；
 >    - `DESIGN_READINESS_MATRIX.csv`（432 行 `UNVERIFIED`）与 `API_AUTHORIZATION_MATRIX.yaml` 均为设计目录，**不是**实际测试报告。
-> 3. **6 级证据分类**：`V0/V1_DESIGN_ONLY` ｜ `STATIC` ｜ `UNIT_MOCK` ｜ `LOCAL_PG16_DOCKER` ｜ `LIVE_PROVIDER_PROBE` ｜ `REAL_PRODUCTION_BUSINESS`（当前 `REAL_PRODUCTION_BUSINESS = 0`）。
+> 3. **6 级证据分类**：`V0/V1_DESIGN_ONLY` ｜ `STATIC` ｜ `UNIT_MOCK` ｜ `LOCAL_PG16_DOCKER` ｜ `LIVE_PROVIDER_PROBE` ｜ `REAL_PRODUCTION_BUSINESS`（当前 **`REAL_PRODUCTION_BUSINESS = 0`**）。
 
 ---
 
@@ -16,16 +16,21 @@
 | Evidence ID | Tier | Commit / Snapshot | Environment | Command / Probe | Expected | Observed Actual | Known Limitations |
 |---|---|---|---|---|---|---|---|
 | **`EV-01`** | `V0/V1_DESIGN_ONLY` | `OPC-OS-v4.0.0-draft` (494 files; v3.9 archive SHA-256 `28008385...12`) | Windows x64, Python `3.11.9` (`PYTHONUTF8=1`) | `PYTHONUTF8=1` 执行设计包 `preflight` 校验 + 3 组 `unittest`（`engineering/tests`, `agent-specification/tests`, `foundation/tests`） | 493 项清单哈希一致、活动文档相对链接无断链、V0/V1 参考单测全部通过 | **PASS（仅 V0/V1）**：`preflight` 493 哈希 PASS（245 活动 MD / 2,349 相对链接）；`engineering/tests` **291 OK** + `agent-specification/tests` **6 OK** + `foundation/tests` **6 OK** = **303/303 OK** | 仅内存参考模型与静态一致性；**0 项 V2–V5**；432 行矩阵全 `UNVERIFIED`；44 入口 `API-01..04` 实测 `not_executed`；Windows 未设 `PYTHONUTF8=1` 时 `preflight.py`/`readiness.py` 触发 CP936/GBK `UnicodeDecodeError`。 |
-| **`EV-02`** | `LOCAL_PG16_DOCKER` | `5b2df12`（只读快照 `2026-12-03T19:52:00Z`） | Docker `opc-postgres` (`pgvector/pgvector:pg16`, `127.0.0.1:54329`, DB `opc_dev`, PG `16.16`) | `docker exec opc-postgres psql -U opc -d opc_dev` 只读探针（扩展、角色、迁移、表数、RLS、`pg_policies`、基线行数） | 数据库健康、扩展齐全、11 份迁移与仓库一致、如实盘点角色与 RLS 现状 | **PASS（发现安全缺口）**：PG `16.16`；`pgcrypto 1.3`/`plpgsql 1.0`/`vector 0.8.7`；`public.opc_schema_migrations` 11/11 迁移已应用；**129** 张 `opc.*` 表；**0/129 表开 RLS（0 `pg_policies`）**；仅存 superuser `opc`（`rolsuper=t, rolbypassrls=t`）；行数 `companies=1, principals=6, tasks=7, runs=18, steps=17, audit_logs=649,011` | 非多租户强隔离配置（缺 `opc_app`/`opc_runtime` 非特权角色与 RLS）；`audit_logs` 已膨胀至 `649,011` 行；本探针仅读 `opc_dev`，未在独立空库执行 v4.0 13 份候选迁移。 |
-| **`EV-03`** | `LIVE_PROVIDER_PROBE` | `5b2df12`（实时只读探针 `2026-12-03T19:52:00Z`） | 本机 Magpie OpenAI 兼容网关 `http://127.0.0.1:3425/v1`（key `magpie`），模型 `codex/gpt-6.2-sol` | `GET /v1/models` + 4 项单轮实时调用：(a) 基础补全、(b) `tools` 函数调用、(c) `json_object`、(d) `stream: true` + `include_usage: true` | 模型目录可达，4 项接口协议与用量回传全部正常 | **4/4 PASS**：`GET /v1/models` `HTTP 200` 返回 **`39` 模型**；`codex/gpt-6.2-sol` (a) `"OK"` (5424/5/5429)、(b) `tool_calls[0]=ping({"msg":"hi"})` (5459/35/5494)、(c) `{"ok":true}` (5426/12/5438)、(d) SSE 流 + `[DONE]` + usage (5423/6/5429) | 每次单行请求基线消耗 **`~5,423–5,459` `prompt_tokens`**（代理/上游上下文开销，`cached_tokens=5,248`）；非生产计费供应商；全仓 Vitest 自动化活体模型测试为 **0**；`model-probe.ts` 读 `OPC_OPENAI_*` 与服务端 `OPC_MODEL_*` 不一致。 |
-| **`EV-04`** | `LOCAL_PG16_DOCKER` | `5b2df12`（`2026-12-03T19:52:00Z` 实探 + `2026-11-30T03:51:50Z` Phase 0 报告） | Windows x64, Docker `29.8.2`, 镜像 `python:3.11-alpine` / `opc-local/codex:0.172.0-linux-x64` / `opc-media-sandbox:local` / `node:22-alpine` | `docker version`/`images`/`ps -a` + `docker run --rm --entrypoint sh opc-local/codex:0.172.0-linux-x64` + 既有 `probe:phase0` 报告核验 + 宿主机 `PATH` 与仓库 grep | 核实沙盒隔离历史结果、本地镜像能力、宿主机 CLI 与代码引用真相 | **PASS（确认未接线）**：既有 `DockerSandboxRunner` **6/6 隔离项 PASS**（`4823ms`, `0` 孤儿容器）；`opc-local/codex:0.172.0-linux-x64` 内含 `/usr/local/bin/codex`（`codex-cli 0.172.0`）与 `Python 3.11.18`（无 `node`）；宿主机 `PATH` 缺 `codex`/`claude`/`uv`；全仓对 `opc-local/codex` **0 引用** | `CodingRuntimePort` 10 项生命周期全 `UNKNOWN`；默认 Docker 未证非信任代码强逃逸防护（`Q-07`）；`createSandboxScriptTool` 暴露 `'restricted'` 与 `DockerSandboxRunner` 硬拒绝矛盾；存在约 30+ 个历史已退出 `opc-local-*` 容器。 |
-| **`EV-05`** | `STATIC` + `UNIT_MOCK` + `LOCAL_PG16_DOCKER` | `5b2df12`（`fix/core-reliability-remediation` @ `5b2df12`，同步 `origin` 0/0） | Windows x64, Node `v24.20.0`, pnpm `10.34.9`, Vitest, PG `16.16`, Docker `29.8.2`, 受控浏览器 `index-BY8l94EM.js` | 全仓 `.test.ts` 静态清单统计 + `5b2df12` 已记录验证套组（`verify:console`、`typecheck`、`test:unit`、`harness.test.ts`、13 集成/E2E 套件、Section 7 浏览器恢复矩阵） | 准确区分静态总库规模、最近基线实跑通过项与真实基础设施层级 | **清单**：90 文件 / 153 `describe` / **652** 用例（`30` 纯单测/Mock、`4` 仅 Docker、`43` 仅 PG16、`13` PG16+Docker、**`0` 活体模型**）。**`5b2df12` 实跑 PASS**：`verify:console` **34/34**（`index-BY8l94EM.js`）、`typecheck` **PASS**、`harness.test.ts` **27/27**（含于 `test:unit` 28 文件/334）、13 集成/E2E 套件 **67/67**（共 45 文件/435 用例 PASS）、Section 7 浏览器恢复 **11/11 PASS** | Stage 0 本次只读审计未重跑全部 90 文件（引用 `5b2df12` 既有实跑记录与静态盘点）；所有集成/E2E 使用 `MockModelProvider` 或 Mock `fetchFn`；`FT-01`–`FT-09` 无字面标签；无真实商业/多用户负载压测。 |
+| **`EV-02`** | `LOCAL_PG16_DOCKER` | `5b2df12`（Stage 0 只读快照 `2026-12-03T19:52:00Z`） | Docker `opc-postgres` (`pgvector/pgvector:pg16`, `127.0.0.1:54329`, DB `opc_dev`, PG `16.16`) | `docker exec opc-postgres psql -U opc -d opc_dev` 只读探针（扩展、角色、迁移、表数、RLS、`pg_policies`、基线行数） | 数据库健康、扩展齐全、11 份迁移与仓库一致、如实盘点角色与 RLS 现状 | **PASS（发现安全缺口）**：PG `16.16`；`pgcrypto 1.3`/`plpgsql 1.0`/`vector 0.8.7`；`public.opc_schema_migrations` 11/11 迁移已应用；**129** 张 `opc.*` 表；**0/129 表开 RLS（0 `pg_policies`）**；仅存 superuser `opc`（`rolsuper=t, rolbypassrls=t`）；行数 `companies=1, principals=6, tasks=7, runs=18, steps=17, audit_logs=649,011` | 非多租户强隔离配置（缺 `opc_app`/`opc_runtime` 非特权角色与 RLS）；`audit_logs` 已膨胀至 `649,011` 行；本探针仅读 `opc_dev`（后续独立临时库 13-SQL 探针与 RLS 原型见 `EV-09`、`EV-10`）。 |
+| **`EV-03`** | `LIVE_PROVIDER_PROBE` | `5b2df12`（Stage 0 实时只读探针 `2026-12-03T19:52:00Z`） | 本机 Magpie OpenAI 兼容网关 `http://127.0.0.1:3425/v1`（key `magpie`），模型 `codex/gpt-6.2-sol` | `GET /v1/models` + 4 项单轮实时调用：(a) 基础补全、(b) `tools` 函数调用、(c) `json_object`、(d) `stream: true` + `include_usage: true` | 模型目录可达，4 项接口协议与用量回传全部正常 | **4/4 PASS**：`GET /v1/models` `HTTP 200` 返回 **`39` 模型**；`codex/gpt-6.2-sol` (a) `"OK"` (5424/5/5429)、(b) `tool_calls[0]=ping({"msg":"hi"})` (5459/35/5494)、(c) `{"ok":true}` (5426/12/5438)、(d) SSE 流 + `[DONE]` + usage (5423/6/5429) | 每次单行请求基线消耗 **`~5,423–5,459` `prompt_tokens`**（代理/上游上下文开销，`cached_tokens=5,248`）；非生产计费供应商；全仓 Vitest 自动化活体模型测试为 **0**（`model-probe.ts` 环境变量漂移已于 Batch 1 `EV-06` 修复）。 |
+| **`EV-04`** | `LOCAL_PG16_DOCKER` | `5b2df12`（Stage 0 `2026-12-03T19:52:00Z` 实探 + `2026-11-30T03:51:50Z` Phase 0 报告） | Windows x64, Docker `29.8.2`, 镜像 `python:3.11-alpine` / `opc-local/codex:0.172.0-linux-x64` / `opc-media-sandbox:local` / `node:22-alpine` | `docker version`/`images`/`ps -a` + `docker run --rm --entrypoint sh opc-local/codex:0.172.0-linux-x64` + 既有 `probe:phase0` 报告核验 + 宿主机 `PATH` 与仓库 grep | 核实沙盒隔离历史结果、本地镜像能力、宿主机 CLI 与代码引用真相 | **PASS（Stage 0 基线确认未接线）**：既有 `DockerSandboxRunner` **6/6 隔离项 PASS**（`4823ms`, `0` 孤儿容器）；`opc-local/codex:0.172.0-linux-x64` 内含 `/usr/local/bin/codex`（`codex-cli 0.172.0`）与 `Python 3.11.18`（无 `node`）；宿主机 `PATH` 缺 `codex`/`claude`/`uv`；Stage 0 时全仓对 `opc-local/codex` **0 引用** | `CodingRuntimePort` 活体执行生命周期仍为 `unknown`（后续 Batch 1 `EV-06` 接入离线健康探针、Batch 4 `EV-09` 完成离线 `--help`/`exec --help` 参数盘点）；默认 Docker 未证非信任代码强逃逸防护（`Q-07`）；存在约 30+ 个历史已退出 `opc-local-*` 容器。 |
+| **`EV-05`** | `STATIC` + `UNIT_MOCK` + `LOCAL_PG16_DOCKER` | `5b2df12`（Stage 0 基线，`fix/core-reliability-remediation` 未触动） | Windows x64, Node `v24.20.0`, pnpm `10.34.9`, Vitest, PG `16.16`, Docker `29.8.2`, 受控浏览器 `index-BY8l94EM.js` | 全仓 `.test.ts` 静态清单统计 + `5b2df12` 已记录验证套组（`verify:console`、`typecheck`、`test:unit`、13 集成/E2E 套件、Section 7 浏览器恢复矩阵） | 准确区分 Stage 0 静态总库规模、基线实跑通过项与真实基础设施层级 | **Stage 0 基线清单**：90 文件 / 153 `describe` / 652 用例（`30` 纯单测/Mock、`4` 仅 Docker、`43` 仅 PG16、`13` PG16+Docker、**`0` 活体模型**）。**`5b2df12` 实跑 PASS**：`verify:console` **34/34**、`typecheck` **PASS**、`test:unit` 28 文件/334、13 集成/E2E 套件 **67/67**（合计 45 文件/435 用例 PASS）、Section 7 浏览器恢复 **11/11 PASS** | Stage 0 基线快照（Batch 1–4 扩展至 **96** `.test.ts` 文件与最新实跑全量快照见 `EV-10`）；所有集成/E2E 使用 `MockModelProvider` 或 Mock `fetchFn`；无真实商业/多用户负载压测。 |
+| **`EV-06`** | `UNIT_MOCK` + `LOCAL_PG16_DOCKER` + `LIVE_PROVIDER_PROBE` | `d1de30e`（**Batch 1**，`feat/v4-realignment-stage0-m0`） | Windows x64, PG `16.16`, Docker `29.8.2`, Magpie `codex/gpt-6.2-sol` | `pnpm probe:phase0`（`OPC_PROBE_ALLOW_LIVE_MODEL=1`）+ `pnpm typecheck` + `pnpm test:unit` + `orchestration-e2e` + 3 套集成/E2E + CrossVerify (`aud_56d8b912e38abe7b` / `aud_ae17298d03e34960`) | M0 探针修复刷新报告；L5/L6 抗裁剪且不污染 schema v1 checkpoint；DB 核验父任务绑定；工具调用实时重查 DB Manifest/授权/租约 | **PASS**：`probe:phase0` 3/3 PASS 并刷新 [phase-0-probe-report.md](../evidence/phase-0-probe-report.md)；`typecheck` exit 0；`test:unit` **28/340 PASS**；`orchestration-e2e` **26/26 PASS** + 3 套 **8/8 PASS**；CrossVerify 2 轮共 **9/9 项发现 FIXED（0 遗留发现）** | 仅覆盖 Batch 1 范围（M0 探针、L5/L6、父任务绑定与 Manifest 工具守卫）；2 次 CrossVerify 均在第 3 轮触发机械 Rule 2 anchor-freshness 升级并按 2-session 止损规则结束（0 CRITICAL/HIGH/MEDIUM/LOW 遗留）。 |
+| **`EV-07`** | `UNIT_MOCK` + `LOCAL_PG16_DOCKER` | `b886df6`（**Batch 2**，`feat/v4-realignment-stage0-m0`） | Windows x64, PG `16.16`, Docker `29.8.2`, Vitest | `batch2-tenant-mcp-hydration-reconcile.test.ts` + `managed-mcp-gateway` / `external-mcp-manager` 单测 + `phase-3-acceptance` + CrossVerify (`aud_b3e0c1aa2e0fb29c`) | 租户隔离 MCP/ExternalMcp、`networkMode='none'`、DB 能力头回填/对账、`Skill` 不再暴露为 MCP 工具、`CREATED` 拦截与回滚后 `DENY` 审计、HR Blocker #7 `asset_lineage_edge`、`ReconcileFact` HTTP/CLI | **PASS**：`batch2-tenant-mcp-hydration-reconcile` **13/13 PASS**；`ExternalMcpManager` `bindingToken` 最终修复验证 **32/32 PASS**；CrossVerify `aud_b3e0c1aa2e0fb29c` 中 `F-001/002/005/006/007/008` 验证 FIXED、`F-003` 最终修复已验通过、`F-004` 刻意保留 `sandboxRunner.run` 前即时 `FOR SHARE` 校验 | `F-004` 明确不在 `docker run` 子进程启动期间持有 PG 锁（坚守“数据库事务内严禁外部 I/O”核心不变量）；动态外部 MCP 配置重启持久化与生产 `actionAdapter` 外发仍未启用（后者受 Founder 阻塞）。 |
+| **`EV-08`** | `UNIT_MOCK` + `LOCAL_PG16_DOCKER` | `7bfcffc`（**Batch 3**，`feat/v4-realignment-stage0-m0`） | Windows x64, PG `16.16`, Vitest | `http-embedding-provider.test.ts` + `http-model-gateway.test.ts` + `batch3-auth-embedding-f001.test.ts` + `batch3-runtime-org-ops-canary.test.ts` + CrossVerify (`aud_1904fbdfae228187`) | 可选 `HttpEmbeddingProvider`、全入口向量接线一致、外调前鉴权/幂等/连续性守卫、双通道非阻塞并发运行态与无上限 `bigint` 老化、`@opc/org` TTL 清理、主动 UTC 扫描与去重 `P1`/`P2` 注意力收件箱、M7 `telemetryOnly` 灰度写回、L5 `Skill` 三态作用域上限、完整 `CognitiveStrategyRecord` | **PASS**：`batch3-auth-embedding-f001` **6/6 PASS**、`batch3-runtime-org-ops-canary` **9/9 PASS**、`http-embedding-provider` & `http-model-gateway` 全通过；CrossVerify `aud_1904fbdfae228187` **11/11 项追踪发现 FIXED（0 CRITICAL/HIGH/MEDIUM/LOW）** | `HttpEmbeddingProvider` 默认按 opt-in 配置启用（生产神经向量供应商待 Founder `Q-09` 裁决）；CrossVerify 第 3 轮仅触发机械 Rule 2 anchor-freshness 升级（0 遗留代码发现）；`bindInitiativeTask` 与跨任务 Goal/KPI 仍属 M4。 |
+| **`EV-09`** | `LOCAL_PG16_DOCKER` | **Batch 4A**（工作区，基于 `7bfcffc`） | Docker `opc-postgres`（PG `16.16` 临时库 `opc_v4_probe_9b8327c9`，`finally` 清理，`opc_dev` 零触碰）+ Docker `opc-local/codex:0.172.0-linux-x64`（`--network=none --read-only`） | (a) `G01` 按 `MIGRATION_SEQUENCE.yaml` `probe_order` 执行全部 13 份 v4.0.0 候选 SQL + 与 `migrations/0000–0010` 结构对比；(b) `G03`/`Q-04` 离线只读执行 `codex --help` 与 `codex exec --help` | 实证 v4.0.0 13 份候选脚本可在 PG16 干净建库并量化表结构差异；盘点 `codex-cli 0.172.0` 离线子命令与非交互参数且不越权触发活体调用 | **PASS**：(a) 13/13 SQL 执行 PASS，建 **`97`** 张基表、**`97/97` RLS 启用**、**`97`** 条 Policy、**`104`** 个 Trigger；与仓库 `0000–0010`（129 表 / 0 RLS）对比得 **`69` 共享表 / `28` 仅 v4.0 表 / `60` 仅仓库 M5–M7/Founder-Desk 表**；(b) 确认 `codex-cli 0.172.0` 子命令与非交互参数及只读 rootfs 优雅降级（仅 `os error 30` 警告） | 仅证明全新临时库可执行 v4.0.0 13-SQL（**强力支撑 `FOUNDER_DECISIONS.md` §6 方案 A**，严禁在现有 `opc_dev` 重放）；Codex 活体执行生命周期（`start`..`cleanup`）仍严格保持 `unknown`，待 `Q-04`/`Q-07` Founder 裁决。 |
+| **`EV-10`** | `STATIC` + `UNIT_MOCK` + `LOCAL_PG16_DOCKER` | **Batch 4B**（工作区，基于 `7bfcffc`；提交前最终回归快照） | Windows x64, Node `v24.20.0`, pnpm `10.34.9`, Vitest, PG `16.16`（`withIsolatedTestDb`，`opc_dev` 零触碰） | (a) `m0-rls-isolation-prototype.test.ts`（`G02`/`H14`）；(b) `ft-01-to-09-fault-matrix.test.ts`（`FT-01`–`FT-09`）；(c) 4 条单次新鲜回归命令（`verify:console`、`typecheck`、`test:unit`、9 套顺序 PG16 集成/E2E `--fileParallelism=false`） | 隔离原型证明非特权角色 + 强制 RLS 生效且零角色泄漏；显式 `FT-01`–`FT-09` 全过；全套回归 0 失败 0 跳过 | **42 文件 / 469/469 用例 PASS（0 失败 / 0 跳过）**：`verify:console` **4/34**（`index-BY8l94EM.js`）、`typecheck` **exit 0**、`test:unit` **29/362**、9 套 PG16 集成/E2E **9/73**（含 `m0-rls-isolation-prototype` **1/1**、`ft-01-to-09-fault-matrix` **9/9**、`batch2` **13/13**、`batch3-auth` **6/6**、`batch3-runtime` **9/9**、`orchestration-e2e` **26/26**、`phase-1/2/3-acceptance` 各 **3/3**）；全仓增至 **96** `.test.ts` 文件 | `m0-rls-isolation-prototype` 为 6 张核心表隔离原型，**不等于** `opc_dev`/生产库已完成 129 表 RLS 切换；全仓自动化活体模型 E2E 仍为 **0**；`REAL_PRODUCTION_BUSINESS` 仍为 **0**。 |
 
 ---
 
 ## 2. 分项详细证据记录（Detailed Evidence Entries）
 
-### EV-01：`OPC-OS-v4.0.0-draft` 设计包 V0/V1 校验与单测
+### EV-01：`OPC-OS-v4.0.0-draft` 设计包 V0/V1 校验与单测（Stage 0 基线）
 - **Tier**: `V0/V1_DESIGN_ONLY`
 - **Snapshot**: `OPC-OS-v4.0.0-draft`（494 文件 = 493 项 `FILE_MANIFEST.json` 哈希条目 + 清单自身）
 - **Environment**: Windows x64 (`win32 10.0.26200`), Python `3.11.9` (`C:\DevEnv\python\Python311\python.exe`)
@@ -34,12 +39,12 @@
     - `preflight` 完整性校验：493 项文件哈希全部匹配 PASS；245 份活动 Markdown 中 2,349 处相对链接存在性检查 PASS。
     - Python `unittest` 合计 **303 / 303 OK**：`engineering/tests` **291 OK**、`agent-specification/tests` **6 OK**、`foundation/tests` **6 OK**（较 v3.9 的 287 项新增 16 项负例；参见 `CONF-V4-01` 与 `README.md:66` 宣称 14 项的文档偏差）。
   - **Windows 编码缺陷复现记录**：在未设置 `PYTHONUTF8=1` 的默认 CP936/GBK 代码页下，`preflight.py` 与 `readiness.py` 因 `.read_text()` / `.open()` 未传 `encoding='utf-8'` 直接抛出 `UnicodeDecodeError`（登记为 `CONF-V4-08`）。
-- **Limitations**: 仅证明设计包文档、Schema、CSV/YAML 交叉引用与内存参考算法自洽；**0 项**真实 PostgreSQL、HTTP、MCP、沙盒、模型供应商或商业验证；301 需求全部为 `未核验/未执行`。
+- **Limitations**: 仅证明设计包文档、Schema、CSV/YAML 交叉引用与内存参考算法自洽；**0 项**真实 PostgreSQL、HTTP、MCP、沙盒、模型供应商或商业验证；301 需求在设计包内全部为 `未核验/未执行`。
 
-### EV-02：本机真实 PostgreSQL 16.16（`opc_dev`）实探
+### EV-02：本机真实 PostgreSQL 16.16（`opc_dev`）实探（Stage 0 基线）
 - **Tier**: `LOCAL_PG16_DOCKER`
-- **Commit / Timestamp**: `5b2df12` ｜ `2026-12-03T19:52:00Z`（严格只读，零数据变更）
-- **Environment**: 容器 `opc-postgres`（`pgvector/pgvector:pg16`，状态 `Up 8 hours (healthy)`，映射 `127.0.0.1:54329->5432/tcp`）
+- **Commit / Timestamp**: `5b2df12` ｜ `2026-12-03T19:52:00Z`（严格只读，零数据变更；Batches 1–4 期间始终未修改 `opc_dev`）
+- **Environment**: 容器 `opc-postgres`（`pgvector/pgvector:pg16`，映射 `127.0.0.1:54329->5432/tcp`）
 - **Observed Results**:
   - 内核版本：`PostgreSQL 16.16 (Debian 16.16-1.pgdg12+1) x86_64`。
   - 扩展：`pgcrypto 1.3`、`plpgsql 1.0`、`vector 0.8.7`。
@@ -47,9 +52,9 @@
   - 迁移台账：`public.opc_schema_migrations` 共 **11 行**（`0000_phase0_meta.sql` 至 `0010_orchestration_clarification_replan.sql`，与 `migrations/` 磁盘文件 100% 匹配）。
   - 表与 RLS：Schema `opc` 共 **`129`** 张基础表（`relkind='r'`），**129/129 张表** `relrowsecurity=f` 且 `relforcerowsecurity=f`，`pg_policies` 为 **`0`** 行。
   - `opc_dev` 快照行数：`companies = 1`、`principals = 6`、`tasks = 7`、`runs = 18`、`steps = 17`、`audit_logs = 649,011`。
-- **Limitations**: 无法满足 `G02`/`H14` 对非 `SUPERUSER`/非 `BYPASSRLS` 与强制 RLS 的安全证明要求；开发库 `audit_logs` 存在高频积累。
+- **Limitations**: 无法满足 `G02`/`H14` 生产多租户隔离要求（隔离临时库原型验证见 `EV-10`，正式迁移切换仍待 Founder 签批方案 A/B）；开发库 `audit_logs` 存在高频积累。
 
-### EV-03：本机 Live Model Provider（Magpie `http://127.0.0.1:3425/v1`）探针
+### EV-03：本机 Live Model Provider（Magpie `http://127.0.0.1:3425/v1`）探针（Stage 0 基线）
 - **Tier**: `LIVE_PROVIDER_PROBE`
 - **Commit / Timestamp**: `5b2df12` ｜ `2026-12-03T19:52:00Z`
 - **Environment**: `http://127.0.0.1:3425/v1`（key `magpie`），目标模型 `codex/gpt-6.2-sol`
@@ -60,66 +65,146 @@
     2. **函数调用 (`tools`)** (`max_tokens: 64`)：`finish_reason="tool_calls"`, `tool_calls[0]={ name: "ping", arguments: "{\"msg\":\"hi\"}" }`；`prompt_tokens=5459, completion_tokens=35, total_tokens=5494`。
     3. **JSON 模式 (`response_format: json_object`)** (`max_tokens: 32`)：`finish_reason="stop"`, `content="{\"ok\":true}"`；`prompt_tokens=5426, completion_tokens=12, total_tokens=5438`。
     4. **流式输出 (`stream: true`, `include_usage: true`)** (`max_tokens: 32`)：SSE 含 `: keepalive`、`delta.content`（`"Hi"`, `"!"`）、`finish_reason="stop"`、末帧 usage 与 `data: [DONE]`；`prompt_tokens=5423, completion_tokens=6, total_tokens=5429`（`cached_tokens=5248`）。
-- **Limitations**: 即使单行测试 Prompt 也产生约 `5.4k` `prompt_tokens` 基线开销（做 M1/M3 成本估算与上下文预算核算时必须计入）；本机 Magpie 仅代表开发代理可用，不代表生产 SLA/计费对账；`packages/gateway/src/probes/model-probe.ts` 默认读取 `OPC_OPENAI_*` 而非 `OPC_MODEL_*`，导致 `pnpm probe:phase0` 默认跳过。
+- **Limitations**: 即使单行测试 Prompt 也产生约 `5.4k` `prompt_tokens` 基线开销（做 M1/M3 成本估算与上下文预算核算时必须计入）；本机 Magpie 仅代表开发代理可用，不代表生产 SLA/计费对账。
 
-### EV-04：Docker 29.8.2、沙盒隔离与 `opc-local/codex:0.172.0-linux-x64` 实探
+### EV-04：Docker 29.8.2、沙盒隔离与 `opc-local/codex:0.172.0-linux-x64` 实探（Stage 0 基线）
 - **Tier**: `LOCAL_PG16_DOCKER`
-- **Commit / Timestamps**: `5b2df12`（本次镜像/环境实探 `2026-12-03T19:52:00Z`；引证 `docs/evidence/phase-0-probe-report.md` 实跑 `2026-11-30T03:51:50.792Z`）
+- **Commit / Timestamps**: `5b2df12`（Stage 0 实探 `2026-12-03T19:52:00Z`；历史 Phase 0 报告 `2026-11-30T03:51:50.792Z`；Batch 1 已于 `2026-12-03T21:36:35.103Z` 刷新报告见 `EV-06`）
 - **Environment**: Docker Client/Server `29.8.2`，宿主机 Windows x64（`node v24.20.0`, `pnpm 10.34.9`, `python 3.11.9`, `git 2.56.0.windows.4`）
 - **Observed Results**:
-  - **沙盒隔离（既有 Phase 0 实跑记录）**：`DockerSandboxRunner`（镜像 `python:3.11-alpine`）**6/6 PASS**（耗时 `4823ms`，`0` 孤儿容器）：`benign-exec`、`secret-non-leakage`、`network-egress-blocked`、`read-only-mounts`、`traversal-and-symlink`、`timeout-cleanup`。
+  - **沙盒隔离**：`DockerSandboxRunner`（镜像 `python:3.11-alpine`）**6/6 PASS**（0 孤儿容器）：`benign-exec`、`secret-non-leakage`、`network-egress-blocked`、`read-only-mounts`、`traversal-and-symlink`、`timeout-cleanup`。
   - **本地关键镜像**：`opc-media-sandbox:local`（271MB）、`node:22-alpine`（239MB）、`python:3.11-alpine`（84.6MB）、`pgvector/pgvector:pg16`（647MB）、`postgres:16-alpine`（420MB）、**`opc-local/codex:0.172.0-linux-x64`（534MB, `d34c82f7aa2b`）**。
-  - **Codex 容器内实测**：`docker run --rm --entrypoint sh opc-local/codex:0.172.0-linux-x64` 证实容器内存在 `/usr/local/bin/codex`（**`codex-cli 0.172.0`**）与 `Python 3.11.18`（无 `node`）。
-  - **宿主机 PATH 与代码引用**：宿主机 `PATH` 中 `codex`/`claude`/`uv` 均 `NOT_FOUND`；全仓（`apps/`、`packages/`、`docker/`、`scripts/`、`tests/`、`docs/`）对 `opc-local/codex` 引用数为 **`0`**；`OPC_CODING_RUNTIME` 环境变量不存在。
+  - **Codex 容器内实测**：容器内存在 `/usr/local/bin/codex`（**`codex-cli 0.172.0`**）与 `Python 3.11.18`（无 `node`）；宿主机 `PATH` 缺 `codex`/`claude`/`uv`。
   - **容器卫生现状**：`docker ps -a` 存在约 30+ 个历史已退出 `opc-local-*`（`postgres:16-alpine`）容器。
-- **Limitations**: `CodingRuntimePort` 全部 10 项能力（`start`/`status`/`events`/`checkpoint`/`resume`/`cancel`/`artifacts`/`usage`/`health`/`cleanup`）仍为 `UNKNOWN`；默认 Docker 沙盒尚未完成 `Q-07` 非信任代码强隔离威胁模型验证。
+- **Limitations**: 默认 Docker 沙盒尚未完成 `Q-07` 非信任代码强隔离威胁模型验证；Codex 活体生命周期能力矩阵（`start`..`cleanup`）仍为 `unknown`（离线参数盘点见 `EV-09`）。
 
-### EV-05：代码库自动化测试全量盘点、`5b2df12` 实跑记录与 `FT-01`–`FT-20` 映射
-- **Tier**: `STATIC`（全仓静态盘点）+ `UNIT_MOCK` + `LOCAL_PG16_DOCKER`（`5b2df12` 实跑）
+### EV-05：Stage 0 代码库自动化测试全量盘点与 `5b2df12` 实跑基线
+- **Tier**: `STATIC` + `UNIT_MOCK` + `LOCAL_PG16_DOCKER`
 - **Commit**: `5b2df12f3424e38a1c2fcc038f18e894acc7f4a8`（引证 [migration-matrix-and-verification.md](../ui-ux/migration-matrix-and-verification.md)）
-- **全仓测试静态清单（90 文件 / 153 `describe` / 652 用例）**：
-  - 按目录：`packages/*/test/*.test.ts` **28 文件 / 226 用例**；`tests/unit/*.test.ts` **5 文件 / 34 用例**；`tests/integration/*.test.ts` **50 文件 / 369 用例**；`tests/e2e/*.test.ts` **7 文件 / 23 用例**。
-  - 按真实底层基础设施：
-    - `UNIT_MOCK`（纯内存/Mock `fetchFn`/回环 HTTP）：**30 文件**
-    - `LOCAL_PG16_DOCKER`（仅 Docker）：**4 文件**
-    - `LOCAL_PG16_DOCKER`（仅本机 PG16 `withIsolatedTestDb`）：**43 文件**
-    - `LOCAL_PG16_DOCKER`（本机 PG16 + 本机 Docker）：**13 文件**
-    - `LIVE_PROVIDER_PROBE`（活体外部模型端到端）：**`0` 文件**
-- **`5b2df12` 最近实跑通过记录（0 失败 / 0 跳过）**：
-  - `pnpm verify:console`（构建 `dist/assets/index-BY8l94EM.js` + `OPC_REQUIRE_CONSOLE_BUNDLE=1`）：**4 文件 / 34/34 PASS**。
-  - `pnpm typecheck`（`tsc -b && tsc -p tsconfig.test.json --noEmit`）：**PASS**（Exit 0）。
-  - `pnpm test:unit`：**28 文件 / 334 assertions PASS**（含 `packages/runtime/test/harness.test.ts` **27/27 PASS**）。
-  - **13 个集成/E2E 套件（67/67 PASS）**：9 个 M1–M7 server/CLI/actions/budget 文件 **35/35 PASS** + 4 个核心编排文件（`founder-desk.test.ts`、`founder-threads-media.test.ts`、`orchestration-e2e.test.ts`、`tests/e2e/phase-1-acceptance.test.ts`）**32/32 PASS**（上述自动测试合计 **45 文件 / 435 用例 PASS**）。
-  - **Section 7 受控 API 浏览器恢复矩阵（`index-BY8l94EM.js` @ `http://127.0.0.1:3099/`）**：**11/11 场景 PASS**（`S1, S2, S3, S4, S5, S7, S8, S9, S10, S11, S12`，0 JS 控制台错误，0 更改 `opc_dev`）。
-
-#### `FT-01`–`FT-20` 故障注入覆盖现状映射
-| 门禁 ID | 代码库标注状态 | 对应测试文件 | 当前最高证据级别 |
-|---|---|---|---|
-| **`FT-01`–`FT-09`** | **无字面 `FT-01..09` 标签**（由 `SM-01..07`、`sandbox-security`、`m1-*` 与 `phase-1-acceptance` 间接覆盖） | `sandbox-security.test.ts`, `m1-governance-and-bootstrap.test.ts`, `m1-tasks-leases-waits.test.ts`, `m1-budget-and-quota.test.ts`, `m1-actions-and-stop.test.ts`, `phase-1-acceptance.test.ts` | `LOCAL_PG16_DOCKER` + `UNIT_MOCK`（缺活体模型、缺非 superuser RLS、缺生产 `actionAdapter`） |
-| **`FT-10`–`FT-12`** | 显式标注 | `m2-lca-routing-and-plans.test.ts`, `m2-mailbox-and-handoff.test.ts`, `m2-server-and-cli.test.ts`, `phase-2-acceptance.test.ts` | `LOCAL_PG16_DOCKER`（仅控制面 HTTP/服务层，`@opc/org` 未接运行态） |
-| **`FT-13`–`FT-17`, `FT-19`** | 显式标注 | `m3-memory-and-rag.test.ts`, `m3-capability-registry.test.ts`, `m3-coding-and-evolution.test.ts`, `m3-execution-rag-and-experiments.test.ts`, `phase-3-acceptance.test.ts` | `LOCAL_PG16_DOCKER` + `UNIT_MOCK`（哈希向量器 + 硬编码构建脚本 + MockModel） |
-| **`FT-18`, `FT-20`** | 显式标注 | `m4-commercial-ops.test.ts`, `m4-replay-and-recovery.test.ts`, `phase-4-acceptance.test.ts` | `LOCAL_PG16_DOCKER`（本机临时库 DR 演练，非跨机生产 RTO/RPO） |
+- **Stage 0 基线静态清单（90 文件 / 153 `describe` / 652 用例）**：
+  - 按目录：`packages/*/test/*.test.ts` **28 文件**；`tests/unit/*.test.ts` **5 文件**；`tests/integration/*.test.ts` **50 文件**；`tests/e2e/*.test.ts` **7 文件**。
+  - 按底层基础设施：`UNIT_MOCK` **30 文件**、仅 Docker **4 文件**、仅 PG16 **43 文件**、PG16+Docker **13 文件**、活体模型 **`0` 文件**。
+- **`5b2df12` 实跑通过记录（0 失败 / 0 跳过）**：
+  - `pnpm verify:console`：**4 文件 / 34/34 PASS**（`dist/assets/index-BY8l94EM.js`）。
+  - `pnpm typecheck`：**PASS**（Exit 0）。
+  - `pnpm test:unit`：**28 文件 / 334 PASS**（含 `harness.test.ts` **27/27 PASS**）。
+  - 13 个集成/E2E 套件：**67/67 PASS**（合计 **45 文件 / 435 用例 PASS**）。
+  - **Section 7 受控 API 浏览器恢复矩阵（`index-BY8l94EM.js` @ `http://127.0.0.1:3099/`）**：**11/11 场景 PASS**（`S1–S5, S7–S12`，0 JS 控制台错误，0 更改 `opc_dev`）。
 
 ---
 
-### `EV-06` · Batch 1 安全最小实施切片实测（M0 探针修复 + Runtime L5/L6 分层与 Manifest 执行期工具强约束）
-- **Tier：** `UNIT_MOCK` + `LOCAL_PG16_DOCKER` + `LIVE_PROVIDER_PROBE`
-- **Commit / Branch：** `feat/v4-realignment-stage0-m0`（基于 Stage 0 基线 `0b1313d` 的 Batch 1 增量修复）
+### EV-06：Batch 1 — M0 探针修复 + Runtime L5/L6 分层与 Manifest 执行期工具强约束
+- **Tier**: `UNIT_MOCK` + `LOCAL_PG16_DOCKER` + `LIVE_PROVIDER_PROBE`
+- **Commit / Branch**: `d1de30e`（`feat/v4-realignment-stage0-m0`，基于 Stage 0 基线 `0b1313d`）
+- **关键变更文件**：`packages/gateway/src/probes/model-probe.ts`、`packages/gateway/src/probes/coding-cli-probe.ts`、`apps/server/src/background-runtime.ts`、`packages/runtime/src/harness.ts`、`docs/evidence/phase-0-probe-report.md`、`packages/gateway/test/sandbox-and-probes.test.ts`、`packages/runtime/test/harness.test.ts`、`tests/integration/orchestration-e2e.test.ts`。
 - **实测结果（全部 `exit 0`）**：
   1. **`pnpm probe:phase0`（`OPC_PROBE_ALLOW_LIVE_MODEL=1` + Magpie `codex/gpt-6.2-sol`）**：
-     - `sandboxStatus: PASSED`（6/6 隔离项通过，`sandboxOrphans: 0`，`python:3.11-alpine`）
-     - `codingCliStatus: PASSED`（`git worktree: supported`；`codex` 通过本地离线 Docker 镜像 `opc-local/codex:0.172.0-linux-x64` `--entrypoint codex --version` 实测 `codex-cli 0.172.0`，同时严格按 Q-04 保留 `start/status/events/checkpoint/resume/cancel/artifacts/usage/cleanup = unknown`、仅 `health = supported`）
-     - `modelStatus: PASSED`（`codex/gpt-6.2-sol` @ `http://127.0.0.1:3425/v1`，`inputTokens=5427`, `outputTokens=5`, `Response Preview: OK`）；已刷新写入 [phase-0-probe-report.md](../evidence/phase-0-probe-report.md)。
-  2. **`pnpm typecheck`**：`tsc -b && tsc -p tsconfig.test.json --noEmit`（Exit 0）。
-  3. **`pnpm test:unit`**：**28 文件 / 340 测试 PASS**（含 `packages/gateway/test/sandbox-and-probes.test.ts` **20/20 PASS**、`packages/runtime/test/harness.test.ts` **28/28 PASS**，新增 L5/L6 抗裁剪且不污染 schema v1 checkpoint 单测）。
-  4. **`tests/integration/orchestration-e2e.test.ts`**：**26/26 PASS**（新增 5 项真实 PG16 回归：(a) HR Manifest 执行期隐藏未授权工具并硬拒绝越权 `call_tool -> FORBIDDEN`；(b) 续接任务仅在服务端 `opc.proposal_dispatch` + `opc.conversation_thread` + 同公司 `COMPLETED` 父任务真实绑定成立时，统一解析已验证的父任务 ID 用于 `[L6 EVIDENCE_REFS]` 独立 `PASS` 交付物回查与父任务附件访问，完全忽略篡改摘要并拒绝直接伪造 `createTask` 元数据或读取未绑定父任务附件；(c) 仅凭 `grant_record` 放行的工具在每次 `callTool` 前即时重查数据库，拦截任务中途过期/撤销的授权并保证执行 0 次；(d) 紧急 `revokeManifest` 中途生效时实时拦截静态允许工具 `text.dedupe_lines` 并保证执行 0 次；(e) 选人预检复用同一 Manifest 判定谓词支持 T0 `materials.list_and_read`、兼容无 `isDeterministicReadOnlyTool` 的描述式网关及无 media 表模式，且附件与 PDF Prompt 指引严格按允许工具集过滤）。
-  5. **`founder-threads-media.test.ts` + `phase-1-acceptance.test.ts` + `phase-2-acceptance.test.ts`**：**3 文件 / 8/8 PASS**（以上 4 套集成/E2E 合计 **4 文件 / 34/34 PASS**）。
-- **Known Limitations：** 本批次仅关闭 M0 探针环境变量/Codex 镜像检测、`ContextAssembler` L5/L6 分层、`inheritedDeliverables` 断链与 Manifest 运行期工具守卫；非特权 PG RLS 角色迁移、生产 `actionAdapter`、真实 Codex 运行态生命周期接入与 `@opc/org`/`@opc/operations` 调度闭环仍按阶段排期推进。
+     - `sandboxStatus: PASSED`（6/6 隔离项通过，`8241 ms`，`sandboxOrphans: 0`，`python:3.11-alpine`）；
+     - `codingCliStatus: PASSED`（`git worktree: supported`；`codex` 通过离线 `--network=none --read-only` Docker 镜像 `opc-local/codex:0.172.0-linux-x64` `--entrypoint codex --version` 实测 `codex-cli 0.172.0`，严格按 `Q-04` 保留未探明生命周期单元为 `'unknown'`、仅 `health = 'supported'`）；
+     - `modelStatus: PASSED`（`OPC_MODEL_*` 优先解析，`codex/gpt-6.2-sol` @ `http://127.0.0.1:3425/v1`，`inputTokens=5427`, `outputTokens=5`, `Response Preview: OK`）；已实时刷新 [phase-0-probe-report.md](../evidence/phase-0-probe-report.md)。
+  2. **上下文与工具守卫实测**：
+     - `ContextAssembler` / `AgentHarness` 拆分 L5（`contextWorkingState`）与 L6（`contextEvidenceRefs`）且排除于 schema v1 checkpoint 序列化；
+     - 统一 DB 核验 `#resolveAuthorizedParentTaskId`（`apps/server/src/background-runtime.ts:5735`），同时服务 `PASS` `inheritedDeliverables` 回查与父任务媒体附件访问；
+     - 每次工具调用实时重查 DB Manifest 绑定、主体状态、租约/守卫/Run 与授权记录（拦截中途撤销 Manifest 或过期 `grant_record`）。
+     - `pnpm test:unit` **28 文件 / 340 PASS**、`orchestration-e2e.test.ts` **26/26 PASS** + 3 套集成/E2E **8/8 PASS**。
+  3. **独立交叉审查（CrossVerify）**：
+     - Session 1 `aud_56d8b912e38abe7b`：**5/5 项发现 FIXED**；
+     - Session 2 `aud_ae17298d03e34960`：**4/4 项发现 FIXED**；
+     - 跨 CRITICAL/HIGH/MEDIUM/LOW **0 项遗留发现**（两轮均于第 3 轮触发机械 Rule 2 anchor-freshness 升级，遵循 2-session 止损上限收口）。
+
+### EV-07：Batch 2 — 租户隔离 MCP/外部服务器、权威能力头回填/围栏、`CREATED` 审计、HR Blocker #7 与 `ReconcileFact` HTTP/CLI
+- **Tier**: `UNIT_MOCK` + `LOCAL_PG16_DOCKER`
+- **Commit / Branch**: `b886df6`（`feat/v4-realignment-stage0-m0`）
+- **关键变更文件**：`packages/gateway/src/mcp/managed-mcp-gateway.ts`、`packages/gateway/src/mcp/external-mcp-manager.ts`、`packages/evolution/src/evolution-pipeline.ts`、`packages/kernel/src/bus.ts`、`packages/kernel/src/services/actions.ts`、`packages/org/src/hr-compiler.ts`、`apps/server/src/{app,index,routes,mcp-routes,evolution-routes,founder-desk-routes,founder-threads-routes,background-runtime}.ts`、`apps/cli/src/cli.ts`、`tests/integration/batch2-tenant-mcp-hydration-reconcile.test.ts`。
+- **实测与实现要点**：
+  1. **租户隔离 `ManagedMcpGateway` 与 `ExternalMcpManager`**：
+     - `ManagedMcpGateway` 按公司隔离工具表（`#companyTools`、`forCompany(companyId)`），并将 `SANDBOX_SCRIPT_INPUT_SCHEMA.networkMode` 收紧为仅允许 `'none'`（与 `DockerSandboxRunner` 契约一致）；
+     - `ExternalMcpManager` 按 `companyId` 隔离服务实例与每公司浏览器 `profileDir`，使用 23 项 `STDIO_INHERITED_ENV_ALLOWLIST` 剥离宿主机敏感环境变量，增加每服务实例唯一 `bindingToken` 防止重连/断连误伤，并对租户原生 stdio MCP 强制单租户显式 opt-in（`OPC_ALLOW_TENANT_RAW_STDIO_MCP=1` + `OPC_RAW_STDIO_TRUSTED_COMPANY_ID`）。
+  2. **权威 DB 能力头回填、对账与 `Skill` 分离**：
+     - 新增 `reconcileCapabilityHeadToGateway` 与 `hydratePromotedToolsFromDb`（`packages/evolution/src/evolution-pipeline.ts:4282,4434`），校验 `cv.artifact_ref`/`content_hash` 与同租户 R&D 血缘，在 `beforeSandboxRun`（`readVerified` 之后、`sandboxRunner.run` 之前）即时执行 `FOR SHARE` 校验；
+     - `Skill` 从可调用 MCP 工具目录中彻底剥离，不再诱导模型误调。
+  3. **内核 `CREATED` 拦截 + 回滚后持久 `DENY` 审计、HR 退役第 7 项阻塞与 `ReconcileFact` 运维入口**：
+     - `bus.ts` 与 `actions.ts` 将 `CREATED` 态纳入执行撤销拦截，并在事务回滚后持久化 `DENY` 审计；
+     - `packages/org/src/hr-compiler.ts` 的 `collectAgentRetirementBlockersInTx` 实查 `opc.asset_lineage_edge`（`USES`/`DERIVED_FROM`）关闭退役第 7 项阻塞；
+     - 新增 HTTP 入口 `GET /api/actions/reconcilable`、`POST /api/actions/attempts/:dispatchAttemptId/reconcile`（及别名 `POST /api/actions/:dispatchAttemptId/reconcile`）与 CLI 命令 `opc action list-reconcilable`、`opc action reconcile`（严格遵守 `not_producer` SoD）。
+  4. **独立交叉审查（CrossVerify `aud_b3e0c1aa2e0fb29c`）与测试**：
+     - Session 1（1 轮 triage + 3 轮 substantive）：`F-001, F-002, F-005, F-006, F-007, F-008` 验证 FIXED；`F-003` 最终 `ExternalMcpManager` `bindingToken` 修复已落地并实跑 **32/32 PASS**；`F-004` 经刻意架构权衡保留在 `sandboxRunner.run` 前即时执行 DB `FOR SHARE` 校验（严禁跨越 `docker run` 子进程持有 PG 事务锁，以守住“数据库事务内严禁外部 I/O”核心不变量）；
+     - `tests/integration/batch2-tenant-mcp-hydration-reconcile.test.ts`：**13/13 PASS**（真实 PG16）。
+
+### EV-08：Batch 3 — 可选 `HttpEmbeddingProvider`、鉴权前置守卫、双通道并发运行态、`@opc/org`/`@opc/operations` 接线、M7 遥测写回、L5 `Skill` 加载与完整 `CognitiveStrategyRecord`
+- **Tier**: `UNIT_MOCK` + `LOCAL_PG16_DOCKER`
+- **Commit / Branch**: `7bfcffc`（`feat/v4-realignment-stage0-m0`）
+- **关键变更文件**：`packages/gateway/src/embedding/http-embedding-provider.ts`、`packages/gateway/src/model/{http-model-gateway,model-catalog}.ts`、`packages/kernel/src/bus.ts`、`packages/evolution/src/{memory-rag,execution-rag-and-experiments,canary-rollback}.ts`、`packages/runtime/src/harness.ts`、`apps/server/src/{index,app,routes,evolution-routes,background-runtime}.ts`、`packages/gateway/test/{http-embedding-provider,http-model-gateway}.test.ts`、`tests/integration/{batch3-auth-embedding-f001,batch3-runtime-org-ops-canary}.test.ts`。
+- **实测与实现要点**：
+  1. **可选 `HttpEmbeddingProvider` 与鉴权前置（Auth-Before-Embed）**：
+     - 新增 `HttpEmbeddingProvider`（`packages/gateway/src/embedding/http-embedding-provider.ts`）：支持 64 维 `strict`/`truncate_l2`/`folded_l2` 投影策略、fail-closed 配置与错误处理（零响应体/密钥泄漏）、显式区分 `transport: 'local' | 'external'`；
+     - 统一 `index.ts`、`app.ts`、`routes.ts`、`evolution-routes.ts`、`background-runtime.ts` 的向量提供者构造与注入，彻底消除默认写入/读取分裂；
+     - 新增 `CommandBus.preflightAuthorizeAndCheckReceipt`：在外部 `embed()` HTTP 调用**之前**完成鉴权、租户/对象归属校验、幂等回执重放以及外发连续性/停机/撤销守卫（PG 事务内零外部 HTTP，同时保留 `transport: 'local'` 既有行为）。
+  2. **双通道非阻塞并发运行态、`@opc/org` TTL 清理与 `@opc/operations` 主动/注意力闭环**：
+     - `background-runtime.ts` 解耦为 `tickHousekeeping` 与有界并发 `tickSteps` Worker 池，具备独立定时器异常隔离、未缓存探针重试，以及无上限 `bigint` tick 锚定步骤防饥饿老化（含 SQL 游标重定基）；
+     - `tickHousekeeping` 接入 `@opc/org` `expireDueMailboxMessages` 与 `expireDueHandoffs` 周期清理；
+     - 接入 `@opc/operations` 轮转游标主动 UTC 任务扫描器（严格守住 `PROPOSAL_CANDIDATE_ONLY` 门禁）与去重 `P1`/`P2` Founder Attention 收件箱（收件人严格绑定至 `BootstrapCompany` 回执或经校验的 `attentionRecipientByCompany`，按 `actionIntentId`/`clarificationId` 独立去重）。
+  3. **M7 `telemetryOnly` 灰度写回、L5 活跃 `Skill` 加载与完整 `CognitiveStrategyRecord`**：
+     - `background-runtime.ts` 步骤完成后调用 `recordCanaryTelemetryAndGuard(..., { telemetryOnly: true })`，在 `FOR UPDATE` 锁内推导流量状态，绝不单方面自动扩量；
+     - 新增 `#loadActiveSkillsForStep`（L5 注入，脱离 MCP 工具目录），强制执行 `capability_version.scope_ceiling_json.allowedScopes` 三态语义（显式 `[]` = 全拒绝）；
+     - 完整消费 `CognitiveStrategyRecord`：`rrfK` 同时作用于两路 RRF 查询、`maxRetrievalRounds`（含 0 跳过与多轮检索）、确定性 `useReranker`、跨记忆与经验共享的 `defaultEstimateTokens` 预算（含 CJK 估算）、每模型 fail-closed `supportsReasoningEffort` 能力表、以及结果关联的 `verificationTier` 路由 + 保持 SoD 的 `P2` `VerifyStep` 交接。
+  4. **独立交叉审查（CrossVerify `aud_1904fbdfae228187`）与测试**：
+     - 1 轮 triage + 3 轮 substantive：**11/11 项追踪发现全部 FIXED（0 CRITICAL, 0 HIGH, 0 MEDIUM, 0 LOW）**；第 3 轮仅触及机械 Rule 2 anchor-freshness；
+     - `batch3-auth-embedding-f001.test.ts` **6/6 PASS**、`batch3-runtime-org-ops-canary.test.ts` **9/9 PASS**（真实 PG16）。
+
+### EV-09：Batch 4A — `G01` v4.0.0 13-SQL 临时库实探与 `G03`/`Q-04` 离线只读 Codex CLI 参数盘点
+- **Tier**: `LOCAL_PG16_DOCKER`
+- **Snapshot**: Batch 4 工作区（基于 `7bfcffc`，零修改 `opc_dev`、零修改 `migrations/`）
+- **1) `G01` v4.0.0 13 份候选 SQL 临时 PG16 实探**：
+  - 在 `opc-postgres`（PG `16.16`）新建独立临时库 `opc_v4_probe_9b8327c9`（在 `finally` 中安全删除，`opc_dev` 零触碰），严格按 `OPC-OS-v4.0.0-draft/engineering/MIGRATION_SEQUENCE.yaml` 的 `probe_order`（`001..007 → 013 → 010 → 012 → 008 → 011 → 009`）顺序执行全部 13 份候选 SQL：
+    - **结果**：**13/13 SQL 全部 PASS**；共创建 **`97`** 张基础表、**`97/97` 张表启用 RLS**、**`97`** 条 `pg_policies`、**`104`** 个 Trigger。
+  - **与当前仓库 `migrations/0000–0010`（129 表 / 0/129 RLS）精确结构差异**：
+    - **`69` 张共享表**；
+    - **`28` 张仅 v4.0.0 存在表**：`agent_context_snapshot`, `agent_instance`, `agent_session`, `audit_record`, `bootstrap_receipt`, `capability_profile_revision`, `company_settings_head`, `company_settings_revision`, `event_delivery`, `event_projection`, `event_stream`, `execution_manifest`, `goal_decision`, `goal_head`, `goal_identity`, `goal_revision`, `harness_attempt`, `harness_control`, `harness_progress`, `inbox`, `lease_resource`, `outbox`, `plan_revision`, `profile_certification`, `profile_head`, `provider_account_identity`, `provider_limit_use`, `resource_pool`；
+    - **`60` 张仅当前仓库存在表**（覆盖 M5 成熟度/连续性、M6 资源优化、M7 受控自研、Tier1/Tier2 加固及 Founder Desk 多模态会话/媒体/澄清表）。
+  - **架构意义**：精确量化了在既有仓库库上重放 v4.0 独立脚本会丢失 60 张已验证表，**强力支撑 `FOUNDER_DECISIONS.md` §6 方案 A（基于现有 11 迁移前向增量 `0011_*` 落地非特权角色 + RLS 与所需表对齐）**。
+- **2) `G03` / `Q-04` 离线只读 Codex CLI 参数盘点**：
+  - 命令：`docker run --rm --network=none --read-only --entrypoint codex opc-local/codex:0.172.0-linux-x64 --help` 与 `exec --help`。
+  - **观测实况**：确认 `codex-cli 0.172.0` 完整子命令集合（`exec`, `review`, `resume`, `fork`, `mcp`, `doctor`, `sandbox`, `apply` 等）及非交互执行参数（`--model`, `--sandbox [read-only|workspace-write|danger-full-access]`, `--cd`, `--worktree`, `--ephemeral`, `--ignore-user-config`, `--ignore-rules`, `--output-schema`, `--json` JSONL stdout, `-o/--output-last-message`），同时验证在 `--read-only` rootfs 下可优雅降级输出（仅打印 `os error 30` 警告而非崩溃）。
+  - **严格诚实边界**：因未获 Founder 对 `Q-04`/`Q-07` 活体编码执行契约签批，所有活体生命周期能力单元（`start`/`status`/`events`/`checkpoint`/`resume`/`cancel`/`artifacts`/`usage`/`cleanup`）仍严格维持 **`unknown`**。
+
+### EV-10：Batch 4B — `G02`/`H14` 非特权强制 RLS 隔离原型、`FT-01`–`FT-09` 显式故障注入矩阵与全仓最终新鲜回归快照
+- **Tier**: `STATIC` + `UNIT_MOCK` + `LOCAL_PG16_DOCKER`
+- **Snapshot**: Batch 4 工作区（基于 `7bfcffc`）
+- **1) `G02` / `H14` 非特权角色 + 强制 RLS 隔离原型**：
+  - 测试文件：`tests/integration/m0-rls-isolation-prototype.test.ts`（**1/1 PASS**，基于 `withIsolatedTestDb` 临时库，`opc_dev` 与 `migrations/` 零修改，集群零残留临时角色）。
+  - 验证项：临时 `NOSUPERUSER NOBYPASSRLS` 角色（实查 `rolsuper=false, rolbypassrls=false`）在 6 张核心表（`opc.task`, `opc.step`, `opc.envelope`, `opc.action_intent`, `opc.approval`, `opc.audit_log`）开启 `ENABLE + FORCE ROW LEVEL SECURITY` 后：(a) 空租户 GUC 下 fail-closed（`SELECT` 返回 `0` 行、`INSERT` 报 `42501`）；(b) 无需 SQL `WHERE company_id` 即可严格租户隔离；(c) `WITH CHECK` 拦截跨租户写入（`42501`）；(d) 连接池复用下事务级 `set_config('app.company_id', ..., true)` 自动复位不跨事务串味。
+- **2) `FT-01`–`FT-09` 显式故障注入矩阵**：
+  - 测试文件：`tests/integration/ft-01-to-09-fault-matrix.test.ts`（**9/9 PASS**，真实 PG16），与 `TEST_STRATEGY.md:15-23` 逐项字面对应：
+    - `FT-01` 最后微美元并发 `reserveBudget` 竞态与预算守恒；
+    - `FT-02` 过期 Worker 复活遭 `FENCING_EPOCH_STALE` 拒绝；
+    - `FT-03` 丢失回执外部动作转 `UNKNOWN` 后经 `reconcileFact` 确证且 `externalCalls === 1`；
+    - `FT-04` 超时非幂等外部动作滞留 `UNKNOWN` 人工对账队列且重启零自动重发；
+    - `FT-05` `markAttemptHandoff` + `settleUsage` 前后跨表崩溃边界一致性；
+    - `FT-06` 篡改 `params_hash` 拦截与 `max_executions = 1` 并发审批原子扣减；
+    - `FT-07` Agent 撤销（`FORBIDDEN`）与紧急 `stopCompany`（`COMPANY_STOPPED`）阻断新副作用同时保留在途 `UNKNOWN`/已对账记录；
+    - `FT-08` 进入 `WAITING_APPROVAL` 时释放唯一 `maxRequests = 1` 网关槽并保留等待与预占；
+    - `FT-09` 幂等重放零重复 Outbox/状态、单调游标续读不漏事件及毒丸 Webhook 不误 ACK 恢复。
+- **3) 全仓测试规模与最终单次新鲜回归实跑（4 条命令全部 `exit 0`）**：
+  - **全仓静态规模**：**96** 个 `.test.ts` 文件（较 Stage 0 的 90 个新增 6 个：`packages/*/test` **29**、`tests/unit` **5**、`tests/integration` **55**、`tests/e2e` **7**；按基础设施：`UNIT_MOCK` **31**、仅 Docker **4**、仅 PG16 **48**、PG16+Docker **13**、自动化活体模型 **`0`**）。
+  - **单次新鲜回归实跑合计：42 文件 / 469/469 用例 PASS，0 失败，0 跳过**：
+    1. `pnpm verify:console`：**4 文件 / 34/34 PASS**（产物 `dist/assets/index-BY8l94EM.js`）；
+    2. `pnpm typecheck`：**PASS（exit 0）**；
+    3. `pnpm test:unit`：**29 文件 / 362/362 PASS**；
+    4. 9 套顺序 PG16 集成/E2E（`--fileParallelism=false`）：**9 文件 / 73/73 PASS**（`m0-rls-isolation-prototype` 1/1、`ft-01-to-09-fault-matrix` 9/9、`batch2-tenant-mcp-hydration-reconcile` 13/13、`batch3-auth-embedding-f001` 6/6、`batch3-runtime-org-ops-canary` 9/9、`orchestration-e2e` 26/26、`phase-1-acceptance` 3/3、`phase-2-acceptance` 3/3、`phase-3-acceptance` 3/3）。
+
+#### `FT-01`–`FT-20` 故障注入覆盖现状映射（Post-Batch-4 更新）
+| 门禁 ID | 代码库标注状态 | 对应测试文件 | 当前最高证据级别 |
+|---|---|---|---|
+| **`FT-01`–`FT-09`** | **显式逐项标注（Batch 4 新增 9/9 PASS）** + 既有 `m1-*`/`batch1-hardening`/`phase-1-acceptance` 交叉覆盖 | `tests/integration/ft-01-to-09-fault-matrix.test.ts`（9/9）, `sandbox-security.test.ts`, `m1-*`, `phase-1-acceptance.test.ts` | `LOCAL_PG16_DOCKER` + `UNIT_MOCK`（仍缺活体模型 E2E、缺 `opc_dev`/生产非 superuser RLS 切换、缺生产 `actionAdapter` 外发与独立 DLQ） |
+| **`FT-10`–`FT-12`** | 显式标注 | `m2-lca-routing-and-plans.test.ts`, `m2-mailbox-and-handoff.test.ts`, `m2-server-and-cli.test.ts`, `phase-2-acceptance.test.ts`, `batch3-runtime-org-ops-canary.test.ts` | `LOCAL_PG16_DOCKER`（Mailbox/Handoff TTL 清理已入运行态，LCA 路由与交接执行仍为 HTTP 孤岛） |
+| **`FT-13`–`FT-17`, `FT-19`** | 显式标注 | `m3-memory-and-rag.test.ts`, `m3-capability-registry.test.ts`, `m3-coding-and-evolution.test.ts`, `m3-execution-rag-and-experiments.test.ts`, `phase-3-acceptance.test.ts`, `batch2-tenant-mcp-hydration-reconcile.test.ts`, `batch3-auth-embedding-f001.test.ts` | `LOCAL_PG16_DOCKER` + `UNIT_MOCK`（已具备可选 `HttpEmbeddingProvider` 与租户隔离回填；生产神经向量与活体 Codex 构建仍待 `Q-04`/`Q-09`） |
+| **`FT-18`, `FT-20`** | 显式标注 | `m4-commercial-ops.test.ts`, `m4-replay-and-recovery.test.ts`, `phase-4-acceptance.test.ts`, `batch3-runtime-org-ops-canary.test.ts` | `LOCAL_PG16_DOCKER`（主动 UTC 扫描与 `P1`/`P2` 注意力已入运行态；跨机 DR 实测 RTO/RPO 与真实商业账本仍为 0） |
 
 ---
 
 ## 3. 待建强制证据清单（Mandatory Pending Ledgers per `IMPLEMENTATION_EVIDENCE_TEMPLATE.md`）
 
-1. **v4.0 44 入口 `API-01..04` 逐入口服务端权限核验表**：当前状态 **`not_executed`**。进入 M1 验收前必须按 `IMPLEMENTATION_EVIDENCE_TEMPLATE.md` 逐行记录 44 项 `operationId` 的认证来源、当前 grant 来源/版本、租户与全部嵌套对象归属、SoD、事务函数与非特权 DB 角色/RLS、CAS/读快照、错误遮蔽、响应字段过滤、正负例与双连接时序测试名称、日志哈希及独立审阅人签字。
-2. **故障/并发调试归档（v3.2 要求）**：后续 `FT-01`–`FT-20` 正式验收运行必须留存 `case_id`、随机种子/并发交错计划、初末状态与外部调用计数、首个分歧点、原始日志摘要及独立审查记录。
-3. **真实商业与生产证据（`REAL_PRODUCTION_BUSINESS`）**：当前为 **0**，须在 M4/Prod 门禁前补齐授权数据版权证据、真实计费对账、跨机 DR 实测与第三方安全审计报告。
+1. **v4.0 44 入口 `API-01..04` 逐入口服务端权限核验表**：当前状态 **`not_executed`**。进入 M1 验收前必须按 `IMPLEMENTATION_EVIDENCE_TEMPLATE.md` 逐行记录 44 项 `operationId` 的认证来源、当前 grant 来源/版本、租户与全部嵌套对象归属、SoD、事务函数与非特权 DB 角色/RLS、CAS/读快照、错误遮蔽、响应字段过滤、正负例与双连接时序测试名称、日志哈希及独立审阅人签字（依赖 `ADR-0044` 签批）。
+2. **故障/并发调试归档（v3.2 要求）**：后续 `FT-01`–`FT-20` 正式阶段签收运行必须留存 `case_id`、随机种子/并发交错计划、初末状态与外部调用计数、首个分歧点、原始日志摘要及独立审查记录。
+3. **真实商业与生产证据（`REAL_PRODUCTION_BUSINESS`）**：当前仍为 **`0`**，须在 M4/Prod 门禁前补齐授权数据版权证据（`Q-15`）、真实外部 `actionAdapter` 与计费对账、跨机 DR 与单调外部 `recovery_epoch` 锚实测、强沙盒威胁模型验收（`Q-07`）与第三方安全审计报告。
