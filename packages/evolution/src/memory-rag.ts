@@ -33,6 +33,7 @@ import {
   serializeJsonObject,
   type CommandExecutionResult,
   type CommandOutboxEventInput,
+  type LockedCommandTx,
   type PartialAuthContextOverrides,
   type TrustedActorSnapshot,
 } from '@opc/kernel';
@@ -340,7 +341,7 @@ export interface QueryHybridRagInput {
   readonly kind?: MemoryKind;
   readonly limit?: number;
   readonly candidateLimit?: number;
-  readonly rrfK?: number;
+  readonly rrfK?: number | undefined;
 }
 
 export interface HybridRagHit {
@@ -1116,6 +1117,258 @@ function toBiTemporalSnapshotForWindow(
   };
 }
 
+interface ValidatedProposeMemoryInTx {
+  readonly effectiveValidFrom: { readonly iso: string; readonly ms: number };
+  readonly resolvedOrgId: OrgId | null;
+  readonly existingIdentity: RawMemoryIdentityRow | undefined;
+  readonly nextVersion: number;
+  readonly previousVersion: number | null;
+  readonly existingRevocationEpoch: number;
+  readonly existingCasVersion: number;
+}
+
+async function validateProposeMemoryInTx(
+  tx: LockedCommandTx,
+  params: {
+    readonly requestedMemoryId: MemoryId | null;
+    readonly requestedOrgId: OrgId | null | undefined;
+    readonly scopeRef: string;
+    readonly factKey: string | null;
+    readonly purpose: string;
+    readonly rightsRef: string;
+    readonly sourceRef: string;
+    readonly validFrom: { readonly iso: string; readonly ms: number } | null;
+    readonly validUntil: { readonly iso: string; readonly ms: number } | null;
+    readonly lockRows: boolean;
+  },
+): Promise<ValidatedProposeMemoryInTx> {
+  const {
+    requestedMemoryId,
+    requestedOrgId,
+    scopeRef,
+    factKey,
+    purpose,
+    rightsRef,
+    sourceRef,
+    validFrom,
+    validUntil,
+    lockRows,
+  } = params;
+
+  const effectiveValidFrom = validFrom ?? parseIsoTimestamp(tx.nowIso, 'validFromIso');
+  if (validUntil !== null && validUntil.ms <= effectiveValidFrom.ms) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      'validUntilIso must be strictly greater than validFromIso',
+      { validFromIso: effectiveValidFrom.iso, validUntilIso: validUntil.iso },
+    );
+  }
+
+  if (requestedOrgId !== undefined && requestedOrgId !== null) {
+    const orgRes = await tx.client.query<{ readonly id: string }>(
+      'SELECT id FROM opc.organization WHERE company_id = $1 AND id = $2',
+      [tx.companyId, requestedOrgId],
+    );
+    if (orgRes.rows[0] === undefined) {
+      throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Organization not found or access denied');
+    }
+  }
+
+  const resolvedOrgId = requestedOrgId === undefined ? tx.actor.orgId : requestedOrgId;
+  const forUpdateClause = lockRows ? '\n         FOR UPDATE' : '';
+
+  let existingIdentity: RawMemoryIdentityRow | undefined;
+  if (requestedMemoryId !== null) {
+    const existingIdentityRes = await tx.client.query<RawMemoryIdentityRow>(
+      `SELECT company_id, id, owner_principal_id, org_id, scope_ref, fact_key, purpose, rights_ref
+       FROM opc.memory_identity
+       WHERE company_id = $1 AND id = $2${forUpdateClause}`,
+      [tx.companyId, requestedMemoryId],
+    );
+    existingIdentity = existingIdentityRes.rows[0];
+  }
+
+  let nextVersion = 1;
+  let previousVersion: number | null = null;
+  let existingRevocationEpoch = 0;
+  let existingCasVersion = 1;
+
+  if (existingIdentity === undefined) {
+    if (requestedOrgId !== undefined && resolvedOrgId !== tx.actor.orgId) {
+      const privileged = await isPrivilegedMemoryWriterInTx(
+        tx.client,
+        tx.companyId,
+        tx.actor,
+        tx.nowIso,
+      );
+      if (!privileged) {
+        const denyReason =
+          'Only privileged non-agent actors can tag memory under a different organization';
+        tx.recordPostRollbackDeniedAudit?.({
+          companyId: tx.companyId,
+          principalId: tx.actor.principalId,
+          operation: 'RouteOrgRequest',
+          targetType: 'memory',
+          targetId: requestedMemoryId ?? tx.companyId,
+          reason: denyReason,
+          metadata: {
+            action: 'propose_memory',
+            requestedOrgId,
+            actorOrgId: tx.actor.orgId,
+          },
+        });
+        throw new OpcError('FORBIDDEN', denyReason, {
+          requestedOrgId,
+          actorOrgId: tx.actor.orgId,
+        });
+      }
+    }
+    if (await hasActiveRevocationInTx(tx.client, tx.companyId, { sourceRef })) {
+      const denyReason = 'Cannot propose memory referencing a revoked source';
+      tx.recordPostRollbackDeniedAudit?.({
+        companyId: tx.companyId,
+        principalId: tx.actor.principalId,
+        operation: 'RouteOrgRequest',
+        targetType: 'memory',
+        targetId: requestedMemoryId ?? tx.companyId,
+        reason: denyReason,
+        metadata: { action: 'propose_memory', sourceRef },
+      });
+      throw new OpcError('FORBIDDEN', denyReason, { sourceRef });
+    }
+  } else {
+    const targetMemoryId = requestedMemoryId!;
+    const isOwner = existingIdentity.owner_principal_id === tx.actor.principalId;
+    if (!isOwner) {
+      const privileged = await isPrivilegedMemoryWriterInTx(
+        tx.client,
+        tx.companyId,
+        tx.actor,
+        tx.nowIso,
+      );
+      if (!privileged) {
+        const denyReason =
+          'Only the memory owner or a privileged non-agent writer can append a revision';
+        tx.recordPostRollbackDeniedAudit?.({
+          companyId: tx.companyId,
+          principalId: tx.actor.principalId,
+          operation: 'RouteOrgRequest',
+          targetType: 'memory',
+          targetId: targetMemoryId,
+          reason: denyReason,
+          metadata: { action: 'propose_memory', memoryId: targetMemoryId },
+        });
+        throw new OpcError('FORBIDDEN', denyReason, { memoryId: targetMemoryId });
+      }
+    }
+    if (
+      requestedOrgId !== undefined &&
+      (requestedOrgId ?? null) !== existingIdentity.org_id
+    ) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'Cannot modify immutable orgId of existing memory',
+        { memoryId: targetMemoryId },
+      );
+    }
+    if (
+      existingIdentity.scope_ref !== scopeRef ||
+      existingIdentity.purpose !== purpose ||
+      existingIdentity.fact_key !== factKey ||
+      existingIdentity.rights_ref !== rightsRef
+    ) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'Cannot modify immutable scopeRef, factKey, purpose, or rightsRef of existing memory',
+        { memoryId: targetMemoryId },
+      );
+    }
+
+    const headRes = await tx.client.query<RawMemoryHeadRow>(
+      `SELECT company_id, memory_id, current_version, latest_status, revocation_epoch, stale, head_cas_version, updated_at
+       FROM opc.memory_head
+       WHERE company_id = $1 AND memory_id = $2${forUpdateClause}`,
+      [tx.companyId, targetMemoryId],
+    );
+    const headRow = headRes.rows[0];
+    if (headRow === undefined) {
+      throw new OpcError('CONFLICT_CAS', 'Existing memory is missing memory_head row', {
+        memoryId: targetMemoryId,
+      });
+    }
+    if (headRow.latest_status === 'DELETED' || headRow.latest_status === 'INVALIDATED') {
+      throw new OpcError(
+        'INVALID_STATE_TRANSITION',
+        `Cannot propose new revision on a ${headRow.latest_status} memory`,
+        { memoryId: targetMemoryId, status: headRow.latest_status },
+      );
+    }
+    existingRevocationEpoch = parseSafeIntColumn(
+      headRow.revocation_epoch,
+      'memory_head.revocation_epoch',
+    );
+    if (existingRevocationEpoch > 0) {
+      const denyReason = 'Cannot append revision to a revoked memory';
+      tx.recordPostRollbackDeniedAudit?.({
+        companyId: tx.companyId,
+        principalId: tx.actor.principalId,
+        operation: 'RouteOrgRequest',
+        targetType: 'memory',
+        targetId: targetMemoryId,
+        reason: denyReason,
+        metadata: {
+          action: 'propose_memory',
+          memoryId: targetMemoryId,
+          revocationEpoch: existingRevocationEpoch,
+        },
+      });
+      throw new OpcError('FORBIDDEN', denyReason, {
+        memoryId: targetMemoryId,
+        revocationEpoch: existingRevocationEpoch,
+      });
+    }
+    if (
+      await hasActiveRevocationInTx(tx.client, tx.companyId, {
+        memoryId: targetMemoryId,
+        sourceRef,
+      })
+    ) {
+      const denyReason = 'Cannot append revision to a revoked memory or using a revoked source';
+      tx.recordPostRollbackDeniedAudit?.({
+        companyId: tx.companyId,
+        principalId: tx.actor.principalId,
+        operation: 'RouteOrgRequest',
+        targetType: 'memory',
+        targetId: targetMemoryId,
+        reason: denyReason,
+        metadata: { action: 'propose_memory', memoryId: targetMemoryId, sourceRef },
+      });
+      throw new OpcError('FORBIDDEN', denyReason, { memoryId: targetMemoryId, sourceRef });
+    }
+
+    const currentVersion = parseSafeIntColumn(
+      headRow.current_version,
+      'memory_head.current_version',
+    );
+    previousVersion = currentVersion;
+    nextVersion = currentVersion + 1;
+    existingCasVersion = parseSafeIntColumn(
+      headRow.head_cas_version,
+      'memory_head.head_cas_version',
+    );
+  }
+
+  return {
+    effectiveValidFrom,
+    resolvedOrgId,
+    existingIdentity,
+    nextVersion,
+    previousVersion,
+    existingRevocationEpoch,
+    existingCasVersion,
+  };
+}
+
 /**
  * Proposes a new memory identity (`version = 1`) or appends a new `CANDIDATE` revision
  * on an existing non-`DELETED` memory (`RouteOrgRequest`).
@@ -1164,109 +1417,103 @@ export async function proposeMemory(
   const descriptor = embeddingProvider.describe();
   const indexVersion = assertNonEmptyText(descriptor.indexVersion, 'embeddingProvider.indexVersion');
   const textToEmbed = `${title}\n${contentText}`;
-  const embeddingVector = await embeddingProvider.embed(textToEmbed);
-  const vectorLiteral = formatPgVectorLiteral(embeddingVector, 64);
-  const lexicalText = normalizeBilingualLexicalText(textToEmbed);
 
   const contentHash =
     contentRef !== null
       ? sha256Hex(canonicalizeJson({ contentText, contentRef }))
       : sha256Hex(contentText);
 
+  const payload = {
+    action: 'propose_memory',
+    memoryId: requestedMemoryId,
+    orgId: requestedOrgId ?? null,
+    scopeRef,
+    factKey,
+    purpose,
+    rightsRef,
+    kind,
+    epistemicType,
+    title,
+    contentHash,
+    contentRef,
+    sourceRef,
+    evidenceRefs,
+    validFromIso: validFrom?.iso ?? null,
+    validUntilIso: validUntil?.iso ?? null,
+    indexVersion,
+  };
+  const resolveAuthContext = async (tx: LockedCommandTx): Promise<PartialAuthContextOverrides> =>
+    await collectNestedCompanyContext(tx.client, tx.companyId, [
+      { table: 'opc.organization', id: requestedOrgId ?? null },
+      { table: 'opc.memory_identity', id: requestedMemoryId },
+    ]);
+
+  // F-001: Authorize, check stop/continuity/fencing/receipt, and verify ownership/cross-org BEFORE
+  // invoking external embeddingProvider.embed(...) outside any open PostgreSQL transaction.
+  const preflight = await bus.preflightAuthorizeAndCheckReceipt<ProposeMemoryResult>({
+    command: 'RouteOrgRequest',
+    companyId: input.companyId,
+    actorPrincipalId: input.actorPrincipalId,
+    idempotencyKey: input.idempotencyKey,
+    payload,
+    resolveAuthContext,
+    preflightCheck: async (tx) => {
+      await validateProposeMemoryInTx(tx, {
+        requestedMemoryId,
+        requestedOrgId,
+        scopeRef,
+        factKey,
+        purpose,
+        rightsRef,
+        sourceRef,
+        validFrom,
+        validUntil,
+        lockRows: false,
+      });
+    },
+  });
+  if (preflight.replayed) {
+    return preflight.result;
+  }
+
+  const embeddingVector = await embeddingProvider.embed(textToEmbed);
+  const vectorLiteral = formatPgVectorLiteral(embeddingVector, 64);
+  const lexicalText = normalizeBilingualLexicalText(textToEmbed);
+
   return await bus.execute<ProposeMemoryResult>({
     command: 'RouteOrgRequest',
     companyId: input.companyId,
     actorPrincipalId: input.actorPrincipalId,
     idempotencyKey: input.idempotencyKey,
-    payload: {
-      action: 'propose_memory',
-      memoryId: requestedMemoryId,
-      orgId: requestedOrgId ?? null,
-      scopeRef,
-      factKey,
-      purpose,
-      rightsRef,
-      kind,
-      epistemicType,
-      title,
-      contentHash,
-      contentRef,
-      sourceRef,
-      evidenceRefs,
-      validFromIso: validFrom?.iso ?? null,
-      validUntilIso: validUntil?.iso ?? null,
-      indexVersion,
-    },
-    resolveAuthContext: async (tx) =>
-      await collectNestedCompanyContext(tx.client, tx.companyId, [
-        { table: 'opc.organization', id: requestedOrgId ?? null },
-        { table: 'opc.memory_identity', id: requestedMemoryId },
-      ]),
+    payload,
+    resolveAuthContext,
     handler: async (tx) => {
-      const effectiveValidFrom =
-        validFrom ?? parseIsoTimestamp(tx.nowIso, 'validFromIso');
-      if (validUntil !== null && validUntil.ms <= effectiveValidFrom.ms) {
-        throw new OpcError(
-          'VALIDATION_ERROR',
-          'validUntilIso must be strictly greater than validFromIso',
-          { validFromIso: effectiveValidFrom.iso, validUntilIso: validUntil.iso },
-        );
-      }
+      const validated = await validateProposeMemoryInTx(tx, {
+        requestedMemoryId,
+        requestedOrgId,
+        scopeRef,
+        factKey,
+        purpose,
+        rightsRef,
+        sourceRef,
+        validFrom,
+        validUntil,
+        lockRows: true,
+      });
 
-      if (requestedOrgId !== undefined && requestedOrgId !== null) {
-        const orgRes = await tx.client.query<{ readonly id: string }>(
-          'SELECT id FROM opc.organization WHERE company_id = $1 AND id = $2',
-          [tx.companyId, requestedOrgId],
-        );
-        if (orgRes.rows[0] === undefined) {
-          throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Organization not found or access denied');
-        }
-      }
-
-      const resolvedOrgId = requestedOrgId === undefined ? tx.actor.orgId : requestedOrgId;
+      const {
+        effectiveValidFrom,
+        resolvedOrgId,
+        existingIdentity,
+        nextVersion,
+        previousVersion,
+        existingRevocationEpoch,
+        existingCasVersion,
+      } = validated;
       const targetMemoryId = requestedMemoryId ?? memoryId(randomUUID());
 
-      const existingIdentityRes = await tx.client.query<RawMemoryIdentityRow>(
-        `SELECT company_id, id, owner_principal_id, org_id, scope_ref, fact_key, purpose, rights_ref
-         FROM opc.memory_identity
-         WHERE company_id = $1 AND id = $2
-         FOR UPDATE`,
-        [tx.companyId, targetMemoryId],
-      );
-      const existingIdentity = existingIdentityRes.rows[0];
-
       let createdNewIdentity = false;
-      let nextVersion = 1;
-      let previousVersion: number | null = null;
-      let existingRevocationEpoch = 0;
-      let existingCasVersion = 1;
-
       if (existingIdentity === undefined) {
-        if (requestedOrgId !== undefined && resolvedOrgId !== tx.actor.orgId) {
-          const privileged = await isPrivilegedMemoryWriterInTx(
-            tx.client,
-            tx.companyId,
-            tx.actor,
-            tx.nowIso,
-          );
-          if (!privileged) {
-            throw new OpcError(
-              'FORBIDDEN',
-              'Only privileged non-agent actors can tag memory under a different organization',
-              { requestedOrgId, actorOrgId: tx.actor.orgId },
-            );
-          }
-        }
-        if (
-          await hasActiveRevocationInTx(tx.client, tx.companyId, { sourceRef })
-        ) {
-          throw new OpcError(
-            'FORBIDDEN',
-            'Cannot propose memory referencing a revoked source',
-            { sourceRef },
-          );
-        }
-
         createdNewIdentity = true;
         await tx.client.query(
           `INSERT INTO opc.memory_identity (
@@ -1282,99 +1529,6 @@ export async function proposeMemory(
             purpose,
             rightsRef,
           ],
-        );
-      } else {
-        const isOwner = existingIdentity.owner_principal_id === tx.actor.principalId;
-        if (!isOwner) {
-          const privileged = await isPrivilegedMemoryWriterInTx(
-            tx.client,
-            tx.companyId,
-            tx.actor,
-            tx.nowIso,
-          );
-          if (!privileged) {
-            throw new OpcError(
-              'FORBIDDEN',
-              'Only the memory owner or a privileged non-agent writer can append a revision',
-              { memoryId: targetMemoryId },
-            );
-          }
-        }
-        if (
-          requestedOrgId !== undefined &&
-          (requestedOrgId ?? null) !== existingIdentity.org_id
-        ) {
-          throw new OpcError(
-            'VALIDATION_ERROR',
-            'Cannot modify immutable orgId of existing memory',
-            { memoryId: targetMemoryId },
-          );
-        }
-        if (
-          existingIdentity.scope_ref !== scopeRef ||
-          existingIdentity.purpose !== purpose ||
-          existingIdentity.fact_key !== factKey ||
-          existingIdentity.rights_ref !== rightsRef
-        ) {
-          throw new OpcError(
-            'VALIDATION_ERROR',
-            'Cannot modify immutable scopeRef, factKey, purpose, or rightsRef of existing memory',
-            { memoryId: targetMemoryId },
-          );
-        }
-
-        const headRes = await tx.client.query<RawMemoryHeadRow>(
-          `SELECT company_id, memory_id, current_version, latest_status, revocation_epoch, stale, head_cas_version, updated_at
-           FROM opc.memory_head
-           WHERE company_id = $1 AND memory_id = $2
-           FOR UPDATE`,
-          [tx.companyId, targetMemoryId],
-        );
-        const headRow = headRes.rows[0];
-        if (headRow === undefined) {
-          throw new OpcError('CONFLICT_CAS', 'Existing memory is missing memory_head row', {
-            memoryId: targetMemoryId,
-          });
-        }
-        if (headRow.latest_status === 'DELETED' || headRow.latest_status === 'INVALIDATED') {
-          throw new OpcError(
-            'INVALID_STATE_TRANSITION',
-            `Cannot propose new revision on a ${headRow.latest_status} memory`,
-            { memoryId: targetMemoryId, status: headRow.latest_status },
-          );
-        }
-        existingRevocationEpoch = parseSafeIntColumn(
-          headRow.revocation_epoch,
-          'memory_head.revocation_epoch',
-        );
-        if (existingRevocationEpoch > 0) {
-          throw new OpcError('FORBIDDEN', 'Cannot append revision to a revoked memory', {
-            memoryId: targetMemoryId,
-            revocationEpoch: existingRevocationEpoch,
-          });
-        }
-        if (
-          await hasActiveRevocationInTx(tx.client, tx.companyId, {
-            memoryId: targetMemoryId,
-            sourceRef,
-          })
-        ) {
-          throw new OpcError(
-            'FORBIDDEN',
-            'Cannot append revision to a revoked memory or using a revoked source',
-            { memoryId: targetMemoryId, sourceRef },
-          );
-        }
-
-        const currentVersion = parseSafeIntColumn(
-          headRow.current_version,
-          'memory_head.current_version',
-        );
-        previousVersion = currentVersion;
-        nextVersion = currentVersion + 1;
-        existingCasVersion = parseSafeIntColumn(
-          headRow.head_cas_version,
-          'memory_head.head_cas_version',
         );
       }
 
@@ -3222,6 +3376,85 @@ export async function queryBiTemporalMemory(
  * and non-revoked filtering inside a MATERIALIZED CTE BEFORE `pgvector` `<=>` cosine distance
  * or PostgreSQL `ts_rank_cd`, then fuses candidates with `@opc/domain`'s exact `fuseHybridRrf`.
  */
+async function assertExternalEmbeddingReadAllowedInTx(
+  tx: LockedCommandTx,
+  params: { readonly providerId: string; readonly view: string },
+): Promise<void> {
+  if (tx.guard.stopped) {
+    tx.recordPostRollbackDeniedAudit?.({
+      companyId: tx.companyId,
+      principalId: tx.actor.principalId,
+      operation: 'QueryAuthorizedView',
+      targetType: 'company_guard',
+      targetId: tx.companyId,
+      reason: 'Outbound embedding blocked while company is stopped',
+      metadata: {
+        providerId: params.providerId,
+        view: params.view,
+      },
+    });
+    throw new OpcError(
+      'COMPANY_STOPPED',
+      'Outbound embedding requests are blocked while company is stopped',
+    );
+  }
+
+  const regRes = await tx.client.query<{ readonly exists: string | null }>(
+    `SELECT to_regclass('opc.provider_continuity_plan')::text AS exists`,
+  );
+  if (regRes.rows[0]?.exists !== null && regRes.rows[0]?.exists !== undefined) {
+    const tierRes = await tx.client.query<{ readonly degradation_tier: string }>(
+      `SELECT degradation_tier
+       FROM opc.provider_continuity_plan
+       WHERE company_id = $1
+         AND degradation_tier IN ('SAFE_STOP', 'READ_ONLY')`,
+      [tx.companyId],
+    );
+    const hasSafeStop = tierRes.rows.some((r) => r.degradation_tier === 'SAFE_STOP');
+    const hasReadOnly = tierRes.rows.some((r) => r.degradation_tier === 'READ_ONLY');
+    if (hasSafeStop || hasReadOnly) {
+      const tier = hasSafeStop ? 'SAFE_STOP' : 'READ_ONLY';
+      tx.recordPostRollbackDeniedAudit?.({
+        companyId: tx.companyId,
+        principalId: tx.actor.principalId,
+        operation: 'QueryAuthorizedView',
+        targetType: 'provider_continuity_plan',
+        targetId: tx.companyId,
+        reason: `Outbound embedding blocked under continuity ${tier}`,
+        metadata: {
+          providerId: params.providerId,
+          view: params.view,
+          degradationTier: tier,
+        },
+      });
+      throw new OpcError(
+        hasSafeStop ? 'COMPANY_STOPPED' : 'FORBIDDEN',
+        'Outbound embedding requests are blocked under continuity SAFE_STOP/READ_ONLY',
+      );
+    }
+  }
+
+  if (tx.actor.kind === 'agent' && tx.actor.agentLifecycle !== 'ACTIVE') {
+    tx.recordPostRollbackDeniedAudit?.({
+      companyId: tx.companyId,
+      principalId: tx.actor.principalId,
+      operation: 'QueryAuthorizedView',
+      targetType: 'principal',
+      targetId: tx.actor.principalId,
+      reason: 'Outbound embedding blocked for execution-revoked agent principal',
+      metadata: {
+        providerId: params.providerId,
+        view: params.view,
+        agentLifecycle: tx.actor.agentLifecycle,
+      },
+    });
+    throw new OpcError(
+      'FORBIDDEN',
+      'Outbound embedding requests are blocked for execution-revoked agent principal',
+    );
+  }
+}
+
 export async function queryHybridRag(
   bus: CommandBus,
   embeddingProvider: EmbeddingProviderPort,
@@ -3254,6 +3487,46 @@ export async function queryHybridRag(
 
   const descriptor = embeddingProvider.describe();
   const indexVersion = assertNonEmptyText(descriptor.indexVersion, 'embeddingProvider.indexVersion');
+  const isExternalEmbedding = descriptor.transport !== 'local';
+
+  const payload = {
+    view: 'QueryHybridRag',
+    queryText,
+    indexVersion,
+    asKnownAtIso: asKnownAtInput?.iso ?? null,
+    effectiveAtIso: effectiveAtInput?.iso ?? null,
+    scopeRef,
+    factKey,
+    purpose,
+    rightsRef,
+    kind,
+    limit,
+    candidateLimit,
+    rrfK,
+  };
+
+  // F-001: Authorize principal and enforce outbound stop/continuity/revocation guards for
+  // non-local embedding providers BEFORE invoking embeddingProvider.embed(...) outside any DB tx.
+  const preflight = await bus.preflightAuthorizeAndCheckReceipt<QueryHybridRagResult>({
+    command: 'QueryAuthorizedView',
+    companyId: input.companyId,
+    actorPrincipalId: input.actorPrincipalId,
+    payload,
+    ...(isExternalEmbedding
+      ? {
+          preflightCheck: async (tx) => {
+            await assertExternalEmbeddingReadAllowedInTx(tx, {
+              providerId: descriptor.providerId,
+              view: 'QueryHybridRag',
+            });
+          },
+        }
+      : {}),
+  });
+  if (preflight.replayed) {
+    return preflight.result;
+  }
+
   const queryVector = await embeddingProvider.embed(queryText);
   const queryVectorLiteral = formatPgVectorLiteral(queryVector, 64);
   const tsQueryString = buildSafeTsQueryString(queryText);
@@ -3262,21 +3535,7 @@ export async function queryHybridRag(
     command: 'QueryAuthorizedView',
     companyId: input.companyId,
     actorPrincipalId: input.actorPrincipalId,
-    payload: {
-      view: 'QueryHybridRag',
-      queryText,
-      indexVersion,
-      asKnownAtIso: asKnownAtInput?.iso ?? null,
-      effectiveAtIso: effectiveAtInput?.iso ?? null,
-      scopeRef,
-      factKey,
-      purpose,
-      rightsRef,
-      kind,
-      limit,
-      candidateLimit,
-      rrfK,
-    },
+    payload,
     handler: async (tx) => {
       const { asKnownAt, effectiveAt } = await resolveQueryBoundsInTx(
         tx.client,

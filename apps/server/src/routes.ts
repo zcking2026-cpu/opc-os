@@ -169,7 +169,7 @@ export interface RegisterOpcRoutesOptions {
   readonly bus: CommandBus;
   readonly notifier?: WebhookNotificationAdapter;
   readonly consoleDistDir?: string;
-  readonly embeddingProvider?: EmbeddingProviderPort;
+  readonly embeddingProvider?: EmbeddingProviderPort | null;
   readonly modelGateway?: ModelGatewayPort;
   readonly fallbackModelGateway?: ModelGatewayPort;
   readonly mcpGateway?: ManagedMcpGateway;

@@ -30,6 +30,7 @@ describe('DeterministicEmbeddingProvider & Bilingual Lexical Normalization', () 
       providerId: 'deterministic-offline',
       indexVersion: DEFAULT_DETERMINISTIC_INDEX_VERSION,
       dimensions: EMBEDDING_DIMENSIONS,
+      transport: 'local',
     });
     expect(EMBEDDING_DIMENSIONS).toBe(64);
     expect(DEFAULT_DETERMINISTIC_INDEX_VERSION).toBe('det-v1-64d');
@@ -39,6 +40,7 @@ describe('DeterministicEmbeddingProvider & Bilingual Lexical Normalization', () 
       providerId: 'deterministic-offline',
       indexVersion: 'det-v2-64d',
       dimensions: 64,
+      transport: 'local',
     });
 
     expect(() => new DeterministicEmbeddingProvider({ indexVersion: '   ' })).toThrow(OpcError);

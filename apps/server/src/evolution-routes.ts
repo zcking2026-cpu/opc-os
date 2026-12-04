@@ -94,7 +94,7 @@ import {
 export interface RegisterEvolutionRoutesOptions {
   readonly pool: Pool;
   readonly bus: CommandBus;
-  readonly embeddingProvider?: EmbeddingProviderPort;
+  readonly embeddingProvider?: EmbeddingProviderPort | null;
   readonly mcpGateway?: ManagedMcpGateway;
   readonly sandboxRunner?: SandboxRunnerPort;
   readonly codingRuntime?: SandboxedCodingRuntimeAdapter;
@@ -635,7 +635,19 @@ export function registerEvolutionRoutes(
     experimentArmRunner,
     experimentOutputEvaluator,
   } = options;
-  const embeddingProvider = options.embeddingProvider ?? new DeterministicEmbeddingProvider();
+  const embeddingProvider: EmbeddingProviderPort | null =
+    options.embeddingProvider === null
+      ? null
+      : (options.embeddingProvider ?? new DeterministicEmbeddingProvider());
+  const requireEmbeddingProvider = (): EmbeddingProviderPort => {
+    if (embeddingProvider === null) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'Embedding provider is explicitly disabled (OPC_EMBEDDING_PROVIDER=none)',
+      );
+    }
+    return embeddingProvider;
+  };
 
   // --- Memory & Bi-Temporal Hybrid RAG ---
 
@@ -685,7 +697,7 @@ export function registerEvolutionRoutes(
     const body = parseWithZod(PROPOSE_MEMORY_BODY_SCHEMA, request.body, 'propose memory body');
     const idempotencyKey = resolveIdempotencyKey(body.idempotencyKey, request);
 
-    const execResult = await proposeMemory(bus, embeddingProvider, {
+    const execResult = await proposeMemory(bus, requireEmbeddingProvider(), {
       companyId: auth.companyId,
       actorPrincipalId: auth.principalId,
       idempotencyKey,
@@ -860,7 +872,7 @@ export function registerEvolutionRoutes(
     const auth = await authenticateBearerRequest(pool, request);
     const body = parseWithZod(QUERY_HYBRID_RAG_BODY_SCHEMA, request.body, 'hybrid rag query body');
 
-    const execResult = await queryHybridRag(bus, embeddingProvider, {
+    const execResult = await queryHybridRag(bus, requireEmbeddingProvider(), {
       companyId: auth.companyId,
       actorPrincipalId: auth.principalId,
       queryText: body.queryText,
@@ -1354,7 +1366,7 @@ export function registerEvolutionRoutes(
     );
     const idempotencyKey = resolveIdempotencyKey(body.idempotencyKey, request);
 
-    const execResult = await recordExecutionExperience(bus, embeddingProvider, {
+    const execResult = await recordExecutionExperience(bus, requireEmbeddingProvider(), {
       companyId: auth.companyId,
       actorPrincipalId: auth.principalId,
       idempotencyKey,
@@ -1394,7 +1406,7 @@ export function registerEvolutionRoutes(
       'execution rag query body',
     );
 
-    const execResult = await retrieveExecutionExperiences(bus, embeddingProvider, {
+    const execResult = await retrieveExecutionExperiences(bus, requireEmbeddingProvider(), {
       companyId: auth.companyId,
       actorPrincipalId: auth.principalId,
       queryText: body.queryText,

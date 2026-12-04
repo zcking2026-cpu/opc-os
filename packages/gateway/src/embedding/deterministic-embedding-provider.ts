@@ -260,6 +260,7 @@ export class DeterministicEmbeddingProvider implements EmbeddingProviderPort {
       providerId: 'deterministic-offline',
       indexVersion: this.indexVersion,
       dimensions: EMBEDDING_DIMENSIONS,
+      transport: 'local',
     };
   }
 

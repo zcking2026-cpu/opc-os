@@ -35,6 +35,7 @@ import {
   serializeJsonObject,
   type CommandExecutionResult,
   type DeniedAuditEntry,
+  type LockedCommandTx,
   type PartialAuthContextOverrides,
   type TrustedActorSnapshot,
 } from '@opc/kernel';
@@ -191,7 +192,7 @@ export interface RetrieveExecutionExperiencesInput {
   readonly capabilityId?: CapabilityId;
   readonly limit?: number;
   readonly candidateLimit?: number;
-  readonly rrfK?: number;
+  readonly rrfK?: number | undefined;
 }
 
 export interface RetrieveExecutionExperiencesResult {
@@ -1277,6 +1278,95 @@ async function verifyCapabilityReferenceInTx(
 // 1. Execution RAG (Anti-Survivorship Recording + Live Capability Filtering)
 // ============================================================================
 
+async function validateRecordExecutionExperienceInTx(
+  tx: LockedCommandTx,
+  params: {
+    readonly requestedOrgId: OrgId | null | undefined;
+    readonly requestedTaskId: TaskId | null;
+    readonly requestedCapId: CapabilityId | null;
+    readonly requestedCapVerId: string | null;
+    readonly requestedManifestId: ManifestId | null;
+  },
+): Promise<{ readonly resolvedOrgId: OrgId | null }> {
+  const {
+    requestedOrgId,
+    requestedTaskId,
+    requestedCapId,
+    requestedCapVerId,
+    requestedManifestId,
+  } = params;
+
+  const resolvedOrgId = requestedOrgId === undefined ? tx.actor.orgId : requestedOrgId;
+  if (requestedOrgId !== undefined && resolvedOrgId !== tx.actor.orgId) {
+    const privileged = await isPrivilegedMemoryWriterInTx(
+      tx.client,
+      tx.companyId,
+      tx.actor,
+      tx.nowIso,
+    );
+    if (!privileged) {
+      const denyReason =
+        'Only privileged non-agent actors can record execution experience under a different organization';
+      tx.recordPostRollbackDeniedAudit?.({
+        companyId: tx.companyId,
+        principalId: tx.actor.principalId,
+        operation: 'RouteOrgRequest',
+        targetType: 'execution_experience',
+        targetId: tx.companyId,
+        reason: denyReason,
+        metadata: {
+          action: 'record_execution_experience',
+          requestedOrgId,
+          actorOrgId: tx.actor.orgId,
+        },
+      });
+      throw new OpcError('FORBIDDEN', denyReason, {
+        requestedOrgId,
+        actorOrgId: tx.actor.orgId,
+      });
+    }
+  }
+
+  if (resolvedOrgId !== null) {
+    const orgRes = await tx.client.query<{ readonly id: string }>(
+      'SELECT id FROM opc.organization WHERE company_id = $1 AND id = $2',
+      [tx.companyId, resolvedOrgId],
+    );
+    if (orgRes.rows[0] === undefined) {
+      throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Organization not found or access denied');
+    }
+  }
+
+  if (requestedTaskId !== null) {
+    const taskRes = await tx.client.query<{ readonly id: string }>(
+      'SELECT id FROM opc.task WHERE company_id = $1 AND id = $2',
+      [tx.companyId, requestedTaskId],
+    );
+    if (taskRes.rows[0] === undefined) {
+      throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Task not found or access denied');
+    }
+  }
+
+  await verifyCapabilityReferenceInTx(
+    tx.client,
+    tx.companyId,
+    requestedCapId,
+    requestedCapVerId,
+  );
+
+  if (requestedManifestId !== null) {
+    const manRes = await tx.client.query<{ readonly id: string }>(
+      'SELECT id FROM opc.agent_manifest_version WHERE company_id = $1 AND id = $2',
+      [tx.companyId, requestedManifestId],
+    );
+    if (manRes.rows[0] === undefined) {
+      throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Manifest not found or access denied');
+    }
+  }
+
+  return { resolvedOrgId };
+}
+
 /**
  * Records an immutable execution experience (`SUCCESS` or sanitized `FAILURE`) into
  * `opc.execution_experience` (`RouteOrgRequest`), recursively stripping secrets/prototype keys
@@ -1326,6 +1416,57 @@ export async function recordExecutionExperience(
 
   const descriptor = embeddingProvider.describe();
   const indexVersion = assertNonEmptyText(descriptor.indexVersion, 'embeddingProvider.indexVersion');
+
+  const payload = {
+    action: 'record_execution_experience',
+    explicitOrgId: requestedOrgId !== undefined,
+    orgId: requestedOrgId ?? null,
+    taskId: requestedTaskId,
+    capabilityId: requestedCapId,
+    capabilityVersionId: requestedCapVerId,
+    manifestId: requestedManifestId,
+    scopeRef,
+    purpose,
+    rightsRef,
+    outcomeKind,
+    summaryText,
+    sanitizedPayload: sanitized.value,
+    costMicroUsd: validCost.toString(),
+    durationMs: validDurationMs,
+    indexVersion,
+  };
+  const resolveAuthContext = async (tx: LockedCommandTx): Promise<PartialAuthContextOverrides> =>
+    await collectNestedCompanyContext(tx.client, tx.companyId, [
+      { table: 'opc.organization', id: requestedOrgId ?? null },
+      { table: 'opc.task', id: requestedTaskId },
+      { table: 'opc.capability_identity', id: requestedCapId },
+      { table: 'opc.capability_version', id: requestedCapVerId },
+      { table: 'opc.agent_manifest_version', id: requestedManifestId },
+    ]);
+
+  // F-001: Authorize, check stop/continuity/fencing/receipt, and validate cross-org/task/capability
+  // scope BEFORE invoking external embeddingProvider.embed(...) outside any DB transaction.
+  const preflight = await bus.preflightAuthorizeAndCheckReceipt<ExecutionExperienceView>({
+    command: 'RouteOrgRequest',
+    companyId: input.companyId,
+    actorPrincipalId: input.actorPrincipalId,
+    idempotencyKey: input.idempotencyKey,
+    payload,
+    resolveAuthContext,
+    preflightCheck: async (tx) => {
+      await validateRecordExecutionExperienceInTx(tx, {
+        requestedOrgId,
+        requestedTaskId,
+        requestedCapId,
+        requestedCapVerId,
+        requestedManifestId,
+      });
+    },
+  });
+  if (preflight.replayed) {
+    return preflight.result;
+  }
+
   const embeddingVector = await embeddingProvider.embed(summaryText);
   const vectorLiteral = formatPgVectorLiteral(embeddingVector, 64);
   const lexicalText = normalizeBilingualLexicalText(summaryText);
@@ -1335,86 +1476,16 @@ export async function recordExecutionExperience(
     companyId: input.companyId,
     actorPrincipalId: input.actorPrincipalId,
     idempotencyKey: input.idempotencyKey,
-    payload: {
-      action: 'record_execution_experience',
-      explicitOrgId: requestedOrgId !== undefined,
-      orgId: requestedOrgId ?? null,
-      taskId: requestedTaskId,
-      capabilityId: requestedCapId,
-      capabilityVersionId: requestedCapVerId,
-      manifestId: requestedManifestId,
-      scopeRef,
-      purpose,
-      rightsRef,
-      outcomeKind,
-      summaryText,
-      sanitizedPayload: sanitized.value,
-      costMicroUsd: validCost.toString(),
-      durationMs: validDurationMs,
-      indexVersion,
-    },
-    resolveAuthContext: async (tx) =>
-      await collectNestedCompanyContext(tx.client, tx.companyId, [
-        { table: 'opc.organization', id: requestedOrgId ?? null },
-        { table: 'opc.task', id: requestedTaskId },
-        { table: 'opc.capability_identity', id: requestedCapId },
-        { table: 'opc.capability_version', id: requestedCapVerId },
-        { table: 'opc.agent_manifest_version', id: requestedManifestId },
-      ]),
+    payload,
+    resolveAuthContext,
     handler: async (tx) => {
-      const resolvedOrgId = requestedOrgId === undefined ? tx.actor.orgId : requestedOrgId;
-      if (requestedOrgId !== undefined && resolvedOrgId !== tx.actor.orgId) {
-        const privileged = await isPrivilegedMemoryWriterInTx(
-          tx.client,
-          tx.companyId,
-          tx.actor,
-          tx.nowIso,
-        );
-        if (!privileged) {
-          throw new OpcError(
-            'FORBIDDEN',
-            'Only privileged non-agent actors can record execution experience under a different organization',
-            { requestedOrgId, actorOrgId: tx.actor.orgId },
-          );
-        }
-      }
-
-      if (resolvedOrgId !== null) {
-        const orgRes = await tx.client.query<{ readonly id: string }>(
-          'SELECT id FROM opc.organization WHERE company_id = $1 AND id = $2',
-          [tx.companyId, resolvedOrgId],
-        );
-        if (orgRes.rows[0] === undefined) {
-          throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Organization not found or access denied');
-        }
-      }
-
-      if (requestedTaskId !== null) {
-        const taskRes = await tx.client.query<{ readonly id: string }>(
-          'SELECT id FROM opc.task WHERE company_id = $1 AND id = $2',
-          [tx.companyId, requestedTaskId],
-        );
-        if (taskRes.rows[0] === undefined) {
-          throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Task not found or access denied');
-        }
-      }
-
-      await verifyCapabilityReferenceInTx(
-        tx.client,
-        tx.companyId,
+      const { resolvedOrgId } = await validateRecordExecutionExperienceInTx(tx, {
+        requestedOrgId,
+        requestedTaskId,
         requestedCapId,
         requestedCapVerId,
-      );
-
-      if (requestedManifestId !== null) {
-        const manRes = await tx.client.query<{ readonly id: string }>(
-          'SELECT id FROM opc.agent_manifest_version WHERE company_id = $1 AND id = $2',
-          [tx.companyId, requestedManifestId],
-        );
-        if (manRes.rows[0] === undefined) {
-          throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Manifest not found or access denied');
-        }
-      }
+        requestedManifestId,
+      });
 
       const newId = executionExperienceId(randomUUID());
       const insertRes = await tx.client.query<RawExecutionExperienceRow>(
@@ -1502,6 +1573,85 @@ export async function recordExecutionExperience(
  * Quarantining or revoking either the capability head or pinned version immediately hides all
  * referencing execution experiences (`AC-M14`).
  */
+async function assertExternalEmbeddingReadAllowedInTx(
+  tx: LockedCommandTx,
+  params: { readonly providerId: string; readonly view: string },
+): Promise<void> {
+  if (tx.guard.stopped) {
+    tx.recordPostRollbackDeniedAudit?.({
+      companyId: tx.companyId,
+      principalId: tx.actor.principalId,
+      operation: 'QueryAuthorizedView',
+      targetType: 'company_guard',
+      targetId: tx.companyId,
+      reason: 'Outbound embedding blocked while company is stopped',
+      metadata: {
+        providerId: params.providerId,
+        view: params.view,
+      },
+    });
+    throw new OpcError(
+      'COMPANY_STOPPED',
+      'Outbound embedding requests are blocked while company is stopped',
+    );
+  }
+
+  const regRes = await tx.client.query<{ readonly exists: string | null }>(
+    `SELECT to_regclass('opc.provider_continuity_plan')::text AS exists`,
+  );
+  if (regRes.rows[0]?.exists !== null && regRes.rows[0]?.exists !== undefined) {
+    const tierRes = await tx.client.query<{ readonly degradation_tier: string }>(
+      `SELECT degradation_tier
+       FROM opc.provider_continuity_plan
+       WHERE company_id = $1
+         AND degradation_tier IN ('SAFE_STOP', 'READ_ONLY')`,
+      [tx.companyId],
+    );
+    const hasSafeStop = tierRes.rows.some((r) => r.degradation_tier === 'SAFE_STOP');
+    const hasReadOnly = tierRes.rows.some((r) => r.degradation_tier === 'READ_ONLY');
+    if (hasSafeStop || hasReadOnly) {
+      const tier = hasSafeStop ? 'SAFE_STOP' : 'READ_ONLY';
+      tx.recordPostRollbackDeniedAudit?.({
+        companyId: tx.companyId,
+        principalId: tx.actor.principalId,
+        operation: 'QueryAuthorizedView',
+        targetType: 'provider_continuity_plan',
+        targetId: tx.companyId,
+        reason: `Outbound embedding blocked under continuity ${tier}`,
+        metadata: {
+          providerId: params.providerId,
+          view: params.view,
+          degradationTier: tier,
+        },
+      });
+      throw new OpcError(
+        hasSafeStop ? 'COMPANY_STOPPED' : 'FORBIDDEN',
+        'Outbound embedding requests are blocked under continuity SAFE_STOP/READ_ONLY',
+      );
+    }
+  }
+
+  if (tx.actor.kind === 'agent' && tx.actor.agentLifecycle !== 'ACTIVE') {
+    tx.recordPostRollbackDeniedAudit?.({
+      companyId: tx.companyId,
+      principalId: tx.actor.principalId,
+      operation: 'QueryAuthorizedView',
+      targetType: 'principal',
+      targetId: tx.actor.principalId,
+      reason: 'Outbound embedding blocked for execution-revoked agent principal',
+      metadata: {
+        providerId: params.providerId,
+        view: params.view,
+        agentLifecycle: tx.actor.agentLifecycle,
+      },
+    });
+    throw new OpcError(
+      'FORBIDDEN',
+      'Outbound embedding requests are blocked for execution-revoked agent principal',
+    );
+  }
+}
+
 export async function retrieveExecutionExperiences(
   bus: CommandBus,
   embeddingProvider: EmbeddingProviderPort,
@@ -1526,6 +1676,49 @@ export async function retrieveExecutionExperiences(
 
   const descriptor = embeddingProvider.describe();
   const indexVersion = assertNonEmptyText(descriptor.indexVersion, 'embeddingProvider.indexVersion');
+  const isExternalEmbedding = descriptor.transport !== 'local';
+
+  const payload = {
+    view: 'RetrieveExecutionExperiences',
+    queryText,
+    indexVersion,
+    scopeRef,
+    purpose,
+    rightsRef,
+    outcomeKind,
+    capabilityId: filterCapId,
+    limit,
+    candidateLimit,
+    rrfK,
+  };
+  const resolveAuthContext = async (tx: LockedCommandTx): Promise<PartialAuthContextOverrides> =>
+    await collectNestedCompanyContext(tx.client, tx.companyId, [
+      { table: 'opc.capability_identity', id: filterCapId },
+    ]);
+
+  // F-001: Authorize principal, nested capability tenant scope, and outbound stop/continuity/
+  // revocation guards for non-local embedders BEFORE invoking embeddingProvider.embed(...).
+  const preflight = await bus.preflightAuthorizeAndCheckReceipt<RetrieveExecutionExperiencesResult>({
+    command: 'QueryAuthorizedView',
+    companyId: input.companyId,
+    actorPrincipalId: input.actorPrincipalId,
+    payload,
+    resolveAuthContext,
+    ...(isExternalEmbedding
+      ? {
+          preflightCheck: async (tx) => {
+            await assertExternalEmbeddingReadAllowedInTx(tx, {
+              providerId: descriptor.providerId,
+              view: 'RetrieveExecutionExperiences',
+            });
+          },
+        }
+      : {}),
+  });
+  if (preflight.replayed) {
+    return preflight.result;
+  }
+
   const queryVector = await embeddingProvider.embed(queryText);
   const queryVectorLiteral = formatPgVectorLiteral(queryVector, 64);
   const tsQueryString = buildSafeTsQueryString(queryText);
@@ -1534,23 +1727,8 @@ export async function retrieveExecutionExperiences(
     command: 'QueryAuthorizedView',
     companyId: input.companyId,
     actorPrincipalId: input.actorPrincipalId,
-    payload: {
-      view: 'RetrieveExecutionExperiences',
-      queryText,
-      indexVersion,
-      scopeRef,
-      purpose,
-      rightsRef,
-      outcomeKind,
-      capabilityId: filterCapId,
-      limit,
-      candidateLimit,
-      rrfK,
-    },
-    resolveAuthContext: async (tx) =>
-      await collectNestedCompanyContext(tx.client, tx.companyId, [
-        { table: 'opc.capability_identity', id: filterCapId },
-      ]),
+    payload,
+    resolveAuthContext,
     handler: async (tx) => {
       interface RawExperienceCandidateRow extends RawExecutionExperienceRow {
         readonly dense_rank_pos: string | number | null;

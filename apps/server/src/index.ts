@@ -10,6 +10,7 @@ import {
   DeterministicEmbeddingProvider,
   DockerSandboxRunner,
   ExternalMcpManager,
+  HttpEmbeddingProvider,
   HttpModelGateway,
   LocalArtifactStore,
   ManagedMcpGateway,
@@ -20,6 +21,7 @@ import {
   fetchOpenAiModelsCatalog,
   parseExternalMcpConfigsJson,
   resolveModelCatalogPreset,
+  type EmbeddingProjectionMode,
   type EmbeddingProviderPort,
   type ModelCatalogEntry,
   type ModelExecutionTier,
@@ -28,6 +30,7 @@ import {
 import { CommandBus, createPgPool } from '@opc/kernel';
 import type { ExternalActionAdapterPort } from '@opc/runtime';
 import {
+  OpcError,
   companyId as toCompanyId,
   nonNegativeMicroUsd,
   principalId as toPrincipalId,
@@ -108,7 +111,7 @@ export interface ProductionServerEnvOverrides {
   readonly selfRdSuitesDir?: string;
   readonly autoStartWorkers?: boolean;
   readonly discoveredModels?: readonly ModelCatalogEntry[];
-  readonly embeddingProvider?: EmbeddingProviderPort;
+  readonly embeddingProvider?: EmbeddingProviderPort | null;
   readonly actionAdapter?: ExternalActionAdapterPort;
   readonly coordinatorPrincipalId?: PrincipalId;
 }
@@ -179,6 +182,16 @@ function parseModelCatalogJson(
     const supportedTiers: readonly ModelExecutionTier[] =
       rawTiers.length > 0 ? rawTiers : ['T1', 'T2', 'T3', 'T4', 'T5'];
 
+    const rawSupportsReasoningEffort = rec['supportsReasoningEffort'];
+    if (
+      rawSupportsReasoningEffort !== undefined &&
+      typeof rawSupportsReasoningEffort !== 'boolean'
+    ) {
+      throw new Error(
+        `OPC_MODEL_CATALOG_JSON entry "${modelId}" has invalid supportsReasoningEffort (expected boolean)`,
+      );
+    }
+
     entries.push({
       modelId,
       displayName,
@@ -202,6 +215,12 @@ function parseModelCatalogJson(
         typeof rec['supportsToolCalls'] === 'boolean' ? rec['supportsToolCalls'] : true,
       supportsJsonMode:
         typeof rec['supportsJsonMode'] === 'boolean' ? rec['supportsJsonMode'] : true,
+      ...(typeof rec['supportsVision'] === 'boolean'
+        ? { supportsVision: rec['supportsVision'] }
+        : {}),
+      ...(rawSupportsReasoningEffort !== undefined
+        ? { supportsReasoningEffort: rawSupportsReasoningEffort }
+        : {}),
       supportedTiers,
       qualityScore:
         typeof rec['qualityScore'] === 'number' && Number.isFinite(rec['qualityScore'])
@@ -239,6 +258,94 @@ function mergeCatalogEntries(
     }
   }
   return [...byId.values()];
+}
+
+function createEmbeddingProviderFromEnv(
+  env: Readonly<Record<string, string | undefined>>,
+): EmbeddingProviderPort | null {
+  const rawMode = env['OPC_EMBEDDING_PROVIDER']?.trim().toLowerCase();
+  const embeddingIndexVersion = env['OPC_EMBEDDING_INDEX_VERSION']?.trim();
+
+  if (rawMode === undefined || rawMode.length === 0 || rawMode === 'deterministic') {
+    return new DeterministicEmbeddingProvider(
+      embeddingIndexVersion !== undefined && embeddingIndexVersion.length > 0
+        ? { indexVersion: embeddingIndexVersion }
+        : undefined,
+    );
+  }
+
+  if (rawMode === 'none' || rawMode === 'disabled' || rawMode === 'off') {
+    return null;
+  }
+
+  if (rawMode === 'http') {
+    const baseUrl = env['OPC_EMBEDDING_BASE_URL']?.trim();
+    if (baseUrl === undefined || baseUrl.length === 0) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'OPC_EMBEDDING_BASE_URL is required when OPC_EMBEDDING_PROVIDER=http',
+      );
+    }
+
+    const model = env['OPC_EMBEDDING_MODEL']?.trim();
+    if (model === undefined || model.length === 0) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'OPC_EMBEDDING_MODEL is required when OPC_EMBEDDING_PROVIDER=http',
+      );
+    }
+
+    const apiKey = env['OPC_EMBEDDING_API_KEY']?.trim();
+    const providerId = env['OPC_EMBEDDING_PROVIDER_ID']?.trim();
+    const rawTimeoutMs = env['OPC_EMBEDDING_TIMEOUT_MS']?.trim();
+    let timeoutMs: number | undefined;
+    if (rawTimeoutMs !== undefined && rawTimeoutMs.length > 0) {
+      const parsed = Number(rawTimeoutMs);
+      if (!Number.isInteger(parsed) || parsed <= 0) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          `Invalid OPC_EMBEDDING_TIMEOUT_MS: "${rawTimeoutMs}" (must be a positive integer)`,
+          { rawTimeoutMs },
+        );
+      }
+      timeoutMs = parsed;
+    }
+
+    const rawProjectionMode = env['OPC_EMBEDDING_PROJECTION_MODE']?.trim().toLowerCase();
+    let projectionMode: EmbeddingProjectionMode | undefined;
+    if (rawProjectionMode !== undefined && rawProjectionMode.length > 0) {
+      if (
+        rawProjectionMode !== 'strict' &&
+        rawProjectionMode !== 'truncate_l2' &&
+        rawProjectionMode !== 'folded_l2'
+      ) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          `Invalid OPC_EMBEDDING_PROJECTION_MODE: "${rawProjectionMode}" (expected strict, truncate_l2, or folded_l2)`,
+          { projectionMode: rawProjectionMode },
+        );
+      }
+      projectionMode = rawProjectionMode;
+    }
+
+    return new HttpEmbeddingProvider({
+      baseUrl,
+      model,
+      ...(apiKey !== undefined && apiKey.length > 0 ? { apiKey } : {}),
+      ...(providerId !== undefined && providerId.length > 0 ? { providerId } : {}),
+      ...(embeddingIndexVersion !== undefined && embeddingIndexVersion.length > 0
+        ? { indexVersion: embeddingIndexVersion }
+        : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      ...(projectionMode !== undefined ? { projectionMode } : {}),
+    });
+  }
+
+  throw new OpcError(
+    'VALIDATION_ERROR',
+    `Unsupported OPC_EMBEDDING_PROVIDER: "${rawMode}" (expected deterministic, http, or none)`,
+    { provider: rawMode },
+  );
 }
 
 /**
@@ -420,17 +527,10 @@ export function createProductionServerDepsFromEnv(
       : undefined;
 
   const backgroundEnabled = env['OPC_DISABLE_BACKGROUND_WORKERS']?.trim() !== '1';
-  const embeddingProviderMode = env['OPC_EMBEDDING_PROVIDER']?.trim().toLowerCase();
-  const embeddingIndexVersion = env['OPC_EMBEDDING_INDEX_VERSION']?.trim();
-  const embeddingProvider =
-    overrides.embeddingProvider ??
-    (embeddingProviderMode === 'deterministic'
-      ? new DeterministicEmbeddingProvider(
-          embeddingIndexVersion !== undefined && embeddingIndexVersion.length > 0
-            ? { indexVersion: embeddingIndexVersion }
-            : undefined,
-        )
-      : undefined);
+  const embeddingProvider: EmbeddingProviderPort | null =
+    overrides.embeddingProvider !== undefined
+      ? overrides.embeddingProvider
+      : createEmbeddingProviderFromEnv(env);
   const pollIntervalMs = parsePositiveIntEnv(
     env['OPC_BACKGROUND_POLL_MS'],
     DEFAULT_BACKGROUND_POLL_MS,
@@ -484,7 +584,7 @@ export function createProductionServerDepsFromEnv(
     mcpGateway,
     externalMcpManager,
     ...(trustedRawStdioCompanyId !== undefined ? { trustedRawStdioCompanyId } : {}),
-    ...(embeddingProvider !== undefined ? { embeddingProvider } : {}),
+    embeddingProvider,
     ...(modelGateway !== undefined ? { modelGateway } : {}),
     ...(sandboxRunner !== undefined ? { sandboxRunner } : {}),
     ...(codingRuntime !== undefined ? { codingRuntime } : {}),

@@ -40,6 +40,7 @@ export interface ModelCapabilities {
   readonly supportsToolCalls: boolean;
   readonly supportsJsonMode: boolean;
   readonly supportsVision?: boolean;
+  readonly supportsReasoningEffort?: boolean;
   readonly maxImageInputTokensEstimate?: number;
   readonly maxContextTokens: number;
   readonly maxOutputTokens: number;
@@ -54,6 +55,7 @@ export interface ModelInvokeRequest {
   readonly messages: readonly ModelMessage[];
   readonly maxOutputTokens?: number;
   readonly temperature?: number;
+  readonly reasoningEffort?: string;
   readonly responseFormat?: ModelResponseFormat;
   readonly metadata?: Readonly<Record<string, string>>;
 }

@@ -616,6 +616,7 @@ export interface HarnessExecuteStepInput {
   readonly profileSelectionBudgetMicroUsd?: MicroUsd | undefined;
   readonly maxContextTokens?: number;
   readonly outputReserveTokens?: number;
+  readonly reasoningEffort?: string | undefined;
   readonly maxIterations?: number;
   readonly maxRepairRetries?: number;
   readonly loopDetectorOptions?: {
@@ -730,6 +731,7 @@ interface MutableLoopContext {
   readonly modelId: string;
   readonly outputReserveTokens: number;
   readonly supportsJsonMode: boolean;
+  readonly reasoningEffort: string | undefined;
   iteration: number;
   workingState: Record<string, unknown>;
   evidenceRefs: string[];
@@ -1497,6 +1499,9 @@ export class AgentHarness {
               messages,
               maxOutputTokens: ctx.outputReserveTokens,
               responseFormat: { type: ctx.supportsJsonMode ? 'json_object' : 'text' },
+              ...(ctx.reasoningEffort !== undefined
+                ? { reasoningEffort: ctx.reasoningEffort }
+                : {}),
               metadata: {
                 companyId: ctx.input.companyId,
                 taskId: ctx.claim.taskId,
@@ -2774,6 +2779,14 @@ export class AgentHarness {
       selectedModelCaps.maxOutputTokens,
     );
     const supportsJsonMode = selectedModelCaps.supportsJsonMode;
+    const trimmedReasoningEffort = input.reasoningEffort?.trim();
+    const reasoningEffort =
+      selectedModelCaps.supportsReasoningEffort === true &&
+      trimmedReasoningEffort !== undefined &&
+      trimmedReasoningEffort.length > 0 &&
+      trimmedReasoningEffort.toLowerCase() !== 'none'
+        ? trimmedReasoningEffort
+        : undefined;
 
     const ctx: MutableLoopContext = {
       input,
@@ -2782,6 +2795,7 @@ export class AgentHarness {
       modelId,
       outputReserveTokens,
       supportsJsonMode,
+      reasoningEffort,
       iteration: initialState.iteration,
       workingState: { ...initialState.workingState },
       evidenceRefs: [...initialState.evidenceRefs],

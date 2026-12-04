@@ -45,6 +45,7 @@ export interface HttpModelGatewayOptions {
   readonly supportsToolCalls?: boolean;
   readonly supportsJsonMode?: boolean;
   readonly supportsVision?: boolean;
+  readonly supportsReasoningEffort?: boolean;
   readonly maxImageInputTokensEstimate?: number;
   readonly timeoutMs?: number;
   readonly fetchFn?: FetchLike;
@@ -184,6 +185,7 @@ export class HttpModelGateway implements ModelGatewayPort {
   readonly #defaultModel: string;
   readonly #pricingByModel: Readonly<Record<string, ModelPricing>>;
   readonly #catalog: readonly ModelCatalogEntry[];
+  readonly #supportsReasoningEffort: boolean;
   readonly #capabilities: ModelCapabilities;
   readonly #timeoutMs: number;
   readonly #fetchFn: FetchLike;
@@ -262,6 +264,9 @@ export class HttpModelGateway implements ModelGatewayPort {
           ...(options.supportsVision !== undefined
             ? { supportsVision: options.supportsVision }
             : {}),
+          ...(options.supportsReasoningEffort !== undefined
+            ? { supportsReasoningEffort: options.supportsReasoningEffort }
+            : {}),
           ...(options.maxImageInputTokensEstimate !== undefined
             ? { maxImageInputTokensEstimate: options.maxImageInputTokensEstimate }
             : {}),
@@ -276,11 +281,13 @@ export class HttpModelGateway implements ModelGatewayPort {
     const resolvedSupportsVision = options.supportsVision ?? defaultEntry?.supportsVision;
     const resolvedMaxImageInputTokensEstimate =
       options.maxImageInputTokensEstimate ?? defaultEntry?.maxImageInputTokensEstimate;
+    const fallbackSupportsReasoningEffort = options.supportsReasoningEffort ?? false;
 
     this.#apiKey = options.apiKey;
     this.#defaultModel = options.defaultModel;
     this.#pricingByModel = mergedPricing;
     this.#catalog = [...catalogById.values()];
+    this.#supportsReasoningEffort = fallbackSupportsReasoningEffort;
     this.#timeoutMs = timeoutMs;
     this.#fetchFn = options.fetchFn ?? ((input, init) => globalThis.fetch(input, init));
     this.#capabilities = {
@@ -290,6 +297,8 @@ export class HttpModelGateway implements ModelGatewayPort {
       supportsToolCalls: options.supportsToolCalls ?? defaultEntry?.supportsToolCalls ?? true,
       supportsJsonMode: options.supportsJsonMode ?? defaultEntry?.supportsJsonMode ?? true,
       ...(resolvedSupportsVision !== undefined ? { supportsVision: resolvedSupportsVision } : {}),
+      supportsReasoningEffort:
+        defaultEntry?.supportsReasoningEffort ?? fallbackSupportsReasoningEffort,
       ...(resolvedMaxImageInputTokensEstimate !== undefined
         ? { maxImageInputTokensEstimate: resolvedMaxImageInputTokensEstimate }
         : {}),
@@ -303,7 +312,13 @@ export class HttpModelGateway implements ModelGatewayPort {
   }
 
   listModels(): readonly ModelCapabilities[] {
-    return this.#catalog.map(catalogEntryToCapabilities);
+    return this.#catalog.map((entry) => {
+      const caps = catalogEntryToCapabilities(entry);
+      return {
+        ...caps,
+        supportsReasoningEffort: entry.supportsReasoningEffort ?? this.#supportsReasoningEffort,
+      };
+    });
   }
 
   getCatalog(): readonly ModelCatalogEntry[] {
@@ -384,6 +399,17 @@ export class HttpModelGateway implements ModelGatewayPort {
     }
     if (req.responseFormat !== undefined) {
       requestBody['response_format'] = { type: req.responseFormat.type };
+    }
+    const selectedModelCaps =
+      this.listModels().find((entry) => entry.modelId === model) ?? this.#capabilities;
+    if (
+      req.reasoningEffort !== undefined &&
+      selectedModelCaps.supportsReasoningEffort === true
+    ) {
+      const trimmedEffort = req.reasoningEffort.trim();
+      if (trimmedEffort.length > 0 && trimmedEffort.toLowerCase() !== 'none') {
+        requestBody['reasoning_effort'] = trimmedEffort;
+      }
     }
 
     const headers: Record<string, string> = {

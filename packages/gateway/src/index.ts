@@ -14,6 +14,7 @@ export * from './ports/coding-runtime-port.js';
 export * from './coding/sandboxed-coding-runtime.js';
 export * from './ports/embedding-port.js';
 export * from './embedding/deterministic-embedding-provider.js';
+export * from './embedding/http-embedding-provider.js';
 export * from './model/http-model-gateway.js';
 export * from './model/model-catalog.js';
 export * from './mcp/managed-mcp-gateway.js';

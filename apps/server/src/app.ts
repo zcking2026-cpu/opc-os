@@ -8,6 +8,7 @@ import {
   type StagingPatchSandboxPort,
 } from '@opc/evolution';
 import {
+  DeterministicEmbeddingProvider,
   ExternalMcpManager,
   type EmbeddingProviderPort,
   type LocalArtifactStore,
@@ -56,7 +57,7 @@ export interface CreateOpcServerDeps {
   readonly bus?: CommandBus;
   readonly notifier?: WebhookNotificationAdapter;
   readonly consoleDistDir?: string;
-  readonly embeddingProvider?: EmbeddingProviderPort;
+  readonly embeddingProvider?: EmbeddingProviderPort | null;
   readonly modelGateway?: ModelGatewayPort;
   readonly fallbackModelGateway?: ModelGatewayPort;
   readonly mcpGateway?: ManagedMcpGateway;
@@ -198,14 +199,17 @@ export function createOpcServer(deps: CreateOpcServerDeps): FastifyInstance {
     });
   }
 
+  const resolvedEmbeddingProvider: EmbeddingProviderPort | null =
+    deps.embeddingProvider === null
+      ? null
+      : (deps.embeddingProvider ?? new DeterministicEmbeddingProvider());
+
   registerOpcRoutes(app, {
     pool: deps.pool,
     bus,
     ...(deps.notifier !== undefined ? { notifier: deps.notifier } : {}),
     ...(deps.consoleDistDir !== undefined ? { consoleDistDir: deps.consoleDistDir } : {}),
-    ...(deps.embeddingProvider !== undefined
-      ? { embeddingProvider: deps.embeddingProvider }
-      : {}),
+    embeddingProvider: resolvedEmbeddingProvider,
     ...(deps.modelGateway !== undefined ? { modelGateway: deps.modelGateway } : {}),
     ...(deps.fallbackModelGateway !== undefined
       ? { fallbackModelGateway: deps.fallbackModelGateway }
@@ -257,8 +261,8 @@ export function createOpcServer(deps: CreateOpcServerDeps): FastifyInstance {
       pool: deps.pool,
       bus,
       ...(deps.artifactStore !== undefined ? { artifactStore: deps.artifactStore } : {}),
-      ...(deps.embeddingProvider !== undefined
-        ? { embeddingProvider: deps.embeddingProvider }
+      ...(resolvedEmbeddingProvider !== null
+        ? { embeddingProvider: resolvedEmbeddingProvider }
         : {}),
       ...(deps.modelGateway !== undefined ? { modelGateway: deps.modelGateway } : {}),
       ...(deps.mcpGateway !== undefined ? { mcpGateway: deps.mcpGateway } : {}),

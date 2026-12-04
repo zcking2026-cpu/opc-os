@@ -19,6 +19,7 @@ export interface ModelCatalogEntry {
   readonly supportsToolCalls: boolean;
   readonly supportsJsonMode: boolean;
   readonly supportsVision?: boolean;
+  readonly supportsReasoningEffort?: boolean;
   readonly maxImageInputTokensEstimate?: number;
   readonly supportedTiers: readonly ModelExecutionTier[];
   readonly qualityScore: number;
@@ -51,6 +52,7 @@ export const MAGPIE_CODEX_MODELS: readonly ModelCatalogEntry[] = [
     supportsToolCalls: true,
     supportsJsonMode: true,
     supportsVision: true,
+    supportsReasoningEffort: true,
     maxImageInputTokensEstimate: 1_500,
     supportedTiers: ['T1'],
     qualityScore: 82,
@@ -71,6 +73,7 @@ export const MAGPIE_CODEX_MODELS: readonly ModelCatalogEntry[] = [
     supportsToolCalls: true,
     supportsJsonMode: true,
     supportsVision: true,
+    supportsReasoningEffort: true,
     maxImageInputTokensEstimate: 1_500,
     supportedTiers: ['T1'],
     qualityScore: 80,
@@ -91,6 +94,7 @@ export const MAGPIE_CODEX_MODELS: readonly ModelCatalogEntry[] = [
     supportsToolCalls: true,
     supportsJsonMode: true,
     supportsVision: true,
+    supportsReasoningEffort: true,
     maxImageInputTokensEstimate: 1_500,
     supportedTiers: ['T2'],
     qualityScore: 88,
@@ -111,6 +115,7 @@ export const MAGPIE_CODEX_MODELS: readonly ModelCatalogEntry[] = [
     supportsToolCalls: true,
     supportsJsonMode: true,
     supportsVision: true,
+    supportsReasoningEffort: true,
     maxImageInputTokensEstimate: 1_500,
     supportedTiers: ['T2', 'T3'],
     qualityScore: 93,
@@ -131,6 +136,7 @@ export const MAGPIE_CODEX_MODELS: readonly ModelCatalogEntry[] = [
     supportsToolCalls: true,
     supportsJsonMode: true,
     supportsVision: true,
+    supportsReasoningEffort: true,
     maxImageInputTokensEstimate: 1_500,
     supportedTiers: ['T2', 'T3'],
     qualityScore: 91,
@@ -151,6 +157,7 @@ export const MAGPIE_CODEX_MODELS: readonly ModelCatalogEntry[] = [
     supportsToolCalls: true,
     supportsJsonMode: true,
     supportsVision: true,
+    supportsReasoningEffort: true,
     maxImageInputTokensEstimate: 1_500,
     supportedTiers: ['T2', 'T3'],
     qualityScore: 90,
@@ -171,6 +178,7 @@ export const MAGPIE_CODEX_MODELS: readonly ModelCatalogEntry[] = [
     supportsToolCalls: true,
     supportsJsonMode: true,
     supportsVision: true,
+    supportsReasoningEffort: true,
     maxImageInputTokensEstimate: 1_500,
     supportedTiers: ['T2', 'T3'],
     qualityScore: 87,
@@ -191,6 +199,7 @@ export const MAGPIE_CODEX_MODELS: readonly ModelCatalogEntry[] = [
     supportsToolCalls: true,
     supportsJsonMode: true,
     supportsVision: true,
+    supportsReasoningEffort: true,
     maxImageInputTokensEstimate: 1_500,
     supportedTiers: ['T3', 'T4'],
     qualityScore: 92,
@@ -211,6 +220,7 @@ export const MAGPIE_CODEX_MODELS: readonly ModelCatalogEntry[] = [
     supportsToolCalls: true,
     supportsJsonMode: true,
     supportsVision: true,
+    supportsReasoningEffort: true,
     maxImageInputTokensEstimate: 1_500,
     supportedTiers: ['T4', 'T5'],
     qualityScore: 98,
@@ -231,6 +241,7 @@ export const MAGPIE_CODEX_MODELS: readonly ModelCatalogEntry[] = [
     supportsToolCalls: true,
     supportsJsonMode: true,
     supportsVision: true,
+    supportsReasoningEffort: true,
     maxImageInputTokensEstimate: 1_500,
     supportedTiers: ['T4', 'T5'],
     qualityScore: 96,
@@ -270,6 +281,9 @@ export function catalogEntryToCapabilities(entry: ModelCatalogEntry): ModelCapab
     supportsToolCalls: entry.supportsToolCalls,
     supportsJsonMode: entry.supportsJsonMode,
     ...(entry.supportsVision !== undefined ? { supportsVision: entry.supportsVision } : {}),
+    ...(entry.supportsReasoningEffort !== undefined
+      ? { supportsReasoningEffort: entry.supportsReasoningEffort }
+      : {}),
     ...(entry.maxImageInputTokensEstimate !== undefined
       ? { maxImageInputTokensEstimate: entry.maxImageInputTokensEstimate }
       : {}),
@@ -552,6 +566,20 @@ export function parseOpenAiModelsCatalog(
           )));
     const detectedVision = hasImageInInputModalities || hasImageInArchitecture;
     const supportsVision = detectedVision ? true : template?.supportsVision;
+    const rawSupportedParameters = rawItem['supported_parameters'];
+    const declaredReasoningParam =
+      Array.isArray(rawSupportedParameters) &&
+      rawSupportedParameters.some(
+        (param) => typeof param === 'string' && param.trim().toLowerCase() === 'reasoning_effort',
+      );
+    const supportsReasoningEffort =
+      typeof rawItem['supports_reasoning_effort'] === 'boolean'
+        ? rawItem['supports_reasoning_effort']
+        : typeof rawItem['supportsReasoningEffort'] === 'boolean'
+          ? rawItem['supportsReasoningEffort']
+          : declaredReasoningParam
+            ? true
+            : template?.supportsReasoningEffort;
     const maxImageInputTokensEstimate = template?.maxImageInputTokensEstimate;
 
     const inferred = inferTierMetadataFromPrice({
@@ -572,6 +600,7 @@ export function parseOpenAiModelsCatalog(
       supportsToolCalls,
       supportsJsonMode: template?.supportsJsonMode ?? true,
       ...(supportsVision !== undefined ? { supportsVision } : {}),
+      ...(supportsReasoningEffort !== undefined ? { supportsReasoningEffort } : {}),
       ...(maxImageInputTokensEstimate !== undefined ? { maxImageInputTokensEstimate } : {}),
       supportedTiers: template?.supportedTiers ?? inferred.supportedTiers,
       qualityScore: template?.qualityScore ?? inferred.qualityScore,

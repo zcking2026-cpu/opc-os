@@ -16,6 +16,7 @@ import {
   type McpToolDescriptor,
   type ModelCapabilities,
   type ModelGatewayPort,
+  type ModelInvokeRequest,
 } from '@opc/gateway';
 import {
   OpcError,
@@ -3719,5 +3720,96 @@ describe('AgentHarness', () => {
       );
       expect(storedEv.some((entry) => entry.includes('PARENT_FACT_ALPHA'))).toBe(false);
     }
+  });
+
+  it('forwards reasoningEffort to invokeStream only when selected model advertises supportsReasoningEffort: true (F-008)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'opc-harness-reasoning-'));
+    tempDirs.push(dir);
+
+    const runCase = async (
+      supportsReasoningEffort: boolean | undefined,
+      reasoningEffort: string | undefined,
+    ): Promise<readonly ModelInvokeRequest[]> => {
+      const { kernel, state } = createInMemoryKernel({ executionTier: 'T2' });
+      const captured: ModelInvokeRequest[] = [];
+      const caps: ModelCapabilities = {
+        providerId: 'mock-provider',
+        modelId: 'mock-model-v1',
+        supportsStreaming: true,
+        supportsToolCalls: true,
+        supportsJsonMode: true,
+        ...(supportsReasoningEffort !== undefined ? { supportsReasoningEffort } : {}),
+        maxContextTokens: 128_000,
+        maxOutputTokens: 16_384,
+      };
+      const modelGateway: ModelGatewayPort = {
+        describe: () => caps,
+        listModels: () => [caps],
+        async *invokeStream(req) {
+          captured.push(req);
+          const text = JSON.stringify({
+            type: 'complete',
+            outputText: 'done',
+            summary: 'Completed reasoning effort test.',
+          });
+          yield { type: 'chunk', delta: text, index: 0 };
+          yield {
+            type: 'done',
+            finishReason: 'stop',
+            fullText: text,
+            usage: {
+              inputTokens: 10,
+              outputTokens: 5,
+              costMicroUsd: nonNegativeMicroUsd(10n),
+            },
+            usageReported: true,
+          };
+        },
+      };
+
+      const harness = new AgentHarness({
+        kernel,
+        modelGateway,
+        mcpGateway: new MockMcpServer(),
+        artifactStore: new LocalArtifactStore(dir),
+      });
+
+      const res = await harness.executeStep({
+        companyId: state.companyId,
+        actorPrincipalId: principalId(randomUUID()),
+        stepId: state.stepId,
+        constitutionPolicy: 'Policy.',
+        goalAcceptance: 'Goal.',
+        taskContract: 'Contract.',
+        profileCandidates: DEFAULT_PROFILES,
+        allowedDataRegions: ['us-east-1'],
+        dataSensitivity: 'internal',
+        minQualityScore: 70,
+        remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+        reasoningEffort,
+      });
+      expect(res.status).toBe('SUBMITTED_FOR_VERIFICATION');
+      return captured;
+    };
+
+    // Advertises supportsReasoningEffort: true -> forwards trimmed value
+    const supportedCalls = await runCase(true, '  high  ');
+    expect(supportedCalls).toHaveLength(1);
+    expect(supportedCalls[0]!.reasoningEffort).toBe('high');
+
+    // Advertises supportsReasoningEffort: true, but reasoningEffort is "none" -> omitted
+    const noneCalls = await runCase(true, 'none');
+    expect(noneCalls).toHaveLength(1);
+    expect('reasoningEffort' in noneCalls[0]!).toBe(false);
+
+    // Advertises supportsReasoningEffort: false -> omitted
+    const falseCalls = await runCase(false, 'high');
+    expect(falseCalls).toHaveLength(1);
+    expect('reasoningEffort' in falseCalls[0]!).toBe(false);
+
+    // Omits supportsReasoningEffort (undefined) -> omitted
+    const omittedCalls = await runCase(undefined, 'high');
+    expect(omittedCalls).toHaveLength(1);
+    expect('reasoningEffort' in omittedCalls[0]!).toBe(false);
   });
 });

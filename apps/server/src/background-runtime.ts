@@ -3,14 +3,20 @@ import { createReadStream } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { posix } from 'node:path';
 import {
+  computeDueUtcSlot,
+  type ProactiveMisfirePolicy,
+} from '@opc/domain';
+import {
   queryBiTemporalMemory,
   queryHybridRag,
   reconcileCompanyPromotedToolsFromDb,
+  recordCanaryTelemetryAndGuard,
   recordExecutionExperience,
   resolveCanaryRuntimeTarget,
   retrieveExecutionExperiences,
   selectOptimalCognitiveStrategy,
   type CanaryRuntimeTargetResolution,
+  type ExecutionExperienceHit,
   type MemoryRevisionView,
 } from '@opc/evolution';
 import {
@@ -41,6 +47,7 @@ import {
   markAttemptHandoff,
   markTicketHandoff,
   parseSafeIntColumn,
+  parseTimestampColumn,
   prepareAction,
   promoteQueuedTickets,
   readEvents,
@@ -59,7 +66,16 @@ import {
   type ExecutionTier,
 } from '@opc/kernel';
 import {
+  enqueueAttentionItem,
+  scanProactiveUtcSlot,
+} from '@opc/operations';
+import {
+  expireDueHandoffs,
+  expireDueMailboxMessages,
+} from '@opc/org';
+import {
   AgentHarness,
+  defaultEstimateTokens,
   selectStaticExecutionProfile,
   type ExecutionProfileCandidate,
   type ExecutionProfileSelection,
@@ -103,10 +119,13 @@ import {
 } from '@opc/runtime';
 import {
   OpcError,
+  canaryRolloutId as toCanaryRolloutId,
   companyId as toCompanyId,
   envelopeId as toEnvelopeId,
   microUsd,
+  missionId as toMissionId,
   nonNegativeMicroUsd,
+  orgId as toOrgId,
   principalId as toPrincipalId,
   stepId as toStepId,
   taskId as toTaskId,
@@ -124,6 +143,13 @@ import { z } from 'zod';
 export const SYSTEM_WEBHOOK_OUTBOX_PURPOSE = 'system.webhook_outbox';
 const DEFAULT_POLL_INTERVAL_MS = 1_000;
 const DEFAULT_MAX_STEPS_PER_TICK = 4;
+const DEFAULT_MAX_CONCURRENT_STEPS = 4;
+const MIN_CONCURRENT_STEPS = 1;
+const MAX_CONCURRENT_STEPS = 16;
+const DEFAULT_STEP_AGING_INTERVAL_SECONDS = 60;
+const DEFAULT_PROACTIVE_SCAN_BATCH_SIZE = 64;
+const MIN_PROACTIVE_SCAN_BATCH_SIZE = 1;
+const MAX_PROACTIVE_SCAN_BATCH_SIZE = 256;
 const PREFLIGHT_DEFER_MS = 15_000;
 const MAX_CANDIDATE_SCAN_PAGES = 16;
 const STEP_RESERVE_MULTIPLIER = 15n;
@@ -164,8 +190,14 @@ const MAX_MATERIALS_TOTAL_CHARS = 65_536;
 const DEFAULT_MATERIALS_MAX_CHARS_PER_FILE = 16_384;
 const MAX_ANALYZE_SOURCE_BYTES_PER_FILE = 65_536;
 const MAX_AUTHORIZED_MEMORIES = 5;
-const MAX_AUTHORIZED_MEMORY_CHARS = 3_000;
+const DEFAULT_COGNITIVE_RAG_TOKEN_BUDGET = 1_000;
 const MAX_EXECUTION_EXPERIENCES = 3;
+const MAX_ACTIVE_SKILLS = 4;
+const MAX_ACTIVE_SKILL_CHARS = 2_000;
+const MAX_ACTIVE_SKILLS_TOTAL_CHARS = 6_000;
+const MAX_COGNITIVE_RAG_RETRIEVAL_ROUNDS = 3;
+const MAX_COGNITIVE_RAG_COMBINED_TOKEN_BUDGET = 8_000;
+const MIN_RAG_ENTRY_TOKENS = 8;
 const UUID_STRING_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SAFE_MEDIA_FILENAME_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/;
 const FORBIDDEN_MEDIA_PATH_SEGMENTS = new Set(['.', '..', '__proto__', 'constructor', 'prototype']);
@@ -1748,6 +1780,13 @@ export interface BackgroundRuntimeOptions {
   readonly autoStart?: boolean;
   readonly pollIntervalMs?: number;
   readonly maxStepsPerTick?: number;
+  readonly maxConcurrentSteps?: number;
+  readonly stepAgingIntervalSeconds?: number;
+  readonly proactiveScanBatchSize?: number;
+  readonly enableOrgTtlSweeps?: boolean;
+  readonly enableProactiveScanner?: boolean;
+  readonly enableAttentionRouting?: boolean;
+  readonly enableCanaryTelemetryWriteback?: boolean;
   readonly allowedDataRegions?: readonly string[];
   readonly profileCandidates?: readonly ExecutionProfileCandidate[];
   readonly webhookSubscriptionPurpose?: string;
@@ -1755,6 +1794,8 @@ export interface BackgroundRuntimeOptions {
   readonly maxCompanyMediaBytes?: number | bigint;
   readonly canaryModelGateway?: ModelGatewayPort;
   readonly actionAdapter?: ExternalActionAdapterPort;
+  readonly attentionRecipientByCompany?: Readonly<Record<string, PrincipalId>>;
+  readonly onLaneError?: (lane: 'housekeeping' | 'steps', error: unknown) => void;
   readonly onCanaryRouteResolved?: (
     resolution: CanaryRuntimeTargetResolution,
     stepId: string,
@@ -1774,12 +1815,35 @@ export interface OpcServerBackgroundRuntimeDeps {
   readonly options?: BackgroundRuntimeOptions;
 }
 
+export interface BackgroundHousekeepingTickSummary {
+  readonly wokenWaits: number;
+  readonly expiredWaits: number;
+  readonly promotedTickets: number;
+  readonly deliveredWebhooks: number;
+  readonly expiredMailboxMessages: number;
+  readonly expiredHandoffs: number;
+  readonly scannedProactiveMissions: number;
+  readonly errors: readonly string[];
+}
+
+export interface BackgroundStepsTickSummary {
+  readonly executedSteps: number;
+  readonly enqueuedAttentionItems: number;
+  readonly recordedCanaryTelemetry: number;
+  readonly errors: readonly string[];
+}
+
 export interface BackgroundTickSummary {
   readonly wokenWaits: number;
   readonly expiredWaits: number;
   readonly promotedTickets: number;
   readonly deliveredWebhooks: number;
   readonly executedSteps: number;
+  readonly expiredMailboxMessages: number;
+  readonly expiredHandoffs: number;
+  readonly scannedProactiveMissions: number;
+  readonly enqueuedAttentionItems: number;
+  readonly recordedCanaryTelemetry: number;
   readonly errors: readonly string[];
 }
 
@@ -1787,6 +1851,7 @@ interface RawReadyStepCandidate {
   readonly company_id: string;
   readonly task_id: string;
   readonly task_priority: number | string;
+  readonly effective_priority: string;
   readonly step_created_at_raw: string;
   readonly task_org_id: string | null;
   readonly created_by_principal_id: string;
@@ -1814,7 +1879,43 @@ interface RawReadyStepCandidate {
   readonly blocked_reason: string | null;
 }
 
-type ReadyStepDispatchOutcome = 'executed' | 'preflight_rejected' | 'conflict_cas';
+type ReadyStepDispatchOutcome =
+  | 'executed'
+  | 'preflight_rejected'
+  | 'conflict_cas'
+  | 'already_active';
+
+interface StepTickMutableCounters {
+  enqueuedAttentionItems: number;
+  recordedCanaryTelemetry: number;
+}
+
+interface LoadedActiveSkill {
+  readonly capabilityId: string;
+  readonly slug: string;
+  readonly version: number;
+  readonly instructions: string;
+}
+
+interface AppliedCognitiveRagConfig {
+  readonly rrfK: number | null;
+  readonly maxRetrievalRounds: number;
+  readonly effectiveRetrievalRounds: number;
+  readonly useReranker: boolean;
+  readonly contextTokenBudget: number | null;
+  readonly combinedTokenBudget: number;
+  readonly maxMemoryHits: number;
+  readonly maxExperienceHits: number;
+}
+
+interface AppliedCognitiveStrategyConfig {
+  readonly profileId: string;
+  readonly ragConfig: Record<string, unknown>;
+  readonly reasoningEffort: string;
+  readonly verificationTier: string;
+  readonly capabilities: Record<string, unknown>;
+  readonly ragConfigApplied: AppliedCognitiveRagConfig;
+}
 
 interface EligibleWorkerCandidate {
   readonly principal_id: string;
@@ -1982,12 +2083,184 @@ function buildUnavailableModelGateway(): ModelGatewayPort {
   };
 }
 
+function clampInt(value: number, min: number, max: number): number {
+  if (value < min) {
+    return min;
+  }
+  if (value > max) {
+    return max;
+  }
+  return value;
+}
+
+function isDeterministicAutoVerifyTier(tier: string | null | undefined): boolean {
+  if (tier === undefined || tier === null) {
+    return true;
+  }
+  const trimmed = tier.trim();
+  if (trimmed.length === 0) {
+    return true;
+  }
+  return /^(t0|t0_deterministic|deterministic|auto)$/i.test(trimmed);
+}
+
+function scopeMatchesAllowedPattern(scope: string, allowedPattern: string): boolean {
+  if (allowedPattern === '*') {
+    return true;
+  }
+  if (allowedPattern === scope) {
+    return true;
+  }
+  if (allowedPattern.endsWith('.*')) {
+    const prefix = allowedPattern.slice(0, -1);
+    return scope.startsWith(prefix) && scope.length > prefix.length;
+  }
+  return false;
+}
+
+function extractLexicalTokens(text: string): Set<string> {
+  const normalized = text.toLowerCase();
+  const tokens = new Set<string>();
+  const matches = normalized.match(/[a-z0-9_]{2,}|[\u4e00-\u9fff]+/g);
+  if (matches !== null) {
+    for (const token of matches) {
+      tokens.add(token);
+      if (/^[\u4e00-\u9fff]{2,}$/.test(token)) {
+        for (let i = 0; i < token.length - 1; i += 1) {
+          tokens.add(token.slice(i, i + 2));
+        }
+      }
+    }
+  }
+  return tokens;
+}
+
+function countLexicalOverlap(queryTokens: ReadonlySet<string>, text: string): number {
+  if (queryTokens.size === 0 || text.trim().length === 0) {
+    return 0;
+  }
+  const docTokens = extractLexicalTokens(text);
+  let overlap = 0;
+  for (const token of queryTokens) {
+    if (docTokens.has(token)) {
+      overlap += 1;
+    }
+  }
+  return overlap;
+}
+
+function extractInputKeywords(inputJson: unknown): string {
+  if (!isPlainRecord(inputJson)) {
+    return '';
+  }
+  const parts: string[] = [];
+  for (const [key, value] of Object.entries(inputJson)) {
+    if (typeof value === 'string' && value.trim().length > 0) {
+      parts.push(`${key} ${value.trim()}`);
+    } else if (Array.isArray(value)) {
+      const strs = extractStringArray(value);
+      if (strs.length > 0) {
+        parts.push(`${key} ${strs.join(' ')}`);
+      }
+    }
+    if (parts.join(' ').length >= 240) {
+      break;
+    }
+  }
+  return parts.join(' ').slice(0, 240).trim();
+}
+
+function truncateTextToTokenBudget(text: string, maxTokens: number): string {
+  if (maxTokens <= 0 || text.length === 0) {
+    return '';
+  }
+  if (defaultEstimateTokens(text) <= maxTokens) {
+    return text;
+  }
+  const codePoints = Array.from(text);
+  if (codePoints.length === 0) {
+    return '';
+  }
+  const ellipsis = '…';
+  if (defaultEstimateTokens(`${codePoints[0]!}${ellipsis}`) <= maxTokens) {
+    let lo = 1;
+    let hi = codePoints.length - 1;
+    let best = 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const candidate = `${codePoints.slice(0, mid).join('')}${ellipsis}`;
+      if (defaultEstimateTokens(candidate) <= maxTokens) {
+        best = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return `${codePoints.slice(0, best).join('')}${ellipsis}`;
+  }
+
+  let lo = 1;
+  let hi = codePoints.length;
+  let best = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const candidate = codePoints.slice(0, mid).join('');
+    if (defaultEstimateTokens(candidate) <= maxTokens) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best > 0 ? codePoints.slice(0, best).join('') : '';
+}
+
+function parseAppliedCognitiveRagConfig(
+  rawRagConfig: unknown,
+): AppliedCognitiveRagConfig {
+  const rec = isPlainRecord(rawRagConfig) ? rawRagConfig : {};
+  const rawRrfK = rec['rrfK'];
+  const rrfK =
+    typeof rawRrfK === 'number' && Number.isInteger(rawRrfK) && rawRrfK > 0 ? rawRrfK : null;
+  const rawMaxRounds = rec['maxRetrievalRounds'];
+  const maxRetrievalRounds =
+    typeof rawMaxRounds === 'number' && Number.isInteger(rawMaxRounds) && rawMaxRounds >= 0
+      ? rawMaxRounds
+      : 1;
+  const effectiveRetrievalRounds = Math.min(maxRetrievalRounds, MAX_COGNITIVE_RAG_RETRIEVAL_ROUNDS);
+  const useReranker = rec['useReranker'] === true;
+  const rawTokenBudget = rec['contextTokenBudget'];
+  const contextTokenBudget =
+    typeof rawTokenBudget === 'number' && Number.isInteger(rawTokenBudget) && rawTokenBudget >= 0
+      ? rawTokenBudget
+      : null;
+  const combinedTokenBudget =
+    contextTokenBudget !== null
+      ? Math.min(MAX_COGNITIVE_RAG_COMBINED_TOKEN_BUDGET, Math.max(0, contextTokenBudget))
+      : DEFAULT_COGNITIVE_RAG_TOKEN_BUDGET;
+
+  return {
+    rrfK,
+    maxRetrievalRounds,
+    effectiveRetrievalRounds,
+    useReranker,
+    contextTokenBudget,
+    combinedTokenBudget,
+    maxMemoryHits:
+      maxRetrievalRounds === 0 || combinedTokenBudget === 0 ? 0 : MAX_AUTHORIZED_MEMORIES,
+    maxExperienceHits:
+      maxRetrievalRounds === 0 || combinedTokenBudget === 0 ? 0 : MAX_EXECUTION_EXPERIENCES,
+  };
+}
+
 /**
  * Production monolith background runtime owned by `apps/server`:
- * - Durable wait waker (`wakeDueWaits`)
- * - Fair gateway queue promoter (`promoteQueuedTickets`)
- * - Durable outbox webhook consumer (`opc.event_subscription` -> `readEvents` -> HTTP 2xx -> `ackEvents`)
- * - Bounded checkpoint-resumable `AgentHarness` worker for `READY` steps.
+ * - Non-blocking Housekeeping Lane (orphan reservation release, durable wait waker,
+ *   fair gateway queue promoter, outbox webhook delivery, `@opc/org` mailbox/handoff TTL sweeps,
+ *   `@opc/operations` proactive UTC mission scanner)
+ * - Bounded concurrent Step Execution Lane with deterministic anti-starvation aging,
+ *   active `Skill` loading, full `CognitiveStrategyRecord` application, Founder Attention routing,
+ *   and M7 canary telemetry writeback.
  */
 export class OpcServerBackgroundRuntime {
   readonly #pool: Pool;
@@ -2007,12 +2280,22 @@ export class OpcServerBackgroundRuntime {
   readonly #maxCompanyMediaBytes: bigint;
   readonly #pollIntervalMs: number;
   readonly #maxStepsPerTick: number;
+  readonly #maxConcurrentSteps: number;
+  readonly #stepAgingIntervalSeconds: number;
+  readonly #proactiveScanBatchSize: number;
+  readonly #enableOrgTtlSweeps: boolean;
+  readonly #enableProactiveScanner: boolean;
+  readonly #enableAttentionRouting: boolean;
+  readonly #enableCanaryTelemetryWriteback: boolean;
   readonly #allowedDataRegions: readonly string[];
   readonly #customProfiles: readonly ExecutionProfileCandidate[] | undefined;
   readonly #webhookPurpose: string;
+  readonly #attentionRecipientByCompany: Readonly<Record<string, PrincipalId>> | undefined;
+  readonly #onLaneError: ((lane: 'housekeeping' | 'steps', error: unknown) => void) | undefined;
 
   #timer: ReturnType<typeof setInterval> | null = null;
-  #inFlightTick: Promise<BackgroundTickSummary> | null = null;
+  #inFlightHousekeeping: Promise<BackgroundHousekeepingTickSummary> | null = null;
+  #inFlightStepTick: Promise<BackgroundStepsTickSummary> | null = null;
   #stopped = false;
   #hasContinuityPlanTable: boolean | null = null;
   #hasCanaryRolloutTable: boolean | null = null;
@@ -2022,12 +2305,21 @@ export class OpcServerBackgroundRuntime {
   #hasClarificationRequestTable: boolean | null = null;
   #hasCognitiveStrategyTable: boolean | null = null;
   #hasOrch0010Columns: boolean | null = null;
+  #hasMailboxReceiptTable: boolean | null = null;
+  #hasHandoffRecordTable: boolean | null = null;
+  #hasInitiativeTables: boolean | null = null;
+  #hasAttentionItemTable: boolean | null = null;
+  #hasCapabilityRegistryTables: boolean | null = null;
   #activeMediaRuns = 0;
   readonly #activeStepIds = new Set<string>();
   readonly #preflightDeferredUntilMs = new Map<string, number>();
+  #proactiveScanCursor: {
+    readonly companyId: string;
+    readonly missionId: string;
+  } | null = null;
   #candidateScanResumeCursor: {
-    readonly priority: number;
-    readonly createdAtRaw: string;
+    readonly basePriority: bigint;
+    readonly createdAtIso: string;
     readonly stepId: string;
   } | null = null;
 
@@ -2052,11 +2344,37 @@ export class OpcServerBackgroundRuntime {
     const poll = deps.options?.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     this.#pollIntervalMs = Number.isInteger(poll) && poll > 0 ? poll : DEFAULT_POLL_INTERVAL_MS;
     const maxSteps = deps.options?.maxStepsPerTick ?? DEFAULT_MAX_STEPS_PER_TICK;
-    this.#maxStepsPerTick = Number.isInteger(maxSteps) && maxSteps > 0 ? maxSteps : DEFAULT_MAX_STEPS_PER_TICK;
+    this.#maxStepsPerTick =
+      Number.isInteger(maxSteps) && maxSteps > 0 ? maxSteps : DEFAULT_MAX_STEPS_PER_TICK;
+    const rawMaxConcurrent = deps.options?.maxConcurrentSteps;
+    this.#maxConcurrentSteps =
+      rawMaxConcurrent !== undefined && Number.isInteger(rawMaxConcurrent)
+        ? clampInt(rawMaxConcurrent, MIN_CONCURRENT_STEPS, MAX_CONCURRENT_STEPS)
+        : DEFAULT_MAX_CONCURRENT_STEPS;
+    const rawAgingSec = deps.options?.stepAgingIntervalSeconds;
+    this.#stepAgingIntervalSeconds =
+      rawAgingSec !== undefined && Number.isInteger(rawAgingSec) && rawAgingSec >= 0
+        ? Math.min(rawAgingSec, 2_147_483_647)
+        : DEFAULT_STEP_AGING_INTERVAL_SECONDS;
+    const rawProactiveBatch = deps.options?.proactiveScanBatchSize;
+    this.#proactiveScanBatchSize =
+      rawProactiveBatch !== undefined && Number.isInteger(rawProactiveBatch)
+        ? clampInt(
+            rawProactiveBatch,
+            MIN_PROACTIVE_SCAN_BATCH_SIZE,
+            MAX_PROACTIVE_SCAN_BATCH_SIZE,
+          )
+        : DEFAULT_PROACTIVE_SCAN_BATCH_SIZE;
+    this.#enableOrgTtlSweeps = deps.options?.enableOrgTtlSweeps !== false;
+    this.#enableProactiveScanner = deps.options?.enableProactiveScanner !== false;
+    this.#enableAttentionRouting = deps.options?.enableAttentionRouting !== false;
+    this.#enableCanaryTelemetryWriteback = deps.options?.enableCanaryTelemetryWriteback !== false;
     this.#allowedDataRegions = deps.options?.allowedDataRegions ?? ['us-east-1', 'local'];
     this.#customProfiles = deps.options?.profileCandidates;
     this.#webhookPurpose =
       deps.options?.webhookSubscriptionPurpose?.trim() || SYSTEM_WEBHOOK_OUTBOX_PURPOSE;
+    this.#attentionRecipientByCompany = deps.options?.attentionRecipientByCompany;
+    this.#onLaneError = deps.options?.onLaneError;
   }
 
   get running(): boolean {
@@ -2069,10 +2387,32 @@ export class OpcServerBackgroundRuntime {
     }
     this.#stopped = false;
     const timer = setInterval(() => {
-      void this.tick();
+      this.tickHousekeeping().catch((error: unknown) => {
+        this.#handleTimerLaneError('housekeeping', error);
+      });
+      this.tickSteps().catch((error: unknown) => {
+        this.#handleTimerLaneError('steps', error);
+      });
     }, this.#pollIntervalMs);
     timer.unref();
     this.#timer = timer;
+  }
+
+  #handleTimerLaneError(lane: 'housekeeping' | 'steps', error: unknown): void {
+    if (this.#onLaneError !== undefined) {
+      try {
+        this.#onLaneError(lane, error);
+      } catch {
+        // Callback bugs must never crash the background runtime timer or leak unhandled rejections.
+      }
+      return;
+    }
+    const detail = error instanceof Error ? error.message : String(error);
+    try {
+      process.stderr.write(`[OpcServerBackgroundRuntime] ${lane} lane error: ${detail}\n`);
+    } catch {
+      // Ignore stderr failures in restricted environments.
+    }
   }
 
   async stop(): Promise<void> {
@@ -2081,20 +2421,54 @@ export class OpcServerBackgroundRuntime {
       clearInterval(this.#timer);
       this.#timer = null;
     }
-    if (this.#inFlightTick !== null) {
-      await this.#inFlightTick.catch(() => undefined);
+    await Promise.all([
+      this.#inFlightHousekeeping?.catch(() => undefined) ?? Promise.resolve(),
+      this.#inFlightStepTick?.catch(() => undefined) ?? Promise.resolve(),
+    ]);
+  }
+
+  async tickHousekeeping(): Promise<BackgroundHousekeepingTickSummary> {
+    if (this.#inFlightHousekeeping !== null) {
+      return await this.#inFlightHousekeeping;
     }
+    const run = this.#executeHousekeepingTick().finally(() => {
+      if (this.#inFlightHousekeeping === run) {
+        this.#inFlightHousekeeping = null;
+      }
+    });
+    this.#inFlightHousekeeping = run;
+    return await run;
+  }
+
+  async tickSteps(): Promise<BackgroundStepsTickSummary> {
+    if (this.#inFlightStepTick !== null) {
+      return await this.#inFlightStepTick;
+    }
+    const run = this.#executeStepsTick().finally(() => {
+      if (this.#inFlightStepTick === run) {
+        this.#inFlightStepTick = null;
+      }
+    });
+    this.#inFlightStepTick = run;
+    return await run;
   }
 
   async tick(): Promise<BackgroundTickSummary> {
-    if (this.#inFlightTick !== null) {
-      return await this.#inFlightTick;
-    }
-    const run = this.#executeTick().finally(() => {
-      this.#inFlightTick = null;
-    });
-    this.#inFlightTick = run;
-    return await run;
+    const hk = await this.tickHousekeeping();
+    const st = await this.tickSteps();
+    return {
+      wokenWaits: hk.wokenWaits,
+      expiredWaits: hk.expiredWaits,
+      promotedTickets: hk.promotedTickets,
+      deliveredWebhooks: hk.deliveredWebhooks,
+      executedSteps: st.executedSteps,
+      expiredMailboxMessages: hk.expiredMailboxMessages,
+      expiredHandoffs: hk.expiredHandoffs,
+      scannedProactiveMissions: hk.scannedProactiveMissions,
+      enqueuedAttentionItems: st.enqueuedAttentionItems,
+      recordedCanaryTelemetry: st.recordedCanaryTelemetry,
+      errors: [...hk.errors, ...st.errors],
+    };
   }
 
   async #checkContinuityPlanTable(): Promise<boolean> {
@@ -2202,6 +2576,168 @@ export class OpcServerBackgroundRuntime {
     );
     this.#hasOrch0010Columns = Number(res.rows[0]?.cnt ?? 0) === 2;
     return this.#hasOrch0010Columns;
+  }
+
+  async #checkMailboxReceiptTable(): Promise<boolean> {
+    if (this.#hasMailboxReceiptTable !== null) {
+      return this.#hasMailboxReceiptTable;
+    }
+    const res = await this.#pool.query<{
+      readonly receipt_tbl: string | null;
+      readonly message_tbl: string | null;
+    }>(
+      `SELECT
+         to_regclass('opc.mailbox_receipt')::text AS receipt_tbl,
+         to_regclass('opc.agent_message')::text AS message_tbl`,
+    );
+    this.#hasMailboxReceiptTable =
+      res.rows[0]?.receipt_tbl !== null &&
+      res.rows[0]?.receipt_tbl !== undefined &&
+      res.rows[0]?.message_tbl !== null &&
+      res.rows[0]?.message_tbl !== undefined;
+    return this.#hasMailboxReceiptTable;
+  }
+
+  async #checkHandoffRecordTable(): Promise<boolean> {
+    if (this.#hasHandoffRecordTable !== null) {
+      return this.#hasHandoffRecordTable;
+    }
+    const res = await this.#pool.query<{ readonly exists: string | null }>(
+      `SELECT to_regclass('opc.handoff_record')::text AS exists`,
+    );
+    this.#hasHandoffRecordTable =
+      res.rows[0]?.exists !== null && res.rows[0]?.exists !== undefined;
+    return this.#hasHandoffRecordTable;
+  }
+
+  async #checkInitiativeTables(): Promise<boolean> {
+    if (this.#hasInitiativeTables !== null) {
+      return this.#hasInitiativeTables;
+    }
+    const res = await this.#pool.query<{
+      readonly head_tbl: string | null;
+      readonly policy_tbl: string | null;
+    }>(
+      `SELECT
+         to_regclass('opc.initiative_head')::text AS head_tbl,
+         to_regclass('opc.initiative_policy_revision')::text AS policy_tbl`,
+    );
+    this.#hasInitiativeTables =
+      res.rows[0]?.head_tbl !== null &&
+      res.rows[0]?.head_tbl !== undefined &&
+      res.rows[0]?.policy_tbl !== null &&
+      res.rows[0]?.policy_tbl !== undefined;
+    return this.#hasInitiativeTables;
+  }
+
+  async #checkAttentionItemTable(): Promise<boolean> {
+    if (this.#hasAttentionItemTable !== null) {
+      return this.#hasAttentionItemTable;
+    }
+    const res = await this.#pool.query<{ readonly exists: string | null }>(
+      `SELECT to_regclass('opc.attention_item')::text AS exists`,
+    );
+    this.#hasAttentionItemTable =
+      res.rows[0]?.exists !== null && res.rows[0]?.exists !== undefined;
+    return this.#hasAttentionItemTable;
+  }
+
+  async #checkCapabilityRegistryTables(): Promise<boolean> {
+    if (this.#hasCapabilityRegistryTables !== null) {
+      return this.#hasCapabilityRegistryTables;
+    }
+    const res = await this.#pool.query<{
+      readonly head_tbl: string | null;
+      readonly ver_tbl: string | null;
+      readonly id_tbl: string | null;
+    }>(
+      `SELECT
+         to_regclass('opc.capability_head')::text AS head_tbl,
+         to_regclass('opc.capability_version')::text AS ver_tbl,
+         to_regclass('opc.capability_identity')::text AS id_tbl`,
+    );
+    this.#hasCapabilityRegistryTables =
+      res.rows[0]?.head_tbl !== null &&
+      res.rows[0]?.head_tbl !== undefined &&
+      res.rows[0]?.ver_tbl !== null &&
+      res.rows[0]?.ver_tbl !== undefined &&
+      res.rows[0]?.id_tbl !== null &&
+      res.rows[0]?.id_tbl !== undefined;
+    return this.#hasCapabilityRegistryTables;
+  }
+
+  async #resolveCompanyGovernanceActor(
+    cid: CompanyId,
+    permission: string,
+  ): Promise<PrincipalId | null> {
+    const res = await this.#pool.query<{ readonly id: string }>(
+      `SELECT p.id
+       FROM opc.principal p
+       JOIN opc.grant_record g
+         ON g.company_id = p.company_id
+        AND g.principal_id = p.id
+        AND g.revoked_at IS NULL
+        AND (g.expires_at IS NULL OR g.expires_at > clock_timestamp())
+       WHERE p.company_id = $1
+         AND p.active = true
+         AND p.kind IN ('service', 'human')
+         AND g.permission = $2
+       ORDER BY CASE p.kind WHEN 'service' THEN 0 ELSE 1 END, p.created_at ASC
+       LIMIT 1`,
+      [cid, permission],
+    );
+    return res.rows[0] !== undefined ? toPrincipalId(res.rows[0].id) : null;
+  }
+
+  async #resolveCompanyFounderPrincipal(cid: CompanyId): Promise<PrincipalId | null> {
+    if (
+      this.#attentionRecipientByCompany !== undefined &&
+      Object.hasOwn(this.#attentionRecipientByCompany, cid)
+    ) {
+      const configuredId = this.#attentionRecipientByCompany[cid];
+      const trimmedConfiguredId = typeof configuredId === 'string' ? configuredId.trim() : '';
+      if (!UUID_STRING_REGEX.test(trimmedConfiguredId)) {
+        return null;
+      }
+      const configuredRes = await this.#pool.query<{ readonly id: string }>(
+        `SELECT id
+         FROM opc.principal
+         WHERE company_id = $1
+           AND id = $2::uuid
+           AND kind = 'human'
+           AND active = true
+         LIMIT 1`,
+        [cid, trimmedConfiguredId],
+      );
+      return configuredRes.rows[0] !== undefined ? toPrincipalId(configuredRes.rows[0].id) : null;
+    }
+
+    const receiptRes = await this.#pool.query<{ readonly founder_id: string | null }>(
+      `SELECT COALESCE(NULLIF(result_json->>'founderPrincipalId', ''), principal_id::text) AS founder_id
+       FROM opc.command_receipt
+       WHERE company_id = $1
+         AND operation = 'BootstrapCompany'
+         AND status = 'SUCCEEDED'
+       ORDER BY created_at ASC, id ASC
+       LIMIT 1`,
+      [cid],
+    );
+    const recordedFounderId = receiptRes.rows[0]?.founder_id?.trim() ?? '';
+    if (!UUID_STRING_REGEX.test(recordedFounderId)) {
+      return null;
+    }
+
+    const principalRes = await this.#pool.query<{ readonly id: string }>(
+      `SELECT id
+       FROM opc.principal
+       WHERE company_id = $1
+         AND id = $2::uuid
+         AND kind = 'human'
+         AND active = true
+       LIMIT 1`,
+      [cid, recordedFounderId],
+    );
+    return principalRes.rows[0] !== undefined ? toPrincipalId(principalRes.rows[0].id) : null;
   }
 
   #alignProfilesWithLiveGateway(
@@ -2440,18 +2976,29 @@ export class OpcServerBackgroundRuntime {
     }
   }
 
-  async #executeTick(): Promise<BackgroundTickSummary> {
+  async #executeHousekeepingTick(): Promise<BackgroundHousekeepingTickSummary> {
     const errors: string[] = [];
     let wokenWaits = 0;
     let expiredWaits = 0;
     let promotedTickets = 0;
     let deliveredWebhooks = 0;
-    let executedSteps = 0;
+    let expiredMailboxMessages = 0;
+    let expiredHandoffs = 0;
+    let scannedProactiveMissions = 0;
+
+    let hasContinuityTable: boolean | null = null;
+    if (!this.#stopped) {
+      try {
+        hasContinuityTable = await this.#checkContinuityPlanTable();
+      } catch (err: unknown) {
+        errors.push(
+          `continuity_table_probe: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
 
     // 0. Release any orphaned background-runtime HELD reservations from prior crashes
     await this.#releaseOrphanedBackgroundReservations(errors);
-
-    const hasContinuityTable = await this.#checkContinuityPlanTable();
 
     // 1. Durable waits (TIMER + EVENT) across active non-stopped companies
     try {
@@ -2478,40 +3025,42 @@ export class OpcServerBackgroundRuntime {
       errors.push(`wait_scan: ${err instanceof Error ? err.message : String(err)}`);
     }
 
-    // 2. Fair gateway queue promotion + stale reservation expiry
-    try {
-      const continuityQueueClause = hasContinuityTable
-        ? `AND NOT EXISTS (
-             SELECT 1
-             FROM opc.provider_continuity_plan pcp
-             WHERE pcp.company_id = t.company_id
-               AND pcp.degradation_tier IN ('SAFE_STOP', 'READ_ONLY')
-           )`
-        : '';
-      const queueCompaniesRes = await this.#pool.query<{ readonly company_id: string }>(
-        `SELECT DISTINCT t.company_id
-         FROM opc.agent_request_ticket t
-         JOIN opc.company_guard cg ON cg.company_id = t.company_id
-         WHERE cg.stopped = false
-           ${continuityQueueClause}
-           AND (
-             t.state = 'QUEUED'
-             OR (t.state = 'RESERVED' AND t.dispatch_expires_at IS NOT NULL AND t.dispatch_expires_at <= clock_timestamp())
-           )`,
-      );
-      for (const row of queueCompaniesRes.rows) {
-        if (this.#stopped) {
-          break;
+    // 2. Fair gateway queue promotion + stale reservation expiry (fail-closed if continuity table probe failed)
+    if (!this.#stopped && hasContinuityTable !== null) {
+      try {
+        const continuityQueueClause = hasContinuityTable
+          ? `AND NOT EXISTS (
+               SELECT 1
+               FROM opc.provider_continuity_plan pcp
+               WHERE pcp.company_id = t.company_id
+                 AND pcp.degradation_tier IN ('SAFE_STOP', 'READ_ONLY')
+             )`
+          : '';
+        const queueCompaniesRes = await this.#pool.query<{ readonly company_id: string }>(
+          `SELECT DISTINCT t.company_id
+           FROM opc.agent_request_ticket t
+           JOIN opc.company_guard cg ON cg.company_id = t.company_id
+           WHERE cg.stopped = false
+             ${continuityQueueClause}
+             AND (
+               t.state = 'QUEUED'
+               OR (t.state = 'RESERVED' AND t.dispatch_expires_at IS NOT NULL AND t.dispatch_expires_at <= clock_timestamp())
+             )`,
+        );
+        for (const row of queueCompaniesRes.rows) {
+          if (this.#stopped) {
+            break;
+          }
+          try {
+            const promoRes = await promoteQueuedTickets(this.#pool, toCompanyId(row.company_id));
+            promotedTickets += promoRes.promotedCount;
+          } catch (err: unknown) {
+            errors.push(`promoteQueuedTickets(${row.company_id}): ${err instanceof Error ? err.message : String(err)}`);
+          }
         }
-        try {
-          const promoRes = await promoteQueuedTickets(this.#pool, toCompanyId(row.company_id));
-          promotedTickets += promoRes.promotedCount;
-        } catch (err: unknown) {
-          errors.push(`promoteQueuedTickets(${row.company_id}): ${err instanceof Error ? err.message : String(err)}`);
-        }
+      } catch (err: unknown) {
+        errors.push(`queue_scan: ${err instanceof Error ? err.message : String(err)}`);
       }
-    } catch (err: unknown) {
-      errors.push(`queue_scan: ${err instanceof Error ? err.message : String(err)}`);
     }
 
     // 3. Durable outbox webhook consumer (at-least-once: ackEvents strictly AFTER HTTP 2xx)
@@ -2591,11 +3140,329 @@ export class OpcServerBackgroundRuntime {
       }
     }
 
-    // 4. Ready step execution worker via AgentHarness
-    if (this.#artifactStore !== undefined && !this.#stopped) {
+    // 4. @opc/org Mailbox & Handoff TTL sweeps (GAP-CODE-06)
+    if (this.#enableOrgTtlSweeps && !this.#stopped) {
+      let hasMailboxTable = false;
       try {
-        const hasOrchColumns = await this.#checkOrch0010Columns();
-        const hasDiagnosticTable = await this.#checkStepExecutionDiagnosticTable();
+        hasMailboxTable = await this.#checkMailboxReceiptTable();
+      } catch (err: unknown) {
+        errors.push(`mailbox_table_probe: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (hasMailboxTable) {
+        try {
+          const mailboxCompaniesRes = await this.#pool.query<{ readonly company_id: string }>(
+            `SELECT DISTINCT r.company_id
+             FROM opc.mailbox_receipt r
+             JOIN opc.agent_message m
+               ON m.company_id = r.company_id
+              AND m.id = r.message_id
+             JOIN opc.company_guard cg
+               ON cg.company_id = r.company_id
+             WHERE cg.stopped = false
+               AND r.state IN ('PENDING', 'ACKNOWLEDGED')
+               AND m.expires_at <= clock_timestamp()`,
+          );
+          for (const row of mailboxCompaniesRes.rows) {
+            if (this.#stopped) {
+              break;
+            }
+            try {
+              const cid = toCompanyId(row.company_id);
+              const actorPrincipalId = await this.#resolveCompanyGovernanceActor(
+                cid,
+                'org.request.route',
+              );
+              if (actorPrincipalId === null) {
+                continue;
+              }
+              const expireRes = await expireDueMailboxMessages(this.#bus, {
+                companyId: cid,
+                actorPrincipalId,
+                idempotencyKey: `bg-mailbox-ttl:${cid}:${randomUUID()}`,
+              });
+              expiredMailboxMessages += expireRes.result.expiredCount;
+            } catch (err: unknown) {
+              if (err instanceof OpcError && err.code === 'COMPANY_STOPPED') {
+                continue;
+              }
+              errors.push(
+                `expireDueMailboxMessages(${row.company_id}): ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+          }
+        } catch (err: unknown) {
+          errors.push(`mailbox_ttl_scan: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+
+      if (!this.#stopped) {
+        let hasHandoffTable = false;
+        try {
+          hasHandoffTable = await this.#checkHandoffRecordTable();
+        } catch (err: unknown) {
+          errors.push(`handoff_table_probe: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        if (hasHandoffTable) {
+          try {
+            const handoffCompaniesRes = await this.#pool.query<{ readonly company_id: string }>(
+              `SELECT DISTINCT h.company_id
+               FROM opc.handoff_record h
+               JOIN opc.company_guard cg
+                 ON cg.company_id = h.company_id
+               WHERE cg.stopped = false
+                 AND h.state IN ('PROPOSED', 'ACCEPTED')
+                 AND h.expires_at <= clock_timestamp()`,
+            );
+            for (const row of handoffCompaniesRes.rows) {
+              if (this.#stopped) {
+                break;
+              }
+              try {
+                const cid = toCompanyId(row.company_id);
+                const actorPrincipalId = await this.#resolveCompanyGovernanceActor(
+                  cid,
+                  'org.request.route',
+                );
+                if (actorPrincipalId === null) {
+                  continue;
+                }
+                const expireRes = await expireDueHandoffs(this.#bus, {
+                  companyId: cid,
+                  actorPrincipalId,
+                  idempotencyKey: `bg-handoff-ttl:${cid}:${randomUUID()}`,
+                });
+                expiredHandoffs += expireRes.result.expiredCount;
+              } catch (err: unknown) {
+                if (err instanceof OpcError && err.code === 'COMPANY_STOPPED') {
+                  continue;
+                }
+                errors.push(
+                  `expireDueHandoffs(${row.company_id}): ${err instanceof Error ? err.message : String(err)}`,
+                );
+              }
+            }
+          } catch (err: unknown) {
+            errors.push(`handoff_ttl_scan: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+      }
+    }
+
+    // 5. @opc/operations Proactive UTC Mission Scanner (strictly PROPOSAL_CANDIDATE_ONLY, GAP-CODE-10, rotating cursor F-004)
+    if (this.#enableProactiveScanner && !this.#stopped && hasContinuityTable !== null) {
+      let hasInitiativeTables = false;
+      try {
+        hasInitiativeTables = await this.#checkInitiativeTables();
+      } catch (err: unknown) {
+        errors.push(`initiative_table_probe: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (hasInitiativeTables) {
+        try {
+          const continuityProactiveClause = hasContinuityTable
+            ? `AND NOT EXISTS (
+                 SELECT 1
+                 FROM opc.provider_continuity_plan pcp
+                 WHERE pcp.company_id = h.company_id
+                   AND pcp.degradation_tier IN ('SAFE_STOP', 'READ_ONLY')
+               )`
+            : '';
+          const queryProactiveBatch = async (
+            batchCursor: { readonly companyId: string; readonly missionId: string } | null,
+          ) => {
+            const queryParams: unknown[] = [this.#proactiveScanBatchSize];
+            let cursorClause = '';
+            if (batchCursor !== null) {
+              queryParams.push(batchCursor.companyId, batchCursor.missionId);
+              cursorClause = 'AND (h.company_id, h.mission_id) > ($2::uuid, $3::uuid)';
+            }
+            return await this.#pool.query<{
+              readonly company_id: string;
+              readonly mission_id: string;
+              readonly scan_watermark: Date | string;
+              readonly anchor_at: Date | string;
+              readonly interval_seconds: number;
+              readonly grace_seconds: number;
+              readonly misfire_policy: ProactiveMisfirePolicy;
+              readonly db_now: Date | string;
+            }>(
+              `SELECT
+                 h.company_id,
+                 h.mission_id,
+                 h.scan_watermark,
+                 p.anchor_at,
+                 p.interval_seconds,
+                 p.grace_seconds,
+                 p.misfire_policy,
+                 clock_timestamp() AS db_now
+               FROM opc.initiative_head h
+               JOIN opc.initiative_policy_revision p
+                 ON p.company_id = h.company_id
+                AND p.mission_id = h.mission_id
+                AND p.revision = h.revision
+               JOIN opc.company_guard cg
+                 ON cg.company_id = h.company_id
+               WHERE cg.stopped = false
+                 AND h.enabled = true
+                 AND h.revision >= 1
+                 AND p.valid_from <= clock_timestamp()
+                 AND p.valid_until > clock_timestamp()
+                 AND h.scan_watermark <= clock_timestamp()
+                 ${continuityProactiveClause}
+                 ${cursorClause}
+               ORDER BY h.company_id ASC, h.mission_id ASC
+               LIMIT $1`,
+              queryParams,
+            );
+          };
+
+          let missionsRes = await queryProactiveBatch(this.#proactiveScanCursor);
+          if (this.#proactiveScanCursor !== null && missionsRes.rows.length === 0) {
+            this.#proactiveScanCursor = null;
+            missionsRes = await queryProactiveBatch(null);
+          }
+
+          for (const row of missionsRes.rows) {
+            if (this.#stopped) {
+              break;
+            }
+            try {
+              const anchorMs = parseTimestampColumn(
+                row.anchor_at,
+                'initiative_policy_revision.anchor_at',
+              ).ms;
+              const watermarkMs = parseTimestampColumn(
+                row.scan_watermark,
+                'initiative_head.scan_watermark',
+              ).ms;
+              const dbNowMs = parseTimestampColumn(row.db_now, 'proactive_scan.db_now').ms;
+              if (dbNowMs < watermarkMs) {
+                continue;
+              }
+              const due = computeDueUtcSlot({
+                anchorSec: Math.floor(anchorMs / 1000),
+                intervalSec: row.interval_seconds,
+                graceSec: row.grace_seconds,
+                watermarkSec: Math.floor(watermarkMs / 1000),
+                nowSec: Math.floor(dbNowMs / 1000),
+                misfire: row.misfire_policy,
+              });
+              if (due.selectedSlotSec === null && due.skippedCount === 0) {
+                continue;
+              }
+
+              const cid = toCompanyId(row.company_id);
+              const actorPrincipalId = await this.#resolveCompanyGovernanceActor(
+                cid,
+                'org.request.route',
+              );
+              if (actorPrincipalId === null) {
+                continue;
+              }
+              const slotKey =
+                due.selectedSlotSec !== null
+                  ? new Date(due.selectedSlotSec * 1000).toISOString()
+                  : `skip-${Math.floor(dbNowMs / 1000)}`;
+              const scanRes = await scanProactiveUtcSlot(this.#bus, {
+                companyId: cid,
+                actorPrincipalId,
+                idempotencyKey: `bg-proactive-scan:${row.mission_id}:${slotKey}`,
+                missionId: toMissionId(row.mission_id),
+                evidenceRef: 'proactive:background-utc-scanner',
+              });
+              if (
+                scanRes.result.outcome !== 'NO_DUE_SLOT' &&
+                !scanRes.result.duplicate &&
+                !scanRes.replayed
+              ) {
+                scannedProactiveMissions += 1;
+              }
+            } catch (err: unknown) {
+              if (
+                err instanceof OpcError &&
+                (err.code === 'COMPANY_STOPPED' ||
+                  err.code === 'CONFLICT_CAS' ||
+                  err.code === 'INVALID_STATE_TRANSITION' ||
+                  err.code === 'NOT_FOUND_OR_FORBIDDEN')
+              ) {
+                continue;
+              }
+              errors.push(
+                `scanProactiveUtcSlot(${row.mission_id}): ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+          }
+
+          if (!this.#stopped) {
+            if (missionsRes.rows.length === this.#proactiveScanBatchSize) {
+              const last = missionsRes.rows[missionsRes.rows.length - 1]!;
+              this.#proactiveScanCursor = {
+                companyId: last.company_id,
+                missionId: last.mission_id,
+              };
+            } else {
+              this.#proactiveScanCursor = null;
+            }
+          }
+        } catch (err: unknown) {
+          errors.push(`proactive_scan: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    }
+
+    return {
+      wokenWaits,
+      expiredWaits,
+      promotedTickets,
+      deliveredWebhooks,
+      expiredMailboxMessages,
+      expiredHandoffs,
+      scannedProactiveMissions,
+      errors,
+    };
+  }
+
+  async #executeStepsTick(): Promise<BackgroundStepsTickSummary> {
+    const errors: string[] = [];
+    let executedSteps = 0;
+    const stepCounters: StepTickMutableCounters = {
+      enqueuedAttentionItems: 0,
+      recordedCanaryTelemetry: 0,
+    };
+
+    // Ready step execution worker via AgentHarness (bounded concurrent pool + deterministic aging)
+    if (this.#artifactStore !== undefined && !this.#stopped) {
+      let hasContinuityTable: boolean | null = null;
+      try {
+        hasContinuityTable = await this.#checkContinuityPlanTable();
+      } catch (err: unknown) {
+        errors.push(
+          `continuity_table_probe: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+
+      let hasOrchColumns: boolean | null = null;
+      if (hasContinuityTable !== null && !this.#stopped) {
+        try {
+          hasOrchColumns = await this.#checkOrch0010Columns();
+        } catch (err: unknown) {
+          errors.push(`orch_columns_probe: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+
+      if (hasContinuityTable !== null && hasOrchColumns !== null && !this.#stopped) {
+        let hasDiagnosticTable = false;
+        try {
+          hasDiagnosticTable = await this.#checkStepExecutionDiagnosticTable();
+        } catch (err: unknown) {
+          errors.push(
+            `diagnostic_table_probe: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        try {
+          const tickNowRes = await this.#pool.query<{ readonly now_iso: string }>(
+            `SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS now_iso`,
+          );
+        const tickNowIso = tickNowRes.rows[0]?.now_iso ?? new Date().toISOString();
         const scanLimit = Math.max(this.#maxStepsPerTick * 4, 16);
         const tierMinBudgets = this.#computeTierMinBudgets();
         const tierThresholdExpr = `(CASE s.execution_tier
@@ -2660,13 +3527,14 @@ export class OpcServerBackgroundRuntime {
         }
         const handledStepIds = new Set<string>();
         let cursor: {
-          readonly priority: number;
-          readonly createdAtRaw: string;
+          readonly basePriority: bigint;
+          readonly createdAtIso: string;
           readonly stepId: string;
         } | null = this.#candidateScanResumeCursor;
         let wrapped = false;
         let reachedEnd = false;
         let page = 0;
+        const poolConcurrency = Math.min(this.#maxConcurrentSteps, this.#maxStepsPerTick);
 
         while (
           !this.#stopped &&
@@ -2674,25 +3542,14 @@ export class OpcServerBackgroundRuntime {
           page < MAX_CANDIDATE_SCAN_PAGES
         ) {
           page += 1;
-          const deferredStepIds = Array.from(this.#preflightDeferredUntilMs.keys());
+          const excludedStepIds = Array.from(
+            new Set<string>([...this.#preflightDeferredUntilMs.keys(), ...this.#activeStepIds]),
+          );
           const currentCursor: {
-            readonly priority: number;
-            readonly createdAtRaw: string;
+            readonly basePriority: bigint;
+            readonly createdAtIso: string;
             readonly stepId: string;
           } | null = cursor;
-          const keysetClause: string =
-            currentCursor !== null
-              ? `AND (
-                   t.priority < $9::integer
-                   OR (
-                     t.priority = $9::integer
-                     AND (
-                       s.created_at > $10::timestamptz
-                       OR (s.created_at = $10::timestamptz AND s.id > $11::uuid)
-                     )
-                   )
-                 )`
-              : '';
           const queryParams: unknown[] = [
             scanLimit,
             this.#modelGateway !== undefined,
@@ -2701,14 +3558,42 @@ export class OpcServerBackgroundRuntime {
             tierMinBudgets.T3 !== null ? tierMinBudgets.T3.toString() : null,
             tierMinBudgets.T4 !== null ? tierMinBudgets.T4.toString() : null,
             tierMinBudgets.T5 !== null ? tierMinBudgets.T5.toString() : null,
-            deferredStepIds,
+            excludedStepIds,
           ];
+          let tickNowParamIdx = -1;
+          let agingSecParamIdx = -1;
+          let effectivePriorityExpr = '(t.priority::bigint)';
+          if (this.#stepAgingIntervalSeconds > 0) {
+            tickNowParamIdx = queryParams.length + 1;
+            queryParams.push(tickNowIso);
+            agingSecParamIdx = queryParams.length + 1;
+            queryParams.push(this.#stepAgingIntervalSeconds);
+            effectivePriorityExpr = `(t.priority::bigint + FLOOR(GREATEST(0, EXTRACT(EPOCH FROM ($${tickNowParamIdx}::timestamptz - s.created_at))) / $${agingSecParamIdx}::double precision)::bigint)`;
+          }
+          let keysetClause = '';
           if (currentCursor !== null) {
+            const basePIdx = queryParams.length + 1;
+            const cIdx = queryParams.length + 2;
+            const idIdx = queryParams.length + 3;
             queryParams.push(
-              currentCursor.priority,
-              currentCursor.createdAtRaw,
+              currentCursor.basePriority.toString(),
+              currentCursor.createdAtIso,
               currentCursor.stepId,
             );
+            const cursorEffectivePriorityExpr =
+              this.#stepAgingIntervalSeconds > 0
+                ? `($${basePIdx}::bigint + FLOOR(GREATEST(0, EXTRACT(EPOCH FROM ($${tickNowParamIdx}::timestamptz - $${cIdx}::timestamptz))) / $${agingSecParamIdx}::double precision)::bigint)`
+                : `$${basePIdx}::bigint`;
+            keysetClause = `AND (
+                 ${effectivePriorityExpr} < ${cursorEffectivePriorityExpr}
+                 OR (
+                   ${effectivePriorityExpr} = ${cursorEffectivePriorityExpr}
+                   AND (
+                     s.created_at > $${cIdx}::timestamptz
+                     OR (s.created_at = $${cIdx}::timestamptz AND s.id > $${idIdx}::uuid)
+                   )
+                 )
+               )`;
           }
 
           const stepsRes: { readonly rows: readonly RawReadyStepCandidate[] } =
@@ -2716,7 +3601,8 @@ export class OpcServerBackgroundRuntime {
             `SELECT
                s.company_id,
                s.task_id,
-               t.priority AS task_priority,
+               t.priority::text AS task_priority,
+               (${effectivePriorityExpr})::text AS effective_priority,
                to_char(s.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS step_created_at_raw,
                t.title AS task_title,
                t.goal AS task_goal,
@@ -2874,39 +3760,67 @@ export class OpcServerBackgroundRuntime {
                    AND g_work.permission = 'step.claim'
                )
                ${keysetClause}
-             ORDER BY t.priority DESC, s.created_at ASC, s.id ASC
+             ORDER BY ${effectivePriorityExpr} DESC, s.created_at ASC, s.id ASC
              LIMIT $1`,
             queryParams,
           );
 
-          for (const candidate of stepsRes.rows) {
-            if (this.#stopped || executedSteps >= this.#maxStepsPerTick) {
-              break;
-            }
-            if (handledStepIds.has(candidate.step_id)) {
-              continue;
-            }
-            if (candidate.execution_tier !== 'T0' && this.#modelGateway === undefined) {
-              continue;
-            }
-            handledStepIds.add(candidate.step_id);
-            try {
-              const outcome = await this.#executeReadyStepCandidate(candidate);
-              if (outcome === 'executed') {
-                this.#preflightDeferredUntilMs.delete(candidate.step_id);
-                executedSteps += 1;
-              } else if (
-                outcome === 'preflight_rejected' &&
-                !this.#activeStepIds.has(candidate.step_id)
-              ) {
-                this.#preflightDeferredUntilMs.set(
-                  candidate.step_id,
-                  Date.now() + PREFLIGHT_DEFER_MS,
-                );
+          let nextIdx = 0;
+          let inFlight = 0;
+          const runWorker = async (): Promise<void> => {
+            while (!this.#stopped) {
+              if (executedSteps + inFlight >= this.#maxStepsPerTick) {
+                return;
               }
-            } catch (err: unknown) {
-              errors.push(`executeStep(${candidate.step_id}): ${err instanceof Error ? err.message : String(err)}`);
+              let candidate: RawReadyStepCandidate | undefined;
+              while (nextIdx < stepsRes.rows.length) {
+                const row = stepsRes.rows[nextIdx]!;
+                nextIdx += 1;
+                if (handledStepIds.has(row.step_id) || this.#activeStepIds.has(row.step_id)) {
+                  continue;
+                }
+                if (row.execution_tier !== 'T0' && this.#modelGateway === undefined) {
+                  continue;
+                }
+                candidate = row;
+                break;
+              }
+              if (candidate === undefined) {
+                return;
+              }
+              handledStepIds.add(candidate.step_id);
+              inFlight += 1;
+              try {
+                const outcome = await this.#executeReadyStepCandidate(candidate, stepCounters);
+                if (outcome === 'executed') {
+                  this.#preflightDeferredUntilMs.delete(candidate.step_id);
+                  executedSteps += 1;
+                } else if (
+                  outcome === 'preflight_rejected' &&
+                  !this.#activeStepIds.has(candidate.step_id)
+                ) {
+                  this.#preflightDeferredUntilMs.set(
+                    candidate.step_id,
+                    Date.now() + PREFLIGHT_DEFER_MS,
+                  );
+                }
+              } catch (err: unknown) {
+                errors.push(
+                  `executeStep(${candidate.step_id}): ${err instanceof Error ? err.message : String(err)}`,
+                );
+              } finally {
+                inFlight -= 1;
+              }
             }
+          };
+
+          const workerCount = Math.min(
+            poolConcurrency,
+            Math.max(0, this.#maxStepsPerTick - executedSteps),
+            stepsRes.rows.length,
+          );
+          if (workerCount > 0) {
+            await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
           }
 
           if (this.#stopped || executedSteps >= this.#maxStepsPerTick) {
@@ -2923,9 +3837,10 @@ export class OpcServerBackgroundRuntime {
             break;
           }
           const lastRow: RawReadyStepCandidate = stepsRes.rows[stepsRes.rows.length - 1]!;
+          BigInt(lastRow.effective_priority);
           cursor = {
-            priority: parseSafeIntColumn(lastRow.task_priority, 'task.priority'),
-            createdAtRaw: lastRow.step_created_at_raw,
+            basePriority: BigInt(lastRow.task_priority),
+            createdAtIso: lastRow.step_created_at_raw,
             stepId: lastRow.step_id,
           };
         }
@@ -2949,32 +3864,56 @@ export class OpcServerBackgroundRuntime {
             tierMinBudgets,
             handledStepIds,
             errors,
+            stepCounters,
           );
         }
-      } catch (err: unknown) {
-        errors.push(`step_scan: ${err instanceof Error ? err.message : String(err)}`);
+        } catch (err: unknown) {
+          errors.push(`step_scan: ${err instanceof Error ? err.message : String(err)}`);
+        }
       }
     }
 
     return {
-      wokenWaits,
-      expiredWaits,
-      promotedTickets,
-      deliveredWebhooks,
       executedSteps,
+      enqueuedAttentionItems: stepCounters.enqueuedAttentionItems,
+      recordedCanaryTelemetry: stepCounters.recordedCanaryTelemetry,
       errors,
     };
   }
 
   async #executeReadyStepCandidate(
     candidate: RawReadyStepCandidate,
+    stepCounters: StepTickMutableCounters,
+  ): Promise<ReadyStepDispatchOutcome> {
+    if (this.#artifactStore === undefined) {
+      return 'preflight_rejected';
+    }
+    if (this.#activeStepIds.has(candidate.step_id)) {
+      return 'already_active';
+    }
+    this.#activeStepIds.add(candidate.step_id);
+    try {
+      return await this.#executeReadyStepCandidateLocked(candidate, stepCounters);
+    } finally {
+      this.#activeStepIds.delete(candidate.step_id);
+    }
+  }
+
+  async #executeReadyStepCandidateLocked(
+    candidate: RawReadyStepCandidate,
+    stepCounters: StepTickMutableCounters,
   ): Promise<ReadyStepDispatchOutcome> {
     if (this.#artifactStore === undefined) {
       return 'preflight_rejected';
     }
     const cid = toCompanyId(candidate.company_id);
     const hasMediaTable = await this.#checkMediaAttachmentTable();
-    const hasDiagnosticTable = await this.#checkStepExecutionDiagnosticTable();
+    let hasDiagnosticTable = false;
+    try {
+      hasDiagnosticTable = await this.#checkStepExecutionDiagnosticTable();
+    } catch {
+      hasDiagnosticTable = false;
+    }
     const hasClarificationTable = await this.#checkClarificationRequestTable();
     const hasOrchColumns = await this.#checkOrch0010Columns();
     const parentTaskId = await this.#resolveAuthorizedParentTaskId(
@@ -3037,11 +3976,13 @@ export class OpcServerBackgroundRuntime {
           companyId: cid,
           taskId: candidate.task_id,
           stepId: candidate.step_id,
+          sourceOrgId: candidate.task_org_id,
           planVersion: candidate.step_plan_version,
           selectionReason: '金丝雀发布作用域已触发回滚暂停保护',
           blockedCode: 'CANARY_SCOPE_HALTED',
           blockedNextAction: '当前能力作用域已被金丝雀回滚保护暂停，请先在自研演进面板检查并恢复基线作用域。',
         },
+        stepCounters,
       );
       return 'preflight_rejected';
     }
@@ -3282,15 +4223,21 @@ export class OpcServerBackgroundRuntime {
       unfilteredAvailableTools,
     );
     if (!executorSelection.qualified) {
-      await this.#recordBlockedDiagnostic(hasDiagnosticTable, hasOrchColumns, {
-        companyId: cid,
-        taskId: candidate.task_id,
-        stepId: candidate.step_id,
-        planVersion: candidate.step_plan_version,
-        selectionReason: executorSelection.selectionReason,
-        blockedCode: executorSelection.blockedCode,
-        blockedNextAction: executorSelection.blockedNextAction,
-      });
+      await this.#recordBlockedDiagnostic(
+        hasDiagnosticTable,
+        hasOrchColumns,
+        {
+          companyId: cid,
+          taskId: candidate.task_id,
+          stepId: candidate.step_id,
+          sourceOrgId: candidate.task_org_id,
+          planVersion: candidate.step_plan_version,
+          selectionReason: executorSelection.selectionReason,
+          blockedCode: executorSelection.blockedCode,
+          blockedNextAction: executorSelection.blockedNextAction,
+        },
+        stepCounters,
+      );
       return 'preflight_rejected';
     }
 
@@ -3418,18 +4365,24 @@ export class OpcServerBackgroundRuntime {
         ? 0n
         : this.#minBudgetForTier(candidate.execution_tier, ['json_mode'], rawModelDelegate);
     if (candidate.execution_tier !== 'T0' && tierMinBudgetMicroUsd === null) {
-      await this.#recordBlockedDiagnostic(hasDiagnosticTable, hasOrchColumns, {
-        companyId: cid,
-        taskId: candidate.task_id,
-        stepId: candidate.step_id,
-        planVersion: candidate.step_plan_version,
-        executorPrincipalId: selectedWorker.principal_id,
-        executorRoleRef: selectedWorker.role_ref,
-        executorManifestVersionId: selectedWorker.manifest_version_id,
-        selectionReason: executorSelection.selectionReason,
-        blockedCode: 'NO_FEASIBLE_PROFILE',
-        blockedNextAction: '当前没有支持该执行层级或质量/区域要求的可用模型配置，请检查模型目录或策略配置。',
-      });
+      await this.#recordBlockedDiagnostic(
+        hasDiagnosticTable,
+        hasOrchColumns,
+        {
+          companyId: cid,
+          taskId: candidate.task_id,
+          stepId: candidate.step_id,
+          sourceOrgId: candidate.task_org_id,
+          planVersion: candidate.step_plan_version,
+          executorPrincipalId: selectedWorker.principal_id,
+          executorRoleRef: selectedWorker.role_ref,
+          executorManifestVersionId: selectedWorker.manifest_version_id,
+          selectionReason: executorSelection.selectionReason,
+          blockedCode: 'NO_FEASIBLE_PROFILE',
+          blockedNextAction: '当前没有支持该执行层级或质量/区域要求的可用模型配置，请检查模型目录或策略配置。',
+        },
+        stepCounters,
+      );
       return 'preflight_rejected';
     }
 
@@ -3484,18 +4437,24 @@ export class OpcServerBackgroundRuntime {
     // Fail closed for billable non-T0 execution when budget envelope/settler is unavailable, frozen, closed, or below tier profile estimate
     if (candidate.execution_tier !== 'T0') {
       if (settlerPrincipalId === undefined) {
-        await this.#recordBlockedDiagnostic(hasDiagnosticTable, hasOrchColumns, {
-          companyId: cid,
-          taskId: candidate.task_id,
-          stepId: candidate.step_id,
-          planVersion: candidate.step_plan_version,
-          executorPrincipalId: selectedWorker.principal_id,
-          executorRoleRef: selectedWorker.role_ref,
-          executorManifestVersionId: selectedWorker.manifest_version_id,
-          selectionReason: executorSelection.selectionReason,
-          blockedCode: 'ORCHESTRATION_PERMISSION_MISSING',
-          blockedNextAction: '缺少具备预算结算（usage.settle）权限的服务或人工主体，请检查授权配置。',
-        });
+        await this.#recordBlockedDiagnostic(
+          hasDiagnosticTable,
+          hasOrchColumns,
+          {
+            companyId: cid,
+            taskId: candidate.task_id,
+            stepId: candidate.step_id,
+            sourceOrgId: candidate.task_org_id,
+            planVersion: candidate.step_plan_version,
+            executorPrincipalId: selectedWorker.principal_id,
+            executorRoleRef: selectedWorker.role_ref,
+            executorManifestVersionId: selectedWorker.manifest_version_id,
+            selectionReason: executorSelection.selectionReason,
+            blockedCode: 'ORCHESTRATION_PERMISSION_MISSING',
+            blockedNextAction: '缺少具备预算结算（usage.settle）权限的服务或人工主体，请检查授权配置。',
+          },
+          stepCounters,
+        );
         return 'preflight_rejected';
       }
       if (
@@ -3504,18 +4463,24 @@ export class OpcServerBackgroundRuntime {
         tierMinBudgetMicroUsd === null ||
         availableFreeMicroUsd < tierMinBudgetMicroUsd
       ) {
-        await this.#recordBlockedDiagnostic(hasDiagnosticTable, hasOrchColumns, {
-          companyId: cid,
-          taskId: candidate.task_id,
-          stepId: candidate.step_id,
-          planVersion: candidate.step_plan_version,
-          executorPrincipalId: selectedWorker.principal_id,
-          executorRoleRef: selectedWorker.role_ref,
-          executorManifestVersionId: selectedWorker.manifest_version_id,
-          selectionReason: executorSelection.selectionReason,
-          blockedCode: 'BUDGET_INSUFFICIENT',
-          blockedNextAction: '当前预算包可用余额不足、已冻结或已关闭，请充值、解冻或分配新的预算包后继续。',
-        });
+        await this.#recordBlockedDiagnostic(
+          hasDiagnosticTable,
+          hasOrchColumns,
+          {
+            companyId: cid,
+            taskId: candidate.task_id,
+            stepId: candidate.step_id,
+            sourceOrgId: candidate.task_org_id,
+            planVersion: candidate.step_plan_version,
+            executorPrincipalId: selectedWorker.principal_id,
+            executorRoleRef: selectedWorker.role_ref,
+            executorManifestVersionId: selectedWorker.manifest_version_id,
+            selectionReason: executorSelection.selectionReason,
+            blockedCode: 'BUDGET_INSUFFICIENT',
+            blockedNextAction: '当前预算包可用余额不足、已冻结或已关闭，请充值、解冻或分配新的预算包后继续。',
+          },
+          stepCounters,
+        );
         return 'preflight_rejected';
       }
     }
@@ -3545,9 +4510,12 @@ export class OpcServerBackgroundRuntime {
     }
 
     let hasTaskInputAttachments = false;
+    let retryFeedbackText: string | null = null;
+    let upstreamHandoffText: string | null = null;
     if (candidate.execution_tier !== 'T0') {
       const retryFeedbackBlock = await this.#buildRetryFeedbackBlock(cid, candidate.step_id);
       if (retryFeedbackBlock !== null) {
+        retryFeedbackText = retryFeedbackBlock;
         contextWorkingState['retryFeedback'] = retryFeedbackBlock;
       }
 
@@ -3557,6 +4525,7 @@ export class OpcServerBackgroundRuntime {
         hasOrchColumns,
       );
       if (upstreamHandoff.block !== null) {
+        upstreamHandoffText = upstreamHandoff.block;
         contextEvidenceRefs.push(upstreamHandoff.block);
       }
       stepSources.push(...upstreamHandoff.sources);
@@ -3597,6 +4566,21 @@ export class OpcServerBackgroundRuntime {
       const mcpToolCatalogBlock = buildMcpToolCatalogBlock(availableTools);
       if (mcpToolCatalogBlock !== null) {
         contextWorkingState['mcpToolCatalog'] = mcpToolCatalogBlock;
+      }
+
+      // LOAD_SKILL (GAP-CODE-08): load active published Skill playbooks into L5 context (never exposed as callable MCP tools)
+      const loadedSkills = await this.#loadActiveSkillsForStep(cid, candidate, selectedWorker);
+      strategyMeta['activeSkills'] = {
+        count: loadedSkills.length,
+        keys: loadedSkills.map((skill) => skill.slug),
+      };
+      if (loadedSkills.length > 0) {
+        contextWorkingState['activeSkills'] = loadedSkills.map((skill) => ({
+          slug: skill.slug,
+          capabilityId: skill.capabilityId,
+          version: skill.version,
+          instructions: skill.instructions,
+        }));
       }
     }
 
@@ -3642,18 +4626,24 @@ export class OpcServerBackgroundRuntime {
         rawModelDelegate,
       );
       if (capabilityMinBudgetMicroUsd === null) {
-        await this.#recordBlockedDiagnostic(hasDiagnosticTable, hasOrchColumns, {
-          companyId: cid,
-          taskId: candidate.task_id,
-          stepId: candidate.step_id,
-          planVersion: candidate.step_plan_version,
-          executorPrincipalId: selectedWorker.principal_id,
-          executorRoleRef: selectedWorker.role_ref,
-          executorManifestVersionId: selectedWorker.manifest_version_id,
-          selectionReason: executorSelection.selectionReason,
-          blockedCode: 'NO_FEASIBLE_PROFILE',
-          blockedNextAction: `当前模型目录中没有满足执行层级 ${candidate.execution_tier} 及所需能力（${requiredProfileCapabilities.join(', ')}）的可用模型配置，请配置具备相应能力的模型或调整步骤配置。`,
-        });
+        await this.#recordBlockedDiagnostic(
+          hasDiagnosticTable,
+          hasOrchColumns,
+          {
+            companyId: cid,
+            taskId: candidate.task_id,
+            stepId: candidate.step_id,
+            sourceOrgId: candidate.task_org_id,
+            planVersion: candidate.step_plan_version,
+            executorPrincipalId: selectedWorker.principal_id,
+            executorRoleRef: selectedWorker.role_ref,
+            executorManifestVersionId: selectedWorker.manifest_version_id,
+            selectionReason: executorSelection.selectionReason,
+            blockedCode: 'NO_FEASIBLE_PROFILE',
+            blockedNextAction: `当前模型目录中没有满足执行层级 ${candidate.execution_tier} 及所需能力（${requiredProfileCapabilities.join(', ')}）的可用模型配置，请配置具备相应能力的模型或调整步骤配置。`,
+          },
+          stepCounters,
+        );
         return 'preflight_rejected';
       }
       stepMinBudgetMicroUsd = capabilityMinBudgetMicroUsd;
@@ -3663,8 +4653,8 @@ export class OpcServerBackgroundRuntime {
     let activeReservationId: string | null = null;
     let remainingHeldOnReservation = 0n;
     let reserverPrincipalId: PrincipalId | null = null;
+    let settledDuringStepMicroUsd = 0n;
     const stepStartedAtMs = Date.now();
-    this.#activeStepIds.add(candidate.step_id);
     try {
       if (
         candidate.execution_tier !== 'T0' &&
@@ -3672,33 +4662,45 @@ export class OpcServerBackgroundRuntime {
         settlerPrincipalId !== undefined
       ) {
         if (stepMinBudgetMicroUsd > STEP_RESERVE_CAP_MICRO_USD) {
-          await this.#recordBlockedDiagnostic(hasDiagnosticTable, hasOrchColumns, {
-            companyId: cid,
-            taskId: candidate.task_id,
-            stepId: candidate.step_id,
-            planVersion: candidate.step_plan_version,
-            executorPrincipalId: selectedWorker.principal_id,
-            executorRoleRef: selectedWorker.role_ref,
-            executorManifestVersionId: selectedWorker.manifest_version_id,
-            selectionReason: executorSelection.selectionReason,
-            blockedCode: 'STEP_RESERVE_CAP_EXCEEDED',
-            blockedNextAction: `当前步骤所需最低模型配置预估费用（${formatMicroUsdDigits(stepMinBudgetMicroUsd)} micro-USD）超过单步预算预留上限（${formatMicroUsdDigits(STEP_RESERVE_CAP_MICRO_USD)} micro-USD），请配置更低成本的可用模型或调整步骤能力要求。`,
-          });
+          await this.#recordBlockedDiagnostic(
+            hasDiagnosticTable,
+            hasOrchColumns,
+            {
+              companyId: cid,
+              taskId: candidate.task_id,
+              stepId: candidate.step_id,
+              sourceOrgId: candidate.task_org_id,
+              planVersion: candidate.step_plan_version,
+              executorPrincipalId: selectedWorker.principal_id,
+              executorRoleRef: selectedWorker.role_ref,
+              executorManifestVersionId: selectedWorker.manifest_version_id,
+              selectionReason: executorSelection.selectionReason,
+              blockedCode: 'STEP_RESERVE_CAP_EXCEEDED',
+              blockedNextAction: `当前步骤所需最低模型配置预估费用（${formatMicroUsdDigits(stepMinBudgetMicroUsd)} micro-USD）超过单步预算预留上限（${formatMicroUsdDigits(STEP_RESERVE_CAP_MICRO_USD)} micro-USD），请配置更低成本的可用模型或调整步骤能力要求。`,
+            },
+            stepCounters,
+          );
           return 'preflight_rejected';
         }
         if (availableFreeMicroUsd < stepMinBudgetMicroUsd) {
-          await this.#recordBlockedDiagnostic(hasDiagnosticTable, hasOrchColumns, {
-            companyId: cid,
-            taskId: candidate.task_id,
-            stepId: candidate.step_id,
-            planVersion: candidate.step_plan_version,
-            executorPrincipalId: selectedWorker.principal_id,
-            executorRoleRef: selectedWorker.role_ref,
-            executorManifestVersionId: selectedWorker.manifest_version_id,
-            selectionReason: executorSelection.selectionReason,
-            blockedCode: 'BUDGET_INSUFFICIENT',
-            blockedNextAction: `当前预算包可用余额（${formatMicroUsdDigits(availableFreeMicroUsd)} micro-USD）低于本步骤所需最低模型配置预估费用（${formatMicroUsdDigits(stepMinBudgetMicroUsd)} micro-USD），请充值、解冻或分配新的预算包后继续。`,
-          });
+          await this.#recordBlockedDiagnostic(
+            hasDiagnosticTable,
+            hasOrchColumns,
+            {
+              companyId: cid,
+              taskId: candidate.task_id,
+              stepId: candidate.step_id,
+              sourceOrgId: candidate.task_org_id,
+              planVersion: candidate.step_plan_version,
+              executorPrincipalId: selectedWorker.principal_id,
+              executorRoleRef: selectedWorker.role_ref,
+              executorManifestVersionId: selectedWorker.manifest_version_id,
+              selectionReason: executorSelection.selectionReason,
+              blockedCode: 'BUDGET_INSUFFICIENT',
+              blockedNextAction: `当前预算包可用余额（${formatMicroUsdDigits(availableFreeMicroUsd)} micro-USD）低于本步骤所需最低模型配置预估费用（${formatMicroUsdDigits(stepMinBudgetMicroUsd)} micro-USD），请充值、解冻或分配新的预算包后继续。`,
+            },
+            stepCounters,
+          );
           return 'preflight_rejected';
         }
         if (stepMinBudgetMicroUsd > 0n) {
@@ -3719,18 +4721,24 @@ export class OpcServerBackgroundRuntime {
             [cid, settlerPrincipalId, workerPrincipalId],
           );
           if (reserverRes.rows[0] === undefined) {
-            await this.#recordBlockedDiagnostic(hasDiagnosticTable, hasOrchColumns, {
-              companyId: cid,
-              taskId: candidate.task_id,
-              stepId: candidate.step_id,
-              planVersion: candidate.step_plan_version,
-              executorPrincipalId: selectedWorker.principal_id,
-              executorRoleRef: selectedWorker.role_ref,
-              executorManifestVersionId: selectedWorker.manifest_version_id,
-              selectionReason: executorSelection.selectionReason,
-              blockedCode: 'ORCHESTRATION_PERMISSION_MISSING',
-              blockedNextAction: '缺少具备 org.request.route 权限的服务或员工主体以预留预算，请检查权限配置。',
-            });
+            await this.#recordBlockedDiagnostic(
+              hasDiagnosticTable,
+              hasOrchColumns,
+              {
+                companyId: cid,
+                taskId: candidate.task_id,
+                stepId: candidate.step_id,
+                sourceOrgId: candidate.task_org_id,
+                planVersion: candidate.step_plan_version,
+                executorPrincipalId: selectedWorker.principal_id,
+                executorRoleRef: selectedWorker.role_ref,
+                executorManifestVersionId: selectedWorker.manifest_version_id,
+                selectionReason: executorSelection.selectionReason,
+                blockedCode: 'ORCHESTRATION_PERMISSION_MISSING',
+                blockedNextAction: '缺少具备 org.request.route 权限的服务或员工主体以预留预算，请检查权限配置。',
+              },
+              stepCounters,
+            );
             return 'preflight_rejected';
           }
           reserverPrincipalId = toPrincipalId(reserverRes.rows[0].id);
@@ -3798,6 +4806,8 @@ export class OpcServerBackgroundRuntime {
           : profiles;
 
       let effectiveProfiles: readonly ExecutionProfileCandidate[] = validatedProfiles;
+      let selectedVerificationTier: string | null = null;
+      let reasoningEffortToForward: string | undefined = undefined;
 
       // Decision 2: Authorized Enterprise Memory, Execution RAG & Cognitive Strategy
       if (candidate.execution_tier !== 'T0') {
@@ -3811,12 +4821,27 @@ export class OpcServerBackgroundRuntime {
           requiredStepTier,
           requiredProfileCapabilities,
           requiresToolsForStep,
+          modelGateway: rawModelDelegate,
+          retryFeedbackText,
+          upstreamHandoffText,
         });
         if (intel.memoryBlock !== null) {
           contextEvidenceRefs.push(intel.memoryBlock);
         }
         if (intel.experiencesBlock !== null) {
           contextEvidenceRefs.push(intel.experiencesBlock);
+        }
+        if (intel.appliedCognitiveConfig !== null) {
+          const trimmedVerTier = intel.appliedCognitiveConfig.verificationTier.trim();
+          selectedVerificationTier = trimmedVerTier.length > 0 ? trimmedVerTier : null;
+          reasoningEffortToForward = intel.reasoningEffortToPass;
+          contextWorkingState['cognitiveStrategy'] = {
+            profileId: intel.appliedCognitiveConfig.profileId,
+            reasoningEffort: intel.appliedCognitiveConfig.reasoningEffort,
+            reasoningEffortForwarded: intel.reasoningEffortForwarded,
+            verificationTier: intel.appliedCognitiveConfig.verificationTier,
+            ragConfigApplied: intel.appliedCognitiveConfig.ragConfigApplied,
+          };
         }
         stepSources.push(...intel.memorySources);
         Object.assign(strategyMeta, intel.strategyMeta);
@@ -3835,33 +4860,56 @@ export class OpcServerBackgroundRuntime {
             remainingBudgetMicroUsd: freshReservationMicroUsd,
           });
         } catch {
-          await this.#recordBlockedDiagnostic(hasDiagnosticTable, hasOrchColumns, {
-            companyId: cid,
-            taskId: candidate.task_id,
-            stepId: candidate.step_id,
-            planVersion: candidate.step_plan_version,
-            executorPrincipalId: selectedWorker.principal_id,
-            executorRoleRef: selectedWorker.role_ref,
-            executorManifestVersionId: selectedWorker.manifest_version_id,
-            selectionReason: executorSelection.selectionReason,
-            blockedCode: 'NO_FEASIBLE_PROFILE',
-            blockedNextAction:
-              '当前预算预留额度或模型能力/区域/质量策略下没有可用的执行模型配置，请检查模型目录、预算余额或策略配置。',
-            strategy: strategyMeta,
-            sources: this.#dedupeStepSources([...stepSources, ...recordedMaterialSources]),
-          });
+          await this.#recordBlockedDiagnostic(
+            hasDiagnosticTable,
+            hasOrchColumns,
+            {
+              companyId: cid,
+              taskId: candidate.task_id,
+              stepId: candidate.step_id,
+              sourceOrgId: candidate.task_org_id,
+              planVersion: candidate.step_plan_version,
+              executorPrincipalId: selectedWorker.principal_id,
+              executorRoleRef: selectedWorker.role_ref,
+              executorManifestVersionId: selectedWorker.manifest_version_id,
+              selectionReason: executorSelection.selectionReason,
+              blockedCode: 'NO_FEASIBLE_PROFILE',
+              blockedNextAction:
+                '当前预算预留额度或模型能力/区域/质量策略下没有可用的执行模型配置，请检查模型目录、预算余额或策略配置。',
+              strategy: strategyMeta,
+              sources: this.#dedupeStepSources([...stepSources, ...recordedMaterialSources]),
+            },
+            stepCounters,
+          );
           return 'preflight_rejected';
         }
       } else {
         strategyMeta['enterpriseMemory'] = { status: 'NOT_APPLICABLE_T0' };
         strategyMeta['executionRag'] = { status: 'NOT_APPLICABLE_T0' };
-        strategyMeta['cognitiveStrategy'] = {
-          status: 'DETERMINISTIC_T0_NO_MODEL',
-          cognitiveApplied: false,
-          fallbackReason: 'deterministic_t0_no_model',
-        };
-        strategyMeta['cognitiveApplied'] = false;
-        strategyMeta['fallbackReason'] = 'deterministic_t0_no_model';
+        const t0CognitiveStrategy = await this.#resolveT0CognitiveVerificationTier(
+          cid,
+          candidate,
+          selectedWorker,
+          remainingBudgetMicroUsd,
+        );
+        if (t0CognitiveStrategy !== null) {
+          selectedVerificationTier = t0CognitiveStrategy.verificationTier;
+          strategyMeta['cognitiveStrategy'] = {
+            status: 'DETERMINISTIC_T0_COGNITIVE_VERIFICATION',
+            profileId: t0CognitiveStrategy.profileId,
+            verificationTier: t0CognitiveStrategy.verificationTier,
+            cognitiveApplied: true,
+          };
+          strategyMeta['cognitiveApplied'] = true;
+        } else {
+          strategyMeta['cognitiveStrategy'] = {
+            status: 'DETERMINISTIC_T0_NO_MODEL',
+            cognitiveApplied: false,
+            fallbackReason: 'deterministic_t0_no_model',
+          };
+          strategyMeta['cognitiveApplied'] = false;
+          strategyMeta['fallbackReason'] = 'deterministic_t0_no_model';
+        }
         strategyMeta['ragStatus'] = 'NOT_APPLICABLE_T0';
         try {
           const previewSelection = selectStaticExecutionProfile({
@@ -3952,6 +5000,7 @@ export class OpcServerBackgroundRuntime {
             ...(effectiveRunId !== null ? { runId: effectiveRunId } : {}),
           },
         });
+        settledDuringStepMicroUsd += charge.amountMicroUsd;
         remainingHeldOnReservation -= consumeFromHeld;
         if (remainingHeldOnReservation <= 0n) {
           remainingHeldOnReservation = 0n;
@@ -4130,6 +5179,9 @@ export class OpcServerBackgroundRuntime {
           ...(candidate.execution_tier !== 'T0'
             ? { profileSelectionBudgetMicroUsd: freshReservationMicroUsd }
             : {}),
+          ...(reasoningEffortToForward !== undefined
+            ? { reasoningEffort: reasoningEffortToForward }
+            : {}),
         });
       } catch (execErr: unknown) {
         if (execErr instanceof OpcError && execErr.code === 'CONFLICT_CAS') {
@@ -4156,22 +5208,38 @@ export class OpcServerBackgroundRuntime {
           durationMs: Date.now() - stepStartedAtMs,
           extraPayload: { errorCode: errCode, runId: claimedRunId },
         });
-        await this.#recordBlockedDiagnostic(hasDiagnosticTable, hasOrchColumns, {
+        await this.#recordBlockedDiagnostic(
+          hasDiagnosticTable,
+          hasOrchColumns,
+          {
+            companyId: cid,
+            taskId: candidate.task_id,
+            stepId: candidate.step_id,
+            sourceOrgId: candidate.task_org_id,
+            runId: claimedRunId,
+            planVersion: candidate.step_plan_version,
+            executorPrincipalId: selectedWorker.principal_id,
+            executorRoleRef: selectedWorker.role_ref,
+            executorManifestVersionId: selectedWorker.manifest_version_id,
+            selectionReason: executorSelection.selectionReason,
+            blockedCode: errCode,
+            blockedNextAction: `步骤执行出错（${errCode}）：${errMessage.slice(0, 240)}`,
+            strategy: strategyMeta,
+            sources: this.#dedupeStepSources([...stepSources, ...recordedMaterialSources]),
+            limitations: [`执行异常中断：${errMessage.slice(0, 240)}`],
+          },
+          stepCounters,
+        ).catch(() => undefined);
+        await this.#recordCanaryTelemetryBestEffort({
           companyId: cid,
-          taskId: candidate.task_id,
           stepId: candidate.step_id,
           runId: claimedRunId,
-          planVersion: candidate.step_plan_version,
-          executorPrincipalId: selectedWorker.principal_id,
-          executorRoleRef: selectedWorker.role_ref,
-          executorManifestVersionId: selectedWorker.manifest_version_id,
-          selectionReason: executorSelection.selectionReason,
-          blockedCode: errCode,
-          blockedNextAction: `步骤执行出错（${errCode}）：${errMessage.slice(0, 240)}`,
-          strategy: strategyMeta,
-          sources: this.#dedupeStepSources([...stepSources, ...recordedMaterialSources]),
-          limitations: [`执行异常中断：${errMessage.slice(0, 240)}`],
-        }).catch(() => undefined);
+          releaseBinding,
+          succeeded: false,
+          incrementalCostMicroUsd: settledDuringStepMicroUsd,
+          reason: `step_execution_error:${errCode}`,
+          stepCounters,
+        });
         throw execErr;
       }
 
@@ -4229,9 +5297,12 @@ export class OpcServerBackgroundRuntime {
           limitations.push('存在主观或需人工复核的验收条目，请结合正文与引用核验后确认。');
         }
 
-        // F-011: Deterministic T0 Auto-Verification with strict SoD (verifier !== workerPrincipalId)
+        // F-011 / F-008: Verification tier control (T0 deterministic auto-verify gated by verificationTier;
+        // non-deterministic verification tiers route to independent verification with result-linked P2 handoff)
+        const allowDeterministicAutoVerify = isDeterministicAutoVerifyTier(selectedVerificationTier);
         if (
           candidate.execution_tier === 'T0' &&
+          allowDeterministicAutoVerify &&
           acceptanceChecks.every((c) => c.status !== 'FAILED') &&
           harnessResult.stepResultId.length > 0
         ) {
@@ -4254,6 +5325,35 @@ export class OpcServerBackgroundRuntime {
               reason: autoVerifyOutcome.note,
             };
           }
+        } else if (
+          selectedVerificationTier !== null &&
+          !allowDeterministicAutoVerify &&
+          harnessResult.stepResultId.length > 0
+        ) {
+          if (candidate.execution_tier === 'T0') {
+            strategyMeta['t0AutoVerification'] = {
+              status: 'SUPPRESSED_BY_VERIFICATION_TIER',
+              verificationTier: selectedVerificationTier,
+            };
+          }
+          strategyMeta['verificationRouting'] = {
+            verificationTier: selectedVerificationTier,
+            stepResultId: harnessResult.stepResultId,
+            requiresIndependentVerifier: true,
+            verifierCommand: 'VerifyStep',
+            autoVerifySuppressed: candidate.execution_tier === 'T0',
+            rubricChecks: acceptanceChecks,
+          };
+          await this.#enqueueVerificationAttentionBestEffort({
+            companyId: cid,
+            taskId: candidate.task_id,
+            stepId: candidate.step_id,
+            stepResultId: harnessResult.stepResultId,
+            sourceOrgId: candidate.task_org_id,
+            verificationTier: selectedVerificationTier,
+            rubricChecks: acceptanceChecks,
+            stepCounters,
+          });
         }
 
         if (hasDiagnosticTable) {
@@ -4296,6 +5396,16 @@ export class OpcServerBackgroundRuntime {
             sourceCount: mergedSources.length,
           },
         });
+        await this.#recordCanaryTelemetryBestEffort({
+          companyId: cid,
+          stepId: candidate.step_id,
+          runId: harnessResult.runId,
+          releaseBinding,
+          succeeded: true,
+          incrementalCostMicroUsd: totalRunCost,
+          reason: 'step_submitted_for_verification',
+          stepCounters,
+        });
       } else {
         let nonSubmitBlockedCode: string | null = null;
         let nonSubmitBlockedNextAction: string | null = null;
@@ -4327,22 +5437,46 @@ export class OpcServerBackgroundRuntime {
         }
 
         if (nonSubmitBlockedCode !== null) {
-          await this.#recordBlockedDiagnostic(hasDiagnosticTable, hasOrchColumns, {
-            companyId: cid,
-            taskId: candidate.task_id,
-            stepId: candidate.step_id,
-            runId: harnessResult.runId,
-            planVersion: candidate.step_plan_version,
-            executorPrincipalId: selectedWorker.principal_id,
-            executorRoleRef: selectedWorker.role_ref,
-            executorManifestVersionId: selectedWorker.manifest_version_id,
-            selectionReason: executorSelection.selectionReason,
-            blockedCode: nonSubmitBlockedCode,
-            blockedNextAction: nonSubmitBlockedNextAction!,
-            strategy: strategyMeta,
-            sources: mergedSources,
-            limitations: nonSubmitLimitations,
-          });
+          await this.#recordBlockedDiagnostic(
+            hasDiagnosticTable,
+            hasOrchColumns,
+            {
+              companyId: cid,
+              taskId: candidate.task_id,
+              stepId: candidate.step_id,
+              sourceOrgId: candidate.task_org_id,
+              runId: harnessResult.runId,
+              planVersion: candidate.step_plan_version,
+              executorPrincipalId: selectedWorker.principal_id,
+              executorRoleRef: selectedWorker.role_ref,
+              executorManifestVersionId: selectedWorker.manifest_version_id,
+              selectionReason: executorSelection.selectionReason,
+              blockedCode: nonSubmitBlockedCode,
+              blockedNextAction: nonSubmitBlockedNextAction!,
+              strategy: strategyMeta,
+              sources: mergedSources,
+              limitations: nonSubmitLimitations,
+            },
+            stepCounters,
+          );
+          if (
+            harnessResult.status === 'HALTED_LOOP' ||
+            harnessResult.status === 'HALTED_MAX_ITERATIONS'
+          ) {
+            const haltedRunCost =
+              BigInt(harnessResult.totalModelCostMicroUsd) +
+              BigInt(harnessResult.totalToolCostMicroUsd);
+            await this.#recordCanaryTelemetryBestEffort({
+              companyId: cid,
+              stepId: candidate.step_id,
+              runId: harnessResult.runId,
+              releaseBinding,
+              succeeded: false,
+              incrementalCostMicroUsd: haltedRunCost,
+              reason: `step_halted:${harnessResult.status}`,
+              stepCounters,
+            });
+          }
         } else if (hasDiagnosticTable) {
           await this.#upsertStepDiagnostic({
             companyId: cid,
@@ -4362,6 +5496,35 @@ export class OpcServerBackgroundRuntime {
             limitations: nonSubmitLimitations,
           });
         }
+
+        if (harnessResult.status === 'WAITING_APPROVAL') {
+          await this.#enqueueStepAttentionBestEffort({
+            companyId: cid,
+            taskId: candidate.task_id,
+            stepId: candidate.step_id,
+            planVersion: candidate.step_plan_version,
+            sourceOrgId: candidate.task_org_id,
+            kind: 'step_wait',
+            code: 'WAITING_APPROVAL',
+            priority: 'P1',
+            actionIntentId: harnessResult.actionIntentId,
+            approvalId: harnessResult.approvalId,
+            stepCounters,
+          });
+        } else if (harnessResult.status === 'WAITING_CLARIFICATION') {
+          await this.#enqueueStepAttentionBestEffort({
+            companyId: cid,
+            taskId: candidate.task_id,
+            stepId: candidate.step_id,
+            planVersion: candidate.step_plan_version,
+            sourceOrgId: candidate.task_org_id,
+            kind: 'step_wait',
+            code: 'WAITING_CLARIFICATION',
+            priority: 'P2',
+            clarificationId: harnessResult.clarificationId,
+            stepCounters,
+          });
+        }
       }
 
       return 'executed';
@@ -4378,7 +5541,6 @@ export class OpcServerBackgroundRuntime {
           reservationId: activeReservationId,
         }).catch(() => undefined);
       }
-      this.#activeStepIds.delete(candidate.step_id);
     }
   }
 
@@ -6411,6 +7573,335 @@ export class OpcServerBackgroundRuntime {
     };
   }
 
+  async #loadActiveSkillsForStep(
+    cid: CompanyId,
+    candidate: RawReadyStepCandidate,
+    selectedWorker: EligibleWorkerCandidate,
+  ): Promise<readonly LoadedActiveSkill[]> {
+    try {
+      if (!(await this.#checkCapabilityRegistryTables())) {
+        return [];
+      }
+      const skillRes = await this.#pool.query<{
+        readonly capability_id: string;
+        readonly slug: string;
+        readonly description: string;
+        readonly version_id: string;
+        readonly version: string | number;
+        readonly content_hash: string;
+        readonly artifact_ref: string | null;
+        readonly spec_json: unknown;
+        readonly scope_ceiling_json: unknown;
+      }>(
+        `SELECT
+           ci.id AS capability_id,
+           ci.slug,
+           ci.description,
+           cv.id AS version_id,
+           cv.version,
+           cv.content_hash,
+           cv.artifact_ref,
+           cv.spec_json,
+           cv.scope_ceiling_json
+         FROM opc.capability_head ch
+         JOIN opc.capability_identity ci
+           ON ci.company_id = ch.company_id
+          AND ci.id = ch.capability_id
+         JOIN opc.capability_version cv
+           ON cv.company_id = ch.company_id
+          AND cv.capability_id = ch.capability_id
+          AND cv.id = ch.active_version_id
+         WHERE ch.company_id = $1
+           AND ch.enabled = true
+           AND ch.quarantined = false
+           AND ci.kind = 'Skill'
+           AND cv.kind = 'Skill'
+           AND cv.status = 'ACTIVE'
+         ORDER BY ch.updated_at DESC, ci.slug ASC
+         LIMIT 32`,
+        [cid],
+      );
+
+      if (skillRes.rows.length === 0) {
+        return [];
+      }
+
+      const pinnedDeps = extractPinnedDependencyIds(selectedWorker.pinned_dependencies_json);
+      const allowedOps = extractStringArray(selectedWorker.allowed_operations_json).filter(
+        (op) => op !== '*',
+      );
+      const stepReqCaps = new Set(extractStringArray(candidate.required_capabilities_json));
+      const stepCapRef = candidate.step_capability_ref?.trim() ?? '';
+      const stepRoleRef = candidate.required_role_ref?.trim() ?? '';
+      const workerRoleRef = selectedWorker.role_ref?.trim() ?? '';
+      const taskScope = candidate.task_business_scope?.trim() ?? '';
+
+      const matchesOpPattern = (slug: string): boolean =>
+        allowedOps.some(
+          (op) => op === slug || (op.endsWith('.*') && slug.startsWith(op.slice(0, -1))),
+        );
+
+      const stepEffectiveScopes: string[] = [];
+      if (taskScope.length > 0) {
+        stepEffectiveScopes.push(taskScope);
+      }
+      if (stepCapRef.length > 0) {
+        stepEffectiveScopes.push(stepCapRef);
+      }
+      if (stepRoleRef.length > 0) {
+        stepEffectiveScopes.push(stepRoleRef);
+      }
+      for (const cap of stepReqCaps) {
+        if (!stepEffectiveScopes.includes(cap)) {
+          stepEffectiveScopes.push(cap);
+        }
+      }
+
+      // F-007: Enforce tri-state scope_ceiling_json.allowedScopes BEFORE both explicit match AND general fallback.
+      // - absent/undefined allowedScopes: unrestricted by this ceiling
+      // - empty array []: DENY ALL (never eligible for explicit match or fallback)
+      // - non-empty array: step effective scope must satisfy one of allowedScopes (exact, '*', or 'foo.*' prefix wildcard)
+      const eligibleRows = skillRes.rows.filter((row) => {
+        if (!isPlainRecord(row.scope_ceiling_json)) {
+          return true;
+        }
+        if (
+          !Object.hasOwn(row.scope_ceiling_json, 'allowedScopes') ||
+          row.scope_ceiling_json['allowedScopes'] === undefined
+        ) {
+          return true;
+        }
+        const rawAllowedScopes = row.scope_ceiling_json['allowedScopes'];
+        if (!Array.isArray(rawAllowedScopes)) {
+          return false;
+        }
+        const allowedScopes = extractStringArray(rawAllowedScopes);
+        if (allowedScopes.length === 0) {
+          return false;
+        }
+        if (allowedScopes.includes('*')) {
+          return true;
+        }
+        if (stepEffectiveScopes.length === 0) {
+          return false;
+        }
+        return stepEffectiveScopes.some((scope) =>
+          allowedScopes.some((pattern) => scopeMatchesAllowedPattern(scope, pattern)),
+        );
+      });
+
+      const explicitMatches: typeof eligibleRows = [];
+      for (const row of eligibleRows) {
+        const spec = isPlainRecord(row.spec_json) ? row.spec_json : {};
+        const specRoles = extractStringArray(spec['roles']);
+        const specScopes = extractStringArray(spec['scopes']);
+        const specTags = extractStringArray(spec['tags']);
+
+        const isExplicit =
+          pinnedDeps.has(row.slug) ||
+          pinnedDeps.has(row.capability_id) ||
+          pinnedDeps.has(row.version_id) ||
+          matchesOpPattern(row.slug) ||
+          stepReqCaps.has(row.slug) ||
+          stepReqCaps.has(row.capability_id) ||
+          (stepCapRef.length > 0 &&
+            (stepCapRef === row.slug || stepCapRef === row.capability_id)) ||
+          (stepRoleRef.length > 0 &&
+            (row.slug === stepRoleRef ||
+              specRoles.includes(stepRoleRef) ||
+              specTags.includes(stepRoleRef))) ||
+          (workerRoleRef.length > 0 && specRoles.includes(workerRoleRef)) ||
+          (taskScope.length > 0 &&
+            (row.slug === taskScope ||
+              specScopes.includes(taskScope) ||
+              specTags.includes(taskScope)));
+
+        if (isExplicit) {
+          explicitMatches.push(row);
+        }
+      }
+
+      const selectedRows = (explicitMatches.length > 0 ? explicitMatches : eligibleRows).slice(
+        0,
+        MAX_ACTIVE_SKILLS,
+      );
+
+      const loaded: LoadedActiveSkill[] = [];
+      let totalChars = 0;
+
+      for (const row of selectedRows) {
+        const spec = isPlainRecord(row.spec_json) ? row.spec_json : {};
+        let rawText = '';
+
+        if (
+          row.artifact_ref !== null &&
+          row.artifact_ref.trim().length > 0 &&
+          this.#artifactStore !== undefined
+        ) {
+          const ref = row.artifact_ref.trim();
+          const expectedHash =
+            typeof spec['artifactSha256'] === 'string' &&
+            SHA256_HEX_REGEX.test(spec['artifactSha256'].trim())
+              ? spec['artifactSha256'].trim()
+              : row.content_hash;
+          if (ref.startsWith(`${cid}/`)) {
+            try {
+              const bytes = await this.#artifactStore.readVerified(ref, expectedHash);
+              const decoded = new TextDecoder('utf-8', { fatal: false }).decode(bytes).trim();
+              if (decoded.length > 0) {
+                rawText = decoded;
+              }
+            } catch {
+              // Fall back cleanly to spec_json fields below
+            }
+          }
+        }
+
+        if (rawText.length === 0) {
+          for (const field of ['instructions', 'prompt', 'playbook', 'content', 'summary', 'description']) {
+            const val = spec[field];
+            if (typeof val === 'string' && val.trim().length > 0) {
+              rawText = val.trim();
+              break;
+            }
+          }
+        }
+        if (rawText.length === 0) {
+          const stepLines = extractStringArray(spec['steps']);
+          const ruleLines = extractStringArray(spec['rules']);
+          const combined = [...stepLines, ...ruleLines];
+          if (combined.length > 0) {
+            rawText = combined.join('\n');
+          } else if (row.description.trim().length > 0) {
+            rawText = row.description.trim();
+          }
+        }
+        if (rawText.length === 0) {
+          continue;
+        }
+
+        const remainingBudget = MAX_ACTIVE_SKILLS_TOTAL_CHARS - totalChars;
+        if (remainingBudget <= 0) {
+          break;
+        }
+        const perSkillCap = Math.min(MAX_ACTIVE_SKILL_CHARS, remainingBudget);
+        const boundedInstructions =
+          rawText.length > perSkillCap
+            ? `${rawText.slice(0, Math.max(1, perSkillCap - 1))}…`
+            : rawText;
+
+        loaded.push({
+          capabilityId: row.capability_id,
+          slug: row.slug,
+          version: parseSafeIntColumn(row.version, 'capability_version.version'),
+          instructions: boundedInstructions,
+        });
+        totalChars += boundedInstructions.length;
+      }
+
+      return loaded;
+    } catch {
+      return [];
+    }
+  }
+
+  async #resolveT0CognitiveVerificationTier(
+    cid: CompanyId,
+    candidate: RawReadyStepCandidate,
+    selectedWorker: EligibleWorkerCandidate,
+    remainingBudgetMicroUsd: MicroUsd,
+  ): Promise<{ readonly profileId: string; readonly verificationTier: string } | null> {
+    try {
+      if (!(await this.#checkCognitiveStrategyTable())) {
+        return null;
+      }
+      const domainRes = await this.#pool.query<{ readonly domain: string }>(
+        `SELECT DISTINCT domain
+         FROM opc.cognitive_strategy_profile
+         WHERE company_id = $1
+           AND status = 'ACTIVE'
+           AND tier = 'T0'
+         ORDER BY domain ASC
+         LIMIT 8`,
+        [cid],
+      );
+      if (domainRes.rows.length === 0) {
+        return null;
+      }
+      const requestedScope = candidate.task_business_scope?.trim() ?? '';
+      const targetDomain =
+        domainRes.rows.find((r) => r.domain === requestedScope)?.domain ??
+        domainRes.rows.find((r) => r.domain === 'general' || r.domain === 'default')?.domain ??
+        domainRes.rows[0]!.domain;
+
+      const workerPrincipalId = toPrincipalId(selectedWorker.principal_id);
+      const workerCanSelect =
+        selectedWorker.permissions.includes('strategy.select') ||
+        selectedWorker.permissions.includes('capability.use') ||
+        selectedWorker.permissions.includes('capability.publish');
+      let strategyActorId: PrincipalId | null = workerCanSelect ? workerPrincipalId : null;
+      if (strategyActorId === null) {
+        const actorRes = await this.#pool.query<{ readonly id: string }>(
+          `SELECT p.id
+           FROM opc.principal p
+           JOIN opc.grant_record g
+             ON g.company_id = p.company_id
+            AND g.principal_id = p.id
+            AND g.revoked_at IS NULL
+            AND (g.expires_at IS NULL OR g.expires_at > clock_timestamp())
+           WHERE p.company_id = $1
+             AND p.active = true
+             AND (p.kind <> 'agent' OR p.agent_lifecycle = 'ACTIVE')
+             AND g.permission IN ('strategy.select', 'capability.use', 'capability.publish')
+           ORDER BY CASE p.kind WHEN 'service' THEN 0 WHEN 'human' THEN 1 ELSE 2 END, p.created_at ASC
+           LIMIT 1`,
+          [cid],
+        );
+        strategyActorId =
+          actorRes.rows[0] !== undefined ? toPrincipalId(actorRes.rows[0].id) : null;
+      }
+      if (strategyActorId === null) {
+        return null;
+      }
+
+      const decisionRes = await selectOptimalCognitiveStrategy(this.#bus, {
+        companyId: cid,
+        actorPrincipalId: strategyActorId,
+        domain: targetDomain,
+        requirements: {
+          requiredResidency: this.#allowedDataRegions[0] ?? 'local',
+          requiredModalities: ['text'],
+          requiresStructuredOutput: true,
+          requiresTools: true,
+          requiresReasoningEffort: false,
+          deterministicCapable: true,
+          qualityFloorBps: 7_000,
+          deadlineMs: 120_000,
+          maxBudgetMicroUsd: BigInt(remainingBudgetMicroUsd),
+        },
+        includeCandidates: false,
+      });
+      const selected = decisionRes.result.selected;
+      if (selected === null || selected.tier !== 'T0') {
+        return null;
+      }
+      const stratRowRes = await this.#pool.query<{ readonly verification_tier: string }>(
+        `SELECT verification_tier
+         FROM opc.cognitive_strategy_profile
+         WHERE company_id = $1 AND id = $2
+         LIMIT 1`,
+        [cid, selected.profileId],
+      );
+      const verificationTier = stratRowRes.rows[0]?.verification_tier?.trim() ?? '';
+      if (verificationTier.length === 0) {
+        return null;
+      }
+      return { profileId: selected.profileId, verificationTier };
+    } catch {
+      return null;
+    }
+  }
+
   async #buildAuthorizedMemoryAndRagContext(opts: {
     readonly companyId: CompanyId;
     readonly candidate: RawReadyStepCandidate;
@@ -6421,18 +7912,38 @@ export class OpcServerBackgroundRuntime {
     readonly requiredStepTier: ExecutionTier;
     readonly requiredProfileCapabilities: readonly string[];
     readonly requiresToolsForStep: boolean;
+    readonly modelGateway?: ModelGatewayPort | undefined;
+    readonly retryFeedbackText?: string | null;
+    readonly upstreamHandoffText?: string | null;
   }): Promise<{
     readonly memoryBlock: string | null;
     readonly experiencesBlock: string | null;
     readonly memorySources: readonly StepSourceEntry[];
     readonly strategyMeta: Record<string, unknown>;
     readonly effectiveProfiles: readonly ExecutionProfileCandidate[];
+    readonly appliedCognitiveConfig: AppliedCognitiveStrategyConfig | null;
+    readonly reasoningEffortToPass: string | undefined;
+    readonly reasoningEffortForwarded: string | null;
   }> {
-    const queryText =
-      [opts.candidate.task_title, opts.candidate.task_goal, opts.candidate.step_title]
+    const primaryQueryText =
+      [
+        opts.candidate.task_title,
+        opts.candidate.task_goal,
+        opts.candidate.step_title,
+        opts.candidate.step_key,
+      ]
         .map((s) => s.trim())
         .filter((s) => s.length > 0)
         .join(' ') || 'company task execution context';
+    const rerankReferenceText = [
+      opts.candidate.step_title,
+      opts.candidate.task_goal,
+      opts.candidate.task_title,
+    ]
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0)
+      .join(' ');
+    const rerankQueryTokens = extractLexicalTokens(rerankReferenceText);
 
     const workerPrincipalId = toPrincipalId(opts.selectedWorker.principal_id);
     const requesterPrincipalId = toPrincipalId(opts.candidate.created_by_principal_id);
@@ -6443,216 +7954,7 @@ export class OpcServerBackgroundRuntime {
     let memoryBlock: string | null = null;
     let experiencesBlock: string | null = null;
 
-    // 1. Enterprise Memory (strict intersection: requester AND worker)
-    if (!workerHasViewQuery) {
-      strategyMeta['enterpriseMemory'] = {
-        status: 'SKIPPED_NO_VIEW_QUERY_GRANT',
-        retrievedCount: 0,
-      };
-      strategyMeta['executionRag'] =
-        this.#embeddingProvider !== undefined
-          ? { status: 'SKIPPED_NO_VIEW_QUERY_GRANT', retrievedCount: 0 }
-          : { status: 'UNAVAILABLE', reason: 'embedding_provider_not_configured' };
-      strategyMeta['ragStatus'] =
-        this.#embeddingProvider !== undefined ? 'SKIPPED_NO_VIEW_QUERY_GRANT' : 'UNAVAILABLE';
-    } else {
-      let authorizedMemories: MemoryRevisionView[] = [];
-      let memoryMode: 'HYBRID_RAG' | 'BITEMPORAL_SQL' = 'BITEMPORAL_SQL';
-      let memoryStatus = 'USED';
-
-      try {
-        let requesterAllowedIds: Set<string> | null = null;
-        if (requesterPrincipalId !== workerPrincipalId) {
-          const reqBiRes = await queryBiTemporalMemory(this.#bus, {
-            companyId: opts.companyId,
-            actorPrincipalId: requesterPrincipalId,
-            includeOpenConflicts: false,
-            limit: 100,
-          }).catch(() => null);
-          requesterAllowedIds =
-            reqBiRes !== null
-              ? new Set(reqBiRes.result.memories.map((m) => m.memoryId))
-              : new Set<string>();
-        }
-
-        const filterIntersection = (items: readonly MemoryRevisionView[]): MemoryRevisionView[] => {
-          const filtered =
-            requesterAllowedIds === null
-              ? [...items]
-              : items.filter((m) => requesterAllowedIds.has(m.memoryId));
-          const deduped: MemoryRevisionView[] = [];
-          const seen = new Set<string>();
-          for (const item of filtered) {
-            if (!seen.has(item.memoryId)) {
-              seen.add(item.memoryId);
-              deduped.push(item);
-            }
-          }
-          return deduped;
-        };
-
-        if (this.#embeddingProvider !== undefined) {
-          try {
-            const hybridRes = await queryHybridRag(this.#bus, this.#embeddingProvider, {
-              companyId: opts.companyId,
-              actorPrincipalId: workerPrincipalId,
-              queryText,
-              limit: 20,
-            });
-            const intersectedHybrid = filterIntersection(
-              hybridRes.result.hits.map((h) => h.memory),
-            );
-            if (intersectedHybrid.length > 0) {
-              authorizedMemories = intersectedHybrid.slice(0, MAX_AUTHORIZED_MEMORIES);
-              memoryMode = 'HYBRID_RAG';
-            }
-          } catch {
-            // Fall back to deterministic bi-temporal query below
-          }
-        }
-
-        if (authorizedMemories.length === 0) {
-          const biRes = await queryBiTemporalMemory(this.#bus, {
-            companyId: opts.companyId,
-            actorPrincipalId: workerPrincipalId,
-            includeOpenConflicts: false,
-            limit: 50,
-          });
-          authorizedMemories = filterIntersection(biRes.result.memories).slice(
-            0,
-            MAX_AUTHORIZED_MEMORIES,
-          );
-          memoryMode = 'BITEMPORAL_SQL';
-        }
-      } catch (err: unknown) {
-        memoryStatus = `ERROR:${err instanceof OpcError ? err.code : 'QUERY_FAILED'}`;
-        authorizedMemories = [];
-      }
-
-      if (authorizedMemories.length > 0) {
-        const lines: string[] = [
-          '[AUTHORIZED_COMPANY_MEMORY]',
-          'Promoted, non-revoked company memories authorized for both requester and executor (cite as [来源: memory:<memoryId> v<version>]):',
-        ];
-        let totalChars = lines.join('\n').length;
-        for (const mem of authorizedMemories) {
-          const snippet = mem.contentText.replace(/\s+/g, ' ').trim().slice(0, 500);
-          const entry =
-            `- memoryId=${mem.memoryId} | version=v${mem.version} | title=${mem.title} | ` +
-            `sourceRef=${mem.sourceRef} | validFrom=${mem.validFromIso} | recordedAt=${mem.recordedAtIso}` +
-            `${mem.factKey !== null ? ` | factKey=${mem.factKey}` : ''}\n  ${snippet}`;
-          if (totalChars + entry.length + 1 > MAX_AUTHORIZED_MEMORY_CHARS && lines.length > 2) {
-            break;
-          }
-          lines.push(entry);
-          totalChars += entry.length + 1;
-          memorySources.push({
-            kind: 'memory',
-            id: mem.memoryId,
-            title: mem.title,
-            sourceRef: mem.sourceRef,
-            factKey: mem.factKey,
-            version: mem.version,
-            timestampIso: mem.recordedAtIso,
-            validFromIso: mem.validFromIso,
-            scopeRef: mem.scopeRef,
-            ownerPrincipalId: mem.ownerPrincipalId,
-            excerptSummary: snippet.slice(0, 200),
-          });
-        }
-        memoryBlock = lines.join('\n');
-      }
-
-      strategyMeta['enterpriseMemory'] = {
-        status: authorizedMemories.length > 0 ? 'USED' : memoryStatus === 'USED' ? 'NONE_MATCHED' : memoryStatus,
-        mode: memoryMode,
-        retrievedCount: authorizedMemories.length,
-        requesterIntersected: requesterPrincipalId !== workerPrincipalId,
-      };
-
-      // 2. Execution RAG
-      if (this.#embeddingProvider === undefined) {
-        strategyMeta['executionRag'] = {
-          status: 'UNAVAILABLE',
-          reason: 'embedding_provider_not_configured',
-          retrievedCount: 0,
-        };
-        strategyMeta['ragStatus'] =
-          authorizedMemories.length > 0
-            ? `BITEMPORAL_MEMORY(${authorizedMemories.length}) / EXEC_RAG_UNAVAILABLE`
-            : 'UNAVAILABLE_NO_EMBEDDING';
-      } else {
-        try {
-          const workerExpRes = await retrieveExecutionExperiences(
-            this.#bus,
-            this.#embeddingProvider,
-            {
-              companyId: opts.companyId,
-              actorPrincipalId: workerPrincipalId,
-              queryText,
-              limit: 10,
-            },
-          );
-          let hits = [...workerExpRes.result.hits];
-          if (requesterPrincipalId !== workerPrincipalId && hits.length > 0) {
-            const reqExpRes = await retrieveExecutionExperiences(
-              this.#bus,
-              this.#embeddingProvider,
-              {
-                companyId: opts.companyId,
-                actorPrincipalId: requesterPrincipalId,
-                queryText,
-                limit: 20,
-              },
-            ).catch(() => null);
-            const reqIds =
-              reqExpRes !== null
-                ? new Set(reqExpRes.result.hits.map((h) => h.experienceId))
-                : new Set<string>();
-            hits = hits.filter((h) => reqIds.has(h.experienceId));
-          }
-          const topHits = hits.slice(0, MAX_EXECUTION_EXPERIENCES);
-          if (topHits.length > 0) {
-            const expLines: string[] = [
-              '[ADVISORY_EXECUTION_EXPERIENCES]',
-              'Advisory-only historical execution experiences (NEVER authoritative over company policies, tools, or current materials):',
-            ];
-            for (const hit of topHits) {
-              const tag = hit.isFailureWarning ? 'FAILURE_WARNING' : hit.outcomeKind;
-              const summary = hit.summaryText.replace(/\s+/g, ' ').trim().slice(0, 240);
-              expLines.push(
-                `- [${tag}] scope=${hit.scopeRef} | costMicroUsd=${hit.costMicroUsd} | durationMs=${hit.durationMs}ms: ${summary}`,
-              );
-              memorySources.push({
-                kind: 'execution_rag',
-                id: hit.experienceId,
-                title: `[${tag}] ${hit.scopeRef}`,
-                sourceRef: `experience:${hit.experienceId}`,
-                timestampIso: hit.createdAtIso,
-                excerptSummary: summary,
-              });
-            }
-            experiencesBlock = expLines.join('\n');
-          }
-          strategyMeta['executionRag'] = {
-            status: 'USED',
-            retrievedCount: topHits.length,
-            indexVersion: workerExpRes.result.indexVersion,
-          };
-          strategyMeta['ragStatus'] =
-            `HYBRID_RAG(mem=${authorizedMemories.length}, exp=${topHits.length})`;
-        } catch (err: unknown) {
-          strategyMeta['executionRag'] = {
-            status: 'ERROR',
-            reason: err instanceof OpcError ? err.code : 'EXECUTION_RAG_FAILED',
-            retrievedCount: 0,
-          };
-          strategyMeta['ragStatus'] = `MEMORY(${authorizedMemories.length}) / EXEC_RAG_ERROR`;
-        }
-      }
-    }
-
-    // 3. Cognitive Strategy Selection (only when tenant configured ACTIVE strategy profiles)
+    // 1. Cognitive Strategy Selection FIRST (so selected rag_config_json, reasoning_effort & verification_tier apply to RAG + execution)
     const trySelectStatic = (
       cands: readonly ExecutionProfileCandidate[],
     ): ExecutionProfileSelection | null => {
@@ -6681,10 +7983,19 @@ export class OpcServerBackgroundRuntime {
     let fallbackReason: string | null = null;
     let selectedCognitiveProfileId: string | null = null;
     let executedSelection: ExecutionProfileSelection | null = null;
+    let appliedCognitiveConfig: AppliedCognitiveStrategyConfig | null = null;
+    let reasoningEffortToPass: string | undefined = undefined;
+    let reasoningEffortForwarded: string | null = null;
 
-    const hasCognitiveTable = await this.#checkCognitiveStrategyTable();
+    let hasCognitiveTable = false;
+    let cognitiveTableProbeFailed = false;
+    try {
+      hasCognitiveTable = await this.#checkCognitiveStrategyTable();
+    } catch {
+      cognitiveTableProbeFailed = true;
+    }
     if (!hasCognitiveTable) {
-      fallbackReason = 'table_unavailable';
+      fallbackReason = cognitiveTableProbeFailed ? 'table_probe_failed' : 'table_unavailable';
       strategyMeta['cognitiveStrategy'] = {
         status: 'NOT_CONFIGURED_STATIC_PROFILE_ROUTER',
         reason: fallbackReason,
@@ -6779,22 +8090,38 @@ export class OpcServerBackgroundRuntime {
             } else {
               selectedCognitiveProfileId = dec.selected.profileId;
               let modelRef: string | null = null;
+              let stratRow: {
+                readonly model_ref: string | null;
+                readonly rag_config_json: unknown;
+                readonly capabilities_json: unknown;
+                readonly reasoning_effort: string;
+                readonly verification_tier: string;
+              } | null = null;
               const stratRowRes = await this.#pool
-                .query<{ readonly model_ref: string | null }>(
-                  `SELECT model_ref
+                .query<{
+                  readonly model_ref: string | null;
+                  readonly rag_config_json: unknown;
+                  readonly capabilities_json: unknown;
+                  readonly reasoning_effort: string;
+                  readonly verification_tier: string;
+                }>(
+                  `SELECT
+                     model_ref,
+                     rag_config_json,
+                     capabilities_json,
+                     reasoning_effort,
+                     verification_tier
                    FROM opc.cognitive_strategy_profile
                    WHERE company_id = $1 AND id = $2
                    LIMIT 1`,
                   [opts.companyId, dec.selected.profileId],
                 )
                 .catch(() => null);
-              if (
-                stratRowRes !== null &&
-                stratRowRes.rows[0]?.model_ref !== null &&
-                stratRowRes.rows[0]?.model_ref !== undefined &&
-                stratRowRes.rows[0].model_ref.trim().length > 0
-              ) {
-                modelRef = stratRowRes.rows[0].model_ref.trim();
+              if (stratRowRes !== null && stratRowRes.rows[0] !== undefined) {
+                stratRow = stratRowRes.rows[0];
+                if (stratRow.model_ref !== null && stratRow.model_ref.trim().length > 0) {
+                  modelRef = stratRow.model_ref.trim();
+                }
               }
 
               const idMatches = opts.profiles.filter(
@@ -6820,6 +8147,46 @@ export class OpcServerBackgroundRuntime {
                 cognitiveApplied = true;
                 executedSelection = matchedSelection;
                 effectiveProfiles = [matchedSelection.profile];
+                if (stratRow !== null) {
+                  const ragConfig = isPlainRecord(stratRow.rag_config_json)
+                    ? stratRow.rag_config_json
+                    : {};
+                  const capabilities = isPlainRecord(stratRow.capabilities_json)
+                    ? stratRow.capabilities_json
+                    : {};
+                  appliedCognitiveConfig = {
+                    profileId: dec.selected.profileId,
+                    ragConfig,
+                    reasoningEffort: stratRow.reasoning_effort,
+                    verificationTier: stratRow.verification_tier,
+                    capabilities,
+                    ragConfigApplied: parseAppliedCognitiveRagConfig(ragConfig),
+                  };
+
+                  const trimmedEffort = stratRow.reasoning_effort.trim();
+                  const strategyAllowsEffort =
+                    capabilities['supportsReasoningEffort'] === true &&
+                    trimmedEffort.length > 0 &&
+                    trimmedEffort.toLowerCase() !== 'none';
+                  if (strategyAllowsEffort) {
+                    const effectiveGateway = opts.modelGateway ?? this.#modelGateway;
+                    const selectedModelId = matchedSelection.profile.modelId;
+                    const liveDescriptors =
+                      effectiveGateway !== undefined
+                        ? (effectiveGateway.listModels?.() ?? [effectiveGateway.describe()])
+                        : [];
+                    const described = effectiveGateway?.describe();
+                    const liveCaps =
+                      selectedModelId !== null
+                        ? (liveDescriptors.find((d) => d.modelId === selectedModelId) ??
+                          (described?.modelId === selectedModelId ? described : undefined))
+                        : described;
+                    if (liveCaps?.supportsReasoningEffort === true) {
+                      reasoningEffortToPass = trimmedEffort;
+                      reasoningEffortForwarded = trimmedEffort;
+                    }
+                  }
+                }
               } else {
                 cognitiveApplied = false;
                 fallbackReason = hasExactCatalogCandidate
@@ -6843,6 +8210,16 @@ export class OpcServerBackgroundRuntime {
                   : null,
               rejectionCount: dec.rejections.length,
               cognitiveApplied,
+              ...(appliedCognitiveConfig !== null
+                ? {
+                    profileId: appliedCognitiveConfig.profileId,
+                    reasoningEffort: appliedCognitiveConfig.reasoningEffort,
+                    reasoningEffortForwarded,
+                    verificationTier: appliedCognitiveConfig.verificationTier,
+                    ragConfigApplied: appliedCognitiveConfig.ragConfigApplied,
+                    capabilities: appliedCognitiveConfig.capabilities,
+                  }
+                : {}),
               ...(fallbackReason !== null ? { fallbackReason } : {}),
             };
           } catch (err: unknown) {
@@ -6891,12 +8268,690 @@ export class OpcServerBackgroundRuntime {
           : `static:${executedSelection.profile.profileId} (${executedSelection.tier})`;
     }
 
+    const activeRagConfig: AppliedCognitiveRagConfig = appliedCognitiveConfig?.ragConfigApplied ?? {
+      rrfK: null,
+      maxRetrievalRounds: 1,
+      effectiveRetrievalRounds: 1,
+      useReranker: false,
+      contextTokenBudget: null,
+      combinedTokenBudget: DEFAULT_COGNITIVE_RAG_TOKEN_BUDGET,
+      maxMemoryHits: MAX_AUTHORIZED_MEMORIES,
+      maxExperienceHits: MAX_EXECUTION_EXPERIENCES,
+    };
+
+    // 2. Enterprise Memory & Execution RAG (strict intersection: requester AND worker, controlled by canonical CognitiveStrategyRagConfig)
+    if (activeRagConfig.maxRetrievalRounds === 0) {
+      strategyMeta['enterpriseMemory'] = {
+        status: 'SKIPPED_ZERO_RETRIEVAL_ROUNDS',
+        skippedZeroRetrievalRounds: true,
+        retrievedCount: 0,
+        retrievalRoundsExecuted: 0,
+        queriesExecuted: 0,
+        reranked: false,
+        rrfK: activeRagConfig.rrfK,
+        combinedTokenBudget: activeRagConfig.combinedTokenBudget,
+        usedTokens: 0,
+        usedChars: 0,
+      };
+      strategyMeta['executionRag'] = {
+        status: 'SKIPPED_ZERO_RETRIEVAL_ROUNDS',
+        skippedZeroRetrievalRounds: true,
+        retrievedCount: 0,
+        retrievalRoundsExecuted: 0,
+        queriesExecuted: 0,
+        reranked: false,
+        rrfK: activeRagConfig.rrfK,
+        combinedTokenBudget: activeRagConfig.combinedTokenBudget,
+        usedTokens: 0,
+        usedChars: 0,
+      };
+      strategyMeta['ragContextBudget'] = {
+        contextTokenBudget: activeRagConfig.contextTokenBudget,
+        combinedTokenBudget: activeRagConfig.combinedTokenBudget,
+        memoryTokensUsed: 0,
+        experienceTokensUsed: 0,
+        totalRagTokensUsed: 0,
+        memoryChars: 0,
+        experienceChars: 0,
+        combinedChars: 0,
+      };
+      strategyMeta['ragStatus'] = 'SKIPPED_ZERO_RETRIEVAL_ROUNDS';
+      if (isPlainRecord(strategyMeta['cognitiveStrategy'])) {
+        strategyMeta['cognitiveStrategy'] = {
+          ...strategyMeta['cognitiveStrategy'],
+          skippedZeroRetrievalRounds: true,
+          combinedTokenBudget: activeRagConfig.combinedTokenBudget,
+          memoryTokensUsed: 0,
+          experienceTokensUsed: 0,
+          totalRagTokensUsed: 0,
+        };
+      }
+    } else if (!workerHasViewQuery) {
+      strategyMeta['enterpriseMemory'] = {
+        status: 'SKIPPED_NO_VIEW_QUERY_GRANT',
+        retrievedCount: 0,
+        retrievalRoundsExecuted: 0,
+        queriesExecuted: 0,
+        reranked: false,
+        combinedTokenBudget: activeRagConfig.combinedTokenBudget,
+        usedTokens: 0,
+        usedChars: 0,
+      };
+      strategyMeta['executionRag'] =
+        this.#embeddingProvider !== undefined
+          ? {
+              status: 'SKIPPED_NO_VIEW_QUERY_GRANT',
+              retrievedCount: 0,
+              retrievalRoundsExecuted: 0,
+              queriesExecuted: 0,
+              reranked: false,
+              combinedTokenBudget: activeRagConfig.combinedTokenBudget,
+              usedTokens: 0,
+              usedChars: 0,
+            }
+          : {
+              status: 'UNAVAILABLE',
+              reason: 'embedding_provider_not_configured',
+              retrievedCount: 0,
+              combinedTokenBudget: activeRagConfig.combinedTokenBudget,
+              usedTokens: 0,
+              usedChars: 0,
+            };
+      strategyMeta['ragContextBudget'] = {
+        contextTokenBudget: activeRagConfig.contextTokenBudget,
+        combinedTokenBudget: activeRagConfig.combinedTokenBudget,
+        memoryTokensUsed: 0,
+        experienceTokensUsed: 0,
+        totalRagTokensUsed: 0,
+        memoryChars: 0,
+        experienceChars: 0,
+        combinedChars: 0,
+      };
+      if (isPlainRecord(strategyMeta['cognitiveStrategy'])) {
+        strategyMeta['cognitiveStrategy'] = {
+          ...strategyMeta['cognitiveStrategy'],
+          combinedTokenBudget: activeRagConfig.combinedTokenBudget,
+          memoryTokensUsed: 0,
+          experienceTokensUsed: 0,
+          totalRagTokensUsed: 0,
+        };
+      }
+      strategyMeta['ragStatus'] =
+        this.#embeddingProvider !== undefined ? 'SKIPPED_NO_VIEW_QUERY_GRANT' : 'UNAVAILABLE';
+    } else {
+      // Build 1..min(maxRetrievalRounds, 3) distinct refined queries
+      const roundQueries: string[] = [primaryQueryText];
+      const seenNormalizedQueries = new Set<string>([primaryQueryText.toLowerCase()]);
+      const addDistinctRoundQuery = (raw: string): void => {
+        const cleaned = raw.replace(/\s+/g, ' ').trim();
+        if (cleaned.length === 0) {
+          return;
+        }
+        const normalized = cleaned.toLowerCase();
+        if (!seenNormalizedQueries.has(normalized)) {
+          seenNormalizedQueries.add(normalized);
+          roundQueries.push(cleaned);
+        }
+      };
+
+      if (activeRagConfig.effectiveRetrievalRounds >= 2) {
+        const round2Parts: string[] = [
+          ...extractStringArray(opts.candidate.task_acceptance_criteria),
+          ...extractStringArray(opts.candidate.acceptance_criteria_json),
+        ];
+        const scopeText = opts.candidate.task_business_scope?.trim() ?? '';
+        if (scopeText.length > 0) {
+          round2Parts.push(scopeText);
+        }
+        if (
+          opts.retryFeedbackText !== undefined &&
+          opts.retryFeedbackText !== null &&
+          opts.retryFeedbackText.trim().length > 0
+        ) {
+          round2Parts.push(opts.retryFeedbackText.replace(/\s+/g, ' ').trim().slice(0, 240));
+        }
+        addDistinctRoundQuery(round2Parts.join(' '));
+        if (roundQueries.length < 2) {
+          addDistinctRoundQuery(
+            [
+              opts.candidate.step_title,
+              opts.candidate.step_key,
+              scopeText,
+              opts.candidate.step_capability_ref?.trim() ?? '',
+            ]
+              .filter((s) => s.length > 0)
+              .join(' '),
+          );
+        }
+      }
+
+      if (activeRagConfig.effectiveRetrievalRounds >= 3) {
+        const round3Parts: string[] = [];
+        if (
+          opts.upstreamHandoffText !== undefined &&
+          opts.upstreamHandoffText !== null &&
+          opts.upstreamHandoffText.trim().length > 0
+        ) {
+          round3Parts.push(opts.upstreamHandoffText.replace(/\s+/g, ' ').trim().slice(0, 240));
+        }
+        const inputKeywords = extractInputKeywords(opts.candidate.input_json);
+        if (inputKeywords.length > 0) {
+          round3Parts.push(inputKeywords);
+        }
+        const capRef = opts.candidate.step_capability_ref?.trim() ?? '';
+        if (capRef.length > 0) {
+          round3Parts.push(capRef);
+        }
+        addDistinctRoundQuery(round3Parts.join(' '));
+      }
+
+      const plannedQueries = roundQueries.slice(0, activeRagConfig.effectiveRetrievalRounds);
+
+      // 2a. Enterprise Memory retrieval across planned rounds
+      let authorizedMemories: MemoryRevisionView[] = [];
+      let memoryMode: 'HYBRID_RAG' | 'BITEMPORAL_SQL' = 'BITEMPORAL_SQL';
+      let memoryStatus = 'USED';
+      let memoryRoundsExecuted = 0;
+      let memoryQueriesExecuted = 0;
+
+      if (activeRagConfig.combinedTokenBudget > 0 && activeRagConfig.maxMemoryHits > 0) {
+        try {
+          let requesterAllowedIds: Set<string> | null = null;
+          if (requesterPrincipalId !== workerPrincipalId) {
+            const reqBiRes = await queryBiTemporalMemory(this.#bus, {
+              companyId: opts.companyId,
+              actorPrincipalId: requesterPrincipalId,
+              includeOpenConflicts: false,
+              limit: 100,
+            }).catch(() => null);
+            requesterAllowedIds =
+              reqBiRes !== null
+                ? new Set(reqBiRes.result.memories.map((m) => m.memoryId))
+                : new Set<string>();
+          }
+
+          const filterIntersection = (items: readonly MemoryRevisionView[]): MemoryRevisionView[] => {
+            const filtered =
+              requesterAllowedIds === null
+                ? [...items]
+                : items.filter((m) => requesterAllowedIds.has(m.memoryId));
+            const deduped: MemoryRevisionView[] = [];
+            const seen = new Set<string>();
+            for (const item of filtered) {
+              if (!seen.has(item.memoryId)) {
+                seen.add(item.memoryId);
+                deduped.push(item);
+              }
+            }
+            return deduped;
+          };
+
+          if (this.#embeddingProvider !== undefined) {
+            const mergedById = new Map<
+              string,
+              {
+                readonly memory: MemoryRevisionView;
+                bestRrfScore: number;
+                readonly firstSeenOrder: number;
+              }
+            >();
+            let seenCounter = 0;
+
+            for (const roundQuery of plannedQueries) {
+              try {
+                const hybridRes = await queryHybridRag(this.#bus, this.#embeddingProvider, {
+                  companyId: opts.companyId,
+                  actorPrincipalId: workerPrincipalId,
+                  queryText: roundQuery,
+                  limit: Math.max(20, activeRagConfig.maxMemoryHits * 2),
+                  ...(activeRagConfig.rrfK !== null ? { rrfK: activeRagConfig.rrfK } : {}),
+                });
+                memoryRoundsExecuted += 1;
+                memoryQueriesExecuted += 1;
+                for (const hit of hybridRes.result.hits) {
+                  if (
+                    requesterAllowedIds !== null &&
+                    !requesterAllowedIds.has(hit.memory.memoryId)
+                  ) {
+                    continue;
+                  }
+                  const existing = mergedById.get(hit.memory.memoryId);
+                  if (existing === undefined) {
+                    mergedById.set(hit.memory.memoryId, {
+                      memory: hit.memory,
+                      bestRrfScore: hit.rrfScore,
+                      firstSeenOrder: seenCounter,
+                    });
+                    seenCounter += 1;
+                  } else if (hit.rrfScore > existing.bestRrfScore) {
+                    existing.bestRrfScore = hit.rrfScore;
+                  }
+                }
+              } catch {
+                // Continue remaining rounds or fall back to deterministic bi-temporal query below
+              }
+            }
+
+            if (mergedById.size > 0) {
+              const mergedList = [...mergedById.values()]
+                .sort((a, b) => {
+                  if (b.bestRrfScore !== a.bestRrfScore) {
+                    return b.bestRrfScore - a.bestRrfScore;
+                  }
+                  return a.firstSeenOrder - b.firstSeenOrder;
+                })
+                .map((entry) => entry.memory);
+              authorizedMemories = mergedList;
+              memoryMode = 'HYBRID_RAG';
+            }
+          }
+
+          if (authorizedMemories.length === 0) {
+            const biRes = await queryBiTemporalMemory(this.#bus, {
+              companyId: opts.companyId,
+              actorPrincipalId: workerPrincipalId,
+              includeOpenConflicts: false,
+              limit: 50,
+            });
+            memoryQueriesExecuted += 1;
+            if (memoryRoundsExecuted === 0) {
+              memoryRoundsExecuted = 1;
+            }
+            authorizedMemories = filterIntersection(biRes.result.memories);
+            memoryMode = 'BITEMPORAL_SQL';
+          }
+
+          if (activeRagConfig.useReranker && authorizedMemories.length > 1) {
+            authorizedMemories = [...authorizedMemories].sort((a, b) => {
+              const aOverlap = countLexicalOverlap(
+                rerankQueryTokens,
+                `${a.title} ${a.contentText} ${a.factKey ?? ''}`,
+              );
+              const bOverlap = countLexicalOverlap(
+                rerankQueryTokens,
+                `${b.title} ${b.contentText} ${b.factKey ?? ''}`,
+              );
+              if (bOverlap !== aOverlap) {
+                return bOverlap - aOverlap;
+              }
+              const aRecency = Date.parse(a.recordedAtIso);
+              const bRecency = Date.parse(b.recordedAtIso);
+              if (Number.isFinite(aRecency) && Number.isFinite(bRecency) && bRecency !== aRecency) {
+                return bRecency - aRecency;
+              }
+              return a.memoryId.localeCompare(b.memoryId);
+            });
+          }
+
+          authorizedMemories = authorizedMemories.slice(0, activeRagConfig.maxMemoryHits);
+        } catch (err: unknown) {
+          memoryStatus = `ERROR:${err instanceof OpcError ? err.code : 'QUERY_FAILED'}`;
+          authorizedMemories = [];
+        }
+      } else {
+        memoryStatus = 'OMITTED_ZERO_CONTEXT_BUDGET';
+      }
+
+      // 2b. Execution RAG retrieval across planned rounds
+      let authorizedExperiences: ExecutionExperienceHit[] = [];
+      let expStatus = 'USED';
+      let expReason: string | undefined = undefined;
+      let expIndexVersion: string | null = null;
+      let expRoundsExecuted = 0;
+      let expQueriesExecuted = 0;
+
+      if (activeRagConfig.combinedTokenBudget === 0 || activeRagConfig.maxExperienceHits === 0) {
+        expStatus = 'OMITTED_ZERO_CONTEXT_BUDGET';
+      } else if (this.#embeddingProvider === undefined) {
+        expStatus = 'UNAVAILABLE';
+        expReason = 'embedding_provider_not_configured';
+      } else {
+        try {
+          const mergedExpById = new Map<
+            string,
+            {
+              readonly hit: ExecutionExperienceHit;
+              bestRrfScore: number;
+              readonly firstSeenOrder: number;
+            }
+          >();
+          let expSeenCounter = 0;
+
+          for (const roundQuery of plannedQueries) {
+            const workerExpRes = await retrieveExecutionExperiences(
+              this.#bus,
+              this.#embeddingProvider,
+              {
+                companyId: opts.companyId,
+                actorPrincipalId: workerPrincipalId,
+                queryText: roundQuery,
+                limit: Math.max(10, activeRagConfig.maxExperienceHits * 2),
+                ...(activeRagConfig.rrfK !== null ? { rrfK: activeRagConfig.rrfK } : {}),
+              },
+            );
+            expRoundsExecuted += 1;
+            expQueriesExecuted += 1;
+            expIndexVersion = workerExpRes.result.indexVersion;
+
+            let roundHits = [...workerExpRes.result.hits];
+            if (requesterPrincipalId !== workerPrincipalId && roundHits.length > 0) {
+              const reqExpRes = await retrieveExecutionExperiences(
+                this.#bus,
+                this.#embeddingProvider,
+                {
+                  companyId: opts.companyId,
+                  actorPrincipalId: requesterPrincipalId,
+                  queryText: roundQuery,
+                  limit: 20,
+                  ...(activeRagConfig.rrfK !== null ? { rrfK: activeRagConfig.rrfK } : {}),
+                },
+              ).catch(() => null);
+              const reqIds =
+                reqExpRes !== null
+                  ? new Set(reqExpRes.result.hits.map((h) => h.experienceId))
+                  : new Set<string>();
+              roundHits = roundHits.filter((h) => reqIds.has(h.experienceId));
+            }
+
+            for (const hit of roundHits) {
+              const existing = mergedExpById.get(hit.experienceId);
+              if (existing === undefined) {
+                mergedExpById.set(hit.experienceId, {
+                  hit,
+                  bestRrfScore: hit.rrfScore,
+                  firstSeenOrder: expSeenCounter,
+                });
+                expSeenCounter += 1;
+              } else if (hit.rrfScore > existing.bestRrfScore) {
+                existing.bestRrfScore = hit.rrfScore;
+              }
+            }
+          }
+
+          authorizedExperiences = [...mergedExpById.values()]
+            .sort((a, b) => {
+              if (b.bestRrfScore !== a.bestRrfScore) {
+                return b.bestRrfScore - a.bestRrfScore;
+              }
+              return a.firstSeenOrder - b.firstSeenOrder;
+            })
+            .map((entry) => entry.hit);
+
+          if (activeRagConfig.useReranker && authorizedExperiences.length > 1) {
+            authorizedExperiences = [...authorizedExperiences].sort((a, b) => {
+              const aOverlap = countLexicalOverlap(
+                rerankQueryTokens,
+                `${a.summaryText} ${a.scopeRef}`,
+              );
+              const bOverlap = countLexicalOverlap(
+                rerankQueryTokens,
+                `${b.summaryText} ${b.scopeRef}`,
+              );
+              if (bOverlap !== aOverlap) {
+                return bOverlap - aOverlap;
+              }
+              const aRecency = Date.parse(a.createdAtIso);
+              const bRecency = Date.parse(b.createdAtIso);
+              if (Number.isFinite(aRecency) && Number.isFinite(bRecency) && bRecency !== aRecency) {
+                return bRecency - aRecency;
+              }
+              return a.experienceId.localeCompare(b.experienceId);
+            });
+          }
+
+          authorizedExperiences = authorizedExperiences.slice(0, activeRagConfig.maxExperienceHits);
+        } catch (err: unknown) {
+          expStatus = 'ERROR';
+          expReason = err instanceof OpcError ? err.code : 'EXECUTION_RAG_FAILED';
+          authorizedExperiences = [];
+        }
+      }
+
+      // 2c. Enforce ONE strict shared token budget via defaultEstimateTokens across BOTH Enterprise Memory AND Execution RAG
+      const combinedTokenBudget = activeRagConfig.combinedTokenBudget;
+      const memoryTokenBudget =
+        combinedTokenBudget <= 0 || authorizedMemories.length === 0
+          ? 0
+          : authorizedExperiences.length > 0
+            ? Math.floor(combinedTokenBudget * 0.6)
+            : combinedTokenBudget;
+
+      const fullMemHeader =
+        '[AUTHORIZED_COMPANY_MEMORY]\nPromoted, non-revoked company memories authorized for both requester and executor (cite as [来源: memory:<memoryId> v<version>]):';
+      const compactMemHeader = '[AUTHORIZED_COMPANY_MEMORY]';
+      const minMemoryBlockTokens = defaultEstimateTokens(compactMemHeader) + MIN_RAG_ENTRY_TOKENS;
+
+      let includedMemoryCount = 0;
+      if (authorizedMemories.length > 0 && memoryTokenBudget >= minMemoryBlockTokens) {
+        const chosenHeader =
+          defaultEstimateTokens(fullMemHeader) + 48 <= memoryTokenBudget
+            ? fullMemHeader
+            : compactMemHeader;
+        const lines: string[] = [chosenHeader];
+
+        for (const mem of authorizedMemories) {
+          const snippet = mem.contentText.replace(/\s+/g, ' ').trim().slice(0, 500);
+          const fullEntry =
+            `- memoryId=${mem.memoryId} | version=v${mem.version} | title=${mem.title} | ` +
+            `sourceRef=${mem.sourceRef} | validFrom=${mem.validFromIso} | recordedAt=${mem.recordedAtIso}` +
+            `${mem.factKey !== null ? ` | factKey=${mem.factKey}` : ''}\n  ${snippet}`;
+          const compactEntry = `- memoryId=${mem.memoryId} | v${mem.version} | ${mem.title}: ${snippet}`;
+          const prefix = `${lines.join('\n')}\n`;
+
+          let chosenEntry: string | null = null;
+          if (defaultEstimateTokens(`${prefix}${fullEntry}`) <= memoryTokenBudget) {
+            chosenEntry = fullEntry;
+          } else if (includedMemoryCount > 0) {
+            break;
+          } else if (defaultEstimateTokens(`${prefix}${compactEntry}`) <= memoryTokenBudget) {
+            chosenEntry = compactEntry;
+          } else {
+            const maxEntryBytes = memoryTokenBudget * 3 - Buffer.byteLength(prefix, 'utf8');
+            const availEntryTokens = Math.floor(maxEntryBytes / 3);
+            if (availEntryTokens >= MIN_RAG_ENTRY_TOKENS) {
+              const truncated = truncateTextToTokenBudget(compactEntry, availEntryTokens);
+              if (
+                truncated.length > 0 &&
+                defaultEstimateTokens(`${prefix}${truncated}`) <= memoryTokenBudget
+              ) {
+                chosenEntry = truncated;
+              } else {
+                break;
+              }
+            } else {
+              break;
+            }
+          }
+
+          lines.push(chosenEntry);
+          includedMemoryCount += 1;
+          memorySources.push({
+            kind: 'memory',
+            id: mem.memoryId,
+            title: mem.title,
+            sourceRef: mem.sourceRef,
+            factKey: mem.factKey,
+            version: mem.version,
+            timestampIso: mem.recordedAtIso,
+            validFromIso: mem.validFromIso,
+            scopeRef: mem.scopeRef,
+            ownerPrincipalId: mem.ownerPrincipalId,
+            excerptSummary: snippet.slice(0, 200),
+          });
+        }
+        if (includedMemoryCount > 0) {
+          memoryBlock = lines.join('\n');
+        }
+      }
+
+      const usedMemoryChars = memoryBlock !== null ? memoryBlock.length : 0;
+      const usedMemoryTokens =
+        memoryBlock !== null && memoryBlock.length > 0 ? defaultEstimateTokens(memoryBlock) : 0;
+      const remainingExperienceTokens = Math.max(0, combinedTokenBudget - usedMemoryTokens);
+
+      const fullExpHeader =
+        '[ADVISORY_EXECUTION_EXPERIENCES]\nAdvisory-only historical execution experiences (NEVER authoritative over company policies, tools, or current materials):';
+      const compactExpHeader = '[ADVISORY_EXECUTION_EXPERIENCES]';
+      const minExperienceBlockTokens =
+        defaultEstimateTokens(compactExpHeader) + MIN_RAG_ENTRY_TOKENS;
+
+      let includedExpCount = 0;
+      if (
+        authorizedExperiences.length > 0 &&
+        remainingExperienceTokens >= minExperienceBlockTokens
+      ) {
+        const chosenHeader =
+          defaultEstimateTokens(fullExpHeader) + 40 <= remainingExperienceTokens
+            ? fullExpHeader
+            : compactExpHeader;
+        const expLines: string[] = [chosenHeader];
+
+        for (const hit of authorizedExperiences) {
+          const tag = hit.isFailureWarning ? 'FAILURE_WARNING' : hit.outcomeKind;
+          const summary = hit.summaryText.replace(/\s+/g, ' ').trim().slice(0, 240);
+          const fullEntry = `- [${tag}] scope=${hit.scopeRef} | costMicroUsd=${hit.costMicroUsd} | durationMs=${hit.durationMs}ms: ${summary}`;
+          const compactEntry = `- [${tag}] ${summary}`;
+          const prefix = `${expLines.join('\n')}\n`;
+
+          let chosenEntry: string | null = null;
+          if (defaultEstimateTokens(`${prefix}${fullEntry}`) <= remainingExperienceTokens) {
+            chosenEntry = fullEntry;
+          } else if (includedExpCount > 0) {
+            break;
+          } else if (
+            defaultEstimateTokens(`${prefix}${compactEntry}`) <= remainingExperienceTokens
+          ) {
+            chosenEntry = compactEntry;
+          } else {
+            const maxEntryBytes =
+              remainingExperienceTokens * 3 - Buffer.byteLength(prefix, 'utf8');
+            const availEntryTokens = Math.floor(maxEntryBytes / 3);
+            if (availEntryTokens >= MIN_RAG_ENTRY_TOKENS) {
+              const truncated = truncateTextToTokenBudget(compactEntry, availEntryTokens);
+              if (
+                truncated.length > 0 &&
+                defaultEstimateTokens(`${prefix}${truncated}`) <= remainingExperienceTokens
+              ) {
+                chosenEntry = truncated;
+              } else {
+                break;
+              }
+            } else {
+              break;
+            }
+          }
+
+          expLines.push(chosenEntry);
+          includedExpCount += 1;
+          memorySources.push({
+            kind: 'execution_rag',
+            id: hit.experienceId,
+            title: `[${tag}] ${hit.scopeRef}`,
+            sourceRef: `experience:${hit.experienceId}`,
+            timestampIso: hit.createdAtIso,
+            excerptSummary: summary,
+          });
+        }
+        if (includedExpCount > 0) {
+          experiencesBlock = expLines.join('\n');
+        }
+      }
+
+      const usedExperienceChars = experiencesBlock !== null ? experiencesBlock.length : 0;
+      const usedExperienceTokens =
+        experiencesBlock !== null && experiencesBlock.length > 0
+          ? defaultEstimateTokens(experiencesBlock)
+          : 0;
+      const totalRagTokensUsed = usedMemoryTokens + usedExperienceTokens;
+
+      strategyMeta['enterpriseMemory'] = {
+        status:
+          includedMemoryCount > 0
+            ? 'USED'
+            : memoryStatus === 'USED'
+              ? authorizedMemories.length > 0
+                ? 'OMITTED_TOKEN_BUDGET'
+                : 'NONE_MATCHED'
+              : memoryStatus,
+        mode: memoryMode,
+        retrievedCount: includedMemoryCount,
+        retrievalRoundsExecuted: memoryRoundsExecuted,
+        queriesExecuted: memoryQueriesExecuted,
+        rrfK: activeRagConfig.rrfK,
+        reranked: activeRagConfig.useReranker,
+        maxMemoryHits: activeRagConfig.maxMemoryHits,
+        combinedTokenBudget,
+        usedTokens: usedMemoryTokens,
+        usedChars: usedMemoryChars,
+        requesterIntersected: requesterPrincipalId !== workerPrincipalId,
+      };
+
+      strategyMeta['executionRag'] = {
+        status:
+          includedExpCount > 0
+            ? 'USED'
+            : expStatus === 'USED'
+              ? authorizedExperiences.length > 0
+                ? 'OMITTED_TOKEN_BUDGET'
+                : 'NONE_MATCHED'
+              : expStatus,
+        ...(expReason !== undefined ? { reason: expReason } : {}),
+        retrievedCount: includedExpCount,
+        retrievalRoundsExecuted: expRoundsExecuted,
+        queriesExecuted: expQueriesExecuted,
+        rrfK: activeRagConfig.rrfK,
+        reranked: activeRagConfig.useReranker,
+        maxExperienceHits: activeRagConfig.maxExperienceHits,
+        combinedTokenBudget,
+        usedTokens: usedExperienceTokens,
+        usedChars: usedExperienceChars,
+        ...(expIndexVersion !== null ? { indexVersion: expIndexVersion } : {}),
+      };
+
+      strategyMeta['ragContextBudget'] = {
+        contextTokenBudget: activeRagConfig.contextTokenBudget,
+        combinedTokenBudget,
+        memoryTokensUsed: usedMemoryTokens,
+        experienceTokensUsed: usedExperienceTokens,
+        totalRagTokensUsed,
+        memoryChars: usedMemoryChars,
+        experienceChars: usedExperienceChars,
+        combinedChars: usedMemoryChars + usedExperienceChars,
+      };
+
+      if (isPlainRecord(strategyMeta['cognitiveStrategy'])) {
+        strategyMeta['cognitiveStrategy'] = {
+          ...strategyMeta['cognitiveStrategy'],
+          combinedTokenBudget,
+          memoryTokensUsed: usedMemoryTokens,
+          experienceTokensUsed: usedExperienceTokens,
+          totalRagTokensUsed,
+        };
+      }
+
+      if (expStatus === 'UNAVAILABLE') {
+        strategyMeta['ragStatus'] =
+          includedMemoryCount > 0
+            ? `BITEMPORAL_MEMORY(${includedMemoryCount}) / EXEC_RAG_UNAVAILABLE`
+            : 'UNAVAILABLE_NO_EMBEDDING';
+      } else if (expStatus === 'ERROR') {
+        strategyMeta['ragStatus'] = `MEMORY(${includedMemoryCount}) / EXEC_RAG_ERROR`;
+      } else if (expStatus === 'OMITTED_ZERO_CONTEXT_BUDGET') {
+        strategyMeta['ragStatus'] = 'OMITTED_ZERO_CONTEXT_BUDGET';
+      } else {
+        strategyMeta['ragStatus'] = `HYBRID_RAG(mem=${includedMemoryCount}, exp=${includedExpCount})`;
+      }
+    }
+
     return {
       memoryBlock,
       experiencesBlock,
       memorySources,
       strategyMeta,
       effectiveProfiles,
+      appliedCognitiveConfig,
+      reasoningEffortToPass,
+      reasoningEffortForwarded,
     };
   }
 
@@ -7333,6 +9388,7 @@ export class OpcServerBackgroundRuntime {
     tierMinBudgets: Readonly<Record<'T1' | 'T2' | 'T3' | 'T4' | 'T5', bigint | null>>,
     handledStepIds: ReadonlySet<string>,
     errors: string[],
+    stepCounters?: StepTickMutableCounters,
   ): Promise<void> {
     try {
       const orchFields = hasOrchColumns
@@ -7360,12 +9416,17 @@ export class OpcServerBackgroundRuntime {
         : 'NULL::text';
 
       const skipStepIds = Array.from(
-        new Set<string>([...handledStepIds, ...this.#preflightDeferredUntilMs.keys()]),
+        new Set<string>([
+          ...handledStepIds,
+          ...this.#preflightDeferredUntilMs.keys(),
+          ...this.#activeStepIds,
+        ]),
       );
 
       const res = await this.#pool.query<{
         readonly company_id: string;
         readonly task_id: string;
+        readonly task_org_id: string | null;
         readonly step_id: string;
         readonly execution_tier: string;
         readonly step_envelope_id: string | null;
@@ -7383,6 +9444,7 @@ export class OpcServerBackgroundRuntime {
         `SELECT
            s.company_id,
            s.task_id,
+           t.org_id AS task_org_id,
            s.id AS step_id,
            s.execution_tier,
            s.envelope_id AS step_envelope_id,
@@ -7554,21 +9616,321 @@ export class OpcServerBackgroundRuntime {
         }
 
         if (blockedCode !== null && blockedNextAction !== null) {
-          await this.#recordBlockedDiagnostic(true, hasOrchColumns, {
-            companyId: toCompanyId(row.company_id),
-            taskId: row.task_id,
-            stepId: row.step_id,
-            planVersion: row.step_plan_version,
-            selectionReason: '调度前预检未通过',
-            blockedCode,
-            blockedNextAction,
-          });
+          await this.#recordBlockedDiagnostic(
+            true,
+            hasOrchColumns,
+            {
+              companyId: toCompanyId(row.company_id),
+              taskId: row.task_id,
+              stepId: row.step_id,
+              sourceOrgId: row.task_org_id,
+              planVersion: row.step_plan_version,
+              selectionReason: '调度前预检未通过',
+              blockedCode,
+              blockedNextAction,
+            },
+            stepCounters,
+          );
         }
       }
     } catch (err: unknown) {
       errors.push(
         `diagnoseBlockedSteps: ${err instanceof Error ? err.message : String(err)}`,
       );
+    }
+  }
+
+  async #enqueueStepAttentionBestEffort(opts: {
+    readonly companyId: CompanyId;
+    readonly taskId: string;
+    readonly stepId: string;
+    readonly planVersion: number;
+    readonly sourceOrgId?: string | null;
+    readonly kind: 'step_blocked' | 'step_wait';
+    readonly code: string;
+    readonly priority: 'P1' | 'P2';
+    readonly actionIntentId?: string | null;
+    readonly approvalId?: string | null;
+    readonly clarificationId?: string | null;
+    readonly stepCounters?: StepTickMutableCounters;
+  }): Promise<void> {
+    if (!this.#enableAttentionRouting) {
+      return;
+    }
+    const cleanCode = opts.code.trim();
+    if (cleanCode.length === 0) {
+      return;
+    }
+    try {
+      if (!(await this.#checkAttentionItemTable())) {
+        return;
+      }
+      const recipientPrincipalId = await this.#resolveCompanyFounderPrincipal(opts.companyId);
+      if (recipientPrincipalId === null) {
+        return;
+      }
+      const actorPrincipalId = await this.#resolveCompanyGovernanceActor(
+        opts.companyId,
+        'org.request.route',
+      );
+      if (actorPrincipalId === null) {
+        return;
+      }
+
+      const trimmedActionIntentId = opts.actionIntentId?.trim() ?? '';
+      const trimmedApprovalId = opts.approvalId?.trim() ?? '';
+      const trimmedClarificationId = opts.clarificationId?.trim() ?? '';
+
+      let dedupKey: string;
+      let decisionRef: string;
+      if (opts.kind === 'step_wait' && cleanCode === 'WAITING_APPROVAL' && trimmedActionIntentId.length > 0) {
+        dedupKey = `step-wait:${opts.stepId}:WAITING_APPROVAL:${trimmedActionIntentId}`;
+        decisionRef = `action_intent:${trimmedActionIntentId}`;
+      } else if (
+        opts.kind === 'step_wait' &&
+        cleanCode === 'WAITING_CLARIFICATION' &&
+        trimmedClarificationId.length > 0
+      ) {
+        dedupKey = `step-wait:${opts.stepId}:WAITING_CLARIFICATION:${trimmedClarificationId}`;
+        decisionRef = `clarification:${trimmedClarificationId}`;
+      } else if (opts.kind === 'step_blocked') {
+        dedupKey = `step-blocked:${opts.stepId}:${cleanCode}:v${opts.planVersion}`;
+        decisionRef = `step:${opts.stepId}:v${opts.planVersion}`;
+      } else {
+        dedupKey = `step-wait:${opts.stepId}:${cleanCode}:v${opts.planVersion}`;
+        decisionRef = `step:${opts.stepId}:v${opts.planVersion}`;
+      }
+
+      const category =
+        opts.kind === 'step_blocked'
+          ? 'step_blocked'
+          : cleanCode === 'WAITING_APPROVAL'
+            ? 'step_waiting_approval'
+            : 'step_waiting_clarification';
+      const title =
+        opts.kind === 'step_blocked'
+          ? `Step blocked (${cleanCode}) [v${opts.planVersion}]`
+          : cleanCode === 'WAITING_APPROVAL'
+            ? `Step waiting for Founder approval [v${opts.planVersion}]`
+            : `Step waiting for Founder clarification [v${opts.planVersion}]`;
+      const recommendation =
+        opts.kind === 'step_blocked'
+          ? `Review blocked step ${opts.stepId} (${cleanCode}) and resolve prerequisites or replan.`
+          : cleanCode === 'WAITING_APPROVAL'
+            ? `Review and approve or reject the pending controlled action for step ${opts.stepId}.`
+            : `Answer the open clarification request for step ${opts.stepId} to resume execution.`;
+      const params: Record<string, unknown> = {
+        kind: opts.kind,
+        code: cleanCode,
+        taskId: opts.taskId,
+        stepId: opts.stepId,
+        planVersion: opts.planVersion,
+        ...(trimmedActionIntentId.length > 0 ? { actionIntentId: trimmedActionIntentId } : {}),
+        ...(trimmedApprovalId.length > 0 ? { approvalId: trimmedApprovalId } : {}),
+        ...(trimmedClarificationId.length > 0 ? { clarificationId: trimmedClarificationId } : {}),
+      };
+      const sourceOrgId =
+        opts.sourceOrgId !== undefined && opts.sourceOrgId !== null
+          ? toOrgId(opts.sourceOrgId)
+          : null;
+
+      const res = await enqueueAttentionItem(this.#bus, {
+        companyId: opts.companyId,
+        actorPrincipalId,
+        idempotencyKey: `bg-attn:${recipientPrincipalId}:${dedupKey}`,
+        recipientPrincipalId,
+        sourceOrgId,
+        category,
+        priority: opts.priority,
+        decisionRef,
+        params,
+        dedupKey,
+        title,
+        evidence: params,
+        options:
+          opts.kind === 'step_wait' && cleanCode === 'WAITING_APPROVAL'
+            ? ['approve', 'reject']
+            : ['inspect', 'resolve'],
+        recommendation,
+        ignoredConsequence: 'Step execution remains paused until Founder action is taken.',
+        humanMinutesEstimate: opts.priority === 'P1' ? 5 : 2,
+        defaultAuthorizedBehavior: 'WAIT',
+      });
+      if (!res.replayed && !res.result.duplicate && opts.stepCounters !== undefined) {
+        opts.stepCounters.enqueuedAttentionItems += 1;
+      }
+    } catch {
+      // Fail-safe: Founder Attention routing must never disrupt step execution or diagnostics.
+    }
+  }
+
+  async #enqueueVerificationAttentionBestEffort(opts: {
+    readonly companyId: CompanyId;
+    readonly taskId: string;
+    readonly stepId: string;
+    readonly stepResultId: string;
+    readonly sourceOrgId?: string | null;
+    readonly verificationTier: string;
+    readonly rubricChecks: readonly AutomatedAcceptanceCheck[];
+    readonly stepCounters?: StepTickMutableCounters;
+  }): Promise<void> {
+    if (!this.#enableAttentionRouting) {
+      return;
+    }
+    const cleanStepResultId = opts.stepResultId.trim();
+    const cleanVerificationTier = opts.verificationTier.trim();
+    if (cleanStepResultId.length === 0 || cleanVerificationTier.length === 0) {
+      return;
+    }
+    try {
+      if (!(await this.#checkAttentionItemTable())) {
+        return;
+      }
+      const recipientPrincipalId = await this.#resolveCompanyFounderPrincipal(opts.companyId);
+      if (recipientPrincipalId === null) {
+        return;
+      }
+      const actorPrincipalId = await this.#resolveCompanyGovernanceActor(
+        opts.companyId,
+        'org.request.route',
+      );
+      if (actorPrincipalId === null) {
+        return;
+      }
+
+      const dedupKey = `step-verify:${opts.stepId}:${cleanStepResultId}`;
+      const decisionRef = `step_result:${cleanStepResultId}`;
+      const params: Record<string, unknown> = {
+        stepId: opts.stepId,
+        taskId: opts.taskId,
+        stepResultId: cleanStepResultId,
+        verificationTier: cleanVerificationTier,
+        verifierCommand: 'VerifyStep',
+        rubricChecks: opts.rubricChecks,
+      };
+      const sourceOrgId =
+        opts.sourceOrgId !== undefined && opts.sourceOrgId !== null
+          ? toOrgId(opts.sourceOrgId)
+          : null;
+
+      const res = await enqueueAttentionItem(this.#bus, {
+        companyId: opts.companyId,
+        actorPrincipalId,
+        idempotencyKey: `bg-attn:${recipientPrincipalId}:${dedupKey}`,
+        recipientPrincipalId,
+        sourceOrgId,
+        category: 'verification_handoff',
+        priority: 'P2',
+        decisionRef,
+        params,
+        dedupKey,
+        title: `Independent verification required (${cleanVerificationTier}) for step ${opts.stepId}`,
+        evidence: params,
+        options: ['VerifyStep:PASS', 'VerifyStep:RETRY', 'VerifyStep:FAIL'],
+        recommendation: `Review step result ${cleanStepResultId} under verification tier "${cleanVerificationTier}" and execute VerifyStep as an independent verifier (SoD).`,
+        ignoredConsequence: 'Step remains in VERIFYING until an independent verifier completes VerifyStep.',
+        humanMinutesEstimate: 3,
+        defaultAuthorizedBehavior: 'WAIT',
+      });
+      if (!res.replayed && !res.result.duplicate && opts.stepCounters !== undefined) {
+        opts.stepCounters.enqueuedAttentionItems += 1;
+      }
+    } catch {
+      // Fail-safe: Verification Attention routing must never disrupt step completion or diagnostics.
+    }
+  }
+
+  async #recordCanaryTelemetryBestEffort(opts: {
+    readonly companyId: CompanyId;
+    readonly stepId: string;
+    readonly runId: string | null;
+    readonly releaseBinding: VerifiedReleaseExecutionBinding | null;
+    readonly succeeded: boolean;
+    readonly incrementalCostMicroUsd: bigint;
+    readonly reason: string;
+    readonly stepCounters: StepTickMutableCounters;
+  }): Promise<void> {
+    if (
+      !this.#enableCanaryTelemetryWriteback ||
+      opts.releaseBinding === null ||
+      opts.releaseBinding.selectedTarget !== 'CANDIDATE' ||
+      opts.releaseBinding.rolloutId === null
+    ) {
+      return;
+    }
+    try {
+      if (!(await this.#checkCanaryRolloutTable())) {
+        return;
+      }
+      const rolloutIdStr = opts.releaseBinding.rolloutId;
+      const rolloutRes = await this.#pool.query<{
+        readonly status: string;
+        readonly proposal_status: string;
+      }>(
+        `SELECT
+           crs.status,
+           scp.status AS proposal_status
+         FROM opc.canary_rollout_state crs
+         JOIN opc.system_change_proposal scp
+           ON scp.company_id = crs.company_id
+          AND scp.id = crs.proposal_id
+         WHERE crs.company_id = $1
+           AND crs.id = $2
+         LIMIT 1`,
+        [opts.companyId, rolloutIdStr],
+      );
+      const row = rolloutRes.rows[0];
+      if (row === undefined) {
+        return;
+      }
+      if (
+        row.status !== 'CANARY_ACTIVE' &&
+        row.status !== 'EXPANDING' &&
+        row.status !== 'PROMOTED'
+      ) {
+        return;
+      }
+      if (
+        row.proposal_status === 'REJECTED' ||
+        row.proposal_status === 'QUARANTINED' ||
+        row.proposal_status === 'ROLLED_BACK'
+      ) {
+        return;
+      }
+
+      const actorPrincipalId = await this.#resolveCompanyGovernanceActor(
+        opts.companyId,
+        'org.request.route',
+      );
+      if (actorPrincipalId === null) {
+        return;
+      }
+
+      const incCost = nonNegativeMicroUsd(
+        opts.incrementalCostMicroUsd >= 0n ? opts.incrementalCostMicroUsd : 0n,
+      );
+      const res = await recordCanaryTelemetryAndGuard(this.#bus, {
+        companyId: opts.companyId,
+        actorPrincipalId,
+        idempotencyKey: `bg-canary-tel:${rolloutIdStr}:${opts.stepId}:${opts.runId ?? randomUUID()}:${opts.succeeded ? 'ok' : 'fail'}`,
+        rolloutId: toCanaryRolloutId(rolloutIdStr),
+        // F-006 HARD INVARIANT: atomic telemetry-only writeback (derives currentTrafficBps under FOR UPDATE lock; never expands or overrides reductions)
+        telemetryOnly: true,
+        sampleSize: 1,
+        observedPasses: opts.succeeded ? 1 : 0,
+        unknownCount: 0,
+        errorBudgetRemainingBps: opts.succeeded ? 1_000 : 0,
+        sloBreached: !opts.succeeded,
+        securityAlert: false,
+        qualityRegression: !opts.succeeded,
+        incrementalCostMicroUsd: incCost,
+        reason: opts.reason,
+      });
+      if (!res.replayed) {
+        opts.stepCounters.recordedCanaryTelemetry += 1;
+      }
+    } catch {
+      // Best-effort: telemetry writeback failure must never mask step execution outcome.
     }
   }
 
@@ -7579,6 +9941,7 @@ export class OpcServerBackgroundRuntime {
       readonly companyId: CompanyId;
       readonly taskId: string;
       readonly stepId: string;
+      readonly sourceOrgId?: string | null;
       readonly runId?: string | null;
       readonly planVersion: number;
       readonly executorPrincipalId?: string | null;
@@ -7591,6 +9954,7 @@ export class OpcServerBackgroundRuntime {
       readonly sources?: readonly StepSourceEntry[];
       readonly limitations?: readonly string[];
     },
+    stepCounters?: StepTickMutableCounters,
   ): Promise<void> {
     if (hasDiagnosticTable) {
       await this.#upsertStepDiagnostic({
@@ -7622,6 +9986,28 @@ export class OpcServerBackgroundRuntime {
            AND blocked_reason IS DISTINCT FROM $3`,
         [input.companyId, input.stepId, blockedReason],
       );
+    }
+    if (input.blockedCode.trim().length > 0) {
+      const priority: 'P1' | 'P2' =
+        input.blockedCode === 'CANARY_SCOPE_HALTED' ||
+        input.blockedCode === 'BUDGET_INSUFFICIENT' ||
+        input.blockedCode === 'HALTED_LOOP' ||
+        input.blockedCode === 'HALTED_MAX_ITERATIONS' ||
+        input.blockedCode === 'EXECUTION_FAILED' ||
+        input.blockedCode === 'ORCHESTRATION_PERMISSION_MISSING'
+          ? 'P1'
+          : 'P2';
+      await this.#enqueueStepAttentionBestEffort({
+        companyId: input.companyId,
+        taskId: input.taskId,
+        stepId: input.stepId,
+        planVersion: input.planVersion,
+        ...(input.sourceOrgId !== undefined ? { sourceOrgId: input.sourceOrgId } : {}),
+        kind: 'step_blocked',
+        code: input.blockedCode,
+        priority,
+        ...(stepCounters !== undefined ? { stepCounters } : {}),
+      });
     }
   }
 

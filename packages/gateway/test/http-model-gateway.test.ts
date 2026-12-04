@@ -7,9 +7,14 @@ import {
   MAGPIE_CODEX_MODELS,
   buildPricingMapFromCatalog,
   fetchOpenAiModelsCatalog,
+  type ModelCatalogEntry,
   type ModelGatewayPort,
   type ModelStreamEvent,
 } from '../src/index.js';
+import {
+  createProductionServerDepsFromEnv,
+  type ProductionServerEnvOverrides,
+} from '../../../apps/server/src/index.js';
 
 interface RecordedHttpRequest {
   readonly method: string | undefined;
@@ -531,9 +536,284 @@ describe('HttpModelGateway', () => {
 
     const byId = new Map(fetchedCatalog.map((m) => [m.modelId, m]));
     expect(byId.get('codex/gpt-6.2-sol')?.supportsVision).toBe(true);
+    expect(byId.get('codex/gpt-6.2-sol')?.supportsReasoningEffort).toBe(true);
     expect(byId.get('codex/gpt-6.2-sol')?.maxImageInputTokensEstimate).toBe(1_500);
     expect(byId.get('custom/vision-modalities')?.supportsVision).toBe(true);
+    expect(byId.get('custom/vision-modalities')?.supportsReasoningEffort).toBeUndefined();
     expect(byId.get('custom/vision-arch')?.supportsVision).toBe(true);
     expect(byId.get('custom/text-only')?.supportsVision).toBeUndefined();
+    expect(byId.get('custom/text-only')?.supportsReasoningEffort).toBeUndefined();
+  });
+
+  it('defaults supportsReasoningEffort fail-closed to false, honors explicit opt-in, and omits "none" (F-008)', async () => {
+    const server = await startLoopbackServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+      res.write('data: {"id":"1","choices":[{"delta":{"content":"ok"}}]}\n\n');
+      res.write(
+        'data: {"id":"2","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}\n\n',
+      );
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+    activeClose = server.close;
+
+    const pricingByModel = {
+      'ordinary-model': {
+        inputMicroUsdPerMillion: 1_000_000n,
+        outputMicroUsdPerMillion: 2_000_000n,
+      },
+    };
+
+    // Default (omitted supportsReasoningEffort) MUST fail closed to false
+    const defaultGateway = new HttpModelGateway({
+      baseUrl: server.baseUrl,
+      defaultModel: 'ordinary-model',
+      pricingByModel,
+    });
+    expect(defaultGateway.describe().supportsReasoningEffort).toBe(false);
+    expect(defaultGateway.listModels().every((m) => m.supportsReasoningEffort === false)).toBe(
+      true,
+    );
+
+    for await (const _ev of defaultGateway.invokeStream({
+      requestId: 'req-reason-default-omitted',
+      messages: [{ role: 'user', content: 'ordinary model should not receive reasoning_effort' }],
+      reasoningEffort: 'high',
+    })) {
+      // consume
+    }
+    const payloadDefault = JSON.parse(server.requests[0]!.bodyText) as Record<string, unknown>;
+    expect('reasoning_effort' in payloadDefault).toBe(false);
+
+    // Explicit supportsReasoningEffort: true opt-in forwards trimmed reasoning_effort, still omitting "none"
+    const enabledGateway = new HttpModelGateway({
+      baseUrl: server.baseUrl,
+      defaultModel: 'ordinary-model',
+      pricingByModel,
+      supportsReasoningEffort: true,
+    });
+    expect(enabledGateway.describe().supportsReasoningEffort).toBe(true);
+    expect(enabledGateway.listModels().every((m) => m.supportsReasoningEffort === true)).toBe(true);
+
+    for await (const _ev of enabledGateway.invokeStream({
+      requestId: 'req-reason-high',
+      messages: [{ role: 'user', content: 'solve deeply' }],
+      reasoningEffort: '  high  ',
+    })) {
+      // consume
+    }
+    const payloadHigh = JSON.parse(server.requests[1]!.bodyText) as Record<string, unknown>;
+    expect(payloadHigh['reasoning_effort']).toBe('high');
+
+    for await (const _ev of enabledGateway.invokeStream({
+      requestId: 'req-reason-none',
+      messages: [{ role: 'user', content: 'skip reasoning' }],
+      reasoningEffort: 'none',
+    })) {
+      // consume
+    }
+    const payloadNone = JSON.parse(server.requests[2]!.bodyText) as Record<string, unknown>;
+    expect('reasoning_effort' in payloadNone).toBe(false);
+
+    for await (const _ev of enabledGateway.invokeStream({
+      requestId: 'req-reason-none-case',
+      messages: [{ role: 'user', content: 'skip reasoning upper' }],
+      reasoningEffort: ' NONE ',
+    })) {
+      // consume
+    }
+    const payloadNoneUpper = JSON.parse(server.requests[3]!.bodyText) as Record<string, unknown>;
+    expect('reasoning_effort' in payloadNoneUpper).toBe(false);
+
+    // Explicit supportsReasoningEffort: false omits reasoning_effort
+    const disabledGateway = new HttpModelGateway({
+      baseUrl: server.baseUrl,
+      defaultModel: 'ordinary-model',
+      pricingByModel,
+      supportsReasoningEffort: false,
+    });
+    expect(disabledGateway.describe().supportsReasoningEffort).toBe(false);
+    expect(disabledGateway.listModels().every((m) => m.supportsReasoningEffort === false)).toBe(
+      true,
+    );
+
+    for await (const _ev of disabledGateway.invokeStream({
+      requestId: 'req-reason-disabled',
+      messages: [{ role: 'user', content: 'unsupported adapter' }],
+      reasoningEffort: 'high',
+    })) {
+      // consume
+    }
+    const payloadDisabled = JSON.parse(server.requests[4]!.bodyText) as Record<string, unknown>;
+    expect('reasoning_effort' in payloadDisabled).toBe(false);
+  });
+
+  it('enforces per-model supportsReasoningEffort in mixed catalogs directly and via OPC_MODEL_CATALOG_JSON (F-008)', async () => {
+    const server = await startLoopbackServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+      res.write('data: {"id":"1","choices":[{"delta":{"content":"ok"}}]}\n\n');
+      res.write(
+        'data: {"id":"2","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}\n\n',
+      );
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+    activeClose = server.close;
+
+    const mixedModels: readonly ModelCatalogEntry[] = [
+      {
+        modelId: 'reasoning-pro',
+        displayName: 'Reasoning Pro',
+        providerId: 'mixed-gw',
+        pricing: {
+          inputMicroUsdPerMillion: 2_000_000n,
+          outputMicroUsdPerMillion: 10_000_000n,
+        },
+        maxContextTokens: 200_000,
+        maxOutputTokens: 32_768,
+        supportsStreaming: true,
+        supportsToolCalls: true,
+        supportsJsonMode: true,
+        supportsReasoningEffort: true,
+        supportedTiers: ['T3', 'T4'],
+        qualityScore: 95,
+        expectedLatencyMs: 900,
+        expectedModelCostMicroUsd: nonNegativeMicroUsd(40_000n),
+      },
+      {
+        modelId: 'ordinary-chat',
+        displayName: 'Ordinary Chat',
+        providerId: 'mixed-gw',
+        pricing: {
+          inputMicroUsdPerMillion: 500_000n,
+          outputMicroUsdPerMillion: 1_500_000n,
+        },
+        maxContextTokens: 128_000,
+        maxOutputTokens: 16_384,
+        supportsStreaming: true,
+        supportsToolCalls: true,
+        supportsJsonMode: true,
+        // supportsReasoningEffort intentionally omitted -> must default fail-closed to false
+        supportedTiers: ['T1', 'T2'],
+        qualityScore: 84,
+        expectedLatencyMs: 400,
+        expectedModelCostMicroUsd: nonNegativeMicroUsd(8_000n),
+      },
+    ];
+
+    const directGateway = new HttpModelGateway({
+      baseUrl: server.baseUrl,
+      providerId: 'mixed-gw',
+      defaultModel: 'ordinary-chat',
+      pricingByModel: buildPricingMapFromCatalog(mixedModels),
+      models: mixedModels,
+    });
+
+    expect(directGateway.describe().modelId).toBe('ordinary-chat');
+    expect(directGateway.describe().supportsReasoningEffort).toBe(false);
+    const directCapsById = new Map(directGateway.listModels().map((m) => [m.modelId, m]));
+    expect(directCapsById.get('reasoning-pro')?.supportsReasoningEffort).toBe(true);
+    expect(directCapsById.get('ordinary-chat')?.supportsReasoningEffort).toBe(false);
+
+    for await (const _ev of directGateway.invokeStream({
+      requestId: 'req-direct-reasoning',
+      model: 'reasoning-pro',
+      messages: [{ role: 'user', content: 'prove theorem' }],
+      reasoningEffort: 'high',
+    })) {
+      // consume
+    }
+    const directReasoningBody = JSON.parse(server.requests[0]!.bodyText) as Record<string, unknown>;
+    expect(directReasoningBody['model']).toBe('reasoning-pro');
+    expect(directReasoningBody['reasoning_effort']).toBe('high');
+
+    for await (const _ev of directGateway.invokeStream({
+      requestId: 'req-direct-ordinary',
+      model: 'ordinary-chat',
+      messages: [{ role: 'user', content: 'quick summary' }],
+      reasoningEffort: 'high',
+    })) {
+      // consume
+    }
+    const directOrdinaryBody = JSON.parse(server.requests[1]!.bodyText) as Record<string, unknown>;
+    expect(directOrdinaryBody['model']).toBe('ordinary-chat');
+    expect('reasoning_effort' in directOrdinaryBody).toBe(false);
+
+    // End-to-end OPC_MODEL_CATALOG_JSON wiring via createProductionServerDepsFromEnv
+    const dummyPool = {} as NonNullable<ProductionServerEnvOverrides['pool']>;
+    const deps = createProductionServerDepsFromEnv(
+      {
+        OPC_DISABLE_DOCKER: '1',
+        OPC_MODEL_BASE_URL: server.baseUrl,
+        OPC_MODEL_DEFAULT: 'ordinary-env-model',
+        OPC_MODEL_CATALOG_JSON: JSON.stringify([
+          {
+            modelId: 'reasoning-env-model',
+            displayName: 'Reasoning Env',
+            inputMicroUsdPerMillion: '2000000',
+            outputMicroUsdPerMillion: '10000000',
+            supportsReasoningEffort: true,
+            supportedTiers: ['T3', 'T4'],
+          },
+          {
+            modelId: 'ordinary-env-model',
+            displayName: 'Ordinary Env',
+            inputMicroUsdPerMillion: '500000',
+            outputMicroUsdPerMillion: '1500000',
+            supportedTiers: ['T1', 'T2'],
+          },
+        ]),
+      },
+      { pool: dummyPool, autoStartWorkers: false },
+    );
+
+    expect(deps.modelGateway).toBeDefined();
+    const envGateway = deps.modelGateway!;
+    expect(envGateway.describe().modelId).toBe('ordinary-env-model');
+    expect(envGateway.describe().supportsReasoningEffort).toBe(false);
+    const envCapsById = new Map(envGateway.listModels!().map((m) => [m.modelId, m]));
+    expect(envCapsById.get('reasoning-env-model')?.supportsReasoningEffort).toBe(true);
+    expect(envCapsById.get('ordinary-env-model')?.supportsReasoningEffort).toBe(false);
+
+    for await (const _ev of envGateway.invokeStream({
+      requestId: 'req-env-reasoning',
+      model: 'reasoning-env-model',
+      messages: [{ role: 'user', content: 'deep plan' }],
+      reasoningEffort: 'high',
+    })) {
+      // consume
+    }
+    const envReasoningBody = JSON.parse(server.requests[2]!.bodyText) as Record<string, unknown>;
+    expect(envReasoningBody['model']).toBe('reasoning-env-model');
+    expect(envReasoningBody['reasoning_effort']).toBe('high');
+
+    for await (const _ev of envGateway.invokeStream({
+      requestId: 'req-env-ordinary',
+      model: 'ordinary-env-model',
+      messages: [{ role: 'user', content: 'standard chat' }],
+      reasoningEffort: 'high',
+    })) {
+      // consume
+    }
+    const envOrdinaryBody = JSON.parse(server.requests[3]!.bodyText) as Record<string, unknown>;
+    expect(envOrdinaryBody['model']).toBe('ordinary-env-model');
+    expect('reasoning_effort' in envOrdinaryBody).toBe(false);
+
+    // Invalid non-boolean supportsReasoningEffort in OPC_MODEL_CATALOG_JSON fails closed
+    expect(() =>
+      createProductionServerDepsFromEnv(
+        {
+          OPC_DISABLE_DOCKER: '1',
+          OPC_MODEL_BASE_URL: server.baseUrl,
+          OPC_MODEL_CATALOG_JSON: JSON.stringify([
+            {
+              modelId: 'bad-flag-model',
+              supportsReasoningEffort: 'true',
+            },
+          ]),
+        },
+        { pool: dummyPool, autoStartWorkers: false },
+      ),
+    ).toThrow(/supportsReasoningEffort/);
   });
 });
