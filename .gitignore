@@ -9,6 +9,8 @@ dist/
 # Test & coverage
 coverage/
 .vitest/
+test-results/
+playwright-report/
 
 # Environment & local secrets
 .env

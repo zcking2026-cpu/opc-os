@@ -464,14 +464,14 @@
 }
 
 .ops-page .btn-emerald {
-  background: var(--ds-success);
-  border-color: var(--ds-success);
+  background: var(--ds-success-solid);
+  border-color: var(--ds-success-solid);
   color: var(--ds-text-inverse);
 }
 
 .ops-page .btn-emerald:hover:not(:disabled) {
-  background: var(--ds-success-hover);
-  border-color: var(--ds-success-hover);
+  background: var(--ds-success-solid-hover);
+  border-color: var(--ds-success-solid-hover);
 }
 
 .ops-page .btn-sm {

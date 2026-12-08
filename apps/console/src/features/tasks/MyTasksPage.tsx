@@ -169,9 +169,11 @@ export function MyTasksPage({ filter: propFilter }: MyTasksPageProps) {
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [sortBy, setSortBy] = useState<TaskSortKey>('updated_desc');
   const [jumpPanelOpen, setJumpPanelOpen] = useState<boolean>(false);
+  const [archivePanelOpen, setArchivePanelOpen] = useState<boolean>(false);
   const [jumpTaskId, setJumpTaskId] = useState<string>('');
   const [jumpError, setJumpError] = useState<string | null>(null);
   const jumpPanelRef = useRef<HTMLDivElement | null>(null);
+  const archiveToggleBtnRef = useRef<HTMLButtonElement | null>(null);
 
   // Full-archive paginated thread search state (Audit 2 F-001)
   const [archiveQueryInput, setArchiveQueryInput] = useState<string>('');
@@ -559,16 +561,29 @@ export function MyTasksPage({ filter: propFilter }: MyTasksPageProps) {
     <section className="tasks-controls-card" aria-label="跨全量任务会话分页检索">
       <div className="td-section-header">
         <div>
-          <h2 className="td-section-title">跨全量任务会话分页检索</h2>
+          <h2 className="td-section-title">历史全量任务检索</h2>
           <p className="tasks-jump-hint">
-            支持按标题或目标关键词检索超出前 100 项快照范围的全部历史任务并分页加载（每页 20 项）。
+            按标题或目标关键词检索全部历史任务会话并分页浏览（每页 20 项）。
           </p>
         </div>
-        {archiveSearched && !archiveLoading && (
-          <span className="td-section-meta">
-            共匹配 {archiveTotal} 项 · 已加载 {archiveItems.length} 项
-          </span>
-        )}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--ds-space-2)' }}>
+          {archiveSearched && !archiveLoading && (
+            <span className="td-section-meta">
+              共匹配 {archiveTotal} 项 · 已加载 {archiveItems.length} 项
+            </span>
+          )}
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={() => {
+              setArchivePanelOpen(false);
+              archiveToggleBtnRef.current?.focus();
+            }}
+          >
+            收起
+          </Button>
+        </div>
       </div>
 
       <form className="tasks-jump-form" onSubmit={handleArchiveSubmit} noValidate>
@@ -799,7 +814,7 @@ export function MyTasksPage({ filter: propFilter }: MyTasksPageProps) {
                   当前展示按优先级与创建时间排序的前 100 项任务
                 </span>
                 <span>
-                  如需查看超出当前快照范围的历史或低优先级任务，可通过「按任务 ID 直达」或下方「跨全量任务会话分页检索」查找并打开对应任务详情。
+                  如需查看更早或其余历史任务，可点击下方工具栏中的「历史全量检索」或「按任务 ID 直达」查找并打开对应任务详情。
                 </span>
               </div>
               <div className="tasks-notice-actions">
@@ -883,6 +898,15 @@ export function MyTasksPage({ filter: propFilter }: MyTasksPageProps) {
 
               <div className="tasks-toolbar-extra">
                 <Button
+                  ref={archiveToggleBtnRef}
+                  variant={archivePanelOpen ? 'primary' : 'secondary'}
+                  size="md"
+                  aria-expanded={archivePanelOpen}
+                  onClick={() => setArchivePanelOpen((prev) => !prev)}
+                >
+                  历史全量检索
+                </Button>
+                <Button
                   variant={jumpPanelOpen ? 'primary' : 'secondary'}
                   size="md"
                   aria-expanded={jumpPanelOpen}
@@ -932,7 +956,7 @@ export function MyTasksPage({ filter: propFilter }: MyTasksPageProps) {
             )}
           </section>
 
-          {archiveSearchSection}
+          {archivePanelOpen && archiveSearchSection}
 
           <div className="tasks-result-meta">
             <span>

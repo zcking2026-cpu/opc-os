@@ -459,17 +459,17 @@ export function OpsAgentsOrgPage() {
     () => [
       {
         id: 'org',
-        label: 'Organization & Services',
+        label: '组织架构与服务 (Organization & Services)',
         count: orgTree?.nodes.length ?? 0,
       },
       {
         id: 'hr',
-        label: 'HR & Lifecycle',
+        label: '智能体招聘与生命周期 (HR & Lifecycle)',
         count: blueprints.length + manifests.length,
       },
       {
         id: 'routes',
-        label: 'Routes & Handoffs',
+        label: '跨部门路由与交接 (Routes & Handoffs)',
         count: orgRoutes.length + handoffs.length + mailbox.length,
       },
     ],
@@ -490,14 +490,13 @@ export function OpsAgentsOrgPage() {
       <div className="ops-page-header">
         <div className="ops-page-heading">
           <div className="ops-page-title-row">
-            <h2 className="ops-page-title">Agent &amp; Organization</h2>
+            <h2 className="ops-page-title">智能体与组织架构</h2>
             <Badge tone="info" size="sm">
-              {orgTree?.nodes.length ?? 0} Orgs · {services.length} Services
+              {orgTree?.nodes.length ?? 0} 个部门 · {services.length} 项服务契约
             </Badge>
           </div>
           <p className="ops-page-subtitle">
-            Manage organizational hierarchy, service contracts, agent blueprints &amp; lifecycle
-            gates, and inter-organization routes &amp; handoffs.
+            管理 AI 组织层级、部门服务契约、智能体蓝图与生命周期门控，以及跨部门路由与任务交接。
           </p>
         </div>
         <div className="ops-page-actions">
@@ -507,7 +506,7 @@ export function OpsAgentsOrgPage() {
             loading={loading}
             onClick={() => void loadCategoryData()}
           >
-            Reload Category
+            刷新视图
           </Button>
         </div>
       </div>

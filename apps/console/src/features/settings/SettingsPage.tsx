@@ -611,21 +611,28 @@ export function SettingsPage() {
               )}
             </div>
           </div>
-
-          <div className="settings-kv-item">
-            <span className="settings-kv-label">主体标识（Principal ID）</span>
-            <span className="settings-kv-value settings-kv-value--mono">
-              {session?.principalId ?? '—'}
-            </span>
-          </div>
-
-          <div className="settings-kv-item">
-            <span className="settings-kv-label">工作空间 ID</span>
-            <span className="settings-kv-value settings-kv-value--mono">
-              {overview?.company.companyId ?? session?.companyId ?? '—'}
-            </span>
-          </div>
         </div>
+
+        <details style={{ marginTop: 'var(--ds-space-3)' }}>
+          <summary className="settings-kv-label" style={{ cursor: 'pointer' }}>
+            查看技术标识（账号与工作空间 ID）
+          </summary>
+          <div className="settings-kv-grid" style={{ marginTop: 'var(--ds-space-2)' }}>
+            <div className="settings-kv-item">
+              <span className="settings-kv-label">主体标识（Principal ID）</span>
+              <span className="settings-kv-value settings-kv-value--mono">
+                {session?.principalId ?? '—'}
+              </span>
+            </div>
+
+            <div className="settings-kv-item">
+              <span className="settings-kv-label">工作空间 ID</span>
+              <span className="settings-kv-value settings-kv-value--mono">
+                {overview?.company.companyId ?? session?.companyId ?? '—'}
+              </span>
+            </div>
+          </div>
+        </details>
 
         <p className="settings-note">
           个人身份、名称及工作空间隶属关系由租户管理员或服务端 CLI 统一维护，控制台中不支持直接编辑。

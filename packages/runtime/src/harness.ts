@@ -253,6 +253,19 @@ export interface KernelReleaseOrObserveTicketResult {
   readonly state: RequestTicketState;
 }
 
+export interface KernelCancelQueuedTicketInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly idempotencyKey: string;
+  readonly ticketId: TicketId;
+  readonly reason?: string;
+}
+
+export interface KernelCancelQueuedTicketResult {
+  readonly ticketId: TicketId;
+  readonly state: RequestTicketState;
+}
+
 export interface KernelPrepareActionInput {
   readonly companyId: CompanyId;
   readonly actorPrincipalId: PrincipalId;
@@ -463,6 +476,9 @@ export interface RuntimeKernelPort {
   releaseOrObserveTicket(
     input: KernelReleaseOrObserveTicketInput,
   ): Promise<KernelReleaseOrObserveTicketResult>;
+  cancelQueuedTicket?: (
+    input: KernelCancelQueuedTicketInput,
+  ) => Promise<KernelCancelQueuedTicketResult>;
   prepareAction(input: KernelPrepareActionInput): Promise<KernelPrepareActionResult>;
   getActionIntent?: (input: KernelGetActionIntentInput) => Promise<KernelActionIntentView>;
   commitAction?: (input: KernelCommitActionInput) => Promise<KernelCommitActionResult>;
@@ -561,6 +577,7 @@ export interface HarnessCheckpointState {
   readonly totalToolCostMicroUsd: string;
   readonly modelCalls: number;
   readonly pendingQuotaTicketId: TicketId | null;
+  readonly pendingQuotaTicketTokens?: number | null;
   readonly submittedArtifact: RecordedCheckpointArtifact | null;
   readonly checkpointSeq: number;
   readonly slotSeq: number;
@@ -575,6 +592,19 @@ export interface HarnessMcpGatewayPort extends McpGatewayPort {
   readonly managesOwnLeaseKeepalive?: ((toolName: string) => boolean) | undefined;
 }
 
+export interface HarnessPrepareModelRequestInput {
+  readonly requestId: string;
+  readonly modelId: string;
+  readonly messages: readonly ModelMessage[];
+  readonly requestedTokens: number;
+  readonly maxOutputTokens: number;
+}
+
+export interface HarnessPreparedModelRequest {
+  readonly messages: readonly ModelMessage[];
+  readonly additionalInputTokens?: number;
+}
+
 /**
  * Dependencies injected into `AgentHarness`.
  */
@@ -586,6 +616,9 @@ export interface AgentHarnessOptions {
   readonly actionAdapter?: ExternalActionAdapterPort;
   readonly unattendedActionCapabilities?: ReadonlySet<string> | readonly string[];
   readonly blockUnconfiguredOutboundDispatch?: boolean;
+  readonly prepareModelRequest?: (
+    input: HarnessPrepareModelRequestInput,
+  ) => HarnessPreparedModelRequest;
 }
 
 /**
@@ -744,6 +777,7 @@ interface MutableLoopContext {
   totalModelCost: bigint;
   totalToolCost: bigint;
   pendingQuotaTicketId: TicketId | null;
+  pendingQuotaTicketTokens: number | null;
   submittedArtifact: RecordedCheckpointArtifact | null;
   checkpointSeq: number;
   slotSeq: number;
@@ -751,7 +785,12 @@ interface MutableLoopContext {
 }
 
 type QuotaInvokeOutcome =
-  | { readonly kind: 'queued'; readonly ticketId: TicketId; readonly expiresAtIso: string }
+  | {
+      readonly kind: 'queued';
+      readonly ticketId: TicketId;
+      readonly expiresAtIso: string;
+      readonly reservedTokens: number;
+    }
   | { readonly kind: 'aborted' }
   | { readonly kind: 'ok'; readonly text: string };
 
@@ -761,6 +800,11 @@ const DEFAULT_OUTPUT_RESERVE_TOKENS = 1024;
 const REJECTED_OR_TERMINATED_APPROVAL_STATUSES: ReadonlySet<string> = new Set([
   'REVOKED',
   'REJECTED',
+  'EXPIRED',
+]);
+const TERMINAL_TICKET_STATES: ReadonlySet<RequestTicketState> = new Set<RequestTicketState>([
+  'RELEASED',
+  'CANCELLED',
   'EXPIRED',
 ]);
 
@@ -886,6 +930,14 @@ function restoreCheckpointState(
       ? (rawPayload['pendingQuotaTicketId'] as TicketId)
       : null;
 
+  const rawPendingTokens = rawPayload['pendingQuotaTicketTokens'];
+  const pendingQuotaTicketTokens =
+    typeof rawPendingTokens === 'number' &&
+    Number.isInteger(rawPendingTokens) &&
+    rawPendingTokens >= 0
+      ? rawPendingTokens
+      : null;
+
   return {
     schemaVersion: 1,
     iteration,
@@ -898,6 +950,7 @@ function restoreCheckpointState(
     totalToolCostMicroUsd: parseMicroUsdField(rawPayload['totalToolCostMicroUsd']).toString(),
     modelCalls,
     pendingQuotaTicketId,
+    pendingQuotaTicketTokens,
     submittedArtifact: rawSubmitted,
     checkpointSeq: Math.max(loadedDbSeqNo, parseNonNegativeInt(rawPayload['checkpointSeq'])),
     slotSeq: parseNonNegativeInt(rawPayload['slotSeq']),
@@ -973,6 +1026,7 @@ export class AgentHarness {
   readonly #actionAdapter: ExternalActionAdapterPort | undefined;
   readonly #unattendedActionCapabilities: ReadonlySet<string>;
   readonly #blockUnconfiguredOutboundDispatch: boolean;
+  readonly #prepareModelRequest: AgentHarnessOptions['prepareModelRequest'];
 
   constructor(deps: AgentHarnessOptions) {
     this.#kernel = deps.kernel;
@@ -984,6 +1038,7 @@ export class AgentHarness {
       deps.unattendedActionCapabilities,
     );
     this.#blockUnconfiguredOutboundDispatch = deps.blockUnconfiguredOutboundDispatch ?? false;
+    this.#prepareModelRequest = deps.prepareModelRequest;
   }
 
   #isUnattendedActionAllowed(capabilityRef: string): boolean {
@@ -1283,6 +1338,7 @@ export class AgentHarness {
       totalToolCostMicroUsd: ctx.totalToolCost.toString(),
       modelCalls: ctx.modelCalls,
       pendingQuotaTicketId: ctx.pendingQuotaTicketId,
+      pendingQuotaTicketTokens: ctx.pendingQuotaTicketTokens,
       submittedArtifact: ctx.submittedArtifact,
       checkpointSeq: ctx.checkpointSeq,
       slotSeq: ctx.slotSeq,
@@ -1416,6 +1472,59 @@ export class AgentHarness {
     }
   }
 
+  async #cancelUndersizedPromotedTicket(
+    ctx: MutableLoopContext,
+    ticketId: TicketId,
+    requestId: string,
+  ): Promise<void> {
+    const cancelQueuedTicket = this.#kernel.cancelQueuedTicket;
+    if (cancelQueuedTicket === undefined) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'RuntimeKernelPort.cancelQueuedTicket is required to cancel an undersized pre-handoff quota ticket before re-admission',
+        { ticketId, requestId },
+      );
+    }
+
+    let observedState: RequestTicketState | null = null;
+    let confirmedTerminal = false;
+    try {
+      const cancelResult = await cancelQueuedTicket({
+        companyId: ctx.input.companyId,
+        actorPrincipalId: ctx.input.actorPrincipalId,
+        idempotencyKey: `cancel:${ticketId}:rebound:${ctx.claim.fencingEpoch}:${ctx.slotSeq}`,
+        ticketId,
+        reason: `model-rebound:${requestId}`,
+      });
+      observedState = cancelResult.state;
+      confirmedTerminal =
+        cancelResult.ticketId === ticketId && TERMINAL_TICKET_STATES.has(cancelResult.state);
+    } catch (err: unknown) {
+      const detailsTicketId = err instanceof OpcError ? err.details?.['ticketId'] : undefined;
+      const stateFromDetails =
+        err instanceof OpcError &&
+        err.code === 'INVALID_STATE_TRANSITION' &&
+        (detailsTicketId === undefined || detailsTicketId === ticketId) &&
+        typeof err.details?.['state'] === 'string'
+          ? (err.details['state'] as RequestTicketState)
+          : null;
+      if (stateFromDetails !== null && TERMINAL_TICKET_STATES.has(stateFromDetails)) {
+        observedState = stateFromDetails;
+        confirmedTerminal = true;
+      } else {
+        throw err;
+      }
+    }
+
+    if (!confirmedTerminal) {
+      throw new OpcError(
+        'INVALID_STATE_TRANSITION',
+        `Cannot re-admit undersized quota ticket ${ticketId}; expected terminal state after cancellation, got ${observedState ?? 'UNKNOWN'}`,
+        { ticketId, state: observedState },
+      );
+    }
+  }
+
   async #invokeModelWithQuota(
     ctx: MutableLoopContext,
     messages: readonly ModelMessage[],
@@ -1426,8 +1535,47 @@ export class AgentHarness {
 
     ctx.slotSeq += 1;
     const requestId = `req:${ctx.claim.stepId}:${ctx.claim.runId}:${ctx.claim.fencingEpoch}:${ctx.iteration}:${ctx.slotSeq}`;
+    let effectiveMessages = messages;
+    let effectiveRequestedTokens = requestedTokens;
+    if (this.#prepareModelRequest !== undefined) {
+      const prepared = this.#prepareModelRequest({
+        requestId,
+        modelId: ctx.modelId,
+        messages,
+        requestedTokens,
+        maxOutputTokens: ctx.outputReserveTokens,
+      });
+      effectiveMessages = prepared.messages;
+      const extraTokens = prepared.additionalInputTokens ?? 0;
+      if (!Number.isInteger(extraTokens) || extraTokens < 0) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          'prepareModelRequest.additionalInputTokens must be a non-negative integer',
+          { requestId, additionalInputTokens: extraTokens },
+        );
+      }
+      effectiveRequestedTokens = requestedTokens + extraTokens;
+    }
+
     let activeTicketId: TicketId | null = ctx.pendingQuotaTicketId;
+    const promotedTicketTokens = ctx.pendingQuotaTicketTokens;
+
+    const releasePrincipalProps =
+      ctx.input.reconcilerPrincipalId !== undefined
+        ? { actorPrincipalId: ctx.input.reconcilerPrincipalId }
+        : {};
+
+    if (
+      activeTicketId !== null &&
+      this.#prepareModelRequest !== undefined &&
+      (promotedTicketTokens === null || effectiveRequestedTokens > promotedTicketTokens)
+    ) {
+      await this.#cancelUndersizedPromotedTicket(ctx, activeTicketId, requestId);
+      activeTicketId = null;
+    }
+
     ctx.pendingQuotaTicketId = null;
+    ctx.pendingQuotaTicketTokens = null;
 
     if (activeTicketId !== null) {
       try {
@@ -1468,11 +1616,16 @@ export class AgentHarness {
         requestKind: 'model.invoke',
         requestKey: requestId,
         payload: { snapshotHash, modelId: ctx.modelId },
-        requestedTokens,
+        requestedTokens: effectiveRequestedTokens,
       });
 
       if (slot.state === 'QUEUED') {
-        return { kind: 'queued', ticketId: slot.ticketId, expiresAtIso: slot.expiresAtIso };
+        return {
+          kind: 'queued',
+          ticketId: slot.ticketId,
+          expiresAtIso: slot.expiresAtIso,
+          reservedTokens: effectiveRequestedTokens,
+        };
       }
       if (slot.state !== 'RESERVED') {
         throw new OpcError(
@@ -1496,10 +1649,6 @@ export class AgentHarness {
 
     let collectedText = '';
     let latestUsage: ModelTokenUsage | undefined;
-    const releasePrincipalProps =
-      ctx.input.reconcilerPrincipalId !== undefined
-        ? { actorPrincipalId: ctx.input.reconcilerPrincipalId }
-        : {};
 
     try {
       await this.#withLeaseKeepalive(
@@ -1516,7 +1665,7 @@ export class AgentHarness {
             {
               requestId,
               model: ctx.modelId,
-              messages,
+              messages: effectiveMessages,
               maxOutputTokens: ctx.outputReserveTokens,
               responseFormat: { type: ctx.supportsJsonMode ? 'json_object' : 'text' },
               ...(ctx.reasoningEffort !== undefined
@@ -1606,8 +1755,10 @@ export class AgentHarness {
     ctx: MutableLoopContext,
     ticketId: TicketId,
     expiresAtIso: string,
+    reservedTokens: number,
   ): Promise<HarnessExecutionResult> {
     ctx.pendingQuotaTicketId = ticketId;
+    ctx.pendingQuotaTicketTokens = reservedTokens;
     const checkpointId = await this.#persistLoopCheckpoint(ctx);
     const waitRes = await this.#kernel.registerWait({
       companyId: ctx.input.companyId,
@@ -2825,6 +2976,7 @@ export class AgentHarness {
       totalModelCost: BigInt(initialState.totalModelCostMicroUsd),
       totalToolCost: BigInt(initialState.totalToolCostMicroUsd),
       pendingQuotaTicketId: initialState.pendingQuotaTicketId,
+      pendingQuotaTicketTokens: initialState.pendingQuotaTicketTokens ?? null,
       submittedArtifact: initialState.submittedArtifact,
       checkpointSeq: initialState.checkpointSeq,
       slotSeq: initialState.slotSeq,
@@ -2895,6 +3047,7 @@ export class AgentHarness {
 
       let queuedTicketId: TicketId | null = null;
       let queuedTicketExpiresAtIso = '';
+      let queuedTicketTokens = 0;
       let abortedMidStream = false;
       let decision: ModelDecision;
 
@@ -2920,6 +3073,7 @@ export class AgentHarness {
             if (outcome.kind === 'queued') {
               queuedTicketId = outcome.ticketId;
               queuedTicketExpiresAtIso = outcome.expiresAtIso;
+              queuedTicketTokens = outcome.reservedTokens;
               return JSON.stringify({
                 type: 'complete',
                 outputText: '__QUEUED__',
@@ -2946,7 +3100,12 @@ export class AgentHarness {
       }
 
       if (queuedTicketId !== null) {
-        return await this.#parkForQuotaWait(ctx, queuedTicketId, queuedTicketExpiresAtIso);
+        return await this.#parkForQuotaWait(
+          ctx,
+          queuedTicketId,
+          queuedTicketExpiresAtIso,
+          queuedTicketTokens,
+        );
       }
 
       if (abortedMidStream) {

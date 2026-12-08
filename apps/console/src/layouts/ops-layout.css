@@ -598,6 +598,11 @@
     display: inline-flex;
   }
 
+  .ops-topbar-menu-btn .ds-icon-btn {
+    min-width: 40px;
+    min-height: 40px;
+  }
+
   .ops-banner {
     padding: var(--ds-space-2) var(--ds-space-4);
   }
@@ -612,6 +617,15 @@
 @media (max-width: 860px) {
   .ops-epoch-chip {
     display: none;
+  }
+}
+
+@media (max-width: 768px) {
+  .ops-topbar-menu-btn .ds-icon-btn,
+  .ops-topbar-right .ds-btn,
+  .ops-topbar-right .ds-dropdown-trigger {
+    min-width: 40px;
+    min-height: 40px;
   }
 }
 

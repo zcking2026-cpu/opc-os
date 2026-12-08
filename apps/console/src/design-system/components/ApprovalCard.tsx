@@ -47,18 +47,58 @@ function formatDateTimeZh(iso: string): string {
   });
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 function formatRequesterLabel(principalId: string): string {
   const trimmed = principalId.trim();
   if (trimmed.length === 0) {
-    return 'AI 团队专员';
+    return '执行主体';
+  }
+  if (UUID_RE.test(trimmed)) {
+    return `执行主体 #${trimmed.slice(0, 8).toUpperCase()}`;
   }
   if (trimmed.startsWith('agent:')) {
-    return `AI 专员 (${trimmed.slice('agent:'.length)})`;
+    const raw = trimmed.slice('agent:'.length).trim();
+    if (raw.length === 0) {
+      return 'AI 专员';
+    }
+    return UUID_RE.test(raw)
+      ? `AI 专员 (#${raw.slice(0, 8).toUpperCase()})`
+      : `AI 专员 (${raw})`;
+  }
+  if (trimmed.startsWith('service:')) {
+    const raw = trimmed.slice('service:'.length).trim();
+    if (raw.length === 0) {
+      return '服务主体';
+    }
+    return UUID_RE.test(raw)
+      ? `服务主体 #${raw.slice(0, 8).toUpperCase()}`
+      : `服务 (${raw})`;
   }
   if (trimmed.startsWith('principal:')) {
-    return trimmed.slice('principal:'.length);
+    const raw = trimmed.slice('principal:'.length).trim();
+    if (raw.length === 0) {
+      return '执行主体';
+    }
+    return UUID_RE.test(raw) ? `执行主体 #${raw.slice(0, 8).toUpperCase()}` : raw;
   }
   return trimmed;
+}
+
+function resolveRequesterAvatarKind(principalId: string): 'agent' | 'human' | 'service' {
+  const trimmed = principalId.trim();
+  if (trimmed.startsWith('agent:')) {
+    return 'agent';
+  }
+  if (
+    trimmed.length === 0 ||
+    UUID_RE.test(trimmed) ||
+    trimmed.startsWith('service:') ||
+    (trimmed.startsWith('principal:') && UUID_RE.test(trimmed.slice('principal:'.length).trim()))
+  ) {
+    return 'service';
+  }
+  return 'human';
 }
 
 function hasPositiveMicroUsd(raw: string): boolean {
@@ -162,7 +202,9 @@ export function ApprovalCard({
   const displayTaskLabel =
     taskTitle !== undefined && taskTitle !== null && taskTitle.trim().length > 0
       ? taskTitle.trim()
-      : approval.taskId;
+      : UUID_RE.test(approval.taskId.trim())
+        ? `关联任务 #${approval.taskId.trim().slice(0, 8).toUpperCase()}`
+        : approval.taskId;
   const missingTerms = preview?.missingTerms ?? [];
 
   let blockBannerText: string | null = null;
@@ -266,11 +308,12 @@ export function ApprovalCard({
       <div className="ds-approval-meta-strip">
         <div className="ds-approval-meta-item">
           <span className="ds-approval-meta-label">发起方</span>
-          <span className="ds-approval-meta-value">
+          <span className="ds-approval-meta-value" title={approval.requesterPrincipalId}>
             <AgentAvatar
               name={requesterLabel}
-              kind={approval.requesterPrincipalId.startsWith('agent:') ? 'agent' : 'human'}
+              kind={resolveRequesterAvatarKind(approval.requesterPrincipalId)}
               size="sm"
+              decorative
             />
             <span>{requesterLabel}</span>
           </span>
@@ -357,13 +400,21 @@ export function ApprovalCard({
         </section>
       )}
 
-      {showTechnicalDetails && (
+      {showTechnicalDetails ? (
         <details className="ds-approval-tech">
           <summary>查看技术审计参数（运维模式）</summary>
           <div className="ds-approval-tech-grid">
             <div className="ds-approval-tech-item">
               <span className="ds-approval-tech-key">approvalId</span>
               <span className="ds-approval-tech-val">{approval.approvalId}</span>
+            </div>
+            <div className="ds-approval-tech-item">
+              <span className="ds-approval-tech-key">requesterPrincipalId</span>
+              <span className="ds-approval-tech-val">{approval.requesterPrincipalId}</span>
+            </div>
+            <div className="ds-approval-tech-item">
+              <span className="ds-approval-tech-key">taskId</span>
+              <span className="ds-approval-tech-val">{approval.taskId}</span>
             </div>
             <div className="ds-approval-tech-item">
               <span className="ds-approval-tech-key">capabilityRef</span>
@@ -386,6 +437,24 @@ export function ApprovalCard({
               <span className="ds-approval-tech-val">
                 {approval.stepId} / {approval.runId}
               </span>
+            </div>
+          </div>
+        </details>
+      ) : (
+        <details className="ds-approval-tech ds-approval-tech-details">
+          <summary>技术标识</summary>
+          <div className="ds-approval-tech-grid">
+            <div className="ds-approval-tech-item">
+              <span className="ds-approval-tech-key">发起主体标识</span>
+              <span className="ds-approval-tech-val">{approval.requesterPrincipalId}</span>
+            </div>
+            <div className="ds-approval-tech-item">
+              <span className="ds-approval-tech-key">关联任务标识</span>
+              <span className="ds-approval-tech-val">{approval.taskId}</span>
+            </div>
+            <div className="ds-approval-tech-item">
+              <span className="ds-approval-tech-key">审批单标识</span>
+              <span className="ds-approval-tech-val">{approval.approvalId}</span>
             </div>
           </div>
         </details>

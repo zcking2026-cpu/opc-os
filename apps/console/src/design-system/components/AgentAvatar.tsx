@@ -5,6 +5,7 @@ export interface AgentAvatarProps {
   readonly role?: string | null;
   readonly kind?: 'agent' | 'human' | 'service' | 'team';
   readonly size?: 'sm' | 'md' | 'lg';
+  readonly decorative?: boolean;
   readonly className?: string;
 }
 
@@ -91,6 +92,7 @@ export function AgentAvatar({
   role,
   kind = 'agent',
   size = 'md',
+  decorative = false,
   className,
 }: AgentAvatarProps) {
   const tone = hashToTone(`${kind}:${name.trim().toLowerCase()}:${role?.trim().toLowerCase() ?? ''}`);
@@ -109,8 +111,19 @@ export function AgentAvatar({
     .join(' ');
 
   return (
-    <span className={classes} role="img" aria-label={label} title={label}>
-      {kind === 'service' || kind === 'team' ? renderKindGlyph(kind) : initials}
+    <span
+      className={classes}
+      {...(decorative
+        ? { 'aria-hidden': true as const }
+        : { role: 'img', 'aria-label': label, title: label })}
+    >
+      {kind === 'service' || kind === 'team' ? (
+        renderKindGlyph(kind)
+      ) : decorative ? (
+        <span className="ds-avatar-initials" data-initials={initials} aria-hidden="true" />
+      ) : (
+        initials
+      )}
       {size !== 'sm' && (
         <span className="ds-avatar-kind-dot" aria-hidden="true">
           <span className={`ds-avatar-kind-dot-inner ds-avatar-kind-dot-inner--${kind}`} />

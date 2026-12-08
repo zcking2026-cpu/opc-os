@@ -1,0 +1,1030 @@
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { createOpcServer, OpcServerBackgroundRuntime } from '../../../apps/server/src/app.js';
+import {
+  ExternalMcpManager,
+  HttpModelGateway,
+  LocalArtifactStore,
+  MAGPIE_CODEX_MODELS,
+  ManagedMcpGateway,
+  buildPricingMapFromCatalog,
+  type ExternalMcpImageCapture,
+  type ModelGatewayPort,
+} from '../../../packages/gateway/src/index.js';
+import {
+  CommandBus,
+  bootstrapCompany,
+  claimStep,
+  createPrincipal,
+  createTask,
+  generateApiToken,
+  hashApiToken,
+  openEnvelope,
+  prepareAction,
+  registerArtifact,
+  submitStepOutcome,
+  transitionTask,
+  verifyStep,
+  withIsolatedTestDb,
+} from '../../../packages/kernel/src/index.js';
+import {
+  microUsd,
+  nonNegativeMicroUsd,
+  type CompanyId,
+  type EnvelopeId,
+  type PrincipalId,
+  type StepId,
+  type TaskId,
+} from '../../../packages/shared/src/index.js';
+import {
+  startLoopbackAllowlistProxy,
+  type LoopbackAllowlistProxyHandle,
+} from './loopback-proxy.js';
+
+export type IsolatedPgPool = Parameters<Parameters<typeof withIsolatedTestDb>[1]>[0];
+export type OpcFastifyInstance = ReturnType<typeof createOpcServer>;
+
+export const REPO_MIGRATIONS_DIR = resolve(process.cwd(), 'migrations');
+export const DEFAULT_CONSOLE_DIST_DIR = resolve(process.cwd(), 'apps/console/dist');
+
+function buildSseStreamResponse(
+  text: string,
+  usage: { readonly prompt_tokens: number; readonly completion_tokens: number },
+): Response {
+  const encoder = new TextEncoder();
+  const payload = [
+    `data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\n`,
+    `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }], usage })}\n\n`,
+    'data: [DONE]\n\n',
+  ].join('');
+  return new Response(
+    new ReadableStream({
+      start(controller) {
+        controller.enqueue(encoder.encode(payload));
+        controller.close();
+      },
+    }),
+    { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+  );
+}
+
+/**
+ * Deterministic mock ModelGateway backed by real `HttpModelGateway` SSE parsing.
+ * Responds authentically to both Founder Desk chat turns (structured task proposals / status replies)
+ * and `AgentHarness` worker step executions (`ModelDecision` JSON).
+ */
+export function createDeterministicQaModelGateway(): HttpModelGateway {
+  return new HttpModelGateway({
+    baseUrl: 'http://127.0.0.1:0/v1',
+    apiKey: 'qa-deterministic-key',
+    providerId: 'magpie',
+    defaultModel: 'codex/gpt-6.2-sol',
+    pricingByModel: buildPricingMapFromCatalog(MAGPIE_CODEX_MODELS),
+    models: MAGPIE_CODEX_MODELS,
+    fetchFn: async (_input, init) => {
+      const bodyStr = String(init?.body ?? '{}');
+      const parsed = JSON.parse(bodyStr) as {
+        readonly messages?: readonly { readonly role?: string; readonly content?: unknown }[];
+      };
+      const messages = parsed.messages ?? [];
+      const combinedText = messages
+        .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '')))
+        .join('\n');
+      const lastUser = [...messages]
+        .reverse()
+        .find((m) => m.role === 'user');
+      const lastUserText =
+        typeof lastUser?.content === 'string'
+          ? lastUser.content
+          : JSON.stringify(lastUser?.content ?? '');
+
+      // Founder Desk chat schema detection
+      if (
+        combinedText.includes('taskProposal') ||
+        combinedText.includes('Founder Desk') ||
+        combinedText.includes('status_answer')
+      ) {
+        const asksResearchOrTask =
+          /调研|研究|竞品|方案|任务|分析|报告|research|competitor/i.test(lastUserText);
+        if (asksResearchOrTask) {
+          const responseJson = JSON.stringify({
+            mode: 'proposal',
+            reply: '已为您整理好 AI 竞品深度调研方案，确认后即可启动团队执行并生成结构化报告。',
+            taskProposal: {
+              title: 'AI 竞品深度调研',
+              goal: '对比 3 家主流 AI 协作平台的核心能力与定价，并输出产品建议',
+              acceptanceCriteria: ['覆盖 3 家代表性竞品对比', '给出可落地的产品与定价建议'],
+              intensity: 'light',
+              steps: [{ title: '整理竞品分析报告' }],
+            },
+            followUpQuestions: ['是否需要重点关注企业审批能力？'],
+          });
+          return buildSseStreamResponse(responseJson, { prompt_tokens: 420, completion_tokens: 140 });
+        }
+
+        const replyJson = JSON.stringify({
+          mode: 'status_answer',
+          reply: `已记录您的补充要求：「${lastUserText.slice(0, 80)}」。我会按更新后的方向继续推进。`,
+          followUpQuestions: ['是否需要调整交付优先级？'],
+        });
+        return buildSseStreamResponse(replyJson, { prompt_tokens: 300, completion_tokens: 75 });
+      }
+
+      // AgentHarness T1-T5 ModelDecision JSON response
+      const workerDecisionJson = JSON.stringify({
+        type: 'complete',
+        summary: '已完成 3 家 AI 协作平台的竞品深度调研与对比建议。',
+        outputText: [
+          '# AI 竞品深度调研报告',
+          '',
+          '## 1. 竞品核心对比',
+          '- **竞品 A（对话助手型）**：上手快，但缺少长任务状态机与人工审批控制。',
+          '- **竞品 B（多智能体编排型）**：支持多 Agent 协作，但权限隔离与成本治理薄弱。',
+          '- **竞品 C（企业工作流型）**：治理完善，但普通业务负责人配置成本高。',
+          '',
+          '## 2. 落地建议',
+          '1. 坚持「自然语言交办 -> 可视化进展 -> 受控审批 -> 成果验收」四步闭环。',
+          '2. 保持工作台与运维空间一致的中文信息架构与清晰下一步引导。',
+        ].join('\n'),
+      });
+      return buildSseStreamResponse(workerDecisionJson, { prompt_tokens: 510, completion_tokens: 210 });
+    },
+  });
+}
+
+export interface SeededVerifyingTask {
+  readonly taskId: TaskId;
+  readonly stepId: StepId;
+  readonly stepResultId: string;
+  readonly artifactId: string;
+  readonly title: string;
+}
+
+export interface SeededMultiVerifyingStepsTask {
+  readonly taskId: TaskId;
+  readonly title: string;
+  readonly steps: readonly {
+    readonly stepId: StepId;
+    readonly stepResultId: string;
+    readonly artifactId: string;
+    readonly title: string;
+  }[];
+}
+
+export interface SeededClarificationTask {
+  readonly taskId: TaskId;
+  readonly stepId: StepId;
+  readonly clarificationId: string;
+  readonly title: string;
+}
+
+export interface SeededPendingApproval {
+  readonly taskId: TaskId;
+  readonly stepId: StepId;
+  readonly actionIntentId: string;
+  readonly approvalId: string;
+  readonly title: string;
+}
+
+export interface SeededFailedTask {
+  readonly taskId: TaskId;
+  readonly stepId: StepId;
+  readonly title: string;
+}
+
+export interface IsolatedOpcBrowserApp {
+  readonly pool: IsolatedPgPool;
+  readonly bus: CommandBus;
+  readonly app: OpcFastifyInstance;
+  readonly backgroundRuntime: OpcServerBackgroundRuntime;
+  readonly artifactStore: LocalArtifactStore;
+  readonly mcpGateway: ManagedMcpGateway;
+  readonly externalMcpManager: ExternalMcpManager;
+  readonly modelGateway: ModelGatewayPort;
+  readonly proxy: LoopbackAllowlistProxyHandle;
+  readonly origin: string;
+  readonly port: number;
+  readonly tempDir: string;
+  readonly companyId: CompanyId;
+  readonly companyName: string;
+  readonly rootOrgId: string;
+  readonly budgetAccountId: string;
+  readonly operatingEnvelopeId: EnvelopeId;
+  readonly providerAccountId: string;
+  readonly founderPrincipalId: PrincipalId;
+  readonly founderToken: string;
+  readonly approverPrincipalId: PrincipalId;
+  readonly approverToken: string;
+  readonly workerPrincipalId: PrincipalId;
+  readonly workerToken: string;
+  readonly reconcilerPrincipalId: PrincipalId;
+  tickWorkersOnce(): Promise<void>;
+  seedVerifyingTask(input?: {
+    readonly title?: string;
+    readonly goal?: string;
+    readonly stepTitle?: string;
+    readonly deliverableMarkdown?: string;
+    readonly maxAttempts?: number;
+  }): Promise<SeededVerifyingTask>;
+  seedMultiVerifyingStepsTask(input?: {
+    readonly title?: string;
+    readonly goal?: string;
+    readonly stepTitles?: readonly [string, string, ...string[]];
+    readonly maxAttempts?: number;
+  }): Promise<SeededMultiVerifyingStepsTask>;
+  seedWaitingUserClarificationTask(input?: {
+    readonly title?: string;
+    readonly goal?: string;
+    readonly stepTitle?: string;
+    readonly question?: string;
+    readonly rationale?: string;
+    readonly options?: readonly string[];
+  }): Promise<SeededClarificationTask>;
+  seedPendingApprovalAction(input?: {
+    readonly taskTitle?: string;
+    readonly recipient?: string;
+    readonly subject?: string;
+    readonly body?: string;
+  }): Promise<SeededPendingApproval>;
+  seedFailedTask(input?: {
+    readonly title?: string;
+    readonly stepTitle?: string;
+    readonly failureReason?: string;
+  }): Promise<SeededFailedTask>;
+  revokeToken(rawToken: string): Promise<void>;
+  issueFreshFounderToken(): Promise<string>;
+  queryApprovalState(approvalId: string): Promise<{
+    readonly id: string;
+    readonly status: string;
+    readonly issuerId: string | null;
+  } | null>;
+  queryStepResultState(stepResultId: string): Promise<{
+    readonly id: string;
+    readonly verdict: string | null;
+    readonly verifierPrincipalId: string | null;
+    readonly verificationNotes: string | null;
+  } | null>;
+  queryAllowAuditEntries(filter: {
+    readonly operation?: string;
+    readonly targetType?: string;
+    readonly targetId?: string;
+    readonly principalId?: string;
+  }): Promise<
+    readonly {
+      readonly operation: string;
+      readonly targetType: string;
+      readonly targetId: string | null;
+      readonly principalId: string | null;
+      readonly decision: string;
+    }[]
+  >;
+  close(): Promise<void>;
+}
+
+export interface StartIsolatedOpcBrowserAppOptions {
+  readonly companyName?: string;
+  readonly modelGateway?: ModelGatewayPort;
+  readonly onToolImageCapture?: (capture: ExternalMcpImageCapture) => void;
+  readonly consoleDistDir?: string;
+  readonly withIsolatedTestDbImpl?: typeof withIsolatedTestDb;
+}
+
+/**
+ * Starts a fully isolated ephemeral OPC OS server + PG16 DB (`withIsolatedTestDb`, never touching `opc_dev`),
+ * dedicated QA principals, deterministic `OpcServerBackgroundRuntime` (`autoStart: false`),
+ * `ManagedMcpGateway` + `ExternalMcpManager`, and fail-closed loopback allowlist proxy.
+ *
+ * Always call `handle.close()` (typically in `finally` or `afterAll`) to tear down the server,
+ * proxy, MCP transports, temp directories, and drop the ephemeral PG16 database cleanly.
+ */
+export async function startIsolatedOpcBrowserApp(
+  options: StartIsolatedOpcBrowserAppOptions = {},
+): Promise<IsolatedOpcBrowserApp> {
+  const withIsolatedTestDbImpl = options.withIsolatedTestDbImpl ?? withIsolatedTestDb;
+  let releaseDbScope: (() => void) | null = null;
+  let readyResolve: ((handle: IsolatedOpcBrowserApp) => void) | null = null;
+  let readyReject: ((err: unknown) => void) | null = null;
+  let readySettled = false;
+
+  const readyPromise = new Promise<IsolatedOpcBrowserApp>((res, rej) => {
+    readyResolve = res;
+    readyReject = rej;
+  });
+
+  const resolveReady = (handle: IsolatedOpcBrowserApp): void => {
+    if (!readySettled) {
+      readySettled = true;
+      readyResolve?.(handle);
+    }
+  };
+
+  const rejectReady = (err: unknown): void => {
+    if (!readySettled) {
+      readySettled = true;
+      readyReject?.(err);
+    }
+  };
+
+  const dbLifecyclePromise = (async () =>
+    await withIsolatedTestDbImpl(REPO_MIGRATIONS_DIR, async (pool) => {
+    const tempDir = await mkdtemp(join(tmpdir(), 'opc-browser-qa-'));
+    const artifactStore = new LocalArtifactStore(join(tempDir, 'artifacts'));
+    const browserProfilesBaseDir = join(tempDir, 'browser-profiles');
+    const bus = new CommandBus(pool);
+    const mcpGateway = new ManagedMcpGateway();
+    const externalMcpManager = new ExternalMcpManager({
+      mcpGateway,
+      browserProfilesBaseDir,
+      ...(options.onToolImageCapture !== undefined
+        ? { onToolImageCapture: options.onToolImageCapture }
+        : {}),
+    });
+    const modelGateway = options.modelGateway ?? createDeterministicQaModelGateway();
+
+    let app: OpcFastifyInstance | null = null;
+    let proxy: LoopbackAllowlistProxyHandle | null = null;
+    let backgroundRuntime: OpcServerBackgroundRuntime | null = null;
+
+    try {
+      const companyName = options.companyName ?? 'OPC Browser QA Co';
+      const co = await bootstrapCompany(pool, {
+        companyName,
+        founderName: 'Founder QA',
+        t0WorkerName: 'Worker QA',
+        capMicroUsd: microUsd(200_000_000n),
+        quotaPolicy: { maxAgents: 12, maxRequests: 12, maxQueued: 24, maxWaitMs: 10_000 },
+        idempotencyKey: `qa-boot:${randomUUID()}`,
+      });
+
+      const founderToken = co.founderToken!;
+      const workerToken = co.t0WorkerToken!;
+
+      // Second human approver for SoD verification
+      const approverRes = await createPrincipal(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `qa-approver:${randomUUID()}`,
+        kind: 'human',
+        name: 'Approver QA',
+        orgId: co.rootOrgId,
+        permissions: ['view.query', 'action.approve', 'step.verify', 'task.transition'],
+        issueApiToken: true,
+      });
+
+      // Dedicated reconciler + usage settler service principal (INV-4 / INV-6)
+      const reconcilerRes = await createPrincipal(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `qa-reconciler:${randomUUID()}`,
+        kind: 'service',
+        name: 'Reconciler QA',
+        orgId: co.rootOrgId,
+        permissions: ['action.reconcile', 'usage.settle', 'view.query'],
+        issueApiToken: false,
+      });
+
+      // Active operating budget envelope
+      const envRes = await openEnvelope(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `qa-env:${randomUUID()}`,
+        accountId: co.budgetAccountId,
+        orgId: co.rootOrgId,
+        ownerPrincipalId: co.founderPrincipalId,
+        label: 'QA Operating Envelope',
+        capMicroUsd: nonNegativeMicroUsd(50_000_000n),
+      });
+
+      // Active model provider account
+      const providerAccountId = randomUUID();
+      await pool.query(
+        `INSERT INTO opc.provider_account (company_id, id, provider_name, account_fingerprint, credential_ref, status)
+         VALUES ($1, $2, 'magpie', $3, 'env://OPC_MODEL_API_KEY', 'ACTIVE')`,
+        [co.companyId, providerAccountId, `magpie:${co.companyId}`],
+      );
+
+      app = createOpcServer({
+        pool,
+        bus,
+        modelGateway,
+        mcpGateway,
+        externalMcpManager,
+        artifactStore,
+        consoleDistDir: options.consoleDistDir ?? DEFAULT_CONSOLE_DIST_DIR,
+        backgroundWorkers: { enabled: false },
+      });
+
+      await app.listen({ host: '127.0.0.1', port: 0 });
+      const address = app.server.address() as AddressInfo;
+      const port = address.port;
+      const origin = `http://127.0.0.1:${port}`;
+
+      proxy = await startLoopbackAllowlistProxy({
+        allowedHost: '127.0.0.1',
+        allowedPort: port,
+      });
+
+      backgroundRuntime = new OpcServerBackgroundRuntime({
+        pool,
+        bus,
+        modelGateway,
+        mcpGateway,
+        artifactStore,
+        options: {
+          enabled: true,
+          autoStart: false,
+          maxStepsPerTick: 6,
+        },
+      });
+
+      let closed = false;
+
+      const handle: IsolatedOpcBrowserApp = {
+        pool,
+        bus,
+        app,
+        backgroundRuntime,
+        artifactStore,
+        mcpGateway,
+        externalMcpManager,
+        modelGateway,
+        proxy,
+        origin,
+        port,
+        tempDir,
+        companyId: co.companyId,
+        companyName,
+        rootOrgId: co.rootOrgId,
+        budgetAccountId: co.budgetAccountId,
+        operatingEnvelopeId: envRes.result.envelopeId,
+        providerAccountId,
+        founderPrincipalId: co.founderPrincipalId,
+        founderToken,
+        approverPrincipalId: approverRes.result.principalId,
+        approverToken: approverRes.result.apiToken!,
+        workerPrincipalId: co.t0WorkerPrincipalId,
+        workerToken,
+        reconcilerPrincipalId: reconcilerRes.result.principalId,
+
+        tickWorkersOnce: async () => {
+          await backgroundRuntime!.tick();
+        },
+
+        seedVerifyingTask: async (seed = {}) => {
+          const title = seed.title ?? '季度竞品功能复盘';
+          const goal = seed.goal ?? '输出竞品核心功能对比表与季度行动清单';
+          const stepTitle = seed.stepTitle ?? '汇总竞品功能对比报告';
+          const deliverableMarkdown =
+            seed.deliverableMarkdown ??
+            '# 季度竞品功能复盘报告\n\n## 核心发现\n- 工作台体验清晰度决定业务团队采纳速度。\n- 审批条款展开核对机制有效防止高风险误操作。\n';
+
+          const created = await createTask(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.founderPrincipalId,
+            idempotencyKey: `qa-seed-verify-task:${randomUUID()}`,
+            title,
+            goal,
+            acceptanceCriteria: ['包含竞品对比结论', '具备明确行动建议'],
+            envelopeId: envRes.result.envelopeId,
+            steps: [
+              {
+                stepKey: 'step-1',
+                title: stepTitle,
+                executionTier: 'T1',
+                ...(seed.maxAttempts !== undefined ? { maxRetries: seed.maxAttempts } : {}),
+              },
+            ],
+          });
+          await transitionTask(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.founderPrincipalId,
+            idempotencyKey: `qa-seed-verify-ready:${randomUUID()}`,
+            taskId: created.result.taskId,
+            expectedVersion: created.result.version,
+            targetStatus: 'READY',
+          });
+          const sId = created.result.steps[0]!.stepId;
+          const claimed = await claimStep(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.t0WorkerPrincipalId,
+            idempotencyKey: `qa-seed-verify-claim:${randomUUID()}`,
+            stepId: sId,
+          });
+          const blob = await artifactStore.writeContent({
+            companyId: co.companyId,
+            logicalId: `qa-deliverable-${randomUUID()}`,
+            bytes: deliverableMarkdown,
+          });
+          const regArt = await registerArtifact(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.t0WorkerPrincipalId,
+            idempotencyKey: `qa-seed-verify-art:${randomUUID()}`,
+            taskId: created.result.taskId,
+            stepId: sId,
+            runId: claimed.result.runId,
+            leaseId: claimed.result.leaseId,
+            fencingEpoch: claimed.result.fencingEpoch,
+            logicalId: 'qa-report',
+            contentHash: blob.contentHash,
+            storageRef: blob.storageRef,
+            byteLength: BigInt(blob.byteLength),
+            mediaType: 'text/markdown',
+          });
+          const submitted = await submitStepOutcome(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.t0WorkerPrincipalId,
+            idempotencyKey: `qa-seed-verify-submit:${randomUUID()}`,
+            stepId: sId,
+            runId: claimed.result.runId,
+            leaseId: claimed.result.leaseId,
+            fencingEpoch: claimed.result.fencingEpoch,
+            kind: 'submit_result',
+            artifactId: regArt.result.artifactId,
+            output: {
+              summary: '已完成季度竞品功能复盘并生成完整 Markdown 交付物。',
+              outputText: deliverableMarkdown,
+            },
+          });
+          const stepResultId =
+            submitted.result.kind === 'submit_result' ? submitted.result.stepResultId : '';
+          return {
+            taskId: created.result.taskId,
+            stepId: sId,
+            stepResultId,
+            artifactId: regArt.result.artifactId,
+            title,
+          };
+        },
+
+        seedMultiVerifyingStepsTask: async (seed = {}) => {
+          const title = seed.title ?? '多步骤并行待验收任务';
+          const goal = seed.goal ?? '并行输出多个阶段交付物以验证审批队列与侧栏计数一致性';
+          const stepTitles = seed.stepTitles ?? [
+            '汇总竞品功能对比报告',
+            '整理季度定价与渠道分析',
+          ];
+
+          const created = await createTask(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.founderPrincipalId,
+            idempotencyKey: `qa-seed-multi-verify-task:${randomUUID()}`,
+            title,
+            goal,
+            acceptanceCriteria: ['两个并行阶段均输出可读 Markdown 报告', '待审批计数按步骤精确汇总'],
+            envelopeId: envRes.result.envelopeId,
+            steps: stepTitles.map((stepTitle, idx) => ({
+              stepKey: `step-${idx + 1}`,
+              title: stepTitle,
+              executionTier: 'T1' as const,
+              ...(seed.maxAttempts !== undefined ? { maxRetries: seed.maxAttempts } : {}),
+            })),
+          });
+          await transitionTask(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.founderPrincipalId,
+            idempotencyKey: `qa-seed-multi-verify-ready:${randomUUID()}`,
+            taskId: created.result.taskId,
+            expectedVersion: created.result.version,
+            targetStatus: 'READY',
+          });
+
+          const seededSteps: Array<{
+            readonly stepId: StepId;
+            readonly stepResultId: string;
+            readonly artifactId: string;
+            readonly title: string;
+          }> = [];
+
+          for (let idx = 0; idx < created.result.steps.length; idx += 1) {
+            const stepMeta = created.result.steps[idx]!;
+            const stepTitle = stepTitles[idx] ?? `阶段交付 ${idx + 1}`;
+            const deliverableMarkdown = `# ${stepTitle}\n\n## 核心结论\n- 第 ${idx + 1} 阶段交付已就绪，等待人工核验。\n`;
+            const claimed = await claimStep(bus, {
+              companyId: co.companyId,
+              actorPrincipalId: co.t0WorkerPrincipalId,
+              idempotencyKey: `qa-seed-multi-verify-claim-${idx}:${randomUUID()}`,
+              stepId: stepMeta.stepId,
+            });
+            const blob = await artifactStore.writeContent({
+              companyId: co.companyId,
+              logicalId: `qa-multi-deliverable-${idx + 1}-${randomUUID()}`,
+              bytes: deliverableMarkdown,
+            });
+            const regArt = await registerArtifact(bus, {
+              companyId: co.companyId,
+              actorPrincipalId: co.t0WorkerPrincipalId,
+              idempotencyKey: `qa-seed-multi-verify-art-${idx}:${randomUUID()}`,
+              taskId: created.result.taskId,
+              stepId: stepMeta.stepId,
+              runId: claimed.result.runId,
+              leaseId: claimed.result.leaseId,
+              fencingEpoch: claimed.result.fencingEpoch,
+              logicalId: `qa-report-step-${idx + 1}`,
+              contentHash: blob.contentHash,
+              storageRef: blob.storageRef,
+              byteLength: BigInt(blob.byteLength),
+              mediaType: 'text/markdown',
+            });
+            const submitted = await submitStepOutcome(bus, {
+              companyId: co.companyId,
+              actorPrincipalId: co.t0WorkerPrincipalId,
+              idempotencyKey: `qa-seed-multi-verify-submit-${idx}:${randomUUID()}`,
+              stepId: stepMeta.stepId,
+              runId: claimed.result.runId,
+              leaseId: claimed.result.leaseId,
+              fencingEpoch: claimed.result.fencingEpoch,
+              kind: 'submit_result',
+              artifactId: regArt.result.artifactId,
+              output: {
+                summary: `已完成「${stepTitle}」并提交 Markdown 交付物。`,
+                outputText: deliverableMarkdown,
+              },
+            });
+            const stepResultId =
+              submitted.result.kind === 'submit_result' ? submitted.result.stepResultId : '';
+            seededSteps.push({
+              stepId: stepMeta.stepId,
+              stepResultId,
+              artifactId: regArt.result.artifactId,
+              title: stepTitle,
+            });
+          }
+
+          return {
+            taskId: created.result.taskId,
+            title,
+            steps: seededSteps,
+          };
+        },
+
+        seedWaitingUserClarificationTask: async (seed = {}) => {
+          const title = seed.title ?? '年度客户增长计划';
+          const goal = seed.goal ?? '制定下一季度 B2B 客户增长策略与预算分配';
+          const stepTitle = seed.stepTitle ?? '确认目标行业与渠道偏好';
+          const created = await createTask(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.founderPrincipalId,
+            idempotencyKey: `qa-seed-clar-task:${randomUUID()}`,
+            title,
+            goal,
+            acceptanceCriteria: ['明确目标客群', '给出分渠道预算建议'],
+            envelopeId: envRes.result.envelopeId,
+            steps: [
+              { stepKey: 'step-1', title: stepTitle, executionTier: 'T1' },
+              {
+                stepKey: 'step-2',
+                title: '输出季度执行路线图',
+                executionTier: 'T1',
+                dependsOnStepKeys: ['step-1'],
+              },
+            ],
+          });
+          await transitionTask(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.founderPrincipalId,
+            idempotencyKey: `qa-seed-clar-ready:${randomUUID()}`,
+            taskId: created.result.taskId,
+            expectedVersion: created.result.version,
+            targetStatus: 'READY',
+          });
+          const sId = created.result.steps[0]!.stepId;
+          const claimed = await claimStep(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.t0WorkerPrincipalId,
+            idempotencyKey: `qa-seed-clar-claim:${randomUUID()}`,
+            stepId: sId,
+          });
+          const clar = await submitStepOutcome(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.t0WorkerPrincipalId,
+            idempotencyKey: `qa-seed-clar-req:${randomUUID()}`,
+            taskId: created.result.taskId,
+            stepId: sId,
+            runId: claimed.result.runId,
+            leaseId: claimed.result.leaseId,
+            fencingEpoch: claimed.result.fencingEpoch,
+            kind: 'request_clarification',
+            anchorId: claimed.result.anchorId,
+            anchorSequence: claimed.result.anchorSequence,
+            question: seed.question ?? '本季度优先聚焦哪一类目标客户群体？',
+            rationale: seed.rationale ?? '不同客群对应的内容渠道与预算配比差异较大。',
+            options: seed.options ?? ['中大型 SaaS 企业', '开发者工具团队', '出海电商团队'],
+            requiredMaterials: ['目标客群优先级说明'],
+            resumeHint: '确认后 AI 团队将自动生成对应的渠道策略与季度路线图。',
+          });
+          const clarificationId =
+            clar.result.kind === 'request_clarification' ? clar.result.clarificationId : '';
+          return {
+            taskId: created.result.taskId,
+            stepId: sId,
+            clarificationId,
+            title,
+          };
+        },
+
+        seedPendingApprovalAction: async (seed = {}) => {
+          const title = seed.taskTitle ?? '外部合作伙伴简报发送';
+          const recipient = seed.recipient ?? 'partner-qa@example.invalid';
+          const subject = seed.subject ?? 'Q4 竞品调研摘要同步';
+          const body =
+            seed.body ?? '您好，附件为本季度 AI 协作平台调研要点摘要，请查收并反馈建议。';
+
+          const created = await createTask(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.founderPrincipalId,
+            idempotencyKey: `qa-seed-appr-task:${randomUUID()}`,
+            title,
+            goal: '将经审核的调研摘要通过受控邮件能力发送给合作方',
+            acceptanceCriteria: ['发送前必须经过人工审批确认'],
+            envelopeId: envRes.result.envelopeId,
+            steps: [{ stepKey: 'step-1', title: '准备外部邮件发送请求', executionTier: 'T1' }],
+          });
+          await transitionTask(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.founderPrincipalId,
+            idempotencyKey: `qa-seed-appr-ready:${randomUUID()}`,
+            taskId: created.result.taskId,
+            expectedVersion: created.result.version,
+            targetStatus: 'READY',
+          });
+          const sId = created.result.steps[0]!.stepId;
+          const claimed = await claimStep(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.t0WorkerPrincipalId,
+            idempotencyKey: `qa-seed-appr-claim:${randomUUID()}`,
+            stepId: sId,
+          });
+          const prepared = await prepareAction(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.t0WorkerPrincipalId,
+            idempotencyKey: `qa-seed-appr-act:${randomUUID()}`,
+            taskId: created.result.taskId,
+            stepId: sId,
+            runId: claimed.result.runId,
+            capabilityRef: 'email.send',
+            businessKey: `qa-email:${randomUUID()}`,
+            params: {
+              targetRef: recipient,
+              to: recipient,
+              subject,
+              body,
+            },
+            estimatedCostMicroUsd: nonNegativeMicroUsd(10_000n),
+            requiresApproval: true,
+          });
+          return {
+            taskId: created.result.taskId,
+            stepId: sId,
+            actionIntentId: prepared.result.actionIntentId,
+            approvalId: prepared.result.approvalId!,
+            title,
+          };
+        },
+
+        seedFailedTask: async (seed = {}) => {
+          const title = seed.title ?? '外部数据源采集异常演练';
+          const stepTitle = seed.stepTitle ?? '采集第三方公开指标';
+          const failureReason =
+            seed.failureReason ?? '上游公开数据源暂时不可用，请检查配置后重新发起或调整范围。';
+
+          const created = await createTask(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.founderPrincipalId,
+            idempotencyKey: `qa-seed-fail-task:${randomUUID()}`,
+            title,
+            goal: '验证任务执行失败时的清晰反馈与恢复路径',
+            acceptanceCriteria: ['失败提示清晰可读，不泄露技术栈'],
+            envelopeId: envRes.result.envelopeId,
+            steps: [
+              {
+                stepKey: 'step-1',
+                title: stepTitle,
+                executionTier: 'T1',
+                maxRetries: 0,
+              },
+            ],
+          });
+          await transitionTask(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.founderPrincipalId,
+            idempotencyKey: `qa-seed-fail-ready:${randomUUID()}`,
+            taskId: created.result.taskId,
+            expectedVersion: created.result.version,
+            targetStatus: 'READY',
+          });
+          const sId = created.result.steps[0]!.stepId;
+          const claimed = await claimStep(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.t0WorkerPrincipalId,
+            idempotencyKey: `qa-seed-fail-claim:${randomUUID()}`,
+            stepId: sId,
+          });
+          const submitted = await submitStepOutcome(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.t0WorkerPrincipalId,
+            idempotencyKey: `qa-seed-fail-submit:${randomUUID()}`,
+            stepId: sId,
+            runId: claimed.result.runId,
+            leaseId: claimed.result.leaseId,
+            fencingEpoch: claimed.result.fencingEpoch,
+            kind: 'submit_result',
+            output: { summary: '步骤返回不完整结果，等待复核判定。' },
+          });
+          const stepResultId =
+            submitted.result.kind === 'submit_result' ? submitted.result.stepResultId : '';
+          await verifyStep(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.founderPrincipalId,
+            idempotencyKey: `qa-seed-fail-verify:${randomUUID()}`,
+            stepId: sId,
+            verdict: 'FAIL',
+            expectedResultId: stepResultId,
+            evidenceRef: `qa-fail:${stepResultId}`,
+            notes: failureReason,
+          });
+          return {
+            taskId: created.result.taskId,
+            stepId: sId,
+            title,
+          };
+        },
+
+        revokeToken: async (rawToken: string) => {
+          const tokenHash = hashApiToken(rawToken);
+          await pool.query(
+            `UPDATE opc.api_token
+             SET revoked_at = clock_timestamp()
+             WHERE company_id = $1 AND token_hash = $2`,
+            [co.companyId, tokenHash],
+          );
+        },
+
+        issueFreshFounderToken: async () => {
+          const issued = generateApiToken();
+          await pool.query(
+            `INSERT INTO opc.api_token (company_id, id, principal_id, label, token_hash)
+             VALUES ($1, $2, $3, $4, $5)`,
+            [
+              co.companyId,
+              randomUUID(),
+              co.founderPrincipalId,
+              `qa-relogin-${randomUUID().slice(0, 8)}`,
+              issued.tokenHash,
+            ],
+          );
+          return issued.rawToken;
+        },
+
+        queryApprovalState: async (approvalId: string) => {
+          const res = await pool.query<{
+            readonly id: string;
+            readonly status: string;
+            readonly issuer_id: string | null;
+          }>(
+            `SELECT id, status, issuer_id
+             FROM opc.approval
+             WHERE company_id = $1 AND id = $2`,
+            [co.companyId, approvalId],
+          );
+          const row = res.rows[0];
+          if (row === undefined) {
+            return null;
+          }
+          return {
+            id: row.id,
+            status: row.status,
+            issuerId: row.issuer_id,
+          };
+        },
+
+        queryStepResultState: async (stepResultId: string) => {
+          const res = await pool.query<{
+            readonly id: string;
+            readonly verdict: string | null;
+            readonly verifier_principal_id: string | null;
+            readonly verification_notes: string | null;
+          }>(
+            `SELECT id, verdict, verifier_principal_id, verification_notes
+             FROM opc.step_result
+             WHERE company_id = $1 AND id = $2`,
+            [co.companyId, stepResultId],
+          );
+          const row = res.rows[0];
+          if (row === undefined) {
+            return null;
+          }
+          return {
+            id: row.id,
+            verdict: row.verdict,
+            verifierPrincipalId: row.verifier_principal_id,
+            verificationNotes: row.verification_notes,
+          };
+        },
+
+        queryAllowAuditEntries: async (filter) => {
+          const clauses = [`company_id = $1`, `decision = 'ALLOW'`];
+          const params: unknown[] = [co.companyId];
+          if (filter.operation !== undefined) {
+            params.push(filter.operation);
+            clauses.push(`operation = $${params.length}`);
+          }
+          if (filter.targetType !== undefined) {
+            params.push(filter.targetType);
+            clauses.push(`target_type = $${params.length}`);
+          }
+          if (filter.targetId !== undefined) {
+            params.push(filter.targetId);
+            clauses.push(`target_id = $${params.length}`);
+          }
+          if (filter.principalId !== undefined) {
+            params.push(filter.principalId);
+            clauses.push(`principal_id = $${params.length}`);
+          }
+          const res = await pool.query<{
+            readonly operation: string;
+            readonly target_type: string;
+            readonly target_id: string | null;
+            readonly principal_id: string | null;
+            readonly decision: string;
+          }>(
+            `SELECT operation, target_type, target_id, principal_id, decision
+             FROM opc.audit_log
+             WHERE ${clauses.join(' AND ')}
+             ORDER BY created_at DESC`,
+            params,
+          );
+          return res.rows.map((r) => ({
+            operation: r.operation,
+            targetType: r.target_type,
+            targetId: r.target_id,
+            principalId: r.principal_id,
+            decision: r.decision,
+          }));
+        },
+
+        close: async () => {
+          if (closed) {
+            return;
+          }
+          closed = true;
+          releaseDbScope?.();
+          await dbLifecyclePromise;
+        },
+      };
+
+      const waitUntilClosed = new Promise<void>((res) => {
+        releaseDbScope = res;
+      });
+
+      resolveReady(handle);
+      await waitUntilClosed;
+    } catch (err) {
+      rejectReady(err);
+      throw err;
+    } finally {
+      await externalMcpManager.closeAll().catch(() => undefined);
+      if (backgroundRuntime !== null) {
+        await backgroundRuntime.stop().catch(() => undefined);
+      }
+      if (proxy !== null) {
+        await proxy.close().catch(() => undefined);
+      }
+      if (app !== null) {
+        await app.close().catch(() => undefined);
+      }
+      await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }))();
+
+  // Forward any pre-ready DB lifecycle rejection (e.g., DB creation / migrations before callback runs)
+  // to readyPromise while preserving dbLifecyclePromise for close() and avoiding unhandled rejections.
+  dbLifecyclePromise.then(
+    () => {
+      if (!readySettled) {
+        rejectReady(new Error('Isolated test DB lifecycle exited before app became ready'));
+      }
+    },
+    (err: unknown) => {
+      if (!readySettled) {
+        rejectReady(err);
+      }
+    },
+  );
+
+  return await readyPromise;
+}
+
+export async function withIsolatedOpcBrowserApp<T>(
+  options: StartIsolatedOpcBrowserAppOptions,
+  fn: (app: IsolatedOpcBrowserApp) => Promise<T>,
+): Promise<T> {
+  const handle = await startIsolatedOpcBrowserApp(options);
+  try {
+    return await fn(handle);
+  } finally {
+    await handle.close();
+  }
+}

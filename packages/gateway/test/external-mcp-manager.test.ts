@@ -22,6 +22,7 @@ import {
   sanitizeExternalMcpConfigForPersistence,
   validateSanitizedPersistedExternalMcpRecord,
   type ExternalMcpConfigStorePort,
+  type ExternalMcpImageCaptureDiagnostic,
   type FetchLike,
   type ModelStreamEvent,
 } from '../src/index.js';
@@ -5112,5 +5113,284 @@ rl.on('line', (line) => {
     });
     expect(postRestoreCall.isError).toBe(false);
     expect(postRestoreCall.output['text']).toBe(priorIdentity);
+  });
+
+  it('supports chromium + headless in buildPlaywrightBrowserMcpConfig while staying persistable', async () => {
+    const baseDir = await mkdtemp(join(tmpdir(), 'opc-pw-cfg-'));
+    try {
+      const defaultCfg = buildPlaywrightBrowserMcpConfig({
+        baseProfilesDir: baseDir,
+        companyId: 'co-qa',
+        profileName: 'default',
+      });
+      expect(defaultCfg.args).toContain('--browser');
+      expect(defaultCfg.args).toContain('chrome');
+      expect(defaultCfg.args).not.toContain('--headless');
+
+      const headlessChromiumCfg = buildPlaywrightBrowserMcpConfig({
+        baseProfilesDir: baseDir,
+        companyId: 'co-qa',
+        profileName: 'ci-headless',
+        browser: 'chromium',
+        headless: true,
+      });
+      expect(headlessChromiumCfg.args).toContain('--browser');
+      expect(headlessChromiumCfg.args).toContain('chromium');
+      expect(headlessChromiumCfg.args).toContain('--headless');
+      expect(
+        isPersistablePlaywrightBrowserArgs(headlessChromiumCfg.args ?? [], {
+          companyId: 'co-qa',
+          profileDir: headlessChromiumCfg.profileDir!,
+          browserProfilesBaseDir: baseDir,
+        }),
+      ).toBe(true);
+    } finally {
+      await rm(baseDir, { recursive: true, force: true });
+    }
+  });
+
+  it('synchronously captures bounded allowlisted MCP images with callId and isolates callback errors', async () => {
+    const gateway = new ManagedMcpGateway();
+    const captured: Array<{
+      callId: string;
+      companyId: string | null;
+      serverId: string;
+      toolName: string;
+      remoteToolName: string;
+      index: number;
+      mimeType: string;
+      byteLength: number;
+      firstByte: number | undefined;
+    }> = [];
+
+    const validPngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02]);
+    const validPngB64 = validPngBytes.toString('base64');
+
+    const imageServerScript = `
+const readline = require('node:readline');
+const oversizedB64 = Buffer.alloc(4 * 1024 * 1024 + 16, 0x41).toString('base64');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === 'notifications/initialized') return;
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0', id: msg.id,
+      result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'img-mcp', version: '1.0.0' } },
+    }) + '\\n');
+    return;
+  }
+  if (msg.method === 'tools/list') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0', id: msg.id,
+      result: { tools: [{ name: 'browser_take_screenshot', description: 'Take screenshot', inputSchema: { type: 'object', properties: {} } }] },
+    }) + '\\n');
+    return;
+  }
+  if (msg.method === 'tools/call') {
+    const mode = (msg.params && msg.params.arguments && msg.params.arguments.mode) || 'normal';
+    let content = [];
+    if (mode === 'normal') {
+      content = [
+        { type: 'text', text: 'captured screenshot' },
+        { type: 'image', mimeType: 'image/svg+xml', data: Buffer.from('<svg/>').toString('base64') },
+        { type: 'image', mimeType: 'image/png', data: oversizedB64 },
+        { type: 'image', mimeType: 'image/png', data: ${JSON.stringify(validPngB64)} },
+        { type: 'image', mimeType: 'image/jpeg', data: Buffer.from([0xff, 0xd8, 0xff]).toString('base64') },
+        { type: 'image', mimeType: 'image/webp', data: Buffer.from('RIFF').toString('base64') },
+        { type: 'image', mimeType: 'image/png', data: ${JSON.stringify(validPngB64)} },
+        { type: 'image', mimeType: 'image/png', data: ${JSON.stringify(validPngB64)} },
+      ];
+    } else {
+      content = [
+        { type: 'text', text: 'throw-safe' },
+        { type: 'image', mimeType: 'image/png', data: ${JSON.stringify(validPngB64)} },
+      ];
+    }
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0', id: msg.id,
+      result: { content, isError: false },
+    }) + '\\n');
+  }
+});
+`;
+
+    const secretSentinel = 'Bearer sk-live-secret-token-9876543210';
+    const identifierSecretSentinel = 'sk_live_identifier_secret_98765';
+    const ctorSecretSentinel = 'sk_live_ctor_secret_54321';
+    const rawExceptionText = 'simulated callback crash with secret payload';
+    const observedDiagnostics: ExternalMcpImageCaptureDiagnostic[] = [];
+
+    let throwMode: 'none' | 'type-error' | 'polluted-name' | 'identifier-secret-name' = 'none';
+    const manager = new ExternalMcpManager({
+      mcpGateway: gateway,
+      onToolImageCapture: (cap) => {
+        if (throwMode === 'type-error') {
+          throw new TypeError(
+            `${rawExceptionText} ${secretSentinel} img=${Buffer.from(cap.bytes).toString('base64')}`,
+          );
+        }
+        if (throwMode === 'polluted-name') {
+          const err = new Error(`${rawExceptionText} ${secretSentinel}`);
+          err.name = `CustomError: ${secretSentinel}`;
+          throw err;
+        }
+        if (throwMode === 'identifier-secret-name') {
+          class sk_live_ctor_secret_54321 extends Error {
+            constructor(message: string) {
+              super(message);
+              this.name = identifierSecretSentinel;
+            }
+          }
+          throw new sk_live_ctor_secret_54321(`${rawExceptionText} ${identifierSecretSentinel}`);
+        }
+        captured.push({
+          callId: cap.callId,
+          companyId: cap.companyId,
+          serverId: cap.serverId,
+          toolName: cap.toolName,
+          remoteToolName: cap.remoteToolName,
+          index: cap.index,
+          mimeType: cap.mimeType,
+          byteLength: cap.byteLength,
+          firstByte: cap.bytes[0],
+        });
+      },
+      onToolImageCaptureError: (diagnostic) => {
+        observedDiagnostics.push(diagnostic);
+        // Throwing inside the diagnostic observer itself must also never corrupt MCP tool output.
+        throw new Error(`observer crash ${secretSentinel}`);
+      },
+    });
+    managersToClose.push(manager);
+
+    await manager.connectServer(
+      {
+        serverId: 'qa_img',
+        transport: 'stdio',
+        command: process.execPath,
+        args: ['-e', imageServerScript],
+      },
+      'company-img',
+      { persist: false },
+    );
+
+    const res = await gateway.callToolForCompany('company-img', {
+      callId: 'call-img-1',
+      toolName: 'mcp.qa_img.browser_take_screenshot',
+      arguments: { mode: 'normal' },
+    });
+    expect(res.isError).toBe(false);
+    expect(String(res.output['text'])).toContain('captured screenshot');
+    // svg + oversized skipped, 5th valid image capped at MAX_CAPTURED_IMAGES_PER_CALL = 4
+    expect(captured).toHaveLength(4);
+    expect(captured[0]).toEqual({
+      callId: 'call-img-1',
+      companyId: 'company-img',
+      serverId: 'qa_img',
+      toolName: 'mcp.qa_img.browser_take_screenshot',
+      remoteToolName: 'browser_take_screenshot',
+      index: 0,
+      mimeType: 'image/png',
+      byteLength: validPngBytes.byteLength,
+      firstByte: 0x89,
+    });
+    expect(captured.map((c) => c.mimeType)).toEqual([
+      'image/png',
+      'image/jpeg',
+      'image/webp',
+      'image/png',
+    ]);
+
+    expect(manager.getRecentImageCaptureDiagnostics()).toEqual([]);
+    expect(observedDiagnostics).toEqual([]);
+
+    // Callback failure must never corrupt MCP tool output and must record a strictly sanitized diagnostic
+    throwMode = 'type-error';
+    const res2 = await gateway.callToolForCompany('company-img', {
+      callId: 'call-img-2',
+      toolName: 'mcp.qa_img.browser_take_screenshot',
+      arguments: { mode: 'throw' },
+    });
+    expect(res2.isError).toBe(false);
+    expect(String(res2.output['text'])).toContain('throw-safe');
+
+    const diagnosticsAfterTypeError = manager.getRecentImageCaptureDiagnostics();
+    expect(diagnosticsAfterTypeError).toHaveLength(1);
+    expect(observedDiagnostics).toHaveLength(1);
+    expect(diagnosticsAfterTypeError[0]).toEqual(observedDiagnostics[0]);
+    expect(diagnosticsAfterTypeError[0]).toMatchObject({
+      callId: 'call-img-2',
+      serverId: 'qa_img',
+      toolName: 'mcp.qa_img.browser_take_screenshot',
+      imageIndex: 0,
+      mimeType: 'image/png',
+      byteLength: validPngBytes.byteLength,
+      errorCode: 'IMAGE_CAPTURE_CALLBACK_FAILED',
+      errorName: 'TypeError',
+    });
+    expect(Number.isNaN(Date.parse(diagnosticsAfterTypeError[0]!.recordedAt))).toBe(false);
+
+    // Polluted Error.name containing secrets must also be sanitized down to safe identifier
+    throwMode = 'polluted-name';
+    const res3 = await gateway.callToolForCompany('company-img', {
+      callId: 'call-img-3',
+      toolName: 'mcp.qa_img.browser_take_screenshot',
+      arguments: { mode: 'throw' },
+    });
+    expect(res3.isError).toBe(false);
+    expect(String(res3.output['text'])).toContain('throw-safe');
+
+    const allDiagnosticsBeforeIdentifierCase = manager.getRecentImageCaptureDiagnostics();
+    expect(allDiagnosticsBeforeIdentifierCase).toHaveLength(2);
+    expect(allDiagnosticsBeforeIdentifierCase[1]).toMatchObject({
+      callId: 'call-img-3',
+      serverId: 'qa_img',
+      toolName: 'mcp.qa_img.browser_take_screenshot',
+      imageIndex: 0,
+      mimeType: 'image/png',
+      byteLength: validPngBytes.byteLength,
+      errorCode: 'IMAGE_CAPTURE_CALLBACK_FAILED',
+      errorName: 'Error',
+    });
+
+    // F-007: Identifier-shaped secret in Error.name (and constructor.name) must also collapse to 'Error'
+    throwMode = 'identifier-secret-name';
+    const res4 = await gateway.callToolForCompany('company-img', {
+      callId: 'call-img-4',
+      toolName: 'mcp.qa_img.browser_take_screenshot',
+      arguments: { mode: 'throw' },
+    });
+    expect(res4.isError).toBe(false);
+    expect(String(res4.output['text'])).toContain('throw-safe');
+
+    const allDiagnostics = manager.getRecentImageCaptureDiagnostics();
+    expect(allDiagnostics).toHaveLength(3);
+    expect(allDiagnostics[2]).toMatchObject({
+      callId: 'call-img-4',
+      serverId: 'qa_img',
+      toolName: 'mcp.qa_img.browser_take_screenshot',
+      imageIndex: 0,
+      mimeType: 'image/png',
+      byteLength: validPngBytes.byteLength,
+      errorCode: 'IMAGE_CAPTURE_CALLBACK_FAILED',
+      errorName: 'Error',
+    });
+
+    const serializedDiagnostics = JSON.stringify({
+      recent: allDiagnostics,
+      observed: observedDiagnostics,
+    });
+    expect(serializedDiagnostics).not.toContain(validPngB64);
+    expect(serializedDiagnostics).not.toContain(rawExceptionText);
+    expect(serializedDiagnostics).not.toContain(secretSentinel);
+    expect(serializedDiagnostics).not.toContain(identifierSecretSentinel);
+    expect(serializedDiagnostics).not.toContain(ctorSecretSentinel);
+    expect(serializedDiagnostics).not.toContain('sk-live-');
+    expect(serializedDiagnostics).not.toContain('sk_live_');
+    expect(serializedDiagnostics).not.toContain('Bearer');
+    expect(serializedDiagnostics).not.toContain('external-mcp-manager');
   });
 });

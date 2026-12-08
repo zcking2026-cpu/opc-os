@@ -1,6 +1,7 @@
 import type * as React from 'react';
 
 export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
+  readonly ref?: React.Ref<HTMLButtonElement> | undefined;
   readonly variant?: 'primary' | 'secondary' | 'ghost' | 'danger' | 'success' | undefined;
   readonly size?: 'sm' | 'md' | 'lg' | undefined;
   readonly loading?: boolean | undefined;
@@ -9,6 +10,7 @@ export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElemen
 }
 
 export function Button({
+  ref,
   variant = 'secondary',
   size = 'md',
   loading = false,
@@ -37,6 +39,7 @@ export function Button({
   return (
     <button
       {...rest}
+      ref={ref}
       type={type}
       disabled={isDisabled}
       className={classes}

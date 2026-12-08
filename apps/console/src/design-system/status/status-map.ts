@@ -1,4 +1,11 @@
-import type { PendingApprovalDto, TaskDto, TaskStepDto } from '../../api';
+import type {
+  OverviewDto,
+  PendingApprovalDto,
+  TaskDeliverableStepUserDto,
+  TaskDeliverablesUserDto,
+  TaskDto,
+  TaskStepDto,
+} from '../../api';
 import type { SemanticTone } from '../colors';
 
 export interface UnifiedStatusDisplay {
@@ -202,6 +209,15 @@ export interface TaskStatusContext {
   readonly openClarificationCount?: number;
 }
 
+function hasActiveFailedStep(
+  activeSteps: readonly Pick<TaskStepDto, 'status'>[],
+): boolean {
+  return activeSteps.some((s) => {
+    const st = s.status.toUpperCase();
+    return st === 'FAILED' || st === 'LOST' || st === 'BLOCKED';
+  });
+}
+
 export function getTaskStatusDisplay(
   task: Pick<TaskDto, 'status' | 'paused' | 'steps'> & { readonly businessStatus?: string | null },
   ctx?: TaskStatusContext,
@@ -216,15 +232,25 @@ export function getTaskStatusDisplay(
   if (upper === 'FAILED' || upper === 'BLOCKED' || upper === 'LOST') {
     return mapRawStatus(upper);
   }
+  const activeSteps = task.steps.filter((s) => s.inActivePlan !== false);
+  if (!isTerminalStatus(upper) && hasActiveFailedStep(activeSteps)) {
+    return {
+      rawStatus: upper,
+      userLabel: '部分步骤遇阻',
+      opsLabel: upper,
+      tone: 'danger',
+      nextActionHint: '请进入任务详情查看卡点或发起重试',
+    };
+  }
+  if (
+    (ctx?.pendingApprovalCount ?? 0) > 0 ||
+    upper === 'WAITING_APPROVAL' ||
+    activeSteps.some((s) => s.status.toUpperCase() === 'WAITING_APPROVAL')
+  ) {
+    return mapRawStatus('WAITING_APPROVAL');
+  }
   if (task.paused === true) {
     return mapRawStatus('PAUSED');
-  }
-  if ((ctx?.pendingApprovalCount ?? 0) > 0 || upper === 'WAITING_APPROVAL') {
-    return mapRawStatus('WAITING_APPROVAL');
-  }
-  const activeSteps = task.steps.filter((s) => s.inActivePlan !== false);
-  if (activeSteps.some((s) => s.status.toUpperCase() === 'WAITING_APPROVAL')) {
-    return mapRawStatus('WAITING_APPROVAL');
   }
   if ((ctx?.openClarificationCount ?? 0) > 0) {
     return {
@@ -237,18 +263,6 @@ export function getTaskStatusDisplay(
   }
   if (upper === 'VERIFYING' || activeSteps.some((s) => s.status.toUpperCase() === 'VERIFYING')) {
     return mapRawStatus('VERIFYING');
-  }
-  if (activeSteps.some((s) => {
-    const st = s.status.toUpperCase();
-    return st === 'FAILED' || st === 'LOST' || st === 'BLOCKED';
-  })) {
-    return {
-      rawStatus: upper,
-      userLabel: '部分步骤遇阻',
-      opsLabel: upper,
-      tone: 'danger',
-      nextActionHint: '请进入任务详情查看卡点或发起重试',
-    };
   }
   const base = mapRawStatus(upper);
   if (hasChineseText(task.businessStatus)) {
@@ -275,11 +289,7 @@ export function classifyTaskBucket(
     upper === 'FAILED' ||
     upper === 'BLOCKED' ||
     upper === 'LOST' ||
-    (!isTerminalStatus(upper) &&
-      activeSteps.some((s) => {
-        const st = s.status.toUpperCase();
-        return st === 'FAILED' || st === 'LOST' || st === 'BLOCKED';
-      }))
+    (!isTerminalStatus(upper) && hasActiveFailedStep(activeSteps))
   ) {
     return 'failed';
   }
@@ -427,6 +437,59 @@ export function formatRelativeTime(isoString: string | null | undefined): string
     hour: '2-digit',
     minute: '2-digit',
   });
+}
+
+export function isVerifyingTaskCandidate(task: Pick<TaskDto, 'status' | 'steps'>): boolean {
+  const upper = task.status.toUpperCase();
+  if (isTerminalStatus(upper)) {
+    return false;
+  }
+  if (upper === 'VERIFYING') {
+    return true;
+  }
+  return task.steps.some(
+    (step) => step.inActivePlan !== false && step.status.toUpperCase() === 'VERIFYING',
+  );
+}
+
+export function isStepAwaitingVerification(
+  step: Pick<TaskDeliverableStepUserDto, 'status' | 'reviewStatus'>,
+): boolean {
+  return step.status.toUpperCase() === 'VERIFYING' || step.reviewStatus === 'PENDING_REVIEW';
+}
+
+/**
+ * Counts individual pending verification items consistently across both the Workspace sidebar badge
+ * and the Approvals page (counting active VERIFYING steps pre-hydration and hydrated deliverable
+ * steps awaiting verification post-hydration).
+ */
+export function countPendingVerifyingItems(
+  overview: Pick<OverviewDto, 'tasks'> | null | undefined,
+  userDeliverablesByTask: Readonly<Record<string, TaskDeliverablesUserDto | undefined>>,
+): number {
+  if (overview === null || overview === undefined) {
+    return 0;
+  }
+  let count = 0;
+  for (const task of overview.tasks) {
+    if (!isVerifyingTaskCandidate(task)) {
+      continue;
+    }
+    const dto = userDeliverablesByTask[task.taskId];
+    if (dto === undefined) {
+      const activeVerifying = task.steps.filter(
+        (step) => step.inActivePlan !== false && step.status.toUpperCase() === 'VERIFYING',
+      ).length;
+      count += activeVerifying > 0 ? activeVerifying : 1;
+    } else {
+      for (const step of dto.steps) {
+        if (isStepAwaitingVerification(step)) {
+          count += 1;
+        }
+      }
+    }
+  }
+  return count;
 }
 
 export function buildTaskFingerprint(task: TaskDto | undefined): string {

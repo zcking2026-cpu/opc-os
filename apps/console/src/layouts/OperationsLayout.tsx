@@ -69,7 +69,7 @@ interface OpsNavItem {
 const OPS_NAV_ITEMS: readonly OpsNavItem[] = [
   {
     category: 'agents',
-    label: 'Agent & Organization',
+    label: '智能体与组织',
     route: { space: 'ops', category: 'agents' },
     icon: (
       <svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
@@ -82,7 +82,7 @@ const OPS_NAV_ITEMS: readonly OpsNavItem[] = [
   },
   {
     category: 'capabilities',
-    label: 'Capabilities & MCP',
+    label: '能力与 MCP',
     route: { space: 'ops', category: 'capabilities' },
     icon: (
       <svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
@@ -92,7 +92,7 @@ const OPS_NAV_ITEMS: readonly OpsNavItem[] = [
   },
   {
     category: 'models',
-    label: 'Models & Routing',
+    label: '模型与路由',
     route: { space: 'ops', category: 'models' },
     icon: (
       <svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
@@ -103,7 +103,7 @@ const OPS_NAV_ITEMS: readonly OpsNavItem[] = [
   },
   {
     category: 'memory',
-    label: 'Memory & Knowledge',
+    label: '记忆与知识库',
     route: { space: 'ops', category: 'memory' },
     icon: (
       <svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
@@ -115,7 +115,7 @@ const OPS_NAV_ITEMS: readonly OpsNavItem[] = [
   },
   {
     category: 'execution',
-    label: 'Execution & Runtime',
+    label: '执行与运行态',
     route: { space: 'ops', category: 'execution' },
     icon: (
       <svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
@@ -126,7 +126,7 @@ const OPS_NAV_ITEMS: readonly OpsNavItem[] = [
   },
   {
     category: 'governance',
-    label: 'Governance & Security',
+    label: '治理与安全',
     route: { space: 'ops', category: 'governance' },
     icon: (
       <svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
@@ -137,7 +137,7 @@ const OPS_NAV_ITEMS: readonly OpsNavItem[] = [
   },
   {
     category: 'evolution',
-    label: 'Evolution Lab',
+    label: '演进实验室',
     route: { space: 'ops', category: 'evolution' },
     icon: (
       <svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
@@ -147,7 +147,7 @@ const OPS_NAV_ITEMS: readonly OpsNavItem[] = [
   },
   {
     category: 'system',
-    label: 'System Operations',
+    label: '系统运维',
     route: { space: 'ops', category: 'system' },
     icon: (
       <svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
@@ -173,21 +173,21 @@ function resolveGuardPill(
   guardState: GuardState,
   guardStale: boolean,
 ): {
-  readonly label: 'ACTIVE' | 'STOPPED' | 'SYNCING' | 'ERROR';
+  readonly label: '运行中' | '已急停' | '同步中' | '连接异常';
   readonly tone: SemanticTone;
   readonly pulse: boolean;
   readonly mod: 'active' | 'stopped' | 'syncing' | 'error';
 } {
   if (guardState === 'stopped') {
-    return { label: 'STOPPED', tone: 'danger', pulse: false, mod: 'stopped' };
+    return { label: '已急停', tone: 'danger', pulse: false, mod: 'stopped' };
   }
   if (guardState === 'error') {
-    return { label: 'ERROR', tone: 'danger', pulse: false, mod: 'error' };
+    return { label: '连接异常', tone: 'danger', pulse: false, mod: 'error' };
   }
   if (guardState === 'loading' || guardStale) {
-    return { label: 'SYNCING', tone: 'info', pulse: true, mod: 'syncing' };
+    return { label: '同步中', tone: 'info', pulse: true, mod: 'syncing' };
   }
-  return { label: 'ACTIVE', tone: 'success', pulse: true, mod: 'active' };
+  return { label: '运行中', tone: 'success', pulse: true, mod: 'active' };
 }
 
 function isConflictOrStoppedError(err: unknown): boolean {
@@ -206,24 +206,24 @@ function formatKillSwitchError(err: unknown): { readonly title: string; readonly
   if (err instanceof OpcApiError) {
     if (err.status === 409 || err.code === 'CONFLICT_CAS') {
       return {
-        title: `CAS Conflict (${err.code})`,
-        message: `${err.message} Guard epochs have been refreshed; review the latest stopEpoch / recoveryEpoch before retrying.`,
+        title: `CAS 纪元冲突 (${err.code})`,
+        message: `${err.message} 安全纪元已刷新，请核对最新的 stopEpoch / recoveryEpoch 后重试。`,
       };
     }
     if (err.status === 403 || err.code === 'FORBIDDEN') {
       return {
-        title: `Permission Denied (${err.code})`,
+        title: `权限不足 (${err.code})`,
         message: err.message,
       };
     }
     return {
-      title: `${err.code} (HTTP ${err.status})`,
+      title: `操作失败：${err.code} (HTTP ${err.status})`,
       message: err.message,
     };
   }
   return {
-    title: 'Guard Operation Failed',
-    message: err instanceof Error ? err.message : 'Unable to reach server. Please retry.',
+    title: '安全控制操作失败',
+    message: err instanceof Error ? err.message : '无法连接服务端，请稍后重试。',
   };
 }
 
@@ -256,7 +256,7 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
   const [controlModal, setControlModal] = useState<'stop' | 'rearm' | null>(null);
   const [capturedRearmEpochs, setCapturedRearmEpochs] = useState<CapturedRearmEpochs | null>(null);
   const [stopReason, setStopReason] = useState<string>(
-    'Emergency stop initiated via Founder Console v1.3',
+    '通过 Founder Console v1.3 发起紧急止停',
   );
   const [rearmApprovalRef, setRearmApprovalRef] = useState<string>('');
   const [rearmInventoryRef, setRearmInventoryRef] = useState<string>('');
@@ -302,7 +302,7 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
       setGuardModalError(null);
       setGuardBannerNotice({
         tone: 'warning',
-        title: 'REARM INVALIDATED',
+        title: '恢复确认已失效',
         message: '公司安全纪元已变更（或已恢复运行），原恢复确认已失效，请重新核对后再次打开恢复确认。',
       });
     }
@@ -366,9 +366,9 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
     ) {
       setGuardBannerNotice({
         tone: 'warning',
-        title: 'GUARD NOT READY',
+        title: '安全状态尚未就绪',
         message:
-          'Company must be STOPPED with fresh stopEpoch and recoveryEpoch before opening Rearm confirmation.',
+          '公司必须处于已止停状态且拥有最新的 stopEpoch 与 recoveryEpoch，方可打开恢复运行确认窗口。',
       });
       return;
     }
@@ -382,16 +382,16 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
     event.preventDefault();
     if (guardState !== 'active' || guardStale) {
       setGuardModalError({
-        title: 'Guard State Changed',
-        message: 'Company must be in fresh ACTIVE state to execute Emergency Stop.',
+        title: '运行态状态已变更',
+        message: '公司必须处于最新已同步的运行中（ACTIVE）状态才能执行紧急止停。',
       });
       return;
     }
     const trimmedReason = stopReason.trim();
     if (trimmedReason.length === 0) {
       setGuardModalError({
-        title: 'Validation Error',
-        message: 'Stop reason is required before executing Emergency Stop.',
+        title: '校验失败',
+        message: '执行紧急止停前必须填写止停原因。',
       });
       return;
     }
@@ -428,7 +428,7 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
       } else {
         setGuardBannerNotice({
           tone: 'info',
-          title: 'GUARD STATE SYNCING',
+          title: '安全状态同步中',
           message: '检测到更新的守卫纪元，正在同步最新公司状态…',
         });
         triggerOpsRefresh();
@@ -474,24 +474,24 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
       closeRearmModal();
       setGuardBannerNotice({
         tone: 'warning',
-        title: 'REARM INVALIDATED',
+        title: '恢复确认已失效',
         message: '公司安全纪元已变更（或已恢复运行），原恢复确认已失效，请重新核对后再次打开恢复确认。',
       });
       return;
     }
     if (guardStale) {
       setGuardModalError({
-        title: 'Guard Epochs Not Ready',
+        title: '安全纪元尚未就绪',
         message:
-          'Company must be STOPPED with fresh stopEpoch and recoveryEpoch before rearming. Please wait for sync or click Refresh.',
+          '执行恢复前，公司必须处于已止停状态且拥有最新的 stopEpoch 与 recoveryEpoch，请等待同步完成或点击刷新。',
       });
       return;
     }
     const trimmedApproval = rearmApprovalRef.trim();
     if (trimmedApproval.length === 0) {
       setGuardModalError({
-        title: 'Validation Error',
-        message: 'Approval reference is required to rearm the company.',
+        title: '校验失败',
+        message: '恢复公司运行必须填写审批凭据编号。',
       });
       return;
     }
@@ -533,7 +533,7 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
       } else {
         setGuardBannerNotice({
           tone: 'info',
-          title: 'GUARD STATE SYNCING',
+          title: '安全状态同步中',
           message: '检测到更新的守卫纪元，正在同步最新公司状态…',
         });
         triggerOpsRefresh();
@@ -552,7 +552,7 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
         const codeTag = err instanceof OpcApiError ? `${err.code} / HTTP ${err.status}` : '409';
         setGuardBannerNotice({
           tone: 'warning',
-          title: 'REARM CONFIRMATION EXPIRED',
+          title: '恢复确认已过期',
           message: `恢复确认已失效（${codeTag}）：公司安全纪元已变更或状态冲突，正在重新同步最新纪元，请重新核对后再次打开恢复确认。`,
         });
         return;
@@ -577,13 +577,13 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
       {
         id: 'workspace-home',
         label: '返回用户工作台',
-        description: 'Switch back to User Workspace',
+        description: '切换回智能工作空间',
         onSelect: () => navigate({ space: 'workspace', page: 'home' }),
       },
       {
         id: 'disconnect',
-        label: 'Disconnect',
-        description: 'Clear local Bearer session token',
+        label: '退出登录',
+        description: '清除当前浏览器标签页的会话令牌',
         danger: true,
         onSelect: () => setDisconnectConfirmOpen(true),
       },
@@ -636,7 +636,7 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
               <rect x="2.5" y="10" width="5.5" height="5.5" rx="1.2" />
               <circle cx="12.75" cy="12.75" r="2.75" />
             </svg>
-            <span>Design System</span>
+            <span>设计系统</span>
           </span>
         </a>
 
@@ -644,7 +644,7 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
           type="button"
           className="ops-footer-btn"
           onClick={toggleTheme}
-          aria-label={theme === 'dark' ? 'Switch to Light theme' : 'Switch to Dark theme'}
+          aria-label={theme === 'dark' ? '切换至浅色模式' : '切换至深色模式'}
         >
           <span className="ops-footer-btn-left">
             {theme === 'dark' ? (
@@ -657,7 +657,7 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
                 <path d="M14.2 11.4A5.8 5.8 0 0 1 6.6 3.8a6 6 0 1 0 7.6 7.6Z" strokeLinejoin="round" />
               </svg>
             )}
-            <span>{theme === 'dark' ? 'Light Theme' : 'Dark Theme'}</span>
+            <span>{theme === 'dark' ? '浅色模式' : '深色模式'}</span>
           </span>
         </button>
 
@@ -683,23 +683,23 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
     <OpsRefreshContext.Provider value={opsRefreshValue}>
       <div className={shellClasses}>
         {/* Desktop Fixed Operations Sidebar (256px) */}
-        <aside className="ops-sidebar" aria-label="AI Operations Navigation">
+        <aside className="ops-sidebar" aria-label="AI 运维空间导航">
           <div className="ops-sidebar-header">
             <div className="ops-sidebar-brand-row">
               <span className="ops-brand-mark">{renderOpsBrandIcon()}</span>
               <div className="ops-brand-text">
                 <span className="ops-brand-name">OPC OS</span>
-                <span className="ops-brand-caption">AI Operations Console</span>
+                <span className="ops-brand-caption">AI 运维控制台</span>
               </div>
             </div>
-            <div className="ops-mode-banner" title="AI Operations · Founder Console v1.3">
+            <div className="ops-mode-banner" title="AI 运维空间 · Founder Console v1.3">
               <span className="ops-mode-dot" aria-hidden="true" />
-              <span className="ops-mode-banner-text">AI Operations · Founder Console v1.3</span>
+              <span className="ops-mode-banner-text">AI 运维空间 · Founder Console v1.3</span>
             </div>
           </div>
 
-          <nav className="ops-sidebar-nav" aria-label="Operations Categories">
-            <div className="ops-nav-section-label">Operations</div>
+          <nav className="ops-sidebar-nav" aria-label="运维功能模块">
+            <div className="ops-nav-section-label">运维管理</div>
             {renderCategoryLinks()}
           </nav>
 
@@ -710,7 +710,7 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
         <Drawer
           open={mobileMenuOpen}
           onClose={() => setMobileMenuOpen(false)}
-          title="OPC OS · AI Operations"
+          title="OPC OS · AI 运维空间"
           subtitle="Founder Console v1.3"
           side="left"
           width="sm"
@@ -719,7 +719,7 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
             <div className="ops-drawer-top">
               <div className="ops-mode-banner">
                 <span className="ops-mode-dot" aria-hidden="true" />
-                <span className="ops-mode-banner-text">AI Operations · Founder Console v1.3</span>
+                <span className="ops-mode-banner-text">AI 运维空间 · Founder Console v1.3</span>
               </div>
 
               <div className="ops-drawer-epoch-meta">
@@ -728,7 +728,7 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
                 <span>eventSeq: {eventSeqDisplay}</span>
               </div>
 
-              <nav className="ops-drawer-nav-list" aria-label="Mobile Operations Categories">
+              <nav className="ops-drawer-nav-list" aria-label="移动端运维导航">
                 {renderCategoryLinks()}
               </nav>
             </div>
@@ -743,7 +743,7 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
             <div className="ops-topbar-left">
               <div className="ops-topbar-menu-btn">
                 <IconButton
-                  label="Open operations navigation"
+                  label="打开运维导航菜单"
                   variant="ghost"
                   size="md"
                   onClick={() => setMobileMenuOpen(true)}
@@ -797,11 +797,11 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
                 size="sm"
                 loading={refreshing}
                 onClick={handleGlobalRefresh}
-                aria-label="Refresh core and active operations category"
+                aria-label="刷新当前运维状态"
                 title={
                   lastRefreshedAt !== null
-                    ? `Refresh (last synced ${formatRelativeTime(lastRefreshedAt)})`
-                    : 'Refresh'
+                    ? `刷新（上次同步：${formatRelativeTime(lastRefreshedAt)}）`
+                    : '刷新当前运维状态'
                 }
                 icon={
                   <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6">
@@ -813,7 +813,7 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
                   </svg>
                 }
               >
-                <span className="ops-topbar-refresh-label">Refresh</span>
+                <span className="ops-topbar-refresh-label">刷新</span>
               </Button>
 
               {guardState === 'active' ? (
@@ -824,8 +824,8 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
                   disabled={guardStale || guardActionBusy}
                   onClick={openStopModal}
                 >
-                  <span className="ops-kill-label-full">EMERGENCY STOP</span>
-                  <span className="ops-kill-label-short">STOP</span>
+                  <span className="ops-kill-label-full">紧急止停</span>
+                  <span className="ops-kill-label-short">止停</span>
                 </Button>
               ) : null}
 
@@ -837,18 +837,18 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
                   disabled={guardStale || guardActionBusy}
                   onClick={openRearmModal}
                 >
-                  <span className="ops-kill-label-full">REARM COMPANY</span>
-                  <span className="ops-kill-label-short">REARM</span>
+                  <span className="ops-kill-label-full">恢复运行</span>
+                  <span className="ops-kill-label-short">恢复</span>
                 </Button>
               ) : null}
 
               <Dropdown
-                triggerLabel={`Account menu: ${principalName}`}
+                triggerLabel={`${principalName} 账号菜单`}
                 align="right"
                 items={profileMenuItems}
                 trigger={
                   <span className="ops-profile-trigger">
-                    <AgentAvatar name={principalName} kind={principalKind} size="sm" />
+                    <AgentAvatar name={principalName} kind={principalKind} size="sm" decorative />
                     <span className="ops-profile-name">{principalName}</span>
                     <span className="ops-profile-chevron" aria-hidden="true">
                       <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6">
@@ -866,10 +866,9 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
             {guardState === 'stopped' ? (
               <div className="ops-banner ops-banner--stopped" role="alert">
                 <div className="ops-banner-content">
-                  <span className="ops-banner-title">COMPANY STOPPED</span>
+                  <span className="ops-banner-title">公司已紧急止停</span>
                   <span>
-                    Ordinary mutating commands are blocked (409 COMPANY_STOPPED). Read-only
-                    inspection and Rearm remain available.
+                    常规变更操作已被阻止（409 COMPANY_STOPPED），当前仍可进行只读巡检或执行恢复运行。
                   </span>
                   <span className="ops-banner-mono">
                     [stopEpoch={stopEpoch ?? '—'} · recoveryEpoch={recoveryEpoch ?? '—'}]
@@ -883,7 +882,7 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
                       disabled={guardStale || guardActionBusy}
                       onClick={openRearmModal}
                     >
-                      REARM COMPANY
+                      恢复运行
                     </Button>
                   </div>
                 ) : null}
@@ -893,10 +892,9 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
             {guardStale && guardState !== 'loading' ? (
               <div className="ops-banner ops-banner--syncing" role="status">
                 <div className="ops-banner-content">
-                  <span className="ops-banner-title">SYNCING</span>
+                  <span className="ops-banner-title">状态同步中</span>
                   <span>
-                    Reconciling live company guard state after tab resume; mutating controls are
-                    briefly paused until fresh epochs commit.
+                    正在重新核对公司实时安全守卫状态，最新纪元提交前变更类操作将短暂暂停。
                   </span>
                 </div>
               </div>
@@ -906,7 +904,7 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
               <div className="ops-banner ops-banner--error" role="alert">
                 <div className="ops-banner-content">
                   <span className="ops-banner-title">
-                    {coreForbidden ? 'ACCESS RESTRICTED' : 'SYNC ERROR'}
+                    {coreForbidden ? '访问受限' : '同步异常'}
                   </span>
                   <span>{coreError}</span>
                 </div>
@@ -918,7 +916,7 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
                       loading={refreshing}
                       onClick={handleGlobalRefresh}
                     >
-                      Retry
+                      重试
                     </Button>
                   </div>
                 ) : null}
@@ -946,7 +944,7 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
                     size="sm"
                     onClick={() => setGuardBannerNotice(null)}
                   >
-                    Dismiss
+                    关闭
                   </Button>
                 </div>
               </div>
@@ -965,8 +963,8 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
               setGuardModalError(null);
             }
           }}
-          title="Confirm Emergency Company Stop"
-          description="Founder Console v1.3 Kill-Switch"
+          title="确认紧急止停公司"
+          description="Founder Console v1.3 紧急止停开关"
           size="sm"
           footer={
             <>
@@ -979,7 +977,7 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
                   setGuardModalError(null);
                 }}
               >
-                Cancel
+                取消
               </Button>
               <Button
                 type="submit"
@@ -989,7 +987,7 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
                 loading={guardActionBusy}
                 disabled={guardState !== 'active' || stopReason.trim().length === 0 || guardStale}
               >
-                Execute StopCompany
+                执行紧急止停
               </Button>
             </>
           }
@@ -1000,9 +998,8 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
             onSubmit={(event) => void handleStopConfirm(event)}
           >
             <p className="ops-modal-notice ops-modal-notice--danger">
-              This atomically sets <code>stopped = true</code>, increments <code>stop_epoch</code>,
-              fences active execution leases, and blocks all normal mutations with{' '}
-              <code>409 COMPANY_STOPPED</code>.
+              此操作将原子性地设置 <code>stopped = true</code>、递增 <code>stop_epoch</code>
+              、隔离所有活跃执行租约，并以 <code>409 COMPANY_STOPPED</code> 阻止全部常规变更操作。
             </p>
 
             {guardModalError !== null ? (
@@ -1015,10 +1012,10 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
             ) : null}
 
             <Input
-              label="Stop Reason"
+              label="止停原因"
               value={stopReason}
               onChange={(event) => setStopReason(event.target.value)}
-              placeholder="Reason for emergency company stop"
+              placeholder="请输入紧急止停原因"
               required
               disabled={guardActionBusy}
               data-autofocus="true"
@@ -1034,8 +1031,8 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
               closeRearmModal();
             }
           }}
-          title="Rearm Stopped Company"
-          description="CAS-guarded recovery with explicit approval reference"
+          title="恢复公司运行"
+          description="基于 CAS 安全纪元校验并附带显式审批凭据的恢复操作"
           size="sm"
           footer={
             <>
@@ -1045,7 +1042,7 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
                 disabled={guardActionBusy}
                 onClick={closeRearmModal}
               >
-                Cancel
+                取消
               </Button>
               <Button
                 type="submit"
@@ -1063,7 +1060,7 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
                   rearmApprovalRef.trim().length === 0
                 }
               >
-                Execute RearmCompany
+                确认恢复运行
               </Button>
             </>
           }
@@ -1074,10 +1071,10 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
             onSubmit={(event) => void handleRearmConfirm(event)}
           >
             <p className="ops-modal-notice ops-modal-notice--success">
-              CAS check against captured{' '}
-              <code>expectedStopEpoch = {capturedRearmEpochs?.stopEpoch ?? '—'}</code> and{' '}
-              <code>expectedRecoveryEpoch = {capturedRearmEpochs?.recoveryEpoch ?? '—'}</code>. Old
-              fenced leases are never revived.
+              将严格校验已捕获的 CAS 安全纪元{' '}
+              <code>expectedStopEpoch = {capturedRearmEpochs?.stopEpoch ?? '—'}</code> 与{' '}
+              <code>expectedRecoveryEpoch = {capturedRearmEpochs?.recoveryEpoch ?? '—'}</code>
+              ；历史已被隔离的旧租约绝不会被重新激活。
             </p>
 
             {guardModalError !== null ? (
@@ -1090,8 +1087,8 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
             ) : null}
 
             <Input
-              label="Approval Reference"
-              placeholder="e.g. founder-incident-review-001"
+              label="审批凭据编号"
+              placeholder="例如：founder-incident-review-001"
               value={rearmApprovalRef}
               onChange={(event) => setRearmApprovalRef(event.target.value)}
               required
@@ -1100,8 +1097,8 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
             />
 
             <Input
-              label="Reconciliation Inventory Ref (Optional)"
-              placeholder="e.g. dr:inv-2026-12-01"
+              label="对账清单编号（可选）"
+              placeholder="例如：dr:inv-2026-12-01"
               value={rearmInventoryRef}
               onChange={(event) => setRearmInventoryRef(event.target.value)}
               disabled={guardActionBusy}
@@ -1117,10 +1114,10 @@ export function OperationsLayout({ children, className }: OperationsLayoutProps)
             setDisconnectConfirmOpen(false);
             disconnect();
           }}
-          title="Disconnect Session?"
-          description="This clears the Bearer access token stored in this browser tab and returns to the Login screen."
-          confirmLabel="Disconnect"
-          cancelLabel="Cancel"
+          title="确认退出当前会话？"
+          description="此操作将清除当前浏览器标签页中保存的访问令牌，并返回登录页面。"
+          confirmLabel="退出登录"
+          cancelLabel="取消"
           tone="danger"
         />
       </div>

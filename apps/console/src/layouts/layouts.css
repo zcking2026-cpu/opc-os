@@ -572,6 +572,13 @@
     gap: var(--ds-space-2);
   }
 
+  .ws-topbar-menu-btn .ds-icon-btn,
+  .ws-topbar-right .ds-btn,
+  .ws-topbar-right .ds-dropdown-trigger {
+    min-width: 40px;
+    min-height: 40px;
+  }
+
   .ws-topbar-company-name {
     font-size: var(--ds-text-base);
     max-width: 120px;

@@ -40,6 +40,7 @@ import {
 import {
   CommandBus,
   ackEvents,
+  cancelQueuedTicket,
   claimStep,
   commitAction,
   getActionIntent,
@@ -85,6 +86,8 @@ import {
   type HarnessExecutionResult,
   type HarnessMcpGatewayPort,
   type KernelActionIntentView,
+  type KernelCancelQueuedTicketInput,
+  type KernelCancelQueuedTicketResult,
   type KernelClaimStepInput,
   type KernelClaimStepResult,
   type KernelCommitActionInput,
@@ -1717,6 +1720,22 @@ export function createKernelRuntimePort(deps: {
           : {}),
         ...(input.leaseId !== undefined ? { leaseId: input.leaseId } : {}),
         ...(input.fencingEpoch !== undefined ? { fencingEpoch: input.fencingEpoch } : {}),
+      });
+      return {
+        ticketId: execResult.result.ticketId,
+        state: execResult.result.state,
+      };
+    },
+
+    async cancelQueuedTicket(
+      input: KernelCancelQueuedTicketInput,
+    ): Promise<KernelCancelQueuedTicketResult> {
+      const execResult = await cancelQueuedTicket(deps.bus, {
+        companyId: input.companyId,
+        actorPrincipalId: input.actorPrincipalId,
+        idempotencyKey: input.idempotencyKey,
+        ticketId: input.ticketId,
+        ...(input.reason !== undefined ? { reason: input.reason } : {}),
       });
       return {
         ticketId: execResult.result.ticketId,

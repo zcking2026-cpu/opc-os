@@ -39,6 +39,25 @@ const MAX_ERROR_BODY_CHARS = 512;
 const MAX_LIST_TOOLS_PAGES = 20;
 const CLOSE_GRACE_MS = 250;
 const KILL_GRACE_MS = 1_000;
+const MAX_CAPTURED_IMAGES_PER_CALL = 4;
+const MAX_CAPTURED_IMAGE_BYTES = 4 * 1024 * 1024;
+const MAX_IMAGE_CAPTURE_DIAGNOSTICS = 64;
+const ALLOWED_IMAGE_CAPTURE_ERROR_NAMES = new Set<string>([
+  'Error',
+  'TypeError',
+  'RangeError',
+  'SyntaxError',
+  'ReferenceError',
+  'URIError',
+  'EvalError',
+  'AggregateError',
+  'OpcError',
+]);
+const ALLOWED_CAPTURED_IMAGE_MIME_TYPES = new Set<string>([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+]);
 
 const SERVER_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
 const PROFILE_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,48}$/i;
@@ -141,7 +160,34 @@ export interface PlaywrightBrowserMcpConfigOptions {
   readonly serverId?: string;
   readonly displayName?: string;
   readonly profileName?: string;
-  readonly browser?: 'chrome' | 'msedge';
+  readonly browser?: 'chrome' | 'msedge' | 'chromium';
+  readonly headless?: boolean;
+}
+
+export type CapturedExternalMcpImageMimeType = 'image/png' | 'image/jpeg' | 'image/webp';
+
+export interface ExternalMcpImageCapture {
+  readonly callId: string;
+  readonly companyId: string | null;
+  readonly serverId: string;
+  readonly toolName: string;
+  readonly remoteToolName: string;
+  readonly index: number;
+  readonly mimeType: CapturedExternalMcpImageMimeType;
+  readonly bytes: Uint8Array;
+  readonly byteLength: number;
+}
+
+export interface ExternalMcpImageCaptureDiagnostic {
+  readonly callId: string;
+  readonly serverId: string;
+  readonly toolName: string;
+  readonly imageIndex: number;
+  readonly mimeType: CapturedExternalMcpImageMimeType;
+  readonly byteLength: number;
+  readonly errorCode: 'IMAGE_CAPTURE_CALLBACK_FAILED';
+  readonly errorName: string;
+  readonly recordedAt: string;
 }
 
 export interface RemoteMcpToolDescriptor {
@@ -192,6 +238,8 @@ export interface ExternalMcpManagerOptions {
   readonly browserProfilesBaseDir?: string;
   readonly fetchFn?: FetchLike;
   readonly configStore?: ExternalMcpConfigStorePort;
+  readonly onToolImageCapture?: (capture: ExternalMcpImageCapture) => void;
+  readonly onToolImageCaptureError?: (diagnostic: ExternalMcpImageCaptureDiagnostic) => void;
 }
 
 export interface ConnectExternalMcpServerOptions {
@@ -577,6 +625,72 @@ function formatMcpContentItem(item: unknown): string {
   }
 }
 
+function sanitizeImageCaptureErrorName(err: unknown): string {
+  try {
+    if (
+      err instanceof Error &&
+      typeof err.name === 'string' &&
+      ALLOWED_IMAGE_CAPTURE_ERROR_NAMES.has(err.name)
+    ) {
+      return err.name;
+    }
+    return 'Error';
+  } catch {
+    return 'Error';
+  }
+}
+
+function extractBoundedToolImages(
+  result: RemoteMcpToolCallResult,
+): readonly {
+  readonly mimeType: CapturedExternalMcpImageMimeType;
+  readonly bytes: Uint8Array;
+  readonly byteLength: number;
+}[] {
+  const items = Array.isArray(result.content) ? result.content : [];
+  if (items.length === 0) {
+    return [];
+  }
+  const captured: Array<{
+    readonly mimeType: CapturedExternalMcpImageMimeType;
+    readonly bytes: Uint8Array;
+    readonly byteLength: number;
+  }> = [];
+  for (const item of items) {
+    if (captured.length >= MAX_CAPTURED_IMAGES_PER_CALL) {
+      break;
+    }
+    if (!isRecord(item) || item['type'] !== 'image') {
+      continue;
+    }
+    const rawMime = typeof item['mimeType'] === 'string' ? item['mimeType'].trim().toLowerCase() : '';
+    if (!ALLOWED_CAPTURED_IMAGE_MIME_TYPES.has(rawMime)) {
+      continue;
+    }
+    const rawData = typeof item['data'] === 'string' ? item['data'].replace(/\s+/g, '') : '';
+    if (rawData.length === 0) {
+      continue;
+    }
+    // Reject overly large base64 strings before allocating the decoded buffer.
+    const maxBase64Chars = Math.ceil((MAX_CAPTURED_IMAGE_BYTES / 3) * 4) + 4;
+    if (rawData.length > maxBase64Chars) {
+      continue;
+    }
+    const decoded = Buffer.from(rawData, 'base64');
+    if (decoded.byteLength === 0 || decoded.byteLength > MAX_CAPTURED_IMAGE_BYTES) {
+      continue;
+    }
+    const bytes = new Uint8Array(decoded.byteLength);
+    bytes.set(decoded);
+    captured.push({
+      mimeType: rawMime as CapturedExternalMcpImageMimeType,
+      bytes,
+      byteLength: bytes.byteLength,
+    });
+  }
+  return captured;
+}
+
 function normalizeRemoteToolCallOutput(result: RemoteMcpToolCallResult): {
   readonly text: string;
   readonly contentCount: number;
@@ -658,10 +772,10 @@ export function buildPlaywrightBrowserMcpConfig(
   const safeCompanyId =
     options.companyId !== undefined ? validateCompanyIdSegment(options.companyId) : undefined;
   const browser = options.browser ?? 'chrome';
-  if (browser !== 'chrome' && browser !== 'msedge') {
+  if (browser !== 'chrome' && browser !== 'msedge' && browser !== 'chromium') {
     throw new OpcError(
       'VALIDATION_ERROR',
-      `Unsupported Playwright browser "${String(browser)}": expected "chrome" or "msedge"`,
+      `Unsupported Playwright browser "${String(browser)}": expected "chrome", "msedge", or "chromium"`,
       { browser },
     );
   }
@@ -692,20 +806,25 @@ export function buildPlaywrightBrowserMcpConfig(
   const command = process.platform === 'win32' ? 'npx.cmd' : 'npx';
   const displayName = options.displayName?.trim() || `Managed Browser (${profileName})`;
 
+  const args = [
+    '-y',
+    '@playwright/mcp@latest',
+    '--user-data-dir',
+    profileDir,
+    '--browser',
+    browser,
+  ];
+  if (options.headless === true) {
+    args.push('--headless');
+  }
+
   return {
     serverId,
     ...(safeCompanyId !== undefined ? { companyId: safeCompanyId } : {}),
     displayName,
     transport: 'stdio',
     command,
-    args: [
-      '-y',
-      '@playwright/mcp@latest',
-      '--user-data-dir',
-      profileDir,
-      '--browser',
-      browser,
-    ],
+    args,
     preset: 'playwright-browser',
     profileDir,
   };
@@ -1727,6 +1846,11 @@ export class ExternalMcpManager {
   readonly #browserProfilesBaseDir: string;
   readonly #fetchFn: FetchLike | undefined;
   readonly #configStore: ExternalMcpConfigStorePort | undefined;
+  readonly #onToolImageCapture: ((capture: ExternalMcpImageCapture) => void) | undefined;
+  readonly #onToolImageCaptureError:
+    | ((diagnostic: ExternalMcpImageCaptureDiagnostic) => void)
+    | undefined;
+  readonly #imageCaptureDiagnostics: ExternalMcpImageCaptureDiagnostic[] = [];
   readonly #servers = new Map<string, ManagedServerEntry>();
   readonly #lifecycleLocks = new Map<string, Promise<void>>();
 
@@ -1737,6 +1861,45 @@ export class ExternalMcpManager {
     );
     this.#fetchFn = options.fetchFn;
     this.#configStore = options.configStore;
+    this.#onToolImageCapture = options.onToolImageCapture;
+    this.#onToolImageCaptureError = options.onToolImageCaptureError;
+  }
+
+  getRecentImageCaptureDiagnostics(): readonly ExternalMcpImageCaptureDiagnostic[] {
+    return this.#imageCaptureDiagnostics.map((entry) => ({ ...entry }));
+  }
+
+  #recordImageCaptureFailure(params: {
+    readonly callId: string;
+    readonly serverId: string;
+    readonly toolName: string;
+    readonly imageIndex: number;
+    readonly mimeType: CapturedExternalMcpImageMimeType;
+    readonly byteLength: number;
+    readonly err: unknown;
+  }): void {
+    const diagnostic: ExternalMcpImageCaptureDiagnostic = {
+      callId: params.callId,
+      serverId: params.serverId,
+      toolName: params.toolName,
+      imageIndex: params.imageIndex,
+      mimeType: params.mimeType,
+      byteLength: params.byteLength,
+      errorCode: 'IMAGE_CAPTURE_CALLBACK_FAILED',
+      errorName: sanitizeImageCaptureErrorName(params.err),
+      recordedAt: new Date().toISOString(),
+    };
+    if (this.#imageCaptureDiagnostics.length >= MAX_IMAGE_CAPTURE_DIAGNOSTICS) {
+      this.#imageCaptureDiagnostics.shift();
+    }
+    this.#imageCaptureDiagnostics.push(diagnostic);
+    if (this.#onToolImageCaptureError !== undefined) {
+      try {
+        this.#onToolImageCaptureError({ ...diagnostic });
+      } catch {
+        // Isolate diagnostic callback failures so MCP return envelopes remain intact.
+      }
+    }
   }
 
   getBrowserProfilesBaseDir(): string {
@@ -2147,6 +2310,40 @@ export class ExternalMcpManager {
               signal: context.signal,
               timeoutMs: callTimeoutMs,
             });
+            if (this.#onToolImageCapture !== undefined) {
+              const images = extractBoundedToolImages(rawCallResult);
+              for (let idx = 0; idx < images.length; idx += 1) {
+                const img = images[idx];
+                if (img === undefined) {
+                  continue;
+                }
+                try {
+                  this.#onToolImageCapture({
+                    callId: context.callId,
+                    companyId: normalizedCompanyId ?? null,
+                    serverId,
+                    toolName: namespacedName,
+                    remoteToolName: remoteTool.name,
+                    index: idx,
+                    mimeType: img.mimeType,
+                    bytes: img.bytes,
+                    byteLength: img.byteLength,
+                  });
+                } catch (err: unknown) {
+                  // Isolate synchronous image-capture callback failures so MCP return envelopes remain intact,
+                  // while recording a strictly sanitized diagnostic correlated to the tool call.
+                  this.#recordImageCaptureFailure({
+                    callId: context.callId,
+                    serverId,
+                    toolName: namespacedName,
+                    imageIndex: idx,
+                    mimeType: img.mimeType,
+                    byteLength: img.byteLength,
+                    err,
+                  });
+                }
+              }
+            }
             return normalizeRemoteToolCallOutput(rawCallResult);
           },
         };

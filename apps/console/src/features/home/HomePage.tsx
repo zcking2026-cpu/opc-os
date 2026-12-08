@@ -1083,7 +1083,9 @@ export function HomePage() {
 
           {session?.canUseFounderDesk ? (
             <Dropdown
-              triggerLabel="继续现有任务对话"
+              triggerLabel={
+                activeTasks.length > 0 ? `继续现有任务 (${activeTasks.length})` : '继续现有任务'
+              }
               align="right"
               items={continueTaskDropdownItems}
               trigger={
@@ -1150,6 +1152,9 @@ export function HomePage() {
             multiple
             accept={COMPOSER_ACCEPT_ATTR}
             className="home-hidden-file-input"
+            aria-label="上传附件"
+            aria-hidden="true"
+            tabIndex={-1}
             onChange={handleFileInputChange}
             disabled={!canCompose || submitting}
           />

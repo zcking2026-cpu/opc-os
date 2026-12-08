@@ -24,7 +24,7 @@
   /* ── Text Hierarchy ── */
   --ds-text-primary: #0f172a;
   --ds-text-secondary: #475569;
-  --ds-text-tertiary: #64748b;
+  --ds-text-tertiary: #4b5563;
   --ds-text-inverse: #ffffff;
 
   /* ── Primary Brand Accent (Enterprise Indigo-Blue) ── */
@@ -38,6 +38,8 @@
   /* ── Semantic Status Colors ── */
   --ds-success: #059669;
   --ds-success-hover: #047857;
+  --ds-success-solid: #047857;
+  --ds-success-solid-hover: #065f46;
   --ds-success-soft: rgba(5, 150, 105, 0.09);
   --ds-success-border: rgba(5, 150, 105, 0.28);
   --ds-success-text: #047857;
@@ -46,7 +48,7 @@
   --ds-warning-hover: #b45309;
   --ds-warning-soft: rgba(217, 119, 6, 0.1);
   --ds-warning-border: rgba(217, 119, 6, 0.3);
-  --ds-warning-text: #b45309;
+  --ds-warning-text: #92400e;
 
   --ds-danger: #dc2626;
   --ds-danger-hover: #b91c1c;
@@ -182,6 +184,8 @@
 
   --ds-success: #10b981;
   --ds-success-hover: #059669;
+  --ds-success-solid: #047857;
+  --ds-success-solid-hover: #065f46;
   --ds-success-soft: rgba(16, 185, 129, 0.15);
   --ds-success-border: rgba(16, 185, 129, 0.36);
   --ds-success-text: #6ee7b7;

@@ -276,14 +276,13 @@ export function OpsCapabilitiesMcpPage() {
       <div className="ops-page-header">
         <div className="ops-page-heading">
           <div className="ops-page-title-row">
-            <h2 className="ops-page-title">Capabilities &amp; Skills</h2>
+            <h2 className="ops-page-title">能力注册表与外部 MCP（Capabilities &amp; Skills）</h2>
             <Badge tone="info" size="sm">
-              {capabilities.length} Capabilities · {mcpServers.length} MCP Servers
+              {capabilities.length} 项能力 · {mcpServers.length} 个 MCP 连接器
             </Badge>
           </div>
           <p className="ops-page-subtitle">
-            Manage External MCP Connectors, Managed Browser profiles, and the 8-Kind Capability
-            Registry with CANARY / ACTIVE publishing and quarantine controls.
+            管理外部 MCP 连接器、托管浏览器登录配置，以及 8 类能力注册表的灰度发布（CANARY / ACTIVE）与隔离控制。
           </p>
         </div>
         <div className="ops-page-actions">
@@ -293,7 +292,7 @@ export function OpsCapabilitiesMcpPage() {
             loading={loading}
             onClick={() => void loadCategoryData()}
           >
-            Reload Category
+            刷新视图
           </Button>
         </div>
       </div>

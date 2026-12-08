@@ -100,6 +100,10 @@
   line-height: 1;
 }
 
+.ds-avatar-initials::before {
+  content: attr(data-initials);
+}
+
 .ds-avatar--sm {
   width: 24px;
   height: 24px;
@@ -1145,6 +1149,12 @@
   font-weight: 500;
   color: var(--ds-text-tertiary);
   user-select: none;
+  border-radius: var(--ds-radius-sm);
+}
+
+.ds-approval-tech summary:focus-visible {
+  outline: none;
+  box-shadow: var(--ds-focus-ring);
 }
 
 .ds-approval-tech-grid {

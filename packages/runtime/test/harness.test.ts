@@ -5,6 +5,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import type { RequestTicketState } from '@opc/domain';
 import {
   HttpModelGateway,
   LocalArtifactStore,
@@ -49,6 +50,8 @@ import {
   type ExternalActionAdapterPort,
   type HarnessMcpGatewayPort,
   type KernelActionIntentView,
+  type KernelCancelQueuedTicketInput,
+  type KernelCancelQueuedTicketResult,
   type KernelClaimStepInput,
   type KernelClaimStepResult,
   type KernelCommitActionInput,
@@ -96,25 +99,58 @@ interface InMemoryKernelState {
   readonly slotRequests: KernelRequestGatewaySlotInput[];
   readonly handoffs: KernelMarkTicketHandoffInput[];
   readonly ticketReleases: KernelReleaseOrObserveTicketInput[];
+  readonly ticketCancellations: KernelCancelQueuedTicketInput[];
+  readonly ticketStates: Map<TicketId, RequestTicketState>;
   readonly heartbeats: KernelHeartbeatInput[];
+  readonly maxRequests: number | null;
   fencingEpoch: number;
   leaseActive: boolean;
   currentLeaseId: LeaseId | null;
   currentRunId: RunId | null;
   nextSlotState: 'RESERVED' | 'QUEUED';
+  promoteTicket(tid: TicketId): void;
+  expireTicket(tid: TicketId): void;
 }
 
 function createInMemoryKernel(
   overrides: Partial<
     Pick<
       InMemoryKernelState,
-      'executionTier' | 'capabilityRef' | 'stepInput' | 'nextSlotState'
+      'executionTier' | 'capabilityRef' | 'stepInput' | 'nextSlotState' | 'maxRequests'
     >
   > = {},
 ): { readonly kernel: RuntimeKernelPort; readonly state: InMemoryKernelState } {
   const cid = companyId(randomUUID());
   const tid = taskId(randomUUID());
   const sid = stepId(randomUUID());
+  const ticketStates = new Map<TicketId, RequestTicketState>();
+  const queuedOrder: TicketId[] = [];
+
+  const countOccupiedSlots = (): number => {
+    let occupied = 0;
+    for (const ticketState of ticketStates.values()) {
+      if (
+        ticketState === 'RESERVED' ||
+        ticketState === 'HANDOFF_MARKED' ||
+        ticketState === 'UNKNOWN'
+      ) {
+        occupied += 1;
+      }
+    }
+    return occupied;
+  };
+
+  const promoteEligibleQueuedTickets = (): void => {
+    if (state.maxRequests === null) {
+      return;
+    }
+    while (countOccupiedSlots() < state.maxRequests && queuedOrder.length > 0) {
+      const nextTid = queuedOrder.shift()!;
+      if (ticketStates.get(nextTid) === 'QUEUED') {
+        ticketStates.set(nextTid, 'RESERVED');
+      }
+    }
+  };
 
   const state: InMemoryKernelState = {
     companyId: cid,
@@ -131,12 +167,38 @@ function createInMemoryKernel(
     slotRequests: [],
     handoffs: [],
     ticketReleases: [],
+    ticketCancellations: [],
+    ticketStates,
     heartbeats: [],
+    maxRequests: overrides.maxRequests ?? null,
     fencingEpoch: 0,
     leaseActive: false,
     currentLeaseId: null,
     currentRunId: null,
     nextSlotState: overrides.nextSlotState ?? 'RESERVED',
+    promoteTicket(targetTicketId: TicketId): void {
+      const current = ticketStates.get(targetTicketId);
+      if (current !== 'QUEUED') {
+        throw new Error(`Expected QUEUED ticket for promoteTicket, got ${String(current)}`);
+      }
+      ticketStates.set(targetTicketId, 'RESERVED');
+      const idx = queuedOrder.indexOf(targetTicketId);
+      if (idx >= 0) {
+        queuedOrder.splice(idx, 1);
+      }
+    },
+    expireTicket(targetTicketId: TicketId): void {
+      const current = ticketStates.get(targetTicketId);
+      if (current !== 'QUEUED' && current !== 'RESERVED') {
+        throw new Error(`Expected QUEUED or RESERVED ticket for expireTicket, got ${String(current)}`);
+      }
+      ticketStates.set(targetTicketId, 'EXPIRED');
+      const idx = queuedOrder.indexOf(targetTicketId);
+      if (idx >= 0) {
+        queuedOrder.splice(idx, 1);
+      }
+      promoteEligibleQueuedTickets();
+    },
   };
 
   let ticketSeq = 0;
@@ -244,7 +306,12 @@ function createInMemoryKernel(
       const tid: TicketId = ticketId(randomUUID());
       const now = new Date().toISOString();
       const later = new Date(Date.now() + 30_000).toISOString();
-      if (state.nextSlotState === 'QUEUED') {
+      const shouldQueue =
+        (state.maxRequests !== null && countOccupiedSlots() >= state.maxRequests) ||
+        state.nextSlotState === 'QUEUED';
+      if (shouldQueue) {
+        ticketStates.set(tid, 'QUEUED');
+        queuedOrder.push(tid);
         return {
           ticketId: tid,
           state: 'QUEUED',
@@ -254,6 +321,7 @@ function createInMemoryKernel(
           dispatchExpiresAtIso: null,
         };
       }
+      ticketStates.set(tid, 'RESERVED');
       return {
         ticketId: tid,
         state: 'RESERVED',
@@ -267,7 +335,19 @@ function createInMemoryKernel(
     async markTicketHandoff(
       input: KernelMarkTicketHandoffInput,
     ): Promise<{ readonly ticketId: TicketId; readonly state: 'HANDOFF_MARKED' }> {
+      const currentState = ticketStates.get(input.ticketId);
+      if (currentState === undefined) {
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Request ticket not found or access denied');
+      }
+      if (currentState !== 'RESERVED') {
+        throw new OpcError(
+          'INVALID_STATE_TRANSITION',
+          `Cannot mark handoff on ticket in state ${currentState}`,
+          { ticketId: input.ticketId, state: currentState },
+        );
+      }
       state.handoffs.push(input);
+      ticketStates.set(input.ticketId, 'HANDOFF_MARKED');
       return {
         ticketId: input.ticketId,
         state: 'HANDOFF_MARKED',
@@ -277,10 +357,70 @@ function createInMemoryKernel(
     async releaseOrObserveTicket(
       input: KernelReleaseOrObserveTicketInput,
     ): Promise<KernelReleaseOrObserveTicketResult> {
+      const currentState = ticketStates.get(input.ticketId);
+      if (currentState === undefined) {
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Request ticket not found or access denied');
+      }
+      if (input.outcome === 'UNKNOWN') {
+        if (currentState !== 'HANDOFF_MARKED') {
+          throw new OpcError(
+            'INVALID_STATE_TRANSITION',
+            `Cannot mark ticket in state ${currentState} as UNKNOWN`,
+            { ticketId: input.ticketId, state: currentState },
+          );
+        }
+        state.ticketReleases.push(input);
+        ticketStates.set(input.ticketId, 'UNKNOWN');
+        return {
+          ticketId: input.ticketId,
+          state: 'UNKNOWN',
+        };
+      }
+      if (input.evidenceRef === undefined || input.evidenceRef === null || input.evidenceRef.trim().length === 0) {
+        throw new OpcError('VALIDATION_ERROR', 'evidenceRef must be a non-empty string');
+      }
+      if (currentState !== 'HANDOFF_MARKED' && currentState !== 'UNKNOWN') {
+        throw new OpcError(
+          'INVALID_STATE_TRANSITION',
+          `Cannot release ticket in state ${currentState}; expected HANDOFF_MARKED or UNKNOWN`,
+          { ticketId: input.ticketId, state: currentState },
+        );
+      }
       state.ticketReleases.push(input);
+      ticketStates.set(input.ticketId, 'RELEASED');
+      promoteEligibleQueuedTickets();
       return {
         ticketId: input.ticketId,
-        state: input.outcome,
+        state: 'RELEASED',
+      };
+    },
+
+    async cancelQueuedTicket(
+      input: KernelCancelQueuedTicketInput,
+    ): Promise<KernelCancelQueuedTicketResult> {
+      const currentState = ticketStates.get(input.ticketId);
+      if (currentState === undefined) {
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Request ticket not found or access denied');
+      }
+      if (currentState !== 'QUEUED' && currentState !== 'RESERVED') {
+        throw new OpcError(
+          'INVALID_STATE_TRANSITION',
+          `Cannot cancel ticket in state ${currentState}`,
+          { ticketId: input.ticketId, state: currentState },
+        );
+      }
+      state.ticketCancellations.push(input);
+      ticketStates.set(input.ticketId, 'CANCELLED');
+      const idx = queuedOrder.indexOf(input.ticketId);
+      if (idx >= 0) {
+        queuedOrder.splice(idx, 1);
+      }
+      if (currentState === 'RESERVED') {
+        promoteEligibleQueuedTickets();
+      }
+      return {
+        ticketId: input.ticketId,
+        state: 'CANCELLED',
       };
     },
 
@@ -983,6 +1123,9 @@ describe('AgentHarness', () => {
 
     expect(parked.status).toBe('WAITING_QUOTA');
     expect(state.slotRequests).toHaveLength(1);
+    if (parked.status === 'WAITING_QUOTA') {
+      state.promoteTicket(parked.ticketId);
+    }
 
     // Resume after quota.request_ready promotes the queued ticket
     const resumed = await harness.executeStep({
@@ -1250,6 +1393,9 @@ describe('AgentHarness', () => {
       });
       expect(parked.status).toBe('WAITING_QUOTA');
       expect(state.slotRequests).toHaveLength(1);
+      if (parked.status === 'WAITING_QUOTA') {
+        state.promoteTicket(parked.ticketId);
+      }
 
       const fencedKernel: RuntimeKernelPort = {
         ...kernel,
@@ -1315,6 +1461,9 @@ describe('AgentHarness', () => {
       remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
     });
     expect(parked.status).toBe('WAITING_QUOTA');
+    if (parked.status === 'WAITING_QUOTA') {
+      state.promoteTicket(parked.ticketId);
+    }
 
     state.nextSlotState = 'RESERVED';
     let firstHandoffAttempt = true;
@@ -3811,5 +3960,449 @@ describe('AgentHarness', () => {
     const omittedCalls = await runCase(undefined, 'high');
     expect(omittedCalls).toHaveLength(1);
     expect('reasoningEffort' in omittedCalls[0]!).toBe(false);
+  });
+
+  it('invokes prepareModelRequest before quota admission and re-admits undersized promoted tickets', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'opc-harness-prepare-'));
+    tempDirs.push(dir);
+    const { kernel, state } = createInMemoryKernel({ nextSlotState: 'QUEUED' });
+    const observedInvokeRequests: ModelInvokeRequest[] = [];
+    let prepareCalls = 0;
+
+    const caps: ModelCapabilities = {
+      providerId: 'mock-provider',
+      modelId: 'mock-model-v1',
+      maxContextTokens: 16_384,
+      maxOutputTokens: 2_048,
+      supportsStreaming: true,
+      supportsJsonMode: true,
+      supportsToolCalls: true,
+    };
+
+    const modelGateway: ModelGatewayPort = {
+      describe: () => caps,
+      listModels: () => [caps],
+      async *invokeStream(req) {
+        observedInvokeRequests.push(req);
+        const text = JSON.stringify({
+          type: 'complete',
+          summary: 'vision complete',
+          outputText: 'ok',
+        });
+        yield { type: 'chunk', delta: text, index: 0 };
+        yield {
+          type: 'done',
+          finishReason: 'stop',
+          fullText: text,
+          usage: {
+            inputTokens: 1_400,
+            outputTokens: 20,
+            costMicroUsd: nonNegativeMicroUsd(50n),
+          },
+          usageReported: true,
+        };
+      },
+    };
+
+    const harness = new AgentHarness({
+      kernel,
+      modelGateway,
+      mcpGateway: new MockMcpServer(),
+      artifactStore: new LocalArtifactStore(dir),
+      prepareModelRequest: ({ messages }) => {
+        prepareCalls += 1;
+        const additionalInputTokens = prepareCalls === 1 ? 500 : 1_200;
+        return {
+          messages: [
+            ...messages,
+            {
+              role: 'user',
+              content: '[screenshot]',
+              contentParts: [
+                { type: 'text', text: 'Inspect captured screenshot' },
+                {
+                  type: 'image_url',
+                  imageUrl: { url: 'data:image/png;base64,iVBORw0KGgo=', detail: 'high' },
+                },
+              ],
+            },
+          ],
+          additionalInputTokens,
+        };
+      },
+    });
+
+    const commonInput = {
+      companyId: state.companyId,
+      actorPrincipalId: principalId(randomUUID()),
+      reconcilerPrincipalId: principalId(randomUUID()),
+      stepId: state.stepId,
+      constitutionPolicy: 'Policy.',
+      goalAcceptance: 'Goal.',
+      taskContract: 'Contract.',
+      profileCandidates: DEFAULT_PROFILES,
+      allowedDataRegions: ['us-east-1'],
+      dataSensitivity: 'internal' as const,
+      minQualityScore: 70,
+      remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+    };
+
+    // First attempt: parks in QUEUED with first image token bound (+500)
+    const first = await harness.executeStep(commonInput);
+    expect(first.status).toBe('WAITING_QUOTA');
+    expect(state.slotRequests).toHaveLength(1);
+    const firstRequestedTokens = Number(state.slotRequests[0]!.requestedTokens);
+    expect(firstRequestedTokens).toBeGreaterThan(500);
+    if (first.status !== 'WAITING_QUOTA') {
+      throw new Error('Expected WAITING_QUOTA');
+    }
+
+    // Resume after promotion: prepareModelRequest now requires +1200 (> promoted ticket's +500 bound)
+    // Harness must cancel the undersized promoted RESERVED ticket via cancelQueuedTicket and re-admit!
+    state.promoteTicket(first.ticketId);
+    state.nextSlotState = 'RESERVED';
+    const second = await harness.executeStep(commonInput);
+    expect(second.status).toBe('SUBMITTED_FOR_VERIFICATION');
+    expect(state.slotRequests).toHaveLength(2);
+    expect(Number(state.slotRequests[1]!.requestedTokens)).toBeGreaterThan(firstRequestedTokens);
+    expect(state.ticketCancellations).toHaveLength(1);
+    expect(state.ticketCancellations[0]?.ticketId).toBe(first.ticketId);
+    expect(state.ticketCancellations[0]?.actorPrincipalId).toBe(commonInput.actorPrincipalId);
+    expect(state.ticketCancellations[0]?.reason?.startsWith('model-rebound:')).toBe(true);
+    expect(state.ticketStates.get(first.ticketId)).toBe('CANCELLED');
+    expect(state.ticketReleases.some((r) => r.evidenceRef?.startsWith('model-rebound:'))).toBe(false);
+    expect(observedInvokeRequests).toHaveLength(1);
+    const lastMsg = observedInvokeRequests[0]!.messages.at(-1);
+    expect(lastMsg?.contentParts?.[1]).toMatchObject({
+      type: 'image_url',
+      imageUrl: { url: 'data:image/png;base64,iVBORw0KGgo=', detail: 'high' },
+    });
+  });
+
+  it('enforces real kernel state machine (rejecting RELEASED on RESERVED) and cancels undersized RESERVED ticket before re-admission under maxRequests = 1', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'opc-harness-maxreq1-'));
+    tempDirs.push(dir);
+
+    const { kernel, state } = createInMemoryKernel({ maxRequests: 1 });
+    const actorId = principalId(randomUUID());
+    const reconcilerId = principalId(randomUUID());
+
+    // Occupy the sole capacity slot (maxRequests = 1) with an in-flight ticket
+    const blocker = await kernel.requestGatewaySlot({
+      companyId: state.companyId,
+      actorPrincipalId: actorId,
+      idempotencyKey: `blocker-slot:${randomUUID()}`,
+      requestKind: 'model.invoke',
+      requestKey: 'blocker-req-1',
+      requestedTokens: 100,
+    });
+    expect(blocker.state).toBe('RESERVED');
+
+    // Verify in-memory double enforces real kernel rule: releaseOrObserveTicket('RELEASED') MUST reject RESERVED
+    await expect(
+      kernel.releaseOrObserveTicket({
+        companyId: state.companyId,
+        actorPrincipalId: reconcilerId,
+        idempotencyKey: `invalid-release:${blocker.ticketId}`,
+        ticketId: blocker.ticketId,
+        outcome: 'RELEASED',
+        evidenceRef: 'must-reject-reserved',
+      }),
+    ).rejects.toMatchObject({ name: 'OpcError', code: 'INVALID_STATE_TRANSITION' });
+
+    await kernel.markTicketHandoff({
+      companyId: state.companyId,
+      actorPrincipalId: actorId,
+      idempotencyKey: `blocker-handoff:${blocker.ticketId}`,
+      ticketId: blocker.ticketId,
+    });
+
+    const timeline: string[] = [];
+    const tracedKernel: RuntimeKernelPort = {
+      ...kernel,
+      async cancelQueuedTicket(input) {
+        timeline.push(`cancel:${input.ticketId}`);
+        return await kernel.cancelQueuedTicket!(input);
+      },
+      async requestGatewaySlot(input) {
+        timeline.push(`slot:${input.requestKey}`);
+        return await kernel.requestGatewaySlot(input);
+      },
+    };
+
+    let prepareCalls = 0;
+    const caps: ModelCapabilities = {
+      providerId: 'mock-provider',
+      modelId: 'mock-model-v1',
+      maxContextTokens: 16_384,
+      maxOutputTokens: 2_048,
+      supportsStreaming: true,
+      supportsJsonMode: true,
+      supportsToolCalls: true,
+    };
+    const modelGateway: ModelGatewayPort = {
+      describe: () => caps,
+      listModels: () => [caps],
+      async *invokeStream() {
+        const text = JSON.stringify({
+          type: 'complete',
+          summary: 'maxRequests=1 complete',
+          outputText: 'ok',
+        });
+        yield { type: 'chunk', delta: text, index: 0 };
+        yield {
+          type: 'done',
+          finishReason: 'stop',
+          fullText: text,
+          usage: {
+            inputTokens: 1_400,
+            outputTokens: 20,
+            costMicroUsd: nonNegativeMicroUsd(50n),
+          },
+          usageReported: true,
+        };
+      },
+    };
+
+    const harness = new AgentHarness({
+      kernel: tracedKernel,
+      modelGateway,
+      mcpGateway: new MockMcpServer(),
+      artifactStore: new LocalArtifactStore(dir),
+      prepareModelRequest: ({ messages }) => {
+        prepareCalls += 1;
+        return {
+          messages,
+          additionalInputTokens: prepareCalls === 1 ? 400 : 1_100,
+        };
+      },
+    });
+
+    const commonInput = {
+      companyId: state.companyId,
+      actorPrincipalId: actorId,
+      reconcilerPrincipalId: reconcilerId,
+      stepId: state.stepId,
+      constitutionPolicy: 'Policy.',
+      goalAcceptance: 'Goal.',
+      taskContract: 'Contract.',
+      profileCandidates: DEFAULT_PROFILES,
+      allowedDataRegions: ['us-east-1'],
+      dataSensitivity: 'internal' as const,
+      minQualityScore: 70,
+      remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+    };
+
+    // 1. Step parks in QUEUED because blocker occupies maxRequests = 1
+    const parked = await harness.executeStep(commonInput);
+    expect(parked.status).toBe('WAITING_QUOTA');
+    if (parked.status !== 'WAITING_QUOTA') {
+      throw new Error('Expected WAITING_QUOTA');
+    }
+    expect(state.ticketStates.get(parked.ticketId)).toBe('QUEUED');
+
+    // 2. Blocker completes -> kernel automatically promotes parked.ticketId to RESERVED (occupying the 1 slot!)
+    await kernel.releaseOrObserveTicket({
+      companyId: state.companyId,
+      actorPrincipalId: reconcilerId,
+      idempotencyKey: `blocker-release:${blocker.ticketId}`,
+      ticketId: blocker.ticketId,
+      outcome: 'RELEASED',
+      evidenceRef: 'blocker-done',
+    });
+    expect(state.ticketStates.get(parked.ticketId)).toBe('RESERVED');
+
+    // 3. Step resumes with expanded request (+1100 > +400):
+    //    Must cancel parked.ticketId (RESERVED -> CANCELLED) BEFORE requesting the replacement slot,
+    //    otherwise maxRequests = 1 would queue the replacement behind itself!
+    const resumed = await harness.executeStep(commonInput);
+    expect(resumed.status).toBe('SUBMITTED_FOR_VERIFICATION');
+    expect(state.ticketStates.get(parked.ticketId)).toBe('CANCELLED');
+    expect(state.ticketCancellations).toHaveLength(1);
+    expect(state.ticketCancellations[0]?.ticketId).toBe(parked.ticketId);
+    expect(state.slotRequests).toHaveLength(3); // blocker + parked + replacement
+    expect(timeline).toHaveLength(3); // slot(parked), cancel(parked), slot(replacement)
+    expect(timeline[1]).toBe(`cancel:${parked.ticketId}`);
+    expect(timeline[2]).toMatch(/^slot:/);
+  });
+
+  it('fails closed without re-admission when undersized ticket cancellation fails or returns non-terminal state, and proceeds when already expired', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'opc-harness-cancel-fail-'));
+    tempDirs.push(dir);
+
+    const makeHarnessInput = (state: InMemoryKernelState) => ({
+      companyId: state.companyId,
+      actorPrincipalId: principalId(randomUUID()),
+      reconcilerPrincipalId: principalId(randomUUID()),
+      stepId: state.stepId,
+      constitutionPolicy: 'Policy.',
+      goalAcceptance: 'Goal.',
+      taskContract: 'Contract.',
+      profileCandidates: DEFAULT_PROFILES,
+      allowedDataRegions: ['us-east-1'],
+      dataSensitivity: 'internal' as const,
+      minQualityScore: 70,
+      remainingBudgetMicroUsd: nonNegativeMicroUsd(10_000n),
+    });
+
+    const parkUndersized = async (
+      kernel: RuntimeKernelPort,
+      state: InMemoryKernelState,
+      prepareTokens: { current: number },
+    ) => {
+      const harness = new AgentHarness({
+        kernel,
+        modelGateway: new MockModelProvider({
+          scriptedResponses: [
+            {
+              chunks: [
+                JSON.stringify({
+                  type: 'complete',
+                  summary: 'ok',
+                  outputText: 'done',
+                }),
+              ],
+            },
+          ],
+        }),
+        mcpGateway: new MockMcpServer(),
+        artifactStore: new LocalArtifactStore(dir),
+        prepareModelRequest: ({ messages }) => ({
+          messages,
+          additionalInputTokens: prepareTokens.current,
+        }),
+      });
+      const input = makeHarnessInput(state);
+      const parked = await harness.executeStep(input);
+      if (parked.status !== 'WAITING_QUOTA') {
+        throw new Error('Expected WAITING_QUOTA');
+      }
+      state.promoteTicket(parked.ticketId);
+      state.nextSlotState = 'RESERVED';
+      prepareTokens.current = 1_200;
+      return { harness, input, parked };
+    };
+
+    // Case A: cancelQueuedTicket throws error -> must NOT be swallowed and must NOT call requestGatewaySlot
+    {
+      const { kernel, state } = createInMemoryKernel({ nextSlotState: 'QUEUED' });
+      const prepareTokens = { current: 400 };
+      const { input } = await parkUndersized(kernel, state, prepareTokens);
+
+      const failingCancelKernel: RuntimeKernelPort = {
+        ...kernel,
+        async cancelQueuedTicket() {
+          throw new OpcError('COMPANY_STOPPED', 'Company stopped during cancellation');
+        },
+      };
+
+      await expect(
+        new AgentHarness({
+          kernel: failingCancelKernel,
+          modelGateway: new MockModelProvider(),
+          mcpGateway: new MockMcpServer(),
+          artifactStore: new LocalArtifactStore(dir),
+          prepareModelRequest: ({ messages }) => ({
+            messages,
+            additionalInputTokens: prepareTokens.current,
+          }),
+        }).executeStep(input),
+      ).rejects.toMatchObject({ name: 'OpcError', code: 'COMPANY_STOPPED' });
+      expect(state.slotRequests).toHaveLength(1);
+    }
+
+    // Case B: cancelQueuedTicket returns non-terminal state ('RESERVED') -> must fail closed before requestGatewaySlot
+    {
+      const { kernel, state } = createInMemoryKernel({ nextSlotState: 'QUEUED' });
+      const prepareTokens = { current: 400 };
+      const { input } = await parkUndersized(kernel, state, prepareTokens);
+
+      const nonTerminalKernel: RuntimeKernelPort = {
+        ...kernel,
+        async cancelQueuedTicket(cancelInput) {
+          return { ticketId: cancelInput.ticketId, state: 'RESERVED' };
+        },
+      };
+
+      await expect(
+        new AgentHarness({
+          kernel: nonTerminalKernel,
+          modelGateway: new MockModelProvider(),
+          mcpGateway: new MockMcpServer(),
+          artifactStore: new LocalArtifactStore(dir),
+          prepareModelRequest: ({ messages }) => ({
+            messages,
+            additionalInputTokens: prepareTokens.current,
+          }),
+        }).executeStep(input),
+      ).rejects.toMatchObject({ name: 'OpcError', code: 'INVALID_STATE_TRANSITION' });
+      expect(state.slotRequests).toHaveLength(1);
+    }
+
+    // Case C: cancelQueuedTicket omitted on RuntimeKernelPort -> must fail closed before requestGatewaySlot
+    // and preserve pendingQuotaTicketId in the persisted checkpoint
+    {
+      const { kernel, state } = createInMemoryKernel({ nextSlotState: 'QUEUED' });
+      const prepareTokens = { current: 400 };
+      const { input, parked } = await parkUndersized(kernel, state, prepareTokens);
+
+      const { cancelQueuedTicket: _omitted, ...kernelWithoutCancel } = kernel;
+      await expect(
+        new AgentHarness({
+          kernel: kernelWithoutCancel,
+          modelGateway: new MockModelProvider(),
+          mcpGateway: new MockMcpServer(),
+          artifactStore: new LocalArtifactStore(dir),
+          prepareModelRequest: ({ messages }) => ({
+            messages,
+            additionalInputTokens: prepareTokens.current,
+          }),
+        }).executeStep(input),
+      ).rejects.toMatchObject({ name: 'OpcError', code: 'VALIDATION_ERROR' });
+      expect(state.slotRequests).toHaveLength(1);
+      expect(state.checkpoints.at(-1)?.payload['pendingQuotaTicketId']).toBe(parked.ticketId);
+    }
+
+    // Case D: cancelQueuedTicket throws INVALID_STATE_TRANSITION for non-terminal HANDOFF_MARKED -> must throw and not re-admit
+    {
+      const { kernel, state } = createInMemoryKernel({ nextSlotState: 'QUEUED' });
+      const prepareTokens = { current: 400 };
+      const { input, parked } = await parkUndersized(kernel, state, prepareTokens);
+      await kernel.markTicketHandoff({
+        companyId: state.companyId,
+        actorPrincipalId: input.actorPrincipalId,
+        idempotencyKey: `force-handoff:${parked.ticketId}`,
+        ticketId: parked.ticketId,
+      });
+
+      await expect(
+        new AgentHarness({
+          kernel,
+          modelGateway: new MockModelProvider(),
+          mcpGateway: new MockMcpServer(),
+          artifactStore: new LocalArtifactStore(dir),
+          prepareModelRequest: ({ messages }) => ({
+            messages,
+            additionalInputTokens: prepareTokens.current,
+          }),
+        }).executeStep(input),
+      ).rejects.toMatchObject({ name: 'OpcError', code: 'INVALID_STATE_TRANSITION' });
+      expect(state.slotRequests).toHaveLength(1);
+      expect(state.ticketStates.get(parked.ticketId)).toBe('HANDOFF_MARKED');
+    }
+
+    // Case E: promoted ticket already expired to EXPIRED while parked -> cancelQueuedTicket throws
+    // INVALID_STATE_TRANSITION with { state: 'EXPIRED' } (terminal!), so re-admission succeeds
+    {
+      const { kernel, state } = createInMemoryKernel({ nextSlotState: 'QUEUED' });
+      const prepareTokens = { current: 400 };
+      const { harness, input, parked } = await parkUndersized(kernel, state, prepareTokens);
+      state.expireTicket(parked.ticketId);
+
+      const resumed = await harness.executeStep(input);
+      expect(resumed.status).toBe('SUBMITTED_FOR_VERIFICATION');
+      expect(state.ticketStates.get(parked.ticketId)).toBe('EXPIRED');
+      expect(state.slotRequests).toHaveLength(2);
+    }
   });
 });

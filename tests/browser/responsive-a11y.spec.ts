@@ -1,0 +1,1337 @@
+import { mkdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import AxeBuilder from '@axe-core/playwright';
+import {
+  chromium,
+  expect,
+  test,
+  type Browser,
+  type BrowserContext,
+  type Locator,
+  type Page,
+} from '@playwright/test';
+import {
+  startIsolatedOpcBrowserApp,
+  type IsolatedOpcBrowserApp,
+} from './fixtures/opc-test-app.js';
+
+const SCREENSHOT_DIR = process.env['OPC_QA_SCREENSHOT_DIR']?.trim() || '';
+const BASELINE_AUDIT_MODE = process.env['OPC_QA_AUDIT_MODE'] === 'baseline';
+
+const VIEWPORTS = [
+  { id: 'desktop-1440', label: 'Desktop 1440x900', width: 1440, height: 900, mobile: false },
+  { id: 'desktop-1280', label: 'Desktop 1280x800', width: 1280, height: 800, mobile: false },
+  { id: 'tablet-768', label: 'Tablet 768x1024', width: 768, height: 1024, mobile: false },
+  { id: 'mobile-390', label: 'Mobile 390x844', width: 390, height: 844, mobile: true },
+] as const;
+
+/**
+ * Strict Zero-Regression Baseline Exceptions (target after Batch 5.2 fixes: empty `[]`).
+ * Each entry must pin exact `(ruleId, routeId, viewportId, selector, issueId)`.
+ */
+const ALLOWED_AXE_EXCEPTIONS: readonly {
+  readonly ruleId: string;
+  readonly routeId: string;
+  readonly viewportId: string;
+  readonly selector: string;
+  readonly issueId: string;
+}[] = [];
+
+interface AxeIssueSummary {
+  readonly routeId: string;
+  readonly viewportId: string;
+  readonly ruleId: string;
+  readonly impact: string;
+  readonly help: string;
+  readonly selectors: readonly string[];
+}
+
+interface OverflowFinding {
+  readonly routeId: string;
+  readonly viewportId: string;
+  readonly scrollWidth: number;
+  readonly clientWidth: number;
+}
+
+interface TouchTargetFinding {
+  readonly routeId: string;
+  readonly viewportId: string;
+  readonly label: string;
+  readonly width: number;
+  readonly height: number;
+}
+
+interface JargonFinding {
+  readonly routeId: string;
+  readonly viewportId: string;
+  readonly matches: readonly string[];
+}
+
+interface ComposerOcclusionFinding {
+  readonly viewportId: string;
+  readonly sendBottom: number;
+  readonly navTop: number;
+}
+
+interface ResponsiveAuditReport {
+  readonly generatedAtIso: string;
+  readonly mode: 'baseline' | 'strict';
+  readonly axeSeriousOrCritical: readonly AxeIssueSummary[];
+  readonly overflowFindings: readonly OverflowFinding[];
+  readonly touchTargetFindings: readonly TouchTargetFinding[];
+  readonly composerOcclusionFindings: readonly ComposerOcclusionFinding[];
+  readonly workspaceJargonFindings: readonly JargonFinding[];
+  readonly mixedLanguageOpsRoutes: readonly {
+    readonly routeId: string;
+    readonly englishHeadingOrNavMatches: readonly string[];
+  }[];
+}
+
+async function createGuardedContext(
+  browser: Browser,
+  allowedOrigin: string,
+  viewport: { readonly width: number; readonly height: number },
+): Promise<BrowserContext> {
+  const context = await browser.newContext({ viewport });
+  await context.route('**/*', async (route) => {
+    const reqUrl = route.request().url();
+    if (
+      reqUrl.startsWith(allowedOrigin) ||
+      reqUrl.startsWith('data:') ||
+      reqUrl.startsWith('blob:')
+    ) {
+      await route.continue();
+      return;
+    }
+    await route.abort('blockedbyclient');
+  });
+  return context;
+}
+
+type AxePageArg = ConstructorParameters<typeof AxeBuilder>[0]['page'];
+
+interface ComputedStyleLike {
+  readonly visibility: string;
+  readonly display: string;
+  readonly outlineStyle: string;
+  readonly outlineWidth: string;
+  readonly outlineColor: string;
+  readonly boxShadow: string;
+  readonly borderColor: string;
+}
+
+interface DomRectLike {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+interface DomElementLike {
+  readonly tagName: string;
+  readonly innerText?: string;
+  readonly tabIndex?: number;
+  readonly scrollWidth?: number;
+  readonly clientWidth?: number;
+  scrollLeft?: number;
+  getAttribute(name: string): string | null;
+  getBoundingClientRect(): DomRectLike;
+  contains(other: unknown): boolean;
+  matches?(selector: string): boolean;
+  closest?(selector: string): DomElementLike | null;
+  focus(): void;
+}
+
+interface DomGlobalLike {
+  readonly sessionStorage: { setItem(k: string, v: string): void };
+  readonly document: {
+    readonly activeElement: DomElementLike | null;
+    readonly documentElement: { readonly scrollWidth: number; readonly clientWidth: number };
+    querySelector(sel: string): DomElementLike | null;
+    querySelectorAll(sel: string): ArrayLike<DomElementLike>;
+  };
+  getComputedStyle(el: unknown): ComputedStyleLike;
+}
+
+interface FocusVisualSnapshot {
+  readonly tagName: string;
+  readonly outlineStyle: string;
+  readonly outlineWidthPx: number;
+  readonly outlineColor: string;
+  readonly boxShadow: string;
+  readonly borderColor: string;
+  readonly wrapperBoxShadow: string | null;
+  readonly wrapperBorderColor: string | null;
+  readonly matchesFocusVisible: boolean;
+}
+
+function isVisibleOutline(
+  outlineStyle: string,
+  outlineWidthPx: number,
+  outlineColor: string,
+): boolean {
+  if (outlineStyle === 'none' || outlineStyle === 'hidden' || !(outlineWidthPx >= 1)) {
+    return false;
+  }
+  const normalized = outlineColor.trim().toLowerCase();
+  return normalized !== 'transparent' && normalized !== 'rgba(0, 0, 0, 0)';
+}
+
+function isVisibleBoxShadow(boxShadow: string | null): boolean {
+  if (boxShadow === null) {
+    return false;
+  }
+  const trimmed = boxShadow.trim().toLowerCase();
+  return (
+    trimmed.length > 0 &&
+    trimmed !== 'none' &&
+    !/^rgba\(\s*0\s*,\s*0\s*,\s*0\s*,\s*0\s*\)/.test(trimmed)
+  );
+}
+
+async function captureLocatorStyleSnapshot(locator: Locator): Promise<FocusVisualSnapshot> {
+  return await locator.evaluate((el) => {
+    const g = globalThis as unknown as DomGlobalLike;
+    const node = el as unknown as DomElementLike;
+    const style = g.getComputedStyle(node);
+    const wrap = node.closest?.('.ds-input-wrap') ?? null;
+    const wrapStyle = wrap !== null ? g.getComputedStyle(wrap) : null;
+    return {
+      tagName: node.tagName,
+      outlineStyle: style.outlineStyle,
+      outlineWidthPx: Number.parseFloat(style.outlineWidth) || 0,
+      outlineColor: style.outlineColor,
+      boxShadow: style.boxShadow,
+      borderColor: style.borderColor,
+      wrapperBoxShadow: wrapStyle?.boxShadow ?? null,
+      wrapperBorderColor: wrapStyle?.borderColor ?? null,
+      matchesFocusVisible: Boolean(node.matches?.(':focus-visible')),
+    };
+  });
+}
+
+async function readActiveFocusSnapshot(page: Page): Promise<FocusVisualSnapshot | null> {
+  return await page.evaluate(() => {
+    const g = globalThis as unknown as DomGlobalLike;
+    const active = g.document.activeElement;
+    if (active === null) {
+      return null;
+    }
+    const style = g.getComputedStyle(active);
+    const wrap = active.closest?.('.ds-input-wrap') ?? null;
+    const wrapStyle = wrap !== null ? g.getComputedStyle(wrap) : null;
+    return {
+      tagName: active.tagName,
+      outlineStyle: style.outlineStyle,
+      outlineWidthPx: Number.parseFloat(style.outlineWidth) || 0,
+      outlineColor: style.outlineColor,
+      boxShadow: style.boxShadow,
+      borderColor: style.borderColor,
+      wrapperBoxShadow: wrapStyle?.boxShadow ?? null,
+      wrapperBorderColor: wrapStyle?.borderColor ?? null,
+      matchesFocusVisible: Boolean(active.matches?.(':focus-visible')),
+    };
+  });
+}
+
+function hasVisibleFocusStyle(
+  snap: FocusVisualSnapshot,
+  resting?: FocusVisualSnapshot,
+): boolean {
+  const hasIndicator =
+    isVisibleOutline(snap.outlineStyle, snap.outlineWidthPx, snap.outlineColor) ||
+    isVisibleBoxShadow(snap.boxShadow) ||
+    isVisibleBoxShadow(snap.wrapperBoxShadow);
+  if (!hasIndicator) {
+    return false;
+  }
+  if (resting === undefined) {
+    return true;
+  }
+  return (
+    snap.outlineStyle !== resting.outlineStyle ||
+    snap.outlineWidthPx !== resting.outlineWidthPx ||
+    snap.outlineColor !== resting.outlineColor ||
+    snap.boxShadow !== resting.boxShadow ||
+    snap.borderColor !== resting.borderColor ||
+    snap.wrapperBoxShadow !== resting.wrapperBoxShadow ||
+    snap.wrapperBorderColor !== resting.wrapperBorderColor
+  );
+}
+
+/**
+ * Verifies the active element reached via real keyboard Tab displays a visible,
+ * focus-specific indicator (non-none outline >= 1px or visible box-shadow focus ring),
+ * polling briefly so short CSS focus-ring transitions settle deterministically.
+ */
+async function assertVisibleFocusIndicator(
+  page: Page,
+  contextLabel: string,
+  restingSnapshot?: FocusVisualSnapshot,
+): Promise<FocusVisualSnapshot> {
+  let latest: FocusVisualSnapshot | null = null;
+  await expect
+    .poll(
+      async () => {
+        latest = await readActiveFocusSnapshot(page);
+        return latest !== null && hasVisibleFocusStyle(latest, restingSnapshot);
+      },
+      {
+        timeout: 2_000,
+        message: `Expected visible focus-specific indicator (${contextLabel}); resting=${JSON.stringify(restingSnapshot ?? null)} latest=${JSON.stringify(latest)}`,
+      },
+    )
+    .toBe(true);
+  return latest!;
+}
+
+async function authenticateContext(
+  context: BrowserContext,
+  origin: string,
+  token: string,
+): Promise<void> {
+  await context.addInitScript((tok: string) => {
+    (globalThis as unknown as DomGlobalLike).sessionStorage.setItem('opc_founder_token', tok);
+  }, token);
+  const page = await context.newPage();
+  await page.goto(`${origin}/#/home`, { waitUntil: 'networkidle' });
+  await expect(page.getByText('OPC Browser QA Co').first()).toBeVisible({ timeout: 20_000 });
+  await page.close();
+}
+
+async function maybeSaveScreenshot(page: Page, filename: string): Promise<void> {
+  if (SCREENSHOT_DIR.length === 0) {
+    return;
+  }
+  await mkdir(SCREENSHOT_DIR, { recursive: true });
+  await page.screenshot({ path: join(SCREENSHOT_DIR, filename), fullPage: true });
+}
+
+test.describe('Batch 5.2 — Multi-Viewport (4x) Responsive, Keyboard, Touch & WCAG 2.1 AA Gate', () => {
+  let opcApp: IsolatedOpcBrowserApp;
+  let browser: Browser;
+  let seededTaskId = '';
+  const axeViolationsAll: AxeIssueSummary[] = [];
+  const overflowFindingsAll: OverflowFinding[] = [];
+  const touchTargetFindingsAll: TouchTargetFinding[] = [];
+  const composerOcclusionFindingsAll: ComposerOcclusionFinding[] = [];
+  const jargonFindingsAll: JargonFinding[] = [];
+  const mixedLanguageOps: Array<{
+    readonly routeId: string;
+    readonly englishHeadingOrNavMatches: readonly string[];
+  }> = [];
+
+  test.beforeAll(async () => {
+    opcApp = await startIsolatedOpcBrowserApp();
+    const seededClar = await opcApp.seedWaitingUserClarificationTask({
+      title: '多视口检查任务',
+    });
+    seededTaskId = seededClar.taskId;
+    await opcApp.seedPendingApprovalAction({
+      taskTitle: '多视口待审批操作',
+    });
+    await opcApp.seedVerifyingTask({
+      title: '多视口待验收成果',
+    });
+    await opcApp.seedMultiVerifyingStepsTask({
+      title: '多视口双步骤待验收成果',
+      stepTitles: ['汇总竞品功能对比报告', '整理季度定价与渠道分析'],
+    });
+
+    browser = await chromium.launch({
+      headless: true,
+      proxy: {
+        server: opcApp.proxy.proxyUrl,
+        bypass: '<-loopback>',
+      },
+    });
+  });
+
+  test.afterAll(async () => {
+    if (SCREENSHOT_DIR.length > 0) {
+      const report: ResponsiveAuditReport = {
+        generatedAtIso: new Date().toISOString(),
+        mode: BASELINE_AUDIT_MODE ? 'baseline' : 'strict',
+        axeSeriousOrCritical: axeViolationsAll,
+        overflowFindings: overflowFindingsAll,
+        touchTargetFindings: touchTargetFindingsAll,
+        composerOcclusionFindings: composerOcclusionFindingsAll,
+        workspaceJargonFindings: jargonFindingsAll,
+        mixedLanguageOpsRoutes: mixedLanguageOps,
+      };
+      await mkdir(SCREENSHOT_DIR, { recursive: true });
+      await writeFile(
+        join(SCREENSHOT_DIR, 'responsive-a11y-audit.json'),
+        JSON.stringify(report, null, 2),
+        'utf8',
+      );
+    }
+    await browser?.close().catch(() => undefined);
+    await opcApp?.close().catch(() => undefined);
+  });
+
+  test('Login screen: ARIA labels, accessible empty-form error, keyboard Tab focus, and 4-viewport WCAG 2.1 AA', async () => {
+    for (const vp of VIEWPORTS) {
+      const ctx = await createGuardedContext(browser, opcApp.origin, vp);
+      const page = await ctx.newPage();
+      try {
+        await page.goto(`${opcApp.origin}/`, { waitUntil: 'networkidle' });
+        await expect(page.getByRole('heading', { name: '登录 OPC OS' })).toBeVisible();
+
+        // Empty-form submission produces clear accessible validation error with role="alert"
+        const loginSubmitBtn = page.getByRole('button', { name: '进入工作空间' });
+        await loginSubmitBtn.click();
+        const emptyTokenAlert = page
+          .getByRole('alert')
+          .filter({ hasText: /请输入有效的访问令牌/ })
+          .first();
+        await expect(emptyTokenAlert).toBeVisible();
+
+        // Keyboard Tab focus traverses intended login controls with visible focus-specific indicators
+        const themeToggleBtn = page.getByRole('button', {
+          name: /切换为深色模式|切换为浅色模式/,
+        });
+        const tokenInput = page.getByLabel(/访问令牌/);
+        const toggleTokenBtn = page.getByRole('button', { name: /显示令牌|隐藏令牌/ });
+
+        await themeToggleBtn.focus();
+        await page.waitForTimeout(160);
+        const tokenInputResting = await captureLocatorStyleSnapshot(tokenInput);
+        const toggleBtnResting = await captureLocatorStyleSnapshot(toggleTokenBtn);
+        const submitBtnResting = await captureLocatorStyleSnapshot(loginSubmitBtn);
+
+        await page.keyboard.press('Tab');
+        await expect(tokenInput).toBeFocused();
+        await assertVisibleFocusIndicator(page, `login-token-input (${vp.id})`, tokenInputResting);
+
+        await page.keyboard.press('Tab');
+        await expect(toggleTokenBtn).toBeFocused();
+        await assertVisibleFocusIndicator(page, `login-token-toggle (${vp.id})`, toggleBtnResting);
+
+        await page.keyboard.press('Tab');
+        await expect(loginSubmitBtn).toBeFocused();
+        await assertVisibleFocusIndicator(page, `login-submit-btn (${vp.id})`, submitBtnResting);
+
+        // Horizontal overflow check
+        const dims = await page.evaluate(() => {
+          const docEl = (globalThis as unknown as DomGlobalLike).document.documentElement;
+          return { scrollWidth: docEl.scrollWidth, clientWidth: docEl.clientWidth };
+        });
+        if (dims.scrollWidth > dims.clientWidth + 1) {
+          overflowFindingsAll.push({
+            routeId: 'login',
+            viewportId: vp.id,
+            scrollWidth: dims.scrollWidth,
+            clientWidth: dims.clientWidth,
+          });
+        }
+
+        // axe-core WCAG 2.1 AA check
+        const axeRes = await new AxeBuilder({ page: page as unknown as AxePageArg })
+          .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'])
+          .analyze();
+        const seriousOrCritical = axeRes.violations.filter(
+          (v) => v.impact === 'critical' || v.impact === 'serious',
+        );
+        for (const v of seriousOrCritical) {
+          axeViolationsAll.push({
+            routeId: 'login',
+            viewportId: vp.id,
+            ruleId: v.id,
+            impact: v.impact ?? 'serious',
+            help: v.help,
+            selectors: v.nodes.map((n) => n.target.join(' ')),
+          });
+        }
+
+        if (vp.id === 'desktop-1440' || vp.id === 'mobile-390') {
+          await maybeSaveScreenshot(page, `vp-${vp.id}-login.png`);
+        }
+
+        if (!BASELINE_AUDIT_MODE) {
+          expect(dims.scrollWidth).toBeLessThanOrEqual(dims.clientWidth + 1);
+          expect(seriousOrCritical).toEqual([]);
+        }
+      } finally {
+        await ctx.close();
+      }
+    }
+  });
+
+  test('Authenticated Workspace & Operations routes across 4 viewports: overflow, mobile nav/touch targets, jargon, and WCAG 2.1 AA', async () => {
+    const routes: readonly {
+      readonly id: string;
+      readonly hash: string;
+      readonly space: 'workspace' | 'ops';
+    }[] = [
+      { id: 'home', hash: '#/home', space: 'workspace' },
+      { id: 'conversations', hash: '#/conversations', space: 'workspace' },
+      { id: 'tasks', hash: '#/tasks', space: 'workspace' },
+      { id: 'task-detail', hash: `#/tasks/${seededTaskId}`, space: 'workspace' },
+      { id: 'approvals', hash: '#/approvals', space: 'workspace' },
+      { id: 'deliverables', hash: '#/deliverables', space: 'workspace' },
+      { id: 'settings', hash: '#/settings', space: 'workspace' },
+      { id: 'ops-agents', hash: '#/ops/agents', space: 'ops' },
+      { id: 'ops-capabilities', hash: '#/ops/capabilities', space: 'ops' },
+      { id: 'ops-models', hash: '#/ops/models', space: 'ops' },
+      { id: 'ops-governance', hash: '#/ops/governance', space: 'ops' },
+    ];
+
+    const unapprovedAxeFailures: AxeIssueSummary[] = [];
+    const overflowFailures: OverflowFinding[] = [];
+
+    for (const vp of VIEWPORTS) {
+      const ctx = await createGuardedContext(browser, opcApp.origin, vp);
+      try {
+        await authenticateContext(ctx, opcApp.origin, opcApp.founderToken);
+        const page = await ctx.newPage();
+
+        for (const r of routes) {
+          await page.goto(`${opcApp.origin}/${r.hash}`, { waitUntil: 'networkidle' });
+          await page.waitForTimeout(250);
+
+          // 1. Horizontal overflow check
+          const dims = await page.evaluate(() => {
+            const docEl = (globalThis as unknown as DomGlobalLike).document.documentElement;
+            return { scrollWidth: docEl.scrollWidth, clientWidth: docEl.clientWidth };
+          });
+          if (dims.scrollWidth > dims.clientWidth + 1) {
+            const finding: OverflowFinding = {
+              routeId: r.id,
+              viewportId: vp.id,
+              scrollWidth: dims.scrollWidth,
+              clientWidth: dims.clientWidth,
+            };
+            overflowFindingsAll.push(finding);
+            overflowFailures.push(finding);
+          }
+
+          // 2. Tablet (768x1024) & Mobile (390x844) navigation drawer reachability, visible Tab focus, click-close & Escape dismissal
+          if (vp.width <= 768 && r.id === 'home') {
+            const menuBtn = page.getByRole('button', { name: '打开导航菜单' });
+            const drawerShotName = vp.mobile
+              ? `vp-${vp.id}-mobile-nav-drawer.png`
+              : `vp-${vp.id}-nav-drawer.png`;
+            if (!BASELINE_AUDIT_MODE) {
+              await expect(menuBtn).toBeVisible({ timeout: 5_000 });
+              await menuBtn.click();
+              const drawer = page.getByRole('dialog');
+              await expect(drawer).toBeVisible({ timeout: 5_000 });
+              const drawerAiDeskLink = drawer.getByRole('link', { name: 'AI 总台' });
+              await expect(drawerAiDeskLink).toBeVisible();
+              await expect(drawer.getByRole('link', { name: '我的任务' })).toBeVisible();
+              await expect(drawer.getByRole('link', { name: /待我审批/ })).toBeVisible();
+              await expect(drawer.getByRole('link', { name: '系统设置' })).toBeVisible();
+              await maybeSaveScreenshot(page, drawerShotName);
+
+              // Verify keyboard Tab lands on the intended interactive drawer link with a visible focus indicator
+              const wsDrawerLinkResting = await captureLocatorStyleSnapshot(drawerAiDeskLink);
+              await page.keyboard.press('Tab');
+              await expect(drawerAiDeskLink).toBeFocused();
+              const focusState = await page.evaluate(() => {
+                const g = globalThis as unknown as DomGlobalLike;
+                const dialog = g.document.querySelector('[role="dialog"]');
+                const active = g.document.activeElement;
+                return {
+                  insideDialog: dialog !== null && active !== null && dialog.contains(active),
+                  tagName: active?.tagName ?? '',
+                };
+              });
+              expect(focusState.insideDialog).toBe(true);
+              expect(focusState.tagName).toBe('A');
+              await assertVisibleFocusIndicator(
+                page,
+                `ws-drawer-ai-desk-link (${vp.id})`,
+                wsDrawerLinkResting,
+              );
+
+              // Verify reachable, unoccluded close button inside Workspace drawer dismisses it cleanly
+              const wsDrawerCloseBtn = drawer.getByRole('button', { name: '关闭' });
+              await expect(wsDrawerCloseBtn).toBeVisible({ timeout: 5_000 });
+              const wsCloseBox = await wsDrawerCloseBtn.boundingBox();
+              expect(
+                wsCloseBox,
+                `Expected bounding box for Workspace drawer close button on ${vp.id}`,
+              ).not.toBeNull();
+              expect(wsCloseBox!.width).toBeGreaterThan(0);
+              expect(wsCloseBox!.height).toBeGreaterThan(0);
+              expect(wsCloseBox!.x).toBeGreaterThanOrEqual(0);
+              expect(wsCloseBox!.y).toBeGreaterThanOrEqual(0);
+              expect(wsCloseBox!.x + wsCloseBox!.width).toBeLessThanOrEqual(vp.width + 1);
+              expect(wsCloseBox!.y + wsCloseBox!.height).toBeLessThanOrEqual(vp.height + 1);
+              await wsDrawerCloseBtn.click();
+              await expect(drawer).toBeHidden({ timeout: 5_000 });
+
+              // Re-open drawer and follow a navigation link -> route transitions & drawer closes automatically
+              await menuBtn.click();
+              await expect(drawer).toBeVisible({ timeout: 5_000 });
+              await drawer.getByRole('link', { name: '我的任务' }).click();
+              await expect(drawer).toBeHidden({ timeout: 5_000 });
+              await expect(page).toHaveURL(/#\/tasks$/, { timeout: 5_000 });
+              await expect(page.getByRole('heading', { name: '我的任务', level: 1 })).toBeVisible({
+                timeout: 10_000,
+              });
+
+              // Re-open drawer and verify Escape dismisses it cleanly
+              await expect(menuBtn).toBeVisible({ timeout: 5_000 });
+              await menuBtn.click();
+              await expect(drawer).toBeVisible({ timeout: 5_000 });
+              await page.keyboard.press('Escape');
+              await expect(drawer).toBeHidden({ timeout: 5_000 });
+
+              // Return cleanly to #/home so subsequent Home checks run on Home DOM
+              await page.goto(`${opcApp.origin}/${r.hash}`, { waitUntil: 'networkidle' });
+              await expect(page).toHaveURL(/#\/home$/, { timeout: 5_000 });
+              await expect(page.locator('main button[type="submit"]').first()).toBeVisible({
+                timeout: 10_000,
+              });
+              await page.waitForTimeout(250);
+            } else if (await menuBtn.isVisible({ timeout: 2_000 }).catch(() => false)) {
+              await menuBtn.click();
+              await expect(page.getByRole('dialog')).toBeVisible({ timeout: 5_000 });
+              await maybeSaveScreenshot(page, drawerShotName);
+              await page.keyboard.press('Escape');
+              await expect(page.getByRole('dialog')).toBeHidden({ timeout: 5_000 });
+            }
+          }
+
+          // 2-ops. Tablet (768x1024) & Mobile (390x844) Operations drawer reachability, visible Tab focus, click-close & Escape dismissal
+          if (vp.width <= 768 && r.id === 'ops-agents' && !BASELINE_AUDIT_MODE) {
+            const opsMenuBtn = page.getByRole('button', { name: '打开运维导航菜单' });
+            await expect(opsMenuBtn).toBeVisible({ timeout: 5_000 });
+            await opsMenuBtn.click();
+            const drawer = page.getByRole('dialog');
+            await expect(drawer).toBeVisible({ timeout: 5_000 });
+            await expect(drawer.getByRole('link', { name: '智能体与组织' })).toBeVisible();
+            const opsCapLink = drawer.getByRole('link', { name: '能力与 MCP' });
+            await expect(opsCapLink).toBeVisible();
+            await expect(drawer.getByRole('link', { name: '模型与路由' })).toBeVisible();
+            await expect(drawer.getByRole('link', { name: /治理与安全/ })).toBeVisible();
+
+            // Verify keyboard Tab lands on the intended Operations drawer link with a visible focus indicator
+            const opsDrawerLinkResting = await captureLocatorStyleSnapshot(opsCapLink);
+            await page.keyboard.press('Tab');
+            await expect(opsCapLink).toBeFocused();
+            const focusState = await page.evaluate(() => {
+              const g = globalThis as unknown as DomGlobalLike;
+              const dialog = g.document.querySelector('[role="dialog"]');
+              const active = g.document.activeElement;
+              return {
+                insideDialog: dialog !== null && active !== null && dialog.contains(active),
+                tagName: active?.tagName ?? '',
+              };
+            });
+            expect(focusState.insideDialog).toBe(true);
+            expect(focusState.tagName).toBe('A');
+            await assertVisibleFocusIndicator(
+              page,
+              `ops-drawer-capabilities-link (${vp.id})`,
+              opsDrawerLinkResting,
+            );
+
+            // Verify reachable, unoccluded close button inside Operations drawer dismisses it cleanly
+            const opsDrawerCloseBtn = drawer.getByRole('button', { name: '关闭' });
+            await expect(opsDrawerCloseBtn).toBeVisible({ timeout: 5_000 });
+            const opsCloseBox = await opsDrawerCloseBtn.boundingBox();
+            expect(
+              opsCloseBox,
+              `Expected bounding box for Operations drawer close button on ${vp.id}`,
+            ).not.toBeNull();
+            expect(opsCloseBox!.width).toBeGreaterThan(0);
+            expect(opsCloseBox!.height).toBeGreaterThan(0);
+            expect(opsCloseBox!.x).toBeGreaterThanOrEqual(0);
+            expect(opsCloseBox!.y).toBeGreaterThanOrEqual(0);
+            expect(opsCloseBox!.x + opsCloseBox!.width).toBeLessThanOrEqual(vp.width + 1);
+            expect(opsCloseBox!.y + opsCloseBox!.height).toBeLessThanOrEqual(vp.height + 1);
+            await opsDrawerCloseBtn.click();
+            await expect(drawer).toBeHidden({ timeout: 5_000 });
+
+            // Re-open Operations drawer and follow link -> route transitions & drawer closes automatically
+            await opsMenuBtn.click();
+            await expect(drawer).toBeVisible({ timeout: 5_000 });
+            await drawer.getByRole('link', { name: '能力与 MCP' }).click();
+            await expect(drawer).toBeHidden({ timeout: 5_000 });
+            await expect(page).toHaveURL(/#\/ops\/capabilities$/, { timeout: 5_000 });
+            await expect(
+              page.locator('.ops-page-heading').getByRole('heading').first(),
+            ).toContainText('Capabilities & Skills', { timeout: 10_000 });
+
+            // Re-open Operations drawer and verify Escape dismisses it cleanly
+            await expect(opsMenuBtn).toBeVisible({ timeout: 5_000 });
+            await opsMenuBtn.click();
+            await expect(drawer).toBeVisible({ timeout: 5_000 });
+            await page.keyboard.press('Escape');
+            await expect(drawer).toBeHidden({ timeout: 5_000 });
+
+            // Return cleanly to #/ops/agents so subsequent checks run on #/ops/agents DOM
+            await page.goto(`${opcApp.origin}/${r.hash}`, { waitUntil: 'networkidle' });
+            await expect(page).toHaveURL(/#\/ops\/agents$/, { timeout: 5_000 });
+            await expect(
+              page.locator('.ops-page-heading').getByRole('heading').first(),
+            ).toContainText('智能体与组织架构', { timeout: 10_000 });
+            await expect(page.getByText('Root Organization').first()).toBeVisible({
+              timeout: 10_000,
+            });
+            await page.waitForTimeout(250);
+          }
+
+          // 2-modal. Real Modal Dialog (Operations Emergency Stop) reachability, bounds, click-cancel & Escape dismissal
+          if (
+            !BASELINE_AUDIT_MODE &&
+            r.id === 'ops-agents' &&
+            (vp.id === 'desktop-1440' || vp.id === 'tablet-768' || vp.id === 'mobile-390')
+          ) {
+            const stopTriggerBtn = page.locator('header button.ops-kill-switch-btn').first();
+            await expect(stopTriggerBtn).toBeVisible({ timeout: 10_000 });
+            await expect(stopTriggerBtn).toBeEnabled({ timeout: 10_000 });
+            await stopTriggerBtn.click();
+
+            const stopDialog = page.getByRole('dialog', { name: '确认紧急止停公司' });
+            await expect(stopDialog).toBeVisible({ timeout: 5_000 });
+            const dialogBox = await stopDialog.boundingBox();
+            expect(
+              dialogBox,
+              `Expected bounding box for Emergency Stop modal on ${vp.id}`,
+            ).not.toBeNull();
+            expect(dialogBox!.width).toBeGreaterThan(0);
+            expect(dialogBox!.height).toBeGreaterThan(0);
+            expect(dialogBox!.x).toBeGreaterThanOrEqual(0);
+            expect(dialogBox!.y).toBeGreaterThanOrEqual(0);
+            expect(dialogBox!.x + dialogBox!.width).toBeLessThanOrEqual(vp.width + 1);
+            expect(dialogBox!.y + dialogBox!.height).toBeLessThanOrEqual(vp.height + 1);
+
+            const dialogCloseBtn = stopDialog.getByRole('button', { name: '关闭' });
+            await expect(dialogCloseBtn).toBeVisible();
+            const dialogCloseBox = await dialogCloseBtn.boundingBox();
+            expect(dialogCloseBox).not.toBeNull();
+            expect(dialogCloseBox!.x + dialogCloseBox!.width).toBeLessThanOrEqual(vp.width + 1);
+
+            const dialogCancelBtn = stopDialog.getByRole('button', { name: '取消' });
+            await expect(dialogCancelBtn).toBeVisible();
+            const cancelBox = await dialogCancelBtn.boundingBox();
+            expect(cancelBox).not.toBeNull();
+            expect(cancelBox!.x).toBeGreaterThanOrEqual(0);
+            expect(cancelBox!.y).toBeGreaterThanOrEqual(0);
+            expect(cancelBox!.x + cancelBox!.width).toBeLessThanOrEqual(vp.width + 1);
+            expect(cancelBox!.y + cancelBox!.height).toBeLessThanOrEqual(vp.height + 1);
+            if (vp.id === 'desktop-1440' || vp.id === 'mobile-390') {
+              await page.waitForTimeout(250);
+              await maybeSaveScreenshot(page, `vp-${vp.id}-ops-emergency-stop-dialog.png`);
+            }
+            await dialogCancelBtn.click();
+            await expect(stopDialog).toBeHidden({ timeout: 5_000 });
+
+            // Re-open modal and verify Escape dismissal without triggering an actual stop
+            await stopTriggerBtn.click();
+            await expect(stopDialog).toBeVisible({ timeout: 5_000 });
+            await page.keyboard.press('Escape');
+            await expect(stopDialog).toBeHidden({ timeout: 5_000 });
+            await expect(stopTriggerBtn).toBeVisible({ timeout: 5_000 });
+          }
+
+          // 2a. Touch-target audit (>= 40px) across Workspace (#/home) & Operations (#/ops/agents) at BOTH tablet-768 and mobile-390 (5.2-B F-002)
+          if (vp.width <= 768 && (r.id === 'home' || r.id === 'ops-agents')) {
+            if (r.id === 'ops-agents' && !BASELINE_AUDIT_MODE) {
+              const opsMenuBtn = page.getByRole('button', { name: '打开运维导航菜单' });
+              await expect(opsMenuBtn).toBeVisible({ timeout: 5_000 });
+              const opsMenuBox = await opsMenuBtn.boundingBox();
+              expect(
+                opsMenuBox,
+                `Expected bounding box for Operations drawer trigger on ${vp.id}`,
+              ).not.toBeNull();
+              expect(
+                opsMenuBox!.width,
+                `Expected Operations drawer trigger width >= 40px on ${vp.id}`,
+              ).toBeGreaterThanOrEqual(40);
+              expect(
+                opsMenuBox!.height,
+                `Expected Operations drawer trigger height >= 40px on ${vp.id}`,
+              ).toBeGreaterThanOrEqual(40);
+            }
+
+            const audit = await page.evaluate((includeHomeSubmitCheck: boolean) => {
+              const g = globalThis as unknown as DomGlobalLike;
+              const topbarNavEls = Array.from(
+                g.document.querySelectorAll('header button, header a, nav button, nav a'),
+              );
+              const smallTargets: Array<{ label: string; width: number; height: number }> = [];
+              let checkedTopbarOrNav = 0;
+
+              for (const el of topbarNavEls) {
+                const rect = el.getBoundingClientRect();
+                if (rect.width === 0 || rect.height === 0) continue;
+                const style = g.getComputedStyle(el);
+                if (style.visibility === 'hidden' || style.display === 'none') continue;
+                checkedTopbarOrNav += 1;
+                if (rect.height < 40 || rect.width < 40) {
+                  smallTargets.push({
+                    label: (el.getAttribute('aria-label') || el.innerText || el.tagName)
+                      .trim()
+                      .slice(0, 40),
+                    width: Math.round(rect.width),
+                    height: Math.round(rect.height),
+                  });
+                }
+              }
+
+              let checkedMainSubmit = 0;
+              if (includeHomeSubmitCheck) {
+                const submitEls = Array.from(
+                  g.document.querySelectorAll('main button[type="submit"]'),
+                );
+                for (const el of submitEls) {
+                  const rect = el.getBoundingClientRect();
+                  if (rect.width === 0 || rect.height === 0) continue;
+                  const style = g.getComputedStyle(el);
+                  if (style.visibility === 'hidden' || style.display === 'none') continue;
+                  checkedMainSubmit += 1;
+                  if (rect.height < 40 || rect.width < 40) {
+                    smallTargets.push({
+                      label: (el.getAttribute('aria-label') || el.innerText || el.tagName)
+                        .trim()
+                        .slice(0, 40),
+                      width: Math.round(rect.width),
+                      height: Math.round(rect.height),
+                    });
+                  }
+                }
+              }
+
+              return { checkedTopbarOrNav, checkedMainSubmit, smallTargets };
+            }, r.id === 'home');
+
+            if (!BASELINE_AUDIT_MODE) {
+              expect(
+                audit.checkedTopbarOrNav,
+                `Expected >= 3 visible primary topbar/nav controls on ${r.id} (${vp.id})`,
+              ).toBeGreaterThanOrEqual(3);
+              if (r.id === 'home') {
+                expect(
+                  audit.checkedMainSubmit,
+                  `Expected >= 1 visible primary submit button on ${r.id} (${vp.id})`,
+                ).toBeGreaterThanOrEqual(1);
+              }
+            }
+            for (const t of audit.smallTargets) {
+              touchTargetFindingsAll.push({
+                routeId: r.id,
+                viewportId: vp.id,
+                ...t,
+              });
+            }
+          }
+
+          // 2b. Verify chat composer send button is >= 40x40px, strictly above fixed bottom nav, and clickable on <= 768px (UX-001 & 5.2-B F-002)
+          if (r.id === 'conversations' && vp.width <= 768) {
+            const sendBtn = page.getByRole('button', { name: '发送' }).first();
+            const bottomNav = page.locator('.ws-bottom-nav');
+            if (!BASELINE_AUDIT_MODE) {
+              await expect(sendBtn).toBeVisible({ timeout: 5_000 });
+              await expect(bottomNav).toBeVisible({ timeout: 5_000 });
+              const sendBox = await sendBtn.boundingBox();
+              const navBox = await bottomNav.boundingBox();
+              expect(sendBox, `Expected bounding box for 发送 button on ${vp.id}`).not.toBeNull();
+              expect(navBox, `Expected bounding box for .ws-bottom-nav on ${vp.id}`).not.toBeNull();
+              if (sendBox && navBox && sendBox.y + sendBox.height > navBox.y + 1) {
+                composerOcclusionFindingsAll.push({
+                  viewportId: vp.id,
+                  sendBottom: Math.round(sendBox.y + sendBox.height),
+                  navTop: Math.round(navBox.y),
+                });
+              }
+              expect(sendBox!.y + sendBox!.height).toBeLessThanOrEqual(navBox!.y + 1);
+
+              if (sendBox && (sendBox.width < 40 || sendBox.height < 40)) {
+                touchTargetFindingsAll.push({
+                  routeId: r.id,
+                  viewportId: vp.id,
+                  label: '发送',
+                  width: Math.round(sendBox.width),
+                  height: Math.round(sendBox.height),
+                });
+              }
+              expect(
+                sendBox!.width,
+                `Expected Conversations primary submit button width >= 40px on ${vp.id}`,
+              ).toBeGreaterThanOrEqual(40);
+              expect(
+                sendBox!.height,
+                `Expected Conversations primary submit button height >= 40px on ${vp.id}`,
+              ).toBeGreaterThanOrEqual(40);
+
+              // Type a non-empty draft to prove 发送 becomes enabled and hit-test clickable (not occluded)
+              const composerInput = page.getByLabel('输入消息');
+              await expect(composerInput).toBeVisible({ timeout: 5_000 });
+              await composerInput.fill('移动端发送按钮可达性验证');
+              await expect(sendBtn).toBeEnabled({ timeout: 5_000 });
+              await sendBtn.click({ trial: true });
+              await composerInput.fill('');
+            } else if (
+              (await sendBtn.isVisible({ timeout: 3_000 }).catch(() => false)) &&
+              (await bottomNav.isVisible({ timeout: 3_000 }).catch(() => false))
+            ) {
+              const sendBox = await sendBtn.boundingBox();
+              const navBox = await bottomNav.boundingBox();
+              if (sendBox && navBox && sendBox.y + sendBox.height > navBox.y + 1) {
+                composerOcclusionFindingsAll.push({
+                  viewportId: vp.id,
+                  sendBottom: Math.round(sendBox.y + sendBox.height),
+                  navTop: Math.round(navBox.y),
+                });
+              }
+              if (sendBox && (sendBox.width < 40 || sendBox.height < 40)) {
+                touchTargetFindingsAll.push({
+                  routeId: r.id,
+                  viewportId: vp.id,
+                  label: '发送',
+                  width: Math.round(sendBox.width),
+                  height: Math.round(sendBox.height),
+                });
+              }
+            }
+          }
+
+          // 2c. Verify Desktop 1440 has direct AI 总台 nav and hides mobile/tablet conversation toggles (UX-007 guard)
+          if (vp.id === 'desktop-1440' && r.id === 'home' && !BASELINE_AUDIT_MODE) {
+            await expect(page.getByRole('link', { name: 'AI 总台' }).first()).toBeVisible();
+          }
+          if (vp.id === 'desktop-1440' && r.id === 'conversations' && !BASELINE_AUDIT_MODE) {
+            await expect(page.locator('.conv-center-header .conv-mobile-only-btn')).toBeHidden();
+            await expect(page.locator('.conv-center-header .conv-tablet-rail-toggle')).toBeHidden();
+          }
+
+          // 2d. Verify scrollable DataTable keyboard Tab focus indicator, genuine horizontal scroll containment & unclipped primary controls on <= 768px (#/ops/models)
+          if (
+            !BASELINE_AUDIT_MODE &&
+            r.id === 'ops-models' &&
+            (vp.id === 'tablet-768' || vp.id === 'mobile-390')
+          ) {
+            const tableScroll = page.locator('.ds-table-scroll[role="region"]').first();
+            await expect(tableScroll).toBeVisible({ timeout: 10_000 });
+            const tableResting = await captureLocatorStyleSnapshot(tableScroll);
+
+            // Reach the focusable DataTable scroll region via real keyboard Tab so :focus-visible engages
+            const catalogTab = page.getByRole('tab', { name: /Model Gateway Catalog/ });
+            await expect(catalogTab).toBeVisible({ timeout: 10_000 });
+            await catalogTab.focus();
+            let reachedTableByTab = false;
+            for (let step = 0; step < 6; step += 1) {
+              await page.keyboard.press('Tab');
+              const isTableActive = await tableScroll.evaluate((el) => {
+                const g = globalThis as unknown as DomGlobalLike;
+                return g.document.activeElement === (el as unknown as DomElementLike);
+              });
+              if (isTableActive) {
+                reachedTableByTab = true;
+                break;
+              }
+            }
+            expect(
+              reachedTableByTab,
+              `Expected keyboard Tab from Model Gateway Catalog tab to reach .ds-table-scroll on #/ops/models (${vp.id})`,
+            ).toBe(true);
+            await expect(tableScroll).toHaveAttribute('tabindex', '0');
+            await assertVisibleFocusIndicator(page, `ops-models-datatable (${vp.id})`, tableResting);
+
+            // Verify genuine internal horizontal overflow and programmatic scroll with zero page overflow
+            const scrollMetrics = await tableScroll.evaluate((el) => {
+              const g = globalThis as unknown as DomGlobalLike;
+              const htmlEl = el as unknown as DomElementLike;
+              htmlEl.scrollLeft = 80;
+              return {
+                afterScrollLeft: htmlEl.scrollLeft ?? 0,
+                tableScrollWidth: htmlEl.scrollWidth ?? 0,
+                tableClientWidth: htmlEl.clientWidth ?? 0,
+                docScrollWidth: g.document.documentElement.scrollWidth,
+                docClientWidth: g.document.documentElement.clientWidth,
+              };
+            });
+            expect(
+              scrollMetrics.tableScrollWidth,
+              `Expected .ds-table-scroll to overflow horizontally on #/ops/models (${vp.id})`,
+            ).toBeGreaterThan(scrollMetrics.tableClientWidth);
+            expect(
+              scrollMetrics.afterScrollLeft,
+              `Expected programmatic scrollLeft = 80 to advance horizontal scroll on #/ops/models (${vp.id})`,
+            ).toBeGreaterThan(0);
+            expect(scrollMetrics.docScrollWidth).toBeLessThanOrEqual(
+              scrollMetrics.docClientWidth + 1,
+            );
+
+            // Verify scroll container stays within viewport, cells remain rendered, and visible primary controls are unclipped & operable
+            const tableBox = await tableScroll.boundingBox();
+            expect(tableBox).not.toBeNull();
+            expect(tableBox!.width).toBeGreaterThan(0);
+            expect(tableBox!.x + tableBox!.width).toBeLessThanOrEqual(vp.width + 1);
+
+            const firstRowCellBox = await tableScroll
+              .locator('tbody tr')
+              .first()
+              .locator('td')
+              .nth(1)
+              .boundingBox();
+            expect(firstRowCellBox).not.toBeNull();
+            expect(firstRowCellBox!.width).toBeGreaterThan(0);
+            expect(firstRowCellBox!.height).toBeGreaterThan(0);
+
+            const primaryControls = [
+              page.getByRole('button', { name: '打开运维导航菜单' }),
+              page.locator('header button.ops-kill-switch-btn').first(),
+              page.getByRole('button', { name: '刷新视图' }),
+              catalogTab,
+            ];
+            for (const ctrl of primaryControls) {
+              await expect(ctrl).toBeVisible();
+              const ctrlBox = await ctrl.boundingBox();
+              expect(ctrlBox).not.toBeNull();
+              expect(ctrlBox!.width).toBeGreaterThan(0);
+              expect(ctrlBox!.height).toBeGreaterThan(0);
+              expect(ctrlBox!.x).toBeGreaterThanOrEqual(0);
+              expect(ctrlBox!.x + ctrlBox!.width).toBeLessThanOrEqual(vp.width + 1);
+              await ctrl.click({ trial: true });
+            }
+
+            // Reset scroll position before axe & screenshot checks
+            await tableScroll.evaluate((el) => {
+              (el as unknown as DomElementLike).scrollLeft = 0;
+            });
+          }
+
+          // 2e. Verify Desktop 1440 #/ops/capabilities heading contract (5.2-B F-002) & Dark Mode .btn-emerald AA contrast (5.2-B F-006)
+          if (vp.id === 'desktop-1440' && r.id === 'ops-capabilities' && !BASELINE_AUDIT_MODE) {
+            const capHeading = page.locator('.ops-page-heading').getByRole('heading').first();
+            await expect(capHeading).toBeVisible({ timeout: 10_000 });
+            await expect(capHeading).toContainText('Capabilities & Skills');
+
+            const emeraldBtn = page.locator('.btn-emerald').first();
+            await expect(emeraldBtn).toBeVisible({ timeout: 10_000 });
+            await expect(emeraldBtn).toBeEnabled({ timeout: 10_000 });
+
+            const toDarkBtn = page.getByRole('button', { name: '切换至深色模式' });
+            await expect(toDarkBtn).toBeVisible({ timeout: 5_000 });
+            await toDarkBtn.click();
+            await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+
+            try {
+              const darkEmeraldAxe = await new AxeBuilder({ page: page as unknown as AxePageArg })
+                .include('.btn-emerald')
+                .withRules(['color-contrast'])
+                .analyze();
+              expect(
+                darkEmeraldAxe.passes.some((p) => p.id === 'color-contrast'),
+                'Expected axe color-contrast check to evaluate .btn-emerald in dark mode',
+              ).toBe(true);
+              expect(
+                darkEmeraldAxe.violations,
+                `Dark mode .btn-emerald color-contrast violations: ${JSON.stringify(darkEmeraldAxe.violations, null, 2)}`,
+              ).toEqual([]);
+            } finally {
+              const toLightBtn = page.getByRole('button', { name: '切换至浅色模式' });
+              if (await toLightBtn.isVisible({ timeout: 2_000 }).catch(() => false)) {
+                await toLightBtn.click();
+                await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+              }
+            }
+          }
+
+          // 2f. Verify Desktop 1440 #/approvals sidebar badge strictly matches page header pending count across multi-step verifying tasks (5.2-B F-003)
+          if (vp.id === 'desktop-1440' && r.id === 'approvals' && !BASELINE_AUDIT_MODE) {
+            const sidebarBadge = page.locator('.ws-sidebar a[href="#/approvals"] .ds-badge');
+            const headerBadge = page.locator('.appr-title-row .ds-badge');
+            await expect(sidebarBadge).toBeVisible({ timeout: 10_000 });
+            await expect(headerBadge).toBeVisible({ timeout: 10_000 });
+            await expect(headerBadge).toHaveText(/共\s+\d+\s+项待处理/, { timeout: 10_000 });
+
+            // Wait for background hydration of clarifications + multi-step verifying deliverables
+            // Seeded total: 1 pending approval + 1 single-step verifying + 2 multi-step verifying + 1 open clarification = 5
+            await expect
+              .poll(
+                async () => {
+                  const text = (await headerBadge.innerText()).trim();
+                  const match = text.match(/共\s*(\d+)\s*项待处理/);
+                  return match ? Number(match[1]) : 0;
+                },
+                { timeout: 10_000 },
+              )
+              .toBeGreaterThanOrEqual(5);
+
+            const sidebarCount = Number((await sidebarBadge.innerText()).trim());
+            const headerText = (await headerBadge.innerText()).trim();
+            const headerMatch = headerText.match(/共\s*(\d+)\s*项待处理/);
+            const headerCount = headerMatch ? Number(headerMatch[1]) : -1;
+            expect(Number.isFinite(sidebarCount) && sidebarCount >= 5).toBe(true);
+            expect(sidebarCount).toBe(headerCount);
+          }
+
+          // 3. Workspace jargon scan & Operations language audit on 1440x900
+          if (vp.id === 'desktop-1440') {
+            const visibleText = await page.locator('body').innerText();
+            if (r.space === 'workspace') {
+              const jargonRegex =
+                /\b(FENCING_EPOCH|CONFLICT_CAS|WAITING_APPROVAL|PENDING_REVIEW|principalId|companyId|actionIntentId|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/g;
+              const matches = [...new Set(visibleText.match(jargonRegex) ?? [])];
+              if (matches.length > 0) {
+                jargonFindingsAll.push({ routeId: r.id, viewportId: vp.id, matches });
+              }
+            } else {
+              const englishOpsPatterns = [
+                'Agent & Organization',
+                'Capabilities & MCP',
+                'Models & Budget',
+                'Governance & Security',
+                'Organization Tree & Hierarchy',
+                'Create Department',
+                'AI Operations',
+              ];
+              const hitTerms = englishOpsPatterns.filter((term) => visibleText.includes(term));
+              if (hitTerms.length > 0) {
+                mixedLanguageOps.push({
+                  routeId: r.id,
+                  englishHeadingOrNavMatches: hitTerms,
+                });
+              }
+            }
+          }
+
+          // 4. axe-core WCAG 2.1 AA scan (wait for any transient button refresh/opacity transition to settle)
+          await expect(page.locator('button[aria-busy="true"]')).toHaveCount(0, { timeout: 10_000 });
+          await page.waitForTimeout(200);
+          const axeRes = await new AxeBuilder({ page: page as unknown as AxePageArg })
+            .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'])
+            .analyze();
+          const seriousOrCritical = axeRes.violations.filter(
+            (v) => v.impact === 'critical' || v.impact === 'serious',
+          );
+          for (const v of seriousOrCritical) {
+            const selectors = v.nodes.map((n) => n.target.join(' '));
+            const summary: AxeIssueSummary = {
+              routeId: r.id,
+              viewportId: vp.id,
+              ruleId: v.id,
+              impact: v.impact ?? 'serious',
+              help: v.help,
+              selectors,
+            };
+            axeViolationsAll.push(summary);
+
+            const isAllowlisted = selectors.every((sel) =>
+              ALLOWED_AXE_EXCEPTIONS.some(
+                (ex) =>
+                  ex.ruleId === v.id &&
+                  ex.routeId === r.id &&
+                  ex.viewportId === vp.id &&
+                  ex.selector === sel,
+              ),
+            );
+            if (!isAllowlisted) {
+              unapprovedAxeFailures.push(summary);
+            }
+          }
+
+          // Capture screenshots across all 4 viewports for key pages
+          if (
+            ['home', 'conversations', 'tasks', 'approvals', 'ops-agents', 'ops-capabilities'].includes(
+              r.id,
+            )
+          ) {
+            await maybeSaveScreenshot(page, `vp-${vp.id}-${r.id}.png`);
+          }
+        }
+      } finally {
+        await ctx.close();
+      }
+    }
+
+    if (!BASELINE_AUDIT_MODE) {
+      expect(
+        overflowFailures,
+        `Horizontal overflow detected: ${JSON.stringify(overflowFailures, null, 2)}`,
+      ).toEqual([]);
+      expect(
+        unapprovedAxeFailures,
+        `Unapproved WCAG 2.1 AA serious/critical violations: ${JSON.stringify(unapprovedAxeFailures, null, 2)}`,
+      ).toEqual([]);
+      expect(
+        composerOcclusionFindingsAll,
+        `Chat composer occluded by bottom nav: ${JSON.stringify(composerOcclusionFindingsAll, null, 2)}`,
+      ).toEqual([]);
+      expect(
+        touchTargetFindingsAll,
+        `Touch targets below minimum 40px threshold (topbar/nav, Home submit & Conversations submit): ${JSON.stringify(touchTargetFindingsAll, null, 2)}`,
+      ).toEqual([]);
+      expect(
+        jargonFindingsAll,
+        `Raw UUID or technical jargon leaked in Workspace UI: ${JSON.stringify(jargonFindingsAll, null, 2)}`,
+      ).toEqual([]);
+      expect(
+        mixedLanguageOps,
+        `Mixed-language English Operations chrome remaining: ${JSON.stringify(mixedLanguageOps, null, 2)}`,
+      ).toEqual([]);
+    }
+  });
+
+  test('Accessible form error feedback: Task ID lookup, Task submission rejection, and Approval / Verification rejection paths', async () => {
+    test.skip(BASELINE_AUDIT_MODE, 'Strict form error feedback checks run outside baseline audit mode');
+
+    const ctx = await createGuardedContext(browser, opcApp.origin, { width: 1440, height: 900 });
+    try {
+      await authenticateContext(ctx, opcApp.origin, opcApp.founderToken);
+      const page = await ctx.newPage();
+
+      // 1. Task ID lookup empty-form client validation error (aria-invalid + role="alert") on #/tasks
+      await page.goto(`${opcApp.origin}/#/tasks`, { waitUntil: 'networkidle' });
+      await page.getByRole('button', { name: '按任务 ID 直达' }).click();
+      const jumpInput = page.getByLabel('按任务 ID 直达详情');
+      await expect(jumpInput).toBeVisible({ timeout: 5_000 });
+      await page.getByRole('button', { name: '打开任务详情' }).click();
+      await expect(jumpInput).toHaveAttribute('aria-invalid', 'true');
+      const jumpAlert = page
+        .getByRole('alert')
+        .filter({ hasText: '请输入完整的任务 ID 后再直达详情。' })
+        .first();
+      await expect(jumpAlert).toBeVisible({ timeout: 5_000 });
+      await page.locator('.tasks-jump-panel').getByRole('button', { name: '收起' }).click();
+      await expect(jumpAlert).toBeHidden({ timeout: 5_000 });
+
+      // 2. Task submission API rejection path (Home -> Conversations POST /api/founder-desk/chat HTTP 422)
+      const rejectChatHandler = async (route: Parameters<Parameters<Page['route']>[1]>[0]) => {
+        if (route.request().method() === 'POST') {
+          await route.fulfill({
+            status: 422,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              error: {
+                code: 'VALIDATION_ERROR',
+                message: '任务目标缺少必要验收条件，请补充后重试。',
+              },
+            }),
+          });
+          return;
+        }
+        await route.continue();
+      };
+      await page.route('**/api/founder-desk/chat', rejectChatHandler);
+      try {
+        await page.goto(`${opcApp.origin}/#/home`, { waitUntil: 'networkidle' });
+        const homeComposer = page.getByLabel('描述你想交给 AI 团队完成的工作');
+        await expect(homeComposer).toBeVisible({ timeout: 10_000 });
+        await homeComposer.fill('提交一份用于验证表单拒绝提示的调研任务');
+        const chat422Promise = page.waitForResponse(
+          (res) => res.url().includes('/api/founder-desk/chat') && res.status() === 422,
+          { timeout: 15_000 },
+        );
+        await page.getByRole('button', { name: /交给 AI 团队规划|交办给 AI 团队|立即提交/ }).first().click();
+        await expect(page).toHaveURL(/#\/conversations/, { timeout: 15_000 });
+        const chat422Res = await chat422Promise;
+        expect(chat422Res.status()).toBe(422);
+
+        const taskSubmitAlert = page
+          .locator('.conv-pending-recovery-bar[role="alert"]')
+          .filter({ hasText: /填写的内容格式不完整或存在冲突/ })
+          .first();
+        await expect(taskSubmitAlert).toBeVisible({ timeout: 10_000 });
+        await taskSubmitAlert.getByRole('button', { name: '放弃' }).click();
+        await expect(taskSubmitAlert).toBeHidden({ timeout: 5_000 });
+      } finally {
+        await page.unroute('**/api/founder-desk/chat', rejectChatHandler);
+      }
+
+      // 3a. Approval rejection API error path (#/approvals?tab=actions -> POST /api/approvals/:id/approve HTTP 422)
+      const rejectApprovalHandler = async (route: Parameters<Parameters<Page['route']>[1]>[0]) => {
+        if (route.request().method() === 'POST') {
+          await route.fulfill({
+            status: 422,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              error: {
+                code: 'VALIDATION_ERROR',
+                message: '审批业务条款校验失败，请重新核对后提交。',
+              },
+            }),
+          });
+          return;
+        }
+        await route.continue();
+      };
+      await page.route('**/api/approvals/*/approve', rejectApprovalHandler);
+      try {
+        await page.goto(`${opcApp.origin}/#/approvals?tab=actions`, { waitUntil: 'networkidle' });
+        const pendingCard = page.locator('article[data-approval-id]').first();
+        await expect(pendingCard).toBeVisible({ timeout: 15_000 });
+        await pendingCard.getByRole('button', { name: '展开核对完整业务条款' }).click();
+        const approveBtn = pendingCard.getByRole('button', { name: '确认批准执行' });
+        await expect(approveBtn).toBeEnabled({ timeout: 5_000 });
+        await approveBtn.click();
+
+        const confirmDialog = page.getByRole('dialog');
+        await expect(confirmDialog).toBeVisible({ timeout: 5_000 });
+        const approve422Promise = page.waitForResponse(
+          (res) => res.url().includes('/approve') && res.status() === 422,
+          { timeout: 15_000 },
+        );
+        await confirmDialog.getByRole('button', { name: '确认批准执行' }).click();
+        const approve422Res = await approve422Promise;
+        expect(approve422Res.status()).toBe(422);
+
+        const approvalAlert = page
+          .getByRole('alert')
+          .filter({ hasText: /审批提交失败.*填写的内容格式不完整或存在冲突/ })
+          .first();
+        await expect(approvalAlert).toBeVisible({ timeout: 10_000 });
+        await expect(approvalAlert).toHaveAttribute('aria-live', 'polite');
+        await approvalAlert.getByRole('button', { name: '关闭' }).click();
+        await expect(approvalAlert).toBeHidden({ timeout: 5_000 });
+        await expect(pendingCard).toBeVisible();
+      } finally {
+        await page.unroute('**/api/approvals/*/approve', rejectApprovalHandler);
+      }
+
+      // 3b. Verification rejection API error path (#/approvals?tab=verifications -> POST /api/steps/:id/verify HTTP 422)
+      // Preserves optional verification notes (left empty) and renders scoped accessible ErrorState alert
+      const rejectVerifyHandler = async (route: Parameters<Parameters<Page['route']>[1]>[0]) => {
+        if (route.request().method() === 'POST') {
+          await route.fulfill({
+            status: 422,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              error: {
+                code: 'VALIDATION_ERROR',
+                message: '交付物验收参数校验未通过。',
+              },
+            }),
+          });
+          return;
+        }
+        await route.continue();
+      };
+      await page.route('**/api/steps/*/verify', rejectVerifyHandler);
+      try {
+        await page.goto(`${opcApp.origin}/#/approvals?tab=verifications`, {
+          waitUntil: 'networkidle',
+        });
+        const verifyCard = page.locator('article[data-verify-step-id]').first();
+        await expect(verifyCard).toBeVisible({ timeout: 15_000 });
+        const verify422Promise = page.waitForResponse(
+          (res) => res.url().includes('/verify') && res.status() === 422,
+          { timeout: 15_000 },
+        );
+        await verifyCard.getByRole('button', { name: '验收通过' }).click();
+        const verify422Res = await verify422Promise;
+        expect(verify422Res.status()).toBe(422);
+
+        const verifyAlert = verifyCard
+          .getByRole('alert')
+          .filter({ hasText: /提交验收未成功/ })
+          .first();
+        await expect(verifyAlert).toBeVisible({ timeout: 10_000 });
+        await expect(verifyAlert).toContainText('填写的内容格式不完整或存在冲突');
+        await verifyAlert.getByRole('button', { name: '关闭错误提示' }).click();
+        await expect(verifyAlert).toBeHidden({ timeout: 5_000 });
+      } finally {
+        await page.unroute('**/api/steps/*/verify', rejectVerifyHandler);
+      }
+    } finally {
+      await ctx.close();
+    }
+  });
+});

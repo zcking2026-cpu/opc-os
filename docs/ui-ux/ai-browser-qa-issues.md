@@ -1,0 +1,282 @@
+# OPC OS — Batch 5.2 AI Browser QA & Human-Centered UX 缺陷台账
+
+- **基线版本（Before）**：`4abf5896b0799d388c1e9a897c60bc855c3c0de7`（`feat/v4-realignment-stage0-m0`）
+- **审计证据来源**：
+  - 修复前自动化审计数据：[before/responsive-a11y-audit.json](../evidence/batch5.2-browser-qa/before/responsive-a11y-audit.json)
+  - 修复前 AI Browser QA 轨迹：[before/ai-browser-qa-trace.md](../evidence/batch5.2-browser-qa/before/ai-browser-qa-trace.md)（[JSON](../evidence/batch5.2-browser-qa/before/ai-browser-qa-trace.json)）
+  - 修复后严格门禁数据：[after/responsive-a11y-audit.json](../evidence/batch5.2-browser-qa/after/responsive-a11y-audit.json)
+  - 修复后 AI Browser QA 轨迹：[after/ai-browser-qa-trace.md](../evidence/batch5.2-browser-qa/after/ai-browser-qa-trace.md)（[JSON](../evidence/batch5.2-browser-qa/after/ai-browser-qa-trace.json)）
+- **状态枚举**：`FIXED` / `VERIFIED` / `PARTIAL` / `BLOCKED` / `NOT_STARTED`
+- **严重程度定义**：`P0` 关键操作无法完成或安全风险；`P1` 核心流程明显受阻或严重无障碍违规；`P2` 明显增加用户操作成本；`P3` 视觉、文案或细节体验问题。
+
+---
+
+## 汇总统计
+
+| 严重程度 | 发现数 | `VERIFIED` | `PARTIAL` | `BLOCKED` | 说明 |
+|---|---:|---:|---:|---:|---|
+| **P0** | 1 | 1 | 0 | 0 | `UX-001` 移动/平板端 AI 总台发送按钮被底部导航遮挡 |
+| **P1** | 5 | 5 | 0 | 0 | `UX-002`–`UX-006`（WCAG A/AA 无障碍、对比度、运维中英文割裂、失败任务状态矛盾） |
+| **P2** | 4 | 4 | 0 | 0 | `UX-007`–`UX-010`（一级导航缺失/重复按钮、UUID 泄露、移动触控热区、双搜索框） |
+| **P3** | 1 | 0 | 1 | 0 | `UX-011`（侧栏计数同步已 `VERIFIED`；历史审批归档表诚实延后至后端投影） |
+| **合计** | **11** | **10** | **1** | **0** | 严格门禁 13/13 PASS，0 critical/serious axe 违规，0 溢出，0 遮挡 |
+
+---
+
+## 逐项缺陷记录
+
+### UX-001
+
+- **Issue ID**：`UX-001`
+- **严重程度**：`P0`
+- **状态**：`VERIFIED`
+- **页面**：AI 总台对话工作区（`#/conversations`）
+- **视口尺寸**：Mobile `390×844`、Tablet `768×1024`
+- **用户目标**：在手机或平板浏览器中向 AI 总台发送新需求或追问补充要求。
+- **实际操作步骤**：登录工作空间 → 进入 `#/conversations` → 在 `390×844` 与 `768×1024` 视口下查看底部对话输入区并尝试点击「发送」「添加素材」「深度」。
+- **预期行为**：底部输入区（`.conv-composer`）及「发送」按钮完全位于固定底部导航栏（`.ws-bottom-nav`）之上，无遮挡且可直接点击。
+- **实际行为（修复前）**：`layouts.css` 在 `@media (max-width: 768px)` 启用了 `position: fixed` 的 `.ws-bottom-nav`，而 `conversations.css` 仅在 `max-width: 767px` 设置 `.conv-workspace` 高度且未扣除底部导航高度，导致 `390×844` 下「发送」「添加素材」「深度」整行被完全遮挡，`768×1024` 下被拦腰截断。
+- **用户影响**：移动和平板用户无法完成最核心的「发送对话/创建任务」动作。
+- **修复前截图**：
+  - [before/vp-mobile-390-conversations.png](../evidence/batch5.2-browser-qa/before/vp-mobile-390-conversations.png)
+  - [before/vp-tablet-768-conversations.png](../evidence/batch5.2-browser-qa/before/vp-tablet-768-conversations.png)
+- **修复建议与实际改动**：在 `apps/console/src/features/conversations/conversations.css` 新增 `@media (max-width: 768px)` 规则，为 `.conv-workspace` 预留 `96px + env(safe-area-inset-bottom)` 底部导航净空；同时在 `tests/browser/responsive-a11y.spec.ts` 新增 `composerOcclusionFindings` 几何边界断言，防止回归。
+- **修复后截图与复测证据**：
+  - [after/vp-mobile-390-conversations.png](../evidence/batch5.2-browser-qa/after/vp-mobile-390-conversations.png)（视觉复核：输入区与「发送」按钮完整可见，底部保留清晰留白）
+  - [after/vp-tablet-768-conversations.png](../evidence/batch5.2-browser-qa/after/vp-tablet-768-conversations.png)（视觉复核：双栏会话与底部「发送」完全无遮挡）
+  - [after/responsive-a11y-audit.json](../evidence/batch5.2-browser-qa/after/responsive-a11y-audit.json)：`"composerOcclusionFindings": []`。
+
+---
+
+### UX-002
+
+- **Issue ID**：`UX-002`
+- **严重程度**：`P1`
+- **状态**：`VERIFIED`
+- **页面**：工作台首页（`#/home`）、任务详情澄清卡片（`#/tasks/:id`）
+- **视口尺寸**：全部 4 种视口（`1440×900`、`1280×800`、`768×1024`、`390×844`）
+- **用户目标**：借助屏幕阅读器或键盘无障碍浏览工作台与任务澄清上传区域。
+- **实际操作步骤**：访问 `#/home` 与 `#/tasks/:id` → 执行 `@axe-core/playwright` WCAG 2.1 Level A/AA 扫描。
+- **预期行为**：所有表单控件具备有效可访问标签，或视觉隐藏的原生文件选择器不向辅助技术暴露无标签 `input`。
+- **实际行为（修复前）**：隐藏的 `<input type="file">` 缺少 `aria-label` 且未设置 `aria-hidden="true"` / `tabIndex={-1}`，在全部 4 个视口触发 WCAG 2.1 Level A `critical` 违规（`ruleId: "label"`，共 8 处）。
+- **用户影响**：屏幕阅读器与键盘用户在表单遍历时会遇到无意义且无标签的隐藏输入框。
+- **修复前证据**：[before/responsive-a11y-audit.json](../evidence/batch5.2-browser-qa/before/responsive-a11y-audit.json)（`home` / `task-detail` `impact: "critical", ruleId: "label"`）。
+- **修复建议与实际改动**：在 `apps/console/src/features/home/HomePage.tsx` 与 `apps/console/src/features/tasks/TaskDetailPage.tsx` 的隐藏 `<input type="file">` 上补齐 `aria-label`、`aria-hidden="true"`、`tabIndex={-1}`（由显式带标签的上传按钮触发）。
+- **修复后截图与复测证据**：
+  - [after/responsive-a11y-audit.json](../evidence/batch5.2-browser-qa/after/responsive-a11y-audit.json)：`axeSeriousOrCritical: []`（0 条 `label` 违规）。
+
+---
+
+### UX-003
+
+- **Issue ID**：`UX-003`
+- **严重程度**：`P1`
+- **状态**：`VERIFIED`
+- **页面**：全局顶栏下拉菜单（Workspace + Operations 全部 11 个鉴权路由）、工作台/交付中心卡片图标（`#/home`、`#/deliverables`）、模型与路由横向表格（`#/ops/models`）
+- **视口尺寸**：全部 4 种视口（`1440×900`、`1280×800`、`768×1024`、`390×844`）
+- **用户目标**：使用语音控制（WCAG 2.5.3 Label in Name）、屏幕阅读器或纯键盘无障碍操作顶栏账号菜单、交付图标与横向滚动数据表。
+- **实际操作步骤**：在全部 11 个路由 × 4 种视口运行 `@axe-core/playwright` 扫描。
+- **预期行为**：0 条 `serious` 级别 ARIA 与可访问名称违规。
+- **实际行为（修复前）**：
+  1. 顶栏账号菜单按钮 `aria-label="账号菜单：Founder QA"` / `"Account menu: Founder QA"` 与可见 DOM 文本（含头像缩写 `FQ`）不匹配，且 `HomePage` 「继续现有任务 (3)」下拉触发器 `aria-label` 缺少数量后缀，导致全站 44 处 `label-content-name-mismatch`（`serious`）；
+  2. `DeliverableCard` 的 `<span className="ds-deliverable-icon" aria-label=...>` 缺少 `role="img"`，触发 8 处 `aria-prohibited-attr`（`serious`）；
+  3. `DataTable` 的 `.ds-table-scroll` 在 `768×1024` / `390×844` 横向溢出容器不可键盘聚焦，触发 2 处 `scrollable-region-focusable`（`serious`）。
+- **用户影响**：语音控制用户说出可见按钮文字无法激活账号菜单；键盘用户无法在平板/手机端水平滚动运维数据表。
+- **修复前证据**：[before/responsive-a11y-audit.json](../evidence/batch5.2-browser-qa/before/responsive-a11y-audit.json)。
+- **修复建议与实际改动**：
+  - `AgentAvatar.tsx` + `composites.css`：新增 `decorative` 属性，在已有相邻姓名文本的顶栏按钮中使用 CSS `data-initials` 伪元素渲染视觉缩写，并调整 `WorkspaceLayout.tsx` / `OperationsLayout.tsx` `triggerLabel` 为 `${principalName} 账号菜单`，`HomePage.tsx` `triggerLabel` 与可见文案保持一致；
+  - `DeliverableCard.tsx`：为 `.ds-deliverable-icon` 补充 `role="img"`；
+  - `DataTable.tsx`：为 `.ds-table-scroll` 补充 `tabIndex={0} role="region" aria-label="可横向滚动的数据表格"`。
+- **修复后截图与复测证据**：
+  - [after/vp-desktop-1440-home.png](../evidence/batch5.2-browser-qa/after/vp-desktop-1440-home.png)（视觉复核：头像 `FQ` 与 `Founder QA` 视觉完全一致）
+  - [after/responsive-a11y-audit.json](../evidence/batch5.2-browser-qa/after/responsive-a11y-audit.json)：`axeSeriousOrCritical: []`（全站 48 次扫描 0 违规）。
+
+---
+
+### UX-004
+
+- **Issue ID**：`UX-004`
+- **严重程度**：`P1`
+- **状态**：`VERIFIED`
+- **页面**：工作台（`#/home`）、任务详情（`#/tasks/:id`）、待我审批（`#/approvals`）、交付中心（`#/deliverables`）、系统设置（`#/settings`）、能力与 MCP（`#/ops/capabilities`）
+- **视口尺寸**：全部 4 种视口
+- **用户目标**：在浅色默认主题下清晰阅读状态徽标、任务元数据标签与主操作按钮，不产生视觉疲劳。
+- **实际操作步骤**：在浅色模式下检查所有页面文本与按钮前景色/背景色对比度，并运行 axe-core `color-contrast` 校验。
+- **预期行为**：常规字号文本与按钮对比度严格达到 WCAG 2.1 AA 标准（`>= 4.5:1`）。
+- **实际行为（修复前）**：
+  - `--ds-text-tertiary`（`#64748b`）在浅灰表面（`#f8fafc` / `#f1f5f9`）上对比度仅 `4.44:1`；
+  - `--ds-warning-text`（`#b45309`）在 `--ds-warning-soft` 上对比度仅 `4.41:1`；
+  - `.ops-page .btn-emerald`（`#059669` 配白字）对比度仅 `3.77:1`。
+- **用户影响**：关键告警徽标、版本元信息与托管浏览器启动按钮在普通显示器或强光环境下辨识度偏低。
+- **修复前截图与证据**：
+  - [before/vp-desktop-1440-ops-capabilities.png](../evidence/batch5.2-browser-qa/before/vp-desktop-1440-ops-capabilities.png)
+  - [before/vp-desktop-1440-approvals.png](../evidence/batch5.2-browser-qa/before/vp-desktop-1440-approvals.png)
+  - [before/responsive-a11y-audit.json](../evidence/batch5.2-browser-qa/before/responsive-a11y-audit.json)
+- **修复建议与实际改动**：在 `apps/console/src/design-system/tokens.css` 将浅色 `--ds-text-tertiary` 调整为 `#4b5563`（`>= 6.6:1`）、`--ds-warning-text` 调整为 `#92400e`（`>= 6.3:1`），并在浅色与深色双主题新增实心成功按钮令牌 `--ds-success-solid: #047857` / `--ds-success-solid-hover: #065f46`（配白字 `5.48:1` / `7.39:1`）；在 `apps/console/src/features/ops/ops-shared.css`（`.btn-emerald`）与 `components.css`（`.ds-btn--success`）统一引用该令牌，并通过深色模式 axe-core 对比度回归校验。
+- **修复后截图与复测证据**：
+  - [after/vp-desktop-1440-ops-capabilities.png](../evidence/batch5.2-browser-qa/after/vp-desktop-1440-ops-capabilities.png)
+  - [after/vp-desktop-1440-approvals.png](../evidence/batch5.2-browser-qa/after/vp-desktop-1440-approvals.png)
+  - [after/responsive-a11y-audit.json](../evidence/batch5.2-browser-qa/after/responsive-a11y-audit.json)：0 条 `color-contrast` 违规。
+
+---
+
+### UX-005
+
+- **Issue ID**：`UX-005`
+- **严重程度**：`P1`
+- **状态**：`VERIFIED`（说明：已定位修复 Operations 一级导航、顶栏、急停/刷新控件、核心页面标题与组织创建表单的严重中英文割裂，同时完整保留 `console-ui-refactor.test.ts` 的 13 项 M1–M7 契约标签；深层运维技术子表如 `Service Directory` 字段保持技术双语/原样，避免机械重写全站）
+- **页面**：AI 运维空间（`#/ops/agents`、`#/ops/capabilities`、`#/ops/models`、`#/ops/governance`）
+- **视口尺寸**：`1440×900`（全视口同步生效）
+- **用户目标**：从中文工作台切换进入「AI 运维空间」后，无需重新切换语言语境即可理解导航分类、运行态状态与基础组织管理动作。
+- **实际操作步骤**：在中文工作台点击左下角「AI 运维空间」→ 浏览 `#/ops/agents`、`#/ops/capabilities`、`#/ops/models`、`#/ops/governance`。
+- **预期行为**：运维空间主导航、顶栏运行状态、急停/刷新按钮与核心页面标题保持与工作空间一致的中文心智模型。
+- **实际行为（修复前）**：从全中文工作台切换进入运维空间后，侧栏全部突变为纯英文（`Agent & Organization`、`Capabilities & MCP`、`Models & Routing`、`Governance & Security`、`Design System`、`Dark Theme`），顶栏出现 `ACTIVE` / `Refresh` / `EMERGENCY STOP`，组织管理页主标题与创建表单亦为英文（`Organization Tree & Hierarchy`、`Create Department`），而页脚按钮却为中文「返回用户工作台」，造成明显语言割裂。AI Browser QA 同步独立检出 `UX-QA-LANG-01`。
+- **用户影响**：非英语母语的业务负责人切换至运维空间查看 Agent 组织或安全控制时认知切换成本陡增。
+- **修复前截图与证据**：
+  - [before/vp-desktop-1440-ops-agents.png](../evidence/batch5.2-browser-qa/before/vp-desktop-1440-ops-agents.png)
+  - [before/vp-desktop-1440-ops-capabilities.png](../evidence/batch5.2-browser-qa/before/vp-desktop-1440-ops-capabilities.png)
+  - [before/ai-browser-qa-trace.md](../evidence/batch5.2-browser-qa/before/ai-browser-qa-trace.md)（`UX-QA-LANG-01`）
+- **修复建议与实际改动**：在 `OperationsLayout.tsx`（含「紧急止停 / 恢复运行 / 退出登录」二次确认弹窗与安全横幅）、`OpsAgentsOrgPage.tsx`、`OrgServicesTab.tsx`、`OpsCapabilitiesMcpPage.tsx`（渲染主标题 `能力注册表与外部 MCP（Capabilities & Skills）` 显性保留契约模块名）、`OpsModelsRoutingPage.tsx`、`OpsGovernanceSecurityPage.tsx` 完成主导航、顶栏状态/控件、急停确认流、核心页头与部门创建表单的中文一致化，同时保留全部 13 个 M1–M7 契约标签以通过 `pnpm verify:console`（34/34 PASS）。
+- **修复后截图与复测证据**：
+  - [after/vp-desktop-1440-ops-agents.png](../evidence/batch5.2-browser-qa/after/vp-desktop-1440-ops-agents.png)
+  - [after/vp-desktop-1440-ops-capabilities.png](../evidence/batch5.2-browser-qa/after/vp-desktop-1440-ops-capabilities.png)
+  - [after/ai-qa-screenshots/qa-shot-03-tool_366ea05a-817b-4.png](../evidence/batch5.2-browser-qa/after/ai-qa-screenshots/qa-shot-03-tool_366ea05a-817b-4.png)（AI Browser QA 复测截图：`#/ops/agents` 左侧主导航、顶栏状态/急停按钮、主标题与部门创建表单已全部中文一致化）
+  - [after/responsive-a11y-audit.json](../evidence/batch5.2-browser-qa/after/responsive-a11y-audit.json)：`"mixedLanguageOpsRoutes": []`；[after/ai-browser-qa-trace.md](../evidence/batch5.2-browser-qa/after/ai-browser-qa-trace.md)：`UX-QA-LANG-01` 已消除。
+
+---
+
+### UX-006
+
+- **Issue ID**：`UX-006`
+- **严重程度**：`P1`
+- **状态**：`VERIFIED`
+- **页面**：我的任务（`#/tasks`）及所有复用 `getTaskStatusDisplay` 的任务卡片
+- **视口尺寸**：全视口（在 `1440×900` Journey E 实测暴露）
+- **用户目标**：当任务步骤执行失败时，在任务列表一眼识别异常任务并进入排查/重试。
+- **实际操作步骤**：创建一个步骤状态为 `FAILED` 的任务（例如外部数据源超时失败）→ 打开 `#/tasks` → 观察顶部状态筛选标签与任务卡片右上角状态徽标。
+- **预期行为**：归类在「已失败」分组下的任务，其卡片状态徽标应清晰显示红色告警状态（如「部分步骤遇阻」），而非正常推进/待验收状态。
+- **实际行为（修复前）**：`apps/console/src/design-system/status/status-map.ts` 中 `classifyTaskBucket` 优先判定 `FAILED/LOST/BLOCKED` 步骤将其归入「已失败 1」，但 `getTaskStatusDisplay` 却先于失败判定检查了 `VERIFYING`，导致「已失败 1」对应的任务卡片右上角反而显示橙色「● 等待验收」，状态表达自相矛盾。
+- **用户影响**：用户误以为失败任务已产出成果等待验收，延误故障介入与重试。
+- **修复前截图**：[before/journey-e-01-overview-503.png](../evidence/batch5.2-browser-qa/before/journey-e-01-overview-503.png)（顶部「已失败 1」，卡片却显示「● 等待验收」）。
+- **修复建议与实际改动**：在 `apps/console/src/design-system/status/status-map.ts` 的 `getTaskStatusDisplay` 中，将 `activeSteps` 存在 `FAILED/LOST/BLOCKED` 的判断提前至 `VERIFYING` 之前，使卡片状态展示与分桶分类逻辑严格一致。
+- **修复后截图与复测证据**：
+  - [after/journey-e-01-overview-503.png](../evidence/batch5.2-browser-qa/after/journey-e-01-overview-503.png)（视觉复核：「已失败 2」对应的两个失败任务卡片均准确显示红色「● 部分步骤遇阻」）
+  - `pnpm verify:console`（含 `status-map.ts` 全套单元测试 34/34 PASS）。
+
+---
+
+### UX-007
+
+- **Issue ID**：`UX-007`
+- **严重程度**：`P2`
+- **状态**：`VERIFIED`
+- **页面**：工作空间全局侧边栏/移动端底部导航（`#/home` 等）、AI 总台对话页顶栏（`#/conversations`）
+- **视口尺寸**：`1440×900`、`1280×800`、`390×844`
+- **用户目标**：从任何工作空间页面一键直达「AI 总台」对话区，且在桌面端三栏工作区不被多余的移动/平板端折叠按钮干扰。
+- **实际操作步骤**：登录工作空间 → 在左侧主导航寻找「AI 总台」入口 → 进入 `#/conversations` 检查三栏中央顶栏按钮。
+- **预期行为**：主导航栏直接提供「AI 总台」一级入口；桌面 `1440×900` 仅展示桌面端「收起任务栏」控件，隐藏移动端会话抽屉图标与平板端「任务上下文」按钮。
+- **实际行为（修复前）**：
+  1. 左侧主导航仅有 5 项（工作台 / 我的任务 / 待我审批 / 交付中心 / 系统设置），缺少「AI 总台」直达项（AI Browser QA 独立检出 `UX-QA-NAV-01`）；
+  2. `conversations.css` 中 `.conv-mobile-only-btn, .conv-tablet-rail-toggle { display: none; }` 优先级低于后加载的 `.ds-icon-btn` / `.ds-btn`（`display: inline-flex`），导致桌面 `1440×900` 左侧已显示会话列表、右侧已展开任务栏时，中间顶栏仍同时多出汉堡图标和重复的「任务上下文」按钮。
+- **用户影响**：首次使用者寻找 AI 总台需要额外跳转；桌面端重复折叠按钮增加认知噪音与误点风险。
+- **修复前截图与证据**：
+  - [before/vp-desktop-1440-home.png](../evidence/batch5.2-browser-qa/before/vp-desktop-1440-home.png)
+  - [before/vp-desktop-1440-conversations.png](../evidence/batch5.2-browser-qa/before/vp-desktop-1440-conversations.png)
+  - [before/ai-browser-qa-trace.md](../evidence/batch5.2-browser-qa/before/ai-browser-qa-trace.md)（`UX-QA-NAV-01`）
+- **修复建议与实际改动**：在 `WorkspaceLayout.tsx` 一级导航栏与移动端 5 格底部导航栏中加入「AI 总台」（`#/conversations`），设置页继续通过左侧抽屉与账号菜单直达；在 `conversations.css` 提高 `.conv-center-header .conv-mobile-only-btn` 与 `.conv-center-header .conv-tablet-rail-toggle` 选择器优先级；并在 `responsive-a11y.spec.ts` 新增桌面端直达导航与隐藏重复按钮回归断言。
+- **修复后截图与复测证据**：
+  - [after/vp-desktop-1440-home.png](../evidence/batch5.2-browser-qa/after/vp-desktop-1440-home.png)（左侧主导航清晰呈现「AI 总台」）
+  - [after/vp-desktop-1440-conversations.png](../evidence/batch5.2-browser-qa/after/vp-desktop-1440-conversations.png)（中央顶栏仅保留「收起任务栏」，重复按钮已彻底消除）
+  - [after/ai-browser-qa-trace.md](../evidence/batch5.2-browser-qa/after/ai-browser-qa-trace.md)：`UX-QA-NAV-01` 已消除。
+
+---
+
+### UX-008
+
+- **Issue ID**：`UX-008`
+- **严重程度**：`P2`
+- **状态**：`VERIFIED`
+- **页面**：待我审批（`#/approvals`）、任务详情（`#/tasks/:id`）、系统设置（`#/settings`）
+- **视口尺寸**：全视口（在 `1440×900` 扫描确认）
+- **用户目标**：普通业务负责人浏览待审批事项、任务概况与个人设置时，看到可读的业务名称而非 36 位内部 UUID 字符串。
+- **实际操作步骤**：依次进入 `#/approvals`、`#/tasks/:id`、`#/settings`，检查默认视窗展示内容。
+- **预期行为**：工作空间面向业务用户展示友好角色/短编号，完整内部 UUID 仅保留于悬停提示、复制按钮或折叠技术详情中。
+- **实际行为（修复前）**：
+  - `#/approvals` 审批卡片「发起方」直接渲染 36 位 UUID（且头像显示无意义前缀 `74`）；
+  - `#/tasks/:id` 顶部直接渲染完整 36 位 `任务 ID：...`；
+  - `#/settings` 个人资料默认网格直接暴露 `Principal ID` 与 `工作空间 ID` 两条原始 UUID。
+- **用户影响**：暴露内部数据库主键增加页面信息噪音，削弱产品专业度与业务可读性。
+- **修复前截图与证据**：
+  - [before/vp-desktop-1440-approvals.png](../evidence/batch5.2-browser-qa/before/vp-desktop-1440-approvals.png)
+  - [before/journey-b-02-waiting-clarification.png](../evidence/batch5.2-browser-qa/before/journey-b-02-waiting-clarification.png)
+  - [before/responsive-a11y-audit.json](../evidence/batch5.2-browser-qa/before/responsive-a11y-audit.json)（`workspaceJargonFindings` 命中 3 个路由 4 条 UUID）
+- **修复建议与实际改动**：
+  - `ApprovalCard.tsx`：对无显式前缀的裸 UUID `requesterPrincipalId`（可能来源于 Agent 或 Service Principal，避免误断言角色）采用中性短号 `执行主体 #XXXXXXXX` 与中性头像（仅对 `agent:` 前缀标注 `AI 专员`），并提供默认折叠、支持键盘与触控展开的 `<details>`「技术标识」披露区以查阅完整 `requesterPrincipalId`、`taskId` 与 `approvalId`；
+  - `TaskDetailPage.tsx`：顶部显示易读短号 `任务编号 #XXXXXXXX`（悬停 `title` 与「复制 ID」保留完整 UUID）；
+  - `SettingsPage.tsx`：将 `Principal ID` 与 `工作空间 ID` 收纳至 `<details>`「查看技术标识（账号与工作空间 ID）」折叠区。
+- **修复后截图与复测证据**：
+  - [after/vp-desktop-1440-approvals.png](../evidence/batch5.2-browser-qa/after/vp-desktop-1440-approvals.png)（发起方中性短号显示，技术标识可键盘/触控展开）
+  - [after/journey-b-02-waiting-clarification.png](../evidence/batch5.2-browser-qa/after/journey-b-02-waiting-clarification.png)（顶部显示 `任务编号 #70877D0F` + `复制 ID`）
+  - [after/responsive-a11y-audit.json](../evidence/batch5.2-browser-qa/after/responsive-a11y-audit.json)：`"workspaceJargonFindings": []`。
+
+---
+
+### UX-009
+
+- **Issue ID**：`UX-009`
+- **严重程度**：`P2`
+- **状态**：`VERIFIED`
+- **页面**：工作空间与运维空间顶栏、首页主提交按钮及窄屏导航抽屉（`#/home`、`#/ops/agents` 及全站）
+- **视口尺寸**：Tablet `768×1024`、Mobile `390×844`
+- **用户目标**：在手机与平板屏幕上单手舒适点击顶栏菜单、刷新、账号下拉菜单与首页主提交按钮，并通过导航抽屉顺畅跳转或关闭，不发生误触。
+- **实际操作步骤**：在 `768×1024` 与 `390×844` 视口打开 `#/home` 与 `#/ops/agents`，测量顶栏/导航按钮及首页主提交按钮（`main button[type="submit"]`）渲染尺寸，并测试导航抽屉展开、跳转及 `Escape` 关闭。
+- **预期行为**：移动端顶栏/导航核心控件及首页主提交按钮宽高均达到 `>= 40px` 舒适触控目标；`768×1024` 与 `390×844` 导航抽屉可达、点击菜单项自动关闭并跳转目标路由，且支持 `Escape` 键盘关闭。
+- **实际行为（修复前）**：`打开导航菜单`（`34×34px`）、`刷新工作区状态`（`46×30px`）、`账号菜单`（`82×34px`）高度均低于 `36px` 触控门槛；首页主提交按钮采用 `.ds-btn--md` 默认 `36px` 高度。
+- **用户影响**：手机端容易点偏或误触相邻顶栏控件，且窄屏主提交按钮高度偏紧。
+- **修复前截图与证据**：
+  - [before/vp-mobile-390-home.png](../evidence/batch5.2-browser-qa/before/vp-mobile-390-home.png)
+  - [before/responsive-a11y-audit.json](../evidence/batch5.2-browser-qa/before/responsive-a11y-audit.json)（`touchTargetFindings` 3 条）
+- **修复建议与实际改动**：在 `apps/console/src/layouts/layouts.css`（`@media (max-width: 768px)`）与 `apps/console/src/layouts/ops-layout.css`（`@media (max-width: 640px)`）中为顶栏菜单、刷新、下拉按钮显式设置 `min-width: 40px; min-height: 40px;`；在 `apps/console/src/features/home/home.css`（`@media (max-width: 768px)`）中将首页主提交按钮（`.home-composer-tools-right > .ds-btn[type="submit"]`）提升至 `min-height: 40px; min-width: 40px;`；并在 `tests/browser/responsive-a11y.spec.ts` 中对顶栏/导航及首页主提交按钮统一强制 `>= 40px` 门禁，同时在 `768×1024` 与 `390×844` 双视口覆盖工作空间与运维空间导航抽屉的打开、链接跳转自动关闭、Tab 焦序与 `Escape` 关闭回归校验。
+- **修复后截图与复测证据**：
+  - [after/vp-mobile-390-conversations.png](../evidence/batch5.2-browser-qa/after/vp-mobile-390-conversations.png)
+  - [after/vp-mobile-390-home.png](../evidence/batch5.2-browser-qa/after/vp-mobile-390-home.png)
+  - [after/responsive-a11y-audit.json](../evidence/batch5.2-browser-qa/after/responsive-a11y-audit.json)：`"touchTargetFindings": []`。
+
+---
+
+### UX-010
+
+- **Issue ID**：`UX-010`
+- **严重程度**：`P2`
+- **状态**：`VERIFIED`
+- **页面**：我的任务（`#/tasks`）
+- **视口尺寸**：全视口（`1440×900` 首屏尤为明显）
+- **用户目标**：快速按关键词筛选当前任务列表并浏览任务卡片，而无需在首屏辨别两个功能重叠的搜索框。
+- **实际操作步骤**：打开 `#/tasks`，观察顶部筛选工具栏与任务卡片之间的区域。
+- **预期行为**：首屏仅展示一个主搜索框，全量历史分页检索作为按需展开的次级工具，避免将任务卡片推至屏幕下半区。
+- **实际行为（修复前）**：页面同时垂直堆叠了「搜索任务」与默认展开的「跨全量任务会话分页检索」两个搜索卡片，并直接暴露了「超出前 100 项快照范围」的内部实现术语，挤占首屏视觉焦点。
+- **用户影响**：用户困惑两个搜索框有何区别，且增加了首屏滚动距离。
+- **修复前截图**：[before/vp-desktop-1440-tasks.png](../evidence/batch5.2-browser-qa/before/vp-desktop-1440-tasks.png)
+- **修复建议与实际改动**：在 `apps/console/src/features/tasks/MyTasksPage.tsx` 将全量历史分页检索收纳为工具栏中的「历史全量检索」按需展开按钮（由 `archivePanelOpen` 唯一控制显隐，保留检索结果/错误状态，点击「收起」可随时收起并将键盘焦点归还工具栏按钮），并改写提示文案为业务语言（去除「前 100 项快照」技术表述）。
+- **修复后截图与复测证据**：
+  - [after/vp-desktop-1440-tasks.png](../evidence/batch5.2-browser-qa/after/vp-desktop-1440-tasks.png)（视觉复核：首屏清爽呈现单一主搜索栏 + 任务卡片网格，工具栏清晰提供「历史全量检索」与「按任务 ID 直达」按需展开）
+
+---
+
+### UX-011
+
+- **Issue ID**：`UX-011`
+- **严重程度**：`P3`
+- **状态**：`PARTIAL`（侧边栏徽标计数同步已 `VERIFIED`；审批中心内置历史决策归档列表待后端提供独立历史审批查询投影后补齐，按诚实原则维持未伪造状态）
+- **页面**：工作空间侧边栏 + 待我审批（`#/approvals`）
+- **视口尺寸**：全视口
+- **用户目标**：侧边栏待办数字与审批中心实际待办总数一致，且在审批完成后可查阅已处理历史记录。
+- **实际操作步骤**：预置 1 条外部审批 + 1 条待验收 + 1 条待澄清任务 → 进入 `#/approvals` 对比左侧「待我审批」徽标数字与页面顶部总数徽标，并查看页面底部历史说明。
+- **预期行为**：侧边栏数字与页头总数完全一致（`3 === 3`）；提供清晰的审批历史查询指引。
+- **实际行为（修复前）**：左侧边栏仅统计了外部审批与待验收（显示 `2`），漏计待澄清问题，导致与页头「共 3 项待处理」数字不一致；页面底部仅提示前往运维空间查看近期授权事件，尚无独立的审批中心历史归档表。
+- **用户影响**：数字不一致引发信任疑虑；审批历史查询需跳转运维空间。
+- **修复前截图**：[before/vp-desktop-1440-approvals.png](../evidence/batch5.2-browser-qa/before/vp-desktop-1440-approvals.png)（左侧 `2` vs 页头 `共 3 项待处理`）。
+- **修复建议与实际改动**：在 `apps/console/src/design-system/status/status-map.ts` 抽离共享的 `countPendingVerifyingItems(overview, userDeliverablesByTask)` 供 `WorkspaceLayout.tsx` 与 `ApprovalsPage.tsx` 共同复用（按单步待验收成果而非仅按任务数统计），同时计入 `clarificationCountByTask`，保证多步骤待验收场景下侧边栏与页头计数严格一致；历史审批归档列表保持诚实占位说明（已链接「查看近期授权事件」），不在前端伪造无后端接口的假数据，登记为后续后端投影演进项。
+- **修复后截图与复测证据**：
+  - [after/vp-desktop-1440-approvals.png](../evidence/batch5.2-browser-qa/after/vp-desktop-1440-approvals.png)（视觉复核：多步骤待验收场景下左侧边栏 `待我审批 5` 与页头 `共 5 项待处理` 完全一致——含 1 项外部动作授权、3 项待验收成果与 1 项待澄清问题）
+  - [after/ai-qa-screenshots/qa-shot-02-tool_366ea05a-817b-4.png](../evidence/batch5.2-browser-qa/after/ai-qa-screenshots/qa-shot-02-tool_366ea05a-817b-4.png)（AI Browser QA 复测 `#/approvals` 截图：左侧边栏 `待我审批 2` 与页头 `共 2 项待处理` 完全一致——含 1 项外部动作授权与 1 项待澄清问题）。

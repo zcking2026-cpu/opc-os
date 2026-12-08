@@ -813,20 +813,19 @@ export function OpsModelsRoutingPage() {
       <div className="ops-page-header">
         <div className="ops-page-heading">
           <div className="ops-page-title-row">
-            <h1 className="ops-page-title">Models &amp; Routing</h1>
+            <h1 className="ops-page-title">模型与智能路由</h1>
             {modelCatalog?.configured ? (
               <Badge tone="success" size="sm">
-                {modelCatalog.providerId ?? 'gateway'} · {modelCatalog.models.length} models
+                {modelCatalog.providerId ?? 'gateway'} · {modelCatalog.models.length} 个模型
               </Badge>
             ) : (
               <Badge tone="neutral" size="sm">
-                Gateway Not Configured
+                模型网关未配置
               </Badge>
             )}
           </div>
           <p className="ops-page-subtitle">
-            Inspect configured LLM gateway models, bounded routing weight policies, Wilson
-            calibration snapshots, cognitive strategies, and sandboxed speculative runs.
+            查看已接入大模型目录、受控路由权重策略、Wilson 校准快照、认知策略与沙箱投机执行记录。
           </p>
         </div>
         <div className="ops-page-actions">
@@ -836,7 +835,7 @@ export function OpsModelsRoutingPage() {
             loading={loading}
             onClick={() => void loadCategoryData()}
           >
-            Reload Category
+            刷新视图
           </Button>
         </div>
       </div>

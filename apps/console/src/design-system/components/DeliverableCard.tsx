@@ -138,7 +138,11 @@ export function DeliverableCard({
     <article className={classes} data-deliverable-id={id}>
       <div className="ds-deliverable-header">
         <div className="ds-deliverable-heading">
-          <span className={`ds-deliverable-icon ${kindMeta.iconMod}`.trim()} aria-label={kindMeta.label}>
+          <span
+            className={`ds-deliverable-icon ${kindMeta.iconMod}`.trim()}
+            role="img"
+            aria-label={kindMeta.label}
+          >
             {renderKindIcon(kind)}
           </span>
 

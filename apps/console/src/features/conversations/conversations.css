@@ -112,8 +112,8 @@
   flex-shrink: 0;
 }
 
-.conv-mobile-only-btn,
-.conv-tablet-rail-toggle {
+.conv-center-header .conv-mobile-only-btn,
+.conv-center-header .conv-tablet-rail-toggle {
   display: none;
 }
 
@@ -1791,12 +1791,28 @@
   }
 
   .conv-pane-right,
-  .conv-desktop-rail-toggle {
+  .conv-center-header .conv-desktop-rail-toggle {
     display: none;
   }
 
-  .conv-tablet-rail-toggle {
+  .conv-center-header .conv-tablet-rail-toggle {
     display: inline-flex;
+  }
+}
+
+@media (max-width: 768px) {
+  /* Reserve full clearance for fixed mobile/tablet bottom nav (.ws-bottom-nav) */
+  .conv-workspace,
+  .conv-workspace--with-rail,
+  .conv-workspace--rail-collapsed {
+    height: calc(100dvh - var(--ds-topbar-height, 56px) - 96px - env(safe-area-inset-bottom, 0px));
+    max-height: calc(100dvh - var(--ds-topbar-height, 56px) - 96px - env(safe-area-inset-bottom, 0px));
+    min-height: 360px;
+  }
+
+  .conv-composer-box .conv-composer-toolbar > button[type="submit"].ds-btn {
+    min-width: 40px;
+    min-height: 40px;
   }
 }
 
@@ -1805,17 +1821,15 @@
   .conv-workspace--with-rail,
   .conv-workspace--rail-collapsed {
     grid-template-columns: minmax(0, 1fr);
-    height: calc(100dvh - var(--ds-topbar-height, 56px) - var(--ds-space-4));
-    min-height: 460px;
     border-radius: var(--ds-radius-md);
   }
 
   .conv-pane-left,
-  .conv-desktop-detail-btn {
+  .conv-center-header .conv-desktop-detail-btn {
     display: none;
   }
 
-  .conv-mobile-only-btn {
+  .conv-center-header .conv-mobile-only-btn {
     display: inline-flex;
   }
 

@@ -425,3 +425,93 @@ jobs:
 
       - name: Run Phase 1-7 E2E acceptance suites (strict, zero passWithNoTests)
         run: pnpm test:e2e
+
+  ui-e2e:
+    name: ui-e2e
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: opc
+          POSTGRES_PASSWORD: opc_dev_only
+          POSTGRES_DB: opc_dev
+        ports:
+          - 54329:5432
+        options: >-
+          --health-cmd="pg_isready -U opc -d opc_dev"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+          --health-start-period=5s
+    env:
+      OPC_DATABASE_URL: postgresql://opc:opc_dev_only@127.0.0.1:54329/opc_dev
+      OPC_ADMIN_DATABASE_URL: postgresql://opc:opc_dev_only@127.0.0.1:54329/postgres
+      OPC_TEST_DATABASE_URL: postgresql://opc:opc_dev_only@127.0.0.1:54329/opc_dev
+      OPC_AI_QA_LIVE: '0'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm 10
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Playwright Chromium & system dependencies
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Build and verify Founder Console bundle
+        run: pnpm verify:console
+
+      - name: Wait for PostgreSQL 16 readiness
+        run: |
+          node -e '
+            const { createRequire } = require("node:module");
+            const { resolve } = require("node:path");
+            const { Pool } = createRequire(resolve("packages/kernel/package.json"))("pg");
+            (async () => {
+              for (let attempt = 1; attempt <= 30; attempt += 1) {
+                const pool = new Pool({ connectionString: process.env.OPC_ADMIN_DATABASE_URL });
+                try {
+                  await pool.query("SELECT 1");
+                  await pool.end();
+                  console.log("PostgreSQL 16 is ready.");
+                  process.exit(0);
+                } catch (err) {
+                  await pool.end().catch(() => undefined);
+                  if (attempt === 30) {
+                    console.error("PostgreSQL 16 failed to become ready:", err);
+                    process.exit(1);
+                  }
+                  await new Promise((r) => setTimeout(r, 1000));
+                }
+              }
+            })();
+          '
+
+      - name: Run Browser E2E, Multi-Viewport/WCAG 2.1 AA, and AI Browser QA suites
+        env:
+          npm_config_offline: 'true'
+        run: pnpm test:browser
+
+      - name: Upload Playwright reports, screenshots, and traces
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-e2e-playwright-report
+          path: |
+            test-results/playwright-report
+            test-results/playwright-artifacts
+          retention-days: 14
+          if-no-files-found: warn

@@ -35,7 +35,7 @@ export function DataTable<T>({
 
   return (
     <div className={containerClasses}>
-      <div className="ds-table-scroll">
+      <div className="ds-table-scroll" tabIndex={0} role="region" aria-label="可横向滚动的数据表格">
         <table className="ds-table">
           <thead>
             <tr>

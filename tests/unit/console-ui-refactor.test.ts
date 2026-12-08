@@ -1007,6 +1007,82 @@ describe('OPC OS Console UI Refactor (Phase 2-4)', () => {
       expect(blockedStepDisplay.userLabel).toBe('部分步骤遇阻');
       expect(blockedStepDisplay.tone).toBe('danger');
     });
+
+    it('aligns failed-step primary badge with failed bucket while keeping secondary alert chips for open clarifications and pending approvals', () => {
+      const approvalForTask = makeApproval({ taskId: 'task-mixed-approval' });
+
+      // 1. Active task with BOTH a failed active step AND open clarifications
+      const failedWithClarificationTask = makeTask({
+        taskId: 'task-mixed-clar',
+        status: 'ACTIVE',
+        steps: [
+          makeStep({ stepId: 's-fail', status: 'FAILED', inActivePlan: true }),
+          makeStep({ stepId: 's-wait', status: 'WAITING', inActivePlan: true }),
+        ],
+      });
+      expect(statusMod.classifyTaskBucket(failedWithClarificationTask, [], 2)).toBe('failed');
+      const failedClarDisplay = statusMod.getTaskStatusDisplay(failedWithClarificationTask, {
+        openClarificationCount: 2,
+      });
+      expect(failedClarDisplay.userLabel).toBe('部分步骤遇阻');
+      expect(failedClarDisplay.tone).toBe('danger');
+
+      const failedClarCardHtml = renderHtml(componentsMod.TaskCard, {
+        task: failedWithClarificationTask,
+        approvals: [],
+        openClarificationCount: 2,
+        onOpenDetail: () => undefined,
+      });
+      expect(failedClarCardHtml).toContain('ds-status--danger');
+      expect(failedClarCardHtml).toContain('部分步骤遇阻');
+      expect(failedClarCardHtml).toContain('2 项待补充');
+
+      // 2. Active task with BOTH a failed active step AND a pending approval (even when paused)
+      const failedWithApprovalTask = makeTask({
+        taskId: 'task-mixed-approval',
+        status: 'ACTIVE',
+        paused: true,
+        steps: [
+          makeStep({ stepId: 's-fail', status: 'FAILED', inActivePlan: true }),
+          makeStep({ stepId: 's-appr', status: 'WAITING_APPROVAL', inActivePlan: true }),
+        ],
+      });
+      expect(statusMod.classifyTaskBucket(failedWithApprovalTask, [approvalForTask], 1)).toBe(
+        'failed',
+      );
+      const failedApprovalDisplay = statusMod.getTaskStatusDisplay(failedWithApprovalTask, {
+        pendingApprovalCount: 1,
+        openClarificationCount: 1,
+      });
+      expect(failedApprovalDisplay.userLabel).toBe('部分步骤遇阻');
+      expect(failedApprovalDisplay.tone).toBe('danger');
+
+      const failedApprovalCardHtml = renderHtml(componentsMod.TaskCard, {
+        task: failedWithApprovalTask,
+        approvals: [approvalForTask],
+        openClarificationCount: 1,
+        onOpenDetail: () => undefined,
+      });
+      expect(failedApprovalCardHtml).toContain('ds-status--danger');
+      expect(failedApprovalCardHtml).toContain('部分步骤遇阻');
+      expect(failedApprovalCardHtml).toContain('1 项待审批');
+
+      // 3. Paused task with pending approval (and NO failed steps) aligns with waiting_approval bucket
+      const pausedApprovalTask = makeTask({
+        taskId: 'task-mixed-approval',
+        status: 'ACTIVE',
+        paused: true,
+        steps: [makeStep({ stepId: 's-appr', status: 'WAITING_APPROVAL', inActivePlan: true })],
+      });
+      expect(statusMod.classifyTaskBucket(pausedApprovalTask, [approvalForTask], 0)).toBe(
+        'waiting_approval',
+      );
+      const pausedApprovalDisplay = statusMod.getTaskStatusDisplay(pausedApprovalTask, {
+        pendingApprovalCount: 1,
+      });
+      expect(pausedApprovalDisplay.userLabel).toBe('等待审批');
+      expect(pausedApprovalDisplay.tone).toBe('warning');
+    });
   });
 
   // ── 3. Unified 4-State Approval Eligibility ────────────────────────────────

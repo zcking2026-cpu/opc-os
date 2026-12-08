@@ -2649,7 +2649,9 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
             </div>
 
             <div className="td-id-row">
-              <span className="td-mono-chip">任务 ID：{resolvedTaskId}</span>
+              <span className="td-mono-chip" title={resolvedTaskId}>
+                任务编号 #{resolvedTaskId.slice(0, 8).toUpperCase()}
+              </span>
               <Button variant="ghost" size="sm" onClick={handleCopyTaskId}>
                 {copiedId ? '已复制' : '复制 ID'}
               </Button>
@@ -3100,6 +3102,9 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
                           type="file"
                           multiple
                           className="td-file-input-hidden"
+                          aria-label="上传澄清附件"
+                          aria-hidden="true"
+                          tabIndex={-1}
                           onChange={(e) => void handleClarificationFilePick(clarId, e)}
                         />
 

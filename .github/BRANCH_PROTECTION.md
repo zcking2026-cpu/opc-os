@@ -17,7 +17,7 @@ Apply identical protection rules to both:
 
 ### 2.1 Required PR Status Checks (Exact Job Contexts from `.github/workflows/ci.yml`)
 
-Every pull request targeting a protected branch **must** pass all **8** required check contexts (produced by the 7 jobs in `.github/workflows/ci.yml`, including both `pg-integration` matrix shards) with **zero `--passWithNoTests` bypasses**:
+Every pull request targeting a protected branch **must** pass all **9** required check contexts (produced by the 8 jobs in `.github/workflows/ci.yml`, including both `pg-integration` matrix shards and the `ui-e2e` Browser QA & UX Quality Gate job) with **zero `--passWithNoTests` bypasses**:
 
 | Check Context Name | CI Job | Coverage |
 |---|---|---|
@@ -29,6 +29,7 @@ Every pull request targeting a protected branch **must** pass all **8** required
 | `pg-integration (core-governance-and-batch5)` | `pg-integration` (shard 1) | M0 RLS prototype, FT-01..09 fault matrix, Founder Desk/Threads/Orchestration, and Batch 1–5 hardening & readiness suites on PG16 |
 | `pg-integration (m1-to-m7-suites)` | `pg-integration` (shard 2) | All M1–M7 schema, service, server, and CLI integration suites on PG16 |
 | `e2e` | `e2e` | Phase 1–7 end-to-end acceptance suites on PG16 + Docker (`pnpm test:e2e`) |
+| `ui-e2e` | `ui-e2e` | Deterministic Browser E2E (Journeys A–E), 4-viewport responsive & WCAG 2.1 AA (`@axe-core/playwright`), and real `@playwright/mcp` + `AgentHarness` AI Browser QA on isolated PG16 (`pnpm test:browser`) |
 
 ### 2.2 Mandatory Repository Governance Settings
 
@@ -73,7 +74,8 @@ for BRANCH in "main" "fix/core-reliability-remediation"; do
       "docker-sandbox",
       "pg-integration (core-governance-and-batch5)",
       "pg-integration (m1-to-m7-suites)",
-      "e2e"
+      "e2e",
+      "ui-e2e"
     ]
   },
   "enforce_admins": true,
@@ -99,7 +101,7 @@ done
 1. Open **Settings → Branches → Branch protection rules → Add branch protection rule** (or **Settings → Rules → Rulesets**).
 2. Create a rule for `main`, then repeat for `fix/core-reliability-remediation`:
    - Check **Require a pull request before merging** → set **Require approvals** to `1` → check **Dismiss stale pull request approvals when new commits are pushed**.
-   - Check **Require status checks to pass before merging** → check **Require branches to be up to date before merging** → add all 8 exact status checks listed in §2.1:
+   - Check **Require status checks to pass before merging** → check **Require branches to be up to date before merging** → add all 9 exact status checks listed in §2.1:
      - `typecheck`
      - `console`
      - `unit`
@@ -108,6 +110,7 @@ done
      - `pg-integration (core-governance-and-batch5)`
      - `pg-integration (m1-to-m7-suites)`
      - `e2e`
+     - `ui-e2e`
    - Check **Require conversation resolution before merging**.
    - Check **Do not allow bypassing the above settings** (Include administrators).
    - Leave **Allow force pushes** and **Allow deletions** unchecked.

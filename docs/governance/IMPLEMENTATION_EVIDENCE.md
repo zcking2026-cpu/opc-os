@@ -238,6 +238,35 @@
     2. `5-II F-006`（`external-mcp-config-store.ts:1359`）：`remove()` 未同步清理 `doc.pendingActivations[key]`，与跨实例暂停在 `stagePending..commitPending` 间的重连并发竞争；
     3. `5-III F-001`（`background-runtime.ts:4370`）：单租户同时积压 >4,096 阻塞步触发溢出边界时，溢出前既有依赖解除步骤与被逐出旧 ID 的精确重审边界。
 
+### EV-12：Batch 5.1 — GitHub Actions 干净 Ubuntu Runner CI 红转绿与回归闭环（8/8 GREEN）
+- **Tier**: `REMOTE_GITHUB_ACTIONS_UBUNTU_CI` + `LOCAL_PG16_DOCKER`
+- **Snapshot**: Commit `4abf5896b0799d388c1e9a897c60bc855c3c0de7` on `feat/v4-realignment-stage0-m0`
+- **远端 CI 验收记录**：GitHub Actions Workflow Run #2（ID `48055042577`）在干净 `ubuntu-latest` Runner 上取得 **8/8 全部 `success`**（零跳过、零 `--passWithNoTests`）：
+  1. `typecheck` — `success`
+  2. `console` — `success`
+  3. `unit` — `success`
+  4. `migrations` — `success`
+  5. `docker-sandbox` — `success`
+  6. `pg-integration (core-governance-and-batch5)` — `success`
+  7. `pg-integration (m1-to-m7-suites)` — `success`
+  8. `e2e` — `success`
+- **关键根因修复闭环**：修复 Linux `ubuntu-latest` 下 Docker rootless/UID 绑定挂载只读权限兼容与容器清理时序、Phase 3 Docker R&D 演进防火墙与能力晋级路径、Phase 6 Cognitive Strategy Promotion 样本/评估门槛逻辑、Phase 7 `FORBIDDEN` 错误分类 / `unifiedDiff` 空值处理与 Docker 清理断言，同时完整保留 Batch 5 全部能力并保持 `opc_dev` 与 `main`/`fix/core-reliability-remediation` 零改动。
+
+### EV-13：Batch 5.2 — AI Browser QA + Human-Centered UX Quality Gate（双层浏览器验收与外科手术式体验修复）
+- **Tier**: `STATIC` + `UNIT_MOCK` + `LOCAL_PG16_PLAYWRIGHT_MCP`（待推送后补齐远端 `ui-e2e` 9/9 CI 记录）
+- **Snapshot**: `feat/v4-realignment-stage0-m0`（基于 `4abf5896b0799d388c1e9a897c60bc855c3c0de7`；`opc_dev`、`migrations/0000–0010`、`fix/core-reliability-remediation`、`main` 零改动；零新增 Scheduler / Task Engine / 第二套 MCP Client / 第二套 Browser Agent Framework）
+- **1) 最小核心扩展与单元测试**：
+  - `packages/gateway/src/mcp/external-mcp-manager.ts`：向后兼容扩展 `buildPlaywrightBrowserMcpConfig`（`browser` / `headless`，保留原有默认与 `isPersistablePlaywrightBrowserArgs`）并新增有界同步 `onToolImageCapture`（单次 ≤4 张 / 单张 ≤4 MiB / PNG|JPEG|WebP 白名单 / 错误隔离）（`external-mcp-manager.test.ts` **30/30 PASS**）。
+  - `packages/runtime/src/harness.ts` & `apps/server/src/background-runtime.ts`：在 `#invokeModelWithQuota` 槽位与预算准入前新增可选 `prepareModelRequest` 钩子，并通过真实内核 `cancelQueuedTicket` 安全取消超额已晋级 `RESERVED` 票据并确认终态后再重入（`harness.test.ts` **32/32 PASS**；`tests/unit/ai-browser-qa-controls.test.ts` **12/12 PASS**）。
+- **2) 双层浏览器验收体系（隔离 PG16 + Fail-Closed Loopback 代理）**：
+  - **Layer A（确定性 E2E + 多视口/WCAG 2.1 AA）**：`tests/browser/fixtures/loopback-proxy.ts`、`opc-test-app.ts`、`journeys-core.spec.ts`（Loopback 隔离 + 核心旅程 A–E 闭环与 PG16 `opc.approval`/`opc.step_result`/`opc.audit_log` 落库断言）、`responsive-a11y.spec.ts`（`1440×900` / `1280×800` / `768×1024` / `390×844` × 12 路由的溢出、键盘、平板与移动端抽屉导航及 `Escape` 关闭、`>= 40px` 主操作触控热区、底部导航遮挡、UUID 泄露、运维语言与 `@axe-core/playwright` WCAG 2.1 AA 零豁免门禁）。
+  - **Layer B（真实 AI Browser QA）**：`scripts/ai-browser-qa.ts` + `tests/browser/fixtures/playwright-mcp-launch.ts` + `tests/browser/ai-browser-qa.spec.ts`，严格复用 `ExternalMcpManager` + `ManagedMcpGateway` + `AgentHarness` + 锁文件固定版本 `@playwright/mcp@0.0.86`（`npm_config_offline=true`），经由 `RecordingMcpGateway` 执行双侧工具白名单并将完整工具描述与紧凑参数 Schema 透传至模型契约，实测通过真实 `browser_snapshot`/`browser_click`/`browser_take_screenshot` 产出经 PNG 魔数头校验的截图与 SHA-256 校验的内核 Artifact（0 令牌泄露；每条实盘发现强制绑定已落盘截图），并在真实 PG16 `opc.usage_entry` 上验证 opt-in `OPC_AI_QA_LIVE=1` 的 `MeteredLiveQaModelGateway` 保守预算上界预占、超额权威计费落库后即刻阻断与单次计费结算。
+- **3) 证据驱动 UX 缺陷台账与外科手术式修复**：
+  - 产出 [docs/ui-ux/ai-browser-qa-issues.md](../ui-ux/ai-browser-qa-issues.md)（11 项实测问题 `UX-001`–`UX-011`：`10 VERIFIED / 1 PARTIAL / 0 BLOCKED`）与 [docs/ui-ux/ai-browser-qa-report.md](../ui-ux/ai-browser-qa-report.md)（12/12 人机交互准则 Before/After 逐项评估），完整留存 `docs/evidence/batch5.2-browser-qa/before/`（53 文件）与 `after/`（57 文件，含 4 张打开态危险操作确认弹窗截图）。
+  - 关键量化改善：WCAG 2.1 AA `critical` `8 → 0`、`serious` `59 → 0`；移动/平板 AI 总台发送区遮挡 `2 → 0`；移动顶栏小触控热区 `3 → 0`；Workspace UUID 泄露 `4 → 0`；Operations 导航/页头中英文割裂 `4 路由 → 0`；失败任务状态矛盾 `1 → 0`；AI Browser QA 探索缺陷 `2 → 0`。
+- **4) CI `ui-e2e` 独立门禁与分支保护更新**：
+  - 在 [.github/workflows/ci.yml](../../.github/workflows/ci.yml) 新增独立 `ui-e2e` Job（独立 PG16 容器、离线 Chromium + `@playwright/mcp`、`pnpm verify:console`、`pnpm test:browser`、`if: always()` 上传 Playwright 报告/截图/trace）；同步更新 [.github/BRANCH_PROTECTION.md](../../.github/BRANCH_PROTECTION.md) 为 9 项必检上下文（远端服务器规则仍需仓库管理员激活）。
+
 ---
 
 ## 3. 待建强制证据清单（Mandatory Pending Ledgers per `IMPLEMENTATION_EVIDENCE_TEMPLATE.md`）

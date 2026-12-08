@@ -612,6 +612,11 @@
     width: 100%;
     justify-content: flex-end;
   }
+
+  .home-composer-tools-right > .ds-btn[type="submit"] {
+    min-height: 40px;
+    min-width: 40px;
+  }
 }
 
 @media (max-width: 480px) {

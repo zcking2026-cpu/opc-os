@@ -168,16 +168,16 @@ export function OrgServicesTab(props: OrgServicesTabProps) {
     <div className="stack-col">
       <section className="panel">
         <div className="section-header">
-          <h2 className="section-title">Organization Tree &amp; Hierarchy</h2>
+          <h2 className="section-title">部门与组织层级</h2>
           <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-            <span className="pill pill-muted">{orderedNodes.length} orgs</span>
+            <span className="pill pill-muted">{orderedNodes.length} 个组织</span>
             <button
               type="button"
               className="btn btn-primary btn-sm"
               disabled={ordinaryMutationDisabled}
               onClick={() => void onInstallBlueprint()}
             >
-              Install M2 6-Dept Blueprint
+              一键安装 6 部门标准蓝图
             </button>
           </div>
         </div>
@@ -273,32 +273,32 @@ export function OrgServicesTab(props: OrgServicesTabProps) {
           style={{ marginTop: '14px' }}
         >
           <label className="field field-wide">
-            <span>Parent Organization</span>
+            <span>上级部门</span>
             <select
               value={resolvedParentId}
               onChange={(e) => setParentOrgId(e.target.value)}
             >
               {activeNodes.map((n) => (
                 <option key={n.id} value={n.id}>
-                  {n.name} (depth {n.depth})
+                  {n.name}（层级 {n.depth}）
                 </option>
               ))}
             </select>
           </label>
           <label className="field field-wide">
-            <span>Department Name</span>
+            <span>部门名称</span>
             <input
               type="text"
-              placeholder="e.g. Media-Video"
+              placeholder="例如：Media-Video 或 质量治理部"
               value={newOrgName}
               onChange={(e) => setNewOrgName(e.target.value)}
             />
           </label>
           <label className="field field-wide">
-            <span>Mandate</span>
+            <span>职责说明</span>
             <input
               type="text"
-              placeholder="Department responsibility..."
+              placeholder="填写该部门核心职责范围..."
               value={newOrgMandate}
               onChange={(e) => setNewOrgMandate(e.target.value)}
             />
@@ -312,7 +312,7 @@ export function OrgServicesTab(props: OrgServicesTabProps) {
               newOrgName.trim().length === 0
             }
           >
-            Create Department
+            创建部门
           </button>
         </form>
       </section>

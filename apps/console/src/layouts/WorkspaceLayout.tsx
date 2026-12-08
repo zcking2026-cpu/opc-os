@@ -20,7 +20,11 @@ import {
   type DropdownItem,
 } from '../design-system/components';
 import type { SemanticTone } from '../design-system/colors';
-import { formatRelativeTime, isTerminalStatus } from '../design-system/status/status-map';
+import {
+  countPendingVerifyingItems,
+  formatRelativeTime,
+  isTerminalStatus,
+} from '../design-system/status/status-map';
 import './layouts.css';
 
 export interface WorkspaceLayoutProps {
@@ -28,7 +32,13 @@ export interface WorkspaceLayoutProps {
   readonly className?: string | undefined;
 }
 
-type PrimaryNavKey = 'home' | 'tasks' | 'approvals' | 'deliverables' | 'settings';
+type PrimaryNavKey =
+  | 'home'
+  | 'conversations'
+  | 'tasks'
+  | 'approvals'
+  | 'deliverables'
+  | 'settings';
 
 interface PrimaryNavItem {
   readonly key: PrimaryNavKey;
@@ -57,6 +67,17 @@ const PRIMARY_NAV_ITEMS: readonly PrimaryNavItem[] = [
       <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
         <path d="M2.5 8.2 9 3l6.5 5.2" strokeLinecap="round" strokeLinejoin="round" />
         <path d="M4.5 7.4V15h9V7.4" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    ),
+  },
+  {
+    key: 'conversations',
+    label: 'AI 总台',
+    route: { space: 'workspace', page: 'conversations' },
+    icon: (
+      <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+        <path d="M3.2 4.4A1.6 1.6 0 0 1 4.8 2.8h8.4a1.6 1.6 0 0 1 1.6 1.6v6.8a1.6 1.6 0 0 1-1.6 1.6H7.2L4 15.2v-2.4h-.8A1.6 1.6 0 0 1 1.6 11.2V4.4Z" strokeLinejoin="round" />
+        <path d="M6 6.8h6M6 9.6h4" strokeLinecap="round" />
       </svg>
     ),
   },
@@ -114,8 +135,9 @@ function resolveActiveNavKey(route: AppRoute): PrimaryNavKey | null {
   }
   switch (route.page) {
     case 'home':
-    case 'conversations':
       return 'home';
+    case 'conversations':
+      return 'conversations';
     case 'tasks':
     case 'task-detail':
       return 'tasks';
@@ -166,6 +188,8 @@ export function WorkspaceLayout({ children, className }: WorkspaceLayoutProps) {
     lastRefreshedAt,
     refreshing,
     refreshCore,
+    userDeliverablesByTask,
+    clarificationCountByTask,
   } = useWorkspaceData();
   const { route, navigate } = useRouter();
 
@@ -176,23 +200,18 @@ export function WorkspaceLayout({ children, className }: WorkspaceLayoutProps) {
   const healthPill = resolveHealthPill(guardState, guardStale);
 
   const pendingAttentionBadgeCount = useMemo(() => {
-    let verifyingTasksCount = 0;
+    const verifyingItemsCount = countPendingVerifyingItems(overview, userDeliverablesByTask);
+    let openClarificationsCount = 0;
     if (overview !== null) {
       for (const task of overview.tasks) {
-        const upper = task.status.toUpperCase();
-        if (isTerminalStatus(upper)) {
+        if (isTerminalStatus(task.status)) {
           continue;
         }
-        const hasVerifyingStep = task.steps.some(
-          (step) => step.inActivePlan !== false && step.status.toUpperCase() === 'VERIFYING',
-        );
-        if (upper === 'VERIFYING' || hasVerifyingStep) {
-          verifyingTasksCount += 1;
-        }
+        openClarificationsCount += clarificationCountByTask[task.taskId] ?? 0;
       }
     }
-    return approvals.length + verifyingTasksCount;
-  }, [approvals.length, overview]);
+    return approvals.length + verifyingItemsCount + openClarificationsCount;
+  }, [approvals.length, clarificationCountByTask, overview, userDeliverablesByTask]);
 
   const companyName = overview?.company.name?.trim() || session?.companyId || 'OPC OS';
   const principalName = session?.principalName?.trim() || '当前用户';
@@ -415,12 +434,12 @@ export function WorkspaceLayout({ children, className }: WorkspaceLayoutProps) {
             </Button>
 
             <Dropdown
-              triggerLabel={`账号菜单：${principalName}`}
+              triggerLabel={`${principalName} 账号菜单`}
               align="right"
               items={profileMenuItems}
               trigger={
                 <span className="ws-profile-trigger">
-                  <AgentAvatar name={principalName} kind={principalKind} size="sm" />
+                  <AgentAvatar name={principalName} kind={principalKind} size="sm" decorative />
                   <span className="ws-profile-name">{principalName}</span>
                   <span className="ws-profile-chevron" aria-hidden="true">
                     <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6">
@@ -520,9 +539,9 @@ export function WorkspaceLayout({ children, className }: WorkspaceLayoutProps) {
         <main className="ws-content">{children}</main>
       </div>
 
-      {/* Mobile Compact Bottom Tab Bar (5 Primary Entries) */}
+      {/* Mobile Compact Bottom Tab Bar (5 Primary Entries; Settings lives in drawer & profile menu) */}
       <nav className="ws-bottom-nav" aria-label="快捷导航">
-        {PRIMARY_NAV_ITEMS.map((item) => {
+        {PRIMARY_NAV_ITEMS.filter((item) => item.key !== 'settings').map((item) => {
           const isActive = activeNavKey === item.key;
           const showCount = item.key === 'approvals' && pendingAttentionBadgeCount > 0;
           return (

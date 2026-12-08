@@ -857,9 +857,9 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
       <header className="ops-page-header">
         <div className="ops-page-heading">
           <div className="ops-page-title-row">
-            <h1 className="ops-page-title">Governance &amp; Security</h1>
+            <h1 className="ops-page-title">治理与安全控制</h1>
             <Badge tone="info" size="sm">
-              Category 6
+              安全治理中心
             </Badge>
           </div>
           <p className="ops-page-subtitle">

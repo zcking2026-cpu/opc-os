@@ -178,6 +178,11 @@
   cursor: progress;
 }
 
+.ds-btn--loading:disabled {
+  opacity: 1;
+  cursor: progress;
+}
+
 .ds-btn-icon {
   display: inline-flex;
   align-items: center;
@@ -258,19 +263,19 @@
 }
 
 .ds-btn--success {
-  background: var(--ds-success);
-  border-color: var(--ds-success);
+  background: var(--ds-success-solid);
+  border-color: var(--ds-success-solid);
   color: var(--ds-text-inverse);
   box-shadow: var(--ds-shadow-xs);
 }
 
 .ds-btn--success:hover:not(:disabled) {
-  background: var(--ds-success-hover);
-  border-color: var(--ds-success-hover);
+  background: var(--ds-success-solid-hover);
+  border-color: var(--ds-success-solid-hover);
 }
 
 .ds-btn--success:active:not(:disabled) {
-  background: var(--ds-success-hover);
+  background: var(--ds-success-solid-hover);
 }
 
 .ds-btn--warning-tone {

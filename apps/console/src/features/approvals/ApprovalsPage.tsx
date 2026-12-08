@@ -37,8 +37,12 @@ import {
 } from '../../design-system/status/approval-policy';
 import {
   buildTaskFingerprint,
+  countPendingVerifyingItems,
   formatFriendlyUsd,
   formatRelativeTime,
+  isStepAwaitingVerification,
+  isTerminalStatus,
+  isVerifyingTaskCandidate,
 } from '../../design-system/status/status-map';
 import {
   buildCompactTextExcerpt,
@@ -86,22 +90,8 @@ interface FeedbackBanner {
   readonly text: string;
 }
 
-function isVerifyingTaskCandidate(task: TaskDto): boolean {
-  if (task.status.toUpperCase() === 'VERIFYING') {
-    return true;
-  }
-  return task.steps.some(
-    (step) => step.inActivePlan !== false && step.status.toUpperCase() === 'VERIFYING',
-  );
-}
-
-const TERMINAL_TASK_STATUSES = new Set(['COMPLETED', 'FAILED', 'CANCELLED']);
 function isNonTerminalClarificationCandidate(task: TaskDto): boolean {
-  return !TERMINAL_TASK_STATUSES.has(task.status.toUpperCase());
-}
-
-function isStepAwaitingVerification(step: TaskDeliverableStepUserDto): boolean {
-  return step.status.toUpperCase() === 'VERIFYING' || step.reviewStatus === 'PENDING_REVIEW';
+  return !isTerminalStatus(task.status);
 }
 
 function mapAcceptanceCheckBadge(
@@ -310,7 +300,6 @@ export function ApprovalsPage(): React.JSX.Element {
     const items: VerifyingStepItem[] = [];
     const loadingTasks: TaskDto[] = [];
     const erroredTasks: { readonly task: TaskDto; readonly message: string }[] = [];
-    let unhydratedEstimatedCount = 0;
 
     for (const task of verifyingCandidateTasks) {
       const dto = userDeliverablesByTask[task.taskId];
@@ -321,10 +310,6 @@ export function ApprovalsPage(): React.JSX.Element {
         } else {
           loadingTasks.push(task);
         }
-        const activeVerifying = task.steps.filter(
-          (s) => s.inActivePlan !== false && s.status.toUpperCase() === 'VERIFYING',
-        ).length;
-        unhydratedEstimatedCount += activeVerifying > 0 ? activeVerifying : 1;
         continue;
       }
 
@@ -343,9 +328,9 @@ export function ApprovalsPage(): React.JSX.Element {
       items,
       loadingTasks,
       erroredTasks,
-      badgeCount: items.length + unhydratedEstimatedCount,
+      badgeCount: countPendingVerifyingItems(overview, userDeliverablesByTask),
     };
-  }, [taskErrorsByTask, userDeliverablesByTask, verifyingCandidateTasks]);
+  }, [overview, taskErrorsByTask, userDeliverablesByTask, verifyingCandidateTasks]);
 
   // Tab 3 items: open clarifications & completion indicators strictly against ALL non-terminal candidates
   const clarificationQueue = useMemo(() => {
