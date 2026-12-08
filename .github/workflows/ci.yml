@@ -468,8 +468,39 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Cache Playwright Chromium binaries
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('pnpm-lock.yaml') }}
+
       - name: Install Playwright Chromium & system dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: pnpm exec playwright install --with-deps chromium
+
+      - name: Configure Ubuntu 24.04 AppArmor userns profile for Playwright Chromium sandbox
+        run: |
+          CHROME_BIN="$(node --input-type=module -e "import { chromium } from '@playwright/test'; console.log(chromium.executablePath());")"
+          test -x "$CHROME_BIN"
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] && [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = "1" ]; then
+            sudo tee /etc/apparmor.d/playwright-chromium >/dev/null <<EOF
+          abi <abi/4.0>,
+          include <tunables/global>
+
+          profile playwright-chromium "$CHROME_BIN" flags=(unconfined) {
+            userns,
+            include if exists <local/playwright-chromium>
+          }
+
+          profile playwright-chrome-headless-shell /home/*/.cache/ms-playwright/**/chrome-headless-shell flags=(unconfined) {
+            userns,
+            include if exists <local/playwright-chrome-headless-shell>
+          }
+          EOF
+            sudo apparmor_parser -r /etc/apparmor.d/playwright-chromium
+          fi
+          "$CHROME_BIN" --headless --dump-dom about:blank >/dev/null
 
       - name: Build and verify Founder Console bundle
         run: pnpm verify:console
