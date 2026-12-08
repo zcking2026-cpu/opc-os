@@ -201,10 +201,47 @@
 | **`FT-13`–`FT-17`, `FT-19`** | 显式标注 | `m3-memory-and-rag.test.ts`, `m3-capability-registry.test.ts`, `m3-coding-and-evolution.test.ts`, `m3-execution-rag-and-experiments.test.ts`, `phase-3-acceptance.test.ts`, `batch2-tenant-mcp-hydration-reconcile.test.ts`, `batch3-auth-embedding-f001.test.ts` | `LOCAL_PG16_DOCKER` + `UNIT_MOCK`（已具备可选 `HttpEmbeddingProvider` 与租户隔离回填；生产神经向量与活体 Codex 构建仍待 `Q-04`/`Q-09`） |
 | **`FT-18`, `FT-20`** | 显式标注 | `m4-commercial-ops.test.ts`, `m4-replay-and-recovery.test.ts`, `phase-4-acceptance.test.ts`, `batch3-runtime-org-ops-canary.test.ts` | `LOCAL_PG16_DOCKER`（主动 UTC 扫描与 `P1`/`P2` 注意力已入运行态；跨机 DR 实测 RTO/RPO 与真实商业账本仍为 0） |
 
+### EV-11：Batch 5 — CI/分支保护、129 表 RLS 候选迁移准备、44 入口授权矩阵审计、多实例公平调度与 Embedding/External MCP 加固
+- **Tier**: `STATIC` + `UNIT_MOCK` + `LOCAL_PG16_DOCKER`（本地验证，严禁等同于生产验证）
+- **Snapshot**: `feat/v4-realignment-stage0-m0`（基于 `dacb5c0`；`fix/core-reliability-remediation` 保持 `5b2df12`、`main` 保持 `3215462`；零新建队列/调度器/数据库表/活跃迁移；`opc_dev` 实查维持 `129` 表 / `0/129` RLS / `0` policies / `0` 候选角色 / `11` 迁移）
+- **1) Batch 5A — GitHub Actions CI、严格 Vitest 与迁移独立验证**：
+  - 新增 [.github/workflows/ci.yml](../../.github/workflows/ci.yml)（7 Jobs / 8 Check Contexts）、[.github/BRANCH_PROTECTION.md](../../.github/BRANCH_PROTECTION.md)（远端分支保护待仓库管理员激活，标记 `PARTIAL`）及 [scripts/verify-migrations.mjs](../../scripts/verify-migrations.mjs)（`pnpm test:migrations` EXIT 0，验证 11/11 迁移正向+幂等重放、129 基表、499 复合 FK、`opc.capability_eval_order_seq` 与 Founder §6 防偷跑守卫，0 残留 DB）。
+  - 根 [vitest.config.ts](../../vitest.config.ts) 与全部 5 个子包（`domain`/`gateway`/`kernel`/`runtime`/`shared`）均收紧为 `passWithNoTests: false`（空套件均实测 exit 1 拒跑）；定位 [m6-routing-calibration.test.ts](../../tests/integration/m6-routing-calibration.test.ts) 单测 ~1,060 次顺序 PG16 `CommandBus` 事务耗时并设显式 `120_000ms` 超时。
+- **2) Batch 5B — PostgreSQL 129 表 RLS 候选迁移准备（严格遵守 Founder §6）**：
+  - 仅在 `docs/migrations/0011_rls_candidate/` 暂存 `0011_rls_non_superuser_candidate.sql` 与原子回滚脚本 `0011_rls_non_superuser_rollback.sql`（含 `public.opc_schema_migrations` 原子删账），形成 [RLS_MIGRATION_READINESS_REPORT.md](./RLS_MIGRATION_READINESS_REPORT.md)（覆盖 129 表、499 FK、4 入口 96 `pool.query`/35 `withTransaction`、10 个双阶段 `opc.runtime_list_*` 发现函数、`#recoverExpiredSetupClaims` 排序、`opc_recovery` 只读 `SELECT` 序列权限、§3.2-E 老库属主交接 SQL、`psql --single-transaction` 回滚命令与分阶段切换/回滚 Runbook）。
+  - `tests/integration/batch5-rls-migration-readiness.test.ts`（**4/4 PASS**，测试专属一次性 `pgvector/pgvector:pg16` 容器，显式验证容器清理无残留）：完成 129/129 表双租户预置与 `opc_app` 隔离/防篡改、`resolve_bearer_token_rls` + `max: 1` 连接池复用、`opc_runtime` 10/10 发现函数、真实非特权 `opc_recovery` 灾备演练，以及老库属主交接 → `opc_migrator` 上线 `0011` → 原子回滚 → `runMigrations` 重试再上线 → 二次无损回滚。
+- **3) Batch 5C — Embedding 上限与 External MCP 持久化/重启/撤销/重连加固**：
+  - `HttpEmbeddingProvider` 新增响应字节上限、向量数组/维度上限与异常负载校验，严格保持 opt-in 默认策略（`http-embedding-provider.test.ts` **15/15 PASS**）。
+  - 新增 `LocalExternalMcpConfigStore`（同机跨进程活 PID 锁文件、2 阶段 `stagePending`/`commitPending`/CAS `rollbackMutation`、严格非密白名单、URL 敏感段剥离、raw stdio `args` 禁落盘）；`ExternalMcpManager` 补齐重连覆盖项元数据持久化、激活围栏内与 `COMMIT` 后双层 stdio 存活复查、默认 Node `globalThis.fetch` URL userinfo 转内存 `Authorization: Basic`；`mcp-routes.ts` 实现响应/错误/`lastError` 脱敏与提交后对账非致命隔离（`external-mcp-manager.test.ts` **28/28 PASS**、`batch5-embedding-mcp-hardening.test.ts` **13/13 PASS**）。
+- **4) Batch 5D — 44 入口 API 授权矩阵真实代码审计与 Fail-Closed 加固**：
+  - 完成 [API_AUTHORIZATION_MATRIX_AUDIT.md](./API_AUTHORIZATION_MATRIX_AUDIT.md)（`API_AUTHORIZATION_MATRIX.yaml` 44×11 逐行实码映射，诚实统计 **`12 VERIFIED / 29 PARTIAL / 0 BLOCKED / 3 NOT_STARTED`**）。
+  - 实现 `CommandBus` 回滚后统一持久 `DENY` 审计与全仓 15 文件 `wasDeniedAuditRecorded` 去重 + `deniedAuditTarget`、`skipReceiptCheck: true` 鉴权预检隔离、`TransitionTask`/`CancelTaskSafe`/`ApproveAction` 存在性与状态 Oracle 关闭、`GET /api/actions/reconcilable` 脱敏及真实 loopback SSE 初始/在途撤销断流与错误遮蔽（`batch5-api-auth-matrix.test.ts` **9/9 PASS**）。
+- **5) Batch 5E — 双实例运行态并发安全与多租户公平调度**：
+  - 复用既有双通道 `OpcServerBackgroundRuntime`（零新增队列/表/迁移）：实现 `claimStep(pre_claim_setup)` 先于 lease-fenced `reserveBudget` 与过期未花同步预占事务性回收、`AgentHarness` `onBeforeExecutionHandoff` 围栏续约、`parkExpiredSetupClaim` + `claimStep` 过期 setup-only 保护 + `max_retries=0` housekeeping/peer step-lane 双通道恢复、事务级诊断与 Founder Attention 活租约/已提交决策围栏，以及 SQL CTE 实时租约占用 + 跨 tick 服务近度 + 精确 `step_id` 到期优先有界重审（单 tick ≤32）与超容量快照前进边界（`batch5-multi-instance-fairness.test.ts` **34/34 PASS**）。
+- **6) Batch 5 最终全仓单次连续回归实跑（10/10 全部 `EXIT 0`，0 失败、0 超时、0 跳过）**：
+  1. `pnpm typecheck`（`5.3s`）、`pnpm typecheck:console`（`5.0s`）、`pnpm verify:console`（**4 文件 / 34/34 PASS**，`8.2s`）；
+  2. `packages/gateway/test/external-mcp-manager.test.ts`（**1 文件 / 28/28 PASS**，`4.7s`）；
+  3. `pnpm test:unit`（**34 文件 / 420/420 PASS**，`9.7s`）；
+  4. `pnpm test:migrations`（11/11 迁移，129 表 / 499 FK，0 残留 DB，`2.0s`）；
+  5. `pnpm test:sandbox`（**4 文件 / 37/37 PASS**，含 `sandbox-security.test.ts` 7/7，`12.2s`）；
+  6. `shard:core-governance-and-batch5`（**19 文件 / 175/175 PASS**，`687.2s`，含全部 4 套 Batch 5 集成测试 + `orchestration-e2e` 26/26）；
+  7. `shard:m1-to-m7-suites`（**39 文件 / 186/186 PASS**，`580.5s`，含 `m6-routing-calibration` 3/3）；
+  8. `pnpm test:e2e`（**7 文件 / 23/23 PASS**，`136.6s`）。
+  - *注：全仓测试文件覆盖 34 单元 + 59 集成（39 M1–M7 + 19 Core/Batch5 + 1 Sandbox）+ 7 E2E = **100 个独立测试文件（含 Console 子集重复计入共 104 次执行 / 839/839 PASS）**。*
+- **7) CrossVerify 独立交叉审查台账与 Option 1 延期边界项**：
+  - 完成 3 个并行审计会话（9 轮 substantive + 2 轮 pre-code triage）：
+    - Session 1：`aud_1915ef344fc42660`（5-I）、`aud_2b3d6e47537594ac`（5-II）、`aud_e70589be70d336dc`（5-III）— `ESCALATE`；
+    - Session 2：`aud_85feaefbefe0ce56`（5-I）、`aud_e0a42158ea650ff6`（5-II）、`aud_f354bffe846c3eb6`（5-III）— `ESCALATE`；
+    - Session 3：`aud_f2f95c6e976618fe`（5-I）、`aud_e94a044e2bc95969`（5-II）、`aud_ab45d7a1a1ec96e1`（5-III）— `ESCALATE`（每组均为 `0 CRITICAL / 1 HIGH / 0 MEDIUM / 0 LOW`）。
+  - **经用户显式选择 Stop-Loss 选项 1 收口并单列至下一小批次待办的 3 项极窄衍生边界**：
+    1. `5-I F-002`（`external-mcp-config-store.ts:1598`）：同机双实例对同一 MCP server 并发执行且双双在 `commitPending` 后失败时的极端交错复活边界；
+    2. `5-II F-006`（`external-mcp-config-store.ts:1359`）：`remove()` 未同步清理 `doc.pendingActivations[key]`，与跨实例暂停在 `stagePending..commitPending` 间的重连并发竞争；
+    3. `5-III F-001`（`background-runtime.ts:4370`）：单租户同时积压 >4,096 阻塞步触发溢出边界时，溢出前既有依赖解除步骤与被逐出旧 ID 的精确重审边界。
+
 ---
 
 ## 3. 待建强制证据清单（Mandatory Pending Ledgers per `IMPLEMENTATION_EVIDENCE_TEMPLATE.md`）
 
-1. **v4.0 44 入口 `API-01..04` 逐入口服务端权限核验表**：当前状态 **`not_executed`**。进入 M1 验收前必须按 `IMPLEMENTATION_EVIDENCE_TEMPLATE.md` 逐行记录 44 项 `operationId` 的认证来源、当前 grant 来源/版本、租户与全部嵌套对象归属、SoD、事务函数与非特权 DB 角色/RLS、CAS/读快照、错误遮蔽、响应字段过滤、正负例与双连接时序测试名称、日志哈希及独立审阅人签字（依赖 `ADR-0044` 签批）。
+1. **v4.0 44 入口 `API-01..04` 逐入口服务端权限核验表**：当前状态已由 `not_executed` 推进至 **`PARTIAL`（`12 VERIFIED / 29 PARTIAL / 0 BLOCKED / 3 NOT_STARTED = 44/44`）**，详见 [API_AUTHORIZATION_MATRIX_AUDIT.md](./API_AUTHORIZATION_MATRIX_AUDIT.md) 与 `tests/integration/batch5-api-auth-matrix.test.ts`（9/9 PASS）。进入 M1 正式验收前仍须待 `ADR-0044` 与 Founder §6 签批后补齐 3 个缺失入口（`CloseEnvelope`、`CreateAgentSession`、`CloseAgentSession`）、在实库非特权角色 + 强制 RLS 下复验并完成独立审阅人签字。
 2. **故障/并发调试归档（v3.2 要求）**：后续 `FT-01`–`FT-20` 正式阶段签收运行必须留存 `case_id`、随机种子/并发交错计划、初末状态与外部调用计数、首个分歧点、原始日志摘要及独立审查记录。
 3. **真实商业与生产证据（`REAL_PRODUCTION_BUSINESS`）**：当前仍为 **`0`**，须在 M4/Prod 门禁前补齐授权数据版权证据（`Q-15`）、真实外部 `actionAdapter` 与计费对账、跨机 DR 与单调外部 `recovery_epoch` 锚实测、强沙盒威胁模型验收（`Q-07`）与第三方安全审计报告。

@@ -28,6 +28,7 @@ import {
   parseBigIntColumn,
   parseSafeIntColumn,
   parseTimestampColumn,
+  wasDeniedAuditRecorded,
   type CommandExecutionResult,
   type DeniedAuditEntry,
   type PartialAuthContextOverrides,
@@ -739,7 +740,7 @@ async function executeWithDeniedAudit<TResult>(
       deniedAuditEntry = entry;
     });
   } catch (error) {
-    if (deniedAuditEntry !== null) {
+    if (deniedAuditEntry !== null && !wasDeniedAuditRecorded(error)) {
       await bus.recordDeniedAudit(deniedAuditEntry);
     }
     throw error;

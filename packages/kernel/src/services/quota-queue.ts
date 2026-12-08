@@ -28,6 +28,7 @@ import {
 import type { Pool, PoolClient } from 'pg';
 import {
   CommandBus,
+  wasDeniedAuditRecorded,
   type CommandExecutionResult,
   type CommandOutboxEventInput,
 } from '../bus.js';
@@ -1383,7 +1384,7 @@ export async function updateProviderAccountVersionTag(
       },
     });
   } catch (error) {
-    if (error instanceof OpcError && error.code === 'FORBIDDEN') {
+    if (error instanceof OpcError && error.code === 'FORBIDDEN' && !wasDeniedAuditRecorded(error)) {
       await bus.recordDeniedAudit({
         companyId: input.companyId,
         principalId: input.actorPrincipalId,

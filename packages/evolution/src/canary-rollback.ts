@@ -36,6 +36,7 @@ import {
   parseBigIntColumn,
   parseSafeIntColumn,
   parseTimestampColumn,
+  wasDeniedAuditRecorded,
   type CommandExecutionResult,
   type DeniedAuditEntry,
   type PartialAuthContextOverrides,
@@ -1249,7 +1250,9 @@ async function executeWithDeniedAudit<TResult>(
       deniedAuditEntry = entry;
     });
   } catch (error) {
-    const finalEntry = deniedAuditEntry ?? onCaught?.(error) ?? null;
+    const finalEntry = wasDeniedAuditRecorded(error)
+      ? null
+      : (deniedAuditEntry ?? onCaught?.(error) ?? null);
     if (finalEntry !== null) {
       await bus.recordDeniedAudit(finalEntry);
     }
@@ -3158,6 +3161,15 @@ export async function issueSystemReleaseDecision(
         companyId: input.companyId,
         actorPrincipalId: input.actorPrincipalId,
         idempotencyKey: input.idempotencyKey,
+        deniedAuditTarget: {
+          targetType: 'system_change_proposal',
+          targetId: targetProposalId,
+          metadata: {
+            action: 'issue_system_release_decision',
+            decision: decisionKind,
+            attestationId: targetAttestationId,
+          },
+        },
         payload: {
           action: 'issue_system_release_decision',
           proposalId: targetProposalId,
@@ -4621,6 +4633,11 @@ export async function recordCanaryTelemetryAndGuard(
         companyId: input.companyId,
         actorPrincipalId: input.actorPrincipalId,
         idempotencyKey: input.idempotencyKey,
+        deniedAuditTarget: {
+          targetType: 'canary_rollout_state',
+          targetId: targetRolloutId,
+          metadata: { action: 'record_canary_telemetry_and_guard' },
+        },
         payload: {
           action: 'record_canary_telemetry_and_guard',
           rolloutId: targetRolloutId,
@@ -5272,6 +5289,11 @@ export async function executeManualSystemRollback(
         companyId: input.companyId,
         actorPrincipalId: input.actorPrincipalId,
         idempotencyKey: input.idempotencyKey,
+        deniedAuditTarget: {
+          targetType: 'canary_rollout_state',
+          targetId: targetRolloutId,
+          metadata: { action: 'execute_manual_system_rollback' },
+        },
         payload: {
           action: 'execute_manual_system_rollback',
           rolloutId: targetRolloutId,
@@ -6000,6 +6022,11 @@ export async function recordCostMeasurement(
         companyId: input.companyId,
         actorPrincipalId: input.actorPrincipalId,
         idempotencyKey: input.idempotencyKey,
+        deniedAuditTarget: {
+          targetType: 'cost_measurement_record',
+          targetId: proposalId ?? scopeRef,
+          metadata: { action: 'record_cost_measurement', role, scopeRef },
+        },
         payload: {
           action: 'record_cost_measurement',
           role,

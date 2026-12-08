@@ -13,6 +13,7 @@ import {
   HttpEmbeddingProvider,
   HttpModelGateway,
   LocalArtifactStore,
+  LocalExternalMcpConfigStore,
   ManagedMcpGateway,
   SandboxedCodingRuntimeAdapter,
   WebhookNotificationAdapter,
@@ -43,7 +44,11 @@ import {
   resolveDefaultDrAnchorDir,
 } from '@opc/operations';
 import type { Pool } from 'pg';
-import { createOpcServer, type CreateOpcServerDeps } from './app.js';
+import {
+  createOpcServer,
+  hydratePersistedExternalMcpServersFromDb,
+  type CreateOpcServerDeps,
+} from './app.js';
 
 export * from './app.js';
 export * from './auth.js';
@@ -311,6 +316,48 @@ function createEmbeddingProviderFromEnv(
       timeoutMs = parsed;
     }
 
+    const rawMaxResponseBytes = env['OPC_EMBEDDING_MAX_RESPONSE_BYTES']?.trim();
+    let maxResponseBytes: number | undefined;
+    if (rawMaxResponseBytes !== undefined && rawMaxResponseBytes.length > 0) {
+      if (!/^\d+$/.test(rawMaxResponseBytes)) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          `Invalid OPC_EMBEDDING_MAX_RESPONSE_BYTES: "${rawMaxResponseBytes}" (must be a positive integer)`,
+          { rawMaxResponseBytes },
+        );
+      }
+      const parsed = Number(rawMaxResponseBytes);
+      if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          `Invalid OPC_EMBEDDING_MAX_RESPONSE_BYTES: "${rawMaxResponseBytes}" (must be a positive integer)`,
+          { rawMaxResponseBytes },
+        );
+      }
+      maxResponseBytes = parsed;
+    }
+
+    const rawMaxVectorLength = env['OPC_EMBEDDING_MAX_VECTOR_LENGTH']?.trim();
+    let maxVectorLength: number | undefined;
+    if (rawMaxVectorLength !== undefined && rawMaxVectorLength.length > 0) {
+      if (!/^\d+$/.test(rawMaxVectorLength)) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          `Invalid OPC_EMBEDDING_MAX_VECTOR_LENGTH: "${rawMaxVectorLength}" (must be a positive integer)`,
+          { rawMaxVectorLength },
+        );
+      }
+      const parsed = Number(rawMaxVectorLength);
+      if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          `Invalid OPC_EMBEDDING_MAX_VECTOR_LENGTH: "${rawMaxVectorLength}" (must be a positive integer)`,
+          { rawMaxVectorLength },
+        );
+      }
+      maxVectorLength = parsed;
+    }
+
     const rawProjectionMode = env['OPC_EMBEDDING_PROJECTION_MODE']?.trim().toLowerCase();
     let projectionMode: EmbeddingProjectionMode | undefined;
     if (rawProjectionMode !== undefined && rawProjectionMode.length > 0) {
@@ -337,6 +384,8 @@ function createEmbeddingProviderFromEnv(
         ? { indexVersion: embeddingIndexVersion }
         : {}),
       ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      ...(maxResponseBytes !== undefined ? { maxResponseBytes } : {}),
+      ...(maxVectorLength !== undefined ? { maxVectorLength } : {}),
       ...(projectionMode !== undefined ? { projectionMode } : {}),
     });
   }
@@ -451,11 +500,21 @@ export function createProductionServerDepsFromEnv(
   if (sandboxRunner !== undefined) {
     mcpGateway.registerTool(createSandboxScriptTool(sandboxRunner));
   }
+  const browserProfilesBaseDir = resolve(
+    env['OPC_BROWSER_PROFILE_DIR']?.trim() || resolve(baseDir, '.opc-browser-profiles'),
+  );
+  const externalMcpStorePath = resolve(
+    env['OPC_EXTERNAL_MCP_STORE_PATH']?.trim() ||
+      resolve(artifactDir, 'external-mcp-servers.json'),
+  );
+  const externalMcpConfigStore = new LocalExternalMcpConfigStore({
+    filePath: externalMcpStorePath,
+    browserProfilesBaseDir,
+  });
   const externalMcpManager = new ExternalMcpManager({
     mcpGateway,
-    browserProfilesBaseDir: resolve(
-      env['OPC_BROWSER_PROFILE_DIR']?.trim() || resolve(baseDir, '.opc-browser-profiles'),
-    ),
+    browserProfilesBaseDir,
+    configStore: externalMcpConfigStore,
   });
 
   const modelBaseUrl = env['OPC_MODEL_BASE_URL']?.trim();
@@ -582,6 +641,7 @@ export function createProductionServerDepsFromEnv(
     artifactStore,
     drDeps,
     mcpGateway,
+    externalMcpConfigStore,
     externalMcpManager,
     ...(trustedRawStdioCompanyId !== undefined ? { trustedRawStdioCompanyId } : {}),
     embeddingProvider,
@@ -710,6 +770,7 @@ export async function connectStartupExternalMcpServersFromJson(params: {
       const connectedServer = await params.externalMcpManager.connectServer(
         { ...config, companyId: canonicalCompanyId },
         canonicalCompanyId,
+        { persist: false },
       );
       connected.push({
         serverId: connectedServer.serverId,
@@ -790,6 +851,37 @@ export async function startServerFromEnv(): Promise<void> {
       const detail = error instanceof Error ? error.message : String(error);
       process.stderr.write(
         `Warning: Failed to hydrate promoted MCP tools on startup (${detail}); continuing\n`,
+      );
+    }
+  }
+
+  if (deps.externalMcpManager !== undefined && deps.externalMcpManager.hasConfigStore()) {
+    try {
+      const hydratedExternal = await hydratePersistedExternalMcpServersFromDb({
+        pool: deps.pool,
+        externalMcpManager: deps.externalMcpManager,
+        ...(deps.trustedRawStdioCompanyId !== undefined
+          ? { trustedRawStdioCompanyId: deps.trustedRawStdioCompanyId }
+          : {}),
+        writeStdout: (chunk) => {
+          process.stdout.write(chunk);
+        },
+        writeStderr: (chunk) => {
+          process.stderr.write(chunk);
+        },
+      });
+      if (hydratedExternal.hydrated.length > 0 || hydratedExternal.skipped.length > 0) {
+        process.stdout.write(
+          `OPC OS Persisted External MCP servers hydrated: ${hydratedExternal.hydrated.length} (skipped=${hydratedExternal.skipped.length})\n`,
+        );
+      }
+    } catch (error: unknown) {
+      if (error instanceof OpcError && error.code === 'VALIDATION_ERROR') {
+        throw error;
+      }
+      const detail = error instanceof Error ? error.message : String(error);
+      process.stderr.write(
+        `Warning: Failed to hydrate persisted External MCP servers on startup (${detail}); continuing\n`,
       );
     }
   }

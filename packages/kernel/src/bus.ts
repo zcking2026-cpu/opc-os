@@ -114,6 +114,16 @@ export type CommandHandler<TResult> = (
 ) => Promise<CommandHandlerOutput<TResult>>;
 
 /**
+ * Optional domain target override applied when `CommandBus` persists an automatic post-rollback
+ * `DENY` audit entry for authorization or separation-of-duties rejections.
+ */
+export interface CommandDeniedAuditTarget {
+  readonly targetType: string;
+  readonly targetId?: string | null | undefined;
+  readonly metadata?: Record<string, unknown> | undefined;
+}
+
+/**
  * Request envelope accepted by `CommandBus.execute`.
  */
 export interface CommandExecutionRequest<TResult> {
@@ -123,6 +133,7 @@ export interface CommandExecutionRequest<TResult> {
   readonly idempotencyKey?: string;
   readonly payload: unknown;
   readonly isolationLevel?: 'READ COMMITTED' | 'REPEATABLE READ' | undefined;
+  readonly deniedAuditTarget?: CommandDeniedAuditTarget | undefined;
   readonly resolveAuthContext?: (tx: LockedCommandTx) => Promise<PartialAuthContextOverrides>;
   readonly handler: CommandHandler<TResult>;
 }
@@ -134,6 +145,7 @@ export type CommandEnvelope<TResult> = CommandExecutionRequest<TResult>;
  */
 export type CommandPreflightRequest<TResult> = Omit<CommandExecutionRequest<TResult>, 'handler'> & {
   readonly preflightCheck?: ((tx: LockedCommandTx) => Promise<void>) | undefined;
+  readonly skipReceiptCheck?: boolean | undefined;
 };
 
 /**
@@ -295,6 +307,16 @@ export interface CommandBusOptions {
   readonly recoveryAuthority?: ExternalRecoveryAuthorityReader | undefined;
 }
 
+const RECORDED_DENIED_AUDIT_ERRORS = new WeakSet<object>();
+
+/**
+ * Returns true if `CommandBus` has already persisted a durable post-rollback `DENY` audit row
+ * in `opc.audit_log` for this thrown error (preventing duplicate `DENY` rows in outer `onCaught` wrappers).
+ */
+export function wasDeniedAuditRecorded(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && RECORDED_DENIED_AUDIT_ERRORS.has(error);
+}
+
 /**
  * Deterministic PostgreSQL-backed Command Bus.
  * Every command executes inside a single `company_guard` `FOR UPDATE` transaction with
@@ -427,7 +449,7 @@ export class CommandBus {
     req: Pick<
       CommandExecutionRequest<unknown>,
       'command' | 'companyId' | 'actorPrincipalId' | 'idempotencyKey' | 'payload'
-    >,
+    > & { readonly skipReceiptCheck?: boolean | undefined },
   ): PreparedCommandRequest {
     const validCompanyId = companyId(req.companyId);
     const validActorId = principalId(req.actorPrincipalId);
@@ -437,8 +459,13 @@ export class CommandBus {
         ? COMMAND_POLICY_REGISTRY[req.command]
         : undefined;
 
+    const skipReceiptCheck = req.skipReceiptCheck === true;
     let normalizedIdempotencyKey: string | undefined;
-    if (spec !== undefined && spec.mutating) {
+    if (skipReceiptCheck) {
+      if (req.idempotencyKey !== undefined) {
+        normalizedIdempotencyKey = assertNonEmptyText(req.idempotencyKey, 'idempotencyKey');
+      }
+    } else if (spec !== undefined && spec.mutating) {
       normalizedIdempotencyKey = assertNonEmptyText(req.idempotencyKey ?? '', 'idempotencyKey');
     } else if (req.idempotencyKey !== undefined) {
       normalizedIdempotencyKey = assertNonEmptyText(req.idempotencyKey, 'idempotencyKey');
@@ -452,7 +479,9 @@ export class CommandBus {
     });
 
     const shouldTrackReceipt =
-      spec !== undefined && (spec.mutating || normalizedIdempotencyKey !== undefined);
+      !skipReceiptCheck &&
+      spec !== undefined &&
+      (spec.mutating || normalizedIdempotencyKey !== undefined);
 
     return {
       validCompanyId,
@@ -469,7 +498,10 @@ export class CommandBus {
     prepared: PreparedCommandRequest,
     req: Omit<CommandExecutionRequest<TResult>, 'handler'>,
     pendingDeniedAudit: { entry: DeniedAuditEntry | null },
-    options?: { readonly recordPreflightAuthDenyAudit?: boolean },
+    options?: {
+      readonly recordPreflightAuthDenyAudit?: boolean;
+      readonly skipReceiptCheck?: boolean;
+    },
   ): Promise<AuthorizedOrReplayedInTx<TResult>> {
     const {
       validCompanyId,
@@ -503,11 +535,47 @@ export class CommandBus {
       },
     };
 
+    const deniedTargetType = req.deniedAuditTarget?.targetType ?? 'principal';
+    const deniedTargetId =
+      req.deniedAuditTarget !== undefined
+        ? (req.deniedAuditTarget.targetId ?? null)
+        : validActorId;
+    const deniedTargetMetadata = req.deniedAuditTarget?.metadata ?? {};
+
     // 3. Resolve resource/lease anchors inside lock & evaluate @opc/domain authorization.
-    const authOverrides =
-      spec !== undefined && actor.active && req.resolveAuthContext !== undefined
-        ? await req.resolveAuthContext(tx)
-        : undefined;
+    let authOverrides: PartialAuthContextOverrides | undefined;
+    if (spec !== undefined && actor.active && req.resolveAuthContext !== undefined) {
+      try {
+        authOverrides = await req.resolveAuthContext(tx);
+      } catch (error) {
+        if (
+          error instanceof OpcError &&
+          pendingDeniedAudit.entry === null &&
+          (error.code === 'FORBIDDEN' ||
+            error.code === 'SEPARATION_OF_DUTIES_VIOLATION' ||
+            (options?.recordPreflightAuthDenyAudit === true &&
+              error.code === 'NOT_FOUND_OR_FORBIDDEN'))
+        ) {
+          pendingDeniedAudit.entry = {
+            companyId: validCompanyId,
+            principalId: validActorId,
+            operation: req.command,
+            targetType: deniedTargetType,
+            targetId: deniedTargetId,
+            reason: error.message,
+            metadata: {
+              ...deniedTargetMetadata,
+              code: error.code,
+              stage: 'resolveAuthContext',
+              actorKind: actor.kind,
+              actorActive: actor.active,
+              agentLifecycle: actor.agentLifecycle,
+            },
+          };
+        }
+        throw error;
+      }
+    }
 
     const resource: TrustedResourceContext = {
       companyId: validCompanyId,
@@ -593,6 +661,7 @@ export class CommandBus {
         decision.code === 'FENCING_EPOCH_STALE' &&
         isClarificationSubmission &&
         shouldTrackReceipt &&
+        options?.skipReceiptCheck !== true &&
         normalizedIdempotencyKey !== undefined &&
         existingLease !== undefined &&
         existingLease.active === false &&
@@ -655,29 +724,36 @@ export class CommandBus {
           companyId: validCompanyId,
           principalId: validActorId,
           operation: req.command,
-          targetType: 'principal',
-          targetId: validActorId,
+          targetType: deniedTargetType,
+          targetId: deniedTargetId,
           reason: decision.reason,
           metadata: {
+            ...deniedTargetMetadata,
+            code: decision.code,
             executionRevoked: true,
+            actorKind: actor.kind,
             agentLifecycle: actor.agentLifecycle,
           },
         };
       } else if (
-        options?.recordPreflightAuthDenyAudit === true &&
         pendingDeniedAudit.entry === null &&
-        (decision.code === 'FORBIDDEN' || decision.code === 'NOT_FOUND_OR_FORBIDDEN')
+        (decision.code === 'FORBIDDEN' ||
+          decision.code === 'SEPARATION_OF_DUTIES_VIOLATION' ||
+          (options?.recordPreflightAuthDenyAudit === true &&
+            decision.code === 'NOT_FOUND_OR_FORBIDDEN'))
       ) {
         pendingDeniedAudit.entry = {
           companyId: validCompanyId,
           principalId: validActorId,
           operation: req.command,
-          targetType: 'principal',
-          targetId: validActorId,
+          targetType: deniedTargetType,
+          targetId: deniedTargetId,
           reason: decision.reason,
           metadata: {
-            preflight: true,
+            ...deniedTargetMetadata,
+            ...(options?.recordPreflightAuthDenyAudit === true ? { preflight: true } : {}),
             code: decision.code,
+            actorKind: actor.kind,
             actorActive: actor.active,
             agentLifecycle: actor.agentLifecycle,
           },
@@ -691,7 +767,11 @@ export class CommandBus {
     await this.#assertExternalRecoveryAuthorityInTx(validCompanyId, guard, spec);
 
     // 4. Idempotency receipt check for mutating commands (and any command specifying idempotencyKey).
-    if (shouldTrackReceipt && normalizedIdempotencyKey !== undefined) {
+    if (
+      shouldTrackReceipt &&
+      options?.skipReceiptCheck !== true &&
+      normalizedIdempotencyKey !== undefined
+    ) {
       const existing = await this.#lookupCommandReceipt(
         client,
         validCompanyId,
@@ -751,7 +831,10 @@ export class CommandBus {
               prepared,
               req,
               pendingDeniedAudit,
-              { recordPreflightAuthDenyAudit: true },
+              {
+                recordPreflightAuthDenyAudit: true,
+                ...(req.skipReceiptCheck === true ? { skipReceiptCheck: true } : {}),
+              },
             );
             if (authStep.replayed) {
               return authStep;
@@ -769,6 +852,9 @@ export class CommandBus {
       } catch (error) {
         if (pendingDeniedAudit.entry !== null) {
           await this.recordDeniedAudit(pendingDeniedAudit.entry);
+          if (typeof error === 'object' && error !== null) {
+            RECORDED_DENIED_AUDIT_ERRORS.add(error);
+          }
         }
         throw error;
       }
@@ -887,6 +973,9 @@ export class CommandBus {
       } catch (error) {
         if (pendingDeniedAudit.entry !== null) {
           await this.recordDeniedAudit(pendingDeniedAudit.entry);
+          if (typeof error === 'object' && error !== null) {
+            RECORDED_DENIED_AUDIT_ERRORS.add(error);
+          }
         }
         throw error;
       }

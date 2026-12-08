@@ -1021,6 +1021,7 @@ describe('M6 Task 5: Vertical Model Distillation Research, TRAINS_ON Lineage & A
         }),
         'FORBIDDEN',
       );
+      expect(await countDeniedAudits(pool, seeded.companyId)).toBe(++deniesBefore);
 
       // Service principal (even if NOT owner and NOT evaluator!) is blocked because Model registration is HUMAN-ONLY!
       const unrelatedSvc = await createPrincipal(bus, {

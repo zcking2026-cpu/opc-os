@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { OpcError } from '@opc/shared';
 import {
   DEFAULT_DETERMINISTIC_INDEX_VERSION,
+  DEFAULT_HTTP_EMBEDDING_MAX_RESPONSE_BYTES,
+  DEFAULT_HTTP_EMBEDDING_MAX_VECTOR_LENGTH,
   DEFAULT_HTTP_EMBEDDING_PROVIDER_ID,
   DeterministicEmbeddingProvider,
   EMBEDDING_DIMENSIONS,
@@ -704,6 +706,308 @@ describe('HttpEmbeddingProvider', () => {
     expect(l2Norm(strictVec)).toBeCloseTo(1, 10);
     expect(strictAcceptedBody?.['dimensions']).toBe(64);
   });
+
+  it('validates maxResponseBytes and maxVectorLength constructor bounds fail-closed', () => {
+    expect(DEFAULT_HTTP_EMBEDDING_MAX_RESPONSE_BYTES).toBe(1_048_576);
+    expect(DEFAULT_HTTP_EMBEDDING_MAX_VECTOR_LENGTH).toBe(16_384);
+
+    for (const badResponseBytes of [0, -1, 1023, 1024.5, 16 * 1024 * 1024 + 1, Number.NaN]) {
+      expect(
+        () =>
+          new HttpEmbeddingProvider({
+            baseUrl: 'https://api.example.com/v1',
+            model: 'm',
+            maxResponseBytes: badResponseBytes,
+          }),
+      ).toThrow(OpcError);
+    }
+
+    for (const badVectorLen of [0, -10, 63, 64.5, 65_537, Number.POSITIVE_INFINITY]) {
+      expect(
+        () =>
+          new HttpEmbeddingProvider({
+            baseUrl: 'https://api.example.com/v1',
+            model: 'm',
+            maxVectorLength: badVectorLen,
+          }),
+      ).toThrow(OpcError);
+    }
+
+    // Boundary minimum & maximum values succeed cleanly
+    expect(
+      () =>
+        new HttpEmbeddingProvider({
+          baseUrl: 'https://api.example.com/v1',
+          model: 'm',
+          maxResponseBytes: 1_024,
+          maxVectorLength: 64,
+        }),
+    ).not.toThrow();
+    expect(
+      () =>
+        new HttpEmbeddingProvider({
+          baseUrl: 'https://api.example.com/v1',
+          model: 'm',
+          maxResponseBytes: 16 * 1024 * 1024,
+          maxVectorLength: 65_536,
+        }),
+    ).not.toThrow();
+  });
+
+  it('rejects oversized Content-Length without reading stream and aborts chunked ReadableStream mid-stream at maxResponseBytes', async () => {
+    const secretMarker = 'SECRET_UPSTREAM_BODY_99182';
+
+    // (1) Oversized Content-Length -> cancelled immediately without calling getReader()/text() or pulling a single chunk
+    let pullCountContentLength = 0;
+    let cancelCountContentLength = 0;
+    const unreadStream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          pullCountContentLength += 1;
+          controller.enqueue(new TextEncoder().encode(secretMarker.repeat(100)));
+        },
+        cancel() {
+          cancelCountContentLength += 1;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const getReaderSpy = vi.spyOn(unreadStream, 'getReader');
+    const oversizedHeaderResponse = new Response(unreadStream, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': '2048',
+      },
+    });
+    const textSpyHeader = vi.spyOn(oversizedHeaderResponse, 'text');
+
+    const contentLengthProvider = new HttpEmbeddingProvider({
+      baseUrl: 'https://api.example.com/v1',
+      model: 'text-embedding-3-small',
+      maxResponseBytes: 1_024,
+      fetchFn: async () => oversizedHeaderResponse,
+    });
+
+    await expect(contentLengthProvider.embed('oversized content-length')).rejects.toSatisfy(
+      (err: unknown) => {
+        expect(err).toBeInstanceOf(OpcError);
+        const opcErr = err as OpcError;
+        expect(opcErr.code).toBe('UNKNOWN_EXTERNAL_EFFECT');
+        expect(opcErr.message).toBe('Embedding provider response exceeded maximum size limit');
+        expect(opcErr.details).toEqual({
+          providerId: DEFAULT_HTTP_EMBEDDING_PROVIDER_ID,
+          maxResponseBytes: 1_024,
+        });
+        expect(opcErr.message).not.toContain(secretMarker);
+        expect(JSON.stringify(opcErr.details)).not.toContain(secretMarker);
+        return true;
+      },
+    );
+    expect(getReaderSpy).not.toHaveBeenCalled();
+    expect(textSpyHeader).not.toHaveBeenCalled();
+    expect(pullCountContentLength).toBe(0);
+    expect(cancelCountContentLength).toBe(1);
+
+    // (2) Chunked ReadableStream with NO Content-Length -> aborted mid-stream once totalBytes > maxResponseBytes
+    let chunksPulled = 0;
+    let streamCancelled = false;
+    const chunkPayload = new TextEncoder().encode(`{"secret":"${secretMarker}","pad":"${'A'.repeat(400)}"}`);
+    const infiniteChunkedStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunksPulled += 1;
+        controller.enqueue(chunkPayload);
+      },
+      cancel() {
+        streamCancelled = true;
+      },
+    });
+
+    const chunkedProvider = new HttpEmbeddingProvider({
+      baseUrl: 'https://api.example.com/v1',
+      model: 'text-embedding-3-small',
+      maxResponseBytes: 1_024,
+      fetchFn: async () =>
+        new Response(infiniteChunkedStream, {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+    });
+
+    await expect(chunkedProvider.embed('oversized chunked stream')).rejects.toSatisfy(
+      (err: unknown) => {
+        expect(err).toBeInstanceOf(OpcError);
+        const opcErr = err as OpcError;
+        expect(opcErr.code).toBe('UNKNOWN_EXTERNAL_EFFECT');
+        expect(opcErr.message).toBe('Embedding provider response exceeded maximum size limit');
+        expect(opcErr.details).toEqual({
+          providerId: DEFAULT_HTTP_EMBEDDING_PROVIDER_ID,
+          maxResponseBytes: 1_024,
+        });
+        expect(opcErr.message).not.toContain(secretMarker);
+        return true;
+      },
+    );
+    expect(streamCancelled).toBe(true);
+    // Each chunk is ~440 bytes; crossing 1024 happens on chunk 3 (with at most 1 pre-buffered HWM chunk)
+    expect(chunksPulled).toBeLessThanOrEqual(4);
+
+    // (3) Fallback stub Response with body === null exceeding maxResponseBytes also fails closed
+    const nullBodyOversizedProvider = new HttpEmbeddingProvider({
+      baseUrl: 'https://api.example.com/v1',
+      model: 'text-embedding-3-small',
+      maxResponseBytes: 1_024,
+      fetchFn: async () =>
+        ({
+          ok: true,
+          status: 200,
+          body: null,
+          headers: new Headers(),
+          text: async () => `${secretMarker}${'X'.repeat(1_500)}`,
+        }) as unknown as Response,
+    });
+
+    await expect(nullBodyOversizedProvider.embed('oversized stub response')).rejects.toMatchObject({
+      name: 'OpcError',
+      code: 'UNKNOWN_EXTERNAL_EFFECT',
+      message: 'Embedding provider response exceeded maximum size limit',
+      details: {
+        providerId: DEFAULT_HTTP_EMBEDDING_PROVIDER_ID,
+        maxResponseBytes: 1_024,
+      },
+    });
+  });
+
+  it('rejects oversized vector arrays (> maxVectorLength) and anomalous payloads fail-closed with zero leakage', async () => {
+    const secretMarker = 'LEAK_GUARD_TOKEN_7731';
+
+    // (1) Oversized vector array (> maxVectorLength) rejected BEFORE projection/normalization
+    const hugeVector = makeVector(256, (i) => (i % 5) + 1);
+    for (const mode of ['strict', 'folded_l2', 'truncate_l2'] as readonly EmbeddingProjectionMode[]) {
+      const cappedProvider = new HttpEmbeddingProvider({
+        baseUrl: 'https://api.example.com/v1',
+        model: 'oversized-vec-model',
+        projectionMode: mode,
+        maxVectorLength: 128,
+        fetchFn: async () => jsonResponse({ data: [{ embedding: hugeVector }] }),
+      });
+
+      await expect(cappedProvider.embed('oversized vector')).rejects.toMatchObject({
+        name: 'OpcError',
+        code: 'VALIDATION_ERROR',
+        message: 'Embedding vector length exceeds configured maximum',
+        details: {
+          providerId: DEFAULT_HTTP_EMBEDDING_PROVIDER_ID,
+          model: 'oversized-vec-model',
+          actualDimensions: 256,
+          maxVectorLength: 128,
+        },
+      });
+    }
+
+    // (2) Anomalous structural payloads: data.length === 2, data[0] === null, non-object JSON [], "ok", 123
+    const valid64 = makeVector(64, (i) => i + 1);
+    const structuralPayloads: readonly string[] = [
+      JSON.stringify({
+        data: [
+          { embedding: valid64, secret: secretMarker },
+          { embedding: valid64, secret: secretMarker },
+        ],
+      }),
+      JSON.stringify({ data: [null], secret: secretMarker }),
+      JSON.stringify({ data: ['not-an-object'], secret: secretMarker }),
+      JSON.stringify([secretMarker]),
+      JSON.stringify(`ok ${secretMarker}`),
+      JSON.stringify(123),
+      JSON.stringify(null),
+    ];
+
+    for (const payloadText of structuralPayloads) {
+      const provider = new HttpEmbeddingProvider({
+        baseUrl: 'https://api.example.com/v1',
+        model: 'text-embedding-3-small',
+        fetchFn: async () =>
+          new Response(payloadText, {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+      });
+      await expect(provider.embed('anomalous structure')).rejects.toSatisfy((err: unknown) => {
+        expect(err).toBeInstanceOf(OpcError);
+        const opcErr = err as OpcError;
+        expect(opcErr.code).toBe('UNKNOWN_EXTERNAL_EFFECT');
+        expect(opcErr.message).not.toContain(secretMarker);
+        expect(JSON.stringify(opcErr.details ?? {})).not.toContain(secretMarker);
+        return true;
+      });
+    }
+
+    // (3) Nested array, +Infinity, -Infinity via JSON payloads
+    const badVectorJsonBodies: readonly string[] = [
+      JSON.stringify({
+        data: [
+          {
+            embedding: makeVector(64, () => 1).map((v, i) => (i === 4 ? [1, 2] : v)),
+          },
+        ],
+      }),
+      `{"data":[{"embedding":[${makeVector(64, () => 1)
+        .map((v, i) => (i === 2 ? '1e309' : String(v)))
+        .join(',')}]}]}`,
+      `{"data":[{"embedding":[${makeVector(64, () => 1)
+        .map((v, i) => (i === 7 ? '-1e309' : String(v)))
+        .join(',')}]}]}`,
+    ];
+
+    for (const rawJson of badVectorJsonBodies) {
+      const provider = new HttpEmbeddingProvider({
+        baseUrl: 'https://api.example.com/v1',
+        model: 'text-embedding-3-small',
+        fetchFn: async () =>
+          new Response(rawJson, {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+      });
+      await expect(provider.embed('bad vector element')).rejects.toMatchObject({
+        name: 'OpcError',
+        code: 'VALIDATION_ERROR',
+      });
+    }
+
+    // (4) Sparse array `new Array(64)` and JS `Number.NaN` rejected fail-closed
+    const parseSpy = vi.spyOn(JSON, 'parse');
+    try {
+      const sparseVec = new Array<number>(64);
+      sparseVec[0] = 1;
+      parseSpy.mockReturnValueOnce({ data: [{ embedding: sparseVec }] });
+      const sparseProvider = new HttpEmbeddingProvider({
+        baseUrl: 'https://api.example.com/v1',
+        model: 'text-embedding-3-small',
+        fetchFn: async () => jsonResponse({ ok: true }),
+      });
+      await expect(sparseProvider.embed('sparse array')).rejects.toMatchObject({
+        name: 'OpcError',
+        code: 'VALIDATION_ERROR',
+        message: expect.stringContaining('sparse array'),
+      });
+
+      const nanVec = makeVector(64, (i) => (i === 12 ? Number.NaN : 1));
+      parseSpy.mockReturnValueOnce({ data: [{ embedding: nanVec }] });
+      const nanProvider = new HttpEmbeddingProvider({
+        baseUrl: 'https://api.example.com/v1',
+        model: 'text-embedding-3-small',
+        fetchFn: async () => jsonResponse({ ok: true }),
+      });
+      await expect(nanProvider.embed('nan vector')).rejects.toMatchObject({
+        name: 'OpcError',
+        code: 'VALIDATION_ERROR',
+        message: expect.stringContaining('not a finite number'),
+      });
+    } finally {
+      parseSpy.mockRestore();
+    }
+  });
 });
 
 describe('GAP-CODE-12: createProductionServerDepsFromEnv & server embedding wiring consistency', () => {
@@ -846,6 +1150,52 @@ describe('GAP-CODE-12: createProductionServerDepsFromEnv & server embedding wiri
         { pool: dummyPool, autoStartWorkers: false },
       ),
     ).toThrow(OpcError);
+
+    // Valid OPC_EMBEDDING_MAX_RESPONSE_BYTES and OPC_EMBEDDING_MAX_VECTOR_LENGTH accepted
+    const boundedDeps = createProductionServerDepsFromEnv(
+      {
+        ...baseEnv,
+        OPC_EMBEDDING_PROVIDER: 'http',
+        OPC_EMBEDDING_BASE_URL: 'https://embeddings.example.com/v1',
+        OPC_EMBEDDING_MODEL: 'text-embedding-3-small',
+        OPC_EMBEDDING_MAX_RESPONSE_BYTES: '65536',
+        OPC_EMBEDDING_MAX_VECTOR_LENGTH: '4096',
+      },
+      { pool: dummyPool, autoStartWorkers: false },
+    );
+    expect(boundedDeps.embeddingProvider).toBeInstanceOf(HttpEmbeddingProvider);
+
+    // Invalid OPC_EMBEDDING_MAX_RESPONSE_BYTES (non-numeric, below min, above max) fails closed
+    for (const badBytes of ['abc', '-5', '512', '1024.5', '999999999']) {
+      expect(() =>
+        createProductionServerDepsFromEnv(
+          {
+            ...baseEnv,
+            OPC_EMBEDDING_PROVIDER: 'http',
+            OPC_EMBEDDING_BASE_URL: 'https://embeddings.example.com/v1',
+            OPC_EMBEDDING_MODEL: 'text-embedding-3-small',
+            OPC_EMBEDDING_MAX_RESPONSE_BYTES: badBytes,
+          },
+          { pool: dummyPool, autoStartWorkers: false },
+        ),
+      ).toThrow(OpcError);
+    }
+
+    // Invalid OPC_EMBEDDING_MAX_VECTOR_LENGTH (non-numeric, below 64, above 65536) fails closed
+    for (const badLen of ['abc', '0', '32', '128.5', '100000']) {
+      expect(() =>
+        createProductionServerDepsFromEnv(
+          {
+            ...baseEnv,
+            OPC_EMBEDDING_PROVIDER: 'http',
+            OPC_EMBEDDING_BASE_URL: 'https://embeddings.example.com/v1',
+            OPC_EMBEDDING_MODEL: 'text-embedding-3-small',
+            OPC_EMBEDDING_MAX_VECTOR_LENGTH: badLen,
+          },
+          { pool: dummyPool, autoStartWorkers: false },
+        ),
+      ).toThrow(OpcError);
+    }
   });
 
   it('sets embeddingProvider to null for none/disabled/off, fails closed on unknown provider, and honors explicit overrides including null', () => {

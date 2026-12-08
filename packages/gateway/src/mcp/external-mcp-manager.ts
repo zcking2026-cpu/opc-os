@@ -13,6 +13,15 @@ import {
   type ManagedMcpSideEffect,
   type ManagedMcpToolDefinition,
 } from './managed-mcp-gateway.js';
+import {
+  isPersistablePlaywrightBrowserArgs,
+  persistedRecordToExternalMcpServerConfig,
+  sanitizeExternalMcpConfigForPersistence,
+  validateProfileDirWithinTenantBase,
+  validateSanitizedPersistedExternalMcpRecord,
+  type ExternalMcpConfigStorePort,
+  type PersistedExternalMcpServerRecord,
+} from './external-mcp-config-store.js';
 
 const MCP_PROTOCOL_VERSION = '2024-11-05';
 const MCP_CLIENT_INFO = {
@@ -182,6 +191,64 @@ export interface ExternalMcpManagerOptions {
   readonly mcpGateway: ManagedMcpGateway;
   readonly browserProfilesBaseDir?: string;
   readonly fetchFn?: FetchLike;
+  readonly configStore?: ExternalMcpConfigStorePort;
+}
+
+export interface ConnectExternalMcpServerOptions {
+  readonly persist?: boolean;
+  readonly runActivationUnderFence?: (commitActivation: () => Promise<void>) => Promise<void>;
+}
+
+export interface ResolvedExternalMcpReconnectTarget {
+  readonly exists: boolean;
+  readonly transport?: 'stdio' | 'http';
+  readonly preset?: ExternalMcpPreset | null;
+  readonly requiresRawStdio: boolean;
+}
+
+export interface ReconnectExternalMcpServerOptions {
+  readonly trustedRawStdioCompanyId?: string;
+  readonly enforceRawStdioGuard?: boolean;
+  readonly args?: readonly string[];
+  readonly env?: Readonly<Record<string, string>>;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly url?: string;
+  readonly authorizeResolvedTarget?: (
+    resolved: ResolvedExternalMcpReconnectTarget,
+  ) => Promise<void>;
+  readonly runActivationUnderFence?: (commitActivation: () => Promise<void>) => Promise<void>;
+}
+
+export interface ExternalMcpServerTargetInspection {
+  readonly found: boolean;
+  readonly transport?: 'stdio' | 'http';
+  readonly preset?: ExternalMcpPreset | null;
+  readonly isRawStdio: boolean;
+  readonly requiresCredentials: boolean;
+}
+
+export interface HydratePersistedExternalMcpServersParams {
+  readonly allowedCompanyIds?: ReadonlySet<string>;
+  readonly trustedRawStdioCompanyId?: string;
+  readonly isCompanyAllowed?: (companyId: string) => Promise<boolean> | boolean;
+  readonly runActivationUnderFence?: (
+    companyId: string,
+    serverId: string,
+    commitActivation: () => Promise<void>,
+  ) => Promise<void>;
+}
+
+export interface HydratePersistedExternalMcpServersResult {
+  readonly hydrated: readonly {
+    readonly companyId: string;
+    readonly serverId: string;
+    readonly toolCount: number;
+  }[];
+  readonly skipped: readonly {
+    readonly companyId: string;
+    readonly serverId: string;
+    readonly reason: string;
+  }[];
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -803,6 +870,15 @@ export class StdioMcpTransport implements ExternalMcpTransport {
     });
   }
 
+  get hasExited(): boolean {
+    return (
+      this.#exited ||
+      this.#closed ||
+      this.#child.exitCode !== null ||
+      this.#child.signalCode !== null
+    );
+  }
+
   getRecentStderr(): string {
     return this.#stderrLines.join('\n').trim();
   }
@@ -1193,8 +1269,39 @@ export class HttpMcpTransport implements ExternalMcpTransport {
   #closed = false;
 
   constructor(options: HttpMcpTransportOptions) {
-    this.#url = validateHttpUrl(options.url, 'MCP HTTP url');
-    this.#headers = options.headers !== undefined ? { ...options.headers } : {};
+    const validatedUrl = validateHttpUrl(options.url, 'MCP HTTP url');
+    const headers: Record<string, string> =
+      options.headers !== undefined ? { ...options.headers } : {};
+
+    const parsed = new URL(validatedUrl);
+    if (parsed.username !== '' || parsed.password !== '') {
+      let decodedUser: string;
+      let decodedPass: string;
+      try {
+        decodedUser = decodeURIComponent(parsed.username);
+        decodedPass = decodeURIComponent(parsed.password);
+      } catch {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          'MCP HTTP url contains malformed percent-encoded userinfo credentials',
+        );
+      }
+      parsed.username = '';
+      parsed.password = '';
+      this.#url = parsed.toString();
+
+      const hasExplicitAuthorization = Object.keys(headers).some(
+        (key) => key.toLowerCase() === 'authorization',
+      );
+      if (!hasExplicitAuthorization) {
+        const basicToken = Buffer.from(`${decodedUser}:${decodedPass}`, 'utf8').toString('base64');
+        headers['Authorization'] = `Basic ${basicToken}`;
+      }
+    } else {
+      this.#url = validatedUrl;
+    }
+
+    this.#headers = headers;
     this.#defaultTimeoutMs =
       validateTimeoutMs(options.timeoutMs, 'HttpMcpTransport timeoutMs') ??
       DEFAULT_CALL_TIMEOUT_MS;
@@ -1455,6 +1562,134 @@ export class HttpMcpTransport implements ExternalMcpTransport {
   }
 }
 
+function sanitizeHttpUrlForView(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    const hashIdx = rawUrl.indexOf('#');
+    const beforeHash = hashIdx >= 0 ? rawUrl.slice(0, hashIdx) : rawUrl;
+    const hasSensitiveParts =
+      parsed.username.length > 0 ||
+      parsed.password.length > 0 ||
+      parsed.search.length > 0 ||
+      beforeHash.includes('?') ||
+      parsed.hash.length > 0 ||
+      hashIdx >= 0;
+    if (!hasSensitiveParts) {
+      return rawUrl;
+    }
+    parsed.username = '';
+    parsed.password = '';
+    parsed.search = '';
+    parsed.hash = '';
+    return parsed.toString();
+  } catch {
+    return rawUrl;
+  }
+}
+
+function parseHttpUrlPartsForReconnect(rawUrl: string): {
+  readonly canonicalBaseUrl: string;
+  readonly hadUserinfo: boolean;
+  readonly hadQuery: boolean;
+  readonly hadFragment: boolean;
+} {
+  const trimmed = validateHttpUrl(rawUrl, 'MCP reconnect HTTP url');
+  const parsed = new URL(trimmed);
+  const hashIdx = trimmed.indexOf('#');
+  const beforeHash = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+  const hadUserinfo = parsed.username.length > 0 || parsed.password.length > 0;
+  const hadQuery = parsed.search.length > 0 || beforeHash.includes('?');
+  const hadFragment = parsed.hash.length > 0 || hashIdx >= 0;
+  parsed.username = '';
+  parsed.password = '';
+  parsed.search = '';
+  parsed.hash = '';
+  return {
+    canonicalBaseUrl: parsed.toString(),
+    hadUserinfo,
+    hadQuery,
+    hadFragment,
+  };
+}
+
+function areStringArraysEqual(
+  a: readonly string[] | undefined,
+  b: readonly string[] | undefined,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a === undefined || b === undefined || a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function areStringRecordsEqual(
+  a: Readonly<Record<string, string>> | undefined,
+  b: Readonly<Record<string, string>> | undefined,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a === undefined || b === undefined) {
+    return false;
+  }
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) {
+    return false;
+  }
+  for (const key of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(b, key) || a[key] !== b[key]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function arePersistedRecordsEqual(
+  a: PersistedExternalMcpServerRecord,
+  b: PersistedExternalMcpServerRecord,
+): boolean {
+  if (
+    a.companyId !== b.companyId ||
+    a.serverId !== b.serverId ||
+    a.displayName !== b.displayName ||
+    a.transport !== b.transport ||
+    a.preset !== b.preset ||
+    a.timeoutMs !== b.timeoutMs ||
+    a.requiresCredentials !== b.requiresCredentials ||
+    a.updatedAtIso !== b.updatedAtIso ||
+    a.mutationId !== b.mutationId
+  ) {
+    return false;
+  }
+  if (a.transport === 'stdio' && b.transport === 'stdio') {
+    return (
+      a.command === b.command &&
+      a.profileDir === b.profileDir &&
+      a.redactedArgsCount === b.redactedArgsCount &&
+      areStringArraysEqual(a.args, b.args) &&
+      areStringRecordsEqual(a.env, b.env) &&
+      areStringArraysEqual(a.redactedEnvKeys, b.redactedEnvKeys)
+    );
+  }
+  if (a.transport === 'http' && b.transport === 'http') {
+    return (
+      a.url === b.url &&
+      areStringRecordsEqual(a.headers, b.headers) &&
+      areStringArraysEqual(a.redactedHeaderKeys, b.redactedHeaderKeys)
+    );
+  }
+  return false;
+}
+
 interface ManagedServerEntry {
   readonly companyId: string | null;
   readonly serverId: string;
@@ -1466,12 +1701,18 @@ interface ManagedServerEntry {
   readonly args?: readonly string[];
   readonly url?: string;
   readonly profileDir?: string;
+  readonly reconnectConfig?: ExternalMcpServerConfig;
+  readonly sanitizedBaseConfig?: ExternalMcpServerConfig;
+  readonly redactedCredentialKeys: readonly string[];
+  readonly redactedArgsCount: number;
   status: ExternalMcpServerStatus;
   tools: readonly ExternalMcpToolSummary[];
   registeredToolNames: string[];
+  registeredToolDefs: ManagedMcpToolDefinition<Record<string, unknown>>[];
   lastError: string | null;
   connectedAtIso: string | null;
   transport: ExternalMcpTransport | undefined;
+  transportExited: boolean;
   disconnecting: boolean;
 }
 
@@ -1485,7 +1726,9 @@ export class ExternalMcpManager {
   readonly #mcpGateway: ManagedMcpGateway;
   readonly #browserProfilesBaseDir: string;
   readonly #fetchFn: FetchLike | undefined;
+  readonly #configStore: ExternalMcpConfigStorePort | undefined;
   readonly #servers = new Map<string, ManagedServerEntry>();
+  readonly #lifecycleLocks = new Map<string, Promise<void>>();
 
   constructor(options: ExternalMcpManagerOptions) {
     this.#mcpGateway = options.mcpGateway;
@@ -1493,10 +1736,70 @@ export class ExternalMcpManager {
       options.browserProfilesBaseDir ?? resolve(process.cwd(), '.opc-browser-profiles'),
     );
     this.#fetchFn = options.fetchFn;
+    this.#configStore = options.configStore;
   }
 
   getBrowserProfilesBaseDir(): string {
     return this.#browserProfilesBaseDir;
+  }
+
+  hasConfigStore(): boolean {
+    return this.#configStore !== undefined;
+  }
+
+  getServerBindingToken(serverId: string, companyId?: string): string | undefined {
+    const normalizedCompanyId = normalizeOptionalCompanyId(companyId);
+    return this.#getOwnedEntry(serverId, normalizedCompanyId)?.bindingToken;
+  }
+
+  /**
+   * Safely inspects whether a tenant-owned `(companyId, serverId)` exists in persisted or live
+   * state and whether reconnecting it requires trusted raw stdio permission.
+   */
+  async inspectServerTarget(
+    serverId: string,
+    companyId?: string,
+  ): Promise<ExternalMcpServerTargetInspection> {
+    const normalizedCompanyId = normalizeOptionalCompanyId(companyId);
+    if (typeof serverId !== 'string' || !SERVER_ID_PATTERN.test(serverId)) {
+      return { found: false, isRawStdio: false, requiresCredentials: false };
+    }
+    const serverKey = buildServerKey(serverId, normalizedCompanyId);
+    return await this.#withServerLifecycleLock(serverKey, async () => {
+      const liveEntry = this.#getOwnedEntry(serverId, normalizedCompanyId);
+      const persistedRecord =
+        normalizedCompanyId !== null &&
+        this.#configStore !== undefined &&
+        COMPANY_ID_SEGMENT_PATTERN.test(normalizedCompanyId) &&
+        !WINDOWS_RESERVED_DEVICE_NAMES.test(normalizedCompanyId)
+          ? await this.#configStore.get(normalizedCompanyId, serverId)
+          : undefined;
+
+      if (persistedRecord !== undefined) {
+        return {
+          found: true,
+          transport: persistedRecord.transport,
+          preset: persistedRecord.preset,
+          isRawStdio:
+            persistedRecord.transport === 'stdio' &&
+            persistedRecord.preset !== 'playwright-browser',
+          requiresCredentials: persistedRecord.requiresCredentials,
+        };
+      }
+
+      if (liveEntry !== undefined) {
+        return {
+          found: true,
+          transport: liveEntry.transportKind,
+          preset: liveEntry.preset,
+          isRawStdio:
+            liveEntry.transportKind === 'stdio' && liveEntry.preset !== 'playwright-browser',
+          requiresCredentials: liveEntry.redactedCredentialKeys.length > 0,
+        };
+      }
+
+      return { found: false, isRawStdio: false, requiresCredentials: false };
+    });
   }
 
   listServers(companyId?: string): readonly ExternalMcpServerView[] {
@@ -1510,9 +1813,30 @@ export class ExternalMcpManager {
     return views;
   }
 
+  async #withServerLifecycleLock<T>(serverKey: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.#lifecycleLocks.get(serverKey) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolveRelease) => {
+      release = resolveRelease;
+    });
+    const chained = previous.then(() => current);
+    this.#lifecycleLocks.set(serverKey, chained);
+
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.#lifecycleLocks.get(serverKey) === chained) {
+        this.#lifecycleLocks.delete(serverKey);
+      }
+    }
+  }
+
   async connectServer(
     config: ExternalMcpServerConfig,
     companyId?: string,
+    options?: ConnectExternalMcpServerOptions,
   ): Promise<ExternalMcpServerView> {
     const serverId = validateServerId(config.serverId);
     const explicitCompanyId = normalizeOptionalCompanyId(companyId);
@@ -1530,6 +1854,26 @@ export class ExternalMcpManager {
     }
     const normalizedCompanyId = explicitCompanyId ?? configCompanyId;
     const serverKey = buildServerKey(serverId, normalizedCompanyId);
+    return await this.#withServerLifecycleLock(
+      serverKey,
+      async () =>
+        await this.#connectServerUnlocked(
+          config,
+          normalizedCompanyId,
+          serverId,
+          serverKey,
+          options,
+        ),
+    );
+  }
+
+  async #connectServerUnlocked(
+    config: ExternalMcpServerConfig,
+    normalizedCompanyId: string | null,
+    serverId: string,
+    serverKey: string,
+    options?: ConnectExternalMcpServerOptions,
+  ): Promise<ExternalMcpServerView> {
     const configuredTimeoutMs = validateTimeoutMs(config.timeoutMs, 'External MCP timeoutMs');
     const preset: ExternalMcpPreset | null = config.preset ?? null;
 
@@ -1554,7 +1898,14 @@ export class ExternalMcpManager {
         if (config.profileDir.trim().length === 0) {
           throw new OpcError('VALIDATION_ERROR', 'MCP stdio profileDir must be non-empty');
         }
-        normalizedProfileDir = resolve(config.profileDir);
+        normalizedProfileDir =
+          normalizedCompanyId !== null
+            ? validateProfileDirWithinTenantBase(
+                config.profileDir,
+                this.#browserProfilesBaseDir,
+                normalizedCompanyId,
+              )
+            : resolve(config.profileDir);
       }
     } else if (config.transport === 'http') {
       normalizedUrl = validateHttpUrl(config.url, 'MCP HTTP url');
@@ -1562,12 +1913,83 @@ export class ExternalMcpManager {
       throw new OpcError('VALIDATION_ERROR', 'Unsupported External MCP transport');
     }
 
-    // Cleanly disconnect any existing connection for the same (companyId, serverId) before reconnecting.
-    if (this.#servers.has(serverKey)) {
+    const displayName = config.displayName?.trim() || serverId;
+    const normalizedConfigForPersistence: ExternalMcpServerConfig =
+      config.transport === 'stdio'
+        ? {
+            serverId,
+            ...(normalizedCompanyId !== null ? { companyId: normalizedCompanyId } : {}),
+            displayName,
+            transport: 'stdio',
+            command: normalizedCommand!,
+            ...(normalizedArgs !== undefined ? { args: [...normalizedArgs] } : {}),
+            ...(config.env !== undefined ? { env: { ...config.env } } : {}),
+            preset,
+            ...(normalizedProfileDir !== undefined ? { profileDir: normalizedProfileDir } : {}),
+            ...(configuredTimeoutMs !== undefined ? { timeoutMs: configuredTimeoutMs } : {}),
+          }
+        : {
+            serverId,
+            ...(normalizedCompanyId !== null ? { companyId: normalizedCompanyId } : {}),
+            displayName,
+            transport: 'http',
+            url: normalizedUrl!,
+            ...(config.headers !== undefined ? { headers: { ...config.headers } } : {}),
+            preset,
+            ...(configuredTimeoutMs !== undefined ? { timeoutMs: configuredTimeoutMs } : {}),
+          };
+
+    const shouldPersist =
+      normalizedCompanyId !== null &&
+      this.#configStore !== undefined &&
+      options?.persist !== false;
+
+    let reconnectConfig: ExternalMcpServerConfig | undefined;
+    let sanitizedBaseConfig: ExternalMcpServerConfig | undefined;
+    let redactedCredentialKeys: readonly string[] = [];
+    let redactedArgsCount = 0;
+    if (normalizedCompanyId !== null) {
+      const sanitized = sanitizeExternalMcpConfigForPersistence(
+        normalizedCompanyId,
+        normalizedConfigForPersistence,
+        { browserProfilesBaseDir: this.#browserProfilesBaseDir },
+      );
+      if (shouldPersist) {
+        // Validate against the exact reader schema BEFORE touching live bindings or spawning transports.
+        validateSanitizedPersistedExternalMcpRecord(sanitized.record, {
+          browserProfilesBaseDir: this.#browserProfilesBaseDir,
+        });
+      }
+      sanitizedBaseConfig = persistedRecordToExternalMcpServerConfig(sanitized.record);
+      redactedCredentialKeys = sanitized.redactedKeys;
+      redactedArgsCount =
+        sanitized.record.transport === 'stdio' ? (sanitized.record.redactedArgsCount ?? 0) : 0;
+      if (!sanitized.record.requiresCredentials) {
+        reconnectConfig = sanitizedBaseConfig;
+      }
+    }
+
+    // If reconnecting a stdio server that holds an exclusive profileDir lock (e.g. Playwright),
+    // release the prior process before spawning a new one against the same profileDir.
+    // Normal HTTP & non-profileDir stdio previousEntry stays completely alive during handshake.
+    const priorEntry = this.#servers.get(serverKey);
+    if (
+      priorEntry !== undefined &&
+      priorEntry.transportKind === 'stdio' &&
+      config.transport === 'stdio' &&
+      normalizedProfileDir !== undefined &&
+      priorEntry.profileDir === normalizedProfileDir
+    ) {
       await this.#disconnectServerByKey(serverKey);
     }
 
-    const displayName = config.displayName?.trim() || serverId;
+    const viewUrl =
+      normalizedUrl !== undefined
+        ? sanitizedBaseConfig?.transport === 'http'
+          ? sanitizedBaseConfig.url
+          : sanitizeHttpUrlForView(normalizedUrl)
+        : undefined;
+
     const entry: ManagedServerEntry = {
       companyId: normalizedCompanyId,
       serverId,
@@ -1577,18 +1999,22 @@ export class ExternalMcpManager {
       preset,
       ...(normalizedCommand !== undefined ? { command: normalizedCommand } : {}),
       ...(normalizedArgs !== undefined ? { args: [...normalizedArgs] } : {}),
-      ...(normalizedUrl !== undefined ? { url: normalizedUrl } : {}),
+      ...(viewUrl !== undefined ? { url: viewUrl } : {}),
       ...(normalizedProfileDir !== undefined ? { profileDir: normalizedProfileDir } : {}),
+      ...(reconnectConfig !== undefined ? { reconnectConfig } : {}),
+      ...(sanitizedBaseConfig !== undefined ? { sanitizedBaseConfig } : {}),
+      redactedCredentialKeys,
+      redactedArgsCount,
       status: 'connecting',
       tools: [],
       registeredToolNames: [],
+      registeredToolDefs: [],
       lastError: null,
       connectedAtIso: null,
       transport: undefined,
+      transportExited: false,
       disconnecting: false,
     };
-
-    this.#servers.set(serverKey, entry);
 
     const connectTimeoutMs =
       configuredTimeoutMs ??
@@ -1599,7 +2025,28 @@ export class ExternalMcpManager {
         : DEFAULT_CONNECT_TIMEOUT_MS);
     const callTimeoutMs = configuredTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
 
+    const mutationId = randomUUID();
     let transport: ExternalMcpTransport | undefined;
+    let exitedBeforeActivation = false;
+    let stagedPending = false;
+    let committedMutation:
+      | {
+          readonly mutationId: string;
+          readonly replacedRecord: PersistedExternalMcpServerRecord | undefined;
+        }
+      | undefined;
+    let liveSwapped = false;
+    let swappedPreviousEntry: ManagedServerEntry | undefined;
+    let previousSnapshot:
+      | {
+          readonly tools: readonly ExternalMcpToolSummary[];
+          readonly registeredToolNames: readonly string[];
+          readonly registeredToolDefs: readonly ManagedMcpToolDefinition<Record<string, unknown>>[];
+          readonly status: ExternalMcpServerStatus;
+          readonly lastError: string | null;
+          readonly connectedAtIso: string | null;
+        }
+      | undefined;
 
     try {
       if (normalizedProfileDir !== undefined) {
@@ -1613,7 +2060,13 @@ export class ExternalMcpManager {
           ...(config.env !== undefined ? { env: config.env } : {}),
           timeoutMs: callTimeoutMs,
           onUnexpectedExit: (reason, exitCode) => {
-            if (entry.disconnecting || this.#servers.get(serverKey) !== entry) {
+            if (entry.disconnecting) {
+              return;
+            }
+            entry.transportExited = true;
+            if (this.#servers.get(serverKey) !== entry) {
+              exitedBeforeActivation = true;
+              entry.lastError = reason;
               return;
             }
             for (const toolName of entry.registeredToolNames) {
@@ -1628,6 +2081,7 @@ export class ExternalMcpManager {
               }
             }
             entry.registeredToolNames = [];
+            entry.registeredToolDefs = [];
             entry.tools = [];
             entry.transport = undefined;
             entry.status = exitCode === 0 ? 'disconnected' : 'error';
@@ -1648,16 +2102,12 @@ export class ExternalMcpManager {
       await transport.initialize({ timeoutMs: connectTimeoutMs });
       const remoteTools = await transport.listTools({ timeoutMs: connectTimeoutMs });
 
-      if (entry.disconnecting || this.#servers.get(serverKey) !== entry) {
-        throw new OpcError(
-          'UNKNOWN_EXTERNAL_EFFECT',
-          `External MCP server "${serverId}" was disconnected while connecting`,
-          { serverId },
-        );
-      }
-
       const activeTransport = transport;
-      const toolSummaries: ExternalMcpToolSummary[] = [];
+      const preparedTools: Array<{
+        readonly namespacedName: string;
+        readonly toolDef: ManagedMcpToolDefinition<Record<string, unknown>>;
+        readonly summary: ExternalMcpToolSummary;
+      }> = [];
       const seenToolNames = new Set<string>();
 
       for (const remoteTool of remoteTools) {
@@ -1701,73 +2151,338 @@ export class ExternalMcpManager {
           },
         };
 
-        if (normalizedCompanyId !== null) {
-          if (
-            this.#mcpGateway.hasScopedCompanyTool(normalizedCompanyId, namespacedName) &&
-            this.#mcpGateway.getCompanyToolBindingToken(normalizedCompanyId, namespacedName) !==
-              entry.bindingToken
-          ) {
-            throw new OpcError(
-              'CONFLICT_CAS',
-              `External MCP tool "${namespacedName}" conflicts with an existing binding owned by another capability or server`,
-              {
-                companyId: normalizedCompanyId,
-                serverId,
-                toolName: namespacedName,
-              },
-            );
-          }
-          this.#mcpGateway.replaceCompanyTool(normalizedCompanyId, {
-            ...toolDef,
-            bindingToken: entry.bindingToken,
-          });
-        } else {
-          this.#mcpGateway.replaceTool({ ...toolDef, tenantVisible: false });
-        }
-
-        entry.registeredToolNames.push(namespacedName);
-        toolSummaries.push({
-          name: namespacedName,
-          remoteName: remoteTool.name,
-          description,
-          riskTier: classification.riskTier,
-          sideEffect: classification.sideEffect,
+        preparedTools.push({
+          namespacedName,
+          toolDef,
+          summary: {
+            name: namespacedName,
+            remoteName: remoteTool.name,
+            description,
+            riskTier: classification.riskTier,
+            sideEffect: classification.sideEffect,
+          },
         });
       }
 
-      entry.tools = toolSummaries;
-      entry.status = 'connected';
-      entry.lastError = null;
-      entry.connectedAtIso = new Date().toISOString();
+      const assertReadyForSwap = (expectedPreviousEntry: ManagedServerEntry | undefined): void => {
+        if (
+          exitedBeforeActivation ||
+          entry.disconnecting ||
+          entry.transportExited ||
+          (transport instanceof StdioMcpTransport && transport.hasExited)
+        ) {
+          throw new OpcError(
+            'UNKNOWN_EXTERNAL_EFFECT',
+            entry.lastError ?? `External MCP server "${serverId}" exited before activation`,
+            { serverId },
+          );
+        }
 
-      return this.#toServerView(entry);
+        if (this.#servers.get(serverKey) !== expectedPreviousEntry) {
+          throw new OpcError(
+            'CONFLICT_CAS',
+            `External MCP server "${serverId}" live state changed before activation`,
+            {
+              ...(normalizedCompanyId !== null ? { companyId: normalizedCompanyId } : {}),
+              serverId,
+            },
+          );
+        }
+
+        const replaceableToken = expectedPreviousEntry?.bindingToken;
+        if (normalizedCompanyId !== null) {
+          for (const item of preparedTools) {
+            if (this.#mcpGateway.hasScopedCompanyTool(normalizedCompanyId, item.namespacedName)) {
+              const existingToken = this.#mcpGateway.getCompanyToolBindingToken(
+                normalizedCompanyId,
+                item.namespacedName,
+              );
+              if (
+                existingToken !== entry.bindingToken &&
+                (replaceableToken === undefined || existingToken !== replaceableToken)
+              ) {
+                throw new OpcError(
+                  'CONFLICT_CAS',
+                  `External MCP tool "${item.namespacedName}" conflicts with an existing binding owned by another capability or server`,
+                  {
+                    companyId: normalizedCompanyId,
+                    serverId,
+                    toolName: item.namespacedName,
+                  },
+                );
+              }
+            }
+          }
+        }
+      };
+
+      const assertCandidateStillLiveAndOwned = (): void => {
+        if (
+          exitedBeforeActivation ||
+          entry.disconnecting ||
+          entry.transportExited ||
+          entry.status !== 'connected' ||
+          this.#servers.get(serverKey) !== entry ||
+          (transport instanceof StdioMcpTransport && transport.hasExited)
+        ) {
+          throw new OpcError(
+            'UNKNOWN_EXTERNAL_EFFECT',
+            entry.lastError ??
+              `External MCP server "${serverId}" exited before activation completed`,
+            { serverId },
+          );
+        }
+      };
+
+      let activationCommitted = false;
+      const commitActivation = async (): Promise<void> => {
+        // (1) Pre-stage readiness & tool binding conflict check.
+        const previousEntry = this.#servers.get(serverKey);
+        assertReadyForSwap(previousEntry);
+
+        // (2) Stage sanitized config into pendingActivations under the activation fence
+        // WITHOUT modifying the authoritative committed record in doc.servers[key].
+        if (shouldPersist) {
+          await this.#configStore!.stagePending(
+            normalizedCompanyId!,
+            serverId,
+            normalizedConfigForPersistence,
+            mutationId,
+          );
+          stagedPending = true;
+        }
+
+        // (3) Post-stage liveness & conflict recheck immediately AFTER await stagePending(...)
+        // BEFORE detaching previousEntry or registering candidate tools.
+        assertReadyForSwap(previousEntry);
+
+        // (4) Synchronous fenced swap (ZERO await inside this block!).
+        // Keep previousEntry.transport alive and disconnecting untouched until after the fence
+        // and store commitPending both complete cleanly.
+        liveSwapped = true;
+        if (previousEntry !== undefined) {
+          swappedPreviousEntry = previousEntry;
+          previousSnapshot = {
+            tools: [...previousEntry.tools],
+            registeredToolNames: [...previousEntry.registeredToolNames],
+            registeredToolDefs: [...previousEntry.registeredToolDefs],
+            status: previousEntry.status,
+            lastError: previousEntry.lastError,
+            connectedAtIso: previousEntry.connectedAtIso,
+          };
+          for (const oldToolName of previousEntry.registeredToolNames) {
+            if (previousEntry.companyId !== null) {
+              this.#mcpGateway.unregisterCompanyToolIfTokenMatches(
+                previousEntry.companyId,
+                oldToolName,
+                previousEntry.bindingToken,
+              );
+            } else {
+              this.#mcpGateway.unregisterTool(oldToolName);
+            }
+          }
+        }
+
+        const registeredDefs: ManagedMcpToolDefinition<Record<string, unknown>>[] = [];
+        for (const item of preparedTools) {
+          const registeredDef: ManagedMcpToolDefinition<Record<string, unknown>> =
+            normalizedCompanyId !== null
+              ? { ...item.toolDef, bindingToken: entry.bindingToken }
+              : { ...item.toolDef, tenantVisible: false };
+          if (normalizedCompanyId !== null) {
+            this.#mcpGateway.replaceCompanyTool(normalizedCompanyId, registeredDef);
+          } else {
+            this.#mcpGateway.replaceTool(registeredDef);
+          }
+          entry.registeredToolNames.push(item.namespacedName);
+          registeredDefs.push(registeredDef);
+        }
+
+        entry.registeredToolDefs = registeredDefs;
+        entry.tools = preparedTools.map((item) => item.summary);
+        entry.status = 'connected';
+        entry.lastError = null;
+        entry.connectedAtIso = new Date().toISOString();
+        this.#servers.set(serverKey, entry);
+        activationCommitted = true;
+      };
+
+      if (options?.runActivationUnderFence !== undefined) {
+        await options.runActivationUnderFence(commitActivation);
+        if (!activationCommitted) {
+          throw new OpcError(
+            'UNKNOWN_EXTERNAL_EFFECT',
+            `External MCP server "${serverId}" activation fence did not commit activation`,
+            { serverId },
+          );
+        }
+      } else {
+        await commitActivation();
+      }
+
+      // (5) Post-fence liveness & ownership recheck (BEFORE commitPending & retiring prior transport).
+      assertCandidateStillLiveAndOwned();
+
+      // (6) Promote staged candidate record to authoritative doc.servers[key].
+      if (stagedPending) {
+        const { replacedRecord } = await this.#configStore!.commitPending(
+          normalizedCompanyId!,
+          serverId,
+          mutationId,
+        );
+        stagedPending = false;
+        committedMutation = { mutationId, replacedRecord };
+      }
+
+      // (7) Post-commitPending final liveness & ownership recheck (BEFORE retiring prior transport).
+      assertCandidateStillLiveAndOwned();
     } catch (err: unknown) {
       entry.disconnecting = true;
-      for (const toolName of entry.registeredToolNames) {
-        if (normalizedCompanyId !== null) {
-          this.#mcpGateway.unregisterCompanyToolIfTokenMatches(
-            normalizedCompanyId,
-            toolName,
-            entry.bindingToken,
-          );
-        } else {
-          this.#mcpGateway.unregisterTool(toolName);
-        }
-      }
-      entry.registeredToolNames = [];
-      entry.tools = [];
 
-      if (transport !== undefined) {
-        await transport.close().catch(() => {});
+      if (liveSwapped) {
+        for (const toolName of entry.registeredToolNames) {
+          if (normalizedCompanyId !== null) {
+            this.#mcpGateway.unregisterCompanyToolIfTokenMatches(
+              normalizedCompanyId,
+              toolName,
+              entry.bindingToken,
+            );
+          } else {
+            this.#mcpGateway.unregisterTool(toolName);
+          }
+        }
+        entry.registeredToolNames = [];
+        entry.registeredToolDefs = [];
+        entry.tools = [];
+
+        const currentMapEntry = this.#servers.get(serverKey);
+        if (
+          swappedPreviousEntry !== undefined &&
+          previousSnapshot !== undefined &&
+          (currentMapEntry === entry || currentMapEntry === swappedPreviousEntry)
+        ) {
+          const priorTransportAlive =
+            !swappedPreviousEntry.transportExited &&
+            swappedPreviousEntry.transport !== undefined &&
+            !(
+              swappedPreviousEntry.transport instanceof StdioMcpTransport &&
+              swappedPreviousEntry.transport.hasExited
+            );
+          if (priorTransportAlive) {
+            const restoredToolNames: string[] = [];
+            const restoredToolDefs: ManagedMcpToolDefinition<Record<string, unknown>>[] = [];
+            for (const toolDef of previousSnapshot.registeredToolDefs) {
+              if (swappedPreviousEntry.companyId !== null) {
+                const existingToken = this.#mcpGateway.getCompanyToolBindingToken(
+                  swappedPreviousEntry.companyId,
+                  toolDef.name,
+                );
+                if (
+                  !this.#mcpGateway.hasScopedCompanyTool(
+                    swappedPreviousEntry.companyId,
+                    toolDef.name,
+                  ) ||
+                  existingToken === swappedPreviousEntry.bindingToken ||
+                  existingToken === entry.bindingToken
+                ) {
+                  this.#mcpGateway.replaceCompanyTool(swappedPreviousEntry.companyId, toolDef);
+                  restoredToolNames.push(toolDef.name);
+                  restoredToolDefs.push(toolDef);
+                }
+              } else {
+                this.#mcpGateway.replaceTool(toolDef);
+                restoredToolNames.push(toolDef.name);
+                restoredToolDefs.push(toolDef);
+              }
+            }
+            const restoredNameSet = new Set(restoredToolNames);
+            swappedPreviousEntry.tools = previousSnapshot.tools.filter((tool) =>
+              restoredNameSet.has(tool.name),
+            );
+            swappedPreviousEntry.registeredToolNames = restoredToolNames;
+            swappedPreviousEntry.registeredToolDefs = restoredToolDefs;
+            swappedPreviousEntry.status = previousSnapshot.status;
+            swappedPreviousEntry.lastError = previousSnapshot.lastError;
+            swappedPreviousEntry.connectedAtIso = previousSnapshot.connectedAtIso;
+            swappedPreviousEntry.disconnecting = false;
+            this.#servers.set(serverKey, swappedPreviousEntry);
+          } else {
+            swappedPreviousEntry.tools = [];
+            swappedPreviousEntry.registeredToolNames = [];
+            swappedPreviousEntry.registeredToolDefs = [];
+            swappedPreviousEntry.transport = undefined;
+            swappedPreviousEntry.status = 'error';
+            swappedPreviousEntry.disconnecting = false;
+            this.#servers.set(serverKey, swappedPreviousEntry);
+          }
+        } else if (currentMapEntry === entry) {
+          this.#servers.delete(serverKey);
+        }
+      } else {
+        if (this.#servers.get(serverKey) === entry) {
+          this.#servers.delete(serverKey);
+        }
+        for (const toolName of entry.registeredToolNames) {
+          if (normalizedCompanyId !== null) {
+            this.#mcpGateway.unregisterCompanyToolIfTokenMatches(
+              normalizedCompanyId,
+              toolName,
+              entry.bindingToken,
+            );
+          } else {
+            this.#mcpGateway.unregisterTool(toolName);
+          }
+        }
+        entry.registeredToolNames = [];
+        entry.registeredToolDefs = [];
+        entry.tools = [];
       }
-      entry.transport = undefined;
-      entry.status = 'error';
-      entry.connectedAtIso = null;
-      entry.lastError = err instanceof Error ? err.message : 'Failed to connect External MCP server';
-      entry.disconnecting = false;
+
+      try {
+        if (this.#configStore !== undefined && normalizedCompanyId !== null) {
+          if (committedMutation !== undefined) {
+            await this.#configStore.rollbackMutation(
+              normalizedCompanyId,
+              serverId,
+              committedMutation.mutationId,
+              committedMutation.replacedRecord,
+            );
+          } else if (stagedPending) {
+            await this.#configStore.discardPending(normalizedCompanyId, serverId, mutationId);
+          }
+        }
+      } catch {
+        // Preserve primary error while ensuring failed candidate transport is still closed.
+      } finally {
+        if (transport !== undefined) {
+          await transport.close().catch(() => {});
+        }
+        entry.transport = undefined;
+        entry.status = 'error';
+        entry.connectedAtIso = null;
+        entry.lastError =
+          err instanceof Error ? err.message : 'Failed to connect External MCP server';
+        entry.disconnecting = false;
+      }
 
       throw err;
     }
+
+    // Activation fence committed cleanly: now finalize teardown of the replaced entry & transport.
+    if (swappedPreviousEntry !== undefined) {
+      swappedPreviousEntry.disconnecting = true;
+      swappedPreviousEntry.registeredToolNames = [];
+      swappedPreviousEntry.registeredToolDefs = [];
+      swappedPreviousEntry.tools = [];
+      const replacedTransportToClose = swappedPreviousEntry.transport;
+      swappedPreviousEntry.transport = undefined;
+      swappedPreviousEntry.status = 'disconnected';
+      if (replacedTransportToClose !== undefined) {
+        await replacedTransportToClose.close().catch(() => {});
+      }
+    }
+
+    return this.#toServerView(entry);
   }
 
   async disconnectServer(
@@ -1778,12 +2493,617 @@ export class ExternalMcpManager {
     if (typeof serverId !== 'string') {
       return { removedToolsCount: 0 };
     }
-    const entry = this.#getOwnedEntry(serverId, normalizedCompanyId);
-    if (entry === undefined) {
-      return { removedToolsCount: 0 };
+    const serverKey = buildServerKey(serverId, normalizedCompanyId);
+    return await this.#withServerLifecycleLock(serverKey, async () => {
+      const entry = this.#getOwnedEntry(serverId, normalizedCompanyId);
+      const result =
+        entry !== undefined
+          ? await this.#disconnectServerByKey(buildServerKey(entry.serverId, entry.companyId))
+          : { removedToolsCount: 0 };
+
+      if (
+        normalizedCompanyId !== null &&
+        this.#configStore !== undefined &&
+        SERVER_ID_PATTERN.test(serverId) &&
+        COMPANY_ID_SEGMENT_PATTERN.test(normalizedCompanyId) &&
+        !WINDOWS_RESERVED_DEVICE_NAMES.test(normalizedCompanyId)
+      ) {
+        await this.#configStore.remove(normalizedCompanyId, serverId);
+      }
+
+      return result;
+    });
+  }
+
+  /**
+   * Reconnects an existing tenant-owned External MCP server (from live state or persisted config),
+   * tearing down any stale transport, rotating `bindingToken`, and re-registering tools cleanly.
+   */
+  async reconnectServer(
+    serverId: string,
+    companyId: string,
+    options: ReconnectExternalMcpServerOptions = {},
+  ): Promise<ExternalMcpServerView> {
+    const validServerId = validateServerId(serverId);
+    const normalizedCompanyId = normalizeOptionalCompanyId(companyId);
+    if (normalizedCompanyId === null) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        'External MCP reconnect requires a non-empty companyId',
+        { serverId: validServerId },
+      );
+    }
+    const serverKey = buildServerKey(validServerId, normalizedCompanyId);
+    return await this.#withServerLifecycleLock(serverKey, async () => {
+      const liveEntry = this.#getOwnedEntry(validServerId, normalizedCompanyId);
+      const persistedRecord =
+        this.#configStore !== undefined
+          ? await this.#configStore.get(normalizedCompanyId, validServerId)
+          : undefined;
+
+      const exists = persistedRecord !== undefined || liveEntry !== undefined;
+      const resolvedTransport =
+        persistedRecord !== undefined ? persistedRecord.transport : liveEntry?.transportKind;
+      const resolvedPreset =
+        persistedRecord !== undefined ? persistedRecord.preset : liveEntry?.preset;
+      const resolvedRequiresRawStdio =
+        exists && resolvedTransport === 'stdio' && resolvedPreset !== 'playwright-browser';
+
+      if (options.authorizeResolvedTarget !== undefined) {
+        await options.authorizeResolvedTarget({
+          exists,
+          ...(resolvedTransport !== undefined ? { transport: resolvedTransport } : {}),
+          ...(resolvedPreset !== undefined ? { preset: resolvedPreset } : {}),
+          requiresRawStdio: resolvedRequiresRawStdio,
+        });
+      }
+
+      if (liveEntry === undefined && persistedRecord === undefined) {
+        throw new OpcError(
+          'NOT_FOUND_OR_FORBIDDEN',
+          `External MCP server "${validServerId}" not found`,
+          { serverId: validServerId },
+        );
+      }
+
+      if (
+        options.enforceRawStdioGuard === true &&
+        resolvedRequiresRawStdio &&
+        !(
+          options.trustedRawStdioCompanyId !== undefined &&
+          normalizedCompanyId === options.trustedRawStdioCompanyId
+        )
+      ) {
+        throw new OpcError(
+          'FORBIDDEN',
+          'Raw stdio external MCP servers are disabled for this company (host-trusted single-tenant boundary required)',
+        );
+      }
+
+      const persistedRedactedEnvKeys =
+        persistedRecord !== undefined && persistedRecord.transport === 'stdio'
+          ? (persistedRecord.redactedEnvKeys ?? [])
+          : liveEntry !== undefined && liveEntry.transportKind === 'stdio'
+            ? liveEntry.redactedCredentialKeys.filter((k) => k !== 'args')
+            : [];
+      const persistedRedactedArgsCount =
+        persistedRecord !== undefined && persistedRecord.transport === 'stdio'
+          ? (persistedRecord.redactedArgsCount ?? 0)
+          : liveEntry !== undefined && liveEntry.transportKind === 'stdio'
+            ? liveEntry.redactedArgsCount
+            : 0;
+      const persistedRedactedHeaderKeys =
+        persistedRecord !== undefined && persistedRecord.transport === 'http'
+          ? (persistedRecord.redactedHeaderKeys ?? [])
+          : liveEntry !== undefined && liveEntry.transportKind === 'http'
+            ? liveEntry.redactedCredentialKeys
+            : [];
+
+      const redactedKeys: readonly string[] =
+        resolvedTransport === 'stdio'
+          ? [
+              ...persistedRedactedEnvKeys,
+              ...(persistedRedactedArgsCount > 0 ? ['args'] : []),
+            ].sort((a, b) => a.localeCompare(b))
+          : [...persistedRedactedHeaderKeys];
+
+      const baseConfig =
+        persistedRecord !== undefined
+          ? persistedRecordToExternalMcpServerConfig(persistedRecord)
+          : (liveEntry?.reconnectConfig ?? liveEntry?.sanitizedBaseConfig);
+      if (baseConfig === undefined) {
+        throw new OpcError(
+          'NOT_FOUND_OR_FORBIDDEN',
+          `External MCP server "${validServerId}" has no reconnectable configuration`,
+          { serverId: validServerId },
+        );
+      }
+
+      let targetConfig: ExternalMcpServerConfig = baseConfig;
+
+      if (baseConfig.transport === 'stdio') {
+        if (options.headers !== undefined || options.url !== undefined) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            `HTTP credential overrides are not valid when reconnecting stdio server "${validServerId}"`,
+            { serverId: validServerId },
+          );
+        }
+
+        const missingKeys: string[] = [];
+        let mergedArgs: readonly string[] | undefined = baseConfig.args;
+        let mergedEnv: Readonly<Record<string, string>> | undefined = baseConfig.env;
+
+        if (options.args !== undefined) {
+          if (!Array.isArray(options.args)) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              'Reconnect stdio args override must be an array of strings',
+            );
+          }
+          const validatedOverrideArgs = options.args.map((arg, idx) =>
+            validateSpawnArg(arg, `MCP reconnect args[${idx}]`),
+          );
+          if (
+            baseConfig.preset === 'playwright-browser' &&
+            validatedOverrideArgs.length > 0 &&
+            !isPersistablePlaywrightBrowserArgs(validatedOverrideArgs, {
+              companyId: normalizedCompanyId,
+              ...(baseConfig.profileDir !== undefined
+                ? { profileDir: baseConfig.profileDir }
+                : {}),
+              browserProfilesBaseDir: this.#browserProfilesBaseDir,
+            })
+          ) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              `External MCP server "${validServerId}" playwright-browser preset does not permit non-allowlisted stdio args`,
+              { serverId: validServerId },
+            );
+          }
+          mergedArgs = validatedOverrideArgs;
+        }
+
+        if (persistedRedactedArgsCount > 0) {
+          if (options.args === undefined || options.args.length === 0) {
+            missingKeys.push('args');
+          }
+        }
+
+        if (options.env !== undefined) {
+          const validatedOverrideEnv: Record<string, string> = {};
+          for (const key of Object.getOwnPropertyNames(options.env)) {
+            if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+              throw new OpcError(
+                'VALIDATION_ERROR',
+                `Forbidden reserved key "${key}" in reconnect stdio env`,
+              );
+            }
+            const val = options.env[key];
+            if (typeof val !== 'string') {
+              throw new OpcError(
+                'VALIDATION_ERROR',
+                `Non-string value for key "${key}" in reconnect stdio env`,
+              );
+            }
+            validatedOverrideEnv[key] = val;
+          }
+          mergedEnv = {
+            ...(baseConfig.env ?? {}),
+            ...validatedOverrideEnv,
+          };
+        }
+
+        for (const reqEnvKey of persistedRedactedEnvKeys) {
+          if (
+            options.env === undefined ||
+            !Object.prototype.hasOwnProperty.call(options.env, reqEnvKey)
+          ) {
+            missingKeys.push(reqEnvKey);
+          }
+        }
+
+        if (
+          missingKeys.length > 0 ||
+          ((persistedRecord?.requiresCredentials === true || redactedKeys.length > 0) &&
+            options.args === undefined &&
+            options.env === undefined)
+        ) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            `External MCP server "${validServerId}" requires fresh operator credentials to reconnect`,
+            {
+              serverId: validServerId,
+              redactedKeys:
+                missingKeys.length > 0
+                  ? missingKeys.sort((a, b) => a.localeCompare(b))
+                  : redactedKeys,
+            },
+          );
+        }
+
+        targetConfig = {
+          ...baseConfig,
+          ...(mergedArgs !== undefined ? { args: [...mergedArgs] } : {}),
+          ...(mergedEnv !== undefined ? { env: { ...mergedEnv } } : {}),
+        };
+      } else {
+        if (options.args !== undefined || options.env !== undefined) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            `Stdio credential overrides are not valid when reconnecting HTTP server "${validServerId}"`,
+            { serverId: validServerId },
+          );
+        }
+
+        const missingKeys: string[] = [];
+        let mergedUrl = baseConfig.url;
+        let mergedHeaders: Record<string, string> | undefined =
+          baseConfig.headers !== undefined ? { ...baseConfig.headers } : undefined;
+
+        const requiredUrlMarkers = persistedRedactedHeaderKeys.filter(
+          (k) => k === 'url:userinfo' || k === 'url:query' || k === 'url:fragment',
+        );
+        const requiredHeaderNames = persistedRedactedHeaderKeys.filter(
+          (k) => k !== 'url:userinfo' && k !== 'url:query' && k !== 'url:fragment',
+        );
+
+        if (options.url !== undefined) {
+          const parsedOverrideUrl = parseHttpUrlPartsForReconnect(options.url);
+          const parsedBaseUrl = parseHttpUrlPartsForReconnect(baseConfig.url);
+          if (parsedOverrideUrl.canonicalBaseUrl !== parsedBaseUrl.canonicalBaseUrl) {
+            throw new OpcError(
+              'VALIDATION_ERROR',
+              `Reconnect URL override for External MCP server "${validServerId}" must match the persisted endpoint origin and path`,
+              { serverId: validServerId },
+            );
+          }
+          if (requiredUrlMarkers.includes('url:userinfo') && !parsedOverrideUrl.hadUserinfo) {
+            missingKeys.push('url:userinfo');
+          }
+          if (requiredUrlMarkers.includes('url:query') && !parsedOverrideUrl.hadQuery) {
+            missingKeys.push('url:query');
+          }
+          if (requiredUrlMarkers.includes('url:fragment') && !parsedOverrideUrl.hadFragment) {
+            missingKeys.push('url:fragment');
+          }
+          mergedUrl = options.url.trim();
+        } else if (requiredUrlMarkers.length > 0) {
+          missingKeys.push(...requiredUrlMarkers);
+        }
+
+        const suppliedHeaderLowerKeys = new Set<string>();
+        if (options.headers !== undefined) {
+          const nextHeaders: Record<string, string> = mergedHeaders ?? {};
+          for (const key of Object.getOwnPropertyNames(options.headers)) {
+            if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+              throw new OpcError(
+                'VALIDATION_ERROR',
+                `Forbidden reserved key "${key}" in reconnect HTTP headers`,
+              );
+            }
+            const val = options.headers[key];
+            if (typeof val !== 'string') {
+              throw new OpcError(
+                'VALIDATION_ERROR',
+                `Non-string value for key "${key}" in reconnect HTTP headers`,
+              );
+            }
+            const lowerKey = key.toLowerCase();
+            for (const existingKey of Object.keys(nextHeaders)) {
+              if (existingKey !== key && existingKey.toLowerCase() === lowerKey) {
+                delete nextHeaders[existingKey];
+              }
+            }
+            nextHeaders[key] = val;
+            suppliedHeaderLowerKeys.add(lowerKey);
+          }
+          mergedHeaders = nextHeaders;
+        }
+
+        for (const reqHeader of requiredHeaderNames) {
+          if (!suppliedHeaderLowerKeys.has(reqHeader.toLowerCase())) {
+            missingKeys.push(reqHeader);
+          }
+        }
+
+        if (
+          missingKeys.length > 0 ||
+          ((persistedRecord?.requiresCredentials === true || redactedKeys.length > 0) &&
+            options.headers === undefined &&
+            options.url === undefined)
+        ) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            `External MCP server "${validServerId}" requires fresh operator credentials to reconnect`,
+            {
+              serverId: validServerId,
+              redactedKeys:
+                missingKeys.length > 0
+                  ? missingKeys.sort((a, b) => a.localeCompare(b))
+                  : redactedKeys,
+            },
+          );
+        }
+
+        targetConfig = {
+          ...baseConfig,
+          url: mergedUrl,
+          ...(mergedHeaders !== undefined ? { headers: { ...mergedHeaders } } : {}),
+        };
+      }
+
+      if (targetConfig.transport === 'stdio' && targetConfig.profileDir !== undefined) {
+        validateProfileDirWithinTenantBase(
+          targetConfig.profileDir,
+          this.#browserProfilesBaseDir,
+          normalizedCompanyId,
+        );
+      }
+
+      const hasReconnectOverrides =
+        options.args !== undefined ||
+        options.env !== undefined ||
+        options.headers !== undefined ||
+        options.url !== undefined;
+
+      return await this.#connectServerUnlocked(
+        targetConfig,
+        normalizedCompanyId,
+        validServerId,
+        serverKey,
+        {
+          // Persist inside commitActivation (under any activation fence) whenever no saved record
+          // exists yet OR reconnect overrides may update sanitized config / redaction metadata
+          // (e.g., requiresCredentials, redactedHeaderKeys, redactedEnvKeys, redactedArgsCount),
+          // while skipping redundant writes on override-free reconnects.
+          persist: persistedRecord === undefined || hasReconnectOverrides,
+          ...(options.runActivationUnderFence !== undefined
+            ? { runActivationUnderFence: options.runActivationUnderFence }
+            : {}),
+        },
+      );
+    });
+  }
+
+  /**
+   * Hydrates persisted tenant-scoped External MCP servers from `configStore`, enforcing tenant
+   * eligibility (`allowedCompanyIds` / `isCompanyAllowed`), single-tenant raw stdio boundary
+   * (`trustedRawStdioCompanyId`), credential redaction fail-closed skips, `profileDir` bounds,
+   * and per-server lifecycle locking with fresh persisted-record verification before handshaking.
+   */
+  async hydratePersistedServers(
+    params: HydratePersistedExternalMcpServersParams = {},
+  ): Promise<HydratePersistedExternalMcpServersResult> {
+    if (this.#configStore === undefined) {
+      return { hydrated: [], skipped: [] };
     }
 
-    return this.#disconnectServerByKey(buildServerKey(entry.serverId, entry.companyId));
+    const records = await this.#configStore.loadAll();
+    const hydrated: Array<{
+      readonly companyId: string;
+      readonly serverId: string;
+      readonly toolCount: number;
+    }> = [];
+    const skipped: Array<{
+      readonly companyId: string;
+      readonly serverId: string;
+      readonly reason: string;
+    }> = [];
+
+    for (const snapshot of records) {
+      const normalizedCompanyId = normalizeOptionalCompanyId(snapshot.companyId);
+      if (normalizedCompanyId === null) {
+        skipped.push({
+          companyId: snapshot.companyId,
+          serverId: snapshot.serverId,
+          reason: 'invalid empty companyId in persisted server configuration',
+        });
+        continue;
+      }
+      const validServerId = validateServerId(snapshot.serverId);
+      const serverKey = buildServerKey(validServerId, normalizedCompanyId);
+
+      const preExisting = this.#getOwnedEntry(validServerId, normalizedCompanyId);
+      if (preExisting !== undefined && preExisting.status === 'connected') {
+        skipped.push({
+          companyId: normalizedCompanyId,
+          serverId: validServerId,
+          reason: 'already connected',
+        });
+        continue;
+      }
+
+      if (
+        params.allowedCompanyIds !== undefined &&
+        !params.allowedCompanyIds.has(normalizedCompanyId)
+      ) {
+        skipped.push({
+          companyId: normalizedCompanyId,
+          serverId: validServerId,
+          reason: 'companyId is not in allowedCompanyIds',
+        });
+        continue;
+      }
+
+      if (params.isCompanyAllowed !== undefined) {
+        let allowed = false;
+        try {
+          allowed = Boolean(await params.isCompanyAllowed(normalizedCompanyId));
+        } catch {
+          skipped.push({
+            companyId: normalizedCompanyId,
+            serverId: validServerId,
+            reason: 'company eligibility check failed',
+          });
+          continue;
+        }
+        if (!allowed) {
+          skipped.push({
+            companyId: normalizedCompanyId,
+            serverId: validServerId,
+            reason: 'company is missing, stopped, or not permitted',
+          });
+          continue;
+        }
+      }
+
+      const snapshotIsRawStdio =
+        snapshot.transport === 'stdio' && snapshot.preset !== 'playwright-browser';
+      if (
+        snapshotIsRawStdio &&
+        !(
+          params.trustedRawStdioCompanyId !== undefined &&
+          normalizedCompanyId === params.trustedRawStdioCompanyId
+        )
+      ) {
+        skipped.push({
+          companyId: normalizedCompanyId,
+          serverId: validServerId,
+          reason:
+            'raw stdio external MCP server disabled for company (host-trusted single-tenant boundary required)',
+        });
+        continue;
+      }
+
+      if (snapshot.requiresCredentials) {
+        skipped.push({
+          companyId: normalizedCompanyId,
+          serverId: validServerId,
+          reason:
+            'persisted server configuration has redacted credentials and requires fresh operator credentials',
+        });
+        continue;
+      }
+
+      await this.#withServerLifecycleLock(serverKey, async () => {
+        const existing = this.#getOwnedEntry(validServerId, normalizedCompanyId);
+        if (existing !== undefined && existing.status === 'connected') {
+          skipped.push({
+            companyId: normalizedCompanyId,
+            serverId: validServerId,
+            reason: 'already connected',
+          });
+          return;
+        }
+
+        // Re-read the live persisted record while holding the per-server lifecycle lock so a
+        // concurrent disconnect/delete or replacement can never be overwritten from a stale snapshot.
+        const current = await this.#configStore!.get(normalizedCompanyId, validServerId);
+        if (current === undefined) {
+          skipped.push({
+            companyId: normalizedCompanyId,
+            serverId: validServerId,
+            reason: 'persisted server configuration was removed before hydration',
+          });
+          return;
+        }
+        if (
+          current.updatedAtIso !== snapshot.updatedAtIso ||
+          !arePersistedRecordsEqual(current, snapshot)
+        ) {
+          skipped.push({
+            companyId: normalizedCompanyId,
+            serverId: validServerId,
+            reason: 'persisted server configuration was replaced before hydration',
+          });
+          return;
+        }
+
+        const isRawStdio =
+          current.transport === 'stdio' && current.preset !== 'playwright-browser';
+        if (
+          isRawStdio &&
+          !(
+            params.trustedRawStdioCompanyId !== undefined &&
+            normalizedCompanyId === params.trustedRawStdioCompanyId
+          )
+        ) {
+          skipped.push({
+            companyId: normalizedCompanyId,
+            serverId: validServerId,
+            reason:
+              'raw stdio external MCP server disabled for company (host-trusted single-tenant boundary required)',
+          });
+          return;
+        }
+
+        if (current.requiresCredentials) {
+          skipped.push({
+            companyId: normalizedCompanyId,
+            serverId: validServerId,
+            reason:
+              'persisted server configuration has redacted credentials and requires fresh operator credentials',
+          });
+          return;
+        }
+
+        if (params.isCompanyAllowed !== undefined) {
+          let allowed = false;
+          try {
+            allowed = Boolean(await params.isCompanyAllowed(normalizedCompanyId));
+          } catch {
+            skipped.push({
+              companyId: normalizedCompanyId,
+              serverId: validServerId,
+              reason: 'company eligibility check failed',
+            });
+            return;
+          }
+          if (!allowed) {
+            skipped.push({
+              companyId: normalizedCompanyId,
+              serverId: validServerId,
+              reason: 'company is missing, stopped, or not permitted',
+            });
+            return;
+          }
+        }
+
+        if (current.transport === 'stdio' && current.profileDir !== undefined) {
+          validateProfileDirWithinTenantBase(
+            current.profileDir,
+            this.#browserProfilesBaseDir,
+            normalizedCompanyId,
+          );
+        }
+
+        try {
+          const connected = await this.#connectServerUnlocked(
+            persistedRecordToExternalMcpServerConfig(current),
+            normalizedCompanyId,
+            validServerId,
+            serverKey,
+            {
+              persist: false,
+              ...(params.runActivationUnderFence !== undefined
+                ? {
+                    runActivationUnderFence: async (commitActivation) =>
+                      await params.runActivationUnderFence!(
+                        normalizedCompanyId,
+                        validServerId,
+                        commitActivation,
+                      ),
+                  }
+                : {}),
+            },
+          );
+          hydrated.push({
+            companyId: normalizedCompanyId,
+            serverId: connected.serverId,
+            toolCount: connected.toolCount,
+          });
+        } catch (err: unknown) {
+          skipped.push({
+            companyId: normalizedCompanyId,
+            serverId: validServerId,
+            reason: err instanceof Error ? err.message : 'connection failed',
+          });
+        }
+      });
+    }
+
+    return { hydrated, skipped };
   }
 
   async openBrowserLoginUrl(
@@ -1900,6 +3220,7 @@ export class ExternalMcpManager {
       }
     }
     entry.registeredToolNames = [];
+    entry.registeredToolDefs = [];
     entry.tools = [];
 
     const transport = entry.transport;

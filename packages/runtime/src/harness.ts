@@ -74,6 +74,7 @@ export interface KernelClaimStepInput {
   readonly stepId: StepId;
   readonly idempotencyKey: string;
   readonly leaseTtlMs?: number;
+  readonly claimMode?: 'execution' | 'pre_claim_setup' | undefined;
   readonly expectedPlanVersion?: number | undefined;
   readonly expectedStepVersion?: number | undefined;
 }
@@ -136,6 +137,7 @@ export interface KernelHeartbeatInput {
   readonly fencingEpoch: number;
   readonly idempotencyKey: string;
   readonly leaseTtlMs?: number;
+  readonly markExecutionStarted?: boolean | undefined;
 }
 
 export interface KernelHeartbeatResult {
@@ -625,6 +627,7 @@ export interface HarnessExecuteStepInput {
   };
   readonly artifactLogicalId?: string;
   readonly signal?: AbortSignal;
+  readonly onBeforeExecutionHandoff?: ((claim: KernelClaimStepResult) => Promise<void>) | undefined;
 }
 
 /**
@@ -1091,16 +1094,30 @@ export class AgentHarness {
         input.profileSelectionBudgetMicroUsd ?? input.remainingBudgetMicroUsd,
     });
 
+    let executionHandoffCompleted = false;
+    const invokeExecutionHandoffOnce = async (claimed: KernelClaimStepResult): Promise<void> => {
+      if (executionHandoffCompleted) {
+        return;
+      }
+      executionHandoffCompleted = true;
+      await input.onBeforeExecutionHandoff?.(claimed);
+    };
+
     if (claim.executionTier === 'T0') {
-      return await this.#executeT0Step(input, claim, checkpointState);
+      return await this.#executeT0Step(input, claim, checkpointState, invokeExecutionHandoffOnce);
     }
+
+    const selectedModelId = profileSelection.profile.modelId!;
+    const selectedModelCaps = this.#resolveLiveModelCapabilities(selectedModelId);
+    await invokeExecutionHandoffOnce(claim);
 
     return await this.#executeModelLoopStep(
       input,
       claim,
       checkpointState,
       loopDetector,
-      profileSelection.profile.modelId!,
+      selectedModelId,
+      selectedModelCaps,
     );
   }
 
@@ -1108,6 +1125,7 @@ export class AgentHarness {
     input: HarnessExecuteStepInput,
     claim: KernelClaimStepResult,
     checkpointState: HarnessCheckpointState,
+    onBeforeExecutionHandoff: (claim: KernelClaimStepResult) => Promise<void>,
   ): Promise<HarnessExecutionResult> {
     const { toolName, toolArgs } = resolveT0ToolRequest(claim);
     const tools = await this.#mcpGateway.listTools();
@@ -1141,6 +1159,8 @@ export class AgentHarness {
         { stepId: claim.stepId, toolName },
       );
     }
+
+    await onBeforeExecutionHandoff(claim);
 
     const logicalId = input.artifactLogicalId ?? `step-${claim.stepId}-output`;
     let totalToolCost = BigInt(checkpointState.totalToolCostMicroUsd);
@@ -2769,10 +2789,10 @@ export class AgentHarness {
     initialState: HarnessCheckpointState,
     loopDetector: LoopDetector,
     modelId: string,
+    selectedModelCaps: ModelCapabilities,
   ): Promise<HarnessExecutionResult> {
     const maxIterations = input.maxIterations ?? DEFAULT_MAX_ITERATIONS;
     const maxRepairRetries = input.maxRepairRetries ?? DEFAULT_MAX_REPAIR_RETRIES;
-    const selectedModelCaps = this.#resolveLiveModelCapabilities(modelId);
     const maxContextTokens = input.maxContextTokens ?? selectedModelCaps.maxContextTokens;
     const outputReserveTokens = Math.min(
       input.outputReserveTokens ?? DEFAULT_OUTPUT_RESERVE_TOKENS,

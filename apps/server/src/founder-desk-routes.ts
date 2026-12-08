@@ -5711,7 +5711,17 @@ async function filterAndProjectDiagnosticSourcesInTx(
   app.post('/api/founder-desk/normalize-proposal', async (request, reply) => {
     const auth = await authenticateBearerRequest(pool, request);
     if (auth.kind !== 'human') {
-      throw new OpcError('FORBIDDEN', 'Founder Desk proposal normalization requires a human principal');
+      const denyReason = 'Founder Desk proposal normalization requires a human principal';
+      await bus.recordDeniedAudit({
+        companyId: auth.companyId,
+        principalId: auth.principalId,
+        operation: 'QueryAuthorizedView',
+        targetType: 'company',
+        targetId: auth.companyId,
+        reason: denyReason,
+        metadata: { route: 'POST /api/founder-desk/normalize-proposal', actorKind: auth.kind },
+      });
+      throw new OpcError('FORBIDDEN', denyReason);
     }
 
     const body = parseWithZod(
@@ -5772,7 +5782,17 @@ async function filterAndProjectDiagnosticSourcesInTx(
   app.post('/api/founder-desk/chat', async (request, reply) => {
     const auth = await authenticateBearerRequest(pool, request);
     if (auth.kind !== 'human') {
-      throw new OpcError('FORBIDDEN', 'Founder Desk chat is restricted to human principals');
+      const denyReason = 'Founder Desk chat is restricted to human principals';
+      await bus.recordDeniedAudit({
+        companyId: auth.companyId,
+        principalId: auth.principalId,
+        operation: 'QueryAuthorizedView',
+        targetType: 'company',
+        targetId: auth.companyId,
+        reason: denyReason,
+        metadata: { route: 'POST /api/founder-desk/chat', actorKind: auth.kind },
+      });
+      throw new OpcError('FORBIDDEN', denyReason);
     }
 
     const body = parseWithZod(

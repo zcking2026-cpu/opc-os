@@ -4157,7 +4157,19 @@ export function registerFounderThreadsRoutes(
   app.post('/api/founder-desk/tasks/:id/replan', async (request, reply) => {
     const auth = await authenticateBearerRequest(pool, request);
     if (auth.kind !== 'human') {
-      throw new OpcError('FORBIDDEN', 'Task replanning is restricted to human principals');
+      const denyReason = 'Task replanning is restricted to human principals';
+      await bus.recordDeniedAudit({
+        companyId: auth.companyId,
+        principalId: auth.principalId,
+        operation: 'RouteOrgRequest',
+        targetType: 'task',
+        targetId: typeof (request.params as { id?: unknown })?.id === 'string'
+          ? (request.params as { id: string }).id
+          : null,
+        reason: denyReason,
+        metadata: { route: 'POST /api/founder-desk/tasks/:id/replan', actorKind: auth.kind },
+      });
+      throw new OpcError('FORBIDDEN', denyReason);
     }
 
     const params = parseWithZod(UUID_PARAM_SCHEMA, request.params, 'task id param');
@@ -5548,7 +5560,19 @@ export function registerFounderThreadsRoutes(
   app.post('/api/founder-desk/tasks/:id/pause', async (request, reply) => {
     const auth = await authenticateBearerRequest(pool, request);
     if (auth.kind !== 'human') {
-      throw new OpcError('FORBIDDEN', 'Task pause is restricted to human principals');
+      const denyReason = 'Task pause is restricted to human principals';
+      await bus.recordDeniedAudit({
+        companyId: auth.companyId,
+        principalId: auth.principalId,
+        operation: 'TransitionTask',
+        targetType: 'task',
+        targetId: typeof (request.params as { id?: unknown })?.id === 'string'
+          ? (request.params as { id: string }).id
+          : null,
+        reason: denyReason,
+        metadata: { route: 'POST /api/founder-desk/tasks/:id/pause', actorKind: auth.kind },
+      });
+      throw new OpcError('FORBIDDEN', denyReason);
     }
 
     const params = parseWithZod(UUID_PARAM_SCHEMA, request.params, 'task id param');
@@ -5589,7 +5613,19 @@ export function registerFounderThreadsRoutes(
   app.post('/api/founder-desk/tasks/:id/resume', async (request, reply) => {
     const auth = await authenticateBearerRequest(pool, request);
     if (auth.kind !== 'human') {
-      throw new OpcError('FORBIDDEN', 'Task resume is restricted to human principals');
+      const denyReason = 'Task resume is restricted to human principals';
+      await bus.recordDeniedAudit({
+        companyId: auth.companyId,
+        principalId: auth.principalId,
+        operation: 'TransitionTask',
+        targetType: 'task',
+        targetId: typeof (request.params as { id?: unknown })?.id === 'string'
+          ? (request.params as { id: string }).id
+          : null,
+        reason: denyReason,
+        metadata: { route: 'POST /api/founder-desk/tasks/:id/resume', actorKind: auth.kind },
+      });
+      throw new OpcError('FORBIDDEN', denyReason);
     }
 
     const params = parseWithZod(UUID_PARAM_SCHEMA, request.params, 'task id param');
@@ -5629,7 +5665,19 @@ export function registerFounderThreadsRoutes(
   app.post('/api/founder-desk/tasks/:id/cancel', async (request, reply) => {
     const auth = await authenticateBearerRequest(pool, request);
     if (auth.kind !== 'human') {
-      throw new OpcError('FORBIDDEN', 'Task cancel is restricted to human principals');
+      const denyReason = 'Task cancel is restricted to human principals';
+      await bus.recordDeniedAudit({
+        companyId: auth.companyId,
+        principalId: auth.principalId,
+        operation: 'TransitionTask',
+        targetType: 'task',
+        targetId: typeof (request.params as { id?: unknown })?.id === 'string'
+          ? (request.params as { id: string }).id
+          : null,
+        reason: denyReason,
+        metadata: { route: 'POST /api/founder-desk/tasks/:id/cancel', actorKind: auth.kind },
+      });
+      throw new OpcError('FORBIDDEN', denyReason);
     }
 
     const params = parseWithZod(UUID_PARAM_SCHEMA, request.params, 'task id param');
@@ -5758,7 +5806,19 @@ export function registerFounderThreadsRoutes(
   app.post('/api/founder-desk/clarifications/:id/answer', async (request, reply) => {
     const auth = await authenticateBearerRequest(pool, request);
     if (auth.kind !== 'human') {
-      throw new OpcError('FORBIDDEN', 'Answering clarifications is restricted to human principals');
+      const denyReason = 'Answering clarifications is restricted to human principals';
+      await bus.recordDeniedAudit({
+        companyId: auth.companyId,
+        principalId: auth.principalId,
+        operation: 'RouteOrgRequest',
+        targetType: 'clarification_request',
+        targetId: typeof (request.params as { id?: unknown })?.id === 'string'
+          ? (request.params as { id: string }).id
+          : null,
+        reason: denyReason,
+        metadata: { route: 'POST /api/founder-desk/clarifications/:id/answer', actorKind: auth.kind },
+      });
+      throw new OpcError('FORBIDDEN', denyReason);
     }
 
     const params = parseWithZod(UUID_PARAM_SCHEMA, request.params, 'clarification id param');

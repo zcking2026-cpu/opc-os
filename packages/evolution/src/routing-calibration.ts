@@ -23,6 +23,7 @@ import {
 import type { LocalArtifactStore, SandboxRunRequest, SandboxRunResult, SandboxRunnerPort } from '@opc/gateway';
 import {
   CommandBus,
+  wasDeniedAuditRecorded,
   assertNonEmptyText,
   assertNonNegativePgInt32,
   assertNonNegativeSafeInt,
@@ -1259,7 +1260,7 @@ async function executeWithDeniedAudit<TResult>(
       deniedAuditEntry = entry;
     });
   } catch (error) {
-    if (deniedAuditEntry !== null) {
+    if (deniedAuditEntry !== null && !wasDeniedAuditRecorded(error)) {
       await bus.recordDeniedAudit(deniedAuditEntry);
     }
     throw error;

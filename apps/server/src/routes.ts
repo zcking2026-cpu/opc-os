@@ -1147,101 +1147,142 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
     const idempotencyKey = resolveIdempotencyKey(body.idempotencyKey, request);
 
     if (body.targetStatus === 'READY') {
-      const taskDispatchRes = await pool.query<{
-        readonly status: TaskStatus;
-        readonly dispatch_id: string | null;
-      }>(
-        `SELECT status, metadata_json->>'founderProposalDispatchId' AS dispatch_id
-         FROM opc.task
-         WHERE company_id = $1 AND id = $2`,
-        [auth.companyId, params.id],
-      );
-      const taskMetaRow = taskDispatchRes.rows[0];
-      if (
-        taskMetaRow !== undefined &&
-        taskMetaRow.status === 'DRAFT' &&
-        taskMetaRow.dispatch_id !== null &&
-        taskMetaRow.dispatch_id.trim().length > 0
-      ) {
-        const dispatchId = taskMetaRow.dispatch_id.trim();
-        const uuidPattern =
-          /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-        if (!uuidPattern.test(dispatchId)) {
-          throw new OpcError(
-            'INVALID_STATE_TRANSITION',
-            'Proposal attachments and thread must be bound before transitioning task to READY',
+      const targetTaskId = taskId(params.id);
+      await bus.preflightAuthorizeAndCheckReceipt<void>({
+        command: 'TransitionTask',
+        companyId: auth.companyId,
+        actorPrincipalId: auth.principalId,
+        skipReceiptCheck: true,
+        payload: {
+          preflight: 'check_founder_proposal_dispatch_binding',
+          taskId: targetTaskId,
+          targetStatus: 'READY',
+        },
+        preflightCheck: async (tx) => {
+          const taskDispatchRes = await tx.client.query<{
+            readonly status: TaskStatus;
+            readonly dispatch_id: string | null;
+          }>(
+            `SELECT status, metadata_json->>'founderProposalDispatchId' AS dispatch_id
+             FROM opc.task
+             WHERE company_id = $1 AND id = $2`,
+            [tx.companyId, targetTaskId],
           );
-        }
-        const tableCheck = await pool.query<{ readonly exists: string | null }>(
-          `SELECT to_regclass('opc.proposal_dispatch')::text AS exists`,
-        );
-        if (tableCheck.rows[0]?.exists === null || tableCheck.rows[0]?.exists === undefined) {
-          throw new OpcError(
-            'INVALID_STATE_TRANSITION',
-            'Proposal attachments and thread must be bound before transitioning task to READY',
-          );
-        }
-        const dispatchRes = await pool.query<{
-          readonly phase: string;
-          readonly task_id: string | null;
-        }>(
-          `SELECT phase, task_id
-           FROM opc.proposal_dispatch
-           WHERE company_id = $1 AND id = $2`,
-          [auth.companyId, dispatchId],
-        );
-        const dispatchRow = dispatchRes.rows[0];
-        if (
-          dispatchRow === undefined ||
-          dispatchRow.task_id !== params.id ||
-          (dispatchRow.phase !== 'BOUND' && dispatchRow.phase !== 'DISPATCHED')
-        ) {
-          throw new OpcError(
-            'INVALID_STATE_TRANSITION',
-            'Proposal attachments and thread must be bound before transitioning task to READY',
-          );
-        }
-      }
+          const taskMetaRow = taskDispatchRes.rows[0];
+          if (taskMetaRow === undefined) {
+            throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Task not found or access denied');
+          }
+          if (
+            taskMetaRow.status === 'DRAFT' &&
+            taskMetaRow.dispatch_id !== null &&
+            taskMetaRow.dispatch_id.trim().length > 0
+          ) {
+            const dispatchId = taskMetaRow.dispatch_id.trim();
+            const uuidPattern =
+              /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+            if (!uuidPattern.test(dispatchId)) {
+              throw new OpcError(
+                'INVALID_STATE_TRANSITION',
+                'Proposal attachments and thread must be bound before transitioning task to READY',
+              );
+            }
+            const tableCheck = await tx.client.query<{ readonly exists: string | null }>(
+              `SELECT to_regclass('opc.proposal_dispatch')::text AS exists`,
+            );
+            if (tableCheck.rows[0]?.exists === null || tableCheck.rows[0]?.exists === undefined) {
+              throw new OpcError(
+                'INVALID_STATE_TRANSITION',
+                'Proposal attachments and thread must be bound before transitioning task to READY',
+              );
+            }
+            const dispatchRes = await tx.client.query<{
+              readonly phase: string;
+              readonly task_id: string | null;
+            }>(
+              `SELECT phase, task_id
+               FROM opc.proposal_dispatch
+               WHERE company_id = $1 AND id = $2`,
+              [tx.companyId, dispatchId],
+            );
+            const dispatchRow = dispatchRes.rows[0];
+            if (
+              dispatchRow === undefined ||
+              dispatchRow.task_id !== params.id ||
+              (dispatchRow.phase !== 'BOUND' && dispatchRow.phase !== 'DISPATCHED')
+            ) {
+              throw new OpcError(
+                'INVALID_STATE_TRANSITION',
+                'Proposal attachments and thread must be bound before transitioning task to READY',
+              );
+            }
+          }
+        },
+      });
     }
 
     if (body.targetStatus === 'CANCELLED' || body.targetStatus === 'CANCELLING') {
       if (auth.kind !== 'human') {
-        throw new OpcError(
-          'FORBIDDEN',
-          'Task cancellation via transition API is restricted to human principals',
-        );
+        const denyReason = 'Task cancellation via transition API is restricted to human principals';
+        await bus.recordDeniedAudit({
+          companyId: auth.companyId,
+          principalId: auth.principalId,
+          operation: 'TransitionTask',
+          targetType: 'task',
+          targetId: params.id,
+          reason: denyReason,
+          metadata: {
+            route: 'POST /api/tasks/:id/transition',
+            targetStatus: body.targetStatus,
+            actorKind: auth.kind,
+          },
+        });
+        throw new OpcError('FORBIDDEN', denyReason);
       }
-      const cancelExec = await cancelTaskSafe(bus, {
-        companyId: auth.companyId,
-        actorPrincipalId: auth.principalId,
-        idempotencyKey,
-        taskId: taskId(params.id),
-        expectedVersion: body.expectedVersion,
-        reason: body.reason ?? 'Task cancelled via transition API',
-      });
-      return await reply.code(200).send({
-        ...cancelExec.result,
-        completedAt: null,
-        commandId: cancelExec.commandId,
-        replayed: cancelExec.replayed,
-      });
+      try {
+        const cancelExec = await cancelTaskSafe(bus, {
+          companyId: auth.companyId,
+          actorPrincipalId: auth.principalId,
+          idempotencyKey,
+          taskId: taskId(params.id),
+          expectedVersion: body.expectedVersion,
+          reason: body.reason ?? 'Task cancelled via transition API',
+        });
+        return await reply.code(200).send({
+          ...cancelExec.result,
+          completedAt: null,
+          commandId: cancelExec.commandId,
+          replayed: cancelExec.replayed,
+        });
+      } catch (error) {
+        if (error instanceof OpcError && error.code === 'NOT_FOUND_OR_FORBIDDEN') {
+          throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Task not found or access denied');
+        }
+        throw error;
+      }
     }
 
-    const execResult = await transitionTask(bus, {
-      companyId: auth.companyId,
-      actorPrincipalId: auth.principalId,
-      taskId: taskId(params.id),
-      targetStatus: body.targetStatus,
-      expectedVersion: body.expectedVersion,
-      idempotencyKey,
-      ...(body.reason !== undefined ? { reason: body.reason } : {}),
-    });
+    try {
+      const execResult = await transitionTask(bus, {
+        companyId: auth.companyId,
+        actorPrincipalId: auth.principalId,
+        taskId: taskId(params.id),
+        targetStatus: body.targetStatus,
+        expectedVersion: body.expectedVersion,
+        idempotencyKey,
+        ...(body.reason !== undefined ? { reason: body.reason } : {}),
+      });
 
-    return await reply.code(200).send({
-      ...execResult.result,
-      commandId: execResult.commandId,
-      replayed: execResult.replayed,
-    });
+      return await reply.code(200).send({
+        ...execResult.result,
+        commandId: execResult.commandId,
+        replayed: execResult.replayed,
+      });
+    } catch (error) {
+      if (error instanceof OpcError && error.code === 'NOT_FOUND_OR_FORBIDDEN') {
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Task not found or access denied');
+      }
+      throw error;
+    }
   });
 
   // POST /api/steps/:id/verify
@@ -1383,12 +1424,41 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
       }
 
       const providedReviewRef = body.reviewRef;
-      const lookupExec = await bus.execute<{ readonly paramsHash: string }>({
-        command: 'QueryAuthorizedView',
+      let resolvedFromReviewRef: string | null = null;
+      await bus.preflightAuthorizeAndCheckReceipt<void>({
+        command: 'ApproveAction',
         companyId: auth.companyId,
         actorPrincipalId: auth.principalId,
-        payload: { view: 'ResolveApprovalReviewRef', approvalId: targetApprovalId },
-        handler: async (tx) => {
+        skipReceiptCheck: true,
+        payload: {
+          preflight: 'resolve_approval_review_ref',
+          approvalId: targetApprovalId,
+          actionIntentId: body.actionIntentId ?? null,
+        },
+        resolveAuthContext: async (tx) => {
+          const row = (
+            await tx.client.query<{
+              readonly requester_principal_id: string;
+            }>(
+              `SELECT requester_principal_id
+               FROM opc.approval
+               WHERE company_id = $1 AND id = $2`,
+              [tx.companyId, targetApprovalId],
+            )
+          ).rows[0];
+          const primarySentinel = principalId('00000000-0000-0000-0000-000000000000');
+          const altSentinel = principalId('00000000-0000-0000-0000-000000000001');
+          const sentinelRequesterId =
+            tx.actor.principalId === primarySentinel ? altSentinel : primarySentinel;
+          return {
+            resource: {
+              companyId: tx.companyId,
+              requesterPrincipalId:
+                row !== undefined ? principalId(row.requester_principal_id) : sentinelRequesterId,
+            },
+          };
+        },
+        preflightCheck: async (tx) => {
           const row = (
             await tx.client.query<{
               readonly id: string;
@@ -1403,11 +1473,7 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
           ).rows[0];
 
           if (row === undefined) {
-            throw new OpcError(
-              'CONFLICT_CAS',
-              'Approval reviewRef mismatch or approval not found',
-              { approvalId: targetApprovalId },
-            );
+            throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Approval not found or access denied');
           }
 
           const expiresAtIso = parseTimestampColumn(row.expires_at, 'approval.expires_at').iso;
@@ -1435,15 +1501,13 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
             });
           }
 
-          return {
-            result: { paramsHash: row.params_hash },
-            targetType: 'approval',
-            targetId: targetApprovalId,
-            auditSummary: `Verified reviewRef binding for approval ${targetApprovalId}`,
-          };
+          resolvedFromReviewRef = row.params_hash;
         },
       });
-      resolvedExpectedParamsHash = lookupExec.result.paramsHash;
+      if (resolvedFromReviewRef === null) {
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Approval not found or access denied');
+      }
+      resolvedExpectedParamsHash = resolvedFromReviewRef;
     } else {
       resolvedExpectedParamsHash = body.expectedParamsHash!;
     }
@@ -1577,8 +1641,11 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
           producerPrincipalId: principalId(row.producer_principal_id),
           requesterPrincipalId: principalId(row.requester_principal_id),
           capabilityRef: row.capability_ref,
-          businessKey: row.business_key,
-          targetRef: extractActionTargetRef(row.params_json, row.business_key),
+          businessKey: sanitizeApprovalDestinationForPublicView(row.business_key),
+          targetRef: sanitizeApprovalDestinationForPublicView(
+            extractActionTargetRef(row.params_json, row.business_key),
+            row.business_key,
+          ),
           attemptStatus: row.attempt_status,
           intentStatus: row.intent_status,
           createdAt: parseTimestampColumn(row.created_at, 'dispatch_attempt.created_at').iso,
@@ -1747,6 +1814,16 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
     const auth = await authenticateBearerRequest(pool, request);
     const query = parseWithZod(EVENT_STREAM_QUERY_SCHEMA, request.query, 'event stream query');
 
+    const assertLiveBearerIdentity = async (): Promise<void> => {
+      const liveAuth = await authenticateBearerRequest(pool, request);
+      if (
+        liveAuth.companyId !== auth.companyId ||
+        liveAuth.principalId !== auth.principalId
+      ) {
+        throw new OpcError('UNAUTHORIZED', 'Bearer token identity changed');
+      }
+    };
+
     const lastEventIdHeader = request.headers['last-event-id'];
     const rawAfterSeq =
       query.afterSeq ??
@@ -1776,6 +1853,9 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
       ...(initialAfterSeq !== undefined ? { afterSeq: initialAfterSeq } : {}),
       limit,
     });
+
+    // Revalidate bearer token after fetching the initial batch and before opening/writing SSE frames.
+    await assertLiveBearerIdentity();
 
     let cursor = initialAfterSeq ?? BigInt(sub.ackedSeq);
 
@@ -1876,6 +1956,7 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
       polling = true;
       void (async () => {
         try {
+          await assertLiveBearerIdentity();
           const nextBatch = await readEvents(bus, {
             companyId: auth.companyId,
             actorPrincipalId: auth.principalId,
@@ -1884,6 +1965,11 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
             afterSeq: cursor,
             limit,
           });
+          if (isSocketClosed()) {
+            cleanup();
+            return;
+          }
+          await assertLiveBearerIdentity();
           if (isSocketClosed()) {
             cleanup();
             return;
@@ -1903,7 +1989,7 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
           }
         } catch (err: unknown) {
           if (!isSocketClosed()) {
-            const msg = err instanceof Error ? err.message : 'Stream read error';
+            const msg = err instanceof OpcError ? err.message : 'Stream read error';
             safeWrite(`event: error\ndata: ${JSON.stringify({ message: msg })}\n\n`);
           }
           cleanup();

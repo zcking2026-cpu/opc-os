@@ -20,6 +20,7 @@ import {
   parseBigIntColumn,
   parseSafeIntColumn,
   parseTimestampColumn,
+  wasDeniedAuditRecorded,
   type CommandExecutionResult,
   type DeniedAuditEntry,
   type PartialAuthContextOverrides,
@@ -949,7 +950,9 @@ async function executeWithDeniedAudit<TResult>(
       deniedAuditEntry = entry;
     });
   } catch (error) {
-    const finalEntry = deniedAuditEntry ?? onCaught?.(error) ?? null;
+    const finalEntry = wasDeniedAuditRecorded(error)
+      ? null
+      : (deniedAuditEntry ?? onCaught?.(error) ?? null);
     if (finalEntry !== null) {
       await bus.recordDeniedAudit(finalEntry);
     }
@@ -2100,6 +2103,14 @@ export async function recordOperationalRetrospective(
         companyId: input.companyId,
         actorPrincipalId: input.actorPrincipalId,
         idempotencyKey: input.idempotencyKey,
+        deniedAuditTarget: {
+          targetType: 'operation_window',
+          targetId: validWindowId,
+          metadata: {
+            action: 'record_operational_retrospective',
+            windowId: validWindowId,
+          },
+        },
         payload: {
           action: 'record_operational_retrospective',
           retrospectiveId: requestedRetroId,

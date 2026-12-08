@@ -9,6 +9,12 @@ import { EMBEDDING_DIMENSIONS } from './deterministic-embedding-provider.js';
 export const DEFAULT_HTTP_EMBEDDING_PROVIDER_ID = 'http-openai-embedding' as const;
 export const DEFAULT_HTTP_EMBEDDING_TIMEOUT_MS = 15_000;
 export const MAX_HTTP_EMBEDDING_TIMEOUT_MS = 120_000;
+export const DEFAULT_HTTP_EMBEDDING_MAX_RESPONSE_BYTES = 1_048_576;
+export const MIN_HTTP_EMBEDDING_MAX_RESPONSE_BYTES = 1_024;
+export const MAX_HTTP_EMBEDDING_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+export const DEFAULT_HTTP_EMBEDDING_MAX_VECTOR_LENGTH = 16_384;
+export const MIN_HTTP_EMBEDDING_MAX_VECTOR_LENGTH = EMBEDDING_DIMENSIONS;
+export const MAX_HTTP_EMBEDDING_MAX_VECTOR_LENGTH = 65_536;
 
 const ZERO_EPSILON = 1e-12;
 
@@ -30,6 +36,8 @@ export interface HttpEmbeddingProviderOptions {
   readonly providerId?: string;
   readonly indexVersion?: string;
   readonly timeoutMs?: number;
+  readonly maxResponseBytes?: number;
+  readonly maxVectorLength?: number;
   readonly projectionMode?: EmbeddingProjectionMode;
   readonly fetchFn?: FetchLike;
 }
@@ -89,7 +97,21 @@ function projectAndNormalizeEmbedding(
   projectionMode: EmbeddingProjectionMode,
   providerId: string,
   model: string,
+  maxVectorLength: number,
 ): readonly number[] {
+  if (raw.length > maxVectorLength) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      'Embedding vector length exceeds configured maximum',
+      {
+        providerId,
+        model,
+        actualDimensions: raw.length,
+        maxVectorLength,
+      },
+    );
+  }
+
   if (raw.length < EMBEDDING_DIMENSIONS) {
     throw new OpcError(
       'VALIDATION_ERROR',
@@ -119,6 +141,13 @@ function projectAndNormalizeEmbedding(
 
   const finiteRaw = new Array<number>(raw.length);
   for (let i = 0; i < raw.length; i += 1) {
+    if (!(i in raw)) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `Embedding vector element at index ${i} is missing (sparse array)`,
+        { providerId, model, index: i },
+      );
+    }
     const val = raw[i];
     if (typeof val !== 'number' || !Number.isFinite(val)) {
       throw new OpcError(
@@ -186,6 +215,8 @@ export class HttpEmbeddingProvider implements EmbeddingProviderPort {
   readonly #providerId: string;
   readonly #indexVersion: string;
   readonly #timeoutMs: number;
+  readonly #maxResponseBytes: number;
+  readonly #maxVectorLength: number;
   readonly #projectionMode: EmbeddingProjectionMode;
   readonly #fetchFn: FetchLike;
 
@@ -240,6 +271,36 @@ export class HttpEmbeddingProvider implements EmbeddingProviderPort {
       );
     }
 
+    const maxResponseBytes =
+      options.maxResponseBytes ?? DEFAULT_HTTP_EMBEDDING_MAX_RESPONSE_BYTES;
+    if (
+      typeof maxResponseBytes !== 'number' ||
+      !Number.isInteger(maxResponseBytes) ||
+      maxResponseBytes < MIN_HTTP_EMBEDDING_MAX_RESPONSE_BYTES ||
+      maxResponseBytes > MAX_HTTP_EMBEDDING_MAX_RESPONSE_BYTES
+    ) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `HttpEmbeddingProvider maxResponseBytes must be an integer between ${MIN_HTTP_EMBEDDING_MAX_RESPONSE_BYTES} and ${MAX_HTTP_EMBEDDING_MAX_RESPONSE_BYTES}`,
+        { maxResponseBytes },
+      );
+    }
+
+    const maxVectorLength =
+      options.maxVectorLength ?? DEFAULT_HTTP_EMBEDDING_MAX_VECTOR_LENGTH;
+    if (
+      typeof maxVectorLength !== 'number' ||
+      !Number.isInteger(maxVectorLength) ||
+      maxVectorLength < MIN_HTTP_EMBEDDING_MAX_VECTOR_LENGTH ||
+      maxVectorLength > MAX_HTTP_EMBEDDING_MAX_VECTOR_LENGTH
+    ) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `HttpEmbeddingProvider maxVectorLength must be an integer between ${MIN_HTTP_EMBEDDING_MAX_VECTOR_LENGTH} and ${MAX_HTTP_EMBEDDING_MAX_VECTOR_LENGTH}`,
+        { maxVectorLength },
+      );
+    }
+
     if (options.fetchFn !== undefined && typeof options.fetchFn !== 'function') {
       throw new OpcError('VALIDATION_ERROR', 'HttpEmbeddingProvider fetchFn must be a function');
     }
@@ -249,6 +310,8 @@ export class HttpEmbeddingProvider implements EmbeddingProviderPort {
     this.#providerId = providerId;
     this.#indexVersion = indexVersion;
     this.#timeoutMs = timeoutMs;
+    this.#maxResponseBytes = maxResponseBytes;
+    this.#maxVectorLength = maxVectorLength;
     this.#projectionMode = projectionMode;
     this.#fetchFn = options.fetchFn ?? ((input, init) => globalThis.fetch(input, init));
   }
@@ -334,9 +397,67 @@ export class HttpEmbeddingProvider implements EmbeddingProviderPort {
         );
       }
 
+      const rawContentLength = response.headers?.get?.('content-length')?.trim();
+      if (rawContentLength !== undefined && /^\d+$/.test(rawContentLength)) {
+        const declaredLength = Number(rawContentLength);
+        if (!Number.isSafeInteger(declaredLength) || declaredLength > this.#maxResponseBytes) {
+          await response.body?.cancel?.().catch(() => undefined);
+          throw new OpcError(
+            'UNKNOWN_EXTERNAL_EFFECT',
+            'Embedding provider response exceeded maximum size limit',
+            {
+              providerId: this.#providerId,
+              maxResponseBytes: this.#maxResponseBytes,
+            },
+          );
+        }
+      }
+
       let rawBody: string;
+      let exceededResponseLimit = false;
       try {
-        rawBody = await response.text();
+        if (
+          response.body !== null &&
+          response.body !== undefined &&
+          typeof response.body.getReader === 'function'
+        ) {
+          const reader = response.body.getReader();
+          const chunks: Uint8Array[] = [];
+          let totalBytes = 0;
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) {
+                break;
+              }
+              if (value !== undefined) {
+                const chunk =
+                  value instanceof Uint8Array
+                    ? value
+                    : new Uint8Array(value as ArrayBufferLike);
+                totalBytes += chunk.byteLength;
+                if (totalBytes > this.#maxResponseBytes) {
+                  exceededResponseLimit = true;
+                  await reader.cancel().catch(() => undefined);
+                  break;
+                }
+                chunks.push(chunk);
+              }
+            }
+          } finally {
+            try {
+              reader.releaseLock();
+            } catch {
+              // Ignore if stream lock was already released or cancelled.
+            }
+          }
+          rawBody = exceededResponseLimit ? '' : Buffer.concat(chunks, totalBytes).toString('utf8');
+        } else {
+          rawBody = await response.text();
+          if (Buffer.byteLength(rawBody, 'utf8') > this.#maxResponseBytes) {
+            exceededResponseLimit = true;
+          }
+        }
       } catch {
         if (timedOut) {
           throw new OpcError(
@@ -352,6 +473,17 @@ export class HttpEmbeddingProvider implements EmbeddingProviderPort {
         );
       }
 
+      if (exceededResponseLimit) {
+        throw new OpcError(
+          'UNKNOWN_EXTERNAL_EFFECT',
+          'Embedding provider response exceeded maximum size limit',
+          {
+            providerId: this.#providerId,
+            maxResponseBytes: this.#maxResponseBytes,
+          },
+        );
+      }
+
       let parsed: unknown;
       try {
         parsed = JSON.parse(rawBody);
@@ -363,10 +495,20 @@ export class HttpEmbeddingProvider implements EmbeddingProviderPort {
         );
       }
 
-      if (!isRecord(parsed) || !Array.isArray(parsed['data']) || parsed['data'].length === 0) {
+      if (!isRecord(parsed) || !Array.isArray(parsed['data'])) {
         throw new OpcError(
           'UNKNOWN_EXTERNAL_EFFECT',
           'Embedding provider response missing data[0].embedding array',
+          { providerId: this.#providerId, model: this.#model },
+        );
+      }
+
+      if (parsed['data'].length !== 1) {
+        throw new OpcError(
+          'UNKNOWN_EXTERNAL_EFFECT',
+          parsed['data'].length > 1
+            ? 'Embedding provider returned unexpected multiple embeddings for single input'
+            : 'Embedding provider response missing data[0].embedding array',
           { providerId: this.#providerId, model: this.#model },
         );
       }
@@ -385,6 +527,7 @@ export class HttpEmbeddingProvider implements EmbeddingProviderPort {
         this.#projectionMode,
         this.#providerId,
         this.#model,
+        this.#maxVectorLength,
       );
     } finally {
       clearTimeout(timer);

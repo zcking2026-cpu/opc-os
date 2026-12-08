@@ -231,12 +231,15 @@ export interface StepCheckpointView {
   readonly createdAt: string;
 }
 
+export type ClaimStepMode = 'execution' | 'pre_claim_setup';
+
 export interface ClaimStepInput {
   readonly companyId: CompanyId;
   readonly actorPrincipalId: PrincipalId;
   readonly stepId: StepId;
   readonly idempotencyKey: string;
   readonly leaseTtlMs?: number;
+  readonly claimMode?: ClaimStepMode | undefined;
   readonly canaryRolloutId?: string | null;
   readonly canaryWorkerEpoch?: number | null;
   readonly executedReleaseHash?: string | null | undefined;
@@ -286,6 +289,7 @@ export interface StepOutcomeBaseInput {
 export interface HeartbeatOutcomeInput extends StepOutcomeBaseInput {
   readonly kind: 'heartbeat';
   readonly leaseTtlMs?: number;
+  readonly markExecutionStarted?: boolean | undefined;
 }
 
 export interface CheckpointOutcomeInput extends StepOutcomeBaseInput {
@@ -1902,22 +1906,11 @@ export async function transitionTask(
       expectedVersion,
       reason,
     },
-    resolveAuthContext: async (tx) => {
-      const row = (
-        await tx.client.query<{ readonly company_id: string }>(
-          'SELECT company_id FROM opc.task WHERE id = $1',
-          [validTaskId],
-        )
-      ).rows[0];
-      if (row === undefined) {
-        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Task not found or access denied');
-      }
-      return {
-        resource: {
-          companyId: companyId(row.company_id),
-        },
-      };
-    },
+    resolveAuthContext: async (tx) => ({
+      resource: {
+        companyId: tx.companyId,
+      },
+    }),
     handler: async (tx) => {
       const taskRes = await tx.client.query<{
         readonly id: string;
@@ -2088,6 +2081,10 @@ export async function claimStep(
     input.leaseTtlMs !== undefined
       ? assertPositiveSafeInt(input.leaseTtlMs, 'leaseTtlMs')
       : DEFAULT_LEASE_TTL_MS;
+  const claimMode: ClaimStepMode = input.claimMode ?? 'execution';
+  if (claimMode !== 'execution' && claimMode !== 'pre_claim_setup') {
+    throw new OpcError('VALIDATION_ERROR', `Invalid claimMode: ${String(input.claimMode)}`);
+  }
 
   const hasCanaryRolloutId =
     input.canaryRolloutId !== undefined && input.canaryRolloutId !== null;
@@ -2136,6 +2133,7 @@ export async function claimStep(
       payload: {
         stepId: validStepId,
         leaseTtlMs,
+        ...(claimMode === 'pre_claim_setup' ? { claimMode } : {}),
         ...(canaryRolloutId !== null ? { canaryRolloutId, canaryWorkerEpoch } : {}),
         ...(executedReleaseHash !== null ? { executedReleaseHash } : {}),
         ...(executedArtifactRef !== null ? { executedArtifactRef } : {}),
@@ -2386,15 +2384,21 @@ export async function claimStep(
       const activeLeaseRes = await tx.client.query<{
         readonly id: string;
         readonly run_id: string;
+        readonly worker_principal_id: string;
+        readonly epoch: string | number;
         readonly stop_epoch: string | number;
         readonly recovery_epoch: string | number;
+        readonly revoked: boolean;
         readonly is_expired: boolean;
       }>(
         `SELECT
            id,
            run_id,
+           worker_principal_id,
+           epoch,
            stop_epoch,
            recovery_epoch,
+           revoked,
            (expires_at <= clock_timestamp()) AS is_expired
          FROM opc.lease
          WHERE company_id = $1 AND step_id = $2 AND active = true
@@ -2418,20 +2422,84 @@ export async function claimStep(
           });
         }
 
+        const expiredRunId = runId(existingLease.run_id);
+        const expiredLeaseId = leaseId(existingLease.id);
+        const expiredLeaseEpoch = parseSafeIntColumn(existingLease.epoch, 'lease.epoch');
+        const currentStepEpoch = parseSafeIntColumn(stepRow.epoch, 'step.epoch');
+
+        const oldRunRes = await tx.client.query<{ readonly status: RunStatus }>(
+          `SELECT status FROM opc.run WHERE company_id = $1 AND id = $2 FOR UPDATE`,
+          [tx.companyId, expiredRunId],
+        );
+        const oldRun = oldRunRes.rows[0];
+
+        // Audit 5-III F-003:
+        // Distinguish setup-only pre_claim_setup lease expiry from execution expiry under claim recovery locks
+        // BEFORE marking the run LOST or consuming a retry. Setup-only expiry must route through TIMER recovery.
+        if (
+          !stopFenced &&
+          existingLease.is_expired &&
+          !existingLease.revoked &&
+          effectiveStepStatus === 'RUNNING' &&
+          oldRun?.status === 'RUNNING' &&
+          expiredLeaseEpoch === currentStepEpoch
+        ) {
+          const setupEvidence = await inspectSetupOnlyLeaseEvidenceInTx(
+            tx.client,
+            tx.companyId,
+            validStepId,
+            expiredRunId,
+            expiredLeaseId,
+          );
+          if (
+            setupEvidence.isPersistedPreClaimSetup &&
+            setupEvidence.executionEvidenceKind === null
+          ) {
+            const anchorRes = await tx.client.query<{
+              readonly id: string;
+              readonly anchor_sequence: string | number;
+            }>(
+              `SELECT id, anchor_sequence
+               FROM opc.wait_anchor
+               WHERE company_id = $1
+                 AND step_id = $2
+                 AND run_id = $3
+                 AND lease_id = $4
+               ORDER BY created_at DESC, id DESC
+               LIMIT 1`,
+              [tx.companyId, validStepId, expiredRunId, expiredLeaseId],
+            );
+            const anchorRow = anchorRes.rows[0];
+            throw new OpcError(
+              'CONFLICT_CAS',
+              'Expired setup-only lease must be parked via TIMER recovery before reclaim',
+              {
+                expiredSetupLeaseOnly: true,
+                stepId: validStepId,
+                runId: expiredRunId,
+                leaseId: expiredLeaseId,
+                workerPrincipalId: existingLease.worker_principal_id,
+                fencingEpoch: expiredLeaseEpoch,
+                ...(anchorRow !== undefined
+                  ? {
+                      anchorId: anchorRow.id,
+                      anchorSequence: String(anchorRow.anchor_sequence),
+                    }
+                  : {}),
+              },
+            );
+          }
+        }
+
         // Stale lease (expired or invalidated by StopCompany/RearmCompany): deactivate, mark old run LOST, recover step.
         await tx.client.query(
           `UPDATE opc.lease
            SET active = false,
                released_at = clock_timestamp()
            WHERE company_id = $1 AND id = $2 AND active = true`,
-          [tx.companyId, existingLease.id],
+          [tx.companyId, expiredLeaseId],
         );
 
-        const oldRunRes = await tx.client.query<{ readonly status: RunStatus }>(
-          `SELECT status FROM opc.run WHERE company_id = $1 AND id = $2 FOR UPDATE`,
-          [tx.companyId, existingLease.run_id],
-        );
-        const oldRun = oldRunRes.rows[0];
         if (
           oldRun !== undefined &&
           oldRun.status !== 'SUCCEEDED' &&
@@ -2447,7 +2515,7 @@ export async function claimStep(
                  version = version + 1,
                  updated_at = clock_timestamp()
              WHERE company_id = $1 AND id = $2`,
-            [tx.companyId, existingLease.run_id],
+            [tx.companyId, expiredRunId],
           );
         }
 
@@ -2784,6 +2852,12 @@ export async function claimStep(
         targetType: 'step',
         targetId: validStepId,
         auditSummary: `Claimed step ${stepRow.step_key} (epoch=${newEpoch}, attempt=${nextAttemptNo})`,
+        auditMetadata: {
+          leaseId: newLeaseId,
+          runId: newRunId,
+          fencingEpoch: newEpoch,
+          claimMode,
+        },
         events,
       };
       },
@@ -2826,6 +2900,13 @@ export async function submitStepOutcome(
         input.leaseTtlMs !== undefined
           ? assertPositiveSafeInt(input.leaseTtlMs, 'leaseTtlMs')
           : DEFAULT_LEASE_TTL_MS;
+      if (
+        input.markExecutionStarted !== undefined &&
+        typeof input.markExecutionStarted !== 'boolean'
+      ) {
+        throw new OpcError('VALIDATION_ERROR', 'markExecutionStarted must be a boolean');
+      }
+      const markExecutionStarted = input.markExecutionStarted === true;
       normalizedPayload = {
         kind: 'heartbeat',
         taskId: requestedTaskId,
@@ -2834,6 +2915,7 @@ export async function submitStepOutcome(
         leaseId: validLeaseId,
         fencingEpoch,
         leaseTtlMs: ttlMs,
+        ...(markExecutionStarted ? { markExecutionStarted: true } : {}),
       };
       break;
     }
@@ -3204,6 +3286,7 @@ export async function submitStepOutcome(
             input.leaseTtlMs !== undefined
               ? assertPositiveSafeInt(input.leaseTtlMs, 'leaseTtlMs')
               : DEFAULT_LEASE_TTL_MS;
+          const markExecutionStarted = input.markExecutionStarted === true;
 
           const hbRes = await tx.client.query<{
             readonly expires_at: Date | string;
@@ -3238,7 +3321,20 @@ export async function submitStepOutcome(
             },
             targetType: 'lease',
             targetId: validLeaseId,
-            auditSummary: `Heartbeat renewed lease for step ${validStepId} (epoch=${fencingEpoch})`,
+            auditSummary: markExecutionStarted
+              ? `Heartbeat renewed lease and marked execution started for step ${validStepId} (epoch=${fencingEpoch})`
+              : `Heartbeat renewed lease for step ${validStepId} (epoch=${fencingEpoch})`,
+            ...(markExecutionStarted
+              ? {
+                  auditMetadata: {
+                    leaseId: validLeaseId,
+                    runId: validRunId,
+                    stepId: validStepId,
+                    fencingEpoch,
+                    executionStarted: true,
+                  },
+                }
+              : {}),
           };
         }
 
@@ -6605,21 +6701,26 @@ export async function cancelTaskSafe(
       expectedVersion,
       reason,
     },
-    resolveAuthContext: async (tx) => {
-      const row = (
-        await tx.client.query<{ readonly company_id: string }>(
-          'SELECT company_id FROM opc.task WHERE id = $1',
-          [validTaskId],
-        )
-      ).rows[0];
-      if (row === undefined) {
-        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Task not found or access denied');
-      }
-      return { resource: { companyId: companyId(row.company_id) } };
-    },
+    resolveAuthContext: async (tx) => ({
+      resource: { companyId: tx.companyId },
+    }),
     handler: async (tx) => {
       if (tx.actor.kind !== 'human') {
-        throw new OpcError('FORBIDDEN', 'Only human principals can cancel tasks', {
+        const denyReason = 'Only human principals can cancel tasks';
+        tx.recordPostRollbackDeniedAudit?.({
+          companyId: tx.companyId,
+          principalId: tx.actor.principalId,
+          operation: 'TransitionTask',
+          targetType: 'principal',
+          targetId: tx.actor.principalId,
+          reason: denyReason,
+          metadata: {
+            action: 'cancel_task_safe',
+            code: 'FORBIDDEN',
+            actorKind: tx.actor.kind,
+          },
+        });
+        throw new OpcError('FORBIDDEN', denyReason, {
           principalId: tx.actor.principalId,
           kind: tx.actor.kind,
         });
@@ -6741,6 +6842,673 @@ export async function cancelTaskSafe(
         targetId: validTaskId,
         auditSummary: `Safely cancelled task ${validTaskId} (${cancelledStepKeys.length} cancelled, ${alreadyCompletedStepKeys.length} preserved)`,
         events,
+      };
+    },
+  });
+}
+
+export interface ParkExpiredSetupClaimInput {
+  readonly companyId: CompanyId;
+  readonly actorPrincipalId: PrincipalId;
+  readonly idempotencyKey: string;
+  readonly taskId?: TaskId | undefined;
+  readonly stepId: StepId;
+  readonly runId: RunId;
+  readonly leaseId: LeaseId;
+  readonly workerPrincipalId: PrincipalId;
+  readonly fencingEpoch: number;
+  readonly anchorId: string;
+  readonly anchorSequence: bigint | number | string;
+  readonly deadlineMs?: number | undefined;
+  readonly deadlineAtIso?: string | undefined;
+}
+
+export type ParkExpiredSetupClaimResult =
+  | {
+      readonly parked: true;
+      readonly companyId: CompanyId;
+      readonly taskId: TaskId;
+      readonly stepId: StepId;
+      readonly runId: RunId;
+      readonly leaseId: LeaseId;
+      readonly waitId: string;
+      readonly waitKind: 'TIMER';
+      readonly waitState: WaitRegistrationState;
+      readonly stepStatus: StepStatus;
+      readonly runStatus: RunStatus;
+      readonly deadlineAt: string | null;
+    }
+  | {
+      readonly parked: false;
+      readonly reason: 'superseded_or_not_running' | 'step_result_already_submitted';
+      readonly companyId: CompanyId;
+      readonly stepId: StepId;
+      readonly runId: RunId;
+      readonly leaseId: LeaseId;
+    };
+
+/**
+ * Authoritative RLS-safe per-lease setup-only inspection shared by `claimStep` and `parkExpiredSetupClaim`.
+ * Checks `step_result` and persisted `ClaimStep ALLOW claimMode='pre_claim_setup'` audit proof; when the lease
+ * is a persisted `pre_claim_setup` lease without a `step_result`, verifies zero persisted per-lease execution
+ * evidence exists across `execution_started_audit`, `checkpoint`, `action_intent`, `dispatch_attempt`,
+ * `agent_request_ticket`, `artifact_version`, and `usage_entry`.
+ */
+async function inspectSetupOnlyLeaseEvidenceInTx(
+  client: PoolClient,
+  targetCompanyId: CompanyId,
+  targetStepId: StepId,
+  targetRunId: RunId,
+  targetLeaseId: LeaseId,
+): Promise<{
+  readonly isPersistedPreClaimSetup: boolean;
+  readonly executionEvidenceKind: string | null;
+}> {
+  const submittedResultRes = await client.query<{ readonly id: string }>(
+    `SELECT sr.id
+     FROM opc.step_result sr
+     JOIN opc.lease l
+       ON l.company_id = sr.company_id
+      AND l.id = $4
+     WHERE sr.company_id = $1
+       AND sr.step_id = $2
+       AND sr.run_id = $3
+       AND (
+         sr.lease_id = l.id
+         OR (sr.lease_id IS NULL AND sr.submitted_at >= l.created_at)
+       )
+     LIMIT 1`,
+    [targetCompanyId, targetStepId, targetRunId, targetLeaseId],
+  );
+
+  // Positive setup-claim proof (Audit 5-III F-008):
+  // Require persisted ClaimStep ALLOW audit evidence proving this lease was opened in pre_claim_setup mode.
+  const setupClaimAuditRes = await client.query<{ readonly id: string }>(
+    `SELECT id
+     FROM opc.audit_log
+     WHERE company_id = $1
+       AND operation = 'ClaimStep'
+       AND decision = 'ALLOW'
+       AND target_type = 'step'
+       AND target_id = $2
+       AND metadata_json->>'leaseId' = $3
+       AND metadata_json->>'claimMode' = 'pre_claim_setup'
+     LIMIT 1`,
+    [targetCompanyId, targetStepId, targetLeaseId],
+  );
+  const isPersistedPreClaimSetup = setupClaimAuditRes.rows.length > 0;
+
+  if (submittedResultRes.rows.length > 0) {
+    return {
+      isPersistedPreClaimSetup,
+      executionEvidenceKind: 'step_result',
+    };
+  }
+
+  if (!isPersistedPreClaimSetup) {
+    return {
+      isPersistedPreClaimSetup: false,
+      executionEvidenceKind: null,
+    };
+  }
+
+  // Negative execution-evidence proof (Audit 5-III F-008 & F-003):
+  // Under recovery locks, verify zero persisted execution evidence exists for THIS lease
+  // (strictly scoped by lease_id or >= l.created_at so earlier leases on a reused checkpointed run never strand recovery).
+  const executionEvidenceChecks: ReadonlyArray<{
+    readonly evidenceKind: string;
+    readonly sql: string;
+    readonly params: readonly unknown[];
+  }> = [
+    {
+      evidenceKind: 'execution_started_audit',
+      sql: `SELECT id
+            FROM opc.audit_log
+            WHERE company_id = $1
+              AND operation = 'SubmitStepOutcome'
+              AND decision = 'ALLOW'
+              AND target_id IN ($2, $3)
+              AND metadata_json->>'leaseId' = $3
+              AND metadata_json->>'executionStarted' = 'true'
+            LIMIT 1`,
+      params: [targetCompanyId, targetStepId, targetLeaseId],
+    },
+    {
+      evidenceKind: 'checkpoint',
+      sql: `SELECT id
+            FROM opc.checkpoint
+            WHERE company_id = $1
+              AND lease_id = $2
+            LIMIT 1`,
+      params: [targetCompanyId, targetLeaseId],
+    },
+    {
+      evidenceKind: 'action_intent',
+      sql: `SELECT ai.id
+            FROM opc.action_intent ai
+            JOIN opc.lease l
+              ON l.company_id = ai.company_id
+             AND l.id = $3
+            WHERE ai.company_id = $1
+              AND ai.run_id = $2
+              AND (
+                ai.created_at >= l.created_at
+                OR EXISTS (
+                  SELECT 1
+                  FROM opc.audit_log al
+                  WHERE al.company_id = $1
+                    AND al.operation = 'PrepareAction'
+                    AND al.decision = 'ALLOW'
+                    AND al.target_type = 'action_intent'
+                    AND al.target_id = ai.id::text
+                    AND al.created_at >= l.created_at
+                )
+              )
+            LIMIT 1`,
+      params: [targetCompanyId, targetRunId, targetLeaseId],
+    },
+    {
+      evidenceKind: 'dispatch_attempt',
+      sql: `SELECT id
+            FROM opc.dispatch_attempt
+            WHERE company_id = $1
+              AND lease_id = $2
+            LIMIT 1`,
+      params: [targetCompanyId, targetLeaseId],
+    },
+    {
+      evidenceKind: 'agent_request_ticket',
+      sql: `SELECT t.id
+            FROM opc.agent_request_ticket t
+            JOIN opc.lease l
+              ON l.company_id = t.company_id
+             AND l.id = $2
+            WHERE t.company_id = $1
+              AND (
+                t.lease_id = l.id
+                OR (
+                  t.lease_id IS NULL
+                  AND t.step_id = $3
+                  AND t.run_id = $4
+                  AND t.queued_at >= l.created_at
+                )
+              )
+            LIMIT 1`,
+      params: [targetCompanyId, targetLeaseId, targetStepId, targetRunId],
+    },
+    {
+      evidenceKind: 'artifact_version',
+      sql: `SELECT av.id
+            FROM opc.artifact_version av
+            JOIN opc.lease l
+              ON l.company_id = av.company_id
+             AND l.id = $3
+            WHERE av.company_id = $1
+              AND (
+                (av.step_id = $2 AND av.created_at >= l.created_at)
+                OR (
+                  av.step_id IS NULL
+                  AND av.task_id = l.task_id
+                  AND av.producer_principal_id = l.worker_principal_id
+                  AND av.created_at >= l.created_at
+                  AND EXISTS (
+                    SELECT 1
+                    FROM opc.audit_log al
+                    WHERE al.company_id = $1
+                      AND al.operation = 'SubmitStepOutcome'
+                      AND al.decision = 'ALLOW'
+                      AND al.target_type = 'artifact_version'
+                      AND al.target_id = av.id::text
+                  )
+                )
+              )
+            LIMIT 1`,
+      params: [targetCompanyId, targetStepId, targetLeaseId],
+    },
+    {
+      evidenceKind: 'usage_entry',
+      sql: `SELECT ue.id
+            FROM opc.usage_entry ue
+            JOIN opc.lease l
+              ON l.company_id = ue.company_id
+             AND l.id = $4
+            WHERE ue.company_id = $1
+              AND (
+                ue.metadata_json->>'leaseId' = l.id::text
+                OR (
+                  NULLIF(ue.metadata_json->>'leaseId', '') IS NULL
+                  AND ue.created_at >= l.created_at
+                  AND (
+                    ue.step_id = $2
+                    OR ue.metadata_json->>'runId' = $3
+                  )
+                )
+              )
+            LIMIT 1`,
+      params: [targetCompanyId, targetStepId, targetRunId, targetLeaseId],
+    },
+  ];
+
+  for (const check of executionEvidenceChecks) {
+    const evidenceRes = await client.query<{ readonly id: string }>(check.sql, [
+      ...check.params,
+    ]);
+    if (evidenceRes.rows.length > 0) {
+      return {
+        isPersistedPreClaimSetup: true,
+        executionEvidenceKind: check.evidenceKind,
+      };
+    }
+  }
+
+  return {
+    isPersistedPreClaimSetup: true,
+    executionEvidenceKind: null,
+  };
+}
+
+/**
+ * Narrow, governance-authorized, epoch-fenced recovery command for a pre-claimed setup claim
+ * whose worker lease expired BEFORE execution started (e.g. during post-claim budget/setup):
+ * atomically parks the unreplaced expired claim into `WAITING` via a `TIMER` wait registration
+ * so housekeeping `wakeDueWaits` resumes it cleanly (including `max_retries = 0` steps), while
+ * returning a safe no-op if a newer epoch or step transition already superseded the claim.
+ */
+export async function parkExpiredSetupClaim(
+  bus: CommandBus,
+  input: ParkExpiredSetupClaimInput,
+): Promise<CommandExecutionResult<ParkExpiredSetupClaimResult>> {
+  const validStepId = stepId(input.stepId);
+  const validRunId = runId(input.runId);
+  const validLeaseId = leaseId(input.leaseId);
+  const expectedWorkerPrincipalId = principalId(input.workerPrincipalId);
+  const expectedFencingEpoch = assertPositiveSafeInt(input.fencingEpoch, 'fencingEpoch');
+  const requestedTaskId = input.taskId !== undefined ? taskId(input.taskId) : null;
+  const spec = normalizeWaitSpec({
+    anchorId: input.anchorId,
+    anchorSequence: input.anchorSequence,
+    waitKind: 'TIMER',
+    ...(input.deadlineMs !== undefined ? { deadlineMs: input.deadlineMs } : {}),
+    ...(input.deadlineAtIso !== undefined ? { deadlineAtIso: input.deadlineAtIso } : {}),
+  });
+
+  return await bus.execute<ParkExpiredSetupClaimResult>({
+    command: 'RouteOrgRequest',
+    companyId: input.companyId,
+    actorPrincipalId: input.actorPrincipalId,
+    idempotencyKey: input.idempotencyKey,
+    payload: {
+      action: 'park_expired_setup_claim',
+      taskId: requestedTaskId,
+      stepId: validStepId,
+      runId: validRunId,
+      leaseId: validLeaseId,
+      workerPrincipalId: expectedWorkerPrincipalId,
+      fencingEpoch: expectedFencingEpoch,
+      anchorId: spec.anchorId,
+      anchorSequence: spec.anchorSequence.toString(),
+      deadlineMs: spec.deadlineMs,
+      deadlineAtIso: spec.deadlineAtIso,
+    },
+    resolveAuthContext: async (tx) => {
+      if (tx.actor.kind !== 'service' && tx.actor.kind !== 'human') {
+        throw new OpcError(
+          'FORBIDDEN',
+          'Expired setup claim recovery requires a service or human governance actor',
+        );
+      }
+      const nestedCompanyIds: CompanyId[] = [];
+      const refQueries: ReadonlyArray<{ readonly table: string; readonly id: string | null }> = [
+        { table: 'opc.task', id: requestedTaskId },
+        { table: 'opc.step', id: validStepId },
+        { table: 'opc.run', id: validRunId },
+        { table: 'opc.lease', id: validLeaseId },
+        { table: 'opc.principal', id: expectedWorkerPrincipalId },
+      ];
+      for (const ref of refQueries) {
+        if (ref.id === null) {
+          continue;
+        }
+        const refRow = (
+          await tx.client.query<{ readonly company_id: string }>(
+            `SELECT company_id FROM ${ref.table} WHERE id = $1`,
+            [ref.id],
+          )
+        ).rows[0];
+        if (refRow !== undefined) {
+          nestedCompanyIds.push(companyId(refRow.company_id));
+        }
+      }
+      return {
+        resource: {
+          companyId: tx.companyId,
+          ...(nestedCompanyIds.length > 0 ? { nestedCompanyIds } : {}),
+        },
+      };
+    },
+    handler: async (tx) => {
+      const stepLookup = (
+        await tx.client.query<{ readonly task_id: string }>(
+          `SELECT task_id
+           FROM opc.step
+           WHERE company_id = $1 AND id = $2`,
+          [tx.companyId, validStepId],
+        )
+      ).rows[0];
+      if (stepLookup === undefined) {
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Step not found or access denied');
+      }
+      const targetTaskId = taskId(stepLookup.task_id);
+      if (requestedTaskId !== null && requestedTaskId !== targetTaskId) {
+        throw new OpcError('VALIDATION_ERROR', 'Specified taskId does not match step task', {
+          taskId: requestedTaskId,
+          stepId: validStepId,
+        });
+      }
+
+      // Canonical lock order: company_guard (held by CommandBus) -> task -> step -> run -> lease.
+      const taskRow = (
+        await tx.client.query<{ readonly id: string }>(
+          `SELECT id
+           FROM opc.task
+           WHERE company_id = $1 AND id = $2
+           FOR UPDATE`,
+          [tx.companyId, targetTaskId],
+        )
+      ).rows[0];
+      const stepRow = (
+        await tx.client.query<{
+          readonly company_id: string;
+          readonly id: string;
+          readonly status: StepStatus;
+          readonly epoch: string | number;
+          readonly in_active_plan: boolean;
+        }>(
+          `SELECT company_id, id, status, epoch, in_active_plan
+           FROM opc.step
+           WHERE company_id = $1 AND id = $2
+           FOR UPDATE`,
+          [tx.companyId, validStepId],
+        )
+      ).rows[0];
+
+      if (taskRow === undefined || stepRow === undefined) {
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Step not found or access denied');
+      }
+
+      const currentStepEpoch = parseSafeIntColumn(stepRow.epoch, 'step.epoch');
+      if (
+        stepRow.status !== 'RUNNING' ||
+        !stepRow.in_active_plan ||
+        currentStepEpoch !== expectedFencingEpoch
+      ) {
+        return {
+          result: {
+            parked: false,
+            reason: 'superseded_or_not_running',
+            companyId: tx.companyId,
+            stepId: validStepId,
+            runId: validRunId,
+            leaseId: validLeaseId,
+          },
+          targetType: 'step',
+          targetId: validStepId,
+          auditSummary: `Skipped expired setup park for step ${validStepId}: superseded or not RUNNING (status=${stepRow.status}, epoch=${currentStepEpoch})`,
+        };
+      }
+
+      const runRow = (
+        await tx.client.query<{
+          readonly id: string;
+          readonly task_id: string;
+          readonly step_id: string | null;
+          readonly status: RunStatus;
+          readonly attempt_no: number;
+        }>(
+          `SELECT id, task_id, step_id, status, attempt_no
+           FROM opc.run
+           WHERE company_id = $1 AND id = $2
+           FOR UPDATE`,
+          [tx.companyId, validRunId],
+        )
+      ).rows[0];
+      if (
+        runRow === undefined ||
+        runRow.task_id !== targetTaskId ||
+        runRow.step_id !== validStepId ||
+        runRow.status !== 'RUNNING'
+      ) {
+        return {
+          result: {
+            parked: false,
+            reason: 'superseded_or_not_running',
+            companyId: tx.companyId,
+            stepId: validStepId,
+            runId: validRunId,
+            leaseId: validLeaseId,
+          },
+          targetType: 'step',
+          targetId: validStepId,
+          auditSummary: `Skipped expired setup park for step ${validStepId}: run ${validRunId} superseded or not RUNNING`,
+        };
+      }
+
+      const leaseRow = (
+        await tx.client.query<{
+          readonly id: string;
+          readonly task_id: string;
+          readonly step_id: string;
+          readonly run_id: string;
+          readonly worker_principal_id: string;
+          readonly epoch: string | number;
+          readonly stop_epoch: string | number;
+          readonly recovery_epoch: string | number;
+          readonly active: boolean;
+          readonly revoked: boolean;
+          readonly created_at: Date | string;
+          readonly is_expired: boolean;
+        }>(
+          `SELECT
+             id,
+             task_id,
+             step_id,
+             run_id,
+             worker_principal_id,
+             epoch,
+             stop_epoch,
+             recovery_epoch,
+             active,
+             revoked,
+             created_at,
+             (expires_at <= clock_timestamp()) AS is_expired
+           FROM opc.lease
+           WHERE company_id = $1 AND id = $2
+           FOR UPDATE`,
+          [tx.companyId, validLeaseId],
+        )
+      ).rows[0];
+
+      if (leaseRow === undefined) {
+        throw new OpcError(
+          'FENCING_EPOCH_STALE',
+          'Expired setup lease not found for company',
+        );
+      }
+
+      const leaseEpoch = parseSafeIntColumn(leaseRow.epoch, 'lease.epoch');
+      const leaseStopEpoch = parseSafeIntColumn(leaseRow.stop_epoch, 'lease.stop_epoch');
+      const leaseRecoveryEpoch = parseSafeIntColumn(
+        leaseRow.recovery_epoch,
+        'lease.recovery_epoch',
+      );
+
+      if (
+        leaseRow.task_id !== targetTaskId ||
+        leaseRow.step_id !== validStepId ||
+        leaseRow.run_id !== validRunId ||
+        leaseRow.worker_principal_id !== expectedWorkerPrincipalId ||
+        leaseEpoch !== expectedFencingEpoch ||
+        leaseStopEpoch !== tx.guard.stopEpoch ||
+        leaseRecoveryEpoch !== tx.guard.recoveryEpoch
+      ) {
+        throw new OpcError(
+          'FENCING_EPOCH_STALE',
+          'Expired setup lease does not match target step, worker, fencing epoch, or company guard epoch',
+        );
+      }
+
+      if (!leaseRow.active) {
+        return {
+          result: {
+            parked: false,
+            reason: 'superseded_or_not_running',
+            companyId: tx.companyId,
+            stepId: validStepId,
+            runId: validRunId,
+            leaseId: validLeaseId,
+          },
+          targetType: 'step',
+          targetId: validStepId,
+          auditSummary: `Skipped expired setup park for step ${validStepId}: lease ${validLeaseId} already inactive`,
+        };
+      }
+
+      if (leaseRow.revoked || !leaseRow.is_expired) {
+        throw new OpcError(
+          'FENCING_EPOCH_STALE',
+          'Expired setup claim recovery requires an unrevoked, expired active lease',
+        );
+      }
+
+      // Verify zero newer leases, zero newer runs, and zero submitted step_result for this run.
+      const newerLeaseRes = await tx.client.query<{ readonly id: string }>(
+        `SELECT id
+         FROM opc.lease
+         WHERE company_id = $1
+           AND step_id = $2
+           AND epoch > $3
+         LIMIT 1`,
+        [tx.companyId, validStepId, expectedFencingEpoch],
+      );
+      if (newerLeaseRes.rows.length > 0) {
+        return {
+          result: {
+            parked: false,
+            reason: 'superseded_or_not_running',
+            companyId: tx.companyId,
+            stepId: validStepId,
+            runId: validRunId,
+            leaseId: validLeaseId,
+          },
+          targetType: 'step',
+          targetId: validStepId,
+          auditSummary: `Skipped expired setup park for step ${validStepId}: newer lease exists`,
+        };
+      }
+
+      const newerRunRes = await tx.client.query<{ readonly id: string }>(
+        `SELECT id
+         FROM opc.run
+         WHERE company_id = $1
+           AND step_id = $2
+           AND (attempt_no > $3 OR (attempt_no = $3 AND id <> $4))
+         LIMIT 1`,
+        [tx.companyId, validStepId, runRow.attempt_no, validRunId],
+      );
+      if (newerRunRes.rows.length > 0) {
+        return {
+          result: {
+            parked: false,
+            reason: 'superseded_or_not_running',
+            companyId: tx.companyId,
+            stepId: validStepId,
+            runId: validRunId,
+            leaseId: validLeaseId,
+          },
+          targetType: 'step',
+          targetId: validStepId,
+          auditSummary: `Skipped expired setup park for step ${validStepId}: newer run exists`,
+        };
+      }
+
+      const setupEvidence = await inspectSetupOnlyLeaseEvidenceInTx(
+        tx.client,
+        tx.companyId,
+        validStepId,
+        validRunId,
+        validLeaseId,
+      );
+      if (setupEvidence.executionEvidenceKind === 'step_result') {
+        return {
+          result: {
+            parked: false,
+            reason: 'step_result_already_submitted',
+            companyId: tx.companyId,
+            stepId: validStepId,
+            runId: validRunId,
+            leaseId: validLeaseId,
+          },
+          targetType: 'step',
+          targetId: validStepId,
+          auditSummary: `Skipped expired setup park for step ${validStepId}: step_result already exists for run ${validRunId}`,
+        };
+      }
+      if (!setupEvidence.isPersistedPreClaimSetup) {
+        throw new OpcError(
+          'INVALID_STATE_TRANSITION',
+          'Lease is not a persisted pre-claim setup lease and cannot bypass execution retry policy',
+          { stepId: validStepId, leaseId: validLeaseId, runId: validRunId },
+        );
+      }
+      if (setupEvidence.executionEvidenceKind !== null) {
+        throw new OpcError(
+          'INVALID_STATE_TRANSITION',
+          'Lease already has persisted execution evidence; expired setup parking is forbidden',
+          {
+            stepId: validStepId,
+            leaseId: validLeaseId,
+            runId: validRunId,
+            evidenceKind: setupEvidence.executionEvidenceKind,
+          },
+        );
+      }
+
+      const reg = await registerWaitInsideTx(tx.client, {
+        companyId: tx.companyId,
+        taskId: targetTaskId,
+        stepId: validStepId,
+        runId: validRunId,
+        leaseId: validLeaseId,
+        anchorId: spec.anchorId,
+        anchorSequence: spec.anchorSequence,
+        waitKind: 'TIMER',
+        matchEventType: null,
+        matchCorrelationKey: null,
+        deadlineMs: spec.deadlineMs,
+        deadlineAtIso: spec.deadlineAtIso,
+        currentStepStatus: stepRow.status,
+        currentRunStatus: runRow.status,
+      });
+
+      return {
+        result: {
+          parked: true,
+          companyId: tx.companyId,
+          taskId: targetTaskId,
+          stepId: validStepId,
+          runId: validRunId,
+          leaseId: validLeaseId,
+          waitId: reg.waitId,
+          waitKind: 'TIMER',
+          waitState: reg.waitState,
+          stepStatus: reg.stepStatus,
+          runStatus: reg.runStatus,
+          deadlineAt: reg.deadlineAtIso,
+        },
+        targetType: 'wait_registration',
+        targetId: reg.waitId,
+        auditSummary: `Parked expired setup claim for step ${validStepId} (epoch=${expectedFencingEpoch}) via TIMER wait ${reg.waitId}`,
+        events: reg.events,
       };
     },
   });

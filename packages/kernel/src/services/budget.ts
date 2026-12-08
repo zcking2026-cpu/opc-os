@@ -13,6 +13,7 @@ import {
   OpcError,
   companyId,
   envelopeId,
+  leaseId,
   microUsd,
   nonNegativeMicroUsd,
   orgId,
@@ -22,6 +23,7 @@ import {
   taskId,
   type CompanyId,
   type EnvelopeId,
+  type LeaseId,
   type MicroUsd,
   type OrgId,
   type PrincipalId,
@@ -135,6 +137,8 @@ export interface ReserveBudgetTxInput {
 export interface ReserveBudgetInput extends ReserveBudgetTxInput {
   readonly actorPrincipalId: PrincipalId;
   readonly idempotencyKey: string;
+  readonly leaseId?: LeaseId | undefined;
+  readonly fencingEpoch?: number | bigint | undefined;
 }
 
 export interface ReserveBudgetResult {
@@ -419,7 +423,8 @@ async function collectNestedCompanyIdsForRefs(
       | 'opc.organization'
       | 'opc.task'
       | 'opc.step'
-      | 'opc.run';
+      | 'opc.run'
+      | 'opc.lease';
     readonly id: string | null | undefined;
   }[],
 ): Promise<readonly CompanyId[]> {
@@ -1060,6 +1065,41 @@ export async function reserveBudget(
   const resStepId =
     input.stepId !== undefined && input.stepId !== null ? stepId(input.stepId) : null;
 
+  const hasLeaseId = input.leaseId !== undefined;
+  const hasFencingEpoch = input.fencingEpoch !== undefined;
+  if (hasLeaseId !== hasFencingEpoch) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      'leaseId and fencingEpoch must be provided together when lease-fencing a budget reservation',
+    );
+  }
+  const targetLeaseId: LeaseId | null = hasLeaseId ? leaseId(input.leaseId!) : null;
+  let validFencingEpoch: bigint | null = null;
+  if (hasFencingEpoch) {
+    const rawEpoch = input.fencingEpoch!;
+    if (typeof rawEpoch === 'number') {
+      if (!Number.isInteger(rawEpoch) || !Number.isSafeInteger(rawEpoch) || rawEpoch < 1) {
+        throw new OpcError('VALIDATION_ERROR', 'fencingEpoch must be a positive integer', {
+          field: 'fencingEpoch',
+          value: rawEpoch,
+        });
+      }
+      validFencingEpoch = BigInt(rawEpoch);
+    } else if (typeof rawEpoch === 'bigint') {
+      if (rawEpoch < 1n || rawEpoch > 9_223_372_036_854_775_807n) {
+        throw new OpcError('VALIDATION_ERROR', 'fencingEpoch must be a positive 64-bit integer', {
+          field: 'fencingEpoch',
+          value: rawEpoch.toString(),
+        });
+      }
+      validFencingEpoch = rawEpoch;
+    } else {
+      throw new OpcError('VALIDATION_ERROR', 'fencingEpoch must be a positive integer', {
+        field: 'fencingEpoch',
+      });
+    }
+  }
+
   return await bus.execute<ReserveBudgetResult>({
     command: 'RouteOrgRequest',
     companyId: input.companyId,
@@ -1073,6 +1113,12 @@ export async function reserveBudget(
       principalId: resPrincipalId,
       taskId: resTaskId,
       stepId: resStepId,
+      ...(targetLeaseId !== null && validFencingEpoch !== null
+        ? {
+            leaseId: targetLeaseId,
+            fencingEpoch: validFencingEpoch.toString(),
+          }
+        : {}),
     },
     resolveAuthContext: async (tx) => {
       const nestedCompanyIds = await collectNestedCompanyIdsForRefs(tx.client, [
@@ -1080,6 +1126,7 @@ export async function reserveBudget(
         { table: 'opc.principal', id: resPrincipalId },
         { table: 'opc.task', id: resTaskId },
         { table: 'opc.step', id: resStepId },
+        { table: 'opc.lease', id: targetLeaseId },
       ]);
       return {
         resource: {
@@ -1089,6 +1136,294 @@ export async function reserveBudget(
       };
     },
     handler: async (tx) => {
+      const reconciledEvents: CommandOutboxEventInput[] = [];
+      const reconciledReservationIds: string[] = [];
+
+      if (targetLeaseId !== null && validFencingEpoch !== null) {
+        if (resTaskId === null || resStepId === null || resPrincipalId === null) {
+          throw new OpcError(
+            'FENCING_EPOCH_STALE',
+            'Budget reservation requires an active, matching worker lease with current fencing epoch',
+          );
+        }
+        // Canonical lock order: company_guard (held by CommandBus) -> step -> lease -> budget_account (ASC) -> envelope (ASC) -> reservation (ASC).
+        const stepRow = (
+          await tx.client.query<{ readonly id: string; readonly epoch: string | number }>(
+            `SELECT id, epoch
+             FROM opc.step
+             WHERE company_id = $1 AND id = $2
+             FOR UPDATE`,
+            [tx.companyId, resStepId],
+          )
+        ).rows[0];
+        const leaseRow = (
+          await tx.client.query<{
+            readonly company_id: string;
+            readonly task_id: string;
+            readonly step_id: string;
+            readonly worker_principal_id: string;
+            readonly epoch: string | number;
+            readonly stop_epoch: string | number;
+            readonly recovery_epoch: string | number;
+            readonly active: boolean;
+            readonly revoked: boolean;
+            readonly is_live: boolean;
+          }>(
+            `SELECT
+               company_id,
+               task_id,
+               step_id,
+               worker_principal_id,
+               epoch,
+               stop_epoch,
+               recovery_epoch,
+               active,
+               revoked,
+               (expires_at > clock_timestamp()) AS is_live
+             FROM opc.lease
+             WHERE company_id = $1 AND id = $2
+             FOR UPDATE`,
+            [tx.companyId, targetLeaseId],
+          )
+        ).rows[0];
+
+        if (stepRow === undefined || leaseRow === undefined) {
+          throw new OpcError(
+            'FENCING_EPOCH_STALE',
+            'Budget reservation requires an active, matching worker lease with current fencing epoch',
+          );
+        }
+        const stepEpoch = parseBigIntColumn(stepRow.epoch, 'step.epoch');
+        const leaseEpoch = parseBigIntColumn(leaseRow.epoch, 'lease.epoch');
+        const leaseStopEpoch = parseSafeIntColumn(leaseRow.stop_epoch, 'lease.stop_epoch');
+        const leaseRecoveryEpoch = parseSafeIntColumn(
+          leaseRow.recovery_epoch,
+          'lease.recovery_epoch',
+        );
+        if (
+          leaseRow.company_id !== tx.companyId ||
+          leaseRow.task_id !== resTaskId ||
+          leaseRow.step_id !== resStepId ||
+          leaseRow.worker_principal_id !== resPrincipalId ||
+          !leaseRow.active ||
+          leaseRow.revoked ||
+          !leaseRow.is_live ||
+          leaseEpoch !== validFencingEpoch ||
+          stepEpoch !== validFencingEpoch ||
+          leaseStopEpoch !== tx.guard.stopEpoch ||
+          leaseRecoveryEpoch !== tx.guard.recoveryEpoch
+        ) {
+          throw new OpcError(
+            'FENCING_EPOCH_STALE',
+            'Budget reservation requires an active, matching worker lease with current fencing epoch',
+          );
+        }
+
+        // Audit 5-III F-010: Transactionally reconcile any superseded lease's unspent,
+        // risk-free background hold for this step BEFORE funding its replacement hold.
+        const supersededCandidates = (
+          await tx.client.query<{
+            readonly reservation_id: string;
+            readonly envelope_id: string;
+            readonly account_id: string;
+            readonly originating_lease_id: string;
+          }>(
+            `SELECT DISTINCT ON (r.id)
+               r.id AS reservation_id,
+               r.envelope_id,
+               e.account_id,
+               ol.id AS originating_lease_id
+             FROM opc.reservation r
+             JOIN opc.envelope e
+               ON e.company_id = r.company_id
+              AND e.id = r.envelope_id
+             JOIN opc.audit_log al
+               ON al.company_id = r.company_id
+              AND al.operation = 'RouteOrgRequest'
+              AND al.decision = 'ALLOW'
+              AND al.target_type = 'reservation'
+              AND al.target_id = r.id::text
+              AND al.metadata_json->>'reservationSource' = 'background_lease'
+              AND al.metadata_json->>'leaseId' IS NOT NULL
+              AND al.metadata_json->>'leaseId' <> $3
+             JOIN opc.lease ol
+               ON ol.company_id = r.company_id
+              AND ol.id::text = al.metadata_json->>'leaseId'
+              AND ol.step_id = $2
+              AND ol.epoch < $4::bigint
+              AND (
+                ol.active = false
+                OR ol.revoked = true
+                OR ol.expires_at <= clock_timestamp()
+                OR ol.stop_epoch <> $5
+                OR ol.recovery_epoch <> $6
+              )
+             WHERE r.company_id = $1
+               AND r.step_id = $2
+               AND r.status = 'HELD'
+               AND r.held > 0
+               AND r.risk = 0
+               AND r.settled_amount = 0
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM opc.action_intent ai
+                 WHERE ai.company_id = r.company_id
+                   AND ai.reservation_id = r.id
+               )
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM opc.usage_entry ue
+                 WHERE ue.company_id = r.company_id
+                   AND ue.reservation_id = r.id
+               )
+             ORDER BY r.id ASC`,
+            [
+              tx.companyId,
+              resStepId,
+              targetLeaseId,
+              validFencingEpoch.toString(),
+              tx.guard.stopEpoch,
+              tx.guard.recoveryEpoch,
+            ],
+          )
+        ).rows;
+
+        if (supersededCandidates.length > 0) {
+          const targetAcctRef = (
+            await tx.client.query<{ readonly account_id: string }>(
+              'SELECT account_id FROM opc.envelope WHERE company_id = $1 AND id = $2',
+              [tx.companyId, targetEnvelopeId],
+            )
+          ).rows[0];
+          if (targetAcctRef === undefined) {
+            throw new OpcError(
+              'NOT_FOUND_OR_FORBIDDEN',
+              'Budget envelope not found or access denied',
+            );
+          }
+
+          // Acquire budget_account -> envelope -> reservation locks in deterministic ascending ID order
+          // (including targetAccount/targetEnvelope so reserveBudgetInTx re-acquires already-held locks with zero inversion).
+          const accountIdsToLock = Array.from(
+            new Set<string>([
+              targetAcctRef.account_id,
+              ...supersededCandidates.map((c) => c.account_id),
+            ]),
+          ).sort();
+          for (const acctId of accountIdsToLock) {
+            await lockBudgetAccountForUpdate(tx.client, tx.companyId, acctId);
+          }
+
+          const envelopeIdsToLock = Array.from(
+            new Set<EnvelopeId>([
+              targetEnvelopeId,
+              ...supersededCandidates.map((c) => envelopeId(c.envelope_id)),
+            ]),
+          ).sort();
+          const lockedEnvelopes = new Map<EnvelopeId, RawEnvelopeRow>();
+          for (const envId of envelopeIdsToLock) {
+            lockedEnvelopes.set(envId, await lockEnvelopeForUpdate(tx.client, tx.companyId, envId));
+          }
+
+          for (const candidate of supersededCandidates) {
+            const resRow = (
+              await tx.client.query<RawReservationRow>(
+                `SELECT ${RESERVATION_COLUMNS}
+                 FROM opc.reservation
+                 WHERE company_id = $1 AND id = $2
+                 FOR UPDATE`,
+                [tx.companyId, candidate.reservation_id],
+              )
+            ).rows[0];
+            if (resRow === undefined || resRow.step_id !== resStepId || resRow.status !== 'HELD') {
+              continue;
+            }
+            const currentHeld = parseBigIntColumn(resRow.held, 'reservation.held');
+            const currentRisk = parseBigIntColumn(resRow.risk, 'reservation.risk');
+            const currentSettled = parseBigIntColumn(
+              resRow.settled_amount,
+              'reservation.settled_amount',
+            );
+            const currentReleased = parseBigIntColumn(
+              resRow.released_amount,
+              'reservation.released_amount',
+            );
+            if (currentHeld <= 0n || currentRisk !== 0n || currentSettled !== 0n) {
+              continue;
+            }
+
+            const refCheck = await tx.client.query<{ readonly has_ref: number }>(
+              `SELECT 1 AS has_ref
+               WHERE EXISTS (
+                 SELECT 1
+                 FROM opc.action_intent ai
+                 WHERE ai.company_id = $1
+                   AND ai.reservation_id = $2
+               )
+               OR EXISTS (
+                 SELECT 1
+                 FROM opc.usage_entry ue
+                 WHERE ue.company_id = $1
+                   AND ue.reservation_id = $2
+               )`,
+              [tx.companyId, resRow.id],
+            );
+            if (refCheck.rows.length > 0) {
+              continue;
+            }
+
+            const candEnvelopeId = envelopeId(resRow.envelope_id);
+            const lockedEnvRow = lockedEnvelopes.get(candEnvelopeId);
+            if (lockedEnvRow === undefined) {
+              continue;
+            }
+
+            const releaseAmount = microUsd(currentHeld);
+            const nextEnvState = releaseReservationFromEnvelope(
+              toEnvelopeState(lockedEnvRow),
+              releaseAmount,
+            );
+            const updatedEnvRow = await persistEnvelopeState(
+              tx.client,
+              tx.companyId,
+              candEnvelopeId,
+              nextEnvState,
+            );
+            lockedEnvelopes.set(candEnvelopeId, updatedEnvRow);
+            const envView = mapEnvelopeRow(updatedEnvRow);
+
+            const nextReleased = currentReleased + currentHeld;
+            await tx.client.query(
+              `UPDATE opc.reservation
+               SET held = '0',
+                   released_amount = $3,
+                   status = 'RELEASED',
+                   version = version + 1,
+                   updated_at = clock_timestamp()
+               WHERE company_id = $1 AND id = $2`,
+              [tx.companyId, resRow.id, nextReleased.toString()],
+            );
+
+            reconciledReservationIds.push(resRow.id);
+            reconciledEvents.push({
+              eventType: 'budget.reservation_released',
+              aggregateType: 'reservation',
+              aggregateId: resRow.id,
+              correlationKey: envView.envelopeId,
+              payload: {
+                reservationId: resRow.id,
+                envelopeId: envView.envelopeId,
+                releasedAmountMicroUsd: releaseAmount.toString(),
+                status: 'RELEASED',
+                envelopeFreeMicroUsd: envView.freeMicroUsd,
+                reconciledSupersededLeaseId: candidate.originating_lease_id,
+                replacementLeaseId: targetLeaseId,
+                stepId: resStepId,
+              },
+            });
+          }
+        }
+      }
       const txOut = await reserveBudgetInTx(tx.client, {
         companyId: tx.companyId,
         envelopeId: targetEnvelopeId,
@@ -1103,7 +1438,23 @@ export async function reserveBudget(
         targetType: 'reservation',
         targetId: txOut.result.reservationId,
         auditSummary: `Reserved ${amount.toString()} on envelope ${targetEnvelopeId}`,
-        events: txOut.events,
+        ...(targetLeaseId !== null && validFencingEpoch !== null
+          ? {
+              auditMetadata: {
+                action: 'reserve_budget',
+                reservationSource: 'background_lease',
+                leaseId: targetLeaseId,
+                fencingEpoch: validFencingEpoch.toString(),
+                taskId: resTaskId,
+                stepId: resStepId,
+                envelopeId: targetEnvelopeId,
+                ...(reconciledReservationIds.length > 0
+                  ? { reconciledSupersededReservationIds: reconciledReservationIds }
+                  : {}),
+              },
+            }
+          : {}),
+        events: [...reconciledEvents, ...txOut.events],
       };
     },
   });

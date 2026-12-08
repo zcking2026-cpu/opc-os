@@ -1,19 +1,25 @@
-# OPC OS 发布就绪评估报告（Release Readiness — Stage 0 + Batches 1–4）
+# OPC OS 发布就绪评估报告（Release Readiness — Stage 0 + Batches 1–5）
 
 > # 当前综合判定（CURRENT VERDICT）：`NOT PRODUCTION-READY`
 > **（BLOCKED ON FOUNDER DECISIONS & PRODUCTION EVIDENCE）**
 >
-> **状态定位**：已从 Stage 0 推进至“**已完成 Batches 1–4 安全止血、运行态解耦与 M0 隔离探针的本地工程基线（Hardened Local PG16/Docker Engineering Baseline Only）**”，**绝未达到生产环境或真实商业运营就绪标准**。
+> **状态定位**：已从 Stage 0 推进至“**已完成 Batches 1–5 安全止血、运行态多实例加固、CI/RLS 迁移准备与 44 入口鉴权审计的本地工程基线（Hardened Local PG16/Docker Engineering Baseline Only）**”，**绝未达到生产环境或真实商业运营就绪标准**。
 >
-> ### 已实证进展（`LOCAL_PG16_DOCKER` + `UNIT_MOCK` + `LIVE_PROVIDER_PROBE`，Batches 1–4）
+> ### 已实证进展（`LOCAL_PG16_DOCKER` + `UNIT_MOCK` + `LIVE_PROVIDER_PROBE`，Batches 1–5）
 > 1. **核心安全、上下文与运行态止血落地**：L5/L6 抗裁剪上下文 + DB 核验父任务绑定 + 实时 DB Manifest/授权/租约工具守卫（Batch 1 `d1de30e`）；租户隔离 `ManagedMcpGateway`/`ExternalMcpManager` + DB 能力头回填/对账 + `networkMode='none'` + `CREATED` 拦截与回滚后 `DENY` 审计 + HR Blocker #7 `asset_lineage_edge` + `ReconcileFact` HTTP/CLI（Batch 2 `b886df6`）；可选 `HttpEmbeddingProvider` + 鉴权前置守卫 + 双通道并发运行态与无上限 `bigint` 老化 + `@opc/org` TTL + 主动 UTC 扫描与去重 `P1`/`P2` 注意力收件箱 + M7 `telemetryOnly` 灰度写回 + L5 活跃 `Skill` 三态作用域 + 完整 `CognitiveStrategyRecord`（Batch 3 `7bfcffc`）；Agent 14 项能力审计由 Stage 0 `A=0, B=0, C=5, D=8, E=0, F=1` 改善至 **`A=0, B=10, C=3, D=1, E=0, F=0`**（`A` 严格保持 `0`）。
-> 2. **M0 隔离探针与显式故障矩阵验证**：`G01` v4.0.0 13-SQL 临时 PG16 探针 **13/13 PASS**（97 表、97/97 RLS、`EV-09`）、`G03`/`Q-04` 离线只读 `codex-cli 0.172.0` 参数盘点（`EV-09`）、`G02`/`H14` 6 核心表非特权 + 强制 RLS 隔离原型 **1/1 PASS**（`EV-10`）、显式 `FT-01`–`FT-09` 故障矩阵 **9/9 PASS**（`EV-10`）；最新单次回归 **42 文件 / 469/469 用例 PASS**（全仓 96 个 `.test.ts` 文件），Batches 1–3 CrossVerify 独立审查遗留 0 CRITICAL/HIGH/MEDIUM/LOW。
+> 2. **M0 隔离探针与显式故障矩阵验证（Batch 4）**：`G01` v4.0.0 13-SQL 临时 PG16 探针 **13/13 PASS**（97 表、97/97 RLS、`EV-09`）、`G03`/`Q-04` 离线只读 `codex-cli 0.172.0` 参数盘点（`EV-09`）、`G02`/`H14` 6 核心表非特权 + 强制 RLS 隔离原型 **1/1 PASS**（`EV-10`）、显式 `FT-01`–`FT-09` 故障矩阵 **9/9 PASS**（`EV-10`）。
+> 3. **Batch 5 CI、129 表 RLS 候选、44 入口审计、双实例公平调度与 Embedding/MCP 加固（`EV-11`）**：
+>    - 新增 `.github/workflows/ci.yml`（7 Jobs / 8 Checks）、`.github/BRANCH_PROTECTION.md`、`scripts/verify-migrations.mjs` 与根+5子包 `passWithNoTests: false`；
+>    - 暂存 `docs/migrations/0011_rls_candidate/0011_rls_non_superuser_{candidate,rollback}.sql` 与 [RLS_MIGRATION_READINESS_REPORT.md](./RLS_MIGRATION_READINESS_REPORT.md)（零触碰 `opc_dev` 与活跃 `migrations/`），并在独立一次性 PG16 容器完成 129/129 表隔离、10/10 发现函数、非特权 `opc_recovery` 灾备及老库属主交接/回滚重试演练（`batch5-rls-migration-readiness.test.ts` **4/4 PASS**）；
+>    - 完成 [API_AUTHORIZATION_MATRIX_AUDIT.md](./API_AUTHORIZATION_MATRIX_AUDIT.md)（44×11 实码映射：`12 VERIFIED / 29 PARTIAL / 0 BLOCKED / 3 NOT_STARTED`）、`CommandBus` 全仓回滚后 `DENY` 去重、Oracle 关闭与实时 SSE 撤销断流（`batch5-api-auth-matrix.test.ts` **9/9 PASS**）；
+>    - 复用双通道运行态完成双独立实例并发安全与多租户防饥饿公平调度（`batch5-multi-instance-fairness.test.ts` **34/34 PASS**），以及 Embedding 上限与 External MCP 2PC 持久化/跨进程锁/URL userinfo Basic Auth/HTTP 诊断脱敏（`external-mcp-manager.test.ts` **28/28 PASS**、`batch5-embedding-mcp-hardening.test.ts` **13/13 PASS**）；
+>    - 最新单次全仓 10/10 连续回归全部 **`EXIT 0`**（单元 34/420、沙盒 4/37、迁移 11/11、CI 双分片 58/361、E2E 7/23、控制台 4/34）；3 项 CrossVerify Session-3 Round-3 极窄衍生边界按用户选项 1 单列为下一小批次待办（见 `EV-11`）。
 >
 > ### 仍严格否决生产上线的硬阻塞项（Fail-Closed Blockers — BLOCKED ON FOUNDER & PROD EVIDENCE）
-> 1. **实库 PostgreSQL 非特权角色 + 强制 RLS 尚未切换（`GAP-CODE-01`）**：`opc_dev` 与 `migrations/0000–0010` 仍为 `0/129` 表开 RLS、仅超级用户 `opc`（隔离原型已过，实库切换严格等待 Founder 签批 `FOUNDER_DECISIONS.md` §6 方案 A/B）。
+> 1. **实库 PostgreSQL 非特权角色 + 强制 RLS 尚未切换（`GAP-CODE-01`）**：`opc_dev` 与 `migrations/0000–0010` 仍严格保持 `0/129` 表开 RLS、仅超级用户 `opc`（候选 `0011` 与 129 表临时库演练已 `VERIFIED`，实库切换严格等待 Founder 签批 `FOUNDER_DECISIONS.md` §6 方案 A/B）。
 > 2. **生产外部副作用通道未签批（`GAP-CODE-02`）**：`apps/server/src/index.ts` 故意维持 `actionAdapter = undefined` / `blockUnconfiguredOutboundDispatch: true`，待 Founder 签批 §7 外部渠道授权。
 > 3. **活体 Codex、强沙盒与商业数据源版权未签批**：`Q-04`（活体 Codex 生命周期 `start`..`cleanup` 仍 `unknown`）、`Q-07`（非信任代码强隔离威胁模型，默认 Docker 未证明强逃逸防护）、`Q-15`（0 份已核验版权白名单）。
-> 4. **基线治理、有限配额与 44 入口鉴权台账未签批**：`OPC-OS-v4.0.0-draft` 仍为未冻结 `draft/candidate`；43 份 ADR 0 签批、缺 `ADR-0044`；9 项 `SEM-DEP` 未签字；4 个有限默认租户配额整数未定；44 入口 `API-01..04` 逐行服务端权限实测仍为 **`not_executed`**。
+> 4. **基线治理、有限配额、远端 CI 分支保护与 44 入口剩余项**：`OPC-OS-v4.0.0-draft` 仍为未冻结 `draft/candidate`；43 份 ADR 0 签批、缺 `ADR-0044`；9 项 `SEM-DEP` 未签字；4 个有限默认租户配额整数未定；44 入口 `API-01..04` 当前 `12 VERIFIED / 29 PARTIAL / 3 NOT_STARTED`（待 `ADR-0044` + 实库 RLS + 补齐 3 缺失入口）；远端 GitHub Actions 首次绿灯与分支保护待管理员激活。
 > 5. **零生产实绩与零自动化活体回归**：全仓自动化活体模型 E2E 仍为 **`0`** 文件；**`REAL_PRODUCTION_BUSINESS = 0`**（零真实客户、零外部计费对账、零跨机 RTO/RPO 实测、零第三方安全审计）。
 
 ---

@@ -11,6 +11,8 @@ import {
   DeterministicEmbeddingProvider,
   ExternalMcpManager,
   type EmbeddingProviderPort,
+  type ExternalMcpConfigStorePort,
+  type HydratePersistedExternalMcpServersResult,
   type LocalArtifactStore,
   type ManagedMcpGateway,
   type ModelGatewayPort,
@@ -18,14 +20,20 @@ import {
   type SandboxedCodingRuntimeAdapter,
   type WebhookNotificationAdapter,
 } from '@opc/gateway';
-import { CommandBus } from '@opc/kernel';
+import { CommandBus, lockCompanyGuard, withTransaction } from '@opc/kernel';
 import type {
   ContinuityDrillRuntimeDeps,
   DisasterRecoveryRuntimeDeps,
 } from '@opc/operations';
-import { OpcError, type CompanyId, type OpcErrorCode, type PrincipalId } from '@opc/shared';
+import {
+  OpcError,
+  companyId as toCompanyId,
+  type CompanyId,
+  type OpcErrorCode,
+  type PrincipalId,
+} from '@opc/shared';
 import Fastify, { type FastifyInstance } from 'fastify';
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import {
   OpcServerBackgroundRuntime,
   type BackgroundRuntimeOptions,
@@ -61,6 +69,7 @@ export interface CreateOpcServerDeps {
   readonly modelGateway?: ModelGatewayPort;
   readonly fallbackModelGateway?: ModelGatewayPort;
   readonly mcpGateway?: ManagedMcpGateway;
+  readonly externalMcpConfigStore?: ExternalMcpConfigStorePort;
   readonly externalMcpManager?: ExternalMcpManager;
   readonly trustedRawStdioCompanyId?: CompanyId;
   readonly sandboxRunner?: SandboxRunnerPort;
@@ -97,6 +106,124 @@ const OPC_ERROR_HTTP_STATUS: Readonly<Record<OpcErrorCode, number>> = {
   RESOURCE_BUSY: 429,
   UNKNOWN_EXTERNAL_EFFECT: 502,
 };
+
+const EXTERNAL_MCP_COMPANY_UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+async function hasBlockingContinuityTier(
+  queryable: Pool | PoolClient,
+  companyId: string,
+): Promise<'SAFE_STOP' | 'READ_ONLY' | null> {
+  const regRes = await queryable.query<{ readonly exists: string | null }>(
+    `SELECT to_regclass('opc.provider_continuity_plan')::text AS exists`,
+  );
+  if (regRes.rows[0]?.exists === null || regRes.rows[0]?.exists === undefined) {
+    return null;
+  }
+  const tierRes = await queryable.query<{ readonly degradation_tier: string }>(
+    `SELECT degradation_tier
+     FROM opc.provider_continuity_plan
+     WHERE company_id = $1
+       AND degradation_tier IN ('SAFE_STOP', 'READ_ONLY')`,
+    [companyId],
+  );
+  if (tierRes.rows.some((r) => r.degradation_tier === 'SAFE_STOP')) {
+    return 'SAFE_STOP';
+  }
+  if (tierRes.rows.some((r) => r.degradation_tier === 'READ_ONLY')) {
+    return 'READ_ONLY';
+  }
+  return null;
+}
+
+/**
+ * Hydrates persisted dynamic External MCP server configurations for active, non-stopped,
+ * non-`READ_ONLY`/`SAFE_STOP` `opc.company` tenants while honoring `trustedRawStdioCompanyId`
+ * and fencing post-handshake activation under `opc.company_guard FOR UPDATE`.
+ */
+export async function hydratePersistedExternalMcpServersFromDb(params: {
+  readonly pool: Pool;
+  readonly externalMcpManager: ExternalMcpManager;
+  readonly trustedRawStdioCompanyId?: CompanyId;
+  readonly writeStdout?: (chunk: string) => void;
+  readonly writeStderr?: (chunk: string) => void;
+}): Promise<HydratePersistedExternalMcpServersResult> {
+  const result = await params.externalMcpManager.hydratePersistedServers({
+    ...(params.trustedRawStdioCompanyId !== undefined
+      ? { trustedRawStdioCompanyId: params.trustedRawStdioCompanyId }
+      : {}),
+    isCompanyAllowed: async (rawCompanyId: string): Promise<boolean> => {
+      if (!EXTERNAL_MCP_COMPANY_UUID_PATTERN.test(rawCompanyId)) {
+        return false;
+      }
+      const res = await params.pool.query<{ readonly id: string }>(
+        `SELECT c.id
+         FROM opc.company c
+         JOIN opc.company_guard g ON g.company_id = c.id
+         WHERE c.id = $1
+           AND c.status = 'ACTIVE'
+           AND g.stopped = false`,
+        [rawCompanyId],
+      );
+      if (res.rows.length === 0) {
+        return false;
+      }
+      const blockingTier = await hasBlockingContinuityTier(params.pool, rawCompanyId);
+      return blockingTier === null;
+    },
+    runActivationUnderFence: async (
+      rawCompanyId: string,
+      _serverId: string,
+      commitActivation: () => Promise<void>,
+    ): Promise<void> => {
+      if (!EXTERNAL_MCP_COMPANY_UUID_PATTERN.test(rawCompanyId)) {
+        throw new OpcError('FORBIDDEN', 'Invalid companyId for persisted External MCP hydration');
+      }
+      await withTransaction(params.pool, async (client) => {
+        const guard = await lockCompanyGuard(client, toCompanyId(rawCompanyId));
+        const companyRes = await client.query<{ readonly status: string }>(
+          `SELECT status FROM opc.company WHERE id = $1`,
+          [rawCompanyId],
+        );
+        const companyStatus = companyRes.rows[0]?.status;
+        if (companyStatus !== 'ACTIVE') {
+          throw new OpcError(
+            'FORBIDDEN',
+            `Company is not ACTIVE (status=${companyStatus ?? 'MISSING'}); skipping external MCP activation`,
+          );
+        }
+        if (guard.stopped) {
+          throw new OpcError(
+            'COMPANY_STOPPED',
+            'Company is stopped; skipping external MCP activation',
+          );
+        }
+        const blockingTier = await hasBlockingContinuityTier(client, rawCompanyId);
+        if (blockingTier !== null) {
+          throw new OpcError(
+            'COMPANY_STOPPED',
+            `Company continuity plan is in ${blockingTier} degradation tier; skipping external MCP activation`,
+          );
+        }
+        await commitActivation();
+      });
+    },
+  });
+
+  for (const item of result.hydrated) {
+    params.writeStdout?.(
+      `OPC OS Persisted External MCP hydrated: ${item.serverId} (company=${item.companyId}, ${item.toolCount} tools)\n`,
+    );
+  }
+  for (const item of result.skipped) {
+    if (item.reason !== 'already connected') {
+      params.writeStderr?.(
+        `Warning: Skipping persisted External MCP server "${item.serverId}" (company=${item.companyId}): ${item.reason}\n`,
+      );
+    }
+  }
+  return result;
+}
 
 /**
  * Builds the OPC OS Phase 1-3 Fastify 5 monolith API + static Founder Console server.
@@ -163,7 +290,12 @@ export function createOpcServer(deps: CreateOpcServerDeps): FastifyInstance {
   const externalMcpManager =
     deps.externalMcpManager ??
     (deps.mcpGateway !== undefined
-      ? new ExternalMcpManager({ mcpGateway: deps.mcpGateway })
+      ? new ExternalMcpManager({
+          mcpGateway: deps.mcpGateway,
+          ...(deps.externalMcpConfigStore !== undefined
+            ? { configStore: deps.externalMcpConfigStore }
+            : {}),
+        })
       : undefined);
 
   app.addHook('onClose', async () => {
@@ -196,6 +328,19 @@ export function createOpcServer(deps: CreateOpcServerDeps): FastifyInstance {
         }
         throw error;
       }
+    });
+  }
+
+  if (externalMcpManager !== undefined && externalMcpManager.hasConfigStore()) {
+    const manager = externalMcpManager;
+    app.addHook('onReady', async () => {
+      await hydratePersistedExternalMcpServersFromDb({
+        pool: deps.pool,
+        externalMcpManager: manager,
+        ...(deps.trustedRawStdioCompanyId !== undefined
+          ? { trustedRawStdioCompanyId: deps.trustedRawStdioCompanyId }
+          : {}),
+      });
     });
   }
 

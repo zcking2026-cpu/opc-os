@@ -23,6 +23,7 @@ import {
   assertUuidString,
   parseSafeIntColumn,
   parseTimestampColumn,
+  wasDeniedAuditRecorded,
   type CommandExecutionResult,
   type DeniedAuditEntry,
   type PartialAuthContextOverrides,
@@ -798,7 +799,9 @@ async function executeWithDeniedAudit<TResult>(
       deniedAuditEntry = entry;
     });
   } catch (error) {
-    const finalEntry = deniedAuditEntry ?? onCaught?.(error) ?? null;
+    const finalEntry = wasDeniedAuditRecorded(error)
+      ? null
+      : (deniedAuditEntry ?? onCaught?.(error) ?? null);
     if (finalEntry !== null) {
       await bus.recordDeniedAudit(finalEntry);
     }
@@ -2412,6 +2415,15 @@ export async function acceptFulfillment(
         companyId: input.companyId,
         actorPrincipalId: input.actorPrincipalId,
         idempotencyKey: input.idempotencyKey,
+        deniedAuditTarget: {
+          targetType: 'fulfillment',
+          targetId: targetFulfillmentId,
+          metadata: {
+            action: 'accept_fulfillment',
+            fulfillmentId: targetFulfillmentId,
+            verdict,
+          },
+        },
         payload: {
           action: 'accept_fulfillment',
           acceptanceId: requestedAcceptanceId,

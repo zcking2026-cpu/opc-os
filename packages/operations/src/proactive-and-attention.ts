@@ -27,6 +27,7 @@ import {
   parseSafeIntColumn,
   parseTimestampColumn,
   serializeJsonObject,
+  wasDeniedAuditRecorded,
   type CommandExecutionResult,
   type CommandHandlerOutput,
   type DeniedAuditEntry,
@@ -339,6 +340,30 @@ export interface ListInitiativeMissionsInput {
   readonly limit?: number | undefined;
 }
 
+export type AttentionStepPrecondition =
+  | {
+      readonly mode: 'pre_claim';
+      readonly stepId: string;
+      readonly expectedStatus: string;
+      readonly expectedVersion: number;
+      readonly requireNoLiveLease: true;
+    }
+  | {
+      readonly mode: 'post_claim_lease';
+      readonly stepId: string;
+      readonly leaseId: string;
+      readonly expectedFencingEpoch: number;
+      readonly disallowedStatuses?: readonly string[];
+      readonly requiredStepStatus?: string | undefined;
+      readonly requirePendingWait?: boolean | undefined;
+      readonly waitId?: string | undefined;
+    }
+  | {
+      readonly mode: 'verifying_result';
+      readonly stepId: string;
+      readonly stepResultId: string;
+    };
+
 export interface EnqueueAttentionItemInput {
   readonly companyId: CompanyId;
   readonly actorPrincipalId: PrincipalId;
@@ -360,6 +385,7 @@ export interface EnqueueAttentionItemInput {
   readonly humanMinutesEstimate?: number | undefined;
   readonly defaultAuthorizedBehavior?: string | undefined;
   readonly deadlineIso?: string | null | undefined;
+  readonly stepPrecondition?: AttentionStepPrecondition | undefined;
 }
 
 export interface UpdateAttentionSilencePolicyInput {
@@ -820,7 +846,9 @@ async function executeWithDeniedAudit<TResult>(
       deniedAuditEntry = entry;
     });
   } catch (error) {
-    const finalEntry = deniedAuditEntry ?? onCaught?.(error) ?? null;
+    const finalEntry = wasDeniedAuditRecorded(error)
+      ? null
+      : (deniedAuditEntry ?? onCaught?.(error) ?? null);
     if (finalEntry !== null) {
       await bus.recordDeniedAudit(finalEntry);
     }
@@ -834,6 +862,10 @@ type ProactiveAttentionTenantTable =
   | 'opc.envelope'
   | 'opc.budget_account'
   | 'opc.task'
+  | 'opc.step'
+  | 'opc.lease'
+  | 'opc.step_result'
+  | 'opc.wait_registration'
   | 'opc.outbox_event'
   | 'opc.attention_item';
 
@@ -1443,6 +1475,11 @@ async function executeProactiveWithStopFallback<TResult>(params: {
           actorPrincipalId: params.actorPrincipalId,
           idempotencyKey: params.idempotencyKey,
           payload: params.payload,
+          deniedAuditTarget: {
+            targetType: params.targetType,
+            targetId: params.targetId,
+            metadata: params.payload,
+          },
           resolveAuthContext: params.resolveAuthContext,
           handler: wrappedHandler,
         });
@@ -1458,6 +1495,11 @@ async function executeProactiveWithStopFallback<TResult>(params: {
             actorPrincipalId: params.actorPrincipalId,
             idempotencyKey: params.idempotencyKey,
             payload: params.payload,
+            deniedAuditTarget: {
+              targetType: params.targetType,
+              targetId: params.targetId,
+              metadata: params.payload,
+            },
             resolveAuthContext: async (tx) => {
               const base = await params.resolveAuthContext(tx);
               return {
@@ -1610,6 +1652,11 @@ export async function publishInitiativePolicy(
         actorPrincipalId: input.actorPrincipalId,
         idempotencyKey: input.idempotencyKey,
         payload,
+        deniedAuditTarget: {
+          targetType: 'initiative_policy_revision',
+          targetId: requestedMissionId,
+          metadata: payload,
+        },
         resolveAuthContext: async (tx) => {
           const refs: TenantLookupRef[] = [{ table: 'opc.principal', id: ownerPrincipal }];
           if (UUID_REGEX.test(budgetRef)) {
@@ -1864,6 +1911,11 @@ export async function toggleInitiativeHead(
         actorPrincipalId: input.actorPrincipalId,
         idempotencyKey: input.idempotencyKey,
         payload,
+        deniedAuditTarget: {
+          targetType: 'initiative_head',
+          targetId: targetMissionId,
+          metadata: payload,
+        },
         resolveAuthContext: async (tx) =>
           await buildNestedAuthContext(tx.client, tx.companyId, [], [targetMissionId]),
         handler: async (tx) => {
@@ -2699,6 +2751,11 @@ export async function bindInitiativeTask(
         actorPrincipalId: input.actorPrincipalId,
         idempotencyKey: input.idempotencyKey,
         payload,
+        deniedAuditTarget: {
+          targetType: 'initiative_task_binding',
+          targetId: `${targetMissionId}:${occurrenceKey}`,
+          metadata: payload,
+        },
         resolveAuthContext: async (tx) =>
           await buildNestedAuthContext(
             tx.client,
@@ -3140,6 +3197,101 @@ export async function enqueueAttentionItem(
   const deadlineParsed = parseOptionalStrictIsoTimestamp(input.deadlineIso, 'deadlineIso');
   const deadlineIso = deadlineParsed?.iso ?? null;
 
+  let normalizedStepPrecondition: AttentionStepPrecondition | null = null;
+  if (input.stepPrecondition !== undefined) {
+    const rawPre = input.stepPrecondition;
+    if (typeof rawPre !== 'object' || rawPre === null) {
+      throw new OpcError('VALIDATION_ERROR', 'stepPrecondition must be an object');
+    }
+    const validPreStepId = assertUuidString(rawPre.stepId, 'stepPrecondition.stepId');
+    if (rawPre.mode === 'pre_claim') {
+      const expectedStatus = assertNonEmptyText(
+        rawPre.expectedStatus,
+        'stepPrecondition.expectedStatus',
+      );
+      const expectedVersion = assertPositiveSafeInt(
+        rawPre.expectedVersion,
+        'stepPrecondition.expectedVersion',
+      );
+      if (rawPre.requireNoLiveLease !== true) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          'stepPrecondition.requireNoLiveLease must be true for pre_claim mode',
+        );
+      }
+      normalizedStepPrecondition = {
+        mode: 'pre_claim',
+        stepId: validPreStepId,
+        expectedStatus,
+        expectedVersion,
+        requireNoLiveLease: true,
+      };
+    } else if (rawPre.mode === 'post_claim_lease') {
+      const validPreLeaseId = assertUuidString(rawPre.leaseId, 'stepPrecondition.leaseId');
+      const expectedFencingEpoch = assertPositiveSafeInt(
+        rawPre.expectedFencingEpoch,
+        'stepPrecondition.expectedFencingEpoch',
+      );
+      let normalizedDisallowedStatuses: readonly string[] | undefined;
+      if (rawPre.disallowedStatuses !== undefined) {
+        if (!Array.isArray(rawPre.disallowedStatuses)) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            'stepPrecondition.disallowedStatuses must be an array of strings',
+          );
+        }
+        normalizedDisallowedStatuses = rawPre.disallowedStatuses.map((status, idx) =>
+          assertNonEmptyText(status, `stepPrecondition.disallowedStatuses[${idx}]`),
+        );
+      }
+      const normalizedRequiredStepStatus =
+        rawPre.requiredStepStatus !== undefined
+          ? assertNonEmptyText(rawPre.requiredStepStatus, 'stepPrecondition.requiredStepStatus')
+          : undefined;
+      if (
+        rawPre.requirePendingWait !== undefined &&
+        typeof rawPre.requirePendingWait !== 'boolean'
+      ) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          'stepPrecondition.requirePendingWait must be a boolean',
+        );
+      }
+      const normalizedWaitId =
+        rawPre.waitId !== undefined
+          ? assertUuidString(rawPre.waitId, 'stepPrecondition.waitId')
+          : undefined;
+      normalizedStepPrecondition = {
+        mode: 'post_claim_lease',
+        stepId: validPreStepId,
+        leaseId: validPreLeaseId,
+        expectedFencingEpoch,
+        ...(normalizedDisallowedStatuses !== undefined
+          ? { disallowedStatuses: normalizedDisallowedStatuses }
+          : {}),
+        ...(normalizedRequiredStepStatus !== undefined
+          ? { requiredStepStatus: normalizedRequiredStepStatus }
+          : {}),
+        ...(rawPre.requirePendingWait !== undefined
+          ? { requirePendingWait: rawPre.requirePendingWait }
+          : {}),
+        ...(normalizedWaitId !== undefined ? { waitId: normalizedWaitId } : {}),
+      };
+    } else if (rawPre.mode === 'verifying_result') {
+      const validPreStepResultId = assertUuidString(
+        rawPre.stepResultId,
+        'stepPrecondition.stepResultId',
+      );
+      normalizedStepPrecondition = {
+        mode: 'verifying_result',
+        stepId: validPreStepId,
+        stepResultId: validPreStepResultId,
+      };
+    } else {
+      throw new OpcError('VALIDATION_ERROR', 'Unsupported stepPrecondition.mode');
+    }
+  }
+
   const busPayload = {
     action: 'enqueue_attention_item',
     itemId: requestedItemId,
@@ -3158,6 +3310,9 @@ export async function enqueueAttentionItem(
     humanMinutesEstimate,
     defaultAuthorizedBehavior,
     deadlineIso,
+    ...(normalizedStepPrecondition !== null
+      ? { stepPrecondition: normalizedStepPrecondition }
+      : {}),
   };
 
   const resolveAuthContext = async (tx: LockedCommandTx): Promise<PartialAuthContextOverrides> =>
@@ -3165,6 +3320,31 @@ export async function enqueueAttentionItem(
       { table: 'opc.attention_item', id: requestedItemId },
       { table: 'opc.principal', id: recipientPrincipal },
       { table: 'opc.organization', id: sourceOrgId },
+      ...(normalizedStepPrecondition !== null
+        ? [
+            { table: 'opc.step' as const, id: normalizedStepPrecondition.stepId },
+            ...(normalizedStepPrecondition.mode === 'post_claim_lease'
+              ? [
+                  { table: 'opc.lease' as const, id: normalizedStepPrecondition.leaseId },
+                  ...(normalizedStepPrecondition.waitId !== undefined
+                    ? [
+                        {
+                          table: 'opc.wait_registration' as const,
+                          id: normalizedStepPrecondition.waitId,
+                        },
+                      ]
+                    : []),
+                ]
+              : normalizedStepPrecondition.mode === 'verifying_result'
+                ? [
+                    {
+                      table: 'opc.step_result' as const,
+                      id: normalizedStepPrecondition.stepResultId,
+                    },
+                  ]
+                : []),
+          ]
+        : []),
     ]);
 
   let deniedAudit: DeniedAuditEntry | null = null;
@@ -3208,6 +3388,490 @@ export async function enqueueAttentionItem(
       );
       if (orgRes.rows.length === 0) {
         throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Source organization not found or access denied');
+      }
+    }
+
+    if (normalizedStepPrecondition !== null) {
+      const stepRow = (
+        await tx.client.query<{
+          readonly status: string;
+          readonly version: string | number;
+          readonly epoch: string | number;
+        }>(
+          `SELECT status, version, epoch
+           FROM opc.step
+           WHERE company_id = $1 AND id = $2
+           FOR SHARE`,
+          [tx.companyId, normalizedStepPrecondition.stepId],
+        )
+      ).rows[0];
+
+      if (normalizedStepPrecondition.mode === 'pre_claim') {
+        const liveLeaseRes = await tx.client.query<{ readonly exists_flag: number }>(
+          `SELECT 1 AS exists_flag
+           FROM opc.lease
+           WHERE company_id = $1
+             AND step_id = $2
+             AND active = true
+             AND revoked = false
+             AND expires_at > clock_timestamp()
+             AND stop_epoch = $3
+             AND recovery_epoch = $4
+           LIMIT 1`,
+          [
+            tx.companyId,
+            normalizedStepPrecondition.stepId,
+            tx.guard.stopEpoch,
+            tx.guard.recoveryEpoch,
+          ],
+        );
+
+        if (
+          stepRow === undefined ||
+          tx.guard.stopped ||
+          stepRow.status !== normalizedStepPrecondition.expectedStatus ||
+          parseSafeIntColumn(stepRow.version, 'step.version') !==
+            normalizedStepPrecondition.expectedVersion ||
+          liveLeaseRes.rows.length > 0
+        ) {
+          throw new OpcError(
+            'CONFLICT_CAS',
+            'Step state changed before enqueueing attention item',
+            {
+              staleStepPrecondition: true,
+              stepId: normalizedStepPrecondition.stepId,
+              mode: 'pre_claim',
+            },
+          );
+        }
+      } else if (normalizedStepPrecondition.mode === 'verifying_result') {
+        const pendingResultRes = await tx.client.query<{ readonly exists_flag: number }>(
+          `SELECT 1 AS exists_flag
+           FROM opc.step_result
+           WHERE company_id = $1
+             AND step_id = $2
+             AND id = $3
+             AND verdict = 'PENDING'
+           LIMIT 1
+           FOR SHARE`,
+          [
+            tx.companyId,
+            normalizedStepPrecondition.stepId,
+            normalizedStepPrecondition.stepResultId,
+          ],
+        );
+
+        if (
+          stepRow === undefined ||
+          stepRow.status !== 'VERIFYING' ||
+          pendingResultRes.rows.length === 0
+        ) {
+          throw new OpcError(
+            'CONFLICT_CAS',
+            'Step verification state changed before enqueueing attention item',
+            {
+              staleStepPrecondition: true,
+              stepId: normalizedStepPrecondition.stepId,
+              stepResultId: normalizedStepPrecondition.stepResultId,
+              mode: 'verifying_result',
+            },
+          );
+        }
+      } else {
+        const disallowed = new Set(
+          normalizedStepPrecondition.disallowedStatuses ?? ['VERIFYING', 'SUCCEEDED', 'CANCELLED'],
+        );
+        const leaseRow = (
+          await tx.client.query<{
+            readonly step_id: string;
+            readonly epoch: string | number;
+            readonly stop_epoch: string | number;
+            readonly recovery_epoch: string | number;
+            readonly active: boolean;
+            readonly revoked: boolean;
+            readonly lease_unexpired: boolean;
+          }>(
+            `SELECT
+               step_id,
+               epoch,
+               stop_epoch,
+               recovery_epoch,
+               active,
+               revoked,
+               (expires_at > clock_timestamp()) AS lease_unexpired
+             FROM opc.lease
+             WHERE company_id = $1 AND id = $2
+             FOR SHARE`,
+            [tx.companyId, normalizedStepPrecondition.leaseId],
+          )
+        ).rows[0];
+        const newerLeaseRes = await tx.client.query<{ readonly exists_flag: number }>(
+          `SELECT 1 AS exists_flag
+           FROM opc.lease
+           WHERE company_id = $1
+             AND step_id = $2
+             AND epoch > $3
+           LIMIT 1`,
+          [
+            tx.companyId,
+            normalizedStepPrecondition.stepId,
+            normalizedStepPrecondition.expectedFencingEpoch,
+          ],
+        );
+
+        const mustVerifyPendingWait =
+          normalizedStepPrecondition.requirePendingWait === true ||
+          normalizedStepPrecondition.waitId !== undefined;
+        let pendingWaitRow:
+          | {
+              readonly id: string;
+              readonly wait_kind: string;
+              readonly anchor_sequence: string | number;
+              readonly match_event_type: string | null;
+              readonly match_correlation_key: string | null;
+              readonly deadline_at: Date | string | null;
+              readonly is_expired: boolean;
+            }
+          | undefined;
+        if (mustVerifyPendingWait) {
+          const pendingWaitRes = await tx.client.query<{
+            readonly id: string;
+            readonly wait_kind: string;
+            readonly anchor_sequence: string | number;
+            readonly match_event_type: string | null;
+            readonly match_correlation_key: string | null;
+            readonly deadline_at: Date | string | null;
+            readonly is_expired: boolean;
+          }>(
+            `SELECT
+               id,
+               wait_kind,
+               anchor_sequence,
+               match_event_type,
+               match_correlation_key,
+               deadline_at,
+               (deadline_at IS NOT NULL AND deadline_at <= clock_timestamp()) AS is_expired
+             FROM opc.wait_registration
+             WHERE company_id = $1
+               AND step_id = $2
+               AND state = 'PENDING'
+               AND ($3::uuid IS NULL OR id = $3)
+             ORDER BY created_at DESC, id DESC
+             LIMIT 1
+             FOR SHARE`,
+            [
+              tx.companyId,
+              normalizedStepPrecondition.stepId,
+              normalizedStepPrecondition.waitId ?? null,
+            ],
+          );
+          pendingWaitRow = pendingWaitRes.rows[0];
+        }
+        const hasPendingWait = !mustVerifyPendingWait || pendingWaitRow !== undefined;
+
+        if (
+          stepRow === undefined ||
+          disallowed.has(stepRow.status) ||
+          (normalizedStepPrecondition.requiredStepStatus !== undefined &&
+            stepRow.status !== normalizedStepPrecondition.requiredStepStatus) ||
+          (mustVerifyPendingWait && (stepRow.status !== 'WAITING' || !hasPendingWait)) ||
+          parseSafeIntColumn(stepRow.epoch, 'step.epoch') !==
+            normalizedStepPrecondition.expectedFencingEpoch ||
+          leaseRow === undefined ||
+          leaseRow.step_id !== normalizedStepPrecondition.stepId ||
+          leaseRow.revoked ||
+          parseSafeIntColumn(leaseRow.epoch, 'lease.epoch') !==
+            normalizedStepPrecondition.expectedFencingEpoch ||
+          parseSafeIntColumn(leaseRow.stop_epoch, 'lease.stop_epoch') !== tx.guard.stopEpoch ||
+          parseSafeIntColumn(leaseRow.recovery_epoch, 'lease.recovery_epoch') !==
+            tx.guard.recoveryEpoch ||
+          newerLeaseRes.rows.length > 0
+        ) {
+          throw new OpcError(
+            'CONFLICT_CAS',
+            'Step lease superseded before enqueueing attention item',
+            {
+              staleStepPrecondition: true,
+              stepId: normalizedStepPrecondition.stepId,
+              leaseId: normalizedStepPrecondition.leaseId,
+              ...(normalizedStepPrecondition.waitId !== undefined
+                ? { waitId: normalizedStepPrecondition.waitId }
+                : {}),
+              mode: 'post_claim_lease',
+            },
+          );
+        }
+
+        // Audit 5-III Session 3 F-003:
+        // While a step is RUNNING/LEASED (or when no committed WAITING precondition was requested),
+        // an expired or inactive lease has already lost ownership even before any peer reclaims it
+        // (step.epoch unchanged, lease.revoked = false). Reject late Attention writes under the tx
+        // locks while preserving committed WAITING wait notifications (and separate verifying_result
+        // notifications) that legitimately outlive lease release.
+        const requiresActiveUnexpiredLease =
+          stepRow.status === 'RUNNING' ||
+          stepRow.status === 'LEASED' ||
+          (!mustVerifyPendingWait && normalizedStepPrecondition.requiredStepStatus !== 'WAITING');
+        if (requiresActiveUnexpiredLease && (!leaseRow.active || !leaseRow.lease_unexpired)) {
+          throw new OpcError(
+            'CONFLICT_CAS',
+            'Step lease expired or inactive before enqueueing attention item',
+            {
+              staleStepPrecondition: true,
+              stepId: normalizedStepPrecondition.stepId,
+              leaseId: normalizedStepPrecondition.leaseId,
+              ...(normalizedStepPrecondition.waitId !== undefined
+                ? { waitId: normalizedStepPrecondition.waitId }
+                : {}),
+              mode: 'post_claim_lease',
+              reason: 'lease_expired_or_inactive',
+            },
+          );
+        }
+
+        // Audit 5-III F-004:
+        // Close the pre-housekeeping decision-committed window: even if the wait row is still PENDING
+        // because wakeDueWaits has not run yet, reject enqueueing Founder Attention if a matching
+        // resolution event has already committed, the wait deadline has already expired, or the
+        // underlying clarification/approval decision is no longer open.
+        if (mustVerifyPendingWait && pendingWaitRow !== undefined) {
+          if (
+            pendingWaitRow.wait_kind === 'EVENT' &&
+            pendingWaitRow.match_event_type !== null
+          ) {
+            const matchedOutboxRes = await tx.client.query<{ readonly id: string }>(
+              `SELECT o.id
+               FROM opc.wait_registration w
+               JOIN opc.outbox_event o
+                 ON o.company_id = w.company_id
+                AND o.event_type = w.match_event_type
+                AND o.stream_sequence > w.anchor_sequence
+                AND (w.match_correlation_key IS NULL OR o.correlation_key = w.match_correlation_key)
+                AND (w.deadline_at IS NULL OR o.created_at <= w.deadline_at)
+               WHERE w.company_id = $1
+                 AND w.id = $2
+                 AND w.wait_kind = 'EVENT'
+                 AND w.state = 'PENDING'
+               LIMIT 1`,
+              [tx.companyId, pendingWaitRow.id],
+            );
+            if (matchedOutboxRes.rows.length > 0) {
+              throw new OpcError(
+                'CONFLICT_CAS',
+                'Wait decision event already committed before enqueueing attention item',
+                {
+                  staleStepPrecondition: true,
+                  stepId: normalizedStepPrecondition.stepId,
+                  leaseId: normalizedStepPrecondition.leaseId,
+                  waitId: pendingWaitRow.id,
+                  mode: 'post_claim_lease',
+                  reason: 'wait_event_already_committed',
+                },
+              );
+            }
+          }
+
+          if (pendingWaitRow.is_expired) {
+            throw new OpcError(
+              'CONFLICT_CAS',
+              'Wait registration already expired before enqueueing attention item',
+              {
+                staleStepPrecondition: true,
+                stepId: normalizedStepPrecondition.stepId,
+                leaseId: normalizedStepPrecondition.leaseId,
+                waitId: pendingWaitRow.id,
+                mode: 'post_claim_lease',
+                reason: 'wait_already_expired',
+              },
+            );
+          }
+
+          if (
+            pendingWaitRow.wait_kind === 'EVENT' &&
+            pendingWaitRow.match_event_type === 'clarification.answered'
+          ) {
+            const corrKey = pendingWaitRow.match_correlation_key;
+            let clarificationUuid: string | null = null;
+            if (corrKey !== null) {
+              if (corrKey.startsWith('clarification:')) {
+                const suffix = corrKey.slice('clarification:'.length);
+                if (UUID_REGEX.test(suffix)) {
+                  clarificationUuid = suffix;
+                }
+              } else if (UUID_REGEX.test(corrKey)) {
+                clarificationUuid = corrKey;
+              }
+            }
+            if (
+              clarificationUuid === null &&
+              decisionRef !== null &&
+              decisionRef.startsWith('clarification:')
+            ) {
+              const suffix = decisionRef.slice('clarification:'.length);
+              if (UUID_REGEX.test(suffix)) {
+                clarificationUuid = suffix;
+              }
+            }
+
+            if (clarificationUuid !== null || corrKey !== null) {
+              const clarRegRes = await tx.client.query<{ readonly reg: string | null }>(
+                `SELECT to_regclass('opc.clarification_request')::text AS reg`,
+              );
+              if (clarRegRes.rows[0]?.reg !== null && clarRegRes.rows[0]?.reg !== undefined) {
+                const clarRow = (
+                  await tx.client.query<{ readonly id: string; readonly status: string }>(
+                    `SELECT id, status
+                     FROM opc.clarification_request
+                     WHERE company_id = $1
+                       AND step_id = $2
+                       AND (
+                         ($3::uuid IS NOT NULL AND id = $3::uuid)
+                         OR ($4::text IS NOT NULL AND correlation_key = $4::text)
+                       )
+                     ORDER BY created_at DESC, id DESC
+                     LIMIT 1
+                     FOR SHARE`,
+                    [
+                      tx.companyId,
+                      normalizedStepPrecondition.stepId,
+                      clarificationUuid,
+                      corrKey,
+                    ],
+                  )
+                ).rows[0];
+                if (clarRow !== undefined && clarRow.status !== 'OPEN') {
+                  throw new OpcError(
+                    'CONFLICT_CAS',
+                    'Clarification request is no longer open before enqueueing attention item',
+                    {
+                      staleStepPrecondition: true,
+                      stepId: normalizedStepPrecondition.stepId,
+                      leaseId: normalizedStepPrecondition.leaseId,
+                      waitId: pendingWaitRow.id,
+                      clarificationId: clarRow.id,
+                      clarificationStatus: clarRow.status,
+                      mode: 'post_claim_lease',
+                      reason: 'wait_decision_already_resolved',
+                    },
+                  );
+                }
+              }
+            }
+          } else if (
+            pendingWaitRow.wait_kind === 'EVENT' &&
+            (pendingWaitRow.match_event_type === 'action.approved' ||
+              pendingWaitRow.match_event_type === 'approval.decided')
+          ) {
+            const corrKey = pendingWaitRow.match_correlation_key;
+            let targetActionIntentId: string | null = null;
+            if (corrKey !== null && UUID_REGEX.test(corrKey)) {
+              targetActionIntentId = corrKey;
+            } else if (decisionRef !== null && decisionRef.startsWith('action_intent:')) {
+              const suffix = decisionRef.slice('action_intent:'.length);
+              if (UUID_REGEX.test(suffix)) {
+                targetActionIntentId = suffix;
+              }
+            }
+
+            if (targetActionIntentId !== null) {
+              const revokedOutboxRes = await tx.client.query<{ readonly id: string }>(
+                `SELECT o.id
+                 FROM opc.wait_registration w
+                 JOIN opc.outbox_event o
+                   ON o.company_id = w.company_id
+                  AND o.event_type IN ('action.approval_revoked', 'action.cancelled')
+                  AND o.correlation_key = $3
+                  AND o.stream_sequence > w.anchor_sequence
+                 WHERE w.company_id = $1
+                   AND w.id = $2
+                   AND w.wait_kind = 'EVENT'
+                   AND w.state = 'PENDING'
+                 LIMIT 1`,
+                [tx.companyId, pendingWaitRow.id, targetActionIntentId],
+              );
+              if (revokedOutboxRes.rows.length > 0) {
+                throw new OpcError(
+                  'CONFLICT_CAS',
+                  'Wait decision event already committed before enqueueing attention item',
+                  {
+                    staleStepPrecondition: true,
+                    stepId: normalizedStepPrecondition.stepId,
+                    leaseId: normalizedStepPrecondition.leaseId,
+                    waitId: pendingWaitRow.id,
+                    actionIntentId: targetActionIntentId,
+                    mode: 'post_claim_lease',
+                    reason: 'wait_event_already_committed',
+                  },
+                );
+              }
+
+              const intentRow = (
+                await tx.client.query<{ readonly status: string }>(
+                  `SELECT status
+                   FROM opc.action_intent
+                   WHERE company_id = $1 AND id = $2
+                   FOR SHARE`,
+                  [tx.companyId, targetActionIntentId],
+                )
+              ).rows[0];
+              if (intentRow !== undefined && intentRow.status !== 'PREPARED') {
+                throw new OpcError(
+                  'CONFLICT_CAS',
+                  'Action intent approval decision is no longer pending before enqueueing attention item',
+                  {
+                    staleStepPrecondition: true,
+                    stepId: normalizedStepPrecondition.stepId,
+                    leaseId: normalizedStepPrecondition.leaseId,
+                    waitId: pendingWaitRow.id,
+                    actionIntentId: targetActionIntentId,
+                    actionIntentStatus: intentRow.status,
+                    mode: 'post_claim_lease',
+                    reason: 'wait_decision_already_resolved',
+                  },
+                );
+              }
+
+              const latestApproval = (
+                await tx.client.query<{
+                  readonly id: string;
+                  readonly status: string;
+                  readonly is_expired: boolean;
+                }>(
+                  `SELECT
+                     id,
+                     status,
+                     (expires_at <= clock_timestamp()) AS is_expired
+                   FROM opc.approval
+                   WHERE company_id = $1 AND action_intent_id = $2
+                   ORDER BY created_at DESC, id DESC
+                   LIMIT 1
+                   FOR SHARE`,
+                  [tx.companyId, targetActionIntentId],
+                )
+              ).rows[0];
+              if (
+                latestApproval !== undefined &&
+                (latestApproval.status !== 'PENDING' || latestApproval.is_expired)
+              ) {
+                throw new OpcError(
+                  'CONFLICT_CAS',
+                  'Approval decision is no longer open before enqueueing attention item',
+                  {
+                    staleStepPrecondition: true,
+                    stepId: normalizedStepPrecondition.stepId,
+                    leaseId: normalizedStepPrecondition.leaseId,
+                    waitId: pendingWaitRow.id,
+                    actionIntentId: targetActionIntentId,
+                    approvalId: latestApproval.id,
+                    approvalStatus: latestApproval.status,
+                    mode: 'post_claim_lease',
+                    reason: 'wait_decision_already_resolved',
+                  },
+                );
+              }
+            }
+          }
+        }
       }
     }
 
@@ -3353,6 +4017,11 @@ export async function enqueueAttentionItem(
               actorPrincipalId: input.actorPrincipalId,
               idempotencyKey: input.idempotencyKey,
               payload: busPayload,
+              deniedAuditTarget: {
+                targetType: 'attention_item',
+                targetId: requestedItemId,
+                metadata: busPayload,
+              },
               resolveAuthContext,
               handler,
             });
@@ -3367,6 +4036,11 @@ export async function enqueueAttentionItem(
               actorPrincipalId: input.actorPrincipalId,
               idempotencyKey: input.idempotencyKey,
               payload: busPayload,
+              deniedAuditTarget: {
+                targetType: 'attention_item',
+                targetId: requestedItemId,
+                metadata: busPayload,
+              },
               resolveAuthContext: async (tx) => {
                 const base = await resolveAuthContext(tx);
                 return {
@@ -3388,6 +4062,11 @@ export async function enqueueAttentionItem(
             actorPrincipalId: input.actorPrincipalId,
             idempotencyKey: input.idempotencyKey,
             payload: busPayload,
+            deniedAuditTarget: {
+              targetType: 'attention_item',
+              targetId: requestedItemId,
+              metadata: busPayload,
+            },
             resolveAuthContext,
             handler,
           });
@@ -3494,6 +4173,11 @@ export async function updateAttentionSilencePolicy(
         actorPrincipalId: input.actorPrincipalId,
         idempotencyKey: input.idempotencyKey,
         payload,
+        deniedAuditTarget: {
+          targetType: 'attention_preference',
+          targetId: targetPrincipal,
+          metadata: payload,
+        },
         resolveAuthContext: async (tx) =>
           await buildNestedAuthContext(tx.client, tx.companyId, [
             { table: 'opc.principal', id: targetPrincipal },
@@ -3711,6 +4395,11 @@ export async function markAttentionItemState(
         actorPrincipalId: input.actorPrincipalId,
         idempotencyKey: input.idempotencyKey,
         payload,
+        deniedAuditTarget: {
+          targetType: 'attention_item',
+          targetId: targetItemId,
+          metadata: payload,
+        },
         resolveAuthContext: async (tx) =>
           await buildNestedAuthContext(tx.client, tx.companyId, [
             { table: 'opc.attention_item', id: targetItemId },

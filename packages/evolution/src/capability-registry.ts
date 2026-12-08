@@ -25,6 +25,7 @@ import {
   parseSafeIntColumn,
   parseTimestampColumn,
   serializeJsonObject,
+  wasDeniedAuditRecorded,
   type CommandExecutionResult,
   type CommandHandlerOutput,
   type CommandOutboxEventInput,
@@ -1149,7 +1150,7 @@ async function executeWithDeniedAudit<TResult>(
       deniedAuditEntry = entry;
     });
   } catch (error) {
-    if (deniedAuditEntry !== null) {
+    if (deniedAuditEntry !== null && !wasDeniedAuditRecorded(error)) {
       await bus.recordDeniedAudit(deniedAuditEntry);
     }
     throw error;

@@ -46,6 +46,7 @@ import {
   getLatestStepCheckpoint,
   markAttemptHandoff,
   markTicketHandoff,
+  parkExpiredSetupClaim,
   parseSafeIntColumn,
   parseTimestampColumn,
   prepareAction,
@@ -68,6 +69,7 @@ import {
 import {
   enqueueAttentionItem,
   scanProactiveUtcSlot,
+  type AttentionStepPrecondition,
 } from '@opc/operations';
 import {
   expireDueHandoffs,
@@ -122,11 +124,13 @@ import {
   canaryRolloutId as toCanaryRolloutId,
   companyId as toCompanyId,
   envelopeId as toEnvelopeId,
+  leaseId as toLeaseId,
   microUsd,
   missionId as toMissionId,
   nonNegativeMicroUsd,
   orgId as toOrgId,
   principalId as toPrincipalId,
+  runId as toRunId,
   stepId as toStepId,
   taskId as toTaskId,
   type CompanyId,
@@ -137,7 +141,7 @@ import {
   type StepId,
   type TaskId,
 } from '@opc/shared';
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import { z } from 'zod';
 
 export const SYSTEM_WEBHOOK_OUTBOX_PURPOSE = 'system.webhook_outbox';
@@ -151,12 +155,192 @@ const DEFAULT_PROACTIVE_SCAN_BATCH_SIZE = 64;
 const MIN_PROACTIVE_SCAN_BATCH_SIZE = 1;
 const MAX_PROACTIVE_SCAN_BATCH_SIZE = 256;
 const PREFLIGHT_DEFER_MS = 15_000;
+const SCAN_CYCLE_PROGRESS_MAX_TICKS = 8;
+const SCAN_CYCLE_PROGRESS_MAX_MS = 120_000;
+const MAX_SCAN_CYCLE_DEFERRED_STEPS = 4_096;
+const MAX_EXPIRED_RECONSIDER_PER_TICK = 32;
 const MAX_CANDIDATE_SCAN_PAGES = 16;
 const STEP_RESERVE_MULTIPLIER = 15n;
 const STEP_RESERVE_FLOOR_MICRO_USD = 300_000n;
 const STEP_RESERVE_CAP_MICRO_USD = 2_000_000n;
 const MAX_VERIFIED_ARTIFACT_CONTEXT_CHARS = 32_768;
 const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/;
+
+/**
+ * Estimates potentially reclaimable unspent, risk-free `background_lease` holds
+ * owned by superseded (inactive/revoked/expired/fenced) leases for the same step
+ * and envelope. Authoritative eligibility, release, and replacement funding remain
+ * strictly inside the lease-fenced `reserveBudget` transaction.
+ */
+function buildReclaimableStepHeldSql(
+  companyIdExpr: string,
+  stepIdExpr: string,
+  envelopeIdExpr: string,
+): string {
+  return `COALESCE((
+    SELECT SUM(r_rec.held)::bigint
+    FROM opc.reservation r_rec
+    WHERE r_rec.company_id = ${companyIdExpr}
+      AND r_rec.step_id = ${stepIdExpr}
+      AND r_rec.envelope_id = ${envelopeIdExpr}
+      AND r_rec.status = 'HELD'
+      AND r_rec.held > 0
+      AND r_rec.risk = 0
+      AND r_rec.settled_amount = 0
+      AND EXISTS (
+        SELECT 1
+        FROM opc.audit_log al_rec
+        JOIN opc.lease l_rec
+          ON l_rec.company_id = r_rec.company_id
+         AND l_rec.id::text = al_rec.metadata_json->>'leaseId'
+         AND l_rec.step_id = r_rec.step_id
+        JOIN opc.company_guard cg_rec
+          ON cg_rec.company_id = r_rec.company_id
+        WHERE al_rec.company_id = r_rec.company_id
+          AND al_rec.operation = 'RouteOrgRequest'
+          AND al_rec.decision = 'ALLOW'
+          AND al_rec.target_type = 'reservation'
+          AND al_rec.target_id = r_rec.id::text
+          AND al_rec.metadata_json->>'reservationSource' = 'background_lease'
+          AND al_rec.metadata_json->>'leaseId' IS NOT NULL
+          AND (
+            l_rec.active = false
+            OR l_rec.revoked = true
+            OR l_rec.expires_at <= clock_timestamp()
+            OR l_rec.stop_epoch <> cg_rec.stop_epoch
+            OR l_rec.recovery_epoch <> cg_rec.recovery_epoch
+          )
+      )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM opc.action_intent ai_rec
+        WHERE ai_rec.company_id = r_rec.company_id
+          AND ai_rec.reservation_id = r_rec.id
+      )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM opc.usage_entry ue_rec
+        WHERE ue_rec.company_id = r_rec.company_id
+          AND ue_rec.reservation_id = r_rec.id
+      )
+  ), 0::bigint)`;
+}
+
+/**
+ * Shared read-only SQL filter matching kernel `inspectSetupOnlyLeaseEvidenceInTx`:
+ * verifies zero persisted per-lease execution evidence exists for an expired `pre_claim_setup`
+ * lease across `step_result`, `execution_started_audit`, `checkpoint`, `action_intent`,
+ * `dispatch_attempt`, `agent_request_ticket`, `artifact_version`, and `usage_entry`.
+ * Authoritative verification under recovery locks remains inside kernel `claimStep` and
+ * `parkExpiredSetupClaim`.
+ */
+function buildNoSetupLeaseExecutionEvidenceSql(leaseAlias: string, stepAlias: string): string {
+  return `AND NOT EXISTS (
+    SELECT 1
+    FROM opc.step_result sr_ev
+    WHERE sr_ev.company_id = ${leaseAlias}.company_id
+      AND sr_ev.step_id = ${stepAlias}.id
+      AND sr_ev.run_id = ${leaseAlias}.run_id
+      AND (
+        sr_ev.lease_id = ${leaseAlias}.id
+        OR (sr_ev.lease_id IS NULL AND sr_ev.submitted_at >= ${leaseAlias}.created_at)
+      )
+  )
+  AND NOT EXISTS (
+    SELECT 1
+    FROM opc.audit_log al_exec_ev
+    WHERE al_exec_ev.company_id = ${leaseAlias}.company_id
+      AND al_exec_ev.operation = 'SubmitStepOutcome'
+      AND al_exec_ev.decision = 'ALLOW'
+      AND al_exec_ev.target_id IN (${stepAlias}.id::text, ${leaseAlias}.id::text)
+      AND al_exec_ev.metadata_json->>'leaseId' = ${leaseAlias}.id::text
+      AND al_exec_ev.metadata_json->>'executionStarted' = 'true'
+  )
+  AND NOT EXISTS (
+    SELECT 1
+    FROM opc.checkpoint cp_ev
+    WHERE cp_ev.company_id = ${leaseAlias}.company_id
+      AND cp_ev.lease_id = ${leaseAlias}.id
+  )
+  AND NOT EXISTS (
+    SELECT 1
+    FROM opc.action_intent ai_ev
+    WHERE ai_ev.company_id = ${leaseAlias}.company_id
+      AND ai_ev.run_id = ${leaseAlias}.run_id
+      AND (
+        ai_ev.created_at >= ${leaseAlias}.created_at
+        OR EXISTS (
+          SELECT 1
+          FROM opc.audit_log al_ai_ev
+          WHERE al_ai_ev.company_id = ${leaseAlias}.company_id
+            AND al_ai_ev.operation = 'PrepareAction'
+            AND al_ai_ev.decision = 'ALLOW'
+            AND al_ai_ev.target_type = 'action_intent'
+            AND al_ai_ev.target_id = ai_ev.id::text
+            AND al_ai_ev.created_at >= ${leaseAlias}.created_at
+        )
+      )
+  )
+  AND NOT EXISTS (
+    SELECT 1
+    FROM opc.dispatch_attempt da_ev
+    WHERE da_ev.company_id = ${leaseAlias}.company_id
+      AND da_ev.lease_id = ${leaseAlias}.id
+  )
+  AND NOT EXISTS (
+    SELECT 1
+    FROM opc.agent_request_ticket tkt_ev
+    WHERE tkt_ev.company_id = ${leaseAlias}.company_id
+      AND (
+        tkt_ev.lease_id = ${leaseAlias}.id
+        OR (
+          tkt_ev.lease_id IS NULL
+          AND tkt_ev.step_id = ${stepAlias}.id
+          AND tkt_ev.run_id = ${leaseAlias}.run_id
+          AND tkt_ev.queued_at >= ${leaseAlias}.created_at
+        )
+      )
+  )
+  AND NOT EXISTS (
+    SELECT 1
+    FROM opc.artifact_version av_ev
+    WHERE av_ev.company_id = ${leaseAlias}.company_id
+      AND (
+        (av_ev.step_id = ${stepAlias}.id AND av_ev.created_at >= ${leaseAlias}.created_at)
+        OR (
+          av_ev.step_id IS NULL
+          AND av_ev.task_id = ${stepAlias}.task_id
+          AND av_ev.producer_principal_id = ${leaseAlias}.worker_principal_id
+          AND av_ev.created_at >= ${leaseAlias}.created_at
+          AND EXISTS (
+            SELECT 1
+            FROM opc.audit_log al_av_ev
+            WHERE al_av_ev.company_id = ${leaseAlias}.company_id
+              AND al_av_ev.operation = 'SubmitStepOutcome'
+              AND al_av_ev.decision = 'ALLOW'
+              AND al_av_ev.target_type = 'artifact_version'
+              AND al_av_ev.target_id = av_ev.id::text
+          )
+        )
+      )
+  )
+  AND NOT EXISTS (
+    SELECT 1
+    FROM opc.usage_entry ue_ev
+    WHERE ue_ev.company_id = ${leaseAlias}.company_id
+      AND (
+        ue_ev.metadata_json->>'leaseId' = ${leaseAlias}.id::text
+        OR (
+          NULLIF(ue_ev.metadata_json->>'leaseId', '') IS NULL
+          AND ue_ev.created_at >= ${leaseAlias}.created_at
+          AND (
+            ue_ev.step_id = ${stepAlias}.id
+            OR ue_ev.metadata_json->>'runId' = ${leaseAlias}.run_id::text
+          )
+        )
+      )
+  )`;
+}
 const MAX_RETRY_FEEDBACK_EXCERPT_BYTES = 4_096;
 const MAX_UPSTREAM_HANDOFF_EXCERPT_BYTES = 3_072;
 const MAX_UPSTREAM_HANDOFF_STEPS = 3;
@@ -1329,6 +1513,7 @@ export function createKernelRuntimePort(deps: {
         stepId: input.stepId,
         idempotencyKey: input.idempotencyKey,
         ...(input.leaseTtlMs !== undefined ? { leaseTtlMs: input.leaseTtlMs } : {}),
+        ...(input.claimMode !== undefined ? { claimMode: input.claimMode } : {}),
         ...(input.expectedPlanVersion !== undefined
           ? { expectedPlanVersion: input.expectedPlanVersion }
           : {}),
@@ -1402,6 +1587,9 @@ export function createKernelRuntimePort(deps: {
         fencingEpoch: input.fencingEpoch,
         idempotencyKey: input.idempotencyKey,
         ...(input.leaseTtlMs !== undefined ? { leaseTtlMs: input.leaseTtlMs } : {}),
+        ...(input.markExecutionStarted !== undefined
+          ? { markExecutionStarted: input.markExecutionStarted }
+          : {}),
       });
       if (execResult.result.kind !== 'heartbeat') {
         throw new OpcError('INVALID_STATE_TRANSITION', `Unexpected step outcome kind: ${execResult.result.kind}`);
@@ -1787,6 +1975,8 @@ export interface BackgroundRuntimeOptions {
   readonly enableProactiveScanner?: boolean;
   readonly enableAttentionRouting?: boolean;
   readonly enableCanaryTelemetryWriteback?: boolean;
+  readonly enableMultiTenantFairness?: boolean;
+  readonly maxScanCycleDeferredSteps?: number;
   readonly allowedDataRegions?: readonly string[];
   readonly profileCandidates?: readonly ExecutionProfileCandidate[];
   readonly webhookSubscriptionPurpose?: string;
@@ -1852,6 +2042,9 @@ interface RawReadyStepCandidate {
   readonly task_id: string;
   readonly task_priority: number | string;
   readonly effective_priority: string;
+  readonly fair_rank: string;
+  readonly tenant_last_serviced_us: string;
+  readonly is_due_reconsider: boolean;
   readonly step_created_at_raw: string;
   readonly task_org_id: string | null;
   readonly created_by_principal_id: string;
@@ -1865,6 +2058,7 @@ interface RawReadyStepCandidate {
   readonly step_key: string;
   readonly step_title: string;
   readonly step_capability_ref: string | null;
+  readonly step_status: string;
   readonly step_version: number | string;
   readonly execution_tier: string;
   readonly assigned_principal_id: string | null;
@@ -1877,6 +2071,120 @@ interface RawReadyStepCandidate {
   readonly acceptance_criteria_json: unknown;
   readonly input_json: unknown;
   readonly blocked_reason: string | null;
+}
+
+interface CandidateScanCursor {
+  readonly fairRank: bigint;
+  readonly tenantLastServicedUs: bigint;
+  readonly isDueReconsider: boolean;
+  readonly basePriority: bigint;
+  readonly createdAtIso: string;
+  readonly stepId: string;
+}
+
+interface ScanCycleDeferredCandidateMeta {
+  readonly companyId: string;
+  readonly basePriority: bigint;
+  readonly createdAtIso: string;
+  readonly stepId: string;
+  readonly rejectedAtTickIso: string;
+  readonly fromDueReconsider: boolean;
+}
+
+interface ScanCycleDeferredEntry extends ScanCycleDeferredCandidateMeta {
+  readonly expiresAtMs: number;
+  ticksRemaining: number;
+}
+
+interface ScanCycleOverflowFloor {
+  readonly basePriority: bigint;
+  readonly createdAtIso: string;
+  readonly stepId: string;
+  readonly snapshotCreatedAtIso: string;
+  readonly expiresAtMs: number;
+  ticksRemaining: number;
+}
+
+function parseIsoTimestampUs(iso: string): bigint {
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})$/.exec(iso);
+  if (match === null) {
+    const ms = Date.parse(iso);
+    return Number.isFinite(ms) ? BigInt(ms) * 1_000n : 0n;
+  }
+  const baseMs = Date.parse(`${match[1]!}${match[3]!}`);
+  if (!Number.isFinite(baseMs)) {
+    return 0n;
+  }
+  const frac = (match[2] ?? '').slice(0, 6).padEnd(6, '0');
+  return BigInt(baseMs) * 1_000n + BigInt(frac);
+}
+
+function compareIsoTimestamps(a: string, b: string): number {
+  if (a === b) {
+    return 0;
+  }
+  const aUs = parseIsoTimestampUs(a);
+  const bUs = parseIsoTimestampUs(b);
+  if (aUs < bUs) {
+    return -1;
+  }
+  if (aUs > bUs) {
+    return 1;
+  }
+  return 0;
+}
+
+function computeEffectivePriorityAtTick(
+  basePriority: bigint,
+  createdAtIso: string,
+  tickNowUs: bigint,
+  stepAgingIntervalSeconds: number,
+): bigint {
+  if (stepAgingIntervalSeconds <= 0) {
+    return basePriority;
+  }
+  const createdAtUs = parseIsoTimestampUs(createdAtIso);
+  if (tickNowUs <= createdAtUs) {
+    return basePriority;
+  }
+  const agingIntervalUs = BigInt(stepAgingIntervalSeconds) * 1_000_000n;
+  return basePriority + (tickNowUs - createdAtUs) / agingIntervalUs;
+}
+
+function compareIntraCompanyScanOrder(
+  a: { readonly basePriority: bigint; readonly createdAtIso: string; readonly stepId: string },
+  b: { readonly basePriority: bigint; readonly createdAtIso: string; readonly stepId: string },
+  tickNowUs: bigint,
+  stepAgingIntervalSeconds: number,
+): number {
+  const aEff = computeEffectivePriorityAtTick(
+    a.basePriority,
+    a.createdAtIso,
+    tickNowUs,
+    stepAgingIntervalSeconds,
+  );
+  const bEff = computeEffectivePriorityAtTick(
+    b.basePriority,
+    b.createdAtIso,
+    tickNowUs,
+    stepAgingIntervalSeconds,
+  );
+  if (aEff !== bEff) {
+    return aEff > bEff ? -1 : 1;
+  }
+  const createdCmp = compareIsoTimestamps(a.createdAtIso, b.createdAtIso);
+  if (createdCmp !== 0) {
+    return createdCmp;
+  }
+  const aId = a.stepId.toLowerCase();
+  const bId = b.stepId.toLowerCase();
+  if (aId < bId) {
+    return -1;
+  }
+  if (aId > bId) {
+    return 1;
+  }
+  return 0;
 }
 
 type ReadyStepDispatchOutcome =
@@ -2287,6 +2595,8 @@ export class OpcServerBackgroundRuntime {
   readonly #enableProactiveScanner: boolean;
   readonly #enableAttentionRouting: boolean;
   readonly #enableCanaryTelemetryWriteback: boolean;
+  readonly #enableMultiTenantFairness: boolean;
+  readonly #maxScanCycleDeferredSteps: number;
   readonly #allowedDataRegions: readonly string[];
   readonly #customProfiles: readonly ExecutionProfileCandidate[] | undefined;
   readonly #webhookPurpose: string;
@@ -2317,11 +2627,10 @@ export class OpcServerBackgroundRuntime {
     readonly companyId: string;
     readonly missionId: string;
   } | null = null;
-  #candidateScanResumeCursor: {
-    readonly basePriority: bigint;
-    readonly createdAtIso: string;
-    readonly stepId: string;
-  } | null = null;
+  #candidateScanResumeCursor: CandidateScanCursor | null = null;
+  #scanCycleDeferredStepIds = new Map<string, ScanCycleDeferredEntry>();
+  readonly #scanCyclePendingReconsiderStepIds = new Map<string, string>();
+  #scanCycleOverflowFloorByCompany = new Map<string, ScanCycleOverflowFloor>();
 
   constructor(deps: OpcServerBackgroundRuntimeDeps) {
     this.#pool = deps.pool;
@@ -2369,6 +2678,12 @@ export class OpcServerBackgroundRuntime {
     this.#enableProactiveScanner = deps.options?.enableProactiveScanner !== false;
     this.#enableAttentionRouting = deps.options?.enableAttentionRouting !== false;
     this.#enableCanaryTelemetryWriteback = deps.options?.enableCanaryTelemetryWriteback !== false;
+    this.#enableMultiTenantFairness = deps.options?.enableMultiTenantFairness !== false;
+    const rawMaxScanCycleDeferred = deps.options?.maxScanCycleDeferredSteps;
+    this.#maxScanCycleDeferredSteps =
+      rawMaxScanCycleDeferred !== undefined && Number.isInteger(rawMaxScanCycleDeferred)
+        ? Math.max(1, rawMaxScanCycleDeferred)
+        : MAX_SCAN_CYCLE_DEFERRED_STEPS;
     this.#allowedDataRegions = deps.options?.allowedDataRegions ?? ['us-east-1', 'local'];
     this.#customProfiles = deps.options?.profileCandidates;
     this.#webhookPurpose =
@@ -2425,6 +2740,9 @@ export class OpcServerBackgroundRuntime {
       this.#inFlightHousekeeping?.catch(() => undefined) ?? Promise.resolve(),
       this.#inFlightStepTick?.catch(() => undefined) ?? Promise.resolve(),
     ]);
+    this.#scanCycleDeferredStepIds.clear();
+    this.#scanCyclePendingReconsiderStepIds.clear();
+    this.#scanCycleOverflowFloorByCompany.clear();
   }
 
   async tickHousekeeping(): Promise<BackgroundHousekeepingTickSummary> {
@@ -2976,6 +3294,127 @@ export class OpcServerBackgroundRuntime {
     }
   }
 
+  /**
+   * Recovers expired `pre_claim_setup` leases directly from persisted PostgreSQL
+   * lease, claim audit, and wait-anchor evidence (handling worker grant expiry or
+   * abrupt process exit before in-memory cleanup could register a TIMER wait).
+   * Delegates authoritative validation and locking to `parkExpiredSetupClaim`.
+   */
+  async #recoverExpiredSetupClaims(errors: string[]): Promise<void> {
+    try {
+      const expiredSetupRes = await this.#pool.query<{
+        readonly company_id: string;
+        readonly task_id: string;
+        readonly step_id: string;
+        readonly run_id: string;
+        readonly lease_id: string;
+        readonly worker_principal_id: string;
+        readonly lease_epoch: string | number;
+        readonly anchor_id: string;
+        readonly anchor_sequence: string | number;
+      }>(
+        `SELECT
+           s.company_id,
+           s.task_id,
+           s.id AS step_id,
+           l.run_id,
+           l.id AS lease_id,
+           l.worker_principal_id,
+           l.epoch AS lease_epoch,
+           wa.id AS anchor_id,
+           wa.anchor_sequence
+         FROM opc.step s
+         JOIN opc.company c ON c.id = s.company_id
+         JOIN opc.company_guard cg ON cg.company_id = s.company_id
+         JOIN opc.lease l
+           ON l.company_id = s.company_id
+          AND l.step_id = s.id
+          AND l.active = true
+          AND l.revoked = false
+          AND l.epoch = s.epoch
+          AND l.stop_epoch = cg.stop_epoch
+          AND l.recovery_epoch = cg.recovery_epoch
+          AND l.expires_at <= clock_timestamp()
+         JOIN opc.run r
+           ON r.company_id = l.company_id
+          AND r.id = l.run_id
+          AND r.status = 'RUNNING'
+         JOIN LATERAL (
+           SELECT wa_inner.id, wa_inner.anchor_sequence
+           FROM opc.wait_anchor wa_inner
+           WHERE wa_inner.company_id = l.company_id
+             AND wa_inner.lease_id = l.id
+           ORDER BY wa_inner.created_at ASC, wa_inner.id ASC
+           LIMIT 1
+         ) wa ON true
+         WHERE c.status = 'ACTIVE'
+           AND cg.stopped = false
+           AND s.status = 'RUNNING'
+           AND EXISTS (
+             SELECT 1
+             FROM opc.audit_log al
+             WHERE al.company_id = l.company_id
+               AND al.operation = 'ClaimStep'
+               AND al.decision = 'ALLOW'
+               AND al.target_type = 'step'
+               AND al.target_id = s.id::text
+               AND al.metadata_json->>'leaseId' = l.id::text
+               AND al.metadata_json->>'claimMode' = 'pre_claim_setup'
+           )
+           ${buildNoSetupLeaseExecutionEvidenceSql('l', 's')}
+         ORDER BY l.expires_at ASC
+         LIMIT 32`,
+      );
+
+      for (const row of expiredSetupRes.rows) {
+        if (this.#stopped) {
+          break;
+        }
+        try {
+          const cid = toCompanyId(row.company_id);
+          const governanceActorId = await this.#resolveCompanyGovernanceActor(
+            cid,
+            'org.request.route',
+          );
+          if (governanceActorId === null) {
+            continue;
+          }
+          const leaseEpoch = parseSafeIntColumn(row.lease_epoch, 'lease.epoch');
+          await parkExpiredSetupClaim(this.#bus, {
+            companyId: cid,
+            actorPrincipalId: governanceActorId,
+            idempotencyKey: `bg-hk-setup-park-expired:${row.step_id}:${row.run_id}:${leaseEpoch}`,
+            taskId: toTaskId(row.task_id),
+            stepId: toStepId(row.step_id),
+            runId: toRunId(row.run_id),
+            leaseId: toLeaseId(row.lease_id),
+            workerPrincipalId: toPrincipalId(row.worker_principal_id),
+            fencingEpoch: leaseEpoch,
+            anchorId: row.anchor_id,
+            anchorSequence: row.anchor_sequence,
+            deadlineMs: 0,
+          });
+        } catch (err: unknown) {
+          if (
+            err instanceof OpcError &&
+            (err.code === 'INVALID_STATE_TRANSITION' ||
+              err.code === 'CONFLICT_CAS' ||
+              err.code === 'FENCING_EPOCH_STALE')
+          ) {
+            continue;
+          }
+          errors.push(
+            `expiredSetupClaim(${row.lease_id}): ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+    } catch (err: unknown) {
+      errors.push(
+        `expired_setup_claim_scan: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
   async #executeHousekeepingTick(): Promise<BackgroundHousekeepingTickSummary> {
     const errors: string[] = [];
     let wokenWaits = 0;
@@ -2999,6 +3438,11 @@ export class OpcServerBackgroundRuntime {
 
     // 0. Release any orphaned background-runtime HELD reservations from prior crashes
     await this.#releaseOrphanedBackgroundReservations(errors);
+
+    // 0b. Recover expired pre-claim setup leases before waking due TIMER waits
+    if (!this.#stopped) {
+      await this.#recoverExpiredSetupClaims(errors);
+    }
 
     // 1. Durable waits (TIMER + EVENT) across active non-stopped companies
     try {
@@ -3518,38 +3962,348 @@ export class OpcServerBackgroundRuntime {
              AND s.in_active_plan = true`
           : '';
         const depActiveFilter = hasOrchColumns ? `AND dep.in_active_plan = true` : '';
+        const baseEligibleWhereClause = `(
+                    s.status IN ('READY', 'READY_TO_RESUME', 'RETRY_READY')
+                    OR (
+                      s.status IN ('LEASED', 'RUNNING')
+                      AND NOT EXISTS (
+                        SELECT 1
+                        FROM opc.lease l_live
+                        WHERE l_live.company_id = s.company_id
+                          AND l_live.step_id = s.id
+                          AND l_live.active = true
+                          AND l_live.revoked = false
+                          AND l_live.expires_at > clock_timestamp()
+                          AND l_live.stop_epoch = cg.stop_epoch
+                          AND l_live.recovery_epoch = cg.recovery_epoch
+                      )
+                      AND (
+                        s.retry_count < s.max_retries
+                        OR EXISTS (
+                          SELECT 1
+                          FROM opc.lease l_fenced
+                          WHERE l_fenced.company_id = s.company_id
+                            AND l_fenced.step_id = s.id
+                            AND l_fenced.active = true
+                            AND (
+                              l_fenced.stop_epoch <> cg.stop_epoch
+                              OR l_fenced.recovery_epoch <> cg.recovery_epoch
+                            )
+                        )
+                        OR (
+                          s.status = 'RUNNING'
+                          AND EXISTS (
+                            SELECT 1
+                            FROM opc.lease l_setup
+                            JOIN opc.run r_setup
+                              ON r_setup.company_id = l_setup.company_id
+                             AND r_setup.id = l_setup.run_id
+                             AND r_setup.status = 'RUNNING'
+                            WHERE l_setup.company_id = s.company_id
+                              AND l_setup.step_id = s.id
+                              AND l_setup.active = true
+                              AND l_setup.revoked = false
+                              AND l_setup.epoch = s.epoch
+                              AND l_setup.stop_epoch = cg.stop_epoch
+                              AND l_setup.recovery_epoch = cg.recovery_epoch
+                              AND l_setup.expires_at <= clock_timestamp()
+                              AND EXISTS (
+                                SELECT 1
+                                FROM opc.wait_anchor wa_setup
+                                WHERE wa_setup.company_id = l_setup.company_id
+                                  AND wa_setup.lease_id = l_setup.id
+                              )
+                              AND EXISTS (
+                                SELECT 1
+                                FROM opc.audit_log al_setup
+                                WHERE al_setup.company_id = l_setup.company_id
+                                  AND al_setup.operation = 'ClaimStep'
+                                  AND al_setup.decision = 'ALLOW'
+                                  AND al_setup.target_type = 'step'
+                                  AND al_setup.target_id = s.id::text
+                                  AND al_setup.metadata_json->>'leaseId' = l_setup.id::text
+                                  AND al_setup.metadata_json->>'claimMode' = 'pre_claim_setup'
+                              )
+                              ${buildNoSetupLeaseExecutionEvidenceSql('l_setup', 's')}
+                          )
+                        )
+                      )
+                    )
+                  )
+                  AND t.status IN ('READY', 'ACTIVE')
+                  ${orchTaskStepFilter}
+                  AND cg.stopped = false
+                  ${continuityStepClause}
+                  AND NOT EXISTS (
+                    SELECT 1
+                    FROM opc.lease l
+                    WHERE l.company_id = s.company_id
+                      AND l.step_id = s.id
+                      AND l.active = true
+                      AND l.revoked = false
+                      AND l.expires_at > clock_timestamp()
+                      AND l.stop_epoch = cg.stop_epoch
+                      AND l.recovery_epoch = cg.recovery_epoch
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1
+                    FROM opc.step_dependency sd
+                    JOIN opc.step dep
+                      ON dep.company_id = sd.company_id
+                     AND dep.id = sd.depends_on_step_id
+                    WHERE sd.company_id = s.company_id
+                      AND sd.step_id = s.id
+                      ${depActiveFilter}
+                      AND dep.status <> 'SUCCEEDED'
+                  )
+                  AND (
+                    s.execution_tier = 'T0'
+                    OR (
+                      $2::boolean = true
+                      AND ${tierThresholdExpr} IS NOT NULL
+                      AND EXISTS (
+                        SELECT 1
+                        FROM opc.principal p_settle
+                        JOIN opc.grant_record g_settle
+                          ON g_settle.company_id = p_settle.company_id
+                         AND g_settle.principal_id = p_settle.id
+                         AND g_settle.revoked_at IS NULL
+                         AND (g_settle.expires_at IS NULL OR g_settle.expires_at > clock_timestamp())
+                        WHERE p_settle.company_id = s.company_id
+                          AND p_settle.active = true
+                          AND p_settle.kind IN ('human', 'service')
+                          AND g_settle.permission = 'usage.settle'
+                      )
+                      AND EXISTS (
+                        SELECT 1
+                        FROM opc.principal p_res
+                        JOIN opc.grant_record g_res
+                          ON g_res.company_id = p_res.company_id
+                         AND g_res.principal_id = p_res.id
+                         AND g_res.revoked_at IS NULL
+                         AND (g_res.expires_at IS NULL OR g_res.expires_at > clock_timestamp())
+                        WHERE p_res.company_id = s.company_id
+                          AND p_res.active = true
+                          AND (p_res.kind <> 'agent' OR p_res.agent_lifecycle = 'ACTIVE')
+                          AND g_res.permission = 'org.request.route'
+                      )
+                      AND (
+                        (
+                          COALESCE(s.envelope_id, t.envelope_id) IS NOT NULL
+                          AND EXISTS (
+                            SELECT 1
+                            FROM opc.envelope e_bound
+                            JOIN opc.budget_account ba_bound
+                              ON ba_bound.company_id = e_bound.company_id
+                             AND ba_bound.id = e_bound.account_id
+                            WHERE e_bound.company_id = s.company_id
+                              AND e_bound.id = COALESCE(s.envelope_id, t.envelope_id)
+                              AND ba_bound.frozen = false
+                              AND e_bound.frozen = false
+                              AND e_bound.closed = false
+                              AND (
+                                e_bound.free + ${buildReclaimableStepHeldSql('s.company_id', 's.id', 'e_bound.id')}
+                              ) >= ${tierThresholdExpr}
+                          )
+                        )
+                        OR (
+                          COALESCE(s.envelope_id, t.envelope_id) IS NULL
+                          AND EXISTS (
+                            SELECT 1
+                            FROM opc.envelope e_fallback
+                            JOIN opc.budget_account ba_fallback
+                              ON ba_fallback.company_id = e_fallback.company_id
+                             AND ba_fallback.id = e_fallback.account_id
+                            WHERE e_fallback.company_id = s.company_id
+                              AND ba_fallback.frozen = false
+                              AND e_fallback.frozen = false
+                              AND e_fallback.closed = false
+                              AND (
+                                e_fallback.free + ${buildReclaimableStepHeldSql('s.company_id', 's.id', 'e_fallback.id')}
+                              ) >= ${tierThresholdExpr}
+                          )
+                        )
+                      )
+                    )
+                  )
+                  AND EXISTS (
+                    SELECT 1
+                    FROM opc.principal p_work
+                    JOIN opc.grant_record g_work
+                      ON g_work.company_id = p_work.company_id
+                     AND g_work.principal_id = p_work.id
+                     AND g_work.revoked_at IS NULL
+                     AND (g_work.expires_at IS NULL OR g_work.expires_at > clock_timestamp())
+                    WHERE p_work.company_id = s.company_id
+                      AND p_work.active = true
+                      AND p_work.kind IN ('agent', 'service')
+                      AND (p_work.kind <> 'agent' OR p_work.agent_lifecycle = 'ACTIVE')
+                      AND g_work.permission = 'step.claim'
+                  )`;
 
+        const tickNowUs = parseIsoTimestampUs(tickNowIso);
         const nowMs = Date.now();
         for (const [deferredStepId, untilMs] of this.#preflightDeferredUntilMs) {
           if (untilMs <= nowMs) {
             this.#preflightDeferredUntilMs.delete(deferredStepId);
           }
         }
+        const activeScanCycleDeferredStepIds = new Map<string, ScanCycleDeferredEntry>();
+        const activeOverflowFloors = new Map<string, ScanCycleOverflowFloor>();
+        if (this.#enableMultiTenantFairness) {
+          // Prune genuinely no-longer-eligible pending-reconsideration entries (completed,
+          // cancelled, leased, company-stopped) without arbitrary tick-count expiry so due IDs
+          // are never dropped uninspected behind sustained higher-priority or cross-tenant work.
+          if (this.#scanCyclePendingReconsiderStepIds.size > 0) {
+            const pendingIdsToCheck = Array.from(
+              this.#scanCyclePendingReconsiderStepIds.keys(),
+            ).filter(
+              (stepId) =>
+                !this.#activeStepIds.has(stepId) && !this.#preflightDeferredUntilMs.has(stepId),
+            );
+            if (pendingIdsToCheck.length > 0) {
+              const eligiblePendingRes = await this.#pool.query<{ readonly step_id: string }>(
+                `SELECT s.id AS step_id
+                 FROM opc.step s
+                 JOIN opc.task t ON t.company_id = s.company_id AND t.id = s.task_id
+                 JOIN opc.company_guard cg ON cg.company_id = s.company_id
+                 WHERE ${baseEligibleWhereClause}
+                   AND s.id = ANY($1::uuid[])`,
+                [
+                  pendingIdsToCheck,
+                  this.#modelGateway !== undefined,
+                  tierMinBudgets.T1 !== null ? tierMinBudgets.T1.toString() : null,
+                  tierMinBudgets.T2 !== null ? tierMinBudgets.T2.toString() : null,
+                  tierMinBudgets.T3 !== null ? tierMinBudgets.T3.toString() : null,
+                  tierMinBudgets.T4 !== null ? tierMinBudgets.T4.toString() : null,
+                  tierMinBudgets.T5 !== null ? tierMinBudgets.T5.toString() : null,
+                ],
+              );
+              const stillEligiblePendingIds = new Set(
+                eligiblePendingRes.rows.map((row) => row.step_id),
+              );
+              for (const pendingStepId of pendingIdsToCheck) {
+                if (!stillEligiblePendingIds.has(pendingStepId)) {
+                  this.#scanCyclePendingReconsiderStepIds.delete(pendingStepId);
+                }
+              }
+            }
+          }
+
+          // Retain unexpired per-company overflow floors (evicted backlog resumes reconsideration
+          // once its bounded TTL/tick budget elapses or the scan cycle wraps).
+          for (const [companyId, floor] of this.#scanCycleOverflowFloorByCompany) {
+            if (floor.expiresAtMs > nowMs && floor.ticksRemaining > 0) {
+              activeOverflowFloors.set(companyId, { ...floor });
+            } else {
+              this.#scanCycleOverflowFloorByCompany.delete(companyId);
+            }
+          }
+
+          // Bounded expired-entry reconsideration (Audit 5-III Session 3 Round 2 F-001):
+          // Admit oldest expired deferred entries into #scanCyclePendingReconsiderStepIds
+          // (up to MAX_EXPIRED_RECONSIDER_PER_TICK per tenant, and bounded globally) so due IDs
+          // get intra-tenant priority on their tenant's fair turn without starving other tenants
+          // or consuming more than MAX_EXPIRED_RECONSIDER_PER_TICK inspections in a single tick.
+          const pendingCountByCompany = new Map<string, number>();
+          for (const companyId of this.#scanCyclePendingReconsiderStepIds.values()) {
+            pendingCountByCompany.set(companyId, (pendingCountByCompany.get(companyId) ?? 0) + 1);
+          }
+          const maxTotalPendingReconsider = Math.max(
+            MAX_EXPIRED_RECONSIDER_PER_TICK,
+            this.#maxScanCycleDeferredSteps,
+          );
+          for (const [deferredStepId, entry] of this.#scanCycleDeferredStepIds) {
+            if (this.#scanCyclePendingReconsiderStepIds.has(deferredStepId)) {
+              this.#scanCycleDeferredStepIds.delete(deferredStepId);
+              continue;
+            }
+            const isExpired = entry.expiresAtMs <= nowMs || entry.ticksRemaining <= 0;
+            if (!isExpired) {
+              activeScanCycleDeferredStepIds.set(deferredStepId, { ...entry });
+              continue;
+            }
+            const companyPending = pendingCountByCompany.get(entry.companyId) ?? 0;
+            if (
+              !this.#preflightDeferredUntilMs.has(deferredStepId) &&
+              !this.#activeStepIds.has(deferredStepId) &&
+              companyPending < MAX_EXPIRED_RECONSIDER_PER_TICK &&
+              this.#scanCyclePendingReconsiderStepIds.size < maxTotalPendingReconsider
+            ) {
+              this.#scanCycleDeferredStepIds.delete(deferredStepId);
+              this.#scanCyclePendingReconsiderStepIds.set(deferredStepId, entry.companyId);
+              pendingCountByCompany.set(entry.companyId, companyPending + 1);
+            } else {
+              activeScanCycleDeferredStepIds.set(deferredStepId, {
+                ...entry,
+                ticksRemaining: 0,
+              });
+            }
+          }
+        } else {
+          this.#scanCycleDeferredStepIds.clear();
+          this.#scanCyclePendingReconsiderStepIds.clear();
+          this.#scanCycleOverflowFloorByCompany.clear();
+        }
+        const hadScanCycleState =
+          activeScanCycleDeferredStepIds.size > 0 ||
+          this.#scanCyclePendingReconsiderStepIds.size > 0 ||
+          activeOverflowFloors.size > 0;
         const handledStepIds = new Set<string>();
-        let cursor: {
-          readonly basePriority: bigint;
-          readonly createdAtIso: string;
-          readonly stepId: string;
-        } | null = this.#candidateScanResumeCursor;
+        const tickRejectedEntries = new Map<string, ScanCycleDeferredCandidateMeta>();
+        let cursor: CandidateScanCursor | null = this.#enableMultiTenantFairness
+          ? null
+          : this.#candidateScanResumeCursor;
         let wrapped = false;
+        let scanCycleWrapped = false;
         let reachedEnd = false;
+        let hitInspectionLimit = false;
+        let hitDueInspectionCap = false;
         let page = 0;
+        let inspectedCandidates = 0;
+        let inspectedDueCandidates = 0;
+        const maxCandidatesPerTick = MAX_CANDIDATE_SCAN_PAGES * scanLimit;
         const poolConcurrency = Math.min(this.#maxConcurrentSteps, this.#maxStepsPerTick);
 
         while (
           !this.#stopped &&
           executedSteps < this.#maxStepsPerTick &&
-          page < MAX_CANDIDATE_SCAN_PAGES
+          page < MAX_CANDIDATE_SCAN_PAGES &&
+          inspectedCandidates < maxCandidatesPerTick
         ) {
-          page += 1;
+          let rerankAfterPreflightReject = false;
+          let hitDueInspectionCapThisPage = false;
+          const dueBudgetExhausted =
+            this.#enableMultiTenantFairness &&
+            inspectedDueCandidates >= MAX_EXPIRED_RECONSIDER_PER_TICK;
+          const withheldDueStepIds =
+            dueBudgetExhausted && this.#scanCyclePendingReconsiderStepIds.size > 0
+              ? Array.from(this.#scanCyclePendingReconsiderStepIds.keys())
+              : [];
+          if (withheldDueStepIds.length > 0) {
+            hitDueInspectionCap = true;
+          }
+          const activeDueStepIds =
+            this.#enableMultiTenantFairness &&
+            !dueBudgetExhausted &&
+            this.#scanCyclePendingReconsiderStepIds.size > 0
+              ? Array.from(this.#scanCyclePendingReconsiderStepIds.keys()).filter(
+                  (stepId) =>
+                    !handledStepIds.has(stepId) &&
+                    !this.#preflightDeferredUntilMs.has(stepId) &&
+                    !this.#activeStepIds.has(stepId),
+                )
+              : [];
           const excludedStepIds = Array.from(
-            new Set<string>([...this.#preflightDeferredUntilMs.keys(), ...this.#activeStepIds]),
+            new Set<string>([
+              ...handledStepIds,
+              ...this.#preflightDeferredUntilMs.keys(),
+              ...(this.#enableMultiTenantFairness ? activeScanCycleDeferredStepIds.keys() : []),
+              ...withheldDueStepIds,
+              ...this.#activeStepIds,
+            ]),
           );
-          const currentCursor: {
-            readonly basePriority: bigint;
-            readonly createdAtIso: string;
-            readonly stepId: string;
-          } | null = cursor;
+          const currentCursor: CandidateScanCursor | null = cursor;
           const queryParams: unknown[] = [
             scanLimit,
             this.#modelGateway !== undefined,
@@ -3560,22 +4314,96 @@ export class OpcServerBackgroundRuntime {
             tierMinBudgets.T5 !== null ? tierMinBudgets.T5.toString() : null,
             excludedStepIds,
           ];
+          const needsTickNow =
+            this.#enableMultiTenantFairness || this.#stepAgingIntervalSeconds > 0;
           let tickNowParamIdx = -1;
+          if (needsTickNow) {
+            tickNowParamIdx = queryParams.length + 1;
+            queryParams.push(tickNowIso);
+          }
           let agingSecParamIdx = -1;
           let effectivePriorityExpr = '(t.priority::bigint)';
           if (this.#stepAgingIntervalSeconds > 0) {
-            tickNowParamIdx = queryParams.length + 1;
-            queryParams.push(tickNowIso);
             agingSecParamIdx = queryParams.length + 1;
             queryParams.push(this.#stepAgingIntervalSeconds);
             effectivePriorityExpr = `(t.priority::bigint + FLOOR(GREATEST(0, EXTRACT(EPOCH FROM ($${tickNowParamIdx}::timestamptz - s.created_at))) / $${agingSecParamIdx}::double precision)::bigint)`;
           }
+          let dueIdsParamIdx = -1;
+          let isDueSelectExpr = 'false';
+          if (activeDueStepIds.length > 0) {
+            dueIdsParamIdx = queryParams.length + 1;
+            queryParams.push(activeDueStepIds);
+            isDueSelectExpr = `(s.id = ANY($${dueIdsParamIdx}::uuid[]))`;
+          }
+          let overflowFloorClause = '';
+          if (this.#enableMultiTenantFairness && activeOverflowFloors.size > 0) {
+            const ovCompanyIds: string[] = [];
+            const ovBasePriorities: string[] = [];
+            const ovCreatedAtIsos: string[] = [];
+            const ovStepIds: string[] = [];
+            const ovSnapshotAtIsos: string[] = [];
+            for (const [companyId, floor] of activeOverflowFloors) {
+              ovCompanyIds.push(companyId);
+              ovBasePriorities.push(floor.basePriority.toString());
+              ovCreatedAtIsos.push(floor.createdAtIso);
+              ovStepIds.push(floor.stepId);
+              ovSnapshotAtIsos.push(floor.snapshotCreatedAtIso);
+            }
+            const ovCompanyIdx = queryParams.length + 1;
+            const ovBasePrioIdx = queryParams.length + 2;
+            const ovCreatedAtIdx = queryParams.length + 3;
+            const ovStepIdIdx = queryParams.length + 4;
+            const ovSnapshotAtIdx = queryParams.length + 5;
+            queryParams.push(
+              ovCompanyIds,
+              ovBasePriorities,
+              ovCreatedAtIsos,
+              ovStepIds,
+              ovSnapshotAtIsos,
+            );
+            const ovEffectivePriorityExpr =
+              this.#stepAgingIntervalSeconds > 0
+                ? `(ov.base_priority + FLOOR(GREATEST(0, EXTRACT(EPOCH FROM ($${tickNowParamIdx}::timestamptz - ov.created_at))) / $${agingSecParamIdx}::double precision)::bigint)`
+                : `ov.base_priority`;
+            const dueExemptPrefix =
+              dueIdsParamIdx > 0 ? `s.id = ANY($${dueIdsParamIdx}::uuid[]) OR ` : '';
+            overflowFloorClause = `AND (
+              ${dueExemptPrefix}NOT EXISTS (
+                SELECT 1
+                FROM unnest(
+                  $${ovCompanyIdx}::uuid[],
+                  $${ovBasePrioIdx}::bigint[],
+                  $${ovCreatedAtIdx}::timestamptz[],
+                  $${ovStepIdIdx}::uuid[],
+                  $${ovSnapshotAtIdx}::timestamptz[]
+                ) AS ov(company_id, base_priority, created_at, step_id, snapshot_created_at)
+                WHERE ov.company_id = s.company_id
+                  AND s.created_at <= ov.snapshot_created_at
+                  AND (
+                    (${effectivePriorityExpr}) > ${ovEffectivePriorityExpr}
+                    OR (
+                      (${effectivePriorityExpr}) = ${ovEffectivePriorityExpr}
+                      AND (
+                        s.created_at < ov.created_at
+                        OR (s.created_at = ov.created_at AND s.id <= ov.step_id)
+                      )
+                    )
+                  )
+              )
+            )`;
+          }
           let keysetClause = '';
           if (currentCursor !== null) {
-            const basePIdx = queryParams.length + 1;
-            const cIdx = queryParams.length + 2;
-            const idIdx = queryParams.length + 3;
+            const fairIdx = queryParams.length + 1;
+            const lastSrvIdx = queryParams.length + 2;
+            const dueCursorIdx = queryParams.length + 3;
+            const basePIdx = queryParams.length + 4;
+            const cIdx = queryParams.length + 5;
+            const idIdx = queryParams.length + 6;
             queryParams.push(
+              currentCursor.fairRank.toString(),
+              currentCursor.tenantLastServicedUs.toString(),
+              currentCursor.isDueReconsider,
               currentCursor.basePriority.toString(),
               currentCursor.createdAtIso,
               currentCursor.stepId,
@@ -3585,196 +4413,204 @@ export class OpcServerBackgroundRuntime {
                 ? `($${basePIdx}::bigint + FLOOR(GREATEST(0, EXTRACT(EPOCH FROM ($${tickNowParamIdx}::timestamptz - $${cIdx}::timestamptz))) / $${agingSecParamIdx}::double precision)::bigint)`
                 : `$${basePIdx}::bigint`;
             keysetClause = `AND (
-                 ${effectivePriorityExpr} < ${cursorEffectivePriorityExpr}
+                 rc.fair_rank_num > $${fairIdx}::bigint
                  OR (
-                   ${effectivePriorityExpr} = ${cursorEffectivePriorityExpr}
+                   rc.fair_rank_num = $${fairIdx}::bigint
                    AND (
-                     s.created_at > $${cIdx}::timestamptz
-                     OR (s.created_at = $${cIdx}::timestamptz AND s.id > $${idIdx}::uuid)
+                     rc.tenant_last_serviced_us > $${lastSrvIdx}::bigint
+                     OR (
+                       rc.tenant_last_serviced_us = $${lastSrvIdx}::bigint
+                       AND (
+                         rc.is_due_reconsider < $${dueCursorIdx}::boolean
+                         OR (
+                           rc.is_due_reconsider = $${dueCursorIdx}::boolean
+                           AND (
+                             rc.effective_priority_num < ${cursorEffectivePriorityExpr}
+                             OR (
+                               rc.effective_priority_num = ${cursorEffectivePriorityExpr}
+                               AND (
+                                 rc.step_created_at > $${cIdx}::timestamptz
+                                 OR (rc.step_created_at = $${cIdx}::timestamptz AND rc.step_id > $${idIdx}::uuid)
+                               )
+                             )
+                           )
+                         )
+                       )
+                     )
                    )
                  )
                )`;
           }
 
+          const fairRankCteClause = this.#enableMultiTenantFairness
+            ? `, company_running AS (
+                 SELECT s_run.company_id, COUNT(*)::bigint AS active_running
+                 FROM opc.step s_run
+                 JOIN opc.company_guard cg_run ON cg_run.company_id = s_run.company_id
+                 WHERE s_run.status = 'RUNNING'
+                   AND EXISTS (
+                     SELECT 1
+                     FROM opc.lease l_run
+                     WHERE l_run.company_id = s_run.company_id
+                       AND l_run.step_id = s_run.id
+                       AND l_run.active = true
+                       AND l_run.revoked = false
+                       AND l_run.expires_at > $${tickNowParamIdx}::timestamptz
+                       AND l_run.stop_epoch = cg_run.stop_epoch
+                       AND l_run.recovery_epoch = cg_run.recovery_epoch
+                   )
+                 GROUP BY s_run.company_id
+               ),
+               company_last_serviced AS (
+                 SELECT
+                   l_srv.company_id,
+                   (EXTRACT(EPOCH FROM MAX(l_srv.created_at)) * 1000000)::bigint AS last_serviced_us
+                 FROM opc.lease l_srv
+                 WHERE l_srv.company_id IN (SELECT DISTINCT company_id FROM eligible_candidates)
+                 GROUP BY l_srv.company_id
+               ),
+               ranked_candidates AS (
+                 SELECT
+                   ec.*,
+                   (
+                     COALESCE(cr.active_running, 0::bigint) +
+                     ROW_NUMBER() OVER (
+                       PARTITION BY ec.company_id
+                       ORDER BY ec.is_due_reconsider DESC, ec.effective_priority_num DESC, ec.step_created_at ASC, ec.step_id ASC
+                     )::bigint
+                   )::bigint AS fair_rank_num,
+                   COALESCE(cls.last_serviced_us, 0::bigint)::bigint AS tenant_last_serviced_us
+                 FROM eligible_candidates ec
+                 LEFT JOIN company_running cr ON cr.company_id = ec.company_id
+                 LEFT JOIN company_last_serviced cls ON cls.company_id = ec.company_id
+               )`
+            : `, ranked_candidates AS (
+                 SELECT
+                   ec.*,
+                   0::bigint AS fair_rank_num,
+                   0::bigint AS tenant_last_serviced_us
+                 FROM eligible_candidates ec
+               )`;
+
           const stepsRes: { readonly rows: readonly RawReadyStepCandidate[] } =
             await this.#pool.query<RawReadyStepCandidate>(
-            `SELECT
-               s.company_id,
-               s.task_id,
-               t.priority::text AS task_priority,
-               (${effectivePriorityExpr})::text AS effective_priority,
-               to_char(s.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS step_created_at_raw,
-               t.title AS task_title,
-               t.goal AS task_goal,
-               t.acceptance_criteria AS task_acceptance_criteria,
-               t.business_scope AS task_business_scope,
-               s.id AS step_id,
-               s.step_key,
-               s.title AS step_title,
-               s.capability_ref AS step_capability_ref,
-               s.version AS step_version,
-               s.execution_tier,
-               s.assigned_principal_id,
-               s.envelope_id AS step_envelope_id,
-               t.envelope_id AS task_envelope_id,
-               ${orchSelectFields}
-             FROM opc.step s
-             JOIN opc.task t ON t.company_id = s.company_id AND t.id = s.task_id
-             JOIN opc.company_guard cg ON cg.company_id = s.company_id
-             WHERE (
-                 s.status IN ('READY', 'READY_TO_RESUME', 'RETRY_READY')
-                 OR (
-                   s.status IN ('LEASED', 'RUNNING')
-                   AND NOT EXISTS (
-                     SELECT 1
-                     FROM opc.lease l_live
-                     WHERE l_live.company_id = s.company_id
-                       AND l_live.step_id = s.id
-                       AND l_live.active = true
-                       AND l_live.revoked = false
-                       AND l_live.expires_at > clock_timestamp()
-                       AND l_live.stop_epoch = cg.stop_epoch
-                       AND l_live.recovery_epoch = cg.recovery_epoch
-                   )
-                   AND (
-                     s.retry_count < s.max_retries
-                     OR EXISTS (
-                       SELECT 1
-                       FROM opc.lease l_fenced
-                       WHERE l_fenced.company_id = s.company_id
-                         AND l_fenced.step_id = s.id
-                         AND l_fenced.active = true
-                         AND (
-                           l_fenced.stop_epoch <> cg.stop_epoch
-                           OR l_fenced.recovery_epoch <> cg.recovery_epoch
-                         )
-                     )
-                   )
-                 )
-               )
-               AND t.status IN ('READY', 'ACTIVE')
-               ${orchTaskStepFilter}
-               AND cg.stopped = false
-               ${continuityStepClause}
-               AND NOT (s.id = ANY($8::uuid[]))
-               AND NOT EXISTS (
-                 SELECT 1
-                 FROM opc.lease l
-                 WHERE l.company_id = s.company_id
-                   AND l.step_id = s.id
-                   AND l.active = true
-                   AND l.revoked = false
-                   AND l.expires_at > clock_timestamp()
-                   AND l.stop_epoch = cg.stop_epoch
-                   AND l.recovery_epoch = cg.recovery_epoch
-               )
-               AND NOT EXISTS (
-                 SELECT 1
-                 FROM opc.step_dependency sd
-                 JOIN opc.step dep
-                   ON dep.company_id = sd.company_id
-                  AND dep.id = sd.depends_on_step_id
-                 WHERE sd.company_id = s.company_id
-                   AND sd.step_id = s.id
-                   ${depActiveFilter}
-                   AND dep.status <> 'SUCCEEDED'
-               )
-               AND (
-                 s.execution_tier = 'T0'
-                 OR (
-                   $2::boolean = true
-                   AND ${tierThresholdExpr} IS NOT NULL
-                   AND EXISTS (
-                     SELECT 1
-                     FROM opc.principal p_settle
-                     JOIN opc.grant_record g_settle
-                       ON g_settle.company_id = p_settle.company_id
-                      AND g_settle.principal_id = p_settle.id
-                      AND g_settle.revoked_at IS NULL
-                      AND (g_settle.expires_at IS NULL OR g_settle.expires_at > clock_timestamp())
-                     WHERE p_settle.company_id = s.company_id
-                       AND p_settle.active = true
-                       AND p_settle.kind IN ('human', 'service')
-                       AND g_settle.permission = 'usage.settle'
-                   )
-                   AND EXISTS (
-                     SELECT 1
-                     FROM opc.principal p_res
-                     JOIN opc.grant_record g_res
-                       ON g_res.company_id = p_res.company_id
-                      AND g_res.principal_id = p_res.id
-                      AND g_res.revoked_at IS NULL
-                      AND (g_res.expires_at IS NULL OR g_res.expires_at > clock_timestamp())
-                     WHERE p_res.company_id = s.company_id
-                       AND p_res.active = true
-                       AND (p_res.kind <> 'agent' OR p_res.agent_lifecycle = 'ACTIVE')
-                       AND g_res.permission = 'org.request.route'
-                   )
-                   AND (
-                     (
-                       COALESCE(s.envelope_id, t.envelope_id) IS NOT NULL
-                       AND EXISTS (
-                         SELECT 1
-                         FROM opc.envelope e_bound
-                         JOIN opc.budget_account ba_bound
-                           ON ba_bound.company_id = e_bound.company_id
-                          AND ba_bound.id = e_bound.account_id
-                         WHERE e_bound.company_id = s.company_id
-                           AND e_bound.id = COALESCE(s.envelope_id, t.envelope_id)
-                           AND ba_bound.frozen = false
-                           AND e_bound.frozen = false
-                           AND e_bound.closed = false
-                           AND e_bound.free >= ${tierThresholdExpr}
-                       )
-                     )
-                     OR (
-                       COALESCE(s.envelope_id, t.envelope_id) IS NULL
-                       AND EXISTS (
-                         SELECT 1
-                         FROM opc.envelope e_fallback
-                         JOIN opc.budget_account ba_fallback
-                           ON ba_fallback.company_id = e_fallback.company_id
-                          AND ba_fallback.id = e_fallback.account_id
-                         WHERE e_fallback.company_id = s.company_id
-                           AND ba_fallback.frozen = false
-                           AND e_fallback.frozen = false
-                           AND e_fallback.closed = false
-                           AND e_fallback.free >= ${tierThresholdExpr}
-                       )
-                     )
-                   )
-                 )
-               )
-               AND EXISTS (
-                 SELECT 1
-                 FROM opc.principal p_work
-                 JOIN opc.grant_record g_work
-                   ON g_work.company_id = p_work.company_id
-                  AND g_work.principal_id = p_work.id
-                  AND g_work.revoked_at IS NULL
-                  AND (g_work.expires_at IS NULL OR g_work.expires_at > clock_timestamp())
-                 WHERE p_work.company_id = s.company_id
-                   AND p_work.active = true
-                   AND p_work.kind IN ('agent', 'service')
-                   AND (p_work.kind <> 'agent' OR p_work.agent_lifecycle = 'ACTIVE')
-                   AND g_work.permission = 'step.claim'
-               )
+            `WITH eligible_candidates AS (
+               SELECT
+                 s.company_id,
+                 s.task_id,
+                 t.priority::text AS task_priority,
+                 (${effectivePriorityExpr})::bigint AS effective_priority_num,
+                 (${isDueSelectExpr}) AS is_due_reconsider,
+                 s.created_at AS step_created_at,
+                 to_char(s.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS step_created_at_raw,
+                 t.title AS task_title,
+                 t.goal AS task_goal,
+                 t.acceptance_criteria AS task_acceptance_criteria,
+                 t.business_scope AS task_business_scope,
+                 s.id AS step_id,
+                 s.step_key,
+                 s.title AS step_title,
+                 s.capability_ref AS step_capability_ref,
+                 s.status AS step_status,
+                 s.version AS step_version,
+                 s.execution_tier,
+                 s.assigned_principal_id,
+                 s.envelope_id AS step_envelope_id,
+                 t.envelope_id AS task_envelope_id,
+                 ${orchSelectFields}
+               FROM opc.step s
+               JOIN opc.task t ON t.company_id = s.company_id AND t.id = s.task_id
+               JOIN opc.company_guard cg ON cg.company_id = s.company_id
+               WHERE ${baseEligibleWhereClause}
+                 AND NOT (s.id = ANY($8::uuid[]))
+                 ${overflowFloorClause}
+             )
+             ${fairRankCteClause}
+             SELECT
+               rc.company_id,
+               rc.task_id,
+               rc.task_priority,
+               rc.effective_priority_num::text AS effective_priority,
+               rc.fair_rank_num::text AS fair_rank,
+               rc.tenant_last_serviced_us::text AS tenant_last_serviced_us,
+               rc.is_due_reconsider,
+               rc.step_created_at_raw,
+               rc.task_title,
+               rc.task_goal,
+               rc.task_acceptance_criteria,
+               rc.task_business_scope,
+               rc.step_id,
+               rc.step_key,
+               rc.step_title,
+               rc.step_capability_ref,
+               rc.step_status,
+               rc.step_version,
+               rc.execution_tier,
+               rc.assigned_principal_id,
+               rc.step_envelope_id,
+               rc.task_envelope_id,
+               rc.task_org_id,
+               rc.created_by_principal_id,
+               rc.task_plan_version,
+               rc.task_metadata_json,
+               rc.step_plan_version,
+               rc.required_capabilities_json,
+               rc.required_role_ref,
+               rc.fallback_policy,
+               rc.acceptance_criteria_json,
+               rc.input_json,
+               rc.blocked_reason
+             FROM ranked_candidates rc
+             WHERE true
                ${keysetClause}
-             ORDER BY ${effectivePriorityExpr} DESC, s.created_at ASC, s.id ASC
+             ORDER BY
+               rc.fair_rank_num ASC,
+               rc.tenant_last_serviced_us ASC,
+               rc.is_due_reconsider DESC,
+               rc.effective_priority_num DESC,
+               rc.step_created_at ASC,
+               rc.step_id ASC
              LIMIT $1`,
             queryParams,
           );
 
           let nextIdx = 0;
           let inFlight = 0;
+          const pageProgress: {
+            lastInspectedRowIdx: number;
+            lastInspectedRow: RawReadyStepCandidate | null;
+            stoppedByInspectionLimit: boolean;
+          } = {
+            lastInspectedRowIdx: -1,
+            lastInspectedRow: null,
+            stoppedByInspectionLimit: false,
+          };
           const runWorker = async (): Promise<void> => {
-            while (!this.#stopped) {
+            while (!this.#stopped && !rerankAfterPreflightReject && !hitDueInspectionCapThisPage) {
               if (executedSteps + inFlight >= this.#maxStepsPerTick) {
                 return;
               }
+              if (inspectedCandidates >= maxCandidatesPerTick) {
+                pageProgress.stoppedByInspectionLimit = true;
+                return;
+              }
               let candidate: RawReadyStepCandidate | undefined;
+              let candidateIdx = -1;
+              let candidateIsDue = false;
               while (nextIdx < stepsRes.rows.length) {
-                const row = stepsRes.rows[nextIdx]!;
+                const idx = nextIdx;
+                const row = stepsRes.rows[idx]!;
+                const rowIsDue =
+                  row.is_due_reconsider || this.#scanCyclePendingReconsiderStepIds.has(row.step_id);
+                if (
+                  this.#enableMultiTenantFairness &&
+                  rowIsDue &&
+                  inspectedDueCandidates >= MAX_EXPIRED_RECONSIDER_PER_TICK
+                ) {
+                  hitDueInspectionCap = true;
+                  hitDueInspectionCapThisPage = true;
+                  return;
+                }
                 nextIdx += 1;
                 if (handledStepIds.has(row.step_id) || this.#activeStepIds.has(row.step_id)) {
                   continue;
@@ -3783,17 +4619,38 @@ export class OpcServerBackgroundRuntime {
                   continue;
                 }
                 candidate = row;
+                candidateIdx = idx;
+                candidateIsDue = rowIsDue;
                 break;
               }
               if (candidate === undefined) {
                 return;
               }
               handledStepIds.add(candidate.step_id);
+              if (candidateIsDue) {
+                inspectedDueCandidates += 1;
+                this.#scanCyclePendingReconsiderStepIds.delete(candidate.step_id);
+              }
+              inspectedCandidates += 1;
+              if (candidateIdx > pageProgress.lastInspectedRowIdx) {
+                pageProgress.lastInspectedRowIdx = candidateIdx;
+                pageProgress.lastInspectedRow = candidate;
+              }
+              if (inspectedCandidates >= maxCandidatesPerTick) {
+                pageProgress.stoppedByInspectionLimit = true;
+              }
               inFlight += 1;
               try {
-                const outcome = await this.#executeReadyStepCandidate(candidate, stepCounters);
+                const outcome = await this.#executeReadyStepCandidate(
+                  candidate,
+                  stepCounters,
+                  errors,
+                );
                 if (outcome === 'executed') {
                   this.#preflightDeferredUntilMs.delete(candidate.step_id);
+                  this.#scanCycleDeferredStepIds.delete(candidate.step_id);
+                  this.#scanCyclePendingReconsiderStepIds.delete(candidate.step_id);
+                  activeScanCycleDeferredStepIds.delete(candidate.step_id);
                   executedSteps += 1;
                 } else if (
                   outcome === 'preflight_rejected' &&
@@ -3803,6 +4660,21 @@ export class OpcServerBackgroundRuntime {
                     candidate.step_id,
                     Date.now() + PREFLIGHT_DEFER_MS,
                   );
+                  const rejectedAtTickIso =
+                    compareIsoTimestamps(tickNowIso, candidate.step_created_at_raw) >= 0
+                      ? tickNowIso
+                      : candidate.step_created_at_raw;
+                  tickRejectedEntries.set(candidate.step_id, {
+                    companyId: candidate.company_id,
+                    basePriority: BigInt(candidate.task_priority),
+                    createdAtIso: candidate.step_created_at_raw,
+                    stepId: candidate.step_id,
+                    rejectedAtTickIso,
+                    fromDueReconsider: candidateIsDue,
+                  });
+                  if (this.#enableMultiTenantFairness) {
+                    rerankAfterPreflightReject = true;
+                  }
                 }
               } catch (err: unknown) {
                 errors.push(
@@ -3827,11 +4699,54 @@ export class OpcServerBackgroundRuntime {
             break;
           }
 
+          if (
+            pageProgress.stoppedByInspectionLimit ||
+            inspectedCandidates >= maxCandidatesPerTick
+          ) {
+            hitInspectionLimit = true;
+            const inspectedTail = pageProgress.lastInspectedRow;
+            if (inspectedTail !== null) {
+              BigInt(inspectedTail.effective_priority);
+              cursor = {
+                fairRank: BigInt(inspectedTail.fair_rank),
+                tenantLastServicedUs: BigInt(inspectedTail.tenant_last_serviced_us),
+                isDueReconsider: inspectedTail.is_due_reconsider,
+                basePriority: BigInt(inspectedTail.task_priority),
+                createdAtIso: inspectedTail.step_created_at_raw,
+                stepId: inspectedTail.step_id,
+              };
+            }
+            break;
+          }
+
+          if (rerankAfterPreflightReject || hitDueInspectionCapThisPage) {
+            cursor = currentCursor;
+            continue;
+          }
+
+          page += 1;
           if (stepsRes.rows.length < scanLimit) {
             if (cursor !== null && !wrapped) {
               cursor = null;
               wrapped = true;
               continue;
+            }
+            if (
+              this.#enableMultiTenantFairness &&
+              (activeScanCycleDeferredStepIds.size > 0 || activeOverflowFloors.size > 0) &&
+              !scanCycleWrapped
+            ) {
+              activeScanCycleDeferredStepIds.clear();
+              activeOverflowFloors.clear();
+              if (!hitDueInspectionCap) {
+                this.#scanCyclePendingReconsiderStepIds.clear();
+              }
+              scanCycleWrapped = true;
+              cursor = null;
+              continue;
+            }
+            if (hitDueInspectionCap && this.#scanCyclePendingReconsiderStepIds.size > 0) {
+              break;
             }
             reachedEnd = true;
             break;
@@ -3839,22 +4754,145 @@ export class OpcServerBackgroundRuntime {
           const lastRow: RawReadyStepCandidate = stepsRes.rows[stepsRes.rows.length - 1]!;
           BigInt(lastRow.effective_priority);
           cursor = {
+            fairRank: BigInt(lastRow.fair_rank),
+            tenantLastServicedUs: BigInt(lastRow.tenant_last_serviced_us),
+            isDueReconsider: lastRow.is_due_reconsider,
             basePriority: BigInt(lastRow.task_priority),
             createdAtIso: lastRow.step_created_at_raw,
             stepId: lastRow.step_id,
           };
         }
 
-        if (
+        const hitScanBudget =
+          page >= MAX_CANDIDATE_SCAN_PAGES ||
+          hitInspectionLimit ||
+          inspectedCandidates >= maxCandidatesPerTick;
+        if (this.#enableMultiTenantFairness) {
+          this.#candidateScanResumeCursor = null;
+          if (
+            !this.#stopped &&
+            !reachedEnd &&
+            (hitScanBudget ||
+              activeScanCycleDeferredStepIds.size > 0 ||
+              this.#scanCyclePendingReconsiderStepIds.size > 0 ||
+              activeOverflowFloors.size > 0 ||
+              (hadScanCycleState && tickRejectedEntries.size > 0))
+          ) {
+            for (const pendingStepId of this.#scanCyclePendingReconsiderStepIds.keys()) {
+              if (handledStepIds.has(pendingStepId)) {
+                this.#scanCyclePendingReconsiderStepIds.delete(pendingStepId);
+              }
+            }
+            const nextScanCycleDeferred = new Map<string, ScanCycleDeferredEntry>();
+            for (const [stepId, entry] of activeScanCycleDeferredStepIds) {
+              if (handledStepIds.has(stepId) || tickRejectedEntries.has(stepId)) {
+                continue;
+              }
+              const remaining = Math.max(0, entry.ticksRemaining - 1);
+              nextScanCycleDeferred.set(stepId, {
+                ...entry,
+                ticksRemaining: remaining,
+              });
+            }
+            for (const [stepId, meta] of tickRejectedEntries) {
+              nextScanCycleDeferred.delete(stepId);
+              nextScanCycleDeferred.set(stepId, {
+                ...meta,
+                expiresAtMs: nowMs + SCAN_CYCLE_PROGRESS_MAX_MS,
+                ticksRemaining: SCAN_CYCLE_PROGRESS_MAX_TICKS,
+              });
+            }
+            const nextOverflowFloors = new Map<string, ScanCycleOverflowFloor>(
+              activeOverflowFloors,
+            );
+            const advancedOverflowCompanies = new Set<string>();
+            while (nextScanCycleDeferred.size > this.#maxScanCycleDeferredSteps) {
+              const firstIter = nextScanCycleDeferred.entries().next();
+              if (firstIter.done) {
+                break;
+              }
+              const [oldestStepId, oldestEntry] = firstIter.value;
+              nextScanCycleDeferred.delete(oldestStepId);
+              // Only contiguous ordinary-scan rejections may advance the per-company overflow
+              // floor so out-of-order due reconsiderations never leap over uninspected steps.
+              if (oldestEntry.fromDueReconsider) {
+                continue;
+              }
+              const existingFloor = nextOverflowFloors.get(oldestEntry.companyId);
+              if (existingFloor === undefined) {
+                nextOverflowFloors.set(oldestEntry.companyId, {
+                  basePriority: oldestEntry.basePriority,
+                  createdAtIso: oldestEntry.createdAtIso,
+                  stepId: oldestEntry.stepId,
+                  snapshotCreatedAtIso: oldestEntry.rejectedAtTickIso,
+                  expiresAtMs: nowMs + SCAN_CYCLE_PROGRESS_MAX_MS,
+                  ticksRemaining: SCAN_CYCLE_PROGRESS_MAX_TICKS,
+                });
+                advancedOverflowCompanies.add(oldestEntry.companyId);
+              } else {
+                const orderCmp = compareIntraCompanyScanOrder(
+                  oldestEntry,
+                  existingFloor,
+                  tickNowUs,
+                  this.#stepAgingIntervalSeconds,
+                );
+                if (orderCmp >= 0) {
+                  const nextSnapshotCreatedAtIso =
+                    compareIsoTimestamps(
+                      existingFloor.snapshotCreatedAtIso,
+                      oldestEntry.rejectedAtTickIso,
+                    ) >= 0
+                      ? existingFloor.snapshotCreatedAtIso
+                      : oldestEntry.rejectedAtTickIso;
+                  nextOverflowFloors.set(oldestEntry.companyId, {
+                    basePriority: oldestEntry.basePriority,
+                    createdAtIso: oldestEntry.createdAtIso,
+                    stepId: oldestEntry.stepId,
+                    snapshotCreatedAtIso: nextSnapshotCreatedAtIso,
+                    expiresAtMs: nowMs + SCAN_CYCLE_PROGRESS_MAX_MS,
+                    ticksRemaining: SCAN_CYCLE_PROGRESS_MAX_TICKS,
+                  });
+                  advancedOverflowCompanies.add(oldestEntry.companyId);
+                }
+              }
+            }
+            for (const [companyId, floor] of nextOverflowFloors) {
+              if (advancedOverflowCompanies.has(companyId)) {
+                continue;
+              }
+              const remaining = floor.ticksRemaining - 1;
+              if (remaining <= 0 || floor.expiresAtMs <= nowMs) {
+                nextOverflowFloors.delete(companyId);
+              } else {
+                nextOverflowFloors.set(companyId, {
+                  ...floor,
+                  ticksRemaining: remaining,
+                });
+              }
+            }
+            this.#scanCycleDeferredStepIds = nextScanCycleDeferred;
+            this.#scanCycleOverflowFloorByCompany = nextOverflowFloors;
+          } else {
+            this.#scanCycleDeferredStepIds.clear();
+            this.#scanCyclePendingReconsiderStepIds.clear();
+            this.#scanCycleOverflowFloorByCompany.clear();
+          }
+        } else if (
           !this.#stopped &&
           executedSteps < this.#maxStepsPerTick &&
           !reachedEnd &&
-          page >= MAX_CANDIDATE_SCAN_PAGES &&
+          hitScanBudget &&
           cursor !== null
         ) {
           this.#candidateScanResumeCursor = cursor;
+          this.#scanCycleDeferredStepIds.clear();
+          this.#scanCyclePendingReconsiderStepIds.clear();
+          this.#scanCycleOverflowFloorByCompany.clear();
         } else {
           this.#candidateScanResumeCursor = null;
+          this.#scanCycleDeferredStepIds.clear();
+          this.#scanCyclePendingReconsiderStepIds.clear();
+          this.#scanCycleOverflowFloorByCompany.clear();
         }
 
         if (hasDiagnosticTable && !this.#stopped) {
@@ -3884,6 +4922,7 @@ export class OpcServerBackgroundRuntime {
   async #executeReadyStepCandidate(
     candidate: RawReadyStepCandidate,
     stepCounters: StepTickMutableCounters,
+    stepErrors: string[],
   ): Promise<ReadyStepDispatchOutcome> {
     if (this.#artifactStore === undefined) {
       return 'preflight_rejected';
@@ -3893,7 +4932,7 @@ export class OpcServerBackgroundRuntime {
     }
     this.#activeStepIds.add(candidate.step_id);
     try {
-      return await this.#executeReadyStepCandidateLocked(candidate, stepCounters);
+      return await this.#executeReadyStepCandidateLocked(candidate, stepCounters, stepErrors);
     } finally {
       this.#activeStepIds.delete(candidate.step_id);
     }
@@ -3902,11 +4941,17 @@ export class OpcServerBackgroundRuntime {
   async #executeReadyStepCandidateLocked(
     candidate: RawReadyStepCandidate,
     stepCounters: StepTickMutableCounters,
+    stepErrors: string[],
   ): Promise<ReadyStepDispatchOutcome> {
     if (this.#artifactStore === undefined) {
       return 'preflight_rejected';
     }
     const cid = toCompanyId(candidate.company_id);
+    const expectedStepVersion = parseSafeIntColumn(candidate.step_version, 'step.version');
+    const preClaimGuard = {
+      expectedStepVersion,
+      expectedStepStatus: candidate.step_status,
+    } as const;
     const hasMediaTable = await this.#checkMediaAttachmentTable();
     let hasDiagnosticTable = false;
     try {
@@ -3969,7 +5014,7 @@ export class OpcServerBackgroundRuntime {
     }
 
     if (canaryResolution?.scopeHalted === true) {
-      await this.#recordBlockedDiagnostic(
+      const diagRes = await this.#recordBlockedDiagnostic(
         hasDiagnosticTable,
         hasOrchColumns,
         {
@@ -3981,10 +5026,11 @@ export class OpcServerBackgroundRuntime {
           selectionReason: '金丝雀发布作用域已触发回滚暂停保护',
           blockedCode: 'CANARY_SCOPE_HALTED',
           blockedNextAction: '当前能力作用域已被金丝雀回滚保护暂停，请先在自研演进面板检查并恢复基线作用域。',
+          preClaimGuard,
         },
         stepCounters,
       );
-      return 'preflight_rejected';
+      return diagRes.stale ? 'conflict_cas' : 'preflight_rejected';
     }
 
     let releaseBinding: VerifiedReleaseExecutionBinding | null = null;
@@ -4111,6 +5157,9 @@ export class OpcServerBackgroundRuntime {
           : undefined;
 
     let claimedRunId: RunId | null = null;
+    let pendingPreClaim: KernelClaimStepResult | null = null;
+    let activeSetupClaim: KernelClaimStepResult | null = null;
+    let executionHandoffCompleted = false;
     let claimedContext: {
       runId: RunId;
       leaseId: LeaseId;
@@ -4145,7 +5194,14 @@ export class OpcServerBackgroundRuntime {
     const kernelPort: RuntimeKernelPort = {
       ...baseKernelPort,
       claimStep: async (claimInput) => {
-        const claimed = await baseKernelPort.claimStep(claimInput);
+        const claimed =
+          pendingPreClaim !== null
+            ? (() => {
+                const cached = pendingPreClaim;
+                pendingPreClaim = null;
+                return cached;
+              })()
+            : await baseKernelPort.claimStep(claimInput);
         claimedRunId = claimed.runId;
         const leaseTtlMs = claimInput.leaseTtlMs ?? 30_000;
         const parsedExpires = Date.parse(claimed.expiresAt);
@@ -4223,7 +5279,7 @@ export class OpcServerBackgroundRuntime {
       unfilteredAvailableTools,
     );
     if (!executorSelection.qualified) {
-      await this.#recordBlockedDiagnostic(
+      const diagRes = await this.#recordBlockedDiagnostic(
         hasDiagnosticTable,
         hasOrchColumns,
         {
@@ -4235,10 +5291,11 @@ export class OpcServerBackgroundRuntime {
           selectionReason: executorSelection.selectionReason,
           blockedCode: executorSelection.blockedCode,
           blockedNextAction: executorSelection.blockedNextAction,
+          preClaimGuard,
         },
         stepCounters,
       );
-      return 'preflight_rejected';
+      return diagRes.stale ? 'conflict_cas' : 'preflight_rejected';
     }
 
     const selectedWorker = executorSelection.worker;
@@ -4365,7 +5422,7 @@ export class OpcServerBackgroundRuntime {
         ? 0n
         : this.#minBudgetForTier(candidate.execution_tier, ['json_mode'], rawModelDelegate);
     if (candidate.execution_tier !== 'T0' && tierMinBudgetMicroUsd === null) {
-      await this.#recordBlockedDiagnostic(
+      const diagRes = await this.#recordBlockedDiagnostic(
         hasDiagnosticTable,
         hasOrchColumns,
         {
@@ -4380,10 +5437,11 @@ export class OpcServerBackgroundRuntime {
           selectionReason: executorSelection.selectionReason,
           blockedCode: 'NO_FEASIBLE_PROFILE',
           blockedNextAction: '当前没有支持该执行层级或质量/区域要求的可用模型配置，请检查模型目录或策略配置。',
+          preClaimGuard,
         },
         stepCounters,
       );
-      return 'preflight_rejected';
+      return diagRes.stale ? 'conflict_cas' : 'preflight_rejected';
     }
 
     let targetEnvelopeId = candidate.step_envelope_id ?? candidate.task_envelope_id;
@@ -4396,10 +5454,12 @@ export class OpcServerBackgroundRuntime {
            AND ba.frozen = false
            AND e.frozen = false
            AND e.closed = false
-           AND e.free >= $2::bigint
+           AND (
+             e.free + ${buildReclaimableStepHeldSql('e.company_id', '$3::uuid', 'e.id')}
+           ) >= $2::bigint
          ORDER BY e.created_at ASC
          LIMIT 1`,
-        [cid, tierMinBudgetMicroUsd.toString()],
+        [cid, tierMinBudgetMicroUsd.toString(), candidate.step_id],
       );
       targetEnvelopeId = fallbackEnvRes.rows[0]?.id ?? null;
     }
@@ -4410,6 +5470,7 @@ export class OpcServerBackgroundRuntime {
       const envRes = await this.#pool.query<{
         readonly free: string | number | bigint;
         readonly held: string | number | bigint;
+        readonly reclaimable_step_held: string | number | bigint;
         readonly account_frozen: boolean;
         readonly envelope_frozen: boolean;
         readonly envelope_closed: boolean;
@@ -4417,19 +5478,23 @@ export class OpcServerBackgroundRuntime {
         `SELECT
            e.free,
            e.held,
+           ${buildReclaimableStepHeldSql('e.company_id', '$3::uuid', 'e.id')} AS reclaimable_step_held,
            ba.frozen AS account_frozen,
            e.frozen AS envelope_frozen,
            e.closed AS envelope_closed
          FROM opc.envelope e
          JOIN opc.budget_account ba ON ba.company_id = e.company_id AND ba.id = e.account_id
          WHERE e.company_id = $1 AND e.id = $2`,
-        [cid, targetEnvelopeId],
+        [cid, targetEnvelopeId, candidate.step_id],
       );
       const envRow = envRes.rows[0];
       if (envRow !== undefined) {
         envelopeBlocked =
           envRow.account_frozen || envRow.envelope_frozen || envRow.envelope_closed;
-        const available = BigInt(envRow.free);
+        const rawFree = BigInt(envRow.free);
+        const reclaimableStepHeld = BigInt(envRow.reclaimable_step_held);
+        const available =
+          (rawFree >= 0n ? rawFree : 0n) + (reclaimableStepHeld >= 0n ? reclaimableStepHeld : 0n);
         availableFreeMicroUsd = available >= 0n ? available : 0n;
       }
     }
@@ -4437,7 +5502,7 @@ export class OpcServerBackgroundRuntime {
     // Fail closed for billable non-T0 execution when budget envelope/settler is unavailable, frozen, closed, or below tier profile estimate
     if (candidate.execution_tier !== 'T0') {
       if (settlerPrincipalId === undefined) {
-        await this.#recordBlockedDiagnostic(
+        const diagRes = await this.#recordBlockedDiagnostic(
           hasDiagnosticTable,
           hasOrchColumns,
           {
@@ -4452,10 +5517,11 @@ export class OpcServerBackgroundRuntime {
             selectionReason: executorSelection.selectionReason,
             blockedCode: 'ORCHESTRATION_PERMISSION_MISSING',
             blockedNextAction: '缺少具备预算结算（usage.settle）权限的服务或人工主体，请检查授权配置。',
+            preClaimGuard,
           },
           stepCounters,
         );
-        return 'preflight_rejected';
+        return diagRes.stale ? 'conflict_cas' : 'preflight_rejected';
       }
       if (
         targetEnvelopeId === null ||
@@ -4463,7 +5529,7 @@ export class OpcServerBackgroundRuntime {
         tierMinBudgetMicroUsd === null ||
         availableFreeMicroUsd < tierMinBudgetMicroUsd
       ) {
-        await this.#recordBlockedDiagnostic(
+        const diagRes = await this.#recordBlockedDiagnostic(
           hasDiagnosticTable,
           hasOrchColumns,
           {
@@ -4478,10 +5544,11 @@ export class OpcServerBackgroundRuntime {
             selectionReason: executorSelection.selectionReason,
             blockedCode: 'BUDGET_INSUFFICIENT',
             blockedNextAction: '当前预算包可用余额不足、已冻结或已关闭，请充值、解冻或分配新的预算包后继续。',
+            preClaimGuard,
           },
           stepCounters,
         );
-        return 'preflight_rejected';
+        return diagRes.stale ? 'conflict_cas' : 'preflight_rejected';
       }
     }
 
@@ -4626,7 +5693,7 @@ export class OpcServerBackgroundRuntime {
         rawModelDelegate,
       );
       if (capabilityMinBudgetMicroUsd === null) {
-        await this.#recordBlockedDiagnostic(
+        const diagRes = await this.#recordBlockedDiagnostic(
           hasDiagnosticTable,
           hasOrchColumns,
           {
@@ -4641,140 +5708,426 @@ export class OpcServerBackgroundRuntime {
             selectionReason: executorSelection.selectionReason,
             blockedCode: 'NO_FEASIBLE_PROFILE',
             blockedNextAction: `当前模型目录中没有满足执行层级 ${candidate.execution_tier} 及所需能力（${requiredProfileCapabilities.join(', ')}）的可用模型配置，请配置具备相应能力的模型或调整步骤配置。`,
+            preClaimGuard,
           },
           stepCounters,
         );
-        return 'preflight_rejected';
+        return diagRes.stale ? 'conflict_cas' : 'preflight_rejected';
       }
       stepMinBudgetMicroUsd = capabilityMinBudgetMicroUsd;
     }
 
-    // Reserve exact execution allowance BEFORE running AgentHarness so normal usage never exceeds held funds or freezes the envelope
+    // Complete all read-only budget & release preflight checks BEFORE claiming the step lease
     let activeReservationId: string | null = null;
     let remainingHeldOnReservation = 0n;
     let reserverPrincipalId: PrincipalId | null = null;
+    let stepReserveAmountMicroUsd = 0n;
     let settledDuringStepMicroUsd = 0n;
     const stepStartedAtMs = Date.now();
-    try {
-      if (
-        candidate.execution_tier !== 'T0' &&
-        targetEnvelopeId !== null &&
-        settlerPrincipalId !== undefined
-      ) {
-        if (stepMinBudgetMicroUsd > STEP_RESERVE_CAP_MICRO_USD) {
-          await this.#recordBlockedDiagnostic(
-            hasDiagnosticTable,
-            hasOrchColumns,
-            {
-              companyId: cid,
-              taskId: candidate.task_id,
-              stepId: candidate.step_id,
-              sourceOrgId: candidate.task_org_id,
-              planVersion: candidate.step_plan_version,
-              executorPrincipalId: selectedWorker.principal_id,
-              executorRoleRef: selectedWorker.role_ref,
-              executorManifestVersionId: selectedWorker.manifest_version_id,
-              selectionReason: executorSelection.selectionReason,
-              blockedCode: 'STEP_RESERVE_CAP_EXCEEDED',
-              blockedNextAction: `当前步骤所需最低模型配置预估费用（${formatMicroUsdDigits(stepMinBudgetMicroUsd)} micro-USD）超过单步预算预留上限（${formatMicroUsdDigits(STEP_RESERVE_CAP_MICRO_USD)} micro-USD），请配置更低成本的可用模型或调整步骤能力要求。`,
-            },
-            stepCounters,
-          );
-          return 'preflight_rejected';
-        }
-        if (availableFreeMicroUsd < stepMinBudgetMicroUsd) {
-          await this.#recordBlockedDiagnostic(
-            hasDiagnosticTable,
-            hasOrchColumns,
-            {
-              companyId: cid,
-              taskId: candidate.task_id,
-              stepId: candidate.step_id,
-              sourceOrgId: candidate.task_org_id,
-              planVersion: candidate.step_plan_version,
-              executorPrincipalId: selectedWorker.principal_id,
-              executorRoleRef: selectedWorker.role_ref,
-              executorManifestVersionId: selectedWorker.manifest_version_id,
-              selectionReason: executorSelection.selectionReason,
-              blockedCode: 'BUDGET_INSUFFICIENT',
-              blockedNextAction: `当前预算包可用余额（${formatMicroUsdDigits(availableFreeMicroUsd)} micro-USD）低于本步骤所需最低模型配置预估费用（${formatMicroUsdDigits(stepMinBudgetMicroUsd)} micro-USD），请充值、解冻或分配新的预算包后继续。`,
-            },
-            stepCounters,
-          );
-          return 'preflight_rejected';
-        }
-        if (stepMinBudgetMicroUsd > 0n) {
-          const reserverRes = await this.#pool.query<{ readonly id: string }>(
-            `SELECT p.id
-             FROM opc.principal p
-             JOIN opc.grant_record g
-               ON g.company_id = p.company_id
-              AND g.principal_id = p.id
-              AND g.revoked_at IS NULL
-              AND (g.expires_at IS NULL OR g.expires_at > clock_timestamp())
-             WHERE p.company_id = $1
-               AND p.active = true
-               AND (p.kind <> 'agent' OR p.agent_lifecycle = 'ACTIVE')
-               AND g.permission = 'org.request.route'
-             ORDER BY CASE WHEN p.id = $2 THEN 0 WHEN p.id = $3 THEN 1 ELSE 2 END, p.created_at ASC
-             LIMIT 1`,
-            [cid, settlerPrincipalId, workerPrincipalId],
-          );
-          if (reserverRes.rows[0] === undefined) {
-            await this.#recordBlockedDiagnostic(
-              hasDiagnosticTable,
-              hasOrchColumns,
-              {
-                companyId: cid,
-                taskId: candidate.task_id,
-                stepId: candidate.step_id,
-                sourceOrgId: candidate.task_org_id,
-                planVersion: candidate.step_plan_version,
-                executorPrincipalId: selectedWorker.principal_id,
-                executorRoleRef: selectedWorker.role_ref,
-                executorManifestVersionId: selectedWorker.manifest_version_id,
-                selectionReason: executorSelection.selectionReason,
-                blockedCode: 'ORCHESTRATION_PERMISSION_MISSING',
-                blockedNextAction: '缺少具备 org.request.route 权限的服务或员工主体以预留预算，请检查权限配置。',
-              },
-              stepCounters,
-            );
-            return 'preflight_rejected';
-          }
-          reserverPrincipalId = toPrincipalId(reserverRes.rows[0].id);
-          // Reserve realistic multi-turn execution headroom (bounded by available free balance)
-          // so normal multi-turn / long-output steps stay within held funds instead of overflowing
-          // a tiny single-call hold and falsely freezing a funded envelope; unused funds are
-          // released deterministically in finally.
-          const scaledHeadroomMicroUsd = stepMinBudgetMicroUsd * STEP_RESERVE_MULTIPLIER;
-          const desiredReserveMicroUsd =
-            scaledHeadroomMicroUsd > STEP_RESERVE_CAP_MICRO_USD
-              ? STEP_RESERVE_CAP_MICRO_USD
-              : scaledHeadroomMicroUsd > STEP_RESERVE_FLOOR_MICRO_USD
-                ? scaledHeadroomMicroUsd
-                : STEP_RESERVE_FLOOR_MICRO_USD;
-          const stepReserveAmountMicroUsd =
-            availableFreeMicroUsd < desiredReserveMicroUsd
-              ? availableFreeMicroUsd
-              : desiredReserveMicroUsd;
-          const reserveRes = await reserveBudget(this.#bus, {
+
+    if (
+      candidate.execution_tier !== 'T0' &&
+      targetEnvelopeId !== null &&
+      settlerPrincipalId !== undefined
+    ) {
+      if (stepMinBudgetMicroUsd > STEP_RESERVE_CAP_MICRO_USD) {
+        const diagRes = await this.#recordBlockedDiagnostic(
+          hasDiagnosticTable,
+          hasOrchColumns,
+          {
             companyId: cid,
-            actorPrincipalId: reserverPrincipalId,
-            idempotencyKey: `bg-reserve:${candidate.step_id}:${randomUUID()}`,
-            envelopeId: toEnvelopeId(targetEnvelopeId),
-            amountMicroUsd: nonNegativeMicroUsd(stepReserveAmountMicroUsd),
-            principalId: workerPrincipalId,
-            taskId: toTaskId(candidate.task_id),
-            stepId: toStepId(candidate.step_id),
+            taskId: candidate.task_id,
+            stepId: candidate.step_id,
+            sourceOrgId: candidate.task_org_id,
+            planVersion: candidate.step_plan_version,
+            executorPrincipalId: selectedWorker.principal_id,
+            executorRoleRef: selectedWorker.role_ref,
+            executorManifestVersionId: selectedWorker.manifest_version_id,
+            selectionReason: executorSelection.selectionReason,
+            blockedCode: 'STEP_RESERVE_CAP_EXCEEDED',
+            blockedNextAction: `当前步骤所需最低模型配置预估费用（${formatMicroUsdDigits(stepMinBudgetMicroUsd)} micro-USD）超过单步预算预留上限（${formatMicroUsdDigits(STEP_RESERVE_CAP_MICRO_USD)} micro-USD），请配置更低成本的可用模型或调整步骤能力要求。`,
+            preClaimGuard,
+          },
+          stepCounters,
+        );
+        return diagRes.stale ? 'conflict_cas' : 'preflight_rejected';
+      }
+      if (availableFreeMicroUsd < stepMinBudgetMicroUsd) {
+        const diagRes = await this.#recordBlockedDiagnostic(
+          hasDiagnosticTable,
+          hasOrchColumns,
+          {
+            companyId: cid,
+            taskId: candidate.task_id,
+            stepId: candidate.step_id,
+            sourceOrgId: candidate.task_org_id,
+            planVersion: candidate.step_plan_version,
+            executorPrincipalId: selectedWorker.principal_id,
+            executorRoleRef: selectedWorker.role_ref,
+            executorManifestVersionId: selectedWorker.manifest_version_id,
+            selectionReason: executorSelection.selectionReason,
+            blockedCode: 'BUDGET_INSUFFICIENT',
+            blockedNextAction: `当前预算包可用余额（${formatMicroUsdDigits(availableFreeMicroUsd)} micro-USD）低于本步骤所需最低模型配置预估费用（${formatMicroUsdDigits(stepMinBudgetMicroUsd)} micro-USD），请充值、解冻或分配新的预算包后继续。`,
+            preClaimGuard,
+          },
+          stepCounters,
+        );
+        return diagRes.stale ? 'conflict_cas' : 'preflight_rejected';
+      }
+      if (stepMinBudgetMicroUsd > 0n) {
+        const reserverRes = await this.#pool.query<{ readonly id: string }>(
+          `SELECT p.id
+           FROM opc.principal p
+           JOIN opc.grant_record g
+             ON g.company_id = p.company_id
+            AND g.principal_id = p.id
+            AND g.revoked_at IS NULL
+            AND (g.expires_at IS NULL OR g.expires_at > clock_timestamp())
+           WHERE p.company_id = $1
+             AND p.active = true
+             AND (p.kind <> 'agent' OR p.agent_lifecycle = 'ACTIVE')
+             AND g.permission = 'org.request.route'
+           ORDER BY CASE WHEN p.id = $2 THEN 0 WHEN p.id = $3 THEN 1 ELSE 2 END, p.created_at ASC
+           LIMIT 1`,
+          [cid, settlerPrincipalId, workerPrincipalId],
+        );
+        if (reserverRes.rows[0] === undefined) {
+          const diagRes = await this.#recordBlockedDiagnostic(
+            hasDiagnosticTable,
+            hasOrchColumns,
+            {
+              companyId: cid,
+              taskId: candidate.task_id,
+              stepId: candidate.step_id,
+              sourceOrgId: candidate.task_org_id,
+              planVersion: candidate.step_plan_version,
+              executorPrincipalId: selectedWorker.principal_id,
+              executorRoleRef: selectedWorker.role_ref,
+              executorManifestVersionId: selectedWorker.manifest_version_id,
+              selectionReason: executorSelection.selectionReason,
+              blockedCode: 'ORCHESTRATION_PERMISSION_MISSING',
+              blockedNextAction: '缺少具备 org.request.route 权限的服务或员工主体以预留预算，请检查权限配置。',
+              preClaimGuard,
+            },
+            stepCounters,
+          );
+          return diagRes.stale ? 'conflict_cas' : 'preflight_rejected';
+        }
+        reserverPrincipalId = toPrincipalId(reserverRes.rows[0].id);
+        // Reserve realistic multi-turn execution headroom (bounded by available free balance)
+        // so normal multi-turn / long-output steps stay within held funds instead of overflowing
+        // a tiny single-call hold and falsely freezing a funded envelope; unused funds are
+        // released deterministically in finally.
+        const scaledHeadroomMicroUsd = stepMinBudgetMicroUsd * STEP_RESERVE_MULTIPLIER;
+        const desiredReserveMicroUsd =
+          scaledHeadroomMicroUsd > STEP_RESERVE_CAP_MICRO_USD
+            ? STEP_RESERVE_CAP_MICRO_USD
+            : scaledHeadroomMicroUsd > STEP_RESERVE_FLOOR_MICRO_USD
+              ? scaledHeadroomMicroUsd
+              : STEP_RESERVE_FLOOR_MICRO_USD;
+        stepReserveAmountMicroUsd =
+          availableFreeMicroUsd < desiredReserveMicroUsd
+            ? availableFreeMicroUsd
+            : desiredReserveMicroUsd;
+      }
+    }
+
+    if (
+      releaseBinding?.selectedTarget === 'CANDIDATE' &&
+      rawModelDelegate === undefined &&
+      candidate.execution_tier !== 'T0'
+    ) {
+      throw new OpcError(
+        'FORBIDDEN',
+        'Cannot execute CANDIDATE billable step without an active model gateway',
+        {
+          stepId: candidate.step_id,
+          scopeRef: releaseBinding.scopeRef,
+          rolloutId: releaseBinding.rolloutId,
+        },
+      );
+    }
+
+    const expectedPlanVersion = parseSafeIntColumn(
+      candidate.task_plan_version,
+      'task.plan_version',
+    );
+    const stepLeaseTtlMs = candidate.execution_tier === 'T0' ? 30_000 : 90_000;
+    const claimIdempotencyKey = `claim:${candidate.step_id}:${randomUUID()}`;
+
+    // Atomically acquire the step lease BEFORE reserving budget so concurrent multi-instance
+    // runtimes racing on the same READY step never create duplicate reservations or overwrite
+    // blocked diagnostics on the losing instance.
+    let preClaimed: KernelClaimStepResult;
+    try {
+      preClaimed = await baseKernelPort.claimStep({
+        companyId: cid,
+        actorPrincipalId: workerPrincipalId,
+        stepId: toStepId(candidate.step_id),
+        idempotencyKey: claimIdempotencyKey,
+        leaseTtlMs: stepLeaseTtlMs,
+        claimMode: 'pre_claim_setup',
+        expectedPlanVersion,
+        expectedStepVersion,
+      });
+    } catch (claimErr: unknown) {
+      if (
+        claimErr instanceof OpcError &&
+        claimErr.code === 'CONFLICT_CAS' &&
+        isPlainRecord(claimErr.details) &&
+        claimErr.details['expiredSetupLeaseOnly'] === true
+      ) {
+        const recovered = await this.#recoverAndReclaimExpiredSetupStep({
+          companyId: cid,
+          taskId: candidate.task_id,
+          stepId: candidate.step_id,
+          workerPrincipalId,
+          stepLeaseTtlMs,
+          expectedPlanVersion,
+          claimDetails: claimErr.details,
+          baseKernelPort,
+        });
+        if (recovered === null) {
+          return 'conflict_cas';
+        }
+        preClaimed = recovered;
+      } else if (
+        claimErr instanceof OpcError &&
+        (claimErr.code === 'CONFLICT_CAS' ||
+          claimErr.code === 'INVALID_STATE_TRANSITION' ||
+          claimErr.code === 'RESOURCE_BUSY')
+      ) {
+        return 'conflict_cas';
+      } else {
+        throw claimErr;
+      }
+    }
+
+    pendingPreClaim = preClaimed;
+    activeSetupClaim = preClaimed;
+    claimedRunId = preClaimed.runId;
+    const preClaimParsedExpires = Date.parse(preClaimed.expiresAt);
+    claimedContext = {
+      runId: preClaimed.runId,
+      leaseId: preClaimed.leaseId,
+      fencingEpoch: preClaimed.fencingEpoch,
+      expiresAtMs: Number.isFinite(preClaimParsedExpires)
+        ? preClaimParsedExpires
+        : Date.now() + stepLeaseTtlMs,
+      leaseTtlMs: stepLeaseTtlMs,
+    };
+
+    // Keep the pre-claimed lease alive across post-claim setup AND AgentHarness initialization
+    // (loadLatestCheckpoint, profile selection, T0 descriptor / model capability checks), and ALWAYS
+    // stop + await-drain any in-flight setup heartbeat right before execution handoff or cleanup runs.
+    const setupHeartbeatIntervalMs = Math.max(1_000, Math.floor(stepLeaseTtlMs / 3));
+    let setupHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
+    let setupHeartbeatStopped = false;
+    let setupHeartbeatInFlight: Promise<void> | null = null;
+    let setupHeartbeatSeq = 0;
+
+    const stopSetupHeartbeat = async (): Promise<void> => {
+      setupHeartbeatStopped = true;
+      if (setupHeartbeatTimer !== null) {
+        clearInterval(setupHeartbeatTimer);
+        setupHeartbeatTimer = null;
+      }
+      if (setupHeartbeatInFlight !== null) {
+        await setupHeartbeatInFlight.catch(() => undefined);
+      }
+    };
+
+    let setupClaimParkedOrSuperseded = false;
+    const parkActiveSetupClaimIfNeeded = async (): Promise<boolean> => {
+      await stopSetupHeartbeat();
+      if (executionHandoffCompleted || activeSetupClaim === null) {
+        return setupClaimParkedOrSuperseded;
+      }
+      const claimToPark = activeSetupClaim;
+      activeSetupClaim = null;
+      pendingPreClaim = null;
+      const parkDeadlineIso = new Date(Date.now() + 5_000).toISOString();
+      const parkIdempotencyKey = `bg-setup-park:${claimToPark.stepId}:${claimToPark.runId}:${claimToPark.fencingEpoch}`;
+
+      let parkedOrSuperseded = false;
+      let lastParkError: unknown = null;
+      let hitFencingStale = false;
+      let hitForbidden = false;
+
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
+        try {
+          await baseKernelPort.registerWait({
+            companyId: cid,
+            actorPrincipalId: workerPrincipalId,
+            taskId: claimToPark.taskId,
+            stepId: claimToPark.stepId,
+            runId: claimToPark.runId,
+            leaseId: claimToPark.leaseId,
+            fencingEpoch: claimToPark.fencingEpoch,
+            idempotencyKey: parkIdempotencyKey,
+            anchorId: claimToPark.anchorId,
+            anchorSequence: claimToPark.anchorSequence,
+            waitKind: 'TIMER',
+            deadlineAtIso: parkDeadlineIso,
           });
-          activeReservationId = reserveRes.result.reservationId;
-          remainingHeldOnReservation = stepReserveAmountMicroUsd;
+          parkedOrSuperseded = true;
+          lastParkError = null;
+          break;
+        } catch (parkErr: unknown) {
+          lastParkError = parkErr;
+          if (parkErr instanceof OpcError && parkErr.code === 'FENCING_EPOCH_STALE') {
+            hitFencingStale = true;
+            break;
+          }
+          if (parkErr instanceof OpcError && parkErr.code === 'FORBIDDEN') {
+            hitForbidden = true;
+            break;
+          }
+          if (attempt < 2) {
+            await new Promise((r) => setTimeout(r, 50));
+          }
         }
       }
 
-      // Clear stale blocked reason once all preflight & budget checks pass
-      if (hasOrchColumns && candidate.blocked_reason !== null) {
-        await this.#clearStepBlockedReason(cid, candidate.task_id, candidate.step_id);
+      let shouldTryExpiredGovernancePark = hitFencingStale;
+      if (!parkedOrSuperseded && !shouldTryExpiredGovernancePark && hitForbidden) {
+        const leaseExpiryRes = await this.#pool
+          .query<{ readonly is_expired: boolean }>(
+            `SELECT (expires_at <= clock_timestamp()) AS is_expired
+             FROM opc.lease
+             WHERE company_id = $1 AND id = $2`,
+            [cid, claimToPark.leaseId],
+          )
+          .catch(() => null);
+        if (leaseExpiryRes?.rows[0]?.is_expired === true) {
+          shouldTryExpiredGovernancePark = true;
+        }
+      }
+
+      if (!parkedOrSuperseded && shouldTryExpiredGovernancePark) {
+        try {
+          const governanceActorId = await this.#resolveCompanyGovernanceActor(
+            cid,
+            'org.request.route',
+          );
+          if (governanceActorId === null) {
+            lastParkError = new OpcError(
+              'FORBIDDEN',
+              'No active governance actor with org.request.route to park expired setup claim',
+            );
+          } else {
+            const expiredParkRes = await parkExpiredSetupClaim(this.#bus, {
+              companyId: cid,
+              actorPrincipalId: governanceActorId,
+              idempotencyKey: `bg-setup-park-expired:${claimToPark.stepId}:${claimToPark.runId}:${claimToPark.fencingEpoch}`,
+              taskId: claimToPark.taskId,
+              stepId: claimToPark.stepId,
+              runId: claimToPark.runId,
+              leaseId: claimToPark.leaseId,
+              workerPrincipalId,
+              fencingEpoch: claimToPark.fencingEpoch,
+              anchorId: claimToPark.anchorId,
+              anchorSequence: claimToPark.anchorSequence,
+              deadlineAtIso: parkDeadlineIso,
+            });
+            if (
+              expiredParkRes.result.parked ||
+              expiredParkRes.result.reason === 'superseded_or_not_running' ||
+              expiredParkRes.result.reason === 'step_result_already_submitted'
+            ) {
+              parkedOrSuperseded = true;
+              lastParkError = null;
+            }
+          }
+        } catch (fallbackErr: unknown) {
+          lastParkError = fallbackErr;
+        }
+      }
+
+      if (!parkedOrSuperseded && lastParkError !== null) {
+        stepErrors.push(
+          `parkPreClaim(${claimToPark.stepId}): ${lastParkError instanceof Error ? lastParkError.message : String(lastParkError)}`,
+        );
+      }
+      setupClaimParkedOrSuperseded = parkedOrSuperseded;
+      return parkedOrSuperseded;
+    };
+
+    setupHeartbeatTimer = setInterval(() => {
+      if (
+        setupHeartbeatStopped ||
+        setupHeartbeatInFlight !== null ||
+        executionHandoffCompleted ||
+        activeSetupClaim === null
+      ) {
+        return;
+      }
+      const claimForHb = activeSetupClaim;
+      setupHeartbeatSeq += 1;
+      const hbSeq = setupHeartbeatSeq;
+      const hbPromise = kernelPort
+        .heartbeat({
+          companyId: cid,
+          actorPrincipalId: workerPrincipalId,
+          taskId: claimForHb.taskId,
+          stepId: claimForHb.stepId,
+          runId: claimForHb.runId,
+          leaseId: claimForHb.leaseId,
+          fencingEpoch: claimForHb.fencingEpoch,
+          leaseTtlMs: stepLeaseTtlMs,
+          idempotencyKey: `bg-setup-hb:${claimForHb.stepId}:${claimForHb.runId}:${claimForHb.fencingEpoch}:${hbSeq}`,
+        })
+        .then(() => undefined)
+        .catch(() => {
+          setupHeartbeatStopped = true;
+          if (setupHeartbeatTimer !== null) {
+            clearInterval(setupHeartbeatTimer);
+            setupHeartbeatTimer = null;
+          }
+        })
+        .finally(() => {
+          if (setupHeartbeatInFlight === hbPromise) {
+            setupHeartbeatInFlight = null;
+          }
+        });
+      setupHeartbeatInFlight = hbPromise;
+    }, setupHeartbeatIntervalMs);
+    setupHeartbeatTimer.unref();
+
+    try {
+      // Reserve exact execution allowance ONLY on the single winning claim holder BEFORE running AgentHarness,
+      // strictly lease-fenced to preClaimed.leaseId & preClaimed.fencingEpoch so a stalled pre-claim can never hold duplicate budget.
+      if (
+        candidate.execution_tier !== 'T0' &&
+        targetEnvelopeId !== null &&
+        settlerPrincipalId !== undefined &&
+        reserverPrincipalId !== null &&
+        stepReserveAmountMicroUsd > 0n
+      ) {
+        const reserveRes = await reserveBudget(this.#bus, {
+          companyId: cid,
+          actorPrincipalId: reserverPrincipalId,
+          idempotencyKey: `bg-reserve:${candidate.step_id}:${randomUUID()}`,
+          envelopeId: toEnvelopeId(targetEnvelopeId),
+          amountMicroUsd: nonNegativeMicroUsd(stepReserveAmountMicroUsd),
+          principalId: workerPrincipalId,
+          taskId: toTaskId(candidate.task_id),
+          stepId: toStepId(candidate.step_id),
+          leaseId: preClaimed.leaseId,
+          fencingEpoch: preClaimed.fencingEpoch,
+        });
+        activeReservationId = reserveRes.result.reservationId;
+        remainingHeldOnReservation = stepReserveAmountMicroUsd;
+      }
+
+      // Clear stale blocked reason once claim & budget reservation succeed
+      if (hasOrchColumns) {
+        await this.#clearStepBlockedReason(
+          cid,
+          candidate.task_id,
+          candidate.step_id,
+          preClaimed.fencingEpoch,
+        );
       }
 
       // Cap AgentHarness remaining budget strictly at (reserved allowance + alreadySettled) so execution never exceeds held capacity,
@@ -4783,22 +6136,6 @@ export class OpcServerBackgroundRuntime {
       const remainingBudgetMicroUsd: MicroUsd = nonNegativeMicroUsd(
         remainingHeldOnReservation + alreadySettledMicroUsd,
       );
-
-      if (
-        releaseBinding?.selectedTarget === 'CANDIDATE' &&
-        rawModelDelegate === undefined &&
-        candidate.execution_tier !== 'T0'
-      ) {
-        throw new OpcError(
-          'FORBIDDEN',
-          'Cannot execute CANDIDATE billable step without an active model gateway',
-          {
-            stepId: candidate.step_id,
-            scopeRef: releaseBinding.scopeRef,
-            rolloutId: releaseBinding.rolloutId,
-          },
-        );
-      }
 
       const validatedProfiles: readonly ExecutionProfileCandidate[] =
         candidate.execution_tier !== 'T0'
@@ -4860,7 +6197,7 @@ export class OpcServerBackgroundRuntime {
             remainingBudgetMicroUsd: freshReservationMicroUsd,
           });
         } catch {
-          await this.#recordBlockedDiagnostic(
+          const diagRes = await this.#recordBlockedDiagnostic(
             hasDiagnosticTable,
             hasOrchColumns,
             {
@@ -4868,6 +6205,7 @@ export class OpcServerBackgroundRuntime {
               taskId: candidate.task_id,
               stepId: candidate.step_id,
               sourceOrgId: candidate.task_org_id,
+              runId: preClaimed.runId,
               planVersion: candidate.step_plan_version,
               executorPrincipalId: selectedWorker.principal_id,
               executorRoleRef: selectedWorker.role_ref,
@@ -4878,10 +6216,14 @@ export class OpcServerBackgroundRuntime {
                 '当前预算预留额度或模型能力/区域/质量策略下没有可用的执行模型配置，请检查模型目录、预算余额或策略配置。',
               strategy: strategyMeta,
               sources: this.#dedupeStepSources([...stepSources, ...recordedMaterialSources]),
+              postClaimLeaseGuard: {
+                leaseId: preClaimed.leaseId,
+                fencingEpoch: preClaimed.fencingEpoch,
+              },
             },
             stepCounters,
           );
-          return 'preflight_rejected';
+          return diagRes.stale ? 'conflict_cas' : 'preflight_rejected';
         }
       } else {
         strategyMeta['enterpriseMemory'] = { status: 'NOT_APPLICABLE_T0' };
@@ -4970,17 +6312,10 @@ export class OpcServerBackgroundRuntime {
               ? charge.amountMicroUsd
               : remainingHeldOnReservation
             : 0n;
-        await settleUsage(this.#bus, {
+        const baseSettleInput = {
           companyId: cid,
           actorPrincipalId: settlerPrincipalId,
-          idempotencyKey: charge.idempotencyKey,
           envelopeId: toEnvelopeId(targetEnvelopeId),
-          ...(activeReservationId !== null && consumeFromHeld > 0n
-            ? {
-                reservationId: activeReservationId,
-                reservedToConsumeMicroUsd: nonNegativeMicroUsd(consumeFromHeld),
-              }
-            : {}),
           providerAccount: providerAccountId ?? 'model-gateway',
           billLine: charge.billLine,
           amountMicroUsd: nonNegativeMicroUsd(charge.amountMicroUsd),
@@ -4999,7 +6334,58 @@ export class OpcServerBackgroundRuntime {
             ...charge.metadata,
             ...(effectiveRunId !== null ? { runId: effectiveRunId } : {}),
           },
-        });
+        };
+        try {
+          await settleUsage(this.#bus, {
+            ...baseSettleInput,
+            idempotencyKey: charge.idempotencyKey,
+            ...(activeReservationId !== null && consumeFromHeld > 0n
+              ? {
+                  reservationId: activeReservationId,
+                  reservedToConsumeMicroUsd: nonNegativeMicroUsd(consumeFromHeld),
+                }
+              : {}),
+          });
+        } catch (settleErr: unknown) {
+          const supersededStatus =
+            activeReservationId !== null &&
+            consumeFromHeld > 0n &&
+            settleErr instanceof OpcError &&
+            settleErr.code === 'INVALID_STATE_TRANSITION' &&
+            isPlainRecord(settleErr.details) &&
+            (settleErr.details['status'] === 'RELEASED' ||
+              settleErr.details['status'] === 'SETTLED')
+              ? String(settleErr.details['status'])
+              : null;
+          if (supersededStatus === null) {
+            throw settleErr;
+          }
+          // Reservation was already reconciled/released by a superseding takeover or housekeeping:
+          // settle the already-incurred provider bill unreservedly for truthful accounting, then abort as stale.
+          const supersededReservationId = activeReservationId;
+          remainingHeldOnReservation = 0n;
+          activeReservationId = null;
+          await settleUsage(this.#bus, {
+            ...baseSettleInput,
+            idempotencyKey: `${charge.idempotencyKey}:unreserved`,
+          });
+          settledDuringStepMicroUsd += charge.amountMicroUsd;
+          throw new OpcError(
+            'FENCING_EPOCH_STALE',
+            `Background step reservation ${supersededReservationId} is already ${supersededStatus}; aborting stale execution after settling incurred usage`,
+            {
+              stepId: candidate.step_id,
+              reservationId: supersededReservationId,
+              status: supersededStatus,
+              ...(claimedContext !== null
+                ? {
+                    leaseId: claimedContext.leaseId,
+                    fencingEpoch: claimedContext.fencingEpoch,
+                  }
+                : {}),
+            },
+          );
+        }
         settledDuringStepMicroUsd += charge.amountMicroUsd;
         remainingHeldOnReservation -= consumeFromHeld;
         if (remainingHeldOnReservation <= 0n) {
@@ -5132,12 +6518,6 @@ export class OpcServerBackgroundRuntime {
         blockUnconfiguredOutboundDispatch: this.#actionAdapter === undefined,
       });
 
-      const expectedPlanVersion = parseSafeIntColumn(
-        candidate.task_plan_version,
-        'task.plan_version',
-      );
-      const expectedStepVersion = parseSafeIntColumn(candidate.step_version, 'step.version');
-
       let harnessResult: HarnessExecutionResult;
       try {
         harnessResult = await harness.executeStep({
@@ -5145,7 +6525,8 @@ export class OpcServerBackgroundRuntime {
           actorPrincipalId: workerPrincipalId,
           ...(reconcilerPrincipalId !== undefined ? { reconcilerPrincipalId } : {}),
           stepId: toStepId(candidate.step_id),
-          leaseTtlMs: candidate.execution_tier === 'T0' ? 30_000 : 90_000,
+          claimIdempotencyKey,
+          leaseTtlMs: stepLeaseTtlMs,
           expectedPlanVersion,
           expectedStepVersion,
           ...(taskThreadId !== null ? { threadId: taskThreadId } : {}),
@@ -5182,10 +6563,45 @@ export class OpcServerBackgroundRuntime {
           ...(reasoningEffortToForward !== undefined
             ? { reasoningEffort: reasoningEffortToForward }
             : {}),
+          onBeforeExecutionHandoff: async (claim) => {
+            await stopSetupHeartbeat();
+            const handoffRes = await submitStepOutcome(this.#bus, {
+              kind: 'heartbeat',
+              companyId: cid,
+              actorPrincipalId: workerPrincipalId,
+              taskId: claim.taskId,
+              stepId: claim.stepId,
+              runId: claim.runId,
+              leaseId: claim.leaseId,
+              fencingEpoch: claim.fencingEpoch,
+              leaseTtlMs: stepLeaseTtlMs,
+              markExecutionStarted: true,
+              idempotencyKey: `bg-exec-handoff:${claim.stepId}:${claim.runId}:${claim.leaseId}`,
+            });
+            if (
+              handoffRes.result.kind === 'heartbeat' &&
+              claimedContext !== null &&
+              claim.leaseId === claimedContext.leaseId &&
+              claim.fencingEpoch === claimedContext.fencingEpoch
+            ) {
+              const parsedExpires = Date.parse(handoffRes.result.expiresAt);
+              if (Number.isFinite(parsedExpires)) {
+                claimedContext.expiresAtMs = parsedExpires;
+              }
+            }
+            executionHandoffCompleted = true;
+            activeSetupClaim = null;
+          },
         });
       } catch (execErr: unknown) {
         if (execErr instanceof OpcError && execErr.code === 'CONFLICT_CAS') {
           return 'conflict_cas';
+        }
+        if (!executionHandoffCompleted && activeSetupClaim !== null) {
+          const parkedOrSuperseded = await parkActiveSetupClaimIfNeeded();
+          if (parkedOrSuperseded) {
+            throw execErr;
+          }
         }
         if (actualExecutedModelId !== null) {
           strategyMeta['executedModelId'] = actualExecutedModelId;
@@ -5227,6 +6643,19 @@ export class OpcServerBackgroundRuntime {
             strategy: strategyMeta,
             sources: this.#dedupeStepSources([...stepSources, ...recordedMaterialSources]),
             limitations: [`执行异常中断：${errMessage.slice(0, 240)}`],
+            ...(claimedContext !== null
+              ? {
+                  postClaimLeaseGuard: {
+                    leaseId: claimedContext.leaseId,
+                    fencingEpoch: claimedContext.fencingEpoch,
+                    allowRevokedRetryReadyWithoutTakeover:
+                      execErr instanceof OpcError &&
+                      execErr.code === 'FORBIDDEN' &&
+                      isPlainRecord(execErr.details) &&
+                      typeof execErr.details['manifestVersionId'] === 'string',
+                  },
+                }
+              : {}),
           },
           stepCounters,
         ).catch(() => undefined);
@@ -5254,6 +6683,11 @@ export class OpcServerBackgroundRuntime {
       }
 
       const mergedSources = this.#dedupeStepSources([...stepSources, ...recordedMaterialSources]);
+      const postHarnessLeaseGuard =
+        claimedContext ?? {
+          leaseId: preClaimed.leaseId,
+          fencingEpoch: preClaimed.fencingEpoch,
+        };
 
       if (harnessResult.status === 'SUBMITTED_FOR_VERIFICATION') {
         let deliverableText = '';
@@ -5356,27 +6790,33 @@ export class OpcServerBackgroundRuntime {
           });
         }
 
-        if (hasDiagnosticTable) {
-          await this.#upsertStepDiagnostic({
-            companyId: cid,
-            taskId: candidate.task_id,
-            stepId: candidate.step_id,
-            runId: harnessResult.runId,
-            planVersion: candidate.step_plan_version,
-            executorPrincipalId: selectedWorker.principal_id,
-            executorRoleRef: selectedWorker.role_ref,
-            executorManifestVersionId: selectedWorker.manifest_version_id,
-            selectionReason: executorSelection.selectionReason,
-            blockedCode: null,
-            blockedNextAction: null,
-            strategy: strategyMeta,
-            sources: mergedSources,
-            acceptanceChecks,
-            limitations,
-          });
-        }
-        if (hasOrchColumns) {
-          await this.#clearStepBlockedReason(cid, candidate.task_id, candidate.step_id);
+        if (hasDiagnosticTable || hasOrchColumns) {
+          await this.#upsertStepDiagnosticFenced(
+            {
+              companyId: cid,
+              taskId: candidate.task_id,
+              stepId: candidate.step_id,
+              runId: harnessResult.runId,
+              planVersion: candidate.step_plan_version,
+              executorPrincipalId: selectedWorker.principal_id,
+              executorRoleRef: selectedWorker.role_ref,
+              executorManifestVersionId: selectedWorker.manifest_version_id,
+              selectionReason: executorSelection.selectionReason,
+              blockedCode: null,
+              blockedNextAction: null,
+              strategy: strategyMeta,
+              sources: mergedSources,
+              acceptanceChecks,
+              limitations,
+            },
+            {
+              leaseId: postHarnessLeaseGuard.leaseId,
+              fencingEpoch: postHarnessLeaseGuard.fencingEpoch,
+              expectedStepStatuses: ['VERIFYING', 'SUCCEEDED'],
+              writeDiagnostic: hasDiagnosticTable,
+              clearBlockedReason: hasOrchColumns,
+            },
+          );
         }
 
         const totalRunCost =
@@ -5456,6 +6896,14 @@ export class OpcServerBackgroundRuntime {
               strategy: strategyMeta,
               sources: mergedSources,
               limitations: nonSubmitLimitations,
+              ...(claimedContext !== null
+                ? {
+                    postClaimLeaseGuard: {
+                      leaseId: claimedContext.leaseId,
+                      fencingEpoch: claimedContext.fencingEpoch,
+                    },
+                  }
+                : {}),
             },
             stepCounters,
           );
@@ -5478,23 +6926,32 @@ export class OpcServerBackgroundRuntime {
             });
           }
         } else if (hasDiagnosticTable) {
-          await this.#upsertStepDiagnostic({
-            companyId: cid,
-            taskId: candidate.task_id,
-            stepId: candidate.step_id,
-            runId: harnessResult.runId,
-            planVersion: candidate.step_plan_version,
-            executorPrincipalId: selectedWorker.principal_id,
-            executorRoleRef: selectedWorker.role_ref,
-            executorManifestVersionId: selectedWorker.manifest_version_id,
-            selectionReason: executorSelection.selectionReason,
-            blockedCode: null,
-            blockedNextAction: null,
-            strategy: strategyMeta,
-            sources: mergedSources,
-            acceptanceChecks: [],
-            limitations: nonSubmitLimitations,
-          });
+          const expectedStepStatuses: readonly string[] =
+            harnessResult.status === 'ABORTED' ? ['RUNNING'] : ['WAITING'];
+          await this.#upsertStepDiagnosticFenced(
+            {
+              companyId: cid,
+              taskId: candidate.task_id,
+              stepId: candidate.step_id,
+              runId: harnessResult.runId,
+              planVersion: candidate.step_plan_version,
+              executorPrincipalId: selectedWorker.principal_id,
+              executorRoleRef: selectedWorker.role_ref,
+              executorManifestVersionId: selectedWorker.manifest_version_id,
+              selectionReason: executorSelection.selectionReason,
+              blockedCode: null,
+              blockedNextAction: null,
+              strategy: strategyMeta,
+              sources: mergedSources,
+              acceptanceChecks: [],
+              limitations: nonSubmitLimitations,
+            },
+            {
+              leaseId: postHarnessLeaseGuard.leaseId,
+              fencingEpoch: postHarnessLeaseGuard.fencingEpoch,
+              expectedStepStatuses,
+            },
+          );
         }
 
         if (harnessResult.status === 'WAITING_APPROVAL') {
@@ -5510,6 +6967,21 @@ export class OpcServerBackgroundRuntime {
             actionIntentId: harnessResult.actionIntentId,
             approvalId: harnessResult.approvalId,
             stepCounters,
+            ...(claimedContext !== null
+              ? {
+                  stepPrecondition: {
+                    mode: 'post_claim_lease' as const,
+                    stepId: candidate.step_id,
+                    leaseId: claimedContext.leaseId,
+                    expectedFencingEpoch: claimedContext.fencingEpoch,
+                    requiredStepStatus: 'WAITING',
+                    requirePendingWait: true,
+                    ...(UUID_STRING_REGEX.test(harnessResult.waitId)
+                      ? { waitId: harnessResult.waitId }
+                      : {}),
+                  },
+                }
+              : {}),
           });
         } else if (harnessResult.status === 'WAITING_CLARIFICATION') {
           await this.#enqueueStepAttentionBestEffort({
@@ -5523,12 +6995,31 @@ export class OpcServerBackgroundRuntime {
             priority: 'P2',
             clarificationId: harnessResult.clarificationId,
             stepCounters,
+            ...(claimedContext !== null
+              ? {
+                  stepPrecondition: {
+                    mode: 'post_claim_lease' as const,
+                    stepId: candidate.step_id,
+                    leaseId: claimedContext.leaseId,
+                    expectedFencingEpoch: claimedContext.fencingEpoch,
+                    requiredStepStatus: 'WAITING',
+                    requirePendingWait: true,
+                    ...(UUID_STRING_REGEX.test(harnessResult.waitId)
+                      ? { waitId: harnessResult.waitId }
+                      : {}),
+                  },
+                }
+              : {}),
           });
         }
       }
 
       return 'executed';
     } finally {
+      // Never strand a pre-claimed step in RUNNING if reserveBudget, post-claim setup, or AgentHarness
+      // initialization failed/returned early before onBeforeExecutionHandoff committed:
+      // park cleanly via TIMER wait (or parkExpiredSetupClaim if lease expired) so peer wakes & resumes it.
+      await parkActiveSetupClaimIfNeeded();
       if (
         activeReservationId !== null &&
         remainingHeldOnReservation > 0n &&
@@ -5539,8 +7030,183 @@ export class OpcServerBackgroundRuntime {
           actorPrincipalId: reserverPrincipalId,
           idempotencyKey: `bg-release:${activeReservationId}`,
           reservationId: activeReservationId,
-        }).catch(() => undefined);
+        }).catch((releaseErr: unknown) => {
+          const alreadyTerminal =
+            releaseErr instanceof OpcError &&
+            releaseErr.code === 'INVALID_STATE_TRANSITION' &&
+            isPlainRecord(releaseErr.details) &&
+            (releaseErr.details['status'] === 'RELEASED' ||
+              releaseErr.details['status'] === 'SETTLED');
+          if (!alreadyTerminal) {
+            stepErrors.push(
+              `releaseReservation(${activeReservationId}): ${releaseErr instanceof Error ? releaseErr.message : String(releaseErr)}`,
+            );
+          }
+        });
       }
+    }
+  }
+
+  async #recoverAndReclaimExpiredSetupStep(params: {
+    readonly companyId: CompanyId;
+    readonly taskId: string;
+    readonly stepId: string;
+    readonly workerPrincipalId: PrincipalId;
+    readonly stepLeaseTtlMs: number;
+    readonly expectedPlanVersion: number;
+    readonly claimDetails: Record<string, unknown>;
+    readonly baseKernelPort: RuntimeKernelPort;
+  }): Promise<KernelClaimStepResult | null> {
+    const rawRunId =
+      typeof params.claimDetails['runId'] === 'string' ? params.claimDetails['runId'].trim() : '';
+    const rawLeaseId =
+      typeof params.claimDetails['leaseId'] === 'string'
+        ? params.claimDetails['leaseId'].trim()
+        : '';
+    const rawWorkerPrincipalId =
+      typeof params.claimDetails['workerPrincipalId'] === 'string'
+        ? params.claimDetails['workerPrincipalId'].trim()
+        : '';
+    const rawFencingEpoch = params.claimDetails['fencingEpoch'];
+    const fencingEpoch =
+      typeof rawFencingEpoch === 'number' &&
+      Number.isSafeInteger(rawFencingEpoch) &&
+      rawFencingEpoch > 0
+        ? rawFencingEpoch
+        : null;
+
+    if (
+      !UUID_STRING_REGEX.test(rawRunId) ||
+      !UUID_STRING_REGEX.test(rawLeaseId) ||
+      !UUID_STRING_REGEX.test(rawWorkerPrincipalId) ||
+      fencingEpoch === null
+    ) {
+      return null;
+    }
+
+    let anchorId =
+      typeof params.claimDetails['anchorId'] === 'string' &&
+      UUID_STRING_REGEX.test(params.claimDetails['anchorId'].trim())
+        ? params.claimDetails['anchorId'].trim()
+        : null;
+    let anchorSequence =
+      typeof params.claimDetails['anchorSequence'] === 'string' &&
+      params.claimDetails['anchorSequence'].trim().length > 0
+        ? params.claimDetails['anchorSequence'].trim()
+        : typeof params.claimDetails['anchorSequence'] === 'number' &&
+            Number.isSafeInteger(params.claimDetails['anchorSequence']) &&
+            params.claimDetails['anchorSequence'] >= 0
+          ? String(params.claimDetails['anchorSequence'])
+          : null;
+
+    if (anchorId === null || anchorSequence === null) {
+      const anchorRes = await this.#pool.query<{
+        readonly id: string;
+        readonly anchor_sequence: string | number;
+      }>(
+        `SELECT id, anchor_sequence
+         FROM opc.wait_anchor
+         WHERE company_id = $1
+           AND step_id = $2
+           AND run_id = $3
+           AND lease_id = $4
+         ORDER BY created_at DESC, id DESC
+         LIMIT 1`,
+        [params.companyId, params.stepId, rawRunId, rawLeaseId],
+      );
+      const anchorRow = anchorRes.rows[0];
+      if (anchorRow === undefined) {
+        return null;
+      }
+      anchorId = anchorRow.id;
+      anchorSequence = String(anchorRow.anchor_sequence);
+    }
+
+    const governanceActorId = await this.#resolveCompanyGovernanceActor(
+      params.companyId,
+      'org.request.route',
+    );
+    if (governanceActorId === null) {
+      return null;
+    }
+
+    try {
+      const parkRes = await parkExpiredSetupClaim(this.#bus, {
+        companyId: params.companyId,
+        actorPrincipalId: governanceActorId,
+        idempotencyKey: `bg-step-setup-park-expired:${params.stepId}:${rawRunId}:${fencingEpoch}`,
+        taskId: toTaskId(params.taskId),
+        stepId: toStepId(params.stepId),
+        runId: toRunId(rawRunId),
+        leaseId: toLeaseId(rawLeaseId),
+        workerPrincipalId: toPrincipalId(rawWorkerPrincipalId),
+        fencingEpoch,
+        anchorId,
+        anchorSequence,
+        deadlineMs: 0,
+      });
+      if (!parkRes.result.parked && parkRes.result.reason !== 'superseded_or_not_running') {
+        return null;
+      }
+    } catch (parkErr: unknown) {
+      if (
+        parkErr instanceof OpcError &&
+        (parkErr.code === 'CONFLICT_CAS' ||
+          parkErr.code === 'INVALID_STATE_TRANSITION' ||
+          parkErr.code === 'FENCING_EPOCH_STALE' ||
+          parkErr.code === 'COMPANY_STOPPED' ||
+          parkErr.code === 'FORBIDDEN')
+      ) {
+        return null;
+      }
+      throw parkErr;
+    }
+
+    await wakeDueWaits(this.#pool, params.companyId);
+
+    const refreshedStepRes = await this.#pool.query<{
+      readonly status: string;
+      readonly version: string | number;
+      readonly task_plan_version: number;
+    }>(
+      `SELECT s.status, s.version, t.plan_version AS task_plan_version
+       FROM opc.step s
+       JOIN opc.task t ON t.company_id = s.company_id AND t.id = s.task_id
+       WHERE s.company_id = $1 AND s.id = $2`,
+      [params.companyId, params.stepId],
+    );
+    const refreshedStep = refreshedStepRes.rows[0];
+    if (
+      refreshedStep === undefined ||
+      refreshedStep.status !== 'READY_TO_RESUME' ||
+      parseSafeIntColumn(refreshedStep.task_plan_version, 'task.plan_version') !==
+        params.expectedPlanVersion
+    ) {
+      return null;
+    }
+    const refreshedStepVersion = parseSafeIntColumn(refreshedStep.version, 'step.version');
+
+    try {
+      return await params.baseKernelPort.claimStep({
+        companyId: params.companyId,
+        actorPrincipalId: params.workerPrincipalId,
+        stepId: toStepId(params.stepId),
+        idempotencyKey: `claim-resumed:${params.stepId}:${randomUUID()}`,
+        leaseTtlMs: params.stepLeaseTtlMs,
+        claimMode: 'pre_claim_setup',
+        expectedPlanVersion: params.expectedPlanVersion,
+        expectedStepVersion: refreshedStepVersion,
+      });
+    } catch (reclaimErr: unknown) {
+      if (
+        reclaimErr instanceof OpcError &&
+        (reclaimErr.code === 'CONFLICT_CAS' ||
+          reclaimErr.code === 'INVALID_STATE_TRANSITION' ||
+          reclaimErr.code === 'RESOURCE_BUSY')
+      ) {
+        return null;
+      }
+      throw reclaimErr;
     }
   }
 
@@ -9428,6 +11094,8 @@ export class OpcServerBackgroundRuntime {
         readonly task_id: string;
         readonly task_org_id: string | null;
         readonly step_id: string;
+        readonly step_status: string;
+        readonly step_version: number | string;
         readonly execution_tier: string;
         readonly step_envelope_id: string | null;
         readonly task_envelope_id: string | null;
@@ -9446,6 +11114,8 @@ export class OpcServerBackgroundRuntime {
            s.task_id,
            t.org_id AS task_org_id,
            s.id AS step_id,
+           s.status AS step_status,
+           s.version AS step_version,
            s.execution_tier,
            s.envelope_id AS step_envelope_id,
            t.envelope_id AS task_envelope_id,
@@ -9590,9 +11260,11 @@ export class OpcServerBackgroundRuntime {
                          AND ba.frozen = false
                          AND e.frozen = false
                          AND e.closed = false
-                         AND e.free >= $3::bigint
+                         AND (
+                           e.free + ${buildReclaimableStepHeldSql('e.company_id', '$4::uuid', 'e.id')}
+                         ) >= $3::bigint
                      ) AS ok`,
-                    [row.company_id, boundEnvelopeId, tierMin.toString()],
+                    [row.company_id, boundEnvelopeId, tierMin.toString(), row.step_id],
                   )
                 : await this.#pool.query<{ readonly ok: boolean }>(
                     `SELECT EXISTS (
@@ -9603,9 +11275,11 @@ export class OpcServerBackgroundRuntime {
                          AND ba.frozen = false
                          AND e.frozen = false
                          AND e.closed = false
-                         AND e.free >= $2::bigint
+                         AND (
+                           e.free + ${buildReclaimableStepHeldSql('e.company_id', '$3::uuid', 'e.id')}
+                         ) >= $2::bigint
                      ) AS ok`,
-                    [row.company_id, tierMin.toString()],
+                    [row.company_id, tierMin.toString(), row.step_id],
                   );
             if (budgetCheckRes.rows[0]?.ok !== true) {
               blockedCode = 'BUDGET_INSUFFICIENT';
@@ -9628,6 +11302,10 @@ export class OpcServerBackgroundRuntime {
               selectionReason: '调度前预检未通过',
               blockedCode,
               blockedNextAction,
+              preClaimGuard: {
+                expectedStepVersion: parseSafeIntColumn(row.step_version, 'step.version'),
+                expectedStepStatus: row.step_status,
+              },
             },
             stepCounters,
           );
@@ -9652,29 +11330,30 @@ export class OpcServerBackgroundRuntime {
     readonly actionIntentId?: string | null;
     readonly approvalId?: string | null;
     readonly clarificationId?: string | null;
+    readonly stepPrecondition?: AttentionStepPrecondition;
     readonly stepCounters?: StepTickMutableCounters;
-  }): Promise<void> {
+  }): Promise<{ readonly enqueued: boolean; readonly stale: boolean }> {
     if (!this.#enableAttentionRouting) {
-      return;
+      return { enqueued: false, stale: false };
     }
     const cleanCode = opts.code.trim();
     if (cleanCode.length === 0) {
-      return;
+      return { enqueued: false, stale: false };
     }
     try {
       if (!(await this.#checkAttentionItemTable())) {
-        return;
+        return { enqueued: false, stale: false };
       }
       const recipientPrincipalId = await this.#resolveCompanyFounderPrincipal(opts.companyId);
       if (recipientPrincipalId === null) {
-        return;
+        return { enqueued: false, stale: false };
       }
       const actorPrincipalId = await this.#resolveCompanyGovernanceActor(
         opts.companyId,
         'org.request.route',
       );
       if (actorPrincipalId === null) {
-        return;
+        return { enqueued: false, stale: false };
       }
 
       const trimmedActionIntentId = opts.actionIntentId?.trim() ?? '';
@@ -9755,12 +11434,26 @@ export class OpcServerBackgroundRuntime {
         ignoredConsequence: 'Step execution remains paused until Founder action is taken.',
         humanMinutesEstimate: opts.priority === 'P1' ? 5 : 2,
         defaultAuthorizedBehavior: 'WAIT',
+        ...(opts.stepPrecondition !== undefined
+          ? { stepPrecondition: opts.stepPrecondition }
+          : {}),
       });
-      if (!res.replayed && !res.result.duplicate && opts.stepCounters !== undefined) {
+      const newlyEnqueued = !res.replayed && !res.result.duplicate;
+      if (newlyEnqueued && opts.stepCounters !== undefined) {
         opts.stepCounters.enqueuedAttentionItems += 1;
       }
-    } catch {
+      return { enqueued: newlyEnqueued, stale: false };
+    } catch (err: unknown) {
+      if (
+        err instanceof OpcError &&
+        err.code === 'CONFLICT_CAS' &&
+        isPlainRecord(err.details) &&
+        err.details['staleStepPrecondition'] === true
+      ) {
+        return { enqueued: false, stale: true };
+      }
       // Fail-safe: Founder Attention routing must never disrupt step execution or diagnostics.
+      return { enqueued: false, stale: false };
     }
   }
 
@@ -9831,11 +11524,24 @@ export class OpcServerBackgroundRuntime {
         ignoredConsequence: 'Step remains in VERIFYING until an independent verifier completes VerifyStep.',
         humanMinutesEstimate: 3,
         defaultAuthorizedBehavior: 'WAIT',
+        stepPrecondition: {
+          mode: 'verifying_result',
+          stepId: opts.stepId,
+          stepResultId: cleanStepResultId,
+        },
       });
       if (!res.replayed && !res.result.duplicate && opts.stepCounters !== undefined) {
         opts.stepCounters.enqueuedAttentionItems += 1;
       }
-    } catch {
+    } catch (err: unknown) {
+      if (
+        err instanceof OpcError &&
+        err.code === 'CONFLICT_CAS' &&
+        isPlainRecord(err.details) &&
+        err.details['staleStepPrecondition'] === true
+      ) {
+        return;
+      }
       // Fail-safe: Verification Attention routing must never disrupt step completion or diagnostics.
     }
   }
@@ -9953,66 +11659,572 @@ export class OpcServerBackgroundRuntime {
       readonly strategy?: Record<string, unknown>;
       readonly sources?: readonly StepSourceEntry[];
       readonly limitations?: readonly string[];
+      readonly preClaimGuard?: {
+        readonly expectedStepVersion: number;
+        readonly expectedStepStatus: string;
+      };
+      readonly postClaimLeaseGuard?: {
+        readonly leaseId: LeaseId;
+        readonly fencingEpoch: number;
+        readonly disallowedStatuses?: readonly string[];
+        readonly allowRevokedRetryReadyWithoutTakeover?: boolean;
+      };
     },
     stepCounters?: StepTickMutableCounters,
-  ): Promise<void> {
-    if (hasDiagnosticTable) {
-      await this.#upsertStepDiagnostic({
-        companyId: input.companyId,
-        taskId: input.taskId,
-        stepId: input.stepId,
-        runId: input.runId ?? null,
-        planVersion: input.planVersion,
-        executorPrincipalId: input.executorPrincipalId ?? null,
-        executorRoleRef: input.executorRoleRef ?? null,
-        executorManifestVersionId: input.executorManifestVersionId ?? null,
-        selectionReason: input.selectionReason,
-        blockedCode: input.blockedCode,
-        blockedNextAction: input.blockedNextAction,
-        strategy: input.strategy ?? {},
-        sources: input.sources ?? [],
-        acceptanceChecks: [],
-        limitations: input.limitations ?? [],
+  ): Promise<{ readonly recorded: boolean; readonly stale: boolean }> {
+    const diagnosticWrite: StepDiagnosticWriteInput = {
+      companyId: input.companyId,
+      taskId: input.taskId,
+      stepId: input.stepId,
+      runId: input.runId ?? null,
+      planVersion: input.planVersion,
+      executorPrincipalId: input.executorPrincipalId ?? null,
+      executorRoleRef: input.executorRoleRef ?? null,
+      executorManifestVersionId: input.executorManifestVersionId ?? null,
+      selectionReason: input.selectionReason,
+      blockedCode: input.blockedCode,
+      blockedNextAction: input.blockedNextAction,
+      strategy: input.strategy ?? {},
+      sources: input.sources ?? [],
+      acceptanceChecks: [],
+      limitations: input.limitations ?? [],
+    };
+    const blockedReason = `${input.blockedCode}: ${input.blockedNextAction}`;
+    const blockedAttentionPriority = (): 'P1' | 'P2' =>
+      input.blockedCode === 'CANARY_SCOPE_HALTED' ||
+      input.blockedCode === 'BUDGET_INSUFFICIENT' ||
+      input.blockedCode === 'HALTED_LOOP' ||
+      input.blockedCode === 'HALTED_MAX_ITERATIONS' ||
+      input.blockedCode === 'EXECUTION_FAILED' ||
+      input.blockedCode === 'ORCHESTRATION_PERMISSION_MISSING'
+        ? 'P1'
+        : 'P2';
+
+    if (input.preClaimGuard !== undefined) {
+      const guard = input.preClaimGuard;
+      const eligiblePreClaimStatuses = new Set([
+        'READY',
+        'READY_TO_RESUME',
+        'RETRY_READY',
+        'LEASED',
+        'RUNNING',
+      ]);
+
+      const recorded = await withTransaction(this.#pool, async (client) => {
+        // Canonical lock order matching CommandBus: opc.company_guard (FOR SHARE) -> opc.step (FOR UPDATE).
+        const cgRow = (
+          await client.query<{
+            readonly stop_epoch: string | number;
+            readonly recovery_epoch: string | number;
+            readonly stopped: boolean;
+          }>(
+            `SELECT stop_epoch, recovery_epoch, stopped
+             FROM opc.company_guard
+             WHERE company_id = $1
+             FOR SHARE`,
+            [input.companyId],
+          )
+        ).rows[0];
+        if (cgRow === undefined || cgRow.stopped) {
+          return false;
+        }
+
+        const stepRow = (
+          await client.query<{
+            readonly status: string;
+            readonly version: string | number;
+            readonly has_live_lease: boolean;
+          }>(
+            `SELECT
+               s.status,
+               s.version,
+               EXISTS (
+                 SELECT 1
+                 FROM opc.lease l
+                 WHERE l.company_id = s.company_id
+                   AND l.step_id = s.id
+                   AND l.active = true
+                   AND l.revoked = false
+                   AND l.expires_at > clock_timestamp()
+                   AND l.stop_epoch = $3
+                   AND l.recovery_epoch = $4
+               ) AS has_live_lease
+             FROM opc.step s
+             WHERE s.company_id = $1
+               AND s.id = $2
+             FOR UPDATE`,
+            [input.companyId, input.stepId, cgRow.stop_epoch, cgRow.recovery_epoch],
+          )
+        ).rows[0];
+
+        if (
+          stepRow === undefined ||
+          !eligiblePreClaimStatuses.has(stepRow.status) ||
+          stepRow.status !== guard.expectedStepStatus ||
+          parseSafeIntColumn(stepRow.version, 'step.version') !== guard.expectedStepVersion ||
+          stepRow.has_live_lease
+        ) {
+          return false;
+        }
+
+        if (hasDiagnosticTable) {
+          await this.#upsertStepDiagnosticInClient(client, diagnosticWrite);
+        }
+        if (hasOrchColumns) {
+          await client.query(
+            `UPDATE opc.step
+             SET blocked_reason = $3,
+                 updated_at = clock_timestamp()
+             WHERE company_id = $1
+               AND id = $2
+               AND status = $4
+               AND version = $5
+               AND blocked_reason IS DISTINCT FROM $3`,
+            [
+              input.companyId,
+              input.stepId,
+              blockedReason,
+              guard.expectedStepStatus,
+              guard.expectedStepVersion,
+            ],
+          );
+        }
+        return true;
       });
+
+      if (!recorded) {
+        return { recorded: false, stale: true };
+      }
+
+      if (input.blockedCode.trim().length > 0) {
+        // Atomic pre-claim precondition inside enqueueAttentionItem's CommandBus transaction
+        // closes any TOCTOU window between the diagnostic tx and Attention creation.
+        const attnRes = await this.#enqueueStepAttentionBestEffort({
+          companyId: input.companyId,
+          taskId: input.taskId,
+          stepId: input.stepId,
+          planVersion: input.planVersion,
+          ...(input.sourceOrgId !== undefined ? { sourceOrgId: input.sourceOrgId } : {}),
+          kind: 'step_blocked',
+          code: input.blockedCode,
+          priority: blockedAttentionPriority(),
+          stepPrecondition: {
+            mode: 'pre_claim',
+            stepId: input.stepId,
+            expectedStatus: guard.expectedStepStatus,
+            expectedVersion: guard.expectedStepVersion,
+            requireNoLiveLease: true,
+          },
+          ...(stepCounters !== undefined ? { stepCounters } : {}),
+        });
+        if (attnRes.stale) {
+          return { recorded: false, stale: true };
+        }
+      }
+
+      return { recorded: true, stale: false };
+    }
+
+    if (input.postClaimLeaseGuard !== undefined) {
+      const postGuard = input.postClaimLeaseGuard;
+      const disallowedStatuses = postGuard.disallowedStatuses ?? [
+        'VERIFYING',
+        'SUCCEEDED',
+        'CANCELLED',
+      ];
+      const disallowedSet = new Set(disallowedStatuses);
+
+      const postGuardOutcome = await withTransaction(this.#pool, async (client) => {
+        // Canonical lock order matching CommandBus:
+        // opc.company_guard (FOR SHARE) -> opc.step (FOR UPDATE) -> opc.lease (FOR SHARE).
+        const cgRow = (
+          await client.query<{
+            readonly stop_epoch: string | number;
+            readonly recovery_epoch: string | number;
+            readonly stopped: boolean;
+          }>(
+            `SELECT stop_epoch, recovery_epoch, stopped
+             FROM opc.company_guard
+             WHERE company_id = $1
+             FOR SHARE`,
+            [input.companyId],
+          )
+        ).rows[0];
+        if (cgRow === undefined) {
+          return { recorded: false as const, attentionPrecondition: null };
+        }
+        const guardStopEpoch = parseSafeIntColumn(cgRow.stop_epoch, 'company_guard.stop_epoch');
+        const guardRecoveryEpoch = parseSafeIntColumn(
+          cgRow.recovery_epoch,
+          'company_guard.recovery_epoch',
+        );
+
+        const stepRow = (
+          await client.query<{
+            readonly status: string;
+            readonly version: string | number;
+            readonly epoch: string | number;
+          }>(
+            `SELECT status, version, epoch
+             FROM opc.step
+             WHERE company_id = $1
+               AND id = $2
+             FOR UPDATE`,
+            [input.companyId, input.stepId],
+          )
+        ).rows[0];
+        if (stepRow === undefined || disallowedSet.has(stepRow.status)) {
+          return { recorded: false as const, attentionPrecondition: null };
+        }
+        const currentStepEpoch = parseSafeIntColumn(stepRow.epoch, 'step.epoch');
+        const currentStepVersion = parseSafeIntColumn(stepRow.version, 'step.version');
+
+        const leaseRow = (
+          await client.query<{
+            readonly step_id: string;
+            readonly epoch: string | number;
+            readonly stop_epoch: string | number;
+            readonly recovery_epoch: string | number;
+            readonly active: boolean;
+            readonly revoked: boolean;
+            readonly lease_unexpired: boolean;
+          }>(
+            `SELECT
+               step_id,
+               epoch,
+               stop_epoch,
+               recovery_epoch,
+               active,
+               revoked,
+               (expires_at > clock_timestamp()) AS lease_unexpired
+             FROM opc.lease
+             WHERE company_id = $1
+               AND id = $2
+             FOR SHARE`,
+            [input.companyId, postGuard.leaseId],
+          )
+        ).rows[0];
+        if (
+          leaseRow === undefined ||
+          leaseRow.step_id !== input.stepId ||
+          parseSafeIntColumn(leaseRow.epoch, 'lease.epoch') !== postGuard.fencingEpoch ||
+          parseSafeIntColumn(leaseRow.stop_epoch, 'lease.stop_epoch') !== guardStopEpoch ||
+          parseSafeIntColumn(leaseRow.recovery_epoch, 'lease.recovery_epoch') !== guardRecoveryEpoch
+        ) {
+          return { recorded: false as const, attentionPrecondition: null };
+        }
+
+        const newerLeaseRes = await client.query<{ readonly exists_flag: number }>(
+          `SELECT 1 AS exists_flag
+           FROM opc.lease
+           WHERE company_id = $1
+             AND step_id = $2
+             AND epoch > $3
+           LIMIT 1`,
+          [input.companyId, input.stepId, postGuard.fencingEpoch],
+        );
+        if (newerLeaseRes.rows.length > 0) {
+          return { recorded: false as const, attentionPrecondition: null };
+        }
+
+        // Audit 5-III Session 3 F-003:
+        // Require an active, unrevoked, unexpired lease under the step + lease locks for
+        // RUNNING/LEASED blocked diagnostic writes (blocking expired workers before peer takeover
+        // as well as late writes after setup-claim parking), while preserving the narrow
+        // manifest-revocation RETRY_READY path when allowRevokedRetryReadyWithoutTakeover is set.
+        let attentionPrecondition: AttentionStepPrecondition | null = null;
+        if (
+          !cgRow.stopped &&
+          (stepRow.status === 'RUNNING' || stepRow.status === 'LEASED') &&
+          leaseRow.active &&
+          !leaseRow.revoked &&
+          leaseRow.lease_unexpired &&
+          currentStepEpoch === postGuard.fencingEpoch
+        ) {
+          attentionPrecondition = {
+            mode: 'post_claim_lease',
+            stepId: input.stepId,
+            leaseId: postGuard.leaseId,
+            expectedFencingEpoch: postGuard.fencingEpoch,
+            ...(postGuard.disallowedStatuses !== undefined
+              ? { disallowedStatuses: postGuard.disallowedStatuses }
+              : {}),
+          };
+        } else if (
+          postGuard.allowRevokedRetryReadyWithoutTakeover === true &&
+          !cgRow.stopped &&
+          leaseRow.revoked &&
+          stepRow.status === 'RETRY_READY' &&
+          currentStepEpoch === postGuard.fencingEpoch + 1
+        ) {
+          const liveLeaseRes = await client.query<{ readonly exists_flag: number }>(
+            `SELECT 1 AS exists_flag
+             FROM opc.lease
+             WHERE company_id = $1
+               AND step_id = $2
+               AND active = true
+               AND revoked = false
+               AND expires_at > clock_timestamp()
+               AND stop_epoch = $3
+               AND recovery_epoch = $4
+             LIMIT 1`,
+            [input.companyId, input.stepId, guardStopEpoch, guardRecoveryEpoch],
+          );
+          if (liveLeaseRes.rows.length > 0) {
+            return { recorded: false as const, attentionPrecondition: null };
+          }
+          attentionPrecondition = {
+            mode: 'pre_claim',
+            stepId: input.stepId,
+            expectedStatus: 'RETRY_READY',
+            expectedVersion: currentStepVersion,
+            requireNoLiveLease: true,
+          };
+        } else {
+          return { recorded: false as const, attentionPrecondition: null };
+        }
+
+        if (hasDiagnosticTable) {
+          await this.#upsertStepDiagnosticInClient(client, diagnosticWrite);
+        }
+        if (hasOrchColumns) {
+          await client.query(
+            `UPDATE opc.step
+             SET blocked_reason = $3,
+                 updated_at = clock_timestamp()
+             WHERE company_id = $1
+               AND id = $2
+               AND epoch = $4
+               AND version = $5
+               AND NOT (status = ANY($6::text[]))
+               AND blocked_reason IS DISTINCT FROM $3`,
+            [
+              input.companyId,
+              input.stepId,
+              blockedReason,
+              currentStepEpoch,
+              currentStepVersion,
+              Array.from(disallowedSet),
+            ],
+          );
+        }
+        return { recorded: true as const, attentionPrecondition };
+      });
+
+      if (!postGuardOutcome.recorded || postGuardOutcome.attentionPrecondition === null) {
+        return { recorded: false, stale: true };
+      }
+
+      if (input.blockedCode.trim().length > 0) {
+        const attnRes = await this.#enqueueStepAttentionBestEffort({
+          companyId: input.companyId,
+          taskId: input.taskId,
+          stepId: input.stepId,
+          planVersion: input.planVersion,
+          ...(input.sourceOrgId !== undefined ? { sourceOrgId: input.sourceOrgId } : {}),
+          kind: 'step_blocked',
+          code: input.blockedCode,
+          priority: blockedAttentionPriority(),
+          stepPrecondition: postGuardOutcome.attentionPrecondition,
+          ...(stepCounters !== undefined ? { stepCounters } : {}),
+        });
+        if (attnRes.stale) {
+          return { recorded: false, stale: true };
+        }
+      }
+
+      return { recorded: true, stale: false };
+    }
+
+    if (hasDiagnosticTable) {
+      await this.#upsertStepDiagnostic(diagnosticWrite);
     }
     if (hasOrchColumns) {
-      const blockedReason = `${input.blockedCode}: ${input.blockedNextAction}`;
       await this.#pool.query(
         `UPDATE opc.step
          SET blocked_reason = $3,
              updated_at = clock_timestamp()
          WHERE company_id = $1
            AND id = $2
+           AND status NOT IN ('VERIFYING', 'SUCCEEDED', 'CANCELLED')
            AND blocked_reason IS DISTINCT FROM $3`,
         [input.companyId, input.stepId, blockedReason],
       );
     }
     if (input.blockedCode.trim().length > 0) {
-      const priority: 'P1' | 'P2' =
-        input.blockedCode === 'CANARY_SCOPE_HALTED' ||
-        input.blockedCode === 'BUDGET_INSUFFICIENT' ||
-        input.blockedCode === 'HALTED_LOOP' ||
-        input.blockedCode === 'HALTED_MAX_ITERATIONS' ||
-        input.blockedCode === 'EXECUTION_FAILED' ||
-        input.blockedCode === 'ORCHESTRATION_PERMISSION_MISSING'
-          ? 'P1'
-          : 'P2';
-      await this.#enqueueStepAttentionBestEffort({
-        companyId: input.companyId,
-        taskId: input.taskId,
-        stepId: input.stepId,
-        planVersion: input.planVersion,
-        ...(input.sourceOrgId !== undefined ? { sourceOrgId: input.sourceOrgId } : {}),
-        kind: 'step_blocked',
-        code: input.blockedCode,
-        priority,
-        ...(stepCounters !== undefined ? { stepCounters } : {}),
-      });
+      const currentStatusRes = (
+        await this.#pool.query<{ readonly status: string }>(
+          `SELECT status FROM opc.step WHERE company_id = $1 AND id = $2`,
+          [input.companyId, input.stepId],
+        )
+      ).rows[0];
+      if (
+        currentStatusRes !== undefined &&
+        currentStatusRes.status !== 'VERIFYING' &&
+        currentStatusRes.status !== 'SUCCEEDED' &&
+        currentStatusRes.status !== 'CANCELLED'
+      ) {
+        await this.#enqueueStepAttentionBestEffort({
+          companyId: input.companyId,
+          taskId: input.taskId,
+          stepId: input.stepId,
+          planVersion: input.planVersion,
+          ...(input.sourceOrgId !== undefined ? { sourceOrgId: input.sourceOrgId } : {}),
+          kind: 'step_blocked',
+          code: input.blockedCode,
+          priority: blockedAttentionPriority(),
+          ...(stepCounters !== undefined ? { stepCounters } : {}),
+        });
+      }
     }
+    return { recorded: true, stale: false };
   }
 
   async #upsertStepDiagnostic(input: StepDiagnosticWriteInput): Promise<void> {
     await withTransaction(this.#pool, async (client) => {
+      await this.#upsertStepDiagnosticInClient(client, input);
+    });
+  }
+
+  async #upsertStepDiagnosticFenced(
+    input: StepDiagnosticWriteInput,
+    guard: {
+      readonly leaseId: LeaseId;
+      readonly fencingEpoch: number;
+      readonly expectedStepStatuses: readonly string[];
+      readonly writeDiagnostic?: boolean;
+      readonly clearBlockedReason?: boolean;
+    },
+  ): Promise<boolean> {
+    const expectedStatuses = new Set(guard.expectedStepStatuses);
+    const shouldWriteDiagnostic = guard.writeDiagnostic ?? true;
+    const shouldClearBlockedReason = guard.clearBlockedReason ?? false;
+    if (!shouldWriteDiagnostic && !shouldClearBlockedReason) {
+      return false;
+    }
+
+    return await withTransaction(this.#pool, async (client) => {
+      // Canonical lock order matching CommandBus:
+      // opc.company_guard (FOR SHARE) -> opc.step (FOR UPDATE) -> opc.lease (FOR SHARE).
+      const cgRow = (
+        await client.query<{
+          readonly stop_epoch: string | number;
+          readonly recovery_epoch: string | number;
+        }>(
+          `SELECT stop_epoch, recovery_epoch
+           FROM opc.company_guard
+           WHERE company_id = $1
+           FOR SHARE`,
+          [input.companyId],
+        )
+      ).rows[0];
+      if (cgRow === undefined) {
+        return false;
+      }
+      const guardStopEpoch = parseSafeIntColumn(cgRow.stop_epoch, 'company_guard.stop_epoch');
+      const guardRecoveryEpoch = parseSafeIntColumn(
+        cgRow.recovery_epoch,
+        'company_guard.recovery_epoch',
+      );
+
+      const stepRow = (
+        await client.query<{
+          readonly status: string;
+          readonly epoch: string | number;
+        }>(
+          `SELECT status, epoch
+           FROM opc.step
+           WHERE company_id = $1
+             AND id = $2
+           FOR UPDATE`,
+          [input.companyId, input.stepId],
+        )
+      ).rows[0];
+      if (
+        stepRow === undefined ||
+        !expectedStatuses.has(stepRow.status) ||
+        parseSafeIntColumn(stepRow.epoch, 'step.epoch') !== guard.fencingEpoch
+      ) {
+        return false;
+      }
+
+      const leaseRow = (
+        await client.query<{
+          readonly step_id: string;
+          readonly run_id: string;
+          readonly epoch: string | number;
+          readonly stop_epoch: string | number;
+          readonly recovery_epoch: string | number;
+          readonly active: boolean;
+          readonly revoked: boolean;
+          readonly lease_unexpired: boolean;
+        }>(
+          `SELECT
+             step_id,
+             run_id,
+             epoch,
+             stop_epoch,
+             recovery_epoch,
+             active,
+             revoked,
+             (expires_at > clock_timestamp()) AS lease_unexpired
+           FROM opc.lease
+           WHERE company_id = $1
+             AND id = $2
+           FOR SHARE`,
+          [input.companyId, guard.leaseId],
+        )
+      ).rows[0];
+      const requiresLiveLease = stepRow.status === 'RUNNING' || stepRow.status === 'LEASED';
+      if (
+        leaseRow === undefined ||
+        leaseRow.step_id !== input.stepId ||
+        (input.runId !== null && leaseRow.run_id !== input.runId) ||
+        leaseRow.revoked ||
+        (requiresLiveLease && (!leaseRow.active || !leaseRow.lease_unexpired)) ||
+        parseSafeIntColumn(leaseRow.epoch, 'lease.epoch') !== guard.fencingEpoch ||
+        parseSafeIntColumn(leaseRow.stop_epoch, 'lease.stop_epoch') !== guardStopEpoch ||
+        parseSafeIntColumn(leaseRow.recovery_epoch, 'lease.recovery_epoch') !== guardRecoveryEpoch
+      ) {
+        return false;
+      }
+
+      const newerLeaseRes = await client.query<{ readonly exists_flag: number }>(
+        `SELECT 1 AS exists_flag
+         FROM opc.lease
+         WHERE company_id = $1
+           AND step_id = $2
+           AND epoch > $3
+         LIMIT 1`,
+        [input.companyId, input.stepId, guard.fencingEpoch],
+      );
+      if (newerLeaseRes.rows.length > 0) {
+        return false;
+      }
+
+      if (shouldWriteDiagnostic) {
+        await this.#upsertStepDiagnosticInClient(client, input);
+      }
+      if (shouldClearBlockedReason) {
+        await client.query(
+          `UPDATE opc.step
+           SET blocked_reason = NULL,
+               updated_at = clock_timestamp()
+           WHERE company_id = $1
+             AND id = $2
+             AND epoch = $3
+             AND blocked_reason IS NOT NULL`,
+          [input.companyId, input.stepId, guard.fencingEpoch],
+        );
+      }
+      return true;
+    });
+  }
+
+  async #upsertStepDiagnosticInClient(
+    client: PoolClient,
+    input: StepDiagnosticWriteInput,
+  ): Promise<void> {
       const existingRes =
         input.runId !== null
           ? await client.query<{
@@ -10162,18 +12374,23 @@ export class OpcServerBackgroundRuntime {
           ],
         );
       }
-    });
   }
 
-  async #clearStepBlockedReason(cid: CompanyId, _taskId: string, stepId: string): Promise<void> {
+  async #clearStepBlockedReason(
+    cid: CompanyId,
+    _taskId: string,
+    stepId: string,
+    expectedEpoch?: number,
+  ): Promise<void> {
     await this.#pool.query(
       `UPDATE opc.step
        SET blocked_reason = NULL,
            updated_at = clock_timestamp()
        WHERE company_id = $1
          AND id = $2
+         AND ($3::bigint IS NULL OR epoch = $3)
          AND blocked_reason IS NOT NULL`,
-      [cid, stepId],
+      [cid, stepId, expectedEpoch ?? null],
     );
   }
 

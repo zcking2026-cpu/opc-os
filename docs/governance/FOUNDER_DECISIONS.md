@@ -1,8 +1,8 @@
-# OPC OS Founder 决策请求清单（Founder Decisions Request Checklist — Post-Batch-4）
+# OPC OS Founder 决策请求清单（Founder Decisions Request Checklist — Post-Batch-5）
 
 > **权威性与冻结边界声明（Honesty & Non-Authority Rule）**
 > 1. `OPC-OS-v4.0.0-draft` 当前仍为未签批的 **`draft/candidate`** 基线。**未经 Founder 书面裁决，任何工程代理不得私自宣告基线冻结、不得自行拍板业务/配额/法务参数、不得放宽安全边界或启动真实商业外发**。
-> 2. Batches 1–4 已在功能分支 `feat/v4-realignment-stage0-m0` 完成全部安全可逆的 P0/P1 工程止血与非破坏性 M0 探针/原型（零触碰 `opc_dev`、零修改已应用迁移、零启用未授权外发）。**当前全部剩余 M0/M1 收口与生产推进均聚焦于本清单第 1–7 节的 Founder 书面裁决**。
+> 2. Batches 1–5 已在功能分支 `feat/v4-realignment-stage0-m0` 完成全部安全可逆的 P0/P1 工程止血、CI/分支保护准备、129 表 RLS 候选演练、44 入口授权矩阵实码审计、双实例公平调度与 Embedding/External MCP 加固（零触碰 `opc_dev`、零修改活跃 `migrations/`、零启用未授权外发）。**当前全部剩余 M0/M1 收口与生产推进均聚焦于本清单第 1–7 节的 Founder 书面裁决**。
 
 ---
 
@@ -69,7 +69,7 @@
   - `ADR-0035`（`AdmitAttempt`/`HandoffAttempt`/`ObserveAttempt` 内部尝试端口，不增新服务）
   - `ADR-0043`（Task Completion 与 Business Settlement 严格分离及 11 处端到端交接）
 - [ ] **批量审签或修订其余 `ADR-0001`–`ADR-0043`**：明确每份为 `Approved` / `Amended` / `Deferred(M2+)`。
-- [ ] **补立并签批 `ADR-0044`（v4.0 公共 API 逐入口服务端授权与路由映射）**：裁决 44 入口 `API_AUTHORIZATION_MATRIX.yaml` 的 `actor_class`/`permission` 名称，并明确现有 `/api/*` REST 路由是**增量映射对齐**（推荐，保护现有 Console 与 **96** 套测试）还是新增 v4.0 OpenAPI 兼容层。
+- [ ] **补立并签批 `ADR-0044`（v4.0 公共 API 逐入口服务端授权与路由映射）**：Batch 5 已完成 44×11 实码审计（[API_AUTHORIZATION_MATRIX_AUDIT.md](./API_AUTHORIZATION_MATRIX_AUDIT.md)：`12 VERIFIED / 29 PARTIAL / 0 BLOCKED / 3 NOT_STARTED`）与核心 fail-closed 加固（`batch5-api-auth-matrix.test.ts` 9/9 PASS）；请裁决 44 入口 `API_AUTHORIZATION_MATRIX.yaml` 的 `actor_class`/`permission` 名称，并明确现有 `/api/*` REST 路由是**增量映射对齐**（推荐，保护现有 Console 与 **100** 套测试）还是新增 v4.0 OpenAPI 兼容层，以及 3 项未建入口（`CloseEnvelope`、`CreateAgentSession`、`CloseAgentSession`）的实施范围。
 
 ---
 
@@ -108,7 +108,7 @@
 - **当前事实与 Batch 4 新实证（`EV-09`, `EV-10`）**：
   1. `opc_dev` 仍仅有超级用户 `opc`（`rolsuper=t, rolbypassrls=t`），`migrations/0000–0010` 下 129/129 张表 `relrowsecurity = f`（0 条 `pg_policies`），`packages/kernel/src/db/client.ts` 未设置 `SET LOCAL app.company_id`。
   2. **Batch 4A `G01` v4.0.0 13-SQL 临时库探针实证（`EV-09`）**：全部 13 份候选脚本在 PG16 临时库 13/13 PASS，生成 **`97`** 张基表（**`97/97` RLS 启用**、`97` 条 Policy、`104` 个 Trigger）；精确比对发现与现有仓库 `0000–0010`（129 表）存在 **`69` 张共享表 / `28` 张仅 v4.0 表 / `60` 张仅仓库 M5–M7 与 Founder-Desk 表**。这以硬数据证明：**绝不可在现有库重放 v4.0 独立脚本（会直接丢失 60 张既有表），强烈支持下面的方案 A**！
-  3. **Batch 4B `G02`/`H14` 隔离原型实证（`EV-10`）**：`tests/integration/m0-rls-isolation-prototype.test.ts`（**1/1 PASS**，零修改 `opc_dev` 与 `migrations/`）已证明在现有仓库表结构上以 `NOSUPERUSER NOBYPASSRLS` 角色 + 6 核心表 `ENABLE/FORCE RLS` + 事务级 `set_config('app.company_id', ..., true)` 可严格 fail-closed 并拦截跨租户读写（`42501`）。
+  3. **Batch 4B & Batch 5B `G02`/`H14` 129 表候选迁移与隔离演练实证（`EV-10`, `EV-11`）**：[RLS_MIGRATION_READINESS_REPORT.md](./RLS_MIGRATION_READINESS_REPORT.md) 已完成全部 129 表 / 499 FK / 4 入口（96 `pool.query` + 35 `withTransaction`）/ 10 发现函数 / `opc_recovery` 只读序列与老库属主交接盘点，并在 `docs/migrations/0011_rls_candidate/` 备齐 `0011` 候选与原子回滚脚本；`tests/integration/batch5-rls-migration-readiness.test.ts`（**4/4 PASS**，测试专属一次性 PG16 容器，零触碰 `opc_dev` 与活跃 `migrations/`）已实证 129/129 全表双租户隔离、非特权 `opc_recovery` 灾备、老库属主交接 → `opc_migrator` 上线 → 原子回滚 → 重试再上线全链路。
 - **请 Founder 拍板实施路径**：
   - [ ] **方案 A（强烈推荐 — M1 加固阶段前向增量一步到位）**：基于现有 `0000–0010`（保留全部 60 张 M5–M7/Founder-Desk 表）通过前向增量迁移 `0011_*` 创建非 `SUPERUSER`/非 `BYPASSRLS` 应用角色 `opc_app`（普通业务读写）与 `opc_runtime`（后台调度，按公司循环设置 `SET LOCAL app.company_id`），在 `withTransaction` 强制绑定租户 GUC，对多租户表启用 `ENABLE + FORCE ROW LEVEL SECURITY` 并补齐 `G02`/`H14` 全表负例测试。
   - [ ] **方案 B（分两步 — 仅限本地单租户研发过渡）**：M1 立即剥离应用连接的 `rolsuper`/`rolbypassrls` 权限（保留 `opc` 仅用于迁移）并接入 `SET LOCAL app.company_id`，严格禁止对外开放多租户；M2/Prod 门禁前完成 129 表全量 RLS 策略与 `G02`/`H14` 验证。
@@ -144,9 +144,12 @@
 - [x] **Batch 1 (`d1de30e`)**：M0 `model-probe.ts`（`OPC_MODEL_*` 优先 + `OPC_PROBE_ALLOW_LIVE_MODEL=1`）& `coding-cli-probe.ts`（离线 Docker Codex 健康探测 + 刷新 `phase-0-probe-report.md`）；L5/L6 上下文分层（排除于 schema v1 checkpoint）+ DB 核验 `#resolveAuthorizedParentTaskId`（统一 `PASS` `inheritedDeliverables` 与父任务媒体）；每次工具调用实时重查 DB Manifest/主体/租约/守卫/Run/授权。
 - [x] **Batch 2 (`b886df6`)**：租户隔离 `ManagedMcpGateway`（`#companyTools`/`forCompany`/`networkMode='none'`）与 `ExternalMcpManager`（`companyId`/每公司 `profileDir`/23 项 env 白名单/`bindingToken`/单租户 raw stdio opt-in）；权威 DB 能力头启动回填/对账（`reconcileCapabilityHeadToGateway`/`hydratePromotedToolsFromDb`/`beforeSandboxRun` `FOR SHARE`）；从 MCP 目录剔除 `Skill`；Kernel `CREATED` 拦截 + 回滚后持久 `DENY` 审计；HR Blocker #7 `opc.asset_lineage_edge` 实查；`ReconcileFact` HTTP & CLI 入口。
 - [x] **Batch 3 (`7bfcffc`)**：可选 `HttpEmbeddingProvider` + 全入口向量接线对齐 + `CommandBus.preflightAuthorizeAndCheckReceipt` 外调前鉴权/幂等/连续性守卫；双通道非阻塞并发 `background-runtime.ts`（`tickHousekeeping` / `tickSteps`）+ 独立异常隔离 + 无上限 `bigint` 防饥饿老化；`@opc/org` Mailbox/Handoff TTL 清理；`@opc/operations` 轮转主动 UTC 扫描（`PROPOSAL_CANDIDATE_ONLY`）与去重 `P1`/`P2` 注意力收件箱；M7 `telemetryOnly: true` 灰度遥测写回；L5 活跃 `Skill` 三态作用域加载；完整 `CognitiveStrategyRecord`（`rrfK`/多轮/重排/CJK 预算/`supportsReasoningEffort`/`verificationTier` + SoD `P2` 交接）。
-- [x] **Batch 4（当前工作区）**：`G01` v4.0.0 13-SQL 临时库实探（13/13 PASS，97/97 RLS，69/28/60 差异对照，`EV-09`）；`G03`/`Q-04` 离线只读 `codex-cli 0.172.0` 参数盘点（`EV-09`）；`G02`/`H14` 6 核心表非特权强制 RLS 隔离原型（1/1 PASS，`EV-10`）；显式 `FT-01`–`FT-09` 故障矩阵（9/9 PASS，`EV-10`）。
+- [x] **Batch 4 (`dacb5c0`)**：`G01` v4.0.0 13-SQL 临时库实探（13/13 PASS，97/97 RLS，69/28/60 差异对照，`EV-09`）；`G03`/`Q-04` 离线只读 `codex-cli 0.172.0` 参数盘点（`EV-09`）；`G02`/`H14` 6 核心表非特权强制 RLS 隔离原型（1/1 PASS，`EV-10`）；显式 `FT-01`–`FT-09` 故障矩阵（9/9 PASS，`EV-10`）。
+- [x] **Batch 5（当前提交，`EV-11`）**：GitHub Actions CI（`.github/workflows/ci.yml` + `.github/BRANCH_PROTECTION.md`）+ 根与 5 子包 `passWithNoTests: false` + 临时库迁移验证器（`scripts/verify-migrations.mjs`）；129 表 RLS 候选与原子回滚 SQL（`docs/migrations/0011_rls_candidate/`）+ [RLS_MIGRATION_READINESS_REPORT.md](./RLS_MIGRATION_READINESS_REPORT.md) + 一次性 PG16 全矩阵演练（4/4 PASS）；[API_AUTHORIZATION_MATRIX_AUDIT.md](./API_AUTHORIZATION_MATRIX_AUDIT.md)（44×11 实码审计）+ `CommandBus` 回滚后 `DENY` 去重/Oracle 关闭/实时 SSE 撤销（9/9 PASS）；复用双通道运行态完成多实例并发安全与多租户公平调度（34/34 PASS）；Embedding 上限与 External MCP 2PC 持久化/活 PID 跨进程锁/URL userinfo Basic Auth/HTTP 脱敏（28/28 单元 + 13/13 集成 PASS）；全仓 10/10 回归 `EXIT 0`。
 
 **剩余可选安全可逆小切片（不越权、可独立于 Founder 签批外按需安排）**：
+- [ ] Batch 5 Option 1 延期三项极窄衍生边界收口（见 `EV-11`：`external-mcp-config-store.ts` 同 server 并发双失败串行化与 `remove()` 同步清 `pendingActivations`；`background-runtime.ts` 单租户 >4,096 阻塞步溢出精确重审）；
+- [ ] GitHub 远端分支保护规则激活（按 `.github/BRANCH_PROTECTION.md` 由仓库管理员在 GitHub 仓库设置启用）；
 - [ ] HR `TRIAL` 试用授权与 `trial_envelope_id` 运行态对齐（M2 前置）；
 - [ ] `replanTask` 统一走 `@opc/org` `lca-router.ts` 消除 `opc.plan_version` 直写旁路；
 - [ ] 宿主机历史已退出 `opc-local-*` 容器例行清理与只读轮询审计降噪评估。

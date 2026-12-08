@@ -39,6 +39,7 @@ import {
   parseSafeIntColumn,
   parseTimestampColumn,
   runMigrations,
+  wasDeniedAuditRecorded,
   withTransaction,
   type CommandExecutionResult,
   type DeniedAuditEntry,
@@ -752,7 +753,9 @@ async function executeWithDeniedAudit<TResult>(
       deniedAuditEntry = entry;
     });
   } catch (error) {
-    const finalEntry = deniedAuditEntry ?? onCaught?.(error) ?? null;
+    const finalEntry = wasDeniedAuditRecorded(error)
+      ? null
+      : (deniedAuditEntry ?? onCaught?.(error) ?? null);
     if (finalEntry !== null) {
       await bus.recordDeniedAudit(finalEntry);
     }
@@ -2088,6 +2091,15 @@ export async function runOfflineReplayDebug(
         companyId: input.companyId,
         actorPrincipalId: input.actorPrincipalId,
         // Note: intentionally omit idempotencyKey on QueryAuthorizedView so ZERO receipt/outbox writes occur!
+        deniedAuditTarget: {
+          targetType: 'replay_debug',
+          targetId: input.companyId,
+          metadata: {
+            mode: requestedMode,
+            referencedMemoryIds: preflightMemoryIds,
+            referencedSourceRefs: preflightSourceRefs,
+          },
+        },
         payload,
         resolveAuthContext: async (tx) => {
           const refs: TenantRefCheck[] = preflightMemoryIds.map((id) => ({

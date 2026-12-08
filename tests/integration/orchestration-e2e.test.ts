@@ -8357,6 +8357,10 @@ describe('End-to-End User Interaction & Agent Orchestration (All 9 Acceptance Sc
             enabled: true,
             autoStart: false,
             maxStepsPerTick: 1,
+            // Explicitly disable cross-tenant fair interleaving here so this legacy pagination
+            // fixture verifies raw 256-row cross-tick #candidateScanResumeCursor persistence
+            // (under default enableMultiTenantFairness=true, coRunnable runs immediately on Page 1).
+            enableMultiTenantFairness: false,
             profileCandidates: profiles,
           },
         });

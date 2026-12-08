@@ -63,6 +63,7 @@ import { assertCanaryWorkerEpochActiveInTx } from './tasks.js';
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
 const DEFAULT_APPROVAL_TTL_MS = 24 * 60 * 60 * 1000;
 const DUMMY_PRINCIPAL_ID = principalId('00000000-0000-0000-0000-000000000000');
+const ALT_DUMMY_PRINCIPAL_ID = principalId('00000000-0000-0000-0000-000000000001');
 
 export type ApprovalStatus = 'PENDING' | 'ACTIVE' | 'EXHAUSTED' | 'REVOKED' | 'EXPIRED';
 export type AttemptOutcomeKind = 'EFFECT_CONFIRMED' | 'UNKNOWN' | 'NOT_SENT';
@@ -1703,77 +1704,63 @@ export async function approveAction(
         requestedApprovalId !== undefined
           ? (
               await tx.client.query<{
-                readonly company_id: string;
                 readonly action_intent_id: string;
                 readonly requester_principal_id: string;
               }>(
-                `SELECT company_id, action_intent_id, requester_principal_id
+                `SELECT action_intent_id, requester_principal_id
                  FROM opc.approval
-                 WHERE id = $1`,
-                [requestedApprovalId],
+                 WHERE company_id = $1 AND id = $2`,
+                [tx.companyId, requestedApprovalId],
               )
             ).rows[0]
           : (
               await tx.client.query<{
-                readonly company_id: string;
                 readonly action_intent_id: string;
                 readonly requester_principal_id: string;
               }>(
-                `SELECT company_id, id AS action_intent_id, requester_principal_id
+                `SELECT id AS action_intent_id, requester_principal_id
                  FROM opc.action_intent
-                 WHERE id = $1`,
-                [requestedActionId!],
+                 WHERE company_id = $1 AND id = $2`,
+                [tx.companyId, requestedActionId!],
               )
             ).rows[0];
 
-      if (lookupRow === undefined) {
-        const preAuth = evaluateCommandAuthorization({
-          command: 'ApproveAction',
-          nowMs: tx.guard.nowMs,
-          companyStopped: tx.guard.stopped,
-          actor: tx.actor,
-          resource: {
-            companyId: tx.companyId,
-            requesterPrincipalId: DUMMY_PRINCIPAL_ID,
-          },
-        });
-        if (!preAuth.allowed) {
-          throw new OpcError(preAuth.code, preAuth.reason);
-        }
-        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Action approval target not found or access denied');
-      }
-
-      const nestedCompanyIds =
-        requestedActionId !== undefined && requestedApprovalId !== undefined
-          ? await collectNestedCompanyIds(tx.client, [
-              { table: 'opc.action_intent', id: requestedActionId },
-              { table: 'opc.approval', id: requestedApprovalId },
-            ])
-          : undefined;
+      const sentinelRequesterId =
+        tx.actor.principalId === DUMMY_PRINCIPAL_ID
+          ? ALT_DUMMY_PRINCIPAL_ID
+          : DUMMY_PRINCIPAL_ID;
 
       return {
         resource: {
-          companyId: companyId(lookupRow.company_id),
-          requesterPrincipalId: principalId(lookupRow.requester_principal_id),
-          ...(nestedCompanyIds !== undefined ? { nestedCompanyIds } : {}),
+          companyId: tx.companyId,
+          requesterPrincipalId:
+            lookupRow !== undefined
+              ? principalId(lookupRow.requester_principal_id)
+              : sentinelRequesterId,
         },
       };
     },
     handler: async (tx) => {
       // Non-locking lookup to find action_intent_id/task_id/step_id, then lock in canonical order: task -> step -> approval -> action_intent.
-      let targetActionId = requestedActionId;
-      if (targetActionId === undefined) {
+      let resolvedActionId: ActionId | undefined = requestedActionId;
+      if (requestedApprovalId !== undefined) {
         const appRef = (
           await tx.client.query<{ readonly action_intent_id: string }>(
             'SELECT action_intent_id FROM opc.approval WHERE company_id = $1 AND id = $2',
-            [tx.companyId, requestedApprovalId!],
+            [tx.companyId, requestedApprovalId],
           )
         ).rows[0];
         if (appRef === undefined) {
           throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Approval not found or access denied');
         }
-        targetActionId = actionId(appRef.action_intent_id);
+        if (resolvedActionId === undefined) {
+          resolvedActionId = actionId(appRef.action_intent_id);
+        }
       }
+      if (resolvedActionId === undefined) {
+        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Action intent not found or access denied');
+      }
+      const targetActionId: ActionId = resolvedActionId;
 
       const preIntentScope = (
         await tx.client.query<{ readonly task_id: string; readonly step_id: string }>(

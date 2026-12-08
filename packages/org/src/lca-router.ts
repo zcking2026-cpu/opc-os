@@ -20,6 +20,7 @@ import {
   parseSafeIntColumn,
   parseTimestampColumn,
   serializeJsonObject,
+  wasDeniedAuditRecorded,
   type CommandExecutionResult,
   type CommandOutboxEventInput,
   type DeniedAuditEntry,
@@ -2400,7 +2401,7 @@ export async function releaseCrossOrgResult(
       },
     });
   } catch (error) {
-    if (deniedAuditEntry !== null) {
+    if (deniedAuditEntry !== null && !wasDeniedAuditRecorded(error)) {
       await bus.recordDeniedAudit(deniedAuditEntry);
     }
     throw error;

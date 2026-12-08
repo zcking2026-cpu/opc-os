@@ -31,6 +31,7 @@ import {
 } from '@opc/gateway';
 import {
   CommandBus,
+  wasDeniedAuditRecorded,
   appendAuditLog,
   assertNonEmptyText,
   assertNonNegativeSafeInt,
@@ -3981,7 +3982,7 @@ async function executeWithDeniedAudit<TResult>(
       deniedAuditEntry = entry;
     });
   } catch (error) {
-    if (deniedAuditEntry !== null) {
+    if (deniedAuditEntry !== null && !wasDeniedAuditRecorded(error)) {
       await bus.recordDeniedAudit(deniedAuditEntry);
     }
     throw error;

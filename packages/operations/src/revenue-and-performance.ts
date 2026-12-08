@@ -30,6 +30,7 @@ import {
   parseBigIntColumn,
   parseSafeIntColumn,
   parseTimestampColumn,
+  wasDeniedAuditRecorded,
   type CommandExecutionResult,
   type DeniedAuditEntry,
   type PartialAuthContextOverrides,
@@ -612,7 +613,9 @@ async function executeWithDeniedAudit<TResult>(
       deniedAuditEntry = entry;
     });
   } catch (error) {
-    const finalEntry = deniedAuditEntry ?? onCaught?.(error) ?? null;
+    const finalEntry = wasDeniedAuditRecorded(error)
+      ? null
+      : (deniedAuditEntry ?? onCaught?.(error) ?? null);
     if (finalEntry !== null) {
       await bus.recordDeniedAudit(finalEntry);
     }
@@ -1119,6 +1122,14 @@ export async function proposeEstimatedRevenue(
         companyId: input.companyId,
         actorPrincipalId: input.actorPrincipalId,
         idempotencyKey: input.idempotencyKey,
+        deniedAuditTarget: {
+          targetType: 'commercial_fact',
+          targetId: requestedFactId,
+          metadata: {
+            action: 'propose_estimated_revenue',
+            provider,
+          },
+        },
         payload: {
           action: 'propose_estimated_revenue',
           factId: requestedFactId,
@@ -1419,6 +1430,14 @@ export async function recordCommercialFact(
         companyId: input.companyId,
         actorPrincipalId: input.actorPrincipalId,
         idempotencyKey: input.idempotencyKey,
+        deniedAuditTarget: {
+          targetType: 'commercial_fact',
+          targetId: requestedFactId,
+          metadata: {
+            action: 'record_commercial_fact',
+            kind,
+          },
+        },
         payload: payloadSummaryForBus,
         resolveAuthContext: async (tx) => {
           const nestedCompanyIds = await collectNestedCompanyIds(tx.client, [
@@ -1715,6 +1734,14 @@ export async function reconcileCommercialFact(
         companyId: input.companyId,
         actorPrincipalId: input.actorPrincipalId,
         idempotencyKey: input.idempotencyKey,
+        deniedAuditTarget: {
+          targetType: 'commercial_fact',
+          targetId: targetFactId,
+          metadata: {
+            action: 'reconcile_commercial_fact',
+            factId: targetFactId,
+          },
+        },
         payload: {
           action: 'reconcile_commercial_fact',
           reconciliationId: requestedReconciliationId,
