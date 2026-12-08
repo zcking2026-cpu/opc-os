@@ -1,8 +1,8 @@
 import { EventEmitter } from 'node:events';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OpcError } from '@opc/shared';
 
@@ -10,6 +10,43 @@ const childProcessMocks = vi.hoisted(() => ({
   spawn: vi.fn(),
   execFileCustom: vi.fn(),
 }));
+
+const fsPromisesHooks = vi.hoisted(() => ({
+  readdirOverride: null as ((path: unknown, ...rest: unknown[]) => Promise<unknown>) | null,
+  lstatOverride: null as ((path: unknown, ...rest: unknown[]) => Promise<unknown>) | null,
+  onChmod: null as ((path: string, mode: number) => void) | null,
+  chmodCalls: [] as Array<{ readonly path: string; readonly mode: number }>,
+}));
+
+vi.mock('node:fs/promises', async () => {
+  const actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+  return {
+    ...actual,
+    readdir: (...args: Parameters<typeof actual.readdir>) => {
+      if (fsPromisesHooks.readdirOverride !== null) {
+        return fsPromisesHooks.readdirOverride(args[0], ...args.slice(1)) as ReturnType<
+          typeof actual.readdir
+        >;
+      }
+      return actual.readdir(...args);
+    },
+    lstat: (...args: Parameters<typeof actual.lstat>) => {
+      if (fsPromisesHooks.lstatOverride !== null) {
+        return fsPromisesHooks.lstatOverride(args[0], ...args.slice(1)) as ReturnType<
+          typeof actual.lstat
+        >;
+      }
+      return actual.lstat(...args);
+    },
+    chmod: (path: Parameters<typeof actual.chmod>[0], mode: Parameters<typeof actual.chmod>[1]) => {
+      const pathStr = String(path);
+      const modeNum = Number(mode);
+      fsPromisesHooks.chmodCalls.push({ path: pathStr, mode: modeNum });
+      fsPromisesHooks.onChmod?.(pathStr, modeNum);
+      return actual.chmod(path, mode);
+    },
+  };
+});
 
 vi.mock('node:child_process', async () => {
   const actual = await vi.importActual<typeof import('node:child_process')>('node:child_process');
@@ -35,7 +72,7 @@ vi.mock('node:child_process', async () => {
   };
 });
 
-import { DockerSandboxRunner } from '../src/index.js';
+import { DockerSandboxRunner, resolveSandboxContainerUserSpec } from '../src/index.js';
 
 function extractMountHostDir(dockerArgs: readonly string[], containerSuffix: string): string {
   for (let i = 0; i < dockerArgs.length - 1; i += 1) {
@@ -77,9 +114,16 @@ describe('DockerSandboxRunner media I/O & positive container-death confirmation'
   beforeEach(() => {
     childProcessMocks.spawn.mockReset();
     childProcessMocks.execFileCustom.mockReset();
+    fsPromisesHooks.readdirOverride = null;
+    fsPromisesHooks.lstatOverride = null;
+    fsPromisesHooks.onChmod = null;
+    fsPromisesHooks.chmodCalls.length = 0;
   });
 
   afterEach(async () => {
+    fsPromisesHooks.readdirOverride = null;
+    fsPromisesHooks.lstatOverride = null;
+    fsPromisesHooks.onChmod = null;
     while (tempDirs.length > 0) {
       const dir = tempDirs.pop()!;
       await rm(dir, { recursive: true, force: true });
@@ -125,9 +169,12 @@ describe('DockerSandboxRunner media I/O & positive container-death confirmation'
     expect(onBinaryOutput).not.toHaveBeenCalled();
   });
 
-  it('throws UNKNOWN_EXTERNAL_EFFECT and suppresses onBinaryOutput when container persists through retries', async () => {
+  it('throws UNKNOWN_EXTERNAL_EFFECT and suppresses onBinaryOutput, chmod, and staging removal when container persists through retries', async () => {
+    let stagingRootCaptured = '';
     childProcessMocks.spawn.mockImplementation((_bin: string, args: string[]) => {
       const outputDir = extractMountHostDir(args, ':/output:rw');
+      stagingRootCaptured = dirname(outputDir);
+      tempDirs.push(stagingRootCaptured);
       writeFileSync(join(outputDir, 'clip.mp4'), Buffer.from([9, 8, 7]));
 
       const child = createFakeChildProcess();
@@ -160,6 +207,8 @@ describe('DockerSandboxRunner media I/O & positive container-death confirmation'
     });
 
     expect(onBinaryOutput).not.toHaveBeenCalled();
+    expect(fsPromisesHooks.chmodCalls).toEqual([]);
+    expect(existsSync(stagingRootCaptured)).toBe(true);
   }, 10_000);
 
   it('validates tmpfsSizeMb bounds and passes configured tmpfs size to docker args', async () => {
@@ -331,6 +380,337 @@ describe('DockerSandboxRunner media I/O & positive container-death confirmation'
       name: 'OpcError',
       code: 'VALIDATION_ERROR',
       message: 'Sandbox output directory exceeded storage ceiling',
+    });
+
+    expect(onBinaryOutput).not.toHaveBeenCalled();
+  });
+
+  it('resolves numeric uid:gid for native Linux sandboxes and omits --user on non-Linux hosts', () => {
+    expect(
+      resolveSandboxContainerUserSpec({
+        platform: 'linux',
+        outputDirStat: { uid: 1001, gid: 127 },
+      }),
+    ).toBe('1001:127');
+
+    // Preserves setgid directory ownership over process egid
+    expect(
+      resolveSandboxContainerUserSpec({
+        platform: 'linux',
+        outputDirStat: { uid: 1001, gid: 2002 },
+        geteuid: () => 1001,
+        getegid: () => 127,
+      }),
+    ).toBe('1001:2002');
+
+    // Falls back to effective/real POSIX IDs when stat is omitted
+    expect(
+      resolveSandboxContainerUserSpec({
+        platform: 'linux',
+        geteuid: () => 1000,
+        getegid: () => 1000,
+      }),
+    ).toBe('1000:1000');
+
+    expect(
+      resolveSandboxContainerUserSpec({
+        platform: 'linux',
+        outputDirStat: { uid: 0, gid: 0 },
+      }),
+    ).toBe('0:0');
+
+    // Rejects invalid negative/non-integer IDs cleanly
+    expect(
+      resolveSandboxContainerUserSpec({
+        platform: 'linux',
+        outputDirStat: { uid: -1, gid: 127 },
+        geteuid: () => Number.NaN,
+        getegid: () => 127,
+        getuid: () => -5,
+        getgid: () => 127,
+      }),
+    ).toBeUndefined();
+
+    // Non-Linux Docker Desktop hosts omit --user
+    expect(
+      resolveSandboxContainerUserSpec({
+        platform: 'win32',
+        outputDirStat: { uid: 0, gid: 0 },
+      }),
+    ).toBeUndefined();
+    expect(
+      resolveSandboxContainerUserSpec({
+        platform: 'darwin',
+        outputDirStat: { uid: 501, gid: 20 },
+      }),
+    ).toBeUndefined();
+  });
+
+  it('emits hardened docker security flags and exact output-owner --user / HOME=/tmp args', async () => {
+    const capturedCalls: Array<{ readonly args: string[]; readonly expectedOwner: string }> = [];
+    childProcessMocks.spawn.mockImplementation((_bin: string, args: string[]) => {
+      const outputDir = extractMountHostDir(args, ':/output:rw');
+      const outputStat = lstatSync(outputDir);
+      capturedCalls.push({
+        args: [...args],
+        expectedOwner: `${outputStat.uid}:${outputStat.gid}`,
+      });
+      const child = createFakeChildProcess();
+      queueMicrotask(() => child.emit('close', 0));
+      return child;
+    });
+    childProcessMocks.execFileCustom.mockResolvedValue({ stdout: '', stderr: '' });
+
+    const runner = new DockerSandboxRunner();
+    await runner.run({
+      runId: 'flags-default-home',
+      networkMode: 'none',
+      timeoutMs: 5_000,
+      command: ['echo', 'hi'],
+    });
+    await runner.run({
+      runId: 'flags-custom-home',
+      networkMode: 'none',
+      timeoutMs: 5_000,
+      env: { HOME: '/tmp/custom-home' },
+      command: ['echo', 'hi'],
+    });
+
+    expect(capturedCalls).toHaveLength(2);
+    for (const { args } of capturedCalls) {
+      expect(args).toContain('--network=none');
+      expect(args).toContain('--read-only');
+      expect(args).toContain('--cap-drop=ALL');
+      expect(args).toContain('--security-opt=no-new-privileges');
+    }
+
+    const [defaultCall, customHomeCall] = capturedCalls;
+    expect(defaultCall!.args).toContain('HOME=/tmp');
+    expect(customHomeCall!.args).not.toContain('HOME=/tmp');
+    expect(customHomeCall!.args).toContain('HOME=/tmp/custom-home');
+
+    if (process.platform === 'linux') {
+      for (const call of [defaultCall!, customHomeCall!]) {
+        const userIdx = call.args.indexOf('--user');
+        expect(userIdx).toBeGreaterThan(-1);
+        expect(call.args[userIdx + 1]).toBe(call.expectedOwner);
+      }
+    } else {
+      expect(defaultCall!.args).not.toContain('--user');
+      expect(customHomeCall!.args).not.toContain('--user');
+
+      // Exercise the Linux dockerArgs wiring deterministically even on non-Linux dev hosts
+      const originalPlatformDescriptor = Object.getOwnPropertyDescriptor(process, 'platform');
+      try {
+        Object.defineProperty(process, 'platform', {
+          value: 'linux',
+          configurable: true,
+        });
+        capturedCalls.length = 0;
+        await runner.run({
+          runId: 'flags-simulated-linux-default',
+          networkMode: 'none',
+          timeoutMs: 5_000,
+          command: ['echo', 'hi'],
+        });
+        await runner.run({
+          runId: 'flags-simulated-linux-custom-home',
+          networkMode: 'none',
+          timeoutMs: 5_000,
+          env: { HOME: '/tmp/custom-home' },
+          command: ['echo', 'hi'],
+        });
+        expect(capturedCalls).toHaveLength(2);
+        const [linuxDefaultCall, linuxCustomHomeCall] = capturedCalls;
+        for (const call of [linuxDefaultCall!, linuxCustomHomeCall!]) {
+          const userIdx = call.args.indexOf('--user');
+          expect(userIdx).toBeGreaterThan(-1);
+          expect(call.args[userIdx + 1]).toBe(call.expectedOwner);
+          expect(call.args).toContain('--cap-drop=ALL');
+          expect(call.args).toContain('--security-opt=no-new-privileges');
+        }
+        expect(linuxDefaultCall!.args).toContain('HOME=/tmp');
+        expect(linuxCustomHomeCall!.args).not.toContain('HOME=/tmp');
+        expect(linuxCustomHomeCall!.args).toContain('HOME=/tmp/custom-home');
+      } finally {
+        if (originalPlatformDescriptor) {
+          Object.defineProperty(process, 'platform', originalPlatformDescriptor);
+        }
+      }
+    }
+  });
+
+  it('fails closed when live output-quota watchdog hits EACCES, confirms container death first, restores locked dir mode via chmod, and never chmods outside dir symlinks', async () => {
+    const events: string[] = [];
+    let stagingRootCaptured = '';
+    let lockedSubdirCaptured = '';
+    let dirSymlinkInsideOutput = '';
+
+    const outsideDir = await makeTempDir('opc-sbx-outside-');
+    const outsideTarget = join(outsideDir, 'target.txt');
+    await writeFile(outsideTarget, 'untouched', 'utf8');
+    const outsideDirModeBefore = lstatSync(outsideDir).mode;
+
+    const actualFs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+    let lockedDirUnlocked = false;
+
+    fsPromisesHooks.lstatOverride = async (targetPath: unknown, ...rest: unknown[]) => {
+      const st = await (actualFs.lstat as (...a: unknown[]) => Promise<import('node:fs').Stats>)(
+        targetPath,
+        ...rest,
+      );
+      if (
+        !lockedDirUnlocked &&
+        lockedSubdirCaptured.length > 0 &&
+        String(targetPath) === lockedSubdirCaptured
+      ) {
+        return Object.assign(Object.create(Object.getPrototypeOf(st) as object), st, {
+          mode: st.mode & ~0o777,
+        });
+      }
+      return st;
+    };
+
+    fsPromisesHooks.onChmod = (targetPath: string, mode: number) => {
+      events.push(`chmod:${targetPath}:${mode.toString(8)}`);
+      if (targetPath === lockedSubdirCaptured && (mode & 0o700) === 0o700) {
+        lockedDirUnlocked = true;
+      }
+    };
+
+    fsPromisesHooks.readdirOverride = async (targetPath: unknown, ...rest: unknown[]) => {
+      const targetStr = String(targetPath);
+      if (
+        !lockedDirUnlocked &&
+        lockedSubdirCaptured.length > 0 &&
+        targetStr === lockedSubdirCaptured
+      ) {
+        throw Object.assign(new Error(`EACCES: permission denied, scandir '${targetStr}'`), {
+          code: 'EACCES',
+        });
+      }
+      return await (actualFs.readdir as (...a: unknown[]) => Promise<unknown>)(targetPath, ...rest);
+    };
+
+    childProcessMocks.spawn.mockImplementation((_bin: string, args: string[]) => {
+      const outputDir = extractMountHostDir(args, ':/output:rw');
+      stagingRootCaptured = dirname(outputDir);
+      lockedSubdirCaptured = join(outputDir, 'locked');
+      mkdirSync(lockedSubdirCaptured, { recursive: true });
+      writeFileSync(join(lockedSubdirCaptured, 'hidden.bin'), Buffer.alloc(128, 0xaa));
+      writeFileSync(join(outputDir, 'clip.bin'), Buffer.from([1, 2, 3, 4]));
+
+      // Create a directory symlink pointing outside /output ('junction' works unprivileged on Windows, 'dir' on POSIX)
+      dirSymlinkInsideOutput = join(outputDir, 'outside-dir-link');
+      symlinkSync(
+        outsideDir,
+        dirSymlinkInsideOutput,
+        process.platform === 'win32' ? 'junction' : 'dir',
+      );
+
+      const child = createFakeChildProcess();
+      child.kill.mockImplementation((sig: string) => {
+        events.push(`kill:${sig}`);
+        queueMicrotask(() => child.emit('close', null));
+      });
+      return child;
+    });
+
+    childProcessMocks.execFileCustom.mockImplementation(async (_bin: string, args: string[]) => {
+      if (args[0] === 'rm') {
+        events.push('rm');
+        return { stdout: '', stderr: '' };
+      }
+      if (args[0] === 'ps') {
+        events.push('ps');
+        return { stdout: '', stderr: '' };
+      }
+      return { stdout: '', stderr: '' };
+    });
+
+    const onBinaryOutput = vi.fn(async () => undefined);
+    const runner = new DockerSandboxRunner();
+
+    await expect(
+      runner.run({
+        runId: 'watchdog-eacces-fail-closed',
+        networkMode: 'none',
+        timeoutMs: 8_000,
+        binaryOutputFilePaths: ['clip.bin'],
+        maxTotalOutputBytes: 1024 * 1024,
+        onBinaryOutput,
+        command: ['python3', '-c', 'import time; time.sleep(10)'],
+      }),
+    ).rejects.toMatchObject({
+      name: 'OpcError',
+      code: 'VALIDATION_ERROR',
+      message: 'Sandbox output directory became unreadable during quota inspection',
+    });
+
+    expect(onBinaryOutput).not.toHaveBeenCalled();
+    expect(lockedDirUnlocked).toBe(true);
+    expect(events).toContain('rm');
+    expect(events).toContain('ps');
+    const lastPsIdx = events.lastIndexOf('ps');
+    const lockedChmodIdx = events.findIndex((e) => e.startsWith(`chmod:${lockedSubdirCaptured}:`));
+    expect(lockedChmodIdx).toBeGreaterThan(lastPsIdx);
+    expect(existsSync(stagingRootCaptured)).toBe(false);
+    expect(lstatSync(outsideDir).mode).toBe(outsideDirModeBefore);
+    expect(readFileSync(outsideTarget, 'utf8')).toBe('untouched');
+    // Cleanup must never invoke chmod against any symlink path or external symlink target
+    for (const call of fsPromisesHooks.chmodCalls) {
+      expect(call.path).not.toBe(dirSymlinkInsideOutput);
+      expect(call.path).not.toBe(outsideDir);
+      expect(call.path).not.toBe(outsideTarget);
+    }
+  }, 10_000);
+
+  it('fails closed on final quota scan EACCES even if the container exits before the live watchdog fires', async () => {
+    let lockedSubdirCaptured = '';
+    const actualFs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+    let denyFinalScan = true;
+
+    fsPromisesHooks.readdirOverride = async (targetPath: unknown, ...rest: unknown[]) => {
+      const targetStr = String(targetPath);
+      if (denyFinalScan && lockedSubdirCaptured.length > 0 && targetStr === lockedSubdirCaptured) {
+        // Flip after denying the final quota scan so post-death cleanup can finish removing stagingRoot
+        denyFinalScan = false;
+        throw Object.assign(new Error(`EACCES: permission denied, scandir '${targetStr}'`), {
+          code: 'EACCES',
+        });
+      }
+      return await (actualFs.readdir as (...a: unknown[]) => Promise<unknown>)(targetPath, ...rest);
+    };
+
+    childProcessMocks.spawn.mockImplementation((_bin: string, args: string[]) => {
+      const outputDir = extractMountHostDir(args, ':/output:rw');
+      lockedSubdirCaptured = join(outputDir, 'fast-locked');
+      mkdirSync(lockedSubdirCaptured, { recursive: true });
+      writeFileSync(join(outputDir, 'clip.bin'), Buffer.from([5, 6, 7]));
+
+      const child = createFakeChildProcess();
+      queueMicrotask(() => child.emit('close', 0));
+      return child;
+    });
+    childProcessMocks.execFileCustom.mockResolvedValue({ stdout: '', stderr: '' });
+
+    const onBinaryOutput = vi.fn(async () => undefined);
+    const runner = new DockerSandboxRunner();
+
+    await expect(
+      runner.run({
+        runId: 'final-scan-eacces-fail-closed',
+        networkMode: 'none',
+        timeoutMs: 5_000,
+        binaryOutputFilePaths: ['clip.bin'],
+        maxTotalOutputBytes: 1024 * 1024,
+        onBinaryOutput,
+        command: ['python3', '-c', 'pass'],
+      }),
+    ).rejects.toMatchObject({
+      name: 'OpcError',
+      code: 'VALIDATION_ERROR',
+      message: 'Sandbox output directory became unreadable during quota inspection',
     });
 
     expect(onBinaryOutput).not.toHaveBeenCalled();

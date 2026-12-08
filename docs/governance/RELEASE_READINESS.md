@@ -12,7 +12,7 @@
 >    - 新增 `.github/workflows/ci.yml`（7 Jobs / 8 Checks）、`.github/BRANCH_PROTECTION.md`、`scripts/verify-migrations.mjs` 与根+5子包 `passWithNoTests: false`；
 >    - 暂存 `docs/migrations/0011_rls_candidate/0011_rls_non_superuser_{candidate,rollback}.sql` 与 [RLS_MIGRATION_READINESS_REPORT.md](./RLS_MIGRATION_READINESS_REPORT.md)（零触碰 `opc_dev` 与活跃 `migrations/`），并在独立一次性 PG16 容器完成 129/129 表隔离、10/10 发现函数、非特权 `opc_recovery` 灾备及老库属主交接/回滚重试演练（`batch5-rls-migration-readiness.test.ts` **4/4 PASS**）；
 >    - 完成 [API_AUTHORIZATION_MATRIX_AUDIT.md](./API_AUTHORIZATION_MATRIX_AUDIT.md)（44×11 实码映射：`12 VERIFIED / 29 PARTIAL / 0 BLOCKED / 3 NOT_STARTED`）、`CommandBus` 全仓回滚后 `DENY` 去重、Oracle 关闭与实时 SSE 撤销断流（`batch5-api-auth-matrix.test.ts` **9/9 PASS**）；
->    - 复用双通道运行态完成双独立实例并发安全与多租户防饥饿公平调度（`batch5-multi-instance-fairness.test.ts` **34/34 PASS**），以及 Embedding 上限与 External MCP 2PC 持久化/跨进程锁/URL userinfo Basic Auth/HTTP 诊断脱敏（`external-mcp-manager.test.ts` **28/28 PASS**、`batch5-embedding-mcp-hardening.test.ts` **13/13 PASS**）；
+>    - 复用双通道运行态完成双独立实例并发安全与多租户防饥饿公平调度（`batch5-multi-instance-fairness.test.ts` **34/34 PASS**），以及 Embedding 上限与 External MCP 2PC 持久化/单主机本地 PID 锁文件（**明确仅限同主机共享本地文件系统与同一 PID 命名空间，不具备跨主机/NFS/SMB 分布式锁能力**）/URL userinfo Basic Auth/HTTP 诊断脱敏（`external-mcp-manager.test.ts` **28/28 PASS**、`batch5-embedding-mcp-hardening.test.ts` **13/13 PASS**）；
 >    - 最新单次全仓 10/10 连续回归全部 **`EXIT 0`**（单元 34/420、沙盒 4/37、迁移 11/11、CI 双分片 58/361、E2E 7/23、控制台 4/34）；3 项 CrossVerify Session-3 Round-3 极窄衍生边界按用户选项 1 单列为下一小批次待办（见 `EV-11`）。
 >
 > ### 仍严格否决生产上线的硬阻塞项（Fail-Closed Blockers — BLOCKED ON FOUNDER & PROD EVIDENCE）

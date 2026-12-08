@@ -1,6 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import type { Stats } from 'node:fs';
 import {
+  chmod,
   copyFile,
   lstat,
   mkdir,
@@ -87,6 +88,7 @@ interface ValidatedRunConfig {
   readonly outputPaths: readonly string[];
   readonly binaryOutputPaths: readonly string[];
   readonly envFlags: readonly string[];
+  readonly hasExplicitHomeEnv: boolean;
   readonly timeoutMs: number;
   readonly memoryMb: number;
   readonly cpus: number;
@@ -111,6 +113,54 @@ function buildCleanHostEnv(): NodeJS.ProcessEnv {
     }
   }
   return clean;
+}
+
+export interface ResolveSandboxUserSpecParams {
+  readonly platform?: NodeJS.Platform;
+  readonly outputDirStat?: Pick<Stats, 'uid' | 'gid'>;
+  readonly geteuid?: (() => number) | undefined;
+  readonly getegid?: (() => number) | undefined;
+  readonly getuid?: (() => number) | undefined;
+  readonly getgid?: (() => number) | undefined;
+}
+
+function readValidPosixId(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+/**
+ * Resolves the numeric `uid:gid` passed to `docker run --user` on native Linux hosts so
+ * containers launched with `--cap-drop=ALL` (which drops `CAP_DAC_OVERRIDE`) run as the exact
+ * owner of the bind-mounted `/input` and `/output` staging directories rather than UID 0.
+ *
+ * Assumes a standard Linux Docker Engine with direct 1:1 container-to-host UID/GID mapping
+ * (as used on standard Linux servers and Ubuntu CI runners); rootless or user-namespace-remapped
+ * Docker daemons where container UID 0 maps to the host user are outside this assumption.
+ *
+ * Returns `undefined` on non-Linux hosts (Windows/macOS Docker Desktop VM bind-mount layers)
+ * or if numeric ownership cannot be resolved safely.
+ */
+export function resolveSandboxContainerUserSpec(
+  params: ResolveSandboxUserSpecParams = {},
+): string | undefined {
+  const platform = params.platform ?? process.platform;
+  if (platform !== 'linux') {
+    return undefined;
+  }
+
+  const uid =
+    readValidPosixId(params.outputDirStat?.uid) ??
+    readValidPosixId((params.geteuid ?? process.geteuid)?.()) ??
+    readValidPosixId((params.getuid ?? process.getuid)?.());
+  const gid =
+    readValidPosixId(params.outputDirStat?.gid) ??
+    readValidPosixId((params.getegid ?? process.getegid)?.()) ??
+    readValidPosixId((params.getgid ?? process.getgid)?.());
+
+  if (uid === undefined || gid === undefined) {
+    return undefined;
+  }
+  return `${uid}:${gid}`;
 }
 
 function isStrictlyInsideDir(rootDir: string, candidatePath: string): boolean {
@@ -366,6 +416,74 @@ async function scanDirectoryUsage(
   return { totalBytes, fileCount, exceeded: false };
 }
 
+async function restoreStagingDirectoryPermissions(rootDir: string): Promise<void> {
+  let rootStat: Stats;
+  try {
+    rootStat = await lstat(rootDir);
+  } catch {
+    return;
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    return;
+  }
+
+  let realRoot: string;
+  try {
+    realRoot = await realpath(rootDir);
+  } catch {
+    return;
+  }
+
+  const stack: string[] = [realRoot];
+  while (stack.length > 0) {
+    const currentDir = stack.pop()!;
+    if (currentDir !== realRoot && !isStrictlyInsideDir(realRoot, currentDir)) {
+      continue;
+    }
+
+    let dirStat: Stats;
+    try {
+      dirStat = await lstat(currentDir);
+    } catch {
+      continue;
+    }
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      continue;
+    }
+
+    if ((dirStat.mode & 0o700) !== 0o700) {
+      await chmod(currentDir, 0o700).catch(() => undefined);
+    }
+
+    let entries: string[];
+    try {
+      entries = await readdir(currentDir);
+    } catch {
+      continue;
+    }
+
+    for (const name of entries) {
+      const entryPath = join(currentDir, name);
+      if (!isStrictlyInsideDir(realRoot, entryPath)) {
+        continue;
+      }
+      let entryStat: Stats;
+      try {
+        entryStat = await lstat(entryPath);
+      } catch {
+        continue;
+      }
+      if (entryStat.isSymbolicLink()) {
+        // Never follow or chmod symlinks; rm() unlinks the symlink itself.
+        continue;
+      }
+      if (entryStat.isDirectory()) {
+        stack.push(entryPath);
+      }
+    }
+  }
+}
+
 async function forceRemoveContainer(
   dockerBinary: string,
   containerName: string,
@@ -461,6 +579,7 @@ export class DockerSandboxRunner implements SandboxRunnerPort {
     const outputDir = join(stagingRoot, 'output');
 
     let containerNeedsCleanup = false;
+    let containerConfirmedDead = true;
     let forceKillOnCleanup = true;
 
     try {
@@ -469,6 +588,8 @@ export class DockerSandboxRunner implements SandboxRunnerPort {
 
       const realInputDir = await realpath(inputDir);
       const realOutputDir = await realpath(outputDir);
+      const outputDirStat = await lstat(realOutputDir);
+      const containerUser = resolveSandboxContainerUserSpec({ outputDirStat });
 
       for (const [relPath, content] of config.inputEntries) {
         throwIfAborted(req.signal);
@@ -539,6 +660,8 @@ export class DockerSandboxRunner implements SandboxRunnerPort {
         `/tmp:rw,noexec,nosuid,size=${config.tmpfsSizeMb}m`,
         '--cap-drop=ALL',
         '--security-opt=no-new-privileges',
+        ...(containerUser !== undefined ? ['--user', containerUser] : []),
+        ...(!config.hasExplicitHomeEnv ? ['-e', 'HOME=/tmp'] : []),
         `--memory=${config.memoryMb}m`,
         `--pids-limit=${config.pidsLimit}`,
         `--cpus=${config.cpus}`,
@@ -552,6 +675,7 @@ export class DockerSandboxRunner implements SandboxRunnerPort {
       ];
 
       containerNeedsCleanup = true;
+      containerConfirmedDead = false;
       const startedAt = Date.now();
       const execResult = await this.executeDockerRun(
         dockerArgs,
@@ -570,7 +694,10 @@ export class DockerSandboxRunner implements SandboxRunnerPort {
       );
       const durationMs = Date.now() - startedAt;
       forceKillOnCleanup =
-        execResult.timedOut || execResult.aborted || execResult.outputQuotaExceeded;
+        execResult.timedOut ||
+        execResult.aborted ||
+        execResult.outputQuotaExceeded ||
+        execResult.outputInspectionFailed;
 
       // Guarantee positive container death and removal BEFORE inspecting /output or returning
       // (prevents TOCTOU / torn reads if SIGKILL killed the docker CLI ahead of `docker rm -f`).
@@ -583,6 +710,7 @@ export class DockerSandboxRunner implements SandboxRunnerPort {
       );
       if (!confirmedDead) {
         containerNeedsCleanup = true;
+        containerConfirmedDead = false;
         forceKillOnCleanup = true;
         throw new OpcError(
           'UNKNOWN_EXTERNAL_EFFECT',
@@ -591,6 +719,7 @@ export class DockerSandboxRunner implements SandboxRunnerPort {
         );
       }
       containerNeedsCleanup = false;
+      containerConfirmedDead = true;
 
       if (execResult.aborted) {
         throw createAbortError(req.signal);
@@ -610,12 +739,39 @@ export class DockerSandboxRunner implements SandboxRunnerPort {
         );
       }
 
-      if (!execResult.timedOut && config.enableOutputWatchdog) {
-        const finalUsage = await scanDirectoryUsage(
-          realOutputDir,
-          config.maxTotalOutputBytes,
-          config.maxTotalOutputFiles,
+      if (execResult.outputInspectionFailed) {
+        throw new OpcError(
+          'VALIDATION_ERROR',
+          'Sandbox output directory became unreadable during quota inspection',
+          {
+            runId: config.runId,
+            errorCode: execResult.outputInspectionErrorCode ?? 'SCAN_FAILED',
+          },
         );
+      }
+
+      if (!execResult.timedOut && config.enableOutputWatchdog) {
+        let finalUsage: {
+          readonly totalBytes: number;
+          readonly fileCount: number;
+          readonly exceeded: boolean;
+        };
+        try {
+          finalUsage = await scanDirectoryUsage(
+            realOutputDir,
+            config.maxTotalOutputBytes,
+            config.maxTotalOutputFiles,
+          );
+        } catch (error: unknown) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            'Sandbox output directory became unreadable during quota inspection',
+            {
+              runId: config.runId,
+              errorCode: isErrnoException(error) ? (error.code ?? 'SCAN_FAILED') : 'SCAN_FAILED',
+            },
+          );
+        }
         if (finalUsage.exceeded) {
           throw new OpcError(
             'VALIDATION_ERROR',
@@ -673,7 +829,7 @@ export class DockerSandboxRunner implements SandboxRunnerPort {
       };
     } finally {
       if (containerNeedsCleanup) {
-        await forceRemoveContainer(
+        containerConfirmedDead = await forceRemoveContainer(
           this.dockerBinary,
           containerName,
           config.runId,
@@ -681,7 +837,10 @@ export class DockerSandboxRunner implements SandboxRunnerPort {
           forceKillOnCleanup,
         );
       }
-      await rm(stagingRoot, { recursive: true, force: true }).catch(() => undefined);
+      if (containerConfirmedDead) {
+        await restoreStagingDirectoryPermissions(stagingRoot);
+        await rm(stagingRoot, { recursive: true, force: true }).catch(() => undefined);
+      }
     }
   }
 
@@ -869,6 +1028,7 @@ export class DockerSandboxRunner implements SandboxRunnerPort {
       req.maxTotalOutputFiles !== undefined;
 
     const envFlags: string[] = [];
+    let hasExplicitHomeEnv = false;
     if (req.env) {
       for (const [key, value] of Object.entries(req.env)) {
         if (!ENV_KEY_PATTERN.test(key)) {
@@ -883,6 +1043,9 @@ export class DockerSandboxRunner implements SandboxRunnerPort {
             { key },
           );
         }
+        if (key === 'HOME') {
+          hasExplicitHomeEnv = true;
+        }
         envFlags.push('-e', `${key}=${value}`);
       }
     }
@@ -896,6 +1059,7 @@ export class DockerSandboxRunner implements SandboxRunnerPort {
       outputPaths,
       binaryOutputPaths,
       envFlags,
+      hasExplicitHomeEnv,
       timeoutMs: req.timeoutMs,
       memoryMb,
       cpus,
@@ -930,6 +1094,8 @@ export class DockerSandboxRunner implements SandboxRunnerPort {
     readonly outputQuotaExceeded: boolean;
     readonly outputQuotaBytes?: number;
     readonly outputQuotaFiles?: number;
+    readonly outputInspectionFailed: boolean;
+    readonly outputInspectionErrorCode?: string;
   }> {
     if (signal?.aborted) {
       return {
@@ -939,6 +1105,7 @@ export class DockerSandboxRunner implements SandboxRunnerPort {
         timedOut: false,
         aborted: true,
         outputQuotaExceeded: false,
+        outputInspectionFailed: false,
       };
     }
 
@@ -961,6 +1128,9 @@ export class DockerSandboxRunner implements SandboxRunnerPort {
       let outputQuotaExceeded = false;
       let outputQuotaBytes: number | undefined;
       let outputQuotaFiles: number | undefined;
+      let outputInspectionFailed = false;
+      let outputInspectionErrorCode: string | undefined;
+      let consecutiveWatchdogErrors = 0;
       let settled = false;
       let killGraceTimer: NodeJS.Timeout | undefined;
       let watchdogTimer: NodeJS.Timeout | undefined;
@@ -983,12 +1153,17 @@ export class DockerSandboxRunner implements SandboxRunnerPort {
       };
 
       const scheduleWatchdogPoll = (): void => {
-        if (outputWatchdog === undefined || settled || outputQuotaExceeded) {
+        if (
+          outputWatchdog === undefined ||
+          settled ||
+          outputQuotaExceeded ||
+          outputInspectionFailed
+        ) {
           return;
         }
         watchdogTimer = setTimeout(() => {
           watchdogTimer = undefined;
-          if (settled || outputQuotaExceeded) {
+          if (settled || outputQuotaExceeded || outputInspectionFailed) {
             return;
           }
           void scanDirectoryUsage(
@@ -997,9 +1172,10 @@ export class DockerSandboxRunner implements SandboxRunnerPort {
             outputWatchdog.maxTotalOutputFiles,
           )
             .then((usage) => {
-              if (settled || outputQuotaExceeded) {
+              if (settled || outputQuotaExceeded || outputInspectionFailed) {
                 return;
               }
+              consecutiveWatchdogErrors = 0;
               if (usage.exceeded) {
                 outputQuotaExceeded = true;
                 outputQuotaBytes = usage.totalBytes;
@@ -1009,10 +1185,21 @@ export class DockerSandboxRunner implements SandboxRunnerPort {
               }
               scheduleWatchdogPoll();
             })
-            .catch(() => {
-              if (!settled && !outputQuotaExceeded) {
-                scheduleWatchdogPoll();
+            .catch((error: unknown) => {
+              if (settled || outputQuotaExceeded || outputInspectionFailed) {
+                return;
               }
+              const code = isErrnoException(error) ? error.code : undefined;
+              consecutiveWatchdogErrors += 1;
+              // Permission denials (EACCES/EPERM) or repeated scan failures fail closed
+              // so a container cannot bypass live output quotas by making /output unreadable.
+              if (code === 'EACCES' || code === 'EPERM' || consecutiveWatchdogErrors >= 2) {
+                outputInspectionFailed = true;
+                outputInspectionErrorCode = code ?? 'SCAN_FAILED';
+                terminateContainer();
+                return;
+              }
+              scheduleWatchdogPoll();
             });
         }, OUTPUT_WATCHDOG_INTERVAL_MS);
         watchdogTimer.unref();
@@ -1094,6 +1281,8 @@ export class DockerSandboxRunner implements SandboxRunnerPort {
           outputQuotaExceeded,
           ...(outputQuotaBytes !== undefined ? { outputQuotaBytes } : {}),
           ...(outputQuotaFiles !== undefined ? { outputQuotaFiles } : {}),
+          outputInspectionFailed,
+          ...(outputInspectionErrorCode !== undefined ? { outputInspectionErrorCode } : {}),
         });
       });
     });
