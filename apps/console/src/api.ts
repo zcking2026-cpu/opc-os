@@ -203,6 +203,50 @@ export interface PendingApprovalDto {
   readonly reviewRef?: string;
 }
 
+export type ApprovalHistoryCategory = 'action' | 'verification' | 'clarification';
+
+export interface ApprovalHistoryItemDto {
+  readonly id: string;
+  readonly category: ApprovalHistoryCategory;
+  readonly taskId: string;
+  readonly taskTitle: string;
+  readonly stepId: string;
+  readonly stepTitle: string;
+  readonly title: string;
+  readonly summary: string;
+  readonly decisionOutcome:
+    | 'APPROVED'
+    | 'REVOKED'
+    | 'EXPIRED_UNAPPROVED'
+    | 'PASS'
+    | 'RETRY'
+    | 'FAIL'
+    | 'ANSWERED'
+    | 'CANCELLED'
+    | 'EXPIRED';
+  readonly effectiveLifecycleStatus: string;
+  readonly actorPrincipalId: string | null;
+  readonly actorName: string | null;
+  readonly decidedAt: string | null;
+  readonly recordedAt: string;
+  readonly notes: string | null;
+  readonly approvedAt?: string | null;
+  readonly approverName?: string | null;
+  readonly estimatedCostMicroUsd?: string | null;
+  readonly capabilityRef?: string | null;
+  readonly targetRef?: string | null;
+}
+
+export interface ApprovalHistoryResponseDto {
+  readonly items: readonly ApprovalHistoryItemDto[];
+  readonly counts: {
+    readonly action: number;
+    readonly verification: number;
+    readonly clarification: number;
+    readonly total: number;
+  };
+}
+
 export interface SessionIdentityDto {
   readonly companyId: string;
   readonly principalId: string;
@@ -299,6 +343,8 @@ export interface TaskDeliverableStepUserDto {
   readonly deliverableTruncated: boolean;
   readonly deliverableUnavailableReason: string | null;
   readonly submittedAtIso: string | null;
+  readonly verifiedAtIso?: string | null;
+  readonly verificationVerdict?: string | null;
   readonly verificationNotes?: string | null;
   readonly mediaDeliverables?: readonly MediaAttachmentPublicDto[];
   readonly planVersion?: number;
@@ -534,6 +580,7 @@ export interface FounderThreadMessageDto {
   readonly proposalId?: string;
   readonly proposal?: PublicProposalDto;
   readonly dispatch?: PublicDispatchSnapshotDto;
+  readonly seeded?: boolean;
   readonly referencedTasks?: readonly FounderDeskReferencedTaskDto[];
   readonly degraded?: boolean;
   readonly focusTaskId?: string;
@@ -1046,6 +1093,33 @@ export async function fetchPendingApprovals(
     },
   );
   return data.approvals;
+}
+
+export async function fetchApprovalHistoryApi(
+  token: string,
+  opts?: {
+    readonly category?: 'all' | ApprovalHistoryCategory;
+    readonly limit?: number;
+    readonly taskId?: string;
+  },
+  signal?: AbortSignal,
+): Promise<ApprovalHistoryResponseDto> {
+  const params = new URLSearchParams();
+  if (opts?.category !== undefined) {
+    params.set('category', opts.category);
+  }
+  if (opts?.limit !== undefined && Number.isFinite(opts.limit)) {
+    params.set('limit', String(Math.max(1, Math.trunc(opts.limit))));
+  }
+  if (opts?.taskId !== undefined && opts.taskId.trim().length > 0) {
+    params.set('taskId', opts.taskId.trim());
+  }
+  const query = params.toString();
+  const path = query.length > 0 ? `/api/approvals/history?${query}` : '/api/approvals/history';
+  return await requestJson<ApprovalHistoryResponseDto>(path, token, {
+    method: 'GET',
+    ...(signal !== undefined ? { signal } : {}),
+  });
 }
 
 export function parseSseFrames(rawText: string): OutboxEventDto[] {

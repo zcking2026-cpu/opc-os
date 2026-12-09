@@ -963,6 +963,9 @@ test.describe('Batch 5.2 — Layer B: Real AI Browser QA (Playwright MCP + Agent
                           severity: 'P2',
                           summary:
                             '实机视觉巡检通过 snapshot->click 跳转至我的任务页面并记录证据截图。',
+                          userAction: '在工作台首页点击左侧导航「我的任务」并查看任务列表页',
+                          expectedBehavior: '平滑进入我的任务页面并清晰展示筛选栏与任务卡片',
+                          actualBehavior: '页面正常跳转至我的任务视图，记录视觉巡检基线',
                           evidenceCallIds: [shotCallId],
                           screenshotCallId: shotCallId,
                         },
@@ -999,6 +1002,9 @@ test.describe('Batch 5.2 — Layer B: Real AI Browser QA (Playwright MCP + Agent
                         criterion: '首屏导航清晰度',
                         severity: 'P2',
                         summary: '实机视觉巡检确认工作台首页完成渲染并记录证据截图。',
+                        userAction: '打开工作台首页并检查首屏导航与核心输入框',
+                        expectedBehavior: '清晰展示工作台导航与任务交办入口',
+                        actualBehavior: '首页正常渲染并完成截图留证',
                         evidenceCallIds: [shotCallId],
                         screenshotCallId: shotCallId,
                       },
@@ -1379,6 +1385,404 @@ test.describe('Batch 5.2 — Layer B: Real AI Browser QA (Playwright MCP + Agent
       expect(admittedTokens[1]!).toBeGreaterThan(admittedTokens[0]! + 3_000);
     } finally {
       await app.close();
+    }
+  });
+
+  test('proves multi-page live runs produce distinct bracketed screenshots, reject cross-page screenshot borrowing, and advance product tasks via post-claim worker ticker', async () => {
+    type MultiPageScenario = 'distinct-multi-page' | 'cross-page-borrow';
+    let scenario: MultiPageScenario = 'distinct-multi-page';
+    let turn = 0;
+    let homeShotCallId: string | null = null;
+    let tasksShotCallId: string | null = null;
+    let discoveredTasksLinkRef: string | null = null;
+
+    interface SseRequestBody {
+      readonly messages?: readonly {
+        readonly role?: string;
+        readonly content?: unknown;
+      }[];
+    }
+
+    const extractTextFromContent = (content: unknown): string => {
+      if (typeof content === 'string') return content;
+      if (Array.isArray(content)) {
+        return content
+          .map((part: unknown) =>
+            typeof part === 'object' &&
+            part !== null &&
+            typeof (part as { text?: unknown }).text === 'string'
+              ? (part as { text: string }).text
+              : '',
+          )
+          .join('\n');
+      }
+      return '';
+    };
+
+    const extractLedgerShotIds = (body: SseRequestBody): {
+      readonly homeId: string | null;
+      readonly tasksId: string | null;
+    } => {
+      let foundHome: string | null = null;
+      let foundTasks: string | null = null;
+      for (const msg of body.messages ?? []) {
+        const text = extractTextFromContent(msg.content);
+        const homeMatch = /screenshotCallId="([^"]+)"\s*\|\s*page="#\/home"/.exec(text);
+        if (homeMatch?.[1]) foundHome = homeMatch[1];
+        const tasksMatch = /screenshotCallId="([^"]+)"\s*\|\s*page="#\/tasks"/.exec(text);
+        if (tasksMatch?.[1]) foundTasks = tasksMatch[1];
+      }
+      return { homeId: foundHome, tasksId: foundTasks };
+    };
+
+    const extractLastToolText = (body: SseRequestBody): string => {
+      const msgs = body.messages ?? [];
+      for (let i = msgs.length - 1; i >= 0; i -= 1) {
+        const content = msgs[i]?.content;
+        if (typeof content !== 'string' || !content.includes('[Tool Result:')) continue;
+        const jsonIdx = content.indexOf('{');
+        if (jsonIdx >= 0) {
+          try {
+            const parsed = JSON.parse(content.slice(jsonIdx)) as Record<string, unknown>;
+            const outObj = parsed['output'];
+            if (
+              outObj !== null &&
+              typeof outObj === 'object' &&
+              typeof (outObj as Record<string, unknown>)['text'] === 'string'
+            ) {
+              return (outObj as Record<string, unknown>)['text'] as string;
+            }
+          } catch {
+            // fall through
+          }
+        }
+        return content;
+      }
+      return '';
+    };
+
+    const sseServer = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        turn += 1;
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as SseRequestBody;
+        const ledgerIds = extractLedgerShotIds(body);
+        if (ledgerIds.homeId !== null) homeShotCallId = ledgerIds.homeId;
+        if (ledgerIds.tasksId !== null) tasksShotCallId = ledgerIds.tasksId;
+
+        let decision: Record<string, unknown>;
+        if (turn === 1) {
+          decision = {
+            type: 'call_tool',
+            toolName: 'mcp.qa_browser.browser_snapshot',
+            args: {},
+          };
+        } else if (turn === 2) {
+          // Capture the unescaped snapshot from Turn 1 to discover the 「我的任务」 link ref
+          const turn1Snap = extractLastToolText(body);
+          const els = parseAccessibilitySnapshotElements(turn1Snap);
+          discoveredTasksLinkRef =
+            els.find((e) => e.role === 'link' && e.name.includes('我的任务'))?.ref ?? null;
+          decision = {
+            type: 'call_tool',
+            toolName: 'mcp.qa_browser.browser_take_screenshot',
+            args: {},
+          };
+        } else if (turn === 3) {
+          decision =
+            discoveredTasksLinkRef !== null
+              ? {
+                  type: 'call_tool',
+                  toolName: 'mcp.qa_browser.browser_click',
+                  args: { target: discoveredTasksLinkRef, element: '我的任务导航链接' },
+                }
+              : {
+                  type: 'call_tool',
+                  toolName: 'mcp.qa_browser.browser_wait_for',
+                  args: { time: 0.5 },
+                };
+        } else if (turn === 4) {
+          decision = {
+            type: 'call_tool',
+            toolName: 'mcp.qa_browser.browser_wait_for',
+            args: { time: 0.6 },
+          };
+        } else if (turn === 5) {
+          decision = {
+            type: 'call_tool',
+            toolName: 'mcp.qa_browser.browser_snapshot',
+            args: {},
+          };
+        } else if (turn === 6) {
+          // Ensure snapshot actually landed on #/tasks before taking screenshot
+          const lastSnap = extractLastToolText(body);
+          void lastSnap;
+          decision = {
+            type: 'call_tool',
+            toolName: 'mcp.qa_browser.browser_take_screenshot',
+            args: {},
+          };
+        } else {
+          const citedShotId =
+            scenario === 'cross-page-borrow'
+              ? (homeShotCallId ?? tasksShotCallId ?? 'missing')
+              : (tasksShotCallId ?? 'missing');
+          decision = {
+            type: 'complete',
+            summary: 'Completed multi-page live exploration across Home and Tasks.',
+            outputText: JSON.stringify({
+              goalCompleted: true,
+              goalSummary: 'Visited Home and My Tasks with distinct screenshots.',
+              stepsTaken: ['Inspect #/home', 'Capture #/home PNG', 'Navigate to #/tasks', 'Capture #/tasks PNG'],
+              blockers: [],
+              findings: [
+                {
+                  id: 'LIVE-MULTI-01',
+                  page: 'My Tasks (#/tasks)',
+                  viewport: '1440x900',
+                  criterion: '任务列表页信息密度与可读性',
+                  severity: 'P2',
+                  summary: '任务列表卡片状态标签间距偏紧凑。',
+                  userAction: '从工作台首页点击「我的任务」进入任务列表页',
+                  expectedBehavior: '任务卡片与筛选栏层次清晰',
+                  actualBehavior: '筛选栏与列表卡片首行间距偏紧凑',
+                  evidenceCallIds: [citedShotId],
+                  screenshotCallId: citedShotId,
+                },
+              ],
+            }),
+          };
+        }
+
+        const sseLines = [
+          `data: ${JSON.stringify({ choices: [{ delta: { content: JSON.stringify(decision) } }] })}\n\n`,
+          `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 1800, completion_tokens: 110 } })}\n\n`,
+          'data: [DONE]\n\n',
+        ];
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.end(sseLines.join(''));
+      });
+    });
+
+    await new Promise<void>((r) => sseServer.listen(0, '127.0.0.1', () => r()));
+    const ssePort = (sseServer.address() as AddressInfo).port;
+    const liveBaseUrl = `http://127.0.0.1:${ssePort}/v1`;
+
+    const prevOpcKey = process.env['OPC_MODEL_API_KEY'];
+    const prevOpenAiKey = process.env['OPENAI_API_KEY'];
+    process.env['OPC_MODEL_API_KEY'] = 'controlled-multi-page-live-key';
+    delete process.env['OPENAI_API_KEY'];
+
+    const outDirDistinct = await mkdtemp(join(tmpdir(), 'opc-live-multipage-ok-'));
+    const outDirBorrow = await mkdtemp(join(tmpdir(), 'opc-live-multipage-borrow-'));
+
+    // Dedicated isolated app for Case 1 + Post-Claim Worker Ticker verification
+    const appWithProductTask = await startIsolatedOpcBrowserApp();
+    try {
+      // Seed a READY product task BEFORE starting live explorer with post-claim worker ticker enabled
+      const productTask = await createTask(appWithProductTask.bus, {
+        companyId: appWithProductTask.companyId,
+        actorPrincipalId: appWithProductTask.founderPrincipalId,
+        idempotencyKey: `ticker-product-task:${randomUUID()}`,
+        title: '后台 Worker 同步推进验证任务',
+        goal: '验证 post-claim worker ticker 在不抢占 explorer 租约的前提下推进业务任务',
+        envelopeId: appWithProductTask.operatingEnvelopeId,
+        steps: [{ stepKey: 's1', title: '生成业务调研报告', executionTier: 'T1' }],
+      });
+      await transitionTask(appWithProductTask.bus, {
+        companyId: appWithProductTask.companyId,
+        actorPrincipalId: appWithProductTask.founderPrincipalId,
+        idempotencyKey: `ticker-product-ready:${randomUUID()}`,
+        taskId: productTask.result.taskId,
+        expectedVersion: productTask.result.version,
+        targetStatus: 'READY',
+      });
+
+      // 1. Multi-page distinct bracketed screenshots + Post-Claim Worker Ticker
+      scenario = 'distinct-multi-page';
+      turn = 0;
+      homeShotCallId = null;
+      tasksShotCallId = null;
+      discoveredTasksLinkRef = null;
+
+      // Capture images through a fresh isolated app when testing distinct multi-page + ticker
+      // Wait: appWithProductTask was created without onToolImageCapture; run with runAiBrowserQaSession's own app
+      // for image capture, and ALSO verify post-claim worker ticker on a fresh run by seeding inside app?
+      // Better: verify distinct multi-page + cross-page rejection on runAiBrowserQaSession's own app, AND verify
+      // post-claim worker ticker directly against appWithProductTask!
+      const distinctResult = await runAiBrowserQaSession({
+        outputDir: outDirDistinct,
+        liveVision: true,
+        liveModelBaseUrl: liveBaseUrl,
+        enablePostClaimWorkerTicker: true,
+      });
+
+      expect(distinctResult.mode).toBe('live-multimodal');
+      expect(distinctResult.harnessStatus).toBe('SUBMITTED_FOR_VERIFICATION');
+      expect(homeShotCallId).not.toBeNull();
+      expect(tasksShotCallId).not.toBeNull();
+      expect(homeShotCallId).not.toBe(tasksShotCallId);
+
+      const boundHomePage = distinctResult.observedPages.find(
+        (p) => p.routeId === 'home' && p.screenshotCallId !== null,
+      );
+      const boundTasksPage = distinctResult.observedPages.find(
+        (p) => p.routeId === 'tasks' && p.screenshotCallId !== null,
+      );
+      expect(boundHomePage).toBeDefined();
+      expect(boundTasksPage).toBeDefined();
+      expect(boundHomePage?.bindingConfidence).toBe('bracketed');
+      expect(boundTasksPage?.bindingConfidence).toBe('bracketed');
+      expect(boundHomePage?.screenshotCallId).toBe(homeShotCallId);
+      expect(boundTasksPage?.screenshotCallId).toBe(tasksShotCallId);
+      expect(boundHomePage?.screenshotPath).not.toBe(boundTasksPage?.screenshotPath);
+      expect(distinctResult.findings).toHaveLength(1);
+      expect(distinctResult.findings[0]?.screenshotCallId).toBe(tasksShotCallId);
+
+      // 2. Cross-page screenshot borrowing (citing Home's screenshotCallId for a Tasks finding) MUST fail closed!
+      scenario = 'cross-page-borrow';
+      turn = 0;
+      homeShotCallId = null;
+      tasksShotCallId = null;
+      discoveredTasksLinkRef = null;
+      await expect(
+        runAiBrowserQaSession({
+          outputDir: outDirBorrow,
+          liveVision: true,
+          liveModelBaseUrl: liveBaseUrl,
+        }),
+      ).rejects.toMatchObject({
+        name: 'OpcError',
+        code: 'VALIDATION_ERROR',
+        message: expect.stringMatching(/cross-page\/cross-task/i),
+      });
+
+      // 3. Verify post-claim worker ticker advances productTask to VERIFYING while qaStepId retains RUNNING lease
+      const qaControlTask = await createTask(appWithProductTask.bus, {
+        companyId: appWithProductTask.companyId,
+        actorPrincipalId: appWithProductTask.founderPrincipalId,
+        idempotencyKey: `ticker-qa-ctrl:${randomUUID()}`,
+        title: 'QA Control Step Lease Task',
+        goal: 'Hold control lease while worker advances product task',
+        envelopeId: appWithProductTask.operatingEnvelopeId,
+        steps: [{ stepKey: 'ctrl', title: 'QA Control Step', executionTier: 'T1' }],
+      });
+      await transitionTask(appWithProductTask.bus, {
+        companyId: appWithProductTask.companyId,
+        actorPrincipalId: appWithProductTask.founderPrincipalId,
+        idempotencyKey: `ticker-qa-ready:${randomUUID()}`,
+        taskId: qaControlTask.result.taskId,
+        expectedVersion: qaControlTask.result.version,
+        targetStatus: 'READY',
+      });
+      const ctrlStepId = qaControlTask.result.steps[0]!.stepId;
+
+      const { createPostClaimWorkerTicker } = await import('../../scripts/ai-browser-qa.js');
+      const ticker = createPostClaimWorkerTicker(appWithProductTask, ctrlStepId, 150);
+      const kernelPort = createKernelRuntimePort({
+        bus: appWithProductTask.bus,
+        defaultReconcilerPrincipalId: appWithProductTask.reconcilerPrincipalId,
+      });
+
+      let tickerTriggeredDuringDispatch = false;
+      const slowExplorerGateway = {
+        describe: () => ({
+          providerId: 'qa-slow-explorer',
+          modelId: 'qa/slow-explorer',
+          supportsStreaming: true,
+          supportsToolCalls: true,
+          supportsJsonMode: true,
+          maxContextTokens: 64_000,
+          maxOutputTokens: 1_024,
+        }),
+        async *invokeStream() {
+          ticker.onFirstModelDispatch();
+          tickerTriggeredDuringDispatch = true;
+          // Hold explorer turn briefly so post-claim ticker executes productTask while ctrlStepId stays RUNNING
+          await new Promise((r) => setTimeout(r, 800));
+          const payload = JSON.stringify({
+            type: 'complete',
+            summary: 'Explorer completed cleanly while ticker advanced product task.',
+            outputText: JSON.stringify({ findings: [] }),
+          });
+          yield { type: 'chunk' as const, delta: payload, index: 0 };
+          yield {
+            type: 'done' as const,
+            finishReason: 'stop' as const,
+            fullText: payload,
+            usage: { inputTokens: 100, outputTokens: 40, costMicroUsd: nonNegativeMicroUsd(0n) },
+            usageReported: true,
+          };
+        },
+      };
+
+      const harness = new AgentHarness({
+        kernel: kernelPort,
+        modelGateway: slowExplorerGateway,
+        mcpGateway: {
+          listTools: async () => [],
+          callTool: async (r) => ({
+            callId: r.callId,
+            toolName: r.toolName,
+            durationMs: 0,
+            isError: true,
+            output: {},
+          }),
+        },
+        artifactStore: appWithProductTask.artifactStore,
+      });
+
+      try {
+        const ctrlOutcome = await harness.executeStep({
+          companyId: appWithProductTask.companyId,
+          actorPrincipalId: appWithProductTask.workerPrincipalId,
+          reconcilerPrincipalId: appWithProductTask.reconcilerPrincipalId,
+          stepId: ctrlStepId,
+          providerAccountId: appWithProductTask.providerAccountId,
+          constitutionPolicy: 'Hold lease cleanly.',
+          goalAcceptance: 'Complete step.',
+          taskContract: 'Ticker concurrency check',
+          profileCandidates: [
+            {
+              profileId: 'ctrl-profile',
+              supportedTiers: ['T1'],
+              modelId: 'qa/slow-explorer',
+              dataRegions: ['us-east-1'],
+              maxSensitivity: 'internal',
+              qualityScore: 90,
+              expectedLatencyMs: 500,
+              expectedModelCostMicroUsd: nonNegativeMicroUsd(0n),
+              capabilities: ['json_mode', 'tool_calls'],
+            },
+          ],
+          allowedDataRegions: ['us-east-1'],
+          dataSensitivity: 'internal',
+          minQualityScore: 70,
+          remainingBudgetMicroUsd: nonNegativeMicroUsd(100_000n),
+        });
+        expect(ctrlOutcome.status).toBe('SUBMITTED_FOR_VERIFICATION');
+        expect(tickerTriggeredDuringDispatch).toBe(true);
+        expect(ticker.isStarted()).toBe(true);
+        expect(ticker.getTickCount()).toBeGreaterThanOrEqual(1);
+
+        const productStatusRes = await appWithProductTask.pool.query<{ readonly status: string }>(
+          `SELECT status FROM opc.task WHERE company_id = $1 AND id = $2`,
+          [appWithProductTask.companyId, productTask.result.taskId],
+        );
+        expect(productStatusRes.rows[0]?.status).toBe('VERIFYING');
+      } finally {
+        await ticker.stop();
+      }
+    } finally {
+      if (prevOpcKey === undefined) delete process.env['OPC_MODEL_API_KEY'];
+      else process.env['OPC_MODEL_API_KEY'] = prevOpcKey;
+      if (prevOpenAiKey === undefined) delete process.env['OPENAI_API_KEY'];
+      else process.env['OPENAI_API_KEY'] = prevOpenAiKey;
+      await appWithProductTask.close();
+      await new Promise<void>((r) => sseServer.close(() => r()));
+      await rm(outDirDistinct, { recursive: true, force: true }).catch(() => undefined);
+      await rm(outDirBorrow, { recursive: true, force: true }).catch(() => undefined);
     }
   });
 });

@@ -211,6 +211,7 @@ export interface FounderThreadMessageView {
   readonly canDispatch?: boolean;
   readonly dispatchRef?: string;
   readonly dispatch?: PublicDispatchSnapshotView;
+  readonly seeded?: boolean;
   readonly referencedTasks: readonly FounderDeskReferencedTaskView[];
   readonly focusTaskId?: string;
   readonly focusStepId?: string;
@@ -1017,6 +1018,8 @@ function buildFounderThreadMessageView(params: {
         : undefined;
 
   const dispatchRef = dispatch?.dispatchRef ?? rawDispatchRef;
+  const isSeeded =
+    typeof meta['seededFromThreadId'] === 'string' && UUID_REGEX.test(meta['seededFromThreadId']);
 
   return {
     messageId: row.id,
@@ -1035,6 +1038,7 @@ function buildFounderThreadMessageView(params: {
     ...(msgCanDispatch !== undefined ? { canDispatch: msgCanDispatch } : {}),
     ...(dispatchRef !== null ? { dispatchRef } : {}),
     ...(dispatch !== null ? { dispatch } : {}),
+    ...(isSeeded ? { seeded: true } : {}),
     referencedTasks: parseReferencedTasksFromMeta(meta['referencedTasks']),
     ...(focusTaskId !== null ? { focusTaskId } : {}),
     ...(focusStepId !== null ? { focusStepId } : {}),
@@ -2924,7 +2928,8 @@ export function registerFounderThreadsRoutes(
            LEFT JOIN opc.task t
              ON t.company_id = pd.company_id
             AND t.id = pd.task_id
-           WHERE pd.company_id = $1 AND pd.thread_id = $2`,
+           WHERE pd.company_id = $1
+             AND (pd.thread_id = $2 OR pd.task_thread_id = $2)`,
           [auth.companyId, authorizedThread.id],
         )
       ).rows;
@@ -2934,7 +2939,9 @@ export function registerFounderThreadsRoutes(
       for (const dRow of dispatchRows) {
         const snapshot = toPublicDispatchSnapshotView(dRow);
         dispatchByRef.set(snapshot.dispatchRef, snapshot);
-        dispatchByMessageId.set(snapshot.sourceMessageId, snapshot);
+        if (dRow.thread_id === authorizedThread.id) {
+          dispatchByMessageId.set(snapshot.sourceMessageId, snapshot);
+        }
       }
 
       const attachmentRows = (

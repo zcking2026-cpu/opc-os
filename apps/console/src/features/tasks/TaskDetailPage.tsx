@@ -120,6 +120,22 @@ function isCompanyStoppedError(err: unknown): boolean {
   return err instanceof OpcApiError && err.code === 'COMPANY_STOPPED';
 }
 
+function formatPriorityLabel(priority: number): string {
+  if (priority >= 3) {
+    return `紧急 (优先级 ${priority})`;
+  }
+  if (priority === 2) {
+    return '高 (优先级 2)';
+  }
+  if (priority === 1) {
+    return '较高 (优先级 1)';
+  }
+  if (priority === 0) {
+    return '常规 (默认)';
+  }
+  return `低 (优先级 ${priority})`;
+}
+
 function formatDateTime(iso: string | null | undefined): string {
   if (!iso) {
     return '—';
@@ -785,6 +801,8 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
   const lastForcedEntryKeyRef = useRef<string>('');
   const activeTaskLoadCountRef = useRef<{ key: string; count: number }>({ key: '', count: 0 });
   const mutationAbortRef = useRef<AbortController | null>(null);
+  const timelineSectionRef = useRef<HTMLElement | null>(null);
+  const firstVerifyingStepRef = useRef<HTMLLIElement | null>(null);
 
   const currentTargetKey = resolvedTaskId.length > 0 ? `${sessionGen}::${resolvedTaskId}` : '';
   const isRevalidating =
@@ -1100,6 +1118,15 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
     (deliverables?.canCompleteTask === true ||
       effectiveStatus === 'VERIFYING' ||
       (progress.totalActiveSteps > 0 && progress.completedSteps === progress.totalActiveSteps));
+
+  const hasPendingReviewDeliverable =
+    !isTerminal &&
+    (effectiveStatus === 'VERIFYING' || progress.verifyingSteps > 0) &&
+    (progress.verifyingSteps > 0 ||
+      (deliverables?.steps.some(
+        (s) => s.status.toUpperCase() === 'VERIFYING' || s.reviewStatus === 'PENDING_REVIEW',
+      ) ??
+        false));
 
   const canStartTask = effectiveStatus === 'DRAFT';
   const canPauseTask = !isTerminal && effectiveStatus !== 'DRAFT' && !effectivePaused;
@@ -1989,6 +2016,10 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
     const activeStepsFromDeliverables = deliverables?.steps ?? [];
 
     if (activeStepsFromDeliverables.length > 0) {
+      const firstVerifyingStepId =
+        activeStepsFromDeliverables.find(
+          (s) => s.status.toUpperCase() === 'VERIFYING' || s.reviewStatus === 'PENDING_REVIEW',
+        )?.stepId ?? null;
       return activeStepsFromDeliverables.map((step, idx) => {
         const taskStep = taskStepsById.get(step.stepId);
         const statusDisplay = getStepStatusDisplay({
@@ -2000,8 +2031,10 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
         const isVerifying = upperStatus === 'VERIFYING' || step.reviewStatus === 'PENDING_REVIEW';
         const isActiveRunning =
           statusDisplay.active === true || upperStatus === 'RUNNING' || upperStatus === 'ACTIVE';
-        const isBlockedOrFailed =
-          upperStatus === 'BLOCKED' || upperStatus === 'FAILED' || upperStatus === 'LOST';
+        const isFailedStep =
+          upperStatus === 'FAILED' || upperStatus === 'LOST' || step.reviewStatus === 'FAILED';
+        const isCancelledStep = upperStatus === 'CANCELLED' || upperStatus === 'CANCELLING';
+        const isBlockedOrFailed = upperStatus === 'BLOCKED' || isFailedStep;
 
         const executorRole = step.diagnostics?.executorRole?.trim() || null;
         const capabilityLabel = formatCapabilityDisplay(taskStep?.capabilityRef);
@@ -2015,12 +2048,27 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
         const hasDeliverableText =
           step.deliverableText !== null && step.deliverableText.trim().length > 0;
         const hasAnyOutput = hasDeliverableText || stepMedia.length > 0;
-        const sanitizedBlocker = sanitizeBlockedReasonForUser(
-          step.blockedNextAction ?? taskStep?.blockedReason ?? null,
-        );
+        const failureReasonFromNotes = isFailedStep
+          ? sanitizeNarrativeText(step.verificationNotes)
+          : null;
+        const sanitizedBlocker =
+          failureReasonFromNotes ??
+          sanitizeBlockedReasonForUser(
+            step.blockedNextAction ?? taskStep?.blockedReason ?? null,
+          );
 
         const metaParts: string[] = [];
-        if (step.submittedAtIso) {
+        if (isFailedStep) {
+          if (step.verificationVerdict === 'FAIL' && step.verifiedAtIso) {
+            metaParts.push(`失败于 ${formatRelativeTime(step.verifiedAtIso)}`);
+          } else if (step.submittedAtIso) {
+            metaParts.push(`记录于 ${formatRelativeTime(step.submittedAtIso)}`);
+          }
+        } else if (isCancelledStep && !hasDeliverableText) {
+          if (step.submittedAtIso) {
+            metaParts.push(`记录于 ${formatRelativeTime(step.submittedAtIso)}`);
+          }
+        } else if (step.submittedAtIso) {
           metaParts.push(`交付于 ${formatRelativeTime(step.submittedAtIso)}`);
         }
         if (step.planVersion !== undefined && step.planVersion > 1) {
@@ -2043,6 +2091,12 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
         const retryUnavailable = step.retriesExhausted && !step.canRetry;
 
         const textDeliverableItem = deliverableSummaries.find((d) => d.id === `text:${step.stepId}`);
+        const stageSummary =
+          isFailedStep &&
+          failureReasonFromNotes !== null &&
+          (step.summary === null || step.summary.includes('等待复核判定'))
+            ? null
+            : step.summary;
 
         return {
           id: step.stepId,
@@ -2051,9 +2105,10 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
           statusLabel: statusDisplay.userLabel,
           statusTone: statusDisplay.tone,
           active: statusDisplay.active === true,
+          ...(step.stepId === firstVerifyingStepId ? { itemRef: firstVerifyingStepRef } : {}),
           assigneeName: executorRole ?? (upperStatus === 'DRAFT' || upperStatus === 'READY' ? null : 'AI 执行专员'),
           assigneeRole: executorRole !== null ? 'AI 专员' : null,
-          summary: step.summary,
+          summary: stageSummary,
           metaText: metaParts.length > 0 ? metaParts.join(' · ') : null,
           blockedReason: sanitizedBlocker,
           defaultExpanded:
@@ -2187,7 +2242,11 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
                     {formatUnavailableDeliverableMessage(step.deliverableUnavailableReason)}
                   </p>
                 ) : !hasAnyOutput ? (
-                  <p className="td-muted-note">该阶段暂未产出正文成果，完成后将自动展示在这里。</p>
+                  <p className="td-muted-note">
+                    {isFailedStep
+                      ? '该阶段执行失败，暂未产出正文成果；可点击「提出修改意见」或「进入 AI 对话协作」调整方案或重新发起。'
+                      : '该阶段暂未产出正文成果，完成后将自动展示在这里。'}
+                  </p>
                 ) : null}
 
                 {stepMedia.length > 0 && (
@@ -2282,15 +2341,17 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
                 </div>
               )}
 
-              {/* Prior verification notes */}
-              {step.verificationNotes && step.verificationNotes.trim().length > 0 && (
-                <div className="td-stage-block">
-                  <span className="td-section-kicker">历史验收备注</span>
-                  <div className="td-source-item">
-                    <span className="td-source-excerpt">{step.verificationNotes}</span>
+              {/* Prior verification notes (omit redundant duplicate when already surfaced as failed step blocker) */}
+              {step.verificationNotes &&
+                step.verificationNotes.trim().length > 0 &&
+                !(isFailedStep && failureReasonFromNotes !== null) && (
+                  <div className="td-stage-block">
+                    <span className="td-section-kicker">历史验收备注</span>
+                    <div className="td-source-item">
+                      <span className="td-source-excerpt">{step.verificationNotes}</span>
+                    </div>
                   </div>
-                </div>
-              )}
+                )}
 
               {/* Step Verification Notice (success / conflict / error) */}
               {stepVerifyNotice !== undefined && (
@@ -2382,6 +2443,8 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
 
     // Fallback when TaskDetailDto/overview TaskDto is available before deliverables finish loading
     const fallbackActiveSteps = (task?.steps ?? []).filter((s) => s.inActivePlan !== false);
+    const firstFallbackVerifyingStepId =
+      fallbackActiveSteps.find((s) => s.status.toUpperCase() === 'VERIFYING')?.stepId ?? null;
     return fallbackActiveSteps.map((step, idx) => {
       const statusDisplay = getStepStatusDisplay({
         status: step.status,
@@ -2397,6 +2460,9 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
         statusLabel: statusDisplay.userLabel,
         statusTone: statusDisplay.tone,
         active: statusDisplay.active === true,
+        ...(step.stepId === firstFallbackVerifyingStepId
+          ? { itemRef: firstVerifyingStepRef }
+          : {}),
         assigneeName:
           step.status.toUpperCase() === 'DRAFT' || step.status.toUpperCase() === 'READY'
             ? null
@@ -2540,6 +2606,45 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
   );
   const sanitizedWaitingReason = sanitizeNarrativeText(deliverables?.waitingReason ?? null);
   const statusNarrative = deliverables?.statusNarrative ?? null;
+
+  const failedStepFailureDetails: string[] = [];
+  const seenFailureDetails = new Set<string>();
+  for (const step of deliverables?.steps ?? []) {
+    const upper = step.status.toUpperCase();
+    const isFailedOrBlocked =
+      upper === 'FAILED' ||
+      upper === 'LOST' ||
+      upper === 'BLOCKED' ||
+      step.reviewStatus === 'FAILED';
+    if (!isFailedOrBlocked) {
+      continue;
+    }
+    const taskStep = taskStepsById.get(step.stepId);
+    const concreteReason =
+      (upper === 'FAILED' || upper === 'LOST' || step.reviewStatus === 'FAILED'
+        ? sanitizeNarrativeText(step.verificationNotes)
+        : null) ??
+      sanitizeBlockedReasonForUser(step.blockedNextAction ?? taskStep?.blockedReason ?? null);
+    if (concreteReason !== null && !seenFailureDetails.has(concreteReason)) {
+      seenFailureDetails.add(concreteReason);
+      failedStepFailureDetails.push(
+        step.title.trim().length > 0 ? `${step.title}：${concreteReason}` : concreteReason,
+      );
+    }
+  }
+  const hasFailedStepsFlag =
+    deliverables?.hasFailedSteps === true ||
+    effectiveStatus === 'FAILED' ||
+    failedStepFailureDetails.length > 0;
+  const effectiveNarrativeBlocked =
+    failedStepFailureDetails.length > 0
+      ? failedStepFailureDetails.join('；')
+      : sanitizeBlockedReasonForUser(statusNarrative?.blockedSummary ?? null);
+  const rawNarrativeNext = sanitizeNarrativeText(statusNarrative?.nextSummary ?? null);
+  const effectiveNarrativeNext =
+    hasFailedStepsFlag && (rawNarrativeNext === null || rawNarrativeNext.includes('左侧对话台'))
+      ? '可点击「进入 AI 对话协作」或步骤上的「提出修改意见」调整方案或重新发起。'
+      : (rawNarrativeNext ?? '系统正在自动协调推进');
 
   return (
     <div className="task-detail-page">
@@ -2705,10 +2810,12 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
         {progress.totalActiveSteps > 0 && progress.percent !== null && (
           <Progress
             value={progress.percent}
-            label="执行进度"
-            detail={`已完成 ${progress.completedSteps} / ${progress.totalActiveSteps} 个执行阶段${
-              progress.verifyingSteps > 0 ? ` · ${progress.verifyingSteps} 个待验收` : ''
-            }`}
+            label={progress.verifyingSteps > 0 ? '验收进度' : '执行进度'}
+            detail={
+              progress.verifyingSteps > 0
+                ? `已验收通过 ${progress.completedSteps} / ${progress.totalActiveSteps} 个执行阶段 · ${progress.verifyingSteps} 个已产出待验收`
+                : `已完成 ${progress.completedSteps} / ${progress.totalActiveSteps} 个执行阶段`
+            }
             tone={taskStatusDisplay.tone}
             size="md"
           />
@@ -2747,7 +2854,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
               {task?.completedAt
                 ? formatDateTime(task.completedAt)
                 : task !== null
-                  ? `P${task.priority}`
+                  ? formatPriorityLabel(task.priority)
                   : '—'}
             </span>
           </div>
@@ -2806,6 +2913,21 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
                 onClick={() => void handlePauseOrResume('resume')}
               >
                 恢复执行
+              </Button>
+            )}
+
+            {hasPendingReviewDeliverable && (
+              <Button
+                variant="primary"
+                size="md"
+                onClick={() => {
+                  (firstVerifyingStepRef.current ?? timelineSectionRef.current)?.scrollIntoView({
+                    behavior: 'smooth',
+                    block: 'start',
+                  });
+                }}
+              >
+                核对待验收成果
               </Button>
             )}
 
@@ -2949,23 +3071,18 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
 
               <div
                 className={`td-narrative-item${
-                  statusNarrative.blockedSummary &&
-                  statusNarrative.blockedSummary.trim().length > 0
-                    ? ' td-narrative-item--blocked'
-                    : ''
+                  effectiveNarrativeBlocked !== null ? ' td-narrative-item--blocked' : ''
                 }`}
               >
                 <span className="td-narrative-label">当前卡点</span>
                 <span className="td-narrative-text">
-                  {sanitizeBlockedReasonForUser(statusNarrative.blockedSummary) ?? '暂无卡点'}
+                  {effectiveNarrativeBlocked ?? '暂无卡点'}
                 </span>
               </div>
 
               <div className="td-narrative-item">
                 <span className="td-narrative-label">下一步</span>
-                <span className="td-narrative-text">
-                  {sanitizeNarrativeText(statusNarrative.nextSummary) ?? '系统正在自动协调推进'}
-                </span>
+                <span className="td-narrative-text">{effectiveNarrativeNext}</span>
               </div>
             </div>
           )}
@@ -3218,7 +3335,7 @@ export function TaskDetailPage({ taskId: propTaskId }: TaskDetailPageProps) {
       )}
 
       {/* ── Middle: 动态执行时间线 ── */}
-      <section className="td-card" aria-label="动态执行时间线">
+      <section ref={timelineSectionRef} className="td-card" aria-label="动态执行时间线">
         <div className="td-section-header">
           <h2 className="td-section-title">执行时间线</h2>
           <span className="td-section-meta">

@@ -21,7 +21,7 @@ export type OpsCategory =
   | 'system'
   | 'design-system';
 
-export type ApprovalsTab = 'actions' | 'verifications' | 'clarifications';
+export type ApprovalsTab = 'actions' | 'verifications' | 'clarifications' | 'history';
 
 export type WorkspaceRoute =
   | { readonly space: 'workspace'; readonly page: 'home' }
@@ -78,6 +78,7 @@ export const APPROVALS_TABS: readonly ApprovalsTab[] = [
   'actions',
   'verifications',
   'clarifications',
+  'history',
 ] as const;
 
 export const MY_TASK_FILTER_BUCKETS: readonly MyTaskFilterBucket[] = [

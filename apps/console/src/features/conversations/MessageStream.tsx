@@ -17,6 +17,7 @@ import {
 } from '../../design-system/components';
 import {
   COMPLETED_TASK_QUICK_STARTERS,
+  INTENSITY_LABELS,
   QUICK_STARTERS,
   formatChineseTime,
   type AppliedReplanState,
@@ -31,6 +32,12 @@ import { MediaAttachmentCard } from './MediaAttachmentCard';
 import { StructuredTurnCards, type FillReviewTarget } from './StructuredTurnCards';
 
 const NEAR_BOTTOM_THRESHOLD_PX = 96;
+
+const ACTIVE_TASK_QUICK_STARTERS: readonly string[] = [
+  '修改或补充当前任务要求',
+  '查看当前任务进展与交付',
+  '调整当前任务的执行步骤',
+];
 
 export interface MessageStreamProps {
   readonly session: SessionIdentityDto | null;
@@ -203,7 +210,15 @@ export function MessageStream({
     }
   }, [activeThread?.threadId, chatTurns, scrollToBottom, sendingChat]);
 
-  const starterChips = isCompletedTaskThread ? COMPLETED_TASK_QUICK_STARTERS : QUICK_STARTERS;
+  const boundTaskId =
+    (activeThread?.kind === 'task' && activeThread.taskId !== null ? activeThread.taskId : null) ??
+    activeTaskId;
+  const isTaskLinkedThread = activeThread?.kind === 'task' || boundTaskId !== null;
+  const starterChips = isCompletedTaskThread
+    ? COMPLETED_TASK_QUICK_STARTERS
+    : isTaskLinkedThread
+      ? ACTIVE_TASK_QUICK_STARTERS
+      : QUICK_STARTERS;
   const userName = session?.principalName?.trim() || '我';
 
   return (
@@ -307,6 +322,64 @@ export function MessageStream({
                 turn.optimisticPending === true &&
                 activePendingSends.some((p) => p.optimisticTurnId === turn.id);
 
+              const hasTurnProposal =
+                turn.proposalId !== undefined &&
+                (turn.draft !== undefined || turn.dispatch !== undefined);
+              const isAlreadyDispatched = turn.dispatch?.phase === 'DISPATCHED';
+              const isBoundTaskDispatchedProposal =
+                boundTaskId !== null &&
+                isAlreadyDispatched &&
+                (turn.dispatch?.taskId === null ||
+                  turn.dispatch?.taskId === undefined ||
+                  turn.dispatch.taskId === boundTaskId);
+              const launchedTaskId = isBoundTaskDispatchedProposal
+                ? (turn.dispatch?.taskId ?? boundTaskId)
+                : null;
+              const renderConfirmedProposalReadonly =
+                !isUser &&
+                hasTurnProposal &&
+                isBoundTaskDispatchedProposal &&
+                launchedTaskId !== null;
+              const renderHistoricalDraftReadonly =
+                !isUser &&
+                hasTurnProposal &&
+                boundTaskId !== null &&
+                turn.dispatch === undefined &&
+                turn.seeded === true;
+              const renderReadonlyProposalCard =
+                renderConfirmedProposalReadonly || renderHistoricalDraftReadonly;
+
+              const {
+                proposalId: _omitProposalId,
+                draft: _omitDraft,
+                dispatch: _omitDispatch,
+                capabilityBlockers: _omitBlockers,
+                ...turnWithoutProposal
+              } = turn;
+              const structuredTurn: ChatTurnItem = renderReadonlyProposalCard
+                ? turnWithoutProposal
+                : turn;
+
+              const confirmedTitle =
+                turn.dispatch?.publicProposal.title ??
+                turn.draft?.title ??
+                activeThread?.title ??
+                '已启动任务';
+              const confirmedGoal = turn.dispatch?.publicProposal.goal ?? turn.draft?.goal ?? '';
+              const confirmedIntensity =
+                turn.dispatch?.publicProposal.intensity ?? turn.draft?.intensity ?? 'standard';
+              const confirmedCriteria =
+                turn.dispatch !== undefined
+                  ? turn.dispatch.publicProposal.acceptanceCriteria
+                  : (turn.draft?.acceptanceCriteriaText ?? '')
+                      .split(/\r?\n/)
+                      .map((line) => line.trim())
+                      .filter((line) => line.length > 0);
+              const confirmedSteps =
+                turn.dispatch !== undefined
+                  ? turn.dispatch.publicProposal.steps
+                  : (turn.draft?.steps ?? []);
+
               return (
                 <article
                   key={turn.id}
@@ -355,9 +428,96 @@ export function MessageStream({
                       )}
                     </div>
 
+                    {renderReadonlyProposalCard && (
+                      <div className="conv-structured-stack">
+                        <div
+                          className="conv-card conv-proposal-card"
+                          role="region"
+                          aria-label={
+                            renderConfirmedProposalReadonly
+                              ? '已确认的任务执行方案'
+                              : '历史任务方案草案（未启动）'
+                          }
+                        >
+                          <div className="conv-card-head">
+                            <div className="conv-card-head-left">
+                              <Badge tone="primary" size="sm">
+                                任务执行方案
+                              </Badge>
+                              {turn.dispatch !== undefined && turn.dispatch.attachmentIds.length > 0 && (
+                                <Badge tone="neutral" size="sm">
+                                  已附带 {turn.dispatch.attachmentIds.length} 个素材
+                                </Badge>
+                              )}
+                            </div>
+                            {renderConfirmedProposalReadonly ? (
+                              <Badge tone="success" size="sm" dot>
+                                已确认并启动
+                              </Badge>
+                            ) : (
+                              <Badge tone="neutral" size="sm">
+                                历史草案 · 未启动
+                              </Badge>
+                            )}
+                          </div>
+
+                          <div className="conv-proposal-readonly">
+                            <div className="conv-meta-block">
+                              <div className="conv-detail-label">任务名称</div>
+                              <div className="conv-card-title">{confirmedTitle}</div>
+                            </div>
+                            {confirmedGoal.trim().length > 0 && (
+                              <div className="conv-meta-block">
+                                <div className="conv-detail-label">核心目标</div>
+                                <div className="conv-detail-value">{confirmedGoal}</div>
+                              </div>
+                            )}
+                            <div className="conv-meta-block">
+                              <div className="conv-detail-label">执行强度</div>
+                              <div className="conv-detail-value">
+                                {INTENSITY_LABELS[confirmedIntensity]}
+                              </div>
+                            </div>
+                            {confirmedCriteria.length > 0 && (
+                              <div className="conv-meta-block">
+                                <div className="conv-detail-label">验收标准</div>
+                                <ul className="conv-plain-list">
+                                  {confirmedCriteria.map((item, idx) => (
+                                    <li key={`${turn.id}-confirmed-ac-${idx}`}>{item}</li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+                            {confirmedSteps.length > 0 && (
+                              <div className="conv-meta-block">
+                                <div className="conv-detail-label">执行步骤</div>
+                                <ol className="conv-ordered-list">
+                                  {confirmedSteps.map((step, idx) => (
+                                    <li key={`${turn.id}-confirmed-step-${idx}`}>{step.title}</li>
+                                  ))}
+                                </ol>
+                              </div>
+                            )}
+
+                            {renderConfirmedProposalReadonly && launchedTaskId !== null && (
+                              <div className="conv-card-actions">
+                                <Button
+                                  variant="secondary"
+                                  size="sm"
+                                  onClick={() => onOpenTaskDetail(launchedTaskId)}
+                                >
+                                  查看任务详情
+                                </Button>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
                     {!isUser && (
                       <StructuredTurnCards
-                        turn={turn}
+                        turn={structuredTurn}
                         session={session}
                         activeThread={activeThread}
                         activeTaskId={activeTaskId}

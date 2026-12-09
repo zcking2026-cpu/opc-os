@@ -3,10 +3,14 @@ import type * as React from 'react';
 import {
   answerClarificationApi,
   approvePendingActionByReviewRef,
+  fetchApprovalHistoryApi,
   formatUserFacingError,
   newIdempotencyKey,
   OpcApiError,
   verifyStepApi,
+  type ApprovalHistoryCategory,
+  type ApprovalHistoryItemDto,
+  type ApprovalHistoryResponseDto,
   type OpenClarificationDto,
   type PendingApprovalDto,
   type TaskDeliverableStepUserDto,
@@ -88,6 +92,172 @@ interface PreviewStepTarget {
 interface FeedbackBanner {
   readonly tone: 'success' | 'warning' | 'danger' | 'info';
   readonly text: string;
+  readonly taskId?: string;
+}
+
+type HistoryFilterCategory = 'all' | ApprovalHistoryCategory;
+
+const HISTORY_INITIAL_LIMIT = 50;
+const HISTORY_MAX_LIMIT = 100;
+
+const HISTORY_FILTER_OPTIONS: readonly {
+  readonly id: HistoryFilterCategory;
+  readonly label: string;
+}[] = [
+  { id: 'all', label: '全部' },
+  { id: 'action', label: '外部动作授权' },
+  { id: 'verification', label: '阶段验收' },
+  { id: 'clarification', label: '待澄清答复' },
+] as const;
+
+const RAW_UUID_EXACT_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const RAW_UUID_GLOBAL_RE =
+  /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+
+function sanitizeHistoryTextForUser(value: string | null | undefined): string | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || RAW_UUID_EXACT_RE.test(trimmed)) {
+    return null;
+  }
+  return trimmed.replace(RAW_UUID_GLOBAL_RE, '已脱敏编号');
+}
+
+function mapHistoryCategoryBadge(category: ApprovalHistoryCategory): {
+  readonly label: string;
+  readonly tone: 'primary' | 'info' | 'neutral';
+} {
+  switch (category) {
+    case 'action':
+      return { label: '外部动作授权', tone: 'primary' };
+    case 'verification':
+      return { label: '阶段验收', tone: 'info' };
+    case 'clarification':
+      return { label: '待澄清答复', tone: 'neutral' };
+  }
+}
+
+function mapHistoryOutcomeDisplay(
+  outcome: ApprovalHistoryItemDto['decisionOutcome'],
+): {
+  readonly label: string;
+  readonly tone: 'success' | 'warning' | 'danger' | 'info' | 'neutral';
+  readonly cardAccent: 'success' | 'warning' | 'danger' | 'neutral';
+} {
+  switch (outcome) {
+    case 'APPROVED':
+      return { label: '已批准', tone: 'success', cardAccent: 'success' };
+    case 'REVOKED':
+      return { label: '已撤销', tone: 'danger', cardAccent: 'danger' };
+    case 'EXPIRED_UNAPPROVED':
+      return { label: '未审批已过期', tone: 'warning', cardAccent: 'warning' };
+    case 'PASS':
+      return { label: '验收通过', tone: 'success', cardAccent: 'success' };
+    case 'RETRY':
+      return { label: '退回重做', tone: 'warning', cardAccent: 'warning' };
+    case 'FAIL':
+      return { label: '已驳回', tone: 'danger', cardAccent: 'danger' };
+    case 'ANSWERED':
+      return { label: '已回复澄清', tone: 'success', cardAccent: 'success' };
+    case 'CANCELLED':
+      return { label: '已取消', tone: 'neutral', cardAccent: 'neutral' };
+    case 'EXPIRED':
+      return { label: '已过期', tone: 'neutral', cardAccent: 'neutral' };
+  }
+}
+
+function mapHistorySecondaryLifecyclePill(item: ApprovalHistoryItemDto): string | null {
+  if (item.decisionOutcome !== 'APPROVED') {
+    return null;
+  }
+  const lifecycle = item.effectiveLifecycleStatus.trim().toUpperCase();
+  if (lifecycle === 'EXHAUSTED') {
+    return '已执行消耗';
+  }
+  if (lifecycle === 'EXPIRED') {
+    return '授权已过期';
+  }
+  return null;
+}
+
+function formatHistoryActorAndTime(item: ApprovalHistoryItemDto): string {
+  if (item.decisionOutcome === 'EXPIRED_UNAPPROVED') {
+    if (item.decidedAt !== null) {
+      return `系统自动过期（无人批准） · 过期时间：${formatDateTimeFull(item.decidedAt)}`;
+    }
+    return `系统自动过期（无人批准） · 记录时间：${formatDateTimeFull(item.recordedAt)}`;
+  }
+  const actorName = sanitizeHistoryTextForUser(item.actorName);
+  if (actorName !== null && item.decidedAt !== null) {
+    return `处理人：${actorName} · 处理时间：${formatDateTimeFull(item.decidedAt)}`;
+  }
+  if (item.decidedAt === null) {
+    if (actorName !== null) {
+      return `处理人：${actorName} · 记录时间：${formatDateTimeFull(item.recordedAt)}`;
+    }
+    const hasActor =
+      (item.actorName !== null && item.actorName.trim().length > 0) ||
+      item.actorPrincipalId !== null;
+    if (
+      !hasActor &&
+      (item.decisionOutcome === 'EXPIRED' || item.decisionOutcome === 'CANCELLED')
+    ) {
+      return `系统自动关闭（无人工答复） · 创建时间：${formatDateTimeFull(item.recordedAt)}`;
+    }
+    return `记录时间：${formatDateTimeFull(item.recordedAt)}`;
+  }
+  return `处理时间：${formatDateTimeFull(item.decidedAt)}`;
+}
+
+function formatHistoryPriorApprovalNote(item: ApprovalHistoryItemDto): string | null {
+  if (item.decisionOutcome !== 'REVOKED') {
+    return null;
+  }
+  const priorName = sanitizeHistoryTextForUser(item.approverName);
+  const priorAt = item.approvedAt ?? null;
+  if (priorName !== null && priorAt !== null) {
+    return `原批准人：${priorName}（${formatDateTimeFull(priorAt)}）`;
+  }
+  if (priorName !== null) {
+    return `原批准人：${priorName}`;
+  }
+  if (priorAt !== null) {
+    return `原批准时间：${formatDateTimeFull(priorAt)}`;
+  }
+  return null;
+}
+
+function mapHistoryNotesLabel(category: ApprovalHistoryCategory): string {
+  switch (category) {
+    case 'verification':
+      return '验收说明';
+    case 'clarification':
+      return '澄清答复';
+    case 'action':
+      return '审批 / 撤销说明';
+  }
+}
+
+function getHistoryCategoryCount(
+  counts: ApprovalHistoryResponseDto['counts'] | null,
+  filter: HistoryFilterCategory,
+): number | null {
+  if (counts === null) {
+    return null;
+  }
+  switch (filter) {
+    case 'all':
+      return counts.total;
+    case 'action':
+      return counts.action;
+    case 'verification':
+      return counts.verification;
+    case 'clarification':
+      return counts.clarification;
+  }
 }
 
 function isNonTerminalClarificationCandidate(task: TaskDto): boolean {
@@ -170,9 +340,30 @@ export function ApprovalsPage(): React.JSX.Element {
   const [answeringId, setAnsweringId] = useState<string | null>(null);
   const [clarErrorById, setClarErrorById] = useState<Readonly<Record<string, string>>>({});
 
+  // Tab 4: Backend-backed Approval History archive state (UX-011)
+  const [historyFilter, setHistoryFilter] = useState<HistoryFilterCategory>('all');
+  const [historyLimit, setHistoryLimit] = useState<number>(HISTORY_INITIAL_LIMIT);
+  const [historyItems, setHistoryItems] = useState<readonly ApprovalHistoryItemDto[]>([]);
+  const [historyCounts, setHistoryCounts] = useState<ApprovalHistoryResponseDto['counts'] | null>(
+    null,
+  );
+  const [historyLoading, setHistoryLoading] = useState<boolean>(false);
+  const [historyLoadedFilter, setHistoryLoadedFilter] = useState<HistoryFilterCategory | null>(
+    null,
+  );
+  const [historyLoadedLimit, setHistoryLoadedLimit] = useState<number>(HISTORY_INITIAL_LIMIT);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+
   const isMountedRef = useRef<boolean>(true);
   const mutationAbortRef = useRef<AbortController | null>(null);
   const manualHydrationAbortRef = useRef<AbortController | null>(null);
+  const historyAbortRef = useRef<AbortController | null>(null);
+  const historyReqSeqRef = useRef<number>(0);
+  const historyFetchedForSessionRef = useRef<number | null>(null);
+  const historyFilterRef = useRef<HistoryFilterCategory>(historyFilter);
+  historyFilterRef.current = historyFilter;
+  const historyLimitRef = useRef<number>(historyLimit);
+  historyLimitRef.current = historyLimit;
   const lastForcedSessionRef = useRef<number | null>(null);
 
   // Reset all transient local state on session switch or sign-out
@@ -181,6 +372,10 @@ export function ApprovalsPage(): React.JSX.Element {
     mutationAbortRef.current = null;
     manualHydrationAbortRef.current?.abort();
     manualHydrationAbortRef.current = null;
+    historyAbortRef.current?.abort();
+    historyAbortRef.current = null;
+    historyReqSeqRef.current += 1;
+    historyFetchedForSessionRef.current = null;
     lastForcedSessionRef.current = null;
     setFeedback(null);
     setApprovingId(null);
@@ -193,6 +388,14 @@ export function ApprovalsPage(): React.JSX.Element {
     setClarDraftById({});
     setAnsweringId(null);
     setClarErrorById({});
+    setHistoryFilter('all');
+    setHistoryLimit(HISTORY_INITIAL_LIMIT);
+    setHistoryItems([]);
+    setHistoryCounts(null);
+    setHistoryLoading(false);
+    setHistoryLoadedFilter(null);
+    setHistoryLoadedLimit(HISTORY_INITIAL_LIMIT);
+    setHistoryError(null);
   }, [sessionGen]);
 
   useEffect(() => {
@@ -203,8 +406,99 @@ export function ApprovalsPage(): React.JSX.Element {
       mutationAbortRef.current = null;
       manualHydrationAbortRef.current?.abort();
       manualHydrationAbortRef.current = null;
+      historyAbortRef.current?.abort();
+      historyAbortRef.current = null;
     };
   }, []);
+
+  const loadApprovalHistory = useCallback(
+    async (
+      category: HistoryFilterCategory,
+      reqGenOverride?: number,
+      limitOverride?: number,
+    ): Promise<void> => {
+      if (token.trim().length === 0 || coreForbidden) {
+        return;
+      }
+      const reqGen = reqGenOverride ?? getLiveSessionGen();
+      const effectiveLimit = limitOverride ?? historyLimitRef.current;
+      historyAbortRef.current?.abort();
+      const controller = new AbortController();
+      historyAbortRef.current = controller;
+      const reqSeq = ++historyReqSeqRef.current;
+
+      setHistoryLoading(true);
+      setHistoryError(null);
+
+      try {
+        const response = await fetchApprovalHistoryApi(
+          token,
+          { category, limit: effectiveLimit },
+          controller.signal,
+        );
+        if (
+          !isMountedRef.current ||
+          controller.signal.aborted ||
+          getLiveSessionGen() !== reqGen ||
+          historyReqSeqRef.current !== reqSeq
+        ) {
+          return;
+        }
+        setHistoryItems(response.items);
+        setHistoryCounts(response.counts);
+        setHistoryLoadedFilter(category);
+        setHistoryLoadedLimit(effectiveLimit);
+        setHistoryError(null);
+      } catch (err: unknown) {
+        if (
+          !isMountedRef.current ||
+          controller.signal.aborted ||
+          getLiveSessionGen() !== reqGen ||
+          historyReqSeqRef.current !== reqSeq ||
+          isAbortError(err)
+        ) {
+          return;
+        }
+        if (isUnauthorizedApiError(err)) {
+          handleUnauthorized(undefined, reqGen);
+          return;
+        }
+        setHistoryError(formatUserFacingError(err));
+      } finally {
+        if (historyAbortRef.current === controller) {
+          historyAbortRef.current = null;
+        }
+        if (
+          isMountedRef.current &&
+          getLiveSessionGen() === reqGen &&
+          historyReqSeqRef.current === reqSeq
+        ) {
+          setHistoryLoading(false);
+        }
+      }
+    },
+    [coreForbidden, getLiveSessionGen, handleUnauthorized, token],
+  );
+
+  // Load real backend-backed approval history on session load and whenever the history tab/filter/limit is active
+  useEffect(() => {
+    if (token.trim().length === 0 || coreForbidden) {
+      return;
+    }
+    const needsSessionLoad = historyFetchedForSessionRef.current !== sessionGen;
+    if (needsSessionLoad || activeTab === 'history') {
+      historyFetchedForSessionRef.current = sessionGen;
+      void loadApprovalHistory(historyFilter, undefined, historyLimit);
+    }
+  }, [
+    activeTab,
+    coreForbidden,
+    historyFilter,
+    historyLimit,
+    loadApprovalHistory,
+    sessionGen,
+    token,
+  ]);
 
   // Guard lifecycle calculation (INV-4)
   const isGuardBlocked = guardState !== 'active' || guardStale;
@@ -429,7 +723,12 @@ export function ApprovalsPage(): React.JSX.Element {
 
   const handleTabChange = useCallback(
     (nextId: string): void => {
-      if (nextId === 'actions' || nextId === 'verifications' || nextId === 'clarifications') {
+      if (
+        nextId === 'actions' ||
+        nextId === 'verifications' ||
+        nextId === 'clarifications' ||
+        nextId === 'history'
+      ) {
         navigate({ space: 'workspace', page: 'approvals', tab: nextId });
       }
     },
@@ -442,6 +741,7 @@ export function ApprovalsPage(): React.JSX.Element {
     const controller = new AbortController();
     manualHydrationAbortRef.current = controller;
     setFeedback(null);
+    void loadApprovalHistory(historyFilterRef.current, reqGen);
     void refreshCore(reqGen).then(() => {
       if (
         !isMountedRef.current ||
@@ -455,7 +755,7 @@ export function ApprovalsPage(): React.JSX.Element {
         void hydrateUserDeliverables(ids, { force: true, signal: controller.signal });
       }
     });
-  }, [getLiveSessionGen, hydrateUserDeliverables, refreshCore]);
+  }, [getLiveSessionGen, hydrateUserDeliverables, loadApprovalHistory, refreshCore]);
 
   // ── Tab 1 Mutation: External Action Approval (INV-2) ──
   const handleApproveAction = useCallback(
@@ -493,7 +793,10 @@ export function ApprovalsPage(): React.JSX.Element {
           tone: 'success',
           text: `已授权执行「${getApprovalBusinessTitle(approval)}」，服务端正在推进对应操作。`,
         });
-        await refreshCore(reqGen);
+        await Promise.all([
+          refreshCore(reqGen),
+          loadApprovalHistory(historyFilterRef.current, reqGen),
+        ]);
       } catch (err: unknown) {
         if (controller.signal.aborted || getLiveSessionGen() !== reqGen || isAbortError(err)) {
           return;
@@ -537,6 +840,7 @@ export function ApprovalsPage(): React.JSX.Element {
       getLiveSessionGen,
       handleUnauthorized,
       isGuardBlocked,
+      loadApprovalHistory,
       markGuardStale,
       refreshCore,
       session,
@@ -620,6 +924,7 @@ export function ApprovalsPage(): React.JSX.Element {
         await Promise.all([
           loadUserDeliverables(taskId, { force: true }).catch(() => null),
           refreshCore(reqGen),
+          loadApprovalHistory(historyFilterRef.current, reqGen),
         ]);
       } catch (err: unknown) {
         if (controller.signal.aborted || getLiveSessionGen() !== reqGen || isAbortError(err)) {
@@ -675,6 +980,7 @@ export function ApprovalsPage(): React.JSX.Element {
       handleUnauthorized,
       invalidateTaskCache,
       isGuardBlocked,
+      loadApprovalHistory,
       loadUserDeliverables,
       markGuardStale,
       pendingVerdict,
@@ -761,12 +1067,14 @@ export function ApprovalsPage(): React.JSX.Element {
         setFeedback({
           tone: 'success',
           text: `已提交对「${clar.stepTitle}」的澄清回答，AI 团队将据此继续推进任务。`,
+          taskId: clar.taskId,
         });
 
         invalidateTaskCache(clar.taskId);
         await Promise.all([
           loadUserDeliverables(clar.taskId, { force: true }).catch(() => null),
           refreshCore(reqGen),
+          loadApprovalHistory(historyFilterRef.current, reqGen),
         ]);
       } catch (err: unknown) {
         if (controller.signal.aborted || getLiveSessionGen() !== reqGen || isAbortError(err)) {
@@ -818,6 +1126,7 @@ export function ApprovalsPage(): React.JSX.Element {
       handleUnauthorized,
       invalidateTaskCache,
       isGuardBlocked,
+      loadApprovalHistory,
       loadUserDeliverables,
       markGuardStale,
       refreshCore,
@@ -834,7 +1143,7 @@ export function ApprovalsPage(): React.JSX.Element {
     [navigate],
   );
 
-  // Strictly 3 server-authoritative pending tabs (NO fake Decision History tab)
+  // 3 server-authoritative pending tabs + 1 backend-backed historical archive tab (UX-011)
   const tabItems = useMemo<readonly TabItem[]>(
     () => [
       {
@@ -858,11 +1167,19 @@ export function ApprovalsPage(): React.JSX.Element {
             : clarificationQueue.items.length,
         badgeTone: clarificationQueue.items.length > 0 ? 'info' : 'neutral',
       },
+      {
+        id: 'history',
+        label: '已处理归档',
+        ...(historyCounts !== null && historyCounts.total > 0
+          ? { count: historyCounts.total, badgeTone: 'neutral' as const }
+          : {}),
+      },
     ],
     [
       approvals.length,
       clarificationQueue.items.length,
       clarificationQueue.running,
+      historyCounts,
       verifyingQueue.badgeCount,
     ],
   );
@@ -922,7 +1239,12 @@ export function ApprovalsPage(): React.JSX.Element {
           <Button
             variant="secondary"
             size="sm"
-            loading={refreshing || hydrationProgress.running || clarificationQueue.running}
+            loading={
+              refreshing ||
+              hydrationProgress.running ||
+              clarificationQueue.running ||
+              (activeTab === 'history' && historyLoading)
+            }
             onClick={handleRefreshAll}
           >
             刷新待办队列
@@ -991,13 +1313,24 @@ export function ApprovalsPage(): React.JSX.Element {
           aria-live="polite"
         >
           <span>{feedback.text}</span>
-          <Button variant="ghost" size="sm" onClick={() => setFeedback(null)}>
-            关闭
-          </Button>
+          <div className="appr-banner-actions">
+            {feedback.taskId !== undefined && feedback.taskId.trim().length > 0 && (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => openTaskDetail(feedback.taskId!)}
+              >
+                查看任务进展
+              </Button>
+            )}
+            <Button variant="ghost" size="sm" onClick={() => setFeedback(null)}>
+              关闭
+            </Button>
+          </div>
         </div>
       )}
 
-      {/* 3 Strictly Server-Authoritative Pending Tabs */}
+      {/* 3 Server-Authoritative Pending Tabs + 1 Real Backend-Backed History Archive Tab */}
       <div className="appr-tabs-bar">
         <Tabs
           ariaLabel="待我审批队列分类"
@@ -1574,10 +1907,238 @@ export function ApprovalsPage(): React.JSX.Element {
         </section>
       )}
 
-      {/* Explanatory Audit Trail Footer (NO fake Decision History tab) */}
+      {/* ── TAB 4: 已处理归档 (history, UX-011) ── */}
+      {activeTab === 'history' && (() => {
+        const effectiveHistoryCategory = historyLoadedFilter ?? historyFilter;
+        const activeCategoryTotal = getHistoryCategoryCount(historyCounts, effectiveHistoryCategory);
+        const hasMoreHistory =
+          activeCategoryTotal !== null && activeCategoryTotal > historyItems.length;
+        const canLoadMoreHistory = hasMoreHistory && historyLoadedLimit < HISTORY_MAX_LIMIT;
+        const reachedHistoryApiCap =
+          hasMoreHistory && historyLoadedLimit >= HISTORY_MAX_LIMIT && !historyLoading;
+
+        return (
+        <section className="appr-panel" role="tabpanel" aria-label="已处理归档">
+          <div className="appr-history-toolbar">
+            <div className="appr-history-filters" role="group" aria-label="已处理归档分类筛选">
+              {HISTORY_FILTER_OPTIONS.map((option) => {
+                const isSelected = historyFilter === option.id;
+                const count = getHistoryCategoryCount(historyCounts, option.id);
+                return (
+                  <button
+                    key={option.id}
+                    type="button"
+                    className={`appr-history-filter-pill${
+                      isSelected ? ' appr-history-filter-pill--active' : ''
+                    }`}
+                    aria-pressed={isSelected}
+                    onClick={() => {
+                      if (historyFilter !== option.id) {
+                        setHistoryFilter(option.id);
+                        setHistoryLimit(HISTORY_INITIAL_LIMIT);
+                      }
+                    }}
+                  >
+                    <span>{option.label}</span>
+                    {count !== null && <span className="appr-history-filter-count">{count}</span>}
+                  </button>
+                );
+              })}
+            </div>
+            {historyLoading && historyLoadedFilter === historyFilter && (
+              <span className="appr-history-refreshing" role="status" aria-live="polite">
+                <span className="ds-spinner ds-spinner--sm" aria-hidden="true" />
+                正在同步最新归档…
+              </span>
+            )}
+          </div>
+
+          {historyLoading && historyLoadedFilter !== historyFilter ? (
+            <LoadingState label="正在加载已处理审批归档…" rows={3} />
+          ) : historyError !== null ? (
+            <ErrorState
+              title="无法加载已处理审批归档"
+              message={historyError}
+              onRetry={() => void loadApprovalHistory(historyFilter, undefined, historyLimit)}
+            />
+          ) : historyItems.length === 0 ? (
+            <EmptyState
+              title={
+                historyFilter === 'all' ? '暂无已处理的审批归档记录' : '当前分类下暂无历史审批记录'
+              }
+              description={
+                historyFilter === 'all'
+                  ? '当您完成外部动作授权、阶段成果验收或回复 AI 待澄清问题后，所有真实处理记录会自动沉淀在这里供随时回溯。'
+                  : '切换回「全部」可查看其他类型的已处理审批记录。'
+              }
+              action={
+                historyFilter !== 'all' ? (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      setHistoryFilter('all');
+                      setHistoryLimit(HISTORY_INITIAL_LIMIT);
+                    }}
+                  >
+                    查看全部归档
+                  </Button>
+                ) : undefined
+              }
+            />
+          ) : (
+            <>
+              <div className="appr-history-toolbar" role="status" aria-live="polite">
+                <span className="appr-history-refreshing">
+                  {activeCategoryTotal !== null
+                    ? `已展示最近 ${historyItems.length} 条归档（本分类共 ${activeCategoryTotal} 条）`
+                    : `已展示最近 ${historyItems.length} 条归档`}
+                </span>
+                {canLoadMoreHistory && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    loading={historyLoading}
+                    disabled={historyLoading}
+                    onClick={() => setHistoryLimit(HISTORY_MAX_LIMIT)}
+                  >
+                    加载更多（最多 {HISTORY_MAX_LIMIT} 条）
+                  </Button>
+                )}
+                {reachedHistoryApiCap && (
+                  <span className="appr-history-refreshing">
+                    当前归档列表最多展示最近 {HISTORY_MAX_LIMIT} 条已处理记录（按处理时间倒序）。
+                  </span>
+                )}
+              </div>
+              <div className="appr-list">
+              {historyItems.map((item) => {
+                const categoryBadge = mapHistoryCategoryBadge(item.category);
+                const outcomeDisplay = mapHistoryOutcomeDisplay(item.decisionOutcome);
+                const secondaryLifecyclePill = mapHistorySecondaryLifecyclePill(item);
+                const displayTitle =
+                  sanitizeHistoryTextForUser(item.title) ??
+                  sanitizeHistoryTextForUser(item.stepTitle) ??
+                  sanitizeHistoryTextForUser(item.taskTitle) ??
+                  '历史审批记录';
+                const displayTaskTitle =
+                  sanitizeHistoryTextForUser(item.taskTitle) ?? '查看关联任务';
+                const displayStepTitle = sanitizeHistoryTextForUser(item.stepTitle);
+                const displaySummary = sanitizeHistoryTextForUser(item.summary);
+                const displayNotes = sanitizeHistoryTextForUser(item.notes);
+                const displayTargetRef = sanitizeHistoryTextForUser(item.targetRef);
+                const friendlyCost =
+                  item.estimatedCostMicroUsd !== undefined &&
+                  item.estimatedCostMicroUsd !== null &&
+                  item.estimatedCostMicroUsd.trim().length > 0
+                    ? formatFriendlyUsd(item.estimatedCostMicroUsd)
+                    : null;
+                const actorTimeText = formatHistoryActorAndTime(item);
+                const priorApprovalNote = formatHistoryPriorApprovalNote(item);
+
+                return (
+                  <article
+                    key={item.id}
+                    className={`appr-card appr-card--${outcomeDisplay.cardAccent}`}
+                    data-history-id={item.id}
+                    data-history-category={item.category}
+                    data-history-task-id={item.taskId}
+                  >
+                    <header className="appr-card-header">
+                      <div className="appr-card-heading">
+                        <div className="appr-card-badges">
+                          <Badge tone={categoryBadge.tone} size="sm">
+                            {categoryBadge.label}
+                          </Badge>
+                          <Badge tone={outcomeDisplay.tone} size="sm" dot>
+                            {outcomeDisplay.label}
+                          </Badge>
+                          {secondaryLifecyclePill !== null && (
+                            <Badge tone="neutral" size="sm">
+                              {secondaryLifecyclePill}
+                            </Badge>
+                          )}
+                        </div>
+                        <h3 className="appr-card-title">{displayTitle}</h3>
+                        <div className="appr-card-origin">
+                          <span>所属任务：</span>
+                          <button
+                            type="button"
+                            className="appr-task-link"
+                            onClick={() => openTaskDetail(item.taskId)}
+                          >
+                            {displayTaskTitle}
+                          </button>
+                          {displayStepTitle !== null && displayStepTitle !== displayTitle && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>阶段：{displayStepTitle}</span>
+                            </>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="appr-card-header-right">
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => openTaskDetail(item.taskId)}
+                        >
+                          查看所属任务
+                        </Button>
+                      </div>
+                    </header>
+
+                    {displaySummary !== null && displaySummary !== displayTitle && (
+                      <p className="appr-history-summary">{displaySummary}</p>
+                    )}
+
+                    {(displayTargetRef !== null || friendlyCost !== null) && (
+                      <div className="appr-history-meta-row">
+                        {displayTargetRef !== null && (
+                          <span className="appr-history-meta-chip">
+                            <strong>作用对象：</strong>
+                            <span>{displayTargetRef}</span>
+                          </span>
+                        )}
+                        {friendlyCost !== null && (
+                          <span className="appr-history-meta-chip">
+                            <strong>预估费用：</strong>
+                            <span>{friendlyCost}</span>
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    {displayNotes !== null && (
+                      <div className="appr-history-notes">
+                        <span className="appr-history-notes-label">
+                          {mapHistoryNotesLabel(item.category)}：
+                        </span>
+                        <span className="appr-history-notes-text">{displayNotes}</span>
+                      </div>
+                    )}
+
+                    <footer className="appr-history-footer">
+                      <span className="appr-history-actor">{actorTimeText}</span>
+                      {priorApprovalNote !== null && (
+                        <span className="appr-history-prior-note">{priorApprovalNote}</span>
+                      )}
+                    </footer>
+                  </article>
+                );
+              })}
+              </div>
+            </>
+          )}
+        </section>
+        );
+      })()}
+
+      {/* Explanatory Audit Trail Footer */}
       <footer className="appr-footer-note">
         <p className="appr-footer-text">
-          已处理的审批会即时从待办队列移除；如需追溯近期系统授权事件，可前往 AI 运维空间的「执行与运行态 · 近期授权事件」查看（历史审批归档查询将在后续版本支持）。
+          已处理的审批会即时从待办队列移除并自动归档至「已处理归档」标签页（最多展示最近 {HISTORY_MAX_LIMIT} 条）；如需查看近期系统授权事件，可前往 AI 运维空间的「执行与运行态」。
         </p>
         <Button
           variant="secondary"

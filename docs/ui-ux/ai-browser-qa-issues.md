@@ -18,8 +18,8 @@
 | **P0** | 1 | 1 | 0 | 0 | `UX-001` 移动/平板端 AI 总台发送按钮被底部导航遮挡 |
 | **P1** | 5 | 5 | 0 | 0 | `UX-002`–`UX-006`（WCAG A/AA 无障碍、对比度、运维中英文割裂、失败任务状态矛盾） |
 | **P2** | 4 | 4 | 0 | 0 | `UX-007`–`UX-010`（一级导航缺失/重复按钮、UUID 泄露、移动触控热区、双搜索框） |
-| **P3** | 1 | 0 | 1 | 0 | `UX-011`（侧栏计数同步已 `VERIFIED`；历史审批归档表诚实延后至后端投影） |
-| **合计** | **11** | **10** | **1** | **0** | 严格门禁 13/13 PASS，0 critical/serious axe 违规，0 溢出，0 遮挡 |
+| **P3** | 1 | 1 | 0 | 0 | `UX-011`（Batch 5.2 完成侧栏计数同步；Batch 5.3 补齐真实 PG16 `GET /api/approvals/history` 与「已处理归档」页签并复测转 `VERIFIED`） |
+| **合计** | **11** | **11** | **0** | **0** | Batch 5.2 全部 11 项已收口为 `VERIFIED`；Batch 5.3 另新增活体自主发现缺陷 `UX-53-01`–`UX-53-07`（7/7 `VERIFIED`）与后续运维/体验优化待办 |
 
 ---
 
@@ -267,16 +267,158 @@
 
 - **Issue ID**：`UX-011`
 - **严重程度**：`P3`
-- **状态**：`PARTIAL`（侧边栏徽标计数同步已 `VERIFIED`；审批中心内置历史决策归档列表待后端提供独立历史审批查询投影后补齐，按诚实原则维持未伪造状态）
+- **状态**：`VERIFIED`（Batch 5.2 完成侧边栏计数同步；Batch 5.3 零迁移补齐真实 PG16 驱动的 `GET /api/approvals/history` 后端接口与「已处理归档」标签页，并经集成测试、Playwright 确定性回归与活体 AI Goal C 复测确认）
 - **页面**：工作空间侧边栏 + 待我审批（`#/approvals`）
 - **视口尺寸**：全视口
-- **用户目标**：侧边栏待办数字与审批中心实际待办总数一致，且在审批完成后可查阅已处理历史记录。
-- **实际操作步骤**：预置 1 条外部审批 + 1 条待验收 + 1 条待澄清任务 → 进入 `#/approvals` 对比左侧「待我审批」徽标数字与页面顶部总数徽标，并查看页面底部历史说明。
-- **预期行为**：侧边栏数字与页头总数完全一致（`3 === 3`）；提供清晰的审批历史查询指引。
-- **实际行为（修复前）**：左侧边栏仅统计了外部审批与待验收（显示 `2`），漏计待澄清问题，导致与页头「共 3 项待处理」数字不一致；页面底部仅提示前往运维空间查看近期授权事件，尚无独立的审批中心历史归档表。
+- **用户目标**：侧边栏待办数字与审批中心实际待办总数一致，且在审批完成后可直接在审批中心查阅真实已处理历史记录。
+- **实际操作步骤**：预置外部审批 / 待验收 / 待澄清 → 核对侧栏与页头计数 → 完成 SoD 审批 → 切换「已处理归档」标签页并按分类筛选核验服务端落库记录。
+- **预期行为**：侧边栏数字与页头总数完全一致；审批完成后真实记录即时落入「已处理归档」供分类追溯（零前端伪造数据）。
+- **实际行为（修复前）**：Batch 5.2 修复前侧栏漏计待澄清且缺少历史归档接口；Batch 5.2 修复了计数同步并诚实保留归档占位。
 - **用户影响**：数字不一致引发信任疑虑；审批历史查询需跳转运维空间。
 - **修复前截图**：[before/vp-desktop-1440-approvals.png](../evidence/batch5.2-browser-qa/before/vp-desktop-1440-approvals.png)（左侧 `2` vs 页头 `共 3 项待处理`）。
-- **修复建议与实际改动**：在 `apps/console/src/design-system/status/status-map.ts` 抽离共享的 `countPendingVerifyingItems(overview, userDeliverablesByTask)` 供 `WorkspaceLayout.tsx` 与 `ApprovalsPage.tsx` 共同复用（按单步待验收成果而非仅按任务数统计），同时计入 `clarificationCountByTask`，保证多步骤待验收场景下侧边栏与页头计数严格一致；历史审批归档列表保持诚实占位说明（已链接「查看近期授权事件」），不在前端伪造无后端接口的假数据，登记为后续后端投影演进项。
+- **修复建议与实际改动**：
+  - Batch 5.2：在 `apps/console/src/design-system/status/status-map.ts` 抽离 `countPendingVerifyingItems`，对齐侧栏与页头待处理总数。
+  - Batch 5.3：在 `apps/server/src/routes.ts` 新增 `GET /api/approvals/history`（经 `authenticateBearerRequest` + `CommandBus` `QueryAuthorizedView` 授权，零 SQL 迁移直查真实 PG16 `opc.approval`/`opc.action_intent`/`opc.audit_log`/`opc.step_result`/`opc.clarification_request`，按内核时间语义区分 `effectiveLifecycleStatus` 与原始 `decisionOutcome`）；在 `apps/console/src/api.ts`、`router.tsx`、`ApprovalsPage.tsx` 新增「已处理归档」标签页及全量/外部动作授权/阶段验收/待澄清答复分类筛选。
 - **修复后截图与复测证据**：
-  - [after/vp-desktop-1440-approvals.png](../evidence/batch5.2-browser-qa/after/vp-desktop-1440-approvals.png)（视觉复核：多步骤待验收场景下左侧边栏 `待我审批 5` 与页头 `共 5 项待处理` 完全一致——含 1 项外部动作授权、3 项待验收成果与 1 项待澄清问题）
-  - [after/ai-qa-screenshots/qa-shot-02-tool_366ea05a-817b-4.png](../evidence/batch5.2-browser-qa/after/ai-qa-screenshots/qa-shot-02-tool_366ea05a-817b-4.png)（AI Browser QA 复测 `#/approvals` 截图：左侧边栏 `待我审批 2` 与页头 `共 2 项待处理` 完全一致——含 1 项外部动作授权与 1 项待澄清问题）。
+  - 集成测试：`tests/integration/approval-history-api.test.ts`（**3/3 PASS**，验证 401/403/400 鉴权与校验、真实 PG16 审批/验收/澄清归档、租户隔离、过期语义与全响应 token 形态 / 32 位十六进制 URL 主机名脱敏并保留干净跳转目标）
+  - 确定性浏览器验收：[deterministic-captures/journey-d-02b-approval-history.png](../evidence/batch5.3-autonomous-ux/deterministic-captures/journey-d-02b-approval-history.png)
+  - 活体 AI Goal C 复测截图：[live-campaign-after/goal-C/qa-shot-07](../evidence/batch5.3-autonomous-ux/live-campaign-after/goal-C/ai-qa-screenshots/qa-shot-07-tool_3f15760a-668e-4.png)（视觉复核：SoD 批准邮件后活体 AI 自主点击「查看已处理审批归档」，真实 PG16 审批记录即时呈现于「已处理归档 1」）
+
+---
+
+## Batch 5.3 — 活体自主 AI UX 发现与闭环台账
+
+- **基线版本**：`7ad767123411819772944cc4d595d8b06a148cb8`（Batch 5.2 GitHub Actions 9/9 GREEN）
+- **活体模型与网关**：`codex/gpt-6.2-sol`（本地 Magpie OpenAI-compatible 网关，`OPC_AI_QA_LIVE=1`，强隔离测试库 + 独立计费信封 + 11 工具安全白名单 + 括号化前后快照截图强绑定）
+- **可复现 CLI 命令**（与 `.github/workflows/ai-ux-live.yml` 及 `package.json` `"qa:ai-browser": "tsx scripts/ai-browser-qa.ts"` 一致，支持 `--live`、`--goal`、`--model`、`--max-budget-micro-usd`、`--output-dir`）：
+  `OPC_AI_QA_LIVE=1 pnpm exec tsx scripts/ai-browser-qa.ts --live --goal=all --max-budget-micro-usd=12000000 --output-dir=docs/evidence/batch5.3-autonomous-ux/live-campaign-after`
+  （或 `OPC_AI_QA_LIVE=1 pnpm qa:ai-browser -- --live --goal=all --max-budget-micro-usd=12000000 --output-dir=docs/evidence/batch5.3-autonomous-ux/live-campaign-after`）
+- **修复前活体证据**：
+  - 首次全目标扫描（Before）：[live-campaign-before/ai-ux-suite-summary.md](../evidence/batch5.3-autonomous-ux/live-campaign-before/ai-ux-suite-summary.md)（3/7 目标通过，10/16 路由，消耗 `4,445,374 micro-USD`，23 条带截图证据发现）
+  - 首次 Goal A 活体探针：[live-probe-a/goal-A/ai-browser-qa-trace.md](../evidence/batch5.3-autonomous-ux/live-probe-a/goal-A/ai-browser-qa-trace.md)（消耗 `964,364 micro-USD`，4 条带截图证据发现）
+- **修复后活体复测证据（After）**：
+  - 完整全目标复测：[live-campaign-after/ai-ux-suite-summary.md](../evidence/batch5.3-autonomous-ux/live-campaign-after/ai-ux-suite-summary.md)（**7/7 目标 A–G 全部 `PASSED`，16/16 路由完整覆盖且 `conversations` 总台入口与 `conversation-thread` 任务会话严格分离**，126 次真实 MCP 调用，38 张校验 PNG，0 令牌泄露，消耗 `6,775,956 / 12,000,000 micro-USD`）
+  - 确定性截图归档（含 4 类确认弹窗与窄屏 2 击抽屉）：[docs/evidence/batch5.3-autonomous-ux/deterministic-captures/](../evidence/batch5.3-autonomous-ux/deterministic-captures/)
+  - Batch 5.3 自动化回归验证：`pnpm typecheck`（EXIT 0）、`pnpm typecheck:console`（EXIT 0）、`pnpm verify:console`（**35/35 PASS**）、`pnpm test:unit`（**35 文件 / 461/461 PASS**，含 `ai-browser-qa-controls.test.ts` **31/31 PASS**）、`pnpm test:migrations`（**11/11 PASS**）、`tests/integration/approval-history-api.test.ts`（**3/3 PASS**）、`pnpm test:browser`（**16/16 PASS**）
+
+### Batch 5.3 汇总统计
+
+| 类别 | 项数 | `VERIFIED` | `NOT_STARTED` | 说明 |
+|---|---:|---:|---:|---|
+| **Batch 5.2 第十一节遗留项收口** | 3 | 3 | 0 | `UX-011` 真实 PG16 归档、窄屏跨空间 `4 → 2` 次点击（`<= 768px`）、4 类危险确认弹窗展开态抓图与回归断言 |
+| **Batch 5.3 活体新发现并闭环修复（`UX-53-01`–`UX-53-07`）** | 7 | 7 | 0 | 全部经真实重构建 → 重启页面 → 同目标活体复测 + 确定性回归验证 |
+| **活体复测剩余观察项（1 组已归档 `P1–P2` 夹具产物观察 + 11 组 `P2–P3` 次级优化项）** | 12 | 0 | 12 | 诚实登记至下方剩余缺口表（含 Goal A `F-01` `[P1]` / `F-02` `[P2]` 离线夹具示例正文归档记录），不掩盖、不虚报为已修复 |
+
+---
+
+### UX-53-01
+
+- **Issue ID**：`UX-53-01`（原活体发现 ID：`F01`）
+- **严重程度**：`P1`（核心任务对话状态误导，存在重复误触启动风险）
+- **状态**：`VERIFIED`
+- **页面**：任务专属对话（`#/conversations/:threadId`）
+- **视口尺寸**：Desktop `1440×900`
+- **实际操作与证据（Before）**：在 Goal A 中从 AI 总台提交需求并点击「确认并启动任务」后，跳转至任务专属对话并等待成果进入「等待验收」；中央对话区原方案卡仍显示「可编辑确认」与醒目蓝色「确认并启动任务」按钮（MCP `callId`: `tool:db668183-4d03-4a27-b55d-d761e2476bc8:c0fe024a-5355-44d9-82c5-dcc9bf83057c:1:11`）。
+- **修复前截图**：[live-probe-a/goal-A/qa-shot-03](../evidence/batch5.3-autonomous-ux/live-probe-a/goal-A/ai-qa-screenshots/qa-shot-03-tool_db668183-4d03-4.png)
+- **实际改动**：修改 `apps/server/src/founder-threads-routes.ts`（查询范围覆盖 `pd.thread_id = $2 OR pd.task_thread_id = $2`，仅按 `meta_json.dispatchRef` 绑定真正启动的那条方案）与 `apps/console/src/features/conversations/MessageStream.tsx`，仅对具备匹配 `DISPATCHED` 快照的选中方案渲染绿色「已确认并启动」徽标与「查看任务详情」入口，将同会话复制带入的早期未选中草案渲染为只读「历史草案 · 未启动」（无确认徽标、无启动按钮）；在 `tests/browser/journeys-core.spec.ts` 新增双方案仅启动其二并刷新复核的确定性回归断言。
+- **修复后截图与活体复测证据（After）**：[live-campaign-after/goal-A/qa-shot-04](../evidence/batch5.3-autonomous-ux/live-campaign-after/goal-A/ai-qa-screenshots/qa-shot-04-tool_b5a3f93d-2dc0-4.png)（视觉复核与 Goal A 复测轨迹确认：原方案卡显示「已确认并启动」+「查看任务详情」，`F01` 彻底消失）。
+
+### UX-53-02
+
+- **Issue ID**：`UX-53-02`（原活体发现 ID：`UX-01` / `F02` / `B-02`）
+- **严重程度**：`P2`
+- **状态**：`VERIFIED`
+- **页面**：任务详情（`#/tasks/:id`）
+- **视口尺寸**：Desktop `1440×900`
+- **实际操作与证据（Before）**：在 Goal A 与 Goal B 中打开「等待验收」状态的任务详情，顶部显示「成果已产出」，但进度条标签为「执行进度：已完成 0 / 1 个执行阶段 · 1 个待验收 0%」，造成「成果已产出却仍显示执行 0%」的认知矛盾（`callId`: `tool:543ff749-5618-400b-ad92-fbb6194baea0:44cf0ab0-db77-4127-857f-db7a9d7effbd:1:10`）。
+- **修复前截图**：[live-campaign-before/goal-A/qa-shot-03](../evidence/batch5.3-autonomous-ux/live-campaign-before/goal-A/ai-qa-screenshots/qa-shot-03-tool_543ff749-5618-4.png)
+- **实际改动**：修改 `apps/console/src/features/tasks/TaskDetailPage.tsx`，在存在待验收阶段时将标签改为「验收进度」，明确展示「已验收通过 X / Y 个执行阶段 · Z 个已产出待验收」。
+- **修复后截图与活体复测证据（After）**：[live-campaign-after/goal-A/qa-shot-05](../evidence/batch5.3-autonomous-ux/live-campaign-after/goal-A/ai-qa-screenshots/qa-shot-05-tool_b5a3f93d-2dc0-4.png)（Goal A/B 复测均不再报出进度条矛盾）。
+
+### UX-53-03
+
+- **Issue ID**：`UX-53-03`（原活体发现 ID：`UX-02` / `F04`）
+- **严重程度**：`P2`
+- **状态**：`VERIFIED`
+- **页面**：任务详情（`#/tasks/:id`）
+- **视口尺寸**：Desktop `1440×900`
+- **实际操作与证据（Before）**：在 Goal A 打开待验收任务详情时，首屏优先级仅显示裸代码 `P0` 且缺少直达待验收成果的按钮，下方「下一步」要求核对待验收正文但首屏操作行只有绿色「确认结案」（`callId`: `tool:543ff749-5618-400b-ad92-fbb6194baea0:44cf0ab0-db77-4127-857f-db7a9d7effbd:1:10`）。
+- **修复前截图**：[live-campaign-before/goal-A/qa-shot-03](../evidence/batch5.3-autonomous-ux/live-campaign-before/goal-A/ai-qa-screenshots/qa-shot-03-tool_543ff749-5618-4.png)
+- **实际改动**：修改 `apps/console/src/features/tasks/TaskDetailPage.tsx` 与 `Timeline.tsx`，将优先级卡片统一本地化为与内核调度降序（`ORDER BY t.priority DESC`）严格一致的业务中文（`紧急 (优先级 ≥3)` / `高 (优先级 2)` / `较高 (优先级 1)` / `常规 (默认)` / `低 (优先级 <0)`），并在存在待验收阶段时于首屏操作行突出主按钮「核对待验收成果」（点击直接平滑定位至首个待验收阶段节点）。
+- **修复后截图与活体复测证据（After）**：[live-campaign-after/goal-A/qa-shot-05](../evidence/batch5.3-autonomous-ux/live-campaign-after/goal-A/ai-qa-screenshots/qa-shot-05-tool_b5a3f93d-2dc0-4.png)（视觉复核：显示「紧急 (P0)」与首屏蓝色「核对待验收成果」主按钮）。
+
+### UX-53-04
+
+- **Issue ID**：`UX-53-04`（原活体发现 ID：`E-01` / `E-03`）
+- **严重程度**：`P1`（失败任务状态表达矛盾，核心排障原因埋藏过深）
+- **状态**：`VERIFIED`
+- **页面**：失败任务详情（`#/tasks/:id`）
+- **视口尺寸**：Desktop `1440×900`
+- **实际操作与证据（Before）**：在 Goal E 打开执行失败的任务详情时，「当前卡点」未展示具体失败原因（原因被埋在下方「历史验收备注」），且已失败步骤的元数据竟错误显示「交付于 刚刚」，与下方「该阶段暂未产出正文成果」直接矛盾（`callId`: `tool:5bb7e769-fcc9-4043-ade4-95fb48820653:51c3f6ce-a62b-4cd7-a624-51f5f6888f66:1:9`）。
+- **修复前截图**：[live-campaign-before/goal-E/qa-shot-03](../evidence/batch5.3-autonomous-ux/live-campaign-before/goal-E/ai-qa-screenshots/qa-shot-03-tool_5bb7e769-fcc9-4.png)
+- **实际改动**：修改 `apps/server/src/founder-desk-routes.ts`、`apps/console/src/api.ts` 与 `apps/console/src/features/tasks/TaskDetailPage.tsx`，在「当前卡点」与失败步骤告警框中前置展示经脱敏的业务失败原因与恢复指引，并严格按验收结论显示时间标签（仅在 `verificationVerdict === 'FAIL'` 且具备真实 `verifiedAtIso` 时标注「失败于」，其余失败/重试/无验收时间场景一律使用中性「记录于」，杜绝「交付于」）；在 `tests/browser/journeys-core.spec.ts` 新增覆盖 `FAIL`/`RETRY`/`NULL` 三种分支的确定性回归断言。
+- **修复后截图与活体复测证据（After）**：
+  - 活体 Goal E 复测截图：[live-campaign-after/goal-E/qa-shot-03](../evidence/batch5.3-autonomous-ux/live-campaign-after/goal-E/ai-qa-screenshots/qa-shot-03-tool_6d2994b2-591e-4.png)（Goal E 复测在 `#/tasks/:id` 实现 **0 条缺陷**！）
+  - 确定性 Journey E 截图：[deterministic-captures/journey-e-02-failed-task-detail.png](../evidence/batch5.3-autonomous-ux/deterministic-captures/journey-e-02-failed-task-detail.png)
+
+### UX-53-05
+
+- **Issue ID**：`UX-53-05`（原活体发现 ID：`OPC-A-03`）
+- **严重程度**：`P2`
+- **状态**：`VERIFIED`
+- **页面**：系统设置（`#/settings`）
+- **视口尺寸**：Desktop `1440×900`
+- **实际操作与证据（Before）**：活体探针进入面向业务负责人的工作空间 `#/settings` 后，在配额只读卡与通知偏好中发现直接暴露底层字段名与技术缩写（`maxAgents`、`maxRequests`、`maxQueued`、`maxWaitMs` 与 `CAS`）。
+- **实际改动**：修改 `apps/console/src/features/settings/SettingsPage.tsx`，全面替换为业务中文配额名称与并发保护说明，在 `tests/browser/responsive-a11y.spec.ts` 新增回归断言禁止上述底层变量名出现在 `#/settings`。
+- **修复后截图与活体复测证据（After）**：[live-campaign-after/goal-B/qa-shot-05](../evidence/batch5.3-autonomous-ux/live-campaign-after/goal-B/ai-qa-screenshots/qa-shot-05-tool_4c76ec8d-b813-4.png)（Goal B 复测在 `#/settings` 零技术字段泄露）。
+
+### UX-53-06
+
+- **Issue ID**：`UX-53-06`（原活体发现 ID：`B-01` / `C-04` / `C-05`）
+- **严重程度**：`P2`
+- **状态**：`VERIFIED`
+- **页面**：待我审批（`#/approvals`）与治理与安全控制（`#/ops/governance`）
+- **视口尺寸**：Desktop `1440×900`
+- **实际操作与证据（Before）**：Goal B 提交澄清后成功横幅缺少直达任务的入口（`B-01`）；Goal C 进入 `#/ops/governance` 后页签与急停卡片混用英文（`Emergency Stop`、`ACTIVE`），且待审批空态缺少回溯已处理审批归档的快捷按钮（`C-04`/`C-05`）。
+- **修复前截图**：
+  - [live-campaign-before/goal-B/qa-shot-03](../evidence/batch5.3-autonomous-ux/live-campaign-before/goal-B/ai-qa-screenshots/qa-shot-03-tool_6e1d5180-1001-4.png)
+  - [live-campaign-before/goal-C/qa-shot-02](../evidence/batch5.3-autonomous-ux/live-campaign-before/goal-C/ai-qa-screenshots/qa-shot-02-tool_55bd5159-2f70-4.png)
+- **实际改动**：在 `apps/console/src/features/approvals/ApprovalsPage.tsx` 澄清成功横幅中新增「查看任务进展」按钮；在 `apps/console/src/features/ops/OpsGovernanceSecurityPage.tsx` 完成页签、急停护栏卡与按钮中文化（保留 M1–M7 契约标题 `Pending Action Approvals (SoD Enforced)`），并在空态新增「查看已处理审批归档」直达入口。
+- **修复后截图与活体复测证据（After）**：
+  - [live-campaign-after/goal-B/qa-shot-03](../evidence/batch5.3-autonomous-ux/live-campaign-after/goal-B/ai-qa-screenshots/qa-shot-03-tool_4c76ec8d-b813-4.png)（视觉复核：「查看任务进展」按钮清晰可见且被活体 AI 真实点击直达任务详情）
+  - [live-campaign-after/goal-C/qa-shot-06](../evidence/batch5.3-autonomous-ux/live-campaign-after/goal-C/ai-qa-screenshots/qa-shot-06-tool_3f15760a-668e-4.png)（视觉复核：中文页签、中文急停护栏与「查看已处理审批归档」快捷入口全部就位）
+
+### UX-53-07
+
+- **Issue ID**：`UX-53-07`（原活体发现 ID：`Goal G UX-01` / `UX-02`）
+- **严重程度**：`P3`
+- **状态**：`VERIFIED`
+- **页面**：任务专属对话（`#/conversations/:threadId`）
+- **视口尺寸**：Desktop `1440×900`
+- **实际操作与证据（Before）**：Goal G 从长期任务详情进入任务专属对话时，欢迎区快捷操作仍为总台通用项（发起新需求/查看全部任务），缺少修改当前任务的上下文入口；此外测试夹具模拟的计划修订卡片 `impactSummary` 暴露了内部步骤 ID `step-1`。
+- **修复前截图**：
+  - [live-campaign-before/goal-G/qa-shot-02](../evidence/batch5.3-autonomous-ux/live-campaign-before/goal-G/ai-qa-screenshots/qa-shot-02-tool_45f7170f-4b49-4.png)
+  - [live-campaign-before/goal-G/qa-shot-03](../evidence/batch5.3-autonomous-ux/live-campaign-before/goal-G/ai-qa-screenshots/qa-shot-03-tool_45f7170f-4b49-4.png)
+- **实际改动**：在 `apps/console/src/features/conversations/MessageStream.tsx` 为任务专属会话提供上下文快捷操作（「修改或补充当前任务要求」「查看当前任务进展与交付」「调整当前任务的执行步骤」），并清理夹具修订建议中的内部 `step-1` 标识。
+- **修复后截图与活体复测证据（After）**：[live-campaign-after/goal-G/qa-shot-05](../evidence/batch5.3-autonomous-ux/live-campaign-after/goal-G/ai-qa-screenshots/qa-shot-05-tool_32811fca-fa6e-4.png) & [qa-shot-06](../evidence/batch5.3-autonomous-ux/live-campaign-after/goal-G/ai-qa-screenshots/qa-shot-06-tool_32811fca-fa6e-4.png)（Goal G 复测通过，不再出现通用快捷入口与 `step-1` 泄露）。
+
+---
+
+### Batch 5.3 活体复测剩余待优化项（诚实登记 · `NOT_STARTED`）
+
+以下 12 组问题为 `live-campaign-after`（7/7 目标全通、31 条带截图发现）中归纳出的 **1 组已归档 `P1–P2` 离线夹具示例产物观察（Goal A `F-01`/`F-02`）与 11 组次级 `P2–P3` 体验/运维深层优化项**，尚未改动代码，按诚实原则原样登记供后续迭代排期：
+
+| 活体 Finding ID | 级别 | 页面 | 问题摘要 | 状态 | 证据截图 |
+|---|---|---|---|---|---|
+| `F-01` / `F-03` (Goal F) | `P2` | `#/ops/capabilities` | MCP 已展开工具表 `DESCRIPTION` 列浅蓝灰文字对比度偏低，且 `T2`/`WRITE` 风险徽标缺少就地业务影响说明 | `NOT_STARTED` | [goal-F/qa-shot-03](../evidence/batch5.3-autonomous-ux/live-campaign-after/goal-F/ai-qa-screenshots/qa-shot-03-tool_1d7a1d7d-cce8-4.png) |
+| `F-05` / `F-06` (Goal F) | `P2` | `#/ops/evolution` | 提案表单 `trafficCapBps (1000)` / `Cost Cap (µUSD) (500000)` 缺百分比与美元换算；A/B/C 实验空态未指明创建前置路径 | `NOT_STARTED` | [goal-F/qa-shot-04](../evidence/batch5.3-autonomous-ux/live-campaign-after/goal-F/ai-qa-screenshots/qa-shot-04-tool_1d7a1d7d-cce8-4.png) |
+| `E-03` / `E-04` (Goal E) | `P2` | `#/ops/system` | 离线回放表单未提供按任务定位入口；无可用备份时红色 `Execute DR Drill` 仍可点且缺 `Fence Old Site` 前置影响说明 | `NOT_STARTED` | [goal-E/qa-shot-05](../evidence/batch5.3-autonomous-ux/live-campaign-after/goal-E/ai-qa-screenshots/qa-shot-05-tool_6d2994b2-591e-4.png) |
+| `E-01` (Goal E) | `P2` | `#/ops/execution` | 执行总览首屏先展示配额与新建任务表单，现有任务行位于首屏下方 | `NOT_STARTED` | [goal-E/qa-shot-04](../evidence/batch5.3-autonomous-ux/live-campaign-after/goal-E/ai-qa-screenshots/qa-shot-04-tool_6d2994b2-591e-4.png) |
+| `C-03` / `C-04` (Goal C) | `P2`–`P3` | `#/approvals?tab=history` | 外部邮件归档卡片未单独突出邮件主题字段；归档视图顶部的「当前队列已清空」可更明确标注为「待办队列已清空」 | `NOT_STARTED` | [goal-C/qa-shot-07](../evidence/batch5.3-autonomous-ux/live-campaign-after/goal-C/ai-qa-screenshots/qa-shot-07-tool_3f15760a-668e-4.png) |
+| `D-01` / `D-02` (Goal D) | `P2`–`P3` | `#/ops/models` | 模型目录深层页签/表头为英文（受 M1–M7 契约保留约束），且 `Quality` 列同时叠放评分与毫秒延迟未分列标注量表 | `NOT_STARTED` | [goal-D/qa-shot-03](../evidence/batch5.3-autonomous-ux/live-campaign-after/goal-D/ai-qa-screenshots/qa-shot-03-tool_8574b1f8-b49d-4.png) |
+| `D-03` / `D-04` / `D-05` (Goal D) | `P2`–`P3` | `#/ops/memory` | 记忆页深层表单使用英文技术字段（`scopeRef`/`rightsRef`/`Tombstone + Reverse Lineage`）、窄输入框裁切示例且空态缺直达录入引导 | `NOT_STARTED` | [goal-D/qa-shot-04](../evidence/batch5.3-autonomous-ux/live-campaign-after/goal-D/ai-qa-screenshots/qa-shot-04-tool_8574b1f8-b49d-4.png) |
+| `F-01` / `F-02` (Goal A) | `P1`–`P2` | `#/deliverables` | 注：系离线确定性 QA 夹具生成的匿名「竞品 A/B/C」示例正文而非生产模型输出，保留诚实记录 | `NOT_STARTED` | [goal-A/qa-shot-06](../evidence/batch5.3-autonomous-ux/live-campaign-after/goal-A/ai-qa-screenshots/qa-shot-06-tool_b5a3f93d-2dc0-4.png)、[qa-shot-07](../evidence/batch5.3-autonomous-ux/live-campaign-after/goal-A/ai-qa-screenshots/qa-shot-07-tool_b5a3f93d-2dc0-4.png) |
+| `F-03` / `F-04` (Goal A) | `P3` | `#/deliverables` | 交付页顶部突出 `task_...` 格式任务 ID 查找入口；预览抽屉标题与下载/关闭按钮在顶部和底栏重复出现 | `NOT_STARTED` | [goal-A/qa-shot-06](../evidence/batch5.3-autonomous-ux/live-campaign-after/goal-A/ai-qa-screenshots/qa-shot-06-tool_b5a3f93d-2dc0-4.png)、[qa-shot-07](../evidence/batch5.3-autonomous-ux/live-campaign-after/goal-A/ai-qa-screenshots/qa-shot-07-tool_b5a3f93d-2dc0-4.png) |
+| `UX-01`–`03` (Goal B & G) | `P3` | `#/tasks/:id`, `#/settings`, `#/conversations/:id` | 摘要卡标题「已完成」与验收口径可进一步统一；首屏两处「进入 AI 对话协作」按钮；`#/settings`「信封/预占/财务 CLI」术语可补充业务释义；对话右栏底部验收按钮在首屏下缘半露 | `NOT_STARTED` | [goal-B/qa-shot-04](../evidence/batch5.3-autonomous-ux/live-campaign-after/goal-B/ai-qa-screenshots/qa-shot-04-tool_4c76ec8d-b813-4.png)、[qa-shot-05](../evidence/batch5.3-autonomous-ux/live-campaign-after/goal-B/ai-qa-screenshots/qa-shot-05-tool_4c76ec8d-b813-4.png)、[goal-G/qa-shot-05](../evidence/batch5.3-autonomous-ux/live-campaign-after/goal-G/ai-qa-screenshots/qa-shot-05-tool_32811fca-fa6e-4.png) |
+| `C-01` / `C-02` (Goal C) | `P3` | `#/ops/governance` | 契约标题 `Pending Action Approvals (SoD Enforced)` 保持英文；顶栏与护栏卡同屏各有一处红色「紧急止停」按钮 | `NOT_STARTED` | [goal-C/qa-shot-06](../evidence/batch5.3-autonomous-ux/live-campaign-after/goal-C/ai-qa-screenshots/qa-shot-06-tool_3f15760a-668e-4.png) |
+| `E-02` / `E-05` / `F-02` / `F-04` / `F-07` | `P3` | `#/ops/*` | 运维子页部分英文技术页签、`qa_browser` 启动参数默认展开、`Approval Ref` / `touchedPaths` 预填输入框末位轻微裁切等细节打磨 | `NOT_STARTED` | [goal-E/qa-shot-05](../evidence/batch5.3-autonomous-ux/live-campaign-after/goal-E/ai-qa-screenshots/qa-shot-05-tool_6d2994b2-591e-4.png)、[goal-F/qa-shot-03](../evidence/batch5.3-autonomous-ux/live-campaign-after/goal-F/ai-qa-screenshots/qa-shot-03-tool_1d7a1d7d-cce8-4.png) |

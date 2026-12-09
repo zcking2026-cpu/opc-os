@@ -25,6 +25,99 @@ import { z } from 'zod';
 import { authenticateBearerRequest } from './auth.js';
 import { parseWithZod } from './http-utils.js';
 
+export interface QaMcpIsolationPolicy {
+  readonly reservedServerIds?: readonly string[];
+  readonly denyRawStdio?: boolean;
+  readonly denyPlaywrightPreset?: boolean;
+  readonly allowedHttpOrigins?: readonly string[];
+}
+
+const QA_MCP_ISOLATION_POLICY_SYMBOL = Symbol.for('opc.server.qaMcpIsolationPolicy');
+
+/**
+ * Attaches an optional fixture-wide QA MCP isolation policy to a Fastify server instance
+ * without altering production route wiring or defaults.
+ */
+export function setQaMcpIsolationPolicy(
+  app: FastifyInstance,
+  policy: QaMcpIsolationPolicy,
+): void {
+  (app as unknown as Record<symbol, QaMcpIsolationPolicy>)[QA_MCP_ISOLATION_POLICY_SYMBOL] = policy;
+}
+
+export function getQaMcpIsolationPolicy(app: FastifyInstance): QaMcpIsolationPolicy | undefined {
+  return (app as unknown as Record<symbol, QaMcpIsolationPolicy | undefined>)[
+    QA_MCP_ISOLATION_POLICY_SYMBOL
+  ];
+}
+
+function isReservedQaServerId(
+  policy: QaMcpIsolationPolicy | undefined,
+  serverId: string | undefined,
+): boolean {
+  if (
+    policy?.reservedServerIds === undefined ||
+    policy.reservedServerIds.length === 0 ||
+    serverId === undefined
+  ) {
+    return false;
+  }
+  const normalized = serverId.trim().toLowerCase();
+  return policy.reservedServerIds.some((item) => item.trim().toLowerCase() === normalized);
+}
+
+function assertNotReservedQaServerId(
+  policy: QaMcpIsolationPolicy | undefined,
+  serverId: string | undefined,
+  action: McpAdminAction,
+): void {
+  if (isReservedQaServerId(policy, serverId)) {
+    throw new OpcError(
+      'FORBIDDEN',
+      `External MCP server "${serverId}" is reserved by QA MCP isolation policy and cannot be mutated via ${action}`,
+      serverId !== undefined ? { serverId } : undefined,
+    );
+  }
+}
+
+function assertAllowedQaHttpOrigin(
+  policy: QaMcpIsolationPolicy | undefined,
+  rawUrl: string,
+  serverId?: string,
+): void {
+  if (policy?.allowedHttpOrigins === undefined) {
+    return;
+  }
+  let parsedOrigin: string;
+  try {
+    parsedOrigin = new URL(rawUrl).origin;
+  } catch {
+    throw new OpcError(
+      'FORBIDDEN',
+      'External HTTP MCP URL is not permitted by QA MCP isolation policy',
+      serverId !== undefined ? { serverId } : undefined,
+    );
+  }
+  const allowedOrigins = new Set(
+    policy.allowedHttpOrigins
+      .map((entry) => {
+        try {
+          return new URL(entry).origin;
+        } catch {
+          return entry.trim();
+        }
+      })
+      .filter((entry) => entry.length > 0),
+  );
+  if (!allowedOrigins.has(parsedOrigin)) {
+    throw new OpcError(
+      'FORBIDDEN',
+      `External HTTP MCP origin "${parsedOrigin}" is not permitted by QA MCP isolation policy`,
+      serverId !== undefined ? { serverId } : undefined,
+    );
+  }
+}
+
 export interface RegisterMcpRoutesOptions {
   readonly pool: Pool;
   readonly bus: CommandBus;
@@ -33,6 +126,7 @@ export interface RegisterMcpRoutesOptions {
   readonly artifactStore?: LocalArtifactStore;
   readonly sandboxRunner?: SandboxRunnerPort;
   readonly trustedRawStdioCompanyId?: CompanyId;
+  readonly qaMcpIsolationPolicy?: QaMcpIsolationPolicy;
 }
 
 export interface McpServersResponse {
@@ -719,6 +813,8 @@ export function registerMcpRoutes(app: FastifyInstance, options: RegisterMcpRout
     sandboxRunner,
     trustedRawStdioCompanyId,
   } = options;
+  const resolveQaPolicy = (): QaMcpIsolationPolicy | undefined =>
+    options.qaMcpIsolationPolicy ?? getQaMcpIsolationPolicy(app);
 
   // GET /api/mcp/servers — Live external MCP server connections (authorized view)
   app.get('/api/mcp/servers', async (request, reply) => {
@@ -803,6 +899,31 @@ export function registerMcpRoutes(app: FastifyInstance, options: RegisterMcpRout
       'external MCP server connection body',
     );
 
+    const qaPolicy = resolveQaPolicy();
+    const effectiveTargetServerId = 'preset' in body ? (body.serverId ?? 'browser') : body.serverId;
+    assertNotReservedQaServerId(qaPolicy, effectiveTargetServerId, 'connect');
+    if (
+      'preset' in body &&
+      body.preset === 'playwright-browser' &&
+      qaPolicy?.denyPlaywrightPreset === true
+    ) {
+      throw new OpcError(
+        'FORBIDDEN',
+        'Playwright browser preset MCP servers are disabled by QA MCP isolation policy',
+        { serverId: effectiveTargetServerId },
+      );
+    }
+    if ('transport' in body && body.transport === 'stdio' && qaPolicy?.denyRawStdio === true) {
+      throw new OpcError(
+        'FORBIDDEN',
+        'Raw stdio external MCP servers are disabled by QA MCP isolation policy',
+        { serverId: effectiveTargetServerId },
+      );
+    }
+    if ('transport' in body && body.transport === 'http') {
+      assertAllowedQaHttpOrigin(qaPolicy, body.url, effectiveTargetServerId);
+    }
+
     if (
       'transport' in body &&
       body.transport === 'stdio' &&
@@ -881,6 +1002,7 @@ export function registerMcpRoutes(app: FastifyInstance, options: RegisterMcpRout
       ...(rawParamId !== undefined ? { serverId: rawParamId } : {}),
     });
     const params = parseWithZod(SERVER_ID_PARAM_SCHEMA, request.params, 'MCP server id param');
+    assertNotReservedQaServerId(resolveQaPolicy(), params.id, 'disconnect');
 
     if (externalMcpManager === undefined) {
       throw new OpcError(
@@ -938,9 +1060,14 @@ export function registerMcpRoutes(app: FastifyInstance, options: RegisterMcpRout
     }
 
     const params = parsedParams.data;
+    const qaPolicy = resolveQaPolicy();
+    assertNotReservedQaServerId(qaPolicy, params.id, 'reconnect');
     const rawReconnectBody =
       request.body === undefined || request.body === null ? {} : request.body;
     const parsedBody = RECONNECT_EXTERNAL_MCP_BODY_SCHEMA.safeParse(rawReconnectBody);
+    if (parsedBody.success && parsedBody.data.url !== undefined) {
+      assertAllowedQaHttpOrigin(qaPolicy, parsedBody.data.url, params.id);
+    }
     const resupplyOptions = parsedBody.success
       ? {
           ...(parsedBody.data.args !== undefined ? { args: parsedBody.data.args } : {}),
@@ -961,6 +1088,14 @@ export function registerMcpRoutes(app: FastifyInstance, options: RegisterMcpRout
         ...(trustedRawStdioCompanyId !== undefined ? { trustedRawStdioCompanyId } : {}),
         ...resupplyOptions,
         authorizeResolvedTarget: async (resolved) => {
+          assertNotReservedQaServerId(qaPolicy, params.id, 'reconnect');
+          if (qaPolicy?.denyRawStdio === true && resolved.requiresRawStdio) {
+            throw new OpcError(
+              'FORBIDDEN',
+              'Raw stdio external MCP servers are disabled by QA MCP isolation policy',
+              { serverId: params.id },
+            );
+          }
           authEpochs = await authorizeMcpAdminHuman(bus, auth, request, 'reconnect', {
             serverId: params.id,
             requiresTrustedRawStdio: resolved.requiresRawStdio,
@@ -1058,6 +1193,7 @@ export function registerMcpRoutes(app: FastifyInstance, options: RegisterMcpRout
       ...(rawParamId !== undefined ? { serverId: rawParamId } : {}),
     });
     const params = parseWithZod(SERVER_ID_PARAM_SCHEMA, request.params, 'MCP server id param');
+    assertNotReservedQaServerId(resolveQaPolicy(), params.id, 'open_login');
 
     const body = parseWithZod(
       OPEN_BROWSER_LOGIN_BODY_SCHEMA,

@@ -1130,7 +1130,7 @@ export function SettingsPage() {
           <form className="settings-form" onSubmit={(event) => void handleSaveQuota(event)}>
             <div className="settings-form-grid">
               <Input
-                label="最大并行智能体数（maxAgents）"
+                label="最大并发 AI 成员数"
                 type="number"
                 min={0}
                 step={1}
@@ -1144,7 +1144,7 @@ export function SettingsPage() {
                 }}
               />
               <Input
-                label="最大并发请求槽位（maxRequests）"
+                label="最大并发模型请求数"
                 type="number"
                 min={0}
                 step={1}
@@ -1158,7 +1158,7 @@ export function SettingsPage() {
                 }}
               />
               <Input
-                label="最大排队请求数（maxQueued）"
+                label="最大排队请求数"
                 type="number"
                 min={0}
                 step={1}
@@ -1172,7 +1172,7 @@ export function SettingsPage() {
                 }}
               />
               <Input
-                label="最大排队等待时长 / 毫秒（maxWaitMs）"
+                label="最长排队等待时间（毫秒）"
                 type="number"
                 min={0}
                 step={1000}
@@ -1189,7 +1189,7 @@ export function SettingsPage() {
 
             <div className="settings-form-actions">
               <span className="settings-kv-label">
-                修改提交将携带乐观锁版本校验（CAS），防止多人并发覆盖。
+                保存时会自动进行并发冲突保护，避免多人同时修改相互覆盖。
               </span>
 
               <div className="settings-form-actions-right">

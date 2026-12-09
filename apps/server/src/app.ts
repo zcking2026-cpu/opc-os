@@ -39,7 +39,10 @@ import {
   type BackgroundRuntimeOptions,
 } from './background-runtime.js';
 import { serializeJsonSafe } from './http-utils.js';
+import { setQaMcpIsolationPolicy, type QaMcpIsolationPolicy } from './mcp-routes.js';
 import { registerOpcRoutes } from './routes.js';
+
+export type { QaMcpIsolationPolicy } from './mcp-routes.js';
 
 export type { OverviewQuotaView, OverviewResponse } from './routes.js';
 export {
@@ -87,6 +90,7 @@ export interface CreateOpcServerDeps {
   readonly stagingPatchRunner?: StagingPatchSandboxPort;
   readonly stagingCiVerifier?: StagingCiVerificationPort;
   readonly coordinatorPrincipalId?: PrincipalId;
+  readonly qaMcpIsolationPolicy?: QaMcpIsolationPolicy;
   readonly backgroundWorkers?: BackgroundRuntimeOptions;
 }
 
@@ -348,6 +352,10 @@ export function createOpcServer(deps: CreateOpcServerDeps): FastifyInstance {
     deps.embeddingProvider === null
       ? null
       : (deps.embeddingProvider ?? new DeterministicEmbeddingProvider());
+
+  if (deps.qaMcpIsolationPolicy !== undefined) {
+    setQaMcpIsolationPolicy(app, deps.qaMcpIsolationPolicy);
+  }
 
   registerOpcRoutes(app, {
     pool: deps.pool,

@@ -9,7 +9,10 @@ import {
   type IsolatedOpcBrowserApp,
 } from './fixtures/opc-test-app.js';
 
-const SCREENSHOT_DIR = process.env['OPC_QA_SCREENSHOT_DIR']?.trim() || '';
+const SCREENSHOT_DIR =
+  process.env['OPC_QA_SCREENSHOT_DIR']?.trim() ||
+  process.env['OPC_UI_CAPTURE_DIR']?.trim() ||
+  '';
 
 async function maybeCapture(page: Page, filename: string): Promise<void> {
   if (SCREENSHOT_DIR.length === 0) {
@@ -173,26 +176,92 @@ test.describe('Batch 5.2 — Core User Journeys (A–E) & Fail-Closed Loopback B
       await loginViaUi(page, opcApp.origin, opcApp.founderToken);
       await maybeCapture(page, 'journey-a-01-home.png');
 
-      // Submit natural-language research request from Home Composer -> hands off into AI 总台 (#/conversations)
+      // Submit preliminary request from Home Composer -> hands off into AI 总台 (#/conversations)
       const composer = page.getByLabel('描述你想交给 AI 团队完成的工作');
       await expect(composer).toBeVisible();
-      await composer.fill('帮我做一份 AI 竞品深度调研报告，对比 3 家主流平台并给出定价建议');
+      await composer.fill('帮我先起草一份 AI 竞品初版方案');
       await page.getByRole('button', { name: /交给 AI 团队规划|交办给 AI 团队|立即提交/ }).first().click();
 
-      // Should land inside AI 总台对话 and receive structured task proposal
+      // Should land inside AI 总台对话 and receive first structured task proposal
       await expect(page).toHaveURL(/#\/conversations/);
-      await expect(page.getByRole('button', { name: '确认并启动任务' })).toBeVisible({
-        timeout: 25_000,
-      });
+      const launchButtons = page.getByRole('button', { name: '确认并启动任务' });
+      await expect(launchButtons).toHaveCount(1, { timeout: 25_000 });
+
+      // Generate a SECOND proposal in the same general conversation BEFORE launching the second one
+      const generalChatInput = page.getByLabel('输入消息');
+      await expect(generalChatInput).toBeVisible({ timeout: 10_000 });
+      await generalChatInput.fill('帮我做一份 AI 竞品深度调研报告，对比 3 家主流平台并给出定价建议');
+      await page.getByRole('button', { name: '发送' }).click();
+      await expect(launchButtons).toHaveCount(2, { timeout: 25_000 });
       await maybeCapture(page, 'journey-a-02-conversations-proposal.png');
 
-      // Confirm structured proposal to create & start task
-      await page.getByRole('button', { name: '确认并启动任务' }).click();
+      // Confirm ONLY the second structured proposal to create & start task
+      const generalThreadUrl = page.url();
+      await launchButtons.nth(1).click();
+      await expect(page.getByText('已确认并启动').first()).toBeVisible({ timeout: 20_000 });
+      await expect(page).toHaveURL(/#\/conversations\/[0-9a-f-]{36}/i, { timeout: 15_000 });
+      expect(page.url()).not.toBe(generalThreadUrl);
+
+      // Reload the launched task thread to verify server persistence of per-turn dispatch binding
+      await page.reload({ waitUntil: 'domcontentloaded' });
+
+      // Regression (UX-53-01 / F-001): ONLY the selected proposal shows "已确认并启动" + "查看任务详情";
+      // the earlier unselected draft copied into the task thread renders as read-only "历史草案 · 未启动"
+      const taskThreadProposalCards = page.locator('.conv-proposal-card');
+      await expect(taskThreadProposalCards).toHaveCount(2, { timeout: 15_000 });
+
+      const unselectedDraftCard = taskThreadProposalCards.nth(0);
+      await expect(unselectedDraftCard).toContainText('历史草案 · 未启动');
+      await expect(unselectedDraftCard).not.toContainText('已确认并启动');
+      await expect(unselectedDraftCard.getByRole('button', { name: '确认并启动任务' })).toHaveCount(0);
+      await expect(unselectedDraftCard.getByRole('button', { name: '查看任务详情' })).toHaveCount(0);
+
+      const selectedLaunchedCard = taskThreadProposalCards.nth(1);
+      await expect(selectedLaunchedCard).toContainText('已确认并启动');
+      await expect(selectedLaunchedCard).not.toContainText('历史草案 · 未启动');
+      await expect(selectedLaunchedCard.getByRole('button', { name: '查看任务详情' })).toHaveCount(1);
+      await expect(selectedLaunchedCard.getByRole('button', { name: '确认并启动任务' })).toHaveCount(0);
+
+      await expect(page.getByText('已确认并启动')).toHaveCount(1);
+      await expect(page.getByRole('button', { name: '确认并启动任务' })).toHaveCount(0);
+
+      // Regression (F-002): a fresh proposal generated inside an active task conversation must keep
+      // interactive launch controls ("确认并启动任务") instead of being mislabeled as "历史草案 · 未启动"
+      const taskThreadChatInput = page.getByLabel('输入消息');
+      await expect(taskThreadChatInput).toBeVisible({ timeout: 10_000 });
+      await taskThreadChatInput.fill('请另外规划一份开发者生态定价分析报告');
+      await page.getByRole('button', { name: '发送' }).click();
+
+      await expect(taskThreadProposalCards).toHaveCount(3, { timeout: 25_000 });
+      const freshProposalCard = taskThreadProposalCards.nth(2);
+      await expect(freshProposalCard).not.toContainText('历史草案 · 未启动');
+      await expect(freshProposalCard).not.toContainText('已确认并启动');
       await expect(
-        page.getByRole('button', { name: /查看完整任务详情|查看任务详情|任务详情/ }).first(),
-      ).toBeVisible({
-        timeout: 20_000,
-      });
+        freshProposalCard.getByRole('button', { name: '确认并启动任务' }),
+      ).toBeVisible();
+      await expect(
+        freshProposalCard.getByRole('button', { name: '确认并启动任务' }),
+      ).toBeEnabled();
+
+      // Reload the active task thread to verify server persistence preserves seeded vs fresh distinction
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await expect(taskThreadProposalCards).toHaveCount(3, { timeout: 15_000 });
+      await expect(taskThreadProposalCards.nth(0)).toContainText('历史草案 · 未启动');
+      await expect(
+        taskThreadProposalCards.nth(0).getByRole('button', { name: '确认并启动任务' }),
+      ).toHaveCount(0);
+      await expect(taskThreadProposalCards.nth(1)).toContainText('已确认并启动');
+      await expect(
+        taskThreadProposalCards.nth(1).getByRole('button', { name: '确认并启动任务' }),
+      ).toHaveCount(0);
+      await expect(taskThreadProposalCards.nth(2)).not.toContainText('历史草案 · 未启动');
+      await expect(taskThreadProposalCards.nth(2)).not.toContainText('已确认并启动');
+      await expect(
+        taskThreadProposalCards.nth(2).getByRole('button', { name: '确认并启动任务' }),
+      ).toBeVisible();
+      await expect(
+        taskThreadProposalCards.nth(2).getByRole('button', { name: '确认并启动任务' }),
+      ).toBeEnabled();
 
       // Deterministically execute background worker step so deliverable is produced -> VERIFYING
       await opcApp.tickWorkersOnce();
@@ -446,8 +515,10 @@ test.describe('Batch 5.2 — Core User Journeys (A–E) & Fail-Closed Loopback B
       await page.getByRole('button', { name: '取消任务' }).click();
       const confirmDialog = page.getByRole('dialog');
       await expect(confirmDialog).toBeVisible({ timeout: 10_000 });
+      await expect(confirmDialog.getByRole('button', { name: /确认取消/ })).toBeVisible();
       await page.waitForTimeout(250);
       await maybeCapture(page, 'journey-b-03b-cancel-confirm-dialog.png');
+      await maybeCapture(page, 'confirm-dialog-01-cancel-task.png');
       await confirmDialog.getByRole('button', { name: /确认取消/ }).click();
 
       await expect(page.getByText('任务取消回执（实际执行记录）')).toBeVisible({ timeout: 15_000 });
@@ -585,6 +656,7 @@ test.describe('Batch 5.2 — Core User Journeys (A–E) & Fail-Closed Loopback B
       await expect(confirmDialog).toBeVisible();
       await page.waitForTimeout(250);
       await maybeCapture(page, 'journey-d-02-approval-confirm-dialog.png');
+      await maybeCapture(page, 'confirm-dialog-03-approval-action.png');
       await confirmDialog.getByRole('button', { name: '确认批准执行' }).click();
 
       await expect(page.getByText(/已授权执行「发送邮件：Q4 竞品调研摘要同步」/)).toBeVisible({
@@ -594,13 +666,53 @@ test.describe('Batch 5.2 — Core User Journeys (A–E) & Fail-Closed Loopback B
         page.getByRole('heading', { name: '发送邮件：Q4 竞品调研摘要同步' }),
       ).toBeHidden({ timeout: 15_000 });
 
-      // 2. Switch to Verifications tab -> submit RETRY with explicit notes
+      // 1b. Switch to Approval History archive tab (UX-011) -> verify real PG-backed approved record
+      const historyRespPromise = page.waitForResponse(
+        (res) => res.url().includes('/api/approvals/history') && res.status() === 200,
+        { timeout: 15_000 },
+      );
+      await page.getByRole('tab', { name: /已处理归档/ }).click();
+      await expect(page).toHaveURL(/#\/approvals\?tab=history/, { timeout: 10_000 });
+      const historyResp = await historyRespPromise;
+      expect(historyResp.status()).toBe(200);
+
+      const approvedHistoryCard = page
+        .locator(
+          `article[data-history-category="action"][data-history-task-id="${seededApproval.taskId}"]`,
+        )
+        .first();
+      await expect(approvedHistoryCard).toBeVisible({ timeout: 15_000 });
+      await expect(
+        page.getByText(/已展示最近 \d+ 条归档（本分类共 \d+ 条）/).first(),
+      ).toBeVisible({ timeout: 10_000 });
+      await expect(approvedHistoryCard).toContainText('已批准');
+      await expect(approvedHistoryCard).toContainText('Founder QA');
+      await expect(approvedHistoryCard).toContainText('外部合作简报邮件审批任务');
+      await maybeCapture(page, 'journey-d-02b-approval-history.png');
+
+      // 2. Switch to Verifications tab -> verify Reject ConfirmDialog opens & cancels safely, then submit RETRY with explicit notes
       await page.goto(`${opcApp.origin}/#/approvals?tab=verifications`, {
         waitUntil: 'domcontentloaded',
       });
       const verifyCard = page.locator(`[data-verify-step-id="${seededVerify.stepId}"]`);
       await expect(verifyCard).toBeVisible({ timeout: 15_000 });
       await maybeCapture(page, 'journey-d-03-verification-pending.png');
+
+      await verifyCard.getByRole('button', { name: '驳回' }).click();
+      const rejectDialog = page.getByRole('dialog');
+      await expect(rejectDialog).toBeVisible({ timeout: 5_000 });
+      await expect(
+        rejectDialog.getByRole('heading', { name: '确认驳回该阶段成果？' }),
+      ).toBeVisible();
+      await expect(rejectDialog).toContainText('标记为验收未通过（驳回）吗？');
+      await expect(rejectDialog.getByRole('button', { name: '确认驳回' })).toBeVisible();
+      const cancelRejectBtn = rejectDialog.getByRole('button', { name: '再检查一下' });
+      await expect(cancelRejectBtn).toBeVisible();
+      await page.waitForTimeout(250);
+      await maybeCapture(page, 'confirm-dialog-02-verification-reject.png');
+      await cancelRejectBtn.click();
+      await expect(rejectDialog).toBeHidden({ timeout: 5_000 });
+      await expect(verifyCard).toBeVisible();
 
       const reviewNotes = '请补充竞品定价区间表与年度成本估算后再提交复核。';
       await verifyCard.getByLabel(/验收说明/).fill(reviewNotes);
@@ -671,6 +783,13 @@ test.describe('Batch 5.2 — Core User Journeys (A–E) & Fail-Closed Loopback B
       title: '异常恢复验证失败任务',
       failureReason: '上游外部接口返回维护中状态，请稍后重试或调整采集来源。',
     });
+    // Separate submitted_at (2 days ago) from verified_at (just now) to verify failure timestamp accuracy (F-002)
+    await opcApp.pool.query(
+      `UPDATE opc.step_result
+       SET submitted_at = clock_timestamp() - interval '2 days'
+       WHERE company_id = $1 AND step_id = $2`,
+      [opcApp.companyId, failedTask.stepId],
+    );
 
     const context = await createGuardedContext(browser, opcApp.origin);
     const page = await context.newPage();
@@ -739,6 +858,78 @@ test.describe('Batch 5.2 — Core User Journeys (A–E) & Fail-Closed Loopback B
       await maybeCapture(page, 'journey-e-02-failed-task-detail.png');
 
       const failedTimelineSection = page.locator('section[aria-label="动态执行时间线"]');
+      // Regression (UX-53-04 / F-002): failed step card must NOT say "交付于", must use verified_at for "失败于"
+      // (never mislabeling submitted_at), and must fall back to neutral "记录于" when verified_at is absent
+      await expect(
+        failedTimelineSection
+          .getByText('上游外部接口返回维护中状态，请稍后重试或调整采集来源。')
+          .first(),
+      ).toBeVisible({ timeout: 15_000 });
+      const failedTimelineText = await failedTimelineSection.innerText();
+      expect(failedTimelineText).not.toContain('交付于');
+      expect(failedTimelineText).toContain('失败于 刚刚');
+      expect(failedTimelineText).not.toContain('2 天前');
+
+      // Also verify an earlier RETRY verification timestamp is NOT mislabeled as a later execution failure time
+      await opcApp.pool.query(
+        `UPDATE opc.step_result
+         SET verdict = 'RETRY'
+         WHERE company_id = $1 AND step_id = $2`,
+        [opcApp.companyId, failedTask.stepId],
+      );
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await expect(
+        failedTimelineSection
+          .getByText('上游外部接口返回维护中状态，请稍后重试或调整采集来源。')
+          .first(),
+      ).toBeVisible({ timeout: 15_000 });
+      const failedAfterRetryVerdictText = await failedTimelineSection.innerText();
+      expect(failedAfterRetryVerdictText).not.toContain('交付于');
+      expect(failedAfterRetryVerdictText).not.toContain('失败于');
+      expect(failedAfterRetryVerdictText).toContain('记录于 2 天前');
+
+      await opcApp.pool.query(
+        `UPDATE opc.step_result
+         SET verdict = 'FAIL', verified_at = NULL
+         WHERE company_id = $1 AND step_id = $2`,
+        [opcApp.companyId, failedTask.stepId],
+      );
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await expect(
+        failedTimelineSection
+          .getByText('上游外部接口返回维护中状态，请稍后重试或调整采集来源。')
+          .first(),
+      ).toBeVisible({ timeout: 15_000 });
+      const failedNoVerifiedAtText = await failedTimelineSection.innerText();
+      expect(failedNoVerifiedAtText).not.toContain('交付于');
+      expect(failedNoVerifiedAtText).not.toContain('失败于');
+      expect(failedNoVerifiedAtText).toContain('记录于 2 天前');
+
+      // Regression (F-001): a failed step WITH submitted deliverable text must STILL show "失败于 刚刚"
+      // (using verified_at) and NEVER mislabel the rejected submission as "交付于"
+      await opcApp.pool.query(
+        `UPDATE opc.step_result
+         SET output_json = jsonb_build_object(
+               'summary', '步骤返回不完整结果，等待复核判定。',
+               'outputText', '已提交但被验收驳回的报告初稿正文'
+             ),
+             verdict = 'FAIL',
+             verified_at = clock_timestamp()
+         WHERE company_id = $1 AND step_id = $2`,
+        [opcApp.companyId, failedTask.stepId],
+      );
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await expect(
+        failedTimelineSection.getByText('已提交但被验收驳回的报告初稿正文').first(),
+      ).toBeVisible({ timeout: 15_000 });
+      const failedWithDeliverableText = await failedTimelineSection.innerText();
+      expect(failedWithDeliverableText).not.toContain('交付于');
+      expect(failedWithDeliverableText).toContain('失败于 刚刚');
+      expect(failedWithDeliverableText).not.toContain('2 天前');
+      const statusNarrativeSection = page.locator('section[aria-label="状态说明与待补充信息"]');
+      await expect(
+        statusNarrativeSection.getByText(/上游外部接口返回维护中状态/).first(),
+      ).toBeVisible({ timeout: 10_000 });
       const recoveryAffordanceBtn = failedTimelineSection
         .getByRole('button', { name: '提出修改意见' })
         .first();
@@ -781,6 +972,41 @@ test.describe('Batch 5.2 — Core User Journeys (A–E) & Fail-Closed Loopback B
       await expect(page.getByRole('heading', { name: '登录 OPC OS' })).toBeHidden({
         timeout: 10_000,
       });
+    } finally {
+      await context.close();
+    }
+  });
+
+  test('Confirmation Modals — Sign Out Confirm Dialog (Cancel preserves session & Open-Dialog Evidence)', async () => {
+    const freshFounderToken = await opcApp.issueFreshFounderToken();
+    const context = await createGuardedContext(browser, opcApp.origin);
+    const page = await context.newPage();
+    try {
+      await loginViaUi(page, opcApp.origin, freshFounderToken);
+      await expect(page).toHaveURL(/\/(?:#\/home)?$/);
+
+      const accountMenuBtn = page.getByRole('button', { name: 'Founder QA 账号菜单' });
+      await expect(accountMenuBtn).toBeVisible({ timeout: 10_000 });
+      await accountMenuBtn.click();
+
+      const signOutMenuItem = page.getByRole('menuitem', { name: '退出登录' });
+      await expect(signOutMenuItem).toBeVisible({ timeout: 5_000 });
+      await signOutMenuItem.click();
+
+      const signOutDialog = page.getByRole('dialog');
+      await expect(signOutDialog).toBeVisible({ timeout: 5_000 });
+      await expect(signOutDialog.getByRole('heading', { name: '确认退出登录？' })).toBeVisible();
+      await expect(signOutDialog.getByRole('button', { name: '退出登录' })).toBeVisible();
+      const cancelBtn = signOutDialog.getByRole('button', { name: '取消' });
+      await expect(cancelBtn).toBeVisible();
+      await page.waitForTimeout(250);
+      await maybeCapture(page, 'confirm-dialog-04-sign-out.png');
+
+      await cancelBtn.click();
+      await expect(signOutDialog).toBeHidden({ timeout: 5_000 });
+      await expect(page).toHaveURL(/\/(?:#\/home)?$/);
+      await expect(page.getByText('OPC Browser QA Co').first()).toBeVisible();
+      await expect(page.getByRole('heading', { name: '登录 OPC OS' })).toHaveCount(0);
     } finally {
       await context.close();
     }

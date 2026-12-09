@@ -1,4 +1,4 @@
-import { useId, useState, type ReactNode } from 'react';
+import { useId, useState, type ReactNode, type Ref } from 'react';
 import type { SemanticTone } from '../colors';
 import { AgentAvatar } from './AgentAvatar';
 import { EmptyState } from './EmptyState';
@@ -20,6 +20,7 @@ export interface TimelineStageItem {
   readonly expandableContent?: ReactNode;
   readonly defaultExpanded?: boolean | undefined;
   readonly actions?: ReactNode;
+  readonly itemRef?: Ref<HTMLLIElement> | undefined;
 }
 
 export interface TimelineProps {
@@ -98,7 +99,12 @@ export function Timeline({ stages, emptyText, className }: TimelineProps) {
           .join(' ');
 
         return (
-          <li key={stage.id} className="ds-timeline-item">
+          <li
+            key={stage.id}
+            {...(stage.itemRef !== undefined ? { ref: stage.itemRef } : {})}
+            data-timeline-stage-id={stage.id}
+            className="ds-timeline-item"
+          >
             <div className="ds-timeline-rail" aria-hidden="true">
               <span className={nodeClasses}>{displayIndex}</span>
               {!isLast && <span className={connectorClasses} />}

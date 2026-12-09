@@ -1,0 +1,14 @@
+{
+  "mode": "live-multimodal",
+  "modelId": "codex/gpt-6.2-sol",
+  "goalId": "F",
+  "harnessStatus": "SUBMITTED_FOR_VERIFICATION",
+  "spendMicroUsd": "19580",
+  "validationError": "Live AI Browser QA run failed: requires at least 1 validated captured PNG screenshot from a successful mcp.qa_browser.browser_take_screenshot call, got 0.",
+  "verifiedArtifactText": "{\"goalCompleted\":false,\"goalSummary\":\"未能在能力注册表中提交 qa_test_mcp 的 HTTP 连接，未验证连接状态及 qa_health_ping 和 qa_list_sample_metrics，也未能巡检演进实验室的界面可读性。\",\"stepsTaken\":[],\"blockers\":[\"任务消息列出了浏览器工具的接口，但当前会话未实际提供可调用的 mcp.qa_browser 工具。无法操作页面、捕获所需 PNG 截图或取得证据调用 ID。十项 UX 维度均未评估。\"],\"findings\":[]}",
+  "observedPages": [],
+  "unboundScreenshotCallIds": [],
+  "ambiguousScreenshotCallIds": [],
+  "savedScreenshots": [],
+  "toolCalls": []
+}

@@ -2,10 +2,10 @@
 
 - **目标仓库与分支**：`zcking2026-cpu/opc-os` · `feat/v4-realignment-stage0-m0`
 - **基线提交（Before）**：`4abf5896b0799d388c1e9a897c60bc855c3c0de7`（Batch 5.1 Ubuntu CI Run #2 `48055042577` 8/8 PASS）
-- **配套缺陷台账**：[ai-browser-qa-issues.md](./ai-browser-qa-issues.md)（11 项实测问题：`10 VERIFIED`、`1 PARTIAL`、`0 BLOCKED`）
+- **配套缺陷台账**：[ai-browser-qa-issues.md](./ai-browser-qa-issues.md)（Batch 5.2 11 项已全量收口为 `11 VERIFIED`、`0 PARTIAL`、`0 BLOCKED`；Batch 5.3 另含 7 项 `UX-53-01`–`UX-53-07` `VERIFIED` 与 12 组 `NOT_STARTED` 归档观察项）
 - **实测证据目录**：
   - Before（基线 `4abf589`）：[docs/evidence/batch5.2-browser-qa/before/](../evidence/batch5.2-browser-qa/before/)（53 个实测文件，含 50 张真实截图、`responsive-a11y-audit.json` 与 AI Browser QA 轨迹）
-  - After（修复复测）：[docs/evidence/batch5.2-browser-qa/after/](../evidence/batch5.2-browser-qa/after/)（严格门禁 13/13 PASS，含多视口/旅程/AI QA 真实截图、`responsive-a11y-audit.json` 与 AI Browser QA 轨迹）
+  - After（修复复测）：[docs/evidence/batch5.2-browser-qa/after/](../evidence/batch5.2-browser-qa/after/)（Batch 5.2 严格门禁 13/13 PASS；Batch 5.3 扩展至 `pnpm test:browser` **16/16 PASS**，含多视口/旅程/AI QA 真实截图、`responsive-a11y-audit.json` 与 AI Browser QA 轨迹）
 
 ---
 
@@ -29,7 +29,7 @@
 
 | 质量维度 | Before（基线 `4abf589`） | After（外科手术式修复后） | 验证依据 |
 |---|---:|---:|---|
-| Playwright + AI Browser QA 严格门禁 | 基线需审计模式豁免 | **13 / 13 PASS**（含真实 PG16 票据取消替换、零成本结算、活体多模态受控验证与表单错误反馈门禁） | `pnpm test:browser`（`npm_config_offline=true`） |
+| Playwright + AI Browser QA 严格门禁 | 基线需审计模式豁免 | Batch 5.2 **13 / 13 PASS**；Batch 5.3 扩展至 **16 / 16 PASS**（含真实 PG16 票据取消替换、零成本结算、活体多模态受控验证、4 类确认弹窗与表单错误反馈门禁） | `pnpm test:browser`（`npm_config_offline=true`） |
 | WCAG 2.1 A/AA `critical` 违规 | **8**（隐藏 file input 无标签） | **0** | [before](../evidence/batch5.2-browser-qa/before/responsive-a11y-audit.json) → [after](../evidence/batch5.2-browser-qa/after/responsive-a11y-audit.json) |
 | WCAG 2.1 A/AA `serious` 违规 | **59**（对比度/ARIA/名称不匹配/表格聚焦） | **0** | 同上（48 次路由×视口扫描 0 违规） |
 | 横向溢出（4 视口 × 12 路由） | **0** | **0** | 同上（`scrollWidth <= clientWidth + 1`） |
@@ -94,9 +94,43 @@
 
 ---
 
-## 6. 诚实保留的已知范围与后续建议
+## 6. Batch 5.3 演进：自主 AI UX 探索、证据强绑定与第十一节全量闭环
 
-1. **审批历史归档表（`UX-011`，`PARTIAL`，对应细则 #8）**：当前审批中心仅展示实时待处理队列并提供「查看近期授权事件」跳转入口；若需在审批中心直接分页查阅已批准/已拒绝历史记录，需后续后端补充专用历史审批查询投影接口。
-2. **窄屏跨空间导航点击深度与危险操作补充抓图（对应细则 #3、#11 `PARTIAL`）**：桌面端全部工作空间及跨空间子模块均在 `<= 2` 次点击内可达，平板/手机端工作空间高频页经底部导航 `1` 次点击可达，但窄屏从首页跨空间至指定运维子模块需经工作空间与运维空间双抽屉共 `4` 次点击（`2 + 2`，保留工作空间与高危运维安全边界）；另 `before/` 基线未留存取消任务/验收修订/紧急止停展开态对照截图，且破坏性「驳回（`FAIL`）」与「退出登录」确认弹窗虽已在组件中实现 `ConfirmDialog` 防护，但暂未纳入自动化弹窗截图归档。
-3. **Operations 深层技术子卡片中文化（`UX-005` 延伸）**：本次聚焦消除运维空间主导航、顶栏、急停控件、核心页头与组织创建表单的中英文割裂；面向高级运维人员的底层技术字段（如 `Service Directory`、`capabilityRef`、`stopEpoch`、`recoveryEpoch`）有意保留技术术语以避免误译或破坏既有 M1–M7 契约测试。
-4. **活体多模态视觉 QA（`OPC_AI_QA_LIVE=1`）**：受 CI 离线/零外部密钥原则限制，CI 默认运行真实 `@playwright/mcp` + `AgentHarness` 确定性快照探索与受控 provider 计费门禁测试；如需在预发布环境接入真实多模态视觉大模型，可通过显式环境变量 `OPC_AI_QA_LIVE=1` + 独立预算上限启用。
+在 Batch 5.2 基线 `7ad767123411819772944cc4d595d8b06a148cb8`（GitHub Actions Run #4 **9/9 GREEN**）之上，Batch 5.3 严格复用既有 `ExternalMcpManager`、`ManagedMcpGateway`、`AgentHarness`、`HttpModelGateway`、`RecordingMcpGateway`、`MeteredLiveQaModelGateway` 与隔离 PG16 浏览器夹具（零第二套框架、零新迁移、零新表），完成了以下升级：
+
+### 6.1 诚实模式隔离与真正目标导向自主探索（Goals A–G × 16 路由）
+
+1. **严格模式分离与可复现 CLI 调用**：默认 CI 仍运行 `$0` 费用的 `deterministic-snapshot` 门禁（不伪装为 LLM 探索）；真实自主探索通过显式 `OPC_AI_QA_LIVE=1` 与 CLI `--live` 标志启用 `live-multimodal` 模式，由真实视觉大模型在 `AgentHarness` 迭代循环中自主观察、决策、执行、重规划，无任何 `stage === 0` 预定义脚本步骤。
+   - 完整复现命令（与 `.github/workflows/ai-ux-live.yml` 及 `package.json` `"qa:ai-browser": "tsx scripts/ai-browser-qa.ts"` 一致，支持参数 `--live`、`--goal=<A..G|逗号列表|all>`、`--model=<id>`、`--max-budget-micro-usd=<amount>`、`--output-dir=<path>`；需配置 `OPC_MODEL_BASE_URL` 与 `OPC_MODEL_API_KEY`）：
+     `OPC_AI_QA_LIVE=1 pnpm exec tsx scripts/ai-browser-qa.ts --live --goal=all --max-budget-micro-usd=12000000 --output-dir=docs/evidence/batch5.3-autonomous-ux/live-campaign-after`
+     （或通过 `package.json` 脚本入口：`OPC_AI_QA_LIVE=1 pnpm qa:ai-browser -- --live --goal=all --max-budget-micro-usd=12000000 --output-dir=docs/evidence/batch5.3-autonomous-ux/live-campaign-after`）。
+2. **工具安全与预算硬护栏**：
+   - `RecordingMcpGateway` 严格限定 11 个安全浏览器工具，在发现 Schema 与执行派发双侧剥离并拒绝 `filename`（阻止宿主机任意落盘并确保 100% 带内 PNG 回传），同时禁止 `browser_evaluate`、`browser_run_code`、`browser_file_upload`。
+   - `QaMcpIsolationPolicy` 在测试夹具内保留 `qa_browser` 不可被 UI 篡改/断开，禁止通过 UI 创建 raw `stdio` 或第二套 `playwright-browser`，仅放行 Goal F 的隔离回环测试 HTTP MCP 服务（`qa_test_mcp`），并由 `createScopedExternalMcpFetchFn`（`redirect: 'error'`）强制阻断跨源请求。
+   - 开启独立 `QA Explorer Metered Envelope` 避免探针结算冻结业务公司主预算信封，全程实施整次调用级总预算上限、最坏情况 Token 预占、真实 PG16 `settleUsage` 结算与 `billingUnresolved` fail-closed。
+3. **修复截图与页面证据强绑定（第八节）**：彻底移除原 `firstPngShot` 复用缺陷，在 `RecordingMcpGateway` 每次 `browser_take_screenshot` 前后自动插入轻量 `browser_snapshot` 括弧探针（~9ms，0 额外 LLM 轮次），按时间 `stateEpoch`、`pageKey`（精确至路由及具体实体 ID）、`viewport` 与标准化主内容哈希 `mainContentHash` 一对一强绑定；强制每条活体 UX Finding 必须包含全部 7 项字段（`evidenceCallIds`、`page`、`viewport`、`screenshotCallId`、`userAction`、`expectedBehavior`、`actualBehavior`），跨页/跨任务/跨视口/异步漂移截图一律 fail-closed 拒收。
+
+### 6.2 真实视觉模型（`codex/gpt-6.2-sol`）Before vs After 实测对比
+
+| 指标 | 修复前（`live-campaign-before`） | 修复后（`live-campaign-after`） | 证据路径 |
+|---|---:|---:|---|
+| 总体套件判定 | `FAILED`（3/7 目标通过） | **`PASSED`（7/7 目标 A–G 全通）** | [before](../evidence/batch5.3-autonomous-ux/live-campaign-before/ai-ux-suite-summary.md) → [after](../evidence/batch5.3-autonomous-ux/live-campaign-after/ai-ux-suite-summary.md) |
+| 16 路由覆盖率（8 工作空间 + 8 运维空间） | `10 / 16` | **`16 / 16`（完整覆盖，均具独立绑定截图且总台/任务会话严格分离）** | 同上 |
+| 真实 MCP 浏览器工具调用 / 校验 PNG 数 | 90 次 / 21 张 | **126 次 / 38 张** | 各目标 `ai-browser-qa-trace.md` |
+| 实结模型开销（micro-USD / 上限） | `4,445,374 / 12,000,000`（`\$4.45`） | **`6,775,956 / 12,000,000`（`\$6.78`）** | PG16 `opc.usage_entry` 实结 |
+| 鉴权令牌泄露扫描 | `CLEAN (0)` | **`CLEAN (0)`** | 全量 trace + 报告校验 |
+| 活体发现并闭环复测消除的 UX 缺陷 | 发现 `UX-53-01`–`UX-53-07` | **7/7 已复测消除（`VERIFIED`）** | [ai-browser-qa-issues.md](./ai-browser-qa-issues.md) |
+
+### 6.3 Batch 5.2 遗留项（第十一节）全部转 `VERIFIED`
+
+1. **细则 #8 & `UX-011`（`PARTIAL → PASS / VERIFIED`）**：零迁移落地真实 PG16 后端接口 `GET /api/approvals/history`（`tests/integration/approval-history-api.test.ts` **3/3 PASS**，覆盖 401/403/400 鉴权与校验、PG16 历史语义与租户隔离、以及全响应 token/32 位十六进制 URL 主机名脱敏并保留干净目标）及审批中心「已处理归档」分类页签，确定性抓图（[journey-d-02b-approval-history.png](../evidence/batch5.3-autonomous-ux/deterministic-captures/journey-d-02b-approval-history.png)）与活体 Goal C 自主进入归档页截图（[qa-shot-07](../evidence/batch5.3-autonomous-ux/live-campaign-after/goal-C/ai-qa-screenshots/qa-shot-07-tool_3f15760a-668e-4.png)）双验证。
+2. **细则 #3 窄屏跨空间点击深度（`PARTIAL → PASS / VERIFIED`）**：在 `WorkspaceLayout.tsx` 仅面向窄屏滑出抽屉新增次级分组「AI 运维快捷入口」（6 个高频运维直达项，`min-height: 44px`，桌面 `240px` 侧栏零改动），在 `768×1024` 与 `390×844` 将 `#/home → #/ops/capabilities` 从 **4 次点击降至 2 次点击**（`打开导航菜单 → 能力与 MCP`），实测截图见 [vp-tablet-768-nav-drawer.png](../evidence/batch5.3-autonomous-ux/deterministic-captures/vp-tablet-768-nav-drawer.png) 与 [vp-mobile-390-mobile-nav-drawer.png](../evidence/batch5.3-autonomous-ux/deterministic-captures/vp-mobile-390-mobile-nav-drawer.png)。
+3. **细则 #11 危险操作确认弹窗全覆盖（`PARTIAL → PASS / VERIFIED`）**：补齐全部 4 类破坏性操作打开态 `ConfirmDialog` 断言与高清截图归档——取消任务（[confirm-dialog-01-cancel-task.png](../evidence/batch5.3-autonomous-ux/deterministic-captures/confirm-dialog-01-cancel-task.png)）、验收驳回（[confirm-dialog-02-verification-reject.png](../evidence/batch5.3-autonomous-ux/deterministic-captures/confirm-dialog-02-verification-reject.png)）、外部审批确认（[confirm-dialog-03-approval-action.png](../evidence/batch5.3-autonomous-ux/deterministic-captures/confirm-dialog-03-approval-action.png)）、运维紧急止停（[vp-desktop-1440-ops-emergency-stop-dialog.png](../evidence/batch5.3-autonomous-ux/deterministic-captures/vp-desktop-1440-ops-emergency-stop-dialog.png) / [vp-mobile-390-ops-emergency-stop-dialog.png](../evidence/batch5.3-autonomous-ux/deterministic-captures/vp-mobile-390-ops-emergency-stop-dialog.png)）与退出登录（[confirm-dialog-04-sign-out.png](../evidence/batch5.3-autonomous-ux/deterministic-captures/confirm-dialog-04-sign-out.png)）。
+4. **独立人工触发活体 CI 工作流**：保持 `.github/workflows/ci.yml` 既有 9 项必检完全不变（`$0` 外部费用），新增 [.github/workflows/ai-ux-live.yml](../../.github/workflows/ai-ux-live.yml)（仅 `workflow_dispatch` 手动/预发布触发、advisory-only 不阻断发布，强制独立模型凭证与预算上限并 `if: always()` 上传完整截图、MCP 轨迹、预算结算与发现归档）。
+5. **Batch 5.3 全量回归实跑结果（0 失败 / 0 跳过）**：`pnpm typecheck`（EXIT 0）、`pnpm typecheck:console`（EXIT 0）、`pnpm verify:console`（**35/35 PASS**）、`pnpm test:unit`（**35 文件 / 461/461 PASS**，含 `tests/unit/ai-browser-qa-controls.test.ts` **31/31 PASS**）、`pnpm test:migrations`（**11/11 PASS**）、`tests/integration/approval-history-api.test.ts`（**3/3 PASS**）、`pnpm test:browser`（**16/16 PASS**）。
+
+### 6.4 诚实保留的后续演进范围
+
+- `live-campaign-after` 归纳的 12 组 `NOT_STARTED` 遗留观察项均已诚实登记于 [ai-browser-qa-issues.md](./ai-browser-qa-issues.md)，其中包含：
+  - **1 组已归档的 `P1–P2` 离线夹具示例产物观察（Goal A `F-01` `[P1]` / `F-02` `[P2]`）**：`#/deliverables` 预览正文呈现匿名「竞品 A/B/C」示例文本而非真实生产模型研究输出，系离线确定性 QA 夹具生成所致，已原样归档留痕；
+  - **11 组次级 `P2–P3` 体验/运维深层打磨项**：如 `#/ops/capabilities` 工具描述浅色字对比度（`F-01`/`F-03`）、`#/ops/evolution` 流量/成本换算（`F-05`/`F-06`）、`#/ops/system` 无备份容灾引导（`E-03`/`E-04`）、对话右栏与详情页验收/结案措辞同步（`UX-01`–`03`）、以及受 M1–M7 契约保留的运维技术子表。

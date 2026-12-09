@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
@@ -269,6 +270,135 @@ export interface RecordedMcpCallEntry {
   readonly thrownError: string | null;
   readonly outputText: string;
   readonly capturedImageCount: number;
+  readonly snapshotContentHash?: string;
+  readonly autoBracketAttempted?: boolean;
+  readonly preScreenshotSnapshotText?: string | null;
+  readonly postScreenshotSnapshotText?: string | null;
+  readonly autoPreSnapshotContentHash?: string;
+  readonly autoPostSnapshotContentHash?: string;
+}
+
+const MAIN_LANDMARK_LINE_REGEX = /^\s*-\s+'?main(?=$|[\s:[\]'"])/i;
+const SHARED_CHROME_LANDMARK_LINE_REGEX =
+  /^\s*-\s+'?(?:complementary|navigation|banner|contentinfo)(?=$|[\s:[\]'"])/i;
+const DIALOG_LANDMARK_LINE_REGEX = /^\s*-\s+'?(?:alert)?dialog(?=$|[\s:[\]'"])/i;
+
+export function extractMainViewSnapshotLines(snapshotText: string): readonly string[] {
+  const lines = snapshotText.split(/\r?\n/);
+  const hasMainLandmark = lines.some((line) => MAIN_LANDMARK_LINE_REGEX.test(line));
+
+  if (hasMainLandmark) {
+    const mainLines: string[] = [];
+    let activeMainIndent: number | null = null;
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (trimmed.length === 0) {
+        continue;
+      }
+      if (trimmed.startsWith('```') || trimmed.startsWith('###')) {
+        activeMainIndent = null;
+        continue;
+      }
+      const indent = line.search(/\S/);
+      if (activeMainIndent !== null) {
+        if (indent > activeMainIndent) {
+          mainLines.push(line);
+          continue;
+        }
+        activeMainIndent = null;
+      }
+      if (MAIN_LANDMARK_LINE_REGEX.test(line)) {
+        activeMainIndent = indent;
+      }
+    }
+    return mainLines;
+  }
+
+  // Fallback when a snapshot omits an explicit `- main` container:
+  // strip shared chrome subtrees (`complementary`, `navigation`, `banner`, `contentinfo`).
+  const nonChromeLines: string[] = [];
+  let skippedChromeIndent: number | null = null;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (
+      trimmed.length === 0 ||
+      trimmed.startsWith('```') ||
+      trimmed.startsWith('###') ||
+      /^(?:-\s*)?Page URL:/i.test(trimmed) ||
+      /^(?:-\s*)?Page Title:/i.test(trimmed)
+    ) {
+      skippedChromeIndent = null;
+      continue;
+    }
+    const indent = line.search(/\S/);
+    if (skippedChromeIndent !== null) {
+      if (indent > skippedChromeIndent) {
+        continue;
+      }
+      skippedChromeIndent = null;
+    }
+    if (SHARED_CHROME_LANDMARK_LINE_REGEX.test(line)) {
+      skippedChromeIndent = indent;
+      continue;
+    }
+    nonChromeLines.push(line);
+  }
+  return nonChromeLines;
+}
+
+export function extractDialogSnapshotLines(snapshotText: string): readonly string[] {
+  const lines = snapshotText.split(/\r?\n/);
+  const dialogLines: string[] = [];
+  let activeDialogIndent: number | null = null;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    if (trimmed.startsWith('```') || trimmed.startsWith('###')) {
+      activeDialogIndent = null;
+      continue;
+    }
+    const indent = line.search(/\S/);
+    if (activeDialogIndent !== null) {
+      if (indent > activeDialogIndent) {
+        dialogLines.push(line);
+        continue;
+      }
+      activeDialogIndent = null;
+    }
+    if (DIALOG_LANDMARK_LINE_REGEX.test(line)) {
+      activeDialogIndent = indent;
+      dialogLines.push(line);
+    }
+  }
+  return dialogLines;
+}
+
+function normalizeSnapshotLineForHash(line: string): string {
+  return line
+    .replace(/\[ref=[^\]]+\]/g, '')
+    .replace(/\[box=[^\]]+\]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Computes a deterministic SHA-256 hex digest over normalized main-view accessibility lines
+ * (plus any open `dialog`/`alertdialog` subtrees rendered outside `main`), stripping volatile
+ * `[ref=...]` and `[box=...]` attributes and normalizing whitespace.
+ * Preserves byte-for-byte compatibility with main-only snapshots when no dialog is present.
+ */
+export function computeNormalizedMainContentHash(snapshotText: string): string {
+  const mainLines = extractMainViewSnapshotLines(snapshotText)
+    .map(normalizeSnapshotLineForHash)
+    .filter((line) => line.length > 0);
+  const dialogLines = extractDialogSnapshotLines(snapshotText)
+    .map(normalizeSnapshotLineForHash)
+    .filter((line) => line.length > 0);
+  const combined =
+    dialogLines.length > 0 ? [...mainLines, '---dialog---', ...dialogLines] : mainLines;
+  return createHash('sha256').update(combined.join('\n'), 'utf8').digest('hex');
 }
 
 export interface RecordingMcpGatewayOptions {
@@ -277,6 +407,7 @@ export interface RecordingMcpGatewayOptions {
   readonly fixtureOrigin: string;
   readonly getCapturedImagesForCall?: (callId: string) => readonly ExternalMcpImageCapture[];
   readonly remoteAllowlist?: readonly string[];
+  readonly enableScreenshotBracketProbes?: boolean;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -439,8 +570,8 @@ function validateCanonicalBrowserToolArgs(
       if (args['target'] !== undefined && !isNonEmptyTrimmedString(args['target'])) {
         return 'browser_snapshot "target" must be a non-empty string when provided';
       }
-      if (args['filename'] !== undefined && !isNonEmptyTrimmedString(args['filename'])) {
-        return 'browser_snapshot "filename" must be a non-empty string when provided';
+      if (args['filename'] !== undefined) {
+        return 'FORBIDDEN:browser_snapshot "filename" is disallowed under QA sandbox policy (omit filename for in-band snapshot capture)';
       }
       if (
         args['depth'] !== undefined &&
@@ -569,8 +700,8 @@ function validateCanonicalBrowserToolArgs(
       ) {
         return 'browser_take_screenshot "type" must be png, jpeg, or webp';
       }
-      if (args['filename'] !== undefined && !isNonEmptyTrimmedString(args['filename'])) {
-        return 'browser_take_screenshot "filename" must be a non-empty string when provided';
+      if (args['filename'] !== undefined) {
+        return 'FORBIDDEN:browser_take_screenshot "filename" is disallowed under QA sandbox policy (omit filename so PNG bytes are returned in-band)';
       }
       if (args['fullPage'] !== undefined && typeof args['fullPage'] !== 'boolean') {
         return 'browser_take_screenshot "fullPage" must be a boolean when provided';
@@ -637,6 +768,9 @@ export class RecordingMcpGateway implements McpGatewayPort {
   readonly #fixtureOrigin: string;
   readonly #allowedToolNames: ReadonlySet<string>;
   readonly #navigateToolName: string;
+  readonly #snapshotToolName: string;
+  readonly #screenshotToolName: string;
+  readonly #enableScreenshotBracketProbes: boolean;
   readonly #toolNamePrefix: string;
   readonly #getCapturedImagesForCall:
     | ((callId: string) => readonly ExternalMcpImageCapture[])
@@ -652,6 +786,9 @@ export class RecordingMcpGateway implements McpGatewayPort {
     this.#toolNamePrefix = `mcp.${this.#qaServerId}.`;
     this.#allowedToolNames = new Set(remotes.map((r) => `${this.#toolNamePrefix}${r}`));
     this.#navigateToolName = `${this.#toolNamePrefix}browser_navigate`;
+    this.#snapshotToolName = `${this.#toolNamePrefix}browser_snapshot`;
+    this.#screenshotToolName = `${this.#toolNamePrefix}browser_take_screenshot`;
+    this.#enableScreenshotBracketProbes = options.enableScreenshotBracketProbes !== false;
     this.#getCapturedImagesForCall = options.getCapturedImagesForCall;
   }
 
@@ -681,12 +818,36 @@ export class RecordingMcpGateway implements McpGatewayPort {
     }
 
     this.#discoveredInputSchemas.clear();
-    for (const tool of allowedTools) {
+    const sanitizedTools = allowedTools.map((tool) => {
+      if (
+        (tool.name.endsWith('.browser_take_screenshot') ||
+          tool.name.endsWith('.browser_snapshot')) &&
+        isPlainRecord(tool.inputSchema) &&
+        isPlainRecord(tool.inputSchema['properties']) &&
+        Object.prototype.hasOwnProperty.call(tool.inputSchema['properties'], 'filename')
+      ) {
+        const nextProps = { ...tool.inputSchema['properties'] };
+        delete nextProps['filename'];
+        const nextSchema: Record<string, unknown> = {
+          ...tool.inputSchema,
+          properties: nextProps,
+        };
+        if (Array.isArray(tool.inputSchema['required'])) {
+          nextSchema['required'] = tool.inputSchema['required'].filter((r) => r !== 'filename');
+        }
+        return {
+          ...tool,
+          inputSchema: nextSchema,
+        };
+      }
+      return tool;
+    });
+    for (const tool of sanitizedTools) {
       if (isPlainRecord(tool.inputSchema)) {
         this.#discoveredInputSchemas.set(tool.name, tool.inputSchema);
       }
     }
-    return allowedTools;
+    return sanitizedTools;
   }
 
   #rejectByPolicy(
@@ -710,6 +871,40 @@ export class RecordingMcpGateway implements McpGatewayPort {
       capturedImageCount: 0,
     });
     throw new OpcError(code, errMsg, details);
+  }
+
+  async #runSilentSnapshotProbe(
+    probeCallId: string,
+    signal?: AbortSignal,
+  ): Promise<{ readonly text: string; readonly contentHash: string } | null> {
+    try {
+      const probeRes = await this.#delegate.callTool(
+        {
+          callId: probeCallId,
+          toolName: this.#snapshotToolName,
+          arguments: {},
+        },
+        signal,
+      );
+      if (probeRes.isError) {
+        return null;
+      }
+      const probeOutput = isPlainRecord(probeRes.output) ? probeRes.output : {};
+      if (probeOutput['isError'] === true) {
+        return null;
+      }
+      const probeText = typeof probeOutput['text'] === 'string' ? probeOutput['text'] : '';
+      if (probeText.trim().length === 0) {
+        return null;
+      }
+      const contentHash = computeNormalizedMainContentHash(probeText);
+      return {
+        text: probeText.slice(0, 32_000),
+        contentHash,
+      };
+    } catch {
+      return null;
+    }
   }
 
   async callTool(req: McpToolCallRequest, signal?: AbortSignal): Promise<McpToolCallResult> {
@@ -740,6 +935,30 @@ export class RecordingMcpGateway implements McpGatewayPort {
       );
     }
 
+    // 2.5. Reject forbidden host-write `filename` args BEFORE discovered-schema validation
+    // so strict descriptors (`additionalProperties: false` after schema sanitization) fail
+    // with `FORBIDDEN` (not `VALIDATION_ERROR`) with zero delegation.
+    const remoteName = req.toolName.startsWith(this.#toolNamePrefix)
+      ? req.toolName.slice(this.#toolNamePrefix.length)
+      : req.toolName;
+    if (
+      (remoteName === 'browser_take_screenshot' || remoteName === 'browser_snapshot') &&
+      req.arguments['filename'] !== undefined
+    ) {
+      const reason =
+        remoteName === 'browser_take_screenshot'
+          ? 'browser_take_screenshot "filename" is disallowed under QA sandbox policy (omit filename so PNG bytes are returned in-band)'
+          : 'browser_snapshot "filename" is disallowed under QA sandbox policy (omit filename for in-band snapshot capture)';
+      this.#rejectByPolicy(
+        req,
+        rawArgs,
+        startedAt,
+        'FORBIDDEN',
+        `Invalid arguments for MCP tool "${req.toolName}": ${reason}`,
+        { toolName: req.toolName, violation: reason },
+      );
+    }
+
     // 3. Validate against cached discovered tool inputSchema (if listTools() has run)
     const discoveredSchema = this.#discoveredInputSchemas.get(req.toolName);
     if (discoveredSchema !== undefined) {
@@ -761,18 +980,19 @@ export class RecordingMcpGateway implements McpGatewayPort {
     }
 
     // 4. Canonical browser tool argument validation BEFORE delegating
-    const remoteName = req.toolName.startsWith(this.#toolNamePrefix)
-      ? req.toolName.slice(this.#toolNamePrefix.length)
-      : req.toolName;
     const canonicalViolation = validateCanonicalBrowserToolArgs(remoteName, req.arguments);
     if (canonicalViolation !== null) {
+      const isForbidden = canonicalViolation.startsWith('FORBIDDEN:');
+      const cleanMsg = isForbidden
+        ? canonicalViolation.slice('FORBIDDEN:'.length)
+        : canonicalViolation;
       this.#rejectByPolicy(
         req,
         rawArgs,
         startedAt,
-        'VALIDATION_ERROR',
-        `Invalid arguments for MCP tool "${req.toolName}": ${canonicalViolation}`,
-        { toolName: req.toolName, violation: canonicalViolation },
+        isForbidden ? 'FORBIDDEN' : 'VALIDATION_ERROR',
+        `Invalid arguments for MCP tool "${req.toolName}": ${cleanMsg}`,
+        { toolName: req.toolName, violation: cleanMsg },
       );
     }
 
@@ -817,6 +1037,16 @@ export class RecordingMcpGateway implements McpGatewayPort {
       }
     }
 
+    const shouldBracketScreenshot =
+      this.#enableScreenshotBracketProbes && req.toolName === this.#screenshotToolName;
+    let preProbe: { readonly text: string; readonly contentHash: string } | null = null;
+    if (shouldBracketScreenshot) {
+      preProbe = await this.#runSilentSnapshotProbe(
+        `internal-pre-shot-probe:${req.callId}`,
+        signal,
+      );
+    }
+
     try {
       const res = await this.#delegate.callTool(req, signal);
       const outputRecord = isPlainRecord(res.output) ? res.output : {};
@@ -824,6 +1054,22 @@ export class RecordingMcpGateway implements McpGatewayPort {
       const rawText = typeof outputRecord['text'] === 'string' ? outputRecord['text'] : '';
       const capturedCount = this.#getCapturedImagesForCall?.(req.callId).length ?? 0;
 
+      let postProbe: { readonly text: string; readonly contentHash: string } | null = null;
+      if (shouldBracketScreenshot && !res.isError && !remoteIsError) {
+        postProbe = await this.#runSilentSnapshotProbe(
+          `internal-post-shot-probe:${req.callId}`,
+          signal,
+        );
+      }
+
+      const snapshotContentHash =
+        req.toolName === this.#snapshotToolName &&
+        !res.isError &&
+        !remoteIsError &&
+        rawText.trim().length > 0
+          ? computeNormalizedMainContentHash(rawText)
+          : undefined;
+      const maxRecordedOutputChars = req.toolName === this.#snapshotToolName ? 32_000 : 4_000;
       this.#records.push({
         callId: req.callId,
         toolName: req.toolName,
@@ -833,8 +1079,20 @@ export class RecordingMcpGateway implements McpGatewayPort {
         remoteIsError,
         rejectedByPolicy: false,
         thrownError: null,
-        outputText: rawText.slice(0, 4000),
+        outputText: rawText.slice(0, maxRecordedOutputChars),
         capturedImageCount: capturedCount,
+        ...(snapshotContentHash !== undefined ? { snapshotContentHash } : {}),
+        ...(shouldBracketScreenshot
+          ? {
+              autoBracketAttempted: true,
+              preScreenshotSnapshotText: preProbe?.text ?? null,
+              postScreenshotSnapshotText: postProbe?.text ?? null,
+              ...(preProbe !== null ? { autoPreSnapshotContentHash: preProbe.contentHash } : {}),
+              ...(postProbe !== null
+                ? { autoPostSnapshotContentHash: postProbe.contentHash }
+                : {}),
+            }
+          : {}),
       });
 
       return res;
@@ -850,6 +1108,14 @@ export class RecordingMcpGateway implements McpGatewayPort {
         thrownError: err instanceof Error ? err.message : String(err),
         outputText: '',
         capturedImageCount: 0,
+        ...(shouldBracketScreenshot
+          ? {
+              autoBracketAttempted: true,
+              preScreenshotSnapshotText: preProbe?.text ?? null,
+              postScreenshotSnapshotText: null,
+              ...(preProbe !== null ? { autoPreSnapshotContentHash: preProbe.contentHash } : {}),
+            }
+          : {}),
       });
       throw err;
     }
@@ -860,6 +1126,9 @@ export interface LiveVisionImageAttachment {
   readonly callId: string;
   readonly mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
   readonly bytes: Uint8Array;
+  readonly pageKey?: string;
+  readonly hashRoute?: string;
+  readonly viewport?: string;
 }
 
 /**
@@ -870,6 +1139,7 @@ export interface LiveVisionImageAttachment {
  */
 export function createLiveVisionPrepareModelRequest(options: {
   readonly getPendingScreenshots: () => readonly LiveVisionImageAttachment[];
+  readonly getObservationLedger?: () => string;
   readonly maxImagesPerRequest?: number;
   readonly tokensPerImage?: number;
   readonly providerOverheadInputTokens?: number;
@@ -880,15 +1150,54 @@ export function createLiveVisionPrepareModelRequest(options: {
 
   return (input: HarnessPrepareModelRequestInput): HarnessPreparedModelRequest => {
     const selected = options.getPendingScreenshots().slice(-maxImages);
+    const ledgerText = options.getObservationLedger?.().trim() ?? '';
     if (selected.length === 0) {
-      return { messages: input.messages, additionalInputTokens: providerOverhead };
+      if (ledgerText.length === 0) {
+        return { messages: input.messages, additionalInputTokens: providerOverhead };
+      }
+      const ledgerMsg: ModelMessage = {
+        role: 'user',
+        content: `Verified Screenshot Observation Ledger:\n${ledgerText}`,
+      };
+      return {
+        messages: [...input.messages, ledgerMsg],
+        additionalInputTokens: providerOverhead + Buffer.byteLength(ledgerMsg.content, 'utf8'),
+      };
     }
 
     const callIds = selected.map((item) => item.callId).join(', ');
+    const attachmentMetaLines = selected
+      .map((item) => {
+        const parts: string[] = [];
+        if (item.pageKey !== undefined && item.pageKey.trim().length > 0) {
+          parts.push(`pageKey=${item.pageKey.trim()}`);
+        } else if (item.hashRoute !== undefined && item.hashRoute.trim().length > 0) {
+          parts.push(`route=${item.hashRoute.trim()}`);
+        }
+        if (item.viewport !== undefined && item.viewport.trim().length > 0) {
+          parts.push(`viewport=${item.viewport.trim()}`);
+        }
+        return parts.length > 0 ? `- ${item.callId}: ${parts.join(', ')}` : null;
+      })
+      .filter((line): line is string => line !== null);
+
+    const headerText = [
+      `Inspect the ${selected.length} captured browser screenshot(s) from MCP callId(s): ${callIds}. Report only directly observed UI/UX facts.`,
+      ...(attachmentMetaLines.length > 0
+        ? ['Attached screenshot bindings:', ...attachmentMetaLines]
+        : []),
+      ...(ledgerText.length > 0
+        ? [
+            'Verified Screenshot Observation Ledger (every reported finding MUST cite an exact verified screenshotCallId matching its page & viewport):',
+            ledgerText,
+          ]
+        : []),
+    ].join('\n');
+
     const contentParts: NonNullable<ModelMessage['contentParts']> = [
       {
         type: 'text',
-        text: `Inspect the ${selected.length} captured browser screenshot(s) from MCP callId(s): ${callIds}. Report only directly observed UI/UX facts.`,
+        text: headerText,
       },
       ...selected.map((item) => ({
         type: 'image_url' as const,
@@ -905,8 +1214,13 @@ export function createLiveVisionPrepareModelRequest(options: {
       contentParts,
     };
 
+    const ledgerTokenOverhead =
+      ledgerText.length > 0 || attachmentMetaLines.length > 0
+        ? Buffer.byteLength(headerText, 'utf8')
+        : 0;
     const additionalInputTokens =
       providerOverhead +
+      ledgerTokenOverhead +
       selected.reduce(
         (sum, item) => sum + estimateImageInputTokensFromBytes(item.bytes, tokensPerImage),
         0,

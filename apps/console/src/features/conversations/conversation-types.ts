@@ -114,6 +114,7 @@ export interface ChatTurnItem {
   readonly proposalId?: string;
   readonly draft?: EditableProposalDraft;
   readonly dispatch?: PublicDispatchSnapshotDto;
+  readonly seeded?: boolean;
   readonly referencedTasks?: readonly FounderDeskReferencedTaskDto[];
   readonly degraded?: boolean;
   readonly focusTaskId?: string;
@@ -502,6 +503,7 @@ export function mapThreadMessageToTurn(msg: FounderThreadMessageDto): ChatTurnIt
     ...(msg.proposalId !== undefined ? { proposalId: msg.proposalId } : {}),
     ...(draft !== undefined ? { draft } : {}),
     ...(msg.dispatch !== undefined ? { dispatch: msg.dispatch } : {}),
+    ...(msg.seeded === true ? { seeded: true } : {}),
     ...(msg.referencedTasks !== undefined && msg.referencedTasks.length > 0
       ? { referencedTasks: [...msg.referencedTasks] }
       : {}),

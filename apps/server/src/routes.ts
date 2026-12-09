@@ -250,6 +250,79 @@ const LIST_APPROVALS_QUERY_SCHEMA = z.object({
   limit: z.coerce.number().int().positive().max(1000).optional(),
 });
 
+export type ApprovalHistoryCategory = 'action' | 'verification' | 'clarification';
+
+export type ApprovalHistoryDecisionOutcome =
+  | 'APPROVED'
+  | 'REVOKED'
+  | 'EXPIRED_UNAPPROVED'
+  | 'PASS'
+  | 'RETRY'
+  | 'FAIL'
+  | 'ANSWERED'
+  | 'CANCELLED'
+  | 'EXPIRED';
+
+export type ApprovalHistoryEffectiveLifecycleStatus =
+  | 'ACTIVE'
+  | 'EXHAUSTED'
+  | 'REVOKED'
+  | 'EXPIRED'
+  | 'PASS'
+  | 'RETRY'
+  | 'FAIL'
+  | 'ANSWERED'
+  | 'CANCELLED';
+
+export interface ApprovalHistoryItemDto {
+  readonly id: string;
+  readonly category: ApprovalHistoryCategory;
+  readonly taskId: string;
+  readonly taskTitle: string;
+  readonly stepId: string;
+  readonly stepTitle: string;
+  readonly title: string;
+  readonly summary: string;
+  readonly decisionOutcome: ApprovalHistoryDecisionOutcome;
+  readonly effectiveLifecycleStatus: ApprovalHistoryEffectiveLifecycleStatus;
+  readonly actorPrincipalId: string | null;
+  readonly actorName: string | null;
+  readonly decidedAt: string | null;
+  readonly recordedAt: string;
+  readonly notes: string | null;
+  readonly approvedAt?: string | null;
+  readonly approverName?: string | null;
+  readonly estimatedCostMicroUsd?: string;
+  readonly capabilityRef?: string;
+  readonly targetRef?: string;
+}
+
+export interface ApprovalHistoryCountsDto {
+  readonly action: number;
+  readonly verification: number;
+  readonly clarification: number;
+  readonly total: number;
+}
+
+export interface ApprovalHistoryResponse {
+  readonly items: readonly ApprovalHistoryItemDto[];
+  readonly counts: ApprovalHistoryCountsDto;
+}
+
+const APPROVAL_HISTORY_QUERY_SCHEMA = z
+  .object({
+    category: z.enum(['all', 'action', 'verification', 'clarification']).optional(),
+    limit: z.coerce.number().int().min(1).max(100).optional(),
+    taskId: z.string().uuid().optional(),
+  })
+  .strict();
+
+const VERIFICATION_VERDICT_SUMMARY_LABEL: Readonly<Record<'PASS' | 'RETRY' | 'FAIL', string>> = {
+  PASS: '验收通过',
+  RETRY: '退回修改',
+  FAIL: '验收不通过',
+};
+
 const APPROVE_ACTION_BODY_SCHEMA = z
   .object({
     actionIntentId: z.string().uuid().optional(),
@@ -1401,6 +1474,562 @@ export function registerOpcRoutes(app: FastifyInstance, options: RegisterOpcRout
   };
   app.get('/api/approvals/pending', handleListApprovals);
   app.get('/api/approvals', handleListApprovals);
+
+  // GET /api/approvals/history — PG16-backed decision & approval history across actions, verifications, and clarifications
+  app.get('/api/approvals/history', async (request, reply) => {
+    const auth = await authenticateBearerRequest(pool, request);
+    const query = parseWithZod(
+      APPROVAL_HISTORY_QUERY_SCHEMA,
+      request.query,
+      'approval history query',
+    );
+    const category = query.category ?? 'all';
+    const limit = query.limit ?? 50;
+    const filterTaskId = query.taskId !== undefined ? taskId(query.taskId) : undefined;
+
+    const execResult = await bus.execute<ApprovalHistoryResponse>({
+      command: 'QueryAuthorizedView',
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      payload: {
+        view: 'ApprovalHistory',
+        category,
+        limit,
+        ...(filterTaskId !== undefined ? { taskId: filterTaskId } : {}),
+      },
+      handler: async (tx) => {
+        const metaRes = await tx.client.query<{
+          readonly eval_now: string;
+          readonly clar_tbl: string | null;
+          readonly revoke_cols: string | number;
+        }>(
+          `SELECT
+             clock_timestamp()::text AS eval_now,
+             to_regclass('opc.clarification_request')::text AS clar_tbl,
+             (
+               SELECT COUNT(*)
+               FROM information_schema.columns
+               WHERE table_schema = 'opc'
+                 AND table_name = 'approval'
+                 AND column_name IN ('revoked_by_principal_id', 'revoked_reason')
+             ) AS revoke_cols`,
+        );
+        const metaRow = metaRes.rows[0];
+        const evalNow = metaRow?.eval_now ?? tx.nowIso;
+        const hasClarificationTable =
+          metaRow?.clar_tbl !== null && metaRow?.clar_tbl !== undefined;
+        const hasApprovalRevokeCols = Number(metaRow?.revoke_cols ?? 0) === 2;
+
+        const items: ApprovalHistoryItemDto[] = [];
+        let actionCount = 0;
+        let verificationCount = 0;
+        let clarificationCount = 0;
+
+        // 1. Category: 'action'
+        if (category === 'all' || category === 'action') {
+          const actionParams: unknown[] =
+            filterTaskId !== undefined
+              ? [tx.companyId, evalNow, filterTaskId, limit]
+              : [tx.companyId, evalNow, limit];
+          const actionLimitParam = filterTaskId !== undefined ? '$4' : '$3';
+          const actionRes = await tx.client.query<{
+            readonly id: string;
+            readonly task_id: string;
+            readonly task_title: string;
+            readonly step_id: string;
+            readonly step_title: string;
+            readonly issuer_id: string | null;
+            readonly issuer_name: string | null;
+            readonly revoked_by_principal_id: string | null;
+            readonly revoker_name: string | null;
+            readonly revoked_reason: string | null;
+            readonly status: 'PENDING' | 'ACTIVE' | 'EXHAUSTED' | 'REVOKED' | 'EXPIRED';
+            readonly expires_at: Date | string;
+            readonly is_expired: boolean;
+            readonly revoked_at: Date | string | null;
+            readonly reason: string | null;
+            readonly created_at: Date | string;
+            readonly capability_ref: string;
+            readonly business_key: string;
+            readonly params_json: unknown;
+            readonly estimated_cost: string | number;
+            readonly approved_at: Date | string | null;
+            readonly total_count: string | number;
+          }>(
+            `SELECT
+               a.id,
+               ai.task_id,
+               t.title AS task_title,
+               ai.step_id,
+               s.title AS step_title,
+               a.issuer_id,
+               issuer.name AS issuer_name,
+               ${hasApprovalRevokeCols ? 'a.revoked_by_principal_id' : 'NULL::uuid AS revoked_by_principal_id'},
+               ${hasApprovalRevokeCols ? 'revoker.name AS revoker_name' : 'NULL::text AS revoker_name'},
+               ${hasApprovalRevokeCols ? 'a.revoked_reason' : 'NULL::text AS revoked_reason'},
+               a.status,
+               a.expires_at,
+               (a.expires_at <= $2::timestamptz) AS is_expired,
+               a.revoked_at,
+               a.reason,
+               a.created_at,
+               ai.capability_ref,
+               ai.business_key,
+               ai.params_json,
+               ai.estimated_cost,
+               appr_audit.approved_at,
+               COUNT(*) OVER() AS total_count
+             FROM opc.approval a
+             JOIN opc.action_intent ai
+               ON ai.company_id = a.company_id
+              AND ai.id = a.action_intent_id
+             JOIN opc.task t
+               ON t.company_id = ai.company_id
+              AND t.id = ai.task_id
+             JOIN opc.step s
+               ON s.company_id = ai.company_id
+              AND s.id = ai.step_id
+             LEFT JOIN opc.principal issuer
+               ON issuer.company_id = a.company_id
+              AND issuer.id = a.issuer_id
+             ${
+               hasApprovalRevokeCols
+                 ? `LEFT JOIN opc.principal revoker
+                      ON revoker.company_id = a.company_id
+                     AND revoker.id = a.revoked_by_principal_id`
+                 : ''
+             }
+             LEFT JOIN LATERAL (
+               SELECT al.created_at AS approved_at
+               FROM opc.audit_log al
+               WHERE al.company_id = a.company_id
+                 AND al.operation = 'ApproveAction'
+                 AND al.decision = 'ALLOW'
+                 AND al.target_type = 'approval'
+                 AND al.target_id = a.id::text
+               ORDER BY al.created_at ASC
+               LIMIT 1
+             ) appr_audit ON true
+             WHERE a.company_id = $1
+               AND (a.status <> 'PENDING' OR a.expires_at <= $2::timestamptz)
+               ${filterTaskId !== undefined ? 'AND ai.task_id = $3' : ''}
+             ORDER BY
+               date_trunc(
+                 'milliseconds',
+                 CASE
+                   WHEN a.status = 'REVOKED' THEN COALESCE(a.revoked_at, a.created_at)
+                   WHEN a.issuer_id IS NOT NULL THEN COALESCE(appr_audit.approved_at, a.created_at)
+                   ELSE a.expires_at
+                 END
+               ) DESC,
+               a.id DESC
+             LIMIT ${actionLimitParam}`,
+            actionParams,
+          );
+          const firstActionRow = actionRes.rows[0];
+          actionCount =
+            firstActionRow !== undefined
+              ? parseSafeIntColumn(firstActionRow.total_count, 'approval_history.action_count')
+              : 0;
+
+          for (const row of actionRes.rows) {
+            const createdAtIso = parseTimestampColumn(row.created_at, 'approval.created_at').iso;
+            const expiresAtIso = parseTimestampColumn(row.expires_at, 'approval.expires_at').iso;
+            const approvedAuditIso =
+              row.approved_at !== null
+                ? parseTimestampColumn(row.approved_at, 'audit_log.created_at').iso
+                : null;
+            const revokedAtIso =
+              row.revoked_at !== null
+                ? parseTimestampColumn(row.revoked_at, 'approval.revoked_at').iso
+                : null;
+
+            const rawTargetRef = extractActionTargetRef(row.params_json, row.business_key);
+            const safeTargetRef = sanitizeApprovalDestinationForPublicView(
+              rawTargetRef,
+              row.business_key,
+            );
+            const estimatedCostMicroUsd = parseBigIntColumn(
+              row.estimated_cost,
+              'action_intent.estimated_cost',
+            ).toString();
+            const businessSummary = buildApprovalBusinessSummary({
+              capabilityRef: row.capability_ref,
+              targetRef: safeTargetRef,
+              estimatedCostMicroUsd,
+            });
+
+            let effectiveLifecycleStatus: ApprovalHistoryEffectiveLifecycleStatus =
+              (row.status === 'PENDING' || row.status === 'ACTIVE') && row.is_expired
+                ? 'EXPIRED'
+                : row.status === 'PENDING'
+                  ? 'EXPIRED'
+                  : row.status;
+
+            let decisionOutcome: ApprovalHistoryDecisionOutcome;
+            let decidedAt: string | null;
+            let actorPrincipalId: string | null;
+            let actorName: string | null;
+            let notes: string | null;
+            let approvedAt: string | null;
+            let approverName: string | null;
+
+            if (row.status === 'REVOKED') {
+              decisionOutcome = 'REVOKED';
+              effectiveLifecycleStatus = 'REVOKED';
+              decidedAt = revokedAtIso;
+              actorPrincipalId = row.revoked_by_principal_id ?? null;
+              actorName = row.revoker_name ?? null;
+              notes = row.revoked_reason ?? row.reason ?? null;
+              approvedAt = approvedAuditIso ?? (row.issuer_id !== null ? createdAtIso : null);
+              approverName = row.issuer_id !== null ? (row.issuer_name ?? null) : null;
+            } else if (row.issuer_id !== null) {
+              decisionOutcome = 'APPROVED';
+              decidedAt = approvedAuditIso ?? createdAtIso;
+              actorPrincipalId = row.issuer_id;
+              actorName = row.issuer_name ?? null;
+              notes = row.reason ?? null;
+              approvedAt = decidedAt;
+              approverName = actorName;
+            } else {
+              decisionOutcome = 'EXPIRED_UNAPPROVED';
+              effectiveLifecycleStatus = 'EXPIRED';
+              decidedAt = expiresAtIso;
+              actorPrincipalId = null;
+              actorName = null;
+              notes = row.reason ?? null;
+              approvedAt = null;
+              approverName = null;
+            }
+
+            items.push({
+              id: row.id,
+              category: 'action',
+              taskId: row.task_id,
+              taskTitle: row.task_title,
+              stepId: row.step_id,
+              stepTitle: row.step_title,
+              title: businessSummary,
+              summary: businessSummary,
+              decisionOutcome,
+              effectiveLifecycleStatus,
+              actorPrincipalId,
+              actorName,
+              decidedAt,
+              recordedAt: createdAtIso,
+              notes,
+              approvedAt,
+              approverName,
+              estimatedCostMicroUsd,
+              capabilityRef: row.capability_ref,
+              targetRef: safeTargetRef,
+            });
+          }
+        } else {
+          const actionCountParams: unknown[] =
+            filterTaskId !== undefined
+              ? [tx.companyId, evalNow, filterTaskId]
+              : [tx.companyId, evalNow];
+          const actionCountRes = await tx.client.query<{ readonly cnt: string | number }>(
+            `SELECT COUNT(*) AS cnt
+             FROM opc.approval a
+             JOIN opc.action_intent ai
+               ON ai.company_id = a.company_id
+              AND ai.id = a.action_intent_id
+             JOIN opc.task t
+               ON t.company_id = ai.company_id
+              AND t.id = ai.task_id
+             JOIN opc.step s
+               ON s.company_id = ai.company_id
+              AND s.id = ai.step_id
+             WHERE a.company_id = $1
+               AND (a.status <> 'PENDING' OR a.expires_at <= $2::timestamptz)
+               ${filterTaskId !== undefined ? 'AND ai.task_id = $3' : ''}`,
+            actionCountParams,
+          );
+          actionCount = parseSafeIntColumn(
+            actionCountRes.rows[0]?.cnt ?? 0,
+            'approval_history.action_count',
+          );
+        }
+
+        // 2. Category: 'verification'
+        if (category === 'all' || category === 'verification') {
+          const verificationParams: unknown[] =
+            filterTaskId !== undefined
+              ? [tx.companyId, filterTaskId, limit]
+              : [tx.companyId, limit];
+          const verificationLimitParam = filterTaskId !== undefined ? '$3' : '$2';
+          const verificationRes = await tx.client.query<{
+            readonly id: string;
+            readonly task_id: string;
+            readonly task_title: string;
+            readonly step_id: string;
+            readonly step_title: string;
+            readonly verifier_principal_id: string | null;
+            readonly verifier_name: string | null;
+            readonly verdict: 'PASS' | 'RETRY' | 'FAIL';
+            readonly verification_notes: string | null;
+            readonly submitted_at: Date | string;
+            readonly verified_at: Date | string | null;
+            readonly total_count: string | number;
+          }>(
+            `SELECT
+               sr.id,
+               sr.task_id,
+               t.title AS task_title,
+               sr.step_id,
+               s.title AS step_title,
+               sr.verifier_principal_id,
+               verifier.name AS verifier_name,
+               sr.verdict,
+               sr.verification_notes,
+               sr.submitted_at,
+               sr.verified_at,
+               COUNT(*) OVER() AS total_count
+             FROM opc.step_result sr
+             JOIN opc.task t
+               ON t.company_id = sr.company_id
+              AND t.id = sr.task_id
+             JOIN opc.step s
+               ON s.company_id = sr.company_id
+              AND s.id = sr.step_id
+             LEFT JOIN opc.principal verifier
+               ON verifier.company_id = sr.company_id
+              AND verifier.id = sr.verifier_principal_id
+             WHERE sr.company_id = $1
+               AND sr.verdict <> 'PENDING'
+               ${filterTaskId !== undefined ? 'AND sr.task_id = $2' : ''}
+             ORDER BY
+               date_trunc('milliseconds', COALESCE(sr.verified_at, sr.submitted_at)) DESC,
+               sr.id DESC
+             LIMIT ${verificationLimitParam}`,
+            verificationParams,
+          );
+          const firstVerRow = verificationRes.rows[0];
+          verificationCount =
+            firstVerRow !== undefined
+              ? parseSafeIntColumn(firstVerRow.total_count, 'approval_history.verification_count')
+              : 0;
+
+          for (const row of verificationRes.rows) {
+            const submittedAtIso = parseTimestampColumn(
+              row.submitted_at,
+              'step_result.submitted_at',
+            ).iso;
+            const verifiedAtIso =
+              row.verified_at !== null
+                ? parseTimestampColumn(row.verified_at, 'step_result.verified_at').iso
+                : null;
+            const displayStepTitle =
+              row.step_title.trim().length > 0 ? row.step_title : row.task_title;
+
+            items.push({
+              id: row.id,
+              category: 'verification',
+              taskId: row.task_id,
+              taskTitle: row.task_title,
+              stepId: row.step_id,
+              stepTitle: row.step_title,
+              title: `阶段成果验收：${displayStepTitle}`,
+              summary: `任务「${row.task_title}」步骤「${displayStepTitle}」${VERIFICATION_VERDICT_SUMMARY_LABEL[row.verdict]}`,
+              decisionOutcome: row.verdict,
+              effectiveLifecycleStatus: row.verdict,
+              actorPrincipalId: row.verifier_principal_id ?? null,
+              actorName: row.verifier_name ?? null,
+              decidedAt: verifiedAtIso,
+              recordedAt: submittedAtIso,
+              notes: row.verification_notes ?? null,
+            });
+          }
+        } else {
+          const verificationCountParams: unknown[] =
+            filterTaskId !== undefined ? [tx.companyId, filterTaskId] : [tx.companyId];
+          const verificationCountRes = await tx.client.query<{ readonly cnt: string | number }>(
+            `SELECT COUNT(*) AS cnt
+             FROM opc.step_result sr
+             JOIN opc.task t
+               ON t.company_id = sr.company_id
+              AND t.id = sr.task_id
+             JOIN opc.step s
+               ON s.company_id = sr.company_id
+              AND s.id = sr.step_id
+             WHERE sr.company_id = $1
+               AND sr.verdict <> 'PENDING'
+               ${filterTaskId !== undefined ? 'AND sr.task_id = $2' : ''}`,
+            verificationCountParams,
+          );
+          verificationCount = parseSafeIntColumn(
+            verificationCountRes.rows[0]?.cnt ?? 0,
+            'approval_history.verification_count',
+          );
+        }
+
+        // 3. Category: 'clarification'
+        if (hasClarificationTable) {
+          if (category === 'all' || category === 'clarification') {
+            const clarificationParams: unknown[] =
+              filterTaskId !== undefined
+                ? [tx.companyId, filterTaskId, limit]
+                : [tx.companyId, limit];
+            const clarificationLimitParam = filterTaskId !== undefined ? '$3' : '$2';
+            const clarificationRes = await tx.client.query<{
+              readonly id: string;
+              readonly task_id: string;
+              readonly task_title: string;
+              readonly step_id: string;
+              readonly step_title: string;
+              readonly question: string;
+              readonly status: 'ANSWERED' | 'CANCELLED' | 'EXPIRED';
+              readonly answer_text: string | null;
+              readonly answered_by_principal_id: string | null;
+              readonly answerer_name: string | null;
+              readonly answered_at: Date | string | null;
+              readonly created_at: Date | string;
+              readonly total_count: string | number;
+            }>(
+              `SELECT
+                 cr.id,
+                 cr.task_id,
+                 t.title AS task_title,
+                 cr.step_id,
+                 s.title AS step_title,
+                 cr.question,
+                 cr.status,
+                 cr.answer_text,
+                 cr.answered_by_principal_id,
+                 answerer.name AS answerer_name,
+                 cr.answered_at,
+                 cr.created_at,
+                 COUNT(*) OVER() AS total_count
+               FROM opc.clarification_request cr
+               JOIN opc.task t
+                 ON t.company_id = cr.company_id
+                AND t.id = cr.task_id
+               JOIN opc.step s
+                 ON s.company_id = cr.company_id
+                AND s.id = cr.step_id
+               LEFT JOIN opc.principal answerer
+                 ON answerer.company_id = cr.company_id
+                AND answerer.id = cr.answered_by_principal_id
+               WHERE cr.company_id = $1
+                 AND cr.status <> 'OPEN'
+                 ${filterTaskId !== undefined ? 'AND cr.task_id = $2' : ''}
+               ORDER BY
+                 date_trunc(
+                   'milliseconds',
+                   CASE
+                     WHEN cr.status = 'ANSWERED' THEN COALESCE(cr.answered_at, cr.created_at)
+                     ELSE cr.created_at
+                   END
+                 ) DESC,
+                 cr.id DESC
+               LIMIT ${clarificationLimitParam}`,
+              clarificationParams,
+            );
+            const firstClarRow = clarificationRes.rows[0];
+            clarificationCount =
+              firstClarRow !== undefined
+                ? parseSafeIntColumn(
+                    firstClarRow.total_count,
+                    'approval_history.clarification_count',
+                  )
+                : 0;
+
+            for (const row of clarificationRes.rows) {
+              const createdAtIso = parseTimestampColumn(
+                row.created_at,
+                'clarification_request.created_at',
+              ).iso;
+              const isAnswered = row.status === 'ANSWERED';
+              const answeredAtIso =
+                isAnswered && row.answered_at !== null
+                  ? parseTimestampColumn(row.answered_at, 'clarification_request.answered_at').iso
+                  : null;
+              const displayStepTitle =
+                row.step_title.trim().length > 0 ? row.step_title : row.task_title;
+
+              items.push({
+                id: row.id,
+                category: 'clarification',
+                taskId: row.task_id,
+                taskTitle: row.task_title,
+                stepId: row.step_id,
+                stepTitle: row.step_title,
+                title: `任务澄清：${displayStepTitle}`,
+                summary: row.question,
+                decisionOutcome: row.status,
+                effectiveLifecycleStatus: row.status,
+                actorPrincipalId: isAnswered ? (row.answered_by_principal_id ?? null) : null,
+                actorName: isAnswered ? (row.answerer_name ?? null) : null,
+                decidedAt: isAnswered ? answeredAtIso : null,
+                recordedAt: createdAtIso,
+                notes: isAnswered ? (row.answer_text ?? null) : null,
+              });
+            }
+          } else {
+            const clarificationCountParams: unknown[] =
+              filterTaskId !== undefined ? [tx.companyId, filterTaskId] : [tx.companyId];
+            const clarificationCountRes = await tx.client.query<{
+              readonly cnt: string | number;
+            }>(
+              `SELECT COUNT(*) AS cnt
+               FROM opc.clarification_request cr
+               JOIN opc.task t
+                 ON t.company_id = cr.company_id
+                AND t.id = cr.task_id
+               JOIN opc.step s
+                 ON s.company_id = cr.company_id
+                AND s.id = cr.step_id
+               WHERE cr.company_id = $1
+                 AND cr.status <> 'OPEN'
+                 ${filterTaskId !== undefined ? 'AND cr.task_id = $2' : ''}`,
+              clarificationCountParams,
+            );
+            clarificationCount = parseSafeIntColumn(
+              clarificationCountRes.rows[0]?.cnt ?? 0,
+              'approval_history.clarification_count',
+            );
+          }
+        }
+
+        items.sort((a, b) => {
+          const tsA = Date.parse(a.decidedAt ?? a.recordedAt);
+          const tsB = Date.parse(b.decidedAt ?? b.recordedAt);
+          if (tsB !== tsA) {
+            return tsB - tsA;
+          }
+          if (b.id > a.id) {
+            return 1;
+          }
+          if (b.id < a.id) {
+            return -1;
+          }
+          return 0;
+        });
+
+        const pagedItems = items.slice(0, limit);
+        const counts: ApprovalHistoryCountsDto = {
+          action: actionCount,
+          verification: verificationCount,
+          clarification: clarificationCount,
+          total: actionCount + verificationCount + clarificationCount,
+        };
+
+        return {
+          result: {
+            items: pagedItems,
+            counts,
+          },
+          targetType: 'approval',
+          targetId: filterTaskId ?? tx.companyId,
+          auditSummary: `Read approval history (category=${category}, returned=${pagedItems.length}, total=${counts.total})`,
+        };
+      },
+    });
+
+    return await reply.code(200).send(execResult.result);
+  });
 
   // POST /api/approvals/:id/approve
   app.post('/api/approvals/:id/approve', async (request, reply) => {

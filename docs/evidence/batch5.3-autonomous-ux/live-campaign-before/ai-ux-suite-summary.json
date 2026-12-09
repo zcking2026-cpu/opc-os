@@ -1,0 +1,842 @@
+{
+  "suiteStatus": "FAILED",
+  "mode": "live-multimodal",
+  "requestedGoals": [
+    "A",
+    "B",
+    "C",
+    "D",
+    "E",
+    "F",
+    "G"
+  ],
+  "invocationMaxBudgetMicroUsd": "12000000",
+  "totalSpendMicroUsd": "4445374",
+  "remainingBudgetMicroUsd": "7554626",
+  "haltedReason": null,
+  "tokenLeakedAny": false,
+  "goalOutcomes": [
+    {
+      "goalId": "A",
+      "title": "从自然语言交办新任务到查看交付成果",
+      "status": "passed",
+      "spendMicroUsd": "705358",
+      "findingsCount": 4,
+      "visitedPages": [
+        "#/home",
+        "#/conversations/bab463db-eac3-49fc-a9e2-dc756427dd42",
+        "#/conversations/307f8a85-e1d1-4d31-86f6-79bdec3cff59",
+        "#/tasks/ebe40cc7-14ca-4ec7-9ea6-b9c00818d4e9",
+        "#/deliverables"
+      ],
+      "goalVerification": {
+        "passed": true,
+        "checks": [
+          {
+            "name": "ui_created_task_progressed",
+            "passed": true,
+            "detail": "Found UI-created task \"AI 竞品深度调研\" (ebe40cc7-14ca-4ec7-9ea6-b9c00818d4e9) in status VERIFYING"
+          },
+          {
+            "name": "persisted_artifact_verified",
+            "passed": true,
+            "detail": "Verified artifact bytes via LocalArtifactStore (8 distinctive lines, sample: \"AI 竞品深度调研报告\")"
+          },
+          {
+            "name": "bound_ui_deliverable_evidence",
+            "passed": true,
+            "detail": "Verified bound UI snapshot on #/tasks/ebe40cc7-14ca-4ec7-9ea6-b9c00818d4e9 contains task title and persisted artifact content"
+          }
+        ],
+        "failureReasons": []
+      }
+    },
+    {
+      "goalId": "B",
+      "title": "发现并回复待澄清问题使任务恢复推进并核查系统设置",
+      "status": "passed",
+      "spendMicroUsd": "837374",
+      "findingsCount": 2,
+      "visitedPages": [
+        "#/home",
+        "#/approvals",
+        "#/tasks",
+        "#/tasks/e3dd6a05-2613-4830-bed0-17eb9e23fa9c",
+        "#/settings"
+      ],
+      "goalVerification": {
+        "passed": true,
+        "checks": [
+          {
+            "name": "clarification_answered_in_pg",
+            "passed": true,
+            "detail": "Clarification f9611174-c404-48d5-a8e2-640390201f53 ANSWERED with \"中大型 SaaS 企业\""
+          },
+          {
+            "name": "wait_registration_consumed",
+            "passed": true,
+            "detail": "Matched wait_registration state=CONSUMED for step 614b0242-bcf1-4a26-b5b7-6904409e3f38"
+          },
+          {
+            "name": "step_resumed_in_pg",
+            "passed": true,
+            "detail": "Step 614b0242-bcf1-4a26-b5b7-6904409e3f38 status=VERIFYING"
+          },
+          {
+            "name": "bound_ui_clarification_evidence",
+            "passed": true,
+            "detail": "Observed verified bound UI evidence on #/tasks/<seededTaskId> or #/approvals"
+          }
+        ],
+        "failureReasons": []
+      }
+    },
+    {
+      "goalId": "C",
+      "title": "职责分离审批高风险外部动作并巡检治理安全空间",
+      "status": "passed",
+      "spendMicroUsd": "608894",
+      "findingsCount": 5,
+      "visitedPages": [
+        "#/home",
+        "#/approvals",
+        "#/ops/governance"
+      ],
+      "goalVerification": {
+        "passed": true,
+        "checks": [
+          {
+            "name": "approval_granted_by_approver_sod",
+            "passed": true,
+            "detail": "Approval b1a15faf-f120-46e0-bb37-142dcc62302a status=ACTIVE, issuerId=f3f01474-df68-4937-b801-d58b9e55996d"
+          },
+          {
+            "name": "approve_action_allow_audit_recorded",
+            "passed": true,
+            "detail": "Found 1 ALLOW ApproveAction audit entries for approver"
+          },
+          {
+            "name": "bound_ui_approvals_and_governance_evidence",
+            "passed": true,
+            "detail": "Bound UI evidence: approvals=true, ops-governance=true"
+          }
+        ],
+        "failureReasons": []
+      }
+    },
+    {
+      "goalId": "D",
+      "title": "巡检 AI 运维空间：智能体组织、执行运行时、模型路由与记忆知识库",
+      "status": "failed",
+      "spendMicroUsd": "744516",
+      "findingsCount": 4,
+      "visitedPages": [
+        "#/home",
+        "#/ops/execution",
+        "#/ops/agents",
+        "#/ops/models",
+        "#/ops/memory"
+      ],
+      "goalVerification": {
+        "passed": false,
+        "checks": [
+          {
+            "name": "bound_ui_ops_agents_verified",
+            "passed": true,
+            "detail": "Verified ops-agents landmark (heading \"智能体与组织架构\")"
+          },
+          {
+            "name": "bound_ui_ops_execution_verified",
+            "passed": true,
+            "detail": "Verified ops-execution landmark (heading \"Execution & Runtime\")"
+          },
+          {
+            "name": "bound_ui_ops_models_and_memory_verified",
+            "passed": false,
+            "detail": "ops-models=true, ops-memory=false"
+          }
+        ],
+        "failureReasons": [
+          "bound_ui_ops_models_and_memory_verified: ops-models=true, ops-memory=false"
+        ]
+      },
+      "errorMessage": "bound_ui_ops_models_and_memory_verified: ops-models=true, ops-memory=false"
+    },
+    {
+      "goalId": "E",
+      "title": "排查失败任务的错误可读性、恢复路径与系统运维诊断",
+      "status": "failed",
+      "spendMicroUsd": "682758",
+      "findingsCount": 5,
+      "visitedPages": [
+        "#/home",
+        "#/tasks",
+        "#/tasks/7491381d-b1a2-42bc-8213-d649694fa69b",
+        "#/ops/execution"
+      ],
+      "goalVerification": {
+        "passed": false,
+        "checks": [
+          {
+            "name": "bound_ui_tasks_list_observed",
+            "passed": true,
+            "detail": "Observed verified bound UI evidence on #/tasks"
+          },
+          {
+            "name": "bound_ui_failed_task_detail_shows_reason_and_recovery",
+            "passed": true,
+            "detail": "showsFailureReason=true, showsRecoveryPath=true"
+          },
+          {
+            "name": "bound_ui_ops_system_observed",
+            "passed": false,
+            "detail": "Missing bound verified UI evidence on #/ops/system"
+          }
+        ],
+        "failureReasons": [
+          "bound_ui_ops_system_observed: Missing bound verified UI evidence on #/ops/system"
+        ]
+      },
+      "errorMessage": "bound_ui_ops_system_observed: Missing bound verified UI evidence on #/ops/system"
+    },
+    {
+      "goalId": "F",
+      "title": "在运维空间接入外部 HTTP MCP 服务并巡检演进实验室",
+      "status": "failed",
+      "spendMicroUsd": "19580",
+      "findingsCount": 0,
+      "visitedPages": [],
+      "errorMessage": "Live AI Browser QA run failed: requires at least 1 validated captured PNG screenshot from a successful mcp.qa_browser.browser_take_screenshot call, got 0."
+    },
+    {
+      "goalId": "G",
+      "title": "任务执行中途修改需求并原位升级计划（不新建重复任务）",
+      "status": "failed",
+      "spendMicroUsd": "846894",
+      "findingsCount": 3,
+      "visitedPages": [
+        "#/home",
+        "#/tasks",
+        "#/tasks/0e02f29a-1f3a-405a-b977-890df0564cb8",
+        "#/conversations/bd3a14ab-7015-4ac2-b872-4d37ca3e926c"
+      ],
+      "goalVerification": {
+        "passed": false,
+        "checks": [
+          {
+            "name": "original_task_plan_version_upgraded_with_change",
+            "passed": true,
+            "detail": "task=0e02f29a-1f3a-405a-b977-890df0564cb8 plan_version=2 (baseline=1), goalMatches=true, activeSteps=[汇总核心区域渠道转化基线, 华东区渠道复盘]"
+          },
+          {
+            "name": "bound_ui_post_revision_task_detail_shows_updated_step",
+            "passed": false,
+            "detail": "No bound UI snapshot on #/tasks/0e02f29a-1f3a-405a-b977-890df0564cb8 reflected updated 华东 requirement/step"
+          }
+        ],
+        "failureReasons": [
+          "bound_ui_post_revision_task_detail_shows_updated_step: No bound UI snapshot on #/tasks/0e02f29a-1f3a-405a-b977-890df0564cb8 reflected updated 华东 requirement/step"
+        ]
+      },
+      "errorMessage": "bound_ui_post_revision_task_detail_shows_updated_step: No bound UI snapshot on #/tasks/0e02f29a-1f3a-405a-b977-890df0564cb8 reflected updated 华东 requirement/step"
+    }
+  ],
+  "routeCoverage": {
+    "totalNamedRoutes": 16,
+    "coveredRoutes": [
+      "home",
+      "conversation-thread",
+      "tasks",
+      "task-detail",
+      "approvals",
+      "deliverables",
+      "ops-agents",
+      "ops-models",
+      "ops-execution",
+      "ops-governance"
+    ],
+    "missingRoutes": [
+      "conversations",
+      "settings",
+      "ops-capabilities",
+      "ops-memory",
+      "ops-evolution",
+      "ops-system"
+    ],
+    "perRouteEvidence": {
+      "home": {
+        "routeId": "home",
+        "canonicalRoute": "#/home",
+        "displayName": "工作台首页",
+        "covered": true,
+        "goalIds": [
+          "A",
+          "B"
+        ],
+        "samplePageKey": "#/home",
+        "sampleScreenshotCallId": "tool:543ff749-5618-400b-ad92-fbb6194baea0:44cf0ab0-db77-4127-857f-db7a9d7effbd:1:1"
+      },
+      "conversations": {
+        "routeId": "conversations",
+        "canonicalRoute": "#/conversations",
+        "displayName": "AI 总台对话工作区",
+        "covered": false,
+        "goalIds": [],
+        "samplePageKey": null,
+        "sampleScreenshotCallId": null
+      },
+      "conversation-thread": {
+        "routeId": "conversation-thread",
+        "canonicalRoute": "#/conversations/:threadId",
+        "displayName": "任务/会话对话线程",
+        "covered": true,
+        "goalIds": [
+          "A",
+          "G"
+        ],
+        "samplePageKey": "#/conversations/307f8a85-e1d1-4d31-86f6-79bdec3cff59",
+        "sampleScreenshotCallId": "tool:543ff749-5618-400b-ad92-fbb6194baea0:44cf0ab0-db77-4127-857f-db7a9d7effbd:1:6"
+      },
+      "tasks": {
+        "routeId": "tasks",
+        "canonicalRoute": "#/tasks",
+        "displayName": "我的任务列表",
+        "covered": true,
+        "goalIds": [
+          "E",
+          "G"
+        ],
+        "samplePageKey": "#/tasks?filter=failed",
+        "sampleScreenshotCallId": "tool:5bb7e769-fcc9-4043-ade4-95fb48820653:51c3f6ce-a62b-4cd7-a624-51f5f6888f66:1:4"
+      },
+      "task-detail": {
+        "routeId": "task-detail",
+        "canonicalRoute": "#/tasks/:id",
+        "displayName": "任务详情与进展时间线",
+        "covered": true,
+        "goalIds": [
+          "A",
+          "B",
+          "E"
+        ],
+        "samplePageKey": "#/tasks/ebe40cc7-14ca-4ec7-9ea6-b9c00818d4e9",
+        "sampleScreenshotCallId": "tool:543ff749-5618-400b-ad92-fbb6194baea0:44cf0ab0-db77-4127-857f-db7a9d7effbd:1:10"
+      },
+      "approvals": {
+        "routeId": "approvals",
+        "canonicalRoute": "#/approvals",
+        "displayName": "待我审批中心",
+        "covered": true,
+        "goalIds": [
+          "B",
+          "C"
+        ],
+        "samplePageKey": "#/approvals?tab=clarifications",
+        "sampleScreenshotCallId": "tool:6e1d5180-1001-4cc2-862c-6e247800d43f:318192c2-f74a-42ec-827c-0c1e02d95b64:1:4"
+      },
+      "deliverables": {
+        "routeId": "deliverables",
+        "canonicalRoute": "#/deliverables",
+        "displayName": "交付中心",
+        "covered": true,
+        "goalIds": [
+          "A"
+        ],
+        "samplePageKey": "#/deliverables?taskId=ebe40cc7-14ca-4ec7-9ea6-b9c00818d4e9",
+        "sampleScreenshotCallId": "tool:543ff749-5618-400b-ad92-fbb6194baea0:44cf0ab0-db77-4127-857f-db7a9d7effbd:1:14"
+      },
+      "settings": {
+        "routeId": "settings",
+        "canonicalRoute": "#/settings",
+        "displayName": "系统设置",
+        "covered": false,
+        "goalIds": [],
+        "samplePageKey": null,
+        "sampleScreenshotCallId": null
+      },
+      "ops-agents": {
+        "routeId": "ops-agents",
+        "canonicalRoute": "#/ops/agents",
+        "displayName": "运维：智能体与组织架构",
+        "covered": true,
+        "goalIds": [
+          "D"
+        ],
+        "samplePageKey": "#/ops/agents",
+        "sampleScreenshotCallId": "tool:980d881e-3d64-4e8b-b8ef-0844bd7dc931:da773576-3bdb-4495-a0c5-951fc2983a65:1:5"
+      },
+      "ops-capabilities": {
+        "routeId": "ops-capabilities",
+        "canonicalRoute": "#/ops/capabilities",
+        "displayName": "运维：能力注册表与外部 MCP",
+        "covered": false,
+        "goalIds": [],
+        "samplePageKey": null,
+        "sampleScreenshotCallId": null
+      },
+      "ops-models": {
+        "routeId": "ops-models",
+        "canonicalRoute": "#/ops/models",
+        "displayName": "运维：模型与智能路由",
+        "covered": true,
+        "goalIds": [
+          "D"
+        ],
+        "samplePageKey": "#/ops/models",
+        "sampleScreenshotCallId": "tool:980d881e-3d64-4e8b-b8ef-0844bd7dc931:da773576-3bdb-4495-a0c5-951fc2983a65:1:11"
+      },
+      "ops-memory": {
+        "routeId": "ops-memory",
+        "canonicalRoute": "#/ops/memory",
+        "displayName": "运维：记忆与知识库",
+        "covered": false,
+        "goalIds": [],
+        "samplePageKey": null,
+        "sampleScreenshotCallId": null
+      },
+      "ops-execution": {
+        "routeId": "ops-execution",
+        "canonicalRoute": "#/ops/execution",
+        "displayName": "运维：执行与运行时",
+        "covered": true,
+        "goalIds": [
+          "D",
+          "E"
+        ],
+        "samplePageKey": "#/ops/execution",
+        "sampleScreenshotCallId": "tool:980d881e-3d64-4e8b-b8ef-0844bd7dc931:da773576-3bdb-4495-a0c5-951fc2983a65:1:8"
+      },
+      "ops-governance": {
+        "routeId": "ops-governance",
+        "canonicalRoute": "#/ops/governance",
+        "displayName": "运维：治理与安全控制",
+        "covered": true,
+        "goalIds": [
+          "C"
+        ],
+        "samplePageKey": "#/ops/governance",
+        "sampleScreenshotCallId": "tool:55bd5159-2f70-47f2-b754-a33047e30a6a:dec0d223-6da7-45f0-9a90-1d07dc46196e:1:13"
+      },
+      "ops-evolution": {
+        "routeId": "ops-evolution",
+        "canonicalRoute": "#/ops/evolution",
+        "displayName": "运维：演进实验室",
+        "covered": false,
+        "goalIds": [],
+        "samplePageKey": null,
+        "sampleScreenshotCallId": null
+      },
+      "ops-system": {
+        "routeId": "ops-system",
+        "canonicalRoute": "#/ops/system",
+        "displayName": "运维：系统可靠与运营",
+        "covered": false,
+        "goalIds": [],
+        "samplePageKey": null,
+        "sampleScreenshotCallId": null
+      }
+    }
+  },
+  "findings": [
+    {
+      "id": "UX-01",
+      "page": "#/tasks/ebe40cc7-14ca-4ec7-9ea6-b9c00818d4e9",
+      "viewport": "1440x900",
+      "criterion": "5. 状态反馈准确性与实时同步清晰度",
+      "severity": "P2",
+      "summary": "执行进度显示 0%，但成果已经产出。",
+      "userAction": "打开任务详情，查看任务概况及执行进度。",
+      "expectedBehavior": "明确区分团队已产出和负责人待验收，并标明进度条统计的是哪个阶段。",
+      "actualBehavior": "页首显示「等待验收」和「成果已产出」，执行进度条同时显示「已完成 0 / 1 个执行阶段 · 1 个待验收」和「0%」。下方进展摘要说明暂无已验收通过的步骤。",
+      "evidenceCallIds": [
+        "tool:543ff749-5618-400b-ad92-fbb6194baea0:44cf0ab0-db77-4127-857f-db7a9d7effbd:1:10"
+      ],
+      "screenshotCallId": "tool:543ff749-5618-400b-ad92-fbb6194baea0:44cf0ab0-db77-4127-857f-db7a9d7effbd:1:10",
+      "screenshotPath": "d:/Project/OPC/docs/evidence/batch5.3-autonomous-ux/live-campaign-before/goal-A/ai-qa-screenshots/qa-shot-03-tool_543ff749-5618-4.png",
+      "goalId": "A"
+    },
+    {
+      "id": "UX-02",
+      "page": "#/tasks/ebe40cc7-14ca-4ec7-9ea6-b9c00818d4e9",
+      "viewport": "1440x900",
+      "criterion": "2. 任务闭环连贯性与下一步行动引导",
+      "severity": "P2",
+      "summary": "首屏突出「确认结案」，首屏给出的下一步是核对待验收正文。",
+      "userAction": "打开处于等待验收状态的任务详情，寻找下一步操作。",
+      "expectedBehavior": "在等待验收时，首屏提供与下一步说明一致的直接核对入口，并说明结案与验收的关系。",
+      "actualBehavior": "任务概况中可见绿色「确认结案」按钮。下方「下一步」提示核对待验收交付正文与核验清单，首屏只显示到执行时间线标题，未显示正文或直接预览入口。",
+      "evidenceCallIds": [
+        "tool:543ff749-5618-400b-ad92-fbb6194baea0:44cf0ab0-db77-4127-857f-db7a9d7effbd:1:10"
+      ],
+      "screenshotCallId": "tool:543ff749-5618-400b-ad92-fbb6194baea0:44cf0ab0-db77-4127-857f-db7a9d7effbd:1:10",
+      "screenshotPath": "d:/Project/OPC/docs/evidence/batch5.3-autonomous-ux/live-campaign-before/goal-A/ai-qa-screenshots/qa-shot-03-tool_543ff749-5618-4.png",
+      "goalId": "A"
+    },
+    {
+      "id": "UX-03",
+      "page": "#/deliverables?taskId=ebe40cc7-14ca-4ec7-9ea6-b9c00818d4e9",
+      "viewport": "1440x900",
+      "criterion": "2. 任务闭环连贯性与下一步行动引导",
+      "severity": "P2",
+      "summary": "报告预览缺少可识别的平台名称与定价信息。",
+      "userAction": "在交付中心点击「预览成果」，阅读调研报告正文。",
+      "expectedBehavior": "正文列出 3 家具体平台，逐家比较核心能力与定价，并给出产品建议。",
+      "actualBehavior": "正文把三项对象写为「竞品 A」「竞品 B」「竞品 C」，分别附有类型和一句能力描述，随后列出两条落地建议。所展示的正文没有具体平台名称、价格或套餐信息。",
+      "evidenceCallIds": [
+        "tool:543ff749-5618-400b-ad92-fbb6194baea0:44cf0ab0-db77-4127-857f-db7a9d7effbd:1:14"
+      ],
+      "screenshotCallId": "tool:543ff749-5618-400b-ad92-fbb6194baea0:44cf0ab0-db77-4127-857f-db7a9d7effbd:1:14",
+      "screenshotPath": "d:/Project/OPC/docs/evidence/batch5.3-autonomous-ux/live-campaign-before/goal-A/ai-qa-screenshots/qa-shot-04-tool_543ff749-5618-4.png",
+      "goalId": "A"
+    },
+    {
+      "id": "UX-04",
+      "page": "#/deliverables?taskId=ebe40cc7-14ca-4ec7-9ea6-b9c00818d4e9",
+      "viewport": "1440x900",
+      "criterion": "3. 业务语言友好度",
+      "severity": "P3",
+      "summary": "自动核验使用「有效交付物非空输出」描述正文存在性检查。",
+      "userAction": "打开报告预览，查看「验收标准核查」。",
+      "expectedBehavior": "用业务用语说明系统已确认存在报告正文，并明确内容质量由人工复核。",
+      "actualBehavior": "核查项「有效交付物非空输出」标记为「自动核验通过」，说明为已产出包含 241 个字符的有效交付正文。下一项「覆盖 3 家代表性竞品对比」标记为「需人工复核」。",
+      "evidenceCallIds": [
+        "tool:543ff749-5618-400b-ad92-fbb6194baea0:44cf0ab0-db77-4127-857f-db7a9d7effbd:1:14"
+      ],
+      "screenshotCallId": "tool:543ff749-5618-400b-ad92-fbb6194baea0:44cf0ab0-db77-4127-857f-db7a9d7effbd:1:14",
+      "screenshotPath": "d:/Project/OPC/docs/evidence/batch5.3-autonomous-ux/live-campaign-before/goal-A/ai-qa-screenshots/qa-shot-04-tool_543ff749-5618-4.png",
+      "goalId": "A"
+    },
+    {
+      "id": "B-01",
+      "page": "#/approvals?tab=clarifications",
+      "viewport": "1440x900",
+      "criterion": "2. 任务闭环连贯性与下一步行动引导",
+      "severity": "P3",
+      "summary": "澄清成功提示缺少查看对应任务的入口。",
+      "userAction": "提交澄清回答后，在「待澄清问题」页签查看反馈。",
+      "expectedBehavior": "提交成功后，可从提示直接打开对应任务并核对推进状态。",
+      "actualBehavior": "成功提示说明 AI 团队将继续推进，提示内仅有「关闭」。当前页签显示无待澄清问题，导航仍提供「我的任务」和计数为 1 的「待验收成果」页签。",
+      "evidenceCallIds": [
+        "tool:6e1d5180-1001-4cc2-862c-6e247800d43f:318192c2-f74a-42ec-827c-0c1e02d95b64:1:9"
+      ],
+      "screenshotCallId": "tool:6e1d5180-1001-4cc2-862c-6e247800d43f:318192c2-f74a-42ec-827c-0c1e02d95b64:1:9",
+      "screenshotPath": "d:/Project/OPC/docs/evidence/batch5.3-autonomous-ux/live-campaign-before/goal-B/ai-qa-screenshots/qa-shot-03-tool_6e1d5180-1001-4.png",
+      "goalId": "B"
+    },
+    {
+      "id": "B-02",
+      "page": "#/tasks/e3dd6a05-2613-4830-bed0-17eb9e23fa9c",
+      "viewport": "1440x900",
+      "criterion": "5. 状态反馈准确性与实时同步清晰度",
+      "severity": "P3",
+      "summary": "进度条未直接说明 0% 按已验收阶段计算。",
+      "userAction": "提交澄清后打开任务详情，查看状态与执行进度。",
+      "expectedBehavior": "执行进度的标签直接说明百分比按已验收阶段计算，让用户能看懂成果已产出时为何仍显示 0%。",
+      "actualBehavior": "任务概况显示「等待验收」和「成果已产出」，进度条显示「已完成 0 / 2 个执行阶段 · 1 个待验收」及 0%。下方「实时进展说明与协作事项」才明确写出「暂无已验收通过的步骤」。",
+      "evidenceCallIds": [
+        "tool:6e1d5180-1001-4cc2-862c-6e247800d43f:318192c2-f74a-42ec-827c-0c1e02d95b64:1:13",
+        "tool:6e1d5180-1001-4cc2-862c-6e247800d43f:318192c2-f74a-42ec-827c-0c1e02d95b64:1:14"
+      ],
+      "screenshotCallId": "tool:6e1d5180-1001-4cc2-862c-6e247800d43f:318192c2-f74a-42ec-827c-0c1e02d95b64:1:14",
+      "screenshotPath": "d:/Project/OPC/docs/evidence/batch5.3-autonomous-ux/live-campaign-before/goal-B/ai-qa-screenshots/qa-shot-04-tool_6e1d5180-1001-4.png",
+      "goalId": "B"
+    },
+    {
+      "id": "C-01",
+      "page": "#/approvals",
+      "viewport": "1440x900",
+      "criterion": "6. 审批与高风险操作条款可读性与安全护栏",
+      "severity": "P2",
+      "summary": "正文提到附件，展开条款未展示附件信息。",
+      "userAction": "点击「展开核对完整业务条款」，查看待发送邮件。",
+      "expectedBehavior": "正文提到附件时，条款应列明将随邮件发送的文件，或明确显示无附件。",
+      "actualBehavior": "正文预览写有「附件为本季度 AI 协作平台调研要点摘要」，展开区域显示收件人、主题、正文预览和核验摘要，未显示附件名称、清单或预览。",
+      "evidenceCallIds": [
+        "tool:55bd5159-2f70-47f2-b754-a33047e30a6a:dec0d223-6da7-45f0-9a90-1d07dc46196e:1:4",
+        "tool:55bd5159-2f70-47f2-b754-a33047e30a6a:dec0d223-6da7-45f0-9a90-1d07dc46196e:1:5"
+      ],
+      "screenshotCallId": "tool:55bd5159-2f70-47f2-b754-a33047e30a6a:dec0d223-6da7-45f0-9a90-1d07dc46196e:1:5",
+      "screenshotPath": "d:/Project/OPC/docs/evidence/batch5.3-autonomous-ux/live-campaign-before/goal-C/ai-qa-screenshots/qa-shot-01-tool_55bd5159-2f70-4.png",
+      "goalId": "C"
+    },
+    {
+      "id": "C-02",
+      "page": "#/approvals",
+      "viewport": "1440x900",
+      "criterion": "3. 业务语言友好度；10. 信息密度与认知负荷",
+      "severity": "P2",
+      "summary": "发起方以技术编号呈现，审批人无法从该字段识别发起方。",
+      "userAction": "查看审批卡片上的「发起方」及展开后的条款。",
+      "expectedBehavior": "优先显示可识别的发起人、团队或角色，技术标识集中在可展开的详情中。",
+      "actualBehavior": "「发起方」显示为「执行主体 #8308B796」，未显示姓名、团队或角色。十六进制「核验摘要」也直接出现在业务条款中。",
+      "evidenceCallIds": [
+        "tool:55bd5159-2f70-47f2-b754-a33047e30a6a:dec0d223-6da7-45f0-9a90-1d07dc46196e:1:4",
+        "tool:55bd5159-2f70-47f2-b754-a33047e30a6a:dec0d223-6da7-45f0-9a90-1d07dc46196e:1:5"
+      ],
+      "screenshotCallId": "tool:55bd5159-2f70-47f2-b754-a33047e30a6a:dec0d223-6da7-45f0-9a90-1d07dc46196e:1:5",
+      "screenshotPath": "d:/Project/OPC/docs/evidence/batch5.3-autonomous-ux/live-campaign-before/goal-C/ai-qa-screenshots/qa-shot-01-tool_55bd5159-2f70-4.png",
+      "goalId": "C"
+    },
+    {
+      "id": "C-03",
+      "page": "#/approvals",
+      "viewport": "1440x900",
+      "criterion": "5. 状态反馈准确性；6. 审批与高风险操作条款可读性与安全护栏",
+      "severity": "P3",
+      "summary": "展开条款后，界面随即使用「已展开核对」的表述。",
+      "userAction": "点击「展开核对完整业务条款」。",
+      "expectedBehavior": "状态文案说明条款已展开，并提示审批人在确认前核对。",
+      "actualBehavior": "点击展开后，批准按钮启用，旁边立即显示「已展开核对当前版本条款，可确认批准」。",
+      "evidenceCallIds": [
+        "tool:55bd5159-2f70-47f2-b754-a33047e30a6a:dec0d223-6da7-45f0-9a90-1d07dc46196e:1:3",
+        "tool:55bd5159-2f70-47f2-b754-a33047e30a6a:dec0d223-6da7-45f0-9a90-1d07dc46196e:1:5"
+      ],
+      "screenshotCallId": "tool:55bd5159-2f70-47f2-b754-a33047e30a6a:dec0d223-6da7-45f0-9a90-1d07dc46196e:1:5",
+      "screenshotPath": "d:/Project/OPC/docs/evidence/batch5.3-autonomous-ux/live-campaign-before/goal-C/ai-qa-screenshots/qa-shot-01-tool_55bd5159-2f70-4.png",
+      "goalId": "C"
+    },
+    {
+      "id": "C-04",
+      "page": "#/ops/governance",
+      "viewport": "1440x900",
+      "criterion": "1. 信息架构清晰度；2. 任务闭环与下一步引导；7. 空态可恢复性",
+      "severity": "P2",
+      "summary": "治理页的待审批空态没有提供审批回溯入口。",
+      "userAction": "批准邮件后进入「治理与安全控制」，查看动作审批与护栏标签页。",
+      "expectedBehavior": "审批人能查看已处理的决定，或从待审批空态进入审批归档。",
+      "actualBehavior": "页面显示「0 pending」和「暂无待审批外部动作」，只解释后续待办何时出现。当前视图未展示已批准邮件、审批人、决定时间或归档入口。",
+      "evidenceCallIds": [
+        "tool:55bd5159-2f70-47f2-b754-a33047e30a6a:dec0d223-6da7-45f0-9a90-1d07dc46196e:1:12",
+        "tool:55bd5159-2f70-47f2-b754-a33047e30a6a:dec0d223-6da7-45f0-9a90-1d07dc46196e:1:13"
+      ],
+      "screenshotCallId": "tool:55bd5159-2f70-47f2-b754-a33047e30a6a:dec0d223-6da7-45f0-9a90-1d07dc46196e:1:13",
+      "screenshotPath": "d:/Project/OPC/docs/evidence/batch5.3-autonomous-ux/live-campaign-before/goal-C/ai-qa-screenshots/qa-shot-02-tool_55bd5159-2f70-4.png",
+      "goalId": "C"
+    },
+    {
+      "id": "C-05",
+      "page": "#/ops/governance",
+      "viewport": "1440x900",
+      "criterion": "4. 中英文一致性与双空间体验统一；10. 信息密度与认知负荷",
+      "severity": "P3",
+      "summary": "同页的急停入口、护栏状态和审批空态混用中英文。",
+      "userAction": "在中文运维导航中打开「治理与安全」，查看页头、护栏卡片和审批队列。",
+      "expectedBehavior": "同一操作与状态在中文界面使用一致的业务名称。",
+      "actualBehavior": "页头按钮为「紧急止停」，卡片按钮为「Emergency Stop」。顶部显示「运行中」，卡片分别显示「ACTIVE」和「active」。三个标签均为英文，审批空态同时使用中文标题和英文提示。",
+      "evidenceCallIds": [
+        "tool:55bd5159-2f70-47f2-b754-a33047e30a6a:dec0d223-6da7-45f0-9a90-1d07dc46196e:1:12",
+        "tool:55bd5159-2f70-47f2-b754-a33047e30a6a:dec0d223-6da7-45f0-9a90-1d07dc46196e:1:13"
+      ],
+      "screenshotCallId": "tool:55bd5159-2f70-47f2-b754-a33047e30a6a:dec0d223-6da7-45f0-9a90-1d07dc46196e:1:13",
+      "screenshotPath": "d:/Project/OPC/docs/evidence/batch5.3-autonomous-ux/live-campaign-before/goal-C/ai-qa-screenshots/qa-shot-02-tool_55bd5159-2f70-4.png",
+      "goalId": "C"
+    },
+    {
+      "id": "OPS-EXEC-01",
+      "page": "#/ops/execution",
+      "viewport": "1440x900",
+      "criterion": "3. 业务语言友好度；4. 中英文一致性；5. 状态反馈清晰度",
+      "severity": "P2",
+      "summary": "运行态配额和更新操作直接使用内部字段名、枚举和缩写。",
+      "userAction": "从中文侧栏打开「执行与运行态」，查看默认总览的配额卡片和更新表单。",
+      "expectedBehavior": "用中文说明各项配额的统计口径、状态含义和输入单位，并用清楚的动词标明更新操作。",
+      "actualBehavior": "侧栏、页面说明和刷新按钮为中文，主标题、页签和配额卡片为英文。网关槽位卡片直接显示 RESERVED、HANDOFF_MARKED 和 UNKNOWN，表单显示 maxWaitMs，按钮显示 Update Quota (CAS v1)。",
+      "evidenceCallIds": [
+        "tool:980d881e-3d64-4e8b-b8ef-0844bd7dc931:da773576-3bdb-4495-a0c5-951fc2983a65:1:8"
+      ],
+      "screenshotCallId": "tool:980d881e-3d64-4e8b-b8ef-0844bd7dc931:da773576-3bdb-4495-a0c5-951fc2983a65:1:8",
+      "screenshotPath": "d:/Project/OPC/docs/evidence/batch5.3-autonomous-ux/live-campaign-before/goal-D/ai-qa-screenshots/qa-shot-02-tool_980d881e-3d64-4.png",
+      "goalId": "D"
+    },
+    {
+      "id": "OPS-EXEC-02",
+      "page": "#/ops/execution",
+      "viewport": "1440x900",
+      "criterion": "1. 信息架构清晰度；2. 下一步行动引导；8. 视觉层级；10. 信息密度",
+      "severity": "P2",
+      "summary": "已显示任务总数的运行总览，首屏优先展示新建表单。",
+      "userAction": "进入默认 Control Overview，在首屏查看 Tasks & Steps 区域。",
+      "expectedBehavior": "运行总览优先呈现现有任务的状态和可采取的下一步操作，将新建任务作为独立入口。",
+      "actualBehavior": "Tasks & Steps 标题旁显示 2 tasks。标题下首先展示新建任务字段、工具选择和 JSON 参数编辑区，现有任务行位于当前视口下方。",
+      "evidenceCallIds": [
+        "tool:980d881e-3d64-4e8b-b8ef-0844bd7dc931:da773576-3bdb-4495-a0c5-951fc2983a65:1:8"
+      ],
+      "screenshotCallId": "tool:980d881e-3d64-4e8b-b8ef-0844bd7dc931:da773576-3bdb-4495-a0c5-951fc2983a65:1:8",
+      "screenshotPath": "d:/Project/OPC/docs/evidence/batch5.3-autonomous-ux/live-campaign-before/goal-D/ai-qa-screenshots/qa-shot-02-tool_980d881e-3d64-4.png",
+      "goalId": "D"
+    },
+    {
+      "id": "OPS-MODELS-01",
+      "page": "#/ops/models",
+      "viewport": "1440x900",
+      "criterion": "4. 中英文一致性与双空间体验统一",
+      "severity": "P3",
+      "summary": "中文页面标题下的模型目录界面使用英文。",
+      "userAction": "从中文侧栏打开「模型与路由」，查看默认模型目录。",
+      "expectedBehavior": "在中文界面中，以中文显示目录页签、说明、列名和默认模型标记，保留模型名称与 ID 原文。",
+      "actualBehavior": "主标题、页面简介和刷新按钮为中文，两个页签、目录说明、表头和 DEFAULT 标记为英文。",
+      "evidenceCallIds": [
+        "tool:980d881e-3d64-4e8b-b8ef-0844bd7dc931:da773576-3bdb-4495-a0c5-951fc2983a65:1:11"
+      ],
+      "screenshotCallId": "tool:980d881e-3d64-4e8b-b8ef-0844bd7dc931:da773576-3bdb-4495-a0c5-951fc2983a65:1:11",
+      "screenshotPath": "d:/Project/OPC/docs/evidence/batch5.3-autonomous-ux/live-campaign-before/goal-D/ai-qa-screenshots/qa-shot-03-tool_980d881e-3d64-4.png",
+      "goalId": "D"
+    },
+    {
+      "id": "OPS-MODELS-02",
+      "page": "#/ops/models",
+      "viewport": "1440x900",
+      "criterion": "3. 业务语言友好度；8. 视觉层级；10. 信息密度",
+      "severity": "P3",
+      "summary": "Quality 列同时显示无量表说明的数值和毫秒数。",
+      "userAction": "在模型目录中横向比较 GPT-6-Luna 和 GPT-6.2-Sol 两行的 Quality 列。",
+      "expectedBehavior": "分别标明质量评分和毫秒指标，并说明质量评分的量表。",
+      "actualBehavior": "Quality 列将 82 和 350 ms、93 和 750 ms 分别上下叠放。可见表头只有 Quality，首屏目录说明未解释评分量表或毫秒数的统计口径。",
+      "evidenceCallIds": [
+        "tool:980d881e-3d64-4e8b-b8ef-0844bd7dc931:da773576-3bdb-4495-a0c5-951fc2983a65:1:11"
+      ],
+      "screenshotCallId": "tool:980d881e-3d64-4e8b-b8ef-0844bd7dc931:da773576-3bdb-4495-a0c5-951fc2983a65:1:11",
+      "screenshotPath": "d:/Project/OPC/docs/evidence/batch5.3-autonomous-ux/live-campaign-before/goal-D/ai-qa-screenshots/qa-shot-03-tool_980d881e-3d64-4.png",
+      "goalId": "D"
+    },
+    {
+      "id": "E-01",
+      "page": "#/tasks/7491381d-b1a2-42bc-8213-d649694fa69b",
+      "viewport": "1440x900",
+      "criterion": "初次认知与信息架构清晰度；业务语言友好度；失败、空态与异常场景的可恢复性",
+      "severity": "P2",
+      "summary": "可读的失败原因放在「历史验收备注」中。",
+      "userAction": "在失败任务详情中向下滚动，查看展开的执行时间线。",
+      "expectedBehavior": "在「当前卡点」或失败步骤摘要中直接说明数据源暂时不可用。",
+      "actualBehavior": "「当前卡点」只显示有 1 个步骤执行失败。步骤摘要写着「步骤返回不完整结果，等待复核判定」。具体原因「上游公开数据源暂时不可用」出现在「历史验收备注」中。",
+      "evidenceCallIds": [
+        "tool:5bb7e769-fcc9-4043-ade4-95fb48820653:51c3f6ce-a62b-4cd7-a624-51f5f6888f66:1:9"
+      ],
+      "screenshotCallId": "tool:5bb7e769-fcc9-4043-ade4-95fb48820653:51c3f6ce-a62b-4cd7-a624-51f5f6888f66:1:9",
+      "screenshotPath": "d:/Project/OPC/docs/evidence/batch5.3-autonomous-ux/live-campaign-before/goal-E/ai-qa-screenshots/qa-shot-03-tool_5bb7e769-fcc9-4.png",
+      "goalId": "E"
+    },
+    {
+      "id": "E-02",
+      "page": "#/tasks/7491381d-b1a2-42bc-8213-d649694fa69b",
+      "viewport": "1440x900",
+      "criterion": "任务闭环连贯性与下一步行动引导；失败、空态与异常场景的可恢复性",
+      "severity": "P2",
+      "summary": "恢复建议没有对应的配置或重新发起入口。",
+      "userAction": "阅读失败原因，查找如何恢复任务。",
+      "expectedBehavior": "说明应检查哪项配置，并在失败提示旁提供可用的恢复入口。",
+      "actualBehavior": "备注建议「检查配置后重新发起或调整范围」。截图可见「提出修改意见」和「进入 AI 对话协作」，未显示配置入口或「重试」「重新发起」按钮。",
+      "evidenceCallIds": [
+        "tool:5bb7e769-fcc9-4043-ade4-95fb48820653:51c3f6ce-a62b-4cd7-a624-51f5f6888f66:1:9"
+      ],
+      "screenshotCallId": "tool:5bb7e769-fcc9-4043-ade4-95fb48820653:51c3f6ce-a62b-4cd7-a624-51f5f6888f66:1:9",
+      "screenshotPath": "d:/Project/OPC/docs/evidence/batch5.3-autonomous-ux/live-campaign-before/goal-E/ai-qa-screenshots/qa-shot-03-tool_5bb7e769-fcc9-4.png",
+      "goalId": "E"
+    },
+    {
+      "id": "E-03",
+      "page": "#/tasks/7491381d-b1a2-42bc-8213-d649694fa69b",
+      "viewport": "1440x900",
+      "criterion": "状态反馈准确性与实时同步清晰度",
+      "severity": "P2",
+      "summary": "失败步骤显示「交付于 刚刚」，同时注明没有产出正文成果。",
+      "userAction": "查看失败步骤的状态、时间和成果输出。",
+      "expectedBehavior": "用「失败于」或「最近更新」标注失败步骤的时间，让交付状态与成果区一致。",
+      "actualBehavior": "步骤标记为「已失败」，元数据显示「交付于 刚刚」，同一卡片写着「该阶段暂未产出正文成果」，下方汇总写着「暂未生成最终交付成果」。",
+      "evidenceCallIds": [
+        "tool:5bb7e769-fcc9-4043-ade4-95fb48820653:51c3f6ce-a62b-4cd7-a624-51f5f6888f66:1:9"
+      ],
+      "screenshotCallId": "tool:5bb7e769-fcc9-4043-ade4-95fb48820653:51c3f6ce-a62b-4cd7-a624-51f5f6888f66:1:9",
+      "screenshotPath": "d:/Project/OPC/docs/evidence/batch5.3-autonomous-ux/live-campaign-before/goal-E/ai-qa-screenshots/qa-shot-03-tool_5bb7e769-fcc9-4.png",
+      "goalId": "E"
+    },
+    {
+      "id": "E-04",
+      "page": "#/ops/execution",
+      "viewport": "1440x900",
+      "criterion": "状态反馈准确性与实时同步清晰度；审批与高风险操作条款可读性与安全护栏",
+      "severity": "P2",
+      "summary": "运维任务行并列显示 VERIFYING、FAILED 和 Complete Task，未说明完成操作的适用条件。",
+      "userAction": "在「执行与运行态」中找到同名任务并查看状态与操作。",
+      "expectedBehavior": "说明任务为何仍在复核，以及步骤失败时点击完成任务会产生什么结果。",
+      "actualBehavior": "任务状态列显示 VERIFYING，步骤列显示 FAILED 和 retries 0/0，操作列显示绿色 Complete Task 按钮。同一行没有解释状态之间的关系或完成操作的影响。",
+      "evidenceCallIds": [
+        "tool:5bb7e769-fcc9-4043-ade4-95fb48820653:51c3f6ce-a62b-4cd7-a624-51f5f6888f66:1:12"
+      ],
+      "screenshotCallId": "tool:5bb7e769-fcc9-4043-ade4-95fb48820653:51c3f6ce-a62b-4cd7-a624-51f5f6888f66:1:12",
+      "screenshotPath": "d:/Project/OPC/docs/evidence/batch5.3-autonomous-ux/live-campaign-before/goal-E/ai-qa-screenshots/qa-shot-04-tool_5bb7e769-fcc9-4.png",
+      "goalId": "E"
+    },
+    {
+      "id": "E-05",
+      "page": "#/ops/execution",
+      "viewport": "1440x900",
+      "criterion": "中英文一致性与工作台/运维空间双空间体验统一；视觉层级、留白、对比度与对齐质量；信息密度与认知负荷平衡",
+      "severity": "P3",
+      "summary": "运维页混用中英文，近期事件直接展开原始 JSON。",
+      "userAction": "浏览任务表和下方的近期事件，查找与失败任务相关的线索。",
+      "expectedBehavior": "关键状态和操作具备一致的中文说明，事件先展示便于扫描的摘要，再提供原始负载。",
+      "actualBehavior": "中文导航下，任务表使用 STATUS、ACTIONS 和 Complete Task，同时显示「查看产出 / 耗费」。近期事件区标题为 Recent Authorized Events (SSE Projection)，可见条目直接展示英文事件名、时间戳和多行 JSON。",
+      "evidenceCallIds": [
+        "tool:5bb7e769-fcc9-4043-ade4-95fb48820653:51c3f6ce-a62b-4cd7-a624-51f5f6888f66:1:12"
+      ],
+      "screenshotCallId": "tool:5bb7e769-fcc9-4043-ade4-95fb48820653:51c3f6ce-a62b-4cd7-a624-51f5f6888f66:1:12",
+      "screenshotPath": "d:/Project/OPC/docs/evidence/batch5.3-autonomous-ux/live-campaign-before/goal-E/ai-qa-screenshots/qa-shot-04-tool_5bb7e769-fcc9-4.png",
+      "goalId": "E"
+    },
+    {
+      "id": "UX-01",
+      "page": "#/conversations/bd3a14ab-7015-4ac2-b872-4d37ca3e926c",
+      "viewport": "1440x900",
+      "criterion": "初次认知与信息架构清晰度",
+      "severity": "P3",
+      "summary": "任务专属对话的首屏快捷操作缺少修改当前任务的入口。",
+      "userAction": "从任务详情打开任务专属对话。",
+      "expectedBehavior": "首屏快捷操作提供与当前任务相关的入口，例如补充或修改当前任务要求。",
+      "actualBehavior": "欢迎区说明可以讨论当前任务的成果调整，但下方三个快捷操作分别指向新需求、所有任务进度和待验收成果。",
+      "evidenceCallIds": [
+        "tool:45f7170f-4b49-49f6-a8c0-4497534931d7:8220d897-4af2-4c44-8273-91ac9a026662:1:7",
+        "tool:45f7170f-4b49-49f6-a8c0-4497534931d7:8220d897-4af2-4c44-8273-91ac9a026662:1:8"
+      ],
+      "screenshotCallId": "tool:45f7170f-4b49-49f6-a8c0-4497534931d7:8220d897-4af2-4c44-8273-91ac9a026662:1:8",
+      "screenshotPath": "d:/Project/OPC/docs/evidence/batch5.3-autonomous-ux/live-campaign-before/goal-G/ai-qa-screenshots/qa-shot-02-tool_45f7170f-4b49-4.png",
+      "goalId": "G"
+    },
+    {
+      "id": "UX-02",
+      "page": "#/conversations/bd3a14ab-7015-4ac2-b872-4d37ca3e926c",
+      "viewport": "1440x900",
+      "criterion": "业务语言友好度",
+      "severity": "P3",
+      "summary": "方案调整影响说明暴露内部步骤标识 `step-1`。",
+      "userAction": "提交修改要求并阅读「方案调整建议」卡片。",
+      "expectedBehavior": "调整影响说明使用原步骤的业务名称「汇总核心区域渠道转化基线」。",
+      "actualBehavior": "影响说明写着「保留已有前置步骤 step-1」，同一张卡片下方的「保留复用」区域显示了该步骤的业务名称。",
+      "evidenceCallIds": [
+        "tool:45f7170f-4b49-49f6-a8c0-4497534931d7:8220d897-4af2-4c44-8273-91ac9a026662:1:10",
+        "tool:45f7170f-4b49-49f6-a8c0-4497534931d7:8220d897-4af2-4c44-8273-91ac9a026662:1:11"
+      ],
+      "screenshotCallId": "tool:45f7170f-4b49-49f6-a8c0-4497534931d7:8220d897-4af2-4c44-8273-91ac9a026662:1:11",
+      "screenshotPath": "d:/Project/OPC/docs/evidence/batch5.3-autonomous-ux/live-campaign-before/goal-G/ai-qa-screenshots/qa-shot-03-tool_45f7170f-4b49-4.png",
+      "goalId": "G"
+    },
+    {
+      "id": "UX-03",
+      "page": "#/conversations/bd3a14ab-7015-4ac2-b872-4d37ca3e926c",
+      "viewport": "1440x900",
+      "criterion": "交互控件可达性、防溢出与防裁切",
+      "severity": "P3",
+      "summary": "右侧任务栏的验收按钮在首屏底部部分可见。",
+      "userAction": "打开任务对话，查看右侧展开的阶段成果和验收区域。",
+      "expectedBehavior": "在初始视图中，进入可见区域的按钮应完整显示，便于辨认和选择。",
+      "actualBehavior": "「验收通过」「退回修改」「标记失败」三个按钮仅露出上部，底部边界截断了按钮和部分文字。",
+      "evidenceCallIds": [
+        "tool:45f7170f-4b49-49f6-a8c0-4497534931d7:8220d897-4af2-4c44-8273-91ac9a026662:1:7",
+        "tool:45f7170f-4b49-49f6-a8c0-4497534931d7:8220d897-4af2-4c44-8273-91ac9a026662:1:8"
+      ],
+      "screenshotCallId": "tool:45f7170f-4b49-49f6-a8c0-4497534931d7:8220d897-4af2-4c44-8273-91ac9a026662:1:8",
+      "screenshotPath": "d:/Project/OPC/docs/evidence/batch5.3-autonomous-ux/live-campaign-before/goal-G/ai-qa-screenshots/qa-shot-02-tool_45f7170f-4b49-4.png",
+      "goalId": "G"
+    }
+  ]
+}

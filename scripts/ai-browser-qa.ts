@@ -14,9 +14,9 @@ import {
   type ModelInvokeRequest,
   type ModelStreamEvent,
 } from '../packages/gateway/src/index.js';
-import { createTask, transitionTask } from '../packages/kernel/src/index.js';
+import { createTask, openEnvelope, transitionTask } from '../packages/kernel/src/index.js';
 import { AgentHarness, type ExecutionProfileCandidate } from '../packages/runtime/src/index.js';
-import { OpcError, nonNegativeMicroUsd } from '../packages/shared/src/index.js';
+import { OpcError, nonNegativeMicroUsd, orgId } from '../packages/shared/src/index.js';
 import {
   startIsolatedOpcBrowserApp,
   type IsolatedOpcBrowserApp,
@@ -31,6 +31,53 @@ import {
   type LiveVisionImageAttachment,
   type RecordedMcpCallEntry,
 } from '../tests/browser/fixtures/playwright-mcp-launch.js';
+import {
+  AI_QA_GOALS,
+  ALL_AI_QA_GOAL_IDS,
+  ALL_NAMED_QA_ROUTES,
+  buildQaMcpIsolationPolicy,
+  computeNormalizedMainContentHash,
+  createPostClaimWorkerTicker,
+  createScopedExternalMcpFetchFn,
+  extractMainViewSnapshotLines,
+  formatAll16RoutesMentalMapForPrompt,
+  hasValidCanonicalHashRouteShape,
+  parseRouterFaithfulPageIdentity,
+  startEphemeralLoopbackMcpServer,
+  verifyObservedRouteMainContent,
+  type AiQaGoalDefinition,
+  type AiQaGoalId,
+  type AiQaGoalVerificationResult,
+  type ObservedQaRouteId,
+  type ObservedRouteMainContentVerification,
+  type ParsedRouterPageIdentity,
+  type PostClaimWorkerTickerHandle,
+  type QaNamedRouteDescriptor,
+} from './ai-browser-qa-goals.js';
+
+export {
+  AI_QA_GOALS,
+  ALL_AI_QA_GOAL_IDS,
+  ALL_NAMED_QA_ROUTES,
+  buildQaMcpIsolationPolicy,
+  computeNormalizedMainContentHash,
+  createPostClaimWorkerTicker,
+  createScopedExternalMcpFetchFn,
+  extractMainViewSnapshotLines,
+  formatAll16RoutesMentalMapForPrompt,
+  hasValidCanonicalHashRouteShape,
+  parseRouterFaithfulPageIdentity,
+  startEphemeralLoopbackMcpServer,
+  verifyObservedRouteMainContent,
+  type AiQaGoalDefinition,
+  type AiQaGoalId,
+  type AiQaGoalVerificationResult,
+  type ObservedQaRouteId,
+  type ObservedRouteMainContentVerification,
+  type ParsedRouterPageIdentity,
+  type PostClaimWorkerTickerHandle,
+  type QaNamedRouteDescriptor,
+};
 
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
@@ -41,6 +88,9 @@ export interface AiBrowserQaFinding {
   readonly criterion: string;
   readonly severity: 'P0' | 'P1' | 'P2' | 'P3';
   readonly summary: string;
+  readonly userAction?: string;
+  readonly expectedBehavior?: string;
+  readonly actualBehavior?: string;
   readonly evidenceCallIds: readonly string[];
   readonly screenshotCallId?: string | null;
   readonly screenshotPath: string | null;
@@ -53,10 +103,12 @@ export interface SavedQaScreenshot {
   readonly mimeType?: 'image/png' | 'image/jpeg' | 'image/webp';
 }
 
-export type ObservedQaRouteId = 'home' | 'tasks' | 'approvals' | 'ops-agents';
-
 export interface ObservedVisitedPage {
   readonly routeId?: ObservedQaRouteId;
+  readonly pageKey?: string;
+  readonly viewport?: string;
+  readonly bindingConfidence?: 'bracketed' | 'single_sided' | 'unbound';
+  readonly mainContentHash?: string;
   readonly url: string;
   readonly hashRoute: string;
   readonly title: string | null;
@@ -69,9 +121,17 @@ export interface ObservedVisitedPage {
   readonly matchedLandmark: string | null;
 }
 
+export interface LiveQaGoalOutcome {
+  readonly goalCompleted?: boolean;
+  readonly goalSummary?: string;
+  readonly stepsTaken?: readonly string[];
+  readonly blockers?: readonly string[];
+}
+
 export interface AiBrowserQaRunResult {
   readonly mode: 'deterministic-snapshot' | 'live-multimodal';
   readonly modelId: string;
+  readonly goalId?: AiQaGoalId;
   readonly goalPrompt: string;
   readonly harnessStatus: string;
   readonly stepResultId: string;
@@ -84,6 +144,13 @@ export interface AiBrowserQaRunResult {
   readonly toolCalls: readonly RecordedMcpCallEntry[];
   readonly savedScreenshots: readonly SavedQaScreenshot[];
   readonly findings: readonly AiBrowserQaFinding[];
+  readonly goalOutcome?: LiveQaGoalOutcome;
+  readonly goalVerification?: AiQaGoalVerificationResult;
+  readonly spendMicroUsd?: string;
+  readonly billingUnresolved?: boolean;
+  readonly spendCapExceeded?: boolean;
+  readonly unboundScreenshotCallIds?: readonly string[];
+  readonly ambiguousScreenshotCallIds?: readonly string[];
   readonly proxyStats: {
     readonly allowedCount: number;
     readonly deniedCount: number;
@@ -293,16 +360,981 @@ export function resolveLiveQaConfig(
   };
 }
 
+export interface BoundQaScreenshot {
+  readonly callId: string;
+  readonly path: string;
+  readonly byteLength: number;
+  readonly mimeType: 'image/png';
+  readonly url: string;
+  readonly hashRoute: string;
+  readonly pageKey: string;
+  readonly routeId: ObservedQaRouteId | null;
+  readonly title: string | null;
+  readonly viewport: string;
+  readonly snapshotCallId: string;
+  readonly mainContentHash: string;
+  readonly bindingConfidence: 'bracketed' | 'single_sided';
+  readonly contentVerified: boolean;
+  readonly matchedLandmark: string | null;
+  readonly snapshotText: string;
+}
+
+export interface CorrelateLiveObservationsInput {
+  readonly recordedCalls: readonly RecordedMcpCallEntry[];
+  readonly savedScreenshots: readonly SavedQaScreenshot[];
+  readonly defaultViewport?: string;
+  readonly expectedSnapshotToolName?: string;
+  readonly expectedScreenshotToolName?: string;
+  readonly requireBracketedScreenshots?: boolean;
+}
+
+export interface CorrelateLiveObservationsResult {
+  readonly observedPages: readonly ObservedVisitedPage[];
+  readonly boundScreenshotsByCallId: ReadonlyMap<string, BoundQaScreenshot>;
+  readonly unboundScreenshotCallIds: readonly string[];
+  readonly ambiguousScreenshotCallIds: readonly string[];
+}
+
+const EPOCH_INCREMENTING_REMOTE_TOOLS = new Set([
+  'browser_navigate',
+  'browser_navigate_back',
+  'browser_click',
+  'browser_type',
+  'browser_fill_form',
+  'browser_select_option',
+  'browser_press_key',
+  'browser_resize',
+  'browser_wait_for',
+]);
+
+function extractRemoteToolSuffix(toolName: string): string {
+  const dotIdx = toolName.lastIndexOf('.');
+  return dotIdx >= 0 ? toolName.slice(dotIdx + 1) : toolName;
+}
+
+function normalizeViewportLabel(raw: string): string {
+  const match = /^(\d+)\s*[xX]\s*(\d+)$/.exec(raw.trim());
+  if (match === null) {
+    return raw.trim().toLowerCase();
+  }
+  return `${Number(match[1])}x${Number(match[2])}`;
+}
+
+/**
+ * Conservatively correlates recorded MCP snapshots and verified PNG screenshots across
+ * chronological `stateEpoch`s and `currentViewport`s:
+ * - Increments `stateEpoch` on EVERY mutating, navigation, wait, resize, or errored/rejected call.
+ * - Verifies bracketed stability via automatic pre/post snapshot probes on `browser_take_screenshot`
+ *   (Case 1) or explicit same-epoch pre/post `browser_snapshot` calls (Case 2), checking BOTH
+ *   exact `pageKey` AND `computeNormalizedMainContentHash` (catching same-route async drift).
+ * - Never shares a screenshot across pages, tasks, or epochs, and never borrows `firstPngShot`.
+ */
+export function correlateLiveObservedPagesAndScreenshots(
+  input: CorrelateLiveObservationsInput,
+): CorrelateLiveObservationsResult {
+  const expectedSnapshotToolName = input.expectedSnapshotToolName ?? DEFAULT_SNAPSHOT_TOOL_NAME;
+  const expectedScreenshotToolName =
+    input.expectedScreenshotToolName ?? DEFAULT_SCREENSHOT_TOOL_NAME;
+  const requireBracketed = input.requireBracketedScreenshots === true;
+
+  const verifiedPngByCallId = new Map<string, SavedQaScreenshot & { readonly mimeType: 'image/png' }>();
+  for (const shot of input.savedScreenshots) {
+    if (
+      shot.mimeType === 'image/png' &&
+      shot.byteLength > 0 &&
+      isNonEmptyTrimmedString(shot.path) &&
+      shot.path.toLowerCase().endsWith('.png') &&
+      !verifiedPngByCallId.has(shot.callId)
+    ) {
+      verifiedPngByCallId.set(shot.callId, { ...shot, mimeType: 'image/png' });
+    }
+  }
+
+  interface ExplicitSnapshotRecord {
+    readonly callIndex: number;
+    readonly callId: string;
+    readonly epoch: number;
+    readonly viewport: string;
+    readonly url: string;
+    readonly hashRoute: string;
+    readonly pageKey: string;
+    readonly routeId: ObservedQaRouteId | null;
+    readonly title: string | null;
+    readonly mainContentHash: string;
+    readonly contentVerified: boolean;
+    readonly matchedLandmark: string | null;
+    readonly outputText: string;
+    boundScreenshotCallId: string | null;
+    boundScreenshotPath: string | null;
+    bindingConfidence: 'bracketed' | 'single_sided' | 'unbound';
+  }
+
+  interface ScreenshotCandidateRecord {
+    readonly callIndex: number;
+    readonly call: RecordedMcpCallEntry;
+    readonly epoch: number;
+    readonly viewport: string;
+  }
+
+  interface SynthesizedPageRecord {
+    readonly callIndex: number;
+    readonly page: ObservedVisitedPage;
+  }
+
+  const explicitSnapshots: ExplicitSnapshotRecord[] = [];
+  const screenshotCandidates: ScreenshotCandidateRecord[] = [];
+  const synthesizedPages: SynthesizedPageRecord[] = [];
+
+  let currentViewport = normalizeViewportLabel(input.defaultViewport ?? '1440x900');
+  let stateEpoch = 0;
+
+  for (let idx = 0; idx < input.recordedCalls.length; idx += 1) {
+    const call = input.recordedCalls[idx]!;
+    const failedOrRejected = call.rejectedByPolicy || call.outerIsError || call.remoteIsError;
+    const remoteName = extractRemoteToolSuffix(call.toolName);
+
+    if (failedOrRejected) {
+      stateEpoch += 1;
+      continue;
+    }
+
+    if (remoteName === 'browser_resize') {
+      stateEpoch += 1;
+      const width = call.arguments['width'];
+      const height = call.arguments['height'];
+      if (
+        typeof width === 'number' &&
+        Number.isFinite(width) &&
+        width > 0 &&
+        typeof height === 'number' &&
+        Number.isFinite(height) &&
+        height > 0
+      ) {
+        currentViewport = `${Math.round(width)}x${Math.round(height)}`;
+      }
+      continue;
+    }
+
+    if (EPOCH_INCREMENTING_REMOTE_TOOLS.has(remoteName)) {
+      stateEpoch += 1;
+      continue;
+    }
+
+    if (call.toolName === expectedSnapshotToolName) {
+      const info = parseSnapshotPageInfo(call.outputText);
+      if (info !== null) {
+        const identity = parseRouterFaithfulPageIdentity(info.url);
+        const mainContentHash = isNonEmptyTrimmedString(call.snapshotContentHash)
+          ? call.snapshotContentHash.trim()
+          : computeNormalizedMainContentHash(call.outputText);
+        const mainCheck =
+          identity.routeId !== null
+            ? verifyObservedRouteMainContent(identity.routeId, call.outputText)
+            : null;
+        explicitSnapshots.push({
+          callIndex: idx,
+          callId: call.callId,
+          epoch: stateEpoch,
+          viewport: currentViewport,
+          url: info.url,
+          hashRoute: identity.hashRoute,
+          pageKey: identity.pageKey,
+          routeId: identity.routeId,
+          title: info.title,
+          mainContentHash,
+          contentVerified:
+            mainCheck !== null ? mainCheck.verified : call.outputText.trim().length > 0,
+          matchedLandmark: mainCheck !== null ? mainCheck.matchedLandmark : null,
+          outputText: call.outputText,
+          boundScreenshotCallId: null,
+          boundScreenshotPath: null,
+          bindingConfidence: 'unbound',
+        });
+      }
+      continue;
+    }
+
+    if (call.toolName === expectedScreenshotToolName) {
+      screenshotCandidates.push({
+        callIndex: idx,
+        call,
+        epoch: stateEpoch,
+        viewport: currentViewport,
+      });
+    }
+  }
+
+  const boundScreenshotsByCallId = new Map<string, BoundQaScreenshot>();
+  const unboundScreenshotCallIds: string[] = [];
+  const ambiguousScreenshotCallIds: string[] = [];
+
+  for (const shot of screenshotCandidates) {
+    const savedPng = verifiedPngByCallId.get(shot.call.callId);
+    if (savedPng === undefined) {
+      unboundScreenshotCallIds.push(shot.call.callId);
+      continue;
+    }
+
+    const portablePath = toPortablePath(savedPng.path);
+    const autoBracketAttempted = shot.call.autoBracketAttempted === true;
+    const hasPreProbe = isNonEmptyTrimmedString(shot.call.preScreenshotSnapshotText);
+    const hasPostProbe = isNonEmptyTrimmedString(shot.call.postScreenshotSnapshotText);
+
+    // Case 1: Automatic internal pre/post bracketed snapshot probes captured on RecordingMcpGateway
+    // (or synthetic records carrying inline probes).
+    // Whenever autoBracketAttempted === true, BOTH probes must be present and valid; if either
+    // probe failed or returned empty, fail closed as unbracketed (NEVER fall through to Case 2).
+    if (autoBracketAttempted || hasPreProbe || hasPostProbe) {
+      if (!hasPreProbe || !hasPostProbe) {
+        unboundScreenshotCallIds.push(shot.call.callId);
+        continue;
+      }
+      const preText = shot.call.preScreenshotSnapshotText!;
+      const postText = shot.call.postScreenshotSnapshotText!;
+      const preInfo = parseSnapshotPageInfo(preText);
+      const postInfo = parseSnapshotPageInfo(postText);
+      if (preInfo === null || postInfo === null) {
+        ambiguousScreenshotCallIds.push(shot.call.callId);
+        continue;
+      }
+      const preIdentity = parseRouterFaithfulPageIdentity(preInfo.url);
+      const postIdentity = parseRouterFaithfulPageIdentity(postInfo.url);
+      if (
+        !isNonEmptyTrimmedString(preIdentity.pageKey) ||
+        !isNonEmptyTrimmedString(postIdentity.pageKey)
+      ) {
+        ambiguousScreenshotCallIds.push(shot.call.callId);
+        continue;
+      }
+      const preHash = isNonEmptyTrimmedString(shot.call.autoPreSnapshotContentHash)
+        ? shot.call.autoPreSnapshotContentHash.trim()
+        : computeNormalizedMainContentHash(preText);
+      const postHash = isNonEmptyTrimmedString(shot.call.autoPostSnapshotContentHash)
+        ? shot.call.autoPostSnapshotContentHash.trim()
+        : computeNormalizedMainContentHash(postText);
+
+      if (preIdentity.pageKey !== postIdentity.pageKey || preHash !== postHash) {
+        ambiguousScreenshotCallIds.push(shot.call.callId);
+        continue;
+      }
+
+      const mainCheck =
+        postIdentity.routeId !== null
+          ? verifyObservedRouteMainContent(postIdentity.routeId, postText)
+          : null;
+      const contentVerified =
+        mainCheck !== null ? mainCheck.verified : postText.trim().length > 0;
+      const matchedLandmark = mainCheck !== null ? mainCheck.matchedLandmark : null;
+
+      // Pair 1-to-1 with an unbound explicit snapshot in the exact same epoch/viewport/pageKey/hash
+      const sameEpochMatching = explicitSnapshots.filter(
+        (snap) =>
+          snap.epoch === shot.epoch &&
+          snap.viewport === shot.viewport &&
+          snap.boundScreenshotCallId === null &&
+          snap.pageKey === postIdentity.pageKey &&
+          snap.mainContentHash === postHash,
+      );
+      const nearestPreceding = [...sameEpochMatching]
+        .reverse()
+        .find((snap) => snap.callIndex < shot.callIndex);
+      const nearestFollowing = sameEpochMatching.find((snap) => snap.callIndex > shot.callIndex);
+      const pairedExplicit = nearestPreceding ?? nearestFollowing ?? null;
+
+      if (pairedExplicit !== null) {
+        pairedExplicit.boundScreenshotCallId = shot.call.callId;
+        pairedExplicit.boundScreenshotPath = portablePath;
+        pairedExplicit.bindingConfidence = 'bracketed';
+        boundScreenshotsByCallId.set(shot.call.callId, {
+          callId: shot.call.callId,
+          path: portablePath,
+          byteLength: savedPng.byteLength,
+          mimeType: 'image/png',
+          url: postInfo.url,
+          hashRoute: postIdentity.hashRoute,
+          pageKey: postIdentity.pageKey,
+          routeId: postIdentity.routeId,
+          title: postInfo.title ?? pairedExplicit.title,
+          viewport: shot.viewport,
+          snapshotCallId: pairedExplicit.callId,
+          mainContentHash: postHash,
+          bindingConfidence: 'bracketed',
+          contentVerified,
+          matchedLandmark,
+          snapshotText: postText,
+        });
+      } else {
+        synthesizedPages.push({
+          callIndex: shot.callIndex,
+          page: {
+            ...(postIdentity.routeId !== null ? { routeId: postIdentity.routeId } : {}),
+            pageKey: postIdentity.pageKey,
+            viewport: shot.viewport,
+            bindingConfidence: 'bracketed',
+            mainContentHash: postHash,
+            url: postInfo.url,
+            hashRoute: postIdentity.hashRoute,
+            title: postInfo.title,
+            snapshotCallId: shot.call.callId,
+            screenshotCallId: shot.call.callId,
+            screenshotPath: portablePath,
+            expectedRoute: postIdentity.hashRoute,
+            routeMatched: postIdentity.hashRoute.length > 0,
+            contentVerified,
+            matchedLandmark,
+          },
+        });
+        boundScreenshotsByCallId.set(shot.call.callId, {
+          callId: shot.call.callId,
+          path: portablePath,
+          byteLength: savedPng.byteLength,
+          mimeType: 'image/png',
+          url: postInfo.url,
+          hashRoute: postIdentity.hashRoute,
+          pageKey: postIdentity.pageKey,
+          routeId: postIdentity.routeId,
+          title: postInfo.title,
+          viewport: shot.viewport,
+          snapshotCallId: shot.call.callId,
+          mainContentHash: postHash,
+          bindingConfidence: 'bracketed',
+          contentVerified,
+          matchedLandmark,
+          snapshotText: postText,
+        });
+      }
+      continue;
+    }
+
+    // Case 2: Explicit recorded snapshots in the exact same stateEpoch & viewport
+    const sameEpochSnaps = explicitSnapshots.filter(
+      (snap) => snap.epoch === shot.epoch && snap.viewport === shot.viewport,
+    );
+    const precedingSnap = [...sameEpochSnaps]
+      .reverse()
+      .find((snap) => snap.callIndex < shot.callIndex);
+    const followingSnap = sameEpochSnaps.find((snap) => snap.callIndex > shot.callIndex);
+
+    if (precedingSnap === undefined && followingSnap === undefined) {
+      unboundScreenshotCallIds.push(shot.call.callId);
+      continue;
+    }
+
+    if (precedingSnap !== undefined && followingSnap !== undefined) {
+      if (
+        precedingSnap.pageKey !== followingSnap.pageKey ||
+        precedingSnap.viewport !== followingSnap.viewport ||
+        precedingSnap.mainContentHash !== followingSnap.mainContentHash
+      ) {
+        ambiguousScreenshotCallIds.push(shot.call.callId);
+        continue;
+      }
+
+      const targetSnap =
+        precedingSnap.boundScreenshotCallId === null
+          ? precedingSnap
+          : followingSnap.boundScreenshotCallId === null
+            ? followingSnap
+            : null;
+      if (targetSnap !== null) {
+        targetSnap.boundScreenshotCallId = shot.call.callId;
+        targetSnap.boundScreenshotPath = portablePath;
+        targetSnap.bindingConfidence = 'bracketed';
+      } else {
+        synthesizedPages.push({
+          callIndex: shot.callIndex,
+          page: {
+            ...(precedingSnap.routeId !== null ? { routeId: precedingSnap.routeId } : {}),
+            pageKey: precedingSnap.pageKey,
+            viewport: shot.viewport,
+            bindingConfidence: 'bracketed',
+            mainContentHash: precedingSnap.mainContentHash,
+            url: precedingSnap.url,
+            hashRoute: precedingSnap.hashRoute,
+            title: precedingSnap.title,
+            snapshotCallId: precedingSnap.callId,
+            screenshotCallId: shot.call.callId,
+            screenshotPath: portablePath,
+            expectedRoute: precedingSnap.hashRoute,
+            routeMatched: precedingSnap.hashRoute.length > 0,
+            contentVerified: precedingSnap.contentVerified,
+            matchedLandmark: precedingSnap.matchedLandmark,
+          },
+        });
+      }
+
+      const anchor = targetSnap ?? precedingSnap;
+      boundScreenshotsByCallId.set(shot.call.callId, {
+        callId: shot.call.callId,
+        path: portablePath,
+        byteLength: savedPng.byteLength,
+        mimeType: 'image/png',
+        url: anchor.url,
+        hashRoute: anchor.hashRoute,
+        pageKey: anchor.pageKey,
+        routeId: anchor.routeId,
+        title: anchor.title,
+        viewport: shot.viewport,
+        snapshotCallId: anchor.callId,
+        mainContentHash: anchor.mainContentHash,
+        bindingConfidence: 'bracketed',
+        contentVerified: anchor.contentVerified,
+        matchedLandmark: anchor.matchedLandmark,
+        snapshotText: anchor.outputText,
+      });
+      continue;
+    }
+
+    // Single-sided explicit snapshot in the same stateEpoch
+    if (requireBracketed) {
+      unboundScreenshotCallIds.push(shot.call.callId);
+      continue;
+    }
+
+    const onlySnap = (precedingSnap ?? followingSnap)!;
+    if (onlySnap.boundScreenshotCallId === null) {
+      onlySnap.boundScreenshotCallId = shot.call.callId;
+      onlySnap.boundScreenshotPath = portablePath;
+      onlySnap.bindingConfidence = 'single_sided';
+    } else {
+      synthesizedPages.push({
+        callIndex: shot.callIndex,
+        page: {
+          ...(onlySnap.routeId !== null ? { routeId: onlySnap.routeId } : {}),
+          pageKey: onlySnap.pageKey,
+          viewport: shot.viewport,
+          bindingConfidence: 'single_sided',
+          mainContentHash: onlySnap.mainContentHash,
+          url: onlySnap.url,
+          hashRoute: onlySnap.hashRoute,
+          title: onlySnap.title,
+          snapshotCallId: onlySnap.callId,
+          screenshotCallId: shot.call.callId,
+          screenshotPath: portablePath,
+          expectedRoute: onlySnap.hashRoute,
+          routeMatched: onlySnap.hashRoute.length > 0,
+          contentVerified: onlySnap.contentVerified,
+          matchedLandmark: onlySnap.matchedLandmark,
+        },
+      });
+    }
+
+    boundScreenshotsByCallId.set(shot.call.callId, {
+      callId: shot.call.callId,
+      path: portablePath,
+      byteLength: savedPng.byteLength,
+      mimeType: 'image/png',
+      url: onlySnap.url,
+      hashRoute: onlySnap.hashRoute,
+      pageKey: onlySnap.pageKey,
+      routeId: onlySnap.routeId,
+      title: onlySnap.title,
+      viewport: shot.viewport,
+      snapshotCallId: onlySnap.callId,
+      mainContentHash: onlySnap.mainContentHash,
+      bindingConfidence: 'single_sided',
+      contentVerified: onlySnap.contentVerified,
+      matchedLandmark: onlySnap.matchedLandmark,
+      snapshotText: onlySnap.outputText,
+    });
+  }
+
+  const combinedChronological: Array<{ readonly callIndex: number; readonly page: ObservedVisitedPage }> = [
+    ...explicitSnapshots.map((snap) => ({
+      callIndex: snap.callIndex,
+      page: {
+        ...(snap.routeId !== null ? { routeId: snap.routeId } : {}),
+        pageKey: snap.pageKey,
+        viewport: snap.viewport,
+        bindingConfidence: snap.bindingConfidence,
+        mainContentHash: snap.mainContentHash,
+        url: snap.url,
+        hashRoute: snap.hashRoute,
+        title: snap.title,
+        snapshotCallId: snap.callId,
+        screenshotCallId: snap.boundScreenshotCallId,
+        screenshotPath: snap.boundScreenshotPath,
+        expectedRoute: snap.hashRoute,
+        routeMatched: snap.hashRoute.length > 0,
+        contentVerified: snap.contentVerified,
+        matchedLandmark: snap.matchedLandmark,
+      },
+    })),
+    ...synthesizedPages,
+  ];
+  combinedChronological.sort((a, b) => a.callIndex - b.callIndex);
+
+  return {
+    observedPages: combinedChronological.map((item) => item.page),
+    boundScreenshotsByCallId,
+    unboundScreenshotCallIds,
+    ambiguousScreenshotCallIds,
+  };
+}
+
+const CONCRETE_ENTITY_ROUTE_IDS = new Set<ObservedQaRouteId>([
+  'task-detail',
+  'conversation-thread',
+]);
+
+const ROUTE_LABEL_HINTS: Readonly<Record<ObservedQaRouteId, readonly string[]>> = {
+  home: ['home', 'workspace home', '工作台首页', '工作台'],
+  conversations: [
+    'conversations',
+    'ai 总台',
+    'ai 总台对话',
+    'ai 总台对话工作区',
+    'ai 对话',
+    'ai 对话工作区',
+    '对话工作区',
+  ],
+  'conversation-thread': [
+    'conversation-thread',
+    'conversation thread',
+    'conversation',
+    'thread',
+    '对话线程',
+    '会话线程',
+    '任务对话线程',
+    '对话',
+    '会话',
+  ],
+  tasks: ['tasks', 'my tasks', '我的任务', '我的任务列表', '任务列表'],
+  'task-detail': [
+    'task-detail',
+    'task detail',
+    'task',
+    '任务详情',
+    '任务详情与进展时间线',
+    '任务',
+  ],
+  approvals: ['approvals', 'approval', '待我审批', '待我审批中心', '审批中心'],
+  deliverables: ['deliverables', 'deliverable', '交付中心'],
+  settings: ['settings', 'system settings', '系统设置'],
+  'ops-agents': [
+    'ops-agents',
+    'ops agents',
+    'agents & org',
+    '智能体与组织',
+    '智能体与组织架构',
+    '运维：智能体与组织',
+    '运维：智能体与组织架构',
+  ],
+  'ops-capabilities': [
+    'ops-capabilities',
+    'ops capabilities',
+    'capabilities & skills',
+    '能力与 mcp',
+    '能力注册表',
+    '能力注册表与外部 mcp',
+    '能力注册表与外部 mcp（capabilities & skills）',
+    '运维：能力与 mcp',
+    '运维：能力注册表与外部 mcp',
+  ],
+  'ops-models': [
+    'ops-models',
+    'ops models',
+    'models & routing',
+    '模型与智能路由',
+    '模型与路由',
+    '运维：模型与路由',
+    '运维：模型与智能路由',
+  ],
+  'ops-memory': [
+    'ops-memory',
+    'ops memory',
+    'memory & rag',
+    '记忆与知识',
+    '记忆与知识库',
+    '运维：记忆与知识',
+    '运维：记忆与知识库',
+  ],
+  'ops-execution': [
+    'ops-execution',
+    'ops execution',
+    'execution & runtime',
+    '执行与运行态',
+    '执行与运行时',
+    '运维：执行与运行态',
+    '运维：执行与运行时',
+  ],
+  'ops-governance': [
+    'ops-governance',
+    'ops governance',
+    'governance & security',
+    '治理与安全',
+    '治理与安全控制',
+    '运维：治理与安全',
+    '运维：治理与安全控制',
+  ],
+  'ops-evolution': [
+    'ops-evolution',
+    'ops evolution',
+    'evolution lab',
+    '演进实验室',
+    '运维：演进实验室',
+  ],
+  'ops-system': [
+    'ops-system',
+    'ops system',
+    'system operations',
+    '系统运维',
+    '系统可靠与运营',
+    '运维：系统运维',
+    '运维：系统可靠与运营',
+  ],
+};
+
+const HASH_ROUTE_TOKEN_SOURCE = '#\\/[^\\s()\\[\\]【】（）"\'`,;。、]*';
+const BARE_HASH_ROUTE_CLAIM_REGEX = new RegExp(`^${HASH_ROUTE_TOKEN_SOURCE}$`);
+const LABEL_BEFORE_WRAPPED_HASH_REGEX = new RegExp(
+  `^(?:(.+?)\\s*)?(?:\\((${HASH_ROUTE_TOKEN_SOURCE})\\)|（(${HASH_ROUTE_TOKEN_SOURCE})）|\\[(${HASH_ROUTE_TOKEN_SOURCE})\\]|【(${HASH_ROUTE_TOKEN_SOURCE})】)$`,
+);
+const LABEL_BEFORE_BARE_HASH_REGEX = new RegExp(
+  `^(.+?)(?:\\s*[:：]\\s*|\\s+[-—]\\s+|\\s+)(${HASH_ROUTE_TOKEN_SOURCE})$`,
+);
+const HASH_BEFORE_LABEL_REGEX = new RegExp(
+  `^(${HASH_ROUTE_TOKEN_SOURCE})\\s*(?:\\(([^()]+)\\)|（([^（）]+)）|\\[([^\\[\\]]+)\\]|【([^【】]+)】|(?:[:：]\\s*|\\s+[-—]\\s+)(.+))$`,
+);
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function normalizeCanonicalPageLabel(value: string): string {
+  return value.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+const NORMALIZED_ROUTE_LABEL_SET_BY_ID: ReadonlyMap<ObservedQaRouteId, ReadonlySet<string>> =
+  new Map(
+    (
+      Object.entries(ROUTE_LABEL_HINTS) as [ObservedQaRouteId, readonly string[]][]
+    ).map(([routeId, hints]) => [
+      routeId,
+      new Set([
+        normalizeCanonicalPageLabel(routeId),
+        ...hints.map((hint) => normalizeCanonicalPageLabel(hint)),
+      ]),
+    ]),
+  );
+
+function matchesExactCanonicalRouteLabel(label: string, routeId: ObservedQaRouteId): boolean {
+  const normalizedLabel = normalizeCanonicalPageLabel(label);
+  if (normalizedLabel.length === 0) {
+    return false;
+  }
+  return NORMALIZED_ROUTE_LABEL_SET_BY_ID.get(routeId)?.has(normalizedLabel) ?? false;
+}
+
+function parseCanonicalExplicitHashRouteClaim(
+  normalized: string,
+): { readonly hashToken: string; readonly labelText: string } | null {
+  const firstIdx = normalized.indexOf('#/');
+  if (firstIdx < 0) {
+    return null;
+  }
+  // Strictly ONE explicit `#/...` token is allowed.
+  if (normalized.lastIndexOf('#/') !== firstIdx) {
+    return null;
+  }
+
+  if (BARE_HASH_ROUTE_CLAIM_REGEX.test(normalized)) {
+    return { hashToken: normalized, labelText: '' };
+  }
+
+  const labelBeforeWrapped = LABEL_BEFORE_WRAPPED_HASH_REGEX.exec(normalized);
+  if (labelBeforeWrapped !== null) {
+    const hashToken =
+      labelBeforeWrapped[2] ??
+      labelBeforeWrapped[3] ??
+      labelBeforeWrapped[4] ??
+      labelBeforeWrapped[5] ??
+      '';
+    const rawPrefix = (labelBeforeWrapped[1] ?? '').trim();
+    const labelText =
+      rawPrefix.length > 0
+        ? rawPrefix.replace(/^(.+?)(?:\s*[:：]|\s+[-—])$/, '$1').trim()
+        : '';
+    return { hashToken, labelText };
+  }
+
+  const labelBeforeBare = LABEL_BEFORE_BARE_HASH_REGEX.exec(normalized);
+  if (labelBeforeBare !== null) {
+    return {
+      labelText: labelBeforeBare[1]!.trim(),
+      hashToken: labelBeforeBare[2]!,
+    };
+  }
+
+  const hashBeforeLabel = HASH_BEFORE_LABEL_REGEX.exec(normalized);
+  if (hashBeforeLabel !== null) {
+    const labelText = (
+      hashBeforeLabel[2] ??
+      hashBeforeLabel[3] ??
+      hashBeforeLabel[4] ??
+      hashBeforeLabel[5] ??
+      hashBeforeLabel[6] ??
+      ''
+    ).trim();
+    return {
+      hashToken: hashBeforeLabel[1]!,
+      labelText,
+    };
+  }
+
+  return null;
+}
+
+function hasEntityQueryParams(pageKey: string): boolean {
+  const qIdx = pageKey.indexOf('?');
+  if (qIdx < 0) {
+    return false;
+  }
+  const params = new URLSearchParams(pageKey.slice(qIdx + 1));
+  for (const key of ['taskId', 'threadId'] as const) {
+    const val = params.get(key)?.trim();
+    if (val !== undefined && val.length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function doesParsedHashRouteMatchBound(
+  parsedFinding: ParsedRouterPageIdentity,
+  bound: BoundQaScreenshot,
+  isBoundConcreteEntityRoute: boolean,
+  boundHasEntityQuery: boolean,
+  rawClaimHadQuery: boolean,
+): boolean {
+  if (parsedFinding.pageKey === bound.pageKey) {
+    return true;
+  }
+  // Concrete entity routes (`#/tasks/<id>`, `#/conversations/<threadId>`) and any bound
+  // canonical pageKey carrying entity-bearing query parameters (`taskId` or `threadId`,
+  // e.g. `#/deliverables?taskId=<id>`) MUST match exact `bound.pageKey`.
+  if (
+    isBoundConcreteEntityRoute ||
+    boundHasEntityQuery ||
+    (parsedFinding.routeId !== null && CONCRETE_ENTITY_ROUTE_IDS.has(parsedFinding.routeId))
+  ) {
+    return false;
+  }
+  if (bound.routeId === null || parsedFinding.routeId !== bound.routeId) {
+    return false;
+  }
+  // If the submitted claim explicitly specifies query parameters (including default values
+  // such as `?filter=all` or `?tab=actions` that normalize away from `pageKey`), it must match
+  // `bound.pageKey` exactly; only query-omitted claims (e.g. `#/approvals`) may match a
+  // non-entity `bound.hashRoute`.
+  if (rawClaimHadQuery || parsedFinding.pageKey.includes('?')) {
+    return parsedFinding.pageKey === bound.pageKey;
+  }
+  return parsedFinding.hashRoute === bound.hashRoute;
+}
+
+function matchesCanonicalConcreteEntityClaim(
+  normalized: string,
+  boundRouteId: ObservedQaRouteId,
+  expectedEntityId: string,
+): boolean {
+  const escapedId = escapeRegExp(expectedEntityId);
+  const wrappedIdMatch = new RegExp(
+    `^(.+?)\\s*(?:\\(${escapedId}\\)|（${escapedId}）|\\[${escapedId}\\]|【${escapedId}】)$`,
+    'i',
+  ).exec(normalized);
+  if (wrappedIdMatch !== null) {
+    const rawPrefix = wrappedIdMatch[1]!.trim();
+    const labelText = rawPrefix.replace(/^(.+?)(?:\s*[:：/]|\s+[-—])$/, '$1').trim();
+    return matchesExactCanonicalRouteLabel(labelText, boundRouteId);
+  }
+
+  const separatedIdMatch = new RegExp(
+    `^(.+?)(?:\\s*[:：/]\\s*|\\s+[-—]\\s+|\\s+)${escapedId}$`,
+    'i',
+  ).exec(normalized);
+  if (separatedIdMatch !== null) {
+    const labelText = separatedIdMatch[1]!.trim();
+    return matchesExactCanonicalRouteLabel(labelText, boundRouteId);
+  }
+
+  return false;
+}
+
+function extractEntityIdsFromParsedHashRoute(
+  parsed: Pick<ParsedRouterPageIdentity, 'pageKey' | 'routeId'>,
+): readonly string[] {
+  const ids: string[] = [];
+  const withoutHash = parsed.pageKey.startsWith('#') ? parsed.pageKey.slice(1) : parsed.pageKey;
+  const qIdx = withoutHash.indexOf('?');
+  const pathPart = qIdx >= 0 ? withoutHash.slice(0, qIdx) : withoutHash;
+  const queryPart = qIdx >= 0 ? withoutHash.slice(qIdx + 1) : '';
+  const segments = pathPart
+    .split('/')
+    .filter((s) => s.length > 0)
+    .map((s) => {
+      try {
+        return decodeURIComponent(s);
+      } catch {
+        return s;
+      }
+    });
+  if (
+    (parsed.routeId === 'task-detail' || parsed.routeId === 'conversation-thread') &&
+    segments[1] !== undefined &&
+    segments[1].length > 0
+  ) {
+    ids.push(segments[1]);
+  }
+  if (queryPart.length > 0) {
+    const params = new URLSearchParams(queryPart);
+    for (const key of ['taskId', 'threadId'] as const) {
+      const val = params.get(key)?.trim();
+      if (val !== undefined && val.length > 0 && !ids.includes(val)) {
+        ids.push(val);
+      }
+    }
+  }
+  return ids;
+}
+
+export function doesFindingPageMatchBoundScreenshot(
+  findingPage: string,
+  bound: BoundQaScreenshot,
+): boolean {
+  const normalized = findingPage.trim().replace(/\s+/g, ' ');
+  if (normalized.length === 0) {
+    return false;
+  }
+
+  const isBoundConcreteEntityRoute =
+    bound.routeId !== null && CONCRETE_ENTITY_ROUTE_IDS.has(bound.routeId);
+  const boundHasEntityQuery = hasEntityQueryParams(bound.pageKey);
+  const boundEntityIds = extractEntityIdsFromParsedHashRoute({
+    pageKey: bound.pageKey,
+    routeId: bound.routeId,
+  });
+
+  // Case A & Case B: explicit `#/...` hash route token(s) present.
+  // Validate the raw hash route shape BEFORE normalization so unexpected trailing segments,
+  // unknown query parameters, or invalid Ops subtabs/tabs/filters fail closed, while preserving
+  // supported router aliases. Require strictly ONE canonical `#/...` token matching `bound` plus
+  // an optional surrounding label that is an EXACT whole-string canonical label for `bound.routeId`.
+  if (normalized.includes('#/')) {
+    const parsedClaim = parseCanonicalExplicitHashRouteClaim(normalized);
+    if (parsedClaim === null) {
+      return false;
+    }
+    if (bound.routeId !== null && !hasValidCanonicalHashRouteShape(parsedClaim.hashToken)) {
+      return false;
+    }
+    const parsedFinding = parseRouterFaithfulPageIdentity(parsedClaim.hashToken);
+    const rawClaimHadQuery = parsedClaim.hashToken.includes('?');
+    if (
+      !doesParsedHashRouteMatchBound(
+        parsedFinding,
+        bound,
+        isBoundConcreteEntityRoute,
+        boundHasEntityQuery,
+        rawClaimHadQuery,
+      )
+    ) {
+      return false;
+    }
+    if (parsedClaim.labelText.length === 0) {
+      return true;
+    }
+    if (bound.routeId === null) {
+      return false;
+    }
+    return matchesExactCanonicalRouteLabel(parsedClaim.labelText, bound.routeId);
+  }
+
+  // Case C: no explicit `#/...` token.
+  if (bound.routeId === null) {
+    return normalized === bound.pageKey || normalized === bound.hashRoute;
+  }
+
+  // Any bound canonical pageKey carrying entity-bearing query parameters (`taskId`/`threadId`,
+  // e.g. `#/deliverables?taskId=<id>` or `#/conversations/<tid>?taskId=<id>`) requires the bound
+  // canonical page key rather than an entity-omitting label-only claim.
+  if (boundHasEntityQuery) {
+    return false;
+  }
+
+  // Concrete entity routes MUST match exact canonical form `<canonicalLabel> <boundEntityIds[0]>`
+  // with optional `:`, `-`, `/`, or balanced parentheses/brackets around the single bound entity ID.
+  if (isBoundConcreteEntityRoute) {
+    const primaryBoundEntityId = boundEntityIds[0];
+    if (primaryBoundEntityId === undefined || primaryBoundEntityId.length === 0) {
+      return false;
+    }
+    return matchesCanonicalConcreteEntityClaim(normalized, bound.routeId, primaryBoundEntityId);
+  }
+
+  // Static non-entity routes MUST match an exact whole-string canonical label for `bound.routeId`
+  // (zero unrecognized extra text or multi-route strings allowed).
+  return matchesExactCanonicalRouteLabel(normalized, bound.routeId);
+}
+
+export function formatObservationLedgerForPrompt(
+  correlation: CorrelateLiveObservationsResult,
+): string {
+  const entries = [...correlation.boundScreenshotsByCallId.values()];
+  if (entries.length === 0) {
+    return '';
+  }
+  return entries
+    .map(
+      (entry) =>
+        `- screenshotCallId="${entry.callId}" | page="${entry.pageKey}" | hashRoute="${entry.hashRoute}" | routeId="${entry.routeId ?? 'unknown'}" | viewport="${entry.viewport}" | snapshotCallId="${entry.snapshotCallId}" | confidence="${entry.bindingConfidence}"`,
+    )
+    .join('\n');
+}
+
+export function parseLiveQaCompletionMetadata(verifiedArtifactText: string): LiveQaGoalOutcome {
+  try {
+    const parsed = JSON.parse(verifiedArtifactText) as unknown;
+    if (!isPlainRecord(parsed)) {
+      return {};
+    }
+    const goalCompleted =
+      typeof parsed['goalCompleted'] === 'boolean' ? parsed['goalCompleted'] : undefined;
+    const goalSummary = isNonEmptyTrimmedString(parsed['goalSummary'])
+      ? parsed['goalSummary'].trim()
+      : undefined;
+    const stepsTaken = Array.isArray(parsed['stepsTaken'])
+      ? parsed['stepsTaken'].filter((s): s is string => isNonEmptyTrimmedString(s)).map((s) => s.trim())
+      : undefined;
+    const blockers = Array.isArray(parsed['blockers'])
+      ? parsed['blockers'].filter((s): s is string => isNonEmptyTrimmedString(s)).map((s) => s.trim())
+      : undefined;
+    return {
+      ...(goalCompleted !== undefined ? { goalCompleted } : {}),
+      ...(goalSummary !== undefined ? { goalSummary } : {}),
+      ...(stepsTaken !== undefined ? { stepsTaken } : {}),
+      ...(blockers !== undefined ? { blockers } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
 export interface ValidateLiveQaOutputInput {
   readonly verifiedArtifactText: string;
   readonly recordedCalls: readonly RecordedMcpCallEntry[];
   readonly savedScreenshots: readonly SavedQaScreenshot[];
+  readonly defaultViewport?: string;
+  readonly expectedSnapshotToolName?: string;
   readonly expectedScreenshotToolName?: string;
+  readonly requireBracketedScreenshots?: boolean;
+  readonly correlation?: CorrelateLiveObservationsResult;
 }
 
 /**
  * Parses and strictly validates the live multimodal QA completion payload against actual
- * recorded MCP tool calls and verified captured PNG screenshots.
+ * recorded MCP tool calls, verified captured PNG screenshots, conservative screenshot-to-snapshot
+ * bindings (page, task ID, viewport, bracketed stability), and all 7 Section VIII finding fields.
  */
 export function parseAndValidateLiveQaOutput(
   input: ValidateLiveQaOutputInput,
@@ -310,20 +1342,33 @@ export function parseAndValidateLiveQaOutput(
   const expectedScreenshotToolName =
     input.expectedScreenshotToolName ?? DEFAULT_SCREENSHOT_TOOL_NAME;
 
-  const executedCallIds = new Set(
-    input.recordedCalls.filter((call) => !call.rejectedByPolicy).map((call) => call.callId),
-  );
-  const verifiedScreenshotCallIds = new Set(
-    input.recordedCalls
-      .filter(
-        (call) =>
-          !call.rejectedByPolicy &&
-          !call.outerIsError &&
-          !call.remoteIsError &&
-          call.toolName === expectedScreenshotToolName,
-      )
-      .map((call) => call.callId),
-  );
+  const correlation =
+    input.correlation ??
+    correlateLiveObservedPagesAndScreenshots({
+      recordedCalls: input.recordedCalls,
+      savedScreenshots: input.savedScreenshots,
+      ...(input.defaultViewport !== undefined ? { defaultViewport: input.defaultViewport } : {}),
+      ...(input.expectedSnapshotToolName !== undefined
+        ? { expectedSnapshotToolName: input.expectedSnapshotToolName }
+        : {}),
+      expectedScreenshotToolName,
+      ...(input.requireBracketedScreenshots !== undefined
+        ? { requireBracketedScreenshots: input.requireBracketedScreenshots }
+        : {}),
+    });
+
+  const recordedCallById = new Map<string, RecordedMcpCallEntry>();
+  const validEvidenceCallIds = new Set<string>();
+  const verifiedScreenshotCallIds = new Set<string>();
+  for (const call of input.recordedCalls) {
+    recordedCallById.set(call.callId, call);
+    if (!call.rejectedByPolicy && !call.outerIsError && !call.remoteIsError) {
+      validEvidenceCallIds.add(call.callId);
+      if (call.toolName === expectedScreenshotToolName) {
+        verifiedScreenshotCallIds.add(call.callId);
+      }
+    }
+  }
 
   const validatedPngs = input.savedScreenshots.filter(
     (shot) =>
@@ -340,6 +1385,16 @@ export function parseAndValidateLiveQaOutput(
         expectedScreenshotToolName,
         savedScreenshotCount: input.savedScreenshots.length,
         validatedPngCount: validatedPngs.length,
+      },
+    );
+  }
+  if (input.requireBracketedScreenshots === true && correlation.boundScreenshotsByCallId.size < 1) {
+    throw new OpcError(
+      'VALIDATION_ERROR',
+      `Live AI Browser QA run failed: requires at least 1 bracketed, drift-free screenshot bound to a verified page state (unbound=${correlation.unboundScreenshotCallIds.length}, ambiguous=${correlation.ambiguousScreenshotCallIds.length}).`,
+      {
+        unboundScreenshotCallIds: correlation.unboundScreenshotCallIds,
+        ambiguousScreenshotCallIds: correlation.ambiguousScreenshotCallIds,
       },
     );
   }
@@ -368,6 +1423,7 @@ export function parseAndValidateLiveQaOutput(
     verifiedPngsByCallId.set(shot.callId, existing);
   }
 
+  const ambiguousSet = new Set(correlation.ambiguousScreenshotCallIds);
   const rawFindings = parsedPayload['findings'] as readonly unknown[];
   const validatedFindings: AiBrowserQaFinding[] = [];
 
@@ -387,6 +1443,9 @@ export function parseAndValidateLiveQaOutput(
     const criterion = raw['criterion'];
     const severity = raw['severity'];
     const summary = raw['summary'];
+    const userAction = raw['userAction'];
+    const expectedBehavior = raw['expectedBehavior'];
+    const actualBehavior = raw['actualBehavior'];
     const evidenceCallIdsRaw = raw['evidenceCallIds'];
     const screenshotCallIdRaw = raw['screenshotCallId'];
     const screenshotPathRaw = raw['screenshotPath'];
@@ -432,6 +1491,27 @@ export function parseAndValidateLiveQaOutput(
         { index: idx },
       );
     }
+    if (!isNonEmptyTrimmedString(userAction)) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `Live QA finding[${idx}] ("${id}") requires non-empty string "userAction".`,
+        { index: idx, findingId: id },
+      );
+    }
+    if (!isNonEmptyTrimmedString(expectedBehavior)) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `Live QA finding[${idx}] ("${id}") requires non-empty string "expectedBehavior".`,
+        { index: idx, findingId: id },
+      );
+    }
+    if (!isNonEmptyTrimmedString(actualBehavior)) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `Live QA finding[${idx}] ("${id}") requires non-empty string "actualBehavior".`,
+        { index: idx, findingId: id },
+      );
+    }
 
     if (!Array.isArray(evidenceCallIdsRaw) || evidenceCallIdsRaw.length === 0) {
       throw new OpcError(
@@ -449,10 +1529,17 @@ export function parseAndValidateLiveQaOutput(
           { index: idx, findingId: id },
         );
       }
-      if (!executedCallIds.has(cid)) {
+      if (!validEvidenceCallIds.has(cid)) {
+        const recorded = recordedCallById.get(cid);
+        const reason =
+          recorded !== undefined &&
+          !recorded.rejectedByPolicy &&
+          (recorded.outerIsError || recorded.remoteIsError)
+            ? `references failed/errored callId "${cid}" (outerIsError=${String(recorded.outerIsError)}, remoteIsError=${String(recorded.remoteIsError)})`
+            : `references unrecorded or policy-rejected callId "${cid}"`;
         throw new OpcError(
           'VALIDATION_ERROR',
-          `Live QA finding[${idx}] ("${id}") references unrecorded or policy-rejected callId "${cid}".`,
+          `Live QA finding[${idx}] ("${id}") ${reason}.`,
           { index: idx, findingId: id, callId: cid },
         );
       }
@@ -474,6 +1561,49 @@ export function parseAndValidateLiveQaOutput(
         'VALIDATION_ERROR',
         `Live QA finding[${idx}] ("${id}") references unverified or non-screenshot screenshotCallId "${screenshotCallId}" (must be a non-errored ${expectedScreenshotToolName} call with a captured PNG).`,
         { index: idx, findingId: id, screenshotCallId, expectedScreenshotToolName },
+      );
+    }
+
+    const boundShot = correlation.boundScreenshotsByCallId.get(screenshotCallId);
+    if (boundShot === undefined) {
+      const reason = ambiguousSet.has(screenshotCallId)
+        ? 'was marked ambiguous/drifted during capture (pre/post pageKey or main-view content hash changed)'
+        : 'is unbound to any verified snapshot in the same state epoch (or lacked required bracketed verification)';
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `Live QA finding[${idx}] ("${id}") references screenshotCallId "${screenshotCallId}" which ${reason}.`,
+        { index: idx, findingId: id, screenshotCallId },
+      );
+    }
+
+    if (!doesFindingPageMatchBoundScreenshot(page.trim(), boundShot)) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `Live QA finding[${idx}] ("${id}") claims page "${page.trim()}" which does not match bound screenshot "${screenshotCallId}" captured on "${boundShot.pageKey}" (cross-page/cross-task screenshot borrowing is rejected).`,
+        {
+          index: idx,
+          findingId: id,
+          screenshotCallId,
+          claimedPage: page.trim(),
+          boundPageKey: boundShot.pageKey,
+          boundHashRoute: boundShot.hashRoute,
+        },
+      );
+    }
+
+    const normalizedFindingViewport = normalizeViewportLabel(viewport);
+    const normalizedBoundViewport = normalizeViewportLabel(boundShot.viewport);
+    if (normalizedFindingViewport !== normalizedBoundViewport) {
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `Live QA finding[${idx}] ("${id}") claims viewport "${viewport.trim()}" which does not match bound screenshot "${screenshotCallId}" viewport "${boundShot.viewport}".`,
+        {
+          index: idx,
+          findingId: id,
+          screenshotCallId,
+          claimedViewport: viewport.trim(),
+          boundViewport: boundShot.viewport,
+        },
       );
     }
 
@@ -507,6 +1637,9 @@ export function parseAndValidateLiveQaOutput(
       criterion: criterion.trim(),
       severity: severity as AiBrowserQaFinding['severity'],
       summary: summary.trim(),
+      userAction: userAction.trim(),
+      expectedBehavior: expectedBehavior.trim(),
+      actualBehavior: actualBehavior.trim(),
       evidenceCallIds,
       screenshotCallId,
       screenshotPath: resolvedScreenshotPath,
@@ -554,11 +1687,6 @@ export function parseSnapshotPageInfo(snapshotText: string): ParsedSnapshotPageI
   }
 }
 
-export interface ObservedRouteMainContentVerification {
-  readonly verified: boolean;
-  readonly matchedLandmark: string | null;
-}
-
 export const REQUIRED_DETERMINISTIC_QA_ROUTES: readonly {
   readonly routeId: ObservedQaRouteId;
   readonly expectedRoute: string;
@@ -569,185 +1697,8 @@ export const REQUIRED_DETERMINISTIC_QA_ROUTES: readonly {
   { routeId: 'ops-agents', expectedRoute: '#/ops/agents' },
 ] as const;
 
-interface ParsedAriaNodeLine {
-  readonly role: string;
-  readonly name: string;
-}
-
-const MAIN_LANDMARK_LINE_REGEX = /^\s*-\s+'?main(?=$|[\s:[\]'"])/i;
-const SHARED_CHROME_LANDMARK_LINE_REGEX =
-  /^\s*-\s+'?(?:complementary|navigation|banner|contentinfo)(?=$|[\s:[\]'"])/i;
-const ARIA_ROLE_NAME_LINE_REGEX = /^\s*-\s+'?([a-zA-Z0-9_-]+)\s+"((?:[^"\\]|\\.)*)"/;
-
-function extractMainViewSnapshotLines(snapshotText: string): readonly string[] {
-  const lines = snapshotText.split(/\r?\n/);
-  const hasMainLandmark = lines.some((line) => MAIN_LANDMARK_LINE_REGEX.test(line));
-
-  if (hasMainLandmark) {
-    const mainLines: string[] = [];
-    let activeMainIndent: number | null = null;
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (trimmed.length === 0) {
-        continue;
-      }
-      if (trimmed.startsWith('```') || trimmed.startsWith('###')) {
-        activeMainIndent = null;
-        continue;
-      }
-      const indent = line.search(/\S/);
-      if (activeMainIndent !== null) {
-        if (indent > activeMainIndent) {
-          mainLines.push(line);
-          continue;
-        }
-        activeMainIndent = null;
-      }
-      if (MAIN_LANDMARK_LINE_REGEX.test(line)) {
-        activeMainIndent = indent;
-      }
-    }
-    return mainLines;
-  }
-
-  // Fallback when a snapshot omits an explicit `- main` container:
-  // still strip shared chrome subtrees (`complementary`, `navigation`, `banner`, `contentinfo`).
-  const nonChromeLines: string[] = [];
-  let skippedChromeIndent: number | null = null;
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (
-      trimmed.length === 0 ||
-      trimmed.startsWith('```') ||
-      trimmed.startsWith('###') ||
-      /^(?:-\s*)?Page URL:/i.test(trimmed) ||
-      /^(?:-\s*)?Page Title:/i.test(trimmed)
-    ) {
-      skippedChromeIndent = null;
-      continue;
-    }
-    const indent = line.search(/\S/);
-    if (skippedChromeIndent !== null) {
-      if (indent > skippedChromeIndent) {
-        continue;
-      }
-      skippedChromeIndent = null;
-    }
-    if (SHARED_CHROME_LANDMARK_LINE_REGEX.test(line)) {
-      skippedChromeIndent = indent;
-      continue;
-    }
-    nonChromeLines.push(line);
-  }
-  return nonChromeLines;
-}
-
-function parseAriaRoleNameNodes(lines: readonly string[]): readonly ParsedAriaNodeLine[] {
-  const nodes: ParsedAriaNodeLine[] = [];
-  for (const line of lines) {
-    if (line.includes('[aria-hidden]')) {
-      continue;
-    }
-    const match = ARIA_ROLE_NAME_LINE_REGEX.exec(line);
-    if (match === null) {
-      continue;
-    }
-    const role = match[1]!.toLowerCase();
-    const name = match[2]!.replace(/\\"/g, '"').replace(/\\\\/g, '\\').trim();
-    if (name.length === 0) {
-      continue;
-    }
-    nodes.push({ role, name });
-  }
-  return nodes;
-}
-
-const ROUTE_MAIN_LANDMARK_MATCHERS: Readonly<
-  Record<ObservedQaRouteId, readonly ((node: ParsedAriaNodeLine) => boolean)[]>
-> = {
-  home: [
-    (n) => n.role === 'form' && n.name.includes('向 AI 团队发起新工作'),
-    (n) => n.role === 'region' && n.name.includes('欢迎概览'),
-    (n) => n.role === 'textbox' && n.name.includes('描述你想交给 AI 团队完成的工作'),
-    (n) => n.role === 'button' && n.name.includes('交给 AI 团队规划'),
-    (n) => n.role === 'region' && n.name.includes('工作进展'),
-    (n) =>
-      n.role === 'heading' &&
-      (n.name.includes('工作进展') ||
-        n.name.includes('需要 AI 团队帮你') ||
-        n.name.includes('今天想推进什么')),
-    (n) => n.role === 'button' && n.name.includes('继续最近对话'),
-  ],
-  tasks: [
-    (n) => n.role === 'heading' && n.name.includes('我的任务'),
-    (n) => n.role === 'region' && n.name.includes('任务筛选与检索'),
-    (n) => n.role === 'tablist' && n.name.includes('任务状态分类筛选'),
-    (n) => n.role === 'button' && n.name.includes('新建 AI 工作委托'),
-    (n) => n.role === 'searchbox' && n.name.includes('搜索任务'),
-    (n) =>
-      n.role === 'button' &&
-      (n.name.includes('历史全量检索') || n.name.includes('按任务 ID 直达')),
-    (n) => n.role === 'region' && n.name.includes('任务列表'),
-  ],
-  approvals: [
-    (n) => n.role === 'heading' && n.name.includes('待我审批'),
-    (n) => n.role === 'tablist' && n.name.includes('待我审批队列分类'),
-    (n) => n.role === 'button' && n.name.includes('刷新待办队列'),
-    (n) =>
-      n.role === 'tabpanel' &&
-      (n.name.includes('外部动作授权') ||
-        n.name.includes('待验收成果') ||
-        n.name.includes('待澄清问题') ||
-        n.name.includes('外部操作审批') ||
-        n.name.includes('成果验收队列')),
-    (n) => n.role === 'button' && n.name.includes('展开核对完整业务条款'),
-  ],
-  'ops-agents': [
-    (n) => n.role === 'heading' && n.name.includes('智能体与组织架构'),
-    (n) => n.role === 'tablist' && n.name.includes('Agent and Organization sub-views'),
-    (n) => n.role === 'heading' && n.name.includes('部门与组织层级'),
-    (n) => n.role === 'tab' && n.name.includes('组织架构与服务'),
-    (n) =>
-      n.role === 'button' &&
-      (n.name.includes('一键安装 6 部门标准蓝图') ||
-        n.name.includes('新建部门') ||
-        n.name.includes('Create Department')),
-  ],
-};
-
 function inferObservedQaRouteIdFromHash(hashRoute: string): ObservedQaRouteId | null {
-  if (hashRoute === '#/home' || hashRoute === '/') return 'home';
-  if (hashRoute === '#/tasks') return 'tasks';
-  if (hashRoute === '#/approvals') return 'approvals';
-  if (hashRoute === '#/ops/agents') return 'ops-agents';
-  return null;
-}
-
-/**
- * Verifies that a Playwright MCP snapshot rendered main-view-specific destination landmarks
- * for the target route (never satisfied by shared sidebar/topbar navigation links alone or an
- * empty `- main` container).
- */
-export function verifyObservedRouteMainContent(
-  routeId: ObservedQaRouteId,
-  snapshotText: string,
-): ObservedRouteMainContentVerification {
-  const mainLines = extractMainViewSnapshotLines(snapshotText);
-  if (mainLines.length === 0) {
-    return { verified: false, matchedLandmark: null };
-  }
-  const nodes = parseAriaRoleNameNodes(mainLines);
-  const matchers = ROUTE_MAIN_LANDMARK_MATCHERS[routeId];
-  for (const matches of matchers) {
-    const matchedNode = nodes.find((node) => matches(node));
-    if (matchedNode !== undefined) {
-      return {
-        verified: true,
-        matchedLandmark: `${matchedNode.role} "${matchedNode.name}"`,
-      };
-    }
-  }
-  return { verified: false, matchedLandmark: null };
+  return parseRouterFaithfulPageIdentity(hashRoute).routeId;
 }
 
 export interface AssertAllObservedPagesVerifiedInput {
@@ -1997,6 +2948,150 @@ function createSnapshotDrivenQaModelGateway(params: {
   };
 }
 
+export const DEFAULT_SINGLE_GOAL_MAX_BUDGET_MICRO_USD = 500_000n;
+export const DEFAULT_MULTI_GOAL_MAX_BUDGET_MICRO_USD = 2_000_000n;
+
+export interface AiBrowserQaSessionAccounting {
+  readonly settledSpendMicroUsd: string;
+  readonly billingUnresolved: boolean;
+  readonly spendCapExceeded: boolean;
+}
+
+/**
+ * Wraps any error thrown during a metered QA session lifecycle (execution, flushing, verification,
+ * report writes, or teardown) into a typed `OpcError` carrying live accounting metadata
+ * (`settledSpendMicroUsd`, `billingUnresolved`, `spendCapExceeded`, `originalErrorMessage`)
+ * while preserving the original error as `cause`.
+ */
+export function wrapAiBrowserQaSessionError(
+  err: unknown,
+  accounting: AiBrowserQaSessionAccounting,
+): OpcError {
+  const originalErrorMessage = err instanceof Error ? err.message : String(err);
+  const baseDetails = err instanceof OpcError && err.details !== undefined ? err.details : {};
+  const mergedDetails: Record<string, unknown> = {
+    ...baseDetails,
+    settledSpendMicroUsd: accounting.settledSpendMicroUsd,
+    billingUnresolved: accounting.billingUnresolved,
+    spendCapExceeded: accounting.spendCapExceeded,
+    originalErrorMessage,
+  };
+  const code =
+    err instanceof OpcError
+      ? err.code
+      : accounting.billingUnresolved || accounting.spendCapExceeded
+        ? 'BUDGET_EXCEEDED'
+        : 'UNKNOWN_EXTERNAL_EFFECT';
+  const wrapped = new OpcError(code, originalErrorMessage, mergedDetails);
+  wrapped.cause = err;
+  return wrapped;
+}
+
+/**
+ * Extracts typed session accounting metadata (`settledSpendMicroUsd`, `billingUnresolved`,
+ * `spendCapExceeded`) attached to a thrown `runAiBrowserQaSession` error.
+ */
+export function extractAiBrowserQaSessionAccounting(
+  err: unknown,
+): AiBrowserQaSessionAccounting | null {
+  if (!(err instanceof OpcError) || err.details === undefined) {
+    return null;
+  }
+  const rawSpend = err.details['settledSpendMicroUsd'];
+  const rawBillingUnresolved = err.details['billingUnresolved'];
+  const rawSpendCapExceeded = err.details['spendCapExceeded'];
+  if (
+    typeof rawSpend !== 'string' &&
+    typeof rawBillingUnresolved !== 'boolean' &&
+    typeof rawSpendCapExceeded !== 'boolean'
+  ) {
+    return null;
+  }
+  let settledSpendMicroUsd = '0';
+  if (typeof rawSpend === 'string' && /^\d+$/.test(rawSpend.trim())) {
+    settledSpendMicroUsd = rawSpend.trim();
+  }
+  return {
+    settledSpendMicroUsd,
+    billingUnresolved: rawBillingUnresolved === true,
+    spendCapExceeded: rawSpendCapExceeded === true,
+  };
+}
+
+export interface PostHarnessMeteringGuardInput {
+  readonly outputDir: string;
+  readonly mode: 'deterministic-snapshot' | 'live-multimodal';
+  readonly modelId: string;
+  readonly goalId?: AiQaGoalId;
+  readonly harnessStatus: string;
+  readonly effectiveMaxBudgetMicroUsd: bigint;
+  readonly meteredLiveGateway: Pick<
+    MeteredLiveQaModelGateway,
+    | 'spendCapExceeded'
+    | 'billingUnresolved'
+    | 'settledSpendMicroUsd'
+    | 'reservedInFlightMicroUsd'
+    | 'getSpendCapExceededReason'
+  > | null;
+  readonly flushCapturedScreenshots: () => Promise<readonly SavedQaScreenshot[]>;
+  readonly recordedCalls: readonly RecordedMcpCallEntry[];
+}
+
+/**
+ * Post-harness metering fail-closed guard (F-012 / F-003 / F-009):
+ * When the live metered gateway ended with `spendCapExceeded` or `billingUnresolved`, flushes
+ * captured PNG screenshots and writes `ai-browser-qa-partial-trace.json` BEFORE throwing so
+ * partial screenshots, recorded tool calls, settled spend, and halt reason are never lost.
+ */
+export async function enforcePostHarnessMeteringOrPersistPartialEvidence(
+  input: PostHarnessMeteringGuardInput,
+): Promise<void> {
+  const gw = input.meteredLiveGateway;
+  if (gw === null || (!gw.spendCapExceeded && !gw.billingUnresolved)) {
+    return;
+  }
+
+  const haltReason = gw.billingUnresolved
+    ? `Live AI Browser QA run ended with unresolved provider billing (retained hold: ${gw.reservedInFlightMicroUsd.toString()} micro-USD). Failing run closed.`
+    : gw.getSpendCapExceededReason() ??
+      `Live AI Browser QA run exceeded spend cap (settled: ${gw.settledSpendMicroUsd.toString()} micro-USD, max: ${input.effectiveMaxBudgetMicroUsd.toString()} micro-USD). Failing run closed.`;
+
+  await mkdir(input.outputDir, { recursive: true }).catch(() => undefined);
+  const partialScreenshots = await input.flushCapturedScreenshots().catch(() => []);
+  await writeFile(
+    join(input.outputDir, 'ai-browser-qa-partial-trace.json'),
+    JSON.stringify(
+      {
+        mode: input.mode,
+        modelId: input.modelId,
+        ...(input.goalId !== undefined ? { goalId: input.goalId } : {}),
+        harnessStatus: input.harnessStatus,
+        haltReason,
+        spendMicroUsd: gw.settledSpendMicroUsd.toString(),
+        reservedInFlightMicroUsd: gw.reservedInFlightMicroUsd.toString(),
+        billingUnresolved: gw.billingUnresolved,
+        spendCapExceeded: gw.spendCapExceeded,
+        savedScreenshots: partialScreenshots.map((shot) => ({
+          ...shot,
+          path: toPortableReportPath(input.outputDir, shot.path),
+        })),
+        toolCalls: input.recordedCalls,
+      },
+      null,
+      2,
+    ),
+    'utf8',
+  ).catch(() => undefined);
+
+  throw new OpcError('BUDGET_EXCEEDED', haltReason, {
+    settledSpendMicroUsd: gw.settledSpendMicroUsd.toString(),
+    maxSpendMicroUsd: input.effectiveMaxBudgetMicroUsd.toString(),
+    reservedInFlightMicroUsd: gw.reservedInFlightMicroUsd.toString(),
+    billingUnresolved: gw.billingUnresolved,
+    spendCapExceeded: gw.spendCapExceeded,
+  });
+}
+
 export interface RunAiBrowserQaOptions {
   readonly outputDir: string;
   readonly liveVision?: boolean;
@@ -2004,6 +3099,71 @@ export interface RunAiBrowserQaOptions {
   readonly existingApp?: IsolatedOpcBrowserApp;
   readonly liveModelBaseUrl?: string;
   readonly liveModelId?: string;
+  readonly goalId?: AiQaGoalId;
+  readonly maxIterations?: number;
+  readonly requireBracketedScreenshots?: boolean;
+  readonly enablePostClaimWorkerTicker?: boolean;
+}
+
+const SECTION_VII_UX_DIMENSIONS = [
+  '1. 初次认知与信息架构清晰度（无需看文档即可明白当前页面职责与核心入口）',
+  '2. 任务闭环连贯性与下一步行动引导（交办->推进->澄清/审批->交付->复盘无断层）',
+  '3. 业务语言友好度（用户工作台禁止裸露 UUID、堆栈、内部枚举或后端术语）',
+  '4. 中英文一致性与工作台/运维空间双空间体验统一',
+  '5. 状态反馈准确性与实时同步清晰度（无矛盾状态词、无假完成或过期数字）',
+  '6. 审批与高风险操作条款可读性与安全护栏（关键收件人/金额/影响一目了然）',
+  '7. 失败、空态与异常场景的可恢复性（说清原因并提供明确下一步恢复动作）',
+  '8. 视觉层级、留白、对比度与对齐质量',
+  '9. 交互控件可达性、防溢出与防裁切（按钮/表格/抽屉不重叠、不被裁切）',
+  '10. 信息密度与认知负荷平衡（重点突出、无冗余噪音干扰决策）',
+] as const;
+
+function buildLiveAutonomousTaskContract(params: {
+  readonly serializedToolDescriptors: string;
+  readonly goalDef: AiQaGoalDefinition | undefined;
+  readonly maxIterations: number;
+}): string {
+  const routesMentalMap = formatAll16RoutesMentalMapForPrompt();
+  const dimensionsList = SECTION_VII_UX_DIMENSIONS.join('；');
+  const goalScopeNote =
+    params.goalDef !== undefined
+      ? ` 当前目标 [${params.goalDef.id}] 优先相关页面参考：${params.goalDef.targetRoutes.join(', ')}（请根据页面实际状态自主导航与操作，不要机械硬编码固定脚本）。`
+      : ' 请根据用户目标自主选择最相关的页面进行真实端到端探索。';
+
+  return (
+    'CRITICAL EXECUTION PROTOCOL: All 11 mcp.qa_browser.* tools listed below ARE live and wired directly into this AgentHarness loop. Whenever you return JSON {"type":"call_tool","toolName":"mcp.qa_browser.<name>","args":{...}}, the host executes that exact Playwright browser tool and returns the live DOM snapshot / PNG screenshot on the next turn. NEVER claim browser tools are unavailable — ALWAYS begin turn 1 by calling mcp.qa_browser.browser_snapshot! And on EVERY required page you visit (especially the final destination page before emitting {"type":"complete",...}), you MUST call mcp.qa_browser.browser_take_screenshot with {} after browser_snapshot so that every visited page has verified screenshot evidence.\n' +
+    `Available browser MCP tools (invoke via {"type":"call_tool","toolName":string,"args":object} matching each tool's inputSchema): ${params.serializedToolDescriptors}.` +
+    ' You MUST capture at least 1 PNG screenshot via mcp.qa_browser.browser_take_screenshot before completing. Always call browser_take_screenshot with {} or {"type":"png"} (NEVER pass filename — host file writes are blocked by sandbox policy and images are captured in-band automatically).' +
+    ` You have at most ${params.maxIterations} total tool iterations; budget turns efficiently (typically 1 browser_snapshot + 1 browser_take_screenshot per key page state) and emit {"type":"complete",...} well before running out of iterations once the goal and required pages are verified.` +
+    ' Autonomous Exploration Rules: (1) Operate strictly as a real user via the 11 allowlisted Playwright MCP tools; inspect DOM/text/refs with browser_snapshot, interact via browser_click/browser_type/browser_fill_form/browser_select_option, scroll long views with browser_press_key ("PageDown"/"PageUp"), wait for async updates with browser_wait_for, and capture browser_take_screenshot on every key state or defect you evaluate.' +
+    ' (2) Observe results dynamically after each action and replan if blocked or if a control is below the fold. Avoid calling the identical tool+args 3 times in a row or alternating snapshot/screenshot without an intervening action.' +
+    goalScopeNote +
+    `\n16-Route Console Mental Map (select ONLY routes relevant to the goal):\n${routesMentalMap}` +
+    `\nEvaluate human-centered UX across all 10 Section VII dimensions: ${dimensionsList}.` +
+    `\nTo finish, emit an outer AgentHarness complete decision with BOTH required string fields "summary" and "outputText": {"type":"complete","summary":"<short 1-sentence outcome summary>","outputText":"<JSON-encoded string>"}.` +
+    '\nThe JSON inside "outputText" MUST have shape {"goalCompleted":boolean,"goalSummary":string,"stepsTaken":[string,...],"blockers":[string,...],"findings":[{"id":string,"page":string,"viewport":string,"criterion":string,"severity":"P0"|"P1"|"P2"|"P3","summary":string,"userAction":string,"expectedBehavior":string,"actualBehavior":string,"evidenceCallIds":[string,...],"screenshotCallId":string}]}.' +
+    ' Omit screenshotPath (the runner resolves the exact saved PNG path automatically from screenshotCallId). Every evidenceCallIds entry must reference an actual executed MCP callId, and EVERY finding MUST include all 7 required fields (evidenceCallIds, page, viewport, screenshotCallId, userAction, expectedBehavior, actualBehavior) with screenshotCallId, page, and viewport EXACTLY matching an entry in the Verified Screenshot Observation Ledger (omitting fields or citing mismatched/cross-page/cross-task/drifted/fabricated screenshots fails validation).'
+  );
+}
+
+function wrapModelGatewayWithFirstDispatchHook(
+  delegate: ModelGatewayPort,
+  onFirstDispatch: () => void,
+): ModelGatewayPort {
+  let dispatched = false;
+  return {
+    describe: () => delegate.describe(),
+    ...(delegate.listModels !== undefined ? { listModels: () => delegate.listModels!() } : {}),
+    async *invokeStream(req: ModelInvokeRequest, signal?: AbortSignal): AsyncIterable<ModelStreamEvent> {
+      if (!dispatched) {
+        dispatched = true;
+        onFirstDispatch();
+      }
+      for await (const ev of delegate.invokeStream(req, signal)) {
+        yield ev;
+      }
+    },
+  };
 }
 
 /**
@@ -2017,12 +3177,14 @@ export async function runAiBrowserQaSession(
 ): Promise<AiBrowserQaRunResult> {
   // F-004: Fail closed on missing/blank live credentials BEFORE launching any isolated app/fixture.
   const liveConfig = resolveLiveQaConfig(options);
+  const goalDef: AiQaGoalDefinition | undefined =
+    options.goalId !== undefined ? AI_QA_GOALS[options.goalId] : undefined;
 
   const screenshotsDir = join(options.outputDir, 'ai-qa-screenshots');
   await mkdir(screenshotsDir, { recursive: true });
 
   const capturedByCallId = new Map<string, ExternalMcpImageCapture[]>();
-  const pendingLiveScreenshots: LiveVisionImageAttachment[] = [];
+  const rawLiveScreenshots: LiveVisionImageAttachment[] = [];
   let plannedScreenshotSeq = 0;
   const plannedCaptures: Array<{
     readonly callId: string;
@@ -2057,38 +3219,79 @@ export async function runAiBrowserQaSession(
     ) {
       plannedScreenshotPathByCallId.set(capture.callId, outPath);
     }
-    pendingLiveScreenshots.push({
+    rawLiveScreenshots.push({
       callId: capture.callId,
       mimeType: capture.mimeType,
       bytes: capture.bytes,
     });
   };
 
-  const ownsApp = options.existingApp === undefined;
-  const app =
-    options.existingApp ??
-    (await startIsolatedOpcBrowserApp({
-      onToolImageCapture: handleImageCapture,
-    }));
-
   const qaServerId = 'qa_browser';
+  const preSetup = goalDef?.prepareBeforeApp !== undefined ? await goalDef.prepareBeforeApp() : undefined;
+
+  const ownsApp = options.existingApp === undefined;
+  let app: IsolatedOpcBrowserApp;
+  try {
+    app =
+      options.existingApp ??
+      (await startIsolatedOpcBrowserApp({
+        onToolImageCapture: handleImageCapture,
+        qaMcpIsolationPolicy: buildQaMcpIsolationPolicy({
+          qaServerId,
+          ...(preSetup?.allowedHttpOrigins !== undefined
+            ? { allowedHttpOrigins: preSetup.allowedHttpOrigins }
+            : {}),
+        }),
+        externalMcpFetchFn: createScopedExternalMcpFetchFn(
+          preSetup?.allowedExternalMcpUrl ?? null,
+        ),
+      }));
+  } catch (err) {
+    await preSetup?.cleanup?.().catch(() => undefined);
+    throw err;
+  }
+
   const profileDir = join(
     app.externalMcpManager.getBrowserProfilesBaseDir(),
     app.companyId,
     `pw-mcp-profile-${randomUUID().slice(0, 8)}`,
   );
   const mcpOutDir = join(app.tempDir, `pw-mcp-output-${randomUUID().slice(0, 8)}`);
-  await mkdir(profileDir, { recursive: true });
-  await mkdir(mcpOutDir, { recursive: true });
+
+  let postClaimTicker: PostClaimWorkerTickerHandle | null = null;
+  let goalSetupCleanup: (() => Promise<void>) | undefined;
+  let meteredLiveGateway: MeteredLiveQaModelGateway | null = null;
+  let runResult: AiBrowserQaRunResult | undefined;
+  let primaryError: unknown = undefined;
+  let hasPrimaryError = false;
+
+  const readSessionAccounting = (): AiBrowserQaSessionAccounting => ({
+    settledSpendMicroUsd:
+      meteredLiveGateway !== null ? meteredLiveGateway.settledSpendMicroUsd.toString() : '0',
+    billingUnresolved: meteredLiveGateway !== null ? meteredLiveGateway.billingUnresolved : false,
+    spendCapExceeded: meteredLiveGateway !== null ? meteredLiveGateway.spendCapExceeded : false,
+  });
 
   try {
-    // Seed realistic pending approval & waiting clarification so the explorer sees real Founder data
-    await app.seedWaitingUserClarificationTask({
-      title: 'AI 探索任务：季度渠道预算分析',
-    });
-    await app.seedPendingApprovalAction({
-      taskTitle: 'AI 探索审批：对外合作邮件确认',
-    });
+    await mkdir(profileDir, { recursive: true });
+    await mkdir(mcpOutDir, { recursive: true });
+
+    let goalSetupState: Readonly<Record<string, unknown>> = preSetup?.preState ?? {};
+    let goalPromptAddendum = '';
+    if (goalDef !== undefined) {
+      const setupRes = await goalDef.setup(app, preSetup?.preState);
+      goalSetupState = setupRes.state;
+      goalPromptAddendum = setupRes.promptAddendum ?? '';
+      goalSetupCleanup = setupRes.cleanup;
+    } else {
+      // Default exploration fixture data when running without a specific goalId
+      await app.seedWaitingUserClarificationTask({
+        title: 'AI 探索任务：季度渠道预算分析',
+      });
+      await app.seedPendingApprovalAction({
+        taskTitle: 'AI 探索审批：对外合作邮件确认',
+      });
+    }
 
     const mcpConfig = buildHermeticPlaywrightMcpConfig({
       serverId: qaServerId,
@@ -2108,6 +3311,12 @@ export async function runAiBrowserQaSession(
     const navToolName = `mcp.${qaServerId}.browser_navigate`;
     const evalToolName = `mcp.${qaServerId}.browser_evaluate`;
     const snapToolName = `mcp.${qaServerId}.browser_snapshot`;
+    const shotToolName = `mcp.${qaServerId}.browser_take_screenshot`;
+
+    const authRole = goalDef?.authRole ?? 'founder';
+    const sessionToken = authRole === 'approver' ? app.approverToken : app.founderToken;
+    const expectedPrincipalId =
+      authRole === 'approver' ? app.approverPrincipalId : app.founderPrincipalId;
 
     await companyGateway.callTool({
       callId: `bootstrap-health-${randomUUID()}`,
@@ -2118,7 +3327,7 @@ export async function runAiBrowserQaSession(
       callId: `bootstrap-token-${randomUUID()}`,
       toolName: evalToolName,
       arguments: {
-        function: `() => { window.sessionStorage.setItem('opc_founder_token', ${JSON.stringify(app.founderToken)}); return 'ok'; }`,
+        function: `() => { window.sessionStorage.setItem('opc_founder_token', ${JSON.stringify(sessionToken)}); return 'ok'; }`,
       },
     });
     await companyGateway.callTool({
@@ -2127,7 +3336,7 @@ export async function runAiBrowserQaSession(
       arguments: { url: `${app.origin}/#/home` },
     });
 
-    // Confirm authenticated GET /api/session matches fixture companyId + principalId
+    // Confirm authenticated GET /api/session matches fixture companyId + expected principalId
     const sessionCheck = await companyGateway.callTool({
       callId: `bootstrap-session-check-${randomUUID()}`,
       toolName: evalToolName,
@@ -2141,7 +3350,7 @@ export async function runAiBrowserQaSession(
       },
     });
     const sessionCheckText = String(sessionCheck.output['text'] ?? '');
-    if (!sessionCheckText.includes(app.companyId) || !sessionCheckText.includes(app.founderPrincipalId)) {
+    if (!sessionCheckText.includes(app.companyId) || !sessionCheckText.includes(expectedPrincipalId)) {
       throw new Error(`Pre-driver MCP session verification failed: ${sessionCheckText}`);
     }
 
@@ -2163,7 +3372,7 @@ export async function runAiBrowserQaSession(
       throw new Error(`Authenticated tenant "${app.companyName}" did not render in MCP browser`);
     }
 
-    // Wrap companyGateway in strict allowlist RecordingMcpGateway
+    // Wrap companyGateway in strict allowlist RecordingMcpGateway (with automatic bracketed probes)
     const recordingGateway = new RecordingMcpGateway({
       delegate: companyGateway,
       qaServerId,
@@ -2202,22 +3411,39 @@ export async function runAiBrowserQaSession(
       return saved;
     };
 
-    const goalPrompt =
+    const baseGoalPrompt =
+      goalDef?.userGoalPrompt ??
       '作为第一次使用 OPC OS 的负责人，请浏览工作台首页、查看我的任务与待审批队列、巡检 AI 运维空间的 Agent 组织管理，并结合真实页面快照与截图记录人机交互问题。';
+    const goalPrompt =
+      goalPromptAddendum.length > 0 ? `${baseGoalPrompt}\n${goalPromptAddendum}` : baseGoalPrompt;
+
+    // Open a dedicated QA Explorer budget envelope so live QA LLM usage settlement never
+    // freezes or contends with the Founder's product operatingEnvelopeId!
+    const qaExplorerEnvRes = await openEnvelope(app.bus, {
+      companyId: app.companyId,
+      actorPrincipalId: app.founderPrincipalId,
+      idempotencyKey: `qa-explorer-env:${randomUUID()}`,
+      accountId: app.budgetAccountId,
+      orgId: orgId(app.rootOrgId),
+      ownerPrincipalId: app.founderPrincipalId,
+      label: 'QA Explorer Metered Envelope',
+      capMicroUsd: nonNegativeMicroUsd(50_000_000n),
+    });
+    const qaExplorerEnvelopeId = qaExplorerEnvRes.result.envelopeId;
 
     // Seed one claimable model-backed (T1) QA exploration task & step (zero background polling race)
     const qaTask = await createTask(app.bus, {
       companyId: app.companyId,
       actorPrincipalId: app.founderPrincipalId,
       idempotencyKey: `qa-explore-task:${randomUUID()}`,
-      title: 'AI Browser QA Exploration Run',
+      title: goalDef !== undefined ? `AI Browser QA Goal ${goalDef.id}: ${goalDef.title}` : 'AI Browser QA Exploration Run',
       goal: goalPrompt,
       acceptanceCriteria: [
         'Use only real Playwright MCP tool calls',
         'Verify captured PNG screenshots',
         'Report only directly observed UX findings',
       ],
-      envelopeId: app.operatingEnvelopeId,
+      envelopeId: qaExplorerEnvelopeId,
       steps: [
         {
           stepKey: 'qa_explore_console',
@@ -2238,7 +3464,6 @@ export async function runAiBrowserQaSession(
 
     let mode: 'deterministic-snapshot' | 'live-multimodal' = 'deterministic-snapshot';
     let modelGateway: ModelGatewayPort;
-    let meteredLiveGateway: MeteredLiveQaModelGateway | null = null;
     let modelId: string;
     let getDriverFindings: () => readonly AiBrowserQaFinding[] = () => [];
     let getDriverObservedPages: () => readonly ObservedVisitedPage[] = () => [];
@@ -2247,10 +3472,22 @@ export async function runAiBrowserQaSession(
       | ReturnType<typeof createLiveVisionPrepareModelRequest>
       | undefined;
 
+    const envBudgetRaw = process.env['OPC_AI_QA_MAX_BUDGET_MICRO_USD']?.trim();
     const effectiveMaxBudgetMicroUsd = nonNegativeMicroUsd(
       options.maxBudgetMicroUsd ??
-        BigInt(process.env['OPC_AI_QA_MAX_BUDGET_MICRO_USD'] ?? '500000'),
+        (envBudgetRaw !== undefined && envBudgetRaw.length > 0
+          ? BigInt(envBudgetRaw)
+          : DEFAULT_SINGLE_GOAL_MAX_BUDGET_MICRO_USD),
     );
+    const effectiveRequireBracketed = options.requireBracketedScreenshots ?? true;
+
+    const getPlannedSavedScreenshots = (): readonly SavedQaScreenshot[] =>
+      plannedCaptures.map((entry) => ({
+        callId: entry.callId,
+        path: entry.outPath,
+        byteLength: entry.capture.byteLength,
+        mimeType: entry.capture.mimeType,
+      }));
 
     if (liveConfig.enabled) {
       mode = 'live-multimodal';
@@ -2268,7 +3505,7 @@ export async function runAiBrowserQaSession(
         delegate: rawHttp,
         bus: app.bus,
         companyId: app.companyId,
-        envelopeId: app.operatingEnvelopeId,
+        envelopeId: qaExplorerEnvelopeId,
         providerAccount: app.providerAccountId,
         settlerPrincipalId: app.reconcilerPrincipalId,
         taskId: qaTask.result.taskId,
@@ -2278,8 +3515,33 @@ export async function runAiBrowserQaSession(
         tokensPerImage: MAX_IMAGE_INPUT_TOKENS_PER_IMAGE,
       });
       modelGateway = meteredLiveGateway;
+
+      const buildLiveTurnCorrelation = (): CorrelateLiveObservationsResult =>
+        correlateLiveObservedPagesAndScreenshots({
+          recordedCalls: recordingGateway.getRecords(),
+          savedScreenshots: getPlannedSavedScreenshots(),
+          defaultViewport: '1440x900',
+          expectedSnapshotToolName: snapToolName,
+          expectedScreenshotToolName: shotToolName,
+          requireBracketedScreenshots: effectiveRequireBracketed,
+        });
+
       prepareModelRequest = createLiveVisionPrepareModelRequest({
-        getPendingScreenshots: () => pendingLiveScreenshots,
+        getPendingScreenshots: () => {
+          const liveCorr = buildLiveTurnCorrelation();
+          return rawLiveScreenshots.map((item) => {
+            const bound = liveCorr.boundScreenshotsByCallId.get(item.callId);
+            return bound !== undefined
+              ? {
+                  ...item,
+                  pageKey: bound.pageKey,
+                  hashRoute: bound.hashRoute,
+                  viewport: bound.viewport,
+                }
+              : item;
+          });
+        },
+        getObservationLedger: () => formatObservationLedgerForPrompt(buildLiveTurnCorrelation()),
         providerOverheadInputTokens: resolveProviderInjectedInputTokenBound('magpie'),
       });
     } else {
@@ -2291,19 +3553,22 @@ export async function runAiBrowserQaSession(
           savedScreenshotPathsByCallId.get(callId) ??
           plannedScreenshotPathByCallId.get(callId) ??
           null,
-        getPlannedScreenshots: () =>
-          plannedCaptures.map((entry) => ({
-            callId: entry.callId,
-            path: entry.outPath,
-            byteLength: entry.capture.byteLength,
-            mimeType: entry.capture.mimeType,
-          })),
+        getPlannedScreenshots: getPlannedSavedScreenshots,
       });
       modelGateway = snapshotDriver.gateway;
       modelId = snapshotDriver.gateway.describe().modelId;
       getDriverFindings = snapshotDriver.getFindings;
       getDriverObservedPages = snapshotDriver.getObservedPages;
       getDriverVisitedPages = snapshotDriver.getVisitedPages;
+    }
+
+    const shouldEnableTicker =
+      options.enablePostClaimWorkerTicker ?? (goalDef?.needsPostClaimWorkerTicker === true);
+    if (shouldEnableTicker) {
+      postClaimTicker = createPostClaimWorkerTicker(app, qaStepId);
+      modelGateway = wrapModelGatewayWithFirstDispatchHook(modelGateway, () => {
+        postClaimTicker?.onFirstModelDispatch();
+      });
     }
 
     const kernelPort = createKernelRuntimePort({
@@ -2335,59 +3600,128 @@ export async function runAiBrowserQaSession(
       },
     ];
 
-    const liveOutputSchemaContract =
-      mode === 'live-multimodal'
-        ? ' You MUST capture at least 1 PNG screenshot via mcp.qa_browser.browser_take_screenshot before completing. Final complete.outputText MUST be valid JSON with shape {"findings":[{"id":string,"page":string,"viewport":string,"criterion":string,"severity":"P0"|"P1"|"P2"|"P3","summary":string,"evidenceCallIds":[string,...],"screenshotCallId":string,"screenshotPath"?:string}]}. Every evidenceCallIds entry must reference an actual executed MCP callId, and EVERY finding MUST include a non-empty "screenshotCallId" pointing to a recorded mcp.qa_browser.browser_take_screenshot callId whose PNG was captured during this run (omitting screenshotCallId or citing non-screenshot/fabricated callIds or unsaved screenshotPath fails validation).'
-        : '';
-
+    const effectiveMaxIterations =
+      options.maxIterations ?? (mode === 'live-multimodal' ? 40 : 20);
     const serializedToolDescriptors = formatDiscoveredToolDescriptorsForPrompt(discoveredTools);
+    const taskContract =
+      mode === 'live-multimodal'
+        ? buildLiveAutonomousTaskContract({
+            serializedToolDescriptors,
+            goalDef,
+            maxIterations: effectiveMaxIterations,
+          })
+        : `Available browser MCP tools (invoke via {"type":"call_tool","toolName":string,"args":object} matching each tool's inputSchema): ${serializedToolDescriptors}.`;
 
-    const execResult = await harness.executeStep({
-      companyId: app.companyId,
-      actorPrincipalId: app.workerPrincipalId,
-      reconcilerPrincipalId: app.reconcilerPrincipalId,
-      stepId: qaStepId,
-      providerAccountId: app.providerAccountId,
-      constitutionPolicy:
-        'You are an honest UX QA explorer operating OPC OS through Playwright MCP. Never fabricate actions or click results.',
-      goalAcceptance: goalPrompt,
-      taskContract: `Available browser MCP tools (invoke via {"type":"call_tool","toolName":string,"args":object} matching each tool's inputSchema): ${serializedToolDescriptors}.${liveOutputSchemaContract}`,
-      profileCandidates,
-      allowedDataRegions: ['us-east-1'],
-      requiredCapabilities: ['json_mode', 'tool_calls'],
-      dataSensitivity: 'internal',
-      minQualityScore: 70,
-      remainingBudgetMicroUsd: effectiveMaxBudgetMicroUsd,
-      maxIterations: 20,
+    let execResult: Awaited<ReturnType<AgentHarness['executeStep']>>;
+    try {
+      execResult = await harness.executeStep({
+        companyId: app.companyId,
+        actorPrincipalId: app.workerPrincipalId,
+        reconcilerPrincipalId: app.reconcilerPrincipalId,
+        stepId: qaStepId,
+        providerAccountId: app.providerAccountId,
+        constitutionPolicy:
+          'You are an honest, goal-directed UX QA explorer operating OPC OS through Playwright MCP. Never fabricate actions, tool results, or visual findings.',
+        goalAcceptance: goalPrompt,
+        taskContract,
+        profileCandidates,
+        allowedDataRegions: ['us-east-1'],
+        requiredCapabilities: ['json_mode', 'tool_calls'],
+        dataSensitivity: 'internal',
+        minQualityScore: 70,
+        remainingBudgetMicroUsd: effectiveMaxBudgetMicroUsd,
+        maxIterations: effectiveMaxIterations,
+      });
+    } catch (harnessErr: unknown) {
+      if (postClaimTicker !== null) {
+        await postClaimTicker.stop().catch(() => undefined);
+        postClaimTicker = null;
+      }
+      const partialScreenshots = await flushCapturedScreenshots().catch(() => []);
+      const partialCalls = recordingGateway.getRecords();
+      const accounting = readSessionAccounting();
+      await writeFile(
+        join(options.outputDir, 'ai-browser-qa-partial-trace.json'),
+        JSON.stringify(
+          {
+            mode,
+            modelId,
+            ...(options.goalId !== undefined ? { goalId: options.goalId } : {}),
+            harnessStatus: 'THROWN',
+            error: harnessErr instanceof Error ? harnessErr.message : String(harnessErr),
+            spendMicroUsd: accounting.settledSpendMicroUsd,
+            billingUnresolved: accounting.billingUnresolved,
+            spendCapExceeded: accounting.spendCapExceeded,
+            savedScreenshots: partialScreenshots.map((shot) => ({
+              ...shot,
+              path: toPortableReportPath(options.outputDir, shot.path),
+            })),
+            toolCalls: partialCalls,
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      ).catch(() => undefined);
+      throw harnessErr;
+    }
+
+    // Stop post-claim worker ticker before final state verification so PG state is quiescent
+    if (postClaimTicker !== null) {
+      await postClaimTicker.stop();
+      postClaimTicker = null;
+    }
+
+    // F-012 / F-003 / F-009: Fail closed if live metered gateway exceeded spend cap on authoritative
+    // usage or ended with unresolved provider billing — flushing partial PNG screenshots and
+    // ai-browser-qa-partial-trace.json BEFORE throwing so partial evidence is never lost.
+    await enforcePostHarnessMeteringOrPersistPartialEvidence({
+      outputDir: options.outputDir,
+      mode,
+      modelId,
+      ...(options.goalId !== undefined ? { goalId: options.goalId } : {}),
+      harnessStatus: execResult.status,
+      effectiveMaxBudgetMicroUsd,
+      meteredLiveGateway,
+      flushCapturedScreenshots,
+      recordedCalls: recordingGateway.getRecords(),
     });
 
-    // F-012 / F-003: Fail closed if live metered gateway exceeded spend cap on authoritative usage
-    // or ended with unresolved provider billing (e.g. final turn omitted usage).
-    if (meteredLiveGateway !== null && meteredLiveGateway.spendCapExceeded) {
-      throw new OpcError(
-        'BUDGET_EXCEEDED',
-        meteredLiveGateway.getSpendCapExceededReason() ??
-          `Live AI Browser QA run exceeded spend cap (settled: ${meteredLiveGateway.settledSpendMicroUsd.toString()} micro-USD, max: ${effectiveMaxBudgetMicroUsd.toString()} micro-USD). Failing run closed.`,
-        {
-          settledSpendMicroUsd: meteredLiveGateway.settledSpendMicroUsd.toString(),
-          maxSpendMicroUsd: effectiveMaxBudgetMicroUsd.toString(),
-          reservedInFlightMicroUsd: meteredLiveGateway.reservedInFlightMicroUsd.toString(),
-        },
-      );
-    }
-    if (meteredLiveGateway !== null && meteredLiveGateway.billingUnresolved) {
-      throw new OpcError(
-        'BUDGET_EXCEEDED',
-        `Live AI Browser QA run ended with unresolved provider billing (retained hold: ${meteredLiveGateway.reservedInFlightMicroUsd.toString()} micro-USD). Failing run closed.`,
-        {
-          reservedInFlightMicroUsd: meteredLiveGateway.reservedInFlightMicroUsd.toString(),
-          settledSpendMicroUsd: meteredLiveGateway.settledSpendMicroUsd.toString(),
-        },
-      );
-    }
-
     if (execResult.status !== 'SUBMITTED_FOR_VERIFICATION') {
-      throw new Error(`Expected AgentHarness status SUBMITTED_FOR_VERIFICATION, got ${execResult.status}`);
+      const partialScreenshots = await flushCapturedScreenshots().catch(() => []);
+      const partialCalls = recordingGateway.getRecords();
+      const accounting = readSessionAccounting();
+      await writeFile(
+        join(options.outputDir, 'ai-browser-qa-partial-trace.json'),
+        JSON.stringify(
+          {
+            mode,
+            modelId,
+            ...(options.goalId !== undefined ? { goalId: options.goalId } : {}),
+            harnessStatus: execResult.status,
+            spendMicroUsd: accounting.settledSpendMicroUsd,
+            billingUnresolved: accounting.billingUnresolved,
+            spendCapExceeded: accounting.spendCapExceeded,
+            savedScreenshots: partialScreenshots.map((shot) => ({
+              ...shot,
+              path: toPortableReportPath(options.outputDir, shot.path),
+            })),
+            toolCalls: partialCalls,
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      ).catch(() => undefined);
+      throw new OpcError(
+        'VALIDATION_ERROR',
+        `Expected AgentHarness status SUBMITTED_FOR_VERIFICATION, got ${execResult.status}`,
+        {
+          harnessStatus: execResult.status,
+          settledSpendMicroUsd: accounting.settledSpendMicroUsd,
+          recordedCallsCount: partialCalls.length,
+        },
+      );
     }
 
     // Flush and validate all captured PNG bytes from onToolImageCapture
@@ -2446,27 +3780,81 @@ export async function runAiBrowserQaSession(
     const verifiedText = Buffer.from(verifiedBytes).toString('utf8');
     const serializedRecords = JSON.stringify(recordedCalls);
     const tokenLeaked =
-      verifiedText.includes(app.founderToken) || serializedRecords.includes(app.founderToken);
+      verifiedText.includes(app.founderToken) ||
+      serializedRecords.includes(app.founderToken) ||
+      verifiedText.includes(app.approverToken) ||
+      serializedRecords.includes(app.approverToken);
 
-    const finalFindings: AiBrowserQaFinding[] =
+    const liveCorrelation =
       mode === 'live-multimodal'
-        ? parseAndValidateLiveQaOutput({
-            verifiedArtifactText: verifiedText,
+        ? correlateLiveObservedPagesAndScreenshots({
             recordedCalls,
             savedScreenshots,
-            expectedScreenshotToolName: `mcp.${qaServerId}.browser_take_screenshot`,
+            defaultViewport: '1440x900',
+            expectedSnapshotToolName: snapToolName,
+            expectedScreenshotToolName: shotToolName,
+            requireBracketedScreenshots: effectiveRequireBracketed,
           })
-        : getDriverFindings().map((f) => {
-            const matchedShot =
-              f.screenshotCallId !== undefined && f.screenshotCallId !== null
-                ? savedScreenshotPathsByCallId.get(f.screenshotCallId) ?? null
-                : null;
-            const resolvedPath = matchedShot ?? (f.screenshotPath !== null ? toPortablePath(f.screenshotPath) : null);
-            return {
-              ...f,
-              screenshotPath: resolvedPath,
-            };
-          });
+        : null;
+
+    let finalFindings: AiBrowserQaFinding[];
+    try {
+      finalFindings =
+        mode === 'live-multimodal'
+          ? parseAndValidateLiveQaOutput({
+              verifiedArtifactText: verifiedText,
+              recordedCalls,
+              savedScreenshots,
+              defaultViewport: '1440x900',
+              expectedSnapshotToolName: snapToolName,
+              expectedScreenshotToolName: shotToolName,
+              requireBracketedScreenshots: effectiveRequireBracketed,
+              ...(liveCorrelation !== null ? { correlation: liveCorrelation } : {}),
+            })
+          : getDriverFindings().map((f) => {
+              const matchedShot =
+                f.screenshotCallId !== undefined && f.screenshotCallId !== null
+                  ? savedScreenshotPathsByCallId.get(f.screenshotCallId) ?? null
+                  : null;
+              const resolvedPath =
+                matchedShot ?? (f.screenshotPath !== null ? toPortablePath(f.screenshotPath) : null);
+              return {
+                ...f,
+                screenshotPath: resolvedPath,
+              };
+            });
+    } catch (validationErr: unknown) {
+      const accounting = readSessionAccounting();
+      await writeFile(
+        join(options.outputDir, 'ai-browser-qa-partial-trace.json'),
+        JSON.stringify(
+          {
+            mode,
+            modelId,
+            ...(options.goalId !== undefined ? { goalId: options.goalId } : {}),
+            harnessStatus: execResult.status,
+            spendMicroUsd: accounting.settledSpendMicroUsd,
+            billingUnresolved: accounting.billingUnresolved,
+            spendCapExceeded: accounting.spendCapExceeded,
+            validationError:
+              validationErr instanceof Error ? validationErr.message : String(validationErr),
+            verifiedArtifactText: verifiedText,
+            observedPages: liveCorrelation?.observedPages ?? [],
+            unboundScreenshotCallIds: liveCorrelation?.unboundScreenshotCallIds ?? [],
+            ambiguousScreenshotCallIds: liveCorrelation?.ambiguousScreenshotCallIds ?? [],
+            savedScreenshots: savedScreenshots.map((shot) => ({
+              ...shot,
+              path: toPortableReportPath(options.outputDir, shot.path),
+            })),
+            toolCalls: recordedCalls,
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      ).catch(() => undefined);
+      throw validationErr;
+    }
 
     const observedPages: readonly ObservedVisitedPage[] =
       mode === 'deterministic-snapshot'
@@ -2482,42 +3870,7 @@ export async function runAiBrowserQaSession(
                 (page.screenshotPath !== null ? toPortablePath(page.screenshotPath) : null),
             };
           })
-        : recordedCalls
-            .filter(
-              (c) =>
-                !c.rejectedByPolicy &&
-                !c.outerIsError &&
-                !c.remoteIsError &&
-                c.toolName === `mcp.${qaServerId}.browser_snapshot`,
-            )
-            .map((c) => {
-              const info = parseSnapshotPageInfo(c.outputText);
-              const inferredRouteId =
-                info !== null ? inferObservedQaRouteIdFromHash(info.hashRoute) : null;
-              const mainCheck =
-                inferredRouteId !== null
-                  ? verifyObservedRouteMainContent(inferredRouteId, c.outputText)
-                  : null;
-              const firstPngShot =
-                savedScreenshots.find((s) => s.mimeType === 'image/png' && s.byteLength > 0) ??
-                savedScreenshots[0] ??
-                null;
-              return {
-                ...(inferredRouteId !== null ? { routeId: inferredRouteId } : {}),
-                url: info?.url ?? '',
-                hashRoute: info?.hashRoute ?? '',
-                title: info?.title ?? null,
-                snapshotCallId: c.callId,
-                screenshotCallId: firstPngShot?.callId ?? null,
-                screenshotPath: firstPngShot !== null ? toPortablePath(firstPngShot.path) : null,
-                expectedRoute: info?.hashRoute ?? '',
-                routeMatched: info !== null && info.hashRoute.length > 0,
-                contentVerified:
-                  mainCheck !== null ? mainCheck.verified : c.outputText.trim().length > 0,
-                matchedLandmark: mainCheck !== null ? mainCheck.matchedLandmark : null,
-              };
-            })
-            .filter((p) => p.hashRoute.length > 0);
+        : (liveCorrelation?.observedPages ?? []);
 
     if (mode === 'deterministic-snapshot') {
       // F-002: Final post-flush verification against actual disk-verified saved PNGs
@@ -2525,20 +3878,44 @@ export async function runAiBrowserQaSession(
         observedPages,
         recordedCalls,
         savedScreenshots,
-        expectedScreenshotToolName: `mcp.${qaServerId}.browser_take_screenshot`,
-        expectedSnapshotToolName: `mcp.${qaServerId}.browser_snapshot`,
+        expectedScreenshotToolName: shotToolName,
+        expectedSnapshotToolName: snapToolName,
+      });
+    }
+
+    const goalOutcome =
+      mode === 'live-multimodal' ? parseLiveQaCompletionMetadata(verifiedText) : undefined;
+
+    let goalVerification: AiQaGoalVerificationResult | undefined;
+    if (goalDef !== undefined) {
+      const boundShotByCallId = liveCorrelation?.boundScreenshotsByCallId;
+      goalVerification = await goalDef.verify({
+        app,
+        qaTaskId: qaTask.result.taskId,
+        qaStepId,
+        setupState: goalSetupState,
+        observedPages: observedPages.map((p) => {
+          const bound =
+            p.screenshotCallId !== null ? boundShotByCallId?.get(p.screenshotCallId) : undefined;
+          return {
+            ...p,
+            ...(bound !== undefined ? { snapshotText: bound.snapshotText } : {}),
+          };
+        }),
+        recordedCalls,
       });
     }
 
     const visitedPages: readonly string[] =
       mode === 'deterministic-snapshot'
         ? getDriverVisitedPages()
-        : [...new Set(observedPages.map((p) => p.hashRoute))];
+        : [...new Set(observedPages.map((p) => p.hashRoute).filter((h) => h.length > 0))];
 
     const proxyStats = app.proxy.getStats();
-    const runResult: AiBrowserQaRunResult = {
+    const completedRunResult: AiBrowserQaRunResult = {
       mode,
       modelId,
+      ...(options.goalId !== undefined ? { goalId: options.goalId } : {}),
       goalPrompt,
       harnessStatus: execResult.status,
       stepResultId: execResult.stepResultId,
@@ -2551,6 +3928,21 @@ export async function runAiBrowserQaSession(
       toolCalls: recordedCalls,
       savedScreenshots,
       findings: finalFindings,
+      ...(goalOutcome !== undefined ? { goalOutcome } : {}),
+      ...(goalVerification !== undefined ? { goalVerification } : {}),
+      ...(meteredLiveGateway !== null
+        ? {
+            spendMicroUsd: meteredLiveGateway.settledSpendMicroUsd.toString(),
+            billingUnresolved: meteredLiveGateway.billingUnresolved,
+            spendCapExceeded: meteredLiveGateway.spendCapExceeded,
+          }
+        : { spendMicroUsd: '0', billingUnresolved: false, spendCapExceeded: false }),
+      ...(liveCorrelation !== null
+        ? {
+            unboundScreenshotCallIds: liveCorrelation.unboundScreenshotCallIds,
+            ambiguousScreenshotCallIds: liveCorrelation.ambiguousScreenshotCallIds,
+          }
+        : {}),
       proxyStats: {
         allowedCount: proxyStats.allowedCount,
         deniedCount: proxyStats.deniedEntries.length,
@@ -2559,19 +3951,19 @@ export async function runAiBrowserQaSession(
     };
 
     const portableTracePayload = {
-      ...runResult,
-      observedPages: runResult.observedPages.map((page) => ({
+      ...completedRunResult,
+      observedPages: completedRunResult.observedPages.map((page) => ({
         ...page,
         screenshotPath:
           page.screenshotPath !== null
             ? toPortableReportPath(options.outputDir, page.screenshotPath)
             : null,
       })),
-      savedScreenshots: runResult.savedScreenshots.map((shot) => ({
+      savedScreenshots: completedRunResult.savedScreenshots.map((shot) => ({
         ...shot,
         path: toPortableReportPath(options.outputDir, shot.path),
       })),
-      findings: runResult.findings.map((finding) => ({
+      findings: completedRunResult.findings.map((finding) => ({
         ...finding,
         screenshotPath:
           finding.screenshotPath !== null
@@ -2589,21 +3981,28 @@ export async function runAiBrowserQaSession(
     const mdLines = [
       '# AI Browser QA Execution Trace Report',
       '',
-      `- **Mode**: \`${runResult.mode}\``,
-      `- **Model / Driver**: \`${runResult.modelId}\``,
-      `- **AgentHarness Outcome**: \`${runResult.harnessStatus}\``,
-      `- **Verified Step Result / Artifact**: \`${runResult.stepResultId}\` / \`${runResult.artifactId}\` (\`${runResult.verifiedArtifactBytes}\` bytes, SHA-256 verified)`,
-      `- **Observed Visited Pages**: ${runResult.visitedPages.length > 0 ? runResult.visitedPages.map((p) => `\`${p}\``).join(', ') : 'none'}`,
-      `- **Recorded MCP Tool Calls**: \`${runResult.toolCalls.length}\``,
-      `- **Validated PNG Screenshots**: \`${runResult.savedScreenshots.length}\``,
-      `- **Proxy Allowed Requests**: \`${runResult.proxyStats.allowedCount}\` (Denied: \`${runResult.proxyStats.deniedCount}\`)`,
-      `- **Founder Token Leakage Check**: \`${runResult.tokenLeaked ? 'LEAKED' : 'CLEAN (0 occurrences)'}\``,
+      `- **Mode**: \`${completedRunResult.mode}\``,
+      ...(completedRunResult.goalId !== undefined ? [`- **Goal**: \`${completedRunResult.goalId}\``] : []),
+      `- **Model / Driver**: \`${completedRunResult.modelId}\``,
+      `- **AgentHarness Outcome**: \`${completedRunResult.harnessStatus}\``,
+      `- **Settled Spend (micro-USD)**: \`${completedRunResult.spendMicroUsd ?? '0'}\``,
+      ...(completedRunResult.goalVerification !== undefined
+        ? [
+            `- **Goal Verification**: \`${completedRunResult.goalVerification.passed ? 'PASSED' : 'FAILED'}\`${completedRunResult.goalVerification.failureReasons.length > 0 ? ` (${completedRunResult.goalVerification.failureReasons.join('; ')})` : ''}`,
+          ]
+        : []),
+      `- **Verified Step Result / Artifact**: \`${completedRunResult.stepResultId}\` / \`${completedRunResult.artifactId}\` (\`${completedRunResult.verifiedArtifactBytes}\` bytes, SHA-256 verified)`,
+      `- **Observed Visited Pages**: ${completedRunResult.visitedPages.length > 0 ? completedRunResult.visitedPages.map((p) => `\`${p}\``).join(', ') : 'none'}`,
+      `- **Recorded MCP Tool Calls**: \`${completedRunResult.toolCalls.length}\``,
+      `- **Validated PNG Screenshots**: \`${completedRunResult.savedScreenshots.length}\``,
+      `- **Proxy Allowed Requests**: \`${completedRunResult.proxyStats.allowedCount}\` (Denied: \`${completedRunResult.proxyStats.deniedCount}\`)`,
+      `- **Auth Token Leakage Check**: \`${completedRunResult.tokenLeaked ? 'LEAKED' : 'CLEAN (0 occurrences)'}\``,
       '',
       '## Executed MCP Tool Trace',
       '',
       '| # | Call ID | Tool Name | Duration (ms) | Outer Err | Remote Err | Captured Images |',
       '|---|---|---|---:|---|---|---:|',
-      ...runResult.toolCalls.map(
+      ...completedRunResult.toolCalls.map(
         (c, idx) =>
           `| ${idx + 1} | \`${c.callId}\` | \`${c.toolName}\` | ${c.durationMs} | ${c.outerIsError} | ${c.remoteIsError} | ${c.capturedImageCount} |`,
       ),
@@ -2611,22 +4010,601 @@ export async function runAiBrowserQaSession(
       '## Observed UX Findings',
       '',
       ...(portableTracePayload.findings.length === 0
-        ? ['- No UX issues detected in this automated snapshot pass.']
+        ? ['- No UX issues detected in this pass.']
         : portableTracePayload.findings.map(
             (f) =>
-              `- **[${f.id}] [${f.severity}] ${f.page} (${f.viewport})** — ${f.summary} (callIds: \`${f.evidenceCallIds.join(', ')}\`, screenshotCallId: \`${f.screenshotCallId ?? 'n/a'}\`, screenshot: \`${f.screenshotPath ?? 'n/a'}\`)`,
+              `- **[${f.id}] [${f.severity}] ${f.page} (${f.viewport})** — ${f.summary}${f.userAction ? ` | Action: ${f.userAction} | Expected: ${f.expectedBehavior ?? ''} | Actual: ${f.actualBehavior ?? ''}` : ''} (callIds: \`${f.evidenceCallIds.join(', ')}\`, screenshotCallId: \`${f.screenshotCallId ?? 'n/a'}\`, screenshot: \`${f.screenshotPath ?? 'n/a'}\`)`,
           )),
       '',
     ];
     await writeFile(join(options.outputDir, 'ai-browser-qa-trace.md'), mdLines.join('\n'), 'utf8');
 
-    return runResult;
+    runResult = completedRunResult;
+  } catch (sessionErr: unknown) {
+    primaryError = sessionErr;
+    hasPrimaryError = true;
   } finally {
+    if (postClaimTicker !== null) {
+      await postClaimTicker.stop().catch(() => undefined);
+    }
+    await goalSetupCleanup?.().catch(() => undefined);
+    await preSetup?.cleanup?.().catch(() => undefined);
     await app.externalMcpManager.disconnectServer(qaServerId, app.companyId).catch(() => undefined);
     if (ownsApp) {
-      await app.close();
+      try {
+        await app.close();
+      } catch (closeErr: unknown) {
+        if (!hasPrimaryError) {
+          primaryError = closeErr;
+          hasPrimaryError = true;
+        }
+      }
     }
   }
+
+  if (hasPrimaryError) {
+    throw wrapAiBrowserQaSessionError(primaryError, readSessionAccounting());
+  }
+
+  return runResult!;
+}
+
+// ---------------------------------------------------------------------------
+// Invocation-Wide Multi-Goal Suite Coordinator & 16-Route Coverage Tracker
+// ---------------------------------------------------------------------------
+
+export interface RunAiBrowserQaSuiteOptions {
+  readonly outputDir: string;
+  readonly goals: readonly AiQaGoalId[];
+  readonly liveVision?: boolean;
+  readonly maxBudgetMicroUsd?: bigint;
+  readonly liveModelBaseUrl?: string;
+  readonly liveModelId?: string;
+  readonly maxIterations?: number;
+  readonly runSingleSession?: (options: RunAiBrowserQaOptions) => Promise<AiBrowserQaRunResult>;
+}
+
+export interface AiQaSuiteGoalOutcome {
+  readonly goalId: AiQaGoalId;
+  readonly title: string;
+  readonly status: 'passed' | 'failed' | 'skipped';
+  readonly spendMicroUsd: string;
+  readonly findingsCount: number;
+  readonly visitedPages: readonly string[];
+  readonly goalVerification?: AiQaGoalVerificationResult;
+  readonly errorMessage?: string;
+}
+
+export interface AiQaRouteCoverageEvidence {
+  readonly routeId: ObservedQaRouteId;
+  readonly canonicalRoute: string;
+  readonly displayName: string;
+  readonly covered: boolean;
+  readonly goalIds: readonly AiQaGoalId[];
+  readonly samplePageKey: string | null;
+  readonly sampleScreenshotCallId: string | null;
+}
+
+export type AiBrowserQaSuiteStatus =
+  | 'PASSED'
+  | 'FAILED'
+  | 'INCOMPLETE_BUDGET_EXHAUSTED'
+  | 'FAILED_BILLING_UNRESOLVED';
+
+export interface AiBrowserQaSuiteResult {
+  readonly suiteStatus: AiBrowserQaSuiteStatus;
+  readonly mode: 'deterministic-snapshot' | 'live-multimodal';
+  readonly requestedGoals: readonly AiQaGoalId[];
+  readonly invocationMaxBudgetMicroUsd: string;
+  readonly totalSpendMicroUsd: string;
+  readonly remainingBudgetMicroUsd: string;
+  readonly haltedReason: string | null;
+  readonly tokenLeakedAny: boolean;
+  readonly goalOutcomes: readonly AiQaSuiteGoalOutcome[];
+  readonly routeCoverage: {
+    readonly totalNamedRoutes: number;
+    readonly coveredRoutes: readonly ObservedQaRouteId[];
+    readonly missingRoutes: readonly ObservedQaRouteId[];
+    readonly perRouteEvidence: Readonly<Record<ObservedQaRouteId, AiQaRouteCoverageEvidence>>;
+  };
+  readonly findings: readonly (AiBrowserQaFinding & { readonly goalId: AiQaGoalId })[];
+}
+
+const GENERAL_INBOX_HEADING_REGEX = /^\s*-\s+'?heading\s+"AI 总台对话"(?=$|[\s:[\]])/;
+const TASK_DETAIL_HEADER_BUTTON_REGEX = /^\s*-\s+'?button\s+"任务详情"(?=$|[\s:[\]])/;
+
+/**
+ * Determines whether a Playwright accessibility snapshot represents the general AI 总台 inbox hub
+ * (redirected from `#/conversations` to `#/conversations/<generalThreadId>`) rather than a
+ * concrete task-specific conversation thread.
+ */
+export function isVerifiedGeneralInboxHubSnapshot(snapshotText: string): boolean {
+  if (!isNonEmptyTrimmedString(snapshotText)) {
+    return false;
+  }
+  const mainLines = extractMainViewSnapshotLines(snapshotText);
+  const linesToCheck = mainLines.length > 0 ? mainLines : snapshotText.split(/\r?\n/);
+  const hasHubHeading = linesToCheck.some(
+    (line) => !line.includes('[aria-hidden]') && GENERAL_INBOX_HEADING_REGEX.test(line),
+  );
+  if (!hasHubHeading) {
+    return false;
+  }
+  const hasTaskDetailHeaderButton = linesToCheck.some(
+    (line) => !line.includes('[aria-hidden]') && TASK_DETAIL_HEADER_BUTTON_REGEX.test(line),
+  );
+  if (hasTaskDetailHeaderButton) {
+    return false;
+  }
+  return snapshotText.includes('总台入口');
+}
+
+/**
+ * Classifies a verified bound observed page into at most ONE canonical 16-route coverage bucket:
+ * - General-inbox redirects (`routeId === 'conversation-thread'` displaying heading `AI 总台对话`
+ *   and `总台入口`, not a task-specific thread) are classified EXCLUSIVELY as `'conversations'`.
+ * - Non-hub concrete conversation threads (e.g., task conversation threads) are classified
+ *   EXCLUSIVELY as `'conversation-thread'`.
+ */
+export function classifyObservedPageCoverageRoute(
+  page: Pick<ObservedVisitedPage, 'routeId'>,
+  snapshotText: string,
+): ObservedQaRouteId | null {
+  if (page.routeId === undefined) {
+    return null;
+  }
+  if (page.routeId === 'conversation-thread' && isVerifiedGeneralInboxHubSnapshot(snapshotText)) {
+    return 'conversations';
+  }
+  return page.routeId;
+}
+
+export async function runAiBrowserQaSuite(
+  options: RunAiBrowserQaSuiteOptions,
+): Promise<AiBrowserQaSuiteResult> {
+  if (options.goals.length === 0) {
+    throw new OpcError('VALIDATION_ERROR', 'runAiBrowserQaSuite requires at least 1 goalId');
+  }
+
+  const runSingle = options.runSingleSession ?? runAiBrowserQaSession;
+  const isCustomRunner = options.runSingleSession !== undefined;
+  const resolvedLive = isCustomRunner
+    ? { enabled: options.liveVision === true }
+    : resolveLiveQaConfig(options);
+
+  await mkdir(options.outputDir, { recursive: true });
+
+  const envBudgetRaw = process.env['OPC_AI_QA_MAX_BUDGET_MICRO_USD']?.trim();
+  const defaultSuiteBudgetMicroUsd =
+    options.goals.length === 1
+      ? DEFAULT_SINGLE_GOAL_MAX_BUDGET_MICRO_USD
+      : DEFAULT_MULTI_GOAL_MAX_BUDGET_MICRO_USD;
+  const invocationMaxBudgetMicroUsd = nonNegativeMicroUsd(
+    options.maxBudgetMicroUsd ??
+      (envBudgetRaw !== undefined && envBudgetRaw.length > 0
+        ? BigInt(envBudgetRaw)
+        : defaultSuiteBudgetMicroUsd),
+  );
+  let remainingBudgetMicroUsd: bigint = invocationMaxBudgetMicroUsd;
+  let totalSpendMicroUsd = 0n;
+  let haltedReason: string | null = null;
+  let anyBillingUnresolved = false;
+  let anyBudgetExhausted = false;
+  let tokenLeakedAny = false;
+
+  const goalOutcomes: AiQaSuiteGoalOutcome[] = [];
+  const allFindings: Array<AiBrowserQaFinding & { readonly goalId: AiQaGoalId }> = [];
+
+  const routeMap = new Map<
+    ObservedQaRouteId,
+    {
+      readonly goalIds: Set<AiQaGoalId>;
+      samplePageKey: string | null;
+      sampleScreenshotCallId: string | null;
+    }
+  >();
+  for (const descriptor of ALL_NAMED_QA_ROUTES) {
+    routeMap.set(descriptor.routeId, {
+      goalIds: new Set<AiQaGoalId>(),
+      samplePageKey: null,
+      sampleScreenshotCallId: null,
+    });
+  }
+  const conversationScreenshotRouteClaim = new Map<string, 'conversations' | 'conversation-thread'>();
+
+  for (const goalId of options.goals) {
+    const goalDef = AI_QA_GOALS[goalId];
+    if (haltedReason !== null) {
+      goalOutcomes.push({
+        goalId,
+        title: goalDef.title,
+        status: 'skipped',
+        spendMicroUsd: '0',
+        findingsCount: 0,
+        visitedPages: [],
+        errorMessage: `Skipped after suite halt: ${haltedReason}`,
+      });
+      continue;
+    }
+
+    if (resolvedLive.enabled && remainingBudgetMicroUsd <= 0n) {
+      anyBudgetExhausted = true;
+      haltedReason = `Invocation-wide spend cap (${invocationMaxBudgetMicroUsd.toString()} micro-USD) exhausted before Goal ${goalId}.`;
+      goalOutcomes.push({
+        goalId,
+        title: goalDef.title,
+        status: 'skipped',
+        spendMicroUsd: '0',
+        findingsCount: 0,
+        visitedPages: [],
+        errorMessage: haltedReason,
+      });
+      continue;
+    }
+
+    const goalOutDir = join(options.outputDir, `goal-${goalId}`);
+    let runResult: AiBrowserQaRunResult | null = null;
+    let runError: unknown = null;
+    let hasRunError = false;
+    try {
+      runResult = await runSingle({
+        outputDir: goalOutDir,
+        goalId,
+        ...(options.liveVision !== undefined ? { liveVision: options.liveVision } : {}),
+        maxBudgetMicroUsd: remainingBudgetMicroUsd,
+        ...(options.liveModelBaseUrl !== undefined
+          ? { liveModelBaseUrl: options.liveModelBaseUrl }
+          : {}),
+        ...(options.liveModelId !== undefined ? { liveModelId: options.liveModelId } : {}),
+        ...(options.maxIterations !== undefined ? { maxIterations: options.maxIterations } : {}),
+      });
+    } catch (err: unknown) {
+      runError = err;
+      hasRunError = true;
+    }
+
+    // Debit each goal's settledSpendMicroUsd EXACTLY ONCE whether it returned OR threw.
+    const errorAccounting = hasRunError ? extractAiBrowserQaSessionAccounting(runError) : null;
+    const goalSpend =
+      runResult !== null
+        ? BigInt(runResult.spendMicroUsd ?? '0')
+        : errorAccounting !== null
+          ? BigInt(errorAccounting.settledSpendMicroUsd)
+          : 0n;
+    totalSpendMicroUsd += goalSpend;
+    remainingBudgetMicroUsd =
+      totalSpendMicroUsd >= invocationMaxBudgetMicroUsd
+        ? 0n
+        : invocationMaxBudgetMicroUsd - totalSpendMicroUsd;
+
+    if (!hasRunError && runResult !== null) {
+      if (runResult.tokenLeaked) {
+        tokenLeakedAny = true;
+      }
+
+      // Record verified bound route coverage (each bound screenshot maps exclusively to ONE route;
+      // a single screenshot callId can NEVER cover both `conversations` and `conversation-thread`).
+      const snapshotTextByCallId = new Map<string, string>();
+      for (const call of runResult.toolCalls) {
+        const probeText = isNonEmptyTrimmedString(call.postScreenshotSnapshotText)
+          ? call.postScreenshotSnapshotText
+          : isNonEmptyTrimmedString(call.preScreenshotSnapshotText)
+            ? call.preScreenshotSnapshotText
+            : null;
+        if (probeText !== null) {
+          snapshotTextByCallId.set(call.callId, probeText);
+        } else if (
+          extractRemoteToolSuffix(call.toolName) === 'browser_snapshot' &&
+          isNonEmptyTrimmedString(call.outputText)
+        ) {
+          snapshotTextByCallId.set(call.callId, call.outputText);
+        }
+      }
+      for (const page of runResult.observedPages) {
+        if (
+          page.routeId !== undefined &&
+          page.contentVerified &&
+          page.screenshotCallId !== null &&
+          page.screenshotCallId.trim().length > 0 &&
+          page.bindingConfidence !== 'unbound'
+        ) {
+          const shotKey = `${goalId}:${page.screenshotCallId.trim()}`;
+          const snapText =
+            snapshotTextByCallId.get(page.screenshotCallId) ??
+            snapshotTextByCallId.get(page.snapshotCallId) ??
+            '';
+          const effectiveRouteId = classifyObservedPageCoverageRoute(page, snapText);
+          if (effectiveRouteId === null) {
+            continue;
+          }
+          if (effectiveRouteId === 'conversations' || effectiveRouteId === 'conversation-thread') {
+            const existingClaim = conversationScreenshotRouteClaim.get(shotKey);
+            if (existingClaim !== undefined && existingClaim !== effectiveRouteId) {
+              continue;
+            }
+            conversationScreenshotRouteClaim.set(shotKey, effectiveRouteId);
+          }
+          const tracker = routeMap.get(effectiveRouteId);
+          if (tracker !== undefined) {
+            tracker.goalIds.add(goalId);
+            if (tracker.samplePageKey === null) {
+              tracker.samplePageKey = page.pageKey ?? page.hashRoute;
+            }
+            if (tracker.sampleScreenshotCallId === null) {
+              tracker.sampleScreenshotCallId = page.screenshotCallId;
+            }
+          }
+        }
+      }
+
+      for (const finding of runResult.findings) {
+        allFindings.push({ ...finding, goalId });
+      }
+
+      const goalBillingUnresolved = runResult.billingUnresolved === true;
+      const goalSpendCapExceeded =
+        runResult.spendCapExceeded === true ||
+        (resolvedLive.enabled && totalSpendMicroUsd > invocationMaxBudgetMicroUsd);
+      const budgetViolation = goalBillingUnresolved || goalSpendCapExceeded;
+
+      if (goalBillingUnresolved) {
+        anyBillingUnresolved = true;
+        haltedReason = `Goal ${goalId} ended with unresolved provider billing; halting suite fail-closed.`;
+      }
+      if (goalSpendCapExceeded) {
+        anyBudgetExhausted = true;
+        if (haltedReason === null) {
+          haltedReason = `Invocation-wide spend cap (${invocationMaxBudgetMicroUsd.toString()} micro-USD) exceeded at Goal ${goalId} (total settled: ${totalSpendMicroUsd.toString()} micro-USD).`;
+        }
+      }
+
+      const goalPassed =
+        !budgetViolation &&
+        !runResult.tokenLeaked &&
+        (runResult.goalVerification?.passed ?? true);
+
+      goalOutcomes.push({
+        goalId,
+        title: goalDef.title,
+        status: goalPassed ? 'passed' : 'failed',
+        spendMicroUsd: goalSpend.toString(),
+        findingsCount: runResult.findings.length,
+        visitedPages: runResult.visitedPages,
+        ...(runResult.goalVerification !== undefined
+          ? { goalVerification: runResult.goalVerification }
+          : {}),
+        ...(!goalPassed
+          ? {
+              errorMessage:
+                haltedReason ??
+                (runResult.tokenLeaked
+                  ? 'Auth token leaked in trace/artifact'
+                  : runResult.goalVerification?.failureReasons.join('; ') ?? 'Goal failed'),
+            }
+          : {}),
+      });
+    } else {
+      const errMsg = runError instanceof Error ? runError.message : String(runError);
+      const isBudgetError = runError instanceof OpcError && runError.code === 'BUDGET_EXCEEDED';
+      const goalBillingUnresolved =
+        errorAccounting?.billingUnresolved === true ||
+        (isBudgetError && /unresolved/i.test(errMsg));
+      const goalSpendCapExceeded =
+        errorAccounting?.spendCapExceeded === true ||
+        (isBudgetError && !goalBillingUnresolved) ||
+        (resolvedLive.enabled && totalSpendMicroUsd > invocationMaxBudgetMicroUsd);
+
+      if (goalBillingUnresolved) {
+        anyBillingUnresolved = true;
+        haltedReason = `Goal ${goalId} failed closed with unresolved provider billing: ${errMsg}`;
+      }
+      if (goalSpendCapExceeded) {
+        anyBudgetExhausted = true;
+        if (haltedReason === null) {
+          haltedReason = `Goal ${goalId} halted on budget/spend cap control: ${errMsg}`;
+        }
+      }
+      goalOutcomes.push({
+        goalId,
+        title: goalDef.title,
+        status: 'failed',
+        spendMicroUsd: goalSpend.toString(),
+        findingsCount: 0,
+        visitedPages: [],
+        errorMessage: errMsg,
+      });
+    }
+  }
+
+  const coveredRoutes: ObservedQaRouteId[] = [];
+  const missingRoutes: ObservedQaRouteId[] = [];
+  const perRouteEvidence = {} as Record<ObservedQaRouteId, AiQaRouteCoverageEvidence>;
+
+  for (const descriptor of ALL_NAMED_QA_ROUTES) {
+    const tracker = routeMap.get(descriptor.routeId)!;
+    const covered = tracker.goalIds.size > 0;
+    if (covered) {
+      coveredRoutes.push(descriptor.routeId);
+    } else {
+      missingRoutes.push(descriptor.routeId);
+    }
+    perRouteEvidence[descriptor.routeId] = {
+      routeId: descriptor.routeId,
+      canonicalRoute: descriptor.canonicalRoute,
+      displayName: descriptor.displayName,
+      covered,
+      goalIds: [...tracker.goalIds],
+      samplePageKey: tracker.samplePageKey,
+      sampleScreenshotCallId: tracker.sampleScreenshotCallId,
+    };
+  }
+
+  const requestedGoalSet = new Set(options.goals);
+  const isFullAllGoalsSuite = ALL_AI_QA_GOAL_IDS.every((id) => requestedGoalSet.has(id));
+  const allRequestedGoalsPassed =
+    goalOutcomes.length === options.goals.length &&
+    goalOutcomes.every((g) => g.status === 'passed');
+
+  const suitePassed =
+    allRequestedGoalsPassed &&
+    haltedReason === null &&
+    !anyBillingUnresolved &&
+    !anyBudgetExhausted &&
+    !tokenLeakedAny &&
+    (!isFullAllGoalsSuite || missingRoutes.length === 0);
+
+  const suiteStatus: AiBrowserQaSuiteStatus = anyBillingUnresolved
+    ? 'FAILED_BILLING_UNRESOLVED'
+    : anyBudgetExhausted
+      ? 'INCOMPLETE_BUDGET_EXHAUSTED'
+      : suitePassed
+        ? 'PASSED'
+        : 'FAILED';
+
+  const suiteResult: AiBrowserQaSuiteResult = {
+    suiteStatus,
+    mode: resolvedLive.enabled ? 'live-multimodal' : 'deterministic-snapshot',
+    requestedGoals: [...options.goals],
+    invocationMaxBudgetMicroUsd: invocationMaxBudgetMicroUsd.toString(),
+    totalSpendMicroUsd: totalSpendMicroUsd.toString(),
+    remainingBudgetMicroUsd: remainingBudgetMicroUsd.toString(),
+    haltedReason,
+    tokenLeakedAny,
+    goalOutcomes,
+    routeCoverage: {
+      totalNamedRoutes: ALL_NAMED_QA_ROUTES.length,
+      coveredRoutes,
+      missingRoutes,
+      perRouteEvidence,
+    },
+    findings: allFindings,
+  };
+
+  await writeFile(
+    join(options.outputDir, 'ai-ux-suite-summary.json'),
+    JSON.stringify(suiteResult, null, 2),
+    'utf8',
+  );
+
+  const suiteMdLines = [
+    '# OPC OS AI Browser UX QA Suite Summary',
+    '',
+    `- **Suite Status**: \`${suiteResult.suiteStatus}\``,
+    `- **Mode**: \`${suiteResult.mode}\``,
+    `- **Requested Goals**: ${suiteResult.requestedGoals.map((g) => `\`${g}\``).join(', ')}`,
+    `- **Invocation Spend / Cap (micro-USD)**: \`${suiteResult.totalSpendMicroUsd}\` / \`${suiteResult.invocationMaxBudgetMicroUsd}\` (Remaining: \`${suiteResult.remainingBudgetMicroUsd}\`)`,
+    `- **16-Route Coverage**: \`${suiteResult.routeCoverage.coveredRoutes.length}/${suiteResult.routeCoverage.totalNamedRoutes}\`${suiteResult.routeCoverage.missingRoutes.length > 0 ? ` (Missing: ${suiteResult.routeCoverage.missingRoutes.map((r) => `\`${r}\``).join(', ')})` : ' (COMPLETE)'}`,
+    `- **Token Leakage Check**: \`${suiteResult.tokenLeakedAny ? 'LEAKED' : 'CLEAN'}\``,
+    ...(suiteResult.haltedReason !== null ? [`- **Halted Reason**: ${suiteResult.haltedReason}`] : []),
+    '',
+    '## Goal Results',
+    '',
+    '| Goal | Title | Status | Spend (micro-USD) | Findings | Notes |',
+    '|---|---|---|---:|---:|---|',
+    ...suiteResult.goalOutcomes.map(
+      (g) =>
+        `| \`${g.goalId}\` | ${g.title} | \`${g.status.toUpperCase()}\` | ${g.spendMicroUsd} | ${g.findingsCount} | ${g.errorMessage ?? 'OK'} |`,
+    ),
+    '',
+    '## 16-Route Coverage Matrix',
+    '',
+    '| Route ID | Canonical Route | Covered | Goals | Sample Page Key | Sample Screenshot Call ID |',
+    '|---|---|---|---|---|---|',
+    ...ALL_NAMED_QA_ROUTES.map((desc) => {
+      const ev = suiteResult.routeCoverage.perRouteEvidence[desc.routeId];
+      return `| \`${ev.routeId}\` | \`${ev.canonicalRoute}\` | ${ev.covered ? 'YES' : 'NO'} | ${ev.goalIds.join(', ') || '-'} | \`${ev.samplePageKey ?? '-'}\` | \`${ev.sampleScreenshotCallId ?? '-'}\` |`;
+    }),
+    '',
+  ];
+  await writeFile(
+    join(options.outputDir, 'ai-ux-suite-summary.md'),
+    suiteMdLines.join('\n'),
+    'utf8',
+  );
+
+  return suiteResult;
+}
+
+export interface ParsedAiBrowserQaCliArgs {
+  readonly live: boolean;
+  readonly goals: readonly AiQaGoalId[] | null;
+  readonly outputDir: string;
+  readonly modelId?: string;
+  readonly maxBudgetMicroUsd?: bigint;
+}
+
+export function parseAiBrowserQaCliArgs(
+  argv: readonly string[],
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): ParsedAiBrowserQaCliArgs {
+  let live = false;
+  let rawGoal: string | undefined;
+  let outputDir = resolve(
+    process.cwd(),
+    env['OPC_AI_QA_OUTPUT_DIR'] ?? 'test-results/ai-browser-qa',
+  );
+  let modelId: string | undefined;
+  let maxBudgetMicroUsd: bigint | undefined;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]!;
+    if (arg === '--live') {
+      live = true;
+    } else if (arg.startsWith('--goal=')) {
+      rawGoal = arg.slice('--goal='.length).trim();
+    } else if (arg === '--goal' && argv[i + 1] !== undefined) {
+      rawGoal = argv[++i]!.trim();
+    } else if (arg.startsWith('--output-dir=')) {
+      outputDir = resolve(process.cwd(), arg.slice('--output-dir='.length).trim());
+    } else if (arg === '--output-dir' && argv[i + 1] !== undefined) {
+      outputDir = resolve(process.cwd(), argv[++i]!.trim());
+    } else if (arg.startsWith('--model=')) {
+      modelId = arg.slice('--model='.length).trim();
+    } else if (arg === '--model' && argv[i + 1] !== undefined) {
+      modelId = argv[++i]!.trim();
+    } else if (arg.startsWith('--max-budget-micro-usd=')) {
+      maxBudgetMicroUsd = BigInt(arg.slice('--max-budget-micro-usd='.length).trim());
+    } else if (arg === '--max-budget-micro-usd' && argv[i + 1] !== undefined) {
+      maxBudgetMicroUsd = BigInt(argv[++i]!.trim());
+    }
+  }
+
+  let goals: readonly AiQaGoalId[] | null = null;
+  if (rawGoal !== undefined && rawGoal.length > 0) {
+    if (rawGoal.toLowerCase() === 'all') {
+      goals = [...ALL_AI_QA_GOAL_IDS];
+    } else {
+      const validSet = new Set<string>(ALL_AI_QA_GOAL_IDS);
+      const parsedGoals: AiQaGoalId[] = [];
+      for (const token of rawGoal.split(',')) {
+        const upper = token.trim().toUpperCase();
+        if (upper.length === 0) {
+          continue;
+        }
+        if (!validSet.has(upper)) {
+          throw new OpcError(
+            'VALIDATION_ERROR',
+            `Unknown AI Browser QA goal "${token}". Expected A, B, C, D, E, F, G, comma-separated list, or "all".`,
+          );
+        }
+        if (!parsedGoals.includes(upper as AiQaGoalId)) {
+          parsedGoals.push(upper as AiQaGoalId);
+        }
+      }
+      if (parsedGoals.length === 0) {
+        throw new OpcError('VALIDATION_ERROR', 'Empty --goal specification');
+      }
+      goals = parsedGoals;
+    }
+  }
+
+  return {
+    live,
+    goals,
+    outputDir,
+    ...(modelId !== undefined && modelId.length > 0 ? { modelId } : {}),
+    ...(maxBudgetMicroUsd !== undefined ? { maxBudgetMicroUsd } : {}),
+  };
 }
 
 const isMainEntry =
@@ -2634,25 +4612,49 @@ const isMainEntry =
   resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
 
 if (isMainEntry) {
-  const liveFromCli = process.argv.slice(2).includes('--live');
-  const outDir = resolve(
-    process.cwd(),
-    process.env['OPC_AI_QA_OUTPUT_DIR'] ?? 'test-results/ai-browser-qa',
-  );
-  runAiBrowserQaSession({
-    outputDir: outDir,
-    ...(liveFromCli ? { liveVision: true } : {}),
-  })
-    .then((result) => {
-      console.log(
-        `[ai-browser-qa] Completed (${result.mode}) calls=${result.toolCalls.length} screenshots=${result.savedScreenshots.length} findings=${result.findings.length} tokenLeaked=${result.tokenLeaked}`,
-      );
-      if (result.tokenLeaked) {
-        process.exitCode = 1;
-      }
+  const cli = parseAiBrowserQaCliArgs(process.argv.slice(2));
+  if (cli.goals !== null) {
+    runAiBrowserQaSuite({
+      outputDir: cli.outputDir,
+      goals: cli.goals,
+      ...(cli.live ? { liveVision: true } : {}),
+      ...(cli.modelId !== undefined ? { liveModelId: cli.modelId } : {}),
+      ...(cli.maxBudgetMicroUsd !== undefined
+        ? { maxBudgetMicroUsd: cli.maxBudgetMicroUsd }
+        : {}),
     })
-    .catch((err) => {
-      console.error('[ai-browser-qa] Failed:', err);
-      process.exitCode = 1;
-    });
+      .then((suite) => {
+        console.log(
+          `[ai-browser-qa] Suite ${suite.suiteStatus} (${suite.mode}) goals=${suite.requestedGoals.join(',')} routes=${suite.routeCoverage.coveredRoutes.length}/${suite.routeCoverage.totalNamedRoutes} spend=${suite.totalSpendMicroUsd}/${suite.invocationMaxBudgetMicroUsd} findings=${suite.findings.length}`,
+        );
+        if (suite.suiteStatus !== 'PASSED') {
+          process.exitCode = 1;
+        }
+      })
+      .catch((err) => {
+        console.error('[ai-browser-qa] Suite Failed:', err);
+        process.exitCode = 1;
+      });
+  } else {
+    runAiBrowserQaSession({
+      outputDir: cli.outputDir,
+      ...(cli.live ? { liveVision: true } : {}),
+      ...(cli.modelId !== undefined ? { liveModelId: cli.modelId } : {}),
+      ...(cli.maxBudgetMicroUsd !== undefined
+        ? { maxBudgetMicroUsd: cli.maxBudgetMicroUsd }
+        : {}),
+    })
+      .then((result) => {
+        console.log(
+          `[ai-browser-qa] Completed (${result.mode}) calls=${result.toolCalls.length} screenshots=${result.savedScreenshots.length} findings=${result.findings.length} tokenLeaked=${result.tokenLeaked}`,
+        );
+        if (result.tokenLeaked) {
+          process.exitCode = 1;
+        }
+      })
+      .catch((err) => {
+        console.error('[ai-browser-qa] Failed:', err);
+        process.exitCode = 1;
+      });
+  }
 }

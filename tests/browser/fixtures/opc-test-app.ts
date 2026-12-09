@@ -3,7 +3,11 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { createOpcServer, OpcServerBackgroundRuntime } from '../../../apps/server/src/app.js';
+import {
+  createOpcServer,
+  OpcServerBackgroundRuntime,
+  type QaMcpIsolationPolicy,
+} from '../../../apps/server/src/app.js';
 import {
   ExternalMcpManager,
   HttpModelGateway,
@@ -107,6 +111,46 @@ export function createDeterministicQaModelGateway(): HttpModelGateway {
         combinedText.includes('Founder Desk') ||
         combinedText.includes('status_answer')
       ) {
+        const hasInFlightTaskContext =
+          combinedText.includes('[IN_FLIGHT_TASK_REPLAN_AND_CONTROL_CONTEXT]') ||
+          combinedText.includes('[FOCUSED_TASK_CONTEXT]');
+        const asksPlanRevision =
+          hasInFlightTaskContext &&
+          /(?:修改.*(?:任务|要求|方案|计划)|调整.*(?:方案|计划|要求|步骤)|新增步骤|增加.*步骤|补充要求.*步骤|变更.*(?:方案|计划|要求)|覆盖.*华东|华东区|升级方案|重规划)/i.test(
+            lastUserText,
+          );
+        if (asksPlanRevision) {
+          const addStepTitle = lastUserText.includes('华东')
+            ? '华东区渠道复盘'
+            : '新增需求专项复盘';
+          const revisedGoal = lastUserText.includes('华东')
+            ? '在原季度渠道复盘基础上补充华东区渠道复盘与区域增长策略建议'
+            : `按最新修改要求升级原任务目标：${lastUserText.slice(0, 120)}`;
+          const revisionJson = JSON.stringify({
+            mode: 'plan_revision',
+            reply: `已为您整理任务方案更新建议：保留既有基础步骤并新增「${addStepTitle}」，点击确认后将直接在原任务上升级计划并继续执行。`,
+            planRevision: {
+              summary: `新增「${addStepTitle}」并升级当前任务目标`,
+              impactSummary: `保留已有前置阶段成果，并在原任务上追加「${addStepTitle}」步骤（不新建重复任务）。`,
+              newGoal: revisedGoal,
+              newAcceptanceCriteria: [
+                '保留原有核心区域渠道基线复盘',
+                `输出「${addStepTitle}」专项洞察与可执行行动项`,
+              ],
+              reuseStepKeys: ['step-1'],
+              addSteps: [
+                {
+                  title: addStepTitle,
+                  intensity: 'light',
+                },
+              ],
+              addedDimensions: [addStepTitle],
+            },
+            followUpQuestions: ['确认更新计划后是否需要重点对比华东核心渠道转化率？'],
+          });
+          return buildSseStreamResponse(revisionJson, { prompt_tokens: 460, completion_tokens: 180 });
+        }
+
         const asksResearchOrTask =
           /调研|研究|竞品|方案|任务|分析|报告|research|competitor/i.test(lastUserText);
         if (asksResearchOrTask) {
@@ -195,6 +239,15 @@ export interface SeededFailedTask {
   readonly title: string;
 }
 
+export interface SeededModifiableTask {
+  readonly taskId: TaskId;
+  readonly stepId: StepId;
+  readonly threadId: string;
+  readonly title: string;
+  readonly goal: string;
+  readonly planVersion: number;
+}
+
 export interface IsolatedOpcBrowserApp {
   readonly pool: IsolatedPgPool;
   readonly bus: CommandBus;
@@ -221,6 +274,7 @@ export interface IsolatedOpcBrowserApp {
   readonly workerPrincipalId: PrincipalId;
   readonly workerToken: string;
   readonly reconcilerPrincipalId: PrincipalId;
+  readonly coordinatorPrincipalId: PrincipalId;
   tickWorkersOnce(): Promise<void>;
   seedVerifyingTask(input?: {
     readonly title?: string;
@@ -254,6 +308,12 @@ export interface IsolatedOpcBrowserApp {
     readonly stepTitle?: string;
     readonly failureReason?: string;
   }): Promise<SeededFailedTask>;
+  seedLongRunningTaskForModification(input?: {
+    readonly title?: string;
+    readonly goal?: string;
+    readonly stepTitle?: string;
+    readonly initialStatus?: 'READY' | 'VERIFYING';
+  }): Promise<SeededModifiableTask>;
   revokeToken(rawToken: string): Promise<void>;
   issueFreshFounderToken(): Promise<string>;
   queryApprovalState(approvalId: string): Promise<{
@@ -284,12 +344,18 @@ export interface IsolatedOpcBrowserApp {
   close(): Promise<void>;
 }
 
+export type ExternalMcpFetchFn = NonNullable<
+  ConstructorParameters<typeof ExternalMcpManager>[0]['fetchFn']
+>;
+
 export interface StartIsolatedOpcBrowserAppOptions {
   readonly companyName?: string;
   readonly modelGateway?: ModelGatewayPort;
   readonly onToolImageCapture?: (capture: ExternalMcpImageCapture) => void;
   readonly consoleDistDir?: string;
   readonly withIsolatedTestDbImpl?: typeof withIsolatedTestDb;
+  readonly qaMcpIsolationPolicy?: QaMcpIsolationPolicy;
+  readonly externalMcpFetchFn?: ExternalMcpFetchFn;
 }
 
 /**
@@ -338,6 +404,7 @@ export async function startIsolatedOpcBrowserApp(
     const externalMcpManager = new ExternalMcpManager({
       mcpGateway,
       browserProfilesBaseDir,
+      ...(options.externalMcpFetchFn !== undefined ? { fetchFn: options.externalMcpFetchFn } : {}),
       ...(options.onToolImageCapture !== undefined
         ? { onToolImageCapture: options.onToolImageCapture }
         : {}),
@@ -386,6 +453,18 @@ export async function startIsolatedOpcBrowserApp(
         issueApiToken: false,
       });
 
+      // Dedicated Founder Desk coordinator service principal for SoD-compliant task replanning
+      const coordinatorRes = await createPrincipal(bus, {
+        companyId: co.companyId,
+        actorPrincipalId: co.founderPrincipalId,
+        idempotencyKey: `qa-coordinator:${randomUUID()}`,
+        kind: 'service',
+        name: 'Coordinator QA',
+        orgId: co.rootOrgId,
+        permissions: ['view.query'],
+        issueApiToken: false,
+      });
+
       // Active operating budget envelope
       const envRes = await openEnvelope(bus, {
         companyId: co.companyId,
@@ -413,6 +492,10 @@ export async function startIsolatedOpcBrowserApp(
         mcpGateway,
         externalMcpManager,
         artifactStore,
+        coordinatorPrincipalId: coordinatorRes.result.principalId,
+        ...(options.qaMcpIsolationPolicy !== undefined
+          ? { qaMcpIsolationPolicy: options.qaMcpIsolationPolicy }
+          : {}),
         consoleDistDir: options.consoleDistDir ?? DEFAULT_CONSOLE_DIST_DIR,
         backgroundWorkers: { enabled: false },
       });
@@ -468,6 +551,7 @@ export async function startIsolatedOpcBrowserApp(
         workerPrincipalId: co.t0WorkerPrincipalId,
         workerToken,
         reconcilerPrincipalId: reconcilerRes.result.principalId,
+        coordinatorPrincipalId: coordinatorRes.result.principalId,
 
         tickWorkersOnce: async () => {
           await backgroundRuntime!.tick();
@@ -849,6 +933,95 @@ export async function startIsolatedOpcBrowserApp(
             taskId: created.result.taskId,
             stepId: sId,
             title,
+          };
+        },
+
+        seedLongRunningTaskForModification: async (seed = {}) => {
+          const title = seed.title ?? '全国季度渠道复盘专项任务';
+          const goal = seed.goal ?? '整理全国主要区域季度渠道转化基线与重点复盘结论';
+          const stepTitle = seed.stepTitle ?? '汇总核心区域渠道转化基线';
+          const initialStatus = seed.initialStatus ?? 'VERIFYING';
+
+          const created = await createTask(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.founderPrincipalId,
+            idempotencyKey: `qa-seed-mod-task:${randomUUID()}`,
+            title,
+            goal,
+            acceptanceCriteria: ['完成核心区域基线汇总', '支持按负责人最新要求在线升级计划'],
+            envelopeId: envRes.result.envelopeId,
+            steps: [{ stepKey: 'step-1', title: stepTitle, executionTier: 'T1' }],
+          });
+          await transitionTask(bus, {
+            companyId: co.companyId,
+            actorPrincipalId: co.founderPrincipalId,
+            idempotencyKey: `qa-seed-mod-ready:${randomUUID()}`,
+            taskId: created.result.taskId,
+            expectedVersion: created.result.version,
+            targetStatus: 'READY',
+          });
+          const sId = created.result.steps[0]!.stepId;
+
+          if (initialStatus === 'VERIFYING') {
+            const claimed = await claimStep(bus, {
+              companyId: co.companyId,
+              actorPrincipalId: co.t0WorkerPrincipalId,
+              idempotencyKey: `qa-seed-mod-claim:${randomUUID()}`,
+              stepId: sId,
+            });
+            const baselineMd = `# ${title}\n\n## 第一阶段基线摘要\n- 已完成核心区域渠道转化基线整理，等待负责人复核或补充新区域要求。\n`;
+            const blob = await artifactStore.writeContent({
+              companyId: co.companyId,
+              logicalId: `qa-mod-baseline-${randomUUID()}`,
+              bytes: baselineMd,
+            });
+            const regArt = await registerArtifact(bus, {
+              companyId: co.companyId,
+              actorPrincipalId: co.t0WorkerPrincipalId,
+              idempotencyKey: `qa-seed-mod-art:${randomUUID()}`,
+              taskId: created.result.taskId,
+              stepId: sId,
+              runId: claimed.result.runId,
+              leaseId: claimed.result.leaseId,
+              fencingEpoch: claimed.result.fencingEpoch,
+              logicalId: 'qa-mod-baseline',
+              contentHash: blob.contentHash,
+              storageRef: blob.storageRef,
+              byteLength: BigInt(blob.byteLength),
+              mediaType: 'text/markdown',
+            });
+            await submitStepOutcome(bus, {
+              companyId: co.companyId,
+              actorPrincipalId: co.t0WorkerPrincipalId,
+              idempotencyKey: `qa-seed-mod-submit:${randomUUID()}`,
+              stepId: sId,
+              runId: claimed.result.runId,
+              leaseId: claimed.result.leaseId,
+              fencingEpoch: claimed.result.fencingEpoch,
+              kind: 'submit_result',
+              artifactId: regArt.result.artifactId,
+              output: {
+                summary: '已完成第一阶段核心区域基线整理，等待确认或追加新要求。',
+                outputText: baselineMd,
+              },
+            });
+          }
+
+          const threadId = randomUUID();
+          await pool.query(
+            `INSERT INTO opc.conversation_thread (
+               company_id, id, created_by_principal_id, kind, task_id, title
+             ) VALUES ($1, $2, $3, 'task', $4, $5)`,
+            [co.companyId, threadId, co.founderPrincipalId, created.result.taskId, title],
+          );
+
+          return {
+            taskId: created.result.taskId,
+            stepId: sId,
+            threadId,
+            title,
+            goal,
+            planVersion: 1,
           };
         },
 

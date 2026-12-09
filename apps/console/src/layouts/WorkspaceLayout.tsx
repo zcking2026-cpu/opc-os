@@ -6,6 +6,7 @@ import {
   serializeHashRoute,
   useRouter,
   type AppRoute,
+  type OpsRoute,
   type WorkspaceRoute,
 } from '../app/router';
 import {
@@ -46,6 +47,85 @@ interface PrimaryNavItem {
   readonly route: WorkspaceRoute;
   readonly icon: ReactNode;
 }
+
+interface DrawerOpsQuickItem {
+  readonly key: OpsRoute['category'];
+  readonly label: string;
+  readonly route: OpsRoute;
+  readonly icon: ReactNode;
+}
+
+const DRAWER_OPS_QUICK_ITEMS: readonly DrawerOpsQuickItem[] = [
+  {
+    key: 'agents',
+    label: '智能体与组织',
+    route: { space: 'ops', category: 'agents' },
+    icon: (
+      <svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+        <circle cx="9" cy="4.2" r="2.2" />
+        <circle cx="4.2" cy="13.2" r="2" />
+        <circle cx="13.8" cy="13.2" r="2" />
+        <path d="M9 6.4V9.5M9 9.5H4.2v1.7M9 9.5h4.8v1.7" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    ),
+  },
+  {
+    key: 'capabilities',
+    label: '能力与 MCP',
+    route: { space: 'ops', category: 'capabilities' },
+    icon: (
+      <svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+        <path d="M7.5 3.5h3v2.2a1.8 1.8 0 0 1 1.8 1.8h2.2v3h-2.2a1.8 1.8 0 0 1-1.8 1.8v2.2h-3v-2.2a1.8 1.8 0 0 1-1.8-1.8H3.5v-3h2.2a1.8 1.8 0 0 1 1.8-1.8V3.5Z" strokeLinejoin="round" />
+      </svg>
+    ),
+  },
+  {
+    key: 'models',
+    label: '模型与路由',
+    route: { space: 'ops', category: 'models' },
+    icon: (
+      <svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+        <path d="M3 5h5.5L11 9l-2.5 4H3" strokeLinecap="round" strokeLinejoin="round" />
+        <path d="M11 9h4M13.2 7l2 2-2 2" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    ),
+  },
+  {
+    key: 'execution',
+    label: '执行与运行态',
+    route: { space: 'ops', category: 'execution' },
+    icon: (
+      <svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+        <rect x="2.6" y="3" width="12.8" height="12" rx="2" />
+        <path d="M5.6 7.4 7.8 9.2 5.6 11M9.5 11h3" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    ),
+  },
+  {
+    key: 'governance',
+    label: '治理与安全',
+    route: { space: 'ops', category: 'governance' },
+    icon: (
+      <svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+        <path d="M9 2.4 14.5 4.8v4c0 3.3-2.3 5.7-5.5 6.8C5.8 14.5 3.5 12.1 3.5 8.8v-4L9 2.4Z" strokeLinejoin="round" />
+        <path d="m6.6 9 1.7 1.7 3.2-3.4" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    ),
+  },
+  {
+    key: 'system',
+    label: '系统运维',
+    route: { space: 'ops', category: 'system' },
+    icon: (
+      <svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+        <rect x="2.6" y="3" width="12.8" height="4.8" rx="1.2" />
+        <rect x="2.6" y="10.2" width="12.8" height="4.8" rx="1.2" />
+        <circle cx="5.4" cy="5.4" r="0.8" fill="currentColor" stroke="none" />
+        <circle cx="5.4" cy="12.6" r="0.8" fill="currentColor" stroke="none" />
+      </svg>
+    ),
+  },
+];
 
 function renderBrandIcon() {
   return (
@@ -360,9 +440,39 @@ export function WorkspaceLayout({ children, className }: WorkspaceLayoutProps) {
         width="sm"
       >
         <div className="ws-drawer-nav-wrap">
-          <nav className="ws-drawer-nav-list" aria-label="移动端导航">
-            {renderSidebarNavLinks()}
-          </nav>
+          <div className="ws-drawer-nav-groups">
+            <nav className="ws-drawer-nav-list" aria-label="移动端导航">
+              {renderSidebarNavLinks()}
+            </nav>
+
+            {session !== null ? (
+              <div className="ws-drawer-ops-section">
+                <div className="ws-drawer-section-header">
+                  <span className="ws-drawer-section-title">AI 运维快捷入口</span>
+                </div>
+                <nav className="ws-drawer-ops-nav" aria-label="AI 运维快捷入口">
+                  {DRAWER_OPS_QUICK_ITEMS.map((item) => (
+                    <a
+                      key={item.key}
+                      href={serializeHashRoute(item.route)}
+                      className="ws-drawer-ops-link"
+                      onClick={(event) => handleNavClick(event, item.route)}
+                    >
+                      <span className="ws-nav-item-main">
+                        <span className="ws-nav-item-icon">{item.icon}</span>
+                        <span className="ws-nav-item-label">{item.label}</span>
+                      </span>
+                      <span className="ws-drawer-ops-arrow" aria-hidden="true">
+                        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6">
+                          <path d="M6 3.5 10.5 8 6 12.5" strokeLinecap="round" strokeLinejoin="round" />
+                        </svg>
+                      </span>
+                    </a>
+                  ))}
+                </nav>
+              </div>
+            ) : null}
+          </div>
           <div className="ws-drawer-footer">{renderFooterControls()}</div>
         </div>
       </Drawer>

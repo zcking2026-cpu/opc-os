@@ -15,7 +15,10 @@ import {
   type IsolatedOpcBrowserApp,
 } from './fixtures/opc-test-app.js';
 
-const SCREENSHOT_DIR = process.env['OPC_QA_SCREENSHOT_DIR']?.trim() || '';
+const SCREENSHOT_DIR =
+  process.env['OPC_QA_SCREENSHOT_DIR']?.trim() ||
+  process.env['OPC_UI_CAPTURE_DIR']?.trim() ||
+  '';
 const BASELINE_AUDIT_MODE = process.env['OPC_QA_AUDIT_MODE'] === 'baseline';
 
 const VIEWPORTS = [
@@ -299,12 +302,19 @@ async function authenticateContext(
   await page.close();
 }
 
-async function maybeSaveScreenshot(page: Page, filename: string): Promise<void> {
+async function maybeSaveScreenshot(
+  page: Page,
+  filename: string,
+  opts?: { readonly fullPage?: boolean },
+): Promise<void> {
   if (SCREENSHOT_DIR.length === 0) {
     return;
   }
   await mkdir(SCREENSHOT_DIR, { recursive: true });
-  await page.screenshot({ path: join(SCREENSHOT_DIR, filename), fullPage: true });
+  await page.screenshot({
+    path: join(SCREENSHOT_DIR, filename),
+    fullPage: opts?.fullPage ?? true,
+  });
 }
 
 test.describe('Batch 5.2 — Multi-Viewport (4x) Responsive, Keyboard, Touch & WCAG 2.1 AA Gate', () => {
@@ -469,6 +479,7 @@ test.describe('Batch 5.2 — Multi-Viewport (4x) Responsive, Keyboard, Touch & W
       { id: 'tasks', hash: '#/tasks', space: 'workspace' },
       { id: 'task-detail', hash: `#/tasks/${seededTaskId}`, space: 'workspace' },
       { id: 'approvals', hash: '#/approvals', space: 'workspace' },
+      { id: 'approvals-history', hash: '#/approvals?tab=history', space: 'workspace' },
       { id: 'deliverables', hash: '#/deliverables', space: 'workspace' },
       { id: 'settings', hash: '#/settings', space: 'workspace' },
       { id: 'ops-agents', hash: '#/ops/agents', space: 'ops' },
@@ -522,7 +533,9 @@ test.describe('Batch 5.2 — Multi-Viewport (4x) Responsive, Keyboard, Touch & W
               await expect(drawer.getByRole('link', { name: '我的任务' })).toBeVisible();
               await expect(drawer.getByRole('link', { name: /待我审批/ })).toBeVisible();
               await expect(drawer.getByRole('link', { name: '系统设置' })).toBeVisible();
-              await maybeSaveScreenshot(page, drawerShotName);
+              // Allow 180ms .ds-drawer slide-in + .ds-overlay fade animation to settle cleanly
+              await page.waitForTimeout(280);
+              await maybeSaveScreenshot(page, drawerShotName, { fullPage: false });
 
               // Verify keyboard Tab lands on the intended interactive drawer link with a visible focus indicator
               const wsDrawerLinkResting = await captureLocatorStyleSnapshot(drawerAiDeskLink);
@@ -589,7 +602,8 @@ test.describe('Batch 5.2 — Multi-Viewport (4x) Responsive, Keyboard, Touch & W
             } else if (await menuBtn.isVisible({ timeout: 2_000 }).catch(() => false)) {
               await menuBtn.click();
               await expect(page.getByRole('dialog')).toBeVisible({ timeout: 5_000 });
-              await maybeSaveScreenshot(page, drawerShotName);
+              await page.waitForTimeout(280);
+              await maybeSaveScreenshot(page, drawerShotName, { fullPage: false });
               await page.keyboard.press('Escape');
               await expect(page.getByRole('dialog')).toBeHidden({ timeout: 5_000 });
             }
@@ -1063,6 +1077,32 @@ test.describe('Batch 5.2 — Multi-Viewport (4x) Responsive, Keyboard, Touch & W
             expect(sidebarCount).toBe(headerCount);
           }
 
+          // 2g. Verify Approval History category filter pills meet >= 40px touch target on narrow screens (UX-011)
+          if (vp.width <= 768 && r.id === 'approvals-history' && !BASELINE_AUDIT_MODE) {
+            const filterPills = page.locator('.appr-history-filters button[aria-pressed]');
+            const pillCount = await filterPills.count();
+            expect(pillCount).toBe(4);
+            for (let i = 0; i < pillCount; i += 1) {
+              const pillBox = await filterPills.nth(i).boundingBox();
+              expect(pillBox, `Expected bounding box for history filter pill #${i} on ${vp.id}`).not.toBeNull();
+              expect(
+                pillBox!.height,
+                `Expected history filter pill #${i} height >= 40px on ${vp.id}`,
+              ).toBeGreaterThanOrEqual(40);
+            }
+          }
+
+          // 2h. Regression (UX-53-05): #/settings must use plain Chinese quota labels and never expose raw maxAgents/maxRequests/maxQueued/maxWaitMs/CAS
+          if (r.id === 'settings' && !BASELINE_AUDIT_MODE) {
+            await expect(page.getByText('最大并发 AI 成员数').first()).toBeVisible({
+              timeout: 10_000,
+            });
+            const settingsMainText = await page.locator('main').innerText();
+            expect(settingsMainText).not.toMatch(
+              /\b(maxAgents|maxRequests|maxQueued|maxWaitMs|CAS)\b/,
+            );
+          }
+
           // 3. Workspace jargon scan & Operations language audit on 1440x900
           if (vp.id === 'desktop-1440') {
             const visibleText = await page.locator('body').innerText();
@@ -1332,6 +1372,139 @@ test.describe('Batch 5.2 — Multi-Viewport (4x) Responsive, Keyboard, Touch & W
       }
     } finally {
       await ctx.close();
+    }
+  });
+
+  test('Narrow-screen (768x1024 & 390x844) cross-space navigation depth: 2 clicks from Workspace Home to Operations Capabilities with >= 40px touch target, 0 overflow & WCAG 2.1 AA', async () => {
+    test.skip(
+      BASELINE_AUDIT_MODE,
+      'Strict 2-click narrow-screen cross-space navigation checks run outside baseline audit mode',
+    );
+
+    const narrowViewports = VIEWPORTS.filter((vp) => vp.width <= 768);
+    expect(narrowViewports.map((vp) => vp.id)).toEqual(['tablet-768', 'mobile-390']);
+
+    // Regression (F-004): above the 768px narrow breakpoint (e.g. 900x900 where the drawer still exists),
+    // the 6 narrow-screen Operations shortcuts MUST stay hidden
+    const midTabletCtx = await createGuardedContext(browser, opcApp.origin, {
+      width: 900,
+      height: 900,
+    });
+    try {
+      await authenticateContext(midTabletCtx, opcApp.origin, opcApp.founderToken);
+      const page = await midTabletCtx.newPage();
+
+      await page.goto(`${opcApp.origin}/#/home`, { waitUntil: 'networkidle' });
+      await expect(page).toHaveURL(/#\/home$/);
+
+      const menuBtn = page.getByRole('button', { name: '打开导航菜单' });
+      await expect(menuBtn).toBeVisible({ timeout: 5_000 });
+      await menuBtn.click();
+
+      const drawer = page.getByRole('dialog');
+      await expect(drawer).toBeVisible({ timeout: 5_000 });
+      await expect(drawer.locator('.ws-drawer-ops-section')).not.toBeVisible();
+      await expect(drawer.getByRole('navigation', { name: 'AI 运维快捷入口' })).not.toBeVisible();
+      for (const label of [
+        '智能体与组织',
+        '能力与 MCP',
+        '模型与路由',
+        '执行与运行态',
+        '治理与安全',
+        '系统运维',
+      ]) {
+        await expect(drawer.getByRole('link', { name: label })).not.toBeVisible();
+      }
+    } finally {
+      await midTabletCtx.close();
+    }
+
+    for (const vp of narrowViewports) {
+      const ctx = await createGuardedContext(browser, opcApp.origin, vp);
+      try {
+        await authenticateContext(ctx, opcApp.origin, opcApp.founderToken);
+        const page = await ctx.newPage();
+
+        await page.goto(`${opcApp.origin}/#/home`, { waitUntil: 'networkidle' });
+        await expect(page).toHaveURL(/#\/home$/);
+
+        // Click 1: open narrow-screen navigation drawer
+        const menuBtn = page.getByRole('button', { name: '打开导航菜单' });
+        await expect(menuBtn).toBeVisible({ timeout: 5_000 });
+        await menuBtn.click();
+
+        const drawer = page.getByRole('dialog');
+        await expect(drawer).toBeVisible({ timeout: 5_000 });
+
+        const opsQuickNav = drawer.getByRole('navigation', { name: 'AI 运维快捷入口' });
+        await expect(opsQuickNav).toBeVisible({ timeout: 5_000 });
+        for (const label of [
+          '智能体与组织',
+          '能力与 MCP',
+          '模型与路由',
+          '执行与运行态',
+          '治理与安全',
+          '系统运维',
+        ]) {
+          await expect(opsQuickNav.getByRole('link', { name: label })).toBeVisible();
+        }
+
+        const capQuickLink = opsQuickNav.getByRole('link', { name: '能力与 MCP' });
+        const capLinkBox = await capQuickLink.boundingBox();
+        expect(
+          capLinkBox,
+          `Expected bounding box for AI 运维快捷入口 link 能力与 MCP on ${vp.id}`,
+        ).not.toBeNull();
+        expect(
+          capLinkBox!.height,
+          `Expected 能力与 MCP touch target height >= 40px on ${vp.id}`,
+        ).toBeGreaterThanOrEqual(40);
+        expect(
+          capLinkBox!.width,
+          `Expected 能力与 MCP touch target width >= 40px on ${vp.id}`,
+        ).toBeGreaterThanOrEqual(40);
+
+        const drawerDims = await page.evaluate(() => {
+          const docEl = (globalThis as unknown as DomGlobalLike).document.documentElement;
+          return { scrollWidth: docEl.scrollWidth, clientWidth: docEl.clientWidth };
+        });
+        expect(drawerDims.scrollWidth).toBeLessThanOrEqual(drawerDims.clientWidth + 1);
+
+        const drawerAxe = await new AxeBuilder({ page: page as unknown as AxePageArg })
+          .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'])
+          .analyze();
+        expect(
+          drawerAxe.violations,
+          `WCAG 2.1 AA violations with narrow-screen drawer open on ${vp.id}: ${JSON.stringify(drawerAxe.violations, null, 2)}`,
+        ).toEqual([]);
+
+        // Click 2: jump directly into Operations -> Capabilities & MCP (#/ops/capabilities)
+        await capQuickLink.click();
+        await expect(drawer).toBeHidden({ timeout: 5_000 });
+        await expect(page).toHaveURL(/#\/ops\/capabilities$/, { timeout: 10_000 });
+
+        const capHeading = page.locator('.ops-page-heading').getByRole('heading').first();
+        await expect(capHeading).toBeVisible({ timeout: 10_000 });
+        await expect(capHeading).toContainText('Capabilities & Skills');
+        await expect(page.locator('button[aria-busy="true"]')).toHaveCount(0, { timeout: 10_000 });
+        await page.waitForTimeout(200);
+
+        const destDims = await page.evaluate(() => {
+          const docEl = (globalThis as unknown as DomGlobalLike).document.documentElement;
+          return { scrollWidth: docEl.scrollWidth, clientWidth: docEl.clientWidth };
+        });
+        expect(destDims.scrollWidth).toBeLessThanOrEqual(destDims.clientWidth + 1);
+
+        const destAxe = await new AxeBuilder({ page: page as unknown as AxePageArg })
+          .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'])
+          .analyze();
+        expect(
+          destAxe.violations,
+          `WCAG 2.1 AA violations on #/ops/capabilities via 2-click nav (${vp.id}): ${JSON.stringify(destAxe.violations, null, 2)}`,
+        ).toEqual([]);
+      } finally {
+        await ctx.close();
+      }
     }
   });
 });

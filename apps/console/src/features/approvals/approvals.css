@@ -199,6 +199,18 @@
   border-left: 3px solid var(--ds-info);
 }
 
+.appr-card--success {
+  border-left: 3px solid var(--ds-success);
+}
+
+.appr-card--danger {
+  border-left: 3px solid var(--ds-danger);
+}
+
+.appr-card--neutral {
+  border-left: 3px solid var(--ds-border-strong);
+}
+
 .appr-card--stale {
   border-color: var(--ds-warning-border);
   box-shadow: var(--ds-shadow-sm);
@@ -547,6 +559,180 @@
   gap: var(--ds-space-3);
   flex-wrap: wrap;
   width: 100%;
+}
+
+/* ── Approval History Archive (Tab 4 · UX-011) ── */
+
+.appr-history-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ds-space-3);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.appr-history-filters {
+  display: flex;
+  align-items: center;
+  gap: var(--ds-space-2);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.appr-history-filter-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--ds-space-2);
+  min-height: 40px;
+  padding: 6px var(--ds-space-3);
+  border-radius: var(--ds-radius-pill);
+  border: 1px solid var(--ds-border-strong);
+  background: var(--ds-surface);
+  color: var(--ds-text-primary);
+  font-family: var(--ds-font-sans);
+  font-size: var(--ds-text-xs);
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
+}
+
+.appr-history-filter-pill:hover {
+  background: var(--ds-surface-hover);
+  border-color: var(--ds-primary-soft-border);
+  color: var(--ds-primary-text);
+}
+
+.appr-history-filter-pill:focus-visible {
+  outline: 2px solid transparent;
+  box-shadow: var(--ds-focus-ring);
+}
+
+.appr-history-filter-pill--active {
+  background: var(--ds-primary-soft);
+  border-color: var(--ds-primary);
+  color: var(--ds-primary-text);
+  font-weight: 600;
+}
+
+.appr-history-filter-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--ds-radius-pill);
+  background: var(--ds-surface-secondary);
+  color: var(--ds-text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.appr-history-filter-pill--active .appr-history-filter-count {
+  background: var(--ds-surface);
+  color: var(--ds-primary-text);
+}
+
+.appr-history-refreshing {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ds-space-2);
+  font-size: var(--ds-text-xs);
+  color: var(--ds-text-secondary);
+}
+
+.appr-history-summary {
+  margin: 0;
+  font-size: var(--ds-text-sm);
+  line-height: var(--ds-leading-normal);
+  color: var(--ds-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.appr-history-meta-row {
+  display: flex;
+  align-items: center;
+  gap: var(--ds-space-2);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.appr-history-meta-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  max-width: 100%;
+  padding: 4px var(--ds-space-3);
+  border-radius: var(--ds-radius-md);
+  background: var(--ds-surface-secondary);
+  border: 1px solid var(--ds-border);
+  font-size: var(--ds-text-xs);
+  line-height: var(--ds-leading-normal);
+  color: var(--ds-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.appr-history-meta-chip strong {
+  font-weight: 600;
+  color: var(--ds-text-primary);
+  flex-shrink: 0;
+}
+
+.appr-history-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: var(--ds-space-3) var(--ds-space-4);
+  border-radius: var(--ds-radius-md);
+  background: var(--ds-surface-inset);
+  border: 1px solid var(--ds-border-subtle);
+  font-size: var(--ds-text-sm);
+  line-height: var(--ds-leading-normal);
+  color: var(--ds-text-primary);
+  overflow-wrap: anywhere;
+}
+
+.appr-history-notes-label {
+  font-size: var(--ds-text-xs);
+  font-weight: 600;
+  color: var(--ds-text-secondary);
+}
+
+.appr-history-notes-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.appr-history-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ds-space-2);
+  flex-wrap: wrap;
+  padding-top: var(--ds-space-3);
+  border-top: 1px solid var(--ds-border-subtle);
+  font-size: var(--ds-text-xs);
+  line-height: var(--ds-leading-normal);
+  color: var(--ds-text-secondary);
+}
+
+.appr-history-actor {
+  font-weight: 500;
+  color: var(--ds-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.appr-history-prior-note {
+  color: var(--ds-text-tertiary);
+  overflow-wrap: anywhere;
 }
 
 /* ── Explanatory Audit Trail Footer ── */

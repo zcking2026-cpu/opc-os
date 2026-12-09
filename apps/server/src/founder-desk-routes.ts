@@ -298,6 +298,8 @@ export interface UserDeliverableStepView {
   readonly deliverableTruncated: boolean;
   readonly deliverableUnavailableReason: string | null;
   readonly submittedAtIso: string | null;
+  readonly verifiedAtIso: string | null;
+  readonly verificationVerdict: string | null;
   readonly mediaDeliverables: readonly MediaAttachmentPublicView[];
   readonly planVersion: number;
   readonly blockedCode: string | null;
@@ -2066,18 +2068,30 @@ function formatMicroUsdAsUsd(rawMicroUsd: string): string | null {
 const INLINE_SECRET_PATTERN =
   /(\bBearer\s+\S+|\b(?:sk-[a-zA-Z0-9_-]{8,}|opc_tok_[a-f0-9]{16,})\b|(?:^|[?&\s;,/])(?:access_?token|auth_?token|token|api[-_]?key|apikey|password|passwd|secret|credential|cookie|private[-_]?key)\s*=\s*[^\s&;#]+|[^@\s/:]+:[^@\s]+@)/i;
 
+const LONG_HEX_SECRET_PATTERN = /[0-9a-f]{32,}/i;
+
+function containsSensitiveDestinationSecret(value: string): boolean {
+  return INLINE_SECRET_PATTERN.test(value) || LONG_HEX_SECRET_PATTERN.test(value);
+}
+
 function redactInlineSecretsFromString(raw: string): string {
   let out = raw.trim();
   out = out.replace(/https?:\/\/[^\s"'<>]+/gi, (matchedUrl) => {
     try {
       const parsed = new URL(matchedUrl);
+      if (
+        containsSensitiveDestinationSecret(parsed.hostname) ||
+        containsSensitiveDestinationSecret(parsed.host)
+      ) {
+        return '[redacted-url]';
+      }
       const hasSecretParts =
         parsed.username.length > 0 ||
         parsed.password.length > 0 ||
         parsed.search.length > 0 ||
         parsed.hash.length > 0 ||
         INLINE_SECRET_PATTERN.test(matchedUrl) ||
-        /[0-9a-f]{32,}/i.test(parsed.pathname);
+        LONG_HEX_SECRET_PATTERN.test(parsed.pathname);
       if (hasSecretParts) {
         return parsed.hostname.length > 0
           ? `${parsed.protocol}//${parsed.host}`
@@ -2109,6 +2123,12 @@ export function sanitizeTargetRefForBusinessSummary(rawTargetRef: string): strin
     try {
       const parsed = new URL(trimmed);
       if (parsed.hostname.length > 0) {
+        if (
+          containsSensitiveDestinationSecret(parsed.hostname) ||
+          containsSensitiveDestinationSecret(parsed.host)
+        ) {
+          return null;
+        }
         return parsed.hostname.slice(0, 64);
       }
     } catch {
@@ -2121,7 +2141,7 @@ export function sanitizeTargetRefForBusinessSummary(rawTargetRef: string): strin
     /(?:^|[?&\s;,/])(?:access_?token|auth_?token|token|api[-_]?key|apikey|password|passwd|secret|credential|cookie|private[-_]?key)\s*=/i.test(
       trimmed,
     ) ||
-    /[0-9a-f]{32,}/i.test(trimmed)
+    LONG_HEX_SECRET_PATTERN.test(trimmed)
   ) {
     return null;
   }
@@ -2151,12 +2171,17 @@ export function sanitizeApprovalDestinationForPublicView(
     if (trimmed.length === 0) {
       return { value: null, rejectedSecret: false };
     }
-    const looksSecretBearing =
-      INLINE_SECRET_PATTERN.test(trimmed) || /[0-9a-f]{32,}/i.test(trimmed);
+    const looksSecretBearing = containsSensitiveDestinationSecret(trimmed);
 
     if (/^https?:\/\//i.test(trimmed)) {
       try {
         const parsed = new URL(trimmed);
+        if (
+          containsSensitiveDestinationSecret(parsed.hostname) ||
+          containsSensitiveDestinationSecret(parsed.host)
+        ) {
+          return { value: null, rejectedSecret: true };
+        }
         const hasCredentialOrQueryOrSecret =
           parsed.username.length > 0 ||
           parsed.password.length > 0 ||
@@ -2171,7 +2196,7 @@ export function sanitizeApprovalDestinationForPublicView(
           };
         }
         const hostOnly = sanitizeTargetRefForBusinessSummary(trimmed);
-        if (hostOnly !== null && !INLINE_SECRET_PATTERN.test(hostOnly)) {
+        if (hostOnly !== null && !containsSensitiveDestinationSecret(hostOnly)) {
           return { value: hostOnly, rejectedSecret: false };
         }
         return { value: null, rejectedSecret: true };
@@ -2184,7 +2209,7 @@ export function sanitizeApprovalDestinationForPublicView(
     if (summaryClean === null) {
       return { value: null, rejectedSecret: looksSecretBearing };
     }
-    if (INLINE_SECRET_PATTERN.test(summaryClean)) {
+    if (looksSecretBearing || containsSensitiveDestinationSecret(summaryClean)) {
       return { value: null, rejectedSecret: true };
     }
     return { value: summaryClean, rejectedSecret: false };
@@ -4771,6 +4796,7 @@ async function filterAndProjectDiagnosticSourcesInTx(
       readonly producerPrincipalId: string | null;
       readonly verifierPrincipalId: string | null;
       readonly submittedAtIso: string | null;
+      readonly verifiedAtIso: string | null;
       readonly summary: string | null;
       readonly verificationNotes: string | null;
       readonly fallbackOutputText: string | null;
@@ -4923,6 +4949,7 @@ async function filterAndProjectDiagnosticSourcesInTx(
             readonly verification_notes: string | null;
             readonly artifact_id: string | null;
             readonly submitted_at: Date | string;
+            readonly verified_at: Date | string | null;
             readonly av_id: string | null;
             readonly av_producer_principal_id: string | null;
             readonly av_content_hash: string | null;
@@ -4941,6 +4968,7 @@ async function filterAndProjectDiagnosticSourcesInTx(
                sr.verification_notes,
                sr.artifact_id,
                sr.submitted_at,
+               sr.verified_at,
                av.id AS av_id,
                av.producer_principal_id AS av_producer_principal_id,
                av.content_hash AS av_content_hash,
@@ -5455,6 +5483,10 @@ async function filterAndProjectDiagnosticSourcesInTx(
               sr !== undefined
                 ? parseTimestampColumn(sr.submitted_at, 'step_result.submitted_at').iso
                 : null,
+            verifiedAtIso:
+              sr !== undefined && sr.verified_at !== null
+                ? parseTimestampColumn(sr.verified_at, 'step_result.verified_at').iso
+                : null,
             summary: sr !== undefined ? extractResultSummary(sr.output_json) : null,
             verificationNotes:
               sr?.verification_notes !== undefined &&
@@ -5622,6 +5654,8 @@ async function filterAndProjectDiagnosticSourcesInTx(
           deliverableTruncated,
           deliverableUnavailableReason,
           submittedAtIso: s.submittedAtIso,
+          verifiedAtIso: s.verifiedAtIso,
+          verificationVerdict: s.verdict,
           mediaDeliverables: s.mediaDeliverables,
           planVersion: s.planVersion,
           blockedCode: s.blockedCode,

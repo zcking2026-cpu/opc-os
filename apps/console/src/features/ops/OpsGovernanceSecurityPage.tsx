@@ -795,20 +795,20 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
   const tabItems: readonly TabItem[] = [
     {
       id: 'approvals',
-      label: 'Action Approvals & Guard',
+      label: '外部动作审批与护栏',
       count: approvals.length,
       badgeTone: approvals.length > 0 ? 'warning' : 'neutral',
     },
     {
       id: 'budgets',
-      label: 'Budget Ledger',
+      label: '预算账本',
       ...(overview !== null
         ? { count: overview.budgets.accounts.length + overview.budgets.envelopes.length }
         : {}),
     },
     {
       id: 'attention',
-      label: 'Attention Inbox & Silence Policy',
+      label: '注意力收件箱与静默策略',
       ...(inbox !== null ? { count: inbox.items.length } : {}),
     },
   ];
@@ -844,13 +844,13 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
   const guardIndicatorLabel =
     guardState === 'active'
       ? guardStale
-        ? 'ACTIVE (核验中)'
-        : 'ACTIVE'
+        ? '运行中（核验中）'
+        : '运行中'
       : guardState === 'stopped'
-        ? 'STOPPED (已急停)'
+        ? '已急停'
         : guardState === 'error'
-          ? 'SYNC ERROR'
-          : 'LOADING';
+          ? '同步异常'
+          : '加载中';
 
   return (
     <div className="ops-page">
@@ -910,7 +910,7 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
             <div className="ops-kill-switch-top">
               <div className="ops-page-heading">
                 <div className="ops-page-title-row">
-                  <h2 className="ops-section-title">Emergency Stop / Rearm Kill-Switch</h2>
+                  <h2 className="ops-section-title">紧急止停与纪元恢复护栏</h2>
                   <StatusIndicator
                     tone={guardIndicatorTone}
                     label={guardIndicatorLabel}
@@ -918,12 +918,12 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
                   />
                   {guardStale && (
                     <Badge tone="warning" size="sm">
-                      guardStale
+                      待核验
                     </Badge>
                   )}
                 </div>
                 <p className="ops-page-subtitle">
-                  StopCompany 原子置位 stopped=true 并围栏化所有执行租约；RearmCompany 必须通过 stopEpoch 与 recoveryEpoch 双重 CAS 核验后方可恢复。
+                  紧急止停将原子置位暂停状态并围栏化所有执行租约；恢复运行须通过 stopEpoch 与 recoveryEpoch 双重核验后方可生效。
                 </p>
               </div>
 
@@ -934,7 +934,7 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
                   disabled={!canStopCompany || busyAction}
                   onClick={() => setStopDialogOpen(true)}
                 >
-                  Emergency Stop
+                  紧急止停
                 </Button>
                 <Button
                   variant="success"
@@ -942,7 +942,7 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
                   disabled={!canRearmCompany || busyAction}
                   onClick={openRearmDialog}
                 >
-                  Rearm Company
+                  恢复公司运行
                 </Button>
               </div>
             </div>
@@ -978,34 +978,34 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
             <div className="ops-kpi-grid">
               <div className="ops-kpi-card">
                 <div className="ops-kpi-label">
-                  <span>guardState</span>
+                  <span>守卫状态（guardState）</span>
                 </div>
-                <div className="ops-kpi-value">{guardState}</div>
+                <div className="ops-kpi-value">{guardIndicatorLabel}</div>
                 <div className="ops-kpi-sub">
                   {overview?.company.name ?? '未加载公司信息'}
                 </div>
               </div>
               <div className="ops-kpi-card">
                 <div className="ops-kpi-label">
-                  <span>stopEpoch</span>
+                  <span>止停纪元（stopEpoch）</span>
                 </div>
                 <div className="ops-kpi-value">{stopEpoch ?? '—'}</div>
-                <div className="ops-kpi-sub">Fencing epoch for active leases</div>
+                <div className="ops-kpi-sub">活跃执行租约围栏纪元</div>
               </div>
               <div className="ops-kpi-card">
                 <div className="ops-kpi-label">
-                  <span>recoveryEpoch</span>
+                  <span>恢复纪元（recoveryEpoch）</span>
                 </div>
                 <div className="ops-kpi-value">{recoveryEpoch ?? '—'}</div>
-                <div className="ops-kpi-sub">CAS counter for RearmCompany</div>
+                <div className="ops-kpi-sub">恢复运行防并发冲突计数</div>
               </div>
               <div className="ops-kpi-card">
                 <div className="ops-kpi-label">
-                  <span>eventSeq</span>
+                  <span>事件序号（eventSeq）</span>
                 </div>
                 <div className="ops-kpi-value">{overview?.guard.eventSeq ?? '—'}</div>
                 <div className="ops-kpi-sub">
-                  {overview?.guard.updatedAtIso ?? 'awaiting overview'}
+                  {overview?.guard.updatedAtIso ?? '等待状态同步'}
                 </div>
               </div>
             </div>
@@ -1015,9 +1015,22 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
           <section className="ops-section">
             <div className="ops-section-header">
               <h2 className="ops-section-title">Pending Action Approvals (SoD Enforced)</h2>
-              <Badge tone={approvals.length > 0 ? 'warning' : 'neutral'} size="sm">
-                {approvals.length} pending
-              </Badge>
+              <div className="ops-header-meta">
+                <Badge tone={approvals.length > 0 ? 'warning' : 'neutral'} size="sm">
+                  {approvals.length} 项待审批
+                </Badge>
+                {approvals.length > 0 && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() =>
+                      navigate({ space: 'workspace', page: 'approvals', tab: 'history' })
+                    }
+                  >
+                    查看已处理审批归档
+                  </Button>
+                )}
+              </div>
             </div>
 
             {coreForbidden && (
@@ -1033,7 +1046,18 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
               <EmptyState
                 compact
                 title="暂无待审批外部动作"
-                description="No pending approvals. 当 AI 发起需要人工确认的高影响外部操作时将在此展示。"
+                description="当 AI 发起需要人工确认的高影响外部操作时将在此展示；已处理的审批记录可随时在归档中回溯。"
+                action={
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() =>
+                      navigate({ space: 'workspace', page: 'approvals', tab: 'history' })
+                    }
+                  >
+                    查看已处理审批归档
+                  </Button>
+                }
               />
             ) : (
               <div className="ops-approvals-stack">
@@ -1634,18 +1658,17 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
         onClose={() => {
           if (!busyAction) setStopDialogOpen(false);
         }}
-        title="Confirm Emergency Company Stop"
+        title="确认紧急止停公司"
         description="原子触发公司急停，递增 stop_epoch 并拦截所有常规变更请求。"
         size="sm"
       >
         <form className="ops-dialog-form" onSubmit={(e) => void handleStopConfirm(e)}>
           <p className="ops-dialog-note">
-            This atomically sets <code>stopped = true</code>, increments <code>stop_epoch</code>,
-            fences active execution leases, and blocks all normal mutations with{' '}
-            <code>409 COMPANY_STOPPED</code>.
+            执行后将原子置位 <code>stopped = true</code>、递增 <code>stop_epoch</code>，围栏化所有活跃执行租约，并以{' '}
+            <code>409 COMPANY_STOPPED</code> 拦截常规变更请求。
           </p>
           <label className="ops-field ops-field--full">
-            <span>Stop Reason</span>
+            <span>止停原因</span>
             <input
               type="text"
               data-autofocus
@@ -1661,7 +1684,7 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
               disabled={busyAction}
               onClick={() => setStopDialogOpen(false)}
             >
-              Cancel
+              取消
             </Button>
             <Button
               type="submit"
@@ -1670,7 +1693,7 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
               loading={busyAction}
               disabled={!canStopCompany || stopReason.trim().length === 0}
             >
-              Execute StopCompany
+              确认执行紧急止停
             </Button>
           </div>
         </form>
@@ -1682,33 +1705,33 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
         onClose={() => {
           if (!busyAction) closeRearmDialog();
         }}
-        title="Rearm Stopped Company"
-        description="基于最新 stopEpoch 与 recoveryEpoch 执行 CAS 恢复运行。"
+        title="恢复公司运行（Rearm）"
+        description="基于最新 stopEpoch 与 recoveryEpoch 执行版本核验后恢复运行。"
         size="sm"
       >
         <form className="ops-dialog-form" onSubmit={(e) => void handleRearmConfirm(e)}>
           <p className="ops-dialog-note">
-            CAS check against captured{' '}
-            <code>expectedStopEpoch = {capturedRearmEpochs?.stopEpoch ?? '—'}</code> and{' '}
-            <code>expectedRecoveryEpoch = {capturedRearmEpochs?.recoveryEpoch ?? '—'}</code>. Old
-            fenced leases are never revived.
+            将按当前捕获纪元{' '}
+            <code>expectedStopEpoch = {capturedRearmEpochs?.stopEpoch ?? '—'}</code> 与{' '}
+            <code>expectedRecoveryEpoch = {capturedRearmEpochs?.recoveryEpoch ?? '—'}</code>{' '}
+            执行恢复校验；旧围栏租约不会被复活。
           </p>
           <label className="ops-field ops-field--full">
-            <span>Approval Reference (Required)</span>
+            <span>审批或工单凭据（必填）</span>
             <input
               type="text"
               data-autofocus
-              placeholder="e.g. founder-incident-review-001"
+              placeholder="例如：founder-incident-review-001"
               value={rearmApprovalRef}
               onChange={(e) => setRearmApprovalRef(e.target.value)}
               required
             />
           </label>
           <label className="ops-field ops-field--full">
-            <span>Reconciliation Inventory Ref (Optional)</span>
+            <span>对账清单引用（选填）</span>
             <input
               type="text"
-              placeholder="e.g. dr:inv-2026-12-01"
+              placeholder="例如：dr:inv-2026-12-01"
               value={rearmInventoryRef}
               onChange={(e) => setRearmInventoryRef(e.target.value)}
             />
@@ -1720,7 +1743,7 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
               disabled={busyAction}
               onClick={closeRearmDialog}
             >
-              Cancel
+              取消
             </Button>
             <Button
               type="submit"
@@ -1735,7 +1758,7 @@ export function OpsGovernanceSecurityPage({ refreshTrigger }: OpsGovernanceSecur
                 rearmApprovalRef.trim().length === 0
               }
             >
-              Execute RearmCompany
+              确认恢复运行
             </Button>
           </div>
         </form>
