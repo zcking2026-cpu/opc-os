@@ -1271,21 +1271,42 @@ export async function registerProviderAccount(
         );
       }
 
-      const inserted = await tx.client.query<RawProviderAccountRow>(
-        `INSERT INTO opc.provider_account (
-           company_id, id, provider_name, account_fingerprint, credential_ref, provider_version_tag, status
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7)
-         RETURNING company_id, id, provider_name, account_fingerprint, credential_ref, provider_version_tag, status, version, created_at`,
-        [
-          tx.companyId,
-          providerAccountId,
-          providerName,
-          accountFingerprint,
-          credentialRef,
-          providerVersionTag,
-          status,
-        ],
-      );
+      let inserted;
+      try {
+        inserted = await tx.client.query<RawProviderAccountRow>(
+          `INSERT INTO opc.provider_account (
+             company_id, id, provider_name, account_fingerprint, credential_ref, provider_version_tag, status
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+           RETURNING company_id, id, provider_name, account_fingerprint, credential_ref, provider_version_tag, status, version, created_at`,
+          [
+            tx.companyId,
+            providerAccountId,
+            providerName,
+            accountFingerprint,
+            credentialRef,
+            providerVersionTag,
+            status,
+          ],
+        );
+      } catch (error: unknown) {
+        const pgErr =
+          typeof error === 'object' && error !== null
+            ? (error as { readonly code?: unknown; readonly constraint?: unknown })
+            : undefined;
+        if (pgErr?.code === '23505') {
+          if (typeof pgErr.constraint === 'string' && pgErr.constraint.includes('fingerprint')) {
+            throw new OpcError(
+              'CONFLICT_CAS',
+              'Provider account fingerprint is already registered',
+              { accountFingerprint },
+            );
+          }
+          throw new OpcError('CONFLICT_CAS', 'Provider account ID already exists', {
+            providerAccountId,
+          });
+        }
+        throw error;
+      }
       const view = mapProviderAccountRow(inserted.rows[0]!);
 
       return {
@@ -1336,6 +1357,11 @@ export async function updateProviderAccountVersionTag(
       actorPrincipalId: input.actorPrincipalId,
       idempotencyKey: input.idempotencyKey,
       payload: busPayload,
+      deniedAuditTarget: {
+        targetType: 'provider_account',
+        targetId: validProviderAccountId,
+        metadata: busPayload,
+      },
       resolveAuthContext: async (tx) => ({
         resource: {
           companyId: tx.companyId,

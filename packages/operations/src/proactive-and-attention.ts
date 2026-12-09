@@ -3326,16 +3326,12 @@ export async function enqueueAttentionItem(
         : []),
     ]);
 
-  let deniedAudit: DeniedAuditEntry | null = null;
-  const setDeniedAudit = (entry: DeniedAuditEntry): void => {
-    deniedAudit = entry;
-  };
   let errCommand: CoreCommandName = priority === 'P0' ? 'PublishCapability' : 'RouteOrgRequest';
   let siblingReplayed = false;
 
-  const handler = async (
-    tx: LockedCommandTx,
-  ): Promise<CommandHandlerOutput<EnqueueAttentionItemResult>> => {
+  const createHandler =
+    (setDeniedAudit: (entry: DeniedAuditEntry) => void) =>
+    async (tx: LockedCommandTx): Promise<CommandHandlerOutput<EnqueueAttentionItemResult>> => {
     const sibling = await checkSiblingCommandReceiptInTx<EnqueueAttentionItemResult>({
       tx,
       siblingOperations: ['PublishCapability', 'ReconcileFact', 'RouteOrgRequest'],
@@ -3986,57 +3982,12 @@ export async function enqueueAttentionItem(
 
   return await executeWithDeniedAudit(
     async (outerSetDenied) => {
-      try {
-        let execResult: CommandExecutionResult<EnqueueAttentionItemResult>;
-        if (priority === 'P0') {
-          try {
-            execResult = await bus.execute<EnqueueAttentionItemResult>({
-              command: 'PublishCapability',
-              companyId: input.companyId,
-              actorPrincipalId: input.actorPrincipalId,
-              idempotencyKey: input.idempotencyKey,
-              payload: busPayload,
-              deniedAuditTarget: {
-                targetType: 'attention_item',
-                targetId: requestedItemId,
-                metadata: busPayload,
-              },
-              resolveAuthContext,
-              handler,
-            });
-          } catch (err) {
-            if (!(err instanceof OpcError) || err.code !== 'COMPANY_STOPPED') {
-              throw err;
-            }
-            errCommand = 'ReconcileFact';
-            execResult = await bus.execute<EnqueueAttentionItemResult>({
-              command: 'ReconcileFact',
-              companyId: input.companyId,
-              actorPrincipalId: input.actorPrincipalId,
-              idempotencyKey: input.idempotencyKey,
-              payload: busPayload,
-              deniedAuditTarget: {
-                targetType: 'attention_item',
-                targetId: requestedItemId,
-                metadata: busPayload,
-              },
-              resolveAuthContext: async (tx) => {
-                const base = await resolveAuthContext(tx);
-                return {
-                  ...base,
-                  resource: {
-                    companyId: tx.companyId,
-                    ...base.resource,
-                    producerPrincipalId: EXTERNAL_SYSTEM_PRODUCER_SENTINEL,
-                  },
-                };
-              },
-              handler,
-            });
-          }
-        } else {
+      const handler = createHandler(outerSetDenied);
+      let execResult: CommandExecutionResult<EnqueueAttentionItemResult>;
+      if (priority === 'P0') {
+        try {
           execResult = await bus.execute<EnqueueAttentionItemResult>({
-            command: 'RouteOrgRequest',
+            command: 'PublishCapability',
             companyId: input.companyId,
             actorPrincipalId: input.actorPrincipalId,
             idempotencyKey: input.idempotencyKey,
@@ -4049,17 +4000,56 @@ export async function enqueueAttentionItem(
             resolveAuthContext,
             handler,
           });
+        } catch (err) {
+          if (!(err instanceof OpcError) || err.code !== 'COMPANY_STOPPED') {
+            throw err;
+          }
+          errCommand = 'ReconcileFact';
+          execResult = await bus.execute<EnqueueAttentionItemResult>({
+            command: 'ReconcileFact',
+            companyId: input.companyId,
+            actorPrincipalId: input.actorPrincipalId,
+            idempotencyKey: input.idempotencyKey,
+            payload: busPayload,
+            deniedAuditTarget: {
+              targetType: 'attention_item',
+              targetId: requestedItemId,
+              metadata: busPayload,
+            },
+            resolveAuthContext: async (tx) => {
+              const base = await resolveAuthContext(tx);
+              return {
+                ...base,
+                resource: {
+                  companyId: tx.companyId,
+                  ...base.resource,
+                  producerPrincipalId: EXTERNAL_SYSTEM_PRODUCER_SENTINEL,
+                },
+              };
+            },
+            handler,
+          });
         }
-
-        return siblingReplayed && !execResult.replayed
-          ? { ...execResult, replayed: true }
-          : execResult;
-      } catch (err) {
-        if (deniedAudit !== null) {
-          outerSetDenied(deniedAudit);
-        }
-        throw err;
+      } else {
+        execResult = await bus.execute<EnqueueAttentionItemResult>({
+          command: 'RouteOrgRequest',
+          companyId: input.companyId,
+          actorPrincipalId: input.actorPrincipalId,
+          idempotencyKey: input.idempotencyKey,
+          payload: busPayload,
+          deniedAuditTarget: {
+            targetType: 'attention_item',
+            targetId: requestedItemId,
+            metadata: busPayload,
+          },
+          resolveAuthContext,
+          handler,
+        });
       }
+
+      return siblingReplayed && !execResult.replayed
+        ? { ...execResult, replayed: true }
+        : execResult;
     },
     bus,
     (error) => {

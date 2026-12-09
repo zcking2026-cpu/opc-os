@@ -328,6 +328,7 @@ jobs:
             "tests/integration/approval-history-api.test.ts"
             "tests/integration/batch5-multi-instance-fairness.test.ts"
             "tests/integration/batch5-embedding-mcp-hardening.test.ts"
+            "tests/integration/batch5-deny-audit-security.test.ts"
           )
           for f in "${FILES[@]}"; do
             if [ ! -f "$f" ]; then

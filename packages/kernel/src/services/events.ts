@@ -4,6 +4,7 @@ import {
   OpcError,
   companyId,
   principalId,
+  sanitizeEventPayloadForPublicView,
   type CompanyId,
   type PrincipalId,
 } from '@opc/shared';
@@ -575,7 +576,7 @@ export async function readEvents(
         aggregateId: row.aggregate_id,
         causationCommandId: row.causation_command_id,
         actorPrincipalId: row.actor_principal_id !== null ? principalId(row.actor_principal_id) : null,
-        payload: row.payload_json,
+        payload: sanitizeEventPayloadForPublicView(row.payload_json),
         createdAtIso: parseTimestampColumn(row.created_at, 'outbox_event.created_at').iso,
       }));
 

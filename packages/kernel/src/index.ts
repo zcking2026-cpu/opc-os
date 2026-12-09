@@ -11,6 +11,11 @@ export * from './db/migrate.js';
 export * from './db/test-db.js';
 export * from './repositories/guard.js';
 export * from './bus.js';
+export {
+  DeniedAuditPersistenceError,
+  type CommandBusOptions,
+  type DeniedAuditFailureContext,
+} from './bus.js';
 export * from './services/governance.js';
 export * from './services/events.js';
 export * from './services/tasks.js';

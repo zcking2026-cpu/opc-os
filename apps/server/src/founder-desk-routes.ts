@@ -1,6 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  evaluateCommandAuthorization,
   hasActiveGrant,
   type ActorKind,
   type StepStatus,
@@ -4572,30 +4571,9 @@ async function filterAndProjectDiagnosticSourcesInTx(
       companyId: auth.companyId,
       actorPrincipalId: auth.principalId,
       payload: { view: 'TaskDetail', taskId: targetTaskId },
-      resolveAuthContext: async (tx) => {
-        const row = (
-          await tx.client.query<{ readonly company_id: string }>(
-            'SELECT company_id FROM opc.task WHERE id = $1',
-            [targetTaskId],
-          )
-        ).rows[0];
-        if (row === undefined) {
-          const preAuth = evaluateCommandAuthorization({
-            command: 'QueryAuthorizedView',
-            nowMs: tx.guard.nowMs,
-            companyStopped: tx.guard.stopped,
-            actor: tx.actor,
-            resource: { companyId: tx.companyId },
-          });
-          if (!preAuth.allowed) {
-            throw new OpcError(preAuth.code, preAuth.reason);
-          }
-          throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Task not found or access denied');
-        }
-        return {
-          resource: { companyId: companyId(row.company_id) },
-        };
-      },
+      resolveAuthContext: async (tx) => ({
+        resource: { companyId: tx.companyId },
+      }),
       handler: async (tx) => {
         const schemaFlags = await hasOrch0010SchemaInTx(tx.client);
         const taskRow = (
@@ -4845,30 +4823,9 @@ async function filterAndProjectDiagnosticSourcesInTx(
       companyId: auth.companyId,
       actorPrincipalId: auth.principalId,
       payload: { view: 'TaskDeliverables', taskId: targetTaskId, audience },
-      resolveAuthContext: async (tx) => {
-        const row = (
-          await tx.client.query<{ readonly company_id: string }>(
-            'SELECT company_id FROM opc.task WHERE id = $1',
-            [targetTaskId],
-          )
-        ).rows[0];
-        if (row === undefined) {
-          const preAuth = evaluateCommandAuthorization({
-            command: 'QueryAuthorizedView',
-            nowMs: tx.guard.nowMs,
-            companyStopped: tx.guard.stopped,
-            actor: tx.actor,
-            resource: { companyId: tx.companyId },
-          });
-          if (!preAuth.allowed) {
-            throw new OpcError(preAuth.code, preAuth.reason);
-          }
-          throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Task not found or access denied');
-        }
-        return {
-          resource: { companyId: companyId(row.company_id) },
-        };
-      },
+      resolveAuthContext: async (tx) => ({
+        resource: { companyId: tx.companyId },
+      }),
       handler: async (tx) => {
         const schemaFlags = await hasOrch0010SchemaInTx(tx.client);
 
@@ -5763,6 +5720,33 @@ async function filterAndProjectDiagnosticSourcesInTx(
       request.body,
       'founder desk normalize proposal body',
     );
+
+    await bus.execute<{ readonly ok: true }>({
+      command: 'QueryAuthorizedView',
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      payload: { view: 'NormalizeFounderProposalAuth' },
+      handler: async (tx) => {
+        const grants = await checkPrincipalFounderDeskGrants(
+          tx.client,
+          tx.companyId,
+          auth.principalId,
+        );
+        if (!grants.hasViewQuery || !grants.hasTaskCreate) {
+          throw new OpcError(
+            'FORBIDDEN',
+            'Founder Desk proposal normalization requires active view.query and task.create grants',
+          );
+        }
+        return {
+          result: { ok: true },
+          targetType: 'company',
+          targetId: tx.companyId,
+          auditSummary: 'Authorized Founder Desk proposal normalization',
+        };
+      },
+    });
+
     const gatewayTools = await listRawGatewayTools(mcpGateway, auth.companyId, {
       pool,
       artifactStore,
@@ -5853,58 +5837,49 @@ async function filterAndProjectDiagnosticSourcesInTx(
       readonly turnState: ConversationTurnState;
     }
 
-    const gatewayTools = await listRawGatewayTools(mcpGateway, auth.companyId, {
-      pool,
-      artifactStore,
-      sandboxRunner,
-    });
     const requestedAttachmentIds = [...new Set(body.attachmentIds ?? [])];
     const sortedAttachmentIds = [...requestedAttachmentIds].sort();
     const latestInputMessage = body.messages[body.messages.length - 1]!;
 
-    let authorizedThread: AuthorizedThreadRecord | null = null;
-    let claimedUserTurn: ClaimedUserTurn | null = null;
-    let ownsInFlightKey = false;
-    let inFlightKey: string | null = null;
-    let threadHistoryTurns: HistoryTurnRecord[] = [];
-    let latestTurnAttachments: InternalAttachmentInfo[] = [];
+    if (body.threadId !== undefined && latestInputMessage.role !== 'user') {
+      throw new OpcError('VALIDATION_ERROR', 'Last chat message must have role "user"');
+    }
 
-    // Authorize grants upfront + claim durable turn when threadId is provided
-    if (body.threadId !== undefined) {
-      if (latestInputMessage.role !== 'user') {
-        throw new OpcError('VALIDATION_ERROR', 'Last chat message must have role "user"');
-      }
-
-      await bus.execute<{ readonly ok: true }>({
-        command: 'QueryAuthorizedView',
-        companyId: auth.companyId,
-        actorPrincipalId: auth.principalId,
-        payload: {
-          view: 'FounderDeskThreadChatAuth',
-          threadId: body.threadId,
-          requestId: body.requestId,
-        },
-        handler: async (tx) => {
-          const grants = await checkPrincipalFounderDeskGrants(
-            tx.client,
-            tx.companyId,
-            auth.principalId,
+    await bus.execute<{ readonly ok: true }>({
+      command: 'QueryAuthorizedView',
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      payload: {
+        view: body.threadId !== undefined ? 'FounderDeskThreadChatAuth' : 'FounderDeskChatAuth',
+        ...(body.threadId !== undefined ? { threadId: body.threadId } : {}),
+        requestId: body.requestId,
+      },
+      handler: async (tx) => {
+        const grants = await checkPrincipalFounderDeskGrants(
+          tx.client,
+          tx.companyId,
+          auth.principalId,
+        );
+        if (!grants.hasViewQuery || !grants.hasTaskCreate) {
+          throw new OpcError(
+            'FORBIDDEN',
+            'Founder Desk chat requires active view.query and task.create grants',
           );
-          if (!grants.hasViewQuery || !grants.hasTaskCreate) {
-            throw new OpcError(
-              'FORBIDDEN',
-              'Founder Desk chat requires active view.query and task.create grants',
-            );
-          }
-          return {
-            result: { ok: true },
-            targetType: 'company',
-            targetId: tx.companyId,
-            auditSummary: 'Authorized Founder Desk threaded chat grants',
-          };
-        },
-      });
+        }
+        return {
+          result: { ok: true },
+          targetType: 'company',
+          targetId: tx.companyId,
+          auditSummary:
+            body.threadId !== undefined
+              ? 'Authorized Founder Desk threaded chat grants'
+              : 'Authorized Founder Desk chat grants',
+        };
+      },
+    });
 
+    let authorizedThread: AuthorizedThreadRecord | null = null;
+    if (body.threadId !== undefined) {
       authorizedThread = await authorizeThreadAccess(bus, {
         companyId: auth.companyId,
         actorPrincipalId: auth.principalId,
@@ -5922,7 +5897,22 @@ async function filterAndProjectDiagnosticSourcesInTx(
           'focusTaskId does not match target task thread',
         );
       }
+    }
 
+    const gatewayTools = await listRawGatewayTools(mcpGateway, auth.companyId, {
+      pool,
+      artifactStore,
+      sandboxRunner,
+    });
+
+    let claimedUserTurn: ClaimedUserTurn | null = null;
+    let ownsInFlightKey = false;
+    let inFlightKey: string | null = null;
+    let threadHistoryTurns: HistoryTurnRecord[] = [];
+    let latestTurnAttachments: InternalAttachmentInfo[] = [];
+
+    // Claim durable turn when threadId is provided
+    if (body.threadId !== undefined && authorizedThread !== null) {
       const effectiveTaskScopeForDigest =
         authorizedThread.kind === 'task'
           ? authorizedThread.taskId

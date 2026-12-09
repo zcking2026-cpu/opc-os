@@ -306,53 +306,462 @@ export interface ExternalRecoveryAuthorityReader {
 
 export interface CommandBusOptions {
   readonly recoveryAuthority?: ExternalRecoveryAuthorityReader | undefined;
+  readonly onDeniedAuditFailure?: ((context: DeniedAuditFailureContext) => void) | undefined;
+}
+
+/**
+ * Context passed to `CommandBusOptions.onDeniedAuditFailure` when persisting a mandatory
+ * post-rollback `DENY` audit record fails.
+ */
+export interface DeniedAuditFailureContext {
+  readonly originalError: unknown;
+  readonly auditError: unknown;
+  readonly entry: DeniedAuditEntry;
+}
+
+function sanitizeAuditErrorToken(value: unknown, fallback: string): string {
+  if (typeof value !== 'string') {
+    return fallback;
+  }
+  const cleaned = value.replace(/[\r\n\t]/g, ' ').trim();
+  if (cleaned.length === 0) {
+    return fallback;
+  }
+  return cleaned.length > 96 ? `${cleaned.slice(0, 96)}...` : cleaned;
+}
+
+/**
+ * Fail-closed error thrown when `CommandBus` or `executeWithDeniedAudit` cannot durably persist
+ * a mandatory post-rollback `DENY` audit entry in `opc.audit_log`.
+ * Intentionally NOT an `OpcError` so HTTP layers map it fail-closed to 500 `INTERNAL_ERROR`
+ * without leaking raw SQL or secrets.
+ */
+export class DeniedAuditPersistenceError extends Error {
+  readonly originalError: unknown;
+  readonly auditError: unknown;
+  readonly entry: DeniedAuditEntry;
+
+  constructor(context: DeniedAuditFailureContext) {
+    const safeOperation = sanitizeAuditErrorToken(context.entry.operation, 'unknown_operation');
+    const safeCompanyId = sanitizeAuditErrorToken(context.entry.companyId, 'unknown_company');
+    const safeTargetType = sanitizeAuditErrorToken(context.entry.targetType, 'unknown_target');
+    const safeTargetId =
+      context.entry.targetId !== undefined && context.entry.targetId !== null
+        ? sanitizeAuditErrorToken(context.entry.targetId, '')
+        : '';
+    const targetSummary =
+      safeTargetId.length > 0 ? `${safeTargetType}:${safeTargetId}` : safeTargetType;
+
+    super(
+      `Failed to persist mandatory DENY audit log entry (operation=${safeOperation}, company=${safeCompanyId}, target=${targetSummary})`,
+      { cause: context.auditError },
+    );
+    this.name = 'DeniedAuditPersistenceError';
+    this.originalError = context.originalError;
+    this.auditError = context.auditError;
+    this.entry = context.entry;
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
+interface DeniedAuditOriginContext {
+  readonly companyId: CompanyId;
+  readonly principalId: PrincipalId | null;
 }
 
 const RECORDED_DENIED_AUDIT_ERRORS = new WeakSet<object>();
 
-interface ExternalDeniedAuditSlot {
-  entry: DeniedAuditEntry | null;
-  readonly onCaught?: ((error: unknown) => DeniedAuditEntry | null) | undefined;
+const ERROR_ORIGIN_CONTEXT = new WeakMap<object, DeniedAuditOriginContext>();
+
+interface InFlightSlotCapture {
+  readonly slot: ExternalDeniedAuditSlot;
+  readonly authCtx: DeniedAuditOriginContext;
+  stagedDuringTx: DeniedAuditEntry | null;
+  disposed: boolean;
 }
 
-const EXTERNAL_DENIED_AUDIT_ALS = new AsyncLocalStorage<ExternalDeniedAuditSlot>();
+interface CommandOwnedExternalAuditState {
+  readonly slot: ExternalDeniedAuditSlot;
+  readonly authCtx: DeniedAuditOriginContext;
+  readonly capturedPreEntry: DeniedAuditEntry | null;
+  readonly claimedStageVersion: number | null;
+  readonly claimedExplicitWrapperStage: boolean;
+  readonly capture: InFlightSlotCapture;
+  readonly capturedOnCaught: ((error: unknown) => DeniedAuditEntry | null) | undefined;
+}
+
+interface PropagatingPrimitiveRecord {
+  readonly value: unknown;
+  readonly origin: DeniedAuditOriginContext;
+}
+
+interface NestedPrimitivePropagation {
+  readonly recordedValues: PropagatingPrimitiveRecord[];
+}
+
+interface ExternalDeniedAuditSlot {
+  entry: DeniedAuditEntry | null;
+  explicitWrapperStage: boolean;
+  stageVersion: number;
+  onCaught: ((error: unknown) => DeniedAuditEntry | null) | undefined;
+  parent: ExternalDeniedAuditSlot | undefined;
+  disposed: boolean;
+  readonly propagatingPrimitives: PropagatingPrimitiveRecord[];
+}
+
+const EXTERNAL_DENIED_AUDIT_ALS = new AsyncLocalStorage<ExternalDeniedAuditSlot | undefined>();
+const ACTIVE_COMMAND_CAPTURE_ALS = new AsyncLocalStorage<InFlightSlotCapture | undefined>();
+const NESTED_PRIMITIVE_PROPAGATION_ALS = new AsyncLocalStorage<
+  NestedPrimitivePropagation | undefined
+>();
+
+const BUS_FAIL_CLOSED_PERSISTER = new WeakMap<
+  CommandBus,
+  (
+    error: unknown,
+    entry: DeniedAuditEntry,
+    externalSlot: ExternalDeniedAuditSlot | undefined,
+    parentNestedCarrier: NestedPrimitivePropagation | undefined,
+    originOverride?: DeniedAuditOriginContext | undefined,
+  ) => Promise<void>
+>();
+
+function isWeakSetKey(value: unknown): value is object {
+  return (typeof value === 'object' && value !== null) || typeof value === 'function';
+}
+
+function matchesDeniedAuditContext(
+  entry: DeniedAuditEntry,
+  context: DeniedAuditOriginContext,
+): boolean {
+  if (entry.companyId !== context.companyId) {
+    return false;
+  }
+  if (
+    context.principalId !== null &&
+    entry.principalId !== undefined &&
+    entry.principalId !== null &&
+    entry.principalId !== context.principalId
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function recordDistinctPropagatingPrimitive(
+  list: PropagatingPrimitiveRecord[],
+  record: PropagatingPrimitiveRecord,
+): void {
+  const alreadyPresent = list.some(
+    (existing) =>
+      Object.is(existing.value, record.value) &&
+      existing.origin.companyId === record.origin.companyId &&
+      existing.origin.principalId === record.origin.principalId,
+  );
+  if (!alreadyPresent) {
+    list.push(record);
+  }
+}
+
+function propagatePrimitiveToParents(
+  error: unknown,
+  origin: DeniedAuditOriginContext,
+  externalSlot: ExternalDeniedAuditSlot | undefined,
+  parentNestedCarrier: NestedPrimitivePropagation | undefined,
+): void {
+  if (isWeakSetKey(error)) {
+    return;
+  }
+  const record: PropagatingPrimitiveRecord = { value: error, origin };
+  if (parentNestedCarrier !== undefined) {
+    recordDistinctPropagatingPrimitive(parentNestedCarrier.recordedValues, record);
+  }
+  if (externalSlot !== undefined && !externalSlot.disposed) {
+    recordDistinctPropagatingPrimitive(externalSlot.propagatingPrimitives, record);
+  }
+}
+
+function propagatePrimitivesToParents(
+  error: unknown,
+  records: readonly PropagatingPrimitiveRecord[],
+  externalSlot: ExternalDeniedAuditSlot | undefined,
+  parentNestedCarrier: NestedPrimitivePropagation | undefined,
+): void {
+  if (isWeakSetKey(error)) {
+    return;
+  }
+  for (const record of records) {
+    propagatePrimitiveToParents(error, record.origin, externalSlot, parentNestedCarrier);
+  }
+}
+
+function consumePropagatingPrimitives(
+  error: unknown,
+  slot: ExternalDeniedAuditSlot,
+): PropagatingPrimitiveRecord[] {
+  if (isWeakSetKey(error)) {
+    return [];
+  }
+  const matched: PropagatingPrimitiveRecord[] = [];
+  let writeIdx = 0;
+  for (let idx = 0; idx < slot.propagatingPrimitives.length; idx += 1) {
+    const record = slot.propagatingPrimitives[idx]!;
+    if (Object.is(record.value, error)) {
+      recordDistinctPropagatingPrimitive(matched, record);
+    } else {
+      slot.propagatingPrimitives[writeIdx] = record;
+      writeIdx += 1;
+    }
+  }
+  slot.propagatingPrimitives.length = writeIdx;
+  return matched;
+}
+
+function captureExternalDeniedAuditState(
+  rawSlot: ExternalDeniedAuditSlot | undefined,
+  validCompanyId: CompanyId,
+  validActorId: PrincipalId,
+): CommandOwnedExternalAuditState | undefined {
+  if (rawSlot === undefined || rawSlot.disposed) {
+    return undefined;
+  }
+  const authCtx: DeniedAuditOriginContext = {
+    companyId: validCompanyId,
+    principalId: validActorId,
+  };
+  let capturedPreEntry: DeniedAuditEntry | null = null;
+  let claimedStageVersion: number | null = null;
+  let claimedExplicitWrapperStage = false;
+  if (rawSlot.entry !== null && matchesDeniedAuditContext(rawSlot.entry, authCtx)) {
+    capturedPreEntry = rawSlot.entry;
+    claimedStageVersion = rawSlot.stageVersion;
+    claimedExplicitWrapperStage = rawSlot.explicitWrapperStage;
+    rawSlot.entry = null;
+    rawSlot.explicitWrapperStage = false;
+  }
+  const capture: InFlightSlotCapture = {
+    slot: rawSlot,
+    authCtx,
+    stagedDuringTx: null,
+    disposed: false,
+  };
+  return {
+    slot: rawSlot,
+    authCtx,
+    capturedPreEntry,
+    claimedStageVersion,
+    claimedExplicitWrapperStage,
+    capture,
+    capturedOnCaught: rawSlot.onCaught,
+  };
+}
+
+function releaseExternalDeniedAuditState(
+  ownedState: CommandOwnedExternalAuditState | undefined,
+): void {
+  if (ownedState !== undefined) {
+    ownedState.capture.disposed = true;
+  }
+}
+
+function recordObjectDeniedAuditOrigin(
+  error: object,
+  persistedOrigin: DeniedAuditOriginContext,
+): void {
+  const existingOrigin = ERROR_ORIGIN_CONTEXT.get(error);
+  if (
+    existingOrigin === undefined ||
+    (existingOrigin.companyId === persistedOrigin.companyId &&
+      existingOrigin.principalId === null &&
+      persistedOrigin.principalId !== null)
+  ) {
+    ERROR_ORIGIN_CONTEXT.set(error, persistedOrigin);
+  }
+  RECORDED_DENIED_AUDIT_ERRORS.add(error);
+}
+
+async function persistDeniedAuditFallback(
+  bus: CommandBus,
+  error: unknown,
+  resolvedEntry: DeniedAuditEntry,
+  externalSlot: ExternalDeniedAuditSlot | undefined,
+  parentNestedCarrier: NestedPrimitivePropagation | undefined,
+  originOverride?: DeniedAuditOriginContext | undefined,
+): Promise<void> {
+  try {
+    await bus.recordDeniedAudit(resolvedEntry);
+  } catch (auditError: unknown) {
+    const persistenceError = new DeniedAuditPersistenceError({
+      originalError: error,
+      auditError,
+      entry: resolvedEntry,
+    });
+    try {
+      process.emitWarning(persistenceError.message, {
+        code: 'OPC_DENIED_AUDIT_PERSISTENCE_FAILED',
+      });
+    } catch {
+      // Never allow warning emission failure to mask DeniedAuditPersistenceError.
+    }
+    throw persistenceError;
+  }
+
+  const persistedOrigin: DeniedAuditOriginContext = originOverride ?? {
+    companyId: resolvedEntry.companyId,
+    principalId: resolvedEntry.principalId ?? null,
+  };
+  if (isWeakSetKey(error)) {
+    recordObjectDeniedAuditOrigin(error, persistedOrigin);
+  } else {
+    propagatePrimitiveToParents(error, persistedOrigin, externalSlot, parentNestedCarrier);
+  }
+}
 
 /**
  * Returns true if `CommandBus` has already persisted a durable post-rollback `DENY` audit row
  * in `opc.audit_log` for this thrown error (preventing duplicate `DENY` rows in outer `onCaught` wrappers).
  */
 export function wasDeniedAuditRecorded(error: unknown): boolean {
-  return typeof error === 'object' && error !== null && RECORDED_DENIED_AUDIT_ERRORS.has(error);
+  return isWeakSetKey(error) && RECORDED_DENIED_AUDIT_ERRORS.has(error);
 }
 
 /**
  * Runs a command workflow inside an `AsyncLocalStorage`-scoped denied-audit slot shared with
  * `CommandBus`, ensuring handler-specific `targetType`/`targetId`/`metadata` entries are recorded
- * ONCE post-rollback without double-writes or loss of domain audit context.
+ * ONCE post-rollback without double-writes, cross-principal hijacking, or loss of domain audit context.
  */
 export async function executeWithDeniedAudit<TResult>(
   fn: (setDeniedAudit: (entry: DeniedAuditEntry) => void) => Promise<CommandExecutionResult<TResult>>,
   bus: CommandBus,
   onCaught?: (error: unknown) => DeniedAuditEntry | null,
 ): Promise<CommandExecutionResult<TResult>> {
-  const slot: ExternalDeniedAuditSlot = { entry: null, onCaught };
+  const rawParent = EXTERNAL_DENIED_AUDIT_ALS.getStore();
+  const parent = rawParent !== undefined && !rawParent.disposed ? rawParent : undefined;
+  const parentNestedCarrier = NESTED_PRIMITIVE_PROPAGATION_ALS.getStore();
+  const slot: ExternalDeniedAuditSlot = {
+    entry: null,
+    explicitWrapperStage: false,
+    stageVersion: 0,
+    onCaught,
+    parent,
+    disposed: false,
+    propagatingPrimitives: [],
+  };
+
   return await EXTERNAL_DENIED_AUDIT_ALS.run(slot, async () => {
     try {
       return await fn((entry) => {
-        slot.entry = entry;
+        const activeCapture = ACTIVE_COMMAND_CAPTURE_ALS.getStore();
+        if (activeCapture !== undefined && activeCapture.slot === slot) {
+          if (
+            !activeCapture.disposed &&
+            matchesDeniedAuditContext(entry, activeCapture.authCtx)
+          ) {
+            activeCapture.stagedDuringTx = entry;
+          }
+          return;
+        }
+        if (!slot.disposed) {
+          slot.entry = entry;
+          slot.explicitWrapperStage = true;
+          slot.stageVersion += 1;
+        }
       });
     } catch (error) {
-      if (!wasDeniedAuditRecorded(error)) {
-        const finalEntry = slot.entry ?? onCaught?.(error) ?? null;
+      if (error instanceof DeniedAuditPersistenceError) {
+        throw error;
+      }
+      const hasExplicitWrapperStage = slot.explicitWrapperStage && slot.entry !== null;
+      slot.explicitWrapperStage = false;
+      const propagatingPrimitives = isWeakSetKey(error)
+        ? []
+        : consumePropagatingPrimitives(error, slot);
+      const alreadyRecorded =
+        !hasExplicitWrapperStage &&
+        (isWeakSetKey(error)
+          ? wasDeniedAuditRecorded(error)
+          : propagatingPrimitives.length > 0);
+      if (alreadyRecorded) {
+        if (propagatingPrimitives.length > 0) {
+          propagatePrimitivesToParents(
+            error,
+            propagatingPrimitives,
+            slot.parent,
+            parentNestedCarrier,
+          );
+        }
+      } else {
+        const finalEntry = hasExplicitWrapperStage
+          ? slot.entry
+          : (slot.entry ?? slot.onCaught?.(error) ?? null);
         slot.entry = null;
         if (finalEntry !== null) {
-          await bus.recordDeniedAudit(finalEntry);
-          if (typeof error === 'object' && error !== null) {
-            RECORDED_DENIED_AUDIT_ERRORS.add(error);
+          if (!isWeakSetKey(error) && propagatingPrimitives.length > 1) {
+            propagatePrimitivesToParents(
+              error,
+              propagatingPrimitives,
+              slot.parent,
+              parentNestedCarrier,
+            );
+          } else {
+            const origin = isWeakSetKey(error)
+              ? ERROR_ORIGIN_CONTEXT.get(error)
+              : propagatingPrimitives[0]?.origin;
+            if (origin === undefined || matchesDeniedAuditContext(finalEntry, origin)) {
+              const effectiveOrigin: DeniedAuditOriginContext | undefined =
+                origin === undefined
+                  ? undefined
+                  : origin.principalId !== null
+                    ? origin
+                    : {
+                        companyId: origin.companyId,
+                        principalId: finalEntry.principalId ?? null,
+                      };
+              const persist = BUS_FAIL_CLOSED_PERSISTER.get(bus);
+              if (persist !== undefined) {
+                await persist(
+                  error,
+                  finalEntry,
+                  slot.parent,
+                  parentNestedCarrier,
+                  effectiveOrigin,
+                );
+              } else {
+                await persistDeniedAuditFallback(
+                  bus,
+                  error,
+                  finalEntry,
+                  slot.parent,
+                  parentNestedCarrier,
+                  effectiveOrigin,
+                );
+              }
+            } else if (propagatingPrimitives.length > 0) {
+              propagatePrimitivesToParents(
+                error,
+                propagatingPrimitives,
+                slot.parent,
+                parentNestedCarrier,
+              );
+            }
           }
+        } else if (propagatingPrimitives.length > 0) {
+          propagatePrimitivesToParents(
+            error,
+            propagatingPrimitives,
+            slot.parent,
+            parentNestedCarrier,
+          );
         }
       }
       throw error;
+    } finally {
+      slot.disposed = true;
+      slot.entry = null;
+      slot.explicitWrapperStage = false;
+      slot.onCaught = undefined;
+      slot.parent = undefined;
+      slot.propagatingPrimitives.length = 0;
     }
   });
 }
@@ -366,12 +775,26 @@ export async function executeWithDeniedAudit<TResult>(
  */
 export class CommandBus {
   readonly #recoveryAuthority: ExternalRecoveryAuthorityReader | undefined;
+  readonly #onDeniedAuditFailure: ((context: DeniedAuditFailureContext) => void) | undefined;
 
   constructor(
     private readonly pool: Pool,
     options?: CommandBusOptions,
   ) {
     this.#recoveryAuthority = options?.recoveryAuthority;
+    this.#onDeniedAuditFailure = options?.onDeniedAuditFailure;
+    BUS_FAIL_CLOSED_PERSISTER.set(
+      this,
+      async (error, entry, externalSlot, parentNestedCarrier, originOverride) => {
+        await this.#persistDeniedAuditOrFailClosed(
+          error,
+          entry,
+          externalSlot,
+          parentNestedCarrier,
+          originOverride,
+        );
+      },
+    );
   }
 
   get recoveryAuthority(): ExternalRecoveryAuthorityReader | undefined {
@@ -589,6 +1012,8 @@ export class CommandBus {
         authOverrides = await req.resolveAuthContext(tx);
       } catch (error) {
         if (
+          !(error instanceof DeniedAuditPersistenceError) &&
+          !wasDeniedAuditRecorded(error) &&
           error instanceof OpcError &&
           pendingDeniedAudit.entry === null &&
           (error.code === 'FORBIDDEN' ||
@@ -602,7 +1027,7 @@ export class CommandBus {
             operation: req.command,
             targetType: deniedTargetType,
             targetId: deniedTargetId,
-            reason: error.message,
+            reason: error.message.trim().length > 0 ? error.message : error.code,
             metadata: {
               ...deniedTargetMetadata,
               code: error.code,
@@ -790,7 +1215,7 @@ export class CommandBus {
           operation: req.command,
           targetType: deniedTargetType,
           targetId: deniedTargetId,
-          reason: decision.reason,
+          reason: decision.reason.trim().length > 0 ? decision.reason : decision.code,
           metadata: {
             ...deniedTargetMetadata,
             code: decision.code,
@@ -812,7 +1237,7 @@ export class CommandBus {
           operation: req.command,
           targetType: deniedTargetType,
           targetId: deniedTargetId,
-          reason: decision.reason,
+          reason: decision.reason.trim().length > 0 ? decision.reason : decision.code,
           metadata: {
             ...deniedTargetMetadata,
             ...(options?.recordPreflightAuthDenyAudit === true ? { preflight: true } : {}),
@@ -873,6 +1298,51 @@ export class CommandBus {
     };
   }
 
+  async #persistDeniedAuditOrFailClosed(
+    error: unknown,
+    resolvedEntry: DeniedAuditEntry,
+    externalSlot: ExternalDeniedAuditSlot | undefined,
+    parentNestedCarrier: NestedPrimitivePropagation | undefined,
+    originOverride?: DeniedAuditOriginContext | undefined,
+  ): Promise<void> {
+    try {
+      await this.recordDeniedAudit(resolvedEntry);
+    } catch (auditError: unknown) {
+      const failureContext: DeniedAuditFailureContext = {
+        originalError: error,
+        auditError,
+        entry: resolvedEntry,
+      };
+      const persistenceError = new DeniedAuditPersistenceError(failureContext);
+      if (this.#onDeniedAuditFailure !== undefined) {
+        try {
+          this.#onDeniedAuditFailure(failureContext);
+        } catch {
+          // Swallow callback errors so the fail-closed DeniedAuditPersistenceError is always thrown.
+        }
+      } else {
+        try {
+          process.emitWarning(persistenceError.message, {
+            code: 'OPC_DENIED_AUDIT_PERSISTENCE_FAILED',
+          });
+        } catch {
+          // Never allow warning emission failure to mask DeniedAuditPersistenceError.
+        }
+      }
+      throw persistenceError;
+    }
+
+    const persistedOrigin: DeniedAuditOriginContext = originOverride ?? {
+      companyId: resolvedEntry.companyId,
+      principalId: resolvedEntry.principalId ?? null,
+    };
+    if (isWeakSetKey(error)) {
+      recordObjectDeniedAuditOrigin(error, persistedOrigin);
+    } else {
+      propagatePrimitiveToParents(error, persistedOrigin, externalSlot, parentNestedCarrier);
+    }
+  }
+
   async #resolveAndRecordPostRollbackDeniedAudit(
     error: unknown,
     pendingDeniedAudit: { entry: DeniedAuditEntry | null },
@@ -884,15 +1354,93 @@ export class CommandBus {
       readonly deniedTargetId: string | null;
       readonly deniedTargetMetadata: Record<string, unknown>;
     },
+    ownedState: CommandOwnedExternalAuditState | undefined,
+    childNestedCarrier: NestedPrimitivePropagation,
+    parentNestedCarrier: NestedPrimitivePropagation | undefined,
   ): Promise<void> {
-    const externalSlot = EXTERNAL_DENIED_AUDIT_ALS.getStore();
-    const externalEntry = externalSlot?.entry ?? null;
-    if (externalSlot !== undefined) {
-      externalSlot.entry = null;
+    if (error instanceof DeniedAuditPersistenceError) {
+      return;
     }
 
-    let resolvedEntry: DeniedAuditEntry | null =
-      pendingDeniedAudit.entry ?? externalEntry ?? externalSlot?.onCaught?.(error) ?? null;
+    const activeSlot =
+      ownedState !== undefined && !ownedState.slot.disposed ? ownedState.slot : undefined;
+    const hasExplicitlyStagedTxDenial =
+      (ownedState !== undefined && ownedState.capture.stagedDuringTx !== null) ||
+      pendingDeniedAudit.entry !== null;
+
+    const childRecordedPrimitives = isWeakSetKey(error)
+      ? []
+      : childNestedCarrier.recordedValues.filter((record) => Object.is(record.value, error));
+
+    if (isWeakSetKey(error)) {
+      if (!hasExplicitlyStagedTxDenial && wasDeniedAuditRecorded(error)) {
+        return;
+      }
+    } else if (!hasExplicitlyStagedTxDenial && childRecordedPrimitives.length > 0) {
+      propagatePrimitivesToParents(
+        error,
+        childRecordedPrimitives,
+        activeSlot,
+        parentNestedCarrier,
+      );
+      return;
+    }
+
+    const authCtx: DeniedAuditOriginContext = {
+      companyId: context.validCompanyId,
+      principalId: context.validActorId,
+    };
+
+    if (isWeakSetKey(error)) {
+      const existingOrigin = ERROR_ORIGIN_CONTEXT.get(error);
+      if (existingOrigin === undefined) {
+        ERROR_ORIGIN_CONTEXT.set(error, authCtx);
+      } else if (
+        existingOrigin.companyId !== authCtx.companyId ||
+        (existingOrigin.principalId !== null && existingOrigin.principalId !== authCtx.principalId)
+      ) {
+        return;
+      }
+    } else if (childRecordedPrimitives.length > 1) {
+      propagatePrimitivesToParents(
+        error,
+        childRecordedPrimitives,
+        activeSlot,
+        parentNestedCarrier,
+      );
+      return;
+    } else if (childRecordedPrimitives.length === 1) {
+      const existingOrigin = childRecordedPrimitives[0]!.origin;
+      if (
+        existingOrigin.companyId !== authCtx.companyId ||
+        (existingOrigin.principalId !== null && existingOrigin.principalId !== authCtx.principalId)
+      ) {
+        propagatePrimitivesToParents(
+          error,
+          childRecordedPrimitives,
+          activeSlot,
+          parentNestedCarrier,
+        );
+        return;
+      }
+    }
+
+    let resolvedEntry: DeniedAuditEntry | null = null;
+    if (ownedState !== undefined && ownedState.capture.stagedDuringTx !== null) {
+      resolvedEntry = ownedState.capture.stagedDuringTx;
+    } else if (pendingDeniedAudit.entry !== null) {
+      resolvedEntry = pendingDeniedAudit.entry;
+    } else if (ownedState !== undefined && ownedState.capturedPreEntry !== null) {
+      resolvedEntry = ownedState.capturedPreEntry;
+    } else if (ownedState !== undefined) {
+      const onCaughtFn = activeSlot?.onCaught ?? ownedState.capturedOnCaught;
+      if (onCaughtFn !== undefined) {
+        const candidate = onCaughtFn(error);
+        if (candidate !== null && matchesDeniedAuditContext(candidate, authCtx)) {
+          resolvedEntry = candidate;
+        }
+      }
+    }
 
     if (
       resolvedEntry === null &&
@@ -905,7 +1453,7 @@ export class CommandBus {
         operation: context.command,
         targetType: context.deniedTargetType,
         targetId: context.deniedTargetId,
-        reason: error.message,
+        reason: error.message.trim().length > 0 ? error.message : error.code,
         metadata: {
           ...context.deniedTargetMetadata,
           code: error.code,
@@ -915,10 +1463,91 @@ export class CommandBus {
     }
 
     if (resolvedEntry !== null) {
-      await this.recordDeniedAudit(resolvedEntry);
-      if (typeof error === 'object' && error !== null) {
-        RECORDED_DENIED_AUDIT_ERRORS.add(error);
+      await this.#persistDeniedAuditOrFailClosed(
+        error,
+        resolvedEntry,
+        activeSlot,
+        parentNestedCarrier,
+        authCtx,
+      );
+    }
+  }
+
+  async #runCommandTxWithDeniedAudit<T>(
+    prepared: PreparedCommandRequest,
+    context: {
+      readonly command: CoreCommandName;
+      readonly deniedTargetType: string;
+      readonly deniedTargetId: string | null;
+      readonly deniedTargetMetadata: Record<string, unknown>;
+    },
+    runTx: (pendingDeniedAudit: { entry: DeniedAuditEntry | null }) => Promise<T>,
+  ): Promise<T> {
+    const ownedState = captureExternalDeniedAuditState(
+      EXTERNAL_DENIED_AUDIT_ALS.getStore(),
+      prepared.validCompanyId,
+      prepared.validActorId,
+    );
+    const parentNestedCarrier = NESTED_PRIMITIVE_PROPAGATION_ALS.getStore();
+
+    const runInTx = async (): Promise<T> => {
+      const pendingDeniedAudit: { entry: DeniedAuditEntry | null } = { entry: null };
+      const childNestedCarrier: NestedPrimitivePropagation = { recordedValues: [] };
+      try {
+        const result = await EXTERNAL_DENIED_AUDIT_ALS.run(
+          undefined,
+          async () =>
+            await ACTIVE_COMMAND_CAPTURE_ALS.run(
+              ownedState?.capture,
+              async () =>
+                await NESTED_PRIMITIVE_PROPAGATION_ALS.run(
+                  childNestedCarrier,
+                  async () => await runTx(pendingDeniedAudit),
+                ),
+            ),
+        );
+        if (
+          ownedState !== undefined &&
+          !ownedState.slot.disposed &&
+          ownedState.capturedPreEntry !== null &&
+          ownedState.slot.entry === null &&
+          ownedState.slot.stageVersion === ownedState.claimedStageVersion
+        ) {
+          ownedState.slot.entry = ownedState.capturedPreEntry;
+          ownedState.slot.explicitWrapperStage = ownedState.claimedExplicitWrapperStage;
+        }
+        return result;
+      } catch (error) {
+        await this.#resolveAndRecordPostRollbackDeniedAudit(
+          error,
+          pendingDeniedAudit,
+          {
+            validCompanyId: prepared.validCompanyId,
+            validActorId: prepared.validActorId,
+            command: context.command,
+            deniedTargetType: context.deniedTargetType,
+            deniedTargetId: context.deniedTargetId,
+            deniedTargetMetadata: context.deniedTargetMetadata,
+          },
+          ownedState,
+          childNestedCarrier,
+          parentNestedCarrier,
+        );
+        throw error;
       }
+    };
+
+    try {
+      if (
+        prepared.spec !== undefined &&
+        prepared.spec.mutating &&
+        this.#recoveryAuthority?.withCompanyFence !== undefined
+      ) {
+        return await this.#recoveryAuthority.withCompanyFence(prepared.validCompanyId, runInTx);
+      }
+      return await runInTx();
+    } finally {
+      releaseExternalDeniedAuditState(ownedState);
     }
   }
 
@@ -939,10 +1568,16 @@ export class CommandBus {
         : prepared.validActorId;
     const deniedTargetMetadata = req.deniedAuditTarget?.metadata ?? {};
 
-    const runPreflightInTx = async (): Promise<CommandPreflightResult<TResult>> => {
-      const pendingDeniedAudit: { entry: DeniedAuditEntry | null } = { entry: null };
-      try {
-        const result = await withTransaction(
+    return await this.#runCommandTxWithDeniedAudit(
+      prepared,
+      {
+        command: req.command,
+        deniedTargetType,
+        deniedTargetId,
+        deniedTargetMetadata,
+      },
+      async (pendingDeniedAudit) =>
+        await withTransaction(
           this.pool,
           async (client) => {
             const authStep = await this.#authorizeAndCheckReceiptInTx<TResult>(
@@ -967,36 +1602,8 @@ export class CommandBus {
             };
           },
           req.isolationLevel !== undefined ? { isolationLevel: req.isolationLevel } : undefined,
-        );
-        const externalSlot = EXTERNAL_DENIED_AUDIT_ALS.getStore();
-        if (externalSlot !== undefined) {
-          externalSlot.entry = null;
-        }
-        return result;
-      } catch (error) {
-        await this.#resolveAndRecordPostRollbackDeniedAudit(error, pendingDeniedAudit, {
-          validCompanyId: prepared.validCompanyId,
-          validActorId: prepared.validActorId,
-          command: req.command,
-          deniedTargetType,
-          deniedTargetId,
-          deniedTargetMetadata,
-        });
-        throw error;
-      }
-    };
-
-    if (
-      prepared.spec !== undefined &&
-      prepared.spec.mutating &&
-      this.#recoveryAuthority?.withCompanyFence !== undefined
-    ) {
-      return await this.#recoveryAuthority.withCompanyFence(
-        prepared.validCompanyId,
-        runPreflightInTx,
-      );
-    }
-    return await runPreflightInTx();
+        ),
+    );
   }
 
   async execute<TResult>(
@@ -1006,7 +1613,6 @@ export class CommandBus {
     const {
       validCompanyId,
       validActorId,
-      spec,
       normalizedIdempotencyKey,
       requestHash,
       shouldTrackReceipt,
@@ -1018,10 +1624,16 @@ export class CommandBus {
         : validActorId;
     const deniedTargetMetadata = req.deniedAuditTarget?.metadata ?? {};
 
-    const executeInTx = async (): Promise<CommandExecutionResult<TResult>> => {
-      const pendingDeniedAudit: { entry: DeniedAuditEntry | null } = { entry: null };
-      try {
-        const result = await withTransaction(
+    return await this.#runCommandTxWithDeniedAudit(
+      prepared,
+      {
+        command: req.command,
+        deniedTargetType,
+        deniedTargetId,
+        deniedTargetMetadata,
+      },
+      async (pendingDeniedAudit) =>
+        await withTransaction(
           this.pool,
           async (client) => {
             const authStep = await this.#authorizeAndCheckReceiptInTx<TResult>(
@@ -1038,7 +1650,9 @@ export class CommandBus {
 
             // 5. Execute command handler, persist receipt, emit monotonic outbox events, and record audit log.
             const output = await req.handler(tx);
-            const serializedReceiptResult = serializeResultJson(output.receiptResult ?? output.result);
+            const serializedReceiptResult = serializeResultJson(
+              output.receiptResult ?? output.result,
+            );
 
             let receiptId: string | null = null;
             if (shouldTrackReceipt && normalizedIdempotencyKey !== undefined) {
@@ -1101,40 +1715,18 @@ export class CommandBus {
             };
           },
           req.isolationLevel !== undefined ? { isolationLevel: req.isolationLevel } : undefined,
-        );
-        const externalSlot = EXTERNAL_DENIED_AUDIT_ALS.getStore();
-        if (externalSlot !== undefined) {
-          externalSlot.entry = null;
-        }
-        return result;
-      } catch (error) {
-        await this.#resolveAndRecordPostRollbackDeniedAudit(error, pendingDeniedAudit, {
-          validCompanyId,
-          validActorId,
-          command: req.command,
-          deniedTargetType,
-          deniedTargetId,
-          deniedTargetMetadata,
-        });
-        throw error;
-      }
-    };
-
-    if (
-      spec !== undefined &&
-      spec.mutating &&
-      this.#recoveryAuthority?.withCompanyFence !== undefined
-    ) {
-      return await this.#recoveryAuthority.withCompanyFence(validCompanyId, executeInTx);
-    }
-    return await executeInTx();
+        ),
+    );
   }
 
   /**
    * Persists an immutable `DENY` entry in `opc.audit_log` in its own short committed transaction
    * (used when a policy or security gate rolls back a business command transaction).
    */
-  async recordDeniedAudit(entry: DeniedAuditEntry): Promise<string> {
+  async recordDeniedAudit(
+    entry: DeniedAuditEntry,
+    associatedError?: unknown,
+  ): Promise<string> {
     const validCompanyId = companyId(entry.companyId);
     const validPrincipalId =
       entry.principalId !== undefined && entry.principalId !== null
@@ -1144,7 +1736,7 @@ export class CommandBus {
     const targetType = assertNonEmptyText(entry.targetType, 'targetType');
     const reason = assertNonEmptyText(entry.reason, 'reason');
 
-    return await withTransaction(
+    const auditId = await withTransaction(
       this.pool,
       async (client) =>
         await appendAuditLog(client, {
@@ -1159,5 +1751,14 @@ export class CommandBus {
           metadata: entry.metadata ?? {},
         }),
     );
+
+    if (associatedError !== undefined && isWeakSetKey(associatedError)) {
+      recordObjectDeniedAuditOrigin(associatedError, {
+        companyId: validCompanyId,
+        principalId: validPrincipalId,
+      });
+    }
+
+    return auditId;
   }
 }

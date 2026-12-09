@@ -90,6 +90,33 @@ REVOKE ALL ON ALL SEQUENCES IN SCHEMA opc FROM opc_app, opc_runtime;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA opc TO opc_app, opc_runtime;
 GRANT USAGE, SELECT ON SEQUENCE opc.capability_eval_order_seq TO opc_app, opc_runtime;
 
+-- Fail-closed owner guard before `ALTER DEFAULT PRIVILEGES` (CrossVerify F-002):
+-- PostgreSQL keys `pg_default_acl` entries by `CURRENT_USER` (`defaclrole`), so applying `0011`
+-- as a non-owner DBA (`postgres`/`opc_dba`) against an `opc_migrator`-owned `opc` schema would
+-- write DBA-keyed default ACLs instead of hardening future `opc_migrator` objects.
+DO $$
+DECLARE
+  v_opc_owner pg_catalog.text;
+BEGIN
+  SELECT pg_catalog.pg_get_userbyid(n.nspowner)
+    INTO v_opc_owner
+    FROM pg_catalog.pg_namespace n
+    WHERE n.nspname = 'opc';
+
+  IF v_opc_owner IS NULL THEN
+    RAISE EXCEPTION
+      'RLS candidate migration aborted: schema opc does not exist';
+  END IF;
+
+  IF current_user IS DISTINCT FROM v_opc_owner THEN
+    RAISE EXCEPTION
+      'RLS candidate migration aborted: current_user (%) must match schema opc owner (%) before ALTER DEFAULT PRIVILEGES',
+      current_user,
+      v_opc_owner;
+  END IF;
+END
+$$;
+
 -- Default privileges for any future objects created in `opc` by the migration owner role.
 ALTER DEFAULT PRIVILEGES IN SCHEMA opc REVOKE ALL ON TABLES FROM PUBLIC;
 ALTER DEFAULT PRIVILEGES IN SCHEMA opc GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO opc_app, opc_runtime;
@@ -119,19 +146,21 @@ $$;
 -- MUST be `STABLE` (NEVER `IMMUTABLE`, which would allow cross-tenant plan caching!).
 -- Returns NULL on unset, empty, or malformed `app.company_id` without raising `22P02`,
 -- guaranteeing fail-closed evaluation (`company_id = NULL` -> UNKNOWN -> deny).
+-- `SET search_path = pg_catalog, pg_temp` prevents PostgreSQL's implicit `pg_temp`-first
+-- object resolution ahead of `pg_catalog` (GAP-RLS-01).
 CREATE OR REPLACE FUNCTION opc.current_company_id()
-RETURNS uuid
+RETURNS pg_catalog.uuid
 LANGUAGE sql
 STABLE
 PARALLEL SAFE
 SECURITY INVOKER
-SET search_path = pg_catalog
+SET search_path = pg_catalog, pg_temp
 AS $$
   SELECT CASE
-    WHEN current_setting('app.company_id', true)
+    WHEN pg_catalog.current_setting('app.company_id', true)
          ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
-    THEN current_setting('app.company_id', true)::uuid
-    ELSE NULL::uuid
+    THEN pg_catalog.current_setting('app.company_id', true)::pg_catalog.uuid
+    ELSE NULL::pg_catalog.uuid
   END;
 $$;
 
@@ -142,21 +171,24 @@ GRANT EXECUTE ON FUNCTION opc.current_company_id() TO opc_app, opc_runtime;
 -- 5. Pre-Tenant Bearer Authentication Helper (`opc_app` ONLY)
 -- ============================================================================
 -- Accepts ONLY a 64-char lowercase hex SHA-256 token hash (never a raw secret).
--- Resolves active, non-revoked, non-expired token + active principal + ACTIVE company
--- without weakening RLS on `opc.api_token`. `scopes_json` projects active non-expired
--- `opc.grant_record` permissions for informational callers; authoritative command authorization
--- still reloads grants inside `CommandBus` under `company_guard FOR UPDATE`.
-CREATE OR REPLACE FUNCTION opc.resolve_bearer_token_rls(p_token_hash text)
+-- Resolves active, non-revoked, non-expired token + active principal (and ACTIVE agent
+-- lifecycle as defense-in-depth per GAP-RLS-07b) + ACTIVE company without weakening RLS
+-- on `opc.api_token`. `scopes_json` projects active non-expired `opc.grant_record`
+-- permissions for informational callers; authoritative command authorization still reloads
+-- grants inside `CommandBus` under `company_guard FOR UPDATE`.
+-- `SET search_path = pg_catalog, pg_temp` + explicit `opc.*`/`pg_catalog.*` qualification
+-- prevents `pg_temp` domain/type shadowing privilege escalation (GAP-RLS-01).
+CREATE OR REPLACE FUNCTION opc.resolve_bearer_token_rls(p_token_hash pg_catalog.text)
 RETURNS TABLE (
-  company_id uuid,
-  principal_id uuid,
-  kind text,
-  scopes_json jsonb
+  company_id pg_catalog.uuid,
+  principal_id pg_catalog.uuid,
+  kind pg_catalog.text,
+  scopes_json pg_catalog.jsonb
 )
 LANGUAGE sql
 VOLATILE
 SECURITY DEFINER
-SET search_path = opc, pg_catalog
+SET search_path = pg_catalog, pg_temp
 AS $$
   SELECT
     t.company_id,
@@ -164,14 +196,14 @@ AS $$
     p.kind,
     COALESCE(
       (
-        SELECT jsonb_agg(g.permission ORDER BY g.permission)
+        SELECT pg_catalog.jsonb_agg(g.permission ORDER BY g.permission)
         FROM opc.grant_record g
         WHERE g.company_id = t.company_id
           AND g.principal_id = t.principal_id
           AND g.revoked_at IS NULL
-          AND (g.expires_at IS NULL OR g.expires_at > clock_timestamp())
+          AND (g.expires_at IS NULL OR g.expires_at > pg_catalog.clock_timestamp())
       ),
-      '[]'::jsonb
+      '[]'::pg_catalog.jsonb
     ) AS scopes_json
   FROM opc.api_token t
   JOIN opc.principal p
@@ -183,15 +215,16 @@ AS $$
     AND p_token_hash ~ '^[0-9a-f]{64}$'
     AND t.token_hash = p_token_hash
     AND t.revoked_at IS NULL
-    AND (t.expires_at IS NULL OR t.expires_at > clock_timestamp())
+    AND (t.expires_at IS NULL OR t.expires_at > pg_catalog.clock_timestamp())
     AND p.active = true
+    AND (p.kind <> 'agent' OR p.agent_lifecycle = 'ACTIVE')
     AND c.status = 'ACTIVE'
   LIMIT 1;
 $$;
 
-REVOKE ALL ON FUNCTION opc.resolve_bearer_token_rls(text) FROM PUBLIC;
-REVOKE ALL ON FUNCTION opc.resolve_bearer_token_rls(text) FROM opc_runtime;
-GRANT EXECUTE ON FUNCTION opc.resolve_bearer_token_rls(text) TO opc_app;
+REVOKE ALL ON FUNCTION opc.resolve_bearer_token_rls(pg_catalog.text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION opc.resolve_bearer_token_rls(pg_catalog.text) FROM opc_runtime;
+GRANT EXECUTE ON FUNCTION opc.resolve_bearer_token_rls(pg_catalog.text) TO opc_app;
 
 -- ============================================================================
 -- 6. Narrow Cross-Company Scheduling Discovery Helpers (`opc_runtime` ONLY)
@@ -200,14 +233,16 @@ GRANT EXECUTE ON FUNCTION opc.resolve_bearer_token_rls(text) TO opc_app;
 -- zero PII, zero secrets). `opc_runtime` then opens a per-company transaction with
 -- `SELECT set_config('app.company_id', cid::text, true)` so all data reads/writes
 -- execute under full `FORCE ROW LEVEL SECURITY`.
+-- All 10 helpers pin `SET search_path = pg_catalog, pg_temp` with explicit `opc.*`
+-- and `pg_catalog.*` qualification to block `pg_temp` shadowing escalation (GAP-RLS-01).
 
 -- 6.1 Active non-stopped companies
 CREATE OR REPLACE FUNCTION opc.runtime_list_active_company_ids()
-RETURNS TABLE (company_id uuid)
+RETURNS TABLE (company_id pg_catalog.uuid)
 LANGUAGE sql
 VOLATILE
 SECURITY DEFINER
-SET search_path = opc, pg_catalog
+SET search_path = pg_catalog, pg_temp
 AS $$
   SELECT c.id AS company_id
   FROM opc.company c
@@ -220,11 +255,11 @@ $$;
 
 -- 6.2 Companies with pending durable waits (`wakeDueWaits`)
 CREATE OR REPLACE FUNCTION opc.runtime_list_due_wait_company_ids()
-RETURNS TABLE (company_id uuid)
+RETURNS TABLE (company_id pg_catalog.uuid)
 LANGUAGE sql
 VOLATILE
 SECURITY DEFINER
-SET search_path = opc, pg_catalog
+SET search_path = pg_catalog, pg_temp
 AS $$
   SELECT DISTINCT wr.company_id
   FROM opc.wait_registration wr
@@ -240,11 +275,11 @@ $$;
 
 -- 6.3 Companies with queued or expired-reservation gateway tickets (`promoteQueuedTickets`)
 CREATE OR REPLACE FUNCTION opc.runtime_list_due_queue_company_ids()
-RETURNS TABLE (company_id uuid)
+RETURNS TABLE (company_id pg_catalog.uuid)
 LANGUAGE sql
 VOLATILE
 SECURITY DEFINER
-SET search_path = opc, pg_catalog
+SET search_path = pg_catalog, pg_temp
 AS $$
   SELECT DISTINCT t.company_id
   FROM opc.agent_request_ticket t
@@ -265,7 +300,7 @@ AS $$
       OR (
         t.state = 'RESERVED'
         AND t.dispatch_expires_at IS NOT NULL
-        AND t.dispatch_expires_at <= clock_timestamp()
+        AND t.dispatch_expires_at <= pg_catalog.clock_timestamp()
       )
     )
   ORDER BY t.company_id ASC;
@@ -273,11 +308,11 @@ $$;
 
 -- 6.4 Companies with ready, resumable, retry-ready, or stale-leased steps (`tickSteps`)
 CREATE OR REPLACE FUNCTION opc.runtime_list_ready_step_company_ids()
-RETURNS TABLE (company_id uuid)
+RETURNS TABLE (company_id pg_catalog.uuid)
 LANGUAGE sql
 VOLATILE
 SECURITY DEFINER
-SET search_path = opc, pg_catalog
+SET search_path = pg_catalog, pg_temp
 AS $$
   SELECT DISTINCT s.company_id
   FROM opc.step s
@@ -310,7 +345,7 @@ AS $$
             AND l_live.step_id = s.id
             AND l_live.active = true
             AND l_live.revoked = false
-            AND l_live.expires_at > clock_timestamp()
+            AND l_live.expires_at > pg_catalog.clock_timestamp()
             AND l_live.stop_epoch = cg.stop_epoch
             AND l_live.recovery_epoch = cg.recovery_epoch
         )
@@ -321,11 +356,11 @@ $$;
 
 -- 6.5 Companies with expired mailbox receipts or expired handoffs (`@opc/org` TTL sweeps)
 CREATE OR REPLACE FUNCTION opc.runtime_list_due_org_sweep_company_ids()
-RETURNS TABLE (company_id uuid)
+RETURNS TABLE (company_id pg_catalog.uuid)
 LANGUAGE sql
 VOLATILE
 SECURITY DEFINER
-SET search_path = opc, pg_catalog
+SET search_path = pg_catalog, pg_temp
 AS $$
   SELECT due_org.company_id
   FROM (
@@ -341,7 +376,7 @@ AS $$
     WHERE c.status = 'ACTIVE'
       AND cg.stopped = false
       AND r.state IN ('PENDING', 'ACKNOWLEDGED')
-      AND m.expires_at <= clock_timestamp()
+      AND m.expires_at <= pg_catalog.clock_timestamp()
     UNION
     SELECT DISTINCT h.company_id
     FROM opc.handoff_record h
@@ -352,18 +387,18 @@ AS $$
     WHERE c.status = 'ACTIVE'
       AND cg.stopped = false
       AND h.state IN ('PROPOSED', 'ACCEPTED')
-      AND h.expires_at <= clock_timestamp()
+      AND h.expires_at <= pg_catalog.clock_timestamp()
   ) AS due_org
   ORDER BY due_org.company_id ASC;
 $$;
 
 -- 6.6 Companies with due proactive UTC missions (`scanProactiveUtcSlot`)
 CREATE OR REPLACE FUNCTION opc.runtime_list_due_proactive_company_ids()
-RETURNS TABLE (company_id uuid)
+RETURNS TABLE (company_id pg_catalog.uuid)
 LANGUAGE sql
 VOLATILE
 SECURITY DEFINER
-SET search_path = opc, pg_catalog
+SET search_path = pg_catalog, pg_temp
 AS $$
   SELECT DISTINCT h.company_id
   FROM opc.initiative_head h
@@ -379,9 +414,9 @@ AS $$
     AND cg.stopped = false
     AND h.enabled = true
     AND h.revision >= 1
-    AND p.valid_from <= clock_timestamp()
-    AND p.valid_until > clock_timestamp()
-    AND h.scan_watermark <= clock_timestamp()
+    AND p.valid_from <= pg_catalog.clock_timestamp()
+    AND p.valid_until > pg_catalog.clock_timestamp()
+    AND h.scan_watermark <= pg_catalog.clock_timestamp()
     AND NOT EXISTS (
       SELECT 1
       FROM opc.provider_continuity_plan pcp
@@ -393,11 +428,11 @@ $$;
 
 -- 6.7 Companies with active/canary promoted Tool capabilities (`hydratePromotedToolsFromDb`)
 CREATE OR REPLACE FUNCTION opc.runtime_list_promoted_tool_company_ids()
-RETURNS TABLE (company_id uuid)
+RETURNS TABLE (company_id pg_catalog.uuid)
 LANGUAGE sql
 VOLATILE
 SECURITY DEFINER
-SET search_path = opc, pg_catalog
+SET search_path = pg_catalog, pg_temp
 AS $$
   SELECT DISTINCT ch.company_id
   FROM opc.capability_head ch
@@ -416,11 +451,11 @@ $$;
 
 -- 6.8 Companies with orphaned background HELD budget reservations (allowed even when stopped)
 CREATE OR REPLACE FUNCTION opc.runtime_list_orphaned_reservation_company_ids()
-RETURNS TABLE (company_id uuid)
+RETURNS TABLE (company_id pg_catalog.uuid)
 LANGUAGE sql
 VOLATILE
 SECURITY DEFINER
-SET search_path = opc, pg_catalog
+SET search_path = pg_catalog, pg_temp
 AS $$
   SELECT DISTINCT r.company_id
   FROM opc.reservation r
@@ -440,7 +475,7 @@ AS $$
         AND l.step_id = r.step_id
         AND l.active = true
         AND l.revoked = false
-        AND l.expires_at > clock_timestamp()
+        AND l.expires_at > pg_catalog.clock_timestamp()
         AND l.stop_epoch = cg.stop_epoch
         AND l.recovery_epoch = cg.recovery_epoch
     )
@@ -449,13 +484,13 @@ $$;
 
 -- 6.9 Companies with active outbox webhook subscriptions (allowed even when stopped for stop alerts)
 CREATE OR REPLACE FUNCTION opc.runtime_list_webhook_company_ids(
-  p_purpose text DEFAULT 'system.webhook_outbox'
+  p_purpose pg_catalog.text DEFAULT 'system.webhook_outbox'
 )
-RETURNS TABLE (company_id uuid)
+RETURNS TABLE (company_id pg_catalog.uuid)
 LANGUAGE sql
 VOLATILE
 SECURITY DEFINER
-SET search_path = opc, pg_catalog
+SET search_path = pg_catalog, pg_temp
 AS $$
   SELECT DISTINCT es.company_id
   FROM opc.event_subscription es
@@ -473,11 +508,11 @@ $$;
 -- (`apps/server/src/background-runtime.ts:11070-11338`) can evaluate `TASK_PAUSED` and `CONTINUITY_DEGRADED`
 -- inside per-company RLS transactions.
 CREATE OR REPLACE FUNCTION opc.runtime_list_diagnostic_company_ids()
-RETURNS TABLE (company_id uuid)
+RETURNS TABLE (company_id pg_catalog.uuid)
 LANGUAGE sql
 VOLATILE
 SECURITY DEFINER
-SET search_path = opc, pg_catalog
+SET search_path = pg_catalog, pg_temp
 AS $$
   SELECT DISTINCT s.company_id
   FROM opc.step s
@@ -500,7 +535,7 @@ AS $$
         AND l.step_id = s.id
         AND l.active = true
         AND l.revoked = false
-        AND l.expires_at > clock_timestamp()
+        AND l.expires_at > pg_catalog.clock_timestamp()
         AND l.stop_epoch = cg.stop_epoch
         AND l.recovery_epoch = cg.recovery_epoch
     )
@@ -526,7 +561,7 @@ REVOKE ALL ON FUNCTION opc.runtime_list_due_org_sweep_company_ids() FROM PUBLIC,
 REVOKE ALL ON FUNCTION opc.runtime_list_due_proactive_company_ids() FROM PUBLIC, opc_app;
 REVOKE ALL ON FUNCTION opc.runtime_list_promoted_tool_company_ids() FROM PUBLIC, opc_app;
 REVOKE ALL ON FUNCTION opc.runtime_list_orphaned_reservation_company_ids() FROM PUBLIC, opc_app;
-REVOKE ALL ON FUNCTION opc.runtime_list_webhook_company_ids(text) FROM PUBLIC, opc_app;
+REVOKE ALL ON FUNCTION opc.runtime_list_webhook_company_ids(pg_catalog.text) FROM PUBLIC, opc_app;
 REVOKE ALL ON FUNCTION opc.runtime_list_diagnostic_company_ids() FROM PUBLIC, opc_app;
 
 GRANT EXECUTE ON FUNCTION opc.runtime_list_active_company_ids() TO opc_runtime;
@@ -537,7 +572,7 @@ GRANT EXECUTE ON FUNCTION opc.runtime_list_due_org_sweep_company_ids() TO opc_ru
 GRANT EXECUTE ON FUNCTION opc.runtime_list_due_proactive_company_ids() TO opc_runtime;
 GRANT EXECUTE ON FUNCTION opc.runtime_list_promoted_tool_company_ids() TO opc_runtime;
 GRANT EXECUTE ON FUNCTION opc.runtime_list_orphaned_reservation_company_ids() TO opc_runtime;
-GRANT EXECUTE ON FUNCTION opc.runtime_list_webhook_company_ids(text) TO opc_runtime;
+GRANT EXECUTE ON FUNCTION opc.runtime_list_webhook_company_ids(pg_catalog.text) TO opc_runtime;
 GRANT EXECUTE ON FUNCTION opc.runtime_list_diagnostic_company_ids() TO opc_runtime;
 
 -- ============================================================================
@@ -556,7 +591,7 @@ CREATE POLICY opc_tenant_isolation_company
   USING (id = opc.current_company_id())
   WITH CHECK (id = opc.current_company_id());
 
--- 7.2 All 128 tenant-scoped tables having `company_id uuid NOT NULL`
+-- 7.2 All 128 tenant-scoped tables (ordinary + partitioned per GAP-RLS-07a) having `company_id uuid NOT NULL`
 DO $$
 DECLARE
   v_rec record;
@@ -567,7 +602,7 @@ BEGIN
     FROM pg_catalog.pg_class c
     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
     WHERE n.nspname = 'opc'
-      AND c.relkind = 'r'
+      AND c.relkind IN ('r', 'p')
       AND c.relname <> 'company'
     ORDER BY c.relname ASC
   LOOP
@@ -612,13 +647,18 @@ DECLARE
   v_base_roles integer;
   v_unsafe_roles integer;
   v_runtime_helpers integer;
+  v_candidate_helpers integer;
+  v_unsafe_search_path integer;
+  v_non_owner_definers integer;
+  v_opc_owner_name pg_catalog.text;
+  v_owner_has_bypassrls boolean;
 BEGIN
   SELECT count(*)::integer
     INTO v_total_tables
     FROM pg_catalog.pg_class c
     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
     WHERE n.nspname = 'opc'
-      AND c.relkind = 'r';
+      AND c.relkind IN ('r', 'p');
 
   IF v_total_tables < 129 THEN
     RAISE EXCEPTION
@@ -631,7 +671,7 @@ BEGIN
     FROM pg_catalog.pg_class c
     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
     WHERE n.nspname = 'opc'
-      AND c.relkind = 'r'
+      AND c.relkind IN ('r', 'p')
       AND (c.relrowsecurity IS DISTINCT FROM true OR c.relforcerowsecurity IS DISTINCT FROM true);
 
   IF v_missing_rls <> 0 THEN
@@ -645,7 +685,7 @@ BEGIN
     FROM pg_catalog.pg_class c
     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
     WHERE n.nspname = 'opc'
-      AND c.relkind = 'r'
+      AND c.relkind IN ('r', 'p')
       AND NOT EXISTS (
         SELECT 1
         FROM pg_catalog.pg_policies p
@@ -722,6 +762,78 @@ BEGIN
     RAISE EXCEPTION
       'RLS candidate verification failed: expected 10 opc.runtime_list_* discovery helpers, found %',
       v_runtime_helpers;
+  END IF;
+
+  SELECT count(*)::integer
+    INTO v_candidate_helpers
+    FROM pg_catalog.pg_proc p
+    JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'opc'
+      AND (
+        p.proname IN ('current_company_id', 'resolve_bearer_token_rls')
+        OR p.proname LIKE 'runtime_list_%'
+      );
+
+  IF v_candidate_helpers <> 12 THEN
+    RAISE EXCEPTION
+      'RLS candidate verification failed: expected 12 candidate RLS helper functions in schema opc, found %',
+      v_candidate_helpers;
+  END IF;
+
+  -- GAP-RLS-01 fail-closed gate: every candidate helper MUST explicitly pin `search_path=pg_catalog, pg_temp`
+  -- in `pg_proc.proconfig` so `pg_temp` can never be searched ahead of `pg_catalog`.
+  SELECT count(*)::integer
+    INTO v_unsafe_search_path
+    FROM pg_catalog.pg_proc p
+    JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'opc'
+      AND (
+        p.proname IN ('current_company_id', 'resolve_bearer_token_rls')
+        OR p.proname LIKE 'runtime_list_%'
+      )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM pg_catalog.unnest(COALESCE(p.proconfig, ARRAY[]::pg_catalog.text[])) AS cfg(entry)
+        WHERE cfg.entry = 'search_path=pg_catalog, pg_temp'
+      );
+
+  IF v_unsafe_search_path <> 0 THEN
+    RAISE EXCEPTION
+      'RLS candidate verification failed: % of 12 candidate RLS helper function(s) lack search_path=pg_catalog, pg_temp in proconfig',
+      v_unsafe_search_path;
+  END IF;
+
+  -- CrossVerify F-002 fail-closed gate:
+  -- 1. All 11 SECURITY DEFINER helpers MUST be owned by schema `opc` owner (`p.proowner = n.nspowner`).
+  -- 2. That owner role MUST carry `rolbypassrls = true OR rolsuper = true` so `FORCE ROW LEVEL SECURITY`
+  --    does not block pre-tenant bearer auth or scheduler discovery.
+  SELECT count(*)::integer
+    INTO v_non_owner_definers
+    FROM pg_catalog.pg_proc p
+    JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'opc'
+      AND (
+        p.proname = 'resolve_bearer_token_rls'
+        OR p.proname LIKE 'runtime_list_%'
+      )
+      AND (p.proowner IS DISTINCT FROM n.nspowner OR p.prosecdef IS DISTINCT FROM true);
+
+  IF v_non_owner_definers <> 0 THEN
+    RAISE EXCEPTION
+      'RLS candidate verification failed: % of 11 SECURITY DEFINER helper function(s) are not SECURITY DEFINER owned by schema opc owner',
+      v_non_owner_definers;
+  END IF;
+
+  SELECT pg_catalog.pg_get_userbyid(r.oid), (r.rolbypassrls = true OR r.rolsuper = true)
+    INTO v_opc_owner_name, v_owner_has_bypassrls
+    FROM pg_catalog.pg_namespace n
+    JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner
+    WHERE n.nspname = 'opc';
+
+  IF v_owner_has_bypassrls IS DISTINCT FROM true THEN
+    RAISE EXCEPTION
+      'RLS candidate verification failed: definer owner (%) lacks BYPASSRLS or SUPERUSER required under FORCE ROW LEVEL SECURITY',
+      COALESCE(v_opc_owner_name, '<missing>');
   END IF;
 END
 $$;

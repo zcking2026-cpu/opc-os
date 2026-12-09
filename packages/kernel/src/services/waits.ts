@@ -307,14 +307,11 @@ export async function registerWaitInsideTx(
   const anchorRes = await client.query<RawWaitAnchorRow>(
     `SELECT id, company_id, task_id, run_id, step_id, lease_id, anchor_sequence
      FROM opc.wait_anchor
-     WHERE id = $1`,
-    [input.anchorId],
+     WHERE company_id = $1 AND id = $2`,
+    [input.companyId, input.anchorId],
   );
   const anchor = anchorRes.rows[0];
   if (anchor === undefined) {
-    throw new OpcError('VALIDATION_ERROR', 'Wait anchor not found', { anchorId: input.anchorId });
-  }
-  if (anchor.company_id !== input.companyId) {
     throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Wait anchor not found or access denied');
   }
   if (

@@ -22,7 +22,6 @@ import {
   serializeJsonObject,
   type CommandExecutionResult,
   type CommandOutboxEventInput,
-  type PartialAuthContextOverrides,
 } from '@opc/kernel';
 import {
   OpcError,
@@ -405,20 +404,6 @@ interface RawPrincipalStatusRow {
   readonly agent_lifecycle: string | null;
 }
 
-type TenantLookupTable =
-  | 'opc.task'
-  | 'opc.organization'
-  | 'opc.principal'
-  | 'opc.service_contract'
-  | 'opc.org_route_record'
-  | 'opc.goal_version'
-  | 'opc.plan_version';
-
-interface TenantLookupSpec {
-  readonly table: TenantLookupTable;
-  readonly id: string | null | undefined;
-}
-
 const ORG_ROUTE_COLUMNS = `
   company_id, id, task_id, route_version, source_org_id, source_principal_id,
   target_org_id, service_contract_id, lca_org_id, return_to_org_id, return_to_principal_id,
@@ -619,36 +604,6 @@ function mapPlanVersionRow(row: RawPlanVersionRow): PlanVersionView {
     version: parseSafeIntColumn(row.version, 'plan_version.version'),
     createdAtIso: parseTimestampColumn(row.created_at, 'plan_version.created_at').iso,
     updatedAtIso: parseTimestampColumn(row.updated_at, 'plan_version.updated_at').iso,
-  };
-}
-
-async function collectNestedCompanyAuthContext(
-  client: PoolClient,
-  targetCompanyId: CompanyId,
-  refs: readonly TenantLookupSpec[],
-): Promise<PartialAuthContextOverrides> {
-  const nestedCompanyIds: CompanyId[] = [];
-  for (const ref of refs) {
-    if (ref.id === undefined || ref.id === null) {
-      continue;
-    }
-    const res = await client.query<{ readonly company_id: string }>(
-      `SELECT company_id FROM ${ref.table} WHERE id = $1`,
-      [ref.id],
-    );
-    const found = res.rows[0];
-    if (found !== undefined) {
-      nestedCompanyIds.push(companyId(found.company_id));
-    }
-  }
-  if (nestedCompanyIds.length === 0) {
-    return {};
-  }
-  return {
-    resource: {
-      companyId: targetCompanyId,
-      nestedCompanyIds,
-    },
   };
 }
 
@@ -1219,16 +1174,9 @@ export async function routeOrgRequest(
       messageTtlMs,
       payloadHash: sha256Hex(payloadJsonCanonical),
     },
-    resolveAuthContext: async (tx) =>
-      await collectNestedCompanyAuthContext(tx.client, tx.companyId, [
-        { table: 'opc.task', id: targetTaskId },
-        { table: 'opc.organization', id: sourceOrgId },
-        { table: 'opc.organization', id: returnToOrgId },
-        { table: 'opc.organization', id: explicitTargetOrgId },
-        { table: 'opc.principal', id: returnToPrincipalId },
-        { table: 'opc.principal', id: explicitRecipientId },
-        { table: 'opc.service_contract', id: requestedServiceContractId },
-      ]),
+    resolveAuthContext: async (tx) => ({
+      resource: { companyId: tx.companyId },
+    }),
     handler: async (tx) => {
       const routeId = requestedRouteId ?? orgRouteId(randomUUID());
       if (requestedRouteId !== null) {
@@ -1741,11 +1689,9 @@ export async function recomputeOrgRoute(
       estimatedCostMicroUsd:
         estimatedCostMicroUsd !== undefined ? estimatedCostMicroUsd.toString() : null,
     },
-    resolveAuthContext: async (tx) =>
-      await collectNestedCompanyAuthContext(tx.client, tx.companyId, [
-        { table: 'opc.org_route_record', id: targetRouteId },
-        { table: 'opc.task', id: requestedTaskId },
-      ]),
+    resolveAuthContext: async (tx) => ({
+      resource: { companyId: tx.companyId },
+    }),
     handler: async (tx) => {
       const nextRouteId = explicitNewRouteId ?? orgRouteId(randomUUID());
       if (explicitNewRouteId !== null) {
@@ -2014,11 +1960,9 @@ export async function releaseCrossOrgResult(
         messageTtlMs,
         resultPayloadHash: sha256Hex(canonicalizeJson(input.resultPayload)),
       },
-      resolveAuthContext: async (tx) =>
-        await collectNestedCompanyAuthContext(tx.client, tx.companyId, [
-          { table: 'opc.org_route_record', id: targetRouteId },
-          { table: 'opc.organization', id: actualReturnToOrgId },
-        ]),
+      resolveAuthContext: async (tx) => ({
+        resource: { companyId: tx.companyId },
+      }),
       handler: async (tx) => {
         const releasedRouteId = explicitNewRouteId ?? orgRouteId(randomUUID());
         if (explicitNewRouteId !== null) {
@@ -2421,11 +2365,20 @@ export async function listOrgRoutes(
       status: input.status ?? null,
       latestOnly,
     },
-    resolveAuthContext: async (tx) =>
-      await collectNestedCompanyAuthContext(tx.client, tx.companyId, [
-        { table: 'opc.task', id: filterTaskId },
-      ]),
+    resolveAuthContext: async (tx) => ({
+      resource: { companyId: tx.companyId },
+    }),
     handler: async (tx) => {
+      if (filterTaskId !== undefined) {
+        const taskExists = await tx.client.query<{ readonly id: string }>(
+          'SELECT id FROM opc.task WHERE company_id = $1 AND id = $2',
+          [tx.companyId, filterTaskId],
+        );
+        if (taskExists.rows[0] === undefined) {
+          throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Task not found or access denied');
+        }
+      }
+
       const params: unknown[] = [tx.companyId];
       const baseConditions: string[] = ['company_id = $1'];
       if (filterTaskId !== undefined) {
@@ -2506,10 +2459,9 @@ export async function proposeGoal(
       title,
       spec: specObj,
     },
-    resolveAuthContext: async (tx) =>
-      await collectNestedCompanyAuthContext(tx.client, tx.companyId, [
-        { table: 'opc.task', id: targetTaskId },
-      ]),
+    resolveAuthContext: async (tx) => ({
+      resource: { companyId: tx.companyId },
+    }),
     handler: async (tx) => {
       const assignedGoalId = requestedGoalId ?? goalVersionId(randomUUID());
       if (requestedGoalId !== null) {
@@ -2615,10 +2567,9 @@ export async function reviewGoal(
       expectedVersion,
       notes,
     },
-    resolveAuthContext: async (tx) =>
-      await collectNestedCompanyAuthContext(tx.client, tx.companyId, [
-        { table: 'opc.goal_version', id: targetGoalId },
-      ]),
+    resolveAuthContext: async (tx) => ({
+      resource: { companyId: tx.companyId },
+    }),
     handler: async (tx) => {
       const lookupRow = (
         await tx.client.query<{ readonly task_id: string }>(
@@ -2780,10 +2731,9 @@ export async function listGoalVersions(
     companyId: input.companyId,
     actorPrincipalId: input.actorPrincipalId,
     payload: { view: 'ListGoalVersions', taskId: targetTaskId },
-    resolveAuthContext: async (tx) =>
-      await collectNestedCompanyAuthContext(tx.client, tx.companyId, [
-        { table: 'opc.task', id: targetTaskId },
-      ]),
+    resolveAuthContext: async (tx) => ({
+      resource: { companyId: tx.companyId },
+    }),
     handler: async (tx) => {
       const taskExists = await tx.client.query<{ readonly id: string }>(
         'SELECT id FROM opc.task WHERE company_id = $1 AND id = $2',
@@ -2846,11 +2796,9 @@ export async function proposePlan(
       goalVersionId: targetGoalVersionId,
       steps: input.steps,
     },
-    resolveAuthContext: async (tx) =>
-      await collectNestedCompanyAuthContext(tx.client, tx.companyId, [
-        { table: 'opc.task', id: targetTaskId },
-        { table: 'opc.goal_version', id: targetGoalVersionId },
-      ]),
+    resolveAuthContext: async (tx) => ({
+      resource: { companyId: tx.companyId },
+    }),
     handler: async (tx) => {
       const assignedPlanId = requestedPlanId ?? planVersionId(randomUUID());
       if (requestedPlanId !== null) {
@@ -2989,10 +2937,9 @@ export async function validatePlan(
       expectedVersion,
       notes,
     },
-    resolveAuthContext: async (tx) =>
-      await collectNestedCompanyAuthContext(tx.client, tx.companyId, [
-        { table: 'opc.plan_version', id: targetPlanId },
-      ]),
+    resolveAuthContext: async (tx) => ({
+      resource: { companyId: tx.companyId },
+    }),
     handler: async (tx) => {
       const lookupRow = (
         await tx.client.query<{ readonly task_id: string }>(
@@ -3134,10 +3081,9 @@ export async function activatePlanRevision(
       expectedTaskVersion,
       expectedPlanVersion,
     },
-    resolveAuthContext: async (tx) =>
-      await collectNestedCompanyAuthContext(tx.client, tx.companyId, [
-        { table: 'opc.plan_version', id: targetPlanId },
-      ]),
+    resolveAuthContext: async (tx) => ({
+      resource: { companyId: tx.companyId },
+    }),
     handler: async (tx) => {
       const lookupRow = (
         await tx.client.query<{ readonly task_id: string }>(
@@ -3386,10 +3332,9 @@ export async function listPlanVersions(
     companyId: input.companyId,
     actorPrincipalId: input.actorPrincipalId,
     payload: { view: 'ListPlanVersions', taskId: targetTaskId },
-    resolveAuthContext: async (tx) =>
-      await collectNestedCompanyAuthContext(tx.client, tx.companyId, [
-        { table: 'opc.task', id: targetTaskId },
-      ]),
+    resolveAuthContext: async (tx) => ({
+      resource: { companyId: tx.companyId },
+    }),
     handler: async (tx) => {
       const taskExists = await tx.client.query<{ readonly id: string }>(
         'SELECT id FROM opc.task WHERE company_id = $1 AND id = $2',

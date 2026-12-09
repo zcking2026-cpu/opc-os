@@ -1438,20 +1438,22 @@ export async function listPendingApprovals(
       includeExpired,
       limit,
     },
-    resolveAuthContext: async (tx) => {
-      if (filterTaskId !== undefined) {
-        return {
-          resource: {
-            companyId: tx.companyId,
-            nestedCompanyIds: await collectNestedCompanyIds(tx.client, [
-              { table: 'opc.task', id: filterTaskId },
-            ]),
-          },
-        };
-      }
-      return {};
-    },
+    resolveAuthContext: async (tx) => ({
+      resource: { companyId: tx.companyId },
+    }),
     handler: async (tx) => {
+      if (filterTaskId !== undefined) {
+        const taskRow = (
+          await tx.client.query<{ readonly id: string }>(
+            'SELECT id FROM opc.task WHERE company_id = $1 AND id = $2',
+            [tx.companyId, filterTaskId],
+          )
+        ).rows[0];
+        if (taskRow === undefined) {
+          throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Task not found or access denied');
+        }
+      }
+
       const params: unknown[] = [tx.companyId, limit];
       const filters: string[] = [];
       if (!includeExpired) {
@@ -1557,30 +1559,9 @@ export async function getActionIntent(
       view: 'GetActionIntent',
       actionIntentId: validActionId,
     },
-    resolveAuthContext: async (tx) => {
-      const row = (
-        await tx.client.query<{ readonly company_id: string }>(
-          'SELECT company_id FROM opc.action_intent WHERE id = $1',
-          [validActionId],
-        )
-      ).rows[0];
-      if (row === undefined) {
-        const preAuth = evaluateCommandAuthorization({
-          command: 'QueryAuthorizedView',
-          nowMs: tx.guard.nowMs,
-          companyStopped: tx.guard.stopped,
-          actor: tx.actor,
-          resource: { companyId: tx.companyId },
-        });
-        if (!preAuth.allowed) {
-          throw new OpcError(preAuth.code, preAuth.reason);
-        }
-        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Action intent not found or access denied');
-      }
-      return {
-        resource: { companyId: companyId(row.company_id) },
-      };
-    },
+    resolveAuthContext: async (tx) => ({
+      resource: { companyId: tx.companyId },
+    }),
     handler: async (tx) => {
       const intentRow = (
         await tx.client.query<RawActionIntentRow>(

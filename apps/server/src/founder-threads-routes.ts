@@ -9,7 +9,6 @@ import { createReadStream } from 'node:fs';
 import { extname } from 'node:path';
 import type { Readable } from 'node:stream';
 import {
-  evaluateCommandAuthorization,
   hasActiveGrant,
   type TaskStatus,
 } from '@opc/domain';
@@ -25,6 +24,7 @@ import {
   answerClarificationRequest,
   cancelTaskSafe,
   createTask,
+  hashApiToken,
   parseSafeIntColumn,
   parseTimestampColumn,
   pauseTask,
@@ -57,7 +57,7 @@ import {
 import type { FastifyInstance } from 'fastify';
 import type { Pool, PoolClient } from 'pg';
 import { z } from 'zod';
-import { authenticateBearerRequest } from './auth.js';
+import { authenticateBearerRequest, extractBearerToken } from './auth.js';
 import {
   buildLiveT0ToolValidatorRegistry,
   buildValidatedT0StepInput,
@@ -1081,30 +1081,9 @@ export async function authorizeThreadAccess(
     companyId: params.companyId,
     actorPrincipalId: params.actorPrincipalId,
     payload: { view: 'FounderThread', threadId: params.threadId },
-    resolveAuthContext: async (tx) => {
-      const row = (
-        await tx.client.query<{ readonly company_id: string }>(
-          'SELECT company_id FROM opc.conversation_thread WHERE id = $1',
-          [params.threadId],
-        )
-      ).rows[0];
-      if (row === undefined) {
-        const preAuth = evaluateCommandAuthorization({
-          command: 'QueryAuthorizedView',
-          nowMs: tx.guard.nowMs,
-          companyStopped: tx.guard.stopped,
-          actor: tx.actor,
-          resource: { companyId: tx.companyId },
-        });
-        if (!preAuth.allowed) {
-          throw new OpcError(preAuth.code, preAuth.reason);
-        }
-        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Thread not found or access denied');
-      }
-      return {
-        resource: { companyId: companyId(row.company_id) },
-      };
-    },
+    resolveAuthContext: async (tx) => ({
+      resource: { companyId: tx.companyId },
+    }),
     handler: async (tx) => {
       if (requireHuman && tx.actor.kind !== 'human') {
         throw new OpcError('FORBIDDEN', 'Founder Desk threads are restricted to human principals');
@@ -1187,30 +1166,9 @@ export async function authorizeMediaAccess(
     companyId: params.companyId,
     actorPrincipalId: params.actorPrincipalId,
     payload: { view: 'MediaAttachment', attachmentId: params.attachmentId },
-    resolveAuthContext: async (tx) => {
-      const row = (
-        await tx.client.query<{ readonly company_id: string }>(
-          'SELECT company_id FROM opc.media_attachment WHERE id = $1',
-          [params.attachmentId],
-        )
-      ).rows[0];
-      if (row === undefined) {
-        const preAuth = evaluateCommandAuthorization({
-          command: 'QueryAuthorizedView',
-          nowMs: tx.guard.nowMs,
-          companyStopped: tx.guard.stopped,
-          actor: tx.actor,
-          resource: { companyId: tx.companyId },
-        });
-        if (!preAuth.allowed) {
-          throw new OpcError(preAuth.code, preAuth.reason);
-        }
-        throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Media attachment not found or access denied');
-      }
-      return {
-        resource: { companyId: companyId(row.company_id) },
-      };
-    },
+    resolveAuthContext: async (tx) => ({
+      resource: { companyId: tx.companyId },
+    }),
     handler: async (tx) => {
       const row = (
         await tx.client.query<RawMediaAttachmentRow>(
@@ -1878,7 +1836,11 @@ export function registerFounderThreadsRoutes(
   const verifyStreamTicket = (
     ticket: string,
     expectedAttachmentId: string,
-  ): { readonly companyId: CompanyId; readonly principalId: PrincipalId } => {
+  ): {
+    readonly companyId: CompanyId;
+    readonly principalId: PrincipalId;
+    readonly tokenId: string;
+  } => {
     const parts = ticket.split('.');
     if (parts.length !== 2) {
       throw new OpcError('UNAUTHORIZED', 'Invalid media stream ticket format');
@@ -1906,10 +1868,11 @@ export function registerFounderThreadsRoutes(
     }
 
     const fields = decodedPayload.split(':');
-    if (fields.length !== 4) {
+    if (fields.length !== 5) {
       throw new OpcError('UNAUTHORIZED', 'Malformed media stream ticket claims');
     }
-    const [rawCompanyId, rawPrincipalId, rawAttachmentId, rawExpMs] = fields as [
+    const [rawCompanyId, rawPrincipalId, rawTokenId, rawAttachmentId, rawExpMs] = fields as [
+      string,
       string,
       string,
       string,
@@ -1919,6 +1882,7 @@ export function registerFounderThreadsRoutes(
     if (
       !UUID_REGEX.test(rawCompanyId) ||
       !UUID_REGEX.test(rawPrincipalId) ||
+      !UUID_REGEX.test(rawTokenId) ||
       !UUID_REGEX.test(rawAttachmentId)
     ) {
       throw new OpcError('UNAUTHORIZED', 'Malformed media stream ticket identifiers');
@@ -1935,12 +1899,36 @@ export function registerFounderThreadsRoutes(
     return {
       companyId: companyId(rawCompanyId),
       principalId: principalId(rawPrincipalId),
+      tokenId: rawTokenId,
     };
   };
 
   // 1. POST /api/media/:id/stream-ticket
   app.post('/api/media/:id/stream-ticket', async (request, reply) => {
     const auth = await authenticateBearerRequest(pool, request);
+    const rawToken = extractBearerToken(request.headers.authorization);
+    if (rawToken === null) {
+      throw new OpcError('UNAUTHORIZED', 'Missing or malformed Bearer Authorization header');
+    }
+    const tokenRow = (
+      await pool.query<{ readonly id: string }>(
+        `SELECT t.id
+         FROM opc.api_token t
+         JOIN opc.company c
+           ON c.id = t.company_id
+         WHERE t.token_hash = $1
+           AND t.company_id = $2
+           AND t.principal_id = $3
+           AND t.revoked_at IS NULL
+           AND (t.expires_at IS NULL OR t.expires_at > clock_timestamp())
+           AND c.status = 'ACTIVE'`,
+        [hashApiToken(rawToken), auth.companyId, auth.principalId],
+      )
+    ).rows[0];
+    if (tokenRow === undefined) {
+      throw new OpcError('UNAUTHORIZED', 'Invalid, revoked, or expired bearer token');
+    }
+
     const params = parseWithZod(UUID_PARAM_SCHEMA, request.params, 'media id param');
 
     const media = await authorizeMediaAccess(bus, {
@@ -1950,7 +1938,7 @@ export function registerFounderThreadsRoutes(
     });
 
     const expMs = Date.now() + MEDIA_TICKET_TTL_MS;
-    const payloadStr = `${auth.companyId}:${auth.principalId}:${media.attachmentId}:${expMs}`;
+    const payloadStr = `${auth.companyId}:${auth.principalId}:${tokenRow.id}:${media.attachmentId}:${expMs}`;
     const payloadB64 = Buffer.from(payloadStr, 'utf8').toString('base64url');
     const sigHex = createHmac('sha256', ticketSigningKey)
       .update(payloadB64, 'utf8')
@@ -1976,6 +1964,28 @@ export function registerFounderThreadsRoutes(
 
     if (query.ticket !== undefined) {
       const claims = verifyStreamTicket(query.ticket, params.id);
+      const activeTokenRow = (
+        await pool.query<{ readonly id: string }>(
+          `SELECT t.id
+           FROM opc.api_token t
+           JOIN opc.principal p
+             ON p.company_id = t.company_id
+            AND p.id = t.principal_id
+           JOIN opc.company c
+             ON c.id = t.company_id
+           WHERE t.company_id = $1
+             AND t.id = $2
+             AND t.principal_id = $3
+             AND t.revoked_at IS NULL
+             AND (t.expires_at IS NULL OR t.expires_at > clock_timestamp())
+             AND p.active = true
+             AND c.status = 'ACTIVE'`,
+          [claims.companyId, claims.tokenId, claims.principalId],
+        )
+      ).rows[0];
+      if (activeTokenRow === undefined) {
+        throw new OpcError('UNAUTHORIZED', 'Media stream ticket token has been revoked or expired');
+      }
       if (request.headers.authorization !== undefined) {
         const bearerAuth = await authenticateBearerRequest(pool, request);
         if (
@@ -4294,6 +4304,51 @@ export function registerFounderThreadsRoutes(
           readonly hrAgents: readonly LiveHrAgentCatalogEntry[];
         };
 
+    await bus.execute<{ readonly ok: true }>({
+      command: 'QueryAuthorizedView',
+      companyId: auth.companyId,
+      actorPrincipalId: auth.principalId,
+      payload: { view: 'AuthorizeTaskReplanGrants', taskId: targetTaskId },
+      resolveAuthContext: async (tx) => ({
+        resource: { companyId: tx.companyId },
+      }),
+      handler: async (tx) => {
+        if (tx.actor.kind !== 'human') {
+          throw new OpcError('FORBIDDEN', 'Task replanning requires a human principal');
+        }
+        const grants = await checkPrincipalFounderDeskGrants(
+          tx.client,
+          tx.companyId,
+          auth.principalId,
+        );
+        const hasTransition = hasActiveGrant(tx.actor.grants, 'task.transition', tx.nowMs);
+        const hasRoute = hasActiveGrant(tx.actor.grants, 'org.request.route', tx.nowMs);
+        if (!grants.hasViewQuery || !hasTransition || !hasRoute) {
+          throw new OpcError(
+            'FORBIDDEN',
+            'Task replanning requires active view.query, task.transition, and org.request.route grants',
+          );
+        }
+
+        const taskExists = (
+          await tx.client.query<{ readonly id: string }>(
+            'SELECT id FROM opc.task WHERE company_id = $1 AND id = $2',
+            [tx.companyId, targetTaskId],
+          )
+        ).rows[0];
+        if (taskExists === undefined) {
+          throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Task not found or access denied');
+        }
+
+        return {
+          result: { ok: true },
+          targetType: 'task',
+          targetId: targetTaskId,
+          auditSummary: `Authorized Founder Desk replan grants for task ${targetTaskId}`,
+        };
+      },
+    });
+
     const gatewayTools = await listRawGatewayTools(mcpGateway, auth.companyId, {
       pool,
       artifactStore,
@@ -4305,18 +4360,9 @@ export function registerFounderThreadsRoutes(
       companyId: auth.companyId,
       actorPrincipalId: auth.principalId,
       payload: { view: 'AuthorizeTaskReplan', taskId: targetTaskId },
-      resolveAuthContext: async (tx) => {
-        const row = (
-          await tx.client.query<{ readonly company_id: string }>(
-            'SELECT company_id FROM opc.task WHERE id = $1',
-            [targetTaskId],
-          )
-        ).rows[0];
-        if (row === undefined) {
-          throw new OpcError('NOT_FOUND_OR_FORBIDDEN', 'Task not found or access denied');
-        }
-        return { resource: { companyId: companyId(row.company_id) } };
-      },
+      resolveAuthContext: async (tx) => ({
+        resource: { companyId: tx.companyId },
+      }),
       handler: async (tx) => {
         if (tx.actor.kind !== 'human') {
           throw new OpcError('FORBIDDEN', 'Task replanning requires a human principal');

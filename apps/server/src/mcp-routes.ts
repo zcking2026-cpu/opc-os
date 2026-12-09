@@ -511,6 +511,15 @@ async function authorizeMcpAdminHuman(
       companyId: auth.companyId,
       actorPrincipalId: auth.principalId,
       idempotencyKey,
+      deniedAuditTarget: {
+        targetType: 'company',
+        targetId: auth.companyId,
+        metadata: {
+          mcpAdminAction: action,
+          ...(serverId !== undefined ? { serverId } : {}),
+          ...(requiresTrustedRawStdio ? { requiresTrustedRawStdio: true } : {}),
+        },
+      },
       payload: {
         mcpAdminAction: action,
         ...(serverId !== undefined ? { serverId } : {}),
